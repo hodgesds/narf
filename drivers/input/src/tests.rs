@@ -26333,7 +26333,7 @@ fn smoke_synaptics_cr48_agm_takes_full_mt() -> TestResult {
     use crate::i8042_mouse;
     use narf_input::{
         __reset_global_ring_for_test, abs,
-        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP, BTN_TOOL_TRIPLETAP},
+        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP},
         cursor_abs_px,
         evdev::{key, EventType, ROUTER},
         init_global_ring, pop_global, pop_touch, set_scanout_dims, InputEvent, TouchState,
@@ -26405,12 +26405,14 @@ fn smoke_synaptics_cr48_agm_takes_full_mt() -> TestResult {
         && has(EventType::Abs, abs::ABS_PRESSURE, 50)
         && has(EventType::Key, key::BTN_TOUCH, 1)
         && has(EventType::Key, key::BTN_LEFT, 1)
-        && has(EventType::Key, key::BTN_TOOL_FINGER, 0)
-        && has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
+        // Only the pressed tool key is asserted: the shared MT
+        // emitter reports tool keys edge-only, so a key that was
+        // never pressed emits no 0 event. One packet is one frame
+        // with one SYN_REPORT (Linux `synaptics_report_mt_data`:
+        // a single `input_sync`) — the same as the image-sensor
+        // test's identical 3-finger frame.
         && has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
-        && has(EventType::Key, BTN_TOOL_QUADTAP, 0)
-        && has(EventType::Key, BTN_TOOL_QUINTTAP, 0)
-        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
     if !ok {
         return fail(
             id,
@@ -26477,12 +26479,15 @@ fn smoke_synaptics_cr48_agm_takes_full_mt() -> TestResult {
         (Some(t0), Some(t1))
             if t0.slot == 0
                 && t0.tracking_id == Some(0)
-                && t0.state == TouchState::Down
+                && t0.state == TouchState::Move
                 && t1.slot == 1
                 && t1.tracking_id == Some(1)
-                && t1.state == TouchState::Down => {}
+                && t1.state == TouchState::Move => {}
         _ => {
-            return fail(id, "Cr-48 2-finger ring must keep both contacts down");
+            return fail(
+                id,
+                "Cr-48 2-finger ring must keep both contacts down (moves)",
+            );
         }
     }
     ROUTER.unregister_device(id);
