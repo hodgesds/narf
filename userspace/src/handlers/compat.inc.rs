@@ -9525,14 +9525,20 @@ pub fn proc_task_info(
     // Liveness: a registered Task under a real pid→tid binding, or (for
     // contexts that never register a Task — boot init, test harnesses)
     // the caller itself (the running task is popped off its ready queue
-    // while polling, so it wouldn't match the queue scan), a ready-queue
-    // entry, or a registered address space (covers parked/sleeping
-    // processes like init).
+    // while polling, so it wouldn't match the queue scan). The queue scan
+    // and the address-space probe are fallbacks for a BOUND pid only:
+    // scheduler TaskIds and process ids share one small-number space, so
+    // a queued kernel task (no pid binding at all) must not make its
+    // TaskId answer as a /proc pid. Without this gate a released
+    // thread's tid kept resolving whenever its number coincided with a
+    // parked kernel task's id, and /proc/<tid>/stat stayed open long
+    // after the thread was reaped (issue #3081).
     let live = zombie
         || (mapped_tid.is_some() && task.is_some())
         || tid == current
-        || narf_scheduler::all_task_ids().iter().any(|t| t.0 == tid)
-        || narf_scheduler::address_space_of_live(narf_scheduler::TaskId(tid)).is_some();
+        || (mapped_tid.is_some()
+            && (narf_scheduler::all_task_ids().iter().any(|t| t.0 == tid)
+                || narf_scheduler::address_space_of_live(narf_scheduler::TaskId(tid)).is_some()));
     if !live {
         return None;
     }

@@ -15,6 +15,8 @@
 //! mount-namespace arm. Shares the harness in [`crate::abi_test_support`];
 //! every test drives `kernel_syscall_entry` against a synthetic `AbiCtx`.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use crate::abi_test_support::*;
 
 // ── getppid(2) — real (injected) parent is reported ──
@@ -590,6 +592,63 @@ fn smoke_abi_proc2_proc_visible_running_and_zombie_child() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_proc2_proc_visible_running_and_zombie_child
+);
+
+// ── /proc/<pid> must not resolve a scheduler TaskId with no pid ──
+
+/// Release for the probe task below: set once the test has taken its
+/// reading, so the probe's slot drops on the next executor round instead
+/// of spinning on `yield_now` for the rest of the test binary.
+static UNMAPPED_PID_PROBE_STOP: AtomicBool = AtomicBool::new(false);
+
+fn smoke_abi_proc2_unmapped_pid_must_not_resolve_queued_task() -> TestResult {
+    with_setup(|| {
+        // Issue #3081: /proc/<tid>/stat for a reaped thread stayed open
+        // because proc_task_info's liveness fallback answered for ANY
+        // queued scheduler task id, and scheduler TaskIds share the
+        // small-number space with process ids. A parked kernel task (no
+        // pid binding at all) therefore made its TaskId resolve as a
+        // /proc pid. Model it exactly: spawn a kernel task that parks,
+        // then ask proc_task_info for its TaskId as a pid.
+        let outcome = (|| -> Result<(), &'static str> {
+            UNMAPPED_PID_PROBE_STOP.store(false, Ordering::Relaxed);
+            let probe = narf_scheduler::spawn(async {
+                while !UNMAPPED_PID_PROBE_STOP.load(Ordering::Relaxed) {
+                    narf_scheduler::yield_now().await;
+                }
+            });
+            let probe = probe.raw();
+            // Precondition: the probe is visible to the queue scan but
+            // carries no pid binding — a kernel task, not a process.
+            if !narf_scheduler::all_task_ids()
+                .iter()
+                .any(|t| t.raw() == probe)
+            {
+                return Err("probe task is not in the scheduler queue scan");
+            }
+            if crate::handlers::pid_to_task_raw(probe).is_some()
+                || crate::handlers::task_to_pid_raw(probe).is_some()
+            {
+                return Err("probe TaskId unexpectedly carries a pid binding");
+            }
+            if crate::handlers::proc_task_info(
+                probe,
+                narf_filesystem::procfs::TaskInfoQuery::Identity,
+            )
+            .is_some()
+            {
+                return Err("unmapped pid resolved through a queued kernel task id");
+            }
+            Ok(())
+        })();
+        // Release the probe on every path so its slot drops promptly.
+        UNMAPPED_PID_PROBE_STOP.store(true, Ordering::Relaxed);
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_proc2_unmapped_pid_must_not_resolve_queued_task
 );
 
 // ── unshare(2) — mount-namespace arm (CLONE_NEWNS) ──
