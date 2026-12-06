@@ -1809,16 +1809,18 @@ pub unsafe fn init() -> Result<(), InitError> {
     STATE.initialized.store(true, Ordering::Release);
 
     // Register the PS/2 mouse as an evdev device. Capabilities
-    // follow the negotiated protocol: a Synaptics pad in absolute
-    // mode advertises ABS_X/ABS_Y (nominal ranges — the queried
-    // min/max are a later refinement) + ABS_PRESSURE + BTN_TOUCH
-    // + BTN_LEFT/RIGHT (Linux `set_input_params`); wheel mice
-    // advertise `REL_WHEEL`, Explorer mice add `REL_HWHEEL`
-    // (4.0 tilt) plus the 4th/5th buttons (`BTN_SIDE`/`BTN_EXTRA`).
-    // A Synaptics or ALPS pad detected by the vendor probes keeps
-    // its vendor name; an Elantech pad reports absolute packets
-    // (`ABS_X`/`ABS_Y` + protocol-B MT slots) and no relative axes
-    // at all.
+    // follow the negotiated protocol and the queried hardware:
+    // a Synaptics pad in absolute mode advertises the queried
+    // min/max (nominal fallback), the queried resolution, fuzz 8
+    // when the pad reports reduced filtering, `ABS_TOOL_WIDTH`
+    // when it reports palm detection, and only the buttons/tools
+    // its capability bits claim (Linux `set_input_params` /
+    // `set_abs_position_params`); wheel mice advertise
+    // `REL_WHEEL`, Explorer mice add `REL_HWHEEL` (4.0 tilt) plus
+    // the 4th/5th buttons (`BTN_SIDE`/`BTN_EXTRA`). A Synaptics
+    // or ALPS pad detected by the vendor probes keeps its vendor
+    // name; an Elantech pad reports absolute packets (`ABS_X`/
+    // `ABS_Y` + protocol-B MT slots) and no relative axes at all.
     let caps = mouse_evdev_caps();
     let (dev_id, node_arc) = ROUTER.register_device(caps);
     MOUSE_NODE_PTR.store(Arc::as_ptr(&node_arc) as *mut DeviceNode, Ordering::Release);
@@ -1893,6 +1895,15 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
         proto,
         psmouse::PsmouseProtocol::Alps | psmouse::PsmouseProtocol::AlpsV4
     );
+    // The negotiated Elantech info, shared by the button gating
+    // below and the absolute-caps block (Linux
+    // `elantech_set_input_params` keys the middle button and the
+    // buttonpad off the queried hardware).
+    let elantech = if is_elantech {
+        psmouse::elantech_info()
+    } else {
+        None
+    };
     let mut caps = DeviceCaps::new();
     if absolute {
         caps.set_identity(
@@ -1902,25 +1913,43 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, 0x0001, 0),
         );
         caps.add_prop(narf_input::evdev::prop::POINTER);
+        // Linux `set_abs_position_params`: the queried min/max
+        // (nominal fallback when the pad does not answer), fuzz 8
+        // when the pad reports reduced filtering, and the queried
+        // resolution.
+        let ext_cap_0c = psmouse::synaptics_ext_cap_0c();
+        let capabilities = psmouse::synaptics_capabilities();
+        let fuzz = if psmouse::syn_cap_reduced_filtering(ext_cap_0c) {
+            psmouse::SYN_REDUCED_FILTER_FUZZ
+        } else {
+            0
+        };
+        let pos = |min_q: u32, max_q: u32, min_nom: i32, max_nom: i32, res: u32| AxisInfo {
+            min: if min_q != 0 { min_q as i32 } else { min_nom },
+            max: if max_q != 0 { max_q as i32 } else { max_nom },
+            fuzz,
+            flat: 0,
+            res: res as i32,
+        };
         caps.add_abs_info(
             abs::ABS_X,
-            AxisInfo {
-                min: psmouse::SYN_X_MIN_NOMINAL,
-                max: psmouse::SYN_X_MAX_NOMINAL,
-                fuzz: 0,
-                flat: 0,
-                res: 0,
-            },
+            pos(
+                psmouse::synaptics_x_min(),
+                psmouse::synaptics_x_max(),
+                psmouse::SYN_X_MIN_NOMINAL,
+                psmouse::SYN_X_MAX_NOMINAL,
+                psmouse::synaptics_x_res(),
+            ),
         );
         caps.add_abs_info(
             abs::ABS_Y,
-            AxisInfo {
-                min: psmouse::SYN_Y_MIN_NOMINAL,
-                max: psmouse::SYN_Y_MAX_NOMINAL,
-                fuzz: 0,
-                flat: 0,
-                res: 0,
-            },
+            pos(
+                psmouse::synaptics_y_min(),
+                psmouse::synaptics_y_max(),
+                psmouse::SYN_Y_MIN_NOMINAL,
+                psmouse::SYN_Y_MAX_NOMINAL,
+                psmouse::synaptics_y_res(),
+            ),
         );
         caps.add_abs_info(
             abs::ABS_PRESSURE,
@@ -1932,6 +1961,10 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 res: 0,
             },
         );
+        // Linux `set_input_params`: clickpads report only the
+        // left button; otherwise right, plus middle when the pad
+        // claims a middle button.
+        let clickpad = psmouse::syn_cap_clickpad(ext_cap_0c);
         caps.add_key(key::BTN_LEFT);
         // Linux `set_input_params`: a ClickPad reports only the
         // left button; otherwise the middle button rides when the
@@ -1941,16 +1974,20 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
         // each extended button unless they belong to the
         // trackstick. `INPUT_PROP_BUTTONPAD` marks the clickpad;
         // TOPBUTTONPAD needs the PNP-ID match in issue #2841.
-        let clickpad = psmouse::syn_cap_clickpad(psmouse::synaptics_ext_cap_0c());
         if !clickpad {
             caps.add_key(key::BTN_RIGHT);
-            if psmouse::syn_cap_middle_button(psmouse::synaptics_capabilities()) {
+            if psmouse::syn_cap_middle_button(capabilities) {
                 caps.add_key(key::BTN_MIDDLE);
             }
         }
         caps.add_key(key::BTN_TOUCH);
-        if psmouse::syn_cap_four_button(psmouse::synaptics_capabilities())
-            || psmouse::syn_cap_middle_button(psmouse::synaptics_capabilities())
+        caps.add_key(key::BTN_TOOL_FINGER);
+        if psmouse::synaptics_has_multifinger(capabilities, ext_cap_0c) {
+            caps.add_key(BTN_TOOL_DOUBLETAP);
+            caps.add_key(BTN_TOOL_TRIPLETAP);
+        }
+        if psmouse::syn_cap_four_button(capabilities)
+            || psmouse::syn_cap_middle_button(capabilities)
         {
             caps.add_key(key::BTN_FORWARD);
             caps.add_key(key::BTN_BACK);
@@ -1960,12 +1997,25 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 caps.add_key(key::BTN_0 + i as u16);
             }
         }
+        // Palm width (Linux `set_input_params`): the decoded `w`
+        // 4..=15 palm width rides `ABS_TOOL_WIDTH` when the pad
+        // reports palm detection.
+        if psmouse::syn_cap_palm_detect(capabilities) {
+            caps.add_abs_info(
+                abs::ABS_TOOL_WIDTH,
+                AxisInfo {
+                    min: 0,
+                    max: 15,
+                    fuzz: 0,
+                    flat: 0,
+                    res: 0,
+                },
+            );
+        }
         if clickpad {
             caps.add_prop(prop::BUTTONPAD);
         }
-        if psmouse::syn_cap_image_sensor(psmouse::synaptics_ext_cap_0c())
-            || psmouse::syn_cap_adv_gesture(psmouse::synaptics_ext_cap_0c())
-        {
+        if psmouse::syn_cap_image_sensor(ext_cap_0c) || psmouse::syn_cap_adv_gesture(ext_cap_0c) {
             // Two MT slots (Linux `set_input_params`): an
             // image-sensor pad gets the tracked full-MT report
             // (`synaptics_report_mt_data`, per-contact
@@ -1987,28 +2037,25 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             caps.add_abs_info(abs::ABS_MT_TRACKING_ID, axis(0xFFFF));
             caps.add_abs_info(
                 abs::ABS_MT_POSITION_X,
-                AxisInfo {
-                    min: psmouse::SYN_X_MIN_NOMINAL,
-                    max: psmouse::SYN_X_MAX_NOMINAL,
-                    fuzz: 0,
-                    flat: 0,
-                    res: 0,
-                },
+                pos(
+                    psmouse::synaptics_x_min(),
+                    psmouse::synaptics_x_max(),
+                    psmouse::SYN_X_MIN_NOMINAL,
+                    psmouse::SYN_X_MAX_NOMINAL,
+                    psmouse::synaptics_x_res(),
+                ),
             );
             caps.add_abs_info(
                 abs::ABS_MT_POSITION_Y,
-                AxisInfo {
-                    min: psmouse::SYN_Y_MIN_NOMINAL,
-                    max: psmouse::SYN_Y_MAX_NOMINAL,
-                    fuzz: 0,
-                    flat: 0,
-                    res: 0,
-                },
+                pos(
+                    psmouse::synaptics_y_min(),
+                    psmouse::synaptics_y_max(),
+                    psmouse::SYN_Y_MIN_NOMINAL,
+                    psmouse::SYN_Y_MAX_NOMINAL,
+                    psmouse::synaptics_y_res(),
+                ),
             );
-            caps.add_key(key::BTN_TOOL_FINGER);
-            caps.add_key(BTN_TOOL_DOUBLETAP);
-            caps.add_key(BTN_TOOL_TRIPLETAP);
-            if psmouse::syn_cap_image_sensor(psmouse::synaptics_ext_cap_0c()) {
+            if psmouse::syn_cap_image_sensor(ext_cap_0c) {
                 caps.add_abs_info(
                     abs::ABS_MT_PRESSURE,
                     AxisInfo {
@@ -2083,13 +2130,35 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             caps.add_rel(rel::REL_Y);
         }
         caps.add_key(key::BTN_LEFT);
-        // Elantech right/middle are gated on the negotiated pad
-        // below (Linux `elantech_set_input_params`): BTN_RIGHT is
-        // cleared for buttonpads, BTN_MIDDLE only when the model
-        // has one — the unconditional pair here covers every other
-        // non-absolute protocol.
-        if !is_elantech {
+        // Right button: a Synaptics pad in relative mode keeps
+        // Linux `set_input_params` gating (clickpads report only
+        // the left button); an Elantech pad's right button is
+        // declared in the `is_elantech` block below (cleared on
+        // a v3/v4 buttonpad); other PS/2 mice keep the
+        // psmouse-base right button.
+        let syn_clickpad = hw == psmouse::PsmouseHardware::Synaptics
+            && psmouse::syn_cap_clickpad(psmouse::synaptics_ext_cap_0c());
+        if !is_elantech && !syn_clickpad {
             caps.add_key(key::BTN_RIGHT);
+        }
+        // Middle button: gated on the queried capability — a
+        // Synaptics pad in relative mode needs the middle-button
+        // bit (and no clickpad); an Elantech pad's middle button
+        // is declared in the `is_elantech` block below (only
+        // when the model has one); generic, Explorer and
+        // TrackPoint mice keep the psmouse-base middle button. A
+        // Synaptics pad whose absolute enablement failed never
+        // stored its queried words, so it keeps the psmouse-base
+        // middle button too (Linux falls back to the base caps
+        // when Synaptics init fails).
+        let middle = if hw == psmouse::PsmouseHardware::Synaptics {
+            psmouse::synaptics_identity() == 0
+                || (!syn_clickpad
+                    && psmouse::syn_cap_middle_button(psmouse::synaptics_capabilities()))
+        } else {
+            !is_elantech
+        };
+        if middle {
             caps.add_key(key::BTN_MIDDLE);
         }
         match proto {
@@ -2119,12 +2188,20 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             psmouse::PsmouseProtocol::Alps | psmouse::PsmouseProtocol::AlpsV4 => {}
         }
         if is_elantech {
-            // Absolute axes + protocol-B MT slots, same shape as the
-            // I2C-HID touch driver (`add_mt_axes`): `ABS_X`/`ABS_Y`
-            // span the negotiated device ranges, `ABS_MT_SLOT` spans
-            // the 5 v4 slots, and pressure/width ride only when the
-            // firmware reports them.
-            if let Some(info) = psmouse::elantech_info() {
+            // Absolute axes + protocol-B MT slots, per hardware
+            // version (Linux `elantech_set_input_params`): the
+            // queried ranges with the default-31 / v4-queried
+            // resolution, `BTN_TOOL_QUADTAP` on v2 and v4 only,
+            // `INPUT_PROP_SEMI_MT` on v2, pressure/width when the
+            // firmware reports them (v4 always), and the v4
+            // `ABS_MT_TOUCH_MAJOR` range (`ETP_WMAX_V2 * width`).
+            // `ABS_MT_PRESSURE` rides whenever the firmware
+            // reports pressure: the feed path emits per-contact
+            // pressure for every version, so the caps describe
+            // what the driver actually sends (Linux's v2/v3
+            // omission reflects its semi-MT reporting, which
+            // NARF's unified MT emitter does not share).
+            if let Some(info) = elantech {
                 let axis = |max: u32| AxisInfo {
                     min: 0,
                     max: max as i32,
@@ -2132,12 +2209,26 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                     flat: 0,
                     res: 0,
                 };
-                caps.add_abs_info(abs::ABS_X, axis(info.x_max));
-                caps.add_abs_info(abs::ABS_Y, axis(info.y_max));
+                let axis_x = AxisInfo {
+                    min: 0,
+                    max: info.x_max as i32,
+                    fuzz: 0,
+                    flat: 0,
+                    res: info.x_res as i32,
+                };
+                let axis_y = AxisInfo {
+                    min: 0,
+                    max: info.y_max as i32,
+                    fuzz: 0,
+                    flat: 0,
+                    res: info.y_res as i32,
+                };
+                caps.add_abs_info(abs::ABS_X, axis_x);
+                caps.add_abs_info(abs::ABS_Y, axis_y);
                 caps.add_abs_info(abs::ABS_MT_SLOT, axis(4));
                 caps.add_abs_info(abs::ABS_MT_TRACKING_ID, axis(0xFFFF));
-                caps.add_abs_info(abs::ABS_MT_POSITION_X, axis(info.x_max));
-                caps.add_abs_info(abs::ABS_MT_POSITION_Y, axis(info.y_max));
+                caps.add_abs_info(abs::ABS_MT_POSITION_X, axis_x);
+                caps.add_abs_info(abs::ABS_MT_POSITION_Y, axis_y);
                 // Frame pressure/width (Linux `elantech_set_input_params`,
                 // v7.4-rc5): v2/v3 declare `ABS_PRESSURE` /
                 // `ABS_TOOL_WIDTH` only when the firmware reports
@@ -2149,13 +2240,16 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 // how many trace lines the finger spans, converted
                 // to surface units as protocol B requires).
                 if info.hw_version == 4 || info.reports_pressure {
-                    let pressure = axis(255);
+                    let pressure = axis(psmouse::ETP_PMAX_V2);
                     caps.add_abs_info(abs::ABS_PRESSURE, pressure);
-                    caps.add_abs_info(abs::ABS_TOOL_WIDTH, axis(15));
+                    caps.add_abs_info(abs::ABS_TOOL_WIDTH, axis(psmouse::ETP_WMAX_V2));
                     caps.add_abs_info(abs::ABS_MT_PRESSURE, pressure);
                 }
                 if info.hw_version == 4 {
-                    caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(15 * info.width));
+                    caps.add_abs_info(
+                        abs::ABS_MT_TOUCH_MAJOR,
+                        axis(psmouse::ETP_WMAX_V2 * info.width),
+                    );
                 }
                 caps.add_key(key::BTN_TOUCH);
                 caps.add_key(key::BTN_TOOL_FINGER);
@@ -2167,7 +2261,10 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 if info.hw_version == 2 || info.hw_version == 4 {
                     caps.add_key(BTN_TOOL_QUADTAP);
                 }
-                if info.buttonpad {
+                if info.hw_version == 2 {
+                    caps.add_prop(prop::SEMI_MT);
+                }
+                if info.hw_version >= 3 && info.buttonpad {
                     caps.add_prop(prop::BUTTONPAD);
                 }
                 // Linux `elantech_set_input_params` (+

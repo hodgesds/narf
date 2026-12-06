@@ -80,6 +80,29 @@ and the pad comes up unquirked. The SMBus PNP-ID table and the
 InterTouch blocklist are out of scope: NARF does no SMBus
 InterTouch bring-up through the PS/2 path.
 
+PS/2 touchpad capabilities (issue #2842, Linux v7.4-rc5
+`drivers/input/mouse/synaptics.c::{set_input_params,
+set_abs_position_params}` and `elantech.c::elantech_set_input_params`):
+a Synaptics pad in absolute mode advertises the queried min/max
+(nominal 1472..5472 / 1408..4448 fallback), the queried
+resolution, fuzz 8 when the pad reports reduced filtering,
+`ABS_TOOL_WIDTH` 0..15 when it reports palm detection, and only
+the buttons/tools its capability bits claim (right/middle gated
+on clickpad/middle-button, `BTN_TOOL_DOUBLETAP`/`BTN_TOOL_TRIPLETAP`
+on multifinger-or-AGM, `BTN_FORWARD`/`BTN_BACK` on four- or
+middle-button, `BTN_TOOL_QUADTAP`/`BTN_TOOL_QUINTTAP` on image
+sensor). An Elantech pad advertises the default resolution 31,
+replaced by the v4 resolution query; `BTN_TOOL_QUADTAP` on v2
+and v4 only, `INPUT_PROP_SEMI_MT` on v2, pressure/width when the
+firmware reports them (v4 always), the v4 `ABS_MT_TOUCH_MAJOR`
+range (`ETP_WMAX_V2 * width`), and no right button on a v3/v4
+buttonpad. The middle button follows the queried capability
+(Synaptics middle-button bit; Elantech DMI-listed model or
+new-IC SMBus host-notify predicate); generic,
+Explorer and TrackPoint mice keep the psmouse-base middle
+button. The v1 Elantech axis minimum stays 0 by design
+(decoders do not subtract the 32-unit edge fuzz).
+
 Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
 `i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
 GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ

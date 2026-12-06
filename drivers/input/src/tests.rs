@@ -1199,6 +1199,423 @@ kernel_test_in!(
     smoke_i8042_mouse_reprobe_drops_stale_trackpoint_registration
 );
 
+/// Full v4 Elantech negotiation over the scripted transport
+/// (Linux `elantech_query_info` + `elantech_get_resolution_v4`):
+/// the magic knock, the firmware signature, the capability /
+/// sample / firmware-id queries, the v4 resolution query, and
+/// the absolute-mode register write. The resolution nibbles
+/// (x 3, y 5) convert to 32/33 units/mm; the default 31 only
+/// applies when the pad does not answer the query.
+fn smoke_elantech_v4_resolution_query() -> TestResult {
+    use crate::psmouse::{self, PsmouseHardware, PsmouseProtocol};
+    // Replies, in order: Synaptics detect (not Synaptics), ALPS
+    // E6 report (not ALPS), Elantech magic knock, firmware
+    // version (0x460f02 → v4), capabilities (24 traces), sample,
+    // firmware id (1200x800), resolution (nibbles 3/5).
+    let replies = [
+        0x00, 0x00, 0x00, // Synaptics detect: byte 1 != 0x47
+        0x00, 0x00, 0x00, // ALPS E6: third byte is neither 0x0A nor 0x64
+        0x3C, 0x03, 0xC8, // Elantech magic knock
+        0x46, 0x0F, 0x02, // firmware version 0x460f02
+        0x00, 0x18, 0x00, // capabilities: 24 traces
+        0x00, 0x00, 0x00, // sample
+        0x34, 0xB0, 0x20, // firmware id: x_max 1200, y_max 800
+        0x00, 0x53, 0x04, // resolution: x nibble 3, y nibble 5
+    ];
+    let mut fake = FakePs2::new(&replies);
+    let (hw, proto) = psmouse::negotiate_protocol(&mut fake, psmouse::NegotiateMode::Probe);
+    if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+        return TestResult::Fail("negotiation must claim a v4 Elantech pad");
+    }
+    let Some(info) = psmouse::elantech_info() else {
+        return TestResult::Fail("negotiation must store the Elantech info");
+    };
+    // (3 * 10 + 790) * 10 / 254 = 32; (5 * 10 + 790) * 10 / 254 = 33.
+    if info.x_res != 32 || info.y_res != 33 {
+        return TestResult::Fail("v4 resolution query must convert to 32/33 units/mm");
+    }
+    if info.x_max != 1200 || info.y_max != 800 || info.width != 52 {
+        return TestResult::Fail("v4 ranges/width decode wrong");
+    }
+    if psmouse::elantech_convert_res(0) != 31 || psmouse::elantech_convert_res(15) != 37 {
+        return TestResult::Fail("resolution conversion must give 31 at 0 and 37 at 15");
+    }
+    // Exact wire: Synaptics detect (4x SETRES(0) + GETINFO),
+    // RESET_DIS before the ALPS try (Linux `psmouse_extensions`,
+    // tip #3045), ALPS E6 (SETRES(0xE6) + 2x SETSCALE11 +
+    // GETINFO), magic knock (RESET_DIS, DISABLE, 3x SETSCALE11,
+    // GETINFO), the sliced firmware-version query + GETINFO, the
+    // v4 fast queries (0xF8, cmd, GETINFO: capabilities, sample,
+    // firmware id, resolution), and the v4 register write for
+    // absolute mode (0xF8, 0x00, 0xF8, 0x07, 0xF8, 0x00, 0xF8,
+    // 0x01, SETSCALE11).
+    let want: [u8; 52] = [
+        0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE9, 0xF6, 0xE8, 0xE6, 0xE6, 0xE6, 0xE9,
+        0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9, 0xE6, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x01,
+        0xE9, 0xF8, 0x02, 0xE9, 0xF8, 0x03, 0xE9, 0xF8, 0x00, 0xE9, 0xF8, 0x04, 0xE9, 0xF8, 0x00,
+        0xF8, 0x07, 0xF8, 0x00, 0xF8, 0x01, 0xE6,
+    ];
+    if fake.sent != want {
+        return TestResult::Fail("v4 negotiation wire sequence wrong");
+    }
+    crate::i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_elantech_v4_resolution_query);
+
+/// Production Synaptics caps advertise the queried geometry
+/// (Linux `set_abs_position_params`): queried min/max instead of
+/// the nominal edges, the queried resolution, and fuzz 8 when the
+/// pad reports reduced filtering — plus only the buttons/tools
+/// its capability bits claim (Linux `set_input_params`).
+fn smoke_ps2_caps_synaptics_queried_geometry() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        abs,
+        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP},
+        evdev::{key, prop, EventType},
+        AxisInfo,
+    };
+    i8042_mouse::__reset_for_test();
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Synaptics,
+        psmouse::PsmouseProtocol::SynapticsAbsolute,
+    );
+    let hw = psmouse::SynapticsHw {
+        identity: 0x014708,
+        // Extended, 4 ext requests, submodel 0x47, middle button
+        // (bit 18), four buttons (bit 3), multifinger (bit 1),
+        // palm detect (bit 0).
+        capabilities: 0xC4470B,
+        // Reduced filtering (bit 10).
+        ext_cap_0c: 0x000400,
+        x_res: 85,
+        y_res: 94,
+        x_min: 1024,
+        x_max: 5112,
+        y_min: 2024,
+        y_max: 4832,
+        ..psmouse::SynapticsHw::default()
+    };
+    psmouse::set_synaptics_info_for_test(&hw);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    let ok = caps.abs_info(abs::ABS_X)
+        == Some(AxisInfo {
+            min: 1024,
+            max: 5112,
+            fuzz: 8,
+            flat: 0,
+            res: 85,
+        })
+        && caps.abs_info(abs::ABS_Y)
+            == Some(AxisInfo {
+                min: 2024,
+                max: 4832,
+                fuzz: 8,
+                flat: 0,
+                res: 94,
+            })
+        && caps.abs_info(abs::ABS_TOOL_WIDTH)
+            == Some(AxisInfo {
+                min: 0,
+                max: 15,
+                fuzz: 0,
+                flat: 0,
+                res: 0,
+            })
+        && [
+            key::BTN_LEFT,
+            key::BTN_RIGHT,
+            key::BTN_MIDDLE,
+            key::BTN_TOUCH,
+            key::BTN_TOOL_FINGER,
+            BTN_TOOL_DOUBLETAP,
+            BTN_TOOL_TRIPLETAP,
+            key::BTN_FORWARD,
+            key::BTN_BACK,
+        ]
+        .into_iter()
+        .all(|k| caps.has(EventType::Key, k))
+        && !caps.has(EventType::Abs, abs::ABS_MT_SLOT)
+        && !caps.has_prop(prop::BUTTONPAD);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("Synaptics caps must carry queried geometry/fuzz/palm/buttons");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_ps2_caps_synaptics_queried_geometry);
+
+/// A clickpad with no queried geometry advertises the nominal
+/// edges with no fuzz/resolution, only the left button, and the
+/// buttonpad property (Linux `set_input_params`); no palm width,
+/// no multi-finger tool keys.
+fn smoke_ps2_caps_synaptics_clickpad_nominal() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        abs,
+        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP},
+        evdev::{key, prop, EventType},
+        AxisInfo,
+    };
+    i8042_mouse::__reset_for_test();
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Synaptics,
+        psmouse::PsmouseProtocol::SynapticsAbsolute,
+    );
+    let hw = psmouse::SynapticsHw {
+        identity: 0x014708,
+        // Extended, 4 ext requests, submodel 0x47; no
+        // multifinger / palm / middle / four-button bits.
+        capabilities: 0xC04700,
+        // Clickpad (bit 20).
+        ext_cap_0c: 0x100000,
+        ..psmouse::SynapticsHw::default()
+    };
+    psmouse::set_synaptics_info_for_test(&hw);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    let ok = caps.abs_info(abs::ABS_X)
+        == Some(AxisInfo {
+            min: psmouse::SYN_X_MIN_NOMINAL,
+            max: psmouse::SYN_X_MAX_NOMINAL,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        })
+        && caps.abs_info(abs::ABS_Y)
+            == Some(AxisInfo {
+                min: psmouse::SYN_Y_MIN_NOMINAL,
+                max: psmouse::SYN_Y_MAX_NOMINAL,
+                fuzz: 0,
+                flat: 0,
+                res: 0,
+            })
+        && caps.abs_info(abs::ABS_TOOL_WIDTH).is_none()
+        && caps.has(EventType::Key, key::BTN_LEFT)
+        && caps.has(EventType::Key, key::BTN_TOUCH)
+        && caps.has(EventType::Key, key::BTN_TOOL_FINGER)
+        && !caps.has(EventType::Key, key::BTN_RIGHT)
+        && !caps.has(EventType::Key, key::BTN_MIDDLE)
+        && !caps.has(EventType::Key, key::BTN_FORWARD)
+        && !caps.has(EventType::Key, key::BTN_BACK)
+        && !caps.has(EventType::Key, BTN_TOOL_DOUBLETAP)
+        && !caps.has(EventType::Key, BTN_TOOL_TRIPLETAP)
+        && caps.has_prop(prop::BUTTONPAD);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("clickpad caps must be left-button-only with nominal ranges");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_ps2_caps_synaptics_clickpad_nominal);
+
+/// Synaptics relative mode gates the middle button on the
+/// queried middle-button bit — but a pad whose absolute-mode
+/// enablement failed never stored its queried words, so it
+/// keeps the psmouse-base middle button (Linux falls back to
+/// the base caps when Synaptics init fails).
+fn smoke_ps2_caps_synaptics_relative_middle_gating() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::evdev::{key, EventType};
+    // Phase 1: unqueried pad (no stored identity) → base buttons.
+    // `__reset_for_test` does not clear the psmouse queried words,
+    // so switch hardware away and back first — `set_detected`
+    // clears the Synaptics info for any other hardware.
+    i8042_mouse::__reset_for_test();
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Generic,
+        psmouse::PsmouseProtocol::Standard,
+    );
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Synaptics,
+        psmouse::PsmouseProtocol::Standard,
+    );
+    let caps = i8042_mouse::mouse_evdev_caps();
+    let phase1 = caps.has(EventType::Key, key::BTN_LEFT)
+        && caps.has(EventType::Key, key::BTN_RIGHT)
+        && caps.has(EventType::Key, key::BTN_MIDDLE);
+    // Phase 2: queried pad without the middle-button bit → no
+    // middle button (right button stays: not a clickpad).
+    i8042_mouse::__reset_for_test();
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Synaptics,
+        psmouse::PsmouseProtocol::Standard,
+    );
+    let hw = psmouse::SynapticsHw {
+        identity: 0x014708,
+        capabilities: 0xC04700,
+        ..psmouse::SynapticsHw::default()
+    };
+    psmouse::set_synaptics_info_for_test(&hw);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    let phase2 = caps.has(EventType::Key, key::BTN_LEFT)
+        && caps.has(EventType::Key, key::BTN_RIGHT)
+        && !caps.has(EventType::Key, key::BTN_MIDDLE);
+    i8042_mouse::__reset_for_test();
+    if !phase1 || !phase2 {
+        return TestResult::Fail("Synaptics relative middle button must follow queried state");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_ps2_caps_synaptics_relative_middle_gating
+);
+
+/// Elantech v2 caps (Linux `elantech_set_input_params`): the
+/// default resolution 31, `BTN_TOOL_QUADTAP`, the semi-MT
+/// property, and pressure/width when the firmware reports them.
+fn smoke_ps2_caps_elantech_v2() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        abs,
+        btn::BTN_TOOL_QUADTAP,
+        evdev::{key, prop, EventType},
+    };
+    i8042_mouse::__reset_for_test();
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Elantech,
+        psmouse::PsmouseProtocol::Elantech,
+    );
+    psmouse::set_elantech_info_for_test(&elantech_v2_info_for_test());
+    let caps = i8042_mouse::mouse_evdev_caps();
+    let ok = caps.abs_info(abs::ABS_X).map(|a| a.res) == Some(31)
+        && caps.abs_info(abs::ABS_Y).map(|a| a.res) == Some(31)
+        && caps.abs_info(abs::ABS_MT_POSITION_X).map(|a| a.res) == Some(31)
+        && caps.has(EventType::Key, BTN_TOOL_QUADTAP)
+        && caps.has_prop(prop::SEMI_MT)
+        && caps.has(EventType::Abs, abs::ABS_TOOL_WIDTH)
+        && caps.has(EventType::Key, key::BTN_RIGHT)
+        && !caps.has(EventType::Key, key::BTN_MIDDLE)
+        && !caps.has_prop(prop::BUTTONPAD);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("Elantech v2 caps must carry res 31, QUADTAP and SEMI_MT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_ps2_caps_elantech_v2);
+
+/// Elantech v3 caps (Linux `elantech_set_input_params`): no
+/// `BTN_TOOL_QUADTAP` and no semi-MT property — v3 is the one
+/// version Linux leaves out — with the queried ranges and the
+/// default resolution.
+fn smoke_ps2_caps_elantech_v3_no_quadtap() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        abs,
+        btn::BTN_TOOL_QUADTAP,
+        evdev::{key, prop, EventType},
+    };
+    i8042_mouse::__reset_for_test();
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Elantech,
+        psmouse::PsmouseProtocol::Elantech,
+    );
+    let info = psmouse::ElantechInfo {
+        hw_version: 3,
+        fw_version: 0x050000,
+        ic_version: 5,
+        x_max: 1200,
+        y_max: 800,
+        x_res: 31,
+        y_res: 31,
+        has_middle_button: false,
+        width: 0,
+        reports_pressure: true,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: false,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: false,
+        set_hw_resolution: true,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
+    };
+    psmouse::set_elantech_info_for_test(&info);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    let ok = caps.abs_info(abs::ABS_X).map(|a| (a.max, a.res)) == Some((1200, 31))
+        && !caps.has(EventType::Key, BTN_TOOL_QUADTAP)
+        && !caps.has_prop(prop::SEMI_MT)
+        && caps.has(EventType::Key, key::BTN_RIGHT)
+        && !caps.has_prop(prop::BUTTONPAD);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("Elantech v3 caps must not advertise QUADTAP or SEMI_MT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_ps2_caps_elantech_v3_no_quadtap);
+
+/// Elantech v4 buttonpad caps (Linux `elantech_set_input_params`):
+/// the queried resolution, `BTN_TOOL_QUADTAP`, pressure/width
+/// unconditionally, the `ABS_MT_TOUCH_MAJOR` range
+/// (`ETP_WMAX_V2 * width`), the buttonpad property, and no right
+/// button on a buttonpad.
+fn smoke_ps2_caps_elantech_v4_buttonpad() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        abs,
+        btn::BTN_TOOL_QUADTAP,
+        evdev::{key, prop, EventType},
+        AxisInfo,
+    };
+    i8042_mouse::__reset_for_test();
+    psmouse::set_detected(
+        psmouse::PsmouseHardware::Elantech,
+        psmouse::PsmouseProtocol::Elantech,
+    );
+    let info = psmouse::ElantechInfo {
+        hw_version: 4,
+        fw_version: 0x460f02,
+        ic_version: 6,
+        x_max: 1200,
+        y_max: 800,
+        x_res: 32,
+        y_res: 33,
+        has_middle_button: false,
+        width: 52,
+        reports_pressure: true,
+        crc_enabled: false,
+        buttonpad: true,
+        has_trackpoint: false,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: false,
+        set_hw_resolution: true,
+        bus: 0,
+        x_traces: 24,
+        y_traces: 12,
+        product_id: 0,
+    };
+    psmouse::set_elantech_info_for_test(&info);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    let ok = caps.abs_info(abs::ABS_X).map(|a| a.res) == Some(32)
+        && caps.abs_info(abs::ABS_Y).map(|a| a.res) == Some(33)
+        && caps.abs_info(abs::ABS_MT_TOUCH_MAJOR)
+            == Some(AxisInfo {
+                min: 0,
+                max: 780,
+                fuzz: 0,
+                flat: 0,
+                res: 0,
+            })
+        && caps.has(EventType::Key, BTN_TOOL_QUADTAP)
+        && caps.has(EventType::Abs, abs::ABS_MT_PRESSURE)
+        && caps.has_prop(prop::BUTTONPAD)
+        && !caps.has(EventType::Key, key::BTN_RIGHT)
+        && !caps.has(EventType::Key, key::BTN_MIDDLE);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("Elantech v4 buttonpad caps must match Linux v4 caps");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_ps2_caps_elantech_v4_buttonpad);
+
 /// Elantech tracking ids are monotonic per contact (Linux
 /// `input_mt_new_trkid`), not the slot index: a held contact
 /// keeps its id across reports, a lifted contact releases its
@@ -23033,6 +23450,69 @@ kernel_test_in!(
     "drivers/input",
     smoke_synaptics_enablement_skips_second_detect
 );
+
+/// Firmware v8.1 reports correct min coordinates even though it
+/// claims only 4 extended-capability requests (Linux
+/// `synaptics_resolution`: the min query fires when
+/// `SYN_ID_FULL(identity) == 0x801`). The max query still needs
+/// 5+ requests, so `x_max`/`y_max` stay 0 here and the caps fall
+/// back to the nominal edges for the max side only.
+fn smoke_synaptics_min_coords_v81_exception() -> TestResult {
+    use crate::psmouse;
+    // Replies, in order: detect GETINFO, identify (v8.1), model,
+    // firmware, board (modes), capabilities (4 ext requests),
+    // ext caps, ext caps 0x0c (min-dimensions bit), resolution,
+    // min coordinates.
+    let replies = [
+        0x05, 0x47, 0x04, // detect: byte 1 == 0x47 → Synaptics
+        0x01, 0x47, 0x08, // identify: minor 1, major 8 → 0x801
+        0x01, 0x00, 0x80, // model: sensor 1, NEWABS (bit 7)
+        0x00, 0x07, 0x05, // firmware 0x000705
+        0x39, 0x47, 0x00, // modes: board id 0xE47 (MEXT bit clear)
+        0xC0, 0x47, 0x00, // caps: extended, 4 ext requests, submodel 0x47
+        0x00, 0x00, 0x00, // ext caps: none
+        0x00, 0x20, 0x00, // ext caps 0x0c: min-dimensions bit
+        85, 0x80, 94, // resolution: 85 x 94 units/mm
+        0x20, 0x00, 0x40, // min coords: x 1024, y 2048
+    ];
+    let mut fake = FakePs2::new(&replies);
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on a v8.1 pad");
+    }
+    let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("enablement must succeed on a v8.1 pad"),
+    };
+    if hw.x_min != 1024 || hw.y_min != 2048 {
+        return TestResult::Fail("v8.1 min coordinates must be queried (1024/2048)");
+    }
+    if hw.x_max != 0 || hw.y_max != 0 {
+        return TestResult::Fail("max coordinates must stay unqueried with 4 ext requests");
+    }
+    if hw.x_res != 85 || hw.y_res != 94 {
+        return TestResult::Fail("resolution decode wrong");
+    }
+    // Exact wire: detect, then one sliced query + GETINFO per
+    // query (identify 0x00, model 0x03, firmware 0x0a, modes
+    // 0x01, caps 0x02, ext caps 0x09, ext caps 0x0c, resolution
+    // 0x08, min coords 0x0f — no max-coords query), then the mode
+    // set (sliced 0xC5 + SETRATE 0x14).
+    let mut want = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        want.extend_from_slice(&[0xE8, 0x00]);
+    }
+    want.push(0xE9);
+    for q in [0x00, 0x03, 0x0a, 0x01, 0x02, 0x09, 0x0c, 0x08, 0x0f] {
+        want.extend_from_slice(&syn_query_wire(q));
+    }
+    want.extend_from_slice(&syn_query_wire(0xC5)[..9]);
+    want.extend_from_slice(&[0xF3, 0x14]);
+    if fake.sent != want {
+        return TestResult::Fail("v8.1 query/mode wire sequence wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_min_coords_v81_exception);
 
 fn smoke_synaptics_mode_byte_table() -> TestResult {
     use crate::psmouse::{synaptics_mode_byte, SynapticsHw};
