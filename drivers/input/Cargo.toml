@@ -24,6 +24,7 @@ narf-drivers-i2c    = { path = "../i2c" }
 narf-drivers-gpio   = { path = "../gpio" }
 narf-hid            = { path = "../../hid" }
 narf-filesystem     = { path = "../../filesystem" }
+narf-firmware-smbios = { path = "../../firmware/smbios" }
 narf-scheduler      = { path = "../../scheduler" }
 narf-aml            = { path = "../../aml" }
 narf-console        = { path = "../../console" }
@@ -35,7 +36,6 @@ narf-bus            = { path = "../../bus" }
 narf-driver-runtime = { path = "../runtime" }
 narf-power          = { path = "../../power" }
 narf-memory         = { path = "../../memory" }
-narf-firmware-smbios = { path = "../../firmware/smbios" }
 async-trait         = "0.1"
 
 [lints]

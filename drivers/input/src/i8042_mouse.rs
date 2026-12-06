@@ -97,6 +97,12 @@
 //!      Elantech match claims the device outright and must see no
 //!      further probes. On success the pad streams 6-byte absolute
 //!      packets; on any failure it stays a 3-byte relative mouse.
+//!      Before enablement the PNP/DMI quirk inputs are collected
+//!      (see `PsmouseQuirkInputs`): the quirk table overrides the
+//!      queried axis ranges and flags (ForcePad / TopButtonPad /
+//!      Cr-48), the Toshiba KBC cap lowers the rate the mode byte
+//!      is composed from, and an OLPC XO skips absolute
+//!      enablement entirely (relative force).
 //!   6. Restore the sample rate to 100 (the knocks leave it at 80,
 //!      or 40 after the Explorer tilt knock; Linux
 //!      `psmouse_initialize` does the same, after the protocol is
@@ -180,11 +186,14 @@ use narf_input::{
 };
 
 extern crate alloc;
+use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use crate::alps::{self, AlpsDecode, AlpsDecoder, AlpsEvent, AlpsFields, AlpsProtocol};
 use crate::i8042::{PS2_CMD, PS2_DATA, PS2_STATUS};
 use crate::psmouse::{self, Ps2Transport};
+use crate::psmouse_quirks::{self, DmiSystem};
 
 const STATUS_INPUT_FULL: u8 = 1 << 1;
 
@@ -1052,6 +1061,114 @@ impl Ps2Transport for AuxTransport {
     }
 }
 
+/// The PNP/DMI inputs for the Synaptics quirk table (issue
+/// #2841; Linux `psmouse_matches_pnp_id` + `dmi_check_system`).
+/// Collected once per bring-up in [`enable_mouse_channel`]
+/// (init and resume share the path) and threaded into the
+/// Synaptics enablement, the rate restore, and the OLPC guard.
+/// Both sources are best-effort: no ACPI PNP0F13 node, or no
+/// SMBIOS Type 1 record, means the corresponding quirks simply
+/// do not match — the pad still comes up unquirked.
+struct PsmouseQuirkInputs {
+    /// Serio PNP firmware id, Linux-shaped (`"PNP: LEN0033
+    /// PNP0f13"`); empty when the AUX port has no ACPI node.
+    pnp_firmware_id: String,
+    /// SMBIOS Type 1 manufacturer (`DMI_SYS_VENDOR`).
+    dmi_sys_vendor: String,
+    /// SMBIOS Type 1 product name (`DMI_PRODUCT_NAME`).
+    dmi_product_name: String,
+    /// SMBIOS Type 1 version (`DMI_PRODUCT_VERSION`).
+    dmi_product_version: String,
+}
+
+impl PsmouseQuirkInputs {
+    /// Read both quirk sources from the firmware tables.
+    fn collect() -> Self {
+        Self {
+            pnp_firmware_id: collect_psmouse_pnp_firmware_id(),
+            dmi_sys_vendor: read_dmi_string(|sys| &sys.manufacturer),
+            dmi_product_name: read_dmi_string(|sys| &sys.product_name),
+            dmi_product_version: read_dmi_string(|sys| &sys.version),
+        }
+    }
+
+    /// The DMI strings as a `DmiSystem` for the quirk matchers.
+    fn dmi(&self) -> DmiSystem<'_> {
+        DmiSystem {
+            sys_vendor: &self.dmi_sys_vendor,
+            product_name: &self.dmi_product_name,
+            product_version: &self.dmi_product_version,
+        }
+    }
+
+    /// OLPC XO detection (Linux `broken_olpc_ec`): absolute mode
+    /// stays off on these machines.
+    fn is_olpc_xo(&self) -> bool {
+        psmouse_quirks::is_olpc_xo(&self.dmi())
+    }
+
+    /// The Synaptics report rate for this machine (Toshiba KBC
+    /// cap — see `psmouse_quirks::synaptics_effective_rate`).
+    fn effective_synaptics_rate(&self, requested_rate: u32) -> u32 {
+        psmouse_quirks::synaptics_effective_rate(requested_rate, &self.dmi())
+    }
+}
+
+/// The serio PNP firmware id of the PS/2 AUX port (Linux
+/// `serio->firmware_id`, e.g. `"PNP: SYN3014 PNP0f13"`): the
+/// `_HID` + `_CID` of the ACPI device whose `_HID` is `PNP0F13`
+/// — the BIOS lists the touchpad's own PNP ID as a compatible ID
+/// of the PS/2 port device, which is how Linux sees it. The HID
+/// comparison is case-insensitive (`_HID` may be stored as the
+/// integer EISA form, which decodes uppercase, or as a string in
+/// either case). Empty when no PNP0F13 node exists (QEMU's DSDT
+/// has one, but a device-tree / FDT boot has no ACPI at all).
+fn collect_psmouse_pnp_firmware_id() -> String {
+    let mut ids: Vec<String> = Vec::new();
+    let push_id = |id: &str, ids: &mut Vec<String>| {
+        if !id.is_empty() && !ids.iter().any(|seen| seen.eq_ignore_ascii_case(id)) {
+            ids.push(String::from(id));
+        }
+    };
+    narf_aml::for_each_device(|node| {
+        let Some(hid) = narf_aml::device_hid(&node.path) else {
+            return;
+        };
+        if !hid.eq_ignore_ascii_case("PNP0F13") {
+            return;
+        }
+        push_id(&hid, &mut ids);
+        for cid in narf_aml::device_cids(&node.path) {
+            push_id(&cid, &mut ids);
+        }
+    });
+    if ids.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("PNP: ");
+    for (i, id) in ids.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(id);
+    }
+    out
+}
+
+/// One SMBIOS Type 1 string (Linux `dmi_get_system_info`),
+/// via the firmware SMBIOS tables (same source as
+/// `drivers/platform`'s `read_dmi`). Empty when the tables are
+/// not parsed yet or carry no such record.
+fn read_dmi_string(pick: impl Fn(&narf_firmware_smbios::SmbiosSystem) -> &[u8; 64]) -> String {
+    let mut sys = [narf_firmware_smbios::SmbiosSystem::ZERO];
+    if narf_firmware_smbios::copy_system(&mut sys) == 0 {
+        return String::new();
+    }
+    let bytes = pick(&sys[0]);
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).trim().into()
+}
+
 /// Re-enable the AUX (mouse) channel: enable AUX, restore the
 /// AUX-IRQ config, probe GETID and set defaults, negotiate the
 /// protocol, restore the sample rate, attempt Synaptics
@@ -1132,6 +1249,12 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
     }
     let mut reporting_ok = true;
 
+    // Quirk inputs for steps 4c/4d (issue #2841): the PNP
+    // firmware id of the AUX port plus the DMI system strings.
+    // Collected once here so init and resume agree; both sources
+    // are best-effort (missing tables → no quirks match).
+    let quirks = PsmouseQuirkInputs::collect();
+
     if reporting_ok {
         // 4b. Negotiate the protocol: Synaptics/ALPS/Elantech
         // vendor probes, a reset to defaults, then the
@@ -1163,35 +1286,55 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         // a 3-byte relative mouse — the packet parser keys off the
         // negotiated length, so a failed enablement can never
         // corrupt the stream.
-        match psmouse::synaptics_enable_absolute(&mut AuxTransport, psmouse::SYNAPTICS_RATE) {
-            Ok(hw) => {
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  i8042-mouse: Synaptics pad: model {:#08x} fw {:#08x} caps {:#08x} mode {:#04x}",
-                    hw.model_id, hw.firmware_id, hw.capabilities, hw.mode,
-                );
-                psmouse::set_detected(
-                    psmouse::PsmouseHardware::Synaptics,
-                    psmouse::PsmouseProtocol::SynapticsAbsolute,
-                );
-                // The IRQ path needs the queried words (AGM /
-                // multifinger) for the `w == 2` decode and the
-                // semi-MT report; `init()` reads them back for
-                // the evdev caps below.
-                psmouse::set_synaptics_info(&hw);
-                STATE.syn_pkt_type.store(
-                    psmouse::SynapticsPktType::initial(hw.newabs) as u8,
-                    Ordering::Release,
-                );
-            }
-            Err(e) => {
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    narf_console::Writer,
-                    "  i8042-mouse: Synaptics enablement failed ({:?}); staying relative",
-                    e,
-                );
+        //
+        // OLPC XO (issue #2841): absolute-mode packet spew
+        // overloads the EC and keyboard presses get missed, so the
+        // pad stays in relative mode (Linux `broken_olpc_ec` in
+        // `synaptics_setup_ps2`). The quirk table (min/max,
+        // ForcePad / TopButtonPad / Cr-48 flags, Toshiba rate cap)
+        // is applied inside the enablement.
+        if quirks.is_olpc_xo() {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i8042-mouse: OLPC XO detected, forcing relative protocol",
+            );
+        } else {
+            match psmouse::synaptics_enable_absolute_with_quirks(
+                &mut AuxTransport,
+                psmouse::SYNAPTICS_RATE,
+                &quirks.pnp_firmware_id,
+                &quirks.dmi(),
+            ) {
+                Ok(hw) => {
+                    use core::fmt::Write as _;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  i8042-mouse: Synaptics pad: model {:#08x} fw {:#08x} caps {:#08x} mode {:#04x}",
+                        hw.model_id, hw.firmware_id, hw.capabilities, hw.mode,
+                    );
+                    psmouse::set_detected(
+                        psmouse::PsmouseHardware::Synaptics,
+                        psmouse::PsmouseProtocol::SynapticsAbsolute,
+                    );
+                    // The IRQ path needs the queried words (AGM /
+                    // multifinger) for the `w == 2` decode and the
+                    // semi-MT report; `init()` reads them back for
+                    // the evdev caps below.
+                    psmouse::set_synaptics_info(&hw);
+                    STATE.syn_pkt_type.store(
+                        psmouse::SynapticsPktType::initial(hw.newabs) as u8,
+                        Ordering::Release,
+                    );
+                }
+                Err(e) => {
+                    use core::fmt::Write as _;
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  i8042-mouse: Synaptics enablement failed ({:?}); staying relative",
+                        e,
+                    );
+                }
             }
         }
     }
@@ -1221,7 +1364,19 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
                 | psmouse::PsmouseProtocol::Elantech
                 | psmouse::PsmouseProtocol::SynapticsAbsolute
         ) {
-            let _ = aux_send_param(psmouse::CMD_SET_RATE, psmouse::RESTORE_RATE);
+            // Toshiba KBC cap (issue #2841): on a Toshiba machine
+            // with a Synaptics pad the restore rate is 40 pps, not
+            // 100 — the KBC drops Synaptics data at full rate
+            // (Linux `impaired_toshiba_kbc`). Other hardware keeps
+            // the 100 pps restore. A Synaptics absolute pad never
+            // reaches this wire set — its rate is governed by the
+            // mode byte, which the quirk already caps.
+            let restore_rate = if psmouse::hardware() == psmouse::PsmouseHardware::Synaptics {
+                quirks.effective_synaptics_rate(psmouse::RESTORE_RATE as u32) as u8
+            } else {
+                psmouse::RESTORE_RATE
+            };
+            let _ = aux_send_param(psmouse::CMD_SET_RATE, restore_rate);
         }
         if !matches!(
             proto,
@@ -1450,6 +1605,25 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 );
                 caps.add_key(BTN_TOOL_QUADTAP);
                 caps.add_key(BTN_TOOL_QUINTTAP);
+            } else if psmouse::syn_cap_adv_gesture(psmouse::synaptics_ext_cap_0c())
+                && psmouse::synaptics_cr48_profile_sensor()
+            {
+                // Cr-48 profile sensor (issue #2841; Linux
+                // `set_input_params`): an AGM pad on a Cr-48
+                // reports tracked full-MT, so it advertises
+                // per-contact `ABS_MT_PRESSURE` like an
+                // image-sensor pad — but no 4th/5th-finger tool
+                // keys (those are image-sensor-only in Linux).
+                caps.add_abs_info(
+                    abs::ABS_MT_PRESSURE,
+                    AxisInfo {
+                        min: 0,
+                        max: 255,
+                        fuzz: 0,
+                        flat: 0,
+                        res: 0,
+                    },
+                );
             }
             *SYNAPTICS_MT.lock() = Some(MtEvdevState::new(2));
         }
@@ -2511,8 +2685,20 @@ fn decode_absolute_packet() {
         // semi-MT slots (Linux `synaptics_report_semi_mt_data`).
         // The MT frame owns ABS_X/Y + BTN_TOUCH + buttons; the
         // legacy bridge below still runs on the SGM position.
+        //
+        // Cr-48 profile sensor (issue #2841): the sensor tracks
+        // contacts well enough for the tracked full-MT report
+        // instead (Linux `synaptics_process_packet`:
+        // `cr48_profile_sensor` → `synaptics_report_mt_data`),
+        // with the AGM finger count. The image-MT dispatch reuses
+        // the SGM + AGM packet state, so no new slot code is
+        // needed — only the routing changes.
         let num_fingers = psmouse::synaptics_num_fingers(&hw, psmouse::synaptics_capabilities());
-        dispatch_synaptics_semi_mt(&hw, num_fingers);
+        if psmouse::synaptics_cr48_profile_sensor() {
+            dispatch_synaptics_image_mt(&hw, num_fingers);
+        } else {
+            dispatch_synaptics_semi_mt(&hw, num_fingers);
+        }
     } else {
         // BTN_TOUCH hysteresis: asserts when `z > 30`, releases
         // when `z < 25`; between the thresholds the state holds.

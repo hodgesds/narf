@@ -62,6 +62,14 @@
 //!   `synaptics_mode_cmd` (sliced mode byte + `SETRATE(0x14)`).
 //!   A negotiated pad runs 6-byte absolute packets reporting `ABS_X` /
 //!   `ABS_Y` / `ABS_PRESSURE` + `BTN_TOUCH` (see `i8042_mouse`).
+//! * Synaptics PNP/DMI *quirks* — [`crate::psmouse_quirks`]: the
+//!   `min_max_pnpid_table`, ForcePad / TopButtonPad PNP-ID tables
+//!   and the Toshiba / OLPC / Cr-48 DMI tables from Linux
+//!   `synaptics.c`, applied by
+//!   [`synaptics_enable_absolute_with_quirks`] (quirked axis
+//!   ranges, ForcePad / TopButtonPad / Cr-48 flags, Toshiba 40 pps
+//!   rate cap); the OLPC relative-force lives in `i8042_mouse`,
+//!   which skips absolute enablement on an OLPC XO.
 //! * Elantech touchpad *detection* + absolute mode (v1–v4) —
 //!   the magic knock from Linux `elantech_detect`
 //!   (`drivers/input/mouse/elantech.c`): `RESET_DIS`, `DISABLE`,
@@ -153,7 +161,7 @@
 //!   OLDABS).
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU16, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 
 use narf_console::Writer;
 
@@ -664,6 +672,16 @@ pub fn set_protocol_for_test(proto: PsmouseProtocol) {
 static SYNAPTICS_CAPABILITIES: AtomicU32 = AtomicU32::new(0);
 static SYNAPTICS_EXT_CAP_0C: AtomicU32 = AtomicU32::new(0);
 static SYNAPTICS_X_RES: AtomicU32 = AtomicU32::new(0);
+/// Cr-48 profile sensor flag of the negotiated Synaptics pad
+/// (Linux `cr48_profile_sensor`; see `psmouse_quirks`).
+static SYNAPTICS_CR48_PROFILE_SENSOR: AtomicBool = AtomicBool::new(false);
+/// ForcePad flag of the negotiated Synaptics pad (Linux
+/// `priv->is_forcepad`; see `psmouse_quirks`).
+static SYNAPTICS_IS_FORCEPAD: AtomicBool = AtomicBool::new(false);
+/// TopButtonPad flag of the negotiated Synaptics pad (Linux
+/// `psmouse_matches_pnp_id(psmouse, topbuttonpad_pnp_ids)`; see
+/// `psmouse_quirks`).
+static SYNAPTICS_IS_TOPBUTTONPAD: AtomicBool = AtomicBool::new(false);
 
 /// Queried capabilities word of the negotiated Synaptics pad
 /// (0 when no Synaptics pad was negotiated).
@@ -685,6 +703,25 @@ pub fn synaptics_x_res() -> u32 {
     SYNAPTICS_X_RES.load(Ordering::Acquire)
 }
 
+/// Cr-48 profile-sensor flag of the negotiated Synaptics pad
+/// (`false` when no Synaptics pad was negotiated, or when the
+/// pad is not on a Cr-48).
+pub fn synaptics_cr48_profile_sensor() -> bool {
+    SYNAPTICS_CR48_PROFILE_SENSOR.load(Ordering::Acquire)
+}
+
+/// ForcePad flag of the negotiated Synaptics pad (`false` when
+/// no Synaptics pad was negotiated).
+pub fn synaptics_is_forcepad() -> bool {
+    SYNAPTICS_IS_FORCEPAD.load(Ordering::Acquire)
+}
+
+/// TopButtonPad flag of the negotiated Synaptics pad (`false`
+/// when no Synaptics pad was negotiated).
+pub fn synaptics_is_topbuttonpad() -> bool {
+    SYNAPTICS_IS_TOPBUTTONPAD.load(Ordering::Acquire)
+}
+
 /// Record the negotiated Synaptics hardware. Called from
 /// `i8042_mouse` right after a successful
 /// [`synaptics_enable_absolute`]; the IRQ path reads it back via
@@ -693,6 +730,9 @@ pub fn set_synaptics_info(hw: &SynapticsHw) {
     SYNAPTICS_CAPABILITIES.store(hw.capabilities, Ordering::Release);
     SYNAPTICS_EXT_CAP_0C.store(hw.ext_cap_0c, Ordering::Release);
     SYNAPTICS_X_RES.store(hw.x_res, Ordering::Release);
+    SYNAPTICS_CR48_PROFILE_SENSOR.store(hw.cr48_profile_sensor, Ordering::Release);
+    SYNAPTICS_IS_FORCEPAD.store(hw.is_forcepad, Ordering::Release);
+    SYNAPTICS_IS_TOPBUTTONPAD.store(hw.is_topbuttonpad, Ordering::Release);
 }
 
 /// Test-only: install Synaptics info directly (lets packet
@@ -706,6 +746,9 @@ fn clear_synaptics_info() {
     SYNAPTICS_CAPABILITIES.store(0, Ordering::Release);
     SYNAPTICS_EXT_CAP_0C.store(0, Ordering::Release);
     SYNAPTICS_X_RES.store(0, Ordering::Release);
+    SYNAPTICS_CR48_PROFILE_SENSOR.store(false, Ordering::Release);
+    SYNAPTICS_IS_FORCEPAD.store(false, Ordering::Release);
+    SYNAPTICS_IS_TOPBUTTONPAD.store(false, Ordering::Release);
 }
 
 // ── Elantech negotiated info ──────────────────────────────────────────────
@@ -1183,6 +1226,17 @@ pub struct SynapticsHw {
     pub newabs: bool,
     /// Mode byte actually programmed (Linux `priv->mode`).
     pub mode: u8,
+    /// ForcePad (no physical buttons; Linux `priv->is_forcepad`,
+    /// PNP-ID detected — see `psmouse_quirks`).
+    pub is_forcepad: bool,
+    /// TopButtonPad (clickpad whose top edge is buttons; Linux
+    /// `psmouse_matches_pnp_id(psmouse, topbuttonpad_pnp_ids)` —
+    /// see `psmouse_quirks`).
+    pub is_topbuttonpad: bool,
+    /// Cr-48 profile sensor (Linux `cr48_profile_sensor`, DMI
+    /// detected — see `psmouse_quirks`): the pad takes the tracked
+    /// full-MT report instead of semi-MT.
+    pub cr48_profile_sensor: bool,
 }
 
 /// Why absolute-mode enablement failed. Any failure leaves the pad
@@ -1394,11 +1448,37 @@ pub fn synaptics_mode_byte(hw: &SynapticsHw, rate: u32) -> u8 {
 /// the caller sends Enable `0xF4` afterwards to start the 6-byte
 /// packet stream). On any error the pad stays in relative mode
 /// and the caller keeps the 3-byte protocol.
+///
+/// No quirks are applied: the PNP firmware id is unknown and the
+/// DMI strings are empty. Callers that know the machine (see
+/// `i8042_mouse`) use [`synaptics_enable_absolute_with_quirks`]
+/// instead.
 pub fn synaptics_enable_absolute<T: Ps2Transport>(
     t: &mut T,
     rate: u32,
 ) -> Result<SynapticsHw, SynapticsEnableError> {
+    synaptics_enable_absolute_with_quirks(t, rate, "", &crate::psmouse_quirks::DmiSystem::default())
+}
+
+/// Full absolute-mode enablement with the PNP/DMI quirks (issue
+/// #2841; Linux `__synaptics_init` + `synaptics_init_ps2`):
+/// query hardware → apply the quirk table
+/// ([`crate::psmouse_quirks::apply_synaptics_quirks`]) → set the
+/// absolute mode byte from the quirked rate (Toshiba KBC cap —
+/// see `psmouse_quirks::synaptics_effective_rate`).
+///
+/// Precondition and failure behaviour are the same as
+/// [`synaptics_enable_absolute`]. The detect is NOT repeated
+/// here: it already ran inside [`negotiate_protocol`].
+pub fn synaptics_enable_absolute_with_quirks<T: Ps2Transport>(
+    t: &mut T,
+    rate: u32,
+    pnp_firmware_id: &str,
+    dmi: &crate::psmouse_quirks::DmiSystem<'_>,
+) -> Result<SynapticsHw, SynapticsEnableError> {
     let mut hw = synaptics_query_hardware(t)?;
+    crate::psmouse_quirks::apply_synaptics_quirks(&mut hw, pnp_firmware_id, dmi);
+    let rate = crate::psmouse_quirks::synaptics_effective_rate(rate, dmi);
     let mode = synaptics_mode_byte(&hw, rate);
     if !synaptics_mode_cmd(t, mode) {
         // Best-effort: force the pad back to relative mode so a

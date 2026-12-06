@@ -41,6 +41,26 @@ stream and `BTN_RIGHT` is cleared from the advertised keys. The v1 middle
 bit is deliberately not reported: it is the p3 parity bit, and aliasing it
 would flicker a middle press on every other packet.
 
+PS/2 Synaptics PNP/DMI quirks (issue #2841, Linux v7.4-rc5
+`drivers/input/mouse/synaptics.c` / `psmouse-base.c` /
+`drivers/firmware/dmi_scan.c`): at PS/2 bring-up the driver collects
+the AUX port's PNP firmware id (`"PNP: <HID> <CID>..."` from the
+`PNP0F13` ACPI node's `_HID` + `_CID`) and the SMBIOS Type 1
+manufacturer / product name / version, then applies Linux's quirk
+tables — the min/max PNP-ID table (Lenovo `LEN00xx` / `LEN20xx`
+rows, first match wins, board-ID ranged), the ForcePad and
+TopButtonPad PNP-ID tables, and the Toshiba / OLPC / Cr-48 DMI
+tables (substring match per field). A quirked pad reports the
+table's axis ranges instead of its queried ones; a Toshiba machine
+caps the Synaptics report rate at 40 pps (mode byte and rate
+restore); an OLPC XO stays in relative mode (absolute enablement
+skipped); a Cr-48 AGM pad takes the tracked full-MT report with
+per-contact `ABS_MT_PRESSURE` instead of the semi-MT report. When
+either firmware source is absent its quirks simply do not match
+and the pad comes up unquirked. The SMBus PNP-ID table and the
+InterTouch blocklist are out of scope: NARF does no SMBus
+InterTouch bring-up through the PS/2 path.
+
 Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
 `i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
 GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ
