@@ -2876,12 +2876,14 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
     // edges both need it; the ring events below are produced
     // regardless).
     let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
-    // SAFETY: same as `dispatch_packet_to_evdev` — the Arc
-    // is held alive in `MOUSE_EVDEV_NODE`.
     let node: Option<&DeviceNode> = if raw.is_null() {
         None
     } else {
-        Some(unsafe { &*raw })
+        // SAFETY: `raw` is the `Arc::as_ptr` of the node stored once in `init()`
+        // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
+        // so the pointee outlives this borrow. Non-null checked in the `if` above.
+        let node_ref: &DeviceNode = unsafe { &*raw };
+        Some(node_ref)
     };
     if let Some(node_ref) = node {
         if let Some(mt) = alps.mt.as_mut() {
@@ -2989,12 +2991,14 @@ fn emit_relative(
     STATE.rel_dy_acc.fetch_add(dy, Ordering::Relaxed);
     narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
     let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
-    // SAFETY: same as `dispatch_packet_to_evdev` — the Arc
-    // is held alive in `MOUSE_EVDEV_NODE`.
     let node: Option<&DeviceNode> = if raw.is_null() {
         None
     } else {
-        Some(unsafe { &*raw })
+        // SAFETY: `raw` is the `Arc::as_ptr` of the node stored once in `init()`
+        // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
+        // so the pointee outlives this borrow. Non-null checked in the `if` above.
+        let node_ref: &DeviceNode = unsafe { &*raw };
+        Some(node_ref)
     };
     let merged = report_alps_buttons(alps, node, None, Some(stick), None);
     out.push(InputEvent::Pointer(PointerEvent {

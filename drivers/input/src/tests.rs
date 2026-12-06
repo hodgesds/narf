@@ -13515,7 +13515,7 @@ mod alps_smokes {
     }
 
     /// Arm one ALPS protocol for the emit fixtures (fresh decoder
-    /// + MT emitter, exactly as `set_alps_protocol` does in
+    /// plus MT emitter, exactly as `set_alps_protocol` does in
     /// production) and attach the evdev node. Returns the
     /// `(device id, reader)` pair the test must tear down.
     fn alps_emit_setup(
