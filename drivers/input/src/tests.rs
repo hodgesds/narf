@@ -711,6 +711,8 @@ fn elantech_v2_info_for_test() -> crate::psmouse::ElantechInfo {
         has_trackpoint: false,
         samples_1: 0,
         jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
     }
 }
 
@@ -1055,6 +1057,8 @@ fn smoke_i8042_mouse_elantech_v1_jumpy_discards_first_two() -> TestResult {
         has_trackpoint: false,
         samples_1: 0,
         jumpy_cursor: true,
+        has_rocker: false,
+        has_middle_button: false,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::ElantechV1, &info);
 
@@ -1114,6 +1118,8 @@ fn smoke_i8042_mouse_elantech_v4_head_motion_status() -> TestResult {
         has_trackpoint: false,
         samples_1: 0,
         jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
 
@@ -1200,6 +1206,8 @@ fn smoke_i8042_mouse_elantech_v3_head_tail_pair() -> TestResult {
         has_trackpoint: false,
         samples_1: 0,
         jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
 
@@ -1238,6 +1246,236 @@ kernel_test_in!(
     "drivers/input",
     smoke_i8042_mouse_elantech_v3_head_tail_pair
 );
+
+/// Elantech button caps follow Linux `elantech_set_input_params`
+/// (+ `elantech_set_buttonpad_prop`): BTN_RIGHT is cleared on a
+/// buttonpad (hw v3/v4 only), BTN_MIDDLE only when the model has
+/// one, and the v1 rocker keys only on old firmware with the
+/// capability bit.
+fn smoke_i8042_mouse_elantech_button_caps() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::{ElantechInfo, PsmouseProtocol};
+    use narf_input::evdev::{key, prop, EventType};
+    let caps_for = |info: &ElantechInfo, proto: PsmouseProtocol| {
+        i8042_mouse::__reset_for_test();
+        i8042_mouse::set_elantech_for_test(proto, info);
+        i8042_mouse::mouse_evdev_caps()
+    };
+    let has = |caps: &narf_input::evdev::DeviceCaps, code: u16| caps.has(EventType::Key, code);
+    // v2, no middle button: left + right, no middle, no rocker.
+    let caps = caps_for(&elantech_v2_info_for_test(), PsmouseProtocol::Elantech);
+    if !has(&caps, key::BTN_LEFT)
+        || !has(&caps, key::BTN_RIGHT)
+        || has(&caps, key::BTN_MIDDLE)
+        || has(&caps, key::BTN_FORWARD)
+        || has(&caps, key::BTN_BACK)
+        || caps.has_prop(prop::BUTTONPAD)
+    {
+        return TestResult::Fail("v2 caps must be left + right only");
+    }
+    // v2 with a middle button: BTN_MIDDLE appears.
+    let mut info = elantech_v2_info_for_test();
+    info.has_middle_button = true;
+    let caps = caps_for(&info, PsmouseProtocol::Elantech);
+    if !has(&caps, key::BTN_MIDDLE) {
+        return TestResult::Fail("middle-button model must advertise BTN_MIDDLE");
+    }
+    // v2 buttonpad: BUTTONPAD prop set, but BTN_RIGHT stays —
+    // the buttonpad clear is hw v3/v4 only in Linux.
+    let mut info = elantech_v2_info_for_test();
+    info.buttonpad = true;
+    let caps = caps_for(&info, PsmouseProtocol::Elantech);
+    if !caps.has_prop(prop::BUTTONPAD) || !has(&caps, key::BTN_RIGHT) {
+        return TestResult::Fail("v2 buttonpad must keep BTN_RIGHT advertised");
+    }
+    // v3 buttonpad: BUTTONPAD prop set, BTN_RIGHT cleared.
+    let mut info = elantech_v2_info_for_test();
+    info.hw_version = 3;
+    info.buttonpad = true;
+    let caps = caps_for(&info, PsmouseProtocol::Elantech);
+    if !caps.has_prop(prop::BUTTONPAD) || has(&caps, key::BTN_RIGHT) {
+        return TestResult::Fail("v3 buttonpad must clear BTN_RIGHT");
+    }
+    // v1 rocker: old firmware + cap -> forward/back advertised.
+    let info = ElantechInfo {
+        hw_version: 1,
+        fw_version: 0x010000,
+        ic_version: 1,
+        x_max: 544,
+        y_max: 352,
+        width: 0,
+        reports_pressure: false,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: false,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: true,
+        has_middle_button: false,
+    };
+    let caps = caps_for(&info, PsmouseProtocol::ElantechV1);
+    if !has(&caps, key::BTN_FORWARD) || !has(&caps, key::BTN_BACK) {
+        return TestResult::Fail("v1 rocker pad must advertise forward/back");
+    }
+    // New firmware: same cap, no rocker keys (the bits are
+    // finger count there).
+    let mut info = info;
+    info.fw_version = 0x020022;
+    let caps = caps_for(&info, PsmouseProtocol::ElantechV1);
+    if has(&caps, key::BTN_FORWARD) || has(&caps, key::BTN_BACK) {
+        return TestResult::Fail("v1 new-fw must not advertise rocker keys");
+    }
+    // Old firmware without the cap: no rocker keys either.
+    let mut info = info;
+    info.fw_version = 0x010000;
+    info.has_rocker = false;
+    let caps = caps_for(&info, PsmouseProtocol::ElantechV1);
+    if has(&caps, key::BTN_FORWARD) || has(&caps, key::BTN_BACK) {
+        return TestResult::Fail("v1 without the rocker cap must not advertise it");
+    }
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_mouse_elantech_button_caps);
+
+/// The v2 fixture packet sets byte 0 bit 2 (the middle-button bit
+/// in Linux's `psmouse_report_standard_buttons`): without
+/// `has_middle_button` no BTN_MIDDLE event may reach evdev; with
+/// it the press edge must arrive.
+fn smoke_i8042_mouse_elantech_middle_gated_irq() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::PsmouseProtocol;
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = elantech_attach_evdev_for_test();
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &elantech_v2_info_for_test());
+    for b in [0x55u8, 0xA3, 0xE8, 0x12, 0xB1, 0x0C] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Key, key::BTN_LEFT, 1)
+        || has(EventType::Key, key::BTN_MIDDLE, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        return TestResult::Fail("v2 packet without a middle button must not emit BTN_MIDDLE");
+    }
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = elantech_attach_evdev_for_test();
+    let mut info = elantech_v2_info_for_test();
+    info.has_middle_button = true;
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
+    for b in [0x55u8, 0xA3, 0xE8, 0x12, 0xB1, 0x0C] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Key, key::BTN_LEFT, 1)
+        || !has(EventType::Key, key::BTN_MIDDLE, 1)
+        || !has(EventType::Abs, abs::ABS_X, 1000)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        return TestResult::Fail("v2 packet with a middle button must emit BTN_MIDDLE");
+    }
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_mouse_elantech_middle_gated_irq);
+
+/// v1 rocker through the IRQ path: rocker press -> BTN_FORWARD 1
+/// with exactly one SYN; rocker release (same finger, same
+/// position) -> BTN_FORWARD 0 with exactly one SYN — the
+/// rocker-only frame still syncs.
+fn smoke_i8042_mouse_elantech_v1_rocker_irq() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::{ElantechInfo, PsmouseProtocol};
+    use narf_input::{
+        __reset_global_ring_for_test,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = elantech_attach_evdev_for_test();
+    let info = ElantechInfo {
+        hw_version: 1,
+        fw_version: 0x010000,
+        ic_version: 1,
+        x_max: 544,
+        y_max: 352,
+        width: 0,
+        reports_pressure: false,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: false,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: true,
+        has_middle_button: false,
+    };
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::ElantechV1, &info);
+    // Rocker up + left, 2 fingers at (100, 50).
+    for b in [0x4Du8, 0x91, 0x64, 0x2E] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Key, key::BTN_FORWARD, 1)
+        || has(EventType::Key, key::BTN_BACK, 1)
+        || !has(EventType::Key, key::BTN_LEFT, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        return TestResult::Fail("v1 rocker press must emit BTN_FORWARD 1 with one SYN");
+    }
+    // Rocker released, everything else unchanged.
+    for b in [0x0Du8, 0x91, 0x64, 0x2E] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Key, key::BTN_FORWARD, 0)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        return TestResult::Fail("v1 rocker release must emit BTN_FORWARD 0 with one SYN");
+    }
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_mouse_elantech_v1_rocker_irq);
 
 fn smoke_i8042_mouse_3byte_fallback_stream_stays_in_sync() -> TestResult {
     use crate::i8042_mouse;
@@ -11081,8 +11319,9 @@ mod psmouse_smokes {
     use crate::alps::{is_ss4plus_device, AlpsVersion};
     use crate::psmouse::{
         alps_info, decode_elantech_v1, decode_elantech_v2, decode_elantech_v3, decode_elantech_v4,
-        decode_synaptics_newabs, decode_synaptics_oldabs, elantech_hw_version, elantech_info,
-        elantech_is_debounce_v2, elantech_is_signature_valid, elantech_packet_check_v1,
+        decode_synaptics_newabs, decode_synaptics_oldabs, elantech_dmi_has_middle_button,
+        elantech_has_middle_button, elantech_hw_version, elantech_info, elantech_is_debounce_v2,
+        elantech_is_signature_valid, elantech_new_ic_smbus_host_notify, elantech_packet_check_v1,
         elantech_packet_check_v2, elantech_packet_check_v3, elantech_packet_check_v4,
         negotiate_protocol, synaptics_invert_y, synaptics_validate_byte, ElantechPacket,
         ElantechState, Ps2Transport, PsmouseHardware, PsmouseProtocol, PsmouseRecovery,
@@ -12516,7 +12755,7 @@ mod psmouse_smokes {
             return TestResult::Fail("v1 parity check must pass this packet");
         }
         let mut state = ElantechState::default();
-        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x020022, 352, false) else {
+        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x020022, 352, false, false) else {
             return TestResult::Fail("v1 decode must produce a frame");
         };
         if frame.fingers != 1
@@ -12525,6 +12764,9 @@ mod psmouse_smokes {
             || frame.slots[0].y != 200
             || !frame.left
             || frame.right
+            || frame.forward
+            || frame.back
+            || frame.middle
         {
             return TestResult::Fail("v1 new-fw decode (fingers/x/y/buttons) wrong");
         }
@@ -12534,10 +12776,15 @@ mod psmouse_smokes {
             return TestResult::Fail("v1 old-fw parity check must pass this packet");
         }
         let mut state = ElantechState::default();
-        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x010000, 352, false) else {
+        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x010000, 352, false, false) else {
             return TestResult::Fail("v1 old-fw decode must produce a frame");
         };
-        if frame.fingers != 2 || frame.slots[0].x != 100 || frame.slots[0].y != 50 {
+        if frame.fingers != 2
+            || frame.slots[0].x != 100
+            || frame.slots[0].y != 50
+            || frame.forward
+            || frame.back
+        {
             return TestResult::Fail("v1 old-fw decode (fingers/x/y) wrong");
         }
         // One flipped parity bit fails the check.
@@ -12547,6 +12794,206 @@ mod psmouse_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/psmouse", smoke_elantech_v1_decode);
+
+    fn smoke_elantech_v1_rocker() -> TestResult {
+        // Old-firmware v1 packets (verified base vector: 2 fingers
+        // at (100, 50), left pressed): byte 0 bits 6/7 are the
+        // rocker (D/U) when `ETP_CAP_HAS_ROCKER` is set, and the
+        // parity bits are untouched by the rocker bits, so the
+        // packet check still passes.
+        let base: [u8; 4] = [0x0D, 0x91, 0x64, 0x2E];
+        if !elantech_packet_check_v1(&base, 0x010000) {
+            return TestResult::Fail("v1 rocker base packet must pass the check");
+        }
+        // Rocker up (0x40) -> BTN_FORWARD.
+        let pkt: [u8; 4] = [0x4D, 0x91, 0x64, 0x2E];
+        if !elantech_packet_check_v1(&pkt, 0x010000) {
+            return TestResult::Fail("v1 rocker-up packet must pass the check");
+        }
+        let mut state = ElantechState::default();
+        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x010000, 352, false, true) else {
+            return TestResult::Fail("v1 rocker-up decode must produce a frame");
+        };
+        if !frame.forward || frame.back || !frame.left || frame.slots[0].x != 100 {
+            return TestResult::Fail("v1 rocker-up must report forward only");
+        }
+        // Rocker down (0x80) -> BTN_BACK.
+        let pkt: [u8; 4] = [0x8D, 0x91, 0x64, 0x2E];
+        if !elantech_packet_check_v1(&pkt, 0x010000) {
+            return TestResult::Fail("v1 rocker-down packet must pass the check");
+        }
+        let mut state = ElantechState::default();
+        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x010000, 352, false, true) else {
+            return TestResult::Fail("v1 rocker-down decode must produce a frame");
+        };
+        if frame.forward || !frame.back {
+            return TestResult::Fail("v1 rocker-down must report back only");
+        }
+        // Both rocker directions at once.
+        let pkt: [u8; 4] = [0xCD, 0x91, 0x64, 0x2E];
+        if !elantech_packet_check_v1(&pkt, 0x010000) {
+            return TestResult::Fail("v1 both-rocker packet must pass the check");
+        }
+        let mut state = ElantechState::default();
+        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x010000, 352, false, true) else {
+            return TestResult::Fail("v1 both-rocker decode must produce a frame");
+        };
+        if !frame.forward || !frame.back {
+            return TestResult::Fail("v1 both-rocker must report forward and back");
+        }
+        // Without the capability bit the same packets report no
+        // rocker at all.
+        let mut state = ElantechState::default();
+        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x010000, 352, false, false) else {
+            return TestResult::Fail("v1 no-cap decode must produce a frame");
+        };
+        if frame.forward || frame.back {
+            return TestResult::Fail("v1 without the rocker cap must report no rocker");
+        }
+        // On new firmware the bits are finger count, never rocker
+        // — even with the capability bit set.
+        let pkt: [u8; 4] = [0x49, 0x04, 0x2C, 0x98];
+        let mut state = ElantechState::default();
+        let Some(frame) = decode_elantech_v1(&mut state, &pkt, 0x020022, 352, false, true) else {
+            return TestResult::Fail("v1 new-fw decode must produce a frame");
+        };
+        if frame.fingers != 1 || frame.forward || frame.back {
+            return TestResult::Fail("v1 new-fw must not report a rocker");
+        }
+        // The old-fw base packet sets the p3 parity bit (byte 0
+        // bit 2) — it must NOT surface as a middle button.
+        let mut state = ElantechState::default();
+        let Some(frame) = decode_elantech_v1(&mut state, &base, 0x010000, 352, false, true) else {
+            return TestResult::Fail("v1 base decode must produce a frame");
+        };
+        if frame.middle {
+            return TestResult::Fail("v1 parity bit must not alias into BTN_MIDDLE");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_elantech_v1_rocker);
+
+    fn smoke_elantech_middle_button_decode() -> TestResult {
+        // v3 1-finger head packet (verified vector): byte 0 bit 2
+        // set -> middle, left, no right.
+        let pkt: [u8; 6] = [0x45, 0x53, 0xE8, 0x02, 0x02, 0x58];
+        let mut state = ElantechState::default();
+        let Some(frame) = decode_elantech_v3(&mut state, &pkt, ElantechPacket::V3Head, 800, false)
+        else {
+            return TestResult::Fail("v3 1-finger decode must produce a frame");
+        };
+        if !frame.middle || !frame.left || frame.right {
+            return TestResult::Fail("v3 non-buttonpad must report middle + left");
+        }
+        // v3 two-finger tail, non-buttonpad: middle still rides
+        // byte 0 bit 2 (0x8D).
+        let head: [u8; 6] = [0x85, 0x52, 0x58, 0x02, 0x60, 0x64];
+        let tail: [u8; 6] = [0x8D, 0x73, 0x84, 0x0C, 0x81, 0x90];
+        let mut state = ElantechState::default();
+        if decode_elantech_v3(&mut state, &head, ElantechPacket::V3Head, 800, false).is_some() {
+            return TestResult::Fail("v3 head packet must not produce a frame");
+        }
+        let Some(frame) = decode_elantech_v3(&mut state, &tail, ElantechPacket::V3Tail, 800, false)
+        else {
+            return TestResult::Fail("v3 tail decode must produce a frame");
+        };
+        if !frame.middle || !frame.left || frame.right {
+            return TestResult::Fail("v3 tail non-buttonpad must report middle + left");
+        }
+        // Same pair on a buttonpad: both buttons collapse to
+        // BTN_LEFT, middle never reported.
+        let mut state = ElantechState::default();
+        if decode_elantech_v3(&mut state, &head, ElantechPacket::V3Head, 800, true).is_some() {
+            return TestResult::Fail("v3 buttonpad head must not produce a frame");
+        }
+        let Some(frame) = decode_elantech_v3(&mut state, &tail, ElantechPacket::V3Tail, 800, true)
+        else {
+            return TestResult::Fail("v3 buttonpad tail must produce a frame");
+        };
+        if frame.middle || !frame.left || frame.right {
+            return TestResult::Fail("v3 buttonpad must report left only, no middle");
+        }
+        // v4 head (verified vector): byte 0 bit 2 clear -> no
+        // middle; the same head with bit 2 set -> middle.
+        let head: [u8; 6] = [0x30, 0x93, 0xE8, 0x31, 0xA2, 0x58];
+        let mut state = ElantechState::default();
+        let Some(frame) =
+            decode_elantech_v4(&mut state, &head, ElantechPacket::V4Head, 800, 52, false)
+        else {
+            return TestResult::Fail("v4 head decode must produce a frame");
+        };
+        if frame.middle {
+            return TestResult::Fail("v4 head with bit 2 clear must report no middle");
+        }
+        let head: [u8; 6] = [0x34, 0x93, 0xE8, 0x31, 0xA2, 0x58];
+        if elantech_packet_check_v4(&head, false, 0x460f02, 0, false) != ElantechPacket::V4Head {
+            return TestResult::Fail("v4 middle head must classify as V4Head");
+        }
+        let mut state = ElantechState::default();
+        let Some(frame) =
+            decode_elantech_v4(&mut state, &head, ElantechPacket::V4Head, 800, 52, false)
+        else {
+            return TestResult::Fail("v4 middle head decode must produce a frame");
+        };
+        if !frame.middle {
+            return TestResult::Fail("v4 head with bit 2 set must report middle");
+        }
+        // Buttonpad v4: the same packet reports no middle.
+        let mut state = ElantechState::default();
+        let Some(frame) =
+            decode_elantech_v4(&mut state, &head, ElantechPacket::V4Head, 800, 52, true)
+        else {
+            return TestResult::Fail("v4 buttonpad head must produce a frame");
+        };
+        if frame.middle || frame.left || frame.right {
+            return TestResult::Fail("v4 buttonpad must report no middle and no L/R here");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_elantech_middle_button_decode);
+
+    fn smoke_elantech_has_middle_button() -> TestResult {
+        // New-IC SMBus host-notify firmware: IC-body nibble 0xF,
+        // host-notify bit, non-zero low byte.
+        if !elantech_new_ic_smbus_host_notify(0x0f2001)
+            || elantech_new_ic_smbus_host_notify(0x0f2000)
+            || elantech_new_ic_smbus_host_notify(0x0e2001)
+            || elantech_new_ic_smbus_host_notify(0x020800)
+        {
+            return TestResult::Fail("new-IC host-notify predicate wrong");
+        }
+        // DMI table: FUJITSU CELSIUS H730/H760/H780 only.
+        if !elantech_dmi_has_middle_button(b"FUJITSU", b"CELSIUS H730")
+            || !elantech_dmi_has_middle_button(b"FUJITSU", b"CELSIUS H760")
+            || !elantech_dmi_has_middle_button(b"FUJITSU", b"CELSIUS H780")
+            || elantech_dmi_has_middle_button(b"FUJITSU", b"CELSIUS H740")
+            || elantech_dmi_has_middle_button(b"LENOVO", b"CELSIUS H730")
+            || elantech_dmi_has_middle_button(b"FUJITSU", b"LifeBook E546")
+        {
+            return TestResult::Fail("DMI middle-button table wrong");
+        }
+        // NUL-padded SMBIOS fields still match (substring before
+        // the terminator).
+        let mut vendor = [0u8; 64];
+        vendor[..7].copy_from_slice(b"FUJITSU");
+        let mut product = [0u8; 64];
+        product[..12].copy_from_slice(b"CELSIUS H760");
+        if !elantech_dmi_has_middle_button(&vendor, &product) {
+            return TestResult::Fail("NUL-padded DMI strings must still match");
+        }
+        // Combined gate: DMI match wins, new-IC firmware wins on a
+        // non-buttonpad, a buttonpad never has a middle button.
+        if !elantech_has_middle_button(0x0f2001, false, false)
+            || elantech_has_middle_button(0x0f2001, true, false)
+            || elantech_has_middle_button(0x020800, false, false)
+            || !elantech_has_middle_button(0x020800, false, true)
+            || !elantech_has_middle_button(0x020800, true, true)
+        {
+            return TestResult::Fail("combined middle-button gate wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_elantech_has_middle_button);
 
     fn smoke_elantech_v2_decode() -> TestResult {
         // 1 finger at (1000, 500), pressure 0xAB, width 5, left.
@@ -12562,6 +13009,7 @@ mod psmouse_smokes {
             || frame.pressure != 0xAB
             || frame.width != 5
             || !frame.left
+            || !frame.middle
         {
             return TestResult::Fail("v2 1-finger decode (x/y/pres/width/buttons) wrong");
         }
@@ -16901,6 +17349,9 @@ fn elantech_test_caps() -> narf_input::evdev::DeviceCaps {
     caps.add_abs_info(narf_input::abs::ABS_MT_PRESSURE, axis(255));
     caps.add_key(key::BTN_LEFT);
     caps.add_key(key::BTN_RIGHT);
+    caps.add_key(key::BTN_MIDDLE);
+    caps.add_key(key::BTN_FORWARD);
+    caps.add_key(key::BTN_BACK);
     caps.add_key(key::BTN_TOUCH);
     caps.add_key(key::BTN_TOOL_FINGER);
     caps.add_key(BTN_TOOL_DOUBLETAP);

@@ -35,6 +35,7 @@ narf-bus            = { path = "../../bus" }
 narf-driver-runtime = { path = "../runtime" }
 narf-power          = { path = "../../power" }
 narf-memory         = { path = "../../memory" }
+narf-firmware-smbios = { path = "../../firmware/smbios" }
 async-trait         = "0.1"
 
 [lints]
