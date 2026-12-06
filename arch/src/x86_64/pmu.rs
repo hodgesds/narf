@@ -952,6 +952,20 @@ fn sample_preload(width: u8, period: u64) -> Result<u64, PmuError> {
     Ok(modulus - period)
 }
 
+/// Minimum sampling reload period (counter ticks), mirroring aarch64's
+/// `MIN_SAMPLE_PERIOD` (`arch/src/aarch64/pmu.rs`).
+///
+/// Without a floor, frequency mode collapses the period on an idle CPU:
+/// the cycles counter does not advance while the CPU is halted, so the
+/// elapsed time between overflows is huge and the feedback controller
+/// (`frequency_period`, bounded 4x per correction) walks the period down
+/// to 1; the next activity then overflows after a single tick and the CPU
+/// storms PMIs, never leaving interrupt context. 10_000 ticks is ~3.3 us
+/// at 3 GHz — far below any real sampling rate, far above a storm.
+pub const fn minimum_sample_period() -> u64 {
+    10_000
+}
+
 /// `x86_perf_event_set_period`: an Intel period longer than
 /// `x86_pmu.max_period` is shortened to it.
 fn clamp_period(counter: &PmuCounter, period: u64) -> u64 {
@@ -1626,7 +1640,13 @@ pub fn update_sampling_period(counter: &PmuCounter, period: u64) {
         && cpu < narf_lib::percpu::MAX_CPUS
         && SAMPLE_ARMED_MASK[cpu].load(Ordering::Acquire) & (1 << slot) != 0
     {
-        SAMPLE_PERIODS[cpu][slot].store(clamp_period(counter, period), Ordering::Release);
+        // The feedback controller must never drive the reload below the
+        // floor (#3096): an idle CPU's halted cycles counter walks the
+        // period to 1, and the next activity then storms PMIs.
+        SAMPLE_PERIODS[cpu][slot].store(
+            clamp_period(counter, period.max(minimum_sample_period())),
+            Ordering::Release,
+        );
     }
 }
 
@@ -2621,6 +2641,40 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("arch/x86_64/pmu", sample_slots_and_period_cap);
+
+    /// Frequency-mode collapse (#3096): the reload handoff must never
+    /// store a period below the floor. The feedback controller walks the
+    /// period down 4x per sample when the elapsed time between overflows
+    /// is huge (idle CPU, halted cycles counter); without the floor it
+    /// reaches 1 and the next activity storms PMIs.
+    fn sampling_period_update_has_floor() -> TestResult {
+        let counter = counter(CounterKind::Gp, 3, 48);
+        let Some(slot) = counter.sample_slot() else {
+            return TestResult::Fail("GP counter 3 has no sample slot");
+        };
+        let cpu = counter.cpu as usize;
+        if cpu >= narf_lib::percpu::MAX_CPUS || slot >= SAMPLE_SLOTS {
+            return TestResult::Fail("test counter outside the per-CPU tables");
+        }
+        // The test counter is synthetic (no PMU under TCG); arm its slot
+        // by hand and restore the tables afterwards.
+        let armed_before = SAMPLE_ARMED_MASK[cpu].load(Ordering::Acquire);
+        let period_before = SAMPLE_PERIODS[cpu][slot].load(Ordering::Acquire);
+        SAMPLE_ARMED_MASK[cpu].fetch_or(1 << slot, Ordering::AcqRel);
+        update_sampling_period(&counter, 1);
+        let floored = SAMPLE_PERIODS[cpu][slot].load(Ordering::Acquire);
+        update_sampling_period(&counter, 50_000);
+        let kept = SAMPLE_PERIODS[cpu][slot].load(Ordering::Acquire);
+        if armed_before & (1 << slot) == 0 {
+            SAMPLE_ARMED_MASK[cpu].fetch_and(!(1 << slot), Ordering::AcqRel);
+        }
+        SAMPLE_PERIODS[cpu][slot].store(period_before, Ordering::Release);
+        if minimum_sample_period() != 10_000 || floored != 10_000 || kept != 50_000 {
+            return TestResult::Fail("reload period below the floor was stored");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("arch/x86_64/pmu", sampling_period_update_has_floor);
 
     /// __intel_shared_reg_get_constraints + intel_alt_er: an offcore event
     /// shares its OFFCORE_RSP register with an identical config, moves to

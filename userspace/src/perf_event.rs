@@ -3275,6 +3275,13 @@ impl PerfEventFile {
         } else {
             next.max(narf_arch::aarch64::pmu::minimum_sample_period())
         };
+        // Frequency mode must never drive the reload below the floor:
+        // on an idle CPU the halted cycles counter makes the elapsed time
+        // between overflows huge, and the 4x-per-correction feedback walks
+        // the period to 1, after which the next activity storms PMIs
+        // (#3096). Mirrors aarch64's caller-side floor.
+        #[cfg(target_arch = "x86_64")]
+        let next = next.max(narf_arch::x86_64::pmu::minimum_sample_period());
         self.sample_period.store(next, Ordering::Release);
         #[cfg(target_arch = "x86_64")]
         {
@@ -5687,7 +5694,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
                     .max(1_000_000_000)
                     .checked_div(attr.sample_period_or_freq)
                     .unwrap_or(1)
-                    .max(1)
+                    .max(narf_arch::x86_64::pmu::minimum_sample_period())
             } else {
                 attr.sample_period_or_freq
             };
