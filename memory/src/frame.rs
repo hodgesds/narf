@@ -7234,8 +7234,12 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
         // baseline read before the allocations moves under the test
         // whenever that retry fires — on the 1 GiB aarch64 guest (CI
         // run 47671819735) that read as a free-page accounting change
-        // the spill/drain never made. The frees below never reclaim,
-        // so from here the count only moves if spill or drain miscounts.
+        // the spill/drain never made. The frees below return exactly
+        // two pages per pair to the free count, and spill/drain only
+        // move pages between the per-CPU caches and the buddy, so the
+        // expected count after the window is `before + 2 * wanted` —
+        // comparing against `before` itself (#3090) fails on every
+        // boot, because the frees legitimately return the pairs.
         let before = node_free(node);
         for &physical in &held {
             free_pages(PhysFrame::new(PhysAddr::new(physical)), 1);
@@ -7259,7 +7263,11 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
         // below: the window under test is free + spill + drain, and the
         // bypassed pair allocation is a separate protocol check whose
         // own retry ladder could reclaim slab frames and move the count.
-        if node_free(node) != before {
+        // The frees return `2 * wanted` pages, and spill/drain are
+        // neutral for `node_free` (they only move pages between the
+        // per-CPU caches and the buddy), so any other value is a real
+        // miscount in the spill/drain path.
+        if node_free(node) != before + 2 * wanted {
             return TestResult::Fail("pair spill/drain changed free-page accounting");
         }
         let bypassed = with_node_cache_bypassed(node, || {
