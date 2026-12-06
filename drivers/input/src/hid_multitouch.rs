@@ -42,12 +42,12 @@
 //! - L55-79 `MT_QUIRK_*` per-device quirk bits
 //! - L198-241 `MT_CLS_*` class identifiers
 //! - L267-458 `mt_classes[]` quirk-bundle table
-//! - L621-654 `mt_allocate_application` — assigns
+//! - L649-680 `mt_allocate_application` — assigns
 //!   `INPUT_MT_DIRECT` for Touchscreen vs `INPUT_MT_POINTER` for
 //!   Touchpad, sets `MT_INPUTMODE_TOUCHPAD` byte for PTP devices.
-//! - L1713-1748 `mt_set_modes` — drives the Feature SET for Device
+//! - L1888-1945 `mt_set_modes` — drives the Feature SET for Device
 //!   Mode + Latency / Surface / Button Switch.
-//! - L2111+ `mt_devices[]` device-id table.
+//! - L2278+ `mt_devices[]` device-id table.
 //!
 //! ## What this driver does
 //!
@@ -781,6 +781,11 @@ pub struct MtDevice {
     pub class: MtClass,
     pub quirks: MtQuirks,
     pub max_contacts: u8,
+    /// Button Type from `GET_FEATURE` at probe (issue #2801):
+    /// clickpad vs pressurepad. Recorded here for the button
+    /// semantics of issue #2804; the pump does not branch on it
+    /// yet.
+    pub button_type: mt_features::ButtonType,
     pub profile: MtProfile,
     state: IrqSafeSpinLock<MtPumpState>,
 }
@@ -791,10 +796,17 @@ impl MtDevice {
     /// the legacy single-touch path. The shape is the first one
     /// [`MtShape::detect`] finds (TouchPad wins over TouchScreen);
     /// a device exposing both collections needs one attach per
-    /// shape via [`MtDevice::attach_shape`].
-    pub fn attach(d: &ReportDescriptor, class: MtClass) -> Option<Arc<Self>> {
+    /// shape via [`MtDevice::attach_shape`]. `features` carries
+    /// the probe-time `GET_FEATURE` values (issue #2801); pass
+    /// [`mt_features::MtFeatureValues::default()`] when the
+    /// transport did not issue the feature fetch.
+    pub fn attach(
+        d: &ReportDescriptor,
+        class: MtClass,
+        features: &mt_features::MtFeatureValues,
+    ) -> Option<Arc<Self>> {
         let shape = MtShape::detect(d)?;
-        Self::attach_shape(d, class, shape)
+        Self::attach_shape(d, class, shape, features)
     }
 
     /// Construct an [`MtDevice`] for an explicitly requested shape.
@@ -803,33 +815,46 @@ impl MtDevice {
     /// profile for `TouchScreen`). Lets one device bind one
     /// `MtDevice` per digitizer collection it exposes instead of
     /// only the first shape [`MtShape::detect`] finds.
-    pub fn attach_shape(d: &ReportDescriptor, class: MtClass, shape: MtShape) -> Option<Arc<Self>> {
+    pub fn attach_shape(
+        d: &ReportDescriptor,
+        class: MtClass,
+        shape: MtShape,
+        features: &mt_features::MtFeatureValues,
+    ) -> Option<Arc<Self>> {
         let entry = lookup_class(class);
+        let class_max = if entry.max_contacts > 0 {
+            Some(entry.max_contacts)
+        } else {
+            None
+        };
         match shape {
             MtShape::TouchPad => {
                 let p = ptp::detect(d)?;
-                let max_contacts = mt_features::resolve_max_contacts(
+                let max_contacts = mt_features::resolve_max_contacts_wire(
                     &p,
                     d,
-                    if entry.max_contacts > 0 {
-                        Some(entry.max_contacts)
-                    } else {
-                        None
-                    },
+                    class_max,
+                    features.wire_max_contacts,
                 );
                 Some(Arc::new(MtDevice {
                     shape,
                     class,
                     quirks: entry.quirks,
                     max_contacts,
+                    button_type: features.button_type,
                     profile: MtProfile::Pad(p),
                     state: IrqSafeSpinLock::new(MtPumpState::new()),
                 }))
             }
             MtShape::TouchScreen => {
                 let p = touchscreen::detect(d)?;
-                let max_contacts = if entry.max_contacts > 0 {
-                    entry.max_contacts.min(mt_features::HARD_MAX_CONTACTS)
+                // Same precedence as the touchpad path (class >
+                // wire > descriptor list > default), without a
+                // `PtpProfile` to feed `resolve_max_contacts`.
+                let max_contacts = if let Some(m) = class_max.filter(|&m| m > 0) {
+                    m.min(mt_features::HARD_MAX_CONTACTS)
+                } else if let Some(w) = features.wire_max_contacts.filter(|&w| w > 0) {
+                    w.min(mt_features::HARD_MAX_CONTACTS)
                 } else if p.contacts_max > 0 {
                     (p.contacts_max as u32).clamp(1, mt_features::HARD_MAX_CONTACTS as u32) as u8
                 } else {
@@ -840,6 +865,7 @@ impl MtDevice {
                     class,
                     quirks: entry.quirks,
                     max_contacts,
+                    button_type: features.button_type,
                     profile: MtProfile::Screen(p),
                     state: IrqSafeSpinLock::new(MtPumpState::new()),
                 }))
@@ -1432,6 +1458,7 @@ pub fn __attach_synth_pad_for_test(class: MtClass, max_contacts: u8) -> Arc<MtDe
         class,
         quirks: entry.quirks,
         max_contacts: max,
+        button_type: mt_features::ButtonType::default(),
         profile: MtProfile::Pad(p),
         state: IrqSafeSpinLock::new(MtPumpState::new()),
     })
@@ -1456,6 +1483,7 @@ pub fn __attach_synth_screen_for_test(class: MtClass, max_contacts: u8) -> Arc<M
         class,
         quirks: entry.quirks,
         max_contacts: max,
+        button_type: mt_features::ButtonType::default(),
         profile: MtProfile::Screen(p),
         state: IrqSafeSpinLock::new(MtPumpState::new()),
     })

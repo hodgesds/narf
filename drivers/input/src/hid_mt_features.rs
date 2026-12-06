@@ -23,13 +23,22 @@
 //!       <https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/touchpad-windows-precision-touchpad-collection>
 //!
 //! Linux reference (post-2026-05-20 GPL link policy permits citation):
-//! `linux/drivers/hid/hid-multitouch.c`:
+//! `linux/drivers/hid/hid-multitouch.c` (v7.4-rc5, `fe6ff8d5`):
 //!     - L82-83 `MT_INPUTMODE_TOUCHSCREEN=0x02 / _TOUCHPAD=0x03`
-//!     - L538-580 `mt_feature_mapping()` — locates Contact Count
-//!       Maximum + Button Type Feature fields.
-//!     - L1643-1748 `mt_need_to_apply_feature()` / `mt_set_modes()`
-//!       — drives the Device Mode + Latency / Surface / Button
-//!       Switch Feature writes.
+//!     - L520-565 `mt_get_feature()` — GET_REPORT for one Feature
+//!       report, with the report-ID match check.
+//!     - L566-608 `mt_feature_mapping()` — Contact Count Maximum,
+//!       Button Type, and the `0xff0000c5` Win8 blob fetches.
+//!     - L1818-1887 `mt_need_to_apply_feature()` — per-usage
+//!       write rules for Device Mode / ContactMax / Latency /
+//!       Surface Switch / Button Switch.
+//!     - L1888-1945 `mt_set_modes()` — walks every Feature report
+//!       and SETs the dirty ones.
+//!     - L2205 `mt_probe`, L2211-2225 `mt_suspend`,
+//!       L2227-2246 `mt_reset_resume` / `mt_resume`,
+//!       L2257-2271 `mt_on_hid_hw_open` / `mt_on_hid_hw_close` —
+//!       the five `mt_set_modes` call sites (probe, suspend,
+//!       resume, open, close).
 //!
 //! ## What this module is
 //!
@@ -44,14 +53,32 @@
 //!    by the device into a `GET_FEATURE(Contact Count Maximum)`
 //!    response, with a sane fallback (5) for descriptors that omit
 //!    the Maximum field.
+//! 4. [`feature_mapping`] — the `mt_feature_mapping` half: issues
+//!    `GET_FEATURE` for Contact Count Maximum, Button Type, and
+//!    the Win8 blob, and returns the wire values for the bind
+//!    layer to feed into `MtDevice::attach`.
+//! 5. [`set_modes`] — the `mt_set_modes` half: walks every
+//!    Feature report carrying one of the five driven usages and
+//!    read-modify-writes it (Device Mode + Latency / Surface /
+//!    Button Switch unconditionally, ContactMax only when the
+//!    class cap differs), for the probe / suspend / resume
+//!    transitions. Open/close have no hook point in NARF yet —
+//!    the function is written so the evdev open/close path can
+//!    call it once that hook exists.
 //!
-//! No transport (USB control / i2c / Bluetooth) — those layers feed
-//! bytes in and read bytes out. This module is unit-testable in
-//! isolation.
+//! Transports implement [`MtFeatureIo`] (two async methods, no
+//! transport knowledge in this module): `I2cHidDriver` does so
+//! here; the USB-HID touchpad bind provides its own adapter over
+//! the xHCI control transfers. No transport (USB control / i2c /
+//! Bluetooth) lives in this module beyond that trait — callers
+//! feed bytes in and read bytes out. This module is unit-testable
+//! in isolation over a fake [`MtFeatureIo`].
 
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use async_trait::async_trait;
 use narf_hid::descriptor::{Field, FieldKind, ReportDescriptor};
 use narf_hid::ptp::{self, PtpProfile};
 use narf_hid::report::{extract, pack, ReportError};
@@ -227,4 +254,461 @@ impl From<ReportError> for FeatureError {
     fn from(e: ReportError) -> Self {
         FeatureError::Codec(e)
     }
+}
+
+// ── Feature get/set (`mt_feature_mapping` / `mt_set_modes`) ───────
+// Issue #2801. Linux `drivers/hid/hid-multitouch.c` (v7.4-rc5).
+
+/// Win8 compliance blob Feature usage (Linux `hid-multitouch.c`
+/// `mt_feature_mapping`, `case 0xff0000c5`): vendor page 0xFF00,
+/// usage 0xC5. Retrieved once at probe to enable some devices;
+/// the value itself is never interpreted.
+pub const WIN8_BLOB_PAGE: u16 = 0xFF00;
+/// Win8 blob usage id — see [`WIN8_BLOB_PAGE`].
+pub const WIN8_BLOB_USAGE: u16 = 0x00C5;
+
+/// Button-type values (`MT_BUTTONTYPE_*`, Linux
+/// `hid-multitouch.c:87-88`).
+pub mod button_type {
+    /// Clickpad — the whole pad surface is the button.
+    pub const CLICKPAD: i32 = 0;
+    /// Pressurepad — force/pressure-gated click.
+    pub const PRESSUREPAD: i32 = 1;
+}
+
+/// What `HID_DG_BUTTONTYPE` says about the pad's physical
+/// buttons. Recorded on [`MtDevice`](crate::hid_multitouch::MtDevice)
+/// at probe; the clickpad/pressurepad button semantics themselves
+/// are issue #2804's scope.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ButtonType {
+    /// No Button Type field, GET failed, or an unrecognised value.
+    #[default]
+    Unknown,
+    /// `MT_BUTTONTYPE_CLICKPAD`.
+    Clickpad,
+    /// `MT_BUTTONTYPE_PRESSUREPAD`.
+    Pressurepad,
+}
+
+/// Latency mode (`enum latency_mode`, Linux
+/// `hid-multitouch.c:90-93`): normal while in use, high across
+/// suspend for power savings.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LatencyMode {
+    /// `HID_LATENCY_NORMAL` (0).
+    Normal = 0,
+    /// `HID_LATENCY_HIGH` (1).
+    High = 1,
+}
+
+/// Report mode (`enum report_mode`, Linux
+/// `hid-multitouch.c:95-99`): which halves of the pad's reports
+/// the host wants — buttons, contacts, both, or neither.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReportMode(pub u8);
+
+impl ReportMode {
+    /// `TOUCHPAD_REPORT_NONE` (0).
+    pub const NONE: Self = Self(0);
+    /// `TOUCHPAD_REPORT_BUTTONS` (BIT(0)).
+    pub const BUTTONS: Self = Self(1);
+    /// `TOUCHPAD_REPORT_CONTACTS` (BIT(1)).
+    pub const CONTACTS: Self = Self(2);
+    /// `TOUCHPAD_REPORT_ALL` (BUTTONS | CONTACTS).
+    pub const ALL: Self = Self(3);
+
+    /// Whether the BUTTONS half is requested.
+    pub const fn has_buttons(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    /// Whether the CONTACTS half is requested.
+    pub const fn has_contacts(self) -> bool {
+        self.0 & 2 != 0
+    }
+}
+
+/// Wire values [`feature_mapping`] read off the device at probe.
+/// Feeds `MtDevice::attach` (max contacts, button type) and the
+/// boot log; `None` / `Unknown` / `false` mean "field absent or
+/// GET failed — fall back to the descriptor".
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MtFeatureValues {
+    /// Contact Count Maximum from `GET_FEATURE`, with the
+    /// descriptor logical-max fallback already applied by
+    /// [`decode_max_contact_count`]. `None` when the descriptor
+    /// exposes no Contact Count Maximum Feature field.
+    pub wire_max_contacts: Option<u8>,
+    /// Button Type from `GET_FEATURE` (`HID_DG_BUTTONTYPE`).
+    pub button_type: ButtonType,
+    /// Whether the Win8 blob Feature report was fetched once.
+    pub win8_blob_fetched: bool,
+}
+
+/// Arguments to [`set_modes`]: the desired end state for one
+/// transition. Mirrors the `(latency, report_mode)` pair Linux
+/// passes to `mt_set_modes`, plus the device-wide input-mode
+/// byte and class data the per-usage rules need.
+#[derive(Copy, Clone, Debug)]
+pub struct MtModeArgs {
+    /// Device Mode byte to write: `mode::TOUCHSCREEN` (0x02) for
+    /// touchscreens, `mode::TOUCHPAD` (0x03) for touchpads.
+    /// Linux keeps one device-wide value (`td->inputmode_value`,
+    /// default touchscreen, set to touchpad when a Touch Pad
+    /// application is allocated — `mt_allocate_application`,
+    /// `hid-multitouch.c:670-672`).
+    pub input_mode: u8,
+    /// Per-class Contact Count Maximum override
+    /// (`mt_class::maxcontacts`); `None` = no class cap, so the
+    /// wire value stands.
+    pub class_max: Option<u8>,
+    /// `MT_QUIRK_FORCE_GET_FEATURE`: Linux GETs the Device Mode
+    /// report before writing it. NARF's read-modify-write GETs
+    /// every report it touches anyway, so this flag is carried
+    /// for parity and currently changes nothing.
+    pub force_get_feature: bool,
+    /// Latency to write into `HID_DG_LATENCYMODE`.
+    pub latency: LatencyMode,
+    /// Report mode to write into Surface / Button Switch.
+    pub report_mode: ReportMode,
+}
+
+/// A failed feature transfer. Deliberately opaque — the bind
+/// layer logs the context (probe / suspend / resume) and falls
+/// back, exactly as Linux's `mt_get_feature` warns and continues.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MtFeatureError {
+    /// The transport refused or failed the GET/SET.
+    Io,
+}
+
+/// The two Feature-report transfers [`feature_mapping`] and
+/// [`set_modes`] need. Implemented for `I2cHidDriver` below;
+/// the USB-HID touchpad bind provides its own adapter over the
+/// xHCI control transfers. `buf` for `get_feature` is filled
+/// with the report as the device sent it (report ID first for
+/// numbered reports); `body` for `set_feature` excludes the
+/// report-ID byte.
+#[async_trait]
+pub trait MtFeatureIo: Send + Sync {
+    /// `GET_REPORT` (Feature) for `report_id` into `buf`.
+    /// Returns the bytes filled.
+    async fn get_feature(&self, report_id: u8, buf: &mut [u8]) -> Result<usize, MtFeatureError>;
+    /// `SET_REPORT` (Feature) for `report_id` with `body`.
+    async fn set_feature(&self, report_id: u8, body: &[u8]) -> Result<(), MtFeatureError>;
+}
+
+#[async_trait]
+impl MtFeatureIo for crate::i2c_hid::I2cHidDriver {
+    async fn get_feature(&self, report_id: u8, buf: &mut [u8]) -> Result<usize, MtFeatureError> {
+        let got = self
+            .get_feature_report(report_id)
+            .await
+            .map_err(|_| MtFeatureError::Io)?;
+        if got.is_empty() {
+            return Err(MtFeatureError::Io);
+        }
+        let n = got.len().min(buf.len());
+        buf[..n].copy_from_slice(&got[..n]);
+        Ok(n)
+    }
+
+    async fn set_feature(&self, report_id: u8, body: &[u8]) -> Result<(), MtFeatureError> {
+        self.set_feature_report(report_id, body)
+            .await
+            .map_err(|_| MtFeatureError::Io)
+    }
+}
+
+/// First Feature field carrying (`page`, `usage`) — explicitly
+/// listed usages first, then a Usage Minimum/Maximum range that
+/// covers it — plus the usage's element index inside the field.
+/// Mirrors the field lookup Linux's `mt_feature_mapping` /
+/// `mt_need_to_apply_feature` do over `hid_field` + `hid_usage`.
+/// Returns the first match only: for Device Mode that is the
+/// Elan quirk (Linux `mt_need_to_apply_feature` skips the second
+/// Device Mode field — `hid-multitouch.c:1834-1838`).
+pub fn find_feature_field(d: &ReportDescriptor, page: u16, usage: u16) -> Option<(Field, usize)> {
+    d.fields.iter().find_map(|f| {
+        if f.kind != FieldKind::Feature {
+            return None;
+        }
+        usage_index_in_field(f, page, usage).map(|i| (f.clone(), i))
+    })
+}
+
+/// Element index of (`page`, `usage`) inside `field`, or `None`
+/// when the field does not carry that usage.
+pub fn usage_index_in_field(field: &Field, page: u16, usage: u16) -> Option<usize> {
+    if let Some(i) = field.usages.iter().position(|&u| u == (page, usage)) {
+        return if (i as u32) < field.report_count {
+            Some(i)
+        } else {
+            None
+        };
+    }
+    let (min_page, min) = field.usage_min?;
+    let (max_page, max) = field.usage_max?;
+    if min_page != page || max_page != page || !(min..=max).contains(&usage) {
+        return None;
+    }
+    let i = (usage - min) as usize;
+    if (i as u32) < field.report_count {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+/// A one-element view of `field` at element `index`, so
+/// `extract`/`pack` read/write exactly that usage's bits.
+/// `usage` is the (`page`, `id`) pair at that index.
+fn scalar_field(field: &Field, index: usize, usage: (u16, u16)) -> Option<Field> {
+    let mut scalar = field.clone();
+    scalar.bit_offset = field
+        .bit_offset
+        .checked_add(u32::try_from(index).ok()?.checked_mul(field.report_size)?)?;
+    scalar.report_count = 1;
+    scalar.usage_page = usage.0;
+    scalar.usages = alloc::vec![usage];
+    scalar.usage_min = None;
+    scalar.usage_max = None;
+    Some(scalar)
+}
+
+/// Feature-report body length in bytes for `report_id`
+/// (ID byte excluded).
+fn report_body_len(d: &ReportDescriptor, report_id: u8) -> usize {
+    (d.report_body_bits(report_id, FieldKind::Feature) as usize).div_ceil(8)
+}
+
+/// GET one Feature report and strip the report-ID byte. A
+/// mismatched ID on a numbered report is an error, matching
+/// Linux's `mt_get_feature` (which errors unless the device
+/// carries `MT_QUIRK_IGNORE_FEATURE_ID_MISMATCH` — no NARF
+/// class does). A short body is zero-padded: the caller still
+/// gets a full-length body to decode/pack against.
+async fn get_feature_body<I: MtFeatureIo + ?Sized>(
+    io: &I,
+    report_id: u8,
+    body_len: usize,
+) -> Result<Vec<u8>, MtFeatureError> {
+    let mut buf = alloc::vec![0u8; 1 + body_len];
+    let n = io.get_feature(report_id, &mut buf).await?;
+    if n == 0 {
+        return Err(MtFeatureError::Io);
+    }
+    if report_id != 0 && buf[0] != report_id {
+        return Err(MtFeatureError::Io);
+    }
+    let have = n.saturating_sub(1).min(body_len);
+    let mut body = alloc::vec![0u8; body_len];
+    body[..have].copy_from_slice(&buf[1..1 + have]);
+    Ok(body)
+}
+
+/// Issue `GET_FEATURE` for Contact Count Maximum, Button Type,
+/// and the Win8 blob — Linux `mt_feature_mapping`
+/// (`hid-multitouch.c:566-608`). Every fetch is best-effort: a
+/// failed GET falls back to the descriptor (logical-max for
+/// ContactMax via [`decode_max_contact_count`], `Unknown` for
+/// Button Type, unfetched for the blob), exactly as Linux warns
+/// in `mt_get_feature` and carries on with the parsed values.
+pub async fn feature_mapping<I: MtFeatureIo + ?Sized>(
+    d: &ReportDescriptor,
+    io: &I,
+) -> MtFeatureValues {
+    let mut values = MtFeatureValues::default();
+    if let Some((field, _)) = find_feature_field(d, digitizer::PAGE, digitizer::CONTACT_COUNT_MAX) {
+        let body_len = report_body_len(d, field.report_id);
+        // On GET failure the empty body makes `decode_*` fall
+        // back to the field's logical maximum.
+        let body = get_feature_body(io, field.report_id, body_len)
+            .await
+            .unwrap_or_default();
+        values.wire_max_contacts = Some(decode_max_contact_count(&field, &body));
+    }
+    if let Some((field, index)) = find_feature_field(d, digitizer::PAGE, digitizer::BUTTON_TYPE) {
+        let body_len = report_body_len(d, field.report_id);
+        if let Ok(body) = get_feature_body(io, field.report_id, body_len).await {
+            if let Some(scalar) =
+                scalar_field(&field, index, (digitizer::PAGE, digitizer::BUTTON_TYPE))
+            {
+                if let Ok(v) = extract(&scalar, &body) {
+                    values.button_type = match v.first().copied().unwrap_or(-1) {
+                        button_type::CLICKPAD => ButtonType::Clickpad,
+                        button_type::PRESSUREPAD => ButtonType::Pressurepad,
+                        _ => ButtonType::Unknown,
+                    };
+                }
+            }
+        }
+    }
+    if let Some((field, index)) = find_feature_field(d, WIN8_BLOB_PAGE, WIN8_BLOB_USAGE) {
+        // Linux fetches the blob only for usage_index 0
+        // (`hid-multitouch.c:601-604`).
+        if index == 0 {
+            let body_len = report_body_len(d, field.report_id);
+            values.win8_blob_fetched = get_feature_body(io, field.report_id, body_len)
+                .await
+                .is_ok();
+        }
+    }
+    values
+}
+
+/// Resolve max contacts with the wire value in the precedence
+/// chain. Order matches Linux `mt_feature_mapping`
+/// (`hid-multitouch.c:572-582`): class override, then the
+/// `GET_FEATURE` value (falling back to the descriptor logical
+/// maximum inside [`decode_max_contact_count`]), then the
+/// per-contact list length, then [`DEFAULT_MAX_CONTACTS`] —
+/// via [`resolve_max_contacts`].
+pub fn resolve_max_contacts_wire(
+    p: &PtpProfile,
+    d: &ReportDescriptor,
+    class_max: Option<u8>,
+    wire: Option<u8>,
+) -> u8 {
+    if let Some(m) = class_max.filter(|&m| m > 0) {
+        return m.min(HARD_MAX_CONTACTS);
+    }
+    if let Some(w) = wire.filter(|&w| w > 0) {
+        return w.min(HARD_MAX_CONTACTS);
+    }
+    resolve_max_contacts(p, d, None)
+}
+
+/// The five Feature usages [`set_modes`] drives, in Linux's
+/// `mt_need_to_apply_feature` order.
+const MODE_USAGES: [(u16, u16); 5] = [
+    (digitizer::PAGE, digitizer::DEVICE_MODE),
+    (digitizer::PAGE, digitizer::CONTACT_COUNT_MAX),
+    (digitizer::PAGE, digitizer::LATENCY_MODE),
+    (digitizer::PAGE, digitizer::SURFACE_SWITCH),
+    (digitizer::PAGE, digitizer::BUTTON_SWITCH),
+];
+
+/// Walk every Feature report carrying one of the five driven
+/// usages and read-modify-write it — Linux `mt_set_modes`
+/// (`hid-multitouch.c:1888-1945`) with the per-usage rules of
+/// `mt_need_to_apply_feature` (`:1818-1887`):
+///
+/// - Device Mode: write `args.input_mode` (first field only;
+///   skipped when the value is outside the field's logical
+///   range, as `narf_hid::ptp::build_mode_feature_report`
+///   already guards).
+/// - ContactMax: only when a class cap exists — write
+///   `min(logical_max, class_max)`, and only when the current
+///   value differs.
+/// - Latency Mode / Surface Switch / Button Switch: always
+///   written when the field exists (Linux returns "apply" for
+///   these unconditionally).
+///
+/// Current field values come from a fresh `GET_FEATURE` per
+/// report — the NARF equivalent of the hid core's cached field
+/// values. A failed GET falls back to a zeroed body (the body
+/// the old mode-only write always produced), so a device that
+/// will not answer GET still gets its mode byte.
+///
+/// Returns the report IDs actually written, in ascending order.
+/// A failed SET aborts with the error; reports already written
+/// stand (Linux ignores `hid_hw_request` errors the same way —
+/// best-effort per report).
+pub async fn set_modes<I: MtFeatureIo + ?Sized>(
+    d: &ReportDescriptor,
+    io: &I,
+    args: &MtModeArgs,
+) -> Result<Vec<u8>, MtFeatureError> {
+    let mut report_ids: Vec<u8> = Vec::new();
+    for &(page, usage) in &MODE_USAGES {
+        if let Some((field, _)) = find_feature_field(d, page, usage) {
+            if !report_ids.contains(&field.report_id) {
+                report_ids.push(field.report_id);
+            }
+        }
+    }
+    report_ids.sort_unstable();
+    // `force_get_feature` is subsumed by the read-modify-write
+    // GET below (see `MtModeArgs`); keep the field for parity
+    // with the class quirk table.
+    let _ = args.force_get_feature;
+
+    let mut written = Vec::new();
+    for report_id in report_ids {
+        let body_len = report_body_len(d, report_id);
+        let mut body = get_feature_body(io, report_id, body_len)
+            .await
+            .unwrap_or_else(|_| alloc::vec![0u8; body_len]);
+        let mut dirty = false;
+        for &(page, usage) in &MODE_USAGES {
+            let Some((field, index)) = find_feature_field(d, page, usage) else {
+                continue;
+            };
+            if field.report_id != report_id {
+                continue;
+            }
+            let Some(scalar) = scalar_field(&field, index, (page, usage)) else {
+                continue;
+            };
+            match usage {
+                digitizer::DEVICE_MODE => {
+                    if i32::from(args.input_mode) < field.logical_min
+                        || i32::from(args.input_mode) > field.logical_max
+                    {
+                        continue;
+                    }
+                    if pack(&scalar, &mut body, &[i32::from(args.input_mode)]).is_ok() {
+                        dirty = true;
+                    }
+                }
+                digitizer::CONTACT_COUNT_MAX => {
+                    let Some(class_max) = args.class_max.filter(|&m| m > 0) else {
+                        continue;
+                    };
+                    let want = field.logical_max.min(i32::from(class_max));
+                    let current = extract(&scalar, &body)
+                        .ok()
+                        .and_then(|v| v.first().copied());
+                    if current != Some(want) && pack(&scalar, &mut body, &[want]).is_ok() {
+                        dirty = true;
+                    }
+                }
+                digitizer::LATENCY_MODE => {
+                    if pack(&scalar, &mut body, &[args.latency as i32]).is_ok() {
+                        dirty = true;
+                    }
+                }
+                digitizer::SURFACE_SWITCH => {
+                    if pack(
+                        &scalar,
+                        &mut body,
+                        &[i32::from(args.report_mode.has_contacts())],
+                    )
+                    .is_ok()
+                    {
+                        dirty = true;
+                    }
+                }
+                digitizer::BUTTON_SWITCH => {
+                    if pack(
+                        &scalar,
+                        &mut body,
+                        &[i32::from(args.report_mode.has_buttons())],
+                    )
+                    .is_ok()
+                    {
+                        dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if dirty {
+            io.set_feature(report_id, &body).await?;
+            written.push(report_id);
+        }
+    }
+    Ok(written)
 }

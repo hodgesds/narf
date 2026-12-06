@@ -37,10 +37,12 @@
 //!    Interface) to fetch the raw Report Descriptor.
 //! 4. Parse it with `narf_hid::descriptor::parse` then look for a PTP
 //!    profile via `narf_hid::ptp::detect`.
-//! 5. If matched: write the Mode Feature Report (`SET_REPORT` for
-//!    Feature, value=mode_report_id, mode byte = 3 → "Mouse and
-//!    Touch" Microsoft mode) so the device emits PTP-format reports
-//!    instead of falling back to Boot Mouse on attach.
+//! 5. If matched: run the MT feature get/set (issue #2801) —
+//!    fetch ContactMax / Button Type / the Win8 blob, then apply
+//!    the modes (`mt_set_modes`, NORMAL + ALL), which includes
+//!    the Mode Feature Report write (mode byte = 3 → "Mouse and
+//!    Touch" Microsoft mode) so the device emits PTP-format
+//!    reports instead of falling back to Boot Mouse on attach.
 //!    5b. Attach the MT class driver (`MtDevice::attach`, class Win8)
 //!    and register it (issue #2799); `pump_all` routes each decoded
 //!    report through `MtDevice::pump_ptp` as well as the
@@ -55,15 +57,18 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use async_trait::async_trait;
 use narf_hid::descriptor::{self, ReportDescriptor};
 use narf_hid::ptp::{self, DecodedReport, PtpProfile};
 use narf_input::{
     evdev::{dispatch_rel_to_node, rel, DeviceCaps, DeviceId, DeviceNode, ROUTER},
     push_global, InputEvent, PointerButtons, PointerEvent,
 };
+use narf_input_driver::hid_mt_features::{MtFeatureError, MtFeatureIo, MtFeatureValues};
 use narf_input_driver::hid_multitouch::{self, MtClass, MtDevice};
 use narf_input_driver::i2c_hid_touch::{self, PtpPumpState};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -82,6 +87,7 @@ pub const HID_DESC_TYPE_HID: u8 = 0x21;
 pub const HID_DESC_TYPE_REPORT: u8 = 0x22;
 
 /// Class-specific request codes (HID 1.11 §7.2).
+pub const HID_REQ_GET_REPORT: u8 = 0x01;
 pub const HID_REQ_SET_REPORT: u8 = 0x09;
 
 /// Per-poll buffer size for an interrupt-IN read off a PTP touchpad.
@@ -94,6 +100,94 @@ pub const PTP_REPORT_BUF_BYTES: usize = 128;
 /// `bmRequestType` values (USB 2.0 §9.3, table 9-2).
 pub const RT_DEV_TO_HOST_STD_IFACE: u8 = 0x81;
 pub const RT_HOST_TO_DEV_CLASS_IFACE: u8 = 0x21;
+/// Device-to-host, class, interface — the `GET_REPORT` direction.
+pub const RT_DEV_TO_HOST_CLASS_IFACE: u8 = 0xA1;
+
+/// `MtFeatureIo` over the xHCI control transfers (issue #2801):
+/// `GET_REPORT` / `SET_REPORT` (Feature) on this touchpad's
+/// interface, the USB half of Linux's `hid_hw_raw_request`.
+struct XhciFeatureIo<'a> {
+    xhci: &'a Xhci,
+    slot: u8,
+    iface: u8,
+}
+
+#[async_trait]
+impl MtFeatureIo for XhciFeatureIo<'_> {
+    async fn get_feature(&self, report_id: u8, buf: &mut [u8]) -> Result<usize, MtFeatureError> {
+        // `control_in` requires `out.len() == w_length`; the
+        // device returns the report ID first for numbered reports.
+        self.xhci
+            .control_in(
+                self.slot,
+                RT_DEV_TO_HOST_CLASS_IFACE,
+                HID_REQ_GET_REPORT,
+                (3u16 << 8) | u16::from(report_id),
+                u16::from(self.iface),
+                buf,
+            )
+            .await
+            .map_err(|_| MtFeatureError::Io)
+    }
+
+    async fn set_feature(&self, report_id: u8, body: &[u8]) -> Result<(), MtFeatureError> {
+        self.xhci
+            .control_out(
+                self.slot,
+                RT_HOST_TO_DEV_CLASS_IFACE,
+                HID_REQ_SET_REPORT,
+                // wValue = (report-type << 8) | report-id. Feature = 3.
+                (3u16 << 8) | u16::from(report_id),
+                u16::from(self.iface),
+                body,
+            )
+            .await
+            .map_err(|_| MtFeatureError::Io)?;
+        Ok(())
+    }
+}
+
+/// Probe-time MT feature get/set (issue #2801): fetch the wire
+/// values, then apply the modes (NORMAL + ALL). Non-fatal — a
+/// device that will not answer `GET_FEATURE` still gets its mode
+/// byte from the zeroed-body fallback inside `set_modes`, and a
+/// failed SET is logged while the bind continues.
+async fn apply_mt_feature_modes(
+    io: &XhciFeatureIo<'_>,
+    parsed: &ReportDescriptor,
+) -> MtFeatureValues {
+    use core::fmt::Write as _;
+    use narf_input_driver::hid_mt_features::{
+        feature_mapping, mode, set_modes, LatencyMode, MtModeArgs, ReportMode,
+    };
+    let features = feature_mapping(parsed, io).await;
+    let args = MtModeArgs {
+        input_mode: mode::TOUCHPAD,
+        class_max: None,
+        force_get_feature: false,
+        latency: LatencyMode::Normal,
+        report_mode: ReportMode::ALL,
+    };
+    match set_modes(parsed, io, &args).await {
+        Ok(written) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  usb-hid-touchpad: MT modes set (max_contacts wire={:?}, button_type={:?}, win8_blob={}, reports={:?})",
+                features.wire_max_contacts,
+                features.button_type,
+                features.win8_blob_fetched,
+                written,
+            );
+        }
+        Err(_) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  usb-hid-touchpad: MT mode-set failed; device may stay in its firmware-default mode",
+            );
+        }
+    }
+    features
+}
 
 /// One bound PTP touchpad. Held in the global [`TOUCHPADS`]
 /// registry; the supervisor's pump cycle drains reports off each.
@@ -228,10 +322,14 @@ pub fn report_descriptor_length(cfg: &[u8], hid_desc_off: usize) -> Option<u16> 
 /// Win8 PTP class — USB carries no VID/PID class table in-tree
 /// (same gap as the i2c side; the full table is a separate
 /// issue), and a generic Precision Touchpad is a Win8 device.
-/// Returns `None` when the descriptor has no MT shape; the bind
-/// proceeds with the relative-motion path alone.
-pub fn attach_mt_device(parsed: &ReportDescriptor) -> Option<Arc<MtDevice>> {
-    let dev = MtDevice::attach(parsed, MtClass::Win8)?;
+/// `features` carries the probe-time `GET_FEATURE` values (issue
+/// #2801). Returns `None` when the descriptor has no MT shape;
+/// the bind proceeds with the relative-motion path alone.
+pub fn attach_mt_device(
+    parsed: &ReportDescriptor,
+    features: &MtFeatureValues,
+) -> Option<Arc<MtDevice>> {
+    let dev = MtDevice::attach(parsed, MtClass::Win8, features)?;
     hid_multitouch::register_device(dev.clone());
     Some(dev)
 }
@@ -269,11 +367,6 @@ pub async fn try_bind_touchpad_already_addressed(
 
     let parsed: ReportDescriptor = descriptor::parse(&blob).map_err(|_| HidError::NoInterruptIn)?;
     let profile = ptp::detect(&parsed).ok_or(HidError::NoInterruptIn)?;
-
-    // MT class driver attach (issue #2799). Non-fatal: a
-    // descriptor `ptp::detect` accepted but `attach` rejects
-    // keeps the relative-motion bind below.
-    let mt = attach_mt_device(&parsed);
 
     // Configure xHC-side endpoint context.
     xhci_dev
@@ -342,25 +435,28 @@ pub async fn try_bind_touchpad_already_addressed(
         )
         .await;
 
-    // Enable Microsoft PTP "Mouse + Touch" mode via the Mode Feature
-    // Report. The mode value is 3 per the MS PTP guide. Failure is
-    // non-fatal (some devices STALL the request and fall back to
-    // their default mode); the worst case is the device reverts to
-    // Boot Mouse semantics.
-    if let Some(mode_report) = ptp::build_mode_feature_report(&profile, 3) {
-        let report_id = mode_report[0] as u16;
-        let _ = xhci_dev
-            .control_out(
-                slot_id,
-                RT_HOST_TO_DEV_CLASS_IFACE,
-                HID_REQ_SET_REPORT,
-                // wValue = (report-type << 8) | report-id. Feature = 3.
-                (3u16 << 8) | report_id,
-                interface_num as u16,
-                &mode_report[1..], // strip leading report-id byte; xHCI sends it via wValue
-            )
-            .await;
-    }
+    // MT feature get/set at probe (issue #2801): fetch the wire
+    // values, then apply the modes — including the Microsoft PTP
+    // "Mouse + Touch" mode write (mode byte 3) that replaces the
+    // old mode-only SET_REPORT below. SET_PROTOCOL(REPORT) above
+    // must precede it: the Feature SET_REPORT would succeed but
+    // be ignored on a device still in Boot Mouse protocol.
+    // Failure is non-fatal (some devices STALL the request and
+    // fall back to their default mode); the worst case is the
+    // device reverts to Boot Mouse semantics. USB has no
+    // suspend/resume hook for touchpads yet (issue #2806), so
+    // probe is the only `set_modes` call site on this transport.
+    let io = XhciFeatureIo {
+        xhci: xhci_dev,
+        slot: slot_id,
+        iface: interface_num,
+    };
+    let mt_features = apply_mt_feature_modes(&io, &parsed).await;
+
+    // MT class driver attach (issue #2799). Non-fatal: a
+    // descriptor `ptp::detect` accepted but `attach` rejects
+    // keeps the relative-motion bind below.
+    let mt = attach_mt_device(&parsed, &mt_features);
 
     let interrupt_in_ep = ep.ep_addr & 0x0F;
     let dci = (interrupt_in_ep * 2) + 1;
@@ -644,7 +740,7 @@ pub(crate) mod tests {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("PTP blob parse"),
         };
-        let dev = match attach_mt_device(&parsed) {
+        let dev = match attach_mt_device(&parsed, &MtFeatureValues::default()) {
             Some(d) => d,
             None => return TestResult::Fail("attach_mt_device rejected the PTP blob"),
         };
