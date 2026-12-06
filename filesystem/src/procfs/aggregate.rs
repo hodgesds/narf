@@ -907,15 +907,23 @@ fn gen_buddyinfo() -> Vec<u8> {
         1
     };
 
+    // One line per (node, zone), DMA32 first like Linux's zone order.
+    // The "Normal" line keeps the exact field layout the single-zone
+    // output had (`zone   Normal`), so existing readers keep parsing.
     for node in 0..max_nodes {
         if narf_memory::node_total(node) == 0 && node > 0 {
             continue;
         }
-        let _ = write!(s, "Node {}, zone   Normal", node);
-        for blocks in narf_memory::node_free_blocks(node) {
-            let _ = write!(s, "  {}", blocks);
+        for (zone, name) in [
+            (narf_memory::Zone::Dma32, "DMA32"),
+            (narf_memory::Zone::Normal, "Normal"),
+        ] {
+            let _ = write!(s, "Node {}, zone {:>8}", node, name);
+            for blocks in narf_memory::node_free_blocks_zoned(node, zone) {
+                let _ = write!(s, "  {}", blocks);
+            }
+            let _ = writeln!(s);
         }
-        let _ = writeln!(s);
     }
     s.into_bytes()
 }
@@ -960,8 +968,12 @@ fn gen_numastat() -> Vec<u8> {
 // ── /proc/pagetypeinfo ───────────────────────────────────────────────
 //
 // Linux: mm/vmstat.c pagetypeinfo_show
-// DEFERRED: migration-type (Unmovable/Movable/Reclaimable/etc.) counters
-// not tracked yet.
+// Unmovable/Movable rows carry real per-zone free-block counts from the
+// buddy (see `narf_memory::node_free_blocks_zoned_mt`).
+// Reclaimable/HighAtomic/Isolate have no NARF partition — NARF tracks
+// only two migratetypes — so those rows stay 0. Counts are free-list
+// blocks only: per-CPU cached frames are excluded, like Linux (which
+// does not count its per-CPU pagesets here).
 
 fn gen_pagetypeinfo() -> Vec<u8> {
     let mut s = String::new();
@@ -973,34 +985,58 @@ fn gen_pagetypeinfo() -> Vec<u8> {
         "Free pages count per migrate type at order       \
          0  1  2  3  4  5  6  7  8  9 10"
     );
-    for node in 0..1usize {
-        for (zone, zone_name) in [("Normal", "Normal"), ("DMA32", "DMA32")].iter() {
-            let _ = writeln!(
-                s,
-                "Node {:4}, zone {:8}, type    Unmovable   0  0  0  0  0  0  0  0  0  0  0",
-                node, zone_name
-            );
-            let _ = writeln!(
-                s,
-                "Node {:4}, zone {:8}, type      Movable   0  0  0  0  0  0  0  0  0  0  0",
-                node, zone_name
-            );
-            let _ = writeln!(
-                s,
-                "Node {:4}, zone {:8}, type  Reclaimable   0  0  0  0  0  0  0  0  0  0  0",
-                node, zone_name
-            );
-            let _ = writeln!(
-                s,
-                "Node {:4}, zone {:8}, type   HighAtomic   0  0  0  0  0  0  0  0  0  0  0",
-                node, zone_name
-            );
-            let _ = writeln!(
-                s,
-                "Node {:4}, zone {:8}, type      Isolate   0  0  0  0  0  0  0  0  0  0  0",
-                node, zone_name
-            );
-            let _ = zone; // suppress dead-code warning on the tuple element
+    let max_nodes = if narf_memory::is_numa_aware() {
+        narf_memory::FRAME_MAX_NUMA_NODES
+    } else {
+        1
+    };
+    for node in 0..max_nodes {
+        if narf_memory::node_total(node) == 0 && node > 0 {
+            continue;
+        }
+        // One row per (zone, migratetype), DMA32 first like Linux's
+        // zone order. The line layout is unchanged from the zeroed
+        // stub, so existing readers keep parsing.
+        for (zone, zone_name) in [
+            (narf_memory::Zone::Dma32, "DMA32"),
+            (narf_memory::Zone::Normal, "Normal"),
+        ] {
+            let rows: [(&str, [usize; narf_memory::BUDDY_ORDER_COUNT]); 5] = [
+                (
+                    "Unmovable",
+                    narf_memory::node_free_blocks_zoned_mt(
+                        node,
+                        zone,
+                        narf_memory::MigrateType::Unmovable,
+                    ),
+                ),
+                (
+                    "Movable",
+                    narf_memory::node_free_blocks_zoned_mt(
+                        node,
+                        zone,
+                        narf_memory::MigrateType::Movable,
+                    ),
+                ),
+                ("Reclaimable", [0; narf_memory::BUDDY_ORDER_COUNT]),
+                ("HighAtomic", [0; narf_memory::BUDDY_ORDER_COUNT]),
+                ("Isolate", [0; narf_memory::BUDDY_ORDER_COUNT]),
+            ];
+            for (type_name, counts) in rows {
+                let _ = write!(
+                    s,
+                    "Node {:4}, zone {:8}, type {:>12}",
+                    node, zone_name, type_name
+                );
+                for (i, count) in counts.iter().enumerate() {
+                    if i == 0 {
+                        let _ = write!(s, "{:>4}", count);
+                    } else {
+                        let _ = write!(s, "{:>3}", count);
+                    }
+                }
+                let _ = writeln!(s);
+            }
         }
     }
     s.into_bytes()
@@ -1628,6 +1664,93 @@ fn smoke_buddyinfo_has_live_order_counts() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/aggregate",
     smoke_buddyinfo_has_live_order_counts
+);
+
+/// /proc/buddyinfo prints one line per (node, zone): both the DMA32
+/// and the Normal lines exist, each with 11 order counts.
+fn smoke_buddyinfo_has_both_zones() -> TestResult {
+    let body = gen_buddyinfo();
+    let text = match String::from_utf8(body) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("buddyinfo not utf-8"),
+    };
+    let mut dma32 = false;
+    let mut normal = false;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        // "Node <n>, zone <name> <11 counts>"
+        if fields.len() != 15 || fields[0] != "Node" || fields[2] != "zone" {
+            return TestResult::Fail("buddyinfo line has the wrong shape");
+        }
+        match fields[3] {
+            "DMA32" => dma32 = true,
+            "Normal" => normal = true,
+            _ => return TestResult::Fail("buddyinfo line names an unknown zone"),
+        }
+    }
+    if dma32 && normal {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("buddyinfo is missing a zone line")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_buddyinfo_has_both_zones
+);
+
+/// /proc/pagetypeinfo carries real counts now: at least one
+/// Unmovable/Movable row has a nonzero free-block count, and the
+/// Reclaimable/HighAtomic/Isolate rows stay all zero (NARF has no
+/// such partitions). The zeroed stub this replaces had no nonzero
+/// count anywhere.
+fn smoke_pagetypeinfo_has_real_counts() -> TestResult {
+    let body = gen_pagetypeinfo();
+    let text = match String::from_utf8(body) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("pagetypeinfo not utf-8"),
+    };
+    let mut real_live = false;
+    let mut rows = 0usize;
+    for line in text.lines() {
+        if !line.starts_with("Node") {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        // "Node <n>, zone <name>, type <name> <11 counts>"
+        if fields.len() != 17 || fields[4] != "type" {
+            return TestResult::Fail("pagetypeinfo row has the wrong shape");
+        }
+        rows += 1;
+        let any_live = fields[6..]
+            .iter()
+            .any(|f| f.parse::<usize>().is_ok_and(|value| value != 0));
+        match fields[5] {
+            "Unmovable" | "Movable" => {
+                if any_live {
+                    real_live = true;
+                }
+            }
+            "Reclaimable" | "HighAtomic" | "Isolate" => {
+                if any_live {
+                    return TestResult::Fail("pagetypeinfo untracked-type row has a nonzero count");
+                }
+            }
+            _ => return TestResult::Fail("pagetypeinfo row names an unknown migratetype"),
+        }
+    }
+    if rows == 0 {
+        return TestResult::Fail("pagetypeinfo has no data rows");
+    }
+    if real_live {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("pagetypeinfo Unmovable/Movable rows are all zero (zeroed stub?)")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/aggregate",
+    smoke_pagetypeinfo_has_real_counts
 );
 
 /// /proc/softirqs: all 10 standard type names are present.

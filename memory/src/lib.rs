@@ -153,10 +153,11 @@ pub use frame::{
     alloc_pages_on, alloc_pages_on_zoned, alloc_pages_zoned, current_cpu_node,
     current_frame_alloc_name, firmware_node_count, free_frame, free_pages, hotplug_node_for_phys,
     init_from_map, install_frame_alloc, install_memory_hotplug_hook, is_numa_aware,
-    mapped_window_end, memory_blocks, node_for_phys, node_free, node_free_blocks, node_total,
-    numa_node_stats, offline_memory_range, online_memory_range, online_node_count,
-    online_node_mask, phys_alloc_ceiling, rebalance_to_topology, release_early_ceiling,
-    reserve_for_slab_promotion, stats as frame_stats,
+    mapped_window_end, masked_alloc_failures, memory_blocks, node_for_phys, node_free,
+    node_free_blocks, node_free_blocks_zoned, node_free_blocks_zoned_mt, node_total,
+    node_total_zoned, numa_node_stats, offline_memory_range, online_memory_range,
+    online_node_count, online_node_mask, phys_alloc_ceiling, rebalance_to_topology,
+    release_early_ceiling, reserve_for_slab_promotion, stats as frame_stats,
     validate_no_overlap as frame_validate_no_overlap, zone_free, zone_total, BuddyFrameAlloc,
     BumpFrameAlloc, FrameAlloc, FrameAllocError, FrameStats, MemAlloc, MemoryBlock,
     MemoryHotplugError, NumaNodeStats, PhysFrame, UsableRegion, BUDDY_FRAME_ALLOC,
@@ -167,6 +168,7 @@ pub use frame::{
 /// The address zone a frame belongs to: `Dma32` below 4 GiB, `Normal` at or
 /// above it. The zone is a property of the frame's address, not stored state
 /// (see `buddy::Zone`).
+pub use buddy::MigrateType;
 pub use buddy::Zone;
 
 /// Whether the complete physical range is reachable through the kernel's
