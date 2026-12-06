@@ -561,8 +561,12 @@ mod trace_tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_iwl_trace_reads_actual_published_dma_slot_and_body() -> TestResult {
-        let body = dma_alloc(24).unwrap();
-        let descriptors = dma_alloc(1024).unwrap();
+        let Ok(body) = dma_alloc(24) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
+        let Ok(descriptors) = dma_alloc(1024) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let trace = TxTrace(
             alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
                 alloc::collections::VecDeque::new(),

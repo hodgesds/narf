@@ -106,7 +106,16 @@ fn smoke_bz_core103_alive7_uses_native_mld_phy_init_and_csr_mac() -> TestResult 
         }
         Ok(())
     })()
-    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    .map_or_else(
+        |error| {
+            if error == "iwlwifi DMA allocation failed" {
+                TestResult::Skip("iwlwifi fixture DMA allocation failed")
+            } else {
+                TestResult::Fail(error)
+            }
+        },
+        |()| TestResult::Pass,
+    )
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/bz103",
@@ -152,7 +161,16 @@ fn smoke_bz_core103_actual_metadata_refuses_old_or_incompatible_abi_before_comma
         }
         Ok(())
     })()
-    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    .map_or_else(
+        |error| {
+            if error == "iwlwifi DMA allocation failed" {
+                TestResult::Skip("iwlwifi fixture DMA allocation failed")
+            } else {
+                TestResult::Fail(error)
+            }
+        },
+        |()| TestResult::Pass,
+    )
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/bz103",

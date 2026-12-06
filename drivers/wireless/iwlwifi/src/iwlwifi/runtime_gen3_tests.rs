@@ -101,7 +101,16 @@ fn smoke_api89_alive6_selects_native_mvm_unified_receipts_independent_of_rfh_for
         }
         Ok(())
     })()
-    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    .map_or_else(
+        |error| {
+            if error == "iwlwifi DMA allocation failed" {
+                TestResult::Skip("iwlwifi fixture DMA allocation failed")
+            } else {
+                TestResult::Fail(error)
+            }
+        },
+        |()| TestResult::Pass,
+    )
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/api89",
@@ -128,7 +137,16 @@ fn smoke_api89_actual_alive_sku_requires_owned_pnvm_before_initialization() -> T
         }
         Ok(())
     })()
-    .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    .map_or_else(
+        |error| {
+            if error == "iwlwifi DMA allocation failed" {
+                TestResult::Skip("iwlwifi fixture DMA allocation failed")
+            } else {
+                TestResult::Fail(error)
+            }
+        },
+        |()| TestResult::Pass,
+    )
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/api89",

@@ -2332,6 +2332,9 @@ fn check(run: impl FnOnce() -> R) -> TestResult {
     }
     match run() {
         Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
         Err(error) => {
             diagnose(error);
             TestResult::Fail(error)

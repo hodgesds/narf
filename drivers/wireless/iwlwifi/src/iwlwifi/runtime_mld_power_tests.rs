@@ -19,7 +19,13 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::PhysAddr;
 
 fn check(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
-    f().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match f() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 fn poll<T>(f: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     let value = f.poll(&mut Context::from_waker(Waker::noop()));

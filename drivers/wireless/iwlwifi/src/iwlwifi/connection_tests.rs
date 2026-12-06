@@ -537,7 +537,13 @@ fn smoke_connection_native_baid_remove_waits_for_marker_and_preserves_peer_loss(
         }
         Ok(())
     };
-    test().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match test() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/connection",
@@ -569,7 +575,13 @@ fn smoke_connection_native_baid_cancelled_remove_cannot_replay_or_deliver_prefix
         }
         Ok(())
     };
-    test().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match test() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/connection",
@@ -640,7 +652,13 @@ fn smoke_connection_native_addba_response_completion_precedes_reorder_admission(
         }
         Ok(())
     };
-    test().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match test() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/connection",

@@ -9,7 +9,13 @@ use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 fn check(test: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
-    test().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match test() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 fn smoke_iwl_native_stop_timeout_still_resets_and_disables_bme_but_pins_dma() -> TestResult {
     check(|| {

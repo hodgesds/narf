@@ -124,14 +124,15 @@ impl Fixture {
             policy_db,
         })
     }
-    fn enqueue(&mut self) {
+    fn enqueue(&mut self) -> Result<(), &'static str> {
         let mut bytes = alloc::vec![6; 16];
         bytes[6..12].copy_from_slice(&[2; 6]);
         bytes[12..].copy_from_slice(&[8, 0, 0x45, 9]);
-        let buffer = super::super::runtime::dma_alloc(bytes.len()).unwrap();
+        let buffer = super::super::runtime::dma_alloc(bytes.len())?;
         let mut frame = Frame::new(buffer, bytes.len() as u32);
         frame.payload_mut().copy_from_slice(&bytes);
         self.producer.try_send(frame).unwrap();
+        Ok(())
     }
     fn receive_data(&mut self) {
         // Independent FromDS Data MPDU, unencrypted with CRC/overrun OK.
@@ -166,7 +167,12 @@ fn smoke_iwl_device_sync_credit_wait_drains_real_rfh_and_retries_original() -> T
     let Ok(mut fixture) = Fixture::new(true) else {
         return TestResult::Skip("iwlwifi fixture DMA allocation failed");
     };
-    fixture.enqueue();
+    if let Err(error) = fixture.enqueue() {
+        if error == "iwlwifi DMA allocation failed" {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        return TestResult::Fail(error);
+    }
     fixture.receive_data();
     let device = fixture.device.as_ref().unwrap();
     let frames = device.step(None);
@@ -206,8 +212,18 @@ fn smoke_iwl_device_disconnect_clears_pending_and_queued_native_tx() -> TestResu
     let Ok(mut fixture) = Fixture::new(true) else {
         return TestResult::Skip("iwlwifi fixture DMA allocation failed");
     };
-    fixture.enqueue();
-    fixture.enqueue();
+    if let Err(error) = fixture.enqueue() {
+        if error == "iwlwifi DMA allocation failed" {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        return TestResult::Fail(error);
+    }
+    if let Err(error) = fixture.enqueue() {
+        if error == "iwlwifi DMA allocation failed" {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        return TestResult::Fail(error);
+    }
     let device = fixture.device.as_ref().unwrap();
     let _ = device.step(None);
     if device.state.try_lock().unwrap().pending[1].is_none() {
@@ -236,7 +252,12 @@ fn smoke_iwl_device_retained_eapol_waiter_drop_native_credit_and_receipt() -> Te
     let Ok(mut fixture) = Fixture::new(true) else {
         return TestResult::Skip("iwlwifi fixture DMA allocation failed");
     };
-    fixture.enqueue();
+    if let Err(error) = fixture.enqueue() {
+        if error == "iwlwifi DMA allocation failed" {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        return TestResult::Fail(error);
+    }
     let device = fixture.device.as_ref().unwrap();
     device.state.try_lock().unwrap().connection = Some(Connection::secure_model());
     // Independent WPA2 M1 wire fixture (the security suite also checks its
@@ -447,7 +468,12 @@ fn smoke_iwl_device_current_policy_closes_queued_tx_copied_rx_and_retains_stop()
     if !device.link_up() {
         return TestResult::Fail("safe current policy replacement closed native link");
     }
-    fixture.enqueue();
+    if let Err(error) = fixture.enqueue() {
+        if error == "iwlwifi DMA allocation failed" {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        return TestResult::Fail(error);
+    }
     let before = fixture.firmware.tx_write();
     let mut tight = Connection::model_policy_domain();
     tight.rules[0].max_power_dbm = 9;

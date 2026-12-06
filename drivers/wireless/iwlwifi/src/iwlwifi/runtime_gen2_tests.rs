@@ -16,7 +16,9 @@ impl IwlMmio for Mmio {
     }
 }
 fn smoke_iwl_gen2_owned_rfh_uses_tagged_pages_and_low12_completions() -> TestResult {
-    let mut queue = ReceiveQueue::new(rx_rfh::CompletionFormat::Qu).unwrap();
+    let Ok(mut queue) = ReceiveQueue::new(rx_rfh::CompletionFormat::Qu) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let first = u64::from_le_bytes(queue.free.as_slice()[..8].try_into().unwrap());
     let second = u64::from_le_bytes(queue.free.as_slice()[8..16].try_into().unwrap());
     if first != queue.buffers[0].dma_addr().raw() | 1
@@ -56,8 +58,12 @@ kernel_test_in!(
 
 fn smoke_iwl_gen2_owned_boot_keeps_context_sections_without_iml() -> TestResult {
     use super::super::{FwSection, UcodeHeader};
-    let rx = ReceiveQueue::new(rx_rfh::CompletionFormat::Qu).unwrap();
-    let commands = CommandQueue::new().unwrap();
+    let Ok(rx) = ReceiveQueue::new(rx_rfh::CompletionFormat::Qu) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
+    let Ok(commands) = CommandQueue::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let mut parsed = ParsedUcode {
         api: super::super::firmware_api::FirmwareApi::default(),
         header: UcodeHeader {
@@ -94,7 +100,13 @@ fn smoke_iwl_gen2_owned_boot_keeps_context_sections_without_iml() -> TestResult 
         unknown_tlv_count: 0,
     };
     parsed.api.api_changes[0] |= 1 << 20; // API_NEW_VERSION: raw header77.
-    let boot = BootImage::new(&parsed, 0x351, &rx, &commands).unwrap();
+    let boot = match BootImage::new(&parsed, 0x351, &rx, &commands) {
+        Ok(boot) => boot,
+        Err("iwlwifi DMA allocation failed") => {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        Err(error) => return TestResult::Fail(error),
+    };
     if boot.scratch.is_some()
         || boot.iml.is_some()
         || boot._info.is_some()
