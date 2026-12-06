@@ -419,8 +419,8 @@ impl<H: SmbusIo> Rmi4Transport for SmbusRmiTransport<H> {
 }
 
 /// Probe one SMBus address as an RMI4 touchpad: negotiate the
-/// protocol version, walk the page-0 PDT, and read the F$01
-/// product info. Returns the negotiated version plus the probe
+/// protocol version, scan the whole PDT (issue #2777), and read
+/// the F$01 product info. Returns the negotiated version plus the probe
 /// on success, or `None` when nothing answers or the version
 /// is unrecognised — the caller declines the address in both
 /// cases. Any manufacturer is accepted (Linux `rmi_f01_probe`
@@ -433,7 +433,7 @@ pub fn probe_at<H: SmbusIo>(io: H, addr: u8) -> Option<(SmbusRmiVersion, Rmi4Dev
 /// pump can rebuild the transport without re-negotiating the
 /// version or re-programming the v2 mapping table. The state
 /// captures the transport exactly as the probe left it (v2/v3
-/// mapping slots programmed by the PDT walk and query reads).
+/// mapping slots programmed by the PDT scan and query reads).
 pub fn probe_at_with_state<H: SmbusIo>(
     io: H,
     addr: u8,

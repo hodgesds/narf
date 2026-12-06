@@ -131,10 +131,11 @@ use narf_input_driver::{
     },
     hid_rmi::{self as rmi, clickpad_btn_left, AttnReport, DeviceQuirks, HidIo, HidRmiTransport},
     rmi4_core::{
-        decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function, walk_pdt_page,
-        F01ProductInfo, F12SensorInfo, F30Query, Rmi4Transport, TransportError, F01_DEVICE_CONTROL,
-        F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED,
-        RMI4_FALLBACK_MAX_COUNT,
+        decode_f11_sensor, decode_f12_data1, decode_f12_sensor, decode_f30_buttons, find_function,
+        flip_y_axis, read_f01_product_info, scan_pdt, F01ProductInfo, F11SensorInfo, F12SensorInfo,
+        F30Query, Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
+        F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED, RMI4_FALLBACK_F11_MAX,
+        RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_MAX_COUNT,
     },
 };
 use narf_lib::sync::IrqSafeSpinLock;
@@ -181,9 +182,11 @@ pub const MAX_OUTPUT_REPORT_SIZE: usize = 256;
 /// serial console keep moving.
 pub const POLL_INPUT_DEADLINE_NS: u64 = 50_000_000;
 
-/// Maximum simultaneously tracked contacts per binding. Matches
-/// `TouchPumpState::MAX_TOUCH_SLOTS` (10) in the I2C-HID touch
-/// driver.
+/// Default slot-table size for a pump ([`PumpState::new`]):
+/// ten slots cover the F$11/F$12 five-finger panels with room
+/// for the ten-object F$12 parts. RMI bindings size the table
+/// to the advertised count instead ([`PumpState::new_with_slots`],
+/// issue #2787).
 pub const MAX_PUMP_SLOTS: usize = 10;
 
 // ── Vendor classification ────────────────────────────────────────────
@@ -709,9 +712,10 @@ impl ElanHidIo for UsbHidIo {
 // (PR #1686, unmerged at authoring time) against the synchronous
 // `Rmi4Transport` surface, so the two transports agree on what
 // "probed" means without either depending on the other's branch:
-// walk PDT page 0, require F$01 plus a 2D sensor (F$11 or F$12),
-// read the F$01 product info (which also proves the register
-// round-trip works end to end), and learn the F$30 GPIO count.
+// scan the whole PDT (issue #2777), require F$01 plus a 2D sensor
+// (F$11 or F$12), read the F$01 product info (which also proves
+// the register round-trip works end to end), and learn the F$30
+// GPIO count.
 
 /// Interrupt-source map: `(function_number, source_mask)` in PDT
 /// order. Linux `rmi_scan_pdt` assigns interrupt sources
@@ -734,8 +738,8 @@ pub fn build_interrupt_map(table: &[PdtEntry]) -> Vec<(u8, u8)> {
 }
 
 /// Probed RMI4 device: the PDT table plus the functions the pump
-/// needs, the F$30 GPIO count, the F$12 sensor limits, and the
-/// interrupt-source map.
+/// needs, the F$30 GPIO count, the F$11/F$12 sensor limits, and
+/// the interrupt-source map.
 #[derive(Debug)]
 pub struct RmiProbe {
     pub table: Vec<PdtEntry>,
@@ -744,12 +748,27 @@ pub struct RmiProbe {
     pub f11: Option<PdtEntry>,
     pub f12: Option<PdtEntry>,
     pub f30: Option<PdtEntry>,
+    /// True when the PDT scan found the device in bootloader
+    /// (flash-programming) mode (issue #2777, Linux
+    /// `rmi_check_bootloader_mode`). Flagged, not failed.
+    pub bootloader_mode: bool,
+    /// PDT-properties byte read at 0x00EF after the scan
+    /// (0x00 when the read failed — Linux assumes 0x00,
+    /// `rmi_driver.c:1221`).
+    pub pdt_properties: u8,
     pub f30_gpio_count: u8,
     /// Decoded F$12 sensor limits (`None` when the device has
     /// no F$12 function). A decode failure fails the probe
     /// (issue #2778) — the pump never runs on placeholder
     /// maxima — so a `Some` here is always a real decode.
     pub f12_sensor: Option<F12SensorInfo>,
+    /// Decoded F$11 sensor limits (`None` when the device has
+    /// no F$11 function or the query reads failed — the pump
+    /// falls back to the 12-bit field placeholder then). Needed
+    /// for the Y flip (issue #2789): the flip axis is the
+    /// sensor maximum of whichever 2D function the frame came
+    /// from.
+    pub f11_sensor: Option<F11SensorInfo>,
     pub interrupt_map: Vec<(u8, u8)>,
 }
 
@@ -765,13 +784,15 @@ impl RmiProbe {
     /// error as "fall back to generic HID").
     pub fn probe(transport: &mut dyn Rmi4Transport) -> Result<Self, TransportError> {
         use core::fmt::Write as _;
-        let table = walk_pdt_page(transport, 0)?;
+        let scan = scan_pdt(transport)?;
+        let table = scan.table;
         let f01 = find_function(&table, F01_DEVICE_CONTROL)
             .copied()
             .ok_or(TransportError::Protocol)?;
-        let mut query = [0u8; 11];
-        transport.read_block(f01.query_base as u16, &mut query)?;
-        let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+        // Full F$01 product info (issue #2779): the 21-byte
+        // basic query plus the conditional Query 42 / DS4 /
+        // package-ID / build-ID queries.
+        let product = read_f01_product_info(transport, f01.query_addr())?;
         let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
         let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
         let f30 = find_function(&table, F30_GPIO_LED).copied();
@@ -785,10 +806,7 @@ impl RmiProbe {
         let mut f30_gpio_count = if f30.is_some() { 8 } else { 0 };
         if let Some(f30e) = &f30 {
             let mut qbuf = [0u8; 2];
-            if transport
-                .read_block(f30e.query_base as u16, &mut qbuf)
-                .is_ok()
-            {
+            if transport.read_block(f30e.query_addr(), &mut qbuf).is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
                     f30_gpio_count = q.gpio_led_count;
                 }
@@ -798,10 +816,9 @@ impl RmiProbe {
         // F$12 sensor limits (issue #2778): a failed decode
         // fails the probe — Linux fails the F$12 function probe
         // instead of binding it on placeholder maxima, and
-        // this probe never decodes F$11, so a dropped F$12
-        // leaves no usable sensor. (The USB pump's F$11 path
-        // runs on hardcoded 0x0FFF ranges; adding USB F$11
-        // decode is not #2778.)
+        // a dropped F$12 leaves no usable sensor (a device
+        // exposes one touch sensor; the F$11 decode below is
+        // for F$11-only parts).
         let f12_sensor = match f12.as_ref() {
             Some(f) => match decode_f12_sensor(transport, f) {
                 Ok(info) => Some(info),
@@ -816,6 +833,12 @@ impl RmiProbe {
             },
             None => None,
         };
+        // F$11 sensor limits, same best-effort shape: the Y
+        // flip (issue #2789) needs the F$11 maxima on F$11-only
+        // parts.
+        let f11_sensor = f11
+            .as_ref()
+            .and_then(|f| decode_f11_sensor(transport, f).ok());
         Ok(Self {
             table,
             product,
@@ -823,10 +846,32 @@ impl RmiProbe {
             f11,
             f12,
             f30,
+            bootloader_mode: scan.bootloader_mode,
+            pdt_properties: scan.pdt_properties,
             f30_gpio_count,
             f12_sensor,
+            f11_sensor,
             interrupt_map,
         })
+    }
+
+    /// Sensor-maximum X/Y: F$12 preferred (a device never
+    /// exposes both as its touch sensor); field-width fallbacks
+    /// when nothing decoded. Mirrors
+    /// `rmi4_core::Rmi4DeviceProbe::sensor_axis_maxima` — the
+    /// same axis the shared pump flips Y against (issue #2789).
+    pub fn sensor_axis_maxima(&self) -> (u16, u16) {
+        if let Some(f12) = self.f12_sensor {
+            return (f12.max_x, f12.max_y);
+        }
+        if let Some(f11) = self.f11_sensor {
+            return (f11.max_x, f11.max_y);
+        }
+        if self.f12.is_some() {
+            (RMI4_FALLBACK_F12_MAX, RMI4_FALLBACK_F12_MAX)
+        } else {
+            (RMI4_FALLBACK_F11_MAX, RMI4_FALLBACK_F11_MAX)
+        }
     }
 
     /// Maximum F$12 objects the sensor reports. A probe that
@@ -838,6 +883,18 @@ impl RmiProbe {
         self.f12_sensor
             .map(|s| s.max_objects)
             .unwrap_or(RMI4_FALLBACK_MAX_COUNT)
+    }
+
+    /// Simultaneous-contact slots for the caps and the pump:
+    /// the decoded F$12 object count when an F$12 sensor is
+    /// present, else the F$11 fallback (the F$11 path here
+    /// decodes at most 5 fingers — see `pump_rmi_report`).
+    pub fn sensor_slots(&self) -> usize {
+        if self.f12.is_some() {
+            self.f12_max_objects()
+        } else {
+            RMI4_FALLBACK_MAX_COUNT
+        }
     }
 
     /// Interrupt-source mask for `function_number` (0 when the
@@ -868,10 +925,7 @@ fn read_rmi_buttons(
     }
     let nbytes = (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1);
     let mut buf = alloc::vec![0u8; nbytes];
-    if transport
-        .read_block(f30.data_base as u16, &mut buf)
-        .is_err()
-    {
+    if transport.read_block(f30.data_addr(), &mut buf).is_err() {
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
@@ -911,10 +965,14 @@ impl PumpContact {
 }
 
 /// Mutable per-binding pump state, carried between reports.
+/// The slot table is sized at construction — `new_with_slots`
+/// with the probe's advertised count for RMI bindings (issue
+/// #2787); the `new` default covers the Elan bindings, whose
+/// reports carry at most [`elan::ELAN_MAX_FINGERS`] contacts.
 #[derive(Debug)]
 pub struct PumpState {
-    slots: [bool; MAX_PUMP_SLOTS],
-    last_pos: [(i32, i32); MAX_PUMP_SLOTS],
+    slots: Vec<bool>,
+    last_pos: Vec<(i32, i32)>,
     evdev: MtEvdevState,
     last_button: bool,
     /// Stashed Elan 0x82 first-finger half, completed by the next
@@ -923,14 +981,29 @@ pub struct PumpState {
 }
 
 impl PumpState {
+    /// Pump with the default [`MAX_PUMP_SLOTS`] slots.
     pub fn new() -> Self {
+        Self::new_with_slots(MAX_PUMP_SLOTS)
+    }
+
+    /// Pump with `slots` slots — the probe's advertised
+    /// object/finger count ([`RmiProbe::sensor_slots`]). `0` is
+    /// clamped to 1 so a malformed probe cannot produce a
+    /// permanently-dead pump.
+    pub fn new_with_slots(slots: usize) -> Self {
+        let slots = slots.max(1);
         Self {
-            slots: [false; MAX_PUMP_SLOTS],
-            last_pos: [(0, 0); MAX_PUMP_SLOTS],
-            evdev: MtEvdevState::new(MAX_PUMP_SLOTS),
+            slots: alloc::vec![false; slots],
+            last_pos: alloc::vec![(0, 0); slots],
+            evdev: MtEvdevState::new(slots),
             last_button: false,
             elan_prev_first: None,
         }
+    }
+
+    /// Number of slots this pump tracks.
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
     }
 
     /// Emit one frame of contacts: `TouchEvent`s on the global ring
@@ -951,7 +1024,11 @@ impl PumpState {
     ) -> usize {
         let mut pushed = 0usize;
         let mut updates: Vec<MtContactUpdate> = Vec::new();
-        for (i, c) in contacts.iter().enumerate().take(MAX_PUMP_SLOTS) {
+        // Contacts past the table are dropped — the table is
+        // sized from the probe, so that bound only bites when a
+        // caller hands the pump more contacts than the device
+        // advertised (issue #2787).
+        for (i, c) in contacts.iter().enumerate().take(self.slots.len()) {
             let slot = i as u8;
             if c.present {
                 let state = if self.slots[i] {
@@ -1049,6 +1126,13 @@ fn pump_rmi_report(
         return 0;
     };
     let sources = attn.interrupt_sources;
+    // Linux `flip_y` (issue #2789): the flip axis is the decoded
+    // sensor maximum of whichever 2D function produced the frame
+    // — the same axis the shared pump flips against. The flip
+    // happens at contact construction, not in `emit_contacts`:
+    // the Elan-native path shares that emitter and its contacts
+    // are already flipped in `ElanFinger::decode`.
+    let max_y = probe.sensor_axis_maxima().1 as i32;
     let (contacts, btn) = {
         let mut t = transport.lock();
         let t: &mut dyn Rmi4Transport = &mut **t;
@@ -1068,7 +1152,7 @@ fn pump_rmi_report(
                     // descriptor (fallback 5).
                     let nobj = probe.f12_max_objects();
                     let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-                    match t.read_block(f12.data_base as u16, &mut buf) {
+                    match t.read_block(f12.data_addr(), &mut buf) {
                         Ok(()) => decode_f12_data1(&buf, nobj).ok(),
                         Err(_) => None,
                     }
@@ -1079,7 +1163,7 @@ fn pump_rmi_report(
                         .map(|o| PumpContact {
                             present: o.present && o.is_touching_finger(),
                             x: o.x as i32,
-                            y: o.y as i32,
+                            y: flip_y_axis(o.y as i32, max_y),
                             pressure: o.z as i32,
                         })
                         .collect();
@@ -1101,7 +1185,7 @@ fn pump_rmi_report(
                     TouchpadReport::parse(attn.data, 5).ok()
                 } else {
                     let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(5)];
-                    match t.read_block(f11.data_base as u16, &mut buf) {
+                    match t.read_block(f11.data_addr(), &mut buf) {
                         Ok(()) => TouchpadReport::parse(&buf, 5).ok(),
                         Err(_) => None,
                     }
@@ -1113,7 +1197,7 @@ fn pump_rmi_report(
                         .map(|f| PumpContact {
                             present: f.present,
                             x: f.x as i32,
-                            y: f.y as i32,
+                            y: flip_y_axis(f.y as i32, max_y),
                             pressure: 0,
                         })
                         .collect();
@@ -1422,10 +1506,12 @@ fn add_mt_axes(caps: &mut DeviceCaps, max_slots: usize, x: AxisInfo, y: AxisInfo
 /// sensor range, clickpad button, `INPUT_PROP_POINTER |
 /// INPUT_PROP_BUTTONPAD` (the same property bits the I2C-HID PTP
 /// caps carry — libinput classifies BUTTONPAD devices as
-/// touchpads).
-fn rmi_caps() -> DeviceCaps {
+/// touchpads). `slots` is the probe's advertised object count
+/// ([`RmiProbe::sensor_slots`], issue #2787) — the caps must
+/// offer one slot per object the pump can track.
+fn rmi_caps(slots: usize) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
-    add_mt_axes(&mut caps, MAX_PUMP_SLOTS, axis(0, 0xFFFF), axis(0, 0xFFFF));
+    add_mt_axes(&mut caps, slots, axis(0, 0xFFFF), axis(0, 0xFFFF));
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, 255));
     caps.add_key(evkey::BTN_TOUCH);
@@ -1709,7 +1795,7 @@ async fn probe_and_register(
             // fallback in the caller never inherits a device left
             // in ATTN mode (issue #2794).
             let probe = bring_up_rmi_transport(&mut transport, parsed).map_err(|_| NOT_BOUND)?;
-            let mut caps = rmi_caps();
+            let mut caps = rmi_caps(probe.sensor_slots());
             if let Some(id) = resolve_usb_identity(
                 xhci_dev,
                 slot_id,
@@ -1722,6 +1808,9 @@ async fn probe_and_register(
                 apply_identity(&mut caps, &id);
             }
             let (evdev_id, evdev_node) = ROUTER.register_device(caps);
+            // Pump sized to the advertised object count (issue
+            // #2787); read before the probe moves into `kind`.
+            let pump_slots = probe.sensor_slots();
             let binding = Arc::new(RmiElanBinding {
                 slot_id,
                 in_dci,
@@ -1731,7 +1820,7 @@ async fn probe_and_register(
                     probe,
                     transport: IrqSafeSpinLock::new(Box::new(transport)),
                 },
-                pump: IrqSafeSpinLock::new(PumpState::new()),
+                pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
                 mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
                 x_range: (0, 0xFFFF),
                 y_range: (0, 0xFFFF),
@@ -2037,11 +2126,16 @@ pub(crate) mod tests {
                     let len = u16::from_le_bytes([report[4], report[5]]) as usize;
                     // The transport stages read-data responses for
                     // page 0 only (the fixture image is page 0).
-                    // Silicon chunks reads at the input-report
-                    // size, so a read longer than one 62-byte
-                    // chunk stages one read-data response per
-                    // chunk, in order — the transport's drain
-                    // loop polls until the request is filled.
+                    // Higher pages are unpopulated: zeros, i.e. an
+                    // end-of-table slot, so the PDT scan stops
+                    // after two consecutive empty pages (issue
+                    // #2777) instead of re-reading page 0's
+                    // entries on every page. Silicon chunks reads
+                    // at the input-report size, so a read longer
+                    // than one 62-byte chunk stages one read-data
+                    // response per chunk, in order — the
+                    // transport's drain loop polls until the
+                    // request is filled.
                     let lo = (addr & 0xFF) as usize;
                     if len == 0 {
                         self.staged_in
@@ -2055,7 +2149,11 @@ pub(crate) mod tests {
                             break;
                         }
                         let mut resp = alloc::vec![rmi::RMI_READ_DATA_REPORT_ID, take as u8];
-                        resp.extend_from_slice(&self.page[off..off + take]);
+                        if self.cur_page == 0 {
+                            resp.extend_from_slice(&self.page[off..off + take]);
+                        } else {
+                            resp.extend_from_slice(&[0u8; 62][..take]);
+                        }
                         self.staged_in.push_back(resp);
                         off += take;
                         remaining -= take;
@@ -2145,10 +2243,15 @@ pub(crate) mod tests {
         page[s3 + 5] = F30_GPIO_LED;
         // Terminator (function_number = 0) at the next slot.
         page[s3 - PDT_ENTRY_SIZE + 5] = 0x00;
-        // F$01 product info at query base 0x10: manuf=1, props,
-        // firmware 0x1234, date, tester, serial.
-        page[0x10..0x10 + 11]
-            .copy_from_slice(&[0x01, 0x10, 0x34, 0x12, 24, 5, 29, 0x42, 0x42, 0xCA, 0xFE]);
+        // F$01 product info at query base 0x10 (21-byte basic
+        // block, issue #2779): manuf=1, Q1=0x10 (charger-input
+        // bit; no Query 42, so no conditional queries follow),
+        // productinfo 0x101, date 24/05/29, product ID
+        // "SYNA8002".
+        page[0x10..0x10 + 21].copy_from_slice(&[
+            0x01, 0x10, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
+        ]);
         // F$30 query at its query base 0x40: HAS_GPIO + 8 lines.
         page[0x40] = 0x08;
         page[0x40 + 1] = 0x08;
@@ -2223,7 +2326,10 @@ pub(crate) mod tests {
         probe: RmiProbe,
         transport: HidRmiTransport<FakeUsbHidIo>,
     ) -> Arc<RmiElanBinding> {
-        let caps = rmi_caps();
+        // Caps and pump sized to the advertised object count
+        // (issue #2787), mirroring the production bind path.
+        let pump_slots = probe.sensor_slots();
+        let caps = rmi_caps(pump_slots);
         let (evdev_id, evdev_node) = ROUTER.register_device(caps);
         Arc::new(RmiElanBinding {
             slot_id: 7,
@@ -2234,7 +2340,7 @@ pub(crate) mod tests {
                 probe,
                 transport: IrqSafeSpinLock::new(Box::new(transport)),
             },
-            pump: IrqSafeSpinLock::new(PumpState::new()),
+            pump: IrqSafeSpinLock::new(PumpState::new_with_slots(pump_slots)),
             mute_led: IrqSafeSpinLock::new(elan::ElanMuteLed::new(false)),
             x_range: (0, 0xFFFF),
             y_range: (0, 0xFFFF),
@@ -2790,6 +2896,16 @@ pub(crate) mod tests {
         if probe.f30.is_none() || probe.f30_gpio_count != 8 {
             return TestResult::Fail("F30 must be present with 8 GPIO lines");
         }
+        // Multi-page scan (issue #2777): only page 0 carries
+        // functions in this fixture — pages 1 and 2 are empty,
+        // so the table holds exactly the three page-0 entries,
+        // no bootloader mode, and PDT properties 0x00.
+        if probe.table.len() != 3 {
+            return TestResult::Fail("scan must find exactly the three page-0 functions");
+        }
+        if probe.bootloader_mode || probe.pdt_properties != 0 {
+            return TestResult::Fail("probe must not report bootloader mode or properties");
+        }
         // F$12 sensor limits from the query registers: the
         // fixture's Data-1 descriptor reports 10 objects and
         // Control-8 tuning gives 0x1234 x 0x2345 maxima.
@@ -2990,6 +3106,80 @@ pub(crate) mod tests {
         smoke_rmi_attn_pump_emits_touch_events
     );
 
+    fn smoke_rmi_attn_pump_flips_y() -> TestResult {
+        // Linux `flip_y` (issue #2789): the fixture's F$12
+        // maxima are 0x1234 x 0x2345, so a raw (0x0100, 0x0200)
+        // finger lands at (0x0100, 0x2145) — y = 0x2345 - 0x0200
+        // — on the ring (the pump normalises against the
+        // 0..0xFFFF field range, so the flipped value passes
+        // through unchanged) and the release replays the same
+        // flipped position.
+        let fake = FakeUsbHidIo::new(rmi_page_image());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        if transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).is_err() {
+            return TestResult::Fail("set_mode failed over fake HID");
+        }
+        let probe = match RmiProbe::probe(&mut transport) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("RMI probe failed over fake HID"),
+        };
+        if probe.sensor_axis_maxima() != (0x1234, 0x2345) {
+            return TestResult::Fail("probe must decode the F$12 sensor maxima");
+        }
+        let binding = rmi_binding_for_test(probe, transport);
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        // ATTN report: F12 sources (bits 1-2 = 0x06) + one F12
+        // finger object at (0x0100, 0x0200), pressure 0x40.
+        let attn: Vec<u8> = alloc::vec![
+            rmi::RMI_ATTN_REPORT_ID,
+            0x06,
+            0x01, // object type: FINGER
+            0x00,
+            0x01, // X = 0x0100
+            0x00,
+            0x02, // Y = 0x0200
+            0x40, // Z
+            0x05, // Wx
+            0x06, // Wy
+        ];
+        let pushed = pump_report(&binding, &attn);
+        if pushed < 1 {
+            return TestResult::Fail("ATTN pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down && t.x == 0x0100 && t.y == 0x2145 => {}
+            Some(_) => return TestResult::Fail("expected Down at 0x0100/0x2145 (Y flipped)"),
+            None => return TestResult::Fail("no TouchEvent in ring after ATTN pump"),
+        }
+        // An all-absent ATTN (F12 sources set, object type NONE)
+        // releases the slot at the same flipped position.
+        let release: Vec<u8> = alloc::vec![
+            rmi::RMI_ATTN_REPORT_ID,
+            0x06,
+            0x00, // object type: NONE
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        let pushed2 = pump_report(&binding, &release);
+        if pushed2 < 1 {
+            return TestResult::Fail("release ATTN pump pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Up && t.x == 0x0100 && t.y == 0x2145 => {}
+            Some(_) => return TestResult::Fail("expected Up at 0x0100/0x2145 (Y flipped)"),
+            None => return TestResult::Fail("no TouchEvent for release ATTN"),
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_rmi_attn_pump_flips_y);
+
     fn smoke_rmi_attn_pump_multi_source_ten_objects() -> TestResult {
         let fake = FakeUsbHidIo::new(rmi_page_image());
         let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
@@ -3067,6 +3257,122 @@ pub(crate) mod tests {
         smoke_rmi_attn_pump_multi_source_ten_objects
     );
 
+    /// Twelve-object page image for issue #2787: the base
+    /// fixture's Data-1 descriptor with reg 1's subpacket map
+    /// widened from 10 bits (0xFF, 0x07) to 12 bits (0xFF,
+    /// 0x1F), plus the two extra finger objects at Data-1
+    /// offsets 10 and 11. (The objects land at 0xD0/0xD8, over
+    /// the F$30 data byte — single-source ATTN never reads F$30,
+    /// so the overlap is inert here.)
+    fn rmi_page_image_12_objects() -> [u8; 256] {
+        let mut page = rmi_page_image();
+        // Data descriptor structure: reg 1 map high byte at
+        // 0x5D — 0x07 (3 bits) → 0x1F (5 bits): 7 + 5 = 12.
+        page[0x5D] = 0x1F;
+        for i in 10..12 {
+            let base = 0x80 + i * F12_OBJECT_SIZE;
+            page[base] = 0x01; // object type: FINGER
+            let x = 0x0100u16 * (i as u16 + 1);
+            let y = 0x0200u16 + 0x0100u16 * i as u16;
+            page[base + 1..base + 3].copy_from_slice(&x.to_le_bytes());
+            page[base + 3..base + 5].copy_from_slice(&y.to_le_bytes());
+            page[base + 5] = 0x40; // Z
+            page[base + 6] = 0x05; // Wx
+            page[base + 7] = 0x06; // Wy
+        }
+        page
+    }
+
+    /// Issue #2787, USB pump end to end: a part advertising 12
+    /// objects must deliver all twelve contacts. The old fixed
+    /// 10-slot pump dropped the 11th and 12th; the probe, caps,
+    /// and pump are now sized to the advertised count.
+    fn smoke_rmi_attn_pump_twelve_objects() -> TestResult {
+        let fake = FakeUsbHidIo::new(rmi_page_image_12_objects());
+        let mut transport = HidRmiTransport::new(fake, 19, DeviceQuirks::empty());
+        if transport.set_mode(rmi::RMI_MODE_ATTN_REPORTS).is_err() {
+            return TestResult::Fail("set_mode failed over fake HID");
+        }
+        let probe = match RmiProbe::probe(&mut transport) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("RMI probe failed over fake HID"),
+        };
+        if probe.f12_max_objects() != 12 {
+            return TestResult::Fail("probe must decode 12 F12 objects");
+        }
+        if probe.sensor_slots() != 12 {
+            return TestResult::Fail("probe must offer 12 slots");
+        }
+        let binding = rmi_binding_for_test(probe, transport);
+        init_global_ring(32);
+        __reset_global_ring_for_test();
+        // Single-source ATTN: F12 sources (bits 1-2 = 0x06)
+        // with twelve finger objects inline, distinct
+        // coordinates (object i at X = 0x0100 * (i + 1),
+        // Y = 0x0200 + 0x0100 * i, pressure 0x40).
+        let mut attn: Vec<u8> = alloc::vec![rmi::RMI_ATTN_REPORT_ID, 0x06];
+        for i in 0..12 {
+            let x = 0x0100u16 * (i as u16 + 1);
+            let y = 0x0200u16 + 0x0100u16 * i as u16;
+            attn.push(0x01); // object type: FINGER
+            attn.extend_from_slice(&x.to_le_bytes());
+            attn.extend_from_slice(&y.to_le_bytes());
+            attn.push(0x40); // Z
+            attn.push(0x05); // Wx
+            attn.push(0x06); // Wy
+        }
+        let pushed = pump_report(&binding, &attn);
+        if pushed != 12 {
+            return TestResult::Fail("12-object ATTN must push 12 touch events");
+        }
+        let mut seen = [false; 12];
+        let mut xs = [0i32; 12];
+        for _ in 0..12 {
+            match pop_touch() {
+                Some(t) if t.state == TouchState::Down => {
+                    let slot = t.slot as usize;
+                    if slot >= 12 || seen[slot] {
+                        return TestResult::Fail(
+                            "duplicate or out-of-range slot in 12-object ATTN",
+                        );
+                    }
+                    seen[slot] = true;
+                    if t.x == 0 || t.y == 0 {
+                        return TestResult::Fail(
+                            "12-object ATTN contact coordinates must be non-zero",
+                        );
+                    }
+                    xs[slot] = t.x;
+                }
+                Some(_) => {
+                    return TestResult::Fail("expected Down on every 12-object ATTN contact");
+                }
+                None => return TestResult::Fail("fewer than 12 TouchEvents after 12-object ATTN"),
+            }
+        }
+        if pop_touch().is_some() {
+            return TestResult::Fail("extra TouchEvent after 12-object ATTN");
+        }
+        // Every slot arrived, with a distinct X (the fixture
+        // stages a different X per object).
+        for slot in 0..12 {
+            if !seen[slot] {
+                return TestResult::Fail("a slot is missing from the 12-object ATTN");
+            }
+            for other in slot + 1..12 {
+                if xs[slot] == xs[other] {
+                    return TestResult::Fail("12-object ATTN contacts must have distinct X");
+                }
+            }
+        }
+        ROUTER.unregister_device(binding.evdev_id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_rmi_attn_pump_twelve_objects
+    );
+
     fn smoke_fake_hid_io_records_and_replays() -> TestResult {
         let mut fake = FakeUsbHidIo::new([0u8; 256]);
         // A staged input report replays verbatim through
@@ -3082,7 +3388,10 @@ pub(crate) mod tests {
         }
         // An output report is captured for assertion, and a
         // page-select write updates the fake's current page.
-        let page1 = rmi::encode_set_page(1, 19);
+        let page1 = match rmi::encode_set_page(1, 19) {
+            Ok(b) => b,
+            Err(_) => return TestResult::Fail("page-select encode must succeed at size 19"),
+        };
         if fake.output_report(&page1).is_err() {
             return TestResult::Fail("page-select output report failed");
         }

@@ -11,18 +11,30 @@
 //! requests, read data responses, blind writes, and ATTN reports.
 //!
 //! Linux reference (cited per the post-2026-05-20 GPL relicense
-//! window): `linux/drivers/hid/hid-rmi.c`. Specifically:
+//! window): `linux/drivers/hid/hid-rmi.c` at v7.4-rc5.
+//! Specifically:
 //!
-//! - L23-28: report-id assignments (0x01 mouse, 0x09 write,
+//! - L42-52: report-id assignments (0x01 mouse, 0x09 write,
 //!   0x0A read-addr, 0x0B read-data, 0x0C attn, 0x0F set-mode).
-//! - L121-141: `rmi_set_page()` — switch RMI4 page via output
+//! - L223-260: `rmi_set_page()` — switch RMI4 page via output
 //!   report with addr 0xFF.
-//! - L143-163: `rmi_set_mode()` — `HID_REQ_SET_REPORT` of the
+//! - L263-300: `rmi_set_mode()` — `HID_REQ_SET_REPORT` of the
 //!   1-byte Set_RMI_Mode feature report.
-//! - L188-257: `rmi_hid_read_block()` — output report carries the
+//! - L345-505: `rmi_hid_read_block()` — output report carries the
 //!   address+length read request; wait for `RMI_READ_DATA_REPORT`
 //!   to come back via raw-event.
-//! - L753-762: device id table (`rmi_id[]` — USB Razer Blade 14,
+//! - L508-580: `rmi_hid_write_block()` — `-EINVAL` when
+//!   `len + 4 > output_report_size`.
+//! - L1052-1080: `rmi_check_valid_report_id()` — a report counts
+//!   only with a field whose application usage page is
+//!   `>= HID_UP_MSVENDOR` (0xFF00).
+//! - L1199-1405: `rmi_probe()` — validates the 0x0F feature,
+//!   0x0C input and 0x09 output reports + sizes (out >= 6,
+//!   in >= 3) before any mode-set; failures fall through to
+//!   generic HID (`goto start`).
+//! - L934-1011: `rmi_input_configured()` — sets ATTN mode only
+//!   after probe validation.
+//! - L1433-1451: device id table (`rmi_id[]` — USB Razer Blade 14,
 //!   Lenovo X1 Cover, Primax Rezel, Synaptics Acer Switch 5, and
 //!   any HID device on the `HID_GROUP_RMI` bus group).
 //!
@@ -49,29 +61,36 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+use narf_hid::descriptor::{FieldKind, ReportDescriptor};
+
 use crate::i2c_hid::{I2cHidDriver, I2cHidError};
 use crate::rmi4_core::{
-    build_interrupt_map, f01_device_control_byte, f12_sensor_from_descriptors, f30_build_key_map,
-    f30_control_offsets, find_function, parse_register_descriptor, register_descriptor_header,
-    F01DeviceStatus, F01ProductInfo, F11SensorInfo, F12SensorInfo, F30ButtonMap, F30Query,
-    PdtEntry, Rmi4DeviceProbe, Rmi4Transport, RmiRegDescriptor, SensorDecodeError, TransportError,
-    F01_DEVICE_CONTROL, F01_SLEEP_NORMAL, F11_2D_TOUCHPAD, F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
-    F12_2D_TOUCHPAD_NEXT, F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F30_GPIO_LED,
-    PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET, PDT_LAST_SLOT_OFFSET, RMI_REG_DESC_PRESENCE_MAX,
-    RMI_REG_DESC_STRUCT_MAX,
+    build_interrupt_map, f01_probe_ctrl0, f12_sensor_from_descriptors, f30_build_key_map,
+    f30_control_offsets, f30_control_size, find_function, parse_register_descriptor,
+    register_descriptor_header, F01DeviceStatus, F01ExtendedQuery, F01ProductInfo, F11SensorInfo,
+    F12SensorInfo, F30ButtonMap, F30Query, PdtEntry, Rmi4DeviceProbe, Rmi4Transport,
+    RmiRegDescriptor, SensorDecodeError, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
+    F11_CTRL_REG_COUNT, F11_CTRL_SENSOR_MAX_X_POS_OFFSET, F12_2D_TOUCHPAD_NEXT, F12_CTRL_DRIBBLE,
+    F12_CTRL_SENSOR_TUNING, F12_QUERY_HAS_DESCRIPTORS, F12_QUERY_HAS_DRIBBLE, F30_GPIO_LED,
+    F34_FLASH_REFLASH, F34_STATUS_BOOTLOADER_MODE, PDT_ENTRY_SIZE, PDT_FIRST_SLOT_OFFSET,
+    PDT_LAST_SLOT_OFFSET, PDT_PROPERTIES_LOCATION, RMI4_MAX_PAGE, RMI_F01_BASIC_QUERY_LEN,
+    RMI_REG_DESC_PRESENCE_MAX, RMI_REG_DESC_STRUCT_MAX,
 };
 
 // ── Device ID table ────────────────────────────────────────────────
 //
-// Mirror of Linux `rmi_id[]` in `hid-rmi.c:793-801` (v7.4-rc5):
+// Mirror of Linux `rmi_id[]` in `hid-rmi.c:1433-1451`:
 // four `HID_USB_DEVICE` rows plus the "any device in
-// HID_GROUP_RMI" catch-all
-// (`HID_DEVICE(HID_BUS_ANY, HID_GROUP_RMI, HID_ANY_ID,
+// HID_GROUP_RMI" catch-all row (`hid-rmi.c:1447`,
+// `HID_DEVICE(HID_BUS_ANY, HID_GROUP_RMI, HID_ANY_ID,
 // HID_ANY_ID)`). On the i2c-HID transport only the catch-all
 // row can match — the USB rows are bus-gated to `BUS_USB` — so
 // [`classify_device`] gates on the scanned HID group first
 // (issue #2822) and uses this table only to select per-device
-// quirks. The USB-HID glue has its own group check
+// quirks. A Synaptics device with no row here still binds as
+// RMI when its descriptor scans to the RMI group and its
+// reports pass `validate_rmi_reports` (issue #2791). The
+// USB-HID glue has its own group check
 // (`drivers/usb/src/hid/rmi_elan.rs::classify_group`, issue
 // #1718).
 
@@ -97,7 +116,7 @@ pub const USB_DEVICE_ID_PRIMAX_REZEL: u16 = 0x4E72;
 pub const USB_DEVICE_ID_SYNAPTICS_ACER_SWITCH5: u16 = 0x81A7;
 
 /// Quirk flags — packed identically to Linux `RMI_DEVICE_*` in
-/// `hid-rmi.c:35-38`.
+/// `hid-rmi.c:64-70`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceQuirks(pub u32);
 impl DeviceQuirks {
@@ -127,13 +146,15 @@ pub struct DeviceMatch {
     pub quirks: DeviceQuirks,
 }
 
-/// The explicit device list (Linux `rmi_id[]:793-800`). The
-/// "any device in HID_GROUP_RMI" catch-all row
-/// (`hid-rmi.c:800`) is the binding rule on the i2c-HID
-/// transport — see [`classify_device`]. A Synaptics VID with no
-/// row here still binds as RMI when its report descriptor
-/// scans to the RMI group. This table itself stays
-/// explicit-only.
+/// The explicit device list (Linux `rmi_id[]:1435-1445`). The
+/// "any device in HID_GROUP_RMI" catch-all row (`hid-rmi.c:1447`)
+/// is the binding rule on the i2c-HID transport — see
+/// [`classify_device`], which gates on the scanned HID group
+/// (issue #2822). A Synaptics VID with no row here still binds
+/// as RMI when its descriptor scans to the RMI group; the
+/// reports are then validated by `validate_rmi_reports`
+/// (issue #2791) before the session is built. This table itself
+/// stays explicit-only.
 pub const RMI_DEVICE_TABLE: &[DeviceMatch] = &[
     DeviceMatch {
         vendor: USB_VENDOR_ID_RAZER,
@@ -166,6 +187,103 @@ pub fn match_device(vendor: u16, product: u16) -> Option<&'static DeviceMatch> {
         .find(|m| m.vendor == vendor && m.product == product)
 }
 
+/// Vendor usage-page floor (Linux `HID_UP_MSVENDOR`,
+/// `include/linux/hid.h:305`: `0xff000000`, i.e. page
+/// `>= 0xFF00`). The USB RMI glue carries the same constant
+/// (`drivers/usb/src/hid/rmi_elan.rs::HID_VENDOR_USAGE_PAGE_FLOOR`).
+pub const HID_VENDOR_USAGE_PAGE_FLOOR: u16 = 0xFF00;
+
+/// Minimum report sizes Linux refuses to drive below
+/// (`rmi_probe`, `hid-rmi.c:1327`): the write reports occupy
+/// 6 bytes and the read handshake looks at the first 3 bytes
+/// of an input report.
+pub const RMI_MIN_OUTPUT_REPORT_SIZE: usize = 6;
+pub const RMI_MIN_INPUT_REPORT_SIZE: usize = 3;
+
+/// Validated RMI report sizes, derived from the HID report
+/// descriptor the way Linux derives them in `rmi_probe`
+/// (`hid-rmi.c:1298`, `hid-rmi.c:1314`): the input size from the ATTN
+/// report (0x0C), the output size from the write report
+/// (0x09), each including the 1-byte report-id prefix
+/// (`hid_report_len`). The bind layer passes these to
+/// `HidRmiSession::new` — the session never derives sizes
+/// from `wMaxOutputLength` and never falls back to a
+/// hardcoded size.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RmiReportSizes {
+    pub input_report_size: usize,
+    pub output_report_size: usize,
+}
+
+/// Does any field of this report carry a vendor-page
+/// application? Linux `rmi_check_valid_report_id`
+/// (`hid-rmi.c:1052-1080`) requires the report to exist AND
+/// at least one of its fields to have an application usage
+/// page `>= HID_UP_MSVENDOR`. NARF's parser records the
+/// enclosing collections on each field
+/// (`Field::collection_path`) plus the field's own usage page
+/// and usages; any of those on a vendor page is the same
+/// signal (the vendor application collection encloses the
+/// RMI reports).
+fn report_has_vendor_application(desc: &ReportDescriptor, id: u8, kind: FieldKind) -> bool {
+    desc.fields.iter().any(|f| {
+        f.report_id == id
+            && f.kind == kind
+            && (f.usage_page >= HID_VENDOR_USAGE_PAGE_FLOOR
+                || f.usages
+                    .iter()
+                    .any(|&(p, _)| p >= HID_VENDOR_USAGE_PAGE_FLOOR)
+                || f.collection_path
+                    .iter()
+                    .any(|&(p, _)| p >= HID_VENDOR_USAGE_PAGE_FLOOR))
+    })
+}
+
+/// Full report length in bytes, including the 1-byte
+/// report-id prefix — Linux `hid_report_len()`. The body
+/// length comes from the descriptor (`report_body_bits`); a
+/// report id with no fields measures 1 byte (id only).
+fn report_len_bytes(desc: &ReportDescriptor, id: u8, kind: FieldKind) -> usize {
+    let body_bytes = desc.report_body_bits(id, kind).div_ceil(8);
+    1 + body_bytes as usize
+}
+
+/// Validate the three RMI reports against a parsed HID
+/// report descriptor, mirroring Linux `rmi_probe`
+/// (`hid-rmi.c:1276-1335`): the 0x0F set-mode Feature, 0x0C
+/// ATTN Input and 0x09 write Output reports must each exist
+/// with a vendor-page application, and the derived sizes
+/// must satisfy output >= 6 / input >= 3. Returns the
+/// derived sizes on success, `Err(TransportError::Protocol)`
+/// otherwise. Callers fall back to generic HID routing on
+/// error — exactly Linux's `goto start` — and MUST run this
+/// BEFORE constructing the session or calling `probe()`:
+/// `probe()` sends `set_mode` unconditionally, so no RMI
+/// traffic reaches a device that fails this check. Note the
+/// 0x0B read-data report is deliberately not validated here:
+/// Linux v7.4-rc5 does not check it in `rmi_probe` either.
+pub fn validate_rmi_reports(desc: &ReportDescriptor) -> Result<RmiReportSizes, TransportError> {
+    if !report_has_vendor_application(desc, RMI_SET_RMI_MODE_REPORT_ID, FieldKind::Feature) {
+        return Err(TransportError::Protocol);
+    }
+    if !report_has_vendor_application(desc, RMI_ATTN_REPORT_ID, FieldKind::Input) {
+        return Err(TransportError::Protocol);
+    }
+    if !report_has_vendor_application(desc, RMI_WRITE_REPORT_ID, FieldKind::Output) {
+        return Err(TransportError::Protocol);
+    }
+    let sizes = RmiReportSizes {
+        input_report_size: report_len_bytes(desc, RMI_ATTN_REPORT_ID, FieldKind::Input),
+        output_report_size: report_len_bytes(desc, RMI_WRITE_REPORT_ID, FieldKind::Output),
+    };
+    if sizes.output_report_size < RMI_MIN_OUTPUT_REPORT_SIZE
+        || sizes.input_report_size < RMI_MIN_INPUT_REPORT_SIZE
+    {
+        return Err(TransportError::Protocol);
+    }
+    Ok(sizes)
+}
+
 /// Classify a HID device as an RMI4 touchpad for the bind layers.
 ///
 /// The group decides binding, exactly as Linux's `rmi_id[]`
@@ -191,6 +309,12 @@ pub fn match_device(vendor: u16, product: u16) -> Option<&'static DeviceMatch> {
 /// [`crate::hid_elan::classify_device`] /
 /// [`crate::hid_goodix::classify_device`] and deliberately
 /// ignored: an ACPI prefix does not identify an RMI device.
+///
+/// The caller must still run `validate_rmi_reports` before
+/// constructing the session (issue #2791): classification is
+/// the group signal, validation is the report gate, and only
+/// both together admit the device (mirroring Linux's
+/// scan-then-probe split).
 pub fn classify_device(
     _acpi_hid: &str,
     vendor: u16,
@@ -202,12 +326,6 @@ pub fn classify_device(
     }
     match_device(vendor, product).map(|m| m.quirks)
 }
-
-/// Floor of the HID vendor usage pages (`>= 0xFF00`), the
-/// group signal Linux's `hid_scan_report()` looks for alongside
-/// a Generic Desktop Pointer collection when assigning
-/// `HID_GROUP_RMI`.
-pub const HID_VENDOR_USAGE_PAGE_FLOOR: u16 = 0xFF00;
 
 /// Classify a HID device as RMI4 from its report descriptor —
 /// the `HID_GROUP_RMI` catch-all (Linux `hid-rmi.c:1447`,
@@ -272,7 +390,7 @@ pub fn classify_group(
 
 // ── HID Report IDs ─────────────────────────────────────────────────
 //
-// Direct from `hid-rmi.c:23-28`.
+// Direct from `hid-rmi.c:42-52`.
 
 pub const RMI_MOUSE_REPORT_ID: u8 = 0x01;
 pub const RMI_WRITE_REPORT_ID: u8 = 0x09;
@@ -293,7 +411,7 @@ pub const RMI_MODE_ATTN_REPORTS: u8 = 0x01;
 pub const RMI_MODE_NO_PACKED_ATTN_REPORTS: u8 = 0x02;
 
 /// Encode the 2-byte Set_RMI_Mode Feature report (Linux
-/// `rmi_set_mode()` in `hid-rmi.c:143-163`).
+/// `rmi_set_mode()` in `hid-rmi.c:263-300`).
 ///
 /// Returns the body the transport will hand to
 /// `HID_REQ_SET_REPORT(HID_FEATURE_REPORT)`. The leading byte is
@@ -309,7 +427,7 @@ pub fn encode_set_rmi_mode(mode: u8) -> [u8; 2] {
 // (RMI_READ_DATA_REPORT_ID).
 
 /// Encode the output report for `RMI_WRITE_REPORT_ID` — direct
-/// register write. Mirrors `rmi_hid_write_block()` (`hid-rmi.c:259`).
+/// register write. Mirrors `rmi_hid_write_block()` (`hid-rmi.c:508`).
 ///
 /// `addr` is the full 16-bit RMI4 register address. `data` is the
 /// write payload; the device's output-report size includes the
@@ -328,29 +446,27 @@ pub fn encode_set_rmi_mode(mode: u8) -> [u8; 2] {
 /// Returns `Err(TransportError::Protocol)` when the payload
 /// cannot fit the output report (`data.len() + 4 >
 /// output_report_size`) — Linux returns `-EINVAL` there
-/// (`hid-rmi.c:275`); the pre-#2792 encoder silently truncated
+/// (`hid-rmi.c:535`); the pre-#2792 encoder silently truncated
 /// the payload and reported success.
 pub fn encode_write_block(
     addr: u16,
     data: &[u8],
     output_report_size: usize,
 ) -> Result<Vec<u8>, TransportError> {
-    if data.len() + 4 > output_report_size {
+    if output_report_size < 4 || data.len() + 4 > output_report_size {
         return Err(TransportError::Protocol);
     }
     let mut buf = alloc::vec![0u8; output_report_size];
-    if buf.len() >= 4 {
-        buf[0] = RMI_WRITE_REPORT_ID;
-        buf[1] = data.len() as u8;
-        buf[2] = (addr & 0xFF) as u8;
-        buf[3] = (addr >> 8) as u8;
-        buf[4..4 + data.len()].copy_from_slice(data);
-    }
+    buf[0] = RMI_WRITE_REPORT_ID;
+    buf[1] = data.len() as u8;
+    buf[2] = (addr & 0xFF) as u8;
+    buf[3] = (addr >> 8) as u8;
+    buf[4..4 + data.len()].copy_from_slice(data);
     Ok(buf)
 }
 
 /// Encode the output report for `RMI_READ_ADDR_REPORT_ID` —
-/// read request. Mirrors `rmi_hid_read_block()` (`hid-rmi.c:188`).
+/// read request. Mirrors `rmi_hid_read_block()` (`hid-rmi.c:345`).
 ///
 /// Buffer layout:
 ///
@@ -363,20 +479,29 @@ pub fn encode_write_block(
 ///   [5] len_hi
 ///   [..output_report_size] zero-padded by the transport
 /// ```
-pub fn encode_read_addr(addr: u16, len: u16, output_report_size: usize) -> Vec<u8> {
-    let mut buf = alloc::vec![0u8; output_report_size];
-    if buf.len() >= 6 {
-        buf[0] = RMI_READ_ADDR_REPORT_ID;
-        buf[1] = 0;
-        buf[2] = (addr & 0xFF) as u8;
-        buf[3] = (addr >> 8) as u8;
-        buf[4] = (len & 0xFF) as u8;
-        buf[5] = (len >> 8) as u8;
+///
+/// Returns `Err(TransportError::Protocol)` when the report is
+/// smaller than the 6-byte request (issue #2791); the old code
+/// sent an all-zero buffer of the undersized length instead.
+pub fn encode_read_addr(
+    addr: u16,
+    len: u16,
+    output_report_size: usize,
+) -> Result<Vec<u8>, TransportError> {
+    if output_report_size < 6 {
+        return Err(TransportError::Protocol);
     }
-    buf
+    let mut buf = alloc::vec![0u8; output_report_size];
+    buf[0] = RMI_READ_ADDR_REPORT_ID;
+    buf[1] = 0;
+    buf[2] = (addr & 0xFF) as u8;
+    buf[3] = (addr >> 8) as u8;
+    buf[4] = (len & 0xFF) as u8;
+    buf[5] = (len >> 8) as u8;
+    Ok(buf)
 }
 
-/// Encode the output report for `rmi_set_page()` (`hid-rmi.c:121`)
+/// Encode the output report for `rmi_set_page()` (`hid-rmi.c:223`)
 /// — page switch is a 4-byte write to register `0xFF`.
 ///
 /// ```text
@@ -387,16 +512,21 @@ pub fn encode_read_addr(addr: u16, len: u16, output_report_size: usize) -> Vec<u
 ///   [4] page             ← page number
 ///   [..output_report_size] zero-padded
 /// ```
-pub fn encode_set_page(page: u8, output_report_size: usize) -> Vec<u8> {
-    let mut buf = alloc::vec![0u8; output_report_size];
-    if buf.len() >= 5 {
-        buf[0] = RMI_WRITE_REPORT_ID;
-        buf[1] = 1;
-        buf[2] = 0xFF;
-        buf[3] = 0;
-        buf[4] = page;
+///
+/// Returns `Err(TransportError::Protocol)` when the report is
+/// smaller than the 5-byte request (issue #2791); the old code
+/// sent an all-zero buffer of the undersized length instead.
+pub fn encode_set_page(page: u8, output_report_size: usize) -> Result<Vec<u8>, TransportError> {
+    if output_report_size < 5 {
+        return Err(TransportError::Protocol);
     }
-    buf
+    let mut buf = alloc::vec![0u8; output_report_size];
+    buf[0] = RMI_WRITE_REPORT_ID;
+    buf[1] = 1;
+    buf[2] = 0xFF;
+    buf[3] = 0;
+    buf[4] = page;
+    Ok(buf)
 }
 
 /// Extract the page byte from an RMI4 16-bit register address.
@@ -584,7 +714,7 @@ impl<H: HidIo> HidRmiTransport<H> {
         if self.current_page == Some(page) {
             return Ok(());
         }
-        let buf = encode_set_page(page, self.output_report_size);
+        let buf = encode_set_page(page, self.output_report_size)?;
         self.io.output_report(&buf)?;
         self.current_page = Some(page);
         Ok(())
@@ -595,7 +725,7 @@ impl<H: HidIo> Rmi4Transport for HidRmiTransport<H> {
     fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         let page = rmi_page(addr);
         self.set_page(page)?;
-        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size);
+        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size)?;
         // One shared read state machine (issue #2792, Linux
         // `rmi_hid_read_block`, `hid-rmi.c:188`): up to
         // `RMI_READ_RETRIES` attempts; each attempt re-sends the
@@ -693,7 +823,7 @@ impl<H: HidIo> HidRmiTransport<H> {
 
 /// One decoded ATTN report header. Linux equivalent: the bytes
 /// `data[1]` (intr) and `&data[2..]` (packed data) pulled out of
-/// `rmi_input_event()` (`hid-rmi.c:320`).
+/// `rmi_input_event()` (`hid-rmi.c:627-660`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AttnReport<'a> {
     pub interrupt_sources: u8,
@@ -724,7 +854,7 @@ impl<'a> AttnReport<'a> {
 // uses to fake button zones. Linux turns this on via
 // `INPUT_PROP_BUTTONPAD` in `rmi_2d_sensor.c` (and indirectly when
 // `rmi_hid_pdata.gpio_data.disable = true` is set on the
-// `HAS_PHYS_BUTTONS` quirk in `hid-rmi.c:720-721`).
+// `HAS_PHYS_BUTTONS` quirk in `hid-rmi.c:1374-1376`).
 
 /// Classify a device as a clickpad based on F$30 query + quirks.
 /// Returns `true` when the silicon reports a single mechanical
@@ -748,8 +878,10 @@ pub fn clickpad_btn_left(f30_bitmap: u32) -> bool {
 // (`encode_set_rmi_mode`, `encode_set_page`, `encode_read_addr`,
 // `encode_write_block`) against the async [`I2cHidDriver`]
 // instead of duplicating the wire format. The bind pump owns the
-// session: it probes once (mode-set + PDT walk + F$01 query),
-// then routes ATTN reports through the F$11 / F$12 decoders.
+// session: it validates the report descriptor
+// (`validate_rmi_reports`), probes once (mode-set + PDT walk +
+// F$01 query), then routes ATTN reports through the F$11 /
+// F$12 decoders.
 //
 // Read-drain note: while waiting for a `RMI_READ_DATA_REPORT`
 // the session polls the input register; ATTN reports that arrive
@@ -787,7 +919,14 @@ fn map_hid_error(e: I2cHidError) -> TransportError {
 #[derive(Debug)]
 pub struct HidRmiSession<'d> {
     driver: &'d I2cHidDriver,
+    /// Validated output-report size (from `RmiReportSizes`,
+    /// i.e. the 0x09 write report's descriptor length).
     output_report_size: usize,
+    /// Validated input-report size (from `RmiReportSizes`,
+    /// i.e. the 0x0C ATTN report's descriptor length). Floors
+    /// the read-data buffer; Linux sizes its read buffer from
+    /// the same report (`rmi_probe`, `hid-rmi.c:1298`).
+    input_report_size: usize,
     /// Last page we wrote — `Some(page)` only after `set_page`
     /// succeeded. Mirrors the [`HidRmiTransport`] cache.
     current_page: Option<u8>,
@@ -798,18 +937,20 @@ pub struct HidRmiSession<'d> {
 }
 
 impl<'d> HidRmiSession<'d> {
-    /// Construct a session. `output_report_size` comes from the
-    /// HID descriptor's `wMaxOutputLength`; a zero value falls
-    /// back to 19 (one report-id byte + 3-byte header + payload,
-    /// the typical Synaptics size).
-    pub fn new(driver: &'d I2cHidDriver, output_report_size: usize, quirks: DeviceQuirks) -> Self {
+    /// Construct a session. `sizes` MUST come from
+    /// `validate_rmi_reports` on the device's parsed HID
+    /// report descriptor (issue #2791): the caller validates
+    /// the 0x0F/0x0C/0x09 reports and their sizes BEFORE
+    /// constructing the session, so `probe()`'s `set_mode`
+    /// never reaches an unvalidated device. There is no
+    /// fallback size here anymore — the old silent `0 → 19`
+    /// for a zero `wMaxOutputLength` let an undersized
+    /// descriptor drive with a guessed report length.
+    pub fn new(driver: &'d I2cHidDriver, sizes: RmiReportSizes, quirks: DeviceQuirks) -> Self {
         Self {
             driver,
-            output_report_size: if output_report_size == 0 {
-                19
-            } else {
-                output_report_size
-            },
+            output_report_size: sizes.output_report_size,
+            input_report_size: sizes.input_report_size,
             current_page: None,
             read_request_pending: false,
             quirks,
@@ -845,8 +986,17 @@ impl<'d> HidRmiSession<'d> {
             .map_err(map_hid_error)
     }
 
+    /// The validated report sizes this session was built
+    /// with (descriptor-derived, not `wMax*Length`).
+    pub fn report_sizes(&self) -> RmiReportSizes {
+        RmiReportSizes {
+            input_report_size: self.input_report_size,
+            output_report_size: self.output_report_size,
+        }
+    }
+
     /// Switch into RMI mode by writing the Set_RMI_Mode Feature
-    /// report (Linux `rmi_set_mode()`, `hid-rmi.c:143-163`).
+    /// report (Linux `rmi_set_mode()`, `hid-rmi.c:263-300`).
     pub async fn set_mode(&mut self, mode: u8) -> Result<(), TransportError> {
         self.driver
             .set_feature_report(RMI_SET_RMI_MODE_REPORT_ID, &[mode])
@@ -855,12 +1005,12 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Switch RMI page; cached so repeated reads in the same page
-    /// don't re-issue (Linux `rmi_set_page()`, `hid-rmi.c:121`).
+    /// don't re-issue (Linux `rmi_set_page()`, `hid-rmi.c:223-260`).
     pub async fn set_page(&mut self, page: u8) -> Result<(), TransportError> {
         if self.current_page == Some(page) {
             return Ok(());
         }
-        let buf = encode_set_page(page, self.output_report_size);
+        let buf = encode_set_page(page, self.output_report_size)?;
         self.send_output_report(&buf).await?;
         self.current_page = Some(page);
         Ok(())
@@ -878,7 +1028,7 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Read `dst.len()` bytes from RMI4 register `addr`.
-    /// Mirrors `rmi_hid_read_block()` (`hid-rmi.c:188-257`): the
+    /// Mirrors `rmi_hid_read_block()` (`hid-rmi.c:345-505`): the
     /// output report carries the address+length request; the
     /// device echoes data back via `RMI_READ_DATA_REPORT` input
     /// reports, chunked at the input-report size (body starts at
@@ -894,7 +1044,7 @@ impl<'d> HidRmiSession<'d> {
     pub async fn read_block(&mut self, addr: u16, dst: &mut [u8]) -> Result<(), TransportError> {
         let page = rmi_page(addr);
         self.set_page(page).await?;
-        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size);
+        let req = encode_read_addr(addr, dst.len() as u16, self.output_report_size)?;
         self.read_request_pending = true;
         let result = self.read_block_attempts(&req, dst).await;
         self.read_request_pending = false;
@@ -912,7 +1062,16 @@ impl<'d> HidRmiSession<'d> {
         req: &[u8],
         dst: &mut [u8],
     ) -> Result<(), TransportError> {
-        let max_input = self.driver.max_input_length().max(2);
+        // Floor the buffer at the validated ATTN-report size
+        // (Linux sizes its read buffer from that report) while
+        // never shrinking below the transport's declared
+        // `wMaxInputLength`, which bounds every input report
+        // including the 0x0B read-data replies consumed here.
+        let max_input = self
+            .driver
+            .max_input_length()
+            .max(self.input_report_size)
+            .max(2);
         let mut buf = alloc::vec![0u8; max_input];
         let mut last_err = TransportError::Timeout;
         for _attempt in 0..RMI_READ_RETRIES {
@@ -960,7 +1119,7 @@ impl<'d> HidRmiSession<'d> {
     }
 
     /// Write `src` bytes to RMI4 register `addr`. Mirrors
-    /// `rmi_hid_write_block()` (`hid-rmi.c:259`).
+    /// `rmi_hid_write_block()` (`hid-rmi.c:508-580`).
     pub async fn write_block(&mut self, addr: u16, src: &[u8]) -> Result<(), TransportError> {
         // Oversize is rejected before any bus traffic — see the
         // sync `write_block`.
@@ -979,21 +1138,26 @@ impl<'d> HidRmiSession<'d> {
         f11: &PdtEntry,
     ) -> Result<F11SensorInfo, SensorDecodeError> {
         let mut query1 = [0u8; 1];
-        self.read_block(f11.query_base as u16 + 1, &mut query1)
+        self.read_block(f11.query_addr(), &mut query1)
             .await
             .map_err(|_| SensorDecodeError::ReadFailed)?;
+        let mut info = F11SensorInfo::from_query1(query1[0]);
         let mut ctrl = [0u8; 4];
         self.read_block(
-            f11.control_base as u16 + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
+            f11.control_addr() + F11_CTRL_SENSOR_MAX_X_POS_OFFSET,
             &mut ctrl,
         )
         .await
         .map_err(|_| SensorDecodeError::ReadFailed)?;
-        Ok(F11SensorInfo {
-            max_x: u16::from_le_bytes([ctrl[0], ctrl[1]]),
-            max_y: u16::from_le_bytes([ctrl[2], ctrl[3]]),
-            max_fingers: F11SensorInfo::fingers_from_query1(query1[0]),
-        })
+        let max_x = u16::from_le_bytes([ctrl[0], ctrl[1]]);
+        let max_y = u16::from_le_bytes([ctrl[2], ctrl[3]]);
+        if max_x > 0 {
+            info.max_x = max_x;
+        }
+        if max_y > 0 {
+            info.max_y = max_y;
+        }
+        Ok(info)
     }
 
     /// Read one register descriptor over this session (see
@@ -1035,7 +1199,7 @@ impl<'d> HidRmiSession<'d> {
         f12: &PdtEntry,
     ) -> Result<F12SensorInfo, SensorDecodeError> {
         let mut query0 = [0u8; 1];
-        self.read_block(f12.query_base as u16, &mut query0)
+        self.read_block(f12.query_addr(), &mut query0)
             .await
             .map_err(|_| SensorDecodeError::ReadFailed)?;
         if (query0[0] & F12_QUERY_HAS_DESCRIPTORS) == 0 {
@@ -1047,11 +1211,11 @@ impl<'d> HidRmiSession<'d> {
         // is never consumed after parsing — Linux reads it, we
         // skip it.
         let ctrl_desc = self
-            .read_register_descriptor(f12.query_base as u16 + 4)
+            .read_register_descriptor(f12.query_addr() + 4)
             .await
             .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
         let data_desc = self
-            .read_register_descriptor(f12.query_base as u16 + 7)
+            .read_register_descriptor(f12.query_addr() + 7)
             .await
             .map_err(|_| SensorDecodeError::DescriptorInvalid)?;
         let item = ctrl_desc
@@ -1066,7 +1230,7 @@ impl<'d> HidRmiSession<'d> {
             .ok_or(SensorDecodeError::TuningInvalid)?;
         let mut buf = [0u8; 15];
         self.read_block(
-            f12.control_base as u16 + offset as u16,
+            f12.control_addr() + offset as u16,
             &mut buf[..item.reg_size],
         )
         .await
@@ -1074,46 +1238,237 @@ impl<'d> HidRmiSession<'d> {
         f12_sensor_from_descriptors(&ctrl_desc, &data_desc, &buf[..item.reg_size])
     }
 
-    /// Probe the device: set RMI mode with ATTN reports, walk the
-    /// page-0 PDT, read the F$01 product-info query block, and
-    /// decode the F$11/F$12 sensor-maximum queries. A sensor
+    /// Async mirror of `crate::rmi4_core::apply_f01_config`:
+    /// read-modify-write the F$01 control byte, dummy IRQ read,
+    /// then fail when the device still reports UNCONFIGURED.
+    /// Returns whether a stale sleep mode was cleared.
+    async fn apply_f01_config(&mut self, probe: &Rmi4DeviceProbe) -> Result<bool, TransportError> {
+        let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+            .copied()
+            .ok_or(TransportError::Protocol)?;
+        let mut current = [0u8; 1];
+        self.read_block(f01.control_addr(), &mut current).await?;
+        let (ctrl, stale_sleep) = f01_probe_ctrl0(current[0]);
+        self.write_block(f01.control_addr(), &[ctrl]).await?;
+        let mut irq = [0u8; 1];
+        self.read_block(f01.data_addr() + 1, &mut irq).await?;
+        let mut status = [0u8; 1];
+        self.read_block(f01.data_addr(), &mut status).await?;
+        if F01DeviceStatus::decode(status[0]).unconfigured {
+            return Err(TransportError::Protocol);
+        }
+        Ok(stale_sleep)
+    }
+
+    /// Async mirror of `crate::rmi4_core::apply_irq_mask`:
+    /// read-modify-write the F$01 IRQ-enable mask with the
+    /// sources the pumps dispatch on.
+    async fn apply_irq_mask(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let f01 = find_function(&probe.table, F01_DEVICE_CONTROL)
+            .copied()
+            .ok_or(TransportError::Protocol)?;
+        let mut serviced = probe.source_mask_for(F01_DEVICE_CONTROL);
+        serviced |= probe.source_mask_for(F11_2D_TOUCHPAD);
+        serviced |= probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
+        serviced |= probe.source_mask_for(F30_GPIO_LED);
+        if serviced == 0 {
+            return Ok(());
+        }
+        let mut current = [0u8; 1];
+        self.read_block(f01.control_addr() + 1, &mut current)
+            .await?;
+        // Single-byte mask register: only the low 8 sources
+        // fit (the wide u32 map covers the status read side).
+        let mask = current[0] | (serviced as u8);
+        self.write_block(f01.control_addr() + 1, &[mask]).await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_f11`.
+    async fn configure_f11(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let Some(f11) = probe.f11.as_ref() else {
+            return Ok(());
+        };
+        let mut ctrl = [0u8; F11_CTRL_REG_COUNT];
+        self.read_block(f11.control_addr(), &mut ctrl).await?;
+        self.write_block(f11.control_addr(), &ctrl).await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_f12`.
+    async fn configure_f12(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let Some(f12) = probe.f12.as_ref() else {
+            return Ok(());
+        };
+        let mut query0 = [0u8; 1];
+        self.read_block(f12.query_addr(), &mut query0).await?;
+        if (query0[0] & F12_QUERY_HAS_DRIBBLE) == 0 {
+            return Ok(());
+        }
+        let Ok(desc) = self.read_register_descriptor(f12.query_addr() + 4).await else {
+            return Ok(());
+        };
+        let Some(item) = desc.item(F12_CTRL_DRIBBLE) else {
+            return Ok(());
+        };
+        let Some(offset) = desc.reg_offset(F12_CTRL_DRIBBLE) else {
+            return Ok(());
+        };
+        let size = item.reg_size.min(3);
+        let mut buf = [0u8; 3];
+        self.read_block(f12.control_addr() + offset as u16, &mut buf[..size])
+            .await?;
+        self.write_block(f12.control_addr() + offset as u16, &buf[..size])
+            .await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_f30`.
+    async fn configure_f30(&mut self, probe: &Rmi4DeviceProbe) -> Result<(), TransportError> {
+        let Some(f30) = probe.f30.as_ref() else {
+            return Ok(());
+        };
+        let mut qbuf = [0u8; 2];
+        self.read_block(f30.query_addr(), &mut qbuf).await?;
+        let query = F30Query::decode(&qbuf).map_err(|_| TransportError::Protocol)?;
+        let size = f30_control_size(&query);
+        let mut ctrl = alloc::vec![0u8; size];
+        self.read_block(f30.control_addr(), &mut ctrl).await?;
+        self.write_block(f30.control_addr(), &ctrl).await
+    }
+
+    /// Async mirror of `crate::rmi4_core::configure_functions`:
+    /// run the whole per-function config (issue #2776) — F$01
+    /// control, IRQ mask, F$11, F$12, F$30 — stopping at the
+    /// first error. Returns the F$01 step's stale-sleep flag.
+    /// Used by [`HidRmiSession::probe`] and by the HID pump's
+    /// reset recovery (`i2c_hid_bind::pump_rmi_attn`), the
+    /// async counterpart of `recover_from_reset`.
+    pub(crate) async fn configure_functions(
+        &mut self,
+        probe: &Rmi4DeviceProbe,
+    ) -> Result<bool, TransportError> {
+        let stale_sleep = self.apply_f01_config(probe).await?;
+        self.apply_irq_mask(probe).await?;
+        self.configure_f11(probe).await?;
+        self.configure_f12(probe).await?;
+        self.configure_f30(probe).await?;
+        Ok(stale_sleep)
+    }
+
+    /// Check one PDT entry for bootloader mode — the async
+    /// mirror of `rmi4_core::check_bootloader_mode` (Linux
+    /// `rmi_check_bootloader_mode`, `rmi_driver.c:790`).
+    async fn check_bootloader_mode(&mut self, entry: &PdtEntry) -> Result<bool, TransportError> {
+        if entry.function_number == F34_FLASH_REFLASH && entry.function_version > 1 {
+            let mut status = [0u8; 1];
+            self.read_block(entry.data_addr(), &mut status).await?;
+            return Ok(status[0] & F34_STATUS_BOOTLOADER_MODE != 0);
+        }
+        if entry.function_number == F01_DEVICE_CONTROL {
+            let mut status = [0u8; 1];
+            self.read_block(entry.data_addr(), &mut status).await?;
+            return Ok(F01DeviceStatus::decode(status[0]).flash_programming_mode);
+        }
+        Ok(false)
+    }
+
+    /// Scan the whole PDT, pages `0..=RMI4_MAX_PAGE` — the async
+    /// mirror of `rmi4_core::scan_pdt` (Linux `rmi_scan_pdt`,
+    /// `rmi_driver.c:555`): stop after two consecutive empty
+    /// pages or as soon as a function reports bootloader mode,
+    /// then read the PDT properties byte at 0x00EF (best-effort,
+    /// 0x00 on failure). Returns `(table, bootloader_mode,
+    /// pdt_properties)`.
+    async fn scan_pdt(&mut self) -> Result<(Vec<PdtEntry>, bool, u8), TransportError> {
+        let mut table = Vec::new();
+        let mut bootloader_mode = false;
+        let mut empty_pages = 0u8;
+        let mut page: u16 = 0;
+        while page <= RMI4_MAX_PAGE as u16 {
+            // One page, high-to-low — same scan and termination
+            // rules as `walk_pdt_page` in rmi4_core.
+            let mut entries = Vec::new();
+            let mut offset = PDT_LAST_SLOT_OFFSET;
+            let mut buf = [0u8; PDT_ENTRY_SIZE];
+            let base = page << 8;
+            while offset >= PDT_FIRST_SLOT_OFFSET {
+                self.read_block(base + offset, &mut buf).await?;
+                if buf[5] == 0x00 || buf[5] == 0xFF {
+                    break;
+                }
+                match PdtEntry::decode(&buf, page as u8) {
+                    Ok(Some(entry)) => entries.push(entry),
+                    Ok(None) => {} // Unreachable: 0x00/0xFF break above.
+                    Err(_) => break,
+                }
+                if offset < PDT_FIRST_SLOT_OFFSET + PDT_ENTRY_SIZE as u16 {
+                    break;
+                }
+                offset -= PDT_ENTRY_SIZE as u16;
+            }
+            if entries.is_empty() {
+                empty_pages += 1;
+            } else {
+                empty_pages = 0;
+            }
+            for entry in &entries {
+                if self.check_bootloader_mode(entry).await? {
+                    bootloader_mode = true;
+                }
+            }
+            table.extend(entries);
+            if bootloader_mode || empty_pages >= 2 {
+                break;
+            }
+            page += 1;
+        }
+        let mut props = [0u8; 1];
+        let pdt_properties = match self.read_block(PDT_PROPERTIES_LOCATION, &mut props).await {
+            Ok(()) => props[0],
+            Err(_) => 0x00,
+        };
+        Ok((table, bootloader_mode, pdt_properties))
+    }
+
+    /// Probe the device: set RMI mode with ATTN reports, scan
+    /// the whole PDT (issue #2777 — functions on pages above 0
+    /// are visible now), read the F$01 product-info query block,
+    /// and decode the F$11/F$12 sensor-maximum queries. A sensor
     /// whose limits fail to decode is dropped from the probe
     /// (issue #2778; Linux fails that function probe instead of
     /// binding it on placeholder maxima), and the probe fails
-    /// when no usable 2D sensor is left.
+    /// when no usable 2D sensor is left — then runs the whole
+    /// per-function config (issue #2776).
     /// Returns the shared [`Rmi4DeviceProbe`] the bind pump and
     /// the SMBus transport both consume. Fails when the device
-    /// does not answer in RMI mode or has no F$01 function — the
-    /// caller then falls back to generic HID routing.
+    /// does not answer in RMI mode, has no F$01 function, or the
+    /// config fails — the caller then falls back to generic HID
+    /// routing.
+    /// The caller MUST have run `validate_rmi_reports` before
+    /// constructing the session: this sets ATTN mode before any
+    /// descriptor check of its own, exactly as Linux only sets
+    /// the mode after `rmi_probe` validated the reports
+    /// (`rmi_input_configured`, `hid-rmi.c:967`).
     pub async fn probe(&mut self) -> Result<Rmi4DeviceProbe, TransportError> {
         use core::fmt::Write as _;
         self.set_mode(RMI_MODE_ATTN_REPORTS).await?;
-        // PDT walk, page 0 — same high-to-low scan and
-        // termination rules as `walk_pdt_page` in rmi4_core.
-        let mut table = Vec::new();
-        let mut offset = PDT_LAST_SLOT_OFFSET;
-        let mut buf = [0u8; PDT_ENTRY_SIZE];
-        while offset >= PDT_FIRST_SLOT_OFFSET {
-            self.read_block(offset, &mut buf).await?;
-            if buf[5] == 0x00 {
-                break;
-            }
-            match PdtEntry::decode(&buf) {
-                Ok(Some(entry)) => table.push(entry),
-                Ok(None) => {} // 0xFF empty slot — skip and continue.
-                Err(_) => break,
-            }
-            if offset < PDT_FIRST_SLOT_OFFSET + PDT_ENTRY_SIZE as u16 {
-                break;
-            }
-            offset -= PDT_ENTRY_SIZE as u16;
-        }
+        let (table, bootloader_mode, pdt_properties) = self.scan_pdt().await?;
         let f01 = find_function(&table, F01_DEVICE_CONTROL)
             .copied()
             .ok_or(TransportError::Protocol)?;
-        let mut query = [0u8; 11];
-        self.read_block(f01.query_base as u16, &mut query).await?;
-        let product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+        // Full F$01 product info (issue #2779): the 21-byte
+        // basic query plus the conditional Query 42 / DS4 /
+        // package-ID / build-ID queries, driven through the
+        // shared `F01ExtendedQuery` state machine with this
+        // session's async reads.
+        let mut query = [0u8; RMI_F01_BASIC_QUERY_LEN];
+        self.read_block(f01.query_addr(), &mut query).await?;
+        let mut product = F01ProductInfo::decode(&query).map_err(|_| TransportError::Short)?;
+        let mut seq = F01ExtendedQuery::new(f01.query_addr(), &product);
+        while let Some((addr, len)) = seq.next_read() {
+            let mut buf = [0u8; 8];
+            self.read_block(addr, &mut buf[..len]).await?;
+            seq.feed(&buf[..len]);
+        }
+        seq.finish(&mut product);
         let f11 = find_function(&table, F11_2D_TOUCHPAD).copied();
         let f12 = find_function(&table, F12_2D_TOUCHPAD_NEXT).copied();
         let f30 = find_function(&table, F30_GPIO_LED).copied();
@@ -1133,11 +1488,7 @@ impl<'d> HidRmiSession<'d> {
         let mut f30_buttons = F30ButtonMap::default();
         if let Some(f30e) = &f30 {
             let mut qbuf = [0u8; 2];
-            if self
-                .read_block(f30e.query_base as u16, &mut qbuf)
-                .await
-                .is_ok()
-            {
+            if self.read_block(f30e.query_addr(), &mut qbuf).await.is_ok() {
                 if let Ok(q) = F30Query::decode(&qbuf) {
                     f30_gpio_count = q.gpio_led_count;
                     if q.has_gpio() && q.register_count() > 0 {
@@ -1193,39 +1544,47 @@ impl<'d> HidRmiSession<'d> {
         if f11.is_none() && f12.is_none() {
             return Err(TransportError::Protocol);
         }
-        // F$01 status at bring-up (issue #2774, Linux
-        // `rmi_f01_probe` reads the status at `rmi_f01.c:553`):
-        // a device that reset before probe finished reports
-        // UNCONFIGURED here. Recover the same way the ATTN path
-        // does (Linux `rmi_hid_reset`, `hid-rmi.c:507`): drop
-        // the stale page cache, re-set ATTN mode, and re-apply
-        // the F$01 control byte. A failed status read proceeds
-        // as before — the first F$01-source ATTN runs the full
-        // recovery if the device is still unconfigured.
-        let mut status = [0u8; 1];
-        let reset_at_probe = self
-            .read_block(f01.data_base as u16, &mut status)
-            .await
-            .is_ok()
-            && F01DeviceStatus::decode(status[0]).reset_detected();
-        if reset_at_probe {
-            self.invalidate_page_cache();
-            let _ = self.set_mode(RMI_MODE_ATTN_REPORTS).await;
-            let ctrl = f01_device_control_byte(F01_SLEEP_NORMAL, true, false);
-            let _ = self.write_block(f01.control_base as u16, &[ctrl]).await;
-        }
-        Ok(Rmi4DeviceProbe {
+        let probe = Rmi4DeviceProbe {
             table,
             product,
             f11,
             f12,
             f30,
+            bootloader_mode,
+            pdt_properties,
             f30_gpio_count,
             f30_buttons,
             f11_sensor,
             f12_sensor,
             interrupt_map,
-        })
+        };
+        // F$01 status at bring-up (issue #2774): a device that
+        // reset before probe finished reports UNCONFIGURED here.
+        // Recover the way the ATTN path does (Linux
+        // `rmi_hid_reset`, `hid-rmi.c:507`): drop the stale page
+        // cache and re-set ATTN mode, then run the whole
+        // per-function config (issue #2776). A failed config
+        // fails probe, the way Linux's `rmi_f01_probe` fails on
+        // unconfigured status (`rmi_f01.c:1012`). A failed
+        // status read proceeds as before — the first
+        // F$01-source ATTN runs the full recovery if the device
+        // is still unconfigured.
+        let mut status = [0u8; 1];
+        let reset_at_probe = self.read_block(f01.data_addr(), &mut status).await.is_ok()
+            && F01DeviceStatus::decode(status[0]).reset_detected();
+        if reset_at_probe {
+            self.invalidate_page_cache();
+            let _ = self.set_mode(RMI_MODE_ATTN_REPORTS).await;
+        }
+        let stale_sleep = self.configure_functions(&probe).await?;
+        if stale_sleep {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  hid-rmi: WARNING: Non-zero sleep mode found. Clearing...",
+            );
+        }
+        Ok(probe)
     }
 }
 
@@ -1236,8 +1595,9 @@ impl<'d> HidRmiSession<'d> {
 /// transport layer owns probing). This initcall prints the "loaded"
 /// banner so the FB panel + boot smoke can confirm the driver is
 /// linked, mirroring how Linux logs `module_hid_driver(rmi_driver)`.
-/// The HID_GROUP_RMI catch-all is not implemented (issue #1718),
-/// so the banner counts explicit table rows only.
+/// The HID_GROUP_RMI group route is implemented in
+/// `classify_device` (issue #2791), so the banner counts
+/// explicit table rows only.
 pub fn register_initcalls() {
     use core::fmt::Write as _;
     let _ = writeln!(

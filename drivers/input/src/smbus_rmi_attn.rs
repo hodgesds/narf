@@ -39,20 +39,25 @@
 //! service pass ([`service_attn`]) against the shared SMBus
 //! controller:
 //!
-//! 1. Read the F$01 interrupt-status byte. F$01 data byte 0 is
+//! 1. Read the F$01 interrupt-status registers. F$01 data byte 0 is
 //!    the device status (`F01DeviceStatus`, app notes §4.5.5);
 //!    the interrupt-status bytes follow at `data_base + 1`
 //!    (Linux `rmi_driver.c` `rmi_process_interrupt_requests`
-//!    reads `f01->data_base_addr + 1`). The read also
-//!    acknowledges the interrupt at the device, so a status
-//!    byte of zero means "spurious wake, nothing to do".
+//!    reads `f01->data_base_addr + 1`). Every status register
+//!    the probe maps is read — `ceil(irq_count / 8)` bytes —
+//!    and ANDed with the probe's host-side enabled mask
+//!    (issue #2786) before dispatch, so sources past the first
+//!    byte reach the pump and disabled sources (F$11/F$12 rel,
+//!    F$54) do not. The read also acknowledges the interrupt
+//!    at the device, so a masked status of zero means
+//!    "spurious wake, nothing to do".
 //!    When the F$01 source bit is set, the device-status byte
 //!    itself is read too (issue #2774, Linux `rmi_f01_attention`,
-//!    `rmi_f01.c:682`): a reset is recovered inline — the
+//!    `rmi_f01.c:1244`): a reset is recovered inline — the
 //!    host-side transport state is dropped, stale contacts are
-//!    released, and the F$01 control byte is re-applied — and
-//!    the pass ends there, since any F$12/F$30 data in the same
-//!    ATTN is pre-reset state.
+//!    released, and the whole per-function config is re-run
+//!    (issue #2776) — and the pass ends there, since any
+//!    F$12/F$30 data in the same ATTN is pre-reset state.
 //! 2. Dispatch on the source bitmap via the probe's
 //!    interrupt map (the same `source_mask_for` the HID pump
 //!    uses): F$12 (or F$11) data is read back through the
@@ -77,21 +82,23 @@
 //! per pass from pump-carried session state (see
 //! [`SmbusRmiSessionState`]), and no pass ever bypasses the
 //! shared ownership to touch the bus. The coordinated-poll
-//! fallback samples only the one F$01 status byte per tick
-//! (16 ms); full F$12/F$30 reads happen only when a source bit
-//! is set, so the steady-state bus cost is one byte-read per
-//! tick — the same order as a hwmon sample.
+//! fallback samples the F$01 interrupt-status registers per tick
+//! (16 ms); full F$12/F$30 reads happen only when an enabled
+//! source bit is set, so the steady-state bus cost is one
+//! short status read per tick — the same order as a hwmon sample.
 //!
 //! ## Bring-up
 //!
 //! The pump task first reads the F$01 device-status byte
 //! (issue #2774): a device that reset before the pump started
 //! reports it here, and the pump answers with an explicit reset
-//! command (Linux `rmi_initial_reset`, `rmi_driver.c:837`),
-//! drops the host-side transport state the reset flushed, and
-//! sleeps the 100 ms reset delay before writing the F$01
-//! device-control byte (sleep normal, `CONFIGURED`) via the
-//! in-tree [`apply_f01_config`] helper — the standard "host has
+//! command (Linux `rmi_initial_reset`), drops the host-side
+//! transport state the reset flushed, and sleeps the 100 ms
+//! reset delay before running the whole per-function config
+//! (issue #2776) via the in-tree [`configure_functions`]
+//! helper — the F$01 control byte (sleep normal, `CONFIGURED`,
+//! read-modify-write), the IRQ-enable mask, and the
+//! F$11/F$12/F$30 control write-backs — the standard "host has
 //! configured the device" handshake Linux's `rmi_f01` config
 //! performs during probe, without which the silicon is not
 //! required to assert ATTN. A failed status read or control
@@ -110,19 +117,18 @@
 //!
 //! ## Remainders
 //!
-//! - NARF holds no host-side IRQ mask (the interrupt map is
-//!   derived from the PDT, which survives a reset, and NARF
-//!   never programs the F$01 IRQ-enable mask at
-//!   `control_base + 1`), so Linux's "re-read the IRQ mask"
-//!   step in `rmi_driver_reset_handler` has no NARF
-//!   counterpart; the re-applied config is the F$01 control
-//!   byte. If silicon defaults the mask to all-disabled after
-//!   a reset, ATTNs stop — that needs a hardware observation,
-//!   not a guessed write.
+//! - NARF holds a host-side enabled-interrupt mask (issue
+//!   #2786, `Rmi4DeviceProbe::enabled_irq_mask`, the union of
+//!   the masks of the functions the pumps dispatch) and ANDs
+//!   the status registers with it before dispatch; the
+//!   device-side F$01 IRQ-enable mask is programmed on every
+//!   config run (`apply_irq_mask`, issue #2776) — Linux's
+//!   "re-read the IRQ mask" step in
+//!   `rmi_driver_reset_handler`, read-modify-write.
 //! - A device stuck unconfigured that keeps asserting the F$01
-//!   source is recovered on every pass (one control-byte write
-//!   per 16 ms poll tick); the recovery itself cannot wedge
-//!   the pump, but a wedged device still needs a power cycle.
+//!   source is recovered on every pass (one config re-run per
+//!   16 ms poll tick); the recovery itself cannot wedge the
+//!   pump, but a wedged device still needs a power cycle.
 //!
 //! The F$12 object count and the axis ranges used to be
 //! placeholders (5 objects, decoder field widths); they now
@@ -143,15 +149,15 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::resource::ResourceItem;
 use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_input::evdev::{bus, DeviceCaps, DeviceNode, InputId, ROUTER};
-use narf_input::rmi4::TouchpadReport;
+use narf_input::rmi4::{F11RelReport, TouchpadReport};
 
 use crate::hid_rmi::USB_VENDOR_ID_SYNAPTICS;
 use crate::i2c_hid_touch::build_rmi_caps;
 use crate::rmi4_core::{
-    apply_f01_config, decode_f12_data1, decode_f30_buttons, find_function, issue_f01_reset,
-    read_f01_status, recover_from_reset, Rmi4Contact, Rmi4DeviceProbe, Rmi4PumpState,
-    Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT,
-    F12_OBJECT_SIZE, F30_GPIO_LED, RMI_DEFAULT_RESET_DELAY_MS,
+    configure_functions, decode_f12_data1, decode_f30_buttons, find_function, flip_y_axis,
+    issue_f01_reset, read_f01_status, recover_from_reset, Rmi4Contact, Rmi4DeviceProbe,
+    Rmi4PumpState, Rmi4Transport, TransportError, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD,
+    F12_2D_TOUCHPAD_NEXT, F12_OBJECT_SIZE, F30_GPIO_LED, RMI_DEFAULT_RESET_DELAY_MS,
 };
 use crate::smbus_rmi::{
     probe_smbus_rmi_with_state, SmbusRmiSessionState, SmbusRmiTransport, SMBUS_RMI_DEFAULT_ADDR,
@@ -283,7 +289,7 @@ pub fn resolve_attn_gpio() -> Option<AttnGpio> {
 fn read_smbus_rmi_buttons(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
-    sources: u8,
+    sources: u32,
 ) -> Option<(bool, bool, bool)> {
     let f30 = probe.f30.as_ref()?;
     if sources & probe.source_mask_for(F30_GPIO_LED) == 0 {
@@ -294,10 +300,7 @@ fn read_smbus_rmi_buttons(
     // (capped at 32 lines / 4 bytes).
     let nbytes = (probe.f30_gpio_count.min(32) as usize).div_ceil(8).max(1);
     let mut buf = alloc::vec![0u8; nbytes];
-    if transport
-        .read_block(f30.data_base as u16, &mut buf)
-        .is_err()
-    {
+    if transport.read_block(f30.data_addr(), &mut buf).is_err() {
         return None;
     }
     match decode_f30_buttons(&buf, probe.f30_gpio_count) {
@@ -306,24 +309,31 @@ fn read_smbus_rmi_buttons(
     }
 }
 
-/// Service one attention: read the F$01 interrupt-status byte
-/// and pump whatever it reports through the shared
+/// Service one attention: read the F$01 interrupt-status
+/// registers and pump whatever they report through the shared
 /// [`Rmi4PumpState`].
 ///
-/// The status read acknowledges the interrupt at the device,
-/// so a zero byte means "spurious wake" (`Ok(0)`). A failed
-/// status read is an `Err` — the bus is wedged and the caller
-/// retries on the next wake/poll. A failed data read after a
-/// successful status read is likewise an `Err` (issue #2773):
-/// Linux returns `IRQ_RETVAL(error)` on the failed read
-/// (`rmi_f12.c:256`, `rmi_f11.c:1297`), and NARF logs it here
-/// so the pump task's consecutive-error tally counts it,
-/// instead of swallowing it as `Ok(0)`. The pump loop
-/// continues either way — the next ATTN carries current state
-/// — but the failure is now visible. A failed *decode* of a
-/// successfully-read frame still returns `Ok(0)`: the bytes
-/// arrived, they just do not form a frame, and the next ATTN
-/// supersedes them.
+/// The status read acknowledges the interrupt at the device.
+/// All `ceil(irq_count / 8)` status registers are read
+/// (`data_base + 1`, Linux `rmi_driver.c`
+/// `rmi_process_interrupt_requests` reads `num_of_irq_regs`
+/// bytes there) and ANDed with the probe's host-side enabled
+/// mask ([`Rmi4DeviceProbe::enabled_irq_mask`]) before
+/// dispatch — sources past the first byte now reach the pump,
+/// and sources Linux disabled (an F$11/F$12 rel source, F$54)
+/// no longer dispatch (issue #2786). A zero masked status
+/// means "spurious wake" (`Ok(0)`). A failed status read is an
+/// `Err` — the bus is wedged and the caller retries on the
+/// next wake/poll. A failed data read after a successful status
+/// read is likewise an `Err` (issue #2773): Linux returns
+/// `IRQ_RETVAL(error)` on the failed read (`rmi_f12.c:256`,
+/// `rmi_f11.c:1297`), and NARF logs it here so the pump task's
+/// consecutive-error tally counts it, instead of swallowing it
+/// as `Ok(0)`. The pump loop continues either way — the next
+/// ATTN carries current state — but the failure is now visible.
+/// A failed *decode* of a successfully-read frame still returns
+/// `Ok(0)`: the bytes arrived, they just do not form a frame,
+/// and the next ATTN supersedes them.
 ///
 /// Returns the number of `TouchEvent`s pushed to the global
 /// ring. F$12 takes precedence over F$11 (a device never
@@ -340,19 +350,25 @@ pub fn service_attn(
         .ok_or(TransportError::Protocol)?;
     // F$01 data byte 0 is the device status; the
     // interrupt-status bytes follow at `data_base + 1` (see the
-    // module docs). The probe maps at most 8 sources, so one
-    // status byte covers the whole interrupt map.
-    let mut status = [0u8; 1];
-    transport.read_block(f01.data_base as u16 + 1, &mut status)?;
-    let sources = status[0];
+    // module docs). Read every status register the probe maps
+    // — at most 4, since the interrupt map holds at most 32
+    // sources — and mask with the enabled-function mask before
+    // dispatch, exactly like Linux's `bitmap_and` in
+    // `rmi_process_interrupt_requests`.
+    let nregs = probe.num_irq_status_regs().clamp(1, 4);
+    let mut status = [0u8; 4];
+    transport.read_block(f01.data_addr() + 1, &mut status[..nregs])?;
+    let raw = u32::from_le_bytes(status);
+    let sources = raw & probe.enabled_irq_mask();
     if sources == 0 {
         return Ok(0);
     }
     // F$01-source ATTN: the device's own status changed — read
     // the device-status byte (issue #2774, Linux
-    // `rmi_f01_attention`, `rmi_f01.c:682`). A reset is
+    // `rmi_f01_attention`, `rmi_f01.c:1244`). A reset is
     // recovered inline (transport state cleared, stale contacts
-    // released, F$01 config re-applied) and the pass ends here:
+    // released, whole per-function config re-run — issue #2776)
+    // and the pass ends here:
     // any F$12/F$30 data in this ATTN is pre-reset state, and
     // the next ATTN carries current state. A failed status read
     // falls through to normal pumping — a wedged status byte
@@ -386,6 +402,17 @@ pub fn service_attn(
         }
     }
     let buttons = read_smbus_rmi_buttons(transport, probe, sources);
+    // `pump_rel` takes the left button only (issue #2788); the
+    // absolute pump takes the whole triple.
+    let btn_left = buttons.map(|(left, _, _)| left);
+
+    // Linux `flip_y` (issue #2789): the flip axis is the decoded
+    // sensor maximum — the same bounds the pump normalises
+    // against. Flipped here, at contact construction, not in the
+    // shared pump: the Elan caller shares that pump and its
+    // contacts arrive already flipped from the Elan decoder.
+    let bounds = probe.sensor_bounds();
+    let max_y = bounds.y_max;
 
     let f12_mask = probe.source_mask_for(F12_2D_TOUCHPAD_NEXT);
     let f11_mask = probe.source_mask_for(F11_2D_TOUCHPAD);
@@ -396,7 +423,7 @@ pub fn service_attn(
             // (fallback 5).
             let nobj = probe.f12_max_objects();
             let mut buf = alloc::vec![0u8; nobj * F12_OBJECT_SIZE];
-            if let Err(e) = transport.read_block(f12.data_base as u16, &mut buf) {
+            if let Err(e) = transport.read_block(f12.data_addr(), &mut buf) {
                 let _ = writeln!(
                     narf_console::Writer,
                     "  smbus-rmi-pump: F$12 data read failed ({:?}); frame dropped",
@@ -410,7 +437,7 @@ pub fn service_attn(
                     .map(|o| Rmi4Contact {
                         present: o.present && o.is_touching_finger(),
                         x: o.x as i32,
-                        y: o.y as i32,
+                        y: flip_y_axis(o.y as i32, max_y),
                         pressure: o.z as i32,
                     })
                     .collect();
@@ -425,6 +452,40 @@ pub fn service_attn(
     }
     if f11_mask != 0 && sources & f11_mask != 0 {
         if let Some(f11) = &probe.f11 {
+            let nfingers = probe.f11_max_fingers();
+            if probe.f11_report_rel() {
+                // Rel-only F$11 sensor (issue #2788): the frame
+                // is `ceil(n/4)` finger-state bytes + 2 bytes
+                // of relative motion per finger — no absolute
+                // blocks (`F11RelReport::rel_frame_size` with
+                // `has_abs` false, Linux
+                // `f11_2d_construct_data`). The deltas are
+                // the device's own motion, not a derivation
+                // from absolute positions.
+                let mut buf = alloc::vec![0u8; F11RelReport::rel_frame_size(nfingers, false)];
+                if let Err(e) = transport.read_block(f11.data_base as u16, &mut buf) {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "  smbus-rmi-pump: F$11 rel data read failed ({:?}); frame dropped",
+                        e
+                    );
+                    return Err(e);
+                }
+                return match F11RelReport::parse(&buf, nfingers, false) {
+                    Ok(rep) => Ok(state.pump_rel(node, &rep.fingers, btn_left)),
+                    Err(e) => {
+                        // Only the finger-state header itself
+                        // was short (see `F11RelReport::parse`):
+                        // the rel offset cannot be located.
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  smbus-rmi-pump: F$11 rel frame too short to parse ({:?}); frame dropped",
+                            e
+                        );
+                        Ok(0)
+                    }
+                };
+            }
             // F$11 frame: `TouchpadReport::frame_size` —
             // `ceil(n/4)` finger-state bytes + 5 bytes per
             // finger; the finger count comes from the F$11
@@ -433,9 +494,8 @@ pub fn service_attn(
             // byte short for every >= 5-finger part, so
             // `TouchpadReport::parse` failed every frame
             // (issue #2773).
-            let nfingers = probe.f11_max_fingers();
             let mut buf = alloc::vec![0u8; TouchpadReport::frame_size(nfingers)];
-            if let Err(e) = transport.read_block(f11.data_base as u16, &mut buf) {
+            if let Err(e) = transport.read_block(f11.data_addr(), &mut buf) {
                 let _ = writeln!(
                     narf_console::Writer,
                     "  smbus-rmi-pump: F$11 data read failed ({:?}); frame dropped",
@@ -451,7 +511,7 @@ pub fn service_attn(
                         .map(|f| Rmi4Contact {
                             present: f.present,
                             x: f.x as i32,
-                            y: f.y as i32,
+                            y: flip_y_axis(f.y as i32, max_y),
                             pressure: 0,
                         })
                         .collect();
@@ -478,22 +538,31 @@ pub fn service_attn(
     }
     // Buttons-only ATTN (or an F$01-only status change with a
     // coincident button bit): pump the button state with no
-    // contacts rather than dropping the frame.
+    // contacts rather than dropping the frame. A rel-only
+    // sensor takes the relative pump so the button stays
+    // owned by one pump (issue #2788).
     if sources & probe.source_mask_for(F30_GPIO_LED) != 0 {
+        if probe.f11_report_rel() {
+            return Ok(state.pump_rel(node, &[], btn_left));
+        }
         return Ok(state.pump_contacts(node, &[], buttons, probe.sensor_bounds()));
     }
     Ok(0)
 }
 
-/// F$01 bring-up for the pump: write the device-control byte
-/// (sleep normal, `CONFIGURED`) so the silicon asserts ATTN.
-/// See the module docs; a failure is logged by the caller, not
-/// fatal. Delegates to the shared [`apply_f01_config`].
+/// F$01 bring-up for the pump: run the whole per-function
+/// config (issue #2776) — the F$01 control byte
+/// (read-modify-write, sleep normal, `CONFIGURED`), the F$01
+/// IRQ-enable mask, and the F$11/F$12/F$30 control
+/// write-backs — so the silicon asserts ATTN for the sources
+/// the pump dispatches on. See the module docs; a failure is
+/// logged by the caller, not fatal. Delegates to the shared
+/// [`configure_functions`].
 pub(crate) fn f01_bringup(
     transport: &mut dyn Rmi4Transport,
     probe: &Rmi4DeviceProbe,
-) -> Result<(), TransportError> {
-    apply_f01_config(transport, probe)
+) -> Result<bool, TransportError> {
+    configure_functions(transport, probe)
 }
 
 /// F$01 status check at pump bring-up (issue #2774): read the
@@ -595,8 +664,10 @@ async fn pump_task(
         narf_time::sleep_ms(RMI_DEFAULT_RESET_DELAY_MS).await;
     }
 
-    // F$01 bring-up next: mark the device configured + awake
-    // so it asserts ATTN. A failure is logged, not fatal.
+    // F$01 bring-up next: run the whole per-function config
+    // (issue #2776) so the device is configured + awake and
+    // asserts ATTN for the serviced sources. A failure is
+    // logged, not fatal.
     match with_smbus_rmi(&mut session_state, |t| f01_bringup(t, &probe)) {
         None => {
             let _ = writeln!(
@@ -605,7 +676,14 @@ async fn pump_task(
             );
             return;
         }
-        Some(Ok(())) => {}
+        Some(Ok(stale_sleep)) => {
+            if stale_sleep {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  smbus-rmi-pump: WARNING: Non-zero sleep mode found. Clearing...",
+                );
+            }
+        }
         Some(Err(e)) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -615,7 +693,10 @@ async fn pump_task(
         }
     }
 
-    let mut pump_state = Rmi4PumpState::new();
+    // Slot table sized to the advertised object/finger count
+    // (issue #2787): the old fixed 10-slot table silently
+    // dropped contacts past the 10th on >10-object parts.
+    let mut pump_state = Rmi4PumpState::new_with_slots(probe.sensor_slots());
     let mut consec_errors: u32 = 0;
     loop {
         // Service first, then wait: the line may already be
@@ -630,12 +711,17 @@ async fn pump_task(
                 // Teardown (issue #2774): the transport is
                 // gone — release every tracked contact so
                 // userspace does not keep a ghost finger down
-                // forever. The GPIO registration drops with
-                // `irq_line` on return.
-                let released = pump_state.release_all(Some(node.as_ref()), probe.sensor_bounds());
+                // forever. A rel-only sensor tracks no contacts;
+                // release just its button (issue #2788). The GPIO
+                // registration drops with `irq_line` on return.
+                let released = if probe.f11_report_rel() {
+                    pump_state.release_rel(Some(node.as_ref()))
+                } else {
+                    pump_state.release_all(Some(node.as_ref()), probe.sensor_bounds())
+                };
                 let _ = writeln!(
                     narf_console::Writer,
-                    "  smbus-rmi-pump: controller gone ({} contacts released); pump exiting",
+                    "  smbus-rmi-pump: controller gone ({} release events); pump exiting",
                     released,
                 );
                 return;
@@ -669,9 +755,10 @@ async fn pump_task(
                 narf_scheduler::yield_now().await;
             }
         } else {
-            // Coordinated poll: one F$01 status-byte read per
-            // tick through the shared controller (see the module
-            // docs); full report reads only when a source fires.
+            // Coordinated poll: one F$01 status-register read
+            // per tick through the shared controller (see the
+            // module docs); full report reads only when an
+            // enabled source fires.
             narf_time::sleep_ms(SMBUS_RMI_POLL_INTERVAL_MS).await;
         }
     }

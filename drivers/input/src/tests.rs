@@ -1326,7 +1326,6 @@ fn smoke_i8042_mouse_elantech_button_caps() -> TestResult {
         return TestResult::Fail("v1 new-fw must not advertise rocker keys");
     }
     // Old firmware without the cap: no rocker keys either.
-    let mut info = info;
     info.fw_version = 0x010000;
     info.has_rocker = false;
     let caps = caps_for(&info, PsmouseProtocol::ElantechV1);
@@ -4401,6 +4400,7 @@ mod i2c_hid_touch_smokes {
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
+    use super::{rmi_fixture_descriptor, RmiFixture};
     use crate::i2c_hid_touch::{
         __build_decoded_for_test, __new_state_for_test, __pump_report_for_test,
     };
@@ -5698,7 +5698,7 @@ mod i2c_hid_touch_smokes {
         // Fake PDT, page 0, in scan order (offsets 0xE9 down):
         //   0xE9 F$12 (query 0x00, data 0x03, 1 source)
         //   0xE3 F$01 (query 0x10, 1 source)
-        //   0xDD F$30 (query 0x20, data 0x23, 1 source)
+        //   0xDD F$30 (query 0x26, data 0x23, 1 source)
         //   0xD7 terminator (function 0x00)
         // Interrupt map: F$12 → bit 0, F$01 → bit 1, F$30 → bit 2.
         fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
@@ -5727,8 +5727,12 @@ mod i2c_hid_touch_smokes {
                                           // (1) HID descriptor. (2) RESET sentinel.
         bus.stage_read(hid_desc);
         bus.stage_read(alloc::vec![0u8; 2]);
-        // (3)-(6) Probe reads, in the session's order: three PDT
-        // entries, the terminator, the F$01 query, the F$30 query.
+        // (3)-(12) Probe reads, in the session's order: three PDT
+        // entries, the terminator, the F$01 bootloader check
+        // (status 0x00: not bootloader), the page-1 and page-2
+        // terminators (two consecutive empty pages stop the
+        // scan, issue #2777), the PDT properties byte (0x00),
+        // the F$01 query, the F$30 query.
         bus.stage_read(read_data_report(&pdt_entry(
             0x00, 0x01, 0x02, 0x03, 0x01, 0x12,
         )));
@@ -5736,14 +5740,22 @@ mod i2c_hid_touch_smokes {
             0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
         )));
         bus.stage_read(read_data_report(&pdt_entry(
-            0x20, 0x21, 0x22, 0x23, 0x01, 0x30,
+            0x26, 0x21, 0x22, 0x23, 0x01, 0x30,
         )));
         bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
+        // 21-byte F$01 basic query (issue #2779): manuf 1, Q1
+        // 0x00 (no conditional queries), productinfo 0x101,
+        // date 24/05/29, product ID "SYNA8002".
         bus.stage_read(read_data_report(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
-        // (7)-(8) F$30 control reads, in the probe's order
+        // (13)-(14) F$30 control reads, in the probe's order
         // (issue #2782): ctrl2 (direction) at control_base + 1,
         // ctrl3 (data) at control_base + 2. ctrl2 = 0x00 (all
         // lines inputs), ctrl3 = 0x03 (lines 0, 1 are buttons)
@@ -5751,7 +5763,7 @@ mod i2c_hid_touch_smokes {
         // BUTTONPAD (more than one button).
         bus.stage_read(read_data_report(&[0x00]));
         bus.stage_read(read_data_report(&[0x03]));
-        // (9)-(16) F$12 sensor-maximum decode, in the session's
+        // (15)-(22) F$12 sensor-maximum decode, in the session's
         // order: Query 0 (descriptors present), the control
         // descriptor (register 8 present, size 15, subpackets
         // 0–4), the data descriptor (register 1 present, size
@@ -5767,11 +5779,27 @@ mod i2c_hid_touch_smokes {
         let mut ctrl8 = [0u8; 15];
         ctrl8[0..4].copy_from_slice(&[0x00, 0x20, 0x00, 0x40]);
         bus.stage_read(read_data_report(&ctrl8));
-        // (17) F$01 device-status read at bring-up (issue
+        // (23) F$01 device-status read at bring-up (issue
         // #2774): 0x00 = configured, no reset — probe proceeds
         // with no recovery.
         bus.stage_read(read_data_report(&[0x00]));
-        // (18)-(19) Phase-2 fallback reads, consumed by the
+        // (24)-(30) Per-function config reads (issue #2776),
+        // in the order `configure_functions` issues them:
+        // F$01 control byte (0x00: sleep normal, configured),
+        // IRQ dummy read, F$01 status (0x00: configured),
+        // IRQ-enable mask, F$12 Query 0 (0x01: descriptors
+        // present, no dribble — config stops there), F$30
+        // query, F$30 control block (4 bytes: ctrl1 + ctrl2 +
+        // ctrl3 + ctrl10). No F$11 function, so its config
+        // issues no read.
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x01]));
+        bus.stage_read(read_data_report(&[0x48, 0x08]));
+        bus.stage_read(read_data_report(&[0x00, 0x00, 0x00, 0x00]));
+        // (31)-(32) Phase-2 fallback reads, consumed by the
         // multi-source ATTN below — in the order the pump issues
         // them (F$30 button read first, then the F$12 Data 1
         // read): the F$30 data byte (0xFE: GPIO 0 low = clickpad
@@ -5784,14 +5812,14 @@ mod i2c_hid_touch_smokes {
         f12_data[3..5].copy_from_slice(&0x2000u16.to_le_bytes());
         f12_data[5] = 0x80;
         bus.stage_read(read_data_report(&f12_data));
-        // (20)-(21) Phase-2b fallback reads — same order (F$30
+        // (33)-(34) Phase-2b fallback reads — same order (F$30
         // button read first, then F$12 Data 1): the F$30 data
         // byte (0xFD: GPIO 1 low = right button pressed, GPIO 0
         // released — issue #2782), then the same F$12 Data 1
         // frame.
         bus.stage_read(read_data_report(&[0xFD]));
         bus.stage_read(read_data_report(&f12_data));
-        // (22) Phase-3 F$01 status read: the reset ATTN's
+        // (35) Phase-3 F$01 status read: the reset ATTN's
         // device-status byte, 0x81 (UNCONFIGURED + "Reset
         // Occurred").
         bus.stage_read(read_data_report(&[0x81]));
@@ -5829,6 +5857,16 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
+            // Report validation (issue #2791): the RMI fixture
+            // descriptor carries the group signals and validates
+            // to 32-byte reports; the session is built from the
+            // validated sizes (32/32 here — the size this test
+            // used to pass as a raw number).
+            let fixture = rmi_fixture_descriptor(&RmiFixture::default());
+            let report_desc = match narf_hid::parse(&fixture) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+            };
             // Mirror the pump's cascade (issue #2813): table
             // first, then the HID-group route.
             let quirks = match classify_device(
@@ -5845,7 +5883,14 @@ mod i2c_hid_touch_smokes {
             if classify_device("PNP0C50", 0x1234, 0x5678, narf_hid::HidGroup::Rmi).is_some() {
                 return TestResult::Fail("non-Synaptics device classified as RMI4");
             }
-            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let sizes = match crate::hid_rmi::validate_rmi_reports(&report_desc) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Fail("RMI fixture reports must validate"),
+            };
+            if sizes.input_report_size != 32 || sizes.output_report_size != 32 {
+                return TestResult::Fail("fixture must validate to 32-byte reports");
+            }
+            let mut session = HidRmiSession::new(&drv, sizes, quirks);
             let probe = match session.probe().await {
                 Ok(p) => p,
                 Err(_) => return TestResult::Fail("RMI4 probe failed"),
@@ -5855,6 +5900,11 @@ mod i2c_hid_touch_smokes {
             }
             if probe.f12.is_none() || probe.f30.is_none() {
                 return TestResult::Fail("probe missed F$12 or F$30");
+            }
+            // No bootloader mode on this image; the PDT
+            // properties byte is 0x00 (issue #2777).
+            if probe.bootloader_mode || probe.pdt_properties != 0 {
+                return TestResult::Fail("probe must not report bootloader mode or properties");
             }
             if probe.source_mask_for(0x12) != 0x01 || probe.source_mask_for(0x30) != 0x04 {
                 return TestResult::Fail("interrupt map wrong");
@@ -5866,10 +5916,13 @@ mod i2c_hid_touch_smokes {
                 _ => return TestResult::Fail("probe must decode the F$12 sensor maxima"),
             }
             // The probe issued one read-addr output report per
-            // register read (4 PDT + F$01 query + F$30 query +
-            // 2 F$30 control reads (issue #2782) + 8 F$12
-            // sensor-maximum reads + 1 F$01 status read
-            // at bring-up) plus one set-page output report.
+            // register read (4 PDT + 1 F$01 bootloader check +
+            // 2 empty-page terminators + 1 PDT properties + F$01
+            // query + F$30 query + 2 F$30 control reads (issue
+            // #2782) + 8 F$12 sensor-maximum reads + 1 F$01
+            // status read at bring-up + 7 per-function config
+            // reads (issue #2776)) plus one set-page output
+            // report per page switch (page 0 → 1 → 2 → 0).
             // Non-quirk output reports go to the output register
             // (issue #2792, Linux `rmi_write_report`,
             // `hid-rmi.c:165`): [wOutputRegister 0x0004][length
@@ -5878,11 +5931,11 @@ mod i2c_hid_touch_smokes {
             let is_out = |w: &alloc::vec::Vec<u8>, id: u8| {
                 w.len() >= 5 && w[0] == 0x04 && w[1] == 0x00 && w[4] == id
             };
-            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 17 {
-                return TestResult::Fail("probe must issue 17 read-addr output reports");
+            if writes.iter().filter(|w| is_out(w, 0x0A)).count() != 28 {
+                return TestResult::Fail("probe must issue 28 read-addr output reports");
             }
-            if writes.iter().filter(|w| is_out(w, 0x09)).count() != 1 {
-                return TestResult::Fail("probe must issue 1 set-page output report");
+            if writes.iter().filter(|w| is_out(w, 0x09)).count() != 4 {
+                return TestResult::Fail("probe must issue 4 set-page output reports");
             }
             let caps =
                 crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
@@ -5933,12 +5986,15 @@ mod i2c_hid_touch_smokes {
                 };
             let mut state = crate::rmi4_core::Rmi4PumpState::new();
             // Phase 1: single-source ATTN (F$12 only) — fast path.
+            // The finger sits off-centre (raw 0x1000/0x1000) so
+            // the Linux `flip_y` (issue #2789) is visible: raw Y
+            // 0x1000 flips to 0x3000 against the 0x4000 maximum.
             let mut attn1 = [0u8; 10];
             attn1[0] = 0x0C;
             attn1[1] = 0x01;
             attn1[2] = 0x01; // FINGER
             attn1[3..5].copy_from_slice(&0x1000u16.to_le_bytes());
-            attn1[5..7].copy_from_slice(&0x2000u16.to_le_bytes());
+            attn1[5..7].copy_from_slice(&0x1000u16.to_le_bytes());
             attn1[7] = 0x80;
             let attn1 = match AttnReport::decode(&attn1) {
                 Some(a) => a,
@@ -5952,12 +6008,12 @@ mod i2c_hid_touch_smokes {
                 Some(&node),
             )
             .await;
-            // Raw 0x1000/0x2000 scaled through the decoded
-            // sensor maxima (0..0x2000 / 0..0x4000) → 0x7FFF
-            // on both axes.
+            // Raw 0x1000/0x1000 through the decoded sensor
+            // maxima (0..0x2000 / 0..0x4000) with Y flipped
+            // (0x4000 - 0x1000 = 0x3000) → 0x7FFF / 0xBFFF.
             match pop_touch() {
-                Some(t) if t.state == TouchState::Down && t.x == 0x7FFF && t.y == 0x7FFF => {}
-                Some(_) => return TestResult::Fail("phase 1: expected Down at 0x7FFF/0x7FFF"),
+                Some(t) if t.state == TouchState::Down && t.x == 0x7FFF && t.y == 0xBFFF => {}
+                Some(_) => return TestResult::Fail("phase 1: expected Down at 0x7FFF/0xBFFF"),
                 None => return TestResult::Fail("phase 1: no TouchEvent in ring"),
             }
             // Delivery gate (issue #2824, G39): the same ATTN
@@ -6238,6 +6294,14 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
+            // Report validation (issue #2791): the RMI fixture
+            // descriptor carries the group signals; the session
+            // is built from the validated report sizes.
+            let fixture = rmi_fixture_descriptor(&RmiFixture::default());
+            let report_desc = match narf_hid::parse(&fixture) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+            };
             let quirks = match classify_device(
                 "PNP0C50",
                 desc.w_vendor_id,
@@ -6247,7 +6311,11 @@ mod i2c_hid_touch_smokes {
                 Some(q) => q,
                 None => return TestResult::Fail("device did not classify as RMI4"),
             };
-            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let sizes = match crate::hid_rmi::validate_rmi_reports(&report_desc) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Fail("RMI fixture reports must validate"),
+            };
+            let mut session = HidRmiSession::new(&drv, sizes, quirks);
             match session.probe().await {
                 Ok(_) => TestResult::Fail("probe must fail with no usable 2D sensor"),
                 Err(_) => TestResult::Pass,
@@ -6273,7 +6341,7 @@ mod i2c_hid_touch_smokes {
         // Fake PDT, page 0, in scan order (offsets 0xE9 down):
         //   0xE9 F$11 (query 0x50, ctrl 0x52, data 0x60, 1 source)
         //   0xE3 F$01 (query 0x10, 1 source)
-        //   0xDD F$30 (query 0x20, data 0x80, 1 source)
+        //   0xDD F$30 (query 0x26, data 0x80, 1 source)
         //   0xD7 terminator (function 0x00)
         // Interrupt map: F$11 → bit 0, F$01 → bit 1, F$30 → bit 2.
         fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
@@ -6319,8 +6387,12 @@ mod i2c_hid_touch_smokes {
                                           // (1) HID descriptor. (2) RESET sentinel.
         bus.stage_read(hid_desc);
         bus.stage_read(alloc::vec![0u8; 2]);
-        // (3)-(6) Probe reads: three PDT entries, the terminator,
-        // the F$01 query, the F$30 query.
+        // (3)-(12) Probe reads: three PDT entries, the
+        // terminator, the F$01 bootloader check (status 0x00:
+        // not bootloader), the page-1 and page-2 terminators
+        // (two consecutive empty pages stop the scan, issue
+        // #2777), the PDT properties byte (0x00), the F$01
+        // query, the F$30 query.
         bus.stage_read(read_data_report(&pdt_entry(
             0x50, 0x51, 0x52, 0x60, 0x01, 0x11,
         )));
@@ -6328,26 +6400,57 @@ mod i2c_hid_touch_smokes {
             0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
         )));
         bus.stage_read(read_data_report(&pdt_entry(
-            0x20, 0x21, 0x22, 0x80, 0x01, 0x30,
+            0x26, 0x21, 0x22, 0x80, 0x01, 0x30,
         )));
         bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[0x00]));
+        // 21-byte F$01 basic query (issue #2779): manuf 1, Q1
+        // 0x00 (no conditional queries), productinfo 0x101,
+        // date 24/05/29, product ID "SYNA8002".
         bus.stage_read(read_data_report(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]));
         bus.stage_read(read_data_report(&[0x48, 0x08]));
-        // F$30 control reads, in the probe's order (issue
+        // (13)-(14) F$30 control reads, in the probe's order (issue
         // #2782): ctrl2 (direction) at control_base + 1, ctrl3
         // (data) at control_base + 2. ctrl2 = 0x00 (all lines
         // inputs), ctrl3 = 0x01 (only line 0 is a button) → a
         // single-button clickpad.
         bus.stage_read(read_data_report(&[0x00]));
         bus.stage_read(read_data_report(&[0x01]));
-        // (7)-(8) F$11 sensor-maximum decode: Query 1
+        // (15)-(16) F$11 sensor-maximum decode: Query 1
         // (nr_fingers = 4 → 5 fingers, has_abs), then Control
         // 6/8 (maxima 0x1000 x 0x2000).
         bus.stage_read(read_data_report(&[0x14]));
         bus.stage_read(read_data_report(&[0x00, 0x10, 0x00, 0x20]));
-        // (9)-(10) Phase-2 fallback reads, consumed by the
+        // (17) F$01 device-status read at bring-up (issue
+        // #2774): 0x00 = configured, no reset. This read was
+        // missing from the staging before — the status read
+        // consumed the phase-2 F$30 byte instead, so the
+        // phase-2 F$11 read-back starved.
+        bus.stage_read(read_data_report(&[0x00]));
+        // (18)-(24) Per-function config reads (issue #2776),
+        // in the order `configure_functions` issues them:
+        // F$01 control byte (0x00: sleep normal, configured),
+        // IRQ dummy read, F$01 status (0x00: configured),
+        // IRQ-enable mask, F$11 control block (12 bytes,
+        // ctrl0..ctrl11), F$30 query, F$30 control block
+        // (4 bytes: ctrl1 + ctrl2 + ctrl3 + ctrl10). No F$12
+        // function, so its config issues no read.
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[0x00]));
+        bus.stage_read(read_data_report(&[
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]));
+        bus.stage_read(read_data_report(&[0x48, 0x08]));
+        bus.stage_read(read_data_report(&[0x00, 0x00, 0x00, 0x00]));
+        // (25)-(26) Phase-2 fallback reads, consumed by the
         // multi-source ATTN below — in the order the pump issues
         // them (F$30 button read first, then the F$11 data
         // read): the F$30 data byte (0xFF: no buttons), then
@@ -6383,6 +6486,15 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
+            // Report validation (issue #2791) — see the F$12
+            // end-to-end test for the shape: fixture descriptor
+            // → classify → validate → session from validated
+            // sizes.
+            let fixture = rmi_fixture_descriptor(&RmiFixture::default());
+            let report_desc = match narf_hid::parse(&fixture) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+            };
             // Mirror the pump's cascade (issue #2813): table
             // first, then the HID-group route.
             let quirks = match classify_device(
@@ -6396,7 +6508,11 @@ mod i2c_hid_touch_smokes {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
-            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let sizes = match crate::hid_rmi::validate_rmi_reports(&report_desc) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Fail("RMI fixture reports must validate"),
+            };
+            let mut session = HidRmiSession::new(&drv, sizes, quirks);
             let probe = match session.probe().await {
                 Ok(p) => p,
                 Err(_) => return TestResult::Fail("RMI4 probe failed"),
@@ -6406,6 +6522,11 @@ mod i2c_hid_touch_smokes {
             }
             if probe.f11.is_none() || probe.f12.is_some() {
                 return TestResult::Fail("probe must find F$11 only");
+            }
+            // No bootloader mode on this image; the PDT
+            // properties byte is 0x00 (issue #2777).
+            if probe.bootloader_mode || probe.pdt_properties != 0 {
+                return TestResult::Fail("probe must not report bootloader mode or properties");
             }
             match probe.f11_sensor {
                 Some(s) if s.max_x == 0x1000 && s.max_y == 0x2000 && s.max_fingers == 5 => {}
@@ -6497,6 +6618,289 @@ mod i2c_hid_touch_smokes {
         "drivers/input/i2c-hid",
         smoke_fake_i2c_hid_rmi4_f11_truncated_attn
     );
+
+    /// Issue #2788: end-to-end rel-only F$11 over fake
+    /// I2C-HID. The fixture sensor reports `has_rel` without
+    /// `has_abs` (Query 1 `0x0C`); ATTN frames carry 2 state
+    /// bytes + 2 signed bytes per finger. Expect summed
+    /// `PointerEvent` motion on the ring and no `TouchEvent`s
+    /// at all — the rel pump never synthesises contacts —
+    /// plus the clickpad button riding the same frame.
+    fn smoke_fake_i2c_hid_rmi4_f11_rel_only() -> TestResult {
+        use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_rmi::{classify_device, classify_group, AttnReport, HidRmiSession};
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+        use alloc::sync::Arc;
+        use narf_drivers_i2c::I2cBus;
+        use narf_input::{
+            __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, PointerButtons,
+        };
+
+        // Fake PDT, page 0, in scan order (offsets 0xE9 down):
+        //   0xE9 F$11 (query 0x50, ctrl 0x52, data 0x60, 1 source)
+        //   0xE3 F$01 (query 0x10, 1 source)
+        //   0xDD F$30 (query 0x20, data 0x80, 1 source)
+        //   0xD7 terminator (function 0x00)
+        // Interrupt map: F$11 → bit 0, F$01 → bit 1, F$30 → bit 2.
+        fn pdt_entry(query: u8, cmd: u8, ctrl: u8, data: u8, sources: u8, func: u8) -> [u8; 6] {
+            [query, cmd, ctrl, data, sources, func]
+        }
+        // One length-prefixed RMI_READ_DATA_REPORT (0x0B) carrying
+        // `body` bytes: [len][0x0B][count][body...].
+        fn read_data_report(body: &[u8]) -> alloc::vec::Vec<u8> {
+            let mut framed = alloc::vec![0u8; body.len() + 4];
+            framed[0..2].copy_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+            framed[2] = 0x0B;
+            framed[3] = body.len() as u8;
+            framed[4..].copy_from_slice(body);
+            framed
+        }
+        // 12-byte rel frame for a 5-finger part: 2 state bytes
+        // + 2 signed bytes per finger.
+        fn rel_f11_frame(deltas: [(i8, i8); 5]) -> [u8; 12] {
+            let mut frame = [0u8; 12];
+            frame[0] = 0x55; // fingers 0–3: state 01 (present) each
+            frame[1] = 0x01; // finger 4: state 01 (present)
+            for (i, (dx, dy)) in deltas.iter().enumerate() {
+                frame[2 + i * 2] = *dx as u8;
+                frame[2 + i * 2 + 1] = *dy as u8;
+            }
+            frame
+        }
+
+        let bus = Arc::new(MockBus::new());
+        let mut hid_desc = make_descriptor_bytes();
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put16(&mut hid_desc, 10, 64); // wMaxInputLength
+        put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+        put16(&mut hid_desc, 20, 0x06CB); // wVendorID (Synaptics)
+        put16(&mut hid_desc, 22, 0x0000); // wProductID
+                                          // (1) HID descriptor. (2) RESET sentinel.
+        bus.stage_read(hid_desc);
+        bus.stage_read(alloc::vec![0u8; 2]);
+        // (3)-(6) Probe reads: three PDT entries, the terminator,
+        // the F$01 query, the F$30 query.
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x50, 0x51, 0x52, 0x60, 0x01, 0x11,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x10, 0x11, 0x12, 0x13, 0x01, 0x01,
+        )));
+        bus.stage_read(read_data_report(&pdt_entry(
+            0x20, 0x21, 0x22, 0x80, 0x01, 0x30,
+        )));
+        bus.stage_read(read_data_report(&[0u8; 6]));
+        bus.stage_read(read_data_report(&[
+            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        ]));
+        bus.stage_read(read_data_report(&[0x48, 0x08]));
+        // (7)-(8) F$11 sensor decode: Query 1 (nr_fingers = 4
+        // → 5 fingers, has_rel, no has_abs), then Control 6/8
+        // (maxima 0x1000 x 0x2000 — unused in rel mode, but the
+        // probe still reads them).
+        bus.stage_read(read_data_report(&[0x0C]));
+        bus.stage_read(read_data_report(&[0x00, 0x10, 0x00, 0x20]));
+        // (9)-(10) Phase-2 fallback reads, consumed by the
+        // multi-source ATTN below — in the order the pump issues
+        // them (F$30 button read first, then the F$11 data
+        // read): the F$30 data byte (0xFE: bit 0 low = click),
+        // then the 12-byte rel frame.
+        bus.stage_read(read_data_report(&[0xFE]));
+        bus.stage_read(read_data_report(&rel_f11_frame([
+            (1, 1),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ])));
+        // (11)-(12) Phase-3 fallback reads: F$30 released
+        // (0xFF: no buttons), then an all-zero rel frame.
+        bus.stage_read(read_data_report(&[0xFF]));
+        bus.stage_read(read_data_report(&rel_f11_frame([
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+            (0, 0),
+        ])));
+
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
+            }
+            let desc = match drv.descriptor() {
+                Some(d) => d,
+                None => return TestResult::Fail("no descriptor after read"),
+            };
+            // Descriptor-based classification + validation
+            // (issue #2791): the RMI fixture descriptor carries
+            // the group signals, so the Synaptics VID
+            // classifies; the session is built from the
+            // validated report sizes (32/32 here — the size
+            // this test used to pass as a raw number).
+            let fixture = rmi_fixture_descriptor(&RmiFixture::default());
+            let report_desc = match narf_hid::parse(&fixture) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+            };
+            let quirks = match classify_device(
+                "SYNA8002",
+                desc.w_vendor_id,
+                desc.w_product_id,
+                narf_hid::HidGroup::Rmi,
+            )
+            .or_else(|| classify_group(desc.w_vendor_id, &report_desc))
+            {
+                Some(q) => q,
+                None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
+            };
+            let sizes = match crate::hid_rmi::validate_rmi_reports(&report_desc) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Fail("RMI fixture reports must validate"),
+            };
+            let mut session = HidRmiSession::new(&drv, sizes, quirks);
+            let probe = match session.probe().await {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("RMI4 probe failed"),
+            };
+            if probe.f11.is_none() || probe.f12.is_some() {
+                return TestResult::Fail("probe must find F$11 only");
+            }
+            match probe.f11_sensor {
+                Some(s)
+                    if s.max_x == 0x1000
+                        && s.max_y == 0x2000
+                        && s.max_fingers == 5
+                        && !s.has_abs
+                        && s.has_rel => {}
+                _ => return TestResult::Fail("probe must decode the rel-only F$11 sensor"),
+            }
+            if !probe.f11_report_rel() {
+                return TestResult::Fail("rel-only sensor must report rel");
+            }
+            let caps =
+                crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+            if !caps.has(
+                narf_input::evdev::EventType::Rel,
+                narf_input::evdev::rel::REL_X,
+            ) || !caps.has(
+                narf_input::evdev::EventType::Rel,
+                narf_input::evdev::rel::REL_Y,
+            ) {
+                return TestResult::Fail("rel-only caps must advertise REL_X/REL_Y");
+            }
+            let (evdev_id, node) = narf_input::evdev::ROUTER.register_device(caps);
+            let mut state = crate::rmi4_core::Rmi4PumpState::new();
+            // Phase 1: single-source ATTN (F$11 only) carrying
+            // a 12-byte rel frame — finger 0 (+10, -5), finger
+            // 1 (+3, +7), the rest zero. The net motion is the
+            // sum (Linux reports each finger's REL_X/REL_Y and
+            // the input core accumulates): (+13, +2). No
+            // TouchEvents — the rel pump never synthesises
+            // contacts.
+            let frame = rel_f11_frame([(10, -5), (3, 7), (0, 0), (0, 0), (0, 0)]);
+            let mut attn1 = [0u8; 14];
+            attn1[0] = 0x0C;
+            attn1[1] = 0x01; // F$11 bit 0 only
+            attn1[2..].copy_from_slice(&frame);
+            let attn1 = match AttnReport::decode(&attn1) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn1,
+                &mut state,
+                Some(&node),
+            )
+            .await;
+            match pop_pointer() {
+                Some(p) if p.dx == 13 && p.dy == 2 && p.buttons == PointerButtons::EMPTY => {}
+                Some(_) => return TestResult::Fail("phase 1: expected PointerEvent (+13, +2)"),
+                None => return TestResult::Fail("phase 1: missing PointerEvent"),
+            }
+            if pop_touch().is_some() {
+                return TestResult::Fail("phase 1: rel-only sensor must not emit TouchEvents");
+            }
+            // Phase 2: multi-source ATTN (F$11 + F$30) — the
+            // register-read fallback. Click pressed, finger 0
+            // (+1, +1): the PointerEvent carries the motion
+            // and the LEFT button together.
+            let frame = rel_f11_frame([(1, 1), (0, 0), (0, 0), (0, 0), (0, 0)]);
+            let mut attn2 = [0u8; 14];
+            attn2[0] = 0x0C;
+            attn2[1] = 0x05; // F$11 bit 0 + F$30 bit 2
+            attn2[2..].copy_from_slice(&frame);
+            let attn2 = match AttnReport::decode(&attn2) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 2)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn2,
+                &mut state,
+                Some(&node),
+            )
+            .await;
+            match pop_pointer() {
+                Some(p) if p.dx == 1 && p.dy == 1 && p.buttons == PointerButtons::LEFT => {}
+                Some(_) => {
+                    return TestResult::Fail("phase 2: expected PointerEvent (+1, +1) + LEFT");
+                }
+                None => return TestResult::Fail("phase 2: missing PointerEvent"),
+            }
+            if pop_touch().is_some() {
+                return TestResult::Fail("phase 2: rel-only sensor must not emit TouchEvents");
+            }
+            // Phase 3: button released, zero motion — the pump
+            // still emits the button edge (a zero-delta
+            // PointerEvent with no buttons), so the click does
+            // not stick down.
+            let frame = rel_f11_frame([(0, 0), (0, 0), (0, 0), (0, 0), (0, 0)]);
+            let mut attn3 = [0u8; 14];
+            attn3[0] = 0x0C;
+            attn3[1] = 0x05; // F$11 bit 0 + F$30 bit 2
+            attn3[2..].copy_from_slice(&frame);
+            let attn3 = match AttnReport::decode(&attn3) {
+                Some(a) => a,
+                None => return TestResult::Fail("ATTN decode failed (phase 3)"),
+            };
+            crate::i2c_hid_bind::pump_rmi_attn(
+                &mut session,
+                &probe,
+                &attn3,
+                &mut state,
+                Some(&node),
+            )
+            .await;
+            match pop_pointer() {
+                Some(p) if p.dx == 0 && p.dy == 0 && p.buttons == PointerButtons::EMPTY => {}
+                Some(_) => return TestResult::Fail("phase 3: expected zero PointerEvent"),
+                None => return TestResult::Fail("phase 3: missing button-release PointerEvent"),
+            }
+            narf_input::evdev::ROUTER.unregister_device(evdev_id);
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_fake_i2c_hid_rmi4_f11_rel_only
+    );
 }
 
 // ─── RMI4 core protocol smoke tests ────────────────────────────────
@@ -6584,22 +6988,465 @@ fn smoke_rmi4_pdt_three_function_walk() -> TestResult {
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_three_function_walk);
 
+// Issue #2777: the PDT scan must cover every page (Linux
+// `rmi_scan_pdt`, `rmi_driver.c:555`), stop after two
+// consecutive empty pages or on bootloader mode, break on a
+// 0xFF function number, and read down to slot 0x0005. These
+// smokes drive `scan_pdt` through a four-page fake image and
+// track the highest page touched, so the stop rules are pinned
+// by observation, not by re-reading the code.
+
+/// Four-page fake transport for the PDT-scan smokes: reads are
+/// answered from the page image (zeros past the last page —
+/// an empty page), writes succeed, and `max_page_read` records
+/// the highest page any read touched.
+struct FakePages {
+    pages: [[u8; 256]; 4],
+    max_page_read: u8,
+}
+
+impl FakePages {
+    fn new() -> Self {
+        Self {
+            pages: [[0u8; 256]; 4],
+            max_page_read: 0,
+        }
+    }
+
+    /// Lay one 6-byte PDT entry at `offset` on `page`:
+    /// [query, cmd, ctrl, data, intr|ver, func].
+    fn put_entry(&mut self, page: usize, offset: usize, entry: [u8; 6]) {
+        self.pages[page][offset..offset + 6].copy_from_slice(&entry);
+    }
+}
+
+impl crate::rmi4_core::Rmi4Transport for FakePages {
+    fn read_block(
+        &mut self,
+        addr: u16,
+        dst: &mut [u8],
+    ) -> Result<(), crate::rmi4_core::TransportError> {
+        let page = (addr >> 8) as u8;
+        if page > self.max_page_read {
+            self.max_page_read = page;
+        }
+        let lo = (addr & 0xFF) as usize;
+        if (page as usize) < self.pages.len() {
+            let n = dst.len().min(256 - lo);
+            dst[..n].copy_from_slice(&self.pages[page as usize][lo..lo + n]);
+            dst[n..].fill(0);
+        } else {
+            // Past the image: an empty page (terminator zeros).
+            dst.fill(0);
+        }
+        Ok(())
+    }
+
+    fn write_block(
+        &mut self,
+        _addr: u16,
+        _src: &[u8],
+    ) -> Result<(), crate::rmi4_core::TransportError> {
+        Ok(())
+    }
+}
+
+fn smoke_rmi4_pdt_scan_finds_higher_page_functions() -> TestResult {
+    use crate::rmi4_core::{
+        find_function, scan_pdt, F01_DEVICE_CONTROL, F12_2D_TOUCHPAD_NEXT, F34_FLASH_REFLASH,
+        F54_TEST_AND_REPORTING, PDT_LAST_SLOT_OFFSET,
+    };
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    // Page 0: F$01 + F$12, terminator at the next slot.
+    fake.put_entry(0, last, [0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL]);
+    fake.put_entry(
+        0,
+        last - 6,
+        [0x30, 0x31, 0x32, 0x33, 0x01, F12_2D_TOUCHPAD_NEXT],
+    );
+    // Page 1: F$34 v2 (byte 4 0x41 = version 2, 1 source),
+    // status 0x00 = not bootloader.
+    fake.put_entry(1, last, [0x00, 0x01, 0x02, 0x10, 0x41, F34_FLASH_REFLASH]);
+    // Page 2: F$54 diagnostics.
+    fake.put_entry(
+        2,
+        last,
+        [0x40, 0x41, 0x42, 0x43, 0x01, F54_TEST_AND_REPORTING],
+    );
+    // PDT properties at 0x00EF: HAS_BSR set.
+    fake.pages[0][0xEF] = 0x02;
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if scan.table.len() != 4 {
+        return TestResult::Fail("scan must find all four functions across pages 0-2");
+    }
+    let f34 = match find_function(&scan.table, F34_FLASH_REFLASH) {
+        Some(e) => e,
+        None => return TestResult::Fail("F$34 on page 1 invisible to the scan"),
+    };
+    if f34.page != 1 || f34.data_addr() != 0x0110 {
+        return TestResult::Fail("F$34 entry must carry its page");
+    }
+    let f54 = match find_function(&scan.table, F54_TEST_AND_REPORTING) {
+        Some(e) => e,
+        None => return TestResult::Fail("F$54 on page 2 invisible to the scan"),
+    };
+    if f54.page != 2 {
+        return TestResult::Fail("F$54 entry must carry its page");
+    }
+    if scan.bootloader_mode {
+        return TestResult::Fail("status 0x00 must not report bootloader mode");
+    }
+    if scan.pdt_properties != 0x02 || !scan.has_bsr() {
+        return TestResult::Fail("PDT properties byte must be read from 0x00EF");
+    }
+    // Pages 3 and 4 are empty (count 2) — the scan stops there
+    // and never touches page 5.
+    if fake.max_page_read != 4 {
+        return TestResult::Fail("scan must stop after two consecutive empty pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_pdt_scan_finds_higher_page_functions
+);
+
+fn smoke_rmi4_pdt_scan_breaks_on_ff() -> TestResult {
+    use crate::rmi4_core::{scan_pdt, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, PDT_LAST_SLOT_OFFSET};
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    fake.put_entry(0, last, [0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL]);
+    // 0xFF slot: end-of-table (Linux `RMI4_END_OF_PDT`).
+    fake.put_entry(0, last - 6, [0x00, 0x00, 0x00, 0x00, 0x00, 0xFF]);
+    // F$11 below the 0xFF slot — Linux never sees it, neither
+    // must the scan.
+    fake.put_entry(
+        0,
+        last - 12,
+        [0x50, 0x51, 0x52, 0x53, 0x01, F11_2D_TOUCHPAD],
+    );
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if scan.table.len() != 1 || scan.table[0].function_number != F01_DEVICE_CONTROL {
+        return TestResult::Fail("0xFF must end the page table; entries below it are invisible");
+    }
+    if fake.max_page_read != 2 {
+        return TestResult::Fail("scan must stop after two consecutive empty pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_scan_breaks_on_ff);
+
+fn smoke_rmi4_pdt_scan_reads_down_to_0005() -> TestResult {
+    use crate::rmi4_core::{find_function, scan_pdt, F30_GPIO_LED, PDT_LAST_SLOT_OFFSET};
+    let mut fake = FakePages::new();
+    // Fill every slot from 0xE9 down to 0x0B with F$54 entries
+    // so the walk descends to the floor, and put F$30 at the
+    // last slot, 0x0005.
+    let mut offset = PDT_LAST_SLOT_OFFSET as usize;
+    while offset > 0x0005 {
+        fake.put_entry(0, offset, [0x40, 0x41, 0x42, 0x43, 0x01, 0x54]);
+        offset -= 6;
+    }
+    fake.put_entry(0, 0x0005, [0x20, 0x21, 0x22, 0x23, 0x01, F30_GPIO_LED]);
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    // Slots 0xE9..0x0005 step 6: (0xE9 - 0x05) / 6 + 1 = 39.
+    if scan.table.len() != 39 {
+        return TestResult::Fail("scan must walk down to slot 0x0005");
+    }
+    let f30 = match find_function(&scan.table, F30_GPIO_LED) {
+        Some(e) => e,
+        None => return TestResult::Fail("F$30 at slot 0x0005 invisible to the scan"),
+    };
+    if f30.query_base != 0x20 {
+        return TestResult::Fail("F$30 at the floor decoded wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_scan_reads_down_to_0005);
+
+fn smoke_rmi4_pdt_scan_bootloader_f34_stops_scan() -> TestResult {
+    use crate::rmi4_core::{
+        find_function, scan_pdt, F01_DEVICE_CONTROL, F12_2D_TOUCHPAD_NEXT, F34_FLASH_REFLASH,
+        F54_TEST_AND_REPORTING, PDT_LAST_SLOT_OFFSET,
+    };
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    fake.put_entry(0, last, [0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL]);
+    fake.put_entry(
+        0,
+        last - 6,
+        [0x30, 0x31, 0x32, 0x33, 0x01, F12_2D_TOUCHPAD_NEXT],
+    );
+    // Page 1: F$34 v2 with status bit 7 set (bootloader), then
+    // F$54 on the same page — the page finishes, then the scan
+    // stops.
+    fake.put_entry(1, last, [0x00, 0x01, 0x02, 0x10, 0x41, F34_FLASH_REFLASH]);
+    fake.put_entry(
+        1,
+        last - 6,
+        [0x40, 0x41, 0x42, 0x43, 0x01, F54_TEST_AND_REPORTING],
+    );
+    fake.pages[1][0x10] = 0x80;
+    // Page 2: F$54 — must never be reached.
+    fake.put_entry(
+        2,
+        last,
+        [0x40, 0x41, 0x42, 0x43, 0x01, F54_TEST_AND_REPORTING],
+    );
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if !scan.bootloader_mode {
+        return TestResult::Fail("F$34 status bit 7 must report bootloader mode");
+    }
+    if scan.table.len() != 4 {
+        return TestResult::Fail("scan must finish the reporting page, then stop");
+    }
+    if find_function(&scan.table, F54_TEST_AND_REPORTING).map(|e| e.page) != Some(1) {
+        return TestResult::Fail("only the page-1 F$54 may be in the table");
+    }
+    if fake.max_page_read != 1 {
+        return TestResult::Fail("scan must stop at the bootloader page");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_pdt_scan_bootloader_f34_stops_scan
+);
+
+fn smoke_rmi4_pdt_scan_bootloader_f01() -> TestResult {
+    use crate::rmi4_core::{
+        find_function, scan_pdt, F01_DEVICE_CONTROL, F12_2D_TOUCHPAD_NEXT, F54_TEST_AND_REPORTING,
+        PDT_LAST_SLOT_OFFSET,
+    };
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    // F$01 data base 0x40; status bit 6 (flash programming).
+    fake.put_entry(0, last, [0x10, 0x11, 0x12, 0x40, 0x01, F01_DEVICE_CONTROL]);
+    fake.put_entry(
+        0,
+        last - 6,
+        [0x30, 0x31, 0x32, 0x33, 0x01, F12_2D_TOUCHPAD_NEXT],
+    );
+    fake.pages[0][0x40] = 0x40;
+    // Page 1: F$54 — must never be reached.
+    fake.put_entry(
+        1,
+        last,
+        [0x40, 0x41, 0x42, 0x43, 0x01, F54_TEST_AND_REPORTING],
+    );
+    let scan = match scan_pdt(&mut fake) {
+        Ok(s) => s,
+        Err(_) => return TestResult::Fail("scan_pdt returned Err"),
+    };
+    if !scan.bootloader_mode {
+        return TestResult::Fail("F$01 status bit 6 must report bootloader mode");
+    }
+    if find_function(&scan.table, F54_TEST_AND_REPORTING).is_some() {
+        return TestResult::Fail("scan must stop at the bootloader page");
+    }
+    if fake.max_page_read != 0 {
+        return TestResult::Fail("scan must not touch page 1 in bootloader mode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pdt_scan_bootloader_f01);
+
+fn smoke_rmi4_probe_finds_higher_page_f11() -> TestResult {
+    use crate::rmi4_core::{
+        probe_device, F11SensorInfo, F01_DEVICE_CONTROL, F11_2D_TOUCHPAD, PDT_LAST_SLOT_OFFSET,
+    };
+    let mut fake = FakePages::new();
+    let last = PDT_LAST_SLOT_OFFSET as usize;
+    // Page 0: F$01 only (query 0x10, data 0x13 = status 0x00).
+    fake.put_entry(0, last, [0x10, 0x11, 0x12, 0x13, 0x01, F01_DEVICE_CONTROL]);
+    fake.pages[0][0x10..0x1B].copy_from_slice(&[
+        0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+    ]);
+    // Page 1: F$11 (query 0x50, control 0x52) with Query 1
+    // (0x04 → 5 fingers) and maxima 0x0C80 x 0x0960 at
+    // control_base + 6 — on page 1, not page 0.
+    fake.put_entry(1, last, [0x50, 0x51, 0x52, 0x53, 0x01, F11_2D_TOUCHPAD]);
+    fake.pages[1][0x51] = 0x04;
+    fake.pages[1][0x58..0x5C].copy_from_slice(&[0x80, 0x0C, 0x60, 0x09]);
+    // Page-0 decoys at the same low addresses: a page-0
+    // misread would decode 1 finger and fallback maxima.
+    fake.pages[0][0x51] = 0x00;
+    let probe = match probe_device(&mut fake) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the two-page image"),
+    };
+    let f11 = match probe.f11 {
+        Some(f) => f,
+        None => return TestResult::Fail("F$11 on page 1 invisible to probe"),
+    };
+    if f11.page != 1 || f11.query_addr() != 0x0150 {
+        return TestResult::Fail("F$11 entry must carry page 1");
+    }
+    if probe.f11_sensor
+        != Some(F11SensorInfo {
+            max_x: 0x0C80,
+            max_y: 0x0960,
+            max_fingers: 5,
+            has_abs: false,
+            has_rel: false,
+        })
+    {
+        return TestResult::Fail("F$11 sensor decode must read page-1 registers");
+    }
+    if probe.bootloader_mode {
+        return TestResult::Fail("status 0x00 must not report bootloader mode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_probe_finds_higher_page_f11);
+
+/// Interrupt-map width + enabled mask (issue #2786): a PDT
+/// with more than 8 sources must keep sources 9+ mapped, and
+/// the enabled mask must admit only the functions the pumps
+/// dispatch — F$01 whole, F$11/F$12 absolute source only,
+/// F$30 whole — while F$54 (and any other unserviced
+/// function) stays masked out. Layout in scan order: F$01 ×1
+/// (bit 0), F$54 ×1 (bit 1), F$34 ×1 (bit 2), F$03 ×1 (bit 3),
+/// F$1A ×1 (bit 4), F$21 ×1 (bit 5), F$11 ×2 (bits 6 abs / 7
+/// rel), F$12 ×2 (bits 8 abs / 9 rel), F$30 ×1 (bit 10) —
+/// 11 sources, 2 status registers.
+fn smoke_rmi4_interrupt_map_wide_and_enabled_mask() -> TestResult {
+    use crate::rmi4_core::{
+        build_interrupt_map, F01ProductInfo, PdtEntry, Rmi4DeviceProbe, F01_DEVICE_CONTROL,
+        F11_2D_TOUCHPAD, F12_2D_TOUCHPAD_NEXT, F30_GPIO_LED,
+    };
+
+    let entry = |function_number: u8, interrupt_source_count: u8| PdtEntry {
+        page: 0,
+        function_number,
+        function_version: 0,
+        interrupt_source_count,
+        query_base: 0,
+        command_base: 0,
+        control_base: 0,
+        data_base: 0,
+    };
+    let table = alloc::vec![
+        entry(F01_DEVICE_CONTROL, 1),
+        entry(0x54, 1),
+        entry(0x34, 1),
+        entry(0x03, 1),
+        entry(0x1A, 1),
+        entry(0x21, 1),
+        entry(F11_2D_TOUCHPAD, 2),
+        entry(F12_2D_TOUCHPAD_NEXT, 2),
+        entry(F30_GPIO_LED, 1),
+    ];
+    let map = build_interrupt_map(&table);
+    let mask_for = |f: u8| {
+        map.iter()
+            .find(|(n, _)| *n == f)
+            .map(|(_, m)| *m)
+            .unwrap_or(0)
+    };
+    // Sources past the first byte keep their bits: F$12 abs
+    // is bit 8, F$30 is bit 10.
+    if mask_for(F01_DEVICE_CONTROL) != 0x001 {
+        return TestResult::Fail("F$01 must own bit 0");
+    }
+    if mask_for(F11_2D_TOUCHPAD) != 0x0C0 {
+        return TestResult::Fail("F$11 must own bits 6-7");
+    }
+    if mask_for(F12_2D_TOUCHPAD_NEXT) != 0x300 {
+        return TestResult::Fail("F$12 must own bits 8-9");
+    }
+    if mask_for(F30_GPIO_LED) != 0x400 {
+        return TestResult::Fail("F$30 must own bit 10");
+    }
+    // Rebuild a probe around the map to exercise the probe
+    // helpers end to end (the remaining fields are inert
+    // here: no sensor is decoded).
+    let probe = Rmi4DeviceProbe {
+        table: table.clone(),
+        product: F01ProductInfo::decode(&[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        .unwrap(),
+        f11: None,
+        f12: None,
+        f30: None,
+        f30_gpio_count: 0,
+        bootloader_mode: false,
+        pdt_properties: 0,
+        f30_buttons: Default::default(),
+        f11_sensor: None,
+        f12_sensor: None,
+        interrupt_map: map,
+    };
+    if probe.irq_source_count() != 11 {
+        return TestResult::Fail("irq_source_count must be 11");
+    }
+    if probe.num_irq_status_regs() != 2 {
+        return TestResult::Fail("num_irq_status_regs must be 2");
+    }
+    // Enabled: F$01 bit 0, F$11 abs bit 6, F$12 abs bit 8,
+    // F$30 bit 10 — and nothing else (no F$54 bit 1, no
+    // F$34/F$03/F$1A/F$21 bits, no rel bits 7/9).
+    if probe.enabled_irq_mask() != 0x541 {
+        return TestResult::Fail("enabled_irq_mask must be 0x541");
+    }
+    if probe.function_for_source(8) != Some(F12_2D_TOUCHPAD_NEXT) {
+        return TestResult::Fail("function_for_source(8) must be F$12");
+    }
+    if probe.function_for_source(10) != Some(F30_GPIO_LED) {
+        return TestResult::Fail("function_for_source(10) must be F$30");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_interrupt_map_wide_and_enabled_mask
+);
+
 fn smoke_rmi4_f01_product_info_decode() -> TestResult {
     use crate::rmi4_core::{F01ProductInfo, RMI_MANUFACTURER_SYNAPTICS};
-    // 11 query bytes: manuf=1, props=0x10, firmware=0x1234 (LE), date 24/05/29,
-    // tester=0x4242, serial=0xCAFE.
+    // 21-byte basic query block (Linux `rmi_f01_read_properties`):
+    // manuf=1, Q1=0xE4 (HAS_LTS | HAS_ADJ_DOZE | HAS_ADJ_DOZE_HOFF
+    // | HAS_QUERY42), productinfo 0x101 (Q2/Q3 masked 0x7f),
+    // date 24/05/29 from Q5/Q6/Q7, product ID "SYNA8002".
+    // The old 11-byte mapping (firmware from Q2/Q3, date from
+    // Q4–Q6, tester/serial from Q7–Q10) is gone: Linux reads
+    // none of those fields from the basic block.
     let buf = [
         RMI_MANUFACTURER_SYNAPTICS,
-        0x10,
-        0x34,
-        0x12,
-        24,
-        5,
-        29,
-        0x42,
-        0x42,
-        0xCA,
-        0xFE,
+        0xE4,
+        0x82,
+        0x01,
+        0x00,
+        0x18,
+        0x05,
+        0x1D,
+        0xAA,
+        0xBB,
+        0xCC,
+        b'S',
+        b'Y',
+        b'N',
+        b'A',
+        b'8',
+        b'0',
+        b'0',
+        b'2',
+        0x00,
+        0x00,
     ];
     let p = match F01ProductInfo::decode(&buf) {
         Ok(p) => p,
@@ -6608,18 +7455,169 @@ fn smoke_rmi4_f01_product_info_decode() -> TestResult {
     if !p.is_synaptics() {
         return TestResult::Fail("expected Synaptics manuf");
     }
-    if p.firmware_id != 0x1234 {
-        return TestResult::Fail("firmware id");
+    if p.productinfo != 0x101 {
+        return TestResult::Fail("productinfo must be ((Q2 & 0x7f) << 7) | (Q3 & 0x7f)");
     }
     if p.year != 24 || p.month != 5 || p.day != 29 {
-        return TestResult::Fail("date");
+        return TestResult::Fail("date must come from Q5/Q6/Q7");
     }
-    if p.tester_id != 0x4242 || p.serial != 0xCAFE {
-        return TestResult::Fail("tester/serial");
+    if p.product_id != *b"SYNA8002\0\0\0" {
+        return TestResult::Fail("product ID must be Q11..Q20, NUL-terminated");
+    }
+    // The basic block carries no firmware/package ID: those
+    // come from the conditional queries (`F01ExtendedQuery`).
+    if p.firmware_id != 0 || p.package_id != 0 {
+        return TestResult::Fail("firmware/package ID must be 0 before the extended walk");
+    }
+    if !p.has_lts || !p.has_adjustable_doze || !p.has_adjustable_doze_holdoff {
+        return TestResult::Fail("doze/LTS capability bits wrong");
+    }
+    if !p.has_query42 || p.has_sensor_id || p.has_ds4_queries {
+        return TestResult::Fail("query42/sensor-ID/DS4 flags wrong");
+    }
+    // The old 11-byte block is no longer a valid basic query.
+    if F01ProductInfo::decode(&buf[..11]).is_ok() {
+        return TestResult::Fail("11-byte buffer must be Short");
     }
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f01_product_info_decode);
+
+/// Issue #2779: the conditional F$01 queries after the basic
+/// block (Linux `rmi_f01_read_properties`). Drive the shared
+/// `F01ExtendedQuery` state machine with canned register
+/// bytes — no transport — through every branch: no Query 42
+/// (no reads at all), the full walk with a sensor-ID skip and
+/// package + build IDs, a zero DS4 length (walk ends), and a
+/// build-only DS4 (no package read).
+fn smoke_rmi4_f01_extended_query_walk() -> TestResult {
+    use crate::rmi4_core::{F01ExtendedQuery, F01ProductInfo};
+    // 21-byte basic block with a chosen Q1; everything else
+    // zero (manufacturer 1, product ID blank).
+    let basic = |q1: u8| {
+        let mut buf = [0u8; 21];
+        buf[0] = 0x01;
+        buf[1] = q1;
+        buf
+    };
+    // (A) No Query 42, no sensor ID: the walk needs no reads.
+    let mut product = match F01ProductInfo::decode(&basic(0x00)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case A decode"),
+    };
+    let seq = F01ExtendedQuery::new(0x10, &product);
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case A must need no reads");
+    }
+    seq.finish(&mut product);
+    if product.firmware_id != 0 || product.package_id != 0 || product.has_ds4_queries {
+        return TestResult::Fail("case A must leave the extended fields zero");
+    }
+    // (B) Full walk: sensor ID + Query 42 + DS4 (len 1, flags
+    // package + build) at query base 0x10.
+    let mut product = match F01ProductInfo::decode(&basic(0x88)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case B decode"),
+    };
+    let mut seq = F01ExtendedQuery::new(0x10, &product);
+    // Sensor-ID byte at query_base + 21 is skipped: first
+    // read is Query 42 at 0x26.
+    if seq.next_read() != Some((0x26, 1)) {
+        return TestResult::Fail("case B must read Query 42 at 0x26");
+    }
+    seq.feed(&[0x01]); // DS4 queries exist
+    if seq.next_read() != Some((0x27, 1)) {
+        return TestResult::Fail("case B must read the DS4 length at 0x27");
+    }
+    seq.feed(&[0x01]); // DS4 length > 0
+    if seq.next_read() != Some((0x28, 1)) {
+        return TestResult::Fail("case B must read the DS4 flags at 0x28");
+    }
+    seq.feed(&[0x03]); // package-ID + build-ID queries exist
+    if seq.next_read() != Some((0x21, 8)) {
+        return TestResult::Fail("case B must read the package ID at 0x21");
+    }
+    seq.feed(&[0x32, 0x34, 0x12, 0x01, 0x07, 0x01, 0x01, 0x03]);
+    // Linux reads the build ID at prod_info_addr + 1 after the
+    // package-ID read (`prod_info_addr++`).
+    if seq.next_read() != Some((0x22, 3)) {
+        return TestResult::Fail("case B must read the build ID at 0x22");
+    }
+    seq.feed(&[0x34, 0x12, 0x01]);
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case B must be done after the build ID");
+    }
+    seq.finish(&mut product);
+    if !product.has_ds4_queries || !product.has_package_id_query || !product.has_build_id_query {
+        return TestResult::Fail("case B must set the DS4/package/build flags");
+    }
+    if product.package_id != 0x0301_0107_0112_3432 {
+        return TestResult::Fail("case B package ID wrong");
+    }
+    if product.firmware_id != 0x011234 {
+        return TestResult::Fail("case B firmware ID must come from the build ID");
+    }
+    // (C) DS4 length 0: the walk ends with no package/build
+    // reads, but DS4 itself was advertised.
+    let mut product = match F01ProductInfo::decode(&basic(0x80)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case C decode"),
+    };
+    let mut seq = F01ExtendedQuery::new(0x10, &product);
+    if seq.next_read() != Some((0x25, 1)) {
+        return TestResult::Fail("case C must read Query 42 at 0x25");
+    }
+    seq.feed(&[0x01]);
+    if seq.next_read() != Some((0x26, 1)) {
+        return TestResult::Fail("case C must read the DS4 length at 0x26");
+    }
+    seq.feed(&[0x00]); // DS4 length 0 → no flags byte, no IDs
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case C must be done after a zero DS4 length");
+    }
+    seq.finish(&mut product);
+    if !product.has_ds4_queries || product.has_package_id_query || product.has_build_id_query {
+        return TestResult::Fail("case C flags wrong");
+    }
+    if product.firmware_id != 0 || product.package_id != 0 {
+        return TestResult::Fail("case C must leave the IDs zero");
+    }
+    // (D) Build-only DS4 (flags 0x02): no package read — the
+    // build ID comes straight from the product-info area.
+    let mut product = match F01ProductInfo::decode(&basic(0x80)) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("case D decode"),
+    };
+    let mut seq = F01ExtendedQuery::new(0x10, &product);
+    if seq.next_read() != Some((0x25, 1)) {
+        return TestResult::Fail("case D must read Query 42 at 0x25");
+    }
+    seq.feed(&[0x01]); // DS4 exists
+    if seq.next_read() != Some((0x26, 1)) {
+        return TestResult::Fail("case D must read the DS4 length at 0x26");
+    }
+    seq.feed(&[0x01]); // DS4 length > 0
+    if seq.next_read() != Some((0x27, 1)) {
+        return TestResult::Fail("case D must read the DS4 flags at 0x27");
+    }
+    seq.feed(&[0x02]); // build-ID query only
+    if seq.next_read() != Some((0x21, 3)) {
+        return TestResult::Fail("case D must read the build ID at 0x21");
+    }
+    seq.feed(&[0x34, 0x12, 0x01]);
+    if seq.next_read().is_some() {
+        return TestResult::Fail("case D must be done after the build ID");
+    }
+    seq.finish(&mut product);
+    if product.has_package_id_query || !product.has_build_id_query {
+        return TestResult::Fail("case D flags wrong");
+    }
+    if product.package_id != 0 || product.firmware_id != 0x011234 {
+        return TestResult::Fail("case D IDs wrong");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f01_extended_query_walk);
 
 fn smoke_rmi4_f11_finger_decode() -> TestResult {
     use narf_input::rmi4::{Finger, TouchpadReport};
@@ -7007,26 +8005,34 @@ impl crate::rmi4_core::Rmi4Transport for MemTransport {
 /// Page-0 image with F$11 + F$12 sensor maxima wired up (see
 /// [`MemTransport`]): PDT entries (F$12 @ 0xE9, F$11 @ 0xE3,
 /// F$01 @ 0xDD, F$30 @ 0xD7, terminator @ 0xD1), the F$01
-/// query (manufacturer 1) at 0x10, the F$30 query (8 lines)
-/// at 0x20, F$11 Query 1 (4 → 5 fingers) at 0x51 with
-/// control maxima 0x0C80 x 0x0960 at 0x58/0x5A, and the F$12
-/// descriptors (control register 0, size 1, precedes register
-/// 8 so the Control-8 read lands at offset 1 — this pins the
-/// byte-sum offset, not a register count; data register 1,
-/// 80 bytes, 10 subpackets) with Control-8 maxima
-/// 0x1234 x 0x2345 at control_base + 1 (0x81).
+/// query (manufacturer 1, 21-byte basic block) at 0x10, the
+/// F$30 query (8 lines) at 0x26 — past the 21-byte F$01 block
+/// (0x10..0x24) so the two query blocks do not overlap — F$11
+/// Query 1 (4 → 5 fingers, has_abs) at 0x50 (Query 1 is the
+/// first query register, at query_base; the old read at 0x51
+/// was Query 2 — issue #2788) with control maxima 0x0C80
+/// x 0x0960 at 0x58/0x5A, and the F$12 descriptors (control
+/// register 0, size 1, precedes register 8 so the Control-8
+/// read lands at offset 1 — this pins the byte-sum offset, not
+/// a register count; data register 1, 80 bytes, 10 subpackets)
+/// with Control-8 maxima 0x1234 x 0x2345 at control_base + 1
+/// (0x81).
 fn mem_transport_with_sensor_maxima() -> MemTransport {
     let mut mem = [0u8; 256];
     // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
     mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x80, 0x33, 0x01, 0x12]);
     mem[0xE3..0xE9].copy_from_slice(&[0x50, 0x51, 0x52, 0x53, 0x01, 0x11]);
     mem[0xDD..0xE3].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-    mem[0xD7..0xDD].copy_from_slice(&[0x20, 0x21, 0x22, 0x23, 0x01, 0x30]);
+    mem[0xD7..0xDD].copy_from_slice(&[0x26, 0x27, 0x22, 0x23, 0x01, 0x30]);
     // Terminator at 0xD1 stays zero (function 0x00).
-    mem[0x10..0x1B].copy_from_slice(&[
-        0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+    // F$01 basic query: manuf 1, Q1 0x00 (no conditional
+    // queries), productinfo 0x101, date 24/05/29, product ID
+    // "SYNA8002".
+    mem[0x10..0x25].copy_from_slice(&[
+        0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N', b'A',
+        b'8', b'0', b'0', b'2', 0x00, 0x00,
     ]);
-    mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+    mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
     // F$30 control block (query 0x48 = HAS_GPIO +
     // HAS_MECH_MOUSE_BTNS, 8 lines, no LED): ctrl1 at
     // control_base + 0 (0x22), ctrl2 (direction) at +1
@@ -7034,9 +8040,12 @@ fn mem_transport_with_sensor_maxima() -> MemTransport {
     // lines 0–2 actual buttons → BTN_LEFT/RIGHT/MIDDLE.
     mem[0x23] = 0x00;
     mem[0x24] = 0x07;
-    // F$11: Query 1 at 0x51 (nr_fingers = 4 → 5 fingers),
+    // F$11: Query 1 at 0x50 (nr_fingers = 4 → 5 fingers,
+    // has_abs set, has_rel clear — Query 1 is the first
+    // query register, at query_base; the old read at 0x51
+    // was Query 2, the X-electrode count — issue #2788),
     // maxima at control_base + 6 (0x58) / + 8 (0x5A).
-    mem[0x51] = 0x04;
+    mem[0x50] = 0x14;
     mem[0x58..0x5C].copy_from_slice(&[0x80, 0x0C, 0x60, 0x09]);
     // F$12: Query 0 at 0x30 (descriptors present).
     mem[0x30] = 0x01;
@@ -7078,9 +8087,14 @@ fn smoke_rmi4_probe_decodes_f11_f12_sensor_maxima() -> TestResult {
             max_x: 0x0C80,
             max_y: 0x0960,
             max_fingers: 5,
+            has_abs: true,
+            has_rel: false,
         })
     {
         return TestResult::Fail("F$11 sensor maxima / finger count wrong");
+    }
+    if probe.f11_report_rel() {
+        return TestResult::Fail("abs-capable F$11 sensor must not report rel");
     }
     if probe.f12_sensor
         != Some(F12SensorInfo {
@@ -7343,10 +8357,155 @@ fn smoke_rmi4_probe_drops_f11_on_query_read_failure() -> TestResult {
     }
     TestResult::Pass
 }
+
+/// Issue #2787: the F$12 Data-1 descriptor's advertised object
+/// count must reach the sensor info unclamped. The old
+/// `f12_sensor_from_descriptors` clamped `max_objects` to the
+/// pump's fixed 10 slots, so a part advertising 11+ objects
+/// silently lost the extra contacts; Linux `rmi_f12_probe`
+/// (`rmi_f12.c:897-910`) allocates `nbr_fingers` slots and
+/// fails the probe only above 255. A 12-subpacket Data-1
+/// descriptor must decode to `max_objects == 12`; a
+/// 260-subpacket one must fail the decode (`Data1Invalid`) —
+/// the probe drops the sensor there instead of truncating
+/// (issue #2778's strict-decode direction).
+fn smoke_rmi4_f12_sensor_object_count_unclamped() -> TestResult {
+    use crate::rmi4_core::{
+        f12_sensor_from_descriptors, parse_register_descriptor, F12SensorInfo, SensorDecodeError,
+    };
+    let desc = |presence: &[u8], structure: &[u8]| {
+        parse_register_descriptor(presence, structure)
+            .map_err(|_| TestResult::Fail("fixture descriptor must parse"))
+    };
+    // Valid pair: control regs {0, 8} (reg 8 is the 15-byte
+    // tuning, subpackets 0–4), data reg 1 (80 bytes, 12
+    // subpackets → 12 objects).
+    let Ok(ctrl_ok) = desc(&[4, 0x01, 0x01], &[0x01, 0x01, 0x0F, 0x1F]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    let Ok(data_12) = desc(&[3, 0x02], &[0x50, 0xFF, 0x1F]) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    let tuning = [0x34, 0x12, 0x45, 0x23, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_12, &tuning)
+        != Ok(F12SensorInfo {
+            max_x: 0x1234,
+            max_y: 0x2345,
+            max_objects: 12,
+        })
+    {
+        return TestResult::Fail("12-object F$12 must decode max_objects == 12");
+    }
+    // Data 1 with 260 subpackets (Linux: -EINVAL over 255):
+    // 37 map bytes of 0xFF (7 bits each, continuing) + 0x01
+    // (1 bit, terminating) = 260 set bits.
+    let mut struct_260 = alloc::vec![0x50u8];
+    struct_260.extend_from_slice(&[0xFF; 37]);
+    struct_260.push(0x01);
+    let Ok(data_260) = desc(&[39, 0x02], &struct_260) else {
+        return TestResult::Fail("fixture descriptor must parse");
+    };
+    if f12_sensor_from_descriptors(&ctrl_ok, &data_260, &tuning)
+        != Err(SensorDecodeError::Data1Invalid)
+    {
+        return TestResult::Fail("260-subpacket Data 1 must be Data1Invalid");
+    }
+    TestResult::Pass
+}
 kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_probe_drops_f11_on_query_read_failure
 );
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_f12_sensor_object_count_unclamped
+);
+
+/// Issue #2788: F$11 Query 1 carries the finger count in
+/// its low 3 bits, `has_rel` in bit 3, `has_abs` in bit 4
+/// (Linux `rmi_f11_get_query_parameters`). Absolute wins
+/// when both are set; relative is the fallback when absolute
+/// is unavailable; neither means no 2D reporting.
+fn smoke_rmi4_f11_query1_decode() -> TestResult {
+    use crate::rmi4_core::F11SensorInfo;
+    let abs = F11SensorInfo::from_query1(0x14); // nr=4, abs
+    if abs.max_fingers != 5 || !abs.has_abs || abs.has_rel {
+        return TestResult::Fail("abs-only Query 1 decode wrong");
+    }
+    if !abs.report_abs() || abs.report_rel() {
+        return TestResult::Fail("abs-only sensor must report abs, not rel");
+    }
+    let rel = F11SensorInfo::from_query1(0x0C); // nr=4, rel-only
+    if rel.max_fingers != 5 || rel.has_abs || !rel.has_rel {
+        return TestResult::Fail("rel-only Query 1 decode wrong");
+    }
+    if rel.report_abs() || !rel.report_rel() {
+        return TestResult::Fail("rel-only sensor must report rel, not abs");
+    }
+    let both = F11SensorInfo::from_query1(0x1D); // nr=5 -> 10, abs+rel
+    if both.max_fingers != 10 || !both.has_abs || !both.has_rel {
+        return TestResult::Fail("abs+rel Query 1 decode wrong");
+    }
+    if !both.report_abs() || both.report_rel() {
+        return TestResult::Fail("abs+rel sensor must report abs (abs wins)");
+    }
+    let neither = F11SensorInfo::from_query1(0x02); // nr=2 -> 3, neither
+    if neither.max_fingers != 3 || neither.has_abs || neither.has_rel {
+        return TestResult::Fail("neither Query 1 decode wrong");
+    }
+    if neither.report_abs() || neither.report_rel() {
+        return TestResult::Fail("neither sensor must report nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_f11_query1_decode);
+
+/// Issue #2788: a rel-only F$11 sensor probes as rel mode
+/// and gets relative caps — `EV_REL` + `REL_X`/`REL_Y` and
+/// the clickpad button, no MT axes (Linux
+/// `rmi_2d_sensor_set_input_params`). The fixture image
+/// also carries an F$12 function; only the F$11 decode and
+/// the caps are under test here (the pumps prefer F$12 when
+/// both sensors exist).
+fn smoke_rmi4_probe_rel_only_f11() -> TestResult {
+    use crate::rmi4_core::probe_device;
+    let mut t = mem_transport_with_sensor_maxima();
+    t.mem[0x50] = 0x0C; // nr=4 -> 5 fingers, rel-only
+    let probe = match probe_device(&mut t) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the rel-only image"),
+    };
+    match probe.f11_sensor {
+        Some(s) if s.max_fingers == 5 && !s.has_abs && s.has_rel => {}
+        _ => {
+            return TestResult::Fail("rel-only F$11 sensor must decode has_rel without has_abs");
+        }
+    }
+    if !probe.f11_report_rel() {
+        return TestResult::Fail("rel-only F$11 sensor must report rel");
+    }
+    let caps = crate::i2c_hid_touch::build_rmi_caps(&probe, &narf_input::evdev::DeviceCaps::new());
+    if !caps.has(
+        narf_input::evdev::EventType::Rel,
+        narf_input::evdev::rel::REL_X,
+    ) || !caps.has(
+        narf_input::evdev::EventType::Rel,
+        narf_input::evdev::rel::REL_Y,
+    ) {
+        return TestResult::Fail("rel-only caps must advertise REL_X/REL_Y");
+    }
+    if caps.abs_info(narf_input::abs::ABS_MT_POSITION_X).is_some() {
+        return TestResult::Fail("rel-only caps must not advertise MT axes");
+    }
+    if !caps.has(
+        narf_input::evdev::EventType::Key,
+        narf_input::evdev::key::BTN_LEFT,
+    ) {
+        return TestResult::Fail("rel-only caps must keep the clickpad button");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_probe_rel_only_f11);
 
 /// Issue #2782: exactly one mapped F$30 button is a clickpad —
 /// Linux `rmi_f30_map_gpios` (`rmi_f30.c:266-267`) sets
@@ -7388,6 +8547,110 @@ fn smoke_rmi4_f30_single_button_is_buttonpad() -> TestResult {
 kernel_test_in!(
     "drivers/input/rmi4",
     smoke_rmi4_f30_single_button_is_buttonpad
+);
+
+/// Page-0 image for the F$01 extended-query probe test (issue
+/// #2779): same PDT/sensor layout as
+/// [`mem_transport_with_sensor_maxima`], but the F$01 basic
+/// query advertises Query 42 (Q1 = 0x80) with a build-only DS4
+/// (flags 0x02), and the F$30 query moves to 0x29 — past the
+/// conditional query bytes (Query 42 at 0x25, DS4 length at
+/// 0x26, DS4 flags at 0x27).
+///
+/// The product-info area (query_base + 17 = 0x21) overlaps the
+/// product-ID string tail on the wire: Linux reads the build
+/// ID from the same registers that hold product-ID bytes 7..9,
+/// so the fixture's tail bytes `[0x34, 0x12, 0x01]` are both
+/// the product-ID tail and the build ID (firmware 0x011234).
+/// The F$11/F$12 sensor setup is copied from the maxima
+/// fixture so the test also proves the extended reads do not
+/// disturb the rest of the probe.
+fn mem_transport_with_f01_extended_queries() -> MemTransport {
+    let mut mem = [0u8; 256];
+    // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
+    mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x80, 0x33, 0x01, 0x12]);
+    mem[0xE3..0xE9].copy_from_slice(&[0x50, 0x51, 0x52, 0x53, 0x01, 0x11]);
+    mem[0xDD..0xE3].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
+    mem[0xD7..0xDD].copy_from_slice(&[0x29, 0x2A, 0x22, 0x23, 0x01, 0x30]);
+    // Terminator at 0xD1 stays zero (function 0x00).
+    // F$01 basic query: manuf 1, Q1 0x80 (HAS_QUERY42),
+    // productinfo 0x101, date 24/05/29, product-ID tail
+    // [0x34, 0x12, 0x01] doubling as the build ID.
+    mem[0x10..0x25].copy_from_slice(&[
+        0x01, 0x80, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N', b'A',
+        b'8', b'0', 0x34, 0x12, 0x01, 0x00,
+    ]);
+    // Conditional queries: Query 42 (DS4 exists), DS4 length
+    // 1, DS4 flags 0x02 (build-ID query only).
+    mem[0x25] = 0x01;
+    mem[0x26] = 0x01;
+    mem[0x27] = 0x02;
+    mem[0x29..0x2B].copy_from_slice(&[0x48, 0x08]);
+    // F$11: Query 1 at 0x51 (nr_fingers = 4 → 5 fingers),
+    // maxima at control_base + 6 (0x58) / + 8 (0x5A).
+    mem[0x51] = 0x04;
+    mem[0x58..0x5C].copy_from_slice(&[0x80, 0x0C, 0x60, 0x09]);
+    // F$12: Query 0 at 0x30 (descriptors present).
+    mem[0x30] = 0x01;
+    // Descriptor size bytes (plain registers).
+    mem[0x34] = 0x03; // control descriptor: 3-byte presence
+    mem[0x37] = 0x02; // data descriptor: 2-byte presence
+                      // Control 8 (sensor tuning) at control_base + 1 (0x81):
+                      // maxima 0x1234 x 0x2345 in the first 4 bytes.
+    mem[0x81..0x85].copy_from_slice(&[0x34, 0x12, 0x45, 0x23]);
+    MemTransport {
+        mem,
+        packets: &[
+            // Control descriptor presence at 0x35: structure
+            // size 4, bitmap regs {0, 8}.
+            (0x35, &[0x04, 0x01, 0x01]),
+            // Control descriptor structure at 0x36: reg 0
+            // (size 1, 1 subpacket), reg 8 (size 15,
+            // subpackets 0–4).
+            (0x36, &[0x01, 0x01, 0x0F, 0x1F]),
+            // Data descriptor presence at 0x38: structure
+            // size 3, bitmap regs {1}.
+            (0x38, &[0x03, 0x02]),
+            // Data descriptor structure at 0x39: reg 1
+            // (size 80, subpackets 0–9 → 10 objects).
+            (0x39, &[0x50, 0xFF, 0x07]),
+        ],
+    }
+}
+
+fn smoke_rmi4_probe_reads_f01_extended_queries() -> TestResult {
+    use crate::rmi4_core::probe_device;
+    let mut t = mem_transport_with_f01_extended_queries();
+    let probe = match probe_device(&mut t) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("probe failed on the extended-query image"),
+    };
+    // The firmware ID comes from the build-ID query, not from
+    // Q2/Q3 (those are the productinfo field now).
+    if probe.product.firmware_id != 0x011234 {
+        return TestResult::Fail("firmware ID must come from the build-ID query");
+    }
+    if probe.product.productinfo != 0x101 {
+        return TestResult::Fail("productinfo must be ((Q2 & 0x7f) << 7) | (Q3 & 0x7f)");
+    }
+    if probe.product.package_id != 0 || probe.product.has_package_id_query {
+        return TestResult::Fail("build-only DS4 must leave the package ID unset");
+    }
+    if !probe.product.has_query42
+        || !probe.product.has_ds4_queries
+        || !probe.product.has_build_id_query
+    {
+        return TestResult::Fail("query42/DS4/build flags wrong");
+    }
+    // The extended reads must not disturb the sensor decode.
+    if probe.sensor_axis_maxima() != (0x1234, 0x2345) || probe.sensor_slots() != 10 {
+        return TestResult::Fail("sensor maxima / slots wrong after the extended walk");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_probe_reads_f01_extended_queries
 );
 
 /// Issue #2771: the shared RMI4 pump must emit no synthetic
@@ -7616,6 +8879,89 @@ fn smoke_rmi4_pump_emits_mapped_buttons() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_emits_mapped_buttons);
+
+/// Issue #2787: a pump sized to the advertised count must track
+/// every contact. The old fixed 10-slot table dropped the 11th
+/// and 12th contacts of a 12-object frame; drive twelve
+/// simultaneous contacts through a 12-slot pump and assert all
+/// twelve surface as `Down`, then that `release_all` surfaces
+/// all twelve as `Up`.
+fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
+    use crate::rmi4_core::{Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let mut pump = Rmi4PumpState::new_with_slots(12);
+    if pump.slot_count() != 12 {
+        return TestResult::Fail("pump must hold 12 slots");
+    }
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 1000,
+        y_min: 0,
+        y_max: 1000,
+    };
+    let contacts: [Rmi4Contact; 12] = core::array::from_fn(|i| Rmi4Contact {
+        present: true,
+        x: 100 + i as i32 * 10,
+        y: 200,
+        pressure: 10,
+    });
+    if pump.pump_contacts(None, &contacts, Some((false, false, false)), bounds) != 12 {
+        return TestResult::Fail("12-contact frame must push 12 TouchEvents");
+    }
+    let mut seen = [false; 12];
+    for _ in 0..12 {
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {
+                let slot = t.slot as usize;
+                if slot >= 12 || seen[slot] {
+                    return TestResult::Fail("duplicate or out-of-range slot in 12-contact frame");
+                }
+                seen[slot] = true;
+            }
+            Some(_) => return TestResult::Fail("expected Down for every contact"),
+            None => return TestResult::Fail("missing TouchEvent in 12-contact frame"),
+        }
+    }
+    // Release: all twelve slots surface an Up.
+    if pump.release_all(None, bounds) != 12 {
+        return TestResult::Fail("release_all must push 12 Up events");
+    }
+    for _ in 0..12 {
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Up => {}
+            Some(_) => return TestResult::Fail("expected Up for every slot on release"),
+            None => return TestResult::Fail("missing Up event on release"),
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_twelve_contacts);
+
+/// Linux `flip_y` (issue #2789): `y = max_y - y` against the
+/// decoded sensor maximum — the top edge maps to 0, the bottom
+/// edge maps to `max_y`, and a mid-panel contact is mirrored,
+/// not clamped. The RMI pumps apply this at contact
+/// construction; the shared pump itself flips nothing (the Elan
+/// caller shares it with already-flipped coordinates).
+fn smoke_rmi4_flip_y_axis() -> TestResult {
+    use crate::rmi4_core::flip_y_axis;
+    if flip_y_axis(200, 1000) != 800 {
+        return TestResult::Fail("flip_y_axis(200, 1000) must be 800");
+    }
+    if flip_y_axis(0, 1000) != 1000 {
+        return TestResult::Fail("flip_y_axis(0, 1000) must be 1000 (top edge)");
+    }
+    if flip_y_axis(1000, 1000) != 0 {
+        return TestResult::Fail("flip_y_axis(1000, 1000) must be 0 (bottom edge)");
+    }
+    if flip_y_axis(0x2000, 0xFFFF) != 0xDFFF {
+        return TestResult::Fail("flip_y_axis(0x2000, 0xFFFF) must be 0xDFFF");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/rmi4", smoke_rmi4_flip_y_axis);
 
 // ── HID multi-touch class driver smokes ──────────────────────────
 //
@@ -9535,6 +10881,134 @@ kernel_test_in!(
 
 // ─── hid-rmi (RMI4 over HID transport) smoke tests ─────────────────
 
+/// Knobs for the minimal Synaptics-style RMI report
+/// descriptor built by `rmi_fixture_descriptor` (issue
+/// #2791): a Generic Desktop Pointer collection (mouse
+/// emulation, report 0x01) plus a vendor-page (0xFF00)
+/// application collection carrying the RMI reports —
+/// Feature 0x0F (2-byte body), Input 0x0C (`attn_count`
+/// bytes), Output 0x09 (`write_count` bytes) and Output
+/// 0x0A (5-byte read-addr request). The default is the
+/// valid shape (32-byte input/output reports — the size the
+/// session tests used to pass as a raw number).
+#[derive(Clone, Copy)]
+struct RmiFixture {
+    include_set_mode: bool,
+    include_attn: bool,
+    include_write: bool,
+    attn_count: u8,
+    write_count: u8,
+    vendor_page: bool,
+    include_pointer: bool,
+    include_contact_id: bool,
+}
+
+impl Default for RmiFixture {
+    fn default() -> Self {
+        Self {
+            include_set_mode: true,
+            include_attn: true,
+            include_write: true,
+            attn_count: 31,
+            write_count: 31,
+            vendor_page: true,
+            include_pointer: true,
+            include_contact_id: false,
+        }
+    }
+}
+
+fn rmi_fixture_descriptor(fx: &RmiFixture) -> alloc::vec::Vec<u8> {
+    let mut d = alloc::vec::Vec::new();
+    if fx.include_pointer {
+        // Generic Desktop Pointer collection (mouse emulation).
+        d.extend_from_slice(&[
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x01, // Usage (Pointer)
+            0xA1, 0x01, // Collection (Application)
+            0x85, 0x01, //   Report ID (1)
+            0x09, 0x02, //   Usage (Mouse)
+            0xA1, 0x00, //   Collection (Physical)
+            0x09, 0x01, //     Usage (Pointer)
+            0x75, 0x08, //     Report Size (8)
+            0x95, 0x03, //     Report Count (3)
+            0x81, 0x02, //     Input (Data,Var,Abs)
+            0xC0, //   End Collection
+            0xC0, // End Collection
+        ]);
+    }
+    if fx.include_contact_id {
+        // Digitizer Contact-ID input field: a PTP-shaped
+        // descriptor must NOT classify as RMI.
+        d.extend_from_slice(&[
+            0x05, 0x0D, // Usage Page (Digitizer)
+            0x09, 0x51, // Usage (Contact ID)
+            0x75, 0x08, // Report Size (8)
+            0x95, 0x01, // Report Count (1)
+            0x81, 0x02, // Input (Data,Var,Abs)
+        ]);
+    }
+    // RMI vendor collection (or Generic Desktop when
+    // `vendor_page` is false — the non-vendor negative).
+    if fx.vendor_page {
+        d.extend_from_slice(&[0x06, 0x00, 0xFF]); // Usage Page (Vendor 0xFF00)
+    } else {
+        d.extend_from_slice(&[0x05, 0x01]); // Usage Page (Generic Desktop)
+    }
+    d.extend_from_slice(&[
+        0x09, 0x01, // Usage (0x01)
+        0xA1, 0x01, // Collection (Application)
+    ]);
+    if fx.include_set_mode {
+        d.extend_from_slice(&[
+            0x85, 0x0F, //   Report ID (15)
+            0x09, 0x01, //   Usage (0x01)
+            0x75, 0x08, //   Report Size (8)
+            0x95, 0x02, //   Report Count (2)
+            0xB1, 0x02, //   Feature (Data,Var,Abs)
+        ]);
+    }
+    if fx.include_attn {
+        d.extend_from_slice(&[
+            0x85,
+            0x0C, //   Report ID (12)
+            0x09,
+            0x01, //   Usage (0x01)
+            0x75,
+            0x08, //   Report Size (8)
+            0x95,
+            fx.attn_count, //   Report Count (ATTN body)
+            0x81,
+            0x02, //   Input (Data,Var,Abs)
+        ]);
+    }
+    if fx.include_write {
+        d.extend_from_slice(&[
+            0x85,
+            0x09, //   Report ID (9)
+            0x09,
+            0x01, //   Usage (0x01)
+            0x75,
+            0x08, //   Report Size (8)
+            0x95,
+            fx.write_count, //   Report Count (write body)
+            0x91,
+            0x02, //   Output (Data,Var,Abs)
+        ]);
+    }
+    // Read-addr request report (0x0A, 5-byte body) — the
+    // session sends it on every register read.
+    d.extend_from_slice(&[
+        0x85, 0x0A, //   Report ID (10)
+        0x09, 0x01, //   Usage (0x01)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x05, //   Report Count (5)
+        0x91, 0x02, //   Output (Data,Var,Abs)
+    ]);
+    d.extend_from_slice(&[0xC0]); // End Collection
+    d
+}
+
 fn smoke_hid_rmi_set_rmi_mode_feature_encode() -> TestResult {
     use crate::hid_rmi::{encode_set_rmi_mode, RMI_MODE_ATTN_REPORTS, RMI_SET_RMI_MODE_REPORT_ID};
     let buf = encode_set_rmi_mode(RMI_MODE_ATTN_REPORTS);
@@ -9584,6 +11058,21 @@ fn smoke_hid_rmi_transport_write_register_via_output_report() -> TestResult {
         if b != 0 {
             return TestResult::Fail("trailing pad bytes must be 0");
         }
+    }
+    // Undersized reports error instead of emitting a
+    // truncated buffer (issue #2791; Linux `-EINVAL` when
+    // `len + 4 > output_report_size`): 3 payload bytes need
+    // 7 report bytes, and no report holds a 4-byte header.
+    if encode_write_block(0x0142, &payload, 6).is_ok() {
+        return TestResult::Fail("write encode must fail when the payload does not fit");
+    }
+    if encode_write_block(0x0142, &payload, 3).is_ok() {
+        return TestResult::Fail("write encode must fail when the header does not fit");
+    }
+    // Exactly 7 bytes fits: header + payload, no padding.
+    match encode_write_block(0x0142, &payload, 7) {
+        Ok(b) if b.len() == 7 => {}
+        _ => return TestResult::Fail("write encode must succeed at the exact fit"),
     }
     TestResult::Pass
 }
@@ -9862,7 +11351,10 @@ fn smoke_hid_rmi_set_page_output_report_layout() -> TestResult {
     if rmi_page(0xFFFF) != 0xFF {
         return TestResult::Fail("rmi_page edge case");
     }
-    let buf = encode_set_page(2, 19);
+    let buf = match encode_set_page(2, 19) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("set_page encode must succeed at size 19"),
+    };
     if buf[0] != RMI_WRITE_REPORT_ID {
         return TestResult::Fail("set_page must use WRITE_REPORT_ID");
     }
@@ -9875,12 +11367,178 @@ fn smoke_hid_rmi_set_page_output_report_layout() -> TestResult {
     if buf[4] != 2 {
         return TestResult::Fail("set_page must carry the page byte at offset 4");
     }
+    // Undersized reports error instead of emitting a zero
+    // buffer (issue #2791): the request is 5 bytes.
+    if encode_set_page(2, 4).is_ok() {
+        return TestResult::Fail("set_page encode must fail below 5 bytes");
+    }
+    match encode_set_page(2, 5) {
+        Ok(b) if b.len() == 5 => {}
+        _ => return TestResult::Fail("set_page encode must succeed at the exact fit"),
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/input/hid-rmi",
     smoke_hid_rmi_set_page_output_report_layout
 );
+
+fn smoke_hid_rmi_validate_reports() -> TestResult {
+    use crate::hid_rmi::validate_rmi_reports;
+    fn parsed(fx: &RmiFixture) -> Option<narf_hid::ReportDescriptor> {
+        narf_hid::parse(&rmi_fixture_descriptor(fx)).ok()
+    }
+    // The valid fixture derives its sizes from the
+    // descriptor: ATTN body 31 → input 32, write body 31 →
+    // output 32 (report-id byte included, Linux
+    // `hid_report_len`).
+    let desc = match parsed(&RmiFixture::default()) {
+        Some(d) => d,
+        None => return TestResult::Fail("RMI fixture descriptor must parse"),
+    };
+    match validate_rmi_reports(&desc) {
+        Ok(s) if s.input_report_size == 32 && s.output_report_size == 32 => {}
+        _ => return TestResult::Fail("valid fixture must validate to 32-byte reports"),
+    }
+    // Sizes track the descriptor, not wMaxOutputLength: a
+    // 19-byte write report and a 23-byte ATTN report
+    // validate to exactly those lengths.
+    let small = match parsed(&RmiFixture {
+        attn_count: 22,
+        write_count: 18,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("small fixture descriptor must parse"),
+    };
+    match validate_rmi_reports(&small) {
+        Ok(s) if s.input_report_size == 23 && s.output_report_size == 19 => {}
+        _ => return TestResult::Fail("validated sizes must follow the descriptor"),
+    }
+    // Each missing report fails validation: no mode-set may
+    // reach a device without the full set.
+    let no_mode = match parsed(&RmiFixture {
+        include_set_mode: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("no-mode fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&no_mode).is_ok() {
+        return TestResult::Fail("missing set-mode report must fail validation");
+    }
+    let no_attn = match parsed(&RmiFixture {
+        include_attn: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("no-attn fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&no_attn).is_ok() {
+        return TestResult::Fail("missing ATTN report must fail validation");
+    }
+    let no_write = match parsed(&RmiFixture {
+        include_write: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("no-write fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&no_write).is_ok() {
+        return TestResult::Fail("missing write report must fail validation");
+    }
+    // The reports must carry a vendor-page application: the
+    // same IDs under Generic Desktop do not validate.
+    let plain = match parsed(&RmiFixture {
+        vendor_page: false,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("non-vendor fixture descriptor must parse"),
+    };
+    if validate_rmi_reports(&plain).is_ok() {
+        return TestResult::Fail("non-vendor reports must fail validation");
+    }
+    // Size gate (Linux `rmi_probe`: out < 6 || in < 3
+    // refuses to drive), with the exact boundaries passing.
+    let out_small = match parsed(&RmiFixture {
+        write_count: 4,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("undersized-output fixture must parse"),
+    };
+    if validate_rmi_reports(&out_small).is_ok() {
+        return TestResult::Fail("5-byte output report must fail validation");
+    }
+    let out_edge = match parsed(&RmiFixture {
+        write_count: 5,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("edge-output fixture must parse"),
+    };
+    if validate_rmi_reports(&out_edge).is_err() {
+        return TestResult::Fail("6-byte output report must validate");
+    }
+    let in_small = match parsed(&RmiFixture {
+        attn_count: 1,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("undersized-input fixture must parse"),
+    };
+    if validate_rmi_reports(&in_small).is_ok() {
+        return TestResult::Fail("2-byte input report must fail validation");
+    }
+    let in_edge = match parsed(&RmiFixture {
+        attn_count: 2,
+        ..RmiFixture::default()
+    }) {
+        Some(d) => d,
+        None => return TestResult::Fail("edge-input fixture must parse"),
+    };
+    if validate_rmi_reports(&in_edge).is_err() {
+        return TestResult::Fail("3-byte input report must validate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_validate_reports);
+
+fn smoke_hid_rmi_encode_read_addr() -> TestResult {
+    use crate::hid_rmi::{encode_read_addr, RMI_READ_ADDR_REPORT_ID};
+    // Read 6 bytes from RMI register 0x0142 at size 19.
+    let buf = match encode_read_addr(0x0142, 6, 19) {
+        Ok(b) => b,
+        Err(_) => return TestResult::Fail("read-addr encode must succeed at size 19"),
+    };
+    if buf.len() != 19 {
+        return TestResult::Fail("read-addr report not padded to declared size");
+    }
+    if buf[0] != RMI_READ_ADDR_REPORT_ID {
+        return TestResult::Fail("leading byte not READ_ADDR_REPORT_ID (0x0A)");
+    }
+    if buf[1] != 0 {
+        return TestResult::Fail("legacy length count must be 0");
+    }
+    if buf[2] != 0x42 || buf[3] != 0x01 {
+        return TestResult::Fail("addr LE encoding wrong");
+    }
+    if buf[4] != 6 || buf[5] != 0 {
+        return TestResult::Fail("length LE encoding wrong");
+    }
+    // The request is 6 bytes: anything smaller errors
+    // instead of emitting a zero buffer (issue #2791).
+    if encode_read_addr(0x0142, 6, 5).is_ok() {
+        return TestResult::Fail("read-addr encode must fail below 6 bytes");
+    }
+    match encode_read_addr(0x0142, 6, 6) {
+        Ok(b) if b.len() == 6 => {}
+        _ => return TestResult::Fail("read-addr encode must succeed at the exact fit"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_encode_read_addr);
 
 fn smoke_hid_rmi_attn_report_decode() -> TestResult {
     use crate::hid_rmi::{AttnReport, RMI_ATTN_REPORT_ID};
@@ -9945,7 +11603,7 @@ kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_sanitize_report_len);
 
 fn smoke_hid_rmi_session_read_retries_resend_request() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use alloc::sync::Arc;
     use narf_drivers_i2c::I2cBus;
@@ -9992,7 +11650,11 @@ fn smoke_hid_rmi_session_read_retries_resend_request() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::empty());
         let mut dst = [0u8; 2];
         if session.read_block(0x0003, &mut dst).await.is_err() {
             return TestResult::Fail("read_block must succeed on the re-sent request");
@@ -10024,7 +11686,7 @@ kernel_test_in!(
 
 fn smoke_hid_rmi_session_zero_length_reply_is_protocol_error() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use crate::rmi4_core::TransportError;
     use alloc::sync::Arc;
@@ -10068,7 +11730,11 @@ fn smoke_hid_rmi_session_zero_length_reply_is_protocol_error() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::empty());
         let mut dst = [0u8; 2];
         match session.read_block(0x0003, &mut dst).await {
             Err(TransportError::Protocol) => {}
@@ -10097,7 +11763,7 @@ kernel_test_in!(
 
 fn smoke_hid_rmi_session_oversize_write_rejected() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use crate::rmi4_core::TransportError;
     use alloc::sync::Arc;
@@ -10124,7 +11790,11 @@ fn smoke_hid_rmi_session_oversize_write_rejected() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::empty());
         // 29 payload bytes + 4 header = 33 > 32: must fail
         // before any bus traffic (no set-page write either).
         match session.write_block(0x0003, &[0u8; 29]).await {
@@ -10150,7 +11820,7 @@ kernel_test_in!(
 
 fn smoke_hid_rmi_session_quirk_uses_set_report() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use alloc::sync::Arc;
     use narf_drivers_i2c::I2cBus;
@@ -10188,7 +11858,11 @@ fn smoke_hid_rmi_session_quirk_uses_set_report() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::OUTPUT_SET_REPORT);
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::OUTPUT_SET_REPORT);
         let mut dst = [0u8; 2];
         if session.read_block(0x0003, &mut dst).await.is_err() {
             return TestResult::Fail("quirk-device read_block must succeed");
@@ -13678,13 +15352,16 @@ mod psmouse_smokes {
 mod smbus_rmi_smokes {
     use alloc::vec::Vec;
     use narf_drivers_platform::smbus::SmbusError;
+    use narf_input::rmi4::f01_probe_ctrl0;
     use narf_input::{
         __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
     };
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sync::IrqSafeSpinLock;
 
-    use crate::rmi4_core::{decode_f12_data1, probe_device, Rmi4PumpState, Rmi4Transport};
+    use crate::rmi4_core::{
+        decode_f12_data1, f30_control_size, probe_device, F30Query, Rmi4PumpState, Rmi4Transport,
+    };
     use crate::smbus_rmi::{
         probe_at, probe_at_with_state, SmbusIo, SmbusRmiTransport, SmbusRmiVersion,
         SMBUS_RMI_DEFAULT_ADDR,
@@ -13717,6 +15394,11 @@ mod smbus_rmi_smokes {
         packets: IrqSafeSpinLock<Vec<(u16, Vec<u8>)>>,
         writes: IrqSafeSpinLock<Vec<(u8, u8, Vec<u8>)>>,
         reads: IrqSafeSpinLock<Vec<(u8, u8)>>,
+        /// When set, a CONFIGURED ctrl0 write does NOT clear
+        /// the UNCONFIGURED status bit — models a device that
+        /// ignores the write, for the still-unconfigured
+        /// failure test (issue #2776).
+        sticky_unconfigured: IrqSafeSpinLock<bool>,
     }
 
     impl FakeSmbus {
@@ -13730,7 +15412,12 @@ mod smbus_rmi_smokes {
                 packets: IrqSafeSpinLock::new(Vec::new()),
                 writes: IrqSafeSpinLock::new(Vec::new()),
                 reads: IrqSafeSpinLock::new(Vec::new()),
+                sticky_unconfigured: IrqSafeSpinLock::new(false),
             }
+        }
+
+        fn set_sticky_unconfigured(&self, sticky: bool) {
+            *self.sticky_unconfigured.lock() = sticky;
         }
 
         /// Register a multi-byte packet register: a read of K
@@ -13767,7 +15454,26 @@ mod smbus_rmi_smokes {
                 return;
             }
             match *self.page.lock() {
-                0 => self.mem.lock()[addr as usize] = value,
+                0 => {
+                    let sticky = *self.sticky_unconfigured.lock();
+                    let mut mem = self.mem.lock();
+                    mem[addr as usize] = value;
+                    // Silicon behaviour the F$01 config check
+                    // relies on (issue #2776): writing ctrl0
+                    // with CONFIGURED set clears the
+                    // UNCONFIGURED bit of the device-status byte
+                    // at data base 0x13 — the bit means "needs
+                    // configuration", and the write is the
+                    // configuration. (In these flat images the
+                    // F$01 control base is 0x12 and the data
+                    // base 0x13; on silicon the control and data
+                    // blocks never overlap.) Only the
+                    // UNCONFIGURED bit is cleared — the status
+                    // code bits survive, as on silicon.
+                    if addr == 0x12 && (value & 0x80) != 0 && !sticky {
+                        mem[0x13] &= !0x80;
+                    }
+                }
                 1 => self.mem1.lock()[addr as usize] = value,
                 _ => {}
             }
@@ -13900,20 +15606,22 @@ mod smbus_rmi_smokes {
 
     /// Standard Synaptics page-0 image shared by the fixtures:
     /// PDT entries (F$12 @ 0xE9, F$01 @ 0xE3, F$30 @ 0xDD,
-    /// terminator @ 0xD7), the F$01 query (manufacturer 1) at
-    /// 0x10, the F$30 query (8 lines) at 0x20, and one F$12
-    /// finger object at data base 0x03.
+    /// terminator @ 0xD7), the F$01 query (manufacturer 1,
+    /// 21-byte basic block) at 0x10, the F$30 query (8 lines)
+    /// at 0x26 — past the 21-byte F$01 block (0x10..0x24) —
+    /// and one F$12 finger object at data base 0x03.
     fn synaptics_page0() -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
         mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x68, 0x03, 0x01, 0x12]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-        mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x23, 0x01, 0x30]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x26, 0x21, 0x22, 0x23, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
-        mem[0x10..0x1B].copy_from_slice(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        mem[0x10..0x25].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]);
-        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
         mem[0x03..0x0B].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
         // F$12 descriptors (issue #2778: the probe now decodes
         // them for real — a query0 of 0x00 would decline the
@@ -13945,29 +15653,30 @@ mod smbus_rmi_smokes {
     /// (40-byte) F$12 read would decode query bytes as phantom
     /// fingers; this image lays the blocks out separately:
     /// PDT entries (F$12 @ 0xE9, F$01 @ 0xE3, F$30 @ 0xDD,
-    /// terminator @ 0xD7), the F$01 query (manufacturer 1) at
-    /// 0x10, the F$30 query (8 lines) at 0x20, F$01 data
-    /// (device status 0x13, interrupt status 0x14), F$12 Data 1
-    /// (5 objects) at 0x40, F$30 data at 0x70. `status` is the
-    /// F$01 interrupt-status byte; `f30_data` the F$30 button
-    /// bitmap (active-low). The F$12 query/descriptor block at
-    /// 0x30..0x3F and the Control-8 tuning at 0x69 carry real
-    /// descriptors (issue #2778 — the probe decodes them now),
-    /// maxima (0xFFFF, 0xFFFF), 5 objects; the descriptor
-    /// structure read runs 0x39..0x48 but the parser consumes
-    /// only its first 6 bytes, so the finger bytes at 0x40 are
-    /// never parsed as structure.
+    /// terminator @ 0xD7), the F$01 query (manufacturer 1,
+    /// 21-byte basic block) at 0x10, the F$30 query (8 lines)
+    /// at 0x26, F$01 data (device status 0x13, interrupt status
+    /// 0x14), F$12 Data 1 (5 objects) at 0x40, F$30 data at
+    /// 0x70. `status` is the F$01 interrupt-status byte;
+    /// `f30_data` the F$30 button bitmap (active-low). The F$12
+    /// query/descriptor block at 0x30..0x3F and the Control-8
+    /// tuning at 0x69 carry real descriptors (issue #2778 —
+    /// the probe decodes them now), maxima (0xFFFF, 0xFFFF),
+    /// 5 objects; the descriptor structure read runs 0x39..0x48
+    /// but the parser consumes only its first 6 bytes, so the
+    /// finger bytes at 0x40 are never parsed as structure.
     fn attn_page0(status: u8, f30_data: u8) -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
         mem[0xE9..0xEF].copy_from_slice(&[0x30, 0x31, 0x68, 0x40, 0x01, 0x12]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-        mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x70, 0x01, 0x30]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x26, 0x21, 0x22, 0x70, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
-        mem[0x10..0x1B].copy_from_slice(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        mem[0x10..0x25].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]);
-        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
         // One F$12 finger object at data base 0x40; the other
         // four object slots stay zero (no object).
         mem[0x40..0x48].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
@@ -13990,6 +15699,24 @@ mod smbus_rmi_smokes {
         mem[0x38..0x3B].copy_from_slice(&[15, 0x03, 0x01]);
         mem[0x39..0x3F].copy_from_slice(&[0x03, 0x01, 40, 0x1F, 8, 0x01]);
         mem[0x69..0x6D].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+        mem
+    }
+
+    /// ATTN-fixture image with an F$11 sensor added (issue
+    /// #2776): the [`attn_page0`] layout plus an F$11 PDT entry
+    /// at 0xD7 (terminator moves to 0xD1), Query 1 at 0x31 and
+    /// the 12 control bytes at 0x32..0x3E. The sensor maxima
+    /// in ctrl 6..9 are 0x0800 x 0x0600; the other control
+    /// bytes are distinctive so the write-back is assertable.
+    fn attn_page0_f11() -> [u8; 256] {
+        let mut mem = attn_page0(0x00, 0xFF);
+        // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
+        mem[0xD7..0xDD].copy_from_slice(&[0x30, 0x31, 0x32, 0x50, 0x01, 0x11]);
+        // Terminator at 0xD1 stays zero (function 0x00).
+        mem[0x31] = 0x04; // Query 1: 5 fingers.
+        mem[0x32..0x3E].copy_from_slice(&[
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x08, 0x00, 0x06, 0xBB, 0xCC,
+        ]);
         mem
     }
 
@@ -14319,7 +16046,7 @@ mod smbus_rmi_smokes {
             None => return TestResult::Fail("probe missed F$12"),
         };
         let mut buf = [0u8; 8];
-        if t.read_block(f12.data_base as u16, &mut buf).is_err() {
+        if t.read_block(f12.data_addr(), &mut buf).is_err() {
             return TestResult::Fail("F$12 data read failed");
         }
         let objs = match decode_f12_data1(&buf, 1) {
@@ -14519,8 +16246,12 @@ mod smbus_rmi_smokes {
             return TestResult::Fail("ATTN service pushed 0 events");
         }
         match pop_touch() {
-            Some(t) if t.state == TouchState::Down && t.x == 0x1000 && t.y == 0x2000 => {}
-            Some(_) => return TestResult::Fail("expected Down at 0x1000/0x2000"),
+            // Linux `flip_y` (issue #2789): the fixture's F$12
+            // maxima fall back to 0xFFFF, so the raw
+            // 0x1000/0x2000 finger lands at 0x1000/0xDFFF
+            // (y = 0xFFFF - 0x2000).
+            Some(t) if t.state == TouchState::Down && t.x == 0x1000 && t.y == 0xDFFF => {}
+            Some(_) => return TestResult::Fail("expected Down at 0x1000/0xDFFF"),
             None => return TestResult::Fail("no TouchEvent in ring after ATTN"),
         }
         // The service's first bus read after the probe must be
@@ -14713,26 +16444,196 @@ mod smbus_rmi_smokes {
         smoke_smbus_rmi_attn_no_sources_is_noop
     );
 
+    /// ATTN-fixture page-0 image for a wide-interrupt device
+    /// (issue #2786): 11 sources across two status registers,
+    /// so the sensor and button sources live past the first
+    /// byte. PDT entries in scan order — F$01 @ 0xE9 (bit 0),
+    /// F$54 @ 0xE3 (bit 1), F$34 @ 0xDD (bit 2), F$03 @ 0xD7
+    /// (bit 3), F$1A @ 0xD1 (bit 4), F$21 @ 0xCB (bit 5),
+    /// F$11 @ 0xC5 (bits 6 abs / 7 rel), F$12 @ 0xBF (bits 8
+    /// abs / 9 rel), F$30 @ 0xB9 (bit 10), terminator @ 0xB3.
+    /// Register blocks mirror `attn_page0`: F$01 query at
+    /// 0x10, F$01 data (device status 0x13, status regs 0x14 /
+    /// 0x15) at 0x13, F$30 query at 0x20, F$12 Data 1 (5
+    /// objects) at 0x40, F$11 Query 1 at 0x51 (5 fingers,
+    /// has_abs) with maxima at 0x58, F$30 data at 0x70.
+    /// `status_lo` / `status_hi` are the two F$01
+    /// interrupt-status bytes; `f30_data` the F$30 button
+    /// bitmap (active-low).
+    fn attn_wide_page0(status_lo: u8, status_hi: u8, f30_data: u8) -> [u8; 256] {
+        let mut mem = [0u8; 256];
+        // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
+        mem[0xE9..0xEF].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
+        mem[0xE3..0xE9].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x54]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x34]);
+        mem[0xD7..0xDD].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x03]);
+        mem[0xD1..0xD7].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x1A]);
+        mem[0xCB..0xD1].copy_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x21]);
+        mem[0xC5..0xCB].copy_from_slice(&[0x50, 0x51, 0x52, 0x60, 0x02, 0x11]);
+        mem[0xBF..0xC5].copy_from_slice(&[0x00, 0x01, 0x02, 0x40, 0x02, 0x12]);
+        mem[0xB9..0xBF].copy_from_slice(&[0x20, 0x21, 0x22, 0x70, 0x01, 0x30]);
+        // Terminator at 0xB3 stays zero (function 0x00).
+        mem[0x10..0x1B].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        ]);
+        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x51] = 0x14; // F$11 Query 1: 5 fingers, has_abs
+        mem[0x58..0x5C].copy_from_slice(&[0x00, 0x10, 0x00, 0x20]);
+        // One F$12 finger object at data base 0x40; the other
+        // four object slots stay zero (no object).
+        mem[0x40..0x48].copy_from_slice(&[0x01, 0x00, 0x10, 0x00, 0x20, 0x80, 0x05, 0x06]);
+        mem[0x14] = status_lo;
+        mem[0x15] = status_hi;
+        mem[0x70] = f30_data;
+        mem
+    }
+
+    fn smoke_smbus_rmi_attn_wide_status_f12_second_byte() -> TestResult {
+        // Only the F$12 abs source set — bit 8, in the second
+        // status register. The old one-byte read never saw it.
+        let fake = FakeSmbus::new(attn_wide_page0(0x00, 0x01, 0xFF), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the wide image"),
+        };
+        if probe.num_irq_status_regs() != 2 {
+            return TestResult::Fail("wide probe must map 2 status registers");
+        }
+        if probe.enabled_irq_mask() != 0x541 {
+            return TestResult::Fail("wide probe enabled mask must be 0x541");
+        }
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        let n_reads_before = fake.reads.lock().len();
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("wide ATTN service failed"),
+        };
+        if pushed < 1 {
+            return TestResult::Fail("second-byte F$12 ATTN pushed 0 events");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down && t.x == 0x1000 && t.y == 0x2000 => {}
+            Some(_) => return TestResult::Fail("expected Down at 0x1000/0x2000"),
+            None => return TestResult::Fail("no TouchEvent in ring after wide ATTN"),
+        }
+        // The service's first bus read after the probe must be
+        // the F$01 interrupt-status registers at data_base + 1
+        // (0x14) — the two-byte read starts there.
+        let reads = fake.reads.lock();
+        let post_probe = &reads[n_reads_before..];
+        if post_probe.first() != Some(&(OP_READ_I2C_BLOCK, 0x14)) {
+            return TestResult::Fail(
+                "wide ATTN service must read the F$01 interrupt status at 0x14 first",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_wide_status_f12_second_byte
+    );
+
+    fn smoke_smbus_rmi_attn_wide_status_disabled_sources_masked() -> TestResult {
+        // F$54 (bit 1) + F$12 rel (bit 9) set: neither is in
+        // the enabled mask, so the pass must dispatch nothing
+        // — no events, and no F$12/F$30 data reads after the
+        // one status read.
+        let fake = FakeSmbus::new(attn_wide_page0(0x02, 0x02, 0xFE), 0x00); // v1
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v1 probe declined the wide image"),
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v1 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        let n_reads_before = fake.reads.lock().len();
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("masked ATTN service failed"),
+        };
+        if pushed != 0 {
+            return TestResult::Fail("disabled-source ATTN must push nothing");
+        }
+        if pop_touch().is_some() || pop_pointer().is_some() {
+            return TestResult::Fail("disabled-source ATTN must leave the ring empty");
+        }
+        let reads = fake.reads.lock();
+        if reads[n_reads_before..] != [(OP_READ_I2C_BLOCK, 0x14)] {
+            return TestResult::Fail("disabled-source ATTN must issue exactly one status read");
+        }
+        drop(reads);
+        // F$11 rel (bit 7) alone: also masked out.
+        fake.mem.lock()[0x14] = 0x80;
+        fake.mem.lock()[0x15] = 0x00;
+        let n_reads_before = fake.reads.lock().len();
+        let pushed = match service_attn(&mut t, &probe, &mut state, None) {
+            Ok(n) => n,
+            Err(_) => return TestResult::Fail("F$11-rel ATTN service failed"),
+        };
+        if pushed != 0 {
+            return TestResult::Fail("F$11-rel ATTN must push nothing");
+        }
+        if pop_touch().is_some() || pop_pointer().is_some() {
+            return TestResult::Fail("F$11-rel ATTN must leave the ring empty");
+        }
+        let reads = fake.reads.lock();
+        if reads[n_reads_before..] != [(OP_READ_I2C_BLOCK, 0x14)] {
+            return TestResult::Fail("F$11-rel ATTN must issue exactly one status read");
+        }
+        drop(reads);
+        // F$30 (bit 10) alone: enabled, so the button bitmap
+        // is read — with node `None` nothing reaches the ring,
+        // but the F$30 data read at 0x70 must happen.
+        fake.mem.lock()[0x14] = 0x00;
+        fake.mem.lock()[0x15] = 0x04;
+        let n_reads_before = fake.reads.lock().len();
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("F$30 ATTN service failed");
+        }
+        let reads = fake.reads.lock();
+        let post_probe = &reads[n_reads_before..];
+        if !post_probe.contains(&(OP_READ_I2C_BLOCK, 0x70)) {
+            return TestResult::Fail("second-byte F$30 ATTN must read the button bitmap");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_wide_status_disabled_sources_masked
+    );
+
     /// ATTN-fixture page-0 image for an F$11-only 5-finger
     /// touchpad (issue #2773): PDT entries (F$11 @ 0xE9, F$01
     /// @ 0xE3, F$30 @ 0xDD, terminator @ 0xD7), the F$01 query
-    /// (manufacturer 1) at 0x10, the F$30 query (8 lines) at
-    /// 0x20, F$11 Query 1 at 0x51 (nr_fingers = 4 → 5 fingers,
-    /// has_abs), F$11 sensor maxima at control_base + 6
-    /// (0x58: 0x1000 x 0x2000), F$11 Data at 0x60 (2 state
-    /// bytes + 5 finger blocks), F$30 data at 0x80.
+    /// (manufacturer 1, 21-byte basic block) at 0x10, the F$30
+    /// query (8 lines) at 0x26, F$11 Query 1 at 0x51
+    /// (nr_fingers = 4 → 5 fingers, has_abs), F$11 sensor
+    /// maxima at control_base + 6 (0x58: 0x1000 x 0x2000), F$11
+    /// Data at 0x60 (2 state bytes + 5 finger blocks), F$30
+    /// data at 0x80.
     /// `status` is the F$01 interrupt-status byte.
     fn attn_f11_page0(status: u8) -> [u8; 256] {
         let mut mem = [0u8; 256];
         // Entry layout: [query, cmd, ctrl, data, intr|ver, func].
         mem[0xE9..0xEF].copy_from_slice(&[0x50, 0x51, 0x52, 0x60, 0x01, 0x11]);
         mem[0xE3..0xE9].copy_from_slice(&[0x10, 0x11, 0x12, 0x13, 0x01, 0x01]);
-        mem[0xDD..0xE3].copy_from_slice(&[0x20, 0x21, 0x22, 0x80, 0x01, 0x30]);
+        mem[0xDD..0xE3].copy_from_slice(&[0x26, 0x21, 0x22, 0x80, 0x01, 0x30]);
         // Terminator at 0xD7 stays zero (function 0x00).
-        mem[0x10..0x1B].copy_from_slice(&[
-            0x01, 0x00, 0x02, 0x01, 0x20, 0x01, 0x01, 0x00, 0x01, 0x00, 0x01,
+        mem[0x10..0x25].copy_from_slice(&[
+            0x01, 0x00, 0x02, 0x01, 0x00, 0x18, 0x05, 0x1D, 0x00, 0x00, 0x00, b'S', b'Y', b'N',
+            b'A', b'8', b'0', b'0', b'2', 0x00, 0x00,
         ]);
-        mem[0x20..0x22].copy_from_slice(&[0x48, 0x08]);
+        mem[0x26..0x28].copy_from_slice(&[0x48, 0x08]);
         mem[0x51] = 0x14; // F$11 Query 1: 5 fingers, has_abs
         mem[0x58..0x5C].copy_from_slice(&[0x00, 0x10, 0x00, 0x20]);
         // F$11 frame at 0x60: fingers 0–4 present, finger i at
@@ -14783,16 +16684,22 @@ mod smbus_rmi_smokes {
         if pushed != 5 {
             return TestResult::Fail("F$11 ATTN must push exactly 5 TouchEvents");
         }
-        // Slots 0–4 in order, all Down, positions strictly
-        // increasing (distinct decoded fingers; the exact
-        // scaled values are pinned at the parse level).
+        // Slots 0–4 in order, all Down; X strictly increasing
+        // with slot while Y strictly decreases — the raw
+        // finger Y values increase with slot (0x200 + 16i) and
+        // the pump flips them against the sensor maximum
+        // (Linux `flip_y`, issue #2789), so the reported Y
+        // runs the other way. The exact scaled values are
+        // pinned at the parse level.
         let mut prev_x = -1i32;
-        let mut prev_y = -1i32;
+        let mut prev_y = i32::MAX;
         for slot in 0..5 {
             match pop_touch() {
                 Some(t) if t.state == TouchState::Down && t.slot == slot => {
-                    if t.x <= prev_x || t.y <= prev_y {
-                        return TestResult::Fail("finger positions must increase with slot");
+                    if t.x <= prev_x || t.y >= prev_y {
+                        return TestResult::Fail(
+                            "finger X must increase and Y must decrease with slot",
+                        );
                     }
                     prev_x = t.x;
                     prev_y = t.y;
@@ -15169,6 +17076,376 @@ mod smbus_rmi_smokes {
     kernel_test_in!(
         "drivers/input/smbus-rmi",
         smoke_smbus_rmi_bringup_reset_check
+    );
+
+    // ── Per-function control programming (issue #2776) ─────────
+    //
+    // Fixture collision to keep in mind: in these flat images
+    // the F$01 control base (0x12) and data base (0x13) are
+    // adjacent, so the IRQ-mask register at `control_base + 1`
+    // (0x13) IS the device-status address. On silicon the
+    // control and data blocks never overlap. The tests
+    // therefore assert the mask write through the writes log,
+    // never through `mem[0x13]` — and the config order
+    // (status check before mask write) is what keeps the
+    // status read true.
+
+    fn smoke_smbus_rmi_f01_probe_ctrl0() -> TestResult {
+        use narf_input::rmi4::{F01_CONFIGURED, F01_NOSLEEP};
+        // Healthy: already normal, just gains CONFIGURED.
+        if f01_probe_ctrl0(0x00) != (F01_CONFIGURED, false) {
+            return TestResult::Fail("0x00 must gain CONFIGURED only");
+        }
+        // Stale sleep modes are cleared (Linux: "Non-zero sleep
+        // mode found. Clearing...").
+        for stale in [0x01u8, 0x02, 0x03] {
+            if f01_probe_ctrl0(stale) != (F01_CONFIGURED, true) {
+                return TestResult::Fail("stale sleep mode must clear to CONFIGURED");
+            }
+        }
+        // NOSLEEP is preserved, not forced.
+        if f01_probe_ctrl0(F01_NOSLEEP) != (F01_NOSLEEP | F01_CONFIGURED, false) {
+            return TestResult::Fail("NOSLEEP must be preserved");
+        }
+        // Charger + report-rate + reserved bits preserved.
+        if f01_probe_ctrl0(0x64) != (0xE4, false) {
+            return TestResult::Fail("charger/report-rate bits must be preserved");
+        }
+        // Everything set: only the sleep bits clear.
+        if f01_probe_ctrl0(0xFF) != (0xFC, true) {
+            return TestResult::Fail("0xFF must clear only the sleep bits");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f01_probe_ctrl0);
+
+    fn smoke_smbus_rmi_f30_control_size() -> TestResult {
+        // (query byte 0, gpio/led count) -> expected size.
+        let cases: &[(u8, u8, usize)] = &[
+            (0x48, 8, 4),   // fixture: GPIO + mech mouse buttons
+            (0x00, 0, 1),   // nothing: ctrl1 only
+            (0x08, 8, 3),   // GPIO only: ctrl1 + ctrl2 + ctrl3
+            (0x0C, 8, 15),  // GPIO + LED: + ctrl0/4/5/6
+            (0x0D, 8, 19),  // + extended patterns: ctrl5 is 6
+            (0x02, 16, 17), // mappable only: ctrl1 + ctrl7
+            (0x20, 8, 9),   // GPIO-driver-control only: ctrl1 + ctrl6
+            (0x10, 8, 3),   // haptic only: ctrl1 + ctrl8 + ctrl9
+            (0x40, 0, 2),   // mech mouse buttons only: ctrl1 + ctrl10
+            (0xFF, 31, 91), // everything: the documented maximum
+        ];
+        for (q0, count, want) in cases {
+            let query = match F30Query::decode(&[*q0, *count]) {
+                Ok(q) => q,
+                Err(_) => return TestResult::Fail("F30 query decode failed"),
+            };
+            if f30_control_size(&query) != *want {
+                return TestResult::Fail("F30 control size wrong");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f30_control_size);
+
+    fn smoke_smbus_rmi_f01_config_rmw() -> TestResult {
+        // NOSLEEP preserved across bring-up.
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        fake.mem.lock()[0x12] = 0x04; // NOSLEEP, sleep normal
+        match f01_bringup(&mut t, &probe) {
+            Ok(false) => {}
+            Ok(true) => return TestResult::Fail("normal sleep must not report stale"),
+            Err(_) => return TestResult::Fail("F$01 bring-up failed"),
+        }
+        if fake.mem.lock()[0x12] != 0x84 {
+            return TestResult::Fail("NOSLEEP must survive bring-up (want 0x84)");
+        }
+        // Stale sleep mode is cleared and reported.
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        fake.mem.lock()[0x12] = 0x01; // sensor sleep, a crash hangover
+        match f01_bringup(&mut t, &probe) {
+            Ok(true) => {}
+            Ok(false) => return TestResult::Fail("stale sleep must be reported"),
+            Err(_) => return TestResult::Fail("F$01 bring-up failed"),
+        }
+        if fake.mem.lock()[0x12] != 0x80 {
+            return TestResult::Fail("stale sleep must clear to 0x80");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/smbus-rmi", smoke_smbus_rmi_f01_config_rmw);
+
+    fn smoke_smbus_rmi_f01_config_fails_when_still_unconfigured() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        // The device reports UNCONFIGURED and ignores the
+        // CONFIGURED write (sticky): the config must fail
+        // instead of pumping a device that never configured
+        // (Linux: "Device was reset during configuration
+        // process", `rmi_f01.c:1012`).
+        fake.set_sticky_unconfigured(true);
+        fake.mem.lock()[0x13] = 0x81;
+        if f01_bringup(&mut t, &probe).is_ok() {
+            return TestResult::Fail("bring-up must fail while the device stays unconfigured");
+        }
+        // The write itself landed — the failure is the status
+        // check, not the write.
+        if fake.mem.lock()[0x12] != 0x80 {
+            return TestResult::Fail("control byte must still land at 0x12");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f01_config_fails_when_still_unconfigured
+    );
+
+    fn smoke_smbus_rmi_irq_mask_programmed() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0(0x00, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        // Interrupt map for this image (PDT scan order): F$12
+        // bit 0, F$01 bit 1, F$30 bit 2 — the mask write at
+        // `control_base + 1` (0x13) must OR in exactly those
+        // three sources (0x07). Asserted through the writes
+        // log, not `mem[0x13]`: in this flat image 0x13 is
+        // also the device-status address, so the mask write
+        // overwrites the status byte (on silicon the control
+        // and data blocks never overlap).
+        let writes = fake.writes.lock();
+        let Some(mask_pos) = writes
+            .iter()
+            .position(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x13 && d.as_slice() == [0x07])
+        else {
+            return TestResult::Fail("IRQ mask write of 0x07 at 0x13 missing");
+        };
+        // Read-modify-write, not a blind write: the mask was
+        // read before it was written.
+        if !writes[..mask_pos]
+            .iter()
+            .any(|(op, c, _)| *op == OP_READ_BYTE && *c == 0x13)
+        {
+            return TestResult::Fail("IRQ mask must be read before it is written");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_irq_mask_programmed
+    );
+
+    fn smoke_smbus_rmi_f11_control_writeback() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0_f11(), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the F$11 image"),
+        };
+        if probe.f11.is_none() {
+            return TestResult::Fail("probe missed F$11");
+        }
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        // The whole 12-byte control block is written back
+        // unchanged at the control base (0x32).
+        let want: [u8; 12] = [
+            0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x00, 0x08, 0x00, 0x06, 0xBB, 0xCC,
+        ];
+        let writes = fake.writes.lock();
+        for (i, b) in want.iter().enumerate() {
+            let cmd = 0x32 + i as u8;
+            if !writes
+                .iter()
+                .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == cmd && d.as_slice() == [*b])
+            {
+                return TestResult::Fail("F$11 control byte was not written back");
+            }
+        }
+        // The F$11 source (bit 3) joins the IRQ mask.
+        if !writes
+            .iter()
+            .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x13 && d.as_slice() == [0x0F])
+        {
+            return TestResult::Fail("IRQ mask must include the F$11 source (want 0x0F)");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f11_control_writeback
+    );
+
+    fn smoke_smbus_rmi_f12_dribble_control_writeback() -> TestResult {
+        let mut mem = attn_page0(0x00, 0xFF);
+        // Query 0: register descriptors + dribble support.
+        mem[0x00] = 0x09;
+        // Distinctive control-20 bytes at the F$12 control
+        // base (0x02).
+        mem[0x02] = 0xA5;
+        mem[0x03] = 0x5A;
+        mem[0x04] = 0xC3;
+        let fake = FakeSmbus::new(mem, 0x01); // v2
+                                              // Control descriptor at query_base + 4 (0x04): one
+                                              // register, control 20, 3 bytes, subpacket 0 present.
+                                              // Presence [struct size 2, bitmap regs {20}],
+                                              // structure [reg size 3, subpacket map 0b00000001].
+        fake.register_packet(0x04, &[0x04]);
+        fake.register_packet(0x05, &[0x02, 0x00, 0x00, 0x10]);
+        fake.register_packet(0x06, &[0x03, 0x01]);
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        // Control 20 is read back and written back unchanged
+        // (dribble DEFAULT = preserve) at the control base.
+        let writes = fake.writes.lock();
+        for (cmd, b) in [(0x02u8, 0xA5u8), (0x03, 0x5A), (0x04, 0xC3)] {
+            if !writes
+                .iter()
+                .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == cmd && d.as_slice() == [b])
+            {
+                return TestResult::Fail("F$12 control 20 byte was not written back");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f12_dribble_control_writeback
+    );
+
+    fn smoke_smbus_rmi_f30_control_writeback() -> TestResult {
+        let mut mem = attn_page0(0x00, 0xFF);
+        // Distinctive control bytes at the F$30 control base
+        // (0x22): ctrl1..ctrl3 + ctrl10 for this query
+        // (GPIO + mech mouse buttons, 8 lines → 4 bytes).
+        mem[0x22] = 0x11;
+        mem[0x23] = 0x22;
+        mem[0x24] = 0x33;
+        mem[0x25] = 0x44;
+        let fake = FakeSmbus::new(mem, 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        if f01_bringup(&mut t, &probe).is_err() {
+            return TestResult::Fail("F$01 bring-up failed");
+        }
+        let writes = fake.writes.lock();
+        for (cmd, b) in [(0x22u8, 0x11u8), (0x23, 0x22), (0x24, 0x33), (0x25, 0x44)] {
+            if !writes
+                .iter()
+                .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == cmd && d.as_slice() == [b])
+            {
+                return TestResult::Fail("F$30 control byte was not written back");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_f30_control_writeback
+    );
+
+    fn smoke_smbus_rmi_attn_f01_reset_reruns_full_config() -> TestResult {
+        let fake = FakeSmbus::new(attn_page0(0x01, 0xFF), 0x01); // v2
+        let (_version, probe) = match probe_at(&fake, SMBUS_RMI_DEFAULT_ADDR) {
+            Some(p) => p,
+            None => return TestResult::Fail("v2 probe declined the Synaptics image"),
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut t = SmbusRmiTransport::new(&fake, SMBUS_RMI_DEFAULT_ADDR);
+        if t.probe_version().is_err() {
+            return TestResult::Fail("v2 probe_version failed");
+        }
+        let mut state = Rmi4PumpState::new();
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("finger-down ATTN service failed");
+        }
+        match pop_touch() {
+            Some(t) if t.state == TouchState::Down => {}
+            _ => return TestResult::Fail("expected Down before the reset"),
+        }
+        // Distinctive F$30 control byte so the recovery's
+        // write-back is assertable.
+        fake.mem.lock()[0x22] = 0x11;
+        let n_writes = fake.writes.lock().len();
+        // The device resets: device status 0x81 (UNCONFIGURED
+        // + "Reset Occurred") and the F$01 source bit alone in
+        // the interrupt-status byte.
+        fake.mem.lock()[0x13] = 0x81;
+        fake.mem.lock()[0x14] = 0x02;
+        if service_attn(&mut t, &probe, &mut state, None).is_err() {
+            return TestResult::Fail("reset ATTN service failed");
+        }
+        // The recovery re-ran the whole config, not just the
+        // F$01 control byte: the IRQ mask and the F$30 control
+        // block were written back too.
+        let writes = fake.writes.lock();
+        let tail = &writes[n_writes..];
+        if !tail
+            .iter()
+            .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x13 && d.as_slice() == [0x07])
+        {
+            return TestResult::Fail("reset recovery must re-program the IRQ mask");
+        }
+        if !tail
+            .iter()
+            .any(|(op, c, d)| *op == OP_WRITE_BYTE && *c == 0x22 && d.as_slice() == [0x11])
+        {
+            return TestResult::Fail("reset recovery must re-write the F$30 control block");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/smbus-rmi",
+        smoke_smbus_rmi_attn_f01_reset_reruns_full_config
     );
 }
 
