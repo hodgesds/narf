@@ -2164,13 +2164,15 @@ fn smoke_i8042_mouse_elantech_button_caps() -> TestResult {
     if !has(&caps, key::BTN_MIDDLE) {
         return TestResult::Fail("middle-button model must advertise BTN_MIDDLE");
     }
-    // v2 buttonpad: BUTTONPAD prop set, but BTN_RIGHT stays —
-    // the buttonpad clear is hw v3/v4 only in Linux.
+    // v2 buttonpad: no BUTTONPAD prop, and BTN_RIGHT stays —
+    // Linux only calls `elantech_set_buttonpad_prop` for hw
+    // v3/v4 (`elantech_set_input_params` case 3/4), so a v2
+    // buttonpad keeps both of its buttons advertised.
     let mut info = elantech_v2_info_for_test();
     info.buttonpad = true;
     let caps = caps_for(&info, PsmouseProtocol::Elantech);
-    if !caps.has_prop(prop::BUTTONPAD) || !has(&caps, key::BTN_RIGHT) {
-        return TestResult::Fail("v2 buttonpad must keep BTN_RIGHT advertised");
+    if caps.has_prop(prop::BUTTONPAD) || !has(&caps, key::BTN_RIGHT) {
+        return TestResult::Fail("v2 buttonpad must not set BUTTONPAD, BTN_RIGHT stays");
     }
     // v3 buttonpad: BUTTONPAD prop set, BTN_RIGHT cleared.
     let mut info = elantech_v2_info_for_test();
