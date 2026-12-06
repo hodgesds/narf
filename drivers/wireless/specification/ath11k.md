@@ -1392,11 +1392,13 @@ select the mapped BSS peer's TCL metadata and `TO_FW`, matching
   from it. SAE-PK validates the AP Confirm proof (Modifier AES-SIV recovery,
   password fingerprint and ECDSA KeyAuth) before accepting the PMK. Not done:
   password identifiers, groups 20 / 21 and FT-SAE (needs FT authentication:
-  MDE / FTE, R0KH / R1KH). ath11k does not advertise
-  `NL80211_EXT_FEATURE_SAE_OFFLOAD` (upstream mac80211 drivers never do), but
-  its userspace-SME path implements SAE over `NL80211_CMD_AUTHENTICATE` as
-  wpa_supplicant expects; the in-kernel `associate` path remains available for
-  autoconnect.
+  MDE / FTE, R0KH / R1KH). ath11k advertises
+  `NL80211_EXT_FEATURE_SAE_OFFLOAD` (`supports_sae_offload`): the driver
+  SAE SME runs the exchange from a CONNECT-supplied password, so
+  wpa_supplicant selects SAE. The userspace-SME path over
+  `NL80211_CMD_AUTHENTICATE` is not advertised (#3069, after #3068 proved
+  its ASSOCIATE is refused); the in-kernel `associate` path remains
+  available for autoconnect.
 - HE (`mac/he.rs`): own HE capabilities per band = `ath11k_mac_copy_he_cap`
   for a STA (SERVICE_READY_EXT `he_cap_info` / `he_cap_phy_info` / PPET:
   MAC1 masked to TF MAC padding, sounding dimensions = tx chains - 1,
@@ -2756,8 +2758,9 @@ Fixture smokes: `dp_mon_tests.rs`.
   firmware exposes their capability tables, while a selected BSS is always
   identified by its exact MHz frequency. HE is used on every supported band;
   station TWT requester support is advertised only when firmware exposes
-  `WMI_TLV_SERVICE_STA_TWT`. `supports_sae_offload` remains false, as for
-  every mac80211 driver.
+  `WMI_TLV_SERVICE_STA_TWT`. `supports_sae_offload` is true: the driver
+  SAE SME runs the exchange from a CONNECT-supplied password (the
+  userspace-SME route over AUTHENTICATE is unadvertised since #3069).
 - No lock is held across an `.await`: `Shared::rt` is taken for
   synchronous steps only (a recovery moves the runtime out of the slot
   instead of holding it); the mac-layer mutex is held across a control
