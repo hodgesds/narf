@@ -975,6 +975,13 @@ fn elantech_v4_trackpoint_info_for_test() -> crate::psmouse::ElantechInfo {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 24,
+        y_traces: 12,
+        product_id: 0,
     }
 }
 
@@ -1070,6 +1077,13 @@ fn smoke_i8042_mouse_elantech_v3_trackpoint_reports() -> TestResult {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
     // Same vector as v4, with the left button set (byte 0 0x31):
@@ -2055,6 +2069,13 @@ fn smoke_elantech_v4_head_reports_touch_major_pressure_width() -> TestResult {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 24,
+        y_traces: 12,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
     let fail = |id, msg: &'static str| {
@@ -2168,6 +2189,13 @@ fn smoke_elantech_caps_tool_keys_per_hw_version() -> TestResult {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &base);
     let caps = i8042_mouse::mouse_evdev_caps();
@@ -2247,6 +2275,13 @@ fn smoke_elantech_trackpoint_reports_on_second_node() -> TestResult {
         jumpy_cursor: false,
         has_rocker: false,
         has_middle_button: false,
+        set_hw_resolution: true,
+        x_res: 31,
+        y_res: 31,
+        bus: 0,
+        x_traces: 0,
+        y_traces: 0,
+        product_id: 0,
     };
     i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
     let fail = |msg: &'static str| {
