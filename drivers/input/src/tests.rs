@@ -20919,9 +20919,68 @@ fn synaptics_test_caps() -> narf_input::evdev::DeviceCaps {
             res: 0,
         },
     );
+    // MT axes + finger-count keys, mirroring the production
+    // Synaptics caps (`init()`): the emitter gates `BTN_TOOL_*`
+    // on the declared keys, so the fixture must declare them for
+    // the AGM / image-sensor frames to carry the tool keys.
+    caps.add_abs_info(
+        narf_input::abs::ABS_MT_SLOT,
+        AxisInfo {
+            min: 0,
+            max: 1,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    caps.add_abs_info(
+        narf_input::abs::ABS_MT_TRACKING_ID,
+        AxisInfo {
+            min: 0,
+            max: 0xFFFF,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    caps.add_abs_info(
+        narf_input::abs::ABS_MT_POSITION_X,
+        AxisInfo {
+            min: psmouse::SYN_X_MIN_NOMINAL,
+            max: psmouse::SYN_X_MAX_NOMINAL,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    caps.add_abs_info(
+        narf_input::abs::ABS_MT_POSITION_Y,
+        AxisInfo {
+            min: psmouse::SYN_Y_MIN_NOMINAL,
+            max: psmouse::SYN_Y_MAX_NOMINAL,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    caps.add_abs_info(
+        narf_input::abs::ABS_MT_PRESSURE,
+        AxisInfo {
+            min: 0,
+            max: 255,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
     caps.add_key(key::BTN_LEFT);
     caps.add_key(key::BTN_RIGHT);
     caps.add_key(key::BTN_TOUCH);
+    caps.add_key(key::BTN_TOOL_FINGER);
+    caps.add_key(narf_input::btn::BTN_TOOL_DOUBLETAP);
+    caps.add_key(narf_input::btn::BTN_TOOL_TRIPLETAP);
+    caps.add_key(narf_input::btn::BTN_TOOL_QUADTAP);
+    caps.add_key(narf_input::btn::BTN_TOOL_QUINTTAP);
     caps
 }
 
@@ -21475,7 +21534,7 @@ fn smoke_synaptics_agm_irq_path() -> TestResult {
     use crate::i8042_mouse;
     use narf_input::{
         __reset_global_ring_for_test, abs,
-        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP},
+        btn::BTN_TOOL_TRIPLETAP,
         cursor_abs_px,
         evdev::{key, EventType, ROUTER},
         init_global_ring, pop_global, set_scanout_dims, InputEvent, TouchState,
@@ -21511,7 +21570,11 @@ fn smoke_synaptics_agm_irq_path() -> TestResult {
 
     // SGM packet: x=1000, y=2000 (→ 3856 inverted), z=50, w=1,
     // left — 3 fingers on this pad, so both semi-MT slots go
-    // live: slot 0 (1000, 3856), slot 1 (3000, 1856).
+    // live: slot 0 (1000, 3856), slot 1 (3000, 1856). The whole
+    // packet is one frame (one SYN): slots, SGM position,
+    // pressure, touch, and the tool keys ride together. Tool
+    // keys are edge-only, so only the changed key (TRIPLETAP)
+    // appears — FINGER / DOUBLETAP stay 0 and are not re-sent.
     for b in [0x81, 0x73, 50, 0xC4, 0xE8, 0xD0] {
         i8042_mouse::feed_byte_for_test(b);
     }
@@ -21534,17 +21597,15 @@ fn smoke_synaptics_agm_irq_path() -> TestResult {
         && has(EventType::Abs, abs::ABS_PRESSURE, 50)
         && has(EventType::Key, key::BTN_TOUCH, 1)
         && has(EventType::Key, key::BTN_LEFT, 1)
-        && has(EventType::Key, key::BTN_TOOL_FINGER, 0)
-        && has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
         && has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
         && !events
             .iter()
             .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_PRESSURE)
-        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
     if !ok {
         ROUTER.unregister_device(id);
         i8042_mouse::__reset_for_test();
-        return TestResult::Fail("3-finger AGM frame missing slots/pressure/tool keys/2xSYN");
+        return TestResult::Fail("3-finger AGM frame missing slots/pressure/tool keys/1xSYN");
     }
     // Ring: two Touch Down events, one per slot.
     match (pop_global(), pop_global()) {
@@ -21572,7 +21633,9 @@ fn smoke_synaptics_agm_irq_path() -> TestResult {
     }
 
     // Finger lifts (z=0): both slots release (tracking -1),
-    // touch/left release, pressure 0, tool keys all 0, no X/Y.
+    // touch/left release, pressure 0, TRIPLETAP releases (the only
+    // tool key that changes — FINGER / DOUBLETAP stay 0), no X/Y,
+    // one frame.
     for b in [0x80, 0x73, 0, 0xC4, 0xE8, 0xD0] {
         i8042_mouse::feed_byte_for_test(b);
     }
@@ -21590,12 +21653,11 @@ fn smoke_synaptics_agm_irq_path() -> TestResult {
         && has(EventType::Key, key::BTN_TOUCH, 0)
         && has(EventType::Key, key::BTN_LEFT, 0)
         && has(EventType::Abs, abs::ABS_PRESSURE, 0)
-        && has(EventType::Key, key::BTN_TOOL_FINGER, 0)
         && has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
         && !events
             .iter()
             .any(|e| e.type_ == EventType::Abs && (e.code == abs::ABS_X || e.code == abs::ABS_Y))
-        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
     if !ok {
         ROUTER.unregister_device(id);
         i8042_mouse::__reset_for_test();
@@ -21633,7 +21695,7 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
     use crate::i8042_mouse;
     use narf_input::{
         __reset_global_ring_for_test, abs,
-        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_TRIPLETAP},
+        btn::BTN_TOOL_TRIPLETAP,
         evdev::{key, EventType, ROUTER},
         init_global_ring, pop_touch, set_scanout_dims, TouchState,
     };
@@ -21694,10 +21756,8 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
         || !has(EventType::Abs, abs::ABS_PRESSURE, 50)
         || !has(EventType::Key, key::BTN_TOUCH, 1)
         || !has(EventType::Key, key::BTN_LEFT, 1)
-        || !has(EventType::Key, key::BTN_TOOL_FINGER, 0)
-        || !has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
         || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
-        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
     {
         return fail(id, "3-finger AGM frame must report tracking ids 0/1");
     }
@@ -21761,12 +21821,11 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
         || !has(EventType::Key, key::BTN_TOUCH, 0)
         || !has(EventType::Key, key::BTN_LEFT, 0)
         || !has(EventType::Abs, abs::ABS_PRESSURE, 0)
-        || !has(EventType::Key, key::BTN_TOOL_FINGER, 0)
         || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
         || events
             .iter()
             .any(|e| e.type_ == EventType::Abs && (e.code == abs::ABS_X || e.code == abs::ABS_Y))
-        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
     {
         return fail(id, "lift frame must release both slots without X/Y");
     }
@@ -21802,7 +21861,7 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
         || !has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 3)
         || !has(EventType::Key, key::BTN_TOUCH, 1)
         || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
-        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
     {
         return fail(id, "re-touch must issue fresh ids 2/3");
     }
@@ -21838,7 +21897,8 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
     // The held slot 0 stays silent: no slot selection, no new
     // tracking id, no position / X / Y / pressure re-report
     // (the release on slot 1 is the only tracking-id event,
-    // with value -1).
+    // with value -1). Only the tool keys that change appear:
+    // FINGER presses, TRIPLETAP releases; DOUBLETAP stays 0.
     let held_slot0_silent = !events.iter().any(|e| {
         e.type_ == EventType::Abs
             && ((e.code == abs::ABS_MT_SLOT && e.value == 0)
@@ -21853,9 +21913,8 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
         || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
         || !held_slot0_silent
         || !has(EventType::Key, key::BTN_TOOL_FINGER, 1)
-        || !has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
         || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
-        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 2
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
     {
         return fail(
             id,
@@ -21889,6 +21948,206 @@ fn smoke_synaptics_semi_mt_tracking_ids_fresh_after_release() -> TestResult {
 kernel_test_in!(
     "drivers/input",
     smoke_synaptics_semi_mt_tracking_ids_fresh_after_release
+);
+
+/// Semi-MT frame tail (Linux `synaptics_process_packet`, issue
+/// #2843): `ABS_X`/`ABS_Y` report the SGM contact, not the
+/// min-corner slot; `BTN_TOUCH` follows the `z` hysteresis
+/// (`z > 30` on, `z < 25` off, held between); pressure and tool
+/// keys ride in the same single-`SYN_REPORT` frame as the slots.
+fn smoke_synaptics_semi_mt_sgm_position_and_touch_hysteresis() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        btn::BTN_TOOL_TRIPLETAP,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring, pop_touch, set_scanout_dims, TouchState,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    set_scanout_dims(1024, 768);
+    let (id, _node, reader) = synaptics_attach_evdev_for_test();
+    // AGM multifinger pad: NEWABS, extended + multifinger caps,
+    // ADV_GESTURE in ext_cap_0c.
+    let hw = crate::psmouse::SynapticsHw {
+        identity: 0x054704,
+        model_id: 0x010080,
+        capabilities: 0xC04702,
+        ext_cap_0c: 0x080000,
+        newabs: true,
+        ..crate::psmouse::SynapticsHw::default()
+    };
+    i8042_mouse::set_synaptics_agm_for_test(&hw);
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        TestResult::Fail(msg)
+    };
+
+    // AGM gesture packet: second contact at (1000, 2000, z=100)
+    // — the MIN corner this time, so the SGM contact below is
+    // the max corner and the two disagree. Bytes from the Linux
+    // `synaptics_parse_agm` formulas: x = (((0x31 & 0x0f) << 8) |
+    // 0xF4) << 1 = 1000, y = (((0x31 & 0xf0) << 4) | 0xE8) << 1
+    // = 2000, z = ((0xF0 & 0x30) | (0x12 & 0x0f)) << 1 = 100.
+    for b in [0x84, 0xF4, 0xE8, 0xF0, 0x31, 0x12] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if !drain_evdev(&reader).is_empty() || pop_touch().is_some() {
+        return fail(id, "AGM gesture packet must emit nothing");
+    }
+
+    // SGM packet: x=3000, y=4000 (→ 1856 inverted), z=50, w=1,
+    // left — 3 fingers. Slots are the min corner (1000, 3856)
+    // and the max corner (3000, 1856); `ABS_X`/`ABS_Y` must be
+    // the SGM contact (3000, 1856), not slot 0's min corner.
+    for b in [0x81, 0xFB, 50, 0xC4, 0xB8, 0xA0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let single_syn = events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1
+        && matches!(events.last(), Some(e) if e.type_ == EventType::Syn);
+    if !has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 1000)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 3856)
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_X, 3000)
+        || !has(EventType::Abs, abs::ABS_MT_POSITION_Y, 1856)
+        || !has(EventType::Abs, abs::ABS_X, 3000)
+        || !has(EventType::Abs, abs::ABS_Y, 1856)
+        || !has(EventType::Abs, abs::ABS_PRESSURE, 50)
+        || !has(EventType::Key, key::BTN_TOUCH, 1)
+        || !has(EventType::Key, key::BTN_LEFT, 1)
+        || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
+        || !single_syn
+    {
+        return fail(
+            id,
+            "SGM-max-corner frame must report SGM position in one SYN",
+        );
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.state == TouchState::Down
+                && t0.x == 1000
+                && t0.y == 3856
+                && t0.pressure == 50
+                && t1.slot == 1
+                && t1.state == TouchState::Down
+                && t1.x == 3000
+                && t1.y == 1856
+                && t1.pressure == 50 => {}
+        _ => return fail(id, "ring must carry two Touch Downs with SGM pressure"),
+    }
+
+    // Same position, z=27 — between the hysteresis thresholds
+    // (25..30): `BTN_TOUCH` holds at 1, so no `BTN_TOUCH`
+    // event; only the pressure change rides, still one SYN.
+    for b in [0x81, 0xFB, 27, 0xC4, 0xB8, 0xA0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_PRESSURE, 27)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_TOUCH)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(id, "z=27 must hold BTN_TOUCH and report pressure 27 only");
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.state == TouchState::Move
+                && t0.pressure == 27
+                && t1.slot == 1
+                && t1.state == TouchState::Move
+                && t1.pressure == 27 => {}
+        _ => return fail(id, "ring must carry two Touch Moves at pressure 27"),
+    }
+
+    // Same position, z=20 — below the release threshold:
+    // `BTN_TOUCH` releases and the pressure drops, one SYN.
+    for b in [0x81, 0xFB, 20, 0xC4, 0xB8, 0xA0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_PRESSURE, 20)
+        || !has(EventType::Key, key::BTN_TOUCH, 0)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(id, "z=20 must release BTN_TOUCH and report pressure 20");
+    }
+
+    // Finger lifts (z=0): both slots release, pressure 0,
+    // TRIPLETAP releases, no X/Y, no second BTN_TOUCH event
+    // (already released), one SYN.
+    for b in [0x80, 0xFB, 0, 0xC4, 0xB8, 0xA0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let n_released = events
+        .iter()
+        .filter(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1)
+        .count();
+    if n_released != 2
+        || !has(EventType::Abs, abs::ABS_PRESSURE, 0)
+        || !has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && (e.code == abs::ABS_X || e.code == abs::ABS_Y))
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_TOUCH)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(
+            id,
+            "lift frame must release both slots without X/Y or BTN_TOUCH",
+        );
+    }
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.state == TouchState::Up
+                && t0.x == 1000
+                && t0.y == 3856
+                && t1.slot == 1
+                && t1.state == TouchState::Up
+                && t1.x == 3000
+                && t1.y == 1856 => {}
+        _ => return fail(id, "ring must carry two Touch Ups at last positions"),
+    }
+
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_synaptics_semi_mt_sgm_position_and_touch_hysteresis
 );
 
 fn smoke_synaptics_w2_without_agm_is_single_finger() -> TestResult {
@@ -22164,16 +22423,12 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
         && has(EventType::Abs, abs::ABS_PRESSURE, 50)
         && has(EventType::Key, key::BTN_TOUCH, 1)
         && has(EventType::Key, key::BTN_LEFT, 1)
-        && has(EventType::Key, key::BTN_TOOL_FINGER, 0)
-        && has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
         && has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
-        && has(EventType::Key, BTN_TOOL_QUADTAP, 0)
-        && has(EventType::Key, BTN_TOOL_QUINTTAP, 0)
-        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
     if !ok {
         return fail(
             id,
-            "3-finger image frame missing slots/pressures/tool keys/2xSYN",
+            "3-finger image frame missing slots/pressures/tool keys/1xSYN",
         );
     }
     match (pop_global(), pop_global()) {
@@ -22320,7 +22575,7 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
         && !events
             .iter()
             .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID)
-        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
     if !ok {
         return fail(id, "crossed frame must swap slots without new tracking ids");
     }
@@ -22342,7 +22597,9 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
     }
 
     // Finger lifts (z=0): both slots release (tracking -1),
-    // touch/left release, pressure 0, tool keys all 0, no X/Y.
+    // touch/left release, pressure 0, DOUBLETAP releases (the only
+    // tool key that changes — the frame had 2 fingers), no X/Y,
+    // one frame.
     for b in [0x80, 0xFB, 0, 0xC0, 0xEA, 0xD2] {
         i8042_mouse::feed_byte_for_test(b);
     }
@@ -22360,15 +22617,11 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
         && has(EventType::Key, key::BTN_TOUCH, 0)
         && has(EventType::Key, key::BTN_LEFT, 0)
         && has(EventType::Abs, abs::ABS_PRESSURE, 0)
-        && has(EventType::Key, key::BTN_TOOL_FINGER, 0)
         && has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
-        && has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
-        && has(EventType::Key, BTN_TOOL_QUADTAP, 0)
-        && has(EventType::Key, BTN_TOOL_QUINTTAP, 0)
         && !events
             .iter()
             .any(|e| e.type_ == EventType::Abs && (e.code == abs::ABS_X || e.code == abs::ABS_Y))
-        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
     if !ok {
         return fail(id, "lift frame must release both slots without X/Y");
     }
@@ -22407,11 +22660,7 @@ fn smoke_synaptics_image_sensor_irq_path() -> TestResult {
         && has(EventType::Abs, abs::ABS_MT_POSITION_Y, 3756)
         && has(EventType::Abs, abs::ABS_MT_PRESSURE, 100)
         && has(EventType::Key, BTN_TOOL_QUADTAP, 1)
-        && has(EventType::Key, BTN_TOOL_QUINTTAP, 0)
-        && has(EventType::Key, key::BTN_TOOL_FINGER, 0)
-        && has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
-        && has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
-        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
     if !ok {
         return fail(id, "4-finger frame must issue fresh ids 2/3 and QUADTAP");
     }

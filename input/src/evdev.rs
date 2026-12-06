@@ -1596,6 +1596,37 @@ struct MtSlotState {
     age: u64,
 }
 
+/// Optional per-frame tail for drivers whose Linux counterpart
+/// reports frame-level axes/keys in the same `SYN_REPORT` as the
+/// MT slots (Synaptics `synaptics_process_packet` tail,
+/// `drivers/input/mouse/synaptics.c` v7.4-rc5): the frame pressure,
+/// the pad-reported finger count for `BTN_TOOL_*`, the hysteresis
+/// touch state, and the single-touch position. Every field is
+/// `None` by default, which keeps the emitter's standing rules
+/// (oldest live contact for `ABS_X/Y`, "any contact down" for
+/// `BTN_TOUCH`, live-slot count for the tool keys, no
+/// `ABS_PRESSURE`); a `Some` field overrides just that rule for
+/// the frame.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct MtFrameTail {
+    /// `ABS_PRESSURE` for the frame, emitted on change only
+    /// (the emitter keeps the last emitted value).
+    pub pressure: Option<i32>,
+    /// Finger count for `BTN_TOOL_*` — the pad-reported count,
+    /// which may exceed the live slot count (image-sensor pads
+    /// track up to 5 fingers in 2 slots; Linux
+    /// `input_mt_report_finger_count`).
+    pub tool_finger_count: Option<u8>,
+    /// `BTN_TOUCH` state from the `z` hysteresis (`z > 30` on,
+    /// `z < 25` off, held between).
+    pub touch: Option<bool>,
+    /// Single-touch position override (Linux: the SGM contact,
+    /// not the oldest live contact). Only when the frame carries a
+    /// live pointer contact (`num_fingers > 0`); `None` when the
+    /// frame has none, so no `ABS_X/Y` is reported for it.
+    pub primary: Option<(i32, i32)>,
+}
+
 /// Stateful slot-protocol-B emitter shared by every multi-touch
 /// producer (I2C-HID PTP / touchscreen today, USB HID when that lane
 /// adopts it). The producer owns contact-id → slot allocation; this
@@ -1612,10 +1643,18 @@ struct MtSlotState {
 ///   consume — Linux `input_mt_report_pointer_emulation`
 ///   (`drivers/input/input-mt.c`, torvalds/linux v7.4-rc5) reports
 ///   `ABS_X`/`ABS_Y` from the contact whose tracking id was issued
-///   earliest, not from the lowest-numbered live slot;
+///   earliest, not from the lowest-numbered live slot — unless the
+///   frame carries an [`MtFrameTail`], whose `primary` / `touch`
+///   fields override those two rules (Linux
+///   `synaptics_process_packet` tail: the SGM contact's position,
+///   the `z` hysteresis);
 /// * declared `BTN_TOOL_FINGER` through `BTN_TOOL_QUINTTAP` reflect exactly
-///   one through five live contacts, with edge-only updates; nodes without
-///   these capabilities (touchscreens) do not receive these keys;
+///   one through five live contacts, with edge-only updates — or the
+///   tail's pad-reported finger count when one is given, which may
+///   exceed the live slot count; nodes without these capabilities
+///   (touchscreens) do not receive these keys;
+/// * an optional tail `pressure` rides as frame `ABS_PRESSURE`,
+///   emitted on change only;
 /// * the device's integrated buttons ride as `BTN_LEFT`/`BTN_RIGHT`/
 ///   `BTN_MIDDLE` edge transitions (PTP clickpads, RMI4 F$30);
 /// * exactly one `SYN_REPORT` terminates a frame that emitted
@@ -1632,6 +1671,12 @@ pub struct MtEvdevState {
     btn_middle: bool,
     /// Next contact-age sequence number to stamp (see `MtSlotState::age`).
     next_age: u64,
+    /// Last `ABS_X`/`ABS_Y` actually reported (the tail override
+    /// when one was given, else the oldest live contact); `None`
+    /// when no position is currently reported.
+    last_primary: Option<(i32, i32)>,
+    /// Last frame `ABS_PRESSURE` from a tail, for change gating.
+    last_tail_pressure: Option<i32>,
 }
 
 impl MtEvdevState {
@@ -1646,6 +1691,8 @@ impl MtEvdevState {
             btn_right: false,
             btn_middle: false,
             next_age: 0,
+            last_primary: None,
+            last_tail_pressure: None,
         }
     }
 
@@ -1669,7 +1716,8 @@ impl MtEvdevState {
     /// / `button_middle` are the device's integrated button states for
     /// this frame (PTP clickpad buttons, RMI4 F$30 mapped buttons;
     /// `false` for pure touchscreens). Returns the number of non-SYN
-    /// events emitted.
+    /// events emitted. Equivalent to [`dispatch_frame_with_tail`] with
+    /// no tail: the standing single-touch / tool-key rules apply.
     pub fn dispatch_frame(
         &mut self,
         node: &DeviceNode,
@@ -1677,6 +1725,33 @@ impl MtEvdevState {
         button_primary: bool,
         button_secondary: bool,
         button_middle: bool,
+    ) -> usize {
+        self.dispatch_frame_with_tail(
+            node,
+            updates,
+            button_primary,
+            button_secondary,
+            button_middle,
+            None,
+        )
+    }
+
+    /// Dispatch one decoded frame with an optional [`MtFrameTail`]:
+    /// frame-level axes/keys that ride in the same `SYN_REPORT` as
+    /// the MT slots. A tail field overrides the corresponding
+    /// standing rule for this frame only (`primary` for the
+    /// single-touch position, `touch` for `BTN_TOUCH`,
+    /// `tool_finger_count` for the `BTN_TOOL_*` count, `pressure`
+    /// for frame `ABS_PRESSURE`, change-gated). Returns the number
+    /// of non-SYN events emitted.
+    pub fn dispatch_frame_with_tail(
+        &mut self,
+        node: &DeviceNode,
+        updates: &[MtContactUpdate],
+        button_primary: bool,
+        button_secondary: bool,
+        button_middle: bool,
+        tail: Option<MtFrameTail>,
     ) -> usize {
         // Monotonic NANOSECONDS — see the note in
         // `dispatch_pointer_to_node`.
@@ -1692,7 +1767,6 @@ impl MtEvdevState {
             emitted += 1;
         };
 
-        let primary_before = self.primary_position();
         for u in updates {
             if u.slot >= self.slots.len() {
                 continue;
@@ -1764,28 +1838,52 @@ impl MtEvdevState {
         }
 
         // Single-touch compatibility axes follow the primary (oldest
-        // live contact). A primary hand-off (release of the oldest
-        // contact while a younger one stays down) re-reports the new
-        // primary's position.
-        let primary_after = self.primary_position();
+        // live contact, or the tail's override — the SGM contact on
+        // Synaptics AGM pads). A primary hand-off (release of the
+        // oldest contact while a younger one stays down) re-reports
+        // the new primary's position. `last_primary` is the last
+        // position actually reported, so an override that matches the
+        // previous frame stays silent like an unmoved slot.
+        let primary_before = self.last_primary;
+        let primary_after = match tail.and_then(|t| t.primary) {
+            Some(p) => Some(p),
+            None => self.primary_position(),
+        };
         if primary_after != primary_before {
+            self.last_primary = primary_after;
             if let Some((x, y)) = primary_after {
                 push(EventType::Abs, abs::ABS_X, x);
                 push(EventType::Abs, abs::ABS_Y, y);
             }
         }
-        let any_active = primary_after.is_some();
-        if any_active != self.btn_touch {
-            self.btn_touch = any_active;
+        let touch_after = match tail.and_then(|t| t.touch) {
+            Some(t) => t,
+            None => primary_after.is_some(),
+        };
+        if touch_after != self.btn_touch {
+            self.btn_touch = touch_after;
             push(
                 EventType::Key,
                 key::BTN_TOUCH,
-                if any_active { 1 } else { 0 },
+                if touch_after { 1 } else { 0 },
             );
+        }
+        // Frame pressure from the tail (Linux `synaptics_process_packet`
+        // tail: the SGM `z`), change-gated like the per-slot values.
+        if let Some(p) = tail.and_then(|t| t.pressure) {
+            if self.last_tail_pressure != Some(p) {
+                self.last_tail_pressure = Some(p);
+                push(EventType::Abs, abs::ABS_PRESSURE, p);
+            }
         }
         // Emit only finger-count keys declared by this node. Touchscreens
         // share this emitter but do not acquire touchpad tool semantics.
-        let finger_count = self.active_contacts();
+        // The count is the tail's pad-reported count when one is given
+        // (it may exceed the live slot count); else the live contacts.
+        let finger_count = match tail.and_then(|t| t.tool_finger_count) {
+            Some(n) => n as usize,
+            None => self.active_contacts(),
+        };
         if finger_count != self.finger_count {
             for (at, code) in [
                 crate::btn::BTN_TOOL_FINGER,

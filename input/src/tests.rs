@@ -1249,6 +1249,155 @@ fn smoke_evdev_mt_primary_survives_trkid_wrap() -> TestResult {
 }
 kernel_test_in!("input/evdev", smoke_evdev_mt_primary_survives_trkid_wrap);
 
+// ── 4e. MT frame tail: SGM position / hysteresis touch / pressure / count ────
+//
+// `dispatch_frame_with_tail` (Linux `synaptics_process_packet` tail,
+// issue #2843): the tail overrides the emitter's standing rules for
+// one frame — `primary` for `ABS_X/Y`, `touch` for `BTN_TOUCH`,
+// `pressure` for frame `ABS_PRESSURE` (change-gated), and
+// `tool_finger_count` for the `BTN_TOOL_*` keys (the pad-reported
+// count, which may exceed the live slot count) — all inside the
+// frame's single `SYN_REPORT`.
+fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
+    use crate::abs;
+    use crate::evdev::{DeviceCaps, EventType, MtContactUpdate, MtEvdevState, MtFrameTail, ROUTER};
+
+    let mut caps = DeviceCaps::new();
+    caps.add_key(crate::btn::BTN_TOOL_FINGER);
+    caps.add_key(crate::btn::BTN_TOOL_DOUBLETAP);
+    caps.add_key(crate::btn::BTN_TOOL_TRIPLETAP);
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut state = MtEvdevState::new(2);
+    let upd = |slot, active, tracking_id, x, y| MtContactUpdate {
+        slot,
+        active,
+        tracking_id,
+        x,
+        y,
+        pressure: None,
+        touch_major: None,
+        distance: None,
+    };
+    let drain = |reader: &crate::evdev::Reader| {
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        events
+    };
+
+    // Frame 1: two contacts down, tail says the pointer is the
+    // second contact (300, 400), pressure 50, three fingers.
+    // The default rules would report ABS_X/Y from slot 0
+    // (100, 200) and DOUBLETAP for two live contacts; the tail
+    // must win on both.
+    let n = state.dispatch_frame_with_tail(
+        &node,
+        &[upd(0, true, 7, 100, 200), upd(1, true, 9, 300, 400)],
+        false,
+        false,
+        false,
+        Some(MtFrameTail {
+            pressure: Some(50),
+            tool_finger_count: Some(3),
+            touch: Some(true),
+            primary: Some((300, 400)),
+        }),
+    );
+    if n == 0 || state.active_contacts() != 2 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("tailed two-contact frame emitted nothing");
+    }
+    let events = drain(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_X, 300)
+        || !has(EventType::Abs, abs::ABS_Y, 400)
+        || !has(EventType::Abs, abs::ABS_PRESSURE, 50)
+        || !has(EventType::Key, crate::evdev::key::BTN_TOUCH, 1)
+        || !has(EventType::Key, crate::btn::BTN_TOOL_TRIPLETAP, 1)
+        || has(EventType::Key, crate::btn::BTN_TOOL_DOUBLETAP, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("tail must override primary, pressure and tool count");
+    }
+
+    // Frame 2: contacts unmoved, tail releases touch (hysteresis)
+    // while the slots stay live, pressure and count unchanged.
+    // Only the BTN_TOUCH release rides, still one SYN.
+    let n = state.dispatch_frame_with_tail(
+        &node,
+        &[upd(0, true, 7, 100, 200), upd(1, true, 9, 300, 400)],
+        false,
+        false,
+        false,
+        Some(MtFrameTail {
+            pressure: Some(50),
+            tool_finger_count: Some(3),
+            touch: Some(false),
+            primary: Some((300, 400)),
+        }),
+    );
+    if n != 1 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("touch-release frame must emit exactly one event");
+    }
+    let events = drain(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Key, crate::evdev::key::BTN_TOUCH, 0)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_PRESSURE)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("hysteresis release must not re-report pressure");
+    }
+
+    // Frame 3: both slots release, count drops to 0, pressure 0.
+    let _ = state.dispatch_frame_with_tail(
+        &node,
+        &[upd(0, false, 7, 100, 200), upd(1, false, 9, 300, 400)],
+        false,
+        false,
+        false,
+        Some(MtFrameTail {
+            pressure: Some(0),
+            tool_finger_count: Some(0),
+            touch: Some(false),
+            primary: None,
+        }),
+    );
+    let events = drain(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_PRESSURE, 0)
+        || !has(EventType::Key, crate::btn::BTN_TOOL_TRIPLETAP, 0)
+        || events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && (e.code == abs::ABS_X || e.code == abs::ABS_Y))
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("lift frame must release pressure and tool keys in one SYN");
+    }
+    ROUTER.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("input/evdev", smoke_evdev_mt_frame_tail_overrides);
+
 // ── 5. Reader blocking-wait future yields when an event arrives ────────────────
 
 fn smoke_evdev_reader_wait_future_resolves() -> TestResult {
