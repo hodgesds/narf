@@ -122,7 +122,10 @@ All code is derived strictly from the references below.
   `ABS_MT_POSITION_X/Y` / `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` /
   `ABS_MT_DISTANCE` (emitted on change, 0 = touching, 1 = hovering,
   only for producers whose class carries the `HOVERING` quirk;
-  the axis is declared 0..=1), single-touch
+  the axis is declared 0..=1) / `ABS_MT_TOOL_TYPE` (emitted on a
+  new contact and on a tool change, only when the update carries a
+  tool type and the node declares the axis, range 0..=`MT_TOOL_MAX`),
+  single-touch
   `ABS_X`/`ABS_Y` + `BTN_TOUCH` compatibility following the primary
   slot, integrated-button edges, and exactly one `SYN_REPORT` per
   non-empty frame. Touchpad nodes declare `BTN_TOOL_FINGER` and supported
@@ -140,6 +143,15 @@ All code is derived strictly from the references below.
   count (the pad-reported count, which may exceed the live slot
   count). `dispatch_frame` is the no-tail form with the standing
   rules. A tail field left `None` keeps its standing rule.
+- `mt`: multi-touch slot-protocol constants (Linux
+  `include/linux/input/mt.h` +
+  `include/uapi/linux/input-event-codes.h`, torvalds/linux
+  v7.4-rc5): `TRKID_MAX` 0xffff (`input_mt_new_trkid`:
+  `trkid++ & TRKID_MAX`), `MT_TOOL_FINGER` 0 / `MT_TOOL_PEN` 1 /
+  `MT_TOOL_PALM` 2 / `MT_TOOL_MAX` 0x0f. `MtContactUpdate.tool_type`
+  carries the per-contact tool (`Some` when the producer
+  distinguishes it, `None` otherwise — the emitter then sends
+  nothing for the axis).
 - The ALPS PS/2 producer does not use the MT emitter's
   integrated buttons: it passes `(false, false)` for the
   frame's primary/secondary buttons and owns the pad +

@@ -8939,6 +8939,245 @@ fn smoke_rmi4_pump_twelve_contacts() -> TestResult {
 }
 kernel_test_in!("drivers/input/rmi4", smoke_rmi4_pump_twelve_contacts);
 
+/// Issue #2849: tracking ids are monotonic per new contact
+/// (Linux `input_mt_new_trkid`), never the slot index — a
+/// re-touch on the same slot gets a fresh id — and every active
+/// slot reports `ABS_MT_TOOL_TYPE=MT_TOOL_FINGER` with the
+/// finger-count keys following the live count.
+fn smoke_rmi4_pump_tracking_ids_fresh_after_release() -> TestResult {
+    use crate::rmi4_core::{Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{
+        __reset_global_ring_for_test, abs, btn,
+        evdev::{EventType, ROUTER},
+        init_global_ring, mt, pop_touch, AxisInfo, TouchState,
+    };
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let mut caps = narf_input::evdev::DeviceCaps::new();
+    caps.add_abs_info(
+        abs::ABS_MT_TOOL_TYPE,
+        AxisInfo {
+            min: 0,
+            max: mt::MT_TOOL_MAX,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        },
+    );
+    caps.add_key(btn::BTN_TOOL_FINGER);
+    caps.add_key(btn::BTN_TOOL_DOUBLETAP);
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        TestResult::Fail(msg)
+    };
+    let mut pump = Rmi4PumpState::new();
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 1000,
+        y_min: 0,
+        y_max: 1000,
+    };
+    let contact = |x: i32, y: i32| Rmi4Contact {
+        present: true,
+        x,
+        y,
+        pressure: 10,
+    };
+    let absent = Rmi4Contact {
+        present: false,
+        x: 0,
+        y: 0,
+        pressure: 0,
+    };
+    let drain = || {
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        events
+    };
+    let has = |events: &alloc::vec::Vec<narf_input::evdev::EvdevEvent>,
+               type_: EventType,
+               code: u16,
+               value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+
+    // Frame 1: finger down on slot 0 — first id is 0, tool type
+    // finger, one-finger key down.
+    pump.pump_contacts(
+        Some(&node),
+        &[contact(100, 200)],
+        Some((false, false, false)),
+        bounds,
+    );
+    match pop_touch() {
+        Some(t) if t.slot == 0 && t.tracking_id == Some(0) && t.state == TouchState::Down => {}
+        _ => return fail(id, "first touch must be Down with tracking id 0"),
+    }
+    let events = drain();
+    if !has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+        || !has(
+            &events,
+            EventType::Abs,
+            abs::ABS_MT_TOOL_TYPE,
+            mt::MT_TOOL_FINGER,
+        )
+        || !has(&events, EventType::Key, btn::BTN_TOOL_FINGER, 1)
+    {
+        return fail(
+            id,
+            "down frame must report id 0, TOOL_TYPE finger, BTN_TOOL_FINGER",
+        );
+    }
+
+    // Frame 2: the same finger moves — it keeps id 0, and neither
+    // the id nor the tool type is re-reported.
+    pump.pump_contacts(
+        Some(&node),
+        &[contact(150, 260)],
+        Some((false, false, false)),
+        bounds,
+    );
+    match pop_touch() {
+        Some(t) if t.tracking_id == Some(0) && t.state == TouchState::Move => {}
+        _ => return fail(id, "held finger must keep tracking id 0"),
+    }
+    let events = drain();
+    if events.iter().any(|e| {
+        e.type_ == EventType::Abs
+            && (e.code == abs::ABS_MT_TRACKING_ID || e.code == abs::ABS_MT_TOOL_TYPE)
+    }) {
+        return fail(id, "move frame must not re-report id or tool type");
+    }
+
+    // Frame 3: a second finger lands on slot 1 — fresh id 1,
+    // two-finger key down.
+    pump.pump_contacts(
+        Some(&node),
+        &[contact(150, 260), contact(400, 500)],
+        Some((false, false, false)),
+        bounds,
+    );
+    match pop_touch() {
+        Some(t) if t.slot == 1 && t.tracking_id == Some(1) && t.state == TouchState::Down => {}
+        _ => return fail(id, "second touch must be Down on slot 1 with tracking id 1"),
+    }
+    let events = drain();
+    if !has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
+        || !has(&events, EventType::Key, btn::BTN_TOOL_DOUBLETAP, 1)
+    {
+        return fail(id, "second finger must report id 1 and BTN_TOOL_DOUBLETAP");
+    }
+
+    // Frame 4: slot 0 lifts while slot 1 stays — the release
+    // carries id 0, the count drops back to one finger.
+    pump.pump_contacts(
+        Some(&node),
+        &[absent, contact(400, 500)],
+        Some((false, false, false)),
+        bounds,
+    );
+    match pop_touch() {
+        Some(t) if t.slot == 0 && t.tracking_id == Some(0) && t.state == TouchState::Up => {}
+        _ => return fail(id, "lift must be Up on slot 0 with tracking id 0"),
+    }
+    let events = drain();
+    if !has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, -1)
+        || !has(&events, EventType::Key, btn::BTN_TOOL_FINGER, 1)
+    {
+        return fail(id, "lift must release id 0 and restore BTN_TOOL_FINGER");
+    }
+
+    // Frame 5: a new finger lands on slot 0 — a FRESH id (2),
+    // never the released contact's id 0.
+    pump.pump_contacts(
+        Some(&node),
+        &[contact(100, 200), contact(400, 500)],
+        Some((false, false, false)),
+        bounds,
+    );
+    match pop_touch() {
+        Some(t) if t.slot == 0 && t.tracking_id == Some(2) && t.state == TouchState::Down => {}
+        _ => return fail(id, "re-touch on slot 0 must get fresh tracking id 2"),
+    }
+    let events = drain();
+    if !has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 2) {
+        return fail(id, "re-touch must report tracking id 2");
+    }
+    ROUTER.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_pump_tracking_ids_fresh_after_release
+);
+
+/// Issue #2849: the monotonic counter wraps at Linux
+/// `TRKID_MAX` (0xffff) — `trkid++ & TRKID_MAX` — so ids stay
+/// in range forever instead of growing past the axis maximum.
+fn smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max() -> TestResult {
+    use crate::rmi4_core::{Rmi4Contact, Rmi4PumpBounds, Rmi4PumpState};
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    let mut pump = Rmi4PumpState::new();
+    pump.__set_next_trkid_for_test(0xfffe);
+    let bounds = Rmi4PumpBounds {
+        x_min: 0,
+        x_max: 1000,
+        y_min: 0,
+        y_max: 1000,
+    };
+    let contact = Rmi4Contact {
+        present: true,
+        x: 100,
+        y: 200,
+        pressure: 10,
+    };
+    let absent = Rmi4Contact {
+        present: false,
+        x: 0,
+        y: 0,
+        pressure: 0,
+    };
+    let down_id = |pump: &mut Rmi4PumpState| -> Option<i32> {
+        pump.pump_contacts(None, &[contact], Some((false, false, false)), bounds);
+        pop_touch().and_then(|t| t.tracking_id)
+    };
+    let lift = |pump: &mut Rmi4PumpState| {
+        pump.pump_contacts(None, &[absent], Some((false, false, false)), bounds);
+        let _ = pop_touch();
+    };
+    if down_id(&mut pump) != Some(0xfffe) {
+        return TestResult::Fail("first touch must get tracking id 0xfffe");
+    }
+    lift(&mut pump);
+    if down_id(&mut pump) != Some(0xffff) {
+        return TestResult::Fail("second touch must get tracking id 0xffff (TRKID_MAX)");
+    }
+    lift(&mut pump);
+    if down_id(&mut pump) != Some(0x0000) {
+        return TestResult::Fail("third touch must wrap to tracking id 0x0000");
+    }
+    // The wrapped id is a live contact, not a stale slot: a move
+    // keeps it.
+    pump.pump_contacts(None, &[contact], Some((false, false, false)), bounds);
+    match pop_touch() {
+        Some(t) if t.tracking_id == Some(0x0000) && t.state == TouchState::Move => {}
+        _ => return TestResult::Fail("wrapped id must survive a move frame"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/rmi4",
+    smoke_rmi4_pump_tracking_ids_wrap_at_trkid_max
+);
+
 /// Linux `flip_y` (issue #2789): `y = max_y - y` against the
 /// decoded sensor maximum — the top edge maps to 0, the bottom
 /// edge maps to `max_y`, and a mid-panel contact is mirrored,

@@ -43,6 +43,7 @@ use core::fmt::Write as _;
 use narf_input::evdev::key::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT};
 use narf_input::{
     evdev::{dispatch_pointer_to_node, key, DeviceNode, MtContactUpdate, MtEvdevState},
+    mt::{MT_TOOL_FINGER, TRKID_MAX},
     push_global, InputEvent, PointerButtons, PointerEvent, TouchEvent, TouchState,
 };
 
@@ -2471,10 +2472,21 @@ pub struct Rmi4PumpBounds {
 /// `new_with_slots` with the probe's advertised count (issue
 /// #2787); the `new` default covers callers that never see a
 /// probe (Elan, tests).
+///
+/// Tracking ids are monotonic per new contact (Linux
+/// `input_mt_new_trkid`: `trkid++ & TRKID_MAX`, issue #2849):
+/// a slot that goes live gets a fresh id, a slot that stays live
+/// keeps its id, and a re-touch never reuses the previous
+/// contact's id — libinput can then tell "same finger lifted
+/// and put down again" from "finger held".
 #[derive(Debug)]
 pub struct Rmi4PumpState {
     slots: Vec<bool>,
     last_pos: Vec<(i32, i32)>,
+    /// Live tracking id per slot (`None` while the slot is empty).
+    trkids: Vec<Option<i32>>,
+    /// Next tracking id to issue (Linux `input_mt_new_trkid`).
+    next_trkid: i32,
     evdev: MtEvdevState,
     last_buttons: (bool, bool, bool),
 }
@@ -2512,9 +2524,26 @@ impl Rmi4PumpState {
         Self {
             slots: alloc::vec![false; slots],
             last_pos: alloc::vec![(0, 0); slots],
+            trkids: alloc::vec![None; slots],
+            next_trkid: 0,
             evdev: MtEvdevState::new(slots),
             last_buttons: (false, false, false),
         }
+    }
+
+    /// Issue the next tracking id (Linux `input_mt_new_trkid`,
+    /// `drivers/input/input-mt.c`: `trkid++ & TRKID_MAX`).
+    fn new_trkid(&mut self) -> i32 {
+        let id = self.next_trkid & TRKID_MAX;
+        self.next_trkid = (self.next_trkid + 1) & TRKID_MAX;
+        id
+    }
+
+    /// Test-only: seed the next tracking id to issue, so the
+    /// `TRKID_MAX` wrap is reachable without 64 Ki contacts.
+    #[doc(hidden)]
+    pub fn __set_next_trkid_for_test(&mut self, id: i32) {
+        self.next_trkid = id & TRKID_MAX;
     }
 
     /// Number of slots this pump tracks.
@@ -2544,14 +2573,19 @@ impl Rmi4PumpState {
         for (i, c) in contacts.iter().enumerate().take(self.slots.len()) {
             let slot = i as u8;
             if c.present {
-                let state = if self.slots[i] {
-                    TouchState::Move
+                // A slot that goes live gets a fresh monotonic id;
+                // a slot that stays live keeps its id (Linux
+                // `input_mt_report_slot_state`, issue #2849) — the
+                // slot index is never the tracking id.
+                let (state, trkid) = if self.slots[i] {
+                    (TouchState::Move, self.trkids[i].unwrap_or(0))
                 } else {
-                    TouchState::Down
+                    (TouchState::Down, self.new_trkid())
                 };
+                self.trkids[i] = Some(trkid);
                 let _ = push_global(InputEvent::Touch(TouchEvent {
                     slot,
-                    tracking_id: Some(i as i32),
+                    tracking_id: Some(trkid),
                     id: i as u16,
                     x: TouchEvent::normalise_axis(c.x, bounds.x_min, bounds.x_max) as i32,
                     y: TouchEvent::normalise_axis(c.y, bounds.y_min, bounds.y_max) as i32,
@@ -2562,21 +2596,27 @@ impl Rmi4PumpState {
                 updates.push(MtContactUpdate {
                     slot: i,
                     active: true,
-                    tracking_id: i as i32,
+                    tracking_id: trkid,
                     x: c.x,
                     y: c.y,
                     pressure: Some(c.pressure),
                     touch_major: None,
                     distance: None,
+                    tool_type: Some(MT_TOOL_FINGER),
                 });
                 self.slots[i] = true;
                 self.last_pos[i] = (c.x, c.y);
                 pushed += 1;
             } else if self.slots[i] {
                 let (lx, ly) = self.last_pos[i];
+                // The release carries the contact's own id (not
+                // the slot index); the slot's id is forgotten so
+                // the next touch on this slot gets a fresh one.
+                let trkid = self.trkids[i].unwrap_or(0);
+                self.trkids[i] = None;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
                     slot,
-                    tracking_id: Some(i as i32),
+                    tracking_id: Some(trkid),
                     id: i as u16,
                     x: TouchEvent::normalise_axis(lx, bounds.x_min, bounds.x_max) as i32,
                     y: TouchEvent::normalise_axis(ly, bounds.y_min, bounds.y_max) as i32,
@@ -2587,12 +2627,13 @@ impl Rmi4PumpState {
                 updates.push(MtContactUpdate {
                     slot: i,
                     active: false,
-                    tracking_id: i as i32,
+                    tracking_id: trkid,
                     x: lx,
                     y: ly,
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 });
                 self.slots[i] = false;
                 pushed += 1;

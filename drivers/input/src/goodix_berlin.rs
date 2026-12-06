@@ -723,6 +723,7 @@ impl BerlinSink for BerlinEvdevSink {
                 pressure: None,
                 touch_major: Some(c.w as i32),
                 distance: None,
+                tool_type: None,
             });
         }
         for (slot, prev) in self.prev.iter().enumerate() {
@@ -736,6 +737,7 @@ impl BerlinSink for BerlinEvdevSink {
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 });
             }
         }

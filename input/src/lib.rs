@@ -846,6 +846,25 @@ pub mod abs {
     pub const ABS_CNT: u16 = 0x40;
 }
 
+/// Multi-touch slot-protocol constants (Linux `drivers/input/input-mt.c`
+/// + `include/linux/input/mt.h` + `include/uapi/linux/input-event-codes.h`,
+/// torvalds/linux v7.4-rc5).
+pub mod mt {
+    /// Largest tracking id (`TRKID_MAX`, `include/linux/input/mt.h`):
+    /// `input_mt_new_trkid` issues `trkid++ & TRKID_MAX`, so ids wrap
+    /// at 0xffff and a re-touch never reuses the previous contact's id.
+    pub const TRKID_MAX: i32 = 0xffff;
+    /// Finger tool (`MT_TOOL_FINGER`, `include/uapi/linux/input-event-codes.h`).
+    pub const MT_TOOL_FINGER: i32 = 0x00;
+    /// Pen tool (`MT_TOOL_PEN`).
+    pub const MT_TOOL_PEN: i32 = 0x01;
+    /// Palm tool (`MT_TOOL_PALM`).
+    pub const MT_TOOL_PALM: i32 = 0x02;
+    /// Largest tool-type value (`MT_TOOL_MAX`): the `ABS_MT_TOOL_TYPE`
+    /// axis range drivers declare.
+    pub const MT_TOOL_MAX: i32 = 0x0f;
+}
+
 /// Tagged-union of every event a driver can emit.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum InputEvent {
