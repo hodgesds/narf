@@ -13362,6 +13362,112 @@ kernel_test_in!(
     smoke_i8042_pm_resume_drops_partial_mouse_packet
 );
 
+fn smoke_i8042_mouse_resume_outcome() -> TestResult {
+    // Issue #2840: the pure resume decision — Keep only when
+    // the bring-up succeeded and the re-negotiated pair matches
+    // the pre-suspend pair; anything else rescans (Linux fails
+    // the reconnect on a type mismatch and disconnects + rescans
+    // on any reconnect failure).
+    use crate::i8042_mouse::{resume_outcome, ResumeOutcome};
+    use crate::psmouse::{PsmouseHardware, PsmouseProtocol};
+    let elan = (PsmouseHardware::Elantech, PsmouseProtocol::Elantech);
+    let std = (PsmouseHardware::Generic, PsmouseProtocol::Standard);
+    let imps = (PsmouseHardware::Generic, PsmouseProtocol::IntelliMouse);
+    if resume_outcome(true, elan, elan) != ResumeOutcome::Keep {
+        return TestResult::Fail("same Elantech pair after a good bring-up must Keep");
+    }
+    if resume_outcome(true, std, imps) != ResumeOutcome::Rescan {
+        return TestResult::Fail("Standard -> IntelliMouse after a good bring-up must Rescan");
+    }
+    if resume_outcome(true, elan, std) != ResumeOutcome::Rescan {
+        return TestResult::Fail("Elantech -> Standard after a good bring-up must Rescan");
+    }
+    if resume_outcome(false, elan, elan) != ResumeOutcome::Rescan {
+        return TestResult::Fail("failed bring-up must Rescan even with an unchanged pair");
+    }
+    if resume_outcome(false, std, imps) != ResumeOutcome::Rescan {
+        return TestResult::Fail("failed bring-up with a changed pair must Rescan");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_i8042_mouse_resume_outcome);
+
+fn smoke_i8042_mouse_wake_arm_disarm_balanced() -> TestResult {
+    // Issue #2840: the AUX wake arm/disarm pair must keep the
+    // `enable_irq_wake` depth balanced — a second arm without a
+    // resume is a no-op, and a disarm without an arm touches
+    // nothing. The routed vector is seeded into the routing
+    // atomic (saved + restored) so the test does not depend on
+    // the harness boot having routed IRQ 12.
+    use crate::i8042_mouse;
+    use core::sync::atomic::Ordering;
+    i8042_mouse::__reset_for_test();
+    let atom = &narf_input::I8042_MOUSE_IRQ_VECTOR;
+    let saved = atom.load(Ordering::Acquire);
+    atom.store(200, Ordering::Release);
+    let mut fail: Option<&'static str> = None;
+    i8042_mouse::disarm_wake_after_resume();
+    if narf_interrupts::wake::wake_armed(200) {
+        fail = Some("disarm without an arm must not arm the vector");
+    }
+    i8042_mouse::arm_wake_for_suspend();
+    if !narf_interrupts::wake::wake_armed(200) || i8042_mouse::__wake_armed_vector_for_test() != 200
+    {
+        fail = Some("arm must arm the routed IRQ-12 vector");
+    }
+    // Second arm: still depth 1, not 2.
+    i8042_mouse::arm_wake_for_suspend();
+    i8042_mouse::disarm_wake_after_resume();
+    if narf_interrupts::wake::wake_armed(200) || i8042_mouse::__wake_armed_vector_for_test() != 0 {
+        fail = Some("one disarm must drop the wake depth (a double-arm would leave it armed)");
+    }
+    // Second disarm: still disarmed.
+    i8042_mouse::disarm_wake_after_resume();
+    if narf_interrupts::wake::wake_armed(200) {
+        fail = Some("second disarm must stay disarmed");
+    }
+    atom.store(saved, Ordering::Release);
+    i8042_mouse::__reset_for_test();
+    match fail {
+        Some(message) => TestResult::Fail(message),
+        None => TestResult::Pass,
+    }
+}
+kernel_test_in!("drivers/input", smoke_i8042_mouse_wake_arm_disarm_balanced);
+
+fn smoke_i8042_mouse_wakeup_event_counted_when_configured() -> TestResult {
+    // Issue #2840: an AUX byte records a wakeup event only
+    // while a wakeup source is configured (Linux
+    // `pm_wakeup_event` is a no-op without an attached source).
+    use crate::i8042_mouse;
+    use core::sync::atomic::Ordering;
+    i8042_mouse::__reset_for_test();
+    let atom = &narf_input::I8042_MOUSE_IRQ_VECTOR;
+    let saved = atom.load(Ordering::Acquire);
+    atom.store(0, Ordering::Release);
+    i8042_mouse::note_input_wakeup_event();
+    let mut fail: Option<&'static str> = None;
+    if i8042_mouse::__wakeup_event_count_for_test() != 0 {
+        fail = Some("wakeup event without a configured source must not count");
+    }
+    atom.store(200, Ordering::Release);
+    i8042_mouse::note_input_wakeup_event();
+    i8042_mouse::note_input_wakeup_event();
+    if i8042_mouse::__wakeup_event_count_for_test() != 2 {
+        fail = Some("two AUX bytes with a configured source must count two wakeup events");
+    }
+    atom.store(saved, Ordering::Release);
+    i8042_mouse::__reset_for_test();
+    match fail {
+        Some(message) => TestResult::Fail(message),
+        None => TestResult::Pass,
+    }
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_wakeup_event_counted_when_configured
+);
+
 fn smoke_i8042_led_sink_wired_from_core_dispatch() -> TestResult {
     use crate::i8042;
     use narf_input::evdev::{key, led, DeviceCaps, EvdevEvent, EventType, ROUTER};
@@ -13422,11 +13528,11 @@ mod psmouse_smokes {
         alps_info, decode_elantech_v1, decode_elantech_v2, decode_elantech_v3, decode_elantech_v4,
         decode_synaptics_newabs, decode_synaptics_oldabs, elantech_dmi_has_middle_button,
         elantech_has_middle_button, elantech_hw_version, elantech_info, elantech_is_debounce_v2,
-        elantech_is_signature_valid, elantech_new_ic_smbus_host_notify, elantech_packet_check_v1,
-        elantech_packet_check_v2, elantech_packet_check_v3, elantech_packet_check_v4,
-        negotiate_protocol, synaptics_invert_y, synaptics_validate_byte, ElantechPacket,
-        ElantechState, Ps2Transport, PsmouseHardware, PsmouseProtocol, PsmouseRecovery,
-        PsmouseState, RecoveryRequest, SynapticsPktType,
+        elantech_is_signature_valid, elantech_needs_reenable, elantech_new_ic_smbus_host_notify,
+        elantech_packet_check_v1, elantech_packet_check_v2, elantech_packet_check_v3,
+        elantech_packet_check_v4, negotiate_protocol, synaptics_invert_y, synaptics_validate_byte,
+        ElantechPacket, ElantechState, NegotiateMode, Ps2Transport, PsmouseHardware,
+        PsmouseProtocol, PsmouseRecovery, PsmouseState, RecoveryRequest, SynapticsPktType,
     };
 
     /// Fake PS/2 device: records every byte sent, replays canned
@@ -13873,7 +13979,7 @@ mod psmouse_smokes {
         i8042_mouse::__reset_for_test();
         let mut fake = FakePs2::new(&[0; 9]);
         fake.trackpoint = Some([3, 0x63]);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         let mut expected = probe_prefix_sent();
         expected.pop(); // TrackPoint claims before the fallback RESET_DIS + FF reset.
         expected.pop();
@@ -13985,7 +14091,7 @@ mod psmouse_smokes {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA, 0x00, 0x03, 0x00, 0x03,
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Generic {
             return TestResult::Fail("plain mouse must not detect vendor hardware");
         }
@@ -14026,7 +14132,7 @@ mod psmouse_smokes {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA, 0x00, 0x03, 0x04,
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Generic || proto != PsmouseProtocol::ExplorerTilt {
             return TestResult::Fail("ID 0x04 after 200/200/80 must negotiate ExplorerTilt");
         }
@@ -14060,7 +14166,7 @@ mod psmouse_smokes {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA, 0x00, 0x00, 0x00, 0x00,
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Generic || proto != PsmouseProtocol::Standard {
             return TestResult::Fail("ID 0x00 everywhere must fall back to Standard");
         }
@@ -14084,7 +14190,7 @@ mod psmouse_smokes {
             0x00, 0x47, 0x00, 0x00, 0x00, 0x00, 0xAA, 0x00, 0x03, 0x00, 0x03,
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Synaptics {
             return TestResult::Fail("GETINFO byte 0x47 must detect Synaptics");
         }
@@ -14179,7 +14285,7 @@ mod psmouse_smokes {
         ];
         replies.extend_from_slice(&ALPS_V3_ENABLE_REPLIES);
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Alps {
             return TestResult::Fail("E6/E7/EC reports must negotiate ALPS hardware");
         }
@@ -14260,7 +14366,7 @@ mod psmouse_smokes {
             0x00, 0x00, // GETID pair (9→8-byte switch)
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::AlpsV4 {
             return TestResult::Fail("v4 pad must negotiate the 8-byte ALPS protocol");
         }
@@ -14330,7 +14436,7 @@ mod psmouse_smokes {
             0x73, 0x03, 0x28, // command-mode entry
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
             return TestResult::Fail("v8 pad must negotiate the 6-byte ALPS protocol");
         }
@@ -14394,7 +14500,7 @@ mod psmouse_smokes {
             0x00, 0x00, 0x00, // GETIDs (plain mouse)
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Alps {
             return TestResult::Fail("failed ALPS enablement must keep hw == Alps");
         }
@@ -14448,14 +14554,23 @@ mod psmouse_smokes {
         let mut first = replies.clone();
         first.extend_from_slice(&ALPS_V3_ENABLE_REPLIES);
         let mut fake = FakePs2::new(&first);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
             return TestResult::Fail("first ALPS negotiate must claim the pad");
         }
         let mut second = replies.clone();
         second.extend_from_slice(&ALPS_V3_ENABLE_REPLIES);
         let mut fake = FakePs2::new(&second);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        // Second run models the resume re-entry: a reconnect
+        // negotiation (empty DMI here — no N24 cycle on a
+        // non-Elantech pad) must re-enter absolute mode again.
+        let (hw, proto) = negotiate_protocol(
+            &mut fake,
+            NegotiateMode::Reconnect {
+                dmi_vendor: "",
+                dmi_product: "",
+            },
+        );
         if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
             return TestResult::Fail("second ALPS negotiate must re-enter absolute mode");
         }
@@ -14598,7 +14713,7 @@ mod psmouse_smokes {
             0x54, 0x00, 0x00, // Reg 0x10 read-back
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
             return TestResult::Fail("Elantech v2 pad must negotiate Elantech");
         }
@@ -14661,7 +14776,7 @@ mod psmouse_smokes {
             0x00, 0x00, 0x00, // GETIDs
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Generic || proto != PsmouseProtocol::Standard {
             return TestResult::Fail("standard mouse must fall back to Standard, not Elantech");
         }
@@ -14693,7 +14808,7 @@ mod psmouse_smokes {
             0x00, 0x00, 0x00, // GETIDs
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Generic || proto != PsmouseProtocol::Standard {
             return TestResult::Fail("zero-major firmware must fall back to Standard");
         }
@@ -14725,7 +14840,7 @@ mod psmouse_smokes {
             0x00, 0x00, 0x00, // GETIDs
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Generic || proto != PsmouseProtocol::Standard {
             return TestResult::Fail("rate-valued firmware must fall back to Standard");
         }
@@ -14758,7 +14873,7 @@ mod psmouse_smokes {
             0x34, 0xB0, 0x20, // FW ID query (1200x800)
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
             return TestResult::Fail("Elantech v4 pad must negotiate Elantech");
         }
@@ -14800,6 +14915,121 @@ mod psmouse_smokes {
         smoke_psmouse_elantech_detect_v4_knock
     );
 
+    fn smoke_psmouse_elantech_needs_reenable_dmi() -> TestResult {
+        // Linux `elantech_needs_reenable` (issue #2840): exactly
+        // one DMI entry — LENOVO / 81AF (the N24). Substring
+        // match, mirroring Linux `DMI_MATCH` as NARF uses it.
+        if !elantech_needs_reenable("LENOVO", "81AF") {
+            return TestResult::Fail("LENOVO/81AF must need the re-enable cycle");
+        }
+        if !elantech_needs_reenable("LENOVO", "81AF-1234") {
+            return TestResult::Fail("product substring must match (81AF-1234)");
+        }
+        if elantech_needs_reenable("Dell Inc.", "81AF") {
+            return TestResult::Fail("non-Lenovo vendor must not match");
+        }
+        if elantech_needs_reenable("LENOVO", "ThinkPad X1 Carbon") {
+            return TestResult::Fail("non-81AF product must not match");
+        }
+        if elantech_needs_reenable("", "") {
+            return TestResult::Fail("empty DMI (no SMBIOS table) must not match");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_needs_reenable_dmi
+    );
+
+    fn smoke_psmouse_elantech_reconnect_runs_n24_cycle() -> TestResult {
+        // Issue #2840: on a resume reconnect whose DMI matches
+        // LENOVO/81AF, an Elantech v4 pad gets the N24
+        // disable/enable cycle (0xF5, 0xF4) after its info
+        // queries and before the absolute-mode writes (Linux
+        // `elantech_reconnect`). Same v4 reply script as
+        // `smoke_psmouse_elantech_detect_v4_knock`.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x00, // ALPS E6 GETINFO
+            0x3C, 0x03, 0xC8, // Elantech magic knock
+            0x46, 0x0F, 0x02, // FW version query
+            0x00, 0x18, 0x0C, // Capabilities query (24 traces)
+            0x00, 0x00, 0x00, // Sample query
+            0x34, 0xB0, 0x20, // FW ID query (1200x800)
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(
+            &mut fake,
+            NegotiateMode::Reconnect {
+                dmi_vendor: "LENOVO",
+                dmi_product: "81AF",
+            },
+        );
+        if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+            return TestResult::Fail("Elantech v4 pad must negotiate Elantech on reconnect");
+        }
+        if elantech_info().map(|i| i.hw_version) != Some(4) {
+            return TestResult::Fail("Elantech v4 info must be recorded after reconnect");
+        }
+        if !fake.replies.is_empty() {
+            return TestResult::Fail("reconnect negotiate did not consume all replies");
+        }
+        let mut want = probe_prefix_sent();
+        want.pop();
+        want.pop();
+        want.extend_from_slice(&sliced_cmd(0x01));
+        want.push(0xE9);
+        want.extend_from_slice(&[0xF8, 0x02, 0xE9]);
+        want.extend_from_slice(&[0xF8, 0x03, 0xE9]);
+        want.extend_from_slice(&[0xF8, 0x00, 0xE9]);
+        // N24 cycle: DISABLE (0xF5) then ENABLE (0xF4), between
+        // the info queries and the absolute-mode writes.
+        want.extend_from_slice(&[0xF5, 0xF4]);
+        want.extend_from_slice(&[0xF8, 0x00, 0xF8, 0x07, 0xF8, 0x00, 0xF8, 0x01, 0xE6]);
+        if fake.sent != want {
+            return TestResult::Fail("N24 cycle must sit between queries and absolute-mode writes");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_reconnect_runs_n24_cycle
+    );
+
+    fn smoke_psmouse_elantech_reconnect_skips_n24_cycle_off_dmi() -> TestResult {
+        // Issue #2840: the N24 cycle is DMI-gated — a reconnect
+        // on any other machine negotiates exactly like a probe
+        // (no 0xF5/0xF4 pair on the wire). Same v4 reply script.
+        let replies = [
+            0x00, 0x00, 0x00, // Synaptics GETINFO
+            0x00, 0x00, 0x00, // ALPS E6 GETINFO
+            0x3C, 0x03, 0xC8, // Elantech magic knock
+            0x46, 0x0F, 0x02, // FW version query
+            0x00, 0x18, 0x0C, // Capabilities query (24 traces)
+            0x00, 0x00, 0x00, // Sample query
+            0x34, 0xB0, 0x20, // FW ID query (1200x800)
+        ];
+        let mut fake = FakePs2::new(&replies);
+        let (hw, proto) = negotiate_protocol(
+            &mut fake,
+            NegotiateMode::Reconnect {
+                dmi_vendor: "Dell Inc.",
+                dmi_product: "XPS 13 9300",
+            },
+        );
+        if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::Elantech {
+            return TestResult::Fail("Elantech v4 pad must negotiate Elantech on reconnect");
+        }
+        if fake.sent.windows(2).any(|w| w == [0xF5, 0xF4]) {
+            return TestResult::Fail("off-DMI reconnect must not run the N24 cycle");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_psmouse_elantech_reconnect_skips_n24_cycle_off_dmi
+    );
+
     fn smoke_psmouse_elantech_detect_v1_knock() -> TestResult {
         // Elantech v1 pad, firmware 02.00.22 (elantech.rst EF013):
         // sliced register writes (0x10=0x16, 0x11=0x8F) plus a
@@ -14814,7 +15044,7 @@ mod psmouse_smokes {
             0x16, 0x00, 0x00, // Reg 0x10 read-back (absolute bit set)
         ];
         let mut fake = FakePs2::new(&replies);
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Elantech || proto != PsmouseProtocol::ElantechV1 {
             return TestResult::Fail("Elantech v1 pad must negotiate ElantechV1");
         }
@@ -18931,7 +19161,9 @@ mod alps_smokes {
     kernel_test_in!("drivers/input/alps", smoke_i8042_alps_feed_v7_slot_tracking);
 
     fn smoke_i8042_alps_negotiated_feed_v3() -> TestResult {
-        use crate::psmouse::{alps_info, negotiate_protocol, PsmouseHardware, PsmouseProtocol};
+        use crate::psmouse::{
+            alps_info, negotiate_protocol, NegotiateMode, PsmouseHardware, PsmouseProtocol,
+        };
 
         reset_ring_and_mouse();
         // Full v3 reply script, as in
@@ -18947,7 +19179,7 @@ mod alps_smokes {
             0x00, 0x01, 0x59, 0x00, 0x01, 0x62, 0x00,
         ]);
         let mut fake = FakePs2Alps(FakeAlpsTransport::new(&replies));
-        let (hw, proto) = negotiate_protocol(&mut fake);
+        let (hw, proto) = negotiate_protocol(&mut fake, NegotiateMode::Probe);
         if hw != PsmouseHardware::Alps || proto != PsmouseProtocol::Alps {
             return TestResult::Fail("negotiation must claim the v3 pad");
         }

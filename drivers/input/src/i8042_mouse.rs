@@ -185,6 +185,7 @@ use narf_input::{
 };
 
 extern crate alloc;
+use alloc::string::String;
 use alloc::sync::Arc;
 
 use crate::alps::{self, AlpsDecode, AlpsDecoder, AlpsEvent, AlpsFields, AlpsProtocol};
@@ -894,7 +895,7 @@ pub(crate) fn service_alps_reconnect() {
         ALPS.lock().reconnect_pending = true;
         return;
     }
-    let reporting_ok = matches!(enable_mouse_channel(), Ok(true));
+    let reporting_ok = matches!(enable_mouse_channel(true), Ok(true));
     STATE.initialized.store(reporting_ok, Ordering::Release);
     narf_input::I8042_MOUSE_INIT_OK.store(reporting_ok, Ordering::Release);
     ALPS_RECONNECTING.store(false, Ordering::Release);
@@ -975,6 +976,173 @@ pub fn take_wheel_delta() -> (i32, i32) {
 
 pub fn is_initialized() -> bool {
     STATE.initialized.load(Ordering::Acquire)
+}
+
+// ── PS/2 wakeup source (issue #2840) ────────────────────────────────────────
+//
+// Linux `i8042_start` (`drivers/input/serio/i8042.c`, v7.4-rc5)
+// marks every serio port wakeup-capable
+// (`device_set_wakeup_capable(&serio->dev, true)`); suspend arms
+// the ports that may wake (`i8042_pm_suspend`:
+// `enable_irq_wake(irq)` where `device_may_wakeup`), resume
+// disarms them (`i8042_pm_resume`: `disable_irq_wake(irq)`), and
+// every received byte records a wakeup event
+// (`psmouse_receive_byte`: `pm_wakeup_event(&serio->dev, 0)`).
+// The NARF record is the IRQ-12 vector stashed at routing time
+// (`narf_input::I8042_MOUSE_IRQ_VECTOR`, 0 = never routed): a
+// non-zero vector is the configured wakeup source, exactly as
+// `I2cHidWakeup` (`i2c_hid_pm.rs`, issue #2823) records
+// `may_wakeup` + vector for i2c-hid. The keyboard port is out of
+// scope here (atkbd wakeup is its own item).
+
+/// IRQ-12 vector currently armed as a wake source (0 = none).
+/// The stored vector — not a re-read of the routing atomic —
+/// pairs each arm with its own disarm, so a re-route between
+/// suspend and resume cannot unbalance the wake depth (same
+/// shape as `i2c_hid_pm::WAKE_ARMED`).
+static WAKE_ARMED_VECTOR: AtomicU8 = AtomicU8::new(0);
+
+/// Wakeup events recorded on AUX input, this driver's own
+/// wakeup-source record (Linux `struct wakeup_source`'s
+/// `event_count`): one per AUX byte delivered while a wakeup
+/// source is configured. The actual system wake is the armed
+/// vector — a delivery on it during the suspend window latches
+/// `wakeup_pending` (`narf_interrupts::wake::note_delivery`).
+static WAKEUP_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// The AUX port's wakeup vector, if IRQ 12 was routed.
+pub(crate) fn wakeup_vector() -> Option<u8> {
+    match narf_input::I8042_MOUSE_IRQ_VECTOR.load(Ordering::Acquire) {
+        0 => None,
+        vector => Some(vector),
+    }
+}
+
+/// Whether the AUX port is a configured wakeup source: IRQ 12
+/// was routed, so the port is wakeup-capable. Port-level, as in
+/// Linux: `i8042_start` marks the port capable at registration
+/// (`device_set_wakeup_capable`), independent of which device —
+/// if any — is bound behind it. The suspend hook that calls
+/// [`arm_wake_for_suspend`] only runs when a PS/2 device
+/// initialised (`i8042::pm_suspend`), so arming stays scoped to
+/// present hardware; with no routed IRQ there is nothing to arm.
+pub(crate) fn may_wakeup() -> bool {
+    wakeup_vector().is_some()
+}
+
+/// Arm the AUX wake vector for suspend: Linux's PM core arms
+/// wake IRQs at `dpm_suspend_noirq` (`device_wakeup_arm_wake_irqs`
+/// for bus devices, `dev_pm_arm_wake_irq` → `enable_irq_wake`).
+/// Idempotent — a second arm without a resume in between is a
+/// no-op — and best-effort: a vector that cannot arm leaves the
+/// device asleep without wake, but suspend itself still succeeds.
+/// Called from `i8042::pm_suspend`, after the channels are
+/// quiesced.
+pub(crate) fn arm_wake_for_suspend() {
+    if WAKE_ARMED_VECTOR.load(Ordering::Acquire) != 0 || !may_wakeup() {
+        return;
+    }
+    let Some(vector) = wakeup_vector() else {
+        return;
+    };
+    if narf_interrupts::wake::enable_irq_wake(vector).is_ok() {
+        WAKE_ARMED_VECTOR.store(vector, Ordering::Release);
+    }
+}
+
+/// Undo [`arm_wake_for_suspend`]: `disable_irq_wake` for the
+/// vector this suspend armed, and only then — a suspend that
+/// never armed (no mouse, no routed IRQ, or an arm that failed)
+/// touches nothing, so the wake depth stays balanced. Called
+/// from `i8042::pm_resume` before any channel bring-up, as
+/// Linux's `i8042_pm_resume` disarms before the controller
+/// resume.
+pub(crate) fn disarm_wake_after_resume() {
+    let vector = WAKE_ARMED_VECTOR.swap(0, Ordering::AcqRel);
+    if vector != 0 {
+        let _ = narf_interrupts::wake::disable_irq_wake(vector);
+    }
+}
+
+/// Record one input wakeup event (Linux `pm_wakeup_event` in
+/// `psmouse_receive_byte`): called once per AUX byte delivered
+/// on IRQ 12 while a wakeup source is configured. No-op without
+/// a configured source — Linux's `pm_wakeup_event` is a no-op
+/// without an attached source.
+pub(crate) fn note_input_wakeup_event() {
+    if wakeup_vector().is_some() {
+        WAKEUP_EVENTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Test hook: how many input wakeup events have been recorded.
+#[doc(hidden)]
+pub fn __wakeup_event_count_for_test() -> u64 {
+    WAKEUP_EVENTS.load(Ordering::Acquire)
+}
+
+/// Test hook: the vector currently armed as a wake source (0 = none).
+#[doc(hidden)]
+pub fn __wake_armed_vector_for_test() -> u8 {
+    WAKE_ARMED_VECTOR.load(Ordering::Acquire)
+}
+
+/// The resume outcome for one reconnect attempt (issue #2840):
+/// the pure decision behind [`resume`], fixture-testable
+/// without touching the ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeOutcome {
+    /// Bring-up succeeded and the re-negotiated (hardware,
+    /// protocol) pair matches the pre-suspend pair: keep the
+    /// existing evdev registration.
+    Keep,
+    /// Rescan: either the bring-up failed, or it succeeded but
+    /// the device re-negotiated a different (hardware, protocol)
+    /// pair. Linux fails the reconnect in both cases —
+    /// `__psmouse_reconnect` returns -1 on a type mismatch, and
+    /// `serio_reconnect_port` disconnects + rescans
+    /// (`serio_find_driver`) on any reconnect failure — so the
+    /// NARF rescan (re-probe) runs for both. If the rescan's
+    /// probe also fails, the mouse is left deactivated, and a
+    /// later re-probe can retry.
+    Rescan,
+}
+
+/// Pure resume decision (issue #2840): `bringup_ok` is whether
+/// the channel bring-up (after its retry) reported the device,
+/// and the pairs are the pre-suspend and re-negotiated
+/// (hardware, protocol).
+pub(crate) fn resume_outcome(
+    bringup_ok: bool,
+    old: (psmouse::PsmouseHardware, psmouse::PsmouseProtocol),
+    new: (psmouse::PsmouseHardware, psmouse::PsmouseProtocol),
+) -> ResumeOutcome {
+    if bringup_ok && old == new {
+        ResumeOutcome::Keep
+    } else {
+        ResumeOutcome::Rescan
+    }
+}
+
+/// SMBIOS Type-1 manufacturer + product name for the Elantech
+/// N24 DMI check (issue #2840). Empty strings when no SMBIOS
+/// system table was parsed — the N24 predicate then never
+/// matches. Same copy + NUL-trim shape as
+/// `drivers/platform/src/intel_hid.rs::read_dmi`.
+fn read_system_dmi() -> (String, String) {
+    fn smbios_string(bytes: &[u8]) -> String {
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).trim().into()
+    }
+    let mut sys = [narf_firmware_smbios::SmbiosSystem::ZERO];
+    if narf_firmware_smbios::copy_system(&mut sys) > 0 {
+        (
+            smbios_string(&sys[0].manufacturer),
+            smbios_string(&sys[0].product_name),
+        )
+    } else {
+        (String::new(), String::new())
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1118,12 +1286,16 @@ impl Ps2Transport for AuxTransport {
 ///
 /// Shared verbatim by `init()` (steps 1-7) and `resume()` (#770):
 /// resume re-runs exactly this bring-up instead of a second,
-/// drift-prone copy of the sequence.
+/// drift-prone copy of the sequence. `reconnect` selects the
+/// negotiation entry: `false` is a fresh probe
+/// ([`psmouse::NegotiateMode::Probe`]), `true` is a resume
+/// reconnect ([`psmouse::NegotiateMode::Reconnect`], carrying
+/// the machine's DMI for the Elantech N24 cycle — issue #2840).
 ///
 /// Exclusive-access contract (same as `init()`): `i8042::init`
 /// already ran and no other agent is driving the 8042 ports
 /// concurrently.
-fn enable_mouse_channel() -> Result<bool, InitError> {
+fn enable_mouse_channel(reconnect: bool) -> Result<bool, InitError> {
     // A fresh bring-up supersedes any pending ALPS reconnect
     // request (clear it before the step-1 poll below, which
     // would otherwise service it into a nested bring-up).
@@ -1200,7 +1372,23 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         // re-probe that fails must deactivate the decoder, not
         // leave it parsing relative bytes as absolute packets.
         clear_alps_protocol();
-        let (hw, proto) = psmouse::negotiate_protocol(&mut AuxTransport);
+        // The DMI strings must outlive the negotiation call, so
+        // they are read into locals here rather than inside the
+        // mode expression.
+        let (dmi_vendor, dmi_product) = if reconnect {
+            read_system_dmi()
+        } else {
+            (String::new(), String::new())
+        };
+        let mode = if reconnect {
+            psmouse::NegotiateMode::Reconnect {
+                dmi_vendor: &dmi_vendor,
+                dmi_product: &dmi_product,
+            }
+        } else {
+            psmouse::NegotiateMode::Probe
+        };
+        let (hw, proto) = psmouse::negotiate_protocol(&mut AuxTransport, mode);
         psmouse::set_detected(hw, proto);
     }
 
@@ -1357,7 +1545,7 @@ pub unsafe fn init() -> Result<(), InitError> {
 
     // 1-4. Enable AUX, probe/negotiate the device, then enable reporting.
     // Shared with `resume()`; see `enable_mouse_channel`.
-    if !enable_mouse_channel()? {
+    if !enable_mouse_channel(false)? {
         return Err(InitError::Timeout);
     }
     STATE.initialized.store(true, Ordering::Release);
@@ -1822,7 +2010,10 @@ pub(crate) fn alps_bare_mouse_caps(has_trackstick: bool) -> DeviceCaps {
 // (the reset leaves all buttons up; a button still held after
 // resume must re-emit its press edge), then re-run the channel
 // bring-up `init()` used. No-op when the mouse never
-// initialised; the evdev node is NOT re-registered.
+// initialised; the evdev node is NOT re-registered — unless the
+// re-negotiated protocol changed (issue #2840), in which case
+// the node IS re-registered by the rescan, with the new
+// protocol's capabilities.
 
 /// Re-enable the AUX channel after suspend. No-op when the mouse
 /// never initialised.
@@ -1832,6 +2023,30 @@ pub(crate) fn alps_bare_mouse_caps(has_trackstick: bool) -> DeviceCaps {
 /// and re-entered into absolute mode (Linux `alps_reconnect`),
 /// and a pad that no longer answers is deactivated instead of
 /// leaving a stale decoder parsing relative bytes.
+///
+/// Issue #2840 (Linux `psmouse-base.c` / `serio.c` /
+/// `elantech.c`, v7.4-rc5) completes the resume in four ways:
+/// * Protocol-change check: the pre-suspend (hardware, protocol)
+///   pair is snapshotted and compared after the bring-up. A
+///   mismatch fails the reconnect (Linux `__psmouse_reconnect`:
+///   re-negotiated type != old type → `rc = -1`), and the resume
+///   falls back to a full rescan — here [`reprobe`], which drops
+///   the stale evdev registration and re-runs `init()`, so the
+///   node is re-registered with the new protocol's capabilities
+///   instead of silently keeping the old ones.
+/// * Reconnect retry: a failed bring-up is retried once, the
+///   synchronous analogue of Linux `serio_resume` queuing a full
+///   reconnect to kseriod after a failed fast reconnect; the
+///   rescan below is the last attempt. At most three bring-up
+///   attempts total (attempt + retry + rescan's `init()`).
+/// * N24 cycle: the bring-up runs as a reconnect negotiation,
+///   so an Elantech pad on a matching DMI machine gets the
+///   disable/enable cycle before absolute-mode re-entry (Linux
+///   `elantech_reconnect`).
+/// * Wakeup: the IRQ-12 wake arm is undone by
+///   `i8042::pm_resume` before this runs (Linux
+///   `i8042_pm_resume`: `disable_irq_wake`); see
+///   [`arm_wake_for_suspend`] / [`disarm_wake_after_resume`].
 pub(crate) fn resume() {
     STATE.phase.store(0, Ordering::Release);
     STATE.rel_dx_acc.store(0, Ordering::Release);
@@ -1849,7 +2064,34 @@ pub(crate) fn resume() {
     if MOUSE_NODE_PTR.load(Ordering::Acquire).is_null() {
         return;
     }
-    let reporting_ok = matches!(enable_mouse_channel(), Ok(true));
+    let old = (psmouse::hardware(), psmouse::protocol());
+    let mut reporting_ok = matches!(enable_mouse_channel(true), Ok(true));
+    if !reporting_ok {
+        // Reconnect retry (issue #2840): one immediate second
+        // attempt — the synchronous analogue of Linux's deferred
+        // kseriod reconnect (`serio_resume` queues
+        // `SERIO_RECONNECT_PORT` after a failed fast reconnect).
+        reporting_ok = matches!(enable_mouse_channel(true), Ok(true));
+    }
+    if resume_outcome(
+        reporting_ok,
+        old,
+        (psmouse::hardware(), psmouse::protocol()),
+    ) == ResumeOutcome::Rescan
+    {
+        // Full rescan (issue #2840): drop the stale evdev
+        // registration and re-run `init()`, which re-registers
+        // the node with the re-negotiated protocol's
+        // capabilities. A rescan whose probe fails leaves the
+        // mouse deactivated (no node, `initialized` clear), so a
+        // later re-probe can retry. At most three bring-up
+        // attempts total (attempt + retry + rescan's `init()`).
+        // SAFETY: same exclusive-port-ownership contract as
+        // `init()` — the device-PM resume path runs on the boot
+        // CPU with other CPUs quiesced and interrupts gated
+        // (see `i8042::pm_resume`).
+        reporting_ok = unsafe { reprobe() }.is_ok();
+    }
     STATE.initialized.store(reporting_ok, Ordering::Release);
     narf_input::I8042_MOUSE_INIT_OK.store(reporting_ok, Ordering::Release);
 }
@@ -3289,6 +3531,9 @@ pub unsafe fn on_irq12() {
     }
     drop(port);
     narf_input::I8042_MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    // Linux `psmouse_receive_byte` records a wakeup event for
+    // every byte delivered to psmouse (issue #2840).
+    note_input_wakeup_event();
 
     feed_byte(byte);
 }
@@ -3339,6 +3584,10 @@ pub fn __reset_for_test() {
     *SYNAPTICS_IMAGE_MT.lock() = psmouse::SynapticsImageMtState::new();
     ALPS.lock().reset();
     ALPS_ACTIVE.store(false, Ordering::Release);
+    // A seeded wake arm must not leak its wake depth into the
+    // next test (same rule as `i2c_hid_pm::__reset_for_test`).
+    disarm_wake_after_resume();
+    WAKEUP_EVENTS.store(0, Ordering::Release);
     psmouse::set_detected(
         psmouse::PsmouseHardware::Generic,
         psmouse::PsmouseProtocol::Standard,

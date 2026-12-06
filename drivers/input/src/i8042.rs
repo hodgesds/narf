@@ -483,11 +483,21 @@ pub(crate) fn pm_suspend() -> Result<(), narf_power::device_pm::DeviceSuspendErr
         return Ok(());
     }
     suspend_channels();
+    // Arm the AUX wake vector (issue #2840): Linux
+    // `i8042_pm_suspend` arms `enable_irq_wake(irq)` for every
+    // port whose device may wake. The keyboard port is out of
+    // scope here (atkbd wakeup is its own item).
+    crate::i8042_mouse::arm_wake_for_suspend();
     Ok(())
 }
 
 /// device-PM resume hook: re-scan + re-enable both channels.
 pub(crate) fn pm_resume() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
+    // Disarm first, as Linux `i8042_pm_resume` disables the wake
+    // IRQs before the controller resume — including on the
+    // early-return path below, so a keyboard bring-up failure
+    // cannot leave the AUX wake depth armed (issue #2840).
+    crate::i8042_mouse::disarm_wake_after_resume();
     resume_decode_state();
     if STATE.initialized.load(Ordering::Acquire) {
         if enable_keyboard_channel().is_err() {
