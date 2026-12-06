@@ -146,27 +146,21 @@ pub fn match_device(vendor: u16, product: u16) -> Option<&'static ElanDeviceMatc
 }
 
 /// Classify a HID device as an Elan vendor-format touchpad for
-/// the bind layers. A table hit returns that row (with its bus +
-/// quirks). Failing that, an Elan VID (`0x04F3`) or an ACPI
-/// `_HID` with the `ELAN` / `ETD` vendor prefix also classifies
-/// as Elan on the I2C-HID bus with no quirks — the Lenovo / Acer
-/// / MSI touchpads that present the same wire format but never
-/// made it into Linux's `elan_devices[]`. Returns `None` for
+/// the bind layers. Table-only (issue #2813): a table hit
+/// returns that row (with its bus + quirks). The old Elan-VID /
+/// `ELAN` / `ETD` ACPI-prefix fallback is gone — Linux
+/// `hid-elan.c` binds its explicit device table, and unlisted
+/// Elan touchpads bind through `hid-multitouch` (the generic
+/// PTP branch), not as vendor-format Elan. Returns `None` for
 /// anything else, so a non-matching device is rejected by the
 /// bind layer instead of being claimed as Elan.
-pub fn classify_device(acpi_hid: &str, vendor: u16, product: u16) -> Option<ElanDeviceMatch> {
-    if let Some(m) = match_device(vendor, product) {
-        return Some(*m);
-    }
-    if vendor == USB_VENDOR_ID_ELAN || acpi_hid.starts_with("ELAN") || acpi_hid.starts_with("ETD") {
-        return Some(ElanDeviceMatch {
-            vendor,
-            product,
-            bus: ElanBus::I2cHid,
-            quirks: ElanQuirks::empty(),
-        });
-    }
-    None
+///
+/// `acpi_hid` is accepted for shape parity with
+/// [`crate::hid_rmi::classify_device`] /
+/// [`crate::hid_goodix::classify_device`] and deliberately
+/// ignored: an ACPI prefix does not identify an Elan device.
+pub fn classify_device(_acpi_hid: &str, vendor: u16, product: u16) -> Option<ElanDeviceMatch> {
+    match_device(vendor, product).copied()
 }
 
 // ── Report IDs ────────────────────────────────────────────────────

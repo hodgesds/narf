@@ -14,6 +14,21 @@ extern crate alloc;
 const GOODIX_REG_COMMAND: u16 = 0x8040;
 const GOODIX_CMD_SOFT_RESET: u8 = 0x01;
 
+/// ACPI `_HID`s Linux's Goodix touchscreen driver binds
+/// (`drivers/input/touchscreen/goodix.c:1533-1538`,
+/// `goodix_acpi_match`, torvalds/linux v7.4-rc5): GDIX1001,
+/// GDIX1002, GDIX1003 and GDX9110. These are direct-I2C
+/// touchscreens, not HID-over-I2C devices — the i2c-hid bind
+/// layer must route them here (issue #2813), never to the PTP
+/// touchpad path.
+pub const GOODIX_TOUCHSCREEN_ACPI_IDS: &[&str] = &["GDIX1001", "GDIX1002", "GDIX1003", "GDX9110"];
+
+/// Whether an ACPI `_HID` belongs to the Goodix touchscreen
+/// driver rather than to i2c-hid.
+pub fn is_goodix_touchscreen(acpi_hid: &str) -> bool {
+    GOODIX_TOUCHSCREEN_ACPI_IDS.contains(&acpi_hid)
+}
+
 #[derive(Debug)]
 pub struct GoodixTouch {
     pub i2c_addr: u16,

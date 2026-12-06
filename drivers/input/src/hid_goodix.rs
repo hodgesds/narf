@@ -181,9 +181,14 @@ pub const GOODIX_RESUME_WAKEUP_DELAY_MS: u64 = 1500;
 
 /// Whether this VID:PID needs the delayed wakeup after resume.
 /// Linux keys the quirk on 27c6:0d42 only
-/// (`i2c-hid-core.c:291-293`).
+/// (`i2c-hid-core.c:291-293` in the cited revision; the
+/// authoritative row now lives in
+/// [`crate::i2c_hid_quirks::I2C_HID_QUIRKS`], issue #2813 —
+/// this helper delegates to that table so there is one source
+/// of truth for the quirk).
 pub fn needs_delayed_wakeup_after_resume(vendor: u16, product: u16) -> bool {
-    vendor == GOODIX_VENDOR_ID && product == GOODIX_0D42
+    crate::i2c_hid_quirks::quirks_for(vendor, product)
+        .contains(crate::i2c_hid_quirks::I2cHidQuirks::DELAY_WAKEUP_AFTER_RESUME)
 }
 
 /// Banner + device-id table load, mirroring

@@ -2449,6 +2449,274 @@ mod i2c_hid_smokes {
         smoke_i2c_hid_reset_retry_repowers_after_failed_reset
     );
 
+    // ── Issue #2813: i2c-hid quirk table + ACPI blacklist ────
+    //
+    // The quirk table is Linux `i2c_hid_quirks[]` (v7.4-rc5) in
+    // full; these fixtures prove the lookup, the reset/input
+    // behaviours it drives, and the ACPI blacklist / Goodix
+    // touchscreen routing that keep non-HID devices out of the
+    // i2c-hid bind path.
+
+    /// `make_descriptor_bytes` with the HID descriptor VID/PID
+    /// replaced — the quirk lookup keys off the descriptor, so
+    /// each quirk fixture stages the VID:PID of a real Linux
+    /// table row.
+    fn make_descriptor_bytes_for(vendor: u16, product: u16) -> Vec<u8> {
+        let mut bytes = make_descriptor_bytes();
+        bytes[20..22].copy_from_slice(&vendor.to_le_bytes());
+        bytes[22..24].copy_from_slice(&product.to_le_bytes());
+        bytes
+    }
+
+    fn smoke_i2c_hid_quirks_table_lookup() -> TestResult {
+        use crate::i2c_hid_quirks::{quirks_for, I2cHidQuirks, I2C_HID_QUIRKS};
+        if I2C_HID_QUIRKS.len() != 13 {
+            return TestResult::Fail("expected the 13 Linux v7.4-rc5 quirk rows");
+        }
+        // Hantick 5288: NO_IRQ_AFTER_RESET + BAD_INPUT_SIZE.
+        let h = quirks_for(0x0911, 0x5288);
+        if !h.contains(I2cHidQuirks::NO_IRQ_AFTER_RESET)
+            || !h.contains(I2cHidQuirks::BAD_INPUT_SIZE)
+        {
+            return TestResult::Fail("Hantick 5288 must carry NO_IRQ_AFTER_RESET + BAD_INPUT_SIZE");
+        }
+        // ITE Legion Y720: BAD_INPUT_SIZE only.
+        let y = quirks_for(0x048d, 0x837a);
+        if !y.contains(I2cHidQuirks::BAD_INPUT_SIZE) || y.contains(I2cHidQuirks::NO_IRQ_AFTER_RESET)
+        {
+            return TestResult::Fail("ITE Legion Y720 must carry BAD_INPUT_SIZE only");
+        }
+        // Raydium 3118, Cirque D0C1, BLTP 7853, ITE Voyo Winpad
+        // A15, ITE Yoga Slim 7X G11 keyboard: NO_IRQ_AFTER_RESET
+        // only.
+        for (vendor, product) in [
+            (0x2386, 0x3118),
+            (0x0488, 0xd0c1),
+            (0x36b6, 0xc001),
+            (0x103c, 0x184f),
+            (0x048d, 0x83db),
+        ] {
+            let q = quirks_for(vendor, product);
+            if !q.contains(I2cHidQuirks::NO_IRQ_AFTER_RESET) || q.0 != 1 {
+                return TestResult::Fail("NO_IRQ_AFTER_RESET row must carry only that bit");
+            }
+        }
+        // Goodix 0d42: DELAY_WAKEUP_AFTER_RESUME only — NOT
+        // NO_IRQ_AFTER_RESET (the issue's draft mapping was
+        // wrong; Linux keys 0d42 on the delay only).
+        let g = quirks_for(0x27c6, 0x0d42);
+        if !g.contains(I2cHidQuirks::DELAY_WAKEUP_AFTER_RESUME)
+            || g.contains(I2cHidQuirks::NO_IRQ_AFTER_RESET)
+        {
+            return TestResult::Fail("Goodix 0d42 must carry DELAY_WAKEUP_AFTER_RESUME only");
+        }
+        // Wildcard rows: any Elan PID gets NO_WAKEUP_AFTER_RESET
+        // + BOGUS_IRQ, any ALPS PID gets RESET_ON_RESUME, any
+        // QTEC PID gets RE_POWER_ON.
+        let e = quirks_for(0x04f3, 0x9999);
+        if !e.contains(I2cHidQuirks::NO_WAKEUP_AFTER_RESET) || !e.contains(I2cHidQuirks::BOGUS_IRQ)
+        {
+            return TestResult::Fail("any Elan PID must carry NO_WAKEUP_AFTER_RESET + BOGUS_IRQ");
+        }
+        if quirks_for(0x044e, 0x9999) != I2cHidQuirks::RESET_ON_RESUME {
+            return TestResult::Fail("any ALPS PID must carry RESET_ON_RESUME");
+        }
+        if quirks_for(0x6243, 0x9999) != I2cHidQuirks::RE_POWER_ON {
+            return TestResult::Fail("any QTEC PID must carry RE_POWER_ON");
+        }
+        // Synaptics SYNA2393: RESET_ON_RESUME.
+        if quirks_for(0x06cb, 0x7a13) != I2cHidQuirks::RESET_ON_RESUME {
+            return TestResult::Fail("SYNA2393 must carry RESET_ON_RESUME");
+        }
+        // Cirque 1063: NO_SLEEP_ON_SUSPEND.
+        if quirks_for(0x0488, 0x1063) != I2cHidQuirks::NO_SLEEP_ON_SUSPEND {
+            return TestResult::Fail("Cirque 1063 must carry NO_SLEEP_ON_SUSPEND");
+        }
+        // The issue's draft 0x06CB:0x8258 row does not exist in
+        // Linux (0x8258 appears nowhere in the Linux HID tree).
+        if !quirks_for(0x06cb, 0x8258).is_empty() {
+            return TestResult::Fail("0x06CB:0x8258 has no Linux quirk row");
+        }
+        // Unknown device: no quirks.
+        if !quirks_for(0x1234, 0x5678).is_empty() {
+            return TestResult::Fail("unknown device must have no quirks");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/i2c-hid", smoke_i2c_hid_quirks_table_lookup);
+
+    fn smoke_i2c_hid_acpi_blacklist_and_goodix_routing() -> TestResult {
+        use crate::goodix::is_goodix_touchscreen;
+        use crate::i2c_hid_quirks::is_acpi_blacklisted;
+        for hid in ["CHPN0001", "IDEA5002"] {
+            if !is_acpi_blacklisted(hid) {
+                return TestResult::Fail("blacklisted _HID must be refused");
+            }
+        }
+        for hid in ["PNP0C50", "ACPI0C50", "SYNA8002", "GDIX1001"] {
+            if is_acpi_blacklisted(hid) {
+                return TestResult::Fail("non-blacklisted _HID must not be refused");
+            }
+        }
+        for hid in ["GDIX1001", "GDIX1002", "GDIX1003", "GDX9110"] {
+            if !is_goodix_touchscreen(hid) {
+                return TestResult::Fail(
+                    "Goodix touchscreen _HID must route to the touchscreen driver",
+                );
+            }
+        }
+        // GDIX1001 is a touchscreen, not a touchpad: the Goodix
+        // multitouch classifier must still refuse it.
+        if crate::hid_goodix::classify_device("GDIX1001", 0x27c6, 0x1234).is_some() {
+            return TestResult::Fail("GDIX1001 must not classify as a Goodix touchpad");
+        }
+        // An arbitrary GDIX-prefixed _HID is not a known
+        // touchscreen ID (Linux goodix.c matches four IDs only).
+        if is_goodix_touchscreen("GDIX1234") {
+            return TestResult::Fail("GDIX1234 is not a Linux goodix.c ACPI ID");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_acpi_blacklist_and_goodix_routing
+    );
+
+    fn smoke_i2c_hid_reset_no_irq_after_reset() -> TestResult {
+        // Raydium 2386:3118 carries NO_IRQ_AFTER_RESET: the
+        // device never raises the reset sentinel, so the reset
+        // must succeed after the 100 ms quirk sleep without
+        // polling the Input register at all. A nonzero read is
+        // staged to prove the poll is not consulted: if reset
+        // polled, it would consume it and keep waiting.
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes_for(0x2386, 0x3118));
+        bus.stage_read(alloc::vec![0x08, 0x00, 1, 2, 3, 4, 5, 6]);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            if drv.reset().await.is_err() {
+                return TestResult::Fail("quirked reset must succeed without the sentinel");
+            }
+            // Descriptor read + POWER_ON + RESET only — no Input
+            // poll transfer after RESET.
+            if bus_for_check.transfers() != 3 {
+                return TestResult::Fail("quirked reset must not poll the Input register");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_reset_no_irq_after_reset
+    );
+
+    fn smoke_i2c_hid_input_bad_input_size_clamps() -> TestResult {
+        // Hantick 0911:5288 carries BAD_INPUT_SIZE: a length
+        // prefix claiming more than the bytes read is clamped to
+        // the bytes actually read (32), not dropped as short.
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes_for(0x0911, 0x5288));
+        let mut report = alloc::vec![0u8; 32];
+        report[0..2].copy_from_slice(&0xffffu16.to_le_bytes());
+        report[2..32].copy_from_slice(&[0xAA; 30]);
+        bus.stage_read(report);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let quirked = run_async(async move {
+            drv.read_descriptor().await.unwrap();
+            drv.mark_started();
+            let mut buf = [0u8; 64];
+            match drv.read_input_report(&mut buf).await {
+                Ok(30) => {
+                    if buf[..30] != [0xAA; 30] {
+                        TestResult::Fail("clamped payload bytes wrong")
+                    } else {
+                        TestResult::Pass
+                    }
+                }
+                Ok(_) => TestResult::Fail("clamped payload length wrong"),
+                Err(_) => TestResult::Fail("BAD_INPUT_SIZE report must not error"),
+            }
+        });
+        if !matches!(quirked, TestResult::Pass) {
+            return quirked;
+        }
+        // Negative control: the same bogus length on an
+        // unquirked device is still a ShortReport.
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes_for(0x1234, 0x5678));
+        let mut report = alloc::vec![0u8; 32];
+        report[0..2].copy_from_slice(&0xffffu16.to_le_bytes());
+        bus.stage_read(report);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        run_async(async move {
+            drv.read_descriptor().await.unwrap();
+            drv.mark_started();
+            let mut buf = [0u8; 64];
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::ShortReport) => TestResult::Pass,
+                _ => TestResult::Fail("unquirked bogus length must be ShortReport"),
+            }
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_input_bad_input_size_clamps
+    );
+
+    fn smoke_i2c_hid_input_bogus_irq_dropped() -> TestResult {
+        // Elan (any PID) carries BOGUS_IRQ: a 0xffff length is
+        // an empty IRQ, dropped as "no data" rather than an
+        // error.
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes_for(0x04f3, 0x9999));
+        let mut report = alloc::vec![0u8; 32];
+        report[0..2].copy_from_slice(&0xffffu16.to_le_bytes());
+        bus.stage_read(report);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let quirked = run_async(async move {
+            drv.read_descriptor().await.unwrap();
+            drv.mark_started();
+            let mut buf = [0u8; 64];
+            match drv.read_input_report(&mut buf).await {
+                Ok(0) => TestResult::Pass,
+                _ => TestResult::Fail("BOGUS_IRQ 0xffff length must read as no data"),
+            }
+        });
+        if !matches!(quirked, TestResult::Pass) {
+            return quirked;
+        }
+        // Negative control: the same length on an unquirked
+        // device is still a ShortReport.
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes_for(0x1234, 0x5678));
+        let mut report = alloc::vec![0u8; 32];
+        report[0..2].copy_from_slice(&0xffffu16.to_le_bytes());
+        bus.stage_read(report);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        run_async(async move {
+            drv.read_descriptor().await.unwrap();
+            drv.mark_started();
+            let mut buf = [0u8; 64];
+            match drv.read_input_report(&mut buf).await {
+                Err(I2cHidError::ShortReport) => TestResult::Pass,
+                _ => TestResult::Fail("unquirked 0xffff length must be ShortReport"),
+            }
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_input_bogus_irq_dropped
+    );
+
     fn smoke_i2c_hid_bring_up_returns_descriptor() -> TestResult {
         let bus = Arc::new(MockBus::new());
         bus.stage_read(make_descriptor_bytes());
@@ -4878,7 +5146,11 @@ mod i2c_hid_touch_smokes {
         };
         put16(&mut hid_desc, 10, 64); // wMaxInputLength
         put16(&mut hid_desc, 14, 32); // wMaxOutputLength
-                                      // (1) HID descriptor. (2) RESET sentinel.
+        put16(&mut hid_desc, 22, 0x301A); // wProductID (table row:
+                                          // Lenovo ThinkBook 13s Elan touchpad, I2cHid bus — issue
+                                          // #2813: classification is table-only now, the bare Elan
+                                          // VID fallback is gone)
+                                          // (1) HID descriptor. (2) RESET sentinel.
         bus.stage_read(hid_desc);
         bus.stage_read(alloc::vec![0u8; 2]);
         // (3)-(5) Parameter GET responses, each the one read of its
@@ -5175,8 +5447,9 @@ mod i2c_hid_touch_smokes {
     // the F$30 clickpad button (observed as a LEFT PointerEvent).
 
     fn smoke_fake_i2c_hid_rmi4_f12_end_to_end() -> TestResult {
+        use super::group_rmi_descriptor;
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::hid_rmi::{classify_device, AttnReport, HidRmiSession};
+        use crate::hid_rmi::{classify_device, classify_group, AttnReport, HidRmiSession};
         use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
@@ -5285,6 +5558,15 @@ mod i2c_hid_touch_smokes {
         // Occurred").
         bus.stage_read(read_data_report(&[0x81]));
 
+        // The fixture binds through the HID-group route (issue
+        // #2813): the table has no 0x06CB:0x0000 row, so the
+        // pump's table lookup falls through to the descriptor
+        // group signals.
+        let parsed = match narf_hid::descriptor::parse(group_rmi_descriptor()) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("group fixture descriptor must parse"),
+        };
+
         let bus_dyn: Arc<dyn I2cBus> = bus.clone();
         let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
 
@@ -5309,12 +5591,16 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
+            // Mirror the pump's cascade (issue #2813): table
+            // first, then the HID-group route.
             let quirks = match classify_device(
                 "SYNA8002",
                 desc.w_vendor_id,
                 desc.w_product_id,
                 narf_hid::HidGroup::Rmi,
-            ) {
+            )
+            .or_else(|| classify_group(desc.w_vendor_id, &parsed))
+            {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
@@ -5670,8 +5956,11 @@ mod i2c_hid_touch_smokes {
         };
         put16(&mut hid_desc, 10, 64); // wMaxInputLength
         put16(&mut hid_desc, 14, 32); // wMaxOutputLength
-        put16(&mut hid_desc, 20, 0x06CB); // wVendorID (Synaptics)
-        put16(&mut hid_desc, 22, 0x0000); // wProductID
+        put16(&mut hid_desc, 20, 0x17EF); // wVendorID (Lenovo)
+        put16(&mut hid_desc, 22, 0x6085); // wProductID (table row:
+                                          // Lenovo X1 Cover — issue #2813:
+                                          // classification is table-only now,
+                                          // the Synaptics VID fallback is gone)
                                           // (1) HID descriptor. (2) RESET sentinel.
         bus.stage_read(hid_desc);
         bus.stage_read(alloc::vec![0u8; 2]);
@@ -5712,13 +6001,13 @@ mod i2c_hid_touch_smokes {
                 None => return TestResult::Fail("no descriptor after read"),
             };
             let quirks = match classify_device(
-                "SYNA8002",
+                "PNP0C50",
                 desc.w_vendor_id,
                 desc.w_product_id,
                 narf_hid::HidGroup::Rmi,
             ) {
                 Some(q) => q,
-                None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
+                None => return TestResult::Fail("device did not classify as RMI4"),
             };
             let mut session = HidRmiSession::new(&drv, 32, quirks);
             match session.probe().await {
@@ -5733,8 +6022,9 @@ mod i2c_hid_touch_smokes {
     );
 
     fn smoke_fake_i2c_hid_rmi4_f11_truncated_attn() -> TestResult {
+        use super::group_rmi_descriptor;
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-        use crate::hid_rmi::{classify_device, AttnReport, HidRmiSession};
+        use crate::hid_rmi::{classify_device, classify_group, AttnReport, HidRmiSession};
         use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
@@ -5827,6 +6117,15 @@ mod i2c_hid_touch_smokes {
         bus.stage_read(read_data_report(&[0xFF]));
         bus.stage_read(read_data_report(&full_f11_frame()));
 
+        // The fixture binds through the HID-group route (issue
+        // #2813): the table has no 0x06CB:0x0000 row, so the
+        // pump's table lookup falls through to the descriptor
+        // group signals.
+        let parsed = match narf_hid::descriptor::parse(group_rmi_descriptor()) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("group fixture descriptor must parse"),
+        };
+
         let bus_dyn: Arc<dyn I2cBus> = bus.clone();
         let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
 
@@ -5846,12 +6145,16 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
+            // Mirror the pump's cascade (issue #2813): table
+            // first, then the HID-group route.
             let quirks = match classify_device(
                 "SYNA8002",
                 desc.w_vendor_id,
                 desc.w_product_id,
                 narf_hid::HidGroup::Rmi,
-            ) {
+            )
+            .or_else(|| classify_group(desc.w_vendor_id, &parsed))
+            {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
@@ -9123,26 +9426,74 @@ kernel_test_in!(
     smoke_hid_rmi_device_id_table_covers_canonical_vids
 );
 
-fn smoke_hid_rmi_classify_synaptics_prefix_and_reject() -> TestResult {
-    use crate::hid_rmi::{classify_device, USB_VENDOR_ID_SYNAPTICS};
+/// Minimal Synaptics RMI group descriptor (issue #2813):
+/// Generic Desktop Pointer collection + vendor-page (0xFF00)
+/// collection — the `HID_GROUP_RMI` signals. Fixture bytes
+/// mirror `drivers/usb/src/hid/rmi_elan.rs::group_rmi_descriptor`.
+fn group_rmi_descriptor() -> &'static [u8] {
+    &[
+        0x05, 0x01, // Usage Page (Generic Desktop)
+        0x09, 0x01, // Usage (Pointer)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x09, 0x02, //   Usage (Mouse)
+        0x05, 0x09, //   Usage Page (Button)
+        0x19, 0x01, //   Usage Minimum (1)
+        0x29, 0x03, //   Usage Maximum (3)
+        0x15, 0x00, //   Logical Minimum (0)
+        0x25, 0x01, //   Logical Maximum (1)
+        0x75, 0x01, //   Report Size (1)
+        0x95, 0x03, //   Report Count (3)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0x75, 0x05, //   Report Size (5)
+        0x95, 0x01, //   Report Count (1)
+        0x81, 0x01, //   Input (Constant) — padding
+        0x05, 0x01, //   Usage Page (Generic Desktop)
+        0x09, 0x30, //   Usage (X)
+        0x09, 0x31, //   Usage (Y)
+        0x15, 0x81, //   Logical Minimum (-127)
+        0x25, 0x7F, //   Logical Maximum (127)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x02, //   Report Count (2)
+        0x81, 0x06, //   Input (Data, Variable, Relative)
+        0xC0, // End Collection
+        0x06, 0x00, 0xFF, // Usage Page (Vendor 0xFF00)
+        0x09, 0x01, // Usage (0x01)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x0C, //   Report ID (12) — RMI ATTN
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x20, //   Report Count (32)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0x85, 0x09, //   Report ID (9) — RMI write
+        0x95, 0x13, //   Report Count (19)
+        0x91, 0x02, //   Output (Data, Variable, Absolute)
+        0x85, 0x0F, //   Report ID (15) — RMI set-mode
+        0x95, 0x02, //   Report Count (2)
+        0xB1, 0x02, //   Feature (Data, Variable, Absolute)
+        0xC0, // End Collection
+    ]
+}
+
+fn smoke_hid_rmi_classify_table_only() -> TestResult {
+    use crate::hid_rmi::{classify_device, DeviceQuirks, USB_VENDOR_ID_SYNAPTICS};
     use narf_hid::HidGroup;
     // Table hit (Acer Switch 5) classifies with its quirks.
     match classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x81A7, HidGroup::Rmi) {
         Some(q) => {
-            use crate::hid_rmi::DeviceQuirks;
             if !q.contains(DeviceQuirks::OUTPUT_SET_REPORT) {
                 return TestResult::Fail("table-hit quirks lost in classify");
             }
         }
         None => return TestResult::Fail("table hit must classify"),
     }
-    // SYNA ACPI prefix classifies even with an unlisted PID.
-    if classify_device("SYNA8002", USB_VENDOR_ID_SYNAPTICS, 0x8002, HidGroup::Rmi).is_none() {
-        return TestResult::Fail("SYNA prefix must classify as RMI4");
+    // No prefix/VID fallback (issue #2813): a SYNA _HID or a
+    // Synaptics VID with an unlisted PID no longer classifies —
+    // the group route (`classify_group`) owns those.
+    if classify_device("SYNA8002", USB_VENDOR_ID_SYNAPTICS, 0x8002, HidGroup::Rmi).is_some() {
+        return TestResult::Fail("SYNA prefix must not classify as RMI4");
     }
-    // Synaptics VID classifies even under a generic PNP0C50 _HID.
-    if classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x0000, HidGroup::Rmi).is_none() {
-        return TestResult::Fail("Synaptics VID must classify as RMI4");
+    if classify_device("PNP0C50", USB_VENDOR_ID_SYNAPTICS, 0x0000, HidGroup::Rmi).is_some() {
+        return TestResult::Fail("Synaptics VID must not classify as RMI4");
     }
     // Anything else is rejected — an Elan device must never be
     // claimed as RMI4, and neither must an unknown VID/PID.
@@ -9178,9 +9529,91 @@ fn smoke_hid_rmi_classify_synaptics_prefix_and_reject() -> TestResult {
     }
     TestResult::Pass
 }
+kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_classify_table_only);
+
+fn smoke_hid_rmi_classify_group_descriptor() -> TestResult {
+    use crate::hid_rmi::{classify_device, classify_group, DeviceQuirks, USB_VENDOR_ID_SYNAPTICS};
+    use narf_hid::descriptor::parse;
+    // A VID/PID in neither table: the fixture PID 0x9999 is
+    // not the Acer Switch 5 (0x81A7) or any other table row.
+    if classify_device(
+        "PNP0C50",
+        USB_VENDOR_ID_SYNAPTICS,
+        0x9999,
+        narf_hid::HidGroup::Rmi,
+    )
+    .is_some()
+    {
+        return TestResult::Fail("fixture VID/PID must miss the table");
+    }
+    let parsed = match parse(group_rmi_descriptor()) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("group fixture descriptor must parse"),
+    };
+    // The group route claims it as RMI with no quirks — the
+    // Linux catch-all row carries no driver_data.
+    match classify_group(USB_VENDOR_ID_SYNAPTICS, &parsed) {
+        Some(q) => {
+            if q != DeviceQuirks::empty() {
+                return TestResult::Fail("group-routed RMI must carry no quirks");
+            }
+        }
+        None => return TestResult::Fail("group-routed device must classify as RMI"),
+    }
+    // The group is Synaptics-only: the same descriptor on
+    // another vendor's VID must not route to RMI.
+    if classify_group(0x046D, &parsed).is_some() {
+        return TestResult::Fail("group route must not claim a non-Synaptics VID");
+    }
+    // Without the vendor collection, the Pointer collection
+    // alone is just a mouse — no group route. (First 49 bytes
+    // of the group fixture: the Pointer Application Collection
+    // only.)
+    let pointer_only = match parse(&group_rmi_descriptor()[..49]) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("pointer-only fixture must parse"),
+    };
+    if classify_group(USB_VENDOR_ID_SYNAPTICS, &pointer_only).is_some() {
+        return TestResult::Fail("Pointer collection without a vendor collection must not route");
+    }
+    // Without the Pointer collection, the vendor collection
+    // alone is not an RMI device either. (Last 28 bytes of the
+    // group fixture: the vendor-page Application Collection
+    // only.)
+    let vendor_only = match parse(&group_rmi_descriptor()[49..]) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("vendor-only fixture must parse"),
+    };
+    if classify_group(USB_VENDOR_ID_SYNAPTICS, &vendor_only).is_some() {
+        return TestResult::Fail("vendor collection without a Pointer collection must not route");
+    }
+    // A Digitizer Contact ID input assigns MULTITOUCH in
+    // Linux, so the group route must refuse — the PTP binder
+    // owns such a device.
+    let mut multitouch: alloc::vec::Vec<u8> = alloc::vec::Vec::from(group_rmi_descriptor());
+    multitouch.extend_from_slice(&[
+        0x05, 0x0D, // Usage Page (Digitizer)
+        0x09, 0x05, // Usage (Touch Pad)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x02, //   Report ID (2)
+        0x09, 0x51, //   Usage (Contact ID)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x01, //   Report Count (1)
+        0x81, 0x02, //   Input (Data, Variable, Absolute)
+        0xC0, // End Collection
+    ]);
+    let multitouch = match parse(&multitouch) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("multitouch fixture must parse"),
+    };
+    if classify_group(USB_VENDOR_ID_SYNAPTICS, &multitouch).is_some() {
+        return TestResult::Fail("Contact ID input must exclude the RMI group route");
+    }
+    TestResult::Pass
+}
 kernel_test_in!(
     "drivers/input/hid-rmi",
-    smoke_hid_rmi_classify_synaptics_prefix_and_reject
+    smoke_hid_rmi_classify_group_descriptor
 );
 
 fn smoke_hid_rmi_set_page_output_report_layout() -> TestResult {
@@ -9623,7 +10056,7 @@ kernel_test_in!(
     smoke_hid_elan_device_id_table_at_least_five
 );
 
-fn smoke_hid_elan_classify_prefix_and_reject() -> TestResult {
+fn smoke_hid_elan_classify_table_only() -> TestResult {
     use crate::hid_elan::{classify_device, ElanBus, USB_VENDOR_ID_ELAN};
     // Table hit (Toshiba Click L9W) keeps its I2cHid bus.
     match classify_device("PNP0C50", USB_VENDOR_ID_ELAN, 0x0401) {
@@ -9634,18 +10067,15 @@ fn smoke_hid_elan_classify_prefix_and_reject() -> TestResult {
         }
         None => return TestResult::Fail("table hit must classify"),
     }
-    // ELAN ACPI prefix classifies even with an unlisted PID.
-    match classify_device("ELAN09BD", USB_VENDOR_ID_ELAN, 0x09BD) {
-        Some(m) => {
-            if m.bus != ElanBus::I2cHid {
-                return TestResult::Fail("prefix-classified device must be I2cHid");
-            }
-        }
-        None => return TestResult::Fail("ELAN prefix must classify"),
+    // No prefix/VID fallback (issue #2813): an ELAN _HID or an
+    // Elan VID with an unlisted PID no longer classifies as
+    // vendor-format Elan — unlisted Elan touchpads ride the
+    // generic PTP branch (Linux hid-multitouch).
+    if classify_device("ELAN09BD", USB_VENDOR_ID_ELAN, 0x09BD).is_some() {
+        return TestResult::Fail("ELAN prefix must not classify as Elan");
     }
-    // Elan VID classifies even under a generic PNP0C50 _HID.
-    if classify_device("PNP0C50", USB_VENDOR_ID_ELAN, 0x0000).is_none() {
-        return TestResult::Fail("Elan VID must classify");
+    if classify_device("PNP0C50", USB_VENDOR_ID_ELAN, 0x0000).is_some() {
+        return TestResult::Fail("Elan VID must not classify as Elan");
     }
     // Anything else is rejected — a Synaptics device must never
     // be claimed as Elan, and neither must an unknown VID/PID.
@@ -9657,10 +10087,7 @@ fn smoke_hid_elan_classify_prefix_and_reject() -> TestResult {
     }
     TestResult::Pass
 }
-kernel_test_in!(
-    "drivers/input/hid-elan",
-    smoke_hid_elan_classify_prefix_and_reject
-);
+kernel_test_in!("drivers/input/hid-elan", smoke_hid_elan_classify_table_only);
 
 fn smoke_hid_elan_param_query_round_trip() -> TestResult {
     use crate::hid_elan::{

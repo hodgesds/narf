@@ -451,9 +451,18 @@ pub fn bind_all() -> usize {
     // whose _HID has a known i2c-hid touchpad/touchscreen vendor
     // prefix. The Phoenix HawkPoint1 laptops in the bring-up
     // target group ship touchpads with vendor _HIDs (ELANxxxx,
-    // SYNAxxxx, ETDxxxx, GDIXxxxx) — some declare PNP0C50 in
-    // _CID, but firmware bugs / minimal DSDTs sometimes omit the
-    // _CID. Whitelisting the vendor prefixes catches both cases.
+    // SYNAxxxx, ETDxxxx) — some declare PNP0C50 in _CID, but
+    // firmware bugs / minimal DSDTs sometimes omit the _CID.
+    // Whitelisting the vendor prefixes catches both cases.
+    //
+    // GDIX is deliberately NOT in this list (issue #2813):
+    // Goodix `GDIXxxxx` _HIDs belong to the direct-I2C Goodix
+    // touchscreen driver (`crate::goodix`), not to i2c-hid —
+    // Linux `goodix.c` binds GDIX1001/1002/1003 and GDX9110,
+    // while a Goodix touchpad (GT7868Q) enumerates as generic
+    // PNP0C50 and is caught by the first pass. A GDIX device
+    // that nevertheless declares PNP0C50 in _CID is refused in
+    // `bind_one` below, not probed as HID.
     //
     // Risk: a vendor _HID doesn't guarantee the device speaks
     // i2c-hid (Synaptics RMI4 has its own wire format). In
@@ -465,7 +474,6 @@ pub fn bind_all() -> usize {
         "ELAN", // Elan touchpads / touchscreens
         "SYNA", // Synaptics (most newer parts are i2c-hid)
         "ETD",  // Elantech (alternate Elan prefix)
-        "GDIX", // Goodix touchscreens
         "WCOM", // Wacom digitizers
         "FTLX", // FocalTech
     ];
@@ -491,6 +499,27 @@ pub fn bind_all() -> usize {
 }
 
 fn bind_one(path: &str) -> bool {
+    // Refusals that run before any bus work (issue #2813) —
+    // the ACPI blacklist and the Goodix touchscreen routing are
+    // checked here, the single choke point for every bind
+    // attempt, so neither the _HID pass nor the _CID pass can
+    // claim such a device as HID-over-I2C.
+    if let Some(hid) = narf_aml::device_hid(path) {
+        if crate::i2c_hid_quirks::is_acpi_blacklisted(&hid) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-bind: {path} _HID {hid} is on the i2c-hid ACPI blacklist; not binding"
+            );
+            return false;
+        }
+        if crate::goodix::is_goodix_touchscreen(&hid) {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-bind: {path} _HID {hid} is a Goodix touchscreen (direct-I2C driver), not i2c-hid; not binding"
+            );
+            return false;
+        }
+    }
     // A live pump already owns this path — `bind_all()` is
     // re-runnable (the re-bind entry point after a pump gives up),
     // but a second pump for the same device would double-deliver
@@ -1152,9 +1181,12 @@ async fn pump_task_inner(
     // or Elan device in vendor format presents no PTP collection,
     // so the generic branches below would never fire for it —
     // without this step the pad binds as a silent generic device.
-    // Detection keys off the ACPI _HID prefix and the HID
-    // descriptor VID/PID; a failed vendor probe falls back to
-    // the generic routing instead of dropping the device.
+    // Detection keys off the explicit VID:PID table, plus — for
+    // RMI only — the HID-group route: an unlisted Synaptics VID
+    // whose report descriptor carries the `HID_GROUP_RMI`
+    // signals (issue #2813, Linux `hid-rmi.c:1447`). A failed
+    // vendor probe falls back to the generic routing instead of
+    // dropping the device.
     //
     // Goodix GT7868Q is a Win8 PTP device, so it needs no vendor
     // session here — it rides the generic PTP branch below. The
@@ -1188,12 +1220,18 @@ async fn pump_task_inner(
     // is subsumed by the group — a Synaptics Win8 PTP device
     // scans to MultitouchWin8, not RMI — and is dropped here so
     // the group is the single authority for RMI routing.
-    if let Some(quirks) = crate::hid_rmi::classify_device(
+    // The group route (issue #2813) is the fallback for an
+    // unlisted Synaptics VID: `classify_device` is table-only
+    // once the group says RMI, so a descriptor carrying the
+    // `HID_GROUP_RMI` signals still binds via `classify_group`.
+    let rmi_match = crate::hid_rmi::classify_device(
         &identity.acpi_hid,
         hid_desc.w_vendor_id,
         hid_desc.w_product_id,
         hid_group,
-    ) {
+    )
+    .or_else(|| crate::hid_rmi::classify_group(hid_desc.w_vendor_id, &parsed));
+    if let Some(quirks) = rmi_match {
         let mut session = crate::hid_rmi::HidRmiSession::new(
             &driver,
             hid_desc.w_max_output_length as usize,

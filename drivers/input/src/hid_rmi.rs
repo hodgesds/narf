@@ -177,17 +177,22 @@ pub fn match_device(vendor: u16, product: u16) -> Option<&'static DeviceMatch> {
 /// to `MultitouchWin8` and rides the generic PTP path instead,
 /// even though its ACPI `_HID` carries the `SYNA` prefix.
 ///
-/// Once the group says RMI, a table hit returns that row's
-/// quirks; failing that, a Synaptics VID (`0x06CB`) or an ACPI
-/// `_HID` with the `SYNA` vendor prefix classifies as RMI4
-/// with no quirks — modern Synaptics OEM touchpads (ThinkPad,
-/// Yoga, Surface, MSI laptops) bind through the HID-group route
-/// on the wire, not specific USB VIDs, and their ACPI nodes
-/// carry `SYNAxxxx` `_HID`s. Returns `None` for anything else,
-/// so a non-matching device is rejected by the bind layer
+/// Table-only (issue #2813): once the group says RMI, a table
+/// hit returns that row's quirks. The old Synaptics-VID /
+/// `SYNA` ACPI-prefix fallback is gone — Linux keys the catch-all
+/// on the HID group (`HID_GROUP_RMI`, `hid-rmi.c:1447`), not on
+/// the vendor or the ACPI `_HID`, so an unlisted Synaptics VID
+/// is claimed only when its report descriptor carries the group
+/// signals (see [`classify_group`]). Returns `None` for anything
+/// else, so a non-matching device is rejected by the bind layer
 /// instead of being claimed as RMI4.
+///
+/// `acpi_hid` is accepted for shape parity with
+/// [`crate::hid_elan::classify_device`] /
+/// [`crate::hid_goodix::classify_device`] and deliberately
+/// ignored: an ACPI prefix does not identify an RMI device.
 pub fn classify_device(
-    acpi_hid: &str,
+    _acpi_hid: &str,
     vendor: u16,
     product: u16,
     group: narf_hid::HidGroup,
@@ -195,13 +200,74 @@ pub fn classify_device(
     if group != narf_hid::HidGroup::Rmi {
         return None;
     }
-    if let Some(m) = match_device(vendor, product) {
-        return Some(m.quirks);
+    match_device(vendor, product).map(|m| m.quirks)
+}
+
+/// Floor of the HID vendor usage pages (`>= 0xFF00`), the
+/// group signal Linux's `hid_scan_report()` looks for alongside
+/// a Generic Desktop Pointer collection when assigning
+/// `HID_GROUP_RMI`.
+pub const HID_VENDOR_USAGE_PAGE_FLOOR: u16 = 0xFF00;
+
+/// Classify a HID device as RMI4 from its report descriptor —
+/// the `HID_GROUP_RMI` catch-all (Linux `hid-rmi.c:1447`,
+/// `hid-core.c:hid_scan_report`). A Synaptics VID whose
+/// descriptor carries a Generic Desktop Pointer collection and
+/// a vendor-page (`>= 0xFF00`) collection binds as RMI with no
+/// quirks (the Linux catch-all row carries no `driver_data`),
+/// unless a non-constant Digitizer Contact ID input assigns it
+/// to `HID_GROUP_MULTITOUCH` — the PTP binder owns such a
+/// device, so this returns `None` for it. Returns `None` for
+/// anything else; the caller then falls through to the generic
+/// binders. Table-matched devices never reach this path —
+/// [`classify_device`] claims them first.
+///
+/// Mirrors `drivers/usb/src/hid/rmi_elan.rs::classify_group`
+/// (issue #1718), including its documented fidelity notes:
+/// Linux keys the vendor signal on the *global* Usage Page in
+/// force at Collection-open, while NARF keys it on each
+/// collection usage's own page — the two agree whenever usages
+/// use the short form, which covers every shipping RMI
+/// descriptor. Linux also assigns `HID_GROUP_SENSOR_HUB` when
+/// a Sensor-page (0x20) collection opens, which would equally
+/// block the RMI assignment; that case is not mirrored here
+/// (no Synaptics touchpad descriptor carries a sensor
+/// collection) — such a device fails the vendor PDT probe and
+/// falls back to generic HID, never dropped.
+pub fn classify_group(
+    vendor: u16,
+    desc: &narf_hid::descriptor::ReportDescriptor,
+) -> Option<DeviceQuirks> {
+    use narf_hid::descriptor::{FieldFlags, FieldKind};
+    use narf_hid::usage::{digitizer, generic_desktop};
+    if vendor != USB_VENDOR_ID_SYNAPTICS {
+        return None;
     }
-    if vendor == USB_VENDOR_ID_SYNAPTICS || acpi_hid.starts_with("SYNA") {
-        return Some(DeviceQuirks::empty());
+    // Contact ID on a non-constant Input field → MULTITOUCH, not
+    // RMI (Linux `hid_scan_input_usage`).
+    let has_contact_id = desc.fields.iter().any(|f| {
+        f.kind == FieldKind::Input
+            && !f.flags.contains(FieldFlags::CONSTANT)
+            && f.usages
+                .iter()
+                .any(|&(p, u)| p == digitizer::PAGE && u == digitizer::CONTACT_ID)
+    });
+    if has_contact_id {
+        return None;
     }
-    None
+    let has_gd_pointer = desc
+        .collections
+        .iter()
+        .any(|&(p, u)| p == generic_desktop::PAGE && u == generic_desktop::POINTER);
+    let has_vendor_collection = desc
+        .collections
+        .iter()
+        .any(|&(p, _)| p >= HID_VENDOR_USAGE_PAGE_FLOOR);
+    if has_gd_pointer && has_vendor_collection {
+        Some(DeviceQuirks::empty())
+    } else {
+        None
+    }
 }
 
 // ── HID Report IDs ─────────────────────────────────────────────────
