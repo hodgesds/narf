@@ -433,6 +433,53 @@ pub const ETP_PS2_COMMAND_TRIES: u32 = 3;
 /// Read-back attempts for register 0x10 after the mode set
 /// (Linux `ETP_READ_BACK_TRIES`).
 pub const ETP_READ_BACK_TRIES: u32 = 5;
+/// Capabilities byte 0 bit: the pad has a rocker button
+/// (Linux `elantech.h`: `ETP_CAP_HAS_ROCKER`).
+pub const ETP_CAP_HAS_ROCKER: u8 = 0x04;
+
+/// New-IC SMBus host-notify firmware (Linux `elantech.h`:
+/// `ETP_NEW_IC_SMBUS_HOST_NOTIFY`): IC-body nibble `0xF` with the
+/// host-notify bit set and a non-zero low byte.
+pub fn elantech_new_ic_smbus_host_notify(fw_version: u32) -> bool {
+    (fw_version & 0x0f2000) == 0x0f2000 && (fw_version & 0x0000ff) > 0
+}
+
+/// Byte-slice substring search (`DMI_MATCH` semantics).
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// DMI half of `has_middle_button` (Linux `elantech.c`:
+/// `elantech_dmi_has_middle_button`): FUJITSU CELSIUS H730 / H760 /
+/// H780. Takes the raw SMBIOS type-1 strings (NUL-padded fixed
+/// arrays are fine — the needle holds no NUL, so a match can never
+/// span the terminator).
+pub fn elantech_dmi_has_middle_button(manufacturer: &[u8], product_name: &[u8]) -> bool {
+    const VENDOR: &[u8] = b"FUJITSU";
+    const MODELS: &[&[u8]] = &[b"CELSIUS H730", b"CELSIUS H760", b"CELSIUS H780"];
+    bytes_contain(manufacturer, VENDOR) && MODELS.iter().any(|m| bytes_contain(product_name, m))
+}
+
+/// Middle-button gating (Linux `elantech.c`:
+/// `elantech_set_properties` tail): a DMI-listed model, or a
+/// new-IC SMBus host-notify firmware on a non-buttonpad pad.
+pub fn elantech_has_middle_button(fw_version: u32, buttonpad: bool, dmi_match: bool) -> bool {
+    dmi_match || (elantech_new_ic_smbus_host_notify(fw_version) && !buttonpad)
+}
+
+/// Read the SMBIOS type-1 strings and apply the DMI middle-button
+/// table. No SMBIOS record (QEMU without SMBIOS, host tests) means
+/// no DMI match — the firmware half still applies.
+fn elantech_system_has_middle_button() -> bool {
+    let mut sys = [narf_firmware_smbios::SmbiosSystem::ZERO];
+    if narf_firmware_smbios::copy_system(&mut sys) == 0 {
+        return false;
+    }
+    elantech_dmi_has_middle_button(&sys[0].manufacturer, &sys[0].product_name)
+}
 
 /// Hardware version 1 axis ranges (Linux `elantech.h`:
 /// 0..576 / 0..384 minus the 32-unit edge fuzz).
@@ -696,6 +743,14 @@ pub struct ElantechInfo {
     /// packets are classified but not reported — NARF has no
     /// second evdev node for the stick yet (remainder).
     pub has_trackpoint: bool,
+    /// Rocker button present (capabilities byte 0 bit 2,
+    /// `ETP_CAP_HAS_ROCKER`); only reported on hw v1 with
+    /// firmware below `0x020000`.
+    pub has_rocker: bool,
+    /// Middle button present: a DMI-listed model (FUJITSU CELSIUS
+    /// H730/H760/H780) or a new-IC SMBus host-notify firmware on
+    /// a non-buttonpad pad (Linux `elantech_set_properties`).
+    pub has_middle_button: bool,
     /// Second byte of the SAMPLE query (v4 packet sanity check
     /// needs it for IC version 7).
     pub samples_1: u8,
@@ -714,7 +769,8 @@ static ELANTECH_Y_MAX: AtomicU32 = AtomicU32::new(0);
 static ELANTECH_WIDTH: AtomicU32 = AtomicU32::new(0);
 static ELANTECH_SAMPLES_1: AtomicU8 = AtomicU8::new(0);
 /// Bit 0 reports_pressure, bit 1 crc_enabled, bit 2 buttonpad,
-/// bit 3 has_trackpoint, bit 4 jumpy_cursor.
+/// bit 3 has_trackpoint, bit 4 jumpy_cursor, bit 5 has_rocker,
+/// bit 6 has_middle_button.
 static ELANTECH_FLAGS: AtomicU8 = AtomicU8::new(0);
 
 /// Snapshot of the negotiated Elantech info, or `None` when no
@@ -739,6 +795,8 @@ pub fn elantech_info() -> Option<ElantechInfo> {
         has_trackpoint: flags & 0x08 != 0,
         samples_1: ELANTECH_SAMPLES_1.load(Ordering::Acquire),
         jumpy_cursor: flags & 0x10 != 0,
+        has_rocker: flags & 0x20 != 0,
+        has_middle_button: flags & 0x40 != 0,
     })
 }
 
@@ -764,6 +822,12 @@ pub fn set_elantech_info(info: &ElantechInfo) {
     }
     if info.jumpy_cursor {
         flags |= 0x10;
+    }
+    if info.has_rocker {
+        flags |= 0x20;
+    }
+    if info.has_middle_button {
+        flags |= 0x40;
     }
     ELANTECH_FLAGS.store(flags, Ordering::Release);
 }
@@ -1689,6 +1753,8 @@ fn query_elantech_info<T: Ps2Transport>(
         }
         _ => return None,
     };
+    // Clickpad: both buttons map to `BTN_LEFT` (fw bit 12).
+    let buttonpad = fw_version & 0x001000 != 0;
     Some(ElantechInfo {
         hw_version,
         fw_version,
@@ -1702,9 +1768,18 @@ fn query_elantech_info<T: Ps2Transport>(
         // The signatures of v3 and v4 packets change depending on
         // the value of this hardware flag.
         crc_enabled: fw_version & 0x4000 == 0x4000,
-        buttonpad: fw_version & 0x001000 != 0,
+        buttonpad,
         // The MSB indicates the presence of the trackpoint.
         has_trackpoint: caps[0] & 0x80 != 0,
+        // Capabilities byte 0 bit 2: rocker button.
+        has_rocker: caps[0] & ETP_CAP_HAS_ROCKER != 0,
+        // DMI-listed model or new-IC SMBus host-notify firmware
+        // on a non-buttonpad pad.
+        has_middle_button: elantech_has_middle_button(
+            fw_version,
+            buttonpad,
+            elantech_system_has_middle_button(),
+        ),
         samples_1: samples[1],
         jumpy_cursor: fw_version == 0x020022 || fw_version == 0x020600,
     })
@@ -1992,12 +2067,21 @@ impl ElantechSlot {
 /// `fingers` 3/4 (Linux's semi-MT second slot at (0,0) is not
 /// replicated — a phantom (0,0) contact is worse than a missing
 /// second contact, and the count still rides in `fingers`).
+/// `middle` is packet byte 0 bit 2 (`psmouse_report_standard_buttons`)
+/// on v2/v3/v4 non-buttonpad packets; on v1 it stays false — the bit
+/// there is the p3 parity bit, and aliasing it into `BTN_MIDDLE`
+/// (Linux's generic reporter does) would flicker a middle press on
+/// every other packet. `forward`/`back` are the v1 rocker buttons
+/// (byte 0 bits 6/7, old firmware only, `ETP_CAP_HAS_ROCKER`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElantechFrame {
     pub slots: [ElantechSlot; 5],
     pub fingers: u8,
     pub left: bool,
     pub right: bool,
+    pub middle: bool,
+    pub forward: bool,
+    pub back: bool,
     pub pressure: u16,
     pub width: u16,
 }
@@ -2164,13 +2248,17 @@ pub fn elantech_packet_check_v4(
 /// jumpy-cursor discards (first two single-finger reports on fw
 /// `0x020022` / `0x020600`). Byte 0 bit 2 is the p3 parity bit,
 /// not a middle button — Linux's generic button reporter aliases
-/// it into `BTN_MIDDLE`; we do not.
+/// it into `BTN_MIDDLE`; we do not. Byte 0 bits 6/7 are the rocker
+/// buttons on old firmware (`fw_version < 0x020000`) when the pad
+/// reports `ETP_CAP_HAS_ROCKER` — on newer firmware those bits are
+/// the finger-count high bits instead.
 pub fn decode_elantech_v1(
     state: &mut ElantechState,
     packet: &[u8; 4],
     fw_version: u32,
     y_max: u32,
     jumpy_cursor: bool,
+    has_rocker: bool,
 ) -> Option<ElantechFrame> {
     let fingers = if fw_version < 0x020000 {
         // byte 0:  D   U  p1  p2   1  p3   R   L
@@ -2208,6 +2296,11 @@ pub fn decode_elantech_v1(
     }
     frame.left = packet[0] & 0x01 != 0;
     frame.right = packet[0] & 0x02 != 0;
+    // Rocker (Linux `elantech_report_absolute_v1`): byte 0 bits
+    // 6/7 are D/U only below firmware 0x020000, and only when the
+    // capability bit is set — above that they are finger count.
+    frame.forward = has_rocker && fw_version < 0x020000 && packet[0] & 0x40 != 0;
+    frame.back = has_rocker && fw_version < 0x020000 && packet[0] & 0x80 != 0;
     state.slots = frame.slots;
     state.active_mask = if fingers != 0 { 1 } else { 0 };
     Some(frame)
@@ -2279,6 +2372,10 @@ pub fn decode_elantech_v2(
     frame.width = width;
     frame.left = packet[0] & 0x01 != 0;
     frame.right = packet[0] & 0x02 != 0;
+    // Middle button (Linux `psmouse_report_standard_buttons`):
+    // byte 0 bit 2. Gated on `has_middle_button` at the emit layer,
+    // not here — the frame reports what the packet says.
+    frame.middle = packet[0] & 0x04 != 0;
     state.slots = frame.slots;
     state.active_mask = match fingers {
         0 => 0,
@@ -2358,6 +2455,10 @@ pub fn decode_elantech_v3(
     } else {
         frame.left = packet[0] & 0x01 != 0;
         frame.right = packet[0] & 0x02 != 0;
+        // Middle button (Linux `psmouse_report_standard_buttons`):
+        // byte 0 bit 2. Gated on `has_middle_button` at the emit
+        // layer, not here — the frame reports what the packet says.
+        frame.middle = packet[0] & 0x04 != 0;
     }
     state.slots = frame.slots;
     state.active_mask = match fingers {
@@ -2450,6 +2551,10 @@ pub fn decode_elantech_v4(
     } else {
         frame.left = packet[0] & 0x01 != 0;
         frame.right = packet[0] & 0x02 != 0;
+        // Middle button (Linux `psmouse_report_standard_buttons`):
+        // byte 0 bit 2. Gated on `has_middle_button` at the emit
+        // layer, not here — the frame reports what the packet says.
+        frame.middle = packet[0] & 0x04 != 0;
     }
     for s in state.slots {
         if s.active {

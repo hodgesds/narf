@@ -3549,6 +3549,7 @@ dependencies = [
  "narf-drivers-platform",
  "narf-drivers-virtio",
  "narf-filesystem",
+ "narf-firmware-smbios",
  "narf-hid",
  "narf-init",
  "narf-input",

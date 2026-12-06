@@ -479,6 +479,11 @@ static ELANTECH_STATE: narf_lib::sync::IrqSafeSpinLock<psmouse::ElantechState> =
 /// derivation on the global ring.
 static ELANTECH_PREV: narf_lib::sync::IrqSafeSpinLock<[psmouse::ElantechSlot; 5]> =
     narf_lib::sync::IrqSafeSpinLock::new([psmouse::ElantechSlot::new(); 5]);
+/// Previous v1 rocker states, for `BTN_FORWARD`/`BTN_BACK` edge
+/// emission in `dispatch_elantech_frame` (the MT emitter owns
+/// left/right/middle only).
+static ELANTECH_PREV_FWD: AtomicBool = AtomicBool::new(false);
+static ELANTECH_PREV_BACK: AtomicBool = AtomicBool::new(false);
 /// Monotonic tracking ids for the Elantech path (Linux
 /// `input_mt_new_trkid`): one id per live slot, fresh on every
 /// new contact, so a finger landing on a reused slot never
@@ -1488,8 +1493,15 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             caps.add_rel(rel::REL_Y);
         }
         caps.add_key(key::BTN_LEFT);
-        caps.add_key(key::BTN_RIGHT);
-        caps.add_key(key::BTN_MIDDLE);
+        // Elantech right/middle are gated on the negotiated pad
+        // below (Linux `elantech_set_input_params`): BTN_RIGHT is
+        // cleared for buttonpads, BTN_MIDDLE only when the model
+        // has one — the unconditional pair here covers every other
+        // non-absolute protocol.
+        if !is_elantech {
+            caps.add_key(key::BTN_RIGHT);
+            caps.add_key(key::BTN_MIDDLE);
+        }
         match proto {
             psmouse::PsmouseProtocol::IntelliMouse => {
                 caps.add_rel(rel::REL_WHEEL);
@@ -1552,7 +1564,29 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 if info.buttonpad {
                     caps.add_prop(prop::BUTTONPAD);
                 }
+                // Linux `elantech_set_input_params` (+
+                // `elantech_set_buttonpad_prop`, hw v3/v4 only):
+                // BTN_RIGHT stays advertised except on a buttonpad
+                // (the event stream already maps both buttons to
+                // BTN_LEFT there), BTN_MIDDLE only when the model
+                // has one, and the v1 rocker keys only on old
+                // firmware with the capability bit.
+                if !info.buttonpad || info.hw_version < 3 {
+                    caps.add_key(key::BTN_RIGHT);
+                }
+                if info.has_middle_button {
+                    caps.add_key(key::BTN_MIDDLE);
+                }
+                if info.hw_version == 1 && info.fw_version < 0x020000 && info.has_rocker {
+                    caps.add_key(key::BTN_FORWARD);
+                    caps.add_key(key::BTN_BACK);
+                }
                 *ELANTECH_MT.lock() = Some(MtEvdevState::new(5));
+            } else {
+                // No negotiated info (unreachable for a negotiated
+                // Elantech protocol); keep the previous keys.
+                caps.add_key(key::BTN_RIGHT);
+                caps.add_key(key::BTN_MIDDLE);
             }
         }
         if is_alps {
@@ -2713,6 +2747,7 @@ fn feed_elantech_byte(byte: u8) {
                     info.fw_version,
                     info.y_max,
                     info.jumpy_cursor,
+                    info.has_rocker,
                 )
             }
             _ => {
@@ -2792,7 +2827,12 @@ fn feed_elantech_byte(byte: u8) {
 /// on the evdev node (`ABS_X`/`ABS_Y` follow the oldest live contact,
 /// `BTN_TOUCH` tracks any contact, integrated buttons ride as
 /// `BTN_LEFT`/`BTN_RIGHT` edges — `MtEvdevState` owns those wire
-/// rules; a no-change frame emits nothing there).
+/// rules; a no-change frame emits nothing there). The middle button
+/// rides only when the model has one (Linux gates `BTN_MIDDLE` in
+/// the caps, `elantech_set_input_params`; this emitter does not
+/// check caps, so the gate lives here). The v1 rocker buttons ride
+/// as `BTN_FORWARD`/`BTN_BACK` edges alongside the frame, with
+/// exactly one `SYN_REPORT` per frame.
 fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::ElantechInfo) {
     if frame.fingers != 0 {
         let primary = frame.slots[0];
@@ -2869,6 +2909,32 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
     // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
     // so the pointee outlives this borrow. Non-null checked just above.
     let node_ref: &DeviceNode = unsafe { &*raw };
+    // Rocker edges (Linux `elantech_report_absolute_v1`): the MT
+    // emitter owns left/right/middle only, so forward/back ride
+    // here, before the MT frame — the frame's `SYN_REPORT` then
+    // covers them, and a frame that otherwise emits nothing gets
+    // a SYN for the rocker edge alone.
+    let mut rocker_changed = false;
+    if frame.forward != ELANTECH_PREV_FWD.load(Ordering::Acquire) {
+        ELANTECH_PREV_FWD.store(frame.forward, Ordering::Release);
+        node_ref.dispatch(EvdevEvent {
+            time: narf_time::monotonic_ns(),
+            type_: EventType::Key,
+            code: key::BTN_FORWARD,
+            value: i32::from(frame.forward),
+        });
+        rocker_changed = true;
+    }
+    if frame.back != ELANTECH_PREV_BACK.load(Ordering::Acquire) {
+        ELANTECH_PREV_BACK.store(frame.back, Ordering::Release);
+        node_ref.dispatch(EvdevEvent {
+            time: narf_time::monotonic_ns(),
+            type_: EventType::Key,
+            code: key::BTN_BACK,
+            value: i32::from(frame.back),
+        });
+        rocker_changed = true;
+    }
     let mut updates = [MtContactUpdate {
         slot: 0,
         active: false,
@@ -2895,7 +2961,16 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             distance: None,
         };
     }
-    mt.dispatch_frame(node_ref, &updates, frame.left, frame.right, false);
+    let emitted = mt.dispatch_frame(
+        node_ref,
+        &updates,
+        frame.left,
+        frame.right,
+        frame.middle && info.has_middle_button,
+    );
+    if rocker_changed && emitted == 0 {
+        node_ref.dispatch(EvdevEvent::syn_report(narf_time::monotonic_ns()));
+    }
 }
 
 fn feed_relative_byte(byte: u8) {
@@ -3079,6 +3154,8 @@ pub fn __reset_for_test() {
     reset_recovery_state();
     *ELANTECH_STATE.lock() = psmouse::ElantechState::new();
     *ELANTECH_PREV.lock() = [psmouse::ElantechSlot::new(); 5];
+    ELANTECH_PREV_FWD.store(false, Ordering::Release);
+    ELANTECH_PREV_BACK.store(false, Ordering::Release);
     *ELANTECH_TRACKING.lock() = psmouse::Ps2SlotTracking::new();
     *ELANTECH_MT.lock() = None;
     *SYNAPTICS_AGM.lock() = psmouse::SynapticsAgmState::new();

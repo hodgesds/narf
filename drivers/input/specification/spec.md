@@ -26,6 +26,21 @@ Without an IRQ, the pump waits 16 ms between report attempts. Existing bounded
 bus-error backoff/reset behavior and its immediate recovery retry remain intact.
 The no-IRQ fallback is a NARF extension: Linux rejects a missing client IRQ.
 
+Elantech PS/2 button contract (issue #2839, Linux v7.4-rc5
+`drivers/input/mouse/elantech.c` / `elantech.h`): the v1 rocker reports
+`BTN_FORWARD`/`BTN_BACK` from packet byte 0 bits 6/7 only on firmware below
+`0x020000` with capabilities byte 0 bit 2 (`ETP_CAP_HAS_ROCKER`) set — above
+that the bits are finger count — and the keys are advertised under the same
+gate; the middle button (`BTN_MIDDLE`, packet byte 0 bit 2 via
+`psmouse_report_standard_buttons` on v2/v3/v4 non-buttonpad packets) is
+advertised and emitted only when the model has one — a DMI-listed FUJITSU
+CELSIUS H730/H760/H780, or a new-IC SMBus host-notify firmware
+(`(fw & 0x0f2000) == 0x0f2000` with a non-zero low byte) on a non-buttonpad
+pad; on a buttonpad (hw v3/v4) both buttons map to `BTN_LEFT` in the event
+stream and `BTN_RIGHT` is cleared from the advertised keys. The v1 middle
+bit is deliberately not reported: it is the p3 parity bit, and aliasing it
+would flicker a middle press on every other packet.
+
 Wakeup sources (issue #2823, Linux v7.4-rc5 `i2c_device_probe` /
 `i2c_hid_core_suspend` / `i2c_hid_get_input`): at bind time the `_CRS`
 GpioInt wake bit (SharedAndWake/ExclusiveAndWake) with a registered IRQ
