@@ -1326,7 +1326,6 @@ fn smoke_i8042_mouse_elantech_button_caps() -> TestResult {
         return TestResult::Fail("v1 new-fw must not advertise rocker keys");
     }
     // Old firmware without the cap: no rocker keys either.
-    let mut info = info;
     info.fw_version = 0x010000;
     info.has_rocker = false;
     let caps = caps_for(&info, PsmouseProtocol::ElantechV1);
