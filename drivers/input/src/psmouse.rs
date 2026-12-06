@@ -100,10 +100,11 @@
 //!   reports its own `ABS_MT_PRESSURE`.
 //!
 //! Probe order follows Linux `psmouse_extensions()`: Synaptics, then
-//! ALPS, then Elantech, then TrackPoint, then a full reset (the vendor probes
-//! can confuse a plain mouse), then Explorer (whose knock includes the
-//! IntelliMouse knock as a prefix), then IntelliMouse, then bare PS/2
-//! fallback. An Elantech match claims the device outright — absolute
+//! ALPS, then Elantech, then TrackPoint, then RESET_DIS + a full
+//! reset (the vendor probes can confuse a plain mouse), then
+//! Explorer (whose knock includes the IntelliMouse knock as a
+//! prefix), then IntelliMouse, then bare PS/2 fallback. An
+//! Elantech match claims the device outright — absolute
 //! mode is already enabled, so the wheel knocks must not run after it.
 //! An ALPS match claims it the same way, once `alps_enable_absolute`
 //! has entered absolute mode; a failed ALPS enablement does not
@@ -241,6 +242,10 @@ pub const SYN_QUE_EXT_CAPAB_0C: u8 = 0x0c;
 pub const SYN_QUE_EXT_MAX_COORDS: u8 = 0x0d;
 /// Read minimum reported coordinates.
 pub const SYN_QUE_EXT_MIN_COORDS: u8 = 0x0f;
+/// Read more-extended capabilities (Linux `synaptics.h`:
+/// `SYN_QUE_MEXT_CAPAB_10`); answered only when the MODES
+/// response carries the MEXT bit (Linux `synaptics_query_modes`).
+pub const SYN_QUE_MEXT_CAPAB_10: u8 = 0x10;
 
 // ── Synaptics mode byte bits (Linux `synaptics.h` / Guide Fig 2-14) ───────
 
@@ -269,10 +274,14 @@ pub const SYN_PS_CLIENT_CMD: u8 = 0x28;
 /// then `SETRATE(0xC8)`).
 pub const SYN_AGM_SET_RATE: u8 = 0xC8;
 
-/// Sample rate the pad runs at after reset (PS/2 default); the
-/// mode byte takes `HIGH_RATE` when the rate is >= 80 (Linux
-/// `synaptics_set_mode` / `synaptics_set_rate`).
-pub const SYNAPTICS_RATE: u32 = 100;
+/// Sample rate Linux records for a Synaptics pad (Linux
+/// `synaptics_set_rate`: a rate >= 80 sets the `HIGH_RATE` mode
+/// bit and clamps `psmouse->rate` to 80 — no `SETRATE` byte is
+/// ever sent on the wire for a Synaptics pad, the mode byte
+/// governs the report rate). The mode byte takes `HIGH_RATE`
+/// when the rate is >= 80 (Linux `synaptics_set_mode` /
+/// `synaptics_set_rate`); 80 keeps it set, exactly like 100 did.
+pub const SYNAPTICS_RATE: u32 = 80;
 
 /// BTN_TOUCH hysteresis (Linux `synaptics_process_packet`):
 /// touch asserts when `z > 30`, releases when `z < 25`.
@@ -335,6 +344,22 @@ pub const fn syn_cap_max_dimensions(ext_cap_0c: u32) -> bool {
 /// answers the min-coordinates query (0x0f).
 pub const fn syn_cap_min_dimensions(ext_cap_0c: u32) -> bool {
     ext_cap_0c & 0x002000 != 0
+}
+
+/// `SYN_MEXT_CAP_BIT(m)`: MODES-response byte 0 bit 1 — the pad
+/// answers the more-extended-capabilities query
+/// (`SYN_QUE_MEXT_CAPAB_10`, Linux `synaptics_query_modes`).
+pub const fn syn_mext_cap_bit(modes_byte0: u8) -> bool {
+    modes_byte0 & 0x02 != 0
+}
+
+/// `SYN_CAP_EXT_BUTTONS_STICK(ex10)`: extended-capabilities-0x10
+/// bit 16 — the pad's external buttons are the trackstick's,
+/// wired through the pass-through port (Linux
+/// `synaptics_report_ext_buttons` / `set_input_params`). Stored
+/// with the queried hardware; the evdev caps do not consume it yet.
+pub const fn syn_cap_ext_buttons_stick(ext_cap_10: u32) -> bool {
+    ext_cap_10 & 0x010000 != 0
 }
 
 /// `SYN_CAP_ADV_GESTURE(ex0c)`: ext-cap-0x0c bit 19.
@@ -1031,7 +1056,13 @@ pub trait Ps2Transport {
 /// `Disable (0xF5)` commands checked against the *first* reply
 /// byte — that was wrong on both counts; the Linux source says
 /// `SETRES` and `param[1]`.
-fn detect_synaptics<T: Ps2Transport>(t: &mut T) -> bool {
+///
+/// The only detect on the init path: Linux detects once in
+/// `psmouse_extensions` and `__synaptics_init` never re-detects
+/// (the second `synaptics_detect` in Linux is reconnect-only), so
+/// [`synaptics_enable_absolute`] does not detect — it assumes
+/// this already ran in [`negotiate_protocol`].
+pub(crate) fn detect_synaptics<T: Ps2Transport>(t: &mut T) -> bool {
     for _ in 0..4 {
         let _ = t.send_param(CMD_SET_RES, 0);
     }
@@ -1067,6 +1098,11 @@ pub struct SynapticsHw {
     pub ext_cap: u32,
     /// Extended capabilities 0x0c as one 24-bit value.
     pub ext_cap_0c: u32,
+    /// More-extended capabilities (0x10 query) as one 24-bit
+    /// value (0 when the pad has no MEXT bit or was not queried —
+    /// Linux only queries it when `SYN_ID_FULL >= 0x705` and the
+    /// MODES response carries the MEXT bit).
+    pub ext_cap_10: u32,
     /// X resolution in units/mm (0 if the pad does not answer).
     pub x_res: u32,
     /// Y resolution in units/mm (0 if the pad does not answer).
@@ -1091,8 +1127,6 @@ pub struct SynapticsHw {
 /// [`synaptics_enable_absolute`] performs before returning.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SynapticsEnableError {
-    /// The Synaptics knock did not match (not a Synaptics pad).
-    Detect,
     /// A hardware query failed or answered inconsistently.
     Query,
     /// The mode-set sequence was not accepted.
@@ -1146,11 +1180,25 @@ pub fn synaptics_query_hardware<T: Ps2Transport>(
     }
     hw.firmware_id = ((r[0] as u32) << 16) | ((r[1] as u32) << 8) | r[2] as u32;
 
-    // Board ID (encoded in the QUERY MODES response).
-    if !synaptics_send_cmd(t, SYN_QUE_MODES, &mut r) {
-        return Err(SynapticsEnableError::Query);
+    // Board ID (encoded in the QUERY MODES response) + the
+    // more-extended capabilities (Linux `synaptics_query_modes`):
+    // firmwares before 7.5 (`SYN_ID_FULL < 0x705`) encode no
+    // board ID, so the query is skipped entirely for them; a
+    // MODES response with the MEXT bit set is followed by the
+    // 0x10 query. Both queries are fatal on failure for pads
+    // that answer them, exactly as in Linux.
+    if syn_id_full(hw.identity) >= 0x705 {
+        if !synaptics_send_cmd(t, SYN_QUE_MODES, &mut r) {
+            return Err(SynapticsEnableError::Query);
+        }
+        hw.board_id = (((r[0] & 0xfc) as u32) << 6) | r[1] as u32;
+        if syn_mext_cap_bit(r[0]) {
+            if !synaptics_send_cmd(t, SYN_QUE_MEXT_CAPAB_10, &mut r) {
+                return Err(SynapticsEnableError::Query);
+            }
+            hw.ext_cap_10 = ((r[0] as u32) << 16) | ((r[1] as u32) << 8) | r[2] as u32;
+        }
     }
-    hw.board_id = (((r[0] & 0xfc) as u32) << 6) | r[1] as u32;
 
     // Capabilities.
     if !synaptics_send_cmd(t, SYN_QUE_CAPABILITIES, &mut r) {
@@ -1201,8 +1249,13 @@ pub fn synaptics_query_hardware<T: Ps2Transport>(
             hw.x_max = ((r[0] as u32) << 5) | (((r[1] & 0x0f) as u32) << 1);
             hw.y_max = ((r[2] as u32) << 5) | (((r[1] & 0xf0) as u32) >> 3);
         }
-        if syn_ext_cap_requests(hw.capabilities) >= 7
-            && syn_cap_min_dimensions(hw.ext_cap_0c)
+        if syn_cap_min_dimensions(hw.ext_cap_0c)
+            && (syn_ext_cap_requests(hw.capabilities) >= 7
+                // Firmware v8.1 does not report a proper number
+                // of extended capabilities, but has been proven
+                // to report correct min coordinates (Linux
+                // `synaptics_resolution`, comment verbatim).
+                || syn_id_full(hw.identity) == 0x801)
             && synaptics_send_cmd(t, SYN_QUE_EXT_MIN_COORDS, &mut r)
         {
             hw.x_min = ((r[0] as u32) << 5) | (((r[1] & 0x0f) as u32) << 1);
@@ -1259,22 +1312,28 @@ pub fn synaptics_mode_byte(hw: &SynapticsHw, rate: u32) -> u8 {
 }
 
 /// Full absolute-mode enablement (Linux `__synaptics_init` minus
-/// the reset, which the caller already performed): detect → query
-/// hardware → set the absolute mode byte.
+/// the reset, which the caller already performed): query hardware
+/// → set the absolute mode byte. The detect is NOT repeated here:
+/// Linux detects once in `psmouse_extensions` and `__synaptics_init`
+/// never re-detects (its second `synaptics_detect` is
+/// reconnect-only), so a pad detected by [`negotiate_protocol`]
+/// is initialized without a second knock — the reset and wheel
+/// knocks in between must not get a vote on whether it is still
+/// a Synaptics pad. The identify query re-verifies the pad
+/// (`SYN_ID_IS_SYNAPTICS` is fatal), which is the agreement Linux
+/// relies on after the detect.
 ///
-/// Precondition: the device was reset and set to defaults, and
-/// data reporting is still disabled (the Guide requires the pad
-/// to be disabled before the mode-set sequence; the caller sends
-/// Enable `0xF4` afterwards to start the 6-byte packet stream).
-/// On any error the pad stays in relative mode and the caller
-/// keeps the 3-byte protocol.
+/// Precondition: the device was detected as Synaptics in this
+/// same bring-up (see [`negotiate_protocol`]), was reset and set
+/// to defaults, and data reporting is still disabled (the Guide
+/// requires the pad to be disabled before the mode-set sequence;
+/// the caller sends Enable `0xF4` afterwards to start the 6-byte
+/// packet stream). On any error the pad stays in relative mode
+/// and the caller keeps the 3-byte protocol.
 pub fn synaptics_enable_absolute<T: Ps2Transport>(
     t: &mut T,
     rate: u32,
 ) -> Result<SynapticsHw, SynapticsEnableError> {
-    if !detect_synaptics(t) {
-        return Err(SynapticsEnableError::Detect);
-    }
     let mut hw = synaptics_query_hardware(t)?;
     let mode = synaptics_mode_byte(&hw, rate);
     if !synaptics_mode_cmd(t, mode) {
@@ -1721,11 +1780,11 @@ fn knock_get_id<T: Ps2Transport>(t: &mut T, rates: &[u8]) -> Option<u8> {
 /// Elantech detect (magic knock + firmware signature +
 /// absolute-mode enablement — a match claims the device outright
 /// and returns immediately, before any reset or wheel knock),
-/// TrackPoint secondary ID (claims the standard protocol), full reset to
-/// defaults, Explorer attempt (IntelliMouse knock as
-/// its prefix, then the Explorer knock; ID must be `0x04`, then the
-/// 4.0 tilt knock), IntelliMouse attempt (ID must be `0x03`), bare
-/// PS/2 fallback.
+/// TrackPoint secondary ID (claims the standard protocol),
+/// RESET_DIS + full reset to defaults, Explorer attempt
+/// (IntelliMouse knock as its prefix, then the Explorer knock;
+/// ID must be `0x04`, then the 4.0 tilt knock), IntelliMouse
+/// attempt (ID must be `0x03`), bare PS/2 fallback.
 ///
 /// The vendor probes run before the wheel knocks because some
 /// Synaptics pads emulate the IntelliMouse protocol — probing them
@@ -1743,8 +1802,15 @@ pub fn negotiate_protocol<T: Ps2Transport>(t: &mut T) -> (PsmouseHardware, Psmou
     let mut hw = PsmouseHardware::Generic;
     if detect_synaptics(t) {
         hw = PsmouseHardware::Synaptics;
-    } else if detect_alps(t) {
-        hw = PsmouseHardware::Alps;
+    } else {
+        // Linux `psmouse_extensions` sends RESET_DIS immediately
+        // before the ALPS try, so a device confused by the
+        // Synaptics knock is back at defaults before the ALPS
+        // reports are read.
+        let _ = t.send(CMD_SET_DEFAULTS);
+        if detect_alps(t) {
+            hw = PsmouseHardware::Alps;
+        }
     }
     // ALPS, in Linux order (after Synaptics, before Elantech).
     // A pad that identifies AND enters absolute mode claims the
@@ -1792,7 +1858,11 @@ pub fn negotiate_protocol<T: Ps2Transport>(t: &mut T) -> (PsmouseHardware, Psmou
         return (PsmouseHardware::TrackPoint, PsmouseProtocol::Standard);
     }
 
-    // Reset to defaults before the wheel knocks.
+    // Reset to defaults before the wheel knocks (Linux
+    // `psmouse_extensions`: RESET_DIS, then a full reset —
+    // "some mice put themselves to sleep when they see
+    // PSMOUSE_RESET_DIS", so the full reset follows it).
+    let _ = t.send(CMD_SET_DEFAULTS);
     let _ = t.reset();
 
     // Explorer attempt (Linux `im_explorer_detect`).

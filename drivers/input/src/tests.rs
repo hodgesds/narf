@@ -11962,7 +11962,8 @@ mod psmouse_smokes {
         fake.trackpoint = Some([3, 0x63]);
         let (hw, proto) = negotiate_protocol(&mut fake);
         let mut expected = probe_prefix_sent();
-        expected.pop(); // TrackPoint claims before the fallback FF reset.
+        expected.pop(); // TrackPoint claims before the fallback RESET_DIS + FF reset.
+        expected.pop();
         let wire_ok = hw == PsmouseHardware::TrackPoint
             && proto == PsmouseProtocol::Standard
             && fake.sent == expected
@@ -12022,8 +12023,9 @@ mod psmouse_smokes {
 
     /// The shared probe prefix every negotiation runs: Synaptics
     /// detect (4x SETRES(0) + GETINFO, answered "not Synaptics"),
-    /// ALPS E6 report (answered "not ALPS"), Elantech magic knock
-    /// (answered "not Elantech"), then reset (BAT + ID).
+    /// RESET_DIS, ALPS E6 report (answered "not ALPS"), Elantech
+    /// magic knock (answered "not Elantech"), then RESET_DIS +
+    /// reset (BAT + ID).
     /// Returns the bytes the driver must have sent, and consumes
     /// the matching replies from the fake.
     fn probe_prefix_sent() -> Vec<u8> {
@@ -12033,6 +12035,8 @@ mod psmouse_smokes {
             sent.extend_from_slice(&[0xE8, 0x00]);
         }
         sent.push(0xE9);
+        // RESET_DIS before the ALPS try (Linux `psmouse_extensions`).
+        sent.push(0xF6);
         // ALPS E6: SETRES(0xE6), SETSCALE11, SETSCALE11, GETINFO.
         sent.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
         // Elantech magic knock: SETDEFAULTS, DISABLE, 3x
@@ -12040,7 +12044,8 @@ mod psmouse_smokes {
         sent.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
         // Secondary-ID probe is rejected by an ordinary mouse.
         sent.push(0xE1);
-        // Reset.
+        // RESET_DIS, then the full reset, before the wheel knocks.
+        sent.push(0xF6);
         sent.push(0xFF);
         sent
     }
@@ -12185,6 +12190,8 @@ mod psmouse_smokes {
         want.push(0xE9);
         want.extend_from_slice(&[0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9]);
         want.push(0xE1);
+        // RESET_DIS, then the full reset, before the wheel knocks.
+        want.push(0xF6);
         want.push(0xFF);
         want.extend_from_slice(&set_rate(200));
         want.extend_from_slice(&set_rate(100));
@@ -12219,6 +12226,8 @@ mod psmouse_smokes {
             sent.extend_from_slice(&[0xE8, 0x00]);
         }
         sent.push(0xE9);
+        // RESET_DIS before the ALPS try (Linux `psmouse_extensions`).
+        sent.push(0xF6);
         // Boolean detect: E6, then E7.
         sent.extend_from_slice(&[0xE8, 0xE6, 0xE6, 0xE6, 0xE9]);
         sent.extend_from_slice(&[0xE8, 0xE7, 0xE7, 0xE7, 0xE9]);
@@ -12696,8 +12705,9 @@ mod psmouse_smokes {
         }
         let mut want = probe_prefix_sent();
         // The probe prefix ends with the magic knock, the TrackPoint
-        // secondary-ID probe (0xE1), then the reset; the Elantech
-        // path returns before both, so drop them.
+        // secondary-ID probe (0xE1), then RESET_DIS + the reset; the
+        // Elantech path returns before all three, so drop them.
+        want.pop();
         want.pop();
         want.pop();
         // FW version / capabilities / samples: sliced queries.
@@ -12853,7 +12863,9 @@ mod psmouse_smokes {
             return TestResult::Fail("Elantech v4 info (ranges/width/flags) wrong");
         }
         let mut want = probe_prefix_sent();
-        // Elantech returns before the TrackPoint probe and the reset.
+        // Elantech returns before the TrackPoint probe, RESET_DIS,
+        // and the reset.
+        want.pop();
         want.pop();
         want.pop();
         want.extend_from_slice(&sliced_cmd(0x01));
@@ -12906,7 +12918,9 @@ mod psmouse_smokes {
             return TestResult::Fail("Elantech v1 info (ranges/jumpy) wrong");
         }
         let mut want = probe_prefix_sent();
-        // Elantech returns before the TrackPoint probe and the reset.
+        // Elantech returns before the TrackPoint probe, RESET_DIS,
+        // and the reset.
+        want.pop();
         want.pop();
         want.pop();
         want.extend_from_slice(&sliced_cmd(0x01));
@@ -16973,22 +16987,28 @@ fn smoke_synaptics_query_mode_wire_sequence() -> TestResult {
     // 0x0c, resolution.
     let replies = [
         0x05, 0x47, 0x04, // detect: byte 1 == 0x47 → Synaptics
-        0x05, 0x47, 0x04, // identify: minor 5, major 4
+        0x05, 0x47,
+        0x07, // identify: minor 5, major 7 (SYN_ID_FULL 0x705, so MODES is queried)
         0x01, 0x00, 0x80, // model: sensor 1, NEWABS (bit 7)
         0x00, 0x07, 0x05, // firmware 0x000705
-        0x3B, 0x47, 0x00, // modes: board id 0xE47
+        0x39, 0x47, 0x00, // modes: board id 0xE47 (MEXT bit clear)
         0xC0, 0x47, 0x00, // caps: extended, 4 ext requests, submodel 0x47
         0x00, 0x00, 0x00, // ext caps: none
         0x00, 0x00, 0x00, // ext caps 0x0c: none
         85, 0x80, 94, // resolution: 85 x 94 units/mm
     ];
     let mut fake = FakePs2::new(&replies);
+    // Detect runs first and exactly once (Linux detects once in
+    // `psmouse_extensions`); the enablement below must not repeat it.
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on a Synaptics pad");
+    }
     let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
         Ok(hw) => hw,
         Err(_e) => return TestResult::Fail("enablement must succeed on a Synaptics pad"),
     };
     // Queried hardware, decoded per Linux `synaptics_query_hardware`.
-    if hw.identity != 0x054704 || hw.model_id != 0x010080 || hw.firmware_id != 0x000705 {
+    if hw.identity != 0x054707 || hw.model_id != 0x010080 || hw.firmware_id != 0x000705 {
         return TestResult::Fail("identity/model/firmware decode wrong");
     }
     if hw.board_id != 0xE47 || hw.capabilities != 0xC04700 {
@@ -16998,8 +17018,8 @@ fn smoke_synaptics_query_mode_wire_sequence() -> TestResult {
         return TestResult::Fail("resolution/newabs decode wrong");
     }
     // Mode byte (Linux `synaptics_set_mode`): ABSOLUTE | HIGH_RATE
-    // (rate 100 >= 80) | W_MODE (extended caps) | DISABLE_GESTURE
-    // (major 4 >= 4) = 0xC5.
+    // (rate 80 >= 80) | W_MODE (extended caps) | DISABLE_GESTURE
+    // (major 7 >= 4) = 0xC5.
     if hw.mode != 0xC5 {
         return TestResult::Fail("mode byte must be 0xC5 (abs+rate+W+disgest)");
     }
@@ -17029,6 +17049,260 @@ fn smoke_synaptics_query_mode_wire_sequence() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input", smoke_synaptics_query_mode_wire_sequence);
+
+fn smoke_synaptics_modes_query_skipped_below_705() -> TestResult {
+    use crate::psmouse;
+    // Firmware before 7.5 (SYN_ID_FULL 0x405 < 0x705) encodes no
+    // board ID: Linux `synaptics_query_modes` skips the MODES
+    // query entirely (and the 0x10 query with it).
+    let replies = [
+        0x05, 0x47, 0x04, // detect: byte 1 == 0x47 → Synaptics
+        0x05, 0x47, 0x04, // identify: minor 5, major 4
+        0x01, 0x00, 0x80, // model: sensor 1, NEWABS (bit 7)
+        0x00, 0x07, 0x05, // firmware 0x000705
+        0xC0, 0x47, 0x00, // caps: extended, 4 ext requests, submodel 0x47
+        0x00, 0x00, 0x00, // ext caps: none
+        0x00, 0x00, 0x00, // ext caps 0x0c: none
+        85, 0x80, 94, // resolution: 85 x 94 units/mm
+    ];
+    let mut fake = FakePs2::new(&replies);
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on a Synaptics pad");
+    }
+    let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("enablement must succeed without a MODES query"),
+    };
+    if hw.board_id != 0 || hw.ext_cap_10 != 0 {
+        return TestResult::Fail("pre-7.5 pad must report no board id and no ext_cap_10");
+    }
+    if hw.identity != 0x054704 {
+        return TestResult::Fail("identity decode wrong");
+    }
+    // Exact wire: detect, then one sliced query + GETINFO per
+    // query (identify 0x00, model 0x03, firmware 0x0a, caps
+    // 0x02, ext caps 0x09, ext caps 0x0c, resolution 0x08) — no
+    // MODES (0x01) query — then the mode set.
+    let mut want = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        want.extend_from_slice(&[0xE8, 0x00]);
+    }
+    want.push(0xE9);
+    for q in [0x00, 0x03, 0x0a, 0x02, 0x09, 0x0c, 0x08] {
+        want.extend_from_slice(&syn_query_wire(q));
+    }
+    want.extend_from_slice(&syn_query_wire(0xC5)[..9]);
+    want.extend_from_slice(&[0xF3, 0x14]);
+    if fake.sent != want {
+        return TestResult::Fail("pre-7.5 wire sequence must skip the MODES query");
+    }
+    if !fake.replies.is_empty() {
+        return TestResult::Fail("pre-7.5 replies must be fully consumed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_synaptics_modes_query_skipped_below_705
+);
+
+fn smoke_synaptics_mext_capab_10_queried() -> TestResult {
+    use crate::psmouse;
+    // MODES response with the MEXT bit set (byte 0 bit 1): Linux
+    // `synaptics_query_modes` follows up with the 0x10 query and
+    // records ext_cap_10.
+    let replies = [
+        0x05, 0x47, 0x04, // detect: byte 1 == 0x47 → Synaptics
+        0x05, 0x47, 0x07, // identify: minor 5, major 7
+        0x01, 0x00, 0x80, // model: sensor 1, NEWABS (bit 7)
+        0x00, 0x07, 0x05, // firmware 0x000705
+        0xFE, 0x23, 0x00, // modes: MEXT bit set, board id 0x3F23
+        0x00, 0x01, 0x00, // ext caps 0x10: 0x000100
+        0xC0, 0x47, 0x00, // caps: extended, 4 ext requests, submodel 0x47
+        0x00, 0x00, 0x00, // ext caps: none
+        0x00, 0x00, 0x00, // ext caps 0x0c: none
+        85, 0x80, 94, // resolution: 85 x 94 units/mm
+    ];
+    let mut fake = FakePs2::new(&replies);
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on a Synaptics pad");
+    }
+    let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("enablement must succeed with a MEXT pad"),
+    };
+    if hw.board_id != 0x3F23 || hw.ext_cap_10 != 0x000100 {
+        return TestResult::Fail("board id / ext_cap_10 decode wrong");
+    }
+    if psmouse::syn_cap_ext_buttons_stick(hw.ext_cap_10)
+        || !psmouse::syn_cap_ext_buttons_stick(0x010000)
+    {
+        return TestResult::Fail("ext-buttons-stick bit (ext_cap_10 bit 16) decode wrong");
+    }
+    // Exact wire: the full query list with the 0x10 query
+    // immediately after MODES (0x01), then the mode set.
+    let mut want = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        want.extend_from_slice(&[0xE8, 0x00]);
+    }
+    want.push(0xE9);
+    for q in [0x00, 0x03, 0x0a, 0x01, 0x10, 0x02, 0x09, 0x0c, 0x08] {
+        want.extend_from_slice(&syn_query_wire(q));
+    }
+    want.extend_from_slice(&syn_query_wire(0xC5)[..9]);
+    want.extend_from_slice(&[0xF3, 0x14]);
+    if fake.sent != want {
+        return TestResult::Fail("MEXT wire sequence must query 0x10 after MODES");
+    }
+    if !fake.replies.is_empty() {
+        return TestResult::Fail("MEXT replies must be fully consumed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_mext_capab_10_queried);
+
+fn smoke_synaptics_min_coords_801_carveout() -> TestResult {
+    use crate::psmouse;
+    // Firmware v8.1 (SYN_ID_FULL 0x801) reports only 6 extended
+    // capability requests, below the 7 the min-coordinates query
+    // normally needs — but Linux queries it anyway for 0x801
+    // (`synaptics_resolution` carve-out), because v8.1 has been
+    // proven to report correct min coordinates.
+    let replies = [
+        0x05, 0x47, 0x04, // detect
+        0x01, 0x47, 0x08, // identify: minor 1, major 8 (SYN_ID_FULL 0x801)
+        0x01, 0x00, 0x80, // model: NEWABS
+        0x00, 0x08, 0x01, // firmware 0x000801
+        0x3C, 0x47, 0x00, // modes: board id 0xF47 (MEXT bit clear)
+        0xE0, 0x47, 0x00, // caps: extended, 6 ext requests, submodel 0x47
+        0x00, 0x00, 0x00, // ext caps: none
+        0x02, 0x20, 0x00, // ext caps 0x0c: MAX + MIN dimensions
+        85, 0x80, 94, // resolution: 85 x 94 units/mm
+        0x10, 0x00, 0x10, // max coords: x/y max 0x200
+        0x08, 0x00, 0x08, // min coords: x/y min 0x100
+    ];
+    let mut fake = FakePs2::new(&replies);
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on a v8.1 pad");
+    }
+    let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("enablement must succeed on a v8.1 pad"),
+    };
+    if hw.x_min != 0x100 || hw.y_min != 0x100 || hw.x_max != 0x200 || hw.y_max != 0x200 {
+        return TestResult::Fail("v8.1 min/max coordinates decode wrong");
+    }
+    // Exact wire: the min-coordinates query (0x0f) runs even
+    // with only 6 ext requests, then the mode set.
+    let mut want = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        want.extend_from_slice(&[0xE8, 0x00]);
+    }
+    want.push(0xE9);
+    for q in [0x00, 0x03, 0x0a, 0x01, 0x02, 0x09, 0x0c, 0x08, 0x0d, 0x0f] {
+        want.extend_from_slice(&syn_query_wire(q));
+    }
+    want.extend_from_slice(&syn_query_wire(0xC5)[..9]);
+    want.extend_from_slice(&[0xF3, 0x14]);
+    if fake.sent != want {
+        return TestResult::Fail("v8.1 wire sequence must include the 0x0f query");
+    }
+    if !fake.replies.is_empty() {
+        return TestResult::Fail("v8.1 replies must be fully consumed");
+    }
+    // Control: the same pad at SYN_ID_FULL 0x705 (not 0x801) with
+    // 6 ext requests must NOT get the min-coordinates query.
+    let control_replies = [
+        0x05, 0x47, 0x04, // detect
+        0x05, 0x47, 0x07, // identify: minor 5, major 7
+        0x01, 0x00, 0x80, // model: NEWABS
+        0x00, 0x07, 0x05, // firmware 0x000705
+        0x3C, 0x47, 0x00, // modes: board id 0xF47 (MEXT bit clear)
+        0xE0, 0x47, 0x00, // caps: extended, 6 ext requests
+        0x00, 0x00, 0x00, // ext caps: none
+        0x02, 0x20, 0x00, // ext caps 0x0c: MAX + MIN dimensions
+        85, 0x80, 94, // resolution: 85 x 94 units/mm
+        0x10, 0x00, 0x10, // max coords: x/y max 0x200
+    ];
+    let mut fake = FakePs2::new(&control_replies);
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on the control pad");
+    }
+    let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("enablement must succeed on the control pad"),
+    };
+    if hw.x_min != 0 || hw.y_min != 0 || hw.x_max != 0x200 || hw.y_max != 0x200 {
+        return TestResult::Fail("control pad must report max coords but no min coords");
+    }
+    let mut want = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        want.extend_from_slice(&[0xE8, 0x00]);
+    }
+    want.push(0xE9);
+    for q in [0x00, 0x03, 0x0a, 0x01, 0x02, 0x09, 0x0c, 0x08, 0x0d] {
+        want.extend_from_slice(&syn_query_wire(q));
+    }
+    want.extend_from_slice(&syn_query_wire(0xC5)[..9]);
+    want.extend_from_slice(&[0xF3, 0x14]);
+    if fake.sent != want {
+        return TestResult::Fail("control wire sequence must skip the 0x0f query");
+    }
+    if !fake.replies.is_empty() {
+        return TestResult::Fail("control replies must be fully consumed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_min_coords_801_carveout);
+
+fn smoke_synaptics_enablement_skips_second_detect() -> TestResult {
+    use crate::psmouse;
+    // Linux detects once: `synaptics_enable_absolute` must not
+    // re-send the detect knock (4x SETRES(0) + GETINFO) — the
+    // first wire bytes after a detect are the identify query.
+    // Driven the way `enable_mouse_channel` does it: detect first
+    // (as `negotiate_protocol` does), then enable on a fake that
+    // only answers the queries.
+    let mut detect_fake = FakePs2::new(&[0x05, 0x47, 0x04]);
+    if !psmouse::detect_synaptics(&mut detect_fake) {
+        return TestResult::Fail("detect must match on a Synaptics pad");
+    }
+    // Query replies only — no detect GETINFO reply is scripted,
+    // so a second detect knock would starve the identify query.
+    let replies = [
+        0x05, 0x47, 0x07, // identify: minor 5, major 7
+        0x01, 0x00, 0x80, // model: NEWABS
+        0x00, 0x07, 0x05, // firmware 0x000705
+        0x39, 0x47, 0x00, // modes: board id 0xE47 (MEXT bit clear)
+        0xC0, 0x47, 0x00, // caps: extended, 4 ext requests
+        0x00, 0x00, 0x00, // ext caps: none
+        0x00, 0x00, 0x00, // ext caps 0x0c: none
+        85, 0x80, 94, // resolution
+    ];
+    let mut fake = FakePs2::new(&replies);
+    let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("enablement must succeed without a second detect"),
+    };
+    if hw.mode != 0xC5 || hw.board_id != 0xE47 {
+        return TestResult::Fail("enablement without detect must still query + set mode");
+    }
+    // The first wire bytes must be the identify sliced query, not
+    // the 4x SETRES(0) detect knock.
+    if fake.sent.len() < 9 || fake.sent[..9] != syn_query_wire(0x00)[..9] {
+        return TestResult::Fail(
+            "enablement must start with the identify query, not a detect knock",
+        );
+    }
+    if !fake.replies.is_empty() {
+        return TestResult::Fail("query replies must be fully consumed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_synaptics_enablement_skips_second_detect
+);
 
 fn smoke_synaptics_mode_byte_table() -> TestResult {
     use crate::psmouse::{synaptics_mode_byte, SynapticsHw};
@@ -17076,6 +17350,14 @@ fn smoke_synaptics_mode_byte_table() -> TestResult {
     };
     if synaptics_mode_byte(&hw, 40) != 0x85 {
         return TestResult::Fail("rate 40 must drop HIGH_RATE (0x85)");
+    }
+    // Rate 80 is the Linux clamp (`synaptics_set_rate`): HIGH_RATE
+    // is still set, and SYNAPTICS_RATE records the clamped value.
+    if synaptics_mode_byte(&hw, 80) != 0xC5 {
+        return TestResult::Fail("rate 80 must keep HIGH_RATE (0xC5)");
+    }
+    if crate::psmouse::SYNAPTICS_RATE != 80 {
+        return TestResult::Fail("SYNAPTICS_RATE must be the Linux-clamped 80");
     }
     TestResult::Pass
 }
@@ -17156,20 +17438,21 @@ fn smoke_synaptics_validate_bytes() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_synaptics_validate_bytes);
 
-fn smoke_synaptics_query_failure_falls_back() -> TestResult {
+fn smoke_synaptics_detect_failure_falls_back() -> TestResult {
     use crate::i8042_mouse;
-    use crate::psmouse::{synaptics_enable_absolute, SynapticsEnableError, SYNAPTICS_RATE};
+    use crate::psmouse;
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_global, InputEvent};
     init_global_ring(8);
     __reset_global_ring_for_test();
     i8042_mouse::__reset_for_test();
 
     // The detect GETINFO answers "not Synaptics" (byte 1 != 0x47):
-    // enablement fails at Detect and sends nothing past the knock.
+    // the detect fails and sends nothing past the knock — the
+    // enablement is never attempted on a non-Synaptics device
+    // (Linux detects once in `psmouse_extensions`).
     let mut fake = FakePs2::new(&[0x00, 0x00, 0x00]);
-    match synaptics_enable_absolute(&mut fake, SYNAPTICS_RATE) {
-        Err(SynapticsEnableError::Detect) => {}
-        _ => return TestResult::Fail("non-Synaptics detect must fail with Detect"),
+    if psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("non-Synaptics detect must fail");
     }
     let mut want = alloc::vec::Vec::new();
     for _ in 0..4 {
@@ -17189,13 +17472,33 @@ fn smoke_synaptics_query_failure_falls_back() -> TestResult {
         _ => TestResult::Fail("relative fallback packet must still decode"),
     }
 }
+kernel_test_in!("drivers/input", smoke_synaptics_detect_failure_falls_back);
+
+fn smoke_synaptics_query_failure_falls_back() -> TestResult {
+    use crate::psmouse::SYNAPTICS_RATE;
+    use crate::psmouse::{detect_synaptics, synaptics_enable_absolute, SynapticsEnableError};
+    // Detect matches, then the identify query gets no reply at
+    // all: enablement fails with Query (the query — not a second
+    // detect — is what re-verifies the pad after detection).
+    let mut fake = FakePs2::new(&[0x05, 0x47, 0x04]);
+    if !detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on a Synaptics pad");
+    }
+    match synaptics_enable_absolute(&mut fake, SYNAPTICS_RATE) {
+        Err(SynapticsEnableError::Query) => TestResult::Pass,
+        _ => TestResult::Fail("identify timeout must fail with Query"),
+    }
+}
 kernel_test_in!("drivers/input", smoke_synaptics_query_failure_falls_back);
 
 fn smoke_synaptics_mode_set_failure_reasserts_relative() -> TestResult {
-    use crate::psmouse::{synaptics_enable_absolute, SynapticsEnableError, SYNAPTICS_RATE};
-    // Same replies as the success fixture.
+    use crate::psmouse::{
+        detect_synaptics, synaptics_enable_absolute, SynapticsEnableError, SYNAPTICS_RATE,
+    };
+    // Same replies as the success fixture, with identify at
+    // SYN_ID_FULL 0x705 so the MODES query stays in the sequence.
     let replies = [
-        0x05, 0x47, 0x04, 0x05, 0x47, 0x04, 0x01, 0x00, 0x80, 0x00, 0x07, 0x05, 0x3B, 0x47, 0x00,
+        0x05, 0x47, 0x04, 0x05, 0x47, 0x07, 0x01, 0x00, 0x80, 0x00, 0x07, 0x05, 0x39, 0x47, 0x00,
         0xC0, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 85, 0x80, 94,
     ];
     // 89 sends precede the mode set (9 detect + 8x10 queries);
@@ -17203,6 +17506,9 @@ fn smoke_synaptics_mode_set_failure_reasserts_relative() -> TestResult {
     // The re-assert afterwards must complete (only that one send
     // fails), so the pad ends back in relative mode.
     let mut fake = FakePs2::failing(&replies, 100);
+    if !detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on a Synaptics pad");
+    }
     match synaptics_enable_absolute(&mut fake, SYNAPTICS_RATE) {
         Err(SynapticsEnableError::ModeSet) => {}
         _ => return TestResult::Fail("failed mode commit must fail with ModeSet"),
@@ -17614,16 +17920,20 @@ fn smoke_synaptics_agm_mode_wire_sequence() -> TestResult {
     // bit 19).
     let replies = [
         0x05, 0x47, 0x04, // detect: byte 1 == 0x47 → Synaptics
-        0x05, 0x47, 0x04, // identify: minor 5, major 4
+        0x05, 0x47,
+        0x07, // identify: minor 5, major 7 (SYN_ID_FULL 0x705, so MODES is queried)
         0x01, 0x00, 0x80, // model: sensor 1, NEWABS (bit 7)
         0x00, 0x07, 0x05, // firmware 0x000705
-        0x3B, 0x47, 0x00, // modes: board id 0xE47
+        0x39, 0x47, 0x00, // modes: board id 0xE47 (MEXT bit clear)
         0xC0, 0x47, 0x02, // caps: extended, 4 ext requests, multifinger
         0x00, 0x00, 0x00, // ext caps: none
         0x08, 0x00, 0x00, // ext caps 0x0c: ADV_GESTURE
         85, 0x80, 94, // resolution: 85 x 94 units/mm
     ];
     let mut fake = FakePs2::new(&replies);
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on an AGM pad");
+    }
     let hw = match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
         Ok(hw) => hw,
         Err(_e) => return TestResult::Fail("enablement must succeed on an AGM pad"),
@@ -17660,10 +17970,13 @@ fn smoke_synaptics_agm_mode_failure_is_fatal() -> TestResult {
     // must fail with `ModeSet` and re-assert mode 0
     // (sliced 0x00 + `SETRATE(0x14)`) as its last 11 wire bytes.
     let replies = [
-        0x05, 0x47, 0x04, 0x05, 0x47, 0x04, 0x01, 0x00, 0x80, 0x00, 0x07, 0x05, 0x3B, 0x47, 0x00,
+        0x05, 0x47, 0x04, 0x05, 0x47, 0x07, 0x01, 0x00, 0x80, 0x00, 0x07, 0x05, 0x39, 0x47, 0x00,
         0xC0, 0x47, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 85, 0x80, 94,
     ];
     let mut fake = FakePs2::failing(&replies, 101);
+    if !psmouse::detect_synaptics(&mut fake) {
+        return TestResult::Fail("detect must match on an AGM pad");
+    }
     match psmouse::synaptics_enable_absolute(&mut fake, psmouse::SYNAPTICS_RATE) {
         Err(psmouse::SynapticsEnableError::ModeSet) => {}
         _ => return TestResult::Fail("AGM mode-set failure must be ModeSet"),

@@ -82,15 +82,31 @@
 //!      A failed device probe or final ENABLE does not publish a node.
 //!   4. Negotiate the protocol (`psmouse::negotiate_protocol`):
 //!      Synaptics/ALPS/Elantech probes, TrackPoint secondary ID, then
-//!      a reset and IntelliMouse/Explorer knocks for an unclaimed mouse. On failure the
-//!      device stays a 3-byte standard mouse. An Elantech match
-//!      returns before the reset/knocks, with absolute mode
-//!      already enabled.
-//!   5. Restore the sample rate to 100 (the knocks leave it at 80,
+//!      RESET_DIS + a reset and IntelliMouse/Explorer knocks for an
+//!      unclaimed mouse. On failure the device stays a 3-byte standard
+//!      mouse. An Elantech match returns before the reset/knocks, with
+//!      absolute mode already enabled.
+//!   5. Synaptics absolute-mode enablement (`crate::psmouse`):
+//!      query the hardware (identify/model/firmware/board/
+//!      capability/resolution), then set the absolute mode byte
+//!      (ABSOLUTE + HIGH_RATE + W_MODE + DISABLE_GESTURE,
+//!      committed with SETRATE 0x14). The detect is not repeated
+//!      here — it already ran inside `negotiate_protocol` (Linux
+//!      detects once; `__synaptics_init` never re-detects). Only
+//!      attempted when the negotiated hardware is Synaptics — an
+//!      Elantech match claims the device outright and must see no
+//!      further probes. On success the pad streams 6-byte absolute
+//!      packets; on any failure it stays a 3-byte relative mouse.
+//!   6. Restore the sample rate to 100 (the knocks leave it at 80,
 //!      or 40 after the Explorer tilt knock; Linux
-//!      `psmouse_initialize` does the same). The restore is skipped
-//!      for Elantech — a rate set loses register 0x07 on v4 hardware
-//!      (Linux `elantech_set_rate_restore_reg_07`).
+//!      `psmouse_initialize` does the same, after the protocol is
+//!      settled). The wire rate set is skipped for Elantech — a
+//!      rate set loses register 0x07 on v4 hardware (Linux
+//!      `elantech_set_rate_restore_reg_07`) — and for a negotiated
+//!      Synaptics absolute pad, whose rate Linux clamps to 80 via
+//!      the mode byte with no `SETRATE` byte on the wire (Linux
+//!      `synaptics_set_rate`). Resolution (SETRES 3) and 1:1
+//!      scaling are restored for every non-Elantech protocol.
 //!      ALPS absolute mode (`crate::alps`): once a pad is identified
 //!      by `psmouse::negotiate_protocol` — which runs
 //!      `psmouse::alps_enable_absolute` (`alps::probe_alps` +
@@ -124,16 +140,6 @@
 //!      interleaved packet flushes as a plain packet 20 ms after
 //!      it was stashed (checked lazily on the next byte and in
 //!      `poll()` — the IRQ path has no timer callback).
-//!   6. Synaptics absolute-mode enablement (`crate::psmouse`):
-//!      detect (4x SETRES(0) + GETINFO, byte 0x47), query the
-//!      hardware (identify/model/firmware/board/capability/
-//!      resolution), then set the absolute mode byte (ABSOLUTE +
-//!      HIGH_RATE + W_MODE + DISABLE_GESTURE, committed with
-//!      SETRATE 0x14). Only attempted when the negotiated hardware
-//!      is Synaptics — an Elantech match claims the device outright
-//!      and must see no further probes. On success the pad streams
-//!      6-byte absolute packets; on any failure it stays a 3-byte
-//!      relative mouse.
 //!   7. Send 0xD4 + 0xF4 (enable data reporting). This flips the
 //!      mouse from "idle" to "actively sending packets" — for a
 //!      negotiated Synaptics pad, the 6-byte absolute stream.
@@ -1139,31 +1145,13 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
         psmouse::set_detected(hw, proto);
     }
 
-    if reporting_ok {
-        // 4c. Restore the sample rate to 100 (Linux
-        // `psmouse_initialize`): the knocks leave it at 80, or 40
-        // after the Explorer tilt knock. Best-effort — a missed
-        // restore only costs report rate, not correctness.
-        // Skipped for Elantech: a rate set loses register 0x07 on
-        // v4 hardware (Linux `elantech_set_rate_restore_reg_07`
-        // exists for exactly this reason), and absolute mode does
-        // not need a 100 Hz sample rate.
-        let proto = psmouse::protocol();
-        if !matches!(
-            proto,
-            psmouse::PsmouseProtocol::ElantechV1 | psmouse::PsmouseProtocol::Elantech
-        ) {
-            let _ = aux_send_param(psmouse::CMD_SET_RATE, psmouse::RESTORE_RATE);
-            // Linux restores resolution and 1:1 scaling after protocol probing.
-            let _ = aux_send_param(psmouse::CMD_SET_RES, 3);
-            let _ = aux_send(psmouse::CMD_SET_SCALE11);
-        }
-    }
-
     if reporting_ok && psmouse::hardware() == psmouse::PsmouseHardware::Synaptics {
-        // 4d. Synaptics absolute-mode enablement (see
-        // `crate::psmouse`): detect, query, mode set. Must run
-        // while reporting is still disabled and before the 0xF4
+        // 4c. Synaptics absolute-mode enablement (see
+        // `crate::psmouse`): query, mode set. The detect already
+        // ran inside `negotiate_protocol` and is not repeated
+        // here (Linux detects once in `psmouse_extensions`;
+        // `__synaptics_init` never re-detects). Must run while
+        // reporting is still disabled and before the 0xF4
         // enable below. Only attempted on a negotiated Synaptics
         // pad — an Elantech match claims the device outright and
         // must see no further probes. On any failure the pad stays
@@ -1200,6 +1188,43 @@ fn enable_mouse_channel() -> Result<bool, InitError> {
                     e,
                 );
             }
+        }
+    }
+
+    if reporting_ok {
+        // 4d. Restore rate / resolution / scaling (Linux
+        // `psmouse_initialize`, which runs after the protocol is
+        // settled — hence after the Synaptics enablement above):
+        // the knocks leave the rate at 80, or 40 after the
+        // Explorer tilt knock. Best-effort — a missed restore
+        // only costs report rate, not correctness.
+        // No wire rate set for Elantech or for a negotiated
+        // Synaptics absolute pad: Elantech loses register 0x07
+        // on v4 hardware (Linux `elantech_set_rate_restore_reg_07`
+        // exists for exactly this reason), and for Synaptics the
+        // rate is governed by the mode byte — Linux
+        // `synaptics_set_rate` clamps to 80 with no `SETRATE`
+        // byte on the wire. A relative pad (including a Synaptics
+        // pad whose enablement failed) keeps the generic 100 Hz
+        // restore. Resolution and 1:1 scaling are restored for
+        // every non-Elantech protocol, including Synaptics
+        // absolute mode.
+        let proto = psmouse::protocol();
+        if !matches!(
+            proto,
+            psmouse::PsmouseProtocol::ElantechV1
+                | psmouse::PsmouseProtocol::Elantech
+                | psmouse::PsmouseProtocol::SynapticsAbsolute
+        ) {
+            let _ = aux_send_param(psmouse::CMD_SET_RATE, psmouse::RESTORE_RATE);
+        }
+        if !matches!(
+            proto,
+            psmouse::PsmouseProtocol::ElantechV1 | psmouse::PsmouseProtocol::Elantech
+        ) {
+            // Linux restores resolution and 1:1 scaling after protocol probing.
+            let _ = aux_send_param(psmouse::CMD_SET_RES, 3);
+            let _ = aux_send(psmouse::CMD_SET_SCALE11);
         }
     }
 
