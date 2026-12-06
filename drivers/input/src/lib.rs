@@ -40,6 +40,8 @@ pub mod i8042_mouse;
 pub mod intel_ish;
 #[cfg(target_arch = "x86_64")]
 pub mod psmouse;
+#[cfg(target_arch = "x86_64")]
+pub mod psmouse_quirks;
 pub mod rmi4_core;
 pub mod smbus_rmi;
 pub mod smbus_rmi_attn;

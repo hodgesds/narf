@@ -22764,3 +22764,510 @@ fn smoke_i8042_keys_go_to_secret_entry() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/input", smoke_i8042_keys_go_to_secret_entry);
+
+// ── Synaptics PNP/DMI quirks (#2841) ─────────────────────────────────────────
+// Fixtures built from Linux v7.4-rc5 `drivers/input/mouse/synaptics.c`
+// (`topbuttonpad_pnp_ids`, `forcepad_pnp_ids`, `min_max_pnpid_table`,
+// `toshiba_dmi_table`, `olpc_dmi_table`, `cr48_dmi_table`),
+// `psmouse-base.c` (`psmouse_matches_pnp_id`) and
+// `drivers/firmware/dmi_scan.c` (`dmi_matches`) — never from impl
+// constants. The PNP examples reuse Linux's own firmware-id
+// strings (e.g. `"PNP: DLL087c PNP0f13"` from the synaptics
+// InterTouch report).
+
+fn smoke_psmouse_quirks_pnp_matching() -> TestResult {
+    use crate::psmouse_quirks::{is_forcepad, is_topbuttonpad, matches_pnp_id};
+    // Linux's own examples: the Helix / T440s PNP IDs are
+    // TopButtonPads; the HP EliteBook ForcePad IDs are not.
+    if !matches_pnp_id(
+        "PNP: LEN0033 PNP0f13",
+        crate::psmouse_quirks::TOPBUTTONPAD_PNP_IDS,
+    ) || !is_topbuttonpad("PNP: LEN0033 PNP0f13")
+        || is_forcepad("PNP: LEN0033 PNP0f13")
+    {
+        return TestResult::Fail("LEN0033 must be a TopButtonPad, not a ForcePad");
+    }
+    if !matches_pnp_id(
+        "PNP: SYN300D PNP0f13",
+        crate::psmouse_quirks::FORCEPAD_PNP_IDS,
+    ) || !is_forcepad("PNP: SYN300D PNP0f13")
+        || is_topbuttonpad("PNP: SYN300D PNP0f13")
+    {
+        return TestResult::Fail("SYN300D must be a ForcePad, not a TopButtonPad");
+    }
+    // Case-insensitive whole-token match (Linux `strncasecmp`):
+    // the DLL087c report spells the id lowercase.
+    if !matches_pnp_id("PNP: DLL087c PNP0f13", &["DLL087C"]) {
+        return TestResult::Fail("PNP matching must be case-insensitive");
+    }
+    // Boundary rule (Linux `p[len] == ' ' || p[len] == '\0'`):
+    // a longer token must not match its prefix.
+    if matches_pnp_id(
+        "PNP: LEN0033X PNP0f13",
+        crate::psmouse_quirks::TOPBUTTONPAD_PNP_IDS,
+    ) {
+        return TestResult::Fail("LEN0033X must not match LEN0033");
+    }
+    // The "PNP: " prefix is mandatory (Linux `strstarts(p, "PNP: ")`).
+    if matches_pnp_id(
+        "LEN0033 PNP0f13",
+        crate::psmouse_quirks::TOPBUTTONPAD_PNP_IDS,
+    ) || matches_pnp_id("", crate::psmouse_quirks::TOPBUTTONPAD_PNP_IDS)
+        || matches_pnp_id("PNP: ", crate::psmouse_quirks::TOPBUTTONPAD_PNP_IDS)
+        || matches_pnp_id("PNP: PNP0f13", crate::psmouse_quirks::TOPBUTTONPAD_PNP_IDS)
+    {
+        return TestResult::Fail("missing prefix / empty id must match nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_psmouse_quirks_pnp_matching);
+
+fn smoke_psmouse_quirks_min_max_table() -> TestResult {
+    use crate::psmouse_quirks::lookup_min_max_quirk;
+    // Every Linux row, with its board-id gating.
+    let q = lookup_min_max_quirk("PNP: LEN0033 PNP0f13", 0xE47);
+    if q.map(|q| (q.x_min, q.x_max, q.y_min, q.y_max)) != Some((1024, 5052, 2258, 4832)) {
+        return TestResult::Fail("LEN0033 must quirk to 1024/5052/2258/4832");
+    }
+    let q = lookup_min_max_quirk("PNP: LEN0042 PNP0f13", 0);
+    if q.map(|q| (q.x_min, q.x_max, q.y_min, q.y_max)) != Some((1232, 5710, 1156, 4696)) {
+        return TestResult::Fail("LEN0042 must quirk to 1232/5710/1156/4696");
+    }
+    // Board range: the LEN0034/36/37/39/2002/2004 row caps at 2961.
+    let q = lookup_min_max_quirk("PNP: LEN0036 PNP0f13", 2961);
+    if q.map(|q| (q.x_min, q.x_max, q.y_min, q.y_max)) != Some((1024, 5112, 2024, 4832)) {
+        return TestResult::Fail("LEN0036 board 2961 must quirk");
+    }
+    if lookup_min_max_quirk("PNP: LEN0036 PNP0f13", 2962).is_some() {
+        return TestResult::Fail("LEN0036 board 2962 is above the row's max");
+    }
+    let q = lookup_min_max_quirk("PNP: LEN2000 PNP0f13", 0);
+    if q.map(|q| (q.x_min, q.x_max, q.y_min, q.y_max)) != Some((1024, 5113, 2021, 4832)) {
+        return TestResult::Fail("LEN2000 must quirk to 1024/5113/2021/4832");
+    }
+    let q = lookup_min_max_quirk("PNP: LEN2001 PNP0f13", 0);
+    if q.map(|q| (q.x_min, q.x_max, q.y_min, q.y_max)) != Some((1024, 5022, 2508, 4832)) {
+        return TestResult::Fail("LEN2001 must quirk to 1024/5022/2508/4832");
+    }
+    // LEN2006: the board-2691 row precedes the any-board row
+    // (first match wins in Linux order).
+    let q = lookup_min_max_quirk("PNP: LEN2006 PNP0f13", 2691);
+    if q.map(|q| (q.x_min, q.x_max, q.y_min, q.y_max)) != Some((1024, 5045, 2457, 4832)) {
+        return TestResult::Fail("LEN2006 board 2691 must take the exact-board row");
+    }
+    let q = lookup_min_max_quirk("PNP: LEN2006 PNP0f13", 2690);
+    if q.map(|q| (q.x_min, q.x_max, q.y_min, q.y_max)) != Some((1264, 5675, 1171, 4688)) {
+        return TestResult::Fail("LEN2006 board 2690 must take the any-board row");
+    }
+    // No quirk for an unknown PNP ID.
+    if lookup_min_max_quirk("PNP: SYN0002 PNP0f13", 0).is_some() {
+        return TestResult::Fail("unknown PNP ID must not quirk");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_psmouse_quirks_min_max_table);
+
+fn smoke_psmouse_quirks_dmi_tables() -> TestResult {
+    use crate::psmouse_quirks::{
+        is_cr48_profile_sensor, is_impaired_toshiba_kbc, is_olpc_xo, DmiSystem,
+    };
+    // DMI matching is a case-sensitive *substring* match per field
+    // (Linux `dmi_matches` / `strstr`): "Satellite L745" matches
+    // the "Satellite" row, "Satellite" does not match a Lenovo.
+    fn toshiba<'a>(product: &'a str, version: &'a str) -> DmiSystem<'a> {
+        DmiSystem {
+            sys_vendor: "TOSHIBA",
+            product_name: product,
+            product_version: version,
+        }
+    }
+    if !is_impaired_toshiba_kbc(&toshiba("Satellite L745", ""))
+        || !is_impaired_toshiba_kbc(&toshiba("dynabook TX/65", ""))
+        || !is_impaired_toshiba_kbc(&toshiba("PORTEGE M300", ""))
+        || !is_impaired_toshiba_kbc(&toshiba("Portable PC", "Version 1.0"))
+    {
+        return TestResult::Fail("Toshiba rows must match by substring");
+    }
+    if is_impaired_toshiba_kbc(&toshiba("Portable PC", "Version 2.0"))
+        || is_impaired_toshiba_kbc(&DmiSystem {
+            sys_vendor: "LENOVO",
+            product_name: "Satellite",
+            product_version: "",
+        })
+        || is_impaired_toshiba_kbc(&DmiSystem {
+            sys_vendor: "toshiba",
+            product_name: "Satellite",
+            product_version: "",
+        })
+    {
+        return TestResult::Fail("version / vendor mismatch must not match Toshiba");
+    }
+    // OLPC XO-1 / XO-1.5: "XO" is a substring of both (and of
+    // "XO-1.75", as in Linux — `strstr` does not know versions).
+    if !is_olpc_xo(&DmiSystem {
+        sys_vendor: "OLPC",
+        product_name: "XO-1",
+        product_version: "",
+    }) || !is_olpc_xo(&DmiSystem {
+        sys_vendor: "OLPC",
+        product_name: "XO",
+        product_version: "",
+    }) || !is_olpc_xo(&DmiSystem {
+        sys_vendor: "OLPC",
+        product_name: "XO-1.75",
+        product_version: "",
+    }) {
+        return TestResult::Fail("OLPC XO rows must match");
+    }
+    if is_olpc_xo(&DmiSystem {
+        sys_vendor: "OLPC",
+        product_name: "X",
+        product_version: "",
+    }) || is_olpc_xo(&DmiSystem {
+        sys_vendor: "Dell",
+        product_name: "XO-1",
+        product_version: "",
+    }) {
+        return TestResult::Fail("OLPC vendor / product mismatch must not match");
+    }
+    // Cr-48 "Mario", vendor IEC.
+    if !is_cr48_profile_sensor(&DmiSystem {
+        sys_vendor: "IEC",
+        product_name: "Mario",
+        product_version: "",
+    }) || is_cr48_profile_sensor(&DmiSystem {
+        sys_vendor: "Google",
+        product_name: "Mario",
+        product_version: "",
+    }) {
+        return TestResult::Fail("Cr-48 must match IEC/Mario only");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_psmouse_quirks_dmi_tables);
+
+/// The #1675 pad replies, shared by the quirk-application tests
+/// (identify, model, firmware, caps, ext caps,
+/// ext caps 0x0c, resolution). No detect triple: the enablement
+/// does not re-detect — the pad was already detected by
+/// `negotiate_protocol` (Linux detects once). No MODES triple
+/// either: this pad's full id is 0x405 (< 0x705), so
+/// `synaptics_query_hardware` skips the board-id query and the
+/// board id stays 0.
+fn synaptics_quirk_pad_replies() -> [u8; 21] {
+    [
+        0x05, 0x47, 0x04, // identify: minor 5, major 4
+        0x01, 0x00, 0x80, // model: sensor 1, NEWABS (bit 7)
+        0x00, 0x07, 0x05, // firmware 0x000705
+        0xC0, 0x47, 0x00, // caps: extended, 4 ext requests, submodel 0x47
+        0x00, 0x00, 0x00, // ext caps: none
+        0x00, 0x00, 0x00, // ext caps 0x0c: none
+        85, 0x80, 94, // resolution: 85 x 94 units/mm
+    ]
+}
+
+fn smoke_synaptics_quirks_apply_on_enable() -> TestResult {
+    use crate::psmouse::{synaptics_enable_absolute_with_quirks, SYNAPTICS_RATE};
+    use crate::psmouse_quirks::DmiSystem;
+    // LEN0033 (Helix): quirked ranges + TopButtonPad, no ForcePad.
+    let mut fake = FakePs2::new(&synaptics_quirk_pad_replies());
+    let hw = match synaptics_enable_absolute_with_quirks(
+        &mut fake,
+        SYNAPTICS_RATE,
+        "PNP: LEN0033 PNP0f13",
+        &DmiSystem::default(),
+    ) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("quirked enablement must succeed"),
+    };
+    if (hw.x_min, hw.x_max, hw.y_min, hw.y_max) != (1024, 5052, 2258, 4832) {
+        return TestResult::Fail("LEN0033 ranges must be quirked, not queried (0)");
+    }
+    if !hw.is_topbuttonpad || hw.is_forcepad || hw.cr48_profile_sensor {
+        return TestResult::Fail("LEN0033 must be TopButtonPad only");
+    }
+    if hw.mode != 0xC5 {
+        return TestResult::Fail("unquirked rate must keep mode byte 0xC5");
+    }
+    // SYN300D (HP EliteBook ForcePad): no range quirk, ForcePad set.
+    let mut fake = FakePs2::new(&synaptics_quirk_pad_replies());
+    let hw = match synaptics_enable_absolute_with_quirks(
+        &mut fake,
+        SYNAPTICS_RATE,
+        "PNP: SYN300D PNP0f13",
+        &DmiSystem::default(),
+    ) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("ForcePad enablement must succeed"),
+    };
+    if !hw.is_forcepad || hw.is_topbuttonpad {
+        return TestResult::Fail("SYN300D must be ForcePad only");
+    }
+    if (hw.x_min, hw.x_max, hw.y_min, hw.y_max) != (0, 0, 0, 0) {
+        return TestResult::Fail("SYN300D ranges must stay queried (0)");
+    }
+    // Cr-48 (IEC/Mario): profile-sensor flag set, ranges untouched.
+    let mut fake = FakePs2::new(&synaptics_quirk_pad_replies());
+    let hw = match synaptics_enable_absolute_with_quirks(
+        &mut fake,
+        SYNAPTICS_RATE,
+        "",
+        &DmiSystem {
+            sys_vendor: "IEC",
+            product_name: "Mario",
+            product_version: "",
+        },
+    ) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("Cr-48 enablement must succeed"),
+    };
+    if !hw.cr48_profile_sensor || hw.is_forcepad || hw.is_topbuttonpad {
+        return TestResult::Fail("Cr-48 must set only the profile-sensor flag");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_quirks_apply_on_enable);
+
+fn smoke_synaptics_quirks_toshiba_rate_cap() -> TestResult {
+    use crate::psmouse::{synaptics_enable_absolute_with_quirks, SYNAPTICS_RATE};
+    use crate::psmouse_quirks::DmiSystem;
+    // Toshiba Satellite: the 40 pps cap feeds the mode byte, so
+    // HIGH_RATE (0x40) is clear: 0x80 | 0x01 | 0x04 = 0x85.
+    let mut fake = FakePs2::new(&synaptics_quirk_pad_replies());
+    let hw = match synaptics_enable_absolute_with_quirks(
+        &mut fake,
+        SYNAPTICS_RATE,
+        "",
+        &DmiSystem {
+            sys_vendor: "TOSHIBA",
+            product_name: "Satellite L745",
+            product_version: "",
+        },
+    ) {
+        Ok(hw) => hw,
+        Err(_e) => return TestResult::Fail("Toshiba enablement must succeed"),
+    };
+    if hw.mode != 0x85 {
+        return TestResult::Fail("Toshiba mode byte must be 0x85 (no HIGH_RATE)");
+    }
+    // Exact wire tail: the mode set carries sliced 0x85, not 0xC5.
+    let mut want_tail = alloc::vec::Vec::new();
+    want_tail.extend_from_slice(&syn_query_wire(0x85)[..9]);
+    want_tail.extend_from_slice(&[0xF3, 0x14]);
+    if fake.sent.len() < 11 || fake.sent[fake.sent.len() - 11..] != want_tail[..] {
+        return TestResult::Fail("Toshiba mode set must carry sliced 0x85 + SETRATE 0x14");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_quirks_toshiba_rate_cap);
+
+fn smoke_synaptics_cr48_caps_advertise_mt_pressure() -> TestResult {
+    use crate::psmouse;
+    use narf_input::{abs, evdev::EventType};
+    // AGM pad on a Cr-48: tracked full-MT, so ABS_MT_PRESSURE is
+    // advertised (Linux `set_input_params`); the 4th/5th-finger
+    // tool keys stay image-sensor-only.
+    let check = |cr48: bool, want_pressure: bool, msg: &'static str| -> Result<(), &'static str> {
+        crate::i8042_mouse::__reset_for_test();
+        let hw = psmouse::SynapticsHw {
+            identity: 0x054704,
+            model_id: 0x010080,
+            capabilities: 0xC04702,
+            ext_cap_0c: 0x080000,
+            x_res: 10,
+            newabs: true,
+            cr48_profile_sensor: cr48,
+            ..psmouse::SynapticsHw::default()
+        };
+        psmouse::set_detected(
+            psmouse::PsmouseHardware::Synaptics,
+            psmouse::PsmouseProtocol::SynapticsAbsolute,
+        );
+        psmouse::set_synaptics_info_for_test(&hw);
+        let caps = crate::i8042_mouse::mouse_evdev_caps();
+        let has_pressure = caps.has(EventType::Abs, abs::ABS_MT_PRESSURE);
+        let has_quadtap = caps.has(EventType::Key, narf_input::btn::BTN_TOOL_QUADTAP);
+        crate::i8042_mouse::__reset_for_test();
+        if has_pressure != want_pressure || has_quadtap {
+            return Err(msg);
+        }
+        Ok(())
+    };
+    if let Err(msg) = check(true, true, "Cr-48 AGM caps must advertise ABS_MT_PRESSURE") {
+        return TestResult::Fail(msg);
+    }
+    if let Err(msg) = check(
+        false,
+        false,
+        "plain AGM caps must not advertise ABS_MT_PRESSURE",
+    ) {
+        return TestResult::Fail(msg);
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_synaptics_cr48_caps_advertise_mt_pressure
+);
+
+fn smoke_synaptics_cr48_agm_takes_full_mt() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_QUINTTAP, BTN_TOOL_TRIPLETAP},
+        cursor_abs_px,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring, pop_global, pop_touch, set_scanout_dims, InputEvent, TouchState,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    set_scanout_dims(1024, 768);
+    let (id, _node, reader) = synaptics_attach_evdev_for_test();
+    // AGM pad on a Cr-48 (ADV_GESTURE, no IMAGE_SENSOR, x_res = 10
+    // so dmax = DMAX * x_res = 100): the profile sensor takes the
+    // tracked full-MT path, not semi-MT.
+    let hw = crate::psmouse::SynapticsHw {
+        identity: 0x054704,
+        model_id: 0x010080,
+        capabilities: 0xC04702,
+        ext_cap_0c: 0x080000,
+        x_res: 10,
+        newabs: true,
+        cr48_profile_sensor: true,
+        ..crate::psmouse::SynapticsHw::default()
+    };
+    i8042_mouse::set_synaptics_agm_for_test(&hw);
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        TestResult::Fail(msg)
+    };
+
+    // AGM gesture + AGM-CONTACT packets update the second-contact
+    // state / finger count and produce no frame at all.
+    for b in [0x84, 0xDC, 0xD0, 0xF0, 0x75, 0x12] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    for b in [0x84, 0x03, 0x00, 0xC0, 0x00, 0x20] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if !drain_evdev(&reader).is_empty() || pop_global().is_some() {
+        return fail(id, "AGM packets must emit nothing on a Cr-48 pad");
+    }
+
+    // SGM packet, w=1, agm_count=3 → 3 fingers. Full-MT (not
+    // semi-MT corners): slot 0 is the true SGM contact (1000,
+    // 3856, pressure 50), slot 1 the true AGM contact (3000,
+    // 1856, pressure 100) — a semi-MT frame would report the
+    // min/max corners (1000, 1856) / (3000, 3856) with no
+    // per-contact ABS_MT_PRESSURE at all.
+    for b in [0x81, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let ok = has(EventType::Abs, abs::ABS_MT_SLOT, 0)
+        && has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+        && has(EventType::Abs, abs::ABS_MT_POSITION_X, 1000)
+        && has(EventType::Abs, abs::ABS_MT_POSITION_Y, 3856)
+        && has(EventType::Abs, abs::ABS_MT_PRESSURE, 50)
+        && has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        && has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 1)
+        && has(EventType::Abs, abs::ABS_MT_POSITION_X, 3000)
+        && has(EventType::Abs, abs::ABS_MT_POSITION_Y, 1856)
+        && has(EventType::Abs, abs::ABS_MT_PRESSURE, 100)
+        && has(EventType::Abs, abs::ABS_X, 1000)
+        && has(EventType::Abs, abs::ABS_Y, 3856)
+        && has(EventType::Abs, abs::ABS_PRESSURE, 50)
+        && has(EventType::Key, key::BTN_TOUCH, 1)
+        && has(EventType::Key, key::BTN_LEFT, 1)
+        && has(EventType::Key, key::BTN_TOOL_FINGER, 0)
+        && has(EventType::Key, BTN_TOOL_DOUBLETAP, 0)
+        && has(EventType::Key, BTN_TOOL_TRIPLETAP, 1)
+        && has(EventType::Key, BTN_TOOL_QUADTAP, 0)
+        && has(EventType::Key, BTN_TOOL_QUINTTAP, 0)
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+    if !ok {
+        return fail(
+            id,
+            "Cr-48 3-finger frame must be full-MT with true contacts + pressures",
+        );
+    }
+    match (pop_global(), pop_global()) {
+        (Some(InputEvent::Touch(t0)), Some(InputEvent::Touch(t1)))
+            if t0.slot == 0
+                && t0.tracking_id == Some(0)
+                && t0.id == 0
+                && t0.state == TouchState::Down
+                && t0.x == 1000
+                && t0.y == 3856
+                && t0.pressure == 50
+                && t1.slot == 1
+                && t1.tracking_id == Some(1)
+                && t1.id == 1
+                && t1.state == TouchState::Down
+                && t1.x == 3000
+                && t1.y == 1856
+                && t1.pressure == 100 => {}
+        _ => {
+            return fail(
+                id,
+                "ring must carry two Touch Down events with tracking ids",
+            );
+        }
+    }
+    if cursor_abs_px() != Some((0, 618)) || i8042_mouse::take_rel_delta() != (0, 0) {
+        return fail(
+            id,
+            "Cr-48 frame must still drive the legacy bridge from SGM",
+        );
+    }
+
+    // Same positions, w=0 → 2 fingers: nothing moves, so the MT
+    // frame emits nothing; only the tool keys change (one SYN).
+    for b in [0x81, 0x73, 50, 0xC0, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let ok = has(EventType::Key, BTN_TOOL_DOUBLETAP, 1)
+        && has(EventType::Key, BTN_TOOL_TRIPLETAP, 0)
+        && !events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_POSITION_X)
+        && !events
+            .iter()
+            .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID)
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 1;
+    if !ok {
+        return fail(id, "Cr-48 2-finger frame must only flip the tool keys");
+    }
+    // `pop_global` drains per-class rings in `all_rings` order
+    // (Pointer before Touch) with no cross-class ordering, so the
+    // Touch events are read with the typed pop.
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.tracking_id == Some(0)
+                && t0.state == TouchState::Down
+                && t1.slot == 1
+                && t1.tracking_id == Some(1)
+                && t1.state == TouchState::Down => {}
+        _ => {
+            return fail(id, "Cr-48 2-finger ring must keep both contacts down");
+        }
+    }
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_cr48_agm_takes_full_mt);
