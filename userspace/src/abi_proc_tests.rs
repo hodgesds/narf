@@ -3024,9 +3024,16 @@ fn smoke_abi_proc_clone3_errno_matrix() -> TestResult {
         }
 
         // clone3's stack range is checked like Linux access_ok(), but its
-        // prescribed errno for a non-user range is EINVAL.
+        // prescribed errno for a non-user range is EINVAL. The range must
+        // end at or below TASK_SIZE_MAX: 1 << 47 on x86_64, 1 << VA_BITS
+        // = 1 << 48 on aarch64 (48-bit VA), so the first non-user address
+        // — and the stack base straddling it — is arch-specific.
+        #[cfg(target_arch = "aarch64")]
+        let nonuser_stack: u64 = (1u64 << 48) - 8;
+        #[cfg(not(target_arch = "aarch64"))]
+        let nonuser_stack: u64 = (1u64 << 47) - 8;
         let mut bad_stack_range = [0u8; 64];
-        bad_stack_range[40..48].copy_from_slice(&((1u64 << 47) - 8).to_ne_bytes());
+        bad_stack_range[40..48].copy_from_slice(&nonuser_stack.to_ne_bytes());
         bad_stack_range[48..56].copy_from_slice(&16u64.to_ne_bytes());
         if call(
             Syscall::Clone3.raw(),

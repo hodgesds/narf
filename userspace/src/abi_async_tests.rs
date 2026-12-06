@@ -848,6 +848,16 @@ kernel_test_in!("syscall_abi/async", smoke_abi_async_epoll_pwait2_neg);
 
 fn smoke_abi_async_epoll_pwait2_exact_errnos() -> TestResult {
     with_setup(|| {
+        // A pointer outside the user half: the events buffer must fail
+        // access_ok() with -EFAULT before the epfd lookup. The user half
+        // ends at TASK_SIZE_MAX — 1 << 47 on x86_64, 1 << VA_BITS = 1 << 48
+        // on aarch64 (48-bit VA). Unlike the ppoll/pselect6 tests in this
+        // file, which deliberately use 1 << 47 to exercise the fault-guarded
+        // copy on an in-range but unmapped address (#3088), this test needs
+        // the pointer rejected by validation itself.
+        #[cfg(target_arch = "aarch64")]
+        const BAD_USER_PTR: u64 = 1 << 48;
+        #[cfg(not(target_arch = "aarch64"))]
         const BAD_USER_PTR: u64 = 1 << 47;
         let mut evbuf = [0u8; 12];
 
