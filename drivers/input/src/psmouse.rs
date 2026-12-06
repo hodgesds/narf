@@ -87,7 +87,12 @@
 //!   `synaptics_parse_hw_state` + `synaptics_validate_byte`) as pure
 //!   functions with spec fixtures. The wrap rule follows Linux
 //!   (`X_MAX_POSITIVE` 8176: `== 8176` clamps to 6143, above it wraps
-//!   negative).
+//!   negative). Button resolution is a second pure step
+//!   (`synaptics_resolve_buttons`, NEWABS only): ClickPad primary,
+//!   middle button, four-button up/down, extended buttons, ForcePad
+//!   press state, and scroll deltas (Linux `synaptics_parse_hw_state`
+//!   NEWABS branch + `synaptics_parse_ext_buttons` +
+//!   `synaptics_process_packet` scroll accumulator).
 //!
 //! * Synaptics AGM (advanced gesture mode) + multi-finger — the
 //!   `synaptics_set_advanced_gesture_mode` sequence (sliced
@@ -251,8 +256,9 @@ pub const SYN_QUE_EXT_MAX_COORDS: u8 = 0x0d;
 /// Read minimum reported coordinates.
 pub const SYN_QUE_EXT_MIN_COORDS: u8 = 0x0f;
 /// Read more-extended capabilities (Linux `synaptics.h`:
-/// `SYN_QUE_MEXT_CAPAB_10`); answered only when the MODES
-/// response carries the MEXT bit (Linux `synaptics_query_modes`).
+/// `SYN_QUE_MEXT_CAPAB_10` — ext-buttons-stick / SecurePad);
+/// answered only when the MODES response carries the MEXT bit
+/// (Linux `synaptics_query_modes`).
 pub const SYN_QUE_MEXT_CAPAB_10: u8 = 0x10;
 
 // ── Synaptics mode byte bits (Linux `synaptics.h` / Guide Fig 2-14) ───────
@@ -378,6 +384,33 @@ pub const fn syn_cap_adv_gesture(ext_cap_0c: u32) -> bool {
 /// `SYN_CAP_IMAGE_SENSOR(ex0c)`: ext-cap-0x0c bit 11.
 pub const fn syn_cap_image_sensor(ext_cap_0c: u32) -> bool {
     ext_cap_0c & 0x000800 != 0
+}
+
+/// `SYN_CAP_MIDDLE_BUTTON(c)`: capability bit 18 — the pad has a
+/// middle button, reported on the `(buf[0] ^ buf[3]) & 0x01` bit
+/// (and, with `w == 2`, scroll deltas in `buf[1]`).
+pub const fn syn_cap_middle_button(capabilities: u32) -> bool {
+    capabilities & (1 << 18) != 0
+}
+
+/// `SYN_CAP_FOUR_BUTTON(c)`: capability bit 3 — the pad has
+/// up/down (forward/back) buttons, reported on the
+/// `(buf[0] ^ buf[3])` bits 0/1.
+pub const fn syn_cap_four_button(capabilities: u32) -> bool {
+    capabilities & (1 << 3) != 0
+}
+
+/// `SYN_CAP_CLICKPAD(ex0c)`: ext-cap-0x0c bit 20 — 1-button
+/// ClickPad: the primary button rides on the
+/// `(buf[0] ^ buf[3]) & 0x01` bit and reports as `BTN_LEFT`.
+pub const fn syn_cap_clickpad(ext_cap_0c: u32) -> bool {
+    ext_cap_0c & 0x100000 != 0
+}
+
+/// `SYN_CAP_CLICKPAD2BTN(ex0c)`: ext-cap-0x0c bit 8 — 2-button
+/// ClickPad.
+pub const fn syn_cap_clickpad2btn(ext_cap_0c: u32) -> bool {
+    ext_cap_0c & 0x000100 != 0
 }
 
 /// `synaptics_has_agm(priv)` (Linux `synaptics.c`): the pad sends
@@ -668,9 +701,15 @@ pub fn set_protocol_for_test(proto: PsmouseProtocol) {
 /// decode and the semi-MT report), and `x_res` (units/mm, for the
 /// image-sensor MT tracking distance `DMAX * x_res`). Stored like
 /// the Elantech info above — write-once at init, before IRQ 12 is
-/// armed.
+/// armed. The button words ride alongside: `ext_cap`
+/// (multi-button count), `ext_cap_10` (ext-buttons-stick),
+/// `identity` (the FW 8.1/8.2 ext-button bug gate), and
+/// `is_forcepad` (the ForcePad press state machine).
 static SYNAPTICS_CAPABILITIES: AtomicU32 = AtomicU32::new(0);
+static SYNAPTICS_EXT_CAP: AtomicU32 = AtomicU32::new(0);
 static SYNAPTICS_EXT_CAP_0C: AtomicU32 = AtomicU32::new(0);
+static SYNAPTICS_EXT_CAP_10: AtomicU32 = AtomicU32::new(0);
+static SYNAPTICS_IDENTITY: AtomicU32 = AtomicU32::new(0);
 static SYNAPTICS_X_RES: AtomicU32 = AtomicU32::new(0);
 /// Cr-48 profile sensor flag of the negotiated Synaptics pad
 /// (Linux `cr48_profile_sensor`; see `psmouse_quirks`).
@@ -689,10 +728,29 @@ pub fn synaptics_capabilities() -> u32 {
     SYNAPTICS_CAPABILITIES.load(Ordering::Acquire)
 }
 
+/// Queried extended-capabilities word of the negotiated
+/// Synaptics pad (0 when no Synaptics pad was negotiated).
+pub fn synaptics_ext_cap() -> u32 {
+    SYNAPTICS_EXT_CAP.load(Ordering::Acquire)
+}
+
 /// Queried extended-capabilities-0x0c word of the negotiated
 /// Synaptics pad (0 when no Synaptics pad was negotiated).
 pub fn synaptics_ext_cap_0c() -> u32 {
     SYNAPTICS_EXT_CAP_0C.load(Ordering::Acquire)
+}
+
+/// Queried more-extended-capabilities-0x10 word of the
+/// negotiated Synaptics pad (0 when the pad does not answer the
+/// query).
+pub fn synaptics_ext_cap_10() -> u32 {
+    SYNAPTICS_EXT_CAP_10.load(Ordering::Acquire)
+}
+
+/// Identify word of the negotiated Synaptics pad (0 when no
+/// Synaptics pad was negotiated).
+pub fn synaptics_identity() -> u32 {
+    SYNAPTICS_IDENTITY.load(Ordering::Acquire)
 }
 
 /// Queried X resolution in units/mm of the negotiated Synaptics
@@ -728,7 +786,10 @@ pub fn synaptics_is_topbuttonpad() -> bool {
 /// [`synaptics_capabilities`] / [`synaptics_ext_cap_0c`].
 pub fn set_synaptics_info(hw: &SynapticsHw) {
     SYNAPTICS_CAPABILITIES.store(hw.capabilities, Ordering::Release);
+    SYNAPTICS_EXT_CAP.store(hw.ext_cap, Ordering::Release);
     SYNAPTICS_EXT_CAP_0C.store(hw.ext_cap_0c, Ordering::Release);
+    SYNAPTICS_EXT_CAP_10.store(hw.ext_cap_10, Ordering::Release);
+    SYNAPTICS_IDENTITY.store(hw.identity, Ordering::Release);
     SYNAPTICS_X_RES.store(hw.x_res, Ordering::Release);
     SYNAPTICS_CR48_PROFILE_SENSOR.store(hw.cr48_profile_sensor, Ordering::Release);
     SYNAPTICS_IS_FORCEPAD.store(hw.is_forcepad, Ordering::Release);
@@ -744,7 +805,10 @@ pub fn set_synaptics_info_for_test(hw: &SynapticsHw) {
 
 fn clear_synaptics_info() {
     SYNAPTICS_CAPABILITIES.store(0, Ordering::Release);
+    SYNAPTICS_EXT_CAP.store(0, Ordering::Release);
     SYNAPTICS_EXT_CAP_0C.store(0, Ordering::Release);
+    SYNAPTICS_EXT_CAP_10.store(0, Ordering::Release);
+    SYNAPTICS_IDENTITY.store(0, Ordering::Release);
     SYNAPTICS_X_RES.store(0, Ordering::Release);
     SYNAPTICS_CR48_PROFILE_SENSOR.store(false, Ordering::Release);
     SYNAPTICS_IS_FORCEPAD.store(false, Ordering::Release);
@@ -2760,6 +2824,22 @@ pub struct SynapticsHwState {
     pub w: u8,
     pub left: bool,
     pub right: bool,
+    /// Middle button (NEWABS only, middle-button pads — see
+    /// [`synaptics_resolve_buttons`]; always false from the raw
+    /// decoders below).
+    pub middle: bool,
+    /// Four-button up (BTN_FORWARD) / down (BTN_BACK) (NEWABS
+    /// only — see [`synaptics_resolve_buttons`]).
+    pub up: bool,
+    pub down: bool,
+    /// Extended buttons, raw packed bits from
+    /// [`synaptics_parse_ext_buttons`] (NEWABS only — see
+    /// [`synaptics_resolve_buttons`]).
+    pub ext_buttons: u8,
+    /// Scroll delta for this packet (NEWABS only, middle-button
+    /// pads with `w == 2` — see [`synaptics_resolve_buttons`]);
+    /// 0 on every other packet.
+    pub scroll: i8,
 }
 
 impl SynapticsHwState {
@@ -2773,6 +2853,11 @@ impl SynapticsHwState {
             w: 0,
             left: false,
             right: false,
+            middle: false,
+            up: false,
+            down: false,
+            ext_buttons: 0,
+            scroll: 0,
         }
     }
 }
@@ -2818,6 +2903,11 @@ pub fn decode_synaptics_newabs(buf: &[u8; 6]) -> SynapticsHwState {
         w,
         left: buf[0] & 0x01 != 0,
         right: buf[0] & 0x02 != 0,
+        middle: false,
+        up: false,
+        down: false,
+        ext_buttons: 0,
+        scroll: 0,
     }
 }
 
@@ -2837,6 +2927,11 @@ pub fn decode_synaptics_oldabs(buf: &[u8; 6]) -> SynapticsHwState {
         w,
         left: buf[0] & 0x01 != 0,
         right: buf[0] & 0x02 != 0,
+        middle: false,
+        up: false,
+        down: false,
+        ext_buttons: 0,
+        scroll: 0,
     }
 }
 
@@ -2918,6 +3013,226 @@ pub fn synaptics_detect_pkt_type(buf: &[u8; 6]) -> SynapticsPktType {
         }
     }
     SynapticsPktType::NewAbsStrict
+}
+
+// ── Synaptics button resolution (pure) ─────────────────────────────────────
+//
+// From Linux `synaptics_parse_hw_state` (NEWABS branch) +
+// `synaptics_parse_ext_buttons` + `synaptics_report_ext_buttons` +
+// `synaptics_process_packet` (scroll accumulator) +
+// `synaptics_report_buttons` (`drivers/input/mouse/synaptics.c`).
+// The raw decoders above only fill `left`/`right`; this section
+// resolves the rest from the negotiated capabilities: clickpad
+// primary, middle button, four-button up/down, extended buttons,
+// ForcePad press state, and scroll deltas.
+
+/// ForcePad press hold (Linux `synaptics_parse_hw_state`):
+/// a single-finger press above the threshold only starts
+/// reporting the primary button after 50 ms.
+pub const SYN_FORCEPRESS_DELAY_NS: u64 = 50_000_000;
+
+/// Negotiated capabilities a Synaptics button decode needs
+/// (Linux `struct synaptics_device_info` + `priv->is_forcepad`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SynapticsButtonCaps {
+    /// Capability word (middle / four-button bits).
+    pub capabilities: u32,
+    /// Extended capabilities (multi-button count).
+    pub ext_cap: u32,
+    /// Extended capabilities 0x0c (clickpad bit).
+    pub ext_cap_0c: u32,
+    /// More extended capabilities 0x10 (ext-buttons-stick).
+    pub ext_cap_10: u32,
+    /// Identify word (FW 8.1/8.2 ext-button bug gate).
+    pub identity: u32,
+    /// ForcePad: primary button is a pressure threshold, not a
+    /// physical switch.
+    pub is_forcepad: bool,
+}
+
+impl SynapticsButtonCaps {
+    /// All-zero caps (plain pad: left/right only).
+    pub const fn new() -> Self {
+        Self {
+            capabilities: 0,
+            ext_cap: 0,
+            ext_cap_0c: 0,
+            ext_cap_10: 0,
+            identity: 0,
+            is_forcepad: false,
+        }
+    }
+
+    /// Caps for a negotiated pad, from its queried hardware.
+    pub const fn from_hw(hw: &SynapticsHw) -> Self {
+        Self {
+            capabilities: hw.capabilities,
+            ext_cap: hw.ext_cap,
+            ext_cap_0c: hw.ext_cap_0c,
+            ext_cap_10: hw.ext_cap_10,
+            identity: hw.identity,
+            is_forcepad: hw.is_forcepad,
+        }
+    }
+}
+
+/// ForcePad press state that survives across packets (Linux
+/// `priv->press` / `priv->report_press` / `priv->press_start` in
+/// `struct synaptics_data`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SynapticsForcePadState {
+    /// A qualifying press is in progress.
+    pub press: bool,
+    /// The press has held long enough to report the primary button.
+    pub report_press: bool,
+    /// Monotonic time (ns) the current press started.
+    pub press_start_ns: u64,
+}
+
+impl SynapticsForcePadState {
+    /// No press in progress; the const form of `Default`, for
+    /// static initializers.
+    pub const fn new() -> Self {
+        Self {
+            press: false,
+            report_press: false,
+            press_start_ns: 0,
+        }
+    }
+}
+
+/// ForcePad primary-button state for one packet (Linux
+/// `synaptics_parse_hw_state`, `is_forcepad` branch, verbatim):
+/// no contact clears both flags; a single-finger touch with
+/// pressure above the threshold (`w >= 4`) and the click bit set
+/// starts a press, which only reports after 50 ms; anything else
+/// ends the press (but keeps a latched report until liftoff).
+/// Returns the primary-button state for this packet.
+pub fn synaptics_forcepad_left(
+    state: &mut SynapticsForcePadState,
+    z: u8,
+    w: u8,
+    click_bit: bool,
+    now_ns: u64,
+) -> bool {
+    if z == 0 {
+        state.press = false;
+        state.report_press = false;
+    } else if w >= 4 && click_bit {
+        if !state.press {
+            state.press_start_ns = now_ns;
+            state.press = true;
+        } else if now_ns.saturating_sub(state.press_start_ns) > SYN_FORCEPRESS_DELAY_NS {
+            state.report_press = true;
+        }
+    } else {
+        state.press = false;
+    }
+    state.report_press
+}
+
+/// Extended-button bits for one packet (Linux
+/// `synaptics_parse_ext_buttons`, verbatim): `ext_bits =
+/// (multi_button_no + 1) >> 1` low bits from each of bytes 4/5,
+/// the byte-5 half shifted up by `ext_bits`. Only called when
+/// the pad reports extended buttons.
+pub fn synaptics_parse_ext_buttons(buf: &[u8; 6], ext_cap: u32) -> u8 {
+    let ext_bits = (syn_cap_multi_button_no(ext_cap) + 1) >> 1;
+    if ext_bits == 0 {
+        return 0;
+    }
+    let ext_mask = (1u8 << ext_bits) - 1;
+    (buf[4] & ext_mask) | ((buf[5] & ext_mask) << ext_bits)
+}
+
+/// Per-button states for the extended buttons, index `i` is
+/// `BTN_0 + i` (Linux `synaptics_report_ext_buttons`, verbatim):
+/// `BTN_0 + 2i` reads bit `i` of the packed byte,
+/// `BTN_1 + 2i` reads bit `i + ext_bits`. All false when the pad
+/// reports no extended buttons, when the buttons belong to the
+/// trackstick (`SYN_CAP_EXT_BUTTONS_STICK` — re-routed through
+/// the pass-through port, issue #2845, so the pad reports none),
+/// or on the FW 8.1/8.2 bug (identity `0x801`/`0x802`: buttons
+/// are only valid when the ExtBit `(buf[0] ^ buf[3]) & 0x02`
+/// is set).
+pub fn synaptics_ext_button_states(
+    ext_buttons: u8,
+    ext_cap: u32,
+    ext_cap_10: u32,
+    identity: u32,
+    ext_bit: bool,
+) -> [bool; 8] {
+    let n = syn_cap_multi_button_no(ext_cap) as usize;
+    let mut out = [false; 8];
+    if n == 0 || syn_cap_ext_buttons_stick(ext_cap_10) {
+        return out;
+    }
+    let full = syn_id_full(identity);
+    if (full == 0x801 || full == 0x802) && !ext_bit {
+        return out;
+    }
+    let ext_bits = (n + 1) >> 1;
+    for i in 0..ext_bits {
+        out[2 * i] = ext_buttons & (1u8 << i) != 0;
+        out[2 * i + 1] = ext_buttons & (1u8 << (i + ext_bits)) != 0;
+    }
+    out
+}
+
+/// Scroll pulses for an accumulated scroll delta (Linux
+/// `synaptics_process_packet`: `priv->scroll += hw.scroll`,
+/// then one `BTN_BACK` pulse per +4 and one `BTN_FORWARD` pulse
+/// per -4, each pulse a press/release pair around a sync).
+/// Returns `(back_pulses, forward_pulses, remaining_accumulator)`.
+pub fn synaptics_scroll_pulses(acc: i32) -> (u32, u32, i32) {
+    let back = if acc >= 0 { (acc / 4) as u32 } else { 0 };
+    let forward = if acc <= 0 { acc.unsigned_abs() / 4 } else { 0 };
+    let new_acc = acc - 4 * back as i32 + 4 * forward as i32;
+    (back, forward, new_acc)
+}
+
+/// Resolve the button fields of a decoded NEWABS packet
+/// (Linux `synaptics_parse_hw_state`, NEWABS branch, verbatim):
+/// ForcePad primary from the press state machine; otherwise a
+/// ClickPad's primary rides on the `(buf[0] ^ buf[3]) & 0x01`
+/// click bit and reports as `BTN_LEFT`; otherwise a
+/// middle-button pad reports that bit as `middle`, and with
+/// `w == 2` the packet is a scroll packet (`buf[1]` as the
+/// signed delta). Four-button up/down ride on the
+/// `(buf[0] ^ buf[3])` bits 0/1 independently, and extended
+/// buttons decode when the multi-button count is nonzero and
+/// the ExtBit `(buf[0] ^ buf[3]) & 0x02` is set.
+///
+/// Callers only route NEWABS packets here — Linux's OLDABS
+/// branch decodes left/right only, so OLDABS packets keep the
+/// raw decoder fields untouched.
+pub fn synaptics_resolve_buttons(
+    buf: &[u8; 6],
+    hw: &mut SynapticsHwState,
+    caps: &SynapticsButtonCaps,
+    forcepad: &mut SynapticsForcePadState,
+    now_ns: u64,
+) {
+    let click_bit = (buf[0] ^ buf[3]) & 0x01 != 0;
+    if caps.is_forcepad {
+        hw.left = synaptics_forcepad_left(forcepad, hw.z, hw.w, click_bit, now_ns);
+    } else if syn_cap_clickpad(caps.ext_cap_0c) {
+        hw.left = click_bit;
+    } else if syn_cap_middle_button(caps.capabilities) {
+        hw.middle = click_bit;
+        if hw.w == 2 {
+            hw.scroll = buf[1] as i8;
+        }
+    }
+    if syn_cap_four_button(caps.capabilities) {
+        hw.up = click_bit;
+        hw.down = (buf[0] ^ buf[3]) & 0x02 != 0;
+    }
+    if syn_cap_multi_button_no(caps.ext_cap) > 0 && (buf[0] ^ buf[3]) & 0x02 != 0 {
+        hw.ext_buttons = synaptics_parse_ext_buttons(buf, caps.ext_cap);
+    } else {
+        hw.ext_buttons = 0;
+    }
 }
 
 // ── Synaptics AGM / multi-finger (pure) ────────────────────────────────────
