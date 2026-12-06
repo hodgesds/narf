@@ -252,7 +252,7 @@ fn insert_chosen_prop(buf: &mut [u8], name: &str, value: &[u8]) -> Result<u32, W
     }
     // Update the header.
     put_be_u32(buf, 4, (totalsize + prop_size + name_extra) as u32);
-    put_be_u32(buf, 12, (hdr.off_dt_strings + prop_size as u32));
+    put_be_u32(buf, 12, hdr.off_dt_strings + prop_size as u32);
     put_be_u32(buf, 32, hdr.size_dt_strings + name_extra as u32);
     put_be_u32(buf, 36, hdr.size_dt_struct + prop_size as u32);
     Ok((totalsize + prop_size + name_extra) as u32)

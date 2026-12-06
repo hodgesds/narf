@@ -210,20 +210,19 @@ kernel_test_in!("firmware/fdt", smoke_fdt_chosen_bootargs);
 /// The five `/chosen` EFI handoff properties (Linux names) round
 /// trip through the reader; a missing property reports absent.
 fn smoke_fdt_chosen_efi_params() -> TestResult {
+    let system_table = 0x7FE8_1018u64.to_be_bytes();
+    let mmap_start = 0x7F00_0000u64.to_be_bytes();
+    let mmap_size = 0x280u32.to_be_bytes();
+    let desc_size = 40u32.to_be_bytes();
+    let desc_ver = 1u32.to_be_bytes();
     let nodes = &[(
         "chosen",
         &[
-            (
-                "linux,uefi-system-table",
-                0x7FE8_1018u64.to_be_bytes().as_slice(),
-            ),
-            (
-                "linux,uefi-mmap-start",
-                0x7F00_0000u64.to_be_bytes().as_slice(),
-            ),
-            ("linux,uefi-mmap-size", 0x280u32.to_be_bytes().as_slice()),
-            ("linux,uefi-mmap-desc-size", 40u32.to_be_bytes().as_slice()),
-            ("linux,uefi-mmap-desc-ver", 1u32.to_be_bytes().as_slice()),
+            ("linux,uefi-system-table", system_table.as_slice()),
+            ("linux,uefi-mmap-start", mmap_start.as_slice()),
+            ("linux,uefi-mmap-size", mmap_size.as_slice()),
+            ("linux,uefi-mmap-desc-size", desc_size.as_slice()),
+            ("linux,uefi-mmap-desc-ver", desc_ver.as_slice()),
         ][..],
     )];
     let blob = build_blob(0, &[], &[], nodes);
@@ -240,14 +239,8 @@ fn smoke_fdt_chosen_efi_params() -> TestResult {
     let nodes = &[(
         "chosen",
         &[
-            (
-                "linux,uefi-system-table",
-                0x7FE8_1018u64.to_be_bytes().as_slice(),
-            ),
-            (
-                "linux,uefi-mmap-start",
-                0x7F00_0000u64.to_be_bytes().as_slice(),
-            ),
+            ("linux,uefi-system-table", system_table.as_slice()),
+            ("linux,uefi-mmap-start", mmap_start.as_slice()),
         ][..],
     )];
     let blob = build_blob(0, &[], &[], nodes);

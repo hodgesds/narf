@@ -344,7 +344,7 @@ pub unsafe fn set_virtual_address_map(
         let fits = d
             .physical_start
             .checked_add(d.byte_len())
-            .map_or(false, |end| end <= virtual_window_size);
+            .is_some_and(|end| end <= virtual_window_size);
         if !fits {
             return EFI_INVALID_PARAMETER;
         }
@@ -358,6 +358,7 @@ pub unsafe fn set_virtual_address_map(
     if svam == 0 {
         return EFI_UNSUPPORTED;
     }
+    // SAFETY: transmute from validated EFI table entry.
     let f: EfiSetVirtualAddressMapFn = unsafe { core::mem::transmute(svam) };
     // SAFETY: descriptors is a valid mutable slice; the window was
     // mapped by the caller; the call is one-shot by firmware contract.
