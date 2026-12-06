@@ -1737,16 +1737,16 @@ impl Guard {
         }
         let (mut hardware, firmware, trace) = if let Some(case) = api89 {
             let (mut hw, fw, trace) =
-                model::station_model_for_format(super::super::rx_rfh::CompletionFormat::Ax210);
+                model::station_model_for_format(super::super::rx_rfh::CompletionFormat::Ax210)?;
             model::native_station_identity(&mut hw, case.did(), case.revision(), case.radio())?;
             (hw, fw, trace)
         } else if let Some(case) = bz {
             let (mut hw, fw, trace) =
-                model::station_model_for_format(super::super::rx_rfh::CompletionFormat::Bz);
+                model::station_model_for_format(super::super::rx_rfh::CompletionFormat::Bz)?;
             model::native_station_identity(&mut hw, case.did(), case.revision(), case.radio())?;
             (hw, fw, trace)
         } else {
-            model::station_model()
+            model::station_model()?
         };
         let mut authored = if let Some(case) = api89 {
             case.image()

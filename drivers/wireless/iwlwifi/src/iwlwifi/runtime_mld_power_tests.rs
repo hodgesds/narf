@@ -36,12 +36,12 @@ struct Transport {
     trace: model::TxTrace,
 }
 impl Transport {
-    fn new(version: u8) -> Self {
+    fn new(version: u8) -> Result<Self, &'static str> {
         let (mut hw, firmware, trace) = model::station_model_for_format(if version == 10 {
             rx_rfh::CompletionFormat::Ax210
         } else {
             rx_rfh::CompletionFormat::Bz
-        });
+        })?;
         model::versions(
             &mut hw,
             &[
@@ -63,11 +63,11 @@ impl Transport {
         // geographic SAR needs iwl_sar_geo_support (ucode serial >= 38).
         hw.platform_facts =
             super::super::super::firmware_api::PlatformFacts::with(&[52], &[], 0x4d);
-        Self {
+        Ok(Self {
             hw: Some(hw),
             firmware,
             trace,
-        }
+        })
     }
 }
 impl Drop for Transport {
@@ -275,7 +275,7 @@ fn smoke_iwl_mld_native_bios_source_and_power_receipts_precede_ready() -> TestRe
     check(|| {
         let input = source_snapshot()?;
         for version in [10, 11] {
-            let mut t = Transport::new(version);
+            let mut t = Transport::new(version)?;
             // A separate explicit DMI model covers the optional PPAG branch;
             // the actual BIOS values above still come from the granted facade.
             let mut input = input.clone();
@@ -339,7 +339,7 @@ fn smoke_iwl_mld_native_bios_cancellation_pins_pending_and_never_defaults() -> T
     check(|| {
         let mut input = source_snapshot()?;
         input.ppag_approved = false;
-        let mut t = Transport::new(10);
+        let mut t = Transport::new(10)?;
         {
             let mut future = pin!(t
                 .hw
@@ -404,7 +404,7 @@ fn smoke_iwl_mld_optional_bios_absent_disabled_and_invalid_do_not_invent_command
                 false,
             ),
         ] {
-            let mut t = Transport::new(10);
+            let mut t = Transport::new(10)?;
             if !matches!(
                 poll(
                     pin!(t

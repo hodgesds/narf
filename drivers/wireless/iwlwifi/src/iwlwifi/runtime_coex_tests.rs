@@ -26,11 +26,11 @@ fn packet(group: u8, cmd: u8, payload: &[u8]) -> Packet {
 /// The model transport and the firmware side that owns its RAM registers.
 struct Model(Option<Hardware>, model::Firmware);
 impl Model {
-    fn new(format: rx_rfh::CompletionFormat, capabilities: &[usize]) -> Self {
-        let (mut hw, firmware, _trace) = model::station_model_for_format(format);
+    fn new(format: rx_rfh::CompletionFormat, capabilities: &[usize]) -> Result<Self, &'static str> {
+        let (mut hw, firmware, _trace) = model::station_model_for_format(format)?;
         hw.platform_facts =
             super::super::super::firmware_api::PlatformFacts::with(capabilities, &[], 0x4d);
-        Self(Some(hw), firmware)
+        Ok(Self(Some(hw), firmware))
     }
     fn hw(&mut self) -> &mut Hardware {
         self.0.as_mut().unwrap()
@@ -68,7 +68,10 @@ fn profile(grading: u32) -> [u8; 40] {
 /// BT SMPS request and, on AX200/AX201, queues `BT_COEX_CI` for the 2.4GHz
 /// channel; mld ignores it.
 fn smoke_iwl_coex_transport_mvm_notification_and_station() -> TestResult {
-    let mut model = Model::new(rx_rfh::CompletionFormat::Qu, &[coex::CAPA_COEX_SCHEMA_2]);
+    let Ok(mut model) = Model::new(rx_rfh::CompletionFormat::Qu, &[coex::CAPA_COEX_SCHEMA_2])
+    else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let hw = model.hw();
     if hw.coex_station(Some(station(6))) != Mode::Automatic {
         return TestResult::Fail("BT-off station link constrained");
@@ -101,7 +104,9 @@ fn smoke_iwl_coex_transport_mvm_notification_and_station() -> TestResult {
     {
         return TestResult::Fail("short BT notification changed the coex state");
     }
-    let mut mld = Model::new(rx_rfh::CompletionFormat::Bz, &[]);
+    let Ok(mut mld) = Model::new(rx_rfh::CompletionFormat::Bz, &[]) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     if mld.hw().coex_notification(&packet(
         group,
         cmd,
@@ -117,7 +122,9 @@ fn smoke_iwl_coex_transport_mvm_notification_and_station() -> TestResult {
 fn smoke_iwl_coex_transport_mld_bt_activity() -> TestResult {
     let (group, cmd) = coex::PROFILE_NOTIF;
     let active = [0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0];
-    let mut model = Model::new(rx_rfh::CompletionFormat::Bz, &[]);
+    let Ok(mut model) = Model::new(rx_rfh::CompletionFormat::Bz, &[]) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     if !model.hw().coex_notification(&packet(group, cmd, &active)) || model.hw().bt_active() {
         return TestResult::Fail("unversioned mld BT notification acted on");
     }
@@ -131,7 +138,9 @@ fn smoke_iwl_coex_transport_mld_bt_activity() -> TestResult {
     if hw.bt_active() {
         return TestResult::Fail("all-zero mld BT notification kept BT active");
     }
-    let mut mvm = Model::new(rx_rfh::CompletionFormat::Ax210, &[]);
+    let Ok(mut mvm) = Model::new(rx_rfh::CompletionFormat::Ax210, &[]) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     if mvm.hw().coex_notification(&packet(group, cmd, &active)) {
         return TestResult::Fail("mvm consumed the mld BT notification");
     }

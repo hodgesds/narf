@@ -26,11 +26,11 @@ fn answer(hardware: &Hardware, firmware: &mut model::Firmware, status: u32) {
     firmware.register(HW_CAUSES, HW_CAUSE_WAKEUP);
 }
 
-fn armed(format: CompletionFormat) -> (Hardware, model::Firmware) {
-    let (mut hardware, firmware) = model::create_for_format(false, format);
+fn armed(format: CompletionFormat) -> Result<(Hardware, model::Firmware), &'static str> {
+    let (mut hardware, firmware) = model::create_for_format(false, format)?;
     // Model only: the simulated arming programs no physical device.
     hardware.armed = true;
-    (hardware, firmware)
+    Ok((hardware, firmware))
 }
 
 fn release(mut hardware: Hardware) {
@@ -41,7 +41,7 @@ fn release(mut hardware: Hardware) {
 
 fn smoke_iwl_d3_ax210_doorbell_suspend_and_resume() -> TestResult {
     check(|| {
-        let (mut hardware, mut firmware) = armed(CompletionFormat::Ax210);
+        let (mut hardware, mut firmware) = armed(CompletionFormat::Ax210)?;
         if !hardware.gen3_d3_transport() || hardware.d3_transport_supported() {
             return Err("AX210 is not a Gen3 D3 transport");
         }
@@ -100,7 +100,7 @@ kernel_test_in!(
 
 fn smoke_iwl_d3_bz_sleep_control_suspend_and_resume() -> TestResult {
     check(|| {
-        let (mut hardware, mut firmware) = armed(CompletionFormat::Bz);
+        let (mut hardware, mut firmware) = armed(CompletionFormat::Bz)?;
         firmware.register(GP, GP_BZ_MAC_ACCESS_REQ | GP_BZ_MAC_INIT | GP_BZ_MAC_STATUS);
         answer(&hardware, &mut firmware, SLEEP_STATUS_SUSPEND);
         narf_scheduler::block_on_spin(hardware.d3_suspend())?;
@@ -137,7 +137,7 @@ kernel_test_in!(
 fn smoke_iwl_d3_handshake_errors_fail_the_transport() -> TestResult {
     check(|| {
         // A firmware error interrupt while waiting is IWL_SX_ERROR.
-        let (mut hardware, mut firmware) = armed(CompletionFormat::Ax210);
+        let (mut hardware, mut firmware) = armed(CompletionFormat::Ax210)?;
         firmware.register(HW_CAUSES, 1 << 25); // MSIX_HW_INT_CAUSES_REG_SW_ERR
         let error = narf_scheduler::block_on_spin(hardware.d3_suspend());
         let valid =
@@ -147,7 +147,7 @@ fn smoke_iwl_d3_handshake_errors_fail_the_transport() -> TestResult {
             return Err("D3 handshake ignored a firmware error");
         }
         // A wake interrupt without a sleep status never completes it.
-        let (mut hardware, mut firmware) = armed(CompletionFormat::Bz);
+        let (mut hardware, mut firmware) = armed(CompletionFormat::Bz)?;
         answer(&hardware, &mut firmware, 0);
         let error = narf_scheduler::block_on_spin(hardware.d3_suspend());
         let valid = error == Err("Timeout entering D3") && hardware.failed && !hardware.in_d3;
@@ -156,7 +156,7 @@ fn smoke_iwl_d3_handshake_errors_fail_the_transport() -> TestResult {
             return Err("D3 handshake completed without a sleep notification");
         }
         // A device reset during suspend fails resume before the handshake.
-        let (mut hardware, mut firmware) = armed(CompletionFormat::Ax210);
+        let (mut hardware, mut firmware) = armed(CompletionFormat::Ax210)?;
         answer(&hardware, &mut firmware, SLEEP_STATUS_SUSPEND);
         narf_scheduler::block_on_spin(hardware.d3_suspend())?;
         firmware.register(GP, GP_MAC_CLOCK_READY);

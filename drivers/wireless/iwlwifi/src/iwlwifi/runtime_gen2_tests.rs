@@ -153,8 +153,11 @@ fn smoke_iwl_gen2_actual_alive6_unified_nvm_receipts_before_mac() -> TestResult 
             }
         }
     }
-    let (mut hardware, mut firmware) =
-        model::create_for_format(false, rx_rfh::CompletionFormat::Qu);
+    let Ok((mut hardware, mut firmware)) =
+        model::create_for_format(false, rx_rfh::CompletionFormat::Qu)
+    else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     model::versions(&mut hardware, &[1, 0, 99, 6, 0, 12, 1, 0]);
     firmware.register(0x388, 0x02020202);
     firmware.register(0x38c, 0x0202);

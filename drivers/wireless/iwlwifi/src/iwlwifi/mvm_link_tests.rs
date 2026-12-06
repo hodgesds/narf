@@ -752,7 +752,7 @@ fn header_contract() -> Result<(), &'static str> {
         CompletionFormat::Ax210,
         CompletionFormat::Bz,
     ] {
-        let (hardware, firmware, trace) = runtime::model::station_model_for_format(format);
+        let (hardware, firmware, trace) = runtime::model::station_model_for_format(format)?;
         let mut transport = Transport {
             hardware: Some(hardware),
             firmware,

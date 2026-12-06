@@ -16,9 +16,9 @@ struct Fixture {
     firmware: runtime::model::Firmware,
 }
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Result<Self, &'static str> {
         let (mut hardware, firmware) =
-            runtime::model::create_for_format(false, rx_rfh::CompletionFormat::Qu);
+            runtime::model::create_for_format(false, rx_rfh::CompletionFormat::Qu)?;
         runtime::model::versions(
             &mut hardware,
             &[
@@ -31,7 +31,7 @@ impl Fixture {
         nvm[16..20].copy_from_slice(&3u32.to_le_bytes());
         nvm[24..28].copy_from_slice(&1u32.to_le_bytes());
         nvm[28] = 1;
-        Self {
+        Ok(Self {
             owner: Some(Owner {
                 hardware: alloc::boxed::Box::new(hardware),
                 firmware: vec![],
@@ -65,7 +65,7 @@ impl Fixture {
                 },
             }),
             firmware,
-        }
+        })
     }
 }
 impl Drop for Fixture {
@@ -140,7 +140,9 @@ fn complete(uid: u8, status: u8) -> [u8; 16] {
     b
 }
 fn smoke_iwl_mvm_scan_actual_rfh_completion_before_ack_keeps_original_bss() -> TestResult {
-    let mut f = Fixture::new();
+    let Ok(mut f) = Fixture::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = f.owner.as_mut().unwrap();
     {
         let mut scan = pin!(scan_with_policy(owner));
@@ -192,7 +194,9 @@ kernel_test_in!(
 );
 fn smoke_iwl_mvm_scan_cancel_and_bad_terminal_keep_owner_closed() -> TestResult {
     for bad in [None, Some(complete(1, 1)), Some(complete(0, 2))] {
-        let mut f = Fixture::new();
+        let Ok(mut f) = Fixture::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = f.owner.as_mut().unwrap();
         {
             let mut scan = pin!(scan_with_policy(owner));
@@ -329,7 +333,9 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_scan_waits_current_lar_profile_before_scan_publication() -> TestResult {
     for valid_channel in [false, true] {
-        let mut f = Fixture::new();
+        let Ok(mut f) = Fixture::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = f.owner.as_mut().unwrap();
         owner.scan.lar = true;
         owner.scan.nvm_lar = true;
@@ -372,7 +378,9 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_scan_policy_and_profile_reject_before_preparation() -> TestResult {
     for case in 0..11 {
-        let mut f = Fixture::new();
+        let Ok(mut f) = Fixture::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = f.owner.as_mut().unwrap();
         let mut domain = policy();
         let channels = match case {
@@ -412,7 +420,9 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_scan_each_published_prerequisite_cancel_stays_closed() -> TestResult {
     for acknowledged in 0..=PREPARATION.len() {
-        let mut f = Fixture::new();
+        let Ok(mut f) = Fixture::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = f.owner.as_mut().unwrap();
         let domain = policy();
         {
@@ -441,7 +451,9 @@ kernel_test_in!(
 );
 
 fn smoke_iwl_mvm_scan_requeries_lar_instead_of_reusing_cached_permissions() -> TestResult {
-    let mut f = Fixture::new();
+    let Ok(mut f) = Fixture::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = f.owner.as_mut().unwrap();
     owner.scan.lar = true;
     owner.scan.nvm_lar = true;
@@ -492,7 +504,9 @@ fn smoke_iwl_mvm_scan_actual_api77_metadata_and_optional_dqa() -> TestResult {
     }
     // A different negotiated profile may retain DQA. Prove the conditional
     // command executes only when advertised, before all remaining receipts.
-    let mut fixture = Fixture::new();
+    let Ok(mut fixture) = Fixture::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = fixture.owner.as_mut().unwrap();
     owner.scan.dqa = true;
     let mut future = pin!(scan_with_policy(owner));

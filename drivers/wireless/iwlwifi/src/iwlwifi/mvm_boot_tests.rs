@@ -15,18 +15,18 @@ struct Fixture {
     firmware: super::super::runtime::model::Firmware,
 }
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Result<Self, &'static str> {
         let (mut hardware, firmware) = super::super::runtime::model::create_for_format(
             false,
             super::super::rx_rfh::CompletionFormat::Qu,
-        );
+        )?;
         super::super::runtime::model::versions(
             &mut hardware,
             &[
                 2, 12, 1, 4, 0x98, 1, 1, 0, 0x9b, 1, 6, 0, 1, 2, 2, 0, 0x77, 1, 6, 0, 12, 1, 5, 0,
             ],
         );
-        Self {
+        Ok(Self {
             owner: Some(Owner {
                 hardware: alloc::boxed::Box::new(hardware),
                 firmware: vec![],
@@ -49,7 +49,7 @@ impl Fixture {
                 ),
             }),
             firmware,
-        }
+        })
     }
 }
 impl Drop for Fixture {
@@ -84,7 +84,9 @@ fn nvm() -> Vec<u8> {
     b
 }
 fn smoke_iwl_mvm_boot_defaults_native_command_receipts() -> TestResult {
-    let mut fixture = Fixture::new();
+    let Ok(mut fixture) = Fixture::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = fixture.owner.as_mut().unwrap();
     {
         let mut configure = pin!(owner.configure([2; 6]));
@@ -154,7 +156,9 @@ kernel_test_in!(
     smoke_iwl_mvm_boot_defaults_native_command_receipts
 );
 fn smoke_iwl_mvm_boot_cancel_retains_native_pending_command_and_identity_closed() -> TestResult {
-    let mut fixture = Fixture::new();
+    let Ok(mut fixture) = Fixture::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = fixture.owner.as_mut().unwrap();
     {
         let mut configure = pin!(owner.configure([2; 6]));

@@ -35,14 +35,14 @@ fn poll<T>(f: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
     result
 }
 impl Transport {
-    fn new(format: rx_rfh::CompletionFormat) -> Self {
-        let (mut hw, firmware, trace) = model::station_model_for_format(format);
+    fn new(format: rx_rfh::CompletionFormat) -> Result<Self, &'static str> {
+        let (mut hw, firmware, trace) = model::station_model_for_format(format)?;
         model::versions(&mut hw, &[0x17, 5, 3, 0]);
-        Self {
+        Ok(Self {
             hw: Some(hw),
             firmware,
             trace,
-        }
+        })
     }
     fn allocate(&mut self) -> Result<u16, &'static str> {
         let mut f = pin!(self.hw.as_mut().unwrap().allocate_tx(0, 0));
@@ -91,7 +91,7 @@ fn smoke_iwl_host_command_long_group_and_metadata_leave_data_and_notifications_d
             return Err("HostCommand metadata used raw notification group or a fabricated default");
         }
         for format in formats() {
-            let mut t = Transport::new(format);
+            let mut t = Transport::new(format)?;
             model::versions(t.hw.as_mut().unwrap(), &versions);
             if t.hw.as_ref().unwrap().command_version(0, 0xb3) != Some(1)
                 || t.hw.as_ref().unwrap().version(0, 0xb3) != Some((17, 4))
@@ -149,7 +149,7 @@ fn smoke_iwl_native_queue_remove_requires_exact_id_status_and_reserved_receipt()
     check(|| {
         for format in formats() {
             for fault in 0..7 {
-                let mut t = Transport::new(format);
+                let mut t = Transport::new(format)?;
                 let id = t.allocate()?;
                 {
                     let mut f = pin!(t.hw.as_mut().unwrap().remove_tx(id, 0, 0));
@@ -206,7 +206,7 @@ kernel_test_in!(
 fn smoke_iwl_native_queue_remove_cancellation_quarantines_until_real_reset() -> TestResult {
     check(|| {
         for format in formats() {
-            let mut t = Transport::new(format);
+            let mut t = Transport::new(format)?;
             let id = t.allocate()?;
             let sequence;
             {
@@ -250,7 +250,7 @@ kernel_test_in!(
 fn smoke_iwl_native_queue_remove_foreign_owner_and_pending_packet_are_pre_io() -> TestResult {
     check(|| {
         for format in formats() {
-            let mut t = Transport::new(format);
+            let mut t = Transport::new(format)?;
             let id = t.allocate()?;
             for (station, tid) in [(1, 0), (0, 15)] {
                 {
@@ -298,7 +298,7 @@ fn smoke_iwl_native_mld_baid_fence_preserves_management_and_waits_for_actual_mar
             rx_rfh::CompletionFormat::Ax210,
             rx_rfh::CompletionFormat::Bz,
         ] {
-            let mut t = Transport::new(format);
+            let mut t = Transport::new(format)?;
             {
                 let mut f = pin!(t.hw.as_mut().unwrap().synchronize_rx_baid(7));
                 if !poll(f.as_mut()).is_pending() {
@@ -366,7 +366,7 @@ fn smoke_iwl_native_mld_baid_fence_cancel_late_marker_never_reopens_owner() -> T
             rx_rfh::CompletionFormat::Ax210,
             rx_rfh::CompletionFormat::Bz,
         ] {
-            let mut t = Transport::new(format);
+            let mut t = Transport::new(format)?;
             {
                 let mut f = pin!(t.hw.as_mut().unwrap().synchronize_rx_baid(3));
                 if !poll(f.as_mut()).is_pending() {
@@ -404,7 +404,7 @@ fn smoke_iwl_native_mld_baid_fence_malformed_marker_or_ack_stays_failed() -> Tes
             rx_rfh::CompletionFormat::Bz,
         ] {
             for fault in 0..5 {
-                let mut t = Transport::new(format);
+                let mut t = Transport::new(format)?;
                 {
                     let mut f = pin!(t.hw.as_mut().unwrap().synchronize_rx_baid(3));
                     if !poll(f.as_mut()).is_pending() {
@@ -452,7 +452,7 @@ fn smoke_iwl_native_mld_empty_marker_preserves_copy_time_closed_epoch() -> TestR
             rx_rfh::CompletionFormat::Ax210,
             rx_rfh::CompletionFormat::Bz,
         ] {
-            let mut t = Transport::new(format);
+            let mut t = Transport::new(format)?;
             let hw = t.hw.as_mut().unwrap();
             let epoch = hw.close_receive_epoch()?;
             if hw.commit_receive_epoch(epoch).is_ok() {
@@ -537,7 +537,7 @@ fn smoke_iwl_native_mld_empty_fence_cancel_or_bad_proof_never_opens_receive() ->
             rx_rfh::CompletionFormat::Bz,
         ] {
             for fault in 0..6 {
-                let mut t = Transport::new(format);
+                let mut t = Transport::new(format)?;
                 let hw = t.hw.as_mut().unwrap();
                 let epoch = hw.close_receive_epoch()?;
                 {
@@ -596,7 +596,7 @@ fn smoke_iwl_native_packed_rfh_prefix_overflow_never_evicts_peer_loss_or_opens_e
             rx_rfh::CompletionFormat::Ax210,
             rx_rfh::CompletionFormat::Bz,
         ] {
-            let mut t = Transport::new(format);
+            let mut t = Transport::new(format)?;
             let hw = t.hw.as_mut().unwrap();
             let epoch = hw.close_receive_epoch()?;
             {

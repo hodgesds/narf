@@ -1438,7 +1438,8 @@ impl Harness {
         }
         let executable = asset("narf-test/mvm-interface/executable", &image, true)?;
         let parsed = super::super::parse_ucode(&executable.bytes).unwrap();
-        let (mut hardware, firmware, trace) = model::station_model_for_format(CompletionFormat::Qu);
+        let (mut hardware, firmware, trace) =
+            model::station_model_for_format(CompletionFormat::Qu)?;
         if matches!(emission, 7..=10) {
             model::native_station_identity(&mut hardware, 0xa0f0, 0x351, 0x10c000)?;
         }

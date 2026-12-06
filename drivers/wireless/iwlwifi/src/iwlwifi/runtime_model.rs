@@ -267,13 +267,13 @@ impl Firmware {
     }
 }
 
-pub(in crate::iwlwifi) fn create(full: bool) -> (Hardware, Firmware) {
+pub(in crate::iwlwifi) fn create(full: bool) -> Result<(Hardware, Firmware), &'static str> {
     create_for_format(full, rx_rfh::CompletionFormat::Bz)
 }
 pub(in crate::iwlwifi) fn create_for_format(
     full: bool,
     format: rx_rfh::CompletionFormat,
-) -> (Hardware, Firmware) {
+) -> Result<(Hardware, Firmware), &'static str> {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap();
     let mut registers = vec![0u32; 0x10000 / 4].into_boxed_slice();
     let region = MmioRegion {
@@ -285,8 +285,8 @@ pub(in crate::iwlwifi) fn create_for_format(
         },
     };
     let mut mmio = super::super::IwlMmioImpl::new(region, cap);
-    let mut rx = ReceiveQueue::new(format).unwrap();
-    rx.publish(&mut mmio).unwrap();
+    let mut rx = ReceiveQueue::new(format)?;
+    rx.publish(&mut mmio)?;
     let firmware = Firmware {
         _registers: registers,
         buffers: rx.buffers.iter().map(DmaBuffer::as_mut_ptr).collect(),
@@ -295,15 +295,15 @@ pub(in crate::iwlwifi) fn create_for_format(
         next: 0,
         format,
     };
-    let mut queue = super::super::data_queue::DataQueue::for_format(format).unwrap();
+    let mut queue = super::super::data_queue::DataQueue::for_format(format)?;
     let mut response = [0; 8];
     boot_context::put16(&mut response, 0, 17);
-    queue.configure(0, 0).unwrap();
-    queue.activate(&response).unwrap();
+    queue.configure(0, 0)?;
+    queue.activate(&response)?;
     queue.enable_aggregation();
     if full {
         for _ in 0..super::super::data_queue::DEPTH - 1 {
-            queue.send(&mut mmio, &[0; 32], 24, None).unwrap();
+            queue.send(&mut mmio, &[0; 32], 24, None)?;
         }
     }
     let address = PcieAddr::new(0, 0, 7, 0);
@@ -313,13 +313,13 @@ pub(in crate::iwlwifi) fn create_for_format(
         resources: core::mem::ManuallyDrop::new(Resources {
             rx,
             extra_rx: Vec::new(),
-            commands: CommandQueue::new().unwrap(),
+            commands: CommandQueue::new()?,
             boot: BootImage {
-                context: dma_alloc(4096).unwrap(),
-                scratch: Some(dma_alloc(4096).unwrap()),
-                iml: Some(dma_alloc(4096).unwrap()),
+                context: dma_alloc(4096)?,
+                scratch: Some(dma_alloc(4096)?),
+                iml: Some(dma_alloc(4096)?),
                 iml_len: 0,
-                _info: Some(dma_alloc(4096).unwrap()),
+                _info: Some(dma_alloc(4096)?),
                 prepare: None,
                 phy_config: 0,
                 _sections: Vec::new(),
@@ -400,7 +400,7 @@ pub(in crate::iwlwifi) fn create_for_format(
         bz: None,
         mld_station: false,
     };
-    (hardware, firmware)
+    Ok((hardware, firmware))
 }
 
 /// # Safety
@@ -471,17 +471,17 @@ pub(in crate::iwlwifi) fn firmware_profile(
 
 /// Post-firmware-ready Sc model with no pre-created station queues. The
 /// composition must allocate and retain every queue through real commands.
-pub(in crate::iwlwifi) fn station_model() -> (Hardware, Firmware, TxTrace) {
-    let (mut hardware, firmware, trace) = station_model_for_format(rx_rfh::CompletionFormat::Bz);
+pub(in crate::iwlwifi) fn station_model() -> Result<(Hardware, Firmware, TxTrace), &'static str> {
+    let (mut hardware, firmware, trace) = station_model_for_format(rx_rfh::CompletionFormat::Bz)?;
     hardware.device.id.device = 0xe340;
     hardware.mld_station = true;
-    (hardware, firmware, trace)
+    Ok((hardware, firmware, trace))
 }
 
 pub(in crate::iwlwifi) fn station_model_for_format(
     format: rx_rfh::CompletionFormat,
-) -> (Hardware, Firmware, TxTrace) {
-    let (mut hardware, firmware) = create_for_format(false, format);
+) -> Result<(Hardware, Firmware, TxTrace), &'static str> {
+    let (mut hardware, firmware) = create_for_format(false, format)?;
     hardware.resources.data.clear();
     let trace = TxTrace(
         alloc::sync::Arc::new(narf_lib::sync::IrqSafeSpinLock::new(
@@ -492,7 +492,7 @@ pub(in crate::iwlwifi) fn station_model_for_format(
         )),
     );
     hardware.resources.commands.trace = Some(trace.clone());
-    (hardware, firmware, trace)
+    Ok((hardware, firmware, trace))
 }
 
 /// Fixture counterpart of `Hardware::restart` for a RAM transport: the

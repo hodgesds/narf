@@ -138,7 +138,7 @@ fn fixture(lar: bool) -> Result<Fixture, &'static str> {
     {
         return Err("authored MVM table lacks the negotiated native v5 power profile");
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::new()?;
     let owner = fixture.owner.as_mut().unwrap();
     runtime::model::versions(&mut owner.hardware, parsed.api.commands);
     owner.power = Context::new(&parsed.api);

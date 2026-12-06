@@ -510,7 +510,7 @@ fn model_source_reset() -> R {
     model.pnvm_image(&mut image, 0x48);
     let parsed =
         super::super::super::parse_ucode(&image).map_err(|_| "EHT cold source metadata")?;
-    let (mut hardware, firmware, trace) = model::station_model();
+    let (mut hardware, firmware, trace) = model::station_model()?;
     let result = (|| {
         model::native_station_identity(&mut hardware, 0xe340, 0x480, model.radio())?;
         model::firmware_profile(&mut hardware, &parsed)?;

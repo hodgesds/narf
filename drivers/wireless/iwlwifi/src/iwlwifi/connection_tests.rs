@@ -444,20 +444,20 @@ fn native_poll<T>(
     result
 }
 impl NativeBa {
-    fn new() -> Self {
+    fn new() -> Result<Self, &'static str> {
         let (mut hardware, firmware, trace) =
             super::super::runtime::model::station_model_for_format(
                 super::super::rx_rfh::CompletionFormat::Bz,
-            );
+            )?;
         super::super::runtime::model::versions(
             &mut hardware,
             &[0x17, 5, 3, 0, 0x16, 5, 2, 0, 2, 5, 1, 0],
         );
-        Self {
+        Ok(Self {
             hardware: Some(hardware),
             firmware,
             trace,
-        }
+        })
     }
     fn management_queue(&mut self) -> Result<(), &'static str> {
         let mut f = core::pin::pin!(self.hardware.as_mut().unwrap().allocate_tx(0, 15));
@@ -481,7 +481,7 @@ fn ba_marker(cookie: u32) -> Vec<u8> {
 fn smoke_connection_native_baid_remove_waits_for_marker_and_preserves_peer_loss() -> TestResult {
     let test = || -> Result<(), &'static str> {
         for (loss, foreign) in [(false, false), (true, false), (false, true)] {
-            let mut t = NativeBa::new();
+            let mut t = NativeBa::new()?;
             let mut c = connection();
             assert!(c.receive_packet(&data(101, 100, 11))?.is_empty());
             {
@@ -545,7 +545,7 @@ kernel_test_in!(
 );
 fn smoke_connection_native_baid_cancelled_remove_cannot_replay_or_deliver_prefix() -> TestResult {
     let test = || -> Result<(), &'static str> {
-        let mut t = NativeBa::new();
+        let mut t = NativeBa::new()?;
         let mut c = connection();
         assert!(c.receive_packet(&data(101, 100, 11))?.is_empty());
         {
@@ -578,7 +578,7 @@ kernel_test_in!(
 fn smoke_connection_native_addba_response_completion_precedes_reorder_admission() -> TestResult {
     let test = || -> Result<(), &'static str> {
         for complete in [false, true] {
-            let mut t = NativeBa::new();
+            let mut t = NativeBa::new()?;
             t.management_queue()?;
             let mut c = connection();
             let mut frame =

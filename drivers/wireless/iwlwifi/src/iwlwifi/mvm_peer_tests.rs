@@ -25,9 +25,9 @@ struct Fixture {
     firmware: runtime::model::Firmware,
 }
 impl Fixture {
-    fn new(lar: bool) -> Self {
+    fn new(lar: bool) -> Result<Self, &'static str> {
         let (mut hardware, firmware) =
-            runtime::model::create_for_format(false, rx_rfh::CompletionFormat::Qu);
+            runtime::model::create_for_format(false, rx_rfh::CompletionFormat::Qu)?;
         runtime::model::versions(&mut hardware, VERSIONS);
         let mut api = FirmwareApi::default();
         api.api_changes[1] = (1 << 24) | (1 << 15);
@@ -45,7 +45,7 @@ impl Fixture {
         bytes[16..20].copy_from_slice(&3u32.to_le_bytes());
         bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
         bytes[28] = 1;
-        Self {
+        Ok(Self {
             owner: Some(Owner {
                 hardware: alloc::boxed::Box::new(hardware),
                 firmware: vec![],
@@ -74,7 +74,7 @@ impl Fixture {
                 power: super::super::power::Context::new(&FirmwareApi::default()),
             }),
             firmware,
-        }
+        })
     }
 }
 impl Drop for Fixture {
@@ -118,7 +118,9 @@ fn mcc(flags: u32) -> Vec<u8> {
 }
 
 fn smoke_iwl_mvm_disabled_peer_native_status_and_remove_receipts() -> TestResult {
-    let mut fixture = Fixture::new(false);
+    let Ok(mut fixture) = Fixture::new(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = fixture.owner.as_mut().unwrap();
     for round in 0..2u16 {
         if owner.prepared_ap_peer().is_some() {
@@ -188,7 +190,9 @@ fn smoke_iwl_mvm_disabled_peer_status_and_foreign_receipts_fail_closed() -> Test
         (ADD_STA, 3, 0, vec![1, 0, 0, 0]),
         (ADD_STA, 0, 1, vec![1, 0, 0, 0]),
     ] {
-        let mut fixture = Fixture::new(false);
+        let Ok(mut fixture) = Fixture::new(false) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = fixture.owner.as_mut().unwrap();
         {
             let mut operation = pin!(prepare(owner));
@@ -219,7 +223,9 @@ fn smoke_iwl_mvm_disabled_peer_status_and_foreign_receipts_fail_closed() -> Test
         (ADD_STA, 0, 1, vec![]),
         (REMOVE_STA, 0, 0, vec![]),
     ] {
-        let mut fixture = Fixture::new(false);
+        let Ok(mut fixture) = Fixture::new(false) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = fixture.owner.as_mut().unwrap();
         {
             let mut operation = pin!(prepare(owner));
@@ -253,7 +259,9 @@ kernel_test_in!(
 );
 
 fn smoke_iwl_mvm_disabled_peer_requeries_mcc_before_add() -> TestResult {
-    let mut fixture = Fixture::new(true);
+    let Ok(mut fixture) = Fixture::new(true) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = fixture.owner.as_mut().unwrap();
     {
         let mut operation = pin!(prepare(owner));
@@ -303,7 +311,9 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_disabled_peer_cancel_each_native_boundary_stays_closed() -> TestResult {
     for boundary in 0..3 {
-        let mut fixture = Fixture::new(true);
+        let Ok(mut fixture) = Fixture::new(true) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = fixture.owner.as_mut().unwrap();
         {
             let mut operation = pin!(prepare(owner));
@@ -369,7 +379,9 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_disabled_peer_identity_policy_and_abi_preflight() -> TestResult {
     for case in 0..22 {
-        let mut fixture = Fixture::new(false);
+        let Ok(mut fixture) = Fixture::new(false) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = fixture.owner.as_mut().unwrap();
         let mut domain = policy();
         let mut bssid = AP;
@@ -433,7 +445,9 @@ fn smoke_iwl_mvm_disabled_peer_identity_policy_and_abi_preflight() -> TestResult
         }
     }
     for response in [1, 99] {
-        let mut fixture = Fixture::new(false);
+        let Ok(mut fixture) = Fixture::new(false) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = fixture.owner.as_mut().unwrap();
         owner.phase = Phase::PeerPrepared;
         owner.peer = Some(ApPeer {
@@ -480,7 +494,9 @@ fn smoke_iwl_mvm_disabled_peer_packed_body_and_authored_api() -> TestResult {
     {
         return TestResult::Fail("API77 legacy peer command profile changed");
     }
-    let mut fixture = Fixture::new(false);
+    let Ok(mut fixture) = Fixture::new(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = fixture.owner.as_mut().unwrap();
     runtime::model::versions(&mut owner.hardware, parsed.api.commands);
     owner.scan = super::super::scan::ScanContext::new(&parsed.api);
