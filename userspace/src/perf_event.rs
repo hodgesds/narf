@@ -19,6 +19,8 @@ pub(crate) mod sched;
 #[path = "perf_software_clock.rs"]
 mod software_clock;
 #[cfg(target_arch = "x86_64")]
+use narf_linux_perf_uapi::PERF_COUNT_HW_CPU_CYCLES;
+#[cfg(target_arch = "x86_64")]
 use narf_linux_perf_uapi::PERF_TYPE_HW_CACHE;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_BUILD_ID, PERF_ATTR_FLAG_COMM,
@@ -1385,7 +1387,11 @@ pub(crate) fn frequency_period(current: u64, frequency: u64, elapsed_ns: u64) ->
 /// is reported consistent, preserving the un-gated behaviour; a zero
 /// `loaded_period` means no period was recorded for the sample, so the
 /// pair carries no evidence at all and is reported inconsistent.
-#[cfg(target_arch = "aarch64")]
+///
+/// x86_64 uses it with the TSC frequency as the reference (the same anchor
+/// the open path uses for the initial frequency period); a zero reference
+/// (uncalibrated TSC) cannot convict a pair, preserving the un-gated
+/// behaviour until calibration.
 pub(crate) fn frequency_elapsed_consistent(
     loaded_period: u64,
     elapsed_ns: u64,
@@ -1402,7 +1408,8 @@ pub(crate) fn frequency_elapsed_consistent(
         >= (reference_hz as u128) * (elapsed_ns.max(1) as u128)
 }
 
-/// Next period for an aarch64 cycle-counter frequency event (#987).
+/// Next period for a cycle-counter frequency event (#987 on aarch64;
+/// #3119 on x86_64).
 ///
 /// Identical to `frequency_period` floored at `minimum_period` whenever
 /// the clocks agree: consistent pairs — including a legitimate shrink
@@ -1419,7 +1426,11 @@ pub(crate) fn frequency_elapsed_consistent(
 /// a consistent pair can never demand a period materially below the
 /// open-time anchor, so holding on inconsistent pairs loses no real
 /// adaptation signal.
-#[cfg(target_arch = "aarch64")]
+///
+/// On x86_64 the same refusal breaks the load-case collapse (#3119): a
+/// drain backlog loses samples, and the gap between drained samples implies
+/// a rate far below the TSC-anchored rate, so without this gate the feedback
+/// walks the period to the floor and the CPUs storm PMIs.
 pub(crate) fn frequency_next_period(
     current: u64,
     loaded_period: u64,
@@ -3280,6 +3291,31 @@ impl PerfEventFile {
         // between overflows huge, and the 4x-per-correction feedback walks
         // the period to 1, after which the next activity storms PMIs
         // (#3096). Mirrors aarch64's caller-side floor.
+        #[cfg(target_arch = "x86_64")]
+        let next = if self.attr.type_ == PERF_TYPE_HARDWARE
+            && self.attr.config == PERF_COUNT_HW_CPU_CYCLES
+        {
+            // #3119: the cycles counter ticks at the TSC-anchored rate the
+            // open path uses for the initial period, so gate cycle-event
+            // shrinks on the sample pair's consistency with that clock
+            // (frequency_next_period). Under load a drain backlog loses
+            // samples and the gap between drained samples implies a rate far
+            // below the anchor — without this gate the feedback walks the
+            // period to the floor and the CPUs storm PMIs. Programmable
+            // events count non-cycle events and have no architectural rate
+            // to check against; they keep the floor-only rule below, as on
+            // aarch64.
+            frequency_next_period(
+                current,
+                _loaded_period,
+                self.sample_frequency,
+                elapsed,
+                narf_arch::x86_64::tsc::frequency_hz(),
+                narf_arch::x86_64::pmu::minimum_sample_period(),
+            )
+        } else {
+            next
+        };
         #[cfg(target_arch = "x86_64")]
         let next = next.max(narf_arch::x86_64::pmu::minimum_sample_period());
         self.sample_period.store(next, Ordering::Release);
@@ -6199,4 +6235,31 @@ fn smoke_perf_drain_skips_without_active_events() -> narf_kernel_test::TestResul
 narf_kernel_test::kernel_test_in!(
     "syscall_abi/perf",
     smoke_perf_drain_skips_without_active_events
+);
+
+/// Load-case collapse (#3119): a loss-induced gap between drained samples
+/// must not shrink the period. At the 4 kHz anchor (750,000 ticks at a
+/// 3 GHz reference), 9 lost samples put 2.5 ms between drained samples —
+/// the pair implies 300 MHz, far below reference/4, so the period holds;
+/// a consistent pair follows the feedback, and an uncalibrated reference
+/// (0 Hz) falls back to the un-gated behaviour.
+fn frequency_next_period_refuses_loss_gap_shrink() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let held = frequency_next_period(750_000, 750_000, 4000, 2_500_000, 3_000_000_000, 10_000);
+    if held != 750_000 {
+        return TestResult::Fail("loss-gap pair shrank the period");
+    }
+    let shrunk = frequency_next_period(750_000, 750_000, 4000, 500_000, 3_000_000_000, 10_000);
+    if shrunk != 375_000 {
+        return TestResult::Fail("consistent pair did not follow the feedback");
+    }
+    let uncalibrated = frequency_next_period(750_000, 750_000, 4000, 2_500_000, 0, 10_000);
+    if uncalibrated != 187_500 {
+        return TestResult::Fail("uncalibrated reference did not fall back to the feedback");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "syscall_abi/perf",
+    frequency_next_period_refuses_loss_gap_shrink
 );
