@@ -223,9 +223,10 @@ node ("TPPS/2 TrackPoint", `isa0060/serio1/input1`, product
 open and activated from registration, with no
 `synaptics_pt_activate` equivalent, so the four-byte-client
 branch never engages and the guest is never probed. An
-Elantech v3/v4 trackpoint packet reports the same way on the
-second node ("ETPS/2 Elantech TrackPoint", product `0x000e`
-= `PSMOUSE_ELANTECH`) via the 9-bit two's-complement decode
+Elantech v3/v4 trackpoint packet reports on its own node
+("ETPS/2 Elantech TrackPoint", product `0x000e`
+= `PSMOUSE_ELANTECH`) — the #2844 registration, not this
+pass-through node — via the 9-bit two's-complement decode
 with the firmware-misreport guard (Linux
 `elantech_report_trackpoint`); a guarded packet reports
 nothing. Stick motion also rides the legacy global ring and a

@@ -994,15 +994,20 @@ fn smoke_i8042_mouse_elantech_v4_trackpoint_reports() -> TestResult {
         PsmouseProtocol::Elantech,
         &elantech_v4_trackpoint_info_for_test(),
     );
-    let Some(caps) = i8042_mouse::trackpoint_evdev_caps() else {
-        return TestResult::Fail("Elantech pad with a trackpoint must offer a trackpoint node");
-    };
+    // The node is the Elantech registration (issue #2844), not
+    // the pass-through node: an Elantech pad must offer no
+    // pass-through trackpoint node, or the pad ends up with two
+    // nodes of the same identity.
+    if i8042_mouse::trackpoint_evdev_caps().is_some() {
+        return TestResult::Fail("Elantech pad must offer no pass-through trackpoint node");
+    }
+    let caps = i8042_mouse::elantech_trackpoint_caps();
     if caps.name != "ETPS/2 Elantech TrackPoint" || caps.phys != "isa0060/serio1/input1" {
         return TestResult::Fail("Elantech trackpoint node identity wrong");
     }
     let (id, node) = ROUTER.register_device(caps);
     let reader = ROUTER.open_reader(id).expect("reader");
-    i8042_mouse::__set_pt_evdev_node_for_test(&node);
+    i8042_mouse::__set_elantech_tp_evdev_node_for_test(&node);
 
     // v4 trackpoint packet (signature 0x06000030): dx = 0x90 -
     // 256 = -112, dy = 256 - 0x90 = 112, no buttons.
@@ -13870,7 +13875,7 @@ fn smoke_hid_goodix_ptp_publication_buttonpad() -> TestResult {
     };
     // The GT7868Q rides the generic PTP branch: its identity is
     // the HID VID:PID, and the caps must publish it as a buttonpad
-    // touchpad — which sysfshich sysfs then tags ID_INPUT_TOUCHPAD=1 (see
+    // touchpad — which sysfs then tags ID_INPUT_TOUCHPAD=1 (see
     // `filesystem/src/sysfs_tests.rs`).
     if classify_device("PNP0C50", GOODIX_VENDOR_ID, GOODIX_GT7868Q_01E8)
         != Some(MtClass::Win8ForceMultiInputNsmu)

@@ -177,10 +177,10 @@
 //! the guest stick reassembles standard 3-byte packets and
 //! reports `REL_X`/`REL_Y` + buttons on the pad's second evdev
 //! node (Linux `synaptics_pass_pt_packet`); an Elantech v3/v4
-//! trackpoint packet reports the same way on its second node
-//! (Linux `elantech_report_trackpoint`). See
-//! `trackpoint_evdev_caps` and the pass-through routing section
-//! below.
+//! trackpoint packet reports on the Elantech trackpoint node
+//! instead (Linux `elantech_report_trackpoint`, see
+//! `elantech_trackpoint_caps`). See `trackpoint_evdev_caps`
+//! and the pass-through routing section below.
 //! On AGM pads (`SYN_CAP_ADV_GESTURE`) the `w == 2` packets feed
 //! the second-contact state and each SGM packet reports two
 //! semi-MT slots (Linux `synaptics_report_semi_mt_data`: min/max
@@ -565,9 +565,10 @@ static ALPS_DEV3_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Evdev device node for the pass-through guest (trackpoint).
 /// Registered in `init()` when the negotiated pad carries a
-/// stick — a Synaptics pad advertising `SYN_CAP_PASS_THROUGH`
-/// (Linux `synaptics_pt_create`) or an Elantech pad with
-/// `has_trackpoint` (Linux `elantech_setup_ps2`, `tp_dev`).
+/// Synaptics guest — a pad advertising `SYN_CAP_PASS_THROUGH`
+/// (Linux `synaptics_pt_create`). An Elantech stick does NOT
+/// ride this node: it has its own registration, see
+/// [`elantech_trackpoint_caps`].
 /// Mirrors the mouse node's statics above.
 static PT_EVDEV_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -1842,10 +1843,11 @@ pub unsafe fn init() -> Result<(), InitError> {
         }
     }
     // The pass-through guest (trackpoint) gets its own evdev
-    // node when the negotiated pad carries one (Linux
-    // `synaptics_pt_create` / Elantech `tp_dev`); the port's
-    // child is a fixed 3-byte standard-protocol stick, open and
-    // activated from registration (`Ps2Passthrough::new`).
+    // node when the negotiated Synaptics pad carries one (Linux
+    // `synaptics_pt_create`); the port's child is a fixed
+    // 3-byte standard-protocol stick, open and activated from
+    // registration (`Ps2Passthrough::new`). An Elantech stick
+    // is registered separately below (`elantech_trackpoint_caps`).
     if let Some(pt_caps) = trackpoint_evdev_caps() {
         let (pt_id, pt_node) = ROUTER.register_device(pt_caps);
         PT_NODE_PTR.store(Arc::as_ptr(&pt_node) as *mut DeviceNode, Ordering::Release);
@@ -2493,43 +2495,34 @@ pub fn trackpoint_evdev_node() -> Option<Arc<DeviceNode>> {
 }
 
 /// The capability set for the pass-through guest's evdev node,
-/// when the negotiated pad carries a stick — `None` otherwise.
-/// The node is the pad's second input device (Linux
+/// when the negotiated Synaptics pad carries a stick — `None`
+/// otherwise. The node is the pad's second input device (Linux
 /// `synaptics_pt_create` registers the serio port whose child
-/// psmouse owns the input device; Elantech registers `tp_dev`
-/// directly in `elantech_setup_ps2`):
-/// * Synaptics: "TPPS/2 TrackPoint" (the generic guest name —
-///   NARF does not probe the guest, so no per-vendor name),
-///   phys `isa0060/serio1/input1`, product `0x000a`
-///   (`PSMOUSE_TRACKPOINT`, the value the standalone
-///   TrackPoint node already uses), `REL_X`/`REL_Y` +
-///   `BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE`, `POINTER` +
-///   `POINTING_STICK`.
-/// * Elantech: "ETPS/2 Elantech TrackPoint" (Linux verbatim),
-///   phys `isa0060/serio1/input1`, product `0x000e`
-///   (`PSMOUSE_ELANTECH`, `psmouse.h` enum order), same axes,
-///   keys, and properties.
+/// psmouse owns the input device): "TPPS/2 TrackPoint" (the
+/// generic guest name — NARF does not probe the guest, so no
+/// per-vendor name), phys `isa0060/serio1/input1`, product
+/// `0x000a` (`PSMOUSE_TRACKPOINT`, the value the standalone
+/// TrackPoint node already uses), `REL_X`/`REL_Y` +
+/// `BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE`, `POINTER` +
+/// `POINTING_STICK`.
+///
+/// An Elantech stick does NOT use this node: it is registered
+/// separately by [`elantech_trackpoint_caps`] ("ETPS/2 Elantech
+/// TrackPoint", product `0x000e`), so a pad never ends up with
+/// two nodes of the same identity.
 pub(crate) fn trackpoint_evdev_caps() -> Option<DeviceCaps> {
     let proto = psmouse::protocol();
-    let (name, product) = if proto == psmouse::PsmouseProtocol::SynapticsAbsolute
-        && psmouse::syn_cap_pass_through(psmouse::synaptics_capabilities())
+    if proto != psmouse::PsmouseProtocol::SynapticsAbsolute
+        || !psmouse::syn_cap_pass_through(psmouse::synaptics_capabilities())
     {
-        ("TPPS/2 TrackPoint", 0x000a)
-    } else if matches!(
-        proto,
-        psmouse::PsmouseProtocol::ElantechV1 | psmouse::PsmouseProtocol::Elantech
-    ) && psmouse::elantech_info().map(|info| info.has_trackpoint) == Some(true)
-    {
-        ("ETPS/2 Elantech TrackPoint", 0x000e)
-    } else {
         return None;
-    };
+    }
     let mut caps = DeviceCaps::new();
     caps.set_identity(
-        name,
+        "TPPS/2 TrackPoint",
         "isa0060/serio1/input1",
         "",
-        narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, product, 0),
+        narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, 0x000a, 0),
     );
     caps.add_prop(prop::POINTER);
     caps.add_prop(prop::POINTING_STICK);
@@ -2965,10 +2958,13 @@ fn dispatch_synaptics_scroll_pulses(
 // ── Pass-through guest (trackpoint) routing ────────────────────────────────
 //
 // The guest behind the pad — the Synaptics serio pass-through
-// port's child, or the Elantech stick — reports on the pad's
-// second evdev node (see [`trackpoint_evdev_caps`]) and on the
-// legacy global ring (the cursor pump's pointer channel, same
-// as a relative mouse packet).
+// port's child — reports on the pad's second evdev node (see
+// [`trackpoint_evdev_caps`]) and on the legacy global ring (the
+// cursor pump's pointer channel, same as a relative mouse
+// packet). The Elantech stick is NOT a pass-through guest: it
+// reports on its own node ([`dispatch_elantech_trackpoint`]);
+// this section's Elantech half covers only the legacy ring +
+// the trackpoint delta accumulator.
 
 /// Dispatch one decoded trackpoint report to the legacy global
 /// ring, the trackpoint delta accumulator, and the trackpoint
@@ -3046,11 +3042,15 @@ fn forward_synaptics_pt_packet(packet: &[u8; 6]) {
     }
 }
 
-/// Report one Elantech v3/v4 trackpoint packet on the
-/// trackpoint node (Linux `elantech_report_trackpoint`): the
-/// 9-bit decode + misreport guard live in
+/// Report one Elantech v3/v4 trackpoint packet to the legacy
+/// global ring + the trackpoint delta accumulator (Linux
+/// `elantech_report_trackpoint`): the 9-bit decode +
+/// misreport guard live in
 /// [`psmouse::decode_elantech_trackpoint`]; a guarded packet
-/// reports nothing (Linux drops it without a sync).
+/// reports nothing (Linux drops it without a sync). The evdev
+/// node half is NOT here — it is [`dispatch_elantech_trackpoint`]
+/// on the Elantech trackpoint node, called at the same sites —
+/// so a packet reaches exactly one node.
 fn report_elantech_trackpoint(packet: &[u8; 6]) {
     let Some(tp) = psmouse::decode_elantech_trackpoint(packet) else {
         return;
@@ -3074,6 +3074,16 @@ pub fn take_pt_rel_delta() -> (i32, i32) {
 pub fn __set_pt_evdev_node_for_test(node: &Arc<DeviceNode>) {
     PT_NODE_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
     *PT_EVDEV_NODE.lock() = Some(node.clone());
+}
+
+/// Test-only: point the Elantech trackpoint dispatch at `node`
+/// (mirrors `__set_pt_evdev_node_for_test` for the
+/// pass-through guest). The node is kept alive in
+/// `ELANTECH_TP_NODE`; call `__reset_for_test` afterwards to
+/// release it.
+pub fn __set_elantech_tp_evdev_node_for_test(node: &Arc<DeviceNode>) {
+    ELANTECH_TP_NODE_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
+    *ELANTECH_TP_NODE.lock() = Some(node.clone());
 }
 
 /// Test-only: force the pass-through port's open / activated
