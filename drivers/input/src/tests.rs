@@ -25316,6 +25316,23 @@ fn smoke_synaptics_semi_mt_sgm_position_and_touch_hysteresis() -> TestResult {
     {
         return fail(id, "z=20 must release BTN_TOUCH and report pressure 20");
     }
+    // The slots stay live below the release threshold, so this
+    // frame still pushes two Touch Moves — drain them here, or
+    // the lift below pops these stale Moves instead of its Ups.
+    match (pop_touch(), pop_touch()) {
+        (Some(t0), Some(t1))
+            if t0.slot == 0
+                && t0.state == TouchState::Move
+                && t0.x == 1000
+                && t0.y == 3856
+                && t0.pressure == 20
+                && t1.slot == 1
+                && t1.state == TouchState::Move
+                && t1.x == 3000
+                && t1.y == 1856
+                && t1.pressure == 20 => {}
+        _ => return fail(id, "ring must carry two Touch Moves at pressure 20"),
+    }
 
     // Finger lifts (z=0): both slots release, pressure 0,
     // TRIPLETAP releases, no X/Y, no second BTN_TOUCH event
