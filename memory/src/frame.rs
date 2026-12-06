@@ -7171,18 +7171,31 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
         if node_free(node) / 4 < 2 * wanted || held.try_reserve_exact(wanted).is_err() {
             return TestResult::Skip("not enough free memory to overfill the pair cache");
         }
-        let before = node_free(node);
         for _ in 0..wanted {
             match alloc_pages_on(node, 1) {
                 Ok(frame) => held.push(frame.start_address().raw()),
                 Err(_) => break,
             }
         }
+        if held.len() != wanted {
+            for &physical in &held {
+                free_pages(PhysFrame::new(PhysAddr::new(physical)), 1);
+            }
+            return TestResult::Fail("cannot allocate enough pairs to exercise spill");
+        }
+        // The baseline is read AFTER the allocations, not before them:
+        // what this test measures is the free + spill + drain window,
+        // and a pair allocation whose inner path fails reclaims empty
+        // slab frames into the free pool before retrying
+        // (`alloc_pages_on_ctx_zoned`'s direct-reclaim retry), so a
+        // baseline read before the allocations moves under the test
+        // whenever that retry fires — on the 1 GiB aarch64 guest (CI
+        // run 47671819735) that read as a free-page accounting change
+        // the spill/drain never made. The frees below never reclaim,
+        // so from here the count only moves if spill or drain miscounts.
+        let before = node_free(node);
         for &physical in &held {
             free_pages(PhysFrame::new(PhysAddr::new(physical)), 1);
-        }
-        if held.len() != wanted {
-            return TestResult::Fail("cannot allocate enough pairs to exercise spill");
         }
         let cpu = current_cpu();
         let cached_pages: usize = FRAME_CACHES[cpu].0.lock().nodes[node]
@@ -7196,6 +7209,16 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
                 && node_cache_free(node) == 0
                 && zone.validate_no_overlap().is_ok()
         });
+        if !bounded || cached_before == 0 || !drained {
+            return TestResult::Fail("pair spill/drain did not preserve the bypass protocol");
+        }
+        // Judge the accounting here, before the bypassed allocation
+        // below: the window under test is free + spill + drain, and the
+        // bypassed pair allocation is a separate protocol check whose
+        // own retry ladder could reclaim slab frames and move the count.
+        if node_free(node) != before {
+            return TestResult::Fail("pair spill/drain changed free-page accounting");
+        }
         let bypassed = with_node_cache_bypassed(node, || {
             let frame = match alloc_pages_on(node, 1) {
                 Ok(frame) => frame,
@@ -7204,11 +7227,8 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
             free_pages(frame, 1);
             node_pair_cache_free(node) == 0
         });
-        if !bounded || cached_before == 0 || !drained || !bypassed {
+        if !bypassed {
             return TestResult::Fail("pair spill/drain did not preserve the bypass protocol");
-        }
-        if node_free(node) != before {
-            return TestResult::Fail("pair spill/drain changed free-page accounting");
         }
         TestResult::Pass
     })
