@@ -3563,6 +3563,7 @@ mod i2c_hid_touch_smokes {
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
+    use super::{rmi_fixture_descriptor, RmiFixture};
     use crate::i2c_hid_touch::{
         __build_decoded_for_test, __new_state_for_test, __pump_report_for_test,
     };
@@ -5164,11 +5165,25 @@ mod i2c_hid_touch_smokes {
                 Some(d) => d,
                 None => return TestResult::Fail("no descriptor after read"),
             };
-            let quirks = match classify_device("SYNA8002", desc.w_vendor_id, desc.w_product_id) {
+            // Descriptor-based classification + validation
+            // (issue #2791): the RMI fixture descriptor carries
+            // the group signals, so the Synaptics VID
+            // classifies. The session is built from the
+            // validated report sizes (32/32 here).
+            let fixture = rmi_fixture_descriptor(&RmiFixture::default());
+            let report_desc = match narf_hid::parse(&fixture) {
+                Ok(d) => d,
+                Err(_) => return TestResult::Fail("RMI fixture descriptor must parse"),
+            };
+            let quirks = match classify_device(&report_desc, desc.w_vendor_id, desc.w_product_id) {
                 Some(q) => q,
                 None => return TestResult::Fail("Synaptics device did not classify as RMI4"),
             };
-            let mut session = HidRmiSession::new(&drv, 32, quirks);
+            let sizes = match crate::hid_rmi::validate_rmi_reports(&report_desc) {
+                Ok(s) => s,
+                Err(_) => return TestResult::Fail("RMI fixture reports must validate"),
+            };
+            let mut session = HidRmiSession::new(&drv, sizes, quirks);
             match session.probe().await {
                 Ok(_) => TestResult::Fail("probe must fail with no usable 2D sensor"),
                 Err(_) => TestResult::Pass,
@@ -8199,7 +8214,7 @@ kernel_test_in!("drivers/input/hid-rmi", smoke_hid_rmi_sanitize_report_len);
 
 fn smoke_hid_rmi_session_read_retries_resend_request() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use alloc::sync::Arc;
     use narf_drivers_i2c::I2cBus;
@@ -8246,7 +8261,11 @@ fn smoke_hid_rmi_session_read_retries_resend_request() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::empty());
         let mut dst = [0u8; 2];
         if session.read_block(0x0003, &mut dst).await.is_err() {
             return TestResult::Fail("read_block must succeed on the re-sent request");
@@ -8278,7 +8297,7 @@ kernel_test_in!(
 
 fn smoke_hid_rmi_session_zero_length_reply_is_protocol_error() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use crate::rmi4_core::TransportError;
     use alloc::sync::Arc;
@@ -8322,7 +8341,11 @@ fn smoke_hid_rmi_session_zero_length_reply_is_protocol_error() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::empty());
         let mut dst = [0u8; 2];
         match session.read_block(0x0003, &mut dst).await {
             Err(TransportError::Protocol) => {}
@@ -8351,7 +8374,7 @@ kernel_test_in!(
 
 fn smoke_hid_rmi_session_oversize_write_rejected() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use crate::rmi4_core::TransportError;
     use alloc::sync::Arc;
@@ -8378,7 +8401,11 @@ fn smoke_hid_rmi_session_oversize_write_rejected() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::empty());
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::empty());
         // 29 payload bytes + 4 header = 33 > 32: must fail
         // before any bus traffic (no set-page write either).
         match session.write_block(0x0003, &[0u8; 29]).await {
@@ -8404,7 +8431,7 @@ kernel_test_in!(
 
 fn smoke_hid_rmi_session_quirk_uses_set_report() -> TestResult {
     use self::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
-    use crate::hid_rmi::{DeviceQuirks, HidRmiSession};
+    use crate::hid_rmi::{DeviceQuirks, HidRmiSession, RmiReportSizes};
     use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
     use alloc::sync::Arc;
     use narf_drivers_i2c::I2cBus;
@@ -8442,7 +8469,11 @@ fn smoke_hid_rmi_session_quirk_uses_set_report() -> TestResult {
         if drv.bring_up(&policy).await.is_err() {
             return TestResult::Fail("bring_up failed");
         }
-        let mut session = HidRmiSession::new(&drv, 32, DeviceQuirks::OUTPUT_SET_REPORT);
+        let sizes = RmiReportSizes {
+            input_report_size: 32,
+            output_report_size: 32,
+        };
+        let mut session = HidRmiSession::new(&drv, sizes, DeviceQuirks::OUTPUT_SET_REPORT);
         let mut dst = [0u8; 2];
         if session.read_block(0x0003, &mut dst).await.is_err() {
             return TestResult::Fail("quirk-device read_block must succeed");

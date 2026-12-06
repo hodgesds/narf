@@ -236,7 +236,7 @@ fn report_has_vendor_application(desc: &ReportDescriptor, id: u8, kind: FieldKin
 /// length comes from the descriptor (`report_body_bits`); a
 /// report id with no fields measures 1 byte (id only).
 fn report_len_bytes(desc: &ReportDescriptor, id: u8, kind: FieldKind) -> usize {
-    let body_bytes = (desc.report_body_bits(id, kind) + 7) / 8;
+    let body_bytes = desc.report_body_bits(id, kind).div_ceil(8);
     1 + body_bytes as usize
 }
 
