@@ -1202,8 +1202,8 @@ kernel_test_in!(
 /// Full v4 Elantech negotiation over the scripted transport
 /// (Linux `elantech_query_info` + `elantech_get_resolution_v4`):
 /// the magic knock, the firmware signature, the capability /
-/// sample / firmware-id queries, the v4 resolution query, and
-/// the absolute-mode register write. The resolution nibbles
+/// sample / resolution / firmware-id queries, and the
+/// absolute-mode register write. The resolution nibbles
 /// (x 3, y 5) convert to 32/33 units/mm; the default 31 only
 /// applies when the pad does not answer the query.
 fn smoke_elantech_v4_resolution_query() -> TestResult {
@@ -1211,7 +1211,10 @@ fn smoke_elantech_v4_resolution_query() -> TestResult {
     // Replies, in order: Synaptics detect (not Synaptics), ALPS
     // E6 report (not ALPS), Elantech magic knock, firmware
     // version (0x460f02 → v4), capabilities (24 traces), sample,
-    // firmware id (1200x800), resolution (nibbles 3/5).
+    // resolution (nibbles 3/5), firmware id (1200x800). The
+    // resolution query runs before the firmware-id query in
+    // Linux `elantech_query_info`, and no ICBODY query runs for
+    // this firmware: `ic_version` is 6, so `pattern` is 0.
     let replies = [
         0x00, 0x00, 0x00, // Synaptics detect: byte 1 != 0x47
         0x00, 0x00, 0x00, // ALPS E6: third byte is neither 0x0A nor 0x64
@@ -1219,8 +1222,8 @@ fn smoke_elantech_v4_resolution_query() -> TestResult {
         0x46, 0x0F, 0x02, // firmware version 0x460f02
         0x00, 0x18, 0x00, // capabilities: 24 traces
         0x00, 0x00, 0x00, // sample
-        0x34, 0xB0, 0x20, // firmware id: x_max 1200, y_max 800
         0x00, 0x53, 0x04, // resolution: x nibble 3, y nibble 5
+        0x34, 0xB0, 0x20, // firmware id: x_max 1200, y_max 800
     ];
     let mut fake = FakePs2::new(&replies);
     let (hw, proto) = psmouse::negotiate_protocol(&mut fake, psmouse::NegotiateMode::Probe);
@@ -1246,13 +1249,13 @@ fn smoke_elantech_v4_resolution_query() -> TestResult {
     // GETINFO), magic knock (RESET_DIS, DISABLE, 3x SETSCALE11,
     // GETINFO), the sliced firmware-version query + GETINFO, the
     // v4 fast queries (0xF8, cmd, GETINFO: capabilities, sample,
-    // firmware id, resolution), and the v4 register write for
+    // resolution, firmware id), and the v4 register write for
     // absolute mode (0xF8, 0x00, 0xF8, 0x07, 0xF8, 0x00, 0xF8,
     // 0x01, SETSCALE11).
     let want: [u8; 52] = [
         0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE9, 0xF6, 0xE8, 0xE6, 0xE6, 0xE6, 0xE9,
         0xF6, 0xF5, 0xE6, 0xE6, 0xE6, 0xE9, 0xE6, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x00, 0xE8, 0x01,
-        0xE9, 0xF8, 0x02, 0xE9, 0xF8, 0x03, 0xE9, 0xF8, 0x00, 0xE9, 0xF8, 0x04, 0xE9, 0xF8, 0x00,
+        0xE9, 0xF8, 0x02, 0xE9, 0xF8, 0x03, 0xE9, 0xF8, 0x04, 0xE9, 0xF8, 0x00, 0xE9, 0xF8, 0x00,
         0xF8, 0x07, 0xF8, 0x00, 0xF8, 0x01, 0xE6,
     ];
     if fake.sent != want {
