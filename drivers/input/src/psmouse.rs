@@ -100,6 +100,18 @@
 //!   NEWABS branch + `synaptics_parse_ext_buttons` +
 //!   `synaptics_process_packet` scroll accumulator).
 //!
+//! * Synaptics pass-through + Elantech trackpoint routing — the
+//!   guest (trackpoint) behind the pad is no longer dropped. A
+//!   Synaptics pad advertising `SYN_CAP_PASS_THROUGH` diverts
+//!   pass-through packets (Linux `synaptics_is_pt_packet` +
+//!   `synaptics_pass_pt_packet`, `drivers/input/mouse/synaptics.c`)
+//!   to a serio pass-through port whose child speaks the standard
+//!   3-byte PS/2 protocol; an Elantech v3/v4 trackpoint packet
+//!   (Linux `elantech_report_trackpoint`, same file family
+//!   `elantech.c`) reports `REL_X`/`REL_Y` + standard buttons on
+//!   the pad's second input device. See `i8042_mouse` for the
+//!   port + second-node wiring.
+//!
 //! * Synaptics AGM (advanced gesture mode) + multi-finger — the
 //!   `synaptics_set_advanced_gesture_mode` sequence (sliced
 //!   `SYN_QUE_MODEL` + `SETRATE(0xC8)`, from Linux
@@ -153,10 +165,18 @@
 //!   `z < 25`, X/Y reported only when `z > 0 && x > 1`,
 //!   `w == 2` AGM packets, `w` 0..=1 → `w + 2` fingers on
 //!   multifinger pads), `synaptics_report_semi_mt_data`,
+//!   `synaptics_is_pt_packet` + `synaptics_pass_pt_packet`
+//!   (pass-through diversion to the guest stick),
 //!   `synaptics_image_sensor_process` (finger count from `w` +
 //!   `agm_count`), `synaptics_report_mt_data` (tracked two-slot
 //!   report, per-contact `ABS_MT_PRESSURE`, `BTN_TOOL_*` from the
 //!   count), `synaptics_invert_y`, `__synaptics_init`.
+//! * Linux `drivers/input/mouse/elantech.c` —
+//!   `elantech_report_trackpoint` (9-bit trackpoint decode on
+//!   the second input device) — and `psmouse-base.c` —
+//!   `psmouse_report_standard_buttons` /
+//!   `psmouse_report_standard_motion` (standard 3-byte packet
+//!   decode for the pass-through guest).
 //! * Linux `drivers/input/input-mt.c` — `input_mt_assign_slots`
 //!   (best-match slot assignment, `DMAX` = 10 mm) +
 //!   `input_mt_report_finger_count` (`BTN_TOOL_*` from the count)
@@ -336,6 +356,15 @@ pub const fn syn_cap_multifinger(capabilities: u32) -> bool {
 /// palm width in `w` (4..=15).
 pub const fn syn_cap_palm_detect(capabilities: u32) -> bool {
     capabilities & (1 << 0) != 0
+}
+
+/// `SYN_CAP_PASS_THROUGH(c)`: capability bit 7 — the pad has a
+/// pass-through port for a guest pointing stick (Linux
+/// `synaptics.h`, `SYN_CAP_PASS_THROUGH`). Only a pad advertising
+/// this bit ever diverts packets to the port (Linux
+/// `synaptics_process_byte`).
+pub const fn syn_cap_pass_through(capabilities: u32) -> bool {
+    capabilities & (1 << 7) != 0
 }
 
 /// `SYN_CAP_SUBMODEL_ID(c)`: capability bits 15–8.
@@ -876,8 +905,8 @@ pub struct ElantechInfo {
     /// Clickpad: both buttons map to `BTN_LEFT` (fw bit 12).
     pub buttonpad: bool,
     /// Trackpoint present (capabilities byte 0 bit 7). Trackpoint
-    /// packets are classified but not reported — NARF has no
-    /// second evdev node for the stick yet (remainder).
+    /// packets report on the pad's second evdev node (Linux
+    /// `elantech_report_trackpoint` on `tp_dev`).
     pub has_trackpoint: bool,
     /// Rocker button present (capabilities byte 0 bit 2,
     /// `ETP_CAP_HAS_ROCKER`); only reported on hw v1 with
@@ -2532,6 +2561,65 @@ pub fn decode_imex(b3: u8) -> ImexWheel {
     }
 }
 
+// ── Standard 3-byte relative decode (pure; wired in `i8042_mouse`) ──────────
+//
+// From Linux `drivers/input/mouse/psmouse-base.c`
+// (`psmouse_process_byte` for `PSMOUSE_PS2` +
+// `psmouse_report_standard_buttons` /
+// `psmouse_report_standard_motion`): the byte-0 sign bits extend
+// the motion bytes, a zero motion byte stays zero even with a
+// stale sign bit (otherwise a button-only report moves the
+// pointer by 256), and PS/2 +Y (up) is inverted to the screen
+// convention (+Y down). The pass-through port's guest
+// (trackpoint) speaks exactly this protocol; the main relative
+// path in `i8042_mouse` decodes the same way inline (with the
+// 4-byte wheel/explorer extensions layered on top).
+
+/// One decoded standard 3-byte PS/2 packet.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct StandardRelative {
+    /// X delta, screen convention.
+    pub dx: i32,
+    /// Y delta, screen convention (+Y down).
+    pub dy: i32,
+    /// Left button (byte 0 bit 0).
+    pub left: bool,
+    /// Right button (byte 0 bit 1).
+    pub right: bool,
+    /// Middle button (byte 0 bit 2).
+    pub middle: bool,
+}
+
+pub fn decode_standard_relative(packet: &[u8; 3]) -> StandardRelative {
+    let b0 = packet[0];
+    let b1 = packet[1] as i16;
+    let b2 = packet[2] as i16;
+    // Linux preserves a zero movement byte even with a stale
+    // sign bit.
+    let dx = if b1 == 0 {
+        0
+    } else if b0 & 0x10 != 0 {
+        b1 - 256
+    } else {
+        b1
+    } as i32;
+    let dy_raw = if b2 == 0 {
+        0
+    } else if b0 & 0x20 != 0 {
+        b2 - 256
+    } else {
+        b2
+    } as i32;
+    StandardRelative {
+        dx,
+        // PS/2 reports +Y as up; our screen convention is +Y down.
+        dy: -dy_raw,
+        left: b0 & 0x01 != 0,
+        right: b0 & 0x02 != 0,
+        middle: b0 & 0x04 != 0,
+    }
+}
+
 // ── Elantech absolute-packet decode (pure; wired in `i8042_mouse`) ────────
 //
 // From Linux `drivers/input/mouse/elantech.c`. All coordinates are
@@ -2542,8 +2630,9 @@ pub fn decode_imex(b3: u8) -> ImexWheel {
 /// Packet class for hw v3/v4 (Linux `elantech_packet_check_v3/v4`).
 /// `Debounce` packets are ignored whole; `Unknown` packets are
 /// dropped (`PSMOUSE_BAD_DATA`); `Trackpoint` packets are
-/// reported on the second evdev node ("ETPS/2 Elantech
-/// TrackPoint", Linux `elantech_report_trackpoint`).
+/// reported on the pad's second evdev node ("ETPS/2 Elantech
+/// TrackPoint", Linux `elantech_report_trackpoint`; see
+/// [`decode_elantech_trackpoint`]).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ElantechPacket {
     Unknown,
@@ -2764,6 +2853,57 @@ pub fn elantech_packet_check_v4(
         2 => ElantechPacket::V4Motion,
         _ => ElantechPacket::Unknown,
     }
+}
+
+/// One decoded Elantech trackpoint packet (Linux
+/// `elantech_report_trackpoint`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ElantechTrackpoint {
+    /// X delta, screen convention.
+    pub dx: i32,
+    /// Y delta, screen convention (+Y down — the firmware's
+    /// sign is opposite to what a relative report expects).
+    pub dy: i32,
+    /// Left button (packet byte 0 bit 0, via
+    /// `psmouse_report_standard_buttons`).
+    pub left: bool,
+    /// Right button (packet byte 0 bit 1).
+    pub right: bool,
+    /// Middle button (packet byte 0 bit 2).
+    pub middle: bool,
+}
+
+/// Decode an Elantech v3/v4 trackpoint packet (Linux
+/// `elantech_report_trackpoint`, verbatim): x and y ride in
+/// two's complement spread over 9 bits — `sx`/`sy` (packet
+/// bytes 1/2 bit 7, inverted) are the top bit, bytes 4/5 the
+/// low 8 — and y's sign is flipped for a relative report.
+/// Returns `None` when the packet is not one of the four
+/// firmware signatures (`t & ~7`, first four bytes as
+/// little-endian) or when the firmware misreports coordinates
+/// (either motion byte `0x80`, or a sign bit that disagrees
+/// with its byte) — Linux discards those to prevent cursor
+/// jumps, and never reports a frame for them.
+pub fn decode_elantech_trackpoint(packet: &[u8; 6]) -> Option<ElantechTrackpoint> {
+    let t = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    match t & !7 {
+        0x0600_0030 | 0x1600_8020 | 0x2680_0010 | 0x3680_8000 => {}
+        _ => return None,
+    }
+    if packet[4] == 0x80
+        || packet[5] == 0x80
+        || packet[1] >> 7 == packet[4] >> 7
+        || packet[2] >> 7 == packet[5] >> 7
+    {
+        return None;
+    }
+    Some(ElantechTrackpoint {
+        dx: packet[4] as i32 - (((packet[1] ^ 0x80) as i32) << 1),
+        dy: (((packet[2] ^ 0x80) as i32) << 1) - packet[5] as i32,
+        left: packet[0] & 0x01 != 0,
+        right: packet[0] & 0x02 != 0,
+        middle: packet[0] & 0x04 != 0,
+    })
 }
 
 /// Decode a v1 4-byte packet (Linux
@@ -3087,52 +3227,6 @@ pub fn decode_elantech_v4(
         }
     }
     Some(frame)
-}
-
-/// One decoded Elantech trackpoint packet: relative motion plus
-/// the stick buttons (Linux `elantech_report_trackpoint`).
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ElantechTrackpoint {
-    /// Relative X motion (two's-complement 9-bit value).
-    pub dx: i32,
-    /// Relative Y motion (two's-complement 9-bit value, screen
-    /// convention: positive is down, as Linux reports it).
-    pub dy: i32,
-    pub left: bool,
-    pub middle: bool,
-    pub right: bool,
-}
-
-/// Decode a 6-byte Elantech trackpoint packet (Linux
-/// `elantech_report_trackpoint`, `elantech.c` v7.4-rc5).
-/// Returns `None` when the signature word (`packet[0..4]` as
-/// LE32, low 3 button bits masked out) is none of the four known
-/// trackpoint signatures, or when the firmware misreported the
-/// coordinates (a `0x80` motion byte, or the sign bit of a
-/// high byte agreeing with its motion byte) — Linux discards
-/// those packets so the cursor cannot jump.
-pub fn decode_elantech_trackpoint(packet: &[u8; 6]) -> Option<ElantechTrackpoint> {
-    let t = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
-    if !matches!(
-        t & !7,
-        0x0600_0030 | 0x1600_8020 | 0x2680_0010 | 0x3680_8000
-    ) {
-        return None;
-    }
-    if packet[4] == 0x80
-        || packet[5] == 0x80
-        || packet[1] >> 7 == packet[4] >> 7
-        || packet[2] >> 7 == packet[5] >> 7
-    {
-        return None;
-    }
-    Some(ElantechTrackpoint {
-        dx: packet[4] as i32 - (((packet[1] ^ 0x80) as i32) << 1),
-        dy: (((packet[2] ^ 0x80) as i32) << 1) - packet[5] as i32,
-        left: packet[0] & 0x01 != 0,
-        middle: packet[0] & 0x04 != 0,
-        right: packet[0] & 0x02 != 0,
-    })
 }
 
 // ── Synaptics absolute-packet decoders (pure; not yet wired) ───────────────
@@ -3593,6 +3687,129 @@ pub fn synaptics_resolve_buttons(
         hw.ext_buttons = synaptics_parse_ext_buttons(buf, caps.ext_cap);
     } else {
         hw.ext_buttons = 0;
+    }
+}
+
+// ── Synaptics pass-through port (pure; wired in `i8042_mouse`) ─────────────
+//
+// From Linux `drivers/input/mouse/synaptics.c` (`synaptics_pt_create`,
+// `synaptics_is_pt_packet`, `synaptics_pass_pt_packet`,
+// `synaptics_process_byte`): a pad advertising
+// `SYN_CAP_PASS_THROUGH` exposes a serio pass-through port
+// (type `SERIO_PS_PSTHRU`, "Synaptics pass-through",
+// "synaptics-pt/serio0") whose child is the guest pointing
+// stick. A full 6-byte packet matching the pass-through
+// signature is diverted to the port instead of being decoded
+// as touchpad data; the child reassembles the forwarded bytes
+// into standard 3-byte PS/2 packets (see
+// [`decode_standard_relative`]).
+//
+// NARF's child is a fixed 3-byte standard-protocol stick: the
+// port is open and the child activated from registration (there
+// is no guest driver to open the port, and no probe of the guest
+// — the forwarded bytes decode unconditionally), so the
+// four-byte-client branch (`SYN_BIT_FOUR_BYTE_CLIENT`, Linux
+// `synaptics_pt_activate`) never engages here. The forwarding
+// function below still takes the open/activated/four-byte
+// inputs so the Linux gating stays testable in isolation.
+
+/// Pass-through packet signature (Linux `synaptics_is_pt_packet`,
+/// verbatim): byte 0 `0x84` with the low two bits masked out,
+/// byte 3 `0xC4` with bits 1 and 5 masked out.
+pub const fn synaptics_is_pt_packet(packet: &[u8; 6]) -> bool {
+    (packet[0] & 0xFC) == 0x84 && (packet[3] & 0xCC) == 0xC4
+}
+
+/// Bytes a pass-through packet forwards to the guest, in wire
+/// order (Linux `synaptics_pass_pt_packet`, verbatim): byte 1
+/// always; bytes 4 and 5 once the port is open and the child is
+/// activated; byte 2 as well for a four-byte client. Returns the
+/// bytes plus how many of them are live (`1`, `3`, or `4`).
+/// The caller only invokes this when the port exists (Linux
+/// returns early on a null `pt_port`).
+pub fn synaptics_pt_forward(
+    packet: &[u8; 6],
+    port_open: bool,
+    child_activated: bool,
+    child_four_byte: bool,
+) -> ([u8; 4], usize) {
+    let mut out = [0u8; 4];
+    out[0] = packet[1];
+    let mut len = 1;
+    if port_open && child_activated {
+        out[1] = packet[4];
+        out[2] = packet[5];
+        len = 3;
+        if child_four_byte {
+            out[3] = packet[2];
+            len = 4;
+        }
+    }
+    (out, len)
+}
+
+/// The serio pass-through port's child-side state: the
+/// guest's 3-byte packet reassembly plus the open/activated
+/// flags `synaptics_pt_forward` gates on. One port per pad;
+/// `i8042_mouse` owns the single instance. NARF's child is a
+/// fixed 3-byte standard-protocol stick, so there is no
+/// four-byte flag here — a four-byte guest would need a
+/// `synaptics_pt_activate` equivalent (mode-bit negotiation
+/// with the guest) that NARF does not implement yet, and the
+/// wiring always forwards for a 3-byte child.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Ps2Passthrough {
+    /// Bytes collected toward the guest's next 3-byte packet.
+    buf: [u8; 3],
+    /// Bytes collected so far (0..=3).
+    phase: u8,
+    /// The port is open (Linux `pt_port_open`).
+    pub open: bool,
+    /// The child is streaming (Linux `child->state ==
+    /// PSMOUSE_ACTIVATED`).
+    pub activated: bool,
+}
+
+impl Ps2Passthrough {
+    /// A registered port: open with an activated 3-byte child
+    /// (NARF's fixed child — see the section note above).
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; 3],
+            phase: 0,
+            open: true,
+            activated: true,
+        }
+    }
+
+    /// Feed one forwarded byte. Returns the completed 3-byte
+    /// guest packet, if this byte finished one. Bytes only ever
+    /// arrive from validated pass-through packets, so no sync
+    /// check is needed — the guest's byte 0 carries the sync
+    /// bit by construction.
+    pub fn feed(&mut self, byte: u8) -> Option<[u8; 3]> {
+        self.buf[self.phase as usize] = byte;
+        self.phase += 1;
+        if self.phase < 3 {
+            return None;
+        }
+        self.phase = 0;
+        Some(self.buf)
+    }
+
+    /// Drop any half-assembled guest packet (re-probe / resume).
+    pub fn reset(&mut self) {
+        self.buf = [0u8; 3];
+        self.phase = 0;
+    }
+}
+
+impl Default for Ps2Passthrough {
+    /// A registered port: open with an activated 3-byte child
+    /// (same as [`Ps2Passthrough::new`]; a derived `Default`
+    /// would leave the port closed and the child inactive).
+    fn default() -> Self {
+        Self::new()
     }
 }
 

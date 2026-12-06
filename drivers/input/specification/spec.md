@@ -203,6 +203,34 @@ PS/2 probe hygiene (issue #2833, Linux v7.4-rc5 `drivers/input/mouse/psmouse-bas
 
 Elantech PS/2 reporting (issue #2844, Linux v7.4-rc5 `drivers/input/mouse/elantech.c` + `drivers/input/input-mt.c`): each decoded frame reports the frame `ABS_PRESSURE` / `ABS_TOOL_WIDTH` in the same evdev frame as the protocol-B MT dispatch — v2 from the packet when the firmware reports pressure (127 / 7 for a 2-finger packet), v3 always from the packet, v4 from the oldest live contact via pointer emulation (pressure 0 when no contact is live; width is that contact's trace count, skipped when none is live so the last value persists) — and `ABS_MT_TOUCH_MAJOR` (traces × the queried width) on v4 head packets only; v2/v3 are semi-MT and report no per-slot touch major. The `BTN_TOOL_*` keys come from the hardware finger count through the MT emitter's frame tail (`MtFrameTail.tool_finger_count`), not the live-slot count, so a 3–4-finger semi-MT frame reports `BTN_TOOL_TRIPLETAP` / `BTN_TOOL_QUADTAP`; caps offer `BTN_TOOL_QUADTAP` on hw v2 and v4 only (never v3), and v4 declares `ABS_PRESSURE` / `ABS_TOOL_WIDTH` / `ABS_MT_PRESSURE` unconditionally plus `ABS_MT_TOUCH_MAJOR` (0..15 × width). Trackpoint packets (v3/v4, `(packet[3] & 0x0f) == 0x06`) decode per `elantech_report_trackpoint` — the four signature words, the misreported-coordinate discards, 9-bit two's-complement motion — and report `REL_X` / `REL_Y` plus the stick buttons on a second evdev node, "ETPS/2 Elantech TrackPoint" (bus I8042, vendor 0x0002, product `PSMOUSE_ELANTECH` 14, `POINTER` + `POINTING_STICK`), registered only when the pad reports a trackpoint; without the node the packets are consumed without reporting.
 
+PS/2 pass-through routing (issue #2845, Linux v7.4-rc5
+`drivers/input/mouse/synaptics.c` / `elantech.c` /
+`psmouse.h`): the trackpoint behind the pad is no longer
+dropped. A Synaptics pad advertising `SYN_CAP_PASS_THROUGH`
+(capabilities bit 7) diverts pass-through packets — byte 0
+`0x84` with the low two bits masked out, byte 3 `0xC4` with
+bits 1 and 5 masked out (Linux `synaptics_is_pt_packet`) — to
+the serio pass-through port instead of decoding them as
+touchpad data (Linux `synaptics_process_byte`); byte 1 is
+always forwarded, bytes 4 and 5 once the port is open and the
+child is activated, byte 2 as well for a four-byte client
+(Linux `synaptics_pass_pt_packet`). The guest speaks the
+standard 3-byte PS/2 protocol and reports `REL_X`/`REL_Y` +
+`BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE` on the pad's second evdev
+node ("TPPS/2 TrackPoint", `isa0060/serio1/input1`, product
+`0x000a` = `PSMOUSE_TRACKPOINT`, `POINTER` +
+`POINTING_STICK`). NARF's child is a fixed 3-byte stick —
+open and activated from registration, with no
+`synaptics_pt_activate` equivalent, so the four-byte-client
+branch never engages and the guest is never probed. An
+Elantech v3/v4 trackpoint packet reports the same way on the
+second node ("ETPS/2 Elantech TrackPoint", product `0x000e`
+= `PSMOUSE_ELANTECH`) via the 9-bit two's-complement decode
+with the firmware-misreport guard (Linux
+`elantech_report_trackpoint`); a guarded packet reports
+nothing. Stick motion also rides the legacy global ring and a
+separate trackpoint delta accumulator, and a re-probe drops
+the trackpoint node together with the mouse node.
 
 Delivery gating (issue #2824): a report reaches an evdev node only while a
 reader has that node open — the NARF analogue of Linux `i2c_hid_open` /

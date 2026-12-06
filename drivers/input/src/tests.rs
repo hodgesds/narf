@@ -763,6 +763,423 @@ kernel_test_in!(
     smoke_i8042_mouse_elantech_v2_absolute_reports_touch
 );
 
+// ── PS/2 pass-through routing (issue #2845) ────────────────────────────────
+//
+// Linux v7.4-rc5 `drivers/input/mouse/synaptics.c`
+// (`synaptics_process_byte`: PT packets divert to the serio
+// port) and `elantech.c` (`elantech_report_trackpoint` on the
+// second input device). The PT packet vector below is a
+// canonical pass-through packet — byte 0 `0x84`, byte 3
+// `0xC4` — carrying the guest bytes 0x08 (sync, no buttons),
+// 0x05 (dx +5), 0x03 (dy raw +3 → screen -3).
+
+/// A Synaptics pad advertising pass-through, for the
+/// pass-through fixtures: capabilities bit 7 only, NEWABS.
+fn synaptics_pt_hw_for_test() -> crate::psmouse::SynapticsHw {
+    crate::psmouse::SynapticsHw {
+        capabilities: 1 << 7, // SYN_CAP_PASS_THROUGH
+        newabs: true,
+        ..Default::default()
+    }
+}
+
+fn smoke_i8042_mouse_synaptics_pt_packet_routes_to_trackpoint() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::evdev::rel;
+    use narf_input::{
+        __reset_global_ring_for_test,
+        evdev::{EventType, ROUTER},
+        init_global_ring, pop_global, InputEvent, PointerButtons,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_synaptics_absolute_for_test(true);
+    crate::psmouse::set_synaptics_info_for_test(&synaptics_pt_hw_for_test());
+    // The trackpoint node comes from the production caps, with
+    // a reader open so delivery is live (issue #2824 gating).
+    let Some(caps) = i8042_mouse::trackpoint_evdev_caps() else {
+        return TestResult::Fail("Synaptics pad with pass-through must offer a trackpoint node");
+    };
+    if caps.name != "TPPS/2 TrackPoint" || caps.phys != "isa0060/serio1/input1" {
+        return TestResult::Fail("trackpoint node identity wrong");
+    }
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    i8042_mouse::__set_pt_evdev_node_for_test(&node);
+
+    // PT packet: guest [0x08, 0x05, 0x03] → dx +5, dy -3.
+    for b in [0x84u8, 0x08, 0x00, 0xC4, 0x05, 0x03] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    match pop_global() {
+        Some(InputEvent::Pointer(p)) => {
+            if p.dx != 5 || p.dy != -3 || p.buttons != PointerButtons::EMPTY {
+                return TestResult::Fail("PT packet must deliver Pointer (5, -3) on the ring");
+            }
+        }
+        _ => return TestResult::Fail("no PointerEvent for Synaptics PT packet"),
+    }
+    if pop_global().is_some() {
+        return TestResult::Fail("PT packet must deliver exactly one ring event");
+    }
+    if i8042_mouse::take_pt_rel_delta() != (5, -3) {
+        return TestResult::Fail("PT packet must accumulate (5, -3) on the trackpoint delta");
+    }
+    let mut events = alloc::vec::Vec::new();
+    while let Some(event) = reader.poll_event() {
+        events.push(event);
+    }
+    let has = |type_, code, value| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Rel, rel::REL_X, 5)
+        || !has(EventType::Rel, rel::REL_Y, -3)
+        || !has(EventType::Syn, 0, 0)
+    {
+        return TestResult::Fail("PT packet must deliver REL_X=5, REL_Y=-3 + SYN on the node");
+    }
+    if events.iter().any(|e| e.type_ == EventType::Key) {
+        return TestResult::Fail("PT packet with no buttons must emit no key events");
+    }
+    i8042_mouse::__drop_stale_mouse_registration_for_test();
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_synaptics_pt_packet_routes_to_trackpoint
+);
+
+fn smoke_i8042_mouse_synaptics_pt_packet_needs_capability() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_global};
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_synaptics_absolute_for_test(true);
+    // No pass-through bit: the packet decodes as touchpad data
+    // and must never reach the guest.
+    crate::psmouse::set_synaptics_info_for_test(&crate::psmouse::SynapticsHw {
+        capabilities: 0,
+        newabs: true,
+        ..Default::default()
+    });
+    if i8042_mouse::trackpoint_evdev_caps().is_some() {
+        return TestResult::Fail("pad without pass-through must offer no trackpoint node");
+    }
+    for b in [0x84u8, 0x08, 0x00, 0xC4, 0x05, 0x03] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if pop_global().is_some() {
+        return TestResult::Fail("PT packet without the capability must not reach the ring");
+    }
+    if i8042_mouse::take_pt_rel_delta() != (0, 0) {
+        return TestResult::Fail("PT packet without the capability must not move the stick");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_synaptics_pt_packet_needs_capability
+);
+
+fn smoke_i8042_mouse_synaptics_non_pt_packet_stays_touchpad() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_global};
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_synaptics_absolute_for_test(true);
+    crate::psmouse::set_synaptics_info_for_test(&synaptics_pt_hw_for_test());
+    // Ordinary NEWABS packet (byte 0 0x88, not a PT signature;
+    // z=0 so the legacy bridge stays quiet whatever the scanout
+    // dims): touchpad data, never diverted.
+    for b in [0x88u8, 0x10, 0x00, 0xC0, 0x20, 0x30] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if pop_global().is_some() {
+        return TestResult::Fail("ordinary touchpad packet must not reach the ring as a pointer");
+    }
+    if i8042_mouse::take_pt_rel_delta() != (0, 0) {
+        return TestResult::Fail("ordinary touchpad packet must not move the stick");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_synaptics_non_pt_packet_stays_touchpad
+);
+
+fn smoke_i8042_mouse_synaptics_pt_port_closed_forwards_first_byte() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::{
+        __reset_global_ring_for_test, init_global_ring, pop_global, InputEvent, PointerButtons,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_synaptics_absolute_for_test(true);
+    crate::psmouse::set_synaptics_info_for_test(&synaptics_pt_hw_for_test());
+    // Closed port: only the guest's byte 0 arrives, so no guest
+    // packet ever completes.
+    i8042_mouse::set_pt_port_state_for_test(false, false);
+    for b in [0x84u8, 0x08, 0x00, 0xC4, 0x05, 0x03] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if pop_global().is_some() || i8042_mouse::take_pt_rel_delta() != (0, 0) {
+        return TestResult::Fail("closed port must not complete a guest packet");
+    }
+    // Reset (which also forgets the half-assembled guest packet
+    // the closed port left behind), re-open, and feed again: the
+    // guest packet [0x09, 0x02, 0x01] completes → (2, -1) + LEFT.
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_synaptics_absolute_for_test(true);
+    crate::psmouse::set_synaptics_info_for_test(&synaptics_pt_hw_for_test());
+    i8042_mouse::set_pt_port_state_for_test(true, true);
+    for b in [0x84u8, 0x09, 0x00, 0xC4, 0x02, 0x01] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    match pop_global() {
+        Some(InputEvent::Pointer(p)) => {
+            if p.dx != 2 || p.dy != -1 || !p.buttons.contains(PointerButtons::LEFT) {
+                return TestResult::Fail("re-opened port must deliver Pointer (2, -1) + LEFT");
+            }
+        }
+        _ => return TestResult::Fail("no PointerEvent after re-opening the port"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_synaptics_pt_port_closed_forwards_first_byte
+);
+
+/// Elantech v4 info with a trackpoint, for the trackpoint
+/// fixtures: firmware 46.0F.02, ranges 1200x800, width 52.
+fn elantech_v4_trackpoint_info_for_test() -> crate::psmouse::ElantechInfo {
+    crate::psmouse::ElantechInfo {
+        hw_version: 4,
+        fw_version: 0x460f02,
+        ic_version: 6,
+        x_max: 1200,
+        y_max: 800,
+        width: 52,
+        reports_pressure: true,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: true,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
+    }
+}
+
+fn smoke_i8042_mouse_elantech_v4_trackpoint_reports() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::PsmouseProtocol;
+    use narf_input::evdev::rel;
+    use narf_input::{
+        __reset_global_ring_for_test,
+        evdev::{EventType, ROUTER},
+        init_global_ring, pop_global, InputEvent, PointerButtons,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_elantech_for_test(
+        PsmouseProtocol::Elantech,
+        &elantech_v4_trackpoint_info_for_test(),
+    );
+    let Some(caps) = i8042_mouse::trackpoint_evdev_caps() else {
+        return TestResult::Fail("Elantech pad with a trackpoint must offer a trackpoint node");
+    };
+    if caps.name != "ETPS/2 Elantech TrackPoint" || caps.phys != "isa0060/serio1/input1" {
+        return TestResult::Fail("Elantech trackpoint node identity wrong");
+    }
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    i8042_mouse::__set_pt_evdev_node_for_test(&node);
+
+    // v4 trackpoint packet (signature 0x06000030): dx = 0x90 -
+    // 256 = -112, dy = 256 - 0x90 = 112, no buttons.
+    for b in [0x30u8, 0x00, 0x00, 0x06, 0x90, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    match pop_global() {
+        Some(InputEvent::Pointer(p)) => {
+            if p.dx != -112 || p.dy != 112 || p.buttons != PointerButtons::EMPTY {
+                return TestResult::Fail("trackpoint packet must deliver Pointer (-112, 112)");
+            }
+        }
+        _ => return TestResult::Fail("no PointerEvent for Elantech trackpoint packet"),
+    }
+    if i8042_mouse::take_pt_rel_delta() != (-112, 112) {
+        return TestResult::Fail("trackpoint packet must accumulate (-112, 112)");
+    }
+    let mut events = alloc::vec::Vec::new();
+    while let Some(event) = reader.poll_event() {
+        events.push(event);
+    }
+    let has = |type_, code, value| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Rel, rel::REL_X, -112) || !has(EventType::Rel, rel::REL_Y, 112) {
+        return TestResult::Fail("trackpoint packet must deliver REL_X=-112, REL_Y=112");
+    }
+    i8042_mouse::__drop_stale_mouse_registration_for_test();
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_elantech_v4_trackpoint_reports
+);
+
+fn smoke_i8042_mouse_elantech_v3_trackpoint_reports() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::{ElantechInfo, PsmouseProtocol};
+    use narf_input::{
+        __reset_global_ring_for_test, init_global_ring, pop_global, InputEvent, PointerButtons,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let info = ElantechInfo {
+        hw_version: 3,
+        fw_version: 0x050000,
+        ic_version: 5,
+        x_max: 1200,
+        y_max: 800,
+        width: 0,
+        reports_pressure: true,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: true,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
+    };
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
+    // Same vector as v4, with the left button set (byte 0 0x31):
+    // dx = -112, dy = 112, LEFT pressed.
+    for b in [0x31u8, 0x00, 0x00, 0x06, 0x90, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    match pop_global() {
+        Some(InputEvent::Pointer(p)) => {
+            if p.dx != -112 || p.dy != 112 || !p.buttons.contains(PointerButtons::LEFT) {
+                return TestResult::Fail("v3 trackpoint must deliver Pointer (-112, 112) + LEFT");
+            }
+        }
+        _ => return TestResult::Fail("no PointerEvent for v3 trackpoint packet"),
+    }
+    if i8042_mouse::take_pt_rel_delta() != (-112, 112) {
+        return TestResult::Fail("v3 trackpoint must accumulate (-112, 112)");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_elantech_v3_trackpoint_reports
+);
+
+fn smoke_i8042_mouse_elantech_trackpoint_guard_discards() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::PsmouseProtocol;
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_global};
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_elantech_for_test(
+        PsmouseProtocol::Elantech,
+        &elantech_v4_trackpoint_info_for_test(),
+    );
+    // Misreported coordinates (motion byte 0x80): Linux
+    // discards the packet to prevent cursor jumps — no frame.
+    for b in [0x30u8, 0x00, 0x00, 0x06, 0x80, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if pop_global().is_some() {
+        return TestResult::Fail("guarded trackpoint packet must not report");
+    }
+    if i8042_mouse::take_pt_rel_delta() != (0, 0) {
+        return TestResult::Fail("guarded trackpoint packet must not move the stick");
+    }
+    // The next valid packet still reports (the guard discards
+    // one packet, it does not poison the stream).
+    for b in [0x30u8, 0x00, 0x00, 0x06, 0x90, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if pop_global().is_none() {
+        return TestResult::Fail("valid trackpoint packet after a guard must still report");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_elantech_trackpoint_guard_discards
+);
+
+fn smoke_i8042_mouse_reprobe_drops_stale_trackpoint_registration() -> TestResult {
+    use crate::i8042_mouse;
+    use narf_input::evdev::{DeviceCaps, ROUTER};
+    i8042_mouse::__reset_for_test();
+    let mut caps = DeviceCaps::new();
+    caps.set_identity(
+        "test PS/2 mouse",
+        "isa0060/serio1/input0",
+        "",
+        narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, 0x0001, 0),
+    );
+    caps.add_key(narf_input::evdev::key::BTN_LEFT);
+    let (mouse_id, mouse_node) = ROUTER.register_device(caps);
+    i8042_mouse::__seed_mouse_registration_for_test(mouse_id, mouse_node.clone());
+    let mut pt_caps = DeviceCaps::new();
+    pt_caps.set_identity(
+        "test PS/2 TrackPoint",
+        "isa0060/serio1/input1",
+        "",
+        narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, 0x000a, 0),
+    );
+    pt_caps.add_key(narf_input::evdev::key::BTN_LEFT);
+    let (pt_id, pt_node) = ROUTER.register_device(pt_caps);
+    i8042_mouse::__seed_pt_registration_for_test(pt_id, pt_node.clone());
+    if i8042_mouse::mouse_evdev_node().is_none()
+        || i8042_mouse::trackpoint_evdev_node().is_none()
+        || ROUTER.caps(mouse_id).is_none()
+        || ROUTER.caps(pt_id).is_none()
+    {
+        return TestResult::Fail("seeded mouse + trackpoint registrations missing");
+    }
+    i8042_mouse::__drop_stale_mouse_registration_for_test();
+    if i8042_mouse::mouse_evdev_node().is_some()
+        || i8042_mouse::trackpoint_evdev_node().is_some()
+        || ROUTER.caps(mouse_id).is_some()
+        || ROUTER.caps(pt_id).is_some()
+        || ROUTER.device_ids().contains(&mouse_id)
+        || ROUTER.device_ids().contains(&pt_id)
+        || mouse_node.is_alive()
+        || pt_node.is_alive()
+    {
+        return TestResult::Fail("stale trackpoint node still visible after re-probe drop");
+    }
+    // Defensive: the drop already unregistered; no-ops if so.
+    ROUTER.unregister_device(mouse_id);
+    ROUTER.unregister_device(pt_id);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_i8042_mouse_reprobe_drops_stale_trackpoint_registration
+);
+
 /// Elantech tracking ids are monotonic per contact (Linux
 /// `input_mt_new_trkid`), not the slot index: a held contact
 /// keeps its id across reports, a lifted contact releases its
@@ -13453,7 +13870,7 @@ fn smoke_hid_goodix_ptp_publication_buttonpad() -> TestResult {
     };
     // The GT7868Q rides the generic PTP branch: its identity is
     // the HID VID:PID, and the caps must publish it as a buttonpad
-    // touchpad — which sysfs then tags ID_INPUT_TOUCHPAD=1 (see
+    // touchpad — which sysfshich sysfs then tags ID_INPUT_TOUCHPAD=1 (see
     // `filesystem/src/sysfs_tests.rs`).
     if classify_device("PNP0C50", GOODIX_VENDOR_ID, GOODIX_GT7868Q_01E8)
         != Some(MtClass::Win8ForceMultiInputNsmu)
@@ -16063,6 +16480,186 @@ mod psmouse_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/psmouse", smoke_synaptics_buttons_scroll);
+
+    // ── PS/2 pass-through routing (issue #2845) ─────────────────────────────────
+    //
+    // Linux v7.4-rc5 `drivers/input/mouse/synaptics.c`
+    // (`synaptics_is_pt_packet`, `synaptics_pass_pt_packet`) and
+    // `elantech.c` (`elantech_report_trackpoint`), plus
+    // `psmouse-base.c` (`psmouse_report_standard_buttons` /
+    // `psmouse_report_standard_motion`).
+
+    fn smoke_synaptics_pt_packet_signature() -> TestResult {
+        use crate::psmouse::{syn_cap_pass_through, synaptics_is_pt_packet};
+        // Capability bit 7 is the pass-through gate.
+        if !syn_cap_pass_through(1 << 7) || syn_cap_pass_through(0) {
+            return TestResult::Fail("SYN_CAP_PASS_THROUGH must be capability bit 7");
+        }
+        // The signature: byte 0 0x84 (low two bits masked out),
+        // byte 3 0xC4 (bits 1 and 5 masked out).
+        if !synaptics_is_pt_packet(&[0x84, 0x08, 0x00, 0xC4, 0x05, 0x03]) {
+            return TestResult::Fail("canonical PT packet must match");
+        }
+        if !synaptics_is_pt_packet(&[0x87, 0x08, 0x00, 0xC7, 0x05, 0x03]) {
+            return TestResult::Fail("PT signature must ignore the masked low bits");
+        }
+        // Near misses: wrong byte 0, wrong byte 3.
+        if synaptics_is_pt_packet(&[0x80, 0x08, 0x00, 0xC4, 0x05, 0x03])
+            || synaptics_is_pt_packet(&[0x84, 0x08, 0x00, 0xC0, 0x05, 0x03])
+        {
+            return TestResult::Fail("a packet failing either signature half is not PT");
+        }
+        // An ordinary NEWABS packet (from `smoke_synaptics_newabs_decode`)
+        // is not a PT packet.
+        if synaptics_is_pt_packet(&[0x81, 0x73, 50, 0xC4, 0xE8, 0xD0]) {
+            return TestResult::Fail("an ordinary touchpad packet must not match PT");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_synaptics_pt_packet_signature);
+
+    fn smoke_synaptics_pt_forward_gating() -> TestResult {
+        use crate::psmouse::synaptics_pt_forward;
+        // Guest bytes: byte 1 is the guest's byte 0 (sync, no
+        // buttons), byte 4/5 the motion, byte 2 the 4-byte
+        // client's wheel byte.
+        let packet: [u8; 6] = [0x84, 0x08, 0x61, 0xC4, 0x05, 0x03];
+        // Closed port: byte 1 only — Linux always forwards it.
+        let (bytes, len) = synaptics_pt_forward(&packet, false, false, false);
+        if len != 1 || bytes[0] != 0x08 {
+            return TestResult::Fail("closed port must forward only byte 1");
+        }
+        // Open but not activated: still byte 1 only.
+        let (_, len) = synaptics_pt_forward(&packet, true, false, false);
+        if len != 1 {
+            return TestResult::Fail("inactive child must forward only byte 1");
+        }
+        // Open + activated, 3-byte child: bytes 1, 4, 5.
+        let (bytes, len) = synaptics_pt_forward(&packet, true, true, false);
+        if len != 3 || bytes[..3] != [0x08, 0x05, 0x03] {
+            return TestResult::Fail("active 3-byte child must forward bytes 1, 4, 5");
+        }
+        // Open + activated, 4-byte child: bytes 1, 4, 5, 2.
+        let (bytes, len) = synaptics_pt_forward(&packet, true, true, true);
+        if len != 4 || bytes != [0x08, 0x05, 0x03, 0x61] {
+            return TestResult::Fail("active 4-byte child must forward bytes 1, 4, 5, 2");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_synaptics_pt_forward_gating);
+
+    fn smoke_standard_relative_decode() -> TestResult {
+        use crate::psmouse::decode_standard_relative;
+        // Plain motion: dx=+5, dy raw +3 → screen dy=-3.
+        let r = decode_standard_relative(&[0x08, 0x05, 0x03]);
+        if r.dx != 5 || r.dy != -3 || r.left || r.right || r.middle {
+            return TestResult::Fail("plain relative packet decode wrong");
+        }
+        // Left button rides byte 0 bit 0.
+        let r = decode_standard_relative(&[0x09, 0x05, 0x03]);
+        if !r.left || r.right || r.middle {
+            return TestResult::Fail("left button bit wrong");
+        }
+        // Sign bits extend the motion bytes.
+        let r = decode_standard_relative(&[0x28, 0x00, 0x10]);
+        if r.dx != 0 || r.dy != 240 {
+            return TestResult::Fail("Y-sign extension wrong");
+        }
+        let r = decode_standard_relative(&[0x1C, 0xFB, 0x00]);
+        if r.dx != -5 || r.dy != 0 || !r.middle {
+            return TestResult::Fail("X-sign extension / middle bit wrong");
+        }
+        // A zero motion byte stays zero even with a stale sign bit.
+        let r = decode_standard_relative(&[0x38, 0x00, 0x00]);
+        if r.dx != 0 || r.dy != 0 {
+            return TestResult::Fail("zero motion byte must stay zero with sign bits set");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_standard_relative_decode);
+
+    fn smoke_elantech_trackpoint_decode() -> TestResult {
+        use crate::psmouse::decode_elantech_trackpoint;
+        // Signature 0x06000030, no buttons: x = 0x90 - 256 = -112,
+        // y = 256 - 0x90 = 112.
+        let tp = decode_elantech_trackpoint(&[0x30, 0x00, 0x00, 0x06, 0x90, 0x90]);
+        let Some(tp) = tp else {
+            return TestResult::Fail("canonical trackpoint packet must decode");
+        };
+        if tp.dx != -112 || tp.dy != 112 || tp.left || tp.right || tp.middle {
+            return TestResult::Fail("trackpoint dx/dy/buttons wrong");
+        }
+        // Buttons ride packet byte 0 bits 0/1/2 (standard buttons).
+        let tp = decode_elantech_trackpoint(&[0x33, 0x00, 0x00, 0x06, 0x90, 0x90]);
+        let Some(tp) = tp else {
+            return TestResult::Fail("trackpoint packet with buttons must decode");
+        };
+        if !tp.left || !tp.right || tp.middle {
+            return TestResult::Fail("trackpoint button bits wrong");
+        }
+        // Second firmware signature 0x16008020: x = 0x70, y = 112.
+        let tp = decode_elantech_trackpoint(&[0x20, 0x80, 0x00, 0x16, 0x70, 0x90]);
+        let Some(tp) = tp else {
+            return TestResult::Fail("second trackpoint signature must decode");
+        };
+        if tp.dx != 112 || tp.dy != 112 {
+            return TestResult::Fail("second-signature trackpoint dx/dy wrong");
+        }
+        // Misreport guard: either motion byte 0x80 discards.
+        if decode_elantech_trackpoint(&[0x30, 0x00, 0x00, 0x06, 0x80, 0x90]).is_some()
+            || decode_elantech_trackpoint(&[0x30, 0x00, 0x00, 0x06, 0x90, 0x80]).is_some()
+        {
+            return TestResult::Fail("0x80 motion byte must discard the packet");
+        }
+        // Sign-bit disagreement discards (packet[1] bit 7 agrees
+        // with packet[4] bit 7 here, so the firmware misreported).
+        if decode_elantech_trackpoint(&[0x30, 0x80, 0x00, 0x06, 0x90, 0x90]).is_some() {
+            return TestResult::Fail("sign-bit agreement must discard the packet");
+        }
+        // Unknown signature (byte 3 0x07, not 0x06) discards.
+        if decode_elantech_trackpoint(&[0x30, 0x00, 0x00, 0x07, 0x90, 0x90]).is_some() {
+            return TestResult::Fail("unknown trackpoint signature must discard the packet");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_elantech_trackpoint_decode);
+
+    fn smoke_passthrough_port_reassembly() -> TestResult {
+        use crate::psmouse::Ps2Passthrough;
+        let mut port = Ps2Passthrough::new();
+        if !port.open || !port.activated {
+            return TestResult::Fail("a new port must be open with an activated child");
+        }
+        if port.feed(0x08).is_some() || port.feed(0x05).is_some() {
+            return TestResult::Fail("partial guest packet must not complete");
+        }
+        match port.feed(0x03) {
+            Some([0x08, 0x05, 0x03]) => {}
+            _ => return TestResult::Fail("third guest byte must complete the packet"),
+        }
+        // The next packet reassembles from clean state.
+        if port.feed(0x09).is_some() || port.feed(0x01).is_some() {
+            return TestResult::Fail("second guest packet must start clean");
+        }
+        match port.feed(0x02) {
+            Some([0x09, 0x01, 0x02]) => {}
+            _ => return TestResult::Fail("second guest packet must complete"),
+        }
+        // A reset drops a half-assembled packet.
+        if port.feed(0x08).is_some() {
+            return TestResult::Fail("partial packet must not complete on first byte");
+        }
+        port.reset();
+        if port.feed(0x08).is_some() || port.feed(0x05).is_some() {
+            return TestResult::Fail("reset packet must not complete early");
+        }
+        match port.feed(0x03) {
+            Some([0x08, 0x05, 0x03]) => {}
+            _ => return TestResult::Fail("packet after reset must complete cleanly"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_passthrough_port_reassembly);
 
     fn smoke_elantech_signature_and_hw_version() -> TestResult {
         // Signature: a zero major is never Elantech (this is the
