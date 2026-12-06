@@ -1574,6 +1574,17 @@ struct MtSlotState {
     y: i32,
     pressure: Option<i32>,
     touch_major: Option<i32>,
+    /// Contact age: the sequence number stamped when this contact
+    /// went down (`MtEvdevState::next_age`). The live slot with the
+    /// smallest age is the oldest contact and drives the
+    /// single-touch compatibility axes (Linux
+    /// `input_mt_report_pointer_emulation`, which picks the contact
+    /// whose tracking id was issued earliest). Age is stamped by
+    /// this emitter, not derived from the producer's tracking ids,
+    /// so it stays correct for producers whose ids are not
+    /// issuance-ordered (e.g. slot-index ids) and across the
+    /// `TRKID_MAX` wrap.
+    age: u64,
 }
 
 /// Stateful slot-protocol-B emitter shared by every multi-touch
@@ -1585,9 +1596,12 @@ struct MtSlotState {
 ///   down, `-1` on release), `ABS_MT_POSITION_X/Y`, optional
 ///   `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` — unchanged values are not re-sent;
 /// * single-touch compatibility: `ABS_X`/`ABS_Y` follow the
-///   lowest-numbered live slot and `BTN_TOUCH` tracks "any contact
+///   oldest live contact and `BTN_TOUCH` tracks "any contact
 ///   down", exactly the shape libinput's touchpad/touchscreen paths
-///   consume;
+///   consume — Linux `input_mt_report_pointer_emulation`
+///   (`drivers/input/input-mt.c`, torvalds/linux v7.4-rc5) reports
+///   `ABS_X`/`ABS_Y` from the contact whose tracking id was issued
+///   earliest, not from the lowest-numbered live slot;
 /// * declared `BTN_TOOL_FINGER` through `BTN_TOOL_QUINTTAP` reflect exactly
 ///   one through five live contacts, with edge-only updates; nodes without
 ///   these capabilities (touchscreens) do not receive these keys;
@@ -1605,6 +1619,8 @@ pub struct MtEvdevState {
     btn_left: bool,
     btn_right: bool,
     btn_middle: bool,
+    /// Next contact-age sequence number to stamp (see `MtSlotState::age`).
+    next_age: u64,
 }
 
 impl MtEvdevState {
@@ -1618,6 +1634,7 @@ impl MtEvdevState {
             btn_left: false,
             btn_right: false,
             btn_middle: false,
+            next_age: 0,
         }
     }
 
@@ -1688,12 +1705,25 @@ impl MtEvdevState {
                         push(EventType::Abs, abs::ABS_MT_TOUCH_MAJOR, m);
                     }
                 }
+                // A new contact takes the next age stamp; a held
+                // contact keeps the stamp it went down with, so the
+                // oldest live contact never changes while it stays
+                // down. `next_age` is a field of `self`, disjoint
+                // from the borrowed `slot`, so this is borrow-safe.
+                let age = if is_new {
+                    let age = self.next_age;
+                    self.next_age = self.next_age.wrapping_add(1);
+                    age
+                } else {
+                    slot.age
+                };
                 *slot = MtSlotState {
                     tracking_id: Some(u.tracking_id),
                     x: u.x,
                     y: u.y,
                     pressure: u.pressure,
                     touch_major: u.touch_major,
+                    age,
                 };
             } else if slot.tracking_id.is_some() {
                 push(EventType::Abs, abs::ABS_MT_SLOT, u.slot as i32);
@@ -1702,9 +1732,10 @@ impl MtEvdevState {
             }
         }
 
-        // Single-touch compatibility axes follow the primary (lowest
-        // live slot). A primary hand-off (release of slot 0 while slot
-        // 1 stays down) re-reports the new primary's position.
+        // Single-touch compatibility axes follow the primary (oldest
+        // live contact). A primary hand-off (release of the oldest
+        // contact while a younger one stays down) re-reports the new
+        // primary's position.
         let primary_after = self.primary_position();
         if primary_after != primary_before {
             if let Some((x, y)) = primary_after {
@@ -1773,10 +1804,19 @@ impl MtEvdevState {
         emitted
     }
 
+    /// Position of the primary contact for single-touch
+    /// compatibility: the oldest live contact (smallest `age`
+    /// stamp), matching Linux `input_mt_report_pointer_emulation`,
+    /// which reports `ABS_X`/`ABS_Y` from the contact whose
+    /// tracking id was issued earliest. Age stamps are unique per
+    /// contact, so the minimum is unambiguous; a contact that
+    /// lands later on a lower-numbered slot never steals the
+    /// pointer from an older contact on a higher slot.
     fn primary_position(&self) -> Option<(i32, i32)> {
         self.slots
             .iter()
-            .find(|s| s.tracking_id.is_some())
+            .filter(|s| s.tracking_id.is_some())
+            .min_by_key(|s| s.age)
             .map(|s| (s.x, s.y))
     }
 }
