@@ -24194,7 +24194,7 @@ fn smoke_synaptics_buttons_middle_irq_path() -> TestResult {
         i8042_mouse::feed_byte_for_test(b);
     }
     // Left press: raw left set, click bit clear.
-    for b in [0x81u8, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+    for b in [0x81u8, 0x73, 50, 0xC5, 0xE8, 0xD0] {
         i8042_mouse::feed_byte_for_test(b);
     }
     let events = drain_evdev(&reader);
