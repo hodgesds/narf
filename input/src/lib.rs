@@ -624,6 +624,12 @@ pub struct ButtonEvent {
 /// Vendored from `include/uapi/linux/input-event-codes.h`
 /// (Linux UAPI, public per `LICENSES/exceptions/Linux-syscall-note`).
 pub mod btn {
+    // Direction buttons (0x100..) — Linux `BTN_0..BTN_3`,
+    // reported by ALPS v1/v2 `ALPS_FOUR_BUTTONS` pads.
+    pub const BTN_0: u16 = 0x100;
+    pub const BTN_1: u16 = 0x101;
+    pub const BTN_2: u16 = 0x102;
+    pub const BTN_3: u16 = 0x103;
     // Mouse / pointer buttons (0x110..) — also in `PointerButtons` but
     // surfaced here for drivers that need the raw evdev code (e.g. HID multitouch).
     pub const BTN_LEFT: u16 = 0x110;

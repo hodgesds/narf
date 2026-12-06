@@ -394,11 +394,39 @@ struct AlpsState {
     /// Last reported position per slot (Up events reuse it —
     /// Linux reports no position on a lift).
     prev_pos: [(i32, i32); 4],
+    /// Last pad-source button levels (`PointerButtons` bits:
+    /// left/right/middle/forward/back) — the levels the most
+    /// recent touchpad packet carried. Pad and stick buttons
+    /// are the same logical buttons (Linux
+    /// `alps_report_buttons`, v7.4-rc5, shares them across
+    /// dev1/dev2); the reported level is the OR of the two
+    /// sources, so a button pressed on one source is not
+    /// cleared by a packet from the other source that does not
+    /// carry it.
+    pad_buttons: u8,
+    /// Last stick-source button levels (left/right/middle) —
+    /// the levels the most recent trackstick / bare-PS/2
+    /// packet carried, the `ts_*` bits of the most recent
+    /// touchpad packet when they ride the pad (v3/v5,
+    /// `AlpsDecoder::stick_buttons_ride_pad`), or a v6
+    /// touchpad packet's buttons (Linux reports those on
+    /// dev2, `AlpsFields::buttons_on_stick`).
+    stick_buttons: u8,
     /// Touchpad button bitmask in the previous frame
-    /// (`PointerButtons` bits: left/right/middle/forward/back),
-    /// so the ring PointerEvent is pushed on change only and
-    /// the middle-button evdev edge is derived from it.
+    /// (`PointerButtons` bits: left/right/middle/forward/back)
+    /// — the last REPORTED merged (`pad_buttons |
+    /// stick_buttons`) mask, so the ring PointerEvent is pushed
+    /// on change only and the evdev button edges are derived
+    /// from it. Single edge source for the whole ALPS device:
+    /// a button whose press arrived on the pad stream and whose
+    /// release arrives on the stick stream (or vice versa)
+    /// still produces its release edge here.
     prev_buttons: u8,
+    /// Last reported v1/v2 four-direction-button levels
+    /// (`AlpsFields::extra_buttons` bits 0..3 →
+    /// `BTN_0..BTN_3`), for evdev edge detection (the ring has
+    /// no representation for them).
+    prev_extra_buttons: u8,
     /// Stashed 6-byte packet awaiting its 3 interleaved
     /// extension bytes (v2 `ALPS_PS2_INTERLEAVED` only).
     pending_interleaved: Option<[u8; 6]>,
@@ -450,7 +478,10 @@ impl AlpsState {
             mt: None,
             prev_slots: 0,
             prev_pos: [(0, 0); 4],
+            pad_buttons: 0,
+            stick_buttons: 0,
             prev_buttons: 0,
+            prev_extra_buttons: 0,
             pending_interleaved: None,
             ext: [0; 3],
             ext_phase: 0,
@@ -535,7 +566,10 @@ impl AlpsState {
         self.mt = None;
         self.prev_slots = 0;
         self.prev_pos = [(0, 0); 4];
+        self.pad_buttons = 0;
+        self.stick_buttons = 0;
         self.prev_buttons = 0;
+        self.prev_extra_buttons = 0;
         self.pending_interleaved = None;
         self.ext = [0; 3];
         self.ext_phase = 0;
@@ -1352,6 +1386,30 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 caps.add_key(BTN_TOOL_DOUBLETAP);
                 caps.add_key(BTN_TOOL_TRIPLETAP);
                 caps.add_key(BTN_TOOL_QUADTAP);
+                // Button classes the emit path reports (Linux
+                // `alps_init` caps, `alps.c:3089-3098`, v7.4-rc5):
+                // the v1/v2 wheel rides `REL_WHEEL`, front/back
+                // ride `BTN_FORWARD`/`BTN_BACK`, and the four
+                // direction buttons ride `BTN_0..BTN_3` — each
+                // gated on the negotiated protocol flags, so a
+                // pad without the hardware does not advertise
+                // them. (The trackstick's `REL_X`/`REL_Y` and
+                // the `INPUT_PROP_BUTTONPAD` property stay with
+                // #2831's separate-device registration.)
+                let flags = info.protocol.flags;
+                if flags & alps::FLAG_WHEEL != 0 {
+                    caps.add_rel(rel::REL_WHEEL);
+                }
+                if flags & (alps::FLAG_FW_BK_1 | alps::FLAG_FW_BK_2) != 0 {
+                    caps.add_key(key::BTN_FORWARD);
+                    caps.add_key(key::BTN_BACK);
+                }
+                if flags & alps::FLAG_FOUR_BUTTONS != 0 {
+                    caps.add_key(key::BTN_0);
+                    caps.add_key(key::BTN_1);
+                    caps.add_key(key::BTN_2);
+                    caps.add_key(key::BTN_3);
+                }
             }
         }
     }
@@ -2901,6 +2959,86 @@ fn feed_byte_alps(byte: u8) {
     out.push_to_ring();
 }
 
+/// Report ALPS button edges for one decoded event — Linux
+/// `alps_report_buttons` (`drivers/input/mouse/alps.c`,
+/// v7.4-rc5) collapsed to NARF's single evdev node + single
+/// ring.
+///
+/// Linux routes each of left/right/middle to the device that
+/// last reported that button pressed (dev1 pad / dev2 stick)
+/// and syncs the other device, so a press and its release
+/// always land on the same device and neither device gets
+/// stuck. NARF has one node (a second trackstick device is
+/// #2831's scope), so the collapse is: one level per button,
+/// the OR of the pad source and the stick source, with each
+/// edge reported once.
+///
+/// `pad` / `stick` are the new levels for the source this
+/// event carries (`None` = the event does not carry that
+/// source — its last level stands). `extra` is the new
+/// `BTN_0..BTN_3` level (`None` = not carried). The merged
+/// mask is returned for the ring PointerEvent.
+///
+/// Evdev: `BTN_LEFT` / `BTN_RIGHT` / `BTN_MIDDLE` /
+/// `BTN_FORWARD` / `BTN_BACK` plus `BTN_0..BTN_3`, each on
+/// change only. The MT frame is NOT used for ALPS buttons —
+/// `emit_touchpad` passes `(false, false)` for its
+/// integrated left/right — so this reporter is the single
+/// edge source for the device. `node` is `None` before the
+/// evdev node is registered; the state still advances and
+/// the ring event is still produced.
+fn report_alps_buttons(
+    alps: &mut AlpsState,
+    node: Option<&DeviceNode>,
+    pad: Option<u8>,
+    stick: Option<u8>,
+    extra: Option<u8>,
+) -> PointerButtons {
+    if let Some(p) = pad {
+        alps.pad_buttons = p;
+    }
+    if let Some(s) = stick {
+        alps.stick_buttons = s;
+    }
+    let merged = alps.pad_buttons | alps.stick_buttons;
+    let prev = alps.prev_buttons;
+    if merged != prev {
+        if let Some(node_ref) = node {
+            for (bit, code) in [
+                (PointerButtons::LEFT.bits(), key::BTN_LEFT),
+                (PointerButtons::RIGHT.bits(), key::BTN_RIGHT),
+                (PointerButtons::MIDDLE.bits(), key::BTN_MIDDLE),
+                (PointerButtons::FORWARD.bits(), key::BTN_FORWARD),
+                (PointerButtons::BACK.bits(), key::BTN_BACK),
+            ] {
+                if (merged & bit) != (prev & bit) {
+                    dispatch_key_to_node(node_ref, code, (merged & bit) != 0);
+                }
+            }
+        }
+        alps.prev_buttons = merged;
+    }
+    if let Some(e) = extra {
+        let prev_extra = alps.prev_extra_buttons;
+        if e != prev_extra {
+            if let Some(node_ref) = node {
+                for (bit, code) in [
+                    (0x01u8, key::BTN_0),
+                    (0x02u8, key::BTN_1),
+                    (0x04u8, key::BTN_2),
+                    (0x08u8, key::BTN_3),
+                ] {
+                    if (e & bit) != (prev_extra & bit) {
+                        dispatch_key_to_node(node_ref, code, (e & bit) != 0);
+                    }
+                }
+            }
+            alps.prev_extra_buttons = e;
+        }
+    }
+    PointerButtons::from_bits_truncate(merged)
+}
+
 /// Emit one decoded ALPS packet: evdev dispatch runs here
 /// (under the ALPS lock — the MT emitter state lives in it),
 /// global-ring events accumulate in `out` for the caller to
@@ -2916,14 +3054,14 @@ fn emit_decoded(alps: &mut AlpsState, decoded: alps::AlpsDecode, out: &mut AlpsE
                 right,
                 middle,
                 ..
-            } => emit_relative(dx, dy, left, right, middle, out),
+            } => emit_relative(alps, dx, dy, left, right, middle, out),
             AlpsEvent::BarePs2 {
                 dx,
                 dy,
                 left,
                 right,
                 middle,
-            } => emit_relative(dx, dy, left, right, middle, out),
+            } => emit_relative(alps, dx, dy, left, right, middle, out),
         }
     }
 }
@@ -2932,9 +3070,17 @@ fn emit_decoded(alps: &mut AlpsState, decoded: alps::AlpsDecode, out: &mut AlpsE
 /// Down/Move/Up state from the previous frame), single-touch
 /// AbsoluteEvents, a PointerEvent on button change, a
 /// ScrollEvent for the v1/v2 wheel, and the evdev MT frame
-/// (slot protocol B + BTN_TOUCH + left/right; the middle
-/// button rides a separate key edge — the MT emitter covers
-/// left/right only).
+/// (slot protocol B + BTN_TOUCH + tool keys). Buttons ride
+/// the shared reporter (`report_alps_buttons`, Linux
+/// `alps_report_buttons`): pad buttons, the trackstick
+/// buttons decoded into the packet (`ts_*`, v3/v5), the
+/// v1/v2 direction buttons (`BTN_0..BTN_3`) and
+/// forward/back, plus the v1/v2 wheel as `REL_WHEEL` on
+/// evdev. The MT frame's integrated left/right are not used
+/// — its edge state would be a second tracker for the same
+/// buttons. A synthetic tap-and-drag lift frame
+/// (`AlpsFields::synthetic_lift`) reports position/pressure
+/// only, no button edges.
 fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
     let live = (f.fingers as usize).min(4);
     let mut updates: [MtContactUpdate; 8] = [MtContactUpdate {
@@ -3023,72 +3169,141 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         }));
     }
 
-    // Pointer buttons on change only (the evdev path also
-    // emits edges; the ring consumer wants the same).
-    let prev_mask = alps.prev_buttons;
-    let mut buttons = PointerButtons::EMPTY;
-    if f.left {
-        buttons.insert(PointerButtons::LEFT);
-    }
-    if f.right {
-        buttons.insert(PointerButtons::RIGHT);
-    }
-    if f.middle {
-        buttons.insert(PointerButtons::MIDDLE);
-    }
-    if f.forward {
-        buttons.insert(PointerButtons::FORWARD);
-    }
-    if f.back {
-        buttons.insert(PointerButtons::BACK);
-    }
-    let cur_mask = buttons.bits();
-    if cur_mask != prev_mask {
-        alps.prev_buttons = cur_mask;
-        out.push(InputEvent::Pointer(PointerEvent {
-            dx: 0,
-            dy: 0,
-            buttons,
-        }));
-    }
-
-    if f.wheel != 0 {
-        out.push(InputEvent::Scroll(ScrollEvent { dx: 0, dy: f.wheel }));
-    }
-
-    // Evdev: MT frame (left/right + BTN_TOUCH) plus the middle
-    // button edge, which the MT emitter does not cover.
+    // Evdev node, if registered (the MT frame and the button
+    // edges both need it; the ring events below are produced
+    // regardless).
     let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
-    if !raw.is_null() {
-        // SAFETY: same as `dispatch_packet_to_evdev` — the Arc
-        // is held alive in `MOUSE_EVDEV_NODE`.
+    let node: Option<&DeviceNode> = if raw.is_null() {
+        None
+    } else {
+        // SAFETY: `raw` is the `Arc::as_ptr` of the node stored once in `init()`
+        // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
+        // so the pointee outlives this borrow. Non-null checked in the `if` above.
         let node_ref: &DeviceNode = unsafe { &*raw };
+        Some(node_ref)
+    };
+    if let Some(node_ref) = node {
         if let Some(mt) = alps.mt.as_mut() {
-            mt.dispatch_frame(node_ref, &updates[..n_updates], f.left, f.right, false);
+            // Slots + BTN_TOUCH + tool keys only; buttons ride
+            // the shared reporter below, not the frame's
+            // integrated left/right (middle included — #3018
+            // re-added the frame's `button_middle` after this
+            // PR's base, so it takes `false` here too).
+            mt.dispatch_frame(node_ref, &updates[..n_updates], false, false, false);
         }
-        if f.middle != (prev_mask & PointerButtons::MIDDLE.bits() != 0) {
-            dispatch_key_to_node(node_ref, key::BTN_MIDDLE, f.middle);
+    }
+
+    if !f.synthetic_lift {
+        // Pad-source buttons from this packet.
+        let mut pad = 0u8;
+        if f.left {
+            pad |= PointerButtons::LEFT.bits();
+        }
+        if f.right {
+            pad |= PointerButtons::RIGHT.bits();
+        }
+        if f.middle {
+            pad |= PointerButtons::MIDDLE.bits();
+        }
+        if f.forward {
+            pad |= PointerButtons::FORWARD.bits();
+        }
+        if f.back {
+            pad |= PointerButtons::BACK.bits();
+        }
+        // Stick-source buttons: v6 touchpad buttons live on
+        // the stick device (only left/right — the middle bit
+        // is masked in the decode); otherwise the `ts_*` bits
+        // ride the pad packet while the trackstick-buttons
+        // quirk is unlatched (Linux
+        // `alps_process_touchpad_packet_v3_v5`).
+        let (pad, stick) = if f.buttons_on_stick {
+            (
+                None,
+                Some(pad & (PointerButtons::LEFT.bits() | PointerButtons::RIGHT.bits())),
+            )
+        } else if alps.decoder.stick_buttons_ride_pad() {
+            let mut ts = 0u8;
+            if f.ts_left {
+                ts |= PointerButtons::LEFT.bits();
+            }
+            if f.ts_right {
+                ts |= PointerButtons::RIGHT.bits();
+            }
+            if f.ts_middle {
+                ts |= PointerButtons::MIDDLE.bits();
+            }
+            (Some(pad), Some(ts))
+        } else {
+            (Some(pad), None)
+        };
+        let prev_merged = alps.prev_buttons;
+        let merged = report_alps_buttons(alps, node, pad, stick, Some(f.extra_buttons));
+        // Pointer buttons on change only (the evdev path also
+        // emits edges; the ring consumer wants the same).
+        if merged.bits() != prev_merged {
+            out.push(InputEvent::Pointer(PointerEvent {
+                dx: 0,
+                dy: 0,
+                buttons: merged,
+            }));
+        }
+
+        if f.wheel != 0 {
+            out.push(InputEvent::Scroll(ScrollEvent { dx: 0, dy: f.wheel }));
+            if let Some(node_ref) = node {
+                dispatch_pointer_wheel_to_node(node_ref, 0, 0, f.wheel, 0, &[]);
+            }
         }
     }
 }
 
 /// Emit relative motion (trackstick / bare-PS/2 packet): the
-/// relative accumulator, the packet count, a PointerEvent, and
-/// the evdev pointer frame.
-fn emit_relative(dx: i32, dy: i32, left: bool, right: bool, middle: bool, out: &mut AlpsEmit) {
-    let mut buttons = PointerButtons::EMPTY;
+/// relative accumulator, the packet count, a PointerEvent
+/// with the merged shared-button mask, and the evdev pointer
+/// frame (motion only — the buttons ride the shared reporter,
+/// Linux `alps_report_buttons`, so a stick packet never
+/// clears a pad-held button and a pad packet never clears a
+/// stick-held one).
+fn emit_relative(
+    alps: &mut AlpsState,
+    dx: i32,
+    dy: i32,
+    left: bool,
+    right: bool,
+    middle: bool,
+    out: &mut AlpsEmit,
+) {
+    let mut stick = 0u8;
     if left {
-        buttons.insert(PointerButtons::LEFT);
+        stick |= PointerButtons::LEFT.bits();
     }
     if right {
-        buttons.insert(PointerButtons::RIGHT);
+        stick |= PointerButtons::RIGHT.bits();
     }
     if middle {
-        buttons.insert(PointerButtons::MIDDLE);
+        stick |= PointerButtons::MIDDLE.bits();
     }
     STATE.rel_dx_acc.fetch_add(dx, Ordering::Relaxed);
     STATE.rel_dy_acc.fetch_add(dy, Ordering::Relaxed);
     narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
-    out.push(InputEvent::Pointer(PointerEvent { dx, dy, buttons }));
-    dispatch_packet_to_evdev(dx, dy, 0, 0, buttons);
+    let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
+    let node: Option<&DeviceNode> = if raw.is_null() {
+        None
+    } else {
+        // SAFETY: `raw` is the `Arc::as_ptr` of the node stored once in `init()`
+        // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
+        // so the pointee outlives this borrow. Non-null checked in the `if` above.
+        let node_ref: &DeviceNode = unsafe { &*raw };
+        Some(node_ref)
+    };
+    let merged = report_alps_buttons(alps, node, None, Some(stick), None);
+    out.push(InputEvent::Pointer(PointerEvent {
+        dx,
+        dy,
+        buttons: merged,
+    }));
+    if let Some(node_ref) = node {
+        dispatch_pointer_wheel_to_node(node_ref, dx, dy, 0, 0, &[]);
+    }
 }

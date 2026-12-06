@@ -12489,8 +12489,10 @@ mod alps_smokes {
     use crate::i8042_mouse;
     use crate::psmouse::Ps2Transport;
     use narf_input::{
-        __reset_global_ring_for_test, abs, init_global_ring, pop_absolute, pop_global, pop_pointer,
-        pop_touch, InputEvent, PointerButtons, TouchState,
+        __reset_global_ring_for_test, abs,
+        evdev::{key, rel, EventType},
+        init_global_ring, pop_absolute, pop_global, pop_pointer, pop_scroll, pop_touch, InputEvent,
+        PointerButtons, TouchState,
     };
 
     /// Fake PS/2 transport: records every sent byte, serves
@@ -13789,6 +13791,523 @@ mod alps_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/alps", smoke_i8042_alps_feed_v2_interleaved);
+
+    /// Evdev caps for the ALPS IRQ fixtures: the production
+    /// `init()` shape for an ALPS pad (absolute axes + 4
+    /// protocol-B MT slots), plus the button classes the emit
+    /// path reports (`BTN_FORWARD`/`BTN_BACK`, `BTN_0..BTN_3`,
+    /// `REL_WHEEL`).
+    fn alps_test_caps() -> narf_input::evdev::DeviceCaps {
+        use narf_input::{
+            btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_QUADTAP, BTN_TOOL_TRIPLETAP},
+            evdev::{bus, key, prop, rel, DeviceCaps, InputId},
+            AxisInfo,
+        };
+        let mut caps = DeviceCaps::new();
+        caps.set_identity(
+            "PS/2 ALPS TouchPad",
+            "isa0060/serio1/input0",
+            "",
+            InputId::new(bus::I8042, 0x0002, 0x0001, 0),
+        );
+        caps.add_prop(prop::POINTER);
+        let axis = |max: i32| AxisInfo {
+            min: 0,
+            max,
+            fuzz: 0,
+            flat: 0,
+            res: 0,
+        };
+        caps.add_abs_info(narf_input::abs::ABS_X, axis(2047));
+        caps.add_abs_info(narf_input::abs::ABS_Y, axis(1535));
+        caps.add_abs_info(narf_input::abs::ABS_MT_SLOT, axis(3));
+        caps.add_abs_info(narf_input::abs::ABS_MT_TRACKING_ID, axis(0xFFFF));
+        caps.add_abs_info(narf_input::abs::ABS_MT_POSITION_X, axis(2047));
+        caps.add_abs_info(narf_input::abs::ABS_MT_POSITION_Y, axis(1535));
+        caps.add_abs_info(narf_input::abs::ABS_PRESSURE, axis(255));
+        caps.add_key(key::BTN_LEFT);
+        caps.add_key(key::BTN_RIGHT);
+        caps.add_key(key::BTN_MIDDLE);
+        caps.add_key(key::BTN_TOUCH);
+        caps.add_key(key::BTN_TOOL_FINGER);
+        caps.add_key(BTN_TOOL_DOUBLETAP);
+        caps.add_key(BTN_TOOL_TRIPLETAP);
+        caps.add_key(BTN_TOOL_QUADTAP);
+        caps.add_key(key::BTN_FORWARD);
+        caps.add_key(key::BTN_BACK);
+        caps.add_key(key::BTN_0);
+        caps.add_key(key::BTN_1);
+        caps.add_key(key::BTN_2);
+        caps.add_key(key::BTN_3);
+        caps.add_rel(rel::REL_WHEEL);
+        caps
+    }
+
+    /// Register an evdev node for the ALPS IRQ fixtures and point
+    /// the IRQ-path dispatch at it. Returns `(device id, node, reader)`.
+    fn alps_attach_evdev_for_test() -> (
+        narf_input::evdev::DeviceId,
+        alloc::sync::Arc<narf_input::evdev::DeviceNode>,
+        narf_input::evdev::Reader,
+    ) {
+        use narf_input::evdev::ROUTER;
+        let caps = alps_test_caps();
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        crate::i8042_mouse::__set_evdev_node_for_test(&node);
+        (id, node, reader)
+    }
+
+    /// Drain all pending evdev events from `reader`.
+    fn alps_drain_evdev(
+        reader: &narf_input::evdev::Reader,
+    ) -> alloc::vec::Vec<narf_input::evdev::EvdevEvent> {
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        events
+    }
+
+    /// Does `events` contain an evdev event of this shape?
+    fn alps_has_evdev(
+        events: &[narf_input::evdev::EvdevEvent],
+        type_: EventType,
+        code: u16,
+        value: i32,
+    ) -> bool {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    }
+
+    /// How many evdev events of this shape are in `events`?
+    fn alps_count_evdev(
+        events: &[narf_input::evdev::EvdevEvent],
+        type_: EventType,
+        code: u16,
+        value: i32,
+    ) -> usize {
+        events
+            .iter()
+            .filter(|e| e.type_ == type_ && e.code == code && e.value == value)
+            .count()
+    }
+
+    /// Arm one ALPS protocol for the emit fixtures (fresh decoder
+    /// plus MT emitter, exactly as `set_alps_protocol` does in
+    /// production) and attach the evdev node. Returns the
+    /// `(device id, reader)` pair the test must tear down.
+    fn alps_emit_setup(
+        protocol: AlpsProtocol,
+        dev_id: [u8; 3],
+    ) -> (narf_input::evdev::DeviceId, narf_input::evdev::Reader) {
+        reset_ring_and_mouse();
+        let (id, _node, reader) = alps_attach_evdev_for_test();
+        i8042_mouse::set_alps_protocol(protocol, dev_id);
+        (id, reader)
+    }
+
+    /// Unregister the fixture evdev node and reset the mouse
+    /// state (mirrors the Synaptics/Elantech IRQ fixtures).
+    fn alps_emit_teardown(id: narf_input::evdev::DeviceId) {
+        use narf_input::evdev::ROUTER;
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+    }
+
+    fn smoke_alps_emit_v3_trackstick_buttons_from_pad() -> TestResult {
+        // Linux `alps_process_touchpad_packet_v3_v5` (v7.4-rc5)
+        // reports the `ts_*` bits on dev2 while the
+        // trackstick-buttons quirk is unlatched; NARF dropped
+        // them in the emit path (#2830/G4.1). v3 ST packets
+        // (same vector as `smoke_alps_decode_v3_pinnacle`,
+        // p[3] varied for the button bits).
+        let (id, reader) = alps_emit_setup(ALPS_V3_PROTOCOL, [0; 3]);
+        // ts_left only — no pad buttons at all.
+        feed(&[0x8f, 0x3e, 0x32, 0x10, 0x20, 0x3c]);
+        match pop_pointer() {
+            Some(p) => {
+                if p.buttons != PointerButtons::LEFT {
+                    alps_emit_teardown(id);
+                    return TestResult::Fail("ts_left must surface as LEFT on the ring");
+                }
+            }
+            None => {
+                alps_emit_teardown(id);
+                return TestResult::Fail("ts_left packet produced no Pointer event");
+            }
+        }
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("ts_left must report BTN_LEFT on evdev");
+        }
+        // ts_middle only: the middle button rides the same
+        // shared state (the pad's middle is untouched).
+        feed(&[0x8f, 0x3e, 0x32, 0x40, 0x20, 0x3c]);
+        match pop_pointer() {
+            Some(p) => {
+                if !p.buttons.contains(PointerButtons::MIDDLE)
+                    || p.buttons.contains(PointerButtons::LEFT)
+                {
+                    alps_emit_teardown(id);
+                    return TestResult::Fail("ts_middle must surface as MIDDLE, LEFT released");
+                }
+            }
+            None => {
+                alps_emit_teardown(id);
+                return TestResult::Fail("ts_middle packet produced no Pointer event");
+            }
+        }
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+            || !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("ts_middle must report BTN_MIDDLE + BTN_LEFT release");
+        }
+        // All buttons up.
+        feed(&[0x8f, 0x3e, 0x32, 0x00, 0x20, 0x3c]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 0) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("ts_middle release must report BTN_MIDDLE 0");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_emit_v3_trackstick_buttons_from_pad
+    );
+
+    fn smoke_alps_emit_shared_button_routing() -> TestResult {
+        // Linux `alps_report_buttons` (v7.4-rc5): left/right/
+        // middle are shared across the pad and stick devices —
+        // a button pressed on one stream and released on the
+        // other must still produce its release, and a packet
+        // that does not carry a button must not clear it
+        // (#2830/G4.2).
+        let (id, reader) = alps_emit_setup(ALPS_V3_PROTOCOL, [0; 3]);
+        // Pad left down.
+        feed(&[0x8f, 0x3e, 0x32, 0x01, 0x20, 0x3c]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("pad left must report BTN_LEFT 1");
+        }
+        // Stick motion with no buttons: the pad-held left must
+        // not flap off — neither on the ring nor on evdev.
+        feed(&[0xef, 0x10, 0x08, 0x00, 0x20, 0x3f]);
+        match pop_pointer() {
+            Some(p) => {
+                if !p.buttons.contains(PointerButtons::LEFT) {
+                    alps_emit_teardown(id);
+                    return TestResult::Fail("stick motion must keep pad-held LEFT on the ring");
+                }
+            }
+            None => {
+                alps_emit_teardown(id);
+                return TestResult::Fail("stick motion produced no Pointer event");
+            }
+        }
+        let events = alps_drain_evdev(&reader);
+        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("stick motion must not release pad-held LEFT on evdev");
+        }
+        // Stick left down too, then the pad releases: the
+        // stick still holds it, so no release edge yet.
+        feed(&[0xef, 0x10, 0x08, 0x01, 0x20, 0x3f]);
+        feed(&[0x8f, 0x3e, 0x32, 0x00, 0x20, 0x3c]);
+        let events = alps_drain_evdev(&reader);
+        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("pad release must not release stick-held LEFT on evdev");
+        }
+        // Stick release: now the release edge must arrive.
+        feed(&[0xef, 0x10, 0x08, 0x00, 0x20, 0x3f]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("stick release must report BTN_LEFT 0");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_emit_shared_button_routing);
+
+    fn smoke_alps_emit_v3_trackstick_quirk_latch() -> TestResult {
+        // Once a stick packet carries a button, Linux latches
+        // `ALPS_QUIRK_TRACKSTICK_BUTTONS` and the buttons ride
+        // the stick packets — a later pad packet's `ts_*` bits
+        // must not press anything (#2830/G4.1, quirk half).
+        let (id, reader) = alps_emit_setup(ALPS_V3_PROTOCOL, [0; 3]);
+        feed(&[0xef, 0x10, 0x08, 0x01, 0x20, 0x3f]);
+        feed(&[0xef, 0x10, 0x08, 0x00, 0x20, 0x3f]);
+        // Drain the latch + release traffic, then a pad packet
+        // carrying ts_left must not press LEFT.
+        let _ = alps_drain_evdev(&reader);
+        while pop_pointer().is_some() {}
+        feed(&[0x8f, 0x3e, 0x32, 0x10, 0x20, 0x3c]);
+        let events = alps_drain_evdev(&reader);
+        if alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("latched quirk: pad ts_left must not press LEFT");
+        }
+        if pop_pointer().is_some() {
+            alps_emit_teardown(id);
+            return TestResult::Fail("latched quirk: pad ts_left must not emit a Pointer edge");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_emit_v3_trackstick_quirk_latch
+    );
+
+    fn smoke_alps_emit_v1_v2_four_buttons() -> TestResult {
+        // Linux `alps_process_packet_v1_v2` (v7.4-rc5) reports
+        // `BTN_0..BTN_3` when `ALPS_FOUR_BUTTONS` is set; NARF
+        // decoded them into `extra_buttons` and dropped them
+        // (#2830/G4.3). Dell Vostro 1400 row.
+        let proto = lookup_model(&[0x73, 0x02, 0x50]).unwrap().protocol();
+        let (id, reader) = alps_emit_setup(proto, [0x73, 0x02, 0x50]);
+        // p[0] bits 0x10/0x20 (BTN_1/BTN_3), p[2] bit 0x04
+        // (BTN_0), p[3] bit 0x04 (BTN_2 + middle).
+        feed(&[0xff, 0x00, 0x04, 0x04, 0x00, 0x1e]);
+        let events = alps_drain_evdev(&reader);
+        for code in [key::BTN_0, key::BTN_1, key::BTN_2, key::BTN_3] {
+            if !alps_has_evdev(&events, EventType::Key, code, 1) {
+                alps_emit_teardown(id);
+                return TestResult::Fail("FOUR_BUTTONS press missing on evdev");
+            }
+        }
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("p[3] bit 2 must also report BTN_MIDDLE");
+        }
+        // All four released.
+        feed(&[0xcf, 0x00, 0x00, 0x00, 0x00, 0x1e]);
+        let events = alps_drain_evdev(&reader);
+        for code in [key::BTN_0, key::BTN_1, key::BTN_2, key::BTN_3] {
+            if !alps_has_evdev(&events, EventType::Key, code, 0) {
+                alps_emit_teardown(id);
+                return TestResult::Fail("FOUR_BUTTONS release missing on evdev");
+            }
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_emit_v1_v2_four_buttons);
+
+    fn smoke_alps_emit_v1_v2_forward_back() -> TestResult {
+        // Linux `alps_process_packet_v1_v2` (v7.4-rc5): `FW_BK_2`
+        // reports `BTN_FORWARD`/`BTN_BACK`, collapsing to the
+        // middle button when both are down; NARF reached the
+        // ring only (#2830/G4.4). Ahtec Laptop row.
+        let proto = lookup_model(&[0x73, 0x02, 0x14]).unwrap().protocol();
+        let (id, reader) = alps_emit_setup(proto, [0x73, 0x02, 0x14]);
+        // Back only (p[3] bit 2, forward bit clear).
+        feed(&[0xf8, 0x00, 0x00, 0x04, 0x00, 0x1e]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_BACK, 1)
+            || alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("back-only packet must report BTN_BACK, not BTN_MIDDLE");
+        }
+        // Forward + back together collapse into the middle button.
+        feed(&[0xf8, 0x00, 0x04, 0x04, 0x00, 0x1e]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+            || !alps_has_evdev(&events, EventType::Key, key::BTN_BACK, 0)
+            || alps_has_evdev(&events, EventType::Key, key::BTN_FORWARD, 1)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("forward+back must collapse to BTN_MIDDLE");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_emit_v1_v2_forward_back);
+
+    fn smoke_alps_emit_v1_v2_wheel_evdev() -> TestResult {
+        // Linux `alps_process_packet_v1_v2` (v7.4-rc5) reports
+        // the v1/v2 wheel as `REL_WHEEL` on evdev; NARF
+        // reached the ring only (#2830/G4.4). Toshiba
+        // Satellite S2400-103 row.
+        let proto = lookup_model(&[0x63, 0x02, 0x3c]).unwrap().protocol();
+        let (id, reader) = alps_emit_setup(proto, [0x63, 0x02, 0x3c]);
+        feed(&[0xef, 0x00, 0x04, 0x00, 0x00, 0x1e]);
+        match pop_scroll() {
+            Some(s) => {
+                if s.dy != 2 {
+                    alps_emit_teardown(id);
+                    return TestResult::Fail("wheel packet must scroll +2 on the ring");
+                }
+            }
+            None => {
+                alps_emit_teardown(id);
+                return TestResult::Fail("wheel packet produced no Scroll event");
+            }
+        }
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Rel, rel::REL_WHEEL, 2) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("wheel packet must report REL_WHEEL 2 on evdev");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_emit_v1_v2_wheel_evdev);
+
+    fn smoke_alps_emit_v6_touchpad_buttons_on_stick_source() -> TestResult {
+        // Linux `alps_process_packet_v6` (v7.4-rc5) reports
+        // touchpad buttons on the trackstick device (dev2) —
+        // the same device the trackpoint packets use — so a
+        // trackpoint packet clears a touchpad button press
+        // (#2830/G4.5). Dell XT2 row.
+        let proto = lookup_model(&[0x73, 0x00, 0x14]).unwrap().protocol();
+        let (id, reader) = alps_emit_setup(proto, [0x73, 0x00, 0x14]);
+        // Touchpad left down.
+        feed(&[0xff, 0xe8, 0x20, 0x39, 0x30, 0x32]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("v6 touchpad left must report BTN_LEFT 1");
+        }
+        // Trackpoint motion with no buttons: same source, so
+        // the press must clear here.
+        feed(&[0xff, 0x10, 0x08, 0x00, 0x20, 0x7f]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 0) {
+            alps_emit_teardown(id);
+            return TestResult::Fail("v6 trackpoint packet must release the touchpad LEFT");
+        }
+        // The touchpad has no middle button (byte 3 bit 2 is
+        // masked in the decode): a packet with the bit set
+        // reports LEFT only.
+        feed(&[0xff, 0xe8, 0x20, 0x3d, 0x30, 0x32]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1)
+            || alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("v6 touchpad packet must report LEFT only, never MIDDLE");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_emit_v6_touchpad_buttons_on_stick_source
+    );
+
+    fn smoke_alps_emit_synthetic_lift_no_button_edges() -> TestResult {
+        // Linux `alps_process_packet_v1_v2` (v7.4-rc5) reports
+        // only ABS_X/Y + PRESSURE 0 + BTN_TOOL_FINGER 0 for the
+        // tap-and-drag synthetic lift; the buttons come only
+        // with the real packet (#2830/G4.6).
+        let proto = lookup_model(&[0x63, 0x02, 0x0a]).unwrap().protocol();
+        let (id, reader) = alps_emit_setup(proto, [0x63, 0x02, 0x0a]);
+        // ges without fin: arms the tap-and-drag transition.
+        feed(&[0xf8, 0x00, 0x01, 0x00, 0x00, 0x1e]);
+        // ges + fin with left down: lift + real packet.
+        feed(&[0xf8, 0x00, 0x03, 0x01, 0x00, 0x1e]);
+        // Exactly one BTN_LEFT press on evdev (from the real
+        // packet, not the lift).
+        let events = alps_drain_evdev(&reader);
+        if alps_count_evdev(&events, EventType::Key, key::BTN_LEFT, 1) != 1 {
+            alps_emit_teardown(id);
+            return TestResult::Fail("synthetic lift must not emit a BTN_LEFT edge");
+        }
+        // Exactly one LEFT PointerEvent on the ring.
+        let mut left_edges = 0;
+        while let Some(p) = pop_pointer() {
+            if p.buttons.contains(PointerButtons::LEFT) {
+                left_edges += 1;
+            }
+        }
+        if left_edges != 1 {
+            alps_emit_teardown(id);
+            return TestResult::Fail("synthetic lift must not emit a LEFT Pointer edge");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_emit_synthetic_lift_no_button_edges
+    );
+
+    fn smoke_alps_emit_buttonpad_left_only() -> TestResult {
+        // On a clickpad Linux suppresses the right/middle
+        // buttons in the decode (`alps_decode_packet_v7` /
+        // `alps_decode_ss4_v2`, v7.4-rc5) and reports the click
+        // as left + finger count; the emit path must not
+        // resurrect right/middle (#2830, BUTTONPAD). The
+        // `FLAG_BUTTONPAD` itself is set by #2826's
+        // identify/OTP work — these fixtures set it directly.
+        // v7, buttonpad: left + right + middle bits set.
+        let bp_v7 = AlpsProtocol {
+            flags: FLAG_DUALPOINT | FLAG_DUALPOINT_WITH_PRESSURE | FLAG_BUTTONPAD,
+            ..ALPS_V7_PROTOCOL
+        };
+        let (id, reader) = alps_emit_setup(bp_v7, [0; 3]);
+        feed(&[0xf8, 0x7d, 0x5f, 0xd8, 0xff, 0xbf]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1)
+            || alps_has_evdev(&events, EventType::Key, key::BTN_RIGHT, 1)
+            || alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("v7 buttonpad must report LEFT only");
+        }
+        // Same packet without the flag: right + middle appear.
+        i8042_mouse::set_alps_protocol(ALPS_V7_PROTOCOL, [0; 3]);
+        let _ = alps_drain_evdev(&reader);
+        feed(&[0xf8, 0x7d, 0x5f, 0xd8, 0xff, 0xbf]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_RIGHT, 1)
+            || !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("v7 non-buttonpad must report RIGHT + MIDDLE");
+        }
+        // v8, buttonpad: left + right + middle bits set.
+        let bp_v8 = AlpsProtocol {
+            flags: FLAG_BUTTONPAD,
+            ..ALPS_V8_PROTOCOL
+        };
+        i8042_mouse::set_alps_protocol(bp_v8, [0; 3]);
+        let _ = alps_drain_evdev(&reader);
+        feed(&[0xf8, 0xed, 0x00, 0x88, 0x0c, 0x60]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_LEFT, 1)
+            || alps_has_evdev(&events, EventType::Key, key::BTN_RIGHT, 1)
+            || alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("v8 buttonpad must report LEFT only");
+        }
+        // Same packet without the flag: right + middle appear.
+        i8042_mouse::set_alps_protocol(ALPS_V8_PROTOCOL, [0; 3]);
+        let _ = alps_drain_evdev(&reader);
+        feed(&[0xf8, 0xed, 0x00, 0x88, 0x0c, 0x60]);
+        let events = alps_drain_evdev(&reader);
+        if !alps_has_evdev(&events, EventType::Key, key::BTN_RIGHT, 1)
+            || !alps_has_evdev(&events, EventType::Key, key::BTN_MIDDLE, 1)
+        {
+            alps_emit_teardown(id);
+            return TestResult::Fail("v8 non-buttonpad must report RIGHT + MIDDLE");
+        }
+        alps_emit_teardown(id);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_emit_buttonpad_left_only);
 }
 // ── Synaptics absolute-mode enablement (#1675) ─────────────────────────────
 //

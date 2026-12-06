@@ -80,6 +80,22 @@
 //! `psmouse::Ps2Transport` method shapes so the adapter is a
 //! plain delegation; the two traits stay separate so this
 //! module keeps no dependency on the negotiation layer.
+//!
+//! Button routing (Linux `alps_report_buttons`, v7.4-rc5): the
+//! pad and the trackstick share one logical left/right/middle
+//! — a button pressed on one stream and released on the other
+//! must not stick, and a packet that does not carry a button
+//! must not clear it. The decoder keeps the two sources apart
+//! in [`AlpsFields`] (`left`/`right`/`middle` vs
+//! `ts_left`/`ts_right`/`ts_middle`, plus `extra_buttons` for
+//! the v1/v2 `BTN_0..BTN_3` direction buttons); the emit path
+//! in `crate::i8042_mouse` merges them into one shared button
+//! state. v6 touchpad packets are the exception: Linux
+//! reports their buttons on the trackstick device, so the
+//! decoder marks them with [`AlpsFields::buttons_on_stick`].
+//! The v1/v2 tap-and-drag synthetic lift is marked with
+//! [`AlpsFields::synthetic_lift`] — Linux reports only
+//! position + zero pressure for it, never button edges.
 
 /// Set resolution (0xE8) — takes one resolution byte.
 pub const CMD_SET_RES: u8 = 0xE8;
@@ -1443,6 +1459,18 @@ pub struct AlpsFields {
     /// 30/25 pressure hysteresis; the other versions report
     /// pressure > 0 (semi-MT) or fingers > 0 (v7/v8).
     pub touch: bool,
+    /// v6 touchpad packets report their buttons on the
+    /// trackstick device (Linux `alps_process_packet_v6`:
+    /// `psmouse_report_standard_buttons(dev2, …)`); the emit
+    /// path routes this packet's buttons through the stick
+    /// button source, not the pad source.
+    pub buttons_on_stick: bool,
+    /// Synthetic tap-and-drag lift frame (v1/v2 `ges && fin`
+    /// transition): Linux reports only ABS_X/Y + PRESSURE 0 +
+    /// BTN_TOOL_FINGER 0 for it (`alps.c`, v7.4-rc5); the emit
+    /// path reports no button edges from this frame — the
+    /// buttons ride the real packet that follows.
+    pub synthetic_lift: bool,
 }
 
 /// One decoded ALPS packet, ready for the input layer. `dy`
@@ -1591,6 +1619,19 @@ impl AlpsDecoder {
 
     pub fn packet_len(&self) -> usize {
         self.protocol.packet_len()
+    }
+
+    /// Whether trackstick buttons decoded into a touchpad
+    /// packet ride that packet (Linux
+    /// `alps_process_touchpad_packet_v3_v5`, v7.4-rc5):
+    /// `ALPS_DUALPOINT` and the
+    /// `ALPS_QUIRK_TRACKSTICK_BUTTONS` quirk not latched.
+    /// Most pads report the stick buttons in the touchpad
+    /// packets; once a stick packet carries a button the
+    /// quirk latches (`trackstick_buttons`) and the buttons
+    /// ride the stick packets instead.
+    pub fn stick_buttons_ride_pad(&self) -> bool {
+        self.protocol.flags & FLAG_DUALPOINT != 0 && !self.trackstick_buttons
     }
 
     /// First-byte check for a packet in flight (Linux
@@ -1770,6 +1811,10 @@ impl AlpsDecoder {
             lift.fingers = 0;
             lift.touch = false;
             lift.mt[0] = lift.st;
+            // Position + zero pressure only: the emit path
+            // reports no button edges from this frame (Linux
+            // `alps_process_packet_v1_v2`, v7.4-rc5).
+            lift.synthetic_lift = true;
             Some(AlpsEvent::Touchpad(lift))
         } else {
             None
@@ -2319,6 +2364,10 @@ impl AlpsDecoder {
         let b3 = p[3] & !0x04;
         f.left = b3 & 1 != 0;
         f.right = b3 & 2 != 0;
+        // v6 touchpad buttons live on the trackstick device
+        // (Linux `alps_process_packet_v6`, v7.4-rc5); the emit
+        // path routes them through the stick button source.
+        f.buttons_on_stick = true;
         AlpsDecode::one(AlpsEvent::Touchpad(f))
     }
 
