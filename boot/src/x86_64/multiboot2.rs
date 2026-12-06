@@ -283,6 +283,7 @@ pub unsafe fn parse_efi_memory_map(
         }
         // SAFETY: tag bounded by total_size; the prefix is 8 bytes.
         let descriptor_size = unsafe { (payload as *const u32).read_unaligned() } as usize;
+        // SAFETY: tag bounded by total_size; the prefix is 8 bytes.
         let descriptor_version =
             unsafe { (payload as *const u32).wrapping_add(1).read_unaligned() };
         let desc_size = core::mem::size_of::<EfiMemoryDescriptor>();
