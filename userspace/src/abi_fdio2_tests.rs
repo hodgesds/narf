@@ -837,10 +837,10 @@ kernel_test_in!("syscall_abi", smoke_abi_fdio2_tee_with_data_pos);
 /// The exact os-release payload boot-init installs at /etc/os-release and
 /// /usr/lib/os-release. Kept in the test so a content change trips this pin.
 const OS_RELEASE: &[u8] = b"NAME=\"NARF\"\n\
-PRETTY_NAME=\"NARF 6.1.0-narf\"\n\
+PRETTY_NAME=\"NARF 7.0.0-narf\"\n\
 ID=narf\n\
-VERSION_ID=6.1.0\n\
-VERSION=\"6.1.0-narf\"\n\
+VERSION_ID=7.0.0\n\
+VERSION=\"7.0.0-narf\"\n\
 ANSI_COLOR=\"0;36\"\n\
 HOME_URL=\"https://github.com/dhodges-daniel/narf\"\n\
 BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";

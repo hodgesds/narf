@@ -106,10 +106,24 @@ implementation underneath. See
 Prebuilt native packages do not require a Rust toolchain. Once the
 first release is published, download the package for your
 distribution from the release page, then install it with the
-distribution's package manager. Packages are produced for
-x86_64/amd64 and aarch64/arm64. Each installs a versioned kernel in
-`/boot` and an isolated UEFI payload on the mounted EFI System
-Partition. It integrates with UEFI GRUB, systemd-boot/BLS, rEFInd,
+distribution's package manager:
+
+```sh
+VERSION=7.0.0
+
+# Debian or Ubuntu
+sudo apt install "./narf-kernel_${VERSION}_amd64.deb"
+
+# Fedora or another RPM-based distribution
+sudo dnf install ./narf-kernel-${VERSION}-*.x86_64.rpm
+
+# Arch Linux
+sudo pacman -U "./narf-kernel-${VERSION}-1-x86_64.pkg.tar.zst"
+```
+
+Packages are produced for x86_64/amd64 and aarch64/arm64. Each installs a
+versioned kernel in `/boot` and an isolated UEFI payload on the mounted EFI
+System Partition. It integrates with UEFI GRUB, systemd-boot/BLS, rEFInd,
 and CachyOS Limine; the GRUB generator retains a direct Multiboot2
 path for legacy BIOS. Run `sudo narf-uefi status` before rebooting.
 Keep your distribution kernel installed and configured as the
