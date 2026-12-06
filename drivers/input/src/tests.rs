@@ -2146,6 +2146,12 @@ mod i2c_hid_smokes {
         /// one write in a sequence). A failed transfer records no
         /// writes, like `fail_next`.
         fail_matching_write: IrqSafeSpinLock<Option<Vec<u8>>>,
+        /// Remaining failures for `fail_matching_write` (1 for
+        /// `fail_next_matching_write`, N for
+        /// `fail_next_matching_write_n` — issue #2846 fixtures:
+        /// failing one write the driver retries needs every
+        /// `xfer` attempt to fail).
+        fail_matching_write_left: AtomicUsize,
         /// Total transfers attempted (failed + successful).
         transfer_count: AtomicUsize,
     }
@@ -2158,6 +2164,7 @@ mod i2c_hid_smokes {
                 fail_next: AtomicUsize::new(0),
                 fail_next_error: IrqSafeSpinLock::new(None),
                 fail_matching_write: IrqSafeSpinLock::new(None),
+                fail_matching_write_left: AtomicUsize::new(0),
                 transfer_count: AtomicUsize::new(0),
             }
         }
@@ -2181,7 +2188,15 @@ mod i2c_hid_smokes {
         /// Fail the next transfer carrying a Write of exactly
         /// `bytes`, once, with a bus timeout (issue #2819).
         pub(super) fn fail_next_matching_write(&self, bytes: Vec<u8>) {
+            self.fail_next_matching_write_n(bytes, 1);
+        }
+        /// Fail the next `n` transfers carrying a Write of exactly
+        /// `bytes`, each with a bus timeout (issue #2846: the
+        /// absolute-mode SET is retried by `xfer`, so one failure
+        /// is not enough to fail the probe).
+        pub(super) fn fail_next_matching_write_n(&self, bytes: Vec<u8>, n: usize) {
             *self.fail_matching_write.lock() = Some(bytes);
+            self.fail_matching_write_left.store(n, Ordering::SeqCst);
         }
         pub(super) fn transfers(&self) -> usize {
             self.transfer_count.load(Ordering::SeqCst)
@@ -2207,7 +2222,10 @@ mod i2c_hid_smokes {
                     I2cOp::Read(_) => false,
                 });
                 if hit {
-                    *matching = None;
+                    let left = self.fail_matching_write_left.fetch_sub(1, Ordering::SeqCst);
+                    if left <= 1 {
+                        *matching = None;
+                    }
                     return Err(I2cError::Timeout);
                 }
             }
@@ -5363,8 +5381,8 @@ mod i2c_hid_touch_smokes {
     // ── End-to-end FakeI2cHid Elan bind ──────────────────────────
     //
     // Stages an Elan HID descriptor (VID 0x04F3, as
-    // `make_descriptor_bytes` builds), the absolute-mode +
-    // parameter-query exchange, and one synthetic 0x5D i2c-HID
+    // `make_descriptor_bytes` builds), the parameter-query +
+    // absolute-mode exchange, and one synthetic 0x5D i2c-HID
     // multi-finger report; verifies an Elan device decodes and
     // binds through the HID path (classify → probe → decode →
     // pump) and a TouchEvent lands on the ring.
@@ -5670,6 +5688,269 @@ mod i2c_hid_touch_smokes {
     kernel_test_in!(
         "drivers/input/i2c-hid",
         smoke_fake_i2c_hid_elan_mute_led_end_to_end
+    );
+
+    /// Index of the first captured write containing `needle` as a
+    /// contiguous window, if any — the wire-order oracle for the
+    /// Elan probe tests (issue #2846).
+    fn first_write_with(writes: &[alloc::vec::Vec<u8>], needle: &[u8]) -> Option<usize> {
+        writes.iter().position(|w| {
+            w.len() >= needle.len() && w.windows(needle.len()).any(|win| win == needle)
+        })
+    }
+
+    // ── Elan probe order: params first, absolute mode last (issue #2846) ──
+    //
+    // Linux `hid-elan.c` (v7.4-rc5) queries the device parameters in
+    // `elan_input_configured` during `hid_hw_start` and only enables
+    // absolute mode afterwards, in `elan_probe` via
+    // `elan_start_multitouch`. Stage the same descriptor + probe
+    // exchange as the bind test above, run `elan_probe`, and check
+    // the captured SET_FEATURE writes: all three parameter-query
+    // SETs precede the absolute-mode SET on the wire.
+    fn smoke_fake_i2c_hid_elan_probe_params_before_absolute_mode() -> TestResult {
+        use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_elan::classify_device;
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+        use crate::i2c_hid_bind::elan_probe;
+        use alloc::sync::Arc;
+        use narf_drivers_i2c::I2cBus;
+
+        let bus = Arc::new(MockBus::new());
+        let mut hid_desc = make_descriptor_bytes();
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put16(&mut hid_desc, 10, 64); // wMaxInputLength
+        put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+        put16(&mut hid_desc, 22, 0x301A);
+        bus.stage_read(hid_desc);
+        bus.stage_read(alloc::vec![0u8; 2]);
+        // (3)-(5) Parameter GET responses, each the one read of its
+        // GET_REPORT transaction: MAX_X = 0x1234, MAX_Y = 0x0500,
+        // RES x/y = 0x10/0x10.
+        for resp in [
+            [0x0D, 0x05, 0x03, 0x34, 0x12],
+            [0x0D, 0x05, 0x03, 0x00, 0x05],
+            [0x0D, 0x05, 0x03, 0x10, 0x10],
+        ] {
+            let mut framed = alloc::vec![0x07, 0x00];
+            framed.extend_from_slice(&resp);
+            bus.stage_read(framed);
+        }
+
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
+            }
+            let desc = match drv.descriptor() {
+                Some(d) => d,
+                None => return TestResult::Fail("no descriptor after read"),
+            };
+            if classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id).is_none() {
+                return TestResult::Fail("Elan device did not classify");
+            }
+            let params = match elan_probe(&drv).await {
+                Ok(p) => p,
+                Err(_) => return TestResult::Fail("Elan probe failed"),
+            };
+            if params.max_x != 0x1234 || params.max_y != 0x0500 {
+                return TestResult::Fail("Elan params wrong");
+            }
+            // Wire order: the three parameter-query SET_FEATURE
+            // bodies ([0x0D, 0x05, 0x03, param, 0x01]) must all
+            // precede the absolute-mode body ([0x0D, 0x00, 0x03,
+            // 0x21, 0x00]).
+            let writes = bus_for_check.writes();
+            let at = |needle: &[u8]| first_write_with(&writes, needle);
+            let (Some(max_x), Some(max_y), Some(res), Some(abs)) = (
+                at(&[0x0D, 0x05, 0x03, 0x06, 0x01]),
+                at(&[0x0D, 0x05, 0x03, 0x07, 0x01]),
+                at(&[0x0D, 0x05, 0x03, 0x08, 0x01]),
+                at(&[0x0D, 0x00, 0x03, 0x21, 0x00]),
+            ) else {
+                return TestResult::Fail(
+                    "probe writes missing a parameter query or the absolute-mode SET",
+                );
+            };
+            if !(max_x < abs && max_y < abs && res < abs) {
+                return TestResult::Fail("absolute-mode SET landed before a parameter query");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_fake_i2c_hid_elan_probe_params_before_absolute_mode
+    );
+
+    // ── Elan probe param failure sends no absolute-mode SET (issue #2846) ──
+    //
+    // A parameter query that fails (NACK on the MAX_X SET) fails the
+    // probe, and because the parameters are queried before the mode
+    // switch, no absolute-mode SET ever reaches the wire — a device
+    // whose probe fails is never switched out of mouse-emulation
+    // mode first.
+    fn smoke_fake_i2c_hid_elan_probe_param_failure_no_absolute_mode() -> TestResult {
+        use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_elan::classify_device;
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+        use crate::i2c_hid_bind::elan_probe;
+        use alloc::sync::Arc;
+        use narf_drivers_i2c::{I2cBus, I2cError};
+
+        let bus = Arc::new(MockBus::new());
+        let mut hid_desc = make_descriptor_bytes();
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put16(&mut hid_desc, 10, 64); // wMaxInputLength
+        put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+        put16(&mut hid_desc, 22, 0x301A);
+        bus.stage_read(hid_desc);
+        bus.stage_read(alloc::vec![0u8; 2]);
+
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
+            }
+            let desc = match drv.descriptor() {
+                Some(d) => d,
+                None => return TestResult::Fail("no descriptor after read"),
+            };
+            if classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id).is_none() {
+                return TestResult::Fail("Elan device did not classify");
+            }
+            // NACK the first probe transfer (the MAX_X query SET);
+            // a NACK is non-transient, so `xfer` does not retry.
+            bus_for_check.fail_next_with(1, I2cError::Nack);
+            match elan_probe(&drv).await {
+                Ok(_) => {
+                    return TestResult::Fail("Elan probe must fail on a NACKed parameter query")
+                }
+                Err(_) => {}
+            }
+            let writes = bus_for_check.writes();
+            if first_write_with(&writes, &[0x0D, 0x00, 0x03, 0x21, 0x00]).is_some() {
+                return TestResult::Fail("absolute-mode SET landed after a failed parameter query");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_fake_i2c_hid_elan_probe_param_failure_no_absolute_mode
+    );
+
+    // ── Elan probe absolute-mode SET failure (issue #2846) ──
+    //
+    // Stage the parameter GET responses so the queries succeed,
+    // then fail the absolute-mode SET on every `xfer` retry: the
+    // probe fails, with the parameter queries already on the wire
+    // ahead of it — the failure is at the mode switch, not the
+    // queries.
+    fn smoke_fake_i2c_hid_elan_probe_absolute_mode_failure() -> TestResult {
+        use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_elan::classify_device;
+        use crate::i2c_hid::{I2cHidDriver, RetryPolicy};
+        use crate::i2c_hid_bind::elan_probe;
+        use alloc::sync::Arc;
+        use narf_drivers_i2c::I2cBus;
+
+        let bus = Arc::new(MockBus::new());
+        let mut hid_desc = make_descriptor_bytes();
+        let put16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        put16(&mut hid_desc, 10, 64); // wMaxInputLength
+        put16(&mut hid_desc, 14, 32); // wMaxOutputLength
+        put16(&mut hid_desc, 22, 0x301A);
+        bus.stage_read(hid_desc);
+        bus.stage_read(alloc::vec![0u8; 2]);
+        for resp in [
+            [0x0D, 0x05, 0x03, 0x34, 0x12],
+            [0x0D, 0x05, 0x03, 0x00, 0x05],
+            [0x0D, 0x05, 0x03, 0x10, 0x10],
+        ] {
+            let mut framed = alloc::vec![0x07, 0x00];
+            framed.extend_from_slice(&resp);
+            bus.stage_read(framed);
+        }
+
+        // Absolute-mode SET_FEATURE frame for this descriptor
+        // (cmd reg 0x0005, data reg 0x0006, report 0x0D): [cmd reg
+        // LE][(Feature 0x03 << 4) | 0x0D = 0x3D][opcode 0x03][data
+        // reg LE][len 7 LE][report 0x0D][0x00, 0x03, 0x21, 0x00].
+        let abs_frame = alloc::vec![
+            0x05, 0x00, 0x3D, 0x03, 0x06, 0x00, 0x07, 0x00, 0x0D, 0x00, 0x03, 0x21, 0x00
+        ];
+
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x10, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            let policy = RetryPolicy {
+                max_attempts: 3,
+                base_backoff_ms: 0,
+                max_backoff_ms: 0,
+            };
+            if drv.bring_up(&policy).await.is_err() {
+                return TestResult::Fail("bring_up failed");
+            }
+            let desc = match drv.descriptor() {
+                Some(d) => d,
+                None => return TestResult::Fail("no descriptor after read"),
+            };
+            if classify_device("PNP0C50", desc.w_vendor_id, desc.w_product_id).is_none() {
+                return TestResult::Fail("Elan device did not classify");
+            }
+            // Fail the absolute-mode SET on all three `xfer`
+            // attempts (`XFER_MAX_ATTEMPTS`).
+            bus_for_check.fail_next_matching_write_n(abs_frame, 3);
+            match elan_probe(&drv).await {
+                Ok(_) => {
+                    return TestResult::Fail(
+                        "Elan probe must fail when the absolute-mode SET fails",
+                    )
+                }
+                Err(_) => {}
+            }
+            // The parameter queries ran first: all three query
+            // SETs are on the wire ahead of the failed mode switch.
+            let writes = bus_for_check.writes();
+            for needle in [
+                [0x0D, 0x05, 0x03, 0x06, 0x01],
+                [0x0D, 0x05, 0x03, 0x07, 0x01],
+                [0x0D, 0x05, 0x03, 0x08, 0x01],
+            ] {
+                if first_write_with(&writes, &needle).is_none() {
+                    return TestResult::Fail(
+                        "parameter query missing before absolute-mode failure",
+                    );
+                }
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_fake_i2c_hid_elan_probe_absolute_mode_failure
     );
 
     // ── End-to-end FakeI2cHid RMI4-over-HID bind ─────────────────

@@ -100,6 +100,19 @@ for RMI the table plus the descriptor-based `HID_GROUP_RMI` route
 collection and a vendor-page collection, unless a Digitizer Contact ID
 input assigns the device to multitouch).
 
+Elan I2C-HID probe order and failure (issue #2846, Linux
+`drivers/hid/hid-elan.c`, v7.4-rc5): `elan_probe` queries the device
+parameters first (MAX_X, MAX_Y, RES — `elan_get_device_params`, called
+from `elan_input_configured` during `hid_hw_start`) and only then sets
+absolute mode (`elan_start_multitouch`, in `elan_probe` after
+`hid_hw_start`), the same order the USB path already follows. A failed
+parameter query or absolute-mode set fails the probe: the pump exits,
+which drops the `HidRegistration` (unregistering the HID device) and
+frees the bound path for a later re-bind — the NARF analogue of Linux
+`elan_probe` `goto err` → `hid_hw_stop`. There is no fallback to generic
+HID: a failed Elan probe never leaves a live generic device, possibly
+in mouse-emulation mode after the absolute-mode SET already landed.
+
 Once the report descriptor is parsed, the pump computes the HID device group
 (`narf_hid::scan_group`, a port of Linux `hid_scan_report`) from the
 descriptor's usages plus the descriptor VID:PID and routes on it, never on
