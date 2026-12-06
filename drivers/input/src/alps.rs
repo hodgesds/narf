@@ -28,6 +28,25 @@
 //! * `drivers/input/mouse/alps.h` (v6.6) — `ALPS_PROTO_V*`,
 //!   `struct alps_fields`, the `SS4_*_V2` coordinate macros,
 //!   `V7_PACKET_ID`, `MAX_TOUCHES`.
+//! * Slot tracking (Linux v7.4-rc5, read in-session):
+//!   `drivers/input/mouse/alps.c` — `alps_report_mt_data`
+//!   (v7/v8, `INPUT_MT_TRACK`: `input_mt_assign_slots` with
+//!   dmax 0, then `input_mt_sync_frame`),
+//!   `alps_report_semi_mt_data` (v3/v4/v5, `INPUT_MT_SEMI_MT`:
+//!   fixed slots 0/1, then `input_mt_sync_frame`),
+//!   `alps_get_mt_count` (the v7 slot count — non-zero `mt`
+//!   entries, never `f->fingers`), `alps_process_packet_v4`
+//!   (the previous trio's finger count and `mt[1]` carry across
+//!   intermediate packets because `priv->f` persists);
+//!   `drivers/input/input-mt.c` — `input_mt_assign_slots` (+
+//!   `input_mt_set_matrix` / `find_reduced_matrix` /
+//!   `adjust_dual` / `input_mt_set_slots`),
+//!   `input_mt_report_slot_state` (+ `input_mt_new_trkid`,
+//!   `trkid++ & TRKID_MAX`), `input_mt_drop_unused` /
+//!   `input_mt_sync_frame`, `input_mt_report_pointer_emulation`
+//!   (the oldest contact drives `ABS_X`/`ABS_Y`);
+//!   `include/linux/input/mt.h` — `TRKID_MAX` 0xffff,
+//!   `TRKID_SGN` 0x8000.
 //! * `Documentation/input/alps.txt` (v3.19 — the last kernel tree
 //!   that shipped it; the doc was later removed, v6/v7/v8 formats
 //!   live only in `alps.c`) — the per-version packet layouts.
@@ -1405,6 +1424,20 @@ fn enter_absolute_mode_v7<T: AlpsTransport>(t: &mut T) -> bool {
 
 // ── Decoded packets ─────────────────────────────────────────────────────────
 
+/// Maximum simultaneous contacts (Linux `MAX_TOUCHES`,
+/// `drivers/input/mouse/alps.h`).
+pub const ALPS_MAX_TOUCHES: usize = 4;
+
+/// Largest tracking id (Linux `TRKID_MAX`,
+/// `include/linux/input/mt.h`).
+pub const ALPS_TRKID_MAX: i32 = 0xffff;
+
+/// Wraparound sign for tracking-id age comparison (Linux
+/// `TRKID_SGN`, `include/linux/input/mt.h`): an id is older
+/// than the next id to issue when `(id - next) & TRKID_SGN`
+/// is nonzero.
+const ALPS_TRKID_SGN: i32 = (ALPS_TRKID_MAX + 1) >> 1;
+
 /// One contact position.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlpsPoint {
@@ -1417,14 +1450,32 @@ pub struct AlpsPoint {
 /// from the same packet (`gesture` / `finger`, `back` /
 /// `forward`, `wheel`, the four direction buttons) and the
 /// `BTN_TOUCH` hysteresis state (`touch`).
+///
+/// `mt` is slot-ordered: after the decoder's slot tracking
+/// runs, `mt[slot]` is the contact on that slot (slots with no
+/// contact read `(0, 0)`), and `st` is the pointer-emulation
+/// primary — the oldest live contact (Linux
+/// `input_mt_report_pointer_emulation`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AlpsFields {
     /// Single-touch position.
     pub st: AlpsPoint,
-    /// Multi-touch positions (slots 0..`fingers`).
-    pub mt: [AlpsPoint; 4],
+    /// Multi-touch positions, in slot order.
+    pub mt: [AlpsPoint; ALPS_MAX_TOUCHES],
     /// Number of contacts (`mt` slots live).
     pub fingers: u32,
+    /// Tracking id per live slot (Linux
+    /// `input_mt_report_slot_state` + `input_mt_new_trkid`):
+    /// `Some(id)` while the slot is live, `None` when it is
+    /// not. Assigned by the decoder's slot table — a slot that
+    /// goes live gets a fresh monotonic id, never the previous
+    /// contact's id; a slot that stays live keeps its id.
+    pub tracking_ids: [Option<i32>; ALPS_MAX_TOUCHES],
+    /// Tracking id released in this frame per slot (Linux
+    /// `input_mt_drop_unused`): `Some(old id)` when the slot
+    /// was live in the previous frame and is not live now, else
+    /// `None`. The emit layer reports the Up with this id.
+    pub released_ids: [Option<i32>; ALPS_MAX_TOUCHES],
     /// Finger pressure (0..127).
     pub pressure: i32,
     /// X bitmap for semi-MT (v3/v4/v5).
@@ -1553,13 +1604,30 @@ impl AlpsDecode {
     }
 }
 
+/// One MT slot (Linux `struct input_mt_slot`,
+/// `drivers/input/input-mt.c`): the tracking id of the live
+/// contact and its last reported position — the best-match
+/// assignment keys off the position, and the id is what the
+/// input core hands userspace to tell contacts apart.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+struct AlpsSlot {
+    active: bool,
+    tracking_id: i32,
+    x: i32,
+    y: i32,
+}
+
 /// Stateful ALPS packet decoder. Holds the per-version decode
 /// state Linux keeps in `struct alps_data`: the multi-packet
 /// bitmap assembly (`multi_packet` / `multi_data`), the
 /// previous finger bit (`prev_fin`, v1/v2 tap-and-drag), the
 /// bitmap second-touch corner (`second_touch`), the
-/// trackstick-buttons quirk latch, and the `BTN_TOUCH`
-/// hysteresis state.
+/// trackstick-buttons quirk latch, the `BTN_TOUCH`
+/// hysteresis state, the MT slot table (`slots` /
+/// `next_tracking_id` — Linux `input_mt_slot` state, see
+/// [`AlpsDecoder::track_frame`]), and the v4 trio carry
+/// (`v4_fingers` / `v4_mt` — Linux `priv->f` persistence
+/// across v4 packets).
 #[derive(Debug)]
 pub struct AlpsDecoder {
     /// Negotiated protocol (version, first-byte check, flags).
@@ -1581,6 +1649,16 @@ pub struct AlpsDecoder {
     second_touch: i32,
     trackstick_buttons: bool,
     touch: bool,
+    /// MT slot table (see [`AlpsDecoder::track_frame`]).
+    slots: [AlpsSlot; ALPS_MAX_TOUCHES],
+    /// Next tracking id to issue (Linux
+    /// `input_mt_new_trkid`: `trkid++ & TRKID_MAX`).
+    next_tracking_id: i32,
+    /// Previous v4 trio's finger count (see
+    /// [`AlpsDecoder::decode_v4`]).
+    v4_fingers: u32,
+    /// Previous v4 trio's contact positions (`mt[0]`, `mt[1]`).
+    v4_mt: [AlpsPoint; 2],
 }
 
 impl AlpsDecoder {
@@ -1602,6 +1680,15 @@ impl AlpsDecoder {
             second_touch: -1,
             trackstick_buttons: false,
             touch: false,
+            slots: [AlpsSlot {
+                active: false,
+                tracking_id: 0,
+                x: 0,
+                y: 0,
+            }; ALPS_MAX_TOUCHES],
+            next_tracking_id: 0,
+            v4_fingers: 0,
+            v4_mt: [AlpsPoint { x: 0, y: 0 }; 2],
         }
     }
 
@@ -1690,6 +1777,146 @@ impl AlpsDecoder {
         self.version() == AlpsVersion::V3Rushmore
             && packet.len() == self.packet_len()
             && (packet[packet.len() - 1] & 0x80) != 0
+    }
+
+    /// Issue the next tracking id (Linux `input_mt_new_trkid`,
+    /// `drivers/input/input-mt.c`: `trkid++ & TRKID_MAX`).
+    fn new_tracking_id(&mut self) -> i32 {
+        let id = self.next_tracking_id & ALPS_TRKID_MAX;
+        self.next_tracking_id = (self.next_tracking_id + 1) & ALPS_TRKID_MAX;
+        id
+    }
+
+    /// Reconcile one Touchpad frame against the slot table
+    /// (Linux `alps_report_mt_data` / `alps_report_semi_mt_data`
+    /// + `input_mt_sync_frame`, `drivers/input/mouse/alps.c` /
+    /// `drivers/input/input-mt.c`, v7.4-rc5): assign this
+    /// frame's contacts to slots, give a fresh tracking id to
+    /// every slot that goes live, keep the id of every slot
+    /// that stays live, and record the id of every slot whose
+    /// contact vanished (`released_ids` — Linux
+    /// `input_mt_drop_unused`). Fills `f.tracking_ids` /
+    /// `f.released_ids` and reorders `f.mt` into slot order,
+    /// so `f.mt[slot]` is the contact on that slot; `f.st`
+    /// becomes the pointer-emulation primary for the
+    /// best-match versions (the oldest live contact, Linux
+    /// `input_mt_report_pointer_emulation`). Frames with no
+    /// contacts leave `f.mt` / `f.st` exactly as the version
+    /// decoder set them (the v1/v2 tap-and-drag lift keeps its
+    /// `mt[0] = st` mirror).
+    fn track_frame(&mut self, f: &mut AlpsFields) {
+        // Live-contact count per version (Linux report counts):
+        // v7 reports `alps_get_mt_count(f->mt)` — the non-zero
+        // `mt` entries — never `f->fingers` (a MULTI packet
+        // reports 3–6 fingers but only two positions; counting
+        // fingers would emit phantom slots at (0, 0)); v8
+        // reports `(fingers <= 4) ? fingers : 4`; the semi-MT
+        // and single-touch versions report `min(fingers, 4)`.
+        // The contacts are a prefix of `f.mt` in every case:
+        // v7 packs its live entries to the front (the
+        // single-touch `mt[1]` → `mt[0]` move, and MULTI only
+        // fills `mt[0..2]`).
+        let n = match self.version() {
+            AlpsVersion::V7 => f.mt.iter().filter(|p| p.x != 0 || p.y != 0).count(),
+            _ => (f.fingers as usize).min(ALPS_MAX_TOUCHES),
+        };
+        let mut contacts = [AlpsPoint { x: 0, y: 0 }; ALPS_MAX_TOUCHES];
+        contacts[..n].copy_from_slice(&f.mt[..n]);
+        // Assignment: v7/v8 best-match (Linux
+        // `input_mt_assign_slots`, dmax 0 — the `INPUT_MT_TRACK`
+        // versions); the other versions use fixed positional
+        // slots (Linux semi-MT `alps_set_slot(dev, 0/1, …)` and
+        // the single-touch paths, which have at most one
+        // contact).
+        let mut assigned = match self.version() {
+            AlpsVersion::V7 | AlpsVersion::V8 => alps_mt_assign_slots(&self.slots, &contacts, n),
+            _ => {
+                let mut a = [-1i32; ALPS_MAX_TOUCHES];
+                for (i, slot) in a.iter_mut().enumerate().take(n) {
+                    *slot = i as i32;
+                }
+                a
+            }
+        };
+        // A contact Linux leaves unassigned (`-1`) — or one
+        // sharing a slot with an earlier contact — takes the
+        // first slot no other contact took this frame, since
+        // the emitter cannot express slot `-1` (same re-homing
+        // as the Synaptics image-sensor path in `i8042_mouse`).
+        {
+            let mut used = [false; ALPS_MAX_TOUCHES];
+            for a in assigned.iter_mut().take(n) {
+                let ok = (0..ALPS_MAX_TOUCHES as i32).contains(a) && !used[*a as usize];
+                if !ok {
+                    *a = (0..ALPS_MAX_TOUCHES)
+                        .find(|&k| !used[k])
+                        .map(|k| k as i32)
+                        .unwrap_or(-1);
+                }
+                if (0..ALPS_MAX_TOUCHES as i32).contains(a) {
+                    used[*a as usize] = true;
+                }
+            }
+        }
+        // Slot-ordered positions and the frame's id fields.
+        let mut slotted = [AlpsPoint { x: 0, y: 0 }; ALPS_MAX_TOUCHES];
+        for (i, &s) in assigned.iter().enumerate().take(n) {
+            if (0..ALPS_MAX_TOUCHES as i32).contains(&s) {
+                slotted[s as usize] = contacts[i];
+            }
+        }
+        let mut tracking_ids = [None; ALPS_MAX_TOUCHES];
+        let mut released_ids = [None; ALPS_MAX_TOUCHES];
+        let mut next_slots = self.slots;
+        for s in 0..ALPS_MAX_TOUCHES {
+            let has_contact = assigned[..n].contains(&(s as i32));
+            if has_contact {
+                let id = if self.slots[s].active {
+                    self.slots[s].tracking_id
+                } else {
+                    self.new_tracking_id()
+                };
+                tracking_ids[s] = Some(id);
+                next_slots[s] = AlpsSlot {
+                    active: true,
+                    tracking_id: id,
+                    x: slotted[s].x,
+                    y: slotted[s].y,
+                };
+            } else if self.slots[s].active {
+                released_ids[s] = Some(self.slots[s].tracking_id);
+                next_slots[s] = AlpsSlot::default();
+            }
+        }
+        self.slots = next_slots;
+        f.tracking_ids = tracking_ids;
+        f.released_ids = released_ids;
+        if n == 0 {
+            return;
+        }
+        f.mt = slotted;
+        // Pointer-emulation primary for the best-match
+        // versions: the oldest live contact (Linux
+        // `input_mt_report_pointer_emulation` — the slot whose
+        // id is furthest behind `next_tracking_id`,
+        // wraparound-aware). The positional versions already
+        // carry the contact in `f.st` (`mt[0] == st` whenever
+        // a contact is live), so `f.st` is left alone there.
+        if matches!(self.version(), AlpsVersion::V7 | AlpsVersion::V8) {
+            let mut oldest: Option<usize> = None;
+            let mut oldid = self.next_tracking_id;
+            for s in 0..ALPS_MAX_TOUCHES {
+                if let Some(id) = tracking_ids[s] {
+                    if (id - oldid) & ALPS_TRKID_SGN != 0 {
+                        oldest = Some(s);
+                        oldid = id;
+                    }
+                }
+            }
+            if let Some(s) = oldest {
+                f.st = slotted[s];
+            }
+        }
     }
 
     /// Decode one complete packet. A packet whose first byte
@@ -1804,7 +2031,10 @@ impl AlpsDecoder {
         // Tap-and-drag: the hardware reports the transition
         // from (!fin && ges) to (fin && ges); translate it to
         // the sequence Z>0, Z==0, Z>0 by emitting a synthetic
-        // zero-pressure lift first.
+        // zero-pressure lift first. The lift is tracked before
+        // the real packet, so it releases the previous contact
+        // (with its id) and the re-touch gets a fresh id —
+        // exactly the Z>0, Z==0, Z>0 sequence Linux reports.
         let synthetic = if f.gesture && f.finger && !self.prev_fin {
             let mut lift = f;
             lift.pressure = 0;
@@ -1815,7 +2045,7 @@ impl AlpsDecoder {
             // reports no button edges from this frame (Linux
             // `alps_process_packet_v1_v2`, v7.4-rc5).
             lift.synthetic_lift = true;
-            Some(AlpsEvent::Touchpad(lift))
+            Some(lift)
         } else {
             None
         };
@@ -1858,8 +2088,15 @@ impl AlpsDecoder {
         }
 
         match synthetic {
-            Some(lift) => AlpsDecode::two(lift, AlpsEvent::Touchpad(f)),
-            None => AlpsDecode::one(AlpsEvent::Touchpad(f)),
+            Some(mut lift) => {
+                self.track_frame(&mut lift);
+                self.track_frame(&mut f);
+                AlpsDecode::two(AlpsEvent::Touchpad(lift), AlpsEvent::Touchpad(f))
+            }
+            None => {
+                self.track_frame(&mut f);
+                AlpsDecode::one(AlpsEvent::Touchpad(f))
+            }
         }
     }
 
@@ -2207,6 +2444,7 @@ impl AlpsDecoder {
             return AlpsDecode::none();
         }
         self.report_semi_mt(&mut f, fingers);
+        self.track_frame(&mut f);
         AlpsDecode::one(AlpsEvent::Touchpad(f))
     }
 
@@ -2276,6 +2514,12 @@ impl AlpsDecoder {
     /// Bytes 6–7 of each packet carry two bytes of a 6-byte
     /// bitmap packet; bit 6 of byte 6 syncs the fragment
     /// position. A complete bitmap arrives every third packet.
+    /// `priv->f` persists across packets in Linux, so an
+    /// intermediate packet reports the previous trio's finger
+    /// count and second-touch corner (`v4_fingers` / `v4_mt`);
+    /// without this the second touch flickers off between
+    /// trios and its slot is released and re-downed with a
+    /// fresh tracking id on every trio.
     fn decode_v4(&mut self, p: &[u8]) -> AlpsDecode {
         if p[6] & 0x40 != 0 {
             self.multi_packet = 0;
@@ -2297,7 +2541,7 @@ impl AlpsDecoder {
         f.st.y = (((p[2] & 0x7f) as i32) << 4) | ((p[3] & 0x0f) as i32);
         f.pressure = (p[5] & 0x7f) as i32;
         self.multi_packet += 1;
-        let mut fingers = 0u32;
+        let mut fingers = self.v4_fingers;
         if self.multi_packet > 2 {
             self.multi_packet = 0;
             let md = self.multi_data;
@@ -2309,8 +2553,14 @@ impl AlpsDecoder {
                 | (((md[3] & 0x1f) as u32) << 5)
                 | ((md[1] & 0x1f) as u32);
             fingers = self.process_bitmap(&mut f);
+            self.v4_fingers = fingers;
+            self.v4_mt = [f.mt[0], f.mt[1]];
+        } else {
+            f.mt[0] = self.v4_mt[0];
+            f.mt[1] = self.v4_mt[1];
         }
         self.report_semi_mt(&mut f, fingers);
+        self.track_frame(&mut f);
         AlpsDecode::one(AlpsEvent::Touchpad(f))
     }
 
@@ -2364,6 +2614,7 @@ impl AlpsDecoder {
         let b3 = p[3] & !0x04;
         f.left = b3 & 1 != 0;
         f.right = b3 & 2 != 0;
+        self.track_frame(&mut f);
         // v6 touchpad buttons live on the trackstick device
         // (Linux `alps_process_packet_v6`, v7.4-rc5); the emit
         // path routes them through the stick button source.
@@ -2391,7 +2642,7 @@ impl AlpsDecoder {
     /// v7 finger coordinates (Linux
     /// `alps_get_finger_coordinate_v7`). Y is inverted
     /// (`0x7FF - y`): the pad reports bottom-to-top.
-    fn finger_coords_v7(mt: &mut [AlpsPoint; 4], p: &[u8; 6], id: V7PacketId) {
+    fn finger_coords_v7(mt: &mut [AlpsPoint; ALPS_MAX_TOUCHES], p: &[u8; 6], id: V7PacketId) {
         mt[0].x = (((p[2] & 0x80) as i32) << 4)
             | (((p[2] & 0x3F) as i32) << 5)
             | (((p[3] & 0x30) as i32) >> 1)
@@ -2513,7 +2764,10 @@ impl AlpsDecoder {
         }
         let mut f = AlpsFields::default();
         match self.decode_packet_v7(&mut f, &pkt) {
-            Some(()) => AlpsDecode::one(AlpsEvent::Touchpad(f)),
+            Some(()) => {
+                self.track_frame(&mut f);
+                AlpsDecode::one(AlpsEvent::Touchpad(f))
+            }
             None => AlpsDecode::none(),
         }
     }
@@ -2700,8 +2954,187 @@ impl AlpsDecoder {
                 middle: f.ts_middle,
             });
         }
+        // Trackstick packets carry no touchpad frame and must
+        // not touch the slot table (Linux reports them on the
+        // second device without an MT sync); every other packet
+        // is a touchpad frame, including IDLE (zero fingers —
+        // it releases every live slot, like Linux
+        // `input_mt_drop_unused` on an empty frame).
+        self.track_frame(&mut f);
         AlpsDecode::one(AlpsEvent::Touchpad(f))
     }
+}
+
+// ── MT slot assignment (Linux `input_mt_assign_slots`) ─────────────────────
+//
+// Verbatim port of `input_mt_assign_slots` +
+// `input_mt_set_matrix` / `find_reduced_matrix` /
+// `adjust_dual` / `input_mt_set_slots`
+// (`drivers/input/input-mt.c`, v7.4-rc5), shaped for
+// `ALPS_MAX_TOUCHES` slots (the reduced matrix holds at most
+// `MAX_TOUCHES * MAX_TOUCHES` entries). `psmouse.rs` carries
+// the same port shaped for the 2-slot Synaptics image-sensor
+// path; the two stay separate so each path owns its shape.
+
+/// One dual-adjustment pass of the assignment reduction
+/// (Linux `adjust_dual` in `input-mt.c`, verbatim, over the
+/// flat `red` matrix: `begin` is the first element, `step` the
+/// stride, `end` the exclusive bound). C integer division
+/// truncates toward zero, as does Rust's `/` on `i32`, so the
+/// `(f + s + 1) / 2` midpoint matches exactly.
+fn alps_mt_assign_adjust_dual(
+    red: &mut [i32; ALPS_MAX_TOUCHES * ALPS_MAX_TOUCHES],
+    begin: usize,
+    step: usize,
+    end: usize,
+    eq: bool,
+    mu: i32,
+) -> i32 {
+    if begin == end {
+        return 0;
+    }
+    let mut f = red[begin];
+    let mut p = begin + step;
+    let mut s = if p == end { f + 1 } else { red[p] };
+    while p != end {
+        if red[p] < f {
+            s = f;
+            f = red[p];
+        } else if red[p] < s {
+            s = red[p];
+        }
+        p += step;
+    }
+    let c = (f + s + 1) / 2;
+    if c == 0 || (c > mu && (!eq || mu > 0)) {
+        return 0;
+    }
+    // Improve convergence for positive matrices by penalizing
+    // overcovers.
+    let mut c = c;
+    if s < 0 && mu <= 0 {
+        c *= 2;
+    }
+    let mut p = begin;
+    while p != end {
+        red[p] -= c;
+        p += step;
+    }
+    i32::from((c < s && s <= 0) || (f >= 0 && f < c))
+}
+
+/// Reduce the cost matrix (Linux `find_reduced_matrix` in
+/// `input-mt.c`, verbatim): column adjustments, then row
+/// adjustments, until a pass changes nothing (`sum == 0`) or
+/// the pass budget (`nrc`) is spent. `nr` is the number of
+/// positions (columns), `nc` the number of active slots (rows).
+fn alps_mt_assign_find_reduced_matrix(
+    red: &mut [i32; ALPS_MAX_TOUCHES * ALPS_MAX_TOUCHES],
+    nr: usize,
+    nc: usize,
+    nrc: usize,
+    mu: i32,
+) {
+    for _ in 0..nrc {
+        for i in 0..nr {
+            alps_mt_assign_adjust_dual(red, i, nr, i + nrc, nr <= nc, mu);
+        }
+        let mut sum = 0;
+        let mut i = 0;
+        while i < nrc {
+            sum += alps_mt_assign_adjust_dual(red, i, 1, i + nr, nc <= nr, mu);
+            i += nr;
+        }
+        if sum == 0 {
+            break;
+        }
+    }
+}
+
+/// Fill the cost matrix (Linux `input_mt_set_matrix` in
+/// `input-mt.c`, verbatim): one row per active slot, one entry
+/// per position, `dx * dx + dy * dy - mu`. Returns the number of
+/// entries written (`nrc`).
+fn alps_mt_assign_set_matrix(
+    prev: &[AlpsSlot; ALPS_MAX_TOUCHES],
+    pos: &[AlpsPoint; ALPS_MAX_TOUCHES],
+    npos: usize,
+    mu: i32,
+    red: &mut [i32; ALPS_MAX_TOUCHES * ALPS_MAX_TOUCHES],
+) -> usize {
+    let mut w = 0;
+    for s in prev.iter() {
+        if !s.active {
+            continue;
+        }
+        for p in pos.iter().take(npos) {
+            let dx = s.x - p.x;
+            let dy = s.y - p.y;
+            red[w] = dx * dx + dy * dy - mu;
+            w += 1;
+        }
+    }
+    w
+}
+
+/// Read the slot assignment out of the reduced matrix (Linux
+/// `input_mt_set_slots` in `input-mt.c`, verbatim): each active
+/// slot takes the first position whose reduced cost is negative;
+/// each inactive slot then takes the first position still
+/// unassigned, in slot order.
+fn alps_mt_assign_set_slots(
+    prev: &[AlpsSlot; ALPS_MAX_TOUCHES],
+    red: &[i32; ALPS_MAX_TOUCHES * ALPS_MAX_TOUCHES],
+    npos: usize,
+) -> [i32; ALPS_MAX_TOUCHES] {
+    let mut slots = [-1i32; ALPS_MAX_TOUCHES];
+    let mut w = 0;
+    for (si, s) in prev.iter().enumerate() {
+        if !s.active {
+            continue;
+        }
+        for j in 0..npos {
+            if red[w + j] < 0 {
+                slots[j] = si as i32;
+                break;
+            }
+        }
+        w += npos;
+    }
+    for (si, s) in prev.iter().enumerate() {
+        if s.active {
+            continue;
+        }
+        for slot in slots.iter_mut() {
+            if *slot < 0 {
+                *slot = si as i32;
+                break;
+            }
+        }
+    }
+    slots
+}
+
+/// Assign MT slots to this frame's contacts (Linux
+/// `input_mt_assign_slots` in `input-mt.c`, verbatim port for
+/// the 4-slot case; `alps_report_mt_data` passes dmax 0, so
+/// `mu` is 0 — unbounded). `prev` is the previous frame's
+/// slots, `pos` this frame's contacts (a prefix of length
+/// `npos`). Returns the slot per contact (`-1` where Linux
+/// leaves the contact unassigned).
+fn alps_mt_assign_slots(
+    prev: &[AlpsSlot; ALPS_MAX_TOUCHES],
+    pos: &[AlpsPoint; ALPS_MAX_TOUCHES],
+    npos: usize,
+) -> [i32; ALPS_MAX_TOUCHES] {
+    if npos == 0 {
+        return [-1i32; ALPS_MAX_TOUCHES];
+    }
+    let mu = 0;
+    let mut red = [0i32; ALPS_MAX_TOUCHES * ALPS_MAX_TOUCHES];
+    let nrc = alps_mt_assign_set_matrix(prev, pos, npos, mu, &mut red);
+    alps_mt_assign_find_reduced_matrix(&mut red, npos, nrc / npos, nrc, mu);
+    alps_mt_assign_set_slots(prev, &red, npos)
 }
 
 /// v7 packet ids (Linux `enum V7_PACKET_ID`, `alps.h`).

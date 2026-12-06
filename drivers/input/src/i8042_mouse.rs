@@ -3081,8 +3081,15 @@ fn emit_decoded(alps: &mut AlpsState, decoded: alps::AlpsDecode, out: &mut AlpsE
 /// buttons. A synthetic tap-and-drag lift frame
 /// (`AlpsFields::synthetic_lift`) reports position/pressure
 /// only, no button edges.
+///
+/// Slot identity comes from the decoder's slot table
+/// (`AlpsFields::tracking_ids` / `released_ids`, Linux
+/// `input_mt_report_slot_state` / `input_mt_drop_unused`): a
+/// live slot reports its tracking id, a slot whose contact
+/// vanished reports the Up with the id of the contact that
+/// ended. The tracking id is never the slot index — a finger
+/// landing on a reused slot gets a fresh id.
 fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
-    let live = (f.fingers as usize).min(4);
     let mut updates: [MtContactUpdate; 8] = [MtContactUpdate {
         slot: 0,
         active: false,
@@ -3095,9 +3102,15 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
     let mut n_updates = 0usize;
     for slot in 0..4 {
         let was_live = alps.prev_slots & (1 << slot) != 0;
-        let is_live = slot < live;
+        // Liveness comes from the decoder's slot table, not
+        // the finger count: a v7 MULTI packet reports 3–6
+        // fingers but only two slot positions, and the
+        // best-match assignment can leave slot 0 free while a
+        // higher slot stays live.
+        let is_live = f.tracking_ids[slot].is_some();
         if is_live {
             let (x, y) = (f.mt[slot].x, f.mt[slot].y);
+            let id = f.tracking_ids[slot].unwrap_or(slot as i32);
             let state = if was_live {
                 TouchState::Move
             } else {
@@ -3105,8 +3118,8 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
             };
             out.push(InputEvent::Touch(TouchEvent {
                 slot: slot as u8,
-                tracking_id: Some(slot as i32),
-                id: slot as u16,
+                tracking_id: Some(id),
+                id: id as u16,
                 x,
                 y,
                 pressure: f.pressure,
@@ -3116,7 +3129,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
             updates[n_updates] = MtContactUpdate {
                 slot,
                 active: true,
-                tracking_id: slot as i32,
+                tracking_id: id,
                 x,
                 y,
                 pressure: Some(f.pressure),
@@ -3124,11 +3137,15 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
             };
             n_updates += 1;
         } else if was_live {
+            // Release synthesis: the Up carries the id of the
+            // contact that ended and the last reported
+            // position — Linux reports no position on a lift.
             let (x, y) = alps.prev_pos[slot];
+            let id = f.released_ids[slot];
             out.push(InputEvent::Touch(TouchEvent {
                 slot: slot as u8,
-                tracking_id: Some(slot as i32),
-                id: slot as u16,
+                tracking_id: id,
+                id: id.unwrap_or(slot as i32) as u16,
                 x,
                 y,
                 pressure: 0,
@@ -3148,20 +3165,24 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
     }
     // Previous-frame slot mask for the next report.
     let mut mask = 0u8;
-    for slot in 0..live {
-        mask |= 1 << slot;
+    for slot in 0..4 {
+        if f.tracking_ids[slot].is_some() {
+            mask |= 1 << slot;
+        }
     }
     alps.prev_slots = mask;
 
-    // Single-touch compatibility axes follow slot 0.
-    if live > 0 {
+    // Single-touch compatibility axes follow the oldest live
+    // contact (`f.st`, set by the decoder's slot table — Linux
+    // `input_mt_report_pointer_emulation`).
+    if f.tracking_ids.iter().any(|id| id.is_some()) {
         out.push(InputEvent::Absolute(AbsoluteEvent {
             axis: abs::ABS_X,
-            value: f.mt[0].x,
+            value: f.st.x,
         }));
         out.push(InputEvent::Absolute(AbsoluteEvent {
             axis: abs::ABS_Y,
-            value: f.mt[0].y,
+            value: f.st.y,
         }));
         out.push(InputEvent::Absolute(AbsoluteEvent {
             axis: abs::ABS_PRESSURE,
