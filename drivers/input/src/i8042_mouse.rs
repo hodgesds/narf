@@ -157,7 +157,13 @@
 //! A negotiated Synaptics pad reports absolute finger position
 //! (`ABS_X` / `ABS_Y` / `ABS_PRESSURE` + `BTN_TOUCH`, Linux
 //! `synaptics_process_packet` semantics: BTN_TOUCH hysteresis
-//! `z > 30` on / `z < 25` off, X/Y only when `z > 0 && x > 1`).
+//! `z > 30` on / `z < 25` off, X/Y only when `z > 0 && x > 1`)
+//! plus the full button set (Linux `synaptics_report_buttons`):
+//! ClickPad primary as BTN_LEFT, middle button, four-button
+//! BTN_FORWARD/BTN_BACK, extended `BTN_0+i`, ForcePad press
+//! (50 ms hold → BTN_LEFT), and scroll pulses (one BTN_BACK /
+//! BTN_FORWARD pulse pair per ±4 of accumulated `w == 2`
+//! delta, with no position on a scroll packet).
 //! On AGM pads (`SYN_CAP_ADV_GESTURE`) the `w == 2` packets feed
 //! the second-contact state and each SGM packet reports two
 //! semi-MT slots (Linux `synaptics_report_semi_mt_data`: min/max
@@ -174,7 +180,7 @@
 //! position is published via `set_cursor_abs_px` so the kernel
 //! cursor sits at the true finger position.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU64, AtomicU8, Ordering};
 
 use narf_arch::x86_64::io_port::{inb, outb};
 use narf_input::{
@@ -246,6 +252,18 @@ pub struct State {
     /// bit2=middle, bit3=side/4th, bit4=extra/5th), so evdev
     /// `EV_KEY` events are emitted only on press/release edges.
     prev_buttons: AtomicU8,
+    /// Last reported Synaptics absolute-button bitmask, edge-only
+    /// like `prev_buttons` but for the absolute path (Linux
+    /// `synaptics_report_buttons`): bit0=left, bit1=right,
+    /// bit2=middle, bit3=forward(up), bit4=back(down),
+    /// bits 5..=12=`BTN_0`..=`BTN_7`. The relative path keeps its
+    /// own `prev_buttons`; the MT paths track left/right/middle
+    /// in `MtEvdevState` and only read bits 3..=12 from here.
+    syn_prev_buttons: AtomicU16,
+    /// Accumulated Synaptics scroll delta (Linux `priv->scroll`):
+    /// `w == 2` scroll packets add their signed delta; every
+    /// ±4 emits one `BTN_BACK`/`BTN_FORWARD` pulse pair.
+    syn_scroll: AtomicI32,
     /// Last finger-down absolute position in scanout pixels (for the
     /// legacy relative bridge); `i32::MIN` = no sample yet.
     prev_abs_px: AtomicI32,
@@ -289,6 +307,8 @@ impl State {
             rel_wheel_acc: AtomicI32::new(0),
             rel_hwheel_acc: AtomicI32::new(0),
             prev_buttons: AtomicU8::new(0),
+            syn_prev_buttons: AtomicU16::new(0),
+            syn_scroll: AtomicI32::new(0),
             prev_abs_px: AtomicI32::new(i32::MIN),
             prev_abs_py: AtomicI32::new(i32::MIN),
             touch_pressed: core::sync::atomic::AtomicBool::new(false),
@@ -554,6 +574,14 @@ static ELANTECH_TRACKING: narf_lib::sync::IrqSafeSpinLock<psmouse::Ps2SlotTracki
 static ELANTECH_MT: narf_lib::sync::IrqSafeSpinLock<Option<MtEvdevState>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
 
+/// ForcePad press state for the negotiated Synaptics pad
+/// (Linux `priv->press` / `priv->report_press` /
+/// `priv->press_start`); updated once per NEWABS packet by the
+/// button resolver, reset by `__reset_for_test` / `resume()`.
+/// Only ever taken on the IRQ/test feed path, so IRQ context is
+/// safe.
+static SYNAPTICS_FORCEP: narf_lib::sync::IrqSafeSpinLock<psmouse::SynapticsForcePadState> =
+    narf_lib::sync::IrqSafeSpinLock::new(psmouse::SynapticsForcePadState::new());
 /// Synaptics AGM decode state (second-contact position + finger
 /// count from `w == 2` packets). Only ever taken on the IRQ/test
 /// feed path, so IRQ context is safe.
@@ -1796,8 +1824,36 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
             },
         );
         caps.add_key(key::BTN_LEFT);
-        caps.add_key(key::BTN_RIGHT);
+        // Linux `set_input_params`: a ClickPad reports only the
+        // left button; otherwise the middle button rides when the
+        // pad has one. Forward/back ride when the pad has four
+        // buttons or a middle button (the middle-button `w == 2`
+        // packets are the scroll source), and `BTN_0+i` ride for
+        // each extended button unless they belong to the
+        // trackstick. `INPUT_PROP_BUTTONPAD` marks the clickpad;
+        // TOPBUTTONPAD needs the PNP-ID match in issue #2841.
+        let clickpad = psmouse::syn_cap_clickpad(psmouse::synaptics_ext_cap_0c());
+        if !clickpad {
+            caps.add_key(key::BTN_RIGHT);
+            if psmouse::syn_cap_middle_button(psmouse::synaptics_capabilities()) {
+                caps.add_key(key::BTN_MIDDLE);
+            }
+        }
         caps.add_key(key::BTN_TOUCH);
+        if psmouse::syn_cap_four_button(psmouse::synaptics_capabilities())
+            || psmouse::syn_cap_middle_button(psmouse::synaptics_capabilities())
+        {
+            caps.add_key(key::BTN_FORWARD);
+            caps.add_key(key::BTN_BACK);
+        }
+        if !psmouse::syn_cap_ext_buttons_stick(psmouse::synaptics_ext_cap_10()) {
+            for i in 0..psmouse::syn_cap_multi_button_no(psmouse::synaptics_ext_cap()) {
+                caps.add_key(key::BTN_0 + i as u16);
+            }
+        }
+        if clickpad {
+            caps.add_prop(prop::BUTTONPAD);
+        }
         if psmouse::syn_cap_image_sensor(psmouse::synaptics_ext_cap_0c())
             || psmouse::syn_cap_adv_gesture(psmouse::synaptics_ext_cap_0c())
         {
@@ -2219,6 +2275,9 @@ pub(crate) fn resume() {
     STATE.rel_wheel_acc.store(0, Ordering::Release);
     STATE.rel_hwheel_acc.store(0, Ordering::Release);
     STATE.prev_buttons.store(0, Ordering::Release);
+    STATE.syn_prev_buttons.store(0, Ordering::Release);
+    STATE.syn_scroll.store(0, Ordering::Release);
+    *SYNAPTICS_FORCEP.lock() = psmouse::SynapticsForcePadState::new();
     STATE.prev_abs_px.store(i32::MIN, Ordering::Release);
     STATE.prev_abs_py.store(i32::MIN, Ordering::Release);
     STATE.touch_pressed.store(false, Ordering::Release);
@@ -2299,6 +2358,9 @@ fn drop_stale_registration() {
     STATE.rel_wheel_acc.store(0, Ordering::Release);
     STATE.rel_hwheel_acc.store(0, Ordering::Release);
     STATE.prev_buttons.store(0, Ordering::Release);
+    STATE.syn_prev_buttons.store(0, Ordering::Release);
+    STATE.syn_scroll.store(0, Ordering::Release);
+    *SYNAPTICS_FORCEP.lock() = psmouse::SynapticsForcePadState::new();
     STATE.initialized.store(false, Ordering::Release);
     reset_recovery_state();
 }
@@ -2554,15 +2616,116 @@ fn dispatch_packet_to_evdev(dx: i32, dy: i32, wheel: i32, hwheel: i32, buttons: 
     dispatch_pointer_wheel_to_node(node_ref, dx, dy, wheel, hwheel, &changes[..n]);
 }
 
+/// Edge-tracked button changes for one resolved Synaptics
+/// packet (Linux `synaptics_report_buttons`): left, right,
+/// middle, forward(up), back(down), and the extended buttons
+/// (`BTN_0+i` from `ext_states`), each reported only on a
+/// press/release edge against `STATE.syn_prev_buttons` (bit0
+/// left, bit1 right, bit2 middle, bit3 forward, bit4 back, bits
+/// 5..=12 `BTN_0`..=`BTN_7`). Returns the changes and their
+/// count; the single-finger path reports all of them, the MT
+/// paths report only forward/back/ext (their `MtEvdevState`
+/// owns left/right/middle).
+fn synaptics_button_changes(
+    hw: &psmouse::SynapticsHwState,
+    ext_states: &[bool; 8],
+) -> ([(u16, bool); 13], usize) {
+    let mut cur: u16 = (hw.left as u16)
+        | ((hw.right as u16) << 1)
+        | ((hw.middle as u16) << 2)
+        | ((hw.up as u16) << 3)
+        | ((hw.down as u16) << 4);
+    for (i, &pressed) in ext_states.iter().enumerate() {
+        if pressed {
+            cur |= 1 << (5 + i);
+        }
+    }
+    let prev = STATE.syn_prev_buttons.swap(cur, Ordering::AcqRel);
+    let changed = cur ^ prev;
+    const CODES: [u16; 13] = [
+        key::BTN_LEFT,
+        key::BTN_RIGHT,
+        key::BTN_MIDDLE,
+        key::BTN_FORWARD,
+        key::BTN_BACK,
+        key::BTN_0,
+        key::BTN_1,
+        key::BTN_2,
+        key::BTN_3,
+        key::BTN_4,
+        key::BTN_5,
+        key::BTN_6,
+        key::BTN_7,
+    ];
+    let mut changes: [(u16, bool); 13] = [(0, false); 13];
+    let mut n = 0;
+    for (bit, &code) in CODES.iter().enumerate() {
+        if changed & (1 << bit) != 0 {
+            changes[n] = (code, cur & (1 << bit) != 0);
+            n += 1;
+        }
+    }
+    (changes, n)
+}
+
+/// Emit scroll pulses for one accumulated scroll step (Linux
+/// `synaptics_process_packet`: each +4 of accumulator is a
+/// `BTN_BACK` pulse, each -4 a `BTN_FORWARD` pulse; a pulse
+/// reports the button's complement, syncs, then restores the
+/// button's state and syncs again).
+fn dispatch_synaptics_scroll_pulses(
+    node: &DeviceNode,
+    back_pulses: u32,
+    forward_pulses: u32,
+    down: bool,
+    up: bool,
+) {
+    let now = narf_time::monotonic_ns();
+    for _ in 0..back_pulses {
+        node.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code: key::BTN_BACK,
+            value: if !down { 1 } else { 0 },
+        });
+        node.dispatch(EvdevEvent::syn_report(now));
+        node.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code: key::BTN_BACK,
+            value: if down { 1 } else { 0 },
+        });
+        node.dispatch(EvdevEvent::syn_report(now));
+    }
+    for _ in 0..forward_pulses {
+        node.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code: key::BTN_FORWARD,
+            value: if !up { 1 } else { 0 },
+        });
+        node.dispatch(EvdevEvent::syn_report(now));
+        node.dispatch(EvdevEvent {
+            time: now,
+            type_: EventType::Key,
+            code: key::BTN_FORWARD,
+            value: if up { 1 } else { 0 },
+        });
+        node.dispatch(EvdevEvent::syn_report(now));
+    }
+}
+
 /// Route a decoded Synaptics absolute packet to the evdev node
 /// as one frame: ABS_X/ABS_Y (when `moved`), ABS_PRESSURE,
-/// BTN_TOUCH on hysteresis edges, BTN_LEFT/RIGHT on press/release
-/// edges, one SYN_REPORT (via `dispatch_synaptics_abs_to_node`).
+/// BTN_TOUCH on hysteresis edges, the caller-computed button
+/// edge changes, one SYN_REPORT (via
+/// `dispatch_synaptics_abs_to_node`).
 fn dispatch_absolute_to_evdev(
     hw: &psmouse::SynapticsHwState,
     y_inv: i32,
     moved: bool,
     touch: Option<bool>,
+    btn_changes: &[(u16, bool)],
 ) {
     let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
     if raw.is_null() {
@@ -2574,19 +2737,6 @@ fn dispatch_absolute_to_evdev(
     // pointee outlives this borrow. Non-null checked just above.
     let node_ref: &DeviceNode = unsafe { &*raw };
 
-    let cur_btn = (if hw.left { 0x01 } else { 0 }) | (if hw.right { 0x02 } else { 0 });
-    let prev_btn = STATE.prev_buttons.swap(cur_btn, Ordering::AcqRel);
-    let changed = cur_btn ^ prev_btn;
-    let mut changes: [(u16, bool); 2] = [(0, false); 2];
-    let mut n = 0;
-    if changed & 0x01 != 0 {
-        changes[n] = (key::BTN_LEFT, cur_btn & 0x01 != 0);
-        n += 1;
-    }
-    if changed & 0x02 != 0 {
-        changes[n] = (key::BTN_RIGHT, cur_btn & 0x02 != 0);
-        n += 1;
-    }
     dispatch_synaptics_abs_to_node(
         node_ref,
         hw.x,
@@ -2594,7 +2744,7 @@ fn dispatch_absolute_to_evdev(
         hw.z as i32,
         moved,
         touch,
-        &changes[..n],
+        btn_changes,
     );
 }
 
@@ -2610,7 +2760,9 @@ fn dispatch_absolute_to_evdev(
 /// MT slots carry the min/max corners, and the frame tail carries
 /// the SGM contact's `ABS_X`/`ABS_Y` (not the min corner),
 /// `BTN_TOUCH` from the `z` hysteresis, the frame `ABS_PRESSURE`,
-/// and the tool keys. A no-change frame emits nothing on evdev.
+/// and the tool keys. Forward/back and the extended buttons ride
+/// before the frame (Linux `synaptics_report_buttons`), covered by
+/// the frame's `SYN_REPORT`. A no-change frame emits nothing on evdev.
 ///
 /// Per-slot pressure is not defined by Linux's semi-MT report
 /// (it carries no `ABS_MT_PRESSURE`), so the MT updates carry
@@ -2622,7 +2774,11 @@ fn dispatch_absolute_to_evdev(
 /// `input_mt_new_trkid`, held in
 /// `SYNAPTICS_SEMI_MT_TRACKING`), so a finger landing on a
 /// reused slot never reuses the previous finger's id.
-fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
+fn dispatch_synaptics_semi_mt(
+    hw: &psmouse::SynapticsHwState,
+    num_fingers: u8,
+    ext_states: &[bool; 8],
+) {
     let agm = SYNAPTICS_AGM.lock().agm;
     let slots = psmouse::synaptics_semi_mt_slots(hw, &agm, num_fingers);
     let mut tracking = SYNAPTICS_SEMI_MT_TRACKING.lock();
@@ -2703,12 +2859,36 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             distance: None,
         },
     ];
-    mt.dispatch_frame_with_tail(
+    // Forward/back and the extended buttons ride before the frame
+    // so the frame's `SYN_REPORT` covers them (same shape as the
+    // Elantech rocker edges); left/right/middle are owned by the
+    // MT frame. Pressure, tool keys, `BTN_TOUCH` and the primary
+    // position are owned by the tail — they are NOT re-reported
+    // here (the tail is change-gated inside the emitter; a second
+    // push would double-report).
+    let now = narf_time::monotonic_ns();
+    let mut extra_changed = false;
+    let (changes, n) = synaptics_button_changes(hw, ext_states);
+    for &(code, pressed) in &changes[..n] {
+        if code == key::BTN_FORWARD
+            || code == key::BTN_BACK
+            || (key::BTN_0..=key::BTN_7).contains(&code)
+        {
+            node_ref.dispatch(EvdevEvent {
+                time: now,
+                type_: EventType::Key,
+                code,
+                value: if pressed { 1 } else { 0 },
+            });
+            extra_changed = true;
+        }
+    }
+    let emitted = mt.dispatch_frame_with_tail(
         node_ref,
         &updates,
         hw.left,
         hw.right,
-        false,
+        hw.middle,
         Some(MtFrameTail {
             // Frame tail (Linux `synaptics_process_packet`):
             // `ABS_PRESSURE` is the SGM `z`; the tool keys follow
@@ -2739,6 +2919,9 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
             },
         }),
     );
+    if extra_changed && emitted == 0 {
+        node_ref.dispatch(EvdevEvent::syn_report(narf_time::monotonic_ns()));
+    }
 }
 
 /// Route one decoded Synaptics SGM packet on an image-sensor pad:
@@ -2753,6 +2936,9 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
 /// `SYN_REPORT` (Linux syncs once per packet): the MT slots carry
 /// the tracked contacts with per-contact `ABS_MT_PRESSURE`, and
 /// the frame tail carries the `ABS_PRESSURE` and the tool keys.
+/// Forward/back and the extended buttons ride before the frame
+/// (Linux `synaptics_report_buttons`), covered by the frame's
+/// `SYN_REPORT`.
 /// The MT frame owns `ABS_X`/`ABS_Y`/`BTN_TOUCH`/buttons
 /// (`MtEvdevState` wire rules — the oldest live contact, #2837).
 /// A no-change frame emits nothing on evdev.
@@ -2765,7 +2951,11 @@ fn dispatch_synaptics_semi_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
 /// old contact is released first and the new one goes down on the
 /// same slot, so the wire never carries a tracking-id change on a
 /// live slot.
-fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) {
+fn dispatch_synaptics_image_mt(
+    hw: &psmouse::SynapticsHwState,
+    num_fingers: u8,
+    ext_states: &[bool; 8],
+) {
     let agm = SYNAPTICS_AGM.lock().agm;
     let slots = psmouse::synaptics_image_mt_slots(hw, &agm, num_fingers);
     let pressures = psmouse::synaptics_image_mt_pressures(hw, &agm);
@@ -2963,12 +3153,36 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
     // before IRQ 12 is armed; the Arc is held alive in `MOUSE_EVDEV_NODE`,
     // so the pointee outlives this borrow. Non-null checked just above.
     let node_ref: &DeviceNode = unsafe { &*raw };
-    mt.dispatch_frame_with_tail(
+    // Forward/back and the extended buttons ride before the frame
+    // so the frame's `SYN_REPORT` covers them (same shape as the
+    // Elantech rocker edges); left/right/middle are owned by the
+    // MT frame. Pressure, tool keys, `BTN_TOUCH` and the primary
+    // position are owned by the tail — they are NOT re-reported
+    // here (the tail is change-gated inside the emitter; a second
+    // push would double-report).
+    let now = narf_time::monotonic_ns();
+    let mut extra_changed = false;
+    let (changes, n) = synaptics_button_changes(hw, ext_states);
+    for &(code, pressed) in &changes[..n] {
+        if code == key::BTN_FORWARD
+            || code == key::BTN_BACK
+            || (key::BTN_0..=key::BTN_7).contains(&code)
+        {
+            node_ref.dispatch(EvdevEvent {
+                time: now,
+                type_: EventType::Key,
+                code,
+                value: if pressed { 1 } else { 0 },
+            });
+            extra_changed = true;
+        }
+    }
+    let emitted = mt.dispatch_frame_with_tail(
         node_ref,
         &updates[..n_updates],
         hw.left,
         hw.right,
-        false,
+        hw.middle,
         Some(MtFrameTail {
             // Frame tail (Linux's pointer-emulation + finger-count
             // tail, in the same frame): `ABS_PRESSURE` from the
@@ -2984,6 +3198,9 @@ fn dispatch_synaptics_image_mt(hw: &psmouse::SynapticsHwState, num_fingers: u8) 
             primary: None,
         }),
     );
+    if extra_changed && emitted == 0 {
+        node_ref.dispatch(EvdevEvent::syn_report(narf_time::monotonic_ns()));
+    }
 }
 
 /// Map an absolute sample onto the on-screen pixel `span` of its
@@ -3013,7 +3230,7 @@ fn decode_absolute_packet() {
         pkt_type = psmouse::synaptics_detect_pkt_type(&buf);
         STATE.syn_pkt_type.store(pkt_type as u8, Ordering::Release);
     }
-    let hw = match pkt_type {
+    let mut hw = match pkt_type {
         psmouse::SynapticsPktType::OldAbs => psmouse::decode_synaptics_oldabs(&buf),
         _ => psmouse::decode_synaptics_newabs(&buf),
     };
@@ -3032,6 +3249,62 @@ fn decode_absolute_packet() {
         narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    // Button resolution (Linux `synaptics_parse_hw_state`,
+    // NEWABS branch): clickpad primary, middle button, four
+    // buttons, extended buttons, ForcePad press state. OLDABS
+    // packets keep the raw left/right decode — Linux's OLDABS
+    // branch reports nothing else.
+    let caps = psmouse::SynapticsButtonCaps {
+        capabilities: psmouse::synaptics_capabilities(),
+        ext_cap: psmouse::synaptics_ext_cap(),
+        ext_cap_0c: psmouse::synaptics_ext_cap_0c(),
+        ext_cap_10: psmouse::synaptics_ext_cap_10(),
+        identity: psmouse::synaptics_identity(),
+        is_forcepad: psmouse::synaptics_is_forcepad(),
+    };
+    if pkt_type != psmouse::SynapticsPktType::OldAbs {
+        let mut forcepad = SYNAPTICS_FORCEP.lock();
+        psmouse::synaptics_resolve_buttons(
+            &buf,
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            narf_time::monotonic_ns(),
+        );
+    }
+    let ext_states = psmouse::synaptics_ext_button_states(
+        hw.ext_buttons,
+        caps.ext_cap,
+        caps.ext_cap_10,
+        caps.identity,
+        (buf[0] ^ buf[3]) & 0x02 != 0,
+    );
+    // Scroll packets (Linux `synaptics_process_packet`): a
+    // middle-button `w == 2` packet carries only a scroll delta —
+    // accumulate it and emit one BTN_BACK pulse per +4, one
+    // BTN_FORWARD pulse per -4, then return without position or
+    // other buttons. Image-sensor pads never scroll (Linux
+    // returns from `synaptics_image_sensor_process` first).
+    if hw.scroll != 0 && !psmouse::syn_cap_image_sensor(caps.ext_cap_0c) {
+        let acc = STATE
+            .syn_scroll
+            .fetch_add(hw.scroll as i32, Ordering::AcqRel)
+            + hw.scroll as i32;
+        let (back, forward, rest) = psmouse::synaptics_scroll_pulses(acc);
+        STATE.syn_scroll.store(rest, Ordering::Release);
+        if back + forward > 0 {
+            let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
+            if !raw.is_null() {
+                // SAFETY: same node-lifetime argument as the
+                // dispatchers below — the Arc is held alive in
+                // `MOUSE_EVDEV_NODE`.
+                let node_ref: &DeviceNode = unsafe { &*raw };
+                dispatch_synaptics_scroll_pulses(node_ref, back, forward, hw.down, hw.up);
+            }
+        }
+        narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     // X/Y are reported only for a real finger (Linux:
     // `hw.z > 0 && hw.x > 1`); pressure, touch and buttons are
     // reported on every packet.
@@ -3047,7 +3320,7 @@ fn decode_absolute_packet() {
         // still runs on the SGM position.
         let num_fingers =
             psmouse::synaptics_image_sensor_num_fingers(&hw, SYNAPTICS_AGM.lock().agm_count);
-        dispatch_synaptics_image_mt(&hw, num_fingers);
+        dispatch_synaptics_image_mt(&hw, num_fingers, &ext_states);
     } else if psmouse::syn_cap_adv_gesture(psmouse::synaptics_ext_cap_0c()) {
         // AGM pad: the SGM packet reports both contacts as two
         // semi-MT slots (Linux `synaptics_report_semi_mt_data`).
@@ -3063,9 +3336,9 @@ fn decode_absolute_packet() {
         // needed — only the routing changes.
         let num_fingers = psmouse::synaptics_num_fingers(&hw, psmouse::synaptics_capabilities());
         if psmouse::synaptics_cr48_profile_sensor() {
-            dispatch_synaptics_image_mt(&hw, num_fingers);
+            dispatch_synaptics_image_mt(&hw, num_fingers, &ext_states);
         } else {
-            dispatch_synaptics_semi_mt(&hw, num_fingers);
+            dispatch_synaptics_semi_mt(&hw, num_fingers, &ext_states);
         }
     } else {
         // BTN_TOUCH hysteresis: asserts when `z > 30`, releases
@@ -3086,7 +3359,8 @@ fn decode_absolute_packet() {
             None
         };
 
-        dispatch_absolute_to_evdev(&hw, y_inv, moved, touch_change);
+        let (changes, n) = synaptics_button_changes(&hw, &ext_states);
+        dispatch_absolute_to_evdev(&hw, y_inv, moved, touch_change, &changes[..n]);
     }
     narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
 
@@ -3694,6 +3968,8 @@ pub fn __reset_for_test() {
     STATE.rel_wheel_acc.store(0, Ordering::Release);
     STATE.rel_hwheel_acc.store(0, Ordering::Release);
     STATE.prev_buttons.store(0, Ordering::Release);
+    STATE.syn_prev_buttons.store(0, Ordering::Release);
+    STATE.syn_scroll.store(0, Ordering::Release);
     STATE.prev_abs_px.store(i32::MIN, Ordering::Release);
     STATE.prev_abs_py.store(i32::MIN, Ordering::Release);
     STATE.touch_pressed.store(false, Ordering::Release);
@@ -3713,6 +3989,7 @@ pub fn __reset_for_test() {
     ELANTECH_PREV_BACK.store(false, Ordering::Release);
     *ELANTECH_TRACKING.lock() = psmouse::Ps2SlotTracking::new();
     *ELANTECH_MT.lock() = None;
+    *SYNAPTICS_FORCEP.lock() = psmouse::SynapticsForcePadState::new();
     *SYNAPTICS_AGM.lock() = psmouse::SynapticsAgmState::new();
     *SYNAPTICS_PREV.lock() = [psmouse::SynapticsMtSlot::new(); 2];
     *SYNAPTICS_SEMI_MT_TRACKING.lock() = psmouse::Ps2SlotTracking::new();

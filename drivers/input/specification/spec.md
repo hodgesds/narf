@@ -26,10 +26,6 @@ Without an IRQ, the pump waits 16 ms between report attempts. Existing bounded
 bus-error backoff/reset behavior and its immediate recovery retry remain intact.
 The no-IRQ fallback is a NARF extension: Linux rejects a missing client IRQ.
 
-Elantech PS/2 button contract (issue #2839, Linux v7.4-rc5
-`drivers/input/mouse/elantech.c` / `elantech.h`): the v1 rocker reports
-`BTN_FORWARD`/`BTN_BACK` from packet byte 0 bits 6/7 only on firmware below
-`0x020000` with capabilities byte 0 bit 2 (`ETP_CAP_HAS_ROCKER`) set — above
 that the bits are finger count — and the keys are advertised under the same
 gate; the middle button (`BTN_MIDDLE`, packet byte 0 bit 2 via
 `psmouse_report_standard_buttons` on v2/v3/v4 non-buttonpad packets) is
@@ -40,6 +36,29 @@ pad; on a buttonpad (hw v3/v4) both buttons map to `BTN_LEFT` in the event
 stream and `BTN_RIGHT` is cleared from the advertised keys. The v1 middle
 bit is deliberately not reported: it is the p3 parity bit, and aliasing it
 would flicker a middle press on every other packet.
+
+Synaptics PS/2 button reporting (issue #2838, Linux v7.4-rc5
+`drivers/input/mouse/synaptics.c::{synaptics_parse_hw_state,synaptics_parse_ext_buttons,synaptics_report_ext_buttons,synaptics_report_buttons,synaptics_process_packet,set_input_params}`):
+the NEWABS packet decode resolves the click bit `(buf[0] ^ buf[3]) & 0x01`
+as the primary on ClickPads (BTN_LEFT), as BTN_MIDDLE on middle-button pads
+(with `w == 2` packets carrying a signed scroll delta in `buf[1]`), and the
+four-button up/down ride on the `(buf[0] ^ buf[3])` bits 0/1 as BTN_FORWARD /
+BTN_BACK. Extended buttons decode from bytes 4/5 when the multi-button count
+is nonzero and the ExtBit `(buf[0] ^ buf[3]) & 0x02` is set, reporting
+`BTN_0+i` interleaved (`BTN_0 + 2i` from the low half, `BTN_1 + 2i` from the
+high half); FW 8.1/8.2 (identity `0x801`/`0x802`) report them only with the
+ExtBit set, and ext-buttons-stick pads report none on the pad (their buttons
+belong to the trackstick pass-through, issue #2845). ForcePad primary is a
+50 ms press hold (`z == 0` clears, `w >= 4` + click bit arms, report after
+50 ms, latched until liftoff). Scroll deltas accumulate and emit one
+BTN_BACK pulse per +4 and one BTN_FORWARD pulse per -4, each pulse a
+press/release pair around its own sync, with no position or other buttons
+on a scroll packet. Evdev caps follow `set_input_params`: ClickPads advertise
+only BTN_LEFT (+ `INPUT_PROP_BUTTONPAD`), middle-button pads add BTN_MIDDLE
+and BTN_FORWARD/BACK, four-button pads add BTN_FORWARD/BACK, and `BTN_0+i`
+are advertised per the multi-button count unless ext-buttons-stick.
+ForcePad detection comes from the PNP-ID match (issue #2841); the
+state machine is implemented and fixture-tested.
 
 PS/2 Synaptics PNP/DMI quirks (issue #2841, Linux v7.4-rc5
 `drivers/input/mouse/synaptics.c` / `psmouse-base.c` /

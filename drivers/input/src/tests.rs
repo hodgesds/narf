@@ -13530,9 +13530,13 @@ mod psmouse_smokes {
         elantech_has_middle_button, elantech_hw_version, elantech_info, elantech_is_debounce_v2,
         elantech_is_signature_valid, elantech_needs_reenable, elantech_new_ic_smbus_host_notify,
         elantech_packet_check_v1, elantech_packet_check_v2, elantech_packet_check_v3,
-        elantech_packet_check_v4, negotiate_protocol, synaptics_invert_y, synaptics_validate_byte,
-        ElantechPacket, ElantechState, NegotiateMode, Ps2Transport, PsmouseHardware,
-        PsmouseProtocol, PsmouseRecovery, PsmouseState, RecoveryRequest, SynapticsPktType,
+        elantech_packet_check_v4, negotiate_protocol, syn_cap_clickpad, syn_cap_four_button,
+        syn_cap_middle_button, synaptics_ext_button_states, synaptics_forcepad_left,
+        synaptics_invert_y, synaptics_parse_ext_buttons, synaptics_resolve_buttons,
+        synaptics_scroll_pulses, synaptics_validate_byte, ElantechPacket, ElantechState,
+        NegotiateMode, Ps2Transport, PsmouseHardware, PsmouseProtocol, PsmouseRecovery,
+        PsmouseState, RecoveryRequest, SynapticsButtonCaps, SynapticsForcePadState,
+        SynapticsPktType,
     };
 
     /// Fake PS/2 device: records every byte sent, replays canned
@@ -14640,6 +14644,285 @@ mod psmouse_smokes {
         TestResult::Pass
     }
     kernel_test_in!("drivers/input/psmouse", smoke_synaptics_oldabs_decode);
+
+    // Synaptics button resolution (Linux `synaptics_parse_hw_state`,
+    // NEWABS branch): the click bit `(b0 ^ b3) & 0x01` is the
+    // primary on a ClickPad, the middle button on a middle-button
+    // pad, and the four-button up; `(b0 ^ b3) & 0x02` is the
+    // four-button down and the ext-button gate. Base packet is
+    // the NEWABS vector above (x=1000, y=2000, z=50, w=1).
+    fn smoke_synaptics_buttons_clickpad_middle_four() -> TestResult {
+        let mut forcepad = SynapticsForcePadState::new();
+        // ClickPad: b0 bit 0 clear, b3 bit 0 set → click bit set
+        // → BTN_LEFT, even though the raw decode says left clear.
+        let caps = SynapticsButtonCaps {
+            ext_cap_0c: 1 << 20,
+            ..SynapticsButtonCaps::new()
+        };
+        let mut hw = decode_synaptics_newabs(&[0x80, 0x73, 50, 0xC5, 0xE8, 0xD0]);
+        if hw.left {
+            return TestResult::Fail("raw NEWABS decode must not set left here");
+        }
+        synaptics_resolve_buttons(
+            &[0x80, 0x73, 50, 0xC5, 0xE8, 0xD0],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if !hw.left || hw.middle || hw.up || hw.down {
+            return TestResult::Fail("clickpad click bit must report left only");
+        }
+        // Click bit clear → left released.
+        let mut hw = decode_synaptics_newabs(&[0x80, 0x73, 50, 0xC4, 0xE8, 0xD0]);
+        synaptics_resolve_buttons(
+            &[0x80, 0x73, 50, 0xC4, 0xE8, 0xD0],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if hw.left {
+            return TestResult::Fail("clickpad click bit clear must release left");
+        }
+        if !syn_cap_clickpad(caps.ext_cap_0c) {
+            return TestResult::Fail("clickpad cap bit 20 must decode");
+        }
+        // Middle-button pad: the same click bit is BTN_MIDDLE
+        // and the raw left bit stays the physical left button.
+        let caps = SynapticsButtonCaps {
+            capabilities: 1 << 18,
+            ..SynapticsButtonCaps::new()
+        };
+        let mut hw = decode_synaptics_newabs(&[0x80, 0x73, 50, 0xC5, 0xE8, 0xD0]);
+        synaptics_resolve_buttons(
+            &[0x80, 0x73, 50, 0xC5, 0xE8, 0xD0],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if !hw.middle || hw.left {
+            return TestResult::Fail("middle-button click bit must report middle, not left");
+        }
+        let mut hw = decode_synaptics_newabs(&[0x81, 0x73, 50, 0xC4, 0xE8, 0xD0]);
+        synaptics_resolve_buttons(
+            &[0x81, 0x73, 50, 0xC4, 0xE8, 0xD0],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if !hw.left || hw.middle {
+            return TestResult::Fail("middle-button pad left bit must report left only");
+        }
+        if !syn_cap_middle_button(caps.capabilities) {
+            return TestResult::Fail("middle-button cap bit 18 must decode");
+        }
+        // Four-button pad: click bit is up (BTN_FORWARD),
+        // bit 1 of the XOR is down (BTN_BACK).
+        let caps = SynapticsButtonCaps {
+            capabilities: 1 << 3,
+            ..SynapticsButtonCaps::new()
+        };
+        let mut hw = decode_synaptics_newabs(&[0x80, 0x73, 50, 0xC5, 0xE8, 0xD0]);
+        synaptics_resolve_buttons(
+            &[0x80, 0x73, 50, 0xC5, 0xE8, 0xD0],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if !hw.up || hw.down {
+            return TestResult::Fail("four-button click bit must report up only");
+        }
+        let mut hw = decode_synaptics_newabs(&[0x80, 0x73, 50, 0xC6, 0xE8, 0xD0]);
+        synaptics_resolve_buttons(
+            &[0x80, 0x73, 50, 0xC6, 0xE8, 0xD0],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if hw.up || !hw.down {
+            return TestResult::Fail("four-button XOR bit 1 must report down only");
+        }
+        if !syn_cap_four_button(caps.capabilities) {
+            return TestResult::Fail("four-button cap bit 3 must decode");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/psmouse",
+        smoke_synaptics_buttons_clickpad_middle_four
+    );
+
+    // Extended buttons (Linux `synaptics_parse_ext_buttons` +
+    // `synaptics_report_ext_buttons`): 4 buttons pack as
+    // `ext_bits = 2`, `BTN_0`/`BTN_2` from byte 4 bits 0/1 and
+    // `BTN_1`/`BTN_3` from byte 5 bits 0/1 (interleaved).
+    fn smoke_synaptics_buttons_ext() -> TestResult {
+        let ext_cap = 4u32 << 12;
+        // b4=0x05, b5=0x03, ExtBit set (b3 bit 1): packed
+        // 0x0D → BTN_0, BTN_1, BTN_3 pressed, BTN_2 released.
+        let packed = synaptics_parse_ext_buttons(&[0x80, 0x73, 50, 0xC6, 0x05, 0x03], ext_cap);
+        if packed != 0x0D {
+            return TestResult::Fail("ext buttons must pack to 0x0D");
+        }
+        let states = synaptics_ext_button_states(packed, ext_cap, 0, 0, true);
+        if !states[0] || !states[1] || states[2] || !states[3] {
+            return TestResult::Fail("ext button interleave must be BTN_0/1/3");
+        }
+        if states[4..].iter().any(|&s| s) {
+            return TestResult::Fail("only 4 ext buttons may report");
+        }
+        // The ExtBit gate lives in the resolver, not here: a
+        // packet with ExtBit clear parses to no ext buttons.
+        let caps = SynapticsButtonCaps {
+            ext_cap,
+            ..SynapticsButtonCaps::new()
+        };
+        let mut forcepad = SynapticsForcePadState::new();
+        let mut hw = decode_synaptics_newabs(&[0x80, 0x73, 50, 0xC4, 0x05, 0x03]);
+        synaptics_resolve_buttons(
+            &[0x80, 0x73, 50, 0xC4, 0x05, 0x03],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if hw.ext_buttons != 0 {
+            return TestResult::Fail("ExtBit clear must parse no ext buttons");
+        }
+        let mut hw = decode_synaptics_newabs(&[0x80, 0x73, 50, 0xC6, 0x05, 0x03]);
+        synaptics_resolve_buttons(
+            &[0x80, 0x73, 50, 0xC6, 0x05, 0x03],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if hw.ext_buttons != 0x0D {
+            return TestResult::Fail("ExtBit set must parse ext buttons");
+        }
+        // FW 8.1 (identity full 0x801) with ExtBit clear → none,
+        // even with packed bits; with ExtBit set → normal.
+        let identity = (1u32 << 16) | 8;
+        let states = synaptics_ext_button_states(0x0D, ext_cap, 0, identity, false);
+        if states.iter().any(|&s| s) {
+            return TestResult::Fail("FW 8.1 ExtBit clear must report none");
+        }
+        let states = synaptics_ext_button_states(0x0D, ext_cap, 0, identity, true);
+        if !states[0] || !states[1] || states[2] || !states[3] {
+            return TestResult::Fail("FW 8.1 ExtBit set must report normally");
+        }
+        // Ext-buttons-stick → none (trackstick owns them).
+        let states = synaptics_ext_button_states(0x0D, ext_cap, 1 << 16, 0, true);
+        if states.iter().any(|&s| s) {
+            return TestResult::Fail("ext-buttons-stick must report none on the pad");
+        }
+        // No multi-button count → none.
+        let states = synaptics_ext_button_states(0x0D, 0, 0, 0, true);
+        if states.iter().any(|&s| s) {
+            return TestResult::Fail("zero multi-button count must report none");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_synaptics_buttons_ext);
+
+    // ForcePad press state (Linux `synaptics_parse_hw_state`,
+    // `is_forcepad` branch): no contact clears; a qualifying
+    // press (w >= 4 + click bit) only reports after 50 ms; a
+    // sub-threshold press ends the press but keeps a latched
+    // report until liftoff.
+    fn smoke_synaptics_buttons_forcepad() -> TestResult {
+        let mut state = SynapticsForcePadState::new();
+        if synaptics_forcepad_left(&mut state, 0, 0, false, 1_000) {
+            return TestResult::Fail("no contact must not press");
+        }
+        // Press starts at t=1000, still silent at exactly +50 ms.
+        if synaptics_forcepad_left(&mut state, 50, 4, true, 1_000) {
+            return TestResult::Fail("press must not report immediately");
+        }
+        if !state.press || state.report_press {
+            return TestResult::Fail("press must be armed, not reporting");
+        }
+        if synaptics_forcepad_left(&mut state, 50, 4, true, 1_000 + 50_000_000) {
+            return TestResult::Fail("press must not report at exactly 50 ms");
+        }
+        if !synaptics_forcepad_left(&mut state, 50, 4, true, 1_000 + 50_000_001) {
+            return TestResult::Fail("press must report after 50 ms");
+        }
+        // Sub-threshold width ends the press but latches the report.
+        if !synaptics_forcepad_left(&mut state, 50, 3, true, 2_000_000_000) {
+            return TestResult::Fail("latched report must survive a sub-threshold packet");
+        }
+        if state.press {
+            return TestResult::Fail("sub-threshold packet must end the press");
+        }
+        // Liftoff clears the latch.
+        if synaptics_forcepad_left(&mut state, 0, 0, false, 2_000_000_001) {
+            return TestResult::Fail("liftoff must clear the report");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_synaptics_buttons_forcepad);
+
+    // Scroll accumulation (Linux `synaptics_process_packet`):
+    // one BTN_BACK pulse per +4, one BTN_FORWARD pulse per -4,
+    // remainder kept for the next packet.
+    fn smoke_synaptics_buttons_scroll() -> TestResult {
+        if synaptics_scroll_pulses(9) != (2, 0, 1) {
+            return TestResult::Fail("+9 must be 2 back pulses, remainder 1");
+        }
+        if synaptics_scroll_pulses(-9) != (0, 2, -1) {
+            return TestResult::Fail("-9 must be 2 forward pulses, remainder -1");
+        }
+        if synaptics_scroll_pulses(3) != (0, 0, 3) {
+            return TestResult::Fail("+3 must emit nothing");
+        }
+        if synaptics_scroll_pulses(-4) != (0, 1, 0) {
+            return TestResult::Fail("-4 must be 1 forward pulse");
+        }
+        if synaptics_scroll_pulses(0) != (0, 0, 0) {
+            return TestResult::Fail("0 must emit nothing");
+        }
+        // Middle-button `w == 2` packets carry the scroll delta
+        // in buf[1] as a signed byte; the click bit is not the
+        // middle button on a scroll packet.
+        let caps = SynapticsButtonCaps {
+            capabilities: 1 << 18,
+            ..SynapticsButtonCaps::new()
+        };
+        let mut forcepad = SynapticsForcePadState::new();
+        let mut hw = decode_synaptics_newabs(&[0x84, 0x04, 50, 0xC0, 0x00, 0x00]);
+        if hw.w != 2 {
+            return TestResult::Fail("scroll fixture must decode w == 2");
+        }
+        synaptics_resolve_buttons(
+            &[0x84, 0x04, 50, 0xC0, 0x00, 0x00],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if hw.scroll != 4 || hw.middle {
+            return TestResult::Fail("scroll packet must carry delta +4, no middle");
+        }
+        let mut hw = decode_synaptics_newabs(&[0x84, 0xFC, 50, 0xC0, 0x00, 0x00]);
+        synaptics_resolve_buttons(
+            &[0x84, 0xFC, 50, 0xC0, 0x00, 0x00],
+            &mut hw,
+            &caps,
+            &mut forcepad,
+            0,
+        );
+        if hw.scroll != -4 {
+            return TestResult::Fail("scroll packet must carry delta -4");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/psmouse", smoke_synaptics_buttons_scroll);
 
     fn smoke_elantech_signature_and_hw_version() -> TestResult {
         // Signature: a zero major is never Elantech (this is the
@@ -21221,6 +21504,331 @@ fn smoke_synaptics_oldabs_irq_path() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_synaptics_oldabs_irq_path);
 
+/// Register an evdev node for Synaptics IRQ fixtures using the
+/// production `mouse_evdev_caps()` for the given negotiated
+/// hardware, so the button caps under test are the real ones.
+fn synaptics_attach_evdev_with_caps_for_test(
+    hw: &crate::psmouse::SynapticsHw,
+) -> (
+    narf_input::evdev::DeviceId,
+    alloc::sync::Arc<narf_input::evdev::DeviceNode>,
+    narf_input::evdev::Reader,
+) {
+    use narf_input::evdev::ROUTER;
+    crate::i8042_mouse::set_synaptics_absolute_for_test(true);
+    crate::psmouse::set_synaptics_info_for_test(hw);
+    let caps = crate::i8042_mouse::mouse_evdev_caps();
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    crate::i8042_mouse::__set_evdev_node_for_test(&node);
+    (id, node, reader)
+}
+
+fn smoke_synaptics_buttons_clickpad_irq_path() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = synaptics_attach_evdev_with_caps_for_test(&psmouse::SynapticsHw {
+        ext_cap_0c: 1 << 20,
+        newabs: true,
+        ..Default::default()
+    });
+    // ClickPad press: click bit set (b3 bit 0), raw left clear.
+    for b in [0x80u8, 0x73, 50, 0xC5, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    // ClickPad release: click bit clear.
+    for b in [0x80u8, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let ok = has(EventType::Key, key::BTN_LEFT, 1)
+        && has(EventType::Key, key::BTN_LEFT, 0)
+        && has(EventType::Abs, abs::ABS_X, 1000)
+        && !events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_RIGHT)
+        && events.iter().filter(|e| e.type_ == EventType::Syn).count() == 2;
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("clickpad IRQ path must press/release BTN_LEFT, never BTN_RIGHT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_buttons_clickpad_irq_path);
+
+fn smoke_synaptics_buttons_middle_irq_path() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        __reset_global_ring_for_test,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = synaptics_attach_evdev_with_caps_for_test(&psmouse::SynapticsHw {
+        capabilities: 1 << 18,
+        newabs: true,
+        ..Default::default()
+    });
+    // Middle press: click bit set, raw left clear.
+    for b in [0x80u8, 0x73, 50, 0xC5, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    // Left press: raw left set, click bit clear.
+    for b in [0x81u8, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let ok = has(EventType::Key, key::BTN_MIDDLE, 1)
+        && has(EventType::Key, key::BTN_MIDDLE, 0)
+        && has(EventType::Key, key::BTN_LEFT, 1)
+        && !events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_LEFT && e.value == 0);
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail(
+            "middle-button IRQ path must press/release BTN_MIDDLE, then BTN_LEFT",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_buttons_middle_irq_path);
+
+fn smoke_synaptics_buttons_four_ext_irq_path() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        __reset_global_ring_for_test,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    // Four-button pad: up + down together, then released.
+    let (id, _node, reader) = synaptics_attach_evdev_with_caps_for_test(&psmouse::SynapticsHw {
+        capabilities: 1 << 3,
+        newabs: true,
+        ..Default::default()
+    });
+    for b in [0x80u8, 0x73, 50, 0xC7, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    for b in [0x80u8, 0x73, 50, 0xC4, 0xE8, 0xD0] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let ok = has(EventType::Key, key::BTN_FORWARD, 1)
+        && has(EventType::Key, key::BTN_FORWARD, 0)
+        && has(EventType::Key, key::BTN_BACK, 1)
+        && has(EventType::Key, key::BTN_BACK, 0);
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail(
+            "four-button IRQ path must press/release BTN_FORWARD and BTN_BACK",
+        );
+    }
+    // Extended-button pad (4 buttons): b4=0x05, b5=0x03,
+    // ExtBit set → BTN_0, BTN_1, BTN_3 pressed.
+    let (id, _node, reader) = synaptics_attach_evdev_with_caps_for_test(&psmouse::SynapticsHw {
+        ext_cap: 4 << 12,
+        newabs: true,
+        ..Default::default()
+    });
+    for b in [0x80u8, 0x73, 50, 0xC6, 0x05, 0x03] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    for b in [0x80u8, 0x73, 50, 0xC4, 0x05, 0x03] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let ok = has(EventType::Key, key::BTN_0, 1)
+        && has(EventType::Key, key::BTN_0, 0)
+        && has(EventType::Key, key::BTN_1, 1)
+        && has(EventType::Key, key::BTN_1, 0)
+        && has(EventType::Key, key::BTN_3, 1)
+        && has(EventType::Key, key::BTN_3, 0)
+        && !events
+            .iter()
+            .any(|e| e.type_ == EventType::Key && e.code == key::BTN_2);
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("ext-button IRQ path must press/release BTN_0/1/3, never BTN_2");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_buttons_four_ext_irq_path);
+
+fn smoke_synaptics_buttons_scroll_irq_path() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = synaptics_attach_evdev_with_caps_for_test(&psmouse::SynapticsHw {
+        capabilities: 1 << 18,
+        newabs: true,
+        ..Default::default()
+    });
+    // Scroll +4 (w == 2, buf[1] = +4), then scroll -4.
+    for b in [0x84u8, 0x04, 50, 0xC0, 0x00, 0x00] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    for b in [0x84u8, 0xFC, 50, 0xC0, 0x00, 0x00] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    // Exactly [BACK 1, SYN, BACK 0, SYN, FORWARD 1, SYN,
+    // FORWARD 0, SYN] — no position, pressure, or touch.
+    let seq: alloc::vec::Vec<(EventType, u16, i32)> =
+        events.iter().map(|e| (e.type_, e.code, e.value)).collect();
+    let expected = [
+        (EventType::Key, key::BTN_BACK, 1),
+        (EventType::Syn, 0, 0),
+        (EventType::Key, key::BTN_BACK, 0),
+        (EventType::Syn, 0, 0),
+        (EventType::Key, key::BTN_FORWARD, 1),
+        (EventType::Syn, 0, 0),
+        (EventType::Key, key::BTN_FORWARD, 0),
+        (EventType::Syn, 0, 0),
+    ];
+    let ok = seq.len() == expected.len()
+        && seq
+            .iter()
+            .zip(expected.iter())
+            .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && a.2 == b.2)
+        && !events.iter().any(|e| {
+            e.type_ == EventType::Abs
+                && (e.code == abs::ABS_X || e.code == abs::ABS_Y || e.code == abs::ABS_PRESSURE)
+        });
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    if !ok {
+        return TestResult::Fail("scroll IRQ path must emit only BTN_BACK/BTN_FORWARD pulse pairs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_buttons_scroll_irq_path);
+
+fn smoke_synaptics_buttons_caps() -> TestResult {
+    use crate::{i8042_mouse, psmouse};
+    use narf_input::evdev::{key, prop, EventType};
+    i8042_mouse::__reset_for_test();
+    i8042_mouse::set_synaptics_absolute_for_test(true);
+    // Plain pad: left/right/touch only.
+    psmouse::set_synaptics_info_for_test(&psmouse::SynapticsHw::default());
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, key::BTN_LEFT)
+        || !caps.has(EventType::Key, key::BTN_RIGHT)
+        || !caps.has(EventType::Key, key::BTN_TOUCH)
+        || caps.has(EventType::Key, key::BTN_MIDDLE)
+        || caps.has(EventType::Key, key::BTN_FORWARD)
+        || caps.has(EventType::Key, key::BTN_BACK)
+        || caps.has(EventType::Key, key::BTN_0)
+        || caps.has_prop(prop::BUTTONPAD)
+    {
+        return TestResult::Fail("plain pad caps must be left/right/touch only");
+    }
+    // ClickPad: left + touch + BUTTONPAD, no right.
+    psmouse::set_synaptics_info_for_test(&psmouse::SynapticsHw {
+        ext_cap_0c: 1 << 20,
+        ..Default::default()
+    });
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, key::BTN_LEFT)
+        || !caps.has(EventType::Key, key::BTN_TOUCH)
+        || !caps.has_prop(prop::BUTTONPAD)
+        || caps.has(EventType::Key, key::BTN_RIGHT)
+    {
+        return TestResult::Fail("clickpad caps must be left/touch + BUTTONPAD, no right");
+    }
+    // Middle-button pad: middle + forward/back.
+    psmouse::set_synaptics_info_for_test(&psmouse::SynapticsHw {
+        capabilities: 1 << 18,
+        ..Default::default()
+    });
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, key::BTN_MIDDLE)
+        || !caps.has(EventType::Key, key::BTN_FORWARD)
+        || !caps.has(EventType::Key, key::BTN_BACK)
+    {
+        return TestResult::Fail("middle-button pad caps must include middle/forward/back");
+    }
+    // Four-button pad: forward/back, no middle.
+    psmouse::set_synaptics_info_for_test(&psmouse::SynapticsHw {
+        capabilities: 1 << 3,
+        ..Default::default()
+    });
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, key::BTN_FORWARD)
+        || !caps.has(EventType::Key, key::BTN_BACK)
+        || caps.has(EventType::Key, key::BTN_MIDDLE)
+    {
+        return TestResult::Fail("four-button pad caps must be forward/back, no middle");
+    }
+    // 4 extended buttons: BTN_0..BTN_3, no BTN_4.
+    psmouse::set_synaptics_info_for_test(&psmouse::SynapticsHw {
+        ext_cap: 4 << 12,
+        ..Default::default()
+    });
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, key::BTN_0)
+        || !caps.has(EventType::Key, key::BTN_3)
+        || caps.has(EventType::Key, key::BTN_4)
+    {
+        return TestResult::Fail("4-ext-button pad caps must be BTN_0..BTN_3");
+    }
+    // Ext-buttons-stick: no BTN_0+i at all.
+    psmouse::set_synaptics_info_for_test(&psmouse::SynapticsHw {
+        ext_cap: 4 << 12,
+        ext_cap_10: 1 << 16,
+        ..Default::default()
+    });
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if caps.has(EventType::Key, key::BTN_0) {
+        return TestResult::Fail("ext-buttons-stick pad must advertise no BTN_0+i");
+    }
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!("drivers/input", smoke_synaptics_buttons_caps);
+
 fn smoke_synaptics_relaxed_validation_keeps_stream() -> TestResult {
     use crate::i8042_mouse;
     use narf_input::{
@@ -21445,6 +22053,7 @@ fn smoke_synaptics_agm_parse_and_slots() -> TestResult {
         w,
         left: false,
         right: false,
+        ..Default::default()
     };
     if synaptics_num_fingers(&sgm(0), 0x800002) != 2
         || synaptics_num_fingers(&sgm(1), 0x800002) != 3
@@ -21464,6 +22073,7 @@ fn smoke_synaptics_agm_parse_and_slots() -> TestResult {
             w: 1,
             left: false,
             right: false,
+            ..Default::default()
         },
         0x800002,
     ) != 0
@@ -21475,6 +22085,7 @@ fn smoke_synaptics_agm_parse_and_slots() -> TestResult {
                 w: 1,
                 left: false,
                 right: false,
+                ..Default::default()
             },
             0x800002,
         ) != 0
@@ -22204,6 +22815,7 @@ fn smoke_synaptics_image_sensor_num_fingers() -> TestResult {
         w,
         left: false,
         right: false,
+        ..Default::default()
     };
     // Linux `synaptics_image_sensor_process`: z == 0 → 0 whatever
     // `w` says; w >= 4 (palm) → 1; w == 0 → 2; w == 1 → the
@@ -22246,6 +22858,7 @@ fn smoke_synaptics_image_sensor_slots_and_assign() -> TestResult {
         w: 1,
         left: false,
         right: false,
+        ..Default::default()
     };
     let agm = SynapticsHwState {
         x: 3000,
@@ -22254,6 +22867,7 @@ fn smoke_synaptics_image_sensor_slots_and_assign() -> TestResult {
         w: 2,
         left: false,
         right: false,
+        ..Default::default()
     };
     // Contacts (Linux `synaptics_report_mt_data`): slot 0 is the
     // SGM contact, slot 1 the AGM contact, Y inverted

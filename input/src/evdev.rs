@@ -130,11 +130,18 @@ pub mod key {
     pub const BTN_STYLUS: u16 = 0x14b;
     pub const BTN_STYLUS2: u16 = 0x14c;
     // Direction buttons (0x100..) — Linux `BTN_0..BTN_3`,
-    // reported by ALPS v1/v2 `ALPS_FOUR_BUTTONS` pads.
+    // reported by ALPS v1/v2 `ALPS_FOUR_BUTTONS` pads, and
+    // extended buttons (`BTN_0`..`BTN_7`, 0x100..0x107): the
+    // Synaptics PS/2 multi-button pads report up to 8 of them
+    // (Linux `synaptics_report_ext_buttons`: `BTN_0 + i`).
     pub const BTN_0: u16 = 0x100;
     pub const BTN_1: u16 = 0x101;
     pub const BTN_2: u16 = 0x102;
     pub const BTN_3: u16 = 0x103;
+    pub const BTN_4: u16 = 0x104;
+    pub const BTN_5: u16 = 0x105;
+    pub const BTN_6: u16 = 0x106;
+    pub const BTN_7: u16 = 0x107;
     pub const BTN_LEFT: u16 = 0x110;
     pub const BTN_RIGHT: u16 = 0x111;
     pub const BTN_MIDDLE: u16 = 0x112;
