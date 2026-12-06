@@ -459,6 +459,25 @@ impl I2cHidDriver {
     /// wait for that sentinel by polling the Input register; on
     /// hardware that drives a GPIO interrupt line, the wait is
     /// near-instant (the device asserts within ~µs).
+    ///
+    /// Completion wait (issue #2819, Linux `i2c_hid_finish_hwreset`,
+    /// `drivers/hid/i2c-hid/i2c-hid-core.c`, torvalds/linux
+    /// v7.4-rc5): the poll is time-budgeted to 1000 ms — the same
+    /// budget as Linux's `wait_event_timeout(..., 1000 ms)` — with
+    /// a 10 ms interval, instead of a fixed poll count that could
+    /// elapse in microseconds on a slow device.
+    ///
+    /// Failure cleanup (issue #2819, Linux `i2c_hid_start_hwreset`,
+    /// same file): if the RESET command itself fails to go out,
+    /// the device is put back to sleep (`SET_POWER(SLEEP)`) before
+    /// the error is returned, so a failed reset never leaves the
+    /// device powered on. The cleanup is best-effort — a wedged
+    /// bus fails it too — and the original RESET error is what
+    /// the caller sees, exactly as Linux returns the reset
+    /// error. A bus error (or timeout) *after* the RESET landed,
+    /// in the sentinel poll, gets no cleanup: the device accepted
+    /// the reset, and Linux's finish path likewise sleeps nothing
+    /// on a missed acknowledgement.
     pub async fn reset(&self) -> Result<(), I2cHidError> {
         // A RESET leaves the device's power state unknown until
         // the next SET_POWER — record that up front so a later
@@ -468,14 +487,21 @@ impl I2cHidDriver {
         // Linux i2c_hid_start_hwreset powers the device before RESET. A
         // sleeping touchpad cannot reliably accept the reset command.
         self.set_power(POWER_ON).await?;
-        write_command(
+        if let Err(e) = write_command(
             &*self.bus,
             self.addr,
             desc.w_command_register,
             CMD_OP_RESET,
             0,
         )
-        .await?;
+        .await
+        {
+            // RESET never reached the device: put it back to sleep
+            // (Linux `i2c_hid_start_hwreset` failure cleanup) and
+            // return the original error.
+            let _ = self.set_power(POWER_SLEEP).await;
+            return Err(e);
+        }
         // Input is a receive-only transaction, including reset completion.
         // Consume a complete input packet so a nonzero report is not left
         // half-read. Only a zero length acknowledges RESET; length two is

@@ -1902,6 +1902,13 @@ mod i2c_hid_smokes {
         /// `Timeout` (issue #2814 fixtures: a NAK is not
         /// transient, so it must fail without a retry).
         fail_next_error: IrqSafeSpinLock<Option<I2cError>>,
+        /// Fail the next transfer whose Write payload equals these
+        /// bytes with `I2cError::Timeout`, once (issue #2819
+        /// fixtures: fail the RESET command itself, not the
+        /// PWR_ON preamble before it — `fail_next` cannot target
+        /// one write in a sequence). A failed transfer records no
+        /// writes, like `fail_next`.
+        fail_matching_write: IrqSafeSpinLock<Option<Vec<u8>>>,
         /// Total transfers attempted (failed + successful).
         transfer_count: AtomicUsize,
     }
@@ -1913,6 +1920,7 @@ mod i2c_hid_smokes {
                 captured_writes: IrqSafeSpinLock::new(Vec::new()),
                 fail_next: AtomicUsize::new(0),
                 fail_next_error: IrqSafeSpinLock::new(None),
+                fail_matching_write: IrqSafeSpinLock::new(None),
                 transfer_count: AtomicUsize::new(0),
             }
         }
@@ -1933,6 +1941,11 @@ mod i2c_hid_smokes {
             self.fail_next.store(n, Ordering::SeqCst);
             *self.fail_next_error.lock() = Some(err);
         }
+        /// Fail the next transfer carrying a Write of exactly
+        /// `bytes`, once, with a bus timeout (issue #2819).
+        pub(super) fn fail_next_matching_write(&self, bytes: Vec<u8>) {
+            *self.fail_matching_write.lock() = Some(bytes);
+        }
         pub(super) fn transfers(&self) -> usize {
             self.transfer_count.load(Ordering::SeqCst)
         }
@@ -1947,6 +1960,21 @@ mod i2c_hid_smokes {
                 let err = self.fail_next_error.lock().unwrap_or(I2cError::Timeout);
                 return Err(err);
             }
+            // Issue #2819: fail one targeted Write payload, once.
+            // Checked before the op loop so a failed transfer
+            // records no writes.
+            let mut matching = self.fail_matching_write.lock();
+            if let Some(pattern) = matching.as_ref() {
+                let hit = ops.iter().any(|op| match op {
+                    I2cOp::Write(data) => *data == pattern.as_slice(),
+                    I2cOp::Read(_) => false,
+                });
+                if hit {
+                    *matching = None;
+                    return Err(I2cError::Timeout);
+                }
+            }
+            drop(matching);
             for op in ops.iter_mut() {
                 match op {
                     I2cOp::Write(data) => {
@@ -2318,6 +2346,107 @@ mod i2c_hid_smokes {
     kernel_test_in!(
         "drivers/input/i2c-hid",
         smoke_i2c_hid_reset_gives_up_boundedly
+    );
+
+    // ── Issue #2819: RESET-command failure sleeps the device ───
+    //
+    // Linux `i2c_hid_start_hwreset` (torvalds/linux v7.4-rc5,
+    // `drivers/hid/i2c-hid/i2c-hid-core.c`): if the RESET command
+    // fails to go out, the driver clears RESET_PENDING and sends
+    // SET_POWER(SLEEP) before returning the reset error. These
+    // fixtures prove NARF's `reset()` does the same — and that a
+    // retry re-powers the device afterwards, so the cleanup sleep
+    // cannot wedge the bounded-retry loop.
+
+    fn smoke_i2c_hid_reset_failure_sleeps_device() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            // Fail the RESET command itself (not the PWR_ON
+            // preamble): [cmd 0x0005 LE][data 0x00][opcode 0x01].
+            bus_for_check.fail_next_matching_write(alloc::vec![0x05, 0x00, 0x00, 0x01]);
+            match drv.reset().await {
+                Err(I2cHidError::Bus(I2cError::Timeout)) => {}
+                _ => return TestResult::Fail("failed RESET should surface the bus Timeout"),
+            }
+            // Descriptor pointer, PWR_ON preamble, then the
+            // SET_POWER(SLEEP) cleanup — the failed RESET itself
+            // records no write.
+            let writes = bus_for_check.writes();
+            if writes.len() != 3 {
+                return TestResult::Fail("expected desc + POWER_ON + POWER_SLEEP writes");
+            }
+            if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+                return TestResult::Fail("POWER_ON must precede RESET");
+            }
+            if writes[2] != alloc::vec![0x05, 0x00, 0x01, 0x08] {
+                return TestResult::Fail("failed RESET must be followed by SET_POWER(SLEEP)");
+            }
+            if bus_for_check.transfers() != 4 {
+                return TestResult::Fail("expected desc + ON + failed RESET + SLEEP transfers");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_reset_failure_sleeps_device
+    );
+
+    fn smoke_i2c_hid_reset_retry_repowers_after_failed_reset() -> TestResult {
+        let bus = Arc::new(MockBus::new());
+        bus.stage_read(make_descriptor_bytes());
+        // 0-length post-RESET sentinel for the successful retry.
+        bus.stage_read(alloc::vec![0u8, 0u8]);
+        let bus_dyn: Arc<dyn I2cBus> = bus.clone();
+        let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
+        let bus_for_check = bus.clone();
+        // Zero-backoff test policy: the backoff *values* are proven
+        // by the pure test above; here only the attempt sequence
+        // matters, and sleeps must not slow the suite.
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            base_backoff_ms: 0,
+            max_backoff_ms: 0,
+        };
+        run_async(async move {
+            if drv.read_descriptor().await.is_err() {
+                return TestResult::Fail("descriptor read failed");
+            }
+            // Fail the first RESET command only; the retry must
+            // re-power the device (the cleanup slept it) and land
+            // its RESET.
+            bus_for_check.fail_next_matching_write(alloc::vec![0x05, 0x00, 0x00, 0x01]);
+            if drv.reset_with_retry(&policy).await.is_err() {
+                return TestResult::Fail("reset should have succeeded on the retry");
+            }
+            // Descriptor pointer, ON, SLEEP cleanup, ON again,
+            // RESET; the sentinel poll is a receive-only read.
+            let writes = bus_for_check.writes();
+            if writes.len() != 5 {
+                return TestResult::Fail("expected desc + ON + SLEEP + ON + RESET writes");
+            }
+            if writes[2] != alloc::vec![0x05, 0x00, 0x01, 0x08] {
+                return TestResult::Fail("failed RESET must sleep the device before the retry");
+            }
+            if writes[3] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
+                return TestResult::Fail("retry must re-power the device after the cleanup sleep");
+            }
+            if writes[4] != alloc::vec![0x05, 0x00, 0x00, 0x01] {
+                return TestResult::Fail("retry RESET command framing wrong");
+            }
+            TestResult::Pass
+        })
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_i2c_hid_reset_retry_repowers_after_failed_reset
     );
 
     fn smoke_i2c_hid_bring_up_returns_descriptor() -> TestResult {
