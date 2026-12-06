@@ -155,62 +155,42 @@ fn do_poll_until(task_id: u64, fds: &mut [PollFd], deadline_ns: Option<u64>) -> 
 }
 
 /// Parse a user `pollfd` array at `ptr` with `nfds` entries into
-/// a kernel `Vec<PollFd>`.  Returns `None` on null/zero-length input.
+/// a kernel `Vec<PollFd>`. Returns `None` on null/zero-length input
+/// or on any import failure (which the caller reports as -EFAULT).
+///
+/// The import goes through the fault-guarded user copy
+/// (`handlers::copy_from_user_vec`), never a bare dereference.
+/// Validation admits every in-range address, and an in-range but
+/// unmapped page — or one a sibling thread `munmap`ed after
+/// validation — must report -EFAULT, not fault the kernel. The old
+/// bare `read_unaligned` loop did exactly that on aarch64: a
+/// `pollfd*` at `1 << 47` is in range under the 48-bit `TASK_SIZE`
+/// but unmapped, so the read took a current-EL data abort with no
+/// probe armed and the fatal path exited the guest (exit 42),
+/// killing the whole syscall-abi group with no verdict on the tests
+/// after it.
 ///
 /// # Safety
-/// Caller must guarantee `ptr` points to `nfds * 8` readable bytes in the
-/// currently-active user address space, **and that the range is in the user
-/// half** — pass it through `handlers::validate_user_range` first.
-///
-/// That second clause is not pedantry. This function opens a SMAP bracket, so
-/// `EFLAGS.AC` is set for the duration and a `CPL=0` read of a kernel page
-/// succeeds silently: SMAP only guards pages with `PTE.U=1`. An unvalidated
-/// kernel-half `ptr` is therefore an arbitrary kernel *read*, not a fault. The
-/// only caller (`poll_common`) validates; a second caller that forgets would
-/// reintroduce that.
+/// Caller must guarantee `ptr` points to `nfds * 8` bytes in the
+/// currently-active user address space; the guarded copy re-checks
+/// the range itself, so this is the same contract
+/// `handlers::validate_user_range` enforces.
 pub unsafe fn parse_pollfds(ptr: *const u8, nfds: usize) -> Option<Vec<PollFd>> {
     if ptr.is_null() || nfds == 0 {
         return None;
     }
+    let len = nfds.checked_mul(8)?;
+    // SAFETY: `copy_from_user_vec` range-validates the `len` bytes and
+    // runs the transfer inside the fault-guarded copy (SMAP bracket +
+    // recoverable probe on x86_64, probe-armed byte loop on aarch64),
+    // so a validated-but-unmapped page returns Err instead of
+    // faulting the kernel — Linux's extable-fixup -EFAULT semantics.
+    let bytes = unsafe { crate::handlers::copy_from_user_vec(ptr as u64, len) }.ok()?;
     let mut out = Vec::with_capacity(nfds);
-    // SMAP bracket — bare `read_unaligned` from a kernel-mode CPL=0
-    // through a user-only PTE faults with SMAP on (CR4.SMAP=1, the
-    // default on every CPU we boot). Open the user-access window
-    // for the duration of the parse, then close it once we've
-    // staged the values into the kernel-owned `out` vec.
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: caller guarantees `nfds * 8` readable user bytes from `ptr`.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            for i in 0..nfds {
-                let base = ptr.add(i * 8);
-                let fd_val = core::ptr::read_unaligned(base as *const i32);
-                let ev_val = core::ptr::read_unaligned(base.add(4) as *const u16);
-                out.push(PollFd {
-                    fd: fd_val,
-                    events: ev_val,
-                    revents: 0,
-                });
-            }
-        });
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    for i in 0..nfds {
-        // SAFETY: caller guarantees `nfds * 8` readable bytes from `ptr`;
-        // `i < nfds`, so `base = ptr + i*8` stays within that region.
-        // SAFETY: Valid memory or trusted environment
-        let base = unsafe { ptr.add(i * 8) };
-        // SAFETY: `base` points at the start of entry `i` (4 readable bytes
-        // for the `fd` field); `read_unaligned` tolerates any alignment.
-        // SAFETY: Valid memory or trusted environment
-        let fd_val = unsafe { core::ptr::read_unaligned(base as *const i32) };
-        // SAFETY: `base + 4` is the `events` field, 2 readable bytes still
-        // inside the entry; `read_unaligned` tolerates any alignment.
-        // SAFETY: Valid memory or trusted environment
-        let ev_val = unsafe { core::ptr::read_unaligned(base.add(4) as *const u16) };
+    for chunk in bytes.chunks_exact(8) {
         out.push(PollFd {
-            fd: fd_val,
-            events: ev_val,
+            fd: i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            events: u16::from_ne_bytes([chunk[4], chunk[5]]),
             revents: 0,
         });
     }
@@ -219,37 +199,38 @@ pub unsafe fn parse_pollfds(ptr: *const u8, nfds: usize) -> Option<Vec<PollFd>> 
 
 /// Write `revents` back to the user `pollfd` array at `ptr`.
 ///
+/// Best-effort: a fault leaves the result alone (the caller already
+/// has the ready count). Like the parse, the writeback goes through
+/// the fault-guarded copy, never a bare store: the array was mapped
+/// at parse time, but a sibling thread can `munmap` it before the
+/// writeback, and a bare `write_unaligned` would take the same fatal
+/// current-EL abort the parse used to take.
+///
+/// Only the `revents` slots are written: the array is re-read first
+/// so a concurrent user edit of `fd`/`events` survives the
+/// writeback, matching Linux's writeback of just the `revents`
+/// fields.
+///
 /// # Safety
-/// Same pointer-validity contract as `parse_pollfds`, and the same reason for
-/// it — except that this direction is worse: each entry's `revents` is two
-/// bytes written at `ptr + i*8 + 6`, so an unvalidated kernel-half `ptr` is an
-/// arbitrary kernel *write*. `poll(2)` and `ppoll(2)` take no credential, so
-/// that would be reachable by any task.
+/// Same pointer-validity contract as `parse_pollfds`.
 pub unsafe fn write_pollfds(ptr: *mut u8, fds: &[PollFd]) {
-    // Same SMAP rationale as `parse_pollfds`: a CPL=0 write to a
-    // user-only PTE faults without STAC.
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: caller guarantees `nfds * 8` writable user bytes.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            for (i, item) in fds.iter().enumerate() {
-                let base = ptr.add(i * 8).add(6) as *mut u16;
-                core::ptr::write_unaligned(base, item.revents);
-            }
-        });
+    if fds.is_empty() {
+        return;
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    let Some(len) = fds.len().checked_mul(8) else {
+        return;
+    };
+    // SAFETY: same guarded-copy contract as `parse_pollfds`; a racing
+    // `munmap` reports Err and the writeback is skipped instead of
+    // faulting the kernel.
+    let Ok(mut bytes) = (unsafe { crate::handlers::copy_from_user_vec(ptr as u64, len) }) else {
+        return;
+    };
     for (i, item) in fds.iter().enumerate() {
-        // SAFETY: caller guarantees `nfds * 8` writable bytes from `ptr`;
-        // `i < fds.len() == nfds`, so `ptr + i*8 + 6` is the `revents` field
-        // (2 writable bytes) of entry `i`, inside that region.
-        // SAFETY: Valid memory or trusted environment
-        let base = unsafe { ptr.add(i * 8).add(6) as *mut u16 };
-        // SAFETY: `base` is the writable 2-byte `revents` slot computed above;
-        // `write_unaligned` tolerates any alignment.
-        // SAFETY: Valid memory or trusted environment
-        unsafe { core::ptr::write_unaligned(base, item.revents) };
+        bytes[i * 8 + 6..i * 8 + 8].copy_from_slice(&item.revents.to_ne_bytes());
     }
+    // SAFETY: as above; the writeback is best-effort.
+    let _ = unsafe { crate::handlers::copy_to_user(ptr as u64, &bytes) };
 }
 
 // ── Syscall body ────────────────────────────────────────────────────
@@ -1140,20 +1121,24 @@ fn poll_common(ctx: &mut dyn TrapContext, ptr: *mut u8, nfds: usize, timeout_ns:
         // it.
         //
         // This is the one thing `parse_pollfds` / `write_pollfds` cannot do
-        // for themselves: both open a SMAP bracket and then `read_unaligned`
-        // / `write_unaligned`, so with `EFLAGS.AC` set a `CPL=0` access to a
-        // kernel page succeeds silently. The old comment here asserted "user
-        // pointer in the active AS" and nothing checked it, which made
-        // `revents` — two bytes written at `ptr + i*8 + 6` for every `i` — an
-        // arbitrary kernel write, and the parse an arbitrary kernel read.
-        // `poll(2)` and `ppoll(2)` take no credential, so unlike the `bpf(2)`
-        // gadget of the same class this was reachable by any task.
+        // for themselves: the import and the writeback run through the
+        // fault-guarded copy, which re-validates the range, but only this
+        // check rejects a kernel-half pointer before the copy's SMAP
+        // bracket makes a mapped kernel page silently readable/writable.
+        // The old comment here asserted "user pointer in the active AS"
+        // and nothing checked it, which made `revents` — two bytes
+        // written at `ptr + i*8 + 6` for every `i` — an arbitrary kernel
+        // write, and the parse an arbitrary kernel read. `poll(2)` and
+        // `ppoll(2)` take no credential, so unlike the `bpf(2)` gadget
+        // of the same class this was reachable by any task.
         //
         // One check covers both directions: the parse reads
         // `[ptr, ptr + nfds*8)` and every write lands inside it. `nfds` is
         // already bounded above, so the multiply cannot wrap, and
-        // `validate_user_range` rejects the kernel half, the canonical hole, a
-        // null base, and an end-overflow.
+        // `validate_user_range` rejects an out-of-range end (kernel half,
+        // canonical hole, end-overflow). A null base is refused by
+        // `parse_pollfds`' null check, and an in-range but unmapped
+        // address is reported -EFAULT by the guarded copy, not here.
         let Some(bytes) = nfds.checked_mul(8) else {
             ctx.set_return(to_ret(EINVAL));
             return;
