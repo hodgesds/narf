@@ -422,15 +422,18 @@ pub const fn syn_cap_image_sensor(ext_cap_0c: u32) -> bool {
 }
 
 /// `SYN_CAP_MIDDLE_BUTTON(c)`: capability bit 18 — the pad has a
-/// middle button, reported on the `(buf[0] ^ buf[3]) & 0x01` bit
-/// (and, with `w == 2`, scroll deltas in `buf[1]`).
+/// physical middle button, reported on the `(buf[0] ^ buf[3]) & 0x01` bit
+/// (and, with `w == 2`, scroll deltas in `buf[1]`). Linux
+/// `set_input_params` only then advertises `BTN_MIDDLE`, and
+/// `BTN_FORWARD`/`BTN_BACK` with `SYN_CAP_FOUR_BUTTON`.
 pub const fn syn_cap_middle_button(capabilities: u32) -> bool {
     capabilities & (1 << 18) != 0
 }
 
 /// `SYN_CAP_FOUR_BUTTON(c)`: capability bit 3 — the pad has
-/// up/down (forward/back) buttons, reported on the
-/// `(buf[0] ^ buf[3])` bits 0/1.
+/// four buttons: up/down (forward/back) buttons, reported on the
+/// `(buf[0] ^ buf[3])` bits 0/1. Linux advertises
+/// `BTN_FORWARD`/`BTN_BACK`.
 pub const fn syn_cap_four_button(capabilities: u32) -> bool {
     capabilities & (1 << 3) != 0
 }
@@ -438,6 +441,8 @@ pub const fn syn_cap_four_button(capabilities: u32) -> bool {
 /// `SYN_CAP_CLICKPAD(ex0c)`: ext-cap-0x0c bit 20 — 1-button
 /// ClickPad: the primary button rides on the
 /// `(buf[0] ^ buf[3]) & 0x01` bit and reports as `BTN_LEFT`.
+/// Linux then advertises only `BTN_LEFT` (no
+/// `BTN_RIGHT`/`BTN_MIDDLE`) and sets `INPUT_PROP_BUTTONPAD`.
 pub const fn syn_cap_clickpad(ext_cap_0c: u32) -> bool {
     ext_cap_0c & 0x100000 != 0
 }
@@ -446,6 +451,26 @@ pub const fn syn_cap_clickpad(ext_cap_0c: u32) -> bool {
 /// ClickPad.
 pub const fn syn_cap_clickpad2btn(ext_cap_0c: u32) -> bool {
     ext_cap_0c & 0x000100 != 0
+}
+
+/// `SYN_CAP_REDUCED_FILTERING(ex0c)`: ext-cap-0x0c bit 10 — the
+/// firmware does less filtering on position data, so Linux
+/// advertises `SYN_REDUCED_FILTER_FUZZ` on the position axes
+/// (`set_abs_position_params`).
+pub const fn syn_cap_reduced_filtering(ext_cap_0c: u32) -> bool {
+    ext_cap_0c & 0x000400 != 0
+}
+
+/// Amount to fuzz position data when the touchpad reports reduced
+/// filtering (Linux `synaptics.h`: `SYN_REDUCED_FILTER_FUZZ`).
+pub const SYN_REDUCED_FILTER_FUZZ: i32 = 8;
+
+/// `synaptics_has_multifinger(priv)` (Linux `synaptics.c`): the
+/// multifinger capability bit, or AGM (advanced-gesture and
+/// image-sensor pads send multi-finger data). Linux only then
+/// advertises `BTN_TOOL_DOUBLETAP` / `BTN_TOOL_TRIPLETAP`.
+pub const fn synaptics_has_multifinger(capabilities: u32, ext_cap_0c: u32) -> bool {
+    syn_cap_multifinger(capabilities) || synaptics_has_agm(ext_cap_0c)
 }
 
 /// `synaptics_has_agm(priv)` (Linux `synaptics.c`): the pad sends
@@ -491,7 +516,8 @@ pub const ETP_FW_ID_QUERY: u8 = 0x00;
 pub const ETP_FW_VERSION_QUERY: u8 = 0x01;
 pub const ETP_CAPABILITIES_QUERY: u8 = 0x02;
 pub const ETP_SAMPLE_QUERY: u8 = 0x03;
-/// Resolution query (hw v4, Linux `elantech_get_resolution_v4`).
+/// Resolution query (hw v4, Linux `elantech_get_resolution_v4`):
+/// v4 pads answer with the resolution nibbles in the second reply byte.
 pub const ETP_RESOLUTION_QUERY: u8 = 0x04;
 /// IC-body query (hw v4 with `pattern`, Linux `elantech_query_info`).
 pub const ETP_ICBODY_QUERY: u8 = 0x05;
@@ -583,6 +609,16 @@ pub const ETP_YMAX_V1: u32 = 384 - 32;
 /// (`0x020800` / `0x020B00` / `0x020030`).
 pub const ETP_XMAX_V2: u32 = 1152;
 pub const ETP_YMAX_V2: u32 = 768;
+/// Pressure range for v2/v4 pads (Linux `ETP_PMIN_V2` /
+/// `ETP_PMAX_V2`).
+pub const ETP_PMIN_V2: u32 = 0;
+pub const ETP_PMAX_V2: u32 = 255;
+/// Finger-width range for v2/v4 pads (Linux `ETP_WMIN_V2` /
+/// `ETP_WMAX_V2`).
+pub const ETP_WMIN_V2: u32 = 0;
+pub const ETP_WMAX_V2: u32 = 15;
+/// Maximum tracked fingers for v4 pads (Linux `ETP_MAX_FINGERS`).
+pub const ETP_MAX_FINGERS: u32 = 5;
 
 // ── Detected hardware / active protocol ───────────────────────────────────
 
@@ -748,16 +784,20 @@ pub fn set_protocol_for_test(proto: PsmouseProtocol) {
 
 // ── Synaptics negotiated info ─────────────────────────────────────────────
 
-/// The two queried words the IRQ path needs after enablement:
-/// `capabilities` (multifinger / extended, for the SGM finger
-/// count), `ext_cap_0c` (AGM / image sensor, for the `w == 2`
-/// decode and the semi-MT report), and `x_res` (units/mm, for the
-/// image-sensor MT tracking distance `DMAX * x_res`). Stored like
-/// the Elantech info above — write-once at init, before IRQ 12 is
-/// armed. The button words ride alongside: `ext_cap`
-/// (multi-button count), `ext_cap_10` (ext-buttons-stick),
-/// `identity` (the FW 8.1/8.2 ext-button bug gate), and
-/// `is_forcepad` (the ForcePad press state machine).
+/// The queried words the IRQ path and the evdev caps need after
+/// enablement: `capabilities` (multifinger / extended, for the SGM
+/// finger count), `ext_cap_0c` (AGM / image sensor, for the `w == 2`
+/// decode and the semi-MT report), `x_res`/`y_res` (units/mm, for
+/// the image-sensor MT tracking distance `DMAX * x_res` and the
+/// advertised axis resolution) and the queried `x_min`/`x_max`/
+/// `y_min`/`y_max` (advertised axis ranges, falling back to the
+/// nominal edges when the pad does not answer — Linux
+/// `set_abs_position_params`). The button words ride alongside:
+/// `ext_cap` (multi-button count), `ext_cap_10`
+/// (ext-buttons-stick), `identity` (the FW 8.1/8.2 ext-button bug
+/// gate), and `is_forcepad` (the ForcePad press state machine).
+/// Stored like the Elantech info above — write-once at init,
+/// before IRQ 12 is armed.
 static SYNAPTICS_CAPABILITIES: AtomicU32 = AtomicU32::new(0);
 static SYNAPTICS_EXT_CAP: AtomicU32 = AtomicU32::new(0);
 static SYNAPTICS_EXT_CAP_0C: AtomicU32 = AtomicU32::new(0);
@@ -774,6 +814,11 @@ static SYNAPTICS_IS_FORCEPAD: AtomicBool = AtomicBool::new(false);
 /// `psmouse_matches_pnp_id(psmouse, topbuttonpad_pnp_ids)`; see
 /// `psmouse_quirks`).
 static SYNAPTICS_IS_TOPBUTTONPAD: AtomicBool = AtomicBool::new(false);
+static SYNAPTICS_Y_RES: AtomicU32 = AtomicU32::new(0);
+static SYNAPTICS_X_MIN: AtomicU32 = AtomicU32::new(0);
+static SYNAPTICS_X_MAX: AtomicU32 = AtomicU32::new(0);
+static SYNAPTICS_Y_MIN: AtomicU32 = AtomicU32::new(0);
+static SYNAPTICS_Y_MAX: AtomicU32 = AtomicU32::new(0);
 
 /// Queried capabilities word of the negotiated Synaptics pad
 /// (0 when no Synaptics pad was negotiated).
@@ -787,6 +832,16 @@ pub fn synaptics_ext_cap() -> u32 {
     SYNAPTICS_EXT_CAP.load(Ordering::Acquire)
 }
 
+/// Queried identify word of the negotiated Synaptics pad (0 when
+/// the pad was never queried — a real Synaptics identify always
+/// carries `0x47` in the middle byte, so 0 means "unknown", not
+/// "plain pad". The relative-mode caps use it to tell a queried
+/// pad with no capability bits from a pad whose absolute-mode
+/// enablement failed before any query).
+pub fn synaptics_identity() -> u32 {
+    SYNAPTICS_IDENTITY.load(Ordering::Acquire)
+}
+
 /// Queried extended-capabilities-0x0c word of the negotiated
 /// Synaptics pad (0 when no Synaptics pad was negotiated).
 pub fn synaptics_ext_cap_0c() -> u32 {
@@ -798,12 +853,6 @@ pub fn synaptics_ext_cap_0c() -> u32 {
 /// query).
 pub fn synaptics_ext_cap_10() -> u32 {
     SYNAPTICS_EXT_CAP_10.load(Ordering::Acquire)
-}
-
-/// Identify word of the negotiated Synaptics pad (0 when no
-/// Synaptics pad was negotiated).
-pub fn synaptics_identity() -> u32 {
-    SYNAPTICS_IDENTITY.load(Ordering::Acquire)
 }
 
 /// Queried X resolution in units/mm of the negotiated Synaptics
@@ -833,10 +882,46 @@ pub fn synaptics_is_topbuttonpad() -> bool {
     SYNAPTICS_IS_TOPBUTTONPAD.load(Ordering::Acquire)
 }
 
+/// Queried Y resolution in units/mm of the negotiated Synaptics
+/// pad (0 when the pad does not answer the resolution query).
+pub fn synaptics_y_res() -> u32 {
+    SYNAPTICS_Y_RES.load(Ordering::Acquire)
+}
+
+/// Queried minimum X of the negotiated Synaptics pad (0 when the
+/// pad does not answer the min-coordinates query — the caps then
+/// fall back to `SYN_X_MIN_NOMINAL`, Linux
+/// `set_abs_position_params`).
+pub fn synaptics_x_min() -> u32 {
+    SYNAPTICS_X_MIN.load(Ordering::Acquire)
+}
+
+/// Queried maximum X of the negotiated Synaptics pad (0 when the
+/// pad does not answer the max-coordinates query — the caps then
+/// fall back to `SYN_X_MAX_NOMINAL`).
+pub fn synaptics_x_max() -> u32 {
+    SYNAPTICS_X_MAX.load(Ordering::Acquire)
+}
+
+/// Queried minimum Y of the negotiated Synaptics pad (0 when the
+/// pad does not answer the min-coordinates query — the caps then
+/// fall back to `SYN_Y_MIN_NOMINAL`).
+pub fn synaptics_y_min() -> u32 {
+    SYNAPTICS_Y_MIN.load(Ordering::Acquire)
+}
+
+/// Queried maximum Y of the negotiated Synaptics pad (0 when the
+/// pad does not answer the max-coordinates query — the caps then
+/// fall back to `SYN_Y_MAX_NOMINAL`).
+pub fn synaptics_y_max() -> u32 {
+    SYNAPTICS_Y_MAX.load(Ordering::Acquire)
+}
+
 /// Record the negotiated Synaptics hardware. Called from
 /// `i8042_mouse` right after a successful
 /// [`synaptics_enable_absolute`]; the IRQ path reads it back via
-/// [`synaptics_capabilities`] / [`synaptics_ext_cap_0c`].
+/// [`synaptics_capabilities`] / [`synaptics_ext_cap_0c`], and the
+/// evdev caps read the queried geometry via the accessors above.
 pub fn set_synaptics_info(hw: &SynapticsHw) {
     SYNAPTICS_CAPABILITIES.store(hw.capabilities, Ordering::Release);
     SYNAPTICS_EXT_CAP.store(hw.ext_cap, Ordering::Release);
@@ -847,6 +932,11 @@ pub fn set_synaptics_info(hw: &SynapticsHw) {
     SYNAPTICS_CR48_PROFILE_SENSOR.store(hw.cr48_profile_sensor, Ordering::Release);
     SYNAPTICS_IS_FORCEPAD.store(hw.is_forcepad, Ordering::Release);
     SYNAPTICS_IS_TOPBUTTONPAD.store(hw.is_topbuttonpad, Ordering::Release);
+    SYNAPTICS_Y_RES.store(hw.y_res, Ordering::Release);
+    SYNAPTICS_X_MIN.store(hw.x_min, Ordering::Release);
+    SYNAPTICS_X_MAX.store(hw.x_max, Ordering::Release);
+    SYNAPTICS_Y_MIN.store(hw.y_min, Ordering::Release);
+    SYNAPTICS_Y_MAX.store(hw.y_max, Ordering::Release);
 }
 
 /// Test-only: install Synaptics info directly (lets packet
@@ -866,6 +956,11 @@ fn clear_synaptics_info() {
     SYNAPTICS_CR48_PROFILE_SENSOR.store(false, Ordering::Release);
     SYNAPTICS_IS_FORCEPAD.store(false, Ordering::Release);
     SYNAPTICS_IS_TOPBUTTONPAD.store(false, Ordering::Release);
+    SYNAPTICS_Y_RES.store(0, Ordering::Release);
+    SYNAPTICS_X_MIN.store(0, Ordering::Release);
+    SYNAPTICS_X_MAX.store(0, Ordering::Release);
+    SYNAPTICS_Y_MIN.store(0, Ordering::Release);
+    SYNAPTICS_Y_MAX.store(0, Ordering::Release);
 }
 
 // ── Elantech negotiated info ──────────────────────────────────────────────
@@ -1844,6 +1939,13 @@ pub fn elantech_hw_version(fw_version: u32) -> Option<u8> {
     }
 }
 
+/// Convert one v4 resolution-query nibble to units/mm (Linux
+/// `elantech_convert_res`: `(value from firmware) * 10 + 790 =
+/// dpi`, converted to dots/mm as `* 10 / 254`).
+pub const fn elantech_convert_res(val: u32) -> u32 {
+    (val * 10 + 790) * 10 / 254
+}
+
 /// One Elantech query (Linux `elantech_device_info::send_cmd`):
 /// hw v3+ uses the fast command (`0xF8`, cmd, `GETINFO`); hw v1/v2
 /// use the Synaptics sliced command. The reply is the 3-byte
@@ -2003,13 +2105,6 @@ fn elantech_change_report_id<T: Ps2Transport>(t: &mut T) -> bool {
         && read_back[1] == 0x03
 }
 
-/// Resolution conversion (Linux `elantech_convert_res`):
-/// `(value from firmware) * 10 + 790 = dpi`, converted to
-/// dots/mm (`*10/254` to avoid floating point).
-fn elantech_convert_res(val: u32) -> u32 {
-    (val * 10 + 790) * 10 / 254
-}
-
 /// Query the hw-v4 resolution (Linux `elantech_get_resolution_v4`):
 /// `ETP_RESOLUTION_QUERY` returns the X/Y resolution nibbles in
 /// `param[1]` and the bus byte in `param[2]`. `None` on query
@@ -2073,9 +2168,11 @@ fn set_elantech_absolute_mode<T: Ps2Transport>(t: &mut T, info: &ElantechInfo) -
 
 /// Query capabilities / samples / firmware id and derive the axis
 /// ranges (Linux `elantech_query_info`, PS/2-relevant subset — the
-/// SMBus companion setup is not applicable here). Any query failure
-/// aborts: Linux returns `-EINVAL` and falls back to standard PS/2,
-/// and so do we.
+/// SMBus companion setup is not applicable here; the v4 resolution
+/// query is). Any query failure aborts: Linux returns `-EINVAL` and
+/// falls back to standard PS/2, and so do we — except the v4
+/// resolution query, which Linux treats as best-effort (a pad that
+/// does not answer keeps the default resolution of 31).
 fn query_elantech_info<T: Ps2Transport>(
     t: &mut T,
     hw_version: u8,
