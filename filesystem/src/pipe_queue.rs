@@ -112,8 +112,26 @@ pub fn publish(
     } else {
         0
     };
-    let _ = cell.set_event_with_continuation(add, clear, notify, continuation, |_, waker| {
-        waker.wake_by_ref()
+    // WF_SYNC-shaped handoff (#3111): on the empty-to-non-empty (write) or
+    // freed-room (read) edge — the transfer that wakes the peer — route the
+    // selected exclusive waiter through the scheduler's synchronous handoff
+    // (`wake_urgent_task`) instead of the generic wake, so a ping-pong peer
+    // is co-located with its producer instead of being kicked remotely
+    // (IPI + HLT exit + remote dispatch). The handoff never preempts the
+    // waker: it only moves the wakee's slot onto the waker's CPU (when the
+    // wakee is eligible and the CPU has capacity) and publishes a next-buddy
+    // hint, so a streaming writer keeps filling the ring until it blocks
+    // (#2710). Non-edge transfers — same-level poll-observer notifies and
+    // relays — keep the plain wake. No size gate: Linux issues the same
+    // WF_SYNC wake for every transfer size, and the no-preemption property
+    // above (not size) is what protects streaming.
+    let sync_handoff = transfer.wake_peer;
+    let _ = cell.set_event_with_continuation(add, clear, notify, continuation, |id, waker| {
+        if sync_handoff {
+            narf_scheduler::wake_urgent_task(waker, id);
+        } else {
+            waker.wake_by_ref();
+        }
     });
 }
 
