@@ -1216,20 +1216,46 @@ async fn pump_task_inner(
         bound.register(caps)
     });
 
-    if let Some(profile) = &ptp {
-        log_ptp_mode_set_result(&path, set_ptp_multi_touch_mode(&driver, profile).await);
-    }
+    // MT feature get/set at probe (issue #2801): Linux `mt_probe`
+    // (hid-multitouch.c:2116) fetches ContactMax / Button Type /
+    // the Win8 blob (`mt_feature_mapping`) and then applies the
+    // modes (`mt_set_modes`, NORMAL + ALL) before input
+    // registration. One device-wide input mode: touchpad when a
+    // Touch Pad application exists, else touchscreen
+    // (`mt_allocate_application` sets TOUCHPAD; the probe default
+    // is TOUCHSCREEN). The wire values feed `MtDevice::attach`
+    // below and the PM snapshot, so suspend/resume re-apply the
+    // same modes instead of only the PTP mode byte.
+    let mt_probe = if ptp.is_some() || touchscreen.is_some() {
+        let class = ptp
+            .as_ref()
+            .map(|_| {
+                mt_class_for_ptp(
+                    &identity.acpi_hid,
+                    hid_desc.w_vendor_id,
+                    hid_desc.w_product_id,
+                )
+            })
+            .unwrap_or(crate::hid_multitouch::MtClass::Default);
+        let input_mode = if ptp.is_some() {
+            narf_hid::ptp::mode::MULTI_TOUCH
+        } else {
+            crate::hid_mt_features::mode::TOUCHSCREEN
+        };
+        let features = apply_mt_feature_modes(&driver, &parsed, &path, class, input_mode).await;
+        Some((features, input_mode, class))
+    } else {
+        None
+    };
 
     // Record the device for system suspend/resume (#770): the PM
     // hooks rebuild a throwaway driver from this snapshot (bus +
-    // descriptor + precomputed PTP mode report) because the pump
-    // owns its driver instance. The mode bytes are recomputed
-    // here rather than plumbed out of `set_ptp_multi_touch_mode`
-    // so that helper's signature stays untouched.
+    // descriptor + the parsed report descriptor and mode
+    // arguments) because the pump owns its driver instance.
     crate::i2c_hid_pm::record_device(
         &driver,
-        ptp.as_ref().and_then(|p| {
-            narf_hid::ptp::build_mode_feature_report(p, narf_hid::ptp::mode::MULTI_TOUCH)
+        mt_probe.as_ref().map(|(_, input_mode, class)| {
+            crate::i2c_hid_pm::MtModesSnapshot::from_probe(&parsed, *input_mode, *class)
         }),
         wakeup,
     );
@@ -1243,7 +1269,8 @@ async fn pump_task_inner(
     // below can route reports through `pump_ptp` / `pump_screen`.
     // Class: the Goodix table row when the VID:PID matches, else
     // the generic Win8 PTP class for touchpads and Default for
-    // touchscreens.
+    // touchscreens. The wire feature values come from the probe
+    // fetch above (issue #2801).
     //
     // Group gate (issue #2822): hid-multitouch binds only the
     // Multitouch / MultitouchWin8 groups in Linux
@@ -1253,6 +1280,11 @@ async fn pump_task_inner(
     // SensorHub-group device keeps the transport's own pump
     // (which still decodes the profile) but gets no MT class
     // device — exactly as Linux leaves it to hid-generic.
+    let mt_features_default = crate::hid_mt_features::MtFeatureValues::default();
+    let mt_features = mt_probe
+        .as_ref()
+        .map(|(features, _, _)| features)
+        .unwrap_or(&mt_features_default);
     if (ptp.is_some() || touchscreen.is_some()) && !hid_group.is_multitouch() {
         let _ = writeln!(
             narf_console::Writer,
@@ -1274,6 +1306,7 @@ async fn pump_task_inner(
                 ),
                 crate::hid_multitouch::MtShape::TouchPad,
                 &path,
+                mt_features,
             )
         });
     let mt_screen = touchscreen
@@ -1285,6 +1318,7 @@ async fn pump_task_inner(
                 crate::hid_multitouch::MtClass::Default,
                 crate::hid_multitouch::MtShape::TouchScreen,
                 &path,
+                mt_features,
             )
         });
 
@@ -1814,19 +1848,57 @@ pub fn __reset_for_test() {
     BOUND_PATHS.lock().clear();
 }
 
-/// Outcome of the PTP multi-touch mode-set request.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum PtpModeSetResult {
-    /// SET_FEATURE was issued and the bus accepted it. The touchpad
-    /// should now be emitting full multi-touch contact reports.
-    Set,
-    /// The PTP profile didn't expose a Device Mode feature item, so
-    /// no SET_FEATURE was issued. The device runs in whatever mode
-    /// its firmware default picks — usually legacy mouse-emulation.
-    NoDeviceMode,
-    /// SET_FEATURE write hit a bus error. The device probably stays
-    /// in mouse-emulation mode; caller may retry.
-    BusFailed(I2cHidError),
+/// Probe-time MT feature get/set (issue #2801): fetch the wire
+/// values, then apply the modes. Non-fatal throughout — a device
+/// that will not answer `GET_FEATURE` still gets its mode byte
+/// from the zeroed-body fallback inside `set_modes`, and a failed
+/// SET is logged while the bind continues (the device stays in
+/// its firmware-default mode, usually legacy mouse-emulation).
+/// Returns the fetched values for `MtDevice::attach`.
+pub async fn apply_mt_feature_modes(
+    driver: &I2cHidDriver,
+    parsed: &narf_hid::descriptor::ReportDescriptor,
+    path: &str,
+    class: crate::hid_multitouch::MtClass,
+    input_mode: u8,
+) -> crate::hid_mt_features::MtFeatureValues {
+    use crate::hid_mt_features::{feature_mapping, set_modes, LatencyMode, MtModeArgs, ReportMode};
+    use crate::hid_multitouch::{lookup_class, MtQuirks};
+    let entry = lookup_class(class);
+    let features = feature_mapping(parsed, driver).await;
+    let args = MtModeArgs {
+        input_mode,
+        class_max: if entry.max_contacts > 0 {
+            Some(entry.max_contacts)
+        } else {
+            None
+        },
+        force_get_feature: entry.quirks.contains(MtQuirks::FORCE_GET_FEATURE),
+        latency: LatencyMode::Normal,
+        report_mode: ReportMode::ALL,
+    };
+    match set_modes(parsed, driver, &args).await {
+        Ok(written) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-pump: {}: MT modes set (input_mode={:#04x}, max_contacts wire={:?}, button_type={:?}, win8_blob={}, reports={:?})",
+                path,
+                input_mode,
+                features.wire_max_contacts,
+                features.button_type,
+                features.win8_blob_fetched,
+                written,
+            );
+        }
+        Err(_) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-pump: {}: MT mode-set failed; device may stay in its firmware-default mode",
+                path,
+            );
+        }
+    }
+    features
 }
 
 // ── Vendor-transport probe + pump helpers (issue #765) ─────────────
@@ -2109,14 +2181,16 @@ pub fn mt_class_for_ptp(
 /// Attach one MT class device for `shape` and register it (issue
 /// #2799). Returns `None` (with a log line) when the descriptor
 /// carries no profile for the shape — the transport keeps its own
-/// pump for that shape, exactly as before the wiring.
+/// pump for that shape, exactly as before the wiring. `features`
+/// carries the probe-time `GET_FEATURE` values (issue #2801).
 fn attach_mt_device(
     parsed: &narf_hid::descriptor::ReportDescriptor,
     class: crate::hid_multitouch::MtClass,
     shape: crate::hid_multitouch::MtShape,
     path: &str,
+    features: &crate::hid_mt_features::MtFeatureValues,
 ) -> Option<Arc<crate::hid_multitouch::MtDevice>> {
-    match crate::hid_multitouch::MtDevice::attach_shape(parsed, class, shape) {
+    match crate::hid_multitouch::MtDevice::attach_shape(parsed, class, shape, features) {
         Some(dev) => {
             crate::hid_multitouch::register_device(dev.clone());
             let _ = writeln!(
@@ -2137,66 +2211,6 @@ fn attach_mt_device(
                 shape,
             );
             None
-        }
-    }
-}
-
-/// Send the Microsoft Precision Touchpad SET_FEATURE(Device Mode =
-/// MULTI_TOUCH) request that switches a PTP-capable touchpad out
-/// of legacy mouse-emulation mode and into multi-touch reporting.
-///
-/// Without this the touchpad emits a 3-byte boot-style mouse report
-/// instead of the full per-contact array — two-finger gestures /
-/// multi-touch are lost. Linux's equivalent is
-/// `drivers/hid/hid-multitouch.c::mt_set_input_mode`. Microsoft's
-/// "Windows Precision Touchpad Required HID Top-Level Collections"
-/// §3.1.6 "Device Mode Feature Report" specifies the wire format.
-///
-/// Returns `PtpModeSetResult::NoDeviceMode` when the descriptor
-/// lacks a Device Mode feature (Windows treats those as non-PTP),
-/// `Set` on success, or `BusFailed` if the SET_FEATURE write
-/// errored on the bus.
-pub async fn set_ptp_multi_touch_mode(
-    driver: &I2cHidDriver,
-    profile: &narf_hid::ptp::PtpProfile,
-) -> PtpModeSetResult {
-    let Some(buf) =
-        narf_hid::ptp::build_mode_feature_report(profile, narf_hid::ptp::mode::MULTI_TOUCH)
-    else {
-        return PtpModeSetResult::NoDeviceMode;
-    };
-    // Wire buffer is [report_id, body...]; SET_REPORT takes them as
-    // separate args.
-    let report_id = buf[0];
-    let body = &buf[1..];
-    match driver.set_feature_report(report_id, body).await {
-        Ok(()) => PtpModeSetResult::Set,
-        Err(e) => PtpModeSetResult::BusFailed(e),
-    }
-}
-
-fn log_ptp_mode_set_result(path: &str, r: PtpModeSetResult) {
-    match r {
-        PtpModeSetResult::Set => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i2c-hid-pump: {}: PTP multi-touch mode set",
-                path
-            );
-        }
-        PtpModeSetResult::NoDeviceMode => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i2c-hid-pump: {}: PTP profile lacks Device Mode feature; staying in default mode",
-                path
-            );
-        }
-        PtpModeSetResult::BusFailed(e) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i2c-hid-pump: {}: PTP mode-set failed ({:?}); device may stay in mouse-emulation mode",
-                path, e
-            );
         }
     }
 }
@@ -2509,7 +2523,13 @@ pub mod tests {
         if class != MtClass::Win8ForceMultiInputNsmu {
             return TestResult::Fail("Goodix class resolution wrong");
         }
-        let dev = match attach_mt_device(&parsed, class, MtShape::TouchPad, "test-GDIX") {
+        let dev = match attach_mt_device(
+            &parsed,
+            class,
+            MtShape::TouchPad,
+            "test-GDIX",
+            &crate::hid_mt_features::MtFeatureValues::default(),
+        ) {
             Some(d) => d,
             None => return TestResult::Fail("attach_mt_device rejected the PTP blob"),
         };

@@ -3448,37 +3448,42 @@ mod i2c_hid_bind_smokes {
         smoke_ptp_zero_count_frame_releases_evdev_slots
     );
 
-    // End-to-end test of the SET_FEATURE(Device Mode = MULTI_TOUCH)
-    // wiring added to the bind layer. Parses a real PTP report
-    // descriptor, builds a PtpProfile from it, hands it to
-    // `set_ptp_multi_touch_mode` against a MockBus, and checks
-    // both the return value and the captured wire bytes.
-    fn smoke_set_ptp_multi_touch_mode_writes_set_feature() -> TestResult {
+    // End-to-end test of the `set_modes` wiring (issue #2801).
+    // Parses a real PTP report descriptor, hands it to
+    // `set_modes` against a MockBus, and checks both the return
+    // value and the captured wire bytes: a GET_FEATURE for the
+    // mode report first (read-modify-write), then the SET_FEATURE
+    // with the mode byte applied.
+    fn smoke_mt_set_modes_writes_device_mode_feature() -> TestResult {
         use alloc::sync::Arc;
         use narf_drivers_i2c::I2cBus;
 
         use super::i2c_hid_smokes::{make_descriptor_bytes, run_async, MockBus};
+        use crate::hid_mt_features::{mode, set_modes, LatencyMode, MtModeArgs, ReportMode};
         use crate::i2c_hid::I2cHidDriver;
-        use crate::i2c_hid_bind::{set_ptp_multi_touch_mode, PtpModeSetResult};
 
-        // Parse the shared PTP descriptor blob → ReportDescriptor →
-        // PtpProfile. The blob is the synthetic 2-finger fixture
-        // narf-hid uses for its own smokes.
+        // Parse the shared PTP descriptor blob → ReportDescriptor.
+        // The blob is the synthetic 2-finger fixture narf-hid uses
+        // for its own smokes.
         let blob = narf_hid::ptp::__ptp_descriptor_blob();
         let parsed = match narf_hid::parse(blob) {
             Ok(p) => p,
             Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
         };
-        let profile = match narf_hid::ptp::detect(&parsed) {
-            Some(p) => p,
-            None => return TestResult::Fail("PTP detect rejected the descriptor"),
-        };
 
         // Bring up an I2cHidDriver wrapped around a MockBus. We
         // pre-stage the descriptor read so `read_descriptor` finds
-        // the operating registers it needs.
+        // the operating registers it needs, then the two
+        // GET_FEATURE responses `set_modes` issues in ascending
+        // report order: report 1 (the canonical blob carries its
+        // Contact Count Maximum Feature field there — read but
+        // not rewritten, no class cap is set) and report 3 (the
+        // mode report). Each response is the HID-over-I2C
+        // framing: [ret_count_lo, ret_count_hi, report_id, body].
         let bus = Arc::new(MockBus::new());
         bus.stage_read(make_descriptor_bytes());
+        bus.stage_read(alloc::vec![0x03, 0x00, 0x01, 0x0A]);
+        bus.stage_read(alloc::vec![0x03, 0x00, 0x03, 0x03]);
         let bus_dyn: Arc<dyn I2cBus> = bus.clone();
         let mut drv = I2cHidDriver::new(bus_dyn, 0x2c, 0x0001);
         let bus_for_check = bus.clone();
@@ -3487,67 +3492,115 @@ mod i2c_hid_bind_smokes {
                 return TestResult::Fail("descriptor read failed");
             }
             // Subject is the mode SET, not bring-up: mark started
-            // (issue #2814) so the SET_FEATURE passes the gate.
+            // (issue #2814) so the GET/SET_FEATURE pass the gate.
             drv.mark_started();
-            let result = set_ptp_multi_touch_mode(&drv, &profile).await;
-            if result != PtpModeSetResult::Set {
-                return TestResult::Fail("set_ptp_multi_touch_mode returned non-Set");
+            let args = MtModeArgs {
+                input_mode: mode::TOUCHPAD,
+                class_max: None,
+                force_get_feature: false,
+                latency: LatencyMode::Normal,
+                report_mode: ReportMode::ALL,
+            };
+            let written = match set_modes(&parsed, &drv, &args).await {
+                Ok(w) => w,
+                Err(_) => return TestResult::Fail("set_modes returned Err"),
+            };
+            if written != alloc::vec![3u8] {
+                return TestResult::Fail("set_modes must write report 3 only");
             }
             // Captured writes: [0] = descriptor read, [1] = the
-            // SET_FEATURE we just issued. The SET_FEATURE wire form
-            // (per Microsoft HID-over-I2C spec §7.2.3.1) is:
+            // GET_FEATURE for report 1, [2] = the GET_FEATURE for
+            // report 3, [3] = the SET_FEATURE for report 3. The
+            // GET wire form (HID-over-I2C spec §7.2.3.2) is the
+            // bare command, no length field — the length rides in
+            // the read:
             //   [cmd_addr_lo, cmd_addr_hi,
             //    (report_type<<4) | report_id,
-            //    SET_REPORT opcode,
-            //    data_addr_lo, data_addr_hi,
-            //    total_len_lo, total_len_hi,
-            //    report_id,
-            //    body...]
+            //    GET_REPORT opcode,
+            //    data_addr_lo, data_addr_hi]
+            // and the SET wire form (§7.2.3.1) is the same prefix
+            // with SET_REPORT and the report bytes appended.
             let writes = bus_for_check.writes();
-            if writes.len() < 2 {
-                return TestResult::Fail("expected at least 2 bus writes");
+            if writes.len() != 4 {
+                return TestResult::Fail("expected exactly 4 bus writes");
             }
-            let w = &writes[1];
             // From make_descriptor_bytes:
             //   wCommandRegister = 0x0005, wDataRegister = 0x0006.
             // From the synthetic PTP descriptor:
             //   Device Mode feature report id = 0x03.
-            if w.len() < 10 {
-                return TestResult::Fail("SET_FEATURE wire write too short");
+            let get1 = &writes[1];
+            if get1.len() != 6 {
+                return TestResult::Fail("GET_FEATURE wire write must be 6 bytes");
             }
-            if w[0] != 0x05 || w[1] != 0x00 {
+            if get1[0] != 0x05 || get1[1] != 0x00 {
+                return TestResult::Fail("cmd_register low/high bytes wrong");
+            }
+            // report_type (FEATURE=0x03) in high nibble, report_id
+            // (0x01) in low nibble → 0x31.
+            if get1[2] != 0x31 {
+                return TestResult::Fail("report type+id byte wrong on GET 1");
+            }
+            // GET_REPORT opcode = 0x02.
+            if get1[3] != 0x02 {
+                return TestResult::Fail("GET_REPORT opcode byte wrong on GET 1");
+            }
+            if get1[4] != 0x06 || get1[5] != 0x00 {
+                return TestResult::Fail("data_register low/high bytes wrong on GET 1");
+            }
+            let get = &writes[2];
+            if get.len() != 6 {
+                return TestResult::Fail("GET_FEATURE wire write must be 6 bytes");
+            }
+            if get[0] != 0x05 || get[1] != 0x00 {
                 return TestResult::Fail("cmd_register low/high bytes wrong");
             }
             // report_type (FEATURE=0x03) in high nibble, report_id
             // (0x03) in low nibble → 0x33.
-            if w[2] != 0x33 {
+            if get[2] != 0x33 {
+                return TestResult::Fail("report type+id byte wrong");
+            }
+            // GET_REPORT opcode = 0x02.
+            if get[3] != 0x02 {
+                return TestResult::Fail("GET_REPORT opcode byte wrong");
+            }
+            if get[4] != 0x06 || get[5] != 0x00 {
+                return TestResult::Fail("data_register low/high bytes wrong");
+            }
+            let set = &writes[3];
+            if set.len() < 10 {
+                return TestResult::Fail("SET_FEATURE wire write too short");
+            }
+            if set[0] != 0x05 || set[1] != 0x00 {
+                return TestResult::Fail("cmd_register low/high bytes wrong");
+            }
+            if set[2] != 0x33 {
                 return TestResult::Fail("report type+id byte wrong");
             }
             // SET_REPORT opcode = 0x03.
-            if w[3] != 0x03 {
+            if set[3] != 0x03 {
                 return TestResult::Fail("SET_REPORT opcode byte wrong");
             }
-            if w[4] != 0x06 || w[5] != 0x00 {
+            if set[4] != 0x06 || set[5] != 0x00 {
                 return TestResult::Fail("data_register low/high bytes wrong");
             }
             // Total length: 2 (prefix) + 1 (report_id) + 1 (mode body) = 4.
-            if w[6] != 0x04 || w[7] != 0x00 {
+            if set[6] != 0x04 || set[7] != 0x00 {
                 return TestResult::Fail("total length field wrong");
             }
             // The echoed report id.
-            if w[8] != 0x03 {
+            if set[8] != 0x03 {
                 return TestResult::Fail("echoed report id wrong");
             }
-            // The mode byte — MULTI_TOUCH = 0x03.
-            if w[9] != narf_hid::ptp::mode::MULTI_TOUCH {
-                return TestResult::Fail("mode byte != MULTI_TOUCH");
+            // The mode byte — TOUCHPAD = 0x03.
+            if set[9] != mode::TOUCHPAD {
+                return TestResult::Fail("mode byte != TOUCHPAD");
             }
             TestResult::Pass
         })
     }
     kernel_test_in!(
         "drivers/input/i2c-hid",
-        smoke_set_ptp_multi_touch_mode_writes_set_feature
+        smoke_mt_set_modes_writes_device_mode_feature
     );
 }
 
@@ -6651,6 +6704,485 @@ kernel_test_in!(
     smoke_mt_max_contact_count_decode_defaults
 );
 
+// Rich MT Feature descriptor (issue #2801 fixture): the canonical
+// 2-finger PTP input report (ID 1, including its Contact Count
+// Maximum Feature field) plus a Configuration TLC (Feature
+// report ID 3) carrying Device Mode, Contact Count Maximum,
+// Button Type, Latency Mode, Surface Switch and Button Switch
+// as one byte each, in that order — and a second Feature report
+// (ID 4) carrying the Win8 blob usage (vendor page 0xFF00,
+// usage 0xC5).
+fn mt_feature_config_tlc_bytes() -> alloc::vec::Vec<u8> {
+    alloc::vec![
+        0x05, 0x0D, // Usage Page (Digitizer)
+        0x09, 0x0E, // Usage (Configuration)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x03, //   Report ID (3)
+        0x09, 0x22, //   Usage (Finger)
+        0xA1, 0x02, //   Collection (Logical)
+        0x09, 0x52, //     Usage (Device Mode)
+        0x15, 0x00, //     Logical Min (0)
+        0x25, 0x0A, //     Logical Max (10)
+        0x75, 0x08, //     Report Size (8)
+        0x95, 0x01, //     Report Count (1)
+        0xB1, 0x02, //     Feature (Data,Var,Abs)
+        0x09, 0x55, //     Usage (Contact Count Maximum)
+        0x25, 0x0A, //     Logical Max (10)
+        0xB1, 0x02, //     Feature
+        0x09, 0x59, //     Usage (Button Type)
+        0x25, 0x01, //     Logical Max (1)
+        0xB1, 0x02, //     Feature
+        0x09, 0x60, //     Usage (Latency Mode)
+        0x25, 0x01, //     Logical Max (1)
+        0xB1, 0x02, //     Feature
+        0x09, 0x57, //     Usage (Surface Switch)
+        0x25, 0x01, //     Logical Max (1)
+        0xB1, 0x02, //     Feature
+        0x09, 0x58, //     Usage (Button Switch)
+        0x25, 0x01, //     Logical Max (1)
+        0xB1, 0x02, //     Feature
+        0xC0, //   End Collection
+        // Win8 blob Feature report (ID 4)
+        0x06, 0x00, 0xFF, // Usage Page (Vendor 0xFF00)
+        0x09, 0xC5, //   Usage (0xC5)
+        0xA1, 0x01, //   Collection (Application)
+        0x85, 0x04, //     Report ID (4)
+        0x09, 0xC5, //     Usage (0xC5)
+        0x15, 0x00, //     Logical Min (0)
+        0x26, 0xFF, 0x00, // Logical Max (255)
+        0x75, 0x08, //     Report Size (8)
+        0x95, 0x01, //     Report Count (1)
+        0xB1, 0x02, //     Feature
+        0xC0, //   End Collection
+        0xC0, // End Collection
+    ]
+}
+
+fn mt_feature_descriptor_blob() -> alloc::vec::Vec<u8> {
+    let mut blob: alloc::vec::Vec<u8> = alloc::vec![
+        0x05, 0x0D, // Usage Page (Digitizer)
+        0x09, 0x05, // Usage (Touch Pad)
+        0xA1, 0x01, // Collection (Application)
+        0x85, 0x01, //   Report ID (1)
+        0x09, 0x22, //   Usage (Finger)
+        0xA1, 0x02, //   Collection (Logical)
+        0x09, 0x42, //     Usage (Tip Switch)
+        0x15, 0x00, //     Logical Min (0)
+        0x25, 0x01, //     Logical Max (1)
+        0x75, 0x01, //     Report Size (1)
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0x09, 0x32, //     Usage (In Range)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0x75, 0x06, //     Report Size (6) — padding
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x03, //     Input (Cnst,Var,Abs)
+        0x09, 0x51, //     Usage (Contact ID)
+        0x25, 0x7F, //     Logical Max (127)
+        0x75, 0x08, //     Report Size (8)
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x02, //     Input
+        0x05, 0x01, //     Usage Page (Generic Desktop)
+        0x09, 0x30, //     Usage (X)
+        0x15, 0x00, //     Logical Min (0)
+        0x26, 0xFF, 0x0F, // Logical Max (4095)
+        0x75, 0x10, //     Report Size (16)
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0x09, 0x31, //     Usage (Y)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0xC0, //   End Collection
+        0x09, 0x22, //   Usage (Finger)
+        0xA1, 0x02, //   Collection (Logical)
+        0x09, 0x42, //     Usage (Tip Switch)
+        0x15, 0x00, //     Logical Min (0)
+        0x25, 0x01, //     Logical Max (1)
+        0x75, 0x01, //     Report Size (1)
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0x09, 0x32, //     Usage (In Range)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0x75, 0x06, //     Report Size (6) — padding
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x03, //     Input (Cnst,Var,Abs)
+        0x09, 0x51, //     Usage (Contact ID)
+        0x25, 0x7F, //     Logical Max (127)
+        0x75, 0x08, //     Report Size (8)
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x02, //     Input
+        0x05, 0x01, //     Usage Page (Generic Desktop)
+        0x09, 0x30, //     Usage (X)
+        0x15, 0x00, //     Logical Min (0)
+        0x26, 0xFF, 0x0F, // Logical Max (4095)
+        0x75, 0x10, //     Report Size (16)
+        0x95, 0x01, //     Report Count (1)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0x09, 0x31, //     Usage (Y)
+        0x81, 0x02, //     Input (Data,Var,Abs)
+        0xC0, //   End Collection
+        0x05, 0x0D, //   Usage Page (Digitizer)
+        0x09, 0x54, //   Usage (Contact Count)
+        0x15, 0x00, //   Logical Min (0)
+        0x25, 0x08, //   Logical Max (8)
+        0x75, 0x08, //   Report Size (8)
+        0x95, 0x01, //   Report Count (1)
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0x09, 0x55, //   Usage (Contact Count Maximum)
+        0x25, 0x0A, //   Logical Max (10)
+        0xB1, 0x02, //   Feature (Data,Var,Abs)
+        0x05, 0x01, //   Usage Page (Generic Desktop)
+        0x09, 0x3B, //   Usage (Scan Time)
+        0x15, 0x00, //   Logical Min (0)
+        0x27, 0xFF, 0xFF, 0x00, 0x00, // Logical Max (65535)
+        0x75, 0x10, //   Report Size (16)
+        0x95, 0x01, //   Report Count (1)
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0x05, 0x09, //   Usage Page (Button)
+        0x19, 0x01, //   Usage Minimum (1)
+        0x29, 0x01, //   Usage Maximum (1)
+        0x15, 0x00, //   Logical Min (0)
+        0x25, 0x01, //   Logical Max (1)
+        0x75, 0x01, //   Report Size (1)
+        0x95, 0x01, //   Report Count (1)
+        0x81, 0x02, //   Input (Data,Var,Abs)
+        0x75, 0x07, //   Report Size (7) — padding
+        0x95, 0x01, //   Report Count (1)
+        0x81, 0x03, //   Input (Cnst,Var,Abs)
+        0xC0, //   End Collection
+    ];
+    blob.extend_from_slice(&mt_feature_config_tlc_bytes());
+    blob
+}
+
+/// Fake `MtFeatureIo` for the #2801 smokes: serves canned
+/// GET_FEATURE responses per report ID (report-ID byte first, as
+/// the transport returns them) and records every SET.
+struct FakeFeatureIo {
+    gets: alloc::vec::Vec<(u8, alloc::vec::Vec<u8>)>,
+    sets: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u8, alloc::vec::Vec<u8>)>>,
+    fail_get: bool,
+}
+
+impl FakeFeatureIo {
+    fn new(gets: alloc::vec::Vec<(u8, alloc::vec::Vec<u8>)>) -> Self {
+        Self {
+            gets,
+            sets: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            fail_get: false,
+        }
+    }
+
+    fn failing() -> Self {
+        let mut io = Self::new(alloc::vec::Vec::new());
+        io.fail_get = true;
+        io
+    }
+
+    fn sets(&self) -> alloc::vec::Vec<(u8, alloc::vec::Vec<u8>)> {
+        self.sets.lock().clone()
+    }
+}
+
+use alloc::boxed::Box;
+
+#[async_trait::async_trait]
+impl crate::hid_mt_features::MtFeatureIo for FakeFeatureIo {
+    async fn get_feature(
+        &self,
+        report_id: u8,
+        buf: &mut [u8],
+    ) -> Result<usize, crate::hid_mt_features::MtFeatureError> {
+        if self.fail_get {
+            return Err(crate::hid_mt_features::MtFeatureError::Io);
+        }
+        let Some((_, body)) = self.gets.iter().find(|(id, _)| *id == report_id) else {
+            return Err(crate::hid_mt_features::MtFeatureError::Io);
+        };
+        let n = body.len().min(buf.len());
+        buf[..n].copy_from_slice(&body[..n]);
+        Ok(n)
+    }
+
+    async fn set_feature(
+        &self,
+        report_id: u8,
+        body: &[u8],
+    ) -> Result<(), crate::hid_mt_features::MtFeatureError> {
+        self.sets.lock().push((report_id, body.to_vec()));
+        Ok(())
+    }
+}
+
+/// Canned GET_FEATURE responses for the rich fixture: the device
+/// reports 7 contacts maximum, a pressure-pad button type, and
+/// the Win8 blob present.
+fn rich_feature_gets() -> alloc::vec::Vec<(u8, alloc::vec::Vec<u8>)> {
+    alloc::vec![
+        (1, alloc::vec![0x01, 0x07]),
+        (3, alloc::vec![0x03, 0x03, 0x07, 0x01, 0x00, 0x00, 0x00]),
+        (4, alloc::vec![0x04, 0xAA]),
+    ]
+}
+
+fn smoke_mt_feature_mapping_reads_wire_values() -> TestResult {
+    use crate::hid_mt_features::{feature_mapping, ButtonType};
+    use crate::tests::i2c_hid_smokes::run_async;
+    use narf_hid::descriptor::parse;
+
+    let blob = mt_feature_descriptor_blob();
+    let parsed = match parse(&blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("parse(rich fixture) failed"),
+    };
+    let io = FakeFeatureIo::new(rich_feature_gets());
+    run_async(async move {
+        let values = feature_mapping(&parsed, &io).await;
+        if values.wire_max_contacts != Some(7) {
+            return TestResult::Fail("wire max contacts must be 7");
+        }
+        if values.button_type != ButtonType::Pressurepad {
+            return TestResult::Fail("button type must be Pressurepad");
+        }
+        if !values.win8_blob_fetched {
+            return TestResult::Fail("Win8 blob must be fetched");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_feature_mapping_reads_wire_values
+);
+
+fn smoke_mt_set_modes_writes_all_five_usages() -> TestResult {
+    use crate::hid_mt_features::{
+        feature_mapping, mode, set_modes, ButtonType, LatencyMode, MtModeArgs, ReportMode,
+    };
+    use crate::hid_multitouch::{MtClass, MtShape};
+    use crate::tests::i2c_hid_smokes::run_async;
+    use narf_hid::descriptor::parse;
+
+    let blob = mt_feature_descriptor_blob();
+    let parsed = match parse(&blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("parse(rich fixture) failed"),
+    };
+    let io = FakeFeatureIo::new(rich_feature_gets());
+    run_async(async move {
+        // Mapping first: the attach below must see the wire values.
+        let values = feature_mapping(&parsed, &io).await;
+        let args = MtModeArgs {
+            input_mode: mode::TOUCHPAD,
+            class_max: Some(5),
+            force_get_feature: false,
+            latency: LatencyMode::Normal,
+            report_mode: ReportMode::ALL,
+        };
+        let written = match set_modes(&parsed, &io, &args).await {
+            Ok(w) => w,
+            Err(_) => return TestResult::Fail("set_modes returned Err"),
+        };
+        // Report 1 (its ContactMax Feature field, clamped 7→5)
+        // and report 3 (all five usages). Report 4 carries only
+        // the Win8 blob — GET-only, never written.
+        if written != alloc::vec![1u8, 3] {
+            return TestResult::Fail("set_modes must write reports 1 and 3");
+        }
+        let sets = io.sets();
+        if sets.len() != 2 {
+            return TestResult::Fail("expected exactly 2 SET_FEATURE calls");
+        }
+        if sets[0] != (1, alloc::vec![0x05]) {
+            return TestResult::Fail("report 1 SET must carry contactmax 5");
+        }
+        // [mode=3, contactmax=5, buttontype=1, latency=0,
+        //  surface=1, button=1]
+        if sets[1] != (3, alloc::vec![0x03, 0x05, 0x01, 0x00, 0x01, 0x01]) {
+            return TestResult::Fail("report 3 SET body wrong");
+        }
+        // The attach uses the wire value: class Win8 carries no
+        // cap, so max_contacts is the wire 7, and the button type
+        // is recorded from the mapping.
+        let dev = match crate::hid_multitouch::MtDevice::attach_shape(
+            &parsed,
+            MtClass::Win8,
+            MtShape::TouchPad,
+            &values,
+        ) {
+            Some(d) => d,
+            None => return TestResult::Fail("attach_shape rejected the rich fixture"),
+        };
+        if dev.max_contacts != 7 {
+            return TestResult::Fail("attach must use wire max_contacts 7");
+        }
+        if dev.button_type != ButtonType::Pressurepad {
+            return TestResult::Fail("attach must record Pressurepad button type");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_set_modes_writes_all_five_usages
+);
+
+fn smoke_mt_set_modes_suspend_writes_high_latency_no_reports() -> TestResult {
+    use crate::hid_mt_features::{mode, set_modes, LatencyMode, MtModeArgs, ReportMode};
+    use crate::tests::i2c_hid_smokes::run_async;
+    use narf_hid::descriptor::parse;
+
+    let blob = mt_feature_descriptor_blob();
+    let parsed = match parse(&blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("parse(rich fixture) failed"),
+    };
+    let io = FakeFeatureIo::new(rich_feature_gets());
+    run_async(async move {
+        // Suspend shape: HIGH latency, no reports (Linux
+        // `mt_suspend` with DISABLE_WAKEUP) — and no class cap,
+        // so ContactMax is left alone on both reports.
+        let args = MtModeArgs {
+            input_mode: mode::TOUCHPAD,
+            class_max: None,
+            force_get_feature: false,
+            latency: LatencyMode::High,
+            report_mode: ReportMode::NONE,
+        };
+        let written = match set_modes(&parsed, &io, &args).await {
+            Ok(w) => w,
+            Err(_) => return TestResult::Fail("set_modes returned Err"),
+        };
+        if written != alloc::vec![3u8] {
+            return TestResult::Fail("suspend set_modes must write report 3 only");
+        }
+        let sets = io.sets();
+        if sets.len() != 1 {
+            return TestResult::Fail("expected exactly 1 SET_FEATURE call");
+        }
+        // [mode=3, contactmax=7 (unchanged), buttontype=1,
+        //  latency=1, surface=0, button=0]
+        if sets[0] != (3, alloc::vec![0x03, 0x07, 0x01, 0x01, 0x00, 0x00]) {
+            return TestResult::Fail("suspend report 3 SET body wrong");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_set_modes_suspend_writes_high_latency_no_reports
+);
+
+fn smoke_mt_set_modes_get_failure_falls_back_to_zeroed_body() -> TestResult {
+    use crate::hid_mt_features::{
+        feature_mapping, mode, set_modes, ButtonType, LatencyMode, MtModeArgs, ReportMode,
+    };
+    use crate::tests::i2c_hid_smokes::run_async;
+    use narf_hid::descriptor::parse;
+
+    let blob = mt_feature_descriptor_blob();
+    let parsed = match parse(&blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("parse(rich fixture) failed"),
+    };
+    let io = FakeFeatureIo::failing();
+    run_async(async move {
+        // Mapping on a GET failure falls back to the descriptor:
+        // ContactMax from the logical maximum, Button Type
+        // unknown, blob unfetched.
+        let values = feature_mapping(&parsed, &io).await;
+        if values.wire_max_contacts != Some(10) {
+            return TestResult::Fail("failed GET must fall back to logical max 10");
+        }
+        if values.button_type != ButtonType::Unknown {
+            return TestResult::Fail("failed GET must leave button type Unknown");
+        }
+        if values.win8_blob_fetched {
+            return TestResult::Fail("failed GET must leave the blob unfetched");
+        }
+        // And `set_modes` still writes the mode byte from the
+        // zeroed body instead of failing outright.
+        let args = MtModeArgs {
+            input_mode: mode::TOUCHPAD,
+            class_max: None,
+            force_get_feature: false,
+            latency: LatencyMode::Normal,
+            report_mode: ReportMode::ALL,
+        };
+        let written = match set_modes(&parsed, &io, &args).await {
+            Ok(w) => w,
+            Err(_) => return TestResult::Fail("set_modes must not fail on GET failure"),
+        };
+        if written != alloc::vec![3u8] {
+            return TestResult::Fail("zeroed-body set_modes must write report 3 only");
+        }
+        let sets = io.sets();
+        if sets.len() != 1 {
+            return TestResult::Fail("expected exactly 1 SET_FEATURE call");
+        }
+        // [mode=3, contactmax=0, buttontype=0, latency=0,
+        //  surface=1, button=1]
+        if sets[0] != (3, alloc::vec![0x03, 0x00, 0x00, 0x00, 0x01, 0x01]) {
+            return TestResult::Fail("zeroed-body report 3 SET body wrong");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_set_modes_get_failure_falls_back_to_zeroed_body
+);
+
+fn smoke_mt_set_modes_touchscreen_writes_mode_02() -> TestResult {
+    use crate::hid_mt_features::{mode, set_modes, LatencyMode, MtModeArgs, ReportMode};
+    use crate::tests::i2c_hid_smokes::run_async;
+    use narf_hid::descriptor::parse;
+
+    // The canonical touchscreen blob carries no Device Mode
+    // field; appending the Configuration TLC gives it one, so
+    // the touchscreen probe writes mode 0x02 (Linux
+    // `mt_probe`'s TOUCHSCREEN default).
+    let mut blob = narf_hid::touchscreen::__touchscreen_descriptor_blob().to_vec();
+    blob.extend_from_slice(&mt_feature_config_tlc_bytes());
+    let parsed = match parse(&blob) {
+        Ok(p) => p,
+        Err(_) => return TestResult::Fail("parse(touchscreen + TLC) failed"),
+    };
+    let io = FakeFeatureIo::new(alloc::vec![(
+        3,
+        alloc::vec![0x03, 0x00, 0x00, 0x00, 0x00, 0x00]
+    )]);
+    run_async(async move {
+        let args = MtModeArgs {
+            input_mode: mode::TOUCHSCREEN,
+            class_max: None,
+            force_get_feature: false,
+            latency: LatencyMode::Normal,
+            report_mode: ReportMode::ALL,
+        };
+        let written = match set_modes(&parsed, &io, &args).await {
+            Ok(w) => w,
+            Err(_) => return TestResult::Fail("set_modes returned Err"),
+        };
+        if written != alloc::vec![3u8] {
+            return TestResult::Fail("touchscreen set_modes must write report 3 only");
+        }
+        let sets = io.sets();
+        if sets.len() != 1 {
+            return TestResult::Fail("expected exactly 1 SET_FEATURE call");
+        }
+        // [mode=2, contactmax=0, buttontype=0, latency=0,
+        //  surface=1, button=1]
+        if sets[0] != (3, alloc::vec![0x02, 0x00, 0x00, 0x00, 0x01, 0x01]) {
+            return TestResult::Fail("touchscreen report 3 SET body wrong");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_set_modes_touchscreen_writes_mode_02
+);
+
 fn smoke_mt_five_finger_contacts_emit_five_slot_events() -> TestResult {
     use crate::hid_multitouch::{
         MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
@@ -7377,6 +7909,7 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
         &pad_parsed,
         MtClass::Win8,
         MtShape::TouchPad,
+        &crate::hid_mt_features::MtFeatureValues::default(),
     ) {
         Some(d) => d,
         None => return TestResult::Fail("attach_shape(TouchPad) rejected the PTP blob"),
@@ -7389,13 +7922,18 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
         &pad_parsed,
         MtClass::Default,
         MtShape::TouchScreen,
+        &crate::hid_mt_features::MtFeatureValues::default(),
     )
     .is_some()
     {
         return TestResult::Fail("attach_shape(TouchScreen) accepted a touchpad descriptor");
     }
     // Plain attach() on the same blob picks the TouchPad shape.
-    match crate::hid_multitouch::MtDevice::attach(&pad_parsed, MtClass::Win8) {
+    match crate::hid_multitouch::MtDevice::attach(
+        &pad_parsed,
+        MtClass::Win8,
+        &crate::hid_mt_features::MtFeatureValues::default(),
+    ) {
         Some(d) if d.shape == MtShape::TouchPad => {}
         _ => return TestResult::Fail("attach() did not pick TouchPad on the PTP blob"),
     }
@@ -7410,6 +7948,7 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
         &screen_parsed,
         MtClass::Default,
         MtShape::TouchScreen,
+        &crate::hid_mt_features::MtFeatureValues::default(),
     ) {
         Some(d) => d,
         None => {
@@ -7427,6 +7966,7 @@ fn smoke_mt_attach_shape_binds_one_device_per_shape() -> TestResult {
         &screen_parsed,
         MtClass::Win8,
         MtShape::TouchPad,
+        &crate::hid_mt_features::MtFeatureValues::default(),
     )
     .is_some()
     {
@@ -7454,7 +7994,11 @@ fn smoke_mt_attach_registers_device_in_registry() -> TestResult {
         Ok(p) => p,
         Err(_) => return TestResult::Fail("PTP blob parse"),
     };
-    let dev = match crate::hid_multitouch::MtDevice::attach(&parsed, MtClass::Win8) {
+    let dev = match crate::hid_multitouch::MtDevice::attach(
+        &parsed,
+        MtClass::Win8,
+        &crate::hid_mt_features::MtFeatureValues::default(),
+    ) {
         Some(d) => d,
         None => return TestResult::Fail("attach rejected the PTP blob"),
     };
@@ -7515,6 +8059,7 @@ fn smoke_mt_screen_matches_legacy_touch_ring_stream() -> TestResult {
         &parsed,
         MtClass::Default,
         MtShape::TouchScreen,
+        &crate::hid_mt_features::MtFeatureValues::default(),
     ) {
         Some(d) => d,
         None => return TestResult::Fail("attach_shape rejected the touchscreen blob"),

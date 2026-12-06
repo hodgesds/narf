@@ -71,6 +71,14 @@ pub mod digitizer {
     pub const CONTACT_COUNT: u16 = 0x54;
     pub const CONTACT_COUNT_MAX: u16 = 0x55;
     pub const SCAN_TIME: u16 = 0x56;
+    /// Surface Switch — `HID_DG_SURFACESWITCH` (Linux
+    /// `include/linux/hid.h:313`, 0x000d0057). Written by
+    /// `mt_set_modes` from the CONTACTS half of the report mode.
+    pub const SURFACE_SWITCH: u16 = 0x57;
+    /// Button Switch — `HID_DG_BUTTONSWITCH` (Linux
+    /// `include/linux/hid.h:314`, 0x000d0058). Written by
+    /// `mt_set_modes` from the BUTTONS half of the report mode.
+    pub const BUTTON_SWITCH: u16 = 0x58;
     pub const BUTTON_TYPE: u16 = 0x59;
     pub const SECONDARY_BARREL_SWITCH: u16 = 0x5A;
     pub const DEVICE_MODE: u16 = 0x52;

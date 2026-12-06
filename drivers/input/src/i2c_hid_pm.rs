@@ -19,7 +19,10 @@
 //!
 //! Sequences (all framing reused verbatim from `I2cHidDriver`,
 //! itself grounded in the Microsoft HID-over-I2C spec §7.2):
-//! - **Prepare (suspend):** `SET_POWER(SLEEP)` — opcode 0x08,
+//! - **Prepare (suspend):** the MT modes first (Linux
+//!   `mt_suspend`, `hid-multitouch.c:2211`: HIGH latency, no
+//!   reports unless the class keeps wakeup and the device may
+//!   wake up), then `SET_POWER(SLEEP)` — opcode 0x08,
 //!   data [`POWER_SLEEP`] (0x01) — per bound device; then, for a
 //!   device whose wakeup source was configured at probe time
 //!   (issue #2823), arm its GPIO wake IRQ
@@ -31,10 +34,10 @@
 //!   RESET opcode 0x01, then poll the Input register for the
 //!   zero-length sentinel, exactly as `I2cHidDriver::reset` does;
 //!   re-read the HID descriptor; `SET_POWER(ON)` 0x08/0x00),
-//!   then, for PTP devices, the `SET_FEATURE(Device Mode =
-//!   MULTI_TOUCH)` report the pump sent at probe time — a RESET
-//!   drops the mode, so without the re-set the touchpad falls
-//!   back to legacy mouse-emulation reporting.
+//!   then the full MT mode restore (`mt_set_modes`, NORMAL + ALL,
+//!   issue #2801) — a RESET drops the modes, so without the
+//!   re-apply the touchpad falls back to legacy mouse-emulation
+//!   reporting.
 //!
 //! State: the pump task owns its `I2cHidDriver` and this module
 //! never touches it. At probe time the pump records a snapshot
@@ -96,18 +99,76 @@ pub struct I2cHidWakeup {
 
 /// One bound HID-over-I2C device's resume/suspend snapshot.
 ///
-/// `ptp_mode` is the full wire buffer `build_mode_feature_report`
-/// produced at probe time — `[report_id, body...]` — or `None`
-/// when the device has no PTP Device Mode feature (keyboard-only
-/// / touchscreen / sensor devices skip the mode restore).
+/// `mt_modes` carries the probe-time MT mode state (issue #2801)
+/// for touchpad/touchscreen devices — `None` for devices with no
+/// MT shape (keyboard-only / sensor / pen). `wakeup` is the
+/// probe-time wakeup-source configuration (issue #2823).
 #[derive(Clone, Debug)]
 pub struct I2cHidPmDevice {
     bus: Arc<dyn I2cBus>,
     addr: u8,
     hid_desc_register: u16,
     descriptor: HidDescriptor,
-    ptp_mode: Option<Vec<u8>>,
+    mt_modes: Option<MtModesSnapshot>,
     wakeup: I2cHidWakeup,
+}
+
+/// Probe-time MT mode state for one bound device (issue #2801),
+/// so suspend/resume can re-apply the exact `mt_set_modes` end
+/// states without re-parsing or re-fetching: the parsed report
+/// descriptor plus the device-wide input mode and class data the
+/// per-usage rules need.
+#[derive(Clone, Debug)]
+pub struct MtModesSnapshot {
+    descriptor: narf_hid::descriptor::ReportDescriptor,
+    input_mode: u8,
+    class_max: Option<u8>,
+    force_get_feature: bool,
+    disable_wakeup: bool,
+}
+
+impl MtModesSnapshot {
+    /// Build the snapshot from the probe-time values: the parsed
+    /// descriptor, the device-wide input mode, and the MT class
+    /// the bind resolved.
+    pub fn from_probe(
+        descriptor: &narf_hid::descriptor::ReportDescriptor,
+        input_mode: u8,
+        class: crate::hid_multitouch::MtClass,
+    ) -> Self {
+        let entry = crate::hid_multitouch::lookup_class(class);
+        Self {
+            descriptor: descriptor.clone(),
+            input_mode,
+            class_max: if entry.max_contacts > 0 {
+                Some(entry.max_contacts)
+            } else {
+                None
+            },
+            force_get_feature: entry
+                .quirks
+                .contains(crate::hid_multitouch::MtQuirks::FORCE_GET_FEATURE),
+            disable_wakeup: entry
+                .quirks
+                .contains(crate::hid_multitouch::MtQuirks::DISABLE_WAKEUP),
+        }
+    }
+
+    /// [`MtModeArgs`](crate::hid_mt_features::MtModeArgs) for one
+    /// transition from the stored probe-time values.
+    fn mode_args(
+        &self,
+        latency: crate::hid_mt_features::LatencyMode,
+        report_mode: crate::hid_mt_features::ReportMode,
+    ) -> crate::hid_mt_features::MtModeArgs {
+        crate::hid_mt_features::MtModeArgs {
+            input_mode: self.input_mode,
+            class_max: self.class_max,
+            force_get_feature: self.force_get_feature,
+            latency,
+            report_mode,
+        }
+    }
 }
 
 impl I2cHidPmDevice {
@@ -155,13 +216,17 @@ static HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
 
 /// Snapshot one bound device for suspend/resume. Called by the
 /// pump after it has read the descriptor, parsed the report
-/// descriptor, and (for PTP devices) set multi-touch mode.
-/// Re-recording the same (bus, address) replaces the prior
-/// snapshot so a pump restart can't double-quiesce a device.
+/// descriptor, and (for MT devices) run the probe-time feature
+/// get/set. Re-recording the same (bus, address) replaces the
+/// prior snapshot so a pump restart can't double-quiesce a device.
 /// `wakeup` is the probe-time wakeup-source configuration
 /// (issue #2823): the `_CRS` GpioInt wake bit plus the GPIO
 /// controller's shared interrupt vector.
-pub fn record_device(driver: &I2cHidDriver, ptp_mode: Option<Vec<u8>>, wakeup: I2cHidWakeup) {
+pub fn record_device(
+    driver: &I2cHidDriver,
+    mt_modes: Option<MtModesSnapshot>,
+    wakeup: I2cHidWakeup,
+) {
     let Some(descriptor) = driver.descriptor() else {
         return;
     };
@@ -170,7 +235,7 @@ pub fn record_device(driver: &I2cHidDriver, ptp_mode: Option<Vec<u8>>, wakeup: I
         addr: driver.addr(),
         hid_desc_register: driver.hid_desc_register(),
         descriptor,
-        ptp_mode,
+        mt_modes,
         wakeup,
     };
     let key = device.key();
@@ -374,8 +439,11 @@ impl AsyncSystemPm for I2cHidSystemPm {
     }
 }
 
-/// Quiesce one device: SET_POWER(SLEEP) over its bus, then arm
-/// its wake IRQ when it may wake (issue #2823).
+/// Quiesce one device: MT modes first (Linux `mt_suspend`,
+/// `hid-multitouch.c:2211`: HIGH latency, no reports unless the
+/// class keeps wakeup and the device may wake up), then
+/// `SET_POWER(SLEEP)` over its bus, then arm its wake IRQ when
+/// it may wake (issue #2823).
 ///
 /// Linux `i2c_hid_core_suspend` (`i2c-hid-core.c:980-1000`) sends
 /// SLEEP, disables the IRQ, and powers the device down only when
@@ -385,7 +453,9 @@ impl AsyncSystemPm for I2cHidSystemPm {
 /// performs at `dpm_suspend_noirq`: the vector stays armed across
 /// the suspend window, and an attention interrupt on it latches a
 /// system wakeup. A device that may not wake is never armed — it
-/// sleeps and cannot wake the system.
+/// sleeps and cannot wake the system. A failed mode-set is logged
+/// and the SLEEP still goes out — Linux's `mt_suspend` returns 0
+/// unconditionally.
 async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
     let driver = I2cHidDriver::from_descriptor(
         device.bus.clone(),
@@ -393,6 +463,34 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
         device.hid_desc_register,
         device.descriptor,
     );
+    if let Some(modes) = &device.mt_modes {
+        // The device is started (the pump runs it); the snapshot
+        // handle only mirrors that so the GET/SET pass the
+        // STARTED gate (issue #2814).
+        driver.mark_started();
+        // Linux `mt_suspend`: reports stay on only when the class
+        // keeps wakeup AND the device may actually wake the system
+        // (issue #2823's probe-time `may_wakeup`); otherwise NONE.
+        let report_mode = if modes.disable_wakeup || !device.wakeup.may_wakeup {
+            crate::hid_mt_features::ReportMode::NONE
+        } else {
+            crate::hid_mt_features::ReportMode::ALL
+        };
+        if let Err(e) = crate::hid_mt_features::set_modes(
+            &modes.descriptor,
+            &driver,
+            &modes.mode_args(crate::hid_mt_features::LatencyMode::High, report_mode),
+        )
+        .await
+        {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-pm: suspend MT mode-set failed ({:?}); continuing to SLEEP",
+                e
+            );
+        }
+    }
     driver
         .set_power(POWER_SLEEP)
         .await
@@ -407,8 +505,8 @@ async fn suspend_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> 
 /// Re-arm one device: RESET + re-init via the transport reset
 /// entry point (`I2cHidDriver::reset_transport`, issue #2814:
 /// RESET with bounded retry, descriptor re-read, SET_POWER(ON)),
-/// then the PTP multi-touch mode restore when the device had one
-/// at probe time.
+/// then the full MT mode restore (`mt_set_modes`, NORMAL + ALL,
+/// issue #2801) when the device had MT modes at probe time.
 ///
 /// Whether resume RESETs at all is #2816's scope (Linux resets
 /// only on the RESET_ON_RESUME quirk): this path still RESETs
@@ -444,19 +542,23 @@ async fn resume_one(device: &I2cHidPmDevice) -> Result<(), DeviceSuspendError> {
         .reset_transport(&crate::i2c_hid::RetryPolicy::default())
         .await
         .map_err(|_| DeviceSuspendError::DriverError)?;
-    if let Some(mode) = &device.ptp_mode {
-        // Wire buffer is [report_id, body...]; SET_REPORT takes
-        // them as separate args (same split as the pump's
-        // `set_ptp_multi_touch_mode`). An empty snapshot (never
-        // produced by `build_mode_feature_report`, which always
-        // emits at least the report ID) is skipped, not indexed.
-        let Some((&report_id, body)) = mode.split_first() else {
-            return Ok(());
-        };
-        driver
-            .set_feature_report(report_id, body)
-            .await
-            .map_err(|_| DeviceSuspendError::DriverError)?;
+    if let Some(modes) = &device.mt_modes {
+        // Full mode restore (Linux `mt_resume` / `mt_reset_resume`,
+        // `hid-multitouch.c:2227-2246`): NORMAL latency, ALL
+        // reports. A RESET drops the device modes, so without this
+        // the pad falls back to legacy mouse-emulation reporting.
+        // A failed restore is an error, as the old single-mode
+        // restore was: resume must leave the modes applied.
+        crate::hid_mt_features::set_modes(
+            &modes.descriptor,
+            &driver,
+            &modes.mode_args(
+                crate::hid_mt_features::LatencyMode::Normal,
+                crate::hid_mt_features::ReportMode::ALL,
+            ),
+        )
+        .await
+        .map_err(|_| DeviceSuspendError::DriverError)?;
     }
     Ok(())
 }
@@ -577,25 +679,25 @@ pub mod tests {
     /// `record_device` exactly as the pump does. Returns `None`
     /// when the setup descriptor read fails. No wakeup source: the
     /// default device may not wake, as a polled device would not.
-    fn record_mock_device(ptp_mode: Option<Vec<u8>>) -> Option<alloc::sync::Arc<MockBus>> {
-        record_mock_device_wakeup(ptp_mode, 0x04F3, 0x3045, 0x2c, I2cHidWakeup::default())
+    fn record_mock_device(mt_modes: Option<MtModesSnapshot>) -> Option<alloc::sync::Arc<MockBus>> {
+        record_mock_device_for(mt_modes, 0x04F3, 0x3045)
     }
 
     /// Same, with the caller's VID:PID in the descriptor — the
     /// snapshot's power quirks key off those fields.
     fn record_mock_device_for(
-        ptp_mode: Option<Vec<u8>>,
+        mt_modes: Option<MtModesSnapshot>,
         vendor: u16,
         product: u16,
     ) -> Option<alloc::sync::Arc<MockBus>> {
-        record_mock_device_wakeup(ptp_mode, vendor, product, 0x2c, I2cHidWakeup::default())
+        record_mock_device_wakeup(mt_modes, vendor, product, 0x2c, I2cHidWakeup::default())
     }
 
     /// Same, with the caller's wakeup-source configuration and
     /// slave address — the snapshot's suspend arming and input
     /// wakeup events key off those fields.
     fn record_mock_device_wakeup(
-        ptp_mode: Option<Vec<u8>>,
+        mt_modes: Option<MtModesSnapshot>,
         vendor: u16,
         product: u16,
         addr: u8,
@@ -612,8 +714,30 @@ pub mod tests {
         // read returned.
         let bus_dyn2: Arc<dyn I2cBus> = bus.clone();
         let snapshot_driver = I2cHidDriver::from_descriptor(bus_dyn2, addr, 0x0001, desc);
-        record_device(&snapshot_driver, ptp_mode, wakeup);
+        record_device(&snapshot_driver, mt_modes, wakeup);
         Some(bus)
+    }
+
+    /// An MT modes snapshot built from the canonical PTP fixture
+    /// descriptor (Device Mode Feature report ID 3, one body
+    /// byte): the snapshot the pump records for a Win8 touchpad
+    /// at probe time (issue #2801).
+    fn snapshot_from_ptp_blob() -> MtModesSnapshot {
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = narf_hid::parse(blob).expect("PTP blob parses");
+        MtModesSnapshot::from_probe(
+            &parsed,
+            narf_hid::ptp::mode::MULTI_TOUCH,
+            crate::hid_multitouch::MtClass::Win8,
+        )
+    }
+
+    /// The `GET_FEATURE` response the mock serves for the mode
+    /// report: length 4 (2 length bytes + report ID + 1 body
+    /// byte), report ID 3, body 0x03 (MULTI_TOUCH — the device
+    /// already runs in the mode the probe set).
+    fn get_feature_mode_response() -> Vec<u8> {
+        alloc::vec![0x04, 0x00, 0x03, 0x03]
     }
 
     fn smoke_i2c_hid_pm_suspend_sends_set_power_sleep() -> TestResult {
@@ -645,19 +769,64 @@ pub mod tests {
         smoke_i2c_hid_pm_suspend_sends_set_power_sleep
     );
 
-    fn smoke_i2c_hid_pm_resume_resets_powers_on_restores_ptp() -> TestResult {
-        // PTP mode report the pump would have built: report ID 7,
-        // one body byte (MULTI_TOUCH mode value 0x03).
-        let Some(bus) = record_mock_device(Some(alloc::vec![0x07, 0x03])) else {
+    fn smoke_i2c_hid_pm_suspend_applies_mt_modes_before_sleep() -> TestResult {
+        // With an MT snapshot, suspend first re-applies the modes
+        // (Linux `mt_suspend`: HIGH latency, no reports — the
+        // fixture device has no wakeup source, so the report mode
+        // is NONE — and the PTP blob has no Latency / Surface /
+        // Button Switch fields anyway, so the wire still shows
+        // one GET + one SET for the Device Mode report), then
+        // SET_POWER(SLEEP).
+        let Some(bus) = record_mock_device(Some(snapshot_from_ptp_blob())) else {
+            return TestResult::Fail("setup descriptor read failed");
+        };
+        bus.stage_read(get_feature_mode_response());
+        let devices = __devices_for_test();
+        let r = run(__suspend_one_for_test(&devices[0]));
+        if r.is_err() {
+            return TestResult::Fail("suspend_one errored on a healthy mock bus");
+        }
+        let writes = bus.writes();
+        // [0] desc-pointer (setup); [1] GET_FEATURE(Device Mode):
+        // [05 00][(0x03<<4)|0x03][GET_REPORT 0x02][06 00];
+        // [2] SET_FEATURE(Device Mode): [05 00][0x33][0x03]
+        // [06 00][len 4 LE][03][03]; [3] SET_POWER(SLEEP).
+        if writes.len() != 4 {
+            return TestResult::Fail("expected desc + GET + SET_FEATURE + SLEEP writes");
+        }
+        if writes[1] != alloc::vec![0x05, 0x00, 0x33, 0x02, 0x06, 0x00] {
+            return TestResult::Fail("GET_FEATURE(Device Mode) frame bytes wrong");
+        }
+        if writes[2] != alloc::vec![0x05, 0x00, 0x33, 0x03, 0x06, 0x00, 0x04, 0x00, 0x03, 0x03] {
+            return TestResult::Fail("suspend SET_FEATURE(Device Mode) frame bytes wrong");
+        }
+        if writes[3] != alloc::vec![0x05, 0x00, 0x01, 0x08] {
+            return TestResult::Fail("SET_POWER(SLEEP) frame bytes wrong");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid-pm",
+        smoke_i2c_hid_pm_suspend_applies_mt_modes_before_sleep
+    );
+
+    fn smoke_i2c_hid_pm_resume_resets_powers_on_restores_mt_modes() -> TestResult {
+        // MT modes snapshot from the canonical PTP fixture (Device
+        // Mode Feature report ID 3, one body byte).
+        let Some(bus) = record_mock_device(Some(snapshot_from_ptp_blob())) else {
             return TestResult::Fail("setup descriptor read failed");
         };
         // RESET's sentinel poll reads the Input register; stage a
         // zero-length report so reset() returns on first poll.
         // `reset_transport` then re-reads the HID descriptor
         // (issue #2814), so stage the descriptor bytes after the
-        // sentinel, in the order the resume consumes them.
+        // sentinel, in the order the resume consumes them. The
+        // mode restore then GETs the Device Mode report before
+        // SETting it (read-modify-write), so stage that response
+        // last.
         bus.stage_read(alloc::vec![0u8, 0u8]);
         bus.stage_read(make_descriptor_bytes());
+        bus.stage_read(get_feature_mode_response());
         let devices = __devices_for_test();
         let r = run(__resume_one_for_test(&devices[0]));
         if r.is_err() {
@@ -672,10 +841,14 @@ pub mod tests {
         // [05 00 00 01]; the sentinel poll is a receive-only read
         // with no input-register pointer write; [3] descriptor
         // re-read pointer [01 00] (reset_transport re-runs init);
-        // [4] SET_FEATURE(Device Mode): [05 00][(0x03<<4)|0x07]
-        //     [0x03][06 00][len 2+1+1=4 LE][07][03].
-        if writes.len() != 5 {
-            return TestResult::Fail("expected desc + ON + RESET + re-read + SET_FEATURE writes");
+        // [4] GET_FEATURE(Device Mode): [05 00][(0x03<<4)|0x03]
+        //     [GET_REPORT 0x02][06 00];
+        // [5] SET_FEATURE(Device Mode): [05 00][0x33][0x03]
+        //     [06 00][len 2+1+1=4 LE][03][03].
+        if writes.len() != 6 {
+            return TestResult::Fail(
+                "expected desc + ON + RESET + re-read + GET + SET_FEATURE writes",
+            );
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
@@ -686,17 +859,20 @@ pub mod tests {
         if writes[3] != alloc::vec![0x01, 0x00] {
             return TestResult::Fail("reset_transport descriptor re-read pointer wrong");
         }
-        if writes[4] != alloc::vec![0x05, 0x00, 0x37, 0x03, 0x06, 0x00, 0x04, 0x00, 0x07, 0x03] {
-            return TestResult::Fail("PTP SET_FEATURE(Device Mode) frame bytes wrong");
+        if writes[4] != alloc::vec![0x05, 0x00, 0x33, 0x02, 0x06, 0x00] {
+            return TestResult::Fail("GET_FEATURE(Device Mode) frame bytes wrong");
+        }
+        if writes[5] != alloc::vec![0x05, 0x00, 0x33, 0x03, 0x06, 0x00, 0x04, 0x00, 0x03, 0x03] {
+            return TestResult::Fail("MT mode SET_FEATURE(Device Mode) frame bytes wrong");
         }
         TestResult::Pass
     }
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_resume_resets_powers_on_restores_ptp
+        smoke_i2c_hid_pm_resume_resets_powers_on_restores_mt_modes
     );
 
-    fn smoke_i2c_hid_pm_resume_without_ptp_skips_mode_restore() -> TestResult {
+    fn smoke_i2c_hid_pm_resume_without_mt_modes_skips_restore() -> TestResult {
         let Some(bus) = record_mock_device(None) else {
             return TestResult::Fail("setup descriptor read failed");
         };
@@ -709,9 +885,9 @@ pub mod tests {
         let writes = bus.writes();
         // desc-pointer + ON preamble + RESET + re-read; the
         // trailing SET_POWER(ON) is a no-op after the preamble,
-        // and no SET_FEATURE follows without a PTP mode.
+        // and no GET/SET_FEATURE follows without MT modes.
         if writes.len() != 4 {
-            return TestResult::Fail("non-PTP resume must not emit a SET_FEATURE write");
+            return TestResult::Fail("non-MT resume must not emit a SET_FEATURE write");
         }
         if writes[1] != alloc::vec![0x05, 0x00, 0x00, 0x08] {
             return TestResult::Fail("SET_POWER(ON) preamble frame bytes wrong");
@@ -726,7 +902,7 @@ pub mod tests {
     }
     kernel_test_in!(
         "drivers/input/i2c-hid-pm",
-        smoke_i2c_hid_pm_resume_without_ptp_skips_mode_restore
+        smoke_i2c_hid_pm_resume_without_mt_modes_skips_restore
     );
 
     /// Elapsed wall time of a resume in nanoseconds, measured on
