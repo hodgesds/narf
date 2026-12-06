@@ -53,7 +53,10 @@ use narf_input::{
 };
 
 use crate::hid_elan::{ElanDeviceParams, ELAN_MAX_FINGERS, ELAN_MAX_PRESSURE};
-use crate::hid_multitouch::{CompletedFrame, FrameAccumulator};
+use crate::hid_multitouch::{
+    compute_slot, has_direct_slot_quirk, is_contact_valid, CompletedFrame, FrameAccumulator,
+    MtQuirks, STICKY_FINGERS_TIMEOUT_MS,
+};
 use crate::rmi4_core::Rmi4DeviceProbe;
 
 // ── evdev capability constructors ─────────────────────────────────────────────
@@ -129,6 +132,17 @@ fn add_mt_axes(caps: &mut DeviceCaps, max_slots: usize, x: AxisInfo, y: AxisInfo
     caps.add_abs_info(abs::ABS_MT_TRACKING_ID, axis(0, 0xFFFF));
     caps.add_abs_info(abs::ABS_MT_POSITION_X, x);
     caps.add_abs_info(abs::ABS_MT_POSITION_Y, y);
+}
+
+/// Declare the `ABS_MT_DISTANCE` axis (range 0..=1) on a node
+/// whose class carries the `HOVERING` quirk, so the `distance`
+/// the evdev pumps emit has a declared axis (Linux
+/// `mt_touch_input_mapping`:
+/// `input_set_abs_params(hi->input, ABS_MT_DISTANCE, 0, 1, 0, 0)`,
+/// `drivers/hid/hid-multitouch.c:886` at v7.4-rc5). The bind
+/// layer adds this after the base axes for hovering classes.
+pub fn add_mt_distance_axis(caps: &mut DeviceCaps) {
+    caps.add_abs_info(abs::ABS_MT_DISTANCE, axis(0, 1));
 }
 
 /// Caps for a Precision Touchpad collection: slot-protocol-B axes over
@@ -321,6 +335,10 @@ struct TouchSlot {
     /// `Some(contact_id)` while a finger is held in this slot;
     /// `None` when free.
     contact_id: Option<u8>,
+    /// Whether this slot was seen in the current report — used
+    /// by the `NOT_SEEN_MEANS_UP` sweep to release contacts the
+    /// frame did not carry.
+    seen_this_frame: bool,
 }
 
 /// Mutable per-device state the pump carries between reports.
@@ -331,19 +349,35 @@ pub struct TouchPumpState {
     /// Slot-protocol-B emitter for the evdev node (the global-ring
     /// path above keeps its own Down/Move/Up lifecycle).
     evdev: MtEvdevState,
+    /// Class quirks of the bound device (Linux `mt_class` for the
+    /// touchscreen shape — `Default` in practice). Drives
+    /// validity, hover, slot computation, the
+    /// `NOT_SEEN_MEANS_UP` sweep and the sticky-finger timer;
+    /// without them the pump cannot tell a hover from a lift.
+    quirks: MtQuirks,
+    /// Monotonic nanoseconds of the last processed report; the
+    /// sticky-finger expiry compares against this.
+    last_frame_ns: u64,
 }
 
 impl Default for TouchPumpState {
     fn default() -> Self {
-        Self::new()
+        Self::new(
+            crate::hid_multitouch::lookup_class(crate::hid_multitouch::MtClass::Default).quirks,
+        )
     }
 }
 
 impl TouchPumpState {
-    pub fn new() -> Self {
+    pub fn new(quirks: MtQuirks) -> Self {
         Self {
-            slots: [TouchSlot { contact_id: None }; MAX_TOUCH_SLOTS],
+            slots: [TouchSlot {
+                contact_id: None,
+                seen_this_frame: false,
+            }; MAX_TOUCH_SLOTS],
             evdev: MtEvdevState::new(MAX_TOUCH_SLOTS),
+            quirks,
+            last_frame_ns: 0,
         }
     }
 
@@ -352,15 +386,28 @@ impl TouchPumpState {
     /// when every slot is in use — the caller (the per-report
     /// pump) treats that as "drop this contact, no room left",
     /// matching how Linux's hid-multitouch handles overflow.
-    fn map_contact(&mut self, contact_id: u8) -> Option<u8> {
-        for (i, s) in self.slots.iter().enumerate() {
+    /// The slot comes from [`compute_slot`] when the class
+    /// carries a direct-slot quirk, else from the keyed
+    /// first-free allocation. `num_received` is the count of
+    /// contacts already processed in this frame.
+    fn map_contact(&mut self, contact_id: u8, num_received: usize) -> Option<u8> {
+        if has_direct_slot_quirk(self.quirks) {
+            let slot = compute_slot(self.quirks, contact_id, num_received, MAX_TOUCH_SLOTS)?;
+            let s = &mut self.slots[slot as usize];
+            s.contact_id = Some(contact_id);
+            s.seen_this_frame = true;
+            return Some(slot);
+        }
+        for (i, s) in self.slots.iter_mut().enumerate() {
             if s.contact_id == Some(contact_id) {
+                s.seen_this_frame = true;
                 return Some(i as u8);
             }
         }
         for (i, s) in self.slots.iter_mut().enumerate() {
             if s.contact_id.is_none() {
                 s.contact_id = Some(contact_id);
+                s.seen_this_frame = true;
                 return Some(i as u8);
             }
         }
@@ -375,14 +422,81 @@ impl TouchPumpState {
             .map(|i| i as u8)
     }
 
+    /// Whether the slot for `contact_id` was already touched by
+    /// the frame currently being emitted — the `IGNORE_DUPLICATES`
+    /// guard.
+    fn slot_seen_this_frame(&self, contact_id: u8) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.contact_id == Some(contact_id) && s.seen_this_frame)
+    }
+
     /// Release the slot mapped to `contact_id`. No-op if it
     /// wasn't tracked.
     fn release(&mut self, contact_id: u8) {
         for s in self.slots.iter_mut() {
             if s.contact_id == Some(contact_id) {
                 s.contact_id = None;
+                s.seen_this_frame = false;
             }
         }
+    }
+
+    /// Begin a fresh frame: clear `seen_this_frame` on every slot
+    /// so the `NOT_SEEN_MEANS_UP` sweep can release stale contacts.
+    fn begin_frame(&mut self) {
+        for s in self.slots.iter_mut() {
+            s.seen_this_frame = false;
+        }
+    }
+
+    /// Whether the sticky-finger timer is armed: the class
+    /// carries `STICKY_FINGERS` and at least one slot is held.
+    pub fn sticky_armed(&self) -> bool {
+        self.quirks.contains(MtQuirks::STICKY_FINGERS)
+            && self.slots.iter().any(|s| s.contact_id.is_some())
+    }
+
+    /// Release every held slot (Linux `mt_release_contacts`) when
+    /// no report arrived within `STICKY_FINGERS_TIMEOUT_MS` of
+    /// `now_ns`. No-op when not armed or not yet expired. The
+    /// release rides the evdev frame on `node` (`None` releases
+    /// slot ownership without evdev emission); the integrated
+    /// buttons are left untouched. Returns the number of contacts
+    /// released.
+    pub fn expire_sticky(&mut self, now_ns: u64, node: Option<&DeviceNode>) -> usize {
+        if !self.sticky_armed() {
+            return 0;
+        }
+        if now_ns.saturating_sub(self.last_frame_ns) < STICKY_FINGERS_TIMEOUT_MS * 1_000_000 {
+            return 0;
+        }
+        let mut updates: Vec<MtContactUpdate> = Vec::new();
+        for (slot, s) in self.slots.iter().enumerate() {
+            if let Some(cid) = s.contact_id {
+                updates.push(MtContactUpdate {
+                    slot,
+                    active: false,
+                    tracking_id: cid as i32,
+                    x: 0,
+                    y: 0,
+                    pressure: None,
+                    touch_major: None,
+                    distance: None,
+                });
+            }
+        }
+        let n = updates.len();
+        for s in self.slots.iter_mut() {
+            s.contact_id = None;
+            s.seen_this_frame = false;
+        }
+        if let Some(node) = node {
+            let (left, right) = self.evdev.button_states();
+            self.evdev
+                .dispatch_frame(node, &updates, left, right, false);
+        }
+        n
     }
 }
 
@@ -453,18 +567,49 @@ fn pump_touchscreen_core(
     let n = (decoded.contact_count as usize).min(decoded.contacts.len());
     let (x_min, x_max) = profile.x_range;
     let (y_min, y_max) = profile.y_range;
+    let hovering = state.quirks.contains(MtQuirks::HOVERING);
+    state.begin_frame();
+    state.last_frame_ns = narf_time::monotonic_ns();
 
     // Emit one TouchEvent per advertised contact in this scan.
     // Down/Move derive from whether we'd previously allocated a
-    // slot for this contact_id; Up emits when Tip Switch is 0
-    // *and* the contact was tracked at the previous scan.
+    // slot for this contact_id; Up emits when the contact is
+    // valid but inactive (tip dropped, not hovering) *and* was
+    // tracked at the previous scan. Invalid contacts are skipped
+    // (Linux `mt_process_slot` returns 0 early) — the slot stays
+    // until the `NOT_SEEN_MEANS_UP` sweep below.
+    let mut num_received = 0usize;
     for c in decoded.contacts.iter().take(n) {
+        let valid = is_contact_valid(state.quirks, c.tip_switch, c.in_range, c.confidence);
         let cid = c.contact_id;
-        if c.tip_switch {
+        if !valid {
+            num_received += 1;
+            continue;
+        }
+        // `active = tip || inrange` under `HOVERING`, else tip
+        // alone (Linux `mt_process_slot`); `distance = !tip`.
+        let active = c.tip_switch || (hovering && c.in_range);
+        let distance = if hovering {
+            Some(if c.tip_switch { 0 } else { 1 })
+        } else {
+            None
+        };
+        if active {
             let was_active = state.slot_of(cid).is_some();
-            let slot = match state.map_contact(cid) {
+            // `IGNORE_DUPLICATES`: a contact already emitted in
+            // this frame is a firmware duplicate — emit once.
+            if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
+                && was_active
+                && state.slot_seen_this_frame(cid)
+            {
+                continue;
+            }
+            let slot = match state.map_contact(cid, num_received) {
                 Some(s) => s,
-                None => continue,
+                None => {
+                    num_received += 1;
+                    continue;
+                }
             };
             let xy_state = if was_active {
                 TouchState::Move
@@ -472,7 +617,17 @@ fn pump_touchscreen_core(
                 TouchState::Down
             };
             if emit_ring {
-                push_touch_event(slot, cid, c, xy_state, x_min, x_max, y_min, y_max);
+                push_touch_event(
+                    slot,
+                    cid,
+                    c,
+                    xy_state,
+                    distance.unwrap_or(0),
+                    x_min,
+                    x_max,
+                    y_min,
+                    y_max,
+                );
                 pushed += 1;
             }
             updates.push(MtContactUpdate {
@@ -483,14 +638,16 @@ fn pump_touchscreen_core(
                 y: c.y,
                 pressure: c.pressure,
                 touch_major: None,
+                distance,
             });
         } else if let Some(slot) = state.slot_of(cid) {
-            // Tip Switch dropped → release. Some firmwares emit
-            // a final "lift" frame with the position from the
-            // last hold; we surface that as an Up event so the
-            // consumer can finalise gestures.
+            // Valid but inactive: tip dropped and not hovering →
+            // release. Some firmwares emit a final "lift" frame
+            // with the position from the last hold; we surface
+            // that as an Up event so the consumer can finalise
+            // gestures.
             if emit_ring {
-                push_touch_event(slot, cid, c, TouchState::Up, x_min, x_max, y_min, y_max);
+                push_touch_event(slot, cid, c, TouchState::Up, 0, x_min, x_max, y_min, y_max);
                 pushed += 1;
             }
             updates.push(MtContactUpdate {
@@ -501,6 +658,45 @@ fn pump_touchscreen_core(
                 y: c.y,
                 pressure: None,
                 touch_major: None,
+                distance: None,
+            });
+            state.release(cid);
+        }
+        num_received += 1;
+    }
+
+    // `NOT_SEEN_MEANS_UP` (Linux `INPUT_MT_DROP_UNUSED`): a slot
+    // the frame did not see is released at frame sync. Without
+    // the quirk, a contact that vanished from the per-finger
+    // array stays held until an explicit release, as before.
+    if state.quirks.contains(MtQuirks::NOT_SEEN_MEANS_UP) {
+        let stale: Vec<(u8, u8)> = state
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let cid = s.contact_id?;
+                if !s.seen_this_frame {
+                    Some((i as u8, cid))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (slot, cid) in stale {
+            if emit_ring {
+                push_release_touch_event(slot, cid);
+                pushed += 1;
+            }
+            updates.push(MtContactUpdate {
+                slot: slot as usize,
+                active: false,
+                tracking_id: cid as i32,
+                x: 0,
+                y: 0,
+                pressure: None,
+                touch_major: None,
+                distance: None,
             });
             state.release(cid);
         }
@@ -514,12 +710,6 @@ fn pump_touchscreen_core(
         0
     };
 
-    // Edge case: a contact disappeared from the per-finger
-    // array entirely (Contact Count dropped, slot not present
-    // in this scan). Spec-compliant firmware always echoes a
-    // final "tip_switch=0" frame, so the bookkeeping above
-    // handles release. We don't synthesize Up events for
-    // missing slots — leave that for the next report.
     if emit_ring {
         pushed
     } else {
@@ -533,6 +723,7 @@ fn push_touch_event(
     contact_id: u8,
     c: &DecodedTouchContact,
     state: TouchState,
+    distance: i32,
     x_min: i32,
     x_max: i32,
     y_min: i32,
@@ -550,6 +741,24 @@ fn push_touch_event(
         y: ny,
         pressure,
         state,
+        distance,
+    }));
+}
+
+/// Push a slot-release event for a contact the frame did not
+/// carry (`NOT_SEEN_MEANS_UP` sweep) — synthesises an Up event
+/// without position update so consumers can clean up gesture
+/// state.
+fn push_release_touch_event(slot: u8, contact_id: u8) {
+    let _ = push_global(InputEvent::Touch(TouchEvent {
+        slot,
+        tracking_id: None,
+        id: contact_id as u16,
+        x: 0,
+        y: 0,
+        pressure: 0,
+        state: TouchState::Up,
+        distance: 0,
     }));
 }
 
@@ -566,17 +775,32 @@ fn push_touch_event(
 pub struct PtpPumpState {
     /// slot → wire contact id occupying it.
     slots: Vec<Option<u8>>,
+    /// Whether the slot was seen in the current frame — the
+    /// `NOT_SEEN_MEANS_UP` sweep releases slots the frame did
+    /// not carry.
+    seen: Vec<bool>,
     evdev: MtEvdevState,
     accum: FrameAccumulator<narf_hid::ptp::DecodedContact>,
+    /// Class quirks of the bound device (Linux `mt_class` — the
+    /// Goodix table row when the VID:PID matches, else generic
+    /// Win8). Drives validity, hover, slot computation, the
+    /// `NOT_SEEN_MEANS_UP` sweep and the sticky-finger timer.
+    quirks: MtQuirks,
+    /// Monotonic nanoseconds of the last completed frame; the
+    /// sticky-finger expiry compares against this.
+    last_frame_ns: u64,
 }
 
 impl PtpPumpState {
-    pub fn new(max_slots: usize) -> Self {
+    pub fn new(max_slots: usize, quirks: MtQuirks) -> Self {
         let max_slots = max_slots.max(1);
         Self {
             slots: alloc::vec![None; max_slots],
+            seen: alloc::vec![false; max_slots],
             evdev: MtEvdevState::new(max_slots),
             accum: FrameAccumulator::new(),
+            quirks,
+            last_frame_ns: 0,
         }
     }
 
@@ -584,26 +808,111 @@ impl PtpPumpState {
         self.slots.iter().position(|s| *s == Some(contact_id))
     }
 
-    fn map_contact(&mut self, contact_id: u8) -> Option<usize> {
+    /// Whether the slot for `contact_id` was already touched by
+    /// the frame currently being emitted — the `IGNORE_DUPLICATES`
+    /// guard.
+    fn slot_seen_this_frame(&self, contact_id: u8) -> bool {
+        match self.slot_of(contact_id) {
+            Some(s) => self.seen[s],
+            None => false,
+        }
+    }
+
+    /// Allocate a slot for `contact_id` if not already mapped,
+    /// returning `Some(slot)` on success. The slot comes from
+    /// [`compute_slot`] when the class carries a direct-slot
+    /// quirk, else from the keyed first-free allocation.
+    /// `num_received` is the count of contacts already processed
+    /// in this frame.
+    fn map_contact(&mut self, contact_id: u8, num_received: usize) -> Option<usize> {
+        if has_direct_slot_quirk(self.quirks) {
+            let slot =
+                compute_slot(self.quirks, contact_id, num_received, self.slots.len())? as usize;
+            self.slots[slot] = Some(contact_id);
+            self.seen[slot] = true;
+            return Some(slot);
+        }
         if let Some(s) = self.slot_of(contact_id) {
+            self.seen[s] = true;
             return Some(s);
         }
         let s = self.slots.iter().position(|s| s.is_none())?;
         self.slots[s] = Some(contact_id);
+        self.seen[s] = true;
         Some(s)
+    }
+
+    /// Begin a fresh frame: clear `seen` on every slot so the
+    /// `NOT_SEEN_MEANS_UP` sweep can release stale contacts.
+    fn begin_frame(&mut self) {
+        self.seen.fill(false);
+    }
+
+    /// Whether the sticky-finger timer is armed: the class
+    /// carries `STICKY_FINGERS` and at least one slot is held.
+    pub fn sticky_armed(&self) -> bool {
+        self.quirks.contains(MtQuirks::STICKY_FINGERS) && self.slots.iter().any(|s| s.is_some())
+    }
+
+    /// Release every held slot (Linux `mt_release_contacts`) when
+    /// no frame arrived within `STICKY_FINGERS_TIMEOUT_MS` of
+    /// `now_ns`. No-op when not armed or not yet expired. The
+    /// release rides one evdev frame on `node`; the integrated
+    /// buttons are left untouched. Returns the number of contacts
+    /// released.
+    pub fn expire_sticky(&mut self, now_ns: u64, node: &DeviceNode) -> usize {
+        if !self.sticky_armed() {
+            return 0;
+        }
+        if now_ns.saturating_sub(self.last_frame_ns) < STICKY_FINGERS_TIMEOUT_MS * 1_000_000 {
+            return 0;
+        }
+        let mut updates: Vec<MtContactUpdate> = Vec::new();
+        for (slot, cid) in self.slots.iter().enumerate() {
+            if let Some(cid) = cid {
+                updates.push(MtContactUpdate {
+                    slot,
+                    active: false,
+                    tracking_id: *cid as i32,
+                    x: 0,
+                    y: 0,
+                    pressure: None,
+                    touch_major: None,
+                    distance: None,
+                });
+            }
+        }
+        let n = updates.len();
+        for s in self.slots.iter_mut() {
+            *s = None;
+        }
+        self.seen.fill(false);
+        let (left, right) = self.evdev.button_states();
+        self.evdev
+            .dispatch_frame(node, &updates, left, right, false);
+        n
     }
 }
 
-/// Publish one decoded PTP report to the touchpad's evdev node. Every
-/// confident tip-down contact in the report becomes an MT contact —
-/// including the second and later fingers the old global-ring path
-/// dropped entirely. Reports sharing one Scan Time accumulate until
+/// Publish one decoded PTP report to the touchpad's evdev node.
+/// Every valid active contact in the report becomes an MT
+/// contact — including the second and later fingers the old
+/// global-ring path dropped entirely. Validity, hover and slot
+/// computation follow the bound class's quirks (Linux
+/// `mt_process_slot` / `mt_compute_slot`): confidence gates
+/// validity only for `VALID_IS_CONFIDENCE` classes, a hovering
+/// contact stays active with `ABS_MT_DISTANCE = 1`, and slots
+/// come from the contact id / number / id-minus-one when the
+/// class says so. Reports sharing one Scan Time accumulate until
 /// the frame is complete, so a contact split across packets is
-/// dispatched as one frame with one `SYN_REPORT`; a 0-count packet
-/// completes the frame, and a fresh 0-count frame releases every
-/// slot this pump still holds (this pump carries no class quirks to
-/// gate the release on — the class driver, once #2799's wiring lands,
-/// applies the `NOT_SEEN_MEANS_UP` gate). Returns the number of
+/// dispatched as one frame with one `SYN_REPORT`; a 0-count
+/// packet completes the frame, and a fresh 0-count frame releases
+/// every slot this pump still holds — but only for
+/// `NOT_SEEN_MEANS_UP` classes (a 0-count Win8 frame is usually
+/// a button-only packet, and releasing the fingers there would
+/// drop a held touch on every click). A contact the frame omits
+/// is likewise released only under `NOT_SEEN_MEANS_UP`
+/// (Linux `INPUT_MT_DROP_UNUSED`). Returns the number of
 /// non-SYN evdev events emitted (0 while a frame is accumulating).
 pub fn pump_ptp_report_to_evdev(
     profile: &PtpProfile,
@@ -648,32 +957,64 @@ fn dispatch_ptp_frame(
     frame: &CompletedFrame<narf_hid::ptp::DecodedContact>,
 ) -> usize {
     let mut updates: Vec<MtContactUpdate> = Vec::new();
+    let hovering = state.quirks.contains(MtQuirks::HOVERING);
+    let nsmu = state.quirks.contains(MtQuirks::NOT_SEEN_MEANS_UP);
+    state.begin_frame();
+    state.last_frame_ns = narf_time::monotonic_ns();
     if frame.contacts.is_empty() {
-        // Empty frame (0-count sentinel): the evdev layer only
-        // releases slots named by an update, so synthesise one
-        // inactive update per slot this pump still holds, and free
-        // the slot ownership here.
-        for (slot, cid) in state.slots.iter().enumerate() {
-            if let Some(cid) = cid {
-                updates.push(MtContactUpdate {
-                    slot,
-                    active: false,
-                    tracking_id: *cid as i32,
-                    x: 0,
-                    y: 0,
-                    pressure: None,
-                    touch_major: None,
-                });
+        // Empty frame (0-count sentinel): with
+        // `NOT_SEEN_MEANS_UP` every held slot is released at
+        // frame sync (Linux `INPUT_MT_DROP_UNUSED`); without it
+        // the slots stay — a 0-count Win8 frame is usually a
+        // button-only packet. The frame's button state still
+        // dispatches below.
+        if nsmu {
+            for (slot, cid) in state.slots.iter().enumerate() {
+                if let Some(cid) = cid {
+                    updates.push(MtContactUpdate {
+                        slot,
+                        active: false,
+                        tracking_id: *cid as i32,
+                        x: 0,
+                        y: 0,
+                        pressure: None,
+                        touch_major: None,
+                        distance: None,
+                    });
+                }
+            }
+            for s in state.slots.iter_mut() {
+                *s = None;
             }
         }
-        for s in state.slots.iter_mut() {
-            *s = None;
-        }
     } else {
+        let mut num_received = 0usize;
         for c in &frame.contacts {
-            let active = c.tip_switch && c.in_range && c.confidence;
+            let valid = is_contact_valid(state.quirks, c.tip_switch, c.in_range, c.confidence);
+            // Invalid contacts are skipped, not released (Linux
+            // `mt_process_slot` returns 0 early) — the slot stays
+            // until the `NOT_SEEN_MEANS_UP` sweep below.
+            if !valid {
+                num_received += 1;
+                continue;
+            }
+            // `active = tip || inrange` under `HOVERING`, else tip
+            // alone (Linux `mt_process_slot`); `distance = !tip`.
+            let active = c.tip_switch || (hovering && c.in_range);
+            let distance = if hovering {
+                Some(if c.tip_switch { 0 } else { 1 })
+            } else {
+                None
+            };
             if active {
-                match state.map_contact(c.contact_id) {
+                // `IGNORE_DUPLICATES`: a contact already emitted
+                // in this frame is a firmware duplicate — emit once.
+                if state.quirks.contains(MtQuirks::IGNORE_DUPLICATES)
+                    && state.slot_seen_this_frame(c.contact_id)
+                {
+                    continue;
+                }
+                match state.map_contact(c.contact_id, num_received) {
                     Some(slot) => updates.push(MtContactUpdate {
                         slot,
                         active: true,
@@ -682,8 +1023,12 @@ fn dispatch_ptp_frame(
                         y: c.y,
                         pressure: c.pressure,
                         touch_major: None,
+                        distance,
                     }),
-                    None => continue,
+                    None => {
+                        num_received += 1;
+                        continue;
+                    }
                 }
             } else if let Some(slot) = state.slot_of(c.contact_id) {
                 updates.push(MtContactUpdate {
@@ -694,6 +1039,41 @@ fn dispatch_ptp_frame(
                     y: c.y,
                     pressure: None,
                     touch_major: None,
+                    distance: None,
+                });
+                state.slots[slot] = None;
+            }
+            num_received += 1;
+        }
+        // `NOT_SEEN_MEANS_UP`: release slots the frame did not
+        // see (Linux `INPUT_MT_DROP_UNUSED` at frame sync). A
+        // non-empty frame that omits a held contact releases it;
+        // without the quirk the slot stays until an explicit
+        // release.
+        if nsmu {
+            let stale: Vec<(usize, u8)> = state
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let cid = (*s)?;
+                    if !state.seen[i] {
+                        Some((i, cid))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (slot, cid) in stale {
+                updates.push(MtContactUpdate {
+                    slot,
+                    active: false,
+                    tracking_id: cid as i32,
+                    x: 0,
+                    y: 0,
+                    pressure: None,
+                    touch_major: None,
+                    distance: None,
                 });
                 state.slots[slot] = None;
             }
@@ -994,7 +1374,17 @@ pub fn __pump_report_for_test(
 
 #[doc(hidden)]
 pub fn __new_state_for_test() -> TouchPumpState {
-    TouchPumpState::new()
+    TouchPumpState::new(
+        crate::hid_multitouch::lookup_class(crate::hid_multitouch::MtClass::Default).quirks,
+    )
+}
+
+/// Touchscreen pump state for a chosen class (issue #2803): the
+/// quirks drive validity, hover, slot computation, the
+/// `NOT_SEEN_MEANS_UP` sweep and the sticky-finger timer.
+#[doc(hidden)]
+pub fn __new_state_for_class_for_test(class: crate::hid_multitouch::MtClass) -> TouchPumpState {
+    TouchPumpState::new(crate::hid_multitouch::lookup_class(class).quirks)
 }
 
 #[doc(hidden)]
@@ -1021,8 +1411,20 @@ pub fn __pump_touchscreen_frame_to_evdev_for_test(
 }
 
 #[doc(hidden)]
-pub fn __new_ptp_state_for_test(max_slots: usize) -> PtpPumpState {
-    PtpPumpState::new(max_slots)
+pub fn __new_ptp_state_for_test(
+    max_slots: usize,
+    quirks: crate::hid_multitouch::MtQuirks,
+) -> PtpPumpState {
+    PtpPumpState::new(max_slots, quirks)
+}
+
+/// PTP pump state for a chosen class (issue #2803).
+#[doc(hidden)]
+pub fn __new_ptp_state_for_class_for_test(
+    max_slots: usize,
+    class: crate::hid_multitouch::MtClass,
+) -> PtpPumpState {
+    PtpPumpState::new(max_slots, crate::hid_multitouch::lookup_class(class).quirks)
 }
 
 #[doc(hidden)]
@@ -1063,6 +1465,33 @@ pub fn __build_decoded_for_test(contacts: &[(u8, bool, i32, i32)]) -> DecodedTou
             pressure: None,
             in_range: tip,
             confidence: true,
+        });
+    }
+    let n = decoded.len() as u8;
+    DecodedTouchReport {
+        contacts: decoded,
+        contact_count: n,
+    }
+}
+
+/// Build a synthetic [`DecodedTouchReport`] from
+/// `(contact_id, tip, in_range, confidence, x, y)` tuples — the
+/// flags-aware variant of [`__build_decoded_for_test`] for hover
+/// / confidence-gating tests.
+#[doc(hidden)]
+pub fn __build_decoded_flags_for_test(
+    contacts: &[(u8, bool, bool, bool, i32, i32)],
+) -> DecodedTouchReport {
+    let mut decoded = Vec::with_capacity(contacts.len());
+    for &(cid, tip, in_range, confidence, x, y) in contacts {
+        decoded.push(DecodedTouchContact {
+            tip_switch: tip,
+            contact_id: cid,
+            x,
+            y,
+            pressure: None,
+            in_range,
+            confidence,
         });
     }
     let n = decoded.len() as u8;

@@ -967,6 +967,7 @@ impl PumpState {
                     y: TouchEvent::normalise_axis(c.y, y_range.0, y_range.1) as i32,
                     pressure: c.pressure,
                     state,
+                    distance: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
@@ -976,6 +977,7 @@ impl PumpState {
                     y: c.y,
                     pressure: Some(c.pressure),
                     touch_major: None,
+                    distance: None,
                 });
                 self.slots[i] = true;
                 self.last_pos[i] = (c.x, c.y);
@@ -990,6 +992,7 @@ impl PumpState {
                     y: TouchEvent::normalise_axis(ly, y_range.0, y_range.1) as i32,
                     pressure: 0,
                     state: TouchState::Up,
+                    distance: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
@@ -999,6 +1002,7 @@ impl PumpState {
                     y: ly,
                     pressure: None,
                     touch_major: None,
+                    distance: None,
                 });
                 self.slots[i] = false;
                 pushed += 1;

@@ -266,6 +266,14 @@ impl GpioWake {
         self.waiters.wake(1);
     }
 
+    /// Consume a pending wake without registering a waiter.
+    /// Returns `true` when an IRQ arrived since the flag was last
+    /// consumed. Used by the sticky-finger poll loop, which cannot
+    /// park on `wait()` while a release deadline is pending.
+    fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::Acquire)
+    }
+
     fn wait(&self) -> GpioWakeWait<'_> {
         GpioWakeWait { source: self }
     }
@@ -1310,14 +1318,34 @@ async fn pump_task_inner(
         None
     };
 
+    // Multitouch class for the touchpad shape: the Goodix table
+    // row when the VID:PID matches, else generic Win8 (issue
+    // #2803 — the evdev pump and the caps need the same quirks
+    // the class driver binds).
+    let ptp_class = ptp.as_ref().map(|_| {
+        mt_class_for_ptp(
+            &identity.acpi_hid,
+            hid_desc.w_vendor_id,
+            hid_desc.w_product_id,
+        )
+    });
+    let ptp_quirks = ptp_class
+        .map(|c| crate::hid_multitouch::lookup_class(c).quirks)
+        .unwrap_or(crate::hid_multitouch::MtQuirks::EMPTY);
+
     // Register evdev nodes for the digitizer collections so userspace
     // (libinput) enumerates a real touchpad / touchscreen / pen with
     // this device's identity — previously these collections reached
     // only the in-kernel global ring and no `/dev/input/event*` node
     // existed for them at all (issue #764).
     let ptp_node = ptp.as_ref().map(|profile| {
-        let caps =
+        let mut caps =
             crate::i2c_hid_touch::build_ptp_caps(profile, &identity.caps("Touchpad", &hid_desc));
+        // Hovering classes report `ABS_MT_DISTANCE` per slot
+        // (Linux `mt_touch_input_mapping`).
+        if ptp_quirks.contains(crate::hid_multitouch::MtQuirks::HOVERING) {
+            crate::i2c_hid_touch::add_mt_distance_axis(&mut caps);
+        }
         bound.register(caps)
     });
     let touch_node = touchscreen.as_ref().map(|profile| {
@@ -1409,17 +1437,12 @@ async fn pump_task_inner(
             hid_group,
         );
     }
-    let mt_pad = ptp
-        .as_ref()
+    let mt_pad = ptp_class
         .filter(|_| hid_group.is_multitouch())
-        .and_then(|_| {
+        .and_then(|class| {
             attach_mt_device(
                 &parsed,
-                mt_class_for_ptp(
-                    &identity.acpi_hid,
-                    hid_desc.w_vendor_id,
-                    hid_desc.w_product_id,
-                ),
+                class,
                 crate::hid_multitouch::MtShape::TouchPad,
                 &path,
                 mt_features,
@@ -1467,12 +1490,19 @@ async fn pump_task_inner(
     // relative-pointer semantics for in-kernel consumers — that is
     // intentional, issue #2809: the cursor is a single pointer, and
     // the full contact set reaches the ring as slot-B TouchEvents
-    // via the class driver, not through this feed).
-    let mut ptp_state =
-        crate::i2c_hid_touch::PtpPumpState::new(ptp.as_ref().map(|p| p.contacts_max).unwrap_or(1));
+    // via the class driver, not through this feed). The bound
+    // class's quirks drive the pump's validity, hover, slot
+    // computation, `NOT_SEEN_MEANS_UP` sweep and sticky-finger
+    // timer (issue #2803).
+    let mut ptp_state = crate::i2c_hid_touch::PtpPumpState::new(
+        ptp.as_ref().map(|p| p.contacts_max).unwrap_or(1),
+        ptp_quirks,
+    );
     // Per-device touchscreen slot tracker (touchscreen path emits
     // TouchEvent per contact with normalised coordinates).
-    let mut touch_state = crate::i2c_hid_touch::TouchPumpState::new();
+    let mut touch_state = crate::i2c_hid_touch::TouchPumpState::new(
+        crate::hid_multitouch::lookup_class(crate::hid_multitouch::MtClass::Default).quirks,
+    );
     // Per-device pen/stylus state tracker.
     let mut pen_state = crate::i2c_hid_touch::PenPumpState::default();
     // Per-device keyboard + consumer report-diff trackers.
@@ -1512,7 +1542,33 @@ async fn pump_task_inner(
             }
             // Arm before consuming/rechecking the IRQ flag. Pending parks
             // without a self-wake; a delivery before/during arm is durable.
-            wake.wait().await;
+            // While a sticky-finger timer is armed (a touch is held on a
+            // `STICKY_FINGERS` class), do not park indefinitely: a device
+            // that stops reporting a lifted contact would leave the
+            // evdev slots stuck until the next IRQ, which may never
+            // come. Poll the wake flag every `INPUT_POLL_INTERVAL_MS`
+            // instead, so the expiry check below runs and releases
+            // the stuck slots ~100 ms after the last frame (issue
+            // #2803). Polling stops as soon as no slot is held, so
+            // an idle device still parks on its IRQ.
+            if ptp_state.sticky_armed() || touch_state.sticky_armed() {
+                loop {
+                    if wake.take_pending() {
+                        break;
+                    }
+                    narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
+                    let now = narf_time::monotonic_ns();
+                    if let Some(node) = &ptp_node {
+                        ptp_state.expire_sticky(now, node);
+                    }
+                    touch_state.expire_sticky(now, touch_node.as_deref());
+                    if !ptp_state.sticky_armed() && !touch_state.sticky_armed() {
+                        break;
+                    }
+                }
+            } else {
+                wake.wait().await;
+            }
         } else if recovery_pending {
             // Keep recovery's existing immediate retry after its backoff.
             narf_scheduler::yield_now().await;
@@ -1521,6 +1577,22 @@ async fn pump_task_inner(
             narf_time::sleep_ms(INPUT_POLL_INTERVAL_MS).await;
         }
         recovery_pending = false;
+
+        // Sticky-finger expiry (issue #2803, Linux
+        // `mt_expired_timeout`): a device that stops reporting a
+        // lifted contact without a tip=0 frame leaves a stuck slot
+        // in the evdev pumps — release every held contact once
+        // `STICKY_FINGERS_TIMEOUT_MS` passes with no frame. The
+        // class driver's own slots are released by its timer-wheel
+        // timer (`MtDevice`); this covers the evdev slot tables,
+        // which the wheel cannot reach.
+        {
+            let now = narf_time::monotonic_ns();
+            if let Some(node) = &ptp_node {
+                ptp_state.expire_sticky(now, node);
+            }
+            touch_state.expire_sticky(now, touch_node.as_deref());
+        }
 
         let n = match driver.read_input_report(&mut buf).await {
             Ok(n) => {
