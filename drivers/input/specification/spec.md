@@ -244,6 +244,25 @@ wake, resume disarms it before any channel bring-up, and
 each AUX byte delivered on IRQ 12 records a wakeup event. The
 keyboard port's wakeup marking is out of scope (atkbd item).
 
+Elan vendor-format caps (issue #2850, Linux v7.4-rc5
+`drivers/hid/hid-elan.c`): `build_elan_caps` publishes the
+probe-time resolution on the X/Y axes — `res_x_dots_per_mm` /
+`res_y_dots_per_mm` from the `ELAN_PARAM_RES` query — as Linux
+`elan_input_configured` does with `input_abs_set_res(input,
+ABS_X, res_x)` / `ABS_Y` (`hid-elan.c:194-195`); the same
+function serves both buses, so the i2c node previously
+advertising res 0 left libinput unable to tell the pad's true
+resolution. `add_mt_axes` shares the X/Y `AxisInfo` with
+`ABS_MT_POSITION_X/Y`, so the MT axes carry the same resolution
+(Linux sets it only on `ABS_X` / `ABS_Y`; the MT copy is a
+consistent superset, matching the USB path's `elan_caps`).
+`convert_resolution` reads the firmware byte through a signed
+`char`, as Linux `elan_convert_res(char val)` does
+(`hid-elan.c:109-116`): a byte above 127 goes negative before
+the `(value * 10 + 790) * 10 / 254` arithmetic, so `0x80`
+yields -19 dots/mm (wrapping on the `unsigned int` return);
+real firmware bytes are small, so the branch is latent.
+
 ## 4. Invariants
 
 Exactly one wait future consumes each device's wake source. Pending does not

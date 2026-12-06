@@ -247,6 +247,18 @@ pub fn build_pen_caps(profile: &PenProfile, identity: &DeviceCaps) -> DeviceCaps
 /// classification as the PTP path — without them the pad falls
 /// into the touchscreen heuristic).
 ///
+/// Resolution (issue #2850): the X/Y axes publish the
+/// probe-time `res_x_dots_per_mm` / `res_y_dots_per_mm`, as
+/// Linux `elan_input_configured` does with
+/// `input_abs_set_res(input, ABS_X, res_x)` / `ABS_Y`
+/// (`hid-elan.c:194-195` at v7.4-rc5) — the same function serves
+/// both buses, so the i2c node previously advertising res 0 left
+/// libinput unable to tell the pad's true resolution. Mirrors
+/// the USB path (`rmi_elan::elan_caps`). `add_mt_axes` shares
+/// these `AxisInfo`s with `ABS_MT_POSITION_X/Y`, so the MT axes
+/// carry the same resolution (Linux sets it only on `ABS_X` /
+/// `ABS_Y`; the MT copy is a consistent superset).
+///
 /// `has_led` declares the `EV_LED` / `LED_MUTE` capability on
 /// HAS_LED devices (issue #1684): the input core then owns the
 /// mute state for this node and the pump drives the 0xBC feature
@@ -258,8 +270,10 @@ pub fn build_elan_caps(
     has_led: bool,
 ) -> DeviceCaps {
     let mut caps = identity.clone();
-    let x = axis(0, params.max_x as i32);
-    let y = axis(0, params.max_y as i32);
+    let mut x = axis(0, params.max_x as i32);
+    x.res = params.res_x_dots_per_mm as i32;
+    let mut y = axis(0, params.max_y as i32);
+    y.res = params.res_y_dots_per_mm as i32;
     add_mt_axes(&mut caps, ELAN_MAX_FINGERS, x, y);
     add_touchpad_tools(&mut caps, ELAN_MAX_FINGERS);
     // The pump reports `MT_TOOL_FINGER` per active slot (Linux
