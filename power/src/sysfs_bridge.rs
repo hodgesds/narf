@@ -2241,21 +2241,19 @@ mod tests {
             cleanup();
             return TestResult::Fail("scaling_cur_freq must not be re-registered");
         }
-        if policy.attr_show("scaling_governor").as_deref() != Some("schedutil\n") {
+        if policy.attr_show("scaling_governor").as_deref() != Some("performance\n") {
             cleanup();
-            return TestResult::Fail("initial governor must be schedutil (Balanced)");
+            return TestResult::Fail("initial governor must be performance");
         }
-        if policy.attr_show("energy_performance_preference").as_deref()
-            != Some("balance_performance\n")
-        {
+        if policy.attr_show("energy_performance_preference").as_deref() != Some("performance\n") {
             cleanup();
-            return TestResult::Fail("initial EPP must be balance_performance (0x80)");
+            return TestResult::Fail("initial EPP must be performance (0x00)");
         }
-        if policy.attr_show("scaling_min_freq").as_deref() != Some("38000\n")
+        if policy.attr_show("scaling_min_freq").as_deref() != Some("3800000\n")
             || policy.attr_show("scaling_max_freq").as_deref() != Some("7600000\n")
         {
             cleanup();
-            return TestResult::Fail("initial window must be the full hardware range");
+            return TestResult::Fail("initial window must be nominal..max (Performance)");
         }
         if policy.attr_show("cpuinfo_min_freq").as_deref() != Some("38000\n")
             || policy.attr_show("cpuinfo_max_freq").as_deref() != Some("7600000\n")
@@ -2294,6 +2292,18 @@ mod tests {
         {
             cleanup();
             return TestResult::Fail("affected/related cpus must be the CPU itself");
+        }
+        // The Balanced override stays available: storing "schedutil"
+        // drops the window floor to the hardware minimum and the
+        // EPP back to balance_performance.
+        if policy.attr_store("scaling_governor", b"schedutil") != Some(Ok(()))
+            || policy.attr_show("scaling_governor").as_deref() != Some("schedutil\n")
+            || policy.attr_show("scaling_min_freq").as_deref() != Some("38000\n")
+            || policy.attr_show("energy_performance_preference").as_deref()
+                != Some("balance_performance\n")
+        {
+            cleanup();
+            return TestResult::Fail("governor store schedutil must land and read back");
         }
         // Storing "performance" moves the window floor to nominal
         // and the EPP to 0x00 (the policy's own window, not a

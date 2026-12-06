@@ -305,7 +305,7 @@ the new target sits inside the hysteresis band.
 initcall only after `enable()` succeeds — with no live backend
 there is nothing to throttle and no device is published.
 
-On x86_64, `Balanced` is the default CPU frequency policy. Each online CPU
+On x86_64, `Performance` is the default CPU frequency policy. Each online CPU
 programs its own request MSR. Intel HWP starts in autonomous mode
 (`desired_perf = 0`) on each CPU. Under `Balanced` and `Powersave`,
 hardware selects the operating point within that CPU's policy and thermal
