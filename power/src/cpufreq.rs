@@ -151,9 +151,9 @@ pub enum Backend {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
     /// Request highest performance with a nominal floor.
+    #[default]
     Performance,
     /// Scale across the full hardware range, autonomously on Intel HWP.
-    #[default]
     Balanced,
     /// Scale only up to nominal performance with an energy-biased EPP.
     Powersave,
@@ -261,8 +261,8 @@ static PERCPU: IrqSafeSpinLock<[PerCpu; MAX_CPUS]> = IrqSafeSpinLock::new(
         userspace_speed: None,
         min_perf: 0,
         max_perf: 0,
-        epp: cppc_epp::BALANCED_PERFORMANCE,
-        policy: Policy::Balanced,
+        epp: cppc_epp::PERFORMANCE,
+        policy: Policy::Performance,
     }; MAX_CPUS],
 );
 
@@ -1171,13 +1171,13 @@ fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8) {
     slot.hw_min_perf = lowest;
     slot.nominal_perf = nominal;
     slot.hw_max_perf = highest;
-    slot.min_perf = lowest;
-    slot.max_perf = highest;
     slot.last_desired = 0;
     slot.last_cppc_request = None;
     slot.last_hwp_request = None;
-    slot.epp = cppc_epp::BALANCED_PERFORMANCE;
-    slot.policy = Policy::Balanced;
+    // Boot default: Performance. The policy owns the window and
+    // EPP from the hardware bounds, so there is exactly one place
+    // that decides what the default is (`Policy::default()`).
+    apply_policy_to_slot(slot, Policy::default());
 }
 
 fn validate_window(lowest: u8, nominal: u8, highest: u8) -> Result<(), CpuFreqError> {
@@ -1675,6 +1675,10 @@ mod smoke_tests {
     fn smoke_intel_hwp_autonomous_window() -> TestResult {
         let mut slot = PerCpu::default();
         seed_slot(&mut slot, 1, 13, 56);
+        // The seeded default is Performance; pin Balanced here so
+        // this test exercises the autonomous (desired 0) request
+        // path rather than the explicit-desired one.
+        apply_policy_to_slot(&mut slot, Policy::Balanced);
         slot.hwp_epp_supported = true;
         let mut writes = alloc::vec::Vec::new();
         let mut write = |value: u32| {
@@ -2196,6 +2200,25 @@ mod smoke_tests {
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_policy_windows);
 
+    /// The boot default is Performance: `Policy::default()` and a
+    /// freshly seeded slot both land on the nominal..max window
+    /// with EPP 0x00. Balanced stays available via `set_policy`
+    /// / `scaling_governor`.
+    fn smoke_cpufreq_default_policy_is_performance() -> TestResult {
+        if Policy::default() != Policy::Performance {
+            return TestResult::Fail("Policy::default must be Performance");
+        }
+        let mut slot = PerCpu::default();
+        seed_slot(&mut slot, 1, 100, 200);
+        if slot.policy != Policy::Performance
+            || (slot.min_perf, slot.max_perf, slot.epp) != (100, 200, cppc_epp::PERFORMANCE)
+        {
+            return TestResult::Fail("seeded slot must start Performance (nominal..max, EPP 0x00)");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_default_policy_is_performance);
+
     /// Backend priority resolution: HWP > CPPC > _PSS > None when
     /// multiple are supported. Detection is CPUID-driven and we
     /// can't fake CPUID inside a kernel-test, but the encode/decode
@@ -2524,9 +2547,9 @@ mod smoke_tests {
         let cpu = narf_lib::percpu::current_cpu() as u32;
         __seed_slot_for_test(cpu, 1, 100, 200);
         let state = |cpu: u32| current_perf(cpu).map(|p| (p.min, p.max, p.epp, p.policy));
-        if state(cpu) != Some((1, 200, cppc_epp::BALANCED_PERFORMANCE, Policy::Balanced)) {
+        if state(cpu) != Some((100, 200, cppc_epp::PERFORMANCE, Policy::Performance)) {
             __reset_for_test();
-            return TestResult::Fail("seeded slot must start balanced over the full window");
+            return TestResult::Fail("seeded slot must start performance over nominal..max");
         }
         if set_policy(cpu, Policy::Performance).is_err()
             || state(cpu) != Some((100, 200, cppc_epp::PERFORMANCE, Policy::Performance))
