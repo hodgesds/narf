@@ -4163,6 +4163,12 @@ pub(crate) mod tests {
         // Wrap: seed the counter at TRKID_MAX - 1 and drive three
         // touches on slot 0 — 0xfffe, 0xffff, then 0x0000.
         pump.__set_next_trkid_for_test(0xfffe);
+        // Release the frame-2 re-touch first: a slot that stays
+        // live keeps its id (Linux `input_mt_report_slot_state`),
+        // so without this lift the first wrap touch would be a
+        // Move with id 1, not a Down with 0xfffe.
+        pump.emit_contacts(&[absent], Some(false), (0, 1000), (0, 500), &node);
+        let _ = pop_touch();
         for want in [0xfffe, 0xffff, 0x0000] {
             pump.emit_contacts(
                 &[contact(100, 200)],
