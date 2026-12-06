@@ -91,6 +91,7 @@ macro_rules! bitflags_local {
 }
 
 pub mod descriptor;
+pub mod group;
 pub mod keyboard;
 pub mod pen;
 pub mod ptp;
@@ -102,6 +103,7 @@ pub mod usage;
 pub use descriptor::{
     parse, CollectionKind, DescriptorError, Field, FieldFlags, FieldKind, ReportDescriptor,
 };
+pub use group::{scan_group, HidGroup};
 pub use report::{extract, pack, ReportError};
 
 mod tests;
