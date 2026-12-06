@@ -71,7 +71,15 @@
 //! invalid packet is dropped whole (`PSMOUSE_BAD_DATA`).
 //! Decoded frames ride the global ring as `AbsoluteEvent`
 //! (`ABS_X`/`ABS_Y`, primary contact) + per-slot `TouchEvent`s,
-//! and the evdev node as one protocol-B MT frame per packet.
+//! and the evdev node as one protocol-B MT frame per packet,
+//! carrying the frame `ABS_PRESSURE` / `ABS_TOOL_WIDTH` (v2 when
+//! the firmware reports pressure, v3 always, v4 from the oldest
+//! live contact), `ABS_MT_TOUCH_MAJOR` on v4 head packets, and
+//! the `BTN_TOOL_*` keys from the hardware finger count
+//! (`BTN_TOOL_QUADTAP` only on hw v2/v4). Trackpoint packets
+//! report on a second evdev node, "ETPS/2 Elantech TrackPoint"
+//! (`REL_X`/`REL_Y` + stick buttons), registered only when the
+//! pad reports a trackpoint.
 //!
 //! Init sequence:
 //!   1. Enable the AUX channel via cmd 0xA8.
@@ -573,6 +581,24 @@ static ELANTECH_TRACKING: narf_lib::sync::IrqSafeSpinLock<psmouse::Ps2SlotTracki
 /// still run there).
 static ELANTECH_MT: narf_lib::sync::IrqSafeSpinLock<Option<MtEvdevState>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
+/// Evdev device node for the Elantech trackpoint (Linux
+/// `elantech_setup_ps2`: a second input device, "ETPS/2 Elantech
+/// TrackPoint", registered only when the pad reports a
+/// trackpoint). Registered in `init()`; `None` otherwise.
+static ELANTECH_TP_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+/// Evdev id of the registered trackpoint node, if any (needed
+/// to unregister it on re-probe, like `MOUSE_EVDEV_ID`).
+static ELANTECH_TP_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+/// Raw pointer cache for lock-free IRQ access to the trackpoint
+/// node (same shape as `MOUSE_NODE_PTR`).
+static ELANTECH_TP_NODE_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Last trackpoint button levels (bit0=left, bit1=right,
+/// bit2=middle), for edge-only `EV_KEY` emission on the
+/// trackpoint node.
+static ELANTECH_TP_BTNS: AtomicU8 = AtomicU8::new(0);
 
 /// ForcePad press state for the negotiated Synaptics pad
 /// (Linux `priv->press` / `priv->report_press` /
@@ -1759,6 +1785,19 @@ pub unsafe fn init() -> Result<(), InitError> {
         }
     }
 
+    // Second evdev node for the Elantech trackpoint (Linux
+    // `elantech_setup_ps2` registers it only when the pad
+    // reports a trackpoint); without one, trackpoint packets
+    // are consumed without reporting.
+    if let Some(info) = psmouse::elantech_info() {
+        if info.has_trackpoint {
+            let (tp_id, tp_arc) = ROUTER.register_device(elantech_trackpoint_caps());
+            ELANTECH_TP_NODE_PTR.store(Arc::as_ptr(&tp_arc) as *mut DeviceNode, Ordering::Release);
+            *ELANTECH_TP_NODE.lock() = Some(tp_arc);
+            *ELANTECH_TP_ID.lock() = Some(tp_id);
+        }
+    }
+
     // The recovery worker (issue #2835): drains the
     // resync/reconnect requests the IRQ feed path raises and
     // runs the port I/O in task context. Spawned once; a failed
@@ -2029,17 +2068,33 @@ pub(crate) fn mouse_evdev_caps() -> DeviceCaps {
                 caps.add_abs_info(abs::ABS_MT_TRACKING_ID, axis(0xFFFF));
                 caps.add_abs_info(abs::ABS_MT_POSITION_X, axis(info.x_max));
                 caps.add_abs_info(abs::ABS_MT_POSITION_Y, axis(info.y_max));
-                if info.reports_pressure {
+                // Frame pressure/width (Linux `elantech_set_input_params`,
+                // v7.4-rc5): v2/v3 declare `ABS_PRESSURE` /
+                // `ABS_TOOL_WIDTH` only when the firmware reports
+                // pressure; v4 always declares them (range of
+                // pressure and width is the same as v2, "report
+                // ABS_PRESSURE, ABS_TOOL_WIDTH for compatibility"),
+                // plus `ABS_MT_PRESSURE` and `ABS_MT_TOUCH_MAJOR`
+                // (0..15 × the queried width: the firmware reports
+                // how many trace lines the finger spans, converted
+                // to surface units as protocol B requires).
+                if info.hw_version == 4 || info.reports_pressure {
                     let pressure = axis(255);
                     caps.add_abs_info(abs::ABS_PRESSURE, pressure);
                     caps.add_abs_info(abs::ABS_TOOL_WIDTH, axis(15));
                     caps.add_abs_info(abs::ABS_MT_PRESSURE, pressure);
                 }
+                if info.hw_version == 4 {
+                    caps.add_abs_info(abs::ABS_MT_TOUCH_MAJOR, axis(15 * info.width));
+                }
                 caps.add_key(key::BTN_TOUCH);
                 caps.add_key(key::BTN_TOOL_FINGER);
                 caps.add_key(BTN_TOOL_DOUBLETAP);
                 caps.add_key(BTN_TOOL_TRIPLETAP);
-                if info.hw_version >= 2 {
+                // `BTN_TOOL_QUADTAP` only on hw v2 and v4 (Linux
+                // `elantech_set_input_params` sets it in `case 2`
+                // and `case 4`; v3 has no 4-finger report).
+                if info.hw_version == 2 || info.hw_version == 4 {
                     caps.add_key(BTN_TOOL_QUADTAP);
                 }
                 if info.buttonpad {
@@ -2218,6 +2273,35 @@ pub(crate) fn alps_bare_mouse_caps(has_trackstick: bool) -> DeviceCaps {
     caps
 }
 
+/// Capability set for the Elantech trackpoint's second evdev
+/// node (Linux `elantech_setup_ps2`, v7.4-rc5): "ETPS/2 Elantech
+/// TrackPoint" on `.../input1`, bus I8042, vendor 0x0002,
+/// product `PSMOUSE_ELANTECH`, `EV_KEY` + `EV_REL` with
+/// `REL_X`/`REL_Y` and `BTN_LEFT`/`BTN_MIDDLE`/`BTN_RIGHT`,
+/// properties `POINTER` + `POINTING_STICK`.
+pub(crate) fn elantech_trackpoint_caps() -> DeviceCaps {
+    let mut caps = DeviceCaps::new();
+    caps.set_identity(
+        "ETPS/2 Elantech TrackPoint",
+        "isa0060/serio1/input1",
+        "",
+        narf_input::evdev::InputId::new(
+            narf_input::evdev::bus::I8042,
+            0x0002,
+            psmouse::PSMOUSE_ELANTECH_PRODUCT,
+            0,
+        ),
+    );
+    caps.add_prop(narf_input::evdev::prop::POINTER);
+    caps.add_prop(narf_input::evdev::prop::POINTING_STICK);
+    caps.add_rel(rel::REL_X);
+    caps.add_rel(rel::REL_Y);
+    caps.add_key(key::BTN_LEFT);
+    caps.add_key(key::BTN_MIDDLE);
+    caps.add_key(key::BTN_RIGHT);
+    caps
+}
+
 // ── Device power management (#770) ─────────────────────────────
 //
 // The mouse channel is covered by the single "i8042" device-PM
@@ -2350,6 +2434,15 @@ fn drop_stale_registration() {
     *ALPS_DEV3_NODE.lock() = None;
     ALPS_DEV3_PTR.store(core::ptr::null_mut(), Ordering::Release);
     ALPS_DEV3_PENDING.store(false, Ordering::Release);
+    // The trackpoint is a second registration on the same
+    // channel; a stale one must go with the pad node, or a
+    // re-probe would leave two trackpoint nodes behind.
+    if let Some(id) = ELANTECH_TP_ID.lock().take() {
+        ROUTER.unregister_device(id);
+    }
+    *ELANTECH_TP_NODE.lock() = None;
+    ELANTECH_TP_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    ELANTECH_TP_BTNS.store(0, Ordering::Release);
     // A power-cycled mouse forgets any half-assembled packet and
     // any accumulated delta; the fresh probe starts clean.
     STATE.phase.store(0, Ordering::Release);
@@ -3599,12 +3692,16 @@ fn feed_elantech_byte(byte: u8) {
                     Some(psmouse::decode_elantech_v2(&mut state, &raw, info.y_max))
                 } else if info.hw_version == 3 {
                     match psmouse::elantech_packet_check_v3(&raw, info.crc_enabled) {
-                        // Debounce and trackpoint packets are
-                        // consumed, not bad data (Linux
-                        // `elantech_process_byte` returns
-                        // `PSMOUSE_GOOD_DATA` for both).
-                        psmouse::ElantechPacket::Debounce | psmouse::ElantechPacket::Trackpoint => {
-                            return
+                        // Debounce packets are consumed, not bad
+                        // data (Linux `elantech_process_byte`
+                        // returns `PSMOUSE_GOOD_DATA` for them);
+                        // trackpoint packets report on the second
+                        // evdev node (issue #2844).
+                        psmouse::ElantechPacket::Debounce => return,
+                        psmouse::ElantechPacket::Trackpoint => {
+                            dispatch_elantech_trackpoint(&raw);
+                            note_full_packet();
+                            return;
                         }
                         psmouse::ElantechPacket::Unknown => {
                             note_bad_data();
@@ -3626,7 +3723,11 @@ fn feed_elantech_byte(byte: u8) {
                         info.samples_1,
                         info.has_trackpoint,
                     ) {
-                        psmouse::ElantechPacket::Trackpoint => return,
+                        psmouse::ElantechPacket::Trackpoint => {
+                            dispatch_elantech_trackpoint(&raw);
+                            note_full_packet();
+                            return;
+                        }
                         psmouse::ElantechPacket::Unknown => {
                             note_bad_data();
                             return;
@@ -3668,7 +3769,14 @@ fn feed_elantech_byte(byte: u8) {
 /// the caps, `elantech_set_input_params`; this emitter does not
 /// check caps, so the gate lives here). The v1 rocker buttons ride
 /// as `BTN_FORWARD`/`BTN_BACK` edges alongside the frame, with
-/// exactly one `SYN_REPORT` per frame.
+/// exactly one `SYN_REPORT` per frame. The frame
+/// `ABS_PRESSURE` / `ABS_TOOL_WIDTH` (issue #2844, Linux
+/// `elantech_report_absolute_v2/v3` + v4 pointer emulation) ride
+/// the same evdev frame, pushed to the node before the MT
+/// dispatch so its `SYN_REPORT` terminates the frame; the
+/// `BTN_TOOL_*` keys come from the hardware finger count, not
+/// the live-slot count (semi-MT v1/v2/v3 report 3–4 fingers on
+/// one or two slots).
 fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::ElantechInfo) {
     if frame.fingers != 0 {
         let primary = frame.slots[0];
@@ -3733,6 +3841,46 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
     *prev = frame.slots;
     drop(prev);
     drop(tracking);
+    // Frame pressure/width for this frame (`None` = the axis is
+    // not reported on this hardware version):
+    // - v2: the packet's pressure/width, only when the firmware
+    //   reports pressure (Linux gates the report on
+    //   `reports_pressure`; a no-finger frame reports 0/0);
+    // - v3: the packet's pressure/width, always;
+    // - v4: pointer emulation (Linux
+    //   `input_mt_report_pointer_emulation`): `ABS_PRESSURE`
+    //   from the oldest live contact (0 when none),
+    //   `ABS_TOOL_WIDTH` from that contact's trace count
+    //   (`slot.width` is traces × the queried width, so divide
+    //   it back out; skipped when no contact is live, so the
+    //   last value persists exactly as Linux leaves it).
+    // v1 reports neither axis. The oldest live contact is the
+    // one with the smallest tracking id (ids are monotonic per
+    // contact; `ids[slot]` is the id this frame carries).
+    let (frame_pressure, frame_width): (Option<i32>, Option<i32>) = match info.hw_version {
+        2 if info.reports_pressure => (Some(frame.pressure as i32), Some(frame.width as i32)),
+        3 => (Some(frame.pressure as i32), Some(frame.width as i32)),
+        4 => {
+            let mut oldest: Option<(i32, &psmouse::ElantechSlot)> = None;
+            for (slot, s) in frame.slots.iter().enumerate() {
+                if s.active && oldest.is_none_or(|(old_id, _)| ids[slot] < old_id) {
+                    oldest = Some((ids[slot], s));
+                }
+            }
+            match oldest {
+                Some((_, s)) => {
+                    let traces = if info.width == 0 {
+                        0
+                    } else {
+                        (s.width / info.width as u16) as i32
+                    };
+                    (Some(s.pressure as i32), Some(traces))
+                }
+                None => (Some(0), None),
+            }
+        }
+        _ => (None, None),
+    };
     let raw = MOUSE_NODE_PTR.load(Ordering::Acquire);
     if raw.is_null() {
         return;
@@ -3789,26 +3937,104 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             tracking_id: ids[slot],
             x: s.x as i32,
             y: s.y as i32,
-            pressure: if info.reports_pressure && s.active {
+            pressure: if (info.hw_version == 4 || info.reports_pressure) && s.active {
                 Some(s.pressure as i32)
             } else {
                 None
             },
-            touch_major: None,
+            // `ABS_MT_TOUCH_MAJOR` is a v4-only axis: the slot
+            // width is traces × the queried width (Linux
+            // `process_packet_head_v4`). v2/v3 are semi-MT and
+            // report no per-slot touch major.
+            touch_major: if info.hw_version == 4 && s.active {
+                Some(s.width as i32)
+            } else {
+                None
+            },
             distance: None,
             tool_type: None,
         };
     }
-    let emitted = mt.dispatch_frame(
+    // Frame axes ride this frame: pushed first (gated on the
+    // node declaring them, like the emitter gates the tool
+    // keys), so the MT dispatch's `SYN_REPORT` terminates the
+    // frame. Linux syncs every packet, so a no-change MT frame
+    // that still carries frame axes gets its own `SYN_REPORT`.
+    let mut pushed_frame_axes = false;
+    if let Some(p) = frame_pressure {
+        if node_ref.caps.has(EventType::Abs, abs::ABS_PRESSURE) {
+            dispatch_abs_to_node(node_ref, abs::ABS_PRESSURE, p);
+            pushed_frame_axes = true;
+        }
+    }
+    if let Some(w) = frame_width {
+        if node_ref.caps.has(EventType::Abs, abs::ABS_TOOL_WIDTH) {
+            dispatch_abs_to_node(node_ref, abs::ABS_TOOL_WIDTH, w);
+            pushed_frame_axes = true;
+        }
+    }
+    let emitted = mt.dispatch_frame_with_tail(
         node_ref,
         &updates,
         frame.left,
         frame.right,
         frame.middle && info.has_middle_button,
+        Some(MtFrameTail {
+            // Frame tail: the tool keys follow the hardware
+            // finger count (Linux `elantech_report_absolute_v2/v3`
+            // report the packet's count, not the live slots —
+            // semi-MT v1/v2/v3 report 3–4 fingers on one or two
+            // slots). The frame pressure/width ride above as
+            // direct node events, not the tail's change-gated
+            // pressure — Linux syncs them every packet.
+            tool_finger_count: Some(frame.fingers),
+            ..Default::default()
+        }),
     );
-    if rocker_changed && emitted == 0 {
-        node_ref.dispatch(EvdevEvent::syn_report(narf_time::monotonic_ns()));
+    if (rocker_changed || pushed_frame_axes) && emitted == 0 {
+        dispatch_syn_report_to_node(node_ref);
     }
+}
+
+/// Route one decoded Elantech trackpoint packet to the second
+/// evdev node (Linux `elantech_report_trackpoint`: `REL_X`/
+/// `REL_Y` plus the stick buttons, on "ETPS/2 Elantech
+/// TrackPoint"). Packets whose signature word is unknown, or
+/// whose coordinates the firmware misreported, are dropped
+/// (Linux dumps them at debug level only). With no trackpoint
+/// node registered the packet is consumed without reporting.
+fn dispatch_elantech_trackpoint(packet: &[u8; 6]) {
+    let Some(tp) = psmouse::decode_elantech_trackpoint(packet) else {
+        return;
+    };
+    let raw = ELANTECH_TP_NODE_PTR.load(Ordering::Acquire);
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: same contract as the pad node in
+    // `dispatch_elantech_frame` — `raw` is the `Arc::as_ptr` of
+    // the node stored once in `init()` (or the test hook) before
+    // IRQ 12 is armed; the Arc is held alive in
+    // `ELANTECH_TP_NODE`, so the pointee outlives this borrow.
+    // Non-null checked just above.
+    let node_ref: &DeviceNode = unsafe { &*raw };
+    let prev = ELANTECH_TP_BTNS.load(Ordering::Acquire);
+    let now = (tp.left as u8) | ((tp.right as u8) << 1) | ((tp.middle as u8) << 2);
+    ELANTECH_TP_BTNS.store(now, Ordering::Release);
+    let mut changes = [(0u16, false); 3];
+    let mut n = 0;
+    for (bit, code) in [
+        (0u8, key::BTN_LEFT),
+        (1u8, key::BTN_RIGHT),
+        (2u8, key::BTN_MIDDLE),
+    ] {
+        let pressed = now & (1 << bit) != 0;
+        if pressed != (prev & (1 << bit) != 0) {
+            changes[n] = (code, pressed);
+            n += 1;
+        }
+    }
+    dispatch_pointer_to_node(node_ref, tp.dx, tp.dy, &changes[..n]);
 }
 
 fn feed_relative_byte(byte: u8) {
@@ -4031,6 +4257,10 @@ pub fn __reset_for_test() {
     *ALPS_DEV3_NODE.lock() = None;
     *ALPS_DEV3_ID.lock() = None;
     ALPS_DEV3_PENDING.store(false, Ordering::Release);
+    ELANTECH_TP_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    *ELANTECH_TP_NODE.lock() = None;
+    *ELANTECH_TP_ID.lock() = None;
+    ELANTECH_TP_BTNS.store(0, Ordering::Release);
 }
 
 /// Test-only: force the negotiated protocol (lets packet fixtures
@@ -4112,6 +4342,14 @@ pub fn __set_alps_dev3_node_for_test(id: DeviceId, node: &Arc<DeviceNode>) {
     ALPS_DEV3_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
     *ALPS_DEV3_NODE.lock() = Some(node.clone());
     *ALPS_DEV3_ID.lock() = Some(id);
+}
+
+/// Test-only: point the IRQ-path trackpoint dispatch at `node`
+/// (mirrors what `init()` does for a pad with a trackpoint).
+/// Call `__reset_for_test` afterwards to release it.
+pub fn __set_trackpoint_node_for_test(node: &Arc<DeviceNode>) {
+    ELANTECH_TP_NODE_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
+    *ELANTECH_TP_NODE.lock() = Some(node.clone());
 }
 
 /// Test-only synthetic packet feed: same logic as the IRQ handler

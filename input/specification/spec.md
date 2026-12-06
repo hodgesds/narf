@@ -148,7 +148,12 @@ All code is derived strictly from the references below.
   (change-gated), and `tool_finger_count` for the `BTN_TOOL_*`
   count (the pad-reported count, which may exceed the live slot
   count). `dispatch_frame` is the no-tail form with the standing
-  rules. A tail field left `None` keeps its standing rule.
+  rules. A tail field left `None` keeps its standing rule. The
+  Elantech semi-MT producer (issue #2844) also rides
+  `tool_finger_count` with the hardware finger count, so a 3–4
+  finger frame reports the right tool keys from one or two live
+  slots; its frame pressure/width are direct node events, not
+  the tail's change-gated pressure.
 - `mt`: multi-touch slot-protocol constants (Linux
   `include/linux/input/mt.h` +
   `include/uapi/linux/input-event-codes.h`, torvalds/linux
