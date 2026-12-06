@@ -469,6 +469,11 @@ pub const ETP_R10_ABSOLUTE_MODE: u8 = 0x04;
 /// (`param[2]` is `0xC8` or `0x00`).
 pub const ELANTECH_MAGIC_0: u8 = 0x3C;
 pub const ELANTECH_MAGIC_1: u8 = 0x03;
+/// Linux input product id for the Elantech PS/2 trackpoint
+/// (`PSMOUSE_ELANTECH`, `drivers/input/mouse/psmouse.h`,
+/// v7.4-rc5): the `enum psmouse_type` slot used as the second
+/// input device's product id (`elantech_setup_ps2`).
+pub const PSMOUSE_ELANTECH_PRODUCT: u16 = 14;
 /// Retries per register byte (Linux `ETP_PS2_COMMAND_TRIES`).
 pub const ETP_PS2_COMMAND_TRIES: u32 = 3;
 /// Read-back attempts for register 0x10 after the mode set
@@ -2227,8 +2232,8 @@ pub fn decode_imex(b3: u8) -> ImexWheel {
 /// Packet class for hw v3/v4 (Linux `elantech_packet_check_v3/v4`).
 /// `Debounce` packets are ignored whole; `Unknown` packets are
 /// dropped (`PSMOUSE_BAD_DATA`); `Trackpoint` packets are
-/// classified but not reported — NARF has no second evdev node
-/// for the stick yet (remainder).
+/// reported on the second evdev node ("ETPS/2 Elantech
+/// TrackPoint", Linux `elantech_report_trackpoint`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ElantechPacket {
     Unknown,
@@ -2772,6 +2777,52 @@ pub fn decode_elantech_v4(
         }
     }
     Some(frame)
+}
+
+/// One decoded Elantech trackpoint packet: relative motion plus
+/// the stick buttons (Linux `elantech_report_trackpoint`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElantechTrackpoint {
+    /// Relative X motion (two's-complement 9-bit value).
+    pub dx: i32,
+    /// Relative Y motion (two's-complement 9-bit value, screen
+    /// convention: positive is down, as Linux reports it).
+    pub dy: i32,
+    pub left: bool,
+    pub middle: bool,
+    pub right: bool,
+}
+
+/// Decode a 6-byte Elantech trackpoint packet (Linux
+/// `elantech_report_trackpoint`, `elantech.c` v7.4-rc5).
+/// Returns `None` when the signature word (`packet[0..4]` as
+/// LE32, low 3 button bits masked out) is none of the four known
+/// trackpoint signatures, or when the firmware misreported the
+/// coordinates (a `0x80` motion byte, or the sign bit of a
+/// high byte agreeing with its motion byte) — Linux discards
+/// those packets so the cursor cannot jump.
+pub fn decode_elantech_trackpoint(packet: &[u8; 6]) -> Option<ElantechTrackpoint> {
+    let t = u32::from_le_bytes([packet[0], packet[1], packet[2], packet[3]]);
+    if !matches!(
+        t & !7,
+        0x0600_0030 | 0x1600_8020 | 0x2680_0010 | 0x3680_8000
+    ) {
+        return None;
+    }
+    if packet[4] == 0x80
+        || packet[5] == 0x80
+        || packet[1] >> 7 == packet[4] >> 7
+        || packet[2] >> 7 == packet[5] >> 7
+    {
+        return None;
+    }
+    Some(ElantechTrackpoint {
+        dx: packet[4] as i32 - (((packet[1] ^ 0x80) as i32) << 1),
+        dy: (((packet[2] ^ 0x80) as i32) << 1) - packet[5] as i32,
+        left: packet[0] & 0x01 != 0,
+        middle: packet[0] & 0x04 != 0,
+        right: packet[0] & 0x02 != 0,
+    })
 }
 
 // ── Synaptics absolute-packet decoders (pure; not yet wired) ───────────────

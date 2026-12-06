@@ -1675,8 +1675,9 @@ pub struct MtFrameTail {
 /// * declared `BTN_TOOL_FINGER` through `BTN_TOOL_QUINTTAP` reflect exactly
 ///   one through five live contacts, with edge-only updates — or the
 ///   tail's pad-reported finger count when one is given, which may
-///   exceed the live slot count; nodes without these capabilities
-///   (touchscreens) do not receive these keys;
+///   exceed the live slot count (the Synaptics SGM count and the
+///   Elantech semi-MT hardware count both ride here); nodes without
+///   these capabilities (touchscreens) do not receive these keys;
 /// * an optional tail `pressure` rides as frame `ABS_PRESSURE`,
 ///   emitted on change only;
 /// * the device's integrated buttons ride as `BTN_LEFT`/`BTN_RIGHT`/

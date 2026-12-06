@@ -1476,6 +1476,388 @@ fn smoke_i8042_mouse_elantech_v1_rocker_irq() -> TestResult {
 }
 kernel_test_in!("drivers/input", smoke_i8042_mouse_elantech_v1_rocker_irq);
 
+/// Elantech v2 frames report the frame pressure/width and the
+/// hardware finger count (issue #2844, Linux
+/// `elantech_report_absolute_v2`): a 1-finger packet reports
+/// `ABS_PRESSURE` / `ABS_TOOL_WIDTH` from the packet and
+/// `BTN_TOOL_FINGER`; a 2-finger packet reports the Linux
+/// stand-ins (pressure 127, width 7) and `BTN_TOOL_DOUBLETAP`.
+fn smoke_elantech_v2_reports_pressure_width_tool_keys() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::PsmouseProtocol;
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        btn::{BTN_TOOL_DOUBLETAP, BTN_TOOL_FINGER},
+        evdev::{EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = elantech_attach_evdev_for_test();
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &elantech_v2_info_for_test());
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        TestResult::Fail(msg)
+    };
+
+    // v2 1-finger packet (verified vector): x=1000, y=500,
+    // pressure 0xAB, width 5, left pressed.
+    for b in [0x55u8, 0xA3, 0xE8, 0x12, 0xB1, 0x0C] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_PRESSURE, 0xAB)
+        || !has(EventType::Abs, abs::ABS_TOOL_WIDTH, 5)
+        || !has(EventType::Key, BTN_TOOL_FINGER, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(
+            id,
+            "v2 1-finger frame must report ABS_PRESSURE/ABS_TOOL_WIDTH/BTN_TOOL_FINGER in one sync",
+        );
+    }
+
+    // v2 2-finger packet: slots (64, 640) + (1088, 512).
+    for b in [0x84u8, 0x10, 0x20, 0x12, 0x10, 0x40] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_PRESSURE, 127)
+        || !has(EventType::Abs, abs::ABS_TOOL_WIDTH, 7)
+        || !has(EventType::Key, BTN_TOOL_DOUBLETAP, 1)
+        || has(EventType::Key, BTN_TOOL_FINGER, 1)
+        || !has(EventType::Abs, abs::ABS_MT_SLOT, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(
+            id,
+            "v2 2-finger frame must report pressure 127 / width 7 / BTN_TOOL_DOUBLETAP in one sync",
+        );
+    }
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_elantech_v2_reports_pressure_width_tool_keys
+);
+
+/// Elantech v4 head packets report `ABS_MT_TOUCH_MAJOR`
+/// (traces × width), `ABS_MT_PRESSURE`, and the frame
+/// `ABS_PRESSURE` / `ABS_TOOL_WIDTH` (traces) from the oldest
+/// contact (issue #2844, Linux `process_packet_head_v4` +
+/// `input_mt_report_pointer_emulation`); motion packets keep
+/// the pressure/width, and the status release reports
+/// `ABS_PRESSURE` 0 with no width.
+fn smoke_elantech_v4_head_reports_touch_major_pressure_width() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::{ElantechInfo, PsmouseProtocol};
+    use narf_input::{
+        __reset_global_ring_for_test, abs,
+        btn::BTN_TOOL_FINGER,
+        evdev::{key, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(16);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (id, _node, reader) = elantech_attach_evdev_for_test();
+    // Firmware 46.0F.02 (v4, ranges 1200x800, width scale 52).
+    let info = ElantechInfo {
+        hw_version: 4,
+        fw_version: 0x460f02,
+        ic_version: 6,
+        x_max: 1200,
+        y_max: 800,
+        width: 52,
+        reports_pressure: true,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: false,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
+    };
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        i8042_mouse::__reset_for_test();
+        TestResult::Fail(msg)
+    };
+
+    // Head packet: slot 0 at (1000, 200), pressure 0x9A,
+    // 3 traces.
+    for b in [0x30u8, 0x93, 0xE8, 0x31, 0xA2, 0x58] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_MT_TOUCH_MAJOR, 3 * 52)
+        || !has(EventType::Abs, abs::ABS_MT_PRESSURE, 0x9A)
+        || !has(EventType::Abs, abs::ABS_PRESSURE, 0x9A)
+        || !has(EventType::Abs, abs::ABS_TOOL_WIDTH, 3)
+        || !has(EventType::Key, BTN_TOOL_FINGER, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(
+            id,
+            "v4 head must report ABS_MT_TOUCH_MAJOR 156 / ABS_PRESSURE 0x9A / ABS_TOOL_WIDTH 3",
+        );
+    }
+
+    // Motion packet: slot 0 dx=+10, dy=-5 -> (1010, 205).
+    // Pressure/width persist; the per-slot touch major is not
+    // re-sent (unchanged).
+    for b in [0x20u8, 0x0A, 0xFB, 0x32, 0x00, 0x00] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_PRESSURE, 0x9A)
+        || !has(EventType::Abs, abs::ABS_TOOL_WIDTH, 3)
+        || has(EventType::Abs, abs::ABS_MT_TOUCH_MAJOR, 3 * 52)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(
+            id,
+            "v4 motion must keep ABS_PRESSURE 0x9A / ABS_TOOL_WIDTH 3 without re-sending touch major",
+        );
+    }
+
+    // Status packet: no fingers down.
+    for b in [0x00u8, 0x00, 0x00, 0x10, 0x00, 0x00] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_PRESSURE, 0)
+        || !has(EventType::Key, BTN_TOOL_FINGER, 0)
+        || !has(EventType::Key, key::BTN_TOUCH, 0)
+        || has(EventType::Abs, abs::ABS_TOOL_WIDTH, 3)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail(
+            id,
+            "v4 status release must report ABS_PRESSURE 0 with no ABS_TOOL_WIDTH",
+        );
+    }
+    ROUTER.unregister_device(id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_elantech_v4_head_reports_touch_major_pressure_width
+);
+
+/// Elantech tool-key caps follow Linux
+/// `elantech_set_input_params` (issue #2844): `BTN_TOOL_QUADTAP`
+/// on hw v2 and v4 only — never on v3 — and v4 declares
+/// `ABS_MT_TOUCH_MAJOR`.
+fn smoke_elantech_caps_tool_keys_per_hw_version() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::{ElantechInfo, PsmouseProtocol};
+    use narf_input::{
+        abs,
+        btn::BTN_TOOL_QUADTAP,
+        evdev::{key, EventType},
+    };
+    i8042_mouse::__reset_for_test();
+    let base = ElantechInfo {
+        hw_version: 3,
+        fw_version: 0x050000,
+        ic_version: 5,
+        x_max: 1200,
+        y_max: 800,
+        width: 0,
+        reports_pressure: true,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: false,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
+    };
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &base);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, key::BTN_TOOL_FINGER) || caps.has(EventType::Key, BTN_TOOL_QUADTAP)
+    {
+        i8042_mouse::__reset_for_test();
+        return TestResult::Fail("v3 caps must offer BTN_TOOL_FINGER without BTN_TOOL_QUADTAP");
+    }
+    let v2 = ElantechInfo {
+        hw_version: 2,
+        ..elantech_v2_info_for_test()
+    };
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &v2);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, BTN_TOOL_QUADTAP) {
+        i8042_mouse::__reset_for_test();
+        return TestResult::Fail("v2 caps must offer BTN_TOOL_QUADTAP");
+    }
+    let v4 = ElantechInfo {
+        hw_version: 4,
+        fw_version: 0x460f02,
+        ic_version: 6,
+        x_max: 1200,
+        y_max: 800,
+        width: 52,
+        ..base
+    };
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &v4);
+    let caps = i8042_mouse::mouse_evdev_caps();
+    if !caps.has(EventType::Key, BTN_TOOL_QUADTAP)
+        || !caps.has(EventType::Abs, abs::ABS_MT_TOUCH_MAJOR)
+        || !caps.has(EventType::Abs, abs::ABS_PRESSURE)
+    {
+        i8042_mouse::__reset_for_test();
+        return TestResult::Fail(
+            "v4 caps must offer BTN_TOOL_QUADTAP, ABS_MT_TOUCH_MAJOR and ABS_PRESSURE",
+        );
+    }
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_elantech_caps_tool_keys_per_hw_version
+);
+
+/// Elantech trackpoint packets report on the second evdev node
+/// (issue #2844, Linux `elantech_report_trackpoint`): `REL_X`/
+/// `REL_Y` plus the stick buttons, with nothing on the pad
+/// node. Packets with an unknown signature word, or with
+/// misreported coordinates, are dropped.
+fn smoke_elantech_trackpoint_reports_on_second_node() -> TestResult {
+    use crate::i8042_mouse;
+    use crate::psmouse::{ElantechInfo, PsmouseProtocol};
+    use narf_input::{
+        __reset_global_ring_for_test,
+        evdev::{key, rel, EventType, ROUTER},
+        init_global_ring,
+    };
+    init_global_ring(8);
+    __reset_global_ring_for_test();
+    i8042_mouse::__reset_for_test();
+    let (pad_id, _pad_node, pad_reader) = elantech_attach_evdev_for_test();
+    let (tp_id, _tp_node, tp_reader) = elantech_attach_trackpoint_for_test();
+    let info = ElantechInfo {
+        hw_version: 3,
+        fw_version: 0x050000,
+        ic_version: 5,
+        x_max: 1200,
+        y_max: 800,
+        width: 0,
+        reports_pressure: true,
+        crc_enabled: false,
+        buttonpad: false,
+        has_trackpoint: true,
+        samples_1: 0,
+        jumpy_cursor: false,
+        has_rocker: false,
+        has_middle_button: false,
+    };
+    i8042_mouse::set_elantech_for_test(PsmouseProtocol::Elantech, &info);
+    let fail = |msg: &'static str| {
+        ROUTER.unregister_device(pad_id);
+        ROUTER.unregister_device(tp_id);
+        i8042_mouse::__reset_for_test();
+        TestResult::Fail(msg)
+    };
+
+    // Trackpoint packet (signature 0x16008020, left pressed):
+    // dx=+16, dy=+112.
+    for b in [0x21u8, 0x80, 0x00, 0x16, 0x10, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&tp_reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Rel, rel::REL_X, 16)
+        || !has(EventType::Rel, rel::REL_Y, 112)
+        || !has(EventType::Key, key::BTN_LEFT, 1)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+        || !drain_evdev(&pad_reader).is_empty()
+    {
+        return fail(
+            "trackpoint packet must report REL_X 16 / REL_Y 112 / BTN_LEFT on the second node only",
+        );
+    }
+
+    // Unknown signature word: dropped, nothing on either node.
+    for b in [0x30u8, 0x80, 0x00, 0x06, 0x10, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if !drain_evdev(&tp_reader).is_empty() || !drain_evdev(&pad_reader).is_empty() {
+        return fail("unknown trackpoint signature must be dropped");
+    }
+
+    // Misreported coordinates (motion byte 0x80): dropped.
+    for b in [0x21u8, 0x80, 0x00, 0x16, 0x80, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    if !drain_evdev(&tp_reader).is_empty() || !drain_evdev(&pad_reader).is_empty() {
+        return fail("misreported trackpoint coordinates must be dropped");
+    }
+
+    // Same motion, buttons released: relative motion plus the
+    // left-button release edge.
+    for b in [0x20u8, 0x80, 0x00, 0x16, 0x10, 0x90] {
+        i8042_mouse::feed_byte_for_test(b);
+    }
+    let events = drain_evdev(&tp_reader);
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Rel, rel::REL_X, 16)
+        || !has(EventType::Rel, rel::REL_Y, 112)
+        || !has(EventType::Key, key::BTN_LEFT, 0)
+        || events.iter().filter(|e| e.type_ == EventType::Syn).count() != 1
+    {
+        return fail("trackpoint release must report motion plus BTN_LEFT 0");
+    }
+    ROUTER.unregister_device(pad_id);
+    ROUTER.unregister_device(tp_id);
+    i8042_mouse::__reset_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input",
+    smoke_elantech_trackpoint_reports_on_second_node
+);
+
 fn smoke_i8042_mouse_3byte_fallback_stream_stays_in_sync() -> TestResult {
     use crate::i8042_mouse;
     use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_global, InputEvent};
@@ -21995,7 +22377,9 @@ fn elantech_test_caps() -> narf_input::evdev::DeviceCaps {
     caps.add_abs_info(narf_input::abs::ABS_MT_POSITION_X, axis(1152));
     caps.add_abs_info(narf_input::abs::ABS_MT_POSITION_Y, axis(768));
     caps.add_abs_info(narf_input::abs::ABS_PRESSURE, axis(255));
+    caps.add_abs_info(narf_input::abs::ABS_TOOL_WIDTH, axis(15));
     caps.add_abs_info(narf_input::abs::ABS_MT_PRESSURE, axis(255));
+    caps.add_abs_info(narf_input::abs::ABS_MT_TOUCH_MAJOR, axis(255));
     caps.add_key(key::BTN_LEFT);
     caps.add_key(key::BTN_RIGHT);
     caps.add_key(key::BTN_MIDDLE);
@@ -22021,6 +22405,22 @@ fn elantech_attach_evdev_for_test() -> (
     let (id, node) = ROUTER.register_device(caps);
     let reader = ROUTER.open_reader(id).expect("reader");
     crate::i8042_mouse::__set_evdev_node_for_test(&node);
+    (id, node, reader)
+}
+
+/// Register a trackpoint evdev node for the Elantech IRQ fixtures
+/// and point the IRQ-path trackpoint dispatch at it. Returns
+/// `(device id, node, reader)`.
+fn elantech_attach_trackpoint_for_test() -> (
+    narf_input::evdev::DeviceId,
+    alloc::sync::Arc<narf_input::evdev::DeviceNode>,
+    narf_input::evdev::Reader,
+) {
+    use narf_input::evdev::ROUTER;
+    let caps = crate::i8042_mouse::elantech_trackpoint_caps();
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    crate::i8042_mouse::__set_trackpoint_node_for_test(&node);
     (id, node, reader)
 }
 
