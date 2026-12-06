@@ -2847,6 +2847,7 @@ fn dispatch_synaptics_semi_mt(
             pressure: None,
             touch_major: None,
             distance: None,
+            tool_type: None,
         },
         MtContactUpdate {
             slot: 1,
@@ -2857,6 +2858,7 @@ fn dispatch_synaptics_semi_mt(
             pressure: None,
             touch_major: None,
             distance: None,
+            tool_type: None,
         },
     ];
     // Forward/back and the extended buttons ride before the frame
@@ -2996,6 +2998,7 @@ fn dispatch_synaptics_image_mt(
         pressure: None,
         touch_major: None,
         distance: None,
+        tool_type: None,
     };
     let mut updates = [blank; 4];
     let mut n_updates = 0;
@@ -3020,6 +3023,7 @@ fn dispatch_synaptics_image_mt(
                             pressure: Some(pressures[i] as i32),
                             touch_major: None,
                             distance: None,
+                            tool_type: None,
                         };
                         n_updates += 1;
                         let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -3050,6 +3054,7 @@ fn dispatch_synaptics_image_mt(
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 };
                 n_updates += 1;
                 updates[n_updates] = MtContactUpdate {
@@ -3061,6 +3066,7 @@ fn dispatch_synaptics_image_mt(
                     pressure: Some(pressures[i] as i32),
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 };
                 n_updates += 1;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -3096,6 +3102,7 @@ fn dispatch_synaptics_image_mt(
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 };
                 n_updates += 1;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -3121,6 +3128,7 @@ fn dispatch_synaptics_image_mt(
                 pressure: Some(pressures[i] as i32),
                 touch_major: None,
                 distance: None,
+                tool_type: None,
             };
             n_updates += 1;
             let _ = push_global(InputEvent::Touch(TouchEvent {
@@ -3772,6 +3780,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
         pressure: None,
         touch_major: None,
         distance: None,
+        tool_type: None,
     }; 5];
     for (slot, s) in frame.slots.iter().enumerate() {
         updates[slot] = MtContactUpdate {
@@ -3787,6 +3796,7 @@ fn dispatch_elantech_frame(frame: &psmouse::ElantechFrame, info: &psmouse::Elant
             },
             touch_major: None,
             distance: None,
+            tool_type: None,
         };
     }
     let emitted = mt.dispatch_frame(
@@ -4701,6 +4711,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
         pressure: None,
         touch_major: None,
         distance: None,
+        tool_type: None,
     }; 8];
     let mut n_updates = 0usize;
     for slot in 0..4 {
@@ -4739,6 +4750,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 pressure: Some(f.pressure),
                 touch_major: None,
                 distance: None,
+                tool_type: None,
             };
             n_updates += 1;
         } else if was_live {
@@ -4766,6 +4778,7 @@ fn emit_touchpad(alps: &mut AlpsState, f: &AlpsFields, out: &mut AlpsEmit) {
                 pressure: None,
                 touch_major: None,
                 distance: None,
+                tool_type: None,
             };
             n_updates += 1;
         }

@@ -991,6 +991,7 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         pressure: None,
         touch_major: None,
         distance: None,
+        tool_type: None,
     };
 
     // Frame 1: two contacts down — the frame the old I2C-HID path
@@ -1093,6 +1094,7 @@ fn smoke_evdev_mt_primary_is_oldest_contact() -> TestResult {
         pressure: None,
         touch_major: None,
         distance: None,
+        tool_type: None,
     };
     let drain = |reader: &crate::evdev::Reader| {
         let mut events = alloc::vec::Vec::new();
@@ -1186,6 +1188,7 @@ fn smoke_evdev_mt_primary_survives_trkid_wrap() -> TestResult {
         pressure: None,
         touch_major: None,
         distance: None,
+        tool_type: None,
     };
 
     // Frame 1: contact down on slot 0 with tracking id 0xfffe, just
@@ -1278,6 +1281,7 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
         pressure: None,
         touch_major: None,
         distance: None,
+        tool_type: None,
     };
     let drain = |reader: &crate::evdev::Reader| {
         let mut events = alloc::vec::Vec::new();
@@ -1397,6 +1401,177 @@ fn smoke_evdev_mt_frame_tail_overrides() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("input/evdev", smoke_evdev_mt_frame_tail_overrides);
+
+// ── 4f. MT tool type: reported on down / on change, only when declared ────────
+
+fn smoke_evdev_mt_tool_type_reported_when_declared() -> TestResult {
+    use crate::abs;
+    use crate::evdev::{DeviceCaps, EventType, MtContactUpdate, MtEvdevState, ROUTER};
+    use crate::{mt, AxisInfo};
+
+    let tool_axis = AxisInfo {
+        min: 0,
+        max: mt::MT_TOOL_MAX,
+        fuzz: 0,
+        flat: 0,
+        res: 0,
+    };
+    let mut caps = DeviceCaps::new();
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, tool_axis);
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut state = MtEvdevState::new(2);
+    let upd = |slot, active, tracking_id, x, y, tool_type| MtContactUpdate {
+        slot,
+        active,
+        tracking_id,
+        x,
+        y,
+        pressure: None,
+        touch_major: None,
+        distance: None,
+        tool_type,
+    };
+    let drain = |reader: &crate::evdev::Reader| {
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        events
+    };
+    let has = |events: &alloc::vec::Vec<crate::evdev::EvdevEvent>,
+               type_: EventType,
+               code: u16,
+               value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    let fail = |id, msg: &'static str| {
+        ROUTER.unregister_device(id);
+        TestResult::Fail(msg)
+    };
+
+    // Frame 1: finger down — the tool type rides with the new
+    // contact (Linux `input_mt_report_slot_state`).
+    let n = state.dispatch_frame(
+        &node,
+        &[upd(0, true, 0, 100, 200, Some(mt::MT_TOOL_FINGER))],
+        false,
+        false,
+        false,
+    );
+    if n == 0 {
+        return fail(id, "finger-down frame emitted nothing");
+    }
+    let events = drain(&reader);
+    if !has(
+        &events,
+        EventType::Abs,
+        abs::ABS_MT_TOOL_TYPE,
+        mt::MT_TOOL_FINGER,
+    ) {
+        return fail(
+            id,
+            "finger down must report ABS_MT_TOOL_TYPE=MT_TOOL_FINGER",
+        );
+    }
+
+    // Frame 2: the same finger moves with the same tool — no
+    // re-report of an unchanged tool type.
+    let n = state.dispatch_frame(
+        &node,
+        &[upd(0, true, 0, 110, 210, Some(mt::MT_TOOL_FINGER))],
+        false,
+        false,
+        false,
+    );
+    if n == 0 {
+        return fail(id, "finger-move frame emitted nothing");
+    }
+    let events = drain(&reader);
+    if events
+        .iter()
+        .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TOOL_TYPE)
+    {
+        return fail(id, "unchanged tool type must not be re-reported");
+    }
+
+    // Frame 3: the held contact's tool changes to pen — the new
+    // type is reported (Linux assigns a new tracking id and
+    // re-reports the tool type on a tool change; the emitter
+    // reports the type, the producer owns the id).
+    let n = state.dispatch_frame(
+        &node,
+        &[upd(0, true, 0, 110, 210, Some(mt::MT_TOOL_PEN))],
+        false,
+        false,
+        false,
+    );
+    if n == 0 {
+        return fail(id, "tool-change frame emitted nothing");
+    }
+    let events = drain(&reader);
+    if !has(
+        &events,
+        EventType::Abs,
+        abs::ABS_MT_TOOL_TYPE,
+        mt::MT_TOOL_PEN,
+    ) {
+        return fail(id, "tool change must report ABS_MT_TOOL_TYPE=MT_TOOL_PEN");
+    }
+
+    // Frame 4: release — no tool type on a release (Linux reports
+    // only `ABS_MT_TRACKING_ID` -1).
+    let n = state.dispatch_frame(
+        &node,
+        &[upd(0, false, 0, 110, 210, None)],
+        false,
+        false,
+        false,
+    );
+    if n == 0 {
+        return fail(id, "release frame emitted nothing");
+    }
+    let events = drain(&reader);
+    if events
+        .iter()
+        .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TOOL_TYPE)
+    {
+        return fail(id, "release must not report a tool type");
+    }
+    ROUTER.unregister_device(id);
+
+    // A node that does not declare the axis receives no tool-type
+    // events even when the producer carries a tool (Linux reports
+    // the tool type only if the absbit is set).
+    let (id2, node2) = ROUTER.register_device(DeviceCaps::new());
+    let reader2 = ROUTER.open_reader(id2).expect("reader");
+    let mut state2 = MtEvdevState::new(1);
+    let n = state2.dispatch_frame(
+        &node2,
+        &[upd(0, true, 0, 100, 200, Some(mt::MT_TOOL_FINGER))],
+        false,
+        false,
+        false,
+    );
+    if n == 0 {
+        return fail(id2, "undeclared-axis frame emitted nothing");
+    }
+    let events = drain(&reader2);
+    if events
+        .iter()
+        .any(|e| e.type_ == EventType::Abs && e.code == abs::ABS_MT_TOOL_TYPE)
+    {
+        return fail(id2, "node without ABS_MT_TOOL_TYPE must receive none");
+    }
+    ROUTER.unregister_device(id2);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "input/evdev",
+    smoke_evdev_mt_tool_type_reported_when_declared
+);
 
 // ── 5. Reader blocking-wait future yields when an event arrives ────────────────
 

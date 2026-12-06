@@ -49,7 +49,8 @@ use narf_input::evdev::{
     MtContactUpdate, MtEvdevState,
 };
 use narf_input::{
-    abs, btn, push_global, AbsoluteEvent, AxisInfo, ButtonEvent, InputEvent, TouchEvent, TouchState,
+    abs, btn, mt::MT_TOOL_MAX, push_global, AbsoluteEvent, AxisInfo, ButtonEvent, InputEvent,
+    TouchEvent, TouchState,
 };
 
 use crate::hid_elan::{ElanDeviceParams, ELAN_MAX_FINGERS, ELAN_MAX_PRESSURE};
@@ -261,6 +262,10 @@ pub fn build_elan_caps(
     let y = axis(0, params.max_y as i32);
     add_mt_axes(&mut caps, ELAN_MAX_FINGERS, x, y);
     add_touchpad_tools(&mut caps, ELAN_MAX_FINGERS);
+    // The pump reports `MT_TOOL_FINGER` per active slot (Linux
+    // `input_mt_report_slot_state`, issue #2849); the axis range
+    // is the uapi `MT_TOOL_MAX`.
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, ELAN_MAX_PRESSURE as i32));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, ELAN_MAX_PRESSURE as i32));
     caps.add_key(evkey::BTN_TOUCH);
@@ -313,6 +318,10 @@ pub fn build_rmi_caps(probe: &Rmi4DeviceProbe, identity: &DeviceCaps) -> DeviceC
         axis(0, max_y as i32),
     );
     add_touchpad_tools(&mut caps, slots);
+    // The pump reports `MT_TOOL_FINGER` per active slot (Linux
+    // `input_mt_report_slot_state`, issue #2849); the axis range
+    // is the uapi `MT_TOOL_MAX`.
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, 255));
     caps.add_key(evkey::BTN_TOUCH);
@@ -499,6 +508,7 @@ impl TouchPumpState {
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 });
             }
         }
@@ -655,6 +665,7 @@ fn pump_touchscreen_core(
                 pressure: c.pressure,
                 touch_major: None,
                 distance,
+                tool_type: None,
             });
         } else if let Some(slot) = state.slot_of(cid) {
             // Valid but inactive: tip dropped and not hovering →
@@ -675,6 +686,7 @@ fn pump_touchscreen_core(
                 pressure: None,
                 touch_major: None,
                 distance: None,
+                tool_type: None,
             });
             state.release(cid);
         }
@@ -713,6 +725,7 @@ fn pump_touchscreen_core(
                 pressure: None,
                 touch_major: None,
                 distance: None,
+                tool_type: None,
             });
             state.release(cid);
         }
@@ -895,6 +908,7 @@ impl PtpPumpState {
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 });
             }
         }
@@ -996,6 +1010,7 @@ fn dispatch_ptp_frame(
                         pressure: None,
                         touch_major: None,
                         distance: None,
+                        tool_type: None,
                     });
                 }
             }
@@ -1040,6 +1055,7 @@ fn dispatch_ptp_frame(
                         pressure: c.pressure,
                         touch_major: None,
                         distance,
+                        tool_type: None,
                     }),
                     None => {
                         num_received += 1;
@@ -1056,6 +1072,7 @@ fn dispatch_ptp_frame(
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 });
                 state.slots[slot] = None;
             }
@@ -1090,6 +1107,7 @@ fn dispatch_ptp_frame(
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 });
                 state.slots[slot] = None;
             }

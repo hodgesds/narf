@@ -308,6 +308,14 @@ also consult upstream Linux GPL sources.
   wait). The sync backend bridges to the async xHCI control path
   with `block_on_spin` (the `btusb` precedent — the halting
   `block_on` would panic inside the supervisor's executor poll).
+  The pump (`hid::rmi_elan::PumpState::emit_contacts`) issues a
+  fresh monotonic tracking id per new contact (Linux
+  `input_mt_new_trkid`: `trkid++ & TRKID_MAX`, issue #2849) and
+  reports `ABS_MT_TOOL_TYPE=MT_TOOL_FINGER` per active slot
+  (Linux `input_mt_report_slot_state`); `rmi_caps` / `elan_caps`
+  declare the `ABS_MT_TOOL_TYPE` axis (0..=`MT_TOOL_MAX`) and the
+  `BTN_TOOL_FINGER`..`BTN_TOOL_QUINTTAP` finger-count keys
+  (Linux `input_mt_init_slots` with `INPUT_MT_POINTER`).
   A failed vendor probe falls back to generic HID for the same
   interface (`hid::generic::try_bind_generic_already_armed`, which
   does not re-arm the already-armed interrupt-IN endpoint), so the

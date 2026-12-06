@@ -1580,6 +1580,15 @@ pub struct MtContactUpdate {
     /// with `distance == Some(1)` — the slot stays alive through
     /// hover, mirroring Linux `mt_process_slot`.
     pub distance: Option<i32>,
+    /// Tool type for this contact (`ABS_MT_TOOL_TYPE`, Linux
+    /// `MT_TOOL_FINGER` / `MT_TOOL_PEN` / `MT_TOOL_PALM`,
+    /// `include/uapi/linux/input-event-codes.h`). `Some` when the
+    /// producer distinguishes the tool (RMI4 / Elan finger
+    /// pumps); `None` when it does not, and the emitter then
+    /// sends nothing for the axis — Linux
+    /// `input_mt_report_slot_state` likewise reports the tool
+    /// type only when the device declares the axis.
+    pub tool_type: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -1590,6 +1599,12 @@ struct MtSlotState {
     pressure: Option<i32>,
     touch_major: Option<i32>,
     distance: Option<i32>,
+    /// Last tool type reported for this slot (`ABS_MT_TOOL_TYPE`),
+    /// `None` when the producer carries none. The emitter re-sends
+    /// the axis when a held contact's tool type changes (Linux
+    /// `input_mt_report_slot_state` assigns a new tracking id and
+    /// re-reports the tool type on a tool change).
+    tool_type: Option<i32>,
     /// Contact age: the sequence number stamped when this contact
     /// went down (`MtEvdevState::next_age`). The live slot with the
     /// smallest age is the oldest contact and drives the
@@ -1642,8 +1657,10 @@ pub struct MtFrameTail {
 /// * per changed slot: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID` (the id on
 ///   down, `-1` on release), `ABS_MT_POSITION_X/Y`, optional
 ///   `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` / `ABS_MT_DISTANCE`
-///   (hover distance, only when the update carries it) — unchanged
-///   values are not re-sent;
+///   (hover distance, only when the update carries it) /
+///   `ABS_MT_TOOL_TYPE` (only when the update carries a tool type
+///   and the node declares the axis) — unchanged values are not
+///   re-sent;
 /// * single-touch compatibility: `ABS_X`/`ABS_Y` follow the
 ///   oldest live contact and `BTN_TOUCH` tracks "any contact
 ///   down", exactly the shape libinput's touchpad/touchscreen paths
@@ -1785,17 +1802,30 @@ impl MtEvdevState {
                 let pressure_changed = is_new || slot.pressure != u.pressure;
                 let touch_major_changed = is_new || slot.touch_major != u.touch_major;
                 let distance_changed = is_new || slot.distance != u.distance;
+                // The tool type is reported only when the producer
+                // carries one and the node declares the axis (Linux
+                // `input_mt_report_slot_state`: the tool type is
+                // only reported if the corresponding absbit is set).
+                let tool_type_changed = u.tool_type.is_some()
+                    && node.caps.has(EventType::Abs, abs::ABS_MT_TOOL_TYPE)
+                    && (is_new || slot.tool_type != u.tool_type);
                 if !is_new
                     && !moved
                     && !pressure_changed
                     && !touch_major_changed
                     && !distance_changed
+                    && !tool_type_changed
                 {
                     continue;
                 }
                 push(EventType::Abs, abs::ABS_MT_SLOT, u.slot as i32);
                 if is_new {
                     push(EventType::Abs, abs::ABS_MT_TRACKING_ID, u.tracking_id);
+                }
+                if tool_type_changed {
+                    // `tool_type_changed` implies `Some`, so this
+                    // unwrap cannot fail.
+                    push(EventType::Abs, abs::ABS_MT_TOOL_TYPE, u.tool_type.unwrap());
                 }
                 if moved {
                     push(EventType::Abs, abs::ABS_MT_POSITION_X, u.x);
@@ -1835,6 +1865,7 @@ impl MtEvdevState {
                     pressure: u.pressure,
                     touch_major: u.touch_major,
                     distance: u.distance,
+                    tool_type: u.tool_type,
                     age,
                 };
             } else if slot.tracking_id.is_some() {

@@ -118,11 +118,12 @@ use narf_hid::descriptor::{FieldFlags, FieldKind, ReportDescriptor};
 use narf_hid::usage::{digitizer, generic_desktop};
 use narf_input::rmi4::{PdtEntry, TouchpadReport};
 use narf_input::{
-    abs,
+    abs, btn,
     evdev::{
         key as evkey, led as evled, prop, DeviceCaps, DeviceId, DeviceNode, MtContactUpdate,
         MtEvdevState, ROUTER,
     },
+    mt::{MT_TOOL_FINGER, MT_TOOL_MAX, TRKID_MAX},
     push_global, AxisInfo, InputEvent, TouchEvent, TouchState,
 };
 use narf_input_driver::{
@@ -969,10 +970,21 @@ impl PumpContact {
 /// with the probe's advertised count for RMI bindings (issue
 /// #2787); the `new` default covers the Elan bindings, whose
 /// reports carry at most [`elan::ELAN_MAX_FINGERS`] contacts.
+///
+/// Tracking ids are monotonic per new contact (Linux
+/// `input_mt_new_trkid`: `trkid++ & TRKID_MAX`, issue #2849):
+/// a slot that goes live gets a fresh id, a slot that stays live
+/// keeps its id, and a re-touch never reuses the previous
+/// contact's id — libinput can then tell "same finger lifted
+/// and put down again" from "finger held".
 #[derive(Debug)]
 pub struct PumpState {
     slots: Vec<bool>,
     last_pos: Vec<(i32, i32)>,
+    /// Live tracking id per slot (`None` while the slot is empty).
+    trkids: Vec<Option<i32>>,
+    /// Next tracking id to issue (Linux `input_mt_new_trkid`).
+    next_trkid: i32,
     evdev: MtEvdevState,
     last_button: bool,
     /// Stashed Elan 0x82 first-finger half, completed by the next
@@ -995,10 +1007,27 @@ impl PumpState {
         Self {
             slots: alloc::vec![false; slots],
             last_pos: alloc::vec![(0, 0); slots],
+            trkids: alloc::vec![None; slots],
+            next_trkid: 0,
             evdev: MtEvdevState::new(slots),
             last_button: false,
             elan_prev_first: None,
         }
+    }
+
+    /// Issue the next tracking id (Linux `input_mt_new_trkid`,
+    /// `drivers/input/input-mt.c`: `trkid++ & TRKID_MAX`).
+    fn new_trkid(&mut self) -> i32 {
+        let id = self.next_trkid & TRKID_MAX;
+        self.next_trkid = (self.next_trkid + 1) & TRKID_MAX;
+        id
+    }
+
+    /// Test-only: seed the next tracking id to issue, so the
+    /// `TRKID_MAX` wrap is reachable without 64 Ki contacts.
+    #[doc(hidden)]
+    pub fn __set_next_trkid_for_test(&mut self, id: i32) {
+        self.next_trkid = id & TRKID_MAX;
     }
 
     /// Number of slots this pump tracks.
@@ -1031,14 +1060,19 @@ impl PumpState {
         for (i, c) in contacts.iter().enumerate().take(self.slots.len()) {
             let slot = i as u8;
             if c.present {
-                let state = if self.slots[i] {
-                    TouchState::Move
+                // A slot that goes live gets a fresh monotonic id;
+                // a slot that stays live keeps its id (Linux
+                // `input_mt_report_slot_state`, issue #2849) — the
+                // slot index is never the tracking id.
+                let (state, trkid) = if self.slots[i] {
+                    (TouchState::Move, self.trkids[i].unwrap_or(0))
                 } else {
-                    TouchState::Down
+                    (TouchState::Down, self.new_trkid())
                 };
+                self.trkids[i] = Some(trkid);
                 let _ = push_global(InputEvent::Touch(TouchEvent {
                     slot,
-                    tracking_id: Some(i as i32),
+                    tracking_id: Some(trkid),
                     id: i as u16,
                     x: TouchEvent::normalise_axis(c.x, x_range.0, x_range.1) as i32,
                     y: TouchEvent::normalise_axis(c.y, y_range.0, y_range.1) as i32,
@@ -1049,21 +1083,27 @@ impl PumpState {
                 updates.push(MtContactUpdate {
                     slot: i,
                     active: true,
-                    tracking_id: i as i32,
+                    tracking_id: trkid,
                     x: c.x,
                     y: c.y,
                     pressure: Some(c.pressure),
                     touch_major: None,
                     distance: None,
+                    tool_type: Some(MT_TOOL_FINGER),
                 });
                 self.slots[i] = true;
                 self.last_pos[i] = (c.x, c.y);
                 pushed += 1;
             } else if self.slots[i] {
                 let (lx, ly) = self.last_pos[i];
+                // The release carries the contact's own id (not
+                // the slot index); the slot's id is forgotten so
+                // the next touch on this slot gets a fresh one.
+                let trkid = self.trkids[i].unwrap_or(0);
+                self.trkids[i] = None;
                 let _ = push_global(InputEvent::Touch(TouchEvent {
                     slot,
-                    tracking_id: Some(i as i32),
+                    tracking_id: Some(trkid),
                     id: i as u16,
                     x: TouchEvent::normalise_axis(lx, x_range.0, x_range.1) as i32,
                     y: TouchEvent::normalise_axis(ly, y_range.0, y_range.1) as i32,
@@ -1074,12 +1114,13 @@ impl PumpState {
                 updates.push(MtContactUpdate {
                     slot: i,
                     active: false,
-                    tracking_id: i as i32,
+                    tracking_id: trkid,
                     x: lx,
                     y: ly,
                     pressure: None,
                     touch_major: None,
                     distance: None,
+                    tool_type: None,
                 });
                 self.slots[i] = false;
                 pushed += 1;
@@ -1502,16 +1543,44 @@ fn add_mt_axes(caps: &mut DeviceCaps, max_slots: usize, x: AxisInfo, y: AxisInfo
     caps.add_abs_info(abs::ABS_MT_POSITION_Y, y);
 }
 
+// Touchpads advertise the legacy finger-count keys alongside protocol-B
+// slots. libinput requires BTN_TOOL_FINGER even for a fully MT device.
+// (Linux `input_mt_init_slots` with `INPUT_MT_POINTER`, issue #2849:
+// FINGER + DOUBLETAP always, TRIPLETAP at 3 slots, QUADTAP at 4,
+// QUINTTAP at 5.)
+fn add_touchpad_tools(caps: &mut DeviceCaps, max_slots: usize) {
+    for (at, code) in [
+        btn::BTN_TOOL_FINGER,
+        btn::BTN_TOOL_DOUBLETAP,
+        btn::BTN_TOOL_TRIPLETAP,
+        btn::BTN_TOOL_QUADTAP,
+        btn::BTN_TOOL_QUINTTAP,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if at < max_slots.max(2) {
+            caps.add_key(code);
+        }
+    }
+}
+
 /// Caps for an RMI4 touchpad: slot-protocol-B axes over the full
-/// sensor range, clickpad button, `INPUT_PROP_POINTER |
-/// INPUT_PROP_BUTTONPAD` (the same property bits the I2C-HID PTP
-/// caps carry — libinput classifies BUTTONPAD devices as
-/// touchpads). `slots` is the probe's advertised object count
-/// ([`RmiProbe::sensor_slots`], issue #2787) — the caps must
+/// sensor range, `ABS_MT_TOOL_TYPE` (`MT_TOOL_FINGER` per active
+/// slot), finger-count `BTN_TOOL_*` keys, clickpad button,
+/// `INPUT_PROP_POINTER | INPUT_PROP_BUTTONPAD` (the same property
+/// bits the I2C-HID PTP caps carry — libinput classifies BUTTONPAD
+/// devices as touchpads). `slots` is the probe's advertised object
+/// count ([`RmiProbe::sensor_slots`], issue #2787) — the caps must
 /// offer one slot per object the pump can track.
 fn rmi_caps(slots: usize) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     add_mt_axes(&mut caps, slots, axis(0, 0xFFFF), axis(0, 0xFFFF));
+    add_touchpad_tools(&mut caps, slots);
+    // The pump reports `MT_TOOL_FINGER` per active slot (Linux
+    // `input_mt_report_slot_state`, issue #2849); the axis range
+    // is the uapi `MT_TOOL_MAX`.
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, 255));
     caps.add_abs_info(abs::ABS_MT_PRESSURE, axis(0, 255));
     caps.add_key(evkey::BTN_TOUCH);
@@ -1523,12 +1592,14 @@ fn rmi_caps(slots: usize) -> DeviceCaps {
 
 /// Caps for an Elan touchpad: slot-protocol-B axes over the probed
 /// max-X / max-Y (with the probed resolution, as Linux sets
-/// `input_abs_set_res`), clickpad button, `INPUT_PROP_POINTER |
-/// INPUT_PROP_BUTTONPAD`. `has_led` adds `LED_MUTE` to the ledbit
-/// (mirrors `i2c_hid_touch::build_elan_caps`): the mute LED's
-/// userspace surface — evdev `EV_LED` writes and the
-/// `elan:red:mute` led-class device — both converge on that bit,
-/// which the pump syncs to hardware.
+/// `input_abs_set_res`), `ABS_MT_TOOL_TYPE` (`MT_TOOL_FINGER` per
+/// active slot), finger-count `BTN_TOOL_*` keys, clickpad button,
+/// `INPUT_PROP_POINTER | INPUT_PROP_BUTTONPAD`. `has_led` adds
+/// `LED_MUTE` to the ledbit (mirrors
+/// `i2c_hid_touch::build_elan_caps`): the mute LED's userspace
+/// surface — evdev `EV_LED` writes and the `elan:red:mute`
+/// led-class device — both converge on that bit, which the pump
+/// syncs to hardware.
 fn elan_caps(params: &ElanDeviceParams, has_led: bool) -> DeviceCaps {
     let mut caps = DeviceCaps::new();
     let x = AxisInfo {
@@ -1546,6 +1617,11 @@ fn elan_caps(params: &ElanDeviceParams, has_led: bool) -> DeviceCaps {
         res: params.res_y_dots_per_mm as i32,
     };
     add_mt_axes(&mut caps, elan::ELAN_MAX_FINGERS, x, y);
+    add_touchpad_tools(&mut caps, elan::ELAN_MAX_FINGERS);
+    // The pump reports `MT_TOOL_FINGER` per active slot (Linux
+    // `input_mt_report_slot_state`, issue #2849); the axis range
+    // is the uapi `MT_TOOL_MAX`.
+    caps.add_abs_info(abs::ABS_MT_TOOL_TYPE, axis(0, MT_TOOL_MAX));
     caps.add_abs_info(abs::ABS_PRESSURE, axis(0, elan::ELAN_MAX_PRESSURE as i32));
     caps.add_abs_info(
         abs::ABS_MT_PRESSURE,
@@ -2053,7 +2129,7 @@ pub(crate) mod tests {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use narf_input::{
-        __reset_global_ring_for_test, init_global_ring, pop_pointer, pop_touch, TouchState,
+        __reset_global_ring_for_test, init_global_ring, mt, pop_pointer, pop_touch, TouchState,
     };
     use narf_input_driver::rmi4_core::{PDT_ENTRY_SIZE, PDT_LAST_SLOT_OFFSET};
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -3929,6 +4005,188 @@ pub(crate) mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/hid/rmi-elan", smoke_elan_caps_ledbit);
+
+    /// Issue #2849: the USB Elan/RMI caps declare the tool-type
+    /// axis and the finger-count keys (Linux
+    /// `input_mt_init_slots` with `INPUT_MT_POINTER` +
+    /// `input_mt_report_slot_state`), so the pump's
+    /// `ABS_MT_TOOL_TYPE` / `BTN_TOOL_*` events have a declared
+    /// axis / keybit to land on.
+    fn smoke_elan_rmi_caps_declare_tool_type_and_finger_count_keys() -> TestResult {
+        use narf_input::evdev::EventType;
+        let params = ElanDeviceParams {
+            max_x: 1000,
+            max_y: 500,
+            res_x_dots_per_mm: 10,
+            res_y_dots_per_mm: 10,
+        };
+        let caps = elan_caps(&params, false);
+        if caps.abs_info(abs::ABS_MT_TOOL_TYPE).map(|a| a.max) != Some(mt::MT_TOOL_MAX) {
+            return TestResult::Fail("elan caps must declare ABS_MT_TOOL_TYPE 0..=MT_TOOL_MAX");
+        }
+        for code in [
+            btn::BTN_TOOL_FINGER,
+            btn::BTN_TOOL_DOUBLETAP,
+            btn::BTN_TOOL_TRIPLETAP,
+            btn::BTN_TOOL_QUADTAP,
+            btn::BTN_TOOL_QUINTTAP,
+        ] {
+            if !caps.has(EventType::Key, code) {
+                return TestResult::Fail("elan caps must declare all BTN_TOOL_* count keys");
+            }
+        }
+        // A 2-slot RMI device declares FINGER + DOUBLETAP only
+        // (Linux gates TRIPLETAP/QUADTAP/QUINTTAP on the slot
+        // count); a 5-slot device declares all five.
+        let two = rmi_caps(2);
+        if !two.has(EventType::Key, btn::BTN_TOOL_FINGER)
+            || !two.has(EventType::Key, btn::BTN_TOOL_DOUBLETAP)
+            || two.has(EventType::Key, btn::BTN_TOOL_TRIPLETAP)
+        {
+            return TestResult::Fail("2-slot rmi caps must declare exactly FINGER + DOUBLETAP");
+        }
+        if two.abs_info(abs::ABS_MT_TOOL_TYPE).map(|a| a.max) != Some(mt::MT_TOOL_MAX) {
+            return TestResult::Fail("rmi caps must declare ABS_MT_TOOL_TYPE 0..=MT_TOOL_MAX");
+        }
+        let five = rmi_caps(5);
+        for code in [
+            btn::BTN_TOOL_TRIPLETAP,
+            btn::BTN_TOOL_QUADTAP,
+            btn::BTN_TOOL_QUINTTAP,
+        ] {
+            if !five.has(EventType::Key, code) {
+                return TestResult::Fail("5-slot rmi caps must declare all BTN_TOOL_* count keys");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_elan_rmi_caps_declare_tool_type_and_finger_count_keys
+    );
+
+    /// Issue #2849: the USB pump issues monotonic tracking ids
+    /// per new contact (Linux `input_mt_new_trkid`), never the
+    /// slot index, with `ABS_MT_TOOL_TYPE=MT_TOOL_FINGER` per
+    /// active slot — driven straight through `PumpState::
+    /// emit_contacts` on an Elan node.
+    fn smoke_usb_pump_tracking_ids_fresh_after_release() -> TestResult {
+        use narf_input::evdev::EventType;
+        let params = ElanDeviceParams {
+            max_x: 1000,
+            max_y: 500,
+            res_x_dots_per_mm: 10,
+            res_y_dots_per_mm: 10,
+        };
+        let caps = elan_caps(&params, false);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let fail = |id, msg: &'static str| {
+            ROUTER.unregister_device(id);
+            TestResult::Fail(msg)
+        };
+        init_global_ring(16);
+        __reset_global_ring_for_test();
+        let mut pump = PumpState::new();
+        let contact = |x: i32, y: i32| PumpContact {
+            present: true,
+            x,
+            y,
+            pressure: 10,
+        };
+        let absent = PumpContact::absent();
+        let drain = || {
+            let mut events = Vec::new();
+            while let Some(ev) = reader.poll_event() {
+                events.push(ev);
+            }
+            events
+        };
+        let has = |events: &Vec<narf_input::evdev::EvdevEvent>,
+                   type_: EventType,
+                   code: u16,
+                   value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+
+        // Frame 1: finger down on slot 0 — first id is 0, tool
+        // type finger, one-finger key down.
+        pump.emit_contacts(
+            &[contact(100, 200)],
+            Some(false),
+            (0, 1000),
+            (0, 500),
+            &node,
+        );
+        match pop_touch() {
+            Some(t) if t.slot == 0 && t.tracking_id == Some(0) && t.state == TouchState::Down => {}
+            _ => return fail(id, "first touch must be Down with tracking id 0"),
+        }
+        let events = drain();
+        if !has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 0)
+            || !has(
+                &events,
+                EventType::Abs,
+                abs::ABS_MT_TOOL_TYPE,
+                mt::MT_TOOL_FINGER,
+            )
+            || !has(&events, EventType::Key, btn::BTN_TOOL_FINGER, 1)
+        {
+            return fail(
+                id,
+                "down frame must report id 0, TOOL_TYPE finger, BTN_TOOL_FINGER",
+            );
+        }
+
+        // Frame 2: lift, then a new finger on the same slot — a
+        // FRESH id (1), never the released contact's id 0.
+        pump.emit_contacts(&[absent], Some(false), (0, 1000), (0, 500), &node);
+        let _ = pop_touch();
+        pump.emit_contacts(
+            &[contact(100, 200)],
+            Some(false),
+            (0, 1000),
+            (0, 500),
+            &node,
+        );
+        match pop_touch() {
+            Some(t) if t.slot == 0 && t.tracking_id == Some(1) && t.state == TouchState::Down => {}
+            _ => return fail(id, "re-touch on slot 0 must get fresh tracking id 1"),
+        }
+        let events = drain();
+        if !has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 1) {
+            return fail(id, "re-touch must report tracking id 1");
+        }
+
+        // Wrap: seed the counter at TRKID_MAX - 1 and drive three
+        // touches on slot 0 — 0xfffe, 0xffff, then 0x0000.
+        pump.__set_next_trkid_for_test(0xfffe);
+        for want in [0xfffe, 0xffff, 0x0000] {
+            pump.emit_contacts(
+                &[contact(100, 200)],
+                Some(false),
+                (0, 1000),
+                (0, 500),
+                &node,
+            );
+            match pop_touch() {
+                Some(t) if t.tracking_id == Some(want) && t.state == TouchState::Down => {}
+                _ => {
+                    return fail(id, "wrap sequence must issue 0xfffe, 0xffff, then 0x0000");
+                }
+            }
+            pump.emit_contacts(&[absent], Some(false), (0, 1000), (0, 500), &node);
+            let _ = pop_touch();
+        }
+        ROUTER.unregister_device(id);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/hid/rmi-elan",
+        smoke_usb_pump_tracking_ids_fresh_after_release
+    );
 
     fn smoke_elan_mute_led_userspace_path() -> TestResult {
         let params = ElanDeviceParams {
