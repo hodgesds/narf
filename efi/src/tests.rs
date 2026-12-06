@@ -147,6 +147,251 @@ fn smoke_signature_list_parses_two_entries() -> TestResult {
 }
 kernel_test_in!("efi/variable", smoke_signature_list_parses_two_entries);
 
+// ── UEFI boot options (LoadOption + device path) ─────────────────
+
+fn smoke_load_option_encode_decode_round_trip() -> TestResult {
+    use crate::variable::{build_device_path, Guid, HdPartition, LoadOption, LOAD_OPTION_ACTIVE};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    // Fixed inputs so the wire bytes are a golden vector.
+    let part = HdPartition {
+        number: 1,
+        start_lba: 2048,
+        size_blocks: 0x0010_0000,
+        guid: Guid::new(
+            0x1234_5678,
+            0x9abc,
+            0xdef0,
+            [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        ),
+    };
+    let path = build_device_path(&part, "\\EFI\\NARF\\narf.efi");
+    if path.len() != 88 {
+        return TestResult::Fail("device path length wrong");
+    }
+    let opt = LoadOption {
+        attributes: LOAD_OPTION_ACTIVE,
+        description: String::from("NARF"),
+        file_path_list: path.clone(),
+        optional_data: Vec::new(),
+    };
+    if opt.encoded_len() != 104 {
+        return TestResult::Fail("encoded length wrong");
+    }
+    // Expected bytes, built field by field from the spec layout.
+    let mut want: Vec<u8> = Vec::new();
+    want.extend_from_slice(&1u32.to_le_bytes()); // Attributes
+    want.extend_from_slice(&88u16.to_le_bytes()); // FilePathListLength
+    want.extend_from_slice(b"N\0A\0R\0F\0\0\0"); // Description "NARF" + NUL
+    want.extend_from_slice(&path);
+    let got = opt.encode();
+    if got != want {
+        return TestResult::Fail("LoadOption wire bytes wrong");
+    }
+    let back = LoadOption::decode(&got).expect("decode");
+    if back != opt {
+        return TestResult::Fail("LoadOption round-trip mismatch");
+    }
+    // encode_into: exact buffer works, one byte short fails.
+    let mut buf = [0u8; 104];
+    match opt.encode_into(&mut buf) {
+        Ok(104) if buf[..] == got[..] => {}
+        _ => return TestResult::Fail("encode_into exact buffer wrong"),
+    }
+    let mut short = [0u8; 103];
+    if opt.encode_into(&mut short).is_ok() {
+        return TestResult::Fail("encode_into short buffer must fail");
+    }
+    // Trailing bytes after the FilePathList are optional data.
+    let mut with_opt = opt.clone();
+    with_opt.optional_data = [0xAA, 0xBB].to_vec();
+    if with_opt.encoded_len() != 106 {
+        return TestResult::Fail("optional-data length wrong");
+    }
+    let back = LoadOption::decode(&with_opt.encode()).expect("decode");
+    if back.optional_data != [0xAA, 0xBB] {
+        return TestResult::Fail("optional data lost");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("efi/variable", smoke_load_option_encode_decode_round_trip);
+
+fn smoke_load_option_rejects_malformed() -> TestResult {
+    use crate::variable::{build_device_path, Guid, HdPartition, LoadOption, LoadOptionError};
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    if !matches!(LoadOption::decode(&[]), Err(LoadOptionError::Short)) {
+        return TestResult::Fail("empty input must be Short");
+    }
+    if !matches!(LoadOption::decode(&[0u8; 7]), Err(LoadOptionError::Short)) {
+        return TestResult::Fail("7-byte input must be Short");
+    }
+    // Description with no NUL terminator.
+    let mut no_nul = Vec::new();
+    no_nul.extend_from_slice(&1u32.to_le_bytes());
+    no_nul.extend_from_slice(&4u16.to_le_bytes());
+    no_nul.extend_from_slice(b"A\0A\0A\0A\0");
+    if !matches!(
+        LoadOption::decode(&no_nul),
+        Err(LoadOptionError::DescriptionNotTerminated)
+    ) {
+        return TestResult::Fail("unterminated description must fail");
+    }
+    // FilePathListLength past the end of the buffer.
+    let good = LoadOption {
+        attributes: 1,
+        description: String::from("X"),
+        file_path_list: Vec::new(),
+        optional_data: Vec::new(),
+    };
+    let mut too_long = good.encode();
+    too_long[4..6].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    if !matches!(
+        LoadOption::decode(&too_long),
+        Err(LoadOptionError::BadFilePathListLength)
+    ) {
+        return TestResult::Fail("overlong FilePathListLength must fail");
+    }
+    // Device path with no end node.
+    let part = HdPartition {
+        number: 1,
+        start_lba: 2048,
+        size_blocks: 0x0010_0000,
+        guid: Guid::new(0x1234_5678, 0x9abc, 0xdef0, [0u8; 8]),
+    };
+    let mut no_end = build_device_path(&part, "\\EFI\\NARF\\narf.efi");
+    no_end.truncate(no_end.len() - 4);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    raw.extend_from_slice(&(no_end.len() as u16).to_le_bytes());
+    raw.extend_from_slice(b"X\0\0\0");
+    raw.extend_from_slice(&no_end);
+    if !matches!(
+        LoadOption::decode(&raw),
+        Err(LoadOptionError::BadDevicePath)
+    ) {
+        return TestResult::Fail("device path without end node must fail");
+    }
+    // Odd-length BootOrder.
+    use crate::variable::decode_boot_order;
+    if decode_boot_order(&[1, 0, 2]).is_ok() {
+        return TestResult::Fail("odd-length BootOrder must fail");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("efi/variable", smoke_load_option_rejects_malformed);
+
+fn smoke_device_path_builder_layout() -> TestResult {
+    use crate::variable::{
+        build_device_path, build_device_path_into, validate_device_path, Guid, HdPartition,
+        LoadOptionError,
+    };
+    let guid = Guid::new(
+        0x1234_5678,
+        0x9abc,
+        0xdef0,
+        [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+    );
+    let part = HdPartition {
+        number: 1,
+        start_lba: 2048,
+        size_blocks: 0x0010_0000,
+        guid,
+    };
+    let path = build_device_path(&part, "\\EFI\\NARF\\narf.efi");
+    if path.len() != 88 {
+        return TestResult::Fail("device path length wrong");
+    }
+    // HD node (42 bytes).
+    if path[0..4] != [0x04, 0x01, 0x2A, 0x00] {
+        return TestResult::Fail("HD node header wrong");
+    }
+    if path[4..8] != 1u32.to_le_bytes() {
+        return TestResult::Fail("partition number wrong");
+    }
+    if path[8..16] != 2048u64.to_le_bytes() {
+        return TestResult::Fail("partition start wrong");
+    }
+    if path[16..24] != 0x0010_0000u64.to_le_bytes() {
+        return TestResult::Fail("partition size wrong");
+    }
+    if path[24..40] != guid.0 {
+        return TestResult::Fail("partition GUID wrong");
+    }
+    if path[40] != 0x02 || path[41] != 0x02 {
+        return TestResult::Fail("HD format/signature type wrong");
+    }
+    // FilePath node: type 4 / subtype 4, length 42, path + NUL.
+    if path[42..46] != [0x04, 0x04, 0x2A, 0x00] {
+        return TestResult::Fail("FilePath node header wrong");
+    }
+    if path[46..48] != [b'\\', 0] || path[48..50] != [b'E', 0] {
+        return TestResult::Fail("FilePath text wrong");
+    }
+    // End node.
+    if path[84..88] != [0x7f, 0xff, 0x04, 0x00] {
+        return TestResult::Fail("end node wrong");
+    }
+    if !validate_device_path(&path) {
+        return TestResult::Fail("built path must validate");
+    }
+    if validate_device_path(&path[..84]) {
+        return TestResult::Fail("path without end node must not validate");
+    }
+    // No-alloc form matches, and a short buffer fails.
+    let mut buf = [0u8; 88];
+    match build_device_path_into(&part, "\\EFI\\NARF\\narf.efi", &mut buf) {
+        Ok(88) if buf[..] == path[..] => {}
+        _ => return TestResult::Fail("build_device_path_into mismatch"),
+    }
+    let mut short = [0u8; 87];
+    if !matches!(
+        build_device_path_into(&part, "\\EFI\\NARF\\narf.efi", &mut short),
+        Err(LoadOptionError::TooSmall)
+    ) {
+        return TestResult::Fail("short builder buffer must fail");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("efi/variable", smoke_device_path_builder_layout);
+
+fn smoke_boot_order_codecs() -> TestResult {
+    use crate::variable::{
+        boot_variable_name, decode_boot_order, encode_boot_next, encode_boot_order,
+        parse_boot_number,
+    };
+    if encode_boot_order(&[1, 0, 3]) != [1, 0, 0, 0, 3, 0] {
+        return TestResult::Fail("BootOrder encoding wrong");
+    }
+    match decode_boot_order(&[1, 0, 0, 0, 3, 0]) {
+        Ok(v) if v.as_slice() == [1, 0, 3] => {}
+        _ => return TestResult::Fail("BootOrder decoding wrong"),
+    }
+    if encode_boot_next(5) != [5, 0] {
+        return TestResult::Fail("BootNext encoding wrong");
+    }
+    if boot_variable_name(0x1a) != "Boot001A" || boot_variable_name(0) != "Boot0000" {
+        return TestResult::Fail("Boot#### naming wrong");
+    }
+    if parse_boot_number("Boot001A") != Some(0x1a) {
+        return TestResult::Fail("Boot#### parsing wrong");
+    }
+    for bad in [
+        "BootOrder",
+        "BootNext",
+        "BootZZZZ",
+        "Boot001",
+        "Boot00010",
+        "boot0001",
+    ] {
+        if parse_boot_number(bad).is_some() {
+            return TestResult::Fail("non-Boot#### name must not parse");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("efi/variable", smoke_boot_order_codecs);
+
 // ── CRC-32/IEEE for table-header verification ────────────────────
 
 fn smoke_crc32_known_vector() -> TestResult {

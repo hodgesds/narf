@@ -442,8 +442,8 @@ boot). `sync(2)` and the emergency sync of a forced orderly power-off
 `/dev` block nodes (`BlockFile`) split a request into device calls of at
 most `max_chunk_lbas(block_size)` LBAs (≤ 65 535, ≤ 1 MiB) and return the
 short count when a later chunk fails. `efivarfs` is read-only (EROFS, mounted
-`ro`) under `narf.disks=root-ro`, and under `root-rw` / `boot-only` unless
-`narf.efivars_rw` is given (`efivarfs::efivars_writable`).
+`ro`) only under `narf.disks=root-ro`; every other policy mounts it
+read-write, matching Linux (`efivarfs::efivars_writable`).
 
 ### 3.0e Synchronous waits
 

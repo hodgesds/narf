@@ -11,16 +11,19 @@
 //! mutex; the directory cache never invents values when EFI Runtime Services
 //! are unavailable.
 //!
-//! NVRAM is a disk too. Under the `narf.disks=` policies that protect the
-//! machine's installed system, efivarfs is mounted read-only — every write,
-//! create, unlink and flag change is `EROFS`, and the mount itself carries
-//! `ro` so the VFS refuses before the filesystem is asked ([`efivars_writable`]):
+//! NVRAM is a disk too. Under `narf.disks=root-ro` — the policy
+//! that promises no persistent write of any kind — efivarfs is
+//! mounted read-only: every write, create, unlink and flag change
+//! is `EROFS`, and the mount itself carries `ro` so the VFS refuses
+//! before the filesystem is asked ([`efivars_writable`]). Every
+//! other policy keeps the Linux behaviour and mounts it read-write
+//! (Linux mounts efivarfs read-write by default, so NARF does too):
 //!
 //! | `narf.disks=` | efivarfs |
 //! | ------------- | -------- |
 //! | `all` (default, QEMU) | read-write |
 //! | `root-ro` | read-only, always |
-//! | `root-rw`, `boot-only` | read-only unless `narf.efivars_rw` is on the command line |
+//! | `root-rw`, `boot-only` | read-write |
 
 extern crate alloc;
 
@@ -166,21 +169,25 @@ struct EfivarInner {
     read_only: bool,
 }
 
-/// Kernel argument that lets efivarfs write NVRAM under `narf.disks=root-rw`
-/// or `boot-only` (never under `root-ro`).
+/// Kernel argument that historically let efivarfs write NVRAM under
+/// `narf.disks=root-rw` or `boot-only`. Writes are enabled by default
+/// now (Linux parity — Linux mounts efivarfs read-write by default),
+/// so the flag is accepted but no longer required, and never grants
+/// writes under `root-ro`.
 pub const RW_ARG: &str = "narf.efivars_rw";
 
-/// Whether efivarfs may write EFI variables under `policy`, given whether
-/// [`RW_ARG`] was passed. `root-ro` promises no persistent write of any kind,
-/// so it is read-only even with the flag; the other protective policies are
-/// read-only unless the operator opted in; `all` (the default, no
-/// `narf.disks=`) keeps the Linux behaviour.
-pub fn efivars_writable(policy: narf_block::disk_policy::DiskPolicy, rw_arg: bool) -> bool {
+/// Whether efivarfs may write EFI variables under `policy`. Linux
+/// mounts efivarfs read-write by default, so NARF does too: every
+/// policy except `root-ro` is writable. `root-ro` promises no
+/// persistent write of any kind, so it is read-only even with
+/// [`RW_ARG`]. The `rw_arg` parameter is accepted for compatibility
+/// and no longer changes the answer.
+pub fn efivars_writable(policy: narf_block::disk_policy::DiskPolicy, _rw_arg: bool) -> bool {
     use narf_block::disk_policy::DiskPolicy;
     match policy {
         DiskPolicy::All => true,
         DiskPolicy::RootRo => false,
-        DiskPolicy::RootRw | DiskPolicy::BootOnly => rw_arg,
+        DiskPolicy::RootRw | DiskPolicy::BootOnly => true,
     }
 }
 
@@ -229,13 +236,8 @@ impl EfivarFs {
             use core::fmt::Write as _;
             let _ = writeln!(
                 narf_console::Writer,
-                "efivarfs: read-only under narf.disks={} (EFI variables are not written{})",
+                "efivarfs: read-only under narf.disks={} (EFI variables are not written)",
                 policy.as_str(),
-                if policy == narf_block::disk_policy::DiskPolicy::RootRo {
-                    ""
-                } else {
-                    "; narf.efivars_rw allows it"
-                }
             );
         }
         Self::with_backend(Box::new(RuntimeBackend), uid, gid, read_only)
@@ -1077,8 +1079,8 @@ mod tests {
     );
 
     /// `narf.disks=` gates NVRAM writes: `root-ro` never writes, `root-rw` /
-    /// `boot-only` only with `narf.efivars_rw`, `all` keeps Linux behaviour;
-    /// a read-only instance refuses write, create, unlink and SETFLAGS with
+    /// Only `root-ro` is read-only (Linux mounts efivarfs read-write by
+    /// default); a read-only instance refuses write, create, unlink and SETFLAGS with
     /// EROFS, is mounted `ro`, and still reads.
     fn smoke_efivarfs_read_only_under_disk_policy() -> TestResult {
         use narf_block::disk_policy::DiskPolicy;
@@ -1087,9 +1089,9 @@ mod tests {
             (DiskPolicy::All, true, true),
             (DiskPolicy::RootRo, false, false),
             (DiskPolicy::RootRo, true, false),
-            (DiskPolicy::RootRw, false, false),
+            (DiskPolicy::RootRw, false, true),
             (DiskPolicy::RootRw, true, true),
-            (DiskPolicy::BootOnly, false, false),
+            (DiskPolicy::BootOnly, false, true),
             (DiskPolicy::BootOnly, true, true),
         ];
         for (policy, flag, want) in table {

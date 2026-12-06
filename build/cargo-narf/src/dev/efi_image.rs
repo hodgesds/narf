@@ -266,6 +266,12 @@ fn default_initramfs(build: &BuildArgs, root: &Path, plan: &composition::Plan) -
         ("userspace/init", "init", "init.ld", "init"),
         ("userspace/shell", "shell", "shell.ld", "shell"),
         ("userspace/coreutils/echo", "echo", "echo.ld", "bin/echo"),
+        (
+            "userspace/coreutils/narf-bootctl",
+            "narf-bootctl",
+            "narf-bootctl.ld",
+            "bin/narf-bootctl",
+        ),
         ("userspace/coreutils/pwd", "pwd", "pwd.ld", "bin/pwd"),
         ("userspace/coreutils/cat", "cat", "cat.ld", "bin/cat"),
         ("userspace/coreutils/ls", "ls", "ls.ld", "bin/ls"),
