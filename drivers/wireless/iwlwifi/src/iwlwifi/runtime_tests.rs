@@ -317,3 +317,95 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/runtime",
     smoke_periodic_irq_step_rearms_only_on_real_rx
 );
+
+fn poll<T>(
+    future: core::pin::Pin<&mut impl core::future::Future<Output = T>>,
+) -> core::task::Poll<T> {
+    let result = future.poll(&mut core::task::Context::from_waker(
+        core::task::Waker::noop(),
+    ));
+    if result.is_pending() {
+        narf_scheduler::block_on_spin(narf_time::sleep_cycles(narf_time::wall::ns_to_cycles(
+            2_000_000,
+        )));
+    }
+    result
+}
+
+fn smoke_command_timeout_pokes_pci_config_space() -> TestResult {
+    let Ok((mut hardware, mut firmware)) = super::model::create(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
+    {
+        let mut operation = core::pin::pin!(hardware.command(1, 0x0d, &[0x5a; 4]));
+        if !poll(operation.as_mut()).is_pending() {
+            return TestResult::Fail("command wait completed without a response");
+        }
+        // Drive the wait past Linux's 200 ms HOST_COMPLETE_QUICK_TIMEOUT
+        // without injecting a response (each pending poll advances ~2 ms
+        // of real time). The poke fires on the first poll after 200 ms.
+        let deadline = narf_time::Deadline::after_ms(250);
+        while !deadline.expired() {
+            if !poll(operation.as_mut()).is_pending() {
+                return TestResult::Fail("command wait completed without a response");
+            }
+        }
+        // The poke must not retire the command: a response injected
+        // after it still completes the wait.
+        firmware.inject(0x0d, 1, 0, &[]);
+        if !matches!(poll(operation.as_mut()), core::task::Poll::Ready(Ok(_))) {
+            return TestResult::Fail("response after PCI poke did not retire the command");
+        }
+    }
+    if hardware.poke_count() != 1 {
+        return TestResult::Fail("command wait did not poke PCI config space exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/runtime",
+    smoke_command_timeout_pokes_pci_config_space
+);
+
+fn smoke_command_timeout_poke_then_fails_transport() -> TestResult {
+    let Ok((mut hardware, _firmware)) = super::model::create(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
+    {
+        let mut operation = core::pin::pin!(hardware.command(1, 0x0d, &[0x5a; 4]));
+        // No response is ever injected: drive the wait to its 2000 ms
+        // deadline. The poke must have fired exactly once on the way, and
+        // the timeout must still fail the transport (gap 2 of #3000,
+        // Daniel's call — unchanged by the poke).
+        let deadline = narf_time::Deadline::after_ms(3000);
+        loop {
+            if let core::task::Poll::Ready(result) = poll(operation.as_mut()) {
+                match result {
+                    Err("firmware command timed out") => break,
+                    Err(_) => {
+                        return TestResult::Fail("unanswered command failed with the wrong error");
+                    }
+                    Ok(_) => {
+                        return TestResult::Fail("unanswered command completed without a response");
+                    }
+                }
+            }
+            if deadline.expired() {
+                return TestResult::Fail("command wait did not time out");
+            }
+        }
+    }
+    if hardware.poke_count() != 1 {
+        return TestResult::Fail(
+            "timed-out command wait did not poke PCI config space exactly once",
+        );
+    }
+    if !hardware.is_failed() {
+        return TestResult::Fail("timed-out command did not fail the transport");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/runtime",
+    smoke_command_timeout_poke_then_fails_transport
+);

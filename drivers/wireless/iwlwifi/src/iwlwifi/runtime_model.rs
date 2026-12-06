@@ -380,6 +380,8 @@ pub(in crate::iwlwifi) fn create_for_format(
         shared_memory: smem::State::default(),
         armed: false,
         failed: false,
+        #[cfg(any(test, feature = "kernel-test"))]
+        poke_count: 0,
         in_d3: false,
         station_stop: None,
         protected_tx: 0,
