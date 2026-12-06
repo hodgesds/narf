@@ -148,8 +148,8 @@
 //! corners) plus `ABS_PRESSURE` and the `BTN_TOOL_*` finger-count
 //! keys — the MT frame carries `ABS_X`/`ABS_Y`/`BTN_TOUCH` via the
 //! shared slot-protocol-B emitter, so on two-finger frames those
-//! follow the lowest live slot (the min corner) rather than the
-//! SGM contact, and `BTN_TOUCH` tracks "any live slot" rather
+//! follow the oldest live contact rather than the SGM contact, and
+//! `BTN_TOUCH` tracks "any live slot" rather
 //! than the `z` hysteresis (single-finger frames are identical
 //! to Linux either way).
 //! The legacy global ring still gets pixel-scale relative deltas
@@ -2272,7 +2272,7 @@ fn feed_elantech_byte(byte: u8) {
 /// Route one decoded Elantech frame: absolute X/Y for the primary
 /// contact plus per-slot `TouchEvent`s (Down/Move/Up from the
 /// previous frame) on the global ring, and one protocol-B MT frame
-/// on the evdev node (`ABS_X`/`ABS_Y` follow the lowest live slot,
+/// on the evdev node (`ABS_X`/`ABS_Y` follow the oldest live contact,
 /// `BTN_TOUCH` tracks any contact, integrated buttons ride as
 /// `BTN_LEFT`/`BTN_RIGHT` edges — `MtEvdevState` owns those wire
 /// rules; a no-change frame emits nothing there).

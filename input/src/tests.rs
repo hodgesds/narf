@@ -974,6 +974,181 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
 }
 kernel_test_in!("input/evdev", smoke_evdev_mt_frame_two_contacts_and_release);
 
+// ── 4d. MT pointer emulation follows the OLDEST contact, not the lowest slot ──
+
+fn smoke_evdev_mt_primary_is_oldest_contact() -> TestResult {
+    use crate::abs;
+    use crate::evdev::{DeviceCaps, EventType, MtContactUpdate, MtEvdevState, ROUTER};
+
+    let mut caps = DeviceCaps::new();
+    caps.add_key(crate::btn::BTN_TOOL_FINGER);
+    caps.add_key(crate::btn::BTN_TOOL_DOUBLETAP);
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut state = MtEvdevState::new(3);
+    let upd = |slot, active, tracking_id, x, y| MtContactUpdate {
+        slot,
+        active,
+        tracking_id,
+        x,
+        y,
+        pressure: None,
+        touch_major: None,
+    };
+    let drain = |reader: &crate::evdev::Reader| {
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        events
+    };
+    let has = |events: &alloc::vec::Vec<crate::evdev::EvdevEvent>,
+               type_: EventType,
+               code: u16,
+               value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+
+    // Frame 1: a finger lands on slot 1 first — it is the only
+    // contact, so the pointer follows it.
+    let n = state.dispatch_frame(&node, &[upd(1, true, 5, 300, 400)], false, false, false);
+    if n == 0 || state.active_contacts() != 1 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("slot-1-only frame emitted nothing");
+    }
+    let events = drain(&reader);
+    if !has(&events, EventType::Abs, abs::ABS_X, 300) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("pointer must follow the lone slot-1 contact");
+    }
+
+    // Frame 2: a second finger lands on slot 0 (the lower slot) and
+    // the slot-1 finger moves. Linux `input_mt_report_pointer_emulation`
+    // keeps the pointer on the OLDEST contact (slot 1, id 5); the
+    // lowest-slot rule would jump it to (100, 200).
+    let n = state.dispatch_frame(
+        &node,
+        &[upd(0, true, 6, 100, 200), upd(1, true, 5, 310, 410)],
+        false,
+        false,
+        false,
+    );
+    if n == 0 || state.active_contacts() != 2 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("second-contact frame emitted nothing");
+    }
+    let events = drain(&reader);
+    if !has(&events, EventType::Abs, abs::ABS_X, 310)
+        || !has(&events, EventType::Abs, abs::ABS_Y, 410)
+        || has(&events, EventType::Abs, abs::ABS_X, 100)
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("pointer must stay on the oldest contact (slot 1), not slot 0");
+    }
+
+    // Frame 3: the oldest contact lifts — the pointer hands off to
+    // the surviving slot-0 contact.
+    let n = state.dispatch_frame(&node, &[upd(1, false, 5, 310, 410)], false, false, false);
+    if n == 0 || state.active_contacts() != 1 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("oldest-contact release emitted nothing");
+    }
+    let events = drain(&reader);
+    if !has(&events, EventType::Abs, abs::ABS_X, 100)
+        || !has(&events, EventType::Abs, abs::ABS_Y, 200)
+    {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("pointer must hand off to the surviving slot-0 contact");
+    }
+    let _ = state.dispatch_frame(&node, &[upd(0, false, 6, 100, 200)], false, false, false);
+    ROUTER.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("input/evdev", smoke_evdev_mt_primary_is_oldest_contact);
+
+fn smoke_evdev_mt_primary_survives_trkid_wrap() -> TestResult {
+    use crate::abs;
+    use crate::evdev::{DeviceCaps, EventType, MtContactUpdate, MtEvdevState, ROUTER};
+
+    let mut caps = DeviceCaps::new();
+    caps.add_key(crate::btn::BTN_TOOL_FINGER);
+    caps.add_key(crate::btn::BTN_TOOL_DOUBLETAP);
+    let (id, node) = ROUTER.register_device(caps);
+    let reader = ROUTER.open_reader(id).expect("reader");
+    let mut state = MtEvdevState::new(2);
+    let upd = |slot, active, tracking_id, x, y| MtContactUpdate {
+        slot,
+        active,
+        tracking_id,
+        x,
+        y,
+        pressure: None,
+        touch_major: None,
+    };
+
+    // Frame 1: contact down on slot 0 with tracking id 0xfffe, just
+    // below Linux `TRKID_MAX` (0xffff).
+    let n = state.dispatch_frame(
+        &node,
+        &[upd(0, true, 0xfffe, 100, 200)],
+        false,
+        false,
+        false,
+    );
+    if n == 0 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("pre-wrap frame emitted nothing");
+    }
+    while reader.poll_event().is_some() {}
+
+    // Frame 2: a second contact lands on slot 1 with id 0x0001 —
+    // issued AFTER the wrap, so it is younger despite the smaller
+    // id. The pointer must stay on slot 0 (and follow its move),
+    // never jump to the lower tracking id.
+    let n = state.dispatch_frame(
+        &node,
+        &[
+            upd(0, true, 0xfffe, 110, 210),
+            upd(1, true, 0x0001, 300, 400),
+        ],
+        false,
+        false,
+        false,
+    );
+    if n == 0 || state.active_contacts() != 2 {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("post-wrap frame emitted nothing");
+    }
+    let mut events = alloc::vec::Vec::new();
+    while let Some(ev) = reader.poll_event() {
+        events.push(ev);
+    }
+    let has = |type_: EventType, code: u16, value: i32| {
+        events
+            .iter()
+            .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+    };
+    if !has(EventType::Abs, abs::ABS_X, 110) || has(EventType::Abs, abs::ABS_X, 300) {
+        ROUTER.unregister_device(id);
+        return TestResult::Fail("pointer must stay on the pre-wrap (oldest) contact");
+    }
+    let _ = state.dispatch_frame(
+        &node,
+        &[
+            upd(0, false, 0xfffe, 110, 210),
+            upd(1, false, 0x0001, 300, 400),
+        ],
+        false,
+        false,
+        false,
+    );
+    ROUTER.unregister_device(id);
+    TestResult::Pass
+}
+kernel_test_in!("input/evdev", smoke_evdev_mt_primary_survives_trkid_wrap);
+
 // ── 5. Reader blocking-wait future yields when an event arrives ────────────────
 
 fn smoke_evdev_reader_wait_future_resolves() -> TestResult {
