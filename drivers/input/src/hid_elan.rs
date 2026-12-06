@@ -242,12 +242,22 @@ pub fn decode_param_response_le16(buf: &[u8]) -> Option<u16> {
 }
 
 /// Convert a raw resolution byte from the device into dots/mm,
-/// matching Linux `elan_convert_res()` (`hid-elan.c:109-116`):
-/// `(value * 10 + 790) * 10 / 254`. The arithmetic is
-/// `value-of-firmware-byte → dpi → dots/mm`.
+/// matching Linux `elan_convert_res()` (`hid-elan.c:109-116` at
+/// v7.4-rc5): `(value * 10 + 790) * 10 / 254`. The firmware byte
+/// is read through a `char` parameter, so a byte above 127 goes
+/// negative before the arithmetic — `(char)0x80` is -128, which
+/// yields -19 dots/mm (wrapping to `u32::MAX - 18` on the
+/// `unsigned int` return) instead of the 81 the unsigned reading
+/// would give. Real firmware res bytes are small (e.g. 0x20 /
+/// 0x10), so the negative branch is latent, not observed — but
+/// the conversion matches Linux bit-for-bit rather than silently
+/// diverging for out-of-range bytes. The arithmetic is
+/// `value-of-firmware-byte → dpi → dots/mm`, with C-style
+/// truncating division.
 pub fn convert_resolution(val: u8) -> u32 {
-    let dpi: u32 = (val as u32).wrapping_mul(10).wrapping_add(790);
-    (dpi.wrapping_mul(10)) / 254
+    let signed = val as i8 as i32;
+    let dpi = signed * 10 + 790;
+    ((dpi * 10) / 254) as u32
 }
 
 /// Build the mute-LED Feature report body. `on=true` lights the

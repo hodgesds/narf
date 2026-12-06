@@ -5454,6 +5454,22 @@ mod i2c_hid_touch_smokes {
             if params.max_x != 0x1234 || params.max_y != 0x0500 {
                 return TestResult::Fail("Elan params wrong");
             }
+            // RES bytes 0x10/0x10 → (160+790)*10/254 = 37 dots/mm.
+            if params.res_x_dots_per_mm != 37 || params.res_y_dots_per_mm != 37 {
+                return TestResult::Fail("Elan probe resolution wrong (0x10 -> 37 dots/mm)");
+            }
+            // Issue #2850: the probed resolution reaches the
+            // published caps (previously res 0 on the i2c node).
+            let caps = crate::i2c_hid_touch::build_elan_caps(
+                &params,
+                &narf_input::evdev::DeviceCaps::new(),
+                false,
+            );
+            if caps.abs_info(narf_input::abs::ABS_X).map(|i| i.res) != Some(37)
+                || caps.abs_info(narf_input::abs::ABS_Y).map(|i| i.res) != Some(37)
+            {
+                return TestResult::Fail("Elan caps must publish the probed resolution");
+            }
             let mut buf = alloc::vec![0u8; 64];
             let n = match drv.read_input_report(&mut buf).await {
                 Ok(n) => n,
@@ -12734,9 +12750,59 @@ fn smoke_hid_elan_resolution_convert() -> TestResult {
     if convert_resolution(10) != 35 {
         return TestResult::Fail("resolution(10) must be 35");
     }
+    // Real firmware bytes: val=0x20 → 43, val=0x10 → 37.
+    if convert_resolution(0x20) != 43 {
+        return TestResult::Fail("resolution(0x20) must be 43 dots/mm");
+    }
+    if convert_resolution(0x10) != 37 {
+        return TestResult::Fail("resolution(0x10) must be 37 dots/mm");
+    }
+    // Signed-char branch (Linux `elan_convert_res(char val)`):
+    // 0x80 reads as -128 → (-1280+790)*10/254 = -19, wrapping
+    // to u32 on the unsigned return; 0xFF reads as -1 → 30.
+    if convert_resolution(0x80) != (-19i32 as u32) {
+        return TestResult::Fail("resolution(0x80) must wrap the signed -19");
+    }
+    if convert_resolution(0xFF) != 30 {
+        return TestResult::Fail("resolution(0xFF) must be 30 dots/mm");
+    }
     TestResult::Pass
 }
 kernel_test_in!("drivers/input/hid-elan", smoke_hid_elan_resolution_convert);
+
+fn smoke_hid_elan_caps_publish_probe_resolution() -> TestResult {
+    use crate::hid_elan::ElanDeviceParams;
+    use crate::i2c_hid_touch::build_elan_caps;
+    use narf_input::{abs, evdev::DeviceCaps};
+    // Issue #2850: the i2c node published res 0 because
+    // build_elan_caps never used the probed resolution; Linux
+    // `elan_input_configured` sets it on ABS_X/ABS_Y
+    // (hid-elan.c:194-195 at v7.4-rc5) on both buses.
+    let params = ElanDeviceParams {
+        max_x: 0x1234,
+        max_y: 0x0500,
+        res_x_dots_per_mm: 43,
+        res_y_dots_per_mm: 37,
+    };
+    let caps = build_elan_caps(&params, &DeviceCaps::new(), false);
+    for (st, mt, range, resolution) in [
+        (abs::ABS_X, abs::ABS_MT_POSITION_X, 0x1234, 43),
+        (abs::ABS_Y, abs::ABS_MT_POSITION_Y, 0x0500, 37),
+    ] {
+        let info = caps.abs_info(st);
+        if info.map(|i| i.res) != Some(resolution)
+            || info.map(|i| i.max) != Some(range)
+            || info != caps.abs_info(mt)
+        {
+            return TestResult::Fail("elan caps must publish the probed resolution");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-elan",
+    smoke_hid_elan_caps_publish_probe_resolution
+);
 
 fn smoke_hid_elan_usb_single_finger_report() -> TestResult {
     use crate::hid_elan::{ElanReport, ELAN_INPUT_REPORT_SIZE, ELAN_SINGLE_FINGER};

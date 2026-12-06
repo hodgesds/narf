@@ -1660,6 +1660,17 @@ pub struct MtFrameTail {
 /// * exactly one `SYN_REPORT` terminates a frame that emitted
 ///   anything; a no-change frame emits nothing.
 ///
+/// Deliberate divergence from Linux (issue #2850):
+/// `elan_report_mt_slot` + `input_mt_report_slot_state` re-emit
+/// every slot every frame (`hid-elan.c:272-280`, `:319-357` at
+/// v7.4-rc5), while this emitter suppresses slots whose
+/// id/position/pressure did not change and emits nothing for a
+/// no-change frame. The emitted state is identical — only the
+/// event-stream volume differs — so the dedupe stays as a
+/// deliberate, documented divergence rather than a per-driver
+/// fix; changing it would alter the event stream of every MT
+/// producer sharing this emitter.
+///
 /// Ref: Linux `Documentation/input/multi-touch-protocol.txt` (type B).
 #[derive(Clone, Debug)]
 pub struct MtEvdevState {

@@ -125,7 +125,13 @@ All code is derived strictly from the references below.
   the axis is declared 0..=1), single-touch
   `ABS_X`/`ABS_Y` + `BTN_TOUCH` compatibility following the primary
   slot, integrated-button edges, and exactly one `SYN_REPORT` per
-  non-empty frame. Touchpad nodes declare `BTN_TOOL_FINGER` and supported
+  non-empty frame. Deliberate divergence from Linux (issue #2850):
+  Linux `elan_report_mt_slot` + `input_mt_report_slot_state`
+  re-emit every slot every frame (`hid-elan.c:272-280`, `:319-357`
+  at v7.4-rc5), while this emitter suppresses slots whose
+  id/position/pressure did not change and emits nothing for a
+  no-change frame; the emitted state is identical, only the
+  event-stream volume differs. Touchpad nodes declare `BTN_TOOL_FINGER` and supported
   `BTN_TOOL_*TAP` finger-count keys; the emitter updates these on count changes
   and clears them on final release. Nodes without those capabilities, including
   touchscreens, receive no finger-tool events.
