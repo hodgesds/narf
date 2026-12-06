@@ -501,7 +501,10 @@ pub async fn try_bind_touchpad_already_addressed(
     {
         apply_identity(&mut caps, &id);
     }
-    let caps = i2c_hid_touch::build_ptp_caps(&profile, &caps);
+    let mut caps = i2c_hid_touch::build_ptp_caps(&profile, &caps);
+    // Win8 hovers: declare the ABS_MT_DISTANCE axis the evdev MT
+    // pump reports per slot (issue #2803).
+    i2c_hid_touch::add_mt_distance_axis(&mut caps);
     let (evdev_id, evdev_node) = ROUTER.register_device(caps);
     // Read before `profile` moves into the struct below.
     let contacts_max = profile.contacts_max;
@@ -515,7 +518,10 @@ pub async fn try_bind_touchpad_already_addressed(
         mt,
         last_xy: IrqSafeSpinLock::new(None),
         last_button: IrqSafeSpinLock::new(false),
-        ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(contacts_max)),
+        ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(
+            contacts_max,
+            hid_multitouch::lookup_class(MtClass::Win8).quirks,
+        )),
         evdev_id,
         evdev_node,
     });
@@ -874,7 +880,10 @@ pub(crate) mod tests {
                 return TestResult::Fail("could not open reader on USB PTP node");
             }
         };
-        let mut state = PtpPumpState::new(profile.contacts_max);
+        let mut state = PtpPumpState::new(
+            profile.contacts_max,
+            hid_multitouch::lookup_class(MtClass::Win8).quirks,
+        );
 
         let down = hid_multitouch::__build_ptp_decoded_for_test(
             &[(7, true, 100, 200), (9, true, 300, 400)],
@@ -964,7 +973,10 @@ pub(crate) mod tests {
             mt: None,
             last_xy: IrqSafeSpinLock::new(None),
             last_button: IrqSafeSpinLock::new(false),
-            ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(contacts_max)),
+            ptp_evdev: IrqSafeSpinLock::new(PtpPumpState::new(
+                contacts_max,
+                hid_multitouch::lookup_class(MtClass::Win8).quirks,
+            )),
             evdev_id,
             evdev_node,
         });

@@ -735,6 +735,7 @@ impl WacomState {
                 y,
                 pressure: 0,
                 state,
+                distance: 0,
             })) as usize;
         }
         n

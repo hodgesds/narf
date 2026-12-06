@@ -1624,6 +1624,7 @@ impl Rmi4PumpState {
                     y: TouchEvent::normalise_axis(c.y, bounds.y_min, bounds.y_max) as i32,
                     pressure: c.pressure,
                     state,
+                    distance: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
@@ -1633,6 +1634,7 @@ impl Rmi4PumpState {
                     y: c.y,
                     pressure: Some(c.pressure),
                     touch_major: None,
+                    distance: None,
                 });
                 self.slots[i] = true;
                 self.last_pos[i] = (c.x, c.y);
@@ -1647,6 +1649,7 @@ impl Rmi4PumpState {
                     y: TouchEvent::normalise_axis(ly, bounds.y_min, bounds.y_max) as i32,
                     pressure: 0,
                     state: TouchState::Up,
+                    distance: 0,
                 }));
                 updates.push(MtContactUpdate {
                     slot: i,
@@ -1656,6 +1659,7 @@ impl Rmi4PumpState {
                     y: ly,
                     pressure: None,
                     touch_major: None,
+                    distance: None,
                 });
                 self.slots[i] = false;
                 pushed += 1;

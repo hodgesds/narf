@@ -95,12 +95,12 @@ All code is derived strictly from the references below.
   implementing Linux slot protocol B. The producer resolves wire
   contact ids to MT slots; the emitter owns the wire rules —
   per-slot `ABS_MT_SLOT` / `ABS_MT_TRACKING_ID` (`-1` on release) /
-  `ABS_MT_POSITION_X/Y` / `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR`, single-touch
-  `ABS_X`/`ABS_Y` + `BTN_TOUCH` compatibility following the oldest
-  live contact (contact age stamped when the contact goes down,
-  Linux `input_mt_report_pointer_emulation`: the contact whose
-  tracking id was issued earliest, not the lowest-numbered live
-  slot), integrated-button edges, and exactly one `SYN_REPORT` per
+  `ABS_MT_POSITION_X/Y` / `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` /
+  `ABS_MT_DISTANCE` (emitted on change, 0 = touching, 1 = hovering,
+  only for producers whose class carries the `HOVERING` quirk;
+  the axis is declared 0..=1), single-touch
+  `ABS_X`/`ABS_Y` + `BTN_TOUCH` compatibility following the primary
+  slot, integrated-button edges, and exactly one `SYN_REPORT` per
   non-empty frame. Touchpad nodes declare `BTN_TOOL_FINGER` and supported
   `BTN_TOOL_*TAP` finger-count keys; the emitter updates these on count changes
   and clears them on final release. Nodes without those capabilities, including
@@ -119,6 +119,13 @@ All code is derived strictly from the references below.
   never button edges. A separate trackstick evdev device is
   out of scope here; the single node carries the merged
   button level until that device lands.
+- `TouchEvent.distance` mirrors Linux `ABS_MT_DISTANCE`: 0 while
+  the contact touches the surface, 1 while it hovers in range
+  without touching. A hovering contact keeps its slot alive (its
+  `state` is `Down` on first sight, `Move` afterwards) and is
+  released only by an explicit lift, the `NOT_SEEN_MEANS_UP`
+  sweep, or the sticky-finger timeout — never by the hover
+  itself. Devices without the `HOVERING` quirk always report 0.
 - `goodix`: clean-room GT911 codec. I²C address constants,
   status-byte decoder (buffer-ready / large-detect / have-key /
   4-bit touch count), TouchPoint parser (track-id + LE 16-bit

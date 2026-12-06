@@ -1323,6 +1323,7 @@ impl VirtioInputPci {
                             y: snap.y,
                             pressure: snap.pressure,
                             state,
+                            distance: 0,
                         }));
                     }
                 }
@@ -1573,6 +1574,7 @@ pub fn feed_synthetic_events_for_test(events: &[(u16, u16, u32)]) -> usize {
                             y: slot.y,
                             pressure: slot.pressure,
                             state,
+                            distance: 0,
                         }));
                         slot.dirty = false;
                         slot.was_active = active;

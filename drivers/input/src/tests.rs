@@ -3169,8 +3169,9 @@ mod i2c_hid_bind_smokes {
     // as slot-protocol-B — the second contact is exactly what the
     // first-contact relative-pointer path above drops (issue #764).
     fn smoke_ptp_reports_reach_evdev_node() -> TestResult {
+        use crate::hid_multitouch::MtClass;
         use crate::i2c_hid_touch::{
-            __new_ptp_state_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
         };
         use narf_input::abs;
         use narf_input::evdev::{bus, key, prop, DeviceCaps, EventType, InputId, ROUTER};
@@ -3201,7 +3202,7 @@ mod i2c_hid_bind_smokes {
         }
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
-        let mut state = __new_ptp_state_for_test(profile.contacts_max);
+        let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
 
         let contact = |cid: u8, tip: bool, x: i32, y: i32| DecodedContact {
             tip_switch: tip,
@@ -3276,10 +3277,13 @@ mod i2c_hid_bind_smokes {
     // Multi-packet frame assembly on the live i2c-HID PTP path
     // (issue #2802): a contact split across two packets sharing one
     // Scan Time must reach the evdev node as ONE frame with ONE
-    // SYN_REPORT, and a 0-count frame must release the slots.
+    // SYN_REPORT. (A 0-count frame releases the slots only under
+    // `NOT_SEEN_MEANS_UP` — see
+    // `smoke_ptp_zero_count_frame_releases_evdev_slots`.)
     fn smoke_ptp_split_frame_dispatches_one_syn() -> TestResult {
+        use crate::hid_multitouch::MtClass;
         use crate::i2c_hid_touch::{
-            __new_ptp_state_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
         };
         use narf_input::abs;
         use narf_input::evdev::{bus, DeviceCaps, EventType, InputId, ROUTER};
@@ -3304,7 +3308,7 @@ mod i2c_hid_bind_smokes {
         let caps = build_ptp_caps(&profile, &identity);
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
-        let mut state = __new_ptp_state_for_test(profile.contacts_max);
+        let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
 
         let contact = |cid: u8, tip: bool, x: i32, y: i32| DecodedContact {
             tip_switch: tip,
@@ -3367,8 +3371,9 @@ mod i2c_hid_bind_smokes {
     );
 
     fn smoke_ptp_zero_count_frame_releases_evdev_slots() -> TestResult {
+        use crate::hid_multitouch::MtClass;
         use crate::i2c_hid_touch::{
-            __new_ptp_state_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
         };
         use narf_input::abs;
         use narf_input::evdev::{bus, key, DeviceCaps, EventType, InputId, ROUTER};
@@ -3393,7 +3398,14 @@ mod i2c_hid_bind_smokes {
         let caps = build_ptp_caps(&profile, &identity);
         let (id, node) = ROUTER.register_device(caps);
         let reader = ROUTER.open_reader(id).expect("reader");
-        let mut state = __new_ptp_state_for_test(profile.contacts_max);
+        // The 0x0018 class carries `NOT_SEEN_MEANS_UP`, so a
+        // 0-count frame releases every held slot at frame sync
+        // (Linux `INPUT_MT_DROP_UNUSED`); the generic Win8 class
+        // has no such quirk and keeps the slots (issue #2803).
+        let mut state = __new_ptp_state_for_class_for_test(
+            profile.contacts_max,
+            MtClass::Win8ForceMultiInputNsmu,
+        );
 
         let contact = |cid: u8, tip: bool, x: i32, y: i32| DecodedContact {
             tip_switch: tip,
@@ -3446,6 +3458,273 @@ mod i2c_hid_bind_smokes {
     kernel_test_in!(
         "drivers/input/i2c-hid",
         smoke_ptp_zero_count_frame_releases_evdev_slots
+    );
+
+    // NSMU sweep on the live i2c-HID PTP evdev path (issue #2803):
+    // a non-empty frame that omits a held contact releases it at
+    // frame sync (Linux `INPUT_MT_DROP_UNUSED`).
+    fn smoke_ptp_evdev_nsmu_sweep_releases_unseen() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, key, DeviceCaps, EventType, InputId, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "GDIX I2C-HID Touchpad",
+            "i2c-GDIX0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x27C6, 0x01E8, 0x0001),
+        );
+        let caps = build_ptp_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        // Goodix 0x0018 class: NOT_SEEN_MEANS_UP + HOVERING +
+        // STICKY_FINGERS, no ALWAYS_VALID.
+        let mut state = __new_ptp_state_for_class_for_test(
+            profile.contacts_max,
+            MtClass::Win8ForceMultiInputNsmu,
+        );
+
+        let contact = |cid: u8, tip: bool, x: i32, y: i32| DecodedContact {
+            tip_switch: tip,
+            contact_id: cid,
+            x,
+            y,
+            pressure: None,
+            in_range: tip,
+            confidence: true,
+        };
+        let down = DecodedReport {
+            contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
+            contact_count: 2,
+            scan_time: 100,
+            button1: false,
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
+        while reader.poll_event().is_some() {}
+        // Second frame: only contact 7 — contact 9 must be
+        // released by the sweep, contact 7 stays down.
+        let partial = DecodedReport {
+            contacts: alloc::vec![contact(7, true, 110, 210)],
+            contact_count: 1,
+            scan_time: 200,
+            button1: false,
+        };
+        if __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &partial) == 0 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("partial frame must dispatch");
+        }
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let has = |type_: EventType, code: u16, value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, -1)
+            && has(EventType::Abs, abs::ABS_MT_POSITION_X, 110)
+            && has(EventType::Key, key::BTN_TOUCH, 1);
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("NSMU sweep must release the unseen slot, keep the seen one");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_evdev_nsmu_sweep_releases_unseen
+    );
+
+    // Empty-frame behaviour without NOT_SEEN_MEANS_UP (issue
+    // #2803): a 0-count Win8 frame is usually a button-only
+    // packet and must NOT release held fingers.
+    fn smoke_ptp_evdev_win8_empty_frame_keeps_slots() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, DeviceCaps, EventType, InputId, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "ELAN09BD I2C-HID Touchpad",
+            "i2c-ELAN0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
+        );
+        let caps = build_ptp_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
+
+        let contact = |cid: u8, tip: bool, x: i32, y: i32| DecodedContact {
+            tip_switch: tip,
+            contact_id: cid,
+            x,
+            y,
+            pressure: None,
+            in_range: tip,
+            confidence: true,
+        };
+        let down = DecodedReport {
+            contacts: alloc::vec![contact(7, true, 100, 200), contact(9, true, 300, 400)],
+            contact_count: 2,
+            scan_time: 100,
+            button1: true,
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &down);
+        while reader.poll_event().is_some() {}
+        // 0-count frame, button released: buttons may change, but
+        // no slot may be released.
+        let sentinel = DecodedReport {
+            contacts: alloc::vec![],
+            contact_count: 0,
+            scan_time: 200,
+            button1: false,
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &sentinel);
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let released = events.iter().any(|e| {
+            e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1
+        });
+        ROUTER.unregister_device(id);
+        if released {
+            return TestResult::Fail("Win8 0-count frame must not release held slots");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_evdev_win8_empty_frame_keeps_slots
+    );
+
+    // Hover on the live PTP evdev path (issue #2803): a hovering
+    // contact keeps its slot and reports `ABS_MT_DISTANCE = 1`;
+    // touching again reports 0.
+    fn smoke_ptp_evdev_hover_emits_mt_distance() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __new_ptp_state_for_class_for_test, __pump_ptp_to_evdev_for_test, add_mt_distance_axis,
+            build_ptp_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, DeviceCaps, EventType, InputId, ROUTER};
+
+        let blob = narf_hid::ptp::__ptp_descriptor_blob();
+        let parsed = match narf_hid::parse(blob) {
+            Ok(p) => p,
+            Err(_) => return TestResult::Fail("parse(PTP_DESCRIPTOR) failed"),
+        };
+        let profile = match narf_hid::ptp::detect(&parsed) {
+            Some(p) => p,
+            None => return TestResult::Fail("PTP detect rejected the descriptor"),
+        };
+
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "ELAN09BD I2C-HID Touchpad",
+            "i2c-ELAN0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x04F3, 0x3045, 0x0001),
+        );
+        let mut caps = build_ptp_caps(&profile, &identity);
+        add_mt_distance_axis(&mut caps);
+        if caps.abs_info(abs::ABS_MT_DISTANCE).map(|i| i.max) != Some(1) {
+            return TestResult::Fail("ABS_MT_DISTANCE axis must be declared 0..=1");
+        }
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_ptp_state_for_class_for_test(profile.contacts_max, MtClass::Win8);
+
+        let contact = |cid: u8, tip: bool, in_range: bool, x: i32, y: i32| DecodedContact {
+            tip_switch: tip,
+            contact_id: cid,
+            x,
+            y,
+            pressure: None,
+            in_range,
+            confidence: true,
+        };
+        let has = |events: &alloc::vec::Vec<narf_input::evdev::EvdevEvent>,
+                   type_: EventType,
+                   code: u16,
+                   value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        // Hover-start: tip=0, in_range=1 — slot opens, distance 1.
+        let hover = DecodedReport {
+            contacts: alloc::vec![contact(7, false, true, 100, 200)],
+            contact_count: 1,
+            scan_time: 100,
+            button1: false,
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &hover);
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let ok = has(&events, EventType::Abs, abs::ABS_MT_TRACKING_ID, 7)
+            && has(&events, EventType::Abs, abs::ABS_MT_DISTANCE, 1);
+        if !ok {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("hover-start must open the slot with distance=1");
+        }
+        // Touch-down: distance returns to 0, same slot.
+        let touch = DecodedReport {
+            contacts: alloc::vec![contact(7, true, true, 110, 210)],
+            contact_count: 1,
+            scan_time: 200,
+            button1: false,
+        };
+        let _ = __pump_ptp_to_evdev_for_test(&profile, &mut state, &node, &touch);
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let ok = has(&events, EventType::Abs, abs::ABS_MT_DISTANCE, 0)
+            && !events.iter().any(|e| {
+                e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1
+            });
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("touch-down must report distance=0 without releasing");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_ptp_evdev_hover_emits_mt_distance
     );
 
     // End-to-end test of the `set_modes` wiring (issue #2801).
@@ -4063,6 +4342,185 @@ mod i2c_hid_touch_smokes {
         smoke_touchscreen_reports_reach_evdev_node
     );
 
+    // NSMU sweep on the touchscreen evdev path (issue #2803): a
+    // frame that omits a held contact releases it at frame sync.
+    fn smoke_touchscreen_evdev_nsmu_sweep_releases_unseen() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __build_decoded_flags_for_test, __new_state_for_class_for_test,
+            __pump_report_to_evdev_for_test, build_touchscreen_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, key, DeviceCaps, EventType, InputId, ROUTER};
+
+        let profile = make_profile();
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "GDIX I2C-HID Touchscreen",
+            "i2c-GDIX0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x27C6, 0x01E8, 0x0001),
+        );
+        let caps = build_touchscreen_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_state_for_class_for_test(MtClass::Win8ForceMultiInputNsmu);
+        let _ = __pump_report_to_evdev_for_test(
+            &profile,
+            &mut state,
+            &__build_decoded_flags_for_test(&[
+                (3, true, true, true, 0x1000, 0x2000),
+                (7, true, true, true, 0x6000, 0x6000),
+            ]),
+            &node,
+        );
+        while reader.poll_event().is_some() {}
+        let _ = __pump_report_to_evdev_for_test(
+            &profile,
+            &mut state,
+            &__build_decoded_flags_for_test(&[(3, true, true, true, 0x1100, 0x2100)]),
+            &node,
+        );
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let has = |type_: EventType, code: u16, value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, -1)
+            && has(EventType::Abs, abs::ABS_MT_POSITION_X, 0x1100)
+            && has(EventType::Key, key::BTN_TOUCH, 1);
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("NSMU sweep must release the unseen touchscreen slot");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_touchscreen_evdev_nsmu_sweep_releases_unseen
+    );
+
+    // Confidence is NOT a validity gate for class 0x0018 (issue
+    // #2803): it carries no VALID_IS_CONFIDENCE, so a live contact
+    // with confidence=0 stays active.
+    fn smoke_touchscreen_evdev_confidence_zero_stays_active() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __build_decoded_flags_for_test, __new_state_for_class_for_test,
+            __pump_report_to_evdev_for_test, build_touchscreen_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, DeviceCaps, EventType, InputId, ROUTER};
+
+        let profile = make_profile();
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "GDIX I2C-HID Touchscreen",
+            "i2c-GDIX0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x27C6, 0x01E8, 0x0001),
+        );
+        let caps = build_touchscreen_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_state_for_class_for_test(MtClass::Win8ForceMultiInputNsmu);
+        let _ = __pump_report_to_evdev_for_test(
+            &profile,
+            &mut state,
+            &__build_decoded_flags_for_test(&[(3, true, true, false, 0x1000, 0x2000)]),
+            &node,
+        );
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let has = |type_: EventType, code: u16, value: i32| {
+            events
+                .iter()
+                .any(|e| e.type_ == type_ && e.code == code && e.value == value)
+        };
+        let ok = has(EventType::Abs, abs::ABS_MT_TRACKING_ID, 3)
+            && !events.iter().any(|e| {
+                e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1
+            });
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("confidence=0 must not release a live 0x0018 contact");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_touchscreen_evdev_confidence_zero_stays_active
+    );
+
+    // Sticky-finger expiry on the touchscreen evdev path (issue
+    // #2803, Linux `mt_expired_timeout`): a held contact with no
+    // frame for over 100 ms is released by the expiry check.
+    fn smoke_touchscreen_evdev_sticky_expiry() -> TestResult {
+        use crate::hid_multitouch::MtClass;
+        use crate::i2c_hid_touch::{
+            __build_decoded_flags_for_test, __new_state_for_class_for_test,
+            __pump_report_to_evdev_for_test, build_touchscreen_caps,
+        };
+        use narf_input::abs;
+        use narf_input::evdev::{bus, DeviceCaps, EventType, InputId, ROUTER};
+
+        let profile = make_profile();
+        let mut identity = DeviceCaps::new();
+        identity.set_identity(
+            "GDIX I2C-HID Touchscreen",
+            "i2c-GDIX0001/input0",
+            "",
+            InputId::new(bus::I2C, 0x27C6, 0x01E8, 0x0001),
+        );
+        let caps = build_touchscreen_caps(&profile, &identity);
+        let (id, node) = ROUTER.register_device(caps);
+        let reader = ROUTER.open_reader(id).expect("reader");
+        let mut state = __new_state_for_class_for_test(MtClass::Win8ForceMultiInputNsmu);
+        let _ = __pump_report_to_evdev_for_test(
+            &profile,
+            &mut state,
+            &__build_decoded_flags_for_test(&[(3, true, true, true, 0x1000, 0x2000)]),
+            &node,
+        );
+        while reader.poll_event().is_some() {}
+        if !state.sticky_armed() {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("sticky timer must arm while a slot is held");
+        }
+        // 200 ms after the last frame — past the 100 ms timeout.
+        let released = state.expire_sticky(narf_time::monotonic_ns() + 200_000_000, Some(&node));
+        if released != 1 {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("expiry must release exactly one contact");
+        }
+        if state.sticky_armed() {
+            ROUTER.unregister_device(id);
+            return TestResult::Fail("sticky timer must disarm once no slot is held");
+        }
+        let mut events = alloc::vec::Vec::new();
+        while let Some(ev) = reader.poll_event() {
+            events.push(ev);
+        }
+        let ok = events.iter().any(|e| {
+            e.type_ == EventType::Abs && e.code == abs::ABS_MT_TRACKING_ID && e.value == -1
+        });
+        ROUTER.unregister_device(id);
+        if !ok {
+            return TestResult::Fail("expiry must emit a tracking-id -1 release");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/i2c-hid",
+        smoke_touchscreen_evdev_sticky_expiry
+    );
+
     // Split check (issue #2799): once the MT class driver owns the
     // global-ring `TouchEvent` stream, the bind loop drives the
     // touchscreen evdev node through the evdev-only pump. The evdev
@@ -4377,7 +4835,7 @@ mod i2c_hid_touch_smokes {
                 Ok(d) => d,
                 Err(_) => return TestResult::Fail("decode_input failed"),
             };
-            let mut touch_state = crate::i2c_hid_touch::TouchPumpState::new();
+            let mut touch_state = crate::i2c_hid_touch::__new_state_for_test();
             let pushed = crate::i2c_hid_touch::pump_report(&ts_profile, &mut touch_state, &decoded);
             if pushed < 1 {
                 return TestResult::Fail("pump_report pushed 0 events");
@@ -8115,6 +8573,356 @@ fn smoke_mt_screen_matches_legacy_touch_ring_stream() -> TestResult {
 kernel_test_in!(
     "drivers/input/hid-multitouch",
     smoke_mt_screen_matches_legacy_touch_ring_stream
+);
+
+// ─── hid-multitouch live-pump parity (issue #2803) ─────────────────
+// Linux `mt_compute_slot` / `mt_process_slot` / `mt_touch_report`
+// (`drivers/hid/hid-multitouch.c` at v7.4-rc5): quirk-driven slot
+// computation, sequential-overwrite validity, hover that keeps a
+// slot alive, the `NOT_SEEN_MEANS_UP` sweep, and the 100 ms
+// sticky-finger release timer.
+
+fn smoke_mt_compute_slot_direct_branches() -> TestResult {
+    use crate::hid_multitouch::{
+        compute_slot, has_direct_slot_quirk, lookup_class, MtClass, MtQuirks,
+    };
+    let sid = MtQuirks::SLOT_IS_CONTACTID;
+    let cyp = MtQuirks::CYPRESS;
+    let num = MtQuirks::SLOT_IS_CONTACTNUMBER;
+    let minus = MtQuirks::SLOT_IS_CONTACTID_MINUS_ONE;
+    if compute_slot(sid, 5, 0, 10) != Some(5) {
+        return TestResult::Fail("SLOT_IS_CONTACTID must map contact 5 to slot 5");
+    }
+    if compute_slot(sid, 12, 0, 10).is_some() {
+        return TestResult::Fail("out-of-range direct slot must be dropped");
+    }
+    if compute_slot(cyp, 0, 0, 10) != Some(0) {
+        return TestResult::Fail("CYPRESS id 0 is slot 0 on the first contact");
+    }
+    if compute_slot(cyp, 0, 1, 10).is_some() {
+        return TestResult::Fail("CYPRESS id 0 past the first contact has no slot");
+    }
+    if compute_slot(cyp, 3, 1, 10) != Some(3) {
+        return TestResult::Fail("CYPRESS non-zero id maps to itself");
+    }
+    if compute_slot(num, 9, 2, 10) != Some(2) {
+        return TestResult::Fail("SLOT_IS_CONTACTNUMBER must map to num_received");
+    }
+    if compute_slot(minus, 3, 0, 10) != Some(2) {
+        return TestResult::Fail("SLOT_IS_CONTACTID_MINUS_ONE must map contact 3 to slot 2");
+    }
+    if compute_slot(minus, 0, 0, 10).is_some() {
+        return TestResult::Fail("contact 0 has no slot under MINUS_ONE");
+    }
+    let win8 = lookup_class(MtClass::Win8).quirks;
+    if compute_slot(win8, 5, 0, 10).is_some() {
+        return TestResult::Fail("default classes fall back to keyed allocation (None)");
+    }
+    if has_direct_slot_quirk(win8) {
+        return TestResult::Fail("Win8 has no direct-slot quirk");
+    }
+    if !has_direct_slot_quirk(sid)
+        || !has_direct_slot_quirk(cyp)
+        || !has_direct_slot_quirk(num)
+        || !has_direct_slot_quirk(minus)
+    {
+        return TestResult::Fail("direct-slot quirks must be recognised");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_compute_slot_direct_branches
+);
+
+fn smoke_mt_is_contact_valid_sequential() -> TestResult {
+    use crate::hid_multitouch::{is_contact_valid, lookup_class, MtClass, MtQuirks};
+    // ALWAYS_VALID short-circuits: Win8 stays valid with every
+    // flag clear.
+    let win8 = lookup_class(MtClass::Win8).quirks;
+    if !is_contact_valid(win8, false, false, false) {
+        return TestResult::Fail("ALWAYS_VALID must stay valid with all flags clear");
+    }
+    // 0x0018 has NOT_SEEN_MEANS_UP and no ALWAYS_VALID: validity
+    // is the tip bit, confidence is NOT a gate.
+    let nsmu = lookup_class(MtClass::Win8ForceMultiInputNsmu).quirks;
+    if !is_contact_valid(nsmu, true, true, false) {
+        return TestResult::Fail("NSMU class: tip=1 must be valid even with confidence=0");
+    }
+    if is_contact_valid(nsmu, false, true, true) {
+        return TestResult::Fail("NSMU class: tip=0 must be invalid");
+    }
+    // Confidence class: validity is the confidence bit alone.
+    let conf = lookup_class(MtClass::Confidence).quirks;
+    if !is_contact_valid(conf, true, true, true) || is_contact_valid(conf, true, true, false) {
+        return TestResult::Fail("Confidence class: validity must follow confidence");
+    }
+    // Apple has none of the validity bits: valid by default, so a
+    // hovering contact (tip=0, in_range=1) is not released.
+    let apple = lookup_class(MtClass::Apple).quirks;
+    if !is_contact_valid(apple, false, true, false) {
+        return TestResult::Fail("Apple class must be valid by default");
+    }
+    // Sequential overwrite: with both NOT_SEEN_MEANS_UP and
+    // VALID_IS_CONFIDENCE, the later check (confidence) wins.
+    let both = MtQuirks::NOT_SEEN_MEANS_UP | MtQuirks::VALID_IS_CONFIDENCE;
+    if !is_contact_valid(both, false, true, true) || is_contact_valid(both, true, true, false) {
+        return TestResult::Fail("later validity quirk must overwrite the earlier one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_is_contact_valid_sequential
+);
+
+fn smoke_mt_hover_keeps_slot_alive() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    // Win8 carries HOVERING: `active = tip || inrange`.
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // Frame 1: hover-start (tip=0, in_range=1) — Down, distance 1.
+    let hover = __build_ptp_decoded_flags_for_test(&[(7, false, true, true, 100, 200)], false);
+    let _ = dev.pump_ptp(&hover);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("hover-start must emit an event"),
+    };
+    if t.state != TouchState::Down || t.distance != 1 || t.tracking_id != Some(7) {
+        return TestResult::Fail("hover-start must be Down with distance=1");
+    }
+    // Frame 2: finger touches down — Move, distance 0, no new Down.
+    let touch = __build_ptp_decoded_flags_for_test(&[(7, true, true, true, 110, 210)], false);
+    let _ = dev.pump_ptp(&touch);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("touch-down must emit an event"),
+    };
+    if t.state != TouchState::Move || t.distance != 0 {
+        return TestResult::Fail("touch-down must be Move with distance=0");
+    }
+    // Frame 3: finger lifts to hover — Move, distance 1, NO Up.
+    let hover2 = __build_ptp_decoded_flags_for_test(&[(7, false, true, true, 120, 220)], false);
+    let _ = dev.pump_ptp(&hover2);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("touch-to-hover must emit an event"),
+    };
+    if t.state != TouchState::Move || t.distance != 1 {
+        return TestResult::Fail("touch-to-hover must be Move with distance=1, never Up");
+    }
+    // Frame 4: finger leaves range — Up.
+    let gone = __build_ptp_decoded_flags_for_test(&[(7, false, false, true, 120, 220)], false);
+    let _ = dev.pump_ptp(&gone);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("out-of-range must emit an event"),
+    };
+    if t.state != TouchState::Up {
+        return TestResult::Fail("out-of-range must release the slot");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_hover_keeps_slot_alive
+);
+
+fn smoke_mt_confidence_contact_id_slot() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    // ConfidenceContactId: SLOT_IS_CONTACTID + VALID_IS_CONFIDENCE.
+    let dev = __attach_synth_pad_for_test(MtClass::ConfidenceContactId, 10);
+    // Frame 1: contacts 5 and 3 down — slots 5 and 3.
+    let down = __build_ptp_decoded_flags_for_test(
+        &[
+            (5, true, true, true, 100, 200),
+            (3, true, true, true, 300, 400),
+        ],
+        false,
+    );
+    let _ = dev.pump_ptp(&down);
+    let mut slots = alloc::vec::Vec::new();
+    while let Some(t) = pop_touch() {
+        slots.push((t.slot, t.tracking_id));
+    }
+    if slots.len() != 2 || !slots.contains(&(5, Some(5))) || !slots.contains(&(3, Some(3))) {
+        return TestResult::Fail("contacts 5 and 3 must land in slots 5 and 3");
+    }
+    // Frame 2: contact 5 with confidence=0 — invalid, skipped, NOT
+    // released: no event, and the slot survives.
+    let no_conf = __build_ptp_decoded_flags_for_test(&[(5, true, true, false, 105, 205)], false);
+    let _ = dev.pump_ptp(&no_conf);
+    if pop_touch().is_some() {
+        return TestResult::Fail("invalid contact must emit no event");
+    }
+    // Frame 3: contact 5 confident again — Move on slot 5, not a
+    // fresh Down: the slot survived the invalid frame.
+    let back = __build_ptp_decoded_flags_for_test(&[(5, true, true, true, 110, 210)], false);
+    let _ = dev.pump_ptp(&back);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("returning contact must emit an event"),
+    };
+    if t.state != TouchState::Move || t.slot != 5 {
+        return TestResult::Fail("returning contact must Move on its surviving slot 5");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_confidence_contact_id_slot
+);
+
+fn smoke_mt_apple_contact_id_minus_one_slot() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_flags_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    // Apple: SLOT_IS_CONTACTID_MINUS_ONE + HOVERING, no validity
+    // bits (valid by default).
+    let dev = __attach_synth_pad_for_test(MtClass::Apple, 5);
+    // Frame 1: contact 3 down — slot 2.
+    let down = __build_ptp_decoded_flags_for_test(&[(3, true, true, true, 100, 200)], false);
+    let _ = dev.pump_ptp(&down);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("Apple down must emit an event"),
+    };
+    if t.slot != 2 || t.tracking_id != Some(3) || t.state != TouchState::Down {
+        return TestResult::Fail("Apple contact 3 must land in slot 2");
+    }
+    // Frame 2: tip=0, in_range=1 — hovering Apple contact stays
+    // active (Move, distance 1), not released.
+    let hover = __build_ptp_decoded_flags_for_test(&[(3, false, true, true, 110, 210)], false);
+    let _ = dev.pump_ptp(&hover);
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("hovering Apple contact must emit an event"),
+    };
+    if t.state != TouchState::Move || t.slot != 2 || t.distance != 1 {
+        return TestResult::Fail("hovering Apple contact must Move on slot 2 with distance=1");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_apple_contact_id_minus_one_slot
+);
+
+fn smoke_mt_screen_nsmu_sweep_releases_unseen() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_screen_for_test, __build_screen_decoded_flags_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    let dev = __attach_synth_screen_for_test(MtClass::Nsmu, 5);
+    // Frame 1: contacts 3 and 7 down.
+    let down = __build_screen_decoded_flags_for_test(&[
+        (3, true, true, true, 0x1000, 0x2000),
+        (7, true, true, true, 0x3000, 0x4000),
+    ]);
+    let _ = dev.pump_screen(&down);
+    let mut seen = 0usize;
+    while pop_touch().is_some() {
+        seen += 1;
+    }
+    if seen != 2 {
+        return TestResult::Fail("expected 2 Down events");
+    }
+    // Frame 2: only contact 3 — the NOT_SEEN_MEANS_UP sweep must
+    // release contact 7 even though no lift frame arrived.
+    let partial = __build_screen_decoded_flags_for_test(&[(3, true, true, true, 0x1100, 0x2100)]);
+    let _ = dev.pump_screen(&partial);
+    let mut saw_move = false;
+    let mut saw_up = false;
+    while let Some(t) = pop_touch() {
+        match (t.state, t.id) {
+            (TouchState::Move, 3) => saw_move = true,
+            (TouchState::Up, 7) => saw_up = true,
+            _ => return TestResult::Fail("unexpected screen event after partial frame"),
+        }
+    }
+    if !saw_move || !saw_up {
+        return TestResult::Fail("partial frame must Move contact 3 and release contact 7");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_screen_nsmu_sweep_releases_unseen
+);
+
+fn smoke_mt_sticky_timer_arms_and_expires() -> TestResult {
+    use crate::hid_multitouch::{
+        MtClass, __attach_synth_pad_for_test, __build_ptp_decoded_for_test,
+        __reset_registry_for_test,
+    };
+    use narf_input::{__reset_global_ring_for_test, init_global_ring, pop_touch, TouchState};
+    init_global_ring(32);
+    __reset_global_ring_for_test();
+    __reset_registry_for_test();
+    // Win8 carries STICKY_FINGERS.
+    let dev = __attach_synth_pad_for_test(MtClass::Win8, 5);
+    // Frame 1: contact down — timer arms.
+    let down = __build_ptp_decoded_for_test(&[(7, true, 100, 200)], false);
+    let _ = dev.pump_ptp(&down);
+    let _ = pop_touch();
+    if !dev.sticky_timer_pending() {
+        return TestResult::Fail("sticky timer must arm while a slot is held");
+    }
+    // Timer expiry (driven directly — the wheel never fires in the
+    // host harness) releases the held contact with an Up event.
+    if dev.expire_sticky_fingers() != 1 {
+        return TestResult::Fail("expiry must release exactly one contact");
+    }
+    let t = match pop_touch() {
+        Some(t) => t,
+        None => return TestResult::Fail("expiry must emit an Up event"),
+    };
+    if t.state != TouchState::Up || t.tracking_id.is_some() {
+        return TestResult::Fail("expiry Up must carry tracking_id None");
+    }
+    // Frame 2: contact down again, then an explicit lift — the
+    // timer disarms once no slot is held.
+    let _ = dev.pump_ptp(&down);
+    let _ = pop_touch();
+    if !dev.sticky_timer_pending() {
+        return TestResult::Fail("sticky timer must re-arm on a new touch");
+    }
+    let up = __build_ptp_decoded_for_test(&[(7, false, 100, 200)], false);
+    let _ = dev.pump_ptp(&up);
+    let _ = pop_touch();
+    if dev.sticky_timer_pending() {
+        return TestResult::Fail("sticky timer must disarm once no slot is held");
+    }
+    if dev.expire_sticky_fingers() != 0 {
+        return TestResult::Fail("expiry with no held contact must release nothing");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/input/hid-multitouch",
+    smoke_mt_sticky_timer_arms_and_expires
 );
 
 // ─── hid-rmi (RMI4 over HID transport) smoke tests ─────────────────

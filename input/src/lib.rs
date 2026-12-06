@@ -539,6 +539,14 @@ pub enum TouchState {
 /// consumers don't have to re-derive it from `tracking_id`
 /// changes.
 ///
+/// `distance` mirrors Linux `ABS_MT_DISTANCE`: 0 while the
+/// contact touches the surface, 1 while it hovers in range
+/// without touching. A hovering contact keeps its slot alive
+/// (its `state` is `Down` on first sight, `Move` afterwards) and
+/// is released only by an explicit lift, the `NOT_SEEN_MEANS_UP`
+/// sweep, or the sticky-finger timeout — never by the hover
+/// itself. Devices without the `HOVERING` quirk always report 0.
+///
 /// One `TouchEvent` is emitted per dirty slot at every input
 /// frame boundary, so consumers see a self-contained snapshot
 /// per touch transition without having to reconstruct slot state
@@ -555,6 +563,10 @@ pub struct TouchEvent {
     pub y: i32,
     pub pressure: i32,
     pub state: TouchState,
+    /// Hover distance (Linux `ABS_MT_DISTANCE`): 0 = touching,
+    /// 1 = hovering in range. Always 0 on devices without the
+    /// `HOVERING` quirk.
+    pub distance: i32,
 }
 
 impl TouchEvent {

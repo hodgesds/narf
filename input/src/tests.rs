@@ -893,6 +893,7 @@ fn smoke_evdev_mt_frame_two_contacts_and_release() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        distance: None,
     };
 
     // Frame 1: two contacts down — the frame the old I2C-HID path
@@ -994,6 +995,7 @@ fn smoke_evdev_mt_primary_is_oldest_contact() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        distance: None,
     };
     let drain = |reader: &crate::evdev::Reader| {
         let mut events = alloc::vec::Vec::new();
@@ -1086,6 +1088,7 @@ fn smoke_evdev_mt_primary_survives_trkid_wrap() -> TestResult {
         y,
         pressure: None,
         touch_major: None,
+        distance: None,
     };
 
     // Frame 1: contact down on slot 0 with tracking id 0xfffe, just

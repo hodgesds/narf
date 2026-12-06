@@ -1565,6 +1565,14 @@ pub struct MtContactUpdate {
     /// device does not report a major (the emitter then sends nothing
     /// for the axis, as with pressure).
     pub touch_major: Option<i32>,
+    /// Hover distance (`ABS_MT_DISTANCE`: 0 = touching, 1 =
+    /// hovering in range). `Some` only when the producing device
+    /// carries the `HOVERING` quirk and the descriptor exposes an
+    /// In Range field; `None` elsewhere, and the emitter then
+    /// sends nothing for the axis. A hovering contact is `active`
+    /// with `distance == Some(1)` — the slot stays alive through
+    /// hover, mirroring Linux `mt_process_slot`.
+    pub distance: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -1574,6 +1582,7 @@ struct MtSlotState {
     y: i32,
     pressure: Option<i32>,
     touch_major: Option<i32>,
+    distance: Option<i32>,
     /// Contact age: the sequence number stamped when this contact
     /// went down (`MtEvdevState::next_age`). The live slot with the
     /// smallest age is the oldest contact and drives the
@@ -1594,7 +1603,9 @@ struct MtSlotState {
 ///
 /// * per changed slot: `ABS_MT_SLOT`, `ABS_MT_TRACKING_ID` (the id on
 ///   down, `-1` on release), `ABS_MT_POSITION_X/Y`, optional
-///   `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` — unchanged values are not re-sent;
+///   `ABS_MT_PRESSURE` / `ABS_MT_TOUCH_MAJOR` / `ABS_MT_DISTANCE`
+///   (hover distance, only when the update carries it) — unchanged
+///   values are not re-sent;
 /// * single-touch compatibility: `ABS_X`/`ABS_Y` follow the
 ///   oldest live contact and `BTN_TOUCH` tracks "any contact
 ///   down", exactly the shape libinput's touchpad/touchscreen paths
@@ -1646,6 +1657,14 @@ impl MtEvdevState {
             .count()
     }
 
+    /// Currently latched integrated-button states, for callers
+    /// that must dispatch a frame without button information
+    /// (sticky-finger expiry): passing these back keeps the
+    /// buttons untouched, as Linux `mt_release_contacts` does.
+    pub fn button_states(&self) -> (bool, bool) {
+        (self.btn_left, self.btn_right)
+    }
+
     /// Dispatch one decoded frame. `button_primary` / `button_secondary`
     /// / `button_middle` are the device's integrated button states for
     /// this frame (PTP clickpad buttons, RMI4 F$30 mapped buttons;
@@ -1684,7 +1703,13 @@ impl MtEvdevState {
                 let moved = is_new || slot.x != u.x || slot.y != u.y;
                 let pressure_changed = is_new || slot.pressure != u.pressure;
                 let touch_major_changed = is_new || slot.touch_major != u.touch_major;
-                if !is_new && !moved && !pressure_changed && !touch_major_changed {
+                let distance_changed = is_new || slot.distance != u.distance;
+                if !is_new
+                    && !moved
+                    && !pressure_changed
+                    && !touch_major_changed
+                    && !distance_changed
+                {
                     continue;
                 }
                 push(EventType::Abs, abs::ABS_MT_SLOT, u.slot as i32);
@@ -1705,6 +1730,11 @@ impl MtEvdevState {
                         push(EventType::Abs, abs::ABS_MT_TOUCH_MAJOR, m);
                     }
                 }
+                if distance_changed {
+                    if let Some(d) = u.distance {
+                        push(EventType::Abs, abs::ABS_MT_DISTANCE, d);
+                    }
+                }
                 // A new contact takes the next age stamp; a held
                 // contact keeps the stamp it went down with, so the
                 // oldest live contact never changes while it stays
@@ -1723,6 +1753,7 @@ impl MtEvdevState {
                     y: u.y,
                     pressure: u.pressure,
                     touch_major: u.touch_major,
+                    distance: u.distance,
                     age,
                 };
             } else if slot.tracking_id.is_some() {
