@@ -438,6 +438,29 @@ pub fn find_feature_field(d: &ReportDescriptor, page: u16, usage: u16) -> Option
     })
 }
 
+/// Every Feature field in `report_id` carrying (`page`, `usage`),
+/// in descriptor order, with each usage's element index inside
+/// the field. [`set_modes`] walks these per report — Linux
+/// `mt_set_modes` iterates every field of every Feature report
+/// (`hid-multitouch.c:3524-3589`), so a usage carried by two
+/// reports (ContactMax in the rich fixture's reports 1 and 3)
+/// gets its rule applied in both, not just the first: the old
+/// first-match lookup plus the `report_id` guard silently skipped
+/// the second report's field, leaving its ContactMax at the wire
+/// value instead of the class cap.
+pub fn find_feature_fields_in_report(
+    d: &ReportDescriptor,
+    page: u16,
+    usage: u16,
+    report_id: u8,
+) -> Vec<(Field, usize)> {
+    d.fields
+        .iter()
+        .filter(|f| f.kind == FieldKind::Feature && f.report_id == report_id)
+        .filter_map(|f| usage_index_in_field(f, page, usage).map(|i| (f.clone(), i)))
+        .collect()
+}
+
 /// Element index of (`page`, `usage`) inside `field`, or `None`
 /// when the field does not carry that usage.
 pub fn usage_index_in_field(field: &Field, page: u16, usage: u16) -> Option<usize> {
@@ -593,7 +616,10 @@ const MODE_USAGES: [(u16, u16); 5] = [
 /// Walk every Feature report carrying one of the five driven
 /// usages and read-modify-write it — Linux `mt_set_modes`
 /// (`hid-multitouch.c:1888-1945`) with the per-usage rules of
-/// `mt_need_to_apply_feature` (`:1818-1887`):
+/// `mt_need_to_apply_feature` (`:1818-1887`). Linux walks every
+/// report × every field × every usage, so a usage carried by
+/// two reports gets its rule in both; only Device Mode is
+/// first-field-only (the Elan quirk below).
 ///
 /// - Device Mode: write `args.input_mode` (first field only;
 ///   skipped when the value is outside the field's logical
@@ -621,12 +647,21 @@ pub async fn set_modes<I: MtFeatureIo + ?Sized>(
     io: &I,
     args: &MtModeArgs,
 ) -> Result<Vec<u8>, MtFeatureError> {
+    // Every report carrying any of the five usages — a usage
+    // carried by two reports must visit both (the old
+    // first-match collection could miss a report whose only
+    // driven usage also appears in an earlier report).
     let mut report_ids: Vec<u8> = Vec::new();
-    for &(page, usage) in &MODE_USAGES {
-        if let Some((field, _)) = find_feature_field(d, page, usage) {
-            if !report_ids.contains(&field.report_id) {
-                report_ids.push(field.report_id);
-            }
+    for f in &d.fields {
+        if f.kind != FieldKind::Feature {
+            continue;
+        }
+        if MODE_USAGES
+            .iter()
+            .any(|&(page, usage)| usage_index_in_field(f, page, usage).is_some())
+            && !report_ids.contains(&f.report_id)
+        {
+            report_ids.push(f.report_id);
         }
     }
     report_ids.sort_unstable();
@@ -635,6 +670,11 @@ pub async fn set_modes<I: MtFeatureIo + ?Sized>(
     // with the class quirk table.
     let _ = args.force_get_feature;
 
+    // Elan quirk (Linux `mt_need_to_apply_feature`): some panels
+    // wrongly declare a second Device Mode field and silently
+    // ignore a SET to it — only the first Device Mode field in
+    // the whole walk is written.
+    let mut inputmode_found = false;
     let mut written = Vec::new();
     for report_id in report_ids {
         let body_len = report_body_len(d, report_id);
@@ -643,66 +683,66 @@ pub async fn set_modes<I: MtFeatureIo + ?Sized>(
             .unwrap_or_else(|_| alloc::vec![0u8; body_len]);
         let mut dirty = false;
         for &(page, usage) in &MODE_USAGES {
-            let Some((field, index)) = find_feature_field(d, page, usage) else {
-                continue;
-            };
-            if field.report_id != report_id {
-                continue;
-            }
-            let Some(scalar) = scalar_field(&field, index, (page, usage)) else {
-                continue;
-            };
-            match usage {
-                digitizer::DEVICE_MODE => {
-                    if i32::from(args.input_mode) < field.logical_min
-                        || i32::from(args.input_mode) > field.logical_max
-                    {
-                        continue;
+            for (field, index) in find_feature_fields_in_report(d, page, usage, report_id) {
+                let Some(scalar) = scalar_field(&field, index, (page, usage)) else {
+                    continue;
+                };
+                match usage {
+                    digitizer::DEVICE_MODE => {
+                        if inputmode_found {
+                            continue;
+                        }
+                        if i32::from(args.input_mode) < field.logical_min
+                            || i32::from(args.input_mode) > field.logical_max
+                        {
+                            continue;
+                        }
+                        if pack(&scalar, &mut body, &[i32::from(args.input_mode)]).is_ok() {
+                            dirty = true;
+                            inputmode_found = true;
+                        }
                     }
-                    if pack(&scalar, &mut body, &[i32::from(args.input_mode)]).is_ok() {
-                        dirty = true;
+                    digitizer::CONTACT_COUNT_MAX => {
+                        let Some(class_max) = args.class_max.filter(|&m| m > 0) else {
+                            continue;
+                        };
+                        let want = field.logical_max.min(i32::from(class_max));
+                        let current = extract(&scalar, &body)
+                            .ok()
+                            .and_then(|v| v.first().copied());
+                        if current != Some(want) && pack(&scalar, &mut body, &[want]).is_ok() {
+                            dirty = true;
+                        }
                     }
+                    digitizer::LATENCY_MODE => {
+                        if pack(&scalar, &mut body, &[args.latency as i32]).is_ok() {
+                            dirty = true;
+                        }
+                    }
+                    digitizer::SURFACE_SWITCH => {
+                        if pack(
+                            &scalar,
+                            &mut body,
+                            &[i32::from(args.report_mode.has_contacts())],
+                        )
+                        .is_ok()
+                        {
+                            dirty = true;
+                        }
+                    }
+                    digitizer::BUTTON_SWITCH => {
+                        if pack(
+                            &scalar,
+                            &mut body,
+                            &[i32::from(args.report_mode.has_buttons())],
+                        )
+                        .is_ok()
+                        {
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
-                digitizer::CONTACT_COUNT_MAX => {
-                    let Some(class_max) = args.class_max.filter(|&m| m > 0) else {
-                        continue;
-                    };
-                    let want = field.logical_max.min(i32::from(class_max));
-                    let current = extract(&scalar, &body)
-                        .ok()
-                        .and_then(|v| v.first().copied());
-                    if current != Some(want) && pack(&scalar, &mut body, &[want]).is_ok() {
-                        dirty = true;
-                    }
-                }
-                digitizer::LATENCY_MODE => {
-                    if pack(&scalar, &mut body, &[args.latency as i32]).is_ok() {
-                        dirty = true;
-                    }
-                }
-                digitizer::SURFACE_SWITCH => {
-                    if pack(
-                        &scalar,
-                        &mut body,
-                        &[i32::from(args.report_mode.has_contacts())],
-                    )
-                    .is_ok()
-                    {
-                        dirty = true;
-                    }
-                }
-                digitizer::BUTTON_SWITCH => {
-                    if pack(
-                        &scalar,
-                        &mut body,
-                        &[i32::from(args.report_mode.has_buttons())],
-                    )
-                    .is_ok()
-                    {
-                        dirty = true;
-                    }
-                }
-                _ => {}
             }
         }
         if dirty {
