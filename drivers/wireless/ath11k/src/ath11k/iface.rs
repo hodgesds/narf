@@ -3202,16 +3202,20 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
     }
 
     fn supports_handshake_offload(&self) -> bool {
-        // Like ath11k on Linux (mac80211 with its SME in userspace), no
-        // offload is advertised: wpa_supplicant runs SME and supplicant.
-        // The mac layer's own 4-way handshake serves the in-kernel
-        // autoconnect (`associate_kernel`).
+        // Like ath11k on Linux, no offload is advertised: mac80211 runs
+        // the SME in the kernel and wpa_supplicant connects over CONNECT,
+        // running the 4-way handshake itself over the control port. The
+        // mac layer's own 4-way handshake serves the in-kernel autoconnect
+        // (`associate_kernel`).
         false
     }
 
-    fn supports_userspace_mlme(&self) -> bool {
-        true
-    }
+    // No `supports_userspace_mlme` override: the trait default (false)
+    // applies. mac80211 implements `.connect`, not `.auth`/`.assoc`, for
+    // ath11k on Linux, so AUTHENTICATE/ASSOCIATE are never advertised and
+    // wpa_supplicant connects over CONNECT. Advertising userspace MLME
+    // sent the supplicant down the userspace-SME path, whose ASSOCIATE
+    // the driver refuses (issue #3068).
 
     fn supports_external_supplicant(&self) -> bool {
         true

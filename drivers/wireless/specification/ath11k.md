@@ -3135,21 +3135,24 @@ A SYS_ERR during bring-up still fails the bring-up (Linux's `reset_work`
   host-implemented; beacon protection (BIGTK) and OCV are not advertised by
   Linux ath11k/WCN6855 either; a group-addressed robust frame naming an
   IGTK index we do not hold is dropped.
-- Control path: userspace drives the station over nl80211 with Linux's
+- Control path: the station runs the kernel SME over nl80211 with Linux's
   permission model (`wireless/` spec §3.4), as mac80211 offers ath11k on
-  Linux: SME and supplicant in userspace (`supports_userspace_mlme`,
-  `supports_external_supplicant`; no handshake offload is advertised, so
-  wpa_supplicant uses `WPA_DRIVER_FLAGS_SME`). AUTHENTICATE (Open, or SAE
-  with AUTH_DATA = transaction | status | body, `mac/ext.rs`
-  `Mac::sme_authenticate` = `ieee80211_mgd_auth`) / ASSOCIATE
-  (`Mac::sme_associate` = `ieee80211_mgd_assoc`: userspace's elements as
-  given, `ieee80211_send_assoc` ordering; `NL80211_ATTR_PREV_BSSID` must name
-  the association displaced by this SME authentication, emits a Reassociation
-  Request and requires a Reassociation Response; its rejection retries a
-  normal Association Request once as cfg80211 does; the port closed while
-  NL80211_ATTR_CONTROL_PORT is set) / DEAUTHENTICATE / DISASSOCIATE each
-  report the peer's or our frame as cfg80211 does; CONNECT without a PMK
-  (`SecurityConfig::External`) runs the same through the driver's SME.
+  Linux: wpa_supplicant connects over CONNECT (`supports_external_supplicant`;
+  no handshake offload is advertised, so no PMK is sent and the supplicant
+  runs the 4-way handshake itself over the control port). AUTHENTICATE /
+  ASSOCIATE / DEAUTHENTICATE / DISASSOCIATE are not advertised: ath11k does
+  not offer userspace MLME (`supports_userspace_mlme` is false), matching
+  mac80211, which implements `.connect` rather than `.auth`/`.assoc` for this
+  driver — advertising them sent the supplicant down the userspace-SME path,
+  whose ASSOCIATE the driver refuses (issue #3068). CONNECT
+  (`Mac::associate` = `ieee80211_mgd_assoc`: the supplicant's elements as
+  given, `ieee80211_send_assoc` ordering; the port closed while
+  NL80211_ATTR_CONTROL_PORT is set) / DISCONNECT each report the peer's or
+  our frame as cfg80211 does; CONNECT without a PMK
+  (`SecurityConfig::External`) runs the same through the driver's SME. The
+  driver's `Mac::sme_authenticate` / `Mac::sme_associate` implementations
+  remain for a future SAE/external-auth path; they are not reachable over
+  nl80211 while userspace MLME is not advertised.
   EAPOL (`Mac::take_control_port_rx`) goes to the connection owner as
   CONTROL_PORT_FRAME, or up the netdev with DA = our address
   (PF_PACKET / l2_packet); requested CONTROL_PORT_FRAME TX carries its

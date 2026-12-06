@@ -3,13 +3,12 @@
 // Linux driver family: drivers/net/wireless/ath/ath11k/. See LICENSES.md.
 
 //! A scripted wpa_supplicant over nl80211 against the composed ath11k
-//! fake: the external-supplicant path wpa_supplicant takes on a mac80211
-//! driver (SME in userspace, no handshake offload). The "supplicant" is the
-//! shared `narf_wireless::eapol` / `sae` state machines driven only through
+//! fake: the kernel-SME path wpa_supplicant takes on a mac80211
+//! driver (SME in the kernel, no handshake offload). The "supplicant" is the
+//! shared `narf_wireless::eapol` state machine driven only through
 //! nl80211 messages and the PF_PACKET socket layer, the AP the fake's real
-//! WPA2 / SAE authenticator; attribute layouts follow wpa_supplicant's
-//! `driver_nl80211.c` (`wpa_driver_nl80211_authenticate`,
-//! `_associate` / `nl80211_connect_common`, `nl80211_tx_control_port`,
+//! WPA2 authenticator; attribute layouts follow wpa_supplicant's
+//! `driver_nl80211.c` (`nl80211_connect_common`, `nl80211_tx_control_port`,
 //! `wpa_driver_nl80211_set_key`, `wpa_driver_nl80211_set_supp_port`).
 
 use super::*;
@@ -19,10 +18,8 @@ use narf_net::netlink_generic::{
 };
 use narf_wireless::eapol::{EapolRx, KeyMgmt, RsnaParams, Supplicant};
 
-/// The supplicant's `nl_connect` socket (the connection owner) and an
-/// unrelated socket.
+/// The supplicant's `nl_connect` socket (the connection owner).
 const WPAS: u32 = 0x5150;
-const OTHER: u32 = 0x7777;
 const NL80211: u16 = 0x13;
 
 static EVENTS: IrqSafeSpinLock<Vec<(u32, Vec<u8>)>> = IrqSafeSpinLock::new(Vec::new());
@@ -339,8 +336,12 @@ fn caps_ok(s: &Session) -> R {
         })
         .unwrap_or_default();
     ensure!(
-        [37u32, 38, 39, 40, 11, 61].iter().all(|c| cmds.contains(c)),
-        "SME (AUTHENTICATE/ASSOCIATE), NEW_KEY and SET_POWER_SAVE advertised"
+        [46u32, 48, 11, 61].iter().all(|c| cmds.contains(c)),
+        "CONNECT / DISCONNECT, NEW_KEY and SET_POWER_SAVE advertised"
+    );
+    ensure!(
+        ![37u32, 38, 39, 40].iter().any(|c| cmds.contains(c)),
+        "no userspace-SME commands advertised"
     );
     let suites = find(wiphy, 57).ok_or("cipher suites")?;
     ensure!(
@@ -366,8 +367,8 @@ fn caps_ok(s: &Session) -> R {
         "CONTROL_PORT_OVER_NL80211 + TX status + NO_PREAUTH, no handshake offloads"
     );
     ensure!(
-        find(wiphy, 143).is_some_and(|f| u32::from_ne_bytes(f.try_into().unwrap()) & (1 << 5) != 0),
-        "NL80211_FEATURE_SAE"
+        find(wiphy, 143).is_some_and(|f| u32::from_ne_bytes(f.try_into().unwrap()) & (1 << 5) == 0),
+        "no NL80211_FEATURE_SAE without userspace SME"
     );
     Ok(())
 }
@@ -385,14 +386,13 @@ fn scan(s: &Session) -> R {
     Ok(())
 }
 
-/// wpa_supplicant's SME with its own supplicant on a WPA2-PSK network:
-/// AUTHENTICATE (Open) / ASSOCIATE with its RSNE and
-/// CONTROL_PORT_OVER_NL80211 + SOCKET_OWNER, EAPOL unicast to the owner as
-/// CONTROL_PORT_FRAME (unencrypted) and sent back the same way (M4 before
-/// the PTK, so unprotected), NEW_KEY for the PTK and the GTK, then
-/// SET_STATION AUTHORIZED; no in-kernel handshake ran. Before
+/// wpa_supplicant's kernel SME with its own supplicant on a WPA2-PSK network:
+/// CONNECT with its RSNE and CONTROL_PORT_OVER_NL80211 + SOCKET_OWNER, EAPOL
+/// unicast to the owner as CONTROL_PORT_FRAME (unencrypted) and sent back the
+/// same way (M4 before the PTK, so unprotected), NEW_KEY for the PTK and the
+/// GTK, then SET_STATION AUTHORIZED; no in-kernel handshake ran. Before
 /// authorization only EAPOL leaves the port.
-fn smoke_ath11k_int_wpas_sme_wpa2_control_port() -> TestResult {
+fn smoke_ath11k_int_wpas_connect_control_port() -> TestResult {
     check(|| {
         let mut u = up(wpa2_cfg())?;
         let s = Session::new(&u)?;
@@ -407,50 +407,18 @@ fn smoke_ath11k_int_wpas_sme_wpa2_control_port() -> TestResult {
             s.nl(12, 5, &del, 0) == Err(67),
             "DEL_KEY before association -ENOLINK"
         );
-        // AUTHENTICATE: no SOCKET_OWNER, on the global socket.
-        let mut a = s.ifidx();
-        push(&mut a, 6, &BSSID);
-        push(&mut a, 38, &2437u32.to_ne_bytes());
-        push(&mut a, 52, SSID);
-        push(&mut a, 53, &0u32.to_ne_bytes());
-        s.nl_run(37, &a, 0).map_err(|_| "AUTHENTICATE")?;
-        let auth = s.events(37);
-        let f = auth
-            .first()
-            .and_then(|e| find(e, 51))
-            .ok_or("AUTHENTICATE event")?;
-        ensure!(
-            f[0] == 0xb0 && f[24..30] == [0, 0, 2, 0, 0, 0],
-            "Open System response, success"
-        );
-        ensure!(
-            auth[0].get(..8).is_some() && find(&auth[0], 1).is_some(),
-            "WIPHY in the event"
-        );
-        // ASSOCIATE with EAPOL over nl80211, owned by WPAS.
+        // CONNECT with EAPOL over nl80211, owned by WPAS: the kernel SME,
+        // as wpa_supplicant runs it on a mac80211 driver.
         let ie = super::super::mac_tests::STA_RSN_IE.to_vec();
-        s.nl_run(38, &connect_common(&s, &ie, 0x000f_ac02, true), WPAS)
-            .map_err(|_| "ASSOCIATE")?;
-        let assoc = s.events(38);
-        let f = assoc
-            .first()
-            .and_then(|e| find(e, 51))
-            .ok_or("ASSOCIATE event")?;
-        ensure!(
-            f[0] == 0x10 && f[26..28] == [0, 0],
-            "Association Response, success"
-        );
-        ensure!(
-            find(&assoc[0], 77) == Some(&ie[..]),
-            "REQ_IE carries the supplicant's elements"
-        );
+        let mut c = connect_common(&s, &ie, 0x000f_ac02, true);
+        push(&mut c, 53, &0u32.to_ne_bytes()); // AUTH_TYPE OPEN
+        s.nl_run(46, &c, WPAS).map_err(|_| "CONNECT")?;
         let connect = s.events(46);
         ensure!(
             connect
                 .first()
-                .is_some_and(|c| find(c, 72) == Some(&0u16.to_ne_bytes()[..])
-                    && find(c, 6) == Some(&BSSID[..])),
-            "CONNECT result after ASSOCIATE"
+                .is_some_and(|c| find(c, 72) == Some(&0u16.to_ne_bytes()[..])),
+            "CONNECT success"
         );
         ensure!(
             s.events(125).is_empty(),
@@ -467,18 +435,6 @@ fn smoke_ath11k_int_wpas_sme_wpa2_control_port() -> TestResult {
         ensure!(
             !run!(u.shared.lock()).vdev(0).unwrap().link.authorized,
             "port closed"
-        );
-        // Only the owner may tear it down.
-        let mut deauth = s.ifidx();
-        push(&mut deauth, 6, &BSSID);
-        push(&mut deauth, 54, &3u16.to_ne_bytes());
-        ensure!(
-            s.nl(39, 5, &deauth, OTHER) == Err(1),
-            "DEAUTHENTICATE from another socket -EPERM"
-        );
-        ensure!(
-            s.nl(38, 5, &connect_common(&s, &ie, 0x000f_ac02, true), OTHER) == Err(1),
-            "ASSOCIATE from another socket -EPERM"
         );
         // Data before authorization is dropped (only EAPOL passes):
         // "dropped frame to %pM (unauthorized port)".
@@ -625,28 +581,19 @@ fn smoke_ath11k_int_wpas_sme_wpa2_control_port() -> TestResult {
             find(&r[0][20..], 21).and_then(|i| find(i, 7)).is_some(),
             "STA_INFO signal"
         );
-        // Deauthentication by the owner: DEAUTHENTICATE + DISCONNECT.
+        // Disconnect by the owner: DISCONNECT.
         EVENTS.lock().clear();
-        s.nl_run(39, &deauth, WPAS).map_err(|_| "DEAUTHENTICATE")?;
-        let d = s.events(39);
-        let f = d
-            .first()
-            .and_then(|e| find(e, 51))
-            .ok_or("DEAUTHENTICATE event")?;
-        ensure!(
-            f[0] == 0xc0 && f[10..16] == OWN && f[24..26] == [3, 0],
-            "our Deauthentication, reason 3"
-        );
+        let mut disconn = s.ifidx();
+        push(&mut disconn, 54, &3u16.to_ne_bytes());
+        s.nl_run(48, &disconn, WPAS).map_err(|_| "DISCONNECT")?;
         ensure!(!s.events(48).is_empty(), "DISCONNECT");
         ensure!(!u.netdev.link_up(), "carrier off");
-        // The owner is gone: anyone may associate again.
-        ensure!(s.nl(39, 5, &deauth, OTHER) != Err(1), "owner cleared");
         Ok(())
     })
 }
 kernel_test_in!(
     "drivers/wireless/e2e",
-    smoke_ath11k_int_wpas_sme_wpa2_control_port
+    smoke_ath11k_int_wpas_connect_control_port
 );
 
 /// The legacy EAPOL path: CONNECT without a PMK and without
@@ -760,169 +707,6 @@ fn smoke_ath11k_int_wpas_connect_pf_packet() -> TestResult {
 kernel_test_in!(
     "drivers/wireless/e2e",
     smoke_ath11k_int_wpas_connect_pf_packet
-);
-
-/// WPA3-SAE in userspace, as wpa_supplicant runs it on a mac80211 driver:
-/// AUTHENTICATE with AUTH_TYPE SAE and AUTH_DATA = transaction | status |
-/// body for the H2E Commit and then the Confirm, each answered by an
-/// AUTHENTICATE event with the AP's frame; ASSOCIATE with USE_MFP
-/// REQUIRED and the SAE RSNE + RSNXE; the AKM-8 4-way handshake over the
-/// control port, PTK / GTK / IGTK by NEW_KEY (the IGTK in software BIP).
-fn smoke_ath11k_int_wpas_sae_authenticate() -> TestResult {
-    use narf_wireless::sae::SaeSession;
-    check(|| {
-        let cfg = sae_cfg(
-            &AP_RSNE_SAE,
-            true,
-            super::super::mac_tests::SaeAp {
-                password: SAE_PW.to_vec(),
-                h2e: true,
-                ..Default::default()
-            },
-        );
-        let u = up(cfg)?;
-        let s = Session::new(&u)?;
-        scan(&s)?;
-        let auth = |data: &[u8]| {
-            let mut a = s.ifidx();
-            push(&mut a, 6, &BSSID);
-            push(&mut a, 38, &2437u32.to_ne_bytes());
-            push(&mut a, 52, SSID);
-            push(&mut a, 53, &4u32.to_ne_bytes());
-            push(&mut a, 156, data);
-            a
-        };
-        // nl80211_authenticate: SAE needs AUTH_DATA; AUTH_DATA < 4 -ERANGE.
-        let mut no_data = s.ifidx();
-        push(&mut no_data, 6, &BSSID);
-        push(&mut no_data, 38, &2437u32.to_ne_bytes());
-        push(&mut no_data, 52, SSID);
-        push(&mut no_data, 53, &4u32.to_ne_bytes());
-        ensure!(
-            s.nl(37, 5, &no_data, 0) == Err(22),
-            "SAE without AUTH_DATA -EINVAL"
-        );
-        ensure!(
-            s.nl(37, 5, &auth(&[1, 0]), 0) == Err(34),
-            "short AUTH_DATA -ERANGE"
-        );
-        let mut sae =
-            SaeSession::new_h2e_bytes(SSID, SAE_PW, OWN, BSSID).with_test_seed([0x42; 64]);
-        ensure!(!sae.build_commit().is_empty(), "PWE");
-        let mut data = vec![1, 0, 126, 0];
-        data.extend_from_slice(&sae.commit_body(None));
-        EVENTS.lock().clear();
-        s.nl_run(37, &auth(&data), 0)
-            .map_err(|_| "AUTHENTICATE commit")?;
-        let ev = s.events(37);
-        let f = ev.first().and_then(|e| find(e, 51)).ok_or("commit event")?;
-        ensure!(
-            f[24..30] == [3, 0, 1, 0, 126, 0],
-            "AP Commit (SAE, transaction 1, status 126)"
-        );
-        sae.on_commit(&f[30..]).map_err(|_| "AP commit")?;
-        let mut data = vec![2, 0, 0, 0];
-        data.extend_from_slice(&sae.build_confirm());
-        EVENTS.lock().clear();
-        s.nl_run(37, &auth(&data), 0)
-            .map_err(|_| "AUTHENTICATE confirm")?;
-        let ev = s.events(37);
-        let f = ev
-            .first()
-            .and_then(|e| find(e, 51))
-            .ok_or("confirm event")?;
-        ensure!(f[24..30] == [3, 0, 2, 0, 0, 0], "AP Confirm");
-        sae.on_confirm(&f[30..]).map_err(|_| "AP confirm")?;
-        let pmk = *sae.pmk().ok_or("PMK")?;
-        ensure!(
-            u.dev.st.borrow().world.ap.pmk == Some(pmk),
-            "both sides have the PMK"
-        );
-        // ASSOCIATE (USE_MFP = REQUIRED; OPTIONAL is -EINVAL here).
-        let mut ie = STA_RSNE_SAE.to_vec();
-        ie.extend_from_slice(&RSNXE_H2E);
-        let mut a = connect_common(&s, &ie, 0x000f_ac08, true);
-        let mut optional = a.clone();
-        push(&mut optional, 66, &2u32.to_ne_bytes());
-        ensure!(
-            s.nl(38, 5, &optional, WPAS) == Err(22),
-            "USE_MFP OPTIONAL -EINVAL"
-        );
-        push(&mut a, 66, &1u32.to_ne_bytes());
-        s.nl_run(38, &a, WPAS).map_err(|_| "ASSOCIATE")?;
-        ensure!(
-            s.events(38)
-                .first()
-                .and_then(|e| find(e, 51))
-                .is_some_and(|f| f[26..28] == [0, 0]),
-            "associated"
-        );
-        let mut sup = Supplicant::new(BSSID, OWN, [0; 32]).with_rsna(RsnaParams {
-            key_mgmt: KeyMgmt::Sae,
-            pmk: pmk.to_vec(),
-            assoc_ie: ie.clone(),
-            ap_rsn_ie: AP_RSNE_SAE.to_vec(),
-            ap_rsnxe: Some(RSNXE_H2E.to_vec()),
-            pairwise_key_len: 16,
-            group_key_len: 16,
-            mgmt_group_key_len: Some(16),
-            pmf: true,
-        });
-        let rx = || {
-            s.control_port_rx()
-                .into_iter()
-                .filter_map(|m| Some((find(&m, 51)?.to_vec(), find(&m, 103).is_some())))
-                .collect()
-        };
-        let tx = |pdu: &[u8]| -> R {
-            s.nl(129, 5, &tx_control_port(&s, pdu, true), WPAS)
-                .map(|_| ())
-                .map_err(|_| "CONTROL_PORT_FRAME")
-        };
-        let (tk, (gidx, gtk, rsc), igtk) = four_way(|| pump(&u, 2), &mut sup, rx, tx)?;
-        let (iid, ikey, ipn) = igtk.ok_or("IGTK in M3")?;
-        s.nl(
-            11,
-            5,
-            &new_key(&s, 0, 0x000f_ac04, &tk, &[0; 6], Some(&BSSID)),
-            0,
-        )
-        .map_err(|_| "NEW_KEY PTK")?;
-        s.nl(11, 5, &new_key(&s, gidx, 0x000f_ac04, &gtk, &rsc, None), 0)
-            .map_err(|_| "NEW_KEY GTK")?;
-        // An IGTK at index 3 is -EINVAL (AES-CMAC needs 4 / 5).
-        ensure!(
-            s.nl(11, 5, &new_key(&s, 3, 0x000f_ac06, &ikey, &ipn, None), 0) == Err(22),
-            "IGTK index 3"
-        );
-        s.nl(
-            11,
-            5,
-            &new_key(&s, iid as u8, 0x000f_ac06, &ikey, &ipn, None),
-            0,
-        )
-        .map_err(|_| "NEW_KEY IGTK")?;
-        s.nl(18, 5, &supp_port(&s, true), 0)
-            .map_err(|_| "SET_STATION")?;
-        pump(&u, 3);
-        let st = u.dev.st.borrow();
-        ensure!(
-            st.world.ap.km == Some(KeyMgmt::Sae) && st.world.ap.m2_mic_ok && st.world.ap.m4_ok,
-            "AKM-8 4-way with the SAE PMK"
-        );
-        drop(st);
-        ensure!(install_keys(&u).len() == 2, "IGTK not sent to the firmware");
-        let m = run!(u.netdev.mac.lock());
-        ensure!(
-            m.link().is_some_and(|l| l.sta.mfp && l.authorized),
-            "PMF association, port open"
-        );
-        Ok(())
-    })
-}
-kernel_test_in!(
-    "drivers/wireless/e2e",
-    smoke_ath11k_int_wpas_sae_authenticate
 );
 
 /// A connection made over nl80211 across a firmware reset: mac80211's
