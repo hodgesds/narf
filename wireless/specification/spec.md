@@ -1958,7 +1958,11 @@ the PMK and passes it in CONNECT, the driver's in-kernel supplicant runs the
 4-way and group-key handshakes and rekeys, then PORT_AUTHORIZED. An
 **external-supplicant** driver (`supports_external_supplicant()`, ath11k —
 the mac80211 model) runs no supplicant: wpa_supplicant does the handshake
-itself, which is also what 802.1X/EAP (WPA-Enterprise) needs. A driver that
+itself, which is also what 802.1X/EAP (WPA-Enterprise) needs. ath11k is
+the split case: it stays external-supplicant for PSK and 802.1X while
+offloading SAE (`supports_sae_offload()`), because its in-kernel SAE SME
+runs the exchange from a CONNECT-supplied password and the userspace-SME
+SAE route over AUTHENTICATE is unavailable. A driver that
 also runs its SME in userspace (`supports_userspace_mlme()`) advertises
 AUTHENTICATE / ASSOCIATE and `NL80211_FEATURE_SAE` and never the handshake
 offloads (wpa_supplicant with `WPA_DRIVER_FLAGS_SME` passes no PMK yet, with

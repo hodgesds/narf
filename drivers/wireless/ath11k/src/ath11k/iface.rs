@@ -3210,6 +3210,20 @@ impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, 
         false
     }
 
+    // SAE is offloaded, not userspace-SME: the in-kernel SAE SME
+    // (`mac/sae.rs`, `SaeSession`) runs the exchange from a
+    // CONNECT-supplied password and the 4-way that follows, so
+    // wpa_supplicant selects SAE instead of masking it out of
+    // `wpa_supplicant_set_suites` ("Failed to select authenticated key
+    // management type"). The AUTHENTICATE route is not the alternative:
+    // #3069 unadvertised userspace MLME after #3068 proved its
+    // ASSOCIATE is refused. PSK stays external-supplicant (the 4-way
+    // runs over the control port); only SAE is offloaded. FT-SAE,
+    // password identifiers and groups 20/21 remain unimplemented.
+    fn supports_sae_offload(&self) -> bool {
+        true
+    }
+
     // No `supports_userspace_mlme` override: the trait default (false)
     // applies. mac80211 implements `.connect`, not `.auth`/`.assoc`, for
     // ath11k on Linux, so AUTHENTICATE/ASSOCIATE are never advertised and

@@ -1754,6 +1754,23 @@ fn smoke_ath11k_int_wpa2_connect() -> TestResult {
 }
 kernel_test_in!("drivers/wireless/ath11k", smoke_ath11k_int_wpa2_connect);
 
+/// SAE offload is advertised: the wiphy carries
+/// `NL80211_EXT_FEATURE_SAE_OFFLOAD`, so wpa_supplicant selects SAE
+/// instead of masking it out of `wpa_supplicant_set_suites`. Userspace
+/// MLME stays off (#3069): SAE goes over CONNECT, never AUTHENTICATE.
+fn smoke_ath11k_int_sae_offload_advertised() -> TestResult {
+    check(|| {
+        let u = up(wpa2_cfg())?;
+        ensure!(u.netdev.supports_sae_offload(), "SAE offload advertised");
+        ensure!(!u.netdev.supports_userspace_mlme(), "no userspace MLME");
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "drivers/wireless/ath11k",
+    smoke_ath11k_int_sae_offload_advertised
+);
+
 /// An Ethernet frame sent through the stack (`send_on` → TX ring → TX
 /// pump) reaches the TCL ring as the native-wifi frame mac80211 + ath11k
 /// build; an RX'd native-wifi MSDU reaches the RX ring and the stack as
