@@ -1969,16 +1969,37 @@ impl AllocContext {
 /// an ordinary user path cannot silently drain the reserve.
 #[inline]
 fn reserve_permits(ctx: AllocContext, node: usize) -> Result<(), FrameAllocError> {
+    reserve_permits_zoned(ctx, node, buddy::Zone::Normal)
+}
+
+/// Zone-aware central reserve gate. The watermarks consulted are the
+/// REQUESTED zone's — every current caller allocates from Normal, and a
+/// future Dma32 caller gets Dma32's band instead of the old global
+/// triple. The request draws from the zone the early-phys ceiling maps
+/// it to: while the ceiling is in force a Normal request is served from
+/// Dma32, the only mapped RAM, so the Dma32 watermarks are the ones
+/// that apply. The lowmem reserve itself is NOT enforced here — it
+/// gates the buddy draw (`alloc_pages_on_inner_zoned`,
+/// `alloc_order0_on`, `alloc_pages_below`), where the retry ladder can
+/// still recover; a Kernel allocation refused here would skip that
+/// ladder.
+#[inline]
+fn reserve_permits_zoned(
+    ctx: AllocContext,
+    node: usize,
+    zone: buddy::Zone,
+) -> Result<(), FrameAllocError> {
     let node = node.min(MAX_NUMA_NODES - 1);
+    let zone = effective_zone(zone);
     // Start background balancing at the low watermark for both kernel and user
     // allocations rather than waiting for either to collide with the protected
     // minimum. Kernel allocations may consume the reserve but must still wake
     // the task-context reclaimer proactively.
-    if crate::reclaim::under_low_watermark_node(node) {
+    if crate::reclaim::under_low_watermark_node_zone(node, zone) {
         crate::reclaim::wake_kswapd(node);
     }
     if ctx == AllocContext::User {
-        if !crate::reclaim::user_alloc_would_breach_reserve() {
+        if !crate::reclaim::zone_user_alloc_would_breach_reserve(zone) {
             return Ok(());
         }
         // Wake the local node's reclaimer so it can shed clean cache and let
@@ -2272,6 +2293,14 @@ fn frame_cache_bypassed(node: usize) -> bool {
 /// Take one order-0 frame straight from (`node`, `zone`)'s zone: the path
 /// while the caches are unpublished or bypassed for the node.
 fn alloc_order0_from_zone(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
+    // Lowmem reserve: a Normal buddy draw that would breach min +
+    // reserve is refused (see `alloc_pages_on_inner_zoned`); the
+    // caller retries after slab reclaim / cache drain, and requests
+    // reclaim on the failure path. Dma32 draws are never gated — the
+    // reserve is theirs to consume.
+    if crate::reclaim::zone_alloc_breaches_reserve(zone, 0) {
+        return None;
+    }
     let frame = alloc_below_ceiling(&mut lock_zone(node, zone))?;
     account_allocated_frames(node, 1);
     Some(frame)
@@ -2357,6 +2386,21 @@ fn alloc_order0_on(node: usize, zone: buddy::Zone) -> Option<PhysFrame> {
     #[cfg(feature = "kernel-test")]
     FRAME_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
     let want = cache_refill_count(local, cache_tuning(node), node);
+    // Lowmem reserve: stop the refill at min + reserve. `headroom` is
+    // the pages still takeable from this zone; the first frame is the
+    // request itself, so the refill needs headroom ≥ 2 (one page left
+    // above the floor after granting it). The extra frames are clamped
+    // to the same budget, so a refill can never pull the zone below the
+    // floor. A tripped gate returns None — the caller retries after slab
+    // reclaim, which may lift free back above the floor. Dma32 and
+    // unconfigured zones report unbounded headroom (see
+    // `reclaim::reserve_headroom`), so their refills are untouched.
+    let headroom = crate::reclaim::reserve_headroom(zone);
+    if headroom < 2 {
+        drop(cache);
+        return None;
+    }
+    let want = want.min(headroom - 1);
     let mut buddy_zone = lock_zone(node, zone);
     let Some(first) = alloc_below_ceiling(&mut buddy_zone) else {
         drop(buddy_zone);
@@ -3352,10 +3396,27 @@ fn alloc_pages_on_inner_zoned(
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return Err(FrameAllocError::Uninitialised);
     }
+    let requested = zone;
     let zone = effective_zone(zone);
     let preferred = node.min(MAX_NUMA_NODES - 1);
     let numa_aware = ALLOC.numa_aware.load(Ordering::Acquire);
     let zone_idx = if numa_aware { preferred } else { 0 };
+    // Lowmem reserve (Linux `lowmem_reserve` analogue): a Normal request
+    // is refused once granting it would leave Normal free at or below
+    // `min + reserve` — the reserve is what stops ordinary allocations
+    // draining the low region's headroom. Only when the request is
+    // really served from Normal: under the early-phys ceiling Normal is
+    // served from Dma32, the only RAM, and refusing there would refuse
+    // the only memory. A refused request wakes the node's reclaimer;
+    // the outer retry ladder (slab reclaim, cache drain, compaction)
+    // runs before the failure surfaces, so transient pressure recovers.
+    if requested == buddy::Zone::Normal
+        && zone == buddy::Zone::Normal
+        && crate::reclaim::zone_alloc_breaches_reserve(buddy::Zone::Normal, order)
+    {
+        crate::reclaim::request_reclaim(preferred, 1usize << order);
+        return Err(FrameAllocError::Exhausted);
+    }
     if order == 0 {
         if let Some(frame) = alloc_order0_on(zone_idx, zone) {
             account_numa_allocation(preferred, zone_idx, 1);
@@ -3469,12 +3530,36 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
     // the Normal zone can only serve when the ceiling admits such a
     // frame. A 32-bit mask never reaches it.
     let try_normal = ceil > buddy::Zone::DMA32_LIMIT_FRAME;
+    // A masked allocation that hit the lowmem reserve on some leg, so the
+    // caller can wake the reclaimer when the whole request fails below.
+    let reserve_blocked = core::cell::Cell::new(false);
     // Try Dma32 first, then Normal (when eligible), on one node, with a
     // cache drain before giving up on the node.
     let try_node = |node: usize, drain: bool| -> Option<u64> {
         for z in 0..buddy::NUM_ZONES {
             let zone = buddy::Zone::from_index(z);
             if zone == buddy::Zone::Normal && !try_normal {
+                continue;
+            }
+            // Lowmem reserve, Dma32 leg: a request that could be served
+            // from Normal must not take Dma32 frames once Dma32 free
+            // would breach min + the reserve — it takes Normal instead.
+            // A true 32-bit request (no Normal leg) is never gated: the
+            // reserve is the DMA32 consumers' to use.
+            if zone == buddy::Zone::Dma32
+                && try_normal
+                && crate::reclaim::dma32_leg_blocked_by_reserve(order)
+            {
+                reserve_blocked.set(true);
+                continue;
+            }
+            // Lowmem reserve, Normal leg: a Normal allocation is refused
+            // once granting it would breach min + the reserve (same gate
+            // as `alloc_pages_on_inner_zoned`).
+            if zone == buddy::Zone::Normal
+                && crate::reclaim::zone_alloc_breaches_reserve(buddy::Zone::Normal, order)
+            {
+                reserve_blocked.set(true);
                 continue;
             }
             let first_try = try_alloc(&mut lock_zone(node, zone));
@@ -3518,6 +3603,11 @@ pub fn alloc_pages_below(order: u8, limit_phys: u64) -> Result<PhysFrame, FrameA
                 return Ok(buddy::frame_from_no(no));
             }
         }
+    }
+    // The request failed after the reserve refused one of its legs: wake
+    // the reclaimer so the reserve can be refilled before the caller retries.
+    if reserve_blocked.get() {
+        crate::reclaim::request_reclaim(preferred, 1usize << order);
     }
     Err(FrameAllocError::Exhausted)
 }
@@ -5885,6 +5975,69 @@ pub fn node_total(node: usize) -> usize {
     ALLOC.node_total_frames[node].load(Ordering::Relaxed)
 }
 
+/// Nodes that can hold buddy frames: online nodes, plus node 0 (which
+/// holds everything until `rebalance_to_topology` runs) — the same set
+/// `alloc_pages_below` scans.
+fn frame_node_mask() -> u64 {
+    online_node_mask() | 1
+}
+
+/// Managed base pages in `zone`, summed over every node holding frames.
+pub fn zone_total(zone: buddy::Zone) -> usize {
+    let mut total = 0;
+    let mut nodes = frame_node_mask();
+    while nodes != 0 {
+        let node = nodes.trailing_zeros() as usize;
+        nodes &= nodes - 1;
+        if node >= MAX_NUMA_NODES {
+            break;
+        }
+        total += lock_zone(node, zone).total_frames();
+    }
+    total
+}
+
+/// Free base pages in `zone`: buddy free lists plus the per-CPU caches
+/// (order-0 frames and order-1 pairs) that already hold the zone's
+/// frames — the same accounting `node_free_blocks` uses per node.
+/// Cached frames count as free here, as in Linux where pcp pages count
+/// toward the zone's free pages; the reserve gates therefore see the
+/// same free count the allocator can actually hand out.
+pub fn zone_free(zone: buddy::Zone) -> usize {
+    let mut free = 0;
+    let mut nodes = frame_node_mask();
+    while nodes != 0 {
+        let node = nodes.trailing_zeros() as usize;
+        nodes &= nodes - 1;
+        if node >= MAX_NUMA_NODES {
+            break;
+        }
+        free += lock_zone(node, zone).free_frame_count();
+        free += FRAME_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed);
+        free += 2 * PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed);
+    }
+    free
+}
+
+/// Managed base pages in (`node`, `zone`).
+pub fn node_zone_total(node: usize, zone: buddy::Zone) -> usize {
+    if node >= MAX_NUMA_NODES {
+        return 0;
+    }
+    lock_zone(node, zone).total_frames()
+}
+
+/// Free base pages in (`node`, `zone`) — buddy free lists plus that
+/// node's per-CPU caches for the zone.
+pub fn node_zone_free(node: usize, zone: buddy::Zone) -> usize {
+    if node >= MAX_NUMA_NODES {
+        return 0;
+    }
+    lock_zone(node, zone).free_frame_count()
+        + FRAME_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed)
+        + 2 * PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed)
+}
+
 /// Snapshot the number of free buddy blocks at every order for `node`.
 /// Sums both address zones (the per-zone split is Lane C's
 /// observability work); the shape is unchanged for `/proc/buddyinfo`.
@@ -6140,6 +6293,292 @@ fn smoke_zone_isolation() -> narf_kernel_test::TestResult {
 }
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_zone_isolation);
+
+/// Lowmem-reserve sizing (Phase 1, Lane B): the reserve is
+/// `max(64 MiB, Dma32/256)` and each zone's band is ordered
+/// (`min < low < high`) and sized from its own total; an empty zone
+/// has `min` 0. No state is mutated.
+#[cfg(feature = "kernel-test")]
+fn smoke_lowmem_reserve_sizing() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    // Reset the bands from the allocator's live per-zone totals
+    // first: other tests drive the watermarks with fake totals and
+    // restore only approximately (the sqrt scale is not linear), so
+    // establish the exact boot state before asserting it. The reset
+    // also re-derives the reserve, so the pre-test reserve is saved
+    // and restored after the assertions (a `lowmem_reserve=` boot
+    // override must survive this test; the reserve assertion below
+    // verifies the auto size, which is what boot installs without
+    // an override).
+    let saved_reserve = crate::reclaim::lowmem_reserve_pages();
+    crate::reclaim::init_watermarks_from_allocator();
+    let dma32_total = zone_total(buddy::Zone::Dma32);
+    let expected = crate::reclaim::LOWMEM_RESERVE_FLOOR_PAGES
+        .max(dma32_total as u64 / crate::reclaim::LOWMEM_RESERVE_RATIO);
+    if crate::reclaim::lowmem_reserve_pages() != expected {
+        crate::reclaim::__set_lowmem_reserve_pages_for_test(saved_reserve);
+        return TestResult::Fail("lowmem reserve is not max(64 MiB, Dma32/256)");
+    }
+    crate::reclaim::__set_lowmem_reserve_pages_for_test(saved_reserve);
+    let expect_min = |total: usize| -> u64 {
+        if total == 0 {
+            return 0;
+        }
+        (total as u64).isqrt().saturating_mul(4).clamp(512, 65_536)
+    };
+    for zone in [buddy::Zone::Dma32, buddy::Zone::Normal] {
+        let (min, low, high) = (
+            crate::reclaim::watermark_min_zone(zone),
+            crate::reclaim::watermark_low_zone(zone),
+            crate::reclaim::watermark_high_zone(zone),
+        );
+        if min != expect_min(zone_total(zone)) {
+            return TestResult::Fail("per-zone min is not sized from its own total");
+        }
+        if zone_total(zone) == 0 {
+            if min != 0 {
+                return TestResult::Fail("empty zone must have min watermark 0");
+            }
+        } else if !(min < low && low < high) {
+            return TestResult::Fail("per-zone watermarks must be strictly min<low<high");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_lowmem_reserve_sizing);
+
+/// Watermark test (Phase 1, Lane B): drive Normal allocations to the
+/// lowmem-reserve floor, assert the Dma32 reserve is intact and the
+/// reclaimer wakes.
+///
+/// The reserve is inflated for the test so the floor is reachable
+/// after a handful of allocations (driving 4 GiB of Normal to the
+/// floor would take the whole suite down with it); the saved value is
+/// restored on every exit path. The reclaimer wake is observed as a
+/// published reclaim request, the same signal `wake_kswapd` carries.
+#[cfg(feature = "kernel-test")]
+fn smoke_zone_watermark_reserve() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    if zone_total(buddy::Zone::Normal) == 0 {
+        return TestResult::Skip("no RAM above 4 GiB in this guest");
+    }
+    let saved_reserve = crate::reclaim::lowmem_reserve_pages();
+    let result = smoke_zone_watermark_reserve_inner();
+    crate::reclaim::__set_lowmem_reserve_pages_for_test(saved_reserve);
+    result
+}
+
+#[cfg(feature = "kernel-test")]
+fn smoke_zone_watermark_reserve_inner() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    const DMA32: u64 = 0xffff_ffff;
+    // Return every empty slab frame to the buddy first, so the drive
+    // measures the reserve floor and not how many pages the slab was
+    // parking: a gate trip otherwise retries after slab reclaim and
+    // the drive length becomes the slab's business, not the floor's.
+    let _ = crate::slab::reclaim_empty_frames_to_buddy(usize::MAX);
+    // Drain the per-CPU caches so the drive measures the buddy, not
+    // cache contents parked above the floor.
+    drain_all_frame_caches();
+
+    // Leave 32 pages of headroom above the floor so the drive is short:
+    // the reserve is inflated to (Normal free − min − 32), so Normal
+    // allocations stop being granted ~32 pages above min + reserve.
+    let normal_free = zone_free(buddy::Zone::Normal);
+    let normal_min = crate::reclaim::watermark_min_zone(buddy::Zone::Normal);
+    let dma32_free_before = zone_free(buddy::Zone::Dma32);
+    if normal_free <= normal_min as usize + 64 {
+        return TestResult::Skip("not enough Normal headroom to drive the reserve");
+    }
+    let test_reserve = (normal_free as u64).saturating_sub(normal_min + 32);
+    crate::reclaim::__set_lowmem_reserve_pages_for_test(test_reserve);
+    let floor = normal_min + test_reserve;
+
+    // Drain stale reclaim requests so any request seen after the drive
+    // is this test's.
+    for node in 0..MAX_NUMA_NODES {
+        let _ = crate::reclaim::take_reclaim_request(node);
+    }
+
+    // Drive Normal order-0 allocations to the floor.
+    let mut held: Vec<PhysFrame> = Vec::new();
+    if held.try_reserve_exact(64).is_err() {
+        return TestResult::Fail("cannot reserve the probe holdings");
+    }
+    while let Ok(f) = alloc_pages_zoned(buddy::Zone::Normal, 0) {
+        if f.start_address().raw() < buddy::Zone::DMA32_LIMIT_BYTES {
+            for f in held {
+                free_pages(f, 0);
+            }
+            return TestResult::Fail("Normal allocation returned a frame below 4 GiB");
+        }
+        held.push(f);
+        if held.len() > 4096 {
+            for f in held {
+                free_pages(f, 0);
+            }
+            return TestResult::Fail("Normal allocations did not stop at the reserve floor");
+        }
+    }
+    if held.is_empty() {
+        return TestResult::Fail("no Normal allocation granted before the reserve floor");
+    }
+    // The drive stopped at the floor: free sits just above min + reserve
+    // (the last grant leaves free ≥ floor + 1; the refusal leaves it
+    // there). The 4096-page slack on both sides is for concurrent
+    // frees/allocations landing between the last refusal and the read.
+    let normal_free_after = zone_free(buddy::Zone::Normal) as u64;
+    if normal_free_after > floor + 1 + 4096 || normal_free_after + 4096 < floor {
+        for f in held {
+            free_pages(f, 0);
+        }
+        return TestResult::Fail("Normal allocations did not stop at the reserve floor");
+    }
+    // A bigger Normal block is refused at the floor too.
+    if alloc_pages_zoned(buddy::Zone::Normal, 4).is_ok() {
+        for f in held {
+            free_pages(f, 0);
+        }
+        return TestResult::Fail("Normal order-4 allocation granted below the reserve floor");
+    }
+    // The refusal woke the reclaimer: a request is pending.
+    let mut woke = false;
+    for node in 0..MAX_NUMA_NODES {
+        if crate::reclaim::take_reclaim_request(node).target_pages > 0 {
+            woke = true;
+        }
+    }
+    if !woke {
+        for f in held {
+            free_pages(f, 0);
+        }
+        return TestResult::Fail("reserve refusal published no reclaim request");
+    }
+    // The Dma32 reserve is intact: Dma32 free is untouched by the drive,
+    // and a Dma32 allocation still succeeds — the reserve is theirs to
+    // consume, not a wall.
+    if zone_free(buddy::Zone::Dma32) != dma32_free_before {
+        for f in held {
+            free_pages(f, 0);
+        }
+        return TestResult::Fail("Normal allocations consumed Dma32 free pages");
+    }
+    let dma32_probe = match alloc_pages_below(0, DMA32) {
+        Ok(f) => f,
+        Err(_) => {
+            for f in held {
+                free_pages(f, 0);
+            }
+            return TestResult::Fail("Dma32 allocation failed while its reserve was intact");
+        }
+    };
+    free_pages(dma32_probe, 0);
+    if zone_free(buddy::Zone::Dma32) != dma32_free_before {
+        for f in held {
+            free_pages(f, 0);
+        }
+        return TestResult::Fail("Dma32 probe leaked its frame");
+    }
+    for f in held {
+        free_pages(f, 0);
+    }
+    // Sanity: with the holdings freed, Normal allocations work again.
+    match alloc_pages_zoned(buddy::Zone::Normal, 0) {
+        Ok(f) => free_pages(f, 0),
+        Err(_) => return TestResult::Fail("Normal allocation failed after freeing the drive"),
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_zone_watermark_reserve);
+
+/// Lowmem-reserve Dma32 leg (Phase 1, Lane B): a masked allocation
+/// that could be served from Normal must not take Dma32 frames once
+/// Dma32 free would breach min + the reserve — it takes Normal
+/// instead — while a true 32-bit request still succeeds from Dma32.
+///
+/// The reserve is inflated to straddle the two zones' headroom, so the
+/// test only runs where that straddle exists (boot consumes low RAM
+/// first, so Dma32 free is normally well below Normal free); where it
+/// does not, the test skips rather than asserting a guest-dependent
+/// shape. The saved reserve is restored on every exit path.
+#[cfg(feature = "kernel-test")]
+fn smoke_lowmem_reserve_blocks_wide_mask_dma32_leg() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    if zone_total(buddy::Zone::Normal) == 0 {
+        return TestResult::Skip("no RAM above 4 GiB in this guest");
+    }
+    let saved_reserve = crate::reclaim::lowmem_reserve_pages();
+    let result = smoke_lowmem_reserve_blocks_wide_mask_dma32_leg_inner();
+    crate::reclaim::__set_lowmem_reserve_pages_for_test(saved_reserve);
+    result
+}
+
+#[cfg(feature = "kernel-test")]
+fn smoke_lowmem_reserve_blocks_wide_mask_dma32_leg_inner() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    const DMA32: u64 = 0xffff_ffff;
+    let dma32_free = zone_free(buddy::Zone::Dma32) as u64;
+    let dma32_min = crate::reclaim::watermark_min_zone(buddy::Zone::Dma32);
+    let normal_free = zone_free(buddy::Zone::Normal) as u64;
+    let normal_min = crate::reclaim::watermark_min_zone(buddy::Zone::Normal);
+    // Block the Dma32 leg with 1024 pages of margin against concurrent
+    // Dma32 frees, while leaving the Normal leg at least 2 pages of
+    // headroom so the wide request can still be granted from Normal.
+    let need = dma32_free.saturating_sub(dma32_min) + 1024;
+    if need + 2 > normal_free.saturating_sub(normal_min) {
+        return TestResult::Skip("cannot straddle the two zones' reserve headroom");
+    }
+    crate::reclaim::__set_lowmem_reserve_pages_for_test(need);
+
+    // Wide mask: must skip Dma32 and succeed from Normal.
+    let wide = match alloc_pages_below(0, u64::MAX) {
+        Ok(f) => f,
+        Err(_) => {
+            return TestResult::Fail("wide-mask allocation failed with Normal headroom");
+        }
+    };
+    if wide.start_address().raw() < buddy::Zone::DMA32_LIMIT_BYTES {
+        free_pages(wide, 0);
+        return TestResult::Fail("wide-mask allocation took a Dma32 frame below the reserve");
+    }
+    free_pages(wide, 0);
+    // True 32-bit mask: must still succeed from Dma32 — the reserve is
+    // the DMA32 consumers' to use, and a 32-bit request fails fast
+    // rather than falling back.
+    let narrow = match alloc_pages_below(0, DMA32) {
+        Ok(f) => f,
+        Err(_) => {
+            return TestResult::Fail("32-bit allocation failed while Dma32 had room");
+        }
+    };
+    if narrow.start_address().raw() >= buddy::Zone::DMA32_LIMIT_BYTES {
+        free_pages(narrow, 0);
+        return TestResult::Fail("32-bit allocation returned a frame above 4 GiB");
+    }
+    free_pages(narrow, 0);
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "memory/frame",
+    smoke_lowmem_reserve_blocks_wide_mask_dma32_leg
+);
 
 /// `alloc_pages_below` must see frames the slab is parking, not only the
 /// buddy: a masked allocation whose buddy (and per-CPU caches) hold nothing

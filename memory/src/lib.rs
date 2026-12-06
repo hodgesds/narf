@@ -157,10 +157,11 @@ pub use frame::{
     numa_node_stats, offline_memory_range, online_memory_range, online_node_count,
     online_node_mask, phys_alloc_ceiling, rebalance_to_topology, release_early_ceiling,
     reserve_for_slab_promotion, stats as frame_stats,
-    validate_no_overlap as frame_validate_no_overlap, BuddyFrameAlloc, BumpFrameAlloc, FrameAlloc,
-    FrameAllocError, FrameStats, MemAlloc, MemoryBlock, MemoryHotplugError, NumaNodeStats,
-    PhysFrame, UsableRegion, BUDDY_FRAME_ALLOC, BUDDY_ORDER_COUNT,
-    MAX_NUMA_NODES as FRAME_MAX_NUMA_NODES, MEMORY_BLOCK_SIZE, PAGE_SHIFT, PAGE_SIZE,
+    validate_no_overlap as frame_validate_no_overlap, zone_free, zone_total, BuddyFrameAlloc,
+    BumpFrameAlloc, FrameAlloc, FrameAllocError, FrameStats, MemAlloc, MemoryBlock,
+    MemoryHotplugError, NumaNodeStats, PhysFrame, UsableRegion, BUDDY_FRAME_ALLOC,
+    BUDDY_ORDER_COUNT, MAX_NUMA_NODES as FRAME_MAX_NUMA_NODES, MEMORY_BLOCK_SIZE, PAGE_SHIFT,
+    PAGE_SIZE,
 };
 
 /// The address zone a frame belongs to: `Dma32` below 4 GiB, `Normal` at or
