@@ -108,6 +108,22 @@
 //!      behaviour. Resume re-runs the whole bring-up, so a pad
 //!      that loses absolute mode across suspend is re-probed and
 //!      re-entered — or deactivated if the re-probe fails.
+//!      Packet resync (Linux `alps_process_byte` +
+//!      `psmouse_handle_byte`): a bad packet counts toward
+//!      `resetafter` (`pktsize * 2` — 12, or 16 for v4); a
+//!      completed valid packet clears the count, and a
+//!      v3-Rushmore packet with a smashed last byte is consumed
+//!      without counting. At the threshold the feed drops to the
+//!      resync state and arms a reconnect request, serviced from
+//!      task context (`service_alps_reconnect`, via `poll()`)
+//!      by re-running the bring-up; a good packet meanwhile
+//!      cancels the request. Bare-PS/2 packets are taken for any
+//!      protocol but v8 while fully in sync (no `ALPS_PASS`
+//!      requirement). Interleaved v2 extension bytes are
+//!      validated as reassembled packet bytes 3–5, and a stashed
+//!      interleaved packet flushes as a plain packet 20 ms after
+//!      it was stashed (checked lazily on the next byte and in
+//!      `poll()` — the IRQ path has no timer callback).
 //!   6. Synaptics absolute-mode enablement (`crate::psmouse`):
 //!      detect (4x SETRES(0) + GETINFO, byte 0x47), query the
 //!      hardware (identify/model/firmware/board/capability/
@@ -399,10 +415,31 @@ struct AlpsState {
     /// set).
     interleaved_collecting: bool,
     /// The byte at phase 0 started a bare 3-byte PS/2 packet
-    /// from the pass-through port (`ALPS_PASS` devices, never
-    /// v8 — Linux cannot distinguish a v8 first byte from a
-    /// PS/2 packet's).
+    /// from the pass-through port (any protocol but v8 — Linux
+    /// `alps_process_byte` takes the bare path for any
+    /// protocol ≠ V8, with no `ALPS_PASS` requirement — and
+    /// only while fully in sync; a v8 first byte cannot be
+    /// distinguished from a PS/2 packet's).
     bare_candidate: bool,
+    /// Bad packets since the last good one (Linux
+    /// `psmouse->out_of_sync_cnt`): incremented on every
+    /// `PSMOUSE_BAD_DATA`, cleared by a completed valid
+    /// packet. At `resetafter` (below) the parser drops to
+    /// the resync state and arms a reconnect request instead
+    /// of trusting per-byte resync against persistent garbage.
+    out_of_sync_cnt: u8,
+    /// A reconnect was requested by the resync threshold
+    /// (Linux `alps_reconnect`, via `serio_reconnect`): the
+    /// pad is re-probed and re-entered into absolute mode by
+    /// task context (`service_alps_reconnect`); the feed keeps
+    /// parsing meanwhile, and a good packet cancels the
+    /// request (Linux "driver resynced").
+    reconnect_pending: bool,
+    /// `narf_time::monotonic_ns()` when the interleaved packet
+    /// was stashed (Linux `alps_handle_interleaved_ps2` arms a
+    /// 20 ms flush timer at `pktcnt == 6`; NARF checks the
+    /// deadline lazily — see `feed_byte_alps`).
+    stash_ns: u64,
 }
 
 impl AlpsState {
@@ -420,7 +457,76 @@ impl AlpsState {
             extending: false,
             interleaved_collecting: false,
             bare_candidate: false,
+            out_of_sync_cnt: 0,
+            reconnect_pending: false,
+            stash_ns: 0,
         }
+    }
+
+    /// Bad packets tolerated before the resync threshold trips
+    /// (Linux `alps_init`: `resetafter = pktsize * 2` — 12 for
+    /// 6-byte packets, 16 for v4's 8-byte packets).
+    fn resetafter(&self) -> u8 {
+        (self.decoder.packet_len() * 2) as u8
+    }
+
+    /// Whether the stashed interleaved packet's 20 ms flush
+    /// delay has passed (Linux `alps_handle_interleaved_ps2`
+    /// arms `msecs_to_jiffies(20)` at `pktcnt == 6`).
+    fn interleaved_flush_due(&self) -> bool {
+        self.extending
+            && narf_time::monotonic_ns().saturating_sub(self.stash_ns) >= ALPS_INTERLEAVED_FLUSH_NS
+    }
+
+    /// Validate one interleaved extension byte as the
+    /// reassembled packet byte it is (Linux
+    /// `alps_process_byte` keeps the per-byte validation
+    /// running on the tail: the tail bytes are packet bytes
+    /// 3–5, so the <V5 high-bit rule applies to them).
+    /// `pktcnt` is the 1-based count of reassembled packet
+    /// bytes collected so far (3 head + extension bytes).
+    fn interleaved_tail_valid(&self, pktcnt: usize) -> bool {
+        let Some(stashed) = self.pending_interleaved else {
+            return false;
+        };
+        let mut pkt = [0u8; 6];
+        pkt[..3].copy_from_slice(&stashed[..3]);
+        pkt[3] = self.ext[0] & 0xf7;
+        pkt[4] = self.ext[1];
+        pkt[5] = self.ext[2];
+        self.decoder.is_valid_packet_byte(&pkt, pktcnt)
+    }
+
+    /// Record one bad packet (Linux `PSMOUSE_BAD_DATA` in
+    /// `psmouse_handle_byte`): count it toward the resync
+    /// threshold; at `resetafter` bad packets the parser drops
+    /// to the resync state — partial packet and interleaved
+    /// state discarded, count cleared — and arms a reconnect
+    /// request (Linux `serio_reconnect` → `alps_reconnect`).
+    /// The IRQ path never issues the reconnect itself: port
+    /// I/O is task-context only.
+    fn note_bad_data(&mut self) {
+        self.out_of_sync_cnt = self.out_of_sync_cnt.saturating_add(1);
+        if self.out_of_sync_cnt >= self.resetafter() {
+            self.out_of_sync_cnt = 0;
+            self.pending_interleaved = None;
+            self.ext = [0; 3];
+            self.ext_phase = 0;
+            self.extending = false;
+            self.interleaved_collecting = false;
+            self.bare_candidate = false;
+            self.stash_ns = 0;
+            self.reconnect_pending = true;
+        }
+    }
+
+    /// Record one completed valid packet (Linux
+    /// `PSMOUSE_FULL_PACKET` in `psmouse_handle_byte`): the
+    /// bad-byte count clears and a pending reconnect request
+    /// is cancelled — the pad resynced on its own.
+    fn note_full_packet(&mut self) {
+        self.out_of_sync_cnt = 0;
+        self.reconnect_pending = false;
     }
 
     fn reset(&mut self) {
@@ -436,11 +542,125 @@ impl AlpsState {
         self.extending = false;
         self.interleaved_collecting = false;
         self.bare_candidate = false;
+        self.out_of_sync_cnt = 0;
+        self.reconnect_pending = false;
+        self.stash_ns = 0;
     }
 }
 
 static ALPS: narf_lib::sync::IrqSafeSpinLock<AlpsState> =
     narf_lib::sync::IrqSafeSpinLock::new(AlpsState::new());
+
+/// Interleaved-packet flush delay (Linux
+/// `alps_handle_interleaved_ps2`: `msecs_to_jiffies(20)`).
+const ALPS_INTERLEAVED_FLUSH_NS: u64 = 20_000_000;
+
+/// A reconnect is being serviced by task context (guards
+/// `service_alps_reconnect` against re-entry through
+/// `poll()` inside the bring-up).
+static ALPS_RECONNECTING: AtomicBool = AtomicBool::new(false);
+
+/// Deliver a stashed interleaved packet whose 20 ms flush
+/// delay has passed (Linux `alps_flush_packet`): the tail
+/// bytes must be clean or the packet is refused silently —
+/// the timer path never reports `BAD_DATA`. Returns the
+/// ring events for the caller to push after dropping the
+/// ALPS lock.
+fn flush_stashed_interleaved(alps: &mut AlpsState) -> AlpsEmit {
+    let stashed = alps.pending_interleaved.take().unwrap_or([0; 6]);
+    alps.extending = false;
+    alps.ext_phase = 0;
+    alps.stash_ns = 0;
+    STATE.phase.store(0, Ordering::Release);
+    let mut out = AlpsEmit::new();
+    if (stashed[3] | stashed[4] | stashed[5]) & 0x80 == 0 {
+        let decoded = alps.decoder.decode(&stashed);
+        emit_decoded(alps, decoded, &mut out);
+    }
+    out
+}
+
+/// Flush a stale stashed interleaved packet (Linux
+/// `alps_flush_packet`), for task context: `i8042::poll()`
+/// calls this after draining, so a stash whose 20 ms delay
+/// passed with no further bytes still delivers. No-op when
+/// no packet is stashed or the delay has not passed.
+pub(crate) fn flush_stale_alps_interleaved() {
+    if !ALPS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mut alps = ALPS.lock();
+    if !alps.interleaved_flush_due() {
+        return;
+    }
+    let out = flush_stashed_interleaved(&mut alps);
+    drop(alps);
+    out.push_to_ring();
+}
+
+/// Clear a pending ALPS reconnect request without servicing
+/// it: any fresh bring-up (`enable_mouse_channel`, called by
+/// `init()` / `resume()` / `reprobe()` as well as by the
+/// reconnect service itself) supersedes the request.
+pub(crate) fn clear_alps_reconnect_request() {
+    ALPS.lock().reconnect_pending = false;
+}
+
+/// Run the pending ALPS reconnect (Linux `alps_reconnect`:
+/// reset + identify + `hw_init`), if the feed armed one.
+/// Task context only — the bring-up drives the 8042 ports
+/// and must never run from the IRQ feed. Re-running
+/// `enable_mouse_channel` is the NARF form of the
+/// reset/identify/`hw_init` sequence (what `resume()` does);
+/// a pad that no longer answers is deactivated instead of
+/// leaving a stale decoder parsing relative bytes. No-op
+/// when nothing is pending, and re-entrant-safe: a nested
+/// call (via `poll()` inside the bring-up) finds the
+/// request already taken.
+pub(crate) fn service_alps_reconnect() {
+    if !ALPS_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let pending = {
+        let mut alps = ALPS.lock();
+        core::mem::replace(&mut alps.reconnect_pending, false)
+    };
+    if !pending {
+        return;
+    }
+    if ALPS_RECONNECTING.swap(true, Ordering::AcqRel) {
+        // Another service is already running; re-arm so the
+        // request is not lost.
+        ALPS.lock().reconnect_pending = true;
+        return;
+    }
+    let reporting_ok = matches!(enable_mouse_channel(), Ok(true));
+    STATE.initialized.store(reporting_ok, Ordering::Release);
+    narf_input::I8042_MOUSE_INIT_OK.store(reporting_ok, Ordering::Release);
+    ALPS_RECONNECTING.store(false, Ordering::Release);
+}
+
+/// Test-only: bad packets since the last good one.
+pub fn alps_out_of_sync_cnt_for_test() -> u8 {
+    ALPS.lock().out_of_sync_cnt
+}
+
+/// Test-only: whether the feed armed a reconnect request.
+pub fn alps_reconnect_pending_for_test() -> bool {
+    ALPS.lock().reconnect_pending
+}
+
+/// Test-only: backdate the interleaved stash timestamp so
+/// the 20 ms flush delay is already past, without waiting
+/// real time. No-op when no packet is stashed.
+#[doc(hidden)]
+pub fn __alps_age_stash_for_test() {
+    let mut alps = ALPS.lock();
+    if alps.extending {
+        alps.stash_ns =
+            narf_time::monotonic_ns().saturating_sub(ALPS_INTERLEAVED_FLUSH_NS + 1_000_000);
+    }
+}
 
 /// Whether an ALPS protocol is active (cheap atomic check for
 /// the per-byte feed path; the full state lives in [`ALPS`]).
@@ -644,6 +864,10 @@ impl Ps2Transport for AuxTransport {
 /// already ran and no other agent is driving the 8042 ports
 /// concurrently.
 fn enable_mouse_channel() -> Result<bool, InitError> {
+    // A fresh bring-up supersedes any pending ALPS reconnect
+    // request (clear it before the step-1 poll below, which
+    // would otherwise service it into a nested bring-up).
+    clear_alps_reconnect_request();
     // 1. Enable AUX channel.
     wait_input_clear_ms(CONFIG_WAIT_MS)?;
     // SAFETY: 0x64 cmd.
@@ -2415,7 +2639,8 @@ pub fn feed_byte_for_test(byte: u8) {
 /// produces two touchpad reports (the v1/v2 tap-and-drag
 /// synthetic lift + the real packet), each at most 4 touch
 /// events + 3 absolute events + 1 pointer event + 1 scroll
-/// event; 16 slots cannot overflow.
+/// event, plus one relative event for an interleaved bare
+/// packet; 16 slots cannot overflow.
 struct AlpsEmit {
     ring: [Option<InputEvent>; 16],
     len: usize,
@@ -2446,10 +2671,28 @@ impl AlpsEmit {
 /// The ALPS byte feed. Mirrors Linux `alps_process_byte`:
 /// the bare-PS/2 check, the interleaved check, the first-byte
 /// check, the per-byte validation, then the completed-packet
-/// decode. Runs under the ALPS lock; the computed ring events
-/// are pushed after the lock is dropped.
+/// decode — with the `psmouse_handle_byte` accounting on top:
+/// a bad packet (`PSMOUSE_BAD_DATA`) counts toward
+/// `resetafter` (`pktsize * 2`), a completed valid packet
+/// (`PSMOUSE_FULL_PACKET`) clears the count. Runs under the
+/// ALPS lock; the computed ring events are pushed after the
+/// lock is dropped.
 fn feed_byte_alps(byte: u8) {
     let mut alps = ALPS.lock();
+
+    // A stashed interleaved packet whose 20 ms flush delay
+    // has passed is delivered as a plain ALPS packet before
+    // the new byte is processed (Linux `alps_flush_packet`).
+    // NARF has no timer callback on the IRQ path, so the
+    // deadline is checked lazily here and in `poll()` — a
+    // stash with no further bytes is flushed at the next
+    // task-context poll, not by a timer.
+    if alps.extending && alps.interleaved_flush_due() {
+        let out = flush_stashed_interleaved(&mut alps);
+        drop(alps);
+        out.push_to_ring();
+        alps = ALPS.lock();
+    }
 
     // Extension bytes for a stashed interleaved packet.
     if alps.extending {
@@ -2462,6 +2705,7 @@ fn feed_byte_alps(byte: u8) {
                 // drop both and resync (Linux BAD_DATA).
                 let stashed = alps.pending_interleaved.take().unwrap_or([0; 6]);
                 alps.extending = false;
+                alps.stash_ns = 0;
                 let tail_clean = (stashed[3] | stashed[4] | stashed[5]) & 0x80 == 0;
                 if tail_clean && alps.decoder.is_valid_first_byte(byte) {
                     let decoded = alps.decoder.decode(&stashed);
@@ -2472,17 +2716,46 @@ fn feed_byte_alps(byte: u8) {
                     STATE.pkt[0].store(byte, Ordering::Release);
                     STATE.phase.store(1, Ordering::Release);
                 } else {
+                    alps.note_bad_data();
                     STATE.phase.store(0, Ordering::Release);
                 }
                 return;
             }
             alps.ext[0] = byte;
             alps.ext_phase = 1;
+            // Validate the first tail byte as reassembled
+            // packet byte 3 (its high bit is already known
+            // clear from the branch above; the check also
+            // covers the per-position rules for other
+            // versions if interleave ever extends past v2).
+            if !alps.interleaved_tail_valid(4) {
+                alps.pending_interleaved = None;
+                alps.extending = false;
+                alps.ext_phase = 0;
+                alps.stash_ns = 0;
+                alps.note_bad_data();
+                STATE.phase.store(0, Ordering::Release);
+                return;
+            }
             return;
         }
         let ext_phase = alps.ext_phase as usize;
         alps.ext[ext_phase] = byte;
         alps.ext_phase += 1;
+        // Validate the extension byte as the reassembled
+        // packet byte it is (Linux keeps the per-byte
+        // validation running on the tail: bytes 4–5 of the
+        // reassembled packet). A bad tail byte drops the
+        // stashed packet too (Linux BAD_DATA).
+        if !alps.interleaved_tail_valid(alps.ext_phase as usize + 3) {
+            alps.pending_interleaved = None;
+            alps.extending = false;
+            alps.ext_phase = 0;
+            alps.stash_ns = 0;
+            alps.note_bad_data();
+            STATE.phase.store(0, Ordering::Release);
+            return;
+        }
         if alps.ext_phase < 3 {
             return;
         }
@@ -2490,11 +2763,13 @@ fn feed_byte_alps(byte: u8) {
         let ext = alps.ext;
         alps.extending = false;
         alps.ext_phase = 0;
+        alps.stash_ns = 0;
         STATE.phase.store(0, Ordering::Release);
         let mut frame = [0u8; 9];
         frame[..6].copy_from_slice(&stashed);
         frame[6..].copy_from_slice(&ext);
         let decoded = alps.decoder.decode_interleaved_v2(&frame);
+        alps.note_full_packet();
         let mut out = AlpsEmit::new();
         emit_decoded(&mut alps, decoded, &mut out);
         drop(alps);
@@ -2504,18 +2779,24 @@ fn feed_byte_alps(byte: u8) {
 
     let phase = STATE.phase.load(Ordering::Acquire);
     if phase == 0 {
-        // Sync: an ALPS first byte, or (PASS devices, never
-        // v8) a bare 3-byte PS/2 packet from the pass-through
-        // port (Linux `alps_process_byte` bare-packet check).
-        if alps.decoder.is_valid_first_byte(byte) {
-            alps.bare_candidate = false;
-        } else if alps.decoder.protocol.flags & alps::FLAG_PASS != 0
-            && alps.decoder.version() != alps::AlpsVersion::V8
+        // Sync: a bare 3-byte PS/2 packet from the
+        // pass-through port first (Linux `alps_process_byte`
+        // bare-packet check: any protocol but v8, only while
+        // fully in sync — `!psmouse->out_of_sync_cnt` — and
+        // with no `ALPS_PASS` requirement), else an ALPS first
+        // byte.
+        if alps.decoder.version() != alps::AlpsVersion::V8
+            && alps.out_of_sync_cnt == 0
             && (byte & 0xc8) == 0x08
         {
             alps.bare_candidate = true;
+        } else if alps.decoder.is_valid_first_byte(byte) {
+            alps.bare_candidate = false;
         } else {
-            // Sync byte not recognised — drop until we re-sync.
+            // Sync byte not recognised — drop it (Linux
+            // BAD_DATA: it counts toward the resync
+            // threshold).
+            alps.note_bad_data();
             return;
         }
     }
@@ -2532,6 +2813,7 @@ fn feed_byte_alps(byte: u8) {
         STATE.phase.store(0, Ordering::Release);
         alps.bare_candidate = false;
         let ev = AlpsDecoder::decode_bare_ps2(&pkt);
+        alps.note_full_packet();
         let mut out = AlpsEmit::new();
         emit_decoded(&mut alps, AlpsDecode::one(ev), &mut out);
         drop(alps);
@@ -2563,6 +2845,19 @@ fn feed_byte_alps(byte: u8) {
             .decoder
             .is_valid_packet_byte(&buf[..next as usize], next as usize)
         {
+            // A v3-Rushmore packet whose final byte is smashed
+            // (commonly 0xff from a box with a closed lid) is
+            // consumed but not processed — Linux
+            // `alps_process_byte` returns PSMOUSE_FULL_PACKET,
+            // not BAD_DATA, so it never counts toward resync.
+            if alps
+                .decoder
+                .is_rushmore_smashed_last_byte(&buf[..next as usize])
+            {
+                alps.note_full_packet();
+            } else {
+                alps.note_bad_data();
+            }
             STATE.phase.store(0, Ordering::Release);
             alps.interleaved_collecting = false;
             alps.bare_candidate = false;
@@ -2587,17 +2882,19 @@ fn feed_byte_alps(byte: u8) {
     alps.bare_candidate = false;
     if interleaved {
         // Stash the 6-byte packet and wait for the 3
-        // extension bytes (Linux starts a 20 ms flush timer
-        // here; without one a trailing interleaved-looking
-        // packet stays stashed until more bytes arrive).
+        // extension bytes (Linux arms a 20 ms flush timer
+        // here; NARF records the stash time and flushes
+        // lazily — see the top of this function).
         let mut stashed = [0u8; 6];
         stashed.copy_from_slice(&pkt[..6]);
         alps.pending_interleaved = Some(stashed);
         alps.extending = true;
         alps.ext_phase = 0;
+        alps.stash_ns = narf_time::monotonic_ns();
         return;
     }
     let decoded = alps.decoder.decode(&pkt[..len]);
+    alps.note_full_packet();
     let mut out = AlpsEmit::new();
     emit_decoded(&mut alps, decoded, &mut out);
     drop(alps);

@@ -13078,6 +13078,346 @@ mod alps_smokes {
     }
     kernel_test_in!("drivers/input/alps", smoke_alps_decode_v2_interleaved);
 
+    fn smoke_alps_decode_v2_interleaved_tap_drag_lift() -> TestResult {
+        // Same 9-byte frame shape as above, but the ALPS half
+        // is a tap-and-drag transition (ges + fin set on a
+        // fresh decoder, so `prev_fin` is false): Linux
+        // `alps_process_packet_v1_v2` emits the synthetic
+        // zero-pressure lift inline, so the decode must carry
+        // all three events — bare, lift, touch — not just the
+        // first two.
+        let proto = AlpsProtocol {
+            version: AlpsVersion::V2,
+            byte0: 0xf8,
+            mask0: 0xf8,
+            flags: FLAG_PS2_INTERLEAVED,
+        };
+        let mut dec = AlpsDecoder::new(proto);
+        // Reassembled ALPS packet [0xf8, 0x5c, 0x5b, 0x56,
+        // 0x3c, 0x1e]: x=1500 y=700 z=30, ges + fin, right +
+        // middle. (p2 0x5b keeps the 0x58 x-high bits and adds
+        // ges=1, fin=1.)
+        let frame: [u8; 9] = [0xf8, 0x5c, 0x5b, 0x0f, 0x05, 0x03, 0x56, 0x3c, 0x1e];
+        let d = dec.decode_interleaved_v2(&frame);
+        if d.len() != 3 {
+            return TestResult::Fail("interleaved tap-and-drag must decode to three events");
+        }
+        match d.events[0] {
+            Some(AlpsEvent::BarePs2 { dx, dy, .. }) => {
+                if dx != 5 || dy != -3 {
+                    return TestResult::Fail("interleaved bare dx/dy wrong");
+                }
+            }
+            _ => return TestResult::Fail("interleaved frame must start with BarePs2"),
+        }
+        match d.events[1] {
+            Some(AlpsEvent::Touchpad(f)) => {
+                if f.pressure != 0 || f.touch || f.fingers != 0 {
+                    return TestResult::Fail("lift must be zero-pressure, untouched, no fingers");
+                }
+                if f.st.x != 1500 || f.st.y != 700 {
+                    return TestResult::Fail("lift must carry the packet coordinates");
+                }
+            }
+            _ => return TestResult::Fail("second event must be the synthetic lift"),
+        }
+        match d.events[2] {
+            Some(AlpsEvent::Touchpad(f)) => {
+                if f.pressure != 30 || !f.right || f.st.x != 1500 || f.st.y != 700 {
+                    return TestResult::Fail("third event must be the real touch report");
+                }
+            }
+            _ => return TestResult::Fail("third event must be the touch report"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_decode_v2_interleaved_tap_drag_lift
+    );
+
+    /// Activate the ALPS feed for a fixture protocol (mirrors
+    /// what `enable_mouse_channel` does after negotiation).
+    /// `dev_id` is the pad's E7 signature; it only selects
+    /// the v8 SS4-Plus macros, so non-v8 fixtures pass the
+    /// model's own signature (or zero when the protocol comes
+    /// from EC identification, not the model table).
+    fn activate_alps_for_test(protocol: AlpsProtocol, dev_id: [u8; 3]) {
+        reset_ring_and_mouse();
+        i8042_mouse::set_alps_protocol(protocol, dev_id);
+    }
+
+    fn smoke_alps_bad_byte_counts_and_good_packet_clears() -> TestResult {
+        // v2, no PASS flag (model [0x63, 0x02, 0x0a]).
+        let proto = lookup_model(&[0x63, 0x02, 0x0a]).unwrap().protocol();
+        activate_alps_for_test(proto, [0x63, 0x02, 0x0a]);
+        // One bad byte mid-packet (bit 7 set at pktcnt 2):
+        // Linux BAD_DATA — counted, no report, stream intact.
+        feed(&[0xf8, 0x80]);
+        if pop_global().is_some() {
+            return TestResult::Fail("bad ALPS byte must not report");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 1 {
+            return TestResult::Fail("bad ALPS byte must count once");
+        }
+        // The good packet after it still decodes (x=1500
+        // y=700 z=30, right+middle) and clears the count
+        // (Linux FULL_PACKET).
+        feed(&[0xf8, 0x5c, 0x58, 0x56, 0x3c, 0x1e]);
+        if pop_touch().is_none() {
+            return TestResult::Fail("good packet after a bad byte must still report");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 0 {
+            return TestResult::Fail("good packet must clear the bad-byte count");
+        }
+        if i8042_mouse::alps_reconnect_pending_for_test() {
+            return TestResult::Fail("one bad byte must not arm a reconnect");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_bad_byte_counts_and_good_packet_clears
+    );
+
+    fn smoke_alps_resync_threshold_arms_reconnect() -> TestResult {
+        // v2 `resetafter` is pktsize * 2 = 12 (Linux
+        // `alps_init`). Eleven bad packets: still counting,
+        // no reconnect. The twelfth trips the threshold.
+        let proto = lookup_model(&[0x63, 0x02, 0x0a]).unwrap().protocol();
+        activate_alps_for_test(proto, [0x63, 0x02, 0x0a]);
+        for _ in 0..11 {
+            feed(&[0xf8, 0x80]);
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 11 {
+            return TestResult::Fail("eleven bad packets must count to eleven");
+        }
+        if i8042_mouse::alps_reconnect_pending_for_test() {
+            return TestResult::Fail("eleven bad packets must not arm a reconnect");
+        }
+        feed(&[0xf8, 0x80]);
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 0 {
+            return TestResult::Fail("threshold trip must clear the count");
+        }
+        if !i8042_mouse::alps_reconnect_pending_for_test() {
+            return TestResult::Fail("twelfth bad packet must arm a reconnect");
+        }
+        if pop_global().is_some() {
+            return TestResult::Fail("bad packets must not report");
+        }
+        // The feed keeps parsing meanwhile, and a good packet
+        // cancels the request (Linux "driver resynced").
+        feed(&[0xf8, 0x5c, 0x58, 0x56, 0x3c, 0x1e]);
+        if pop_touch().is_none() {
+            return TestResult::Fail("good packet after the threshold must still report");
+        }
+        if i8042_mouse::alps_reconnect_pending_for_test() {
+            return TestResult::Fail("good packet must cancel the reconnect request");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_resync_threshold_arms_reconnect
+    );
+
+    fn smoke_alps_rushmore_smashed_last_byte_consumed() -> TestResult {
+        // A v3-Rushmore packet whose final byte is smashed
+        // (0xff, closed-lid case) is consumed, not processed
+        // and not counted (Linux PSMOUSE_FULL_PACKET).
+        activate_alps_for_test(ALPS_V3_RUSHMORE_PROTOCOL, [0; 3]);
+        feed(&[0x8f, 0x3e, 0x32, 0x01, 0x60, 0xff]);
+        if pop_global().is_some() {
+            return TestResult::Fail("smashed Rushmore packet must not report");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 0 {
+            return TestResult::Fail("smashed Rushmore packet must not count as bad data");
+        }
+        if i8042_mouse::alps_reconnect_pending_for_test() {
+            return TestResult::Fail("smashed Rushmore packet must not arm a reconnect");
+        }
+        // The stream is intact: the two-packet Rushmore
+        // bitmap still completes and reports two fingers.
+        feed(&[0x8f, 0x3e, 0x32, 0x01, 0x60, 0x3c]);
+        if pop_global().is_some() {
+            return TestResult::Fail("first bitmap packet must be stashed, not reported");
+        }
+        feed(&[0xcf, 0x06, 0x0c, 0x00, 0x00, 0x41]);
+        if pop_touch().is_none() {
+            return TestResult::Fail("bitmap completion after a smashed packet must report");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_rushmore_smashed_last_byte_consumed
+    );
+
+    fn smoke_alps_bare_ps2_without_pass_flag() -> TestResult {
+        // Linux takes the bare-PS/2 path for any protocol ≠
+        // V8 while in sync — no ALPS_PASS requirement. This
+        // v2 model has flags 0 (no PASS).
+        let proto = lookup_model(&[0x63, 0x02, 0x0a]).unwrap().protocol();
+        if proto.flags != 0 {
+            return TestResult::Fail("fixture model must carry no flags");
+        }
+        activate_alps_for_test(proto, [0x63, 0x02, 0x0a]);
+        feed(&[0x08, 0x01, 0x02]);
+        match pop_pointer() {
+            Some(p) => {
+                if p.dx != 1 || p.dy != -2 {
+                    return TestResult::Fail("bare-PS/2 dx/dy wrong");
+                }
+            }
+            None => return TestResult::Fail("bare-PS/2 packet on a non-PASS pad must report"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_bare_ps2_without_pass_flag);
+
+    fn smoke_alps_bare_ps2_suppressed_while_out_of_sync() -> TestResult {
+        // Linux gates the bare path on `!out_of_sync_cnt`: a
+        // bare-pattern stream while the parser is out of sync
+        // is bad data, not a pass-through packet.
+        let proto = lookup_model(&[0x63, 0x02, 0x0a]).unwrap().protocol();
+        activate_alps_for_test(proto, [0x63, 0x02, 0x0a]);
+        feed(&[0xf8, 0x80]);
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 1 {
+            return TestResult::Fail("setup bad byte must count once");
+        }
+        feed(&[0x08, 0x01, 0x02]);
+        if pop_global().is_some() {
+            return TestResult::Fail("bare-PS/2 bytes while out of sync must not report");
+        }
+        // Each of the three bytes counted (1 setup + 3).
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 4 {
+            return TestResult::Fail("suppressed bare bytes must count as bad data");
+        }
+        // And the stream recovers: a good packet decodes and
+        // clears the count.
+        feed(&[0xf8, 0x5c, 0x58, 0x56, 0x3c, 0x1e]);
+        if pop_touch().is_none() {
+            return TestResult::Fail("good packet after suppressed bare bytes must report");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 0 {
+            return TestResult::Fail("good packet must clear the count");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_bare_ps2_suppressed_while_out_of_sync
+    );
+
+    fn smoke_alps_interleaved_ext_byte_validated() -> TestResult {
+        // The 6-byte head of an interleaved v2 packet stashes
+        // (no report yet); a tail byte with bit 7 set is bad
+        // data (Linux keeps per-byte validation on the tail),
+        // dropping the stashed packet too.
+        let proto = AlpsProtocol {
+            version: AlpsVersion::V2,
+            byte0: 0xf8,
+            mask0: 0xf8,
+            flags: FLAG_PS2_INTERLEAVED,
+        };
+        activate_alps_for_test(proto, [0x52, 0x01, 0x14]);
+        feed(&[0xf8, 0x5c, 0x58, 0x0f, 0x05, 0x03]);
+        if pop_global().is_some() {
+            return TestResult::Fail("stashed interleaved packet must not report yet");
+        }
+        feed(&[0x56]);
+        if pop_global().is_some() {
+            return TestResult::Fail("first tail byte must not report yet");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 0 {
+            return TestResult::Fail("clean tail byte must not count");
+        }
+        feed(&[0x80]);
+        if pop_global().is_some() {
+            return TestResult::Fail("bad tail byte must not report");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 1 {
+            return TestResult::Fail("bad tail byte must count once");
+        }
+        // The stream recovers: a good packet decodes and
+        // clears the count.
+        feed(&[0xf8, 0x5c, 0x58, 0x56, 0x3c, 0x1e]);
+        if pop_touch().is_none() {
+            return TestResult::Fail("good packet after a bad tail byte must report");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 0 {
+            return TestResult::Fail("good packet must clear the count");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_interleaved_ext_byte_validated
+    );
+
+    fn smoke_alps_interleaved_flush_after_20ms() -> TestResult {
+        // A stashed interleaved packet whose 20 ms flush delay
+        // has passed is delivered as a plain ALPS packet when
+        // the next byte arrives (Linux `alps_flush_packet`).
+        let proto = AlpsProtocol {
+            version: AlpsVersion::V2,
+            byte0: 0xf8,
+            mask0: 0xf8,
+            flags: FLAG_PS2_INTERLEAVED,
+        };
+        activate_alps_for_test(proto, [0x52, 0x01, 0x14]);
+        feed(&[0xf8, 0x5c, 0x58, 0x0f, 0x05, 0x03]);
+        if pop_global().is_some() {
+            return TestResult::Fail("stashed interleaved packet must not report yet");
+        }
+        i8042_mouse::__alps_age_stash_for_test();
+        // Any next byte triggers the lazy flush first; 0x00
+        // is not a valid first byte, so it counts as bad data
+        // afterwards (the flush itself does not).
+        feed(&[0x00]);
+        let mut saw_x1500 = false;
+        while let Some(ev) = pop_global() {
+            if let InputEvent::Absolute(a) = ev {
+                if a.axis == abs::ABS_X && a.value == 1500 {
+                    saw_x1500 = true;
+                }
+            }
+        }
+        if !saw_x1500 {
+            return TestResult::Fail("flush must deliver the stashed packet (ABS_X=1500)");
+        }
+        if i8042_mouse::alps_out_of_sync_cnt_for_test() != 1 {
+            return TestResult::Fail("only the 0x00 byte itself must count");
+        }
+        // The stash is gone: a good packet decodes normally.
+        feed(&[0xf8, 0x5c, 0x58, 0x56, 0x3c, 0x1e]);
+        if pop_touch().is_none() {
+            return TestResult::Fail("good packet after a flush must report");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/input/alps",
+        smoke_alps_interleaved_flush_after_20ms
+    );
+
+    fn smoke_alps_v4_packet_needs_eight_bytes() -> TestResult {
+        // Per-version packet length (Linux `alps_init`:
+        // `pktsize = proto == V4 ? 8 : 6`): a v4 packet
+        // completes at 8 bytes, not 6.
+        activate_alps_for_test(ALPS_V4_PROTOCOL, [0; 3]);
+        feed(&[0x8f, 0x3e, 0x32, 0x20, 0x01, 0x3c]);
+        if pop_global().is_some() {
+            return TestResult::Fail("v4 packet must not complete at 6 bytes");
+        }
+        feed(&[0x46, 0x18]);
+        if pop_touch().is_none() {
+            return TestResult::Fail("v4 packet must report at 8 bytes");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/input/alps", smoke_alps_v4_packet_needs_eight_bytes);
+
     fn smoke_alps_rejects_non_alps_packet() -> TestResult {
         let proto = lookup_model(&[0x63, 0x02, 0x0a]).unwrap().protocol();
         let dec = AlpsDecoder::new(proto);

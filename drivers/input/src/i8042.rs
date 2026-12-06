@@ -1017,11 +1017,19 @@ pub(crate) fn keyboard_byte(byte: u8) {
 /// handler's exact path (LED exchange, then the decoder); mouse bytes go
 /// to the mouse packet decoder so its framing stays in sync. Registered
 /// with `narf_input::register_keyboard_poller` once the controller is up.
+///
+/// Task context also makes this the service point the ALPS IRQ feed
+/// cannot provide itself: a pending ALPS reconnect (the resync
+/// threshold tripped) is run here, and a stale stashed interleaved
+/// packet is flushed — both are armed by the feed, never run by it.
 pub fn poll() {
     for _ in 0..POLL_BURST {
         let port = PORT_LOCK.lock();
         let Some((status, byte)) = read_byte_locked() else {
-            return;
+            // No more bytes: fall through to the ALPS service
+            // points below (a stale stash flushes exactly
+            // when the stream goes quiet).
+            break;
         };
         if status & STATUS_AUX_DATA != 0 {
             drop(port);
@@ -1030,6 +1038,8 @@ pub fn poll() {
             keyboard_byte(byte);
         }
     }
+    crate::i8042_mouse::service_alps_reconnect();
+    crate::i8042_mouse::flush_stale_alps_interleaved();
 }
 
 /// Test-only: process a synthetic byte stream through the same

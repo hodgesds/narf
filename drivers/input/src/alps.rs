@@ -1479,31 +1479,39 @@ pub enum AlpsEvent {
     },
 }
 
-/// Result of one [`AlpsDecoder::decode`] call. At most two
-/// events: the v1/v2 tap-and-drag transition emits a synthetic
-/// zero-pressure lift before the real packet, so a decode can
-/// legitimately produce two touchpad reports for one packet.
+/// Result of one [`AlpsDecoder::decode`] call. At most three
+/// events: a v2 interleaved frame reports the stuffed bare-PS/2
+/// packet first, and the ALPS half can itself be a v1/v2
+/// tap-and-drag transition, which emits a synthetic
+/// zero-pressure lift before the real packet (Linux
+/// `alps_process_packet_v1_v2` emits the lift inline).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct AlpsDecode {
-    pub events: [Option<AlpsEvent>; 2],
+    pub events: [Option<AlpsEvent>; 3],
 }
 
 impl AlpsDecode {
     pub const fn none() -> Self {
         AlpsDecode {
-            events: [None, None],
+            events: [None, None, None],
         }
     }
 
     pub const fn one(event: AlpsEvent) -> Self {
         AlpsDecode {
-            events: [Some(event), None],
+            events: [Some(event), None, None],
         }
     }
 
     pub const fn two(first: AlpsEvent, second: AlpsEvent) -> Self {
         AlpsDecode {
-            events: [Some(first), Some(second)],
+            events: [Some(first), Some(second), None],
+        }
+    }
+
+    pub const fn three(first: AlpsEvent, second: AlpsEvent, third: AlpsEvent) -> Self {
+        AlpsDecode {
+            events: [Some(first), Some(second), Some(third)],
         }
     }
 
@@ -1819,7 +1827,10 @@ impl AlpsDecoder {
     /// `alps_handle_interleaved_ps2`); the PS/2 packet is
     /// reported first, with its buttons ignored (Linux passes
     /// `report_buttons = false` — the stick buttons ride the
-    /// ALPS packet). Returns `[BarePs2, Touchpad]`.
+    /// ALPS packet). Returns `[BarePs2, Touchpad]`, or
+    /// `[BarePs2, lift, Touchpad]` when the ALPS half is a
+    /// v1/v2 tap-and-drag transition (the synthetic lift is
+    /// part of the ALPS decode, not dropped).
     pub fn decode_interleaved_v2(&mut self, frame: &[u8; 9]) -> AlpsDecode {
         let bare = AlpsEvent::BarePs2 {
             dx: Self::ps2_dx(frame[3], frame[4]),
@@ -1837,8 +1848,11 @@ impl AlpsDecoder {
         alps[5] = frame[8];
         match self.decode_v1_v2(&alps) {
             AlpsDecode {
-                events: [Some(touch), _],
-            } => AlpsDecode::two(bare, touch),
+                events: [Some(first), Some(second), _],
+            } => AlpsDecode::three(bare, first, second),
+            AlpsDecode {
+                events: [Some(first), None, _],
+            } => AlpsDecode::two(bare, first),
             _ => AlpsDecode::one(bare),
         }
     }
