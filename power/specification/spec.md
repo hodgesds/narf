@@ -314,9 +314,13 @@ desired performance stays zero. CPUs that advertise EPP receive the policy's
 preference. AMD CPPC follows Linux amd-pstate in ACTIVE (EPP) mode: under
 `Balanced`, `Powersave`, and `Userspace` it writes `desired_perf = 0` and
 leaves frequency selection to the firmware under the EPP hint, inside the
-`[min, max]` window; only `Performance` writes an explicit desired (the
-capped max), and only the legacy `_PSS` backend keeps an explicit graded
-target. The utilisation signal is graded run-time accounting, Linux
+`[min, max]` window; `Performance` does the same on CPPC (desired 0,
+EPP 0), matching Linux amd-pstate EPP mode — while Intel HWP keeps an explicit
+desired (the capped max) under `Performance`, and only the legacy `_PSS`
+backend keeps an explicit graded target. Whether autonomous selection
+restores uniform boosting on the narf.12 per-core split is unverified
+firmware behavior; it needs a hardware A/B before it is treated as a fix. The utilisation signal is
+graded run-time accounting, Linux
 `schedutil` style: `cpu_times` deltas (busy over busy + idle + iowait)
 since the last sample, re-anchored at every scheduler Idle↔Active edge.
 The sample is event-driven — the scheduler calls the governor's edge hook
@@ -326,7 +330,7 @@ periodic backstop. A CPPC request that recomputes to the same bytes as
 the last write skips the WRMSR (the amd-pstate request cache).
 The syscall bridge rejects remote-CPU policy/EPP writes until an IPI
 rendezvous path can execute the operation on the named CPU.
-`Performance` requests highest with a nominal floor and EPP 0;
+`Performance` requests highest with a BIOS-min-or-nominal floor and EPP 0;
 `Powersave` caps max at nominal with EPP 255; `Userspace` leaves desired performance autonomous
 while accepting explicit range/EPP control. CPPC performance values are
 unitless 0..=255 hints, not frequencies.

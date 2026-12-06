@@ -28,6 +28,11 @@
 extern crate alloc;
 
 /// AMD CPPC MSR addresses (AMD64 APM §17 + AMD PPR for Zen 2+).
+///
+/// Legacy hardware P-state control (`MSR_AMD_PERF_CTL`, Linux
+/// `arch/x86/include/asm/msr-index.h`): Linux resets it to 0 (P0)
+/// at CPU init in both amd-pstate drivers.
+pub const MSR_AMD_PERF_CTL: u32 = 0xC001_0062;
 pub const MSR_AMD_CPPC_CAP1: u32 = 0xC001_02B0;
 pub const MSR_AMD_CPPC_ENABLE: u32 = 0xC001_02B1;
 pub const MSR_AMD_CPPC_CAP2: u32 = 0xC001_02B2;
