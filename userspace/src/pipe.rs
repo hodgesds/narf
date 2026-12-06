@@ -1566,4 +1566,152 @@ mod wake_tests {
         "userspace/pipe",
         smoke_pipe_abandoned_wakeup_passes_to_next_reader
     );
+
+    /// #3111: a write to an empty pipe routes the blocked reader through the
+    /// scheduler's synchronous handoff, so the ping-pong pair is co-located
+    /// instead of kicked remotely. The proof is the exact-cell urgent hint
+    /// the handoff publishes on the waker's CPU — a plain wake publishes
+    /// none — plus the wake itself. The waiter id is the reader's task id,
+    /// so `wake_urgent_task` sees exactly what a real blocked reader
+    /// presents (`park_reexecute_on_fd` arms with `current_task_id()`).
+    fn smoke_pipe_empty_edge_write_takes_sync_handoff() -> TestResult {
+        narf_scheduler::__reset_queues_for_test();
+        let cpu = narf_lib::percpu::current_cpu();
+        const TID: u64 = 0x91_1001;
+        let (r, w) = pipe_pair();
+        let waker =
+            narf_scheduler::__make_waker_for_test(narf_scheduler::TaskId(TID), cpu as u32, true);
+        let probe = waker.clone();
+        let result = 'checks: {
+            if r.arm_readiness_exclusive(TID, POLL_IN | POLL_HUP, &waker) != Some(Poll::Pending) {
+                break 'checks TestResult::Fail("empty pipe did not park a blocking reader");
+            }
+            if write(&w, &[1; 64], false) != Ok(64) {
+                break 'checks TestResult::Fail("write to an empty pipe failed");
+            }
+            if narf_scheduler::__waker_flag_for_test(&probe) != Some(true) {
+                break 'checks TestResult::Fail("edge write did not publish the wake");
+            }
+            let Some(hint) = narf_scheduler::__take_urgent_wake_waker_for_test(cpu) else {
+                break 'checks TestResult::Fail("edge write published no sync handoff");
+            };
+            if !hint.will_wake(&probe) {
+                break 'checks TestResult::Fail("sync handoff names a different waiter");
+            }
+            if narf_scheduler::__take_urgent_wake_waker_for_test(cpu).is_some() {
+                break 'checks TestResult::Fail("sync handoff was not one-shot");
+            }
+            TestResult::Pass
+        };
+        r.disarm_readiness(TID);
+        narf_scheduler::__reset_queues_for_test();
+        result
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_empty_edge_write_takes_sync_handoff
+    );
+
+    /// #3111 gating: a relay — a non-edge transfer — keeps the plain wake
+    /// even when the relayed waiter is a real scheduler waker. Only the
+    /// empty-to-non-empty edge takes the sync handoff, so streaming
+    /// (same-level writes, relays) never gains a handoff it did not ask
+    /// for. The first reader's foreign waker also proves a non-scheduler
+    /// waker never takes the sync path.
+    fn smoke_pipe_relay_keeps_plain_wake() -> TestResult {
+        narf_scheduler::__reset_queues_for_test();
+        let cpu = narf_lib::percpu::current_cpu();
+        const TID: u64 = 0x91_1002;
+        let (r, w) = pipe_pair();
+        let (first, first_waker) = counter();
+        let second_waker =
+            narf_scheduler::__make_waker_for_test(narf_scheduler::TaskId(TID), cpu as u32, true);
+        let probe = second_waker.clone();
+        let result = 'checks: {
+            for (id, waker) in [(0x91_0004, &first_waker), (TID, &second_waker)] {
+                if r.arm_readiness_exclusive(id, POLL_IN | POLL_HUP, waker) != Some(Poll::Pending) {
+                    break 'checks TestResult::Fail("empty pipe did not park both readers");
+                }
+            }
+            if write(&w, &[1; 256], false) != Ok(256) || wakes(&first) != 1 {
+                break 'checks TestResult::Fail(
+                    "one write to an empty pipe must wake exactly one reader",
+                );
+            }
+            if narf_scheduler::__take_urgent_wake_waker_for_test(cpu).is_some() {
+                break 'checks TestResult::Fail("a foreign waker took the sync handoff");
+            }
+            if read(&r, 64, false) != Ok(64) {
+                break 'checks TestResult::Fail("a reader that never slept relayed a wakeup");
+            }
+            if narf_scheduler::__waker_flag_for_test(&probe) != Some(false) {
+                break 'checks TestResult::Fail("an unread relay woke the next reader early");
+            }
+            if read(&r, 64, true) != Ok(64) {
+                break 'checks TestResult::Fail("a woken reader that left data did not relay");
+            }
+            if narf_scheduler::__waker_flag_for_test(&probe) != Some(true) {
+                break 'checks TestResult::Fail("the relay did not wake the next reader");
+            }
+            if narf_scheduler::__take_urgent_wake_waker_for_test(cpu).is_some() {
+                break 'checks TestResult::Fail("a relay took the sync handoff");
+            }
+            TestResult::Pass
+        };
+        r.disarm_readiness(0x91_0004);
+        r.disarm_readiness(TID);
+        narf_scheduler::__reset_queues_for_test();
+        result
+    }
+    kernel_test_in!("userspace/pipe", smoke_pipe_relay_keeps_plain_wake);
+
+    /// #2710: the sync handoff must not ask the writer to yield. The old
+    /// per-small-write urgent handoff forced a switch per message
+    /// (stress-ng --pipe: 1,792,380 context switches for 896,600 messages);
+    /// `wake_urgent_task` records no preemption request, while
+    /// `wake_preempt_task` does — the control below proves this harness
+    /// can observe the difference, and skips when it cannot (own-stack
+    /// preemption not live here), so the assertion is never vacuous.
+    fn smoke_pipe_edge_write_requests_no_preemption() -> TestResult {
+        narf_scheduler::__reset_queues_for_test();
+        let cpu = narf_lib::percpu::current_cpu();
+        const TID: u64 = 0x91_1003;
+        let (r, w) = pipe_pair();
+        let waker =
+            narf_scheduler::__make_waker_for_test(narf_scheduler::TaskId(TID), cpu as u32, true);
+        // Drain any leftover request so the assertion below reads only this wake.
+        let _ = narf_scheduler::stackful::__take_urgent_wake_preempt_for_test(cpu);
+        let result = 'checks: {
+            if r.arm_readiness_exclusive(TID, POLL_IN | POLL_HUP, &waker) != Some(Poll::Pending) {
+                break 'checks TestResult::Fail("empty pipe did not park a blocking reader");
+            }
+            if write(&w, &[1; 64], false) != Ok(64) {
+                break 'checks TestResult::Fail("write to an empty pipe failed");
+            }
+            if narf_scheduler::stackful::__take_urgent_wake_preempt_for_test(cpu) {
+                break 'checks TestResult::Fail(
+                    "edge write requested a preemption (2710 regression)",
+                );
+            }
+            // Control: the same wake through `wake_preempt_task` DOES
+            // request one — proving this harness can observe the difference.
+            let control = narf_scheduler::__make_waker_for_test(
+                narf_scheduler::TaskId(TID + 1),
+                cpu as u32,
+                true,
+            );
+            narf_scheduler::wake_preempt_task(control, TID + 1);
+            if !narf_scheduler::stackful::__take_urgent_wake_preempt_for_test(cpu) {
+                break 'checks TestResult::Skip("urgent preemption not observable in this harness");
+            }
+            TestResult::Pass
+        };
+        r.disarm_readiness(TID);
+        narf_scheduler::__reset_queues_for_test();
+        result
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_edge_write_requests_no_preemption
+    );
 }

@@ -5086,6 +5086,19 @@ fn request_urgent_wake_preempt(woken: u64, local_handle: bool) {
     }
 }
 
+/// Test-only hook: take (read + clear) a pending urgent-wake preemption
+/// request on `cpu`. Lets a pipe test prove its synchronous handoff never
+/// asks the waker to yield (#2710): the handoff path (`wake_urgent_task`)
+/// records no such request, while `wake_preempt_task` does.
+#[doc(hidden)]
+pub fn __take_urgent_wake_preempt_for_test(cpu: usize) -> bool {
+    URGENT_WAKE_PREEMPT
+        .inner
+        .get(cpu)
+        .map(|cell| cell.value.swap(false, Ordering::AcqRel))
+        .unwrap_or(false)
+}
+
 /// Divisor of a task's time slice at which it becomes eligible for an EARLY
 /// fair-share yield — but only when a sibling is actually waiting. At the
 /// default 10 ms slice this is ≈2.5 ms. A task with no sibling waiting still
