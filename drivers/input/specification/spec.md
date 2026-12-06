@@ -71,6 +71,8 @@ positions (Linux `priv->f` persists), so the second touch does not flicker
 between trios. The single-touch axes follow the oldest live contact
 (`f.st`, Linux `input_mt_report_pointer_emulation`); trackstick and bare-PS/2
 packets carry no touchpad frame and leave the slot table untouched.
+PS/2 probe hygiene (issue #2833, Linux v7.4-rc5 `drivers/input/mouse/psmouse-base.c` / `synaptics.c`): the device probe gates on GETID (0x00/0x03/0x04/0xff) then RESET_DIS (0xF6); negotiation detects Synaptics exactly once — the enablement never re-detects (`__synaptics_init` never re-detects; Linux's second `synaptics_detect` is reconnect-only) — and sends RESET_DIS immediately before the ALPS try and again plus a full reset before the wheel knocks. The Synaptics hardware query skips MODES when `SYN_ID_FULL < 0x705` (pre-7.5 firmwares encode no board ID) and follows a MODES response with the MEXT bit set by the 0x10 query, recording `ext_cap_10`; the min-coordinates query runs when the pad answers it and either `SYN_EXT_CAP_REQUESTS >= 7` or `SYN_ID_FULL == 0x801` (firmware v8.1 carve-out). A negotiated Synaptics absolute pad runs at the Linux-clamped rate 80, set via the mode byte's HIGH_RATE bit with no `SETRATE` byte on the wire (`synaptics_set_rate`); resolution (SETRES 3) and 1:1 scaling are still restored for every non-Elantech protocol.
+
 
 ## 4. Invariants
 
