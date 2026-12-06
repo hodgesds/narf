@@ -236,7 +236,8 @@ pub struct FrameAllocator {
 
 static ALLOC: FrameAllocator = FrameAllocator {
     node_total_frames: [const { AtomicUsize::new(0) }; MAX_NUMA_NODES],
-    node_total_frames_zoned: [[const { AtomicUsize::new(0) }; buddy::NUM_ZONES]; MAX_NUMA_NODES],
+    node_total_frames_zoned: [const { [const { AtomicUsize::new(0) }; buddy::NUM_ZONES] };
+        MAX_NUMA_NODES],
     node_free_frames: [const { AtomicUsize::new(0) }; MAX_NUMA_NODES],
     initialised: AtomicBool::new(false),
     total_frames: AtomicUsize::new(0),
@@ -3388,7 +3389,7 @@ fn note_block_failure(order: u8, reason: u64) {
 /// it moves. (Design §2.8: no in-tree counter reported below-mask
 /// free-block counts before this.)
 static MASKED_ALLOC_FAILURES: [[AtomicU64; BUDDY_ORDER_COUNT]; buddy::NUM_ZONES] =
-    [[const { AtomicU64::new(0) }; BUDDY_ORDER_COUNT]; buddy::NUM_ZONES];
+    [const { [const { AtomicU64::new(0) }; BUDDY_ORDER_COUNT] }; buddy::NUM_ZONES];
 
 /// Masked-allocation failures for `zone` at `order` since boot.
 /// `order > MAX_ORDER` reads 0.
@@ -6756,14 +6757,9 @@ fn smoke_dma32_exhaustion_fragmented_shape() -> narf_kernel_test::TestResult {
         return TestResult::Skip("cannot reserve the probe holding");
     }
     let mut drained = 0usize;
-    loop {
-        match alloc_pages_below(8, DMA32) {
-            Ok(f) => {
-                held.push(f);
-                drained += 1;
-            }
-            Err(_) => break,
-        }
+    while let Ok(f) = alloc_pages_below(8, DMA32) {
+        held.push(f);
+        drained += 1;
     }
     if drained == 0 {
         // No order-8 block existed to drain: the fragmented shape is
