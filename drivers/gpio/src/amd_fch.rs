@@ -139,6 +139,10 @@ impl GpioController for AmdFchGpio {
         &self.name
     }
 
+    fn irq_vector(&self) -> Option<u8> {
+        self.irq_vector
+    }
+
     fn pin_count(&self) -> u16 {
         self.pin_count
     }
