@@ -1234,6 +1234,17 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
             (start < end).then_some((start, end - start))
         }));
     }
+    // The default allocation zone (see `default_zone`): Normal exists
+    // only where a donated range extends above 4 GiB.
+    NORMAL_HAS_RAM.store(
+        usable.iter().any(|r| {
+            r.start
+                .raw()
+                .checked_add(r.len)
+                .is_some_and(|end| end > buddy::Zone::DMA32_LIMIT_BYTES)
+        }),
+        Ordering::Release,
+    );
     // Count the frames first so the arena carve-out can be sized from them, then
     // treat the carve as one more excluded range: it must never reach the buddy,
     // because the bump arena hands out pointers into it that are never freed.
@@ -1485,7 +1496,7 @@ const _: () = assert!(STATE_SECTION_ORDER <= MAX_ORDER);
 fn alloc_state_section(node: usize) -> Option<(PhysFrame, &'static [AtomicU64])> {
     let block = alloc_pages_on_inner_zoned(
         node,
-        buddy::Zone::Normal,
+        default_zone(),
         STATE_SECTION_ORDER,
         buddy::MigrateType::Unmovable,
     )
@@ -1969,13 +1980,13 @@ impl AllocContext {
 /// an ordinary user path cannot silently drain the reserve.
 #[inline]
 fn reserve_permits(ctx: AllocContext, node: usize) -> Result<(), FrameAllocError> {
-    reserve_permits_zoned(ctx, node, buddy::Zone::Normal)
+    reserve_permits_zoned(ctx, node, default_zone())
 }
 
 /// Zone-aware central reserve gate. The watermarks consulted are the
-/// REQUESTED zone's — every current caller allocates from Normal, and a
-/// future Dma32 caller gets Dma32's band instead of the old global
-/// triple. The request draws from the zone the early-phys ceiling maps
+/// REQUESTED zone's — every current caller allocates from the default
+/// zone, and a future Dma32 caller gets Dma32's band instead of the old
+/// global triple. The request draws from the zone the early-phys ceiling maps
 /// it to: while the ceiling is in force a Normal request is served from
 /// Dma32, the only mapped RAM, so the Dma32 watermarks are the ones
 /// that apply. The lowmem reserve itself is NOT enforced here — it
@@ -3091,7 +3102,7 @@ fn buddy_alloc_frame_on_strict(
     } else {
         return Err(FrameAllocError::Exhausted);
     };
-    let frame = alloc_order0_on(zone, buddy::Zone::Normal).ok_or(FrameAllocError::Exhausted)?;
+    let frame = alloc_order0_on(zone, default_zone()).ok_or(FrameAllocError::Exhausted)?;
     account_numa_allocation(preferred, zone, 1);
     Ok(frame)
 }
@@ -3179,13 +3190,14 @@ fn buddy_alloc_frame_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
 
     if !ALLOC.numa_aware.load(Ordering::Acquire) {
         // Pre-rebalance: everything's in zones[0].
-        let frame = alloc_order0_on(0, buddy::Zone::Normal).ok_or(FrameAllocError::Exhausted)?;
+        let frame = alloc_order0_on(0, default_zone()).ok_or(FrameAllocError::Exhausted)?;
         account_numa_allocation(node, 0, 1);
         return Ok(frame);
     }
 
     let preferred = node.min(MAX_NUMA_NODES - 1);
-    if let Some(f) = alloc_order0_on(preferred, buddy::Zone::Normal) {
+    let zone = default_zone();
+    if let Some(f) = alloc_order0_on(preferred, zone) {
         account_numa_allocation(preferred, preferred, 1);
         return Ok(f);
     }
@@ -3197,7 +3209,7 @@ fn buddy_alloc_frame_on(node: usize) -> Result<PhysFrame, FrameAllocError> {
     let mut order = [0usize; MAX_NUMA_NODES];
     let n = fallback_order(preferred, &mut order);
     for &i in &order[..n] {
-        if let Some(f) = alloc_order0_on(i, buddy::Zone::Normal) {
+        if let Some(f) = alloc_order0_on(i, zone) {
             account_numa_allocation(preferred, i, 1);
             return Ok(f);
         }
@@ -3212,7 +3224,7 @@ fn buddy_alloc_frame_anywhere() -> Result<PhysFrame, FrameAllocError> {
     }
     let preferred = current_cpu_node().min(MAX_NUMA_NODES - 1);
     for node in 0..MAX_NUMA_NODES {
-        if let Some(f) = alloc_order0_on(node, buddy::Zone::Normal) {
+        if let Some(f) = alloc_order0_on(node, default_zone()) {
             account_numa_allocation(preferred, node, 1);
             return Ok(f);
         }
@@ -3228,23 +3240,26 @@ pub fn alloc_pages_on(node: usize, order: u8) -> Result<PhysFrame, FrameAllocErr
     alloc_pages_on_ctx(node, order, AllocContext::Kernel)
 }
 
-/// Allocate a contiguous `1 << order` block from the default (`Normal`)
-/// zone, on the current CPU's node with cross-node fallback.
-/// (`heap-migration.md` §3.4: `alloc_pages` defaults to `Normal`.)
+/// Allocate a contiguous `1 << order` block from the default (`Normal`
+/// when the machine has RAM above 4 GiB, else `Dma32` — see
+/// `default_zone`) zone, on the current CPU's node with cross-node
+/// fallback. (`heap-migration.md` §3.4: `alloc_pages` defaults to the
+/// default zone, not to `Normal` unconditionally.)
 pub fn alloc_pages(order: u8) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_zoned(buddy::Zone::Normal, order)
+    alloc_pages_zoned(default_zone(), order)
 }
 
 /// Allocate a contiguous `1 << order` block from `zone`, on the current
 /// CPU's node with cross-node fallback. Devices that need 32-bit DMA
 /// addresses request [`buddy::Zone::Dma32`] explicitly; ordinary
-/// allocations use [`alloc_pages`] (`Normal`) and never take Dma32
-/// frames. Free with [`free_pages`].
+/// allocations use [`alloc_pages`] (the default zone — `Normal` on
+/// machines with RAM above 4 GiB, `Dma32` otherwise) and never take
+/// frames from a zone they did not ask for. Free with [`free_pages`].
 pub fn alloc_pages_zoned(zone: buddy::Zone, order: u8) -> Result<PhysFrame, FrameAllocError> {
     alloc_pages_on_ctx_zoned(current_cpu_node(), zone, order, AllocContext::Kernel)
 }
 
-/// [`alloc_pages_on`] from `zone` instead of the default (`Normal`) zone.
+/// [`alloc_pages_on`] from `zone` instead of the default zone.
 pub fn alloc_pages_on_zoned(
     node: usize,
     zone: buddy::Zone,
@@ -3263,13 +3278,13 @@ pub fn alloc_pages_on_ctx(
     order: u8,
     ctx: AllocContext,
 ) -> Result<PhysFrame, FrameAllocError> {
-    alloc_pages_on_ctx_zoned(node, buddy::Zone::Normal, order, ctx)
+    alloc_pages_on_ctx_zoned(node, default_zone(), order, ctx)
 }
 
-/// [`alloc_pages_on_ctx`] from `zone` instead of the default (`Normal`)
-/// zone. The retry ladder (slab reclaim, cache drain, direct
-/// compaction) stays within `zone`: a Dma32 request fails rather than
-/// falling back to Normal, like Linux's `GFP_DMA32`.
+/// [`alloc_pages_on_ctx`] from `zone` instead of the default zone. The
+/// retry ladder (slab reclaim, cache drain, direct compaction) stays
+/// within `zone`: a Dma32 request fails rather than falling back to
+/// Normal, like Linux's `GFP_DMA32`.
 pub fn alloc_pages_on_ctx_zoned(
     node: usize,
     zone: buddy::Zone,
@@ -3370,6 +3385,35 @@ fn retry_after_direct_compaction(
     _mt: buddy::MigrateType,
 ) -> Result<PhysFrame, FrameAllocError> {
     r
+}
+
+/// Whether any managed RAM sits at or above 4 GiB, set once in
+/// `init_from_map` from the boot-donated ranges. The default allocation
+/// zone depends on it (see `default_zone`).
+static NORMAL_HAS_RAM: AtomicBool = AtomicBool::new(true);
+
+/// The zone ordinary (default) allocations draw from: `Normal` when the
+/// machine has RAM above 4 GiB, `Dma32` when it does not — there the
+/// Normal zone is empty by construction and a Normal default would fail
+/// every allocation (red main 2026-12-05: every boot panicked on the
+/// first heap allocation after slab promotion on 1–2 GiB guests, where
+/// all RAM is below 4 GiB). While the early-phys ceiling is in force the
+/// direct map covers only sub-4 GiB RAM, so the default is Dma32 there
+/// too — the scalar path never applied `effective_zone`, which is why the
+/// aarch64 boot failed with the ceiling still in force while the
+/// multi-frame path would have remapped. Explicit
+/// `alloc_pages_zoned(Normal)` requests stay strict and are unaffected:
+/// only the default changes, so zone isolation still holds and
+/// `smoke_zone_isolation` still skips on small guests. Hotplug that
+/// later adds RAM above 4 GiB does not move the default; that is
+/// conservative (a Dma32 frame serves every consumer) and matches the
+/// pre-zoning allocator, which drew from one pool.
+fn default_zone() -> buddy::Zone {
+    if buddy::early_ceiling_frame() != u64::MAX || !NORMAL_HAS_RAM.load(Ordering::Acquire) {
+        buddy::Zone::Dma32
+    } else {
+        buddy::Zone::Normal
+    }
 }
 
 /// The zone an allocation from `zone` actually draws from right now.
@@ -6294,6 +6338,34 @@ fn smoke_zone_isolation() -> narf_kernel_test::TestResult {
 #[cfg(feature = "kernel-test")]
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_zone_isolation);
 
+/// Default-zone canary (red main 2026-12-05): on a guest with no RAM
+/// above 4 GiB the Normal zone is empty, so the default allocation
+/// paths (`alloc_frame`, `alloc_pages`) must serve from Dma32. Before
+/// the fix both failed here with `Exhausted` — the first heap allocation
+/// after slab promotion panicked every boot on 1–2 GiB guests. Explicit
+/// `alloc_pages_zoned(Normal)` is NOT covered here: it stays strict by
+/// design and is `smoke_zone_isolation`'s subject.
+#[cfg(feature = "kernel-test")]
+fn smoke_default_zone_serves_low_ram() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    if !ALLOC.initialised.load(Ordering::Acquire) {
+        return TestResult::Skip("buddy allocator not initialised");
+    }
+    let Ok(frame) = alloc_frame() else {
+        return TestResult::Fail("default order-0 allocation failed with free RAM");
+    };
+    let pages = alloc_pages(0);
+    free_pages(frame, 0);
+    let Ok(block) = pages else {
+        return TestResult::Fail("default alloc_pages(0) failed with free RAM");
+    };
+    free_pages(block, 0);
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("memory/frame", smoke_default_zone_serves_low_ram);
+
 /// Lowmem-reserve sizing (Phase 1, Lane B): the reserve is
 /// `max(64 MiB, Dma32/256)` and each zone's band is ordered
 /// (`min < low < high`) and sized from its own total; an empty zone
@@ -7658,9 +7730,14 @@ mod scale_tests {
                 .iter()
                 .map(|zone| zone.count)
                 .sum();
-            // The frames were allocated from the Normal zone, so the
-            // drain-and-retry runs there.
-            let frame = alloc_order0_after_drain(node, buddy::Zone::Normal);
+            // The frames came from the default zone (`take_frames` uses
+            // the default path), so the drain-and-retry runs in the zone
+            // the first frame's address names.
+            let zone = frames
+                .first()
+                .map(|f| buddy::Zone::of_phys(f.raw()))
+                .unwrap_or(buddy::Zone::Normal);
+            let frame = alloc_order0_after_drain(node, zone);
             let left: usize = FRAME_CACHES[cpu].0.lock().nodes[node]
                 .iter()
                 .map(|zone| zone.count)
@@ -7722,10 +7799,11 @@ mod scale_tests {
             return TestResult::Skip("the freed frame did not stay in a per-CPU cache");
         }
         // Offer it again, both ways a second free could arrive. The frame
-        // came from the Normal zone (`alloc_pages_on`), so both offers
-        // run there.
+        // came from the default zone (`alloc_pages_on`), so both offers
+        // run in the zone its address names.
         let refused = double_frees_refused();
-        if free_order0_to_cache(node, buddy::Zone::Normal, number) != CacheFree::AlreadyFree
+        if free_order0_to_cache(node, buddy::Zone::of_frame(number), number)
+            != CacheFree::AlreadyFree
             || double_frees_refused() != refused + 1
         {
             return TestResult::Fail("the per-CPU cache accepted a frame it already held");
@@ -7756,7 +7834,7 @@ mod scale_tests {
         }
         let accepted_again = with_node_cache_bypassed(node, || {
             free_pages(pair, 0);
-            // The pair came from the Normal zone (`alloc_pages_on`).
+            // The pair came from the default zone (`alloc_pages_on`).
             let accepted = lock_zone(node, buddy::Zone::of_frame(buddy::frame_no(pair)))
                 .try_free_mt(buddy::frame_no(pair), 0, buddy::MigrateType::Unmovable);
             free_pages(second, 0);
