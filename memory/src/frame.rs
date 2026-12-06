@@ -6735,6 +6735,7 @@ narf_kernel_test::kernel_test_in!(
 /// 4. Assert the Dma32/order-8 failure counter grew across the drain
 ///    and the explicit check (a delta, not an absolute — other tests
 ///    may legitimately fail masked allocations too).
+///
 /// Everything held is freed before returning, on every path.
 #[cfg(feature = "kernel-test")]
 fn smoke_dma32_exhaustion_fragmented_shape() -> narf_kernel_test::TestResult {
