@@ -6537,16 +6537,20 @@ kernel_test_in!("net/route", smoke_route_lpm_specific_wins);
 fn smoke_route_default_fallback() -> TestResult {
     use crate::ipv4::Ipv4Addr;
     use crate::route::{Ipv4Net, Route};
-    use crate::route::{__reset_for_test, route_add, route_lookup_raw, Scope, TABLE_MAIN};
+    use crate::route::{
+        __reset_for_test, install_loopback_route, route_add, route_delete, route_lookup_raw, Scope,
+        TABLE_MAIN,
+    };
     use alloc::string::String;
 
     __reset_for_test();
+    let default_net = Ipv4Net {
+        addr: Ipv4Addr([0, 0, 0, 0]),
+        prefix_len: 0,
+    };
     route_add(Route {
         net_ns_id: 0,
-        dst: Ipv4Net {
-            addr: Ipv4Addr([0, 0, 0, 0]),
-            prefix_len: 0,
-        },
+        dst: default_net,
         gateway: Some(Ipv4Addr([10, 0, 2, 2])),
         iface: String::from("eth0"),
         src_hint: None,
@@ -6556,7 +6560,17 @@ fn smoke_route_default_fallback() -> TestResult {
         protocol: crate::route::RTPROT_KERNEL,
     });
 
-    let r = match route_lookup_raw(Ipv4Addr([8, 8, 8, 8])) {
+    let r = route_lookup_raw(Ipv4Addr([8, 8, 8, 8]));
+    let r2 = route_lookup_raw(Ipv4Addr([0, 0, 0, 0]));
+    // Leave no trace: the reset above removed the 127.0.0.0/8 connected
+    // route, and a 0.0.0.0/0 route matches EVERY address — leaving it
+    // behind reroutes the whole FIB for every later case in this image
+    // (it stranded `for_dst(127.0.0.1)` on eth0 once the loopback route
+    // was gone). Restore the loopback route and drop the default before
+    // any assertion returns, on every path out.
+    route_delete(default_net, "eth0", TABLE_MAIN);
+    install_loopback_route();
+    let r = match r {
         Some(r) => r,
         None => return TestResult::Fail("default route not found for 8.8.8.8"),
     };
@@ -6566,7 +6580,7 @@ fn smoke_route_default_fallback() -> TestResult {
     if r.gateway != Some(Ipv4Addr([10, 0, 2, 2])) {
         return TestResult::Fail("gateway mismatch on default route");
     }
-    let r2 = match route_lookup_raw(Ipv4Addr([0, 0, 0, 0])) {
+    let r2 = match r2 {
         Some(r) => r,
         None => return TestResult::Fail("no route for 0.0.0.0"),
     };
@@ -8609,6 +8623,54 @@ fn smoke_net_loopback_dst_does_not_egress_physical_nic() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net", smoke_net_loopback_dst_does_not_egress_physical_nic);
+
+/// Regression: a FIB reset must not strand loopback egress on the physical
+/// NIC. `smoke_route_default_fallback` flushes the whole table and leaves
+/// a 0.0.0.0/0 → eth0 default behind; re-adding lo's address (already
+/// present) used to return early without reinstalling the 127.0.0.0/8
+/// connected route, so `for_dst(127.0.0.1)` matched the stray default and
+/// returned eth0. Re-provisioning lo must restore the route.
+fn smoke_net_loopback_dst_survives_fib_reset() -> TestResult {
+    use crate::ipv4::Ipv4Addr;
+    use crate::route::{
+        __reset_for_test, install_loopback_route, route_add, route_delete, Ipv4Net, Route, Scope,
+        TABLE_MAIN,
+    };
+    ensure_test_loopback();
+    __reset_for_test();
+    let default_net = Ipv4Net {
+        addr: Ipv4Addr([0, 0, 0, 0]),
+        prefix_len: 0,
+    };
+    route_add(Route {
+        net_ns_id: 0,
+        dst: default_net,
+        gateway: Some(Ipv4Addr([10, 0, 2, 2])),
+        iface: alloc::string::String::from("eth0"),
+        src_hint: None,
+        metric: 100,
+        scope: Scope::Universe,
+        table: TABLE_MAIN,
+        protocol: crate::route::RTPROT_KERNEL,
+    });
+    // The address is already present: this must still restore the 127/8 route.
+    ensure_test_loopback();
+    let snap = crate::iface::for_dst([127, 0, 0, 1]);
+    // Leave no trace: drop the stray default; the loopback route stays.
+    route_delete(default_net, "eth0", TABLE_MAIN);
+    install_loopback_route();
+    let snap = match snap {
+        Some(s) => s,
+        None => return TestResult::Fail("for_dst(127.0.0.1) found no interface at all"),
+    };
+    if snap.name != "lo" {
+        return TestResult::Fail(
+            "127.0.0.1 would egress a non-loopback interface after a FIB reset",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net", smoke_net_loopback_dst_survives_fib_reset);
 
 /// The loopback reentrancy guard must be RELEASED after each transmit, and
 /// must be per-CPU rather than global.

@@ -460,15 +460,49 @@ pub(crate) fn update_connected_route(
     old: Option<Ipv4Addr>,
     new: Option<Ipv4Addr>,
 ) {
-    if old == new {
-        return;
-    }
     let dst = Ipv4Net {
         addr: address.network(),
         prefix_len: address.prefix_len,
     };
     let (table, scope) = connected_route_placement(iface_name);
     let mut routes = ROUTE_TABLE.lock();
+    if old == new {
+        // Re-adding an unchanged address normally finds its connected
+        // route already installed — but a FIB flush (route::__reset_for_test,
+        // or an RTM_DELROUTE of the prefix route) can remove the route
+        // while the address survives, and this is the only path that can
+        // put it back: the caller sees the address as already present. A
+        // flushed 127.0.0.0/8 left `for_dst(127.0.0.1)` matching a stray
+        // default route and egressing the physical NIC. Install the route
+        // when it is missing; an existing route — including one an
+        // administrator installed with its own prefsrc — is left alone.
+        if let Some(src) = new {
+            let missing = !routes.iter().any(|r| {
+                r.net_ns_id == ns
+                    && r.dst == dst
+                    && r.iface == iface_name
+                    && r.table == table
+                    && r.metric == 0
+            });
+            if missing {
+                insert_route(
+                    &mut routes,
+                    Route {
+                        net_ns_id: ns,
+                        dst,
+                        gateway: None,
+                        iface: String::from(iface_name),
+                        src_hint: Some(src),
+                        metric: 0,
+                        scope,
+                        table,
+                        protocol: RTPROT_KERNEL,
+                    },
+                );
+            }
+        }
+        return;
+    }
     if let Some(i) = routes.iter().position(|r| {
         r.net_ns_id == ns
             && r.dst == dst
