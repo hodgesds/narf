@@ -108,7 +108,7 @@ fn smoke_iwl_six_ghz_active_rnr_psc_native_tables_and_capability_namespaces() ->
             for capability in [false, true] {
                 let (mut hw, _, _) = native_model::station_model_for_format(
                     super::super::super::super::rx_rfh::CompletionFormat::Ax210,
-                );
+                )?;
                 let mut image = vec![0; 88];
                 image[4..8].copy_from_slice(
                     &super::super::super::super::IWL_TLV_UCODE_MAGIC.to_le_bytes(),

@@ -25,13 +25,13 @@ fn packet(group: u8, cmd: u8, payload: &[u8]) -> Packet {
 /// the registers outlive the transport (fields drop after `Drop::drop`).
 struct Model(Option<Hardware>, model::Firmware);
 impl Model {
-    fn new(format: rx_rfh::CompletionFormat, capabilities: &[usize]) -> Self {
-        let (mut hw, firmware, _trace) = model::station_model_for_format(format);
+    fn new(format: rx_rfh::CompletionFormat, capabilities: &[usize]) -> Result<Self, &'static str> {
+        let (mut hw, firmware, _trace) = model::station_model_for_format(format)?;
         hw.platform_facts =
             super::super::super::firmware_api::PlatformFacts::with(capabilities, &[], 0x4d);
-        Self(Some(hw), firmware)
+        Ok(Self(Some(hw), firmware))
     }
-    fn mvm(capabilities: &[usize]) -> Self {
+    fn mvm(capabilities: &[usize]) -> Result<Self, &'static str> {
         Self::new(rx_rfh::CompletionFormat::Ax210, capabilities)
     }
     fn hw(&mut self) -> &mut Hardware {
@@ -52,7 +52,9 @@ impl Drop for Model {
 /// path consumes thermal notifications, fails the transport on CT-kill and
 /// reports the hardware block exactly once.
 fn smoke_iwl_thermal_transport_ct_kill_reports_hard_block() -> TestResult {
-    let mut model = Model::mvm(&[74, 75, 76]);
+    let Ok(mut model) = Model::mvm(&[74, 75, 76]) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let hw = model.hw();
     if hw.radio_kill_changed().is_some()
         || hw.thermal_smps() != (super::super::super::smps::Mode::Automatic, false)
@@ -88,7 +90,9 @@ kernel_test_in!(
 /// the switch state is a hardware block independent of CT-kill, reported
 /// on each change.
 fn smoke_iwl_rfkill_switch_reports_hardware_block() -> TestResult {
-    let mut model = Model::mvm(&[]);
+    let Ok(mut model) = Model::mvm(&[]) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let hw = model.hw();
     hw.set_hw_rfkill(true);
     if !hw.radio_killed() || hw.radio_kill_changed() != Some(true) {
@@ -118,14 +122,18 @@ kernel_test_in!(
 /// SYSTEM_GROUP `RFI_DEACTIVATE_NOTIF`; mld has no handler; a notification
 /// shorter than its 4-byte reason is not consumed.
 fn smoke_iwl_rfi_deactivate_notification_is_mvm_only() -> TestResult {
-    let mut model = Model::mvm(&[]);
+    let Ok(mut model) = Model::mvm(&[]) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     if !model.hw().rfi_notification(&packet(2, 0xff, &[3, 0, 0, 0]))
         || model.hw().rfi_notification(&packet(2, 0xff, &[3]))
         || model.hw().rfi_notification(&packet(2, 0xfe, &[3, 0, 0, 0]))
     {
         return TestResult::Fail("mvm RFI_DEACTIVATE_NOTIF intake differs");
     }
-    let mut mld = Model::new(rx_rfh::CompletionFormat::Bz, &[]);
+    let Ok(mut mld) = Model::new(rx_rfh::CompletionFormat::Bz, &[]) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     if mld.hw().rfi_notification(&packet(2, 0xff, &[3, 0, 0, 0])) {
         return TestResult::Fail("mld consumed RFI_DEACTIVATE_NOTIF");
     }

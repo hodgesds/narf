@@ -13,18 +13,18 @@ struct Fixture {
     policy_db: Arc<narf_wireless::reg::db::Database>,
 }
 impl Fixture {
-    fn new(full: bool) -> Self {
+    fn new(full: bool) -> Result<Self, &'static str> {
         Self::new_inner(full, false)
     }
     /// The model device has no EHT PHY by default; tests for EHT-gated
     /// behavior build it with one. (`Arc::get_mut` cannot enable EHT
     /// after the fact: the device is built with `Arc::new_cyclic`, so
     /// its self-`Weak` always defeats `get_mut` — see #1863.)
-    fn new_with_eht(full: bool) -> Self {
+    fn new_with_eht(full: bool) -> Result<Self, &'static str> {
         Self::new_inner(full, true)
     }
-    fn new_inner(full: bool, eht: bool) -> Self {
-        let (mut hardware, firmware) = super::super::runtime::model::create(full);
+    fn new_inner(full: bool, eht: bool) -> Result<Self, &'static str> {
+        let (mut hardware, firmware) = super::super::runtime::model::create(full)?;
         let source = hardware.source_fence().unwrap();
         let (producer, consumer) = narf_ipc::channel();
         let mut consumers = core::array::from_fn(|_| None);
@@ -117,12 +117,12 @@ impl Fixture {
             rx: IrqSafeSpinLock::new(None),
             tx: core::array::from_fn(|_| IrqSafeSpinLock::new(None)),
         });
-        Self {
+        Ok(Self {
             device: Some(device),
             firmware,
             producer,
             policy_db,
-        }
+        })
     }
     fn enqueue(&mut self) {
         let mut bytes = alloc::vec![6; 16];
@@ -163,7 +163,9 @@ impl Drop for Fixture {
 }
 
 fn smoke_iwl_device_sync_credit_wait_drains_real_rfh_and_retries_original() -> TestResult {
-    let mut fixture = Fixture::new(true);
+    let Ok(mut fixture) = Fixture::new(true) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     fixture.enqueue();
     fixture.receive_data();
     let device = fixture.device.as_ref().unwrap();
@@ -201,7 +203,9 @@ kernel_test_in!(
 );
 
 fn smoke_iwl_device_disconnect_clears_pending_and_queued_native_tx() -> TestResult {
-    let mut fixture = Fixture::new(true);
+    let Ok(mut fixture) = Fixture::new(true) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     fixture.enqueue();
     fixture.enqueue();
     let device = fixture.device.as_ref().unwrap();
@@ -229,7 +233,9 @@ kernel_test_in!(
 );
 
 fn smoke_iwl_device_retained_eapol_waiter_drop_native_credit_and_receipt() -> TestResult {
-    let mut fixture = Fixture::new(true);
+    let Ok(mut fixture) = Fixture::new(true) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     fixture.enqueue();
     let device = fixture.device.as_ref().unwrap();
     device.state.try_lock().unwrap().connection = Some(Connection::secure_model());
@@ -306,7 +312,9 @@ kernel_test_in!(
 fn smoke_iwl_publication_revocation_and_missing_authority_leave_endpoints_private() -> TestResult {
     use narf_capabilities::{Cap, Grant};
     for revoked in [false, true] {
-        let fixture = Fixture::new(false);
+        let Ok(fixture) = Fixture::new(false) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let device = fixture.device.as_ref().unwrap();
         let before = device.state.try_lock().unwrap().tx[1]
             .as_ref()
@@ -349,7 +357,9 @@ kernel_test_in!(
 );
 
 fn smoke_iwl_duplicate_publication_rejected_before_endpoint_replacement() -> TestResult {
-    let fixture = Fixture::new(false);
+    let Ok(fixture) = Fixture::new(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let device = fixture.device.as_ref().unwrap();
     let before = device.state.try_lock().unwrap().tx[1]
         .as_ref()
@@ -376,7 +386,9 @@ kernel_test_in!(
 
 fn smoke_iwl_registry_revocation_after_staging_does_not_publish_endpoints() -> TestResult {
     use narf_capabilities::{Cap, Grant};
-    let fixture = Fixture::new(false);
+    let Ok(fixture) = Fixture::new(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let device = fixture.device.as_ref().unwrap();
     let authority = Cap::<narf_net::NetIface, Grant>::bootstrap();
     let original_tx = device.state.try_lock().unwrap().tx[1]
@@ -421,7 +433,9 @@ kernel_test_in!(
 );
 
 fn smoke_iwl_device_current_policy_closes_queued_tx_copied_rx_and_retains_stop() -> TestResult {
-    let mut fixture = Fixture::new(false);
+    let Ok(mut fixture) = Fixture::new(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     fixture.receive_data();
     let device = fixture.device.as_ref().unwrap().clone();
     let deliveries = device.step(None);
@@ -475,7 +489,9 @@ fn smoke_iwl_device_mld_capa_advertises_ttlm_negotiation_only() -> TestResult {
     // field (SAME), serviced by connection_ttlm.rs. Link reconfiguration
     // has no station path and stays unclaimed. `supports_mlo` keys off
     // `phy.eht`, so build the fixture device with an EHT PHY.
-    let fixture = Fixture::new_with_eht(false);
+    let Ok(fixture) = Fixture::new_with_eht(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let device = fixture.device.as_ref().unwrap();
     let caps = narf_wireless::WirelessNetIface::iftype_extended_capabilities(&**device);
     if caps.len() != 1 {
@@ -506,7 +522,9 @@ kernel_test_in!(
 /// `wiphy->rts_threshold` (mvm/mld have no firmware effect on these
 /// families); GET_WIPHY reports it, starting from cfg80211's "off".
 fn smoke_iwl_device_rts_threshold_retained() -> TestResult {
-    let fixture = Fixture::new(false);
+    let Ok(fixture) = Fixture::new(false) else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let device = fixture.device.as_ref().unwrap();
     if device.rts_threshold() != Some(u32::MAX) {
         return TestResult::Fail("RTS threshold does not start disabled");

@@ -18,7 +18,7 @@ fn smoke_iwl_native_stop_timeout_still_resets_and_disables_bme_but_pins_dma() ->
             rx_rfh::CompletionFormat::Ax210,
             rx_rfh::CompletionFormat::Bz,
         ] {
-            let (mut hardware, _firmware) = model::create_for_format(true, format);
+            let (mut hardware, _firmware) = model::create_for_format(true, format)?;
             let retained = model::retained(&hardware);
             // Model only: simulate ownership without programming any physical
             // device. Its uncompleted native queue allocations remain real.
@@ -68,7 +68,7 @@ fn smoke_iwl_native_stop_async_missing_ack_is_bounded_and_keeps_owned_queues() -
             rx_rfh::CompletionFormat::Ax210,
             rx_rfh::CompletionFormat::Bz,
         ] {
-            let (mut hardware, mut firmware) = model::create_for_format(true, format);
+            let (mut hardware, mut firmware) = model::create_for_format(true, format)?;
             let retained = model::retained(&hardware);
             let (register, request, reset) = if format == rx_rfh::CompletionFormat::Bz {
                 (super::super::regs::CSR_GP_CNTRL, 1 << 29, 1 << 31)

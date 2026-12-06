@@ -37,9 +37,9 @@ fn nvm() -> Nvm {
     Nvm::parse(4, &nvm).unwrap()
 }
 impl Fixture {
-    fn new() -> Self {
+    fn new() -> Result<Self, &'static str> {
         let (mut hardware, firmware, trace) =
-            runtime::model::station_model_for_format(rx_rfh::CompletionFormat::Qu);
+            runtime::model::station_model_for_format(rx_rfh::CompletionFormat::Qu)?;
         runtime::model::versions(
             &mut hardware,
             &[
@@ -48,7 +48,7 @@ impl Fixture {
             ],
         );
         let api = api();
-        Self {
+        Ok(Self {
             owner: Some(Owner {
                 hardware: alloc::boxed::Box::new(hardware),
                 firmware: vec![],
@@ -66,7 +66,7 @@ impl Fixture {
             }),
             firmware,
             trace,
-        }
+        })
     }
 }
 impl Drop for Fixture {
@@ -114,7 +114,9 @@ const COMMANDS: [(u8, u8); 9] = [
 ];
 
 fn smoke_iwl_mvm_inactive_phy_native_receipts_and_fenced_reuse() -> TestResult {
-    let mut f = Fixture::new();
+    let Ok(mut f) = Fixture::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = f.owner.as_mut().unwrap();
     {
         let mut operation = pin!(prepare(owner));
@@ -167,7 +169,9 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_inactive_phy_cancel_each_native_boundary_stays_closed() -> TestResult {
     for acknowledged in 0..=COMMANDS.len() + 1 {
-        let mut f = Fixture::new();
+        let Ok(mut f) = Fixture::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = f.owner.as_mut().unwrap();
         {
             let mut operation = pin!(prepare(owner));
@@ -227,7 +231,9 @@ kernel_test_in!(
 
 fn smoke_iwl_mvm_inactive_phy_policy_and_abi_fail_before_commands() -> TestResult {
     for case in 0..5 {
-        let mut f = Fixture::new();
+        let Ok(mut f) = Fixture::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let owner = f.owner.as_mut().unwrap();
         let mut domain = policy();
         match case {
@@ -356,7 +362,9 @@ kernel_test_in!(
 );
 
 fn smoke_iwl_mvm_native_rlc_v2_uses_source_explicit_command_id_version() -> TestResult {
-    let mut f = Fixture::new();
+    let Ok(mut f) = Fixture::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let owner = f.owner.as_mut().unwrap();
     let mut operation = pin!(prepare(owner));
     for (sequence, (command, group)) in COMMANDS.into_iter().enumerate() {

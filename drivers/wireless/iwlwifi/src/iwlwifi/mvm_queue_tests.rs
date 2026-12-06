@@ -32,9 +32,9 @@ pub(in crate::iwlwifi::mvm_boot) struct Fixture {
 }
 const _: () = assert!(core::mem::size_of::<Fixture>() <= 256);
 impl Fixture {
-    pub(in crate::iwlwifi::mvm_boot) fn new() -> Self {
+    pub(in crate::iwlwifi::mvm_boot) fn new() -> Result<Self, &'static str> {
         let (mut hardware, firmware, trace) =
-            runtime::model::station_model_for_format(rx_rfh::CompletionFormat::Qu);
+            runtime::model::station_model_for_format(rx_rfh::CompletionFormat::Qu)?;
         runtime::model::versions(&mut hardware, VERSIONS);
         let mut api = FirmwareApi::default();
         api.api_changes[1] = (1 << 24) | (1 << 15);
@@ -48,7 +48,7 @@ impl Fixture {
         bytes[16..20].copy_from_slice(&3u32.to_le_bytes());
         bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
         bytes[28] = 1;
-        Self {
+        Ok(Self {
             owner: Some(Box::new(Owner {
                 hardware: alloc::boxed::Box::new(hardware),
                 firmware: vec![],
@@ -78,7 +78,7 @@ impl Fixture {
             })),
             firmware,
             trace,
-        }
+        })
     }
     pub(in crate::iwlwifi::mvm_boot) fn prepare_peer(&mut self) -> Result<(), &'static str> {
         let owner = self.owner.as_mut().unwrap();
@@ -177,7 +177,7 @@ fn add_wire(observed: &runtime::model::Published, owned: (u64, u64)) -> bool {
 }
 
 fn composed(pointer: u16) -> Result<(), &'static str> {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::new()?;
     fixture.prepare_peer()?;
     fixture.prepare_queue()?;
     let native = fixture.trace.take().ok_or("missing native queue ADD DMA")?;
@@ -257,7 +257,7 @@ kernel_test_in!(
 );
 
 fn cancel(removing: bool) -> Result<(), &'static str> {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::new()?;
     fixture.prepare_peer()?;
     if removing {
         fixture.prepare_queue()?;
@@ -337,7 +337,7 @@ fn bad_allocations() -> Result<(), &'static str> {
     flagged[2] = 1;
     rejected.push(flagged.to_vec());
     for body in rejected {
-        let mut fixture = Fixture::new();
+        let mut fixture = Fixture::new()?;
         fixture.prepare_peer()?;
         let owner = fixture.owner.as_mut().unwrap();
         {
@@ -387,7 +387,7 @@ fn bad_removal() -> Result<(), &'static str> {
         failures.push((0x17, 5, 2, malformed.to_vec()));
     }
     for (command, group, sequence, payload) in failures {
-        let mut fixture = Fixture::new();
+        let mut fixture = Fixture::new()?;
         fixture.prepare_peer()?;
         fixture.prepare_queue()?;
         let owner = fixture.owner.as_mut().unwrap();
@@ -419,7 +419,7 @@ kernel_test_in!(
 );
 
 fn idle_fence() -> Result<(), &'static str> {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::new()?;
     fixture.prepare_peer()?;
     fixture.prepare_queue()?;
     let owner = fixture.owner.as_mut().unwrap();
@@ -465,7 +465,7 @@ fn metadata() -> Result<(), &'static str> {
         Some((3, 99)),
         Some((4, 2)),
     ] {
-        let mut fixture = Fixture::new();
+        let mut fixture = Fixture::new()?;
         fixture.prepare_peer()?;
         let owner = fixture.owner.as_mut().unwrap();
         let commands = version.map_or_else(alloc::vec::Vec::new, |(command, response)| {
@@ -492,7 +492,7 @@ fn metadata() -> Result<(), &'static str> {
     if parsed.api.versions(5, 0x17) != Some((3, 2)) {
         return Err("authored MVM table does not advertise native queue v3/response2");
     }
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::new()?;
     runtime::model::versions(
         &mut fixture.owner.as_mut().unwrap().hardware,
         parsed.api.commands,

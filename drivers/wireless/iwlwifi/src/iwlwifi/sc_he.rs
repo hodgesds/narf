@@ -534,7 +534,7 @@ mod tests {
         let parsed = super::super::parse_ucode(&image)
             .map_err(|_| "MLD hardware namespace fixture metadata")?;
         let (mut hw, _firmware, _trace) =
-            model::station_model_for_format(rx_rfh::CompletionFormat::Bz);
+            model::station_model_for_format(rx_rfh::CompletionFormat::Bz)?;
         let result = (|| {
             model::native_station_identity(&mut hw, case.did(), case.revision(), case.radio())?;
             model::firmware_profile(&mut hw, &parsed)?;

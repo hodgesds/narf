@@ -65,7 +65,7 @@ fn check(f: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
 fn smoke_iwl_native_source_binding_rejects_changed_copy_and_rebind() -> TestResult {
     check(|| {
         let (mut executable, pnvm) = inputs()?;
-        let (hw, firmware, trace) = model::station_model_for_format(CompletionFormat::Bz);
+        let (hw, firmware, trace) = model::station_model_for_format(CompletionFormat::Bz)?;
         let mut t = Transport {
             hardware: Some(hw),
             firmware,
@@ -114,7 +114,7 @@ fn smoke_iwl_native_executable_or_pnvm_revocation_pins_real_packet_dma_and_never
         ] {
             for which in 0..2 {
                 let (executable, pnvm) = inputs()?;
-                let (mut hw, firmware, trace) = model::station_model_for_format(format);
+                let (mut hw, firmware, trace) = model::station_model_for_format(format)?;
                 model::versions(&mut hw, &[0x17, 5, 3, 0]);
                 hw.bind_sources(&executable, Some(&pnvm))?;
                 let mut t = Transport {

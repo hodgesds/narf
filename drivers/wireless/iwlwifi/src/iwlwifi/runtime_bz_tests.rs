@@ -30,7 +30,7 @@ fn fixture(
     parsed: &ParsedUcode<'_>,
 ) -> Result<alloc::boxed::Box<Fixture>, &'static str> {
     let (mut hardware, mut firmware, trace) =
-        model::station_model_for_format(rx_rfh::CompletionFormat::Bz);
+        model::station_model_for_format(rx_rfh::CompletionFormat::Bz)?;
     model::native_station_identity(&mut hardware, case.did(), case.revision(), case.radio())?;
     model::firmware_profile(&mut hardware, parsed)?;
     for offset in [0x30, 0x34, 0x38, 0x3c] {

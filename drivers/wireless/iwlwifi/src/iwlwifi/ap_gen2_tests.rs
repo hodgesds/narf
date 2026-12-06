@@ -39,16 +39,16 @@ struct Fixture {
     trace: runtime::model::TxTrace,
 }
 impl Fixture {
-    fn new(ultra: bool) -> Self {
+    fn new(ultra: bool) -> Result<Self, &'static str> {
         let (mut hw, fw, trace) =
-            runtime::model::station_model_for_format(rx_rfh::CompletionFormat::Qu);
+            runtime::model::station_model_for_format(rx_rfh::CompletionFormat::Qu)?;
         runtime::model::versions(&mut hw, VERSIONS);
         hw.retain_gen2_ap_adapter(&api(ultra), &nvm());
-        Self {
+        Ok(Self {
             hw: Some(hw),
             fw,
             trace,
-        }
+        })
     }
 }
 impl Drop for Fixture {
@@ -107,7 +107,7 @@ fn run(
 }
 fn native_case() -> Result<(), &'static str> {
     for ultra in [false, true] {
-        let mut f = Fixture::new(ultra);
+        let mut f = Fixture::new(ultra)?;
         let hw = f.hw.as_mut().unwrap();
         if super::super::ap_session::supported(hw) {
             return Err("API77 codec facts opened incomplete AP admission");
