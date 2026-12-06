@@ -172,6 +172,15 @@
 //! (50 ms hold → BTN_LEFT), and scroll pulses (one BTN_BACK /
 //! BTN_FORWARD pulse pair per ±4 of accumulated `w == 2`
 //! delta, with no position on a scroll packet).
+//! A pad advertising `SYN_CAP_PASS_THROUGH` diverts
+//! pass-through packets to the serio pass-through port instead:
+//! the guest stick reassembles standard 3-byte packets and
+//! reports `REL_X`/`REL_Y` + buttons on the pad's second evdev
+//! node (Linux `synaptics_pass_pt_packet`); an Elantech v3/v4
+//! trackpoint packet reports on the Elantech trackpoint node
+//! instead (Linux `elantech_report_trackpoint`, see
+//! `elantech_trackpoint_caps`). See `trackpoint_evdev_caps`
+//! and the pass-through routing section below.
 //! On AGM pads (`SYN_CAP_ADV_GESTURE`) the `w == 2` packets feed
 //! the second-contact state and each SGM packet reports two
 //! semi-MT slots (Linux `synaptics_report_semi_mt_data`: min/max
@@ -553,6 +562,45 @@ static ALPS_DEV3_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
 /// workqueue deferral so no router lock is taken under the ALPS
 /// lock).
 static ALPS_DEV3_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Evdev device node for the pass-through guest (trackpoint).
+/// Registered in `init()` when the negotiated pad carries a
+/// Synaptics guest — a pad advertising `SYN_CAP_PASS_THROUGH`
+/// (Linux `synaptics_pt_create`). An Elantech stick does NOT
+/// ride this node: it has its own registration, see
+/// [`elantech_trackpoint_caps`].
+/// Mirrors the mouse node's statics above.
+static PT_EVDEV_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Evdev id of the registered trackpoint node, if any.
+static PT_EVDEV_ID: narf_lib::sync::IrqSafeSpinLock<Option<DeviceId>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Raw pointer cache for lock-free IRQ access to the
+/// trackpoint node.
+static PT_NODE_PTR: core::sync::atomic::AtomicPtr<DeviceNode> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The serio pass-through port (Linux `priv->pt_port` /
+/// `etd->tp_dev`): the guest's packet reassembly plus the
+/// open/activated/four-byte flags. Only ever taken on the
+/// IRQ/test feed path, so IRQ context is safe.
+static PT_PORT: narf_lib::sync::IrqSafeSpinLock<psmouse::Ps2Passthrough> =
+    narf_lib::sync::IrqSafeSpinLock::new(psmouse::Ps2Passthrough::new());
+
+/// Accumulated trackpoint deltas since the last
+/// `take_pt_rel_delta()`; mirrors `rel_dx_acc`/`rel_dy_acc`
+/// for the main mouse, kept separate so a fixture can tell
+/// stick motion from pad motion.
+static PT_REL_DX: AtomicI32 = AtomicI32::new(0);
+static PT_REL_DY: AtomicI32 = AtomicI32::new(0);
+
+/// Last reported trackpoint button bitmask (bit0=left,
+/// bit1=right, bit2=middle), so evdev `EV_KEY` events are
+/// emitted only on press/release edges — mirrors
+/// `State::prev_buttons` for the main mouse.
+static PT_PREV_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
 /// Elantech decode state (v3 head stash, v4 finger slots, v1
 /// jumpy-cursor counter). Only ever taken on the IRQ/test feed
@@ -1794,6 +1842,18 @@ pub unsafe fn init() -> Result<(), InitError> {
             *ALPS_DEV2_ID.lock() = Some(dev2_id);
         }
     }
+    // The pass-through guest (trackpoint) gets its own evdev
+    // node when the negotiated Synaptics pad carries one (Linux
+    // `synaptics_pt_create`); the port's child is a fixed
+    // 3-byte standard-protocol stick, open and activated from
+    // registration (`Ps2Passthrough::new`). An Elantech stick
+    // is registered separately below (`elantech_trackpoint_caps`).
+    if let Some(pt_caps) = trackpoint_evdev_caps() {
+        let (pt_id, pt_node) = ROUTER.register_device(pt_caps);
+        PT_NODE_PTR.store(Arc::as_ptr(&pt_node) as *mut DeviceNode, Ordering::Release);
+        *PT_EVDEV_NODE.lock() = Some(pt_node);
+        *PT_EVDEV_ID.lock() = Some(pt_id);
+    }
 
     // Second evdev node for the Elantech trackpoint (Linux
     // `elantech_setup_ps2` registers it only when the pad
@@ -2376,6 +2436,15 @@ pub(crate) fn resume() {
     STATE.prev_abs_py.store(i32::MIN, Ordering::Release);
     STATE.touch_pressed.store(false, Ordering::Release);
     STATE.syn_pkt_type.store(0, Ordering::Release);
+    // Same for the pass-through guest: a half-assembled guest
+    // packet and any held-button edge state are stale across
+    // suspend, exactly like the main mouse's phase/delta/button
+    // state above (the node registration itself survives unless
+    // the rescan below re-probes).
+    PT_PORT.lock().reset();
+    PT_REL_DX.store(0, Ordering::Release);
+    PT_REL_DY.store(0, Ordering::Release);
+    PT_PREV_BUTTONS.store(0, Ordering::Release);
     // A resume re-probes the device, so any pending recovery
     // request is stale — the fresh bring-up supersedes it.
     reset_recovery_state();
@@ -2419,6 +2488,52 @@ pub fn mouse_evdev_node() -> Option<Arc<DeviceNode>> {
     MOUSE_EVDEV_NODE.lock().clone()
 }
 
+/// Return the evdev `DeviceNode` for the pass-through guest
+/// (trackpoint) if registered.
+pub fn trackpoint_evdev_node() -> Option<Arc<DeviceNode>> {
+    PT_EVDEV_NODE.lock().clone()
+}
+
+/// The capability set for the pass-through guest's evdev node,
+/// when the negotiated Synaptics pad carries a stick — `None`
+/// otherwise. The node is the pad's second input device (Linux
+/// `synaptics_pt_create` registers the serio port whose child
+/// psmouse owns the input device): "TPPS/2 TrackPoint" (the
+/// generic guest name — NARF does not probe the guest, so no
+/// per-vendor name), phys `isa0060/serio1/input1`, product
+/// `0x000a` (`PSMOUSE_TRACKPOINT`, the value the standalone
+/// TrackPoint node already uses), `REL_X`/`REL_Y` +
+/// `BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE`, `POINTER` +
+/// `POINTING_STICK`.
+///
+/// An Elantech stick does NOT use this node: it is registered
+/// separately by [`elantech_trackpoint_caps`] ("ETPS/2 Elantech
+/// TrackPoint", product `0x000e`), so a pad never ends up with
+/// two nodes of the same identity.
+pub(crate) fn trackpoint_evdev_caps() -> Option<DeviceCaps> {
+    let proto = psmouse::protocol();
+    if proto != psmouse::PsmouseProtocol::SynapticsAbsolute
+        || !psmouse::syn_cap_pass_through(psmouse::synaptics_capabilities())
+    {
+        return None;
+    }
+    let mut caps = DeviceCaps::new();
+    caps.set_identity(
+        "TPPS/2 TrackPoint",
+        "isa0060/serio1/input1",
+        "",
+        narf_input::evdev::InputId::new(narf_input::evdev::bus::I8042, 0x0002, 0x000a, 0),
+    );
+    caps.add_prop(prop::POINTER);
+    caps.add_prop(prop::POINTING_STICK);
+    caps.add_rel(rel::REL_X);
+    caps.add_rel(rel::REL_Y);
+    caps.add_key(key::BTN_LEFT);
+    caps.add_key(key::BTN_RIGHT);
+    caps.add_key(key::BTN_MIDDLE);
+    Some(caps)
+}
+
 /// Unregister the stale mouse node (if any) and clear the probe
 /// state, so a fresh `init()` re-probes the AUX channel. Shared
 /// by `reprobe()` and the test hook below — this is the half of
@@ -2444,6 +2559,19 @@ fn drop_stale_registration() {
     *ALPS_DEV3_NODE.lock() = None;
     ALPS_DEV3_PTR.store(core::ptr::null_mut(), Ordering::Release);
     ALPS_DEV3_PENDING.store(false, Ordering::Release);
+    // The trackpoint node rides the same re-probe cycle: a fresh
+    // `init()` re-registers it when the renegotiated pad still
+    // carries a stick, and the port forgets any half-assembled
+    // guest packet with it.
+    if let Some(id) = PT_EVDEV_ID.lock().take() {
+        ROUTER.unregister_device(id);
+    }
+    *PT_EVDEV_NODE.lock() = None;
+    PT_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    PT_PORT.lock().reset();
+    PT_REL_DX.store(0, Ordering::Release);
+    PT_REL_DY.store(0, Ordering::Release);
+    PT_PREV_BUTTONS.store(0, Ordering::Release);
     // The trackpoint is a second registration on the same
     // channel; a stale one must go with the pad node, or a
     // re-probe would leave two trackpoint nodes behind.
@@ -2496,6 +2624,15 @@ pub fn __seed_mouse_registration_for_test(id: DeviceId, node: Arc<DeviceNode>) {
     MOUSE_NODE_PTR.store(Arc::as_ptr(&node) as *mut DeviceNode, Ordering::Release);
     *MOUSE_EVDEV_NODE.lock() = Some(node);
     *MOUSE_EVDEV_ID.lock() = Some(id);
+}
+
+/// Test hook: seed a trackpoint registration the way `init()`
+/// does (mirrors the mouse hook above).
+#[doc(hidden)]
+pub fn __seed_pt_registration_for_test(id: DeviceId, node: Arc<DeviceNode>) {
+    PT_NODE_PTR.store(Arc::as_ptr(&node) as *mut DeviceNode, Ordering::Release);
+    *PT_EVDEV_NODE.lock() = Some(node);
+    *PT_EVDEV_ID.lock() = Some(id);
 }
 
 /// Test hook: run exactly the unregister half of `reprobe()`.
@@ -2816,6 +2953,146 @@ fn dispatch_synaptics_scroll_pulses(
         });
         node.dispatch(EvdevEvent::syn_report(now));
     }
+}
+
+// ── Pass-through guest (trackpoint) routing ────────────────────────────────
+//
+// The guest behind the pad — the Synaptics serio pass-through
+// port's child — reports on the pad's second evdev node (see
+// [`trackpoint_evdev_caps`]) and on the legacy global ring (the
+// cursor pump's pointer channel, same as a relative mouse
+// packet). The Elantech stick is NOT a pass-through guest: it
+// reports on its own node ([`dispatch_elantech_trackpoint`]);
+// this section's Elantech half covers only the legacy ring +
+// the trackpoint delta accumulator.
+
+/// Dispatch one decoded trackpoint report to the legacy global
+/// ring, the trackpoint delta accumulator, and the trackpoint
+/// evdev node (a no-op when no node is registered). Button
+/// edges only, mirroring [`dispatch_packet_to_evdev`].
+fn dispatch_pt_relative(dx: i32, dy: i32, left: bool, right: bool, middle: bool) {
+    let mut buttons = PointerButtons::EMPTY;
+    if left {
+        buttons.insert(PointerButtons::LEFT);
+    }
+    if right {
+        buttons.insert(PointerButtons::RIGHT);
+    }
+    if middle {
+        buttons.insert(PointerButtons::MIDDLE);
+    }
+    PT_REL_DX.fetch_add(dx, Ordering::Relaxed);
+    PT_REL_DY.fetch_add(dy, Ordering::Relaxed);
+    let _ = push_global(InputEvent::Pointer(PointerEvent { dx, dy, buttons }));
+    let raw = PT_NODE_PTR.load(Ordering::Acquire);
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: same contract as `dispatch_packet_to_evdev` —
+    // the Arc is held alive in `PT_EVDEV_NODE`, so the pointee
+    // outlives this borrow. Non-null checked just above.
+    let node_ref: &DeviceNode = unsafe { &*raw };
+    let cur_btn = (if left { 0x01 } else { 0 })
+        | (if right { 0x02 } else { 0 })
+        | (if middle { 0x04 } else { 0 });
+    let prev_btn = PT_PREV_BUTTONS.swap(cur_btn, Ordering::AcqRel);
+    let changed = cur_btn ^ prev_btn;
+    let mut changes: [(u16, bool); 3] = [(0, false); 3];
+    let mut n = 0;
+    if changed & 0x01 != 0 {
+        changes[n] = (key::BTN_LEFT, cur_btn & 0x01 != 0);
+        n += 1;
+    }
+    if changed & 0x02 != 0 {
+        changes[n] = (key::BTN_RIGHT, cur_btn & 0x02 != 0);
+        n += 1;
+    }
+    if changed & 0x04 != 0 {
+        changes[n] = (key::BTN_MIDDLE, cur_btn & 0x04 != 0);
+        n += 1;
+    }
+    dispatch_pointer_wheel_to_node(node_ref, dx, dy, 0, 0, &changes[..n]);
+}
+
+/// Feed one byte forwarded from a Synaptics pass-through
+/// packet into the guest's packet reassembly; a completed
+/// 3-byte guest packet decodes as a standard relative packet
+/// (Linux: the serio child is a `psmouse` running the
+/// standard protocol handler).
+fn feed_pt_byte(byte: u8) {
+    let pkt = PT_PORT.lock().feed(byte);
+    let Some(pkt) = pkt else {
+        return;
+    };
+    let rel = psmouse::decode_standard_relative(&pkt);
+    dispatch_pt_relative(rel.dx, rel.dy, rel.left, rel.right, rel.middle);
+}
+
+/// Forward one diverted Synaptics pass-through packet to the
+/// guest (Linux `synaptics_pass_pt_packet`): byte 1 always,
+/// bytes 4 and 5 once the port is open and the child is
+/// activated. NARF's child is a fixed 3-byte standard-protocol
+/// stick, so the four-byte-client branch never engages here
+/// (see [`Ps2Passthrough`]).
+fn forward_synaptics_pt_packet(packet: &[u8; 6]) {
+    let port = *PT_PORT.lock();
+    let (bytes, len) = psmouse::synaptics_pt_forward(packet, port.open, port.activated, false);
+    for &b in bytes.iter().take(len) {
+        feed_pt_byte(b);
+    }
+}
+
+/// Report one Elantech v3/v4 trackpoint packet to the legacy
+/// global ring + the trackpoint delta accumulator (Linux
+/// `elantech_report_trackpoint`): the 9-bit decode +
+/// misreport guard live in
+/// [`psmouse::decode_elantech_trackpoint`]; a guarded packet
+/// reports nothing (Linux drops it without a sync). The evdev
+/// node half is NOT here — it is [`dispatch_elantech_trackpoint`]
+/// on the Elantech trackpoint node, called at the same sites —
+/// so a packet reaches exactly one node.
+fn report_elantech_trackpoint(packet: &[u8; 6]) {
+    let Some(tp) = psmouse::decode_elantech_trackpoint(packet) else {
+        return;
+    };
+    dispatch_pt_relative(tp.dx, tp.dy, tp.left, tp.right, tp.middle);
+}
+
+/// Test-only: accumulated trackpoint delta since the last
+/// call (mirrors `take_rel_delta` for the main mouse).
+pub fn take_pt_rel_delta() -> (i32, i32) {
+    (
+        PT_REL_DX.swap(0, Ordering::AcqRel),
+        PT_REL_DY.swap(0, Ordering::AcqRel),
+    )
+}
+
+/// Test-only: point the trackpoint dispatch at `node`
+/// (mirrors `__set_evdev_node_for_test` for the mouse node).
+/// The node is kept alive in `PT_EVDEV_NODE`; call
+/// `__reset_for_test` afterwards to release it.
+pub fn __set_pt_evdev_node_for_test(node: &Arc<DeviceNode>) {
+    PT_NODE_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
+    *PT_EVDEV_NODE.lock() = Some(node.clone());
+}
+
+/// Test-only: point the Elantech trackpoint dispatch at `node`
+/// (mirrors `__set_pt_evdev_node_for_test` for the
+/// pass-through guest). The node is kept alive in
+/// `ELANTECH_TP_NODE`; call `__reset_for_test` afterwards to
+/// release it.
+pub fn __set_elantech_tp_evdev_node_for_test(node: &Arc<DeviceNode>) {
+    ELANTECH_TP_NODE_PTR.store(Arc::as_ptr(node) as *mut DeviceNode, Ordering::Release);
+    *ELANTECH_TP_NODE.lock() = Some(node.clone());
+}
+
+/// Test-only: force the pass-through port's open / activated
+/// flags (lets fixtures exercise the forwarding gates without
+/// a device). Restored by `__reset_for_test`.
+pub fn set_pt_port_state_for_test(open: bool, activated: bool) {
+    let mut port = PT_PORT.lock();
+    port.open = open;
+    port.activated = activated;
 }
 
 /// Route a decoded Synaptics absolute packet to the evdev node
@@ -3341,6 +3618,19 @@ fn decode_absolute_packet() {
         pkt_type = psmouse::synaptics_detect_pkt_type(&buf);
         STATE.syn_pkt_type.store(pkt_type as u8, Ordering::Release);
     }
+    // Pass-through diversion (Linux `synaptics_process_byte`):
+    // a pad advertising the capability routes PT packets to
+    // the guest instead of decoding them as touchpad data.
+    // The packet still counts as full (the feed fn notes it
+    // after this returns, and the count below matches the
+    // AGM early-return shape).
+    if psmouse::syn_cap_pass_through(psmouse::synaptics_capabilities())
+        && psmouse::synaptics_is_pt_packet(&buf)
+    {
+        forward_synaptics_pt_packet(&buf);
+        narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let mut hw = match pkt_type {
         psmouse::SynapticsPktType::OldAbs => psmouse::decode_synaptics_oldabs(&buf),
         _ => psmouse::decode_synaptics_newabs(&buf),
@@ -3704,12 +3994,17 @@ fn feed_elantech_byte(byte: u8) {
                     match psmouse::elantech_packet_check_v3(&raw, info.crc_enabled) {
                         // Debounce packets are consumed, not bad
                         // data (Linux `elantech_process_byte`
-                        // returns `PSMOUSE_GOOD_DATA` for them);
-                        // trackpoint packets report on the second
-                        // evdev node (issue #2844).
+                        // returns `PSMOUSE_GOOD_DATA`).
                         psmouse::ElantechPacket::Debounce => return,
+                        // Trackpoint packets report on the second
+                        // evdev node (Linux
+                        // `elantech_report_trackpoint`, issue
+                        // #2844) and count as a full packet, like
+                        // every other consumed packet.
                         psmouse::ElantechPacket::Trackpoint => {
+                            report_elantech_trackpoint(&raw);
                             dispatch_elantech_trackpoint(&raw);
+                            narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
                             note_full_packet();
                             return;
                         }
@@ -3733,8 +4028,15 @@ fn feed_elantech_byte(byte: u8) {
                         info.samples_1,
                         info.has_trackpoint,
                     ) {
+                        // Trackpoint packets report on the second
+                        // evdev node (Linux
+                        // `elantech_report_trackpoint`, issue
+                        // #2844) and count as a full packet, like
+                        // every other consumed packet.
                         psmouse::ElantechPacket::Trackpoint => {
+                            report_elantech_trackpoint(&raw);
                             dispatch_elantech_trackpoint(&raw);
+                            narf_input::I8042_MOUSE_PACKET_COUNT.fetch_add(1, Ordering::Relaxed);
                             note_full_packet();
                             return;
                         }
@@ -4267,6 +4569,16 @@ pub fn __reset_for_test() {
     *ALPS_DEV3_NODE.lock() = None;
     *ALPS_DEV3_ID.lock() = None;
     ALPS_DEV3_PENDING.store(false, Ordering::Release);
+    // Same for the pass-through guest: a later packet test must
+    // not dispatch into a fixture trackpoint node, and the port
+    // forgets any half-assembled guest packet.
+    PT_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
+    *PT_EVDEV_NODE.lock() = None;
+    *PT_EVDEV_ID.lock() = None;
+    *PT_PORT.lock() = psmouse::Ps2Passthrough::new();
+    PT_REL_DX.store(0, Ordering::Release);
+    PT_REL_DY.store(0, Ordering::Release);
+    PT_PREV_BUTTONS.store(0, Ordering::Release);
     ELANTECH_TP_NODE_PTR.store(core::ptr::null_mut(), Ordering::Release);
     *ELANTECH_TP_NODE.lock() = None;
     *ELANTECH_TP_ID.lock() = None;
