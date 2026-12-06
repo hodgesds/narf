@@ -2064,7 +2064,7 @@ fn query_elantech_info<T: Ps2Transport>(
     // IC-body version (Linux `elantech_set_properties`): the
     // firmware-derived nibble, replaced by the ICBODY query on hw
     // v4 pads whose `pattern` is nonzero.
-    let ic_version_fw = ((fw_version & 0x0f0000) >> 16) as u32;
+    let ic_version_fw = (fw_version & 0x0f0000) >> 16;
     let pattern = if ic_version_fw == 0x0f && (fw_version & 0xff) <= 0x02 {
         (fw_version & 0xff) as u8
     } else {
