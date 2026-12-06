@@ -6950,16 +6950,16 @@ fn boot_userspace_init() {
         // /etc/os-release — the freedesktop os-release(5) identity file.
         // systemd (booting as PID 1) reads it at startup to name the OS in
         // its logs; a missing file makes `read_os_release_at` fail. VERSION_ID
-        // tracks the kernel's `uname -r` release (sys_uname reports 6.1.0-narf).
+        // tracks the kernel's `uname -r` release (sys_uname reports 7.0.0-narf).
         // Linux convention makes /etc/os-release a symlink to
         // ../usr/lib/os-release; NARF has no symlink-across-mount support here,
         // so it's a plain file at /etc/os-release and mirrored at
         // /usr/lib/os-release (below) for readers that consult that path.
         const ETC_OS_RELEASE: &[u8] = b"NAME=\"NARF\"\n\
-PRETTY_NAME=\"NARF 6.1.0-narf\"\n\
+PRETTY_NAME=\"NARF 7.0.0-narf\"\n\
 ID=narf\n\
-VERSION_ID=6.1.0\n\
-VERSION=\"6.1.0-narf\"\n\
+VERSION_ID=7.0.0\n\
+VERSION=\"7.0.0-narf\"\n\
 ANSI_COLOR=\"0;36\"\n\
 HOME_URL=\"https://github.com/dhodges-daniel/narf\"\n\
 BUG_REPORT_URL=\"https://github.com/dhodges-daniel/narf/issues\"\n";

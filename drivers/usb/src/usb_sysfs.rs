@@ -45,7 +45,7 @@ pub const USB_DEVICE_MAJOR: u32 = 189;
 
 /// The kernel release root hubs name themselves after. It mirrors the
 /// release `uname(2)` reports (`userspace::handlers::sys_uname::UTS_RELEASE`).
-pub const KERNEL_RELEASE: &str = "6.1.0-narf";
+pub const KERNEL_RELEASE: &str = "7.0.0-narf";
 /// `bcdDevice` of a root hub: `LINUX_VERSION_CODE`'s version and
 /// patch level.
 pub const ROOT_HUB_BCD_DEVICE: u16 = 0x0601;
