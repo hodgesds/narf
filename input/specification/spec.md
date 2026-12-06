@@ -102,6 +102,20 @@ All code is derived strictly from the references below.
   `BTN_TOOL_*TAP` finger-count keys; the emitter updates these on count changes
   and clears them on final release. Nodes without those capabilities, including
   touchscreens, receive no finger-tool events.
+- The ALPS PS/2 producer does not use the MT emitter's
+  integrated buttons: it passes `(false, false)` for the
+  frame's primary/secondary buttons and owns the pad +
+  trackstick button state itself — one shared level per
+  button, the OR of the pad source and the stick source
+  (Linux `alps_report_buttons`,
+  `drivers/input/mouse/alps.c` v7.4-rc5) — reporting
+  `BTN_LEFT`/`BTN_RIGHT`/`BTN_MIDDLE`/`BTN_FORWARD`/
+  `BTN_BACK` plus the v1/v2 `BTN_0..BTN_3` direction buttons
+  on change, and the v1/v2 wheel as `REL_WHEEL`. A synthetic
+  tap-and-drag lift frame reports position/pressure only,
+  never button edges. A separate trackstick evdev device is
+  out of scope here; the single node carries the merged
+  button level until that device lands.
 - `goodix`: clean-room GT911 codec. I²C address constants,
   status-byte decoder (buffer-ready / large-detect / have-key /
   4-bit touch count), TouchPoint parser (track-id + LE 16-bit
