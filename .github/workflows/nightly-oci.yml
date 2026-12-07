@@ -46,7 +46,7 @@ jobs:
     # take ~10-15 min on GHA's free runners) plus a TCG QEMU boot.
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache

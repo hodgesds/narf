@@ -18,7 +18,7 @@ runs:
   steps:
     - name: Cache QEMU ${{ inputs.version }}
       id: cache-qemu
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ~/qemu-install
         key: qemu-${{ inputs.version }}-${{ runner.os }}
