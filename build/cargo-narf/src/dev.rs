@@ -9039,6 +9039,14 @@ fn musl_demo_cmd(args: &MuslDemoArgs) -> Result<()> {
         // x87 + AVX state survives real user sched_yield switches, peer
         // register use, and CPU migration under the own-stack scheduler.
         ("fpu_preempt_smoke", "fpu-preempt-ok"),
+        // ZMM0-31 + opmask k1-k7 survive yield / migration / fork / signal
+        // delivery (#3108). The token is `fpu-zmm-preempt-done`: printed
+        // on success AND on the clean environment skip (a CPU without
+        // AVX-512 prints `fpu-zmm-preempt-skip` first), absent on any real
+        // failure — the case gates correctness wherever it runs and needs
+        // no AVX-512-capable QEMU in CI. A green CI run does not prove
+        // the ZMM path; the verdict is the run on the AMD 7600X host.
+        ("fpu_zmm_preempt_smoke", "fpu-zmm-preempt-done"),
         // procfs breadth: /proc/stat + fuller /proc/<pid>/status.
         ("procfs2_smoke", "procfs2-ok"),
         // NUMA sysfs: node online range + per-node SLIT distance rows.

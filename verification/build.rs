@@ -723,6 +723,7 @@ fn main() {
         "profloop_smoke",
         "preemptsched_smoke",
         "fpu_preempt_smoke",
+        "fpu_zmm_preempt_smoke",
         "procfs2_smoke",
         "pty_smoke",
         // Hand-rolled VirGL command stream through renderD128: surface +
