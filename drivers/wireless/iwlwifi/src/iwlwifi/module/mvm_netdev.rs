@@ -709,7 +709,11 @@ impl Radio {
             Ok(()) => Err(WirelessError::Busy),
             Err(error) => {
                 netdev::log(format_args!("association failed: {error}"));
-                Err(WirelessError::HardwareError)
+                if error == "iwlwifi DMA allocation failed" {
+                    Err(WirelessError::DmaAllocationFailed)
+                } else {
+                    Err(WirelessError::HardwareError)
+                }
             }
         }
     }

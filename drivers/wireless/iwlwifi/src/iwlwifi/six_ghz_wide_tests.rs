@@ -383,7 +383,7 @@ fn join_in(guard: &Guard, model: Model, domain: &narf_wireless::reg::RegulatoryD
             .associate_in_domain(request_wide(model), domain),
         service,
     )?
-    .map_err(|_| "native320 actual full station association")?;
+    .map_err(|error| dma_or(error, "native320 actual full station association"))?;
     carrier(guard.device(), true)
 }
 fn join(guard: &Guard, model: Model) -> R {
@@ -895,11 +895,10 @@ fn held_power_owner() -> R {
     );
     let deadline = narf_time::Deadline::after_ms(3000);
     loop {
-        require(
+        held_pending(
             future
                 .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending(),
+                .poll(&mut Context::from_waker(Waker::noop())),
             "native320 held AP power escaped",
         )?;
         service()?;

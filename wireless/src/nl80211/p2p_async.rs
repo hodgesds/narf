@@ -57,6 +57,7 @@ fn errno(error: crate::WirelessError) -> i32 {
     match error {
         crate::WirelessError::Timeout => 110,
         crate::WirelessError::HardwareError => 5,
+        crate::WirelessError::DmaAllocationFailed => 12,
         other => mlme_errno(other),
     }
 }

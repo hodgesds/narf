@@ -1843,7 +1843,11 @@ impl Device {
                     error
                 );
                 self.stop_locked(&mut state).await;
-                Err(WirelessError::HardwareError)
+                if error == "iwlwifi DMA allocation failed" {
+                    Err(WirelessError::DmaAllocationFailed)
+                } else {
+                    Err(WirelessError::HardwareError)
+                }
             }
         }
     }

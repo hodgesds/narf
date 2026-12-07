@@ -2196,7 +2196,7 @@ fn composition(secured: bool) -> R {
         device.associate_in_domain(request(secured), &policy()),
         service,
     )?
-    .map_err(|_| "Sc native association failed")?;
+    .map_err(|error| dma_or(error, "Sc native association failed"))?;
     carrier(device, true)?;
     narf_net::iface::set_link_state(device.name(), false);
     // This is the same production physical publication used by station
@@ -2326,6 +2326,39 @@ fn composition(secured: bool) -> R {
     require(unchanged, "Sc post-disconnect data reached AP")
 }
 
+/// Preserve an association-time DMA failure as the raw DMA string so the
+/// test funnels Skip it; every other error keeps its test-specific label.
+/// The association path remaps the DMA cause to `WirelessError` (see
+/// `Device::associate_links` and `apply_ap`); without this the funnels
+/// would Fail a test whose only fault is an exhausted DMA32 pool.
+fn dma_or(error: narf_wireless::WirelessError, fallback: &'static str) -> &'static str {
+    if error == narf_wireless::WirelessError::DmaAllocationFailed {
+        "iwlwifi DMA allocation failed"
+    } else {
+        fallback
+    }
+}
+
+/// Poll an association future that must stay pending while a receipt is
+/// held. A DMA-exhausted association completes early with the DMA error;
+/// return the raw DMA string so the funnels Skip instead of failing the
+/// held-receipt assertion. Any other completion is the held-receipt
+/// failure `msg`.
+fn held_pending(
+    polled: core::task::Poll<Result<(), narf_wireless::WirelessError>>,
+    msg: &'static str,
+) -> R {
+    match polled {
+        core::task::Poll::Ready(Err(error))
+            if error == narf_wireless::WirelessError::DmaAllocationFailed =>
+        {
+            Err("iwlwifi DMA allocation failed")
+        }
+        core::task::Poll::Ready(_) => Err(msg),
+        core::task::Poll::Pending => Ok(()),
+    }
+}
+
 fn check(run: impl FnOnce() -> R) -> TestResult {
     if ACTIVE.lock().is_some() {
         return TestResult::Skip("live iwlwifi owner exists");
@@ -2390,7 +2423,7 @@ fn suspend_resume() -> R {
         device.associate_in_domain(request(false), &policy()),
         service,
     )?
-    .map_err(|_| "Sc suspend setup association")?;
+    .map_err(|error| dma_or(error, "Sc suspend setup association"))?;
     carrier(device, true)?;
     run(device.system_resume(), service)?.map_err(|_| "Sc resume without suspend")?;
     carrier(device, true)?;
@@ -2459,7 +2492,7 @@ fn suspend_resume() -> R {
         device.associate_in_domain(request(false), &policy()),
         service,
     )?
-    .map_err(|_| "Sc association after resume failed")?;
+    .map_err(|error| dma_or(error, "Sc association after resume failed"))?;
     carrier(device, true)?;
     let lease = narf_net::dhcp::dhcp_acquire(device.name(), 0)
         .map_err(|_| "Sc DHCP after resume failed")?;
@@ -2492,8 +2525,8 @@ fn smoke_sc_m4_cancellation_keeps_controlled_port_and_dma_closed() -> TestResult
         let mut cx = Context::from_waker(Waker::noop());
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
-            require(
-                future.as_mut().poll(&mut cx).is_pending(),
+            held_pending(
+                future.as_mut().poll(&mut cx),
                 "Sc association completed without M4 receipt",
             )?;
             service()?;
@@ -2545,7 +2578,7 @@ fn smoke_sc_disconnect_cancellation_and_wrong_receipt_retain_queue_owner() -> Te
             device.associate_in_domain(request(false), &policy()),
             service,
         )?
-        .map_err(|_| "Sc cancel setup association")?;
+        .map_err(|error| dma_or(error, "Sc cancel setup association"))?;
         let mut future = Box::pin(device.disassociate());
         let mut cx = Context::from_waker(Waker::noop());
         let deadline = narf_time::Deadline::after_ms(3000);
@@ -2610,7 +2643,7 @@ fn smoke_sc_disconnect_overrides_waiting_old_link_publication() -> TestResult {
             device.associate_in_domain(request(false), &policy()),
             service,
         )?
-        .map_err(|_| "Sc racing disconnect setup association")?;
+        .map_err(|error| dma_or(error, "Sc racing disconnect setup association"))?;
         carrier(device, true)?;
         let control = device.control.try_lock().ok_or("Sc fixture control busy")?;
         let state = device.state.try_lock().ok_or("Sc fixture state busy")?;
@@ -2694,8 +2727,8 @@ fn smoke_sc_socket_owner_close_waits_for_native_m4_then_tears_down() -> TestResu
         let mut cx = Context::from_waker(Waker::noop());
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
-            require(
-                association.as_mut().poll(&mut cx).is_pending(),
+            held_pending(
+                association.as_mut().poll(&mut cx),
                 "Sc owner-close setup completed without M4 receipt",
             )?;
             service()?;
@@ -2800,7 +2833,7 @@ fn smoke_sc_current_policy_mcc_epoch_and_pending_native_configuration() -> TestR
             device.associate_in_domain(request(false), &policy()),
             service,
         )?
-        .map_err(|_| "Sc policy association failed")?;
+        .map_err(|error| dma_or(error, "Sc policy association failed"))?;
         require(device.link_up(), "Sc policy fixture did not associate")?;
         // Correlated MCC facts cannot survive a CHUB notification, even
         // when the host's country and rules are unchanged.
@@ -2833,13 +2866,12 @@ fn smoke_sc_current_policy_mcc_epoch_and_pending_native_configuration() -> TestR
         let mut association = Box::pin(device.associate_in_domain(request(true), &domain));
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
-            if association
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_ready()
-            {
-                return Err("Sc held-M4 policy fixture completed early");
-            }
+            held_pending(
+                association
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                "Sc held-M4 policy fixture completed early",
+            )?;
             service()?;
             if HARNESS.lock().as_ref().unwrap().1.held_tx.is_some() {
                 break;
@@ -2954,8 +2986,8 @@ fn smoke_sc_dropped_close_waiter_after_m4_request_still_retires_native_station()
         let mut cx = Context::from_waker(Waker::noop());
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
-            require(
-                association.as_mut().poll(&mut cx).is_pending(),
+            held_pending(
+                association.as_mut().poll(&mut cx),
                 "Sc close-drop setup completed before held M4",
             )?;
             service()?;

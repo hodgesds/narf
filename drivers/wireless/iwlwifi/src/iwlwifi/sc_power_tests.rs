@@ -13,7 +13,7 @@ fn associate(guard: &Guard) -> R {
             .associate_in_domain(request(false), &policy()),
         service,
     )?
-    .map_err(|_| "Sc native power fixture association")?;
+    .map_err(|error| dma_or(error, "Sc native power fixture association"))?;
     carrier(guard.device(), true)
 }
 fn tick() {

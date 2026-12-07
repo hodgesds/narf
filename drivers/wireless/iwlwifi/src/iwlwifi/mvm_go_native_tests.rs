@@ -26,14 +26,15 @@ fn start_go(f: &Fixture) -> Result<(), &'static str> {
         .h
         .device
         .start_ap_with_settings_async(&authority, wire::decorate(config), settings))?
-    .map_err(|_| "API77 GO tag9/native receipts")
+    .map_err(|error| dma_or(error, "API77 GO tag9/native receipts"))
 }
 #[inline(never)]
 fn keys(f: &Fixture) -> Result<(), &'static str> {
     let mut peer = station(false, true);
     peer.supported_rates = vec![12, 24, 48];
     let a = f.authority()?;
-    run(f.h.device.add_station_async(&a, peer))?.map_err(|_| "API77 GO OFDM peer")?;
+    run(f.h.device.add_station_async(&a, peer))?
+        .map_err(|error| dma_or(error, "API77 GO OFDM peer"))?;
     drop(a);
     f.key(0, TK)?;
     f.key(1, GTK)?;
@@ -43,12 +44,13 @@ fn keys(f: &Fixture) -> Result<(), &'static str> {
         .h
         .device
         .default_key_ap_async(&a, 1, false, true, false, false))?
-    .map_err(|_| "API77 GO actual GTK default")?;
+    .map_err(|error| dma_or(error, "API77 GO actual GTK default"))?;
     drop(a);
     let mut peer = station(true, true);
     peer.supported_rates = vec![12, 24, 48];
     let a = f.authority()?;
-    run(f.h.device.set_station_async(&a, peer))?.map_err(|_| "API77 GO current key/port")
+    run(f.h.device.set_station_async(&a, peer))?
+        .map_err(|error| dma_or(error, "API77 GO current key/port"))
 }
 fn notice(f: &Fixture, mac: u32, index: u8, active: bool) {
     f.h.actor
@@ -66,7 +68,8 @@ fn probe(f: &Fixture, index: Option<u8>) -> Result<(), &'static str> {
         no_cck: false,
     };
     let a = f.authority()?;
-    run(f.h.device.mgmt_tx_ap_async(&a, 77, request))?.map_err(|_| "API77 GO native probe TX9")?;
+    run(f.h.device.mgmt_tx_ap_async(&a, 77, request))?
+        .map_err(|error| dma_or(error, "API77 GO native probe TX9"))?;
     let frame = {
         f.h.actor
             .lock()
@@ -264,7 +267,7 @@ fn native_go_conversation(f: &Fixture) -> Result<(), &'static str> {
     )
 }
 fn smoke_iwl_p2p_go_gen2_tag9_actual_qu_noa_prefix_peer_key_data_and_stop() -> TestResult {
-    native_go().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+    verdict(native_go())
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/p2p/go/gen2",
@@ -292,7 +295,7 @@ fn wrong_purpose() -> Result<(), &'static str> {
 }
 fn smoke_iwl_p2p_go_gen2_rejects_ordinary_ap_qualification_without_native_promotion() -> TestResult
 {
-    wrong_purpose().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+    verdict(wrong_purpose())
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/p2p/go/gen2",
@@ -484,7 +487,7 @@ fn group_sequences(f: &Fixture) -> Result<(), &'static str> {
             no_cck: false,
         };
         run(f.h.device.mgmt_tx_ap_async(&a, 88, request))?
-            .map_err(|_| "API77 GO real host BIP TX")?;
+            .map_err(|error| dma_or(error, "API77 GO real host BIP TX"))?;
     }
     sequence(f, 4, 2)?;
     let frame = {

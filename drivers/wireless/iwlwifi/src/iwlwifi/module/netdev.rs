@@ -984,7 +984,11 @@ impl Radio {
             Err(error) => {
                 log(format_args!("association failed: {}", error));
                 let _ = self.stop_locked(&mut state).await;
-                Err(WirelessError::HardwareError)
+                if error == "iwlwifi DMA allocation failed" {
+                    Err(WirelessError::DmaAllocationFailed)
+                } else {
+                    Err(WirelessError::HardwareError)
+                }
             }
         }
     }
@@ -1101,7 +1105,11 @@ impl Radio {
             Err(error) => {
                 log(format_args!("roam failed: {}", error));
                 let _ = self.stop_locked(&mut state).await;
-                lost(WirelessError::HardwareError)
+                if error == "iwlwifi DMA allocation failed" {
+                    lost(WirelessError::DmaAllocationFailed)
+                } else {
+                    lost(WirelessError::HardwareError)
+                }
             }
         }
     }

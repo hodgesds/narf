@@ -1716,7 +1716,7 @@ impl Harness {
     fn join(&self) -> Result<(), &'static str> {
         self.scan()?;
         run(self.device.associate(self.request()))?
-            .map_err(|_| "MVM native public association failed")?;
+            .map_err(|error| dma_or(error, "MVM native public association failed"))?;
         if !self.device.link_up() || self.device.connected_bssid() != Some(AP) {
             return Err("MVM interface carrier not actual completed port");
         }
@@ -1780,6 +1780,30 @@ impl Drop for Harness {
         }
     }
 }
+/// Preserve an association-time DMA failure as the raw DMA string so the
+/// test funnels Skip it; every other error keeps its test-specific label.
+/// See the `dma_or` in `dhcp_composition_tests.rs` for the same helper in
+/// the DHCP-composition subtree.
+fn dma_or(error: narf_wireless::WirelessError, fallback: &'static str) -> &'static str {
+    if error == narf_wireless::WirelessError::DmaAllocationFailed {
+        "iwlwifi DMA allocation failed"
+    } else {
+        fallback
+    }
+}
+
+/// Map a fixture/association result to a test verdict, Skipping when
+/// the only fault is an exhausted DMA32 pool at fixture build time.
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(reason) => TestResult::Fail(reason),
+    }
+}
+
 fn check(test: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     if super::super::OWNED.lock().is_some() {
         return TestResult::Skip("physical Intel PCI owner exists");

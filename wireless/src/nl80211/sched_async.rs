@@ -19,6 +19,7 @@ fn errno(error: crate::WirelessError) -> i32 {
         crate::WirelessError::Timeout => 110,
         crate::WirelessError::InvalidArgs => EINVAL,
         crate::WirelessError::HardwareError => 5,
+        crate::WirelessError::DmaAllocationFailed => 12,
         crate::WirelessError::Denied => EPERM,
     }
 }

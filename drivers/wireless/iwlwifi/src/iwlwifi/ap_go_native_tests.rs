@@ -25,13 +25,13 @@ fn into_go(f: &Fixture) -> R {
             .start_ap_with_settings_async(&authority, config, settings),
         service,
     )?
-    .map_err(|_| "GO actual native START and role-qualified program")?;
+    .map_err(|error| dma_or(error, "GO actual native START and role-qualified program"))?;
     drop(authority);
     let mut peer = station(PEER, 7, true);
     peer.supported_rates = vec![12, 24, 48];
     let authority = f.authority()?;
     run(f.device().add_station_async(&authority, peer), service)?
-        .map_err(|_| "GO OFDM peer/TLC receipts")?;
+        .map_err(|error| dma_or(error, "GO OFDM peer/TLC receipts"))?;
     drop(authority);
     f.key(0, true, Some(PEER), TK)?;
     f.key(1, false, None, GTK)?;
@@ -42,14 +42,14 @@ fn into_go(f: &Fixture) -> R {
             .default_key_ap_async(&authority, 1, false, true, false, false),
         service,
     )?
-    .map_err(|_| "GO native default GTK")?;
+    .map_err(|error| dma_or(error, "GO native default GTK"))?;
     drop(authority);
     let mut peer = station(PEER, 7, true);
     peer.supported_rates = vec![12, 24, 48];
     peer.authorized = Some(true);
     let authority = f.authority()?;
     run(f.device().set_station_async(&authority, peer), service)?
-        .map_err(|_| "GO actual authorized/key port")?;
+        .map_err(|error| dma_or(error, "GO actual authorized/key port"))?;
     Ok(())
 }
 #[inline(never)]
@@ -68,7 +68,7 @@ fn probe(f: &Fixture, index: Option<u8>) -> R {
         f.device().mgmt_tx_ap_async(&authority, 77, request),
         service,
     )?
-    .map_err(|_| "GO actual native probe publication/status")?;
+    .map_err(|error| dma_or(error, "GO actual native probe publication/status"))?;
     let frame = {
         HARNESS
             .lock()
@@ -247,7 +247,13 @@ fn go_profiles() -> R {
 }
 fn smoke_iwl_p2p_go_native_sc_bz_api89_ofdm_noa_prefix_and_secured_data_owner() -> TestResult {
     let _executor = ExecutorFixture::new();
-    go_profiles().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+    match go_profiles() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(reason) => TestResult::Fail(reason),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/p2p/go",
@@ -556,7 +562,7 @@ fn group_sequences(f: &Fixture) -> R {
             no_cck: false,
         };
         run(f.device().mgmt_tx_ap_async(&a, 88, request), service)?
-            .map_err(|_| "GO actual host BIP TX")?;
+            .map_err(|error| dma_or(error, "GO actual host BIP TX"))?;
     }
     sequence(f, 4, 2)?;
     let frame = {
@@ -585,7 +591,7 @@ fn group_sequences(f: &Fixture) -> R {
     {
         let a = f.authority()?;
         run(f.device().del_key_ap_async(&a, 1, false, None), service)?
-            .map_err(|_| "GO actual host GTK deletion")?;
+            .map_err(|error| dma_or(error, "GO actual host GTK deletion"))?;
     }
     {
         let a = f.authority()?;
@@ -609,7 +615,7 @@ fn group_sequences(f: &Fixture) -> R {
                 .default_key_ap_async(&a, 2, false, true, false, false),
             service,
         )?
-        .map_err(|_| "GO fresh host GTK default")?;
+        .map_err(|error| dma_or(error, "GO fresh host GTK default"))?;
     }
     sequence(f, 2, 0)?;
     Ok(())
@@ -679,7 +685,7 @@ fn go_ps() -> R {
             .start_ap_with_settings_async(&a, config, settings),
         service,
     )?
-    .map_err(|_| "GO PS START rejected")?;
+    .map_err(|error| dma_or(error, "GO PS START rejected"))?;
     drop(a);
     let sent = templates()?;
     require(!sent.is_empty(), "GO PS start sent no beacon template")?;

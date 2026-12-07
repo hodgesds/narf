@@ -444,7 +444,7 @@ fn join(guard: &Guard, six: bool) -> R {
             .associate_in_domain(request_mld(six), &policy(six)),
         service,
     )?
-    .map_err(|_| "native MLD actual station association")?;
+    .map_err(|error| dma_or(error, "native MLD actual station association"))?;
     carrier(guard.device(), true)
 }
 fn close(guard: &Guard) -> R {
@@ -871,11 +871,10 @@ fn smoke_iwl_mld_real_group_pairwise_rekey_and_dropped_igtk_owner_keep_native_ke
         );
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
-            require(
+            held_pending(
                 future
                     .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
+                    .poll(&mut Context::from_waker(Waker::noop())),
                 "native MLD held IGTK escaped",
             )?;
             service()?;

@@ -422,8 +422,9 @@ impl DeferredReplySink for Source {
                 Callback::SetUnauthorized(authority) => {
                     let mut peer = station(PEER, 7, true);
                     peer.authorized = Some(false);
-                    run(device.set_station_async(&authority, peer), service)
-                        .and_then(|r| r.map_err(|_| "AP callback native SET authorization"))
+                    run(device.set_station_async(&authority, peer), service).and_then(|r| {
+                        r.map_err(|error| dma_or(error, "AP callback native SET authorization"))
+                    })
                 }
             };
             if let Err(error) = result {
@@ -530,7 +531,7 @@ impl Fixture {
                 .start_ap_with_settings_async(&authority, config, settings),
             service,
         )?
-        .map_err(|_| "AP native START receipts")?;
+        .map_err(|error| dma_or(error, "AP native START receipts"))?;
         require(
             self.device().link_up(),
             "AP carrier before actual native beacon receipt",
@@ -543,7 +544,7 @@ impl Fixture {
                 .add_station_async(&authority, station(mac, aid, secure)),
             service,
         )?
-        .map_err(|_| "AP native client receipts")
+        .map_err(|error| dma_or(error, "AP native client receipts"))
     }
     fn key(&self, id: u8, pairwise: bool, peer: Option<[u8; 6]>, bytes: [u8; 16]) -> R {
         let authority = self.authority()?;
@@ -561,7 +562,7 @@ impl Fixture {
             default_mgmt: id >= 4,
         });
         run(self.device().add_key_ap_async(&authority, key), service)?
-            .map_err(|_| "AP exact native key receipt")
+            .map_err(|error| dma_or(error, "AP exact native key receipt"))
     }
 }
 impl Drop for Fixture {
@@ -732,7 +733,7 @@ fn authorize(f: &Fixture) -> R {
     let mut peer = station(PEER, 7, true);
     peer.authorized = Some(true);
     run(f.device().set_station_async(&authority, peer), service)?
-        .map_err(|_| "AP authorized port lacks exact keys")
+        .map_err(|error| dma_or(error, "AP authorized port lacks exact keys"))
 }
 fn secure(f: &Fixture) -> R {
     f.start(true)?;
@@ -746,7 +747,7 @@ fn secure(f: &Fixture) -> R {
             .default_key_ap_async(&authority, 1, false, true, false, false),
         service,
     )?
-    .map_err(|_| "AP default GTK selection")?;
+    .map_err(|error| dma_or(error, "AP default GTK selection"))?;
     drop(authority);
     authorize(f)
 }
@@ -760,7 +761,7 @@ fn deleted_defaults(f: &Fixture, received: &[u8]) -> R {
                 f.device().del_key_ap_async(&authority, id, false, None),
                 service,
             )?
-            .map_err(|_| "AP actual group delete receipt")?;
+            .map_err(|error| dma_or(error, "AP actual group delete receipt"))?;
         }
         let commands = HARNESS.lock().as_ref().unwrap().1.commands.len();
         {
@@ -849,7 +850,7 @@ fn deleted_defaults(f: &Fixture, received: &[u8]) -> R {
                 ),
                 service,
             )?
-            .map_err(|_| "AP fresh installed replacement default")?;
+            .map_err(|error| dma_or(error, "AP fresh installed replacement default"))?;
         }
         authorize(f)?;
         flush()?;
@@ -901,7 +902,7 @@ fn preauthentication_flow() -> R {
                     .start_ap_with_settings_async(&authority, config, settings),
                 service,
             )?
-            .map_err(|_| "AP preauth actual START")?;
+            .map_err(|error| dma_or(error, "AP preauth actual START"))?;
         }
         f.add(PEER, 7, true)?;
         let tx_before = HARNESS
@@ -957,7 +958,7 @@ fn preauthentication_flow() -> R {
                     .default_key_ap_async(&authority, 1, false, true, false, false),
                 service,
             )?
-            .map_err(|_| "AP preauth actual default GTK")?;
+            .map_err(|error| dma_or(error, "AP preauth actual default GTK"))?;
         }
         require(
             preauth_tx(&f, false)?.is_err() && preauth_tx(&f, true)?.is_err(),
@@ -1101,7 +1102,7 @@ fn authorization_copy_epoch(f: &Fixture) -> R {
         let mut peer = station(PEER, 7, true);
         peer.authorized = Some(false);
         run(f.device().set_station_async(&authority, peer), service)?
-            .map_err(|_| "AP actual deauthorization transition")?;
+            .map_err(|error| dma_or(error, "AP actual deauthorization transition"))?;
     }
     let mut callbacks = 0;
     f.device().dispatch_with(copied, |_| callbacks += 1);
@@ -1261,7 +1262,7 @@ fn native_loss_epoch(f: &Fixture) -> R {
             f.device().del_key_ap_async(&authority, 0, true, Some(PEER)),
             service,
         )?
-        .map_err(|_| "AP native exact PTK deletion")?;
+        .map_err(|error| dma_or(error, "AP native exact PTK deletion"))?;
     }
     f.key(0, true, Some(PEER), [0x3a; 16])?;
     inject_uplink(14, true, true, 2, 1, 0x88b5)?;
@@ -1409,7 +1410,7 @@ fn smoke_iwl_native_ap_secure_ports_native_key_roles_replay_and_pmf_bip() -> Tes
                     .default_key_ap_async(&authority, 1, false, true, false, false),
                 service,
             )?
-            .map_err(|_| "AP actual default GTK")?;
+            .map_err(|error| dma_or(error, "AP actual default GTK"))?;
         }
         authorize(&f)?;
         f.device()
@@ -1461,7 +1462,13 @@ fn smoke_iwl_native_ap_secure_ports_native_key_roles_replay_and_pmf_bip() -> Tes
                 run(
                     f.device().mgmt_tx_ap_async(&authority, 17, request),
                     service,
-                )? == Ok(false),
+                )?
+                .map_err(|error| {
+                    dma_or(
+                        error,
+                        "AP broadcast robust management falsely reported peer ACK",
+                    )
+                }) == Ok(false),
                 "AP broadcast robust management falsely reported peer ACK",
             )?;
         }
@@ -1612,6 +1619,15 @@ fn add_open_with_prefix(f: &Fixture) -> R {
             .add_station_async(&authority, station(PEER, 7, false)),
     );
     let mut cx = Context::from_waker(Waker::noop());
+    // A DMA-exhausted ADD_STA completes at the first poll instead of waiting
+    // for the held TLC receipt; return the DMA string so the funnels Skip
+    // instead of re-polling a completed future.
+    if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+        return Err(match result {
+            Ok(_) => "AP native client receipts",
+            Err(error) => dma_or(error, "AP native client receipts"),
+        });
+    }
     run(
         core::future::poll_fn(|_| {
             let _ = future.as_mut().poll(&mut cx);
@@ -1648,7 +1664,7 @@ fn add_open_with_prefix(f: &Fixture) -> R {
             .ok_or("AP held Open TLC command identity")?;
         wire.firmware.inject(cmd, group, sequence, &response);
     }
-    run(future, service)?.map_err(|_| "AP native client receipts")?;
+    run(future, service)?.map_err(|error| dma_or(error, "AP native client receipts"))?;
     flush()?;
     let crossed_add = HARNESS.lock().as_ref().unwrap().1.received.contains(&input);
     require(
@@ -1748,6 +1764,17 @@ fn smoke_iwl_native_ap_held_beacon_source_and_dropped_waiter_retire_without_new_
                     .start_ap_with_settings_async(&authority, cfg, settings),
             );
             let mut cx = Context::from_waker(Waker::noop());
+            // A DMA-exhausted START completes at the first poll instead of waiting
+            // for the held beacon receipt; return the DMA string so the funnels Skip
+            // instead of re-polling a completed future.
+            if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                return Err(match result {
+                    Ok(_) => "AP held actual beacon receipt did not hold carrier",
+                    Err(error) => {
+                        dma_or(error, "AP held actual beacon receipt did not hold carrier")
+                    }
+                });
+            }
             run(
                 core::future::poll_fn(|_| {
                     let _ = future.as_mut().poll(&mut cx);
@@ -1823,7 +1850,7 @@ fn smoke_iwl_native_ap_early_group_metadata_needs_original_sources_and_key_recei
                         .default_key_ap_async(&authority, 1, false, true, false, false),
                     service,
                 )?
-                .map_err(|_| "AP early default-choice metadata")?;
+                .map_err(|error| dma_or(error, "AP early default-choice metadata"))?;
             }
             let native_keys = HARNESS
                 .lock()
@@ -1857,6 +1884,15 @@ fn smoke_iwl_native_ap_early_group_metadata_needs_original_sources_and_key_recei
                     .start_ap_with_settings_async(&authority, config, settings),
             );
             let mut cx = Context::from_waker(Waker::noop());
+            // A DMA-exhausted START completes at the first poll instead of waiting
+            // for the held key receipt; return the DMA string so the funnels Skip
+            // instead of re-polling a completed future.
+            if let Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                return Err(match result {
+                    Ok(_) => "AP early group keys did not finish native START",
+                    Err(error) => dma_or(error, "AP early group keys did not finish native START"),
+                });
+            }
             run(
                 core::future::poll_fn(|_| {
                     let _ = future.as_mut().poll(&mut cx);
@@ -1924,8 +1960,9 @@ fn smoke_iwl_native_ap_early_group_metadata_needs_original_sources_and_key_recei
                         wire.held.take().ok_or("AP held key command identity")?;
                     wire.firmware.inject(cmd, group, seq, &response);
                 }
-                run(future, service)?
-                    .map_err(|_| "AP early group keys did not finish native START")?;
+                run(future, service)?.map_err(|error| {
+                    dma_or(error, "AP early group keys did not finish native START")
+                })?;
                 let state = f
                     .device()
                     .state

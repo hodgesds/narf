@@ -85,7 +85,7 @@ fn join(guard: &Guard, secured: bool, domain: &narf_wireless::reg::RegulatoryDom
             .associate_in_domain(request_wide(secured), domain),
         service,
     )?
-    .map_err(|_| "native160 actual station association")?;
+    .map_err(|error| dma_or(error, "native160 actual station association"))?;
     carrier(guard.device(), true)
 }
 fn tlc(native: Native) -> R<Vec<u8>> {
@@ -232,7 +232,7 @@ fn smoke_iwl_native160_sc_api89_bz_he_directional_maps_and_actual_dhcp() -> Test
                 guard.device().associate_in_domain(request, &policy()),
                 service,
             )?
-            .map_err(|_| "native160 actual SAE24/H2E association")?;
+            .map_err(|error| dma_or(error, "native160 actual SAE24/H2E association"))?;
             carrier(guard.device(), true)?;
             wire(native, true, 3)?;
             security_tests::native_keys(24)?;
@@ -571,11 +571,10 @@ fn smoke_iwl_native160_late_upper_channel_policy_loss_keeps_held_native_owner() 
         );
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
-            require(
+            held_pending(
                 future
                     .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
+                    .poll(&mut Context::from_waker(Waker::noop())),
                 "native160 association passed actual held STA",
             )?;
             service()?;

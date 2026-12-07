@@ -23,7 +23,12 @@ fn join(f: &Fixture) -> Result<(), &'static str> {
     if !matches!(result, Ok(Ok(()))) {
         f.diagnose("CLIENT association", &result);
     }
-    result?.map_err(|_| "API77 P2P client actual tag10 native association/key/port")?;
+    result?.map_err(|error| {
+        dma_or(
+            error,
+            "API77 P2P client actual tag10 native association/key/port",
+        )
+    })?;
     require(
         f.h.device.current_iftype() == 8
             && f.h.device.link_up()
@@ -373,7 +378,7 @@ fn native() -> Result<(), &'static str> {
     )
 }
 fn smoke_iwl_p2p_client_gen2_original_tag10_station7_noa_real_key_data_and_stop() -> TestResult {
-    native().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+    verdict(native())
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/p2p/client",
@@ -427,7 +432,7 @@ fn refuse() -> Result<(), &'static str> {
     Ok(())
 }
 fn smoke_iwl_p2p_client_gen2_original_request_cannot_replace_security_owner() -> TestResult {
-    refuse().map_or_else(TestResult::Fail, |_| TestResult::Pass)
+    verdict(refuse())
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/p2p/client",

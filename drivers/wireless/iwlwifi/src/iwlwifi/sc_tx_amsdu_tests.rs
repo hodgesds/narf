@@ -70,7 +70,7 @@ pub(super) fn ready(guard: &Guard, phy: PhyModel, secured: bool) -> R {
         guard.device().associate_in_domain(req, &he_tests::policy()),
         service,
     )?
-    .map_err(|_| "Sc TX native association")?;
+    .map_err(|error| dma_or(error, "Sc TX native association"))?;
     carrier(guard.device(), true)
 }
 fn until(mut done: impl FnMut() -> bool) -> R {
