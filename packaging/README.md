@@ -7,7 +7,8 @@ for source builds, firmware selection, encrypted root, and manual installation.
 
 Packages own `/boot/narf-kernel-<version>` (including the legacy-BIOS GRUB
 copy), `/usr/lib/narf/uefi/` (EFI image, matching extracted kernel, version,
-architecture, hashes and bundle manifest), `/usr/bin/narf-uefi`, and
+architecture, hashes and bundle manifest), `/usr/lib/narf/modules/<version>/`
+(the release loadable-module set), `/usr/bin/narf-uefi`, and
 `/etc/grub.d/42_narf`. The x86 EFI image embeds the exact stripped kernel,
 CPIO archive, and command line in a versioned `.narf` section. The builder and
 installer verify all three SHA-256 hashes; `native-efi.py` can inspect/extract
@@ -194,7 +195,33 @@ release tag.
 The GitHub release workflow validates an existing signed `v*` tag,
 boots the ISO through OVMF, rebuilds the publishable non-smoke ISO,
 and builds packages in distribution containers. It uploads the ISO,
-its checksum, and packages only after all jobs succeed.
+its checksum, packages, and the per-architecture `.ko` sets
+(`release-modules-x86_64`, `release-modules-aarch64`) only after all
+jobs succeed.
+
+## Release kernel modules
+
+From v7.0.0, the release build ships a loadable-module set alongside
+the built-in kernel: 18 drivers with real in-module datapaths per
+architecture (wireless ath9k/ath10k/ath11k/iwlwifi/mt76/brcm/rtw/rtl,
+wired e1000/igc/aqc1xx/mlx4/realtek, NVMe, USB ftdi/storage, platform
+thinkpad-led/audio-micmute). GPU drivers have no loadable form yet, and
+28 registration-only crates are excluded.
+
+The kernel job builds the set with `cargo narf build build-module` and
+uploads `release-modules-x86_64` / `release-modules-aarch64`. The
+packages job passes them to `build-release.sh --modules-dir`, which
+stages them under `/usr/lib/narf/modules/<version>/` in every package
+format and fails the build if the directory is missing or empty. The
+publish job downloads the sets into the release assets as flat files,
+covered by the consolidated `SHA256SUMS`.
+
+The x86_64 release EFI image also carries the set in its initramfs and
+autoloads it (`modules_load=` in the embedded command line). aarch64
+release images carry no initramfs, so the aarch64 set ships via
+packages and release assets only. The packaged and asset `.ko` files
+are built without a `--kernel-abi` stamp; loader acceptance against
+the release kernel is first-tag verification.
 
 ## Crate version pull requests
 

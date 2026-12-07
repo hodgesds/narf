@@ -81,7 +81,7 @@ Two things to know before you start:
 | Plasma desktop on the native AMDGPU path | Native desktop checkpoint reached 2026-12-04; broader desktop qualification remains open |
 | CachyOS Limine, systemd-boot, or rEFInd | Implemented through native registration, BLS, or EFI discovery |
 | Signed native package with Secure Boot enabled | Implemented; enforcement is OVMF-gated, physical firmware validation pending |
-| Loadable kernel modules (`.ko`) in a release build | Not yet — no release has been published. Build modules with `cargo narf build build-module` |
+| Loadable kernel modules (`.ko`) in a release build | Implemented in the v7.0.0 release build: an 18-module set ships in the x86_64 initramfs (autoloaded), in packages under `/usr/lib/narf/modules/<version>/`, and as release assets; aarch64 ships via packages and assets only. No release has been published yet, so the first tagged release is the end-to-end test. |
 
 In this guide, **supported** means the exact workflow has a repeatable
 end-to-end acceptance test. **Implemented** means the relevant code exists
@@ -1104,10 +1104,11 @@ proving NARF's cross-domain security properties. See
 - **Command line is build-time.** EFI load options and boot-manager
   `options` lines do not override the embedded command line. Rebuild
   and replace the EFI file to change it.
-- **No release packages or release modules yet.** No NARF release has
-  been tagged or published, so there is nothing to download. Build
-  packages locally, and build modules with
-  `cargo narf build build-module`.
+- **No release packages or release modules to download yet.** No NARF
+  release has been tagged or published, so there is still nothing to
+  download. From v7.0.0 the release ships packages and an 18-module
+  `.ko` set; until then, build packages locally, and build modules
+  with `cargo narf build build-module`.
 - **Wi-Fi download throughput on ath11k is under investigation**
   (issue #2900). Use wired Ethernet for first boots.
 - **Native AMDGPU display is on by default** for Phoenix/HawkPoint

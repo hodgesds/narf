@@ -78,6 +78,30 @@ generated archive; it cannot be combined with firmware globs or composed
 modules. The canonical ELF remains available for debugging; the embedded
 copy has non-loadable symbol/debug sections stripped.
 
+## Release kernel modules
+
+From v7.0.0, the release EFI image (x86_64) carries a loadable-module
+set in its initramfs and autoloads it at boot. The set is 18 drivers
+with real in-module datapaths: wireless ath9k, ath10k, ath11k, iwlwifi,
+mt76, brcm, rtw, rtl; wired e1000, igc, aqc1xx, mlx4, realtek; NVMe;
+USB ftdi and usb-storage; platform thinkpad-led and audio-micmute. The
+kernel itself stays built-in; the modules ship alongside it. GPU
+drivers have no loadable form yet.
+
+The modules are unsigned — the release image is built with
+`--allow-unsigned-modules` — and the initramfs copies are ABI-stamped
+for the release kernel. The embedded command line gains a
+`modules_load=` list, so the drivers load before PCI probing. aarch64
+release images carry no initramfs and autoload no modules; the aarch64
+set ships in the packages and the release assets only.
+
+The same `.ko` files are published as flat per-architecture files with
+the release assets, and installed packages stage them under
+`/usr/lib/narf/modules/<version>/`. Those packaged and asset copies
+are built without a `--kernel-abi` stamp, so whether the loader
+accepts them against the release kernel is first-tag verification, not
+yet proven.
+
 ## Boot configuration and firmware
 
 The default embedded command line is `narf.disks=all`: normal boots use
