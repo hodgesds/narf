@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Host-only definitions for the arch hooks the UEFI-loader test
-//! binary links against (#3095).
+//! Definitions for the arch hooks the UEFI-loader test binary and
+//! firmware link against (#3095, #3124).
 //!
 //! On a kernel target `arch/src/lib.rs` defines the `#[no_mangle]`
 //! `narf_arch_cpu_id` / `narf_arch_current_domain` hooks (the
@@ -30,9 +30,16 @@
 //! technique as `drivers/usb/src/host_test_shims.rs`, #2139/#2150).
 //!
 //! This module supplies inert stand-ins so the link succeeds. It is
-//! test-only (`#[cfg(test)]` in `main.rs`): it is never compiled into
-//! the UEFI loader firmware, so it cannot collide with `arch`'s
-//! definitions at kernel link time, and it changes no production
+//! compiled into the host test binary and into the UEFI loader
+//! firmware (`#[cfg(any(test, target_os = "uefi"))]` in `main.rs`).
+//! The firmware leg needs it too: the aarch64 loader calls
+//! `narf-firmware-fdt` writer functions, so `narf-lib` is live in the
+//! firmware link, and the `#[used]` test registry keeps the smoke
+//! functions that call these hooks — without this module the aarch64
+//! iso-boot link fails with undefined `narf_arch_cpu_id` /
+//! `narf_arch_current_domain` (#3124). It cannot collide with `arch`'s
+//! definitions: the loader never links `narf-arch`, so these are the
+//! only definitions in the firmware link, and it changes no production
 //! behavior. Values mirror the Stage-2 single-CPU behavior `arch`
 //! reports — CPU id 0 (BSP; `arch/src/lib.rs::narf_arch_cpu_id`) and
 //! domain 0 (`DomainId::FRAME`, the initial `CURRENT_DOMAIN` value
@@ -41,9 +48,9 @@
 //! (`lib/src/percpu.rs::narf_arch_cpu_id_hook`,
 //! `lib/src/assert.rs::current_domain`).
 //!
-//! None of the loader unit tests execute the referencing paths (they
-//! are `narf-lib` smokes the loader tests never call); the
-//! definitions exist only to satisfy the linker.
+//! Neither the loader unit tests nor the firmware execute the
+//! referencing paths (they are `narf-lib` smokes the loader never
+//! calls); the definitions exist only to satisfy the linker.
 
 #![allow(dead_code)]
 
