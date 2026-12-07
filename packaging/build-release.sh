@@ -13,6 +13,7 @@ usage: packaging/build-release.sh --version VERSION
        [--uefi-loader FILE] [--limine-efi FILE] [--limine-tool FILE]
        [--cmdline TEXT] [--initramfs FILE]
        [--secure-boot-key FILE --secure-boot-cert FILE]
+       [--modules-dir DIR]
 EOF
     exit 2
 }
@@ -28,6 +29,7 @@ uefi_loader=${NARF_UEFI_LOADER:-}
 limine_tool=${NARF_LIMINE_TOOL:-}
 secure_boot_key=${NARF_SECURE_BOOT_KEY:-}
 secure_boot_cert=${NARF_SECURE_BOOT_CERT:-}
+modules_dir=${NARF_MODULES_DIR:-}
 efi_args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -42,6 +44,7 @@ while [[ $# -gt 0 ]]; do
         --limine-tool) [[ $# -ge 2 ]] || usage; limine_tool=$2; shift 2 ;;
         --secure-boot-key) [[ $# -ge 2 ]] || usage; secure_boot_key=$2; shift 2 ;;
         --secure-boot-cert) [[ $# -ge 2 ]] || usage; secure_boot_cert=$2; shift 2 ;;
+        --modules-dir) [[ $# -ge 2 ]] || usage; modules_dir=$2; shift 2 ;;
         --cmdline|--initramfs) [[ $# -ge 2 ]] || usage; efi_args+=("$1" "$2"); shift 2 ;;
         *) usage ;;
     esac
@@ -287,6 +290,28 @@ printf '%s\n' "$arch" >"$stage/usr/lib/narf/uefi/arch"
 printf '%s\n' "$loader_kind" >"$stage/usr/lib/narf/uefi/loader-kind"
 printf '%s\n' "$kernel_b2sum" >"$stage/usr/lib/narf/uefi/kernel.blake2b"
 printf '%s\n' "$secure_boot_signed" >"$stage/usr/lib/narf/uefi/secure-boot-signed"
+if [[ -n $modules_dir ]]; then
+    # Stage the release `.ko` set (built by the kernel job, lane (b))
+    # under /usr/lib/narf/modules/<version>/ so it lands in every
+    # package format built from this stage. Optional: a local run
+    # without --modules-dir stages no modules. Fail closed on a
+    # missing directory or an empty one — silently shipping a
+    # modules directory with no modules in it would be worse than
+    # failing the release build.
+    [[ -d $modules_dir ]] || {
+        echo "modules directory not found: $modules_dir" >&2
+        exit 1
+    }
+    shopt -s nullglob
+    module_files=("$modules_dir"/*.ko)
+    shopt -u nullglob
+    [[ ${#module_files[@]} -gt 0 ]] || {
+        echo "no .ko files in modules directory: $modules_dir" >&2
+        exit 1
+    }
+    mkdir -p "$stage/usr/lib/narf/modules/$version"
+    install -m 0644 "${module_files[@]}" "$stage/usr/lib/narf/modules/$version/"
+fi
 if [[ $loader_kind == limine ]]; then
     install -m 0644 "$config" "$stage/usr/lib/narf/uefi/limine.conf"
 fi
@@ -396,6 +421,7 @@ cp -a boot etc usr %{buildroot}/
 /etc/grub.d/42_narf
 /usr/bin/narf-uefi
 /usr/lib/narf/uefi/
+/usr/lib/narf/modules/
 /usr/share/doc/narf/
 /usr/share/licenses/narf/
 
