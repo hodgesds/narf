@@ -1783,7 +1783,9 @@ impl Drop for Harness {
 /// Preserve an association-time DMA failure as the raw DMA string so the
 /// test funnels Skip it; every other error keeps its test-specific label.
 /// See the `dma_or` in `dhcp_composition_tests.rs` for the same helper in
-/// the DHCP-composition subtree.
+/// the DHCP-composition subtree. Key-op call sites pass `ap::error(error)`:
+/// those trait fns return raw errno (`i32`), and `ap::error` maps ENOMEM
+/// (12) to `DmaAllocationFailed`.
 fn dma_or(error: narf_wireless::WirelessError, fallback: &'static str) -> &'static str {
     if error == narf_wireless::WirelessError::DmaAllocationFailed {
         "iwlwifi DMA allocation failed"

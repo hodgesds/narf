@@ -44,7 +44,7 @@ fn keys(f: &Fixture) -> Result<(), &'static str> {
         .h
         .device
         .default_key_ap_async(&a, 1, false, true, false, false))?
-    .map_err(|error| dma_or(error, "API77 GO actual GTK default"))?;
+    .map_err(|error| dma_or(ap::error(error), "API77 GO actual GTK default"))?;
     drop(a);
     let mut peer = station(true, true);
     peer.supported_rates = vec![12, 24, 48];

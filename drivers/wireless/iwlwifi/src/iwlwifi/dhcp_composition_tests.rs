@@ -2331,6 +2331,8 @@ fn composition(secured: bool) -> R {
 /// The association path remaps the DMA cause to `WirelessError` (see
 /// `Device::associate_links` and `apply_ap`); without this the funnels
 /// would Fail a test whose only fault is an exhausted DMA32 pool.
+/// Key-op call sites pass `ap::error(error)`: those trait fns return raw
+/// errno (`i32`), and `ap::error` maps ENOMEM (12) to `DmaAllocationFailed`.
 fn dma_or(error: narf_wireless::WirelessError, fallback: &'static str) -> &'static str {
     if error == narf_wireless::WirelessError::DmaAllocationFailed {
         "iwlwifi DMA allocation failed"

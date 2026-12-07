@@ -562,7 +562,7 @@ impl Fixture {
             default_mgmt: id >= 4,
         });
         run(self.device().add_key_ap_async(&authority, key), service)?
-            .map_err(|error| dma_or(error, "AP exact native key receipt"))
+            .map_err(|error| dma_or(ap::error(error), "AP exact native key receipt"))
     }
 }
 impl Drop for Fixture {
@@ -747,7 +747,7 @@ fn secure(f: &Fixture) -> R {
             .default_key_ap_async(&authority, 1, false, true, false, false),
         service,
     )?
-    .map_err(|error| dma_or(error, "AP default GTK selection"))?;
+    .map_err(|error| dma_or(ap::error(error), "AP default GTK selection"))?;
     drop(authority);
     authorize(f)
 }
@@ -761,7 +761,7 @@ fn deleted_defaults(f: &Fixture, received: &[u8]) -> R {
                 f.device().del_key_ap_async(&authority, id, false, None),
                 service,
             )?
-            .map_err(|error| dma_or(error, "AP actual group delete receipt"))?;
+            .map_err(|error| dma_or(ap::error(error), "AP actual group delete receipt"))?;
         }
         let commands = HARNESS.lock().as_ref().unwrap().1.commands.len();
         {
@@ -850,7 +850,7 @@ fn deleted_defaults(f: &Fixture, received: &[u8]) -> R {
                 ),
                 service,
             )?
-            .map_err(|error| dma_or(error, "AP fresh installed replacement default"))?;
+            .map_err(|error| dma_or(ap::error(error), "AP fresh installed replacement default"))?;
         }
         authorize(f)?;
         flush()?;
@@ -958,7 +958,7 @@ fn preauthentication_flow() -> R {
                     .default_key_ap_async(&authority, 1, false, true, false, false),
                 service,
             )?
-            .map_err(|error| dma_or(error, "AP preauth actual default GTK"))?;
+            .map_err(|error| dma_or(ap::error(error), "AP preauth actual default GTK"))?;
         }
         require(
             preauth_tx(&f, false)?.is_err() && preauth_tx(&f, true)?.is_err(),
@@ -1262,7 +1262,7 @@ fn native_loss_epoch(f: &Fixture) -> R {
             f.device().del_key_ap_async(&authority, 0, true, Some(PEER)),
             service,
         )?
-        .map_err(|error| dma_or(error, "AP native exact PTK deletion"))?;
+        .map_err(|error| dma_or(ap::error(error), "AP native exact PTK deletion"))?;
     }
     f.key(0, true, Some(PEER), [0x3a; 16])?;
     inject_uplink(14, true, true, 2, 1, 0x88b5)?;
@@ -1410,7 +1410,7 @@ fn smoke_iwl_native_ap_secure_ports_native_key_roles_replay_and_pmf_bip() -> Tes
                     .default_key_ap_async(&authority, 1, false, true, false, false),
                 service,
             )?
-            .map_err(|error| dma_or(error, "AP actual default GTK"))?;
+            .map_err(|error| dma_or(ap::error(error), "AP actual default GTK"))?;
         }
         authorize(&f)?;
         f.device()
@@ -1850,7 +1850,7 @@ fn smoke_iwl_native_ap_early_group_metadata_needs_original_sources_and_key_recei
                         .default_key_ap_async(&authority, 1, false, true, false, false),
                     service,
                 )?
-                .map_err(|error| dma_or(error, "AP early default-choice metadata"))?;
+                .map_err(|error| dma_or(ap::error(error), "AP early default-choice metadata"))?;
             }
             let native_keys = HARNESS
                 .lock()
