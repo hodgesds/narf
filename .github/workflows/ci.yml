@@ -70,7 +70,7 @@ jobs:
       run_feature_matrix: ${{ steps.affected.outputs.run_feature_matrix }}
       subsystems: ${{ steps.affected.outputs.subsystems }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           # Full history so `git merge-base <base> HEAD` resolves (the diff
           # is against the merge-base, not the base tip).
@@ -102,7 +102,7 @@ jobs:
     name: cargo fmt --check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install Rust toolchain
         run: |
@@ -117,7 +117,7 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -129,7 +129,7 @@ jobs:
     name: native package and UEFI layout tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -166,7 +166,7 @@ jobs:
         arch: [x86_64, aarch64]
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -225,7 +225,7 @@ jobs:
         # Selected packages are checked on both supported kernel targets.
         arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -246,7 +246,7 @@ jobs:
     if: needs.changes.outputs.host_clippy_crates != '[]'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust-cache
         with:
           components: clippy
@@ -315,7 +315,7 @@ jobs:
     if: needs.changes.outputs.run_uefi == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-rust-cache
         with:
           components: rust-src clippy
@@ -341,7 +341,7 @@ jobs:
         # Boot selected kernel changes on both supported architectures.
         arch: ${{ fromJSON(needs.changes.outputs.clippy_arches) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -460,7 +460,7 @@ jobs:
     outputs:
       groups: ${{ steps.groups.outputs.groups }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -513,7 +513,7 @@ jobs:
       matrix:
         group: ${{ fromJSON(needs.musl-build.outputs.groups) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -558,7 +558,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -657,7 +657,7 @@ jobs:
     # so the `if: always()` upload step can publish a captured core.
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
         with:
@@ -716,7 +716,7 @@ jobs:
     continue-on-error: true
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
         with:
@@ -823,7 +823,7 @@ jobs:
     # cap. 90 min leaves ~30 min headroom over the slowest completion.
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -1111,7 +1111,7 @@ jobs:
     # splitting would not remove the build cost from either shard.
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
@@ -1161,7 +1161,7 @@ jobs:
           - "cgroup"
           - "container,cgroup"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust + shared compiler cache
         uses: ./.github/actions/setup-rust-cache
