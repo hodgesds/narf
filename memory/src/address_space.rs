@@ -16884,9 +16884,9 @@ fn install_test_leaf(
     phys: PhysAddr,
     perms: RegionPerms,
 ) -> Result<(), AddressSpaceError> {
+    #[cfg(target_arch = "x86_64")]
     // SAFETY: `a.root` is a valid user root; `map_4kb` only writes the
     // leaf the caller owns the frame for.
-    #[cfg(target_arch = "x86_64")]
     unsafe {
         crate::x86_64::paging::map_4kb(
             a.root,
@@ -16897,6 +16897,7 @@ fn install_test_leaf(
         .map_err(demand_map_error)
     }
     #[cfg(target_arch = "aarch64")]
+    // SAFETY: same.
     unsafe {
         crate::aarch64::paging::map_4kb(
             a.root,
