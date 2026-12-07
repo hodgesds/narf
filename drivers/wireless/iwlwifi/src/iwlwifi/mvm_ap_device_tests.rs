@@ -572,7 +572,7 @@ impl Fixture {
             default_mgmt: id >= 4,
         });
         run(self.h.device.add_key_ap_async(&a, key))?
-            .map_err(|error| dma_or(error, "API77 AP actual key owner"))
+            .map_err(|error| dma_or(ap::error(error), "API77 AP actual key owner"))
     }
 }
 impl Drop for Fixture {
@@ -769,7 +769,7 @@ fn native() -> Result<(), &'static str> {
             .h
             .device
             .default_key_ap_async(&a, 1, false, true, false, false))?
-        .map_err(|error| dma_or(error, "API77 AP current default GTK owner"))?;
+        .map_err(|error| dma_or(ap::error(error), "API77 AP current default GTK owner"))?;
     }
     {
         let a = f.authority()?;

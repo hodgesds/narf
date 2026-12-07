@@ -42,7 +42,7 @@ fn into_go(f: &Fixture) -> R {
             .default_key_ap_async(&authority, 1, false, true, false, false),
         service,
     )?
-    .map_err(|error| dma_or(error, "GO native default GTK"))?;
+    .map_err(|error| dma_or(ap::error(error), "GO native default GTK"))?;
     drop(authority);
     let mut peer = station(PEER, 7, true);
     peer.supported_rates = vec![12, 24, 48];
@@ -591,7 +591,7 @@ fn group_sequences(f: &Fixture) -> R {
     {
         let a = f.authority()?;
         run(f.device().del_key_ap_async(&a, 1, false, None), service)?
-            .map_err(|error| dma_or(error, "GO actual host GTK deletion"))?;
+            .map_err(|error| dma_or(ap::error(error), "GO actual host GTK deletion"))?;
     }
     {
         let a = f.authority()?;
@@ -615,7 +615,7 @@ fn group_sequences(f: &Fixture) -> R {
                 .default_key_ap_async(&a, 2, false, true, false, false),
             service,
         )?
-        .map_err(|error| dma_or(error, "GO fresh host GTK default"))?;
+        .map_err(|error| dma_or(ap::error(error), "GO fresh host GTK default"))?;
     }
     sequence(f, 2, 0)?;
     Ok(())
