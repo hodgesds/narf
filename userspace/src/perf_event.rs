@@ -1024,6 +1024,58 @@ fn ensure_remote_pmu_vector() -> Result<u8, narf_arch::x86_64::pmu::PmuError> {
 }
 
 #[cfg(target_arch = "x86_64")]
+/// Bound on one synchronous remote-PMU rendezvous, in TSC ticks
+/// (~10 ms at a 5 GHz TSC). The waits in [`remote_pmu_call`] spin with
+/// interrupts masked, and a target CPU in a PMI storm may never take the
+/// remote-PMU IPI — the PMI vector can outrank it, so a re-pending PMI
+/// wins at every IRET and the caller wedges forever. Detach issues these
+/// calls to every CPU with a live counter (ioctl DISABLE), so an
+/// unbounded wait there is a detach deadlock (#3131). On expiry the
+/// caller reports the target unreachable, and the callers fall back the
+/// way they already do for an offline CPU (mux kick). Measured in raw
+/// TSC ticks so the bound holds even with an uncalibrated TSC.
+const REMOTE_PMU_CALL_TIMEOUT_TICKS: u64 = 50_000_000;
+
+/// Reclaim a mailbox a timed-out [`remote_pmu_call`] left behind: the
+/// target may still answer a command whose caller gave up, so a stale
+/// READY (never answered) or DONE (answered late) must not wedge the
+/// next caller. The reply of a late answer is discarded — its caller is
+/// gone — and the command it executed already took effect. The reply is
+/// taken under its lock across the state transition so a concurrent
+/// caller cannot observe DONE with the reply already gone.
+#[cfg(target_arch = "x86_64")]
+fn reclaim_remote_mailbox(mailbox: &RemotePmuMailbox) {
+    {
+        let mut reply = mailbox.reply.lock();
+        if mailbox
+            .state
+            .compare_exchange(
+                RemotePmuMailbox::READY,
+                RemotePmuMailbox::IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            *reply = None;
+            return;
+        }
+        if mailbox
+            .state
+            .compare_exchange(
+                RemotePmuMailbox::DONE,
+                RemotePmuMailbox::IDLE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            *reply = None;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 fn remote_pmu_call(
     cpu: usize,
     command: RemotePmuCommand,
@@ -1045,6 +1097,10 @@ fn remote_pmu_call(
     // peer's shootdown lets it re-enable interrupts, take the PMU IPI and
     // reply, which is what breaks the mutual spin. This is the same
     // `service_masked_spin` every masked spin-wait in the tree must call.
+    // Both waits are bounded (REMOTE_PMU_CALL_TIMEOUT_TICKS): a target in
+    // a PMI storm may never answer, and an unbounded wait there wedges
+    // detach forever (#3131).
+    let start = narf_arch::x86_64::tsc::rdtsc();
     while mailbox
         .state
         .compare_exchange_weak(
@@ -1055,6 +1111,30 @@ fn remote_pmu_call(
         )
         .is_err()
     {
+        // A stale DONE is a late answer to a previous call that timed out
+        // and reclaimed the mailbox; consume it so the next caller can
+        // reserve. The reply is taken under its lock across the state
+        // transition, so a concurrent caller cannot observe DONE with the
+        // reply already gone.
+        {
+            let mut reply = mailbox.reply.lock();
+            if mailbox
+                .state
+                .compare_exchange(
+                    RemotePmuMailbox::DONE,
+                    RemotePmuMailbox::IDLE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                *reply = None;
+                continue;
+            }
+        }
+        if narf_arch::x86_64::tsc::rdtsc().wrapping_sub(start) >= REMOTE_PMU_CALL_TIMEOUT_TICKS {
+            return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
+        }
         narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
@@ -1064,15 +1144,26 @@ fn remote_pmu_call(
         .state
         .store(RemotePmuMailbox::READY, Ordering::Release);
     narf_interrupts::x86_64::apic::send_fixed_ipi(1u64 << cpu, vector);
+    let start = narf_arch::x86_64::tsc::rdtsc();
     while mailbox.state.load(Ordering::Acquire) != RemotePmuMailbox::DONE {
+        if narf_arch::x86_64::tsc::rdtsc().wrapping_sub(start) >= REMOTE_PMU_CALL_TIMEOUT_TICKS {
+            reclaim_remote_mailbox(mailbox);
+            return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
+        }
         narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
-    let reply = mailbox
-        .reply
-        .lock()
-        .take()
-        .expect("remote PMU mailbox DONE without a reply");
+    let reply = {
+        let mut reply = mailbox.reply.lock();
+        reply.take()
+    };
+    let Some(reply) = reply else {
+        // A timed-out peer's reclaim may have consumed a late reply
+        // (#3131); the command already executed, so report the target
+        // unreachable and let the caller fall back.
+        reclaim_remote_mailbox(mailbox);
+        return Err(narf_arch::x86_64::pmu::PmuError::NoPmu);
+    };
     mailbox
         .state
         .store(RemotePmuMailbox::IDLE, Ordering::Release);
@@ -1144,6 +1235,51 @@ fn smoke_perf_remote_pmu_transport() -> narf_kernel_test::TestResult {
 }
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 narf_kernel_test::kernel_test_in!("syscall_abi/perf", smoke_perf_remote_pmu_transport);
+
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+fn smoke_perf_remote_pmu_call_times_out() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let current = narf_lib::percpu::current_cpu();
+    let Some(cpu) = (0..narf_lib::percpu::MAX_CPUS)
+        .find(|&cpu| cpu != current && narf_lib::smp::is_online(cpu as u32))
+    else {
+        return TestResult::Skip("requires a second online CPU");
+    };
+    let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
+    // Hold the target's mailbox in RESERVED, as a peer that never answers
+    // would: a remote call to it must time out instead of spinning
+    // forever (detach wedges on exactly this wait, #3131). The command is
+    // never sent — the call times out reserving — so its value is inert.
+    if mailbox
+        .state
+        .compare_exchange(
+            RemotePmuMailbox::IDLE,
+            RemotePmuMailbox::RESERVED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return TestResult::Skip("target mailbox busy");
+    }
+    let start = narf_time::monotonic_ns();
+    let result = remote_pmu_call(cpu, RemotePmuCommand::RoutePmi(0));
+    let elapsed = narf_time::monotonic_ns().saturating_sub(start);
+    // Restore the mailbox whatever the call did; the call must not have
+    // sent anything (it times out reserving), so IDLE is the exact state.
+    mailbox
+        .state
+        .store(RemotePmuMailbox::IDLE, Ordering::Release);
+    if result.is_ok() {
+        return TestResult::Fail("remote call to a held mailbox returned Ok");
+    }
+    if elapsed > 1_000_000_000 {
+        return TestResult::Fail("remote call timeout took over a second");
+    }
+    TestResult::Pass
+}
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+narf_kernel_test::kernel_test_in!("syscall_abi/perf", smoke_perf_remote_pmu_call_times_out);
 
 #[cfg(target_arch = "x86_64")]
 fn read_pmu_on(counter: narf_arch::x86_64::pmu::PmuCounter) -> u64 {
