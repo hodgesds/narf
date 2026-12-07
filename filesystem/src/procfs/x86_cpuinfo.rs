@@ -30,11 +30,15 @@ pub(super) struct CpuInfo {
     leaf1_edx: u32,
     leaf1_ecx: u32,
     leaf7_ebx: u32,
+    leaf7_ecx: u32,
+    leaf7_edx: u32,
+    leaf7_1_eax: u32,
     ext_edx: u32,
     ext_ecx: u32,
     address_sizes: u32,
     clflush_bytes: u32,
     avx_usable: bool,
+    avx512_usable: bool,
     arch_caps: Option<u64>,
     btc_no: bool,
     srso_no: bool,
@@ -67,8 +71,12 @@ pub fn record_current_cpu_info() {
                 (0, 0, 0, 0)
             };
             let id = ident::read();
-            let (_, leaf7_ebx, _, leaf7_edx) = if max_basic >= 7 {
-                cpuid(7, 0)
+            let (leaf7_ebx, leaf7_ecx, leaf7_edx, leaf7_1_eax) = if max_basic >= 7 {
+                // Leaf 7 sub-leaf 1 EAX carries AVX512_BF16; its presence
+                // is bounded by the sub-leaf count in EAX of sub-leaf 0.
+                let (max_sub, ebx, ecx, edx) = cpuid(7, 0);
+                let eax1 = if max_sub >= 1 { cpuid(7, 1).0 } else { 0 };
+                (ebx, ecx, edx, eax1)
             } else {
                 (0, 0, 0, 0)
             };
@@ -83,12 +91,22 @@ pub fn record_current_cpu_info() {
             } else {
                 (0, 0, 0, 0)
             };
+            // AVX-512 needs the opmask + ZMM_Hi + Hi16 group in XCR0 on
+            // top of the AVX state: all three bits, never a partial group
+            // (the all-or-nothing group in `xsave::XSAVE_AVX512_GROUP`).
+            // Read XCR0 once; the AVX usability check already reads it.
+            let xcr0 = read_xcr0();
+            let avx_usable = ecx & (1 << 28) != 0 && ecx & (1 << 27) != 0 && xcr0 & 6 == 6;
+            let avx512_usable = avx_usable && xcr0 & 0xE0 == 0xE0;
             CpuInfo {
                 id,
                 max_basic,
                 leaf1_edx: edx,
                 leaf1_ecx: ecx,
                 leaf7_ebx,
+                leaf7_ecx,
+                leaf7_edx,
+                leaf7_1_eax,
                 ext_edx,
                 ext_ecx,
                 address_sizes,
@@ -97,7 +115,8 @@ pub fn record_current_cpu_info() {
                 } else {
                     0
                 },
-                avx_usable: ecx & (1 << 28) != 0 && ecx & (1 << 27) != 0 && read_xcr0() & 6 == 6,
+                avx_usable,
+                avx512_usable,
                 // CPUID.7:EDX[29] enumerates IA32_ARCH_CAPABILITIES.
                 // As in Linux x86_read_arch_cap_msr(), sample it only on
                 // this CPU. A VMM may advertise the MSR and fault its read.
@@ -213,6 +232,48 @@ impl CpuInfo {
             flags(self.leaf1_ecx, &[(12, "fma"), (28, "avx"), (29, "f16c")]);
             flags(self.leaf7_ebx, &[(5, "avx2")]);
         }
+        // AVX-512: each subset is reported only when the CPU advertises
+        // it in CPUID leaf 7 *and* the live XCR0 carries the opmask +
+        // ZMM_Hi + Hi16 group, so userspace never sees state the kernel
+        // does not save across a context switch. Bit positions are Intel
+        // SDM CPUID leaf 7 (cross-checked against Go `internal/cpu` and
+        // `iced-x86` `CpuidFeature`). `vaes` / `vpclmulqdq` / `gfni` are
+        // deliberately not listed: they are not `avx512*`-named and have
+        // different usability rules.
+        if self.avx512_usable {
+            flags(
+                self.leaf7_ebx,
+                &[
+                    (16, "avx512f"),
+                    (17, "avx512dq"),
+                    (21, "avx512ifma"),
+                    (26, "avx512pf"),
+                    (27, "avx512er"),
+                    (28, "avx512cd"),
+                    (30, "avx512bw"),
+                    (31, "avx512vl"),
+                ],
+            );
+            flags(
+                self.leaf7_ecx,
+                &[
+                    (1, "avx512vbmi"),
+                    (6, "avx512vbmi2"),
+                    (11, "avx512vnni"),
+                    (12, "avx512bitalg"),
+                    (14, "avx512vpopcntdq"),
+                ],
+            );
+            flags(
+                self.leaf7_edx,
+                &[
+                    (2, "avx512_4vnniw"),
+                    (3, "avx512_4fmaps"),
+                    (8, "avx512_vp2intersect"),
+                ],
+            );
+            flags(self.leaf7_1_eax, &[(5, "avx512_bf16")]);
+        }
         out.push('\n');
     }
 }
@@ -225,11 +286,15 @@ fn smoke_lscpu_cpuid_fields() -> narf_kernel_test::TestResult {
         leaf1_edx: 1 << 26,
         leaf1_ecx: (1 << 5) | (1 << 28),
         leaf7_ebx: 1 << 5,
+        leaf7_ecx: 0,
+        leaf7_edx: 0,
+        leaf7_1_eax: 0,
         ext_edx: 1 << 29,
         ext_ecx: 0,
         address_sizes: (48 << 8) | 39,
         clflush_bytes: 64,
         avx_usable: false,
+        avx512_usable: false,
         arch_caps: Some(0),
         btc_no: false,
         srso_no: false,
@@ -251,6 +316,37 @@ fn smoke_lscpu_cpuid_fields() -> narf_kernel_test::TestResult {
         return TestResult::Fail(
             "extended flags or missing address-width leaf handled incorrectly",
         );
+    }
+    // AVX-512 (issue #3107): the leaf-7 subset is reported when the CPU
+    // advertises it and the live XCR0 carries the group, and hidden when
+    // the group is absent even with the CPUID bits set.
+    sample.leaf7_ebx = (1 << 5)
+        | (1 << 16)
+        | (1 << 17)
+        | (1 << 21)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 30)
+        | (1 << 31);
+    sample.leaf7_ecx = (1 << 1) | (1 << 6) | (1 << 11) | (1 << 12) | (1 << 14);
+    sample.leaf7_edx = (1 << 2) | (1 << 3) | (1 << 8);
+    sample.leaf7_1_eax = 1 << 5;
+    sample.avx512_usable = true;
+    out.clear();
+    sample.write_fields(&mut out);
+    if !out.contains(
+        " avx512f avx512dq avx512ifma avx512pf avx512er avx512cd avx512bw avx512vl \
+         avx512vbmi avx512vbmi2 avx512vnni avx512bitalg avx512vpopcntdq avx512_4vnniw \
+         avx512_4fmaps avx512_vp2intersect avx512_bf16\n",
+    ) {
+        return TestResult::Fail("avx512 flags missing from cpuinfo despite CPUID + XCR0");
+    }
+    sample.avx512_usable = false;
+    out.clear();
+    sample.write_fields(&mut out);
+    if out.contains("avx512") {
+        return TestResult::Fail("avx512 flags reported without the XCR0 group");
     }
     TestResult::Pass
 }
