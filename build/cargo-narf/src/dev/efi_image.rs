@@ -19,6 +19,21 @@ pub struct Args {
     /// Comma-separated kernel Cargo features.
     #[arg(long, default_value = "")]
     features: String,
+    /// TOML driver configuration (design §5.2): a preset name or
+    /// a path. A bare word is a preset name resolving to
+    /// `configs/<name>.toml` (`all`: every driver in; `minimal`:
+    /// always-on core only, net + storage out); an argument
+    /// containing `/` or ending in `.toml` is a path, used as-is,
+    /// relative to the cwd. The file lists `[drivers.*]` tables
+    /// with `"y"` / `"n"` / `"m"` per driver (unspecified defaults
+    /// to `"y"`); `"m"` builds the driver's `.ko` with the kernel
+    /// ABI of the build and stages it for autoload (§5.6), and is
+    /// a hard error for a key with no real-datapath module crate.
+    /// `auto` is reserved for the lane-5 test-config generator.
+    /// Unioned with `--features`; CI passes names/paths, not
+    /// feature vectors.
+    #[arg(long, value_name = "NAME-OR-PATH")]
+    config: Option<String>,
     /// External kernel composition manifest.
     #[arg(long, value_name = "FILE")]
     composition: Option<PathBuf>,
@@ -76,7 +91,7 @@ impl Args {
             debug: self.debug,
             package: "narf-frame".into(),
             features: self.features.clone(),
-            config: None,
+            config: self.config.clone(),
             composition: self.composition.clone(),
             builtin_crates: self.builtin_crates.clone(),
             module_crates: self.module_crates.clone(),
@@ -387,6 +402,17 @@ mod tests {
             panic!("wrong command")
         };
         assert_eq!(args.cmdline, "narf.disks=all");
+    }
+
+    #[test]
+    fn efi_config_release_parses_and_plumbs() {
+        let cli = Cli::try_parse_from(["cargo-narf", "build", "efi-image", "--config", "release"])
+            .unwrap();
+        let TopCommand::Build(BuildCmd::EfiImage(args)) = cli.command else {
+            panic!("wrong command")
+        };
+        assert_eq!(args.config.as_deref(), Some("release"));
+        assert_eq!(args.build_args().config.as_deref(), Some("release"));
     }
 
     #[test]

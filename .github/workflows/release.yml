@@ -163,20 +163,27 @@ jobs:
         with:
           components: rust-src llvm-tools-preview
       # ── Ship the .ko set in the EFI initramfs (issue #3126; Refs #1045) ──
-      # Stacked on #3127, which builds the same 18 real-datapath crates
-      # as standalone artifacts. The mechanism needs no code change:
-      # `efi_image.rs` `default_initramfs()` packs `plan.modules()`, and
-      # `cargo_build` builds each `--module-crate` into
+      # The x86_64 release image is built from `configs/release.toml`
+      # (PR #2537's TOML config system; `"m"` wiring): the 6 valid
+      # `"m"` keys (net aqc1xx, e1000, igc, mlx4, realtek; storage
+      # nvme) are built as `.ko` by the efi-image invocation itself,
+      # ABI-stamped for the release kernel, staged into the initramfs
+      # and autoloaded via `modules_load=`. The other 12 crates in
+      # the release `.ko` set have no config keys in lane 1, so they
+      # stay as explicit `--module-crate` entries below (and keep
+      # their standalone build-module step). `efi_image.rs`
+      # `default_initramfs()` packs `plan.modules()`, and
+      # `cargo_build` builds each composed module into
       # `target/narf-compositions/<key>/modules/<triple>/` with the
       # release kernel's ABI hash stamped in. `--allow-unsigned-modules`
       # because the in-tree modules are unsigned. Module mode defaults
       # `autoload` on, so the embedded cmdline gains
       # `modules_load=lib/modules/<stem>.ko,...`. The aarch64 `image`
-      # invocation below takes NO `--module-crate`:
+      # invocation below takes NO `--config` and NO `--module-crate`:
       # `build_aarch64_uefi_image` bails on any module composition
       # ("aarch64 UEFI images do not yet carry an initramfs"), so the
       # aarch64 `.ko` set ships via the packages stage + publish
-      # artifact only. Same 18 crates as lane (b); no exclusions.
+      # artifact only, all 18 from the standalone step.
       - name: Build native EFI image (x86_64)
         run: |
           set -euo pipefail
@@ -190,12 +197,6 @@ jobs:
             drivers/wireless/brcm \
             drivers/wireless/rtw \
             drivers/wireless/rtl \
-            drivers/net/e1000 \
-            drivers/net/igc \
-            drivers/net/aqc1xx \
-            drivers/net/mlx4 \
-            drivers/net/realtek \
-            drivers/nvme \
             drivers/usb/ftdi \
             drivers/usb/storage \
             drivers/platform/thinkpad_led \
@@ -203,7 +204,7 @@ jobs:
             module_args+=(--module-crate "$crate")
           done
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" cargo narf build efi-image \
-            --allow-unsigned-modules "${module_args[@]}"
+            --config release --allow-unsigned-modules "${module_args[@]}"
       - run: cd target && sha256sum narf-x86_64.efi >narf-x86_64.efi.sha256
       - uses: actions/upload-artifact@v4
         with:
@@ -212,18 +213,29 @@ jobs:
             target/narf-x86_64.efi
             target/narf-x86_64.efi.sha256
       # ── Loadable .ko modules (issue #3126; Refs #1045) ──────────
-      # The release kernel stays built-in (D1: built-in + `.ko` set for
-      # v7.0.0); the `.ko` set ships alongside it. One `build-module`
-      # per family crate, mirroring CI's build-module job
-      # (.github/workflows/ci.yml:160-213) — same invocation, plus the
-      # five crates whose module side gained a real datapath since CI's
-      # list was fixed (#2860): aqc1xx, mlx4, realtek, thinkpad-led,
-      # leds-audio-micmute. The 28 registration-only crates (their `.ko`
-      # registers ids and then refuses every device, -ENOSYS/-ENODEV)
-      # are deliberately NOT built here; GPU has no `module` feature at
+      # D1 at the image level (built-in drivers + a `.ko` set for
+      # v7.0.0) still holds, but per-driver the 6 config-driven
+      # crates (net aqc1xx, e1000, igc, mlx4, realtek; storage
+      # nvme) are module-only in the x86_64 release image — they
+      # come from `configs/release.toml` via the efi-image build
+      # above, ABI-stamped, and must NOT be built here too (the
+      # non-ABI-stamped copy would shadow them in packages).
+      # This step builds only the 12 keyless crates (8 wireless,
+      # 2 usb, thinkpad-led, audio-micmute), mirroring CI's
+      # build-module job (.github/workflows/ci.yml:160-213) — same
+      # invocation, plus the crates whose module side gained a real
+      # datapath since CI's list was fixed (#2860): thinkpad-led
+      # and leds-audio-micmute (aqc1xx, mlx4 and realtek from that
+      # list are now config-driven, so absent here on x86_64).
+      # The 28 registration-only crates (their `.ko` registers ids
+      # and then refuses every device, -ENOSYS/-ENODEV) are
+      # deliberately NOT built here; GPU has no `module` feature at
       # all (#1027). `.ko` files land in
-      # `target/<triple>/release/*.ko`; one artifact per arch, with the
-      # fixed names the shipping lane relies on.
+      # `target/<triple>/release/*.ko`; one artifact per arch, with
+      # the fixed names the shipping lane relies on. The x86_64
+      # `release-modules-x86_64` artifact gains the 6 config-driven
+      # `.ko` files in a follow-up lane (packages assembly), which
+      # unions them with these 12.
       - name: Build .ko modules (x86_64)
         run: |
           set -euo pipefail
@@ -236,12 +248,6 @@ jobs:
             narf-drivers-wireless-brcm \
             narf-drivers-wireless-rtw \
             narf-drivers-wireless-rtl \
-            narf-drivers-net-e1000 \
-            narf-drivers-net-igc \
-            narf-drivers-net-aqc1xx \
-            narf-drivers-net-mlx4 \
-            narf-drivers-net-realtek \
-            narf-drivers-nvme \
             narf-drivers-usb-ftdi \
             narf-drivers-usb-storage \
             narf-drivers-platform-thinkpad-led \
@@ -268,6 +274,10 @@ jobs:
             target/narf-x86_64.efi
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
+      # The aarch64 step keeps all 18: the aarch64 `image` build
+      # takes no `--config` (`build_aarch64_uefi_image` bails on any
+      # module composition), so its 6 config-key crates must still
+      # come from this standalone step, non-ABI-stamped.
       - name: Build .ko modules (aarch64)
         run: |
           set -euo pipefail

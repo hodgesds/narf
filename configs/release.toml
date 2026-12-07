@@ -1,0 +1,36 @@
+# The v7.0.0 release image's driver selection (design §5.6.1).
+# The x86_64 release image is built from this file
+# (`cargo narf build efi-image --config release` in release.yml);
+# the aarch64 release image is NOT config-driven
+# (`build_aarch64_uefi_image` bails on any module composition),
+# so it keeps today's all-built-in shape with the fixed 18-crate
+# standalone build-module step.
+#
+# Six keys are "m": those drivers stop being built in and ship as
+# modules only, built by the efi-image invocation itself, ABI-stamped
+# for the release kernel, staged into the initramfs and autoloaded
+# via `modules_load=`. Everything else is "y" by the D2 default —
+# only the deviations are listed here — and nothing is "n".
+# These six are exactly the valid "m" keys from the lane-1 census
+# (dual-build crates with a real datapath); the other 12 crates in
+# the release `.ko` set have no config keys in lane 1 and stay
+# built in, with their `.ko` files from the fixed build-module step.
+#
+# D1 FLAG (needs Daniel's explicit confirmation before this lands):
+# the release kernel will no longer contain e1000, igc, aqc1xx,
+# mlx4, realtek, or nvme built in. In particular `nvme` is
+# boot-critical: if the release image boots from NVMe, mounting
+# root now depends on the initramfs autoloading the nvme `.ko`
+# via `modules_load=` before root mount. If nvme should stay "y"
+# (built in) while the 5 net drivers go "m", that is a one-line
+# change to this file.
+
+[drivers.net]
+aqc1xx = "m"
+e1000 = "m"
+igc = "m"
+mlx4 = "m"
+realtek = "m"
+
+[drivers.storage]
+nvme = "m"
