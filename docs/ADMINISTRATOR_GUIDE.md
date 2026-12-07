@@ -81,6 +81,11 @@ passed as a comma-separated `--features` list. Do not enable development-only
 features such as `firmware-allow-unsigned` or `module-allow-unsigned` on a
 production image.
 
+Per-driver selection with `--config` (a TOML file naming drivers `y`/`n`,
+with `configs/all.toml` selecting everything) is in review in PR #2537
+and is not in v7.0.0. Until it lands, driver selection is the build's
+default set plus `--features` and `--hw-profile`.
+
 ## Build a distribution composition
 
 Keep distribution or site-specific crate selection outside the NARF checkout
@@ -222,6 +227,32 @@ changes the effective isolation domain for a runtime module; `FRAME` is always
 rejected.
 By contrast, a driver compiled into the kernel has a statically assigned
 domain and cannot be moved by a module parameter.
+
+### Release module set (v7.0.0 and later)
+
+The v7.0.0 release ships a loadable-module set alongside the built-in
+kernel drivers: 18 drivers with real in-module datapaths, per
+architecture — wireless ath9k, ath10k, ath11k, iwlwifi, mt76, brcm,
+rtw, rtl; wired e1000, igc, aqc1xx, mlx4, realtek; NVMe; USB ftdi and
+usb-storage; platform thinkpad-led and audio-micmute. GPU drivers have
+no loadable form yet, and 28 registration-only crates are excluded —
+their `.ko` would register device IDs and then refuse every device.
+
+On x86_64, the release EFI image carries the set in its initramfs and
+autoloads it at boot, so the drivers are live before PCI probing. On
+aarch64, the release image carries no initramfs and autoloads nothing;
+load the modules from the installed package instead.
+
+Installed packages stage the set under `/usr/lib/narf/modules/<version>/`.
+The same per-architecture `.ko` files are published as flat files with
+the release assets. Load one by hand from that directory with the
+syscalls above; the usual rules apply — per-symbol CRCs are checked
+before any module code runs, `depends=` must already be live, and the
+domain rules above still hold. The release set is unsigned and the
+release image is built to permit unsigned modules. The packaged and
+asset `.ko` files are built without a `--kernel-abi` stamp, so whether
+the loader accepts them against the release kernel is first-tag
+verification; the initramfs copies are stamped for the release kernel.
 
 Inspect live state through `/proc/modules`, `/sys/kernel/abi_hash`, and
 `/sys/module/<name>/` (including `refcnt`, `initstate`, dependency holders,
