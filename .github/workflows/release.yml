@@ -110,9 +110,17 @@ jobs:
         with:
           name: kernel
           path: target
+      # The per-arch `.ko` set built by the kernel job (issue #3126;
+      # lane (b) PR #3127). Downloaded beside the kernel artifact so
+      # `build-release.sh` can stage it under
+      # `/usr/lib/narf/modules/<version>/`.
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-modules-${{ matrix.arch }}
+          path: target/modules-${{ matrix.arch }}
       - env:
           VERSION: ${{ needs.validate.outputs.version }}
-        run: packaging/build-release.sh --version "$VERSION" --arch "${{ matrix.arch }}" --skip-build --formats "${{ matrix.format }}"
+        run: packaging/build-release.sh --version "$VERSION" --arch "${{ matrix.arch }}" --skip-build --formats "${{ matrix.format }}" --modules-dir "target/modules-${{ matrix.arch }}"
       - name: Stage canonical release assets
         if: matrix.publish
         env:
@@ -154,7 +162,48 @@ jobs:
         uses: ./.github/actions/setup-rust-cache
         with:
           components: rust-src llvm-tools-preview
-      - run: SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" cargo narf build efi-image
+      # ── Ship the .ko set in the EFI initramfs (issue #3126; Refs #1045) ──
+      # Stacked on #3127, which builds the same 18 real-datapath crates
+      # as standalone artifacts. The mechanism needs no code change:
+      # `efi_image.rs` `default_initramfs()` packs `plan.modules()`, and
+      # `cargo_build` builds each `--module-crate` into
+      # `target/narf-compositions/<key>/modules/<triple>/` with the
+      # release kernel's ABI hash stamped in. `--allow-unsigned-modules`
+      # because the in-tree modules are unsigned. Module mode defaults
+      # `autoload` on, so the embedded cmdline gains
+      # `modules_load=lib/modules/<stem>.ko,...`. The aarch64 `image`
+      # invocation below takes NO `--module-crate`:
+      # `build_aarch64_uefi_image` bails on any module composition
+      # ("aarch64 UEFI images do not yet carry an initramfs"), so the
+      # aarch64 `.ko` set ships via the packages stage + publish
+      # artifact only. Same 18 crates as lane (b); no exclusions.
+      - name: Build native EFI image (x86_64)
+        run: |
+          set -euo pipefail
+          module_args=()
+          for crate in \
+            drivers/wireless/ath9k \
+            drivers/wireless/ath10k \
+            drivers/wireless/ath11k \
+            drivers/wireless/iwlwifi \
+            drivers/wireless/mt76 \
+            drivers/wireless/brcm \
+            drivers/wireless/rtw \
+            drivers/wireless/rtl \
+            drivers/net/e1000 \
+            drivers/net/igc \
+            drivers/net/aqc1xx \
+            drivers/net/mlx4 \
+            drivers/net/realtek \
+            drivers/nvme \
+            drivers/usb/ftdi \
+            drivers/usb/storage \
+            drivers/platform/thinkpad_led \
+            drivers/leds/audio_micmute; do
+            module_args+=(--module-crate "$crate")
+          done
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" cargo narf build efi-image \
+            --allow-unsigned-modules "${module_args[@]}"
       - run: cd target && sha256sum narf-x86_64.efi >narf-x86_64.efi.sha256
       - uses: actions/upload-artifact@v4
         with:
