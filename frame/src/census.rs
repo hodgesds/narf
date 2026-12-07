@@ -26,10 +26,24 @@
 //! without any storage-facade driver and vice versa).
 //! The fixture is group-granular: it is exact for `all`, `minimal`,
 //! and every group-uniform config, while a hand-written *partial*
-//! config (some keys `"y"`, some `"n"` inside one group) trips it
-//! loudly — the gate is on, so the full group set is expected, but
-//! only the `"y"` drivers registered. Per-driver census tables are
-//! a follow-up, not this lane.
+//! `"n"` config (some keys `"y"`, some `"n"` inside one group)
+//! trips it loudly — the gate is on, so the full group set is
+//! expected, but only the `"y"` drivers registered. Per-driver
+//! `"n"` tables are still a follow-up, not this lane.
+//!
+//! Config `"m"` drivers (design §5.6) are different: the census
+//! knows them per driver, from the `modules_load=` kernel argument
+//! (see the `MODULE_DRIVERS` table below) — the only in-kernel
+//! record of the `"m"` set. A `"m"` driver contributes no built-in
+//! feature, so the baseline-derived expectation subtracts its
+//! built-in names, and a dedicated smoke asserts it did not
+//! register built-in at all (including the group-granular case: a
+//! group with only `"m"` keys registered nothing). A second smoke
+//! asserts the staged module set equals the loaded module set:
+//! every `modules_load=` entry loaded, no module loaded that was
+//! not staged. Neither new smoke reads the recorded baseline, so
+//! both evaluate independently of the baseline's known-stale state
+//! (see the correction note at the table).
 //! Habitat: the CI kernel-test invocation —
 //! `cargo narf test --features cgroup-all,container` (cargo narf itself
 //! adds `kernel-test` + `module-allow-unsigned`), per
@@ -662,6 +676,234 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
     "intel-vmd",
 ];
 
+// ── config `"m"` drivers: the census's view of the module set ─────
+//
+// The census cannot see the TOML file, the translator's
+// `ResolvedConfig.modules`, or the host-side composition plan — it
+// runs in the booted kernel. The one in-kernel record of the `"m"`
+// set is the `modules_load=` kernel argument: the build wiring
+// (`composition::boot_arguments`, from `plan.modules()`) emits
+// exactly the autoloaded `.ko` guest paths, and the config path
+// joins the `"m"` manifests into that plan, so for a
+// `--config`-only invocation `modules_load=` IS the config's `"m"`
+// set, as guest paths (`lib/modules/<stem>.ko`, stem =
+// `composition::module_guest_path`). The two smokes below key off
+// it, never off the config file.
+//
+// Why not `cfg!` per driver? Frame has no per-driver feature
+// names: the translator emits `narf-drivers-net/<key>` as
+// *dependency* features of frame, and `cfg!(feature =
+// "narf-drivers-net/<key>")` is false even when that feature is
+// enabled (verified with a scratch crate on the pinned toolchain:
+// Cargo sets the `feature` cfg only for the crate's own named
+// features). A cfg check could not tell `"m"` from `"n"` anyway —
+// both leave the feature off — and a raw `--features` flag could
+// spoof it on. `modules_load=` cannot be spoofed that way: it is
+// computed from the plan, and the raw-`--features` conflict the
+// tripwire must catch (a driver both `"m"` in the config and
+// linked built-in via `--features`) shows up as the driver being
+// in `modules_load=` AND in the snapshot — which the exclusion
+// smoke fails loudly.
+//
+// What this cannot see (named explicitly): the host-side equality
+// `plan.modules() == config.modules` itself. The plan is a
+// host-side struct; the census sees only its `modules_load=`
+// projection. The join itself is host-tested (the
+// `config_module_crates` / `build_module_args` tests in
+// `build/cargo-narf/src/dev.rs`, lane M2), and `composition::load`
+// turns every joined manifest into a plan component — its only
+// silent-drop hazard, a duplicate `(package, mode)`, is a loud
+// bail, not a skip. What the census DOES close is the guest side:
+// staged-for-autoload == actually-loaded, exactly. A host defect
+// that staged the wrong set would still have to survive both the
+// host tests and this guest check to reach a boot unnoticed.
+// The initramfs file listing is deliberately NOT the observation
+// point: kernel-test boots always stage loader fixtures at the
+// same guest paths (`lib/modules/narf_drivers_net_e1000.ko`,
+// `lib/modules/narf_drivers_net_igc.ko`, `lib/modules/narf_test_module.ko`,
+// `lib/modules/test-fixtures/*.ko.lz4` — see `run_boot` in
+// `build/cargo-narf/src/dev.rs`), so initramfs contents cannot
+// distinguish a config `"m"` `.ko` from a loader fixture, while
+// `modules_load=` lists only the autoloaded plan modules.
+//
+// Boundary — explicit `--module-crate` modules: they ride the same
+// `modules_load=` path, so the smokes treat them as staged
+// modules, not config drivers. The module-set smoke is exact for
+// them by count (a user module that failed to load trips the count
+// check) but cannot map an unknown stem to a manifest name, so it
+// excuses one unknown loaded name per unknown `modules_load`
+// entry. The exclusion smoke ignores unknown stems entirely. A
+// `--module-crate` entry for one of the six drivers below in a
+// build where that driver is ALSO built in (no `*-module-only`
+// hatch) trips the exclusion smoke: built-in + `.ko` for the same
+// driver is only sound with the hatch, which suppresses the
+// built-in registration and keeps the census green.
+
+/// One config `"m"` driver as the census can observe it.
+struct ModuleDriver {
+    /// Config group (`"net"` / `"storage"`), for the
+    /// group-granular assertion.
+    group: &'static str,
+    /// Guest `.ko` stem: the cargo package with `-` → `_`
+    /// (`composition::module_guest_path`), e.g.
+    /// `narf_drivers_net_e1000` for
+    /// `lib/modules/narf_drivers_net_e1000.ko`.
+    stem: &'static str,
+    /// `Module::name()`: the crate's `narf_driver! { name: ... }`
+    /// manifest name — equal to the config key for all six.
+    module_name: &'static str,
+    /// Built-in initcall names the driver registers when linked
+    /// (`narf_init::registered_names`), from the facade register
+    /// sites. `realtek` owns the three Late PHY-firmware names
+    /// too: they are `#[cfg(feature = "realtek")]` in the
+    /// facade's `register_late_firmware_initcalls`, so they
+    /// follow the driver, not the group.
+    builtin_names: &'static [&'static str],
+}
+
+/// The six valid `"m"` keys (translator authority:
+/// `configs::MODULE_CRATES` in `build/cargo-narf/src/dev/configs.rs`),
+/// as the census observes them. Stems grounded in
+/// `composition::module_guest_path` (package with `-` → `_` plus
+/// `.ko`); module names grounded in each crate's `narf_driver!`
+/// name (`e1000`, `igc`, `mlx4`, `aqc1xx`, `realtek`, `nvme`);
+/// built-in names grounded in the facade register sites and the
+/// `*_GROUP_NAMES` tables above. A key gains a row here exactly
+/// when it gains a row in `MODULE_CRATES` — never ahead of it.
+const MODULE_DRIVERS: &[ModuleDriver] = &[
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_aqc1xx",
+        module_name: "aqc1xx",
+        builtin_names: &["aqc1xx"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_e1000",
+        module_name: "e1000",
+        builtin_names: &["e1000"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_igc",
+        module_name: "igc",
+        builtin_names: &["igc"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_mlx4",
+        module_name: "mlx4",
+        builtin_names: &["mlx4"],
+    },
+    ModuleDriver {
+        group: "net",
+        stem: "narf_drivers_net_realtek",
+        module_name: "realtek",
+        builtin_names: &[
+            "realtek",
+            "rtl8127-phy-firmware",
+            "rtl8125-phy-firmware",
+            "rtl8126-phy-firmware",
+        ],
+    },
+    ModuleDriver {
+        group: "storage",
+        stem: "narf_drivers_nvme",
+        module_name: "nvme",
+        builtin_names: &["nvme"],
+    },
+];
+
+/// Strip the `lib/modules/` prefix and the `.ko` / `.ko.lz4`
+/// suffix from a `modules_load=` entry, leaving the guest stem
+/// (`narf_drivers_net_e1000`). Unknown shapes pass through
+/// unchanged, so they simply match no table row.
+fn guest_module_stem(path: &str) -> &str {
+    let path = path.strip_prefix("lib/modules/").unwrap_or(path);
+    path.strip_suffix(".ko.lz4")
+        .or_else(|| path.strip_suffix(".ko"))
+        .unwrap_or(path)
+}
+
+/// The `MODULE_DRIVERS` row for a guest stem, if the stem is a
+/// config `"m"` driver.
+fn module_driver_for_stem(stem: &str) -> Option<&'static ModuleDriver> {
+    MODULE_DRIVERS.iter().find(|driver| driver.stem == stem)
+}
+
+/// The `MODULE_DRIVERS` row for a loaded-module name, if the name
+/// is a config `"m"` driver.
+fn module_driver_for_name(name: &str) -> Option<&'static ModuleDriver> {
+    MODULE_DRIVERS
+        .iter()
+        .find(|driver| driver.module_name == name)
+}
+
+/// The config `"m"` drivers named by a `modules_load=` value: the
+/// table rows for the entries that are config drivers, plus the
+/// count of entries that are not (user-supplied `--module-crate`
+/// modules: staged and autoloaded the same way, but not config
+/// drivers, so the census cannot map them to a built-in name).
+fn modules_load_drivers(value: &str) -> (Vec<&'static ModuleDriver>, usize) {
+    let mut drivers = Vec::new();
+    let mut unknown = 0usize;
+    for entry in value.split(',').filter(|entry| !entry.is_empty()) {
+        match module_driver_for_stem(guest_module_stem(entry)) {
+            Some(driver) => drivers.push(driver),
+            None => unknown += 1,
+        }
+    }
+    (drivers, unknown)
+}
+
+/// Every built-in initcall name the given `"m"` drivers would
+/// register if they were linked built-in.
+fn builtin_names_for_drivers(drivers: &[&'static ModuleDriver]) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for driver in drivers {
+        names.extend_from_slice(driver.builtin_names);
+    }
+    names
+}
+
+/// Compare a staged module set against the loaded set.
+/// `expected_names` are the module names for the known
+/// `modules_load=` stems; `unknown_expected` counts the
+/// `modules_load=` entries with no table row (user-supplied
+/// `--module-crate` modules); `actual_names` are the
+/// `Module::name()` values of every loaded module. Returns
+/// `(missing, extra)`: staged names that did not load, and loaded
+/// names no staged entry accounts for. A known driver name that
+/// was not staged is always extra; an unknown loaded name is
+/// excused, one per unknown staged entry, because a user module's
+/// stem maps to no manifest name the census knows.
+fn diff_module_sets<'a>(
+    expected_names: &[&'a str],
+    unknown_expected: usize,
+    actual_names: &[&'a str],
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let missing: Vec<&'a str> = expected_names
+        .iter()
+        .copied()
+        .filter(|name| !actual_names.contains(name))
+        .collect();
+    let mut extra: Vec<&'a str> = Vec::new();
+    let mut excused = 0usize;
+    for name in actual_names.iter().copied() {
+        if expected_names.contains(&name) {
+            continue;
+        }
+        if module_driver_for_name(name).is_some() {
+            extra.push(name);
+        } else if excused < unknown_expected {
+            excused += 1;
+        } else {
+            extra.push(name);
+        }
+    }
+    (missing, extra)
+}
+
 // ── the fixture ───────────────────────────────────────────────────
 
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -685,6 +927,26 @@ fn smoke_composition_census_matches_baseline() -> TestResult {
     let net_on = cfg!(feature = "drivers-net");
     let storage_on = cfg!(feature = "drivers-storage");
     let nvme_on = cfg!(feature = "drivers-nvme");
+    // Config `"m"` drivers (design §5.6): the `modules_load=`
+    // argument lists the staged `.ko` guest paths — the only
+    // in-kernel record of the `"m"` set (see `MODULE_DRIVERS`
+    // above). Those drivers did not register built-in, so the
+    // baseline-derived expectation subtracts their built-in names
+    // too; without this a correct `"m"` build would fail here for
+    // `"m"` reasons. A raw-`--features` conflict still fails: the
+    // snapshot then HAS a name the expectation excludes (and the
+    // exclusion smoke below names the driver and the cause).
+    // NOTE: this subtraction cannot fix the stale baseline — the
+    // snapshot still carries registrations merged since 2026-11-04
+    // that the table lacks, so this smoke still fails on the tip
+    // for baseline reasons (see the correction note at the table).
+    // Do NOT hand-patch the table to chase it; re-derivation
+    // follows a CI run on the reworked head.
+    let (module_drivers, _) = match narf_boot::args().value("modules_load") {
+        Some(value) => modules_load_drivers(value),
+        None => (Vec::new(), 0),
+    };
+    let module_builtin_names = builtin_names_for_drivers(&module_drivers);
     let mut mismatch = false;
     for (i, stage) in narf_init::Stage::ALL.iter().enumerate() {
         let expected: Vec<&str> = baseline[i]
@@ -693,6 +955,7 @@ fn smoke_composition_census_matches_baseline() -> TestResult {
             .filter(|n| net_on || !NET_GROUP_NAMES.contains(n))
             .filter(|n| storage_on || !STORAGE_GROUP_NAMES.contains(n))
             .filter(|n| nvme_on || *n != "nvme")
+            .filter(|n| !module_builtin_names.contains(n))
             .collect();
         if snap[i].iter().ne(expected.iter()) {
             mismatch = true;
@@ -723,3 +986,140 @@ fn smoke_composition_census_matches_baseline() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("frame/census", smoke_composition_census_matches_baseline);
+
+/// Config `"m"` exclusion (design §5.6): every driver the config
+/// staged as a `.ko` — i.e. every known driver in `modules_load=`
+/// — must NOT have registered built-in. This is the tripwire for
+/// the two silent-failure modes: a `"m"` driver linked built-in
+/// by a raw `--features narf-drivers-net/<drv>` alongside
+/// `--config` (no dev.rs conflict handling exists; the union rule
+/// lets `--features` add the driver back), and a group with only
+/// `"m"` keys whose gate was re-added the same way. It does not
+/// read the recorded baseline, so it evaluates independently of
+/// the baseline's known-stale state, on both arches. With no
+/// `modules_load=` (the `all` / `minimal` configs, and every CI
+/// kernel-test boot today) it passes vacuously.
+fn smoke_config_module_drivers_not_built_in() -> TestResult {
+    let Some(snap) = SNAPSHOT.lock().clone() else {
+        return TestResult::Fail(
+            "census snapshot missing — capture() did not run before the harness",
+        );
+    };
+    let Some(modules_load) = narf_boot::args().value("modules_load") else {
+        return TestResult::Pass;
+    };
+    let (drivers, _) = modules_load_drivers(modules_load);
+    if drivers.is_empty() {
+        return TestResult::Pass;
+    }
+    let mut offending = false;
+    for driver in &drivers {
+        for name in driver.builtin_names {
+            if snap.iter().any(|stage| stage.contains(name)) {
+                offending = true;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "census-module-exclusion: {} is \"m\" in the config (staged as lib/modules/{}.ko) but registered built-in as {name} — the driver was linked into the image anyway, e.g. by a raw --features flag alongside --config",
+                    driver.module_name, driver.stem,
+                );
+            }
+        }
+    }
+    // Group-granular: a group with only `"m"` keys contributes no
+    // gate at all, so the facade is not linked and the group must
+    // have registered nothing — not just the `"m"` drivers' own
+    // names, but the group's whole name set.
+    if !cfg!(feature = "drivers-net") && drivers.iter().any(|driver| driver.group == "net") {
+        for name in NET_GROUP_NAMES {
+            if snap.iter().any(|stage| stage.contains(name)) {
+                offending = true;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "census-module-exclusion: net group is all-\"m\" (gate off) but {name} registered built-in",
+                );
+            }
+        }
+    }
+    if !cfg!(feature = "drivers-storage") && drivers.iter().any(|driver| driver.group == "storage")
+    {
+        for name in STORAGE_GROUP_NAMES {
+            if snap.iter().any(|stage| stage.contains(name)) {
+                offending = true;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "census-module-exclusion: storage group is all-\"m\" (gate off) but {name} registered built-in",
+                );
+            }
+        }
+        if snap.iter().any(|stage| stage.contains(&"nvme")) {
+            offending = true;
+            let _ = writeln!(
+                narf_console::Writer,
+                "census-module-exclusion: storage group is all-\"m\" (gate off) but nvme registered built-in",
+            );
+        }
+    }
+    if offending {
+        return TestResult::Fail(
+            "a config \"m\" driver registered built-in (see census-module-exclusion lines)",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!("frame/census", smoke_config_module_drivers_not_built_in);
+
+/// Staged-module-set equality (design §5.6): the `.ko` set staged
+/// for autoload must equal exactly the set that loaded — no
+/// missing module (staged but not loaded), no extra module
+/// (loaded but not staged). Observation point: `modules_load=`
+/// (the plan's autoload set, i.e. the config's `"m"` set for a
+/// `--config`-only invocation — see `MODULE_DRIVERS` above)
+/// against the loaded-module registry
+/// (`narf_modules::registry::snapshot()`, names are the crates'
+/// `narf_driver!` manifest names). `capture()` runs before the
+/// harness, so no smoke has loaded a module yet: at this point
+/// the registry holds exactly the autoloaded set, and a missing
+/// entry means its `.ko` failed to load (or was never staged).
+/// Exact for the config `"m"` set; count-based for user-supplied
+/// `--module-crate` modules (see `diff_module_sets`). Does not
+/// read the recorded baseline, so it evaluates independently of
+/// the baseline's known-stale state, on both arches. With no
+/// `modules_load=` it asserts the registry is empty.
+fn smoke_staged_module_set_equals_loaded() -> TestResult {
+    let (drivers, unknown) = match narf_boot::args().value("modules_load") {
+        Some(value) => modules_load_drivers(value),
+        None => (Vec::new(), 0),
+    };
+    let expected: Vec<&str> = drivers.iter().map(|driver| driver.module_name).collect();
+    let loaded = narf_modules::registry::snapshot();
+    let actual: Vec<&str> = loaded.iter().map(|module| module.name()).collect();
+    let (missing, extra) = diff_module_sets(&expected, unknown, &actual);
+    let count_mismatch = actual.len() != expected.len() + unknown;
+    if missing.is_empty() && extra.is_empty() && !count_mismatch {
+        return TestResult::Pass;
+    }
+    for name in &missing {
+        let _ = writeln!(
+            narf_console::Writer,
+            "census-module-set: missing — staged for autoload but not loaded: {name}",
+        );
+    }
+    for name in &extra {
+        let _ = writeln!(
+            narf_console::Writer,
+            "census-module-set: extra — loaded but not staged for autoload: {name}",
+        );
+    }
+    if count_mismatch {
+        let _ = writeln!(
+            narf_console::Writer,
+            "census-module-set: count — modules_load lists {} entries, {} modules loaded",
+            expected.len() + unknown,
+            actual.len(),
+        );
+    }
+    TestResult::Fail(
+        "staged module set differs from the loaded module set (see census-module-set lines)",
+    )
+}
+kernel_test_in!("frame/census", smoke_staged_module_set_equals_loaded);
