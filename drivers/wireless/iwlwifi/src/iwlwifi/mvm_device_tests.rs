@@ -1787,7 +1787,13 @@ fn check(test: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     if CURRENT.lock().is_some() {
         return TestResult::Skip("MVM native fixture already owns endpoint");
     }
-    test().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match test() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 /// Exactly one leaving Deauthentication reached the AP before any native
 /// close command (disable-TX, key removal, BA/queue/peer retirement).

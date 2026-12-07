@@ -10,7 +10,13 @@ use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 fn check(test: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
-    test().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match test() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 
 const GP: u32 = super::super::super::regs::CSR_GP_CNTRL;

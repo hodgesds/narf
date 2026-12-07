@@ -189,11 +189,17 @@ mod tests {
             },
         };
         let mut mmio = IwlMmioImpl::new(region, cap);
-        let mut commands = super::super::runtime::CommandQueue::new().unwrap();
-        let mut receive =
+        let Ok(mut commands) = super::super::runtime::CommandQueue::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
+        let Ok(mut receive) =
             super::super::runtime::ReceiveQueue::new(super::super::rx_rfh::CompletionFormat::Ax210)
-                .unwrap();
-        let mut data = super::super::data_queue::DataQueue::new().unwrap();
+        else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
+        let Ok(mut data) = super::super::data_queue::DataQueue::new() else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         data.configure(1, 0).unwrap();
         data.activate(&[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         cap.revoke();

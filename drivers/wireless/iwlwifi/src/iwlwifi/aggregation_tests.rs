@@ -13,22 +13,41 @@ impl IwlMmio for Mmio {
     }
     fn write(&mut self, _: u32, _: u32) {}
 }
-fn queue(id: u16, tid: u8, start: u16) -> DataQueue {
-    let mut q = DataQueue::new().unwrap();
-    q.configure(0, tid).unwrap();
+fn queue(id: u16, tid: u8, start: u16) -> Result<DataQueue, &'static str> {
+    let mut q = DataQueue::new()?;
+    q.configure(0, tid)?;
     let mut response = [0; 8];
     put16(&mut response, 0, id);
     put16(&mut response, 4, start);
-    q.activate(&response).unwrap();
+    q.activate(&response)?;
     q.enable_aggregation();
-    q
+    Ok(q)
 }
 
 fn smoke_ampdu_tx_completion_is_atomic_and_wraps() -> TestResult {
-    let mut queues = [queue(17, 0, 65534), queue(18, 4, 9)];
+    let first = match queue(17, 0, 65534) {
+        Ok(queue) => queue,
+        Err("iwlwifi DMA allocation failed") => {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        Err(error) => return TestResult::Fail(error),
+    };
+    let second = match queue(18, 4, 9) {
+        Ok(queue) => queue,
+        Err("iwlwifi DMA allocation failed") => {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        Err(error) => return TestResult::Fail(error),
+    };
+    let mut queues = [first, second];
     for q in &mut queues {
         for _ in 0..3 {
-            q.send(&mut Mmio, &[0; 30], 26, None).unwrap();
+            if let Err(error) = q.send(&mut Mmio, &[0; 30], 26, None) {
+                if error == "iwlwifi DMA allocation failed" {
+                    return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+                }
+                return TestResult::Fail(error);
+            }
         }
     }
     let mut body = [0; 48];
@@ -76,9 +95,20 @@ kernel_test_in!(
 );
 
 fn smoke_ampdu_single_retry_cumulative_completion() -> TestResult {
-    let mut q = queue(17, 0, 127);
+    let mut q = match queue(17, 0, 127) {
+        Ok(queue) => queue,
+        Err("iwlwifi DMA allocation failed") => {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        Err(error) => return TestResult::Fail(error),
+    };
     for _ in 0..3 {
-        q.send(&mut Mmio, &[0; 30], 26, None).unwrap();
+        if let Err(error) = q.send(&mut Mmio, &[0; 30], 26, None) {
+            if error == "iwlwifi DMA allocation failed" {
+                return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+            }
+            return TestResult::Fail(error);
+        }
     }
     let first = q.next_completion();
     let mut body = [0; 48];

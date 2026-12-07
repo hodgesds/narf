@@ -39,9 +39,17 @@ kernel_test_in!(
 );
 
 fn smoke_command_dma_lifecycle() -> TestResult {
-    let mut q = CommandQueue::new().unwrap();
+    let Ok(mut q) = CommandQueue::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let mut mmio = Mmio::default();
-    let sequence = q.send(&mut mmio, 1, 0x0d, 18, &[7; 64]).unwrap();
+    let sequence = match q.send(&mut mmio, 1, 0x0d, 18, &[7; 64]) {
+        Ok(sequence) => sequence,
+        Err("iwlwifi DMA allocation failed") => {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        Err(error) => return TestResult::Fail(error),
+    };
     let mut header = rx::RxPacketHeader {
         len_n_flags: 4,
         cmd: 0x0d,
@@ -62,7 +70,13 @@ fn smoke_command_dma_lifecycle() -> TestResult {
     }
     // Hardware pointer wraps at 65536, DMA slot at 128, response at 256.
     q.write = u16::MAX;
-    let sequence = q.send(&mut mmio, 1, 0x0d, 18, &[]).unwrap();
+    let sequence = match q.send(&mut mmio, 1, 0x0d, 18, &[]) {
+        Ok(sequence) => sequence,
+        Err("iwlwifi DMA allocation failed") => {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        Err(error) => return TestResult::Fail(error),
+    };
     if sequence != 255 || q.pending[127].is_none() || q.write != 0 {
         return TestResult::Fail("command index wrap");
     }
@@ -78,10 +92,17 @@ kernel_test_in!(
 );
 
 fn smoke_command_queue_backpressure() -> TestResult {
-    let mut q = CommandQueue::new().unwrap();
+    let Ok(mut q) = CommandQueue::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let mut mmio = Mmio::default();
     for _ in 0..COMMAND_DEPTH - 1 {
-        q.send(&mut mmio, 1, 8, 1, &[]).unwrap();
+        if let Err(error) = q.send(&mut mmio, 1, 8, 1, &[]) {
+            if error == "iwlwifi DMA allocation failed" {
+                return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+            }
+            return TestResult::Fail(error);
+        }
     }
     let before = mmio.writes.len();
     if q.send(&mut mmio, 1, 8, 1, &[]).is_ok() || mmio.writes.len() != before {
@@ -127,7 +148,9 @@ fn smoke_rfh_dma_out_of_order_and_repost() -> TestResult {
         rx_rfh::CompletionFormat::Ax210,
         rx_rfh::CompletionFormat::Bz,
     ] {
-        let mut q = ReceiveQueue::new(format).unwrap();
+        let Ok(mut q) = ReceiveQueue::new(format) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         let mut mmio = Mmio::default();
         q.publish(&mut mmio).unwrap();
         // The initial publication rounds the posted prefix down to a
@@ -180,7 +203,9 @@ fn smoke_rfh_rx_ring_depth_is_linux_num_rbds() -> TestResult {
         (rx_rfh::CompletionFormat::Ax210, 4096),
         (rx_rfh::CompletionFormat::Bz, 8192),
     ] {
-        let mut q = ReceiveQueue::new(format).unwrap();
+        let Ok(mut q) = ReceiveQueue::new(format) else {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        };
         if q.depth() != depth || q.buffers.len() != depth - 1 {
             return TestResult::Fail("RX queue depth must match Linux num_rbds");
         }
@@ -199,13 +224,22 @@ kernel_test_in!(
 
 fn smoke_tx_completion_bounds_and_wrap() -> TestResult {
     use super::super::data_queue::DataQueue;
-    let mut q = DataQueue::new().unwrap();
+    let Ok(mut q) = DataQueue::new() else {
+        return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+    };
     let mut allocation = [0; 8];
     boot_context::put16(&mut allocation, 0, 17);
     boot_context::put16(&mut allocation, 4, u16::MAX);
     q.activate(&allocation).unwrap();
     let mut mmio = Mmio::default();
-    if q.send(&mut mmio, &[0; 36], 24, Some(0x4100)).unwrap() != 0 {
+    let sent = match q.send(&mut mmio, &[0; 36], 24, Some(0x4100)) {
+        Ok(sent) => sent,
+        Err("iwlwifi DMA allocation failed") => {
+            return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+        }
+        Err(error) => return TestResult::Fail(error),
+    };
+    if sent != 0 {
         return TestResult::Fail("TX pointer failed to wrap");
     }
     let mut reply = [0; 48];

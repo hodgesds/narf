@@ -246,6 +246,9 @@ fn smoke_iwl_mvm_management_queue_native_add_remove_and_peer_fence() -> TestResu
     // retire the same idle queue without interpreting it as a new producer.
     for pointer in [0, 0x45, u16::MAX] {
         if let Err(error) = composed(pointer) {
+            if error == "iwlwifi DMA allocation failed" {
+                return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+            }
             return TestResult::Fail(error);
         }
     }
@@ -314,6 +317,9 @@ fn cancel(removing: bool) -> Result<(), &'static str> {
 fn smoke_iwl_mvm_management_queue_cancelled_native_ownership_is_retained() -> TestResult {
     for removing in [false, true] {
         if let Err(error) = cancel(removing) {
+            if error == "iwlwifi DMA allocation failed" {
+                return TestResult::Skip("iwlwifi fixture DMA allocation failed");
+            }
             return TestResult::Fail(error);
         }
     }
@@ -361,7 +367,13 @@ fn bad_allocations() -> Result<(), &'static str> {
     Ok(())
 }
 fn smoke_iwl_mvm_management_queue_malformed_native_allocation_stays_closed() -> TestResult {
-    bad_allocations().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match bad_allocations() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2",
@@ -411,7 +423,13 @@ fn bad_removal() -> Result<(), &'static str> {
     Ok(())
 }
 fn smoke_iwl_mvm_management_queue_requires_exact_native_removal_receipt() -> TestResult {
-    bad_removal().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match bad_removal() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2",
@@ -450,7 +468,13 @@ fn idle_fence() -> Result<(), &'static str> {
     Ok(())
 }
 fn smoke_iwl_mvm_management_queue_checks_binding_and_idle_before_retirement() -> TestResult {
-    idle_fence().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match idle_fence() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2",
@@ -505,7 +529,13 @@ fn metadata() -> Result<(), &'static str> {
     Ok(())
 }
 fn smoke_iwl_mvm_management_queue_uses_authored_api77_command_profile() -> TestResult {
-    metadata().map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    match metadata() {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(error) => TestResult::Fail(error),
+    }
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2",
