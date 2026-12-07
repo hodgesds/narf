@@ -1281,11 +1281,139 @@ fn smoke_perf_remote_pmu_call_times_out() -> narf_kernel_test::TestResult {
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
 narf_kernel_test::kernel_test_in!("syscall_abi/perf", smoke_perf_remote_pmu_call_times_out);
 
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let current = narf_lib::percpu::current_cpu();
+    let Some(cpu) = (0..narf_lib::percpu::MAX_CPUS)
+        .find(|&cpu| cpu != current && narf_lib::smp::is_online(cpu as u32))
+    else {
+        return TestResult::Skip("requires a second online CPU");
+    };
+    // A real sampled counter on the remote CPU, as `perf record -a` owns
+    // one per CPU: allocate first, while the mailbox is free.
+    let topo = narf_arch::x86_64::pmu_hybrid::topology();
+    let pmu = topo
+        .pmu_of_cpu(cpu)
+        .unwrap_or(narf_arch::x86_64::pmu_hybrid::CorePmu::Cpu);
+    let Ok(hw) = narf_arch::x86_64::pmu_events::resolve_hardware(pmu, 0) else {
+        return TestResult::Skip("cycles did not resolve on the destination's PMU");
+    };
+    let cycles = CoreEvent {
+        pmu,
+        cpus: topo.cpus_of(pmu),
+        class: hw.class,
+        hw,
+    };
+    let counter = match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
+        Ok(RemotePmuReply::Counter(Ok(counter))) => counter,
+        Ok(RemotePmuReply::Counter(Err(_))) => {
+            return TestResult::Skip("destination CPU has no PMU");
+        }
+        _ => return TestResult::Fail("remote counter allocation did not reach its destination"),
+    };
+    // A distinctive base: the fallback must return exactly this, not 0
+    // (0 would corrupt `disable`/`snapshot` via `raw - base` wrapping).
+    const BASE: u64 = 0x5A5A_5A5A_5A5A_5A5A;
+    const PERIOD: u64 = 100_000;
+    let mut event = PerfEventFile {
+        attr: PerfEventAttr::default(),
+        id: 0,
+        target_task: u64::MAX,
+        target_pid: 0,
+        target_cpu: cpu as i32,
+        inherited_tasks: IrqSafeSpinLock::new(InheritedTaskState {
+            live: Vec::new(),
+            retired_software_ns: 0,
+            target_software_retired: false,
+        }),
+        lifecycle: IrqSafeSpinLock::new(()),
+        enabled: AtomicBool::new(false),
+        scheduling_error: AtomicBool::new(false),
+        count_base: AtomicU64::new(BASE),
+        count_accumulated: AtomicU64::new(0),
+        sched: IrqSafeSpinLock::new(SchedState::new()),
+        multiplex_cursor: AtomicUsize::new(0),
+        registered: AtomicBool::new(false),
+        sample_lost: AtomicU64::new(0),
+        output_paused: AtomicBool::new(false),
+        refresh_hup: AtomicBool::new(false),
+        refresh_limit: AtomicU32::new(0),
+        wakeup_pending: AtomicU32::new(0),
+        readiness: narf_lib::readiness::Readiness::new(0),
+        sample_period: AtomicU64::new(PERIOD),
+        sample_period_left: AtomicU64::new(PERIOD),
+        last_sample_period: AtomicU64::new(PERIOD),
+        sample_frequency: 0,
+        last_sample_ns: AtomicU64::new(0),
+        software_clock: None,
+        core_event: None,
+        topdown_group: AtomicBool::new(false),
+        topdown_saved: IrqSafeSpinLock::new((0, 0)),
+        mmap_seq: AtomicU32::new(0),
+        mmap: IrqSafeSpinLock::new(None),
+        output_target: IrqSafeSpinLock::new(None),
+        bpf_prog: IrqSafeSpinLock::new(None),
+        group_members: IrqSafeSpinLock::new(Vec::new()),
+        _group_leader: None,
+        pmu_counter: Some(counter),
+    };
+    let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
+    // Hold the target's mailbox in RESERVED, as a peer that never answers
+    // would: the residual read inside `raw_count` must time out instead of
+    // spinning forever — and must not panic (#3132 turned the detach
+    // wedge into a panic via `expect`/`unreachable!`).
+    if mailbox
+        .state
+        .compare_exchange(
+            RemotePmuMailbox::IDLE,
+            RemotePmuMailbox::RESERVED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        // Take the counter out first: Drop would park it for the mux
+        // timer, and the explicit release below must be the only one.
+        let Some(counter) = event.pmu_counter.take() else {
+            return TestResult::Fail("test event lost its counter");
+        };
+        release_pmu_on(counter);
+        return TestResult::Skip("target mailbox busy");
+    }
+    let value = event.raw_count();
+    // Restore the mailbox whatever the call did; the call must not have
+    // sent anything (it times out reserving), so IDLE is the exact state.
+    mailbox
+        .state
+        .store(RemotePmuMailbox::IDLE, Ordering::Release);
+    // Take the counter out before Drop: Drop would park it for the mux
+    // timer, and the explicit release below must be the only one.
+    let Some(counter) = event.pmu_counter.take() else {
+        return TestResult::Fail("test event lost its counter");
+    };
+    release_pmu_on(counter);
+    if value != BASE {
+        return TestResult::Fail(
+            "raw_count on a timed-out remote call did not return the last folded value",
+        );
+    }
+    TestResult::Pass
+}
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+narf_kernel_test::kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_raw_count_falls_back_on_remote_timeout
+);
+
 #[cfg(target_arch = "x86_64")]
-fn read_pmu_on(counter: narf_arch::x86_64::pmu::PmuCounter) -> u64 {
+fn read_pmu_on(
+    counter: narf_arch::x86_64::pmu::PmuCounter,
+) -> Result<u64, narf_arch::x86_64::pmu::PmuError> {
     match remote_pmu_call(counter.cpu as usize, RemotePmuCommand::Read(counter)) {
-        Ok(RemotePmuReply::Value(value)) => value,
-        _ => unreachable!("live remote PMU allocation became unreachable"),
+        Ok(RemotePmuReply::Value(value)) => Ok(value),
+        Ok(_) => unreachable!("read PMU command returned the wrong reply"),
+        Err(err) => Err(err),
     }
 }
 
@@ -2275,11 +2403,33 @@ impl PerfEventFile {
         #[cfg(target_arch = "x86_64")]
         if let Some(counter) = self.pmu_counter {
             let period = self.sample_period.load(Ordering::Acquire);
-            if period != 0 {
-                return sampling_residual_on(counter, period)
-                    .expect("live sampled PMU counter rejected its configured period");
-            }
-            return read_pmu_on(counter);
+            // A live counter on a CPU in a PMI storm may not answer in
+            // time (#3131): the remote call returns Err instead of
+            // wedging, and a failed read must not panic the caller
+            // (`disable`/`enable`/`reset`/`read` all flow through here).
+            // Report the last folded value — `count_base`, so every
+            // caller's `raw - base` delta is exactly zero — and kick the
+            // owner's mux timer so the work is retried when the storm
+            // passes. At most one partial period is lost, never
+            // fabricated: the frozen residual telescopes across
+            // enable/disable pairs, so a stale base is exactly correct
+            // for `enable` and a zero delta for `disable`/`snapshot`.
+            let live = if period != 0 {
+                sampling_residual_on(counter, period).ok()
+            } else {
+                // Counting CPU events never own `pmu_counter` (open
+                // allocates it only for sampled CPU events), so this
+                // arm is latent today; keep it with the same fallback
+                // for the day one does.
+                read_pmu_on(counter).ok()
+            };
+            return match live {
+                Some(value) => value,
+                None => {
+                    perf_mux_kick(counter.cpu as usize);
+                    self.count_base.load(Ordering::Acquire)
+                }
+            };
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(counter) = self.pmu_counter {
