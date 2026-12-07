@@ -1180,3 +1180,36 @@ kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2/ap",
     smoke_iwl_native_ap_api77_held_power_original_source_policy_and_dropped_waiter_retire
 );
+/// A DMA failure on the MVM key-op path must surface as errno 12 so the
+/// key-op sites Skip instead of Fail on DMA exhaustion (#3073). The MVM
+/// `apply_ap` used to collapse the DMA cause to 5/22, so the same failure
+/// Failed here instead of Skipping. DMA exhaustion is environmental (the
+/// 1 GiB guest's DMA32 pool), so like `held_source` this passes when the
+/// pool holds and Skips when the key add itself runs out of DMA.
+fn mvm_key_dma_failure_skips() -> Result<(), &'static str> {
+    let _platform = Platform::new();
+    let f = Fixture::new()?;
+    f.start(true)?;
+    let a = f.authority()?;
+    let key = narf_wireless::OwnedKey::new(narf_wireless::KeyParams {
+        idx: 1,
+        pairwise: false,
+        peer: None,
+        cipher: narf_wireless::CIPHER_SUITE_CCMP,
+        key: GTK.to_vec(),
+        seq: Vec::new(),
+        default_mgmt: false,
+    });
+    match run(f.h.device.add_key_ap_async(&a, key))? {
+        Ok(()) => Ok(()),
+        Err(12) => Err("iwlwifi DMA allocation failed"),
+        Err(_) => Err("API77 AP MVM group key failed with a non-DMA error"),
+    }
+}
+fn smoke_iwl_native_ap_api77_mvm_key_dma_failure_skips() -> TestResult {
+    check(mvm_key_dma_failure_skips)
+}
+kernel_test_in!(
+    "drivers/wireless/iwlwifi/gen2/ap",
+    smoke_iwl_native_ap_api77_mvm_key_dma_failure_skips
+);

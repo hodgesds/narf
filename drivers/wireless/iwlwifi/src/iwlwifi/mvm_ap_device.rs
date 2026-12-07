@@ -472,17 +472,29 @@ impl Device {
             .await;
             let mut ap = match result {
                 Ok(ap) => Box::new(ap),
-                Err(_) => {
+                Err(error) => {
                     let _ = self.stop_ap_locked(state).await;
-                    return Err(5);
+                    return Err(if error == "iwlwifi DMA allocation failed" {
+                        12
+                    } else {
+                        5
+                    });
                 }
             };
             let hw = owner.ap_hardware();
-            if early.install(&mut ap, hw).await.is_err()
-                || ap.enable_beacon(hw).await.is_err()
-                || request.check().is_err()
-                || ap.current().is_err()
-            {
+            let start_error = match early.install(&mut ap, hw).await {
+                Ok(()) => ap.enable_beacon(hw).await.err(),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = start_error {
+                let _ = self.stop_ap_locked(state).await;
+                return Err(if error == "iwlwifi DMA allocation failed" {
+                    12
+                } else {
+                    5
+                });
+            }
+            if request.check().is_err() || ap.current().is_err() {
                 let _ = self.stop_ap_locked(state).await;
                 return Err(5);
             }
@@ -590,7 +602,15 @@ impl Device {
             let _ = self.stop_ap_locked(state).await;
             return Err(5);
         }
-        result.map_err(|_| if uncertain { 5 } else { 22 })
+        result.map_err(|error| {
+            if error == "iwlwifi DMA allocation failed" {
+                12
+            } else if uncertain {
+                5
+            } else {
+                22
+            }
+        })
     }
     pub(super) fn ap_step(&self, mut cx: Option<&mut Context<'_>>) -> Vec<(Vec<u8>, Publication)> {
         if let Some(cx) = cx.as_ref() {
