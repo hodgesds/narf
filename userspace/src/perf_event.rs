@@ -1406,6 +1406,74 @@ narf_kernel_test::kernel_test_in!(
     smoke_perf_raw_count_falls_back_on_remote_timeout
 );
 
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+fn smoke_perf_release_pmu_on_ignores_remote_timeout() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let current = narf_lib::percpu::current_cpu();
+    let Some(cpu) = (0..narf_lib::percpu::MAX_CPUS)
+        .find(|&cpu| cpu != current && narf_lib::smp::is_online(cpu as u32))
+    else {
+        return TestResult::Skip("requires a second online CPU");
+    };
+    // A real sampled counter on the remote CPU, as `perf record -a` owns
+    // one per CPU: allocate first, while the mailbox is free.
+    let topo = narf_arch::x86_64::pmu_hybrid::topology();
+    let pmu = topo
+        .pmu_of_cpu(cpu)
+        .unwrap_or(narf_arch::x86_64::pmu_hybrid::CorePmu::Cpu);
+    let Ok(hw) = narf_arch::x86_64::pmu_events::resolve_hardware(pmu, 0) else {
+        return TestResult::Skip("cycles did not resolve on the destination's PMU");
+    };
+    let cycles = CoreEvent {
+        pmu,
+        cpus: topo.cpus_of(pmu),
+        class: hw.class,
+        hw,
+    };
+    let counter = match remote_pmu_call(cpu, RemotePmuCommand::AllocateCore(cycles, true, true)) {
+        Ok(RemotePmuReply::Counter(Ok(counter))) => counter,
+        Ok(RemotePmuReply::Counter(Err(_))) => {
+            return TestResult::Skip("destination CPU has no PMU");
+        }
+        _ => return TestResult::Fail("remote counter allocation did not reach its destination"),
+    };
+    let mailbox = &REMOTE_PMU_MAILBOXES[cpu];
+    // Hold the target's mailbox in RESERVED, as a peer that never answers
+    // would: the release inside `release_pmu_on` must time out instead of
+    // spinning forever — and must not panic (#3132 turned the detach
+    // wedge into a panic via `expect`/`unreachable!`).
+    if mailbox
+        .state
+        .compare_exchange(
+            RemotePmuMailbox::IDLE,
+            RemotePmuMailbox::RESERVED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        release_pmu_on(counter);
+        return TestResult::Skip("target mailbox busy");
+    }
+    // The call under test: it must return, not panic, on the timed-out
+    // remote call. `PmuCounter` is `Copy`, and the timed-out call never
+    // sent its command (it times out reserving), so the counter is still
+    // live afterwards and the second release below genuinely frees it.
+    release_pmu_on(counter);
+    // Restore the mailbox whatever the call did; the call must not have
+    // sent anything (it times out reserving), so IDLE is the exact state.
+    mailbox
+        .state
+        .store(RemotePmuMailbox::IDLE, Ordering::Release);
+    release_pmu_on(counter);
+    TestResult::Pass
+}
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+narf_kernel_test::kernel_test_in!(
+    "syscall_abi/perf",
+    smoke_perf_release_pmu_on_ignores_remote_timeout
+);
+
 #[cfg(target_arch = "x86_64")]
 fn read_pmu_on(
     counter: narf_arch::x86_64::pmu::PmuCounter,
@@ -1456,7 +1524,20 @@ fn sampling_residual_on(
 fn release_pmu_on(counter: narf_arch::x86_64::pmu::PmuCounter) {
     match remote_pmu_call(counter.cpu as usize, RemotePmuCommand::Release(counter)) {
         Ok(RemotePmuReply::Released) => {}
-        _ => unreachable!("live remote PMU allocation became unreachable"),
+        Ok(_) => unreachable!("release PMU command returned the wrong reply"),
+        // A live counter on a CPU in a PMI storm may not answer in time
+        // (#3131): the remote call returns Err instead of wedging, and a
+        // failed release must not panic the caller — every caller is a
+        // discard/error path (open validation, `set_sample_period`,
+        // failed fd install), and none depends on the release having
+        // completed synchronously. There is nothing to fall back to: the
+        // counter is being discarded. Do NOT retry or park it for the mux
+        // timer — the target may still have executed the release late
+        // (see `reclaim_remote_mailbox`), and `release` consumes the
+        // allocation exactly once, so a second release would free a slot
+        // that may already belong to another event. At worst one counter
+        // slot stays allocated on the storming CPU.
+        Err(_) => {}
     }
 }
 
