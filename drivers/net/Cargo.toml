@@ -85,6 +85,12 @@ e1000 = ["dep:narf-drivers-net-e1000"]
 e1000-module-only = ["e1000"]
 rtl8125-module-only = ["realtek", "narf-drivers-net-realtek/rtl8125-module-only"]
 mlx4-module-only = ["mlx4"]
+# Keep the igc implementation linked but leave its PCI ids unclaimed so an
+# early-loaded igc.ko can be the device's sole owner.
+igc-module-only = ["igc"]
+# Keep the aqc1xx implementation linked but leave its PCI ids unclaimed so an
+# early-loaded aqc1xx.ko can be the device's sole owner.
+aqc1xx-module-only = ["aqc1xx"]
 # Developer/CI QEMU profile: put the first registered NIC on SLIRP's static
 # 10.0.2.15/24 lease. Production networking remains userspace-configured.
 qemu-static-ipv4 = []

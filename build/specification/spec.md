@@ -79,6 +79,39 @@ kernel IPC. CI checks both native-ring feature configurations.
   name. `--compress` wraps the ELF in the `NRFCMOD` LZ4 envelope with a
   hash-chain match finder (window 64 KiB); the in-tree Wi-Fi driver modules
   compress 2.1x to 3.9x.
+- Commands with common kernel build arguments also accept
+  `--config NAME-OR-PATH`, naming a TOML driver configuration
+  (design `narf-configurable-drivers-design.md` §5.1/§5.2,
+  loader/resolver/validator/translator in
+  `build/cargo-narf/src/dev/configs.rs`). A bare word is a preset name
+  resolving to `configs/<name>.toml` under the repo root: `all`
+  (every driver built in — the configuration production and
+  release builds use, observably identical to no `--config`) or
+  `minimal` (`--no-default-features` plus the always-on core
+  features; the net and storage driver groups are neither compiled
+  into the kernel nor registered). An argument containing `/` or
+  ending in `.toml` is a path, used as-is whether it lives inside
+  the repo or outside it, relative to the cwd. The file lists
+  `[drivers.*]` tables with `"y"` / `"n"` / `"m"` per driver
+  (lane 1: `[drivers.net]` 17 keys, `[drivers.storage]` 7 keys
+  plus the special `nvme` key mapping to the standalone
+  `drivers/nvme` crate; `[drivers.gpu]` lands in lane 2);
+  unspecified keys default to `"y"`, an empty file means all
+  `"y"`, and unknown tables/keys/values are hard errors. `"m"`
+  builds the driver as a loadable module instead of building it
+  in: the same invocation runs `build-module` for the driver's
+  module crate, stamped with the ABI of the kernel being built,
+  stages the `.ko` in the composition's module set, and autoloads
+  it via the embedded `modules_load=` (design §5.6). Only six
+  keys accept `"m"` — net `aqc1xx`, `e1000`, `igc`, `mlx4`,
+  `realtek`, and storage `nvme`; `"m"` on any other net/storage
+  key is a hard error naming the driver, because its module crate
+  has no real datapath. `auto` is reserved for the lane-5
+  test-config generator. `--config` unions with `--features`:
+  `--features` can only add, never turn an `"m"` driver back into
+  a built-in. Configs select `narf-frame` driver features only
+  — the per-driver facade features are selected through the
+  TOML file, not by hand.
 - `cargo narf test test` (kernel-test features) stages its module fixtures in the
   initramfs: `lib/modules/{narf_test_module,narf_module_rt_smoke,
   narf_drivers_net_e1000}.ko` raw, `narf_test_module.ko.lz4`, and the

@@ -45,6 +45,7 @@ mod cachyos_gate;
 mod cachyos_root;
 mod ci_clippy;
 mod composition;
+mod configs;
 mod crate_release;
 mod efi_image;
 mod ext4_host;
@@ -1496,6 +1497,22 @@ pub(crate) struct BuildArgs {
     /// Forward-list of cargo features to enable. Comma-separated.
     #[arg(long, default_value = "")]
     features: String,
+
+    /// TOML driver configuration (design §5.2): a preset name or
+    /// a path. A bare word is a preset name resolving to
+    /// `configs/<name>.toml` (`all`: every driver in; `minimal`:
+    /// always-on core only, net + storage out); an argument
+    /// containing `/` or ending in `.toml` is a path, used as-is,
+    /// relative to the cwd. The file lists `[drivers.*]` tables
+    /// with `"y"` / `"n"` / `"m"` per driver (unspecified defaults
+    /// to `"y"`); `"m"` builds the driver's `.ko` with the kernel
+    /// ABI of the build and stages it for autoload (§5.6), and is
+    /// a hard error for a key with no real-datapath module crate.
+    /// `auto` is reserved for the lane-5 test-config generator.
+    /// Unioned with `--features`; CI passes names/paths, not
+    /// feature vectors.
+    #[arg(long, value_name = "NAME-OR-PATH")]
+    config: Option<String>,
 
     /// External kernel composition manifest. The file can live outside this
     /// checkout and select crates as built-ins or loadable modules.
@@ -5837,14 +5854,109 @@ fn kernel_rustflags(root: &Path, arch: Arch) -> Vec<String> {
     f
 }
 
+/// Manifest path of one config `"m"` module crate (design §5.6),
+/// relative to the workspace root. The translator
+/// (`configs::MODULE_CRATES`) is the only `"m"` authority — this
+/// maps its `(group, key)` pair onto the in-tree crate. A pair
+/// with no mapping is a hard error, never a silent skip, so a
+/// future valid `"m"` key cannot vanish from the build.
+fn config_module_manifest(selection: &configs::ModuleSelection, root: &Path) -> Result<PathBuf> {
+    let relative = match (selection.group, selection.key) {
+        ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
+        ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
+        ("storage", key) => format!("drivers/storage/{key}/Cargo.toml"),
+        (group, key) => bail!(
+            "config module {group}/{key} (package {}) has no in-tree manifest mapping — \
+             add it to `config_module_manifest` with the translator row",
+            selection.package
+        ),
+    };
+    Ok(root.join(relative))
+}
+
+/// The `--module-crate` manifests for a `--config`'s `"m"` set, in
+/// the translator's stable order (net, then storage, each
+/// alphabetical). Empty when no `--config` was passed or the file
+/// has no `"m"` keys: the build then behaves exactly as before —
+/// no extra work, no extra staging. A `--config` that selects a
+/// non-`narf-frame` package is refused here, with the same message
+/// `cargo_build` gives for its feature translation, so the plan
+/// load — which runs before the kernel build — fails fast.
+fn config_module_crates(config: Option<&str>, package: &str, root: &Path) -> Result<Vec<PathBuf>> {
+    let Some(arg) = config else {
+        return Ok(Vec::new());
+    };
+    if package != "narf-frame" {
+        bail!("--config selects narf-frame driver features and requires --package narf-frame");
+    }
+    let resolved = configs::resolve(arg, root)?;
+    resolved
+        .modules
+        .iter()
+        .map(|selection| config_module_manifest(selection, root))
+        .collect()
+}
+
 fn composition_plan(args: &BuildArgs, root: &Path) -> Result<composition::Plan> {
+    // Config-driven `"m"` modules (design §5.6): the config's module
+    // set joins the `--module-crate` staging list, so one plan carries
+    // both. The plan load resolves each manifest with `cargo metadata`
+    // before any kernel build starts — a missing or broken `"m"` crate
+    // fails here, loudly, instead of after the build. The `.ko` itself
+    // is compiled by `build_composition_modules` at the end of
+    // `cargo_build`, stamped with the kernel ABI of the kernel being
+    // built, and `default_initramfs` / `run_boot` stage it from the
+    // plan's module set while `boot_arguments` adds its
+    // `modules_load=` entry. Config modules are built by this same
+    // invocation from in-tree sources, so they are unsigned: the plan
+    // is allowed-unsigned exactly when the config has an `"m"` key,
+    // which also turns on the kernel's `module-allow-unsigned`
+    // feature. User-supplied composition modules in the same
+    // invocation share that allowance.
+    let config_crates = config_module_crates(args.config.as_deref(), &args.package, root)?;
+    let mut module_crates = args.module_crates.clone();
+    module_crates.extend(config_crates.iter().cloned());
     composition::load(
         root,
         args.composition.as_deref(),
         &args.builtin_crates,
-        &args.module_crates,
-        args.allow_unsigned_modules,
+        &module_crates,
+        args.allow_unsigned_modules || !config_crates.is_empty(),
     )
+}
+
+/// The `build-module` invocation for one composed module component:
+/// the dual-build crate as a `.ko` (`--no-default-features
+/// --features module`, via the component's own feature selection),
+/// stamped with the kernel ABI of the kernel being built, written to
+/// the composition's module output path for staging. Pure over its
+/// inputs so the module-set → build-module mapping is host-testable
+/// without a kernel build.
+fn build_module_args_for_component(
+    component: &composition::Component,
+    arch: Arch,
+    plan: &composition::Plan,
+    root: &Path,
+    abi: u32,
+) -> BuildModuleArgs {
+    BuildModuleArgs {
+        arch,
+        package: component.package.clone(),
+        manifest_path: Some(component.manifest.clone()),
+        features: component.features.clone(),
+        no_default_features: !component.default_features,
+        out: Some(composition::module_output_path(
+            root,
+            plan,
+            arch.triple(),
+            component,
+        )),
+        kernel_abi: Some(format!("0x{abi:08x}")),
+        symvers: Vec::new(),
+        compress: component.compress,
+        signature: component.signature.clone(),
+        public_key: component.public_key.clone(),
+    }
 }
 
 fn build_composition_modules(
@@ -5854,28 +5966,191 @@ fn build_composition_modules(
 ) -> Result<()> {
     let abi = kernel_abi_hash_from_source(root)?;
     for component in plan.modules() {
-        let module_args = BuildModuleArgs {
-            arch: args.arch,
-            package: component.package.clone(),
-            manifest_path: Some(component.manifest.clone()),
-            features: component.features.clone(),
-            no_default_features: !component.default_features,
-            out: Some(composition::module_output_path(
-                root,
-                plan,
-                args.arch.triple(),
-                component,
-            )),
-            kernel_abi: Some(format!("0x{abi:08x}")),
-            symvers: Vec::new(),
-            compress: component.compress,
-            signature: component.signature.clone(),
-            public_key: component.public_key.clone(),
-        };
+        // A `.ko` that fails to build fails the whole build loudly
+        // here — a config `"m"` module is never silently dropped.
+        let module_args = build_module_args_for_component(component, args.arch, plan, root, abi);
         build_module(&module_args, root)
             .with_context(|| format!("building composed module package {}", component.package))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod config_module_tests {
+    use super::*;
+
+    /// Workspace root for tests: cargo-narf's manifest dir is
+    /// `build/cargo-narf`, so the root is two levels up.
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("build/ has a parent")
+            .parent()
+            .expect("repo root has a parent")
+            .to_path_buf()
+    }
+
+    /// Write `text` to a fresh temp file and return its path. The
+    /// caller owns cleanup (temp dir is per-test unique: tests run
+    /// in parallel in one process, so a shared name would race).
+    fn write_temp(text: &str, name: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "narf-config-module-test-{}-{name}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).expect("write temp config");
+        path
+    }
+
+    #[test]
+    fn module_set_maps_to_in_tree_manifests() {
+        // Every translator-valid `"m"` key maps to the crate
+        // manifest `build-module -p <package>` builds from, and
+        // that manifest exists in the tree.
+        let root = workspace_root();
+        for (group, key, package) in configs::MODULE_CRATES.iter().copied() {
+            let selection = configs::ModuleSelection {
+                group,
+                key,
+                package,
+            };
+            let manifest = config_module_manifest(&selection, &root)
+                .expect("valid \"m\" key maps to a manifest");
+            assert!(
+                manifest.is_file(),
+                "manifest exists: {}",
+                manifest.display()
+            );
+            let expected = root.join(match (group, key) {
+                ("net", key) => format!("drivers/net/{key}/Cargo.toml"),
+                ("storage", "nvme") => "drivers/nvme/Cargo.toml".to_string(),
+                _ => unreachable!("MODULE_CRATES holds only net keys and nvme"),
+            });
+            assert_eq!(manifest, expected, "key {key:?} maps to its crate manifest");
+        }
+    }
+
+    #[test]
+    fn unknown_module_mapping_is_a_hard_error() {
+        let root = workspace_root();
+        let selection = configs::ModuleSelection {
+            group: "gpu",
+            key: "amdgpu",
+            package: "narf-drivers-gpu-amdgpu",
+        };
+        let err = config_module_manifest(&selection, &root)
+            .expect_err("a group with no mapping must fail loudly");
+        assert!(
+            err.to_string().contains("amdgpu"),
+            "error names the key: {err}"
+        );
+    }
+
+    #[test]
+    fn module_crates_staging_list_joins_the_m_set() {
+        let root = workspace_root();
+        let path = write_temp(
+            "[drivers.net]\ne1000 = \"m\"\nigc = \"m\"\n\n[drivers.storage]\nnvme = \"m\"\n",
+            "mixed-m",
+        );
+        let crates = config_module_crates(
+            Some(path.to_str().expect("temp path is UTF-8")),
+            "narf-frame",
+            &root,
+        )
+        .expect("mixed \"m\" file resolves");
+        assert_eq!(
+            crates,
+            vec![
+                root.join("drivers/net/e1000/Cargo.toml"),
+                root.join("drivers/net/igc/Cargo.toml"),
+                root.join("drivers/nvme/Cargo.toml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_m_keys_means_no_staging() {
+        // A build with no `"m"` keys behaves exactly as before: no
+        // extra work, no extra staging — the list is empty for an
+        // all-`"y"` file, the minimal preset, and no `--config` at
+        // all.
+        let root = workspace_root();
+        let path = write_temp("", "empty");
+        let crates = config_module_crates(
+            Some(path.to_str().expect("temp path is UTF-8")),
+            "narf-frame",
+            &root,
+        )
+        .expect("empty file resolves");
+        assert!(crates.is_empty(), "all-\"y\" file stages nothing");
+        let crates = config_module_crates(Some("minimal"), "narf-frame", &root)
+            .expect("minimal preset resolves");
+        assert!(crates.is_empty(), "minimal preset stages nothing");
+        let crates = config_module_crates(None, "narf-frame", &root).expect("no config is a no-op");
+        assert!(crates.is_empty(), "no --config stages nothing");
+    }
+
+    #[test]
+    fn config_module_crates_require_narf_frame() {
+        let root = workspace_root();
+        let path = write_temp("[drivers.net]\ne1000 = \"m\"\n", "non-frame");
+        let err = config_module_crates(
+            Some(path.to_str().expect("temp path is UTF-8")),
+            "narf-drivers-net",
+            &root,
+        )
+        .expect_err("a non-frame package must fail");
+        assert!(
+            err.to_string().contains("narf-frame"),
+            "error names the requirement: {err}"
+        );
+    }
+
+    #[test]
+    fn module_build_args_stamp_the_build_abi() {
+        // The module-set → build-module mapping: the dual-build
+        // crate, `--no-default-features --features module`, the
+        // kernel ABI of the build being built, and the composition
+        // output path the initramfs stages from.
+        let root = workspace_root();
+        let plan = composition::Plan {
+            allow_unsigned_modules: true,
+            components: vec![composition::Component {
+                manifest: root.join("drivers/net/e1000/Cargo.toml"),
+                package: "narf-drivers-net-e1000".to_string(),
+                mode: composition::ComponentMode::Module,
+                features: vec!["module".to_string()],
+                default_features: false,
+                entry: "register".to_string(),
+                stage: "subsys".to_string(),
+                domain: None,
+                autoload: true,
+                compress: false,
+                signature: None,
+                public_key: None,
+            }],
+        };
+        let component = plan.components.first().expect("one component");
+        let args =
+            build_module_args_for_component(component, Arch::X86_64, &plan, &root, 0x7589_bc24);
+        assert_eq!(args.package, "narf-drivers-net-e1000");
+        assert_eq!(args.features, vec!["module".to_string()]);
+        assert!(args.no_default_features, "the builtin default is dropped");
+        assert_eq!(args.kernel_abi.as_deref(), Some("0x7589bc24"));
+        let expected_out =
+            composition::module_output_path(&root, &plan, "x86_64-unknown-none", component);
+        assert_eq!(args.out.as_deref(), Some(expected_out.as_path()));
+        assert_eq!(
+            args.manifest_path.as_deref(),
+            Some(root.join("drivers/net/e1000/Cargo.toml").as_path())
+        );
+    }
 }
 
 fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
@@ -5971,6 +6246,31 @@ fn cargo_build(args: &BuildArgs, root: &Path) -> Result<PathBuf> {
             .any(|component| component.signature.is_none())
     {
         ensure_feature(&mut features, "module-allow-unsigned");
+    }
+    // TOML driver configuration (`--config`, design §5.2/§5.3):
+    // a preset name or a path, resolved in `configs.rs`. `all`
+    // re-selects frame's default feature set explicitly, so the
+    // build is bit-for-bit today's; a subset config drops frame's
+    // defaults and selects its core features, the group gates, and
+    // the per-driver facade features for the `"y"` keys, unioned
+    // with the caller's `--features` like everything above. The
+    // `"m"` keys take a different path: `composition_plan` above
+    // already joined their manifests to the plan's module set, so
+    // `build_composition_modules` below builds each `.ko` ABI-
+    // stamped and the initramfs stages it for autoload.
+    let mut no_default_features = false;
+    if let Some(arg) = &args.config {
+        if args.package != "narf-frame" {
+            bail!("--config selects narf-frame driver features and requires --package narf-frame");
+        }
+        let config = configs::resolve(arg, root)?;
+        no_default_features = config.no_default_features;
+        for feature in &config.features {
+            ensure_feature(&mut features, feature);
+        }
+    }
+    if no_default_features {
+        cmd.arg("--no-default-features");
     }
     if !features.is_empty() {
         cmd.arg("--features").arg(&features);

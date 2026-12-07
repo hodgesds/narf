@@ -81,10 +81,41 @@ passed as a comma-separated `--features` list. Do not enable development-only
 features such as `firmware-allow-unsigned` or `module-allow-unsigned` on a
 production image.
 
-Per-driver selection with `--config` (a TOML file naming drivers `y`/`n`,
-with `configs/all.toml` selecting everything) is in review in PR #2537
+Per-driver selection with `--config` (a TOML file naming drivers `y`/`n`/`"m"`,
+with `configs/all.toml` selecting everything built in and
+`configs/minimal.toml` selecting nothing) is in review in PR #2537
 and is not in v7.0.0. Until it lands, driver selection is the build's
 default set plus `--features` and `--hw-profile`.
+
+### `"m"`: build a driver as a loadable module
+
+Once PR #2537 lands, a key set to `"m"` means three things together: the
+driver is not built into the kernel (and does not register from the built
+image); its `.ko` is built by the same `cargo narf` invocation, ABI-stamped
+for the kernel being built; and the `.ko` is staged in the initramfs and
+autoloaded at boot via the embedded `modules_load=`, exactly as a
+release-shipped module loads. `"m"` is never a silent `"n"` or `"y"`.
+
+Only six keys accept `"m"` today — net `aqc1xx`, `e1000`, `igc`, `mlx4`,
+`realtek`, and storage `nvme` — because only those have a dual-build crate
+with a real in-module datapath. `"m"` on any of the other 19 net/storage
+keys is a hard error naming the driver: their module crates are
+registration-only and would refuse every device. GPU keys do not exist yet.
+
+When a driver is `"m"` while its group still has `"y"` siblings, the
+built-in crate does not claim the device: the `*-module-only` feature (or
+its equivalent) is engaged for that driver — `e1000`, `mlx4`, `realtek`
+(RTL8125 only), `nvme`, plus `igc` and `aqc1xx` — so the early-loaded
+`.ko` owns the device. A raw `--features` flag cannot turn an `"m"`
+driver back into a built-in; the module set comes from the TOML only.
+
+`cargo narf build image --arch aarch64` with a config containing `"m"`
+fails loudly: the aarch64 UEFI image path cannot stage modules yet. That
+is the pre-existing limitation, the same as for `--module-crate` there;
+QEMU run/test/boot-smoke on aarch64 are unaffected.
+
+The shipped presets carry no `"m"` keys: `configs/all.toml` stays all
+`"y"`, `configs/minimal.toml` stays all `"n"`.
 
 ## Build a distribution composition
 
@@ -241,7 +272,9 @@ their `.ko` would register device IDs and then refuse every device.
 On x86_64, the release EFI image carries the set in its initramfs and
 autoloads it at boot, so the drivers are live before PCI probing. On
 aarch64, the release image carries no initramfs and autoloads nothing;
-load the modules from the installed package instead.
+load the modules from the installed package instead. The release set is
+fixed — it is not driven by a `--config` file; `"m"` governs local/dev
+builds only (see the `"m"` section above).
 
 Installed packages stage the set under `/usr/lib/narf/modules/<version>/`.
 The same per-architecture `.ko` files are published as flat files with

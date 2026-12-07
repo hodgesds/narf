@@ -88,6 +88,12 @@ USB ftdi and usb-storage; platform thinkpad-led and audio-micmute. The
 kernel itself stays built-in; the modules ship alongside it. GPU
 drivers have no loadable form yet.
 
+Config-driven modules are the local/dev counterpart, once PR #2537 lands:
+a `"m"` key in a `--config` file builds that driver's `.ko` in the same
+invocation, ABI-stamped for the kernel being built, and stages it for
+autoload — it does not change the fixed release set above. See the
+[administrator guide](ADMINISTRATOR_GUIDE.md#m-build-a-driver-as-a-loadable-module).
+
 The modules are unsigned — the release image is built with
 `--allow-unsigned-modules` — and the initramfs copies are ABI-stamped
 for the release kernel. The embedded command line gains a
