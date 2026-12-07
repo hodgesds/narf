@@ -11332,7 +11332,7 @@ impl AddressSpace {
                         }
                     }
                     // Step 2 — one scatter install for the chunk.
-                    match Self::install_demand_range(self.root, &pages) {
+                    match install_demand_range(self.root, &pages) {
                         Ok(outcomes) => {
                             // Step 3 — publish installed pages; record
                             // the rest for the scalar loop; retire
