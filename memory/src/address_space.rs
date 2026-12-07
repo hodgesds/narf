@@ -2370,6 +2370,158 @@ fn demand_map_error(error: crate::aarch64::paging::MapError) -> AddressSpaceErro
     }
 }
 
+/// Batched leaf installer for one publish chunk of [`Self::demand_range_in`].
+///
+/// Installs the chunk's leaves with one `map_4kb_scatter_range` call —
+/// one per-root lock hold and one shared upper-level walk — instead of one
+/// `map_4kb_demand` call per page. `pages` is VA-ordered, each entry
+/// `(va, phys, perms)` for a claimed, filled, ticket-valid page; a chunk
+/// spans at most 64 pages, so the dense backing array stays small.
+///
+/// Returns one installed flag per input page. On a scatter failure the
+/// helper reconciles by probing each leaf with `translate`: a leaf
+/// present and pointing at the claim's frame counts as installed (the
+/// batched attempt put it there — the frame is exclusively owned by this
+/// batch until publish, so a peer cannot have installed the same frame),
+/// anything else counts as not installed. `Err` is returned ONLY when no
+/// leaf was installed — a span failure or a backing/outcomes allocation
+/// failure before the scatter call — so the caller may safely fall back
+/// to the per-page install path for the whole chunk.
+///
+/// Leaf flags are derived exactly as the per-page install closure in
+/// [`Self::demand_alloc_range`] derives them (`user_leaf_flags` over
+/// `user_page_writable`), so a batched install and a per-page install of
+/// the same page produce the same leaf. The scatter helper's local
+/// invalidation (one INVLPG per page in the span) is a small tax the
+/// per-page path does not pay — a fresh leaf has no stale TLB entry —
+/// accepted because the lock/walk saving dominates it.
+///
+/// # Safety
+/// As [`Self::demand_alloc_range`]: `root` is a live root for this
+/// address space, every `phys` is a frame this batch owns, and every `va`
+/// lies in the region whose perms are given. `translate` equality implies
+/// a 4 KiB leaf: demand regions never carry huge leaves (a huge leaf in
+/// the way makes the scatter call fail, and the probe then reports the
+/// page not installed).
+#[cfg(target_arch = "x86_64")]
+fn install_demand_range(
+    root: PhysAddr,
+    pages: &[(u64, PhysAddr, RegionPerms)],
+) -> Result<Vec<bool>, AddressSpaceError> {
+    use crate::x86_64::paging::{map_4kb_scatter_range, translate};
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = pages[0].0;
+    let last = pages[pages.len() - 1].0;
+    let span = last
+        .checked_sub(base)
+        .and_then(|delta| delta.checked_add(4096))
+        .map(|bytes| (bytes >> 12) as usize)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    let mut backing: Vec<PhysAddr> = Vec::new();
+    let mut perms: Vec<RegionPerms> = Vec::new();
+    let mut installed: Vec<bool> = Vec::new();
+    if backing.try_reserve_exact(span).is_err()
+        || perms.try_reserve_exact(span).is_err()
+        || installed.try_reserve_exact(pages.len()).is_err()
+    {
+        return Err(AddressSpaceError::AllocationFailed);
+    }
+    backing.resize(span, PhysAddr::new(0));
+    // Holes carry the first page's perms; flags_for never runs for a
+    // zero entry, so the value is never used.
+    perms.resize(span, pages[0].2);
+    installed.resize(pages.len(), false);
+    for &(va, phys, p) in pages.iter() {
+        let slot = ((va - base) >> 12) as usize;
+        backing[slot] = phys;
+        perms[slot] = p;
+    }
+    // SAFETY: root is live per the caller contract; every non-zero
+    // backing entry is a frame this batch owns; base is page-aligned
+    // (claim VAs are page-aligned) and the span lies in the user half
+    // (claimed inside regions there).
+    let scatter = unsafe {
+        map_4kb_scatter_range(root, VirtAddr::new(base), &backing, |index, phys| {
+            user_leaf_flags(perms[index], user_page_writable(perms[index], phys), phys)
+        })
+    };
+    match scatter {
+        Ok(()) => installed.fill(true),
+        Err(_) => {
+            // Partial progress: reconcile by probing. A leaf present
+            // with our phys was installed by this call; anything else
+            // was not reached, or a peer's leaf is in the way.
+            for (i, &(va, phys, _)) in pages.iter().enumerate() {
+                // SAFETY: as above; translate is a lock-free read walk.
+                installed[i] = unsafe { translate(root, VirtAddr::new(va)) } == Some(phys);
+            }
+        }
+    }
+    Ok(installed)
+}
+
+/// aarch64 twin of [`install_demand_range`]; see its documentation.
+#[cfg(target_arch = "aarch64")]
+fn install_demand_range(
+    root: PhysAddr,
+    pages: &[(u64, PhysAddr, RegionPerms)],
+) -> Result<Vec<bool>, AddressSpaceError> {
+    use crate::aarch64::paging::{map_4kb_scatter_range, translate};
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = pages[0].0;
+    let last = pages[pages.len() - 1].0;
+    let span = last
+        .checked_sub(base)
+        .and_then(|delta| delta.checked_add(4096))
+        .map(|bytes| (bytes >> 12) as usize)
+        .ok_or(AddressSpaceError::OutOfRange)?;
+    let mut backing: Vec<PhysAddr> = Vec::new();
+    let mut perms: Vec<RegionPerms> = Vec::new();
+    let mut installed: Vec<bool> = Vec::new();
+    if backing.try_reserve_exact(span).is_err()
+        || perms.try_reserve_exact(span).is_err()
+        || installed.try_reserve_exact(pages.len()).is_err()
+    {
+        return Err(AddressSpaceError::AllocationFailed);
+    }
+    backing.resize(span, PhysAddr::new(0));
+    // Holes carry the first page's perms; flags_for never runs for a
+    // zero entry, so the value is never used.
+    perms.resize(span, pages[0].2);
+    installed.resize(pages.len(), false);
+    for &(va, phys, p) in pages.iter() {
+        let slot = ((va - base) >> 12) as usize;
+        backing[slot] = phys;
+        perms[slot] = p;
+    }
+    // SAFETY: root is live per the caller contract; every non-zero
+    // backing entry is a frame this batch owns; base is page-aligned
+    // (claim VAs are page-aligned) and the span lies in the user half
+    // (claimed inside regions there).
+    let scatter = unsafe {
+        map_4kb_scatter_range(root, VirtAddr::new(base), &backing, |index, phys| {
+            user_leaf_flags(perms[index], user_page_writable(perms[index], phys), phys)
+        })
+    };
+    match scatter {
+        Ok(()) => installed.fill(true),
+        Err(_) => {
+            // Partial progress: reconcile by probing. A leaf present
+            // with our phys was installed by this call; anything else
+            // was not reached, or a peer's leaf is in the way.
+            for (i, &(va, phys, _)) in pages.iter().enumerate() {
+                // SAFETY: as above; translate is a lock-free read walk.
+                installed[i] = unsafe { translate(root, VirtAddr::new(va)) } == Some(phys);
+            }
+        }
+    }
+    Ok(installed)
+}
+
 /// Translate a region's permissions into the leaf flags for one USER page.
 ///
 /// This was open-coded at sixteen call sites — `materialize`, the demand-paging
@@ -11053,13 +11205,25 @@ impl AddressSpace {
             }
             index = run_end;
         }
-        // Publish phase: the single fault's transaction, reservation,
-        // and release idioms, per page. Every failure is final only for
-        // its page. The rmap preparation for the whole range runs first
-        // as one batch — one lock hold per touched shard instead of one
-        // per page — and leaves no reservation behind if it fails, so
-        // the loop below falls back to the single-page preparation for
-        // every page.
+        // Publish phase, chunked: validate + install + publish one
+        // 64-page chunk per region-lock hold, instead of one
+        // `finish_demand_page` (one region-lock hold, one pt-lock hold,
+        // one full 4-level walk) per page. The batched installer puts
+        // the chunk's leaves in with one scatter call — one pt-lock hold
+        // and one shared upper-level walk — and the slot write, resident
+        // accounting, rmap registration, and ticket retirement for the
+        // installed pages happen in the same hold, so an overlapping
+        // unmap cannot free a frame between its leaf install and its
+        // rmap registration: the same transaction `finish_demand_page`
+        // performs per page. Every failure is final only for its page.
+        // The rmap preparation for the whole range runs first as one
+        // batch — one lock hold per touched shard instead of one per
+        // page — and leaves no reservation behind if it fails, so the
+        // loop below falls back to the single-page preparation for
+        // every page. A chunk whose batched install reports nothing
+        // installed, and pages the scatter call did not reach, fall
+        // back to the per-page loop below, which is the old publish
+        // loop restricted to those pages.
         let mut filled = Vec::new();
         let batch_prepared = if filled
             .try_reserve_exact(frames.iter().filter(|frame| frame.is_some()).count())
@@ -11070,34 +11234,179 @@ impl AddressSpace {
         } else {
             false
         };
+        const PUBLISH_CHUNK_PAGES: u64 = 64;
         let mut installed = 0usize;
-        for (claim, frame) in claimed.iter().zip(frames) {
-            let Some(phys) = frame else {
-                self.cancel_demand_page(claim.v, claim.ticket);
-                continue;
-            };
-            if !batch_prepared && crate::rmap::try_prepare_owner_slots(phys, 1).is_err() {
-                self.cancel_demand_page(claim.v, claim.ticket);
-                release(claim, phys);
-                continue;
+        let mut cursor = 0usize;
+        while cursor < claimed.len() {
+            let chunk_base = claimed[cursor].v;
+            let mut end = cursor + 1;
+            while end < claimed.len() && claimed[end].v - chunk_base < PUBLISH_CHUNK_PAGES * 4096 {
+                end += 1;
             }
-            match self.finish_demand_page(claim.v, claim.ticket, phys, |phys, perms| {
-                install(phys, perms, claim.v)
-            }) {
-                Ok(true) => installed += 1,
-                Ok(false) => {
-                    // A concurrent VMA removal cancelled the ticket, so
-                    // ownership never left this batch (the single
-                    // fault's !published branch, per page).
-                    crate::rmap::release_reserved_owner_slots(phys, 1);
+            let chunk = &claimed[cursor..end];
+            let chunk_frames = &mut frames[cursor..end];
+
+            // Step 0 — per-page rmap preparation when the whole-range
+            // batch prep failed (today's fallback, unchanged): a page
+            // whose slot cannot be prepared is cancelled now and never
+            // reaches the installer. Runs without the region lock,
+            // exactly as the old loop did.
+            for (claim, frame) in chunk.iter().zip(chunk_frames.iter_mut()) {
+                let Some(phys) = *frame else { continue };
+                if !batch_prepared && crate::rmap::try_prepare_owner_slots(phys, 1).is_err() {
+                    self.cancel_demand_page(claim.v, claim.ticket);
                     release(claim, phys);
-                }
-                Err(_) => {
-                    // finish_demand_page already retired the ticket.
-                    crate::rmap::release_reserved_owner_slots(phys, 1);
-                    release(claim, phys);
+                    *frame = None;
                 }
             }
+
+            // Steps 1–3 run under one region-lock hold per chunk.
+            // `pending` records pages step 1 cancelled: (chunk position,
+            // frame, whether this batch still owns the ticket and must
+            // retire it — false when the ticket is already gone).
+            // `scalar` records chunk positions the per-page loop below
+            // must still finish: the whole chunk when the batched
+            // install reports nothing installed, or only the pages the
+            // scatter call did not reach. `to_release` records frames
+            // the caller releases after the hold, exactly as the old
+            // loop did.
+            let mut pending: Vec<(usize, PhysAddr, bool)> = Vec::new();
+            let mut scalar: Vec<usize> = Vec::new();
+            let mut to_release: Vec<(usize, PhysAddr)> = Vec::new();
+            if pending.try_reserve_exact(chunk.len()).is_err()
+                || scalar.try_reserve_exact(chunk.len()).is_err()
+                || to_release.try_reserve_exact(chunk.len()).is_err()
+            {
+                // Bookkeeping allocation failed before anything was
+                // installed: run the whole chunk through the per-page
+                // loop below.
+                scalar.extend(0..chunk.len());
+            } else {
+                let mut regions = self.regions.lock();
+                // Step 1 — validate + capture: ticket still ours, region
+                // and slot still present, slot still zero. Capture the
+                // perms and a raw pointer to the slot for step 3; the
+                // pointer stays valid for the rest of this hold, because
+                // every RegionTable mutation requires this lock and the
+                // scatter install does not touch the region table.
+                let mut pages: Vec<(u64, PhysAddr, RegionPerms)> = Vec::new();
+                let mut slots: Vec<*mut PhysAddr> = Vec::new();
+                let mut positions: Vec<usize> = Vec::new();
+                if pages.try_reserve_exact(chunk.len()).is_err()
+                    || slots.try_reserve_exact(chunk.len()).is_err()
+                    || positions.try_reserve_exact(chunk.len()).is_err()
+                {
+                    // As above: nothing installed yet, per-page loop.
+                    scalar.extend(0..chunk.len());
+                } else {
+                    for (pos, (claim, frame)) in chunk.iter().zip(chunk_frames.iter()).enumerate() {
+                        let Some(phys) = *frame else { continue };
+                        if regions.demand_pages.get(claim.v) != Some(claim.ticket) {
+                            // Ticket already gone (concurrent cancel): it
+                            // is not ours to retire; the frame still is.
+                            pending.push((pos, phys, false));
+                            continue;
+                        }
+                        match regions.containing_backing_mut(claim.v) {
+                            None => pending.push((pos, phys, true)),
+                            Some(region) => {
+                                let index = ((claim.v - region.base.as_u64()) >> 12) as usize;
+                                match region.phys.get_mut(index) {
+                                    None => pending.push((pos, phys, true)),
+                                    Some(slot) => {
+                                        if slot.raw() != 0 {
+                                            pending.push((pos, phys, true));
+                                        } else {
+                                            // SAFETY: the borrow ends
+                                            // here; only the raw pointer
+                                            // (valid for this hold, see
+                                            // above) and the Copy perms
+                                            // escape it.
+                                            slots.push(slot as *mut PhysAddr);
+                                            pages.push((claim.v, phys, region.perms));
+                                            positions.push(pos);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Step 2 — one scatter install for the chunk.
+                    match Self::install_demand_range(self.root, &pages) {
+                        Ok(outcomes) => {
+                            // Step 3 — publish installed pages; record
+                            // the rest for the scalar loop; retire
+                            // cancelled tickets.
+                            for (i, &pos) in positions.iter().enumerate() {
+                                let (va, phys, perms) = pages[i];
+                                if outcomes[i] {
+                                    // SAFETY: slot validated above under
+                                    // this same hold; no other writer can
+                                    // run while it is live, so the slot
+                                    // is still zero.
+                                    unsafe {
+                                        *slots[i] = phys;
+                                    }
+                                    regions.acct.add_resident(perms, 1);
+                                    crate::rmap::add_reserved(phys, self.root, VirtAddr::new(va));
+                                    regions.demand_pages.remove(va);
+                                    installed += 1;
+                                } else {
+                                    scalar.push(pos);
+                                }
+                            }
+                            for (pos, phys, retire) in pending.drain(..) {
+                                if retire {
+                                    regions.demand_pages.remove(chunk[pos].v);
+                                }
+                                to_release.push((pos, phys));
+                            }
+                        }
+                        Err(_) => {
+                            // Nothing was installed; the scalar loop
+                            // below finishes the whole chunk per page.
+                            // `pending` is discarded — its tickets were
+                            // never touched, so the loop re-validates
+                            // those pages exactly as before.
+                            scalar.extend(0..chunk.len());
+                        }
+                    }
+                }
+            }
+            // Step 4 — releases after the hold, exactly as the old loop
+            // did: the rmap reservation goes back, then the frame.
+            for (pos, phys) in to_release {
+                crate::rmap::release_reserved_owner_slots(phys, 1);
+                release(&chunk[pos], phys);
+            }
+            // Step 5 — scalar loop: the install_range-Err fallback
+            // (whole chunk) or the scatter-reconciled retry set
+            // (uninstalled pages only). This is the old per-page loop,
+            // restricted to `scalar`.
+            for &pos in &scalar {
+                let Some(phys) = chunk_frames[pos].take() else {
+                    continue;
+                };
+                let claim = &chunk[pos];
+                match self.finish_demand_page(claim.v, claim.ticket, phys, |phys, perms| {
+                    install(phys, perms, claim.v)
+                }) {
+                    Ok(true) => installed += 1,
+                    Ok(false) => {
+                        // A concurrent VMA removal cancelled the ticket, so
+                        // ownership never left this batch (the single
+                        // fault's !published branch, per page).
+                        crate::rmap::release_reserved_owner_slots(phys, 1);
+                        release(claim, phys);
+                    }
+                    Err(_) => {
+                        // finish_demand_page already retired the ticket.
+                        crate::rmap::release_reserved_owner_slots(phys, 1);
+                        release(claim, phys);
+                    }
+                }
+            }
+            cursor = end;
         }
         installed
     }
@@ -16546,6 +16855,64 @@ fn translate_is_mapped(a: &AddressSpace, v: VirtAddr) -> bool {
     }
 }
 
+/// Like [`translate_is_mapped`], but returns the leaf's frame when present.
+fn translate_leaf(a: &AddressSpace, v: VirtAddr) -> Option<PhysAddr> {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as in `translate_is_mapped`.
+    unsafe {
+        crate::x86_64::paging::translate(a.root, v)
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as in `translate_is_mapped`.
+    unsafe {
+        crate::aarch64::paging::translate(a.root, v)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (a, v);
+        None
+    }
+}
+
+/// Install one leaf out of band, the way a peer CPU would: a test-only
+/// injection for the batched publish collision case. The frame stays
+/// owned by the caller — it has no region slot and no rmap entry — so
+/// the caller frees it after teardown.
+fn install_test_leaf(
+    a: &AddressSpace,
+    v: VirtAddr,
+    phys: PhysAddr,
+    perms: RegionPerms,
+) -> Result<(), AddressSpaceError> {
+    // SAFETY: `a.root` is a valid user root; `map_4kb` only writes the
+    // leaf the caller owns the frame for.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        crate::x86_64::paging::map_4kb(
+            a.root,
+            v,
+            phys,
+            user_leaf_flags(perms, user_page_writable(perms, phys), phys),
+        )
+        .map_err(demand_map_error)
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        crate::aarch64::paging::map_4kb(
+            a.root,
+            v,
+            phys,
+            user_leaf_flags(perms, user_page_writable(perms, phys), phys),
+        )
+        .map_err(demand_map_error)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = (a, v, phys, perms);
+        Ok(())
+    }
+}
+
 /// The maintained mm-counters ([`RegionAcct`]) are exact across inserts,
 /// detach-mutate-reinsert topology changes, permission rewrites, backing-slot
 /// publication, and removal — verified against a full-walk recount at every
@@ -18132,6 +18499,158 @@ fn smoke_memory_demand_range_installs_demand_zero_pages() -> TestResult {
 kernel_test_in!(
     "memory",
     smoke_memory_demand_range_installs_demand_zero_pages
+);
+
+/// The batched publish path (#3136): a populate range spanning more than
+/// one page-table group installs every page through the scatter call —
+/// one region-lock hold and one shared upper walk per 64-page chunk —
+/// with every leaf present, every frame zeroed, and a repeat populate a
+/// no-op. The 600-page range crosses the 512-page PT boundary at a
+/// 2 MiB-aligned base, so both the chunking and the PT-group cache
+/// turnover run in one batch.
+fn smoke_memory_demand_range_batched_publish_spans_pt_groups() -> TestResult {
+    // SAFETY: as the tests above.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    let vbase = 0x0000_0080_0000_0000u64;
+    const PAGES: u64 = 600;
+    if a.map_region(Region {
+        base: VirtAddr::new(vbase),
+        len: PAGES * 4096,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0); PAGES as usize].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("map_region rejected a lazy region");
+    }
+    // SAFETY: as the batch test above.
+    let installed = unsafe { a.demand_alloc_range(VirtAddr::new(vbase), PAGES) };
+    let region = a.lookup(VirtAddr::new(vbase));
+    let slots_ok = region.as_ref().map_or(false, |r| {
+        (0..PAGES as usize).all(|i| r.phys.get(i).is_some_and(|phys| phys.raw() != 0))
+    });
+    // Spot-check zeroing across the PT boundary (page 511 last of the
+    // first group, page 512 first of the second) and at both ends.
+    let zeroed_ok = [0u64, 511, 512, 599].iter().all(|&i| {
+        region.as_ref().is_some_and(|r| {
+            r.phys.get(i as usize).is_some_and(|phys| {
+                phys.raw() != 0
+                // SAFETY: each frame was allocated by this batch and is
+                // owned by this region; reading it through the kernel
+                // RAM accessor is the zero-check.
+                && unsafe { phys.kernel_ptr::<u64>().read_volatile() } == 0
+                // SAFETY: as above (last word of the page).
+                && unsafe { phys.kernel_ptr::<u64>().add(511).read_volatile() } == 0
+            })
+        })
+    });
+    let mapped_ok = [0u64, 511, 512, 599]
+        .iter()
+        .all(|&i| translate_is_mapped(&a, VirtAddr::new(vbase + i * 4096)));
+    // SAFETY: as above.
+    let repeat = unsafe { a.demand_alloc_range(VirtAddr::new(vbase), PAGES) };
+    drop(a);
+
+    if installed != PAGES as usize {
+        return TestResult::Fail("the batch did not install the 600-page range");
+    }
+    if !slots_ok {
+        return TestResult::Fail("a batch-installed page has no backing slot");
+    }
+    if !zeroed_ok {
+        return TestResult::Fail("a batch-installed page was not a zeroed frame");
+    }
+    if !mapped_ok {
+        return TestResult::Fail("a batch-installed page has no leaf across the PT boundary");
+    }
+    if repeat != 0 {
+        return TestResult::Fail("a batch over backed anonymous pages was not a no-op");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory",
+    smoke_memory_demand_range_batched_publish_spans_pt_groups
+);
+
+/// The batched publish path's mid-range failure (#3136): a leaf a peer
+/// installed out of band in the middle of the range makes the scatter
+/// call stop there. The pages before it publish through the batch, the
+/// colliding page is refused exactly as the per-page path refuses it
+/// (ticket retired, frame released, slot left lazy), and the pages after
+/// it publish through the scalar retry — not abandoned with the failure.
+/// The foreign leaf itself is left untouched.
+fn smoke_memory_demand_range_batched_publish_peer_leaf_mid_range() -> TestResult {
+    // SAFETY: as the tests above.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    let vbase = 0x0000_0080_0000_0000u64;
+    const PAGES: u64 = 8;
+    if a.map_region(Region {
+        base: VirtAddr::new(vbase),
+        len: PAGES * 4096,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0); PAGES as usize].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("map_region rejected a lazy region");
+    }
+    // A foreign frame, installed out of band at page 3 — the peer leaf
+    // the batch will collide with. It owns no region slot and no rmap
+    // entry, so teardown will not free it; the test frees it below.
+    let foreign = match crate::frame::alloc_frame() {
+        Ok(f) => f,
+        Err(_) => return TestResult::Fail("alloc_frame failed"),
+    };
+    let foreign_phys = foreign.start_address();
+    let perms = RegionPerms::READ | RegionPerms::WRITE;
+    if install_test_leaf(&a, VirtAddr::new(vbase + 3 * 4096), foreign_phys, perms).is_err() {
+        crate::frame::free_frame(foreign);
+        return TestResult::Fail("the test could not install the foreign leaf");
+    }
+    // SAFETY: as the batch test above.
+    let installed = unsafe { a.demand_alloc_range(VirtAddr::new(vbase), PAGES) };
+    let slot = |index: usize| {
+        a.lookup(VirtAddr::new(vbase))
+            .and_then(|r| r.phys.get(index).copied())
+    };
+    let others_ok = (0..PAGES as usize).all(|i| {
+        if i == 3 {
+            return slot(i) == Some(PhysAddr::new(0));
+        }
+        slot(i).is_some_and(|phys| phys.raw() != 0)
+            && translate_is_mapped(&a, VirtAddr::new(vbase + (i as u64) * 4096))
+    });
+    // The foreign leaf still points at the foreign frame.
+    let foreign_still_mapped =
+        translate_leaf(&a, VirtAddr::new(vbase + 3 * 4096)) == Some(foreign_phys);
+    drop(a);
+    // The foreign frame was never owned by the region (slot 3 stayed
+    // zero, no rmap entry), so teardown did not free it; free it here.
+    crate::frame::free_frame(foreign);
+
+    if installed != 7 {
+        return TestResult::Fail("the batch did not install exactly the seven unblocked pages");
+    }
+    if !others_ok {
+        return TestResult::Fail(
+            "a page outside the collision did not install, or the colliding slot filled",
+        );
+    }
+    if !foreign_still_mapped {
+        return TestResult::Fail("the batch disturbed the foreign leaf");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory",
+    smoke_memory_demand_range_batched_publish_peer_leaf_mid_range
 );
 
 /// The address-space drop hook must run with its registry lock RELEASED. It
