@@ -162,6 +162,52 @@ jobs:
           path: |
             target/narf-x86_64.efi
             target/narf-x86_64.efi.sha256
+      # ── Loadable .ko modules (issue #3126; Refs #1045) ──────────
+      # The release kernel stays built-in (D1: built-in + `.ko` set for
+      # v7.0.0); the `.ko` set ships alongside it. One `build-module`
+      # per family crate, mirroring CI's build-module job
+      # (.github/workflows/ci.yml:160-213) — same invocation, plus the
+      # five crates whose module side gained a real datapath since CI's
+      # list was fixed (#2860): aqc1xx, mlx4, realtek, thinkpad-led,
+      # leds-audio-micmute. The 28 registration-only crates (their `.ko`
+      # registers ids and then refuses every device, -ENOSYS/-ENODEV)
+      # are deliberately NOT built here; GPU has no `module` feature at
+      # all (#1027). `.ko` files land in
+      # `target/<triple>/release/*.ko`; one artifact per arch, with the
+      # fixed names the shipping lane relies on.
+      - name: Build .ko modules (x86_64)
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-wireless-ath9k \
+            narf-drivers-wireless-ath10k \
+            narf-drivers-wireless-ath11k \
+            narf-drivers-wireless-iwlwifi \
+            narf-drivers-wireless-mt76 \
+            narf-drivers-wireless-brcm \
+            narf-drivers-wireless-rtw \
+            narf-drivers-wireless-rtl \
+            narf-drivers-net-e1000 \
+            narf-drivers-net-igc \
+            narf-drivers-net-aqc1xx \
+            narf-drivers-net-mlx4 \
+            narf-drivers-net-realtek \
+            narf-drivers-nvme \
+            narf-drivers-usb-ftdi \
+            narf-drivers-usb-storage \
+            narf-drivers-platform-thinkpad-led \
+            narf-drivers-leds-audio-micmute; do
+            echo "=== build-module $pkg (x86_64) ==="
+            cargo narf build build-module --arch=x86_64 \
+              --package "$pkg" --no-default-features --features module
+          done
+          mkdir -p target/modules-x86_64
+          cp target/x86_64-unknown-none/release/*.ko target/modules-x86_64/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-modules-x86_64
+          path: target/modules-x86_64
+          if-no-files-found: error
       - run: |
           sudo apt-get update
           sudo apt-get install -y mtools
@@ -173,6 +219,39 @@ jobs:
             target/narf-x86_64.efi
             target/narf-frame-aarch64.efi-elf
             target/narf-uefi-aarch64/narf.efi
+      - name: Build .ko modules (aarch64)
+        run: |
+          set -euo pipefail
+          for pkg in \
+            narf-drivers-wireless-ath9k \
+            narf-drivers-wireless-ath10k \
+            narf-drivers-wireless-ath11k \
+            narf-drivers-wireless-iwlwifi \
+            narf-drivers-wireless-mt76 \
+            narf-drivers-wireless-brcm \
+            narf-drivers-wireless-rtw \
+            narf-drivers-wireless-rtl \
+            narf-drivers-net-e1000 \
+            narf-drivers-net-igc \
+            narf-drivers-net-aqc1xx \
+            narf-drivers-net-mlx4 \
+            narf-drivers-net-realtek \
+            narf-drivers-nvme \
+            narf-drivers-usb-ftdi \
+            narf-drivers-usb-storage \
+            narf-drivers-platform-thinkpad-led \
+            narf-drivers-leds-audio-micmute; do
+            echo "=== build-module $pkg (aarch64) ==="
+            cargo narf build build-module --arch=aarch64 \
+              --package "$pkg" --no-default-features --features module
+          done
+          mkdir -p target/modules-aarch64
+          cp target/aarch64-unknown-none/release/*.ko target/modules-aarch64/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-modules-aarch64
+          path: target/modules-aarch64
+          if-no-files-found: error
 
   iso-test:
     needs: validate
@@ -216,7 +295,7 @@ jobs:
             target/narf-aarch64-uefi.img.sha256
 
   publish:
-    needs: [validate, packages, iso-test]
+    needs: [validate, packages, iso-test, kernel]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -232,6 +311,14 @@ jobs:
         with:
           name: release-native-efi
           path: assets
+      # The per-arch `.ko` sets built by the kernel job (issue #3126).
+      # They land as flat files in assets/, so the consolidated
+      # SHA256SUMS step below covers them with no change.
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-modules-*
+          path: assets
+          merge-multiple: true
       - name: Write consolidated package checksums
         run: |
           cd assets
