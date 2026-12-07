@@ -992,4 +992,346 @@ mod tests {
             "nvme is the dual-build crate"
         );
     }
+
+    // ── The release config (`configs/release.toml`, design §5.6.1) ──
+    //
+    // How the release split is covered by the M3 smokes
+    // (`frame/src/census.rs`, subsystem `frame/census`): a boot built
+    // with `--config release` runs
+    // `smoke_config_module_drivers_not_built_in` — the 6 `"m"` drivers
+    // appear in `modules_load=` and must be absent from the census
+    // snapshot (built-in exclusion, including the group-granular
+    // case) — and `smoke_staged_module_set_equals_loaded` — the
+    // staged set (the 6, from `modules_load=`) must equal the loaded
+    // set exactly, no missing, no extra. Both smokes key off
+    // `modules_load=` only and never read the recorded baseline, so
+    // they evaluate despite its known-stale state; the baseline is
+    // NOT hand-patched here.
+    //
+    // CI GAP (no job invented here): no CI job runs either smoke —
+    // or any boot-smoke — with `--config release`. `ci.yml` contains
+    // no `--config` at all, and no other workflow passes one except
+    // release.yml's own efi-image build, which boots nothing and runs
+    // no kernel-test smokes. What would need to exist: a new step in
+    // ci.yml's `kernel-test` job (x86_64), on the secondary-shard
+    // pattern (`--kernel-tests-only` + `--subsystem`), running
+    // `cargo narf test test --arch=x86_64 --config release
+    // --subsystem frame/census --kernel-tests-only` (`TestArgs`
+    // flattens `BuildArgs`, which carries `--config`, so the
+    // invocation is valid — it simply does not exist yet). Until then
+    // the release split is host-tested only, and the
+    // nvme-autoload-before-root-mount path (§8.1 D1 flag) is first
+    // exercised by the first tag run.
+
+    /// The 12 keyless crates of the release `.ko` set as
+    /// `--module-crate` manifest paths (release.yml's x86_64
+    /// efi-image step): 8 wireless, 2 usb, thinkpad-led,
+    /// audio-micmute. They have no config keys in lane 1, so they
+    /// cannot be `"m"` — they stay built in, and their `.ko` files
+    /// keep coming from the fixed build-module step.
+    const RELEASE_KEYLESS_MANIFESTS: &[&str] = &[
+        "drivers/wireless/ath9k",
+        "drivers/wireless/ath10k",
+        "drivers/wireless/ath11k",
+        "drivers/wireless/iwlwifi",
+        "drivers/wireless/mt76",
+        "drivers/wireless/brcm",
+        "drivers/wireless/rtw",
+        "drivers/wireless/rtl",
+        "drivers/usb/ftdi",
+        "drivers/usb/storage",
+        "drivers/platform/thinkpad_led",
+        "drivers/leds/audio_micmute",
+    ];
+
+    /// The same 12 crates as `build-module -p` package names
+    /// (release.yml's standalone steps).
+    const RELEASE_KEYLESS_PACKAGES: &[&str] = &[
+        "narf-drivers-wireless-ath9k",
+        "narf-drivers-wireless-ath10k",
+        "narf-drivers-wireless-ath11k",
+        "narf-drivers-wireless-iwlwifi",
+        "narf-drivers-wireless-mt76",
+        "narf-drivers-wireless-brcm",
+        "narf-drivers-wireless-rtw",
+        "narf-drivers-wireless-rtl",
+        "narf-drivers-usb-ftdi",
+        "narf-drivers-usb-storage",
+        "narf-drivers-platform-thinkpad-led",
+        "narf-drivers-leds-audio-micmute",
+    ];
+
+    /// The manifest path of one config `"m"` module crate, mirroring
+    /// `config_module_manifest` in `dev.rs` (net keys live under
+    /// `drivers/net/`, `nvme` is the standalone `drivers/nvme`
+    /// crate). Used only to state, in manifest form, which entries
+    /// the 12-crate lists must NOT contain.
+    fn module_crate_manifest(group: &str, key: &str) -> String {
+        match (group, key) {
+            ("net", key) => format!("drivers/net/{key}"),
+            ("storage", "nvme") => "drivers/nvme".to_string(),
+            (group, key) => panic!("no manifest mapping for {group}/{key}"),
+        }
+    }
+
+    #[test]
+    fn release_preset_resolves_to_six_modules() {
+        // The shipped file itself, never a hardcoded copy: this
+        // fails if `configs/release.toml` drifts.
+        let root = workspace_root();
+        let path = root.join("configs/release.toml");
+        let config = load_file(&path).expect("configs/release.toml parses");
+        // Exactly the 6 valid `"m"` keys are `"m"`; every other key
+        // is `"y"`; nothing is `"n"`. `parse` fills unspecified keys
+        // from `all_yes`, so the maps are complete — the length
+        // checks pin that no key is missing from the file's
+        // effective set.
+        assert_eq!(config.net.len(), NET_KEYS.len(), "net keys complete");
+        assert_eq!(
+            config.storage.len(),
+            STORAGE_KEYS.len(),
+            "storage keys complete"
+        );
+        let module_keys: [(&str, &str); 6] = [
+            ("net", "aqc1xx"),
+            ("net", "e1000"),
+            ("net", "igc"),
+            ("net", "mlx4"),
+            ("net", "realtek"),
+            ("storage", "nvme"),
+        ];
+        for (key, selection) in &config.net {
+            let expected = if module_keys.contains(&("net", *key)) {
+                Selection::Module
+            } else {
+                Selection::Yes
+            };
+            assert_eq!(*selection, expected, "net key {key:?} selection");
+        }
+        for (key, selection) in &config.storage {
+            let expected = if module_keys.contains(&("storage", *key)) {
+                Selection::Module
+            } else {
+                Selection::Yes
+            };
+            assert_eq!(*selection, expected, "storage key {key:?} selection");
+        }
+        assert!(
+            !config
+                .net
+                .values()
+                .chain(config.storage.values())
+                .any(|s| *s == Selection::No),
+            "release.toml has no \"n\" key"
+        );
+
+        let resolved = resolve("release", &root).expect("configs/release.toml resolves");
+        assert_eq!(resolved.source, path);
+        assert!(resolved.no_default_features);
+        // The 6, in the translator's stable order (net alphabetical,
+        // then storage).
+        assert_eq!(
+            resolved.modules,
+            vec![
+                ModuleSelection {
+                    group: "net",
+                    key: "aqc1xx",
+                    package: "narf-drivers-net-aqc1xx",
+                },
+                ModuleSelection {
+                    group: "net",
+                    key: "e1000",
+                    package: "narf-drivers-net-e1000",
+                },
+                ModuleSelection {
+                    group: "net",
+                    key: "igc",
+                    package: "narf-drivers-net-igc",
+                },
+                ModuleSelection {
+                    group: "net",
+                    key: "mlx4",
+                    package: "narf-drivers-net-mlx4",
+                },
+                ModuleSelection {
+                    group: "net",
+                    key: "realtek",
+                    package: "narf-drivers-net-realtek",
+                },
+                ModuleSelection {
+                    group: "storage",
+                    key: "nvme",
+                    package: "narf-drivers-nvme",
+                },
+            ]
+        );
+        // The built-in feature set is exactly `all` minus the 6:
+        // no facade feature for an `"m"` driver, no `drivers-nvme`,
+        // everything else still built in (both group gates stay on).
+        let removed = [
+            "narf-drivers-net/aqc1xx",
+            "narf-drivers-net/e1000",
+            "narf-drivers-net/igc",
+            "narf-drivers-net/mlx4",
+            "narf-drivers-net/realtek",
+            "drivers-nvme",
+        ];
+        let expected: Vec<String> = all_features()
+            .into_iter()
+            .filter(|f| !removed.contains(&f.as_str()))
+            .collect();
+        assert_eq!(resolved.features, expected);
+    }
+
+    /// The `run:` body of the release.yml step named `name` (kernel
+    /// job), from its `- name:` line to the next step. Panics naming
+    /// the step when it is absent, so a renamed step fails loudly
+    /// instead of silently asserting on an empty list.
+    fn release_yml_step<'a>(text: &'a str, name: &str) -> &'a str {
+        let marker = format!("- name: {name}");
+        let start = text
+            .find(&marker)
+            .unwrap_or_else(|| panic!("release.yml has no step {name:?}"));
+        let rest = &text[start..];
+        match rest.find("\n      - ") {
+            Some(end) => &rest[..end],
+            None => rest,
+        }
+    }
+
+    /// The `for ... in \` list items of a release.yml step body:
+    /// bare `drivers/...` manifest paths or `narf-drivers-...`
+    /// package names, one per line, the last ending in `; do`.
+    /// Comment lines never match — they carry no bare path token at
+    /// line start — and neither do the loop body or `cp` lines.
+    fn release_yml_list_items(step: &str) -> Vec<String> {
+        step.lines()
+            .map(|line| {
+                let line = line.trim().trim_end_matches('\\').trim();
+                line.strip_suffix("; do").unwrap_or(line).trim().to_string()
+            })
+            .filter(|item| item.starts_with("drivers/") || item.starts_with("narf-drivers-"))
+            .collect()
+    }
+
+    /// The same list, sorted, for order-insensitive set equality.
+    fn sorted(mut items: Vec<String>) -> Vec<String> {
+        items.sort();
+        items
+    }
+
+    #[test]
+    fn release_yml_module_crate_lists_match_keyless_set() {
+        // No tree-supported mechanism exists for asserting on a
+        // workflow file — no host test reads one (a code search for
+        // `release.yml` over `*.rs` is empty; `affected.rs` only
+        // names `.github/workflows/ci.yml` as a change-detection
+        // path string). This follows the established file-reading
+        // precedent in this same test module instead
+        // (`all_matches_default_build` reads `frame/Cargo.toml`,
+        // the preset tests read the shipped `configs/*.toml`):
+        // parse the shipped release.yml and pin its lists.
+        let root = workspace_root();
+        let text = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
+            .expect("read .github/workflows/release.yml");
+        // The 6 `"m"` crates, from the translator's own authority
+        // (`MODULE_CRATES`) — never a second hardcoded list.
+        let module_packages: Vec<&str> = MODULE_CRATES
+            .iter()
+            .map(|(_, _, package)| *package)
+            .collect();
+        let module_manifests: Vec<String> = MODULE_CRATES
+            .iter()
+            .map(|(group, key, _)| module_crate_manifest(group, key))
+            .collect();
+
+        // x86_64 efi-image: `--config release` supplies the 6, so
+        // the explicit `--module-crate` list holds exactly the 12
+        // keyless crates and none of the 6.
+        let efi = release_yml_step(&text, "Build native EFI image (x86_64)");
+        assert!(
+            efi.contains("--config release"),
+            "x86_64 efi-image must pass --config release"
+        );
+        let efi_list = release_yml_list_items(efi);
+        assert_eq!(
+            efi_list.len(),
+            12,
+            "efi-image --module-crate list: {efi_list:?}"
+        );
+        assert_eq!(
+            sorted(efi_list.clone()),
+            sorted(
+                RELEASE_KEYLESS_MANIFESTS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            ),
+            "efi-image --module-crate list must be exactly the 12 keyless crates"
+        );
+        for manifest in &module_manifests {
+            assert!(
+                !efi_list.contains(manifest),
+                "efi-image --module-crate list must not contain config-driven {manifest:?}"
+            );
+        }
+
+        // x86_64 standalone step: exactly the same 12, as package
+        // names, and none of the 6 — building them twice (once
+        // ABI-stamped, once not) would stage the non-ABI-stamped
+        // copy into packages.
+        let x86 = release_yml_step(&text, "Build .ko modules (x86_64)");
+        let x86_list = release_yml_list_items(x86);
+        assert_eq!(x86_list.len(), 12, "x86_64 standalone list: {x86_list:?}");
+        assert_eq!(
+            sorted(x86_list.clone()),
+            sorted(
+                RELEASE_KEYLESS_PACKAGES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            ),
+            "x86_64 standalone list must be exactly the 12 keyless crates"
+        );
+        for package in &module_packages {
+            assert!(
+                !x86_list.iter().any(|item| item == package),
+                "x86_64 standalone list must not contain config-driven {package:?}"
+            );
+        }
+
+        // aarch64 standalone step: still all 18 — the aarch64
+        // `image` build takes no `--config`
+        // (`build_aarch64_uefi_image` bails on any module
+        // composition), so its 6 config-key crates must still come
+        // from this step, non-ABI-stamped.
+        let aarch64 = release_yml_step(&text, "Build .ko modules (aarch64)");
+        assert!(
+            !aarch64.contains("--config"),
+            "aarch64 build-module step takes no --config"
+        );
+        let aarch64_list = release_yml_list_items(aarch64);
+        assert_eq!(
+            aarch64_list.len(),
+            18,
+            "aarch64 standalone list: {aarch64_list:?}"
+        );
+        let mut expected18: Vec<String> = RELEASE_KEYLESS_PACKAGES
+            .iter()
+            .map(|s| s.to_string())
+            .chain(module_packages.iter().map(|s| s.to_string()))
+            .collect();
+        expected18.sort();
+        assert_eq!(
+            sorted(aarch64_list.clone()),
+            expected18,
+            "aarch64 standalone list must be all 18 crates"
+        );
+        for package in &module_packages {
+            assert!(
+                aarch64_list.iter().any(|item| item == package),
+                "aarch64 standalone list must still contain {package:?}"
+            );
+        }
+    }
 }

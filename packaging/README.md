@@ -201,31 +201,44 @@ jobs succeed.
 
 ## Release kernel modules
 
-From v7.0.0, the release build ships a loadable-module set alongside
-the built-in kernel: 18 drivers with real in-module datapaths per
-architecture (wireless ath9k/ath10k/ath11k/iwlwifi/mt76/brcm/rtw/rtl,
-wired e1000/igc/aqc1xx/mlx4/realtek, NVMe, USB ftdi/storage, platform
-thinkpad-led/audio-micmute). GPU drivers have no loadable form yet, and
-28 registration-only crates are excluded.
+From v7.0.0, the release build ships a loadable-module set of 18
+drivers with real in-module datapaths per architecture (wireless
+ath9k/ath10k/ath11k/iwlwifi/mt76/brcm/rtw/rtl, wired e1000/igc/aqc1xx/
+mlx4/realtek, NVMe, USB ftdi/storage, platform thinkpad-led/
+audio-micmute). GPU drivers have no loadable form yet, and 28
+registration-only crates are excluded.
 
-The release set is fixed: it is not driven by a `--config` file. The
-`"m"` value in a driver config governs local/dev builds only, once
-PR #2537 lands (see the administrator guide's `"m"` section).
+Once PR #3134 lands, the set comes from two sources on x86_64: the
+release image is built from `configs/release.toml`, so 6 of the 18
+(wired e1000/igc/aqc1xx/mlx4/realtek and NVMe) are built as `.ko` by
+the image build itself — ABI-stamped for the release kernel, staged
+into the initramfs, autoloaded via `modules_load=` — and the other 12
+keep coming from a standalone `build-module` step. The aarch64 release
+image is not config-driven, so all 18 aarch64 `.ko` files come from the
+standalone step. The `"m"` value in a driver config is the same
+mechanism for local/dev builds (on main since PR #2537; see the
+administrator guide's `"m"` section).
 
-The kernel job builds the set with `cargo narf build build-module` and
-uploads `release-modules-x86_64` / `release-modules-aarch64`. The
-packages job passes them to `build-release.sh --modules-dir`, which
-stages them under `/usr/lib/narf/modules/<version>/` in every package
-format and fails the build if the directory is missing or empty. The
-publish job downloads the sets into the release assets as flat files,
-covered by the consolidated `SHA256SUMS`.
+The kernel job builds the set and uploads `release-modules-x86_64` /
+`release-modules-aarch64`: on x86_64 the artifact is the union of the 6
+config-driven `.ko` files from the image build and the 12 from the
+standalone step, verified to be exactly 18 files before upload; on
+aarch64 all 18 come from the standalone step. The packages job passes
+them to `build-release.sh --modules-dir`, which stages them under
+`/usr/lib/narf/modules/<version>/` in every package format and fails
+the build if the directory is missing or empty. The publish job
+downloads the sets into the release assets as flat files, covered by
+the consolidated `SHA256SUMS`.
 
 The x86_64 release EFI image also carries the set in its initramfs and
-autoloads it (`modules_load=` in the embedded command line). aarch64
-release images carry no initramfs, so the aarch64 set ships via
-packages and release assets only. The packaged and asset `.ko` files
-are built without a `--kernel-abi` stamp; loader acceptance against
-the release kernel is first-tag verification.
+autoloads it (`modules_load=` in the embedded command line); mounting
+root from NVMe depends on the nvme module autoloading before root
+mount. aarch64 release images carry no initramfs, so the aarch64 set
+ships via packages and release assets only. Of the packaged and asset
+`.ko` files, the 6 config-driven ones are ABI-stamped; the 12 from the
+standalone step on x86_64 — and all 18 on aarch64 — are built without
+a `--kernel-abi` stamp, so loader acceptance of those against the
+release kernel is first-tag verification.
 
 ## Crate version pull requests
 
