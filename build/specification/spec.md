@@ -98,10 +98,18 @@ kernel IPC. CI checks both native-ring feature configurations.
   `drivers/nvme` crate; `[drivers.gpu]` lands in lane 2);
   unspecified keys default to `"y"`, an empty file means all
   `"y"`, and unknown tables/keys/values are hard errors. `"m"`
-  is a hard error in lane 1 (the module build belongs to the
-  modules-for-everything programme); `auto` is reserved for the
-  lane-5 test-config generator. `--config` unions with
-  `--features`. Configs select `narf-frame` driver features only
+  builds the driver as a loadable module instead of building it
+  in: the same invocation runs `build-module` for the driver's
+  module crate, stamped with the ABI of the kernel being built,
+  stages the `.ko` in the composition's module set, and autoloads
+  it via the embedded `modules_load=` (design §5.6). Only six
+  keys accept `"m"` — net `aqc1xx`, `e1000`, `igc`, `mlx4`,
+  `realtek`, and storage `nvme`; `"m"` on any other net/storage
+  key is a hard error naming the driver, because its module crate
+  has no real datapath. `auto` is reserved for the lane-5
+  test-config generator. `--config` unions with `--features`:
+  `--features` can only add, never turn an `"m"` driver back into
+  a built-in. Configs select `narf-frame` driver features only
   — the per-driver facade features are selected through the
   TOML file, not by hand.
 - `cargo narf test test` (kernel-test features) stages its module fixtures in the

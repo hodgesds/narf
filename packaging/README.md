@@ -208,6 +208,10 @@ wired e1000/igc/aqc1xx/mlx4/realtek, NVMe, USB ftdi/storage, platform
 thinkpad-led/audio-micmute). GPU drivers have no loadable form yet, and
 28 registration-only crates are excluded.
 
+The release set is fixed: it is not driven by a `--config` file. The
+`"m"` value in a driver config governs local/dev builds only, once
+PR #2537 lands (see the administrator guide's `"m"` section).
+
 The kernel job builds the set with `cargo narf build build-module` and
 uploads `release-modules-x86_64` / `release-modules-aarch64`. The
 packages job passes them to `build-release.sh --modules-dir`, which
