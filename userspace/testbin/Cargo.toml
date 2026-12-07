@@ -1,7 +1,7 @@
 [package]
 name         = "narf-testbin"
 description  = "Minimal Rust no_std user binary run by narf-verification user-mode tests."
-version      = "0.0.0"
+version      = "7.0.0"
 edition      = "2021"
 rust-version = "1.85"
 license      = "GPL-2.0-or-later"

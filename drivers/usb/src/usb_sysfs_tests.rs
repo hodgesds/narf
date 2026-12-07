@@ -89,7 +89,7 @@ fn smoke_usb_sysfs_root_hub_matches_linux() -> TestResult {
             ("version", " 2.00\n"),
             ("maxchild", "2\n"),
             ("serial", "0000:c6:00.4\n"),
-            ("manufacturer", "Linux 6.1.0-narf xhci-hcd\n"),
+            ("manufacturer", "Linux 7.0.0-narf xhci-hcd\n"),
             ("product", "xHCI Host Controller\n"),
         ];
         for (attr, want) in attrs {
