@@ -18529,7 +18529,7 @@ fn smoke_memory_demand_range_batched_publish_spans_pt_groups() -> TestResult {
     // SAFETY: as the batch test above.
     let installed = unsafe { a.demand_alloc_range(VirtAddr::new(vbase), PAGES) };
     let region = a.lookup(VirtAddr::new(vbase));
-    let slots_ok = region.as_ref().map_or(false, |r| {
+    let slots_ok = region.as_ref().is_some_and(|r| {
         (0..PAGES as usize).all(|i| r.phys.get(i).is_some_and(|phys| phys.raw() != 0))
     });
     // Spot-check zeroing across the PT boundary (page 511 last of the
