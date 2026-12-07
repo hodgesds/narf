@@ -45,7 +45,7 @@ fn join(f: &Fixture) -> R {
     let mut request = super::super::request(true);
     request.ie = p2p::request();
     run(f.device().associate(request), service)?
-        .map_err(|_| "P2P client real native association/key/port")?;
+        .map_err(|error| dma_or(error, "P2P client real native association/key/port"))?;
     require(
         f.device().current_iftype() == 8
             && f.device().link_up()

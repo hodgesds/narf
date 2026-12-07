@@ -440,16 +440,26 @@ impl Device {
             .await;
             let mut ap = match result {
                 Ok(ap) => ap,
-                Err(_) => {
+                Err(error) => {
                     self.stop_locked(state).await;
-                    return Err(5);
+                    return Err(if error == "iwlwifi DMA allocation failed" {
+                        12
+                    } else {
+                        5
+                    });
                 }
             };
-            if early.install(&mut ap, &mut state.hardware).await.is_err()
-                || ap.enable_beacon(&mut state.hardware).await.is_err()
-            {
+            let start_error = match early.install(&mut ap, &mut state.hardware).await {
+                Ok(()) => ap.enable_beacon(&mut state.hardware).await.err(),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = start_error {
                 self.stop_locked(state).await;
-                return Err(5);
+                return Err(if error == "iwlwifi DMA allocation failed" {
+                    12
+                } else {
+                    5
+                });
             }
             // iwl_mvm_ftm_restart_responder at the end of AP start.
             crate::future_heap::build(|| {
@@ -564,7 +574,15 @@ impl Device {
             self.stop_locked(state).await;
             return Err(5);
         }
-        result.map_err(|_| if uncertain { 5 } else { 22 })
+        result.map_err(|error| {
+            if error == "iwlwifi DMA allocation failed" {
+                12
+            } else if uncertain {
+                5
+            } else {
+                22
+            }
+        })
     }
 }
 

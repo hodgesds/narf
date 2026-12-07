@@ -22,6 +22,7 @@ pub(super) fn error(errno: i32) -> WirelessError {
         16 => WirelessError::Busy,
         22 | 2 => WirelessError::InvalidArgs,
         95 => WirelessError::NotSupported,
+        12 => WirelessError::DmaAllocationFailed,
         _ => WirelessError::HardwareError,
     }
 }

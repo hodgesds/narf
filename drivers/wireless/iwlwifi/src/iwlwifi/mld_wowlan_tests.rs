@@ -46,7 +46,7 @@ fn associated(guard: &Guard) -> R {
         guard.device().associate_in_domain(request(true), &policy()),
         service,
     )?
-    .map_err(|_| "Gen3 WoWLAN setup association")?;
+    .map_err(|error| dma_or(error, "Gen3 WoWLAN setup association"))?;
     carrier(guard.device(), true)?;
     let lease = narf_net::dhcp::dhcp_acquire(guard.device().name(), 0)
         .map_err(|_| "Gen3 WoWLAN setup DHCP")?;

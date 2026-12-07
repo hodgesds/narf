@@ -238,7 +238,7 @@ fn join(guard: &Guard, width: u8) -> R {
             .associate_in_domain(req(width), &policy(width)),
         service,
     )?
-    .map_err(|_| "EHT actual native SAE24 association")?;
+    .map_err(|error| dma_or(error, "EHT actual native SAE24 association"))?;
     carrier(guard.device(), true)
 }
 fn close(guard: &Guard) -> R {
@@ -284,7 +284,7 @@ fn six_native(bz: Option<bz_fixture::Case>) -> R {
             .associate_in_domain(request, &six_ghz_tests::policy()),
         service,
     )?
-    .map_err(|_| "EHT6 actual native association")?;
+    .map_err(|error| dma_or(error, "EHT6 actual native association"))?;
     carrier(guard.device(), true)?;
     let lease =
         narf_net::dhcp::dhcp_acquire(guard.device().name(), 0).map_err(|_| "EHT6 native DHCP")?;

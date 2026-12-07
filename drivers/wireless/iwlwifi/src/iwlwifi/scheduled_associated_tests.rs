@@ -117,7 +117,7 @@ fn join(control: &Control, phy: Option<PhyModel>) -> R {
         .snapshot()
         .ok_or("associated PNO fixture current policy")?;
     run(device.associate_in_domain(join_request, &domain), service)?
-        .map_err(|_| "associated PNO actual WPA2 join")?;
+        .map_err(|error| dma_or(error, "associated PNO actual WPA2 join"))?;
     carrier(device, true)
 }
 fn original(control: &Control) -> R<(u64, usize, usize)> {

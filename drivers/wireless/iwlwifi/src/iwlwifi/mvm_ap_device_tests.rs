@@ -476,7 +476,7 @@ impl Fixture {
         if result.is_err() {
             self.diagnose("original START", &result);
         }
-        result.map_err(|_| "API77 AP original START/native receipts")
+        result.map_err(|error| dma_or(error, "API77 AP original START/native receipts"))
     }
     #[inline(never)]
     fn diagnose(&self, label: &str, result: &dyn core::fmt::Debug) {
@@ -571,7 +571,8 @@ impl Fixture {
             seq: Vec::new(),
             default_mgmt: id >= 4,
         });
-        run(self.h.device.add_key_ap_async(&a, key))?.map_err(|_| "API77 AP actual key owner")
+        run(self.h.device.add_key_ap_async(&a, key))?
+            .map_err(|error| dma_or(error, "API77 AP actual key owner"))
     }
 }
 impl Drop for Fixture {
@@ -768,12 +769,12 @@ fn native() -> Result<(), &'static str> {
             .h
             .device
             .default_key_ap_async(&a, 1, false, true, false, false))?
-        .map_err(|_| "API77 AP current default GTK owner")?;
+        .map_err(|error| dma_or(error, "API77 AP current default GTK owner"))?;
     }
     {
         let a = f.authority()?;
         run(f.h.device.add_station_async(&a, station(false, true)))?
-            .map_err(|_| "API77 AP actual peer ADD/TLC/queues")?;
+            .map_err(|error| dma_or(error, "API77 AP actual peer ADD/TLC/queues"))?;
     }
     f.key(0, TK)?;
     let before_authorization =
@@ -788,7 +789,7 @@ fn native() -> Result<(), &'static str> {
     {
         let a = f.authority()?;
         run(f.h.device.set_station_async(&a, station(true, true)))?
-            .map_err(|_| "API77 AP port before actual PTK/GTK/IGTK")?;
+            .map_err(|error| dma_or(error, "API77 AP port before actual PTK/GTK/IGTK"))?;
     }
     let domain = f.h.device.environment.ap_policy.snapshot()?;
     let old_publication = before_authorization.invoke(&domain, || Ok(()));
@@ -866,7 +867,7 @@ fn native() -> Result<(), &'static str> {
         };
         require(
             !run(f.h.device.mgmt_tx_ap_async(&a, 1, request))?
-                .map_err(|_| "API77 AP software-BIP native TX completion")?,
+                .map_err(|error| dma_or(error, "API77 AP software-BIP native TX completion"))?,
             "API77 AP invented a broadcast acknowledgement",
         )?;
     }
@@ -889,7 +890,7 @@ fn native() -> Result<(), &'static str> {
     {
         let a = f.authority()?;
         run(f.h.device.del_station_async(&a, Some(PEER), 3))?
-            .map_err(|_| "API77 AP actual flush/queue/peer retirement")?;
+            .map_err(|error| dma_or(error, "API77 AP actual flush/queue/peer retirement"))?;
     }
     let a = f.authority()?;
     run(f.h.device.stop_ap_async(&a))
@@ -926,7 +927,7 @@ fn authorization_copies(f: &Fixture) -> Result<(), &'static str> {
     {
         let a = f.authority()?;
         run(f.h.device.set_station_async(&a, station(false, true)))?
-            .map_err(|_| "API77 AP actual deauthorization")?;
+            .map_err(|error| dma_or(error, "API77 AP actual deauthorization"))?;
     }
     let domain = f.h.device.environment.ap_policy.snapshot()?;
     let mut callbacks = 0;
@@ -947,7 +948,7 @@ fn authorization_copies(f: &Fixture) -> Result<(), &'static str> {
     {
         let a = f.authority()?;
         run(f.h.device.set_station_async(&a, station(true, true)))?
-            .map_err(|_| "API77 AP actual reauthorization")?;
+            .map_err(|error| dma_or(error, "API77 AP actual reauthorization"))?;
     }
     f.h.actor.lock().inject(0xc1, 0, 0x8000, &uplink(8));
     let replay = f.h.device.step(None);
@@ -1056,7 +1057,7 @@ fn native_loss_copies(f: &Fixture) -> Result<(), &'static str> {
     {
         let a = f.authority()?;
         run(f.h.device.set_station_async(&a, station(true, true)))?
-            .map_err(|_| "API77 AP native-loss reauthorization")?;
+            .map_err(|error| dma_or(error, "API77 AP native-loss reauthorization"))?;
     }
     let prefix = f.h.device.step(None);
     f.h.actor.lock().inject(0xc1, 0, 0x8000, &uplink(11));
@@ -1087,6 +1088,11 @@ fn held_source() -> Result<(), &'static str> {
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
             let result = start.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            if result
+                == core::task::Poll::Ready(Err(narf_wireless::WirelessError::DmaAllocationFailed))
+            {
+                return Err("iwlwifi DMA allocation failed");
+            }
             if result.is_ready() {
                 f.diagnose("held power returned early", &result);
                 return Err("API77 AP START escaped held power receipt");

@@ -2960,6 +2960,7 @@ fn virtual_interface_errno(error: crate::WirelessError) -> i32 {
         crate::WirelessError::Denied => EPERM,
         crate::WirelessError::NotSupported => EOPNOTSUPP,
         crate::WirelessError::Timeout | crate::WirelessError::HardwareError => ENODEV,
+        crate::WirelessError::DmaAllocationFailed => 12,
     }
 }
 
@@ -3303,6 +3304,7 @@ fn mlme_errno(err: crate::WirelessError) -> i32 {
         crate::WirelessError::InvalidArgs => EINVAL,
         crate::WirelessError::Busy => EBUSY,
         crate::WirelessError::Denied => EPERM,
+        crate::WirelessError::DmaAllocationFailed => 12,
         _ => EOPNOTSUPP,
     }
 }

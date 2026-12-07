@@ -294,7 +294,7 @@ fn beacon(phy: PhyModel, changed: bool) {
 }
 fn join(guard: &Guard, _phy: PhyModel, req: AssociateRequest) -> R {
     run(guard.device().associate_in_domain(req, &policy()), service)?
-        .map_err(|_| "Sc HE native association failed")?;
+        .map_err(|error| dma_or(error, "Sc HE native association failed"))?;
     carrier(guard.device(), true)
 }
 fn native_context(phy: PhyModel, expected_he: bool) -> R {
@@ -714,11 +714,10 @@ fn smoke_sc_he_native_dropped_waiter_and_held_sta_source_or_policy_loss_pin_dma(
             );
             let deadline = narf_time::Deadline::after_ms(3000);
             loop {
-                require(
+                held_pending(
                     future
                         .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending(),
+                        .poll(&mut Context::from_waker(Waker::noop())),
                     "Sc HE association passed held native STA",
                 )?;
                 service()?;

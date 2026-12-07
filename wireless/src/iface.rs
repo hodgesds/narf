@@ -12,6 +12,10 @@ pub enum WirelessError {
     Timeout,
     InvalidArgs,
     HardwareError,
+    /// A DMA allocation failed (ENOMEM). Drivers that can exhaust a DMA
+    /// pool report this instead of `HardwareError` so callers can tell a
+    /// resource failure from a device failure.
+    DmaAllocationFailed,
     Denied,
 }
 

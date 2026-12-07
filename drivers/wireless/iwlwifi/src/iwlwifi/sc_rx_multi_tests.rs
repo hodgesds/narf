@@ -27,7 +27,7 @@ fn ready(guard: &Guard) -> R {
             .associate_in_domain(request(true), &he_tests::policy()),
         service,
     )?
-    .map_err(|_| "Sc RSS actual WPA2 association failed")?;
+    .map_err(|error| dma_or(error, "Sc RSS actual WPA2 association failed"))?;
     carrier(guard.device(), true)?;
     let state = guard
         .device()
@@ -186,8 +186,8 @@ fn smoke_sc_rss_native_open_port_waits_all_real_ring_markers_and_drops_closed_co
         let mut waiter = Box::pin(guard.device().associate_in_domain(req, &domain));
         let mut cx = Context::from_waker(Waker::noop());
         progress_until(|| {
-            require(
-                waiter.as_mut().poll(&mut cx).is_pending(),
+            held_pending(
+                waiter.as_mut().poll(&mut cx),
                 "Sc RSS opened port before final RFH marker",
             )?;
             Ok(!HARNESS.lock().as_ref().unwrap().1.held_markers.is_empty())
@@ -196,8 +196,8 @@ fn smoke_sc_rss_native_open_port_waits_all_real_ring_markers_and_drops_closed_co
         let closed = ethernet(8);
         inject(1, 0xc1, 0, &payload(&closed, 20, 0, 5, 127))?;
         for _ in 0..4 {
-            require(
-                waiter.as_mut().poll(&mut cx).is_pending(),
+            held_pending(
+                waiter.as_mut().poll(&mut cx),
                 "Sc RSS completed before final marker",
             )?;
             service()?;
@@ -209,8 +209,12 @@ fn smoke_sc_rss_native_open_port_waits_all_real_ring_markers_and_drops_closed_co
             "Sc RSS closed-prefix data entered successor epoch",
         )?;
         release_markers()?;
-        run(waiter, service)?
-            .map_err(|_| "Sc RSS association did not complete after every marker")?;
+        run(waiter, service)?.map_err(|error| {
+            dma_or(
+                error,
+                "Sc RSS association did not complete after every marker",
+            )
+        })?;
         carrier(guard.device(), true)
             .map_err(|_| "Sc RSS carrier stayed closed after every marker")?;
         let fresh = ethernet(9);
@@ -232,8 +236,8 @@ fn smoke_sc_rss_native_open_port_waits_all_real_ring_markers_and_drops_closed_co
         let domain = he_tests::policy();
         let mut waiter = Box::pin(guard.device().associate_in_domain(request(true), &domain));
         progress_until(|| {
-            require(
-                waiter.as_mut().poll(&mut cx).is_pending(),
+            held_pending(
+                waiter.as_mut().poll(&mut cx),
                 "Sc cancelled RSS join passed held marker",
             )?;
             Ok(!HARNESS.lock().as_ref().unwrap().1.held_markers.is_empty())
@@ -414,8 +418,8 @@ fn smoke_sc_rss_native_dropped_waiter_and_revoked_config_receipt_pin_every_ring(
             let mut waiter = Box::pin(guard.device().associate_in_domain(request(true), &domain));
             let mut cx = Context::from_waker(Waker::noop());
             progress_until(|| {
-                require(
-                    waiter.as_mut().poll(&mut cx).is_pending(),
+                held_pending(
+                    waiter.as_mut().poll(&mut cx),
                     "Sc RSS escaped held RFH config",
                 )?;
                 Ok(HARNESS.lock().as_ref().unwrap().1.held.is_some())

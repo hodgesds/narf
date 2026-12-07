@@ -71,6 +71,7 @@ pub(super) fn errno(error: WirelessError) -> i32 {
         WirelessError::NotSupported => 95,
         WirelessError::Timeout => 110,
         WirelessError::HardwareError => 5,
+        WirelessError::DmaAllocationFailed => 12,
     }
 }
 pub(in crate::ath10k) enum Operation {

@@ -26,7 +26,7 @@ fn join(guard: &Guard, secured: bool) -> R {
             .associate_in_domain(request(secured), &policy()),
         service,
     )?
-    .map_err(|_| "Sc sourced native association")
+    .map_err(|error| dma_or(error, "Sc sourced native association"))
 }
 fn downlink() -> Vec<u8> {
     udp_ipv4(
@@ -51,13 +51,12 @@ fn held_join(
     });
     let deadline = narf_time::Deadline::after_ms(3000);
     loop {
-        if future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-            .is_ready()
-        {
-            return Err("sourced Sc M4 did not wait native receipt");
-        }
+        held_pending(
+            future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            "sourced Sc M4 did not wait native receipt",
+        )?;
         service()?;
         let held = {
             let slot = HARNESS.lock();
@@ -344,7 +343,8 @@ fn smoke_iwl_sc_native_m4_and_empty_marker_closed_copies_never_consume_successor
                 // The suffix of this same DMA batch was also copied closed.
                 wire.ethernet(&frame);
             }
-            run(future.as_mut(), service)?.map_err(|_| "closed-copy native association failed")?;
+            run(future.as_mut(), service)?
+                .map_err(|error| dma_or(error, "closed-copy native association failed"))?;
             drop(future);
             flush()?;
             require(

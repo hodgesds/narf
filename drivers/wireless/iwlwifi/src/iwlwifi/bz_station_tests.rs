@@ -37,7 +37,7 @@ fn ready(guard: &Guard, secured: bool) -> R {
             .associate_in_domain(request(secured), &policy()),
         service,
     )?
-    .map_err(|_| "Bz core103 actual station association")?;
+    .map_err(|error| dma_or(error, "Bz core103 actual station association"))?;
     carrier(guard.device(), true)
 }
 fn smoke_bz_core103_exact_fm_wh_discrete_integrated_open_wpa2_dhcp_and_retirement() -> TestResult {
@@ -175,10 +175,8 @@ fn smoke_bz_core103_source_loss_during_final_real_rx_marker_retains_dma() -> Tes
         let mut join = Box::pin(guard.device().associate_in_domain(request(true), &domain));
         let deadline = narf_time::Deadline::after_ms(2000);
         loop {
-            require(
-                join.as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
+            held_pending(
+                join.as_mut().poll(&mut Context::from_waker(Waker::noop())),
                 "Bz port passed final native ring marker",
             )?;
             service()?;

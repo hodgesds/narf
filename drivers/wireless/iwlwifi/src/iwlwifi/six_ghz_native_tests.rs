@@ -171,7 +171,7 @@ pub(super) fn join(guard: &Guard, six: SixModel) -> R {
             .associate_in_domain(request_six(six), &policy()),
         service,
     )?
-    .map_err(|_| "6GHz actual SAE-H2E/PMF station association")?;
+    .map_err(|error| dma_or(error, "6GHz actual SAE-H2E/PMF station association"))?;
     carrier(guard.device(), true)
 }
 pub(super) fn close(guard: &Guard) -> R {
@@ -570,7 +570,7 @@ fn smoke_iwl_six_ghz_nvm_tail_passive_jobs_and_legacy_channel_alias() -> TestRes
                 .associate_in_domain(request_six(six), &policy()),
             service,
         )?
-        .map_err(|_| "6GHz selected legacy cached alias")?;
+        .map_err(|error| dma_or(error, "6GHz selected legacy cached alias"))?;
         carrier(guard.device(), true)?;
         close(&guard)
     })
@@ -865,8 +865,8 @@ fn smoke_iwl_six_ghz_held_ap_power_tightening_and_dropped_policy_owner_close_tx(
             let mut cx = Context::from_waker(Waker::noop());
             let deadline = narf_time::Deadline::after_ms(3000);
             loop {
-                require(
-                    future.as_mut().unwrap().as_mut().poll(&mut cx).is_pending(),
+                held_pending(
+                    future.as_mut().unwrap().as_mut().poll(&mut cx),
                     "6GHz held AP power receipt escaped",
                 )?;
                 service()?;

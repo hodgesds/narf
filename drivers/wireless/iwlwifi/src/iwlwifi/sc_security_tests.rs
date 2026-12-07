@@ -61,7 +61,7 @@ pub(super) fn associate(guard: &Guard, sae: bool) -> R {
         guard.device().associate_in_domain(request, &policy()),
         service,
     )?
-    .map_err(|_| "Sc negotiated native security association")?;
+    .map_err(|error| dma_or(error, "Sc negotiated native security association"))?;
     carrier(guard.device(), true)
 }
 pub(super) fn native_keys(akm: u8) -> R {
@@ -275,11 +275,10 @@ fn smoke_sc_pmf_held_native_igtk_revocation_retains_dma_and_closed_port() -> Tes
             let mut future = Box::pin(guard.device().associate_in_domain(request(true), &domain));
             let deadline = narf_time::Deadline::after_ms(3000);
             loop {
-                require(
+                held_pending(
                     future
                         .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
-                        .is_pending(),
+                        .poll(&mut Context::from_waker(Waker::noop())),
                     "Sc PMF association passed held IGTK receipt",
                 )?;
                 service()?;
@@ -347,11 +346,10 @@ fn smoke_sc_pmf_native_m4_keeps_closed_copies_out_of_successor_epoch() -> TestRe
         let mut future = Box::pin(guard.device().associate_in_domain(request(true), &domain));
         let deadline = narf_time::Deadline::after_ms(3000);
         loop {
-            require(
+            held_pending(
                 future
                     .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending(),
+                    .poll(&mut Context::from_waker(Waker::noop())),
                 "Sc PMF fixture passed held M4 TX",
             )?;
             service()?;

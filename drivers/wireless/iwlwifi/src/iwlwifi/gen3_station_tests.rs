@@ -43,7 +43,7 @@ fn legacy_ready(guard: &Guard, secured: bool) -> R {
             .associate_in_domain(request(secured), &policy()),
         service,
     )?
-    .map_err(|_| "API89 native association")?;
+    .map_err(|error| dma_or(error, "API89 native association"))?;
     carrier(guard.device(), true)
 }
 fn smoke_api89_ty_so_cdb_and_ma_native_open_wpa2_dhcp_and_terminal_retirement() -> TestResult {
@@ -199,8 +199,8 @@ fn smoke_api89_held_native_key_source_revoke_keeps_all_ring_prefixes_closed() ->
         let mut cx = Context::from_waker(Waker::noop());
         let deadline = narf_time::Deadline::after_ms(2000);
         loop {
-            require(
-                join.as_mut().poll(&mut cx).is_pending(),
+            held_pending(
+                join.as_mut().poll(&mut cx),
                 "API89 port opened before native key prefix",
             )?;
             service()?;

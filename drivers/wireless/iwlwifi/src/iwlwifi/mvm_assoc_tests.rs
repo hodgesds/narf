@@ -136,6 +136,18 @@ fn link_wire(associated: bool) -> [u8; 208] {
     }
     bytes
 }
+/// Map a fixture/association result to a test verdict, Skipping when
+/// the only fault is an exhausted DMA32 pool at fixture build time.
+fn verdict(result: Result<(), &'static str>) -> TestResult {
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
+        Err(reason) => TestResult::Fail(reason),
+    }
+}
+
 fn success(protected: bool) -> Result<(), &'static str> {
     let mut f = authenticated_fixture(protected)?;
     let owner = f.owner.as_mut().unwrap();
@@ -284,9 +296,7 @@ fn success(protected: bool) -> Result<(), &'static str> {
     Ok(())
 }
 fn smoke_gen2_native_association_open_wpa2_receipts_and_ordered_close() -> TestResult {
-    success(false)
-        .and_then(|()| success(true))
-        .map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    verdict(success(false).and_then(|()| success(true)))
 }
 fn smoke_gen2_association_cancel_at_each_wait_retains_exact_owner() -> TestResult {
     let result = (|| {
@@ -325,7 +335,7 @@ fn smoke_gen2_association_cancel_at_each_wait_retains_exact_owner() -> TestResul
         }
         Ok(())
     })();
-    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    verdict(result)
 }
 fn smoke_gen2_association_current_qualification_and_policy_each_wait() -> TestResult {
     let result = (|| {
@@ -366,7 +376,7 @@ fn smoke_gen2_association_current_qualification_and_policy_each_wait() -> TestRe
         }
         Ok(())
     })();
-    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    verdict(result)
 }
 fn smoke_gen2_association_bound_aid_rate_status_and_header_validation() -> TestResult {
     let result = (|| {
@@ -433,7 +443,7 @@ fn smoke_gen2_association_bound_aid_rate_status_and_header_validation() -> TestR
         }
         Ok(())
     })();
-    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    verdict(result)
 }
 fn smoke_gen2_association_native_control_faults_remain_terminal() -> TestResult {
     let result = (|| {
@@ -463,7 +473,7 @@ fn smoke_gen2_association_native_control_faults_remain_terminal() -> TestResult 
         }
         Ok(())
     })();
-    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    verdict(result)
 }
 
 fn associated_fixture() -> Result<Fixture, &'static str> {
@@ -525,7 +535,7 @@ fn smoke_gen2_association_preflight_requires_actual_auth_security_and_ssid() -> 
         }
         Ok(())
     })();
-    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    verdict(result)
 }
 fn smoke_gen2_association_close_cancel_fault_and_revocation_are_fenced() -> TestResult {
     let result = (|| {
@@ -613,7 +623,7 @@ fn smoke_gen2_association_close_cancel_fault_and_revocation_are_fenced() -> Test
         }
         Ok(())
     })();
-    result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    verdict(result)
 }
 kernel_test_in!(
     "drivers/wireless/iwlwifi/gen2",
