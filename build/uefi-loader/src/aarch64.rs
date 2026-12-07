@@ -39,6 +39,21 @@ const DTB_SLACK: usize = 1024;
 // while allowing that real configuration-table payload.
 const MAX_DTB_SIZE: usize = 4 * 1024 * 1024;
 const MAX_KERNEL_LOAD_SPAN: u64 = 1024 * 1024 * 1024;
+/// Top of the physical range the aarch64 kernel can read through its
+/// TTBR1 linear map: the kernel treats a final EFI memory map ending
+/// above it as absent (`store_efi_handoff` in boot/src/aarch64/mod.rs),
+/// so runtime services stay unavailable. Must match
+/// `narf_memory::KERNEL_DIRECT_MAP_PHYS_END` (memory/src/addr.rs).
+/// A mismatch fails safe — the kernel rejects the map — but a loader
+/// value above the kernel's would defeat the low copy below.
+const EFI_MMAP_WINDOW_END: u64 = 0x8000_0000;
+/// Headroom in the low memory-map reservation for entries the map gains
+/// between the pre-`ExitBootServices` snapshot and the final map: each
+/// `AllocatePages` in between splits one CONVENTIONAL entry into at most
+/// three, and the `ExitBootServices` backing buffer adds one more — a
+/// few dozen allocations at ~48 bytes a descriptor is under 4 KiB, so
+/// 16 KiB is headroom, not a bound the map can plausibly reach.
+const MMAP_LOW_SLACK: usize = 16 * 1024;
 /// Most firmware-occupied holes the kernel's file-backed span can straddle.
 /// AAVMF parks one 128 KiB BOOT_SERVICES_DATA block inside it; eight is
 /// headroom for denser firmware layouts, and anything more fails loudly
@@ -298,6 +313,29 @@ fn load_and_start() -> Result<(), LoadError> {
     // it is a loud refusal, not a silent boot.
     let dtb = relocate_dtb(&map, dtb, dtb_size, DTB_SLACK, page_start, page_end)?;
 
+    // Reserve a low home for the final EFI memory map before
+    // ExitBootServices: the map buffer `ExitBootServices` returns is
+    // allocated wherever the firmware likes, and on machines with more
+    // than 2 GiB of RAM it may land at or above
+    // `EFI_MMAP_WINDOW_END`, where the kernel cannot read it — the
+    // runtime would stay silently unavailable. The reservation is sized
+    // from this snapshot's map plus slack; the copy itself happens
+    // after ExitBootServices, once the final map exists. No home (or
+    // no allocation) is not fatal: the handoff falls back to the map
+    // buffer's own address, exactly as before — the runtime is
+    // unavailable on those machines, as today, rather than the boot
+    // failing. The kernel-side alternative — relocating the map after
+    // the handoff — cannot work: the kernel would have to read the map
+    // through the same window it sits outside of.
+    let low_mmap = reserve_low_mmap_buffer(&map, page_start, page_end, dtb, dtb_size + DTB_SLACK);
+    if low_mmap.is_none() {
+        #[cfg(not(test))]
+        uefi::println!(
+            "NARF UEFI loader: no low home for the EFI memory map; if the final map lands above {:#x} the kernel treats it as absent and runtime services stay unavailable",
+            EFI_MMAP_WINDOW_END
+        );
+    }
+
     // Allocate only the FILE-backed prefix, not the whole memsz span.
     //
     // The kernel's last segment is mostly .bss — ~35 MB of it on aarch64,
@@ -490,7 +528,27 @@ fn load_and_start() -> Result<(), LoadError> {
     // unavailable, exactly as on a device-tree-only boot; the kernel
     // boots either way.
     let meta = memory_map.meta();
-    let mmap_start = memory_map.buffer().as_ptr() as u64;
+    let mmap_start =
+        choose_mmap_start(memory_map.buffer().as_ptr() as u64, meta.map_size, low_mmap);
+    if mmap_start != memory_map.buffer().as_ptr() as u64 {
+        // SAFETY: `low_mmap` is a LOADER_DATA allocation of `capacity`
+        // bytes made before ExitBootServices and exclusively owned by
+        // this loader; the map buffer holds exactly `meta.map_size`
+        // bytes, and `choose_mmap_start` only returns the low address
+        // when the final map fits the reservation.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                memory_map.buffer().as_ptr(),
+                mmap_start as *mut u8,
+                meta.map_size,
+            );
+        }
+    }
+    // The copy runs before the hole fills and the .bss zeroing below,
+    // and the low home sits outside the load span, so neither can
+    // overwrite it. The original buffer stays forgotten-alive (as
+    // before) so nothing frees pool memory after boot services are
+    // gone; the kernel reads only the handed-over copy.
     let systab = uefi::table::system_table_raw().map(|p| p.as_ptr() as u64);
     core::mem::forget(memory_map);
     if let Some(systab) = systab {
@@ -957,6 +1015,127 @@ fn relocate_dtb(
             .ok_or(LoadError::Arithmetic)?
     );
     Ok(dest as usize)
+}
+
+/// Which address to hand the kernel for the final EFI memory map: the
+/// low copy when one was reserved and the final map fits in it, else
+/// the map buffer's own address (today's behaviour). A final map that
+/// outgrew the reservation keeps its own address — not a boot failure,
+/// and the kernel's graceful-degradation path (map absent → runtime
+/// unavailable) still applies if that address is above the window.
+fn choose_mmap_start(mmap_start: u64, map_size: usize, low: Option<(u64, usize)>) -> u64 {
+    match low {
+        Some((low_start, capacity)) if map_size <= capacity => low_start,
+        _ => mmap_start,
+    }
+}
+
+/// Lowest CONVENTIONAL home below `window_end` for a `needed`-byte
+/// buffer, outside the kernel load span `[page_start, page_end)` and
+/// outside the relocated DTB `[dtb_start, dtb_end)`.
+///
+/// Pure over the map snapshot: the caller claims the returned address
+/// with `AllocateType::Address`, so the snapshot going stale in
+/// between cannot hand the same pages to anything else — the span
+/// allocation below only claims runs inside the span, and the DTB home
+/// is excluded here. A run straddling `window_end` contributes only
+/// its below-window part, and only when that part fits `needed`.
+fn find_low_mmap_home(
+    entries: impl Iterator<Item = MapEntry>,
+    needed: u64,
+    page_start: u64,
+    page_end: u64,
+    dtb_start: u64,
+    dtb_end: u64,
+    window_end: u64,
+) -> Option<u64> {
+    let needed = align_up(needed, PAGE_SIZE)?;
+    let mut best: Option<u64> = None;
+    for entry in entries {
+        if !matches!(entry.ty, MemoryType::CONVENTIONAL) {
+            continue;
+        }
+        // Clip the run to the window, then cut out the load span and
+        // the DTB: each cut can split a run in two, so walk the
+        // surviving segments. One interval can add at most one extra
+        // piece per cut, so four slots cover two cuts of one run.
+        let mut segments = [(entry.start, entry.end.min(window_end)); 4];
+        let mut segment_count = 1usize;
+        for &(cut_start, cut_end) in &[(page_start, page_end), (dtb_start, dtb_end)] {
+            let mut next = [(0u64, 0u64); 4];
+            let mut next_count = 0usize;
+            for &(seg_start, seg_end) in segments.iter().take(segment_count) {
+                if seg_end <= seg_start || cut_end <= seg_start || cut_start >= seg_end {
+                    if next_count < next.len() {
+                        next[next_count] = (seg_start, seg_end);
+                        next_count += 1;
+                    }
+                    continue;
+                }
+                if cut_start > seg_start && next_count < next.len() {
+                    next[next_count] = (seg_start, cut_start);
+                    next_count += 1;
+                }
+                if cut_end < seg_end && next_count < next.len() {
+                    next[next_count] = (cut_end, seg_end);
+                    next_count += 1;
+                }
+            }
+            segments = next;
+            segment_count = next_count;
+        }
+        for &(seg_start, seg_end) in segments.iter().take(segment_count) {
+            if seg_end > seg_start
+                && seg_end - seg_start >= needed
+                && best.is_none_or(|best| seg_start < best)
+            {
+                best = Some(seg_start);
+            }
+        }
+    }
+    best
+}
+
+/// Reserve LOADER_DATA pages below `EFI_MMAP_WINDOW_END` for the copy
+/// of the final EFI memory map, and return `(address, capacity)`.
+///
+/// Runs before `ExitBootServices`, while allocation is still possible;
+/// sized from the snapshot map plus `MMAP_LOW_SLACK`. Returns `None`
+/// when no low home fits or the allocation fails — the caller then
+/// hands the kernel the map buffer's own address instead. Never
+/// refuses the boot: a missing low copy costs runtime services on
+/// machines with more than 2 GiB of RAM, exactly as today, while a
+/// failed boot costs the machine.
+fn reserve_low_mmap_buffer(
+    map: &impl MemoryMap,
+    page_start: u64,
+    page_end: u64,
+    dtb: usize,
+    dtb_size: usize,
+) -> Option<(u64, usize)> {
+    let needed = map.meta().map_size.checked_add(MMAP_LOW_SLACK)?;
+    let home = find_low_mmap_home(
+        map.entries().map(|d| MapEntry {
+            start: d.phys_start,
+            end: d
+                .phys_start
+                .saturating_add(d.page_count.saturating_mul(PAGE_SIZE)),
+            ty: d.ty,
+        }),
+        needed as u64,
+        page_start,
+        page_end,
+        dtb as u64,
+        (dtb as u64).saturating_add(dtb_size as u64),
+        EFI_MMAP_WINDOW_END,
+    )?;
+    let pages = usize::try_from(align_up(needed as u64, PAGE_SIZE)? / PAGE_SIZE).ok()?;
+    let allocation =
+        boot::allocate_pages(AllocateType::Address(home), MemoryType::LOADER_DATA, pages).ok()?;
+    if allocation.as_ptr() as u64 != home {
+        return None;
+    }
+    Some((home, pages.checked_mul(PAGE_SIZE as usize)?))
 }
 
 /// Write Linux's `/chosen` EFI handoff properties into the relocated
@@ -1445,6 +1624,148 @@ mod tests {
         assert_eq!(
             find_dtb_relocation(entries.iter().copied(), 0x1000, 0x4008_0000, 0x49c4_5000),
             Some(0x49c4_5000)
+        );
+    }
+
+    // #3099: the final EFI memory map must be copied below the TTBR1
+    // window end (PA 0x8000_0000) or the kernel treats it as absent.
+    // The fixture models a >2 GiB machine: RAM runs above the window
+    // as well as below it, and the map buffer itself sits above the
+    // window (0x1_0000_0000) — the home the loader picks, and the
+    // address handed to the kernel, must be below it.
+
+    #[test]
+    fn low_mmap_home_prefers_low_run_when_map_buffer_is_high() {
+        // QEMU `virt` layout: 512 KiB of CONVENTIONAL RAM below the
+        // load span, the span itself, then RAM up to the window end,
+        // plus 4 GiB of RAM above the window.
+        let entries = [
+            conventional(0x4000_0000, 0x4008_0000),
+            conventional(0x4008_0000, 0x49c4_5000),
+            conventional(0x49c4_5000, 0x8000_0000),
+            conventional(0x1_0000_0000, 0x2_0000_0000),
+        ];
+        let home = find_low_mmap_home(
+            entries.iter().copied(),
+            0x8000,
+            0x4008_0000,
+            0x49c4_5000,
+            0x49c4_5000,
+            0x49c4_5000 + 0x205_000 + DTB_SLACK as u64,
+            EFI_MMAP_WINDOW_END,
+        );
+        assert_eq!(home, Some(0x4000_0000));
+        // The address handed to the kernel is the low copy, not the
+        // map buffer above the window.
+        let handed = choose_mmap_start(0x1_0000_0000, 0x8000, home.map(|h| (h, 0x9000)));
+        assert_eq!(handed, 0x4000_0000);
+        assert!(handed + 0x8000 <= EFI_MMAP_WINDOW_END);
+    }
+
+    #[test]
+    fn low_mmap_home_returns_none_when_only_high_runs_exist() {
+        let entries = [
+            conventional(0x1_0000_0000, 0x2_0000_0000),
+            conventional(0x8000_0000, 0x9000_0000),
+        ];
+        assert_eq!(
+            find_low_mmap_home(
+                entries.iter().copied(),
+                0x1000,
+                0x4008_0000,
+                0x49c4_5000,
+                0x49c4_5000,
+                0x49c4_6000,
+                EFI_MMAP_WINDOW_END,
+            ),
+            None
+        );
+        // With no low copy the handoff keeps the map buffer's own
+        // address — today's behaviour, and the kernel degrades
+        // gracefully (runtime unavailable) rather than failing boot.
+        assert_eq!(
+            choose_mmap_start(0x1_0000_0000, 0x1000, None),
+            0x1_0000_0000
+        );
+    }
+
+    #[test]
+    fn low_mmap_home_uses_only_the_below_window_part_of_a_straddling_run() {
+        let entries = [conventional(0x7fff_0000, 0x8001_0000)];
+        // Only 64 KiB fits below the window: a 128 KiB map has no home.
+        assert_eq!(
+            find_low_mmap_home(
+                entries.iter().copied(),
+                0x20000,
+                0x4008_0000,
+                0x49c4_5000,
+                0x49c4_5000,
+                0x49c4_6000,
+                EFI_MMAP_WINDOW_END,
+            ),
+            None
+        );
+        // A 64 KiB map fits exactly in the below-window part.
+        assert_eq!(
+            find_low_mmap_home(
+                entries.iter().copied(),
+                0x10000,
+                0x4008_0000,
+                0x49c4_5000,
+                0x49c4_5000,
+                0x49c4_6000,
+                EFI_MMAP_WINDOW_END,
+            ),
+            Some(0x7fff_0000)
+        );
+    }
+
+    #[test]
+    fn low_mmap_home_excludes_load_span_and_relocated_dtb() {
+        // One CONVENTIONAL run covers the span and the DTB home above
+        // it, with RAM past the DTB; the low copy must land in the
+        // below-span part, never inside the span or on top of the DTB.
+        let entries = [conventional(0x4000_0000, 0x4c00_0000)];
+        assert_eq!(
+            find_low_mmap_home(
+                entries.iter().copied(),
+                0x8000,
+                0x4008_0000,
+                0x49c4_5000,
+                0x49c4_5000,
+                0x49c4_5000 + 0x205_000 + DTB_SLACK as u64,
+                EFI_MMAP_WINDOW_END,
+            ),
+            Some(0x4000_0000)
+        );
+        // When the below-span part is too small, the home goes above
+        // the DTB — never inside it.
+        assert_eq!(
+            find_low_mmap_home(
+                entries.iter().copied(),
+                0x100_000,
+                0x4008_0000,
+                0x49c4_5000,
+                0x49c4_5000,
+                0x49c4_5000 + 0x205_000 + DTB_SLACK as u64,
+                EFI_MMAP_WINDOW_END,
+            ),
+            Some(0x49c4_5000 + 0x205_000 + DTB_SLACK as u64)
+        );
+    }
+
+    #[test]
+    fn choose_mmap_start_keeps_original_when_map_outgrows_reservation() {
+        // The final map grew past the low reservation: hand over the
+        // map buffer's own address rather than copying a truncated map.
+        assert_eq!(
+            choose_mmap_start(0x1_0000_0000, 0x9000, Some((0x4000_0000, 0x8000))),
+            0x1_0000_0000
+        );
+        // A map that fits exactly is copied.
+        assert_eq!(
+            choose_mmap_start(0x1_0000_0000, 0x8000, Some((0x4000_0000, 0x8000))),
+            0x4000_0000
         );
     }
 }
