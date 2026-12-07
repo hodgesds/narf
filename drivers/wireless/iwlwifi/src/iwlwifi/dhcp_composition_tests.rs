@@ -2351,9 +2351,7 @@ fn held_pending(
     msg: &'static str,
 ) -> R {
     match polled {
-        core::task::Poll::Ready(Err(error))
-            if error == narf_wireless::WirelessError::DmaAllocationFailed =>
-        {
+        core::task::Poll::Ready(Err(narf_wireless::WirelessError::DmaAllocationFailed)) => {
             Err("iwlwifi DMA allocation failed")
         }
         core::task::Poll::Ready(_) => Err(msg),
