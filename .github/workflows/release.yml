@@ -234,8 +234,8 @@ jobs:
       # `target/<triple>/release/*.ko`; one artifact per arch, with
       # the fixed names the shipping lane relies on. The x86_64
       # `release-modules-x86_64` artifact gains the 6 config-driven
-      # `.ko` files in a follow-up lane (packages assembly), which
-      # unions them with these 12.
+      # `.ko` files in the union step below, which copies them from
+      # the efi-image composition output alongside these 12.
       - name: Build .ko modules (x86_64)
         run: |
           set -euo pipefail
@@ -258,6 +258,87 @@ jobs:
           done
           mkdir -p target/modules-x86_64
           cp target/x86_64-unknown-none/release/*.ko target/modules-x86_64/
+      # ── Union the config-driven .ko files into the release set ──
+      # The 6 config-driven crates (net aqc1xx, e1000, igc, mlx4,
+      # realtek; storage nvme) are built ABI-stamped by the efi-image
+      # invocation above, NOT by the standalone step — copying them
+      # from the composition output keeps the ABI-stamped copy. The
+      # composition key is a content hash (`composition_key` in
+      # build/cargo-narf/src/dev/composition.rs: blake3 over the plan,
+      # first 16 hex chars), so glob for it — never hardcode it. The
+      # composition dir holds all 18 plan modules (the 12 explicit
+      # --module-crate entries too); copy ONLY the 6 config-driven
+      # stems, then fail loudly unless the union is exactly the 18
+      # expected files. x86_64-only: aarch64 takes no --config
+      # (`build_aarch64_uefi_image` bails on any module composition),
+      # so its 18 all come from its standalone step below.
+      - name: Union config-driven .ko files (x86_64)
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          # Exactly one composition dir: the kernel job runs a single
+          # composed efi-image build (x86_64, --config release).
+          comp_dirs=(target/narf-compositions/*/modules/x86_64-unknown-none)
+          [[ ${#comp_dirs[@]} -eq 1 ]] || {
+            echo "expected exactly 1 composition modules dir, found ${#comp_dirs[@]}: ${comp_dirs[*]}" >&2
+            exit 1
+          }
+          comp_dir="${comp_dirs[0]}"
+          # The 6 config-driven stems, from configs/release.toml via
+          # `configs::MODULE_CRATES` — package name with '-' -> '_',
+          # the same stem `build-module` derives from the lib name.
+          config_stems=(
+            narf_drivers_net_aqc1xx.ko
+            narf_drivers_net_e1000.ko
+            narf_drivers_net_igc.ko
+            narf_drivers_net_mlx4.ko
+            narf_drivers_net_realtek.ko
+            narf_drivers_nvme.ko
+          )
+          for stem in "${config_stems[@]}"; do
+            [[ -f "$comp_dir/$stem" ]] || {
+              echo "config-driven module missing from composition output: $comp_dir/$stem" >&2
+              exit 1
+            }
+            cp "$comp_dir/$stem" target/modules-x86_64/
+          done
+          # The union must be exactly these 18 files — no missing, no
+          # extra, no duplicates. A stale or renamed file fails here,
+          # before the artifact upload, instead of shipping a wrong
+          # modules set to packages.
+          expected=(
+            narf_drivers_leds_audio_micmute.ko
+            narf_drivers_net_aqc1xx.ko
+            narf_drivers_net_e1000.ko
+            narf_drivers_net_igc.ko
+            narf_drivers_net_mlx4.ko
+            narf_drivers_net_realtek.ko
+            narf_drivers_nvme.ko
+            narf_drivers_platform_thinkpad_led.ko
+            narf_drivers_usb_ftdi.ko
+            narf_drivers_usb_storage.ko
+            narf_drivers_wireless_ath10k.ko
+            narf_drivers_wireless_ath11k.ko
+            narf_drivers_wireless_ath9k.ko
+            narf_drivers_wireless_brcm.ko
+            narf_drivers_wireless_iwlwifi.ko
+            narf_drivers_wireless_mt76.ko
+            narf_drivers_wireless_rtl.ko
+            narf_drivers_wireless_rtw.ko
+          )
+          actual=()
+          for f in target/modules-x86_64/*.ko; do
+            actual+=("$(basename "$f")")
+          done
+          [[ ${#actual[@]} -eq 18 ]] || {
+            echo "expected 18 .ko files in target/modules-x86_64, found ${#actual[@]}: ${actual[*]}" >&2
+            exit 1
+          }
+          diff <(printf '%s\n' "${expected[@]}") <(printf '%s\n' "${actual[@]}" | sort) || {
+            echo "target/modules-x86_64 does not match the expected 18-file set" >&2
+            exit 1
+          }
+          echo "release-modules-x86_64: 18 files (12 standalone + 6 config-driven, ABI-stamped)"
       - uses: actions/upload-artifact@v4
         with:
           name: release-modules-x86_64
