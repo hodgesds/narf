@@ -232,9 +232,14 @@ fn insert_chosen_prop(buf: &mut [u8], name: &str, value: &[u8]) -> Result<u32, W
         hdr.size_dt_strings
     };
 
-    // Shift the strings block (and everything after the struct
-    // block) forward by the property token size.
-    buf.copy_within(strings_start..totalsize, strings_start + prop_size);
+    // Shift everything from the insertion point forward by the
+    // property token size: the struct-block tail after the new
+    // property (the chosen node's END_NODE, the root END_NODE,
+    // FDT_END) and the strings block. Shifting only the strings
+    // block would leave the new token overwriting the terminators,
+    // so the struct block would end in zeros and the next insert
+    // would fail InvalidBlob on the zero token.
+    buf.copy_within(insert_at..totalsize, insert_at + prop_size);
     // Write the property token at the insertion point.
     put_be_u32(buf, insert_at, FDT_PROP);
     put_be_u32(buf, insert_at + 4, value.len() as u32);
