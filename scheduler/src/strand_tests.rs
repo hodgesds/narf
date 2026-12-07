@@ -840,6 +840,14 @@ static STRESS_DONE: AtomicUsize = AtomicUsize::new(0);
 static STRESS_OVERLAP: AtomicUsize = AtomicUsize::new(0);
 static STRESS_OFF_MASK: AtomicUsize = AtomicUsize::new(0);
 static STRESS_MIGRATIONS: AtomicUsize = AtomicUsize::new(0);
+/// Last CPU each stress task was polled on (`NO_CPU` = never polled).
+/// The task's own `last_cpu` field is not visible after the test ends;
+/// this mirror is what the stall oracle reads. (#3092)
+static STRESS_LAST_CPU: [AtomicUsize; STRESS_TASKS] =
+    [const { AtomicUsize::new(NO_CPU) }; STRESS_TASKS];
+/// Wake sweeps the boot CPU's loop ran. A small count after a full 20 s
+/// limit means the wake loop itself stalled. (#3092)
+static STRESS_WAKE_SWEEPS: AtomicUsize = AtomicUsize::new(0);
 
 /// Sleeps `STRESS_ROUNDS` times. Every poll checks that no other CPU is
 /// polling the same task and that the CPU is one the task may run on, and
@@ -867,6 +875,7 @@ impl Future for StressTask {
             STRESS_MIGRATIONS.fetch_add(1, Ordering::Relaxed);
         }
         this.last_cpu = cpu;
+        STRESS_LAST_CPU[this.index].store(cpu, Ordering::Release);
         let polled = STRESS_POLLS[this.index].fetch_add(1, Ordering::Relaxed);
         if polled % 4 == this.index % 4 {
             narf_time::busy_wait_cycles(narf_time::ns_to_cycles(1_500_000));
@@ -885,11 +894,70 @@ impl Future for StressTask {
     }
 }
 
+/// Diagnostic oracle (#3092): on any failure of the staged-wake stress
+/// test, print per-task poll counts, last CPU, and whether a waker is
+/// still parked, plus the wake-sweep and staged-pull totals. How to read
+/// the `[sched-stall-oracle]` lines: a task with `polls < 61` and
+/// `waker=stored` is parked waiting for a wake the boot CPU's sweep never
+/// delivered (or delivered but the task never got polled);
+/// `waker=taken` with `polls < 61` means it was woken but never polled —
+/// stuck in a queue/inbox, not a lost wake. A small `sweeps` count after
+/// a full 20 s limit means the boot CPU's own wake loop stalled (e.g.
+/// spinning on a contended waker lock). `last_cpu=never` means the task
+/// was never polled at all. The lines print only on failure, so the
+/// passing path is unperturbed; the assertions and limits are unchanged.
+fn dump_stress_oracle(pulls: u64) {
+    use core::fmt::Write as _;
+    let done = STRESS_DONE.load(Ordering::Acquire);
+    let sweeps = STRESS_WAKE_SWEEPS.load(Ordering::Acquire);
+    let overlap = STRESS_OVERLAP.load(Ordering::Acquire);
+    let off_mask = STRESS_OFF_MASK.load(Ordering::Acquire);
+    let migrations = STRESS_MIGRATIONS.load(Ordering::Acquire);
+    let _ = writeln!(
+        narf_console::Writer,
+        "  [sched-stall-oracle] done={done}/{STRESS_TASKS} pulls={pulls} sweeps={sweeps} overlap={overlap} off_mask={off_mask} migrations={migrations}"
+    );
+    for index in 0..STRESS_TASKS {
+        let polls = STRESS_POLLS[index].load(Ordering::Acquire);
+        if polls == STRESS_ROUNDS + 1 {
+            continue;
+        }
+        let last_cpu = STRESS_LAST_CPU[index].load(Ordering::Acquire);
+        let waker = if STRESS_WAKER[index].lock().is_some() {
+            "stored"
+        } else {
+            "taken"
+        };
+        let pin = if index >= STRESS_FREE {
+            "pinned"
+        } else {
+            "free"
+        };
+        if last_cpu == NO_CPU {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  [sched-stall-oracle] unfinished task {index} ({pin}): polls={polls}/{} last_cpu=never waker={waker}",
+                STRESS_ROUNDS + 1
+            );
+        } else {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  [sched-stall-oracle] unfinished task {index} ({pin}): polls={polls}/{} last_cpu={last_cpu} waker={waker}",
+                STRESS_ROUNDS + 1
+            );
+        }
+    }
+}
+
 /// Real CPUs, stealing on: tasks sleep and are woken from the boot CPU while
 /// the CPUs they sleep on are regularly held in non-yielding polls, so wakes
 /// are staged, drained by owners, pulled by idle CPUs and re-staged
 /// concurrently. No wake may be lost, no task may be polled on two CPUs at
 /// once, and a pinned task may only ever run on its CPU.
+///
+/// Diagnostic oracle (#3092): on failure, `dump_stress_oracle` prints
+/// per-task poll counts, last CPU, and waker state — see its doc comment
+/// for how to read the `[sched-stall-oracle]` lines.
 fn smoke_scheduler_staged_wake_stress() -> TestResult {
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
@@ -911,11 +979,13 @@ fn smoke_scheduler_staged_wake_stress() -> TestResult {
         *STRESS_WAKER[index].lock() = None;
         STRESS_IN_POLL[index].store(false, Ordering::Release);
         STRESS_POLLS[index].store(0, Ordering::Release);
+        STRESS_LAST_CPU[index].store(NO_CPU, Ordering::Release);
     }
     STRESS_DONE.store(0, Ordering::Release);
     STRESS_OVERLAP.store(0, Ordering::Release);
     STRESS_OFF_MASK.store(0, Ordering::Release);
     STRESS_MIGRATIONS.store(0, Ordering::Release);
+    STRESS_WAKE_SWEEPS.store(0, Ordering::Release);
     let pulls_before = crate::__test_staged_pulls();
 
     crate::enable_work_stealing();
@@ -942,6 +1012,7 @@ fn smoke_scheduler_staged_wake_stress() -> TestResult {
 
     // The boot CPU only wakes; it runs none of the tasks.
     let finished = wait_for(STRESS_LIMIT_NS, || {
+        STRESS_WAKE_SWEEPS.fetch_add(1, Ordering::Relaxed);
         for waker in STRESS_WAKER.iter() {
             let waker = waker.lock().take();
             if let Some(waker) = waker {
@@ -958,25 +1029,40 @@ fn smoke_scheduler_staged_wake_stress() -> TestResult {
     let off_mask = STRESS_OFF_MASK.load(Ordering::Acquire);
     let migrations = STRESS_MIGRATIONS.load(Ordering::Acquire);
     let pulls = crate::__test_staged_pulls().wrapping_sub(pulls_before);
+    if !finished || short || overlap != 0 || off_mask != 0 || migrations == 0 || pulls == 0 {
+        dump_stress_oracle(pulls);
+    }
     reset_probes();
 
     if !finished {
-        return TestResult::Fail("a wake was lost: not every task finished its rounds");
+        return TestResult::Fail(
+            "a wake was lost: not every task finished its rounds (see [sched-stall-oracle] lines above)",
+        );
     }
     if short {
-        return TestResult::Fail("a task was polled a number of times its wakes do not explain");
+        return TestResult::Fail(
+            "a task was polled a number of times its wakes do not explain (see [sched-stall-oracle] lines above)",
+        );
     }
     if overlap != 0 {
-        return TestResult::Fail("a task was polled on two CPUs at once");
+        return TestResult::Fail(
+            "a task was polled on two CPUs at once (see [sched-stall-oracle] lines above)",
+        );
     }
     if off_mask != 0 {
-        return TestResult::Fail("a pinned task ran outside its affinity mask");
+        return TestResult::Fail(
+            "a pinned task ran outside its affinity mask (see [sched-stall-oracle] lines above)",
+        );
     }
     if migrations == 0 {
-        return TestResult::Fail("no task ever moved CPU: the stress did not exercise migration");
+        return TestResult::Fail(
+            "no task ever moved CPU: the stress did not exercise migration (see [sched-stall-oracle] lines above)",
+        );
     }
     if pulls == 0 {
-        return TestResult::Fail("no staged wake was ever pulled: the stress missed the new path");
+        return TestResult::Fail(
+            "no staged wake was ever pulled: the stress missed the new path (see [sched-stall-oracle] lines above)",
+        );
     }
     TestResult::Pass
 }
