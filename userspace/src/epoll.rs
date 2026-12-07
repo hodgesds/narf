@@ -949,29 +949,48 @@ impl EpollInstance {
     /// Select one eligible epoll waiter without moving allocation ownership
     /// through the callback path. The Waker remains stored until the selected
     /// task re-enters and disarms/re-arms in task context.
+    ///
+    /// F1 (#3135): the wake fires AFTER the waiters lock is dropped. The
+    /// lock's critical section covers only selection (unlink + link to the
+    /// selected suffix + cloning the waker + publishing
+    /// `has_parked_waiters`), not the wake + IPI. The lost-wake protocol is
+    /// preserved: the node is already in the selected partition and the flag
+    /// published under the lock before the wake, and the waiter cannot run
+    /// before the wake makes it runnable — so nothing can re-park or disarm
+    /// between selection and wake except another writer selecting the next
+    /// waiter, which is exactly the FIFO order anyway.
     fn wake_one_waiter(&self) {
         if !self.has_parked_waiters.load(Ordering::Acquire) {
             return;
         }
-        let mut waiters = self.waiters.lock();
-        if waiters.eligible == 0 {
-            self.has_parked_waiters.store(false, Ordering::Release);
-            return;
-        }
-        let selected = waiters.head;
-        debug_assert!(!selected.is_null());
-        // SAFETY: the eligible prefix begins at head; moving the raw node
-        // between intrusive partitions neither changes refcounts nor allocates.
-        unsafe {
-            debug_assert!((&*selected).eligible.load(Ordering::Relaxed));
-            waiters.unlink_links(selected);
-            waiters.link_selected_tail(selected);
-            if let Some(waker) = (&*(*selected).waker.get()).as_ref() {
-                waker.wake_by_ref();
+        let waker = {
+            let mut waiters = self.waiters.lock();
+            if waiters.eligible == 0 {
+                self.has_parked_waiters.store(false, Ordering::Release);
+                return;
             }
+            let selected = waiters.head;
+            debug_assert!(!selected.is_null());
+            // SAFETY: the eligible prefix begins at head; moving the raw node
+            // between intrusive partitions neither changes refcounts nor allocates.
+            // Cloning the stored waker under the lock is the same operation
+            // `set_parked_waker` performs when it publishes the node; the
+            // clone only bumps the waker's refcount and takes no lock.
+            let waker = unsafe {
+                debug_assert!((&*selected).eligible.load(Ordering::Relaxed));
+                waiters.unlink_links(selected);
+                waiters.link_selected_tail(selected);
+                (&*(*selected).waker.get()).as_ref().cloned()
+            };
+            self.has_parked_waiters
+                .store(waiters.eligible != 0, Ordering::Release);
+            waker
+        };
+        // The waiters lock is released: the wake (and the IPI behind it for
+        // a stackful task waker) runs outside the critical section.
+        if let Some(waker) = waker {
+            waker.wake_by_ref();
         }
-        self.has_parked_waiters
-            .store(waiters.eligible != 0, Ordering::Release);
     }
 
     pub fn new() -> Arc<Self> {
@@ -3584,6 +3603,39 @@ mod tests {
         }
     }
 
+    // Probe waker for F1 (#3135): records whether the instance's waiters
+    // lock was free at wake time. The test stores a live instance pointer
+    // for the duration of the wake; the callback only `try_lock`s it (never
+    // spins) and records the outcome.
+    static WAKE_PROBE_EP: core::sync::atomic::AtomicPtr<EpollInstance> =
+        core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    static WAKE_PROBE_LOCK_FREE: AtomicBool = AtomicBool::new(false);
+    unsafe fn wp_clone(p: *const ()) -> core::task::RawWaker {
+        core::task::RawWaker::new(p, &WAKE_PROBE_VTABLE)
+    }
+    unsafe fn wp_wake(_p: *const ()) {
+        let ep = WAKE_PROBE_EP.load(Ordering::Acquire);
+        if !ep.is_null() {
+            // SAFETY: the test stores a live instance pointer covering the
+            // wake; `try_lock` takes the lock at most once and never spins.
+            let free = unsafe { (*ep).waiters.try_lock().is_some() };
+            WAKE_PROBE_LOCK_FREE.store(free, Ordering::Relaxed);
+        }
+    }
+    unsafe fn wp_drop(_p: *const ()) {}
+    static WAKE_PROBE_VTABLE: core::task::RawWakerVTable =
+        core::task::RawWakerVTable::new(wp_clone, wp_wake, wp_wake, wp_drop);
+    fn wake_probe_waker() -> core::task::Waker {
+        // SAFETY: the data pointer is unused; the callback reads the
+        // instance from the `WAKE_PROBE_EP` static instead.
+        unsafe {
+            core::task::Waker::from_raw(core::task::RawWaker::new(
+                core::ptr::null(),
+                &WAKE_PROBE_VTABLE,
+            ))
+        }
+    }
+
     fn smoke_epoll_ctl_seed_wakes_existing_waiter() -> TestResult {
         TEST_WOKE[0].store(false, Ordering::Relaxed);
         let ep = EpollInstance::new();
@@ -3885,6 +3937,37 @@ mod tests {
     kernel_test_in!(
         "userspace/epoll",
         smoke_epoll_push_ready_wakes_one_parked_waiter_per_event
+    );
+
+    /// F1 (#3135): `wake_one_waiter` must fire the selected waiter's waker
+    /// AFTER dropping the waiters lock, so the lock's critical section
+    /// covers only selection. The probe waker `try_lock`s the waiters lock
+    /// at wake time: under the old code the wake ran under the lock and the
+    /// probe fails; with F1 the lock is free. Exactly-once / FIFO wake
+    /// ordering is covered by
+    /// `smoke_epoll_push_ready_wakes_one_parked_waiter_per_event`.
+    fn smoke_epoll_wake_fires_outside_waiters_lock() -> TestResult {
+        __test_reset();
+        WAKE_PROBE_LOCK_FREE.store(false, Ordering::Relaxed);
+        let (ep, _f) = one_fd(EPOLLIN, POLL_IN, 0, false, false);
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        let node = EpollWaitNode::new();
+        WAKE_PROBE_EP.store(Arc::as_ptr(&ep) as *mut EpollInstance, Ordering::Release);
+        ep.set_parked_waker(&node, &ep_ops, &wake_probe_waker());
+        ep.push_ready(&ep.inner.lock().interest[&FD].registration);
+        WAKE_PROBE_EP.store(core::ptr::null_mut(), Ordering::Release);
+        ep.disarm_wait_node(&node);
+        __test_reset();
+        if !WAKE_PROBE_LOCK_FREE.load(Ordering::Relaxed) {
+            return TestResult::Fail(
+                "wake_one_waiter must fire the waker after dropping the waiters lock",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_wake_fires_outside_waiters_lock
     );
 
     /// A woken epoll waiter whose call is then completed as -EINTR by signal
