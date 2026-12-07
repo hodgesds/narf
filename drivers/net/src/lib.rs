@@ -168,7 +168,7 @@ pub fn register_initcalls() {
         narf_drivers_net_cxgb4::register();
         InitResult::Ok
     });
-    #[cfg(feature = "aqc1xx")]
+    #[cfg(all(feature = "aqc1xx", not(feature = "aqc1xx-module-only")))]
     narf_init::register(Stage::Subsys, "aqc1xx", || {
         narf_drivers_net_aqc1xx::register();
         InitResult::Ok
@@ -208,7 +208,7 @@ pub fn register_initcalls() {
         narf_drivers_net_igb::register();
         InitResult::Ok
     });
-    #[cfg(feature = "igc")]
+    #[cfg(all(feature = "igc", not(feature = "igc-module-only")))]
     narf_init::register(Stage::Subsys, "igc", || {
         narf_drivers_net_igc::register();
         InitResult::Ok

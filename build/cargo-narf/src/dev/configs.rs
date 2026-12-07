@@ -464,7 +464,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
             };
             modules.push(ModuleSelection {
                 group,
-                key: *key,
+                key,
                 package: entry.2,
             });
         }
