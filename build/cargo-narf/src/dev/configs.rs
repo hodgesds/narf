@@ -23,10 +23,15 @@
 //! * `"y"` — built in: the driver is compiled into `narf-frame`
 //!   and registers, as today.
 //! * `"n"` — left out: neither compiled into frame nor registered.
-//! * `"m"` — built as a loadable module (`.ko`). Lane 1 refuses
-//!   it as a hard error (§5.2): the `m` build belongs to the
-//!   modules-for-everything programme, and silently treating it as
-//!   `"n"` or `"y"` would lie about the resulting image.
+//! * `"m"` — built as a loadable module (`.ko`): the driver
+//!   contributes NO built-in feature, and its module crate is
+//!   recorded in the resolved config's module set (§5.6) for the
+//!   build wiring to build and stage. `"m"` is valid only for keys
+//!   whose driver crate is dual-build with a REAL datapath
+//!   ([`MODULE_CRATES`]); `"m"` on any other key is a hard error
+//!   naming the driver — its module crate is registration-only and
+//!   its probe returns `-ENOSYS`, so no `.ko` could drive the
+//!   hardware. Never silently `"n"` or `"y"`.
 //!
 //! Key validity is closed per table, grounded in the facades'
 //! manifests at the build's tip: `[drivers.net]` is the 17
@@ -64,10 +69,16 @@
 //! features for the `"y"` keys (`narf-drivers-net/<driver>`,
 //! `narf-drivers-storage/<driver>`), and `drivers-nvme` for the
 //! standalone NVMe crate when `nvme = "y"` (its own gate — it does
-//! not pull in the storage gate). A group with all keys
-//! `"n"` contributes no feature at all. Free-form `--features`
-//! remains available for one-off local use and composes with
-//! `--config` by union; CI passes config paths/names only.
+//! not pull in the storage gate), + the module set for the `"m"`
+//! keys (the `"m"` keys' module-crate identities —
+//! [`ResolvedConfig::modules`]). A `"m"` key contributes no
+//! built-in feature and does not count toward its group's gate: a
+//! group with only `"m"` keys contributes no gate at all. A group
+//! with all keys `"n"` contributes no feature at all. Free-form
+//! `--features` remains available for one-off local use and
+//! composes with `--config` by union; the module set comes from
+//! the TOML only — raw `--features` cannot turn an `"m"` driver
+//! back into a built-in. CI passes config paths/names only.
 //!
 //! Two consequences of the group-gate shape, stated plainly:
 //! (a) the `all` translation resolves to exactly frame's default
@@ -125,6 +136,68 @@ pub const STORAGE_KEYS: &[&str] = &[
     "ahci", "megaraid", "mpt3sas", "rtsx", "sdhci", "smartpqi", "vmd", "nvme",
 ];
 
+/// Key → module-crate census, grounded at the branch tip
+/// (`71a4d518`, rework lane M1): `(group, key, cargo package)`
+/// for every key whose driver crate is dual-build with a REAL
+/// datapath in its `module` configuration — its `module_probe.rs`
+/// brings the device up (BAR/DMA, rings, netif/block publish)
+/// instead of returning `-ENOSYS`.
+///
+/// Valid `"m"` keys (6 of 25):
+/// * net `aqc1xx` — full Linux-ported Atlantic driver over the
+///   module backend (`aq_pci_probe`, rings, 1 ms poller).
+/// * net `e1000` — the reference copy-mode datapath (753-line
+///   `module_probe.rs`).
+/// * net `igc` — 749-line `module_probe.rs`, TX/RX datapath.
+/// * net `mlx4` — ConnectX-3 bring-up over the KABI
+///   (`Mlx4Eth::bring_up`, `network::publish`).
+/// * net `realtek` — RTL8125 bring-up (`RtlNic::bring_up`, MSI-X,
+///   `network::publish`).
+/// * storage `nvme` — polled NVMe host, publishes namespaces.
+///
+/// NOT valid `"m"` (19 keys): every other net key (`atheros`,
+/// `bnxt`, `cxgb4`, `enic`, `forcedeth`, `i40e`, `igb`, `ixgbe`,
+/// `mlx5`, `rtl8139`, `tg3`, `vmxnet3`) and every storage-facade
+/// key (`ahci`, `megaraid`, `mpt3sas`, `rtsx`, `sdhci`,
+/// `smartpqi`, `vmd`). Each has a `module` feature and a
+/// `module_probe.rs`, but the probe is registration-only: it
+/// registers the primary PCI id and returns `-ENOSYS` on probe,
+/// because the device datapath ABI for its class is not yet
+/// exported. A `"m"` on any of these is a hard error, never a
+/// silent `"n"`.
+///
+/// This table is the translator's only `"m"` authority: if a
+/// driver gains a real datapath, its row is added here (and the
+/// `*-module-only` census in the programme record updated) in the
+/// same change — never invent a row ahead of the crate.
+pub const MODULE_CRATES: &[(&str, &str, &str)] = &[
+    ("net", "aqc1xx", "narf-drivers-net-aqc1xx"),
+    ("net", "e1000", "narf-drivers-net-e1000"),
+    ("net", "igc", "narf-drivers-net-igc"),
+    ("net", "mlx4", "narf-drivers-net-mlx4"),
+    ("net", "realtek", "narf-drivers-net-realtek"),
+    ("storage", "nvme", "narf-drivers-nvme"),
+];
+
+/// One `"m"` key's module-crate identity: what the build wiring
+/// (lane M2, at the `configs::resolve` call site in `dev.rs`)
+/// consumes to run `build-module` per crate with the kernel ABI
+/// of the build and stage the resulting `.ko` into the
+/// composition's module set. Distinct from the built-in feature
+/// set by construction: a `"m"` key contributes here and never to
+/// [`ResolvedConfig::features`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleSelection {
+    /// The config group, e.g. `"net"`.
+    pub group: &'static str,
+    /// The config key, e.g. `"e1000"`.
+    pub key: &'static str,
+    /// The cargo package name of the dual-build module crate,
+    /// e.g. `"narf-drivers-net-e1000"` — the `build-module -p`
+    /// argument.
+    pub package: &'static str,
+}
+
 /// The one reserved `--config` keyword (§5.4): the lane-5
 /// test-config generator. Neither a preset name nor a path.
 pub const RESERVED_AUTO: &str = "auto";
@@ -136,7 +209,10 @@ pub enum Selection {
     Yes,
     /// Left out: neither compiled in nor registered.
     No,
-    /// Built as a loadable module (`.ko`): refused by lane 1 (§5.2).
+    /// Built as a loadable module (`.ko`): not built in, built by
+    /// `build-module` and staged for autoload (§5.6). Valid only
+    /// for keys in [`MODULE_CRATES`]; any other key errors in
+    /// [`translate`].
     Module,
 }
 
@@ -179,7 +255,8 @@ impl DriverConfig {
 
 /// A resolved `--config`: what `cargo_build` applies to the frame
 /// build (`--no-default-features` + this feature list, unioned
-/// with the caller's `--features`).
+/// with the caller's `--features`) plus the module set the build
+/// wiring stages (lane M2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedConfig {
     /// Drop `narf-frame`'s default features before applying
@@ -190,6 +267,13 @@ pub struct ResolvedConfig {
     pub no_default_features: bool,
     /// Frame features the config selects, in a stable order.
     pub features: Vec<String>,
+    /// The `"m"` keys' module-crate identities, in a stable order
+    /// (net keys, then storage keys, each alphabetical). Comes
+    /// from the TOML only: raw `--features` cannot add to it and
+    /// cannot turn an `"m"` driver back into a built-in (§5.2
+    /// union rule). Empty for `all` / `minimal` and for any file
+    /// with no `"m"` key.
+    pub modules: Vec<ModuleSelection>,
     /// Where the config came from (preset path or the given path),
     /// for error messages and logs.
     pub source: PathBuf,
@@ -346,29 +430,51 @@ pub fn resolve(arg: &str, root: &Path) -> Result<ResolvedConfig> {
     translate(config, path)
 }
 
-/// Translate a validated config to the frame feature set (§5.3).
-/// Any `"m"` key is a hard error: the module build belongs to the
-/// modules-for-everything programme, and lane 1 refuses rather
-/// than silently treating it as `"n"` or `"y"`.
+/// Translate a validated config to the frame feature set plus the
+/// module set (§5.3, §5.6). A `"m"` key contributes NO built-in
+/// feature and does not count toward its group's gate; it resolves
+/// to the module set when its driver crate has a real datapath
+/// ([`MODULE_CRATES`]) and is a hard error naming the driver
+/// otherwise — the module crate is registration-only and its probe
+/// returns `-ENOSYS`, so no `.ko` could drive the hardware.
 pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig> {
-    // The `m` refusal comes first, so the error names the key
-    // before any feature is computed.
+    // The per-key `"m"` check runs first, so the error names the
+    // key before any feature is computed. Every net/storage key
+    // has a dual-build crate at this tip, so a key missing from
+    // MODULE_CRATES is missing because its module probe is
+    // registration-only — not because it has no module crate.
+    let mut modules: Vec<ModuleSelection> = Vec::new();
     for (group, keys) in [("net", &config.net), ("storage", &config.storage)] {
         for (key, selection) in keys {
-            if *selection == Selection::Module {
+            if *selection != Selection::Module {
+                continue;
+            }
+            let Some(entry) = MODULE_CRATES
+                .iter()
+                .find(|(g, k, _)| *g == group && *k == *key)
+            else {
                 bail!(
-                    "--config {} selects {key:?} = \"m\" in [drivers.{group}], but module selection \
-                     is not wired yet (design §5.2/§5.6): the `m` value belongs to the \
-                     modules-for-everything programme — lane 1 refuses rather than silently \
-                     treating it as \"n\" or \"y\"",
+                    "--config {} selects {key:?} = \"m\" in [drivers.{group}], but no loadable module \
+                     can be built for it (design §5.2/§5.6): its module crate is registration-only — \
+                     the module probe registers the PCI id and returns `-ENOSYS`, because the device \
+                     datapath ABI for its class is not yet exported. A driver with no real-datapath \
+                     module crate cannot be \"m\"; use \"y\" to build it in or \"n\" to leave it out",
                     source.display()
                 );
-            }
+            };
+            modules.push(ModuleSelection {
+                group,
+                key: *key,
+                package: entry.2,
+            });
         }
     }
     let mut features: Vec<String> = CORE_FEATURES.iter().map(|f| f.to_string()).collect();
     // Net: the gate, then the per-driver facade features for the
-    // "y" keys. A group with all keys "n" contributes nothing.
+    // "y" keys. A group with all keys "n" contributes nothing —
+    // and "m" keys do not count toward the gate either (only
+    // Selection::Yes opens it), so a group with only "m" keys
+    // contributes no gate at all.
     if config.net.values().any(|s| *s == Selection::Yes) {
         features.push("drivers-net".to_string());
         for (key, selection) in &config.net {
@@ -397,6 +503,7 @@ pub fn translate(config: DriverConfig, source: PathBuf) -> Result<ResolvedConfig
     Ok(ResolvedConfig {
         no_default_features: true,
         features,
+        modules,
         source,
     })
 }
@@ -418,10 +525,15 @@ mod tests {
     }
 
     /// Write `text` to a fresh temp file and return its path. The
-    /// caller owns cleanup (temp dir is per-test unique).
+    /// caller owns cleanup (temp dir is per-test unique: tests run
+    /// in parallel in one process, so a shared name would race).
     fn write_temp(text: &str, name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("narf-config-test-{}-{}", std::process::id(), name));
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "narf-config-test-{}-{name}-{n}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
         let path = dir.join("config.toml");
@@ -462,6 +574,7 @@ mod tests {
         let root = workspace_root();
         let resolved = resolve("all", &root).expect("configs/all.toml resolves");
         assert_eq!(resolved.features, all_features());
+        assert!(resolved.modules.is_empty(), "all has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/all.toml"));
     }
 
@@ -495,6 +608,7 @@ mod tests {
         let resolved = resolve("minimal", &root).expect("configs/minimal.toml resolves");
         assert!(resolved.no_default_features);
         assert_eq!(resolved.features, vec!["user-task-smp".to_string()]);
+        assert!(resolved.modules.is_empty(), "minimal has no \"m\" keys");
         assert_eq!(resolved.source, root.join("configs/minimal.toml"));
     }
 
@@ -574,23 +688,160 @@ mod tests {
     }
 
     #[test]
-    fn module_selection_is_a_hard_error() {
-        let err =
-            resolve_text("[drivers.net]\nigc = \"m\"\n").expect_err("\"m\" must fail in lane 1");
-        assert!(
-            err.to_string().contains("\"m\""),
-            "error names the value: {err}"
+    fn module_selection_resolves_to_the_module_set() {
+        let resolved =
+            resolve_text("[drivers.net]\ne1000 = \"m\"\n").expect("e1000 \"m\" resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "net",
+                key: "e1000",
+                package: "narf-drivers-net-e1000",
+            }]
         );
-        assert!(
-            err.to_string().contains("igc"),
-            "error names the key: {err}"
+        // A "m" key contributes NO built-in feature: the facade
+        // feature for e1000 is not emitted, while the "y" siblings
+        // (unspecified keys default "y") still are.
+        assert!(!resolved
+            .features
+            .contains(&"narf-drivers-net/e1000".to_string()));
+        assert!(resolved.features.contains(&"drivers-net".to_string()));
+        assert!(resolved
+            .features
+            .contains(&"narf-drivers-net/igc".to_string()));
+    }
+
+    #[test]
+    fn all_valid_module_keys_resolve() {
+        // Every MODULE_CRATES row resolves: the census table and
+        // the translator agree key by key, and no valid "m" key
+        // contributes a built-in feature.
+        for (group, key, package) in MODULE_CRATES.iter().copied() {
+            let text = format!("[drivers.{group}]\n{key} = \"m\"\n");
+            let resolved = resolve_text(&text).expect("valid \"m\" key resolves");
+            assert_eq!(
+                resolved.modules,
+                vec![ModuleSelection {
+                    group,
+                    key,
+                    package,
+                }],
+                "key {key:?} must resolve to exactly its own module crate"
+            );
+            let builtin = if key == "nvme" {
+                "drivers-nvme".to_string()
+            } else {
+                format!("narf-drivers-{group}/{key}")
+            };
+            assert!(
+                !resolved.features.contains(&builtin),
+                "valid \"m\" key {key:?} must not emit built-in feature {builtin:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_y_n_m_file() {
+        let resolved = resolve_text(
+            "[drivers.net]\ne1000 = \"m\"\nigc = \"n\"\nixgbe = \"y\"\n\n[drivers.storage]\nnvme = \"m\"\nahci = \"n\"\n",
+        )
+        .expect("mixed file resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![
+                ModuleSelection {
+                    group: "net",
+                    key: "e1000",
+                    package: "narf-drivers-net-e1000",
+                },
+                ModuleSelection {
+                    group: "storage",
+                    key: "nvme",
+                    package: "narf-drivers-nvme",
+                },
+            ]
         );
-        let err =
-            resolve_text("[drivers.storage]\nnvme = \"m\"\n").expect_err("nvme \"m\" must fail");
-        assert!(
-            err.to_string().contains("nvme"),
-            "error names the key: {err}"
+        assert!(!resolved
+            .features
+            .contains(&"narf-drivers-net/e1000".to_string()));
+        assert!(!resolved
+            .features
+            .contains(&"narf-drivers-net/igc".to_string()));
+        assert!(resolved
+            .features
+            .contains(&"narf-drivers-net/ixgbe".to_string()));
+        assert!(!resolved.features.contains(&"drivers-nvme".to_string()));
+        assert!(!resolved
+            .features
+            .contains(&"narf-drivers-storage/ahci".to_string()));
+    }
+
+    #[test]
+    fn module_only_group_contributes_no_gate() {
+        // Every valid-"m" net key "m", every other net key "n":
+        // the net group contributes no gate and no net feature.
+        let mut text = String::from("[drivers.net]\n");
+        for key in NET_KEYS {
+            let selection = if MODULE_CRATES.iter().any(|(_, k, _)| *k == *key) {
+                "m"
+            } else {
+                "n"
+            };
+            let _ = writeln!(text, "{key} = \"{selection}\"");
+        }
+        let resolved = resolve_text(&text).expect("m/n-only net file resolves");
+        assert!(!resolved.features.contains(&"drivers-net".to_string()));
+        assert!(!resolved
+            .features
+            .iter()
+            .any(|f| f.starts_with("narf-drivers-net/")));
+        assert_eq!(resolved.modules.len(), 5);
+        // Storage untouched: unspecified keys default "y".
+        assert!(resolved.features.contains(&"drivers-storage".to_string()));
+    }
+
+    #[test]
+    fn module_keys_contribute_no_builtin_features() {
+        // nvme "m" with every storage-facade key "n": neither the
+        // storage gate nor drivers-nvme is emitted.
+        let mut text = String::from("[drivers.storage]\n");
+        for key in STORAGE_KEYS {
+            let selection = if *key == "nvme" { "m" } else { "n" };
+            let _ = writeln!(text, "{key} = \"{selection}\"");
+        }
+        let resolved = resolve_text(&text).expect("storage m/n file resolves");
+        assert_eq!(
+            resolved.modules,
+            vec![ModuleSelection {
+                group: "storage",
+                key: "nvme",
+                package: "narf-drivers-nvme",
+            }]
         );
+        assert!(!resolved.features.contains(&"drivers-storage".to_string()));
+        assert!(!resolved.features.contains(&"drivers-nvme".to_string()));
+    }
+
+    #[test]
+    fn module_selection_on_stub_only_key_errors() {
+        // A "m" on a key whose module crate is registration-only
+        // is still a hard error (§5.2): the error names the driver
+        // and the reason (probe returns -ENOSYS).
+        for (text, key) in [
+            ("[drivers.net]\ntg3 = \"m\"\n", "tg3"),
+            ("[drivers.net]\natheros = \"m\"\n", "atheros"),
+            ("[drivers.storage]\nahci = \"m\"\n", "ahci"),
+            ("[drivers.storage]\nvmd = \"m\"\n", "vmd"),
+        ] {
+            let err = resolve_text(text).expect_err("stub-only \"m\" must fail");
+            let msg = err.to_string();
+            assert!(msg.contains(key), "error names the driver: {msg}");
+            assert!(msg.contains("\"m\""), "error names the value: {msg}");
+            assert!(
+                msg.contains("registration-only") || msg.contains("ENOSYS"),
+                "error names the reason: {msg}"
+            );
+        }
     }
 
     #[test]
