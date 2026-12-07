@@ -323,6 +323,62 @@ pub fn capture() {
 // Do NOT hand-patch further entries to chase CI — re-capture from
 // the tip tree and replace the table in one follow-up amend.
 //
+// CORRECTION (2026-12-07, CI run 47738296784 on #2537's merged head
+// 2c5e1639): the 2026-11-04 table (plus the 2026-11-27 aqc1xx/mlx4
+// additions) predates a month of merges, so the fixture failed on
+// the tip for baseline reasons — subsys 165→176, device 22→35,
+// late 73→90, fs 6→7, postcore 1→2, early renamed in place. The
+// table below is RE-DERIVED from the CI habitat in the one
+// follow-up amend the 2026-11-27 note called for (two agreeing
+// x86_64 boots on the same head: run 47738296784 kernel-test
+// x86_64 — nine agreeing boots in that log — and kernel-test
+// (gpu) x86_64 — one agreeing boot, byte-identical executed
+// composition), not hand-patched entry by entry. The CI invocation
+// does not pass `census_dump=1`, so the snapshot was reconstructed
+// from the boots' executed-initcall output plus the seven Subsys
+// execution-time tail appends (`rtl8xxxu-usb-ids`,
+// `rtw88-8821cu-usb-ids`, `rtw88-8822bu-usb-ids`, `ipmi` and
+// `itco_wdt` second registrations, `pl011`, `psmouse`), each
+// verified still registered at the tip with the execution-time
+// mechanism (registered from an initcall body, so each lands at the
+// tail in parent-execution order and never executes). Verified
+// three ways: the reconstructed snapshot reproduces the failing
+// run's `census-mismatch` lines exactly (counts and first
+// divergence per stage); the surviving names keep their relative
+// order (the Late firmware-scan reorder is captured directly from
+// the executed order); and the delta is NOT a #2537 composition
+// change — #2537's own diff (71e78e66...2c5e1639) adds zero
+// initcall registrations (`drivers/net/src/lib.rs` only narrows
+// two cfg gates with the inactive `*-module-only` features; every
+// other register-mentioning change is a comment, a doc, or the
+// `capture()` call itself). Per-stage delta: early renames
+// `luks-keyfile-provider` → `luks-credential-provider`; postcore
+// gains `cpu-idle` first; subsys gains thirteen executed names
+// (`usbfs-devfs`, `usb-uvc-suspend`, `usb-uvc-pm`, `usb-ax88179`
+// ×2, `usb-lan95xx` ×2, `usb-rndis`, `usb-btusb`, `pwm-fan-dt`,
+// `hwmon-spd5118`, `lps0`, `pwm-lpss`) and loses two
+// (`acpi-backlight`, retired by #949 in favour of the
+// `backlight/*` names; `nvidia-gpu-pci`); fs gains
+// `firmware-scan-initramfs`, moved from Late; device gains
+// fourteen (`amd-pmc`, `amd-pmf`, `thinkpad-led`,
+// `backlight/acpi-video`, `backlight/intel`, `backlight/leds`,
+// `backlight/kbd`, `backlight/brightness-keys`,
+// `backlight/sysfs`, `leds/class`, `leds/sysfs`,
+// `goodix-berlin-i2c`, `smbus-rmi-probe`, `spd5118`) and loses
+// `gpu-backlight` (same #949 backlight rework); late gains
+// nineteen (`nvme-aer-supervisor`, `sdhci-idle-monitor`,
+// `sdhci-card-poll`, `usb-sysfs-root-hubs`, `rfkill-userspace`,
+// `leds/worker`, `amdgpu-power-providers`, `simpledrm`,
+// `smbus-rmi-attn`, `bluetooth-h5-boot`, `hibernate-resume`,
+// `hibernate-e2e`, `power-battery-ac-resume`,
+// `acpi-battery-notify`, `cpu-frequency-telemetry`,
+// `amdgpu-phoenix-display`, `nvidia-gsp-firmware`,
+// `ext4-rootrw-interop`, `sysfs-pci-driver-bindings`) and loses
+// two (`usb-ccid-supervisor`, `firmware-scan-initramfs` — moved
+// to fs), with `measured-boot` now ahead of the firmware-scan
+// group. Total is now 313. The aarch64 baseline is still `None`
+// (see below); this re-derivation covers x86_64 only.
+//
 // The recording is reality, not an ideal: on x86_64 the `arch` stage
 // is empty and `ipmi`, `itco_wdt`, and `usb-r8152` each register
 // twice at Subsys (pre-existing duplicate registrations; the census
@@ -338,10 +394,10 @@ pub fn capture() {
 
 #[cfg(target_arch = "x86_64")]
 const BASELINE_X86_64: [&[&str]; 8] = [
-    &["initramfs-stage", "luks-keyfile-provider"], // early: 2
-    &["dmi-scan"],                                 // core: 1
-    &["thermal-registry"],                         // postcore: 1
-    &[],                                           // arch: 0
+    &["initramfs-stage", "luks-credential-provider"], // early: 2
+    &["dmi-scan"],                                    // core: 1
+    &["cpu-idle", "thermal-registry"],                // postcore: 2
+    &[],                                              // arch: 0
     &[
         "modules-abi",
         "modules-initramfs-autoload",
@@ -404,6 +460,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "mpt3sas",
         "sdhci",
         "rtsx",
+        "usbfs-devfs",
         "usb-serial-devfs",
         "usb-serial-pm",
         "usb-ccid-devfs",
@@ -411,9 +468,14 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-cdc-acm-devfs",
         "usb-uac",
         "usb-uvc",
+        "usb-uvc-suspend",
+        "usb-uvc-pm",
         "usb-r8152",
+        "usb-ax88179",
+        "usb-lan95xx",
         "usb-cdc-ncm",
         "usb-cdc-ecm",
+        "usb-rndis",
         "usb-msc",
         "usb-fp-lifecycle",
         "usb-xpad",
@@ -423,6 +485,9 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "uhci",
         "usb-hid-vendor-quirks",
         "usb-r8152",
+        "usb-ax88179",
+        "usb-lan95xx",
+        "usb-btusb",
         "video-devfs",
         "intel-ipu3-pci",
         "intel-ipu6-pci",
@@ -447,11 +512,11 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acpi-ac-adapter",
         "acpi-thermal",
         "acpi-fan",
+        "pwm-fan-dt",
         "platform-thermal-pm",
         "acpi-lid",
         "acpi-buttons",
         "acpi-ec-hotkeys",
-        "acpi-backlight",
         "intel-hid",
         "amd-asf",
         "ipmi",
@@ -470,6 +535,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "hwmon-applesmc",
         "hwmon-dell-smm",
         "hwmon-jc42",
+        "hwmon-spd5118",
         "serial-8250",
         "serial-lpss",
         "serial-pci",
@@ -480,7 +546,6 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amdgpu-pci",
         "aspeed-pci",
         "intel-gpu-pci",
-        "nvidia-gpu-pci",
         "qxl-gpu-pci",
         "vmware-svga-pci",
         "nvidia-pci",
@@ -492,10 +557,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "acp6-pci",
         "acp63-sdw-pci",
         "btintel-pcie",
+        "lps0",
         "s3-resume-hook",
         "cpu-pstate",
         "watchdog-bridge",
         "intel-npu",
+        "pwm-lpss",
         "shmem-syscall-vtable",
         "shmem-exit-observer",
         "firmware-init",
@@ -508,7 +575,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "itco_wdt",
         "pl011",
         "psmouse",
-    ], // subsys: 165
+    ], // subsys: 176
     &[
         "modules-sysfs",
         "devfs-mount",
@@ -516,7 +583,8 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "procfs-mount",
         "cgroupfs-mount",
         "proc-pressure",
-    ], // fs: 6
+        "firmware-scan-initramfs",
+    ], // fs: 7
     &[
         "ath11k-ahb",
         "amd-fch-gpio",
@@ -526,47 +594,68 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "intel-vmd",
         "usb4-nhi",
         "fingerprint",
+        "amd-pmc",
+        "amd-pmf",
+        "thinkpad-led",
         "watchdog/itco",
+        "backlight/acpi-video",
+        "backlight/intel",
+        "backlight/leds",
+        "backlight/kbd",
+        "backlight/brightness-keys",
+        "backlight/sysfs",
+        "leds/class",
+        "leds/sysfs",
         "amd-fch-spi",
         "intel-lpss-spi",
         "cadence-spi",
         "pl022-spi",
-        "gpu-backlight",
         "i2c-hid-probe",
         "i2c-hid-bind",
         "hid-multitouch",
+        "goodix-berlin-i2c",
+        "smbus-rmi-probe",
         "i8042-kbd",
         "i8042-mouse",
         "psmouse-extensions",
         "pci-probe-all",
         "jc42",
-    ], // device: 22
+        "spd5118",
+    ], // device: 35
     &[
         "bpf-leds/worker",
+        "nvme-aer-supervisor",
         "virtio-input-pump",
         "virtio-mem-config-pump",
         "usbpd-ucsi-acpi",
         "usbpd-tcpc-probe",
         "rtsx-card-poll",
+        "sdhci-idle-monitor",
+        "sdhci-card-poll",
+        "usb-sysfs-root-hubs",
         "usb-hid-supervisor",
-        "usb-ccid-supervisor",
         "usb4-native-cm",
         "fat-bootlog",
         "btrfs-crash-check",
         "acpi-sbs",
         "power-service-wiring",
+        "rfkill-userspace",
         "wmi-userspace-surfaces",
         "hwmon-sysfs-bridge",
         "hwmon-cooling",
         "hwmon-power-providers",
+        "leds/worker",
         "intel-gpu-dp-bridge",
         "intel-gpu-gt",
         "amdgpu-usbc",
         "amdgpu-dp-bridge",
+        "amdgpu-power-providers",
         "virtio-gpu-drm-card",
         "bochs-drm-card",
+        "simpledrm",
         "drm-devfs-bridge",
         "drm-sysfs-bridge",
+        "smbus-rmi-attn",
         "fb-scanout-picker",
         "fb-external-scanout",
         "drm-fb-hook",
@@ -577,33 +666,41 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "fb-devfs",
         "native-audio-devices",
         "audio-playback-picker",
+        "bluetooth-h5-boot",
         "bluetooth-stage0",
         "bluetooth-pump",
         "bluetooth-devfs",
         "bluetooth-sysfs",
         "bluetooth-mgmt",
+        "hibernate-resume",
+        "hibernate-e2e",
         "power-monitor",
+        "power-battery-ac-resume",
         "acpi-battery-enum",
         "acpi-thermal-enum",
         "power-button-orderly-poweroff",
         "power-service",
         "acpi-ac-enum",
+        "acpi-battery-notify",
         "power-sysfs-bridge",
+        "cpu-frequency-telemetry",
         "cpufreq-init",
         "initramfs-mount-at-boot",
-        "firmware-scan-initramfs",
-        "firmware-scan-rootfs",
-        "btintel-pcie-firmware",
-        "rtl8127-phy-firmware",
-        "rtl8125-phy-firmware",
-        "rtl8126-phy-firmware",
-        "bluetooth-bringup",
         "measured-boot",
         "fb-console-install",
         "fb-wc-remap",
         "root-mount-auto",
         "root-mount-settled",
+        "firmware-scan-rootfs",
+        "amdgpu-phoenix-display",
+        "btintel-pcie-firmware",
+        "bluetooth-bringup",
+        "rtl8127-phy-firmware",
+        "rtl8125-phy-firmware",
+        "rtl8126-phy-firmware",
+        "nvidia-gsp-firmware",
         "btrfs-rootrw-interop",
+        "ext4-rootrw-interop",
         "efi-system-partition-mount",
         "mnt-mount-ext2",
         "btrfs-disk-smoke",
@@ -611,11 +708,12 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "sysfs-input-class",
         "sysfs-tty-class",
         "sysfs-block-class",
+        "sysfs-pci-driver-bindings",
         "mnt-dev-bind",
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 73
+    ], // late: 90
 ];
 
 /// The recorded baseline for the running arch, if one has been
