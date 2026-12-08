@@ -9,6 +9,10 @@
 //! - `fscaps`: whether an exec honours `security.capability`
 //!   (`file_caps_enabled`). The exec path owns the switch, so the userspace
 //!   crate publishes it through [`install_fscaps_hook`].
+//! - `rcu_expedited`, `rcu_normal` (0644): the grace-period mode of
+//!   `narf_rcu::gp_mode`, `kstrtoint(buf, 0, ..)` on store (`-EINVAL` for
+//!   anything else), with the `rcupdate.` boot parameters mirrored read-only
+//!   under `/sys/module/rcupdate/parameters/` (`module_param(.., int, 0444)`).
 //!
 //! Left out as Linux leaves them out in the equivalent configuration:
 //! `profiling` (no `CONFIG_PROFILING`: NARF has no `/proc/profile` sampling
@@ -20,7 +24,11 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 
-use super::{get_or_create_child, get_root, kobject_add_attr, Kobject};
+use super::{
+    add_builtin_param, get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
+    Kobject,
+};
+use crate::FsError;
 
 /// `address_bits_show`: `sizeof(void *) * 8`.
 fn address_bits() -> String {
@@ -36,10 +44,48 @@ fn cpu_byteorder() -> String {
     })
 }
 
-/// The build-property half of `kernel_attrs`, added by `populate_kernel_dir`.
+/// `kstrtoint(buf, 0, &v)`; any failure is `-EINVAL`, as
+/// `rcu_expedited_store` / `rcu_normal_store` answer.
+fn store_int(buf: &[u8]) -> Result<i32, FsError> {
+    core::str::from_utf8(buf)
+        .ok()
+        .and_then(|s| crate::fsopts::kstrtoint(s, 0))
+        .ok_or(FsError::InvalidData)
+}
+
+fn int_text(v: i32) -> String {
+    format!("{v}\n")
+}
+
+/// `kernel_attrs` apart from `fscaps`, added by `populate_kernel_dir`.
 pub(super) fn populate(kernel: &Arc<Kobject>) {
+    use narf_rcu::gp_mode;
+    // The `rcupdate.` parameters, before anything can read the knobs back.
+    // Applied once per boot; a later sysfs write is never undone.
+    gp_mode::apply_boot_params(narf_boot::cmdline());
     kobject_add_attr(kernel, "address_bits", address_bits);
     kobject_add_attr(kernel, "cpu_byteorder", cpu_byteorder);
+    kobject_add_writable_attr(
+        kernel,
+        "rcu_expedited",
+        || int_text(gp_mode::expedited()),
+        |buf| store_int(buf).map(gp_mode::set_expedited),
+    );
+    kobject_add_writable_attr(
+        kernel,
+        "rcu_normal",
+        || int_text(gp_mode::normal()),
+        |buf| store_int(buf).map(gp_mode::set_normal),
+    );
+    add_builtin_param("rcupdate", "rcu_expedited", 0o444, || {
+        int_text(gp_mode::expedited())
+    });
+    add_builtin_param("rcupdate", "rcu_normal", 0o444, || {
+        int_text(gp_mode::normal())
+    });
+    add_builtin_param("rcupdate", "rcu_normal_after_boot", 0o444, || {
+        int_text(gp_mode::normal_after_boot())
+    });
 }
 
 /// Publish `/sys/kernel/fscaps` (`fscaps_show`: `"%d\n", file_caps_enabled`)
@@ -60,6 +106,33 @@ fn smoke_sysfs_ksysfs_attrs() -> narf_kernel_test::TestResult {
     }
     if kernel.attr_show("cpu_byteorder").as_deref() != Some("little\n") {
         return TestResult::Fail("cpu_byteorder is not \"little\\n\"");
+    }
+    let (exp, normal) = (narf_rcu::gp_mode::expedited(), narf_rcu::gp_mode::normal());
+    let r = (|| {
+        if kernel.attr_store("rcu_expedited", b"0x10\n") != Some(Ok(()))
+            || kernel.attr_show("rcu_expedited").as_deref() != Some("16\n")
+            || !narf_rcu::gp_mode::gp_is_expedited()
+        {
+            return Err("rcu_expedited did not store kstrtoint(.., 0) into the RCU mode");
+        }
+        if kernel.attr_store("rcu_normal", b"1 ") != Some(Err(FsError::InvalidData))
+            || kernel.attr_store("rcu_normal", b"-1") != Some(Ok(()))
+            || !narf_rcu::gp_mode::gp_is_normal()
+        {
+            return Err("rcu_normal accepted junk or refused a negative int");
+        }
+        let param = super::find_module_kobject("rcupdate")
+            .and_then(|m| m.get_child("parameters"))
+            .and_then(|p| p.attr_show("rcu_normal"));
+        if param.as_deref() != Some("-1\n") {
+            return Err("/sys/module/rcupdate/parameters/rcu_normal does not mirror the knob");
+        }
+        Ok(())
+    })();
+    narf_rcu::gp_mode::set_expedited(exp);
+    narf_rcu::gp_mode::set_normal(normal);
+    if let Err(e) = r {
+        return TestResult::Fail(e);
     }
     // The exec path installs fscaps at userspace init; a kernel without it
     // (this crate's own tests) still gets the file once a hook lands.

@@ -50,7 +50,11 @@ base's next event (`time/` §3.2.1): the timer interrupt calls
 `tick_program_event` behind the base's arm callback. The reschedule IPI
 (`VECTOR_RESCHED`; aarch64 has no tickless idle and needs none) runs
 `hrtimer::retrigger_next_event`, which re-programs the local clockevent when a
-remote CPU queued an earlier timer on this CPU's base. The HPET fallback pump
+remote CPU queued an earlier timer on this CPU's base. It (and the aarch64
+resched SGI) is also rcu §3.3's expedite kick: `install_resched_ipi` /
+`sgi::install_defaults` register it with `narf_rcu::set_expedite_kick`, and
+the handler's `rcu_expedite_ipi()` turns a pending request into
+`resched_current()`. The HPET fallback pump
 expires every CPU's base (`hrtimer_run_all_bases`) and is armed for the
 earliest event of any base. It is the tick-broadcast device and is armed only
 when `timer_pump::update_broadcast()` (run by `timer_pump::init` after
@@ -142,6 +146,7 @@ pub fn install_tlb_shootdown_bridge();
 
 #[cfg(target_arch = "x86_64")]
 pub fn install_resched_ipi(); // notification-only; no queue work in hard IRQ
+pub fn rcu_expedite_ipi();     // expedited-RCU request -> resched_current()
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn ipi::shoot_range_mask(

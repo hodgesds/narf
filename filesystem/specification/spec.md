@@ -2580,6 +2580,9 @@ parameter `m.p'"). Published today: `usbcore`
 `/sys/kernel/` carries `kernel/ksysfs.c`'s `address_bits` and
 `cpu_byteorder`, and `fscaps` once userspace installs it
 (`install_fscaps_hook(fn() -> bool)`, the exec path's `file_caps_enabled`).
+`rcu_expedited` and `rcu_normal` (0644, `"%d\n"`, `kstrtoint(.., 0)` or
+`EINVAL`) are rcu §3.3's grace-period mode; `/sys/module/rcupdate/parameters/`
+mirrors them and `rcu_normal_after_boot` read-only.
 `profiling`, `kexec_loaded`, `kexec_crash_loaded`, `vmcoreinfo` and
 `uevent_helper` are absent, as on a Linux built without `CONFIG_PROFILING`,
 `CONFIG_KEXEC_CORE`, `CONFIG_VMCORE_INFO` and `CONFIG_UEVENT_HELPER`.

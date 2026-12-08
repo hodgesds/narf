@@ -19,6 +19,7 @@ narf-time   = { path = "../time" }
 narf-acpi   = { path = "../acpi" }
 narf-firmware-fdt = { path = "../firmware/fdt" }
 narf-scheduler = { path = "../scheduler" }
+narf-rcu       = { path = "../rcu" }
 narf-console   = { path = "../console" }
 narf-kernel-test = { path = "../verification/kernel-test" }
 
