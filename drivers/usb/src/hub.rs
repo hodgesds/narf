@@ -177,6 +177,20 @@ pub const C_PORT_SUSPEND: u16 = 18;
 pub const C_PORT_OVER_CURRENT: u16 = 19;
 pub const C_PORT_RESET: u16 = 20;
 
+/// One walk of a hub's downstream ports
+/// ([`UsbHub::walk_downstream_ports`]); bit N of each mask is port N.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortWalk {
+    /// Ports with a device connected, in port order.
+    pub connected: Vec<u8>,
+    /// Ports whose status was read.
+    pub read: u64,
+    /// Ports the hub reports powered.
+    pub powered: u64,
+    /// Ports reporting `C_PORT_OVER_CURRENT`.
+    pub over_current: u64,
+}
+
 /// Port change bits (status word bits 16..) the walk acknowledges, with
 /// the feature that clears each (Linux `port_event` /
 /// `hub_port_connect_change`). Bits 21..23 are the USB 3.x hub's
@@ -814,24 +828,59 @@ impl UsbHub {
     /// the ports the host has suspended (bit N = port N), whose
     /// C_PORT_SUSPEND belongs to the remote-wakeup watches.
     pub async fn connected_downstream_ports(&self, xhci_dev: &Xhci, suspended: u64) -> Vec<u8> {
-        self.connected_downstream_ports_transport(xhci_dev, suspended)
+        self.walk_downstream_ports(xhci_dev, suspended)
+            .await
+            .connected
+    }
+
+    /// [`Self::connected_downstream_ports`], also returning what the port
+    /// devices ([`crate::usb_port`]) record from each status read.
+    pub async fn walk_downstream_ports(&self, xhci_dev: &Xhci, suspended: u64) -> PortWalk {
+        self.walk_downstream_ports_transport(xhci_dev, suspended)
             .await
     }
 
+    #[cfg_attr(not(feature = "kernel-test"), allow(dead_code))]
     async fn connected_downstream_ports_transport(
         &self,
         transport: &impl HubTransport,
         suspended: u64,
     ) -> Vec<u8> {
-        let mut v: Vec<u8> = Vec::new();
+        self.walk_downstream_ports_transport(transport, suspended)
+            .await
+            .connected
+    }
+
+    async fn walk_downstream_ports_transport(
+        &self,
+        transport: &impl HubTransport,
+        suspended: u64,
+    ) -> PortWalk {
+        let mut walk = PortWalk::default();
+        // usb_port_is_power_on: PORT_POWER is bit 8 of a USB 2 hub's port
+        // status, bit 9 (USB_SS_PORT_STAT_POWER) of a SuperSpeed hub's.
+        let power_bit: u32 = if matches!(self.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
+            1 << 9
+        } else {
+            1 << 8
+        };
         for p in 1..=self.descriptor.num_ports {
             let Ok(s) = self.port_status_transport(transport, p).await else {
                 continue;
             };
+            let bit = 1u64 << (p & 63);
+            walk.read |= bit;
+            if s & power_bit != 0 {
+                walk.powered |= bit;
+            }
+            // port_event: C_PORT_OVER_CURRENT counts an over-current event.
+            if s & (1 << 19) != 0 {
+                walk.over_current |= bit;
+            }
             // On a port the host considers awake, C_PORT_SUSPEND only says
             // a host resume completed (Linux `port_event` clears it); on a
             // suspended one it is a remote wakeup, left to the watches.
-            let awake_resume = s & (1 << 18) != 0 && suspended & (1u64 << (p & 63)) == 0;
+            let awake_resume = s & (1 << 18) != 0 && suspended & bit == 0;
             let acked = WALK_ACKED_CHANGES
                 .into_iter()
                 .chain(awake_resume.then_some((1 << 18, C_PORT_SUSPEND)));
@@ -851,10 +900,10 @@ impl UsbHub {
                 }
             }
             if (s as u16) & PSTAT_CONNECTION != 0 {
-                v.push(p);
+                walk.connected.push(p);
             }
         }
-        v
+        walk
     }
 
     /// Resolve a downstream device's speed after its port reset completes.
