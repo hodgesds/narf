@@ -187,6 +187,18 @@ hook, so every console install carries the repaint with it. With no hook
 installed (serial-only boot) the notification is a no-op, and the hook never
 waits or re-enters VT state.
 
+`dynamic_debug` is Linux dynamic debug (`lib/dynamic_debug.c`).
+`pr_debug!(fmt, ..)`, `pr_debug!(class: "NAME", fmt, ..)` and
+`dev_dbg!(driver, device, fmt, ..)` put a static `Callsite` (module = the
+crate, `file!()`, enclosing function, `line!()`, format, class) in the
+`narf.dyndbg` link section and print at `KERN_DEBUG` only while the site's
+`p` flag is set (one relaxed load). `callsites()`, `exec_queries(text,
+module)` (Linux query syntax: `file`/`func`/`line`/`module`/`format`/`class`
+then `[+-=]` and `pmfsltd_`; the last error, else the sites matched),
+`control_text()` (`ddebug_proc_show`), `apply_boot_params(cmdline)`
+(`dyndbg=`, `<module>.dyndbg[=]`) and `set_tid_hook` (the `t` flag's id)
+are the control surface; the `d` flag is stored but prints no stack.
+
 ### 3.1 MMU-enable handoff protocol
 
 This is a Stage 1 correctness requirement. Exact sequence that

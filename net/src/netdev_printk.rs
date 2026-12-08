@@ -15,10 +15,10 @@
 //! [`netdev_err!`](crate::netdev_err) and friends print like Linux
 //! `__netdev_printk`: `"<driver> <bus> <ifname>: <message>"` when the
 //! interface has driver information (`iface::set_driver_info`),
-//! `"<ifname>: <message>"` otherwise. `netdev_dbg` is Linux's dynamic
-//! debug: compiled in, off until [`set_netdev_debug`] turns it on.
-
-use core::sync::atomic::{AtomicBool, Ordering};
+//! `"<ifname>: <message>"` otherwise. Each [`netdev_dbg!`](crate::netdev_dbg)
+//! is a dynamic debug callsite (`narf_console::dynamic_debug`): listed in
+//! `dynamic_debug/control`, off until a query (or `dyndbg=`) sets its `p`
+//! flag.
 
 // `enum netif_msg_bits` / `NETIF_MSG_*`.
 pub const NETIF_MSG_DRV: u32 = 0x0001;
@@ -94,19 +94,6 @@ pub enum Level {
     Debug = 7,
 }
 
-static NETDEV_DEBUG: AtomicBool = AtomicBool::new(false);
-
-/// Turn the `netdev_dbg` call sites on or off (Linux dynamic debug's
-/// `+p` / `-p`; off by default).
-pub fn set_netdev_debug(on: bool) {
-    NETDEV_DEBUG.store(on, Ordering::Relaxed);
-}
-
-/// Whether `netdev_dbg` prints.
-pub fn netdev_debug_enabled() -> bool {
-    NETDEV_DEBUG.load(Ordering::Relaxed)
-}
-
 /// Linux `__netdev_printk`'s prefix for interface `name`: `"<driver>
 /// <bus> <name>"` when the driver published its information with a bus
 /// address (`dev_driver_string(parent)`, `dev_name(parent)`), else
@@ -127,14 +114,10 @@ pub fn netdev_prefix(name: &str) -> alloc::string::String {
 /// (`" (uninitialized)"`) of a device before `register_netdevice` named it.
 pub const UNNAMED_UNINITIALIZED: &str = "(unnamed net_device) (uninitialized)";
 
-/// Linux `netdev_printk(level, dev, fmt, ...)`. `Level::Debug` prints only
-/// while [`set_netdev_debug`] is on.
+/// Linux `netdev_printk(level, dev, fmt, ...)`.
 pub fn netdev_printk(level: Level, name: &str, args: core::fmt::Arguments<'_>) {
     use core::fmt::Write as _;
     use narf_console::PriorityWriter as P;
-    if level == Level::Debug && !netdev_debug_enabled() {
-        return;
-    }
     // `dev_printk_emit(level[1] - '0', ...)`: the record carries the
     // `KERN_*` level (`dmesg` shows it; `console_loglevel` filters only the
     // physical console).
@@ -183,13 +166,45 @@ macro_rules! netdev_info {
             $crate::netdev_printk::Level::Info, $name, format_args!($($arg)*))
     };
 }
-/// Linux `netdev_dbg(dev, fmt, ...)` (dynamic debug, off by default).
+/// Linux `__dynamic_netdev_dbg`: an enabled [`netdev_dbg!`](crate::netdev_dbg)
+/// site's message. The dynamic debug prefix and `"<driver> <bus>
+/// <ifname>"` when the interface has a bus parent, else `"<ifname>"` (or
+/// the unregistered-device name) without the prefix, as Linux prints it.
+#[doc(hidden)]
+pub fn __netdev_dbg(
+    site: &narf_console::dynamic_debug::Callsite,
+    name: &str,
+    args: core::fmt::Arguments<'_>,
+) {
+    use core::fmt::Write as _;
+    let prefix = netdev_prefix(name);
+    let parent = !name.is_empty()
+        && !name.contains('%')
+        && crate::iface::driver_info(name).is_some_and(|(_, _, bus)| !bus.is_empty());
+    let _ = if parent {
+        writeln!(
+            narf_console::PriorityWriter::<7>,
+            "{}{prefix}: {args}",
+            narf_console::dynamic_debug::Prefix(site)
+        )
+    } else {
+        writeln!(narf_console::PriorityWriter::<7>, "{prefix}: {args}")
+    };
+}
+
+/// Linux `netdev_dbg(dev, fmt, ...)` under `CONFIG_DYNAMIC_DEBUG`: a
+/// dynamic debug callsite, off by default.
 #[macro_export]
 macro_rules! netdev_dbg {
-    ($name:expr, $($arg:tt)*) => {
-        $crate::netdev_printk::netdev_printk(
-            $crate::netdev_printk::Level::Debug, $name, format_args!($($arg)*))
-    };
+    ($name:expr, $fmt:literal $($arg:tt)*) => {{
+        let site = $crate::__console::__dyndbg_callsite!(
+            ::core::option::Option::None,
+            ::core::concat!($fmt, "\n")
+        );
+        if site.enabled() {
+            $crate::netdev_printk::__netdev_dbg(site, $name, ::core::format_args!($fmt $($arg)*));
+        }
+    }};
 }
 
 /// Linux `netif_level(level, priv, type, dev, fmt, ...)`: print at
@@ -229,11 +244,15 @@ macro_rules! netif_info {
         $crate::netif_level!(Info, $msg_enable, $type, $name, $($arg)*)
     };
 }
-/// Linux `netif_dbg(priv, type, dev, fmt, ...)`.
+/// Linux `netif_dbg(priv, type, dev, fmt, ...)` under
+/// `CONFIG_DYNAMIC_DEBUG`: a [`netdev_dbg!`](crate::netdev_dbg) callsite
+/// that also needs the `type` class in `msg_enable`.
 #[macro_export]
 macro_rules! netif_dbg {
-    ($msg_enable:expr, $type:ident, $name:expr, $($arg:tt)*) => {
-        $crate::netif_level!(Debug, $msg_enable, $type, $name, $($arg)*)
+    ($msg_enable:expr, $type:ident, $name:expr, $fmt:literal $($arg:tt)*) => {
+        if $msg_enable & $crate::netdev_printk::__netif_msg_bit(stringify!($type)) != 0 {
+            $crate::netdev_dbg!($name, $fmt $($arg)*);
+        }
     };
 }
 

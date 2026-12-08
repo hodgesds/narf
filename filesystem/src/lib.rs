@@ -98,6 +98,7 @@ pub mod devfs_rtc;
 pub(crate) mod devfs_vt;
 pub mod device_mapper;
 pub mod dma_buf;
+pub mod dynamic_debug;
 pub mod efivarfs;
 pub mod fifo;
 pub mod fs_registry;
@@ -7955,6 +7956,7 @@ impl FileOps for InitramfsFile {
 
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    dynamic_debug::register_initcalls();
     narf_init::register(Stage::Fs, "devfs-mount", || {
         mount_devfs_default();
         InitResult::Ok
