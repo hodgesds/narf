@@ -399,6 +399,14 @@ pub fn register_initcalls() {
         let _ = amd_aoac::init();
         InitResult::Ok
     });
+    // The ACPI-WMI GUID registry: every PNP0C14 device's `_WDG`
+    // (`drivers/platform/wmi/core.c::acpi_wmi_probe`). The WMI drivers
+    // below look their GUIDs up in it.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "acpi-wmi", || {
+        let _ = narf_aml::wmi::enumerate_guids();
+        InitResult::Ok
+    });
     // WMI vendor dispatch must run after the AML namespace walk +
     // WMI GUID enumeration. Best-effort: on non-laptop or non-WMI
     // systems `init()` returns UnknownVendor and we skip silently.
