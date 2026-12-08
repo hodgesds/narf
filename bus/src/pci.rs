@@ -646,6 +646,17 @@ pub fn devfn_path(device: &BusDevice) -> Option<alloc::vec::Vec<u8>> {
     Some(hops)
 }
 
+/// The header type's multi-function bit (cfg 0x0E bit 7, Linux
+/// `dev->multifunction`). `false` for a non-PCIe device.
+pub fn is_multifunction(device: &BusDevice) -> bool {
+    let Ok(cfg) = pcie_cfg_phys(device) else {
+        return false;
+    };
+    // SAFETY: the header-type byte is inside the 64-byte header.
+    let header = unsafe { cfg_read8(cfg, 0x0E) };
+    header != u8::MAX && header & 0x80 != 0
+}
+
 /// Another function of the same PCI device (Linux
 /// `pci_get_domain_bus_and_slot(domain, bus, PCI_DEVFN(slot, function))`).
 pub fn sibling_function(device: &BusDevice, function: u8) -> Option<BusDevice> {

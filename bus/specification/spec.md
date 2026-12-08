@@ -1032,6 +1032,48 @@ the union against the mask). ACPI device PM caps the D-state at D2 and the
 PCI ACPI platform refuses D3cold (`-EBUSY`) under `PM_QOS_FLAG_NO_POWER_OFF`;
 a wake IRQ makes `_S0W` give the S0 wake D-state (`acpi_dev_pm_get_state`).
 
+### 3.17 Device links and the probing device
+
+```rust
+/// Linux drivers/base/core.c stateless device links.
+pub const DL_FLAG_STATELESS: u32;  pub const DL_FLAG_PM_RUNTIME: u32;  pub const DL_FLAG_RPM_ACTIVE: u32;
+pub enum device_link::DeviceLinkError { SameDevice, Dependent /* device_is_dependent */, Unsupported }
+pub fn device_link::device_link_add(consumer: BusAddr, supplier: BusAddr, flags: u32)
+    -> Result<DeviceLink, DeviceLinkError>;
+pub fn device_link::device_link_remove(consumer: BusAddr, supplier: BusAddr) -> bool;
+pub fn device_link::{suppliers_of, consumers_of}(addr: BusAddr) -> Vec<BusAddr>;
+pub fn device_link::links() -> Vec<DeviceLink>;
+pub fn device_link::pci_fixup_final(dev: &BusDevice);       // once per device, before probe
+pub fn device_link::async_suspend_quirked(addr: BusAddr) -> bool;
+pub fn device_link::enter_probe(addr: BusAddr) -> ProbeScope;   // probe_all, around each probe
+pub fn device_link::probing_device() -> Option<BusAddr>;        // this CPU's innermost probe
+pub fn pci::is_multifunction(device: &BusDevice) -> bool;
+```
+
+A link says the consumer needs its supplier working. `narf_power`'s
+`device_pm` suspends a consumer before its supplier and resumes it after
+(`power/` §3.3). Only stateless links exist: `DL_FLAG_STATELESS` is
+required and managed-link flags are refused (`Unsupported`). A second add of
+a pair takes a reference and ORs in the new flags; `device_link_remove`
+drops one. A link onto itself, or onto a device that already depends on the
+consumer through links or the PCI bridge hierarchy (`device_is_dependent`),
+is refused. `DL_FLAG_PM_RUNTIME` is recorded, but runtime PM does not follow
+links.
+
+`probe_all` runs `pci_fixup_final` for each PCI function once before its
+candidates probe. These are the `pci_fixup_final` quirks of
+drivers/pci/quirks.c that shape system sleep: `quirk_gpu_hda` (ATI, AMD and
+NVIDIA HD-audio function 1), `quirk_gpu_usb` (ATI and NVIDIA xHCI function
+2) and `quirk_gpu_usb_typec_ucsi` (ATI and NVIDIA UCSI function 3). Each one
+links the function to the slot's function 0 when that is a display-class
+device (`pci_create_device_link`, `STATELESS | PM_RUNTIME`; the follow-up
+`pm_runtime_allow` is left to the driver). `quirk_jmicron_async_suspend`
+marks multi-function JMicron IDE / AHCI functions (and 0x2362 / 0x236f),
+which `device_pm` then keeps synchronous. `probe_all` also wraps each probe
+in `enter_probe`. `probing_device` names the device of the innermost probe
+on the calling CPU, so `device_pm` registrations made in a probe belong to
+that device.
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.

@@ -535,6 +535,8 @@ pub fn probe_all(
         // Candidate matches in arbitration order. `sort_by_key`
         // is stable, so equal-specificity candidates keep their
         // registration order — the pre-existing tie behaviour.
+        // pci_bus_add_device: the final fixups run before a driver binds.
+        crate::device_link::pci_fixup_final(d);
         let mut candidates: Vec<&PciMatch> = drivers.iter().filter(|m| m.kind.matches(d)).collect();
         candidates.sort_by_key(|m| core::cmp::Reverse(m.kind.specificity()));
 
@@ -562,7 +564,11 @@ pub fn probe_all(
             if PROBE_LOG.load(core::sync::atomic::Ordering::Acquire) {
                 probe_log(_name, _vid, _did, /*pre=*/ true, None);
             }
-            let result = (m.probe)(*d, cap);
+            // Registrations the probe makes belong to `d`.
+            let result = {
+                let _probe = crate::device_link::enter_probe(d.addr);
+                (m.probe)(*d, cap)
+            };
             if PROBE_LOG.load(core::sync::atomic::Ordering::Acquire) {
                 // NotForThisDriver = class-backstop saw a device the
                 // driver isn't responsible for. Suppress the post-call

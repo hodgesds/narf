@@ -43,6 +43,7 @@ pub mod amd_smn;
 pub mod bar;
 pub mod cxl;
 pub mod device;
+pub mod device_link;
 pub mod dma;
 pub mod driver_match;
 pub mod dt_match;
