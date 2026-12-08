@@ -54,12 +54,18 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "aarch64")]
+mod arch_topology;
 pub mod attr_wait;
 pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
+#[cfg(target_arch = "aarch64")]
+mod cacheinfo_arm64;
 mod clocksource;
+#[cfg(target_arch = "aarch64")]
+mod cpu_arm64;
 mod edac;
 mod firmware;
 pub mod firmware_acpi;
@@ -79,6 +85,8 @@ mod pci_hooks;
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
+#[cfg(target_arch = "aarch64")]
+mod vulnerabilities_arm64;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
     __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
@@ -4097,6 +4105,8 @@ pub fn populate_cpu_devices() {
             populate_cpu_devices_with(&root, &flat_cpu_locations(n), smp::online_bitmap);
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    cpu_arm64::record_online(n);
 }
 
 fn flat_cpu_locations(n: u32) -> Vec<CpuLocation> {
@@ -4156,6 +4166,8 @@ fn populate_cpu_devices_with(
     vulnerabilities::populate(&cpu_dir, online_mask);
     #[cfg(target_arch = "x86_64")]
     speculation_control::populate(&cpu_dir, online_mask);
+    #[cfg(target_arch = "aarch64")]
+    cpu_arm64::populate(&cpu_dir, n, online_mask);
 
     // ── /sys/devices/system/cpu/cpu<N>/ ──────────────────────────────
     for cpu in 0..n {
