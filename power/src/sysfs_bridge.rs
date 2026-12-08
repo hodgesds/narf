@@ -1150,7 +1150,7 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
         "performance powersave schedutil userspace\n".to_string()
     });
 
-    // scaling_driver (ro): intel_pstate / amd-pstate / acpi-cpufreq.
+    // scaling_driver (ro): intel_pstate / amd-pstate-epp / acpi-cpufreq.
     kobject_add_attr(&policy, "scaling_driver", move || {
         crate::cpufreq::scaling_driver_name()
             .map(|name| alloc::format!("{name}\n"))
@@ -2278,7 +2278,7 @@ mod tests {
             cleanup();
             return TestResult::Fail("available governors content");
         }
-        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate\n")
+        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate-epp\n")
             || policy
                 .attr_store("scaling_driver", b"acpi-cpufreq")
                 .is_some()
@@ -2487,7 +2487,7 @@ mod tests {
             cleanup();
             return TestResult::Fail("unseeded governor store must be refused");
         }
-        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate\n") {
+        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate-epp\n") {
             cleanup();
             return TestResult::Fail("driver name does not need a seeded slot");
         }
