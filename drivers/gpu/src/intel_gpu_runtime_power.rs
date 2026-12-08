@@ -68,6 +68,9 @@ impl Control {
         epoch: Arc<AtomicU64>,
         auto_eligible: bool,
     ) -> Arc<Self> {
+        // This mailbox owns `control` / `autosuspend_delay_ms`; the generic
+        // drivers/base/power group of the same function refuses its stores.
+        narf_power::runtime_pm_sysfs::claim_policy(&device);
         let control = Arc::new(Self {
             device,
             epoch,
@@ -298,7 +301,10 @@ fn lookup(index: u32) -> Option<Arc<Control>> {
         .upgrade()
 }
 
-/// PCI parent projection. A pre-existing generic owner is never overwritten.
+/// PCI parent projection. It replaces the policy and status files of the
+/// generic runtime-PM group (`narf_power::runtime_pm_sysfs`) that every PCI
+/// function carries, keeping that group's debug files, which read the same
+/// core device; it is installed once (its `runtime_control_status` marks it).
 /// Resolve at each callback so early sysfs publication and reset cannot pin
 /// an old incarnation. Current CAP_SYS_ADMIN is checked at each store.
 pub(crate) fn populate_card(index: u32, parent: &Arc<Kobject>) {
@@ -312,7 +318,7 @@ fn populate(
     node: &Kobject,
     resolve: impl Fn() -> Option<Arc<Control>> + Clone + Send + Sync + 'static,
 ) {
-    if node.has_attr("control") {
+    if node.has_attr(narf_power::runtime_pm_sysfs::DRIVER_GROUP_MARKER) {
         return;
     }
     for attribute in ["control", "autosuspend_delay_ms"] {

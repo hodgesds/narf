@@ -503,6 +503,58 @@ impl RuntimePmDevice {
         i.usage_count += 1;
         Ok(())
     }
+    /// `pm_runtime_forbid` for a caller that must not run device callbacks
+    /// (sysfs `power/control`, drivers/base/power/sysfs.c::control_store):
+    /// the policy flip and its usage reference take effect now, and the
+    /// resume Linux runs synchronously is queued (`pm_request_resume`) to
+    /// task context.
+    pub fn forbid_nowait(self: &Arc<Self>) -> Result<RpmOk, RpmError> {
+        {
+            let mut i = self.inner.lock();
+            if !i.runtime_auto {
+                return Ok(RpmOk::Already);
+            }
+            i.runtime_auto = false;
+            i.usage_count += 1;
+        }
+        self.request_resume()
+    }
+    /// `pm_runtime_set_autosuspend_delay` for a caller that must not run
+    /// device callbacks (sysfs `autosuspend_delay_ms_store`):
+    /// `update_autosuspend`'s resume and `rpm_idle(RPM_AUTO)` are queued
+    /// (`RPM_ASYNC`) instead of awaited.
+    pub fn set_autosuspend_delay_nowait(self: &Arc<Self>, delay_ms: i32) {
+        let resume = {
+            let mut i = self.inner.lock();
+            let (old_delay, old_use) = (i.autosuspend_delay_ms, i.use_autosuspend);
+            i.autosuspend_delay_ms = delay_ms;
+            if i.use_autosuspend && delay_ms < 0 {
+                // Prevent runtime suspend, if it used to be allowed.
+                (!old_use || old_delay >= 0).then(|| {
+                    i.usage_count += 1;
+                    true
+                })
+            } else {
+                if old_use && old_delay < 0 {
+                    i.usage_count -= 1;
+                }
+                Some(false)
+            }
+        };
+        match resume {
+            Some(true) => {
+                let _ = self.request_resume();
+            }
+            Some(false) => {
+                let _ = self.request(Request::Idle, RpmFlags::AUTO);
+            }
+            None => {}
+        }
+    }
+    /// `dev->power.ignore_children` (`pm_suspend_ignore_children`).
+    pub fn ignores_children(&self) -> bool {
+        self.inner.lock().ignore_children
+    }
     /// `pm_runtime_mark_last_busy`.
     pub fn mark_last_busy(&self) {
         let now = self.env.now_ns();

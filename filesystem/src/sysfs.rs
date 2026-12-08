@@ -60,6 +60,8 @@ mod cacheinfo;
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
+mod pci_hooks;
+pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -2075,6 +2077,7 @@ pub fn populate_pci_devices() {
         if narf_bus::wakeup::device_can_wakeup(&device) {
             pm_wakeup_attr_group(&pci_device, device, true);
         }
+        pci_hooks::run(&pci_device, device);
 
         kobject_add_bin_attr(
             &pci_device,

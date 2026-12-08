@@ -1605,6 +1605,35 @@ shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
 
+`runtime_pm_sysfs` is the device `power/` group of
+drivers/base/power/sysfs.c (`pm_runtime_attr_group` plus the
+`CONFIG_PM_ADVANCED_DEBUG` files): `runtime_status`, `control` (rw),
+`runtime_active_time`, `runtime_suspended_time`, `autosuspend_delay_ms`
+(rw; EIO without autosuspend), `runtime_usage`, `runtime_active_kids`,
+`runtime_enabled` and `async` (always "disabled": `device_pm` has no async
+phase, so "enabled" is EOPNOTSUPP). Formats and store parsing are Linux's.
+
+```rust
+pub trait RuntimePmSysfs { fn sysfs_state(&self) -> RpmSysfsState;
+    fn set_runtime_auto(&self, auto: bool) -> Result<(), FsError>;
+    fn set_autosuspend_delay_ms(&self, ms: i32) -> Result<(), FsError>; }
+pub struct CoreRpm { pub device: Arc<RuntimePmDevice>, pub driver_policy: bool }
+pub fn populate_group(power: &Kobject, resolve: Resolve);   // owner resolved per access
+pub fn register(addr: BusAddr, rpm: &Arc<RuntimePmDevice>);  // register_pci_device, driver_pm
+pub fn claim_policy(rpm: &Arc<RuntimePmDevice>);             // driver-owned control files
+pub fn install();                                            // every PCI function's power/
+```
+
+Over a `RuntimePmDevice`, `control` runs `allow` / `forbid_nowait` and the
+delay store `set_autosuspend_delay_nowait`: the policy and usage count change
+at once, the resume or idle check Linux runs inside the store is queued
+(`RPM_ASYNC`), so a store never runs a device callback. A PCI function with
+no owner shows a never-enabled device: `unsupported`, times 0, `control`
+"on" (`pci_pm_init` forbids); a store of "auto" is recorded and shown but has
+no effect (LINUX-GAP), and a later owner starts from its own policy. A
+driver that publishes its own policy files (the Intel GPU) claims the policy:
+the generic stores return EBUSY and its group replaces the generic files.
+
 ### 3.5a PCI bus layer of system sleep
 
 ```rust

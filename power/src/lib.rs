@@ -51,6 +51,7 @@ pub mod psci;
 pub mod resume;
 pub mod runtime_pm;
 pub mod runtime_pm_pci;
+pub mod runtime_pm_sysfs;
 pub mod s2idle;
 pub mod service;
 pub mod sleep_request;
@@ -449,6 +450,11 @@ pub fn register_initcalls() {
     //            thermal_sysfs.c:thermal_zone_device_register (6.9 line 344)
     narf_init::register(Stage::Late, "power-sysfs-bridge", || {
         sysfs_bridge::populate_power_supply_and_thermal();
+        InitResult::Ok
+    });
+    // Every PCI function's power/ runtime-PM group (dpm_sysfs_add).
+    narf_init::register(Stage::Late, "power-runtime-sysfs", || {
+        runtime_pm_sysfs::install();
         InitResult::Ok
     });
     #[cfg(target_arch = "x86_64")]

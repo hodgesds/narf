@@ -267,6 +267,7 @@ pub fn register(
 ) -> Arc<DriverPm> {
     let pm = create(name, cap, device, ops, Arc::new(SchedulerEnv));
     DEVICES.lock().push(pm.clone());
+    crate::runtime_pm_sysfs::register(device.addr, &pm.runtime);
     crate::system_pm::register_async_system_pm(name, pm.clone());
     let weak = Arc::downgrade(&pm);
     narf_scheduler::spawn(async move {

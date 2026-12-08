@@ -2456,6 +2456,11 @@ A wakeup-capable function gets Linux's `pm_wakeup_attr_group` in its
 empty line without a wakeup source. `populate_pci_devices` installs the bus
 hook that merges or removes the group when the capability changes later
 (`kobject_remove_attr` removes a text attribute).
+Crates above this one extend each function's node through
+`install_pci_function_hook(fn(&Arc<Kobject>, BusDevice))`: every populate
+runs the hooks per function, and a hook installed later runs once for every
+function already published. `power/` installs the runtime-PM group this way
+(power §3.5: `runtime_status`, `control`, `autosuspend_delay_ms`, …).
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev
