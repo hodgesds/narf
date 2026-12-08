@@ -574,6 +574,16 @@ fn smoke_scheduler_cpu_lifecycle_take_offline() -> TestResult {
         Err(HotPlugError::AuthorityRevoked) => {}
         _ => return TestResult::Fail("revoked lifecycle cap not rejected"),
     }
+
+    // Restore the CPU-3 state this test cycled (#3092): without this,
+    // CPU 3 stays logically offline (CPU_STATES Offline, ONLINE_MASK
+    // clear) into later tests, while the arch SMP bitmap still reports
+    // it online. The kernel-test link order varies between builds, so
+    // whether a restoring test runs after this one is not stable — when
+    // none does, the strand/tmigr smokes pin work to a parked CPU whose
+    // executor never drains it, and the pinned tasks never get a first
+    // poll. The sibling lifecycle tests already restore this way.
+    crate::cpu_lifecycle::__test_reset_online_mask();
     TestResult::Pass
 }
 kernel_test_in!("scheduler", smoke_scheduler_cpu_lifecycle_take_offline);
