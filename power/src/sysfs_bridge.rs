@@ -1290,6 +1290,7 @@ pub fn register_cpufreq_sysfs() {
         }
         register_cpufreq_cpu(&cpu_dir, cpu as u32);
     }
+    crate::cpufreq_extra::try_register();
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────

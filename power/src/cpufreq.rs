@@ -396,6 +396,8 @@ async fn worker(cpu: usize) {
         );
         return;
     }
+    // amd_pstate / acpi_cppc sysfs, once every CPU has read its CAP1.
+    crate::cpufreq_extra::try_register();
     if backend() == Backend::IntelHwp {
         // A successful WRMSR records intent. Read the hardware on its owning
         // CPU once so a low measured rate can be compared to the actual window.
@@ -1117,6 +1119,7 @@ fn seed_amd_cppc_current() -> Result<(), CpuFreqError> {
     let raw = rdmsr_or_gp(MSR_AMD_CPPC_CAP1).map_err(|_| CpuFreqError::CapabilitiesGp)?;
     let caps = CppcCap1(raw);
     validate_window(caps.lowest_perf(), caps.nominal_perf(), caps.highest_perf())?;
+    crate::cpufreq_extra::note_cap1(raw);
     // Linux caches the BIOS-programmed `MSR_AMD_CPPC_REQ` min field as
     // `bios_min_perf` (`msr_init_perf`); the Performance floor is that
     // value when nonzero, else the nominal. A failed read fails seeding,

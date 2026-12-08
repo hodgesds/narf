@@ -1,0 +1,500 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! amd-pstate and ACPI CPPC sysfs beside the cpufreq policies (x86_64):
+//!
+//! - `/sys/devices/system/cpu/amd_pstate/{status,prefcore}` and, per
+//!   policy, `amd_pstate_{max_freq,lowest_nonlinear_freq,highest_perf}`
+//!   plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`
+//!   (Linux `drivers/cpufreq/amd-pstate.c`);
+//! - `/sys/devices/system/cpu/cpuN/acpi_cppc/{highest_perf,lowest_perf,
+//!   nominal_perf,reference_perf,lowest_nonlinear_perf,guaranteed_perf,
+//!   lowest_freq,nominal_freq}` from the processor's `_CPC` (Linux
+//!   `drivers/acpi/cppc_acpi.c`).
+//!
+//! Every value comes from `MSR_AMD_CPPC_CAP1` as each CPU's cpufreq worker
+//! read it on that CPU ([`note_cap1`]), the reference frequency NARF's
+//! cpufreq converts with, and the `_CPC` package. Sysfs readers never read
+//! an MSR or wait for another CPU, so the files register once every online
+//! CPU has reported its CAP1 ([`try_register`]).
+//!
+//! Not offered:
+//! - `boost` and `cpufreq/boost`: NARF has no core-performance-boost
+//!   control to toggle.
+//! - `stats/` (`cpufreq_stats`): Linux has none for amd-pstate or
+//!   intel_pstate (no frequency table); the `_PSS` backend never switches
+//!   P-states yet (`_PCT` programming is pending), so it has no
+//!   transitions to count.
+//! - `acpi_cppc/{feedback_ctrs,wraparound_time}`: both read the delivered
+//!   and reference counters of that CPU at read time.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use narf_aml::{NodeKind, Value};
+use narf_filesystem::sysfs::{
+    get_or_create_child, get_root, kobject_add_attr, kobject_add_fallible_attr, Kobject,
+};
+use narf_filesystem::FsError;
+
+use crate::cppc::{Cap1, MSR_AMD_CPPC_CAP1};
+use crate::cpufreq::{backend, perf_to_khz, Backend};
+
+const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
+
+/// `MSR_AMD_CPPC_CAP1` per CPU, as its owner read it.
+static CAP1: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static CAP1_SEEN: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Record the CAP1 value the running CPU just read (cpufreq seeding).
+pub(crate) fn note_cap1(raw: u64) {
+    let cpu = narf_lib::percpu::current_cpu();
+    if cpu < MAX_CPUS {
+        CAP1[cpu].store(raw, Ordering::Relaxed);
+        CAP1_SEEN[cpu].store(true, Ordering::Release);
+    }
+}
+
+/// `cpu`'s CAP1, once its worker read it.
+pub fn cap1(cpu: usize) -> Option<Cap1> {
+    (cpu < MAX_CPUS && CAP1_SEEN[cpu].load(Ordering::Acquire))
+        .then(|| Cap1(CAP1[cpu].load(Ordering::Relaxed)))
+}
+
+fn online_cpus() -> impl Iterator<Item = usize> {
+    let count = (narf_lib::smp::cpu_count() as usize).min(MAX_CPUS);
+    (0..count).filter(|&cpu| narf_lib::smp::is_online(cpu as u32))
+}
+
+/// `arch/x86/kernel/acpi/cppc.c::amd_detect_prefcore`: preferred cores
+/// exist when two online CPUs report different highest performance.
+/// `None` while an online CPU's CAP1 is unknown.
+pub fn prefcore_detected() -> Option<bool> {
+    let mut first = None;
+    for cpu in online_cpus() {
+        let highest = cap1(cpu)?.highest_perf();
+        match first {
+            None => first = Some(highest),
+            Some(h) if h != highest => return Some(true),
+            Some(_) => {}
+        }
+    }
+    Some(false)
+}
+
+// ── amd_pstate ─────────────────────────────────────────────────────
+
+/// `amd_pstate_show_status`.
+///
+/// LINUX-GAP: read-only. NARF's CPPC backend always runs the firmware's
+/// autonomous selection under EPP (Linux's `active` mode, desired perf 0)
+/// and has no passive/guided mode to switch to. Its `scaling_driver`
+/// still reads `amd-pstate` where Linux's active driver is
+/// `amd-pstate-epp`.
+fn status_show() -> String {
+    String::from("active\n")
+}
+
+/// `prefcore_show` (`str_enabled_disabled`).
+///
+/// LINUX-GAP: this reports the hardware's preferred-core ranking
+/// (`amd_detect_prefcore`); NARF's scheduler does not yet steer work by it
+/// (no ITMT core priorities).
+fn prefcore_show() -> Result<String, FsError> {
+    let detected = prefcore_detected().ok_or(FsError::NoDevice)?;
+    Ok(String::from(if detected {
+        "enabled\n"
+    } else {
+        "disabled\n"
+    }))
+}
+
+fn cap1_of(cpu: usize) -> Result<Cap1, FsError> {
+    cap1(cpu).ok_or(FsError::NoDevice)
+}
+
+/// `perf` in kHz on `cpu`'s nominal-anchored scale (NARF's cpufreq
+/// conversion, so `amd_pstate_max_freq` equals `cpuinfo_max_freq`).
+fn perf_khz(cpu: usize, perf: u8) -> Result<String, FsError> {
+    let cap = cap1_of(cpu)?;
+    let reference = crate::cpu_frequency::reference_khz().ok_or(FsError::NoDevice)?;
+    Ok(format!(
+        "{}\n",
+        perf_to_khz(perf, cap.nominal_perf(), reference)
+    ))
+}
+
+/// Per-policy amd-pstate attributes (`amd_pstate_attr_visibility`).
+pub fn register_policy(policy: &Arc<Kobject>, cpu: usize, prefcore: bool) {
+    kobject_add_fallible_attr(policy, "amd_pstate_max_freq", move || {
+        perf_khz(cpu, cap1_of(cpu)?.highest_perf())
+    });
+    kobject_add_fallible_attr(policy, "amd_pstate_lowest_nonlinear_freq", move || {
+        perf_khz(cpu, cap1_of(cpu)?.lowest_nonlinear_perf())
+    });
+    // LINUX-GAP: Linux reports its boost-ratio numerator here (the shared
+    // highest perf, or a fixed 166/196 on preferred-core parts); NARF
+    // scales each CPU by its own CAP1 highest perf and shows that.
+    kobject_add_fallible_attr(policy, "amd_pstate_highest_perf", move || {
+        Ok(format!("{}\n", cap1_of(cpu)?.highest_perf()))
+    });
+    if prefcore {
+        kobject_add_fallible_attr(policy, "amd_pstate_prefcore_ranking", move || {
+            Ok(format!("{}\n", cap1_of(cpu)?.highest_perf()))
+        });
+        kobject_add_attr(policy, "amd_pstate_hw_prefcore", || {
+            String::from("enabled\n")
+        });
+    }
+}
+
+/// `/sys/devices/system/cpu/amd_pstate/` (`amd_pstate_global_attr_group`).
+pub fn register_global(cpu_dir: &Arc<Kobject>) {
+    let dir = get_or_create_child(cpu_dir, "amd_pstate");
+    kobject_add_attr(&dir, "status", status_show);
+    kobject_add_fallible_attr(&dir, "prefcore", prefcore_show);
+}
+
+// ── acpi_cppc ──────────────────────────────────────────────────────
+
+/// `enum cppc_regs` positions this module reads.
+const HIGHEST_PERF: usize = 0;
+const NOMINAL_PERF: usize = 1;
+const LOW_NON_LINEAR_PERF: usize = 2;
+const LOWEST_PERF: usize = 3;
+const GUARANTEED_PERF: usize = 4;
+const REFERENCE_PERF: usize = 18;
+const LOWEST_FREQ: usize = 19;
+const NOMINAL_FREQ: usize = 20;
+/// Registers kept: up to `NOMINAL_FREQ`.
+const CPC_REGS: usize = NOMINAL_FREQ + 1;
+
+/// ACPI address space ids.
+const SPACE_SYSTEM_MEMORY: u8 = 0;
+const SPACE_FFH: u8 = 0x7f;
+
+/// `struct cpc_reg`: a Generic Register descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpcReg {
+    pub space_id: u8,
+    pub bit_width: u8,
+    pub bit_offset: u8,
+    pub access_width: u8,
+    pub address: u64,
+}
+
+/// `struct cpc_register_resource`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpcEntry {
+    Integer(u64),
+    Register(CpcReg),
+}
+
+impl CpcEntry {
+    /// `CPC_SUPPORTED`.
+    fn supported(self) -> bool {
+        match self {
+            CpcEntry::Integer(v) => v != 0,
+            CpcEntry::Register(reg) => !is_null(reg),
+        }
+    }
+}
+
+/// `IS_NULL_REG`.
+fn is_null(reg: CpcReg) -> bool {
+    reg.space_id == SPACE_SYSTEM_MEMORY
+        && reg.address == 0
+        && reg.bit_width == 0
+        && reg.bit_offset == 0
+        && reg.access_width == 0
+}
+
+/// A decoded `_CPC` (`struct cpc_desc`), registers past `NOMINAL_FREQ`
+/// dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cpc {
+    pub revision: u8,
+    regs: [Option<CpcEntry>; CPC_REGS],
+}
+
+/// `acpi_cppc_processor_probe`'s package checks: NumEntries and Revision
+/// integers, a revision of at least 2 with its exact entry count (a later
+/// revision must be a superset of v4), and each entry an integer or a
+/// 12-byte Generic Register descriptor.
+pub fn decode_cpc(value: &Value) -> Option<Cpc> {
+    let Value::Package(package) = value else {
+        return None;
+    };
+    if package.len() < 2 {
+        return None;
+    }
+    let Value::Integer(num_ent) = package[0] else {
+        return None;
+    };
+    let Value::Integer(revision) = package[1] else {
+        return None;
+    };
+    if num_ent < 2 || num_ent > package.len() as u64 || !(2..=0xff).contains(&revision) {
+        return None;
+    }
+    let mut num_ent = num_ent as usize;
+    match revision {
+        2 if num_ent != 21 => return None,
+        3 if num_ent != 23 => return None,
+        4 if num_ent != 25 => return None,
+        r if r > 4 && num_ent <= 25 => return None,
+        r if r > 4 => num_ent = 25,
+        _ => {}
+    }
+    let mut regs = [None; CPC_REGS];
+    for (i, entry) in package[2..num_ent].iter().enumerate() {
+        let decoded = match entry {
+            Value::Integer(v) => CpcEntry::Integer(*v),
+            Value::Buffer(b) => {
+                // cpc_reg: descriptor 0x82, length 12, then the GAS.
+                if b.len() < 15 || b[0] != 0x82 || u16::from_le_bytes([b[1], b[2]]) != 12 {
+                    return None;
+                }
+                CpcEntry::Register(CpcReg {
+                    space_id: b[3],
+                    bit_width: b[4],
+                    bit_offset: b[5],
+                    access_width: b[6],
+                    address: u64::from_le_bytes(b[7..15].try_into().ok()?),
+                })
+            }
+            _ => return None,
+        };
+        if let Some(slot) = regs.get_mut(i) {
+            *slot = Some(decoded);
+        }
+    }
+    Some(Cpc {
+        revision: revision as u8,
+        regs,
+    })
+}
+
+/// Why a `_CPC` value cannot be shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CppcError {
+    /// `cppc_get_perf_caps`' sanity checks failed (`-EFAULT`).
+    Invalid,
+    /// LINUX-GAP: the register lives where a sysfs read here cannot reach
+    /// (PCC, memory, or an MSR other than the cached CAP1).
+    Unreadable,
+}
+
+/// `cpc_read`: an integer, or an FFH register on `MSR_AMD_CPPC_CAP1`
+/// (`cpc_read_ffh`: the masked, shifted MSR field) from the cached CAP1.
+fn cpc_read(entry: Option<CpcEntry>, cap1: Option<Cap1>) -> Result<u64, CppcError> {
+    match entry.ok_or(CppcError::Unreadable)? {
+        CpcEntry::Integer(v) => Ok(v),
+        CpcEntry::Register(reg)
+            if reg.space_id == SPACE_FFH && reg.address == u64::from(MSR_AMD_CPPC_CAP1) =>
+        {
+            let raw = cap1.ok_or(CppcError::Unreadable)?.0;
+            let width = u32::from(reg.bit_width);
+            let offset = u32::from(reg.bit_offset);
+            if width == 0 || offset + width > 64 {
+                return Err(CppcError::Invalid);
+            }
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            Ok((raw >> offset) & mask)
+        }
+        CpcEntry::Register(_) => Err(CppcError::Unreadable),
+    }
+}
+
+/// `struct cppc_perf_caps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfCaps {
+    pub highest_perf: u64,
+    pub nominal_perf: u64,
+    pub lowest_perf: u64,
+    pub lowest_nonlinear_perf: u64,
+    pub guaranteed_perf: u64,
+    pub reference_perf: u64,
+    pub lowest_freq: u64,
+    pub nominal_freq: u64,
+}
+
+/// `drivers/acpi/cppc_acpi.c::cppc_get_perf_caps`.
+pub fn perf_caps(cpc: &Cpc, cap1: Option<Cap1>) -> Result<PerfCaps, CppcError> {
+    let reg = |i: usize| cpc.regs[i];
+    let high = cpc_read(reg(HIGHEST_PERF), cap1)?;
+    let low = cpc_read(reg(LOWEST_PERF), cap1)?;
+    let nom = cpc_read(reg(NOMINAL_PERF), cap1)?;
+    // An unsupported reference perf is the nominal one.
+    let reference = match reg(REFERENCE_PERF).filter(|e| e.supported()) {
+        Some(entry) => cpc_read(Some(entry), cap1)?,
+        None => nom,
+    };
+    let guaranteed_entry = reg(GUARANTEED_PERF).filter(|e| match e {
+        CpcEntry::Register(r) => !is_null(*r),
+        CpcEntry::Integer(_) => false,
+    });
+    let guaranteed = match guaranteed_entry {
+        Some(entry) => cpc_read(Some(entry), cap1)?,
+        None => 0,
+    };
+    let min_nonlinear = cpc_read(reg(LOW_NON_LINEAR_PERF), cap1)?;
+    let max = u64::from(u32::MAX);
+    if high == 0
+        || low == 0
+        || nom == 0
+        || reference == 0
+        || min_nonlinear == 0
+        || high > max
+        || low > max
+        || guaranteed > max
+        || nom > max
+        || reference > max
+        || min_nonlinear > max
+        || high < min_nonlinear
+        || min_nonlinear < low
+        || (guaranteed_entry.is_some() && (guaranteed < low || guaranteed > high))
+    {
+        return Err(CppcError::Invalid);
+    }
+    let optional = |i: usize| match reg(i).filter(|e| e.supported()) {
+        Some(entry) => cpc_read(Some(entry), cap1),
+        None => Ok(0),
+    };
+    let low_f = optional(LOWEST_FREQ)?;
+    let nom_f = optional(NOMINAL_FREQ)?;
+    if low_f > max
+        || nom_f > max
+        || (low_f != 0
+            && nom_f != 0
+            && (nom_f < low_f || nom < low || (nom_f != low_f && nom == low)))
+    {
+        return Err(CppcError::Invalid);
+    }
+    Ok(PerfCaps {
+        highest_perf: high,
+        nominal_perf: nom,
+        lowest_perf: low,
+        lowest_nonlinear_perf: min_nonlinear,
+        guaranteed_perf: guaranteed,
+        reference_perf: reference,
+        lowest_freq: low_f,
+        nominal_freq: nom_f,
+    })
+}
+
+/// One `struct cppc_perf_caps` member.
+type PerfCapsField = fn(&PerfCaps) -> u64;
+
+/// `cpuN/acpi_cppc/` (`cppc_attrs`, `show_cppc_data`: `"%llu\n"`). The
+/// values are static, so they are resolved now; an invalid table reads
+/// `-EFAULT` as Linux's. Nothing is registered when a register cannot be
+/// read here.
+pub fn register_acpi_cppc(cpu_kobj: &Arc<Kobject>, cpc: &Cpc, cap1: Option<Cap1>) -> bool {
+    let caps = match perf_caps(cpc, cap1) {
+        Err(CppcError::Unreadable) => return false,
+        Err(CppcError::Invalid) => Err(FsError::BadAddress),
+        Ok(caps) => Ok(caps),
+    };
+    let dir = get_or_create_child(cpu_kobj, "acpi_cppc");
+    let fields: [(&'static str, PerfCapsField); 8] = [
+        ("reference_perf", |c| c.reference_perf),
+        ("highest_perf", |c| c.highest_perf),
+        ("lowest_perf", |c| c.lowest_perf),
+        ("lowest_nonlinear_perf", |c| c.lowest_nonlinear_perf),
+        ("guaranteed_perf", |c| c.guaranteed_perf),
+        ("nominal_perf", |c| c.nominal_perf),
+        ("nominal_freq", |c| c.nominal_freq),
+        ("lowest_freq", |c| c.lowest_freq),
+    ];
+    for (name, field) in fields {
+        kobject_add_fallible_attr(&dir, name, move || caps.map(|c| format!("{}\n", field(&c))));
+    }
+    true
+}
+
+/// Each processor object's ACPI path and logical CPU (Processor ProcID
+/// or ACPI0007 `_UID`, through the MADT to the APIC id).
+fn processor_paths() -> Vec<(String, usize)> {
+    let mut nodes = Vec::new();
+    narf_aml::for_each_node_of_kind(NodeKind::Processor, |node| nodes.push(node.clone()));
+    narf_aml::for_each_device(|node| {
+        if narf_aml::device_hid(&node.path).as_deref() == Some("ACPI0007") {
+            nodes.push(node.clone());
+        }
+    });
+    nodes
+        .into_iter()
+        .filter_map(|node| {
+            let uid = match node.processor_id {
+                Some(id) => u32::from(id),
+                None => match narf_aml::eval::strict::evaluate_object(
+                    &format!("{}._UID", node.path),
+                    &[],
+                )
+                .ok()?
+                {
+                    Value::Integer(uid) => u32::try_from(uid).ok()?,
+                    _ => return None,
+                },
+            };
+            let apic = narf_acpi::apic_id_for_processor_uid(uid)?;
+            let cpu = narf_acpi::cpu_of_apic_id(apic)?;
+            Some((node.path, cpu))
+        })
+        .collect()
+}
+
+/// Register everything once the CPPC backend runs and every online CPU
+/// has reported its CAP1 (called after each CPU's cpufreq seeding and from
+/// the cpufreq sysfs registration; the last one to see all CPUs wins).
+pub fn try_register() {
+    if backend() != Backend::AmdCppc || online_cpus().any(|cpu| cap1(cpu).is_none()) {
+        return;
+    }
+    let Some(prefcore) = prefcore_detected() else {
+        return;
+    };
+    if REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let devices = get_or_create_child(&get_root(), "devices");
+    let system = get_or_create_child(&devices, "system");
+    let cpu_dir = get_or_create_child(&system, "cpu");
+    register_global(&cpu_dir);
+    for cpu in online_cpus() {
+        let policy = crate::sysfs_bridge::cpufreq_policy(&cpu_dir, cpu as u32);
+        register_policy(&policy, cpu, prefcore);
+    }
+    for (path, cpu) in processor_paths() {
+        let cpc = narf_aml::eval::strict::evaluate_object(&format!("{path}._CPC"), &[])
+            .ok()
+            .and_then(|value| decode_cpc(&value));
+        if let Some(cpc) = cpc {
+            let cpu_kobj = get_or_create_child(&cpu_dir, &format!("cpu{cpu}"));
+            register_acpi_cppc(&cpu_kobj, &cpc, cap1(cpu));
+        }
+    }
+}
+
+/// Set (or, with `None`, forget) the CAP1 recorded for `cpu`.
+#[doc(hidden)]
+pub fn __set_cap1_for_test(cpu: usize, raw: Option<u64>) {
+    if cpu < MAX_CPUS {
+        CAP1[cpu].store(raw.unwrap_or(0), Ordering::Relaxed);
+        CAP1_SEEN[cpu].store(raw.is_some(), Ordering::Release);
+    }
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "cpufreq_extra_tests.rs"]
+mod tests;

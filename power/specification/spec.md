@@ -274,6 +274,23 @@ fallback has no hardware target setter. Omitted as remainders:
 table), `cpuinfo_avg_freq` / `bios_limit` (no backing), and the `apply_freq_range`
 syscall stub, which is still unwired.
 
+With the `amd-pstate` backend, `cpufreq_extra` adds Linux
+`amd-pstate.c`'s files once every online CPU's worker has read its
+`MSR_AMD_CPPC_CAP1` (`note_cap1`; sysfs readers never read MSRs):
+`/sys/devices/system/cpu/amd_pstate/status` (read-only `active`: NARF
+always runs autonomous EPP selection; `scaling_driver` still reads
+`amd-pstate`) and `prefcore` (`amd_detect_prefcore`: two online CPUs with
+different CAP1 highest perf; the scheduler does not use the ranking yet),
+and per policy `amd_pstate_{max_freq,lowest_nonlinear_freq,highest_perf}`
+plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
+`highest_perf` is the CPU's own CAP1 value, not Linux's boost numerator.
+Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
+lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
+(`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table
+naming other registers registers nothing). Not offered: `boost` (no CPB
+control), `stats/` (no frequency-table transitions), `acpi_cppc/
+{feedback_ctrs,wraparound_time}` (need a read on the CPU itself).
+
 ```rust
 pub struct Opp { pub freq_khz: u32, pub voltage_uv: u32 }
 
