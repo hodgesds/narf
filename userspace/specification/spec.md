@@ -963,6 +963,11 @@ callbacks once per window. Uninspected entries return to the front in their
 original order; delivered level-triggered entries return to the tail. Other
 collectors can process the remaining shared queue concurrently. A wait whose
 task-owned waiter node was never published needs no waiter-lock cleanup.
+A parked wait takes its node off the instance as soon as the sleep ends,
+before it collects and copies out events, as Linux `ep_poll` removes its wait
+entry before `ep_send_events`: an event that arrives while the task copies its
+events out wakes another sleeper, and no return path, a faulting copy-out
+included, leaves the node queued.
 The task's record of a blocking wait's epoll descriptor, which the park
 routing, the stall watchdog and the park census read as "parked in
 `epoll_wait` on this fd", is scoped to the call as Linux's on-stack `ep_poll`

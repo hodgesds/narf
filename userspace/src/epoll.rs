@@ -2711,6 +2711,18 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
     };
 
     loop {
+        // `ep_poll` takes its wait entry off `ep->wq` as soon as the sleep
+        // ends (`ep_autoremove_wake_function` on a wake, `__remove_wait_queue`
+        // after a timeout or signal), before `ep_send_events` harvests and
+        // copies anything out. Do the same before every collection. A node
+        // still eligible while this task copies its events out takes the
+        // single wake a concurrent event owes a sibling sleeping on the same
+        // instance (`wake_one_waiter` selects the queue head), so the sibling
+        // sleeps with that event queued; and a return that skipped teardown,
+        // such as a faulting copy-out, left the node queued after the call.
+        // A fresh call has nothing published, so this is one atomic load; a
+        // legacy-model re-execution finds the node its park published.
+        instance.disarm_user_wait_node(uctx_opt);
         // `maxevents` is validated as a positive `int` above, so the cast
         // back to a count cannot truncate or go negative.
         let ready = instance.collect_ready(task, maxevents as usize);
@@ -2742,7 +2754,6 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                 return;
             }
             restore(task, mask_active);
-            instance.disarm_user_wait_node(uctx_opt);
             ctx.set_return(SyscallReturn::ok(n as u64));
             return;
         }
@@ -2754,7 +2765,6 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                 return;
             }
             Some(d) if d != u64::MAX && narf_scheduler::narf_time::monotonic_ns() >= d => {
-                instance.disarm_user_wait_node(uctx_opt);
                 if let Some(uctx_ptr) = uctx_opt {
                     // SAFETY: `uctx_ptr` is the in-flight task's `UserTaskCtx` from
                     // `CURRENT`, live for this trap; `sleep_deadline_ns` is an
@@ -2788,7 +2798,6 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                             if let Some(h) = crate::signal_delivery_hook() {
                                 let _ = h(ctx, crate::Syscall::EpollWait.raw());
                             }
-                            instance.disarm_user_wait_node(uctx_opt);
                             restore(task, mask_active);
                             // SAFETY: `uctx_ptr` is the in-flight task's
                             // `UserTaskCtx` from `CURRENT`, live for this trap;
@@ -4392,6 +4401,12 @@ mod tests {
         /// the syscall's return and the events it wrote, or `None` if the
         /// call did not complete within the runner's poll bound.
         fn wait(&self, maxevents: usize) -> Option<WaitOutcome> {
+            self.wait_into(None, maxevents)
+        }
+
+        /// [`Self::wait`] writing its events to `events_ptr` instead of a
+        /// fixture buffer (which then reports no events back).
+        fn wait_into(&self, events_ptr: Option<u64>, maxevents: usize) -> Option<WaitOutcome> {
             let tid = self.task.tid;
             let epfd = self.epfd;
             // The reset below is a `kernel-test` scheduler seam, as in
@@ -4417,7 +4432,7 @@ mod tests {
                 let mut ctx = WaitCtx {
                     args: crate::syscall::SyscallArgs {
                         arg0: epfd as u64,
-                        arg1: buf.as_mut_ptr() as u64,
+                        arg1: events_ptr.unwrap_or(buf.as_mut_ptr() as u64),
                         arg2: maxevents as u64,
                         arg3: u64::MAX, // timeout -1: no deadline
                         ..crate::syscall::SyscallArgs::default()
@@ -4431,7 +4446,7 @@ mod tests {
                     sys_epoll_wait(&mut ctx);
                 }
                 let ret = ctx.ret.unwrap_or(SyscallReturn::invalid_op());
-                let n = if ret.status == SyscallReturn::OK {
+                let n = if ret.status == SyscallReturn::OK && events_ptr.is_none() {
                     (ret.value as usize).min(maxevents)
                 } else {
                     0
@@ -4546,4 +4561,71 @@ mod tests {
         "userspace/epoll",
         smoke_epoll_wait_record_ends_with_the_call
     );
+
+    /// `ep_poll` takes its wait entry off the queue before `ep_send_events`
+    /// copies anything out, so no return path can leave it queued. NARF
+    /// detached the node only after a successful copy-out: a copy-out fault
+    /// returned -EFAULT with the node still eligible at the queue head, and
+    /// the next event's single wake went to that stale node instead of a
+    /// task really sleeping on the instance, which slept with the event
+    /// queued. The same eligible node during a successful copy-out lost a
+    /// concurrent event's wake the same way.
+    fn smoke_epoll_wait_detaches_before_copy_out() -> TestResult {
+        // Below the user VA limit, so the events array passes access_ok and
+        // the fault comes from the guarded copy itself (as in the
+        // copy_file_range EFAULT smokes).
+        const UNMAPPED_USER: u64 = 0x0000_0080_0000_0000;
+        const TID: u64 = 0xE9_0A_51_02;
+        const PROBE_FD: i32 = 9;
+        __test_reset();
+        for w in &TEST_WOKE {
+            w.store(false, Ordering::Relaxed);
+        }
+        let Some(fixture) = ParkFixture::new(TID) else {
+            return TestResult::Fail("could not install the epoll fd");
+        };
+        let probe = ParkProbeFile::new(&fixture.task, true);
+        let probe_ops = probe.clone() as Arc<dyn FileOps>;
+        if !fixture
+            .ep
+            .ctl_add(PROBE_FD, &probe_ops, 0, EPOLLIN, 0, &fixture.ep_ops)
+        {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        // Parks with nothing ready, is resumed with its node unselected (as
+        // after a timeout, a signal or the park's own self-wake), collects
+        // the now-ready fd and faults copying it out.
+        let Some((ret, _)) = fixture.wait_into(Some(UNMAPPED_USER), 1) else {
+            return TestResult::Fail("the parked epoll_wait did not complete");
+        };
+        if !probe.resumed.load(Ordering::Acquire) {
+            return TestResult::Fail("epoll_wait returned without parking");
+        }
+        if ret.status != SyscallReturn::OK || ret.value as i64 != -EFAULT {
+            return TestResult::Fail("a faulting copy-out did not return -EFAULT");
+        }
+        let node = &fixture.task.uctx.epoll_wait_node;
+        let stale = node.owner.load(Ordering::Acquire) != 0;
+        // Another task sleeps on the instance; the next event must wake it.
+        let sibling = EpollWaitNode::new();
+        fixture
+            .ep
+            .set_parked_waker(&sibling, &fixture.ep_ops, &test_waker(1));
+        let registration = fixture.ep.inner.lock().interest[&PROBE_FD]
+            .registration
+            .clone();
+        fixture.ep.push_ready(&registration);
+        let sibling_woken = TEST_WOKE[1].load(Ordering::Relaxed);
+        fixture.ep.disarm_wait_node(&sibling);
+        drop(fixture);
+        __test_reset();
+        if stale {
+            return TestResult::Fail("epoll_wait returned -EFAULT with its wait node still queued");
+        }
+        if !sibling_woken {
+            return TestResult::Fail("an event's wake went to a task no longer waiting");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/epoll", smoke_epoll_wait_detaches_before_copy_out);
 }
