@@ -46,9 +46,31 @@
 //! abort (`-EBUSY`), since NARF keeps no wakeup-event count to check.
 //!
 //! Each handler is a `fn() -> Result<(), DeviceSuspendError>`.
-//! Handlers run on the boot CPU with interrupts already gated
-//! (the suspend phase quiesces user CPUs first); they must not
-//! schedule or sleep on the scheduler.
+//! Handlers must not schedule or sleep on the scheduler.
+//!
+//! ## Asynchronous suspend and resume
+//!
+//! With `/sys/power/pm_async` at 1 (the default, `pm_async_enabled`),
+//! the devices whose `power.async_suspend` is set run the suspend, late,
+//! noirq and matching resume phases concurrently (`dpm_async_fn`), each
+//! after the devices it depends on ([`dpm_async`]). The calling CPU
+//! still runs every sync device, in list order. An async device's
+//! callbacks may run on another online CPU, in a helper task. `complete`
+//! stays in order. With `pm_async` at 0, or with no async device
+//! registered, every pass runs in registration order as described above.
+//!
+//! A registration made from a [`narf_bus::driver_match::probe_all`] probe
+//! belongs to the device being probed (`narf_bus::device_link::
+//! probing_device`); [`device_pm_add_device`] names one explicitly. The
+//! first registration of a device is that device's own. Its place in the
+//! device tree is the PCI bridge above it, plus its device links. A later
+//! registration of the same device is a child of the first, like the
+//! class devices a Linux probe creates. `power.async_suspend` of a PCI
+//! function starts set, as `pci_pm_init` sets it, unless a PCI fixup
+//! clears it. `power/async` of the function changes it. A second
+//! registration of a device, and one without a device, are sync unless
+//! [`set_device_pm_async`] says otherwise; that also needs the named parent
+//! of [`set_device_pm_parent`].
 
 extern crate alloc;
 
@@ -233,6 +255,17 @@ const SUSPENDED: u8 = 1 << 2;
 /// device PM. They're identical at the wire level.
 pub type DevicePmError = DeviceSuspendError;
 
+/// Where a registration sits in the device tree.
+#[derive(Clone, Debug, Default)]
+struct Topology {
+    /// The bus devices the callbacks act for.
+    devices: Vec<narf_bus::BusAddr>,
+    /// A registration named as this one's parent.
+    parent: Option<String>,
+    /// [`set_device_pm_async`] for a registration without a bus device.
+    async_opt_in: bool,
+}
+
 /// One driver's suspend/resume handlers. Either the fn-pointer
 /// pair OR the trait object is populated; the fan-out picks
 /// whichever is present (trait wins if both are set — should
@@ -252,6 +285,9 @@ pub struct DevicePmEntry {
     /// `is_noirq_suspended`, shared by every snapshot of this
     /// registration.
     phases: Arc<core::sync::atomic::AtomicU8>,
+    /// Its devices, named parent and async setting; kept when the name
+    /// registers again.
+    topo: Topology,
 }
 impl DevicePmEntry {
     fn run(&self, phase: Phase) -> Result<(), DeviceSuspendError> {
@@ -352,6 +388,7 @@ pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn) {
         ops: None,
         hibernation: None,
         phases: Default::default(),
+        topo: Topology::default(),
     });
 }
 /// [`register_device_pm`] with the driver's own hibernation callbacks
@@ -369,15 +406,26 @@ pub fn register_device_pm_hibernation(
         ops: None,
         hibernation: Some(hibernation),
         phases: Default::default(),
+        topo: Topology::default(),
     });
 }
-fn register_entry(entry: DevicePmEntry) {
+/// Add or replace `entry`. A replaced registration keeps its topology; a
+/// registration made in a probe also acts for the probed device.
+fn register_entry(mut entry: DevicePmEntry) {
+    let probing = narf_bus::device_link::probing_device();
     let mut g = REGISTRY.lock();
-    let name = entry.name.clone();
-    if let Some(slot) = g.iter_mut().find(|e| e.name == name) {
-        *slot = entry;
-    } else {
-        g.push(entry);
+    let slot = g.iter().position(|e| e.name == entry.name);
+    if let Some(i) = slot {
+        entry.topo = core::mem::take(&mut g[i].topo);
+    }
+    if let Some(addr) = probing {
+        if !entry.topo.devices.contains(&addr) {
+            entry.topo.devices.push(addr);
+        }
+    }
+    match slot {
+        Some(i) => g[i] = entry,
+        None => g.push(entry),
     }
 }
 
@@ -390,7 +438,6 @@ fn register_entry(entry: DevicePmEntry) {
 /// fan-out clones a fresh `Arc` before invoking the callback so
 /// the registry lock isn't held across the device call.
 pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>) {
-    let mut g = REGISTRY.lock();
     // Stub fn-pointers that should never be called — the trait
     // takes precedence in the fan-out.
     fn unreachable_suspend() -> Result<(), DeviceSuspendError> {
@@ -399,19 +446,82 @@ pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>) {
     fn unreachable_resume() -> Result<(), DeviceSuspendError> {
         Err(DeviceSuspendError::DriverError)
     }
-    let entry = DevicePmEntry {
+    register_entry(DevicePmEntry {
         name: String::from(name),
         suspend: unreachable_suspend,
         resume: unreachable_resume,
         ops: Some(ops),
         hibernation: None,
         phases: Default::default(),
-    };
-    if let Some(slot) = g.iter_mut().find(|e| e.name == name) {
-        *slot = entry;
-    } else {
-        g.push(entry);
+        topo: Topology::default(),
+    });
+}
+
+/// Apply `f` to the registration `name`; `false` when there is none.
+fn with_topology(name: &str, f: impl FnOnce(&mut Topology)) -> bool {
+    match REGISTRY.lock().iter_mut().find(|e| e.name == name) {
+        Some(entry) => {
+            f(&mut entry.topo);
+            true
+        }
+        None => false,
     }
+}
+
+/// Make registration `name` act for the bus device `addr` too, for a
+/// driver that registers outside its probe. `false` without such a
+/// registration.
+pub fn device_pm_add_device(name: &str, addr: narf_bus::BusAddr) -> bool {
+    with_topology(name, |t| {
+        if !t.devices.contains(&addr) {
+            t.devices.push(addr);
+        }
+    })
+}
+
+/// Name registration `parent` as the parent of registration `name`
+/// (`dev->parent`): `name` suspends before it and resumes after it. For a
+/// registration whose device is not a bus device NARF enumerates, such as a
+/// USB function whose parent is its host controller's registration.
+pub fn set_device_pm_parent(name: &str, parent: &str) -> bool {
+    let parent = String::from(parent);
+    with_topology(name, |t| t.parent = Some(parent))
+}
+
+/// `device_enable_async_suspend` / `device_disable_async_suspend` for a
+/// registration without a bus device. It takes effect only with a parent
+/// from [`set_device_pm_parent`], since an async device needs a known place.
+pub fn set_device_pm_async(name: &str, enable: bool) -> bool {
+    with_topology(name, |t| t.async_opt_in = enable)
+}
+
+/// `power.async_suspend` changes made through `power/async`.
+static ASYNC_SUSPEND: IrqSafeSpinLock<Vec<(narf_bus::BusAddr, bool)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+/// `device_async_suspend_enabled(dev)` for a bus device: what
+/// `power/async` last set, else the bus default. PCI functions start async
+/// (`pci_pm_init` calls `device_enable_async_suspend`) unless a fixup
+/// cleared it (`quirk_jmicron_async_suspend`); other devices do not.
+pub fn device_async_suspend_enabled(addr: narf_bus::BusAddr) -> bool {
+    if let Some(&(_, on)) = ASYNC_SUSPEND.lock().iter().find(|(a, _)| *a == addr) {
+        return on;
+    }
+    matches!(addr, narf_bus::BusAddr::Pcie(_))
+        && !narf_bus::device_link::async_suspend_quirked(addr)
+}
+
+/// `device_enable_async_suspend` (`enable`) or
+/// `device_disable_async_suspend` for a bus device.
+pub fn device_set_async_suspend(addr: narf_bus::BusAddr, enable: bool) {
+    let mut table = ASYNC_SUSPEND.lock();
+    table.retain(|(a, _)| *a != addr);
+    table.push((addr, enable));
+}
+
+#[doc(hidden)]
+pub fn __forget_async_suspend_for_test(addr: narf_bus::BusAddr) {
+    ASYNC_SUSPEND.lock().retain(|(a, _)| *a != addr);
 }
 
 /// Snapshot of the registry — primarily for diagnostics / the
@@ -571,6 +681,11 @@ fn suspend_phase(
 }
 
 fn suspend_transition(t: Transition) -> FanoutReport {
+    if crate::pm_sync::pm_async_enabled() != 0 {
+        if let Some(report) = dpm_async::suspend_transition(t) {
+            return report;
+        }
+    }
     let snap = REGISTRY.lock().clone();
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(snap.len()),
@@ -639,6 +754,11 @@ fn suspend_transition(t: Transition) -> FanoutReport {
 }
 
 fn resume_transition(t: Transition) -> FanoutReport {
+    if crate::pm_sync::pm_async_enabled() != 0 {
+        if let Some(report) = dpm_async::resume_transition(t) {
+            return report;
+        }
+    }
     let snap = REGISTRY.lock().clone();
     let mut report = FanoutReport {
         outcomes: Vec::with_capacity(snap.len()),
@@ -682,6 +802,13 @@ pub fn resume_all_devices() -> FanoutReport {
 pub fn __reset_for_test() {
     REGISTRY.lock().clear();
 }
+
+#[path = "dpm_async.rs"]
+mod dpm_async;
+
+#[cfg(feature = "kernel-test")]
+#[path = "dpm_async_tests.rs"]
+mod dpm_async_tests;
 
 /// Temporarily isolate a synchronous smoke from probe-owned PM registrations.
 /// Restores the original entries, their order and retained operations on every

@@ -525,6 +525,11 @@ pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
 pub fn register_device_pm_hibernation(name: &str, suspend: PmFn, resume: PmFn, h: HibernationFns);
 pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>);
+pub fn device_pm_add_device(name: &str, addr: BusAddr) -> bool;   // registration acts for addr
+pub fn set_device_pm_parent(name: &str, parent: &str) -> bool;    // dev->parent by name
+pub fn set_device_pm_async(name: &str, enable: bool) -> bool;     // async for a named-parent entry
+pub fn device_async_suspend_enabled(addr: BusAddr) -> bool;       // power.async_suspend
+pub fn device_set_async_suspend(addr: BusAddr, enable: bool);     // device_{en,dis}able_async_suspend
 pub fn suspend_all_devices() -> FanoutReport;   // reverse registration order
 pub fn resume_all_devices() -> FanoutReport;    // forward
 pub fn freeze_all_devices() -> FanoutReport;    // reverse
@@ -559,6 +564,36 @@ whose suspend failed is never resumed: its driver undoes its own failed
 suspend. A report has one outcome per device whose callbacks ran: the first
 error of any of its phases. `device_suspend`'s `pm_wakeup_pending()` abort
 is not modelled.
+
+Asynchronous suspend (`dpm_async`, `pm_async_enabled()` at 1, the default):
+a registration made while `narf_bus::driver_match::probe_all` probes a
+device (`narf_bus::device_link::probing_device`), or named by
+`device_pm_add_device`, acts for that bus device. The first registration of
+a device is its own: its parent is the registration of the nearest PCI
+bridge above it, and its device links' suppliers (`narf_bus::device_link`)
+come before it too. A later registration of the same device is the first's
+child. `set_device_pm_parent` names a parent for any registration. Each
+transition orders the registrations into a `dpm_list` (superiors first,
+registration order otherwise; a cycle drops its open edges). A registration
+is async when it is the first of each of its devices and every such
+device's `power.async_suspend` is set. That flag starts set for PCI
+functions (`pci_pm_init`) unless `quirk_jmicron_async_suspend` cleared it,
+and is clear for other devices; the function's `power/async` changes it. A
+registration with no device is async only through `set_device_pm_async` and
+a named parent. In each suspend, late, noirq and matching resume phase,
+async devices run once their subordinates (suspend: children, consumers,
+`dpm_wait_for_subordinate`) or superiors (resume: parent, suppliers,
+`dpm_wait_for_superior`) are done. They run on the calling CPU and on helper
+tasks pinned to up to 8 other online CPUs. Sync devices run on the calling
+CPU in list order. A registration of unknown place (no device, no named
+parent) is a barrier: every async registration before it in the list is its
+superior and every one after it its subordinate, so registration order
+still holds between them. A failing suspend callback sets the phase's
+`async_error`: devices not yet started skip their callback, the walk stops,
+and the callbacks in flight are waited for. Resume phases record failures
+and go on. Reports list outcomes in completion order. `complete` stays
+in order. With `pm_async` at 0, or with no async registration, every phase
+is the in-order walk above.
 
 `system_pm::AsyncSystemPm` is the interrupt-live bracket around the
 synchronous `device_pm::DevicePmOps` fan-out. Registration is parent → child;
@@ -890,9 +925,8 @@ below `minimum_image_size`; the reserve also widens the copy margin),
 `sync_on_suspend` (`pm_sync::pm_sleep_fs_sync`: one `sync_all` task, the
 `pm_fs_sync_work`, waited for with a pending-wakeup check every 5 jiffies,
 `-EBUSY` → `Aborted`; run by `suspend_async` / `suspend_to_idle_async` when
-set and by `hibernate` always) and `pm_async` (stored, `pm_async=off`;
-no device opts into async suspend: the registry has no parent/child links
-to order concurrent callbacks by). Not offered for want of backing:
+set and by `hibernate` always) and `pm_async` (`pm_async=off`; gates the
+asynchronous `device_pm` phases above). Not offered for want of backing:
 `pm_test`.
 
 ```rust
@@ -1694,8 +1728,11 @@ drivers/base/power/sysfs.c (`pm_runtime_attr_group` plus the
 `CONFIG_PM_ADVANCED_DEBUG` files): `runtime_status`, `control` (rw),
 `runtime_active_time`, `runtime_suspended_time`, `autosuspend_delay_ms`
 (rw; EIO without autosuspend), `runtime_usage`, `runtime_active_kids`,
-`runtime_enabled` and `async` (always "disabled": `device_pm` has no async
-phase, so "enabled" is EOPNOTSUPP). Formats and store parsing are Linux's.
+`runtime_enabled` and `async`. A PCI function's `async` is its
+`device_pm::device_async_suspend_enabled` ("enabled" / "disabled", stores
+`device_set_async_suspend`, `-EINVAL` otherwise). A group for an owner
+without a bus device reads "disabled" and refuses "enabled" with
+EOPNOTSUPP. Formats and store parsing are Linux's.
 
 ```rust
 pub trait RuntimePmSysfs { fn sysfs_state(&self) -> RpmSysfsState;

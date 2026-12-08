@@ -51,17 +51,9 @@ pub fn set_sync_on_suspend(enabled: bool) {
 }
 
 /// `pm_async_enabled` (`pm_async=off` on the command line clears it).
-///
-/// LINUX-GAP: the switch is kept and shown but gates nothing. Linux
-/// suspends a device asynchronously only when it opted in
-/// (`dev->power.async_suspend`, `device_enable_async_suspend`) and orders
-/// that work by the device tree and device links (`dpm_wait_for_superior`,
-/// `dpm_wait_for_subordinate`). NARF's device-PM registry
-/// ([`crate::device_pm`]) is a flat registration-ordered list of callbacks
-/// that run on the boot CPU with interrupts gated and must not sleep; it
-/// has no parent/child or supplier links to order concurrent callbacks by,
-/// so no device is async and every pass runs in order, which is what Linux
-/// does with this switch at either value for devices that did not opt in.
+/// While it is 1, the device-PM fan-out ([`crate::device_pm`]) runs the
+/// devices with `power.async_suspend` set concurrently, ordered by their
+/// parents and device links; at 0 every device runs in list order.
 pub fn pm_async_enabled() -> u32 {
     match PM_ASYNC.load(Ordering::Acquire) {
         u32::MAX => u32::from(narf_boot::args().value("pm_async") != Some("off")),
@@ -72,6 +64,18 @@ pub fn pm_async_enabled() -> u32 {
 /// `pm_async_store`'s update (0 or 1).
 pub fn set_pm_async(value: u32) {
     PM_ASYNC.store(value.min(1), Ordering::Release);
+}
+
+/// The stored switch (the command-line sentinel included), for tests
+/// that change it and put it back.
+#[doc(hidden)]
+pub fn __pm_async_raw() -> u32 {
+    PM_ASYNC.load(Ordering::Acquire)
+}
+
+#[doc(hidden)]
+pub fn __set_pm_async_raw(raw: u32) {
+    PM_ASYNC.store(raw, Ordering::Release);
 }
 
 /// Syncs queued or running (`pm_fs_sync_count`), for tests.
