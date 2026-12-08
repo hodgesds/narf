@@ -2601,6 +2601,11 @@ mirrors them and `rcu_normal_after_boot` read-only.
 vector that has `/proc/irq/<n>/` and is added and removed with it, from
 interrupts §3's `irq_desc::describe`. `/proc/interrupts` prints the same
 chip, hwirq, flow and actions after each line's counts (`irq_seq_show`).
+`/sys/devices/system/clocksource/clocksource0/` carries `current_clocksource`
+(0644; a store is `sysfs_get_uname`, `EINVAL` when empty or ≥ 32 bytes, then
+records the override), `available_clocksource` (names each followed by a
+space, then `\n`) and `unbind_clocksource` (0200; `ENODEV` / `EBUSY`), over
+time §3.3's `narf_time::clocksource`. No `clockevents` subsystem is projected.
 `profiling`, `kexec_loaded`, `kexec_crash_loaded`, `vmcoreinfo` and
 `uevent_helper` are absent, as on a Linux built without `CONFIG_PROFILING`,
 `CONFIG_KEXEC_CORE`, `CONFIG_VMCORE_INFO` and `CONFIG_UEVENT_HELPER`.
