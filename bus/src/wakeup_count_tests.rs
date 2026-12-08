@@ -79,3 +79,85 @@ fn smoke_bus_wakeup_count_save_and_pending() -> TestResult {
     }
 }
 kernel_test_in!("bus/wakeup_count", smoke_bus_wakeup_count_save_and_pending);
+
+struct Counter(core::sync::atomic::AtomicUsize);
+impl alloc::task::Wake for Counter {
+    fn wake(self: alloc::sync::Arc<Self>) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+    fn wake_by_ref(self: &alloc::sync::Arc<Self>) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `pm_get_wakeup_count(&count, true)`'s wait: a reader registered on
+/// `wakeup_count_wait_queue` while an event is in progress is woken when
+/// the source deactivates, and then finds no event in progress.
+fn smoke_bus_wakeup_count_wait_wakes_on_deactivate() -> TestResult {
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let addr = crate::addr::PcieAddr::new(0x7f45, 0, 1, 0);
+    let dev = crate::BusDevice {
+        addr: crate::addr::BusAddr::Pcie(addr),
+        id: crate::DeviceId {
+            vendor: 0x1d6a,
+            device: 0x04c0,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: crate::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+    };
+    let cap = Cap::<crate::BusDeviceCap, Write>::bootstrap();
+    let saved_sysfs = wakeup::__test_swap_sysfs_hook(None);
+    let saved_class = wakeup::__test_swap_class_hook(None);
+    let count = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = core::task::Waker::from(count.clone());
+    const ID: u64 = 0x7f45_0001;
+    let r = (|| {
+        if wakeup::device_init_wakeup(&cap, &dev, true).is_err() {
+            return Err("could not attach a wakeup source");
+        }
+        if !pm_get_wakeup_count().1 {
+            // Another source is mid-event; the wake cannot be pinned.
+            return Ok(());
+        }
+        // A 10 s event stays in progress for the whole test.
+        wakeup::pm_wakeup_event(&dev, 10_000);
+        if pm_get_wakeup_count().1 {
+            return Err("an event with a running timer must be in progress");
+        }
+        let before = crate::wakeup_count::waiter_count();
+        crate::wakeup_count::arm_wait(ID, &waker);
+        if crate::wakeup_count::waiter_count() != before + 1 {
+            return Err("arm_wait must register on the wait queue");
+        }
+        // Detaching relaxes the active source (wakeup_source_destroy →
+        // __pm_relax → wakeup_source_deactivate → wake_up).
+        if wakeup::device_init_wakeup(&cap, &dev, false).is_err() {
+            return Err("could not detach the wakeup source");
+        }
+        if count.0.load(Ordering::SeqCst) == 0 {
+            return Err("the deactivation did not wake the waiter");
+        }
+        if !pm_get_wakeup_count().1 {
+            return Err("no event may be in progress after the deactivation");
+        }
+        Ok(())
+    })();
+    crate::wakeup_count::disarm_wait(ID);
+    let _ = wakeup::device_init_wakeup(&cap, &dev, false);
+    wakeup::__test_swap_class_hook(saved_class);
+    wakeup::__test_swap_sysfs_hook(saved_sysfs);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "bus/wakeup_count",
+    smoke_bus_wakeup_count_wait_wakes_on_deactivate
+);

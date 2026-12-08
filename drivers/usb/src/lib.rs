@@ -14,6 +14,9 @@ pub mod attach;
 pub mod ax88179;
 pub mod bluetooth_hooks;
 mod boot_root;
+pub mod bos;
+#[cfg(feature = "kernel-test")]
+mod bos_tests;
 pub mod bulk;
 pub mod ccid;
 pub mod cdc;
@@ -48,6 +51,10 @@ pub mod uas;
 pub mod uhci;
 pub mod usb_authorization;
 pub mod usb_power;
+pub mod usb_quirks;
+mod usb_quirks_table;
+#[cfg(feature = "kernel-test")]
+mod usb_quirks_tests;
 pub mod usb_sysfs;
 pub mod usb_sysfs_ext;
 #[cfg(feature = "kernel-test")]
@@ -102,7 +109,6 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Late, "usb-sysfs-root-hubs", || {
-        usb_authorization::register_module_params();
         if usb_sysfs::publish_all_root_hubs() == 0 {
             InitResult::NotPresent
         } else {
@@ -223,6 +229,15 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "usb-xpad", || {
         xpad::register_initcalls();
+        InitResult::Ok
+    });
+    // `/sys/module/usbcore/parameters/*`, before any controller probes:
+    // registering a built-in parameter applies its `usbcore.<name>=` from
+    // the kernel command line, which Linux's boot-time `parse_args` has
+    // done before usbcore initialises.
+    narf_init::register(Stage::Subsys, "usbcore-params", || {
+        usb_authorization::register_module_params();
+        usb_quirks::register_module_param();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "xhci", || {

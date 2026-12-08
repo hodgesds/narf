@@ -35,7 +35,7 @@
 use core::cell::UnsafeCell;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 
 use narf_lib::percpu::MAX_CPUS;
@@ -729,6 +729,140 @@ pub fn sync_blocking() {
 /// `u64::MAX` waits indefinitely.
 #[must_use = "false means the grace period did NOT elapse"]
 pub fn sync_until(deadline_ns: u64) -> bool {
+    // `synchronize_rcu`: `if (rcu_gp_is_expedited()) synchronize_rcu_expedited();`
+    // (which itself falls back when `rcu_gp_is_normal()`).
+    wait_grace_period(deadline_ns, crate::gp_mode::take_expedited_path(false))
+}
+
+/// [`sync_until`] on the expedited path (`synchronize_rcu_expedited`):
+/// every CPU still behind the new epoch is interrupted and asked to reach
+/// a quiescent point now ([`set_expedite_kick`]), rather than left to get
+/// there at its own pace. Falls back to the normal path while
+/// `rcu_normal` is set (`rcu_gp_is_normal()`).
+#[must_use = "false means the grace period did NOT elapse"]
+pub fn sync_expedited_until(deadline_ns: u64) -> bool {
+    wait_grace_period(deadline_ns, crate::gp_mode::take_expedited_path(true))
+}
+
+// ── Expedited grace periods ─────────────────────────────────────────
+//
+// Linux `synchronize_rcu_expedited` IPIs every CPU that has not yet passed
+// a quiescent state (`sync_rcu_exp_select_cpus` → `rcu_exp_handler`). For a
+// CPU that is not in an RCU read-side critical section the non-preemptible
+// handler cannot report a quiescent state from the interrupt either; it
+// sets `need_resched` so the CPU's next context switch reports one
+// (`set_tsk_need_resched(current); set_preempt_need_resched();`).
+//
+// NARF does the same: [`expedite_kick`] marks each lagging CPU and pokes it
+// through the interrupt the boot path installed ([`set_expedite_kick`]);
+// the target's handler consumes the mark ([`take_expedite_request`]) and
+// requests a reschedule, so its executor gets the CPU back at the next
+// preemption point and reports quiescence at the next cooperative poll
+// boundary, instead of whenever the running task happens to yield. A
+// halted CPU in a non-idle wait is woken to re-check.
+//
+// LINUX-GAP: the handler does not report a quiescent state directly when
+// it interrupted user mode or idle, as `rcu_exp_handler` does: an idle CPU
+// is already out of the census, and in NARF user code can run inside a
+// nested executor round whose outer kernel frame may hold raw RCU
+// pointers (rcu/ §3.7), which an interrupt cannot see.
+
+/// Installed by `narf-interrupts`: interrupt every CPU in the mask.
+static EXPEDITE_KICK: AtomicUsize = AtomicUsize::new(0);
+
+/// Per CPU: an expedited grace period is waiting for this CPU.
+static EXPEDITE_REQUESTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// Expedited grace periods started (each kicks its lagging CPUs once, then
+/// every [`EXPEDITE_REKICK_NS`] while any lags).
+static EXPEDITED_GPS: AtomicU64 = AtomicU64::new(0);
+
+/// How often an expedited wait re-interrupts CPUs that are still behind.
+pub const EXPEDITE_REKICK_NS: u64 = 1_000_000;
+
+/// Wire the "interrupt these CPUs" primitive for expedited grace periods.
+/// Called once by the interrupt bring-up; until then the expedited path
+/// still marks lagging CPUs but cannot interrupt them.
+pub fn set_expedite_kick(f: fn(cpu_mask: u64)) {
+    EXPEDITE_KICK.store(f as usize, Ordering::Release);
+}
+
+/// Target side, from the kick's interrupt handler: whether an expedited
+/// grace period asked this CPU for a quiescent state (consumed). The
+/// caller requests a reschedule when it returns `true`. One relaxed load
+/// when nothing is pending.
+#[inline]
+pub fn take_expedite_request() -> bool {
+    let cpu = census_cpu();
+    EXPEDITE_REQUESTED[cpu].load(Ordering::Relaxed)
+        && EXPEDITE_REQUESTED[cpu].swap(false, Ordering::AcqRel)
+}
+
+/// Expedited grace periods started since boot.
+pub fn expedited_gp_count() -> u64 {
+    EXPEDITED_GPS.load(Ordering::Relaxed)
+}
+
+/// Test-only: replace the kick hook (`None` uninstalls it) and return the
+/// previous one.
+#[doc(hidden)]
+pub fn __swap_expedite_kick_for_test(f: Option<fn(u64)>) -> Option<fn(u64)> {
+    let old = EXPEDITE_KICK.swap(f.map_or(0, |f| f as usize), Ordering::AcqRel);
+    // SAFETY: only `fn(u64)` values are stored in this cell.
+    (old != 0).then(|| unsafe { core::mem::transmute::<usize, fn(u64)>(old) })
+}
+
+/// Test-only: an expedited request is pending for `cpu`; `clear` consumes it.
+#[doc(hidden)]
+pub fn __test_expedite_requested(cpu: usize, clear: bool) -> bool {
+    let Some(r) = EXPEDITE_REQUESTED.get(cpu) else {
+        return false;
+    };
+    if clear {
+        r.swap(false, Ordering::AcqRel)
+    } else {
+        r.load(Ordering::Acquire)
+    }
+}
+
+/// Test-only: overwrite an OFFLINE CPU's census word, so a smoke can make
+/// it lag a grace period (and restore the inactive sentinel after).
+/// Refuses an online CPU, whose word belongs to its own executor.
+#[doc(hidden)]
+pub fn __test_set_offline_cpu_quiescent(cpu: usize, epoch: u64) -> bool {
+    if cpu >= MAX_CPUS || narf_lib::smp::is_online(cpu as u32) {
+        return false;
+    }
+    CPUS[cpu].last_quiescent.store(epoch, Ordering::SeqCst);
+    true
+}
+
+/// Mark and interrupt every other CPU still behind `target`. Returns the
+/// mask kicked.
+fn expedite_kick(target: u64) -> u64 {
+    // Pairs with the fence in `exit_idle`, as in `all_cpus_past`.
+    fence(Ordering::SeqCst);
+    let me = census_cpu();
+    let mut mask = 0u64;
+    for (cpu, c) in CPUS.iter().enumerate().take(64) {
+        if cpu != me && c.last_quiescent.load(Ordering::Acquire) < target {
+            EXPEDITE_REQUESTED[cpu].store(true, Ordering::Release);
+            mask |= 1u64 << cpu;
+        }
+    }
+    if mask != 0 {
+        let f = EXPEDITE_KICK.load(Ordering::Acquire);
+        if f != 0 {
+            // SAFETY: only `set_expedite_kick` stores this cell, from a
+            // `fn(u64)`.
+            let f: fn(u64) = unsafe { core::mem::transmute(f) };
+            f(mask);
+        }
+    }
+    mask
+}
+
+fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
     let cell = this_cpu();
 
     // A caller inside its own read critical section can never satisfy the
@@ -750,6 +884,10 @@ pub fn sync_until(deadline_ns: u64) -> bool {
     let target = GLOBAL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     let started_ns = narf_time::monotonic_ns();
     let mut warned = false;
+    let mut next_kick_ns = started_ns;
+    if expedited {
+        EXPEDITED_GPS.fetch_add(1, Ordering::Relaxed);
+    }
     loop {
         // This CPU's own quiescent state is ours to declare; peers reach
         // theirs at their executor poll boundaries.
@@ -759,6 +897,10 @@ pub fn sync_until(deadline_ns: u64) -> bool {
         }
 
         let now = narf_time::monotonic_ns();
+        if expedited && now >= next_kick_ns {
+            expedite_kick(target);
+            next_kick_ns = now.saturating_add(EXPEDITE_REKICK_NS);
+        }
         if !warned && now.saturating_sub(started_ns) >= STALL_WARN_NS {
             warned = true;
             let mut stalled = stalled_cpu_mask(now, STALL_WARN_NS);
@@ -816,12 +958,23 @@ impl SyncFuture {
     }
 }
 
+/// `synchronize_rcu` from a future: kick the lagging CPUs once when the
+/// expedited path is selected, as [`sync_until`] does.
+fn publish_async_target() -> u64 {
+    let target = GLOBAL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    if crate::gp_mode::take_expedited_path(false) {
+        EXPEDITED_GPS.fetch_add(1, Ordering::Relaxed);
+        expedite_kick(target);
+    }
+    target
+}
+
 impl Future for SyncFuture {
     type Output = ();
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
         if !this.published {
-            this.target = GLOBAL_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+            this.target = publish_async_target();
             this.published = true;
         }
         // Outer poll itself is a quiescent moment on this CPU.

@@ -1846,6 +1846,70 @@ fn smoke_abi_fsx_exec_secureexec_decision() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_exec_secureexec_decision);
 
+/// An exec honours the file's `security.capability` (`get_file_caps` →
+/// `bprm_caps_from_vfs_caps`): a non-root caller running a `cap_net_raw+ep`
+/// binary gets exactly that capability permitted and effective, and the
+/// exec is secure (`effective` with a non-root real uid).
+/// `/sys/kernel/fscaps` reports the switch.
+fn smoke_abi_fsx_exec_file_capabilities() -> TestResult {
+    const CALLER: u32 = 1710;
+    const CAP_NET_RAW: u64 = 1 << 13;
+    with_memfs("/abi-fcaps", "abi-fcaps", &[("prog", b"\x7fELF")], || {
+        let task = crate::handlers::current_task_id();
+        let path = "/abi-fcaps/prog";
+        let cpath = b"/abi-fcaps/prog\0";
+        let name = b"security.capability\0";
+        let set = |value: &[u8]| {
+            call(
+                Syscall::Setxattr.raw(),
+                SyscallArgs {
+                    arg0: cpath.as_ptr() as u64,
+                    arg1: name.as_ptr() as u64,
+                    arg2: value.as_ptr() as u64,
+                    arg3: value.len() as u64,
+                    arg4: 0,
+                    ..Default::default()
+                },
+            )
+        };
+        // VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE, permitted = CAP_NET_RAW.
+        let mut value = [0u8; 20];
+        value[0..4].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+        value[4..8].copy_from_slice(&(CAP_NET_RAW as u32).to_le_bytes());
+        stage_root_owned(cpath, 0o755)?;
+        if set(&value) != Some(0) {
+            creds_reset();
+            return Err("setting security.capability failed");
+        }
+        drop_to(CALLER, CALLER)?;
+        let secure = crate::handlers::__test_exec_credentials_result(task, path);
+        let permitted = crate::handlers::__test_caps_permitted(task);
+        creds_reset();
+        match secure {
+            Ok(true) => {}
+            Ok(false) => return Err("an exec gaining file capabilities was not AT_SECURE"),
+            Err(_) => return Err("an exec with a valid security.capability failed"),
+        }
+        if permitted != CAP_NET_RAW {
+            return Err("the exec did not grant exactly the file's permitted set");
+        }
+        drop_to(CALLER, CALLER)?;
+        let (_, _, _, effective) = crate::handlers::__test_bprm_fill_uid(task, path);
+        creds_reset();
+        if effective != CAP_NET_RAW {
+            return Err("the effective bit did not raise the granted capability");
+        }
+        let fscaps = narf_filesystem::sysfs::get_root()
+            .get_child("kernel")
+            .and_then(|k| k.attr_show("fscaps"));
+        if fscaps.as_deref() != Some("1\n") {
+            return Err("/sys/kernel/fscaps is not \"1\\n\"");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_exec_file_capabilities);
+
 /// A traced task gains nothing from a set-user-ID binary unless its tracer
 /// holds CAP_SYS_PTRACE (`cap_bprm_creds_from_file`'s
 /// `!ptracer_capable(current, new->user_ns)` downgrade: without CAP_SETUID

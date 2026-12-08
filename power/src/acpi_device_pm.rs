@@ -1531,6 +1531,16 @@ impl AcpiPm {
         !targets.is_empty()
     }
 
+    /// Whether the GPE has a notify list: a scanned device whose valid
+    /// `_PRW` names this FADT GPE (`acpi_setup_gpe_for_wake` sets ACPICA's
+    /// `ACPI_GPE_DISPATCH_NOTIFY`).
+    pub fn gpe_has_notify(&self, gpe: u32) -> bool {
+        self.devices.lock().iter().any(|d| {
+            d.wakeup()
+                .is_some_and(|w| w.valid && w.gpe_device.is_none() && w.gpe == gpe)
+        })
+    }
+
     // ── wakeup.c / sleep.c ────────────────────────────────────────────
 
     fn wakeup_devices(&self, sleep_state: u8) -> Vec<(Arc<AcpiDevice>, u32)> {
@@ -1637,6 +1647,12 @@ pub fn acpi_ev_implicit_notify(gpe: u32) -> bool {
     FIRMWARE
         .get()
         .is_some_and(|pm| pm.acpi_ev_implicit_notify(gpe))
+}
+
+/// [`AcpiPm::gpe_has_notify`] for the firmware's devices; `false` before
+/// any ACPI device was scanned.
+pub fn gpe_has_notify(gpe: u32) -> bool {
+    FIRMWARE.get().is_some_and(|pm| pm.gpe_has_notify(gpe))
 }
 
 /// `acpi_power_off`: `acpi_enter_sleep_state(ACPI_STATE_S5)` with the

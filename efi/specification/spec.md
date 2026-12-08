@@ -40,10 +40,13 @@ UEFI Runtime Services + variable + time codecs.
   `0x56524553544E5552`.
 - `runtime::{install, is_available, get_time, get_variable,
   get_variable_with_attributes, get_next_variable, list_variables,
-  set_variable, query_variable_info, reset_system,
+  set_variable, query_variable_info, reset_system, try_reset_system,
   set_virtual_address_map, validate_table, EfiMemoryDescriptor,
   EFI_ABORTED}`
   provides the validated and allocation-bounded dispatch surface.
+  `try_reset_system` returns when the runtime is absent or the firmware
+  call comes back (Linux `efi_reboot`), so a restart chain can go on;
+  `reset_system` spins instead.
   The runtime is live on EFI boots: the boot path preserves the
   final EFI memory map (Multiboot2 tag 17 on x86_64, the
   `linux,uefi-*` `/chosen` properties on aarch64), the frame

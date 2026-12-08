@@ -269,8 +269,8 @@ pub fn device_may_wakeup(device: &BusDevice) -> bool {
 
 /// `struct wakeup_source`'s statistics (`drivers/base/power/wakeup.c`),
 /// attached while the device may wake (`device_wakeup_attach`). Times are
-/// monotonic nanoseconds; the `pm_wakeup_timer_fn` expiry is evaluated
-/// lazily, at the next event or read.
+/// monotonic nanoseconds; the `pm_wakeup_timer_fn` expiry is evaluated at
+/// the next event or read, or when the shared expiry timer fires.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WakeupStats {
     pub event_count: u64,
@@ -302,8 +302,11 @@ impl WakeupStats {
             return;
         }
         self.active = false;
-        // wakeup_source_deactivate: one more registered event.
+        // wakeup_source_deactivate: one more registered event, and the
+        // wakeup_count readers waiting for the events in progress to end
+        // look again.
         crate::wakeup_count::note_registered();
+        crate::wakeup_count::wake_waiters();
         let duration = now.saturating_sub(self.last_time_ns);
         self.total_time_ns += duration;
         self.max_time_ns = self.max_time_ns.max(duration);
@@ -342,14 +345,49 @@ pub fn events_check_enabled() -> bool {
 /// The number of attached sources still active (the in-progress half of
 /// `combined_event_count`), after evaluating every expired timer.
 pub(crate) fn active_sources() -> u32 {
+    scan_sources().0
+}
+
+/// Evaluate every expired timer; return the number of sources still active
+/// and the earliest timer among them.
+fn scan_sources() -> (u32, Option<u64>) {
     let now = now_ns();
     let mut table = TABLE.lock();
     let mut active = 0;
+    let mut next: Option<u64> = None;
     for (_, flags) in table.iter_mut().filter(|(_, f)| f.wakeup) {
         flags.stats.expire(now);
-        active += u32::from(flags.stats.active);
+        if flags.stats.active {
+            active += 1;
+            let expires = flags.stats.timer_expires_ns;
+            if expires != 0 {
+                next = Some(next.map_or(expires, |n| n.min(expires)));
+            }
+        }
     }
-    active
+    (active, next)
+}
+
+/// The sources' `pm_wakeup_timer_fn`, one timer for all of them, armed for
+/// the earliest active source's `timer_expires`: an event whose timer runs
+/// out deactivates then, not at the next read, so a blocked
+/// `/sys/power/wakeup_count` reader wakes on time.
+static EXPIRY_TIMER: narf_time::timer::TimerList =
+    narf_time::timer::TimerList::new(expiry_timer_fn, 0);
+
+fn expiry_timer_fn(_: narf_time::timer::TimerRef) {
+    if let (_, Some(next)) = scan_sources() {
+        arm_expiry_timer(next);
+    }
+}
+
+/// `mod_timer(&ws->timer, ..)` for a source timer at `expires_ns`
+/// (monotonic): arm the shared timer, or move it earlier.
+fn arm_expiry_timer(expires_ns: u64) {
+    let delta = expires_ns.saturating_sub(now_ns());
+    let expires = narf_time::timer::jiffies() + narf_time::timer::ns_to_jiffies(delta) + 1;
+    // SAFETY: a static timer, never freed.
+    unsafe { narf_time::timer::timer_reduce(&EXPIRY_TIMER, expires) };
 }
 
 /// `pm_wakeup_event(dev, msec)` (`pm_wakeup_dev_event(dev, msec, false)` →
@@ -383,6 +421,9 @@ pub fn pm_wakeup_event(device: &BusDevice, msec: u32) {
     if ws.timer_expires_ns == 0 || expires > ws.timer_expires_ns {
         ws.timer_expires_ns = expires;
     }
+    let expires = ws.timer_expires_ns;
+    drop(table);
+    arm_expiry_timer(expires);
 }
 
 /// The device's wakeup source statistics (`dev->power.wakeup`), `None`

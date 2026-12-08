@@ -10,16 +10,15 @@
 //! | `mem_sleep` (rw) | [`crate::mem_sleep`]: what `mem` means |
 //! | `disk` (rw) | [`crate::system::current_hibernation_mode`] |
 //! | `resume`, `resume_offset` (rw) | `narf.resume=` / `narf.resume_offset=`, or the last write |
+//! | `image_size`, `reserved_size` (rw) | [`crate::hibernate::snapshot`]'s sizing |
+//! | `pm_async`, `sync_on_suspend` (rw) | [`crate::pm_sync`] |
 //! | `wakeup_count` (rw) | [`narf_bus::wakeup_count`] |
 //! | `pm_freeze_timeout` (rw) | [`crate::freezer::freeze_timeout_msecs`] |
 //! | `pm_wakeup_irq` (ro) | [`narf_interrupts::wake::last_wakeup`] |
 //! | `suspend_stats/*` (ro) | [`crate::suspend_stats`] |
 //!
-//! Not offered, because nothing in NARF backs them: `image_size` and
-//! `reserved_size` (the snapshot does not shrink memory to a target),
-//! `pm_async` (the device fan-out has no asynchronous mode to turn off),
-//! `sync_on_suspend` (suspend does not sync filesystems), and the
-//! debug knobs (`pm_test`, `pm_print_times`, `pm_debug_messages`).
+//! Not offered, because nothing in NARF backs them: the debug knobs
+//! (`pm_test`, `pm_print_times`, `pm_debug_messages`).
 //!
 //! Access control is the files' root-owned 0644 mode, as for `state`.
 
@@ -49,7 +48,26 @@ pub fn populate(power: &Arc<Kobject>) {
         resume_offset_show,
         resume_offset_store,
     );
+    kobject_add_writable_attr(power, "image_size", image_size_show, image_size_store);
+    kobject_add_writable_attr(
+        power,
+        "reserved_size",
+        reserved_size_show,
+        reserved_size_store,
+    );
+    kobject_add_writable_attr(power, "pm_async", pm_async_show, pm_async_store);
+    kobject_add_writable_attr(
+        power,
+        "sync_on_suspend",
+        sync_on_suspend_show,
+        sync_on_suspend_store,
+    );
     kobject_add_writable_attr(power, "wakeup_count", wakeup_count_show, wakeup_count_store);
+    narf_filesystem::sysfs::attr_wait::kobject_set_attr_wait(
+        power,
+        "wakeup_count",
+        Arc::new(WakeupCountWait),
+    );
     kobject_add_writable_attr(
         power,
         "pm_freeze_timeout",
@@ -115,18 +133,13 @@ fn mem_sleep_store(data: &[u8]) -> Result<(), FsError> {
 
 // ── disk ───────────────────────────────────────────────────────────
 
-/// The modes `/sys/power/disk` offers, in `hibernation_modes[]` order.
-///
-/// LINUX-GAP: `suspend` (suspend after writing the image) and
-/// `test_resume` have no NARF path and are not offered.
+/// The modes `/sys/power/disk` offers, in `hibernation_modes[]` order:
+/// all of them (`CONFIG_SUSPEND` included), `platform` only with
+/// `hibernation_ops`.
 fn hibernation_modes() -> impl Iterator<Item = HibernationMode> {
-    [
-        HibernationMode::Platform,
-        HibernationMode::Shutdown,
-        HibernationMode::Reboot,
-    ]
-    .into_iter()
-    .filter(|m| *m != HibernationMode::Platform || crate::system::hibernation_platform_available())
+    HibernationMode::ALL.into_iter().filter(|m| {
+        *m != HibernationMode::Platform || crate::system::hibernation_platform_available()
+    })
 }
 
 /// `kernel/power/hibernate.c::disk_show`.
@@ -145,16 +158,10 @@ fn disk_store(data: &[u8]) -> Result<(), FsError> {
         return Err(FsError::OperationNotPermitted);
     }
     let label = first_line(data);
-    let mode = [
-        HibernationMode::Platform,
-        HibernationMode::Shutdown,
-        HibernationMode::Reboot,
-    ]
-    .into_iter()
-    .find(|m| m.label().as_bytes() == label)
-    // LINUX-GAP: `suspend` and `test_resume` (and anything unknown) are
-    // -EINVAL: NARF has no suspend-after-image or test-resume path.
-    .ok_or(FsError::InvalidData)?;
+    let mode = HibernationMode::ALL
+        .into_iter()
+        .find(|m| m.label().as_bytes() == label)
+        .ok_or(FsError::InvalidData)?;
     crate::system::set_hibernation_mode(mode).map_err(|()| FsError::InvalidData)
 }
 
@@ -298,12 +305,110 @@ fn resume_offset_store(data: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
+// ── image_size / reserved_size ─────────────────────────────────────
+
+/// `sscanf(buf, "%lu", &v) == 1`: leading white space, then at least one
+/// decimal digit (no sign); the digits wrap as `simple_strntoull` does and
+/// anything after them is ignored.
+fn scan_ulong(data: &[u8]) -> Option<u64> {
+    let start = data
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))?;
+    let rest = &data[start..];
+    let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return None;
+    }
+    Some(rest[..n].iter().fold(0u64, |v, &d| {
+        v.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))
+    }))
+}
+
+/// `kernel/power/hibernate.c::image_size_show`.
+fn image_size_show() -> String {
+    format!("{}\n", crate::hibernate::snapshot::image_size())
+}
+
+/// `kernel/power/hibernate.c::image_size_store`: the snapshot shrinks the
+/// reclaimable caches towards it ([`crate::hibernate::snapshot::preallocate`]).
+fn image_size_store(data: &[u8]) -> Result<(), FsError> {
+    let size = scan_ulong(data).ok_or(FsError::InvalidData)?;
+    crate::hibernate::snapshot::set_image_size(size);
+    Ok(())
+}
+
+/// `kernel/power/hibernate.c::reserved_size_show`.
+fn reserved_size_show() -> String {
+    format!("{}\n", crate::hibernate::snapshot::reserved_size())
+}
+
+/// `kernel/power/hibernate.c::reserved_size_store`: it lowers the largest
+/// image the snapshot keeps and widens its copy margin.
+fn reserved_size_store(data: &[u8]) -> Result<(), FsError> {
+    let size = scan_ulong(data).ok_or(FsError::InvalidData)?;
+    crate::hibernate::snapshot::set_reserved_size(size);
+    Ok(())
+}
+
+// ── pm_async / sync_on_suspend ─────────────────────────────────────
+
+/// `kstrtoul(buf, 10, &val)` with `val > 1` refused: the 0/1 switches.
+fn parse_switch(data: &[u8]) -> Result<u32, FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    match narf_filesystem::fsopts::kstrtou64(text, 10) {
+        Some(v @ 0..=1) => Ok(v as u32),
+        _ => Err(FsError::InvalidData),
+    }
+}
+
+/// `kernel/power/main.c::pm_async_show`.
+fn pm_async_show() -> String {
+    format!("{}\n", crate::pm_sync::pm_async_enabled())
+}
+
+/// `kernel/power/main.c::pm_async_store` (see the LINUX-GAP at
+/// [`crate::pm_sync::pm_async_enabled`]).
+fn pm_async_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_sync::set_pm_async(parse_switch(data)?);
+    Ok(())
+}
+
+/// `kernel/power/main.c::sync_on_suspend_show`.
+fn sync_on_suspend_show() -> String {
+    format!("{}\n", u8::from(crate::pm_sync::sync_on_suspend_enabled()))
+}
+
+/// `kernel/power/main.c::sync_on_suspend_store`: whether suspend runs
+/// [`crate::pm_sync::pm_sleep_fs_sync`] first.
+fn sync_on_suspend_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_sync::set_sync_on_suspend(parse_switch(data)? == 1);
+    Ok(())
+}
+
 // ── wakeup_count ───────────────────────────────────────────────────
 
-/// `kernel/power/main.c::wakeup_count_show` (`pm_get_wakeup_count`; see
-/// its LINUX-GAP on not blocking).
+/// `kernel/power/main.c::wakeup_count_show`: `pm_get_wakeup_count(&val,
+/// true)`. The read waits ([`WakeupCountWait`]) while wakeup events are in
+/// progress, and a signal ends that wait with `-EINTR`; then this shows the
+/// registered count.
 fn wakeup_count_show() -> String {
     format!("{}\n", narf_bus::wakeup_count::pm_get_wakeup_count().0)
+}
+
+/// The blocking half of `pm_get_wakeup_count(&count, true)`: a read waits
+/// on `wakeup_count_wait_queue` until no wakeup event is in progress.
+struct WakeupCountWait;
+
+impl narf_filesystem::sysfs::attr_wait::AttrWait for WakeupCountWait {
+    fn ready(&self) -> bool {
+        narf_bus::wakeup_count::pm_get_wakeup_count().1
+    }
+    fn arm(&self, id: u64, waker: &core::task::Waker) {
+        narf_bus::wakeup_count::arm_wait(id, waker);
+    }
+    fn disarm(&self, id: u64) {
+        narf_bus::wakeup_count::disarm_wait(id);
+    }
 }
 
 /// `kernel/power/main.c::wakeup_count_store`: `sscanf(buf, "%u")`, then

@@ -555,6 +555,34 @@ fn smoke_usbfs_bulk_split_short_and_errors() -> TestResult {
 }
 kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_bulk_split_short_and_errors);
 
+/// `urbnum` counts URBs (`usb_hcd_submit_urb`), not the page TDs a usbfs
+/// URB is split into: an 8 KiB bulk and a 4100-byte one count once each.
+fn smoke_usbfs_urbnum_counts_urbs_not_tds() -> TestResult {
+    let fx = fixture();
+    let (controller, slot) = (fx.dev.controller, fx.dev.slot);
+    crate::usb_sysfs_ext::reset_urbnum(controller, slot);
+    let r = (|| {
+        fx.pipe.respond(0x84, &[0x5a; 8192]);
+        if bulk(&fx, 0x84, 8192, 0) != Ok(8192) {
+            return Err("bulk IN");
+        }
+        fx.mem.poke(DATA, &[0xa5; 4100]);
+        if bulk(&fx, 0x04, 4100, 0) != Ok(4100) {
+            return Err("bulk OUT");
+        }
+        if fx.pipe.0.lock().next != 4 {
+            return Err("the two URBs move as four page TDs");
+        }
+        if crate::usb_sysfs_ext::urbnum(controller, slot) != 2 {
+            return Err("urbnum must count each URB once, not each TD");
+        }
+        Ok(())
+    })();
+    crate::usb_sysfs_ext::reset_urbnum(controller, slot);
+    verdict(r)
+}
+kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_urbnum_counts_urbs_not_tds);
+
 fn smoke_usbfs_control() -> TestResult {
     let fx = fixture();
     let r = (|| {
@@ -845,6 +873,40 @@ fn smoke_usbfs_setinterface() -> TestResult {
     verdict(r)
 }
 kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_setinterface);
+
+/// `USB_QUIRK_NO_SET_INTF` (`usb_set_interface`): the request is not sent
+/// and counts as a STALL, which a single-setting interface takes as done.
+fn smoke_usbfs_setinterface_no_set_intf_quirk() -> TestResult {
+    let fx = fixture();
+    let key = (fx.dev.controller, fx.dev.slot, fx.dev.generation);
+    crate::usb_quirks::set(key, crate::usb_quirks::flags::NO_SET_INTF);
+    let r = (|| {
+        let set = |iface: u32, alt: u32| {
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&iface.to_le_bytes());
+            b[4..8].copy_from_slice(&alt.to_le_bytes());
+            fx.mem.poke(ARG, &b);
+            fx.ioctl(USBDEVFS_SETINTERFACE, ARG)
+        };
+        set(2, 0).map_err(|_| "a one-setting interface must take the STALL as done")?;
+        if set(1, 1) != Err(FsError::Stalled) {
+            return Err("a two-setting interface must fail with EPIPE");
+        }
+        if !fx.pipe.0.lock().controls.is_empty() {
+            return Err("SET_INTERFACE must not reach the device");
+        }
+        if fx.dev.alt_setting(1) != 0 {
+            return Err("the failed change must keep setting 0");
+        }
+        Ok(())
+    })();
+    crate::usb_quirks::forget(key);
+    verdict(r)
+}
+kernel_test_in!(
+    "drivers/usb/usbfs",
+    smoke_usbfs_setinterface_no_set_intf_quirk
+);
 
 fn smoke_usbfs_setconfiguration() -> TestResult {
     let fx = fixture();

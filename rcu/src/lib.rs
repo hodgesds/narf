@@ -52,6 +52,7 @@ extern crate alloc;
 
 pub mod batched;
 pub mod epoch;
+pub mod gp_mode;
 pub mod hazard;
 pub mod policy;
 pub mod qsbr;
@@ -583,6 +584,24 @@ pub fn sync() {
 pub fn sync_until(deadline_ns: u64) -> bool {
     qsbr::sync_until(deadline_ns)
 }
+
+/// `synchronize_rcu_expedited()`: one grace period on the expedited path,
+/// which interrupts every CPU still behind it and asks it for a quiescent
+/// state now (see [`qsbr::sync_expedited_until`]). Falls back to [`sync`]'s
+/// path while `/sys/kernel/rcu_normal` is set. [`sync`] itself takes this
+/// path while `/sys/kernel/rcu_expedited` is set ([`gp_mode`]).
+pub fn sync_expedited() {
+    let _ = qsbr::sync_expedited_until(u64::MAX);
+}
+
+/// [`sync_expedited`] with an absolute `narf_time::monotonic_ns` deadline;
+/// `false` means the grace period did NOT elapse.
+#[must_use = "false means the grace period did NOT elapse"]
+pub fn sync_expedited_until(deadline_ns: u64) -> bool {
+    qsbr::sync_expedited_until(deadline_ns)
+}
+
+pub use qsbr::{expedited_gp_count, set_expedite_kick, take_expedite_request};
 
 /// Grace periods that waited past [`qsbr::STALL_WARN_NS`] on `cpu` —
 /// spec §3.3's `stuck_quiescent_cpu`.

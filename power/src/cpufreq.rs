@@ -256,6 +256,12 @@ struct PerCpu {
     /// Zero means "not programmed" — the seed read has not run, or
     /// the BIOS left the field clear.
     bios_min_perf: u8,
+    /// `cpuinfo.max_freq` lowered to the nominal: amd-pstate with boost
+    /// off (`amd_pstate_cpu_boost_update`) or intel_pstate with `no_turbo`
+    /// (`intel_pstate_update_max_freq`). The policy request keeps its
+    /// value; the window in effect is capped (the `boost_freq_req` QoS
+    /// bound), see [`effective_window`].
+    turbo_capped: bool,
     /// Active policy request.
     userspace_speed: Option<(u32, u8)>,
     min_perf: u8,
@@ -275,6 +281,7 @@ static PERCPU: IrqSafeSpinLock<[PerCpu; MAX_CPUS]> = IrqSafeSpinLock::new(
         nominal_perf: 0,
         hw_max_perf: 0,
         bios_min_perf: 0,
+        turbo_capped: false,
         userspace_speed: None,
         min_perf: 0,
         max_perf: 0,
@@ -398,6 +405,8 @@ async fn worker(cpu: usize) {
     }
     // amd_pstate / acpi_cppc sysfs, once every CPU has read its CAP1.
     crate::cpufreq_extra::try_register();
+    // The policy's boost state (cpufreq_online's policy_set_boost).
+    crate::cpufreq_boost::cpu_online(cpu);
     if backend() == Backend::IntelHwp {
         // A successful WRMSR records intent. Read the hardware on its owning
         // CPU once so a low measured rate can be compared to the actual window.
@@ -605,7 +614,8 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
     let (min, max, prev, policy) = {
         let pc = PERCPU.lock();
         let s = pc[cpu];
-        (s.min_perf, s.max_perf, s.last_desired, s.policy)
+        let (min, max) = effective_window(&s);
+        (min, max, s.last_desired, s.policy)
     };
     if min == 0 && max == 0 {
         return Err(CpuFreqError::NoSuchCpu);
@@ -840,38 +850,127 @@ pub fn khz_to_perf_for_cpu(cpu: u32, khz: u64) -> Option<u8> {
 /// Hardware (cpuinfo) kHz range for `cpu` from the seeded slot
 /// bounds. `None` when the slot is unseeded or no reference
 /// frequency is available.
+///
+/// On amd-pstate this is `amd_pstate_init_freq`'s: `perf_to_freq`
+/// (rounded up) of the lowest perf, and `cpudata->max_freq`, which scales
+/// the nominal frequency by `amd_get_effective_highest_perf` rather than
+/// by the CPU's own CAP1 highest perf
+/// ([`crate::cpufreq_extra::amd_max_freq_khz`]); with boost off, no more
+/// than the nominal frequency (`amd_pstate_cpu_boost_update`).
 pub fn cpuinfo_khz_range(cpu: u32) -> Option<(u64, u64)> {
-    let (hw_min, nominal, hw_max) = {
+    let s = {
         let pc = PERCPU.lock();
-        let s = pc.get(cpu as usize)?;
+        let s = *pc.get(cpu as usize)?;
         if s.hw_max_perf == 0 {
             return None;
         }
-        (s.hw_min_perf, s.nominal_perf, s.hw_max_perf)
+        s
     };
     let reference_khz = crate::cpu_frequency::reference_khz()?;
-    Some((
-        perf_to_khz(hw_min, nominal, reference_khz),
-        perf_to_khz(hw_max, nominal, reference_khz),
-    ))
+    Some(cpuinfo_khz(cpu as usize, &s, reference_khz))
+}
+
+fn cpuinfo_khz(cpu: usize, s: &PerCpu, reference_khz: u64) -> (u64, u64) {
+    if backend() == Backend::AmdCppc {
+        use crate::cpufreq_extra::{amd_max_freq_khz, perf_to_freq};
+        let nominal = s.nominal_perf;
+        let max = amd_max_freq_khz(cpu, nominal, reference_khz)
+            .unwrap_or_else(|| perf_to_freq(s.hw_max_perf, nominal, reference_khz));
+        let max = if s.turbo_capped {
+            max.min(perf_to_freq(nominal, nominal, reference_khz))
+        } else {
+            max
+        };
+        return (perf_to_freq(s.hw_min_perf, nominal, reference_khz), max);
+    }
+    (
+        perf_to_khz(s.hw_min_perf, s.nominal_perf, reference_khz),
+        perf_to_khz(cpuinfo_max_perf(s), s.nominal_perf, reference_khz),
+    )
 }
 
 /// Current policy-window kHz range for `cpu`. `None` when the slot
 /// is unseeded or no reference frequency is available.
+///
+/// The window stays inside the cpuinfo range (`cpufreq_verify_within_cpu_
+/// limits`), and an unrestricted bound reads as that range's end, as
+/// Linux's default QoS requests do.
 pub fn window_khz(cpu: u32) -> Option<(u64, u64)> {
-    let (min, max, nominal) = {
+    let s = {
         let pc = PERCPU.lock();
-        let s = pc.get(cpu as usize)?;
+        let s = *pc.get(cpu as usize)?;
         if s.hw_max_perf == 0 {
             return None;
         }
-        (s.min_perf, s.max_perf, s.nominal_perf)
+        s
     };
     let reference_khz = crate::cpu_frequency::reference_khz()?;
-    Some((
-        perf_to_khz(min, nominal, reference_khz),
-        perf_to_khz(max, nominal, reference_khz),
-    ))
+    let (min, max) = effective_window(&s);
+    let (lo, hi) = cpuinfo_khz(cpu as usize, &s, reference_khz);
+    let max_khz = if max >= cpuinfo_max_perf(&s) {
+        hi
+    } else {
+        perf_to_khz(max, s.nominal_perf, reference_khz).min(hi)
+    };
+    let min_khz = if min <= s.hw_min_perf {
+        lo
+    } else {
+        perf_to_khz(min, s.nominal_perf, reference_khz).clamp(lo, max_khz.max(lo))
+    };
+    Some((min_khz, max_khz))
+}
+
+/// `cpuinfo.max_freq` in perf units: the highest perf, or the nominal while
+/// the turbo range is capped off ([`set_turbo_cap`]).
+fn cpuinfo_max_perf(s: &PerCpu) -> u8 {
+    if s.turbo_capped {
+        s.nominal_perf.min(s.hw_max_perf)
+    } else {
+        s.hw_max_perf
+    }
+}
+
+/// The window in effect: the policy request bounded by `cpuinfo.max_freq`
+/// (`refresh_frequency_limits` under the `boost_freq_req` QoS bound).
+fn effective_window(s: &PerCpu) -> (u8, u8) {
+    let max = s.max_perf.min(cpuinfo_max_perf(s));
+    (s.min_perf.min(max), max)
+}
+
+/// Cap `cpu`'s `cpuinfo.max_freq` at the nominal (`capped`) or lift the
+/// cap, and apply the resulting window on that CPU: amd-pstate's
+/// `set_boost` and intel_pstate's `no_turbo`. The policy request itself is
+/// kept, so lifting the cap restores it.
+pub(crate) fn set_turbo_cap(cpu: u32, capped: bool) -> Result<(), CpuFreqError> {
+    let cpu = cpu as usize;
+    {
+        let mut pc = PERCPU.lock();
+        let s = pc.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
+        if s.hw_max_perf == 0 {
+            return Err(CpuFreqError::NotEnabled);
+        }
+        if s.turbo_capped == capped {
+            return Ok(());
+        }
+        s.turbo_capped = capped;
+        s.last_desired = 0;
+        s.last_cppc_request = None;
+        s.last_hwp_request = None;
+    }
+    if cpu == narf_lib::percpu::current_cpu() {
+        let _ = tick_cpu(cpu);
+    } else {
+        kick_cpu(cpu as u32);
+    }
+    Ok(())
+}
+
+/// Whether `cpu`'s turbo range is capped off ([`set_turbo_cap`]).
+pub(crate) fn turbo_capped(cpu: u32) -> bool {
+    PERCPU
+        .lock()
+        .get(cpu as usize)
+        .is_some_and(|s| s.turbo_capped)
 }
 
 /// Last userspace request in kHz. Before the first request, report the
@@ -1521,12 +1620,13 @@ fn update_hwp_request(
     thermal_limit: u16,
     write: impl FnOnce(u32) -> Result<(), CpuFreqError>,
 ) -> Result<u32, CpuFreqError> {
-    let max = capped_max(slot.min_perf, slot.max_perf, thermal_limit);
+    let (min, window_max) = effective_window(slot);
+    let max = capped_max(min, window_max, thermal_limit);
     // A running task can have an empty ready queue. Hardware observes its
     // demand directly when desired performance is zero.
     let desired = hardware_target(slot, max);
     let epp = slot.hwp_epp_supported.then_some(slot.epp);
-    let request = crate::hwp::request_value(slot.min_perf, max, desired, epp);
+    let request = crate::hwp::request_value(min, max, desired, epp);
     if slot.last_hwp_request == Some(request) {
         return Ok(0);
     }
@@ -1562,7 +1662,8 @@ fn update_cppc_request(
     }
     // As with HWP: the CPPC request's max bounds autonomous
     // selection, so the thermal ceiling applies to it as well.
-    let max = thermal_capped_max(slot.min_perf, slot.max_perf);
+    let (min, window_max) = effective_window(slot);
+    let max = thermal_capped_max(min, window_max);
     // Performance on CPPC requests autonomous selection (desired 0),
     // exactly like Linux amd-pstate in ACTIVE (EPP) mode, with EPP
     // 0x00 carried in the request: the firmware picks inside
@@ -1584,7 +1685,7 @@ fn update_cppc_request(
     } else {
         hardware_target(slot, max)
     };
-    let req = CppcRequest::build(slot.min_perf, max, desired, slot.epp).0;
+    let req = CppcRequest::build(min, max, desired, slot.epp).0;
     if slot.last_cppc_request == Some(req) {
         return Ok(0);
     }
@@ -1743,6 +1844,42 @@ pub fn __seed_slot_for_test(cpu: u32, lowest: u8, nominal: u8, highest: u8) {
 mod smoke_tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The turbo cap (amd-pstate boost off, intel_pstate `no_turbo`) bounds
+    /// `cpuinfo.max_freq` and the requested window at the nominal perf and
+    /// keeps the policy's own request, so lifting it restores the window.
+    fn smoke_cpufreq_turbo_cap_bounds_window() -> TestResult {
+        let mut slot = PerCpu::default();
+        seed_slot(&mut slot, 1, 13, 56, 0);
+        apply_policy_to_slot(&mut slot, Policy::Balanced);
+        slot.hwp_epp_supported = true;
+        slot.turbo_capped = true;
+        if cpuinfo_max_perf(&slot) != 13 || effective_window(&slot) != (1, 13) {
+            return TestResult::Fail("the cap must bound cpuinfo max and the window at nominal");
+        }
+        let mut writes = alloc::vec::Vec::new();
+        let _ = update_hwp_request(&mut slot, 1000, |r| {
+            writes.push(r.to_le_bytes());
+            Ok(())
+        });
+        // Performance's floor (the nominal) stays inside the capped window.
+        apply_policy_to_slot(&mut slot, Policy::Performance);
+        if effective_window(&slot) != (13, 13) {
+            return TestResult::Fail("a floor at nominal must stay inside the cap");
+        }
+        apply_policy_to_slot(&mut slot, Policy::Balanced);
+        slot.turbo_capped = false;
+        let _ = update_hwp_request(&mut slot, 1000, |r| {
+            writes.push(r.to_le_bytes());
+            Ok(())
+        });
+        let balanced = cppc_epp::BALANCED_PERFORMANCE;
+        if writes.as_slice() != [[1, 13, 0, balanced], [1, 56, 0, balanced]] {
+            return TestResult::Fail("the HWP request must follow the cap and its removal");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_turbo_cap_bounds_window);
 
     // Exercise the worker's actual request encoder and write cache without
     // requiring the hypervisor to expose Intel HWP MSRs.

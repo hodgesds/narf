@@ -83,6 +83,19 @@ fn default_resched_handler() {
     let cpu = narf_lib::percpu::current_cpu();
     NEEDS_RESCHED[cpu].store(true, Ordering::Release);
     narf_time::hrtimer::retrigger_next_event();
+    // An expedited RCU grace period's kick is this SGI too.
+    crate::rcu_expedite_ipi();
+}
+
+/// The expedite kick for RCU (`sync_rcu_exp_select_cpus`' IPIs):
+/// [`SGI_RESCHED`] to every CPU in `mask`.
+fn rcu_expedite_kick(mask: u64) {
+    let mut mask = mask & narf_lib::smp::online_bitmap();
+    while mask != 0 {
+        let cpu = mask.trailing_zeros();
+        mask &= mask - 1;
+        send_resched(cpu);
+    }
 }
 
 /// Send [`SGI_RESCHED`] to logical CPU `cpu` (Linux `smp_send_reschedule`
@@ -126,6 +139,7 @@ pub fn install_defaults() {
     // aimed at a halted CPU waited for that CPU's next unrelated interrupt.
     narf_scheduler::set_resched_ipi_hook(send_resched);
     narf_time::hrtimer::set_remote_kick(send_resched);
+    narf_rcu::set_expedite_kick(rcu_expedite_kick);
     // PANIC_HALT is `fn() -> !` while SgiHandler is `fn()`; the
     // never-returning fn fits with one extra trampoline.
     fn panic_halt_trampoline() {

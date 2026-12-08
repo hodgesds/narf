@@ -456,8 +456,15 @@ share:
 
 - the window is reached through SMN `0x13B102E8`/`EC`, plus `0x10000`, over
   a 4 KiB page;
-- the protocol is `amd_*_send_cmd` with a 1 s response timeout;
-- `SmuError::{Timeout, Busy, Unknown, Failed}` cover the response codes.
+- the protocol is `amd_*_send_cmd` with a 1 s response timeout and
+  `usleep_range(13, 50)` between response reads (`readx_poll_timeout`);
+- `SmuError::{Timeout, Busy, Unknown, Failed}` cover the response codes;
+- `SmuMailbox` is `read32`, `write32`, `now_ns`, `set_wait_mode(WaitMode)`
+  and `usleep_range(min_us, max_us)`. `WaitMode::Sleep` sleeps on an
+  hrtimer (a stackful task, interrupts on, outside any handler);
+  `WaitMode::Spin` waits on the raw counter, with interrupts as they are.
+  `WaitMode::current()` picks one, and `amd_smu::lock(&Mutex, mode)` takes
+  a driver's mailbox mutex the same way.
 
 PMF's registers in that window are message `0xA18`, argument `0xA58` and
 response `0xA78`. SMN reads go through `narf_bus::amd_smn::read`, the single
@@ -509,8 +516,14 @@ there is no adapter at all.
 heartbeat every interval until a call fails. A BIOS with function 16 gets
 the v2 load heartbeat.
 
-**Locking.** Mailbox batches hold the mailbox lock. No AML method runs
-under it, and AML is evaluated with no lock held.
+**Locking.** Mailbox batches hold the mailbox mutex (`dev->lock`); no
+interrupt-masking lock spans a mailbox wait. No AML method runs under it,
+and AML is evaluated with no lock held. A `platform_profile` write runs
+its batch in the system call, sleeping in the waits. The AC notify (inside
+the SCI drain task's poll) and a profile change from a task poll (HP's
+Fn-P cycle) cannot sleep, so their SMU push goes to a coalescing stackful
+worker. The worker reads the profile and the power source when it runs.
+The probe takes the mutex uncontended.
 
 **Deviations from Linux.**
 
@@ -644,9 +657,15 @@ Unregistering stops the reads (the generic registry has no zone removal).
 When `ec::init` finds a real EC (ECDT or a `PNP0C09` device, not the legacy
 0x66/0x62 fallback) it creates `/sys/kernel/debug/ec/ec0` (Linux
 `drivers/acpi/ec_sys.c`): `gpe` (0444, `0x%08x` of the GPE it enabled,
-`0xffffffff` without one), `use_global_lock` (0444, `N`: NARF never takes
-the ACPI global lock) and `io`, the 256-byte EC space read a byte at a time
-through the EC transaction gate. `io` is 0400 and a write is `EINVAL`
+`0xffffffff` without one), `use_global_lock` (0444, `Y` / `N`: the
+namespace EC's `_GLK`, always `N` for an ECDT boot EC as in Linux's
+`ec_parse_device`) and `io`, the 256-byte EC space read a byte at a time
+through the EC transaction gate. With `_GLK` set,
+`narf_aml::oregion::set_ec_global_lock(true)` makes every EC transaction —
+the driver's, the `narf_aml::ec` facade's and AML EmbeddedControl field
+access — take the ACPI global lock before the gate, failing after
+`ACPI_EC_UDELAY_GLK` (1000 ms; `acquire_ec_txn_gate` returns
+`EcGlobalLockTimeout`). `io` is 0400 and a write is `EINVAL`
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
 

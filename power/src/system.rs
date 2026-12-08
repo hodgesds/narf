@@ -147,19 +147,11 @@ pub(crate) fn select_s5_sleep_types(firmware: Option<(u8, u8)>) -> (u8, u8) {
     firmware.unwrap_or((QEMU_S5_SLP_TYPA, QEMU_S5_SLP_TYPB))
 }
 
-/// ICH/PCH "reset control" register — write 0x06 to issue a
-/// hard reset on every PC-class x86 platform since ~2000.
-/// Fallback when the FADT doesn't carry RESET_REG.
-#[cfg(target_arch = "x86_64")]
-const PORT_CF9: u16 = 0xCF9;
-#[cfg(target_arch = "x86_64")]
-const CF9_HARD_RESET: u8 = 0x06;
-
 /// Reboot the system — Linux `kernel_restart`; no filesystem sync (see
-/// [`before_transition`]). Tries ACPI FADT.RESET_REG first, then
-/// falls back to legacy port 0xCF9 on x86_64. Never returns on
-/// success; halts forever on failure (the platform is in a
-/// state we can't recover from).
+/// [`before_transition`]). The restart method follows `reboot=` and
+/// `/sys/kernel/reboot` ([`crate::reboot`]): by default the ACPI reset
+/// register, then the keyboard controller, EFI, port 0xCF9 and a triple
+/// fault, as Linux's x86 chain. Never returns.
 #[cfg(target_arch = "x86_64")]
 pub fn reboot() -> ! {
     begin_transition("reboot");
@@ -167,24 +159,9 @@ pub fn reboot() -> ! {
     // ...). No sync: see [`before_transition`].
     before_transition();
     pci_device_shutdown(narf_bus::SystemState::Restart);
-    // SAFETY: both reboot mechanisms hard-reset the platform —
-    // they can't safely return.
-    // SAFETY: Valid memory or trusted environment
-    unsafe {
-        if narf_acpi::reboot_via_fadt() {
-            // Some platforms take a moment to act on the write;
-            // give the bus a few hundred cycles to settle before
-            // we fall through to CF9.
-            for _ in 0..1_000_000 {
-                core::hint::spin_loop();
-            }
-        }
-        narf_arch::x86_64::io_port::outb(PORT_CF9, CF9_HARD_RESET);
-        // Both mechanisms tried — wait for the platform to act.
-    }
-    // On the off chance both writes silently failed, halt rather
-    // than spinning in a loop pretending we rebooted.
-    narf_arch::halt_forever();
+    // `migrate_to_reboot_cpu` + `machine_restart`: the `reboot_type`
+    // method chain (ACPI, keyboard controller, EFI, CF9, triple fault).
+    crate::reboot::restart()
 }
 
 /// Power off the system via ACPI S5 — Linux `kernel_power_off`: device
@@ -232,15 +209,36 @@ pub enum HibernationMode {
     /// `HIBERNATION_REBOOT`: a restart (`kernel_restart`) with the devices
     /// thawed, as `Shutdown` but rebooting.
     Reboot,
+    /// `HIBERNATION_SUSPEND`: suspend to RAM (`mem_sleep_current`) with the
+    /// image on disk (`suspend_devices_and_enter`); a wake resumes from RAM
+    /// and the image is dropped, a failed suspend powers down as
+    /// `Platform` (with `hibernation_ops`) or `Shutdown`, which then stays
+    /// the mode.
+    Suspend,
+    /// `HIBERNATION_TEST_RESUME`: write the image, then read it back and
+    /// restore it at once, without a power-off (`snapshot_test`:
+    /// `swsusp_check` + `load_image_and_restore`).
+    TestResume,
 }
 
 impl HibernationMode {
+    /// Every mode, in `hibernation_modes[]` order.
+    pub const ALL: [HibernationMode; 5] = [
+        HibernationMode::Platform,
+        HibernationMode::Shutdown,
+        HibernationMode::Reboot,
+        HibernationMode::Suspend,
+        HibernationMode::TestResume,
+    ];
+
     /// The `hibernation_modes[]` label (`/sys/power/disk`).
     pub fn label(self) -> &'static str {
         match self {
             HibernationMode::Platform => "platform",
             HibernationMode::Shutdown => "shutdown",
             HibernationMode::Reboot => "reboot",
+            HibernationMode::Suspend => "suspend",
+            HibernationMode::TestResume => "test_resume",
         }
     }
 }
@@ -262,6 +260,8 @@ pub fn current_hibernation_mode() -> HibernationMode {
         1 if hibernation_platform_available() => HibernationMode::Platform,
         2 => HibernationMode::Shutdown,
         3 => HibernationMode::Reboot,
+        4 => HibernationMode::Suspend,
+        5 => HibernationMode::TestResume,
         _ => default_hibernation_mode(),
     }
 }
@@ -274,6 +274,8 @@ pub fn set_hibernation_mode(mode: HibernationMode) -> Result<(), ()> {
         HibernationMode::Platform => 1,
         HibernationMode::Shutdown => 2,
         HibernationMode::Reboot => 3,
+        HibernationMode::Suspend => 4,
+        HibernationMode::TestResume => 5,
     };
     HIBERNATION_MODE.store(raw, Ordering::Release);
     Ok(())
@@ -323,6 +325,9 @@ pub fn hibernation_runs_poweroff(mode: HibernationMode) -> bool {
 ///   callbacks (`pci_device_shutdown`) on the thawed devices.
 /// - **Reboot:** [`reboot`] (`kernel_restart`), with the same device
 ///   shutdown.
+/// - **Suspend / TestResume** do not power down here: the hibernation
+///   suspends or restores instead, and a failed suspend comes back with
+///   the fallback mode. Either one that does arrive powers off.
 pub fn hibernation_power_down(mode: HibernationMode) -> ! {
     match mode {
         #[cfg(target_arch = "x86_64")]
@@ -357,16 +362,17 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
     }
 }
 
-/// aarch64 reboot via PSCI SYSTEM_RESET. Returns `!`.
+/// aarch64 reboot: EFI ResetSystem, then PSCI ([`crate::reboot`]). Returns `!`.
 #[cfg(target_arch = "aarch64")]
 pub fn reboot() -> ! {
     begin_transition("reboot");
     before_transition();
     pci_device_shutdown(narf_bus::SystemState::Restart);
-    // QEMU/KVM use HVC while bare-metal firmware commonly uses SMC. The
-    // architecture PSCI layer owns that selection and the SMCCC clobber set.
-    let _ = narf_arch::aarch64::psci::system_reset();
-    narf_arch::halt_forever();
+    // `migrate_to_reboot_cpu` + `machine_restart`: EFI ResetSystem, then
+    // PSCI (SYSTEM_RESET2 for a warm reboot). QEMU/KVM use HVC while
+    // bare-metal firmware commonly uses SMC; the architecture PSCI layer
+    // owns that selection and the SMCCC clobber set.
+    crate::reboot::restart()
 }
 
 /// aarch64 power-off via PSCI SYSTEM_OFF.

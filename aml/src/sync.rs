@@ -52,6 +52,13 @@ fn execution_owner() -> ExecutionOwner {
     }
 }
 
+/// ACPICA's predefined `\_GL_` mutex (`acpi_gbl_global_lock_mutex`), the
+/// OS side of the ACPI global lock: the first acquisition by an owner also
+/// takes the firmware-shared lock (`narf_acpi::global_lock`), the last
+/// release gives it back (`acpi_ex_acquire_mutex_object` /
+/// `acpi_ex_release_mutex_object` on the global-lock mutex).
+pub const GLOBAL_LOCK: &str = "\\_GL";
+
 /// Resource bound for AML 0xffff indefinite Mutex/Event waits. Expiry is an
 /// evaluation error, distinct from an explicitly requested finite timeout.
 pub const MAX_INDEFINITE_WAIT_MS: u64 = 5_000;
@@ -170,6 +177,9 @@ impl Drop for EvaluationScope {
                 if mutex.owner == Some(self.owner) {
                     mutex.depth = 0;
                     mutex.owner = None;
+                    if mutex.path == GLOBAL_LOCK {
+                        narf_acpi::global_lock::release();
+                    }
                 }
             }
         }
@@ -188,10 +198,13 @@ fn ensure_mutex(path: &str) -> Result<(), AmlError> {
             return Ok(());
         }
     }
-    // Validate namespace kind.
-    let node = crate::find_node(path).ok_or(AmlError::Truncated)?;
-    if node.kind != NodeKind::Mutex {
-        return Err(AmlError::Truncated);
+    // Validate namespace kind; `\_GL` is predefined whether or not a
+    // namespace was parsed.
+    if path != GLOBAL_LOCK {
+        let node = crate::find_node(path).ok_or(AmlError::Truncated)?;
+        if node.kind != NodeKind::Mutex {
+            return Err(AmlError::Truncated);
+        }
     }
     let mut g = MUTEXES.lock();
     // Double-check (benign on single-CPU but good hygiene).
@@ -232,7 +245,7 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
 /// interpreter can yield to a same-CPU holder only with IRQs enabled (no
 /// IrqSafeSpinLock guard may cross that yield). Plain executor polls/early
 /// boot keep the existing responsive pump path and a truthful deadline.
-fn contention_yield() {
+pub(crate) fn contention_yield() {
     if narf_arch::interrupts_enabled() && !narf_lib::context::in_irq() {
         let _ = narf_scheduler::cooperative_yield();
     }
@@ -286,6 +299,9 @@ fn try_acquire_owned(path: &str, owner: ExecutionOwner) -> Result<bool, AmlError
         .find(|m| m.path == path)
         .ok_or(AmlError::Truncated)?;
     match mutex.owner {
+        // The global lock's first owner also needs the firmware's half;
+        // while the firmware holds it the attempt fails, pending set.
+        None if mutex.path == GLOBAL_LOCK && !narf_acpi::global_lock::try_acquire() => Ok(false),
         None => {
             mutex.owner = Some(owner);
             mutex.depth = 1;
@@ -321,6 +337,9 @@ fn release_owned(path: &str, owner: ExecutionOwner) -> Result<(), AmlError> {
     mutex.depth -= 1;
     if mutex.depth == 0 {
         mutex.owner = None;
+        if mutex.path == GLOBAL_LOCK {
+            narf_acpi::global_lock::release();
+        }
     }
     Ok(())
 }
@@ -329,6 +348,18 @@ fn release_owned(path: &str, owner: ExecutionOwner) -> Result<(), AmlError> {
 pub fn release(path: &str) -> Result<(), AmlError> {
     ensure_mutex(path)?;
     release_owned(path, execution_owner())
+}
+
+/// `acpi_acquire_global_lock(timeout)`: the global lock for a non-AML
+/// caller (the EC driver, `_GLK`), shared with AML `Acquire(\_GL)` and
+/// recursive for the same owner. `Ok(false)` on timeout.
+pub fn acquire_global_lock(timeout_ms: u16) -> Result<bool, AmlError> {
+    acquire(GLOBAL_LOCK, timeout_ms)
+}
+
+/// `acpi_release_global_lock`.
+pub fn release_global_lock() -> Result<(), AmlError> {
+    release(GLOBAL_LOCK)
 }
 
 /// Wait for and consume one actual Event signal. The same calibrated finite

@@ -323,7 +323,10 @@ pub fn __policy_string_for_test(busnum: u8) -> String {
 /// `usbcore`'s built-in parameters NARF backs: `authorized_default` here
 /// and `autosuspend` ([`crate::usb_power::AUTOSUSPEND_DELAY_S`]), both
 /// `int` at 0644 (drivers/usb/core/hcd.c, usb.c). A new value applies to
-/// buses and devices that appear afterwards, as in Linux.
+/// buses and devices that appear afterwards, as in Linux. Registered
+/// before the controllers probe, so `usbcore.<name>=` on the kernel
+/// command line is in force for the first bus
+/// (`narf_filesystem::sysfs::add_builtin_param_rw`).
 pub fn register_module_params() {
     use narf_filesystem::sysfs::{add_builtin_param_rw, param_set_int};
     add_builtin_param_rw(

@@ -153,7 +153,196 @@ pub(crate) fn vulnerability_facts(cpu: usize) -> Option<VulnerabilityFacts> {
     })
 }
 
+/// `NCAPINTS`: Linux's capability words.
+const NCAPINTS: usize = 22;
+
+// Linux `cpufeatures.h` capability words of the CPUID registers sampled
+// here. Linux copies each register into its word as is, so a flag's
+// `X86_FEATURE_*` number is `word * 32 + bit`.
+const CPUID_1_EDX: usize = 0;
+const CPUID_8000_0001_EDX: usize = 1;
+const CPUID_1_ECX: usize = 4;
+const CPUID_8000_0001_ECX: usize = 6;
+const CPUID_7_0_EBX: usize = 9;
+const CPUID_7_1_EAX: usize = 12;
+const CPUID_7_ECX: usize = 16;
+const CPUID_7_EDX: usize = 18;
+
+/// What a flag group needs besides its CPUID bit.
+#[derive(Clone, Copy)]
+enum Gate {
+    Always,
+    /// The OS saves the YMM state.
+    Avx,
+    /// The OS saves the AVX-512 state as well.
+    Avx512,
+}
+
+type FlagGroup = (usize, Gate, &'static [(u8, &'static str)]);
+
+/// The flags this kernel detects, in `/proc/cpuinfo` order: capability
+/// word, gate, and (CPUID bit, Linux `cpufeatures.h` spelling). Flags that
+/// depend on YMM state also require the OS to save and restore it.
+///
+/// AVX-512: each subset is reported only when the CPU advertises it in
+/// CPUID leaf 7 *and* the live XCR0 carries the opmask + ZMM_Hi + Hi16
+/// group, so userspace never sees state the kernel does not save across a
+/// context switch. Bit positions are Intel SDM CPUID leaf 7 (cross-checked
+/// against Go `internal/cpu` and `iced-x86` `CpuidFeature`). `vaes` /
+/// `vpclmulqdq` / `gfni` are deliberately not listed: they are not
+/// `avx512*`-named and have different usability rules.
+const FLAGS: &[FlagGroup] = &[
+    (
+        CPUID_1_EDX,
+        Gate::Always,
+        &[
+            (0, "fpu"),
+            (3, "pse"),
+            (4, "tsc"),
+            (5, "msr"),
+            (6, "pae"),
+            (8, "cx8"),
+            (9, "apic"),
+            (13, "pge"),
+            (15, "cmov"),
+            (19, "clflush"),
+            (23, "mmx"),
+            (24, "fxsr"),
+            (25, "sse"),
+            (26, "sse2"),
+            (28, "ht"),
+        ],
+    ),
+    (
+        CPUID_8000_0001_EDX,
+        Gate::Always,
+        &[(20, "nx"), (27, "rdtscp"), (29, "lm")],
+    ),
+    (
+        CPUID_1_ECX,
+        Gate::Always,
+        &[
+            (0, "pni"),
+            (1, "pclmulqdq"),
+            (5, "vmx"),
+            (9, "ssse3"),
+            (13, "cx16"),
+            (19, "sse4_1"),
+            (20, "sse4_2"),
+            (22, "movbe"),
+            (23, "popcnt"),
+            (25, "aes"),
+            (30, "rdrand"),
+            (31, "hypervisor"),
+        ],
+    ),
+    (
+        CPUID_8000_0001_ECX,
+        Gate::Always,
+        &[(0, "lahf_lm"), (2, "svm")],
+    ),
+    (
+        CPUID_7_0_EBX,
+        Gate::Always,
+        &[
+            (3, "bmi1"),
+            (8, "bmi2"),
+            (9, "erms"),
+            (18, "rdseed"),
+            (19, "adx"),
+            (29, "sha_ni"),
+        ],
+    ),
+    (
+        CPUID_1_ECX,
+        Gate::Avx,
+        &[(12, "fma"), (28, "avx"), (29, "f16c")],
+    ),
+    (CPUID_7_0_EBX, Gate::Avx, &[(5, "avx2")]),
+    (
+        CPUID_7_0_EBX,
+        Gate::Avx512,
+        &[
+            (16, "avx512f"),
+            (17, "avx512dq"),
+            (21, "avx512ifma"),
+            (26, "avx512pf"),
+            (27, "avx512er"),
+            (28, "avx512cd"),
+            (30, "avx512bw"),
+            (31, "avx512vl"),
+        ],
+    ),
+    (
+        CPUID_7_ECX,
+        Gate::Avx512,
+        &[
+            (1, "avx512vbmi"),
+            (6, "avx512vbmi2"),
+            (11, "avx512vnni"),
+            (12, "avx512bitalg"),
+            (14, "avx512vpopcntdq"),
+        ],
+    ),
+    (
+        CPUID_7_EDX,
+        Gate::Avx512,
+        &[
+            (2, "avx512_4vnniw"),
+            (3, "avx512_4fmaps"),
+            (8, "avx512_vp2intersect"),
+        ],
+    ),
+    (CPUID_7_1_EAX, Gate::Avx512, &[(5, "avx512_bf16")]),
+];
+
 impl CpuInfo {
+    fn register(&self, word: usize) -> u32 {
+        match word {
+            CPUID_1_EDX => self.leaf1_edx,
+            CPUID_8000_0001_EDX => self.ext_edx,
+            CPUID_1_ECX => self.leaf1_ecx,
+            CPUID_8000_0001_ECX => self.ext_ecx,
+            CPUID_7_0_EBX => self.leaf7_ebx,
+            CPUID_7_1_EAX => self.leaf7_1_eax,
+            CPUID_7_ECX => self.leaf7_ecx,
+            CPUID_7_EDX => self.leaf7_edx,
+            _ => 0,
+        }
+    }
+
+    fn gate_open(&self, gate: Gate) -> bool {
+        match gate {
+            Gate::Always => true,
+            Gate::Avx => self.avx_usable,
+            Gate::Avx512 => self.avx512_usable,
+        }
+    }
+
+    /// The detected flags, in `/proc/cpuinfo` order, with their
+    /// `X86_FEATURE_*` numbers.
+    fn flags(&self) -> impl Iterator<Item = (usize, &'static str)> + '_ {
+        FLAGS
+            .iter()
+            .filter(|(_, gate, _)| self.gate_open(*gate))
+            .flat_map(move |&(word, _, names)| {
+                let bits = self.register(word);
+                names
+                    .iter()
+                    .filter(move |(bit, _)| bits & (1 << bit) != 0)
+                    .map(move |&(bit, name)| (word * 32 + usize::from(bit), name))
+            })
+    }
+
+    /// The detected flags as Linux capability words (`x86_capability`).
+    fn capability_words(&self) -> [u32; NCAPINTS] {
+        let mut words = [0u32; NCAPINTS];
+        for (feature, _) in self.flags() {
+            words[feature / 32] |= 1 << (feature % 32);
+        }
+        words
+    }
+
     pub(super) fn write_fields(&self, out: &mut String) {
         let _ = writeln!(out, "cpuid level\t: {}", self.max_basic);
         let phys = self.address_sizes & 255;
@@ -167,115 +356,82 @@ impl CpuInfo {
         if self.clflush_bytes != 0 {
             let _ = writeln!(out, "clflush size\t: {}", self.clflush_bytes);
         }
-        // Linux arch/x86/include/asm/cpufeatures.h spellings. Flags that
-        // depend on YMM state also require the OS to save and restore it.
         out.push_str("flags\t\t:");
-        let mut flags = |bits: u32, names: &[(u8, &str)]| {
-            for &(bit, name) in names {
-                if bits & (1 << bit) != 0 {
-                    out.push(' ');
-                    out.push_str(name);
-                }
-            }
-        };
-        flags(
-            self.leaf1_edx,
-            &[
-                (0, "fpu"),
-                (3, "pse"),
-                (4, "tsc"),
-                (5, "msr"),
-                (6, "pae"),
-                (8, "cx8"),
-                (9, "apic"),
-                (13, "pge"),
-                (15, "cmov"),
-                (19, "clflush"),
-                (23, "mmx"),
-                (24, "fxsr"),
-                (25, "sse"),
-                (26, "sse2"),
-                (28, "ht"),
-            ],
-        );
-        flags(self.ext_edx, &[(20, "nx"), (27, "rdtscp"), (29, "lm")]);
-        flags(
-            self.leaf1_ecx,
-            &[
-                (0, "pni"),
-                (1, "pclmulqdq"),
-                (5, "vmx"),
-                (9, "ssse3"),
-                (13, "cx16"),
-                (19, "sse4_1"),
-                (20, "sse4_2"),
-                (22, "movbe"),
-                (23, "popcnt"),
-                (25, "aes"),
-                (30, "rdrand"),
-                (31, "hypervisor"),
-            ],
-        );
-        flags(self.ext_ecx, &[(0, "lahf_lm"), (2, "svm")]);
-        flags(
-            self.leaf7_ebx,
-            &[
-                (3, "bmi1"),
-                (8, "bmi2"),
-                (9, "erms"),
-                (18, "rdseed"),
-                (19, "adx"),
-                (29, "sha_ni"),
-            ],
-        );
-        if self.avx_usable {
-            flags(self.leaf1_ecx, &[(12, "fma"), (28, "avx"), (29, "f16c")]);
-            flags(self.leaf7_ebx, &[(5, "avx2")]);
-        }
-        // AVX-512: each subset is reported only when the CPU advertises
-        // it in CPUID leaf 7 *and* the live XCR0 carries the opmask +
-        // ZMM_Hi + Hi16 group, so userspace never sees state the kernel
-        // does not save across a context switch. Bit positions are Intel
-        // SDM CPUID leaf 7 (cross-checked against Go `internal/cpu` and
-        // `iced-x86` `CpuidFeature`). `vaes` / `vpclmulqdq` / `gfni` are
-        // deliberately not listed: they are not `avx512*`-named and have
-        // different usability rules.
-        if self.avx512_usable {
-            flags(
-                self.leaf7_ebx,
-                &[
-                    (16, "avx512f"),
-                    (17, "avx512dq"),
-                    (21, "avx512ifma"),
-                    (26, "avx512pf"),
-                    (27, "avx512er"),
-                    (28, "avx512cd"),
-                    (30, "avx512bw"),
-                    (31, "avx512vl"),
-                ],
-            );
-            flags(
-                self.leaf7_ecx,
-                &[
-                    (1, "avx512vbmi"),
-                    (6, "avx512vbmi2"),
-                    (11, "avx512vnni"),
-                    (12, "avx512bitalg"),
-                    (14, "avx512vpopcntdq"),
-                ],
-            );
-            flags(
-                self.leaf7_edx,
-                &[
-                    (2, "avx512_4vnniw"),
-                    (3, "avx512_4fmaps"),
-                    (8, "avx512_vp2intersect"),
-                ],
-            );
-            flags(self.leaf7_1_eax, &[(5, "avx512_bf16")]);
+        for (_, name) in self.flags() {
+            out.push(' ');
+            out.push_str(name);
         }
         out.push('\n');
     }
+}
+
+/// `boot_cpu_data.x86_vendor` (`X86_VENDOR_*`, asm/processor.h). A vendor
+/// string no x86_64 `cpu_dev` claims, "VIA VIA VIA " among them, is
+/// `X86_VENDOR_UNKNOWN`.
+fn linux_vendor(vendor: ident::Vendor) -> u8 {
+    match vendor {
+        ident::Vendor::Intel => 0,
+        ident::Vendor::Amd => 2,
+        ident::Vendor::Centaur => 5,
+        ident::Vendor::Hygon => 9,
+        ident::Vendor::Zhaoxin => 10,
+        ident::Vendor::Via | ident::Vendor::Other(_) => 0xff,
+    }
+}
+
+/// `drivers/base/cpu.c::print_cpu_modalias` with x86's
+/// `CPU_FEATURE_TYPEFMT` (`"x86,ven%04Xfam%04Xmod%04X"`), then
+/// `",%04X"` per capability bit in ascending order.
+fn format_modalias(id: &ident::CpuId, words: &[u32; NCAPINTS]) -> String {
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "cpu:type:x86,ven{:04X}fam{:04X}mod{:04X}:feature:",
+        linux_vendor(id.vendor),
+        id.family,
+        id.model
+    );
+    for (word, &bits) in words.iter().enumerate() {
+        for bit in 0..32 {
+            if bits & (1 << bit) != 0 {
+                let _ = write!(out, ",{:04X}", word * 32 + bit);
+            }
+        }
+    }
+    out.push('\n');
+    out
+}
+
+/// `/sys/devices/system/cpu/modalias`: the boot CPU's vendor, family and
+/// model, and the features every sampled CPU has. Linux prints
+/// `boot_cpu_data`, whose capability words `identify_cpu` ANDs with each
+/// CPU's as it comes up; a CPU's sample here is taken once, on that CPU,
+/// by its telemetry worker (this read samples the CPU it runs on too).
+///
+/// LINUX-GAP: the features are the ones this kernel detects (the
+/// `/proc/cpuinfo` flags). Linux also lists the unnamed bits of the CPUID
+/// words it copies, and its synthetic and scattered words (3, 7, 8, 11,
+/// 13-15, 17, 19-21), which NARF does not compute.
+pub(crate) fn cpu_modalias() -> String {
+    record_current_cpu_info();
+    let boot = get(0).map(|sample| sample.id).unwrap_or_else(ident::read);
+    let mut common: Option<[u32; NCAPINTS]> = None;
+    for slot in INFO.iter() {
+        let Some(sample) = *slot.lock() else {
+            continue;
+        };
+        let words = sample.capability_words();
+        common = Some(match common {
+            None => words,
+            Some(mut acc) => {
+                for (a, w) in acc.iter_mut().zip(words) {
+                    *a &= w;
+                }
+                acc
+            }
+        });
+    }
+    format_modalias(&boot, &common.unwrap_or([0; NCAPINTS]))
 }
 
 fn smoke_lscpu_cpuid_fields() -> narf_kernel_test::TestResult {
@@ -351,3 +507,73 @@ fn smoke_lscpu_cpuid_fields() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/procfs/lscpu", smoke_lscpu_cpuid_fields);
+
+/// `print_cpu_modalias`: the type, then each detected feature's
+/// `X86_FEATURE_*` number in ascending order (word * 32 + CPUID bit), with
+/// the same usability gates as the cpuinfo flags.
+fn smoke_cpu_modalias_features() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let mut id = ident::read();
+    id.vendor = ident::Vendor::Amd;
+    id.family = 0x19;
+    id.model = 0x74;
+    let mut sample = CpuInfo {
+        id,
+        max_basic: 16,
+        // fpu (0x0000), sse2 (0x001A); bit 10 is not a detected flag.
+        leaf1_edx: 1 | (1 << 26) | (1 << 10),
+        // sse4_2 (4*32+20 = 0x0094), avx (4*32+28) gated off below.
+        leaf1_ecx: (1 << 20) | (1 << 28),
+        // avx2 (9*32+5) gated off.
+        leaf7_ebx: 1 << 5,
+        leaf7_ecx: 0,
+        leaf7_edx: 0,
+        leaf7_1_eax: 0,
+        // lm (1*32+29 = 0x003D).
+        ext_edx: 1 << 29,
+        // svm (6*32+2 = 0x00C2).
+        ext_ecx: 1 << 2,
+        address_sizes: 0,
+        clflush_bytes: 0,
+        avx_usable: false,
+        avx512_usable: false,
+        arch_caps: Some(0),
+        btc_no: false,
+        srso_no: false,
+        tsa_no: false,
+    };
+    let want = "cpu:type:x86,ven0002fam0019mod0074:feature:,0000,001A,003D,0094,00C2\n";
+    if format_modalias(&sample.id, &sample.capability_words()) != want {
+        return TestResult::Fail("modalias must list the detected features in X86_FEATURE order");
+    }
+    // With the YMM state saved: avx (0x009C) and avx2 (0x0125).
+    sample.avx_usable = true;
+    sample.id.vendor = ident::Vendor::Via;
+    let want = "cpu:type:x86,ven00FFfam0019mod0074:feature:,0000,001A,003D,0094,009C,00C2,0125\n";
+    if format_modalias(&sample.id, &sample.capability_words()) != want {
+        return TestResult::Fail("gated features and an unknown vendor are wrong");
+    }
+    // The live file: this CPU's sample is part of it, and every listed
+    // feature is a cpuinfo flag of this CPU.
+    let live = cpu_modalias();
+    let here = get(percpu::current_cpu() as u32).map(|s| s.capability_words());
+    let Some((head, features)) = live.trim_end().split_once(":feature:") else {
+        return TestResult::Fail("live modalias lacks :feature:");
+    };
+    if !head.starts_with("cpu:type:x86,ven") || !live.ends_with('\n') {
+        return TestResult::Fail("live modalias type is malformed");
+    }
+    let Some(here) = here else {
+        return TestResult::Fail("reading the modalias must sample this CPU");
+    };
+    for f in features.split(',').filter(|f| !f.is_empty()) {
+        let Ok(n) = usize::from_str_radix(f, 16) else {
+            return TestResult::Fail("feature numbers must be hex");
+        };
+        if f.len() != 4 || n / 32 >= NCAPINTS || here[n / 32] & (1 << (n % 32)) == 0 {
+            return TestResult::Fail("a listed feature is not one this CPU has");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("filesystem/procfs/lscpu", smoke_cpu_modalias_features);

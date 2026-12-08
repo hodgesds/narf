@@ -179,6 +179,92 @@ pub fn rdmsr_or_gp(index: u32) -> Result<u64, MsrFault> {
     }
 }
 
+/// [`rdmsr_or_gp`] from interrupt context (a cross-CPU call's target, an
+/// IPI handler): an outer probe the interrupt landed inside, armed or
+/// already caught, is preserved across the access.
+pub fn rdmsr_or_gp_nested(index: u32) -> Result<u64, MsrFault> {
+    crate::x86_64::probe::nested_register_access(|| rdmsr_or_gp(index))
+}
+
+/// [`wrmsr_or_gp`] from interrupt context; see [`rdmsr_or_gp_nested`].
+pub fn wrmsr_or_gp_nested(index: u32, value: u64) -> Result<(), MsrFault> {
+    crate::x86_64::probe::nested_register_access(|| wrmsr_or_gp(index, value))
+}
+
+/// Why an MSR access on another CPU failed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MsrOnCpuError {
+    /// The access faulted on the target.
+    Fault(MsrFault),
+    /// The call did not run there ([`narf_lib::smp_call::call_on_cpu`]).
+    Call(narf_lib::smp_call::CallError),
+}
+
+/// One cross-CPU MSR request, passed to the target by address (Linux's
+/// `struct msr_info`).
+struct MsrInfo {
+    index: u32,
+    value: u64,
+}
+
+fn fault_code(f: MsrFault) -> u64 {
+    match f {
+        MsrFault::GeneralProtection => 1,
+        MsrFault::OtherTrap(v) => 2 + u64::from(v),
+    }
+}
+
+fn fault_of(code: u64) -> Result<(), MsrOnCpuError> {
+    match code {
+        0 => Ok(()),
+        1 => Err(MsrOnCpuError::Fault(MsrFault::GeneralProtection)),
+        c => Err(MsrOnCpuError::Fault(MsrFault::OtherTrap((c - 2) as u32))),
+    }
+}
+
+fn rdmsr_on_target(arg: u64) -> u64 {
+    // SAFETY: `arg` is the address of the caller's `MsrInfo`, which stays
+    // alive and untouched until `call_on_cpu` returns; a withdrawn call
+    // never runs.
+    let info = unsafe { &mut *(arg as *mut MsrInfo) };
+    match rdmsr_or_gp_nested(info.index) {
+        Ok(v) => {
+            info.value = v;
+            0
+        }
+        Err(f) => fault_code(f),
+    }
+}
+
+fn wrmsr_on_target(arg: u64) -> u64 {
+    // SAFETY: as in `rdmsr_on_target`.
+    let info = unsafe { &*(arg as *const MsrInfo) };
+    match wrmsr_or_gp_nested(info.index, info.value) {
+        Ok(()) => 0,
+        Err(f) => fault_code(f),
+    }
+}
+
+/// `rdmsrq_safe_on_cpu` (arch/x86/lib/msr-smp.c): read `index` on `cpu`,
+/// catching a `#GP` there.
+pub fn rdmsr_safe_on_cpu(cpu: u32, index: u32) -> Result<u64, MsrOnCpuError> {
+    let mut info = MsrInfo { index, value: 0 };
+    let code =
+        narf_lib::smp_call::call_on_cpu(cpu, rdmsr_on_target, core::ptr::addr_of_mut!(info) as u64)
+            .map_err(MsrOnCpuError::Call)?;
+    fault_of(code)?;
+    Ok(info.value)
+}
+
+/// `wrmsrq_safe_on_cpu`: write `value` to `index` on `cpu`.
+pub fn wrmsr_safe_on_cpu(cpu: u32, index: u32, value: u64) -> Result<(), MsrOnCpuError> {
+    let mut info = MsrInfo { index, value };
+    let code =
+        narf_lib::smp_call::call_on_cpu(cpu, wrmsr_on_target, core::ptr::addr_of_mut!(info) as u64)
+            .map_err(MsrOnCpuError::Call)?;
+    fault_of(code)
+}
+
 /// Write a 64-bit MSR, catching `#GP` instead of panicking.
 ///
 /// Same probe-armed pattern as [`rdmsr_or_gp`]. Use for MSRs that

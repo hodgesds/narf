@@ -190,11 +190,10 @@ pub fn power_save() -> i32 {
 }
 
 /// `param_set_xint`: a changed `power_save` is applied to every probed
-/// controller at once (`snd_hda_set_power_save`).
-// LINUX-GAP: dropping to 0 stops future parks; a controller parked at
-// that moment stays parked until its next use, where Linux's
-// pm_runtime_forbid resumes it. Linux also keeps a 3 s delay for codecs
-// with auto_runtime_pm; NARF parks only whole controllers.
+/// controller at once (`snd_hda_set_power_save`,
+/// [`IntelHda::apply_power_save`]). No lock is held across the wakes.
+// LINUX-GAP: Linux keeps a 3 s delay at power_save=0 for codecs with
+// auto_runtime_pm; NARF parks only whole controllers, so 0 keeps them up.
 pub fn set_power_save(seconds: i32) {
     if POWER_SAVE_S.swap(seconds, Ordering::Relaxed) == seconds {
         return;
@@ -205,9 +204,7 @@ pub fn set_power_save(seconds: i32) {
         .map(|(_, dev, _)| dev.clone())
         .collect();
     for dev in devs {
-        dev.autosuspend_ms
-            .store(power_save_ms(seconds), Ordering::Release);
-        dev.kick_pm();
+        dev.apply_power_save(seconds);
     }
 }
 
@@ -2173,6 +2170,26 @@ impl IntelHda {
         self.kick_pm();
     }
 
+    /// `snd_hda_codec_set_power_save` with the new `power_save`: a delay
+    /// allows autosuspend again (`pm_runtime_allow`) and restarts the idle
+    /// clock of a controller that is up; 0 or less forbids it
+    /// (`pm_runtime_forbid`), which resumes a parked controller and its
+    /// codecs now. As in Linux, a failed wake is not the writer's error.
+    pub(super) fn apply_power_save(&self, seconds: i32) {
+        let delay = power_save_ms(seconds);
+        self.autosuspend_ms.store(delay, Ordering::Release);
+        if delay == POWER_SAVE_OFF {
+            if self.ensure_active().is_ok() {
+                self.mark_last_busy();
+            }
+        } else if !self.suspended.load(Ordering::Acquire)
+            && !self.codecs_suspended.load(Ordering::Acquire)
+        {
+            self.mark_last_busy();
+        }
+        self.kick_pm();
+    }
+
     /// Wake the autosuspend service: a reference went, or a wake left the
     /// controller up with none held.
     fn kick_pm(&self) {
@@ -2194,7 +2211,11 @@ impl IntelHda {
             // parked (a hotplug) wakes the controller and its codecs, which
             // re-read their jacks; the delay then runs again.
             if self.codec_wake_pending() && self.ensure_active().is_ok() {
-                return Autosuspend::Wait(self.autosuspend_ms.load(Ordering::Acquire));
+                let delay = self.autosuspend_ms.load(Ordering::Acquire);
+                if delay == POWER_SAVE_OFF {
+                    return Autosuspend::Held;
+                }
+                return Autosuspend::Wait(delay);
             }
             return Autosuspend::Parked;
         }
@@ -2214,7 +2235,12 @@ impl IntelHda {
         if idle_ms < delay {
             return Autosuspend::Wait(delay - idle_ms);
         }
-        let unheld = || self.power_refs.load(Ordering::Acquire) == 0;
+        // Checked again right before the park: a power_save=0 written
+        // since the delay was read forbids it.
+        let unheld = || {
+            self.power_refs.load(Ordering::Acquire) == 0
+                && self.autosuspend_ms.load(Ordering::Acquire) != POWER_SAVE_OFF
+        };
         // `azx_runtime_idle`: without AZX_DCAPS_PM_RUNTIME, or with
         // power_save_controller off, the controller stays up and only the
         // codecs suspend.
@@ -2279,7 +2305,8 @@ pub(super) async fn autosuspend_service(weak: alloc::sync::Weak<IntelHda>) {
 }
 
 /// Parks the autosuspend service until the controller could be parked (up,
-/// no reference, no running stream), or `None` once it is gone.
+/// no reference, no running stream, `power_save` not 0), or `None` once it
+/// is gone.
 struct PmIdle<'a>(&'a alloc::sync::Weak<IntelHda>);
 
 impl core::future::Future for PmIdle<'_> {
@@ -2296,6 +2323,7 @@ impl core::future::Future for PmIdle<'_> {
                 && !dev.codecs_suspended.load(Ordering::Acquire)
                 && dev.power_refs.load(Ordering::Acquire) == 0
                 && dev.streams_idle()
+                && dev.autosuspend_ms.load(Ordering::Acquire) != POWER_SAVE_OFF
         };
         if idle(&dev) {
             return core::task::Poll::Ready(Some(()));

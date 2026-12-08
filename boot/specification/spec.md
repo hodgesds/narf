@@ -163,6 +163,30 @@ warning naming the sizes to the boot UART at store time (#960 — a
 256-byte cap previously dropped trailing tokens, including the test
 harness's `test_subsystem_exclude=`, without a trace).
 
+`narf_boot::dtb_crc::{record(phys, blob), boot_crc(phys, len) -> Option<u32>}`:
+the aarch64 `parse_raw` records `crc32_be(~0, blob)` over the DTB's
+`fdt_totalsize` bytes as soon as it has the blob (Linux
+`early_init_dt_verify` → `of_fdt_crc32`); `/sys/firmware/fdt` is published
+only while the blob still matches it.
+
+`narf_boot::esrt::{find, carve, reserved}`: with an EFI system table and
+memory map in the handoff, `parse_raw` applies `efi_esrt_init`'s checks to
+the ESRT and, when it lies in `EfiBootServicesData`, keeps its page-rounded
+range out of usable RAM before `frame/` donates it (`efi_mem_reserve`): x86_64
+returns a copy of the bootloader map with the range split out as `Kernel`
+(`firmware_memory_map()` keeps the raw E820 view), aarch64 subtracts it with
+the DTB and initrd reservations. `reserved()` reports the range. The ESRT is
+optional: a table that fails the checks, or a map with no room, is skipped.
+
+`narf_boot::bgrt::{find, accepted}` does the same for the ACPI BGRT
+(`efi_bgrt_init`): the RSDP from the EFI configuration table, the first
+BGRT in its XSDT (RSDT for a revision 1 RSDP), at least 56 bytes, version
+0 or 1, image type 0, a non-null image in boot-services data (and inside
+that descriptor) or ACPI reclaim memory, and a `BM` header giving the image
+size. The page-rounded image is kept out of usable RAM like the ESRT, and
+`accepted()` returns the table only when it was (or the image is empty),
+for `/sys/firmware/acpi/bgrt/`.
+
 **Handoff validation checks (binding):**
 
 1. Every retained memory-map region is non-empty, its end address does

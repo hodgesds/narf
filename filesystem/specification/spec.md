@@ -367,7 +367,7 @@ value `ascii_filter`ed; the writable `uevent` carries `MODALIAS=`; and
 `/sys/firmware/dmi/tables/{smbios_entry_point,DMI}` are the entry point and
 the walked table, 0400 and sized as them.
 
-`sysfs::firmware_acpi::publish_acpi_tables(xsdt_entries, dsdt)` (called by
+`sysfs::firmware_acpi::publish_acpi_tables(xsdt_entries, dsdt, early)` (called by
 `narf-power`'s `acpi-sysfs-tables` initcall with `narf_acpi`'s XSDT walk and
 DSDT choice) rebuilds ACPICA's root table list — XSDT order, the FADT's DSDT,
 FACS and X_FACS right after the FADT — and publishes
@@ -375,11 +375,36 @@ FACS and X_FACS right after the FADT — and publishes
 (an instance number only when a signature repeats), 0400, sized to the table
 and read live through the direct map (`direct_map_read` refuses ranges outside
 the mapped window). `tables/data/{BERT,CCEL}` are the BERT error region and the
-CCEL log area; `tables/dynamic/` stays empty (NARF loads no tables at run
-time); `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
-at most 132 bytes). The source is kept and republished by the `acpi-tables`
-provider. `acpi/interrupts/` is not published: NARF keeps no per-GPE or SCI
-counters to report.
+CCEL log area. Tables AML `Load` installed before publication (`early`, from
+`narf_aml::table_load::subscribe`) are `tables/` entries numbered with the
+firmware's; `firmware_acpi::table_installed`, the install handler, puts later
+ones in `tables/dynamic/` (`acpi_sysfs_table_handler`), each numbered one past
+every earlier table of its signature, read from the installed copy. `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
+at most 132 bytes). `fpdt/` (Linux `drivers/acpi/acpi_fpdt.c`) follows the
+first FPDT's FBPT and S3PT subtables: `FBPT` / `S3PT` are 0400 binary files
+over them, and their records publish `boot/{firmware_start,bootloader_load,
+bootloader_launch,exitbootservice_start,exitbootservice_end}_ns`,
+`suspend/{suspend_start,suspend_end}_ns` and `resume/{resume_count,
+resume_prev_ns,resume_avg_ns}` ("%llu\n" / "%u\n"), read live; any malformed
+entry, subtable or record (or, on x86_64, an address above the CPUID
+physical width) publishes no `fpdt/` at all. `bgrt/` (Linux
+`drivers/acpi/bgrt.c`) is published for the BGRT `narf_boot::bgrt::accepted()`
+kept: `version`, `status`, `type`, `xoffset`, `yoffset` ("%d\n" of the table
+fields) and `image` (0444, the BMP, sized by its header), unless the image
+cannot be read. The source is kept and republished by the `acpi-tables`
+provider. `/sys/firmware/acpi/interrupts/` is published by
+`narf_drivers_platform::acpi_interrupts` once the SCI handler is installed
+(`acpi_irq_stats_init`): `gpe%02X` per FADT GPE, `ff_pmtimer`,
+`ff_gbl_lock`, `ff_pwr_btn`, `ff_slp_btn`, `ff_rt_clk`, `gpe_all`, `sci`,
+`sci_not` and `error`, all 0644. A read is `counter_show`'s `%8u` count of
+`narf_acpi::events`, and for a GPE or fixed event its `  EN`, ` STS`,
+dispatch-state (`invalid` without a handler or method or `_PRW` notify list,
+`enabled`, `wake_enabled`, `disabled`) and `masked` / `unmasked` columns; a
+GPE outside NARF's byte-port blocks reads -ENXIO. Writes follow
+`counter_set`: `disable` / `enable` / `clear`, `mask` / `unmask` (GPEs), a
+`kstrtoul` number sets the count, writing `sci` clears every counter, and
+anything else, an event without a handler, or a write to `gpe_all`,
+`sci_not` or `error` is -EINVAL.
 
 The built-in `firmware` provider publishes the boot-handoff firmware views.
 On x86_64, `/sys/firmware/memmap/<N>/{start,end,type}` is
@@ -396,7 +421,8 @@ a later entry for a GUID replacing an earlier one) and, on x86_64, `fw_vendor`,
 map, so the values are the physical ones Linux reads before the switch. An
 ESRT (`b122a263-3661-4f68-9929-78f8b0d62180`) that passes `efi_esrt_init`'s
 checks (in one boot-surviving EFI region, version 1, at most 128 entries, header
-and entries inside the region) and is not in RAM NARF's allocator owns appears
+and entries inside the region) and is not in RAM NARF's allocator owns (the
+boot handoff reserves a boot-services-data ESRT first, `narf_boot::esrt`) appears
 as `esrt/{fw_resource_count,fw_resource_count_max,fw_resource_version}` and
 `esrt/entries/entry<N>/{fw_class,fw_type,fw_version,lowest_supported_fw_version,
 capsule_flags,last_attempt_version,last_attempt_status}`, all 0400 and read
@@ -412,7 +438,10 @@ terminated). Names that collide in one directory are renamed `<name>#<N>`
 (`safe_name`), properties after a node's first subnode are dropped as libfdt
 drops them, and nodes 63 or more levels deep are skipped (`FDT_MAX_DEPTH`).
 Property files read the reserved firmware blob on demand. `/sys/firmware/fdt`
-(0400) is the whole blob (`of_fdt_raw_init`, without its boot-time CRC check).
+(0400) is the whole blob (`of_fdt_raw_init`), created only when the blob's
+`crc32_be(~0, ..)` equals the one the boot handoff recorded
+(`narf_boot::dtb_crc`); otherwise the console gets Linux's
+`OF: fdt: not creating '/sys/firmware/fdt': CRC check failed`.
 
 `sysfs::kobject_notify(kobj, attribute)` publishes a text-attribute change
 after its value changes. Each open has an independent event cursor (shared
@@ -422,6 +451,13 @@ registrations interested only in the always-reported error bit. Poll delivery
 alone does not consume the event. A logical VT activation notifies
 `/sys/class/tty/tty0/active` after releasing the VT state lock, allowing logind
 to update seat0's active session and transfer device ACLs.
+
+`sysfs::attr_wait::kobject_set_attr_wait(kobj, attribute, Arc<dyn AttrWait>)`
+makes a text attribute's read wait, as a Linux `show` that sleeps
+interruptibly (`wakeup_count_show`): while `AttrWait::ready()` is false a read
+at offset 0 reports `WouldBlock`, the read syscall parks on the file
+(`arm_readiness_exclusive` registers with `AttrWait::arm`, register-then-check)
+and runs again when woken; a signal ends it with `EINTR`. `poll` is unchanged.
 
 ### 3.0 Root-device orchestration
 
@@ -1306,6 +1342,19 @@ removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
 propagation are not yet provided.
 
+`cgroup2` mount options are the hierarchy's flags (`cgroupfs::root_flags`):
+`nsdelegate`, `favordynmods` and `memory_recursiveprot` are accepted, anything
+else is `EINVAL`. A mount or remount from the initial cgroup namespace sets
+the flags to exactly what it names; one from another namespace changes
+nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a writer
+inside a cgroup namespace gets `EPERM` writing any file of its namespace root
+but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
+`memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
+source or destination cgroup is outside its namespace. `favordynmods` and
+`memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
+`memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`features` list the delegatable files and the accepted options.
+
 `can_fork(parent_pid, parent_tid) -> bool` is Linux `cgroup_can_fork`: fork
 and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks and
 before creating anything, and fail with `EAGAIN` when it is false. It asks
@@ -1737,7 +1786,15 @@ targets retain the single-package, one-logical-CPU-per-core fallback.
 `offline` lists possible CPUs currently offline. `enabled` lists the CPUs
 admitted for bring-up, including parked CPUs. `kernel_max` is the highest
 logical CPU index the build supports. `isolated` and `housekeeping` are
-empty while no system-wide isolation or housekeeping mask is configured. Where hardware topology
+empty while no system-wide isolation or housekeeping mask is configured.
+On x86, `modalias` is `print_cpu_modalias`: it starts with
+`cpu:type:x86,venVVVVfamFFFFmodMMMM:feature:`, using Linux's
+`X86_VENDOR_*` number and the boot CPU's family and model. Then comes
+`,XXXX` for each `X86_FEATURE_*` number (word * 32 + CPUID bit), in
+ascending order. The features are the detected ones (the `/proc/cpuinfo`
+flags) common to every sampled CPU. Linux's synthetic and scattered words
+and unnamed CPUID bits are absent. NARF emits no CPU uevents, so it adds no
+`MODALIAS=` to any. Where hardware topology
 is known, `smt/active` reports whether any core has multiple online threads.
 `smt/control` reports `notimplemented` and returns ENODEV on writes.
 
@@ -2477,7 +2534,8 @@ reported only. Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
-`discard_alignment`.
+`discard_alignment`, and have no `queue/` or `removable` (Linux `part_attrs`;
+the queue kobject is the gendisk's).
 The owner-readable `/proc/<pid>/task/<tid>/io` exposes the selected thread's
 seven Linux I/O counters. The numeric nonleader alias and `thread-self/io`
 use the same thread accounting. The owner-readable `/proc/<pid>/io` sums
@@ -2554,9 +2612,33 @@ pub fn param_bool_text(v: bool) -> String;           // "Y\n" / "N\n"
 
 A built-in module's kobject carries only `uevent` and `parameters/` (no
 `initstate`, `refcnt`, `holders`), which is how kmod tells it from a loaded
-one; parameters keep their Linux modes. Published today: `usbcore`
-(`autosuspend`, `authorized_default`), `pcie_aspm` (`policy`) and
+one; parameters keep their Linux modes. The first `add_builtin_param_rw`
+of a parameter applies its `module.param=value` from the kernel command
+line through the store, as `parse_args` does at boot
+(`cmdline_param_values`: arguments before `--`, `-` = `_`, quotes dropped,
+every match in order; a refusal prints "Booting kernel: `v' invalid for
+parameter `m.p'"). Published today: `usbcore`
+(`autosuspend`, `authorized_default`, `quirks`), `pcie_aspm` (`policy`) and
 `snd_hda_intel` (`power_save`, `power_save_controller`).
+`/sys/kernel/` carries `kernel/ksysfs.c`'s `address_bits` and
+`cpu_byteorder`, and `fscaps` once userspace installs it
+(`install_fscaps_hook(fn() -> bool)`, the exec path's `file_caps_enabled`).
+`rcu_expedited` and `rcu_normal` (0644, `"%d\n"`, `kstrtoint(.., 0)` or
+`EINVAL`) are rcu §3.3's grace-period mode; `/sys/module/rcupdate/parameters/`
+mirrors them and `rcu_normal_after_boot` read-only.
+`/sys/kernel/irq/<n>/` (`kernel/irq/irqdesc.c` `irq_attrs`: `per_cpu_count`,
+`chip_name`, `hwirq`, `type`, `wakeup`, `name`, `actions`) exists for each
+vector that has `/proc/irq/<n>/` and is added and removed with it, from
+interrupts §3's `irq_desc::describe`. `/proc/interrupts` prints the same
+chip, hwirq, flow and actions after each line's counts (`irq_seq_show`).
+`/sys/devices/system/clocksource/clocksource0/` carries `current_clocksource`
+(0644; a store is `sysfs_get_uname`, `EINVAL` when empty or ≥ 32 bytes, then
+records the override), `available_clocksource` (names each followed by a
+space, then `\n`) and `unbind_clocksource` (0200; `ENODEV` / `EBUSY`), over
+time §3.3's `narf_time::clocksource`. No `clockevents` subsystem is projected.
+`profiling`, `kexec_loaded`, `kexec_crash_loaded`, `vmcoreinfo` and
+`uevent_helper` are absent, as on a Linux built without `CONFIG_PROFILING`,
+`CONFIG_KEXEC_CORE`, `CONFIG_VMCORE_INFO` and `CONFIG_UEVENT_HELPER`.
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev

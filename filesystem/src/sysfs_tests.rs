@@ -1502,13 +1502,13 @@ fn smoke_sysfs_block_size_sectors_and_stacking_dirs() -> TestResult {
             {
                 return TestResult::Fail("by-name and by-number views disagree");
             }
-            if node.attr_names().iter().any(|name| name.contains('/'))
-                || node
-                    .get_child("queue")
-                    .and_then(|q| q.attr_show("scheduler"))
-                    .as_deref()
-                    != Some("none\n")
-            {
+            // Only the gendisk has `queue/` (`blk_register_queue`); a
+            // partition's directory holds `part_attrs` alone.
+            let scheduler = node
+                .get_child("queue")
+                .and_then(|q| q.attr_show("scheduler"));
+            let want = (node.name() == "smoke-secblk0").then(|| String::from("none\n"));
+            if node.attr_names().iter().any(|name| name.contains('/')) || scheduler != want {
                 return TestResult::Fail("queue attributes must have valid directory entries");
             }
         }
@@ -2067,6 +2067,14 @@ fn smoke_sysfs_cpu_range_attrs() -> TestResult {
         if cpu_dir.attr_show(name).as_deref() != Some("\n") {
             return TestResult::Fail("empty CPU lists must contain a single newline");
         }
+    }
+    // print_cpu_modalias (format covered by filesystem/procfs/lscpu).
+    #[cfg(target_arch = "x86_64")]
+    if !cpu_dir
+        .attr_show("modalias")
+        .is_some_and(|m| m.starts_with("cpu:type:x86,ven") && m.contains(":feature:"))
+    {
+        return TestResult::Fail("x86 cpu modalias missing");
     }
 
     TestResult::Pass

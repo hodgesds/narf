@@ -32,10 +32,13 @@ extern crate alloc;
 pub mod ac_adapter;
 pub mod battery;
 pub mod buttons;
+pub mod events;
 pub mod fan;
+pub mod global_lock;
 pub mod gpe_wake;
 pub mod ioapic;
 pub mod lid;
+pub mod lpit;
 pub mod smbios;
 
 mod tests;

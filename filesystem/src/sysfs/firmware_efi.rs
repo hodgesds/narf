@@ -124,7 +124,9 @@ fn rd_u32(read: &PhysRead, at: u64) -> Option<u32> {
 /// of a type that survives boot, it is version 1, it holds no more than
 /// 128 entries, and header plus entries fit that region. `usable` says
 /// whether NARF gave a range to its page allocator: an ESRT there may
-/// already be overwritten (Linux reserves it; NARF cannot after the fact).
+/// already be overwritten. The boot handoff reserves a boot-services-data
+/// ESRT before the allocator takes RAM, as Linux does, so this refuses
+/// only one it could not reserve.
 fn esrt_check(
     read: &PhysRead,
     esrt: u64,
@@ -337,8 +339,14 @@ fn publish(info: &EfiInfo, read: &PhysRead) {
     }
 }
 
-/// Whether any of `[at, at + len)` is RAM NARF's allocator owns.
+/// Whether any of `[at, at + len)` is RAM NARF's allocator owns. The range
+/// the boot handoff reserved for the ESRT (`efi_mem_reserve`,
+/// [`narf_boot::esrt::reserved`]) is not.
 fn allocator_owns(at: u64, len: u64) -> bool {
+    if narf_boot::esrt::reserved().is_some_and(|(lo, hi)| lo <= at && at.saturating_add(len) <= hi)
+    {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         narf_boot::x86_64::firmware_memory_map().any(|e| {

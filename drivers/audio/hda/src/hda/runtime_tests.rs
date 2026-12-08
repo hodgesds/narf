@@ -4047,6 +4047,62 @@ fn native_hda_pm_power_save_params() -> TestResult {
 }
 kernel_test_in!("audio/hda/pm-codec-only", native_hda_pm_power_save_params);
 
+/// `snd_hda_set_power_save` → `snd_hda_codec_set_power_save`: power_save=0
+/// is `pm_runtime_forbid`, which resumes a parked controller at once, and
+/// the autosuspend service then sleeps instead of re-deciding in a loop; a
+/// delay is `pm_runtime_allow` again, counted from the write.
+fn native_hda_pm_power_save_zero_wakes_a_parked_controller() -> TestResult {
+    use core::future::Future;
+    let fixture = match Fixture::with(false, true) {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let dev = fixture.controller.as_ref().unwrap().clone();
+    dev.runtime_pm.store(true, Ordering::Release);
+    dev.autosuspend_ms.store(10, Ordering::Release);
+    super::wait(|| false, 20);
+    if dev.autosuspend() != Autosuspend::Parked || !dev.suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("the idle controller parks");
+    }
+    dev.apply_power_save(0);
+    if dev.suspended.load(Ordering::Acquire) || dev.codecs_suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("power_save=0 must wake the parked controller and its codecs");
+    }
+    if dev.autosuspend() != Autosuspend::Held {
+        return TestResult::Fail("power_save=0 keeps the controller up");
+    }
+    let weak = alloc::sync::Arc::downgrade(&dev);
+    let mut idle = super::PmIdle(&weak);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    let polled = core::pin::Pin::new(&mut idle).poll(&mut cx);
+    dev.pm_waker.lock().take();
+    if polled != core::task::Poll::Pending {
+        return TestResult::Fail("the autosuspend service must sleep while power_save is 0");
+    }
+    // Only the codecs suspended (power_save_controller=N): 0 wakes them too.
+    dev.autosuspend_ms.store(10, Ordering::Release);
+    super::wait(|| false, 20);
+    super::set_power_save_controller(false);
+    let step = dev.autosuspend();
+    super::set_power_save_controller(true);
+    if step != Autosuspend::CodecsSuspended {
+        return TestResult::Fail("power_save_controller=N suspends only the codecs");
+    }
+    dev.apply_power_save(0);
+    if dev.codecs_suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("power_save=0 must resume suspended codecs");
+    }
+    dev.apply_power_save(1);
+    if !matches!(dev.autosuspend(), Autosuspend::Wait(ms) if ms > 500) {
+        return TestResult::Fail("a delay allows autosuspend again, counted from the write");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "audio/hda/pm-codec-only",
+    native_hda_pm_power_save_zero_wakes_a_parked_controller
+);
+
 /// Linux `azx_runtime_suspend` arms WAKEEN for every codec slot before it
 /// shuts the link down, so a codec state change while parked (a monitor or
 /// headphone plugged) sets STATESTS and wakes the controller;

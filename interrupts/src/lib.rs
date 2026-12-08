@@ -23,6 +23,7 @@ extern crate alloc;
 pub mod affinity;
 pub mod dispatch;
 pub mod gic_dt;
+pub mod irq_desc;
 pub mod its_core;
 pub mod its_fw;
 pub mod of_irq;
@@ -183,13 +184,45 @@ fn membarrier_poke(targets: u64) {
 /// mutation is deliberately deferred to task context: a ready queue may grow,
 /// and scheduler policy callbacks are forbidden in hard-IRQ context.
 ///
-/// The one thing the handler does is `retrigger_next_event`: when another
+/// The handler's work is `retrigger_next_event`: when another
 /// CPU queued an earlier hrtimer on this CPU's base it set the base's
 /// retrigger flag before sending this IPI, and the handler re-programs the
 /// local clockevent from the base (a flag test otherwise).
+///
+/// It also serves expedited RCU grace periods: the expedite kick is this
+/// IPI, and [`rcu_expedite_ipi`] turns a pending request into a
+/// reschedule.
 #[cfg(target_arch = "x86_64")]
 pub fn install_resched_ipi() {
-    dispatch::install(VECTOR_RESCHED, narf_time::hrtimer::retrigger_next_event);
+    dispatch::install(VECTOR_RESCHED, resched_ipi);
+    narf_rcu::set_expedite_kick(rcu_expedite_kick);
+}
+
+#[cfg(target_arch = "x86_64")]
+fn resched_ipi() {
+    narf_time::hrtimer::retrigger_next_event();
+    rcu_expedite_ipi();
+}
+
+/// The expedite kick (`sync_rcu_exp_select_cpus`' IPIs): the reschedule
+/// vector to every CPU in `mask`.
+#[cfg(target_arch = "x86_64")]
+fn rcu_expedite_kick(mask: u64) {
+    let mask = mask & narf_lib::smp::online_bitmap();
+    if mask != 0 {
+        x86_64::apic::send_fixed_ipi(mask, VECTOR_RESCHED);
+    }
+}
+
+/// Target side of an expedited RCU grace period, from the reschedule IPI:
+/// `rcu_exp_handler`'s non-preemptible arm, `set_tsk_need_resched(current)`.
+/// The executor gets the CPU back at its next preemption point and reports
+/// a quiescent state at its next cooperative poll boundary. One relaxed
+/// load when no expedited grace period is waiting on this CPU.
+pub fn rcu_expedite_ipi() {
+    if narf_rcu::take_expedite_request() {
+        narf_scheduler::resched_current();
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

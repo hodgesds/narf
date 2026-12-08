@@ -878,6 +878,22 @@ pub unsafe fn query_variable_info(attributes: u32) -> Result<EfiVariableInfo, Ef
 /// in-progress work. Typically called only from panic / shutdown
 /// paths.
 pub unsafe fn reset_system(reset_type: EfiResetType) -> ! {
+    // SAFETY: forwarding the caller's contract.
+    unsafe { try_reset_system(reset_type) };
+    // No EFI table, function pointer zero, or the firmware came back:
+    // spin forever.
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Call EFI `ResetSystem()` and return if it does — Linux `efi_reboot`,
+/// whose caller goes on to the next restart method when the runtime is
+/// absent or the firmware call fails.
+///
+/// # Safety
+/// As [`reset_system`].
+pub unsafe fn try_reset_system(reset_type: EfiResetType) {
     if let Some(rt) = table() {
         // SAFETY: `rt` was validated in `install`.
         let fn_ptr_addr = unsafe { (*rt).reset_system };
@@ -898,10 +914,6 @@ pub unsafe fn reset_system(reset_type: EfiResetType) -> ! {
                 });
             }
         }
-    }
-    // No EFI table or function pointer zero: spin forever.
-    loop {
-        core::hint::spin_loop();
     }
 }
 

@@ -15,19 +15,20 @@
 //!
 //! Every value comes from `MSR_AMD_CPPC_CAP1` as each CPU's cpufreq worker
 //! read it on that CPU ([`note_cap1`]), the reference frequency NARF's
-//! cpufreq converts with, and the `_CPC` package. Sysfs readers never read
+//! cpufreq converts with, and the `_CPC` package. Frequencies are
+//! amd-pstate's `perf_to_freq` (rounded up), and the maximum
+//! ([`amd_max_freq_khz`], also `cpuinfo_max_freq`) scales by the effective
+//! highest perf. Sysfs readers never read
 //! an MSR or wait for another CPU, so the files register once every online
 //! CPU has reported its CAP1 ([`try_register`]).
 //!
+//! `boost` and `cpufreq/boost` are [`crate::cpufreq_boost`]'s.
+//!
 //! Not offered:
-//! - `boost` and `cpufreq/boost`: NARF has no core-performance-boost
-//!   control to toggle.
 //! - `stats/` (`cpufreq_stats`): Linux has none for amd-pstate or
 //!   intel_pstate (no frequency table); the `_PSS` backend never switches
 //!   P-states yet (`_PCT` programming is pending), so it has no
 //!   transitions to count.
-//! - `acpi_cppc/{feedback_ctrs,wraparound_time}`: both read the delivered
-//!   and reference counters of that CPU at read time.
 
 use alloc::format;
 use alloc::string::String;
@@ -42,7 +43,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::FsError;
 
 use crate::cppc::{Cap1, MSR_AMD_CPPC_CAP1};
-use crate::cpufreq::{backend, perf_to_khz, Backend};
+use crate::cpufreq::{backend, Backend};
 
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 
@@ -223,29 +224,78 @@ fn cap1_of(cpu: usize) -> Result<Cap1, FsError> {
     cap1(cpu).ok_or(FsError::NoDevice)
 }
 
-/// `perf` in kHz on `cpu`'s nominal-anchored scale (NARF's cpufreq
-/// conversion, so `amd_pstate_max_freq` equals `cpuinfo_max_freq`).
+/// `amd-pstate.h::perf_to_freq`: `DIV_ROUND_UP(nominal_freq * perf,
+/// nominal_perf)`, in kHz; 0 without a nominal perf.
+pub(crate) fn perf_to_freq(perf: u8, nominal_perf: u8, nominal_khz: u64) -> u64 {
+    if nominal_perf == 0 {
+        return 0;
+    }
+    (u128::from(nominal_khz) * u128::from(perf)).div_ceil(u128::from(nominal_perf)) as u64
+}
+
+/// `arch/x86/kernel/acpi/cppc.c::amd_get_max_frequency`, in MHz: the Zen 6
+/// heterogeneous client table by core type, else 0.
+fn amd_get_max_frequency(cpu: usize) -> u32 {
+    let (family, model) = family_model();
+    // amd.c `bsp_init_amd`: X86_FEATURE_ZEN6 models of family 0x1a.
+    let zen6 =
+        family == 0x1a && matches!(model, 0x50..=0x5f | 0x80..=0xaf | 0xc0..=0xcf | 0xd8..=0xef);
+    if !zen6 || !HTR_CORES.load(Ordering::Relaxed) || cpu >= MAX_CPUS {
+        return 0;
+    }
+    // max_freq_zen6_client, by `get_topology_cpu_type`.
+    match AMD_TYPE[cpu].load(Ordering::Relaxed) {
+        0 => 5025,
+        1 => 3524,
+        2 => 2399,
+        _ => 0,
+    }
+}
+
+/// amd-pstate's `cpudata->max_freq` (`amd_pstate_init_freq`), in kHz:
+/// [`amd_get_max_frequency`] when it knows the part, else
+/// `perf_to_freq(nominal_freq, perf.highest_perf)` where `msr_init_perf`
+/// set `highest_perf` to `amd_get_effective_highest_perf`. `None` while an
+/// online CPU's CAP1 is unknown.
+pub(crate) fn amd_max_freq_khz(cpu: usize, nominal_perf: u8, nominal_khz: u64) -> Option<u64> {
+    let table = amd_get_max_frequency(cpu);
+    if table != 0 {
+        return Some(u64::from(table) * 1000);
+    }
+    let numerator = u8::try_from(effective_highest_perf(cpu).ok()?).ok()?;
+    Some(perf_to_freq(numerator, nominal_perf, nominal_khz))
+}
+
+/// `perf` in kHz on `cpu`'s nominal-anchored scale, as amd-pstate's
+/// `perf_to_freq` rounds it.
 fn perf_khz(cpu: usize, perf: u8) -> Result<String, FsError> {
     let cap = cap1_of(cpu)?;
     let reference = crate::cpu_frequency::reference_khz().ok_or(FsError::NoDevice)?;
     Ok(format!(
         "{}\n",
-        perf_to_khz(perf, cap.nominal_perf(), reference)
+        perf_to_freq(perf, cap.nominal_perf(), reference)
     ))
 }
 
 /// Per-policy amd-pstate attributes (`amd_pstate_attr_visibility`).
 pub fn register_policy(policy: &Arc<Kobject>, cpu: usize, prefcore: bool) {
+    // show_amd_pstate_max_freq: cpudata->max_freq, also cpuinfo.max_freq
+    // with boost on.
     kobject_add_fallible_attr(policy, "amd_pstate_max_freq", move || {
-        perf_khz(cpu, cap1_of(cpu)?.highest_perf())
+        let cap = cap1_of(cpu)?;
+        let reference = crate::cpu_frequency::reference_khz().ok_or(FsError::NoDevice)?;
+        let khz = amd_max_freq_khz(cpu, cap.nominal_perf(), reference).ok_or(FsError::NoDevice)?;
+        Ok(format!("{khz}\n"))
     });
     kobject_add_fallible_attr(policy, "amd_pstate_lowest_nonlinear_freq", move || {
         perf_khz(cpu, cap1_of(cpu)?.lowest_nonlinear_perf())
     });
     // `show_amd_pstate_highest_perf` prints `perf.highest_perf`, which
     // `amd_pstate_init_perf` sets to `amd_get_effective_highest_perf`.
-    // LINUX-GAP: NARF's `amd_pstate_max_freq` / `cpuinfo_max_freq` still
-    // scale by each CPU's own CAP1 highest perf, not by this numerator.
+    // LINUX-GAP: the frequencies scale by it, but the CPPC request's max
+    // perf stays the CPU's own CAP1 highest perf, where Linux's is bounded
+    // by this numerator (`max_limit_perf`); changing the request needs a
+    // hardware A/B on preferred-core parts.
     kobject_add_fallible_attr(policy, "amd_pstate_highest_perf", move || {
         Ok(format!("{}\n", effective_highest_perf(cpu)?))
     });
@@ -274,6 +324,9 @@ const NOMINAL_PERF: usize = 1;
 const LOW_NON_LINEAR_PERF: usize = 2;
 const LOWEST_PERF: usize = 3;
 const GUARANTEED_PERF: usize = 4;
+const CTR_WRAP_TIME: usize = 10;
+const REFERENCE_CTR: usize = 11;
+const DELIVERED_CTR: usize = 12;
 const REFERENCE_PERF: usize = 18;
 const LOWEST_FREQ: usize = 19;
 const NOMINAL_FREQ: usize = 20;
@@ -498,14 +551,98 @@ pub fn perf_caps(cpc: &Cpc, cap1: Option<Cap1>) -> Result<PerfCaps, CppcError> {
     })
 }
 
+/// `struct cppc_perf_fb_ctrs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfFbCtrs {
+    pub reference: u64,
+    pub delivered: u64,
+    pub wraparound_time: u64,
+}
+
+/// `cpc_ffh_reg_valid` (arch/x86/kernel/acpi/cppc.c).
+fn ffh_reg_valid(reg: &CpcReg) -> bool {
+    reg.address <= u64::from(u32::MAX)
+        && reg.bit_width != 0
+        && reg.bit_width <= 64
+        && reg.bit_offset <= 64 - reg.bit_width
+}
+
+/// Whether [`perf_ctrs`] can read a counter entry: an integer or an FFH
+/// register (`cpc_read_ffh`); an optional one may also be absent.
+fn counter_readable(entry: Option<CpcEntry>, optional: bool) -> bool {
+    match entry {
+        Some(CpcEntry::Integer(_)) => true,
+        Some(CpcEntry::Register(reg)) if reg.space_id == SPACE_FFH => true,
+        Some(e) => optional && !e.supported(),
+        None => optional,
+    }
+}
+
+/// `cpc_read` of a feedback counter on `cpu`: an integer as is, or the
+/// FFH register's field, read on that CPU (`cpc_read_ffh`:
+/// `rdmsrq_safe_on_cpu`, `-EINVAL` for a malformed register).
+fn read_counter(cpu: usize, entry: Option<CpcEntry>) -> Result<u64, FsError> {
+    match entry {
+        Some(CpcEntry::Integer(v)) => Ok(v),
+        Some(CpcEntry::Register(reg)) if reg.space_id == SPACE_FFH => {
+            if !ffh_reg_valid(&reg) {
+                return Err(FsError::InvalidData);
+            }
+            use narf_arch::x86_64::msr::{rdmsr_safe_on_cpu, MsrOnCpuError};
+            use narf_lib::smp_call::CallError;
+            let raw = rdmsr_safe_on_cpu(cpu as u32, reg.address as u32).map_err(|e| match e {
+                MsrOnCpuError::Call(CallError::Offline) => FsError::NoDevice,
+                _ => FsError::Io(narf_block::BlockError::IOError),
+            })?;
+            let width = u32::from(reg.bit_width);
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            Ok((raw >> reg.bit_offset) & mask)
+        }
+        _ => Err(FsError::Unsupported),
+    }
+}
+
+/// `drivers/acpi/cppc_acpi.c::cppc_get_perf_ctrs`: the delivered and
+/// reference counters, then the wraparound time (all ones when the
+/// optional register is unsupported: the counters never wrap); `-EFAULT`
+/// when either counter reads 0.
+pub fn perf_ctrs(cpu: usize, cpc: &Cpc) -> Result<PerfFbCtrs, FsError> {
+    let delivered = read_counter(cpu, cpc.regs[DELIVERED_CTR])?;
+    let reference = read_counter(cpu, cpc.regs[REFERENCE_CTR])?;
+    let wraparound_time = match cpc.regs[CTR_WRAP_TIME].filter(|e| e.supported()) {
+        Some(entry) => read_counter(cpu, Some(entry))?,
+        None => u64::MAX,
+    };
+    if delivered == 0 || reference == 0 {
+        return Err(FsError::BadAddress);
+    }
+    Ok(PerfFbCtrs {
+        reference,
+        delivered,
+        wraparound_time,
+    })
+}
+
 /// One `struct cppc_perf_caps` member.
 type PerfCapsField = fn(&PerfCaps) -> u64;
 
 /// `cpuN/acpi_cppc/` (`cppc_attrs`, `show_cppc_data`: `"%llu\n"`). The
-/// values are static, so they are resolved now; an invalid table reads
-/// `-EFAULT` as Linux's. Nothing is registered when a register cannot be
-/// read here.
-pub fn register_acpi_cppc(cpu_kobj: &Arc<Kobject>, cpc: &Cpc, cap1: Option<Cap1>) -> bool {
+/// capability values are static, so they are resolved now; an invalid
+/// table reads `-EFAULT` as Linux's. Nothing is registered when a register
+/// cannot be read here. `feedback_ctrs` (`"ref:%llu del:%llu\n"`) and
+/// `wraparound_time` sample `cpu`'s counters at each read
+/// ([`perf_ctrs`]); they are left out when a counter is in a space NARF
+/// does not read (PCC, memory, I/O: LINUX-GAP).
+pub fn register_acpi_cppc(
+    cpu_kobj: &Arc<Kobject>,
+    cpu: usize,
+    cpc: &Cpc,
+    cap1: Option<Cap1>,
+) -> bool {
     let caps = match perf_caps(cpc, cap1) {
         Err(CppcError::Unreadable) => return false,
         Err(CppcError::Invalid) => Err(FsError::BadAddress),
@@ -524,6 +661,19 @@ pub fn register_acpi_cppc(cpu_kobj: &Arc<Kobject>, cpc: &Cpc, cap1: Option<Cap1>
     ];
     for (name, field) in fields {
         kobject_add_fallible_attr(&dir, name, move || caps.map(|c| format!("{}\n", field(&c))));
+    }
+    if counter_readable(cpc.regs[DELIVERED_CTR], false)
+        && counter_readable(cpc.regs[REFERENCE_CTR], false)
+        && counter_readable(cpc.regs[CTR_WRAP_TIME], true)
+    {
+        let cpc = *cpc;
+        kobject_add_fallible_attr(&dir, "feedback_ctrs", move || {
+            let c = perf_ctrs(cpu, &cpc)?;
+            Ok(format!("ref:{} del:{}\n", c.reference, c.delivered))
+        });
+        kobject_add_fallible_attr(&dir, "wraparound_time", move || {
+            Ok(format!("{}\n", perf_ctrs(cpu, &cpc)?.wraparound_time))
+        });
     }
     true
 }
@@ -587,7 +737,7 @@ pub fn try_register() {
             .and_then(|value| decode_cpc(&value));
         if let Some(cpc) = cpc {
             let cpu_kobj = get_or_create_child(&cpu_dir, &format!("cpu{cpu}"));
-            register_acpi_cppc(&cpu_kobj, &cpc, cap1(cpu));
+            register_acpi_cppc(&cpu_kobj, cpu, &cpc, cap1(cpu));
         }
     }
 }

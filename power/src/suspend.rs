@@ -111,7 +111,9 @@ pub(crate) fn claim_suspend_transition() -> Result<(), SuspendError> {
 /// Request a system-wide suspend through the synchronous device-PM surface.
 ///
 /// Drivers with firmware exchanges that require interrupts (for example
-/// ath11k WoWLAN) must use [`suspend_async`] instead.  This compatibility
+/// ath11k WoWLAN) must use [`suspend_async`] instead. This entry cannot
+/// wait for a filesystem, so it skips `sync_on_suspend`'s sync, which
+/// [`suspend_async`] runs.  This compatibility
 /// entry point deliberately retains the original no-await contract for
 /// callers that only own [`crate::device_pm::DevicePmOps`] callbacks.
 ///
@@ -157,6 +159,14 @@ async fn suspend_async_entry(
 ) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
     claim_suspend_transition()?;
+    // enter_state: `if (sync_on_suspend_enabled) pm_sleep_fs_sync()`, whose
+    // -EBUSY (a wakeup event during the sync) ends the attempt.
+    if crate::pm_sync::sync_on_suspend_enabled()
+        && crate::pm_sync::pm_sleep_fs_sync().await.is_err()
+    {
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Err(SuspendError::Aborted);
+    }
 
     let transition =
         crate::system_pm::prepare_async_system_pm_for(crate::system_pm::SystemSleepState::S3).await;
@@ -177,6 +187,16 @@ async fn suspend_async_entry(
     let result = suspend_after_claim(cap);
     let _ = transition.resume().await;
     result
+}
+
+/// `suspend_devices_and_enter(PM_SUSPEND_MEM)` for a caller that already
+/// holds the sleep transition: hibernation's `power_down` in
+/// `HIBERNATION_SUSPEND` mode, with the image on disk. Leaves the phase at
+/// `Idle`, as the S3 core does on every edge.
+pub(crate) fn suspend_devices_and_enter_claimed(
+    cap: &Cap<Power, narf_capabilities::Invoke>,
+) -> Result<(), SuspendError> {
+    suspend_after_claim(cap)
 }
 
 /// The original interrupt-gated platform/device phase after the caller has

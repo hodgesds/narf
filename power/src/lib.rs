@@ -48,7 +48,10 @@ pub mod pci_firmware;
 pub mod pci_pm;
 pub mod pci_wake;
 pub mod pcie_aspm_param;
+pub mod pm_sync;
 pub mod psci;
+pub mod reboot;
+pub mod reboot_sysfs;
 pub mod resume;
 pub mod runtime_pm;
 pub mod runtime_pm_pci;
@@ -73,6 +76,8 @@ pub mod cppc;
 
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
+#[cfg(target_arch = "x86_64")]
+pub mod cpufreq_boost;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq_extra;
 pub mod cpuidle_sysfs;
@@ -407,9 +412,14 @@ pub fn register_initcalls() {
         let mut entries = alloc::vec::Vec::new();
         // SAFETY: as above.
         let _ = unsafe { narf_acpi::walk_xsdt(xsdt, |phys, _| entries.push(phys)) };
+        // Tables AML `Load` installs: those so far are listed with the
+        // firmware's, later ones land in `tables/dynamic/`.
+        let early =
+            narf_aml::table_load::subscribe(narf_filesystem::sysfs::firmware_acpi::table_installed);
         narf_filesystem::sysfs::firmware_acpi::publish_acpi_tables(
             &entries,
             narf_acpi::dsdt_phys(),
+            early,
         );
         InitResult::Ok
     });
@@ -479,6 +489,11 @@ pub fn register_initcalls() {
     // Every PCI function's power/ runtime-PM group (dpm_sysfs_add).
     narf_init::register(Stage::Late, "power-runtime-sysfs", || {
         runtime_pm_sysfs::install();
+        InitResult::Ok
+    });
+    // /sys/kernel/reboot/ and the reboot= parameter.
+    narf_init::register(Stage::Late, "reboot-sysfs", || {
+        reboot_sysfs::install();
         InitResult::Ok
     });
     // /sys/module/pcie_aspm/parameters/policy.

@@ -3361,7 +3361,15 @@ fn do_execve_resolved(
     // the set-user-ID file's owner.)
     let exec_cred = {
         let mount_path = exec_mount_path.unwrap_or_else(|| apply_chroot(&cur_path));
-        exec_prepare_credentials(task, exec_file.as_deref(), &mount_path)
+        match exec_prepare_credentials(task, exec_file.as_deref(), &mount_path) {
+            Ok(cred) => cred,
+            // `security_bprm_creds_from_file` failed (`get_file_caps`):
+            // the exec fails before anything is loaded.
+            Err(errno) => {
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
+        }
     };
     let exec_aux = exec_auxv(task, &exec_cred);
 

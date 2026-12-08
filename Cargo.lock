@@ -3573,6 +3573,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-rcu",
  "narf-scheduler",
  "narf-time",
 ]
@@ -3752,6 +3753,7 @@ dependencies = [
  "narf-crypto",
  "narf-ctap2",
  "narf-drivers-tpm",
+ "narf-efi",
  "narf-event-bus",
  "narf-filesystem",
  "narf-init",

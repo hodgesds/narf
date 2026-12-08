@@ -147,6 +147,7 @@ const CAP_CAPLENGTH: u64 = 0x00; // u8
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const CAP_HCIVERSION: u64 = 0x02; // u16
 const CAP_HCSPARAMS1: u64 = 0x04; // u32: bits[7:0]=MaxSlots, [18:8]=MaxIntrs, [31:24]=MaxPorts
+const CAP_HCSPARAMS3: u64 = 0x0C; // u32: bits[7:0]=U1 exit latency, [31:16]=U2
 const CAP_HCCPARAMS1: u64 = 0x10; // u32
 const CAP_DBOFF: u64 = 0x14; // u32
 const CAP_RTSOFF: u64 = 0x18; // u32
@@ -500,6 +501,10 @@ pub struct Xhci {
     /// PORTSC array, so a naive 1..=max_ports walk would try the
     /// USB3 sibling and then fail Address Device.
     port_protocols: [u8; 256],
+    /// Highest Minor Revision of the USB 3 Supported Protocol
+    /// Capabilities (Linux `usb3_rhub.min_rev`): 0x10 / 0x20 for USB 3.1
+    /// / 3.2 hosts, or 0x1 on early 3.1 hosts.
+    usb3_min_rev: u8,
     /// USB2 ↔ USB3 sibling-port pairing. `port_siblings[N]` returns
     /// the OTHER logical port number that corresponds to the same
     /// physical receptacle. 0 = no sibling (xHCI lacks a second
@@ -1405,6 +1410,7 @@ impl Xhci {
         // for cap id 2 (Supported Protocol) which describes a
         // contiguous range of port numbers + their USB version.
         let mut port_protocols = [0u8; 256];
+        let mut usb3_min_rev = 0u8;
         let mut port_siblings = [0u8; 256];
         // Up to four Supported Protocol caps in practice (USB2 +
         // USB3 each per host-controller half on some xHCIs). Track
@@ -1488,6 +1494,11 @@ impl Xhci {
                         //          Protocol Defined (bytes 2..4)
                         //   +0x0C  Protocol Slot Type
                         let major = ((hdr >> 24) & 0xFF) as u8;
+                        if major == 3 {
+                            // xhci_add_in_port: the root hub keeps the
+                            // highest minor revision.
+                            usb3_min_rev = usb3_min_rev.max(((hdr >> 16) & 0xFF) as u8);
+                        }
                         // SAFETY: same.
                         let pinfo = unsafe { mmio.read32(cap_off + 0x08) };
                         let port_off = (pinfo & 0xFF) as usize;
@@ -1984,6 +1995,7 @@ impl Xhci {
             db_off: dboff as u64,
             csz_64byte,
             port_protocols,
+            usb3_min_rev,
             port_siblings,
             dcbaa,
             cmd_ring,
@@ -2385,6 +2397,52 @@ impl Xhci {
         } else {
             0
         }
+    }
+
+    /// The USB 3 root hub's minor version (`xhci_gen_setup`): 2 for a
+    /// USB 3.2 host, 1 for 3.1, 0 for 3.0.
+    pub fn usb3_minor_rev(&self) -> u8 {
+        if self.usb3_min_rev == 0x1 {
+            1
+        } else {
+            self.usb3_min_rev / 0x10
+        }
+    }
+
+    /// HCCPARAMS1.LTC (`HCC_LTC`): the USB 3 root hub reports LTM support
+    /// in its BOS (`xhci_create_usb3x_bos_desc`).
+    pub fn ltm_capable(&self) -> bool {
+        // SAFETY: identity-mapped MMIO; a read-only capability register.
+        unsafe { self.mmio.read32(CAP_HCCPARAMS1) & (1 << 6) != 0 }
+    }
+
+    /// The USB 3 root hub's `lpm_capable` (`usb_device_supports_lpm` on
+    /// the BOS `xhci_create_usb3x_bos_desc` builds): HCSPARAMS3's U1 or
+    /// U2 device exit latency is non-zero.
+    pub fn root_hub_lpm_capable(&self) -> bool {
+        // SAFETY: identity-mapped MMIO; a read-only capability register.
+        let p3 = unsafe { self.mmio.read32(CAP_HCSPARAMS3) };
+        p3 & 0xff != 0 || p3 >> 16 != 0
+    }
+
+    /// Rx / Tx lanes of the link on root port `port`: on a USB 3.1 or
+    /// later root hub (`hub_is_superspeedplus`) a SuperSpeed port's PORTLI
+    /// RLC / TLC plus one (`xhci_get_ext_port_status`, hub.c
+    /// `hub_port_wait_reset`), otherwise one each.
+    pub fn port_lanes(&self, port: u8) -> (u8, u8) {
+        if self.port_protocol(port) != 3
+            || self.usb3_minor_rev() == 0
+            || self.portsc(port).is_none()
+        {
+            return (1, 1);
+        }
+        let off = self.op_off + OP_PORTSC_BASE + ((port as u64 - 1) * PORT_REGS_STRIDE) + 8;
+        // SAFETY: identity-mapped MMIO; `portsc` checked the port range.
+        let li = unsafe { self.mmio.read32(off) };
+        (
+            (((li >> 16) & 0xf) + 1) as u8,
+            (((li >> 20) & 0xf) + 1) as u8,
+        )
     }
 
     pub fn portsc(&self, port: u8) -> Option<u32> {
@@ -4315,8 +4373,6 @@ impl Xhci {
     /// Ring the slot's doorbell. Dword layout (§5.6):
     /// bits[7:0] = DB Target (DCI), bits[31:16] = Stream ID.
     fn ring_slot_doorbell(&self, slot_id: u8, dci: u32) {
-        // Every transfer is submitted here (usb_submit_urb's urbnum).
-        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         let off = self.db_off + (slot_id as u64) * 4;
         // SAFETY: identity-mapped MMIO; slot_id < MaxSlots so the
         // doorbell array entry exists.
@@ -4617,6 +4673,9 @@ impl Xhci {
         }
         device_dma_barrier();
         self.ring_slot_doorbell(slot_id, DCI_CONTROL_EP);
+        // The control URB is queued (usb_hcd_submit_urb's urbnum): one
+        // count for the whole SETUP / DATA / STATUS TD.
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(())
     }
 
@@ -4679,6 +4738,15 @@ impl Xhci {
         .await
     }
 
+    /// `usb_control_msg`: a `USB_QUIRK_DELAY_CTRL_MSG` device gets 200 ms
+    /// before its next control message.
+    async fn linger_after_control(&self, slot_id: u8, generation: u64) {
+        let quirks = crate::usb_quirks::of((self.id, slot_id, generation));
+        if quirks & crate::usb_quirks::flags::DELAY_CTRL_MSG != 0 {
+            narf_time::sleep_ms(200).await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)] // SETUP fields plus retained slot generation.
     pub async fn control_in_generation(
         &self,
@@ -4705,6 +4773,7 @@ impl Xhci {
             self.settle_control_failure(slot_id, generation, error)
                 .await;
         }
+        self.linger_after_control(slot_id, generation).await;
         result
     }
 
@@ -4897,6 +4966,7 @@ impl Xhci {
             self.settle_control_failure(slot_id, generation, error)
                 .await;
         }
+        self.linger_after_control(slot_id, generation).await;
         result
     }
 
@@ -5297,8 +5367,11 @@ impl Xhci {
         // Need to compute the new "Context Entries" value: highest
         // DCI in use + 1, capped at 31. Default-control = DCI 1.
         let mut max_dci = existing_max;
+        let quirks = crate::usb_quirks::of((self.id, slot_id, generation));
 
-        for ep in endpoints.iter().copied() {
+        for mut ep in endpoints.iter().copied() {
+            // usb_parse_endpoint's LINEAR_*_INTR_BINTERVAL fix.
+            crate::usb_quirks::fix_endpoint(quirks, speed, &mut ep);
             let dci = ep.dci();
             if !(2..=31).contains(&dci) {
                 return Err(XhciError::CmdFailed(0xFB));
@@ -5929,6 +6002,7 @@ impl Xhci {
                 .map_err(bulk_error)?;
             self.ring_slot_doorbell(slot_id, u32::from(dci));
         }
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(token)
     }
 
@@ -6100,6 +6174,7 @@ impl Xhci {
         length: usize,
         data: &[u8],
         interrupt: bool,
+        new_urb: bool,
     ) -> Result<BulkToken, XhciError> {
         if !(2..=31).contains(&dci)
             || length > 4096
@@ -6187,7 +6262,29 @@ impl Xhci {
                 .map_err(bulk_error)?;
             self.ring_slot_doorbell(slot_id, u32::from(dci));
         }
+        if new_urb {
+            crate::usb_sysfs_ext::count_urb(self.id, slot_id);
+        }
         Ok(token)
+    }
+
+    /// Post one page-sized TD of a URB its submitter has already counted
+    /// (usbfs splits a URB into TDs, [`crate::usbfs::engine`]): the TD
+    /// moves data but is not a URB of its own, so `urbnum` stays put.
+    #[allow(clippy::too_many_arguments)] // TD shape plus retained slot generation.
+    pub(crate) fn begin_urb_td(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        generation: u64,
+        direction: BulkDirection,
+        length: usize,
+        data: &[u8],
+        interrupt: bool,
+    ) -> Result<BulkToken, XhciError> {
+        self.begin_bulk(
+            slot_id, dci, generation, direction, length, data, interrupt, false,
+        )
     }
 
     /// Submit a bulk-IN TD without imposing a receive timeout.
@@ -6206,6 +6303,7 @@ impl Xhci {
             length,
             &[],
             false,
+            true,
         )
     }
 
@@ -6227,6 +6325,7 @@ impl Xhci {
             length,
             &[],
             true,
+            true,
         )
     }
 
@@ -6246,6 +6345,7 @@ impl Xhci {
             BulkDirection::Out,
             data.len(),
             data,
+            true,
             true,
         )
     }
@@ -6287,6 +6387,7 @@ impl Xhci {
             data.len(),
             data,
             false,
+            true,
         )
     }
 
@@ -6450,6 +6551,7 @@ impl Xhci {
         })?;
         self.ep_enqueue_normal(slot_id, dci, phys, len)?;
         self.ring_slot_doorbell(slot_id, dci as u32);
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(phys)
     }
 
@@ -6558,6 +6660,7 @@ impl Xhci {
         })?;
         self.ep_enqueue_normal(slot_id, dci, phys, data.len() as u32)?;
         self.ring_slot_doorbell(slot_id, dci as u32);
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(())
     }
 

@@ -29,7 +29,10 @@
 //! (`runtime_pm_pci::register_pci_device` and `driver_pm::register` do);
 //! a function without one reads as Linux shows a device whose runtime PM
 //! was never enabled — `runtime_status` "unsupported", times 0 — with
-//! `control` "on" (`pci_pm_init` forbids runtime PM).
+//! `control` "on" (`pci_pm_init` forbids runtime PM). A function's
+//! `async` is its `power.async_suspend` in [`crate::device_pm`]: "enabled"
+//! from `pci_pm_init` unless a PCI fixup cleared it, and a store switches
+//! whether the device-PM fan-out suspends the function asynchronously.
 //!
 //! A driver whose own group owns the policy files (the Intel GPU's
 //! request mailbox, `runtime_control_status`) calls [`claim_policy`]: the
@@ -243,9 +246,9 @@ pub fn show(attr: &str, s: &RpmSysfsState) -> Result<String, FsError> {
             (false, false) => "forbidden\n",
             (false, true) => "enabled\n",
         }),
-        // async_show: NARF's system-sleep fan-out (`device_pm`) suspends
-        // and resumes every device in order; none is ever asynchronous
-        // (device_async_suspend_enabled() is false).
+        // async_show for an owner with no bus device behind it: nothing
+        // in `device_pm` acts for it, so it never runs asynchronously. A
+        // PCI function's file is [`add_async_attr`]'s.
         "async" => String::from("disabled\n"),
         _ => return Err(FsError::NotFound),
     })
@@ -287,8 +290,9 @@ pub fn store(attr: &str, owner: &dyn RuntimePmSysfs, buf: &[u8]) -> Result<(), F
             if sysfs_streq(buf, "disabled") {
                 Ok(())
             } else if sysfs_streq(buf, "enabled") {
-                // LINUX-GAP: device_pm has no asynchronous suspend phase,
-                // so device_enable_async_suspend has nothing to enable.
+                // LINUX-GAP: an owner with no bus device has no
+                // `device_pm` registration that could run asynchronously,
+                // and no `power.async_suspend` to keep.
                 Err(FsError::Unsupported)
             } else {
                 Err(FsError::InvalidData)
@@ -385,6 +389,35 @@ fn pci_function_hook(kobj: &Arc<Kobject>, device: BusDevice) {
     let power = get_or_create_child(kobj, "power");
     let addr = device.addr;
     populate_group(&power, Arc::new(move || owner_of(addr)));
+    add_async_attr(&power, addr);
+}
+
+/// `power/async` of a bus device (drivers/base/power/sysfs.c `async_show`
+/// / `async_store`, 0644): `power.async_suspend` as
+/// [`crate::device_pm::device_async_suspend_enabled`] keeps it.
+pub(crate) fn add_async_attr(power: &Kobject, addr: BusAddr) {
+    kobject_add_writable_attr(
+        power,
+        "async",
+        move || {
+            String::from(if crate::device_pm::device_async_suspend_enabled(addr) {
+                "enabled\n"
+            } else {
+                "disabled\n"
+            })
+        },
+        move |buf| {
+            if sysfs_streq(buf, "disabled") {
+                crate::device_pm::device_set_async_suspend(addr, false);
+                Ok(())
+            } else if sysfs_streq(buf, "enabled") {
+                crate::device_pm::device_set_async_suspend(addr, true);
+                Ok(())
+            } else {
+                Err(FsError::InvalidData)
+            }
+        },
+    );
 }
 
 /// Hook the group into every PCI function's sysfs node, present and

@@ -100,3 +100,72 @@ fn snapshot_ranges_are_merged() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/hibernate", snapshot_ranges_are_merged);
+
+/// `hibernate_preallocate_memory`'s sizing against `image_size` and
+/// `reserved_size`: an image that fits is kept whole, `image_size` brings it
+/// down but not below what cannot be reclaimed, and nothing exceeds
+/// `max_size` (half the memory less `PAGES_FOR_IO`, less twice the
+/// reserve).
+fn snapshot_image_target_follows_image_size() -> TestResult {
+    let saved_image = image_size();
+    let saved_reserved = reserved_size();
+    let r = (|| {
+        set_reserved_size(SPARE_BYTES);
+        // 1 GiB in use, 1 GiB free: max_size = (512 Ki - 1 Ki) / 2 - 512.
+        let (saveable, free) = (262_144u64, 262_144u64);
+        let max_size = (saveable + free - PAGES_FOR_IO) / 2 - 2 * 256;
+        set_image_size(u64::MAX / 2);
+        if image_target(saveable, free, 0) != max_size {
+            return Err("an image larger than max_size must shrink to it");
+        }
+        set_image_size(saveable * PAGE_SIZE);
+        if image_target(saveable / 4, free, 0) != saveable / 4 {
+            return Err("an image under image_size must stay whole");
+        }
+        set_image_size(0);
+        if image_target(saveable, free, 100_000) != max_size.min(saveable - 100_000) {
+            return Err("image_size 0 must shrink to minimum_image_size");
+        }
+        set_image_size(4096 * 10_000);
+        if image_target(saveable / 4, free, saveable / 4) != 10_000 {
+            return Err("image_size must bound a reclaimable image");
+        }
+        // A larger reserve lowers max_size by twice its pages.
+        set_reserved_size(SPARE_BYTES * 4);
+        set_image_size(u64::MAX / 2);
+        if image_target(saveable, free, 0) != max_size - 2 * 768 {
+            return Err("reserved_size must lower max_size twice over");
+        }
+        if margin(0) != BOOKKEEPING_PAGES + 1024 {
+            return Err("reserved_size must widen the copy margin");
+        }
+        Ok(())
+    })();
+    set_image_size(saved_image);
+    set_reserved_size(saved_reserved);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/hibernate", snapshot_image_target_follows_image_size);
+
+/// `hibernate_image_size_init` / `hibernate_reserved_size_init`: two fifths
+/// of RAM, and 1 MiB.
+fn snapshot_image_size_defaults() -> TestResult {
+    if IMAGE_SIZE_SET.load(Ordering::Acquire) && image_size() != IMAGE_SIZE.load(Ordering::Acquire)
+    {
+        return TestResult::Fail("image_size must show the stored value");
+    }
+    if !IMAGE_SIZE_SET.load(Ordering::Acquire) {
+        let total = frame::stats().total as u64;
+        if image_size() != total * 2 / 5 * PAGE_SIZE {
+            return TestResult::Fail("image_size must default to 2/5 of RAM");
+        }
+    }
+    if SPARE_BYTES != 1 << 20 {
+        return TestResult::Fail("reserved_size must default to SPARE_PAGES pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/hibernate", snapshot_image_size_defaults);

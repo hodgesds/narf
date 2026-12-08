@@ -15,7 +15,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_power_core::executor;
 use narf_power_core::{CState, IdleHints};
 
-use super::{register_cpu, register_global};
+use super::{register_cpu, register_global, register_lpit};
 
 fn smoke_cpuidle_sysfs_global_files() -> TestResult {
     let root = Kobject::new_root("cpu");
@@ -249,4 +249,72 @@ fn smoke_cpuidle_sysfs_states_disable_and_accounting() -> TestResult {
 kernel_test_in!(
     "power/cpuidle_sysfs",
     smoke_cpuidle_sysfs_states_disable_and_accounting
+);
+
+/// `acpi_lpit.c`: each residency file exists only for a counter the LPIT
+/// describes, and shows `"%llu\n"` microseconds or the read's error.
+fn smoke_cpuidle_sysfs_lpit_residency_files() -> TestResult {
+    use narf_acpi::lpit::{self, GenericAddress, LpitCounters, LpitFiles, Residency};
+    static COUNTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    COUNTER.store(72_000, core::sync::atomic::Ordering::SeqCst);
+    let dir = Kobject::new_root("cpuidle");
+    register_lpit(
+        &dir,
+        LpitFiles {
+            system: true,
+            cpu: false,
+        },
+    );
+    let counter = |bit_width| Residency {
+        gaddr: GenericAddress {
+            space_id: lpit::ACPI_ADR_SPACE_SYSTEM_MEMORY,
+            bit_width,
+            bit_offset: 0,
+            access_width: 3,
+            address: 0xfe00_013c,
+        },
+        frequency: 24_000,
+    };
+    let saved = lpit::__test_swap_state(
+        LpitCounters {
+            mem: Some(counter(32)),
+            ffh: None,
+        },
+        COUNTER.as_ptr() as u64,
+    );
+    let r = (|| {
+        let names = dir.attr_names();
+        if names.contains(&"low_power_idle_cpu_residency_us")
+            || !names.contains(&"low_power_idle_system_residency_us")
+        {
+            return Err("only the described counter may get a residency file");
+        }
+        if dir
+            .attr_show_result("low_power_idle_system_residency_us")
+            .as_deref()
+            != Ok("3000000\n")
+        {
+            return Err("the system residency must show %llu\\n microseconds");
+        }
+        lpit::__test_swap_state(
+            LpitCounters {
+                mem: Some(counter(12)),
+                ffh: None,
+            },
+            COUNTER.as_ptr() as u64,
+        );
+        if dir.attr_show_result("low_power_idle_system_residency_us") != Err(FsError::InvalidData) {
+            return Err("an unreadable width must be EINVAL");
+        }
+        Ok(())
+    })();
+    lpit::__test_swap_state(saved.0, saved.1);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/cpuidle_sysfs",
+    smoke_cpuidle_sysfs_lpit_residency_files
 );

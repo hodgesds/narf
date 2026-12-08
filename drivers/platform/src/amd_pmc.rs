@@ -18,15 +18,27 @@
 //! Around each park, as Linux's `amd_pmc_s2idle_*` do:
 //! - **prepare:** reset and start SMU logging (the metrics table), then the
 //!   OS hint;
-//! - **check:** the 2.5 s delay before re-entering S0i3 after a wakeup
-//!   that did reach it (over-voltage protection), or that the
-//!   `need_suspend_delay` quirk or `amd_pmc.delay_suspend=1` asks for; then
-//!   the idle mask;
+//! - **check:** the 2.5 s delay on every check after the first of this
+//!   suspend (re-entry after an intermediate wakeup), or on the first when
+//!   the `need_suspend_delay` quirk or `amd_pmc.delay_suspend=1` asks for
+//!   it; then the idle mask;
 //! - **restore:** the OS hint, the log dump, the deepest-state check, and
 //!   the restore quirks ([`crate::amd_pmc_quirks`]).
 //!
-//! Every wait runs on the raw cycle counter, because the park has frozen
-//! `CLOCK_MONOTONIC`.
+//! **Locking.** `pmc.lock` is a mutex ([`narf_lib::mutex::Mutex`], Linux's
+//! `dev->lock`): no transaction runs with interrupts masked for the lock's
+//! sake. A debugfs read sleeps for the lock and in every mailbox wait, as
+//! Linux's do. The LPS0 hooks run inside the power service's executor poll
+//! on the boot CPU (`check` inside the park, where `CLOCK_MONOTONIC` is
+//! frozen), which can neither sleep nor wait for a holder that sleeps on
+//! its CPU. So the suspend takes the lock beforehand: an
+//! [`narf_power::system_pm`] hook awaits it in the s2idle prepare (where the
+//! power task can yield to the holder) and keeps it until the paired resume.
+//! The hooks use that hold and never contend, as in Linux, where frozen
+//! processes cannot hold `dev->lock`; readers arriving meanwhile sleep until
+//! resume. The hooks' own waits run on the raw cycle counter
+//! ([`amd_smu::WaitMode::Spin`]), and the 2.5 s delay runs outside any lock
+//! the hook itself took.
 //!
 //! The debugfs statistics (`/sys/kernel/debug/amd_pmc`) are in
 //! the `debugfs` child module (`amd_pmc_debugfs.rs`).
@@ -36,7 +48,10 @@
 //! - Cezanne's RTC wake programming beyond its version gate. NARF has no RTC
 //!   alarm API, so no alarm is ever pending, which is
 //!   `amd_pmc_verify_czn_rtc`'s "no alarm" path.
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// `amd_pmc_acpi_ids`.
@@ -54,7 +69,9 @@ const REGISTER_ARG_1AH_80H: u32 = 0xa18; // linux: AMD_PMC_REGISTER_ARG_1AH_80H
 const REGISTER_RSP_1AH_80H: u32 = 0xa14; // linux: AMD_PMC_REGISTER_RSP_1AH_80H
                                          // The window (AMD_PMC_MAPPING_SIZE, AMD_PMC_BASE_ADDR_*) and the response
                                          // codes are shared with amd_pmf and live in `amd_smu`.
-use crate::amd_smu::{self, SmuError, SmuMailbox, BASE_ADDR_HI, BASE_ADDR_LO, MAPPING_SIZE};
+use crate::amd_smu::{
+    self, SmuError, SmuMailbox, WaitMode, BASE_ADDR_HI, BASE_ADDR_LO, MAPPING_SIZE,
+};
 #[cfg(feature = "kernel-test")]
 use crate::amd_smu::{window, RESULT_OK};
 
@@ -68,8 +85,10 @@ const SMU_MSG_LOG_START: u32 = 0x06; // linux: SMU_MSG_LOG_START
 const SMU_MSG_LOG_RESET: u32 = 0x07; // linux: SMU_MSG_LOG_RESET
 const SMU_MSG_LOG_DUMP_DATA: u32 = 0x08; // linux: SMU_MSG_LOG_DUMP_DATA
 const SMU_MSG_GET_SUP_CONSTRAINTS: u32 = 0x09; // linux: SMU_MSG_GET_SUP_CONSTRAINTS
-/// `usleep_range(DELAY_MIN_US, ...)` before a data reply is read.
+/// `usleep_range(DELAY_MIN_US, 10 * DELAY_MAX_US)` before a data reply is
+/// read.
 const DELAY_MIN_US: u64 = 2000; // linux: DELAY_MIN_US
+const DELAY_MAX_US: u64 = 3000; // linux: DELAY_MAX_US
 /// `msleep(2500)` in `amd_pmc_s2idle_check`.
 // linux: n/a (literal 2500 ms in amd_pmc_s2idle_check)
 const SUSPEND_DELAY_US: u64 = 2_500_000;
@@ -229,14 +248,15 @@ pub fn send(mb: &mut impl Mailbox, info: &CpuInfo, arg: u32, msg: u32) -> Result
 }
 
 /// `amd_pmc_send_cmd` with a data reply: the argument register, read after
-/// PMFW's `DELAY_MIN_US`.
+/// `usleep_range(DELAY_MIN_US, 10 * DELAY_MAX_US)`.
 pub fn send_read(
     mb: &mut impl Mailbox,
     info: &CpuInfo,
     arg: u32,
     msg: u32,
 ) -> Result<u32, PmcError> {
-    amd_smu::send_read(mb, &info.regs(), arg, msg, DELAY_MIN_US).map_err(PmcError::from)
+    amd_smu::send_read(mb, &info.regs(), arg, msg, DELAY_MIN_US, 10 * DELAY_MAX_US)
+        .map_err(PmcError::from)
 }
 
 /// `amd_pmc.delay_suspend` and `amd_pmc.disable_workarounds`.
@@ -385,8 +405,9 @@ pub fn czn_rtc_hint(mb: &mut impl Mailbox, st: &mut State, arg: u32) -> Result<u
     Ok(arg)
 }
 
-/// `amd_pmc_s2idle_prepare`: SMU logging reset and started, then the OS hint
-/// with 1 (plus, on Cezanne, the RTC programming).
+/// `amd_pmc_s2idle_prepare`: the next check is the first of this suspend
+/// (`is_first_check_after_suspend = true`), SMU logging reset and started,
+/// then the OS hint with 1 (plus, on Cezanne, the RTC programming).
 pub fn prepare(mb: &mut impl Mailbox, st: &mut State) -> Result<(), PmcError> {
     st.first_check = true;
     let _ = setup_logging(mb, st);
@@ -397,11 +418,6 @@ pub fn prepare(mb: &mut impl Mailbox, st: &mut State) -> Result<(), PmcError> {
     send(mb, &st.info, arg, st.info.os_hint)
 }
 
-/// `amd_pmc_intermediate_wakeup_need_delay`: the last wakeup came out of
-/// S0i3, and entering it again at once can trip over-voltage protection.
-fn intermediate_wakeup_need_delay(mb: &mut impl Mailbox, st: &mut State) -> bool {
-    metrics(mb, st).is_ok_and(|m| m.s0i3_last_entry_status != 0)
-}
 /// `amd_pmc_want_suspend_delay`: the `need_suspend_delay` quirk unless
 /// disabled, or `delay_suspend=1`.
 fn want_suspend_delay(st: &State) -> bool {
@@ -429,14 +445,30 @@ pub struct Check {
     pub delayed: bool,
     pub idle_mask: Option<u32>,
 }
-/// `amd_pmc_s2idle_check`: the delay if needed, then the idle mask.
-pub fn check(mb: &mut impl Mailbox, st: &mut State) -> Check {
-    let delayed = intermediate_wakeup_need_delay(mb, st) || want_suspend_delay(st);
-    if delayed {
-        mb.delay_us(SUSPEND_DELAY_US);
-    }
-    let idle_mask = idle_mask(mb, st).ok();
+/// `amd_pmc_s2idle_check`'s first half: whether to `msleep(2500)` before
+/// the next S0i3 entry. Every check but the first after `prepare` (an
+/// intermediate wakeup re-entering) delays, and the first does when
+/// `amd_pmc_want_suspend_delay` says so.
+pub fn check_needs_delay(st: &State) -> bool {
+    !st.first_check || want_suspend_delay(st)
+}
+/// `amd_pmc_s2idle_check`'s second half, after the delay: the idle mask,
+/// and the first check after this suspend is done.
+pub fn check_idle_mask(mb: &mut impl Mailbox, st: &mut State) -> Option<u32> {
+    let mask = idle_mask(mb, st).ok();
     st.first_check = false;
+    mask
+}
+/// `amd_pmc_s2idle_check` for a caller that owns the mailbox outright: the
+/// delay if needed (`msleep(2500)`, through the mailbox's wait), then the
+/// idle mask. The LPS0 hook runs the two halves itself, with the delay
+/// outside the lock.
+pub fn check(mb: &mut impl Mailbox, st: &mut State) -> Check {
+    let delayed = check_needs_delay(st);
+    if delayed {
+        mb.usleep_range(SUSPEND_DELAY_US, SUSPEND_DELAY_US);
+    }
+    let idle_mask = check_idle_mask(mb, st);
     Check { delayed, idle_mask }
 }
 /// `amd_pmc_s2idle_restore`. The OS hint with 0, then (except on Picasso)
@@ -454,15 +486,16 @@ pub fn restore(mb: &mut impl Mailbox, st: &mut State) -> (Result<(), PmcError>, 
     (hint, deepest)
 }
 
-/// The bound PMC: its mapped window, the metrics table mapping, and its
-/// state.
-struct Bound {
-    mmio: Mmio,
+/// The bound PMC: its mailbox (the mapped window and the metrics table
+/// mapping on hardware), and its state.
+struct Bound<M> {
+    mmio: M,
     state: State,
 }
 struct Mmio {
     regs: u64,
     table: Option<u64>,
+    wait: WaitMode,
 }
 impl SmuMailbox for Mmio {
     fn read32(&mut self, offset: u32) -> u32 {
@@ -476,6 +509,12 @@ impl SmuMailbox for Mmio {
     }
     fn now_ns(&mut self) -> u64 {
         amd_smu::raw_ns()
+    }
+    fn set_wait_mode(&mut self, mode: WaitMode) {
+        self.wait = mode;
+    }
+    fn usleep_range(&mut self, min_us: u64, max_us: u64) {
+        amd_smu::usleep_range(self.wait, min_us, max_us);
     }
 }
 impl Mailbox for Mmio {
@@ -531,13 +570,157 @@ impl Mailbox for Mmio {
         }
     }
 }
-/// `pmc.lock`: one mailbox transaction at a time.
-static PMC: IrqSafeSpinLock<Option<Bound>> = IrqSafeSpinLock::new(None);
+/// `pmc.lock` (Linux `dev->lock`, a mutex) and the PMC it guards, plus the
+/// hold a suspend-to-idle keeps on it (see the module docs).
+struct Pmc<M: 'static> {
+    lock: Mutex<Option<Bound<M>>>,
+    /// The guard the s2idle prepare took ([`Pmc::hold`]), until the
+    /// paired resume drops it ([`Pmc::release`]). This spinlock covers
+    /// only taking the guard out and putting it back, never a transaction.
+    hold: IrqSafeSpinLock<Option<MutexGuard<'static, Option<Bound<M>>>>>,
+}
+impl<M: Mailbox + Send + 'static> Pmc<M> {
+    const fn new() -> Self {
+        Self {
+            lock: Mutex::new(None),
+            hold: IrqSafeSpinLock::new(None),
+        }
+    }
+    /// `amd_pmc_send_cmd`'s `guard(mutex)(&dev->lock)`, for a caller outside
+    /// the s2idle bracket: wait for the lock as `mode` allows, then run `f`
+    /// on the bound PMC with its waits in `mode`. `None` if nothing is
+    /// bound.
+    #[track_caller]
+    fn with_lock<R>(&self, mode: WaitMode, f: impl FnOnce(&mut Bound<M>) -> R) -> Option<R> {
+        let mut guard = amd_smu::lock(&self.lock, mode);
+        let bound = guard.as_mut()?;
+        bound.mmio.set_wait_mode(mode);
+        Some(f(bound))
+    }
+    /// The lock for an async caller (a debugfs read): awaited, so the
+    /// reader sleeps; its waits then use whatever the polling context
+    /// allows ([`WaitMode::current`]).
+    async fn with_lock_async<R>(&self, f: impl FnOnce(&mut Bound<M>) -> R) -> Option<R> {
+        let mut guard = self.lock.lock().await;
+        let bound = guard.as_mut()?;
+        bound.mmio.set_wait_mode(WaitMode::current());
+        Some(f(bound))
+    }
+    /// The LPS0 hooks' access: through the suspend's hold when it took one,
+    /// else (the synchronous `suspend_to_idle`, which has no async prepare)
+    /// the lock taken without sleeping. The waits always spin: the hooks
+    /// run inside an executor poll, and `check` in the park, where
+    /// `CLOCK_MONOTONIC` is frozen.
+    fn with_suspend<R>(&self, f: impl FnOnce(&mut Bound<M>) -> R) -> Option<R> {
+        // The hooks and the hold's release run in order on the one task
+        // that runs the suspend, so the slot is never emptied under them.
+        let held = self.hold.lock().take();
+        let Some(mut guard) = held else {
+            return self.with_lock(WaitMode::Spin, f);
+        };
+        let out = guard.as_mut().map(|bound| {
+            bound.mmio.set_wait_mode(WaitMode::Spin);
+            f(bound)
+        });
+        *self.hold.lock() = Some(guard);
+        out
+    }
+    /// Take `pmc.lock` for the coming suspend-to-idle and keep it. Awaited
+    /// in the power task's async prepare, so a holder on any CPU (the boot
+    /// CPU included) runs to its release.
+    async fn hold(&'static self) {
+        if self.held() {
+            return;
+        }
+        let guard = self.lock.lock().await;
+        *self.hold.lock() = Some(guard);
+    }
+    /// Drop the suspend's hold (the paired resume); readers that queued
+    /// meanwhile get the lock in order.
+    fn release(&self) {
+        let guard = self.hold.lock().take();
+        drop(guard);
+    }
+    fn held(&self) -> bool {
+        self.hold.lock().is_some()
+    }
+}
+
+static PMC: Pmc<Mmio> = Pmc::new();
 static BOUND: AtomicBool = AtomicBool::new(false);
 
 /// Whether the driver bound (Linux's `CONFIG_AMD_PMC` with the driver probed).
 pub fn bound() -> bool {
     BOUND.load(Ordering::Acquire)
+}
+
+/// `amd_pmc_s2idle_prepare` on `pmc`.
+fn lps0_prepare<M: Mailbox + Send + 'static>(pmc: &Pmc<M>) {
+    pmc.with_suspend(|Bound { mmio, state }| {
+        if let Err(error) = prepare(mmio, state) {
+            log(format_args!("suspend failed: {error:?}"));
+        }
+    });
+}
+/// `amd_pmc_s2idle_check` on `pmc`. The 2.5 s delay (`delay_us`) runs
+/// between two lock sections, as Linux's `msleep(2500)` runs outside
+/// `dev->lock`.
+fn lps0_check<M: Mailbox + Send + 'static>(pmc: &Pmc<M>, delay_us: fn(u64)) {
+    let Some((first, delayed)) =
+        pmc.with_suspend(|Bound { state, .. }| (state.first_check, check_needs_delay(state)))
+    else {
+        return;
+    };
+    if delayed {
+        if first {
+            log(format_args!(
+                "delaying suspend by 2.5s to avoid a platform bug"
+            ));
+        }
+        delay_us(SUSPEND_DELAY_US);
+    }
+    let mask = pmc.with_suspend(|Bound { mmio, state }| check_idle_mask(mmio, state));
+    if let Some(Some(mask)) = mask {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::PriorityWriter::<7>,
+            "amd_pmc: SMU idlemask s0i3: {mask:#x}"
+        );
+    }
+}
+/// `amd_pmc_s2idle_restore` on `pmc`, with `amd_pmc_validate_deepest`'s
+/// report.
+fn lps0_restore<M: Mailbox + Send + 'static>(pmc: &Pmc<M>) {
+    let Some((hint, deepest)) = pmc.with_suspend(|Bound { mmio, state }| restore(mmio, state))
+    else {
+        return;
+    };
+    if let Err(error) = hint {
+        log(format_args!("resume failed: {error:?}"));
+    }
+    // amd_pmc_validate_deepest: the S0i3 residency, or 0 when the
+    // last suspend missed the deepest state.
+    if let Some(m) = deepest {
+        narf_power::suspend_stats::pm_report_hw_sleep_time(if m.s0i3_last_entry_status != 0 {
+            m.timein_s0i3_lastcapture
+        } else {
+            0
+        });
+    }
+    match deepest {
+        Some(m) if m.s0i3_last_entry_status == 0 => {
+            log(format_args!("Last suspend didn't reach deepest state"));
+        }
+        Some(m) => {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::PriorityWriter::<7>,
+                "amd_pmc: last suspend in deepest state for {}us",
+                m.timein_s0i3_lastcapture
+            );
+        }
+        None => {}
+    }
 }
 
 struct Lps0Hooks;
@@ -546,65 +729,39 @@ impl narf_power::lps0::Handler for Lps0Hooks {
         "amd_pmc"
     }
     fn prepare(&self) {
-        let mut pmc = PMC.lock();
-        if let Some(Bound { mmio, state }) = pmc.as_mut() {
-            if let Err(error) = prepare(mmio, state) {
-                log(format_args!("suspend failed: {error:?}"));
-            }
-        }
+        lps0_prepare(&PMC);
     }
     fn check(&self) {
-        let mut pmc = PMC.lock();
-        if let Some(Bound { mmio, state }) = pmc.as_mut() {
-            let first = state.first_check;
-            let done = check(mmio, state);
-            if done.delayed && first {
-                log(format_args!(
-                    "delaying suspend by 2.5s to avoid a platform bug"
-                ));
-            }
-            if let Some(mask) = done.idle_mask {
-                use core::fmt::Write as _;
-                let _ = writeln!(
-                    narf_console::PriorityWriter::<7>,
-                    "amd_pmc: SMU idlemask s0i3: {mask:#x}"
-                );
-            }
-        }
+        lps0_check(&PMC, amd_smu::spin_us);
     }
     fn restore(&self) {
-        let mut pmc = PMC.lock();
-        if let Some(Bound { mmio, state }) = pmc.as_mut() {
-            let (hint, deepest) = restore(mmio, state);
-            if let Err(error) = hint {
-                log(format_args!("resume failed: {error:?}"));
+        lps0_restore(&PMC);
+    }
+}
+/// The suspend hold: `pmc.lock` taken in the s2idle prepare, released in
+/// the paired resume. Other sleep states run no LPS0 hooks and take
+/// nothing.
+struct SuspendHold;
+impl narf_power::system_pm::AsyncSystemPm for SuspendHold {
+    fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+    fn prepare_suspend_target<'a>(
+        &'a self,
+        target: narf_power::system_pm::SystemSleepState,
+    ) -> narf_power::system_pm::SystemPmFuture<'a> {
+        Box::pin(async move {
+            if target == narf_power::system_pm::SystemSleepState::S0Idle {
+                PMC.hold().await;
             }
-            // amd_pmc_validate_deepest: the S0i3 residency, or 0 when the
-            // last suspend missed the deepest state.
-            if let Some(m) = deepest {
-                narf_power::suspend_stats::pm_report_hw_sleep_time(
-                    if m.s0i3_last_entry_status != 0 {
-                        m.timein_s0i3_lastcapture
-                    } else {
-                        0
-                    },
-                );
-            }
-            match deepest {
-                Some(m) if m.s0i3_last_entry_status == 0 => {
-                    log(format_args!("Last suspend didn't reach deepest state"));
-                }
-                Some(m) => {
-                    use core::fmt::Write as _;
-                    let _ = writeln!(
-                        narf_console::PriorityWriter::<7>,
-                        "amd_pmc: last suspend in deepest state for {}us",
-                        m.timein_s0i3_lastcapture
-                    );
-                }
-                None => {}
-            }
-        }
+            Ok(())
+        })
+    }
+    fn resume_from_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
+        Box::pin(async {
+            PMC.release();
+            Ok(())
+        })
     }
 }
 static HOOKS: Lps0Hooks = Lps0Hooks;
@@ -660,15 +817,17 @@ pub fn init() -> Result<(), PmcError> {
             None => crate::amd_pmc_quirks::Quirk::default(),
         }
     };
-    *PMC.lock() = Some(Bound {
+    *amd_smu::lock(&PMC.lock, WaitMode::current()) = Some(Bound {
         mmio: Mmio {
             regs: mapping.va(),
             table: None,
+            wait: WaitMode::Spin,
         },
         state: State::new(root.id.device, info, quirk, options),
     });
     BOUND.store(true, Ordering::Release);
     narf_power::lps0::register(&HOOKS);
+    narf_power::system_pm::register_async_system_pm("amd_pmc", Arc::new(SuspendHold));
     debugfs::register(info.scratch.is_some());
     // amd_pmc_probe: the residency counter is 64 bits wide.
     narf_power::suspend_stats::pm_report_max_hw_sleep(u64::MAX);

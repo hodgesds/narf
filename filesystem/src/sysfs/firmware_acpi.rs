@@ -17,8 +17,15 @@
 //! `acpi_table_attr_init` does (`SSDT1`, `SSDT2`, … only when a signature
 //! repeats). Reads go to the live table: the firmware owns the FACS and
 //! changes it at run time. `tables/data/` carries the BERT error region
-//! and the CCEL event log; `tables/dynamic/` lists tables loaded at run
-//! time, which NARF's AML interpreter does not do, so it stays empty.
+//! and the CCEL event log.
+//!
+//! Tables AML `Load` installs join the root table list after the
+//! firmware's (`narf_aml::table_load`). Those installed before the
+//! projection is first published are ordinary `tables/` entries, as in
+//! Linux, where `acpi_tables_sysfs_init` lists everything installed by
+//! then; later ones are reported through the install handler and land in
+//! `tables/dynamic/` (`acpi_sysfs_table_handler`), named after every
+//! earlier table of the same signature (`SSDT9` after eight SSDTs).
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -29,6 +36,11 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{get_or_create_child, get_root, kobject_add_attr, kobject_add_sized_bin_attr, Kobject};
+
+#[path = "firmware_acpi_bgrt.rs"]
+mod bgrt;
+#[path = "firmware_acpi_fpdt.rs"]
+mod fpdt;
 
 /// Reads physical memory: `false` when the range cannot be read.
 pub type PhysRead = Arc<dyn Fn(u64, &mut [u8]) -> bool + Send + Sync>;
@@ -57,19 +69,66 @@ struct Source {
     xsdt_entries: Vec<u64>,
     dsdt: Option<u64>,
     read: PhysRead,
+    /// Run-time tables installed before the first publication.
+    early: Vec<Arc<[u8]>>,
+    /// Run-time tables installed since, in install order.
+    dynamic: Vec<Arc<[u8]>>,
 }
 
 static SOURCE: IrqSafeSpinLock<Option<Source>> = IrqSafeSpinLock::new(None);
 
+/// Installs reported before [`publish_acpi_tables`] stored its source.
+static PENDING: IrqSafeSpinLock<Vec<Arc<[u8]>>> = IrqSafeSpinLock::new(Vec::new());
+
 /// Publish the firmware's ACPI tables: `xsdt_entries` are the RSDT/XSDT
 /// child pointers in table order, `dsdt` the DSDT address chosen from the
-/// FADT (`acpi_tb_select_address`).
-pub fn publish_acpi_tables(xsdt_entries: &[u64], dsdt: Option<u64>) {
-    publish_with(xsdt_entries, dsdt, Arc::new(direct_map_read));
+/// FADT (`acpi_tb_select_address`), `early` the run-time tables installed
+/// so far. Later installs go to [`table_installed`].
+pub fn publish_acpi_tables(xsdt_entries: &[u64], dsdt: Option<u64>, early: Vec<Arc<[u8]>>) {
+    publish_with(xsdt_entries, dsdt, Arc::new(direct_map_read), early);
     super::register_provider(super::SysfsProvider {
         name: "acpi-tables",
         populate: republish,
     });
+}
+
+/// The `ACPI_TABLE_EVENT_INSTALL` handler (`acpi_sysfs_table_handler`):
+/// add `table` to `tables/dynamic/`.
+pub fn table_installed(table: Arc<[u8]>) {
+    let name = {
+        let mut source = SOURCE.lock();
+        let Some(s) = source.as_mut() else {
+            PENDING.lock().push(table);
+            return;
+        };
+        let name = dynamic_name(s, s.dynamic.len(), &table);
+        s.dynamic.push(table.clone());
+        name
+    };
+    // No lock is held across the sysfs calls.
+    let tables = get_or_create_child(
+        &get_or_create_child(&get_or_create_child(&get_root(), "firmware"), "acpi"),
+        "tables",
+    );
+    add_bytes(&get_or_create_child(&tables, "dynamic"), &name, table);
+}
+
+/// `acpi_table_attr_init` for the `index`-th dynamic table: the instance
+/// is one past every earlier table's of that signature, and a first
+/// instance keeps the bare signature.
+fn dynamic_name(s: &Source, index: usize, table: &[u8]) -> String {
+    let sig = &table[..4];
+    let earlier = root_table_list(s)
+        .iter()
+        .filter(|t| t.signature == sig)
+        .count()
+        + s.early.iter().filter(|t| &t[..4] == sig).count()
+        + s.dynamic[..index].iter().filter(|t| &t[..4] == sig).count();
+    let sig = String::from_utf8_lossy(sig).into_owned();
+    match earlier {
+        0 => sig,
+        n => format!("{sig}{}", n + 1),
+    }
 }
 
 fn republish() {
@@ -79,13 +138,19 @@ fn republish() {
     }
 }
 
-fn publish_with(xsdt_entries: &[u64], dsdt: Option<u64>, read: PhysRead) {
-    let source = Source {
-        xsdt_entries: xsdt_entries.to_vec(),
-        dsdt,
-        read,
+fn publish_with(xsdt_entries: &[u64], dsdt: Option<u64>, read: PhysRead, early: Vec<Arc<[u8]>>) {
+    let source = {
+        let mut slot = SOURCE.lock();
+        let source = Source {
+            xsdt_entries: xsdt_entries.to_vec(),
+            dsdt,
+            read,
+            early,
+            dynamic: core::mem::take(&mut *PENDING.lock()),
+        };
+        *slot = Some(source.clone());
+        source
     };
-    *SOURCE.lock() = Some(source.clone());
     populate(&source);
 }
 
@@ -171,14 +236,14 @@ fn root_table_list(s: &Source) -> Vec<Table> {
 
 /// Filenames by `acpi_table_attr_init`: the signature, with the instance
 /// number appended once a signature occurs twice.
-fn table_names(list: &[Table]) -> Vec<String> {
+fn table_names(list: &[[u8; 4]]) -> Vec<String> {
     let mut seen: BTreeMap<[u8; 4], u32> = BTreeMap::new();
     list.iter()
-        .map(|t| {
-            let instance = seen.entry(t.signature).or_insert(0);
+        .map(|signature| {
+            let instance = seen.entry(*signature).or_insert(0);
             *instance += 1;
-            let sig = String::from_utf8_lossy(&t.signature).into_owned();
-            let repeated = list.iter().filter(|o| o.signature == t.signature).count() > 1;
+            let sig = String::from_utf8_lossy(signature).into_owned();
+            let repeated = list.iter().filter(|o| *o == signature).count() > 1;
             if *instance > 1 || repeated {
                 format!("{sig}{instance}")
             } else {
@@ -225,6 +290,25 @@ fn add_region(dir: &Kobject, name: &str, phys: u64, size: u64, read: &PhysRead) 
     );
 }
 
+/// A root-only binary file holding a run-time table's own copy.
+fn add_bytes(dir: &Kobject, name: &str, bytes: Arc<[u8]>) {
+    let size = bytes.len() as u64;
+    kobject_add_sized_bin_attr(
+        dir,
+        intern(name),
+        0o400,
+        size,
+        Arc::new(move |offset: usize, buf: &mut [u8]| {
+            let Some(rest) = bytes.get(offset..) else {
+                return 0;
+            };
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            n
+        }),
+    );
+}
+
 /// `acpi_data_objs`: the region a BERT or CCEL describes, if valid.
 fn data_region(read: &PhysRead, t: &Table) -> Option<(u64, u64)> {
     match &t.signature {
@@ -263,15 +347,29 @@ fn populate(s: &Source) {
     acpi.remove_child("tables");
     let tables = get_or_create_child(&acpi, "tables");
     let data = get_or_create_child(&tables, "data");
-    let _dynamic = get_or_create_child(&tables, "dynamic");
-    for (t, name) in list.iter().zip(table_names(&list)) {
+    let dynamic = get_or_create_child(&tables, "dynamic");
+    let signatures: Vec<[u8; 4]> = list
+        .iter()
+        .map(|t| t.signature)
+        .chain(s.early.iter().map(|t| [t[0], t[1], t[2], t[3]]))
+        .collect();
+    let mut names = table_names(&signatures).into_iter();
+    for (t, name) in list.iter().zip(names.by_ref()) {
         add_region(&tables, &name, t.phys, u64::from(t.length), &s.read);
         if let Some((addr, size)) = data_region(&s.read, t) {
             add_region(&data, &name, addr, size, &s.read);
         }
     }
+    for (t, name) in s.early.iter().zip(names) {
+        add_bytes(&tables, &name, t.clone());
+    }
+    for (i, t) in s.dynamic.iter().enumerate() {
+        add_bytes(&dynamic, &dynamic_name(s, i, t), t.clone());
+    }
     let profile = pm_profile(&s.read, &list);
     kobject_add_attr(&acpi, "pm_profile", move || format!("{profile}\n"));
+    fpdt::populate(&acpi, &s.read, &list);
+    bgrt::populate(&acpi, &s.read);
 }
 
 // ── Smoke tests ───────────────────────────────────────────────────────
@@ -327,6 +425,7 @@ fn smoke_sysfs_acpi_tables() -> narf_kernel_test::TestResult {
         &[0x1000, 0x2000, 0x3000, 0x8000, 0x6000, 0x7000],
         Some(0x4000),
         read,
+        Vec::new(),
     );
     let result = (|| -> Result<(), &'static str> {
         let acpi = get_root()
@@ -370,3 +469,77 @@ fn smoke_sysfs_acpi_tables() -> narf_kernel_test::TestResult {
     }
 }
 narf_kernel_test::kernel_test_in!("filesystem/sysfs/firmware-acpi", smoke_sysfs_acpi_tables);
+
+/// Run-time tables: those installed before publication are `tables/`
+/// entries numbered with the firmware's, later installs go to
+/// `tables/dynamic/` numbered after every earlier table of the signature
+/// (`acpi_table_attr_init`), and an install reported before publication
+/// is kept for it.
+fn smoke_sysfs_acpi_dynamic_tables() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let mem = |sig: &[u8; 4], tag: u8| -> Arc<[u8]> { fake_table(sig, 37, |t| t[36] = tag).into() };
+    let read = fake_memory(alloc::vec![
+        (0x1000, fake_table(b"SSDT", 40, |_| {})),
+        (0x2000, fake_table(b"SSDT", 40, |t| t[39] = 1)),
+    ]);
+    super::__reset_for_test();
+    PENDING.lock().clear();
+    table_installed(mem(b"OEMB", 9));
+    publish_with(&[0x1000, 0x2000], None, read, alloc::vec![mem(b"SSDT", 1)]);
+    table_installed(mem(b"SSDT", 2));
+    table_installed(mem(b"OEMA", 3));
+    table_installed(mem(b"OEMA", 4));
+    let result = (|| -> Result<(), &'static str> {
+        let tables = get_root()
+            .get_child("firmware")
+            .and_then(|f| f.get_child("acpi"))
+            .and_then(|a| a.get_child("tables"))
+            .ok_or("no tables/")?;
+        let mut names = tables.bin_attr_names();
+        names.sort();
+        if names != ["SSDT1", "SSDT2", "SSDT3"] {
+            return Err("early run-time tables are numbered with the firmware's");
+        }
+        let dynamic = tables.get_child("dynamic").ok_or("no tables/dynamic")?;
+        let mut names = dynamic.bin_attr_names();
+        names.sort();
+        if names != ["OEMA", "OEMA2", "OEMB", "SSDT4"] {
+            return Err("dynamic/ names differ from acpi_table_attr_init");
+        }
+        let mut buf = [0u8; 64];
+        if dynamic.bin_attr_size("SSDT4") != Some(37)
+            || dynamic.attr_mode("OEMA2") != Some(0o400)
+            || dynamic.bin_attr_read("SSDT4", 0, &mut buf) != Some(37)
+            || buf[36] != 2
+            || tables.bin_attr_read("SSDT3", 36, &mut buf) != Some(1)
+            || buf[0] != 1
+        {
+            return Err("run-time table files must hold the installed bytes");
+        }
+        // A rebuild names them the same way.
+        republish();
+        let dynamic = get_root()
+            .get_child("firmware")
+            .and_then(|f| f.get_child("acpi"))
+            .and_then(|a| a.get_child("tables"))
+            .and_then(|t| t.get_child("dynamic"))
+            .ok_or("no tables/dynamic after a rebuild")?;
+        let mut again = dynamic.bin_attr_names();
+        again.sort();
+        if again != names {
+            return Err("a rebuild must keep the dynamic/ names");
+        }
+        Ok(())
+    })();
+    *SOURCE.lock() = None;
+    PENDING.lock().clear();
+    super::__reset_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/sysfs/firmware-acpi",
+    smoke_sysfs_acpi_dynamic_tables
+);

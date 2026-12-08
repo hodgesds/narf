@@ -1173,6 +1173,15 @@ impl Shared {
 
     // ── Transfers ──
 
+    /// The engine accepted a URB (`usb_hcd_submit_urb` → `udev->urbnum`):
+    /// one count however many page TDs it moves in. A root hub's URBs are
+    /// answered here and have no `urbnum` to count in.
+    fn count_urb(&self) {
+        if let Target::Device(d) = &self.target {
+            crate::usb_sysfs_ext::count_urb(d.controller, d.slot);
+        }
+    }
+
     /// One control transfer, on the device or emulated for a root hub.
     async fn control(&self, setup: [u8; 8], data: &mut [u8]) -> Result<usize, i32> {
         match (&self.pipe, &self.target) {
@@ -1194,6 +1203,7 @@ impl Shared {
             st.engine.submit(s)?;
             sync
         };
+        self.count_urb();
         self.ensure_pump();
         let deadline = (timeout_ms != 0)
             .then(|| narf_time::monotonic_ns() + u64::from(timeout_ms) * 1_000_000);
@@ -1679,7 +1689,20 @@ impl Shared {
         }
         let setup = [0x01, 0x0b, altsetting as u8, 0, iface, 0, 0, 0];
         let mut manual = false;
-        match pipe.control(setup, &mut []).await {
+        // usb_set_interface: USB_QUIRK_NO_SET_INTF devices are not sent
+        // the request; it is taken as a STALL.
+        let no_set_intf = match &self.target {
+            Target::Device(d) => {
+                crate::usb_quirks::of_dev(d) & crate::usb_quirks::flags::NO_SET_INTF != 0
+            }
+            _ => false,
+        };
+        let sent = if no_set_intf {
+            Err(crate::device::UsbError::Stall)
+        } else {
+            pipe.control(setup, &mut []).await
+        };
+        match sent {
             Ok(_) => {}
             // USB 2.0 §9.4.10: a single-setting interface may STALL it.
             Err(crate::device::UsbError::Stall) if desc::num_altsettings(&config, iface) == 1 => {
@@ -1935,6 +1958,7 @@ impl Shared {
             uncharge(charge_bytes);
             return Err(e);
         }
+        self.count_urb();
         self.pump();
         self.ensure_pump();
         Ok(0)

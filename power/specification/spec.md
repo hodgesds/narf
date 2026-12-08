@@ -214,8 +214,14 @@ current_governor,current_governor_ro}` (`acpi_idle` on x86_64, `none`
 elsewhere; `current_governor` switches between `linear-scan` and `menu`) and,
 on x86_64, `cpuN/cpuidle/stateK/{name,desc,latency,residency,power,usage,time,
 rejected,above,below,disable,default_status}`, registered from a task pinned
-to each CPU after it builds its table. LPIT residency is not exposed (LPIT is
-parsed only).
+to each CPU after it builds its table. On x86_64 the global directory also
+carries Linux `acpi_lpit.c`'s `low_power_idle_system_residency_us` (the first
+enabled LPIT native entry with a system-memory counter, mapped uncached and
+read at its bit width) and `low_power_idle_cpu_residency_us` (the first with
+an FFH MSR counter, read with `rdmsr_or_gp` on the reading CPU, masked to its
+bit field), each `ticks * 1000000 / frequency` with the frequency from the
+entry or `tsc_khz * 1000`, and present only when the LPIT describes it
+(`narf_acpi::lpit`).
 
 ### 3.2 DVFS
 
@@ -288,14 +294,42 @@ plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
 first online CPU's CAP1 highest perf without preferred cores, else 196 on
 family 19h models 70h–7Fh and on Zen 5 performance cores of
 heterogeneous parts, the CPU's own value on other heterogeneous cores,
-and 166 otherwise. `amd_pstate_max_freq` still scales by the CPU's own
-CAP1 highest perf.
+and 166 otherwise. `amd_pstate_max_freq` and `cpuinfo_max_freq` are
+`amd_pstate_init_freq`'s `max_freq`: the Zen 6 heterogeneous table
+(`amd_get_max_frequency`), else `perf_to_freq` of that numerator. Like the
+other amd-pstate frequencies (`cpuinfo_min_freq`,
+`amd_pstate_lowest_nonlinear_freq`), it rounds up. An unrestricted
+`scaling_max_freq` reads as `cpuinfo_max_freq`. The CPPC request's max perf
+is still CAP1's highest perf (a hardware A/B is pending).
 Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
 lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
 (`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table
-naming other registers registers nothing). Not offered: `boost` (no CPB
-control), `stats/` (no frequency-table transitions), `acpi_cppc/
-{feedback_ctrs,wraparound_time}` (need a read on the CPU itself).
+naming other registers registers nothing). `acpi_cppc/feedback_ctrs`
+(`ref:%llu del:%llu`) and `wraparound_time` follow `cppc_get_perf_ctrs`.
+Each read samples the delivered and reference counters on the policy's CPU
+(FFH fields via `narf_arch::x86_64::msr::rdmsr_safe_on_cpu`, integers as
+they are). An unsupported wraparound register reads all ones, and a zero
+counter is `-EFAULT`. Counters in PCC, memory or I/O space are not read, and
+those files are then left out. Not offered: `stats/` (no frequency-table
+transitions).
+
+`cpufreq_boost` covers core performance boost. The files exist as the
+backend's Linux driver defines them. amd-pstate-epp and acpi-cpufreq (the
+latter with CPB or IDA) have `cpufreq/boost` and `policyN/boost`. intel_pstate
+has `intel_pstate/{status,no_turbo}` and no `boost`. `boost` follows
+`cpufreq.c`: `show_boost` is the driver's flag, and `store_boost` is
+`kstrtobool` plus `cpufreq_boost_trigger_state` (every supporting policy,
+stopping at the first failure; with none it is `-EOPNOTSUPP`, then `EINVAL`).
+`store_local_boost` is `EINVAL` while the driver's boost is off or the policy
+lacks support. A policy is set up from its CPU's worker (`cpu_online`, as
+`cpufreq_online`). amd-pstate's support is HWCR `CPB_DIS` clear, and its
+`set_boost` caps `cpuinfo_max_freq` at the nominal perf with no MSR write
+(`cpufreq::set_turbo_cap`; the policy request is kept and the window in
+effect is capped, as under the `boost_freq_req` QoS bound). acpi-cpufreq's
+`set_boost` toggles HWCR `CPB_DIS` / `MISC_ENABLE` `TURBO_DISABLE` on the
+policy's CPU through `narf_lib::smp_call::call_on_cpu`. `no_turbo` starts as
+the BIOS turbo-disable bit and caps every online CPU while set; clearing it
+with turbo disabled by the BIOS is `EPERM`.
 
 ```rust
 pub struct Opp { pub freq_khz: u32, pub voltage_uv: u32 }
@@ -319,6 +353,8 @@ pub fn perf_to_khz(perf: u8, nominal_perf: u8, nominal_freq_khz: u64) -> u64;
 pub fn khz_to_perf(khz: u64, nominal_perf: u8, nominal_freq_khz: u64) -> u8;
 pub fn cpuinfo_khz_range(cpu: CpuId) -> Option<(u64, u64)>;
 pub fn window_khz(cpu: CpuId) -> Option<(u64, u64)>;
+pub(crate) fn set_turbo_cap(cpu: CpuId, capped: bool) -> Result<(), CpuFreqError>;
+pub fn cpufreq_boost::{trigger_state(bool), set_local_boost(cpu, bool), store_no_turbo(&[u8])};
 pub fn set_policy(cpu: CpuId, policy: Policy) -> Result<(), CpuFreqError>;
 pub fn set_epp(cpu: CpuId, epp: u8) -> Result<(), CpuFreqError>;
 pub fn set_window(cpu: CpuId, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqError>;
@@ -489,6 +525,11 @@ pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
 pub fn register_device_pm_hibernation(name: &str, suspend: PmFn, resume: PmFn, h: HibernationFns);
 pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>);
+pub fn device_pm_add_device(name: &str, addr: BusAddr) -> bool;   // registration acts for addr
+pub fn set_device_pm_parent(name: &str, parent: &str) -> bool;    // dev->parent by name
+pub fn set_device_pm_async(name: &str, enable: bool) -> bool;     // async for a named-parent entry
+pub fn device_async_suspend_enabled(addr: BusAddr) -> bool;       // power.async_suspend
+pub fn device_set_async_suspend(addr: BusAddr, enable: bool);     // device_{en,dis}able_async_suspend
 pub fn suspend_all_devices() -> FanoutReport;   // reverse registration order
 pub fn resume_all_devices() -> FanoutReport;    // forward
 pub fn freeze_all_devices() -> FanoutReport;    // reverse
@@ -523,6 +564,36 @@ whose suspend failed is never resumed: its driver undoes its own failed
 suspend. A report has one outcome per device whose callbacks ran: the first
 error of any of its phases. `device_suspend`'s `pm_wakeup_pending()` abort
 is not modelled.
+
+Asynchronous suspend (`dpm_async`, `pm_async_enabled()` at 1, the default):
+a registration made while `narf_bus::driver_match::probe_all` probes a
+device (`narf_bus::device_link::probing_device`), or named by
+`device_pm_add_device`, acts for that bus device. The first registration of
+a device is its own: its parent is the registration of the nearest PCI
+bridge above it, and its device links' suppliers (`narf_bus::device_link`)
+come before it too. A later registration of the same device is the first's
+child. `set_device_pm_parent` names a parent for any registration. Each
+transition orders the registrations into a `dpm_list` (superiors first,
+registration order otherwise; a cycle drops its open edges). A registration
+is async when it is the first of each of its devices and every such
+device's `power.async_suspend` is set. That flag starts set for PCI
+functions (`pci_pm_init`) unless `quirk_jmicron_async_suspend` cleared it,
+and is clear for other devices; the function's `power/async` changes it. A
+registration with no device is async only through `set_device_pm_async` and
+a named parent. In each suspend, late, noirq and matching resume phase,
+async devices run once their subordinates (suspend: children, consumers,
+`dpm_wait_for_subordinate`) or superiors (resume: parent, suppliers,
+`dpm_wait_for_superior`) are done. They run on the calling CPU and on helper
+tasks pinned to up to 8 other online CPUs. Sync devices run on the calling
+CPU in list order. A registration of unknown place (no device, no named
+parent) is a barrier: every async registration before it in the list is its
+superior and every one after it its subordinate, so registration order
+still holds between them. A failing suspend callback sets the phase's
+`async_error`: devices not yet started skip their callback, the walk stops,
+and the callbacks in flight are waited for. Resume phases record failures
+and go on. Reports list outcomes in completion order. `complete` stays
+in order. With `pm_async` at 0, or with no async registration, every phase
+is the in-order walk above.
 
 `system_pm::AsyncSystemPm` is the interrupt-live bracket around the
 synchronous `device_pm::DevicePmOps` fan-out. Registration is parent → child;
@@ -828,24 +899,43 @@ byte: `mem_sleep` (`s2idle [deep]`, only the offered variants; `mem` in
 `state` and in `request_sleep` resolves to the choice, `mem_sleep::resolve`;
 default `mem_sleep_default=`, else `deep` with S3 unless FADT LOW_POWER_S0
 and an attached LPS0 device), `disk` (`platform` with `\_S4`, `shutdown`,
-`reboot`; `[disabled]` / `EPERM` without hibernation;
-`system::current_hibernation_mode` drives the S4 power-down), `resume` /
+`reboot`, `suspend`, `test_resume`; `[disabled]` / `EPERM` without
+hibernation; `system::current_hibernation_mode` drives the S4 power-down:
+`suspend` restarts the secondary CPUs after the write and runs the
+`mem_sleep` suspend core inside the hibernation's claim, a wake drops the
+image and a failure powers down as `platform`/`shutdown`, which stays the
+mode; `test_resume` reads the written image back through the resume path
+(`resume_from` with the CPUs already stopped) and restores it without a
+power-off), `resume` /
 `resume_offset` (from `narf.resume=` / `narf.resume_offset=`; writes are
 recorded, no post-boot restore runs), `wakeup_count`
-(`narf_bus::wakeup_count`: a stale count or an event in progress is
-`EINVAL`; an armed check aborts the next suspend before the device fan-out
-with `-EBUSY`, step `suspend`), `pm_freeze_timeout`
+(`narf_bus::wakeup_count`: a read waits while an event is in progress,
+`EINTR` on a signal; a stale count or an event in progress is `EINVAL`; an
+armed check aborts the next suspend before the device fan-out with
+`-EBUSY`, step `suspend`), `pm_freeze_timeout`
 (`freezer::freeze_timeout_msecs`), `pm_wakeup_irq` (`ENODATA` without a
 wake IRQ) and `suspend_stats/` (`suspend_stats`: success/fail per suspend
 entry, failed device/step from the prepare bracket and every device-PM
 phase, hw sleep from AMD PMC's S0i3 residency, visible with FADT
-LOW_POWER_S0). Not offered for want of backing: `image_size`,
-`reserved_size`, `pm_async`, `sync_on_suspend`, `pm_test`.
+LOW_POWER_S0), `image_size` / `reserved_size` (`%lu`; defaults two fifths
+of `MemTotal` and 1 MiB; `hibernate::snapshot::preallocate` shrinks every
+registered shrinker until the image fits `max_size` — half of the memory
+less `PAGES_FOR_IO` and twice the reserve — and on towards `image_size`, not
+below `minimum_image_size`; the reserve also widens the copy margin),
+`sync_on_suspend` (`pm_sync::pm_sleep_fs_sync`: one `sync_all` task, the
+`pm_fs_sync_work`, waited for with a pending-wakeup check every 5 jiffies,
+`-EBUSY` → `Aborted`; run by `suspend_async` / `suspend_to_idle_async` when
+set and by `hibernate` always) and `pm_async` (`pm_async=off`; gates the
+asynchronous `device_pm` phases above). Not offered for want of backing:
+`pm_test`.
 
 ```rust
 pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
 pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
+pub async fn pm_sync::pm_sleep_fs_sync() -> Result<(), ()>;  pub fn pm_sync::{sync_on_suspend_enabled, pm_async_enabled};
+pub fn hibernate::snapshot::{image_size, reserved_size, set_image_size, set_reserved_size, image_target};
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
+pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);
 ```
 
 #### Suspend image and key custody (suspend service, S4)
@@ -1638,8 +1728,11 @@ drivers/base/power/sysfs.c (`pm_runtime_attr_group` plus the
 `CONFIG_PM_ADVANCED_DEBUG` files): `runtime_status`, `control` (rw),
 `runtime_active_time`, `runtime_suspended_time`, `autosuspend_delay_ms`
 (rw; EIO without autosuspend), `runtime_usage`, `runtime_active_kids`,
-`runtime_enabled` and `async` (always "disabled": `device_pm` has no async
-phase, so "enabled" is EOPNOTSUPP). Formats and store parsing are Linux's.
+`runtime_enabled` and `async`. A PCI function's `async` is its
+`device_pm::device_async_suspend_enabled` ("enabled" / "disabled", stores
+`device_set_async_suspend`, `-EINVAL` otherwise). A group for an owner
+without a bus device reads "disabled" and refuses "enabled" with
+EOPNOTSUPP. Formats and store parsing are Linux's.
 
 ```rust
 pub trait RuntimePmSysfs { fn sysfs_state(&self) -> RpmSysfsState;
@@ -1908,6 +2001,24 @@ evaluated. PM1 writes preserve every non-sleep control bit. On aarch64,
 `power_off` invokes PSCI `SYSTEM_OFF` through the architecture-selected HVC or
 SMC conduit. Both entry points halt forever if the platform call unexpectedly
 returns.
+
+`reboot` restarts through `reboot::restart()` (Linux `kernel/reboot.c` +
+`native_machine_emergency_restart` / arm64 `machine_restart`).
+`reboot::{mode, reboot_type, force, cpu}` start at cold / `acpi` / off / 0
+and are set by `reboot=` (`reboot_setup`: `w c h s g`, `s[mp]<cpu>`, `b a k t
+e p`, `f`, `panic_` prefix) and `/sys/kernel/reboot/{mode,cpu}` plus x86
+`{force,type}` (0644, prefix-matched names, `kstrtobool` / `kstrtouint(.., 0)`,
+`EPERM` without `CAP_SYS_BOOT`, `EINVAL`, `ERANGE` past the possible CPUs).
+The restart first runs on `cpu` (`migrate_to_reboot_cpu`: a task pinned there
+takes over, or the caller restarts itself after 1 s). x86_64 then walks
+Linux's chain from `reboot_type` — ACPI reset register (15 ms), keyboard
+controller, ACPI again, EFI `ResetSystem`, BIOS, CF9 (`0x0E`, `0x06` warm),
+triple fault — writing `0x1234` to `0x472` for a warm reboot; aarch64 calls EFI
+`ResetSystem` when runtime services are up, then PSCI `SYSTEM_RESET2` (warm or
+soft, when supported) or `SYSTEM_RESET`. LINUX-GAP: no real-mode `bios` reset
+(the chain continues to CF9), `force` has no `machine_shutdown` to skip, no DMI
+quirks, `panic_` modes are not used by the panic path, `power_off` does not
+migrate, and `hw_protection` is not published.
 
 Before the platform call every transition runs `system::before_transition()`
 — Linux `kernel_shutdown_prepare` / `kernel_restart_prepare`: (1) the
@@ -2268,7 +2379,7 @@ Linux line numbers are against the reference tree at `~/git/linux`
 
 | Path | Linux | NARF |
 |---|---|---|
-| `reboot(2)` RESTART / RESTART2 | `SYSCALL_DEFINE4(reboot)` reboot.c:728 → `kernel_restart` :287 → `kernel_restart_prepare` :100 (reboot notifiers, `usermodehelper_disable`, `device_shutdown` core.c:4805) → `syscore_shutdown` → `machine_restart`. No sync (comment at :726). | `sys_reboot` `userspace/src/handlers/sys_reboot.rs:94,105` → `system::reboot` `power/src/system.rs:149` → `begin_transition` :106 → `before_transition` :83 (log flush, device hooks) → FADT RESET_REG / CF9 (PSCI SYSTEM_RESET on aarch64). No sync. |
+| `reboot(2)` RESTART / RESTART2 | `SYSCALL_DEFINE4(reboot)` reboot.c:728 → `kernel_restart` :287 → `kernel_restart_prepare` :100 (reboot notifiers, `usermodehelper_disable`, `device_shutdown` core.c:4805) → `syscore_shutdown` → `machine_restart`. No sync (comment at :726). | `sys_reboot` `userspace/src/handlers/sys_reboot.rs:94,105` → `system::reboot` `power/src/system.rs:149` → `begin_transition` :106 → `before_transition` :83 (log flush, device hooks) → `reboot::restart` (`migrate_to_reboot_cpu`, then the `reboot_type` chain; EFI + PSCI on aarch64). No sync. |
 | `reboot(2)` POWER_OFF / HALT | reboot.c:778,782 → `kernel_halt` :315 / `kernel_power_off` :705 → `kernel_shutdown_prepare` :302 → `do_kernel_power_off_prepare` → `migrate_to_reboot_cpu` → `syscore_shutdown` → `machine_power_off`. No sync. | `sys_reboot` :121 → `system::power_off` `system.rs:182` → `before_transition` → ACPI S5 (PSCI SYSTEM_OFF). HALT powers off too (LINUX-GAP: no halted-but-powered state). No sync. |
 | Power button, consumer open | `acpi_button_notify` button.c:440: `KEY_POWER` 1/0 + SYN (:466–469), netlink event (:471); logind's `HandlePowerKey=` decides. | `button::report_press_on` `power/src/button.rs:83`: `KEY_POWER` 1/0 + SYN to the readers; nothing else. |
 | Power button, no consumer | Nothing — powering off is userspace's job. | NARF extension: `orderly_poweroff(PowerButton, false)` → worker → `run_cmd(poweroff_cmd)` (what logind would start); helper failure → nothing more. No kernel sync, no device shutdown. |

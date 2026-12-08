@@ -209,10 +209,27 @@ pub unsafe fn program_msi(
             cfg_write16(cfg.cfg_phys, cfg.cap_offset + 8, data as u16);
         }
     }
-    if cfg.per_vec_mask && crate::vmd_domain::domain_for_device(&cfg.device).is_none() {
-        register_maskbits(cfg, base_irq);
+    if crate::vmd_domain::domain_for_device(&cfg.device).is_none() {
+        if cfg.per_vec_mask {
+            register_maskbits(cfg, base_irq);
+        }
+        for i in 0..cfg.vectors_enabled().min(32) {
+            if let Some(vector) = base_irq.checked_add(i as u8) {
+                publish_msi_chip(&cfg.device, "PCI-MSI", vector, i as u64);
+            }
+        }
     }
     Ok(addr)
+}
+
+/// The per-device MSI domain's chip and MSI index of `vector`, for
+/// `/sys/kernel/irq/<n>` and `/proc/interrupts` (Linux
+/// `msi_create_device_irq_domain` names the chip `PCI-MSI-<pci_name>` /
+/// `PCI-MSIX-<pci_name>`; `pci_msi_domain_set_desc`: `hwirq = msi_index`).
+pub(crate) fn publish_msi_chip(device: &BusDevice, domain: &str, vector: u8, index: u64) {
+    if let crate::addr::BusAddr::Pcie(a) = device.addr {
+        narf_interrupts::irq_desc::set_msi_chip(vector, domain, &alloc::format!("{a:?}"), index);
+    }
 }
 
 /// Kernel VA of the Mask Bits register of the MSI function each vector was

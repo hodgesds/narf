@@ -134,6 +134,26 @@ pub fn is_lpit_known() -> bool;
 pub fn copy_lpit_states(out: &mut [LpitState]) -> usize;
 ```
 
+### 4.3 Residency counters (`lpit` module)
+
+`narf_acpi::lpit` is Linux `drivers/acpi/acpi_lpit.c`. It decodes the
+native entry as `struct acpi_lpit_native`: a 16-byte header (type, length,
+`u16` unique id, reserved, flags), the entry-trigger GAS, residency, latency,
+the residency-counter GAS (space id, bit width, bit offset, access width,
+address) and the counter frequency. The first entry with type 0 and flags 0
+whose counter is in system memory becomes the system counter. The first such
+entry whose counter is FFH becomes the CPU counter. A zero frequency falls
+back to `tsc_khz * 1000`, then to 1. A zero-length entry ends the walk.
+
+```rust
+pub fn lpit::parse(table: &[u8], tsc_hz_rounded: u64) -> LpitCounters;
+pub fn lpit::init() -> LpitFiles;          // acpi_init_lpit, once; x86_64 only
+pub unsafe fn lpit::install(c: LpitCounters) -> LpitFiles;
+pub fn lpit::system_residency_us() -> Result<u64, LpitError>;  // -EINVAL / -ENODATA
+pub fn lpit::cpu_residency_us() -> Result<u64, LpitError>;     // rdmsrq_safe on this CPU
+pub fn lpit::residency_count_address() -> Option<u64>;
+```
+
 ## 5. NFIT
 
 ### 5.1 Layout

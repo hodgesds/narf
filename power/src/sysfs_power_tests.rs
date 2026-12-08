@@ -128,6 +128,10 @@ fn smoke_sysfs_power_disk_modes() -> TestResult {
         expected.push_str(&label(HibernationMode::Shutdown));
         expected.push(' ');
         expected.push_str(&label(HibernationMode::Reboot));
+        expected.push(' ');
+        expected.push_str(&label(HibernationMode::Suspend));
+        expected.push(' ');
+        expected.push_str(&label(HibernationMode::TestResume));
         expected.push('\n');
         if power.attr_show("disk") != Some(expected) {
             return Err("disk show differs from disk_show");
@@ -140,12 +144,22 @@ fn smoke_sysfs_power_disk_modes() -> TestResult {
         {
             return Err("disk=reboot must select HIBERNATION_REBOOT");
         }
-        for bad in [
-            &b"suspend"[..],
-            &b"test_resume"[..],
-            &b"bogus"[..],
-            &b"shutdown "[..],
+        for (write, mode, shown) in [
+            (&b"suspend\n"[..], HibernationMode::Suspend, "[suspend]"),
+            (
+                &b"test_resume"[..],
+                HibernationMode::TestResume,
+                "[test_resume]",
+            ),
         ] {
+            if power.attr_store("disk", write) != Some(Ok(()))
+                || crate::system::current_hibernation_mode() != mode
+                || !power.attr_show("disk").is_some_and(|t| t.contains(shown))
+            {
+                return Err("disk=suspend / test_resume must select that mode");
+            }
+        }
+        for bad in [&b"bogus"[..], &b"shutdown "[..], &b"test"[..]] {
             if power.attr_store("disk", bad) != Some(Err(FsError::InvalidData)) {
                 return Err("an unoffered hibernation mode must be EINVAL");
             }
@@ -220,6 +234,101 @@ kernel_test_in!(
     smoke_sysfs_power_resume_device_and_offset
 );
 
+/// `image_size` / `reserved_size` (`kernel/power/hibernate.c`): `%lu\n`,
+/// written with `sscanf(buf, "%lu")`.
+fn smoke_sysfs_power_image_and_reserved_size() -> TestResult {
+    use crate::hibernate::snapshot;
+    let power = fresh_power();
+    let (image, reserved) = (snapshot::image_size(), snapshot::reserved_size());
+    let r = (|| {
+        if power.attr_show("image_size") != Some(alloc::format!("{image}\n"))
+            || power.attr_show("reserved_size") != Some(alloc::format!("{reserved}\n"))
+        {
+            return Err("image_size / reserved_size must show %lu\\n");
+        }
+        if power.attr_store("image_size", b"  123456abc") != Some(Ok(()))
+            || snapshot::image_size() != 123_456
+            || power.attr_show("image_size").as_deref() != Some("123456\n")
+        {
+            return Err("image_size must take sscanf's leading digits");
+        }
+        if power.attr_store("reserved_size", b"2097152\n") != Some(Ok(()))
+            || snapshot::reserved_size() != 2_097_152
+        {
+            return Err("reserved_size write must store the size");
+        }
+        for bad in [&b"-1"[..], &b"x1"[..], &b""[..], &b"+5"[..]] {
+            if power.attr_store("image_size", bad) != Some(Err(FsError::InvalidData))
+                || power.attr_store("reserved_size", bad) != Some(Err(FsError::InvalidData))
+            {
+                return Err("a write without leading digits must be EINVAL");
+            }
+        }
+        // `simple_strntoull` wraps.
+        if power.attr_store("image_size", b"18446744073709551617") != Some(Ok(()))
+            || snapshot::image_size() != 1
+        {
+            return Err("an overlong number must wrap as simple_strntoull does");
+        }
+        Ok(())
+    })();
+    snapshot::set_image_size(image);
+    snapshot::set_reserved_size(reserved);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_image_and_reserved_size
+);
+
+/// `pm_async` / `sync_on_suspend` (`kernel/power/main.c`): `%d\n`, and
+/// `kstrtoul(buf, 10)` with anything above 1 refused.
+fn smoke_sysfs_power_pm_async_and_sync_on_suspend() -> TestResult {
+    let power = fresh_power();
+    let (pm_async, sync) = (
+        crate::pm_sync::pm_async_enabled(),
+        crate::pm_sync::sync_on_suspend_enabled(),
+    );
+    let r = (|| {
+        if power.attr_show("pm_async") != Some(alloc::format!("{pm_async}\n"))
+            || power.attr_show("sync_on_suspend") != Some(alloc::format!("{}\n", u8::from(sync)))
+        {
+            return Err("pm_async / sync_on_suspend must show %d\\n");
+        }
+        for file in ["pm_async", "sync_on_suspend"] {
+            if power.attr_store(file, b"0\n") != Some(Ok(()))
+                || power.attr_show(file).as_deref() != Some("0\n")
+                || power.attr_store(file, b"+1") != Some(Ok(()))
+                || power.attr_show(file).as_deref() != Some("1\n")
+            {
+                return Err("a 0 / 1 write must be stored");
+            }
+            for bad in [&b"2"[..], &b"-1"[..], &b"0x1"[..], &b"1 "[..], &b""[..]] {
+                if power.attr_store(file, bad) != Some(Err(FsError::InvalidData)) {
+                    return Err("anything but kstrtoul's 0 or 1 must be EINVAL");
+                }
+            }
+        }
+        if !crate::pm_sync::sync_on_suspend_enabled() || crate::pm_sync::pm_async_enabled() != 1 {
+            return Err("the writes must reach the switches");
+        }
+        Ok(())
+    })();
+    crate::pm_sync::set_pm_async(pm_async);
+    crate::pm_sync::set_sync_on_suspend(sync);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_pm_async_and_sync_on_suspend
+);
+
 fn smoke_sysfs_power_wakeup_count_round_trip() -> TestResult {
     let power = fresh_power();
     let was_armed = narf_bus::wakeup::events_check_enabled();
@@ -253,6 +362,71 @@ fn smoke_sysfs_power_wakeup_count_round_trip() -> TestResult {
 kernel_test_in!(
     "power/sysfs_power",
     smoke_sysfs_power_wakeup_count_round_trip
+);
+
+/// `wakeup_count_show` → `pm_get_wakeup_count(&val, true)`: the file's read
+/// waits while an event is in progress (here: `WouldBlock`, which the read
+/// syscall turns into a park) and shows the count once none is.
+fn smoke_sysfs_power_wakeup_count_read_waits_for_events() -> TestResult {
+    use narf_capabilities::{Cap, Write};
+    use narf_filesystem::DirOps;
+    let addr = narf_bus::addr::PcieAddr::new(0x7f46, 0, 1, 0);
+    let dev = narf_bus::BusDevice {
+        addr: narf_bus::addr::BusAddr::Pcie(addr),
+        id: narf_bus::DeviceId {
+            vendor: 0x1d6a,
+            device: 0x04c0,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: narf_bus::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+    };
+    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+    let saved_sysfs = narf_bus::wakeup::__test_swap_sysfs_hook(None);
+    let saved_class = narf_bus::wakeup::__test_swap_class_hook(None);
+    let power = fresh_power();
+    let r = (|| {
+        let file = narf_filesystem::sysfs::SysKobjDir {
+            kobj: power.clone(),
+        }
+        .lookup("wakeup_count")
+        .ok_or("wakeup_count missing")?;
+        if !narf_bus::wakeup_count::pm_get_wakeup_count().1 {
+            // Another source is mid-event; nothing here can be pinned.
+            return Ok(());
+        }
+        if narf_bus::wakeup::device_init_wakeup(&cap, &dev, true).is_err() {
+            return Err("could not attach a wakeup source");
+        }
+        narf_bus::wakeup::pm_wakeup_event(&dev, 10_000);
+        let mut buf = [0u8; 16];
+        if narf_scheduler::block_on_spin(file.read(0, &mut buf)) != Err(FsError::WouldBlock) {
+            return Err("a read with an event in progress must wait");
+        }
+        let _ = narf_bus::wakeup::device_init_wakeup(&cap, &dev, false);
+        let n = narf_scheduler::block_on_spin(file.read(0, &mut buf))
+            .map_err(|_| "the read must succeed once no event is in progress")?;
+        let expected = alloc::format!("{}\n", narf_bus::wakeup_count::pm_get_wakeup_count().0);
+        if &buf[..n] != expected.as_bytes() {
+            return Err("the read must show the registered count");
+        }
+        Ok(())
+    })();
+    let _ = narf_bus::wakeup::device_init_wakeup(&cap, &dev, false);
+    narf_bus::wakeup::__test_swap_class_hook(saved_class);
+    narf_bus::wakeup::__test_swap_sysfs_hook(saved_sysfs);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_wakeup_count_read_waits_for_events
 );
 
 fn smoke_sysfs_power_freeze_timeout_and_wakeup_irq() -> TestResult {

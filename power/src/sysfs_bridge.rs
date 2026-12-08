@@ -1270,6 +1270,7 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
     // so both are the CPU itself.
     kobject_add_attr(&policy, "affected_cpus", move || alloc::format!("{cpu}\n"));
     kobject_add_attr(&policy, "related_cpus", move || alloc::format!("{cpu}\n"));
+    crate::cpufreq_boost::register_policy(&policy, cpu);
 }
 
 /// Register the cpufreq policy attributes for every CPU online at
@@ -1290,6 +1291,7 @@ pub fn register_cpufreq_sysfs() {
         }
         register_cpufreq_cpu(&cpu_dir, cpu as u32);
     }
+    crate::cpufreq_boost::register_global(&cpu_dir);
     crate::cpufreq_extra::try_register();
 }
 

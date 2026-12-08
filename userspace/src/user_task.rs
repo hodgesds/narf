@@ -4605,7 +4605,13 @@ pub fn spawn_user_process_resume(
 /// filesystem transaction it had joined — for as long as it lasted. Nothing
 /// PID 1 does depends on running on the boot CPU; its children already run
 /// on any CPU with this spec.
+///
+/// Asking for it also ends in-kernel boot for RCU, as `kernel_init` calls
+/// `rcu_end_inkernel_boot()` just before `run_init_process`:
+/// `rcupdate.rcu_normal_after_boot` takes effect here.
 pub fn init_task_spec() -> narf_scheduler::TaskSpec {
+    narf_rcu::gp_mode::apply_boot_params(narf_boot::cmdline());
+    narf_rcu::gp_mode::end_inkernel_boot();
     narf_scheduler::TaskSpec::user_task()
 }
 

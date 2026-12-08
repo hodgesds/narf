@@ -18,6 +18,12 @@
 //! only; elsewhere there is no cpuidle driver (`current_driver` reads
 //! `none`) and no per-CPU directory, as on Linux without one.
 //!
+//! On x86_64 the directory also carries the LPIT residency counters
+//! (`drivers/acpi/acpi_lpit.c`, [`narf_acpi::lpit`]):
+//! `low_power_idle_system_residency_us` for a memory-mapped counter and
+//! `low_power_idle_cpu_residency_us` for an FFH MSR one, each only when the
+//! firmware's LPIT describes it.
+//!
 //! The governors are NARF's own (`linear-scan`, `menu`, and a BPF
 //! struct_ops governor while one is attached); `current_governor`
 //! switches between the built-in ones. Access control for the writable
@@ -40,6 +46,29 @@ use narf_power_core::{IdleEntry, IdleGov, Power};
 
 /// `CPUIDLE_NAME_LEN`.
 const CPUIDLE_NAME_LEN: usize = 16;
+
+/// `lpit_read_residency_counter_us`'s value as `"%llu\n"`, or its error.
+fn lpit_show(read: Result<u64, narf_acpi::lpit::LpitError>) -> Result<String, FsError> {
+    match read {
+        Ok(us) => Ok(format!("{us}\n")),
+        Err(narf_acpi::lpit::LpitError::BadWidth) => Err(FsError::InvalidData),
+        Err(narf_acpi::lpit::LpitError::NoData) => Err(FsError::NoData),
+    }
+}
+
+/// `lpit_update_residency`'s `sysfs_add_file_to_group(..., "cpuidle")`.
+pub fn register_lpit(cpuidle: &Kobject, files: narf_acpi::lpit::LpitFiles) {
+    if files.system {
+        kobject_add_fallible_attr(cpuidle, "low_power_idle_system_residency_us", || {
+            lpit_show(narf_acpi::lpit::system_residency_us())
+        });
+    }
+    if files.cpu {
+        kobject_add_fallible_attr(cpuidle, "low_power_idle_cpu_residency_us", || {
+            lpit_show(narf_acpi::lpit::cpu_residency_us())
+        });
+    }
+}
 
 /// The built-in governors, in registration order (`init` installs
 /// `linear-scan`, the `cpu-idle` initcall `menu`).
@@ -257,6 +286,11 @@ pub fn register() {
     register_global(
         &cpu_dir,
         narf_power_core::bootstrap_idle_governor_authority(),
+    );
+    // acpi_init_lpit (x86_64 only: `CONFIG_ACPI_LPIT depends on X86_64`).
+    register_lpit(
+        &get_or_create_child(&cpu_dir, "cpuidle"),
+        narf_acpi::lpit::init(),
     );
     if current_driver().is_none() {
         return;

@@ -54,22 +54,27 @@
 
 extern crate alloc;
 
+pub mod attr_wait;
 pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
+mod clocksource;
 mod firmware;
 pub mod firmware_acpi;
 mod firmware_dt;
 mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
+pub(crate) mod kernel_irq;
+mod ksysfs;
 mod module_kobj;
 mod pci_hooks;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
+pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
     __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
     is_builtin_module, module_kobject, param_bool_text, param_set_bool, param_set_int,
@@ -1398,16 +1403,8 @@ pub fn refresh_block_devices() {
             )
         });
         add_block_stacking_dirs(&kobj, is_partition);
-        kobject_add_attr(&kobj, "removable", || "0\n".to_string());
-        let queue = get_or_create_child(&kobj, "queue");
-        kobject_add_attr(&queue, "scheduler", || "none\n".to_string());
-        let volume = Arc::downgrade(&dev.dev);
-        kobject_add_attr(&queue, "logical_block_size", move || {
-            format!(
-                "{}\n",
-                volume.upgrade().map_or(0, |volume| volume.lba_size())
-            )
-        });
+        // `removable` and `queue/` belong to the gendisk (`disk_attrs`,
+        // `blk_register_queue`); a partition has `part_attrs` only.
         if is_partition {
             block_queue::add_partition_attrs(&kobj, &dev);
         } else {
@@ -3383,6 +3380,7 @@ pub fn populate_kernel_dir() {
     let kernel = get_or_create_child(&root, "kernel");
     kobject_add_attr(&kernel, "uevent_seqnum", crate::uevent::gen_uevent_seqnum);
     kobject_add_bin_attr(&kernel, "notes", Arc::new(kernel_notes_read));
+    ksysfs::populate(&kernel);
 
     let mm = get_or_create_child(&kernel, "mm");
     populate_thp_dir(&mm);
@@ -4143,6 +4141,9 @@ fn populate_cpu_devices_with(
         kobject_add_attr(&cpu_dir, name, || String::from("\n"));
     }
 
+    // drivers/base/cpu.c (CONFIG_GENERIC_CPU_AUTOPROBE): print_cpu_modalias.
+    #[cfg(target_arch = "x86_64")]
+    kobject_add_attr(&cpu_dir, "modalias", crate::procfs::cpu_modalias);
     #[cfg(target_arch = "x86_64")]
     vulnerabilities::populate(&cpu_dir, online_mask);
     #[cfg(target_arch = "x86_64")]
@@ -5564,6 +5565,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
             populate: populate_kernel_dir
         },
         SysfsProvider {
+            name: "clocksource",
+            populate: clocksource::populate
+        },
+        SysfsProvider {
             name: "numa",
             populate: populate_numa_nodes
         },
@@ -6127,8 +6132,14 @@ impl FileOps for SysAttrFile {
         Some(self.poll_readiness() & interest)
     }
 
+    fn arm_readiness_exclusive(&self, id: u64, interest: u32, waker: &Waker) -> Option<Poll<u32>> {
+        attr_wait::arm_exclusive(&self.kobj, self.attr_name, id, interest, waker)
+            .or_else(|| self.arm_readiness(id, interest, waker))
+    }
+
     fn disarm_readiness(&self, id: u64) -> bool {
         self.events.waiters.disarm(id);
+        attr_wait::disarm(&self.kobj, self.attr_name, id);
         true
     }
 
@@ -6150,6 +6161,9 @@ impl FileOps for SysAttrFile {
         // change a read already in flight.
         if buf.is_empty() {
             return Box::pin(async { Ok(0) });
+        }
+        if attr_wait::read_blocked(&self.kobj, self.attr_name, offset) {
+            return Box::pin(async { Err(FsError::WouldBlock) });
         }
         if offset == 0 {
             self.observed.store(

@@ -455,6 +455,35 @@ impl USBDevice {
             .map_err(UsbError::from_xhci)
     }
 
+    /// Post one TD of a URB the caller already counted in `urbnum`
+    /// ([`Xhci::begin_urb_td`]): a bulk or (`interrupt`) interrupt TD,
+    /// IN when `data` is empty and `length` non-zero.
+    pub(crate) fn begin_urb_td(
+        &self,
+        dci: u8,
+        is_in: bool,
+        interrupt: bool,
+        length: usize,
+        data: &[u8],
+    ) -> Result<BulkToken, UsbError> {
+        let direction = if is_in {
+            xhci::BulkDirection::In
+        } else {
+            xhci::BulkDirection::Out
+        };
+        self.controller
+            .begin_urb_td(
+                self.slot_id,
+                dci,
+                self.generation,
+                direction,
+                length,
+                data,
+                interrupt,
+            )
+            .map_err(UsbError::from_xhci)
+    }
+
     /// Read the 18-byte Device Descriptor.
     pub async fn get_device_descriptor(&self) -> Result<[u8; 18], UsbError> {
         self.controller

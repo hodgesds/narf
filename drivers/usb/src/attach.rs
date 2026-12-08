@@ -810,7 +810,12 @@ pub async fn try_attach_root(xhci_dev: &Xhci, port: u8) -> AttachOutcome {
         return AttachOutcome::UnknownClass;
     }
     let outcome = dispatch_after_address(
-        xhci_dev, slot_id, port, speed, /*route*/ 0, /*root_port*/ port,
+        xhci_dev,
+        slot_id,
+        port,
+        (speed, xhci_dev.port_lanes(port)),
+        /*route*/ 0,
+        /*root_port*/ port,
         /*parent_hub_slot*/ None,
     )
     .await;
@@ -842,7 +847,7 @@ pub async fn try_attach_via_hub(
         );
         return AttachOutcome::UnknownClass;
     }
-    let speed = match parent.port_speed(xhci_dev, hub_port).await {
+    let (speed, lanes) = match parent.port_link(xhci_dev, hub_port).await {
         Ok(s) => s,
         Err(e) => {
             note_attach_failure(
@@ -894,7 +899,7 @@ pub async fn try_attach_via_hub(
         xhci_dev,
         slot_id,
         hub_port,
-        speed,
+        (speed, lanes),
         topology.route_string,
         parent_root_port,
         Some(parent.slot_id),
@@ -1085,7 +1090,7 @@ async fn dispatch_after_address(
     xhci_dev: &Xhci,
     slot_id: u8,
     port: u8,
-    speed: PortSpeed,
+    (speed, lanes): (PortSpeed, (u8, u8)),
     this_route: u32,
     root_port: u8,
     parent_hub_slot: Option<u8>,
@@ -1142,6 +1147,7 @@ async fn dispatch_after_address(
             route: this_route,
             speed,
             parent_slot: parent_hub_slot,
+            lanes,
         },
     )
     .await;

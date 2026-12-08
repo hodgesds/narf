@@ -27,6 +27,8 @@ pub(crate) use objects::Object;
 use objects::{Object as Value, Reference, Slot};
 #[path = "eval_convert.rs"]
 mod convert;
+#[path = "eval_load.rs"]
+mod load_ops;
 
 #[path = "strict.rs"]
 pub mod strict;
@@ -1115,6 +1117,14 @@ fn eval_term(
                         crate::register_buffer_field(&name, &src, bit_idx, bit_len);
                     }
                 }
+                // LoadTableOp: 0x5B 0x1F  six TermArgs.
+                0x1F => {
+                    let _ = load_ops::load_table(buf, cur, state)?;
+                }
+                // LoadOp: 0x5B 0x20  NameString  Target.
+                0x20 => {
+                    let _ = load_ops::load(buf, cur, state)?;
+                }
                 // StallOp: 0x5B 0x21  TermArg(microseconds)
                 0x21 => {
                     let us = eval_term_arg(buf, cur, state)?.as_integer();
@@ -1927,6 +1937,9 @@ fn eval_term_arg_inner(
             let ext = next_u8(buf, cur)?;
             match ext {
                 0x12 => cond_ref_of(buf, cur, state)?,
+                // LoadTableOp / LoadOp: Ones on success.
+                0x1F => load_ops::load_table(buf, cur, state)?,
+                0x20 => load_ops::load(buf, cur, state)?,
 
                 // StallOp: 0x5B 0x21  TermArg
                 0x21 => {

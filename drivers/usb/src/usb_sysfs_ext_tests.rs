@@ -118,7 +118,7 @@ fn smoke_usb_sysfs_ext_device_attributes() -> TestResult {
         if show(&path, "quirks") != "0x0\n" {
             return Err("avoid_reset_quirk=off must clear the quirk");
         }
-        // urbnum counts the slot's doorbells and restarts with the slot.
+        // urbnum counts the slot's URBs and restarts with the slot.
         let base: u32 = show(&path, "urbnum")
             .trim()
             .parse()

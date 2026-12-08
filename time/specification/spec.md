@@ -368,6 +368,15 @@ publishes a static backend once per CPU; steady transitions read it without a
 registry lock. `clockevent::set_idle_tick` also enforces the boot nohz policy;
 `restart_local_tick` restores preemption before runnable task dispatch.
 
+`narf_time::clocksource` is Linux's clocksource list and selection as
+userspace sees it: `current()` / `available()` name the timekeeper's one
+counter (`tsc`, `arch_sys_counter`); `set_override(name)` /
+`apply_boot_param(cmdline)` record `override_name` (`clocksource=`) and the
+selection keeps the counter when the name is not registered, as Linux does;
+`unbind(name)` is `NoDevice` for an unknown name and `Busy` for the current
+one, which has no fallback. LINUX-GAP: no second clocksource is registered,
+so there is no run-time switch.
+
 ### 3.4 SMP synchronisation
 
 - At boot, per-CPU counters are read in a coordinated protocol to

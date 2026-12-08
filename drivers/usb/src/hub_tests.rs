@@ -558,6 +558,18 @@ fn smoke_superspeed_hub_attach_and_child_speed() -> TestResult {
             {
                 return TestResult::Fail("unavailable BOS must leave the child at SuperSpeed");
             }
+            // Extended port status: Rx lanes in bits 11:8, Tx in 15:12,
+            // both zero-based (hub_port_wait_reset).
+            firmware.port_reply = Some(&[3, 2, 0, 0, 3, 0x21, 0, 0]);
+            if narf_scheduler::block_on_spin(hub.port_link_transport(&firmware, 1))
+                != Ok((PortSpeed::Super, (2, 3)))
+            {
+                return TestResult::Fail("lane counts must come from the extended port status");
+            }
+        } else if narf_scheduler::block_on_spin(hub.port_link_transport(&firmware, 1))
+            != Ok((PortSpeed::Super, (1, 1)))
+        {
+            return TestResult::Fail("a SuperSpeed hub's child runs one lane each way");
         }
         firmware.port_reply = Some(&[3, 2]);
         if narf_scheduler::block_on_spin(hub.port_speed_transport(&firmware, 1))

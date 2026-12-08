@@ -443,6 +443,42 @@ slow path only; a full table counts (`overflowed`) and does not track.
 watchdog scans it from a timer interrupt); a slot changing hands mid-read
 is skipped. Nothing is recorded until the scheduler installs `set_hooks`.
 
+### 3.13 Single-CPU function calls (`smp_call`)
+
+```rust
+pub type CallFn = fn(u64) -> u64;
+pub enum CallError { Offline, Unavailable, Timeout }
+pub const PENDING_SPIN_LIMIT: u64;
+pub fn call_on_cpu(cpu: u32, func: CallFn, arg: u64) -> Result<u64, CallError>;
+pub fn service_pending_calls();
+pub fn serviced_count() -> u64;
+```
+
+Linux `smp_call_function_single(cpu, func, info, 1)`, the base of
+`rdmsrq_on_cpu`. Each CPU has one mailbox (`FREE`, `RESERVED`, `PENDING`,
+`RUNNING`, `DONE`). The caller reserves it, publishes the call and raises the
+membarrier IPI on the target. The target runs `func` with interrupts masked
+from `smp::service_pending_barriers`, which the IPI handler and the lock spin
+paths already call, and then hands back the result. A call on the caller's
+own CPU runs inline with interrupts masked. A waiting caller services its own
+mailbox, so two CPUs that call each other cannot deadlock. If the target
+never picks the call up, the caller withdraws it after `PENDING_SPIN_LIMIT`
+polls (`Timeout`). A call the target has already claimed is always waited
+for. `func` runs in interrupt context, possibly on top of a lock spin, so it
+must not take locks, sleep or allocate. An offline or out-of-range target
+gives `Offline`. Before an interrupt controller wires the IPI, the answer is
+`Unavailable`.
+
+### 3.14 Big-endian CRC-32 (`crc32`)
+
+```rust
+pub fn crc32_be(crc: u32, data: &[u8]) -> u32;   // lib/crc32.c crc32_be
+```
+
+Polynomial 0x04C11DB7, MSB first, no reflection and no final inversion;
+the caller seeds it (`!0` for CRC-32/MPEG-2). Table driven (one 1 KiB
+`const` table).
+
 ## 4. Invariants & safety properties
 
 - All `no_std`-clean. No hidden `alloc` dependency without a

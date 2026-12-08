@@ -14,6 +14,8 @@
 //! becomes a directory and every property a binary file. Property files
 //! read the firmware's blob, which the boot path keeps reserved, just as
 //! Linux's `struct property::value` points into `initial_boot_params`.
+//! `fdt` is created only while the blob matches the CRC the boot handoff
+//! took ([`narf_boot::dtb_crc`]).
 
 use alloc::format;
 use alloc::string::String;
@@ -225,8 +227,9 @@ fn add_property(dir: &Kobject, name: &str, read: BinAttrRead, len: usize) {
 }
 
 /// Build `devicetree/base` (`of_core_init` attaching every node in
-/// pre-order) and `fdt` under `/sys/firmware` for the blob at `base`.
-fn publish(nodes: &[Node], base: u64, total: usize, read: &PhysRead) {
+/// pre-order) and, when `crc_ok`, `fdt` under `/sys/firmware` for the blob
+/// at `base`.
+fn publish(nodes: &[Node], base: u64, total: usize, read: &PhysRead, crc_ok: bool) {
     let firmware = get_or_create_child(&get_root(), "firmware");
     firmware.remove_child("devicetree");
     let of = get_or_create_child(&firmware, "devicetree");
@@ -258,9 +261,16 @@ fn publish(nodes: &[Node], base: u64, total: usize, read: &PhysRead) {
         }
         dirs.push(dir);
     }
-    // of_fdt_raw_init: the whole blob, root-only. Linux first checks the
-    // blob against a CRC taken at boot; NARF takes none, and the blob's
-    // reservation keeps the allocator off it.
+    // of_fdt_raw_init: the whole blob, root-only, only while it still
+    // matches the CRC the boot handoff took (`of_fdt_crc32`).
+    if !crc_ok {
+        use core::fmt::Write;
+        let _ = writeln!(
+            narf_console::Writer,
+            "OF: fdt: not creating '/sys/firmware/fdt': CRC check failed"
+        );
+        return;
+    }
     kobject_add_sized_bin_attr(
         &firmware,
         "fdt",
@@ -271,7 +281,8 @@ fn publish(nodes: &[Node], base: u64, total: usize, read: &PhysRead) {
 }
 
 /// Read and walk the blob at `base`; `None` if it is not a usable FDT.
-fn load(base: u64, read: &PhysRead) -> Option<(Vec<Node>, usize)> {
+/// Also returns `crc32_be(~0, blob)` of the bytes read.
+fn load(base: u64, read: &PhysRead) -> Option<(Vec<Node>, usize, u32)> {
     let mut head = [0u8; HEADER_LEN];
     if !read(base, &mut head) {
         return None;
@@ -284,7 +295,8 @@ fn load(base: u64, read: &PhysRead) -> Option<(Vec<Node>, usize)> {
     if !read(base, &mut blob) {
         return None;
     }
-    Some((parse(&blob)?, total))
+    let crc = narf_lib::crc32::crc32_be(!0, &blob);
+    Some((parse(&blob)?, total, crc))
 }
 
 /// Publish the boot Devicetree, if there is one.
@@ -293,10 +305,11 @@ pub(super) fn populate() {
         return;
     };
     let read: PhysRead = Arc::new(direct_map_read);
-    let Some((nodes, total)) = load(base.raw(), &read) else {
+    let Some((nodes, total, crc)) = load(base.raw(), &read) else {
         return;
     };
-    publish(&nodes, base.raw(), total, &read);
+    let crc_ok = narf_boot::dtb_crc::boot_crc(base.raw(), total) == Some(crc);
+    publish(&nodes, base.raw(), total, &read, crc_ok);
     // of_core_init: "Symlink in /proc as required by userspace ABI".
     crate::procfs::register_proc(
         "device-tree",
@@ -384,15 +397,29 @@ fn smoke_sysfs_devicetree() -> narf_kernel_test::TestResult {
         ("}", "", b""),
     ]);
     let total = blob.len();
-    let read: PhysRead = super::firmware_acpi::fake_memory(vec![(BASE, blob)]);
-    let Some((nodes, size)) = load(BASE, &read) else {
+    let read: PhysRead = super::firmware_acpi::fake_memory(vec![(BASE, blob.clone())]);
+    let Some((nodes, size, crc)) = load(BASE, &read) else {
         return TestResult::Fail("blob not walked");
     };
-    if size != total || nodes.len() != 5 {
+    if size != total || nodes.len() != 5 || crc != narf_lib::crc32::crc32_be(!0, &blob) {
         return TestResult::Fail("node walk differs from unflatten_dt_nodes");
     }
+    // A blob that no longer matches its boot CRC gets no `fdt` file
+    // (of_fdt_raw_init), but its nodes are still published.
     super::__reset_for_test();
-    publish(&nodes, BASE, size, &read);
+    publish(&nodes, BASE, size, &read, false);
+    let fw = get_root().get_child("firmware");
+    if fw.as_ref().is_some_and(|f| f.has_attr("fdt"))
+        || fw
+            .and_then(|f| f.get_child("devicetree"))
+            .and_then(|d| d.get_child("base"))
+            .is_none()
+    {
+        super::__reset_for_test();
+        return TestResult::Fail("a CRC mismatch must drop only /sys/firmware/fdt");
+    }
+    super::__reset_for_test();
+    publish(&nodes, BASE, size, &read, true);
     let firmware = get_root().get_child("firmware");
     let node = |path: &[&str]| {
         let base = firmware

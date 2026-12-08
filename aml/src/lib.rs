@@ -67,6 +67,7 @@ pub mod pnp;
 pub mod prt_crs;
 pub mod resource;
 pub mod sync;
+pub mod table_load;
 pub mod wmi;
 
 mod e2e_tests;
@@ -202,6 +203,12 @@ pub enum AmlError {
     /// representation for object references — but
     /// read-modify-write targets fail closed with this instead.
     TypeMismatch,
+    /// `Load` / `LoadTable` refused a table: too short, longer than its
+    /// source, a bad checksum, already loaded, a bad signature or an
+    /// over-long OEM string (ACPICA `AE_INVALID_TABLE_LENGTH`,
+    /// `AE_AML_BUFFER_LIMIT`, `AE_ALREADY_EXISTS`, `AE_BAD_SIGNATURE`,
+    /// `AE_AML_STRING_LIMIT`). The method aborts, as in ACPICA.
+    TableLoad,
 }
 
 /// Recursion budgets for AML evaluation and namespace build
@@ -1141,11 +1148,24 @@ pub unsafe fn parse_namespace(rsdp_phys: PhysAddr) -> Result<u32, AmlError> {
         g.load_assignments.clear();
         g.resolved_osi_names.clear();
     }
+    table_load::namespace_rebuilt();
+    // ACPICA's predefined `\_GL_` Mutex (acpi_gbl_pre_defined_names), so
+    // AML can name the global lock (`sync::GLOBAL_LOCK`).
+    push_node(AmlNode {
+        path: String::from(sync::GLOBAL_LOCK),
+        kind: NodeKind::Mutex,
+        processor_id: None,
+        value: None,
+        method_body: (0, 0),
+        method_flags: 0,
+        buffer_field: None,
+    });
 
     // SAFETY: caller assertion.
     let dsdt = unsafe { narf_acpi::parse_fadt_for_dsdt(rsdp_phys) }?;
     // SAFETY: identity-mapped per caller assertion.
     let n = unsafe { walk_aml_table(dsdt, "\\")? };
+    table_load::root_table_loaded(dsdt);
 
     let mut total = n;
     // SAFETY: caller assertion.
@@ -1157,7 +1177,10 @@ pub unsafe fn parse_namespace(rsdp_phys: PhysAddr) -> Result<u32, AmlError> {
             }
             // SAFETY: identity-mapped (covered by enclosing block).
             match walk_aml_table(phys, "\\") {
-                Ok(c) => total += c,
+                Ok(c) => {
+                    total += c;
+                    table_load::root_table_loaded(phys);
+                }
                 Err(x) => e = Err(x),
             }
         })?;
@@ -1238,6 +1261,62 @@ unsafe fn walk_aml_table(phys: u64, root_path: &str) -> Result<u32, AmlError> {
     let mut count = 0u32;
     parse_term_list(&mut p, root_path, &mut count, aml_slice.len(), base, 0, &[])?;
     Ok(count)
+}
+
+/// What a run-time table load added, so a failed load can take it back
+/// (`acpi_ns_delete_namespace_by_owner`): the lengths of every list a
+/// table parse appends to.
+#[derive(Debug)]
+pub(crate) struct LoadMark {
+    nodes: usize,
+    aml: usize,
+    power_resources: usize,
+    load_assignments: usize,
+    regions: oregion::RegionMark,
+}
+
+/// Parse a run-time table's AML (the bytes after its header) into the
+/// namespace under `root`; on a parse error, take back everything it
+/// added. Callers serialize through `table_load::serialize`.
+pub(crate) fn load_table_body(body: &[u8], root: &str) -> Result<LoadMark, AmlError> {
+    let mark = {
+        let g = NAMESPACE.lock();
+        LoadMark {
+            nodes: g.nodes.len(),
+            aml: g.aml.len(),
+            power_resources: g.power_resources.len(),
+            load_assignments: g.load_assignments.len(),
+            regions: oregion::region_mark(),
+        }
+    };
+    let base = NAMESPACE.lock().append_aml(body)?;
+    let mut p = Parser::new(body);
+    let mut count = 0u32;
+    match parse_term_list(&mut p, root, &mut count, body.len(), base, 0, &[]) {
+        Ok(()) => Ok(mark),
+        Err(e) => {
+            namespace_rollback(mark);
+            Err(e)
+        }
+    }
+}
+
+/// Drop every object added since `mark`.
+pub(crate) fn namespace_rollback(mark: LoadMark) {
+    {
+        let mut g = NAMESPACE.lock();
+        let from = mark.nodes.min(g.nodes.len());
+        let removed: Vec<String> = g.nodes.drain(from..).map(|n| n.path).collect();
+        for path in removed {
+            if !g.nodes.iter().any(|n| n.path == path) {
+                g.live_values.remove(&path);
+            }
+        }
+        g.aml.truncate(mark.aml);
+        g.power_resources.truncate(mark.power_resources);
+        g.load_assignments.truncate(mark.load_assignments);
+    }
+    oregion::region_rollback(mark.regions);
 }
 
 // ── AML decoder ─────────────────────────────────────────────────────

@@ -38,6 +38,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::usb_quirks::flags as quirks;
 use crate::xhci::{PortSpeed, Xhci};
 
 /// Who holds an interface: a kernel class driver, or a usbfs open file
@@ -91,6 +92,12 @@ pub struct UsbDev {
     pub descriptor: [u8; 18],
     /// Every configuration descriptor, full length, in index order.
     pub configs: Vec<Vec<u8>>,
+    /// The BOS descriptor set (`udev->bos`), read when bcdUSB is 0x0201
+    /// or later.
+    pub bos: Option<crate::bos::Bos>,
+    /// Lanes of the device's link (`udev->rx_lanes` / `tx_lanes`).
+    pub rx_lanes: u8,
+    pub tx_lanes: u8,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
@@ -191,7 +198,10 @@ impl UsbDev {
 
     /// The active configuration's interfaces (alternate setting 0).
     pub fn interfaces(&self) -> Vec<Interface> {
-        self.active_config().map(interfaces_of).unwrap_or_default()
+        let honor = crate::usb_quirks::of_dev(self) & quirks::HONOR_BNUMINTERFACES != 0;
+        self.active_config()
+            .map(|c| parse_interfaces(c, honor))
+            .unwrap_or_default()
     }
 
     /// Claim `iface` for `owner` (`usb_driver_claim_interface`).
@@ -237,6 +247,16 @@ impl UsbDev {
 /// setting 0 (USB 2.0 §9.6.5: `bLength`, type 4, number at +2, alt at
 /// +3, endpoints at +4, class triple at +5..+7).
 pub fn interfaces_of(config: &[u8]) -> Vec<Interface> {
+    parse_interfaces(config, false)
+}
+
+/// [`interfaces_of`], and with `honor_bnuminterfaces`
+/// (`USB_QUIRK_HONOR_BNUMINTERFACES`, `usb_parse_configuration`) every
+/// interface descriptor after the first `bNumInterfaces` distinct
+/// interfaces is ignored.
+pub fn parse_interfaces(config: &[u8], honor_bnuminterfaces: bool) -> Vec<Interface> {
+    let declared = usize::from(config.get(4).copied().unwrap_or(0));
+    let mut seen: Vec<u8> = Vec::new();
     let mut out = Vec::new();
     let mut at = 0usize;
     while at + 2 <= config.len() {
@@ -244,14 +264,24 @@ pub fn interfaces_of(config: &[u8]) -> Vec<Interface> {
         if len < 2 || at + len > config.len() {
             break;
         }
-        if config[at + 1] == 0x04 && len >= 9 && config[at + 3] == 0 {
-            out.push(Interface {
-                number: config[at + 2],
-                num_endpoints: config[at + 4],
-                class: config[at + 5],
-                subclass: config[at + 6],
-                protocol: config[at + 7],
-            });
+        if config[at + 1] == 0x04 && len >= 9 {
+            let number = config[at + 2];
+            if honor_bnuminterfaces && seen.len() >= declared {
+                at += len;
+                continue;
+            }
+            if !seen.contains(&number) {
+                seen.push(number);
+            }
+            if config[at + 3] == 0 {
+                out.push(Interface {
+                    number,
+                    num_endpoints: config[at + 4],
+                    class: config[at + 5],
+                    subclass: config[at + 6],
+                    protocol: config[at + 7],
+                });
+            }
         }
         at += len;
     }
@@ -423,15 +453,30 @@ pub fn free_devnum(busnum: u8, devnum: u8) {
 
 static DEVICES: IrqSafeSpinLock<Vec<Arc<UsbDev>>> = IrqSafeSpinLock::new(Vec::new());
 
-/// Fetch configuration descriptor `index` in full.
+/// Fetch configuration descriptor `index` in full, with the device's
+/// quirks (`usb_get_configuration`): `WINDOWS_CONFIG_REQ_SIZE` asks for
+/// 255 bytes first, which may already hold the whole descriptor, and
+/// `DELAY_INIT` waits 200 ms before the full read.
 pub async fn fetch_config(xhci: &Xhci, slot: u8, index: u8) -> Option<Vec<u8>> {
-    let mut head = [0u8; 9];
-    xhci.get_config_descriptor(slot, index, &mut head)
+    let q = crate::usb_quirks::of_live(xhci, slot);
+    let mut head = alloc::vec![0u8; if q & quirks::WINDOWS_CONFIG_REQ_SIZE != 0 { 255 } else { 9 }];
+    let got = xhci
+        .get_config_descriptor(slot, index, &mut head)
         .await
         .ok()?;
+    if got < 4 {
+        return None;
+    }
     let total = usize::from(u16::from_le_bytes([head[2], head[3]]));
     if !(9..=0xffff).contains(&total) {
         return None;
+    }
+    if q & quirks::DELAY_INIT != 0 {
+        narf_time::sleep_ms(200).await;
+    }
+    if got >= total {
+        head.truncate(total);
+        return Some(head);
     }
     let mut full = alloc::vec![0u8; total];
     let n = xhci
@@ -449,6 +494,9 @@ pub struct Placement {
     pub route: u32,
     pub speed: PortSpeed,
     pub parent_slot: Option<u8>,
+    /// (Rx, Tx) lanes of the device's link (`udev->rx_lanes` /
+    /// `tx_lanes`, hub.c `hub_port_wait_reset`).
+    pub lanes: (u8, u8),
 }
 
 /// Record a newly addressed device (`usb_new_device`'s bookkeeping):
@@ -464,6 +512,38 @@ pub async fn register(
     remove(xhci.id(), slot);
     let busnum = busnum_for(xhci, at.root_port)?;
     let devnum = alloc_devnum(busnum)?;
+    let generation = xhci.device_generation(slot).unwrap_or(0);
+    let key = (xhci.id(), slot, generation);
+    let mut descriptor = descriptor;
+    // usb_detect_quirks, right after the device descriptor (hub_port_init);
+    // the reads below see them.
+    let amd = crate::usb_quirks::amd_resume_quirk(at.parent_slot.is_none(), at.speed);
+    let mut q = crate::usb_quirks::detect(&descriptor, amd);
+    crate::usb_quirks::set(key, q);
+    // hub_port_init: a USB 2.01+ device's BOS, kept with the LPM answer.
+    let bcd_usb = u16::from_le_bytes([descriptor[2], descriptor[3]]);
+    let mut bos = None;
+    if bcd_usb >= 0x0201 {
+        bos = crate::bos::fetch(xhci, slot, q).await;
+        if let Some(b) = bos.as_mut() {
+            let parent_lpm = match at.parent_slot {
+                None => xhci.root_hub_lpm_capable(),
+                Some(p) => find(xhci.id(), p)
+                    .and_then(|h| h.bos.as_ref().map(|b| b.lpm_capable))
+                    .unwrap_or(false),
+            };
+            b.lpm_capable = crate::bos::supports_lpm(at.speed, q, Some(b), parent_lpm);
+        }
+    }
+    // hub_port_connect: a DELAY_INIT device gets 2 s before usb_new_device.
+    if q & quirks::DELAY_INIT != 0 {
+        narf_time::sleep_ms(2000).await;
+    }
+    // usb_get_configuration: FORCE_ONE_CONFIG reads one configuration of
+    // a device that claims none, and the descriptor says so from then on.
+    if descriptor[17] == 0 && q & quirks::FORCE_ONE_CONFIG != 0 {
+        descriptor[17] = 1;
+    }
     let mut configs = Vec::new();
     for index in 0..descriptor[17] {
         match fetch_config(xhci, slot, index).await {
@@ -475,10 +555,15 @@ pub async fn register(
     let manufacturer = string(descriptor[14]).await;
     let product = string(descriptor[15]).await;
     let serial = string(descriptor[16]).await;
+    // usb_enumerate_device: usb_detect_interface_quirks once the
+    // configurations are read.
+    let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
+    q |= crate::usb_quirks::interface_quirks(vid, &configs, q & quirks::HONOR_BNUMINTERFACES != 0);
+    crate::usb_quirks::set(key, q);
     let dev = Arc::new(UsbDev {
         controller: xhci.id(),
         slot,
-        generation: xhci.device_generation(slot).unwrap_or(0),
+        generation,
         busnum,
         devnum,
         root_port: at.root_port,
@@ -488,6 +573,9 @@ pub async fn register(
         parent_slot: at.parent_slot,
         descriptor,
         configs,
+        bos,
+        rx_lanes: at.lanes.0,
+        tx_lanes: at.lanes.1,
         manufacturer,
         product,
         serial,
@@ -584,6 +672,9 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         parent_slot: None,
         descriptor: spec.descriptor,
         configs: spec.configs,
+        bos: None,
+        rx_lanes: 1,
+        tx_lanes: 1,
         manufacturer: None,
         product: None,
         serial: None,

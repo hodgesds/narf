@@ -136,7 +136,8 @@ impl AcpiEc {
         // sequence must not interleave with any other EC transaction
         // (AML field access, AML-side SCI drain, or another CPU's
         // platform transaction).
-        let _gate = narf_aml::oregion::acquire_ec_txn_gate();
+        // A global-lock timeout fails it (`acpi_ec_transaction`: -ENODEV).
+        let _gate = narf_aml::oregion::acquire_ec_txn_gate().map_err(|_| DriverError::Timeout)?;
         self.wait_ibf_empty()?;
         // SAFETY: control_port is the EC command register (ECDT-provided or
         // the ACPI standard 0x66). Writing EC_CMD_READ after IBF is clear is
@@ -164,7 +165,7 @@ impl AcpiEc {
 
     pub fn write_byte(&self, addr: u8, val: u8) -> Result<(), DriverError> {
         // Shared gate (#913): see read_byte.
-        let _gate = narf_aml::oregion::acquire_ec_txn_gate();
+        let _gate = narf_aml::oregion::acquire_ec_txn_gate().map_err(|_| DriverError::Timeout)?;
         self.wait_ibf_empty()?;
         // SAFETY: control_port is the EC command register. Writing EC_CMD_WRITE
         // once IBF is clear begins the EC write protocol (ACPI §12.3); the port
@@ -224,6 +225,10 @@ pub fn init() {
     //   3. Standard 0x66/0x62 ports with no GPE (last-ditch, IBM PC AT
     //      convention; many laptops break this).
     let mut real = true;
+    // `_GLK` is evaluated for the namespace EC only (`ec_parse_device`);
+    // Linux keeps an ECDT boot EC's `global_lock` at 0 even when the
+    // namespace device it matches says otherwise.
+    let mut global_lock = false;
     let (ctrl, data, gpe) = if let Some(info) = narf_acpi::ecdt_info() {
         (
             info.control_addr as u16,
@@ -236,6 +241,7 @@ pub fn init() {
             None => (EC_DATA_PORT, EC_COMMAND_PORT),
         };
         let gpe_bit = read_ec_gpe(&device.path);
+        global_lock = read_ec_integer(&device.path, "_GLK").is_some_and(|v| v != 0);
         let _ = writeln!(
             narf_console::Writer,
             "  acpi-ec: found {} via AML (data={:#x} cmd={:#x} gpe={:?})",
@@ -250,10 +256,13 @@ pub fn init() {
         (EC_COMMAND_PORT, EC_DATA_PORT, None)
     };
     *GLOBAL_EC.lock() = Some(AcpiEc::new(ctrl, data));
+    // "Use the global lock for all EC transactions?" — the driver's and
+    // the AML EmbeddedControl handler's alike (one shared gate).
+    narf_aml::oregion::set_ec_global_lock(global_lock);
     // `acpi_ec_sys_init`: `ec/ec0` for a real EC (`first_ec`) only.
     if real {
-        *DEBUGFS_GPE.lock() = Some(gpe);
-        debugfs::register(gpe);
+        *DEBUGFS_GPE.lock() = Some((gpe, global_lock));
+        debugfs::register(gpe, global_lock);
     }
 
     if let Some(g) = gpe {
@@ -264,16 +273,17 @@ pub fn init() {
     connect_ec_regions(data, ctrl);
 }
 
-/// The GPE of the real EC [`init`] found (`first_ec->gpe`), for debugfs.
-static DEBUGFS_GPE: IrqSafeSpinLock<Option<Option<u32>>> = IrqSafeSpinLock::new(None);
+/// The GPE and `global_lock` of the real EC [`init`] found
+/// (`first_ec->gpe`, `first_ec->global_lock`), for debugfs.
+static DEBUGFS_GPE: IrqSafeSpinLock<Option<(Option<u32>, bool)>> = IrqSafeSpinLock::new(None);
 
 /// Recreate `/sys/kernel/debug/ec` for the EC [`init`] found, after a test
 /// replaced it.
 #[cfg(feature = "kernel-test")]
 fn reregister_debugfs() {
     let found = *DEBUGFS_GPE.lock();
-    if let Some(gpe) = found {
-        debugfs::register(gpe);
+    if let Some((gpe, global_lock)) = found {
+        debugfs::register(gpe, global_lock);
     }
 }
 
@@ -355,14 +365,20 @@ fn connect_ec_regions(data: u16, ctrl: u16) {
 /// Integer)` or `Method(_GPE, 0)`. Return the integer GPE bit
 /// number when present.
 fn read_ec_gpe(ec_path: &str) -> Option<u32> {
-    let path = alloc::format!("{}._GPE", ec_path);
+    read_ec_integer(ec_path, "_GPE").map(|v| v as u32)
+}
+
+/// `acpi_evaluate_integer(handle, name, ..)` for an EC object declared as
+/// an Integer `Name` or a `Method` (`_GPE`, `_GLK`).
+fn read_ec_integer(ec_path: &str, name: &str) -> Option<u64> {
+    let path = alloc::format!("{}.{}", ec_path, name);
     let node = narf_aml::find_node(&path)?;
     match node.kind {
         narf_aml::NodeKind::Method => narf_aml::eval::evaluate_method(&path, &[])
             .ok()
-            .map(|v| v.as_integer() as u32),
+            .map(|v| v.as_integer()),
         narf_aml::NodeKind::Name => match node.value {
-            Some(narf_aml::NameValue::Integer(v)) => Some(v as u32),
+            Some(narf_aml::NameValue::Integer(v)) => Some(v),
             _ => None,
         },
         _ => None,
@@ -546,35 +562,32 @@ pub fn ec_query_count() -> u64 {
 // level-triggered SCI line deasserts) and record which events fired
 // in the PENDING_* atomics for sci_drain_task to process.
 
+/// The fixed-event pass (`narf_acpi::events::fixed_event_detect_irq`):
+/// each fired event is counted and its status W1C-cleared so the
+/// level-triggered line deasserts before the ISR exits; the power / sleep
+/// button and RTC bits are recorded for the drain task. Returns whether an
+/// event with a handler fired.
 #[cfg(target_arch = "x86_64")]
-fn record_pm1_irq() {
-    let s = narf_acpi::pm1_status_read();
-    let bits = (s
-        & (narf_acpi::PM1_STS_PWRBTN | narf_acpi::PM1_STS_SLPBTN | narf_acpi::PM1_STS_RTC))
-        as u64;
-    if bits != 0 {
-        // W1C-clear individual bits first so the level-triggered
-        // line deasserts before we exit the ISR.
-        if s & narf_acpi::PM1_STS_PWRBTN != 0 {
-            narf_acpi::pm1_status_clear(narf_acpi::PM1_STS_PWRBTN);
-        }
-        if s & narf_acpi::PM1_STS_SLPBTN != 0 {
-            narf_acpi::pm1_status_clear(narf_acpi::PM1_STS_SLPBTN);
-        }
-        if s & narf_acpi::PM1_STS_RTC != 0 {
-            narf_acpi::pm1_status_clear(narf_acpi::PM1_STS_RTC);
-        }
+fn record_pm1_irq() -> bool {
+    let pass = narf_acpi::events::fixed_event_detect_irq();
+    if pass.notify != 0 {
         // Record for the drain task — OR so concurrent SCIs
         // accumulate without a drain race.
-        PENDING_PM1.fetch_or(bits, Ordering::Release);
+        PENDING_PM1.fetch_or(u64::from(pass.notify), Ordering::Release);
     }
+    pass.handled
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn record_pm1_irq() {}
+fn record_pm1_irq() -> bool {
+    false
+}
 
+/// Record and W1C-clear the block's latched GPEs; returns whether any was
+/// found (`acpi_ev_gpe_detect`'s `ACPI_INTERRUPT_HANDLED`).
 #[cfg(target_arch = "x86_64")]
-fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) {
+fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) -> bool {
+    let mut found = false;
     // Read status registers inline — gpe_block_status_irq uses a
     // stack buffer, no heap allocation.
     let (buf, count) = narf_acpi::gpe_block_status_irq(block);
@@ -587,6 +600,13 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) {
                 continue;
             }
             let gpe_num = block.base_gsi + (byte_idx as u32 * 8) + bit;
+            // A masked GPE whose enable bit is off keeps its status
+            // latched for the unmask (`acpi_mask_gpe`); NARF otherwise
+            // dispatches a latched GPE even with its enable bit clear.
+            if narf_acpi::gpe_wake::masked_and_disabled_irq(block, gpe_num) {
+                continue;
+            }
+            found = true;
             // A parked executor cannot run deferred AML/notify. The real
             // platform wake lease's atomic observer must latch here, while
             // SCI is still deliverable through the s2idle IRQ allowlist.
@@ -599,13 +619,18 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) {
                 let word = (gpe_num / 64) as usize;
                 let bit_pos = gpe_num % 64;
                 PENDING_GPES[word].fetch_or(1 << bit_pos, Ordering::Release);
+                // gpe_count, from acpi_ev_gpe_dispatch.
+                narf_acpi::events::gpe_count(gpe_num);
             }
         }
     }
+    found
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn record_gpe_bits_irq(_block: narf_acpi::GpeBlockInfo) {}
+fn record_gpe_bits_irq(_block: narf_acpi::GpeBlockInfo) -> bool {
+    false
+}
 
 // ── Non-IRQ (task-context) PM1 / GPE handling ──────────────────────
 //
@@ -777,7 +802,7 @@ impl AcpiEc {
     /// means SCI fired but the EC reported no event (query byte 0).
     pub fn query(&self) -> Option<u8> {
         // Shared gate (#913): see read_byte.
-        let _gate = narf_aml::oregion::acquire_ec_txn_gate();
+        let _gate = narf_aml::oregion::acquire_ec_txn_gate().ok()?;
         if self.wait_ibf_empty().is_err() {
             return None;
         }
@@ -806,14 +831,16 @@ impl AcpiEc {
 pub fn dispatch_sci() {
     SCI_FIRES.fetch_add(1, Ordering::Release);
     // Record + W1C-clear PM1 fixed events.
-    record_pm1_irq();
+    let mut handled = record_pm1_irq();
     // Record + W1C-clear GPE block bits.
     if let Some(b) = narf_acpi::gpe0_block() {
-        record_gpe_bits_irq(b);
+        handled |= record_gpe_bits_irq(b);
     }
     if let Some(b) = narf_acpi::gpe1_block() {
-        record_gpe_bits_irq(b);
+        handled |= record_gpe_bits_irq(b);
     }
+    // acpi_irq: acpi_irq_handled / acpi_irq_not_handled.
+    narf_acpi::events::sci_count(handled);
     // Wake the drain task. `clone()` on the Option<Waker> calls
     // the vtable `clone_raw` which increments the Arc refcount —
     // no heap allocation. `wake_by_ref` is an atomic store.
@@ -958,6 +985,16 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
                 return;
             }
         };
+        // acpi_irq_stats_init runs as the SCI handler is installed; the
+        // drain task is the button and RTC events' handler.
+        narf_acpi::events::irq_stats_init();
+        for event in [
+            narf_acpi::events::ACPI_EVENT_POWER_BUTTON,
+            narf_acpi::events::ACPI_EVENT_SLEEP_BUTTON,
+            narf_acpi::events::ACPI_EVENT_RTC,
+        ] {
+            narf_acpi::events::install_fixed_event_handler(event);
+        }
         narf_interrupts::install_handler(vector, dispatch_sci);
 
         // Route the GSI through the IOAPIC owning it. Dest = BSP
@@ -983,6 +1020,9 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         narf_acpi::record_sci_vector(vector);
 
         narf_acpi::acpi_enable();
+        // acpi_ev_install_xrupt_handlers: the global lock's GBL handler
+        // goes in once the SCI handler is live and ACPI mode is on.
+        narf_acpi::global_lock::init();
         let _ = writeln!(
             narf_console::Writer,
             "  acpi-ec: SCI dispatcher installed (SCI_INT {} → GSI {} → vec {}, level/active-low, ec_gpe={:?})",
@@ -993,6 +1033,7 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         // AML evaluation, notify() calls, and format! happen here in
         // task context (AllocContext::Sleepable is valid).
         narf_scheduler::spawn(sci_drain_task());
+        crate::acpi_interrupts::publish();
     }
 }
 
@@ -1027,4 +1068,66 @@ mod region_connection_tests {
         TestResult::Pass
     }
     kernel_test_in!("platform/ec", smoke_ec_reg_connection_scope);
+}
+
+#[cfg(feature = "kernel-test")]
+mod global_lock_tests {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_aml::oregion::{ec_global_lock, set_ec_global_lock, try_acquire_ec_txn_gate};
+    use narf_aml::sync::{acquire_global_lock, release_global_lock};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    const OWNED: u32 = 1 << 1;
+    const PENDING: u32 = 1 << 0;
+
+    /// The global lock against a stand-in FACS dword: the first `\_GL`
+    /// acquisition takes the firmware-shared lock and recursion keeps it,
+    /// a firmware-owned lock times out with pending set, a release that
+    /// finds pending writes `GBL_RLS`, and with `_GLK` every EC
+    /// transaction holds the lock (`acpi_ec_transaction`).
+    fn smoke_ec_global_lock_follows_glk() -> TestResult {
+        static WORD: AtomicU32 = AtomicU32::new(0);
+        WORD.store(0, Ordering::Release);
+        // SAFETY: serialized smoke; no other global-lock user runs.
+        let lock = unsafe { narf_acpi::global_lock::__test_lock_word(&WORD) };
+        let word = || WORD.load(Ordering::Acquire);
+        let nested = acquire_global_lock(0) == Ok(true)
+            && word() == OWNED
+            && acquire_global_lock(0) == Ok(true)
+            && release_global_lock().is_ok()
+            && word() == OWNED
+            && release_global_lock().is_ok()
+            && word() == 0
+            && release_global_lock().is_err();
+        WORD.store(OWNED, Ordering::Release);
+        let contended = acquire_global_lock(0) == Ok(false) && word() == OWNED | PENDING;
+        // The firmware releases; NARF takes it, and the firmware asks for it
+        // back before NARF is done.
+        WORD.store(0, Ordering::Release);
+        let handshake = acquire_global_lock(0) == Ok(true) && {
+            WORD.fetch_or(PENDING, Ordering::AcqRel);
+            release_global_lock().is_ok() && word() == 0 && lock.releases() == 1
+        };
+        let saved = ec_global_lock();
+        set_ec_global_lock(true);
+        let held = try_acquire_ec_txn_gate().map(|_gate| word() == OWNED);
+        let freed = word() == 0;
+        WORD.store(OWNED, Ordering::Release);
+        let refused = try_acquire_ec_txn_gate().is_none();
+        WORD.store(0, Ordering::Release);
+        set_ec_global_lock(saved);
+        let gate_free = try_acquire_ec_txn_gate().is_some();
+        drop(lock);
+        if !nested {
+            return TestResult::Fail("\\_GL recursion must take and free the lock once");
+        }
+        if !contended || !handshake {
+            return TestResult::Fail("FACS pending / GBL_RLS handshake differs from ACPICA");
+        }
+        if held != Some(true) || !freed || !refused || !gate_free {
+            return TestResult::Fail("EC transactions must hold the global lock with _GLK");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("platform/ec", smoke_ec_global_lock_follows_glk);
 }

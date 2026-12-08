@@ -7,11 +7,13 @@
 
 use super::{HubError, HubRequest, HubTransport, PortSpeed, PSTAT_CONNECTION, REQ_GET_DESCRIPTOR};
 
-pub(super) async fn port_speed(
+/// The child's speed and its (Rx, Tx) lane counts, the extended port
+/// status' zero-based counts plus one (hub.c `hub_port_wait_reset`).
+pub(super) async fn port_link(
     transport: &impl HubTransport,
     slot: u8,
     port: u8,
-) -> Result<PortSpeed, HubError> {
+) -> Result<(PortSpeed, (u8, u8)), HubError> {
     let mut status = [0u8; 8];
     let n = transport
         .read(
@@ -34,6 +36,7 @@ pub(super) async fn port_speed(
     // Speed IDs are local to this hub's BOS descriptor.
     let speed_id = status[4] & 0xf;
     let lanes = (status[5] & 0xf) + 1;
+    let link = (lanes, (status[5] >> 4) + 1);
     let request = HubRequest {
         kind: 0x80,
         code: REQ_GET_DESCRIPTOR,
@@ -43,7 +46,7 @@ pub(super) async fn port_speed(
     let mut header = [0u8; 5];
     // An unavailable BOS leaves the child at SuperSpeed (Linux get_port_ssp_rate).
     let Ok(n) = transport.read(slot, request, &mut header).await else {
-        return Ok(PortSpeed::Super);
+        return Ok((PortSpeed::Super, link));
     };
     if n != header.len() || header[..2] != [5, 0xf] {
         return Err(HubError::BadDescriptor);
@@ -55,12 +58,12 @@ pub(super) async fn port_speed(
     }
     let mut bos = alloc::vec![0; size];
     let Ok(n) = transport.read(slot, request, &mut bos).await else {
-        return Ok(PortSpeed::Super);
+        return Ok((PortSpeed::Super, link));
     };
     if n != size || bos[..5] != header {
         return Err(HubError::BadDescriptor);
     }
-    speed_from_capabilities(&bos[5..], header[4], speed_id, lanes)
+    speed_from_capabilities(&bos[5..], header[4], speed_id, lanes).map(|s| (s, link))
 }
 
 fn speed_from_capabilities(

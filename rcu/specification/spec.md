@@ -147,6 +147,25 @@ Global default per call site is chosen by the consumer; NARF picks:
   infinite-loop Futures and CPUs that never enter the poll loop —
   without detection, reclamation stalls indefinitely with no visible
   symptom until memory pressure surfaces it.
+- **Expedited grace periods** (`sync_expedited()` /
+  `sync_expedited_until(deadline)`, Linux `synchronize_rcu_expedited`):
+  the waiter marks every other CPU still behind the target and interrupts
+  it through the hook `set_expedite_kick(fn(u64 cpu_mask))` that
+  `interrupts/` installs (x86 reschedule vector, aarch64 resched SGI),
+  re-kicking each `EXPEDITE_REKICK_NS` (1 ms) while any lags. The
+  target's handler calls `take_expedite_request()` and, when it returns
+  true, `resched_current()`, so quiescence is reported at that CPU's next
+  poll boundary. Quiescence is never reported from interrupt context.
+- **Grace-period mode** (`rcu::gp_mode`, Linux `rcu_expedited` /
+  `rcu_normal`): `sync()`/`sync_until`/`SyncFuture` take the expedited
+  path while `rcu_expedited != 0`; `rcu_normal != 0` forces every wait,
+  explicit expedited ones included, onto the normal path. The choice is
+  one relaxed byte load per wait. `set_expedited` / `set_normal` back
+  `/sys/kernel/rcu_expedited` and `/sys/kernel/rcu_normal`;
+  `apply_boot_params(cmdline)` reads `rcupdate.rcu_expedited=`,
+  `rcupdate.rcu_normal=` and `rcupdate.rcu_normal_after_boot=`, and
+  `end_inkernel_boot()` (called as PID 1 is prepared) applies the last.
+  LINUX-GAP: boot-time grace periods are not expedited by default.
 
 ### 3.4 Epoch variant
 

@@ -306,6 +306,16 @@ fn store_efi_handoff(dtb: &[u8]) {
     }
 }
 
+/// The page-rounded range of an ESRT the EFI handoff left in boot-services
+/// data ([`crate::esrt`]), read through the direct map as
+/// [`store_efi_handoff`] reads the EFI memory map.
+fn esrt_reservation() -> Option<(u64, u64)> {
+    let systab = crate::firmware::firmware_handoff().efi_system_table?;
+    let map = crate::firmware::efi_memory_map().unwrap_or(&[]);
+    let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+    crate::esrt::find(systab, map, &read)?.reservation()
+}
+
 /// Parse a Linux-compatible U-Boot-style FDT handoff.
 ///
 /// Tolerates a null or bogus DTB pointer: when QEMU's `-kernel` path
@@ -356,6 +366,10 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // SetVirtualAddressMap step. Absent on device-tree-only boots.
     if let Some(blob) = dtb {
         store_efi_handoff(blob);
+        // early_init_dt_verify: of_fdt_crc32 over fdt_totalsize bytes.
+        if let Some(phys) = dtb_phys {
+            crate::dtb_crc::record(phys.raw(), blob);
+        }
     }
 
     let initramfs = dtb
@@ -402,6 +416,37 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
             size: blob.len() as u64,
         };
         reservation_len += 1;
+        // efi_esrt_init → efi_mem_reserve: an ESRT in boot-services data
+        // stays out of the allocator. Optional: a full table skips it.
+        if let Some((lo, hi)) = esrt_reservation() {
+            // Leave the initrd's slot free.
+            if reservation_len + usize::from(initramfs.is_some()) < reservations.len() {
+                reservations[reservation_len] = Reservation {
+                    addr: lo,
+                    size: hi - lo,
+                };
+                reservation_len += 1;
+                crate::esrt::record_reserved(lo, hi);
+            }
+        }
+        // efi_bgrt_init → efi_mem_reserve: the boot logo too. Published only
+        // when kept (or empty).
+        let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+        if let Some(bgrt) = crate::bgrt::from_handoff(&read) {
+            match bgrt.reservation() {
+                None => crate::bgrt::record_accepted(bgrt),
+                Some((lo, hi)) => {
+                    if reservation_len + usize::from(initramfs.is_some()) < reservations.len() {
+                        reservations[reservation_len] = Reservation {
+                            addr: lo,
+                            size: hi - lo,
+                        };
+                        reservation_len += 1;
+                        crate::bgrt::record_accepted(bgrt);
+                    }
+                }
+            }
+        }
         if let Some(initrd) = initramfs {
             if reservation_len == reservations.len() {
                 return Err(BootError::MemoryMapTooLarge);

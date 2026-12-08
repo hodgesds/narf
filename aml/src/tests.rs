@@ -110,6 +110,7 @@ fn smoke_aml_synthetic_scope_and_name() -> TestResult {
                 crate::AmlError::FieldAccess => "field access failed",
                 crate::AmlError::NameNotFound => "name not found",
                 crate::AmlError::TypeMismatch => "type mismatch",
+                crate::AmlError::TableLoad => "table load refused",
             })
         }
     };

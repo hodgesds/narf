@@ -40,6 +40,22 @@ still-held AML mutex, including after an interpreter error bypasses Release.
 This follows ACPICA's per-thread acquired-mutex list cleanup. Normal nested
 method calls share the outer owner and guard.
 
+`sync::GLOBAL_LOCK` (`\_GL`) is ACPICA's predefined global-lock mutex:
+`parse_namespace` adds it as a root Mutex node, and its runtime entry exists
+without one. Its first acquisition by an owner also takes the firmware-shared
+FACS lock (`narf_acpi::global_lock::try_acquire`: owned bit set, or pending
+set and the attempt retried until the deadline), and the release that ends
+the owner's depth — `Release`, or the outermost evaluation scope's cleanup —
+frees it (`release`, writing PM1 `GBL_RLS` when the firmware was waiting).
+`acquire_global_lock(timeout_ms)` / `release_global_lock()` are
+`acpi_acquire_global_lock` / `acpi_release_global_lock` for non-AML callers
+and share the owner's recursion. The hardware lock is in use only after
+`narf_acpi::global_lock::init` (x86_64, once the SCI is installed) found a
+FACS and the `GBL` enable bit stuck; until then, and without one, the
+OS-side mutex alone is the lock, as in ACPICA. NARF polls the lock dword
+where ACPICA sleeps until the `GBL` interrupt; the interrupt is still
+handled (cleared and counted).
+
 ## 4. Invariants
 
 An owner is tagged `Task(TaskId)` or `BootCpu(cpu)`; boot IDs cannot collide

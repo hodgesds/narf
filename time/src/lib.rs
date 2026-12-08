@@ -19,6 +19,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod clockevent;
+pub mod clocksource;
 pub mod hpet;
 pub mod hrtimer;
 pub mod ntp;

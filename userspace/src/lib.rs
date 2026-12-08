@@ -59,6 +59,7 @@ pub mod ephemeral_port;
 pub mod epoll;
 pub mod errno;
 pub mod fd;
+mod file_caps;
 pub mod futex_policy;
 pub mod handlers;
 pub mod hwcap;

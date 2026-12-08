@@ -272,6 +272,20 @@ pub fn system_reset() -> i32 {
     r[0] as i32
 }
 
+/// `SYSTEM_RESET2` (PSCI 1.1, §5.17): `reset_type` bit 31 clear is an
+/// architectural reset (0 = `SYSTEM_WARM_RESET`), `cookie` is passed
+/// through. Returns only on failure.
+pub fn system_reset2(reset_type: u32, cookie: u64) -> i32 {
+    let r = dispatch(PSCI_SYSTEM_RESET2_64, u64::from(reset_type), cookie, 0);
+    r[0] as i32
+}
+
+/// `psci_init_system_reset2`: on PSCI 1.0+ firmware, `PSCI_FEATURES` does
+/// not answer `NOT_SUPPORTED` for `SYSTEM_RESET2`.
+pub fn system_reset2_supported() -> bool {
+    version().0 >= 1 && features(PSCI_SYSTEM_RESET2_64) != PSCI_NOT_SUPPORTED
+}
+
 /// Power off the calling CPU. Returns only on failure.
 pub fn cpu_off() -> i32 {
     let r = dispatch(PSCI_CPU_OFF, 0, 0, 0);

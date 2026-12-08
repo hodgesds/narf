@@ -416,6 +416,14 @@ async fn suspend_to_idle_async_entry(
 ) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
     suspend::claim_suspend_transition()?;
+    // enter_state: `sync_on_suspend` (after `s2idle_begin`, before the
+    // prepare), as for S3.
+    if crate::pm_sync::sync_on_suspend_enabled()
+        && crate::pm_sync::pm_sleep_fs_sync().await.is_err()
+    {
+        suspend::set_phase(SuspendPhase::Idle);
+        return Err(SuspendError::Aborted);
+    }
 
     let transition =
         crate::system_pm::prepare_async_system_pm_for(crate::system_pm::SystemSleepState::S0Idle)
@@ -460,6 +468,15 @@ pub fn __test_suspend_to_idle_bounded(
         Ok(()) => s2idle_after_claim(cap, Some(max_halts)),
         Err(e) => (Err(e), ParkExit::NotParked),
     }
+}
+
+/// `suspend_devices_and_enter(PM_SUSPEND_TO_IDLE)` for a caller that
+/// already holds the sleep transition (hibernation's `HIBERNATION_SUSPEND`
+/// power-down): the production park, no bound.
+pub(crate) fn s2idle_devices_and_enter_claimed(
+    cap: &Cap<Power, narf_capabilities::Invoke>,
+) -> Result<(), SuspendError> {
+    s2idle_after_claim(cap, None).0
 }
 
 /// The phase walk after the caller has claimed the transition.
@@ -596,7 +613,10 @@ fn park(max_halts: Option<u64>) -> ParkExit {
                 break ParkExit::BoundExhausted;
             }
         }
-        // `s2idle_loop`: the platform's check before each idle entry.
+        // `s2idle_loop`: the platform's check before each idle entry. It
+        // runs the LPS0 handlers with interrupts enabled, as Linux does, and
+        // returns with them masked; the latch re-check below sees any wake
+        // they let in.
         crate::lps0::check();
         invoke_park_step_hook();
         // The step hook models a wake source firing while parked;

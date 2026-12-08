@@ -233,7 +233,8 @@ pub fn read_byte(offset: u8) -> Result<u8, EcError> {
     // Shared gate (#913): the whole command → address → data
     // sequence must not interleave with any other EC transaction
     // (platform driver, AML field access, SCI drain).
-    let _gate = oregion::acquire_ec_txn_gate();
+    // A global-lock timeout fails the transaction (-ENODEV in Linux).
+    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
     let (data, cmd) = ports().ok_or(EcError::NotBound)?;
     wait_ibf_clear(cmd)?;
     // SAFETY: ports validated by `init()`.
@@ -257,7 +258,8 @@ pub fn read_byte(offset: u8) -> Result<u8, EcError> {
 /// data port → wait IBF=0. Returns `NotBound` when no EC is bound.
 pub fn write_byte(offset: u8, value: u8) -> Result<(), EcError> {
     // Shared gate (#913): see read_byte.
-    let _gate = oregion::acquire_ec_txn_gate();
+    // A global-lock timeout fails the transaction (-ENODEV in Linux).
+    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
     let (data, cmd) = ports().ok_or(EcError::NotBound)?;
     wait_ibf_clear(cmd)?;
     // SAFETY: ports validated by `init()`.
@@ -289,7 +291,8 @@ pub fn burst_enable() -> Result<(), EcError> {
     // under per-transaction acquisition (see the gate docs); burst
     // has zero in-tree callers, so no spanning sequence exists
     // today.
-    let _gate = oregion::acquire_ec_txn_gate();
+    // A global-lock timeout fails the transaction (-ENODEV in Linux).
+    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
     let (_data, cmd) = ports().ok_or(EcError::NotBound)?;
     wait_ibf_clear(cmd)?;
     // SAFETY: ports validated by `init()`.
@@ -304,7 +307,8 @@ pub fn burst_enable() -> Result<(), EcError> {
 /// Issue burst-disable (BD_EC, 0x83). Pair with [`burst_enable`].
 pub fn burst_disable() -> Result<(), EcError> {
     // Shared gate (#913): see burst_enable.
-    let _gate = oregion::acquire_ec_txn_gate();
+    // A global-lock timeout fails the transaction (-ENODEV in Linux).
+    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
     let (_data, cmd) = ports().ok_or(EcError::NotBound)?;
     wait_ibf_clear(cmd)?;
     // SAFETY: ports validated by `init()`.
@@ -320,7 +324,8 @@ pub fn burst_disable() -> Result<(), EcError> {
 /// SCI bottom-half can call it directly when convenient.
 pub fn query() -> Result<u8, EcError> {
     // Shared gate (#913): see read_byte.
-    let _gate = oregion::acquire_ec_txn_gate();
+    // A global-lock timeout fails the transaction (-ENODEV in Linux).
+    let _gate = oregion::acquire_ec_txn_gate().map_err(|_| EcError::Timeout)?;
     let (data, cmd) = ports().ok_or(EcError::NotBound)?;
     wait_ibf_clear(cmd)?;
     // SAFETY: ports validated by `init()`.

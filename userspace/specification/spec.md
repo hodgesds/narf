@@ -1928,6 +1928,15 @@ namespace (or that capability at child creation); this prevents a namespaced
 root from gaining host-root file capabilities. `setgroups(2)` requires
 CAP_SETGID in the current user namespace, an installed gid_map, and an
 allow-state that has not been disabled.
+Exec honours file capabilities (`security/commoncap.c::get_file_caps`): the
+`security.capability` value of the file being mapped (v1/v2/v3; a v3 root id
+must map to uid 0 in the caller's user namespace or an ancestor) sets
+`pP' = (X & fP) | (pI & fI)`, its effective bit raises pE', and a set-user-ID
+root binary run by non-root with file capabilities gets no root sets. A legacy
+(effective-bit) binary the bounding set cannot satisfy fails the exec with
+`EPERM`, a malformed value with `EINVAL`. A nosuid mount or the
+`no_file_caps` boot parameter disables them; `/sys/kernel/fscaps` reports the
+switch.
 Procfs map descriptors pin their target namespace and opener credentials.
 Map authorization checks the opener's target CAP_SYS_ADMIN; privileged ranges
 require both opener and current writer CAP_SETUID/GID in the parent. The

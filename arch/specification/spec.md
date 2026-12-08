@@ -30,7 +30,11 @@ The class count respects other resources selected by the same PQR_ASSOC.
 `allocation_mask` and `program_allocation_mask` use recoverable MSR accesses
 and verify programmed masks. `set_allocation_class` preserves the RMID and
 checks hardware readback. Local register probes preserve an interrupted
-probe's pending recovery address and fault result.
+probe's pending recovery address and fault result; `msr::rdmsr_or_gp_nested`
+and `msr::wrmsr_or_gp_nested` are the recoverable MSR accesses with that
+guarantee, for interrupt-context callers such as a cross-CPU call's target.
+`msr::rdmsr_safe_on_cpu` / `msr::wrmsr_safe_on_cpu` (Linux `rdmsrq_safe_on_cpu`)
+run them on another CPU through `narf_lib::smp_call::call_on_cpu`.
 
 `idle_halt_then_disable` requires and returns with IRQs masked. x86 uses
 `sti; hlt; cli`; aarch64 completes preceding stores with DSB and executes WFI
@@ -202,8 +206,10 @@ pub mod aarch64::smccc {
 /// then. `init()` negotiates PSCI_VERSION + PSCI_FEATURES over the
 /// selected conduit and records the outcome (`cpu_suspend_supported`,
 /// `cpu_on_supported`); CPU_ON, CPU_SUSPEND (incl. the standby
-/// idle entry `cpu_suspend_standby`), CPU_OFF, SYSTEM_OFF and
-/// SYSTEM_RESET all dispatch on the selected conduit. Kernel tests
+/// idle entry `cpu_suspend_standby`), CPU_OFF, SYSTEM_OFF,
+/// SYSTEM_RESET and SYSTEM_RESET2 (`system_reset2(reset_type, cookie)`,
+/// offered when `system_reset2_supported()`: PSCI 1.0+ and
+/// PSCI_FEATURES) all dispatch on the selected conduit. Kernel tests
 /// drive both conduits through a fake trap (`set_fake_trap`,
 /// `kernel-test` only) so selection is covered off-silicon.
 #[cfg(target_arch = "aarch64")]

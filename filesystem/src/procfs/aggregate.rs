@@ -230,20 +230,23 @@ fn gen_interrupts() -> Vec<u8> {
     }
     let _ = writeln!(s);
 
-    // One line per non-empty vector
+    // One line per non-empty vector; the chip part is what
+    // /sys/kernel/irq/<n>/ shows (`irq_seq_show`).
     let snaps = snapshot_counters();
-    for snap in &snaps {
+    let descs: Vec<_> = snaps
+        .iter()
+        .map(|snap| narf_interrupts::irq_desc::describe(snap.vector))
+        .collect();
+    let chip_width = descs
+        .iter()
+        .filter_map(|d| d.chip_name.as_ref().map(|c| c.len()))
+        .fold(8, usize::max);
+    for (snap, desc) in snaps.iter().zip(&descs) {
         let _ = write!(s, "{:>3}:", snap.vector);
         for cpu in 0..per_cpu {
             let _ = write!(s, " {:>10}", snap.per_cpu[cpu]);
         }
-        // type + chip + action (simplified: "NARF" for chip)
-        let action = if snap.handler_names.is_empty() {
-            "(none)"
-        } else {
-            snap.handler_names[0]
-        };
-        let _ = writeln!(s, "   NARF   {}  {}", snap.vector, action);
+        let _ = writeln!(s, "{}", super::irq::interrupts_chip_tail(desc, chip_width));
     }
 
     // NMI / LOC / SPU synthetic lines (Linux always emits them)

@@ -12,15 +12,27 @@
 //! in the upper 16 bits and the events in progress (active sources) in the
 //! lower 16. Here the registered count is its own atomic, bumped by
 //! [`crate::wakeup`]'s deactivation, and the in-progress count is the
-//! number of attached sources still active, evaluated at the read: the
-//! sources' timers expire lazily ([`crate::wakeup::pm_wakeup_event`]), so
-//! a counter maintained at activation would keep counting a source whose
-//! timer has run out until something touched it. The registered count
-//! wraps at 16 bits, as `combined_event_count >> IN_PROGRESS_BITS` does.
+//! number of attached sources still active, evaluated at the read: a
+//! source's timer is evaluated when something looks at the sources (an
+//! event, a read, or the shared expiry timer that fires at the earliest
+//! one), so the count read always reflects every timer that has run out.
+//! The registered count wraps at 16 bits, as
+//! `combined_event_count >> IN_PROGRESS_BITS` does.
+//!
+//! Every deactivation wakes `wakeup_count_wait_queue`, which a blocking
+//! `/sys/power/wakeup_count` read waits on ([`arm_wait`]) until no event is
+//! in progress.
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use core::task::Waker;
 
+use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
+
+/// `wakeup_count_wait_queue`.
+static WAIT_QUEUE: WaitQueue = WaitQueue::new();
+/// The one event bit the queue's waiters register for.
+const WAIT_EVENT: u32 = 1;
 
 /// `IN_PROGRESS_BITS`: the registered count is what is left above them.
 const IN_PROGRESS_BITS: u32 = 16;
@@ -43,16 +55,41 @@ fn split_counters() -> (u32, u32) {
     (registered, crate::wakeup::active_sources())
 }
 
-/// `pm_get_wakeup_count(&count, block)`: the registered count, and whether
+/// `wakeup_source_deactivate`'s `wake_up(&wakeup_count_wait_queue)`. Linux
+/// wakes only when the in-progress count reached 0; here every
+/// deactivation wakes, and each waiter evaluates the count again.
+pub(crate) fn wake_waiters() {
+    WAIT_QUEUE.wake(WAIT_EVENT);
+}
+
+/// `pm_get_wakeup_count(&count, false)`: the registered count, and whether
 /// no event is in progress.
 ///
-/// LINUX-GAP: Linux's `wakeup_count` read blocks (`block == true`) until
-/// no event is in progress. A sysfs read here cannot sleep, so it returns
-/// at once; a count read while an event is in progress is then refused by
-/// [`pm_save_wakeup_count`], which is what the blocking read protects.
+/// The blocking form (`block == true`, `wakeup_count_show`) is this check
+/// repeated around a wait on [`arm_wait`] until it reports no event in
+/// progress or a signal ends it (`/sys/power/wakeup_count` registers
+/// that wait with its attribute).
 pub fn pm_get_wakeup_count() -> (u32, bool) {
     let (count, in_progress) = split_counters();
     (count, in_progress == 0)
+}
+
+/// `prepare_to_wait(&wakeup_count_wait_queue, ..)`: wake `waker` (under
+/// `id`) at the next deactivation. The caller checks
+/// [`pm_get_wakeup_count`] after registering, as `pm_get_wakeup_count`'s
+/// loop does after `prepare_to_wait`.
+pub fn arm_wait(id: u64, waker: &Waker) {
+    let _ = WAIT_QUEUE.arm(id, WAIT_EVENT, waker, || 0);
+}
+
+/// `finish_wait(&wakeup_count_wait_queue, ..)`.
+pub fn disarm_wait(id: u64) {
+    WAIT_QUEUE.disarm(id);
+}
+
+/// Waiters registered by [`arm_wait`] (tests).
+pub fn waiter_count() -> usize {
+    WAIT_QUEUE.waiter_count()
 }
 
 /// `pm_save_wakeup_count(count)`: arm the wakeup check for the coming

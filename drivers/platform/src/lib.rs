@@ -21,6 +21,8 @@ extern crate alloc;
 pub mod ac_adapter;
 #[cfg(target_arch = "x86_64")]
 pub mod acer_wmi;
+/// `/sys/firmware/acpi/interrupts/` (Linux `drivers/acpi/sysfs.c`).
+pub mod acpi_interrupts;
 #[cfg(target_arch = "x86_64")]
 pub mod alienware_wmi;
 /// AMD AOAC (Always-On / Modern-Standby D-state control), x86-64 only.
