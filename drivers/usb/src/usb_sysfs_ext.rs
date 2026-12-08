@@ -15,12 +15,6 @@
 //! - `power/` ([`crate::usb_power`]) and `authorized` /
 //!   `authorized_default` ([`crate::usb_authorization`]).
 //!
-//! Gaps against Linux (each `// LINUX-GAP` below):
-//! - `ltm_capable` is omitted on SuperSpeed devices, whose answer lives in
-//!   the BOS descriptor enumeration does not read;
-//! - `rx_lanes` / `tx_lanes` are omitted on SuperSpeedPlus devices, whose
-//!   lane count (PORTLI, extended port status) is not kept;
-
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -30,7 +24,7 @@ use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobjec
 use narf_filesystem::FsError;
 
 use crate::usbdev::{RootHub, UsbDev};
-use crate::xhci::{PortSpeed, MAX_CONTROLLERS};
+use crate::xhci::MAX_CONTROLLERS;
 
 /// `USB_QUIRK_RESET` (include/linux/usb/quirks.h).
 pub const USB_QUIRK_RESET: u32 = crate::usb_quirks::flags::RESET;
@@ -170,20 +164,17 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
             format!("{}\n", urbnum(controller, slot) as i32)
         });
     }
-    // usb_device_supports_ltm: below SuperSpeed the answer is "no".
-    // LINUX-GAP: at SuperSpeed it is the BOS SuperSpeed capability's LTM
-    // bit, and enumeration does not read the BOS.
-    if !matches!(dev.speed, PortSpeed::Super | PortSpeed::SuperPlus) {
-        kobject_add_attr(k, "ltm_capable", || String::from("no\n"));
-    }
-    // usb_alloc_dev starts every device at one lane each way; only a
-    // SuperSpeedPlus link reports more (hub_ext_port_status).
-    // LINUX-GAP: that lane count is not kept, so SuperSpeedPlus devices
-    // omit both files.
-    if dev.speed != PortSpeed::SuperPlus {
-        kobject_add_attr(k, "rx_lanes", || String::from("1\n"));
-        kobject_add_attr(k, "tx_lanes", || String::from("1\n"));
-    }
+    // ltm_capable_show: usb_device_supports_ltm, from the BOS read at
+    // enumeration.
+    let ltm = crate::bos::supports_ltm(dev.speed, dev.bos.as_ref());
+    kobject_add_attr(k, "ltm_capable", move || {
+        String::from(if ltm { "yes\n" } else { "no\n" })
+    });
+    // rx_lanes_show / tx_lanes_show: "%d", one each unless a
+    // SuperSpeedPlus port reported more (hub_port_wait_reset).
+    let (rx, tx) = (dev.rx_lanes, dev.tx_lanes);
+    kobject_add_attr(k, "rx_lanes", move || format!("{rx}\n"));
+    kobject_add_attr(k, "tx_lanes", move || format!("{tx}\n"));
     let removable = removable_text(parent_hub_descriptor(dev), port_on_parent(dev));
     kobject_add_attr(k, "removable", move || format!("{removable}\n"));
     crate::usb_power::publish_device(k, dev);
@@ -195,14 +186,22 @@ pub(crate) fn publish_root_hub(k: &Arc<Kobject>, hub: &RootHub) {
     // The root hub's one configuration (`root_hub_descriptors`).
     kobject_add_attr(k, "bmAttributes", || String::from("e0\n"));
     add_quirk_attrs(k, (hub.controller, 0, u64::from(hub.busnum)));
-    // A USB 2 root hub runs at high speed, so it cannot do LTM.
-    // LINUX-GAP: a USB 3 root hub's answer is the controller's LTC
-    // capability (`xhci_create_usb3x_bos_desc`), which is not read.
-    if !hub.usb3 {
-        kobject_add_attr(k, "ltm_capable", || String::from("no\n"));
-    }
-    kobject_add_attr(k, "rx_lanes", || String::from("1\n"));
-    kobject_add_attr(k, "tx_lanes", || String::from("1\n"));
+    // A USB 2 root hub runs at high speed, so it cannot do LTM; a USB 3
+    // one reports the controller's LTC capability in its BOS
+    // (`xhci_create_usb3x_bos_desc`). A USB 3.2 host's root hub runs two
+    // lanes each way (`xhci_gen_setup`), every other one lane.
+    let xhci = crate::xhci::controller_by_id(hub.controller);
+    let ltm = hub.usb3 && xhci.as_ref().is_some_and(|c| c.ltm_capable());
+    let lanes = if hub.usb3 && xhci.as_ref().is_some_and(|c| c.usb3_minor_rev() == 2) {
+        2
+    } else {
+        1
+    };
+    kobject_add_attr(k, "ltm_capable", move || {
+        String::from(if ltm { "yes\n" } else { "no\n" })
+    });
+    kobject_add_attr(k, "rx_lanes", move || format!("{lanes}\n"));
+    kobject_add_attr(k, "tx_lanes", move || format!("{lanes}\n"));
     kobject_add_attr(k, "removable", || String::from("unknown\n"));
     crate::usb_authorization::publish_root_hub(k, hub);
 }

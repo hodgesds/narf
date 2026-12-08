@@ -14,6 +14,9 @@ pub mod attach;
 pub mod ax88179;
 pub mod bluetooth_hooks;
 mod boot_root;
+pub mod bos;
+#[cfg(feature = "kernel-test")]
+mod bos_tests;
 pub mod bulk;
 pub mod ccid;
 pub mod cdc;

@@ -1335,10 +1335,17 @@ also consult upstream Linux GPL sources.
     (URBs submitted to the slot since Enable Slot, `usb_hcd_submit_urb`:
     one per control transfer, class-driver TD and usbfs URB), `removable`
     (`set_usb_port_removable`: a compound hub's `DeviceRemovable` bit,
-    else "unknown", as for root ports), `ltm_capable` = "no" and
-    `rx_lanes` / `tx_lanes` = 1. LINUX-GAP: `ltm_capable` is omitted at
-    SuperSpeed (no BOS read) and the lane files on SuperSpeedPlus (lane
-    count not kept). Root hubs get the same files where they apply.
+    else "unknown", as for root ports), `ltm_capable`
+    (`usb_device_supports_ltm` on `UsbDev::bos`) and `rx_lanes` /
+    `tx_lanes` (`UsbDev::{rx,tx}_lanes`: PORTLI RLC/TLC + 1 on a USB 3.1+
+    root port, the extended port status on a SuperSpeedPlus hub, else
+    1). Root hubs: `ltm_capable` from HCCPARAMS1.LTC on USB 3, lanes 2 on
+    a USB 3.2 host (`Xhci::usb3_minor_rev`), else 1.
+  - **BOS (`bos`):** `usbdev::register` reads it for bcdUSB >= 0x0201
+    unless `USB_QUIRK_NO_BOS` (`usb_get_bos_descriptor`: 5-byte header,
+    then the set, capped at one page; the walk stops at a capability
+    shorter than `bos_desc_len`) and keeps `Bos::lpm_capable`
+    (`usb_device_supports_lpm`; LINUX-GAP: no USB LPM uses it yet).
   - **Quirks (`usb_quirks`, tables in `usb_quirks_table`):**
     `usbdev::register` sets `udev->quirks` from drivers/usb/core/quirks.c's
     `usb_quirk_list` (plus `usb_amd_resume_quirk_list` on an AMD Taishan

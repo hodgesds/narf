@@ -147,6 +147,7 @@ const CAP_CAPLENGTH: u64 = 0x00; // u8
 #[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
 const CAP_HCIVERSION: u64 = 0x02; // u16
 const CAP_HCSPARAMS1: u64 = 0x04; // u32: bits[7:0]=MaxSlots, [18:8]=MaxIntrs, [31:24]=MaxPorts
+const CAP_HCSPARAMS3: u64 = 0x0C; // u32: bits[7:0]=U1 exit latency, [31:16]=U2
 const CAP_HCCPARAMS1: u64 = 0x10; // u32
 const CAP_DBOFF: u64 = 0x14; // u32
 const CAP_RTSOFF: u64 = 0x18; // u32
@@ -500,6 +501,10 @@ pub struct Xhci {
     /// PORTSC array, so a naive 1..=max_ports walk would try the
     /// USB3 sibling and then fail Address Device.
     port_protocols: [u8; 256],
+    /// Highest Minor Revision of the USB 3 Supported Protocol
+    /// Capabilities (Linux `usb3_rhub.min_rev`): 0x10 / 0x20 for USB 3.1
+    /// / 3.2 hosts, or 0x1 on early 3.1 hosts.
+    usb3_min_rev: u8,
     /// USB2 ↔ USB3 sibling-port pairing. `port_siblings[N]` returns
     /// the OTHER logical port number that corresponds to the same
     /// physical receptacle. 0 = no sibling (xHCI lacks a second
@@ -1405,6 +1410,7 @@ impl Xhci {
         // for cap id 2 (Supported Protocol) which describes a
         // contiguous range of port numbers + their USB version.
         let mut port_protocols = [0u8; 256];
+        let mut usb3_min_rev = 0u8;
         let mut port_siblings = [0u8; 256];
         // Up to four Supported Protocol caps in practice (USB2 +
         // USB3 each per host-controller half on some xHCIs). Track
@@ -1488,6 +1494,11 @@ impl Xhci {
                         //          Protocol Defined (bytes 2..4)
                         //   +0x0C  Protocol Slot Type
                         let major = ((hdr >> 24) & 0xFF) as u8;
+                        if major == 3 {
+                            // xhci_add_in_port: the root hub keeps the
+                            // highest minor revision.
+                            usb3_min_rev = usb3_min_rev.max(((hdr >> 16) & 0xFF) as u8);
+                        }
                         // SAFETY: same.
                         let pinfo = unsafe { mmio.read32(cap_off + 0x08) };
                         let port_off = (pinfo & 0xFF) as usize;
@@ -1984,6 +1995,7 @@ impl Xhci {
             db_off: dboff as u64,
             csz_64byte,
             port_protocols,
+            usb3_min_rev,
             port_siblings,
             dcbaa,
             cmd_ring,
@@ -2385,6 +2397,52 @@ impl Xhci {
         } else {
             0
         }
+    }
+
+    /// The USB 3 root hub's minor version (`xhci_gen_setup`): 2 for a
+    /// USB 3.2 host, 1 for 3.1, 0 for 3.0.
+    pub fn usb3_minor_rev(&self) -> u8 {
+        if self.usb3_min_rev == 0x1 {
+            1
+        } else {
+            self.usb3_min_rev / 0x10
+        }
+    }
+
+    /// HCCPARAMS1.LTC (`HCC_LTC`): the USB 3 root hub reports LTM support
+    /// in its BOS (`xhci_create_usb3x_bos_desc`).
+    pub fn ltm_capable(&self) -> bool {
+        // SAFETY: identity-mapped MMIO; a read-only capability register.
+        unsafe { self.mmio.read32(CAP_HCCPARAMS1) & (1 << 6) != 0 }
+    }
+
+    /// The USB 3 root hub's `lpm_capable` (`usb_device_supports_lpm` on
+    /// the BOS `xhci_create_usb3x_bos_desc` builds): HCSPARAMS3's U1 or
+    /// U2 device exit latency is non-zero.
+    pub fn root_hub_lpm_capable(&self) -> bool {
+        // SAFETY: identity-mapped MMIO; a read-only capability register.
+        let p3 = unsafe { self.mmio.read32(CAP_HCSPARAMS3) };
+        p3 & 0xff != 0 || p3 >> 16 != 0
+    }
+
+    /// Rx / Tx lanes of the link on root port `port`: on a USB 3.1 or
+    /// later root hub (`hub_is_superspeedplus`) a SuperSpeed port's PORTLI
+    /// RLC / TLC plus one (`xhci_get_ext_port_status`, hub.c
+    /// `hub_port_wait_reset`), otherwise one each.
+    pub fn port_lanes(&self, port: u8) -> (u8, u8) {
+        if self.port_protocol(port) != 3
+            || self.usb3_minor_rev() == 0
+            || self.portsc(port).is_none()
+        {
+            return (1, 1);
+        }
+        let off = self.op_off + OP_PORTSC_BASE + ((port as u64 - 1) * PORT_REGS_STRIDE) + 8;
+        // SAFETY: identity-mapped MMIO; `portsc` checked the port range.
+        let li = unsafe { self.mmio.read32(off) };
+        (
+            (((li >> 16) & 0xf) + 1) as u8,
+            (((li >> 20) & 0xf) + 1) as u8,
+        )
     }
 
     pub fn portsc(&self, port: u8) -> Option<u32> {

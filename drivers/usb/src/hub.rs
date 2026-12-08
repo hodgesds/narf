@@ -862,13 +862,32 @@ impl UsbHub {
         self.port_speed_transport(xhci_dev, port).await
     }
 
+    /// The speed of the device on `port` and its link's (Rx, Tx) lanes:
+    /// the extended port status' counts on a SuperSpeedPlus hub, one each
+    /// otherwise (`hub_port_wait_reset`).
+    pub async fn port_link(
+        &self,
+        xhci_dev: &Xhci,
+        port: u8,
+    ) -> Result<(PortSpeed, (u8, u8)), HubError> {
+        self.port_link_transport(xhci_dev, port).await
+    }
+
     async fn port_speed_transport(
         &self,
         transport: &impl HubTransport,
         port: u8,
     ) -> Result<PortSpeed, HubError> {
+        Ok(self.port_link_transport(transport, port).await?.0)
+    }
+
+    async fn port_link_transport(
+        &self,
+        transport: &impl HubTransport,
+        port: u8,
+    ) -> Result<(PortSpeed, (u8, u8)), HubError> {
         if self.speed == PortSpeed::SuperPlus {
-            return ssp::port_speed(transport, self.slot_id, port).await;
+            return ssp::port_link(transport, self.slot_id, port).await;
         }
         let status = self.port_status_transport(transport, port).await? as u16;
         if status & PSTAT_CONNECTION == 0 {
@@ -876,13 +895,13 @@ impl UsbHub {
         }
         // USB 3.x reuses USB 2.0's LOW_SPEED bit for PORT_POWER.
         if self.speed == PortSpeed::Super {
-            Ok(PortSpeed::Super)
+            Ok((PortSpeed::Super, (1, 1)))
         } else if status & PSTAT_HIGH_SPEED != 0 {
-            Ok(PortSpeed::High)
+            Ok((PortSpeed::High, (1, 1)))
         } else if status & PSTAT_LOW_SPEED != 0 {
-            Ok(PortSpeed::Low)
+            Ok((PortSpeed::Low, (1, 1)))
         } else {
-            Ok(PortSpeed::Full)
+            Ok((PortSpeed::Full, (1, 1)))
         }
     }
 }

@@ -92,6 +92,12 @@ pub struct UsbDev {
     pub descriptor: [u8; 18],
     /// Every configuration descriptor, full length, in index order.
     pub configs: Vec<Vec<u8>>,
+    /// The BOS descriptor set (`udev->bos`), read when bcdUSB is 0x0201
+    /// or later.
+    pub bos: Option<crate::bos::Bos>,
+    /// Lanes of the device's link (`udev->rx_lanes` / `tx_lanes`).
+    pub rx_lanes: u8,
+    pub tx_lanes: u8,
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
@@ -488,6 +494,9 @@ pub struct Placement {
     pub route: u32,
     pub speed: PortSpeed,
     pub parent_slot: Option<u8>,
+    /// (Rx, Tx) lanes of the device's link (`udev->rx_lanes` /
+    /// `tx_lanes`, hub.c `hub_port_wait_reset`).
+    pub lanes: (u8, u8),
 }
 
 /// Record a newly addressed device (`usb_new_device`'s bookkeeping):
@@ -511,6 +520,21 @@ pub async fn register(
     let amd = crate::usb_quirks::amd_resume_quirk(at.parent_slot.is_none(), at.speed);
     let mut q = crate::usb_quirks::detect(&descriptor, amd);
     crate::usb_quirks::set(key, q);
+    // hub_port_init: a USB 2.01+ device's BOS, kept with the LPM answer.
+    let bcd_usb = u16::from_le_bytes([descriptor[2], descriptor[3]]);
+    let mut bos = None;
+    if bcd_usb >= 0x0201 {
+        bos = crate::bos::fetch(xhci, slot, q).await;
+        if let Some(b) = bos.as_mut() {
+            let parent_lpm = match at.parent_slot {
+                None => xhci.root_hub_lpm_capable(),
+                Some(p) => find(xhci.id(), p)
+                    .and_then(|h| h.bos.as_ref().map(|b| b.lpm_capable))
+                    .unwrap_or(false),
+            };
+            b.lpm_capable = crate::bos::supports_lpm(at.speed, q, Some(b), parent_lpm);
+        }
+    }
     // hub_port_connect: a DELAY_INIT device gets 2 s before usb_new_device.
     if q & quirks::DELAY_INIT != 0 {
         narf_time::sleep_ms(2000).await;
@@ -549,6 +573,9 @@ pub async fn register(
         parent_slot: at.parent_slot,
         descriptor,
         configs,
+        bos,
+        rx_lanes: at.lanes.0,
+        tx_lanes: at.lanes.1,
         manufacturer,
         product,
         serial,
@@ -645,6 +672,9 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         parent_slot: None,
         descriptor: spec.descriptor,
         configs: spec.configs,
+        bos: None,
+        rx_lanes: 1,
+        tx_lanes: 1,
         manufacturer: None,
         product: None,
         serial: None,
