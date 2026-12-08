@@ -10,13 +10,13 @@
 //! | `mem_sleep` (rw) | [`crate::mem_sleep`]: what `mem` means |
 //! | `disk` (rw) | [`crate::system::current_hibernation_mode`] |
 //! | `resume`, `resume_offset` (rw) | `narf.resume=` / `narf.resume_offset=`, or the last write |
+//! | `image_size`, `reserved_size` (rw) | [`crate::hibernate::snapshot`]'s sizing |
 //! | `wakeup_count` (rw) | [`narf_bus::wakeup_count`] |
 //! | `pm_freeze_timeout` (rw) | [`crate::freezer::freeze_timeout_msecs`] |
 //! | `pm_wakeup_irq` (ro) | [`narf_interrupts::wake::last_wakeup`] |
 //! | `suspend_stats/*` (ro) | [`crate::suspend_stats`] |
 //!
-//! Not offered, because nothing in NARF backs them: `image_size` and
-//! `reserved_size` (the snapshot does not shrink memory to a target),
+//! Not offered, because nothing in NARF backs them:
 //! `pm_async` (the device fan-out has no asynchronous mode to turn off),
 //! `sync_on_suspend` (suspend does not sync filesystems), and the
 //! debug knobs (`pm_test`, `pm_print_times`, `pm_debug_messages`).
@@ -48,6 +48,13 @@ pub fn populate(power: &Arc<Kobject>) {
         "resume_offset",
         resume_offset_show,
         resume_offset_store,
+    );
+    kobject_add_writable_attr(power, "image_size", image_size_show, image_size_store);
+    kobject_add_writable_attr(
+        power,
+        "reserved_size",
+        reserved_size_show,
+        reserved_size_store,
     );
     kobject_add_writable_attr(power, "wakeup_count", wakeup_count_show, wakeup_count_store);
     narf_filesystem::sysfs::attr_wait::kobject_set_attr_wait(
@@ -289,6 +296,51 @@ fn resume_offset_store(data: &[u8]) -> Result<(), FsError> {
     let offset = narf_filesystem::fsopts::kstrtou64(text, 0).ok_or(FsError::InvalidData)?;
     RESUME_OFFSET.store(offset, Ordering::Release);
     RESUME_OFFSET_WRITTEN.store(true, Ordering::Release);
+    Ok(())
+}
+
+// ── image_size / reserved_size ─────────────────────────────────────
+
+/// `sscanf(buf, "%lu", &v) == 1`: leading white space, then at least one
+/// decimal digit (no sign); the digits wrap as `simple_strntoull` does and
+/// anything after them is ignored.
+fn scan_ulong(data: &[u8]) -> Option<u64> {
+    let start = data
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))?;
+    let rest = &data[start..];
+    let n = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return None;
+    }
+    Some(rest[..n].iter().fold(0u64, |v, &d| {
+        v.wrapping_mul(10).wrapping_add(u64::from(d - b'0'))
+    }))
+}
+
+/// `kernel/power/hibernate.c::image_size_show`.
+fn image_size_show() -> String {
+    format!("{}\n", crate::hibernate::snapshot::image_size())
+}
+
+/// `kernel/power/hibernate.c::image_size_store`: the snapshot shrinks the
+/// reclaimable caches towards it ([`crate::hibernate::snapshot::preallocate`]).
+fn image_size_store(data: &[u8]) -> Result<(), FsError> {
+    let size = scan_ulong(data).ok_or(FsError::InvalidData)?;
+    crate::hibernate::snapshot::set_image_size(size);
+    Ok(())
+}
+
+/// `kernel/power/hibernate.c::reserved_size_show`.
+fn reserved_size_show() -> String {
+    format!("{}\n", crate::hibernate::snapshot::reserved_size())
+}
+
+/// `kernel/power/hibernate.c::reserved_size_store`: it lowers the largest
+/// image the snapshot keeps and widens its copy margin.
+fn reserved_size_store(data: &[u8]) -> Result<(), FsError> {
+    let size = scan_ulong(data).ok_or(FsError::InvalidData)?;
+    crate::hibernate::snapshot::set_reserved_size(size);
     Ok(())
 }
 

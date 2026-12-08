@@ -146,7 +146,11 @@ fn smoke_sysfs_power_disk_modes() -> TestResult {
         }
         for (write, mode, shown) in [
             (&b"suspend\n"[..], HibernationMode::Suspend, "[suspend]"),
-            (&b"test_resume"[..], HibernationMode::TestResume, "[test_resume]"),
+            (
+                &b"test_resume"[..],
+                HibernationMode::TestResume,
+                "[test_resume]",
+            ),
         ] {
             if power.attr_store("disk", write) != Some(Ok(()))
                 || crate::system::current_hibernation_mode() != mode
@@ -228,6 +232,56 @@ fn smoke_sysfs_power_resume_device_and_offset() -> TestResult {
 kernel_test_in!(
     "power/sysfs_power",
     smoke_sysfs_power_resume_device_and_offset
+);
+
+/// `image_size` / `reserved_size` (`kernel/power/hibernate.c`): `%lu\n`,
+/// written with `sscanf(buf, "%lu")`.
+fn smoke_sysfs_power_image_and_reserved_size() -> TestResult {
+    use crate::hibernate::snapshot;
+    let power = fresh_power();
+    let (image, reserved) = (snapshot::image_size(), snapshot::reserved_size());
+    let r = (|| {
+        if power.attr_show("image_size") != Some(alloc::format!("{image}\n"))
+            || power.attr_show("reserved_size") != Some(alloc::format!("{reserved}\n"))
+        {
+            return Err("image_size / reserved_size must show %lu\\n");
+        }
+        if power.attr_store("image_size", b"  123456abc") != Some(Ok(()))
+            || snapshot::image_size() != 123_456
+            || power.attr_show("image_size").as_deref() != Some("123456\n")
+        {
+            return Err("image_size must take sscanf's leading digits");
+        }
+        if power.attr_store("reserved_size", b"2097152\n") != Some(Ok(()))
+            || snapshot::reserved_size() != 2_097_152
+        {
+            return Err("reserved_size write must store the size");
+        }
+        for bad in [&b"-1"[..], &b"x1"[..], &b""[..], &b"+5"[..]] {
+            if power.attr_store("image_size", bad) != Some(Err(FsError::InvalidData))
+                || power.attr_store("reserved_size", bad) != Some(Err(FsError::InvalidData))
+            {
+                return Err("a write without leading digits must be EINVAL");
+            }
+        }
+        // `simple_strntoull` wraps.
+        if power.attr_store("image_size", b"18446744073709551617") != Some(Ok(()))
+            || snapshot::image_size() != 1
+        {
+            return Err("an overlong number must wrap as simple_strntoull does");
+        }
+        Ok(())
+    })();
+    snapshot::set_image_size(image);
+    snapshot::set_reserved_size(reserved);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_image_and_reserved_size
 );
 
 fn smoke_sysfs_power_wakeup_count_round_trip() -> TestResult {

@@ -16,11 +16,17 @@
 //! does. The [`Snapshot`] is then the system's memory at that instant,
 //! which lane 6 streams to the image.
 //!
-//! The copy needs as much free memory as is in use. Linux first shrinks
-//! the page cache to make room (`hibernate_preallocate_memory`'s reclaim);
-//! NARF fails the hibernation with [`SnapshotError::NoMemory`].
+//! The copy needs as much free memory as is in use. As Linux's
+//! `hibernate_preallocate_memory` does, [`preallocate`] first shrinks the
+//! reclaimable caches (every registered shrinker, page cache included,
+//! [`narf_memory::reclaim::shrink_all`]) until the image fits in half of
+//! the memory less twice [`reserved_size`] (`max_size`), and further down
+//! to [`image_size`] (`/sys/power/image_size`) or to what cannot be
+//! reclaimed (`minimum_image_size`), whichever is larger. If the copies
+//! still do not fit the hibernation fails with [`SnapshotError::NoMemory`].
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_memory::frame::{self, PhysFrame, PAGE_SHIFT, PAGE_SIZE};
 use narf_memory::PhysAddr;
@@ -35,10 +41,86 @@ pub enum SnapshotError {
     Grew { copies: u64 },
 }
 
-/// Copies beyond the frames counted: the preallocation's own bookkeeping
-/// and whatever the steps before the copy (device freezing) allocate.
+/// Copies beyond the frames counted: the preallocation's own bookkeeping,
+/// and the copies of what the device freeze callbacks allocate
+/// ([`reserved_size`], Linux's reason for it).
 fn margin(count: u64) -> u64 {
-    count / 32 + 1024
+    count / 32 + BOOKKEEPING_PAGES + reserved_size().div_ceil(PAGE_SIZE)
+}
+
+/// The fixed part of [`margin`]: with the default [`reserved_size`] the
+/// margin is the 1024 pages it always was.
+const BOOKKEEPING_PAGES: u64 = 768;
+
+/// `PAGES_FOR_IO` (`kernel/power/power.h`): frames left for the image
+/// write's own I/O.
+const PAGES_FOR_IO: u64 = (4096 * 1024) / PAGE_SIZE;
+
+/// `SPARE_PAGES * PAGE_SIZE` (`kernel/power/power.h`): the default
+/// `reserved_size`, 1 MiB.
+const SPARE_BYTES: u64 = 1024 * 1024;
+
+static IMAGE_SIZE: AtomicU64 = AtomicU64::new(0);
+/// Whether [`IMAGE_SIZE`] holds a value (the boot default, latched at the
+/// first read, or a write).
+static IMAGE_SIZE_SET: AtomicBool = AtomicBool::new(false);
+static RESERVED_SIZE: AtomicU64 = AtomicU64::new(SPARE_BYTES);
+
+/// `image_size` (`/sys/power/image_size`): the preferred image size in
+/// bytes. The default is `hibernate_image_size_init`'s two fifths of RAM
+/// (`totalram_pages() * 2 / 5` pages, RAM as `/proc/meminfo`'s `MemTotal`
+/// counts it), fixed when first read.
+pub fn image_size() -> u64 {
+    if !IMAGE_SIZE_SET.load(Ordering::Acquire) {
+        let total = frame::stats().total as u64;
+        let default = total * 2 / 5 * PAGE_SIZE;
+        if IMAGE_SIZE
+            .compare_exchange(0, default, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            IMAGE_SIZE_SET.store(true, Ordering::Release);
+        }
+    }
+    IMAGE_SIZE.load(Ordering::Acquire)
+}
+
+/// `image_size_store`.
+pub fn set_image_size(bytes: u64) {
+    IMAGE_SIZE.store(bytes, Ordering::Release);
+    IMAGE_SIZE_SET.store(true, Ordering::Release);
+}
+
+/// `reserved_size` (`/sys/power/reserved_size`): bytes kept for the
+/// allocations of the devices' freeze callbacks, by default
+/// `SPARE_PAGES * PAGE_SIZE`.
+pub fn reserved_size() -> u64 {
+    RESERVED_SIZE.load(Ordering::Acquire)
+}
+
+/// `reserved_size_store`.
+pub fn set_reserved_size(bytes: u64) {
+    RESERVED_SIZE.store(bytes, Ordering::Release);
+}
+
+/// `hibernate_preallocate_memory`'s sizing: how many saveable frames the
+/// image may keep, given `saveable` in use, `free` free and the shrinkers'
+/// `reclaimable` frames. `max_size` is the largest image whose copies fit
+/// (`(count - PAGES_FOR_IO) / 2 - 2 * reserved`); below it the image
+/// shrinks to `image_size`, but never under `minimum_image_size`
+/// (`saveable - reclaimable`) unless that would not fit either.
+pub fn image_target(saveable: u64, free: u64, reclaimable: u64) -> u64 {
+    let reserved = reserved_size().div_ceil(PAGE_SIZE);
+    let max_size =
+        ((saveable + free).saturating_sub(PAGES_FOR_IO) / 2).saturating_sub(2 * reserved);
+    let mut size = image_size().div_ceil(PAGE_SIZE).min(max_size);
+    if size >= saveable {
+        return saveable;
+    }
+    let minimum = saveable.saturating_sub(reclaimable);
+    if size < minimum {
+        size = minimum.min(max_size);
+    }
+    size
 }
 
 /// The saveable frames in `ranges` right now.
@@ -186,7 +268,20 @@ impl Prealloc {
 /// of the memory in use now.
 pub fn preallocate() -> Result<Prealloc, SnapshotError> {
     let ranges = frame::saveable_ram_ranges();
-    let count = count_saveable(&ranges);
+    let mut count = count_saveable(&ranges);
+    // `shrink_all_memory(saveable - size)`: make room for the copies, and
+    // bring the image down towards `image_size`.
+    let target = image_target(
+        count,
+        frame::stats().free as u64,
+        narf_memory::reclaim::shrinkable_pages() as u64,
+    );
+    if target < count {
+        let freed = narf_memory::reclaim::shrink_all((count - target) as usize);
+        if freed != 0 {
+            count = count_saveable(&ranges);
+        }
+    }
     let needed = count + margin(count);
     let top = ranges.last().map_or(0, |&(_, end)| end);
     let mut snapshot = Snapshot {
