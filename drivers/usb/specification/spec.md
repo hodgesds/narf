@@ -1332,7 +1332,8 @@ also consult upstream Linux GPL sources.
   - **More `usb_device` attributes (`usb_sysfs_ext`):** `bmAttributes`
     of the active configuration, `quirks` with the writable
     `avoid_reset_quirk` (`USB_QUIRK_RESET`, recorded only), `urbnum`
-    (doorbells rung for the slot since Enable Slot), `removable`
+    (URBs submitted to the slot since Enable Slot, `usb_hcd_submit_urb`:
+    one per control transfer, class-driver TD and usbfs URB), `removable`
     (`set_usb_port_removable`: a compound hub's `DeviceRemovable` bit,
     else "unknown", as for root ports), `ltm_capable` = "no" and
     `rx_lanes` / `tx_lanes` = 1. LINUX-GAP: `ltm_capable` is omitted at

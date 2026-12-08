@@ -4315,8 +4315,6 @@ impl Xhci {
     /// Ring the slot's doorbell. Dword layout (§5.6):
     /// bits[7:0] = DB Target (DCI), bits[31:16] = Stream ID.
     fn ring_slot_doorbell(&self, slot_id: u8, dci: u32) {
-        // Every transfer is submitted here (usb_submit_urb's urbnum).
-        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         let off = self.db_off + (slot_id as u64) * 4;
         // SAFETY: identity-mapped MMIO; slot_id < MaxSlots so the
         // doorbell array entry exists.
@@ -4617,6 +4615,9 @@ impl Xhci {
         }
         device_dma_barrier();
         self.ring_slot_doorbell(slot_id, DCI_CONTROL_EP);
+        // The control URB is queued (usb_hcd_submit_urb's urbnum): one
+        // count for the whole SETUP / DATA / STATUS TD.
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(())
     }
 
@@ -5929,6 +5930,7 @@ impl Xhci {
                 .map_err(bulk_error)?;
             self.ring_slot_doorbell(slot_id, u32::from(dci));
         }
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(token)
     }
 
@@ -6100,6 +6102,7 @@ impl Xhci {
         length: usize,
         data: &[u8],
         interrupt: bool,
+        new_urb: bool,
     ) -> Result<BulkToken, XhciError> {
         if !(2..=31).contains(&dci)
             || length > 4096
@@ -6187,7 +6190,29 @@ impl Xhci {
                 .map_err(bulk_error)?;
             self.ring_slot_doorbell(slot_id, u32::from(dci));
         }
+        if new_urb {
+            crate::usb_sysfs_ext::count_urb(self.id, slot_id);
+        }
         Ok(token)
+    }
+
+    /// Post one page-sized TD of a URB its submitter has already counted
+    /// (usbfs splits a URB into TDs, [`crate::usbfs::engine`]): the TD
+    /// moves data but is not a URB of its own, so `urbnum` stays put.
+    #[allow(clippy::too_many_arguments)] // TD shape plus retained slot generation.
+    pub(crate) fn begin_urb_td(
+        &self,
+        slot_id: u8,
+        dci: u8,
+        generation: u64,
+        direction: BulkDirection,
+        length: usize,
+        data: &[u8],
+        interrupt: bool,
+    ) -> Result<BulkToken, XhciError> {
+        self.begin_bulk(
+            slot_id, dci, generation, direction, length, data, interrupt, false,
+        )
     }
 
     /// Submit a bulk-IN TD without imposing a receive timeout.
@@ -6206,6 +6231,7 @@ impl Xhci {
             length,
             &[],
             false,
+            true,
         )
     }
 
@@ -6227,6 +6253,7 @@ impl Xhci {
             length,
             &[],
             true,
+            true,
         )
     }
 
@@ -6246,6 +6273,7 @@ impl Xhci {
             BulkDirection::Out,
             data.len(),
             data,
+            true,
             true,
         )
     }
@@ -6287,6 +6315,7 @@ impl Xhci {
             data.len(),
             data,
             false,
+            true,
         )
     }
 
@@ -6450,6 +6479,7 @@ impl Xhci {
         })?;
         self.ep_enqueue_normal(slot_id, dci, phys, len)?;
         self.ring_slot_doorbell(slot_id, dci as u32);
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(phys)
     }
 
@@ -6558,6 +6588,7 @@ impl Xhci {
         })?;
         self.ep_enqueue_normal(slot_id, dci, phys, data.len() as u32)?;
         self.ring_slot_doorbell(slot_id, dci as u32);
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         Ok(())
     }
 

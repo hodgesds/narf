@@ -7,7 +7,7 @@
 //!
 //! - `bmAttributes` of the active configuration (`usb_actconfig_attr`);
 //! - `quirks` and the writable `avoid_reset_quirk` (`USB_QUIRK_RESET`);
-//! - `urbnum`, the transfers submitted to the device;
+//! - `urbnum`, the URBs submitted to the device;
 //! - `ltm_capable`, `rx_lanes` / `tx_lanes`;
 //! - `removable` (drivers/base/core.c `removable_show`, decided by
 //!   drivers/usb/core/hub.c `set_usb_port_removable`);
@@ -51,7 +51,12 @@ fn urb_counter(controller: u8, slot: u8) -> Option<&'static AtomicU32> {
     URBNUM.get(usize::from(controller) * SLOTS + usize::from(slot))
 }
 
-/// One transfer submitted to `slot` (`usb_submit_urb` → `atomic_inc(&udev->urbnum)`).
+/// One URB submitted to `slot` (`usb_hcd_submit_urb` →
+/// `atomic_inc(&udev->urbnum)`). Called once per transfer request the
+/// controller accepted — a control transfer, a bulk / interrupt / isoch TD
+/// a class driver posts, a usbfs URB however many TDs it is split into —
+/// never per doorbell or TRB; a submission the controller refused is not
+/// counted (`usb_hcd_submit_urb`'s `atomic_dec` on failure).
 pub(crate) fn count_urb(controller: u8, slot: u8) {
     if let Some(c) = urb_counter(controller, slot) {
         c.fetch_add(1, Ordering::Relaxed);
@@ -179,8 +184,9 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
     add_quirk_attrs(k, (dev.controller, dev.slot, dev.generation));
     {
         let (controller, slot) = (dev.controller, dev.slot);
+        // urbnum_show: an atomic_t printed with "%d".
         kobject_add_attr(k, "urbnum", move || {
-            format!("{}\n", urbnum(controller, slot))
+            format!("{}\n", urbnum(controller, slot) as i32)
         });
     }
     // usb_device_supports_ltm: below SuperSpeed the answer is "no".

@@ -555,6 +555,34 @@ fn smoke_usbfs_bulk_split_short_and_errors() -> TestResult {
 }
 kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_bulk_split_short_and_errors);
 
+/// `urbnum` counts URBs (`usb_hcd_submit_urb`), not the page TDs a usbfs
+/// URB is split into: an 8 KiB bulk and a 4100-byte one count once each.
+fn smoke_usbfs_urbnum_counts_urbs_not_tds() -> TestResult {
+    let fx = fixture();
+    let (controller, slot) = (fx.dev.controller, fx.dev.slot);
+    crate::usb_sysfs_ext::reset_urbnum(controller, slot);
+    let r = (|| {
+        fx.pipe.respond(0x84, &[0x5a; 8192]);
+        if bulk(&fx, 0x84, 8192, 0) != Ok(8192) {
+            return Err("bulk IN");
+        }
+        fx.mem.poke(DATA, &[0xa5; 4100]);
+        if bulk(&fx, 0x04, 4100, 0) != Ok(4100) {
+            return Err("bulk OUT");
+        }
+        if fx.pipe.0.lock().next != 4 {
+            return Err("the two URBs move as four page TDs");
+        }
+        if crate::usb_sysfs_ext::urbnum(controller, slot) != 2 {
+            return Err("urbnum must count each URB once, not each TD");
+        }
+        Ok(())
+    })();
+    crate::usb_sysfs_ext::reset_urbnum(controller, slot);
+    verdict(r)
+}
+kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_urbnum_counts_urbs_not_tds);
+
 fn smoke_usbfs_control() -> TestResult {
     let fx = fixture();
     let r = (|| {

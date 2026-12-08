@@ -136,12 +136,12 @@ impl Pipe for XhciPipe {
     fn begin(&self, ep: u8, xfer: Xfer, len: usize, data: &[u8]) -> Result<u64, UsbError> {
         let dci = dci_for(ep);
         let is_in = ep & 0x80 != 0;
-        let token = match (xfer, is_in) {
-            (Xfer::Bulk, true) => self.device.begin_bulk_in(dci, len)?,
-            (Xfer::Bulk, false) => self.device.begin_bulk_out(dci, data)?,
-            (Xfer::Interrupt, true) => self.device.begin_interrupt_in(dci, len)?,
-            (Xfer::Interrupt, false) => self.device.begin_interrupt_out(dci, data)?,
-        };
+        // The URB was counted when usbfs accepted it (`usb_hcd_submit_urb`);
+        // its page TDs are not URBs of their own.
+        let length = if is_in { len } else { data.len() };
+        let token = self
+            .device
+            .begin_urb_td(dci, is_in, xfer == Xfer::Interrupt, length, data)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.receipts.lock().push((id, is_in, token));
         Ok(id)

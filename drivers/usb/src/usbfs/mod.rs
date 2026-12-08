@@ -1173,6 +1173,15 @@ impl Shared {
 
     // ── Transfers ──
 
+    /// The engine accepted a URB (`usb_hcd_submit_urb` → `udev->urbnum`):
+    /// one count however many page TDs it moves in. A root hub's URBs are
+    /// answered here and have no `urbnum` to count in.
+    fn count_urb(&self) {
+        if let Target::Device(d) = &self.target {
+            crate::usb_sysfs_ext::count_urb(d.controller, d.slot);
+        }
+    }
+
     /// One control transfer, on the device or emulated for a root hub.
     async fn control(&self, setup: [u8; 8], data: &mut [u8]) -> Result<usize, i32> {
         match (&self.pipe, &self.target) {
@@ -1194,6 +1203,7 @@ impl Shared {
             st.engine.submit(s)?;
             sync
         };
+        self.count_urb();
         self.ensure_pump();
         let deadline = (timeout_ms != 0)
             .then(|| narf_time::monotonic_ns() + u64::from(timeout_ms) * 1_000_000);
@@ -1935,6 +1945,7 @@ impl Shared {
             uncharge(charge_bytes);
             return Err(e);
         }
+        self.count_urb();
         self.pump();
         self.ensure_pump();
         Ok(0)
