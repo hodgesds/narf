@@ -6,7 +6,8 @@
 //! of what [`crate::usb_sysfs`] publishes:
 //!
 //! - `bmAttributes` of the active configuration (`usb_actconfig_attr`);
-//! - `quirks` and the writable `avoid_reset_quirk` (`USB_QUIRK_RESET`);
+//! - `quirks` ([`crate::usb_quirks`]) and the writable `avoid_reset_quirk`
+//!   (`USB_QUIRK_RESET`);
 //! - `urbnum`, the URBs submitted to the device;
 //! - `ltm_capable`, `rx_lanes` / `tx_lanes`;
 //! - `removable` (drivers/base/core.c `removable_show`, decided by
@@ -19,9 +20,6 @@
 //!   the BOS descriptor enumeration does not read;
 //! - `rx_lanes` / `tx_lanes` are omitted on SuperSpeedPlus devices, whose
 //!   lane count (PORTLI, extended port status) is not kept;
-//! - NARF applies none of usbcore's quirk table, so `quirks` carries only
-//!   what `avoid_reset_quirk` set, and nothing consults that bit yet
-//!   (usbfs's `USBDEVFS_RESET` already refuses every device).
 
 use alloc::format;
 use alloc::string::String;
@@ -30,14 +28,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobject};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::usbdev::{RootHub, UsbDev};
 use crate::xhci::{PortSpeed, MAX_CONTROLLERS};
 
-/// `USB_QUIRK_RESET` (include/linux/usb/quirks.h): the device morphs on
-/// reset, so it must not be reset.
-pub const USB_QUIRK_RESET: u32 = 1 << 4;
+/// `USB_QUIRK_RESET` (include/linux/usb/quirks.h).
+pub const USB_QUIRK_RESET: u32 = crate::usb_quirks::flags::RESET;
 /// `HUB_CHAR_COMPOUND` in `wHubCharacteristics`.
 const HUB_CHAR_COMPOUND: u16 = 0x0004;
 
@@ -77,31 +73,7 @@ pub fn urbnum(controller: u8, slot: u8) -> u32 {
 
 // ── quirks ──────────────────────────────────────────────────────────
 
-/// A device kobject: `(controller, slot, generation)`; root hubs use
-/// slot 0 and their bus number.
-type DevKey = (u8, u8, u64);
-
-/// `udev->quirks` per device kobject.
-static QUIRKS: IrqSafeSpinLock<alloc::vec::Vec<(DevKey, u32)>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
-
-fn quirks_of(key: DevKey) -> u32 {
-    QUIRKS
-        .lock()
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map_or(0, |(_, q)| *q)
-}
-
-fn set_quirk(key: DevKey, bit: u32, on: bool) {
-    let mut g = QUIRKS.lock();
-    match g.iter_mut().find(|(k, _)| *k == key) {
-        Some((_, q)) if on => *q |= bit,
-        Some((_, q)) => *q &= !bit,
-        None if on => g.push((key, bit)),
-        None => {}
-    }
-}
+use crate::usb_quirks::DevKey;
 
 /// `kstrtobool` (lib/kstrtox.c).
 pub fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
@@ -114,15 +86,24 @@ pub fn kstrtobool(buf: &[u8]) -> Result<bool, FsError> {
     }
 }
 
+/// `quirks` (`udev->quirks`, "0x%x") and `avoid_reset_quirk`.
 fn add_quirk_attrs(k: &Kobject, key: DevKey) {
-    kobject_add_attr(k, "quirks", move || format!("0x{:x}\n", quirks_of(key)));
+    use crate::usb_quirks;
+    kobject_add_attr(k, "quirks", move || {
+        format!("0x{:x}\n", usb_quirks::of(key))
+    });
     kobject_add_writable_attr(
         k,
         "avoid_reset_quirk",
-        move || format!("{}\n", u32::from(quirks_of(key) & USB_QUIRK_RESET != 0)),
+        move || {
+            format!(
+                "{}\n",
+                u32::from(usb_quirks::of(key) & USB_QUIRK_RESET != 0)
+            )
+        },
         move |buf| {
             // avoid_reset_quirk_store.
-            set_quirk(key, USB_QUIRK_RESET, kstrtobool(buf)?);
+            usb_quirks::set_bit(key, USB_QUIRK_RESET, kstrtobool(buf)?);
             Ok(())
         },
     );
@@ -228,12 +209,11 @@ pub(crate) fn publish_root_hub(k: &Arc<Kobject>, hub: &RootHub) {
 
 /// A device's kobject went away: forget its quirks.
 pub(crate) fn unpublish_device(dev: &UsbDev) {
-    let key = (dev.controller, dev.slot, dev.generation);
-    QUIRKS.lock().retain(|(k, _)| *k != key);
+    crate::usb_quirks::forget((dev.controller, dev.slot, dev.generation));
     crate::usb_power::forget(dev);
 }
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    QUIRKS.lock().clear();
+    crate::usb_quirks::__reset_devices_for_test();
 }

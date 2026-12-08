@@ -159,19 +159,64 @@ pub(crate) async fn fetch_product_string(xhci: &Xhci, slot_id: u8, index: u8) ->
         Ok(n) if n >= 4 => u16::from_le_bytes([lang[2], lang[3]]),
         _ => 0x0409,
     };
-    let mut buf = [0u8; 256];
-    let n = xhci
-        .control_in(
-            slot_id,
-            0x80,
-            USB_REQ_GET_DESCRIPTOR,
-            0x0300 | index as u16,
-            langid,
-            &mut buf,
-        )
-        .await
-        .ok()?;
+    let mut buf = [0u8; 255];
+    let n = usb_string_sub(xhci, slot_id, langid, index, &mut buf).await?;
+    // usb_string decodes the `n` bytes kept, whatever bLength claimed.
+    buf[0] = n as u8;
     decode_usb_string_descriptor(&buf[..n])
+}
+
+/// `usb_get_string`: `GET_DESCRIPTOR(STRING index, langid)` of
+/// `buf.len()` bytes.
+async fn get_string(
+    xhci: &Xhci,
+    slot_id: u8,
+    langid: u16,
+    index: u8,
+    buf: &mut [u8],
+) -> Option<usize> {
+    xhci.control_in(
+        slot_id,
+        0x80,
+        USB_REQ_GET_DESCRIPTOR,
+        0x0300 | index as u16,
+        langid,
+        buf,
+    )
+    .await
+    .ok()
+}
+
+/// `usb_string_sub` (drivers/usb/core/message.c): ask for 255 bytes
+/// unless the device has `USB_QUIRK_STRING_FETCH_255`; when that is
+/// skipped or returns under two bytes, read the length byte, then that
+/// many. Returns the descriptor's length, trimmed to `bLength` and even.
+async fn usb_string_sub(
+    xhci: &Xhci,
+    slot_id: u8,
+    langid: u16,
+    index: u8,
+    buf: &mut [u8; 255],
+) -> Option<usize> {
+    let quirks = crate::usb_quirks::of_live(xhci, slot_id);
+    let mut rc = if quirks & crate::usb_quirks::flags::STRING_FETCH_255 != 0 {
+        None
+    } else {
+        get_string(xhci, slot_id, langid, index, buf).await
+    };
+    if rc.is_none_or(|n| n < 2) {
+        rc = match get_string(xhci, slot_id, langid, index, &mut buf[..2]).await {
+            Some(2) => {
+                let len = usize::from(buf[0]);
+                get_string(xhci, slot_id, langid, index, &mut buf[..len]).await
+            }
+            other => other,
+        };
+    }
+    let n = rc.filter(|&n| n >= 2)?;
+    let n = n.min(usize::from(buf[0]));
+    let n = n - (n & 1);
+    (n >= 2).then_some(n)
 }
 
 /// Resolve a bound HID device's identity, best-effort: `None` when

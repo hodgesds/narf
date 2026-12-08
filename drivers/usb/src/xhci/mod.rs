@@ -4680,6 +4680,15 @@ impl Xhci {
         .await
     }
 
+    /// `usb_control_msg`: a `USB_QUIRK_DELAY_CTRL_MSG` device gets 200 ms
+    /// before its next control message.
+    async fn linger_after_control(&self, slot_id: u8, generation: u64) {
+        let quirks = crate::usb_quirks::of((self.id, slot_id, generation));
+        if quirks & crate::usb_quirks::flags::DELAY_CTRL_MSG != 0 {
+            narf_time::sleep_ms(200).await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)] // SETUP fields plus retained slot generation.
     pub async fn control_in_generation(
         &self,
@@ -4706,6 +4715,7 @@ impl Xhci {
             self.settle_control_failure(slot_id, generation, error)
                 .await;
         }
+        self.linger_after_control(slot_id, generation).await;
         result
     }
 
@@ -4898,6 +4908,7 @@ impl Xhci {
             self.settle_control_failure(slot_id, generation, error)
                 .await;
         }
+        self.linger_after_control(slot_id, generation).await;
         result
     }
 
@@ -5298,8 +5309,11 @@ impl Xhci {
         // Need to compute the new "Context Entries" value: highest
         // DCI in use + 1, capped at 31. Default-control = DCI 1.
         let mut max_dci = existing_max;
+        let quirks = crate::usb_quirks::of((self.id, slot_id, generation));
 
-        for ep in endpoints.iter().copied() {
+        for mut ep in endpoints.iter().copied() {
+            // usb_parse_endpoint's LINEAR_*_INTR_BINTERVAL fix.
+            crate::usb_quirks::fix_endpoint(quirks, speed, &mut ep);
             let dci = ep.dci();
             if !(2..=31).contains(&dci) {
                 return Err(XhciError::CmdFailed(0xFB));

@@ -727,8 +727,16 @@ impl UsbHub {
                 .await;
             // hub_port_reset: TRSTRCY (10 ms) plus Linux's extra 40 ms
             // before the device is addressed; full-speed devices often
-            // ignore SET_ADDRESS inside the recovery window.
-            narf_time::sleep_ms(50).await;
+            // ignore SET_ADDRESS inside the recovery window. A hub with
+            // USB_QUIRK_HUB_SLOW_RESET needs 100 ms more.
+            let mut recovery_ms = 10 + 40;
+            if crate::usb_quirks::of_live(xhci_dev, self.slot_id)
+                & crate::usb_quirks::flags::HUB_SLOW_RESET
+                != 0
+            {
+                recovery_ms += 100;
+            }
+            narf_time::sleep_ms(recovery_ms).await;
             return Ok(());
         }
         Err(HubError::PortResetTimeout)

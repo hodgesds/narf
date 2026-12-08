@@ -2560,7 +2560,7 @@ line through the store, as `parse_args` does at boot
 (`cmdline_param_values`: arguments before `--`, `-` = `_`, quotes dropped,
 every match in order; a refusal prints "Booting kernel: `v' invalid for
 parameter `m.p'"). Published today: `usbcore`
-(`autosuspend`, `authorized_default`), `pcie_aspm` (`policy`) and
+(`autosuspend`, `authorized_default`, `quirks`), `pcie_aspm` (`policy`) and
 `snd_hda_intel` (`power_save`, `power_save_controller`).
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device

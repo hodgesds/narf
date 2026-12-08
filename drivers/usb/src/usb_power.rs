@@ -67,6 +67,8 @@ struct Entry {
     runtime_auto: Option<bool>,
     delay_ms: i32,
     persist: bool,
+    /// `USB_QUIRK_RESET_RESUME`: the device needs a reset after resume.
+    reset_resume: bool,
     connect_ns: u64,
     suspended: bool,
     since_ns: u64,
@@ -81,8 +83,11 @@ impl Entry {
     }
 
     /// Whether the idle pass may suspend the device (`rpm_check_suspend_allowed`).
+    /// A `RESET_RESUME` device is never autosuspended: Linux refuses it
+    /// unless every interface driver has `reset_resume`
+    /// (`autosuspend_check`), and NARF has none.
     fn allows_suspend(&self, hid: &[(u8, u8)]) -> bool {
-        self.runtime_auto(hid) && self.delay_ms >= 0
+        self.runtime_auto(hid) && self.delay_ms >= 0 && !self.reset_resume
     }
 
     fn active_time_ns(&self, now: u64) -> u64 {
@@ -134,6 +139,7 @@ fn kick(controller: u8) {
 /// setup).
 pub(crate) fn track(dev: &UsbDev) {
     let now = narf_time::monotonic_ns();
+    let quirks = crate::usb_quirks::of_dev(dev);
     let hub_port = dev
         .parent_slot
         .map(|p| (p, crate::usb_sysfs_ext::port_on_parent(dev)));
@@ -146,7 +152,8 @@ pub(crate) fn track(dev: &UsbDev) {
             .saturating_mul(1000),
         // CONFIG_USB_DEFAULT_PERSIST (usb_detect_quirks): on unless the
         // device may not be reset.
-        persist: true,
+        persist: quirks & crate::usb_quirks::flags::RESET == 0,
+        reset_resume: quirks & crate::usb_quirks::flags::RESET_RESUME != 0,
         connect_ns: now,
         suspended: false,
         since_ns: now,

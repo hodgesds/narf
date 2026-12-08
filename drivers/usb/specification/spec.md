@@ -1331,7 +1331,7 @@ also consult upstream Linux GPL sources.
   - **Removal:** it follows the recorded publish path, children first.
   - **More `usb_device` attributes (`usb_sysfs_ext`):** `bmAttributes`
     of the active configuration, `quirks` with the writable
-    `avoid_reset_quirk` (`USB_QUIRK_RESET`, recorded only), `urbnum`
+    `avoid_reset_quirk` (`udev->quirks`, below), `urbnum`
     (URBs submitted to the slot since Enable Slot, `usb_hcd_submit_urb`:
     one per control transfer, class-driver TD and usbfs URB), `removable`
     (`set_usb_port_removable`: a compound hub's `DeviceRemovable` bit,
@@ -1339,6 +1339,20 @@ also consult upstream Linux GPL sources.
     `rx_lanes` / `tx_lanes` = 1. LINUX-GAP: `ltm_capable` is omitted at
     SuperSpeed (no BOS read) and the lane files on SuperSpeedPlus (lane
     count not kept). Root hubs get the same files where they apply.
+  - **Quirks (`usb_quirks`, tables in `usb_quirks_table`):**
+    `usbdev::register` sets `udev->quirks` from drivers/usb/core/quirks.c's
+    `usb_quirk_list` (plus `usb_amd_resume_quirk_list` on an AMD Taishan
+    root port), toggled by `usbcore.quirks` (`VID:PID:letters`, 0644,
+    `quirks_param_set`), before it reads the configurations; the
+    interface list is matched once they are read. `usb_quirks::of*`
+    answers consumers. Honoured: STRING_FETCH_255, RESET_RESUME (no
+    autosuspend), NO_SET_INTF (usbfs), RESET (persist off),
+    HONOR_BNUMINTERFACES, DELAY_INIT, LINEAR_{U,}FRAME_INTR_BINTERVAL
+    (xHCI endpoint context), DELAY_CTRL_MSG (xHCI control path),
+    HUB_SLOW_RESET, NO_BOS, FORCE_ONE_CONFIG, WINDOWS_CONFIG_REQ_SIZE.
+    LINUX-GAP (recorded only): NO_LPM, IGNORE_REMOTE_WAKEUP,
+    DISCONNECT_SUSPEND, SHORT_SET_ADDRESS_REQ_TIMEOUT, ENDPOINT_IGNORE,
+    and Yangtze detection (no PCI revision in the registry).
   - **`power/` (`usb_power`):** the generic runtime-PM group
     (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
     `connected_duration`, `active_duration` and, except on hubs,

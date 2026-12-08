@@ -48,6 +48,10 @@ pub mod uas;
 pub mod uhci;
 pub mod usb_authorization;
 pub mod usb_power;
+pub mod usb_quirks;
+mod usb_quirks_table;
+#[cfg(feature = "kernel-test")]
+mod usb_quirks_tests;
 pub mod usb_sysfs;
 pub mod usb_sysfs_ext;
 #[cfg(feature = "kernel-test")]
@@ -230,6 +234,7 @@ pub fn register_initcalls() {
     // done before usbcore initialises.
     narf_init::register(Stage::Subsys, "usbcore-params", || {
         usb_authorization::register_module_params();
+        usb_quirks::register_module_param();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "xhci", || {
