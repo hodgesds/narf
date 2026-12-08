@@ -28,9 +28,11 @@
 //! Every wait runs on the raw cycle counter, because the park has frozen
 //! `CLOCK_MONOTONIC`.
 //!
+//! The debugfs statistics (`/sys/kernel/debug/amd_pmc`) are in
+//! the `debugfs` child module (`amd_pmc_debugfs.rs`).
+//!
 //! Not done:
 //! - STB, off by default in Linux (`enable_stb`);
-//! - the debugfs statistics;
 //! - Cezanne's RTC wake programming beyond its version gate. NARF has no RTC
 //!   alarm API, so no alarm is ever pending, which is
 //!   `amd_pmc_verify_czn_rtc`'s "no alarm" path.
@@ -656,12 +658,16 @@ pub fn init() -> Result<(), PmcError> {
     });
     BOUND.store(true, Ordering::Release);
     narf_power::lps0::register(&HOOKS);
+    debugfs::register(info.scratch.is_some());
     log(format_args!(
         "root {:#06x}, mailbox at {phys:#x}, OS hint {:#x}",
         root.id.device, info.os_hint
     ));
     Ok(())
 }
+
+#[path = "amd_pmc_debugfs.rs"]
+mod debugfs;
 
 #[cfg(feature = "kernel-test")]
 #[path = "amd_pmc_tests.rs"]

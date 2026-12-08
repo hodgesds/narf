@@ -387,3 +387,80 @@ fn amd_pmc_quirks_follow_pmc_quirks() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/platform/amd_pmc", amd_pmc_quirks_follow_pmc_quirks);
+
+/// `/sys/kernel/debug/amd_pmc` texts, laid out from Linux 7.4-rc6
+/// `smu_fw_info_show`, `s0ix_stats_show` and `amd_pmc_idlemask_read`: the
+/// whole metrics table (u32s as `%d`, u64s as `%lld`) and the not-met time
+/// of each IP block PMFW listed as a constraint, by the CPU's block table;
+/// the FCH residency in µs from 48 MHz ticks; the idle mask in hex.
+fn amd_pmc_debugfs_texts_follow_linux() -> TestResult {
+    use super::debugfs::{idlemask_text, ip_blocks, s0ix_stats_text, smu_fw_info_text, table};
+    use cpu_id::*;
+
+    let (mut mb, mut st) = pmc(YC, 0x004c_4a00);
+    // The first read sets logging up (and zeroes the table).
+    if table(&mut mb, &mut st).is_err() || st.active_ips != Some(0x7ff) {
+        return TestResult::Fail("first table read");
+    }
+    let set64 = |mb: &mut Fake, offset: usize, v: u64| {
+        mb.table_words[offset / 4] = v as u32;
+        mb.table_words[offset / 4 + 1] = (v >> 32) as u32;
+    };
+    mb.table_words[0] = 3;
+    mb.table_words[1] = 7;
+    mb.table_words[2] = 1;
+    set64(&mut mb, 16, 1500);
+    set64(&mut mb, 32, 2000);
+    set64(&mut mb, 48, 123_456_789_012);
+    for i in 0..32 {
+        set64(&mut mb, 80 + 8 * i, 100 + i as u64);
+    }
+    let Ok(t) = table(&mut mb, &mut st) else {
+        return TestResult::Fail("table read");
+    };
+    let want = "\n=== SMU Statistics ===\nTable Version: 3\nHint Count: 7\n\
+                Last S0i3 Status: Success\nTime (in us) to S0i3: 1500\n\
+                Time (in us) in S0i3: 123456789012\n\
+                Time (in us) to resume from S0i3: 2000\n\n=== Active time (in us) ===\n\
+                DISPLAY  : 100\nCPU      : 101\nGFX      : 102\nVDD      : 103\n\
+                ACP      : 104\nVCN      : 105\nISP      : 106\nNBIO     : 107\n\
+                DF       : 108\nUSB3_0   : 109\nUSB3_1   : 110\n";
+    if smu_fw_info_text(&t, ip_blocks(YC, 0x75), 0x7ff) != want {
+        return TestResult::Fail("smu_fw_info text");
+    }
+    let mut failed = t;
+    failed.table_version = u32::MAX;
+    failed.s0i3_last_entry_status = 0;
+    let text = smu_fw_info_text(&failed, ip_blocks(YC, 0x75), 0);
+    if !text.contains("Table Version: -1\n")
+        || !text.contains("Last S0i3 Status: Unknown/Fail\n")
+        || !text.ends_with("=== Active time (in us) ===\n")
+    {
+        return TestResult::Fail("smu_fw_info signed fields and no constraints");
+    }
+    let (mut pco, mut pco_state) = pmc(PCO, 0);
+    if table(&mut pco, &mut pco_state).is_ok() {
+        return TestResult::Fail("Picasso has no metrics table");
+    }
+    if ip_blocks(YC, 0).len() != 12
+        || ip_blocks(PS, 0).len() != 21
+        || ip_blocks(M20H_ROOT, 0x20).len() != 22
+        || ip_blocks(M60H_ROOT, 0x70).get(4) != Some(&"VDD_CCX")
+        || ip_blocks(M80H_ROOT, 0).first() != Some(&"VDDCR")
+        || !ip_blocks(SP, 0).is_empty()
+    {
+        return TestResult::Fail("IP block tables");
+    }
+    if s0ix_stats_text(4800, 9600)
+        != "=== S0ix statistics ===\nS0ix Entry Time: 4800\nS0ix Exit Time: 9600\nResidency Time: 100\n"
+        || idlemask_text(0x1f) != "SMU idlemask : 0x1f\n"
+        || idlemask_text(0) != "SMU idlemask : 0x0\n"
+    {
+        return TestResult::Fail("s0ix_stats or idlemask text");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_debugfs_texts_follow_linux
+);
