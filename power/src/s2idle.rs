@@ -596,7 +596,10 @@ fn park(max_halts: Option<u64>) -> ParkExit {
                 break ParkExit::BoundExhausted;
             }
         }
-        // `s2idle_loop`: the platform's check before each idle entry.
+        // `s2idle_loop`: the platform's check before each idle entry. It
+        // runs the LPS0 handlers with interrupts enabled, as Linux does, and
+        // returns with them masked; the latch re-check below sees any wake
+        // they let in.
         crate::lps0::check();
         invoke_park_step_hook();
         // The step hook models a wake source firing while parked;
