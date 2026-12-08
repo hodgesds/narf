@@ -737,6 +737,10 @@ pub struct Hardware {
     shared_memory: smem::State,
     armed: bool,
     failed: bool,
+    /// Config-space pokes fired by the command wait below (test-only
+    /// observation point; Linux `iwl_trans_pcie_send_hcmd_sync`).
+    #[cfg(any(test, feature = "kernel-test"))]
+    poke_count: u32,
     /// Firmware owns the device in WoWLAN D3 (`IWL_MVM_STATUS_IN_D3`).
     in_d3: bool,
     station_stop: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
@@ -924,6 +928,8 @@ impl Hardware {
             shared_memory: smem::State::new(parsed),
             armed: false,
             failed: false,
+            #[cfg(any(test, feature = "kernel-test"))]
+            poke_count: 0,
             in_d3: false,
             station_stop: None,
             protected_tx: 0,
@@ -2488,6 +2494,37 @@ impl Hardware {
             .await
     }
 
+    /// Linux `iwl_trans_pcie_send_hcmd_sync` (pcie/tx.c) pokes PCI
+    /// config space — a `PCI_VENDOR_ID` dword read — after 200 ms with
+    /// no command response, to wake a sleeping PCI link before the
+    /// 2000 ms timeout. The value is discarded; the read itself is the
+    /// wake. Failures are ignored: a device that has fallen off the bus
+    /// reads all-ones and the deadline still fails the command below.
+    /// Module builds have no config-space path (same split as the
+    /// `read_config32` use in `runtime_debug_ini`); there the poke is
+    /// a no-op.
+    #[cfg(feature = "builtin")]
+    fn poke_pci_link(&mut self) {
+        #[cfg(any(test, feature = "kernel-test"))]
+        {
+            self.poke_count += 1;
+        }
+        let _ = super::mmio::invoke(&self.cap, || {
+            narf_bus::pci::read_config32(&self.cap, &self.device, 0)
+        });
+    }
+    #[cfg(not(feature = "builtin"))]
+    fn poke_pci_link(&mut self) {
+        #[cfg(any(test, feature = "kernel-test"))]
+        {
+            self.poke_count += 1;
+        }
+    }
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn poke_count(&self) -> u32 {
+        self.poke_count
+    }
+
     /// The wire header's version comes from command-ID bits16..23, not the
     /// firmware's payload-layout lookup (Linux fw/api/cmdhdr.h and
     /// pcie/gen1_2/tx-gen2.c). Retained MVM link control uses WIDE_ID, version0.
@@ -2517,6 +2554,15 @@ impl Hardware {
         self.responses
             .retain(|packet| packet.header.sequence != sequence);
         let deadline = narf_time::Deadline::after_ms(2000);
+        // Linux `iwl_trans_pcie_send_hcmd_sync` (pcie/tx.c) waits in two
+        // stages: 200 ms (HOST_COMPLETE_QUICK_TIMEOUT), then 2000 ms
+        // (HOST_COMPLETE_TIMEOUT). After 200 ms with no response it pokes
+        // PCI config space to wake the PCI link; without the poke a
+        // sleeping link eats the whole deadline without ever seeing the
+        // command. Gap 1 of #3000 only: the timeout still fails the
+        // transport below (gap 2 is Daniel's call).
+        let poke_deadline = narf_time::Deadline::after_ms(200);
+        let mut poked = false;
         loop {
             let activity = self.activity();
             self.poll()?;
@@ -2526,6 +2572,10 @@ impl Hardware {
                 .position(|packet| packet.header.sequence == sequence)
             {
                 return Ok(self.responses.remove(index).unwrap());
+            }
+            if !poked && poke_deadline.expired() {
+                poked = true;
+                self.poke_pci_link();
             }
             if deadline.expired() {
                 self.failed = true; // pending DMA stays pinned until stop
