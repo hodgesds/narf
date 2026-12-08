@@ -1885,3 +1885,107 @@ narf_kernel_test::kernel_test_in!(
     "net/netlink_route",
     link_notifications_carry_the_device_ifinfo
 );
+
+/// A driver's carrier change on an up device reaches netlink listeners as
+/// an `RTM_NEWLINK` multicast to `RTNLGRP_LINK` in the device's namespace
+/// (`netif_state_change` → `rtmsg_ifinfo`), carrying `IFF_LOWER_UP` as the
+/// carrier now is. NetworkManager opens a device before its PHY has
+/// negotiated and waits for exactly this message; without it the link
+/// stays "unavailable" with the cable in. A carrier change on a down
+/// device is not announced: Linux reports it when the device opens.
+fn carrier_change_multicasts_newlink() -> narf_kernel_test::TestResult {
+    fn discard(_: &[u8], _meta: crate::TxMeta) -> Result<(), ()> {
+        Ok(())
+    }
+    static CAPTURED: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u32, Vec<u8>)>> =
+        narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
+    fn capture(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        CAPTURED
+            .lock()
+            .push((net_ns_id, group_mask, message.to_vec()));
+    }
+    let name = "rtnl-car0";
+    crate::iface::register(name, [0x02, 0, 0, 0, 0x4f, 1], discard);
+    let Some(ifindex) = crate::iface::ifindex_of(name) else {
+        return narf_kernel_test::TestResult::Fail("register test device");
+    };
+    // Only this device's messages: a real NIC may report carrier meanwhile.
+    let take = || -> Vec<(u64, u32, Vec<u8>)> {
+        core::mem::take(&mut *CAPTURED.lock())
+            .into_iter()
+            .filter(|(_, _, m)| {
+                m.get(20..24)
+                    .map(|i| i32::from_ne_bytes(i.try_into().unwrap()) as u32)
+                    == Some(ifindex)
+            })
+            .collect()
+    };
+    let flags_of = |m: &[u8]| u32::from_ne_bytes(m[24..28].try_into().unwrap());
+    CAPTURED.lock().clear();
+    let prior = install_event_sink(capture);
+    let result = (|| {
+        crate::iface::set_link_metadata(
+            name,
+            true,
+            Some(1000),
+            Some(crate::iface::LinkDuplex::Full),
+        );
+        crate::iface::set_link_metadata(name, false, None, None);
+        if !take().is_empty() {
+            return Err("carrier change on a down device was multicast");
+        }
+        if !crate::iface::set_link_state(name, true) {
+            return Err("open test device");
+        }
+        let _ = take();
+        crate::iface::set_link_metadata(
+            name,
+            true,
+            Some(1000),
+            Some(crate::iface::LinkDuplex::Full),
+        );
+        let events = take();
+        let [(ns, group, message)] = events.as_slice() else {
+            return Err("carrier on: not exactly one RTM_NEWLINK");
+        };
+        if *ns != 0
+            || *group != 1
+            || parse_hdr(message).map(|h| h.msg_type) != Some(RTM_NEWLINK)
+            || flags_of(message) & (IFF_UP | IFF_RUNNING | IFF_LOWER_UP)
+                != IFF_UP | IFF_RUNNING | IFF_LOWER_UP
+        {
+            return Err("carrier on: not the device's up ifinfo with IFF_LOWER_UP");
+        }
+        crate::iface::set_link_metadata(
+            name,
+            true,
+            Some(1000),
+            Some(crate::iface::LinkDuplex::Full),
+        );
+        if !take().is_empty() {
+            return Err("an unchanged carrier was multicast");
+        }
+        crate::iface::set_link_metadata(name, false, None, None);
+        let events = take();
+        let [(_, _, message)] = events.as_slice() else {
+            return Err("carrier off: not exactly one RTM_NEWLINK");
+        };
+        if flags_of(message) & IFF_UP == 0 || flags_of(message) & (IFF_RUNNING | IFF_LOWER_UP) != 0
+        {
+            return Err("carrier off: IFF_LOWER_UP still set");
+        }
+        Ok(())
+    })();
+    match prior {
+        Some(sink) => {
+            install_event_sink(sink);
+        }
+        None => clear_event_sink(),
+    }
+    crate::iface::unregister(name);
+    match result {
+        Ok(()) => narf_kernel_test::TestResult::Pass,
+        Err(e) => narf_kernel_test::TestResult::Fail(e),
+    }
+}
+narf_kernel_test::kernel_test_in!("net/netlink_route", carrier_change_multicasts_newlink);

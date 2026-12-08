@@ -367,6 +367,15 @@ async fn flush_live(wait: bool, extra: Option<&[u8]>) -> Option<Result<usize, Fs
         result = live.session.append(extra).await.map(|_| ());
         written += extra.len();
     }
+    // FAT writes are ordinary cached writes: fsync, as a logger on Linux
+    // would, so what was saved survives the panic or power-off that may
+    // follow (`fat_file_fsync` ends in a device cache flush).
+    if written != 0 || result.is_err() {
+        let synced = live.session.file.fsync(false).await;
+        if result.is_ok() {
+            result = synced;
+        }
+    }
     *LIVE.lock() = Some(live);
     Some(result.map(|()| written))
 }

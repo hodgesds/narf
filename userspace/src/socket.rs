@@ -2106,6 +2106,10 @@ impl SocketFile {
         } else if domain == AF_NETLINK && protocol == NETLINK_ROUTE {
             // rtnetlink dump socket: replies are built on-demand from a
             // send(RTM_GET*) request, so start with an empty reply queue.
+            // Kernel-originated multicasts (a driver's carrier change) reach
+            // route sockets through the net crate's sink; installing it here
+            // covers listen-only sockets that never send a request.
+            narf_net::netlink_route::install_event_sink(SocketFile::broadcast_netlink_route_kernel);
             SocketState::NetlinkRoute {
                 replies: VecDeque::new(),
             }
@@ -2610,6 +2614,45 @@ impl SocketFile {
             true
         });
         drop(sockets);
+        narf_net::readiness::notify(0);
+    }
+
+    /// Kernel-originated `NETLINK_ROUTE` multicast (`rtnl_notify` →
+    /// `netlink_broadcast`): queue `message` on every route socket of
+    /// `net_ns_id` that is a member of the group `group_mask` names. Unlike
+    /// a request's notifications, no sender's namespace scopes the event, so
+    /// the device's namespace does (`sock_net(sk) == net` in
+    /// `do_one_broadcast`).
+    fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        let targets: Vec<Arc<Self>> = {
+            let mut sockets = NETLINK_SOCKETS.lock();
+            sockets.retain(|weak| weak.strong_count() != 0);
+            sockets.iter().filter_map(Weak::upgrade).collect()
+        };
+        for socket in targets {
+            if socket.protocol != NETLINK_ROUTE
+                || socket.net_ns_id() != net_ns_id
+                || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
+            {
+                continue;
+            }
+            let queued = {
+                let mut state = socket.state.lock();
+                if let SocketState::NetlinkRoute { replies } = &mut *state {
+                    replies.push_back(message.to_vec());
+                    socket
+                        .netlink_reply_groups
+                        .lock()
+                        .push_back(group_mask.trailing_zeros() + 1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if queued {
+                socket.wake_netlink_readable();
+            }
+        }
         narf_net::readiness::notify(0);
     }
 

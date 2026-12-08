@@ -22,13 +22,41 @@ registered constructor with a block source and options, then attach its returned
 
 The driver implements the `FileSystem` trait from `narf-filesystem`.
 
-File and directory `fsync` (including `fdatasync`) and `syncfs` drain the
-underlying device through `BlockDevice::flush_result`, preserving any
-`BlockError` as `FsError::Io`. `FatVolume::sync` serializes that flush with
-sector I/O. Data, FAT, directory and FSInfo writes already complete with
-FUA; explicit sync is an additional error-reporting durability boundary.
-It does not turn a sequence of FAT metadata writes into a crash-atomic
-transaction. Same-directory rename currently requires an absent target.
+File and directory `fsync` (including `fdatasync`) and `syncfs` call
+`FatVolume::sync` (Linux `fat_file_fsync`): write every dirty FAT sector to
+every FAT copy, write FSInfo's free count and next-free hint when they
+changed (`fat_clusters_flush`), then drain the device through
+`BlockDevice::flush_result`, preserving any `BlockError` as `FsError::Io`.
+Data, directory, FAT and FSInfo writes are ordinary cached writes (no FUA);
+sync is the durability boundary, as on Linux. It does not turn a sequence of
+FAT metadata writes into a crash-atomic transaction. Same-directory rename
+currently requires an absent target.
+
+### FAT entry access (`fatent.rs`, Linux `fs/fat/fatent.c`)
+
+```rust
+impl<B: BlockDevice + 'static> FatVolume<B> {
+    pub async fn next_cluster(&self, cluster: u32) -> Result<FatEntry, FsError>;
+    pub async fn update_fat_entry(&self, cluster: u32, value: u32) -> Result<(), FsError>;
+    pub async fn allocate_cluster(&self) -> Result<u32, FsError>; // NoSpace when full
+    pub async fn free_chain(&self, start: u32) -> Result<(), FsError>;
+    pub async fn count_free_clusters(&self) -> Result<u32, FsError>;
+    pub async fn writeback_fat(&self) -> Result<(), FsError>;
+    pub async fn flush_fsinfo(&self) -> Result<(), FsError>;
+    pub async fn sync(&self) -> Result<(), FsError>;
+}
+```
+
+Entries are read and changed in a per-volume cache of primary-FAT sectors
+(at most 1 MiB, least-recently-used clean sectors evicted); a miss reads a
+run of FAT sectors in one request (4 KiB ahead on a chain walk, the I/O
+buffer's worth on an allocation or free-count scan). `update_fat_entry` and
+`free_chain` only change the cache; `writeback_fat` writes the dirty sectors
+to every FAT copy. An entry outside `2..max_cluster` is `FsError::Io`.
+`allocate_cluster` is `fat_alloc_clusters` for one cluster; a full volume is
+`FsError::NoSpace`. The free count follows every allocation and free once it
+is known. The former `free_cluster` and the public `fsinfo` field are gone:
+the allocator state lives behind the volume's `fat` mutex.
 
 Under root disk policies, FAT reports the block guard's read-only state
 at mount time. The root disk's verified EFI partition mounts writable by
@@ -59,7 +87,8 @@ Only USB mass-storage devices are opened, and only a FAT volume whose root
 `NARFLOG.ID` first line equals the token is written; the volume is mounted
 privately, never in the VFS. Each boot creates one file and only appends,
 bounded by `MAX_LOG_BYTES` (a truncation note is written once). Flushes run
-every 1 s for the first minute after arming, then every 5 s; a final flush
+every 1 s for the first minute after arming, then every 5 s, each ending in an
+fsync of the log file (FAT writes are not FUA); a final flush
 bounded at 3 s runs through `narf_console::set_persist_hook` on panic and
 before reboot/power-off. `narf.bootlog.selftest=panic` panics after the first
 flush (QEMU validation of the panic path only).
@@ -74,13 +103,39 @@ flush (QEMU validation of the panic path only).
 - **FAT Chain Integrity:** No cluster chain shall contain cycles. Any detected cycle results in an `EIO`.
   A file may reuse its last logical-to-physical cluster position for forward
   reads and writes while the chain head and volume mapping generation match.
-  Replacing a link in the primary FAT invalidates prior positions before the
-  write is submitted. Allocating a free cluster or extending a tail in one
-  sector preserves existing positions.
-- Aligned full-sector file writes can share one FUA request up to the
-  end of the current cluster and the capacity of the volume DMA buffer.
-  A queue rejecting that size can use single-sector FUA writes. A partial
-  sector still uses the serialized read-modify-write path.
+  Changing a FAT entry in the cache, other than allocating a free cluster
+  (free to end-of-chain) or extending a tail (end-of-chain to a link),
+  invalidates prior positions, under the `fat` mutex, with no await between
+  the change and the invalidation. A raw `write_sector` into the primary FAT
+  also invalidates them; the FAT itself is written only by write-back.
+- **FAT cache:** every FAT entry read or change goes through the volume's
+  FAT sector cache under the `fat` mutex (Linux `lock_fat`). Write-back
+  writes each run of consecutive dirty sectors as one request per FAT copy,
+  the primary first, and runs when the operation that dirtied the FAT ends
+  (write, truncate, unlink, rmdir, mkdir, and a create or rename that grows
+  its directory), when more than a sixteenth of the cache is dirty, and at
+  sync. That write-back is submitted before the directory entry that points
+  into the changed chain. Lock order: `fat` before `io`, `rmw` before `io`;
+  `fat` and `rmw` are never held together.
+- **Allocation:** the scan for a free cluster starts after `prev_free`, the
+  cluster handed out last, and wraps at `max_cluster`. At mount `prev_free`
+  is FSInfo's next-free field modulo `max_cluster`, raised to 2 when below
+  it, or 2 without FSInfo (every FAT width keeps it in memory); FSInfo's
+  free count is used only when it does not exceed the cluster count. Sync
+  writes `prev_free` back as the next-free hint, as Linux does.
+- Aligned full-sector file reads and writes span the physically contiguous
+  clusters from the current position in one request, up to the volume's
+  128 KiB DMA buffer (a write extends the chain while it looks ahead). A
+  queue rejecting a multi-sector request makes the volume use one sector per
+  request from then on. A partial sector still uses the serialized
+  read-modify-write path. No data or metadata write uses FUA.
+- **Failed writes:** a write or grow that fails partway frees every
+  cluster it linked past the size that stands afterwards, the head of a file
+  that was empty included (Linux `fat_write_failed` →
+  `fat_truncate_blocks`). A write that moved some bytes before the failure
+  returns their count, and that size is published (`generic_perform_write`).
+  The head of an empty file is stamped into its entry only after the write
+  succeeds, so this is what keeps a failed first write from orphaning it.
 - **Atomic Metadata Updates:** Directory entry updates and FAT chain allocations must be ordered to prevent data loss on crash (as much as the format allows).
 - **Concurrency:** Multiple readers allowed; single writer per file/directory (gated by VFS caps).
 
@@ -102,7 +157,8 @@ flush (QEMU validation of the panic path only).
 
 ## 8. Open questions
 
-- **Write Caching:** Should we implement a write-through or write-back policy for the FAT table? (Initial implementation: write-through for safety).
+- **Write Caching:** resolved: write-back FAT sector cache, written at the end of each mutating operation and at sync (see §4). NARF has no flusher thread, so there is no age-based write-back; a periodic one would let the per-operation write-back go.
+- **Unmount:** `umount` does not call `syncfs`, so FSInfo changed since the last sync is not written (it is a hint; the FAT and data were written when their operations ended). Linux's `generic_shutdown_super` syncs the filesystem first.
 - **Character Encoding:** How to handle UTF-16 in LFNs relative to NARF's UTF-8 internal strings?
 
 ## References

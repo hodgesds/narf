@@ -3421,6 +3421,42 @@ fn link_message(net_ns_id: u64, name: &str, msg_type: u16) -> Option<(u32, Vec<u
     Some(link_notification(&link, msg_type))
 }
 
+/// Delivery for `NETLINK_ROUTE` multicasts the kernel originates outside a
+/// netlink request: `(net_ns_id, legacy group mask, message)`. Installed by
+/// the socket layer, which queues `message` on every route socket of
+/// `net_ns_id` subscribed to the group (Linux `rtnl_notify` →
+/// `nlmsg_notify` → `netlink_broadcast`).
+pub type RouteEventSink = fn(net_ns_id: u64, group_mask: u32, message: &[u8]);
+
+static ROUTE_EVENT_SINK: narf_lib::sync::IrqSafeSpinLock<Option<RouteEventSink>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the kernel-originated multicast sink, returning the previous one
+/// so an in-kernel test that captures events can restore the socket layer's.
+pub fn install_event_sink(sink: RouteEventSink) -> Option<RouteEventSink> {
+    ROUTE_EVENT_SINK.lock().replace(sink)
+}
+
+/// Remove the sink (a capturing test with no prior sink to restore).
+pub fn clear_event_sink() {
+    *ROUTE_EVENT_SINK.lock() = None;
+}
+
+/// Linux `rtmsg_ifinfo`: multicast device `name`'s current link state to
+/// `RTNLGRP_LINK` in `net_ns_id`. For link changes the kernel makes on its
+/// own, such as a driver reporting carrier, rather than ones a netlink
+/// request made (those ride the request's notifications). Without it a
+/// listener such as NetworkManager keeps the carrier it saw when it opened
+/// the device and never activates the link.
+pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
+    let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
+        return;
+    };
+    if let Some((group_mask, message)) = link_message(net_ns_id, name, msg_type) {
+        sink(net_ns_id, group_mask, &message);
+    }
+}
+
 fn cap_acknowledgement(message: &mut Vec<u8>) {
     let Some(hdr) = parse_hdr(message) else {
         return;

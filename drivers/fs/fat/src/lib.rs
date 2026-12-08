@@ -4,10 +4,11 @@
 
 //! FAT Filesystem Driver for NARF.
 //!
-//! Clean-room implementation. No GPL Linux `fs/fat/*` or LGPL FatFs
-//! source was consulted while writing this crate; every layout, magic
-//! number, and algorithm trace back to one of the public references
-//! below. Per-file headers cite the specific section consulted.
+//! The on-disk layout, magic numbers and directory algorithms trace back
+//! to the public references below; no LGPL FatFs source was consulted.
+//! The FAT entry cache, allocator, sync and data-path request merging
+//! follow Linux's `fs/fat` structure (`fatent.rs`, `volume.rs`,
+//! `node.rs`). Per-file headers cite the specific sources.
 //!
 //! References (entire crate). Every source below is **freely
 //! available** — no paywall, no signup, no NDA required to read or
@@ -35,6 +36,7 @@ pub mod bootlog;
 pub mod bpb;
 pub mod dir;
 pub mod fat;
+mod fatent;
 pub mod fsinfo;
 pub mod mount_opts;
 pub mod node;
