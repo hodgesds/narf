@@ -515,7 +515,9 @@ fn smoke_sysfs_cacheinfo_arm64_dt_leaves() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let blob = two_cluster_blob();
     let cpu0 = build(&clidr_l1_l2, Some((&blob, 0)));
-    let kinds: Vec<(u8, u8, u32, u32, u32, u32, Option<u32>)> = cpu0
+    /// level, type, size, line, sets, ways, id.
+    type Row = (u8, u8, u32, u32, u32, u32, Option<u32>);
+    let kinds: Vec<Row> = cpu0
         .leaves
         .iter()
         .map(|l| (l.level, l.ctype, l.size, l.line, l.sets, l.ways, l.id))

@@ -110,7 +110,7 @@ fn idle_policy_replacement_and_validation() -> TestResult {
     let authority = bootstrap_idle_governor_authority();
     let _ = executor::prepare_idle(hints);
     // aarch64 offers its internal POLL only below WFI's exit latency.
-    if executor::FIRST_DRIVER_STATE > 0 {
+    if cfg!(target_arch = "aarch64") {
         executor::set_idle_latency_limit(&cap, hints.cpu, 0).unwrap();
     }
     install_idle_governor(&authority, Fixed(0)).unwrap();

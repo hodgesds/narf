@@ -540,7 +540,7 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
     // arm64 has no polling state: NARF's internal POLL is offered there only
     // when the latency limit rules out WFI, so a governor never polls where
     // Linux would wait in state 0.
-    let hidden = if FIRST_DRIVER_STATE > 0
+    let hidden = if cfg!(target_arch = "aarch64")
         && len > FIRST_DRIVER_STATE
         && latency.min(deadline_us) >= u64::from(states[FIRST_DRIVER_STATE].exit_latency_us)
     {
