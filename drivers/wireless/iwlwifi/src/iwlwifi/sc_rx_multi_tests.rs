@@ -538,7 +538,7 @@ fn smoke_sc_rss_native_actual_profile_unknown_version_and_malformed_receipt_stay
                 service,
             )? {
                 Ok(()) => return Err("Sc malformed actual RFH receipt enabled station"),
-                Err(error) if error == narf_wireless::WirelessError::DmaAllocationFailed => {
+                Err(narf_wireless::WirelessError::DmaAllocationFailed) => {
                     return Err("iwlwifi DMA allocation failed");
                 }
                 Err(_) => {}
