@@ -445,19 +445,25 @@ kernel_test_in!(
     smoke_runtime_power_failed_and_cancelled_resume_retains_force_on
 );
 
-fn smoke_runtime_power_existing_generic_projection_owner_is_preserved() -> TestResult {
+fn smoke_runtime_power_driver_projection_replaces_generic_control() -> TestResult {
     let f = Fixture::new(true);
     let existing = Kobject::new_root("generic-power");
     kobject_add_attr(&existing, "control", || String::from("generic-owner\n"));
     let control = f.control.clone();
     populate(&existing, move || Some(control.clone()));
-    assert_eq!(existing.attr_show("control").unwrap(), "generic-owner\n");
-    assert!(!existing.has_attr("runtime_control_status"));
+    // #3159: the driver projection replaces the generic group's policy
+    // files; the generic owner is no longer preserved.
+    assert_eq!(existing.attr_show("control").unwrap(), "auto\n");
+    assert!(existing.has_attr("runtime_control_status"));
+    // Installing the driver group twice is a no-op (marker guard).
+    let control = f.control.clone();
+    populate(&existing, move || Some(control.clone()));
+    assert_eq!(existing.attr_show("control").unwrap(), "auto\n");
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/intel_gpu_power",
-    smoke_runtime_power_existing_generic_projection_owner_is_preserved
+    smoke_runtime_power_driver_projection_replaces_generic_control
 );
 
 fn smoke_runtime_power_accounting_transition_failures_disable_and_reset() -> TestResult {
