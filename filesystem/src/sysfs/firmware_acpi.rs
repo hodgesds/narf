@@ -37,6 +37,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{get_or_create_child, get_root, kobject_add_attr, kobject_add_sized_bin_attr, Kobject};
 
+#[path = "firmware_acpi_fpdt.rs"]
+mod fpdt;
+
 /// Reads physical memory: `false` when the range cannot be read.
 pub type PhysRead = Arc<dyn Fn(u64, &mut [u8]) -> bool + Send + Sync>;
 
@@ -363,6 +366,7 @@ fn populate(s: &Source) {
     }
     let profile = pm_profile(&s.read, &list);
     kobject_add_attr(&acpi, "pm_profile", move || format!("{profile}\n"));
+    fpdt::populate(&acpi, &s.read, &list);
 }
 
 // ── Smoke tests ───────────────────────────────────────────────────────

@@ -380,8 +380,15 @@ CCEL log area. Tables AML `Load` installed before publication (`early`, from
 firmware's; `firmware_acpi::table_installed`, the install handler, puts later
 ones in `tables/dynamic/` (`acpi_sysfs_table_handler`), each numbered one past
 every earlier table of its signature, read from the installed copy. `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
-at most 132 bytes). The source is kept and republished by the `acpi-tables`
-provider. `/sys/firmware/acpi/interrupts/` is published by
+at most 132 bytes). `fpdt/` (Linux `drivers/acpi/acpi_fpdt.c`) follows the
+first FPDT's FBPT and S3PT subtables: `FBPT` / `S3PT` are 0400 binary files
+over them, and their records publish `boot/{firmware_start,bootloader_load,
+bootloader_launch,exitbootservice_start,exitbootservice_end}_ns`,
+`suspend/{suspend_start,suspend_end}_ns` and `resume/{resume_count,
+resume_prev_ns,resume_avg_ns}` ("%llu\n" / "%u\n"), read live; any malformed
+entry, subtable or record (or, on x86_64, an address above the CPUID
+physical width) publishes no `fpdt/` at all. The source is kept and
+republished by the `acpi-tables` provider. `/sys/firmware/acpi/interrupts/` is published by
 `narf_drivers_platform::acpi_interrupts` once the SCI handler is installed
 (`acpi_irq_stats_init`): `gpe%02X` per FADT GPE, `ff_pmtimer`,
 `ff_gbl_lock`, `ff_pwr_btn`, `ff_slp_btn`, `ff_rt_clk`, `gpe_all`, `sci`,
