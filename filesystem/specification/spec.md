@@ -387,6 +387,20 @@ On x86_64, `/sys/firmware/memmap/<N>/{start,end,type}` is
 types) sanitized as `e820__update_table` sanitizes it, one entry per range in
 address order: `start` / `end` are "0x%llx\n" with `end` inclusive, and `type`
 is the `e820_type_to_string` name.
+When NARF booted from 64-bit EFI (`FirmwareHandoff::efi_system_table`), the
+same provider publishes `/sys/firmware/efi/fw_platform_size` ("64"), `systab`
+(0400; `ACPI20=`, `ACPI=`, `SMBIOS3=`, `SMBIOS=` from the configuration table,
+a later entry for a GUID replacing an earlier one) and, on x86_64, `fw_vendor`,
+`runtime` and `config_table` ("0x%lx\n"). Pointers the firmware converted in
+`SetVirtualAddressMap` are mapped back to physical through the final EFI memory
+map, so the values are the physical ones Linux reads before the switch. An
+ESRT (`b122a263-3661-4f68-9929-78f8b0d62180`) that passes `efi_esrt_init`'s
+checks (in one boot-surviving EFI region, version 1, at most 128 entries, header
+and entries inside the region) and is not in RAM NARF's allocator owns appears
+as `esrt/{fw_resource_count,fw_resource_count_max,fw_resource_version}` and
+`esrt/entries/entry<N>/{fw_class,fw_type,fw_version,lowest_supported_fw_version,
+capsule_flags,last_attempt_version,last_attempt_status}`, all 0400 and read
+live.
 
 `sysfs::kobject_notify(kobj, attribute)` publishes a text-attribute change
 after its value changes. Each open has an independent event cursor (shared

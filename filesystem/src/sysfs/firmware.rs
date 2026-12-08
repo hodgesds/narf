@@ -10,4 +10,5 @@
 pub(super) fn populate() {
     #[cfg(target_arch = "x86_64")]
     super::firmware_memmap::populate();
+    super::firmware_efi::populate();
 }

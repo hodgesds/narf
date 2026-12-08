@@ -60,6 +60,7 @@ mod block_queue;
 mod cacheinfo;
 mod firmware;
 pub mod firmware_acpi;
+mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
 #[cfg(target_arch = "x86_64")]

@@ -277,7 +277,7 @@ fn populate(s: &Source) {
 // ── Smoke tests ───────────────────────────────────────────────────────
 
 /// A firmware image in a buffer: tables at fake physical addresses.
-fn fake_memory(regions: Vec<(u64, Vec<u8>)>) -> PhysRead {
+pub(super) fn fake_memory(regions: Vec<(u64, Vec<u8>)>) -> PhysRead {
     Arc::new(move |phys: u64, buf: &mut [u8]| {
         regions.iter().any(|(base, bytes)| {
             let Some(off) = phys.checked_sub(*base) else {
