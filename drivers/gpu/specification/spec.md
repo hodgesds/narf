@@ -216,6 +216,76 @@ amdgpu rule, the fixed mode, the parent lookup, the platform sysfs topology,
 and, on x86_64 over the live scanout, the KMS ioctls, presentation, master
 arbitration and takeover.
 
+### DRM connector sysfs, probe state and hotplug uevents
+
+The DRM core keeps per-connector state on the card
+(`drm::connector_state`, `Card::connector_core`), as Linux keeps it on
+`struct drm_connector`: the sysfs force, the legacy DPMS value and the
+last probed status and EDID. Replacing a card's mode state
+(`attach_mode_state`) starts this state from scratch.
+
+- `ConnectorType::linux_name`, `ConnectorStatus::linux_name` and
+  `Connector::linux_name` (`<type>-<type id>`, e.g. `HDMI-A-1`) follow
+  `drm_connector_enum_list` and `drm_get_connector_status_name`.
+- `Card::connector_reported_status`, `connector_probed_modes` and
+  `connector_probed_edid` are what `drm_helper_probe_single_connector_modes`
+  leaves on the connector. A connector forced `off` is disconnected, with
+  no modes and no EDID. A connector forced `on`/`on-digital` is connected.
+  If it has no modes and its card has no native outputs, it gets
+  `drm_add_modes_noedid(1024, 768)` (plus 640x480 preferred on DP), in
+  `drm_mode_sort` order. GETCONNECTOR and the sysfs files both use these.
+- `Card::update_legacy_modeset_state` is
+  `drm_atomic_helper_update_legacy_modeset_state` for DPMS. A routed
+  connector is `On` while its CRTC is active and `Off` otherwise. A
+  connector that leaves its CRTC is `Off`. A connector that was never
+  routed stays `On`. Atomic commits, SETCRTC and RMFB call it.
+- `Card::store_connector_force(id, Option<ConnectorForce>)` is
+  `status_store`. It reprobes when the force changed or the connector is
+  not forced, so an unknown keyword (`None`) reprobes an unforced
+  connector too. It returns whether the reported status changed.
+- `Card::check_connectors_changed` is `check_connector_changed`. It
+  returns the unforced connectors whose status or EDID changed since the
+  last pass, and bumps their epoch.
+
+`drm_connector_sysfs` (Linux 7.4 `drm_sysfs.c`):
+
+- Each connector of a card with a sysfs minor is
+  `.../drm/card<N>/card<N>-<name>/`, linked from `/sys/class/drm`. It has
+  `subsystem` and `device -> ../../card<N>` links and a `uevent` of
+  `DEVTYPE=drm_connector`, and no `dev`.
+- Files: `status` (rw: `detect`/`on`/`on-digital`/`off`, else EINVAL),
+  `enabled`, `dpms`, `modes` (one name per line, cut at 4095 bytes),
+  `connector_id`, and the binary `edid` (size 0). They read the card's
+  state at each access and fail with ENODEV once the connector is gone.
+- `ddc`, `typec_connector` and `power/` are not created. NARF has no GPU
+  DDC I2C adapters, no Type-C component binding, and no device-core
+  `power/` group on class devices.
+- `register_connectors(N)` and `remove_connectors(N)` are called by
+  `drm_sysfs_bridge` when it adds or removes the minor. Each connector
+  device sends its `add`/`remove` uevent.
+- `hpd_irq_event(N)` is `drm_helper_hpd_irq_event`. Drivers call it after
+  they publish a hotplug pass, without the card lock held. Connector
+  devices follow the connector set. Each changed connector gets
+  `change` + `HOTPLUG=1 CONNECTOR=<id>` on the primary minor. A changed
+  connector set gets `HOTPLUG=1`. A `status` write that changes the status
+  also sends `HOTPLUG=1`.
+- `hotplug_event(N)` and `connector_hotplug_event(N, id)` are
+  `drm_sysfs_hotplug_event` and `drm_sysfs_connector_hotplug_event`.
+- amdgpu's Navi48 `with_card` and Intel's HDMI publish/withdraw call
+  `hpd_irq_event`. Other drivers' connector files still read current
+  state, but those drivers send no hotplug uevents yet.
+- `/sys/class/drm/version` is `drm 1.1.0 20060810`. On x86_64, a minor
+  whose PCI parent holds the boot framebuffer (`sysfb::parent_pci`) has
+  `boot_display` (`1`). Without a firmware framebuffer no minor gets it,
+  because NARF has no VGA arbiter default device.
+- The status write does not detect synchronously (no DDC read, no
+  `->force` hook). Unforced connectors without modes get no no-EDID
+  fallback.
+
+The `drivers/gpu/drm_connector_sysfs` kernel tests cover names, links,
+formats, status writes, the EDID read, the no-EDID modes, the hotplug
+uevents and GETCONNECTOR under a force.
+
 ### Intel USB-C display transports
 
 Display-14 Meteor/Arrow Lake external sessions accept DP-alt pin D with

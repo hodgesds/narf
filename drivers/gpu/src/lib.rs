@@ -834,6 +834,7 @@ pub mod dp_mst;
 pub mod dp_mst_mgr;
 pub mod dp_pcon;
 pub mod drm;
+pub mod drm_connector_sysfs;
 pub mod drm_debugfs;
 pub mod drm_devfs_bridge;
 pub mod drm_dsc;

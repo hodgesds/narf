@@ -296,6 +296,8 @@ pub(crate) fn publish_hdmi_for_bar(
         return;
     };
     publish_hdmi_connected(&mut state.lock(), conn, edid, bpc);
+    // intel_hpd_irq_handler → drm_kms_helper_connector_hotplug_event.
+    crate::drm_connector_sysfs::hpd_irq_event(display.card_index());
 }
 
 /// Withdraw a disconnected HDMI sink from the registered mode state of the
@@ -309,6 +311,7 @@ pub(crate) fn withdraw_hdmi_for_bar(bar: &narf_bus::MmioRegion, ddi: Ddi) {
         return;
     };
     withdraw_hdmi_connected(&mut state.lock(), ddi);
+    crate::drm_connector_sysfs::hpd_irq_event(display.card_index());
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

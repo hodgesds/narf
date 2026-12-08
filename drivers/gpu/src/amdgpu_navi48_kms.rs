@@ -542,6 +542,9 @@ fn with_card(update: impl FnOnce(&mut Card)) {
             crate::drm_registry::attach_mode_state(index, card);
         }
     }
+    // amdgpu_dm's hotplug handling ends in drm_kms_helper_hotplug_event:
+    // connector devices and uevents follow what was just published.
+    crate::drm_connector_sysfs::hpd_irq_event(index);
 }
 
 #[cfg(feature = "kernel-test")]
