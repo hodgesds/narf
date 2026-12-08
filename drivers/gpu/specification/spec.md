@@ -239,10 +239,25 @@ last probed status and EDID. Replacing a card's mode state
   connector is `On` while its CRTC is active and `Off` otherwise. A
   connector that leaves its CRTC is `Off`. A connector that was never
   routed stays `On`. Atomic commits, SETCRTC and RMFB call it.
-- `Card::store_connector_force(id, Option<ConnectorForce>)` is
-  `status_store`. It reprobes when the force changed or the connector is
-  not forced, so an unknown keyword (`None`) reprobes an unforced
-  connector too. It returns whether the reported status changed.
+- `Card::store_connector_force_sensed(id, Option<ConnectorForce>,
+  sensed)` is `status_store`. It reprobes when the force changed or the
+  connector is not forced, so an unknown keyword (`None`) reprobes an
+  unforced connector too. It returns whether the reported status changed.
+  `store_connector_force` is the same with nothing sensed.
+- `sensed` is the driver's `->detect` result for the unforced reprobe.
+  When it contradicts the published status, it is the connector's status
+  (`Card::connector_detected_status`) until the driver publishes a
+  different one. A connector sensed gone has no modes and no EDID.
+- `drm::connector_detect` holds one `->detect` per card
+  (`set_connector_detect`, `clear_connector_detect`, `detect`). Its
+  `status_store(N, id, force)` applies the force. It runs `->detect`
+  (`drm_helper_probe_detect`) without the card lock when the reprobe is
+  unforced, never for a forced one. Then it reprobes.
+- A `->detect` callback senses the sink, publishes what changed as the
+  driver's hotplug handling does (or wakes that handling), and returns
+  the sensed status, or `None` when nothing beyond the publication was
+  sensed. A driver with a callback calls `hpd_irq_event` after each
+  publication, which is when a contradicted sense is spent.
 - `Card::check_connectors_changed` is `check_connector_changed`. It
   returns the unforced connectors whose status or EDID changed since the
   last pass, and bumps their epoch.
@@ -286,13 +301,26 @@ last probed status and EDID. Replacing a card's mode state
   whose PCI parent holds the boot framebuffer (`sysfb::parent_pci`) has
   `boot_display` (`1`). Without a firmware framebuffer no minor gets it,
   because NARF has no VGA arbiter default device.
-- The status write does not detect synchronously (no DDC read, no
-  `->force` hook). Unforced connectors without modes get no no-EDID
-  fallback.
+- Drivers' `->detect` callbacks:
+  - Intel HDMI (`intel_gpu_hdmi_kms::install_connector_detect`) runs the
+    driver's hotplug pass (`poll_dp_hpd_events`) now: live HPD, DDC EDID
+    and publication for a new sink, withdrawal for a gone one. An
+    unchanged HPD level reads no EDID. A pass the KMS presenter keeps
+    out leaves the published state. The eDP panel has no detect.
+  - Navi48 (`amdgpu_navi48_platform::detect_connector`) reads a board
+    port's HPD sense under the display owner (`try_lock_unqueued`). When
+    the sense contradicts the published presence, it wakes the display
+    monitor to read the EDID and publish. MST end devices, a busy owner
+    and gated presentation report nothing.
+  - Other cards have none and keep the published detection.
+- No driver has a `->force` hook. Unforced connectors without modes get
+  no no-EDID fallback.
 
 The `drivers/gpu/drm_connector_sysfs` kernel tests cover names, links,
 formats, status writes, the EDID read, the no-EDID modes, the hotplug
-uevents and GETCONNECTOR under a force.
+uevents, GETCONNECTOR under a force, and `->detect` (the registry,
+forced and unforced reprobes, a contradicting sense and its expiry, and
+a callback that publishes).
 
 ### Intel USB-C display transports
 

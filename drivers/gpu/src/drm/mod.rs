@@ -31,6 +31,7 @@
 
 pub mod atomic;
 pub mod card;
+pub mod connector_detect;
 pub mod connector_state;
 pub mod edid_gen;
 pub mod fb_cmd;

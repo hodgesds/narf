@@ -6552,6 +6552,48 @@ pub fn request_display_planes(display: u8, setup: boot::PlaneSetup) -> bool {
 static PLANES_PENDING: AtomicBool = AtomicBool::new(false);
 /// How often a sleeping display monitor looks for plane requests.
 const PLANES_POLL_MS: u64 = 16;
+/// A DRM `status` reprobe sensed a board port's HPD that the published
+/// presence contradicts: the display monitor wakes for it, reads the EDID
+/// and publishes, rather than waiting out its period.
+static REPROBE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// `amdgpu_dm_connector_detect` for the DRM core's `status` reprobe
+/// (`crate::drm::connector_detect`): a board port's HPD sense, read now
+/// under the display owner. A sense that contradicts the published
+/// presence wakes the display monitor, whose pass reads the EDID and
+/// publishes it. MST end devices (their presence is the branch's
+/// topology), an owner that is busy or absent, and gated presentation
+/// report nothing, leaving the published detection.
+pub(crate) fn detect_connector(connector: u32) -> Option<crate::drm::card::ConnectorStatus> {
+    use crate::drm::card::ConnectorStatus;
+    if PRESENT_GATED.load(Ordering::Acquire) {
+        return None;
+    }
+    let (port, present) = {
+        let outputs = OUTPUTS.lock();
+        let c = outputs
+            .connectors
+            .iter()
+            .find(|c| crate::amdgpu_navi48_kms::connector_id(c.index) == connector)?;
+        match c.target {
+            Target::Board(port) => (port, c.present),
+            Target::Mst(..) => return None,
+        }
+    };
+    let sensed = OWNER
+        .try_lock_unqueued()?
+        .as_mut()?
+        .display_hpd(port)
+        .ok()?;
+    if sensed != present {
+        REPROBE_PENDING.store(true, Ordering::Release);
+    }
+    Some(if sensed {
+        ConnectorStatus::Connected
+    } else {
+        ConnectorStatus::Disconnected
+    })
+}
 
 /// Whether display `display`'s requested planes or plane format differ
 /// from what its presenter shows: frames wait for the update.
@@ -7849,7 +7891,10 @@ pub unsafe fn spawn_display_monitor(config: crate::amdgpu_navi48_boot::Configura
             // two, as amdgpu_dm commits them).
             let mut woke = false;
             let mut slept = 0;
-            while slept < interval && !PLANES_PENDING.swap(false, Ordering::AcqRel) {
+            while slept < interval
+                && !PLANES_PENDING.swap(false, Ordering::AcqRel)
+                && !REPROBE_PENDING.swap(false, Ordering::AcqRel)
+            {
                 let step = PLANES_POLL_MS.min(interval - slept);
                 if crate::amdgpu_navi48_dispatch::wait_hotplug(&mut hotplug, step).await {
                     woke = true;

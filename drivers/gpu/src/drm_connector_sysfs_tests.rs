@@ -188,6 +188,7 @@ impl Harness {
 
 impl Drop for Harness {
     fn drop(&mut self) {
+        crate::drm::connector_detect::clear_connector_detect(self.index);
         remove_connectors(self.index);
         crate::drm_sysfs_bridge::__forget_card_node_for_test(self.index);
         if let Some(devices) = get_root().get_child("devices") {
@@ -712,4 +713,225 @@ fn smoke_drm_connector_getconnector_honours_force() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/drm_connector_sysfs",
     smoke_drm_connector_getconnector_honours_force
+);
+
+/// Events on card `h`'s primary minor since the last drain, as
+/// (`CONNECTOR` value or "", the first extras) — `HOTPLUG=1` alone or with
+/// `CONNECTOR=<id>`.
+fn card_events(h: &Harness, reader: &mut UeventReader) -> Option<Vec<String>> {
+    let minor = format!("/devices/{}/drm/card{}", h.root, h.index);
+    let mut out = Vec::new();
+    for e in h.mine(reader.drain(32)) {
+        if e.action != UeventAction::Change || e.devpath != minor || e.subsystem != "drm" {
+            return None;
+        }
+        let x = extras(&e);
+        match x.as_slice() {
+            [("HOTPLUG", "1"), ("CONNECTOR", id), ..] => out.push(String::from(*id)),
+            [("HOTPLUG", "1"), ("MAJOR", "226"), ..] => out.push(String::new()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// `status_store` → `drm_helper_probe_detect`: the card's `->detect` runs
+/// for every unforced reprobe (`detect`, or a refused keyword on an
+/// unforced connector) and never for a forced one; a sense that
+/// contradicts the published status is the connector's status, with
+/// `HOTPLUG=1`, until the driver publishes another; a sink sensed gone
+/// loses its modes and EDID; a callback that publishes itself leaves one
+/// connector uevent.
+fn smoke_drm_connector_status_detect_callback() -> TestResult {
+    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+    let mut reader = UeventReader::new();
+    let h = Harness::new(fixture_card());
+    register_connectors(h.index);
+    let _ = reader.drain(64);
+    // 0: nothing sensed; 1: connected; 2: disconnected.
+    let sense = Arc::new(AtomicU8::new(0));
+    let calls = Arc::new(AtomicU32::new(0));
+    let asked = Arc::new(AtomicU32::new(0));
+    {
+        let (sense, calls, asked) = (sense.clone(), calls.clone(), asked.clone());
+        crate::drm::connector_detect::set_connector_detect(
+            h.index,
+            Arc::new(move |connector| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                asked.store(connector, Ordering::Release);
+                match sense.load(Ordering::Acquire) {
+                    1 => Some(ConnectorStatus::Connected),
+                    2 => Some(ConnectorStatus::Disconnected),
+                    _ => None,
+                }
+            }),
+        );
+    }
+    let (Some(dp), Some(hdmi)) = (h.node("DP-1"), h.node("HDMI-A-1")) else {
+        return TestResult::Fail("connector devices missing");
+    };
+    let count = || calls.load(Ordering::Acquire);
+    // Nothing sensed: the published detection stands, nothing is sent.
+    if hdmi.attr_store("status", b"detect\n") != Some(Ok(()))
+        || count() != 1
+        || asked.load(Ordering::Acquire) != 31
+        || hdmi.attr_show("status").as_deref() != Some("disconnected\n")
+        || card_events(&h, &mut reader).as_deref() != Some(&[][..])
+    {
+        return TestResult::Fail("detect with nothing sensed");
+    }
+    // A sink sensed before the driver published it.
+    sense.store(1, Ordering::Release);
+    if hdmi.attr_store("status", b"detect") != Some(Ok(()))
+        || count() != 2
+        || hdmi.attr_show("status").as_deref() != Some("connected\n")
+        || h.state().lock().connector_reported_status(31) != Some(ConnectorStatus::Connected)
+        || card_events(&h, &mut reader).as_deref() != Some(&[String::new()][..])
+    {
+        return TestResult::Fail("sensed sink not reported with HOTPLUG=1");
+    }
+    // An unrelated publication keeps the sense; the driver's own
+    // publication of the sink replaces it without a second event.
+    if hpd_irq_event(h.index)
+        || hdmi.attr_show("status").as_deref() != Some("connected\n")
+        || card_events(&h, &mut reader).as_deref() != Some(&[][..])
+    {
+        return TestResult::Fail("sense lost to an unrelated pass");
+    }
+    {
+        let state = h.state();
+        let mut card = state.lock();
+        card.connectors[1].status = ConnectorStatus::Connected;
+        card.native[1].edid = Some(edid_blob(5));
+        card.native[1].timings = alloc::vec![wire(3840, 2160)];
+    }
+    if hpd_irq_event(h.index)
+        || card_events(&h, &mut reader).as_deref() != Some(&[][..])
+        || hdmi.attr_show("modes").as_deref() != Some("3840x2160\n")
+    {
+        return TestResult::Fail("driver catching up with the sense sent an event");
+    }
+    // The spent sense does not come back when the sink then goes.
+    h.state().lock().connectors[1].status = ConnectorStatus::Disconnected;
+    if !hpd_irq_event(h.index)
+        || hdmi.attr_show("status").as_deref() != Some("disconnected\n")
+        || card_events(&h, &mut reader).as_deref() != Some(&[String::from("31")][..])
+    {
+        return TestResult::Fail("spent sense revived");
+    }
+    // DP-1's sink sensed gone: disconnected, without modes or EDID.
+    sense.store(2, Ordering::Release);
+    let mut buf = [0u8; 256];
+    if dp.attr_store("status", b"detect") != Some(Ok(()))
+        || dp.attr_show("status").as_deref() != Some("disconnected\n")
+        || dp.attr_show("modes").as_deref() != Some("")
+        || dp.bin_attr_read("edid", 0, &mut buf) != Some(0)
+        || !h.state().lock().connector_probed_modes(30).is_empty()
+        || card_events(&h, &mut reader).as_deref() != Some(&[String::new()][..])
+    {
+        return TestResult::Fail("sink sensed gone");
+    }
+    h.state().lock().connectors[0].status = ConnectorStatus::Disconnected;
+    if hpd_irq_event(h.index)
+        || dp.attr_show("status").as_deref() != Some("disconnected\n")
+        || card_events(&h, &mut reader).as_deref() != Some(&[][..])
+    {
+        return TestResult::Fail("driver confirming the sensed unplug sent an event");
+    }
+    // Forced: no ->detect, whatever is written; a refused keyword
+    // reprobes (and detects) only an unforced connector.
+    let before = count();
+    if hdmi.attr_store("status", b"on") != Some(Ok(()))
+        || hdmi.attr_store("status", b"off") != Some(Ok(()))
+        || hdmi.attr_store("status", b"bogus") != Some(Err(FsError::InvalidData))
+        || count() != before
+    {
+        return TestResult::Fail("->detect ran for a forced connector");
+    }
+    if hdmi.attr_store("status", b"detect") != Some(Ok(()))
+        || count() != before + 1
+        || hdmi.attr_store("status", b"bogus") != Some(Err(FsError::InvalidData))
+        || count() != before + 2
+    {
+        return TestResult::Fail("unforced reprobe skipped ->detect");
+    }
+    let _ = card_events(&h, &mut reader);
+    // A driver whose ->detect publishes (its hotplug pass) and reports no
+    // separate sense: one connector uevent, no second HOTPLUG=1.
+    let index = h.index;
+    crate::drm::connector_detect::set_connector_detect(
+        index,
+        Arc::new(move |connector| {
+            if let Some(state) = crate::drm_registry::mode_state(index) {
+                let mut card = state.lock();
+                if let Some(c) = card.connectors.iter_mut().find(|c| c.id == connector) {
+                    c.status = ConnectorStatus::Connected;
+                }
+            }
+            hpd_irq_event(index);
+            None
+        }),
+    );
+    if hdmi.attr_store("status", b"detect") != Some(Ok(()))
+        || hdmi.attr_show("status").as_deref() != Some("connected\n")
+        || card_events(&h, &mut reader).as_deref() != Some(&[String::from("31")][..])
+    {
+        return TestResult::Fail("publishing ->detect");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_connector_sysfs",
+    smoke_drm_connector_status_detect_callback
+);
+
+/// `drm_helper_probe_detect` is the driver's: an unplugged card, or one
+/// without a callback, senses nothing.
+fn smoke_drm_connector_detect_registry() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    let h = Harness::new(fixture_card());
+    let calls = Arc::new(AtomicU32::new(0));
+    if crate::drm::connector_detect::detect(h.index, 30).is_some() {
+        return TestResult::Fail("detect without a callback");
+    }
+    {
+        let calls = calls.clone();
+        crate::drm::connector_detect::set_connector_detect(
+            h.index,
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Some(ConnectorStatus::Unknown)
+            }),
+        );
+    }
+    if crate::drm::connector_detect::detect(h.index, 30) != Some(ConnectorStatus::Unknown)
+        || calls.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("registered callback not run");
+    }
+    crate::drm::connector_detect::clear_connector_detect(h.index);
+    if crate::drm::connector_detect::detect(h.index, 30).is_some() {
+        return TestResult::Fail("cleared callback still runs");
+    }
+    {
+        let calls = calls.clone();
+        crate::drm::connector_detect::set_connector_detect(
+            h.index,
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                Some(ConnectorStatus::Connected)
+            }),
+        );
+    }
+    crate::drm_registry::unplug(h.index);
+    if crate::drm::connector_detect::detect(h.index, 30).is_some()
+        || calls.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("an unplugged card's driver was asked");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm_connector_sysfs",
+    smoke_drm_connector_detect_registry
 );

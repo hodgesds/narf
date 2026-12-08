@@ -1729,6 +1729,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             // into them on connect.
             crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut kms, kms_generation);
             let index = crate::drm_registry::register_drm_card_with_state(intel_card, kms);
+            crate::intel_gpu_hdmi_kms::install_connector_detect(index);
             publish_scanout(Some(narf_graphics_driver::generic::GenericFb::new(
                 mode.phys_base,
                 mode.width,

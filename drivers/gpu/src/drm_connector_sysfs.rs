@@ -34,8 +34,9 @@
 //! connector whose status or EDID changed gets `drm_sysfs_connector_
 //! hotplug_event` (`change`, `HOTPLUG=1`, `CONNECTOR=<id>`) on the card's
 //! primary minor, and a changed connector set `drm_sysfs_hotplug_event`
-//! (`HOTPLUG=1`). A `status` write whose reprobe changes the status sends
-//! `HOTPLUG=1`, as the poll worker's delayed event does.
+//! (`HOTPLUG=1`). A `status` write reprobes through the driver's
+//! `->detect` (`crate::drm::connector_detect`) and, when the status
+//! changes, sends `HOTPLUG=1`, as the poll worker's delayed event does.
 //!
 //! Not created, as on Linux without the backing object: `ddc` (NARF
 //! registers no I2C adapter for a GPU's DDC bus) and `typec_connector`
@@ -176,10 +177,9 @@ fn add_node(card: u32, connector: u32, name: String, parent: &Arc<Kobject>) -> N
         },
         move |data: &[u8]| {
             let force = ConnectorForce::from_sysfs(data);
-            let changed = with_connector(card, connector, |c| {
-                c.store_connector_force(connector, force)
-            })?;
-            if changed {
+            // The force, the driver's ->detect (run without the card
+            // lock) and the reprobe.
+            if crate::drm::connector_detect::status_store(card, connector, force)? {
                 hotplug_event(card);
             }
             force.map(|_| ()).ok_or(FsError::InvalidData)

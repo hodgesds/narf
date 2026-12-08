@@ -15,7 +15,13 @@
 //!   commit (starts `On`: a connector is zero-allocated and
 //!   `DRM_MODE_DPMS_ON` is 0);
 //! - `status`, the EDID and `epoch_counter` as last probed, which
-//!   `check_connector_changed` compares to decide on a hotplug uevent.
+//!   `check_connector_changed` compares to decide on a hotplug uevent;
+//! - what the driver's `->detect` sensed at the last `status` reprobe
+//!   (`crate::drm::connector_detect`) when that contradicts what the driver
+//!   publishes: Linux's core stores `->detect`'s result in
+//!   `connector->status`; a NARF driver publishes its detection itself,
+//!   possibly a hotplug pass later, so the sense stands until the driver
+//!   publishes a different status.
 //!
 //! The probe helper (`drm_helper_probe_single_connector_modes`) turns the
 //! published detection plus the force into the status, mode list and EDID
@@ -172,6 +178,9 @@ pub struct ConnectorCore {
     /// The CRTC the connector was routed to when the legacy modeset state
     /// was last updated.
     crtc: Option<u32>,
+    /// `->detect`'s sense at the last reprobe and the published status it
+    /// contradicted; spent once the driver publishes another status.
+    sensed: Option<(ConnectorStatus, ConnectorStatus)>,
 }
 
 /// `DRM_MODE_TYPE_PREFERRED`.
@@ -286,6 +295,7 @@ impl Card {
                 epoch_counter: 0,
                 edid,
                 crtc: None,
+                sensed: None,
             });
         }
         self.connector_core.iter_mut().find(|c| c.connector == id)
@@ -297,16 +307,48 @@ impl Card {
             .map_or(ConnectorForce::Unspecified, |c| c.force)
     }
 
+    /// The unforced detection of connector `id`: what the driver's
+    /// `->detect` sensed at the last `status` reprobe while the driver
+    /// still publishes the status that sense contradicted, else the
+    /// driver's published status. `None` for an unknown connector.
+    pub fn connector_detected_status(&self, id: u32) -> Option<ConnectorStatus> {
+        let published = self.connector(id).ok()?.status;
+        Some(
+            self.connector_core(id)
+                .and_then(|c| c.sensed)
+                .filter(|&(_, at)| at == published)
+                .map_or(published, |(sensed, _)| sensed),
+        )
+    }
+
     /// The status GETCONNECTOR and sysfs `status` report: the forced one,
-    /// else what the driver last detected. `None` for an unknown connector.
+    /// else the detected one. `None` for an unknown connector.
     pub fn connector_reported_status(&self, id: u32) -> Option<ConnectorStatus> {
-        let detected = self.connector(id).ok()?.status;
+        let detected = self.connector_detected_status(id)?;
         Some(self.connector_force(id).status().unwrap_or(detected))
     }
 
+    /// Whether the connector probes as disconnected although its driver
+    /// still publishes a sink: forced off, or `->detect` sensed the sink
+    /// gone. Its modes and EDID are dropped then
+    /// (`drm_helper_probe_single_connector_modes` on a disconnected
+    /// connector).
+    fn probed_gone(&self, id: u32) -> bool {
+        match self.connector_force(id) {
+            ConnectorForce::Off => true,
+            ConnectorForce::Unspecified => {
+                self.connector(id)
+                    .is_ok_and(|c| c.status != ConnectorStatus::Disconnected)
+                    && self.connector_detected_status(id) == Some(ConnectorStatus::Disconnected)
+            }
+            ConnectorForce::On | ConnectorForce::OnDigital => false,
+        }
+    }
+
     /// `connector->modes`: the driver's exact native timings, or its mode
-    /// list in wire form. A connector forced off has none (it probes as
-    /// disconnected and `drm_mode_prune_invalid` drops every stale mode).
+    /// list in wire form. A connector forced off, or sensed gone by
+    /// `->detect`, has none (it probes as disconnected and
+    /// `drm_mode_prune_invalid` drops every stale mode).
     /// One forced on without modes gets `drm_add_modes_noedid`'s, on a card
     /// that can program an arbitrary timing.
     ///
@@ -320,7 +362,7 @@ impl Card {
             return Vec::new();
         };
         let force = self.connector_force(id);
-        if force == ConnectorForce::Off {
+        if self.probed_gone(id) {
             return Vec::new();
         }
         let modes: Vec<DrmModeModeInfo> = match self.native_output(id) {
@@ -339,11 +381,11 @@ impl Card {
 
     /// `connector->edid_blob_ptr`: the sink's EDID a native driver read,
     /// or the EDID synthesized from the first mode for a card without
-    /// one; none for a connector forced off
+    /// one; none for a connector forced off or sensed gone
     /// (`drm_connector_update_edid_property(connector, NULL)`).
     pub fn connector_probed_edid(&self, id: u32) -> Option<Vec<u8>> {
         let conn = self.connector(id).ok()?;
-        if self.connector_force(id) == ConnectorForce::Off {
+        if self.probed_gone(id) {
             return None;
         }
         if let Some(native) = self.native_output(id) {
@@ -413,35 +455,55 @@ impl Card {
         }
     }
 
-    /// `status_store` from a sysfs write: `force` (`None` for a string
-    /// `status_store` refuses, which leaves the force alone), then — when
-    /// the force changed, or the connector is (still) not forced — the
-    /// `fill_modes` reprobe (`drm_helper_probe_single_connector_modes`):
-    /// a forced status, or the driver's detection (moving the epoch when
-    /// it differs), then the EDID. Returns `Some(true)` when the status
-    /// changed, which is when Linux queues a `HOTPLUG=1` uevent
-    /// (`mode_config.delayed_event`); `None` for an unknown connector.
-    ///
-    /// LINUX-GAP: the reprobe reads the driver's last published detection
-    /// (NARF drivers publish on every HPD pass); no driver runs a
-    /// synchronous detect or DDC read from here, and no `->force` hook
-    /// exists.
+    /// `status_store` from a sysfs write without a driver `->detect`: see
+    /// [`Card::store_connector_force_sensed`].
     pub fn store_connector_force(
         &mut self,
         id: u32,
         force: Option<ConnectorForce>,
     ) -> Option<bool> {
-        let detected = self.connector(id).ok()?.status;
+        self.store_connector_force_sensed(id, force, None)
+    }
+
+    /// `status_store` from a sysfs write: `force` (`None` for a string
+    /// `status_store` refuses, which leaves the force alone), then — when
+    /// the force changed, or the connector is (still) not forced — the
+    /// `fill_modes` reprobe (`drm_helper_probe_single_connector_modes`):
+    /// a forced status, or the detection (moving the epoch when it
+    /// differs), then the EDID. `sensed` is what the driver's `->detect`
+    /// reported for the unforced reprobe (`drm_helper_probe_detect`; the
+    /// caller runs it, without the card lock, before this); `None` keeps
+    /// the published detection. Returns `Some(true)` when the status
+    /// changed, which is when Linux queues a `HOTPLUG=1` uevent
+    /// (`mode_config.delayed_event`); `None` for an unknown connector.
+    ///
+    /// LINUX-GAP: no driver has a `->force` hook.
+    pub fn store_connector_force_sensed(
+        &mut self,
+        id: u32,
+        force: Option<ConnectorForce>,
+        sensed: Option<ConnectorStatus>,
+    ) -> Option<bool> {
+        let published = self.connector(id).ok()?.status;
         let core = self.connector_core_mut(id)?;
         let old_force = core.force;
         if let Some(force) = force {
             core.force = force;
         }
-        if old_force == core.force && core.force != ConnectorForce::Unspecified {
+        let force = core.force;
+        if old_force == force && force != ConnectorForce::Unspecified {
             return Some(false);
         }
+        if force != ConnectorForce::Unspecified {
+            // A forced connector is not detected.
+            core.sensed = None;
+        } else if let Some(sensed) = sensed {
+            core.sensed = (sensed != published).then_some((sensed, published));
+        }
+        let detected = self.connector_detected_status(id)?;
+        let core = self.connector_core_mut(id)?;
         let old_status = core.status;
-        core.status = match core.force.status() {
+        core.status = match force.status() {
             Some(forced) => forced,
             None => {
                 if detected != old_status {
@@ -456,8 +518,8 @@ impl Card {
     }
 
     /// `check_connector_changed` for every connector not forced (as
-    /// `output_poll_execute` skips forced ones): the driver's detection
-    /// and EDID against those of the last probe; returns the connectors
+    /// `output_poll_execute` skips forced ones): the detection and EDID
+    /// against those of the last probe; returns the connectors
     /// whose epoch moved, each owed a `HOTPLUG=1 CONNECTOR=<id>` uevent
     /// (`drm_helper_hpd_irq_event`). A connector seen for the first time
     /// records its state without counting as changed; the state of a
@@ -468,12 +530,19 @@ impl Card {
         let mut changed = Vec::new();
         for id in ids {
             let fresh = self.connector_core(id).is_none();
-            let Ok(detected) = self.connector(id).map(|c| c.status) else {
+            let Ok(published) = self.connector(id).map(|c| c.status) else {
+                continue;
+            };
+            let Some(detected) = self.connector_detected_status(id) else {
                 continue;
             };
             let Some(core) = self.connector_core_mut(id) else {
                 continue;
             };
+            // A sense the driver has since overtaken is spent.
+            if core.sensed.is_some_and(|(_, at)| at != published) {
+                core.sensed = None;
+            }
             if fresh || core.force != ConnectorForce::Unspecified {
                 continue;
             }
