@@ -55,6 +55,11 @@ that policy (Linux `sched_features` is likewise a writable name list that
 rejects unknown names, `kernel/sched/debug.c::sched_feat_write`); any other
 input fails with `EINVAL` and leaves the installed policy unchanged.
 `quantum_unit` and `steal_strategy` stay read-only reflectors.
+The Linux-named knobs NARF honours sit beside them: `sched/features`
+(`NEXT_BUDDY` = `wake_next`, `WAKEUP_PREEMPTION` = `wake_preempt`,
+`sched_feat_show`/`sched_feat_write`), `sched/base_slice_ns` and
+`sched/tunable_scaling` (the base slice `sched_getattr` and
+`sched_rr_get_interval` report; `debugfs::sched_base_slice_ns()`).
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 

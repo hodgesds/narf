@@ -376,14 +376,11 @@ fn find_process_by_pid(pid: i32) -> Option<u64> {
     find_task_by_vpid(caller, pid)
 }
 
-/// `sysctl_sched_base_slice`: 0.75 ms scaled by `1 + ilog2(min(cpus, 8))`
-/// (SCHED_TUNABLESCALING_LOG, recomputed as CPUs come and go).
+/// `sysctl_sched_base_slice`: 0.75 ms scaled by the `tunable_scaling`
+/// factor of `min(cpus, 8)` (log by default, recomputed as CPUs come and
+/// go), or what `/sys/kernel/debug/sched/base_slice_ns` set.
 fn sched_base_slice_ns() -> u64 {
-    let cpus = narf_scheduler::online_cpu_set()
-        .bits()
-        .count_ones()
-        .clamp(1, 8);
-    750_000 * (1 + u64::from(cpus.ilog2()))
+    narf_filesystem::debugfs::sched_base_slice_ns()
 }
 
 /// `p->se.slice`.

@@ -37,6 +37,8 @@
 //!   scheduler; `(none)` under any other policy, which dispatches no
 //!   `SchedClass`). Kept separate from `policy` so the policy name and the
 //!   class set are never conflated in one read.
+//! - `features`, `base_slice_ns`, `tunable_scaling` (rw) — the Linux knobs
+//!   NARF honours (`sched_linux`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -52,7 +54,9 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+mod sched_linux;
 mod tree;
+pub use sched_linux::sched_base_slice_ns;
 pub use tree::{copy_at, DebugDir, DebugFile, ReadAtFn, ShowAsyncFn, ShowFn, StoreFn, WriteAtFn};
 
 /// A `sched/` knob's write handler: takes the written bytes and reports
@@ -213,6 +217,21 @@ static SCHED_KNOBS: &[SchedKnob] = &[
             }
         },
         write: None,
+    },
+    SchedKnob {
+        name: "features",
+        read: sched_linux::features_read,
+        write: Some(sched_linux::features_write),
+    },
+    SchedKnob {
+        name: "base_slice_ns",
+        read: sched_linux::base_slice_read,
+        write: Some(sched_linux::base_slice_write),
+    },
+    SchedKnob {
+        name: "tunable_scaling",
+        read: sched_linux::tunable_scaling_read,
+        write: Some(sched_linux::tunable_scaling_write),
     },
 ];
 
