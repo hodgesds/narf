@@ -60,6 +60,8 @@ pub mod intel_vsec;
 pub mod ipmi;
 #[cfg(target_arch = "x86_64")]
 pub mod mce;
+#[cfg(target_arch = "x86_64")]
+pub mod edac;
 pub mod itco_wdt;
 #[cfg(target_arch = "x86_64")]
 pub mod lid;
@@ -185,6 +187,8 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     #[cfg(target_arch = "x86_64")]
     mce::register_initcalls();
+    #[cfg(target_arch = "x86_64")]
+    edac::register_initcalls();
     #[cfg(target_arch = "x86_64")]
     alienware_wmi::register_initcalls();
     #[cfg(target_arch = "x86_64")]

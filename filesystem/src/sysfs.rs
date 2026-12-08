@@ -67,6 +67,7 @@ mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
 mod hugetlb;
+mod edac;
 #[cfg(target_arch = "x86_64")]
 mod machinecheck;
 pub(crate) mod kernel_irq;
@@ -5572,6 +5573,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
         SysfsProvider {
             name: "clocksource",
             populate: clocksource::populate
+        },
+        SysfsProvider {
+            name: "edac",
+            populate: edac::populate
         },
         SysfsProvider {
             name: "numa",

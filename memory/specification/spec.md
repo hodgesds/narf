@@ -543,6 +543,23 @@ pub fn unreserve_pages(size: HugeSize, delta: usize);
 pub fn demote(size: HugeSize, count: u64, nid: Option<usize>) -> Result<u64, HugeTlbError>;
 pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempolicy
 
+// `edac` module: the EDAC memory-controller core (`drivers/edac/edac_mc.c`).
+/// `edac_mc_alloc` + `edac_mc_add_mc`: one DIMM slot per layer position
+/// (labelled `mc#<N><layer>#<pos>...`), `desc.dimms` fill the populated
+/// ones. `Err(Busy)` for a taken index. Drivers add a controller only
+/// when ECC is on.
+pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError>;
+pub fn del_mc(mc_idx: u32) -> Option<Mci>;
+pub fn mc_indices() -> Vec<u32>;
+pub fn with_mc<R>(mc_idx: u32, f: impl FnOnce(&Mci) -> R) -> Option<R>;
+/// `edac_mc_handle_error`: counts against the DIMM at `e.pos` (an
+/// out-of-range layer becomes unknown) or as no-info; anything not
+/// `Corrected` is a UE. Returns `edac_{ce,ue}_error`'s log line.
+pub fn handle_error(mc_idx: u32, e: &ErrorDesc<'_>) -> Option<String>;
+pub fn reset_counters(mc_idx: u32, now_ns: u64) -> bool;
+pub fn set_dimm_label(mc_idx: u32, dimm_idx: u32, data: &[u8]) -> Result<(), LabelError>;
+pub fn install_change_hook(f: fn(u32, bool)); // sysfs projection
+
 pub struct HugeRegion {
     pub base: VirtAddr,
     pub len: u64,

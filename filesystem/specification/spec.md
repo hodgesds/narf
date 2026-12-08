@@ -2866,6 +2866,16 @@ per online CPU, linked from `/sys/bus/machinecheck/devices/`) projects
 reads back 0), all 0644; writes restart polling. `trigger` is absent, as
 without `CONFIG_X86_MCELOG_LEGACY`.
 
+`/sys/devices/system/edac/mc/` (`sysfs::edac`, `edac_mc_sysfs.c`) projects
+`narf_memory::edac`, following controllers as they come and go: `mc<N>/` with
+`mc_name`, `size_mb`, `seconds_since_reset`, `ce_count`, `ue_count`,
+`ce_noinfo_count`, `ue_noinfo_count` (`"%u\n"`), `max_location` and 0200
+`reset_counters`, and per populated DIMM `dimm<N>/` (`rank<N>/` when
+cs-based) with `dimm_label` (0644), `dimm_location`, `size`, `dimm_mem_type`,
+`dimm_dev_type`, `dimm_edac_mode`, `dimm_ce_count`, `dimm_ue_count`. `edac/mc/`
+exists empty when no controller has ECC. The legacy `csrow<N>/` tree and
+`sdram_scrub_rate` are not projected.
+
 Efivarfs exposes firmware variables as
 `VariableName-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Each regular file has
 mode 0644 and its byte stream begins with the little-endian four-byte EFI
