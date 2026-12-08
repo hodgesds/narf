@@ -1744,7 +1744,15 @@ targets retain the single-package, one-logical-CPU-per-core fallback.
 `offline` lists possible CPUs currently offline. `enabled` lists the CPUs
 admitted for bring-up, including parked CPUs. `kernel_max` is the highest
 logical CPU index the build supports. `isolated` and `housekeeping` are
-empty while no system-wide isolation or housekeeping mask is configured. Where hardware topology
+empty while no system-wide isolation or housekeeping mask is configured.
+On x86, `modalias` is `print_cpu_modalias`: it starts with
+`cpu:type:x86,venVVVVfamFFFFmodMMMM:feature:`, using Linux's
+`X86_VENDOR_*` number and the boot CPU's family and model. Then comes
+`,XXXX` for each `X86_FEATURE_*` number (word * 32 + CPUID bit), in
+ascending order. The features are the detected ones (the `/proc/cpuinfo`
+flags) common to every sampled CPU. Linux's synthetic and scattered words
+and unnamed CPUID bits are absent. NARF emits no CPU uevents, so it adds no
+`MODALIAS=` to any. Where hardware topology
 is known, `smt/active` reports whether any core has multiple online threads.
 `smt/control` reports `notimplemented` and returns ENODEV on writes.
 

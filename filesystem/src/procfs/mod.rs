@@ -79,7 +79,7 @@ mod x86_cpuinfo;
 #[cfg(target_arch = "x86_64")]
 pub use x86_cpuinfo::record_current_cpu_info;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use x86_cpuinfo::{vulnerability_facts, VulnerabilityFacts};
+pub(crate) use x86_cpuinfo::{cpu_modalias, vulnerability_facts, VulnerabilityFacts};
 
 pub mod aggregate;
 pub mod bus;

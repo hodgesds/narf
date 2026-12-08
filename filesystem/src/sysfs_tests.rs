@@ -2068,6 +2068,14 @@ fn smoke_sysfs_cpu_range_attrs() -> TestResult {
             return TestResult::Fail("empty CPU lists must contain a single newline");
         }
     }
+    // print_cpu_modalias (format covered by filesystem/procfs/lscpu).
+    #[cfg(target_arch = "x86_64")]
+    if !cpu_dir
+        .attr_show("modalias")
+        .is_some_and(|m| m.starts_with("cpu:type:x86,ven") && m.contains(":feature:"))
+    {
+        return TestResult::Fail("x86 cpu modalias missing");
+    }
 
     TestResult::Pass
 }

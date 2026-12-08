@@ -4144,6 +4144,9 @@ fn populate_cpu_devices_with(
         kobject_add_attr(&cpu_dir, name, || String::from("\n"));
     }
 
+    // drivers/base/cpu.c (CONFIG_GENERIC_CPU_AUTOPROBE): print_cpu_modalias.
+    #[cfg(target_arch = "x86_64")]
+    kobject_add_attr(&cpu_dir, "modalias", crate::procfs::cpu_modalias);
     #[cfg(target_arch = "x86_64")]
     vulnerabilities::populate(&cpu_dir, online_mask);
     #[cfg(target_arch = "x86_64")]
