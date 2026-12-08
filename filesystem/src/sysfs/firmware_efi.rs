@@ -355,10 +355,11 @@ fn allocator_owns(at: u64, len: u64) -> bool {
                 && at < e.start.saturating_add(e.len)
         })
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
     {
-        let _ = (at, len);
-        false
+        narf_boot::aarch64::usable_memory_map().any(|r| {
+            r.start.raw() < at.saturating_add(len) && at < r.start.raw().saturating_add(r.len)
+        })
     }
 }
 
@@ -465,6 +466,11 @@ fn smoke_sysfs_firmware_efi() -> narf_kernel_test::TestResult {
     let ok = show(&[], "systab") == "ACPI20=0xe0000\nSMBIOS3=0xf0000\n"
         && show(&[], "fw_platform_size") == "64\n"
         && (cfg!(not(target_arch = "x86_64")) || show(&[], "runtime") == "0x10380\n")
+        // efi.c keeps fw_vendor/runtime/config_table under CONFIG_X86.
+        && (cfg!(target_arch = "x86_64")
+            || efi.as_ref().is_some_and(|k| {
+                !k.has_attr("fw_vendor") && !k.has_attr("runtime") && !k.has_attr("config_table")
+            }))
         && show(&["esrt"], "fw_resource_count_max") == "4\n"
         && show(&["esrt"], "fw_resource_version") == "1\n"
         && show(&["esrt", "entries", "entry0"], "fw_class")
@@ -478,3 +484,33 @@ fn smoke_sysfs_firmware_efi() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/sysfs/firmware-efi", smoke_sysfs_firmware_efi);
+
+/// The allocator-ownership check behind the ESRT trust decision sees the
+/// boot memory map on every architecture: usable RAM is owned, an address
+/// past every RAM region is not.
+fn smoke_sysfs_firmware_efi_allocator_owns() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    #[cfg(target_arch = "x86_64")]
+    let ram = narf_boot::x86_64::firmware_memory_map()
+        .find(|e| e.e820_type == 1 && e.len >= 8)
+        .map(|e| e.start);
+    #[cfg(target_arch = "aarch64")]
+    let ram = narf_boot::aarch64::usable_memory_map()
+        .find(|r| r.len >= 8)
+        .map(|r| r.start.raw());
+    let Some(ram) = ram else {
+        return TestResult::Skip("boot handoff recorded no usable RAM");
+    };
+    let in_esrt = narf_boot::esrt::reserved().is_some_and(|(lo, hi)| lo <= ram && ram + 8 <= hi);
+    if !in_esrt && !allocator_owns(ram, 8) {
+        return TestResult::Fail("usable boot RAM reported as firmware memory");
+    }
+    if allocator_owns(u64::MAX - 0x1000, 0x1000) {
+        return TestResult::Fail("an address past RAM reported as allocator-owned");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/sysfs/firmware-efi",
+    smoke_sysfs_firmware_efi_allocator_owns
+);
