@@ -293,6 +293,20 @@ fn enumerated_pci_addr_for_card(
 
 /// Resolve a PCI parent for a DRM card.
 ///
+/// Test-only PCI slot for a fake card index: fifteen slots per bus
+/// (devices 0x10..0x1e), spilling onto the next bus past that. The slot
+/// must be unique per index: `drm_debugfs` (and sysfs/devfs) key a
+/// card's directory by this address, so two cards sharing one share a
+/// directory and the later card's files are never created — the old
+/// `min(0x1e)` saturation collided every card past index 14 at
+/// `0000:00:1e.0`. Index 0..14 keep their existing bus-0 addresses.
+/// (Bus is capped at 0xff, so uniqueness holds to index 3839.)
+#[cfg(any(test, feature = "kernel-test"))]
+fn test_slot_addr(idx: u32) -> narf_bus::PcieAddr {
+    let slot = idx.min(15 * 256 - 1);
+    narf_bus::PcieAddr::new(0, (slot / 15) as u8, 0x10u8 + (slot % 15) as u8, 0)
+}
+
 /// Production never fabricates a PCI address or configuration header.  The
 /// test-only fallback exists solely because isolated DRM sysfs tests register
 /// fake cards without running PCI enumeration; it deliberately has no
@@ -309,12 +323,7 @@ pub(crate) fn pci_addr_for_card(
             // Reserve an otherwise-unused test slot.  The kernel's QEMU
             // profile uses slots 00..0c and 1f, so this cannot overwrite an
             // enumerated fixture's generic PCI kobject.
-            Some(narf_bus::PcieAddr::new(
-                0,
-                0,
-                0x10u8.saturating_add(idx as u8).min(0x1e),
-                0,
-            ))
+            Some(test_slot_addr(idx))
         })
     }
 
@@ -866,14 +875,17 @@ pub mod tests {
         let class = class_register("drm");
         populate_card_node(class.clone(), Arc::new(IntelFixture), index);
         populate_card_node(class, Arc::new(PciFixture), 0);
+        // The card's node lives under the test slot for its index, which
+        // spills past bus 0 once the index passes 14.
+        let slot = test_slot_addr(index);
         let host = get_root()
             .get_child("devices")
             .unwrap()
-            .get_child("pci0000:00")
+            .get_child(&format!("pci{:04x}:{:02x}", slot.segment, slot.bus))
             .unwrap();
         let bdf = format!(
-            "0000:00:{:02x}.0",
-            0x10u8.saturating_add(index as u8).min(0x1e)
+            "{:04x}:{:02x}:{:02x}.{}",
+            slot.segment, slot.bus, slot.device, slot.function
         );
         let drm = host.get_child(&bdf).unwrap().get_child("drm").unwrap();
         let card = drm.get_child(&format!("card{index}")).unwrap();
