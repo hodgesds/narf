@@ -65,6 +65,7 @@ mod firmware_dt;
 mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
+mod ksysfs;
 mod module_kobj;
 mod pci_hooks;
 #[cfg(target_arch = "x86_64")]
@@ -76,6 +77,7 @@ pub use module_kobj::{
     is_builtin_module, module_kobject, param_bool_text, param_set_bool, param_set_int,
     remove_module_kobject,
 };
+pub use ksysfs::install_fscaps_hook;
 pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 
 use alloc::boxed::Box;
@@ -3384,6 +3386,7 @@ pub fn populate_kernel_dir() {
     let kernel = get_or_create_child(&root, "kernel");
     kobject_add_attr(&kernel, "uevent_seqnum", crate::uevent::gen_uevent_seqnum);
     kobject_add_bin_attr(&kernel, "notes", Arc::new(kernel_notes_read));
+    ksysfs::populate(&kernel);
 
     let mm = get_or_create_child(&kernel, "mm");
     populate_thp_dir(&mm);

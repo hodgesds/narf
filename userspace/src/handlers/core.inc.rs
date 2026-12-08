@@ -1554,6 +1554,8 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // `no_file_caps` and `/sys/kernel/fscaps`; same reasoning.
+    crate::file_caps::install();
     // `/proc/net/vlan` (8021q's `vlan_proc_init`); same reasoning.
     crate::vlan_files::install();
     // `queues/tx-<n>/byte_queue_limits/*` and `net.core.dev_weight*`.
@@ -7698,10 +7700,11 @@ fn exec_ptracer_capable(task: u64) -> bool {
 /// `security/commoncap.c::cap_bprm_creds_from_file`, on EVERY exec, with
 /// `handle_privileged_root` inlined. Returns `bprm->secureexec`.
 ///
-/// NARF has no file capabilities, so `has_fcap` is always false and
-/// `effective` starts false; everything below is otherwise line for line:
+/// `fcaps` is what [`get_file_caps`] made of the file's
+/// `security.capability` (`None`: no file capabilities); line for line:
 ///
 /// ```text
+/// ret = get_file_caps(bprm, file, &effective, &has_fcap);
 /// root_uid = make_kuid(new->user_ns, 0);
 /// handle_privileged_root(bprm, has_fcap, &effective, root_uid);
 /// id_changed = !uid_eq(new->euid, old->euid) || !in_group_p(new->egid);
@@ -7751,9 +7754,11 @@ fn cap_bprm_creds_from_file(
     old_caps: Caps,
     new: &mut UidGid,
     caps: &mut Caps,
+    fcaps: Option<crate::file_caps::FileCapsGrant>,
 ) -> bool {
     let root_uid = uid_from_user(task, 0).unwrap_or(u32::MAX);
-    let mut effective = false;
+    let has_fcap = fcaps.is_some_and(|f| f.has_fcap);
+    let mut effective = fcaps.is_some_and(|f| f.effective);
     // `get_file_caps` opens with `cap_clear(bprm->cred->cap_permitted)`:
     // the new image's permitted set is rebuilt from scratch on every exec
     // (root's below, file capabilities, then ambient), never inherited.
@@ -7762,10 +7767,14 @@ fn cap_bprm_creds_from_file(
     // ambient)` below, so the exec published AT_SECURE=1 and glibc's
     // `secure_getenv` hid the environment — `systemd --user` then exited
     // "Failed to determine $XDG_RUNTIME_DIR path" (ENXIO) at every login.
-    caps.permitted = 0;
+    // `bprm_caps_from_vfs_caps` then sets it from the file's capabilities.
+    caps.permitted = fcaps.map_or(0, |f| f.permitted);
     // `handle_privileged_root`; `root_privileged()` is
-    // `!issecure(SECURE_NOROOT)`, and `has_fcap` is false.
-    if !issecure(task, SECURE_NOROOT) {
+    // `!issecure(SECURE_NOROOT)`. "If the legacy file capability is set,
+    // then don't set privs for a setuid root binary run by a non-root
+    // user" (`has_fcap && __is_suid(root_uid, new)`).
+    let is_suid = new.uid != root_uid && new.euid == root_uid;
+    if !(issecure(task, SECURE_NOROOT) || (has_fcap && is_suid)) {
         if new.euid == root_uid || new.uid == root_uid {
             caps.permitted = old_caps.bounding | old_caps.inheritable;
         }
@@ -7789,7 +7798,7 @@ fn cap_bprm_creds_from_file(
     new.fsuid = new.euid;
     new.sgid = new.egid;
     new.fsgid = new.egid;
-    if id_changed {
+    if has_fcap || id_changed {
         caps.ambient = 0;
     }
     caps.permitted |= caps.ambient;
@@ -7843,24 +7852,151 @@ fn would_dump(task: u64, file: &dyn narf_filesystem::FileOps) -> bool {
 /// will install, without installing it. `file` is `None` for an image with
 /// no file behind it (an anonymous memfd handed to `execveat`), which has
 /// no set-id bits to honour but still gets the capability recomputation.
+///
+/// `Err` is the positive errno the exec fails with: `get_file_caps` refused
+/// the file's `security.capability` (malformed, or a legacy binary the
+/// bounding set cannot give every capability it forces).
 pub(crate) fn exec_prepare_credentials(
     task: u64,
     file: Option<&dyn narf_filesystem::FileOps>,
     mount_path: &str,
-) -> ExecCred {
+) -> Result<ExecCred, i64> {
     let old = read_uidgid(task);
     let old_caps = read_caps(task);
     let mut ids = old;
     let mut caps = old_caps;
+    let mut fcaps = None;
     if let Some(file) = file {
         bprm_fill_uid(task, file, mount_path, &mut ids);
+        fcaps = get_file_caps(task, file, mount_path, &old_caps)?;
     }
-    let secureexec = cap_bprm_creds_from_file(task, old, old_caps, &mut ids, &mut caps);
-    ExecCred {
+    let secureexec = cap_bprm_creds_from_file(task, old, old_caps, &mut ids, &mut caps, fcaps);
+    Ok(ExecCred {
         ids,
         caps,
         secureexec,
         enforce_nondump: file.is_some_and(|f| would_dump(task, f)),
+    })
+}
+
+/// `security/commoncap.c::get_file_caps`: the file capabilities an exec of
+/// `file` grants, `None` when it grants none.
+///
+/// ```text
+/// if (!file_caps_enabled) return 0;
+/// if (!mnt_may_suid(file->f_path.mnt)) return 0;
+/// rc = get_vfs_caps_from_disk(file_mnt_idmap(file), file->f_path.dentry, &vcaps);
+/// if (rc < 0) {
+///         if (rc == -EINVAL) printk(KERN_NOTICE "Invalid argument reading file caps for %s\n", ..);
+///         else if (rc == -ENODATA) rc = 0;
+///         goto out;
+/// }
+/// rc = bprm_caps_from_vfs_caps(&vcaps, bprm, effective, has_fcap);
+/// ```
+///
+/// `get_vfs_caps_from_disk` answers `-ENODATA` — no file capabilities,
+/// not an error — when the xattr is absent or unsupported, and when the
+/// root id it names owns none of the caller's user namespaces
+/// ([`rootid_owns_currentns`]). The no_new_privs case is not decided here:
+/// `cap_bprm_creds_from_file`'s downgrade intersects the grant with the
+/// old permitted set.
+///
+/// LINUX-GAP: no superblock carries a user namespace and no mount is
+/// idmapped, so `fs_ns` is the initial namespace and the root id is used
+/// unmapped (`make_kuid(fs_ns, ..)` / `make_vfsuid` are the identity).
+fn get_file_caps(
+    task: u64,
+    file: &dyn narf_filesystem::FileOps,
+    mount_path: &str,
+    old_caps: &Caps,
+) -> Result<Option<crate::file_caps::FileCapsGrant>, i64> {
+    if !crate::file_caps::enabled() {
+        return Ok(None);
+    }
+    // `mnt_may_suid`, as `bprm_fill_uid` reads it.
+    if narf_filesystem::any_restricted_mounts()
+        && current_mount_flags_at(mount_path) & narf_filesystem::mnt_flags::NOSUID != 0
+    {
+        return Ok(None);
+    }
+    let Some(raw) = exec_file_caps_xattr(file, mount_path)? else {
+        return Ok(None);
+    };
+    let vcaps = match crate::file_caps::decode(&raw, CAP_FULL_SET) {
+        Ok(v) => v,
+        Err(e) => {
+            if e == EINVAL {
+                use core::fmt::Write as _;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "Invalid argument reading file caps for {mount_path}"
+                );
+            }
+            return Err(e);
+        }
+    };
+    if !rootid_owns_currentns(task, vcaps.rootid.unwrap_or(0)) {
+        return Ok(None);
+    }
+    crate::file_caps::grant(&vcaps, old_caps.bounding, old_caps.inheritable).map(Some)
+}
+
+/// `__vfs_getxattr(dentry, inode, XATTR_NAME_CAPS, ..)` for the file being
+/// executed: its own xattr store, then the path-keyed side table that
+/// `setxattr` falls back to for a node without one. `None` is
+/// `-ENODATA` / `-EOPNOTSUPP` ("no data, that's ok").
+fn exec_file_caps_xattr(
+    file: &dyn narf_filesystem::FileOps,
+    mount_path: &str,
+) -> Result<Option<alloc::vec::Vec<u8>>, i64> {
+    match poll_blocking(file.get_xattr(XATTR_NAME_CAPS)) {
+        Some(Ok(value)) => return Ok(Some(value)),
+        Some(Err(narf_filesystem::FsError::Unsupported)) | None => {}
+        Some(Err(error)) => {
+            return match xattr_errno(error) {
+                Some(XE_NODATA | XE_OPNOTSUPP) | None => Ok(None),
+                Some(errno) => Err(-errno),
+            };
+        }
+    }
+    let key = (
+        alloc::string::String::from(mount_path),
+        alloc::string::String::from(XATTR_NAME_CAPS),
+    );
+    Ok(XATTR_TABLE.lock().as_ref().and_then(|m| m.get(&key).cloned()))
+}
+
+/// `security/commoncap.c::rootid_owns_currentns`: the capability root id
+/// maps to uid 0 in the caller's user namespace or one of its ancestors.
+///
+/// ```text
+/// for (ns = current_user_ns();; ns = ns->parent) {
+///         if (from_kuid(ns, kroot) == 0) return true;
+///         if (ns == &init_user_ns) break;
+/// }
+/// return false;
+/// ```
+fn rootid_owns_currentns(task: u64, kroot: u32) -> bool {
+    #[cfg(feature = "container")]
+    {
+        let mut ns = crate::namespaces::current_user_ns(task);
+        loop {
+            if ns.is_initial() {
+                return kroot == 0;
+            }
+            if ns.translate_uid_from_host(kroot) == Some(0) {
+                return true;
+            }
+            let Some(parent) = ns.parent().cloned() else {
+                return kroot == 0;
+            };
+            ns = parent;
+        }
+    }
+    #[cfg(not(feature = "container"))]
+    {
+        let _ = task;
+        kroot == 0
     }
 }
 
@@ -8120,9 +8256,22 @@ pub fn __test_bprm_fill_uid(task: u64, path: &str) -> (u32, u32, u32, u64) {
 pub fn __test_exec_credentials(task: u64, path: &str) -> bool {
     let mount_path = apply_chroot(path);
     let file = resolve_file_absolute_ext(&mount_path, true);
-    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path);
+    let Ok(cred) = exec_prepare_credentials(task, file.as_deref(), &mount_path) else {
+        return false;
+    };
     exec_commit_credentials(task, &cred);
     cred.secureexec
+}
+
+/// [`exec_prepare_credentials`] then commit, as `execve` runs them, with
+/// the errno a refused exec fails with.
+#[doc(hidden)]
+pub fn __test_exec_credentials_result(task: u64, path: &str) -> Result<bool, i64> {
+    let mount_path = apply_chroot(path);
+    let file = resolve_file_absolute_ext(&mount_path, true);
+    let cred = exec_prepare_credentials(task, file.as_deref(), &mount_path)?;
+    exec_commit_credentials(task, &cred);
+    Ok(cred.secureexec)
 }
 
 /// `PR_GET_DUMPABLE` for an explicit task — the observable the exec

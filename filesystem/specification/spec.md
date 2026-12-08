@@ -2577,6 +2577,12 @@ every match in order; a refusal prints "Booting kernel: `v' invalid for
 parameter `m.p'"). Published today: `usbcore`
 (`autosuspend`, `authorized_default`, `quirks`), `pcie_aspm` (`policy`) and
 `snd_hda_intel` (`power_save`, `power_save_controller`).
+`/sys/kernel/` carries `kernel/ksysfs.c`'s `address_bits` and
+`cpu_byteorder`, and `fscaps` once userspace installs it
+(`install_fscaps_hook(fn() -> bool)`, the exec path's `file_caps_enabled`).
+`profiling`, `kexec_loaded`, `kexec_crash_loaded`, `vmcoreinfo` and
+`uevent_helper` are absent, as on a Linux built without `CONFIG_PROFILING`,
+`CONFIG_KEXEC_CORE`, `CONFIG_VMCORE_INFO` and `CONFIG_UEVENT_HELPER`.
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev
