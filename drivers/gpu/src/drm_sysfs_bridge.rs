@@ -896,8 +896,24 @@ pub mod tests {
             .get_child(&format!("renderD{}", index + 128))
             .unwrap()
             .has_attr("error"));
-        let other = host
-            .get_child("0000:00:10.0")
+        // The other card is the index-0 fixture: its slot comes from the
+        // same helper, and it lives under its own bus host — not the Intel
+        // card's host, which differs once the index passes 14.
+        let other_slot = test_slot_addr(0);
+        let other_host = get_root()
+            .get_child("devices")
+            .unwrap()
+            .get_child(&format!(
+                "pci{:04x}:{:02x}",
+                other_slot.segment, other_slot.bus
+            ))
+            .unwrap();
+        let other_bdf = format!(
+            "{:04x}:{:02x}:{:02x}.{}",
+            other_slot.segment, other_slot.bus, other_slot.device, other_slot.function
+        );
+        let other = other_host
+            .get_child(&other_bdf)
             .unwrap()
             .get_child("drm")
             .unwrap()
