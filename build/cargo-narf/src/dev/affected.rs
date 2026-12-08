@@ -447,6 +447,16 @@ pub fn load_leaf_driver_map(root: &Path) -> Result<LeafDriverMap> {
     parse_leaf_driver_map(&text)
 }
 
+/// True when subsystem tag `tag` selects at least one real test in
+/// `universe` — exact match or a `/`-boundary prefix. Shared by
+/// `leaf_driver_tags` and the shipped-map staleness test so the test
+/// guards the predicate the runtime actually applies.
+fn tag_selects_tests(tag: &str, universe: &BTreeSet<String>) -> bool {
+    universe
+        .iter()
+        .any(|u| u == tag || u.starts_with(&format!("{tag}/")))
+}
+
 /// Leaf-driver narrowing for the kernel-test filter. Returns `Some(tags)`
 /// when every non-ignorable changed file falls under a mapped leaf path:
 /// the union of the matched entries' tags plus `frame` (the composition
@@ -471,11 +481,7 @@ fn leaf_driver_tags(
         let entry_tags: BTreeSet<String> = entry
             .tags
             .iter()
-            .filter(|t| {
-                universe
-                    .iter()
-                    .any(|u| u == *t || u.starts_with(&format!("{t}/")))
-            })
+            .filter(|t| tag_selects_tests(t, universe))
             .cloned()
             .collect();
         if entry_tags.len() != entry.tags.len() {
@@ -1705,6 +1711,36 @@ mod tests {
                 e.path
             );
         }
+    }
+
+    /// The map header claims `cargo narf test host-test` fails if any
+    /// entry is stale. This is that check: every mapped tag must select
+    /// at least one real test in the scanned universe, using the same
+    /// predicate `leaf_driver_tags` applies at runtime. A stale tag
+    /// voids the whole leaf rule for its driver — one stale tag made
+    /// a one-file iwlwifi PR run 2,707 tests instead of narrowing —
+    /// so a stale entry must fail loudly here rather than fall
+    /// through silently in CI.
+    #[test]
+    fn shipped_driver_test_map_tags_match_tree() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let map = load_leaf_driver_map(&root).expect("driver-test-map.toml loads");
+        let crates = load_workspace(&root).expect("workspace loads");
+        let (tag_map, _dir_map) = scan_test_tags(&root, &crates).expect("tag scan succeeds");
+        let universe: BTreeSet<String> = tag_map.values().flatten().cloned().collect();
+        let mut stale: Vec<String> = Vec::new();
+        for e in &map.entries {
+            for t in &e.tags {
+                if !tag_selects_tests(t, &universe) {
+                    stale.push(format!("{}: tag {t} matches no test", e.path));
+                }
+            }
+        }
+        assert!(
+            stale.is_empty(),
+            "stale driver-test-map entries (tags matching no test):\n{}",
+            stale.join("\n")
+        );
     }
 
     #[test]
