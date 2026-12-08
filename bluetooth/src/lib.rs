@@ -92,6 +92,8 @@ pub mod usb_transport;
 pub mod devfs_bridge;
 pub mod sysfs_bridge;
 
+mod debugfs;
+
 mod tests;
 
 #[cfg(feature = "kernel-test")]
@@ -201,6 +203,8 @@ pub fn register_initcalls() {
     // Linux ref: net/bluetooth/hci_sysfs.c:bt_sysfs_init().
     narf_init::register(Stage::Late, "bluetooth-sysfs", || {
         let _ = narf_filesystem::sysfs::class_register("bluetooth");
+        // /sys/kernel/debug/bluetooth/hciN/ (hci_debugfs.c).
+        crate::debugfs::init();
         InitResult::Ok
     });
     // Stage: install the mgmt (HCI_CHANNEL_CONTROL) handler so AF_BLUETOOTH
