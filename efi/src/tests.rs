@@ -440,6 +440,34 @@ kernel_test_in!(
     smoke_table_header_verifies_signature_and_checksum
 );
 
+/// The table signatures equal the UEFI 2.10 §4 / EDK2 `UefiSpec.h`
+/// values, checked against the spec's hex literals AND the raw
+/// firmware bytes. The runtime-services constant once read
+/// "RMTNSERV", and every fake table in this crate was built from
+/// that same constant, so no test noticed that real firmware
+/// (AMI 2.11 on a B650I AORUS ULTRA) never validated.
+fn smoke_table_signatures_match_uefi_spec() -> TestResult {
+    use crate::system_table::signature;
+    // EFI_SYSTEM_TABLE_SIGNATURE / EFI_BOOT_SERVICES_SIGNATURE /
+    // EFI_RUNTIME_SERVICES_SIGNATURE, UEFI 2.10 §4.3–§4.5.
+    if signature::SYSTEM_TABLE != 0x5453_5953_2049_4249 {
+        return TestResult::Fail("EFI_SYSTEM_TABLE_SIGNATURE != 0x5453595320494249");
+    }
+    if signature::BOOT_SERVICES != 0x5652_4553_544F_4F42 {
+        return TestResult::Fail("EFI_BOOT_SERVICES_SIGNATURE != 0x56524553544F4F42");
+    }
+    if signature::RUNTIME_SERVICES != 0x5652_4553_544E_5552 {
+        return TestResult::Fail("EFI_RUNTIME_SERVICES_SIGNATURE != 0x56524553544E5552");
+    }
+    // What firmware actually stores at offset 0 of the table.
+    let firmware_bytes: [u8; 8] = [0x52, 0x55, 0x4E, 0x54, 0x53, 0x45, 0x52, 0x56];
+    if signature::RUNTIME_SERVICES.to_le_bytes() != firmware_bytes {
+        return TestResult::Fail("runtime signature bytes are not \"RUNTSERV\"");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("efi/system-table", smoke_table_signatures_match_uefi_spec);
+
 // ── deep efi/time + efi/reset coverage ────────────────────────────
 
 fn smoke_efi_time_decode_rejects_short_buffer() -> TestResult {

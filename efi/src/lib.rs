@@ -49,6 +49,7 @@
 
 extern crate alloc;
 
+pub mod memattr;
 pub mod reset;
 pub mod runtime;
 pub mod system_table;

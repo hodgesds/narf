@@ -52,7 +52,12 @@ requires an explicit firmware-table lifetime audit.
 
 The kernel parses tag 17 in `boot::x86_64::multiboot2` and stores the
 descriptor map in `boot::firmware` (bounded to 1024 descriptors,
-stride 40–64 bytes). `frame::efi_runtime` then performs
+stride 40–64 bytes). Only each descriptor's 40-byte prefix is stored,
+so the stored array's stride is always 40;
+`efi_memory_map_descriptor_size()` reports the firmware's original
+stride (48 on EDK2-derived firmware), which bounds the Memory
+Attributes Table's descriptor size but is never handed to
+`SetVirtualAddressMap`. `frame::efi_runtime` then performs
 `SetVirtualAddressMap` before `init_mmu`, maps the firmware runtime
 regions into a dedicated firmware window, and installs the runtime
 table — after which efivarfs serves real variables and the installer

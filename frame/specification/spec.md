@@ -464,6 +464,18 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   dispatcher returns and with IF clear (`cli`), a return through a user CS
   and every SYSRET call `narf_cputime_user_enter`, before the domain restore.
   Both are a TSC read and per-CPU stores; no lock, I/O or allocation.
+- EFI runtime firmware faults (Linux `efi_crash_gracefully_on_page_fault`):
+  runtime-service calls run through `efi_runtime::call_env`, which serialises
+  them, keeps preemption off, clears CR0.TS through
+  `materialize_current_user_fpu`, saves the XSAVE state around the call, and
+  enters firmware through the `narf_efi_guarded_call` trampoline. A kernel-mode
+  #PF/#GP whose RIP is firmware code (the runtime window, or a runtime-code
+  region during the boot-time `SetVirtualAddressMap`) while a guarded call is
+  in flight resumes the trampoline's recovery label on its saved stack. The
+  hook runs before kernel-mode demand paging and COW, so a firmware fault
+  never touches the caller's address space. The call returns `EFI_ABORTED`
+  and runtime services stay disabled for the rest of the boot. Every other
+  trap pays one compare.
 
 ### aarch64
 - EL1 vector table aligned to 2 KiB; four groups of four vectors.

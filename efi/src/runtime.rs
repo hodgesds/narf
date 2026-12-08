@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Related Linux source (v7.4-rc5): drivers/firmware/efi/runtime-wrappers.c
+// (efi_call_virt_pointer, efi_runtime_lock), arch/x86/include/asm/efi.h.
 
 //! EFI Runtime Services table — install, dispatch, and typed wrappers.
 //!
@@ -63,7 +65,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::reset::EfiResetType;
 use crate::system_table::{signature, TableHeader, TableHeaderError};
@@ -104,6 +106,9 @@ pub const EFI_VOLUME_FULL: EfiStatus = (1u64 << 63) | 11;
 pub const EFI_NOT_FOUND: EfiStatus = (1u64 << 63) | 14;
 /// EFI_ACCESS_DENIED.
 pub const EFI_ACCESS_DENIED: EfiStatus = (1u64 << 63) | 15;
+/// EFI_ABORTED. Also what a runtime call returns when a firmware
+/// fault aborted it (Linux `efi_crash_gracefully_on_page_fault`).
+pub const EFI_ABORTED: EfiStatus = (1u64 << 63) | 21;
 /// EFI_SECURITY_VIOLATION.
 pub const EFI_SECURITY_VIOLATION: EfiStatus = (1u64 << 63) | 26;
 
@@ -299,8 +304,14 @@ type EfiSetVirtualAddressMapFn = unsafe extern "efiapi" fn(
 ///
 /// `descriptors` is the final EFI memory map (mutable: the call
 /// fills `virtual_start` for every runtime descriptor with
-/// `virtual_base + physical_start`); `descriptor_size` must be
-/// the canonical 40 and `descriptor_version` ≥ 1. Every runtime
+/// `virtual_base + physical_start`); `descriptor_version` must be
+/// ≥ 1. The firmware is told `DescriptorSize` = 40, the stride of
+/// the array actually handed over. The boot path copies only the
+/// 40-byte prefix of each firmware descriptor, so passing the
+/// firmware's own stride (EDK2 reports 48) would make it walk
+/// the copy misaligned; it is not a parameter for that reason.
+/// Linux passes `efi.memmap.desc_size` because it hands over
+/// descriptors at that stride. Every runtime
 /// descriptor must fit inside `[virtual_base, virtual_base +
 /// virtual_window_size)` — otherwise nothing is called and
 /// `EFI_INVALID_PARAMETER` is returned. A zero
@@ -318,16 +329,13 @@ type EfiSetVirtualAddressMapFn = unsafe extern "efiapi" fn(
 pub unsafe fn set_virtual_address_map(
     rt: *const EfiRuntimeServicesTable,
     descriptors: &mut [EfiMemoryDescriptor],
-    descriptor_size: usize,
     descriptor_version: u32,
     virtual_base: u64,
     virtual_window_size: u64,
 ) -> EfiStatus {
+    let descriptor_size = core::mem::size_of::<EfiMemoryDescriptor>();
     if rt.is_null() {
         return EFI_INVALID_PARAMETER;
-    }
-    if descriptor_size != core::mem::size_of::<EfiMemoryDescriptor>() {
-        return EFI_UNSUPPORTED;
     }
     if descriptor_version < EFI_MEMORY_DESCRIPTOR_VERSION {
         return EFI_UNSUPPORTED;
@@ -364,7 +372,7 @@ pub unsafe fn set_virtual_address_map(
     // mapped by the caller; the call is one-shot by firmware contract.
     unsafe {
         f(
-            descriptors.len() * descriptor_size,
+            core::mem::size_of_val(descriptors),
             descriptor_size,
             descriptor_version,
             descriptors.as_mut_ptr(),
@@ -446,19 +454,116 @@ pub unsafe fn install(rt: *const EfiRuntimeServicesTable) -> Result<(), InstallE
     Ok(())
 }
 
-/// True iff `install` has been called successfully.
+/// True iff `install` has been called successfully and no firmware
+/// fault has disabled the runtime since.
 pub fn is_available() -> bool {
-    RT_TABLE_PTR.load(Ordering::Acquire) != 0
+    table().is_some()
 }
 
-/// Return the installed table pointer, or None if not installed.
+/// Return the installed table pointer, or None if not installed or
+/// disabled after a firmware fault.
 fn table() -> Option<*const EfiRuntimeServicesTable> {
+    if DISABLED.load(Ordering::Acquire) {
+        return None;
+    }
     let v = RT_TABLE_PTR.load(Ordering::Acquire);
     if v == 0 {
         None
     } else {
         Some(v as *const EfiRuntimeServicesTable)
     }
+}
+
+// ── Call environment ───────────────────────────────────────────────
+//
+// Linux brackets every runtime call with `arch_efi_call_virt_setup` /
+// `_teardown` (`arch/x86/platform/efi/efi_64.c`): calls are serialised
+// (`efi_runtime_lock`), preemption is off, the interrupted context's
+// FPU state is saved with the UEFI-mandated control words loaded for
+// the call (`efi_fpu_begin`), and a page fault inside firmware aborts
+// the call and disables the runtime instead of oopsing
+// (`efi_crash_gracefully_on_page_fault`, `arch/x86/platform/efi/quirks.c`).
+// This crate has no architecture or scheduler dependencies, so the
+// frame registers that environment here once the runtime window is
+// mapped; every wrapper below funnels its firmware call through it.
+
+/// Runs `thunk(data)`, the actual `efiapi` call, inside the
+/// architecture's runtime-call environment. Returns `false` when a
+/// firmware fault aborted the call: `thunk` did not finish, so
+/// nothing it was writing may be trusted, and the runtime must be
+/// treated as dead.
+pub type CallEnv = unsafe fn(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool;
+
+/// Registered [`CallEnv`] (0 = none: call firmware directly, as the
+/// fake-table tests do).
+static CALL_ENV: AtomicUsize = AtomicUsize::new(0);
+
+/// Set once a firmware fault aborted a call. Never cleared: the
+/// firmware may hold its own locks or have half-updated state, so
+/// no further call is safe (Linux clears `EFI_RUNTIME_SERVICES`).
+static DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Register the architecture's runtime-call environment.
+pub fn set_call_env(env: CallEnv) {
+    CALL_ENV.store(env as usize, Ordering::Release);
+}
+
+/// Disable the runtime permanently after a firmware fault.
+pub fn disable_after_fault() {
+    DISABLED.store(true, Ordering::Release);
+}
+
+/// True once a firmware fault has disabled the runtime.
+pub fn disabled_after_fault() -> bool {
+    DISABLED.load(Ordering::Acquire)
+}
+
+/// Run one firmware call through the registered environment.
+///
+/// `call` must perform exactly one firmware call and must not own
+/// values with destructors: an aborted call abandons its stack frame
+/// without unwinding, so the closure is never dropped (only captured
+/// references and `Copy` values may be in it).
+///
+/// # Safety
+/// `call` invokes firmware; the caller upholds that call's contract.
+unsafe fn rt_call<F: FnOnce() -> EfiStatus>(call: F) -> EfiStatus {
+    struct Slot<F> {
+        call: Option<F>,
+        status: EfiStatus,
+    }
+    unsafe extern "C" fn thunk<F: FnOnce() -> EfiStatus>(data: *mut u8) {
+        // SAFETY: `data` is the `Slot<F>` owned by `rt_call` below,
+        // alive and unaliased for the whole environment call.
+        let slot = unsafe { &mut *data.cast::<Slot<F>>() };
+        if let Some(call) = slot.call.take() {
+            slot.status = call();
+        }
+    }
+    if DISABLED.load(Ordering::Acquire) {
+        return EFI_ABORTED;
+    }
+    let env = CALL_ENV.load(Ordering::Acquire);
+    if env == 0 {
+        return call();
+    }
+    // SAFETY: only `set_call_env` stores a non-zero value, and it
+    // stores a `CallEnv`.
+    let env: CallEnv = unsafe { core::mem::transmute::<usize, CallEnv>(env) };
+    let mut slot = Slot {
+        call: Some(call),
+        status: EFI_ABORTED,
+    };
+    // SAFETY: `thunk::<F>` matches `slot`'s type; `slot` outlives
+    // the call.
+    let completed = unsafe { env(thunk::<F>, core::ptr::addr_of_mut!(slot).cast::<u8>()) };
+    if !completed {
+        // `thunk` had already moved the closure into its abandoned
+        // frame, so `slot` drops empty.
+        disable_after_fault();
+        return EFI_ABORTED;
+    }
+    slot.status
 }
 
 // ── get_time ───────────────────────────────────────────────────────
@@ -488,8 +593,7 @@ pub unsafe fn get_time() -> Result<EfiTime, EfiStatus> {
     let mut raw = [0u8; 16];
     // SAFETY: `raw` is stack-allocated and `get_time_fn` writes at most
     // 16 bytes; capabilities passed as NULL (we don't use them here).
-    // SAFETY: Valid memory or trusted environment
-    let status = unsafe { get_time_fn(&mut raw, core::ptr::null_mut()) };
+    let status = unsafe { rt_call(|| get_time_fn(&mut raw, core::ptr::null_mut())) };
     if efi_error(status) {
         return Err(status);
     }
@@ -551,13 +655,15 @@ pub unsafe fn get_variable_with_attributes(
     // First call: discover the data size.
     // SAFETY: size=0 is a valid first call per UEFI 2.10 §8.2.1.
     let status = unsafe {
-        gv(
-            name_ptr,
-            &guid.0,
-            &mut attrs,
-            &mut size,
-            core::ptr::null_mut(),
-        )
+        rt_call(|| {
+            gv(
+                name_ptr,
+                &guid.0,
+                &mut attrs,
+                &mut size,
+                core::ptr::null_mut(),
+            )
+        })
     };
     if status != EFI_BUFFER_TOO_SMALL {
         // Some firmware returns EFI_NOT_FOUND or success with size=0
@@ -578,8 +684,9 @@ pub unsafe fn get_variable_with_attributes(
 
     // Second call: retrieve the data.
     let mut buf = alloc::vec![0u8; size];
+    let buf_ptr = buf.as_mut_ptr();
     // SAFETY: `buf` is `size` bytes; `gv` writes at most `size` bytes.
-    let status2 = unsafe { gv(name_ptr, &guid.0, &mut attrs, &mut size, buf.as_mut_ptr()) };
+    let status2 = unsafe { rt_call(|| gv(name_ptr, &guid.0, &mut attrs, &mut size, buf_ptr)) };
     if efi_error(status2) {
         return Err(status2);
     }
@@ -624,8 +731,9 @@ pub unsafe fn get_next_variable(
 
     loop {
         let mut size = name.len() * core::mem::size_of::<u16>();
+        let name_ptr = name.as_mut_ptr();
         // SAFETY: `name` and `vendor` are writable buffers of the advertised sizes.
-        let status = unsafe { next(&mut size, name.as_mut_ptr(), &mut vendor) };
+        let status = unsafe { rt_call(|| next(&mut size, name_ptr, &mut vendor)) };
         if status == EFI_NOT_FOUND {
             return Ok(None);
         }
@@ -711,8 +819,7 @@ pub unsafe fn set_variable(
 
     // SAFETY: `data` slice is caller-supplied; `sv` reads at most
     // `data.len()` bytes from `data.as_ptr()`.
-    // SAFETY: Valid memory or trusted environment
-    let status = unsafe { sv(name_ptr, &guid.0, attrs, data.len(), data.as_ptr()) };
+    let status = unsafe { rt_call(|| sv(name_ptr, &guid.0, attrs, data.len(), data.as_ptr())) };
     if efi_error(status) {
         Err(status)
     } else {
@@ -738,12 +845,14 @@ pub unsafe fn query_variable_info(attributes: u32) -> Result<EfiVariableInfo, Ef
     let mut max_variable_bytes = 0;
     // SAFETY: all output pointers refer to initialized writable u64 values.
     let status = unsafe {
-        query(
-            attributes,
-            &mut storage_bytes,
-            &mut remaining_bytes,
-            &mut max_variable_bytes,
-        )
+        rt_call(|| {
+            query(
+                attributes,
+                &mut storage_bytes,
+                &mut remaining_bytes,
+                &mut max_variable_bytes,
+            )
+        })
     };
     if efi_error(status) {
         return Err(status);
@@ -776,15 +885,17 @@ pub unsafe fn reset_system(reset_type: EfiResetType) -> ! {
             // SAFETY: transmute from validated EFI table entry.
             let rs: EfiResetSystemFn = unsafe { core::mem::transmute(fn_ptr_addr) };
             // SAFETY: `rs` is a `!`-returning EFI function; `reset_type` is
-            // a valid enum value; no data payload.
-            // SAFETY: Valid memory or trusted environment
+            // a valid enum value; no data payload. A firmware fault
+            // aborts the call and falls through to the spin below.
             unsafe {
-                rs(
-                    reset_type as u32,
-                    crate::reset::status::SUCCESS,
-                    0,
-                    core::ptr::null(),
-                )
+                rt_call(|| {
+                    rs(
+                        reset_type as u32,
+                        crate::reset::status::SUCCESS,
+                        0,
+                        core::ptr::null(),
+                    )
+                });
             }
         }
     }
@@ -839,6 +950,16 @@ mod tests {
 
     use super::*;
 
+    /// Tests that install a fake table overwrite (then zero) the
+    /// module's global table pointer; on an EFI-booted test kernel
+    /// that would tear down the real firmware runtime under every
+    /// later test. They skip there instead.
+    fn real_runtime_installed() -> bool {
+        is_available() && CALL_ENV.load(Ordering::Acquire) != 0
+    }
+
+    const REAL_RUNTIME_SKIP: &str = "real EFI runtime installed; fake tables would replace it";
+
     // ── Fake EFI Runtime table for tests ──────────────────────────
     //
     // We construct a synthetic EFI_RUNTIME_SERVICES table in memory
@@ -881,6 +1002,9 @@ mod tests {
     // ── EFI table version check ────────────────────────────────────
 
     fn smoke_efi_rt_version_check() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
         // A table with revision 1.0 must pass install.
         let fake = FakeRtTable::new_valid();
         // SAFETY: `fake` is valid memory for the duration of this test.
@@ -984,6 +1108,9 @@ mod tests {
     }
 
     fn smoke_efi_get_variable_fake_rt() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
         // Build a fake RT table with only get_variable populated.
         let hdr = make_header(signature::RUNTIME_SERVICES, 1u32 << 16);
         // SAFETY: Valid memory or trusted environment
@@ -1059,6 +1186,9 @@ mod tests {
     }
 
     fn smoke_efi_variable_enumeration_and_capacity() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
         let hdr = make_header(signature::RUNTIME_SERVICES, 1u32 << 16);
         // SAFETY: zero is the correct absent-function encoding.
         let mut table: EfiRuntimeServicesTable = unsafe { core::mem::zeroed() };
@@ -1099,6 +1229,9 @@ mod tests {
     // ── install with null pointer ─────────────────────────────────
 
     fn smoke_efi_rt_null_install_rejected() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
         // SAFETY: Valid memory or trusted environment
         let result = unsafe { install(core::ptr::null()) };
         RT_TABLE_PTR.store(0, Ordering::Release);
@@ -1113,6 +1246,9 @@ mod tests {
     // ── get_variable when no table installed ──────────────────────
 
     fn smoke_efi_get_variable_no_table() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
         // Ensure table is not installed.
         RT_TABLE_PTR.store(0, Ordering::Release);
         let guid = EFI_GLOBAL_VARIABLE;
@@ -1202,7 +1338,6 @@ mod tests {
             set_virtual_address_map(
                 &t as *const _,
                 &mut descriptors,
-                40,
                 1,
                 base,
                 512 * 1024 * 1024 * 1024,
@@ -1243,23 +1378,23 @@ mod tests {
             number_of_pages: 1,
             attribute: EfiMemoryDescriptor::ATTRIBUTE_RUNTIME,
         }];
-        // Descriptor size 48: not the canonical 40.
+        // Descriptor version 0 predates the 40-byte layout.
         // SAFETY: `t` is valid memory for the duration of this test.
         let status =
-            unsafe { set_virtual_address_map(&t as *const _, &mut descriptors, 48, 1, 0, 0) };
+            unsafe { set_virtual_address_map(&t as *const _, &mut descriptors, 0, 0, 0x1000_0000) };
         if status != EFI_UNSUPPORTED {
-            return TestResult::Fail("descriptor size 48 should be EFI_UNSUPPORTED");
+            return TestResult::Fail("descriptor version 0 should be EFI_UNSUPPORTED");
         }
         // Empty map.
         // SAFETY: `t` is valid memory for the duration of this test.
-        let status = unsafe { set_virtual_address_map(&t as *const _, &mut [], 40, 1, 0, 0) };
+        let status = unsafe { set_virtual_address_map(&t as *const _, &mut [], 1, 0, 0) };
         if status != EFI_INVALID_PARAMETER {
             return TestResult::Fail("empty map should be EFI_INVALID_PARAMETER");
         }
         // Runtime region outside the window.
         // SAFETY: `t` is valid memory for the duration of this test.
         let status =
-            unsafe { set_virtual_address_map(&t as *const _, &mut descriptors, 40, 1, 0, 0x1000) };
+            unsafe { set_virtual_address_map(&t as *const _, &mut descriptors, 1, 0, 0x1000) };
         if status != EFI_INVALID_PARAMETER {
             return TestResult::Fail("window overflow should be EFI_INVALID_PARAMETER");
         }
@@ -1269,7 +1404,7 @@ mod tests {
         t0.hdr.copy_from_slice(&hdr);
         // SAFETY: `t0` is valid memory for the duration of this test.
         let status = unsafe {
-            set_virtual_address_map(&t0 as *const _, &mut descriptors, 40, 1, 0, 0x1000_0000)
+            set_virtual_address_map(&t0 as *const _, &mut descriptors, 1, 0, 0x1000_0000)
         };
         if status != EFI_UNSUPPORTED {
             return TestResult::Fail("zero SVAM pointer should be EFI_UNSUPPORTED");
@@ -1277,4 +1412,178 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("efi/runtime", smoke_efi_set_virtual_address_map_rejects);
+
+    /// Firmware is told `DescriptorSize` = 40 with a 40-byte-stride
+    /// array. The boot path keeps only each descriptor's 40-byte
+    /// prefix while EDK2-derived firmware (OVMF, AMI) reports a
+    /// 48-byte stride; forwarding that 48 made SVAM refuse every
+    /// such machine (and would have made firmware walk the copy
+    /// misaligned had it been sent).
+    fn smoke_efi_set_virtual_address_map_passes_copied_stride() -> TestResult {
+        let hdr = make_header(signature::RUNTIME_SERVICES, 1u32 << 16);
+        // SAFETY: Valid memory or trusted environment
+        let mut t: EfiRuntimeServicesTable = unsafe { core::mem::zeroed() };
+        t.hdr.copy_from_slice(&hdr);
+        t.set_virtual_address_map = fake_set_virtual_address_map as usize;
+        let mut descriptors = [EfiMemoryDescriptor {
+            memory_type: MEMORY_TYPE_RUNTIME_SERVICES_DATA,
+            physical_start: 0x8000_0000,
+            virtual_start: 0,
+            number_of_pages: 3,
+            attribute: EfiMemoryDescriptor::ATTRIBUTE_RUNTIME,
+        }; 2];
+        descriptors[1].physical_start = 0x8000_3000;
+        // SAFETY: `t` is valid memory for the duration of this test.
+        let status =
+            unsafe { set_virtual_address_map(&t as *const _, &mut descriptors, 1, 0, 1u64 << 39) };
+        if status != EFI_SUCCESS {
+            return TestResult::Fail("fake SVAM did not return EFI_SUCCESS");
+        }
+        if core::mem::size_of::<EfiMemoryDescriptor>() != 40
+            || FAKE_SVAM_DESC_SIZE.load(Ordering::Acquire) != 40
+            || FAKE_SVAM_MAP_SIZE.load(Ordering::Acquire) != 2 * 40
+        {
+            return TestResult::Fail("SVAM must describe the 40-byte copied array");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "efi/runtime",
+        smoke_efi_set_virtual_address_map_passes_copied_stride
+    );
+
+    /// A header carrying the literal firmware bytes "RUNTSERV"
+    /// validates. Every other fake table in this file is built from
+    /// `signature::RUNTIME_SERVICES`, which hid that constant being
+    /// wrong.
+    fn smoke_efi_rt_validates_firmware_signature_bytes() -> TestResult {
+        // SAFETY: Valid memory or trusted environment
+        let mut t: EfiRuntimeServicesTable = unsafe { core::mem::zeroed() };
+        t.hdr[0..8].copy_from_slice(b"RUNTSERV");
+        // Revision 2.110 (AMI firmware on the B650I AORUS ULTRA).
+        t.hdr[8..12].copy_from_slice(&((2u32 << 16) | 110).to_le_bytes());
+        t.hdr[12..16].copy_from_slice(&136u32.to_le_bytes());
+        // SAFETY: `t` is valid memory for the duration of this test.
+        if unsafe { validate_table(&t as *const _) }.is_err() {
+            return TestResult::Fail("a real \"RUNTSERV\" header was rejected");
+        }
+        t.hdr[0..8].copy_from_slice(b"RMTNSERV");
+        // SAFETY: as above.
+        if unsafe { validate_table(&t as *const _) }.is_ok() {
+            return TestResult::Fail("a wrong signature was accepted");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "efi/runtime",
+        smoke_efi_rt_validates_firmware_signature_bytes
+    );
+
+    // ── Call environment ──────────────────────────────────────────
+
+    static FAKE_ENV_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn fake_env_completes(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+        FAKE_ENV_CALLS.fetch_add(1, Ordering::AcqRel);
+        // SAFETY: forwarded from `rt_call`.
+        unsafe { thunk(data) };
+        true
+    }
+
+    unsafe fn fake_env_faults(_thunk: unsafe extern "C" fn(*mut u8), _data: *mut u8) -> bool {
+        // Model a fault that fired inside firmware before it
+        // returned: the thunk never completes.
+        FAKE_ENV_CALLS.fetch_add(1, Ordering::AcqRel);
+        false
+    }
+
+    unsafe extern "efiapi" fn fake_get_variable_size_7(
+        _name: *const u16,
+        _guid: *const [u8; 16],
+        attrs: *mut u32,
+        size: *mut usize,
+        data: *mut u8,
+    ) -> EfiStatus {
+        // SAFETY: test context — `get_variable_with_attributes`
+        // passes valid out-pointers.
+        unsafe {
+            *attrs = 7;
+            if data.is_null() {
+                *size = 3;
+                return EFI_BUFFER_TOO_SMALL;
+            }
+            core::ptr::copy_nonoverlapping(b"abc".as_ptr(), data, 3);
+            *size = 3;
+        }
+        EFI_SUCCESS
+    }
+
+    /// Restore the module's global runtime state after a test.
+    fn reset_runtime_state() {
+        RT_TABLE_PTR.store(0, Ordering::Release);
+        CALL_ENV.store(0, Ordering::Release);
+        DISABLED.store(false, Ordering::Release);
+    }
+
+    /// Every firmware call goes through the registered environment,
+    /// one environment call per firmware call.
+    fn smoke_efi_rt_calls_go_through_env() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
+        let mut fake = FakeRtTable::new_valid();
+        fake.inner.get_variable = fake_get_variable_size_7 as usize;
+        // SAFETY: `fake` is valid memory for the duration of this test.
+        if unsafe { install(&fake.inner as *const _) }.is_err() {
+            reset_runtime_state();
+            return TestResult::Fail("install rejected the fake table");
+        }
+        FAKE_ENV_CALLS.store(0, Ordering::Release);
+        set_call_env(fake_env_completes);
+        // SAFETY: the fake table outlives the call.
+        let value = unsafe { get_variable_with_attributes("X", &Guid([0; 16])) };
+        let calls = FAKE_ENV_CALLS.load(Ordering::Acquire);
+        reset_runtime_state();
+        match value {
+            Ok(v) if v.attributes == 7 && v.data == b"abc" && calls == 2 => TestResult::Pass,
+            Ok(_) => TestResult::Fail("value or environment call count mismatch"),
+            Err(_) => TestResult::Fail("get_variable through the environment failed"),
+        }
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_rt_calls_go_through_env);
+
+    /// A firmware fault aborts the call with EFI_ABORTED and disables
+    /// the runtime for good (Linux clears `EFI_RUNTIME_SERVICES`).
+    fn smoke_efi_rt_fault_disables_runtime() -> TestResult {
+        if real_runtime_installed() {
+            return TestResult::Skip(REAL_RUNTIME_SKIP);
+        }
+        let mut fake = FakeRtTable::new_valid();
+        fake.inner.get_variable = fake_get_variable_size_7 as usize;
+        // SAFETY: `fake` is valid memory for the duration of this test.
+        if unsafe { install(&fake.inner as *const _) }.is_err() {
+            reset_runtime_state();
+            return TestResult::Fail("install rejected the fake table");
+        }
+        set_call_env(fake_env_faults);
+        // SAFETY: the fake table outlives the call.
+        let first = unsafe { get_variable_with_attributes("X", &Guid([0; 16])) };
+        let available = is_available();
+        let disabled = disabled_after_fault();
+        set_call_env(fake_env_completes);
+        // SAFETY: as above.
+        let second = unsafe { get_variable_with_attributes("X", &Guid([0; 16])) };
+        reset_runtime_state();
+        if first != Err(EFI_ABORTED) {
+            return TestResult::Fail("a faulted call must return EFI_ABORTED");
+        }
+        if available || !disabled {
+            return TestResult::Fail("a fault must disable the runtime");
+        }
+        if second.is_ok() {
+            return TestResult::Fail("calls after a fault must not reach firmware");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_rt_fault_disables_runtime);
 }
