@@ -582,6 +582,21 @@ bits in each line image. No production caller uses the helpers: NARF has no
 GPIO bit-bash fallback yet, hardware GMBUS is unchanged, and USB-C DP DDC
 continues to use AUX rather than this GPIO path.
 
+`GmbusBus::xfer` holds one GMBUS lock (`display->gmbus.mutex`) across the
+transfer for every caller. `intel_gpu_gmbus_i2c::install` (end of probe) is
+`intel_gmbus_setup`: one `narf_drivers_i2c` adapter per valid pin of the
+table, named `i915 gmbus <pin>`, parented to the PCI function, so
+`/dev/i2c-<N>` reaches HDMI/DVI DDC. Its `master_xfer` takes the display
+runtime-PM wakeref, requires D0, and runs 1..=65535-byte 7-bit messages;
+a NAK is `-ENXIO`, a timeout `-ETIMEDOUT` (no bit-bang fallback, no quick,
+no `I2C_M_RECV_LEN`).
+
+`drm_i2c` is the vendor-neutral half: Linux adapter names
+(`amdgpu_dm_i2c_name`, `amdgpu_dm_aux_name`, `i915_gmbus_name`),
+`pci_parent`, and `register(card, bus)` / `unregister_card(card)` /
+`adapters_of(card)`. AMD DC DDC engines and DP AUX (I2C-over-AUX) channels
+are not registered yet: their owners live in the per-ASIC display stacks.
+
 `intel_gpu_vbt` parses the VBT (`validate_vbt`, `Vbt::parse`, `children`,
 `encoders(platform)`, `use_ssc`, `panel_type`, `edp_panel`, `psr_panel`,
 `backlight_panel`, `driver_features`), finds it in an OpRegion image

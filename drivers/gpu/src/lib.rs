@@ -840,6 +840,7 @@ pub mod drm_devfs_bridge;
 pub mod drm_dsc;
 pub mod drm_fb_hook;
 pub mod drm_file;
+pub mod drm_i2c;
 pub mod drm_ioctl_bridge;
 pub mod drm_kms_debugfs;
 #[cfg(feature = "amdgpu")]
@@ -955,6 +956,8 @@ pub(crate) mod intel_gpu_ggtt_ranges;
 pub mod intel_gpu_ggtt_tlb;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_gmbus;
+#[cfg(feature = "intel")]
+pub(crate) mod intel_gpu_gmbus_i2c;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_gt;
 #[cfg(feature = "intel")]

@@ -1497,6 +1497,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // keep their existing backlight mechanism; no MTL PWM gate is widened.
     crate::intel_dpcd_bl::install_mtl(&dev, device, cap);
 
+    // `intel_gmbus_setup`: one I2C adapter per valid GMBUS pin, so i2c-dev
+    // reaches the HDMI/DVI DDC lines.
+    crate::intel_gpu_gmbus_i2c::install(&dev, device, cap);
+
     // PSR bring-up (#1020): only for an eDP panel that powered
     // on and produced a real mode. Every failure path inside
     // leaves the panel running plain eDP. Display 14 PSR is not

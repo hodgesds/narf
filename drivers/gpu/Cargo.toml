@@ -40,6 +40,9 @@ narf-io              = { path = "../../io" }
 narf-interrupts      = { path = "../../interrupts" }
 narf-drivers-backlight = { path = "../backlight" }
 narf-drivers-sound = { path = "../sound" }
+# DDC buses as I2C adapters (drm_i2c.rs, intel_gpu_gmbus_i2c.rs).
+narf-drivers-i2c   = { path = "../i2c" }
+async-trait        = "0.1"
 
 [features]
 # Each GPU vendor's driver set is a selectable feature. `default`
