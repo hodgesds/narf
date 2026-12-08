@@ -3753,6 +3753,7 @@ dependencies = [
  "narf-crypto",
  "narf-ctap2",
  "narf-drivers-tpm",
+ "narf-efi",
  "narf-event-bus",
  "narf-filesystem",
  "narf-init",

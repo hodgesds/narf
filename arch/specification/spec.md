@@ -206,8 +206,10 @@ pub mod aarch64::smccc {
 /// then. `init()` negotiates PSCI_VERSION + PSCI_FEATURES over the
 /// selected conduit and records the outcome (`cpu_suspend_supported`,
 /// `cpu_on_supported`); CPU_ON, CPU_SUSPEND (incl. the standby
-/// idle entry `cpu_suspend_standby`), CPU_OFF, SYSTEM_OFF and
-/// SYSTEM_RESET all dispatch on the selected conduit. Kernel tests
+/// idle entry `cpu_suspend_standby`), CPU_OFF, SYSTEM_OFF,
+/// SYSTEM_RESET and SYSTEM_RESET2 (`system_reset2(reset_type, cookie)`,
+/// offered when `system_reset2_supported()`: PSCI 1.0+ and
+/// PSCI_FEATURES) all dispatch on the selected conduit. Kernel tests
 /// drive both conduits through a fake trap (`set_fake_trap`,
 /// `kernel-test` only) so selection is covered off-silicon.
 #[cfg(target_arch = "aarch64")]

@@ -50,6 +50,8 @@ pub mod pci_wake;
 pub mod pcie_aspm_param;
 pub mod pm_sync;
 pub mod psci;
+pub mod reboot;
+pub mod reboot_sysfs;
 pub mod resume;
 pub mod runtime_pm;
 pub mod runtime_pm_pci;
@@ -482,6 +484,11 @@ pub fn register_initcalls() {
     // Every PCI function's power/ runtime-PM group (dpm_sysfs_add).
     narf_init::register(Stage::Late, "power-runtime-sysfs", || {
         runtime_pm_sysfs::install();
+        InitResult::Ok
+    });
+    // /sys/kernel/reboot/ and the reboot= parameter.
+    narf_init::register(Stage::Late, "reboot-sysfs", || {
+        reboot_sysfs::install();
         InitResult::Ok
     });
     // /sys/module/pcie_aspm/parameters/policy.

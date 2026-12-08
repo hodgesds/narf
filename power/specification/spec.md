@@ -1965,6 +1965,24 @@ evaluated. PM1 writes preserve every non-sleep control bit. On aarch64,
 SMC conduit. Both entry points halt forever if the platform call unexpectedly
 returns.
 
+`reboot` restarts through `reboot::restart()` (Linux `kernel/reboot.c` +
+`native_machine_emergency_restart` / arm64 `machine_restart`).
+`reboot::{mode, reboot_type, force, cpu}` start at cold / `acpi` / off / 0
+and are set by `reboot=` (`reboot_setup`: `w c h s g`, `s[mp]<cpu>`, `b a k t
+e p`, `f`, `panic_` prefix) and `/sys/kernel/reboot/{mode,cpu}` plus x86
+`{force,type}` (0644, prefix-matched names, `kstrtobool` / `kstrtouint(.., 0)`,
+`EPERM` without `CAP_SYS_BOOT`, `EINVAL`, `ERANGE` past the possible CPUs).
+The restart first runs on `cpu` (`migrate_to_reboot_cpu`: a task pinned there
+takes over, or the caller restarts itself after 1 s). x86_64 then walks
+Linux's chain from `reboot_type` — ACPI reset register (15 ms), keyboard
+controller, ACPI again, EFI `ResetSystem`, BIOS, CF9 (`0x0E`, `0x06` warm),
+triple fault — writing `0x1234` to `0x472` for a warm reboot; aarch64 calls EFI
+`ResetSystem` when runtime services are up, then PSCI `SYSTEM_RESET2` (warm or
+soft, when supported) or `SYSTEM_RESET`. LINUX-GAP: no real-mode `bios` reset
+(the chain continues to CF9), `force` has no `machine_shutdown` to skip, no DMI
+quirks, `panic_` modes are not used by the panic path, `power_off` does not
+migrate, and `hw_protection` is not published.
+
 Before the platform call every transition runs `system::before_transition()`
 — Linux `kernel_shutdown_prepare` / `kernel_restart_prepare`: (1) the
 persistent-log flush; (2) the device shutdown hooks (`register_shutdown_hook`,
@@ -2324,7 +2342,7 @@ Linux line numbers are against the reference tree at `~/git/linux`
 
 | Path | Linux | NARF |
 |---|---|---|
-| `reboot(2)` RESTART / RESTART2 | `SYSCALL_DEFINE4(reboot)` reboot.c:728 → `kernel_restart` :287 → `kernel_restart_prepare` :100 (reboot notifiers, `usermodehelper_disable`, `device_shutdown` core.c:4805) → `syscore_shutdown` → `machine_restart`. No sync (comment at :726). | `sys_reboot` `userspace/src/handlers/sys_reboot.rs:94,105` → `system::reboot` `power/src/system.rs:149` → `begin_transition` :106 → `before_transition` :83 (log flush, device hooks) → FADT RESET_REG / CF9 (PSCI SYSTEM_RESET on aarch64). No sync. |
+| `reboot(2)` RESTART / RESTART2 | `SYSCALL_DEFINE4(reboot)` reboot.c:728 → `kernel_restart` :287 → `kernel_restart_prepare` :100 (reboot notifiers, `usermodehelper_disable`, `device_shutdown` core.c:4805) → `syscore_shutdown` → `machine_restart`. No sync (comment at :726). | `sys_reboot` `userspace/src/handlers/sys_reboot.rs:94,105` → `system::reboot` `power/src/system.rs:149` → `begin_transition` :106 → `before_transition` :83 (log flush, device hooks) → `reboot::restart` (`migrate_to_reboot_cpu`, then the `reboot_type` chain; EFI + PSCI on aarch64). No sync. |
 | `reboot(2)` POWER_OFF / HALT | reboot.c:778,782 → `kernel_halt` :315 / `kernel_power_off` :705 → `kernel_shutdown_prepare` :302 → `do_kernel_power_off_prepare` → `migrate_to_reboot_cpu` → `syscore_shutdown` → `machine_power_off`. No sync. | `sys_reboot` :121 → `system::power_off` `system.rs:182` → `before_transition` → ACPI S5 (PSCI SYSTEM_OFF). HALT powers off too (LINUX-GAP: no halted-but-powered state). No sync. |
 | Power button, consumer open | `acpi_button_notify` button.c:440: `KEY_POWER` 1/0 + SYN (:466–469), netlink event (:471); logind's `HandlePowerKey=` decides. | `button::report_press_on` `power/src/button.rs:83`: `KEY_POWER` 1/0 + SYN to the readers; nothing else. |
 | Power button, no consumer | Nothing — powering off is userspace's job. | NARF extension: `orderly_poweroff(PowerButton, false)` → worker → `run_cmd(poweroff_cmd)` (what logind would start); helper failure → nothing more. No kernel sync, no device shutdown. |
