@@ -1112,6 +1112,17 @@ describe points: there is no common clock, regulator or interconnect
 framework, so the caller programs the point it picks. `narf_power::devfreq`
 (`power/` §3.4b) is the consumer.
 
+### 3.19 Devicetree CPU nodes (`bus::of_cpu`)
+
+`of_cpu` reads the boot DT's `/cpus` nodes for the per-CPU firmware
+projections (cpuidle states, cacheinfo, `cpu_capacity`): `boot_blob()`,
+`for_each_cpu` / `with_cpu(blob, aff)` (a CPU node matched by its `reg`
+MPIDR in `mpidr_aff` packing, `arch_match_cpu_phys_id`), `compact_hwid`
+(arm64 `arch_compact_of_hwid`), `phandles`, `next_cache`
+(`of_find_next_cache_node`), `with_phandle` and `walk_cpu_map`
+(`parse_dt_topology`'s `cpu-map` order and validation). `FdtBuilder` writes
+small v17 blobs for fixtures.
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.

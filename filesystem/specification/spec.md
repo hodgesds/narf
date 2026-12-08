@@ -416,7 +416,8 @@ When NARF booted from 64-bit EFI (`FirmwareHandoff::efi_system_table`), the
 same provider publishes `/sys/firmware/efi/fw_platform_size` ("64"), `systab`
 (0400; `ACPI20=`, `ACPI=`, `SMBIOS3=`, `SMBIOS=` from the configuration table,
 a later entry for a GUID replacing an earlier one) and, on x86_64, `fw_vendor`,
-`runtime` and `config_table` ("0x%lx\n"). Pointers the firmware converted in
+`runtime` and `config_table` ("0x%lx\n"); aarch64 takes the system table from
+the DT `/chosen` `linux,uefi-*` handoff and, like Linux, has no `memmap/`. Pointers the firmware converted in
 `SetVirtualAddressMap` are mapped back to physical through the final EFI memory
 map, so the values are the physical ones Linux reads before the switch. An
 ESRT (`b122a263-3661-4f68-9929-78f8b0d62180`) that passes `efi_esrt_init`'s
@@ -1825,6 +1826,23 @@ online CPU. These checks use the x86 architecture, applicable vendor
 classifications and enumerated hardware immunity bits. The pinned worker
 samples IA32_ARCH_CAPABILITIES on CPUs advertising it. Missing evidence,
 unassessed vulnerabilities and unverified mitigations report `Unknown`.
+
+On aarch64, each online CPU records its MIDR, ID registers, CLIDR and
+firmware SMCCC workaround answers from a pinned task at the boot populate
+(`narf_arch::aarch64::cpu_facts`). `vulnerabilities/` has all 19 Linux files.
+`meltdown`, `spectre_v2` (with the BHB suffix) and `spec_store_bypass` rate
+the worst online CPU with Linux arm64's `proton-pack.c` / `cpufeature.c` safe
+lists and ID fields. Only mitigations NARF applies count: verified SSBS for
+Spectre-v4 and hardware ECBHB for BHB. There is no KPTI, no branch-predictor
+hardening and no firmware workaround call. `spectre_v1` reads `Unknown`
+because uaccess does no pointer masking, and the x86-only issues read
+`Not affected`. `cpu<N>/cache/index<M>/` follows Linux 7.4 arm64: leaves
+from the CPU's CLIDR plus DT-only unified levels; geometry, `id` and sharing
+from the DT `next-level-cache` chain; and the `use_arch_info` fallback
+(no geometry, L1 private, other levels shared by all online CPUs) when that
+description is missing or incomplete. `cpu<N>/cpu_capacity` is
+`capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
+else 1024. The global `cpufreq/` exists with no driver.
 
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online

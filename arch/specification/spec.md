@@ -240,6 +240,28 @@ pub mod aarch64::psci {
     pub fn cpu_suspend_standby() -> i32;
     pub fn cpu_suspend_supported() -> bool;
     pub fn cpu_on_supported() -> bool;
+    // CPU_SUSPEND's PSCI_FEATURES flags (any non-negative answer means
+    // implemented): the original or extended power_state format.
+    pub fn has_ext_power_state() -> bool;
+    pub fn power_state_is_valid(state: u32) -> bool;
+    pub fn power_state_loses_context(state: u32) -> bool;
+    // SMCCC discovery (psci_init_smccc): SMCCC_VERSION only after
+    // PSCI_FEATURES lists it; ARCH_FEATURES only at SMCCC >= 1.1.
+    pub fn smccc_version() -> u32;
+    pub fn smccc_arch_features(fid: u32) -> i32;
+}
+
+/// Per-CPU identification (`cpuinfo_arm64`): MIDR, ID_AA64PFR0/PFR1/MMFR1,
+/// CLIDR and the firmware's SMCCC_ARCH_FEATURES answers for
+/// ARCH_WORKAROUND_1/2/3, read by `record_current` on the CPU they
+/// describe (a pinned task) and published under its logical id.
+#[cfg(target_arch = "aarch64")]
+pub mod aarch64::cpu_facts {
+    pub struct CpuFacts { pub midr: u32, pub pfr0: u64, pub pfr1: u64,
+        pub mmfr1: u64, pub clidr: u64, pub fw_wa1: i32, pub fw_wa2: i32,
+        pub fw_wa3: i32 }
+    pub fn record_current() -> CpuFacts;
+    pub fn facts(cpu: usize) -> Option<CpuFacts>;
 }
 
 /// FSGSBASE is enabled independently on every supporting CPU before EL0 runs.
@@ -306,6 +328,9 @@ pub unsafe fn speculation::configure_current_cpu(
     policy: speculation::Policy,
 ) -> speculation::State;
 pub fn speculation::state(cpu: usize) -> speculation::State;
+// aarch64: `Protected` clears PSTATE.SSBS and SCTLR_EL1.DSSBS (exception
+// entry to EL1 keeps the mitigation), `Disabled` sets both; the state is
+// `Protected` only when both read back.
 
 /// Current baseline bits from the last verified policy transition.
 /// Unconfigured, transitioning, unsupported or failed CPUs yield None.

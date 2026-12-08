@@ -110,13 +110,20 @@ pub struct FirmwareHandoff {
     pub smbios3_entry: Option<SmbiosEntryCopy>, // first tag 13 starting "_SM3_"
     pub smbios_entry: Option<SmbiosEntryCopy>,  // first tag 13 starting "_SM_"
 }
-pub fn firmware_handoff() -> FirmwareHandoff;   // EMPTY on PVH / aarch64 / before parse_raw
+pub fn firmware_handoff() -> FirmwareHandoff;   // EMPTY on PVH / before parse_raw;
+                                                // aarch64: efi_system_table from /chosen linux,uefi-*
 
 // x86_64: the bootloader's memory map with each entry's raw E820 type
 // (multiboot2 mmap / PVH memmap `type`), in its order; feeds
 // /sys/firmware/memmap. Empty before parse_raw.
 pub struct FirmwareMapEntry { pub start: u64, pub len: u64, pub e820_type: u32 }
 pub fn x86_64::firmware_memory_map() -> impl Iterator<Item = FirmwareMapEntry>;
+
+// aarch64: the usable RAM handed to the allocator (DT /memory minus every
+// reservation), e.g. for "is this firmware table in allocator-owned RAM".
+// There is no raw firmware map on aarch64 (Linux arm64 has no
+// CONFIG_FIRMWARE_MEMMAP populator either). Empty before parse_raw.
+pub fn aarch64::usable_memory_map() -> impl Iterator<Item = MemRegion>;
 
 // EFI configuration-table lookup for the firmware TPM event logs
 // (#1071). The table walk is generic over the GUID; the TCG2

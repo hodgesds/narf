@@ -223,6 +223,24 @@ bit field), each `ticks * 1000000 / frequency` with the frequency from the
 entry or `tsc_khz * 1000`, and present only when the LPIT describes it
 (`narf_acpi::lpit`).
 
+**aarch64 `psci_idle`.** `psci_idle::discover` (the PostCore `cpu-idle`
+initcall) parses each present CPU's `arm,idle-state` nodes as
+`cpuidle-psci.c` / `dt_idle_states.c` do (`power-domains` →
+`domain-idle-states`, else `cpu-idle-states`; latencies, `min-residency-us`,
+`arm,psci-suspend-param` checked with `psci::power_state_is_valid`). It is
+all-or-nothing across CPUs. Retention states are published with
+`register_firmware_states(cap, mpidr_aff, ..)` as
+`IdleEntry::PsciSuspend { power_state }` and entered by PSCI `CPU_SUSPEND`;
+a refused call counts as `rejected` and waits in WFI. Power-down
+(`loses_context`) and `local-timer-stop` states are validated but not
+registered (no `cpu_resume` path, no broadcast clockevent). On aarch64 WFI is
+table position 1 with exit latency 1 / residency 1, and
+`executor::FIRST_DRIVER_STATE` (1) hides NARF's internal POLL from cpuidle
+sysfs and from `above` accounting. POLL is offered to governors only when
+the latency limit is below WFI's exit latency, and the last resort is WFI.
+`cpuidle_sysfs::current_driver()` is `psci_idle` while any CPU has a
+registered state.
+
 ### 3.2 DVFS
 
 On x86, `cpu_frequency::start()` installs a read-only procfs frequency
