@@ -4935,6 +4935,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if dev.irq_vector != 0 {
         hba_enable_irq(&Abar(&dev.mmio));
     }
+    // libata numbers every port of the host, populated or not
+    // (`ahci_init_one`: max(CAP.NP + 1, fls(PI)) ports), each with its
+    // own `ata<N>` and SCSI host — the sysfs parents of its disk.
+    let n_ports = ((dev.cap & 0x1f) + 1).max(32 - dev.pi.leading_zeros());
+    let (first_print_id, first_host_no) =
+        narf_filesystem::sysfs::block_host::alloc_ata_ports(n_ports);
     let ctrl = install_controller(dev);
     // #932: join the device_pm suspend/resume fan-out (idempotent
     // on the name, so later HBAs re-register the same handlers).
@@ -4964,6 +4970,22 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let start = NEXT_SATA.fetch_add(disks.len(), Ordering::Relaxed);
     for planned in plan_publication(&disks, &bus_path, device.id.vendor, start) {
         let name: &'static str = alloc::boxed::Box::leak(planned.name.into_boxed_str());
+        if let narf_bus::BusAddr::Pcie(pci) = device.addr {
+            use narf_filesystem::sysfs::block_host::{self, AtaDisk, DiskHost};
+            let port = u32::from(planned.port);
+            block_host::set_disk_host(
+                name,
+                DiskHost::Ata(AtaDisk {
+                    pci,
+                    print_id: first_print_id + port,
+                    port_no: port + 1,
+                    host_no: first_host_no + port,
+                    model: planned.identity.model.clone(),
+                    firmware: planned.identity.firmware.clone(),
+                    proc_name: "ahci",
+                }),
+            );
+        }
         let surface = alloc::sync::Arc::new(AhciBlockSync::new(ctrl, planned.port))
             as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
         narf_block::register_block_device_with_identity(name, surface.clone(), planned.identity);

@@ -54,6 +54,7 @@
 
 extern crate alloc;
 
+pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
@@ -1166,10 +1167,13 @@ pub fn console_active_sysfs() -> String {
     crate::console_tty::active_sysfs()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct BlockProjection {
     id: narf_block::disk_policy::DevId,
     parent: Option<&'static str>,
+    /// The directory below `/sys/devices` holding the whole disk
+    /// (`block_host::Placement::dir`).
+    dir: String,
     number: (u32, u32),
     backing: Option<&'static str>,
     backing_id: Option<narf_block::disk_policy::DevId>,
@@ -1180,20 +1184,15 @@ static BLOCK_PUBLICATION: IrqSafeSpinLock<BTreeMap<&'static str, BlockProjection
     IrqSafeSpinLock::new(BTreeMap::new());
 
 fn block_node(
-    virtual_block: &Arc<Kobject>,
+    devices: &Arc<Kobject>,
+    dir: &str,
     name: &str,
     parent: Option<&str>,
 ) -> Option<Arc<Kobject>> {
+    let container = block_host::lookup(devices, dir)?;
     match parent {
-        Some(parent) => virtual_block.get_child(parent)?.get_child(name),
-        None => virtual_block.get_child(name),
-    }
-}
-
-fn block_path(name: &str, parent: Option<&str>) -> String {
-    match parent {
-        Some(parent) => format!("{parent}/{name}"),
-        None => name.to_string(),
+        Some(parent) => container.get_child(parent)?.get_child(name),
+        None => container.get_child(name),
     }
 }
 
@@ -1209,16 +1208,26 @@ pub fn refresh_block_devices() {
     use crate::devfs_block::BLOCK_EXT_MAJOR;
     let mut published = BLOCK_PUBLICATION.lock();
     let registered = narf_block::block_devices();
+    // A partition lives in its disk's directory.
+    let placements: BTreeMap<_, _> = registered
+        .iter()
+        .filter(|dev| partition_parent(dev).is_none())
+        .map(|dev| (dev.name, block_host::placement(dev)))
+        .collect();
     let current: BTreeMap<_, _> = registered
         .iter()
         .enumerate()
         .map(|(index, dev)| {
             let mapping = crate::device_mapper::mapping_info(dev.name);
+            let disk = partition_parent(dev).unwrap_or(dev.name);
             (
                 dev.name,
                 BlockProjection {
                     id: dev.dev_id,
                     parent: partition_parent(dev),
+                    dir: placements
+                        .get(disk)
+                        .map_or_else(|| block_host::VIRTUAL_BLOCK.to_string(), |p| p.dir.clone()),
                     number: crate::device_mapper::device_number(dev.name)
                         .unwrap_or((BLOCK_EXT_MAJOR, index as u32)),
                     backing: mapping.as_ref().and_then(|info| info.backing),
@@ -1234,8 +1243,7 @@ pub fn refresh_block_devices() {
     };
     let sys_block = get_or_create_child(&root, "block");
     let devices = get_or_create_child(&root, "devices");
-    let virtual_devices = get_or_create_child(&devices, "virtual");
-    let virtual_block = get_or_create_child(&virtual_devices, "block");
+    let _virtual_block = block_host::ensure(&devices, block_host::VIRTUAL_BLOCK);
     let dev_dir = get_or_create_child(&root, "dev");
     let dev_block = get_or_create_child(&dev_dir, "block");
     let _dev_char = get_or_create_child(&dev_dir, "char");
@@ -1244,8 +1252,9 @@ pub fn refresh_block_devices() {
     // inode for a removed mapping must not become the replacement's inode.
     for (&name, previous) in published.iter() {
         let replacement = current.get(name);
-        let same = replacement
-            .is_some_and(|next| next.id == previous.id && next.parent == previous.parent);
+        let same = replacement.is_some_and(|next| {
+            next.id == previous.id && next.parent == previous.parent && next.dir == previous.dir
+        });
         let backing_changed = previous.backing.is_some_and(|backing| {
             current.get(backing).map(|info| info.id) != published.get(backing).map(|info| info.id)
         });
@@ -1256,13 +1265,14 @@ pub fn refresh_block_devices() {
         {
             if let Some(backing) = previous.backing {
                 if let Some(backing_info) = published.get(backing) {
-                    if let Some(holders) = block_node(&virtual_block, backing, backing_info.parent)
-                        .and_then(|node| node.get_child("holders"))
+                    if let Some(holders) =
+                        block_node(&devices, &backing_info.dir, backing, backing_info.parent)
+                            .and_then(|node| node.get_child("holders"))
                     {
                         holders.remove_symlink(name);
                     }
                 }
-                if let Some(slaves) = block_node(&virtual_block, name, previous.parent)
+                if let Some(slaves) = block_node(&devices, &previous.dir, name, previous.parent)
                     .and_then(|node| node.get_child("slaves"))
                 {
                     slaves.remove_symlink(backing);
@@ -1270,11 +1280,14 @@ pub fn refresh_block_devices() {
             }
         }
         if !same {
-            let parent = previous
-                .parent
-                .and_then(|name| virtual_block.get_child(name))
-                .unwrap_or_else(|| virtual_block.clone());
-            parent.remove_child(name);
+            let container = block_host::lookup(&devices, &previous.dir);
+            let parent = match previous.parent {
+                Some(disk) => container.and_then(|c| c.get_child(disk)),
+                None => container,
+            };
+            if let Some(parent) = parent {
+                parent.remove_child(name);
+            }
             class_block.remove_symlink(name);
             sys_block.remove_symlink(name);
         }
@@ -1283,6 +1296,7 @@ pub fn refresh_block_devices() {
         }
     }
 
+    block_host::materialize_controllers();
     // Device-mapper owns major 253 and its allocated minor. Other block
     // devices use major 259 and their current registry index, matching devfs.
     for dev in registered {
@@ -1316,20 +1330,39 @@ pub fn refresh_block_devices() {
             .unwrap_or_default();
 
         let disk = partition_parent(&dev);
-        let (parent, path) = match disk {
-            Some(disk) => (
-                get_or_create_child(&virtual_block, disk),
-                format!("{disk}/{name}"),
-            ),
-            None => (virtual_block.clone(), name.to_string()),
+        if disk.is_none() {
+            block_host::materialize(&dev);
+        }
+        let container = block_host::ensure(&devices, &current[name].dir);
+        let parent = match disk {
+            Some(disk) => get_or_create_child(&container, disk),
+            None => container,
         };
         let kobj = get_or_create_child(&parent, name);
-        let target = format!("../../devices/virtual/block/{path}");
+        let path = kobj.path();
         if disk.is_none() {
-            sys_block.add_symlink(name, format!("../devices/virtual/block/{name}"));
+            sys_block.add_symlink(name, block_host::rel_link(&sys_block.path(), &path));
         }
-        class_block.add_symlink(name, target.clone());
-        dev_block.add_symlink(format!("{major}:{minor}"), target);
+        class_block.add_symlink(name, block_host::rel_link(&class_block.path(), &path));
+        dev_block.add_symlink(
+            format!("{major}:{minor}"),
+            block_host::rel_link(&dev_block.path(), &path),
+        );
+        // A whole disk names the device it hangs off (`device_add` →
+        // `device_add_class_symlinks`); a virtual disk has none.
+        let host_device = disk
+            .is_none()
+            .then(|| placements.get(name).and_then(|p| p.device.clone()))
+            .flatten();
+        match &host_device {
+            Some(device) => kobj.add_symlink(
+                "device",
+                block_host::rel_link(&path, &format!("/sys/devices/{device}")),
+            ),
+            None => {
+                kobj.remove_symlink("device");
+            }
+        }
 
         // Linux reports size in 512-byte sectors for every logical block size.
         // Sysfs must not retain an open block handle: device-mapper counts
@@ -1395,21 +1428,14 @@ pub fn refresh_block_devices() {
                 "MAJOR={major}\nMINOR={minor}\nDEVNAME={name}\nDEVTYPE={devtype}\n{fs_identity}",
             ),
         );
-        kobj.add_symlink(
-            "subsystem",
-            if disk.is_some() {
-                "../../../../../class/block"
-            } else {
-                "../../../../class/block"
-            },
-        );
+        kobj.add_symlink("subsystem", block_host::rel_link(&path, "/sys/class/block"));
         // Hardware identity of a whole disk (NVMe namespace): the
         // attributes Linux `nvme_ns_id_attrs` exposes on the gendisk
         // (`wwid`, `nsid`, `eui`, `nguid`, `uuid`) and the controller's
         // `model` / `serial` / `firmware_rev` under `device/`. These — not
         // the enumeration-order name — identify the disk.
         if let (None, Some(id)) = (dev.parent, dev.identity.as_ref()) {
-            add_identity_attrs(&kobj, id);
+            add_identity_attrs(&kobj, id, host_device.is_none());
         }
     }
     for (&name, projection) in &current {
@@ -1422,28 +1448,21 @@ pub fn refresh_block_devices() {
         if Some(backing_info.id) != projection.backing_id {
             continue;
         }
-        let Some(mapped) = block_node(&virtual_block, name, projection.parent) else {
+        let Some(mapped) = block_node(&devices, &projection.dir, name, projection.parent) else {
             continue;
         };
-        let Some(backing_node) = block_node(&virtual_block, backing, backing_info.parent) else {
+        let Some(backing_node) =
+            block_node(&devices, &backing_info.dir, backing, backing_info.parent)
+        else {
             continue;
         };
-        get_or_create_child(&mapped, "slaves").add_symlink(
+        let slaves = get_or_create_child(&mapped, "slaves");
+        slaves.add_symlink(
             backing,
-            format!("../../{}", block_path(backing, backing_info.parent)),
+            block_host::rel_link(&slaves.path(), &backing_node.path()),
         );
-        get_or_create_child(&backing_node, "holders").add_symlink(
-            name,
-            format!(
-                "{}{}",
-                if backing_info.parent.is_some() {
-                    "../../../"
-                } else {
-                    "../../"
-                },
-                block_path(name, projection.parent)
-            ),
-        );
+        let holders = get_or_create_child(&backing_node, "holders");
+        holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
     }
     let live: Vec<_> = current.values().map(|projection| projection.id).collect();
     block_queue::prune(&live);
@@ -1515,7 +1534,9 @@ fn add_block_stacking_dirs(node: &Arc<Kobject>, is_partition: bool) {
     }
 }
 
-fn add_identity_attrs(node: &Arc<Kobject>, id: &Arc<narf_block::DiskIdentity>) {
+/// `device_dir`: no physical parent carries the controller strings, so
+/// they go in a `device/` directory of the disk itself.
+fn add_identity_attrs(node: &Arc<Kobject>, id: &Arc<narf_block::DiskIdentity>, device_dir: bool) {
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
@@ -1542,7 +1563,7 @@ fn add_identity_attrs(node: &Arc<Kobject>, id: &Arc<narf_block::DiskIdentity>) {
         ("serial", &id.serial),
         ("firmware_rev", &id.firmware),
     ] {
-        if !value.is_empty() {
+        if device_dir && !value.is_empty() {
             let v = format!("{value}\n");
             let device = get_or_create_child(node, "device");
             kobject_add_attr(&device, attr, move || v.clone());
@@ -2136,17 +2157,14 @@ pub fn emit_block_device_add_events() -> usize {
 static BLOCK_ADDS_EMITTED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// The canonical `/sys/devices/virtual/block/...` kobject of `entry`.
+/// The canonical `/sys/devices/...` kobject of `entry`.
 fn block_kobject(entry: &narf_block::RegisteredBlockDevice) -> Option<Arc<Kobject>> {
-    let virtual_block = get_root()
-        .get_child("devices")?
-        .get_child("virtual")?
-        .get_child("block")?;
-    let parent = match partition_parent(entry) {
-        Some(disk) => virtual_block.get_child(disk)?,
-        None => virtual_block,
-    };
-    parent.get_child(entry.name)
+    let dir = BLOCK_PUBLICATION
+        .lock()
+        .get(entry.name)
+        .map(|projection| projection.dir.clone())?;
+    let devices = get_root().get_child("devices")?;
+    block_node(&devices, &dir, entry.name, partition_parent(entry))
 }
 
 /// Linux `do_resume` → `dm_kobject_uevent(md, KOBJ_CHANGE, cookie)`: the

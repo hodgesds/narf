@@ -29,6 +29,11 @@ use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, 
 
 use super::admin::AdminSqe;
 
+/// Char major of `/dev/nvme<C>`. Linux allocates the `nvme` major
+/// dynamically; NARF uses a stable one from the LOCAL/EXPERIMENTAL range,
+/// with the controller instance as the minor.
+pub const NVME_CHAR_MAJOR: u32 = 240;
+
 // ── ioctl numbers (uapi/linux/nvme_ioctl.h, magic 'N' = 0x4E) ─────────
 
 /// `_IO('N', 0x40)` — return the namespace id of the opened handle.
@@ -249,7 +254,7 @@ impl FileOps for NvmeCharDev {
     /// range (240) with the controller instance as the minor. smartctl
     /// keys off the path, not the exact dev_t.
     fn rdev(&self) -> u64 {
-        (240u64 << 8) | (self.instance as u64 & 0xFF)
+        (u64::from(NVME_CHAR_MAJOR) << 8) | (self.instance as u64 & 0xFF)
     }
 
     fn ioctl_user<'a>(

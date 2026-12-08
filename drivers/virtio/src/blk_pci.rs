@@ -920,6 +920,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         Ok(d) => d,
         Err(_) => return Err(narf_bus::ProbeError::BadDevice),
     };
+    // What `bring_up` wrote to the driver-feature registers.
+    let negotiated = (1u64 << VIRTIO_F_VERSION_1)
+        | if dev.flush_supported() {
+            1u64 << VIRTIO_BLK_F_FLUSH
+        } else {
+            0
+        };
+    STATUS_REG.store(dev.common.addr(CC_DEVICE_STATUS), Ordering::Release);
     // MSI-X-driven completions (Linux `virtblk_probe` → `init_vq` with
     // per-queue vectors); the polled path remains the fallback.
     // SAFETY: caller-authority over the device, exclusive before install.
@@ -934,6 +942,29 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             dev: core::cell::UnsafeCell::new(dev),
         }));
     *CONTROLLER.lock() = Some(slot);
+    // The disk's sysfs parent, `<pci>/virtio<N>` (Linux
+    // `register_virtio_device`), named before the disk registers.
+    if let narf_bus::BusAddr::Pcie(pci) = device.addr {
+        use narf_filesystem::sysfs::block_host::{self, DiskHost, VirtioDevice};
+        let did = u32::from(device.id.device);
+        block_host::set_disk_host(
+            "vblk0",
+            DiskHost::Virtio(VirtioDevice {
+                pci,
+                index: block_host::alloc_virtio_index(),
+                // `virtio_pci_modern_probe`: a modern function's id is
+                // offset from 0x1040, a transitional one's is its
+                // subsystem id; the vendor is the subsystem vendor.
+                device: did
+                    .checked_sub(0x1040)
+                    .unwrap_or(u32::from(device.id.subsystem_id)),
+                vendor: u32::from(device.id.subsystem_vendor),
+                driver: "virtio_blk",
+                features: [negotiated, 0],
+                status: sysfs_status,
+            }),
+        );
+    }
     // Register against the unified block-device registry.
     let parent = alloc::sync::Arc::new(VirtioBlkBlockSync)
         as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
@@ -952,6 +983,20 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         domain: narf_drivers::BoundKind::Block.default_domain(),
     });
     Ok(())
+}
+
+/// Kernel VA of the installed device's `device_status` register (0 before
+/// probe), for sysfs `virtio<N>/status`.
+static STATUS_REG: AtomicU64 = AtomicU64::new(0);
+
+/// Live `device_status` of the installed device (Linux `vp_get_status`).
+fn sysfs_status() -> u8 {
+    match STATUS_REG.load(Ordering::Acquire) {
+        0 => 0,
+        // SAFETY: the address of the common-config status byte of the
+        // device mapped at probe; the mapping and slot are never freed.
+        va => unsafe { narf_arch::mmio::read8(va) },
+    }
 }
 
 /// Register the driver with the bus-level match table.

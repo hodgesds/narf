@@ -994,6 +994,8 @@ pub struct IdentifyController {
     /// Maximum Data Transfer Size (byte 77): a power of two in units of
     /// the CAP.MPSMIN page; 0 = no limit.
     pub mdts: u8,
+    /// Controller ID (bytes 78..80).
+    pub cntlid: u16,
     /// Version (bytes 80..84), as the VS register encodes it.
     pub ver: u32,
     /// Number of Namespaces (bytes 516..520): the largest valid NSID.
@@ -4199,6 +4201,7 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
         fr,
         // SAFETY: byte 77 of the same 4 KiB page.
         mdts: unsafe { core::ptr::read_volatile(base.add(77)) },
+        cntlid: read_u16(78),
         // SAFETY: bytes 80..84 / 516..520 of the same 4 KiB page, 4-aligned.
         ver: unsafe { core::ptr::read_volatile(base.add(80) as *const u32) },
         // SAFETY: as above.
@@ -5801,6 +5804,24 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     }) else {
         return;
     };
+    // The controller's sysfs device (`<pci>/nvme/nvme<C>`, class `nvme`)
+    // goes up before its namespaces, which are placed under it.
+    if let narf_bus::BusAddr::Pcie(pci) = device.addr {
+        if let Some(id) = with_controller_at(instance, |c| c.identify().copied()).flatten() {
+            narf_filesystem::sysfs::block_host::publish_nvme_controller(
+                narf_filesystem::sysfs::block_host::NvmeController {
+                    instance,
+                    pci,
+                    model: id.mn,
+                    serial: id.sn,
+                    firmware_rev: id.fr,
+                    cntlid: id.cntlid,
+                    devt: (chardev::NVME_CHAR_MAJOR, instance & 0xff),
+                    state: sysfs_state,
+                },
+            );
+        }
+    }
     let names = ns::register_namespaces(&ident, &namespaces, |nsid| {
         alloc::sync::Arc::new(NvmeNamespaceBlock::new(instance, nsid))
             as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
@@ -5873,6 +5894,21 @@ fn withdraw_controller_publications(instance: u32) {
         }
     }
     narf_filesystem::devfs::unregister_nvme_controller(instance);
+    narf_filesystem::sysfs::block_host::unpublish_nvme_controller(instance);
+}
+
+/// Controller `instance`'s Linux `nvme_ctrl_state` name for sysfs, read
+/// without the request gate: `deleting` once removal began, `live` while
+/// the gate-free I/O path is published, else `dead` — a controller whose
+/// command timed out (or that suspend tore down) takes no I/O until
+/// recovery or resume rebuilds it.
+fn sysfs_state(instance: u32) -> &'static str {
+    match slot_of(instance) {
+        None => "deleting",
+        Some(slot) if slot.removed.load(Ordering::Acquire) => "deleting",
+        Some(slot) if slot.io_path().is_some() => "live",
+        Some(_) => "dead",
+    }
 }
 
 /// Recover installed controller `instance` after it was marked

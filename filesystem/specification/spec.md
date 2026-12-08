@@ -2390,7 +2390,21 @@ under `/sys/devices`, with class and character-device discovery symlinks,
 writable uevents, and physical PCI parent links where applicable. Registry
 teardown removes these links and the canonical card subtree; `Kobject::remove_symlink`
 supports discovery-link removal alongside `remove_child`.
-Each disk has a canonical kobject at `/sys/devices/virtual/block/<disk>`.
+Each whole disk has a canonical kobject under the device it hangs off, which
+its driver names before registering it (`sysfs::block_host`): an NVMe
+namespace under its controller, `<pci>/nvme/nvme<C>/<disk>`
+(`publish_nvme_controller`; the controller is also `/sys/class/nvme/nvme<C>`
+with `dev`, `model`, `serial`, `firmware_rev`, `cntlid`, `transport`,
+`address` and a live `state`); a virtio-blk disk under its virtio device,
+`<pci>/virtio<N>/block/<disk>` (`device`, `vendor`, `features`, `status`,
+`modalias`, bus `virtio`); a SATA disk under libata's SCSI shape,
+`<pci>/ata<P>/host<H>/target<H>:0:0/<H>:0:0:0/block/<disk>` (the SCSI device
+carries `vendor`, `model`, `rev` and `type` from `ata_scsiop_inq_std`;
+`/sys/class/ata_port/ata<P>/port_no` and `/sys/class/scsi_host/host<H>/proc_name`
+serve udev `path_id` and lsblk `TRAN`). Such a disk's `device` link names
+that parent. Disks no driver places (device-mapper, decrypted views, test and
+USB disks) keep `/sys/devices/virtual/block/<disk>`. Every link is the
+relative path kernfs writes (`kernfs_get_target_path`).
 Numbered partitions with a registered parent appear beneath that disk.
 `/sys/block` links to disks, and `/sys/class/block` links to disks and partitions. Each view provides a Linux `stat` file with the same 17
 counters as `/proc/diskstats`, including 512-byte sectors and milliseconds

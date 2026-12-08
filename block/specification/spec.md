@@ -303,7 +303,9 @@ pub fn registry::format_uuid_bytes(&[u8; 16]) -> String;
 `DevFs` adds `/dev/disk/by-id` (`nvme-<model>_<serial>`,
 `nvme-<model>_<serial>_<nsid>`, `nvme-<wwid>`) and `/dev/disk/by-path`
 (`pci-<bdf>-nvme-<nsid>`), `-part<N>` for partitions; sysfs exposes `wwid`,
-`nsid`, `eui`, `nguid`, `uuid` and `device/{model,serial,firmware_rev}`.
+`nsid`, `eui`, `nguid`, `uuid` and `device/{model,serial,firmware_rev}` (the
+`device` link to the published controller, `narf_filesystem::sysfs::block_host`,
+or a directory of the disk when no driver published one).
 
 **Topology.** `BlockDeviceSync::topology() -> BlockTopology` reports the
 medium's Linux `queue_limits` hints that userspace reads from

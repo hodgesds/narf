@@ -617,7 +617,7 @@ pub(super) fn add_partition_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDe
 /// A disk whose identify data reports a 4 KiB physical sector behind
 /// 512-byte logical blocks, rotation and a 1024-sector TRIM reach.
 #[derive(Debug)]
-struct TopoDisk;
+pub(super) struct TopoDisk;
 
 impl BlockDeviceSync for TopoDisk {
     fn lba_size(&self) -> u32 {
