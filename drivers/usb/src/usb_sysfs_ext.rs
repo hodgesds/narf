@@ -183,8 +183,14 @@ pub(crate) fn publish_device(k: &Arc<Kobject>, dev: &Arc<UsbDev>) {
 
 /// The extra attributes of root hub `hub` on its kobject `k`.
 pub(crate) fn publish_root_hub(k: &Arc<Kobject>, hub: &RootHub) {
-    // The root hub's one configuration (`root_hub_descriptors`).
-    kobject_add_attr(k, "bmAttributes", || String::from("e0\n"));
+    // The root hub's one configuration (`root_hub_descriptors`), nothing
+    // while it is unconfigured.
+    let busnum = hub.busnum;
+    kobject_add_attr(k, "bmAttributes", move || {
+        crate::usb_intf::root_hub(busnum)
+            .and_then(|(r, _)| r.active_config().map(|c| format!("{:2x}\n", c[7])))
+            .unwrap_or_default()
+    });
     add_quirk_attrs(k, (hub.controller, 0, u64::from(hub.busnum)));
     // A USB 2 root hub runs at high speed, so it cannot do LTM; a USB 3
     // one reports the controller's LTC capability in its BOS

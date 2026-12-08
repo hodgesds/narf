@@ -101,6 +101,11 @@ pub struct UsbDev {
     pub manufacturer: Option<String>,
     pub product: Option<String>,
     pub serial: Option<String>,
+    /// The configuration and interface strings (`iConfiguration`,
+    /// `iInterface` of every alternate setting) by string index, read at
+    /// enumeration unless `USB_QUIRK_CONFIG_INTF_STRINGS` (Linux caches
+    /// them in `usb_set_configuration` / `usb_create_sysfs_intf_files`).
+    pub strings: Vec<(u8, String)>,
     state: IrqSafeSpinLock<DevState>,
 }
 
@@ -152,14 +157,37 @@ impl UsbDev {
     /// Record that `SET_CONFIGURATION(value)` succeeded. Claims belong
     /// to the old configuration's interfaces and are dropped.
     pub fn set_config_value(&self, value: u8) {
-        let mut st = self.state.lock();
-        if st.config != value {
-            st.claims.clear();
+        let (changed, reset) = {
+            let mut st = self.state.lock();
+            let changed = st.config != value;
+            if changed {
+                st.claims.clear();
+            }
+            // SET_CONFIGURATION puts every interface at setting 0, even
+            // when the value is unchanged (`usb_reset_configuration`).
+            let reset: Vec<u8> = st.alts.drain(..).map(|(i, _)| i).collect();
+            st.config = value;
+            (changed, reset)
+        };
+        if changed {
+            // usb_set_configuration: the old configuration's interfaces go
+            // (`usb_disable_device`), and the new one's start with the
+            // bus's `interface_authorized_default`.
+            crate::usb_intf::unpublish_interfaces(self);
+            crate::usb_authorization::interfaces_created(self);
+        } else {
+            for iface in reset {
+                crate::usb_intf::alt_changed(self, iface);
+            }
         }
-        // SET_CONFIGURATION puts every interface at setting 0, even when
-        // the value is unchanged (`usb_reset_configuration`).
-        st.alts.clear();
-        st.config = value;
+    }
+
+    /// The string descriptor `index` read at enumeration.
+    pub fn string(&self, index: u8) -> Option<&str> {
+        self.strings
+            .iter()
+            .find(|(i, _)| *i == index && index != 0)
+            .map(|(_, s)| s.as_str())
     }
 
     /// Current alternate setting of `iface` (0 until SET_INTERFACE).
@@ -174,11 +202,16 @@ impl UsbDev {
 
     /// Record that `SET_INTERFACE(iface, alt)` succeeded.
     pub fn set_alt_setting(&self, iface: u8, alt: u8) {
-        let mut st = self.state.lock();
-        st.alts.retain(|(i, _)| *i != iface);
-        if alt != 0 {
-            st.alts.push((iface, alt));
+        {
+            let mut st = self.state.lock();
+            st.alts.retain(|(i, _)| *i != iface);
+            if alt != 0 {
+                st.alts.push((iface, alt));
+            }
         }
+        // usb_set_interface: the endpoint devices and the `interface`
+        // string follow the new setting.
+        crate::usb_intf::alt_changed(self, iface);
     }
 
     /// Whether this record is still the registered device (Linux
@@ -207,29 +240,62 @@ impl UsbDev {
     /// Claim `iface` for `owner` (`usb_driver_claim_interface`).
     /// `Err` carries the current holder when someone else has it.
     pub fn claim(&self, iface: u8, owner: Owner) -> Result<(), Owner> {
-        let mut st = self.state.lock();
-        if let Some((_, held)) = st.claims.iter().find(|(i, _)| *i == iface) {
-            return if *held == owner {
-                Ok(())
-            } else {
-                Err(held.clone())
-            };
+        {
+            let mut st = self.state.lock();
+            if let Some((_, held)) = st.claims.iter().find(|(i, _)| *i == iface) {
+                return if *held == owner {
+                    Ok(())
+                } else {
+                    Err(held.clone())
+                };
+            }
+            st.claims.push((iface, owner));
         }
-        st.claims.push((iface, owner));
+        crate::usb_intf::claims_changed(self);
         Ok(())
     }
 
     /// Release `iface` if `owner` holds it. Returns whether it did.
     pub fn release(&self, iface: u8, owner: &Owner) -> bool {
-        let mut st = self.state.lock();
-        let before = st.claims.len();
-        st.claims.retain(|(i, o)| !(*i == iface && o == owner));
-        st.claims.len() != before
+        let released = {
+            let mut st = self.state.lock();
+            let before = st.claims.len();
+            st.claims.retain(|(i, o)| !(*i == iface && o == owner));
+            st.claims.len() != before
+        };
+        if released {
+            crate::usb_intf::claims_changed(self);
+        }
+        released
     }
 
     /// Release everything `owner` holds.
     pub fn release_all(&self, owner: &Owner) {
         self.state.lock().claims.retain(|(_, o)| o != owner);
+        crate::usb_intf::claims_changed(self);
+    }
+
+    /// Release every interface a kernel driver holds (the class bindings
+    /// were torn down), keeping usbfs claims. Returns the interfaces
+    /// released.
+    pub fn release_drivers(&self, keep: impl Fn(u8, &Owner) -> bool) -> Vec<u8> {
+        let released: Vec<u8> = {
+            let mut st = self.state.lock();
+            let (gone, kept): (Vec<_>, Vec<_>) = core::mem::take(&mut st.claims)
+                .into_iter()
+                .partition(|(i, o)| matches!(o, Owner::Driver(_)) && !keep(*i, o));
+            st.claims = kept;
+            gone.into_iter().map(|(i, _)| i).collect()
+        };
+        if !released.is_empty() {
+            crate::usb_intf::claims_changed(self);
+        }
+        released
+    }
+
+    /// Every `(interface, owner)` claim.
+    pub fn claims(&self) -> Vec<(u8, Owner)> {
+        self.state.lock().claims.clone()
     }
 
     /// Who holds `iface`, if anyone.
@@ -403,6 +469,79 @@ pub fn root_hub_descriptors(hub: &RootHub) -> Vec<u8> {
     d
 }
 
+/// Every distinct non-zero `iConfiguration` (+6 of a configuration
+/// descriptor) and `iInterface` (+8 of every interface descriptor, all
+/// alternate settings) in `configs`.
+pub fn string_indexes(configs: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut add = |i: u8| {
+        if i != 0 && !out.contains(&i) {
+            out.push(i);
+        }
+    };
+    for c in configs {
+        if let Some(&i) = c.get(6) {
+            add(i);
+        }
+        let mut at = 0usize;
+        while at + 2 <= c.len() {
+            let len = usize::from(c[at]);
+            if len < 2 || at + len > c.len() {
+                break;
+            }
+            if c[at + 1] == 0x04 && len >= 9 {
+                add(c[at + 8]);
+            }
+            at += len;
+        }
+    }
+    out
+}
+
+/// The root hub's own `struct usb_device` as NARF publishes it, built
+/// from the descriptors [`root_hub_descriptors`] synthesizes and still
+/// unconfigured: [`crate::usb_intf`] configures it and binds `hub` to its
+/// interface (`register_root_hub` → `usb_new_device` → `hub_probe`). Not
+/// in the registry: usbfs and the supervisor know root hubs as
+/// [`RootHub`]; this record backs their interface, endpoint and port
+/// devices in sysfs. Keyed like the root hub's quirks: slot 0,
+/// generation = bus number.
+pub fn root_hub_record(hub: &RootHub) -> UsbDev {
+    let blob = root_hub_descriptors(hub);
+    let mut descriptor = [0u8; 18];
+    descriptor.copy_from_slice(&blob[..18]);
+    UsbDev {
+        controller: hub.controller,
+        slot: 0,
+        generation: u64::from(hub.busnum),
+        busnum: hub.busnum,
+        devnum: 1,
+        root_port: 0,
+        route: 0,
+        devpath: String::from("0"),
+        speed: if hub.usb3 {
+            PortSpeed::Super
+        } else {
+            PortSpeed::High
+        },
+        parent_slot: None,
+        descriptor,
+        configs: alloc::vec![blob[18..].to_vec()],
+        bos: None,
+        rx_lanes: 1,
+        tx_lanes: 1,
+        manufacturer: None,
+        product: None,
+        serial: None,
+        strings: Vec::new(),
+        state: IrqSafeSpinLock::new(DevState {
+            config: 0,
+            claims: Vec::new(),
+            alts: Vec::new(),
+        }),
+    }
+}
+
 // ── Device numbers ───────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -555,6 +694,14 @@ pub async fn register(
     let manufacturer = string(descriptor[14]).await;
     let product = string(descriptor[15]).await;
     let serial = string(descriptor[16]).await;
+    let mut strings = Vec::new();
+    if q & quirks::CONFIG_INTF_STRINGS == 0 {
+        for index in string_indexes(&configs) {
+            if let Some(s) = string(index).await {
+                strings.push((index, s));
+            }
+        }
+    }
     // usb_enumerate_device: usb_detect_interface_quirks once the
     // configurations are read.
     let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
@@ -579,6 +726,7 @@ pub async fn register(
         manufacturer,
         product,
         serial,
+        strings,
         state: IrqSafeSpinLock::new(DevState {
             config: 0,
             claims: Vec::new(),
@@ -678,6 +826,7 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         manufacturer: None,
         product: None,
         serial: None,
+        strings: Vec::new(),
         state: IrqSafeSpinLock::new(DevState {
             config: spec.config,
             claims: Vec::new(),
@@ -689,7 +838,13 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
 /// Build and register a record from `spec`.
 #[doc(hidden)]
 pub fn __insert_for_test(spec: UsbDevSpec) -> Arc<UsbDev> {
-    let dev = Arc::new(__spec_for_test(spec));
+    __insert_dev_for_test(__spec_for_test(spec))
+}
+
+/// Register `dev` (a [`__spec_for_test`] record the caller adjusted).
+#[doc(hidden)]
+pub fn __insert_dev_for_test(dev: UsbDev) -> Arc<UsbDev> {
+    let dev = Arc::new(dev);
     DEVICES.lock().push(dev.clone());
     dev
 }

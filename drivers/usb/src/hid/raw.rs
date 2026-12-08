@@ -394,6 +394,8 @@ pub enum RawError {
     NotHid,
     /// Another owner holds the interface.
     Claimed,
+    /// The interface is not authorized (`usb_probe_interface`).
+    Unauthorized,
     /// A control or endpoint operation failed.
     Transfer(XhciError),
 }
@@ -409,6 +411,9 @@ pub async fn bind_interface(
     offset: usize,
 ) -> Result<Arc<HidDevice>, RawError> {
     let hi = parse_interface(cfg, offset).ok_or(RawError::NotHid)?;
+    if !crate::usb_authorization::interface_authorized(usb, hi.number) {
+        return Err(RawError::Unauthorized);
+    }
     if hi.report_len == 0 || usize::from(hi.report_len) > hid_device::HID_MAX_DESCRIPTOR_SIZE {
         return Err(RawError::NotHid);
     }
@@ -723,6 +728,13 @@ pub fn hub_ports(controller: u8) -> Vec<(u8, u8)> {
 
 /// Whether `(controller, slot)` has a raw-bound interface (the idle
 /// suspend pass keeps such devices awake).
+/// Whether raw HID drives interface `iface` of `(controller, slot)`.
+pub fn binds_interface(controller: u8, slot: u8, iface: u8) -> bool {
+    RAW.lock()
+        .iter()
+        .any(|b| b.controller == controller && b.slot == slot && b.iface == iface)
+}
+
 pub fn has_binding(controller: u8, slot: u8) -> bool {
     RAW.lock()
         .iter()
