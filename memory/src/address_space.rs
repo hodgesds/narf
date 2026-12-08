@@ -3485,6 +3485,23 @@ impl AddressSpace {
         }
     }
 
+    /// Test-only: give up this address space's lifetime PCID/ASID and run it
+    /// on the tag-0 flushing fallback, the context `allocate_process_context`
+    /// hands out on tag exhaustion and to every address space on a machine
+    /// without PCIDE+INVPCID. Lets SMP cases cover that path where process
+    /// PCIDs are available.
+    ///
+    /// # Safety
+    /// No CPU may have activated this address space yet.
+    #[doc(hidden)]
+    pub unsafe fn __test_use_flushing_context(&mut self) {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            crate::asid_alloc::release_process_context(self.context_tag);
+            self.context_tag = crate::asid_alloc::DomainTag::RESERVED;
+        }
+    }
+
     /// `membarrier(2)` registration state for this address space — Linux's
     /// `atomic_read(&mm->membarrier_state)`.
     ///

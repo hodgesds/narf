@@ -541,10 +541,14 @@ pub unsafe fn shoot_range_mask(va: u64, pages: u64, tag: u16, target_mask: u64) 
 /// PCID has been rolled over and every peer's view of that tag
 /// must be flushed.
 ///
+/// Tag 0 is not a PCID but the flushing fallback every address space uses
+/// without PCIDE+INVPCID (and on tag exhaustion). Its translations are the
+/// untagged context-0 entries, which no single-context request can name, so
+/// a tag-0 request is delivered as a full non-global flush instead.
+///
 /// # Safety
 /// Same preconditions as `shoot_range` (x2APIC online, vector
-/// installed). `tag` must be a non-zero PCID (0 is the no-PCID
-/// sentinel and would just be a no-op in the handler).
+/// installed).
 pub unsafe fn shoot_tag_only(tag: u16) {
     // SAFETY: caller contract; the targeted helper narrows the mask.
     unsafe {
@@ -559,6 +563,14 @@ pub unsafe fn shoot_tag_only(tag: u16) {
 /// Same preconditions as [`shoot_tag_only`].
 pub unsafe fn shoot_tag_only_mask(tag: u16, target_mask: u64) {
     if tag == 0 {
+        // A tag-wide flush of a flushing-fallback address space (an mm
+        // without its own PCID) must still reach every target: the munmap,
+        // mprotect, fork and deferred-flush callers free or reuse frames as
+        // soon as this returns. Linux `flush_tlb_func` handles TLB_FLUSH_ALL
+        // for such an mm with `flush_tlb_local()` (a full non-global flush).
+        // SAFETY: caller contract; the non-canonical sentinel selects the
+        // full non-global flush in `apply_request`.
+        unsafe { shoot_full_mask(target_mask) };
         return;
     }
     // SAFETY: caller contract; (va=0, tag!=0) selects single-context flush.

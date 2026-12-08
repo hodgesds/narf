@@ -641,6 +641,122 @@ fn smoke_tlb_concurrent_unmap_access_race() -> TestResult {
 }
 kernel_test_in!("interrupts/tlb_smp", smoke_tlb_concurrent_unmap_access_race);
 
+/// Shared shape of the cases below: the peer loads `space`, reads `va`
+/// (caching its translation) and must see `first`, then waits while the boot
+/// CPU runs `mutate`, and reads `va` again. Returns the second read, or
+/// `u64::MAX` when it faulted.
+///
+/// The peer keeps interrupts masked from the first read to the second and
+/// services shootdowns by polling, so the only invalidation it performs in
+/// between is one the boot CPU's shootdown asked for. With interrupts open,
+/// QEMU's TCG dropped the peer's soft TLB on its own often enough that these
+/// cases passed with the missed shootdown present.
+fn peer_reread(
+    space: &Arc<AddressSpace>,
+    cpu: usize,
+    va: u64,
+    first: u64,
+    mutate: impl FnOnce() -> bool,
+) -> Result<u64, &'static str> {
+    PHASE.store(0, Ordering::SeqCst);
+    PEER_SAW.store(0, Ordering::SeqCst);
+    PEER_DONE.store(false, Ordering::SeqCst);
+    let a = space.clone();
+    narf_scheduler::spawn_with_spec(
+        async move {
+            let Some(saved) = enter_space(&a) else {
+                PEER_DONE.store(true, Ordering::SeqCst);
+                return;
+            };
+            narf_lib::sync::without_interrupts(|| {
+                let seen = read_word(va);
+                PHASE.store(if seen == first { 1 } else { 9 }, Ordering::SeqCst);
+                let _ = wait_for(2_000_000_000, || {
+                    // SAFETY: CPL=0; consumes only this CPU's pending requests.
+                    unsafe { crate::x86_64::ipi::poll_pending_shootdown() };
+                    narf_lib::smp::service_pending_barriers();
+                    PHASE.load(Ordering::SeqCst) == 2
+                });
+                PEER_SAW.store(try_read_word(va).unwrap_or(u64::MAX), Ordering::SeqCst);
+            });
+            leave_space(saved);
+            PEER_DONE.store(true, Ordering::SeqCst);
+        },
+        pinned(cpu),
+    );
+    if !wait_for(1_000_000_000, || PHASE.load(Ordering::SeqCst) != 0) {
+        return Err("the peer never loaded the address space");
+    }
+    let mutated = PHASE.load(Ordering::SeqCst) == 1 && mutate();
+    PHASE.store(2, Ordering::SeqCst);
+    let done = wait_for(2_000_000_000, || PEER_DONE.load(Ordering::SeqCst));
+    if !mutated || !done {
+        return Err("the test could not drive both CPUs through the change");
+    }
+    Ok(PEER_SAW.load(Ordering::SeqCst))
+}
+
+/// Pages in the region the wide munmap below retires: past the 512-page
+/// ranged ceiling, so its invalidation is tag-wide.
+const WIDE_PAGES: usize = 600;
+
+/// A tag-wide invalidation of an address space on the tag-0 flushing
+/// fallback (every address space on a machine without PCIDE+INVPCID, and
+/// any address space after tag exhaustion) must reach a peer running it.
+/// Before the fix the IPI fan-out dropped every tag-0 tag-wide request, so
+/// after the munmap returned the peer still read the unmapped (and freed)
+/// frame instead of faulting.
+fn smoke_tlb_wide_unmap_seen_by_flushing_context_peer() -> TestResult {
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    // SAFETY: builds a fresh user root sharing the kernel half.
+    let Ok(mut space) = (unsafe { AddressSpace::new_for_user() }) else {
+        return TestResult::Skip("could not build a test address space");
+    };
+    // SAFETY: no CPU has activated `space` yet.
+    unsafe { space.__test_use_flushing_context() };
+    let Some(old) = frame_with(1) else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let mut phys = alloc::vec![PhysAddr::new(0); WIDE_PAGES];
+    phys[0] = old;
+    if space
+        .map_region(Region {
+            base: VirtAddr::new(USER_VA),
+            len: (WIDE_PAGES as u64) << 12,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: phys.into(),
+        })
+        .is_err()
+        // SAFETY: fresh user root built by `new_for_user`.
+        || unsafe { space.materialize() }.is_err()
+    {
+        return TestResult::Fail("could not map the wide region");
+    }
+    let space = Arc::new(space);
+    let saw = match peer_reread(&space, cpu, USER_VA, 1, || {
+        space.unmap_region(VirtAddr::new(USER_VA)).is_ok()
+    }) {
+        Ok(saw) => saw,
+        Err(why) => return TestResult::Fail(why),
+    };
+    report(format_args!(
+        "wide unmap: cpu{cpu} tag {} read {saw:#x} after the munmap",
+        space.translation_tag()
+    ));
+    if saw != u64::MAX {
+        return TestResult::Fail(
+            "a peer kept a tag-0 translation past a tag-wide munmap shootdown",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_wide_unmap_seen_by_flushing_context_peer
+);
+
 static KVA: AtomicU64 = AtomicU64::new(0);
 
 /// A kernel (vmalloc) mapping the peer cached while running one address

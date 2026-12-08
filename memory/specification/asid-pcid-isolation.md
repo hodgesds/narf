@@ -204,7 +204,11 @@ narrows `mm_cpumask` with `tlb_gen`:
     is the owner can hold its entries; `shootdown_owned` targets exactly
     those. It is used only while the entry assembly's PCIDE gate is clear,
     because with it set the trap entry and `kernel_switch` can restore a
-    tag-0 root outside `activate`.
+    tag-0 root outside `activate`. A tag-wide request for a tag-0 owner has
+    no single context to name, so every target receives a full non-global
+    flush (INVPCID type 3, or a CR3 reload without PCIDE), as Linux
+    `flush_tlb_func` runs `flush_tlb_local()` for an mm without a PCID. It
+    is never dropped: the caller frees or reuses frames once it returns.
   * Domain tags are always interrupted, never deferred.
 
 ### 4.2 API

@@ -155,6 +155,8 @@ pub unsafe fn ipi::shoot_range_mask(
     tag: u16,
     target_cpus: u64,
 );
+/// Single-context (INVPCID type 1) flush of `tag` on every target. Tag 0, the
+/// flushing fallback, is delivered as `shoot_full_mask`.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn ipi::shoot_tag_only_mask(tag: u16, target_cpus: u64);
 #[cfg(target_arch = "x86_64")]
