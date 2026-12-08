@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Related Linux sources (v7.1-rc5):
+// - fs/fat/file.c (fat_file_fsync: write back, then blkdev_issue_flush)
+//   https://github.com/torvalds/linux/blob/v7.1-rc5/fs/fat/file.c
+// - fs/fat/inode.c (fat_fill_super, fat_statfs)
+//   https://github.com/torvalds/linux/blob/v7.1-rc5/fs/fat/inode.c
 
 //! FAT Volume management.
 //!
-//! Clean-room implementation. Volume layout, BPB / FAT region math,
-//! cluster-to-LBA mapping, FSInfo accounting, and the cluster-chain
-//! allocator/free routines are all derived strictly from the public
-//! references below — no GPL fs/fat/* (Linux) or LGPL FatFs sources
-//! were consulted while writing this file.
+//! Volume layout, BPB / FAT region math and cluster-to-LBA mapping are
+//! derived from the public references below. The FAT entry cache, the
+//! allocator, FSInfo accounting and sync follow Linux's `fs/fat` structure
+//! (see `fatent.rs` and the header above); no LGPL FatFs source was
+//! consulted.
 //!
 //! References:
 //! - Microsoft FAT File System Specification (FATGEN v1.03), §3 (BPB),
@@ -22,10 +27,9 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_block::{BlockDevice, BlockOp, BlockRequest, QosHint};
+use narf_block::{BlockDevice, BlockError, BlockOp, BlockRequest, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::{DirOps, FsError, FsInstance};
@@ -34,8 +38,20 @@ use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::bpb::{Bpb, Fat32ExtBpb};
+use super::fatent::FatState;
 use super::fsinfo::FsInfo;
 use super::FatVersion;
+
+/// Bytes of the per-volume DMA buffer, the largest single data or FAT
+/// request. Physically contiguous clusters are read and written as one
+/// request up to this size; the block device splits further at its own
+/// transfer limit (NVMe at MDTS). A device that refuses a multi-sector
+/// request makes the volume fall back to one sector per request.
+///
+/// LINUX-GAP: Linux sizes requests from the queue limits
+/// (`bio_split_to_limits`); `BlockDevice` carries no limits, so this is a
+/// fixed bound matching the default readahead window's 128 KiB.
+const FAT_IO_BYTES: usize = 128 * 1024;
 
 /// Cap → DmaBuffer pair owned by a FatVolume. The cap is minted
 /// once at `mount()` via `narf_io::register_with_cap` and is the
@@ -52,9 +68,10 @@ struct VolumeIo {
     /// `capabilities::Cap::derive` for the contract).
     cap: Cap<DmaBuffer, Write>,
     /// Device logical block size and usable whole-sector space in the DMA
-    /// buffer. Some devices accept only one sector per request.
+    /// buffer. Some devices accept only one sector per request; the first
+    /// refusal of a larger one lowers this to one sector.
     lbs: usize,
-    max_write_bytes: usize,
+    max_io_bytes: usize,
 }
 
 impl VolumeIo {
@@ -74,7 +91,6 @@ pub struct FatVolume<B: BlockDevice> {
     pub device: Arc<B>,
     pub bpb: Bpb,
     pub fat32_ext: Option<Fat32ExtBpb>,
-    pub fsinfo: IrqSafeSpinLock<Option<FsInfo>>,
     pub version: FatVersion,
     pub domain: DomainId,
     pub self_weak: Weak<FatVolume<B>>,
@@ -94,9 +110,9 @@ pub struct FatVolume<B: BlockDevice> {
     /// state lock only in block scope and release it before any
     /// await (`node.rs`), the VFS dispatches `FileOps::read` /
     /// `write` with no volume lock, and `BlockDevice::submit`
-    /// carries no serialisation contract. Callers that only need
-    /// `lbs` (`next_cluster` / `update_fat_entry` / `flush_fsinfo`)
-    /// take the lock briefly and release it before any await. Same
+    /// carries no serialisation contract. Callers that only need the
+    /// request bound (`max_io_bytes`) take the lock briefly and release
+    /// it before any await. Same
     /// shape as squashfs `read_exact_from` and the minix fix
     /// (#1979).
     io: Mutex<VolumeIo>,
@@ -120,7 +136,8 @@ pub struct FatVolume<B: BlockDevice> {
     /// six read-modify-write sites (`FatNode::write`'s
     /// partial-sector branch, `extend_chain_and_zero`'s partial
     /// edge sectors, `sync_metadata`, `tombstone_slot`,
-    /// `write_dir_slots`, and `update_fat_entry`), which then
+    /// `write_dir_slots`, and the FSInfo update in
+    /// `flush_fsinfo`), which then
     /// take `io` inside `read_sector` / `write_sector`; `io` is
     /// never held while acquiring the RMW lock (the `lbs` reads
     /// release it before the RMW lock is taken, and the sector
@@ -135,8 +152,16 @@ pub struct FatVolume<B: BlockDevice> {
     /// observes either the pre- or the post-write sector, both
     /// valid linearisable snapshots.
     pub(crate) rmw: Mutex<()>,
+    /// The FAT sector cache and allocator state (`fatent.rs`), Linux's
+    /// `lock_fat`. Every FAT entry read or change goes through it, so FAT
+    /// entry read-modify-writes are serialised here rather than by `rmw`.
+    /// Lock order: `fat` before `io` (a cache miss or write-back does
+    /// sector I/O while holding `fat`); `fat` and `rmw` are never held
+    /// together.
+    pub(crate) fat: Mutex<FatState>,
     /// Invalidates file-position hints when an existing cluster mapping may
-    /// change. Writers advance this under the sector I/O lock before submit.
+    /// change. Advanced under the `fat` mutex when a FAT entry changes
+    /// (`FatVolume::ent_put`).
     chain_generation: AtomicU64,
     /// The superblock's `st_dev`, allocated at mount.
     pub dev: u64,
@@ -175,11 +200,6 @@ pub struct FatVolume<B: BlockDevice> {
     /// [`EntryLocator`]). Weak for the same reason as `mmap_anchors`:
     /// a file no open node references gives its locator up.
     entry_locators: IrqSafeSpinLock<BTreeMap<u64, Weak<EntryLocator>>>,
-    /// `sbi->free_clusters` once `free_clus_valid`: the free clusters
-    /// [`FatVolume::count_free_clusters`] found, `None` until a statfs counts
-    /// them and again after any FAT entry changes. The first word is bumped
-    /// on every change, so a count that raced one is not kept.
-    free_clusters: IrqSafeSpinLock<(u64, Option<u32>)>,
 }
 
 /// Boot-global source of generation epochs (#732). A generation is
@@ -324,14 +344,17 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         opts: crate::mount_opts::FatOpts,
     ) -> Result<Arc<Self>, FsError> {
         let lbs = device.logical_block_size() as usize;
-        let buffer = alloc_coherent(lbs, domain)
+        // One buffer of `FAT_IO_BYTES`, or one sector when that much
+        // contiguous DMA memory is not to be had.
+        let buffer = alloc_coherent(FAT_IO_BYTES.max(lbs), domain)
+            .or_else(|_| alloc_coherent(lbs, domain))
             .map_err(|_| FsError::Io(narf_block::BlockError::IOError))?;
-        let max_write_bytes = buffer.len() / lbs * lbs;
+        let max_io_bytes = buffer.len() / lbs * lbs;
         let cap = register_with_cap(buffer);
         let io = VolumeIo {
             cap,
             lbs,
-            max_write_bytes,
+            max_io_bytes,
         };
 
         // BPB — sector 0.
@@ -387,16 +410,30 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             }
         }
 
+        let total_clusters = {
+            let root_dir_sectors =
+                (u32::from(bpb.root_ent_cnt) * 32).div_ceil(u32::from(bpb.bytes_per_sec));
+            let fat_sz = bpb.fat_size(fat32_ext.as_ref());
+            let meta =
+                u32::from(bpb.rsvd_sec_cnt) + u32::from(bpb.num_fats) * fat_sz + root_dir_sectors;
+            bpb.total_sectors().saturating_sub(meta) / u32::from(bpb.sec_per_clus).max(1)
+        };
+        let fat = FatState::new(
+            lbs,
+            total_clusters + super::fatent::FAT_START_ENT,
+            fsinfo.map(|info: FsInfo| (info.free_count, info.nxt_free)),
+        );
+
         Ok(Arc::new_cyclic(|self_weak| FatVolume {
             device,
             bpb,
             fat32_ext,
-            fsinfo: IrqSafeSpinLock::new(fsinfo),
             version,
             domain,
             self_weak: self_weak.clone(),
             io: Mutex::new(io),
             rmw: Mutex::new(()),
+            fat: Mutex::new(fat),
             chain_generation: AtomicU64::new(0),
             dev: narf_filesystem::inode_id::alloc_anon_dev(),
             tz_offset_secs: opts.tz_offset_secs,
@@ -404,7 +441,6 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             entry_locators: IrqSafeSpinLock::new(BTreeMap::new()),
-            free_clusters: IrqSafeSpinLock::new((0, None)),
         }))
     }
 
@@ -565,97 +601,203 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// here.
     pub async fn read_sector(&self, lba: u64, dst: &mut [u8]) -> Result<(), FsError> {
         let io = self.io.lock().await;
-        let lbs = io.lbs;
-        if dst.len() != lbs {
-            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        if dst.len() != io.lbs {
+            return Err(FsError::Io(BlockError::InvalidRange));
         }
-        let cap = io.cap;
-        let req = BlockRequest {
-            op: BlockOp::Read,
-            lba,
-            blocks: 1,
-            buffer: cap
-                .derive::<Read>()
-                .map_err(|_| FsError::Io(narf_block::BlockError::PermissionDenied))?,
-            qos: QosHint::Latency,
-            user_tag: 0,
-        };
-        let completion = self.device.submit(req).await;
-        completion.result.map_err(FsError::Io)?;
-
-        let buf = io
-            .buffer()
-            .ok_or(FsError::Io(narf_block::BlockError::PermissionDenied))?;
-        // SAFETY: the mutex is held across submit + copy, so no
-        // other sector op can stage through the shared scratch
-        // buffer while this copy runs; the registry holds the only
-        // `Arc<DmaBuffer>` outside this clone. Identity-mapped phys
-        // backs the read.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let src = unsafe { core::slice::from_raw_parts(buf.as_ptr(), lbs) };
-        dst.copy_from_slice(src);
-        Ok(())
+        self.submit_read_locked(&io, lba, 1).await?;
+        Self::copy_out_locked(&io, 0, dst)
     }
 
-    /// Issue a one-sector FUA write from `src`. Same length contract
-    /// as [`read_sector`].
+    /// Issue a one-sector write from `src`. Same length contract as
+    /// [`read_sector`]. An ordinary write: it is durable once a later
+    /// [`Self::sync`] has flushed the device cache.
     ///
     /// Same window as `read_sector`, mirrored: the stage-in and the
     /// submit must be one critical section under the async mutex, or
     /// a concurrent read's submit overwrites the staged bytes before
     /// this op's DMA runs (#1988).
+    ///
+    /// The FAT itself is written only through the FAT cache
+    /// (`writeback_fat`). A raw write into the primary FAT still
+    /// invalidates saved chain positions, but the cache does not see it.
     pub async fn write_sector(&self, lba: u64, src: &[u8]) -> Result<(), FsError> {
-        self.submit_sector_write(lba, src, None).await
+        let io = self.io.lock().await;
+        if src.len() != io.lbs {
+            return Err(FsError::Io(BlockError::InvalidRange));
+        }
+        let start = u64::from(self.bpb.rsvd_sec_cnt);
+        let end = start + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
+        if (start..end).contains(&lba) {
+            self.invalidate_chain_positions();
+        }
+        self.submit_write_locked(&io, lba, src).await
     }
 
     pub(crate) fn chain_generation(&self) -> u64 {
         self.chain_generation.load(Ordering::Acquire)
     }
 
-    /// Write a prefix of a cluster's aligned file data. The DMA allocator
-    /// rounds even a 512-byte buffer up to a page. Use that space without
-    /// increasing the mount's memory requirement.
+    /// Invalidate every saved chain position (`ChainPosition`).
+    pub(crate) fn invalidate_chain_positions(&self) {
+        self.chain_generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// The largest request, in bytes, the volume currently issues.
+    pub(crate) async fn max_io_bytes(&self) -> usize {
+        self.io.lock().await.max_io_bytes
+    }
+
+    /// Whether `[lba, lba + sectors)` lies in the data region.
+    fn data_range(&self, lba: u64, sectors: usize) -> bool {
+        let end = lba.checked_add(sectors as u64);
+        lba >= u64::from(self.first_data_sector())
+            && end.is_some_and(|end| end <= u64::from(self.bpb.total_sectors()))
+    }
+
+    /// Write file data: a prefix of `src` (whole sectors) starting at `lba`,
+    /// as much as one request carries. Returns the bytes written. Callers
+    /// pass only physically contiguous sectors, so one request may span
+    /// several clusters (Linux merges the buffers of contiguous blocks
+    /// into one bio the same way).
     pub(crate) async fn write_file_sectors(&self, lba: u64, src: &[u8]) -> Result<usize, FsError> {
         let mut io = self.io.lock().await;
         let lbs = io.lbs;
-        let bytes = src.len().min(io.max_write_bytes);
+        let bytes = src.len().min(io.max_io_bytes);
         if lbs != self.bpb.bytes_per_sec as usize || bytes < lbs || src.len() % lbs != 0 {
-            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+            return Err(FsError::Io(BlockError::InvalidRange));
         }
-        let end = lba.checked_add((bytes / lbs) as u64);
-        if lba < u64::from(self.first_data_sector())
-            || end.is_none_or(|end| end > u64::from(self.bpb.total_sectors()))
-        {
-            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        if !self.data_range(lba, bytes / lbs) {
+            return Err(FsError::Io(BlockError::InvalidRange));
         }
-        match self
-            .submit_write_locked(&io, lba, &src[..bytes], None)
-            .await
-        {
-            Err(FsError::Io(narf_block::BlockError::InvalidRange)) if bytes > lbs => {
+        match self.submit_write_locked(&io, lba, &src[..bytes]).await {
+            Err(FsError::Io(BlockError::InvalidRange)) if bytes > lbs => {
                 // BlockDevice::submit may reject a transfer larger than its
                 // queue limit. Retain the single-sector path after it succeeds.
-                self.submit_write_locked(&io, lba, &src[..lbs], None)
-                    .await?;
-                io.max_write_bytes = lbs;
+                self.submit_write_locked(&io, lba, &src[..lbs]).await?;
+                io.max_io_bytes = lbs;
                 Ok(lbs)
             }
             result => result.map(|()| bytes),
         }
     }
 
-    async fn submit_sector_write(
+    /// Read file data: `dst.len()` bytes starting `skip` bytes into the
+    /// sector at `lba`, as much as one request carries. Returns the bytes
+    /// copied (at least one). Same contiguity contract and single-sector
+    /// fallback as [`Self::write_file_sectors`].
+    pub(crate) async fn read_file_sectors(
         &self,
         lba: u64,
-        src: &[u8],
-        preserves_generation: Option<u64>,
-    ) -> Result<(), FsError> {
-        let io = self.io.lock().await;
-        if src.len() != io.lbs {
-            return Err(FsError::Io(narf_block::BlockError::InvalidRange));
+        skip: usize,
+        dst: &mut [u8],
+    ) -> Result<usize, FsError> {
+        let mut io = self.io.lock().await;
+        let lbs = io.lbs;
+        if lbs != self.bpb.bytes_per_sec as usize || skip >= lbs || dst.is_empty() {
+            return Err(FsError::Io(BlockError::InvalidRange));
         }
-        self.submit_write_locked(&io, lba, src, preserves_generation)
-            .await
+        let max_sectors = io.max_io_bytes / lbs;
+        let sectors = (skip + dst.len()).div_ceil(lbs).min(max_sectors);
+        if !self.data_range(lba, sectors) {
+            return Err(FsError::Io(BlockError::InvalidRange));
+        }
+        let sectors = match self.submit_read_locked(&io, lba, sectors).await {
+            Err(FsError::Io(BlockError::InvalidRange)) if sectors > 1 => {
+                self.submit_read_locked(&io, lba, 1).await?;
+                io.max_io_bytes = lbs;
+                1
+            }
+            result => result.map(|()| sectors)?,
+        };
+        let n = dst.len().min(sectors * lbs - skip);
+        Self::copy_out_locked(&io, skip, &mut dst[..n])?;
+        Ok(n)
+    }
+
+    /// Read whole sectors from `lba` into `dst` (a multiple of the sector
+    /// size), as many as one request carries. Returns the bytes read (at
+    /// least one sector). Used for FAT readahead.
+    pub(crate) async fn read_run(&self, lba: u64, dst: &mut [u8]) -> Result<usize, FsError> {
+        let mut io = self.io.lock().await;
+        let lbs = io.lbs;
+        if dst.len() < lbs || dst.len() % lbs != 0 {
+            return Err(FsError::Io(BlockError::InvalidRange));
+        }
+        let sectors = (dst.len() / lbs).min(io.max_io_bytes / lbs);
+        let sectors = match self.submit_read_locked(&io, lba, sectors).await {
+            Err(FsError::Io(BlockError::InvalidRange)) if sectors > 1 => {
+                self.submit_read_locked(&io, lba, 1).await?;
+                io.max_io_bytes = lbs;
+                1
+            }
+            result => result.map(|()| sectors)?,
+        };
+        Self::copy_out_locked(&io, 0, &mut dst[..sectors * lbs])?;
+        Ok(sectors * lbs)
+    }
+
+    /// Write all of `src` (whole sectors) from `lba` on, in as few requests
+    /// as the I/O buffer allows. Used for FAT write-back.
+    pub(crate) async fn write_run(&self, lba: u64, src: &[u8]) -> Result<(), FsError> {
+        let mut done = 0;
+        while done < src.len() {
+            let mut io = self.io.lock().await;
+            let lbs = io.lbs;
+            if src.len() % lbs != 0 {
+                return Err(FsError::Io(BlockError::InvalidRange));
+            }
+            let bytes = (src.len() - done).min(io.max_io_bytes);
+            let at = lba + (done / lbs) as u64;
+            let chunk = &src[done..done + bytes];
+            let wrote = match self.submit_write_locked(&io, at, chunk).await {
+                Err(FsError::Io(BlockError::InvalidRange)) if bytes > lbs => {
+                    self.submit_write_locked(&io, at, &chunk[..lbs]).await?;
+                    io.max_io_bytes = lbs;
+                    lbs
+                }
+                result => result.map(|()| bytes)?,
+            };
+            done += wrote;
+        }
+        Ok(())
+    }
+
+    async fn submit_read_locked(
+        &self,
+        io: &VolumeIo,
+        lba: u64,
+        sectors: usize,
+    ) -> Result<(), FsError> {
+        let req = BlockRequest {
+            op: BlockOp::Read,
+            lba,
+            blocks: sectors as u32,
+            buffer: io
+                .cap
+                .derive::<Read>()
+                .map_err(|_| FsError::Io(BlockError::PermissionDenied))?,
+            qos: QosHint::Latency,
+            user_tag: 0,
+        };
+        self.device.submit(req).await.result.map_err(FsError::Io)
+    }
+
+    /// Copy `dst.len()` bytes out of the DMA buffer from byte `skip` on.
+    /// Called with the `io` mutex held, after the read that filled it.
+    fn copy_out_locked(io: &VolumeIo, skip: usize, dst: &mut [u8]) -> Result<(), FsError> {
+        let buf = io
+            .buffer()
+            .ok_or(FsError::Io(BlockError::PermissionDenied))?;
+        if skip + dst.len() > buf.len() {
+            return Err(FsError::Io(BlockError::InvalidRange));
+        }
+        // SAFETY: the `io` mutex is held across submit + copy (#1988), so no
+        // other op stages through the buffer; the registry keeps it alive
+        // for the `Arc` held here, and the range was checked against its
+        // length above. Identity-mapped phys backs the read.
+        let src = unsafe { core::slice::from_raw_parts(buf.as_ptr().add(skip), dst.len()) };
+        dst.copy_from_slice(src);
+        Ok(())
     }
 
     async fn submit_write_locked(
@@ -663,37 +805,33 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
         io: &VolumeIo,
         lba: u64,
         src: &[u8],
-        preserves_generation: Option<u64>,
     ) -> Result<(), FsError> {
         // Stage data into the volume's registered buffer.
         let buf = io
             .buffer()
-            .ok_or(FsError::Io(narf_block::BlockError::PermissionDenied))?;
+            .ok_or(FsError::Io(BlockError::PermissionDenied))?;
+        if src.len() > buf.len() || src.len() % io.lbs != 0 {
+            return Err(FsError::Io(BlockError::InvalidRange));
+        }
         // SAFETY: see read_sector. The cap → registry resolve
         // guarantees the buffer is alive; the mutex serialises
-        // ops, so no concurrent user.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        // Both callers bound src to whole sectors fitting this DMA buffer.
+        // ops, so no concurrent user; `src` fits (checked above).
         let dst = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr(), src.len()) };
         dst.copy_from_slice(src);
         let cap = io.cap;
+        // No FUA: data and metadata writes are ordinary cached writes, as
+        // Linux's are. Durability is `sync`'s device flush (fsync, syncfs,
+        // sync(2)).
         let req = BlockRequest {
-            op: BlockOp::Write { fua: true },
+            op: BlockOp::Write { fua: false },
             lba,
             blocks: (src.len() / io.lbs) as u32,
             buffer: cap
                 .derive::<Read>()
-                .map_err(|_| FsError::Io(narf_block::BlockError::PermissionDenied))?,
+                .map_err(|_| FsError::Io(BlockError::PermissionDenied))?,
             qos: QosHint::Latency,
             user_tag: 0,
         };
-        // Raw FAT-sector writes always invalidate. A known append or allocation
-        // can keep the cursor only if the sector it read was still current.
-        let start = u64::from(self.bpb.rsvd_sec_cnt);
-        let end = start + u64::from(self.bpb.fat_size(self.fat32_ext.as_ref()));
-        if (start..end).contains(&lba) && preserves_generation != Some(self.chain_generation()) {
-            self.chain_generation.fetch_add(1, Ordering::Release);
-        }
         let completion = self.device.submit(req).await;
         completion.result.map_err(FsError::Io)
     }
@@ -740,230 +878,20 @@ impl<B: BlockDevice + 'static> FatVolume<B> {
     /// sector boundaries splits an entry, its first byte the sector's last
     /// and its second byte the next sector's first. Linux reads both blocks
     /// for it (`fs/fat/fatent.c::fat12_ent_bread`, `bhs[1]`).
-    fn fat_entry_straddles(&self, ent_offset: usize, lbs: usize) -> bool {
+    pub(crate) fn fat_entry_straddles(&self, ent_offset: usize, lbs: usize) -> bool {
         self.version == FatVersion::Fat12 && ent_offset + 1 >= lbs
     }
 
-    pub async fn next_cluster(&self, cluster: u32) -> Result<super::fat::FatEntry, FsError> {
-        let (sec_num, ent_offset) = self.sector_of_fat_entry(cluster);
-        let lbs = self.io.lock().await.lbs;
-        let mut buf = vec![0u8; lbs];
-        self.read_sector(sec_num as u64, &mut buf).await?;
-        if self.fat_entry_straddles(ent_offset, lbs) {
-            let mut next = vec![0u8; lbs];
-            self.read_sector(sec_num as u64 + 1, &mut next).await?;
-            let pair = [buf[ent_offset], next[0]];
-            return Ok(super::fat::parse_entry(self.version, cluster, 0, &pair));
-        }
-        Ok(super::fat::parse_entry(
-            self.version,
-            cluster,
-            ent_offset,
-            &buf,
-        ))
-    }
-
-    pub async fn update_fat_entry(&self, cluster: u32, value: u32) -> Result<(), FsError> {
-        let (sec_num, ent_offset) = self.sector_of_fat_entry(cluster);
-        let lbs = self.io.lock().await.lbs;
-        // Read-modify-write of the FAT sector (#1996): the entry
-        // is patched into a sector read from disk and written back
-        // to every FAT copy, so two concurrent updates for
-        // different entries in one FAT sector would otherwise both
-        // read the pre-write sector and the second write-back
-        // would clobber the first's entry. The whole sequence is
-        // serialised by the RMW mutex; the `lbs` read above
-        // releases `io` before the RMW lock is taken, preserving
-        // the RMW-before-`io` order (see the field comment).
-        let _rmw = self.rmw.lock().await;
-        let generation = self.chain_generation();
-        let mut buf = vec![0u8; lbs];
-        self.read_sector(sec_num as u64, &mut buf).await?;
-        // A split FAT12 entry is read-modify-written across both sectors,
-        // and both go to every FAT copy (`fat_mirror_bhs`).
-        let mut next = None;
-        let mut preserves_generation = None;
-        if self.fat_entry_straddles(ent_offset, lbs) {
-            let mut second = vec![0u8; lbs];
-            self.read_sector(sec_num as u64 + 1, &mut second).await?;
-            let mut pair = [buf[ent_offset], second[0]];
-            super::fat::write_entry(self.version, cluster, 0, &mut pair, value);
-            buf[ent_offset] = pair[0];
-            second[0] = pair[1];
-            next = Some(second);
-        } else {
-            use super::fat::{parse_entry, FatEntry};
-            let old = parse_entry(self.version, cluster, ent_offset, &buf);
-            super::fat::write_entry(self.version, cluster, ent_offset, &mut buf, value);
-            let new = parse_entry(self.version, cluster, ent_offset, &buf);
-            // Allocating a free cluster or appending to a tail preserves every
-            // existing logical position. A split FAT12 entry is conservative:
-            // its intermediate on-disk value can be observed between writes.
-            if matches!(
-                (old, new),
-                (FatEntry::Free, FatEntry::EndOfChain) | (FatEntry::EndOfChain, FatEntry::Next(_))
-            ) {
-                preserves_generation = Some(generation);
-            }
-        }
-        let fat_sz = self.bpb.fat_size(self.fat32_ext.as_ref());
-        let written: Result<(), FsError> = async {
-            for i in 0..self.bpb.num_fats {
-                let fat_sec = sec_num + (i as u32 * fat_sz);
-                self.submit_sector_write(fat_sec as u64, &buf, preserves_generation)
-                    .await?;
-                if let Some(second) = &next {
-                    self.write_sector(fat_sec as u64 + 1, second).await?;
-                }
-            }
-            Ok(())
-        }
-        .await;
-        // The FAT changed (or may have, partway): the next statfs counts the
-        // free clusters again.
-        {
-            let mut free = self.free_clusters.lock();
-            free.0 = free.0.wrapping_add(1);
-            free.1 = None;
-        }
-        written
-    }
-
-    /// `fat_count_free_clusters`: every FAT entry from cluster 2 up to the
-    /// last data cluster, read a FAT sector at a time. An entry a FAT12
-    /// sector boundary splits is read across both sectors.
-    pub async fn count_free_clusters(&self) -> Result<u32, FsError> {
-        let end = self.total_data_clusters() + 2;
-        let lbs = self.io.lock().await.lbs;
-        let mut buf = vec![0u8; lbs];
-        let mut loaded = None;
-        let mut free = 0u32;
-        for cluster in 2..end {
-            let (sec_num, ent_offset) = self.sector_of_fat_entry(cluster);
-            let entry = if self.fat_entry_straddles(ent_offset, lbs) {
-                self.next_cluster(cluster).await?
-            } else {
-                if loaded != Some(sec_num) {
-                    self.read_sector(sec_num as u64, &mut buf).await?;
-                    loaded = Some(sec_num);
-                }
-                super::fat::parse_entry(self.version, cluster, ent_offset, &buf)
-            };
-            if matches!(entry, super::fat::FatEntry::Free) {
-                free += 1;
-            }
-        }
-        Ok(free)
-    }
-
-    /// The free-cluster count, counted when it is not known
-    /// (`fat_statfs`: `if (sbi->free_clusters == -1 || !sbi->free_clus_valid)`).
-    async fn free_cluster_count(&self) -> Result<u32, FsError> {
-        let (generation, known) = *self.free_clusters.lock();
-        if let Some(free) = known {
-            return Ok(free);
-        }
-        let free = self.count_free_clusters().await?;
-        let mut slot = self.free_clusters.lock();
-        if slot.0 == generation {
-            slot.1 = Some(free);
-        }
-        Ok(free)
-    }
-
-    pub async fn allocate_cluster(&self) -> Result<u32, FsError> {
-        let hint = {
-            let info = self.fsinfo.lock();
-            info.as_ref().map(|i| i.nxt_free).unwrap_or(2)
-        };
-        let mut cluster = if hint >= 2 { hint } else { 2 };
-        let total = self.total_data_clusters() + 2;
-        let start_cluster = cluster;
-        loop {
-            match self.next_cluster(cluster).await? {
-                super::fat::FatEntry::Free => {
-                    let eoc = match self.version {
-                        FatVersion::Fat12 => 0x0FFF,
-                        FatVersion::Fat16 => 0xFFFF,
-                        FatVersion::Fat32 => 0x0FFFFFFF,
-                    };
-                    self.update_fat_entry(cluster, eoc).await?;
-                    {
-                        let mut info = self.fsinfo.lock();
-                        if let Some(ref mut i) = *info {
-                            i.nxt_free = cluster + 1;
-                            if i.free_count != 0xFFFFFFFF {
-                                i.free_count = i.free_count.saturating_sub(1);
-                            }
-                        }
-                    }
-                    self.flush_fsinfo().await?;
-                    return Ok(cluster);
-                }
-                _ => {
-                    cluster += 1;
-                    if cluster >= total {
-                        cluster = 2;
-                    }
-                    if cluster == start_cluster {
-                        return Err(FsError::Busy);
-                    }
-                }
-            }
-        }
-    }
-
-    pub async fn free_cluster(&self, cluster: u32) -> Result<(), FsError> {
-        self.update_fat_entry(cluster, 0).await?;
-        {
-            let mut info = self.fsinfo.lock();
-            if let Some(ref mut i) = *info {
-                // 0xFFFFFFFF is the FSInfo "unknown free count" sentinel; a
-                // saturating add keeps it pinned at the sentinel and otherwise
-                // increments by one.
-                i.free_count = i.free_count.saturating_add(1);
-                if cluster < i.nxt_free {
-                    i.nxt_free = cluster;
-                }
-            }
-        }
-        self.flush_fsinfo().await?;
-        Ok(())
-    }
-
-    /// Writes (including FSInfo updates) complete through FUA sector I/O.
-    /// Explicit sync additionally drains the device cache and reports errors.
+    /// `fat_file_fsync` / `sync_fs`: write back the dirty FAT sectors to
+    /// every FAT copy and FSInfo (`fat_clusters_flush`), then drain the
+    /// device cache (`blkdev_issue_flush`) and report its error. Every
+    /// data and directory write was submitted, and completed, before the
+    /// operation that issued it returned, so the flush covers them too.
     pub async fn sync(&self) -> Result<(), FsError> {
+        self.writeback_fat().await?;
+        self.flush_fsinfo().await?;
         let _io = self.io.lock().await;
         self.device.flush_result().await.map_err(FsError::Io)
-    }
-
-    pub async fn flush_fsinfo(&self) -> Result<(), FsError> {
-        let lba = if let Some(ref ext) = self.fat32_ext {
-            ext.fs_info as u64
-        } else {
-            return Ok(());
-        };
-        let lbs = self.io.lock().await.lbs;
-        let mut buf: Vec<u8> = vec![0u8; lbs];
-        let snapshot = match *self.fsinfo.lock() {
-            Some(ref i) => *i,
-            None => return Ok(()),
-        };
-        // SAFETY: FsInfo is `#[repr(C, packed)]` with size <= one
-        // sector; the packed layout is the on-disk format. Source
-        // is a stack copy we just took, dest is a fresh heap slice.
-        // SAFETY: Valid MMIO bounds or trusted driver environment
-        let info_bytes = unsafe {
-            core::slice::from_raw_parts(
-                &snapshot as *const FsInfo as *const u8,
-                core::mem::size_of::<FsInfo>(),
-            )
-        };
-        let n = info_bytes.len().min(buf.len());
-        buf[..n].copy_from_slice(&info_bytes[..n]);
-        self.write_sector(lba, &buf).await?;
-        Ok(())
     }
 }
 
@@ -985,7 +913,7 @@ impl<B: BlockDevice + 'static> FsInstance for FatVolume<B> {
         alloc::boxed::Box::pin(async move {
             const FAT_LFN_LEN: u32 = 255;
             const NLS_MAX_CHARSET_SIZE: u32 = 6;
-            let free = u64::from(self.free_cluster_count().await?);
+            let free = u64::from(self.count_free_clusters().await?);
             let cluster_size = u32::from(self.bpb.bytes_per_sec) * u32::from(self.bpb.sec_per_clus);
             Ok(narf_filesystem::FsStat {
                 blocks: u64::from(self.total_data_clusters()),
