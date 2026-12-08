@@ -493,7 +493,7 @@ impl<B: BlockDevice + 'static> FatNode<B> {
     }
 
     pub async fn truncate_async(&self, len: u64) -> Result<(), FsError> {
-        let (old_size, old_blocks, mut cluster) = {
+        let (old_size, old_blocks, head_before) = {
             let g = self.state.lock();
             (g.stat.size, g.stat.blocks, g.first_cluster)
         };
@@ -522,69 +522,7 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         }
 
         if len < old_size {
-            let bytes_per_cluster =
-                self.volume.bpb.bytes_per_sec as u64 * self.volume.bpb.sec_per_clus as u64;
-            let last_cluster_index = if len == 0 {
-                0
-            } else {
-                (len - 1) / bytes_per_cluster
-            };
-
-            if cluster < 2 {
-                // Block-scope the IrqSafeSpinLock guard so it's
-                // dropped *before* the .await below. The
-                // !Send-marker on IrqSafeSpinLockGuard catches
-                // missed drops at compile time; explicit `drop(g)`
-                // doesn't shrink the future's captured-state
-                // lifetime in async fns the way it does in sync
-                // code.
-                {
-                    let mut g = self.state.lock();
-                    g.stat.size = len;
-                    g.stat.blocks = len.div_ceil(self.volume.bpb.bytes_per_sec as u64);
-                }
-                self.sync_metadata().await?;
-                return Ok(());
-            }
-
-            let mut clusters_walked = 0;
-            let max_clusters = self.volume.total_data_clusters() + 2;
-            for _ in 0..last_cluster_index {
-                match self.volume.next_cluster(cluster).await? {
-                    super::fat::FatEntry::Next(next) => cluster = next,
-                    _ => break,
-                }
-                clusters_walked += 1;
-                if clusters_walked > max_clusters {
-                    return Err(FsError::Io(narf_block::BlockError::IOError));
-                }
-            }
-
-            let first_to_free = if len == 0 {
-                let mut g = self.state.lock();
-                let f = g.first_cluster;
-                g.first_cluster = 0;
-                f
-            } else {
-                match self.volume.next_cluster(cluster).await? {
-                    super::fat::FatEntry::Next(next) => {
-                        let eoc = match self.volume.version {
-                            super::FatVersion::Fat12 => 0x0FFF,
-                            super::FatVersion::Fat16 => 0xFFFF,
-                            super::FatVersion::Fat32 => 0x0FFF_FFFF,
-                        };
-                        self.volume.update_fat_entry(cluster, eoc).await?;
-                        next
-                    }
-                    _ => 0,
-                }
-            };
-
-            // `fat_free_clusters`: frees the rest of the chain in the cached
-            // FAT and returns the clusters to the free count.
-            if first_to_free >= 2 {
-                self.volume.free_chain(first_to_free).await?;
-            }
+            self.free_clusters_past(len).await?;
         }
 
         if len > old_size {
@@ -597,10 +535,13 @@ impl<B: BlockDevice + 'static> FatNode<B> {
             // including the tail of the boundary cluster past the old
             // EOF and any cluster recycled from a just-freed range,
             // whose on-disk bytes are the pre-shrink contents. A
-            // failure mid-extension leaves the size unpublished; the
-            // partially extended chain stays linked and reachable by
-            // later walks, so nothing is corrupted or leaked.
-            self.extend_chain_and_zero(old_size, len).await?;
+            // failure mid-extension leaves the size unpublished and
+            // frees what the extension linked past it, as Linux's
+            // `fat_cont_expand` does through `fat_write_failed`.
+            if let Err(error) = self.extend_chain_and_zero(old_size, len).await {
+                self.write_failed(old_size, head_before).await;
+                return Err(error);
+            }
         }
 
         {
@@ -612,6 +553,192 @@ impl<B: BlockDevice + 'static> FatNode<B> {
         self.volume.writeback_fat().await?;
         self.sync_metadata().await?;
         Ok(())
+    }
+
+    /// Free every cluster of this file past its first `len` bytes, ending
+    /// the chain at the cluster holding byte `len - 1`; `len == 0` frees
+    /// the whole chain and clears the head. Linux `fat_truncate_blocks` →
+    /// `fat_free`. The caller publishes the size and the entry.
+    async fn free_clusters_past(&self, len: u64) -> Result<(), FsError> {
+        let mut cluster = self.state.lock().first_cluster;
+        if cluster < 2 {
+            return Ok(());
+        }
+        let bytes_per_cluster =
+            self.volume.bpb.bytes_per_sec as u64 * self.volume.bpb.sec_per_clus as u64;
+        let last_cluster_index = if len == 0 {
+            0
+        } else {
+            (len - 1) / bytes_per_cluster
+        };
+
+        let mut clusters_walked = 0;
+        let max_clusters = self.volume.total_data_clusters() + 2;
+        for _ in 0..last_cluster_index {
+            match self.volume.next_cluster(cluster).await? {
+                super::fat::FatEntry::Next(next) => cluster = next,
+                _ => break,
+            }
+            clusters_walked += 1;
+            if clusters_walked > max_clusters {
+                return Err(FsError::Io(narf_block::BlockError::IOError));
+            }
+        }
+
+        let first_to_free = if len == 0 {
+            let mut g = self.state.lock();
+            let f = g.first_cluster;
+            g.first_cluster = 0;
+            f
+        } else {
+            match self.volume.next_cluster(cluster).await? {
+                super::fat::FatEntry::Next(next) => {
+                    let eoc = match self.volume.version {
+                        super::FatVersion::Fat12 => 0x0FFF,
+                        super::FatVersion::Fat16 => 0xFFFF,
+                        super::FatVersion::Fat32 => 0x0FFF_FFFF,
+                    };
+                    self.volume.update_fat_entry(cluster, eoc).await?;
+                    next
+                }
+                _ => 0,
+            }
+        };
+
+        // `fat_free_clusters`: frees the rest of the chain in the cached
+        // FAT and returns the clusters to the free count.
+        if first_to_free >= 2 {
+            self.volume.free_chain(first_to_free).await?;
+        }
+        Ok(())
+    }
+
+    /// Linux `fat_write_failed`: a write or grow that failed partway may
+    /// have linked clusters past `keep`, the size that stands after it.
+    /// For an empty file that includes the head, which the entry is only
+    /// stamped with once the operation succeeds. Free them so they do not
+    /// leak. Best effort, as in Linux: the caller reports its own error or
+    /// short count. If `head_before`, the head before the operation, was
+    /// already on disk and is now gone, the entry is written before the
+    /// freed FAT entries can be. This relies on the single writer per file
+    /// that the spec (§4 Concurrency) states: a concurrent writer could
+    /// be extending the same chain past `keep`.
+    async fn write_failed(&self, keep: u64, head_before: u32) {
+        *self.position.lock() = None;
+        if self.free_clusters_past(keep).await.is_err() {
+            return;
+        }
+        let head_cleared = self.state.lock().first_cluster == 0;
+        if head_before >= 2 && head_cleared {
+            let _ = self.sync_metadata().await;
+        }
+    }
+
+    /// The allocation and data transfer of `write`: the head of an empty
+    /// file, the chain through `offset`, then the data, extending the
+    /// chain as it goes. `written` counts the bytes that reached the
+    /// device, so a caller can still report them when a later step fails
+    /// (`generic_perform_write` returns the bytes copied before an
+    /// error). Returns the position of the cluster holding the last byte
+    /// written.
+    async fn write_clusters(
+        &self,
+        offset: u64,
+        buf: &[u8],
+        written: &mut usize,
+    ) -> Result<ChainPosition, FsError> {
+        let mut remaining = buf.len();
+        let lbs = self.volume.bpb.bytes_per_sec as usize;
+        let bytes_per_cluster = lbs * self.volume.bpb.sec_per_clus as usize;
+
+        let mut cluster = {
+            let g = self.state.lock();
+            g.first_cluster
+        };
+        if cluster == 0 && remaining > 0 {
+            // The entry is stamped with the head once the write is done
+            // (the size grows from 0, so the final `sync_metadata`
+            // always runs), after the FAT that marks it in use. A write
+            // that fails first frees it again (`write_failed`).
+            let new_clus = self.volume.allocate_cluster().await?;
+            {
+                let mut g = self.state.lock();
+                g.first_cluster = new_clus;
+            }
+            cluster = new_clus;
+        }
+        if cluster < 2 && remaining > 0 {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
+
+        let cluster_index = offset / bytes_per_cluster as u64;
+        let mut cluster_offset = (offset % bytes_per_cluster as u64) as usize;
+        let mut pos = self.seek_cluster(cluster, cluster_index, true).await?;
+        let max_io = self.volume.max_io_bytes().await;
+
+        let mut sector = vec![0u8; lbs];
+        while remaining > 0 {
+            let lba = self.volume.first_sector_of_cluster(pos.cluster) as u64
+                + (cluster_offset / lbs) as u64;
+            let sector_offset = cluster_offset % lbs;
+            let n = if sector_offset == 0 && remaining >= lbs {
+                // Whole sectors over the physically contiguous clusters
+                // from here, extending the chain as `fat_get_block`
+                // does; a fresh cluster is usually `prev_free + 1`,
+                // so an append stays one run.
+                let whole = remaining / lbs * lbs;
+                let mut span = bytes_per_cluster - cluster_offset;
+                let mut tail = pos.cluster;
+                while span < whole.min(max_io) {
+                    let next = match self.volume.next_cluster(tail).await? {
+                        super::fat::FatEntry::Next(next) => next,
+                        super::fat::FatEntry::EndOfChain => self.append_cluster(tail).await?,
+                        _ => break,
+                    };
+                    if next != tail + 1 {
+                        break;
+                    }
+                    tail = next;
+                    span += bytes_per_cluster;
+                }
+                let data = &buf[*written..*written + whole.min(span)];
+                self.volume.write_file_sectors(lba, data).await?
+            } else {
+                // Serialize partial-sector read/modify/write with the
+                // other metadata and data patches on this volume.
+                let _rmw = self.volume.rmw.lock().await;
+                let n = remaining.min(lbs - sector_offset);
+                self.volume.read_sector(lba, &mut sector).await?;
+                sector[sector_offset..sector_offset + n]
+                    .copy_from_slice(&buf[*written..*written + n]);
+                self.volume.write_sector(lba, &sector).await?;
+                n
+            };
+            *written += n;
+            remaining -= n;
+            cluster_offset += n;
+            // Step onto the cluster holding the last byte written; every
+            // cluster crossed was found contiguous above.
+            while cluster_offset > bytes_per_cluster {
+                pos.advance(pos.cluster + 1);
+                cluster_offset -= bytes_per_cluster;
+            }
+            if remaining > 0 && cluster_offset == bytes_per_cluster {
+                match self.volume.next_cluster(pos.cluster).await? {
+                    super::fat::FatEntry::Next(next) => {
+                        pos.advance(next);
+                        cluster_offset = 0;
+                    }
+                    super::fat::FatEntry::EndOfChain => {
+                        let next = self.append_cluster(pos.cluster).await?;
+                        pos.advance(next);
+                        cluster_offset = 0;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        Ok(pos)
     }
 
     /// Extend this file's cluster chain so it covers `len` bytes,
@@ -1157,97 +1284,28 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             self.note_content_mutation();
+            let head_before = self.state.lock().first_cluster;
             let mut total_written = 0usize;
-            let mut remaining = buf.len();
-            let lbs = self.volume.bpb.bytes_per_sec as usize;
-            let bytes_per_cluster = lbs * self.volume.bpb.sec_per_clus as usize;
-
-            let mut cluster = {
-                let g = self.state.lock();
-                g.first_cluster
+            let pos = match self.write_clusters(offset, buf, &mut total_written).await {
+                Ok(pos) => Some(pos),
+                Err(error) => {
+                    // `fat_write_failed`: drop what this write linked past
+                    // the size that stands, its own landed bytes included.
+                    let size = self.state.lock().stat.size;
+                    let keep = if total_written == 0 {
+                        size
+                    } else {
+                        size.max(offset + total_written as u64)
+                    };
+                    self.write_failed(keep, head_before).await;
+                    if total_written == 0 {
+                        return Err(error);
+                    }
+                    // `generic_perform_write`: report the bytes that
+                    // landed; the caller's next write sees the error.
+                    None
+                }
             };
-            if cluster == 0 && remaining > 0 {
-                // The entry is stamped with the head once the write is done
-                // (the size grows from 0, so the final `sync_metadata`
-                // always runs), after the FAT that marks it in use.
-                let new_clus = self.volume.allocate_cluster().await?;
-                {
-                    let mut g = self.state.lock();
-                    g.first_cluster = new_clus;
-                }
-                cluster = new_clus;
-            }
-            if cluster < 2 && remaining > 0 {
-                return Err(FsError::Io(narf_block::BlockError::IOError));
-            }
-
-            let cluster_index = offset / bytes_per_cluster as u64;
-            let mut cluster_offset = (offset % bytes_per_cluster as u64) as usize;
-            let mut pos = self.seek_cluster(cluster, cluster_index, true).await?;
-            let max_io = self.volume.max_io_bytes().await;
-
-            let mut sector = vec![0u8; lbs];
-            while remaining > 0 {
-                let lba = self.volume.first_sector_of_cluster(pos.cluster) as u64
-                    + (cluster_offset / lbs) as u64;
-                let sector_offset = cluster_offset % lbs;
-                let n = if sector_offset == 0 && remaining >= lbs {
-                    // Whole sectors over the physically contiguous clusters
-                    // from here, extending the chain as `fat_get_block`
-                    // does; a fresh cluster is usually `prev_free + 1`,
-                    // so an append stays one run.
-                    let whole = remaining / lbs * lbs;
-                    let mut span = bytes_per_cluster - cluster_offset;
-                    let mut tail = pos.cluster;
-                    while span < whole.min(max_io) {
-                        let next = match self.volume.next_cluster(tail).await? {
-                            super::fat::FatEntry::Next(next) => next,
-                            super::fat::FatEntry::EndOfChain => self.append_cluster(tail).await?,
-                            _ => break,
-                        };
-                        if next != tail + 1 {
-                            break;
-                        }
-                        tail = next;
-                        span += bytes_per_cluster;
-                    }
-                    let data = &buf[total_written..total_written + whole.min(span)];
-                    self.volume.write_file_sectors(lba, data).await?
-                } else {
-                    // Serialize partial-sector read/modify/write with the
-                    // other metadata and data patches on this volume.
-                    let _rmw = self.volume.rmw.lock().await;
-                    let n = remaining.min(lbs - sector_offset);
-                    self.volume.read_sector(lba, &mut sector).await?;
-                    sector[sector_offset..sector_offset + n]
-                        .copy_from_slice(&buf[total_written..total_written + n]);
-                    self.volume.write_sector(lba, &sector).await?;
-                    n
-                };
-                total_written += n;
-                remaining -= n;
-                cluster_offset += n;
-                // Step onto the cluster holding the last byte written; every
-                // cluster crossed was found contiguous above.
-                while cluster_offset > bytes_per_cluster {
-                    pos.advance(pos.cluster + 1);
-                    cluster_offset -= bytes_per_cluster;
-                }
-                if remaining > 0 && cluster_offset == bytes_per_cluster {
-                    match self.volume.next_cluster(pos.cluster).await? {
-                        super::fat::FatEntry::Next(next) => {
-                            pos.advance(next);
-                            cluster_offset = 0;
-                        }
-                        super::fat::FatEntry::EndOfChain => {
-                            let next = self.append_cluster(pos.cluster).await?;
-                            pos.advance(next);
-                            cluster_offset = 0;
-                        }
-                        _ => break,
-                    }
-                }
-            }
 
             // The FAT this write changed goes out before the entry that
             // points into it.
@@ -1264,7 +1322,7 @@ impl<B: BlockDevice + 'static> FileOps for FatNode<B> {
                 }
                 self.sync_metadata().await?;
             }
-            if total_written > 0 {
+            if let Some(pos) = pos.filter(|_| total_written > 0) {
                 *self.position.lock() = Some(pos);
             }
             Ok(total_written)

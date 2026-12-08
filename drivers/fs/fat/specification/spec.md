@@ -129,6 +129,13 @@ flush (QEMU validation of the panic path only).
   queue rejecting a multi-sector request makes the volume use one sector per
   request from then on. A partial sector still uses the serialized
   read-modify-write path. No data or metadata write uses FUA.
+- **Failed writes:** a write or grow that fails partway frees every
+  cluster it linked past the size that stands afterwards, the head of a file
+  that was empty included (Linux `fat_write_failed` →
+  `fat_truncate_blocks`). A write that moved some bytes before the failure
+  returns their count, and that size is published (`generic_perform_write`).
+  The head of an empty file is stamped into its entry only after the write
+  succeeds, so this is what keeps a failed first write from orphaning it.
 - **Atomic Metadata Updates:** Directory entry updates and FAT chain allocations must be ordered to prevent data loss on crash (as much as the format allows).
 - **Concurrency:** Multiple readers allowed; single writer per file/directory (gated by VFS caps).
 

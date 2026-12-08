@@ -4,10 +4,11 @@
 
 //! Device-request reproducers for FAT I/O: sequential read, overwrite,
 //! append on a fragmented and nearly full volume, an unknown FSInfo
-//! next-free hint, and fsync durability.
+//! next-free hint, fsync durability, and writes that fail partway (out of
+//! space, or a device error from [`CountingDevice`]'s failing LBA).
 //!
-//! Every test counts the requests a [`CountingDevice`] receives and never
-//! times them: wall-clock claims need the statistical protocol in
+//! The tests count the requests a [`CountingDevice`] receives and never
+//! time them: wall-clock claims need the statistical protocol in
 //! `verification/`. The bounds are the request shapes Linux produces for
 //! the same work. Related Linux source (v7.1-rc5): `fs/fat/fatent.c`
 //! (`fat_ent_read`, `fat_alloc_clusters`, `fat_free_clusters`,
@@ -23,6 +24,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_block::{
     BlockCompletion, BlockDevice, BlockError, BlockFeature, BlockOp, BlockRequest, CancelResult,
@@ -55,11 +57,13 @@ struct IoRecord {
 
 /// Sparse RAM block device: completes every request inside `submit` and
 /// logs it, flushes included. Sectors never written read as zero, so a
-/// FAT32 geometry costs only the sectors a fixture touches.
+/// FAT32 geometry costs only the sectors a fixture touches. A write
+/// covering `fail_lba` fails with `IOError` and stores nothing.
 struct CountingDevice {
     sectors: IrqSafeSpinLock<BTreeMap<u64, Vec<u8>>>,
     log: IrqSafeSpinLock<Vec<IoRecord>>,
     capacity: u64,
+    fail_lba: AtomicU64,
 }
 
 impl CountingDevice {
@@ -68,7 +72,13 @@ impl CountingDevice {
             sectors: IrqSafeSpinLock::new(BTreeMap::new()),
             log: IrqSafeSpinLock::new(Vec::new()),
             capacity,
+            fail_lba: AtomicU64::new(u64::MAX),
         })
+    }
+
+    /// Fail every later write that covers `lba`; `u64::MAX` fails none.
+    fn fail_writes_at(&self, lba: u64) {
+        self.fail_lba.store(lba, Ordering::Relaxed);
     }
 
     /// Store `bytes` from `lba` on, zero-padding the last sector.
@@ -117,6 +127,11 @@ impl CountingDevice {
                     out.copy_from_slice(&self.sector(req.lba + i as u64));
                 }
                 Ok(())
+            }
+            BlockOp::Write { .. }
+                if (req.lba..end).contains(&self.fail_lba.load(Ordering::Relaxed)) =>
+            {
+                Err(BlockError::IOError)
             }
             BlockOp::Write { .. } => {
                 // SAFETY: as for the read arm.
@@ -862,3 +877,132 @@ fn smoke_fat_io_fsync_durability() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/fat/io", smoke_fat_io_fsync_durability);
+
+/// Root-directory entry `slot`'s `(first cluster, size)` on the device.
+fn dir_entry(dev: &CountingDevice, g: &Geometry, slot: usize) -> (u32, u32) {
+    let dir = dev.sector(g.root_lba());
+    let e = &dir[slot * 32..slot * 32 + 32];
+    let first = u32::from(u16::from_le_bytes([e[26], e[27]]))
+        | u32::from(u16::from_le_bytes([e[20], e[21]])) << 16;
+    (first, u32::from_le_bytes([e[28], e[29], e[30], e[31]]))
+}
+
+/// A write or grow that runs out of space before any byte lands frees
+/// every cluster it allocated, the empty file's head included: Linux
+/// `fat_write_failed` → `fat_truncate_blocks(inode, i_size)`. The head is
+/// stamped into the entry only once a write succeeds, so a head kept
+/// after a failure would be in no chain the volume can reach.
+fn smoke_fat_io_failed_write_frees_clusters() -> TestResult {
+    let g = esp_like();
+    let n = 8u32;
+    let mut image = Image::new(g);
+    // Clusters 3..3+n free, everything after in use.
+    let free0 = image.fragment(3 + n, u32::MAX);
+    if free0 != n {
+        return TestResult::Fail("fixture does not leave n free clusters");
+    }
+    let dev = image.install(Some((free0, 2)));
+    let Some(volume) = mount(&dev) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    let bpc = g.cluster_bytes();
+    let all_free = |dev: &CountingDevice| (3..3 + n).all(|c| fat_entry(dev, &g, 0, c) == 0);
+
+    // Write one cluster past a hole of n clusters: the head plus the hole
+    // need n + 1 clusters.
+    let Some(Ok(hole)) = drive(root.create("HOLE.BIN")) else {
+        return TestResult::Fail("create HOLE.BIN failed");
+    };
+    let bytes = pattern_bytes(bpc, 0x5A);
+    if !matches!(
+        drive(hole.write(u64::from(n) * bpc as u64, &bytes)),
+        Some(Err(narf_filesystem::FsError::NoSpace))
+    ) {
+        return TestResult::Fail("write past the free space did not fail with ENOSPC");
+    }
+    if hole.stat().size != 0 || !matches!(drive(hole.fsync(false)), Some(Ok(()))) {
+        return TestResult::Fail("failed write changed the size, or fsync failed");
+    }
+    if !all_free(&dev) || fsinfo(&dev).0 != free0 || dir_entry(&dev, &g, 0) != (0, 0) {
+        return TestResult::Fail("failed write leaked the clusters it allocated");
+    }
+
+    // Grow an empty file past the free space.
+    let Some(Ok(grow)) = drive(root.create("GROW.BIN")) else {
+        return TestResult::Fail("create GROW.BIN failed");
+    };
+    if !matches!(
+        drive(grow.truncate(u64::from(n + 1) * bpc as u64)),
+        Some(Err(narf_filesystem::FsError::NoSpace))
+    ) {
+        return TestResult::Fail("grow past the free space did not fail with ENOSPC");
+    }
+    if grow.stat().size != 0 || !matches!(drive(grow.fsync(false)), Some(Ok(()))) {
+        return TestResult::Fail("failed grow changed the size, or fsync failed");
+    }
+    if !all_free(&dev) || fsinfo(&dev).0 != free0 || dir_entry(&dev, &g, 1) != (0, 0) {
+        return TestResult::Fail("failed grow leaked the clusters it allocated");
+    }
+
+    // Every cluster is still there to use.
+    let fill = pattern_bytes(n as usize * bpc, 0x6B);
+    if !matches!(drive(hole.write(0, &fill)), Some(Ok(w)) if w == fill.len()) {
+        return TestResult::Fail("the freed clusters could not be written");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat/io",
+    smoke_fat_io_failed_write_frees_clusters
+);
+
+/// A device error partway through a write: the bytes that landed are
+/// reported and kept (`generic_perform_write` returns them), and the
+/// clusters linked past them are freed (`fat_write_failed`). The file
+/// then continues where the short write stopped.
+fn smoke_fat_io_failed_write_short_count() -> TestResult {
+    let g = esp_like();
+    let mut image = Image::new(g);
+    // One-cluster holes, so every cluster of the write is its own request.
+    let free0 = image.fragment(3, 4);
+    let holes: Vec<u32> = (3..g.clusters + 2)
+        .filter(|&c| image.is_free(c))
+        .take(4)
+        .collect();
+    let dev = image.install(Some((free0, 2)));
+    let Some(volume) = mount(&dev) else {
+        return TestResult::Fail("mount failed");
+    };
+    let Some(Ok(file)) = drive(volume.root().create("SHORT.BIN")) else {
+        return TestResult::Fail("create failed");
+    };
+    let bpc = g.cluster_bytes();
+    let bytes = pattern_bytes(4 * bpc, 0x2C);
+    dev.fail_writes_at(g.cluster_lba(holes[2]));
+    if !matches!(drive(file.write(0, &bytes)), Some(Ok(w)) if w == 2 * bpc) {
+        return TestResult::Fail("write failing at its third cluster did not return two");
+    }
+    dev.fail_writes_at(u64::MAX);
+    if file.stat().size != 2 * bpc as u64 || !matches!(drive(file.fsync(false)), Some(Ok(()))) {
+        return TestResult::Fail("short write did not publish the landed bytes, or fsync failed");
+    }
+    if dir_entry(&dev, &g, 0) != (holes[0], 2 * bpc as u32)
+        || device_chain(&dev, &g, holes[0], 4) != holes[..2]
+        || holes[2..].iter().any(|&c| fat_entry(&dev, &g, 0, c) != 0)
+        || !fat_copies_match(&dev, &g)
+        || fsinfo(&dev).0 != free0 - 2
+    {
+        return TestResult::Fail("short write kept clusters past the landed bytes");
+    }
+    if !matches!(drive(file.write(2 * bpc as u64, &bytes[2 * bpc..])), Some(Ok(w)) if w == 2 * bpc)
+    {
+        return TestResult::Fail("write after the short write failed");
+    }
+    let mut back = vec![0u8; bytes.len()];
+    if !matches!(drive(file.read(0, &mut back)), Some(Ok(r)) if r == bytes.len()) || back != bytes {
+        return TestResult::Fail("file did not read back after the short write");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat/io", smoke_fat_io_failed_write_short_count);
