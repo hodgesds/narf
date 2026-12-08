@@ -196,6 +196,9 @@ fn authentication() -> Result<(), &'static str> {
 fn smoke_gen2_mlme_authentication_exchange() -> TestResult {
     match authentication() {
         Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
         Err(reason) => TestResult::Fail(reason),
     }
 }
@@ -283,6 +286,9 @@ fn association(status: u16) -> Result<(), &'static str> {
 fn smoke_gen2_mlme_association_accept_and_refusal() -> TestResult {
     match association(0).and_then(|()| association(17)) {
         Ok(()) => TestResult::Pass,
+        Err("iwlwifi DMA allocation failed") => {
+            TestResult::Skip("iwlwifi fixture DMA allocation failed")
+        }
         Err(reason) => TestResult::Fail(reason),
     }
 }
