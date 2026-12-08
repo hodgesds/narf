@@ -2642,6 +2642,7 @@ fn open_impl_reserved(
                         // translating it truthfully costs nothing and is
                         // better than folding it into EINVAL if one ever does.
                         narf_filesystem::FsError::NotConnected => 107,
+                        narf_filesystem::FsError::OperationNotSupported => 95, // EOPNOTSUPP
                     };
                     ctx.set_return(SyscallReturn::ok((-(errno as i64)) as u64));
                     return;
@@ -5792,6 +5793,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
         // ENOTCONN — see `FsError::NotConnected`.
         narf_filesystem::FsError::NotConnected => 107,
+        narf_filesystem::FsError::OperationNotSupported => 95, // EOPNOTSUPP
         narf_filesystem::FsError::BrokenPipe
         | narf_filesystem::FsError::StreamXrun
         | narf_filesystem::FsError::Stalled => 32,

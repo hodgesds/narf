@@ -851,6 +851,13 @@ pub enum FsError {
     /// The backing FS doesn't implement this op (e.g. virtiofs skeleton
     /// pre-Stage-4).
     Unsupported,
+    /// A device or firmware refused an operation it does not support:
+    /// Linux `-EOPNOTSUPP` from a store/show callback (`think-lmi.c`
+    /// without the save/password GUIDs, Dell sysman's "not supported"
+    /// status). Maps to `EOPNOTSUPP` on every path, where
+    /// [`FsError::Unsupported`] is the VFS dispatch signal that a read or
+    /// write reports as `EINVAL`.
+    OperationNotSupported,
     /// Data supplied by userspace was not parseable or out of range.
     /// Maps to POSIX `EINVAL`. Used by sysfs store callbacks.
     InvalidData,

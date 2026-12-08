@@ -71,6 +71,7 @@ mod cpu_arm64;
 mod edac;
 mod firmware;
 pub mod firmware_acpi;
+pub mod firmware_attributes;
 mod firmware_dt;
 mod firmware_efi;
 #[cfg(target_arch = "x86_64")]

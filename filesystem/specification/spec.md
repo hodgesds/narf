@@ -3205,6 +3205,18 @@ cases; EOVERFLOW surfaces as `FsError::InvalidData`). A write of
 with no online CPU, otherwise `irq_set_affinity`. A handler's own
 `/proc/irq/<n>/<name>/` directory is not created.
 
+`sysfs::firmware_attributes` is the firmware-attributes class
+(`drivers/firmware/firmware_attributes_class.c`): `device_create(name)` makes
+`/sys/devices/virtual/firmware-attributes/<name>` with its `subsystem` link,
+writable `uevent`, `attributes/` and `authentication/` directories and the
+`/sys/class/firmware-attributes/<name>` link, and sends `KOBJ_ADD`
+(`EEXIST` for a duplicate name); `device_unregister` sends `KOBJ_REMOVE` and
+removes both. `add_attr(kobj, name, mode, show, store)` declares one file with
+its Linux mode and fallible callbacks: no `show` reads `EIO`, no `store` is
+read-only. `notify_change` sends `KOBJ_CHANGE`. The BIOS drivers are specified
+in `drivers/platform/specification/firmware-attributes.md`.
+`FsError::OperationNotSupported` is `EOPNOTSUPP` on every path.
+
 ## 4. Invariants & safety properties
 
 - **No ambient root.** A task that holds no `Cap<FileNode, _>` can
