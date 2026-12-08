@@ -375,14 +375,16 @@ fn smoke_acpi_cppc_feedback_ctrs() -> TestResult {
     };
     let shown = dir.attr_show("feedback_ctrs").unwrap_or_default();
     let fields: Vec<&str> = shown.trim_end().split(' ').collect();
+    let counter = |field: &str, prefix: &str| {
+        field
+            .strip_prefix(prefix)
+            .and_then(|v| v.parse::<u64>().ok())
+            .is_some()
+    };
     if !shown.ends_with('\n')
         || fields.len() != 2
-        || !fields[0]
-            .strip_prefix("ref:")
-            .is_some_and(|v| v.parse::<u64>().is_ok())
-        || !fields[1]
-            .strip_prefix("del:")
-            .is_some_and(|v| v.parse::<u64>().is_ok())
+        || !counter(fields[0], "ref:")
+        || !counter(fields[1], "del:")
         || dir.attr_show("wraparound_time").as_deref() != Some("18446744073709551615\n")
     {
         return TestResult::Fail("feedback_ctrs must read ref:%llu del:%llu");
