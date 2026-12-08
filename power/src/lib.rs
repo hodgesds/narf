@@ -81,6 +81,8 @@ pub mod hwp;
 #[cfg(target_arch = "x86_64")]
 pub mod idle;
 #[cfg(target_arch = "x86_64")]
+pub mod powercap;
+#[cfg(target_arch = "x86_64")]
 pub mod pstate;
 #[cfg(target_arch = "x86_64")]
 pub mod rapl;
@@ -461,6 +463,12 @@ pub fn register_initcalls() {
     // /sys/module/pcie_aspm/parameters/policy.
     narf_init::register(Stage::Late, "pcie-aspm-param", || {
         pcie_aspm_param::install();
+        InitResult::Ok
+    });
+    // /sys/class/powercap/intel-rapl (intel_rapl_msr.c).
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Late, "powercap-intel-rapl", || {
+        powercap::install();
         InitResult::Ok
     });
     #[cfg(target_arch = "x86_64")]

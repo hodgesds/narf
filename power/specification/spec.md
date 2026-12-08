@@ -1472,6 +1472,34 @@ actuator classes. `cpufreq-init` (Stage::Late) registers the
 and on machines with no cpufreq backend, the registry's
 actuators are the fans alone.
 
+### 3.4a Powercap: intel-rapl (x86_64)
+
+```rust
+// narf_power::powercap — drivers/powercap/intel_rapl_msr.c over powercap_sys.c
+pub enum Defaults { Core, CorePl4, HswServer, SprServer, Amd }   // rapl_ids
+pub fn defaults_for(vendor: Vendor, family: u32, model: u32) -> Option<Defaults>;
+pub type ReadMsr = fn(u32) -> Option<u64>;                       // rdmsrq_safe
+pub fn publish(root: &Arc<Kobject>, defaults: Defaults, read: ReadMsr) -> bool;
+pub fn install() -> bool;   // Stage::Late "powercap-intel-rapl", rdmsr_or_gp
+```
+
+`/sys/devices/virtual/powercap/intel-rapl` (control type, `enabled` "1")
+holds `intel-rapl:0` ("package-0"), its subzones `intel-rapl:0:<hex>`
+(core, uncore, dram: the domains whose counter reads non-zero, in that
+order) and `intel-rapl:1` (psys); `/sys/class/powercap/<name>` links each.
+A zone has `name`, `energy_uj` (0400), `max_energy_range_uj`, `enabled`
+(PL1's enable bit, 0 when PL1 is locked) and per power limit whose
+register reads `constraint_<i>_{power_limit_uw, time_window_us, name,
+max_power_uw}` (long_term, short_term, peak_power on the PL4 parts).
+Values are read live and converted as `rapl_unit_xlate` does (energy in
+pJ, 15.3 µJ DRAM on the Haswell-server table). AMD families 17h/19h/1Ah get
+the package zone from `0xC0010299` / `0xC001029B`, without limits.
+LINUX-GAP: NARF programs no RAPL limit, so `enabled`, `power_limit_uw` and
+`time_window_us` stores fail as on a locked limit (ENOSYS / ENODATA); only
+package 0 is published and the per-core AMD counter is left out (the MSRs
+are read on the reading CPU); Silvermont-era Atoms and the Sapphire Rapids
+psys layout are not covered.
+
 ### 3.5 Runtime PM for devices
 
 ```rust
