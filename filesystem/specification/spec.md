@@ -2857,6 +2857,15 @@ demotes (1 GiB) adds `demote_size` (`"2048kB\n"`) and write-only `demote`.
 the 2 MiB hstate, and `/proc/meminfo` carries `HugePages_*`, `Hugepagesize`
 and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
 
+On x86 with MCA, `/sys/devices/system/machinecheck/machinecheck<N>/` (one
+per online CPU, linked from `/sys/bus/machinecheck/devices/`) projects
+`narf_arch::x86_64::mce_core` (`sysfs::machinecheck`, `mce_device_create`):
+`check_interval` and `monarch_timeout` (`"%d\n"`), `dont_log_ce`,
+`print_all`, `ignore_ce`, `cmci_disabled` (`"%d\n"` bools) and `bank<N>`
+(`"%llx\n"`, `-EINVAL` past the bank count, `-ENODEV` for a bank whose control
+reads back 0), all 0644; writes restart polling. `trigger` is absent, as
+without `CONFIG_X86_MCELOG_LEGACY`.
+
 Efivarfs exposes firmware variables as
 `VariableName-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Each regular file has
 mode 0644 and its byte stream begins with the little-endian four-byte EFI

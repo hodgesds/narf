@@ -67,6 +67,8 @@ mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
 mod hugetlb;
+#[cfg(target_arch = "x86_64")]
+mod machinecheck;
 pub(crate) mod kernel_irq;
 mod ksysfs;
 mod module_kobj;
@@ -4079,6 +4081,8 @@ fn cpu_locations(_: u32) -> Option<Vec<CpuLocation>> {
 /// masks. Extended x86 topology and the MADT logical CPU map distinguish
 /// sockets and SMT siblings, including sparse APIC IDs on hybrid CPUs.
 pub fn populate_cpu_devices() {
+    #[cfg(target_arch = "x86_64")]
+    machinecheck::populate();
     let n = smp::cpu_count().clamp(1, u64::BITS);
     let root = get_root();
     match cpu_locations(n) {

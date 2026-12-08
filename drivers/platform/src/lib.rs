@@ -58,6 +58,8 @@ pub mod intel_hid;
 #[cfg(target_arch = "x86_64")]
 pub mod intel_vsec;
 pub mod ipmi;
+#[cfg(target_arch = "x86_64")]
+pub mod mce;
 pub mod itco_wdt;
 #[cfg(target_arch = "x86_64")]
 pub mod lid;
@@ -181,6 +183,8 @@ mod tpm_fixture;
 /// Stage::Subsys initcalls for this driver crate.
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    #[cfg(target_arch = "x86_64")]
+    mce::register_initcalls();
     #[cfg(target_arch = "x86_64")]
     alienware_wmi::register_initcalls();
     #[cfg(target_arch = "x86_64")]

@@ -2238,13 +2238,24 @@ kernel_test_in!("arch/waitpkg", smoke_waitpkg_supported_path);
 fn smoke_smca_supported_path() -> TestResult {
     use crate::x86_64::smca;
     let _ = smca::supported();
-    // Decode helper is data-only; verify it compiles + runs.
-    //   bits[15:0]  = 0x0042 = instance_id
-    //   bits[31:16] = 0xBEEF = hardware_id
-    //   bits[47:44] = 0x7    = mca_type → bits[47:32] = 0x7000
-    let info = smca::SmcaBankInfo::decode(0x0000_7000_BEEF_0042);
-    if info.instance_id != 0x0042 || info.hardware_id != 0xBEEF || info.mca_type != 0x07 {
+    // `MCA_IPID`: InstanceId [31:0], HardwareID [43:32], McaType [63:48].
+    // A UMC bank (HWID 0x96, McaType 0) with instance 0x0015_0000.
+    let info = smca::SmcaBankInfo::decode(0x0000_0096_0015_0000);
+    if info.instance_id != 0x0015_0000 || info.hardware_id != 0x96 || info.mca_type != 0 {
         return TestResult::Fail("SmcaBankInfo decode misaligned");
+    }
+    if !smca::BankType::of(&info).is_umc() {
+        return TestResult::Fail("HWID 0x96 / McaType 0 is not a UMC bank");
+    }
+    let v2 = smca::SmcaBankInfo::decode(0x0001_0096_0000_0000);
+    if smca::BankType::of(&v2) != smca::BankType::UmcV2 {
+        return TestResult::Fail("McaType 1 of HWID 0x96 is not UMC_V2");
+    }
+    // `MSR_AMD64_SMCA_MCx_IPID(3)` = 0xc0002005 + 0x30.
+    if smca::bank_reg(3, smca::REG_IPID) != 0xC000_2035
+        || smca::bank_reg(0, smca::REG_DESTAT) != 0xC000_2008
+    {
+        return TestResult::Fail("SMCA register offsets differ from Linux");
     }
     TestResult::Pass
 }

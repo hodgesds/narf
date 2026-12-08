@@ -36,6 +36,22 @@ guarantee, for interrupt-context callers such as a cross-CPU call's target.
 `msr::rdmsr_safe_on_cpu` / `msr::wrmsr_safe_on_cpu` (Linux `rdmsrq_safe_on_cpu`)
 run them on another CPU through `narf_lib::smp_call::call_on_cpu`.
 
+`x86_64::mce_core` is Linux's machine-check core (`mce/core.c`): the
+`mca_config` tunables (`check_interval` 300 s, `monarch_timeout` -1 until
+`init` picks 1 s on Intel Core+ and 0 elsewhere, `dont_log_ce`, `print_all`,
+`ignore_ce`, `cmci_disabled`), per-CPU bank control (`num_banks`, `bank_ctl` →
+`BankError::{Invalid, NoDevice}`, `set_bank_ctl` + `restart`) and polling.
+`poll_cpu(cpu)` runs `machine_check_poll` on that CPU through `call_on_cpu`
+(SMCA, SER/UCNA and `MCA_DESTAT` rules, `dont_log_ce`), hands each `McRecord`
+to the decoders (`register_decoder`, then the `set_default_notifier` sink)
+and returns the next interval (halved to 10 ms after an error, doubled up to
+`check_interval`; 0 = off). Records logged before `late_init` are queued.
+`init` sets banks up Linux's way (`MCi_CTL` all-ones, read back) only when
+firmware left `CR4.MCE` set; otherwise banks keep firmware's `MCi_CTL`. NARF
+routes no CMCI or AMD threshold vector, so corrected errors are found by
+polling. `fake_enable(count, cpu)` / `fake_disable` install a lock-free fake
+bank set for smokes.
+
 `idle_halt_then_disable` requires and returns with IRQs masked. x86 uses
 `sti; hlt; cli`; aarch64 completes preceding stores with DSB and executes WFI
 while keeping DAIF.I set. A pending physical IRQ wakes WFI even when delivery
