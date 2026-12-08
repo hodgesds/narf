@@ -1403,16 +1403,8 @@ pub fn refresh_block_devices() {
             )
         });
         add_block_stacking_dirs(&kobj, is_partition);
-        kobject_add_attr(&kobj, "removable", || "0\n".to_string());
-        let queue = get_or_create_child(&kobj, "queue");
-        kobject_add_attr(&queue, "scheduler", || "none\n".to_string());
-        let volume = Arc::downgrade(&dev.dev);
-        kobject_add_attr(&queue, "logical_block_size", move || {
-            format!(
-                "{}\n",
-                volume.upgrade().map_or(0, |volume| volume.lba_size())
-            )
-        });
+        // `removable` and `queue/` belong to the gendisk (`disk_attrs`,
+        // `blk_register_queue`); a partition has `part_attrs` only.
         if is_partition {
             block_queue::add_partition_attrs(&kobj, &dev);
         } else {

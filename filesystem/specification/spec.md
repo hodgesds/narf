@@ -2505,7 +2505,8 @@ reported only. Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
-`discard_alignment`.
+`discard_alignment`, and have no `queue/` or `removable` (Linux `part_attrs`;
+the queue kobject is the gendisk's).
 The owner-readable `/proc/<pid>/task/<tid>/io` exposes the selected thread's
 seven Linux I/O counters. The numeric nonleader alias and `thread-self/io`
 use the same thread accounting. The owner-readable `/proc/<pid>/io` sums

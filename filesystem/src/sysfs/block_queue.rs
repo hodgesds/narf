@@ -271,6 +271,12 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
     let t = tunables(entry.dev_id, &*entry.dev);
     let dev: Weak<dyn BlockDeviceSync> = Arc::downgrade(&entry.dev);
 
+    // No elevator is attached to any NARF queue.
+    kobject_add_attr(queue, "scheduler", || "none\n".to_string());
+    let logical = dev.clone();
+    kobject_add_attr(queue, "logical_block_size", move || {
+        line(logical.upgrade().map_or(0, |d| d.lba_size()))
+    });
     limit_attr(queue, "hw_sector_size", &dev, |l| line(l.lbs));
     limit_attr(queue, "physical_block_size", &dev, |l| line(l.physical()));
     limit_attr(queue, "minimum_io_size", &dev, |l| {
@@ -765,10 +771,9 @@ fn smoke_sysfs_block_queue_limits_and_knobs() -> narf_kernel_test::TestResult {
         if read(&part, "start") != "2047\n"
             || read(&part, "alignment_offset") != "512\n"
             || read(&part, "discard_alignment") != "512\n"
-            || part
-                .get_child("queue")
-                .and_then(|q| q.attr_show("rotational"))
-                .is_some()
+            || part.get_child("queue").is_some()
+            || part.has_attr("removable")
+            || read(&queue, "scheduler") != "none\n"
         {
             return Err("partition attributes differ from partitions/core.c");
         }
