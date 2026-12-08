@@ -4635,6 +4635,195 @@ fn smoke_memory_grow_region_bumps_mmap_cursor() -> TestResult {
 }
 kernel_test_in!("memory", smoke_memory_grow_region_bumps_mmap_cursor);
 
+/// An in-place grow may annex only free address space (Linux
+/// `vma_expandable`: no VMA intersects the extension and `get_unmapped_area`
+/// would accept it). An interval a concurrent mmap holds between placement
+/// and publication is not free: the grow must fail with `Overlap` (mremap
+/// then moves or returns ENOMEM), and succeed once the hold is gone. Before
+/// the fix the grow only consulted the regular region tree and annexed it.
+fn smoke_memory_grow_region_refuses_held_placement() -> TestResult {
+    use crate::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    let a = AddressSpace::empty();
+    let Some(first) = a.place_mmap_va(0x1000, 0x1000) else {
+        return TestResult::Skip("no mmap placement available");
+    };
+    let base = first.base();
+    if a.map_region(Region {
+        base: VirtAddr::new(base),
+        len: 0x1000,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("initial map_region failed");
+    }
+    drop(first);
+    let Some(held) = a.place_mmap_va(0x1000, 0x1000) else {
+        return TestResult::Skip("no second mmap placement available");
+    };
+    if held.base() != base + 0x1000 {
+        return TestResult::Skip("the second placement is not adjacent to the region");
+    }
+    match a.grow_region(VirtAddr::new(base), 0x2000) {
+        Err(AddressSpaceError::Overlap) => {}
+        Ok(()) => return TestResult::Fail("grow annexed an interval an in-flight mmap holds"),
+        Err(_) => return TestResult::Fail("grow over a held interval failed with the wrong error"),
+    }
+    drop(held);
+    if a.grow_region(VirtAddr::new(base), 0x2000).is_err() {
+        return TestResult::Fail("grow failed after the hold was released");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/mremap_grow",
+    smoke_memory_grow_region_refuses_held_placement
+);
+
+/// Companion of the placement case for hugetlb: a regular region ending at
+/// a 2 MiB hugetlb mapping cannot grow into it. Hugetlb regions live outside
+/// the regular region tree, so before the fix the grow saw free space there
+/// and published a regular VMA over the huge leaf.
+fn smoke_memory_grow_region_refuses_huge_tail() -> TestResult {
+    use crate::frame::UsableRegion;
+    use crate::hugepage::{
+        alloc_hugepage_2m_on, node_stats, reserve_from_regions, HugeSize, HUGEPAGE_2M_BYTES,
+    };
+    use crate::{
+        AddressSpace, AddressSpaceError, HugeRegion, PhysAddr, Region, RegionPerms, VirtAddr,
+    };
+
+    const SYNTH_BASE: u64 = 0x41_0000_0000;
+    const HUGE_VA: u64 = 0x0000_5000_E000_0000;
+    let region = UsableRegion {
+        start: PhysAddr::new(SYNTH_BASE),
+        len: HUGEPAGE_2M_BYTES,
+    };
+    // SAFETY: synthetic bookkeeping-only address; no frame is dereferenced or
+    // donated and the reservation is drained before return.
+    let excludes = unsafe { reserve_from_regions(&[region], &[], 1, 0) };
+    if excludes.len() != 1 {
+        return TestResult::Fail("failed to reserve a synthetic 2M frame");
+    }
+    // SAFETY: topology lookup only; no synthetic memory is dereferenced.
+    let node = unsafe { crate::frame::narf_phys_node(excludes[0].0) };
+    let before = node_stats(node).free_2m;
+    let Ok(frame) = alloc_hugepage_2m_on(node) else {
+        return TestResult::Fail("strict 2M allocation failed");
+    };
+    // SAFETY: kernel test runs with paging live.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => {
+            crate::hugepage::free_hugepage(frame);
+            let _ = alloc_hugepage_2m_on(node);
+            return TestResult::Fail("user address-space creation failed");
+        }
+    };
+    // SAFETY: owned root; VA and frame are 2 MiB aligned. The synthetic frame
+    // is never dereferenced: this case only inspects VMA bookkeeping.
+    if unsafe {
+        a.map_huge_region(HugeRegion {
+            base: VirtAddr::new(HUGE_VA),
+            len: HUGEPAGE_2M_BYTES,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            size: HugeSize::M2,
+            frames: alloc::vec![frame],
+        })
+    }
+    .is_err()
+    {
+        let _ = alloc_hugepage_2m_on(node);
+        return TestResult::Fail("hugetlb mapping failed");
+    }
+    let base = HUGE_VA - 0x1000;
+    let neighbour = a
+        .map_region(Region {
+            base: VirtAddr::new(base),
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0)].into(),
+        })
+        .is_ok();
+    let grown = neighbour.then(|| a.grow_region(VirtAddr::new(base), 0x2000));
+    let region_len = a.lookup(VirtAddr::new(base)).map(|region| region.len);
+    let unmapped = a.unmap_huge_region(VirtAddr::new(HUGE_VA)).is_ok();
+    let restored = node_stats(node).free_2m == before;
+    // Drain the synthetic reservation so sibling tests see their entry state.
+    let _ = alloc_hugepage_2m_on(node);
+    match grown {
+        None => return TestResult::Fail("regular neighbour map_region failed"),
+        Some(Err(AddressSpaceError::Overlap)) => {}
+        Some(Ok(())) => {
+            return TestResult::Fail("grow published a regular VMA over a hugetlb mapping")
+        }
+        Some(Err(_)) => {
+            return TestResult::Fail("grow into a hugetlb mapping failed with the wrong error")
+        }
+    }
+    if region_len != Some(0x1000) {
+        return TestResult::Fail("a refused grow changed the region");
+    }
+    if !unmapped || !restored {
+        return TestResult::Fail("hugetlb unmap did not return the frame to its pool");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/mremap_grow",
+    smoke_memory_grow_region_refuses_huge_tail
+);
+
+/// An in-place grow publishes its tail with no invalidation of its own, so
+/// it must first retire an unmap of that VA still parked in the
+/// deferred-flush quarantine, as every other mapping publisher does. Linux
+/// has no such quarantine: munmap's `tlb_finish_mmu` completes before the
+/// VMA can be reused. Before the fix the grow left the parked range behind,
+/// so a CPU that cached the old page kept reaching its frame through the
+/// grown tail.
+fn smoke_memory_grow_region_drains_deferred_unmap_of_tail() -> TestResult {
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const BASE: u64 = 0x0000_0080_0E00_0000;
+    // SAFETY: fresh user root used only by this smoke.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    for base in [BASE, BASE + 0x1000] {
+        if a.map_region(Region {
+            base: VirtAddr::new(base),
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0)].into(),
+        })
+        .is_err()
+        {
+            return TestResult::Fail("test mappings were rejected");
+        }
+    }
+    let tail = VirtAddr::new(BASE + 0x1000);
+    if a.punch_fixed(tail, 0x1000).is_err() {
+        return TestResult::Fail("munmap of the neighbour failed");
+    }
+    if !a.__test_deferred_flush_overlaps(tail, 0x1000) {
+        return TestResult::Skip("the munmap was not deferred");
+    }
+    if a.grow_region(VirtAddr::new(BASE), 0x2000).is_err() {
+        return TestResult::Fail("grow into the unmapped neighbour failed");
+    }
+    if a.__test_deferred_flush_overlaps(tail, 0x1000) {
+        return TestResult::Fail("grow published a tail a deferred munmap still quarantines");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/mremap_grow",
+    smoke_memory_grow_region_drains_deferred_unmap_of_tail
+);
+
 /// A relocating mremap must move live translations and ownership together:
 /// the old leaves disappear, resident frames reappear at the destination
 /// without copying, and a grown tail stays absent for demand paging.

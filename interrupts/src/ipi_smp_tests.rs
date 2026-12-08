@@ -757,6 +757,77 @@ kernel_test_in!(
     smoke_tlb_wide_unmap_seen_by_flushing_context_peer
 );
 
+/// An in-place mremap grow publishes its tail with no invalidation of its
+/// own, so it must first retire a still-deferred munmap of that VA. The peer
+/// caches page Y; the boot CPU munmaps Y (a small private unmap, parked in
+/// the deferred-flush quarantine), grows the neighbouring region X over Y's
+/// VA and backs the new tail page with `2`. Before the fix the grow left the
+/// quarantine undrained and the peer kept reading Y's old frame, so a store
+/// through that translation would be lost once it was evicted.
+fn smoke_tlb_grow_over_deferred_unmap_seen_by_peer() -> TestResult {
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    let Some(space) = new_space(7) else {
+        return TestResult::Skip("could not build a test address space");
+    };
+    let tail = USER_VA + 0x1000;
+    let Some(old) = frame_with(1) else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    if space
+        .map_region(Region {
+            base: VirtAddr::new(tail),
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![old].into(),
+        })
+        .is_err()
+        // SAFETY: fresh user root built by `new_for_user`.
+        || unsafe { space.materialize() }.is_err()
+    {
+        return TestResult::Fail("could not map the neighbouring page");
+    }
+    let saw = match peer_reread(&space, cpu, tail, 1, || {
+        if space.punch_fixed(VirtAddr::new(tail), 0x1000).is_err()
+            || space.grow_region(VirtAddr::new(USER_VA), 0x2000).is_err()
+        {
+            return false;
+        }
+        // SAFETY: the boot CPU never ran `space`, so it caches nothing for
+        // the tail; the demand install edits `space`'s own root.
+        if unsafe { space.demand_alloc_page(VirtAddr::new(tail)) }.is_err() {
+            return false;
+        }
+        let Some(frame) = space
+            .lookup(VirtAddr::new(tail))
+            .and_then(|region| region.phys.get(1).copied())
+            .filter(|frame| frame.raw() != 0)
+        else {
+            return false;
+        };
+        // SAFETY: the frame was just demand-allocated for the tail and is
+        // reachable through the direct map.
+        unsafe { frame.kernel_mut_ptr::<u64>().write_volatile(2) };
+        true
+    }) {
+        Ok(saw) => saw,
+        Err(why) => return TestResult::Fail(why),
+    };
+    report(format_args!(
+        "grow over deferred unmap: cpu{cpu} tag {} read {saw:#x} from the tail",
+        space.translation_tag()
+    ));
+    if saw != 2 {
+        return TestResult::Fail("a peer read the grown tail through the unmapped page's frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_grow_over_deferred_unmap_seen_by_peer
+);
+
 static KVA: AtomicU64 = AtomicU64::new(0);
 
 /// A kernel (vmalloc) mapping the peer cached while running one address

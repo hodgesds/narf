@@ -5694,8 +5694,9 @@ impl AddressSpace {
     /// No copy or extra `materialize` is needed — the original pages keep
     /// their frames at the same virtual address.
     ///
-    /// Fails with `Overlap` if the grown tail would collide with
-    /// another region, `Unmapped` if no region starts at `base`, or
+    /// Fails with `Overlap` if the grown tail would intersect another
+    /// region, a hugetlb region, or an interval an in-flight mmap holds
+    /// (Linux `vma_expandable`), `Unmapped` if no region starts at `base`, or
     /// `AlignmentMismatch` if `new_len` isn't page-aligned. Shrinking
     /// is a no-op here (returns `Ok` leaving the region unchanged).
     pub fn grow_region(&self, base: VirtAddr, new_len: u64) -> Result<(), AddressSpaceError> {
@@ -5730,6 +5731,15 @@ impl AddressSpace {
         if new_len & 0xFFF != 0 {
             return Err(AddressSpaceError::AlignmentMismatch);
         }
+        // Deferred-flush publisher gate (see `map_region_inner`): the grown
+        // tail is published below without any invalidation of its own, so an
+        // unmap of that VA still parked in the quarantine must be retired
+        // first. Otherwise a CPU that cached the old mapping keeps reaching
+        // the old frames through the new one, and its stores to the tail are
+        // lost when the stale entry is evicted. The extension lies inside
+        // `[base, base + new_len)`, and the held VMA transaction keeps any new
+        // unmap from parking there before publication.
+        self.flush_deferred_if_overlapping(base.as_u64(), new_len >> 12);
         let huge = self.huge_regions.lock();
         let mut regions = self.regions.lock();
         let (region_base, region_len, selected_old_len) = if let Some(expected) = expected_old_len {
@@ -5771,11 +5781,26 @@ impl AddressSpace {
         if new_end > Self::USER_HALF_END {
             return Err(AddressSpaceError::OutOfRange);
         }
-        // Since the tree is non-overlapping and keyed by base, only the
-        // immediate successor can collide with the grown tail.
+        // Linux `vma_expandable`: the whole extension must be free, which is
+        // what `find_unmapped_area_locked` requires of a fresh mapping. Since
+        // the tree is non-overlapping and keyed by base, only the immediate
+        // successor can collide with the grown tail; hugetlb regions and the
+        // intervals in-flight mmaps hold (they drop the VMA transaction
+        // between placement and publication) are separate obstacles. Lock
+        // order: huge -> regions -> placements.
+        let old_end = region_base.saturating_add(region_len);
         if regions
             .successor(region_base.saturating_add(1))
             .is_some_and(|successor| successor.base.as_u64() < new_end)
+            || huge.iter().any(|region| {
+                let rb = region.base.as_u64();
+                rb < new_end && rb.saturating_add(region.len) > old_end
+            })
+            || self
+                .mmap_placements
+                .lock()
+                .iter()
+                .any(|&(placed_base, placed_end)| placed_base < new_end && placed_end > old_end)
         {
             return Err(AddressSpaceError::Overlap);
         }
@@ -9064,6 +9089,15 @@ impl AddressSpace {
     pub fn flush_deferred(&self) {
         let batch = core::mem::take(&mut *self.deferred_flush.lock());
         self.drain_deferred_batch(batch);
+    }
+
+    /// Test-only: whether an unmap of any part of `[base, base + len)` is
+    /// still parked in the deferred-flush quarantine.
+    #[doc(hidden)]
+    pub(crate) fn __test_deferred_flush_overlaps(&self, base: VirtAddr, len: u64) -> bool {
+        self.deferred_flush
+            .lock()
+            .overlaps(base.as_u64(), base.as_u64().saturating_add(len))
     }
 
     /// Drain the quarantine IF `[base, base + pages*4096)` intersects a
