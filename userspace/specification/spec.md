@@ -911,6 +911,11 @@ duplicate descriptor keeps the watch live after the original descriptor
 closes, and final close invalidates the watch without the epoll instance
 artificially retaining the file. `EPOLLERR` and `EPOLLHUP` are delivered
 regardless of the registered interest mask, matching Linux epoll semantics.
+A connected stream socket registered with an interest naming neither
+direction (`events` of 0, or `EPOLLET` alone) still arms its receive ring's
+durable cell for the hangup, as Linux `ep_insert` installs the poll hook
+whatever the mask, so the peer's close is queued on the ready list and the
+registration does not move the instance onto the polled fallback path.
 Each durable interest owns an intrusive ready-list node with four states:
 idle, queued, polling, and pending. Dequeue transfers one occurrence to exactly
 one collector; a provider callback racing the unlocked poll records pending and
@@ -963,6 +968,17 @@ callbacks once per window. Uninspected entries return to the front in their
 original order; delivered level-triggered entries return to the tail. Other
 collectors can process the remaining shared queue concurrently. A wait whose
 task-owned waiter node was never published needs no waiter-lock cleanup.
+A parked wait takes its node off the instance as soon as the sleep ends,
+before it collects and copies out events, as Linux `ep_poll` removes its wait
+entry before `ep_send_events`: an event that arrives while the task copies its
+events out wakes another sleeper, and no return path, a faulting copy-out
+included, leaves the node queued.
+The task's record of a blocking wait's epoll descriptor, which the park
+routing, the stall watchdog and the park census read as "parked in
+`epoll_wait` on this fd", is scoped to the call as Linux's on-stack `ep_poll`
+wait entry is: every return of `epoll_wait`, `epoll_pwait` and `epoll_pwait2`
+clears it, so a task that later blocks in a futex, sleep or child wait is not
+seen as an epoll waiter.
 Successive waits round-robin through
 ready level-triggered entries when the ready set exceeds `maxevents`.
 `EPOLLEXCLUSIVE` arbitration is

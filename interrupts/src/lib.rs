@@ -251,7 +251,9 @@ fn ipi_fanout_bridge(req: narf_memory::tlb_shootdown::ShootdownRequest, targets:
         // Peers run `INVPCID(1, tag)` (single-context invalidation,
         // Intel SDM Vol 3 §4.10.4.1). Matches the spec line in
         // `memory/specification/asid-pcid-isolation.md` §4 about
-        // tag-scoped fan-out.
+        // tag-scoped fan-out. Tag 0 (an address space on the flushing
+        // fallback) has no single context to name; `shoot_tag_only_mask`
+        // delivers it as a full non-global flush.
         (Some(tag), None, _) => {
             // SAFETY: x2APIC online; vector installed.
             unsafe {

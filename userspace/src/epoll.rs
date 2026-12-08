@@ -2501,6 +2501,34 @@ pub(crate) fn can_park_with_task_context(
     own_stack_enabled || legacy_yield_hook_present
 }
 
+/// The task's record of one `epoll_wait` call's sleep (`UserTaskCtx::
+/// epoll_wait_fd`), scoped to the call.
+///
+/// Linux keeps `ep_poll`'s wait entry on the caller's stack: it is queued
+/// only while the call sleeps and is gone when the call returns
+/// (`fs/eventpoll.c::ep_poll`). The record is what the park routing, the
+/// stall watchdog, the park census and `/proc` PARKREP read as "parked in
+/// epoll_wait on this fd", so it must not outlive the call either: left set
+/// after a call that slept, a later park in a futex, nanosleep or wait4 read
+/// as a stranded epoll wait whenever the epoll set had events queued.
+///
+/// Dropping clears it, which covers every return of [`epoll_wait_common`].
+/// A legacy-model park leaves through the never-returning yield hook
+/// instead; that call is still in progress, and its re-execution starts by
+/// clearing the record.
+struct EpollWaitRecord(Option<*mut crate::user_task::UserTaskCtx>);
+
+impl Drop for EpollWaitRecord {
+    fn drop(&mut self) {
+        if let Some(uctx) = self.0 {
+            // SAFETY: the in-flight task's `UserTaskCtx` from `CURRENT`, live
+            // for the whole syscall this guard is scoped to; the field is an
+            // atomic.
+            unsafe { (*uctx).epoll_wait_fd.store(0, Ordering::Release) };
+        }
+    }
+}
+
 /// `is_pwait` selects the sigmask save/restore (epoll_pwait / epoll_pwait2).
 /// `timeout_override` supplies a pre-computed ms timeout for callers whose
 /// arg3 is NOT already an `int` ms (epoll_pwait2's `timespec*`); `None` reads
@@ -2517,6 +2545,12 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
     // `fs/eventpoll.c`: `EP_MAX_EVENTS = INT_MAX / sizeof(struct epoll_event)`.
     const EP_MAX_EVENTS: i64 = i32::MAX as i64 / EPOLL_EVENT_SIZE as i64;
     let task = current_task_id();
+    // Without a polling task context (the in-kernel test harness has
+    // no user task to park), epoll_wait can't block — fall back to a
+    // single non-blocking readiness poll. `uctx` is therefore an
+    // Option; `None` forces the `timeout == 0` (non-blocking) path.
+    let uctx_opt = crate::user_task::current_user_task();
+    let _wait_record = EpollWaitRecord(uctx_opt);
 
     // `SYSCALL_DEFINE6(epoll_pwait)` runs `set_user_sigmask` BEFORE
     // `do_epoll_wait`, so a malformed sigmask outranks even a closed epfd:
@@ -2608,11 +2642,6 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
         }
     };
 
-    // Without a polling task context (the in-kernel test harness has
-    // no user task to park), epoll_wait can't block — fall back to a
-    // single non-blocking readiness poll. `uctx` is therefore an
-    // Option; `None` forces the `timeout == 0` (non-blocking) path.
-    let uctx_opt = crate::user_task::current_user_task();
     // Reset the net-I/O-wait *flag* on every (re-)entry (the syscall
     // re-executes via RIP-rewind each park cycle). We deliberately do
     // NOT drop the io-waiter here: the readiness wake `take()`s the
@@ -2682,6 +2711,18 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
     };
 
     loop {
+        // `ep_poll` takes its wait entry off `ep->wq` as soon as the sleep
+        // ends (`ep_autoremove_wake_function` on a wake, `__remove_wait_queue`
+        // after a timeout or signal), before `ep_send_events` harvests and
+        // copies anything out. Do the same before every collection. A node
+        // still eligible while this task copies its events out takes the
+        // single wake a concurrent event owes a sibling sleeping on the same
+        // instance (`wake_one_waiter` selects the queue head), so the sibling
+        // sleeps with that event queued; and a return that skipped teardown,
+        // such as a faulting copy-out, left the node queued after the call.
+        // A fresh call has nothing published, so this is one atomic load; a
+        // legacy-model re-execution finds the node its park published.
+        instance.disarm_user_wait_node(uctx_opt);
         // `maxevents` is validated as a positive `int` above, so the cast
         // back to a count cannot truncate or go negative.
         let ready = instance.collect_ready(task, maxevents as usize);
@@ -2713,7 +2754,6 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                 return;
             }
             restore(task, mask_active);
-            instance.disarm_user_wait_node(uctx_opt);
             ctx.set_return(SyscallReturn::ok(n as u64));
             return;
         }
@@ -2725,7 +2765,6 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                 return;
             }
             Some(d) if d != u64::MAX && narf_scheduler::narf_time::monotonic_ns() >= d => {
-                instance.disarm_user_wait_node(uctx_opt);
                 if let Some(uctx_ptr) = uctx_opt {
                     // SAFETY: `uctx_ptr` is the in-flight task's `UserTaskCtx` from
                     // `CURRENT`, live for this trap; `sleep_deadline_ns` is an
@@ -2759,7 +2798,6 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                             if let Some(h) = crate::signal_delivery_hook() {
                                 let _ = h(ctx, crate::Syscall::EpollWait.raw());
                             }
-                            instance.disarm_user_wait_node(uctx_opt);
                             restore(task, mask_active);
                             // SAFETY: `uctx_ptr` is the in-flight task's
                             // `UserTaskCtx` from `CURRENT`, live for this trap;
@@ -4214,4 +4252,455 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/epoll", smoke_epoll_fd_has_ready_is_et_aware);
+
+    // ── Own-stack epoll_wait fixture ─────────────────────────────────────
+
+    /// The fabricated task the own-stack fixture's `epoll_wait` runs as.
+    static PARK_TID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    fn park_task_lookup() -> u64 {
+        PARK_TID.load(Ordering::Acquire)
+    }
+
+    type ParkHook = Box<dyn FnOnce() + Send>;
+
+    /// An always-polled interest fd (no readiness cell) that follows the
+    /// waiting task's park through the only thing a provider observes, its
+    /// own polls:
+    ///  * `epoll_wait_fd` and `net_io_wait` both set: the park recheck, with
+    ///    the task about to switch out;
+    ///  * `epoll_wait_fd` set, `net_io_wait` clear: the collection pass after
+    ///    the parked task was resumed.
+    ///
+    /// `on_park` and `on_resume` run once, at those points. With
+    /// `ready_after_resume` the fd reads POLL_IN from the resumed collection on.
+    struct ParkProbeFile {
+        task: Arc<crate::task::Task>,
+        ready_after_resume: bool,
+        resumed: AtomicBool,
+        on_park: IrqSafeSpinLock<Option<ParkHook>>,
+        on_resume: IrqSafeSpinLock<Option<ParkHook>>,
+    }
+
+    impl ParkProbeFile {
+        fn new(task: &Arc<crate::task::Task>, ready_after_resume: bool) -> Arc<Self> {
+            Arc::new(Self {
+                task: Arc::clone(task),
+                ready_after_resume,
+                resumed: AtomicBool::new(false),
+                on_park: IrqSafeSpinLock::new(None),
+                on_resume: IrqSafeSpinLock::new(None),
+            })
+        }
+    }
+
+    impl FileOps for ParkProbeFile {
+        fn read<'a>(&'a self, _o: u64, _b: &'a mut [u8]) -> FsFuture<'a, usize> {
+            Box::pin(async move { Ok(0) })
+        }
+        fn write<'a>(&'a self, _o: u64, b: &'a [u8]) -> FsFuture<'a, usize> {
+            let n = b.len();
+            Box::pin(async move { Ok(n) })
+        }
+        fn stat(&self) -> Stat {
+            Stat {
+                size: 0,
+                blocks: 0,
+                mode: Mode::FILE_RO,
+                mtime_cycles: 0,
+            }
+        }
+        fn poll_readiness(&self) -> u32 {
+            let uc = &self.task.uctx;
+            if uc.epoll_wait_fd.load(Ordering::Acquire) != 0 {
+                let hook = if uc.net_io_wait.load(Ordering::Acquire) {
+                    self.on_park.lock().take()
+                } else {
+                    self.resumed.store(true, Ordering::Release);
+                    self.on_resume.lock().take()
+                };
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            if self.ready_after_resume && self.resumed.load(Ordering::Acquire) {
+                POLL_IN
+            } else {
+                0
+            }
+        }
+    }
+
+    /// One fixture `epoll_wait` call's arguments and return.
+    struct WaitCtx {
+        args: crate::syscall::SyscallArgs,
+        ret: Option<SyscallReturn>,
+    }
+
+    impl TrapContext for WaitCtx {
+        fn args(&self) -> &crate::syscall::SyscallArgs {
+            &self.args
+        }
+        fn set_return(&mut self, r: SyscallReturn) {
+            self.ret = Some(r);
+        }
+        fn user_rsp(&self) -> u64 {
+            0
+        }
+        fn rip(&self) -> u64 {
+            0
+        }
+        fn set_rip(&mut self, _rip: u64) {}
+        fn redirect_to_kernel(&mut self, _rip: u64, _rsp: u64) -> bool {
+            false
+        }
+    }
+
+    /// One fixture `epoll_wait`'s return and the events it wrote.
+    type WaitOutcome = (SyscallReturn, Vec<(u32, u64)>);
+
+    /// A registered task with an epoll fd installed in its table.
+    struct ParkFixture {
+        task: Arc<crate::task::Task>,
+        ep: Arc<EpollInstance>,
+        ep_ops: Arc<dyn FileOps>,
+        epfd: u32,
+    }
+
+    impl ParkFixture {
+        fn new(tid: u64) -> Option<Self> {
+            let task = crate::task::Task::new_registered(tid, tid);
+            let ep = EpollInstance::new();
+            let ep_ops = ep.clone() as Arc<dyn FileOps>;
+            let epfd = fd::install(
+                tid,
+                crate::fd::FdEntry {
+                    ops: Arc::clone(&ep_ops),
+                    offset: 0,
+                    flags: 0,
+                    status_flags: crate::fd::O_RDWR,
+                },
+            );
+            let Some(epfd) = epfd else {
+                let _ = crate::task::release_task(tid);
+                return None;
+            };
+            Some(Self {
+                task,
+                ep,
+                ep_ops,
+                epfd,
+            })
+        }
+
+        /// `epoll_wait(epfd, events, maxevents, -1)` as this task, on a
+        /// stackful task in the own-stack execution model (the production
+        /// one). Nothing wakes the parked call: `run_on_stackful_task`
+        /// re-polls the task, which resumes the park as a wake that selected
+        /// no waiter would (a timeout, a signal, a spurious wake). Returns
+        /// the syscall's return and the events it wrote, or `None` if the
+        /// call did not complete within the runner's poll bound.
+        fn wait(&self, maxevents: usize) -> Option<WaitOutcome> {
+            self.wait_into(None, maxevents)
+        }
+
+        /// [`Self::wait`] writing its events to `events_ptr` instead of a
+        /// fixture buffer (which then reports no events back).
+        fn wait_into(&self, events_ptr: Option<u64>, maxevents: usize) -> Option<WaitOutcome> {
+            let tid = self.task.tid;
+            let epfd = self.epfd;
+            // The reset below is a `kernel-test` scheduler seam, as in
+            // `user_task::__test_clear_hooks`.
+            #[cfg(feature = "kernel-test")]
+            let own_stack_was = narf_scheduler::stackful::user_own_stack_enabled();
+            narf_scheduler::stackful::enable_user_own_stack();
+            PARK_TID.store(tid, Ordering::Release);
+            crate::handlers::install_task_id_lookup(park_task_lookup);
+            let out: Arc<IrqSafeSpinLock<Option<WaitOutcome>>> =
+                Arc::new(IrqSafeSpinLock::new(None));
+            let slot = Arc::clone(&out);
+            let owner = Arc::clone(&self.task);
+            let ran = narf_scheduler::stackful::run_on_stackful_task(async move {
+                // SAFETY: `owner` is retained by this future for the whole
+                // body, and the context is cleared before it is dropped.
+                unsafe {
+                    narf_scheduler::stackful::set_current_user_context(
+                        Arc::as_ptr(&owner) as *mut ()
+                    )
+                };
+                let mut buf = alloc::vec![0u8; maxevents * EPOLL_EVENT_SIZE];
+                let mut ctx = WaitCtx {
+                    args: crate::syscall::SyscallArgs {
+                        arg0: epfd as u64,
+                        arg1: events_ptr.unwrap_or(buf.as_mut_ptr() as u64),
+                        arg2: maxevents as u64,
+                        arg3: u64::MAX, // timeout -1: no deadline
+                        ..crate::syscall::SyscallArgs::default()
+                    },
+                    ret: None,
+                };
+                {
+                    // The event array is a kernel buffer standing in for a
+                    // user one (see `handlers::kernel_buffers_guard`).
+                    let _kbuf = crate::handlers::kernel_buffers_guard();
+                    sys_epoll_wait(&mut ctx);
+                }
+                let ret = ctx.ret.unwrap_or(SyscallReturn::invalid_op());
+                let n = if ret.status == SyscallReturn::OK && events_ptr.is_none() {
+                    (ret.value as usize).min(maxevents)
+                } else {
+                    0
+                };
+                let events = buf
+                    .chunks_exact(EPOLL_EVENT_SIZE)
+                    .take(n)
+                    .map(|e| {
+                        (
+                            u32::from_ne_bytes(e[0..4].try_into().unwrap_or([0; 4])),
+                            u64::from_ne_bytes(e[4..12].try_into().unwrap_or([0; 8])),
+                        )
+                    })
+                    .collect();
+                *slot.lock() = Some((ret, events));
+                // SAFETY: as above.
+                unsafe {
+                    narf_scheduler::stackful::set_current_user_context(core::ptr::null_mut())
+                };
+            });
+            crate::handlers::install_task_id_lookup(|| narf_scheduler::current_task_id().raw());
+            PARK_TID.store(0, Ordering::Release);
+            #[cfg(feature = "kernel-test")]
+            if !own_stack_was {
+                narf_scheduler::stackful::__reset_user_own_stack_for_test();
+            }
+            let result = out.lock().take();
+            if ran {
+                result
+            } else {
+                None
+            }
+        }
+    }
+
+    impl Drop for ParkFixture {
+        fn drop(&mut self) {
+            let tid = self.task.tid;
+            self.task
+                .uctx
+                .parked_in_syscall
+                .store(false, Ordering::Release);
+            crate::handlers::drop_io_waiter(tid);
+            crate::handlers::drop_signal_waker(tid);
+            self.ep.disarm_wait_node(&self.task.uctx.epoll_wait_node);
+            let _ = fd::with_table(tid, |t| t.close(self.epfd));
+            let _ = crate::task::release_task(tid);
+        }
+    }
+
+    /// `ep_poll`'s wait entry lives on the caller's stack: once the call
+    /// returns nothing says the task is waiting in epoll. NARF's record of
+    /// the wait (`epoll_wait_fd`) outlived the call after a park, so a task
+    /// that later blocked in a futex — an X server waiting on its GL driver,
+    /// with clients' requests queued on its epoll set — was reported by the
+    /// stall watchdog as a parked task holding a READY epoll set, a lost
+    /// wakeup that never happened.
+    fn smoke_epoll_wait_record_ends_with_the_call() -> TestResult {
+        const TID: u64 = 0xE9_0A_51_01;
+        const PROBE_FD: i32 = 9;
+        const PROBE_DATA: u64 = 0x5EED_0001;
+        let Some(fixture) = ParkFixture::new(TID) else {
+            return TestResult::Fail("could not install the epoll fd");
+        };
+        let probe = ParkProbeFile::new(&fixture.task, true);
+        let probe_ops = probe.clone() as Arc<dyn FileOps>;
+        if !fixture.ep.ctl_add(
+            PROBE_FD,
+            &probe_ops,
+            0,
+            EPOLLIN,
+            PROBE_DATA,
+            &fixture.ep_ops,
+        ) {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        let Some((ret, events)) = fixture.wait(4) else {
+            return TestResult::Fail("the parked epoll_wait did not complete");
+        };
+        if !probe.resumed.load(Ordering::Acquire) {
+            return TestResult::Fail("epoll_wait returned without parking");
+        }
+        if ret.status != SyscallReturn::OK || events != [(EPOLLIN, PROBE_DATA)] {
+            return TestResult::Fail("the resumed epoll_wait did not deliver the ready fd");
+        }
+        if fixture.task.uctx.epoll_wait_fd.load(Ordering::Acquire) != 0 {
+            return TestResult::Fail("epoll_wait returned with its wait still recorded");
+        }
+        // The task now blocks somewhere else (a futex, say) while its epoll
+        // set stays readable: it is not waiting in epoll_wait.
+        fixture
+            .task
+            .uctx
+            .parked_in_syscall
+            .store(true, Ordering::Release);
+        let reported = crate::task::dbg_stranded_wakes()
+            .iter()
+            .any(|&(tid, _, _)| tid == TID);
+        fixture
+            .task
+            .uctx
+            .parked_in_syscall
+            .store(false, Ordering::Release);
+        if reported {
+            return TestResult::Fail(
+                "a task parked outside epoll_wait was reported as a stranded epoll waiter",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_wait_record_ends_with_the_call
+    );
+
+    /// `ep_poll` takes its wait entry off the queue before `ep_send_events`
+    /// copies anything out, so no return path can leave it queued. NARF
+    /// detached the node only after a successful copy-out: a copy-out fault
+    /// returned -EFAULT with the node still eligible at the queue head, and
+    /// the next event's single wake went to that stale node instead of a
+    /// task really sleeping on the instance, which slept with the event
+    /// queued. The same eligible node during a successful copy-out lost a
+    /// concurrent event's wake the same way.
+    fn smoke_epoll_wait_detaches_before_copy_out() -> TestResult {
+        // Below the user VA limit, so the events array passes access_ok and
+        // the fault comes from the guarded copy itself (as in the
+        // copy_file_range EFAULT smokes).
+        const UNMAPPED_USER: u64 = 0x0000_0080_0000_0000;
+        const TID: u64 = 0xE9_0A_51_02;
+        const PROBE_FD: i32 = 9;
+        __test_reset();
+        for w in &TEST_WOKE {
+            w.store(false, Ordering::Relaxed);
+        }
+        let Some(fixture) = ParkFixture::new(TID) else {
+            return TestResult::Fail("could not install the epoll fd");
+        };
+        let probe = ParkProbeFile::new(&fixture.task, true);
+        let probe_ops = probe.clone() as Arc<dyn FileOps>;
+        if !fixture
+            .ep
+            .ctl_add(PROBE_FD, &probe_ops, 0, EPOLLIN, 0, &fixture.ep_ops)
+        {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        // Parks with nothing ready, is resumed with its node unselected (as
+        // after a timeout, a signal or the park's own self-wake), collects
+        // the now-ready fd and faults copying it out.
+        let Some((ret, _)) = fixture.wait_into(Some(UNMAPPED_USER), 1) else {
+            return TestResult::Fail("the parked epoll_wait did not complete");
+        };
+        if !probe.resumed.load(Ordering::Acquire) {
+            return TestResult::Fail("epoll_wait returned without parking");
+        }
+        if ret.status != SyscallReturn::OK || ret.value as i64 != -EFAULT {
+            return TestResult::Fail("a faulting copy-out did not return -EFAULT");
+        }
+        let node = &fixture.task.uctx.epoll_wait_node;
+        let stale = node.owner.load(Ordering::Acquire) != 0;
+        // Another task sleeps on the instance; the next event must wake it.
+        let sibling = EpollWaitNode::new();
+        fixture
+            .ep
+            .set_parked_waker(&sibling, &fixture.ep_ops, &test_waker(1));
+        let registration = fixture.ep.inner.lock().interest[&PROBE_FD]
+            .registration
+            .clone();
+        fixture.ep.push_ready(&registration);
+        let sibling_woken = TEST_WOKE[1].load(Ordering::Relaxed);
+        fixture.ep.disarm_wait_node(&sibling);
+        drop(fixture);
+        __test_reset();
+        if stale {
+            return TestResult::Fail("epoll_wait returned -EFAULT with its wait node still queued");
+        }
+        if !sibling_woken {
+            return TestResult::Fail("an event's wake went to a task no longer waiting");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/epoll", smoke_epoll_wait_detaches_before_copy_out);
+
+    /// Xorg adds every client socket with `events = 0` and then modifies the
+    /// registration to the events it wants; muting a client
+    /// (`IgnoreClient`, `XGrabServer`) modifies it to `EPOLLET` alone. Linux
+    /// `ep_insert` hooks the socket's wait queue whatever the mask and
+    /// `do_epoll_ctl` always adds EPOLLERR | EPOLLHUP, so the peer's close
+    /// still queues the item and wakes the waiter with EPOLLHUP. NARF armed
+    /// no readiness cell for an interest naming neither direction: the
+    /// registration fell into the polled fallback set, which took the whole
+    /// instance off the durable wake path and left the hangup to the generic
+    /// I/O waiter.
+    fn smoke_epoll_directionless_socket_interest_waits_for_hangup() -> TestResult {
+        const ADDED: i32 = 11;
+        const MUTED: i32 = 12;
+        __test_reset();
+        for w in &TEST_WOKE {
+            w.store(false, Ordering::Relaxed);
+        }
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        let (added_peer, added) = crate::socket::SocketFile::unix_stream_pair();
+        let (muted_peer, muted) = crate::socket::SocketFile::unix_stream_pair();
+        let added_ops = added.clone() as Arc<dyn FileOps>;
+        let muted_ops = muted.clone() as Arc<dyn FileOps>;
+        if !ep.ctl_add(ADDED, &added_ops, 0, 0, 0xA, &ep_ops)
+            || !ep.ctl_add(MUTED, &muted_ops, 0, EPOLLIN | EPOLLET, 0xB, &ep_ops)
+        {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        if ep.ctl_mod(MUTED, &muted_ops, EPOLLET, 0xB, &ep_ops) != CtlModOutcome::Applied {
+            return TestResult::Fail("CTL_MOD to EPOLLET alone failed");
+        }
+        if !ep.ready.lock().always_poll.is_empty() || !ep.wakes_only_through_ready_list() {
+            return TestResult::Fail(
+                "a socket registered without IN or OUT fell back to the polled set",
+            );
+        }
+        if !ep.collect_ready(TASK, 4).is_empty() {
+            return TestResult::Fail("connected sockets with open peers were reported ready");
+        }
+
+        let node = EpollWaitNode::new();
+        ep.set_parked_waker(&node, &ep_ops, &test_waker(0));
+        drop(added_peer);
+        let added_woke = TEST_WOKE[0].load(Ordering::Relaxed);
+        let added_events: Vec<(u32, u64)> = ep.collect_ready(TASK, 4).iter().copied().collect();
+
+        ep.set_parked_waker(&node, &ep_ops, &test_waker(1));
+        drop(muted_peer);
+        let muted_woke = TEST_WOKE[1].load(Ordering::Relaxed);
+        let after: Vec<(u32, u64)> = ep.collect_ready(TASK, 4).iter().copied().collect();
+        ep.disarm_wait_node(&node);
+        __test_reset();
+
+        if !added_woke {
+            return TestResult::Fail(
+                "the peer's close did not wake a waiter for an events=0 socket",
+            );
+        }
+        if added_events != [(EPOLLHUP, 0xA)] {
+            return TestResult::Fail("an events=0 socket's peer close was not EPOLLHUP alone");
+        }
+        if !muted_woke {
+            return TestResult::Fail("the peer's close did not wake a waiter for a muted socket");
+        }
+        // The events=0 registration is level-triggered and stays hung up.
+        if !after.contains(&(EPOLLHUP, 0xB)) || !after.contains(&(EPOLLHUP, 0xA)) {
+            return TestResult::Fail("a muted socket's peer close was not delivered as EPOLLHUP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_directionless_socket_interest_waits_for_hangup
+    );
 }

@@ -4863,9 +4863,10 @@ impl SocketFile {
     ///
     /// A connected stream folds POLL_HUP into both rx (POLL_IN) and tx (POLL_OUT)
     /// so a peer close — which closes the peer's rings, i.e. OUR rx (via its tx)
-    /// and OUR tx (via its rx) — wakes a reader AND a writer. Returns `None` for
-    /// states with no cell (raw netlink / bypass) or an interest touching neither
-    /// direction, so the caller keeps the legacy full-scan + backstop path.
+    /// and OUR tx (via its rx) — wakes a reader AND a writer. An interest
+    /// naming neither direction arms only the hangup ([`Self::arm_hangup`]).
+    /// Returns `None` for states with no cell (raw netlink / bypass), so the
+    /// caller keeps the legacy full-scan + backstop path.
     fn arm_cells<F: FnMut(&narf_lib::readiness::Readiness, u32) -> u32>(
         &self,
         interest: u32,
@@ -4875,7 +4876,7 @@ impl SocketFile {
         let want_in = interest & narf_filesystem::POLL_IN != 0;
         let want_out = interest & narf_filesystem::POLL_OUT != 0;
         if !want_in && !want_out {
-            return None;
+            return self.arm_hangup(&mut arm_one, one_shot_id);
         }
         if self.is_inet_icmp_echo() {
             return self.icmp_echo_socket().map(|echo| {
@@ -5123,6 +5124,38 @@ impl SocketFile {
                 Some(ready)
             }
         }
+    }
+
+    /// [`Self::arm_cells`] for an interest naming neither direction: Xorg's
+    /// `EPOLL_CTL_ADD` with `events = 0`, made before it picks the events it
+    /// wants, or a client it muted by modifying the registration to `EPOLLET`
+    /// alone. Linux `ep_insert` hooks the file's wait queue whatever the
+    /// mask, and `do_epoll_ctl` always adds `EPOLLERR | EPOLLHUP`, so such a
+    /// registration still sleeps on the socket and the peer's close reaches
+    /// the waiter. A connected stream publishes that hangup on its receive
+    /// ring, which the peer's close closes, so arm that ring's cell for
+    /// POLL_HUP: the registration stays on the durable ready-list path
+    /// instead of the polled fallback set. Other states publish no hangup on
+    /// a durable cell and keep the fallback.
+    fn arm_hangup<F: FnMut(&narf_lib::readiness::Readiness, u32) -> u32>(
+        &self,
+        arm_one: &mut F,
+        one_shot_id: Option<u64>,
+    ) -> Option<u32> {
+        let rx = match &*self.state.lock() {
+            SocketState::UnixConnected { rx, .. }
+            | SocketState::InetConnected { rx, .. }
+            | SocketState::Inet6Connected { rx, .. } => rx.clone(),
+            _ => return None,
+        };
+        // Armed off the state lock, as the directional arm is.
+        let ready = arm_one(rx.readiness(), narf_filesystem::POLL_HUP);
+        if ready != 0 {
+            if let Some(id) = one_shot_id {
+                rx.readiness().disarm(id);
+            }
+        }
+        Some(ready)
     }
 
     /// Publish the current accept readiness level while the caller holds the

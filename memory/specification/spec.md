@@ -1331,6 +1331,9 @@ impl AddressSpace {
     /// grows without proportional descriptors. Exhaustion returns
     /// `AllocationFailed` without changing the source.
     /// Eager population occurs only after the IRQ-safe transaction is released.
+    /// In-place growth fails with `Overlap` when the extension intersects a
+    /// regular region, a hugetlb region, or an interval an `MmapPlacement`
+    /// holds (Linux `vma_expandable`); mremap then moves or returns ENOMEM.
     pub fn grow_region_limited(/* ... */) -> Result<(), AddressSpaceError>;
     pub unsafe fn grow_region_locked_limited(/* ... */)
         -> Result<Option<(u64, u64)>, AddressSpaceError>;
@@ -2081,6 +2084,13 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   treats a held interval as occupied, and dropping it after a failure
   returns the VA. Only the exec-time loader still bumps the monotonic
   cursor, in a fresh address space.
+- In-place growth annexes only free address space (Linux `vma_expandable`):
+  under the VMA transaction it takes huge -> regions -> placements and fails
+  with `Overlap` if the extension intersects a regular region, a hugetlb
+  region, or a held placement. The grown tail is published with no
+  invalidation of its own, so the grow first drains every deferred-flush
+  range overlapping it, the publisher gate `map_region` and fixed relocation
+  already run: no CPU may reach a parked unmap's frames through the tail.
 - Non-fixed base-page relocation installs the disjoint destination before
   removing the source, publishes backing ownership exactly once, invalidates
   source translations before freeing a truncated tail, and leaves it intact
