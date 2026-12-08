@@ -89,6 +89,61 @@ pub use narf_drivers_net_core::*;
 ))]
 mod tests;
 
+/// Initcall names this facade registers for the drivers selected
+/// by this build's per-driver features — the composition census's
+/// per-driver expectation source (`frame/src/census.rs`, #2929).
+/// One entry per registered name, in registration order, each
+/// gated on exactly the same `cfg` as its `register()` call in
+/// [`register_initcalls`] / [`register_late_firmware_initcalls`]
+/// below — so the list IS the registered set by construction, and
+/// a driver added to either register fn without its entry here
+/// trips the census the same way a missing
+/// `NET_GROUP_NAMES` entry would. `qemu-static-ipv4` is excluded
+/// on purpose: it is not a config key and never in the census
+/// baseline (only QEMU run paths enable that facade feature).
+pub const SELECTED_INITCALL_NAMES: &[&str] = &[
+    #[cfg(feature = "cxgb4")]
+    "cxgb4",
+    #[cfg(all(feature = "aqc1xx", not(feature = "aqc1xx-module-only")))]
+    "aqc1xx",
+    #[cfg(all(feature = "e1000", not(feature = "e1000-module-only")))]
+    "e1000",
+    #[cfg(feature = "i40e")]
+    "i40e",
+    #[cfg(feature = "realtek")]
+    "realtek",
+    #[cfg(all(feature = "mlx4", not(feature = "mlx4-module-only")))]
+    "mlx4",
+    #[cfg(feature = "mlx5")]
+    "mlx5",
+    #[cfg(feature = "ixgbe")]
+    "ixgbe",
+    #[cfg(feature = "igb")]
+    "igb",
+    #[cfg(all(feature = "igc", not(feature = "igc-module-only")))]
+    "igc",
+    #[cfg(feature = "rtl8139")]
+    "rtl8139",
+    #[cfg(feature = "atheros")]
+    "atheros",
+    #[cfg(feature = "tg3")]
+    "tg3",
+    #[cfg(feature = "vmxnet3")]
+    "vmxnet3",
+    #[cfg(feature = "forcedeth")]
+    "forcedeth",
+    #[cfg(feature = "bnxt")]
+    "bnxt",
+    #[cfg(feature = "enic")]
+    "enic",
+    #[cfg(feature = "realtek")]
+    "rtl8127-phy-firmware",
+    #[cfg(feature = "realtek")]
+    "rtl8125-phy-firmware",
+    #[cfg(feature = "realtek")]
+    "rtl8126-phy-firmware",
+];
+
 /// Register the late PHY-firmware pass.
 ///
 /// Kept out of [`register_initcalls`] because it must run after the firmware

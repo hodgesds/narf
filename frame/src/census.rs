@@ -18,18 +18,41 @@
 //! changes composition on purpose.
 //!
 //! The census fixture asserts the snapshot equals the recorded
-//! baseline for this arch, minus the names owned by any driver group
-//! the build's config left out (frame's `drivers-net` /
-//! `drivers-storage` features gate those groups' registrations, and
-//! `drivers-nvme` gates the standalone `nvme` name — it is tracked
-//! apart from the storage group, because a config can select nvme
-//! without any storage-facade driver and vice versa).
-//! The fixture is group-granular: it is exact for `all`, `minimal`,
-//! and every group-uniform config, while a hand-written *partial*
-//! `"n"` config (some keys `"y"`, some `"n"` inside one group)
-//! trips it loudly — the gate is on, so the full group set is
-//! expected, but only the `"y"` drivers registered. Per-driver
-//! `"n"` tables are still a follow-up, not this lane.
+//! baseline for this arch, minus the names owned by any driver the
+//! build's config left out. Each facade publishes the initcall
+//! names its per-driver features selected for this build
+//! (`SELECTED_INITCALL_NAMES` in `drivers/net` /
+//! `drivers/storage`, each entry gated on exactly the same `cfg`
+//! as its registration), so the fixture is per-driver: it is exact
+//! for `all`, `minimal`, every group-uniform config, and every
+//! hand-written *partial* `"n"` config — a group with some keys
+//! `"y"` and some `"n"` expects exactly the `"y"` set (#2929; the
+//! group-granular fixture this replaces tripped such configs
+//! loudly, expecting the full group set while only the `"y"`
+//! drivers had registered). Frame's `drivers-net` /
+//! `drivers-storage` features remain the group gates (a group with
+//! no `"y"` key at all is never linked, so its whole name set
+//! drops out), and `drivers-nvme` gates the standalone `nvme`
+//! name — it is tracked apart from the storage group, because a
+//! config can select nvme without any storage-facade driver and
+//! vice versa.
+//!
+//! Kernel-test habitat note: the census smokes only run under
+//! `kernel-test`, and that feature links `narf-verification`,
+//! which depends on the net/storage/nvme facades with default
+//! features — so cargo's feature unification re-enables every
+//! facade driver in a kernel-test build, whatever the config
+//! file said. In that habitat the selected set is always the
+//! full set, and this fixture agrees with the snapshot (it
+//! cannot observe a partial selection the build did not make).
+//! The per-driver tables bite in builds without verification
+//! (production `--config` builds, where the build's set IS the
+//! file's set). A partial-config kernel-test boot that actually
+//! excludes a driver needs verification's three facade deps on
+//! `default-features = false` plus cfg-gating for the smokes
+//! that use config-gated drivers (e.g. the e1000 smoke) — a
+//! follow-up for the config programme, not this lane.
+//! `configs/partial-census.toml` is the acceptance case for it.
 //!
 //! Config `"m"` drivers (design §5.6) are different: the census
 //! knows them per driver, from the `modules_load=` kernel argument
@@ -379,6 +402,31 @@ pub fn capture() {
 // group. Total is now 313. The aarch64 baseline is still `None`
 // (see below); this re-derivation covers x86_64 only.
 //
+// CORRECTION (2026-12-08, rebase onto origin/main 7fec687a,
+// merge #3159): the 2026-12-07 table predates the sysfs/debugfs
+// work, so five Late registrations were missing. Each delta name
+// is accounted for by a named, already-merged PR, verified against
+// the registration sites on main and the crate call order in
+// frame's boot sequence: PR #3159 (sysfs/debugfs gaps) added
+// `drm-debugfs` at Late (directly after `drm-devfs-bridge`, its
+// registration order in `drivers/gpu/src/lib.rs`, unconditional)
+// and, in `power/src/lib.rs`'s `register_initcalls`,
+// `acpi-sysfs-tables` (directly after `acpi-battery-enum`),
+// `power-runtime-sysfs`, `pcie-aspm-param`, and
+// `powercap-intel-rapl` (in that order, directly after
+// `power-sysfs-bridge` and before `cpu-frequency-telemetry`; the
+// last is `#[cfg(target_arch = "x86_64")]`, like its neighbours).
+// Verified two ways: a full-tree multiset diff of
+// `narf_init::register` names between the refresh base (2c5e1639)
+// and the current tip (exactly these five additions, no removals
+// or renames — a second pass over every added `Stage::` line in
+// the range agrees), and a per-file ordered register-call diff
+// (only `drivers/gpu` and `power` changed, each by pure
+// insertion). No other stage diverged, and no delta name is
+// unaccounted for. Late is now 95, total 318. CI on the reworked
+// head is the judge: if the census smoke fails there, this
+// correction is wrong, not the snapshot.
+//
 // The recording is reality, not an ideal: on x86_64 the `arch` stage
 // is empty and `ipmi`, `itco_wdt`, and `usb-r8152` each register
 // twice at Subsys (pre-existing duplicate registrations; the census
@@ -654,6 +702,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bochs-drm-card",
         "simpledrm",
         "drm-devfs-bridge",
+        "drm-debugfs",
         "drm-sysfs-bridge",
         "smbus-rmi-attn",
         "fb-scanout-picker",
@@ -677,12 +726,16 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "power-monitor",
         "power-battery-ac-resume",
         "acpi-battery-enum",
+        "acpi-sysfs-tables",
         "acpi-thermal-enum",
         "power-button-orderly-poweroff",
         "power-service",
         "acpi-ac-enum",
         "acpi-battery-notify",
         "power-sysfs-bridge",
+        "power-runtime-sysfs",
+        "pcie-aspm-param",
+        "powercap-intel-rapl",
         "cpu-frequency-telemetry",
         "cpufreq-init",
         "initramfs-mount-at-boot",
@@ -713,7 +766,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "virtio-gpu-splash",
         "mt76-firmware",
         "amdgpu-discrete-firmware",
-    ], // late: 90
+    ], // late: 95
 ];
 
 /// The recorded baseline for the running arch, if one has been
@@ -731,10 +784,11 @@ const BASELINE: Option<&[&[&str]; 8]> = None;
 /// order) plus the Late Realtek PHY-firmware patches from
 /// `register_late_firmware_initcalls` (rtl8127, then rtl8125, then
 /// rtl8126, in that function's order). Must follow the facade; if a
-/// driver is added there, add its name here *and* regenerate the
-/// baseline in the same change — the fixture failing is the
-/// reminder. (`qemu-static-ipv4` is absent on purpose: only QEMU
-/// run paths enable that facade feature, never the test path.)
+/// driver is added there, add its name here *and* to the facade's
+/// `SELECTED_INITCALL_NAMES` *and* regenerate the baseline in the
+/// same change — the fixture failing is the reminder.
+/// (`qemu-static-ipv4` is absent on purpose: only QEMU run paths
+/// enable that facade feature, never the test path.)
 const NET_GROUP_NAMES: &[&str] = &[
     "cxgb4",
     "aqc1xx",
@@ -760,9 +814,16 @@ const NET_GROUP_NAMES: &[&str] = &[
 
 /// Names the storage facade registers when frame's
 /// `drivers-storage` group is selected: six Subsys registrations,
-/// the Late RTSX card-detect poll, and the Device-stage VMD
-/// registration, from `narf_drivers_storage::register_initcalls`.
-/// Same maintenance rule as `NET_GROUP_NAMES`.
+/// the Late RTSX card-detect poll and the two Late SDHCI monitors,
+/// and the Device-stage VMD registration, from
+/// `narf_drivers_storage::register_initcalls`. Same maintenance
+/// rule as `NET_GROUP_NAMES`. (The two SDHCI Late names were
+/// missing from this table before #2929 even though the baseline
+/// records them — a `minimal` build, storage gate off, tripped the
+/// fixture on exactly those two names: expected but never
+/// registered. The per-driver `SELECTED_INITCALL_NAMES` table in
+/// the facade is the second source for the same set; the two
+/// tables must agree.)
 const STORAGE_GROUP_NAMES: &[&str] = &[
     "ahci",
     "megaraid",
@@ -771,6 +832,8 @@ const STORAGE_GROUP_NAMES: &[&str] = &[
     "sdhci",
     "rtsx",
     "rtsx-card-poll",
+    "sdhci-idle-monitor",
+    "sdhci-card-poll",
     "intel-vmd",
 ];
 
@@ -1022,8 +1085,22 @@ fn smoke_composition_census_matches_baseline() -> TestResult {
             "census snapshot missing — capture() did not run before the harness",
         );
     };
-    let net_on = cfg!(feature = "drivers-net");
-    let storage_on = cfg!(feature = "drivers-storage");
+    // Per-driver selection (#2929): each facade publishes the
+    // initcall names its per-driver features selected for this
+    // build (`SELECTED_INITCALL_NAMES`, each entry gated on exactly
+    // the same `cfg` as its registration), so a hand-written
+    // partial config — gate on, some keys `"n"` — expects exactly
+    // the `"y"` set. With the gate off the facade is not linked
+    // and the selected set is empty, so the whole group drops out
+    // exactly as the old group-granular filter did.
+    #[cfg(feature = "drivers-net")]
+    let net_selected: &[&str] = narf_drivers_net::SELECTED_INITCALL_NAMES;
+    #[cfg(not(feature = "drivers-net"))]
+    let net_selected: &[&str] = &[];
+    #[cfg(feature = "drivers-storage")]
+    let storage_selected: &[&str] = narf_drivers_storage::SELECTED_INITCALL_NAMES;
+    #[cfg(not(feature = "drivers-storage"))]
+    let storage_selected: &[&str] = &[];
     let nvme_on = cfg!(feature = "drivers-nvme");
     // Config `"m"` drivers (design §5.6): the `modules_load=`
     // argument lists the staged `.ko` guest paths — the only
@@ -1034,12 +1111,6 @@ fn smoke_composition_census_matches_baseline() -> TestResult {
     // `"m"` reasons. A raw-`--features` conflict still fails: the
     // snapshot then HAS a name the expectation excludes (and the
     // exclusion smoke below names the driver and the cause).
-    // NOTE: this subtraction cannot fix the stale baseline — the
-    // snapshot still carries registrations merged since 2026-11-04
-    // that the table lacks, so this smoke still fails on the tip
-    // for baseline reasons (see the correction note at the table).
-    // Do NOT hand-patch the table to chase it; re-derivation
-    // follows a CI run on the reworked head.
     let (module_drivers, _) = match narf_boot::args().value("modules_load") {
         Some(value) => modules_load_drivers(value),
         None => (Vec::new(), 0),
@@ -1050,8 +1121,8 @@ fn smoke_composition_census_matches_baseline() -> TestResult {
         let expected: Vec<&str> = baseline[i]
             .iter()
             .copied()
-            .filter(|n| net_on || !NET_GROUP_NAMES.contains(n))
-            .filter(|n| storage_on || !STORAGE_GROUP_NAMES.contains(n))
+            .filter(|n| !NET_GROUP_NAMES.contains(n) || net_selected.contains(n))
+            .filter(|n| !STORAGE_GROUP_NAMES.contains(n) || storage_selected.contains(n))
             .filter(|n| nvme_on || *n != "nvme")
             .filter(|n| !module_builtin_names.contains(n))
             .collect();

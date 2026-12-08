@@ -84,12 +84,24 @@
 //! (a) the `all` translation resolves to exactly frame's default
 //! feature set (verified by the `all_matches_default_build` test
 //! and by `cargo tree`); (b) the composition census fixture
-//! (`frame/src/census.rs`) is group-granular, so it is exact for
+//! (`frame/src/census.rs`) was group-granular, so it was exact for
 //! `all`, `minimal`, and every group-uniform generated config,
 //! while a hand-written *partial* config (some keys `"y"`, some
-//! `"n"` inside one group) trips the census smoke loudly — the
-//! fixture expects the full group set whenever the gate is on.
-//! Per-driver census tables are a follow-up, not this lane.
+//! `"n"` inside one group) tripped the census smoke loudly — the
+//! fixture expected the full group set whenever the gate was on.
+//! Per-driver census tables landed with #2929: each facade
+//! publishes its selected initcall names
+//! (`SELECTED_INITCALL_NAMES`, gated on exactly the same `cfg` as
+//! each registration), so the fixture now expects exactly the set
+//! the build selected — for a production build that IS the file's
+//! set, and a partial config passes the smoke there. In the
+//! kernel-test habitat the selection is unified back to the full
+//! set by narf-verification's default-features facade deps (see
+//! `frame/src/census.rs`), so the smoke there passes by
+//! agreement; making a kernel-test boot actually exclude a driver
+//! is the verification-deps follow-up.
+//! `configs/partial-census.toml` is the acceptance case (net
+//! e1000 `"n"`, everything else `"y"`).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

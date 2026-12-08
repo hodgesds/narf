@@ -60,6 +60,40 @@ mod e2e_tests;
 ))]
 mod tests;
 
+/// Initcall names this facade registers for the drivers selected
+/// by this build's per-driver features — the composition census's
+/// per-driver expectation source (`frame/src/census.rs`, #2929).
+/// One entry per registered name, in registration order, each
+/// gated on exactly the same `cfg` as its `register()` call in
+/// [`register_initcalls`] below — so the list IS the registered
+/// set by construction, and a driver added to that fn without its
+/// entry here trips the census the same way a missing
+/// `STORAGE_GROUP_NAMES` entry would. `sdhci` owns three names
+/// (its Subsys registration plus the two Late monitors); `rtsx`
+/// owns two; `vmd` owns the Device-stage `intel-vmd`.
+pub const SELECTED_INITCALL_NAMES: &[&str] = &[
+    #[cfg(feature = "ahci")]
+    "ahci",
+    #[cfg(feature = "megaraid")]
+    "megaraid",
+    #[cfg(feature = "smartpqi")]
+    "smartpqi",
+    #[cfg(feature = "mpt3sas")]
+    "mpt3sas",
+    #[cfg(feature = "sdhci")]
+    "sdhci",
+    #[cfg(feature = "rtsx")]
+    "rtsx",
+    #[cfg(feature = "rtsx")]
+    "rtsx-card-poll",
+    #[cfg(feature = "sdhci")]
+    "sdhci-idle-monitor",
+    #[cfg(feature = "sdhci")]
+    "sdhci-card-poll",
+    #[cfg(feature = "vmd")]
+    "intel-vmd",
+];
+
 /// Stage::Subsys + Stage::Device initcalls for this driver crate.
 pub fn register_initcalls() {
     #[cfg(any(
