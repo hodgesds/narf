@@ -535,6 +535,19 @@ pub fn process_comm(pid: u64) -> Option<String> {
     task_info(pid, TaskInfoQuery::Identity).map(|task| task.comm)
 }
 
+/// Process `pid`'s name and effective uid, if it is alive (`task->comm`,
+/// `__task_cred(task)->euid`), for a driver listing who holds its files
+/// (drm_debugfs.c::drm_clients_info).
+pub fn process_comm_euid(pid: u64) -> Option<(String, u32)> {
+    task_info(pid, TaskInfoQuery::Identity).map(|task| (task.comm, task.uid))
+}
+
+/// `pid_vnr`: outer process id `pid` as the calling reader's pid
+/// namespace numbers it; 0 when it is not visible there.
+pub fn process_vnr(pid: u64) -> u64 {
+    pid_report(pid).unwrap_or(0)
+}
+
 pub(crate) fn current_pid() -> u64 {
     let v = CURRENT_PID_HOOK.load(Ordering::Acquire);
     if v == 0 {

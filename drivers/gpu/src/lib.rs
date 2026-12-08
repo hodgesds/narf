@@ -839,7 +839,9 @@ pub mod drm_debugfs;
 pub mod drm_devfs_bridge;
 pub mod drm_dsc;
 pub mod drm_fb_hook;
+pub mod drm_file;
 pub mod drm_ioctl_bridge;
+pub mod drm_kms_debugfs;
 #[cfg(feature = "amdgpu")]
 pub mod drm_native_planes;
 pub mod drm_registry;

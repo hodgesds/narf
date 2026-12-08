@@ -13,14 +13,15 @@
 //! - `drm_debugfs_register`: every primary and render minor gets a symlink
 //!   `dri/<minor index>` → `<unique>` (`0`, `128`, …).
 //! - `drm_debugfs_dev_register` → `drm_debugfs_list`: `name`
-//!   (`drm_name_info`). `clients` is not created: NARF keeps no per-device
-//!   list of open files with their task, credentials and authentication.
-//!   `gem_names` is not created: NARF has no GEM flink names
-//!   (`DRIVER_GEM` without `DRM_IOCTL_GEM_FLINK`). The `framebuffer` and
-//!   `state` dumps (`drm_framebuffer_info`, `drm_state_info`) are not
-//!   created either: their lines carry the creating task, reference counts,
-//!   GEM object details and the last commit's change flags, none of which
-//!   NARF's KMS model records.
+//!   (`drm_name_info`) and `clients` (`drm_clients_info`, from the
+//!   device's open-file list in [`crate::drm_file`]). `gem_names` is not
+//!   created: NARF has no GEM flink names (`DRIVER_GEM` without
+//!   `DRM_IOCTL_GEM_FLINK`).
+//! - `drm_framebuffer_debugfs_init` (a card with mode-setting state,
+//!   DRIVER_MODESET): `framebuffer` (`drm_framebuffer_info`, in
+//!   [`crate::drm_kms_debugfs`]). The atomic `state` dump
+//!   (`drm_state_info`) is not created: its CRTC lines carry the last
+//!   commit's change flags, which NARF's KMS model does not record.
 //!
 //! The directory follows the DRM registry: a refresh hook on `dri/` adds a
 //! card's directory when it registers and removes it (with everything other
@@ -158,12 +159,31 @@ fn show_name(card: u32, out: &mut String) -> Result<(), narf_filesystem::FsError
     Ok(())
 }
 
-/// The core files of card `card`'s directory (`drm_debugfs_list`; DRM
-/// files are 0444).
+/// The core files of card `card`'s directory (`drm_debugfs_list`, then
+/// `drm_framebuffer_debugfs_init` once the card has mode-setting state;
+/// DRM files are 0444). Idempotent: a refresh re-runs it so a card whose
+/// KMS state attaches after it registered gains its modeset files.
 fn populate(card: u32, dir: &DebugDir) {
     dir.ensure_file("name", || {
         DebugFile::show(0o444, move |out| show_name(card, out))
     });
+    dir.ensure_file("clients", || {
+        DebugFile::show(0o444, move |out| {
+            out.push_str(&crate::drm_file::clients_text(card));
+            Ok(())
+        })
+    });
+    if crate::drm_registry::mode_state(card).is_some() {
+        dir.ensure_file("framebuffer", || {
+            DebugFile::show(0o444, move |out| {
+                let state = crate::drm_registry::mode_state(card)
+                    .ok_or(narf_filesystem::FsError::NoDevice)?;
+                let text = crate::drm_kms_debugfs::framebuffer_text(&state.lock());
+                out.push_str(&text);
+                Ok(())
+            })
+        });
+    }
 }
 
 /// What the registry says `dri/` should hold: per present card, its
@@ -222,6 +242,9 @@ fn refresh() {
     });
     for w in want {
         if made.iter().any(|m| same(m, &w)) {
+            if let Some(dir) = dri.child(&w.name) {
+                populate(w.card, &dir);
+            }
             continue;
         }
         let Some(dir) = dri.dir(&w.name) else {

@@ -885,6 +885,12 @@ impl GemObject {
         self.size
     }
 
+    /// The object's fake mmap offset (`drm_vma_node_offset_addr`), unique
+    /// across opens.
+    pub(crate) fn mmap_start(&self) -> u64 {
+        self.offset
+    }
+
     pub(crate) fn vm_owner(&self) -> Option<u64> {
         self.vm_owner
     }

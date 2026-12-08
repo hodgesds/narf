@@ -187,9 +187,18 @@ platform device name; a card with neither is named by its minor) with
 `name` (0444, `drm_name_info`: driver, ` dev=`, ` master=` once the master
 set its unique name, ` unique=`), and symlinks `dri/<N>` and, with a render
 node, `dri/<128+N>` to it. Unplugging or replacing a card removes its
-directory with everything in it. `clients`, `gem_names`, `framebuffer` and
-`state` are not created (no per-device open list with task and creds, no
-flink names, no fb creator/refcounts or commit change flags). Drivers add
+directory with everything in it. `clients` (`drm_clients_info`) lists the
+card's opens oldest first from the DRM file registry (`drm_file`: every
+card/render open registers a `DrmFileHandle` with its minor, client id,
+pid — `drm_file_update_pid` on each ioctl unless the open was ever master —
+and its `DRM_IOCTL_SET_CLIENT_NAME` name; master, `was_master` and magic
+stay in `drm::card::Card`, `magic_of`/`was_master`). A card with
+mode-setting state also gets `framebuffer` (`drm_framebuffer_info`: newest
+first, `allocated by` from the creating task's comm kept in
+`Framebuffer::comm`, refcount = the file's (or fbdev's) reference plus one
+per plane scanning it, and per plane the GEM object's
+`drm_gem_print_info`). `gem_names` and `state` are not created (no flink
+names, no per-commit change flags). Drivers add
 files to `drm_debugfs::device_dir(N) -> Option<DebugDir>`; the Intel HDCP
 connector files (`narf.intel.hdcp=1`) live in `dri/<unique>/<connector>/`.
 amdgpu (`amdgpu_debugfs`) adds `amdgpu_firmware_info` to the bound amdgpu
@@ -199,7 +208,8 @@ refuses with EINVAL. Discrete RDNA2 and RDNA4 cards also get
 `amdgpu_pm_info`: the owner's `AMDGPU_INFO_SENSOR` telemetry in
 `amdgpu_debugfs_pm_info_pp` form, without the MEM/VCN load, SMC feature
 mask, VCN power-state and clock-gating lines it does not report.
-`amdgpu_vbios` is not created.
+`amdgpu_vbios` (0444 blob, `amdgpu::read_vbios`) returns the VBIOS image
+probe captured, kept in the controller for the device's life.
 
 amdgpu registers no DRM card for `Family::Phoenix` (Phoenix1/2 and
 HawkPoint1 `1002:1900`): `amdgpu::publishes_drm_card`. Its DCN 3.1.4 path

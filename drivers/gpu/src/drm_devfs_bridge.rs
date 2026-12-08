@@ -159,6 +159,8 @@ pub struct DriCardFile {
     /// mints the sync_file fds — fd tables belong to that layer, exactly
     /// like EXECBUFFER's FENCE_FD_OUT.
     pending_out_fences: narf_lib::sync::IrqSafeSpinLock<Vec<(u64, u64)>>,
+    /// This open on the device's file list (`drm_file`, `dev->filelist`).
+    drm_file: crate::drm_file::DrmFileHandle,
     /// Declared last so every per-file namespace drops before reconfiguration
     /// can observe this open's final client lease gone.
     #[cfg(feature = "intel")]
@@ -263,6 +265,7 @@ impl DriCardFile {
                 crate::drm::card::DrmEventQueue::new(),
             )),
             pending_out_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+            drm_file: crate::drm_file::DrmFileHandle::open(index, index, open_id),
             #[cfg(feature = "intel")]
             _intel_client: intel_client,
         })
@@ -738,6 +741,15 @@ impl FileOps for DriCardFile {
         Box::pin(async move {
             crate::drm_ioctl_bridge::reset_invalid_line();
             let result = async move {
+                // drm_ioctl: drm_file_update_pid, then the core table.
+                self.drm_file.file().update_pid();
+                if cmd == crate::drm_file::DRM_IOCTL_SET_CLIENT_NAME {
+                    return crate::drm_file::set_client_name_ioctl(
+                        self.drm_file.file(),
+                        arg,
+                        context,
+                    );
+                }
                 #[cfg(feature = "intel")]
                 if let Some(result) = self
                     .intel
@@ -1658,6 +1670,8 @@ pub struct DriRenderFile {
     amdgpu_bo_lists: crate::amdgpu_bo_list::BoListTable,
     /// Per-open SET_CLIENT_CAP state, matching Linux `struct drm_file`.
     client_caps: crate::drm_ioctl_bridge::DrmClientCaps,
+    /// This open on the device's file list (`drm_file`, `dev->filelist`).
+    drm_file: crate::drm_file::DrmFileHandle,
     /// Outlives GEM/VM/queue namespaces, including their destructor work.
     #[cfg(feature = "intel")]
     _intel_client: Option<crate::intel_gpu_ccs_control::ClientLease>,
@@ -1900,6 +1914,15 @@ impl FileOps for DriRenderFile {
         Box::pin(async move {
             crate::drm_ioctl_bridge::reset_invalid_line();
             let result = async move {
+                // drm_ioctl: drm_file_update_pid, then the core table.
+                self.drm_file.file().update_pid();
+                if cmd == crate::drm_file::DRM_IOCTL_SET_CLIENT_NAME {
+                    return crate::drm_file::set_client_name_ioctl(
+                        self.drm_file.file(),
+                        arg,
+                        context,
+                    );
+                }
                 #[cfg(feature = "intel")]
                 if let Some(result) = self
                     .intel
@@ -2150,6 +2173,11 @@ impl DirOps for DriDir {
                             #[cfg(feature = "amdgpu")]
                             amdgpu_bo_lists: crate::amdgpu_bo_list::BoListTable::new(),
                             client_caps: crate::drm_ioctl_bridge::DrmClientCaps::new(),
+                            drm_file: crate::drm_file::DrmFileHandle::open(
+                                idx,
+                                render_idx,
+                                NO_MASTER_OPEN_ID,
+                            ),
                             #[cfg(feature = "intel")]
                             _intel_client: intel_client,
                         }));

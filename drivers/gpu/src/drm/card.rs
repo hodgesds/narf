@@ -262,6 +262,9 @@ pub struct Framebuffer {
     /// Intel GEM handles (`drm_framebuffer.obj[0]`).
     #[cfg(feature = "intel")]
     pub intel: Option<IntelFb>,
+    /// `drm_framebuffer::comm`: the name of the task that made it
+    /// (drm_framebuffer_init copies `current->comm`).
+    pub comm: alloc::string::String,
 }
 
 impl Framebuffer {
@@ -1247,6 +1250,10 @@ pub struct Card {
     /// Next magic to hand out. Starts at 1: magic 0 is never valid, matching
     /// `idr_init_base(&master->magic_map, 1)`.
     next_magic: u32,
+    /// Opens that have held master since they opened (`drm_file::was_master`,
+    /// set by drm_set_master): such a file counts as authenticated and keeps
+    /// the pid it opened with (drm_file_update_pid). Pruned at close.
+    was_master: Vec<u64>,
     /// Real sink data for native-driver connectors (see [`NativeOutput`]).
     pub native: Vec<NativeOutput>,
     /// The hardware vblank clock of a driver that scans out natively;
@@ -1553,6 +1560,7 @@ impl Card {
             released_backing: Vec::new(),
             magics: Vec::new(),
             next_magic: 1,
+            was_master: Vec::new(),
             native: Vec::new(),
             vblank_source: None,
             plane_formats: None,
@@ -1665,14 +1673,27 @@ impl Card {
     /// becomes its master automatically. No-op if a master already exists —
     /// a later opener stays non-master until it runs `SET_MASTER`.
     pub fn master_open(&mut self, open_id: u64) {
-        if open_id != 0 {
-            let _ = self.current_master.compare_exchange(
-                0,
-                open_id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+        if open_id != 0
+            && self
+                .current_master
+                .compare_exchange(0, open_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.note_was_master(open_id);
         }
+    }
+
+    /// drm_set_master's `fpriv->was_master = true`.
+    fn note_was_master(&mut self, open_id: u64) {
+        if !self.was_master.contains(&open_id) {
+            self.was_master.push(open_id);
+        }
+    }
+
+    /// Whether `open_id` has held master since it opened
+    /// (`drm_file::was_master`).
+    pub fn was_master(&self, open_id: u64) -> bool {
+        open_id != 0 && self.was_master.contains(&open_id)
     }
 
     /// Whether any open currently holds DRM master.
@@ -1734,6 +1755,7 @@ impl Card {
                 .compare_exchange(0, open_id, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
+            self.note_was_master(open_id);
             return Ok(());
         }
         Err(MasterBusy)
@@ -1761,6 +1783,7 @@ impl Card {
         let _ =
             self.current_master
                 .compare_exchange(open_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        self.was_master.retain(|&o| o != open_id);
         #[cfg(feature = "intel")]
         {
             self.intel_restore_pending |= self.intel_display;
@@ -1792,6 +1815,15 @@ impl Card {
             }
             None => false,
         }
+    }
+
+    /// The magic `open_id` holds (`drm_file::magic`, 0 before its first
+    /// GET_MAGIC) and whether AUTH_MAGIC authenticated it.
+    pub fn magic_of(&self, open_id: u64) -> (u32, bool) {
+        self.magics
+            .iter()
+            .find(|m| open_id != 0 && m.1 == open_id)
+            .map_or((0, false), |m| (m.0, m.2))
     }
 
     /// `drm_file_free`: forget a closing open's magic.
@@ -2742,6 +2774,7 @@ impl Card {
             creator: None,
             #[cfg(feature = "intel")]
             intel: None,
+            comm: crate::drm_file::current_comm(),
         });
         Ok(id)
     }
@@ -2827,6 +2860,7 @@ impl Card {
             creator: None,
             #[cfg(feature = "intel")]
             intel: None,
+            comm: crate::drm_file::current_comm(),
         });
         Ok(id)
     }
@@ -2996,6 +3030,7 @@ impl Card {
                 owner,
                 ccs: None,
             }),
+            comm: crate::drm_file::current_comm(),
         });
         Ok(id)
     }
@@ -3084,6 +3119,7 @@ impl Card {
                 owner,
                 ccs: Some(planes),
             }),
+            comm: crate::drm_file::current_comm(),
         });
         Ok(id)
     }
@@ -3284,6 +3320,7 @@ impl Card {
                     creator: None,
                     #[cfg(feature = "intel")]
                     intel: None,
+                    comm: crate::drm_file::current_comm(),
                 });
                 self.console_fb = Some(id);
                 id
@@ -3308,7 +3345,9 @@ impl Card {
             .iter()
             .position(|fb| fb.id == fb_id)
             .ok_or(CardError::UnknownFb)?;
-        let fb = self.framebuffers.swap_remove(pos);
+        // Order-preserving: `framebuffers` is creation order, which
+        // debugfs `framebuffer` walks (drm_for_each_fb).
+        let fb = self.framebuffers.remove(pos);
         let mut disabled = Vec::new();
         // drm_framebuffer_remove: a plane still scanning this framebuffer is
         // disabled, and with the primary plane its CRTC (atomic_remove_fb
