@@ -351,6 +351,25 @@ pub fn remote_barrier_available() -> bool {
     cpu_count() <= 1 || BARRIER_POKE.load(Ordering::Acquire) != 0
 }
 
+/// Whether an interrupt controller delivers the barrier IPI, which
+/// [`crate::smp_call`] also rides.
+pub(crate) fn barrier_poke_installed() -> bool {
+    BARRIER_POKE.load(Ordering::Acquire) != 0
+}
+
+/// Raise the barrier IPI on `targets` (no-op before it is wired): the
+/// target runs [`service_pending_barriers`], which also drains
+/// [`crate::smp_call`]'s mailbox.
+pub(crate) fn barrier_poke(targets: u64) {
+    let poke = BARRIER_POKE.load(Ordering::Acquire);
+    if poke != 0 {
+        // SAFETY: only `BarrierPokeFn as usize` is ever stored, and it is
+        // non-null here.
+        let poke: BarrierPokeFn = unsafe { core::mem::transmute(poke) };
+        poke(targets);
+    }
+}
+
 /// Execute a full memory barrier on every online CPU in `targets`, and
 /// return only once all of them have done so.
 ///
@@ -440,6 +459,8 @@ pub fn remote_barrier(targets: u64) -> bool {
 /// request was published. This is the same property Linux leans on when it
 /// skips the current CPU in `membarrier_global_expedited`.
 pub fn service_pending_barriers() {
+    // The same IPI and spin paths carry `smp_call`'s single-CPU calls.
+    crate::smp_call::service_pending_calls();
     let target = crate::percpu::current_cpu().min(MAX_CPUS - 1);
     let sources = BARRIER_PENDING[target].swap(0, Ordering::AcqRel);
     if sources == 0 {

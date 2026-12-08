@@ -35,6 +35,7 @@ pub mod percpu;
 pub mod perf;
 pub mod readiness;
 pub mod smp;
+pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
 

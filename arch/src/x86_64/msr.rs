@@ -179,6 +179,18 @@ pub fn rdmsr_or_gp(index: u32) -> Result<u64, MsrFault> {
     }
 }
 
+/// [`rdmsr_or_gp`] from interrupt context (a cross-CPU call's target, an
+/// IPI handler): an outer probe the interrupt landed inside, armed or
+/// already caught, is preserved across the access.
+pub fn rdmsr_or_gp_nested(index: u32) -> Result<u64, MsrFault> {
+    crate::x86_64::probe::nested_register_access(|| rdmsr_or_gp(index))
+}
+
+/// [`wrmsr_or_gp`] from interrupt context; see [`rdmsr_or_gp_nested`].
+pub fn wrmsr_or_gp_nested(index: u32, value: u64) -> Result<(), MsrFault> {
+    crate::x86_64::probe::nested_register_access(|| wrmsr_or_gp(index, value))
+}
+
 /// Write a 64-bit MSR, catching `#GP` instead of panicking.
 ///
 /// Same probe-armed pattern as [`rdmsr_or_gp`]. Use for MSRs that

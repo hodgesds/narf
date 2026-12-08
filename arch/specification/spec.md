@@ -30,7 +30,9 @@ The class count respects other resources selected by the same PQR_ASSOC.
 `allocation_mask` and `program_allocation_mask` use recoverable MSR accesses
 and verify programmed masks. `set_allocation_class` preserves the RMID and
 checks hardware readback. Local register probes preserve an interrupted
-probe's pending recovery address and fault result.
+probe's pending recovery address and fault result; `msr::rdmsr_or_gp_nested`
+and `msr::wrmsr_or_gp_nested` are the recoverable MSR accesses with that
+guarantee, for interrupt-context callers such as a cross-CPU call's target.
 
 `idle_halt_then_disable` requires and returns with IRQs masked. x86 uses
 `sti; hlt; cli`; aarch64 completes preceding stores with DSB and executes WFI
