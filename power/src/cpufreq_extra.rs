@@ -19,9 +19,9 @@
 //! an MSR or wait for another CPU, so the files register once every online
 //! CPU has reported its CAP1 ([`try_register`]).
 //!
+//! `boost` and `cpufreq/boost` are [`crate::cpufreq_boost`]'s.
+//!
 //! Not offered:
-//! - `boost` and `cpufreq/boost`: NARF has no core-performance-boost
-//!   control to toggle.
 //! - `stats/` (`cpufreq_stats`): Linux has none for amd-pstate or
 //!   intel_pstate (no frequency table); the `_PSS` backend never switches
 //!   P-states yet (`_PCT` programming is pending), so it has no

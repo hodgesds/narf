@@ -299,9 +299,27 @@ CAP1 highest perf.
 Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
 lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
 (`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table
-naming other registers registers nothing). Not offered: `boost` (no CPB
-control), `stats/` (no frequency-table transitions), `acpi_cppc/
-{feedback_ctrs,wraparound_time}` (need a read on the CPU itself).
+naming other registers registers nothing). Not offered: `stats/` (no
+frequency-table transitions), `acpi_cppc/{feedback_ctrs,wraparound_time}`
+(need a read on the CPU itself).
+
+`cpufreq_boost` covers core performance boost. The files exist as the
+backend's Linux driver defines them. amd-pstate-epp and acpi-cpufreq (the
+latter with CPB or IDA) have `cpufreq/boost` and `policyN/boost`. intel_pstate
+has `intel_pstate/{status,no_turbo}` and no `boost`. `boost` follows
+`cpufreq.c`: `show_boost` is the driver's flag, and `store_boost` is
+`kstrtobool` plus `cpufreq_boost_trigger_state` (every supporting policy,
+stopping at the first failure; with none it is `-EOPNOTSUPP`, then `EINVAL`).
+`store_local_boost` is `EINVAL` while the driver's boost is off or the policy
+lacks support. A policy is set up from its CPU's worker (`cpu_online`, as
+`cpufreq_online`). amd-pstate's support is HWCR `CPB_DIS` clear, and its
+`set_boost` caps `cpuinfo_max_freq` at the nominal perf with no MSR write
+(`cpufreq::set_turbo_cap`; the policy request is kept and the window in
+effect is capped, as under the `boost_freq_req` QoS bound). acpi-cpufreq's
+`set_boost` toggles HWCR `CPB_DIS` / `MISC_ENABLE` `TURBO_DISABLE` on the
+policy's CPU through `narf_lib::smp_call::call_on_cpu`. `no_turbo` starts as
+the BIOS turbo-disable bit and caps every online CPU while set; clearing it
+with turbo disabled by the BIOS is `EPERM`.
 
 ```rust
 pub struct Opp { pub freq_khz: u32, pub voltage_uv: u32 }
@@ -325,6 +343,8 @@ pub fn perf_to_khz(perf: u8, nominal_perf: u8, nominal_freq_khz: u64) -> u64;
 pub fn khz_to_perf(khz: u64, nominal_perf: u8, nominal_freq_khz: u64) -> u8;
 pub fn cpuinfo_khz_range(cpu: CpuId) -> Option<(u64, u64)>;
 pub fn window_khz(cpu: CpuId) -> Option<(u64, u64)>;
+pub(crate) fn set_turbo_cap(cpu: CpuId, capped: bool) -> Result<(), CpuFreqError>;
+pub fn cpufreq_boost::{trigger_state(bool), set_local_boost(cpu, bool), store_no_turbo(&[u8])};
 pub fn set_policy(cpu: CpuId, policy: Policy) -> Result<(), CpuFreqError>;
 pub fn set_epp(cpu: CpuId, epp: u8) -> Result<(), CpuFreqError>;
 pub fn set_window(cpu: CpuId, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqError>;
