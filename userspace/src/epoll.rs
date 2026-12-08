@@ -2083,6 +2083,70 @@ pub fn epoll_fd_has_ready(task: u64, epfd: u32) -> bool {
         .is_some_and(|inst| inst.has_deliverable(task))
 }
 
+/// Watchdog-only view of a parked `epoll_wait`: the state that says where a
+/// wake could have been lost when the instance holds a deliverable event and
+/// its waiter still sleeps. A `None` field was contended when sampled: the
+/// report path try-locks, so it never spins on a lock a wedged CPU holds.
+#[derive(Clone, Copy, Debug)]
+pub struct EpollStrandState {
+    /// Registrations on the ready list (Linux `rdllist`).
+    pub ready_len: Option<usize>,
+    /// Sources with no readiness cell (polled at collect) and timed sources.
+    pub always_poll: Option<usize>,
+    pub deadline_poll: Option<usize>,
+    /// The lockless `waitqueue_active` gate [`EpollInstance::push_ready`]
+    /// consults before selecting a waiter.
+    pub has_parked_waiters: bool,
+    /// Waiter-queue length and its eligible prefix (what a wake can select).
+    pub waiters: Option<usize>,
+    pub eligible: Option<usize>,
+    /// The task's own node: linked on this instance, in the eligible prefix,
+    /// and holding the waker a selection fires.
+    pub node_owned_here: bool,
+    pub node_eligible: bool,
+    pub node_has_waker: Option<bool>,
+}
+
+impl EpollInstance {
+    fn dbg_strand_state(&self, node: &EpollWaitNode) -> EpollStrandState {
+        let ready = self
+            .ready
+            .try_lock()
+            .map(|r| (r.len, r.always_poll.len(), r.deadline_poll.len()));
+        let owned_here = node.owner.load(Ordering::Acquire) == self as *const Self as usize;
+        let waiters = self.waiters.try_lock().map(|w| {
+            // SAFETY: the held waiters lock owns the waker slot of a node
+            // linked on this instance; an unowned node's slot is not read.
+            let has_waker = owned_here && unsafe { (*node.waker.get()).is_some() };
+            (w.len, w.eligible, has_waker)
+        });
+        EpollStrandState {
+            ready_len: ready.map(|r| r.0),
+            always_poll: ready.map(|r| r.1),
+            deadline_poll: ready.map(|r| r.2),
+            has_parked_waiters: self.has_parked_waiters.load(Ordering::Acquire),
+            waiters: waiters.map(|w| w.0),
+            eligible: waiters.map(|w| w.1),
+            node_owned_here: owned_here,
+            node_eligible: node.eligible.load(Ordering::Acquire),
+            node_has_waker: waiters.map(|w| w.2),
+        }
+    }
+}
+
+/// [`EpollStrandState`] of `task`'s epoll fd `epfd` for its wait node, or
+/// `None` if `epfd` is no longer an epoll instance in `task`'s table.
+pub(crate) fn dbg_strand_state(
+    task: u64,
+    epfd: u32,
+    node: &EpollWaitNode,
+) -> Option<EpollStrandState> {
+    epoll_ops(task, epfd)
+        .as_ref()
+        .and_then(as_epoll)
+        .map(|inst| inst.dbg_strand_state(node))
+}
+
 /// View an fd's ops as an `EpollInstance`, if it is one.
 fn as_epoll(ops: &Arc<dyn FileOps>) -> Option<&EpollInstance> {
     ops.as_any()?.downcast_ref::<EpollInstance>()
@@ -3658,6 +3722,53 @@ mod tests {
         "userspace/epoll",
         smoke_epoll_ctl_seed_wakes_existing_waiter
     );
+
+    /// The watchdog's strand detail follows the wait node through park,
+    /// selection by a ready fd's wake, and disarm, so a reported strand says
+    /// which of those steps it is stuck after.
+    fn smoke_epoll_strand_state_tracks_wait_node() -> TestResult {
+        TEST_WOKE[0].store(false, Ordering::Relaxed);
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        let node = EpollWaitNode::new();
+        let idle = ep.dbg_strand_state(&node);
+        if idle.node_owned_here || idle.has_parked_waiters || idle.waiters != Some(0) {
+            return TestResult::Fail("idle instance reports a parked waiter");
+        }
+        ep.set_parked_waker(&node, &ep_ops, &test_waker(0));
+        let parked = ep.dbg_strand_state(&node);
+        if !parked.node_owned_here
+            || !parked.node_eligible
+            || parked.node_has_waker != Some(true)
+            || !parked.has_parked_waiters
+            || parked.eligible != Some(1)
+            || parked.ready_len != Some(0)
+        {
+            return TestResult::Fail("parked node not reported linked, eligible and armed");
+        }
+        let file = RaceFile::new(POLL_IN, false, false);
+        let file_ops = file.clone() as Arc<dyn FileOps>;
+        if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0, &ep_ops) {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        let woken = ep.dbg_strand_state(&node);
+        if !TEST_WOKE[0].load(Ordering::Relaxed)
+            || !woken.node_owned_here
+            || woken.node_eligible
+            || woken.has_parked_waiters
+            || woken.eligible != Some(0)
+            || woken.ready_len != Some(1)
+        {
+            return TestResult::Fail("a selected node is not reported listed-and-selected");
+        }
+        ep.disarm_wait_node(&node);
+        let done = ep.dbg_strand_state(&node);
+        if done.node_owned_here || done.waiters != Some(0) {
+            return TestResult::Fail("disarmed node still reported on the instance");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/epoll", smoke_epoll_strand_state_tracks_wait_node);
 
     fn smoke_epoll_ctl_add_mod_del_round_trip() -> TestResult {
         // The three instance locks (`inner` / `ready` / `waiters`) are

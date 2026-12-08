@@ -1669,6 +1669,56 @@ pub fn dbg_stranded_wakes() -> alloc::vec::Vec<(u64, u64, u32)> {
     out
 }
 
+/// One report line for a task [`dbg_stranded_wakes`] flagged: its epoll
+/// instance's wake state for the task's own wait node (see
+/// [`crate::epoll::EpollStrandState`]) and the park flags that route its
+/// wake. It tells apart a node that was never eligible, a gate that read
+/// empty, and a wake that fired into the scheduler (paired with the slot
+/// state the caller prints). `None` once the task is gone or has left the
+/// epoll wait. Report path only.
+pub fn dbg_epoll_strand_detail(tid: u64) -> Option<alloc::string::String> {
+    let t = task_registry_snapshot()
+        .into_iter()
+        .find(|t| t.tid == tid)?;
+    let encoded = t.uctx.epoll_wait_fd.load(Ordering::Relaxed);
+    if encoded == 0 {
+        return None;
+    }
+    let epfd = (encoded - 1) as u32;
+    let s = crate::epoll::dbg_strand_state(tid, epfd, &t.uctx.epoll_wait_node)?;
+    let n = |v: Option<usize>| {
+        v.map_or(alloc::string::String::from("busy"), |v| {
+            alloc::format!("{v}")
+        })
+    };
+    let b = |v: Option<bool>| match v {
+        Some(v) => {
+            if v {
+                "true"
+            } else {
+                "false"
+            }
+        }
+        None => "busy",
+    };
+    Some(alloc::format!(
+        "ready_len={} always_poll={} deadline_poll={} has_parked_waiters={} waiters={} eligible={} node_owned={} node_eligible={} node_waker={} durable={} net_io={} deadline={:#x} park_checks={}",
+        n(s.ready_len),
+        n(s.always_poll),
+        n(s.deadline_poll),
+        s.has_parked_waiters,
+        n(s.waiters),
+        n(s.eligible),
+        s.node_owned_here,
+        s.node_eligible,
+        b(s.node_has_waker),
+        t.uctx.durable_io_wait.load(Ordering::Relaxed),
+        t.uctx.net_io_wait.load(Ordering::Relaxed),
+        t.uctx.sleep_deadline_ns.load(Ordering::Relaxed),
+        t.uctx.dbg_park_checks.load(Ordering::Relaxed),
+    ))
+}
+
 /// One reported stranded `poll`/`ppoll` waiter:
 /// `(tid, pid, fd, revents, park_checks, deadline_ns, net_io_wait,
 /// wait_child_pending, stopped, scans)`.

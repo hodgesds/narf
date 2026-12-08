@@ -905,6 +905,27 @@ mod stall_wd {
                         TrapWriter,
                         "STALL-WD stranded tid={tid} pid={pid} epfd={epfd}"
                     );
+                    // Where the wake was lost: the epoll instance's view of
+                    // this task's wait node, then the scheduler slot (as the
+                    // poll-stranded report prints it). Poll strands, already
+                    // reported above, have no epoll detail and are skipped.
+                    if let Some(detail) = narf_userspace::task::dbg_epoll_strand_detail(tid) {
+                        let _ = writeln!(TrapWriter, "STALL-WD   epoll tid={tid} {detail}");
+                        match narf_scheduler::dbg_slot_state(tid) {
+                            Some((awake, home, qlen, aff, qcpu, allowed)) => {
+                                let _ = writeln!(
+                                    TrapWriter,
+                                    "STALL-WD   slot tid={tid} awake={awake} home_cpu={home} qlen={qlen} aff={aff:#x} queued_on={qcpu} cpu_allowed={allowed}"
+                                );
+                            }
+                            None => {
+                                let _ = writeln!(
+                                    TrapWriter,
+                                    "STALL-WD   slot tid={tid} NOT QUEUED — no ready-queue slot owns this task"
+                                );
+                            }
+                        }
+                    }
                 }
                 if !STRANDED_DUMPED.swap(true, Ordering::Relaxed) {
                     dump();
