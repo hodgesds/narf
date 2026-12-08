@@ -30,8 +30,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::FsError;
 
+/// A feature: its name, whether it is on, and how to turn it on and off.
+type Feature = (&'static str, fn() -> bool, fn(), fn());
+
 /// The features NARF honours, in `kernel/sched/features.h` order.
-const FEATURES: [(&str, fn() -> bool, fn(), fn()); 2] = [
+const FEATURES: [Feature; 2] = [
     (
         "NEXT_BUDDY",
         narf_scheduler::wake_next_enabled,
