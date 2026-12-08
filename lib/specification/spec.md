@@ -469,6 +469,16 @@ must not take locks, sleep or allocate. An offline or out-of-range target
 gives `Offline`. Before an interrupt controller wires the IPI, the answer is
 `Unavailable`.
 
+### 3.14 Big-endian CRC-32 (`crc32`)
+
+```rust
+pub fn crc32_be(crc: u32, data: &[u8]) -> u32;   // lib/crc32.c crc32_be
+```
+
+Polynomial 0x04C11DB7, MSB first, no reflection and no final inversion;
+the caller seeds it (`!0` for CRC-32/MPEG-2). Table driven (one 1 KiB
+`const` table).
+
 ## 4. Invariants & safety properties
 
 - All `no_std`-clean. No hidden `alloc` dependency without a

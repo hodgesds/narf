@@ -163,6 +163,12 @@ warning naming the sizes to the boot UART at store time (#960 — a
 256-byte cap previously dropped trailing tokens, including the test
 harness's `test_subsystem_exclude=`, without a trace).
 
+`narf_boot::dtb_crc::{record(phys, blob), boot_crc(phys, len) -> Option<u32>}`:
+the aarch64 `parse_raw` records `crc32_be(~0, blob)` over the DTB's
+`fdt_totalsize` bytes as soon as it has the blob (Linux
+`early_init_dt_verify` → `of_fdt_crc32`); `/sys/firmware/fdt` is published
+only while the blob still matches it.
+
 **Handoff validation checks (binding):**
 
 1. Every retained memory-map region is non-empty, its end address does

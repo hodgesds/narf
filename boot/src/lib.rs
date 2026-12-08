@@ -20,6 +20,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod args;
+pub mod dtb_crc;
 pub mod firmware;
 pub mod info;
 

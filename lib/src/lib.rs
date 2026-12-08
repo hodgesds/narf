@@ -23,6 +23,7 @@ pub mod bitmap;
 pub mod clockevent_scale;
 pub mod context;
 pub mod cputime;
+pub mod crc32;
 pub mod deferred_wake;
 pub mod directmap;
 pub mod errno;

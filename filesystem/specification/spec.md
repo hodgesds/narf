@@ -412,7 +412,10 @@ terminated). Names that collide in one directory are renamed `<name>#<N>`
 (`safe_name`), properties after a node's first subnode are dropped as libfdt
 drops them, and nodes 63 or more levels deep are skipped (`FDT_MAX_DEPTH`).
 Property files read the reserved firmware blob on demand. `/sys/firmware/fdt`
-(0400) is the whole blob (`of_fdt_raw_init`, without its boot-time CRC check).
+(0400) is the whole blob (`of_fdt_raw_init`), created only when the blob's
+`crc32_be(~0, ..)` equals the one the boot handoff recorded
+(`narf_boot::dtb_crc`); otherwise the console gets Linux's
+`OF: fdt: not creating '/sys/firmware/fdt': CRC check failed`.
 
 `sysfs::kobject_notify(kobj, attribute)` publishes a text-attribute change
 after its value changes. Each open has an independent event cursor (shared

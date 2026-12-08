@@ -356,6 +356,10 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // SetVirtualAddressMap step. Absent on device-tree-only boots.
     if let Some(blob) = dtb {
         store_efi_handoff(blob);
+        // early_init_dt_verify: of_fdt_crc32 over fdt_totalsize bytes.
+        if let Some(phys) = dtb_phys {
+            crate::dtb_crc::record(phys.raw(), blob);
+        }
     }
 
     let initramfs = dtb
