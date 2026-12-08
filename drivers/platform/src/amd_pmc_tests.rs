@@ -279,29 +279,44 @@ kernel_test_in!(
     amd_pmc_prepare_and_restore_follow_amd_pmc_s2idle
 );
 
-/// `amd_pmc_s2idle_check`. The first check after a prepare finds the
-/// freshly zeroed table: no delay. A wakeup that came out of S0i3 delays
-/// 2.5 s before entering it again. The `need_suspend_delay` quirk delays
-/// unless `delay_suspend=0` or `disable_workarounds`, and `delay_suspend=1`
-/// always delays. The idle mask is the CPU's scratch register; Cezanne's
-/// needs SMU 55.37.
+/// `amd_pmc_s2idle_check`. The first check after a prepare does not delay;
+/// every later check of the same suspend (re-entry after an intermediate
+/// wakeup) delays 2.5 s, whatever the metrics table says; the next prepare
+/// makes the next check a first one again. On the first check the
+/// `need_suspend_delay` quirk delays unless `delay_suspend=0` or
+/// `disable_workarounds`, and `delay_suspend=1` always delays. The idle
+/// mask is the CPU's scratch register; Cezanne's needs SMU 55.37.
 fn amd_pmc_check_delays_as_linux_does() -> TestResult {
     let (mut mb, mut st) = pmc(cpu_id::CB, 0);
+    if check_needs_delay(&st) {
+        return TestResult::Fail("a check before any prepare is not a first check");
+    }
     let _ = prepare(&mut mb, &mut st);
+    mb.waits.clear();
     mb.regs[0xd14 / 4] = 0xabc;
+    // The last wakeup reached S0i3: no longer a reason to delay.
+    mb.table_words[(METRICS_S0I3_LAST_ENTRY_STATUS / 4) as usize] = 1;
     let first = check(&mut mb, &mut st);
-    mb.table_words[2] = 1;
+    mb.table_words[(METRICS_S0I3_LAST_ENTRY_STATUS / 4) as usize] = 0;
     let again = check(&mut mb, &mut st);
     if first
         != (Check {
             delayed: false,
             idle_mask: Some(0xabc),
         })
-        || !again.delayed
-        || mb.delayed_us < SUSPEND_DELAY_US
+        || again
+            != (Check {
+                delayed: true,
+                idle_mask: Some(0xabc),
+            })
+        || mb.waits != [(SUSPEND_DELAY_US, SUSPEND_DELAY_US)]
         || st.first_check
     {
-        return TestResult::Fail("the intermediate-wakeup delay");
+        return TestResult::Fail("!is_first_check_after_suspend: only later checks delay");
+    }
+    let _ = prepare(&mut mb, &mut st);
+    if !st.first_check || check(&mut mb, &mut st).delayed {
+        return TestResult::Fail("prepare must make the next check a first one");
     }
     let quirk = Quirk {
         need_suspend_delay: true,
@@ -324,6 +339,9 @@ fn amd_pmc_check_delays_as_linux_does() -> TestResult {
         let _ = prepare(&mut mb, &mut st);
         if check(&mut mb, &mut st).delayed != want {
             return TestResult::Fail("amd_pmc_want_suspend_delay");
+        }
+        if !check(&mut mb, &mut st).delayed {
+            return TestResult::Fail("a later check must delay whatever the options");
         }
     }
     // Cezanne: the idle mask needs SMU 55.37 or newer.

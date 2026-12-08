@@ -18,10 +18,10 @@
 //! Around each park, as Linux's `amd_pmc_s2idle_*` do:
 //! - **prepare:** reset and start SMU logging (the metrics table), then the
 //!   OS hint;
-//! - **check:** the 2.5 s delay before re-entering S0i3 after a wakeup
-//!   that did reach it (over-voltage protection), or that the
-//!   `need_suspend_delay` quirk or `amd_pmc.delay_suspend=1` asks for; then
-//!   the idle mask;
+//! - **check:** the 2.5 s delay on every check after the first of this
+//!   suspend (re-entry after an intermediate wakeup), or on the first when
+//!   the `need_suspend_delay` quirk or `amd_pmc.delay_suspend=1` asks for
+//!   it; then the idle mask;
 //! - **restore:** the OS hint, the log dump, the deepest-state check, and
 //!   the restore quirks ([`crate::amd_pmc_quirks`]).
 //!
@@ -405,8 +405,9 @@ pub fn czn_rtc_hint(mb: &mut impl Mailbox, st: &mut State, arg: u32) -> Result<u
     Ok(arg)
 }
 
-/// `amd_pmc_s2idle_prepare`: SMU logging reset and started, then the OS hint
-/// with 1 (plus, on Cezanne, the RTC programming).
+/// `amd_pmc_s2idle_prepare`: the next check is the first of this suspend
+/// (`is_first_check_after_suspend = true`), SMU logging reset and started,
+/// then the OS hint with 1 (plus, on Cezanne, the RTC programming).
 pub fn prepare(mb: &mut impl Mailbox, st: &mut State) -> Result<(), PmcError> {
     st.first_check = true;
     let _ = setup_logging(mb, st);
@@ -417,11 +418,6 @@ pub fn prepare(mb: &mut impl Mailbox, st: &mut State) -> Result<(), PmcError> {
     send(mb, &st.info, arg, st.info.os_hint)
 }
 
-/// `amd_pmc_intermediate_wakeup_need_delay`: the last wakeup came out of
-/// S0i3, and entering it again at once can trip over-voltage protection.
-fn intermediate_wakeup_need_delay(mb: &mut impl Mailbox, st: &mut State) -> bool {
-    metrics(mb, st).is_ok_and(|m| m.s0i3_last_entry_status != 0)
-}
 /// `amd_pmc_want_suspend_delay`: the `need_suspend_delay` quirk unless
 /// disabled, or `delay_suspend=1`.
 fn want_suspend_delay(st: &State) -> bool {
@@ -449,10 +445,12 @@ pub struct Check {
     pub delayed: bool,
     pub idle_mask: Option<u32>,
 }
-/// `amd_pmc_s2idle_check`'s first half: whether to wait 2.5 s before the
-/// next S0i3 entry.
-pub fn check_needs_delay(mb: &mut impl Mailbox, st: &mut State) -> bool {
-    intermediate_wakeup_need_delay(mb, st) || want_suspend_delay(st)
+/// `amd_pmc_s2idle_check`'s first half: whether to `msleep(2500)` before
+/// the next S0i3 entry. Every check but the first after `prepare` (an
+/// intermediate wakeup re-entering) delays, and the first does when
+/// `amd_pmc_want_suspend_delay` says so.
+pub fn check_needs_delay(st: &State) -> bool {
+    !st.first_check || want_suspend_delay(st)
 }
 /// `amd_pmc_s2idle_check`'s second half, after the delay: the idle mask,
 /// and the first check after this suspend is done.
@@ -466,7 +464,7 @@ pub fn check_idle_mask(mb: &mut impl Mailbox, st: &mut State) -> Option<u32> {
 /// idle mask. The LPS0 hook runs the two halves itself, with the delay
 /// outside the lock.
 pub fn check(mb: &mut impl Mailbox, st: &mut State) -> Check {
-    let delayed = check_needs_delay(mb, st);
+    let delayed = check_needs_delay(st);
     if delayed {
         mb.usleep_range(SUSPEND_DELAY_US, SUSPEND_DELAY_US);
     }
@@ -668,8 +666,8 @@ fn lps0_prepare<M: Mailbox + Send + 'static>(pmc: &Pmc<M>) {
 /// between two lock sections, as Linux's `msleep(2500)` runs outside
 /// `dev->lock`.
 fn lps0_check<M: Mailbox + Send + 'static>(pmc: &Pmc<M>, delay_us: fn(u64)) {
-    let Some((first, delayed)) = pmc
-        .with_suspend(|Bound { mmio, state }| (state.first_check, check_needs_delay(mmio, state)))
+    let Some((first, delayed)) =
+        pmc.with_suspend(|Bound { state, .. }| (state.first_check, check_needs_delay(state)))
     else {
         return;
     };

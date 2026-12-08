@@ -41,7 +41,7 @@ pub fn czn_rtc_hint(mb, st, arg: u32) -> Result<u32, PmcError>;  // amd_pmc_veri
 pub fn idle_mask(mb, st) -> Result<u32, PmcError>;               // amd_pmc_idlemask_read
 pub fn prepare(mb, st) -> Result<(), PmcError>;                  // amd_pmc_s2idle_prepare
 pub struct Check { pub delayed: bool, pub idle_mask: Option<u32> }
-pub fn check_needs_delay(mb, st) -> bool;                         // amd_pmc_s2idle_check, before the msleep
+pub fn check_needs_delay(st) -> bool;                             // amd_pmc_s2idle_check, before the msleep
 pub fn check_idle_mask(mb, st) -> Option<u32>;                    // ... after it
 pub fn check(mb, st) -> Check;                                    // both, with the delay through mb.usleep_range
 pub fn restore(mb, st) -> (Result<(), PmcError>, Option<Metrics>); // amd_pmc_s2idle_restore
@@ -63,10 +63,12 @@ pub fn read_dmi() -> Dmi;
   hook with `narf_power::system_pm` (the suspend hold, below).
 
 The handler's steps:
-- **`prepare`:** resets and starts SMU logging, then sends the OS hint with 1.
-- **`check`:** delays 2.5 s if the last wakeup came out of S0i3, or if the
-  `need_suspend_delay` quirk or `delay_suspend=1` asks for it; then reads
-  the idle mask.
+- **`prepare`:** marks the next `check` as the first of this suspend,
+  resets and starts SMU logging, then sends the OS hint with 1.
+- **`check`:** delays 2.5 s on every check after the first since
+  `prepare` (`!is_first_check_after_suspend`: re-entry after an
+  intermediate wakeup), and on the first if the `need_suspend_delay` quirk
+  or `delay_suspend=1` asks for it; then reads the idle mask.
 - **`restore`:** sends the hint with 0 and the log dump, reads the
   deepest-state metrics (it warns "Last suspend didn't reach deepest
   state"), then runs the `s2idle_bug_mmio` quirk.
@@ -149,6 +151,3 @@ Stage 5 (Silicon): real S0ix on the AMD laptops and Raphael.
 - The 2.5 s `check` delay busy-waits (interrupts on) where Linux's
   `msleep` idles the CPU: the hooks run in an executor poll during the
   park, with no timer that could end a sleep.
-- The `check` delay condition differs from 7.4-rc6, which delays on every
-  check but the first after `prepare` (`!is_first_check_after_suspend`);
-  NARF delays when the last wakeup reached S0i3 (the metrics status).
