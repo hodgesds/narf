@@ -63,9 +63,14 @@ pub mod p2pdma;
 pub mod pci;
 pub mod pci_cap;
 pub mod pci_cap_ext;
+pub(crate) mod pci_cfg;
 pub mod pci_doe;
+pub mod pci_driver_core;
+pub mod pci_enable;
+pub mod pci_events;
 pub mod pci_express;
 pub mod pci_ide;
+pub mod pci_link;
 pub mod pcie;
 pub mod pcie_aer;
 pub mod pcie_dpc;
@@ -120,6 +125,8 @@ pub use dt_match::{
 };
 pub use hotplug::{dispatch_event, register_listener, HotplugError, HotplugEvent, HotplugListener};
 pub use msix::{enable_msix, MsixError, MsixTable, MsixVector};
+pub use pci_cfg::{find_by_name as find_pci_device, pci_name};
+pub use pci_driver_core::PciOpError;
 pub use registry::{
     append_devices, boot_dtb, bootstrap_registry_authority, claim_device, claim_device_cap,
     devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap, ClaimError,
