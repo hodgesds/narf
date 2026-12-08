@@ -339,11 +339,17 @@ impl TypecConnector {
     /// `Dual` (unresolved, detached) keeps the previous role, as Linux's
     /// UCSI driver does for partners that are neither UFP nor DFP.
     fn report_typec_data_role(&self, role: DataRole) {
-        let next = match role {
-            DataRole::Host => TypecDataRole::Host,
-            DataRole::Device => TypecDataRole::Device,
-            DataRole::Dual => return,
-        };
+        match role {
+            DataRole::Host => self.set_typec_data_role(TypecDataRole::Host),
+            DataRole::Device => self.set_typec_data_role(TypecDataRole::Device),
+            DataRole::Dual => {}
+        }
+    }
+
+    /// `typec_set_data_role`: set the class data role directly, for port
+    /// drivers whose class role differs from the cable-state role (UCSI
+    /// reports a powered cable without a UFP as host).
+    pub fn set_typec_data_role(&self, next: TypecDataRole) {
         let kobj = {
             let mut g = self.inner.lock();
             if g.typec_data_role == next {

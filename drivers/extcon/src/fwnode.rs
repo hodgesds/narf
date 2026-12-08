@@ -29,7 +29,6 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_filesystem::sysfs::{get_or_create_child, get_root, Kobject};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -303,8 +302,6 @@ struct Swnode {
 }
 
 static SWNODES: IrqSafeSpinLock<Vec<Swnode>> = IrqSafeSpinLock::new(Vec::new());
-/// `swnode_root_ids`: names of unnamed root nodes (`node%d`).
-static ANON_IDS: AtomicU32 = AtomicU32::new(0);
 
 fn swnode_kset() -> Arc<Kobject> {
     // swnode_kset = kset_create_and_add("software_nodes", NULL, kernel_kobj)
@@ -350,12 +347,14 @@ pub fn software_node_register(
 }
 
 /// `device_create_managed_software_node` / an unnamed `software_node`: a
-/// root node named `node<N>` (`ida_alloc(&swnode_root_ids)`).
+/// root node named `node<N>`, N the lowest id free (`ida_alloc(&swnode_root_ids)`).
 pub fn software_node_register_unnamed(properties: Vec<PropertyEntry>) -> Fwnode {
+    let mut id = 0u32;
     loop {
-        let name = format!("node{}", ANON_IDS.fetch_add(1, Ordering::Relaxed));
-        if let Ok(node) = software_node_register(&name, None, properties.clone()) {
-            return node;
+        let name = format!("node{id}");
+        match software_node_register(&name, None, properties.clone()) {
+            Ok(node) => return node,
+            Err(_) => id += 1,
         }
     }
 }
@@ -455,7 +454,16 @@ pub fn relative_link(from: &Kobject, to: &Kobject) -> String {
 
 #[doc(hidden)]
 pub fn __reset_software_nodes_for_test() {
-    SWNODES.lock().clear();
+    let roots: Vec<String> = SWNODES
+        .lock()
+        .drain(..)
+        .filter(|n| n.parent.is_none())
+        .map(|n| n.name)
+        .collect();
+    let kset = swnode_kset();
+    for name in roots {
+        kset.remove_child(&name);
+    }
 }
 
 /// The software-node backend (`software_node_ops`).

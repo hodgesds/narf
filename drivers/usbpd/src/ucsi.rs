@@ -139,6 +139,7 @@ pub fn register_observer(observer: Arc<dyn ConnectorObserver>) {
     }
 }
 fn publish(connector: &Connector) {
+    let mut previous = None;
     let changed = {
         let mut list = CONNECTORS.lock();
         if let Some(old) = list
@@ -148,7 +149,7 @@ fn publish(connector: &Connector) {
             if old == connector {
                 false
             } else {
-                *old = connector.clone();
+                previous = Some(core::mem::replace(old, connector.clone()));
                 true
             }
         } else {
@@ -173,6 +174,7 @@ fn publish(connector: &Connector) {
                     alloc::format!("{}:{}", connector.ppm, connector.number).into_boxed_str(),
                 );
                 let c = Arc::new(TypecConnector::new(name));
+                crate::usb_role::ucsi_connector_created(&c, connector);
                 // #1212: same single publication path as TCPC bindings —
                 // both registries at creation. The sysfs bridge reads only
                 // TYPEC_REGISTRY, so without this UCSI connectors were
@@ -213,6 +215,7 @@ fn publish(connector: &Connector) {
             audio: connector.partner_type == 6,
             displayport: connector.active_mode.is_some_and(|m| m.svid == 0xff01),
         });
+        crate::usb_role::ucsi_connector_changed(&typec, previous.as_ref(), connector);
         let observers = OBSERVERS.lock().clone();
         for observer in observers {
             observer.changed(connector);
@@ -466,6 +469,10 @@ impl<T: Transport> Ppm<T> {
 const fn cap_altmode_limit() -> u8 {
     30
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "ucsi_usb_role_tests.rs"]
+mod usb_role_tests;
 
 #[cfg(feature = "kernel-test")]
 mod tests {

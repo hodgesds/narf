@@ -39,12 +39,14 @@ pub mod altmode_usb4;
 pub mod cable_discovery;
 pub mod dp_gpu_bridge;
 pub mod fusb302;
+pub mod fwnode_acpi;
 pub mod i2c_bridge;
 pub mod policy;
 pub mod tcpm;
 pub mod tps65987;
 pub mod ucsi;
 mod ucsi_acpi;
+pub mod usb_role;
 
 mod tests;
 
@@ -85,6 +87,14 @@ pub static PORTS: IrqSafeSpinLock<Vec<PortBinding>> = IrqSafeSpinLock::new(Vec::
 pub fn register_initcalls() {
     use core::fmt::Write as _;
     use narf_init::{InitResult, Stage};
+    // Before the port drivers: connectors find their USB role switch
+    // through ACPI firmware nodes, and /sys/class/usb_role exists with or
+    // without a switch (usb_roles_init).
+    narf_init::register(Stage::Late, "usb-role-class", || {
+        fwnode_acpi::install();
+        narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Late, "usbpd-ucsi-acpi", ucsi_acpi::probe);
     narf_init::register(Stage::Late, "usbpd-tcpc-probe", || {
         // A firmware PPM owns the PD controller. Raw I2C probing and a
@@ -187,6 +197,9 @@ fn register_port(bus_name: &str, i2c_addr: u8, tcpc: Arc<dyn Tcpc>) {
     // two producers are mutually exclusive anyway, since PNP0CA0 presence
     // makes register_initcalls skip TCPC probing entirely.
     let typec = publish_tcpc_connector(&label);
+    // TCPC ports are dual-role data with DR_Swap (tcpm_dr_set).
+    typec.set_data_caps(narf_drivers_extcon::typec::PortDataCaps::Drd);
+    typec.set_dr_set(Some(usb_role::tcpm_dr_set(port.clone())));
     let alt = Arc::new(altmode_dp::DpAltModePort::new(
         port.clone(),
         dp_gpu_bridge::ConnectorId::from_index(connector_idx),
@@ -237,10 +250,11 @@ pub(crate) fn publish_tcpc_connector(
 /// (a power-role swap always changes `PortState`, so the state-change
 /// call already covers it).
 ///
-/// Roles come from the attach side. The data role defaults by side
-/// (source → host, sink → device) and is corrected by DR-swap outcomes;
-/// sink-side DR swap does not exist yet (G7). Detach and error recovery
-/// clear roles and entered alt modes; BIST leaves class state untouched.
+/// Roles come from the attach side: the data role is the attached
+/// engine's DFP state (source → host, sink → device until a DR swap
+/// flips it), and the USB role switch behind the connector follows.
+/// Detach and error recovery clear roles and entered alt modes; BIST
+/// leaves class state untouched.
 /// Orientation comes from the live CC snapshot; a failed CC read leaves
 /// the previous orientation in place rather than inventing one.
 pub(crate) fn sync_typec_connector(
@@ -261,7 +275,11 @@ pub(crate) fn sync_typec_connector(
         }
         tcpm::PortState::AttachedSnk => {
             conn.set_power_role(PowerRole::Sink);
-            conn.set_data_role(DataRole::Device);
+            conn.set_data_role(if port.sink().is_dfp() {
+                DataRole::Host
+            } else {
+                DataRole::Device
+            });
             if let Ok(cc) = port.tcpc().cc_status() {
                 conn.update_cc(cc);
             }
@@ -279,6 +297,8 @@ pub(crate) fn sync_typec_connector(
         }
         tcpm::PortState::Bist => {}
     }
+    // tcpm_set_roles / tcpm_reset_port → tcpm_mux_set's USB role.
+    usb_role::tcpm_sync_usb_role(conn, port);
 }
 
 /// Spawn an async task that drives one TCPM port to a Ready contract
