@@ -1548,6 +1548,9 @@ pub fn init_per_task_state() {
         crate::proc_ipc_limit_write,
     );
     narf_filesystem::procfs::net::install_namespace_resolver(proc_net_namespace);
+    // securityfs `lsm` lists the modules `lsm_list_modules(2)` reports;
+    // same reasoning as the UTS hooks above.
+    crate::lsm::register_securityfs();
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();

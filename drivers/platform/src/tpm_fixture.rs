@@ -3667,6 +3667,103 @@ kernel_test_in!(
     smoke_tpm_attestation_event_log_publication
 );
 
+/// The event log at Linux's path: securityfs
+/// `tpm0/binary_bios_measurements` (mode 0440,
+/// `drivers/char/tpm/eventlog/common.c::tpm_bios_log_setup`), the file
+/// systemd-pcrlock, tpm2-tools and Keylime read. It serves the class-device
+/// node's bytes, and — as Linux creates no `tpm0/` without a log — exists
+/// only while the measurement log is non-empty.
+fn smoke_tpm_attestation_event_log_securityfs() -> TestResult {
+    use narf_filesystem::FsInstance;
+
+    // Measurement hooks are global; start and end uninstalled (the
+    // publication fixture's hygiene).
+    narf_tpm::attest::__reset_measurement_hooks_for_test();
+    narf_drivers_tpm::sysfs_bridge::register_sysfs_tpm0(
+        Arc::new(DeadTransport) as Arc<dyn narf_drivers_tpm::devfs_bridge::TpmTransport>
+    );
+    let root = narf_filesystem::securityfs::SecurityFs::new().root();
+    fn poll(mut fut: narf_filesystem::FsFuture<'_, usize>) -> Option<usize> {
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+        unsafe fn no_clone(p: *const ()) -> RawWaker {
+            RawWaker::new(p, &VTAB)
+        }
+        unsafe fn no_op(_: *const ()) {}
+        static VTAB: RawWakerVTable = RawWakerVTable::new(no_clone, no_op, no_op, no_op);
+        // SAFETY: the vtable's no-op fns are sound for a one-shot poll of
+        // an always-ready securityfs read.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTAB)) };
+        match fut.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(r) => r.ok(),
+            Poll::Pending => None,
+        }
+    }
+
+    let run = || -> Result<(), &'static str> {
+        if root.lookup_dir("tpm0").is_some() || root.iter().any(|e| e.name == "tpm0") {
+            return Err("securityfs tpm0/ exists with an empty event log");
+        }
+        narf_tpm::attest::install_measurement_hooks(narf_tpm::attest::MeasurementHooks {
+            event_log: attest_hook_log,
+            extends_observed: attest_hook_extends,
+            firmware_replay_mismatch: attest_hook_no_mismatch,
+        });
+        if !root.iter().any(|e| e.name == "tpm0") {
+            return Err("securityfs tpm0/ missing from readdir with a log");
+        }
+        let file = root
+            .lookup_dir("tpm0")
+            .and_then(|d| d.lookup("binary_bios_measurements"))
+            .ok_or("securityfs tpm0/binary_bios_measurements missing")?;
+        if file.stat().mode.perms != 0o440 {
+            return Err("securityfs event log mode != 0440");
+        }
+        let want = attest_hook_log();
+        let mut got = [0u8; 128];
+        let n = poll(file.read(0, &mut got)).ok_or("securityfs event log read failed")?;
+        if got[..n] != want[..] {
+            return Err("securityfs event log != the installed hook's bytes");
+        }
+        let tpm0 = narf_filesystem::sysfs::sysfs_root()
+            .get_child("class")
+            .and_then(|c| c.get_child("tpm"))
+            .and_then(|c| c.get_child("tpm0"))
+            .ok_or("tpm0 class device missing")?;
+        let mut class = [0u8; 128];
+        match tpm0.bin_attr_read("binary_bios_measurements", 0, &mut class) {
+            Some(m) if class[..m] == got[..n] => {}
+            _ => return Err("securityfs and class-node event logs differ"),
+        }
+        // Offset reads page through to EOF like the class node.
+        let tail = want.len() - 3;
+        let mut buf = [0u8; 8];
+        match poll(file.read(tail as u64, &mut buf)) {
+            Some(3) if buf[..3] == want[tail..] => {}
+            _ => return Err("securityfs event log offset read wrong"),
+        }
+        match poll(file.read(want.len() as u64, &mut buf)) {
+            Some(0) => {}
+            _ => return Err("securityfs event log read at EOF != 0"),
+        }
+        // The log going away (hooks uninstalled) takes the file with it.
+        narf_tpm::attest::__reset_measurement_hooks_for_test();
+        if root.lookup_dir("tpm0").is_some() {
+            return Err("securityfs tpm0/ outlived its event log");
+        }
+        Ok(())
+    };
+    let result = run();
+    narf_tpm::attest::__reset_measurement_hooks_for_test();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(m) => TestResult::Fail(m),
+    }
+}
+kernel_test_in!(
+    "drivers/platform/tpm-attestation",
+    smoke_tpm_attestation_event_log_securityfs
+);
+
 // ── PCR_Read framing (#1065): the model speaks Part 3 §22.6 ─────
 
 /// The model's PCR_Read response must be byte-for-byte the spec

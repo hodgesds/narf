@@ -2624,6 +2624,24 @@ extended statistics at zero.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
+securityfs (`filesystem/src/securityfs.rs`) is one tree that every
+`mount -t securityfs` shows (Linux `get_tree_single`). Its files are
+registered by the subsystems that own them:
+`securityfs::create_file(dir: Option<&'static str>, name: &'static str,
+SecurityFsFile { mode, read: BinAttrRead, present: Option<fn() -> bool> })`
+(Linux `securityfs_create_file`; root files or one directory level;
+re-registering a path replaces it and keeps its inode; a bad name is
+`InvalidData`, a file/directory name clash `AlreadyExists`) and
+`securityfs::remove_file(dir, name)`. A file whose `present` is false is
+absent, as is a directory with no present file. Files are root-owned, stat
+as 0 bytes, read via the provider at any offset, and fail writes with
+`EINVAL`. `lsm` (0444) comes from userspace's LSM table and reads
+`capability,landlock` with no trailing newline — the modules
+`lsm_list_modules(2)` reports. `tpm0/binary_bios_measurements` (0440) comes
+from the TPM sysfs bridge, serves the class-device node's bytes, and exists
+only while the measurement log is non-empty. There is no `ima/`: NARF keeps no
+IMA runtime measurement list.
+
 Efivarfs exposes firmware variables as
 `VariableName-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Each regular file has
 mode 0644 and its byte stream begins with the little-endian four-byte EFI

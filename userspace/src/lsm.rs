@@ -6,7 +6,8 @@
 //! `lsm_list_modules` / `lsm_get_self_attr` / `lsm_set_self_attr`.
 //!
 //! NARF's active security modules are the always-on capability checker and
-//! (since batch 24) Landlock, so `lsm_list_modules` reports those two ids.
+//! (since batch 24) Landlock, so `lsm_list_modules` reports those two ids and
+//! securityfs `lsm` lists the same two names ([`register_securityfs`]).
 //! Neither exposes a per-process security *context* string — NARF has no
 //! MAC label — so `lsm_get_self_attr(LSM_ATTR_CURRENT)` returns zero
 //! attributes and `lsm_set_self_attr` is unsupported. That is the truthful
@@ -20,8 +21,45 @@ use crate::errno::{to_ret as err, *};
 // LSM module ids (uapi/linux/lsm.h).
 const LSM_ID_CAPABILITY: u64 = 100;
 const LSM_ID_LANDLOCK: u64 = 110;
-/// The security modules NARF actually runs.
-const ACTIVE_MODULES: [u64; 2] = [LSM_ID_CAPABILITY, LSM_ID_LANDLOCK];
+/// The security modules NARF actually runs, as Linux's `struct lsm_id`
+/// (`id`, `name`), in `lsm_idlist` order: `capability` is
+/// `LSM_ORDER_FIRST` (`security/lsm_init.c::lsm_order_parse`). One table
+/// feeds both `lsm_list_modules(2)` and securityfs `lsm`, so the two can
+/// not disagree.
+const ACTIVE_MODULES: [(u64, &str); 2] = [
+    (LSM_ID_CAPABILITY, "capability"),
+    (LSM_ID_LANDLOCK, "landlock"),
+];
+
+/// `/sys/kernel/security/lsm`: the active module names joined by commas,
+/// with no trailing newline (`security/inode.c::lsm_read`).
+pub fn lsm_list() -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for (i, (_, name)) in ACTIVE_MODULES.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(name);
+    }
+    out
+}
+
+/// Publish `lsm` in securityfs (`securityfs_init`'s
+/// `securityfs_create_file("lsm", 0444, NULL, NULL, &lsm_ops)`). Safe to
+/// repeat: a re-registration replaces the identical file.
+pub fn register_securityfs() {
+    let _ = narf_filesystem::securityfs::create_file(
+        None,
+        "lsm",
+        narf_filesystem::securityfs::SecurityFsFile {
+            mode: 0o444,
+            read: alloc::sync::Arc::new(|offset, buf| {
+                narf_filesystem::securityfs::read_from_buffer(lsm_list().as_bytes(), offset, buf)
+            }),
+            present: None,
+        },
+    );
+}
 
 /// `lsm_list_modules(ids, size, flags)` — list active LSM ids.
 ///
@@ -56,7 +94,7 @@ pub fn sys_lsm_list_modules(ctx: &mut dyn TrapContext) {
         return;
     }
     let mut buf = [0u8; ACTIVE_MODULES.len() * 8];
-    for (i, id) in ACTIVE_MODULES.iter().enumerate() {
+    for (i, (id, _)) in ACTIVE_MODULES.iter().enumerate() {
         buf[i * 8..i * 8 + 8].copy_from_slice(&id.to_ne_bytes());
     }
     // SAFETY: range-validated by copy_to_user.

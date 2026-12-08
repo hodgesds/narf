@@ -2953,8 +2953,8 @@ kernel_test_in!("syscall_abi", smoke_abi_fsx2_mount_tmpfs_statable_pos);
 
 fn smoke_abi_fsx2_mount_securityfs_pseudo_pos() -> TestResult {
     with_setup(|| {
-        // securityfs has no NARF semantics; it mounts an empty directory so
-        // systemd's sys-kernel-security.mount unit succeeds.
+        // systemd's sys-kernel-security.mount unit mounts securityfs; the
+        // mount must succeed and its root be a statable directory.
         let target = b"/abi-securityfs\0";
         let fstype = b"securityfs\0";
         if mount_fstype(target, fstype) != Some(0) {
@@ -2968,6 +2968,59 @@ fn smoke_abi_fsx2_mount_securityfs_pseudo_pos() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx2_mount_securityfs_pseudo_pos);
+
+/// securityfs `lsm` through `mount(2)` + `openat` + `read`: the active LSM
+/// names, comma-separated with no trailing newline
+/// (`security/inode.c::lsm_read`), in the order `lsm_list_modules(2)`
+/// reports their ids. systemd reads this file to decide whether an LSM
+/// (the BPF LSM, say) is active, so it must list only what NARF enforces.
+fn smoke_abi_fsx2_securityfs_lsm_lists_active_modules() -> TestResult {
+    with_setup(|| {
+        let target = b"/abi-securityfs-lsm\0";
+        let path = b"/abi-securityfs-lsm/lsm\0";
+        if mount_fstype(target, b"securityfs\0") != Some(0) {
+            return Err("mount of securityfs should return 0");
+        }
+        let fd = match call(
+            Syscall::Openat.raw(),
+            a3((-100i64) as u64, path.as_ptr() as u64, 0, 0),
+        ) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("open of securityfs lsm failed"),
+        };
+        let mut buf = [0u8; 128];
+        let read = call(
+            Syscall::Read.raw(),
+            a2(fd, buf.as_mut_ptr() as u64, buf.len() as u64),
+        );
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        let n = match read {
+            Some(n) if n >= 0 => n as usize,
+            _ => return Err("read of securityfs lsm failed"),
+        };
+        if &buf[..n] != b"capability,landlock" {
+            return Err("securityfs lsm != \"capability,landlock\" (no newline)");
+        }
+        // The same modules, in the same order, as lsm_list_modules(2):
+        // LSM_ID_CAPABILITY (100), LSM_ID_LANDLOCK (110).
+        let mut ids = [0u8; 16];
+        let mut size = 16u64.to_ne_bytes();
+        let args = a3(ids.as_mut_ptr() as u64, size.as_mut_ptr() as u64, 0, 0);
+        if call(Syscall::LsmListModules.raw(), args) != Some(2) {
+            return Err("lsm_list_modules did not report two modules");
+        }
+        let first = u64::from_ne_bytes(ids[..8].try_into().unwrap_or([0; 8]));
+        let second = u64::from_ne_bytes(ids[8..].try_into().unwrap_or([0; 8]));
+        if (first, second) != (100, 110) {
+            return Err("lsm_list_modules order differs from securityfs lsm");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/securityfs",
+    smoke_abi_fsx2_securityfs_lsm_lists_active_modules
+);
 
 // ── mount: propagation-only change is an accepted no-op ────────────────
 //
