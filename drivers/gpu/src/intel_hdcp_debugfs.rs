@@ -20,23 +20,28 @@
 //!   with a CRTC; the write takes `kstrtobool_from_user` and sets
 //!   `hdcp->force_hdcp14`.
 //!
-//! NARF has no DRM debugfs core, so this module owns `dri/` for the Intel
-//! cards whose connectors HDCP attached (only with the option). The sink
-//! is read on the GT runtime actor's HDCP pass, which owns the route's
-//! AUX or DDC ([`crate::intel_hdcp_live::ask_capability`]); a read waits
-//! for it, bounded. Nothing here logs; the files carry versions only,
-//! never a KSV or key.
+//! The files live in the DRM core's device directory
+//! ([`crate::drm_debugfs::device_dir`], `dri/<unique>/`, which `dri/<minor>`
+//! links to), in a directory per connector this module creates there for
+//! the Intel cards whose connectors HDCP attached (only with the option). A
+//! refresh hook on `dri/` keeps those directories in step with the attached
+//! connectors. The sink is read on the GT runtime actor's HDCP pass, which
+//! owns the route's AUX or DDC ([`crate::intel_hdcp_live::ask_capability`]);
+//! a read waits for it, bounded. Nothing here logs; the files carry
+//! versions only, never a KSV or key.
 
 extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_filesystem::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+#[cfg(any(test, feature = "kernel-test"))]
+use narf_filesystem::debugfs::copy_at;
+use narf_filesystem::debugfs::{DebugDir, DebugFile};
+use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::drm::card::ConnectorType;
@@ -51,27 +56,24 @@ pub const FORCE_HDCP14: &str = "i915_force_hdcp14";
 const ANSWER_NS: u64 = 2_000_000_000;
 const ANSWER_POLL_US: u64 = 5_000;
 
-static REGISTERED: AtomicBool = AtomicBool::new(false);
-/// The first of this tree's debugfs inode numbers.
-static INO_BASE: AtomicU64 = AtomicU64::new(0);
-/// The inode numbers this tree may use past [`INO_BASE`].
-const INO_SPAN: u64 = 1 << 24;
+/// This module's refresh-hook owner name on `dri/`.
+const OWNER: &str = "intel-hdcp";
 
-/// Create `/sys/kernel/debug/dri` once, when HDCP first attaches to a card.
-/// Another owner of `dri` leaves the files absent.
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// The connector directories this module made: (card, connector id,
+/// connector name).
+static MADE: IrqSafeSpinLock<Vec<(u32, u32, String)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Hook the connector files into `/sys/kernel/debug/dri` once, when HDCP
+/// first attaches to a card.
 pub(crate) fn register() {
     if REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
-    INO_BASE.store(
-        narf_filesystem::debugfs::alloc_ino_range(INO_SPAN),
-        Ordering::Release,
-    );
-    let _ = narf_filesystem::debugfs::register_dir("dri", Arc::new(DriDir));
-}
-
-fn ino(offset: u64) -> u64 {
-    INO_BASE.load(Ordering::Acquire) + offset % INO_SPAN
+    if let Some(dri) = crate::drm_debugfs::dri_dir() {
+        dri.set_refresh(OWNER, refresh);
+    }
 }
 
 /// `drm_connector_enum_list`'s names of the types that carry the files.
@@ -135,276 +137,113 @@ fn fs_error(error: HdcpError) -> FsError {
     }
 }
 
-fn cards() -> Vec<u32> {
-    (0..crate::drm_registry::count() as u32)
-        .filter(|&card| !live::debugfs_connectors(card).is_empty())
-        .collect()
-}
-
-/// `/sys/kernel/debug/dri`: one directory per card minor.
-#[derive(Debug)]
-struct DriDir;
-
-impl DirOps for DriDir {
-    fn ino(&self) -> u64 {
-        ino(0)
-    }
-    fn dcache_identity(&self) -> (usize, u64, u64) {
-        (
-            narf_filesystem::debugfs::attrs().dev as usize,
-            0,
-            self.ino(),
-        )
-    }
-    fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        narf_filesystem::debugfs::attrs()
-    }
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
-        None
-    }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        let card: u32 = name.parse().ok()?;
-        if alloc::format!("{card}") != name || live::debugfs_connectors(card).is_empty() {
-            return None;
+/// The connectors that should carry the files now: (card, connector id,
+/// connector name).
+fn wanted() -> Vec<(u32, u32, String)> {
+    let mut want = Vec::new();
+    for card in 0..crate::drm_registry::count() as u32 {
+        for (id, ty, index) in live::debugfs_connectors(card) {
+            if let Some(name) = connector_name(ty, index) {
+                want.push((card, id, name));
+            }
         }
-        Some(Arc::new(MinorDir { card }))
     }
-    fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        Box::new(cards().into_iter().map(|card| DirEntry {
-            name: alloc::format!("{card}").into(),
-            file_type: FileType::Dir,
-        }))
-    }
+    want
 }
 
-/// `dri/<minor>`: the card's DP and HDMI connectors.
-#[derive(Debug)]
-struct MinorDir {
-    card: u32,
-}
-
-impl MinorDir {
-    fn connectors(&self) -> Vec<(u32, String)> {
-        live::debugfs_connectors(self.card)
+/// Bring the connector directories in step with the attached connectors:
+/// drop the ones no longer attached, (re)create the files of the rest (the
+/// DRM core may have replaced a card's directory since).
+fn refresh() {
+    let want = wanted();
+    let stale: Vec<(u32, u32, String)> = {
+        let mut made = MADE.lock();
+        let (keep, stale) = core::mem::take(&mut *made)
             .into_iter()
-            .filter_map(|(id, ty, index)| Some((id, connector_name(ty, index)?)))
-            .collect()
-    }
-}
-
-impl DirOps for MinorDir {
-    fn ino(&self) -> u64 {
-        ino(1 + u64::from(self.card))
-    }
-    fn dcache_identity(&self) -> (usize, u64, u64) {
-        (
-            narf_filesystem::debugfs::attrs().dev as usize,
-            0,
-            self.ino(),
-        )
-    }
-    fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        narf_filesystem::debugfs::attrs()
-    }
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
-        None
-    }
-    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
-        let (connector, name) = self.connectors().into_iter().find(|(_, n)| n == name)?;
-        Some(Arc::new(ConnectorDir {
-            card: self.card,
-            connector,
-            name,
-        }))
-    }
-    fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        Box::new(self.connectors().into_iter().map(|(_, name)| DirEntry {
-            name: name.into(),
-            file_type: FileType::Dir,
-        }))
-    }
-}
-
-/// `dri/<minor>/<connector>`: the two HDCP files.
-#[derive(Debug)]
-struct ConnectorDir {
-    card: u32,
-    connector: u32,
-    name: String,
-}
-
-fn entry_ino(card: u32, connector: u32, k: u64) -> u64 {
-    ino(0x1_0000 + ((u64::from(card) << 12 | u64::from(connector & 0xfff)) << 2 | k))
-}
-
-impl DirOps for ConnectorDir {
-    fn ino(&self) -> u64 {
-        entry_ino(self.card, self.connector, 0)
-    }
-    fn dcache_identity(&self) -> (usize, u64, u64) {
-        (
-            narf_filesystem::debugfs::attrs().dev as usize,
-            0,
-            self.ino(),
-        )
-    }
-    fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        narf_filesystem::debugfs::attrs()
-    }
-    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
-        let (card, connector) = (self.card, self.connector);
-        match name {
-            SINK_CAPABILITY => Some(Arc::new(SinkCapabilityFile {
-                card,
-                connector,
-                name: self.name.clone(),
-                text: IrqSafeSpinLock::new(None),
-            })),
-            FORCE_HDCP14 => Some(Arc::new(ForceHdcp14File { card, connector })),
-            _ => None,
+            .partition(|m| want.contains(m));
+        *made = keep;
+        stale
+    };
+    for (card, _, name) in stale {
+        if let Some(dir) = crate::drm_debugfs::device_dir(card) {
+            remove_connector(&dir, &name);
         }
     }
-    fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
-        Box::new(
-            [SINK_CAPABILITY, FORCE_HDCP14]
-                .into_iter()
-                .map(|name| DirEntry {
-                    name: name.into(),
-                    file_type: FileType::File,
-                }),
-        )
-    }
-}
-
-/// Copy `text` from `offset` into `buf`.
-fn copy_at(text: &[u8], offset: u64, buf: &mut [u8]) -> usize {
-    let start = usize::try_from(offset)
-        .unwrap_or(usize::MAX)
-        .min(text.len());
-    let n = buf.len().min(text.len() - start);
-    buf[..n].copy_from_slice(&text[start..start + n]);
-    n
-}
-
-/// `i915_hdcp_sink_capability`. A read at offset 0 asks the sink again
-/// (`single_open` shows afresh); later offsets continue that text.
-#[derive(Debug)]
-struct SinkCapabilityFile {
-    card: u32,
-    connector: u32,
-    name: String,
-    text: IrqSafeSpinLock<Option<String>>,
-}
-
-impl SinkCapabilityFile {
-    async fn show(&self) -> Result<String, FsError> {
-        let ticket = live::ask_capability(self.card, self.connector).map_err(fs_error)?;
-        let deadline = narf_time::monotonic_ns().saturating_add(ANSWER_NS);
-        loop {
-            if let Some(answer) = live::capability_answer(self.card, self.connector, ticket) {
-                let (hdcp1, hdcp2) = answer.map_err(fs_error)?;
-                return Ok(sink_capability_text(
-                    &self.name,
-                    self.connector,
-                    hdcp1,
-                    hdcp2,
-                ));
-            }
-            if narf_time::monotonic_ns() >= deadline {
-                return Err(FsError::TimedOut);
-            }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_us(ANSWER_POLL_US).as_instant())
-                .await;
-        }
-    }
-}
-
-impl FileOps for SinkCapabilityFile {
-    fn ino(&self) -> u64 {
-        entry_ino(self.card, self.connector, 1)
-    }
-    fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        narf_filesystem::debugfs::attrs()
-    }
-    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            let cached = if offset == 0 {
-                None
-            } else {
-                self.text.lock().clone()
-            };
-            let text = match cached {
-                Some(text) => text,
-                None => {
-                    let text = self.show().await?;
-                    *self.text.lock() = Some(text.clone());
-                    text
-                }
-            };
-            Ok(copy_at(text.as_bytes(), offset, buf))
-        })
-    }
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async { Err(FsError::PermissionDenied) })
-    }
-    fn stat(&self) -> Stat {
-        Stat {
-            size: 0,
-            blocks: 0,
-            mode: Mode {
-                file_type: FileType::File,
-                perms: 0o444,
-            },
-            mtime_cycles: 0,
-        }
-    }
-}
-
-/// `i915_force_hdcp14`.
-#[derive(Debug)]
-struct ForceHdcp14File {
-    card: u32,
-    connector: u32,
-}
-
-impl FileOps for ForceHdcp14File {
-    fn ino(&self) -> u64 {
-        entry_ino(self.card, self.connector, 2)
-    }
-    fn inode_attrs(&self) -> narf_filesystem::InodeAttrs {
-        narf_filesystem::debugfs::attrs()
-    }
-    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let shown = live::force_hdcp14(self.card, self.connector);
-        Box::pin(async move {
-            let force = shown.map_err(fs_error)?;
-            let text: &[u8] = if force { b"yes\n" } else { b"no\n" };
-            Ok(copy_at(text, offset, buf))
-        })
-    }
-    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let result = if buf.is_empty() {
-            Ok(0)
-        } else {
-            match kstrtobool(buf) {
-                Some(force) => live::set_force_hdcp14(self.card, self.connector, force)
-                    .map(|()| buf.len())
-                    .map_err(fs_error),
-                None => Err(FsError::InvalidData),
+    let mut device_dirs: Vec<(u32, Option<DebugDir>)> = Vec::new();
+    for (card, connector, name) in want {
+        let dir = match device_dirs.iter().find(|(c, _)| *c == card) {
+            Some((_, dir)) => dir.clone(),
+            None => {
+                let dir = crate::drm_debugfs::device_dir(card);
+                device_dirs.push((card, dir.clone()));
+                dir
             }
         };
-        Box::pin(async move { result })
-    }
-    fn stat(&self) -> Stat {
-        Stat {
-            size: 0,
-            blocks: 0,
-            mode: Mode {
-                file_type: FileType::File,
-                perms: 0o644,
-            },
-            mtime_cycles: 0,
+        let Some(dir) = dir.and_then(|d| d.dir(&name)) else {
+            continue;
+        };
+        add_files(&dir, card, connector, &name);
+        let mut made = MADE.lock();
+        if !made
+            .iter()
+            .any(|m| m.0 == card && m.1 == connector && m.2 == name)
+        {
+            made.push((card, connector, name));
         }
+    }
+}
+
+/// `intel_hdcp_connector_debugfs_add`: the two files in the connector's
+/// directory.
+fn add_files(dir: &DebugDir, card: u32, connector: u32, name: &str) {
+    let name = String::from(name);
+    dir.ensure_file(SINK_CAPABILITY, || {
+        DebugFile::show_async(0o444, move || {
+            let name = name.clone();
+            Box::pin(async move { show_sink_capability(card, connector, name).await })
+        })
+    });
+    dir.ensure_file(FORCE_HDCP14, || {
+        DebugFile::show(0o644, move |out| {
+            let force = live::force_hdcp14(card, connector).map_err(fs_error)?;
+            out.push_str(if force { "yes\n" } else { "no\n" });
+            Ok(())
+        })
+        .store(move |buf| match kstrtobool(buf) {
+            Some(force) => live::set_force_hdcp14(card, connector, force).map_err(fs_error),
+            None => Err(FsError::InvalidData),
+        })
+    });
+}
+
+/// Remove this module's files from a connector directory, and the
+/// directory once nothing else is in it.
+fn remove_connector(dir: &DebugDir, name: &str) {
+    let Some(connector) = dir.child(name) else {
+        return;
+    };
+    connector.remove(SINK_CAPABILITY);
+    connector.remove(FORCE_HDCP14);
+    if connector.names().is_empty() {
+        dir.remove(name);
+    }
+}
+
+/// `i915_hdcp_sink_capability`: ask the sink on the next HDCP pass and wait
+/// for the answer, bounded.
+async fn show_sink_capability(card: u32, connector: u32, name: String) -> Result<String, FsError> {
+    let ticket = live::ask_capability(card, connector).map_err(fs_error)?;
+    let deadline = narf_time::monotonic_ns().saturating_add(ANSWER_NS);
+    loop {
+        if let Some(answer) = live::capability_answer(card, connector, ticket) {
+            let (hdcp1, hdcp2) = answer.map_err(fs_error)?;
+            return Ok(sink_capability_text(&name, connector, hdcp1, hdcp2));
+        }
+        if narf_time::monotonic_ns() >= deadline {
+            return Err(FsError::TimedOut);
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_us(ANSWER_POLL_US).as_instant())
+            .await;
     }
 }
 

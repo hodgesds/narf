@@ -179,6 +179,20 @@ The registry gains what the card needs:
     ioctl on an existing open fails with `ENODEV`.
   - `has_render_node(N)` is `is_present(N) && render_node()`.
 
+DRM debugfs (`drm_debugfs`, Linux 7.4 `drm_debugfs.c`): `init()` (a
+`Stage::Late` initcall) creates `/sys/kernel/debug/dri` and a refresh hook
+that keeps it in step with the registry. Every present card gets
+`dri/<unique>/` (`dev->unique`: the PCI function `0000:03:00.0` or the
+platform device name; a card with neither is named by its minor) with
+`name` (0444, `drm_name_info`: driver, ` dev=`, ` master=` once the master
+set its unique name, ` unique=`), and symlinks `dri/<N>` and, with a render
+node, `dri/<128+N>` to it. Unplugging or replacing a card removes its
+directory with everything in it. `clients`, `gem_names`, `framebuffer` and
+`state` are not created (no per-device open list with task and creds, no
+flink names, no fb creator/refcounts or commit change flags). Drivers add
+files to `drm_debugfs::device_dir(N) -> Option<DebugDir>`; the Intel HDCP
+connector files (`narf.intel.hdcp=1`) live in `dri/<unique>/<connector>/`.
+
 amdgpu registers no DRM card for `Family::Phoenix` (Phoenix1/2 and
 HawkPoint1 `1002:1900`): `amdgpu::publishes_drm_card`. Its DCN 3.1.4 path
 publishes no KMS state, so such a card answered every KMS ioctl with

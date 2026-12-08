@@ -80,6 +80,7 @@ working for hand-written top-level directories. Every entry carries
 `debugfs::attrs()` (the superblock identity) and an inode number from
 `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
 never collides with the fixed `sched/` tree.
+The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
 
 Evdev registration publishes a stable `/sys/devices/platform/narf-input/inputN`
 parent and `eventN` child, class links and the `13:(64+N)` device link, with
