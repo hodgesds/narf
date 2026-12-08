@@ -108,6 +108,15 @@ pub(crate) fn claim_exclusive(source: u32, vector: u8) -> Result<(), Error> {
     Ok(())
 }
 
+/// The wired line delivered on `vector`, for [`crate::irq_desc`].
+pub(crate) fn line_of_vector(vector: u8) -> Option<(u32, Trigger)> {
+    DESCS
+        .lock()
+        .iter()
+        .find(|x| x.vector == vector)
+        .map(|x| (x.source, x.trigger))
+}
+
 /// Drop an exclusive claim.
 pub(crate) fn release_exclusive(source: u32) {
     DESCS

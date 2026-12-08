@@ -286,6 +286,14 @@ pub fn affinity::irq_can_set_affinity_usr(vector: u8) -> bool;
 /// init_irq_proc: procfs's register_irq_proc / unregister_irq_proc, called
 /// for every allocated vector now and by vector alloc / free from then on.
 pub fn affinity::set_irq_proc_hooks(register: fn(u8), unregister: fn(u8));
+/// The irq_desc facts /sys/kernel/irq/N and /proc/interrupts show: chip
+/// name, hwirq, level/edge, flow name, actions, wakeup. Wired lines come
+/// from shared_intx (IO-APIC pin / GICv3 INTID); MSI vectors are recorded
+/// by the bus (`PCI-MSI[X]-<pci_name>`, `ITS-` prefixed on aarch64, hwirq =
+/// MSI index) and forgotten when the vector is freed.
+pub fn irq_desc::describe(vector: u8) -> irq_desc::IrqDescInfo;
+pub fn irq_desc::set_msi_chip(vector: u8, domain: &str, dev_name: &str, index: u64);
+pub fn irq_desc::per_cpu_count(vector: u8) -> String; // per possible CPU, ","-joined
 /// /proc/irq/N/spurious: irq_count, irqs_unhandled, last_unhandled (cycles).
 pub fn dispatch::spurious_stats(vector: u8) -> dispatch::SpuriousStats;
 pub fn its_core::cmd_movi(devid: u32, event: u32, icid: u16) -> Cmd;

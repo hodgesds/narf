@@ -531,6 +531,7 @@ impl MsixTable {
             },
             cpu,
         );
+        crate::msi::publish_msi_chip(&self.device, "PCI-MSIX", irq_vector, u64::from(vector_idx));
 
         Ok(MsixVector {
             vector: vector_idx,

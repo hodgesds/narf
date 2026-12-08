@@ -23,6 +23,7 @@ extern crate alloc;
 pub mod affinity;
 pub mod dispatch;
 pub mod gic_dt;
+pub mod irq_desc;
 pub mod its_core;
 pub mod its_fw;
 pub mod of_irq;

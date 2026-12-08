@@ -13,6 +13,7 @@
 //!   `narf_rcu::gp_mode`, `kstrtoint(buf, 0, ..)` on store (`-EINVAL` for
 //!   anything else), with the `rcupdate.` boot parameters mirrored read-only
 //!   under `/sys/module/rcupdate/parameters/` (`module_param(.., int, 0444)`).
+//! - `irq/<n>/`: see `kernel_irq`.
 //! - `cgroup/{delegate,features}` (`kernel/cgroup/cgroup.c`
 //!   `cgroup_sysfs_attr_group`): the namespace-delegatable files and the
 //!   cgroup2 mount options this kernel accepts.
@@ -89,6 +90,7 @@ pub(super) fn populate(kernel: &Arc<Kobject>) {
     add_builtin_param("rcupdate", "rcu_normal_after_boot", 0o444, || {
         int_text(gp_mode::normal_after_boot())
     });
+    super::kernel_irq::populate(kernel);
     #[cfg(feature = "cgroup")]
     {
         let cgroup = get_or_create_child(kernel, "cgroup");

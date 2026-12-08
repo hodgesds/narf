@@ -65,6 +65,7 @@ mod firmware_dt;
 mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
+pub(crate) mod kernel_irq;
 mod ksysfs;
 mod module_kobj;
 mod pci_hooks;

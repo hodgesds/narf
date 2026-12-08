@@ -426,7 +426,8 @@ const FILES: [(&str, Kind); 7] = [
     ("spurious", Kind::Spurious),
 ];
 
-/// `register_irq_proc(irq, desc)`: `/proc/irq/<irq>/` and its files.
+/// `register_irq_proc(irq, desc)`: `/proc/irq/<irq>/` and its files, and
+/// the descriptor's `/sys/kernel/irq/<irq>/` with them.
 fn register_irq_proc(vector: u8) {
     for (name, kind) in FILES {
         register_proc(
@@ -434,14 +435,51 @@ fn register_irq_proc(vector: u8) {
             Arc::new(IrqFile { vector, kind }),
         );
     }
+    crate::sysfs::kernel_irq::register(vector);
 }
 
 /// `unregister_irq_proc(irq, desc)`: the files, then the directory.
 fn unregister_irq_proc(vector: u8) {
+    crate::sysfs::kernel_irq::unregister(vector);
     for (name, _) in FILES {
         unregister_proc(&format!("irq/{vector}/{name}"));
     }
     unregister_proc(&format!("irq/{vector}"));
+}
+
+/// The chip part of a `/proc/interrupts` line, after the counts
+/// (`irq_seq_show`): `"  "`, the chip name padded to `chip_width` (`None`
+/// without a chip), the hwirq right-aligned in Linux's minimum 4-column
+/// `num_prec` (blank without a domain), the trigger on arm64
+/// (`CONFIG_GENERIC_IRQ_SHOW_LEVEL`), `-<flow>`, then the actions. The same
+/// facts `/sys/kernel/irq/<n>/` shows.
+pub(crate) fn interrupts_chip_tail(
+    d: &narf_interrupts::irq_desc::IrqDescInfo,
+    chip_width: usize,
+) -> String {
+    let mut s = String::from("  ");
+    let _ = write!(
+        s,
+        "{:<chip_width$} ",
+        d.chip_name.as_deref().unwrap_or("None")
+    );
+    match d.hwirq {
+        Some(h) => {
+            let _ = write!(s, "{h:>4}");
+        }
+        None => s.push_str("     "),
+    }
+    if cfg!(target_arch = "aarch64") {
+        let _ = write!(s, " {:<8}", if d.level { "Level" } else { "Edge" });
+    }
+    if let Some(flow) = d.flow {
+        let _ = write!(s, "-{flow:<8}");
+    }
+    for (i, a) in d.actions.iter().enumerate() {
+        s.push_str(if i == 0 { "  " } else { ", " });
+        s.push_str(a);
+    }
+    s
 }
 
 /// `init_irq_proc`: `/proc/irq/default_smp_affinity`, then a directory for

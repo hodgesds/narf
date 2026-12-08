@@ -2596,6 +2596,11 @@ parameter `m.p'"). Published today: `usbcore`
 `rcu_expedited` and `rcu_normal` (0644, `"%d\n"`, `kstrtoint(.., 0)` or
 `EINVAL`) are rcu §3.3's grace-period mode; `/sys/module/rcupdate/parameters/`
 mirrors them and `rcu_normal_after_boot` read-only.
+`/sys/kernel/irq/<n>/` (`kernel/irq/irqdesc.c` `irq_attrs`: `per_cpu_count`,
+`chip_name`, `hwirq`, `type`, `wakeup`, `name`, `actions`) exists for each
+vector that has `/proc/irq/<n>/` and is added and removed with it, from
+interrupts §3's `irq_desc::describe`. `/proc/interrupts` prints the same
+chip, hwirq, flow and actions after each line's counts (`irq_seq_show`).
 `profiling`, `kexec_loaded`, `kexec_crash_loaded`, `vmcoreinfo` and
 `uevent_helper` are absent, as on a Linux built without `CONFIG_PROFILING`,
 `CONFIG_KEXEC_CORE`, `CONFIG_VMCORE_INFO` and `CONFIG_UEVENT_HELPER`.

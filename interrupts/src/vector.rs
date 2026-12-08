@@ -235,6 +235,7 @@ pub fn free(vector: u8) -> Result<(), VectorError> {
         // the vector.
         crate::affinity::unregister_irq_proc(vector);
         crate::affinity::forget(vector);
+        crate::irq_desc::forget(vector);
     }
     let prev = USED[w].fetch_and(!bit, Ordering::AcqRel);
     if prev & bit == 0 {
