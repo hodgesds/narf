@@ -14,7 +14,7 @@ use crate::{
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     mem::ManuallyDrop,
-    sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
 };
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -166,6 +166,60 @@ const PM_WAIT_MS: u64 = 1000;
 /// `CONFIG_SND_HDA_POWER_SAVE_DEFAULT` (10 s in the host's Linux config), set
 /// on each codec with `pm_runtime_set_autosuspend_delay`.
 const AUTOSUSPEND_MS: u64 = 10_000;
+/// `snd_hda_intel.power_save`: the autosuspend delay in seconds, 0 (or
+/// less) to keep the controller and codecs up.
+static POWER_SAVE_S: AtomicI32 = AtomicI32::new((AUTOSUSPEND_MS / 1000) as i32);
+/// `snd_hda_intel.power_save_controller`: the autosuspend may reset the
+/// controller, not only suspend the codecs (`azx_runtime_idle`).
+static POWER_SAVE_CONTROLLER: AtomicBool = AtomicBool::new(true);
+/// `autosuspend_ms` while `power_save` keeps everything up
+/// (`codec_set_power_save` → `pm_runtime_forbid`).
+const POWER_SAVE_OFF: u64 = u64::MAX;
+
+fn power_save_ms(seconds: i32) -> u64 {
+    if seconds > 0 {
+        u64::from(seconds.unsigned_abs()) * 1000
+    } else {
+        POWER_SAVE_OFF
+    }
+}
+
+/// The `power_save` module parameter.
+pub fn power_save() -> i32 {
+    POWER_SAVE_S.load(Ordering::Relaxed)
+}
+
+/// `param_set_xint`: a changed `power_save` is applied to every probed
+/// controller at once (`snd_hda_set_power_save`).
+// LINUX-GAP: dropping to 0 stops future parks; a controller parked at
+// that moment stays parked until its next use, where Linux's
+// pm_runtime_forbid resumes it. Linux also keeps a 3 s delay for codecs
+// with auto_runtime_pm; NARF parks only whole controllers.
+pub fn set_power_save(seconds: i32) {
+    if POWER_SAVE_S.swap(seconds, Ordering::Relaxed) == seconds {
+        return;
+    }
+    let devs: Vec<Arc<IntelHda>> = CONTROLLERS
+        .lock()
+        .iter()
+        .map(|(_, dev, _)| dev.clone())
+        .collect();
+    for dev in devs {
+        dev.autosuspend_ms
+            .store(power_save_ms(seconds), Ordering::Release);
+        dev.kick_pm();
+    }
+}
+
+/// The `power_save_controller` module parameter.
+pub fn power_save_controller() -> bool {
+    POWER_SAVE_CONTROLLER.load(Ordering::Relaxed)
+}
+
+/// Set `power_save_controller`; the next autosuspend decision reads it.
+pub fn set_power_save_controller(on: bool) {
+    POWER_SAVE_CONTROLLER.store(on, Ordering::Relaxed);
+}
 /// How often the autosuspend service looks for a codec wake (STATESTS
 /// under WAKEEN) while the controller is parked. Linux takes the wake as a
 /// PCI PME; a NARF park keeps the function in D0 with the link in reset,
@@ -426,7 +480,7 @@ impl IntelHda {
             pm: AtomicBool::new(false),
             power_refs: AtomicU32::new(0),
             last_busy_ns: AtomicU64::new(narf_time::monotonic_ns()),
-            autosuspend_ms: AtomicU64::new(AUTOSUSPEND_MS),
+            autosuspend_ms: AtomicU64::new(power_save_ms(power_save())),
             pm_waker: IrqSafeSpinLock::new(None),
             long_name: IrqSafeSpinLock::new(alloc::string::String::new()),
             runtime_pm: AtomicBool::new(true),
@@ -2151,6 +2205,9 @@ impl IntelHda {
             return Autosuspend::Held;
         }
         let delay = self.autosuspend_ms.load(Ordering::Acquire);
+        if delay == POWER_SAVE_OFF {
+            return Autosuspend::Held;
+        }
         let idle_ms = narf_time::monotonic_ns()
             .saturating_sub(self.last_busy_ns.load(Ordering::Acquire))
             / 1_000_000;
@@ -2158,9 +2215,10 @@ impl IntelHda {
             return Autosuspend::Wait(delay - idle_ms);
         }
         let unheld = || self.power_refs.load(Ordering::Acquire) == 0;
-        // `azx_runtime_idle`: without AZX_DCAPS_PM_RUNTIME the controller
-        // stays up and only the codecs suspend.
-        let parked = if self.runtime_pm.load(Ordering::Acquire) {
+        // `azx_runtime_idle`: without AZX_DCAPS_PM_RUNTIME, or with
+        // power_save_controller off, the controller stays up and only the
+        // codecs suspend.
+        let parked = if self.runtime_pm.load(Ordering::Acquire) && power_save_controller() {
             // `azx_runtime_suspend` arms the codec wake first.
             self.quiesce_with(unheld, true)
                 .map(|()| Autosuspend::Parked)

@@ -4020,6 +4020,33 @@ kernel_test_in!(
     native_hda_pm_codec_only_suspend_without_runtime_pm
 );
 
+/// `snd_hda_intel.power_save_controller=N`: `azx_runtime_idle` refuses
+/// the controller's runtime suspend, so a runtime-PM controller only
+/// suspends its codecs; `power_save=0` keeps everything up.
+fn native_hda_pm_power_save_params() -> TestResult {
+    let fixture = match Fixture::with(false, true) {
+        Ok(f) => f,
+        Err(e) => return TestResult::Fail(e),
+    };
+    let dev = fixture.controller.as_ref().unwrap().clone();
+    dev.runtime_pm.store(true, Ordering::Release);
+    dev.autosuspend_ms
+        .store(super::POWER_SAVE_OFF, Ordering::Release);
+    super::wait(|| false, 20);
+    if dev.autosuspend() != super::Autosuspend::Held {
+        return TestResult::Fail("power_save=0 must keep the controller up");
+    }
+    dev.autosuspend_ms.store(10, Ordering::Release);
+    super::set_power_save_controller(false);
+    let step = dev.autosuspend();
+    super::set_power_save_controller(true);
+    if step != super::Autosuspend::CodecsSuspended || dev.suspended.load(Ordering::Acquire) {
+        return TestResult::Fail("power_save_controller=N must leave the controller up");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("audio/hda/pm-codec-only", native_hda_pm_power_save_params);
+
 /// Linux `azx_runtime_suspend` arms WAKEEN for every codec slot before it
 /// shuts the link down, so a codec state change while parked (a monitor or
 /// headphone plugged) sets STATESTS and wakes the controller;

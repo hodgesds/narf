@@ -21,9 +21,7 @@ use alloc::format;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 
-use narf_filesystem::sysfs::{
-    class_register, kobject_add_attr, kobject_add_writable_attr, Kobject,
-};
+use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobject};
 
 use crate::loader::Module;
 
@@ -32,10 +30,9 @@ use crate::loader::Module;
 /// Idempotent — re-installing on the same name replaces the
 /// previous kobject tree (which lets reloads work cleanly).
 pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
-    // The "module" class lives at /sys/module/<name>/.
-    // We reuse class_register's get-or-create semantics.
-    let class_module = class_register("module");
-    let kobj = narf_filesystem::sysfs::class_device_register(class_module, module.name());
+    // The module kset, shared with built-in parameters
+    // (`mod_sysfs_init`); its `uevent` comes with the kobject.
+    let kobj = narf_filesystem::sysfs::module_kobject(module.name());
 
     // ── Basic attributes ────────────────────────────────────────────
     let name = module.manifest.name.clone();
@@ -138,8 +135,7 @@ pub fn install_module(module: &Arc<Module>) -> Arc<Kobject> {
 /// existing child rather than replacing it, so a reload would otherwise
 /// inherit the previous load's tree.
 pub fn remove_module(name: &str) -> bool {
-    let class_module = class_register("module");
-    class_module.remove_child(name)
+    narf_filesystem::sysfs::remove_module_kobject(name)
 }
 
 // re-export Box so the macro-free path above compiles cleanly.

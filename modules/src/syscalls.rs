@@ -54,8 +54,11 @@ pub fn sys_init_module_with_params(
 
     // Claim the name atomically. A `contains` check followed by a separate
     // insert lets two concurrent loads of the same name both observe
-    // "absent" and both register.
-    if !registry::insert_unique(module.clone()) {
+    // "absent" and both register. A built-in module's name is taken too:
+    // its `/sys/module/<name>/` exists (`mod_sysfs_init`).
+    if narf_filesystem::sysfs::is_builtin_module(module.name())
+        || !registry::insert_unique(module.clone())
+    {
         // The relocator already pinned every provider this image
         // resolved a symbol from; drop those pins before the image
         // goes away, or the provider could never unload.

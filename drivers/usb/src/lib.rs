@@ -102,6 +102,7 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Late, "usb-sysfs-root-hubs", || {
+        usb_authorization::register_module_params();
         if usb_sysfs::publish_all_root_hubs() == 0 {
             InitResult::NotPresent
         } else {

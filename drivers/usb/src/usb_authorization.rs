@@ -7,7 +7,7 @@
 //! gate USBGuard drives.
 //!
 //! Each root hub (bus) has a policy, `hcd->dev_policy`, which starts as
-//! `usbcore.authorized_default` ([`DEFAULT_POLICY`]) and decides whether a
+//! `usbcore.authorized_default` ([`AUTHORIZED_DEFAULT`]) and decides whether a
 //! newly attached device is authorized (`usb_dev_authorized`). An
 //! unauthorized device is addressed and registered, its descriptors are
 //! readable, but enumeration stops there: no configuration is set and no
@@ -36,7 +36,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
 
 use narf_filesystem::sysfs::{kobject_add_writable_attr, Kobject};
 use narf_filesystem::FsError;
@@ -51,9 +51,9 @@ pub const AUTHORIZE_ALL: u32 = 1;
 /// `USB_DEVICE_AUTHORIZE_INTERNAL`: only devices on hard-wired ports.
 pub const AUTHORIZE_INTERNAL: u32 = 2;
 
-/// `usbcore.authorized_default` as `usb_add_hcd` maps it onto a new
-/// bus's policy (-1 and anything else but 0 and 2 mean "all").
-pub static DEFAULT_POLICY: AtomicU32 = AtomicU32::new(AUTHORIZE_ALL);
+/// `usbcore.authorized_default` (`CONFIG_USB_DEFAULT_AUTHORIZATION_MODE`
+/// 1), which a bus takes as its policy when it appears ([`policy_from_param`]).
+pub static AUTHORIZED_DEFAULT: AtomicI32 = AtomicI32::new(1);
 
 /// `usb_add_hcd`'s switch from the module parameter to `dev_policy`.
 pub fn policy_from_param(param: i32) -> u32 {
@@ -89,7 +89,7 @@ pub fn bus_policy(busnum: u8) -> u32 {
     if let Some((_, p)) = g.iter().find(|(b, _)| *b == busnum) {
         return *p;
     }
-    let p = DEFAULT_POLICY.load(Ordering::Relaxed);
+    let p = policy_from_param(AUTHORIZED_DEFAULT.load(Ordering::Relaxed));
     g.push((busnum, p));
     p
 }
@@ -271,6 +271,8 @@ fn sscanf_uint(buf: &[u8]) -> Option<u32> {
 /// `authorized_default` on root hub `hub`'s kobject `k`.
 pub(crate) fn publish_root_hub(k: &Kobject, hub: &RootHub) {
     let busnum = hub.busnum;
+    // usb_add_hcd: the bus takes the module parameter's policy now.
+    let _ = bus_policy(busnum);
     kobject_add_writable_attr(
         k,
         "authorized_default",
@@ -316,4 +318,37 @@ pub fn __port_disconnected_for_test(controller: u8, root_port: u8, route: u32) {
 #[doc(hidden)]
 pub fn __policy_string_for_test(busnum: u8) -> String {
     format!("{}\n", bus_policy(busnum))
+}
+
+/// `usbcore`'s built-in parameters NARF backs: `authorized_default` here
+/// and `autosuspend` ([`crate::usb_power::AUTOSUSPEND_DELAY_S`]), both
+/// `int` at 0644 (drivers/usb/core/hcd.c, usb.c). A new value applies to
+/// buses and devices that appear afterwards, as in Linux.
+pub fn register_module_params() {
+    use narf_filesystem::sysfs::{add_builtin_param_rw, param_set_int};
+    add_builtin_param_rw(
+        "usbcore",
+        "authorized_default",
+        0o644,
+        || format!("{}\n", AUTHORIZED_DEFAULT.load(Ordering::Relaxed)),
+        |buf| {
+            AUTHORIZED_DEFAULT.store(param_set_int(buf)?, Ordering::Relaxed);
+            Ok(())
+        },
+    );
+    add_builtin_param_rw(
+        "usbcore",
+        "autosuspend",
+        0o644,
+        || {
+            format!(
+                "{}\n",
+                crate::usb_power::AUTOSUSPEND_DELAY_S.load(Ordering::Relaxed)
+            )
+        },
+        |buf| {
+            crate::usb_power::AUTOSUSPEND_DELAY_S.store(param_set_int(buf)?, Ordering::Relaxed);
+            Ok(())
+        },
+    );
 }

@@ -1634,6 +1634,12 @@ no effect (LINUX-GAP), and a later owner starts from its own policy. A
 driver that publishes its own policy files (the Intel GPU) claims the policy:
 the generic stores return EBUSY and its group replaces the generic files.
 
+`pcie_aspm_param::install()` publishes `/sys/module/pcie_aspm/parameters/policy`
+(0644) as `pcie_aspm_get_policy` prints it, "[default] performance powersave
+powersupersave \n": NARF leaves link ASPM as firmware set it, Linux's
+`default` policy with the OS not in control (`aspm_disabled`), so every write
+fails with EPERM as `pcie_aspm_set_policy` does then.
+
 ### 3.5a PCI bus layer of system sleep
 
 ```rust

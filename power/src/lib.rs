@@ -47,6 +47,7 @@ pub mod pci_acpi;
 pub mod pci_firmware;
 pub mod pci_pm;
 pub mod pci_wake;
+pub mod pcie_aspm_param;
 pub mod psci;
 pub mod resume;
 pub mod runtime_pm;
@@ -455,6 +456,11 @@ pub fn register_initcalls() {
     // Every PCI function's power/ runtime-PM group (dpm_sysfs_add).
     narf_init::register(Stage::Late, "power-runtime-sysfs", || {
         runtime_pm_sysfs::install();
+        InitResult::Ok
+    });
+    // /sys/module/pcie_aspm/parameters/policy.
+    narf_init::register(Stage::Late, "pcie-aspm-param", || {
+        pcie_aspm_param::install();
         InitResult::Ok
     });
     #[cfg(target_arch = "x86_64")]

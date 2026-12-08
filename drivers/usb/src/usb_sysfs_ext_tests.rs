@@ -389,3 +389,56 @@ fn smoke_usb_sysfs_ext_authorization() -> TestResult {
     }
 }
 kernel_test_in!("drivers/usb/sysfs-ext", smoke_usb_sysfs_ext_authorization);
+
+/// `/sys/module/usbcore/parameters/{autosuspend,authorized_default}`
+/// apply to devices and buses that appear afterwards.
+fn smoke_usb_sysfs_ext_usbcore_params() -> TestResult {
+    use core::sync::atomic::Ordering;
+    reset();
+    usb_authorization::register_module_params();
+    let params = "module/usbcore/parameters";
+    let saved_delay = usb_power::AUTOSUSPEND_DELAY_S.load(Ordering::Relaxed);
+    let saved_auth = usb_authorization::AUTHORIZED_DEFAULT.load(Ordering::Relaxed);
+    let r = (|| {
+        if show(params, "autosuspend") != alloc::format!("{saved_delay}\n")
+            || show(params, "authorized_default") != alloc::format!("{saved_auth}\n")
+        {
+            return Err("usbcore parameters do not show the live values");
+        }
+        store(params, "autosuspend", "2\n").map_err(|_| "autosuspend=2 refused")?;
+        if store(params, "autosuspend", "2s") != Err(FsError::InvalidData) {
+            return Err("autosuspend accepted a non-integer");
+        }
+        let dev = device(5, true);
+        publish_device_at(PCI, &dev);
+        let delay = show(
+            &alloc::format!("{PCI}/usb7/7-1.2/power"),
+            "autosuspend_delay_ms",
+        );
+        unpublish_device(&dev);
+        if delay != "2000\n" {
+            return Err("a new device must take usbcore.autosuspend's delay");
+        }
+        // A bus that appears after the write takes the new policy; -1
+        // means "authorize all" (usb_add_hcd).
+        store(params, "authorized_default", "0").map_err(|_| "authorized_default refused")?;
+        if usb_authorization::bus_policy(9) != usb_authorization::AUTHORIZE_NONE {
+            return Err("a new bus must take authorized_default");
+        }
+        store(params, "authorized_default", "-1").map_err(|_| "authorized_default refused")?;
+        if usb_authorization::bus_policy(10) != usb_authorization::AUTHORIZE_ALL
+            || usb_authorization::bus_policy(9) != usb_authorization::AUTHORIZE_NONE
+        {
+            return Err("authorized_default must only reach buses added later");
+        }
+        Ok(())
+    })();
+    usb_power::AUTOSUSPEND_DELAY_S.store(saved_delay, Ordering::Relaxed);
+    usb_authorization::AUTHORIZED_DEFAULT.store(saved_auth, Ordering::Relaxed);
+    reset();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!("drivers/usb/sysfs-ext", smoke_usb_sysfs_ext_usbcore_params);

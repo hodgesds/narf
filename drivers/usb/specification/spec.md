@@ -1346,11 +1346,14 @@ also consult upstream Linux GPL sources.
     out of `idle_suspend_pass` and resumes it; the delay replaces the
     fixed window per port (`idle_suspend_candidates_by`,
     `next_idle_suspend_at`). Defaults: delay `usb_power::AUTOSUSPEND_DELAY_S`
-    (`usbcore.autosuspend`, 30 s), "auto" on hub ports and "on" on root
+    (`/sys/module/usbcore/parameters/autosuspend`, 30 s, applied to
+    devices that attach later), "auto" on hub ports and "on" on root
     ports and for HID devices, which the pass never suspends.
   - **Authorization (`usb_authorization`):** root hubs carry
     `authorized_default` (`hcd->dev_policy`, from
-    `usb_authorization::DEFAULT_POLICY`), devices `authorized`.
+    `usb_authorization::AUTHORIZED_DEFAULT`, i.e.
+    `/sys/module/usbcore/parameters/authorized_default`), devices
+    `authorized`.
     `dispatch_after_address` decides before `usbdev::register`; an
     unauthorized device is registered but returns `Unbound` with no
     configuration set and no class bound. A written `authorized` is

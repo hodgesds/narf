@@ -2461,6 +2461,26 @@ Crates above this one extend each function's node through
 runs the hooks per function, and a hook installed later runs once for every
 function already published. `power/` installs the runtime-PM group this way
 (power §3.5: `runtime_status`, `control`, `autosuspend_delay_ms`, …).
+`/sys/module/<name>/` is the module kset (kernel/params.c), shared by
+built-in parameters and loadable modules:
+
+```rust
+pub fn add_builtin_param(module: &str, param: &'static str, mode: u16, show);
+pub fn add_builtin_param_rw(module: &str, param: &'static str, mode: u16, show, store);
+pub fn module_kobject(name: &str) -> Arc<Kobject>;   // + write-only (0200) `uevent`
+pub fn find_module_kobject(name: &str) -> Option<Arc<Kobject>>;
+pub fn remove_module_kobject(name: &str) -> bool;    // false for a built-in
+pub fn is_builtin_module(name: &str) -> bool;
+pub fn param_set_int(buf) -> Result<i32, FsError>;   // kstrtoint(.., 0)
+pub fn param_set_bool(buf) -> Result<bool, FsError>; // kstrtobool, empty = true
+pub fn param_bool_text(v: bool) -> String;           // "Y\n" / "N\n"
+```
+
+A built-in module's kobject carries only `uevent` and `parameters/` (no
+`initstate`, `refcnt`, `holders`), which is how kmod tells it from a loaded
+one; parameters keep their Linux modes. Published today: `usbcore`
+(`autosuspend`, `authorized_default`), `pcie_aspm` (`policy`) and
+`snd_hda_intel` (`power_save`, `power_save_controller`).
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev
