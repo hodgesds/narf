@@ -754,7 +754,7 @@ fn smoke_sysfs_block_queue_limits_and_knobs() -> narf_kernel_test::TestResult {
             || read(&node, "alignment_offset") != "0\n"
             || read(&node, "range") != "0\n"
             || read(&node, "ext_range") != "256\n"
-            || read(&node, "events") != ""
+            || !read(&node, "events").is_empty()
             || read(&node, "events_poll_msecs") != "-1\n"
             || node.attr_store("events_poll_msecs", b"-5\n") != Some(Err(FsError::InvalidData))
             || node.attr_store("events_poll_msecs", b"100\n") != Some(Err(FsError::NoDevice))

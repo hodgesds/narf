@@ -359,7 +359,9 @@ pub(super) fn populate() {
     let Some(systab) = narf_boot::firmware_handoff().efi_system_table else {
         return;
     };
-    let map: Vec<EfiMemoryDescriptor> = narf_boot::firmware::efi_memory_map().unwrap_or(&[]).to_vec();
+    let map: Vec<EfiMemoryDescriptor> = narf_boot::firmware::efi_memory_map()
+        .unwrap_or(&[])
+        .to_vec();
     let lookup = map.clone();
     let read: PhysRead = Arc::new(move |at: u64, buf: &mut [u8]| {
         super::firmware_acpi::direct_map_read(to_phys(at, &lookup), buf)
