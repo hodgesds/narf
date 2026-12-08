@@ -639,6 +639,17 @@ first passive / active trip), read at registration, every `polling-delay` /
 channel without one logs "temp<n>_input not attached to any thermal zone".
 Unregistering stops the reads (the generic registry has no zone removal).
 
+### 3.12 ACPI EC debugfs (`narf_drivers_platform::ec`)
+
+When `ec::init` finds a real EC (ECDT or a `PNP0C09` device, not the legacy
+0x66/0x62 fallback) it creates `/sys/kernel/debug/ec/ec0` (Linux
+`drivers/acpi/ec_sys.c`): `gpe` (0444, `0x%08x` of the GPE it enabled,
+`0xffffffff` without one), `use_global_lock` (0444, `N`: NARF never takes
+the ACPI global lock) and `io`, the 256-byte EC space read a byte at a time
+through the EC transaction gate. `io` is 0400 and a write is `EINVAL`
+unless the command line has `ec_sys.write_support=1` (then 0600 and writes
+go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
+
 ## 4. ABI versioning
 
 Modelled directly on `userspace/syscall.rs`'s syscall versioning

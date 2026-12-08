@@ -223,6 +223,7 @@ pub fn init() {
     //      time) plus the device's _GPE for the GPE bit.
     //   3. Standard 0x66/0x62 ports with no GPE (last-ditch, IBM PC AT
     //      convention; many laptops break this).
+    let mut real = true;
     let (ctrl, data, gpe) = if let Some(info) = narf_acpi::ecdt_info() {
         (
             info.control_addr as u16,
@@ -245,9 +246,15 @@ pub fn init() {
         );
         (cmd_port, data_port, gpe_bit)
     } else {
+        real = false;
         (EC_COMMAND_PORT, EC_DATA_PORT, None)
     };
     *GLOBAL_EC.lock() = Some(AcpiEc::new(ctrl, data));
+    // `acpi_ec_sys_init`: `ec/ec0` for a real EC (`first_ec`) only.
+    if real {
+        *DEBUGFS_GPE.lock() = Some(gpe);
+        debugfs::register(gpe);
+    }
 
     if let Some(g) = gpe {
         narf_acpi::enable_gpe(g);
@@ -256,6 +263,22 @@ pub fn init() {
     init_sci(gpe.map(|g| g as u8));
     connect_ec_regions(data, ctrl);
 }
+
+/// The GPE of the real EC [`init`] found (`first_ec->gpe`), for debugfs.
+static DEBUGFS_GPE: IrqSafeSpinLock<Option<Option<u32>>> = IrqSafeSpinLock::new(None);
+
+/// Recreate `/sys/kernel/debug/ec` for the EC [`init`] found, after a test
+/// replaced it.
+#[cfg(feature = "kernel-test")]
+fn reregister_debugfs() {
+    let found = *DEBUGFS_GPE.lock();
+    if let Some(gpe) = found {
+        debugfs::register(gpe);
+    }
+}
+
+#[path = "ec_debugfs.rs"]
+mod debugfs;
 
 /// Scopes owning real EC regions under one controller, never unrelated AML
 /// initializers or another controller's regions. The controller's own _REG
