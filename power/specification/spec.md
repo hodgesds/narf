@@ -294,8 +294,13 @@ plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
 first online CPU's CAP1 highest perf without preferred cores, else 196 on
 family 19h models 70h–7Fh and on Zen 5 performance cores of
 heterogeneous parts, the CPU's own value on other heterogeneous cores,
-and 166 otherwise. `amd_pstate_max_freq` still scales by the CPU's own
-CAP1 highest perf.
+and 166 otherwise. `amd_pstate_max_freq` and `cpuinfo_max_freq` are
+`amd_pstate_init_freq`'s `max_freq`: the Zen 6 heterogeneous table
+(`amd_get_max_frequency`), else `perf_to_freq` of that numerator. Like the
+other amd-pstate frequencies (`cpuinfo_min_freq`,
+`amd_pstate_lowest_nonlinear_freq`), it rounds up. An unrestricted
+`scaling_max_freq` reads as `cpuinfo_max_freq`. The CPPC request's max perf
+is still CAP1's highest perf (a hardware A/B is pending).
 Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
 lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
 (`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table

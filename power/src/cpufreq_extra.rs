@@ -15,7 +15,10 @@
 //!
 //! Every value comes from `MSR_AMD_CPPC_CAP1` as each CPU's cpufreq worker
 //! read it on that CPU ([`note_cap1`]), the reference frequency NARF's
-//! cpufreq converts with, and the `_CPC` package. Sysfs readers never read
+//! cpufreq converts with, and the `_CPC` package. Frequencies are
+//! amd-pstate's `perf_to_freq` (rounded up), and the maximum
+//! ([`amd_max_freq_khz`], also `cpuinfo_max_freq`) scales by the effective
+//! highest perf. Sysfs readers never read
 //! an MSR or wait for another CPU, so the files register once every online
 //! CPU has reported its CAP1 ([`try_register`]).
 //!
@@ -42,7 +45,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::FsError;
 
 use crate::cppc::{Cap1, MSR_AMD_CPPC_CAP1};
-use crate::cpufreq::{backend, perf_to_khz, Backend};
+use crate::cpufreq::{backend, Backend};
 
 const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 
@@ -223,29 +226,78 @@ fn cap1_of(cpu: usize) -> Result<Cap1, FsError> {
     cap1(cpu).ok_or(FsError::NoDevice)
 }
 
-/// `perf` in kHz on `cpu`'s nominal-anchored scale (NARF's cpufreq
-/// conversion, so `amd_pstate_max_freq` equals `cpuinfo_max_freq`).
+/// `amd-pstate.h::perf_to_freq`: `DIV_ROUND_UP(nominal_freq * perf,
+/// nominal_perf)`, in kHz; 0 without a nominal perf.
+pub(crate) fn perf_to_freq(perf: u8, nominal_perf: u8, nominal_khz: u64) -> u64 {
+    if nominal_perf == 0 {
+        return 0;
+    }
+    (u128::from(nominal_khz) * u128::from(perf)).div_ceil(u128::from(nominal_perf)) as u64
+}
+
+/// `arch/x86/kernel/acpi/cppc.c::amd_get_max_frequency`, in MHz: the Zen 6
+/// heterogeneous client table by core type, else 0.
+fn amd_get_max_frequency(cpu: usize) -> u32 {
+    let (family, model) = family_model();
+    // amd.c `bsp_init_amd`: X86_FEATURE_ZEN6 models of family 0x1a.
+    let zen6 =
+        family == 0x1a && matches!(model, 0x50..=0x5f | 0x80..=0xaf | 0xc0..=0xcf | 0xd8..=0xef);
+    if !zen6 || !HTR_CORES.load(Ordering::Relaxed) || cpu >= MAX_CPUS {
+        return 0;
+    }
+    // max_freq_zen6_client, by `get_topology_cpu_type`.
+    match AMD_TYPE[cpu].load(Ordering::Relaxed) {
+        0 => 5025,
+        1 => 3524,
+        2 => 2399,
+        _ => 0,
+    }
+}
+
+/// amd-pstate's `cpudata->max_freq` (`amd_pstate_init_freq`), in kHz:
+/// [`amd_get_max_frequency`] when it knows the part, else
+/// `perf_to_freq(nominal_freq, perf.highest_perf)` where `msr_init_perf`
+/// set `highest_perf` to `amd_get_effective_highest_perf`. `None` while an
+/// online CPU's CAP1 is unknown.
+pub(crate) fn amd_max_freq_khz(cpu: usize, nominal_perf: u8, nominal_khz: u64) -> Option<u64> {
+    let table = amd_get_max_frequency(cpu);
+    if table != 0 {
+        return Some(u64::from(table) * 1000);
+    }
+    let numerator = u8::try_from(effective_highest_perf(cpu).ok()?).ok()?;
+    Some(perf_to_freq(numerator, nominal_perf, nominal_khz))
+}
+
+/// `perf` in kHz on `cpu`'s nominal-anchored scale, as amd-pstate's
+/// `perf_to_freq` rounds it.
 fn perf_khz(cpu: usize, perf: u8) -> Result<String, FsError> {
     let cap = cap1_of(cpu)?;
     let reference = crate::cpu_frequency::reference_khz().ok_or(FsError::NoDevice)?;
     Ok(format!(
         "{}\n",
-        perf_to_khz(perf, cap.nominal_perf(), reference)
+        perf_to_freq(perf, cap.nominal_perf(), reference)
     ))
 }
 
 /// Per-policy amd-pstate attributes (`amd_pstate_attr_visibility`).
 pub fn register_policy(policy: &Arc<Kobject>, cpu: usize, prefcore: bool) {
+    // show_amd_pstate_max_freq: cpudata->max_freq, also cpuinfo.max_freq
+    // with boost on.
     kobject_add_fallible_attr(policy, "amd_pstate_max_freq", move || {
-        perf_khz(cpu, cap1_of(cpu)?.highest_perf())
+        let cap = cap1_of(cpu)?;
+        let reference = crate::cpu_frequency::reference_khz().ok_or(FsError::NoDevice)?;
+        let khz = amd_max_freq_khz(cpu, cap.nominal_perf(), reference).ok_or(FsError::NoDevice)?;
+        Ok(format!("{khz}\n"))
     });
     kobject_add_fallible_attr(policy, "amd_pstate_lowest_nonlinear_freq", move || {
         perf_khz(cpu, cap1_of(cpu)?.lowest_nonlinear_perf())
     });
     // `show_amd_pstate_highest_perf` prints `perf.highest_perf`, which
     // `amd_pstate_init_perf` sets to `amd_get_effective_highest_perf`.
-    // LINUX-GAP: NARF's `amd_pstate_max_freq` / `cpuinfo_max_freq` still
-    // scale by each CPU's own CAP1 highest perf, not by this numerator.
+    // LINUX-GAP: the frequencies scale by it, but the CPPC request's max
+    // perf stays the CPU's own CAP1 highest perf, where Linux's is bounded
+    // by this numerator (`max_limit_perf`); changing the request needs a
+    // hardware A/B on preferred-core parts.
     kobject_add_fallible_attr(policy, "amd_pstate_highest_perf", move || {
         Ok(format!("{}\n", effective_highest_perf(cpu)?))
     });

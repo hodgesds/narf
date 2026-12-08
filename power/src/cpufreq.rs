@@ -850,39 +850,74 @@ pub fn khz_to_perf_for_cpu(cpu: u32, khz: u64) -> Option<u8> {
 /// Hardware (cpuinfo) kHz range for `cpu` from the seeded slot
 /// bounds. `None` when the slot is unseeded or no reference
 /// frequency is available.
+///
+/// On amd-pstate this is `amd_pstate_init_freq`'s: `perf_to_freq`
+/// (rounded up) of the lowest perf, and `cpudata->max_freq`, which scales
+/// the nominal frequency by `amd_get_effective_highest_perf` rather than
+/// by the CPU's own CAP1 highest perf
+/// ([`crate::cpufreq_extra::amd_max_freq_khz`]); with boost off, no more
+/// than the nominal frequency (`amd_pstate_cpu_boost_update`).
 pub fn cpuinfo_khz_range(cpu: u32) -> Option<(u64, u64)> {
-    let (hw_min, nominal, hw_max) = {
+    let s = {
         let pc = PERCPU.lock();
-        let s = pc.get(cpu as usize)?;
+        let s = *pc.get(cpu as usize)?;
         if s.hw_max_perf == 0 {
             return None;
         }
-        (s.hw_min_perf, s.nominal_perf, cpuinfo_max_perf(s))
+        s
     };
     let reference_khz = crate::cpu_frequency::reference_khz()?;
-    Some((
-        perf_to_khz(hw_min, nominal, reference_khz),
-        perf_to_khz(hw_max, nominal, reference_khz),
-    ))
+    Some(cpuinfo_khz(cpu as usize, &s, reference_khz))
+}
+
+fn cpuinfo_khz(cpu: usize, s: &PerCpu, reference_khz: u64) -> (u64, u64) {
+    if backend() == Backend::AmdCppc {
+        use crate::cpufreq_extra::{amd_max_freq_khz, perf_to_freq};
+        let nominal = s.nominal_perf;
+        let max = amd_max_freq_khz(cpu, nominal, reference_khz)
+            .unwrap_or_else(|| perf_to_freq(s.hw_max_perf, nominal, reference_khz));
+        let max = if s.turbo_capped {
+            max.min(perf_to_freq(nominal, nominal, reference_khz))
+        } else {
+            max
+        };
+        return (perf_to_freq(s.hw_min_perf, nominal, reference_khz), max);
+    }
+    (
+        perf_to_khz(s.hw_min_perf, s.nominal_perf, reference_khz),
+        perf_to_khz(cpuinfo_max_perf(s), s.nominal_perf, reference_khz),
+    )
 }
 
 /// Current policy-window kHz range for `cpu`. `None` when the slot
 /// is unseeded or no reference frequency is available.
+///
+/// The window stays inside the cpuinfo range (`cpufreq_verify_within_cpu_
+/// limits`), and an unrestricted bound reads as that range's end, as
+/// Linux's default QoS requests do.
 pub fn window_khz(cpu: u32) -> Option<(u64, u64)> {
-    let (min, max, nominal) = {
+    let s = {
         let pc = PERCPU.lock();
-        let s = pc.get(cpu as usize)?;
+        let s = *pc.get(cpu as usize)?;
         if s.hw_max_perf == 0 {
             return None;
         }
-        let (min, max) = effective_window(s);
-        (min, max, s.nominal_perf)
+        s
     };
     let reference_khz = crate::cpu_frequency::reference_khz()?;
-    Some((
-        perf_to_khz(min, nominal, reference_khz),
-        perf_to_khz(max, nominal, reference_khz),
-    ))
+    let (min, max) = effective_window(&s);
+    let (lo, hi) = cpuinfo_khz(cpu as usize, &s, reference_khz);
+    let max_khz = if max >= cpuinfo_max_perf(&s) {
+        hi
+    } else {
+        perf_to_khz(max, s.nominal_perf, reference_khz).min(hi)
+    };
+    let min_khz = if min <= s.hw_min_perf {
+        lo
+    } else {
+        perf_to_khz(min, s.nominal_perf, reference_khz).clamp(lo, max_khz.max(lo))
+    };
+    Some((min_khz, max_khz))
 }
 
 /// `cpuinfo.max_freq` in perf units: the highest perf, or the nominal while

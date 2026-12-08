@@ -146,11 +146,16 @@ fn amd_pstate_case(cpus: &[usize], cpu: usize) -> Result<(), &'static str> {
     }
     let policy = Kobject::new_root("policy");
     register_policy(&policy, cpu, false);
+    // amd_pstate_init_freq without preferred cores: max_freq =
+    // perf_to_freq(perf, nominal_freq, highest_perf = boost_numerator) =
+    // DIV_ROUND_UP(3300000 * 196, 140) = 4620000, and the lowest nonlinear
+    // frequency DIV_ROUND_UP(3300000 * 75, 140) = 1767858 (perf_to_freq
+    // rounds up; 1767857.14...).
     if policy.attr_show("amd_pstate_max_freq").as_deref() != Some("4620000\n")
         || policy
             .attr_show("amd_pstate_lowest_nonlinear_freq")
             .as_deref()
-            != Some("1767857\n")
+            != Some("1767858\n")
         || policy.attr_show("amd_pstate_highest_perf").as_deref() != Some("196\n")
         || policy.has_attr("amd_pstate_prefcore_ranking")
         || policy.has_attr("amd_pstate_hw_prefcore")
@@ -172,6 +177,30 @@ fn amd_pstate_case(cpus: &[usize], cpu: usize) -> Result<(), &'static str> {
         || ranked.attr_show("amd_pstate_hw_prefcore").as_deref() != Some("enabled\n")
     {
         return Err("prefcore files must show the CPU's ranking");
+    }
+    // With preferred cores the frequency scales by the effective highest
+    // perf (166, or 196 on family 19h models 70h-7Fh and Zen 5 performance
+    // cores), not by this CPU's ranking of 196: DIV_ROUND_UP(3300000 *
+    // numerator, 140), e.g. 3912858 for 166.
+    let numerator = effective_highest_perf(cpu).map_err(|_| "numerator must be known")?;
+    let want = if amd_get_max_frequency(cpu) != 0 {
+        u64::from(amd_get_max_frequency(cpu)) * 1000
+    } else {
+        (3_300_000 * u64::from(numerator)).div_ceil(140)
+    };
+    if ranked.attr_show("amd_pstate_max_freq") != Some(alloc::format!("{want}\n")) {
+        return Err("amd_pstate_max_freq must scale by the effective highest perf");
+    }
+    // cpuinfo.max_freq is the same max_freq, and the unrestricted
+    // scaling_max_freq reads it; cpuinfo.min_freq is perf_to_freq(lowest)
+    // = DIV_ROUND_UP(3300000 * 30, 140) = 707143.
+    crate::cpufreq::__force_backend_for_test(crate::cpufreq::Backend::AmdCppc);
+    crate::cpufreq::__seed_slot_for_test(cpu as u32, 30, 140, 196);
+    let range = crate::cpufreq::cpuinfo_khz_range(cpu as u32);
+    let window = crate::cpufreq::window_khz(cpu as u32);
+    crate::cpufreq::__reset_for_test();
+    if range != Some((707_143, want)) || window.map(|w| w.1) != Some(want) {
+        return Err("cpuinfo_max_freq must be amd-pstate's max_freq");
     }
     __set_cap1_for_test(cpu, None);
     if prefcore_detected().is_some()
