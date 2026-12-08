@@ -33,7 +33,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_aml::{NodeKind, Value};
 use narf_filesystem::sysfs::{
@@ -51,10 +51,25 @@ static CAP1: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 static CAP1_SEEN: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 static REGISTERED: AtomicBool = AtomicBool::new(false);
 
+/// Per CPU, `topo.amd_type` (CPUID 0x8000_0026 EBX[31:28]) read on that
+/// CPU with its CAP1; [`AMD_TYPE_UNKNOWN`] without the leaf.
+static AMD_TYPE: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(AMD_TYPE_UNKNOWN) }; MAX_CPUS];
+/// `X86_FEATURE_AMD_HTR_CORES` (CPUID 0x8000_0026 EAX[30]), from any CPU
+/// that reported: the bit is the same on every core.
+static HTR_CORES: AtomicBool = AtomicBool::new(false);
+const AMD_TYPE_UNKNOWN: u8 = 0xff;
+/// `AMD_CPU_TYPE_PERFORMANCE` (arch/x86/include/asm/topology.h).
+const AMD_CPU_TYPE_PERFORMANCE: u8 = 0;
+
 /// Record the CAP1 value the running CPU just read (cpufreq seeding).
 pub(crate) fn note_cap1(raw: u64) {
     let cpu = narf_lib::percpu::current_cpu();
     if cpu < MAX_CPUS {
+        let (htr, amd_type) = read_core_type();
+        if htr {
+            HTR_CORES.store(true, Ordering::Relaxed);
+        }
+        AMD_TYPE[cpu].store(amd_type, Ordering::Relaxed);
         CAP1[cpu].store(raw, Ordering::Relaxed);
         CAP1_SEEN[cpu].store(true, Ordering::Release);
     }
@@ -87,15 +102,105 @@ pub fn prefcore_detected() -> Option<bool> {
     Some(false)
 }
 
+/// `arch/x86/kernel/acpi/cppc.c::CPPC_HIGHEST_PERF_PERFORMANCE`.
+const CPPC_HIGHEST_PERF_PERFORMANCE: u32 = 196;
+/// `arch/x86/kernel/acpi/cppc.c::CPPC_HIGHEST_PERF_PREFCORE`.
+const CPPC_HIGHEST_PERF_PREFCORE: u32 = 166;
+
+/// CPUID 0x8000_0026 subleaf 0 on the running CPU:
+/// (`X86_FEATURE_AMD_HTR_CORES`, `topo.amd_type`), as Linux's
+/// `scattered.c` and `topology_amd.c::parse_topology_amd` read them.
+fn read_core_type() -> (bool, u8) {
+    // SAFETY: CPUID is defined at CPL 0; the extended maximum leaf is
+    // checked before 0x8000_0026 is queried.
+    unsafe {
+        if core::arch::x86_64::__cpuid(0x8000_0000).eax < 0x8000_0026 {
+            return (false, AMD_TYPE_UNKNOWN);
+        }
+        let leaf = core::arch::x86_64::__cpuid_count(0x8000_0026, 0);
+        (leaf.eax & (1 << 30) != 0, (leaf.ebx >> 28) as u8)
+    }
+}
+
+/// `boot_cpu_data.{x86,x86_model}`: the displayed family and model.
+fn family_model() -> (u32, u32) {
+    // SAFETY: CPUID leaf 1 exists on every x86_64 CPU.
+    let sig = unsafe { core::arch::x86_64::__cpuid(1) }.eax;
+    let base = (sig >> 8) & 0xf;
+    let family = if base == 0xf {
+        base + ((sig >> 20) & 0xff)
+    } else {
+        base
+    };
+    let mut model = (sig >> 4) & 0xf;
+    if base >= 0x6 {
+        model |= ((sig >> 16) & 0xf) << 4;
+    }
+    (family, model)
+}
+
+/// What [`effective_highest_perf_for`] needs about the machine and `cpu`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HighestPerfInputs {
+    pub prefcore: bool,
+    /// The first online CPU's CAP1 highest perf (`boost_numerator`).
+    pub boost_numerator: u32,
+    /// `cpu`'s own CAP1 highest perf (`amd_get_highest_perf`).
+    pub own: u32,
+    pub family: u32,
+    pub model: u32,
+    pub htr_cores: bool,
+    pub performance_core: bool,
+}
+
+/// `arch/x86/kernel/acpi/cppc.c::amd_get_effective_highest_perf`.
+pub(crate) fn effective_highest_perf_for(i: HighestPerfInputs) -> u32 {
+    // Without preferred cores, the shared highest perf register value.
+    if !i.prefcore {
+        return i.boost_numerator;
+    }
+    // X86_FEATURE_ZEN4 parts with model 0x70..=0x7f (bugzilla 218759).
+    if i.family == 0x19 && (0x70..=0x7f).contains(&i.model) {
+        return CPPC_HIGHEST_PERF_PERFORMANCE;
+    }
+    if i.htr_cores {
+        // amd.c `bsp_init_amd`: X86_FEATURE_ZEN5 models of family 0x1a.
+        let zen5 = i.family == 0x1a
+            && matches!(i.model, 0x00..=0x2f | 0x40..=0x4f | 0x60..=0x7f | 0xd0..=0xd7);
+        if zen5 && i.performance_core {
+            return CPPC_HIGHEST_PERF_PERFORMANCE;
+        }
+        // Zen 5 efficiency cores, and Zen 6+.
+        return i.own;
+    }
+    CPPC_HIGHEST_PERF_PREFCORE
+}
+
+/// [`effective_highest_perf_for`] from the recorded CAP1s and core types.
+/// `NoDevice` while an online CPU's CAP1 is unknown.
+fn effective_highest_perf(cpu: usize) -> Result<u32, FsError> {
+    let prefcore = prefcore_detected().ok_or(FsError::NoDevice)?;
+    let first = online_cpus().next().ok_or(FsError::NoDevice)?;
+    let (family, model) = family_model();
+    Ok(effective_highest_perf_for(HighestPerfInputs {
+        prefcore,
+        boost_numerator: u32::from(cap1_of(first)?.highest_perf()),
+        own: u32::from(cap1_of(cpu)?.highest_perf()),
+        family,
+        model,
+        htr_cores: HTR_CORES.load(Ordering::Relaxed),
+        performance_core: AMD_TYPE[cpu].load(Ordering::Relaxed) == AMD_CPU_TYPE_PERFORMANCE,
+    }))
+}
+
 // ── amd_pstate ─────────────────────────────────────────────────────
 
 /// `amd_pstate_show_status`.
 ///
 /// LINUX-GAP: read-only. NARF's CPPC backend always runs the firmware's
-/// autonomous selection under EPP (Linux's `active` mode, desired perf 0)
-/// and has no passive/guided mode to switch to. Its `scaling_driver`
-/// still reads `amd-pstate` where Linux's active driver is
-/// `amd-pstate-epp`.
+/// autonomous selection under EPP (Linux's `active` mode, desired perf 0,
+/// whose `scaling_driver` is `amd-pstate-epp`) and has no passive/guided
+/// mode to switch to.
 fn status_show() -> String {
     String::from("active\n")
 }
@@ -137,11 +242,12 @@ pub fn register_policy(policy: &Arc<Kobject>, cpu: usize, prefcore: bool) {
     kobject_add_fallible_attr(policy, "amd_pstate_lowest_nonlinear_freq", move || {
         perf_khz(cpu, cap1_of(cpu)?.lowest_nonlinear_perf())
     });
-    // LINUX-GAP: Linux reports its boost-ratio numerator here (the shared
-    // highest perf, or a fixed 166/196 on preferred-core parts); NARF
-    // scales each CPU by its own CAP1 highest perf and shows that.
+    // `show_amd_pstate_highest_perf` prints `perf.highest_perf`, which
+    // `amd_pstate_init_perf` sets to `amd_get_effective_highest_perf`.
+    // LINUX-GAP: NARF's `amd_pstate_max_freq` / `cpuinfo_max_freq` still
+    // scale by each CPU's own CAP1 highest perf, not by this numerator.
     kobject_add_fallible_attr(policy, "amd_pstate_highest_perf", move || {
-        Ok(format!("{}\n", cap1_of(cpu)?.highest_perf()))
+        Ok(format!("{}\n", effective_highest_perf(cpu)?))
     });
     if prefcore {
         kobject_add_fallible_attr(policy, "amd_pstate_prefcore_ranking", move || {

@@ -203,3 +203,86 @@ fn smoke_amd_pstate_global_and_policy() -> TestResult {
     }
 }
 kernel_test_in!("power/cpufreq_extra", smoke_amd_pstate_global_and_policy);
+
+/// `amd_get_effective_highest_perf`'s branches: the shared numerator
+/// without preferred cores, 196 on family 19h models 70h–7Fh (Phoenix /
+/// Hawk Point) and on Zen 5 performance cores of heterogeneous parts, the
+/// CPU's own value on their other cores, and 166 otherwise.
+fn smoke_amd_pstate_effective_highest_perf() -> TestResult {
+    let base = HighestPerfInputs {
+        prefcore: true,
+        boost_numerator: 180,
+        own: 150,
+        family: 0x19,
+        model: 0x21,
+        htr_cores: false,
+        performance_core: false,
+    };
+    let cases: [(HighestPerfInputs, u32, &str); 7] = [
+        (
+            HighestPerfInputs {
+                prefcore: false,
+                ..base
+            },
+            180,
+            "no prefcore: numerator",
+        ),
+        (base, 166, "prefcore default"),
+        (
+            HighestPerfInputs {
+                model: 0x75,
+                ..base
+            },
+            196,
+            "Hawk Point 19h/75h",
+        ),
+        (
+            HighestPerfInputs {
+                model: 0x80,
+                ..base
+            },
+            166,
+            "19h/80h is not 70h-7Fh",
+        ),
+        (
+            HighestPerfInputs {
+                family: 0x1a,
+                model: 0x24,
+                htr_cores: true,
+                performance_core: true,
+                ..base
+            },
+            196,
+            "Zen 5 performance core",
+        ),
+        (
+            HighestPerfInputs {
+                family: 0x1a,
+                model: 0x24,
+                htr_cores: true,
+                ..base
+            },
+            150,
+            "Zen 5 efficiency core: own value",
+        ),
+        (
+            HighestPerfInputs {
+                family: 0x1a,
+                model: 0x24,
+                ..base
+            },
+            166,
+            "homogeneous Zen 5",
+        ),
+    ];
+    for (inputs, want, what) in cases {
+        if effective_highest_perf_for(inputs) != want {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/cpufreq_extra",
+    smoke_amd_pstate_effective_highest_perf
+);

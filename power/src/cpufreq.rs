@@ -795,7 +795,9 @@ pub fn epp_from_linux_name(name: &str) -> Option<u8> {
 pub fn scaling_driver_name() -> Option<&'static str> {
     match backend() {
         Backend::IntelHwp => Some("intel_pstate"),
-        Backend::AmdCppc => Some("amd-pstate"),
+        // NARF's CPPC backend runs autonomous EPP selection: Linux's
+        // active mode, whose driver is `amd_pstate_epp_driver`.
+        Backend::AmdCppc => Some("amd-pstate-epp"),
         Backend::AcpiPss => Some("acpi-cpufreq"),
         Backend::None => None,
     }
@@ -2586,7 +2588,7 @@ mod smoke_tests {
         __reset_for_test();
         for (backend, name) in [
             (Backend::IntelHwp, "intel_pstate"),
-            (Backend::AmdCppc, "amd-pstate"),
+            (Backend::AmdCppc, "amd-pstate-epp"),
             (Backend::AcpiPss, "acpi-cpufreq"),
         ] {
             __force_backend_for_test(backend);

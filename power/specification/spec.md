@@ -246,7 +246,8 @@ once a backend is live. `scaling_governor` (read/write) takes only the
 Linux names — `performance`, `schedutil` (NARF's Balanced), `powersave`,
 `userspace`; there is no `balanced` alias. `scaling_available_governors`
 lists all four. The read-only `scaling_driver` reports the backend detected
-at boot (`intel_pstate`, `amd-pstate`, or `acpi-cpufreq`).
+at boot (`intel_pstate`, `amd-pstate-epp` — NARF's AMD CPPC backend
+runs Linux's active EPP mode — or `acpi-cpufreq`).
 `cpuinfo_min_freq` / `cpuinfo_max_freq` are the
 hardware limits in kHz (Linux `cppc_perf_to_khz`, linear in perf
 anchored on the nominal frequency); `cpuinfo_cur_freq` is the measured
@@ -278,12 +279,17 @@ With the `amd-pstate` backend, `cpufreq_extra` adds Linux
 `amd-pstate.c`'s files once every online CPU's worker has read its
 `MSR_AMD_CPPC_CAP1` (`note_cap1`; sysfs readers never read MSRs):
 `/sys/devices/system/cpu/amd_pstate/status` (read-only `active`: NARF
-always runs autonomous EPP selection; `scaling_driver` still reads
-`amd-pstate`) and `prefcore` (`amd_detect_prefcore`: two online CPUs with
+always runs autonomous EPP selection, so `scaling_driver` reads
+`amd-pstate-epp`) and `prefcore` (`amd_detect_prefcore`: two online CPUs with
 different CAP1 highest perf; the scheduler does not use the ranking yet),
 and per policy `amd_pstate_{max_freq,lowest_nonlinear_freq,highest_perf}`
 plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
-`highest_perf` is the CPU's own CAP1 value, not Linux's boost numerator.
+`amd_pstate_highest_perf` follows `amd_get_effective_highest_perf`: the
+first online CPU's CAP1 highest perf without preferred cores, else 196 on
+family 19h models 70h–7Fh and on Zen 5 performance cores of
+heterogeneous parts, the CPU's own value on other heterogeneous cores,
+and 166 otherwise. `amd_pstate_max_freq` still scales by the CPU's own
+CAP1 highest perf.
 Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
 lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
 (`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table
