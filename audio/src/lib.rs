@@ -40,6 +40,7 @@ pub use narf_drivers_audio_acp::{
 #[allow(unused_imports)]
 use narf_drivers_audio_core::{native_firmware, native_irq, native_pci, native_pcm};
 pub use narf_drivers_audio_hda::{hda, hda_codec};
+pub mod hda_params;
 pub mod msbc;
 pub mod sbc;
 
@@ -523,6 +524,7 @@ pub fn register_initcalls() {
     // Register the Intel-HDA PCI match so the bus probe walker
     // binds AMD Phoenix / Radeon HD Audio Controllers.
     narf_init::register(Stage::Subsys, "hda-pci", || {
+        hda_params::register();
         hda::register_pci_driver();
         InitResult::Ok
     });

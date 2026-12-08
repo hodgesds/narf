@@ -46,3 +46,13 @@
   still being usable for normal programs.
 - Performance of per-FS domains vs. shared-FS domain for similar
   filesystems.
+
+## Linux interface gap ledger
+
+[`linux-interface-gaps.tsv`](linux-interface-gaps.tsv) lists the Linux
+sysfs / debugfs / securityfs paths NARF does not project yet, or projects
+only partly, with the backing state each one is missing and the subsystem
+that owns it. Status: `skipped` (no backing state yet), `partial`, `gap`
+(exists but differs from Linux; a `LINUX-GAP` comment marks the code),
+`deferred` (left out by decision), `not-started`. Remove a row when the
+path is fully backed.

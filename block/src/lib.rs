@@ -50,6 +50,7 @@ pub mod registry;
 pub mod scsi;
 pub mod sg;
 pub mod stats;
+pub mod topology;
 
 mod e2e_tests;
 mod tests;
@@ -63,6 +64,7 @@ pub use mq::{MqDeadlineScheduler, MAX_LANES};
 pub use noop::NoopScheduler;
 pub use queue::{BlockQueue, BoxedCancel, BoxedCompletion, BoxedResult, OffsetQueue, QueueLimits};
 pub use sg::{split_to_limits, SgRequest, SplitCompletion};
+pub use topology::BlockTopology;
 
 #[cfg(feature = "cgroup")]
 pub use cgroup::{dev_id_from_ptr, install_cgroup_io_hook, IoCgroupHook};

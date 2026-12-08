@@ -516,10 +516,31 @@ fn note(report: &mut FanoutReport, entry: &DevicePmEntry, result: Result<(), Dev
 /// before the callback (`device_resume`), errors reported but not stopping
 /// the pass.
 fn resume_flagged(snap: &[DevicePmEntry], phase: Phase, bit: u8, report: &mut FanoutReport) {
+    let mut failed = false;
     for entry in snap.iter().filter(|e| e.flags() & bit != 0) {
         entry.set(bit, false);
         let result = entry.run(phase);
         note(report, entry, result);
+        if result.is_err() {
+            crate::suspend_stats::dpm_save_failed_dev(&entry.name);
+            failed = true;
+        }
+    }
+    if failed {
+        crate::suspend_stats::dpm_save_failed_step(stat_step(bit, false));
+    }
+}
+
+/// The `suspend_stats` step of the fan-out phase whose flag is `bit`.
+fn stat_step(bit: u8, suspend: bool) -> crate::suspend_stats::SuspendStep {
+    use crate::suspend_stats::SuspendStep;
+    match (bit, suspend) {
+        (NOIRQ, true) => SuspendStep::SuspendNoirq,
+        (LATE, true) => SuspendStep::SuspendLate,
+        (_, true) => SuspendStep::Suspend,
+        (NOIRQ, false) => SuspendStep::ResumeNoirq,
+        (LATE, false) => SuspendStep::ResumeEarly,
+        (_, false) => SuspendStep::Resume,
     }
 }
 
@@ -540,6 +561,8 @@ fn suspend_phase(
         let result = entry.run(phase);
         if result.is_err() {
             note(report, entry, result);
+            crate::suspend_stats::dpm_save_failed_dev(&entry.name);
+            crate::suspend_stats::dpm_save_failed_step(stat_step(bit, true));
             return false;
         }
         entry.set(bit, true);
@@ -567,6 +590,8 @@ fn suspend_transition(t: Transition) -> FanoutReport {
         let result = entry.run(t.suspend[0]);
         note(&mut report, entry, result);
         if result.is_err() {
+            crate::suspend_stats::dpm_save_failed_dev(&entry.name);
+            crate::suspend_stats::dpm_save_failed_step(stat_step(SUSPENDED, true));
             return report;
         }
         entry.set(SUSPENDED, true);

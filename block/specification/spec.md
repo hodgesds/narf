@@ -303,7 +303,28 @@ pub fn registry::format_uuid_bytes(&[u8; 16]) -> String;
 `DevFs` adds `/dev/disk/by-id` (`nvme-<model>_<serial>`,
 `nvme-<model>_<serial>_<nsid>`, `nvme-<wwid>`) and `/dev/disk/by-path`
 (`pci-<bdf>-nvme-<nsid>`), `-part<N>` for partitions; sysfs exposes `wwid`,
-`nsid`, `eui`, `nguid`, `uuid` and `device/{model,serial,firmware_rev}`.
+`nsid`, `eui`, `nguid`, `uuid` and `device/{model,serial,firmware_rev}` (the
+`device` link to the published controller, `narf_filesystem::sysfs::block_host`,
+or a directory of the disk when no driver published one).
+
+**Topology.** `BlockDeviceSync::topology() -> BlockTopology` reports the
+medium's Linux `queue_limits` hints that userspace reads from
+`/sys/block/<disk>/queue/`: `physical_block_size`, `io_min`, `io_opt`,
+`alignment_offset`, `rotational`, `max_discard_sectors`,
+`discard_granularity`, `max_write_zeroes_sectors`, `max_hw_sectors` (for a
+device without a `BlockQueue`), `removable`, and a window's `start_sector`.
+The default reports nothing beyond the logical block size (what
+`blk_validate_limits` derives for a driver that sets nothing); zero fields
+take those derived defaults (`physical()`, `min_io()`, `opt_io()`,
+`alignment_offset_at()`, `discard_alignment_at()`). Discard fields are
+meaningful only while `supports_trim()` is true. `PolicyGuard` forwards it,
+`PartitionBlockDevice` adds its start (`windowed`), and `EncryptedBlockDevice`
+(and the device-mapper table over it) report the stacked view at the payload
+offset (`stacked`). NVMe reports DSM / Write Zeroes reach (OPTPERF hints are
+not decoded), AHCI decodes IDENTIFY words 106/209/217 and TRIM
+(`ata_topology`), virtio-blk is rotational. `DiskStats::inflight_rw()` splits
+the in-flight count into reads and writes (discards and flushes count as
+writes), for `/sys/block/<disk>/inflight`.
 
 **Durability (flush / FUA).** `BlockDeviceSync` carries the write-cache
 contract (Linux `REQ_PREFLUSH` / `REQ_FUA`):

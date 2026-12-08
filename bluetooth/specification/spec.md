@@ -249,6 +249,12 @@ identity and complete firmware/protocol enable before generic HCI commands.
   the index-keyed `add_connection_for` / `remove_connection_for` helpers
   are the pump's entry points and no-op when nothing is published at that
   ordinal.
+- debugfs (`debugfs`, Linux `hci_debugfs_create_common`): the
+  `bluetooth-sysfs` initcall creates `/sys/kernel/debug/bluetooth/`, whose
+  refresh hook keeps one `hci<N>/` per live ordinal (a detached one is
+  removed) with `manufacturer`, `hci_version` and `hci_revision` (0444,
+  `%llu`, from `ControllerInfo`). The other common, BR/EDR and LE files are
+  not created; the controller keeps no state behind them.
 - `pump` — the HCI event/ACL driver task. `pump::notify_controller_ready(index)`
   (called by both registration paths above) registers a per-controller
   `PumpCore`; `pump::enable_spawning()` (Stage::Late `bluetooth-pump`

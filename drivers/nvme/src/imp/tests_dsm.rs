@@ -94,6 +94,7 @@ fn fake_controller(oncs: u16, nsze: u64, cqe0_status: u16) -> Option<FakeCtrl> {
         mn: [0; 40],
         fr: [0; 8],
         mdts: 0,
+        cntlid: 0,
         ver: 0,
         nn: 1,
         rtd3e: 0,

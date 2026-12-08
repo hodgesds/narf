@@ -28,6 +28,48 @@ static mut MEMORY_MAP: [MemRegion; MAX_MEM_REGIONS] = [MemRegion {
     kind: MemRegionKind::Reserved,
 }; MAX_MEM_REGIONS];
 static mut MEMORY_MAP_LEN: usize = 0;
+/// The raw E820 type of each `MEMORY_MAP` entry, as the bootloader gave it
+/// (the multiboot2 mmap / PVH memmap `type`), for `/sys/firmware/memmap`.
+static mut MEMORY_MAP_TYPES: [u32; MAX_MEM_REGIONS] = [0; MAX_MEM_REGIONS];
+
+/// One entry of the bootloader's memory map with its raw E820 type
+/// (1 RAM, 2 reserved, 3 ACPI, 4 NVS, 5 unusable, 7 pmem, 12 legacy pram,
+/// …), in the bootloader's order.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FirmwareMapEntry {
+    pub start: u64,
+    pub len: u64,
+    pub e820_type: u32,
+}
+
+/// The bootloader's memory map as parsed at boot, raw types kept (Linux
+/// `boot_params.e820_table` before `e820__update_table`). Empty before
+/// `parse_raw` or when it failed.
+pub fn firmware_memory_map() -> impl Iterator<Item = FirmwareMapEntry> {
+    // SAFETY: written once by `parse_raw` on the single-threaded boot
+    // path before any reader runs; only read afterwards.
+    let len = unsafe { core::ptr::addr_of!(MEMORY_MAP_LEN).read() }.min(MAX_MEM_REGIONS);
+    (0..len).map(|i| {
+        // SAFETY: as above; `i < len <= MAX_MEM_REGIONS`.
+        let (region, ty) = unsafe {
+            (
+                core::ptr::addr_of!(MEMORY_MAP)
+                    .cast::<MemRegion>()
+                    .add(i)
+                    .read(),
+                core::ptr::addr_of!(MEMORY_MAP_TYPES)
+                    .cast::<u32>()
+                    .add(i)
+                    .read(),
+            )
+        };
+        FirmwareMapEntry {
+            start: region.start.raw(),
+            len: region.len,
+            e820_type: ty,
+        }
+    })
+}
 
 /// Backing buffer for the bootloader-supplied command-line. Copied
 /// out of the transient bootinfo region during `parse_raw`, then
@@ -102,11 +144,13 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
             Protocol::Pvh => pvh::parse_memory_map(
                 info_ptr,
                 core::ptr::addr_of_mut!(MEMORY_MAP).cast::<MemRegion>(),
+                core::ptr::addr_of_mut!(MEMORY_MAP_TYPES).cast::<u32>(),
                 MAX_MEM_REGIONS,
             ),
             Protocol::Multiboot2 => multiboot2::parse_memory_map(
                 info_ptr,
                 core::ptr::addr_of_mut!(MEMORY_MAP).cast::<MemRegion>(),
+                core::ptr::addr_of_mut!(MEMORY_MAP_TYPES).cast::<u32>(),
                 MAX_MEM_REGIONS,
             ),
         }

@@ -389,15 +389,29 @@ pub fn __test_reset() {
 /// [`suspend_to_idle_async`] instead, for the same reason as on the
 /// S3 side.
 pub fn suspend_to_idle(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
-    cap.invoke(NoopOp)?;
-    suspend::claim_suspend_transition()?;
-    s2idle_after_claim(cap, None).0
+    let result = (|| {
+        cap.invoke(NoopOp)?;
+        suspend::claim_suspend_transition()?;
+        s2idle_after_claim(cap, None).0
+    })();
+    // pm_suspend: dpm_save_errno(error).
+    crate::suspend_stats::record_suspend(result);
+    result
 }
 
 /// The asynchronous-preparation variant: runs the
 /// [`crate::system_pm`] prepare bracket before the synchronous
 /// fan-out, mirroring [`suspend::suspend_async`] step for step.
 pub async fn suspend_to_idle_async(
+    cap: &Cap<Power, narf_capabilities::Invoke>,
+) -> Result<(), SuspendError> {
+    let result = suspend_to_idle_async_entry(cap).await;
+    // pm_suspend: dpm_save_errno(error).
+    crate::suspend_stats::record_suspend(result);
+    result
+}
+
+async fn suspend_to_idle_async_entry(
     cap: &Cap<Power, narf_capabilities::Invoke>,
 ) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
@@ -407,6 +421,7 @@ pub async fn suspend_to_idle_async(
         crate::system_pm::prepare_async_system_pm_for(crate::system_pm::SystemSleepState::S0Idle)
             .await;
     if !transition.succeeded() {
+        crate::suspend_stats::prepare_failed(&transition);
         // Same rollback contract as suspend_async: the failing hook
         // unwinds its predecessors; no device has been quiesced yet.
         let _ = transition.resume().await;
@@ -460,6 +475,10 @@ fn s2idle_after_claim(
     if let Err(error) = cap.invoke(NoopOp) {
         suspend::set_phase(SuspendPhase::Idle);
         return (Err(error.into()), ParkExit::NotParked);
+    }
+    if crate::suspend_stats::wakeup_pending_abort() {
+        suspend::set_phase(SuspendPhase::Idle);
+        return (Err(SuspendError::Aborted), ParkExit::NotParked);
     }
     STAT_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     suspend::set_phase(SuspendPhase::QuiescingDrivers);

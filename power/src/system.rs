@@ -229,6 +229,60 @@ pub enum HibernationMode {
     /// `HIBERNATION_SHUTDOWN`: an ordinary power-off (`kernel_power_off`)
     /// with the devices thawed.
     Shutdown,
+    /// `HIBERNATION_REBOOT`: a restart (`kernel_restart`) with the devices
+    /// thawed, as `Shutdown` but rebooting.
+    Reboot,
+}
+
+impl HibernationMode {
+    /// The `hibernation_modes[]` label (`/sys/power/disk`).
+    pub fn label(self) -> &'static str {
+        match self {
+            HibernationMode::Platform => "platform",
+            HibernationMode::Shutdown => "shutdown",
+            HibernationMode::Reboot => "reboot",
+        }
+    }
+}
+
+/// Whether the platform mode exists: Linux registers `hibernation_ops`
+/// only with ACPI `\_S4` (`acpi_sleep_hibernate_setup`), on x86_64 here.
+pub fn hibernation_platform_available() -> bool {
+    cfg!(target_arch = "x86_64") && narf_aml::evaluate_s4().is_some()
+}
+
+/// The mode written to `/sys/power/disk` (0: none, the default applies).
+static HIBERNATION_MODE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// `hibernation_mode`: the `/sys/power/disk` choice, else
+/// [`default_hibernation_mode`]. A written `platform` stands only while
+/// the platform still offers it.
+pub fn current_hibernation_mode() -> HibernationMode {
+    match HIBERNATION_MODE.load(Ordering::Acquire) {
+        1 if hibernation_platform_available() => HibernationMode::Platform,
+        2 => HibernationMode::Shutdown,
+        3 => HibernationMode::Reboot,
+        _ => default_hibernation_mode(),
+    }
+}
+
+/// `disk_store`'s update: `platform` needs `hibernation_ops`
+/// ([`hibernation_platform_available`]), else `-EINVAL`.
+pub fn set_hibernation_mode(mode: HibernationMode) -> Result<(), ()> {
+    let raw = match mode {
+        HibernationMode::Platform if !hibernation_platform_available() => return Err(()),
+        HibernationMode::Platform => 1,
+        HibernationMode::Shutdown => 2,
+        HibernationMode::Reboot => 3,
+    };
+    HIBERNATION_MODE.store(raw, Ordering::Release);
+    Ok(())
+}
+
+/// Forget a written mode, back to the default.
+#[doc(hidden)]
+pub fn __reset_hibernation_mode_for_test() {
+    HIBERNATION_MODE.store(0, Ordering::Release);
 }
 /// Linux's default mode. `platform` when ACPI offers S4
 /// (`acpi_sleep_hibernate_setup` registers the hibernation ops only with
@@ -267,6 +321,8 @@ pub fn hibernation_runs_poweroff(mode: HibernationMode) -> bool {
 /// - **Shutdown:** [`power_off`] (`kernel_power_off`), with its device
 ///   shutdown: the hook list and the bound PCI drivers' `shutdown`
 ///   callbacks (`pci_device_shutdown`) on the thawed devices.
+/// - **Reboot:** [`reboot`] (`kernel_restart`), with the same device
+///   shutdown.
 pub fn hibernation_power_down(mode: HibernationMode) -> ! {
     match mode {
         #[cfg(target_arch = "x86_64")]
@@ -296,6 +352,7 @@ pub fn hibernation_power_down(mode: HibernationMode) -> ! {
             }
             power_off()
         }
+        HibernationMode::Reboot => reboot(),
         _ => power_off(),
     }
 }

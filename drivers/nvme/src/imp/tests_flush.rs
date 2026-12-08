@@ -577,6 +577,7 @@ fn smoke_nvme_suspend_identity_match() -> TestResult {
         mn,
         fr,
         mdts: 0,
+        cntlid: 0,
         ver: 0x0001_0400,
         nn: 1,
         rtd3e: 0,

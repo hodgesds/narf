@@ -69,6 +69,14 @@ The handler's steps:
   deepest-state metrics (it warns "Last suspend didn't reach deepest
   state"), then runs the `s2idle_bug_mmio` quirk.
 
+Once bound it creates `/sys/kernel/debug/amd_pmc/` (Linux
+`amd_pmc_dbgfs_register`, all 0644, no writes): `smu_fw_info` (the SMU
+metrics table and the not-met time of each constraint IP block, by the
+CPU's `soc15_ip_blk` table), `s0ix_stats` (the FCH S0i3 entry/exit
+timestamps and the residency in µs) and, on a CPU with an idle-mask scratch
+register, `amd_pmc_idlemask` (`SMU idlemask : 0x<mask>`). Each read is live
+under `pmc.lock`.
+
 ## 4. Invariants
 
 - One mailbox transaction at a time, under the driver's lock (`pmc.lock`).
@@ -97,8 +105,7 @@ Stage 5 (Silicon): real S0ix on the AMD laptops and Raphael.
 
 ## 8. Open questions
 
-- STB is off by default in Linux (`enable_stb`) and is not ported, nor is
-  the debugfs statistics.
+- STB is off by default in Linux (`enable_stb`) and is not ported.
 - `spurious_8042` (`amd_pmc_wa_irq1`) needs nothing here: NARF's s2idle
   park masks every discrete IRQ, IRQ1 included, and only SCI-funneled
   sources wake it.

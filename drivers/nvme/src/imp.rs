@@ -994,6 +994,8 @@ pub struct IdentifyController {
     /// Maximum Data Transfer Size (byte 77): a power of two in units of
     /// the CAP.MPSMIN page; 0 = no limit.
     pub mdts: u8,
+    /// Controller ID (bytes 78..80).
+    pub cntlid: u16,
     /// Version (bytes 80..84), as the VS register encodes it.
     pub ver: u32,
     /// Number of Namespaces (bytes 516..520): the largest valid NSID.
@@ -4199,6 +4201,7 @@ unsafe fn parse_identify(buf: &DmaBuffer) -> IdentifyController {
         fr,
         // SAFETY: byte 77 of the same 4 KiB page.
         mdts: unsafe { core::ptr::read_volatile(base.add(77)) },
+        cntlid: read_u16(78),
         // SAFETY: bytes 80..84 / 516..520 of the same 4 KiB page, 4-aligned.
         ver: unsafe { core::ptr::read_volatile(base.add(80) as *const u32) },
         // SAFETY: as above.
@@ -5496,6 +5499,9 @@ impl narf_block::BlockDeviceSync for NvmeNamespaceBlock {
     fn capabilities(&self) -> narf_block::BlockCaps {
         sync_caps(self.instance)
     }
+    fn topology(&self) -> narf_block::BlockTopology {
+        sync_topology(self.instance, Some(self.nsid))
+    }
 }
 
 impl narf_block::BlockDeviceSync for NvmeBlockSync {
@@ -5530,6 +5536,9 @@ impl narf_block::BlockDeviceSync for NvmeBlockSync {
     }
     fn capabilities(&self) -> narf_block::BlockCaps {
         sync_caps(0)
+    }
+    fn topology(&self) -> narf_block::BlockTopology {
+        sync_topology(0, None)
     }
 }
 
@@ -5604,6 +5613,34 @@ fn sync_trim(
 
 /// NVMe Write always supports FUA natively; the cache is volatile when
 /// Identify Controller VWC says so.
+/// Linux `nvme_update_disk_info` for a namespace whose OPTPERF bits NARF
+/// does not decode: physical block = logical block, no `io_opt`, discard
+/// granularity the logical block. Dataset Management reaches `UINT_MAX`
+/// sectors (no DMRSL is read), and WRITE ZEROES the smaller of MDTS and
+/// the command's 16-bit NLB field (`nvme_max_write_zeroes_sectors`).
+fn sync_topology(instance: u32, nsid: Option<u32>) -> narf_block::BlockTopology {
+    with_controller_at(instance, |c| {
+        let g = geom(c, nsid)?;
+        let lba_sectors = (g.lba_bytes / 512).max(1);
+        let write_zeroes = if c.supports_write_zeroes() {
+            (c.max_transfer_bytes() / 512).min(lba_sectors.saturating_mul(1 << 16))
+        } else {
+            0
+        };
+        Some(narf_block::BlockTopology {
+            max_discard_sectors: if c.supports_dataset_mgmt() {
+                u32::MAX
+            } else {
+                0
+            },
+            max_write_zeroes_sectors: write_zeroes,
+            ..Default::default()
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
 fn sync_caps(instance: u32) -> narf_block::BlockCaps {
     narf_block::BlockCaps {
         volatile_cache: with_controller_at(instance, |c| c.has_volatile_write_cache())
@@ -5767,6 +5804,24 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     }) else {
         return;
     };
+    // The controller's sysfs device (`<pci>/nvme/nvme<C>`, class `nvme`)
+    // goes up before its namespaces, which are placed under it.
+    if let narf_bus::BusAddr::Pcie(pci) = device.addr {
+        if let Some(id) = with_controller_at(instance, |c| c.identify().copied()).flatten() {
+            narf_filesystem::sysfs::block_host::publish_nvme_controller(
+                narf_filesystem::sysfs::block_host::NvmeController {
+                    instance,
+                    pci,
+                    model: id.mn,
+                    serial: id.sn,
+                    firmware_rev: id.fr,
+                    cntlid: id.cntlid,
+                    devt: (chardev::NVME_CHAR_MAJOR, instance & 0xff),
+                    state: sysfs_state,
+                },
+            );
+        }
+    }
     let names = ns::register_namespaces(&ident, &namespaces, |nsid| {
         alloc::sync::Arc::new(NvmeNamespaceBlock::new(instance, nsid))
             as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>
@@ -5839,6 +5894,21 @@ fn withdraw_controller_publications(instance: u32) {
         }
     }
     narf_filesystem::devfs::unregister_nvme_controller(instance);
+    narf_filesystem::sysfs::block_host::unpublish_nvme_controller(instance);
+}
+
+/// Controller `instance`'s Linux `nvme_ctrl_state` name for sysfs, read
+/// without the request gate: `deleting` once removal began, `live` while
+/// the gate-free I/O path is published, else `dead` — a controller whose
+/// command timed out (or that suspend tore down) takes no I/O until
+/// recovery or resume rebuilds it.
+fn sysfs_state(instance: u32) -> &'static str {
+    match slot_of(instance) {
+        None => "deleting",
+        Some(slot) if slot.removed.load(Ordering::Acquire) => "deleting",
+        Some(slot) if slot.io_path().is_some() => "live",
+        Some(_) => "dead",
+    }
 }
 
 /// Recover installed controller `instance` after it was marked

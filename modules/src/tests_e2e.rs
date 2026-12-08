@@ -520,10 +520,7 @@ fn e2e_load_to_live() -> TestResult {
     // /sys/module/<name>/refcnt + version — installed by the load path
     // itself (sys_init_module), not by a manual call here: a lookup in
     // the sysfs tree must find the entry the load just installed.
-    let kobj = narf_filesystem::sysfs::get_root()
-        .get_child("class")
-        .and_then(|c| c.get_child("module"))
-        .and_then(|c| c.get_child("e2e_load_to_live"));
+    let kobj = narf_filesystem::sysfs::find_module_kobject("e2e_load_to_live");
     let Some(kobj) = kobj else {
         return TestResult::Fail("/sys/module/e2e_load_to_live missing after load");
     };
@@ -900,12 +897,7 @@ fn e2e_unload_cleans_proc_and_sys() -> TestResult {
 
     // The load path installs /sys/module/<name>/; the unload must remove
     // it again (this test's name is cleans_proc_and_sys for a reason).
-    let sysfs_entry = || {
-        narf_filesystem::sysfs::get_root()
-            .get_child("class")
-            .and_then(|c| c.get_child("module"))
-            .and_then(|c| c.get_child("e2e_cleanup"))
-    };
+    let sysfs_entry = || narf_filesystem::sysfs::find_module_kobject("e2e_cleanup");
     if sysfs_entry().is_none() {
         return TestResult::Fail("/sys/module/e2e_cleanup missing after load");
     }
@@ -1004,6 +996,43 @@ fn e2e_double_load_rejected() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("modules/e2e", e2e_double_load_rejected);
+
+// ── Smoke 5b: a built-in module's name is taken ─────────────────────
+
+/// A loadable module named like a built-in one that published
+/// `/sys/module/<name>/` is refused (`mod_sysfs_init`), and the built-in
+/// kobject is left as it was.
+fn e2e_builtin_name_rejected() -> TestResult {
+    let abi = fresh_abi();
+    fresh_state(abi);
+    narf_filesystem::sysfs::add_builtin_param("e2e_builtin_twin", "knob", 0o444, || {
+        String::from("7\n")
+    });
+    let elf = standard_test_elf("e2e_builtin_twin", abi);
+    let r = sys_init_module(&elf);
+    let builtin = narf_filesystem::sysfs::find_module_kobject("e2e_builtin_twin");
+    let knob = builtin
+        .as_ref()
+        .and_then(|k| k.get_child("parameters"))
+        .and_then(|p| p.attr_show("knob"));
+    let unload_refused = !narf_filesystem::sysfs::remove_module_kobject("e2e_builtin_twin");
+    narf_filesystem::sysfs::__forget_builtin_module_for_test("e2e_builtin_twin");
+    narf_filesystem::sysfs::remove_module_kobject("e2e_builtin_twin");
+    match r {
+        Err(ModuleSyscallError::Load(crate::loader::LoadError::AlreadyLoaded(name)))
+            if name == "e2e_builtin_twin" => {}
+        Err(_) => return TestResult::Fail("wrong error for a built-in's name"),
+        Ok(_) => return TestResult::Fail("a built-in's name must not load"),
+    }
+    if crate::registry::contains("e2e_builtin_twin") {
+        return TestResult::Fail("refused module left in the registry");
+    }
+    if knob.as_deref() != Some("7\n") || !unload_refused {
+        return TestResult::Fail("the built-in's kobject must stay intact");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("modules/e2e", e2e_builtin_name_rejected);
 
 // ── Smoke 6: bad manifest → reject ──────────────────────────────────
 

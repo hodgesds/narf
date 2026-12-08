@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The system-wide wakeup event count behind `/sys/power/wakeup_count`:
+//! Linux `drivers/base/power/wakeup.c` (`combined_event_count`,
+//! `split_counters`, `pm_get_wakeup_count`, `pm_save_wakeup_count`,
+//! `pm_wakeup_pending`).
+//!
+//! Linux packs two counters into one atomic: the registered events (a
+//! wakeup source's activation that has ended, `wakeup_source_deactivate`)
+//! in the upper 16 bits and the events in progress (active sources) in the
+//! lower 16. Here the registered count is its own atomic, bumped by
+//! [`crate::wakeup`]'s deactivation, and the in-progress count is the
+//! number of attached sources still active, evaluated at the read: the
+//! sources' timers expire lazily ([`crate::wakeup::pm_wakeup_event`]), so
+//! a counter maintained at activation would keep counting a source whose
+//! timer has run out until something touched it. The registered count
+//! wraps at 16 bits, as `combined_event_count >> IN_PROGRESS_BITS` does.
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+
+/// `IN_PROGRESS_BITS`: the registered count is what is left above them.
+const IN_PROGRESS_BITS: u32 = 16;
+
+/// Registered wakeup events since boot (`combined_event_count >> 16`).
+static REGISTERED: AtomicU32 = AtomicU32::new(0);
+
+/// `saved_count`, under `events_lock`.
+static EVENTS_LOCK: IrqSafeSpinLock<u32> = IrqSafeSpinLock::new(0);
+
+/// `wakeup_source_deactivate`'s `atomic_add_return(MAX_IN_PROGRESS, ..)`:
+/// one in-progress event became a registered one.
+pub(crate) fn note_registered() {
+    REGISTERED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// `split_counters`: `(registered, in progress)`.
+fn split_counters() -> (u32, u32) {
+    let registered = REGISTERED.load(Ordering::Acquire) & ((1 << (32 - IN_PROGRESS_BITS)) - 1);
+    (registered, crate::wakeup::active_sources())
+}
+
+/// `pm_get_wakeup_count(&count, block)`: the registered count, and whether
+/// no event is in progress.
+///
+/// LINUX-GAP: Linux's `wakeup_count` read blocks (`block == true`) until
+/// no event is in progress. A sysfs read here cannot sleep, so it returns
+/// at once; a count read while an event is in progress is then refused by
+/// [`pm_save_wakeup_count`], which is what the blocking read protects.
+pub fn pm_get_wakeup_count() -> (u32, bool) {
+    let (count, in_progress) = split_counters();
+    (count, in_progress == 0)
+}
+
+/// `pm_save_wakeup_count(count)`: arm the wakeup check for the coming
+/// sleep transition if `count` is still the registered count and no event
+/// is in progress. Returns `events_check_enabled`.
+pub fn pm_save_wakeup_count(count: u32) -> bool {
+    crate::wakeup::set_events_check_enabled(false);
+    let mut saved = EVENTS_LOCK.lock();
+    let (registered, in_progress) = split_counters();
+    if registered == count && in_progress == 0 {
+        *saved = count;
+        crate::wakeup::set_events_check_enabled(true);
+    }
+    crate::wakeup::events_check_enabled()
+}
+
+/// `pm_wakeup_pending()`: with the check armed by
+/// [`pm_save_wakeup_count`], whether a wakeup event was registered since,
+/// or one is in progress; such an event aborts the sleep transition and
+/// disarms the check.
+pub fn pm_wakeup_pending() -> bool {
+    let saved = EVENTS_LOCK.lock();
+    if !crate::wakeup::events_check_enabled() {
+        return false;
+    }
+    let (registered, in_progress) = split_counters();
+    let pending = registered != *saved || in_progress > 0;
+    crate::wakeup::set_events_check_enabled(!pending);
+    pending
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "wakeup_count_tests.rs"]
+mod tests;

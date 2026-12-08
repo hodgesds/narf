@@ -167,6 +167,10 @@ impl BlockDeviceSync for LiveDevice {
         self.table()
             .is_ok_and(|t| t.discard && !t.read_only && t.crypt.supports_trim())
     }
+    fn topology(&self) -> narf_block::BlockTopology {
+        self.table()
+            .map_or_else(|_| Default::default(), |t| t.crypt.topology())
+    }
     fn trim(&self, lba: u64, count: u64) -> Result<(), BlockIoError> {
         let t = self.table()?;
         if t.read_only {

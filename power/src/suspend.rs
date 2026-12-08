@@ -128,9 +128,14 @@ pub(crate) fn claim_suspend_transition() -> Result<(), SuspendError> {
 /// Returns `Ok(())` only after a full suspend → resume cycle on
 /// platforms with armed S3.
 pub fn suspend(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), SuspendError> {
-    cap.invoke(NoopOp)?;
-    claim_suspend_transition()?;
-    suspend_after_claim(cap)
+    let result = (|| {
+        cap.invoke(NoopOp)?;
+        claim_suspend_transition()?;
+        suspend_after_claim(cap)
+    })();
+    // pm_suspend: dpm_save_errno(error).
+    crate::suspend_stats::record_suspend(result);
+    result
 }
 
 /// Request system suspend with the asynchronous pre/post phase required by
@@ -141,12 +146,22 @@ pub fn suspend(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<(), Suspen
 pub async fn suspend_async(
     cap: &Cap<Power, narf_capabilities::Invoke>,
 ) -> Result<(), SuspendError> {
+    let result = suspend_async_entry(cap).await;
+    // pm_suspend: dpm_save_errno(error).
+    crate::suspend_stats::record_suspend(result);
+    result
+}
+
+async fn suspend_async_entry(
+    cap: &Cap<Power, narf_capabilities::Invoke>,
+) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
     claim_suspend_transition()?;
 
     let transition =
         crate::system_pm::prepare_async_system_pm_for(crate::system_pm::SystemSleepState::S3).await;
     if !transition.succeeded() {
+        crate::suspend_stats::prepare_failed(&transition);
         // The failing hook owns its own rollback; unwind every preceding
         // successful hook in forward-registration order before allowing a
         // retry.  No synchronous driver has been quiesced at this point.
@@ -175,6 +190,10 @@ fn suspend_after_claim(cap: &Cap<Power, narf_capabilities::Invoke>) -> Result<()
         // callback, so release the phase directly.
         PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
         return Err(error.into());
+    }
+    if crate::suspend_stats::wakeup_pending_abort() {
+        PHASE.store(SuspendPhase::Idle as u8, Ordering::Release);
+        return Err(SuspendError::Aborted);
     }
     // acpi_suspend_begin: ACPI S3 is the target while the devices suspend
     // (PCI chooses D-states and arms wake for it) until acpi_pm_end.

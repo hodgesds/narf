@@ -986,14 +986,15 @@ pub fn register_ec_sysfs() {
 
 /// `state_show`: the sleep states this platform actually supports,
 /// space-separated, newline-terminated — `freeze` when s2idle is
-/// available, `mem` when S3 parses. Nothing else is ever listed:
+/// available, `mem` when the `mem_sleep` choice is ([`crate::mem_sleep`]).
+/// Nothing else is ever listed:
 /// an unsupported state must not be writable either (see store).
 fn power_state_show() -> String {
     let mut out = String::new();
     if crate::s2idle::s2idle_supported() {
         out.push_str(crate::sleep_request::SleepState::Freeze.name());
     }
-    if crate::suspend::s3_supported() {
+    if crate::sleep_request::SleepState::Mem.supported() {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -1044,6 +1045,7 @@ pub fn populate_power_state() {
     let root = get_root();
     let power = get_or_create_child(&root, "power");
     kobject_add_writable_attr(&power, "state", power_state_show, power_state_store);
+    crate::sysfs_power::populate(&power);
 }
 
 // ── Top-level populate ────────────────────────────────────────────────
@@ -1073,6 +1075,9 @@ pub fn populate_power_supply_and_thermal() {
 
     // EC debug surface: /sys/class/ec/ec0/
     register_ec_sysfs();
+
+    // /sys/devices/system/cpu/cpuidle/ and cpuN/cpuidle/stateK/.
+    crate::cpuidle_sysfs::register();
 
     // Userspace suspend trigger: /sys/power/state (not a class
     // tree — a top-level `power` kobject, as in Linux).
@@ -1285,6 +1290,7 @@ pub fn register_cpufreq_sysfs() {
         }
         register_cpufreq_cpu(&cpu_dir, cpu as u32);
     }
+    crate::cpufreq_extra::try_register();
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────
@@ -2060,6 +2066,7 @@ mod tests {
     fn power_state_fixture_reset() {
         __reset_for_test();
         crate::sleep_request::__test_reset_sleep_request_hook();
+        crate::mem_sleep::__reset_for_test();
         STATE_HOOK_CALLS.store(0, core::sync::atomic::Ordering::SeqCst);
         STATE_HOOK_LAST.store(0, core::sync::atomic::Ordering::SeqCst);
         STATE_HOOK_REFUSE.store(false, core::sync::atomic::Ordering::SeqCst);
@@ -2083,7 +2090,7 @@ mod tests {
         if crate::s2idle::s2idle_supported() {
             expected.push_str("freeze");
         }
-        if crate::suspend::s3_supported() {
+        if crate::sleep_request::SleepState::Mem.supported() {
             if !expected.is_empty() {
                 expected.push(' ');
             }
@@ -2115,7 +2122,7 @@ mod tests {
         // refusal side is pinned by the refusals fixture instead.
         let (bytes, want_last): (&[u8], u8) = if crate::s2idle::s2idle_supported() {
             (b"freeze\n", 1)
-        } else if crate::suspend::s3_supported() {
+        } else if crate::sleep_request::SleepState::Mem.supported() {
             (b"mem\n", 2)
         } else {
             return TestResult::Skip("no supported sleep state on this platform");
@@ -2173,7 +2180,7 @@ mod tests {
             _ => return TestResult::Fail("empty store was not refused with InvalidData"),
         }
         // An unsupported state is EINVAL and never reaches the hook.
-        if !crate::suspend::s3_supported() {
+        if !crate::sleep_request::SleepState::Mem.supported() {
             match kobj.attr_store("state", b"mem") {
                 Some(Err(FsError::InvalidData)) => {}
                 _ => return TestResult::Fail("unsupported mem was not refused with InvalidData"),

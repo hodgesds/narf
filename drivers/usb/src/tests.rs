@@ -804,6 +804,7 @@ fn fake_hub_binding(slot_id: u8, num_ports: u8) -> crate::attach::HubBinding {
                 num_ports,
                 characteristics: 0,
                 poweron_time_2ms: 0,
+                device_removable: 0,
                 controller_current: 0,
             },
             speed: crate::xhci::PortSpeed::High,
@@ -8399,6 +8400,7 @@ fn smoke_usb_hub_multi_tt_child_topology() -> TestResult {
             // TT think-time encoding 3 = 32 full-speed bit times.
             characteristics: 3 << 5,
             poweron_time_2ms: 50,
+            device_removable: 0,
             controller_current: 100,
         },
         speed: PortSpeed::High,

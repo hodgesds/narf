@@ -334,6 +334,41 @@ pub struct AtaFeatures {
     /// Maximum 512-byte blocks per DATA SET MANAGEMENT command
     /// (word 105). 1 when the word reads 0, per the ACS.
     pub dsm_max_blocks: u16,
+    /// Nominal media rotation rate (word 217): 1 = non-rotating
+    /// (solid state), 0 = not reported, else RPM.
+    pub rotation_rate: u16,
+    /// log2 of logical sectors per physical sector (word 106, with
+    /// its validity signature and bit 13; libata
+    /// `ata_id_log2_per_physical_sector`).
+    pub log2_per_physical: u8,
+    /// Logical sectors from LBA 0 to the first physical-sector
+    /// boundary (word 209; libata `ata_id_logical_sector_offset`).
+    pub lowest_aligned_lba: u16,
+}
+
+/// Linux `ATA_MAX_TRIM_RNUM`: range entries in one 512-byte DATA SET
+/// MANAGEMENT payload block — what libata advertises as the maximum
+/// WRITE SAME/UNMAP length (`ata_scsiop_inq_b0`: 65535 × 64 sectors).
+const ATA_MAX_TRIM_RNUM: u32 = 64;
+
+/// The disk's medium topology as Linux derives it through libata's SCSI
+/// translation and `sd` (READ CAPACITY(16) bytes 13–15, VPD B0/B1):
+/// physical sector size and alignment from words 106/209, rotation from
+/// word 217 (`sd_read_block_characteristics`: only a reported rate of 1
+/// clears `BLK_FEAT_ROTATIONAL`), and a TRIM reach of 65535 × 64 sectors.
+pub fn ata_topology(f: &AtaFeatures) -> narf_block::BlockTopology {
+    let physical = 512u32 << f.log2_per_physical.min(15);
+    narf_block::BlockTopology {
+        physical_block_size: physical,
+        alignment_offset: u32::from(f.lowest_aligned_lba) * 512,
+        rotational: f.rotation_rate != 1,
+        max_discard_sectors: if f.trim {
+            u32::from(u16::MAX) * ATA_MAX_TRIM_RNUM
+        } else {
+            0
+        },
+        ..Default::default()
+    }
 }
 
 /// Decode the feature words of an IDENTIFY DEVICE block.
@@ -349,7 +384,27 @@ pub fn identify_ata_features(id: &[u8; 512]) -> AtaFeatures {
     let valid83 = w83 & 0xC000 == 0x4000;
     let valid84 = w84 & 0xC000 == 0x4000;
     let dsm_max = word(105);
+    let w106 = word(106);
+    let log2_per_physical = if w106 & 0xC000 == 0x4000 && w106 & (1 << 13) != 0 {
+        (w106 & 0xF) as u8
+    } else {
+        0
+    };
+    let w209 = word(209);
+    let lowest_aligned_lba = if log2_per_physical > 1 && w209 & 0xC000 == 0x4000 {
+        let first = w209 & 0x3FFF;
+        if first > 0 {
+            (1u16 << log2_per_physical).wrapping_sub(first)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     AtaFeatures {
+        rotation_rate: word(217),
+        log2_per_physical,
+        lowest_aligned_lba,
         lba48: valid83 && w83 & (1 << 10) != 0,
         write_cache_supported: w82 & (1 << 5) != 0,
         write_cache_enabled: w82 & (1 << 5) != 0 && w85 & (1 << 5) != 0,
@@ -4244,6 +4299,10 @@ impl narf_block::BlockDeviceSync for AhciBlockSync {
     fn supports_trim(&self) -> bool {
         self.disk().map(|d| d.features.trim).unwrap_or(false)
     }
+    fn topology(&self) -> narf_block::BlockTopology {
+        self.disk()
+            .map_or_else(Default::default, |d| ata_topology(&d.features))
+    }
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), narf_block::BlockIoError> {
         if n_blocks == 0 {
             return Ok(());
@@ -4876,6 +4935,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if dev.irq_vector != 0 {
         hba_enable_irq(&Abar(&dev.mmio));
     }
+    // libata numbers every port of the host, populated or not
+    // (`ahci_init_one`: max(CAP.NP + 1, fls(PI)) ports), each with its
+    // own `ata<N>` and SCSI host — the sysfs parents of its disk.
+    let n_ports = ((dev.cap & 0x1f) + 1).max(32 - dev.pi.leading_zeros());
+    let (first_print_id, first_host_no) =
+        narf_filesystem::sysfs::block_host::alloc_ata_ports(n_ports);
     let ctrl = install_controller(dev);
     // #932: join the device_pm suspend/resume fan-out (idempotent
     // on the name, so later HBAs re-register the same handlers).
@@ -4905,6 +4970,22 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let start = NEXT_SATA.fetch_add(disks.len(), Ordering::Relaxed);
     for planned in plan_publication(&disks, &bus_path, device.id.vendor, start) {
         let name: &'static str = alloc::boxed::Box::leak(planned.name.into_boxed_str());
+        if let narf_bus::BusAddr::Pcie(pci) = device.addr {
+            use narf_filesystem::sysfs::block_host::{self, AtaDisk, DiskHost};
+            let port = u32::from(planned.port);
+            block_host::set_disk_host(
+                name,
+                DiskHost::Ata(AtaDisk {
+                    pci,
+                    print_id: first_print_id + port,
+                    port_no: port + 1,
+                    host_no: first_host_no + port,
+                    model: planned.identity.model.clone(),
+                    firmware: planned.identity.firmware.clone(),
+                    proc_name: "ahci",
+                }),
+            );
+        }
         let surface = alloc::sync::Arc::new(AhciBlockSync::new(ctrl, planned.port))
             as alloc::sync::Arc<dyn narf_block::BlockDeviceSync>;
         narf_block::register_block_device_with_identity(name, surface.clone(), planned.identity);

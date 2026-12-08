@@ -337,7 +337,7 @@ impl VirtioRegion {
     /// goes through `self.virt` so cross-arch / above-identity-map
     /// BARs work uniformly.
     #[inline]
-    fn addr(&self, off: u64) -> u64 {
+    pub(crate) fn addr(&self, off: u64) -> u64 {
         self.virt + self.offset + off
     }
 

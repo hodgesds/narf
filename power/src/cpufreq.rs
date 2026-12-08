@@ -396,6 +396,8 @@ async fn worker(cpu: usize) {
         );
         return;
     }
+    // amd_pstate / acpi_cppc sysfs, once every CPU has read its CAP1.
+    crate::cpufreq_extra::try_register();
     if backend() == Backend::IntelHwp {
         // A successful WRMSR records intent. Read the hardware on its owning
         // CPU once so a low measured rate can be compared to the actual window.
@@ -793,7 +795,9 @@ pub fn epp_from_linux_name(name: &str) -> Option<u8> {
 pub fn scaling_driver_name() -> Option<&'static str> {
     match backend() {
         Backend::IntelHwp => Some("intel_pstate"),
-        Backend::AmdCppc => Some("amd-pstate"),
+        // NARF's CPPC backend runs autonomous EPP selection: Linux's
+        // active mode, whose driver is `amd_pstate_epp_driver`.
+        Backend::AmdCppc => Some("amd-pstate-epp"),
         Backend::AcpiPss => Some("acpi-cpufreq"),
         Backend::None => None,
     }
@@ -1117,6 +1121,7 @@ fn seed_amd_cppc_current() -> Result<(), CpuFreqError> {
     let raw = rdmsr_or_gp(MSR_AMD_CPPC_CAP1).map_err(|_| CpuFreqError::CapabilitiesGp)?;
     let caps = CppcCap1(raw);
     validate_window(caps.lowest_perf(), caps.nominal_perf(), caps.highest_perf())?;
+    crate::cpufreq_extra::note_cap1(raw);
     // Linux caches the BIOS-programmed `MSR_AMD_CPPC_REQ` min field as
     // `bios_min_perf` (`msr_init_perf`); the Performance floor is that
     // value when nonzero, else the nominal. A failed read fails seeding,
@@ -2583,7 +2588,7 @@ mod smoke_tests {
         __reset_for_test();
         for (backend, name) in [
             (Backend::IntelHwp, "intel_pstate"),
-            (Backend::AmdCppc, "amd-pstate"),
+            (Backend::AmdCppc, "amd-pstate-epp"),
             (Backend::AcpiPss, "acpi-cpufreq"),
         ] {
             __force_backend_for_test(backend);

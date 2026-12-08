@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! amd-pstate and acpi_cppc sysfs against Linux `drivers/cpufreq/amd-pstate.c`
+//! and `drivers/acpi/cppc_acpi.c`.
+
+use alloc::vec::Vec;
+
+use narf_aml::Value;
+use narf_filesystem::sysfs::Kobject;
+use narf_filesystem::FsError;
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::*;
+
+/// highest 196, nominal 140, lowest nonlinear 75, lowest 30.
+const CAP1_RAW: u64 = (196 << 24) | (140 << 16) | (75 << 8) | 30;
+
+fn gas(space_id: u8, bit_width: u8, bit_offset: u8, address: u64) -> Value {
+    let mut b = alloc::vec![0x82, 12, 0, space_id, bit_width, bit_offset, 4];
+    b.extend_from_slice(&address.to_le_bytes());
+    b.extend_from_slice(&[0x79, 0]);
+    Value::Buffer(b)
+}
+
+fn cap1_field(offset: u8) -> Value {
+    gas(SPACE_FFH, 8, offset, u64::from(MSR_AMD_CPPC_CAP1))
+}
+
+/// A revision-3 `_CPC` (23 entries) as AMD firmware writes it: the perf
+/// levels as CAP1 fields, a null guaranteed register, no reference perf,
+/// and integer frequencies.
+fn cpc_package(highest: Value) -> Value {
+    let mut entries: Vec<Value> = alloc::vec![
+        Value::Integer(23),
+        Value::Integer(3),
+        highest,
+        cap1_field(16),
+        cap1_field(8),
+        cap1_field(0),
+        gas(SPACE_SYSTEM_MEMORY, 0, 0, 0),
+    ];
+    // DESIRED_PERF .. ENERGY_PERF: not read here.
+    entries.extend((GUARANTEED_PERF + 1..REFERENCE_PERF).map(|_| Value::Integer(0)));
+    entries.push(Value::Integer(0)); // REFERENCE_PERF: unsupported
+    entries.push(Value::Integer(400)); // LOWEST_FREQ (MHz)
+    entries.push(Value::Integer(3300)); // NOMINAL_FREQ (MHz)
+    Value::Package(entries)
+}
+
+fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
+    let Some(cpc) = decode_cpc(&cpc_package(cap1_field(24))) else {
+        return TestResult::Fail("a revision-3 _CPC must decode");
+    };
+    let want = PerfCaps {
+        highest_perf: 196,
+        nominal_perf: 140,
+        lowest_perf: 30,
+        lowest_nonlinear_perf: 75,
+        guaranteed_perf: 0,
+        reference_perf: 140,
+        lowest_freq: 400,
+        nominal_freq: 3300,
+    };
+    if perf_caps(&cpc, Some(Cap1(CAP1_RAW))) != Ok(want) {
+        return TestResult::Fail("perf caps differ from cppc_get_perf_caps");
+    }
+    if perf_caps(&cpc, None) != Err(CppcError::Unreadable) {
+        return TestResult::Fail("an unread CAP1 must leave the caps unreadable");
+    }
+    // lowest nonlinear below lowest: -EFAULT.
+    let bad = (196 << 24) | (140 << 16) | (20 << 8) | 30;
+    if perf_caps(&cpc, Some(Cap1(bad))) != Err(CppcError::Invalid) {
+        return TestResult::Fail("min_nonlinear < lowest must be rejected");
+    }
+    // Revision 3 needs exactly 23 entries; a memory register is not read.
+    let Value::Package(mut short) = cpc_package(cap1_field(24)) else {
+        return TestResult::Fail("fixture");
+    };
+    short[0] = Value::Integer(21);
+    if decode_cpc(&Value::Package(short)).is_some() {
+        return TestResult::Fail("a revision-3 _CPC with 21 entries must be refused");
+    }
+    let memory = decode_cpc(&cpc_package(gas(SPACE_SYSTEM_MEMORY, 32, 0, 0xfee0_0000)));
+    if memory.map(|c| perf_caps(&c, Some(Cap1(CAP1_RAW)))) != Some(Err(CppcError::Unreadable)) {
+        return TestResult::Fail("a memory register cannot be read here");
+    }
+
+    let root = Kobject::new_root("cpu0");
+    if !register_acpi_cppc(&root, &cpc, Some(Cap1(CAP1_RAW))) {
+        return TestResult::Fail("a readable _CPC must register acpi_cppc");
+    }
+    let Some(dir) = root.get_child("acpi_cppc") else {
+        return TestResult::Fail("acpi_cppc missing");
+    };
+    for (name, value) in [
+        ("highest_perf", "196\n"),
+        ("nominal_perf", "140\n"),
+        ("lowest_nonlinear_perf", "75\n"),
+        ("lowest_perf", "30\n"),
+        ("guaranteed_perf", "0\n"),
+        ("reference_perf", "140\n"),
+        ("lowest_freq", "400\n"),
+        ("nominal_freq", "3300\n"),
+    ] {
+        if dir.attr_show(name).as_deref() != Some(value) {
+            return TestResult::Fail("acpi_cppc value differs from show_cppc_data");
+        }
+    }
+    if dir.has_attr("feedback_ctrs") || dir.has_attr("wraparound_time") {
+        return TestResult::Fail("counter files need a read on the CPU itself");
+    }
+    let invalid = Kobject::new_root("cpu1");
+    register_acpi_cppc(&invalid, &cpc, Some(Cap1(bad)));
+    if invalid
+        .get_child("acpi_cppc")
+        .map(|d| d.attr_show_result("highest_perf"))
+        != Some(Err(FsError::BadAddress))
+    {
+        return TestResult::Fail("invalid caps must read -EFAULT");
+    }
+    let unreadable = Kobject::new_root("cpu2");
+    if register_acpi_cppc(&unreadable, &cpc, None) || unreadable.get_child("acpi_cppc").is_some() {
+        return TestResult::Fail("unreadable caps must not register acpi_cppc");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/cpufreq_extra", smoke_acpi_cppc_decode_and_perf_caps);
+
+fn amd_pstate_case(cpus: &[usize], cpu: usize) -> Result<(), &'static str> {
+    crate::cpu_frequency::__set_reference_khz_for_test(3_300_000);
+    let root = Kobject::new_root("cpu");
+    register_global(&root);
+    let global = root.get_child("amd_pstate").ok_or("amd_pstate missing")?;
+    if global.attr_show("status").as_deref() != Some("active\n") {
+        return Err("status must name the active mode");
+    }
+    for &c in cpus {
+        __set_cap1_for_test(c, Some(CAP1_RAW));
+    }
+    if prefcore_detected() != Some(false)
+        || global.attr_show("prefcore").as_deref() != Some("disabled\n")
+    {
+        return Err("uniform highest perf is no preferred core");
+    }
+    let policy = Kobject::new_root("policy");
+    register_policy(&policy, cpu, false);
+    if policy.attr_show("amd_pstate_max_freq").as_deref() != Some("4620000\n")
+        || policy
+            .attr_show("amd_pstate_lowest_nonlinear_freq")
+            .as_deref()
+            != Some("1767857\n")
+        || policy.attr_show("amd_pstate_highest_perf").as_deref() != Some("196\n")
+        || policy.has_attr("amd_pstate_prefcore_ranking")
+        || policy.has_attr("amd_pstate_hw_prefcore")
+    {
+        return Err("per-policy amd_pstate files differ");
+    }
+    let Some(&other) = cpus.iter().find(|&&c| c != cpu) else {
+        return Ok(());
+    };
+    __set_cap1_for_test(other, Some((166 << 24) | (CAP1_RAW & 0x00ff_ffff)));
+    if prefcore_detected() != Some(true)
+        || global.attr_show("prefcore").as_deref() != Some("enabled\n")
+    {
+        return Err("differing highest perf is a preferred-core part");
+    }
+    let ranked = Kobject::new_root("policy");
+    register_policy(&ranked, cpu, true);
+    if ranked.attr_show("amd_pstate_prefcore_ranking").as_deref() != Some("196\n")
+        || ranked.attr_show("amd_pstate_hw_prefcore").as_deref() != Some("enabled\n")
+    {
+        return Err("prefcore files must show the CPU's ranking");
+    }
+    __set_cap1_for_test(cpu, None);
+    if prefcore_detected().is_some()
+        || global.attr_show_result("prefcore") != Err(FsError::NoDevice)
+        || policy.attr_show_result("amd_pstate_highest_perf") != Err(FsError::NoDevice)
+    {
+        return Err("an unread CPU must not be guessed");
+    }
+    Ok(())
+}
+
+fn smoke_amd_pstate_global_and_policy() -> TestResult {
+    let cpus: Vec<usize> = online_cpus().collect();
+    let cpu = narf_lib::percpu::current_cpu();
+    let saved: Vec<(usize, Option<u64>)> =
+        cpus.iter().map(|&c| (c, cap1(c).map(|v| v.0))).collect();
+    let reference = crate::cpu_frequency::reference_khz();
+    let r = amd_pstate_case(&cpus, cpu);
+    for (c, raw) in saved {
+        __set_cap1_for_test(c, raw);
+    }
+    match reference {
+        Some(khz) => crate::cpu_frequency::__set_reference_khz_for_test(khz),
+        None => crate::cpu_frequency::__reset_reference_khz_for_test(),
+    }
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/cpufreq_extra", smoke_amd_pstate_global_and_policy);
+
+/// `amd_get_effective_highest_perf`'s branches: the shared numerator
+/// without preferred cores, 196 on family 19h models 70h–7Fh (Phoenix /
+/// Hawk Point) and on Zen 5 performance cores of heterogeneous parts, the
+/// CPU's own value on their other cores, and 166 otherwise.
+fn smoke_amd_pstate_effective_highest_perf() -> TestResult {
+    let base = HighestPerfInputs {
+        prefcore: true,
+        boost_numerator: 180,
+        own: 150,
+        family: 0x19,
+        model: 0x21,
+        htr_cores: false,
+        performance_core: false,
+    };
+    let cases: [(HighestPerfInputs, u32, &str); 7] = [
+        (
+            HighestPerfInputs {
+                prefcore: false,
+                ..base
+            },
+            180,
+            "no prefcore: numerator",
+        ),
+        (base, 166, "prefcore default"),
+        (
+            HighestPerfInputs {
+                model: 0x75,
+                ..base
+            },
+            196,
+            "Hawk Point 19h/75h",
+        ),
+        (
+            HighestPerfInputs {
+                model: 0x80,
+                ..base
+            },
+            166,
+            "19h/80h is not 70h-7Fh",
+        ),
+        (
+            HighestPerfInputs {
+                family: 0x1a,
+                model: 0x24,
+                htr_cores: true,
+                performance_core: true,
+                ..base
+            },
+            196,
+            "Zen 5 performance core",
+        ),
+        (
+            HighestPerfInputs {
+                family: 0x1a,
+                model: 0x24,
+                htr_cores: true,
+                ..base
+            },
+            150,
+            "Zen 5 efficiency core: own value",
+        ),
+        (
+            HighestPerfInputs {
+                family: 0x1a,
+                model: 0x24,
+                ..base
+            },
+            166,
+            "homogeneous Zen 5",
+        ),
+    ];
+    for (inputs, want, what) in cases {
+        if effective_highest_perf_for(inputs) != want {
+            return TestResult::Fail(what);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/cpufreq_extra",
+    smoke_amd_pstate_effective_highest_perf
+);

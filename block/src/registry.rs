@@ -174,6 +174,18 @@ pub trait BlockDeviceSync: Send + Sync {
         let _ = (lba, n_blocks);
         Err(BlockIoError::DriverError)
     }
+    /// The medium's topology (Linux `queue_limits` fields that userspace
+    /// reads from `/sys/block/<disk>/queue/`): physical block size,
+    /// minimum / optimal I/O, alignment, rotation, discard and write-zeroes
+    /// reach. The default reports nothing beyond the logical block size —
+    /// what Linux's `blk_validate_limits` derives for a driver that sets no
+    /// limits. Drivers fill in what their identify data says. Wrappers must
+    /// forward it: a window adds its start
+    /// ([`crate::topology::BlockTopology::windowed`]), a stacked device
+    /// takes the stacked view ([`crate::topology::BlockTopology::stacked`]).
+    fn topology(&self) -> crate::topology::BlockTopology {
+        crate::topology::BlockTopology::default()
+    }
 }
 
 /// Optional per-partition metadata attached to a registered block

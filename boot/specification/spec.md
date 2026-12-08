@@ -112,6 +112,12 @@ pub struct FirmwareHandoff {
 }
 pub fn firmware_handoff() -> FirmwareHandoff;   // EMPTY on PVH / aarch64 / before parse_raw
 
+// x86_64: the bootloader's memory map with each entry's raw E820 type
+// (multiboot2 mmap / PVH memmap `type`), in its order; feeds
+// /sys/firmware/memmap. Empty before parse_raw.
+pub struct FirmwareMapEntry { pub start: u64, pub len: u64, pub e820_type: u32 }
+pub fn x86_64::firmware_memory_map() -> impl Iterator<Item = FirmwareMapEntry>;
+
 // EFI configuration-table lookup for the firmware TPM event logs
 // (#1071). The table walk is generic over the GUID; the TCG2
 // pair is surfaced together:

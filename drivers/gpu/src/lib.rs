@@ -813,6 +813,8 @@ pub mod amdgpu_vmhub_regs;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_vmid;
 // Shared by the Intel discrete local-memory pool.
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_debugfs;
 #[cfg(any(feature = "amdgpu", feature = "intel"))]
 #[cfg_attr(not(feature = "amdgpu"), allow(dead_code))]
 pub mod amdgpu_vram;
@@ -832,6 +834,7 @@ pub mod dp_mst;
 pub mod dp_mst_mgr;
 pub mod dp_pcon;
 pub mod drm;
+pub mod drm_debugfs;
 pub mod drm_devfs_bridge;
 pub mod drm_dsc;
 pub mod drm_fb_hook;
@@ -1355,6 +1358,13 @@ pub fn register_initcalls() {
         // (DRM_IOCTL_PRIME_HANDLE_TO_FD): Mesa GBM's gbm_bo_get_fd needs it
         // to CPU-mmap the kwin QPainter swapchain buffer.
         narf_filesystem::install_drm_prime_export_hook(drm_devfs_bridge::prime_export_fileops);
+        InitResult::Ok
+    });
+    // DRM debugfs: /sys/kernel/debug/dri/ (drm_debugfs.c).
+    narf_init::register(Stage::Late, "drm-debugfs", || {
+        drm_debugfs::init();
+        #[cfg(feature = "amdgpu")]
+        amdgpu_debugfs::init();
         InitResult::Ok
     });
     // DRM sysfs bridge: populate /sys/class/drm/.

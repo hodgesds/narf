@@ -38,19 +38,22 @@
 //!   `SchedClass`). Kept separate from `policy` so the policy name and the
 //!   class set are never conflated in one read.
 //!
-//! Drivers add their own top-level directories with [`register_dir`]
-//! (Linux `debugfs_create_dir(name, NULL)`, as DRM creates `dri/`). Their
-//! inodes take numbers from [`alloc_ino`] and the superblock identity of
+//! Drivers build their directories and files with the entry tree
+//! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
+//! `debugfs_create_file` with a `single_open` show, `debugfs_create_symlink`,
+//! `debugfs_remove_recursive`), or place a hand-written `DirOps` at the root
+//! with [`register_dir`] (Linux `debugfs_create_dir(name, NULL)`). Entries
+//! take inode numbers from [`alloc_ino`] and the superblock identity of
 //! [`attrs`], as Linux's `debugfs_get_inode` numbers every entry from
 //! `get_next_ino()` on the one superblock.
 
+use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+mod tree;
+pub use tree::{copy_at, DebugDir, DebugFile, ReadAtFn, ShowAsyncFn, ShowFn, StoreFn, WriteAtFn};
 
 /// A `sched/` knob's write handler: takes the written bytes and reports
 /// its own errors (`policy` rejects an unknown name with `EINVAL`).
@@ -273,30 +276,27 @@ pub fn alloc_ino_range(count: u64) -> u64 {
     NEXT_INO.fetch_add(count.max(1), core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Driver directories at the root, in registration order.
-static DIRS: IrqSafeSpinLock<Vec<(&'static str, Arc<dyn DirOps>)>> =
-    IrqSafeSpinLock::new(Vec::new());
-
-/// `debugfs_create_dir(name, NULL)`: `dir` appears as
-/// `/sys/kernel/debug/<name>` in every debugfs mount. A name already
-/// present (or `sched`) is `AlreadyExists`.
+/// `debugfs_create_dir(name, NULL)` for a hand-written directory: `dir`
+/// appears as `/sys/kernel/debug/<name>` in every debugfs mount. A name
+/// already present (or `sched`) is `AlreadyExists`.
 pub fn register_dir(name: &'static str, dir: Arc<dyn DirOps>) -> Result<(), FsError> {
-    let mut dirs = DIRS.lock();
-    if name == "sched" || dirs.iter().any(|(taken, _)| *taken == name) {
-        return Err(FsError::AlreadyExists);
-    }
-    dirs.push((name, dir));
-    Ok(())
+    DebugDir::root().mount(name, dir)
 }
 
-/// `debugfs_remove` of a registered directory; nothing if it is absent.
+/// `debugfs_remove` of a top-level entry; nothing if it is absent.
 pub fn unregister_dir(name: &str) {
-    DIRS.lock().retain(|(taken, _)| *taken != name);
+    DebugDir::root().remove(name)
 }
 
-/// `/sys/kernel/debug` — `sched/`, then the registered directories.
+/// `/sys/kernel/debug` — `sched/`, then the entry tree's root entries.
 #[derive(Debug)]
 struct DebugRoot;
+
+impl DebugRoot {
+    fn tree() -> tree::TreeDir {
+        tree::TreeDir(tree::root_node())
+    }
+}
 
 impl DirOps for DebugRoot {
     fn ino(&self) -> u64 {
@@ -305,27 +305,38 @@ impl DirOps for DebugRoot {
     fn inode_attrs(&self) -> crate::InodeAttrs {
         debugfs_attrs()
     }
-    fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
-        None
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        if name == "sched" {
+            return None;
+        }
+        Self::tree().lookup(name)
     }
     fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
         if name == "sched" {
             return Some(Arc::new(SchedDir) as Arc<dyn DirOps>);
         }
-        DIRS.lock()
-            .iter()
-            .find(|(taken, _)| *taken == name)
-            .map(|(_, dir)| dir.clone())
+        Self::tree().lookup_dir(name)
+    }
+    fn entry_ino(&self, name: &str) -> Option<u64> {
+        if name == "sched" {
+            return Some(DEBUGFS_SCHED_INO);
+        }
+        Self::tree().entry_ino(name)
     }
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         let mut entries = alloc::vec![DirEntry {
             name: "sched".into(),
             file_type: FileType::Dir,
         }];
-        entries.extend(DIRS.lock().iter().map(|(name, _)| DirEntry {
-            name: (*name).into(),
-            file_type: FileType::Dir,
-        }));
+        entries.extend(
+            Self::tree()
+                .list()
+                .into_iter()
+                .map(|(name, file_type)| DirEntry {
+                    name: name.into(),
+                    file_type,
+                }),
+        );
         Box::new(entries.into_iter())
     }
 }

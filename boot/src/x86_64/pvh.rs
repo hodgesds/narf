@@ -187,10 +187,12 @@ struct HvmModlistEntry {
 ///
 /// # Safety
 /// - `info_ptr` must point at a valid `hvm_start_info`.
-/// - `out` must be writable for `out_cap` `MemRegion` entries.
+/// - `out` must be writable for `out_cap` `MemRegion` entries, and
+///   `out_types` for `out_cap` `u32`s (each entry's raw E820 type).
 pub unsafe fn parse_memory_map(
     info_ptr: usize,
     out: *mut MemRegion,
+    out_types: *mut u32,
     out_cap: usize,
 ) -> Result<usize, BootError> {
     // SAFETY: caller guarantees a valid hvm_start_info at info_ptr.
@@ -217,8 +219,9 @@ pub unsafe fn parse_memory_map(
             4 => MemRegionKind::AcpiNvs,
             _ => MemRegionKind::Reserved,
         };
-        // SAFETY: out valid for out_cap MemRegions; i < count <= out_cap.
+        // SAFETY: out and out_types valid for out_cap entries; i < count <= out_cap.
         unsafe {
+            out_types.add(i).write(e.ty);
             out.add(i).write(MemRegion {
                 start: PhysAddr::new(e.addr),
                 len: e.size,

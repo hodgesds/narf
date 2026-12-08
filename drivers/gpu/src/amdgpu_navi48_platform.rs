@@ -2107,6 +2107,18 @@ pub(crate) async fn dispatch_info_stats(bytes: &[u8]) -> Result<u64, narf_filesy
     crate::amdgpu_info_stats::dispatch(bytes, boot).await
 }
 
+/// debugfs `amdgpu_pm_info` from the retained owner, taken as
+/// [`dispatch_info_stats`] takes it.
+pub(crate) async fn pm_info_text() -> Result<alloc::string::String, narf_filesystem::FsError> {
+    use narf_filesystem::FsError;
+    let _rpm = crate::amdgpu_navi48_runtime_pm::access()
+        .await
+        .map_err(|_| FsError::NoDevice)?;
+    let mut owner = OWNER.lock().await;
+    let boot = owner.as_deref_mut().ok_or(FsError::NoDevice)?;
+    crate::amdgpu_debugfs::pm_info_text(boot).await
+}
+
 /// One PMFW telemetry refresh, serialized with every retained owner user.
 pub(crate) async fn power_sample_with<T>(
     publish: impl FnOnce(Result<crate::amdgpu_navi48_power::Sample, boot::Error>) -> T,

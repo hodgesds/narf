@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! `/sys/power` beyond `state` (which [`crate::sysfs_bridge`] owns):
+//! Linux `kernel/power/main.c` and `kernel/power/hibernate.c`.
+//!
+//! | file | backing |
+//! |---|---|
+//! | `mem_sleep` (rw) | [`crate::mem_sleep`]: what `mem` means |
+//! | `disk` (rw) | [`crate::system::current_hibernation_mode`] |
+//! | `resume`, `resume_offset` (rw) | `narf.resume=` / `narf.resume_offset=`, or the last write |
+//! | `wakeup_count` (rw) | [`narf_bus::wakeup_count`] |
+//! | `pm_freeze_timeout` (rw) | [`crate::freezer::freeze_timeout_msecs`] |
+//! | `pm_wakeup_irq` (ro) | [`narf_interrupts::wake::last_wakeup`] |
+//! | `suspend_stats/*` (ro) | [`crate::suspend_stats`] |
+//!
+//! Not offered, because nothing in NARF backs them: `image_size` and
+//! `reserved_size` (the snapshot does not shrink memory to a target),
+//! `pm_async` (the device fan-out has no asynchronous mode to turn off),
+//! `sync_on_suspend` (suspend does not sync filesystems), and the
+//! debug knobs (`pm_test`, `pm_print_times`, `pm_debug_messages`).
+//!
+//! Access control is the files' root-owned 0644 mode, as for `state`.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use narf_filesystem::sysfs::{
+    get_or_create_child, kobject_add_attr, kobject_add_fallible_attr, kobject_add_writable_attr,
+    Kobject,
+};
+use narf_filesystem::FsError;
+
+use crate::mem_sleep::MemSleep;
+use crate::suspend_stats::SuspendStep;
+use crate::system::HibernationMode;
+
+/// Register the files under `power` (`/sys/power`).
+pub fn populate(power: &Arc<Kobject>) {
+    kobject_add_writable_attr(power, "mem_sleep", mem_sleep_show, mem_sleep_store);
+    kobject_add_writable_attr(power, "disk", disk_show, disk_store);
+    kobject_add_writable_attr(power, "resume", resume_show, resume_store);
+    kobject_add_writable_attr(
+        power,
+        "resume_offset",
+        resume_offset_show,
+        resume_offset_store,
+    );
+    kobject_add_writable_attr(power, "wakeup_count", wakeup_count_show, wakeup_count_store);
+    kobject_add_writable_attr(
+        power,
+        "pm_freeze_timeout",
+        pm_freeze_timeout_show,
+        pm_freeze_timeout_store,
+    );
+    kobject_add_fallible_attr(power, "pm_wakeup_irq", pm_wakeup_irq_show);
+    populate_suspend_stats(power);
+}
+
+/// The text before the first newline (`memchr(buf, '\n', n)`).
+fn first_line(data: &[u8]) -> &[u8] {
+    match data.iter().position(|&b| b == b'\n') {
+        Some(end) => &data[..end],
+        None => data,
+    }
+}
+
+/// Labels separated by spaces with the current one bracketed and the last
+/// space turned into a newline (`mem_sleep_show`, `disk_show`). Nothing
+/// offered reads empty, as Linux's `count == 0`.
+fn bracketed<'a>(labels: impl Iterator<Item = (&'a str, bool)>) -> String {
+    let mut out = String::new();
+    for (label, current) in labels {
+        if current {
+            out.push('[');
+            out.push_str(label);
+            out.push_str("] ");
+        } else {
+            out.push_str(label);
+            out.push(' ');
+        }
+    }
+    if out.pop().is_some() {
+        out.push('\n');
+    }
+    out
+}
+
+// ── mem_sleep ──────────────────────────────────────────────────────
+
+/// `kernel/power/main.c::mem_sleep_show`.
+fn mem_sleep_show() -> String {
+    let current = crate::mem_sleep::current();
+    bracketed(
+        MemSleep::ALL
+            .into_iter()
+            .filter(|s| s.supported())
+            .map(|s| (s.label(), s == current)),
+    )
+}
+
+/// `kernel/power/main.c::mem_sleep_store` (`decode_suspend_state`): an
+/// offered label, up to an optional newline, else `-EINVAL`.
+fn mem_sleep_store(data: &[u8]) -> Result<(), FsError> {
+    let label = first_line(data);
+    let state = MemSleep::ALL
+        .into_iter()
+        .find(|s| s.supported() && s.label().as_bytes() == label)
+        .ok_or(FsError::InvalidData)?;
+    crate::mem_sleep::set(state).map_err(|()| FsError::InvalidData)
+}
+
+// ── disk ───────────────────────────────────────────────────────────
+
+/// The modes `/sys/power/disk` offers, in `hibernation_modes[]` order.
+///
+/// LINUX-GAP: `suspend` (suspend after writing the image) and
+/// `test_resume` have no NARF path and are not offered.
+fn hibernation_modes() -> impl Iterator<Item = HibernationMode> {
+    [
+        HibernationMode::Platform,
+        HibernationMode::Shutdown,
+        HibernationMode::Reboot,
+    ]
+    .into_iter()
+    .filter(|m| *m != HibernationMode::Platform || crate::system::hibernation_platform_available())
+}
+
+/// `kernel/power/hibernate.c::disk_show`.
+fn disk_show() -> String {
+    if !crate::hibernate::available() {
+        return String::from("[disabled]\n");
+    }
+    let current = crate::system::current_hibernation_mode();
+    bracketed(hibernation_modes().map(|m| (m.label(), m == current)))
+}
+
+/// `kernel/power/hibernate.c::disk_store`: `-EPERM` without hibernation,
+/// `-EINVAL` for an unknown or unoffered mode.
+fn disk_store(data: &[u8]) -> Result<(), FsError> {
+    if !crate::hibernate::available() {
+        return Err(FsError::OperationNotPermitted);
+    }
+    let label = first_line(data);
+    let mode = [
+        HibernationMode::Platform,
+        HibernationMode::Shutdown,
+        HibernationMode::Reboot,
+    ]
+    .into_iter()
+    .find(|m| m.label().as_bytes() == label)
+    // LINUX-GAP: `suspend` and `test_resume` (and anything unknown) are
+    // -EINVAL: NARF has no suspend-after-image or test-resume path.
+    .ok_or(FsError::InvalidData)?;
+    crate::system::set_hibernation_mode(mode).map_err(|()| FsError::InvalidData)
+}
+
+// ── resume / resume_offset ─────────────────────────────────────────
+
+/// `swsusp_resume_device` once written (`major << 32 | minor`);
+/// `u64::MAX` until then, when the boot's `narf.resume=` applies.
+static RESUME_DEVICE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// `swsusp_resume_block` once written.
+static RESUME_OFFSET: AtomicU64 = AtomicU64::new(0);
+static RESUME_OFFSET_WRITTEN: AtomicBool = AtomicBool::new(false);
+
+/// `include/linux/kdev_t.h::new_decode_dev`.
+pub fn new_decode_dev(dev: u32) -> (u32, u32) {
+    ((dev & 0xfff00) >> 8, (dev & 0xff) | ((dev >> 12) & 0xfff00))
+}
+
+/// The `MAJ:MIN` of the registered block device `name` (`/dev/` optional),
+/// as `stat` on its device node reports it.
+pub fn block_device_number(name: &str) -> Option<(u32, u32)> {
+    let name = name.strip_prefix("/dev/").unwrap_or(name);
+    let file = narf_filesystem::devfs_block::lookup_block_file(name)?;
+    Some(new_decode_dev(file.rdev() as u32))
+}
+
+/// The resume device: the last `/sys/power/resume` write, else the block
+/// device `narf.resume=` names (`0:0` when none, or when it is not there).
+pub fn resume_device() -> (u32, u32) {
+    match RESUME_DEVICE.load(Ordering::Acquire) {
+        u64::MAX => narf_boot::args()
+            .value("narf.resume")
+            .and_then(block_device_number)
+            .unwrap_or((0, 0)),
+        v => ((v >> 32) as u32, v as u32),
+    }
+}
+
+/// The resume offset in 4 KiB blocks: the last write, else
+/// `narf.resume_offset=`.
+pub fn resume_offset() -> u64 {
+    if RESUME_OFFSET_WRITTEN.load(Ordering::Acquire) {
+        return RESUME_OFFSET.load(Ordering::Acquire);
+    }
+    narf_boot::args()
+        .parse_value("narf.resume_offset")
+        .unwrap_or(0)
+}
+
+/// `kernel/power/hibernate.c::resume_show`.
+fn resume_show() -> String {
+    let (major, minor) = resume_device();
+    format!("{major}:{minor}\n")
+}
+
+/// Leading decimal digits of `s` (sscanf `%u`, digits only).
+fn scan_u32(s: &str) -> Option<(u32, &str)> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    if end == 0 {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for d in s[..end].bytes() {
+        v = v.wrapping_mul(10).wrapping_add(u32::from(d - b'0'));
+    }
+    Some((v, &s[end..]))
+}
+
+/// `resume_store`'s fallbacks after `lookup_bdev`: `MAJ:MIN` (sscanf
+/// `"%u:%u%c" == 2`), `MAJ:MIN:OFFSET` (`"%u:%u:%u:%c" == 3`, the offset
+/// unused), else a hexadecimal `dev_t` (`simple_strtoul(name, &p, 16)`,
+/// `new_decode_dev`) with nothing after it.
+fn parse_resume_device(name: &str) -> Result<(u32, u32), FsError> {
+    let colon_form = scan_u32(name).and_then(|(major, rest)| {
+        let (minor, rest) = scan_u32(rest.strip_prefix(':')?)?;
+        if rest.is_empty() {
+            return Some((major, minor));
+        }
+        let (_offset, rest) = scan_u32(rest.strip_prefix(':')?)?;
+        (!rest.starts_with(':')).then_some((major, minor))
+    });
+    if let Some((major, minor)) = colon_form {
+        // MKDEV keeps 12 major and 20 minor bits; a value that does not
+        // survive the round trip is -EINVAL.
+        if major >= 1 << 12 || minor >= 1 << 20 {
+            return Err(FsError::InvalidData);
+        }
+        return Ok((major, minor));
+    }
+    let hex = name
+        .strip_prefix("0x")
+        .or_else(|| name.strip_prefix("0X"))
+        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_hexdigit()))
+        .unwrap_or(name);
+    let mut v: u64 = 0;
+    for c in hex.chars() {
+        let d = c.to_digit(16).ok_or(FsError::InvalidData)?;
+        v = v.wrapping_mul(16).wrapping_add(u64::from(d));
+    }
+    Ok(new_decode_dev(v as u32))
+}
+
+/// `kernel/power/hibernate.c::resume_store`. Without hibernation the
+/// write is accepted and ignored, as Linux's. Otherwise a `/dev/` path of
+/// a registered block device, `MAJ:MIN[:OFFSET]` or a hex `dev_t` becomes
+/// the resume device.
+///
+/// LINUX-GAP: Linux then runs `software_resume()` at once (the initramfs
+/// resume trigger). NARF's [`crate::hibernate::software_resume`] runs once,
+/// as a late initcall from `narf.resume=`, before userspace; restoring an
+/// image under a running userspace is not attempted. The written device is
+/// recorded and shown, and the image location is still the image file's
+/// (`narf.hibernate_file=`).
+fn resume_store(data: &[u8]) -> Result<(), FsError> {
+    if !crate::hibernate::available() {
+        return Ok(());
+    }
+    let name = data.strip_suffix(b"\n").unwrap_or(data);
+    let name = core::str::from_utf8(name).map_err(|_| FsError::InvalidData)?;
+    let (major, minor) = match name.strip_prefix("/dev/").and_then(block_device_number) {
+        Some(dev) => dev,
+        None => parse_resume_device(name)?,
+    };
+    RESUME_DEVICE.store(u64::from(major) << 32 | u64::from(minor), Ordering::Release);
+    Ok(())
+}
+
+/// `kernel/power/hibernate.c::resume_offset_show`.
+fn resume_offset_show() -> String {
+    format!("{}\n", resume_offset())
+}
+
+/// `kernel/power/hibernate.c::resume_offset_store` (`kstrtoull(buf, 0)`).
+///
+/// LINUX-GAP: recorded and shown, like `resume`; the boot-time resume
+/// reads `narf.resume_offset=`.
+fn resume_offset_store(data: &[u8]) -> Result<(), FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    let offset = narf_filesystem::fsopts::kstrtou64(text, 0).ok_or(FsError::InvalidData)?;
+    RESUME_OFFSET.store(offset, Ordering::Release);
+    RESUME_OFFSET_WRITTEN.store(true, Ordering::Release);
+    Ok(())
+}
+
+// ── wakeup_count ───────────────────────────────────────────────────
+
+/// `kernel/power/main.c::wakeup_count_show` (`pm_get_wakeup_count`; see
+/// its LINUX-GAP on not blocking).
+fn wakeup_count_show() -> String {
+    format!("{}\n", narf_bus::wakeup_count::pm_get_wakeup_count().0)
+}
+
+/// `kernel/power/main.c::wakeup_count_store`: `sscanf(buf, "%u")`, then
+/// `pm_save_wakeup_count`; `-EINVAL` when the count is stale or an event
+/// is in progress.
+fn wakeup_count_store(data: &[u8]) -> Result<(), FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    let (count, _) = scan_u32(text.trim_start()).ok_or(FsError::InvalidData)?;
+    if narf_bus::wakeup_count::pm_save_wakeup_count(count) {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
+    }
+}
+
+// ── pm_freeze_timeout / pm_wakeup_irq ──────────────────────────────
+
+/// `kernel/power/main.c::pm_freeze_timeout_show`.
+fn pm_freeze_timeout_show() -> String {
+    format!("{}\n", crate::freezer::freeze_timeout_msecs())
+}
+
+/// `kernel/power/main.c::pm_freeze_timeout_store` (`kstrtoul(buf, 10)`,
+/// stored into the `unsigned int`).
+fn pm_freeze_timeout_store(data: &[u8]) -> Result<(), FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    let msecs = narf_filesystem::fsopts::kstrtou64(text, 10).ok_or(FsError::InvalidData)?;
+    crate::freezer::set_freeze_timeout_msecs(msecs as u32);
+    Ok(())
+}
+
+/// `kernel/power/main.c::pm_wakeup_irq_show`: the interrupt (NARF's IRQ
+/// number is its vector, as `/proc/interrupts` prints) that ended the
+/// last suspend, `-ENODATA` when none did.
+fn pm_wakeup_irq_show() -> Result<String, FsError> {
+    match narf_interrupts::wake::last_wakeup() {
+        Some(irq) if irq != 0 => Ok(format!("{irq}\n")),
+        _ => Err(FsError::NoData),
+    }
+}
+
+// ── suspend_stats ──────────────────────────────────────────────────
+
+/// `suspend_attr_is_visible`: the hardware sleep times exist only when the
+/// FADT declares low-power S0 idle.
+fn hw_sleep_visible() -> bool {
+    narf_acpi::fadt_pm().is_some_and(|fadt| fadt.low_power_s0)
+}
+
+/// `/sys/power/suspend_stats/` (`suspend_attr_group`).
+fn populate_suspend_stats(power: &Arc<Kobject>) {
+    use crate::suspend_stats::snapshot;
+    let dir = get_or_create_child(power, "suspend_stats");
+    kobject_add_attr(&dir, "success", || format!("{}\n", snapshot().success));
+    kobject_add_attr(&dir, "fail", || format!("{}\n", snapshot().fail));
+    for (name, step) in [
+        ("failed_freeze", SuspendStep::Freeze),
+        ("failed_prepare", SuspendStep::Prepare),
+        ("failed_suspend", SuspendStep::Suspend),
+        ("failed_suspend_late", SuspendStep::SuspendLate),
+        ("failed_suspend_noirq", SuspendStep::SuspendNoirq),
+        ("failed_resume", SuspendStep::Resume),
+        ("failed_resume_early", SuspendStep::ResumeEarly),
+        ("failed_resume_noirq", SuspendStep::ResumeNoirq),
+    ] {
+        kobject_add_attr(&dir, name, move || {
+            format!("{}\n", snapshot().failures(step))
+        });
+    }
+    kobject_add_attr(&dir, "last_failed_dev", || {
+        format!("{}\n", snapshot().last_failed_dev())
+    });
+    kobject_add_attr(&dir, "last_failed_errno", || {
+        format!("{}\n", snapshot().last_failed_errno())
+    });
+    kobject_add_attr(&dir, "last_failed_step", || {
+        format!("{}\n", snapshot().last_failed_step())
+    });
+    if hw_sleep_visible() {
+        kobject_add_attr(&dir, "last_hw_sleep", || {
+            format!("{}\n", snapshot().last_hw_sleep)
+        });
+        kobject_add_attr(&dir, "total_hw_sleep", || {
+            format!("{}\n", snapshot().total_hw_sleep)
+        });
+        kobject_add_attr(&dir, "max_hw_sleep", || {
+            format!("{}\n", snapshot().max_hw_sleep)
+        });
+    }
+}
+
+/// Forget written `resume` / `resume_offset` values.
+#[doc(hidden)]
+pub fn __reset_for_test() {
+    RESUME_DEVICE.store(u64::MAX, Ordering::Release);
+    RESUME_OFFSET.store(0, Ordering::Release);
+    RESUME_OFFSET_WRITTEN.store(false, Ordering::Release);
+}
+
+#[cfg(feature = "kernel-test")]
+#[path = "sysfs_power_tests.rs"]
+mod tests;

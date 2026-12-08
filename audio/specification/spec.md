@@ -387,6 +387,12 @@ WAKEEN for every codec slot (`azx_runtime_suspend`); while parked, the
 autosuspend service checks STATESTS under WAKEEN every 100 ms (the link is in
 reset with the function in D0, so no PME or interrupt can arrive) and a codec
 state change wakes the controller, which disarms WAKEEN and re-reads every jack.
+`/sys/module/snd_hda_intel/parameters/` (`audio::hda_params`, 0644) carries
+`power_save` (seconds; `hda::set_power_save` applies a change to every probed
+controller, 0 or less keeps them up: `autosuspend` answers `Held`) and
+`power_save_controller` (`N` makes a runtime-PM controller suspend only its
+codecs, as `azx_runtime_idle` refuses). LINUX-GAP: a controller parked when
+`power_save` drops to 0 stays parked until its next use.
 Before D3 every converter still assigned a stream is cleared
 (`hda_cleanup_all_streams`: stream id and format 0). A stop
 with the PCM still open does not park it. Polled jack detection marks it

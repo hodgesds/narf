@@ -40,23 +40,28 @@ pub mod freezer;
 pub mod hibernate;
 pub mod laptop_state;
 pub mod lps0;
+pub mod mem_sleep;
 pub mod monitor;
 pub mod orderly;
 pub mod pci_acpi;
 pub mod pci_firmware;
 pub mod pci_pm;
 pub mod pci_wake;
+pub mod pcie_aspm_param;
 pub mod psci;
 pub mod resume;
 pub mod runtime_pm;
 pub mod runtime_pm_pci;
+pub mod runtime_pm_sysfs;
 pub mod s2idle;
 pub mod service;
 pub mod sleep_request;
 pub mod suspend;
 pub mod suspend_service;
+pub mod suspend_stats;
 pub mod syscall;
 pub mod sysfs_bridge;
+pub mod sysfs_power;
 pub mod system;
 pub mod system_pm;
 pub mod thermal;
@@ -69,9 +74,14 @@ pub mod cppc;
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
 #[cfg(target_arch = "x86_64")]
+pub mod cpufreq_extra;
+pub mod cpuidle_sysfs;
+#[cfg(target_arch = "x86_64")]
 pub mod hwp;
 #[cfg(target_arch = "x86_64")]
 pub mod idle;
+#[cfg(target_arch = "x86_64")]
+pub mod powercap;
 #[cfg(target_arch = "x86_64")]
 pub mod pstate;
 #[cfg(target_arch = "x86_64")]
@@ -382,6 +392,27 @@ pub fn register_initcalls() {
             InitResult::Ok
         }
     });
+    // `/sys/firmware/acpi/tables` + `pm_profile` (Linux `acpi_sysfs_init`):
+    // hand the firmware's table pointers to the sysfs projection.
+    narf_init::register(Stage::Late, "acpi-sysfs-tables", || {
+        let Some(rsdp) = narf_acpi::cached_rsdp() else {
+            return InitResult::NotPresent;
+        };
+        // SAFETY: the RSDP the ACPI crate validated and cached at boot;
+        // `parse_rsdp` and `walk_xsdt` bound every read against the
+        // mapped window.
+        let Ok(xsdt) = (unsafe { narf_acpi::parse_rsdp(rsdp) }) else {
+            return InitResult::NotPresent;
+        };
+        let mut entries = alloc::vec::Vec::new();
+        // SAFETY: as above.
+        let _ = unsafe { narf_acpi::walk_xsdt(xsdt, |phys, _| entries.push(phys)) };
+        narf_filesystem::sysfs::firmware_acpi::publish_acpi_tables(
+            &entries,
+            narf_acpi::dsdt_phys(),
+        );
+        InitResult::Ok
+    });
     narf_init::register(Stage::Late, "acpi-thermal-enum", || {
         let n = acpi_thermal::enumerate().len();
         let _ = writeln!(narf_console::Writer, "  acpi-thermal-enum: {} zone(s)", n);
@@ -443,6 +474,22 @@ pub fn register_initcalls() {
     //            thermal_sysfs.c:thermal_zone_device_register (6.9 line 344)
     narf_init::register(Stage::Late, "power-sysfs-bridge", || {
         sysfs_bridge::populate_power_supply_and_thermal();
+        InitResult::Ok
+    });
+    // Every PCI function's power/ runtime-PM group (dpm_sysfs_add).
+    narf_init::register(Stage::Late, "power-runtime-sysfs", || {
+        runtime_pm_sysfs::install();
+        InitResult::Ok
+    });
+    // /sys/module/pcie_aspm/parameters/policy.
+    narf_init::register(Stage::Late, "pcie-aspm-param", || {
+        pcie_aspm_param::install();
+        InitResult::Ok
+    });
+    // /sys/class/powercap/intel-rapl (intel_rapl_msr.c).
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Late, "powercap-intel-rapl", || {
+        powercap::install();
         InitResult::Ok
     });
     #[cfg(target_arch = "x86_64")]

@@ -91,6 +91,17 @@ pub(crate) enum Operation {
     Flush,
 }
 
+impl Operation {
+    /// Linux `op_is_write`: 0 for reads, 1 for every operation that
+    /// writes (data writes, discards, flushes).
+    fn direction(self) -> usize {
+        match self {
+            Self::Read => 0,
+            Self::Write | Self::Discard | Self::Flush => 1,
+        }
+    }
+}
+
 impl From<BlockOp> for Operation {
     fn from(op: BlockOp) -> Self {
         match op {
@@ -112,6 +123,10 @@ struct Counts {
 struct State {
     ops: [Counts; 4],
     in_flight: u64,
+    /// `in_flight` split by data direction, as Linux `part_inflight_show`
+    /// splits it: reads, then everything that writes (writes, discards,
+    /// flushes — `op_is_write`).
+    in_flight_rw: [u64; 2],
     last_ns: u64,
     busy_ns: u64,
     weighted_ns: u64,
@@ -168,6 +183,13 @@ impl DiskStats {
             ms(f.ns),
         ]
     }
+
+    /// Requests in flight by direction — `[reads, writes]`, where
+    /// discards and flushes count as writes (Linux `part_inflight_show`,
+    /// `/sys/block/<disk>/inflight`).
+    pub fn inflight_rw(&self) -> [u64; 2] {
+        self.0.lock().in_flight_rw
+    }
 }
 
 #[derive(Clone)]
@@ -200,6 +222,7 @@ impl Accounting {
         self.each(|s| {
             s.advance(start_ns);
             s.in_flight += 1;
+            s.in_flight_rw[op.direction()] += 1;
         });
         // Capture the owner on submission. Its small counter object can
         // outlive the task while another CPU polls the completion.
@@ -263,9 +286,11 @@ impl Drop for Transfer {
             }
         }
         let end = narf_time::monotonic_ns();
+        let direction = self.op.direction();
         self.accounting.each(|s| {
             s.advance(end);
             s.in_flight -= 1;
+            s.in_flight_rw[direction] -= 1;
             let op = &mut s.ops[self.op as usize];
             op.ns = op.ns.wrapping_add(end.saturating_sub(self.start_ns));
             if self.succeeded {

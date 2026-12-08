@@ -3269,6 +3269,8 @@ impl Xhci {
             return Err(XhciError::CmdFailed(ccode));
         }
         let slot_id = ((ev[3] >> 24) & 0xFF) as u8;
+        // A new usb_device: its `urbnum` starts over (usb_alloc_dev).
+        crate::usb_sysfs_ext::reset_urbnum(self.id, slot_id);
         Ok(slot_id)
     }
 
@@ -4313,6 +4315,8 @@ impl Xhci {
     /// Ring the slot's doorbell. Dword layout (§5.6):
     /// bits[7:0] = DB Target (DCI), bits[31:16] = Stream ID.
     fn ring_slot_doorbell(&self, slot_id: u8, dci: u32) {
+        // Every transfer is submitted here (usb_submit_urb's urbnum).
+        crate::usb_sysfs_ext::count_urb(self.id, slot_id);
         let off = self.db_off + (slot_id as u64) * 4;
         // SAFETY: identity-mapped MMIO; slot_id < MaxSlots so the
         // doorbell array entry exists.

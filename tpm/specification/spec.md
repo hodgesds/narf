@@ -276,11 +276,10 @@ contract:
   uninstalled hooks fail closed. The event log is published as
   the binary sysfs attribute `binary_bios_measurements` on the
   `tpm0` class device, served per read from the installed hook.
-  Linux puts the same bytes under `securityfs`
-  (`/sys/kernel/security/tpm0/binary_bios_measurements`); in-tree
-  securityfs mounts an empty directory with no content registry,
-  so the class device — where this tree publishes TPM state —
-  carries the node under the same name.
+  The same bytes are published at Linux's path, securityfs
+  `tpm0/binary_bios_measurements` (mode 0440), present only while
+  the log is non-empty — Linux creates `tpm0/` only when it finds
+  a log (`filesystem/specification/spec.md` §3.9).
 - **Firmware event-log ingestion (landed, #1071).** A quote is
   only as strong as the measurement chain behind the PCRs, and
   on UEFI laptops the chain's first links are firmware's: the

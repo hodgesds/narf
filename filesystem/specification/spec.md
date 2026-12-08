@@ -58,15 +58,29 @@ input fails with `EINVAL` and leaves the installed policy unchanged.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
-Drivers add top-level debugfs directories with
-`debugfs::register_dir(name: &'static str, dir: Arc<dyn DirOps>)` (Linux
-`debugfs_create_dir(name, NULL)`; a taken name or `sched` is
-`AlreadyExists`) and remove them with `debugfs::unregister_dir(name)`. Their
-entries carry `debugfs::attrs()` (the superblock identity) and inode numbers
-from `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`),
-which never collide with the fixed `sched/` tree. The Intel display driver
-registers `dri/` this way for its HDCP connector files, only with
-`narf.intel.hdcp=1`.
+Drivers build debugfs entries with the entry tree: `debugfs::DebugDir`
+(`root()`, `create_dir(name)` — `debugfs_create_dir`, `AlreadyExists` when
+taken; `dir(name)` — the shared get-or-create form several owners use for
+one directory; `child`, `names`, `remove(name)` —
+`debugfs_lookup_and_remove`, recursive; `create_symlink(name, target)`;
+`mount(name, Arc<dyn DirOps>)` for a hand-written subtree) and
+`create_file(name, debugfs::DebugFile)` / `ensure_file(name, make)`, where
+`DebugFile::show(mode, fn(&mut String))` and `show_async` are
+`single_open` text files (rendered on a read at offset 0, later offsets
+continue that rendering), `.store(fn(&[u8]))` adds a write handler (a file
+without one refuses writes with `PermissionDenied`), and
+`DebugFile::binary(mode, size, read_at)` / `.write_at(..)` are positioned
+binary files. An owner whose entries follow state that changes after boot
+registers `DebugDir::set_refresh(owner, fn())`: the hooks run, with no
+tree lock held, before the VFS looks up or lists that directory, and only
+make idempotent builder calls. `debugfs::register_dir(name: &'static str,
+dir: Arc<dyn DirOps>)` (Linux `debugfs_create_dir(name, NULL)`; a taken name
+or `sched` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
+working for hand-written top-level directories. Every entry carries
+`debugfs::attrs()` (the superblock identity) and an inode number from
+`debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
+never collides with the fixed `sched/` tree.
+The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
 
 Evdev registration publishes a stable `/sys/devices/platform/narf-input/inputN`
 parent and `eventN` child, class links and the `13:(64+N)` device link, with
@@ -352,6 +366,53 @@ and the rest 0444; `modalias` is `get_modalias`'s `dmi:bvn…:…:pfa…:` with 
 value `ascii_filter`ed; the writable `uevent` carries `MODALIAS=`; and
 `/sys/firmware/dmi/tables/{smbios_entry_point,DMI}` are the entry point and
 the walked table, 0400 and sized as them.
+
+`sysfs::firmware_acpi::publish_acpi_tables(xsdt_entries, dsdt)` (called by
+`narf-power`'s `acpi-sysfs-tables` initcall with `narf_acpi`'s XSDT walk and
+DSDT choice) rebuilds ACPICA's root table list — XSDT order, the FADT's DSDT,
+FACS and X_FACS right after the FADT — and publishes
+`/sys/firmware/acpi/tables/<SIG>[N]` as `acpi_table_attr_init` names them
+(an instance number only when a signature repeats), 0400, sized to the table
+and read live through the direct map (`direct_map_read` refuses ranges outside
+the mapped window). `tables/data/{BERT,CCEL}` are the BERT error region and the
+CCEL log area; `tables/dynamic/` stays empty (NARF loads no tables at run
+time); `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
+at most 132 bytes). The source is kept and republished by the `acpi-tables`
+provider. `acpi/interrupts/` is not published: NARF keeps no per-GPE or SCI
+counters to report.
+
+The built-in `firmware` provider publishes the boot-handoff firmware views.
+On x86_64, `/sys/firmware/memmap/<N>/{start,end,type}` is
+`narf_boot::x86_64::firmware_memory_map()` (the bootloader's map with raw E820
+types) sanitized as `e820__update_table` sanitizes it, one entry per range in
+address order: `start` / `end` are "0x%llx\n" with `end` inclusive, and `type`
+is the `e820_type_to_string` name.
+When NARF booted from 64-bit EFI (`FirmwareHandoff::efi_system_table`), the
+same provider publishes `/sys/firmware/efi/fw_platform_size` ("64"), `systab`
+(0400; `ACPI20=`, `ACPI=`, `SMBIOS3=`, `SMBIOS=` from the configuration table,
+a later entry for a GUID replacing an earlier one) and, on x86_64, `fw_vendor`,
+`runtime` and `config_table` ("0x%lx\n"). Pointers the firmware converted in
+`SetVirtualAddressMap` are mapped back to physical through the final EFI memory
+map, so the values are the physical ones Linux reads before the switch. An
+ESRT (`b122a263-3661-4f68-9929-78f8b0d62180`) that passes `efi_esrt_init`'s
+checks (in one boot-surviving EFI region, version 1, at most 128 entries, header
+and entries inside the region) and is not in RAM NARF's allocator owns appears
+as `esrt/{fw_resource_count,fw_resource_count_max,fw_resource_version}` and
+`esrt/entries/entry<N>/{fw_class,fw_type,fw_version,lowest_supported_fw_version,
+capsule_flags,last_attempt_version,last_attempt_status}`, all 0400 and read
+live.
+
+With a boot Devicetree (`narf_bus::boot_dtb()`, version 16 or 17), the provider
+builds `/sys/firmware/devicetree/base` as `of_core_init` does: the struct block
+in pre-order, one directory per node named by `kbasename(full_name)` and one
+binary file per property (0444, sized to the value; `security-*` properties
+0400 with size 0). A node without a `name` property gets the one
+`populate_properties` makes (the node name before its unit address, NUL
+terminated). Names that collide in one directory are renamed `<name>#<N>`
+(`safe_name`), properties after a node's first subnode are dropped as libfdt
+drops them, and nodes 63 or more levels deep are skipped (`FDT_MAX_DEPTH`).
+Property files read the reserved firmware blob on demand. `/sys/firmware/fdt`
+(0400) is the whole blob (`of_fdt_raw_init`, without its boot-time CRC check).
 
 `sysfs::kobject_notify(kobj, attribute)` publishes a text-attribute change
 after its value changes. Each open has an independent event cursor (shared
@@ -2376,7 +2437,21 @@ under `/sys/devices`, with class and character-device discovery symlinks,
 writable uevents, and physical PCI parent links where applicable. Registry
 teardown removes these links and the canonical card subtree; `Kobject::remove_symlink`
 supports discovery-link removal alongside `remove_child`.
-Each disk has a canonical kobject at `/sys/devices/virtual/block/<disk>`.
+Each whole disk has a canonical kobject under the device it hangs off, which
+its driver names before registering it (`sysfs::block_host`): an NVMe
+namespace under its controller, `<pci>/nvme/nvme<C>/<disk>`
+(`publish_nvme_controller`; the controller is also `/sys/class/nvme/nvme<C>`
+with `dev`, `model`, `serial`, `firmware_rev`, `cntlid`, `transport`,
+`address` and a live `state`); a virtio-blk disk under its virtio device,
+`<pci>/virtio<N>/block/<disk>` (`device`, `vendor`, `features`, `status`,
+`modalias`, bus `virtio`); a SATA disk under libata's SCSI shape,
+`<pci>/ata<P>/host<H>/target<H>:0:0/<H>:0:0:0/block/<disk>` (the SCSI device
+carries `vendor`, `model`, `rev` and `type` from `ata_scsiop_inq_std`;
+`/sys/class/ata_port/ata<P>/port_no` and `/sys/class/scsi_host/host<H>/proc_name`
+serve udev `path_id` and lsblk `TRAN`). Such a disk's `device` link names
+that parent. Disks no driver places (device-mapper, decrypted views, test and
+USB disks) keep `/sys/devices/virtual/block/<disk>`. Every link is the
+relative path kernfs writes (`kernfs_get_target_path`).
 Numbered partitions with a registered parent appear beneath that disk.
 `/sys/block` links to disks, and `/sys/class/block` links to disks and partitions. Each view provides a Linux `stat` file with the same 17
 counters as `/proc/diskstats`, including 512-byte sectors and milliseconds
@@ -2388,6 +2463,21 @@ mount dependencies. Partition events with a discovered filesystem UUID carry
 both the existing `DEVLINKS=/dev/disk/by-uuid/<uuid>` path and the matching
 `SYSTEMD_ALIAS`; systemd device units are driven by the udev database rather
 than by probing whether the devfs symlink resolves.
+Every whole disk's `queue/` carries the `blk-sysfs.c` limits computed live from
+the device's logical block size, `BlockTopology`, write-cache capabilities and
+submission-queue limits (`hw_sector_size`, `physical_block_size`,
+`minimum_io_size`, `optimal_io_size`, `max_hw_sectors_kb`, `max_segments`,
+`max_segment_size`, `discard_granularity`, `discard_max_hw_bytes`,
+`write_zeroes_max_bytes`, `fua`, `zoned`, `dax`, `chunk_sectors`) and the
+writable knobs `max_sectors_kb`, `discard_max_bytes`, `read_ahead_kb`,
+`nr_requests`, `write_cache`, `rotational`, `add_random`, `iostats`,
+`stable_writes`, `nomerges`, `rq_affinity` and `io_poll`, validated as Linux
+validates them and kept per registration; knobs without a NARF consumer are
+reported only. Disks also expose `inflight`, `alignment_offset`,
+`discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
+(the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
+partitions expose `start`, `inflight` and their own `alignment_offset` /
+`discard_alignment`.
 The owner-readable `/proc/<pid>/task/<tid>/io` exposes the selected thread's
 seven Linux I/O counters. The numeric nonleader alias and `thread-self/io`
 use the same thread accounting. The owner-readable `/proc/<pid>/io` sums
@@ -2442,6 +2532,31 @@ A wakeup-capable function gets Linux's `pm_wakeup_attr_group` in its
 empty line without a wakeup source. `populate_pci_devices` installs the bus
 hook that merges or removes the group when the capability changes later
 (`kobject_remove_attr` removes a text attribute).
+Crates above this one extend each function's node through
+`install_pci_function_hook(fn(&Arc<Kobject>, BusDevice))`: every populate
+runs the hooks per function, and a hook installed later runs once for every
+function already published. `power/` installs the runtime-PM group this way
+(power §3.5: `runtime_status`, `control`, `autosuspend_delay_ms`, …).
+`/sys/module/<name>/` is the module kset (kernel/params.c), shared by
+built-in parameters and loadable modules:
+
+```rust
+pub fn add_builtin_param(module: &str, param: &'static str, mode: u16, show);
+pub fn add_builtin_param_rw(module: &str, param: &'static str, mode: u16, show, store);
+pub fn module_kobject(name: &str) -> Arc<Kobject>;   // + write-only (0200) `uevent`
+pub fn find_module_kobject(name: &str) -> Option<Arc<Kobject>>;
+pub fn remove_module_kobject(name: &str) -> bool;    // false for a built-in
+pub fn is_builtin_module(name: &str) -> bool;
+pub fn param_set_int(buf) -> Result<i32, FsError>;   // kstrtoint(.., 0)
+pub fn param_set_bool(buf) -> Result<bool, FsError>; // kstrtobool, empty = true
+pub fn param_bool_text(v: bool) -> String;           // "Y\n" / "N\n"
+```
+
+A built-in module's kobject carries only `uevent` and `parameters/` (no
+`initstate`, `refcnt`, `holders`), which is how kmod tells it from a loaded
+one; parameters keep their Linux modes. Published today: `usbcore`
+(`autosuspend`, `authorized_default`), `pcie_aspm` (`policy`) and
+`snd_hda_intel` (`power_save`, `power_save_controller`).
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
 NIC drivers have probed and the cross-crate snapshot hook plus loopback device
 are installed. That completed projection begins or extends the bounded udev
@@ -2624,6 +2739,24 @@ extended statistics at zero.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
+securityfs (`filesystem/src/securityfs.rs`) is one tree that every
+`mount -t securityfs` shows (Linux `get_tree_single`). Its files are
+registered by the subsystems that own them:
+`securityfs::create_file(dir: Option<&'static str>, name: &'static str,
+SecurityFsFile { mode, read: BinAttrRead, present: Option<fn() -> bool> })`
+(Linux `securityfs_create_file`; root files or one directory level;
+re-registering a path replaces it and keeps its inode; a bad name is
+`InvalidData`, a file/directory name clash `AlreadyExists`) and
+`securityfs::remove_file(dir, name)`. A file whose `present` is false is
+absent, as is a directory with no present file. Files are root-owned, stat
+as 0 bytes, read via the provider at any offset, and fail writes with
+`EINVAL`. `lsm` (0444) comes from userspace's LSM table and reads
+`capability,landlock` with no trailing newline — the modules
+`lsm_list_modules(2)` reports. `tpm0/binary_bios_measurements` (0440) comes
+from the TPM sysfs bridge, serves the class-device node's bytes, and exists
+only while the measurement log is non-empty. There is no `ima/`: NARF keeps no
+IMA runtime measurement list.
+
 Efivarfs exposes firmware variables as
 `VariableName-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Each regular file has
 mode 0644 and its byte stream begins with the little-endian four-byte EFI
@@ -2786,6 +2919,18 @@ The registry adapter's `open_instance_checked` calls it after the DAC check,
 in the opener's context. A file whose content depends on who opened it, or
 that streams a large body, returns its own `FileOps`, which then serves every
 read and write on that descriptor.
+
+A registry entry can also be a symlink, Linux's `proc_symlink`:
+
+```rust
+fn is_symlink(&self) -> bool { false }        // ProcFile default
+pub struct ProcSymlink(pub &'static str);     // fixed target, 0777
+```
+
+An entry whose `is_symlink()` is true lists as `DT_LNK`, stats as `S_IFLNK`
+with `st_size` the target's length, and `read()` is the target that path
+walks follow and `readlink(2)` returns. `/proc/device-tree` is one
+(`/sys/firmware/devicetree/base`, registered when a Devicetree is present).
 
 ### 3.15 CPU statistics (`/proc/stat`, `/proc/softirqs`, task stat times)
 

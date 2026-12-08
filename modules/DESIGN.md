@@ -424,6 +424,12 @@ veneer is needed. If the window ever moves further, Linux's
                 └─────────────────┘
 ```
 
+`/sys/module` is the module kset `narf_filesystem::sysfs::module_kobject`
+owns, shared with built-in parameters (`add_builtin_param`). A module
+named like a built-in that published there is refused at the name claim
+with `AlreadyLoaded` (`mod_sysfs_init` finds the name in the kset), and
+its unload never removes a built-in's kobject.
+
 Every failure after `module_text::alloc` unmaps the image before
 propagating — `build_image` exists to funnel them through one
 `module_text::free`.

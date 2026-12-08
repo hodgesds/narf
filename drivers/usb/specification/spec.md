@@ -1329,6 +1329,38 @@ also consult upstream Linux GPL sources.
     `/sys/bus/usb/devices` and `/sys/dev/char/189:<minor>`; interfaces
     from `/sys/bus/usb/devices`. Add and remove uevents are emitted.
   - **Removal:** it follows the recorded publish path, children first.
+  - **More `usb_device` attributes (`usb_sysfs_ext`):** `bmAttributes`
+    of the active configuration, `quirks` with the writable
+    `avoid_reset_quirk` (`USB_QUIRK_RESET`, recorded only), `urbnum`
+    (doorbells rung for the slot since Enable Slot), `removable`
+    (`set_usb_port_removable`: a compound hub's `DeviceRemovable` bit,
+    else "unknown", as for root ports), `ltm_capable` = "no" and
+    `rx_lanes` / `tx_lanes` = 1. LINUX-GAP: `ltm_capable` is omitted at
+    SuperSpeed (no BOS read) and the lane files on SuperSpeedPlus (lane
+    count not kept). Root hubs get the same files where they apply.
+  - **`power/` (`usb_power`):** the generic runtime-PM group
+    (`narf_power::runtime_pm_sysfs`) plus `autosuspend`, `level`,
+    `connected_duration`, `active_duration` and, except on hubs,
+    `persist` (recorded only). `control` / `level` and the delay drive
+    the idle pass: "on" or a negative delay keeps the device's hub port
+    out of `idle_suspend_pass` and resumes it; the delay replaces the
+    fixed window per port (`idle_suspend_candidates_by`,
+    `next_idle_suspend_at`). Defaults: delay `usb_power::AUTOSUSPEND_DELAY_S`
+    (`/sys/module/usbcore/parameters/autosuspend`, 30 s, applied to
+    devices that attach later), "auto" on hub ports and "on" on root
+    ports and for HID devices, which the pass never suspends.
+  - **Authorization (`usb_authorization`):** root hubs carry
+    `authorized_default` (`hcd->dev_policy`, from
+    `usb_authorization::AUTHORIZED_DEFAULT`, i.e.
+    `/sys/module/usbcore/parameters/authorized_default`), devices
+    `authorized`.
+    `dispatch_after_address` decides before `usbdev::register`; an
+    unauthorized device is registered but returns `Unbound` with no
+    configuration set and no class bound. A written `authorized` is
+    carried out by the supervisor, which detaches the device and lets
+    enumeration meet the decision again (LINUX-GAP: re-enumeration with
+    a new device number, asynchronous to the store). Decisions end when
+    the port disconnects. Interfaces and root hubs have no `authorized`.
 - `attach::settle_outcome` runs after the class cascade:
   - **A binder took the device:** it records configuration index 0 (the
     binders' choice), claims the interfaces the binder holds (its one

@@ -356,7 +356,9 @@ pub fn register_pci_device(
 ) -> Result<PciRuntimeNode, RpmError> {
     let parent = narf_bus::pci::upstream_bridge(&device).and_then(|b| bridge_node(&b, &env));
     let io: Arc<dyn PciPmIo> = Arc::new(EcamPciPm::new(cap, device));
-    register_with_io(name, io, driver, platform, parent, env)
+    let node = register_with_io(name, io, driver, platform, parent, env)?;
+    crate::runtime_pm_sysfs::register(device.addr, &node.device);
+    Ok(node)
 }
 
 /// [`register_pci_device`] over an explicit [`PciPmIo`] and parent (models).

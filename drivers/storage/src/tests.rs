@@ -3180,6 +3180,41 @@ kernel_test_in!(
     smoke_ahci_identify_features_and_dsm_encoding
 );
 
+/// IDENTIFY words 106 / 209 / 217 → the queue topology Linux derives
+/// through libata + sd: a 512e disk with 4 KiB physical sectors whose
+/// first aligned LBA is 7, a non-rotating medium, and TRIM's 65535 × 64
+/// sector reach (`ata_scsiop_inq_b0`).
+fn smoke_ahci_identify_topology() -> TestResult {
+    use crate::ahci::{ata_topology, identify_ata_features};
+    fn set_word(id: &mut [u8; 512], n: usize, v: u16) {
+        id[2 * n..2 * n + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut id = [0u8; 512];
+    set_word(&mut id, 106, 0x4000 | (1 << 13) | 3); // 8 logical per physical
+    set_word(&mut id, 209, 0x4000 | 1); // logical sector 1 starts a physical one
+    set_word(&mut id, 217, 1); // non-rotating
+    set_word(&mut id, 169, 1); // TRIM
+    let f = identify_ata_features(&id);
+    let t = ata_topology(&f);
+    if f.log2_per_physical != 3
+        || f.lowest_aligned_lba != 7
+        || t.physical_block_size != 4096
+        || t.alignment_offset != 7 * 512
+        || t.rotational
+        || t.max_discard_sectors != 65535 * 64
+    {
+        return TestResult::Fail("IDENTIFY topology decode differs from libata");
+    }
+    // A zero block: 512-byte physical sectors, rotational (word 217 not
+    // reported), and no discard reach.
+    let t = ata_topology(&identify_ata_features(&[0u8; 512]));
+    if t.physical_block_size != 512 || !t.rotational || t.max_discard_sectors != 0 {
+        return TestResult::Fail("an unreported topology must take sd's defaults");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/storage/ahci", smoke_ahci_identify_topology);
+
 /// Position-sensitive test pattern for the AHCI data-path smokes.
 fn audit_ahci_pattern(i: usize) -> u8 {
     ((i as u32).wrapping_mul(2_654_435_761) >> 24) as u8

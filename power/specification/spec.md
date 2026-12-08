@@ -192,6 +192,31 @@ stale queued refreshes cannot overwrite newer notifications. Coupled `_CSD`
 domains are not entered until a coordination implementation exists. Exact
 hardware admission rules are in [CPU power §2](cpu-power.md#2-c-states-idle).
 
+```rust
+// narf_power_core::executor
+pub fn idle_state_usage(cpu: usize) -> Option<Vec<IdleStateUsage>>; // table + accounting
+pub fn set_idle_state_disabled(cap: &Cap<Power, Grant>, cpu: usize, index: usize,
+                               disabled: bool) -> Result<(), PowerError>;
+pub fn refresh_local_idle_states();
+```
+
+Each CPU keeps Linux `cpuidle_state_usage` per table position: `usage`,
+`time`, `above`/`below` (`cpuidle_enter_state`'s rules against the enabled
+neighbours), `rejected` (a plan dropped at entry because the table changed)
+and a user `disable` bit. Non-POLL accounting is done inside
+`reflect_idle`'s existing per-CPU lock; a POLL entry (one relax) costs two
+cycle-counter reads and owner-only relaxed loads/stores, no locked RMW.
+Counters and disable bits follow a state by id across table rebuilds. A
+disabled state is never offered to the governor; POLL remains the last
+resort. `cpuidle_sysfs` projects this as Linux `drivers/cpuidle/sysfs.c`:
+`/sys/devices/system/cpu/cpuidle/{available_governors,current_driver,
+current_governor,current_governor_ro}` (`acpi_idle` on x86_64, `none`
+elsewhere; `current_governor` switches between `linear-scan` and `menu`) and,
+on x86_64, `cpuN/cpuidle/stateK/{name,desc,latency,residency,power,usage,time,
+rejected,above,below,disable,default_status}`, registered from a task pinned
+to each CPU after it builds its table. LPIT residency is not exposed (LPIT is
+parsed only).
+
 ### 3.2 DVFS
 
 On x86, `cpu_frequency::start()` installs a read-only procfs frequency
@@ -221,7 +246,8 @@ once a backend is live. `scaling_governor` (read/write) takes only the
 Linux names — `performance`, `schedutil` (NARF's Balanced), `powersave`,
 `userspace`; there is no `balanced` alias. `scaling_available_governors`
 lists all four. The read-only `scaling_driver` reports the backend detected
-at boot (`intel_pstate`, `amd-pstate`, or `acpi-cpufreq`).
+at boot (`intel_pstate`, `amd-pstate-epp` — NARF's AMD CPPC backend
+runs Linux's active EPP mode — or `acpi-cpufreq`).
 `cpuinfo_min_freq` / `cpuinfo_max_freq` are the
 hardware limits in kHz (Linux `cppc_perf_to_khz`, linear in perf
 anchored on the nominal frequency); `cpuinfo_cur_freq` is the measured
@@ -248,6 +274,28 @@ fallback has no hardware target setter. Omitted as remainders:
 `scaling_available_frequencies` (continuous perf range, no frequency
 table), `cpuinfo_avg_freq` / `bios_limit` (no backing), and the `apply_freq_range`
 syscall stub, which is still unwired.
+
+With the `amd-pstate` backend, `cpufreq_extra` adds Linux
+`amd-pstate.c`'s files once every online CPU's worker has read its
+`MSR_AMD_CPPC_CAP1` (`note_cap1`; sysfs readers never read MSRs):
+`/sys/devices/system/cpu/amd_pstate/status` (read-only `active`: NARF
+always runs autonomous EPP selection, so `scaling_driver` reads
+`amd-pstate-epp`) and `prefcore` (`amd_detect_prefcore`: two online CPUs with
+different CAP1 highest perf; the scheduler does not use the ranking yet),
+and per policy `amd_pstate_{max_freq,lowest_nonlinear_freq,highest_perf}`
+plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
+`amd_pstate_highest_perf` follows `amd_get_effective_highest_perf`: the
+first online CPU's CAP1 highest perf without preferred cores, else 196 on
+family 19h models 70h–7Fh and on Zen 5 performance cores of
+heterogeneous parts, the CPU's own value on other heterogeneous cores,
+and 166 otherwise. `amd_pstate_max_freq` still scales by the CPU's own
+CAP1 highest perf.
+Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
+lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
+(`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table
+naming other registers registers nothing). Not offered: `boost` (no CPB
+control), `stats/` (no frequency-table transitions), `acpi_cppc/
+{feedback_ctrs,wraparound_time}` (need a read on the CPU itself).
 
 ```rust
 pub struct Opp { pub freq_khz: u32, pub voltage_uv: u32 }
@@ -773,6 +821,32 @@ the button drivers (power / sleep press), and the lid driver
 not a wake source). With no composition installed the store keeps
 its fail-closed shape: a supported state's write is refused
 `ENODEV`, never silently dropped.
+
+The rest of `/sys/power` (`sysfs_power::populate`, hooked from
+`populate_power_state`) follows `kernel/power/{main,hibernate}.c` byte for
+byte: `mem_sleep` (`s2idle [deep]`, only the offered variants; `mem` in
+`state` and in `request_sleep` resolves to the choice, `mem_sleep::resolve`;
+default `mem_sleep_default=`, else `deep` with S3 unless FADT LOW_POWER_S0
+and an attached LPS0 device), `disk` (`platform` with `\_S4`, `shutdown`,
+`reboot`; `[disabled]` / `EPERM` without hibernation;
+`system::current_hibernation_mode` drives the S4 power-down), `resume` /
+`resume_offset` (from `narf.resume=` / `narf.resume_offset=`; writes are
+recorded, no post-boot restore runs), `wakeup_count`
+(`narf_bus::wakeup_count`: a stale count or an event in progress is
+`EINVAL`; an armed check aborts the next suspend before the device fan-out
+with `-EBUSY`, step `suspend`), `pm_freeze_timeout`
+(`freezer::freeze_timeout_msecs`), `pm_wakeup_irq` (`ENODATA` without a
+wake IRQ) and `suspend_stats/` (`suspend_stats`: success/fail per suspend
+entry, failed device/step from the prepare bracket and every device-PM
+phase, hw sleep from AMD PMC's S0i3 residency, visible with FADT
+LOW_POWER_S0). Not offered for want of backing: `image_size`,
+`reserved_size`, `pm_async`, `sync_on_suspend`, `pm_test`.
+
+```rust
+pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
+pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
+pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
+```
 
 #### Suspend image and key custody (suspend service, S4)
 
@@ -1398,6 +1472,34 @@ actuator classes. `cpufreq-init` (Stage::Late) registers the
 and on machines with no cpufreq backend, the registry's
 actuators are the fans alone.
 
+### 3.4a Powercap: intel-rapl (x86_64)
+
+```rust
+// narf_power::powercap — drivers/powercap/intel_rapl_msr.c over powercap_sys.c
+pub enum Defaults { Core, CorePl4, HswServer, SprServer, Amd }   // rapl_ids
+pub fn defaults_for(vendor: Vendor, family: u32, model: u32) -> Option<Defaults>;
+pub type ReadMsr = fn(u32) -> Option<u64>;                       // rdmsrq_safe
+pub fn publish(root: &Arc<Kobject>, defaults: Defaults, read: ReadMsr) -> bool;
+pub fn install() -> bool;   // Stage::Late "powercap-intel-rapl", rdmsr_or_gp
+```
+
+`/sys/devices/virtual/powercap/intel-rapl` (control type, `enabled` "1")
+holds `intel-rapl:0` ("package-0"), its subzones `intel-rapl:0:<hex>`
+(core, uncore, dram: the domains whose counter reads non-zero, in that
+order) and `intel-rapl:1` (psys); `/sys/class/powercap/<name>` links each.
+A zone has `name`, `energy_uj` (0400), `max_energy_range_uj`, `enabled`
+(PL1's enable bit, 0 when PL1 is locked) and per power limit whose
+register reads `constraint_<i>_{power_limit_uw, time_window_us, name,
+max_power_uw}` (long_term, short_term, peak_power on the PL4 parts).
+Values are read live and converted as `rapl_unit_xlate` does (energy in
+pJ, 15.3 µJ DRAM on the Haswell-server table). AMD families 17h/19h/1Ah get
+the package zone from `0xC0010299` / `0xC001029B`, without limits.
+LINUX-GAP: NARF programs no RAPL limit, so `enabled`, `power_limit_uw` and
+`time_window_us` stores fail as on a locked limit (ENOSYS / ENODATA); only
+package 0 is published and the per-core AMD counter is left out (the MSRs
+are read on the reading CPU); Silvermont-era Atoms and the Sapphire Rapids
+psys layout are not covered.
+
 ### 3.5 Runtime PM for devices
 
 ```rust
@@ -1530,6 +1632,41 @@ all-ones function, restores state, then runs the driver's
 shared node per upstream bridge, which is active and forbidden like an
 unbound Linux bridge. The older `DeviceRuntimePm` registry above remains
 the bare suspend/resume fan-out without usage counting.
+
+`runtime_pm_sysfs` is the device `power/` group of
+drivers/base/power/sysfs.c (`pm_runtime_attr_group` plus the
+`CONFIG_PM_ADVANCED_DEBUG` files): `runtime_status`, `control` (rw),
+`runtime_active_time`, `runtime_suspended_time`, `autosuspend_delay_ms`
+(rw; EIO without autosuspend), `runtime_usage`, `runtime_active_kids`,
+`runtime_enabled` and `async` (always "disabled": `device_pm` has no async
+phase, so "enabled" is EOPNOTSUPP). Formats and store parsing are Linux's.
+
+```rust
+pub trait RuntimePmSysfs { fn sysfs_state(&self) -> RpmSysfsState;
+    fn set_runtime_auto(&self, auto: bool) -> Result<(), FsError>;
+    fn set_autosuspend_delay_ms(&self, ms: i32) -> Result<(), FsError>; }
+pub struct CoreRpm { pub device: Arc<RuntimePmDevice>, pub driver_policy: bool }
+pub fn populate_group(power: &Kobject, resolve: Resolve);   // owner resolved per access
+pub fn register(addr: BusAddr, rpm: &Arc<RuntimePmDevice>);  // register_pci_device, driver_pm
+pub fn claim_policy(rpm: &Arc<RuntimePmDevice>);             // driver-owned control files
+pub fn install();                                            // every PCI function's power/
+```
+
+Over a `RuntimePmDevice`, `control` runs `allow` / `forbid_nowait` and the
+delay store `set_autosuspend_delay_nowait`: the policy and usage count change
+at once, the resume or idle check Linux runs inside the store is queued
+(`RPM_ASYNC`), so a store never runs a device callback. A PCI function with
+no owner shows a never-enabled device: `unsupported`, times 0, `control`
+"on" (`pci_pm_init` forbids); a store of "auto" is recorded and shown but has
+no effect (LINUX-GAP), and a later owner starts from its own policy. A
+driver that publishes its own policy files (the Intel GPU) claims the policy:
+the generic stores return EBUSY and its group replaces the generic files.
+
+`pcie_aspm_param::install()` publishes `/sys/module/pcie_aspm/parameters/policy`
+(0644) as `pcie_aspm_get_policy` prints it, "[default] performance powersave
+powersupersave \n": NARF leaves link ASPM as firmware set it, Linux's
+`default` policy with the OS not in control (`aspm_disabled`), so every write
+fails with EPERM as `pcie_aspm_set_policy` does then.
 
 ### 3.5a PCI bus layer of system sleep
 
@@ -1822,7 +1959,9 @@ power-off ever runs in the notifying (IRQ / SCI subscriber) context.
 #### 3.6.0a Hibernation power-down (S4 entry)
 
 ```rust
-pub enum HibernationMode { Platform, Shutdown }             // hibernation_mode, /sys/power/disk
+pub enum HibernationMode { Platform, Shutdown, Reboot }     // hibernation_mode, /sys/power/disk
+pub fn current_hibernation_mode() -> HibernationMode;       // the /sys/power/disk choice, else the default
+pub fn set_hibernation_mode(mode: HibernationMode) -> Result<(), ()>; // Platform needs \_S4
 pub fn hibernation_mode(s4: Option<(u8, u8)>) -> HibernationMode;
 pub fn default_hibernation_mode() -> HibernationMode;       // narf_aml::evaluate_s4()
 pub fn hibernation_power_down(mode: HibernationMode) -> !;  // power_down()

@@ -19,6 +19,10 @@
 //! | `pcrs`              | one line per PCR per bank (SHA-1 and SHA-256)  |
 //! | `binary_bios_measurements` (binary) | the TCG event log, via `narf_tpm::attest`'s measurement hook (#945) |
 //!
+//! The event log is also published where Linux puts it,
+//! `/sys/kernel/security/tpm0/binary_bios_measurements` (securityfs,
+//! mode 0440), from the same read closure; see [`register_sysfs_tpm0`].
+//!
 //! All attribute values are generated lazily on each read. `pcrs` is
 //! expensive (one `TPM2_PCR_Read` per bank) but is acceptable for a
 //! sysfs diagnostic read — callers are expected to read infrequently.
@@ -60,8 +64,9 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_filesystem::securityfs::{self, SecurityFsFile};
 use narf_filesystem::sysfs::{
-    class_device_register, class_register, kobject_add_attr, kobject_add_bin_attr,
+    class_device_register, class_register, kobject_add_attr, kobject_add_bin_attr, BinAttrRead,
 };
 
 use crate::devfs_bridge::TpmTransport;
@@ -461,12 +466,7 @@ pub fn register_sysfs_tpm0(transport: Arc<dyn TpmTransport>) {
     //
     // `binary_bios_measurements` serves the raw TCG_PCR_EVENT2
     // encoding of the boot's measurement log — the bytes a remote
-    // verifier replays against a quote's PCR digest. Linux serves
-    // the same bytes at
-    // `/sys/kernel/security/tpm0/binary_bios_measurements`;
-    // in-tree, securityfs mounts an empty directory with no
-    // content registry, so the node lives on the class device —
-    // where this tree publishes TPM state — under the same name.
+    // verifier replays against a quote's PCR digest.
     //
     // The log is not TPM state, so it does not come through the
     // transport: it is `frame::measure`'s, reached through the
@@ -477,17 +477,33 @@ pub fn register_sysfs_tpm0(transport: Arc<dyn TpmTransport>) {
     // Each read takes a fresh snapshot; a measurement landing
     // mid-read can tear across reads, the same property the Linux
     // node has before the final-events log is fixed.
-    kobject_add_bin_attr(
-        &tpm0,
+    let read_log: BinAttrRead = Arc::new(|offset: usize, buf: &mut [u8]| -> usize {
+        securityfs::read_from_buffer(&narf_tpm::attest::event_log_bytes(), offset, buf)
+    });
+    // The class-device node: where this tree publishes TPM state,
+    // and what in-tree consumers read.
+    kobject_add_bin_attr(&tpm0, "binary_bios_measurements", read_log.clone());
+    // Linux's node: `/sys/kernel/security/tpm0/binary_bios_measurements`,
+    // mode 0440 (`drivers/char/tpm/eventlog/common.c::tpm_bios_log_setup`),
+    // the path systemd-pcrlock, tpm2-tools and Keylime read. Linux
+    // creates `tpm0/` only when an event log was found; the log here
+    // can fill in after this registration (frame installs the
+    // measurement hook at measured boot), so the file is present
+    // exactly while the log is non-empty. Registration is idempotent (same path, same inode),
+    // so repeated bridge registration is harmless.
+    let _ = securityfs::create_file(
+        Some("tpm0"),
         "binary_bios_measurements",
-        Arc::new(|offset: usize, buf: &mut [u8]| -> usize {
-            let log = narf_tpm::attest::event_log_bytes();
-            if offset >= log.len() {
-                return 0;
-            }
-            let n = core::cmp::min(buf.len(), log.len() - offset);
-            buf[..n].copy_from_slice(&log[offset..offset + n]);
-            n
-        }),
+        SecurityFsFile {
+            mode: 0o440,
+            read: read_log,
+            present: Some(event_log_present),
+        },
     );
+}
+
+/// Whether the measurement log has any event — the condition under
+/// which Linux creates securityfs `tpm0/` (`tpm_read_log` succeeded).
+fn event_log_present() -> bool {
+    !narf_tpm::attest::event_log_bytes().is_empty()
 }

@@ -147,3 +147,71 @@ kernel_test_in!(
     "drivers/gpu/intel_hdcp",
     smoke_intel_hdcp_debugfs_capability_and_force_through_the_service
 );
+
+/// The files sit in the DRM core's device directory: a card whose DP
+/// connector HDCP attached shows `dri/<unique>/DP-1/` with
+/// `i915_hdcp_sink_capability` (0444) and `i915_force_hdcp14` (0644); the
+/// force file reads -ENODEV without a route and takes a write; detaching
+/// the card's connectors takes the directory away.
+fn smoke_intel_hdcp_debugfs_files_in_the_drm_device_dir() -> TestResult {
+    use crate::drm_debugfs::tests::{read_text, vfs_dri, TestCard};
+    use alloc::sync::Arc;
+
+    const CONNECTOR: u32 = 31;
+    let mut kms = crate::drm::card::Card::new("intel-gpu", "HDCP debugfs test", (1, 0, 0));
+    kms.connectors.push(crate::drm::card::Connector {
+        id: CONNECTOR,
+        connector_type: ConnectorType::DisplayPort,
+        connector_type_id: 0,
+        status: crate::drm::card::ConnectorStatus::Disconnected,
+        encoder_id: None,
+        modes: Vec::new(),
+    });
+    let card = crate::drm_registry::register_drm_card_with_state(Arc::new(TestCard), kms);
+    live::__attach_slot_for_test(card, CONNECTOR);
+    crate::drm_debugfs::init();
+    register();
+    let finish = |result| {
+        live::__detach_card_for_test(card);
+        crate::drm_registry::unplug(card);
+        result
+    };
+    let (Some(dri), Some(unique)) = (vfs_dri(), crate::drm_debugfs::unique(card)) else {
+        return finish(TestResult::Fail("dri/ or the card's directory missing"));
+    };
+    let Some(connector) = dri.lookup_dir(&unique).and_then(|d| d.lookup_dir("DP-1")) else {
+        return finish(TestResult::Fail("connector directory missing"));
+    };
+    let names: Vec<String> = connector.enumerate(0, 8).into_iter().map(|e| e.0).collect();
+    if names != [SINK_CAPABILITY, FORCE_HDCP14] {
+        return finish(TestResult::Fail("connector directory listing"));
+    }
+    let (Some(sink), Some(force)) = (
+        connector.lookup(SINK_CAPABILITY),
+        connector.lookup(FORCE_HDCP14),
+    ) else {
+        return finish(TestResult::Fail("connector files"));
+    };
+    if sink.stat().mode.perms != 0o444 || force.stat().mode.perms != 0o644 {
+        return finish(TestResult::Fail("file modes"));
+    }
+    if read_text(&force) != Err(FsError::NoDevice)
+        || crate::drm_debugfs::tests::poll_once(force.write(0, b"y\n")) != Some(Ok(2))
+        || crate::drm_debugfs::tests::poll_once(force.write(0, b"x"))
+            != Some(Err(FsError::InvalidData))
+    {
+        return finish(TestResult::Fail("i915_force_hdcp14 without a route"));
+    }
+    live::__detach_card_for_test(card);
+    let gone = dri
+        .lookup_dir(&unique)
+        .is_some_and(|d| d.lookup_dir("DP-1").is_none());
+    if !gone {
+        return finish(TestResult::Fail("detached connector still listed"));
+    }
+    finish(TestResult::Pass)
+}
+kernel_test_in!(
+    "drivers/gpu/intel_hdcp",
+    smoke_intel_hdcp_debugfs_files_in_the_drm_device_dir
+);

@@ -1022,6 +1022,9 @@ impl BlockDeviceSync for PolicyGuard {
     fn capabilities(&self) -> crate::registry::BlockCaps {
         self.inner.capabilities()
     }
+    fn topology(&self) -> crate::topology::BlockTopology {
+        self.inner.topology()
+    }
     fn write_fua(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
         if self.permits_write() {
             return self

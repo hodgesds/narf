@@ -67,8 +67,10 @@ pub(super) fn types() -> Vec<FileSystemType> {
     // Existing compatibility placeholders remain explicitly registered. They
     // provide directories only, not the semantics of their Linux namesakes.
     types.push(FileSystemType::new("memfs", |_| Ok(Arc::new(crate::MemFs::new("memfs")))).alias());
+    // securityfs is real (its files are registered by the subsystems that
+    // own them); it keeps its place here so `/proc/filesystems` order holds.
     types.push(FileSystemType::new("securityfs", |_| {
-        Ok(Arc::new(crate::MemFs::new("securityfs")))
+        Ok(Arc::new(crate::securityfs::SecurityFs::new()))
     }));
     types.push(FileSystemType::new("tracefs", |_| {
         Ok(Arc::new(crate::MemFs::new("tracefs")))
