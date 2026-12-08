@@ -622,6 +622,7 @@ pub fn aer_isr() {
                 AER_NONFATAL_COUNT.fetch_add(1, Ordering::Relaxed);
             }
         }
+        crate::pcie_aer_stats::record_rootport(d.addr, sts);
         // Clear the consumed status bits (W1C).
         if sts != 0 {
             // SAFETY: same.
@@ -722,6 +723,27 @@ pub unsafe fn collect_events() -> alloc::vec::Vec<AerEvent> {
                 )
             };
             let severity = classify_uncorrectable(ue, sev);
+            // pci_dev_aer_stats_incr for each record this walk consumes.
+            {
+                use crate::pcie_aer_stats::{record_device, AerSeverity};
+                // SAFETY: same AER block as the status reads above.
+                let (ue_mask, ce_mask) = unsafe {
+                    (
+                        core::ptr::read_volatile(
+                            (cfg_phys + aer + regs::UNCORRECTABLE_ERROR_MASK as u64) as *const u32,
+                        ),
+                        core::ptr::read_volatile(
+                            (cfg_phys + aer + regs::CORRECTABLE_ERROR_MASK as u64) as *const u32,
+                        ),
+                    )
+                };
+                if ce != 0 {
+                    record_device(d.addr, AerSeverity::Correctable, ce, ce_mask);
+                }
+                if let Some(ue_severity) = AerSeverity::from_ue(severity) {
+                    record_device(d.addr, ue_severity, ue, ue_mask);
+                }
+            }
             // RW1C the latched status.
             if ue != 0 {
                 // SAFETY: same.
@@ -760,6 +782,7 @@ pub unsafe fn collect_events() -> alloc::vec::Vec<AerEvent> {
             )
         };
         let severity = root_sts.ue_severity();
+        crate::pcie_aer_stats::record_rootport(d.addr, root_sts_raw);
         // RW1C the root status.
         // SAFETY: same.
         unsafe {
