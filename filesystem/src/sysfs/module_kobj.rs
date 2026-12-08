@@ -11,6 +11,12 @@
 //! built-in module has no `initstate`, `refcnt` or `holders`, which is how
 //! kmod tells it from a loaded one.
 //!
+//! A writable built-in parameter takes its `module.param=value` from the
+//! kernel command line when it is registered ([`add_builtin_param_rw`]):
+//! Linux parses built-in parameters in `start_kernel` (`parse_args`),
+//! before any initcall reads them, and NARF registers a built-in's
+//! parameters before the code that reads them runs.
+//!
 //! Loadable modules (`narf-modules`) publish into the same kset through
 //! [`module_kobject`] / [`remove_module_kobject`]; a name a built-in
 //! already holds is refused there ([`is_builtin_module`]), as
@@ -99,15 +105,110 @@ where
     super::kobject_add_attr(&p, param, show);
 }
 
-/// A writable built-in parameter `module.param` (`param_attr_store`).
+/// A writable built-in parameter `module.param` (`param_attr_store`). The
+/// first registration applies the boot command line's values for it
+/// ([`cmdline_param_values`]).
 pub fn add_builtin_param_rw<F, G>(module: &str, param: &'static str, mode: u16, show: F, store: G)
 where
     F: Fn() -> String + Send + Sync + 'static,
     G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
 {
     let p = builtin_parameters(module);
+    let first = !p.has_attr(param);
     p.modes.lock().insert(param, mode);
     super::kobject_add_writable_attr(&p, param, show, store);
+    if first {
+        apply_cmdline(&p, narf_boot::cmdline(), module, param);
+    }
+}
+
+/// The values `module.param` takes on the command line `cmdline`, in
+/// order, as kernel/params.c `parse_args` walks it at boot: arguments
+/// split at unquoted whitespace (lib/cmdline.c `next_arg`, which also
+/// drops the quotes around an argument or a value), only those before a
+/// bare `--` (the rest is init's), names matched with `-` equal to `_`
+/// (`parameq`). A bare `module.param` gives `None` (no value).
+pub fn cmdline_param_values<'a>(
+    cmdline: &'a str,
+    module: &str,
+    param: &str,
+) -> Vec<Option<&'a str>> {
+    let same = |a: &str, b: &str| {
+        a.len() == b.len()
+            && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                (if x == b'-' { b'_' } else { x }) == (if y == b'-' { b'_' } else { y })
+            })
+    };
+    let mut out = Vec::new();
+    let mut rest = cmdline.trim_start();
+    while !rest.is_empty() {
+        // next_arg: an argument ends at whitespace outside quotes.
+        let mut in_quote = false;
+        let mut end = rest.len();
+        for (i, c) in rest.char_indices() {
+            if c == '"' {
+                in_quote = !in_quote;
+            } else if c.is_whitespace() && !in_quote {
+                end = i;
+                break;
+            }
+        }
+        let mut arg = &rest[..end];
+        rest = rest[end..].trim_start();
+        let quoted = arg.starts_with('"');
+        if quoted {
+            arg = &arg[1..];
+        }
+        let (name, value) = match arg.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (arg, None),
+        };
+        // The argument's closing quote goes when the argument or its
+        // value opened one.
+        let tail = |s: &'a str| s.strip_suffix('"').unwrap_or(s);
+        let (name, value) = match value {
+            Some(v) => match v.strip_prefix('"') {
+                Some(v) => (name, Some(tail(v))),
+                None if quoted => (name, Some(tail(v))),
+                None => (name, Some(v)),
+            },
+            None if quoted => (tail(name), None),
+            None => (name, None),
+        };
+        if value.is_none() && name == "--" {
+            break;
+        }
+        if name
+            .split_once('.')
+            .is_some_and(|(m, p)| same(m, module) && same(p, param))
+        {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// `parse_one` for one built-in parameter: each command-line value goes
+/// through the parameter's store, in order, and a refused one is reported
+/// as `parse_args` reports it.
+fn apply_cmdline(p: &Kobject, cmdline: &str, module: &str, param: &'static str) {
+    for value in cmdline_param_values(cmdline, module, param) {
+        let Some(Err(e)) = p.attr_store(param, value.unwrap_or("").as_bytes()) else {
+            continue;
+        };
+        let why = if e == FsError::NoSpace {
+            "too large"
+        } else {
+            "invalid"
+        };
+        narf_console::write_str(&alloc::format!(
+            "Booting kernel: `{}' {} for parameter `{}.{}'\n",
+            value.unwrap_or(""),
+            why,
+            module,
+            param
+        ));
+    }
 }
 
 /// `param_get_bool`: "Y" or "N".
@@ -214,4 +315,63 @@ mod tests {
         }
     }
     kernel_test_in!("filesystem/sysfs/module", sysfs_builtin_module_params);
+
+    /// `module.param=value` on the command line, as `parse_args` takes it:
+    /// every match in order, `-` = `_`, quotes dropped, nothing after
+    /// `--`; and a store refusal leaves the parameter as it was.
+    fn sysfs_builtin_param_cmdline() -> TestResult {
+        let r = (|| {
+            let line = "root=/dev/sda snd_hda_intel.power_save=5 snd-hda-intel.power-save=7 \
+                        usbcore.quirks=\"0bda:8153:k\" \"usbcore.flag\" usbcore.x=1 \
+                        snd_hdaintel.power_save=8 -- snd_hda_intel.power_save=9";
+            if cmdline_param_values(line, "snd_hda_intel", "power_save") != [Some("5"), Some("7")] {
+                return Err("values differ from parse_args' (order, parameq, --)");
+            }
+            if cmdline_param_values(line, "usbcore", "quirks") != [Some("0bda:8153:k")] {
+                return Err("quotes around a value are not dropped");
+            }
+            if cmdline_param_values(line, "usbcore", "flag") != [None] {
+                return Err("a bare quoted parameter gives no value");
+            }
+            if !cmdline_param_values("a=\"x y\" m.p=\"1 2\"", "m", "p").eq(&[Some("1 2")]) {
+                return Err("a quoted value with a space is one argument");
+            }
+            if !cmdline_param_values("\"m.p=v w\" m.p=x\"", "m", "p")
+                .eq(&[Some("v w"), Some("x\"")])
+            {
+                return Err("only an opening quote's closing one is dropped (next_arg)");
+            }
+            const M: &str = "fs_test_cmdline";
+            let value = Arc::new(IrqSafeSpinLock::new(0i32));
+            let (show, store) = (value.clone(), value.clone());
+            add_builtin_param_rw(
+                M,
+                "rw",
+                0o644,
+                move || alloc::format!("{}\n", *show.lock()),
+                move |buf| {
+                    *store.lock() = param_set_int(buf)?;
+                    Ok(())
+                },
+            );
+            let p = find_module_kobject(M)
+                .and_then(|k| k.get_child("parameters"))
+                .ok_or("no parameters/")?;
+            apply_cmdline(&p, "fs_test_cmdline.rw=3 fs-test-cmdline.rw=junk", M, "rw");
+            let shown = p.attr_show("rw");
+            __forget_builtin_module_for_test(M);
+            remove_module_kobject(M);
+            if shown.as_deref() != Some("3\n") {
+                return Err(
+                    "a command-line value must reach the store, a refused one change nothing",
+                );
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    }
+    kernel_test_in!("filesystem/sysfs/module", sysfs_builtin_param_cmdline);
 }

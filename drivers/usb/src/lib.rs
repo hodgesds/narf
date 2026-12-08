@@ -102,7 +102,6 @@ pub fn register_initcalls() {
         InitResult::Ok
     });
     narf_init::register(Stage::Late, "usb-sysfs-root-hubs", || {
-        usb_authorization::register_module_params();
         if usb_sysfs::publish_all_root_hubs() == 0 {
             InitResult::NotPresent
         } else {
@@ -223,6 +222,14 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "usb-xpad", || {
         xpad::register_initcalls();
+        InitResult::Ok
+    });
+    // `/sys/module/usbcore/parameters/*`, before any controller probes:
+    // registering a built-in parameter applies its `usbcore.<name>=` from
+    // the kernel command line, which Linux's boot-time `parse_args` has
+    // done before usbcore initialises.
+    narf_init::register(Stage::Subsys, "usbcore-params", || {
+        usb_authorization::register_module_params();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "xhci", || {

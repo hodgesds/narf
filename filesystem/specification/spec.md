@@ -2554,7 +2554,12 @@ pub fn param_bool_text(v: bool) -> String;           // "Y\n" / "N\n"
 
 A built-in module's kobject carries only `uevent` and `parameters/` (no
 `initstate`, `refcnt`, `holders`), which is how kmod tells it from a loaded
-one; parameters keep their Linux modes. Published today: `usbcore`
+one; parameters keep their Linux modes. The first `add_builtin_param_rw`
+of a parameter applies its `module.param=value` from the kernel command
+line through the store, as `parse_args` does at boot
+(`cmdline_param_values`: arguments before `--`, `-` = `_`, quotes dropped,
+every match in order; a refusal prints "Booting kernel: `v' invalid for
+parameter `m.p'"). Published today: `usbcore`
 (`autosuspend`, `authorized_default`), `pcie_aspm` (`policy`) and
 `snd_hda_intel` (`power_save`, `power_save_controller`).
 `/sys/class/net/<dev>` is a discovery symlink. They are populated from the network stack's interface list after the
