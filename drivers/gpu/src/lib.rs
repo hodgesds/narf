@@ -833,6 +833,8 @@ pub mod dp_mst_mgr;
 pub mod dp_pcon;
 pub mod drm;
 pub mod drm_debugfs;
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_debugfs;
 pub mod drm_devfs_bridge;
 pub mod drm_dsc;
 pub mod drm_fb_hook;
@@ -1361,6 +1363,8 @@ pub fn register_initcalls() {
     // DRM debugfs: /sys/kernel/debug/dri/ (drm_debugfs.c).
     narf_init::register(Stage::Late, "drm-debugfs", || {
         drm_debugfs::init();
+        #[cfg(feature = "amdgpu")]
+        amdgpu_debugfs::init();
         InitResult::Ok
     });
     // DRM sysfs bridge: populate /sys/class/drm/.

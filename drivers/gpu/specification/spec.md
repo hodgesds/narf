@@ -192,6 +192,14 @@ directory with everything in it. `clients`, `gem_names`, `framebuffer` and
 flink names, no fb creator/refcounts or commit change flags). Drivers add
 files to `drm_debugfs::device_dir(N) -> Option<DebugDir>`; the Intel HDCP
 connector files (`narf.intel.hdcp=1`) live in `dri/<unique>/<connector>/`.
+amdgpu (`amdgpu_debugfs`) adds `amdgpu_firmware_info` to the bound amdgpu
+card: its `AMDGPU_INFO_FW_VERSION` replies in
+`amdgpu_debugfs_firmware_info_show` order, leaving out the types the driver
+refuses with EINVAL. Discrete RDNA2 and RDNA4 cards also get
+`amdgpu_pm_info`: the owner's `AMDGPU_INFO_SENSOR` telemetry in
+`amdgpu_debugfs_pm_info_pp` form, without the MEM/VCN load, SMC feature
+mask, VCN power-state and clock-gating lines it does not report.
+`amdgpu_vbios` is not created.
 
 amdgpu registers no DRM card for `Family::Phoenix` (Phoenix1/2 and
 HawkPoint1 `1002:1900`): `amdgpu::publishes_drm_card`. Its DCN 3.1.4 path
