@@ -1528,6 +1528,23 @@ also consult upstream Linux GPL sources.
   Detach removal for `FP_DEVICES` is the #922 follow-up, shared
   with the table path (append-only for now).
 
+- xHCI extended capabilities after bring-up (`xhci::ext_caps`, Linux
+  `xhci_ext_cap_init`): `find_next_ext_cap` is `xhci_find_next_ext_cap`
+  over a bounds-checked `CapSpace`. On the `XHCI_INTEL_USB_ROLE_SW`
+  controllers (Intel 0x22b5, 0x9d2f, 0x5aa8) the Intel vendor capability
+  (id 192) becomes the `intel_xhci_usb_sw` platform device under the
+  xHCI's PCI node (platform `uevent` / `modalias`, `subsystem` and
+  `driver` links, `/sys/bus/platform` links, runtime-PM `power/`), whose
+  `roles::intel_xhci` driver registers the `intel_xhci_usb_sw-role-switch`
+  USB role switch (software node `intel-xhci-usb-sw`, userspace control
+  allowed). `set` programs `DUAL_ROLE_CFG0` under the ACPI global lock and
+  polls `DUAL_ROLE_CFG1.HOST_MODE` for up to 1 s (`-ETIMEDOUT`); `get`
+  decodes CFG0; Cherry Trail's managed software node `sw_switch_disable`
+  leaves the DRD config untouched. A failure to create the device is
+  logged and does not fail the host controller. The device role switches
+  the port to the xDCI, for which NARF has neither a controller driver nor
+  a gadget stack.
+
 ## Scope
 
 ### Target laptop USB profile (silicon validation pending)

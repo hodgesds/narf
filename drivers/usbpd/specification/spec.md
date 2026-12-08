@@ -94,6 +94,22 @@ exists to avoid competing with firmware for the same controller.
   post-contract discovery tasks never race on the single TCPC RX FIFO.
   TCPCs with no SOP* transmit path (e.g. firmware-mediated TPS65987) settle
   as Unsupported.
+- USB role switches (`usb_role`): a UCSI connector's firmware node is the
+  PPM's ACPI child by index or `reg` (`ucsi_find_fwnode`) and its data
+  capability comes from GET_CONNECTOR_CAPABILITY; the connector sets the
+  role switch that node references as `ucsi_register_port` (no USB data →
+  none) and `ucsi_partner_change` do on a connect or partner-type change —
+  UFP partners host, DFP partners device, cables and detach none, the class
+  data role following. An unavailable PPM changes nothing. TCPM attach,
+  detach and DR-swap outcomes set the role as `tcpm_set_roles` does for a
+  DRD port; TCPC connectors are DRD with a `dr_set` that requests a DR_Swap
+  (`-EAGAIN` before a contract; the swap is requested, not awaited). The
+  sink-attach data role is the sink engine's DFP state.
+- `fwnode_acpi::install` serves ACPI firmware nodes to
+  `narf_drivers_extcon::fwnode`: `_DSD` device properties, child `Device`
+  objects, references to devices, `_STA` availability; `_DSD` data subnodes
+  (and so ACPI graphs) are not parsed. The `usb-role-class` initcall installs
+  it and creates `/sys/class/usb_role` ahead of the port drivers.
 
 ## 4. Invariants
 

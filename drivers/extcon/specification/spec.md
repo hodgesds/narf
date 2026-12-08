@@ -34,6 +34,33 @@ registered mux at TCPC publication (`publish_tcpc_connector`, Linux
 UCSI path never binds: firmware owns the mux there, and Linux UCSI
 never touches one (zero `mux` matches in `drivers/usb/typec/ucsi/ucsi.c`).
 
+`usb_role` is the USB role switch class (Linux `drivers/usb/roles/class.c`).
+`usb_role_switch_register(UsbRoleSwitchDesc)` names a switch
+`<name or parent>-role-switch` (`-EEXIST` on a duplicate) and publishes it
+under `/sys/devices/virtual/usb_role/` or its parent's `usb_role/`
+directory (`SysfsParent::Deferred` waits for `publish_under`), linked from
+`/sys/class/usb_role`; `usb_roles_init` creates the class directory.
+`UsbRoleSwitch::set_role` / `get_role` follow `usb_role_switch_set_role` /
+`_get_role`: `-EOPNOTSUPP` / `none` once unregistered, a successful set
+caches the role and sends `KOBJ_CHANGE`, get reads the provider's
+`UsbRoleSwitchOps::get` when it has one. The `role` attribute exists only
+with `allow_userspace_control` (Linux's `is_visible`) and parses as
+`role_store` (role names, or a false `kstrtobool` for none).
+`fwnode_usb_role_switch_get` / `usb_role_switch_get` find a switch from a
+firmware node: a `usb-b-connector`'s parent, graph endpoints, then
+`usb-role-switch` references; a described switch that is not registered is
+`-EPROBE_DEFER`. `fwnode` holds `Fwnode` (ACPI path, OF path or software
+node), the `FwnodeBackend` trait the owning firmware crate installs for ACPI
+and OF, software nodes (`software_node_register`, `/sys/kernel/software_nodes`
+with the `software_node` device links) and `fwnode_connection_find_match`.
+`TypecConnector` carries the port's `Fwnode`, `PortDataCaps`, class data
+role (`TypecDataRole`, `typec_set_data_role` semantics: notify and
+`KOBJ_CHANGE` on change) and the port driver's `dr_set`;
+`set_usb_role(UsbRole)` drives the switch its firmware node names, and a
+deferred lookup is completed when the switch registers
+(`typec_class::retry_deferred_role_switches`). `typec::data_role` serves
+`data_role` in Linux's bracketed format with `data_role_store`'s checks.
+
 ## 4. Invariants
 
 State updates release the connector lock before subscriber callbacks.
@@ -46,7 +73,9 @@ Architecture-independent state and notification model.
 
 ## 6. Dependencies
 
-`usbpd`, `lib`, allocation. UCSI is a consumer of this crate, not a dependency.
+`usbpd`, `lib`, `filesystem` (sysfs), `block` (the `FsError::Io` a store
+reports for `-EIO`), allocation. UCSI is a consumer of this crate, not a
+dependency.
 
 ## 7. Stage assignment
 
