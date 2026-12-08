@@ -5496,6 +5496,9 @@ impl narf_block::BlockDeviceSync for NvmeNamespaceBlock {
     fn capabilities(&self) -> narf_block::BlockCaps {
         sync_caps(self.instance)
     }
+    fn topology(&self) -> narf_block::BlockTopology {
+        sync_topology(self.instance, Some(self.nsid))
+    }
 }
 
 impl narf_block::BlockDeviceSync for NvmeBlockSync {
@@ -5530,6 +5533,9 @@ impl narf_block::BlockDeviceSync for NvmeBlockSync {
     }
     fn capabilities(&self) -> narf_block::BlockCaps {
         sync_caps(0)
+    }
+    fn topology(&self) -> narf_block::BlockTopology {
+        sync_topology(0, None)
     }
 }
 
@@ -5604,6 +5610,34 @@ fn sync_trim(
 
 /// NVMe Write always supports FUA natively; the cache is volatile when
 /// Identify Controller VWC says so.
+/// Linux `nvme_update_disk_info` for a namespace whose OPTPERF bits NARF
+/// does not decode: physical block = logical block, no `io_opt`, discard
+/// granularity the logical block. Dataset Management reaches `UINT_MAX`
+/// sectors (no DMRSL is read), and WRITE ZEROES the smaller of MDTS and
+/// the command's 16-bit NLB field (`nvme_max_write_zeroes_sectors`).
+fn sync_topology(instance: u32, nsid: Option<u32>) -> narf_block::BlockTopology {
+    with_controller_at(instance, |c| {
+        let g = geom(c, nsid)?;
+        let lba_sectors = (g.lba_bytes / 512).max(1);
+        let write_zeroes = if c.supports_write_zeroes() {
+            (c.max_transfer_bytes() / 512).min(lba_sectors.saturating_mul(1 << 16))
+        } else {
+            0
+        };
+        Some(narf_block::BlockTopology {
+            max_discard_sectors: if c.supports_dataset_mgmt() {
+                u32::MAX
+            } else {
+                0
+            },
+            max_write_zeroes_sectors: write_zeroes,
+            ..Default::default()
+        })
+    })
+    .flatten()
+    .unwrap_or_default()
+}
+
 fn sync_caps(instance: u32) -> narf_block::BlockCaps {
     narf_block::BlockCaps {
         volatile_cache: with_controller_at(instance, |c| c.has_volatile_write_cache())

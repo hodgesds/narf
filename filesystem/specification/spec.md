@@ -2402,6 +2402,21 @@ mount dependencies. Partition events with a discovered filesystem UUID carry
 both the existing `DEVLINKS=/dev/disk/by-uuid/<uuid>` path and the matching
 `SYSTEMD_ALIAS`; systemd device units are driven by the udev database rather
 than by probing whether the devfs symlink resolves.
+Every whole disk's `queue/` carries the `blk-sysfs.c` limits computed live from
+the device's logical block size, `BlockTopology`, write-cache capabilities and
+submission-queue limits (`hw_sector_size`, `physical_block_size`,
+`minimum_io_size`, `optimal_io_size`, `max_hw_sectors_kb`, `max_segments`,
+`max_segment_size`, `discard_granularity`, `discard_max_hw_bytes`,
+`write_zeroes_max_bytes`, `fua`, `zoned`, `dax`, `chunk_sectors`) and the
+writable knobs `max_sectors_kb`, `discard_max_bytes`, `read_ahead_kb`,
+`nr_requests`, `write_cache`, `rotational`, `add_random`, `iostats`,
+`stable_writes`, `nomerges`, `rq_affinity` and `io_poll`, validated as Linux
+validates them and kept per registration; knobs without a NARF consumer are
+reported only. Disks also expose `inflight`, `alignment_offset`,
+`discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
+(the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
+partitions expose `start`, `inflight` and their own `alignment_offset` /
+`discard_alignment`.
 The owner-readable `/proc/<pid>/task/<tid>/io` exposes the selected thread's
 seven Linux I/O counters. The numeric nonleader alias and `thread-self/io`
 use the same thread accounting. The owner-readable `/proc/<pid>/io` sums

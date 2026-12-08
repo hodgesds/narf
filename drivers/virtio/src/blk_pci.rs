@@ -635,6 +635,16 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
     fn lba_size(&self) -> u32 {
         512
     }
+    /// No VIRTIO_BLK_F_TOPOLOGY / DISCARD / WRITE_ZEROES is negotiated, so
+    /// the device reports nothing beyond its 512-byte sectors; like Linux
+    /// `virtblk_probe` (`.features = BLK_FEAT_ROTATIONAL`) the disk is
+    /// treated as rotational because the host never says otherwise.
+    fn topology(&self) -> narf_block::BlockTopology {
+        narf_block::BlockTopology {
+            rotational: true,
+            ..Default::default()
+        }
+    }
     fn capacity(&self) -> u64 {
         probed_device()
             .map(|(_gate, device)| device.capacity_sectors())

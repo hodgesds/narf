@@ -490,6 +490,12 @@ impl BlockDeviceSync for PartitionBlockDevice {
     fn capabilities(&self) -> crate::registry::BlockCaps {
         self.parent.capabilities()
     }
+    /// The disk's topology with this window's start (Linux `bd_start_sect`).
+    fn topology(&self) -> crate::topology::BlockTopology {
+        self.parent
+            .topology()
+            .windowed(self.start_lba, self.parent.lba_size())
+    }
     fn write_fua(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
         let n = n_blocks as u64;
         if lba.checked_add(n).is_none_or(|end| end > self.sector_count) {

@@ -891,6 +891,15 @@ impl BlockDeviceSync for EncryptedBlockDevice {
             .ok_or(BlockIoError::OutOfRange)?;
         self.inner.trim(inner_lba, inner_blocks)
     }
+    /// dm-crypt stacks the backing limits at its payload offset (Linux
+    /// `dm_calculate_queue_limits` → `blk_stack_limits`); the crypto
+    /// sector size raises the logical (and so physical) block size.
+    fn topology(&self) -> crate::topology::BlockTopology {
+        self.inner
+            .topology()
+            .windowed(self.data_offset_lbas, self.inner.lba_size())
+            .stacked(self.inner.lba_size())
+    }
     fn capabilities(&self) -> crate::registry::BlockCaps {
         // FUA is emulated here (the default `write_fua`).
         crate::registry::BlockCaps {

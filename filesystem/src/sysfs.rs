@@ -54,6 +54,7 @@
 
 extern crate alloc;
 
+mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
 #[cfg(target_arch = "x86_64")]
@@ -1368,6 +1369,12 @@ pub fn refresh_block_devices() {
                 volume.upgrade().map_or(0, |volume| volume.lba_size())
             )
         });
+        if is_partition {
+            block_queue::add_partition_attrs(&kobj, &dev);
+        } else {
+            let no_part = crate::device_mapper::mapping_info(name).is_some();
+            block_queue::add_disk_attrs(&kobj, &dev, no_part);
+        }
         kobject_add_attr(&kobj, "dev", move || format!("{major}:{minor}\n"));
         // A mapping's identity is its `dm/` directory, which `10-dm.rules`
         // reads (`TEST=="dm"`, `$attr{dm/name}`). Linux `dm-<minor>` uevents
@@ -1438,6 +1445,8 @@ pub fn refresh_block_devices() {
             ),
         );
     }
+    let live: Vec<_> = current.values().map(|projection| projection.id).collect();
+    block_queue::prune(&live);
     *published = current;
     populate_device_mapper_control(&root);
 }
