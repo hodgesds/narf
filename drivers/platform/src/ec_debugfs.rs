@@ -8,9 +8,9 @@
 //!
 //! - `gpe` (0444, `debugfs_create_x32`): the GPE the EC driver enabled,
 //!   `0x%08x`; `0xffffffff` (Linux's `-1`) when it found none.
-//! - `use_global_lock` (0444, `debugfs_create_bool`): `N`. LINUX-GAP: NARF
-//!   neither evaluates `_GLK` nor implements the ACPI global lock, so its
-//!   EC transactions never take it, whatever the firmware asks for.
+//! - `use_global_lock` (0444, `debugfs_create_bool`): `Y` when the EC's
+//!   `_GLK` asked for the ACPI global lock around every transaction, else
+//!   `N` (always `N` for an ECDT boot EC, as in Linux).
 //! - `io` (`acpi_ec_read_io` / `acpi_ec_write_io`): the 256-byte EC address
 //!   space, read a byte at a time through the EC driver's transaction gate.
 //!   Writes take effect only with `ec_sys.write_support=1` on the command
@@ -38,6 +38,15 @@ fn write_support() -> bool {
             [b'y' | b'Y' | b't' | b'T' | b'1', ..] | [b'o' | b'O', b'n' | b'N', ..]
         ),
         None => args.has_flag("ec_sys.write_support"),
+    }
+}
+
+/// `debugfs_create_bool`'s text.
+pub(super) fn bool_text(on: bool) -> &'static str {
+    if on {
+        "Y\n"
+    } else {
+        "N\n"
     }
 }
 
@@ -90,7 +99,7 @@ fn write_io(allowed: bool, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
 }
 
 /// `acpi_ec_add_debugfs(first_ec, 0)`.
-pub(super) fn register(gpe: Option<u32>) {
+pub(super) fn register(gpe: Option<u32>, global_lock: bool) {
     let root = DebugDir::root();
     root.remove("ec");
     let Some(dir) = root
@@ -109,8 +118,8 @@ pub(super) fn register(gpe: Option<u32>) {
     );
     let _ = dir.create_file(
         "use_global_lock",
-        DebugFile::show(0o444, |out| {
-            out.push_str("N\n");
+        DebugFile::show(0o444, move |out| {
+            out.push_str(bool_text(global_lock));
             Ok(())
         }),
     );
@@ -156,13 +165,16 @@ mod tests {
     }
 
     /// `ec_sys.c`'s texts and the `io` clamp: `gpe` is `0x%08x` (`-1`
-    /// without one), `use_global_lock` reads `N`, `io` is 0400 and refuses
+    /// without one), `use_global_lock` is the `_GLK` bool, `io` is 0400 and refuses
     /// writes with EINVAL without `write_support`, and its reads and writes
     /// stop at the 256-byte EC space. The files are looked up through the
     /// mounted debugfs (the registration a real EC makes is restored).
     fn smoke_ec_debugfs_files_follow_ec_sys() -> TestResult {
         if gpe_text(Some(0x6e)) != "0x0000006e\n" || gpe_text(None) != "0xffffffff\n" {
             return TestResult::Fail("gpe text");
+        }
+        if bool_text(true) != "Y\n" || bool_text(false) != "N\n" {
+            return TestResult::Fail("use_global_lock text");
         }
         if span(0, 4) != (0..4)
             || span(250, 10) != (250..256)
@@ -174,7 +186,7 @@ mod tests {
         if write_io(false, 0, b"x") != Err(FsError::InvalidData) {
             return TestResult::Fail("write without write_support");
         }
-        register(Some(0x17));
+        register(Some(0x17), true);
         let ec0 = narf_filesystem::debugfs::DebugFs::new()
             .root()
             .lookup_dir("ec")
@@ -186,7 +198,7 @@ mod tests {
             Some((Some(gpe), Some(lock), Some(io))) => {
                 if read_text(&gpe).as_deref() != Some("0x00000017\n")
                     || gpe.stat().mode.perms != 0o444
-                    || read_text(&lock).as_deref() != Some("N\n")
+                    || read_text(&lock).as_deref() != Some("Y\n")
                     || io.stat().mode.perms != if write_support() { 0o600 } else { 0o400 }
                     || (!write_support()
                         && poll_once(io.write(0, b"x")) != Some(Err(FsError::InvalidData)))

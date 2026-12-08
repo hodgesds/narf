@@ -1141,6 +1141,17 @@ pub unsafe fn parse_namespace(rsdp_phys: PhysAddr) -> Result<u32, AmlError> {
         g.load_assignments.clear();
         g.resolved_osi_names.clear();
     }
+    // ACPICA's predefined `\_GL_` Mutex (acpi_gbl_pre_defined_names), so
+    // AML can name the global lock (`sync::GLOBAL_LOCK`).
+    push_node(AmlNode {
+        path: String::from(sync::GLOBAL_LOCK),
+        kind: NodeKind::Mutex,
+        processor_id: None,
+        value: None,
+        method_body: (0, 0),
+        method_flags: 0,
+        buffer_field: None,
+    });
 
     // SAFETY: caller assertion.
     let dsdt = unsafe { narf_acpi::parse_fadt_for_dsdt(rsdp_phys) }?;

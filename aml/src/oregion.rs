@@ -518,38 +518,82 @@ pub fn ec_ports() -> Option<(u16, u16)> {
 //   `_Qxx` methods run only after the query transaction returns.
 static EC_TXN_GATE: AtomicBool = AtomicBool::new(false);
 
-/// RAII holder for [`EC_TXN_GATE`]. Only constructible via
-/// [`acquire_ec_txn_gate`] / [`try_acquire_ec_txn_gate`].
+/// Whether every EC transaction also takes the ACPI global lock: the EC
+/// device's `_GLK` (`acpi_ec->global_lock`), set by the platform EC driver.
+static EC_GLOBAL_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// `ACPI_EC_UDELAY_GLK`: `acpi_acquire_global_lock(1000, ..)`, milliseconds.
+const EC_GLK_TIMEOUT_MS: u16 = 1000;
+
+/// Make EC transactions take the global lock (`_GLK` = 1) or not.
+pub fn set_ec_global_lock(on: bool) {
+    EC_GLOBAL_LOCK.store(on, Ordering::Release);
+}
+
+/// Whether EC transactions take the global lock.
+pub fn ec_global_lock() -> bool {
+    EC_GLOBAL_LOCK.load(Ordering::Acquire)
+}
+
+/// An EC transaction could not take the global lock within
+/// `ACPI_EC_UDELAY_GLK` (Linux fails it with -ENODEV).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EcGlobalLockTimeout;
+
+/// RAII holder for [`EC_TXN_GATE`], and for the global lock when the EC
+/// uses it. Only constructible via [`acquire_ec_txn_gate`] /
+/// [`try_acquire_ec_txn_gate`].
 #[derive(Debug)]
 pub struct EcTxnGate {
-    _private: (),
+    global_lock: bool,
 }
 
 impl Drop for EcTxnGate {
     fn drop(&mut self) {
         EC_TXN_GATE.store(false, Ordering::Release);
+        if self.global_lock {
+            let _ = crate::sync::release_global_lock();
+        }
     }
 }
 
-/// Spin until the shared EC transaction gate is ours.
-pub fn acquire_ec_txn_gate() -> EcTxnGate {
+/// Take the global lock when the EC uses it, then spin until the shared EC
+/// transaction gate is ours (`acpi_ec_transaction`,
+/// `acpi_ec_space_handler`). The global lock is taken first, never while
+/// the gate is held: its wait may yield, and an AML method holding `\_GL`
+/// takes the gate for an EC field with the lock already its own.
+pub fn acquire_ec_txn_gate() -> Result<EcTxnGate, EcGlobalLockTimeout> {
+    let global_lock = ec_global_lock();
+    if global_lock && crate::sync::acquire_global_lock(EC_GLK_TIMEOUT_MS) != Ok(true) {
+        return Err(EcGlobalLockTimeout);
+    }
     while EC_TXN_GATE
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
     }
-    EcTxnGate { _private: () }
+    Ok(EcTxnGate { global_lock })
 }
 
-/// Non-blocking attempt on the shared EC transaction gate. `None`
-/// when another transaction holds it. Test hook; production
-/// transactions use the blocking [`acquire_ec_txn_gate`].
+/// Non-blocking attempt on the shared EC transaction gate (and the global
+/// lock, when the EC uses it). `None` when another transaction holds
+/// either. Test hook; production transactions use the blocking
+/// [`acquire_ec_txn_gate`].
 pub fn try_acquire_ec_txn_gate() -> Option<EcTxnGate> {
-    EC_TXN_GATE
-        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .ok()
-        .map(|_| EcTxnGate { _private: () })
+    let global_lock = ec_global_lock();
+    if global_lock && crate::sync::acquire_global_lock(0) != Ok(true) {
+        return None;
+    }
+    match EC_TXN_GATE.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed) {
+        Ok(_) => Some(EcTxnGate { global_lock }),
+        Err(_) => {
+            if global_lock {
+                let _ = crate::sync::release_global_lock();
+            }
+            None
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -598,7 +642,7 @@ fn ec_wait_obf_set() -> Result<(), FieldAccessError> {
 fn ec_read_byte(offset: u8) -> Result<u8, FieldAccessError> {
     // Shared gate (#913): the whole command → address → data
     // sequence must not interleave with any other EC transaction.
-    let _gate = acquire_ec_txn_gate();
+    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Unsupported)?;
     ec_read_byte_under_gate(offset)
 }
 
@@ -626,7 +670,7 @@ fn ec_read_byte_under_gate(offset: u8) -> Result<u8, FieldAccessError> {
 #[cfg(target_arch = "x86_64")]
 fn ec_write_byte(offset: u8, val: u8) -> Result<(), FieldAccessError> {
     // Shared gate (#913): see ec_read_byte.
-    let _gate = acquire_ec_txn_gate();
+    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Unsupported)?;
     ec_write_byte_under_gate(offset, val)
 }
 
@@ -696,7 +740,7 @@ pub fn ec_status() -> Result<u8, FieldAccessError> {
 #[cfg(target_arch = "x86_64")]
 pub fn ec_query() -> Result<u8, FieldAccessError> {
     // Shared gate (#913): see ec_read_byte.
-    let _gate = acquire_ec_txn_gate();
+    let _gate = acquire_ec_txn_gate().map_err(|_| FieldAccessError::Unsupported)?;
     let (data, cmd) = match *EC_PORTS.lock() {
         Some(p) => p,
         None => return Err(FieldAccessError::Unsupported),

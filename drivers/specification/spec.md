@@ -657,9 +657,15 @@ Unregistering stops the reads (the generic registry has no zone removal).
 When `ec::init` finds a real EC (ECDT or a `PNP0C09` device, not the legacy
 0x66/0x62 fallback) it creates `/sys/kernel/debug/ec/ec0` (Linux
 `drivers/acpi/ec_sys.c`): `gpe` (0444, `0x%08x` of the GPE it enabled,
-`0xffffffff` without one), `use_global_lock` (0444, `N`: NARF never takes
-the ACPI global lock) and `io`, the 256-byte EC space read a byte at a time
-through the EC transaction gate. `io` is 0400 and a write is `EINVAL`
+`0xffffffff` without one), `use_global_lock` (0444, `Y` / `N`: the
+namespace EC's `_GLK`, always `N` for an ECDT boot EC as in Linux's
+`ec_parse_device`) and `io`, the 256-byte EC space read a byte at a time
+through the EC transaction gate. With `_GLK` set,
+`narf_aml::oregion::set_ec_global_lock(true)` makes every EC transaction —
+the driver's, the `narf_aml::ec` facade's and AML EmbeddedControl field
+access — take the ACPI global lock before the gate, failing after
+`ACPI_EC_UDELAY_GLK` (1000 ms; `acquire_ec_txn_gate` returns
+`EcGlobalLockTimeout`). `io` is 0400 and a write is `EINVAL`
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
 
