@@ -46,7 +46,12 @@ pub mod uac;
 pub mod uac_card;
 pub mod uas;
 pub mod uhci;
+pub mod usb_authorization;
+pub mod usb_power;
 pub mod usb_sysfs;
+pub mod usb_sysfs_ext;
+#[cfg(feature = "kernel-test")]
+mod usb_sysfs_ext_tests;
 #[cfg(feature = "kernel-test")]
 mod usb_sysfs_tests;
 pub mod usbdev;
@@ -378,6 +383,7 @@ fn pump_bound_devices(controller: &xhci::Xhci) {
 }
 
 async fn resume_bound_ports(controller: &xhci::Xhci) {
+    usb_power::resume_forbidden(controller).await;
     hid::resume_suspended_hub_ports(controller).await;
     cdc_acm::resume_suspended_hub_ports(controller).await;
     serial::port::resume_suspended_hub_ports(controller).await;
@@ -586,7 +592,23 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                     if let Some(slot) = c.slot_for_route(p, 0) {
                         attach::detach_slot(c, slot).await;
                     }
+                    usb_authorization::port_disconnected(c.id(), p, 0);
                     claimed_root &= !(1u128 << (p as u32 & 127));
+                    root_fail_count[(p as usize) & 127] = 0;
+                }
+            }
+            // A written `authorized` (usb_authorization): detach the
+            // device so enumeration meets the new decision — root ports
+            // here, hub ports through their hub's next walk.
+            for (p, route) in usb_authorization::take_pending(c.id()) {
+                let bit = 1u128 << (p as u32 & 127);
+                if route != 0 {
+                    usb_authorization::reenumerate_hub_child(c, p, route).await;
+                } else if claimed_root & bit != 0 {
+                    if let Some(slot) = c.slot_for_route(p, 0) {
+                        attach::detach_slot(c, slot).await;
+                    }
+                    claimed_root &= !bit;
                     root_fail_count[(p as usize) & 127] = 0;
                 }
             }
@@ -796,6 +818,7 @@ fn supervisor(controller: alloc::sync::Arc<xhci::Xhci>) -> Supervisor {
                             if let Some(slot) = c.slot_for_route(*root_port, child_route) {
                                 attach::detach_slot(c, slot).await;
                             }
+                            usb_authorization::port_disconnected(c.id(), *root_port, child_route);
                             cleared_bits |= 1u64 << (dp as u32 & 63);
                         }
                     }

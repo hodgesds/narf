@@ -212,6 +212,7 @@ pub fn publish_root_hub_at(controller_path: &str, slot: &str, hub: &RootHub) {
         ("480", 0x0200)
     };
     static_attr(&k, "busnum", format!("{}\n", hub.busnum));
+    crate::usb_sysfs_ext::publish_root_hub(&k, hub);
     static_attr(&k, "devnum", String::from("1\n"));
     static_attr(&k, "devpath", String::from("0\n"));
     static_attr(&k, "idVendor", String::from("1d6b\n"));
@@ -296,6 +297,7 @@ pub fn publish_device_at(controller_path: &str, dev: &Arc<UsbDev>) {
     }
     let k = kobj_at(&path);
     let d = dev.descriptor;
+    crate::usb_sysfs_ext::publish_device(&k, dev);
     static_attr(&k, "busnum", format!("{}\n", dev.busnum));
     static_attr(&k, "devnum", format!("{}\n", dev.devnum));
     static_attr(&k, "devpath", format!("{}\n", dev.devpath));
@@ -460,6 +462,7 @@ pub fn unpublish_device(dev: &UsbDev) {
         };
         g.remove(i).2
     };
+    crate::usb_sysfs_ext::unpublish_device(dev);
     let Some(k) = kobj_lookup(&path) else {
         return;
     };

@@ -357,12 +357,21 @@ pub fn next_idle_suspend_ns(controller: u8) -> Option<u64> {
     // HID registries first: the pumps nest their registry lock outside
     // HUBS, never the other way round.
     let hid = hid::hub_ports(controller);
+    // Each device's power/ policy (usb_power) before HUBS, like HID.
+    let delays = crate::usb_power::idle_delays(controller);
     let g = HUBS.of(controller).lock();
-    next_idle_suspend_at(&g[..], &hid)
+    next_idle_suspend_at(&g[..], &hid, |slot, port| {
+        crate::usb_power::delay_for(&delays, slot, port)
+    })
 }
 
-/// [`next_idle_suspend_ns`] over a registry snapshot.
-pub(crate) fn next_idle_suspend_at(hubs: &[HubBinding], hid: &[(u8, u8)]) -> Option<u64> {
+/// [`next_idle_suspend_ns`] over a registry snapshot, with each port's
+/// idle delay from `delay` (`None`: the port is never suspended).
+pub(crate) fn next_idle_suspend_at(
+    hubs: &[HubBinding],
+    hid: &[(u8, u8)],
+    delay: impl Fn(u8, u8) -> Option<u64>,
+) -> Option<u64> {
     let mut next: Option<u64> = None;
     for h in hubs {
         for p in 1..=h.hub.descriptor.num_ports.min(63) {
@@ -377,7 +386,10 @@ pub(crate) fn next_idle_suspend_at(hubs: &[HubBinding], hid: &[(u8, u8)]) -> Opt
             if tick == u64::MAX {
                 continue;
             }
-            let at = tick.saturating_add(IDLE_SUSPEND_NS);
+            let Some(window) = delay(h.hub.slot_id, p) else {
+                continue;
+            };
+            let at = tick.saturating_add(window);
             next = Some(next.map_or(at, |n| n.min(at)));
         }
     }
@@ -406,12 +418,13 @@ pub(crate) fn hubs_to_walk(hubs: &[HubBinding]) -> Vec<u8> {
 
 /// Pure per-port suspend decision behind [`idle_suspend_pass`]:
 /// a port is idle-expired when its last-activity tick is at least
-/// [`IDLE_SUSPEND_NS`] old. The `u64::MAX` sentinel (stamped by
-/// [`resume_port`]) never expires — the class driver that resumed
+/// `window` old ([`IDLE_SUSPEND_NS`] unless the device's
+/// `power/autosuspend_delay_ms` says otherwise). The `u64::MAX`
+/// sentinel (stamped by [`resume_port`]) never expires — the class driver that resumed
 /// the port replaces it with a real tick on its next completed
 /// transfer via [`mark_port_activity`].
-pub(crate) fn port_idle_expired(last_activity_tick: u64, now: u64) -> bool {
-    last_activity_tick != u64::MAX && now.saturating_sub(last_activity_tick) >= IDLE_SUSPEND_NS
+pub(crate) fn port_idle_expired(last_activity_tick: u64, now: u64, window: u64) -> bool {
+    last_activity_tick != u64::MAX && now.saturating_sub(last_activity_tick) >= window
 }
 
 /// Select the (parent hub slot id, port) pairs
@@ -423,6 +436,17 @@ pub(crate) fn port_idle_expired(last_activity_tick: u64, now: u64) -> bool {
 /// hub (#892). Split out from the pass itself so the
 /// selection policy is unit-testable without a controller.
 pub(crate) fn idle_suspend_candidates(hubs: &[HubBinding], now: u64) -> Vec<(u8, u8)> {
+    idle_suspend_candidates_by(hubs, now, |_, _| Some(IDLE_SUSPEND_NS))
+}
+
+/// [`idle_suspend_candidates`] with each port's idle delay from `delay`
+/// (its device's `power/autosuspend_delay_ms`; `None` when its
+/// `power/control` or a negative delay forbids suspend).
+pub(crate) fn idle_suspend_candidates_by(
+    hubs: &[HubBinding],
+    now: u64,
+    delay: impl Fn(u8, u8) -> Option<u64>,
+) -> Vec<(u8, u8)> {
     let mut out = Vec::new();
     for h in hubs.iter() {
         let num_ports = h.hub.descriptor.num_ports.min(64);
@@ -435,7 +459,8 @@ pub(crate) fn idle_suspend_candidates(hubs: &[HubBinding], now: u64) -> Vec<(u8,
             if h.suspended_downstream & bit != 0 {
                 continue;
             }
-            if port_idle_expired(h.last_activity_tick[p as usize & 63], now) {
+            let tick = h.last_activity_tick[p as usize & 63];
+            if delay(h.hub.slot_id, p).is_some_and(|window| port_idle_expired(tick, now, window)) {
                 out.push((h.hub.slot_id, p));
             }
         }
@@ -470,9 +495,12 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
     // shifts [`HUBS`] indices between snapshot and clear can
     // neither suspend the wrong hub nor set the wrong hub's
     // suspend bit (#892).
+    let delays = crate::usb_power::idle_delays(xhci_dev.id());
     let work: alloc::vec::Vec<(u8, u8)> = {
         let g = HUBS.of(xhci_dev.id()).lock();
-        idle_suspend_candidates(&g[..], now)
+        idle_suspend_candidates_by(&g[..], now, |slot, port| {
+            crate::usb_power::delay_for(&delays, slot, port)
+        })
     };
     let work = without_hid_ports(work, &hid::hub_ports(xhci_dev.id()));
     let mut suspended = 0;
@@ -505,10 +533,13 @@ pub async fn idle_suspend_pass(xhci_dev: &crate::xhci::Xhci) -> usize {
             None => continue,
         };
         if h.port_suspend(xhci_dev, *p).await.is_ok() {
-            let mut g = HUBS.of(xhci_dev.id()).lock();
-            if let Some(h) = g.iter_mut().find(|h| h.hub.slot_id == *slot) {
-                h.suspended_downstream |= 1u64 << (*p as u32 & 63);
+            {
+                let mut g = HUBS.of(xhci_dev.id()).lock();
+                if let Some(h) = g.iter_mut().find(|h| h.hub.slot_id == *slot) {
+                    h.suspended_downstream |= 1u64 << (*p as u32 & 63);
+                }
             }
+            crate::usb_power::note_port_suspend(xhci_dev.id(), *slot, *p, true);
             suspended += 1;
         } else {
             // A refused suspend waits a new idle window too.
@@ -542,13 +573,16 @@ pub async fn resume_port(xhci_dev: &crate::xhci::Xhci, parent_hub_slot: u8, port
     // Issue CLEAR_FEATURE(PORT_SUSPEND) + ack the change bit without
     // holding the registry lock across the .await.
     if h.port_resume(xhci_dev, port).await.is_ok() {
-        let mut g = HUBS.of(xhci_dev.id()).lock();
-        if let Some(h) = g.iter_mut().find(|h| h.hub.slot_id == parent_hub_slot) {
-            h.suspended_downstream &= !bit;
-            // Sentinel value: prevent re-suspend on the very next
-            // pass — let class driver do real work first.
-            h.last_activity_tick[port as usize & 63] = u64::MAX;
+        {
+            let mut g = HUBS.of(xhci_dev.id()).lock();
+            if let Some(h) = g.iter_mut().find(|h| h.hub.slot_id == parent_hub_slot) {
+                h.suspended_downstream &= !bit;
+                // Sentinel value: prevent re-suspend on the very next
+                // pass — let class driver do real work first.
+                h.last_activity_tick[port as usize & 63] = u64::MAX;
+            }
         }
+        crate::usb_power::note_port_suspend(xhci_dev.id(), parent_hub_slot, port, false);
     }
 }
 
@@ -1085,6 +1119,12 @@ async fn dispatch_after_address(
             }
         };
 
+    // usb_dev_authorized, decided before the device becomes visible so
+    // its `authorized` never reads a stale answer.
+    let authorized = crate::usbdev::busnum_for(xhci_dev, root_port).is_none_or(|bus| {
+        crate::usb_authorization::admit(bus, (xhci_dev.id(), root_port, this_route))
+    });
+
     // The device's registry record: bus/device numbers, devpath, every
     // configuration descriptor and the strings (usb_new_device). Class
     // binders below run against the live slot either way.
@@ -1100,6 +1140,19 @@ async fn dispatch_after_address(
         },
     )
     .await;
+
+    if !authorized {
+        // usb_generic_driver_probe: an unauthorized device stays
+        // unconfigured and no driver binds.
+        note_attach_info(
+            xhci_dev.id(),
+            root_port,
+            this_route,
+            "unauthorized",
+            &slot_id,
+        );
+        return AttachOutcome::Unbound;
+    }
 
     if dev_class == DEV_CLASS_HUB {
         // Pull the configuration descriptor to find the hub

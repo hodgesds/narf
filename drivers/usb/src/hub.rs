@@ -238,6 +238,10 @@ pub struct HubDescriptor {
     pub poweron_time_2ms: u8,
     /// Hub controller current draw (mA).
     pub controller_current: u8,
+    /// `DeviceRemovable`: bit N set when port N's device is not
+    /// removable (USB 2.0 §11.23.2.1, USB 3.2 §10.15.2.1). Bit 0 is
+    /// reserved.
+    pub device_removable: u32,
 }
 
 impl HubDescriptor {
@@ -257,11 +261,21 @@ impl HubDescriptor {
                     && buf.len() == SS_HUB_DESC_LEN => {}
             _ => return None,
         }
+        let device_removable = if descriptor_type == SS_HUB_DESC_TYPE {
+            u32::from(u16::from_le_bytes([buf[10], buf[11]]))
+        } else {
+            // One bit per port plus the reserved bit 0, in whole bytes.
+            buf[7..8 + usize::from(ports / 8)]
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, b)| acc | (u32::from(*b) << (8 * i)))
+        };
         Some(Self {
             num_ports: buf[2],
             characteristics: u16::from_le_bytes([buf[3], buf[4]]),
             poweron_time_2ms: buf[5],
             controller_current: buf[6],
+            device_removable,
         })
     }
 
