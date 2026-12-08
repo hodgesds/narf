@@ -8,31 +8,23 @@ path	status	missing	owner	note
 /sys/kernel/debug/dri/<dev>/amdgpu_vbios	skipped	A VBIOS copy kept after boot	drivers/gpu/ (amdgpu)	-
 /sys/kernel/debug/dri/<dev>/amdgpu_firmware_info	partial	TA, MP5 and most Navi48 firmware types (NARF refuses them with EINVAL, so they are left out)	drivers/gpu/ (amdgpu)	-
 /sys/kernel/debug/dri/<dev>/amdgpu_pm_info	partial	MEM/VCN load, SMC feature mask, VCN power state, clock gating; APUs and non-RDNA2/RDNA4 dGPUs have none	drivers/gpu/ (amdgpu SMU owners)	-
-/sys/kernel/debug/ec/ec0/use_global_lock	gap	_GLK / ACPI global lock handling (always reads N)	aml/, drivers/platform/ (ec)	ec_sys.c
 /sys/kernel/debug/pmc_core/	skipped	An Intel PMC core driver (only LPIT parsing and intel_vsec discovery exist)	drivers/platform/	slp_s0_residency_usec, package_cstate_show, substate_residencies, ltr_show
 /sys/kernel/debug/ieee80211/phy<N>/	skipped	mac80211 hw flags, queue state, power-save counters	wireless/	net/mac80211/debugfs.c
 /sys/kernel/debug/bluetooth/hci<N>/	partial	Only manufacturer, hci_version, hci_revision; no features, conn_info, link-key/LE state files	bluetooth/	net/bluetooth/hci_debugfs.c
 /sys/kernel/debug/block/<disk>/	skipped	blk-mq hctx/ctx debug state	block/	block/blk-mq-debugfs.c
 /sys/kernel/debug/dynamic_debug/control	skipped	A table of per-callsite toggleable debug prints	console/, lib/	also /proc/dynamic_debug/control
 /sys/kernel/debug/sched/ (Linux knobs)	skipped	Executor tunables matching base_slice_ns, migration_cost_ns, preempt, nr_migrate, verbose, domains/	scheduler/	only wake_next, wake_preempt, policy, quantum_unit, steal_strategy, classes exist
-/sys/kernel/debug/amd_pmc/smu_fw_info	gap	Reads hold the PMC IrqSafeSpinLock across SMU mailbox waits (IRQs off up to 1 s if the SMU wedges)	drivers/platform/ (amd_pmc)	same lock design as the lps0 hooks; kept by decision (2026-12-07)
 /sys/power/resume	gap	Writing a device does not start a restore after boot (it records the device for the next hibernate)	power/ (hibernate)	hibernate.c::resume_store
-/sys/power/disk	partial	suspend and test_resume modes (refused with EINVAL)	power/ (hibernate)	-
-/sys/power/wakeup_count	gap	The read does not block while events are in progress	bus/ (wakeup_count)	main.c::wakeup_count_show
-/sys/power/{image_size,reserved_size}	skipped	Image-size policy in the hibernate writer	power/ (hibernate)	-
-/sys/power/{pm_async,sync_on_suspend}	skipped	Async device suspend; a sync-before-suspend switch	power/ (device_pm)	-
-/sys/devices/system/cpu/cpuidle/low_power_idle_{cpu,system}_residency_us	skipped	LPIT residency counters (LPIT is only parsed)	power/, acpi/	-
+/sys/power/wakeup_count	gap	SA_RESTART re-runs an interrupted read where Linux returns EINTR; O_NONBLOCK gives EAGAIN where Linux sleeps	bus/ (wakeup_count)	blocking read itself is done (filesystem/src/sysfs/attr_wait.rs)
+/sys/power/pm_async and <dev>/power/async	gap	A registration with no bus device and no named parent is ordered as a barrier, not by its real parent (USB class drivers, platform/ACPI drivers, registrations outside probe_all); no managed device links; the GPU links do not drive runtime PM; no Thunderbolt or usb-acpi links; power/async is real only on PCI functions	power/ (device_pm)	async suspend/resume ordering is done (power/src/dpm_async.rs, bus/src/device_link.rs); sync_on_suspend is done
 /sys/devices/system/cpu/cpu<N>/cpuidle/	partial	Per-state directories exist on x86_64 only; aarch64 has the global files only	power/ (aarch64 idle)	-
-/sys/devices/system/cpu/cpufreq/boost	skipped	Core-performance-boost (CPB / turbo) control	power/ (cpufreq), arch/	also per-policy boost
 /sys/devices/system/cpu/cpufreq/policy<N>/stats/	skipped	P-state transition accounting; the _PSS backend never switches P-states (_PCT programming pending)	power/ (cpufreq)	Linux has none for amd-pstate/intel_pstate either
-/sys/devices/system/cpu/cpu<N>/acpi_cppc/{feedback_ctrs,wraparound_time}	skipped	A way for a sysfs read to sample delivered/reference counters on the target CPU	power/ (cppc)	-
 /sys/devices/system/cpu/amd_pstate/status	gap	Read-only active; no passive/guided mode to switch to	power/ (cpufreq)	-
 /sys/devices/system/cpu/amd_pstate/prefcore	gap	The scheduler does not steer by the preferred-core ranking (no ITMT priorities); reports hardware detection by decision (2026-12-07)	scheduler/	-
-/sys/devices/system/cpu/cpufreq/policy<N>/{amd_pstate_max_freq,cpuinfo_max_freq}	gap	Scale by each CPU's own CAP1 highest perf, not Linux's effective-highest-perf numerator	power/ (cpufreq)	-
 /sys/devices/system/cpu/{vulnerabilities,cpu<N>/cache}/	not-started	aarch64 projections (x86_64 only today)	filesystem/ (sysfs), arch/	-
 /sys/devices/system/cpu/cpufreq/ (aarch64)	not-started	An aarch64 cpufreq backend (cppc_cpufreq / SCMI)	power/	-
 /sys/devices/system/cpu/cpu<N>/cpu_capacity	not-started	arm64 capacity from DT capacity-dmips-mhz	arch/, filesystem/	-
-/sys/devices/system/cpu/{modalias,hotplug/,cpu<N>/microcode/}	not-started	-	filesystem/ (sysfs), arch/	-
+/sys/devices/system/cpu/{modalias,hotplug/,cpu<N>/microcode/}	partial	hotplug/ and cpu<N>/microcode/ are missing; modalias lists only the detected (cpuinfo) features, not Linux's synthetic or scattered words	filesystem/ (sysfs), arch/	-
 /sys/bus/pci/devices/<BDF>/{revision,boot_vga,enable,local_cpulist,current_link_*,max_link_*,reset,reset_method,remove,driver_override,rom,resource<N>,msi_irqs/,aer_*,label,acpi_index,firmware_node,iommu_group}	not-started	-	filesystem/ (sysfs), bus/	numa_node omitted on purpose (no per-device NUMA mapping)
 /sys/bus/pci/{rescan,slots/,drivers/*/{bind,unbind,new_id}}	not-started	-	bus/	-
 /sys/kernel/iommu_groups/	not-started	-	io/	-
@@ -40,29 +32,28 @@ path	status	missing	owner	note
 /sys/class/i2c-dev/ and /dev/i2c-<N>	not-started	-	drivers/i2c/	ddcutil, i2c-tools
 /sys/class/rtc/rtc0/{wakealarm,max_user_freq,offset}	not-started	An RTC alarm API (also RTC_WKALM_SET ioctls)	time/, filesystem/ (devfs_rtc)	rtcwake; amd_pmc notes "NARF has no RTC alarm API"
 /sys/class/power_supply/BAT<N>/{charge_control_start_threshold,charge_control_end_threshold,charge_behaviour,charge_types}	not-started	-	drivers/platform/ (asus/ideapad/hp WMI), power/	-
-/sys/kernel/cgroup/{features,delegate}	not-started	-	filesystem/ (cgroupfs)	systemd checks nsdelegate, memory_recursiveprot
 /sys/kernel/mm/{hugepages/,ksm/,lru_gen/}	not-started	-	memory/	hugepages_2m= reservation exists
-/sys/kernel/{irq/,kexec_loaded,kexec_crash_loaded,vmcoreinfo,reboot/,fscaps,profiling,rcu_expedited,rcu_normal,address_bits}	not-started	-	various	-
+/sys/kernel/{kexec_loaded,kexec_crash_loaded}	deferred	kexec (kexec_load is ENOSYS, reboot(LINUX_REBOOT_CMD_KEXEC) is EINVAL)	various	absent by design: matches Linux without CONFIG_KEXEC_CORE
+/sys/kernel/vmcoreinfo	deferred	A crash-kernel vmcoreinfo note	various	absent by design: matches Linux without CONFIG_VMCORE_INFO
+/sys/kernel/profiling	deferred	A /proc/profile sampling profiler	various	absent by design: matches Linux without CONFIG_PROFILING
+/sys/kernel/reboot/	partial	bios type falls through to CF9 (no real-mode trampoline); force has no machine_shutdown to skip; no DMI reboot quirks; the panic path ignores panic_ modes; hw_protection not published	various	mode, type, force and cpu are done; reboot= parsed
+/sys/kernel/rcu_expedited	gap	Grace periods are not expedited during boot (Linux expedites until init runs)	rcu	-
 /sys/kernel/btf/vmlinux	deferred	Kernel BTF (absent by design: kfuncs use Rust-derived descriptors)	bpf/	see userspace/src/handlers/sys_bpf_btf.rs header
-/sys/devices/system/{clocksource/,edac/,machinecheck/}	not-started	-	time/, observability/	-
+/sys/devices/system/{edac/,machinecheck/}	not-started	-	time/, observability/	-
+/sys/devices/system/clocksource/clocksource0/	partial	One clocksource per arch (tsc / arch_sys_counter), so there is nothing to switch to; /sys/devices/system/clockevents/ not exposed	time	current_, available_ and unbind_clocksource done; clocksource= parsed
 /sys/class/net/<if>/queues/tx-<N>/{xps_cpus,xps_rxqs,tx_maxrate}, phys_port_name	not-started	-	net/	-
 /sys/bus/usb/devices/usb<N>-port<M>/	skipped	Hub interface kobjects to hang port devices from (connect_type, disable, location, quirks, over_current_count)	drivers/usb/	drivers/usb/core/port.c
 /sys/bus/usb/devices/<intf>/authorized and usb<N>/{authorized,interface_authorized_default}	skipped	Per-interface authorization and a root-hub gate	drivers/usb/	-
-/sys/bus/usb/devices/<dev>/{ltm_capable,rx_lanes,tx_lanes}	skipped	BOS descriptor parsing (LTM) and SuperSpeedPlus lane counts	drivers/usb/	-
-/sys/bus/usb/devices/<dev>/quirks	partial	Only the avoid_reset bit; no USB quirk table	drivers/usb/	-
+/sys/bus/usb/devices/<dev>/quirks	partial	AMD Yangtze resume list not applied (PCI registry keeps no revision); NO_LPM, IGNORE_REMOTE_WAKEUP, DISCONNECT_SUSPEND, SHORT_SET_ADDRESS_REQ_TIMEOUT, ENDPOINT_IGNORE recorded only	drivers/usb/	quirk tables ported in drivers/usb/src/usb_quirks_table.rs
 /sys/bus/usb/devices/<dev>/authorized	gap	Deauthorizing detaches and re-enumerates the device (new devnum, remove/add uevents) instead of keeping it addressed and unconfigured	drivers/usb/	usb_deauthorize_device
-/sys/bus/usb/devices/<dev>/urbnum	gap	Counts doorbell rings, not URB submissions	drivers/usb/ (xhci)	-
 /sys/bus/pci/devices/<BDF>/power/control	gap	On a function without a runtime-PM driver, auto is stored and reported but has no effect (runtime_status reads unsupported)	power/ (runtime_pm)	-
 /sys/module/workqueue/parameters/power_efficient	skipped	A power-efficient workqueue mode	scheduler/	-
-/sys/module/usbcore/parameters/*	gap	usbcore.* kernel command-line values are not parsed (the usb crate has no narf-boot dependency); runtime writes work	drivers/usb/	-
 /sys/module/pcie_aspm/parameters/policy	gap	Writes return EPERM: NARF leaves ASPM as firmware programmed it (Linux's firmware-owns-ASPM behaviour)	bus/ (aspm)	-
-/sys/module/snd_hda_intel/parameters/power_save	gap	power_save=0 does not wake a controller that is already parked; it stays parked until next use	drivers/sound/ (hda)	-
 /sys/class/powercap/intel-rapl:*	partial	Limits are read-only; only package 0; no AMD per-core zone (needs an MSR read on a chosen CPU); Silvermont-era Atom, Sapphire/Emerald Rapids psys and Hygon not covered	power/ (powercap), arch/	-
 /sys/block/<disk>/queue/{max_sectors_kb,discard_max_bytes,read_ahead_kb,nr_requests,write_cache,rotational,add_random,iostats,nomerges,rq_affinity}	gap	Stored and reported, but nothing consumes them: requests split at the device limit, trim ranges unsplit, no block read-ahead, tag count fixed, no I/O scheduler, no entropy feed, accounting always on, no merging, completions on the driver's CPU	block/, filesystem/ (page_cache)	values come from BlockDevice::topology(); each knob has a LINUX-GAP comment in filesystem/src/sysfs/block_queue.rs
-/sys/block/<disk>/<part>/queue/	partial	Partitions expose only scheduler and logical_block_size	filesystem/ (sysfs)	-
-/sys/firmware/acpi/tables/dynamic/	partial	Tracking of runtime-loaded tables (directory stays empty)	acpi/, aml/	-
-/sys/firmware/acpi/interrupts/	skipped	GPE and SCI counters	aml/, acpi/, power/	gpeXX, sci, sci_not, error, gpe_all, ff_*
+/sys/firmware/acpi/interrupts/	gap	GPEs numbered 128 and up, and GPEs in MMIO GPE blocks, read ENXIO (no counter or status)	aml/, acpi/, power/	-
+/sys/firmware/acpi/tables/dynamic/	gap	AML Load refuses a table with a bad checksum; Linux warns and loads it (ACPI_CHECKSUM_ABORT is off); LoadTable accepts String operands only	aml	aml/src/table_load.rs LINUX-GAP comments
+/sys/firmware/acpi/fpdt/	gap	The physical-address width check ignores the SME/SEV narrowing Linux applies	acpi	-
+/sys/kernel/cgroup/features	partial	memory_localevents, pids_localevents and memory_hugetlb_accounting mount options	filesystem/cgroupfs	nsdelegate, favordynmods and memory_recursiveprot are done
 /sys/firmware/efi/ (aarch64)	skipped	An EFI system-table pointer in the aarch64 boot handoff	boot/	x86_64 has fw_platform_size, systab, fw_vendor, runtime, config_table, esrt/
-/sys/firmware/efi/esrt/	gap	Not published when the ESRT lies in E820 RAM the frame allocator owns	boot/, memory/	efi_esrt_init checks otherwise matched
 /sys/firmware/memmap/ (aarch64)	not-started	A raw firmware memory map from the aarch64 boot path	boot/	x86_64 done from the sanitized E820 map
-/sys/firmware/fdt	gap	No boot-time CRC check of the blob	firmware/fdt	-
