@@ -1700,11 +1700,12 @@ async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
     let poll_cycles = narf_time::ns_to_cycles(RX_POLL_INTERVAL_NS);
     loop {
         device.poll_link();
+        let st = device.nic_state();
         let _ = narf_net::iface::set_link_metadata(
             device.ifname(),
-            device.nic_state().link_up,
-            None,
-            None,
+            st.link_up,
+            st.speed_mbps,
+            st.speed_mbps.map(|_| narf_net::iface::LinkDuplex::Full),
         );
         if device.drain_datapath(RX_DRAIN_BUDGET) != 0 {
             continue;
