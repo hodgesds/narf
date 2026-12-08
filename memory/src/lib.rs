@@ -42,6 +42,7 @@ pub mod frame;
 pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
+pub mod hugetlb;
 mod ioremap_cache;
 #[cfg(feature = "kasan")]
 pub mod kasan;
@@ -83,6 +84,7 @@ pub mod zpool;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
+mod hugetlb_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
 mod pageattr_tests;

@@ -66,6 +66,7 @@ mod firmware_dt;
 mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
+mod hugetlb;
 pub(crate) mod kernel_irq;
 mod ksysfs;
 mod module_kobj;
@@ -3382,6 +3383,7 @@ pub fn populate_kernel_dir() {
 
     let mm = get_or_create_child(&kernel, "mm");
     populate_thp_dir(&mm);
+    hugetlb::populate(&mm);
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────
@@ -3781,6 +3783,7 @@ pub fn populate_numa_nodes() {
 fn populate_numa_node(node_dir: &Arc<Kobject>, node: u32) -> Arc<Kobject> {
     let name = format!("node{}", node);
     let kobj = get_or_create_child(node_dir, &name);
+    hugetlb::populate_node(&kobj, node);
 
     kobject_add_attr(&kobj, "distance", move || {
         let online = narf_memory::online_node_mask();

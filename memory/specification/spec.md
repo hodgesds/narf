@@ -509,6 +509,39 @@ pub fn alloc_hugepages_with(
 ) -> Result<Vec<HugeFrame>, HugeAllocError>;
 // Exported from the `hugepage` module.
 pub fn node_stats(node: usize) -> HugeNodeStats;
+/// Takes pages against a reservation made with `hugetlb::reserve_pages`.
+pub fn alloc_reserved_hugepages_with(
+    size: HugeSize,
+    policies: &[Mempolicy],
+    local: usize,
+) -> Result<Vec<HugeFrame>, HugeAllocError>;
+```
+
+The pool is Linux's hugetlb `hstate` per size: `nr`/`free`/`resv`/`surplus`
+counts (global and per node) and `nr_overcommit`. Unreserved allocations
+leave `resv` pages free and never overcommit. `hugetlb` resizes it at runtime
+(`mm/hugetlb.c` semantics): fresh 2 MiB pages are order-9 buddy blocks, fresh
+1 GiB pages are fully free aligned ranges pulled out of the buddy
+(`reserve_frame_range`); released pages go back to their source (boot-carved
+pages via `frame::release_reserved_range`, Linux `free_reserved_area`).
+Pages injected after boot through `reserve_from_regions` never leave the pool.
+
+```rust
+// `hugetlb` module.
+pub fn hstates() -> Vec<HugeSize>;            // 2 MiB; 1 GiB with GBPAGES/arm64
+pub fn hstate_stats(size: HugeSize) -> HstateStats;
+pub fn hstate_node_stats(size: HugeSize, node: usize) -> HstateNodeStats;
+/// `set_max_huge_pages`: grow with fresh pages, shrink by releasing free
+/// pages and turning in-use ones surplus. `nid` = node-specific count.
+pub fn set_max_huge_pages(size: HugeSize, count: u64, nid: Option<usize>,
+                          nodes_allowed: u64) -> Result<(), HugeTlbError>;
+pub fn set_nr_overcommit(size: HugeSize, v: u64) -> Result<(), HugeTlbError>;
+/// `hugetlb_acct_memory(±delta)`; reserving gathers surplus pages up to
+/// `nr_overcommit`. `mmap(MAP_HUGETLB)` reserves, then takes the pages.
+pub fn reserve_pages(size: HugeSize, delta: usize) -> Result<(), HugeAllocError>;
+pub fn unreserve_pages(size: HugeSize, delta: usize);
+pub fn demote(size: HugeSize, count: u64, nid: Option<usize>) -> Result<u64, HugeTlbError>;
+pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempolicy
 
 pub struct HugeRegion {
     pub base: VirtAddr,
@@ -2707,7 +2740,9 @@ breakdown. Modules in tree:
 - `heap.rs` — hybrid bootstrap-bump → slab `#[global_allocator]`,
   `BOOTSTRAP_CAPACITY = 8 << 20`.
 - `hugepage.rs` — boot-reserved, protected-range-aware, per-NUMA-node 2 MiB /
-  1 GiB pools (cmdline `hugepages_2m=N` / `hugepages_1g=N`), no buddy fallback.
+  1 GiB pools (cmdline `hugepages_2m=N` / `hugepages_1g=N`) with hstate
+  accounting; `hugetlb.rs` resizes them at runtime (buddy-backed growth,
+  surplus/overcommit, reservations, 1 GiB → 2 MiB demotion).
 - `atomic_pool.rs` — driver-side `AtomicPool<T>` fixed-capacity
   pool for IRQ-critical paths that can't tolerate even
   `try_alloc_atomic` failure.

@@ -30,14 +30,14 @@
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
 //!   - `max_map_count`    — enforced by the address-space region-count check.
 //!   - `panic_on_oom`     — checked by the OOM handler stub.
+//!   - `nr_hugepages`, `nr_hugepages_mempolicy`, `nr_overcommit_hugepages`
+//!     — the default hstate's pool (`narf_memory::hugetlb`).
 //!
 //! Everything else stores the written integer in an `AtomicU64` so
 //! tooling that writes then reads (e.g. `sysctl -w swappiness=10`) sees
 //! a consistent value.
 //!
 //! # Deferred
-//!   - Transparent-hugepage knobs (`/proc/sys/vm/nr_hugepages`, etc.)
-//!     require a THP allocator — not yet implemented.
 //!   - Memory-cgroup per-cgroup sysctls (`memory.limit_in_bytes`, etc.)
 //!     are a cgroup subsystem concern, not `/proc/sys/vm`.
 //!
@@ -71,7 +71,6 @@ static DIRTY_WRITEBACK_CENTISECS: AtomicU64 = AtomicU64::new(500);
 static OVERCOMMIT_RATIO: AtomicU64 = AtomicU64::new(50);
 static OVERCOMMIT_KBYTES: AtomicU64 = AtomicU64::new(0);
 static MAX_MAP_COUNT: AtomicU64 = AtomicU64::new(65530);
-static NR_OVERCOMMIT_HUGEPAGES: AtomicU64 = AtomicU64::new(0);
 static PANIC_ON_OOM: AtomicU64 = AtomicU64::new(0);
 
 // ── Parse helpers ────────────────────────────────────────────────
@@ -99,6 +98,32 @@ fn read_u64(cell: &AtomicU64) -> String {
 /// Render a computed (non-atomic) `u64` for a wired key's `read`.
 fn read_val(v: u64) -> String {
     alloc::format!("{}\n", v)
+}
+
+// ── hugetlb (default hstate) ─────────────────────────────────────
+
+fn hugetlb_default() -> narf_memory::hugetlb::HstateStats {
+    narf_memory::hugetlb::hstate_stats(narf_memory::hugetlb::DEFAULT_HSTATE)
+}
+
+/// `hugetlb_sysctl_handler_common(obey_mempolicy, ..)` on a write.
+fn hugetlb_resize(s: &str, obey_mempolicy: bool) -> Result<(), FsError> {
+    let count = parse_u64(s)?;
+    let nodes = if obey_mempolicy {
+        narf_memory::hugetlb::mempolicy_nodes()
+    } else {
+        narf_memory::hugetlb::memory_nodes()
+    };
+    narf_memory::hugetlb::set_max_huge_pages(
+        narf_memory::hugetlb::DEFAULT_HSTATE,
+        count,
+        None,
+        nodes,
+    )
+    .map_err(|e| match e {
+        narf_memory::hugetlb::HugeTlbError::NoMemory => FsError::OutOfMemory,
+        _ => FsError::InvalidData,
+    })
 }
 
 // ── drop_caches trigger ──────────────────────────────────────────
@@ -323,15 +348,30 @@ pub fn register_all() {
         perms: 0o200,
     });
 
-    // nr_overcommit_hugepages: default 0; THP not yet implemented.
-    // Accept writes silently so tooling that probes this key doesn't error.
+    // nr_hugepages / nr_hugepages_mempolicy / nr_overcommit_hugepages: WIRED
+    // to the default (2 MiB) hstate. Reads report `max_huge_pages` and
+    // `nr_overcommit_huge_pages`; writes resize the pool. Linux ref:
+    // `mm/hugetlb_sysctl.c` `hugetlb_sysctl_handler_common`,
+    // `hugetlb_overcommit_handler`.
+    register_sysctl(SysctlEntry {
+        path: "vm/nr_hugepages",
+        read: || read_val(hugetlb_default().max_huge_pages as u64),
+        write: Some(|s| hugetlb_resize(s, false)),
+        perms: 0o644,
+    });
+    register_sysctl(SysctlEntry {
+        path: "vm/nr_hugepages_mempolicy",
+        read: || read_val(hugetlb_default().max_huge_pages as u64),
+        write: Some(|s| hugetlb_resize(s, true)),
+        perms: 0o644,
+    });
     register_sysctl(SysctlEntry {
         path: "vm/nr_overcommit_hugepages",
-        read: || read_u64(&NR_OVERCOMMIT_HUGEPAGES),
+        read: || read_val(hugetlb_default().overcommit as u64),
         write: Some(|s| {
             let v = parse_u64(s)?;
-            NR_OVERCOMMIT_HUGEPAGES.store(v, Ordering::Relaxed);
-            Ok(())
+            narf_memory::hugetlb::set_nr_overcommit(narf_memory::hugetlb::DEFAULT_HSTATE, v)
+                .map_err(|_| FsError::InvalidData)
         }),
         perms: 0o644,
     });

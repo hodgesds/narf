@@ -2847,6 +2847,16 @@ from the TPM sysfs bridge, serves the class-device node's bytes, and exists
 only while the measurement log is non-empty. There is no `ima/`: NARF keeps no
 IMA runtime measurement list.
 
+`/sys/kernel/mm/hugepages/hugepages-<kB>kB/` (and the per-node
+`nodeN/hugepages/`) project `narf_memory::hugetlb`'s pools (`sysfs::hugetlb`,
+`mm/hugetlb_sysfs.c`): `nr_hugepages`, `nr_hugepages_mempolicy` and
+`nr_overcommit_hugepages` (0644, `"%lu\n"`, writes resize the pool),
+`free_hugepages`, `resv_hugepages`, `surplus_hugepages` (0444); a size that
+demotes (1 GiB) adds `demote_size` (`"2048kB\n"`) and write-only `demote`.
+`/proc/sys/vm/nr_hugepages{,_mempolicy}` and `nr_overcommit_hugepages` act on
+the 2 MiB hstate, and `/proc/meminfo` carries `HugePages_*`, `Hugepagesize`
+and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
+
 Efivarfs exposes firmware variables as
 `VariableName-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Each regular file has
 mode 0644 and its byte stream begins with the little-endian four-byte EFI

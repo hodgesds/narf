@@ -3918,6 +3918,71 @@ pub fn free_movable_range(base: PhysAddr, count: u64) {
     account_freed_frames(node, freed);
 }
 
+/// Whether `init_from_map` has published the buddy. Boot-time carvers (the
+/// hugepage pool) use it to tell their one pre-buddy call from later ones.
+pub(crate) fn allocator_initialised() -> bool {
+    ALLOC.initialised.load(Ordering::Acquire)
+}
+
+/// Hand a range that `init_from_map` excluded as reserved (a boot-carved
+/// hugepage) to the buddy: Linux `mm/page_alloc.c::free_reserved_area`. The
+/// range moves from `Reserved` to managed RAM — `MemTotal` already counts it.
+///
+/// Each naturally aligned block goes through the checked free, so a frame the
+/// buddy already lists or another owner holds is refused rather than listed
+/// twice. Returns whether every frame was released; a partial release keeps
+/// the accounting of what was released.
+pub(crate) fn release_reserved_range(base: PhysAddr, len: u64) -> bool {
+    if len == 0 || base.raw() & (PAGE_SIZE - 1) != 0 || len & (PAGE_SIZE - 1) != 0 {
+        return false;
+    }
+    if !ALLOC.initialised.load(Ordering::Acquire) || base.raw() < LOW_RESERVED_BYTES {
+        return false;
+    }
+    let first_frame = base.raw() >> PAGE_SHIFT;
+    let count = len >> PAGE_SHIFT;
+    let zone = buddy::Zone::of_frame(first_frame);
+    if buddy::Zone::of_frame(first_frame + count - 1) != zone {
+        return false;
+    }
+    // Words for every frame first: this allocates, so no zone lock is held.
+    let (covered, _) = cover_frames_with_state(first_frame, count, None);
+    if !covered {
+        return false;
+    }
+    let node = phys_to_node(base.raw());
+    let zone_idx = if ALLOC.numa_aware.load(Ordering::Acquire) {
+        node
+    } else {
+        0
+    };
+    let mut freed = 0usize;
+    let mut next = first_frame;
+    let end = first_frame + count;
+    while next < end {
+        let mut order = MAX_ORDER;
+        while order > 0 && (next & ((1u64 << order) - 1) != 0 || next + (1u64 << order) > end) {
+            order -= 1;
+        }
+        let mut guard = lock_zone(zone_idx, zone);
+        match guard.try_free_checked(next, order, buddy::MigrateType::Movable) {
+            Ok(()) => freed += 1usize << order,
+            Err(refusal) => note_refused_free(next, order, refusal),
+        }
+        drop(guard);
+        next += 1u64 << order;
+    }
+    account_freed_frames(zone_idx, freed);
+    ALLOC.node_total_frames[zone_idx].fetch_add(freed, Ordering::Relaxed);
+    ALLOC.node_total_frames_zoned[zone_idx][zone.index()].fetch_add(freed, Ordering::Relaxed);
+    let _ = ALLOC
+        .reserved_frames
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |r| {
+            Some(r.saturating_sub(freed))
+        });
+    freed as u64 == count
+}
+
 /// Return a vector of independently owned base frames through the installed
 /// allocator. Alternative allocators inherit the scalar default; the buddy
 /// implementation batches COW-refcount shard acquisition before returning
