@@ -911,6 +911,11 @@ duplicate descriptor keeps the watch live after the original descriptor
 closes, and final close invalidates the watch without the epoll instance
 artificially retaining the file. `EPOLLERR` and `EPOLLHUP` are delivered
 regardless of the registered interest mask, matching Linux epoll semantics.
+A connected stream socket registered with an interest naming neither
+direction (`events` of 0, or `EPOLLET` alone) still arms its receive ring's
+durable cell for the hangup, as Linux `ep_insert` installs the poll hook
+whatever the mask, so the peer's close is queued on the ready list and the
+registration does not move the instance onto the polled fallback path.
 Each durable interest owns an intrusive ready-list node with four states:
 idle, queued, polling, and pending. Dequeue transfers one occurrence to exactly
 one collector; a provider callback racing the unlocked poll records pending and

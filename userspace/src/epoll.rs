@@ -4628,4 +4628,79 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/epoll", smoke_epoll_wait_detaches_before_copy_out);
+
+    /// Xorg adds every client socket with `events = 0` and then modifies the
+    /// registration to the events it wants; muting a client
+    /// (`IgnoreClient`, `XGrabServer`) modifies it to `EPOLLET` alone. Linux
+    /// `ep_insert` hooks the socket's wait queue whatever the mask and
+    /// `do_epoll_ctl` always adds EPOLLERR | EPOLLHUP, so the peer's close
+    /// still queues the item and wakes the waiter with EPOLLHUP. NARF armed
+    /// no readiness cell for an interest naming neither direction: the
+    /// registration fell into the polled fallback set, which took the whole
+    /// instance off the durable wake path and left the hangup to the generic
+    /// I/O waiter.
+    fn smoke_epoll_directionless_socket_interest_waits_for_hangup() -> TestResult {
+        const ADDED: i32 = 11;
+        const MUTED: i32 = 12;
+        __test_reset();
+        for w in &TEST_WOKE {
+            w.store(false, Ordering::Relaxed);
+        }
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        let (added_peer, added) = crate::socket::SocketFile::unix_stream_pair();
+        let (muted_peer, muted) = crate::socket::SocketFile::unix_stream_pair();
+        let added_ops = added.clone() as Arc<dyn FileOps>;
+        let muted_ops = muted.clone() as Arc<dyn FileOps>;
+        if !ep.ctl_add(ADDED, &added_ops, 0, 0, 0xA, &ep_ops)
+            || !ep.ctl_add(MUTED, &muted_ops, 0, EPOLLIN | EPOLLET, 0xB, &ep_ops)
+        {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        if ep.ctl_mod(MUTED, &muted_ops, EPOLLET, 0xB, &ep_ops) != CtlModOutcome::Applied {
+            return TestResult::Fail("CTL_MOD to EPOLLET alone failed");
+        }
+        if !ep.ready.lock().always_poll.is_empty() || !ep.wakes_only_through_ready_list() {
+            return TestResult::Fail(
+                "a socket registered without IN or OUT fell back to the polled set",
+            );
+        }
+        if !ep.collect_ready(TASK, 4).is_empty() {
+            return TestResult::Fail("connected sockets with open peers were reported ready");
+        }
+
+        let node = EpollWaitNode::new();
+        ep.set_parked_waker(&node, &ep_ops, &test_waker(0));
+        drop(added_peer);
+        let added_woke = TEST_WOKE[0].load(Ordering::Relaxed);
+        let added_events: Vec<(u32, u64)> = ep.collect_ready(TASK, 4).iter().copied().collect();
+
+        ep.set_parked_waker(&node, &ep_ops, &test_waker(1));
+        drop(muted_peer);
+        let muted_woke = TEST_WOKE[1].load(Ordering::Relaxed);
+        let after: Vec<(u32, u64)> = ep.collect_ready(TASK, 4).iter().copied().collect();
+        ep.disarm_wait_node(&node);
+        __test_reset();
+
+        if !added_woke {
+            return TestResult::Fail(
+                "the peer's close did not wake a waiter for an events=0 socket",
+            );
+        }
+        if added_events != [(EPOLLHUP, 0xA)] {
+            return TestResult::Fail("an events=0 socket's peer close was not EPOLLHUP alone");
+        }
+        if !muted_woke {
+            return TestResult::Fail("the peer's close did not wake a waiter for a muted socket");
+        }
+        // The events=0 registration is level-triggered and stays hung up.
+        if !after.contains(&(EPOLLHUP, 0xB)) || !after.contains(&(EPOLLHUP, 0xA)) {
+            return TestResult::Fail("a muted socket's peer close was not delivered as EPOLLHUP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_directionless_socket_interest_waits_for_hangup
+    );
 }
