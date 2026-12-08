@@ -48,6 +48,7 @@ pub mod pci_firmware;
 pub mod pci_pm;
 pub mod pci_wake;
 pub mod pcie_aspm_param;
+pub mod pm_sync;
 pub mod psci;
 pub mod resume;
 pub mod runtime_pm;

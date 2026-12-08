@@ -111,6 +111,9 @@ pub enum HibernateError {
     AuthorityRevoked,
     /// Another sleep transition is in progress.
     Busy,
+    /// A wakeup event arrived while the filesystems were synced
+    /// (`pm_sleep_fs_sync`'s `-EBUSY`).
+    WakeupPending,
     /// Not running on the boot CPU, which the restore resumes on.
     NotBootCpu,
     /// This secondary CPU would not park between polls.
@@ -171,6 +174,12 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     let file = image_file::prepare(&image_path(), image_len)
         .await
         .map_err(HibernateError::ImageFile)?;
+    // `pm_sleep_fs_sync()`, unconditionally for hibernation (Linux does
+    // not consult `sync_on_suspend` here), the image file's own metadata
+    // included.
+    crate::pm_sync::pm_sleep_fs_sync()
+        .await
+        .map_err(|()| HibernateError::WakeupPending)?;
 
     freezer::freeze_processes()
         .await

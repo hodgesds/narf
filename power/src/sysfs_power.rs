@@ -11,15 +11,14 @@
 //! | `disk` (rw) | [`crate::system::current_hibernation_mode`] |
 //! | `resume`, `resume_offset` (rw) | `narf.resume=` / `narf.resume_offset=`, or the last write |
 //! | `image_size`, `reserved_size` (rw) | [`crate::hibernate::snapshot`]'s sizing |
+//! | `pm_async`, `sync_on_suspend` (rw) | [`crate::pm_sync`] |
 //! | `wakeup_count` (rw) | [`narf_bus::wakeup_count`] |
 //! | `pm_freeze_timeout` (rw) | [`crate::freezer::freeze_timeout_msecs`] |
 //! | `pm_wakeup_irq` (ro) | [`narf_interrupts::wake::last_wakeup`] |
 //! | `suspend_stats/*` (ro) | [`crate::suspend_stats`] |
 //!
-//! Not offered, because nothing in NARF backs them:
-//! `pm_async` (the device fan-out has no asynchronous mode to turn off),
-//! `sync_on_suspend` (suspend does not sync filesystems), and the
-//! debug knobs (`pm_test`, `pm_print_times`, `pm_debug_messages`).
+//! Not offered, because nothing in NARF backs them: the debug knobs
+//! (`pm_test`, `pm_print_times`, `pm_debug_messages`).
 //!
 //! Access control is the files' root-owned 0644 mode, as for `state`.
 
@@ -55,6 +54,13 @@ pub fn populate(power: &Arc<Kobject>) {
         "reserved_size",
         reserved_size_show,
         reserved_size_store,
+    );
+    kobject_add_writable_attr(power, "pm_async", pm_async_show, pm_async_store);
+    kobject_add_writable_attr(
+        power,
+        "sync_on_suspend",
+        sync_on_suspend_show,
+        sync_on_suspend_store,
     );
     kobject_add_writable_attr(power, "wakeup_count", wakeup_count_show, wakeup_count_store);
     narf_filesystem::sysfs::attr_wait::kobject_set_attr_wait(
@@ -341,6 +347,41 @@ fn reserved_size_show() -> String {
 fn reserved_size_store(data: &[u8]) -> Result<(), FsError> {
     let size = scan_ulong(data).ok_or(FsError::InvalidData)?;
     crate::hibernate::snapshot::set_reserved_size(size);
+    Ok(())
+}
+
+// ── pm_async / sync_on_suspend ─────────────────────────────────────
+
+/// `kstrtoul(buf, 10, &val)` with `val > 1` refused: the 0/1 switches.
+fn parse_switch(data: &[u8]) -> Result<u32, FsError> {
+    let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
+    match narf_filesystem::fsopts::kstrtou64(text, 10) {
+        Some(v @ 0..=1) => Ok(v as u32),
+        _ => Err(FsError::InvalidData),
+    }
+}
+
+/// `kernel/power/main.c::pm_async_show`.
+fn pm_async_show() -> String {
+    format!("{}\n", crate::pm_sync::pm_async_enabled())
+}
+
+/// `kernel/power/main.c::pm_async_store` (see the LINUX-GAP at
+/// [`crate::pm_sync::pm_async_enabled`]).
+fn pm_async_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_sync::set_pm_async(parse_switch(data)?);
+    Ok(())
+}
+
+/// `kernel/power/main.c::sync_on_suspend_show`.
+fn sync_on_suspend_show() -> String {
+    format!("{}\n", u8::from(crate::pm_sync::sync_on_suspend_enabled()))
+}
+
+/// `kernel/power/main.c::sync_on_suspend_store`: whether suspend runs
+/// [`crate::pm_sync::pm_sleep_fs_sync`] first.
+fn sync_on_suspend_store(data: &[u8]) -> Result<(), FsError> {
+    crate::pm_sync::set_sync_on_suspend(parse_switch(data)? == 1);
     Ok(())
 }
 

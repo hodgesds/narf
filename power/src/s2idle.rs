@@ -416,6 +416,14 @@ async fn suspend_to_idle_async_entry(
 ) -> Result<(), SuspendError> {
     cap.invoke(NoopOp)?;
     suspend::claim_suspend_transition()?;
+    // enter_state: `sync_on_suspend` (after `s2idle_begin`, before the
+    // prepare), as for S3.
+    if crate::pm_sync::sync_on_suspend_enabled()
+        && crate::pm_sync::pm_sleep_fs_sync().await.is_err()
+    {
+        suspend::set_phase(SuspendPhase::Idle);
+        return Err(SuspendError::Aborted);
+    }
 
     let transition =
         crate::system_pm::prepare_async_system_pm_for(crate::system_pm::SystemSleepState::S0Idle)

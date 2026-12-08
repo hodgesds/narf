@@ -85,11 +85,11 @@ pub use early_blk::{EarlyBlkError, EarlyTransport, PolledBlkReader};
 pub use entropy::{HwKeyEntropy, KeyEntropy};
 pub use format::{BlockStore, ImageClaims, ImageSource, ImageStore, PolicyLevel, RecordedPolicy};
 pub use hooks::{
-    decode_hook_region, encode_hook_region, register_suspend_state_hook, registered_hooks,
-    run_unseal_fanout, suspend_state_hook_count, unseal_registered, BlobOutcome, BlobRef, HookBlob,
-    SealCtx, SealError, SealFanoutFailure, SealFanoutReport, SealMode, SealedHook,
-    SuspendStateHook, UnsealCtx, UnsealEntry, UnsealFanoutError, UnsealFanoutReport, UnsealOutcome,
-    __reset_hooks_for_test, MAX_HOOK_STATE_LEN,
+    __reset_hooks_for_test, decode_hook_region, encode_hook_region, register_suspend_state_hook,
+    registered_hooks, run_unseal_fanout, suspend_state_hook_count, unseal_registered, BlobOutcome,
+    BlobRef, HookBlob, SealCtx, SealError, SealFanoutFailure, SealFanoutReport, SealMode,
+    SealedHook, SuspendStateHook, UnsealCtx, UnsealEntry, UnsealFanoutError, UnsealFanoutReport,
+    UnsealOutcome, MAX_HOOK_STATE_LEN,
 };
 pub use image::{
     derive_hook_anchor_key, derive_hook_key, open_with_sms, parse_claims, OpenedImage, TrustedImage,

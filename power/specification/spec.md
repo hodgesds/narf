@@ -850,12 +850,20 @@ LOW_POWER_S0), `image_size` / `reserved_size` (`%lu`; defaults two fifths
 of `MemTotal` and 1 MiB; `hibernate::snapshot::preallocate` shrinks every
 registered shrinker until the image fits `max_size` — half of the memory
 less `PAGES_FOR_IO` and twice the reserve — and on towards `image_size`, not
-below `minimum_image_size`; the reserve also widens the copy margin). Not
-offered for want of backing: `pm_async`, `sync_on_suspend`, `pm_test`.
+below `minimum_image_size`; the reserve also widens the copy margin),
+`sync_on_suspend` (`pm_sync::pm_sleep_fs_sync`: one `sync_all` task, the
+`pm_fs_sync_work`, waited for with a pending-wakeup check every 5 jiffies,
+`-EBUSY` → `Aborted`; run by `suspend_async` / `suspend_to_idle_async` when
+set and by `hibernate` always) and `pm_async` (stored, `pm_async=off`;
+no device opts into async suspend: the registry has no parent/child links
+to order concurrent callbacks by). Not offered for want of backing:
+`pm_test`.
 
 ```rust
 pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
 pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
+pub async fn pm_sync::pm_sleep_fs_sync() -> Result<(), ()>;  pub fn pm_sync::{sync_on_suspend_enabled, pm_async_enabled};
+pub fn hibernate::snapshot::{image_size, reserved_size, set_image_size, set_reserved_size, image_target};
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
 pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);
 ```

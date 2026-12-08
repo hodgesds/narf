@@ -284,6 +284,51 @@ kernel_test_in!(
     smoke_sysfs_power_image_and_reserved_size
 );
 
+/// `pm_async` / `sync_on_suspend` (`kernel/power/main.c`): `%d\n`, and
+/// `kstrtoul(buf, 10)` with anything above 1 refused.
+fn smoke_sysfs_power_pm_async_and_sync_on_suspend() -> TestResult {
+    let power = fresh_power();
+    let (pm_async, sync) = (
+        crate::pm_sync::pm_async_enabled(),
+        crate::pm_sync::sync_on_suspend_enabled(),
+    );
+    let r = (|| {
+        if power.attr_show("pm_async") != Some(alloc::format!("{pm_async}\n"))
+            || power.attr_show("sync_on_suspend") != Some(alloc::format!("{}\n", u8::from(sync)))
+        {
+            return Err("pm_async / sync_on_suspend must show %d\\n");
+        }
+        for file in ["pm_async", "sync_on_suspend"] {
+            if power.attr_store(file, b"0\n") != Some(Ok(()))
+                || power.attr_show(file).as_deref() != Some("0\n")
+                || power.attr_store(file, b"+1") != Some(Ok(()))
+                || power.attr_show(file).as_deref() != Some("1\n")
+            {
+                return Err("a 0 / 1 write must be stored");
+            }
+            for bad in [&b"2"[..], &b"-1"[..], &b"0x1"[..], &b"1 "[..], &b""[..]] {
+                if power.attr_store(file, bad) != Some(Err(FsError::InvalidData)) {
+                    return Err("anything but kstrtoul's 0 or 1 must be EINVAL");
+                }
+            }
+        }
+        if !crate::pm_sync::sync_on_suspend_enabled() || crate::pm_sync::pm_async_enabled() != 1 {
+            return Err("the writes must reach the switches");
+        }
+        Ok(())
+    })();
+    crate::pm_sync::set_pm_async(pm_async);
+    crate::pm_sync::set_sync_on_suspend(sync);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_pm_async_and_sync_on_suspend
+);
+
 fn smoke_sysfs_power_wakeup_count_round_trip() -> TestResult {
     let power = fresh_power();
     let was_armed = narf_bus::wakeup::events_check_enabled();
