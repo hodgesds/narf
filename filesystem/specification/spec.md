@@ -387,8 +387,12 @@ bootloader_launch,exitbootservice_start,exitbootservice_end}_ns`,
 `suspend/{suspend_start,suspend_end}_ns` and `resume/{resume_count,
 resume_prev_ns,resume_avg_ns}` ("%llu\n" / "%u\n"), read live; any malformed
 entry, subtable or record (or, on x86_64, an address above the CPUID
-physical width) publishes no `fpdt/` at all. The source is kept and
-republished by the `acpi-tables` provider. `/sys/firmware/acpi/interrupts/` is published by
+physical width) publishes no `fpdt/` at all. `bgrt/` (Linux
+`drivers/acpi/bgrt.c`) is published for the BGRT `narf_boot::bgrt::accepted()`
+kept: `version`, `status`, `type`, `xoffset`, `yoffset` ("%d\n" of the table
+fields) and `image` (0444, the BMP, sized by its header), unless the image
+cannot be read. The source is kept and republished by the `acpi-tables`
+provider. `/sys/firmware/acpi/interrupts/` is published by
 `narf_drivers_platform::acpi_interrupts` once the SCI handler is installed
 (`acpi_irq_stats_init`): `gpe%02X` per FADT GPE, `ff_pmtimer`,
 `ff_gbl_lock`, `ff_pwr_btn`, `ff_slp_btn`, `ff_rt_clk`, `gpe_all`, `sci`,

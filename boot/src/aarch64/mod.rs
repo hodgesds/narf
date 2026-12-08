@@ -429,6 +429,24 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
                 crate::esrt::record_reserved(lo, hi);
             }
         }
+        // efi_bgrt_init → efi_mem_reserve: the boot logo too. Published only
+        // when kept (or empty).
+        let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+        if let Some(bgrt) = crate::bgrt::from_handoff(&read) {
+            match bgrt.reservation() {
+                None => crate::bgrt::record_accepted(bgrt),
+                Some((lo, hi)) => {
+                    if reservation_len + usize::from(initramfs.is_some()) < reservations.len() {
+                        reservations[reservation_len] = Reservation {
+                            addr: lo,
+                            size: hi - lo,
+                        };
+                        reservation_len += 1;
+                        crate::bgrt::record_accepted(bgrt);
+                    }
+                }
+            }
+        }
         if let Some(initrd) = initramfs {
             if reservation_len == reservations.len() {
                 return Err(BootError::MemoryMapTooLarge);

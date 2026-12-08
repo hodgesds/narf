@@ -178,6 +178,15 @@ returns a copy of the bootloader map with the range split out as `Kernel`
 the DTB and initrd reservations. `reserved()` reports the range. The ESRT is
 optional: a table that fails the checks, or a map with no room, is skipped.
 
+`narf_boot::bgrt::{find, accepted}` does the same for the ACPI BGRT
+(`efi_bgrt_init`): the RSDP from the EFI configuration table, the first
+BGRT in its XSDT (RSDT for a revision 1 RSDP), at least 56 bytes, version
+0 or 1, image type 0, a non-null image in boot-services data (and inside
+that descriptor) or ACPI reclaim memory, and a `BM` header giving the image
+size. The page-rounded image is kept out of usable RAM like the ESRT, and
+`accepted()` returns the table only when it was (or the image is empty),
+for `/sys/firmware/acpi/bgrt/`.
+
 **Handoff validation checks (binding):**
 
 1. Every retained memory-map region is non-empty, its end address does

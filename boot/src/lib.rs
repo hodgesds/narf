@@ -20,6 +20,7 @@
 #![deny(missing_debug_implementations)]
 
 pub mod args;
+pub mod bgrt;
 pub mod dtb_crc;
 pub mod esrt;
 pub mod firmware;

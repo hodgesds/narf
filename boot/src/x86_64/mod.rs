@@ -32,12 +32,19 @@ static mut MEMORY_MAP_LEN: usize = 0;
 /// (the multiboot2 mmap / PVH memmap `type`), for `/sys/firmware/memmap`.
 static mut MEMORY_MAP_TYPES: [u32; MAX_MEM_REGIONS] = [0; MAX_MEM_REGIONS];
 /// The map handed to `frame/` when the handoff kept firmware data out of
-/// usable RAM ([`crate::esrt`]); `MEMORY_MAP` keeps the bootloader's view.
+/// usable RAM ([`crate::esrt`], [`crate::bgrt`]); `MEMORY_MAP` keeps the
+/// bootloader's view. Each kept range splits at most one region in three.
 static mut KERNEL_MAP: [MemRegion; MAX_MEM_REGIONS + 2] = [MemRegion {
     start: PhysAddr::new(0),
     len: 0,
     kind: MemRegionKind::Reserved,
 }; MAX_MEM_REGIONS + 2];
+/// The map after the BGRT image is carved out of [`KERNEL_MAP`]'s.
+static mut KERNEL_MAP_BGRT: [MemRegion; MAX_MEM_REGIONS + 4] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 4];
 
 /// One entry of the bootloader's memory map with its raw E820 type
 /// (1 RAM, 2 reserved, 3 ACPI, 4 NVS, 5 unusable, 7 pmem, 12 legacy pram,
@@ -234,6 +241,8 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // efi_esrt_init → efi_mem_reserve: an ESRT in boot-services data
     // stays out of the allocator.
     let regions = reserve_esrt(regions);
+    // efi_bgrt_init → efi_mem_reserve: the boot logo too.
+    let regions = reserve_bgrt(regions);
 
     Ok(BootInfo {
         memory_map: regions,
@@ -273,6 +282,34 @@ fn reserve_esrt(regions: &'static [MemRegion]) -> &'static [MemRegion] {
         return regions;
     }
     crate::esrt::record_reserved(lo, hi);
+    carved
+}
+
+/// `regions` with the BGRT image's page-rounded range carved out of usable
+/// RAM, as [`reserve_esrt`] does for the ESRT. The BGRT is published only
+/// when its image was kept (or needs no keeping: an empty image, or ACPI
+/// reclaim memory, which is never usable RAM).
+fn reserve_bgrt(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let Some(bgrt) = crate::bgrt::from_handoff(&read) else {
+        return regions;
+    };
+    let Some((lo, hi)) = bgrt.reservation() else {
+        crate::bgrt::record_accepted(bgrt);
+        return regions;
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP_BGRT is written only here,
+    // before the returned slice is handed out.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP_BGRT) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return regions;
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return regions;
+    }
+    crate::bgrt::record_accepted(bgrt);
     carved
 }
 
