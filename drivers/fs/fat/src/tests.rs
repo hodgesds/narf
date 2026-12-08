@@ -2011,7 +2011,7 @@ fn smoke_fat_batched_file_write() -> TestResult {
         let writes = device.writes.lock().clone();
         if refusal == Some(BlockError::IOError) {
             if !matches!(result, Some(Err(FsError::Io(BlockError::IOError))))
-                || writes.as_slice() != [(4, 1, true), (5, 3, true)]
+                || writes.as_slice() != [(4, 1, false), (5, 3, false)]
             {
                 return TestResult::Fail("grouped write hid or retried a media error");
             }
@@ -2020,20 +2020,22 @@ fn smoke_fat_batched_file_write() -> TestResult {
         if !matches!(result, Some(Ok(4090))) || device.snapshot() != expected {
             return TestResult::Fail("grouped write damaged data, a partial edge or a gap");
         }
+        // No FUA: data writes are ordinary cached writes; fsync's device
+        // flush makes them durable (`fat_file_fsync`).
         let expected_writes: &[(u64, u32, bool)] = if refusal.is_some() {
             &[
-                (4, 1, true),
-                (5, 3, true),
-                (5, 1, true),
-                (6, 1, true),
-                (7, 1, true),
-                (12, 1, true),
-                (13, 1, true),
-                (14, 1, true),
-                (15, 1, true),
+                (4, 1, false),
+                (5, 3, false),
+                (5, 1, false),
+                (6, 1, false),
+                (7, 1, false),
+                (12, 1, false),
+                (13, 1, false),
+                (14, 1, false),
+                (15, 1, false),
             ]
         } else {
-            &[(4, 1, true), (5, 3, true), (12, 3, true), (15, 1, true)]
+            &[(4, 1, false), (5, 3, false), (12, 3, false), (15, 1, false)]
         };
         if writes.as_slice() != expected_writes {
             return TestResult::Fail("incorrect FAT write grouping, FUA or fallback");
@@ -2343,3 +2345,8 @@ fn smoke_fat_single_partial_sector_write() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/fat", smoke_fat_single_partial_sector_write);
+
+// ── Device-request reproducers (Linux FAT I/O parity) ───────────────
+
+#[path = "tests_io.rs"]
+mod io;
