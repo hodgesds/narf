@@ -112,6 +112,7 @@ pub mod cmd_ring;
 pub mod dcbaa;
 pub mod enumerate;
 pub mod event_ring;
+pub mod ext_caps;
 pub mod op;
 pub mod probe;
 pub mod scratchpad;
@@ -7337,6 +7338,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             xhci_resume_handler,
         );
     }
+    // xhci_ext_cap_init: devices behind vendor extended capabilities.
+    ext_caps::ext_cap_init(&device, &controller);
     if let Some(hook) = hook {
         hook(controller);
     }

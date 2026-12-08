@@ -43,6 +43,7 @@ pub mod msc;
 pub mod ohci;
 pub mod r8152;
 pub mod rndis;
+pub mod roles;
 pub mod serial;
 mod supervisor_wait;
 pub mod uac;

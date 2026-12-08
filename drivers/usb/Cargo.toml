@@ -37,6 +37,9 @@ narf-drivers-video = { path = "../video" }
 narf-drivers-fingerprint = { path = "../fingerprint" }
 narf-drivers-sound = { path = "../sound" }
 narf-drivers-leds = { path = "../leds" }
+# USB role switch class (`usb_role`) and firmware nodes, for the Intel xHCI
+# role switch provider.
+narf-drivers-extcon = { path = "../extcon" }
 narf-power        = { path = "../../power" }
 narf-filesystem   = { path = "../../filesystem" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
