@@ -138,7 +138,7 @@ impl CpuIdleCaps {
                     && self.invariant_tsc
                     && matches!(acpi_type, 2 | 3)
             }
-            IdleEntry::Callback(_) => false,
+            IdleEntry::Callback(_) | IdleEntry::PsciSuspend { .. } => false,
         }
     }
 

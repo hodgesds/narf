@@ -51,6 +51,8 @@ pub mod pci_wake;
 pub mod pcie_aspm_param;
 pub mod pm_sync;
 pub mod psci;
+#[cfg(target_arch = "aarch64")]
+pub mod psci_idle;
 pub mod reboot;
 pub mod reboot_sysfs;
 pub mod resume;
@@ -220,6 +222,15 @@ pub fn register_initcalls() {
             let _ = writeln!(
                 narf_console::Writer,
                 "  cpu-idle: menu governor, {} firmware CPU tables",
+                count
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let count = psci_idle::discover(&bootstrap_power_authority()).unwrap_or(0);
+            let _ = writeln!(
+                narf_console::Writer,
+                "  cpu-idle: menu governor, psci_idle states on {} CPUs",
                 count
             );
         }
