@@ -29,8 +29,6 @@
 //!   intel_pstate (no frequency table); the `_PSS` backend never switches
 //!   P-states yet (`_PCT` programming is pending), so it has no
 //!   transitions to count.
-//! - `acpi_cppc/{feedback_ctrs,wraparound_time}`: both read the delivered
-//!   and reference counters of that CPU at read time.
 
 use alloc::format;
 use alloc::string::String;
@@ -326,6 +324,9 @@ const NOMINAL_PERF: usize = 1;
 const LOW_NON_LINEAR_PERF: usize = 2;
 const LOWEST_PERF: usize = 3;
 const GUARANTEED_PERF: usize = 4;
+const CTR_WRAP_TIME: usize = 10;
+const REFERENCE_CTR: usize = 11;
+const DELIVERED_CTR: usize = 12;
 const REFERENCE_PERF: usize = 18;
 const LOWEST_FREQ: usize = 19;
 const NOMINAL_FREQ: usize = 20;
@@ -550,14 +551,98 @@ pub fn perf_caps(cpc: &Cpc, cap1: Option<Cap1>) -> Result<PerfCaps, CppcError> {
     })
 }
 
+/// `struct cppc_perf_fb_ctrs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerfFbCtrs {
+    pub reference: u64,
+    pub delivered: u64,
+    pub wraparound_time: u64,
+}
+
+/// `cpc_ffh_reg_valid` (arch/x86/kernel/acpi/cppc.c).
+fn ffh_reg_valid(reg: &CpcReg) -> bool {
+    reg.address <= u64::from(u32::MAX)
+        && reg.bit_width != 0
+        && reg.bit_width <= 64
+        && reg.bit_offset <= 64 - reg.bit_width
+}
+
+/// Whether [`perf_ctrs`] can read a counter entry: an integer or an FFH
+/// register (`cpc_read_ffh`); an optional one may also be absent.
+fn counter_readable(entry: Option<CpcEntry>, optional: bool) -> bool {
+    match entry {
+        Some(CpcEntry::Integer(_)) => true,
+        Some(CpcEntry::Register(reg)) if reg.space_id == SPACE_FFH => true,
+        Some(e) => optional && !e.supported(),
+        None => optional,
+    }
+}
+
+/// `cpc_read` of a feedback counter on `cpu`: an integer as is, or the
+/// FFH register's field, read on that CPU (`cpc_read_ffh`:
+/// `rdmsrq_safe_on_cpu`, `-EINVAL` for a malformed register).
+fn read_counter(cpu: usize, entry: Option<CpcEntry>) -> Result<u64, FsError> {
+    match entry {
+        Some(CpcEntry::Integer(v)) => Ok(v),
+        Some(CpcEntry::Register(reg)) if reg.space_id == SPACE_FFH => {
+            if !ffh_reg_valid(&reg) {
+                return Err(FsError::InvalidData);
+            }
+            use narf_arch::x86_64::msr::{rdmsr_safe_on_cpu, MsrOnCpuError};
+            use narf_lib::smp_call::CallError;
+            let raw = rdmsr_safe_on_cpu(cpu as u32, reg.address as u32).map_err(|e| match e {
+                MsrOnCpuError::Call(CallError::Offline) => FsError::NoDevice,
+                _ => FsError::Io(narf_block::BlockError::IOError),
+            })?;
+            let width = u32::from(reg.bit_width);
+            let mask = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            Ok((raw >> reg.bit_offset) & mask)
+        }
+        _ => Err(FsError::Unsupported),
+    }
+}
+
+/// `drivers/acpi/cppc_acpi.c::cppc_get_perf_ctrs`: the delivered and
+/// reference counters, then the wraparound time (all ones when the
+/// optional register is unsupported: the counters never wrap); `-EFAULT`
+/// when either counter reads 0.
+pub fn perf_ctrs(cpu: usize, cpc: &Cpc) -> Result<PerfFbCtrs, FsError> {
+    let delivered = read_counter(cpu, cpc.regs[DELIVERED_CTR])?;
+    let reference = read_counter(cpu, cpc.regs[REFERENCE_CTR])?;
+    let wraparound_time = match cpc.regs[CTR_WRAP_TIME].filter(|e| e.supported()) {
+        Some(entry) => read_counter(cpu, Some(entry))?,
+        None => u64::MAX,
+    };
+    if delivered == 0 || reference == 0 {
+        return Err(FsError::BadAddress);
+    }
+    Ok(PerfFbCtrs {
+        reference,
+        delivered,
+        wraparound_time,
+    })
+}
+
 /// One `struct cppc_perf_caps` member.
 type PerfCapsField = fn(&PerfCaps) -> u64;
 
 /// `cpuN/acpi_cppc/` (`cppc_attrs`, `show_cppc_data`: `"%llu\n"`). The
-/// values are static, so they are resolved now; an invalid table reads
-/// `-EFAULT` as Linux's. Nothing is registered when a register cannot be
-/// read here.
-pub fn register_acpi_cppc(cpu_kobj: &Arc<Kobject>, cpc: &Cpc, cap1: Option<Cap1>) -> bool {
+/// capability values are static, so they are resolved now; an invalid
+/// table reads `-EFAULT` as Linux's. Nothing is registered when a register
+/// cannot be read here. `feedback_ctrs` (`"ref:%llu del:%llu\n"`) and
+/// `wraparound_time` sample `cpu`'s counters at each read
+/// ([`perf_ctrs`]); they are left out when a counter is in a space NARF
+/// does not read (PCC, memory, I/O: LINUX-GAP).
+pub fn register_acpi_cppc(
+    cpu_kobj: &Arc<Kobject>,
+    cpu: usize,
+    cpc: &Cpc,
+    cap1: Option<Cap1>,
+) -> bool {
     let caps = match perf_caps(cpc, cap1) {
         Err(CppcError::Unreadable) => return false,
         Err(CppcError::Invalid) => Err(FsError::BadAddress),
@@ -576,6 +661,19 @@ pub fn register_acpi_cppc(cpu_kobj: &Arc<Kobject>, cpc: &Cpc, cap1: Option<Cap1>
     ];
     for (name, field) in fields {
         kobject_add_fallible_attr(&dir, name, move || caps.map(|c| format!("{}\n", field(&c))));
+    }
+    if counter_readable(cpc.regs[DELIVERED_CTR], false)
+        && counter_readable(cpc.regs[REFERENCE_CTR], false)
+        && counter_readable(cpc.regs[CTR_WRAP_TIME], true)
+    {
+        let cpc = *cpc;
+        kobject_add_fallible_attr(&dir, "feedback_ctrs", move || {
+            let c = perf_ctrs(cpu, &cpc)?;
+            Ok(format!("ref:{} del:{}\n", c.reference, c.delivered))
+        });
+        kobject_add_fallible_attr(&dir, "wraparound_time", move || {
+            Ok(format!("{}\n", perf_ctrs(cpu, &cpc)?.wraparound_time))
+        });
     }
     true
 }
@@ -639,7 +737,7 @@ pub fn try_register() {
             .and_then(|value| decode_cpc(&value));
         if let Some(cpc) = cpc {
             let cpu_kobj = get_or_create_child(&cpu_dir, &format!("cpu{cpu}"));
-            register_acpi_cppc(&cpu_kobj, &cpc, cap1(cpu));
+            register_acpi_cppc(&cpu_kobj, cpu, &cpc, cap1(cpu));
         }
     }
 }

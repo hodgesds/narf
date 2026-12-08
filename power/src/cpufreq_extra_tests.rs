@@ -88,7 +88,7 @@ fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
     }
 
     let root = Kobject::new_root("cpu0");
-    if !register_acpi_cppc(&root, &cpc, Some(Cap1(CAP1_RAW))) {
+    if !register_acpi_cppc(&root, 0, &cpc, Some(Cap1(CAP1_RAW))) {
         return TestResult::Fail("a readable _CPC must register acpi_cppc");
     }
     let Some(dir) = root.get_child("acpi_cppc") else {
@@ -108,11 +108,14 @@ fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
             return TestResult::Fail("acpi_cppc value differs from show_cppc_data");
         }
     }
-    if dir.has_attr("feedback_ctrs") || dir.has_attr("wraparound_time") {
-        return TestResult::Fail("counter files need a read on the CPU itself");
+    // The fixture's counters are integer 0: cppc_get_perf_ctrs's -EFAULT.
+    if dir.attr_show_result("feedback_ctrs") != Err(FsError::BadAddress)
+        || dir.attr_show_result("wraparound_time") != Err(FsError::BadAddress)
+    {
+        return TestResult::Fail("zero counters must read -EFAULT");
     }
     let invalid = Kobject::new_root("cpu1");
-    register_acpi_cppc(&invalid, &cpc, Some(Cap1(bad)));
+    register_acpi_cppc(&invalid, 0, &cpc, Some(Cap1(bad)));
     if invalid
         .get_child("acpi_cppc")
         .map(|d| d.attr_show_result("highest_perf"))
@@ -121,7 +124,8 @@ fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
         return TestResult::Fail("invalid caps must read -EFAULT");
     }
     let unreadable = Kobject::new_root("cpu2");
-    if register_acpi_cppc(&unreadable, &cpc, None) || unreadable.get_child("acpi_cppc").is_some() {
+    if register_acpi_cppc(&unreadable, 0, &cpc, None) || unreadable.get_child("acpi_cppc").is_some()
+    {
         return TestResult::Fail("unreadable caps must not register acpi_cppc");
     }
     TestResult::Pass
@@ -315,3 +319,95 @@ kernel_test_in!(
     "power/cpufreq_extra",
     smoke_amd_pstate_effective_highest_perf
 );
+
+/// The fixture's `_CPC` with `delivered`, `reference` and `wrap` in the
+/// counter slots.
+fn cpc_with_counters(delivered: Value, reference: Value, wrap: Value) -> Option<Cpc> {
+    let Value::Package(mut entries) = cpc_package(cap1_field(24)) else {
+        return None;
+    };
+    entries[2 + CTR_WRAP_TIME] = wrap;
+    entries[2 + REFERENCE_CTR] = reference;
+    entries[2 + DELIVERED_CTR] = delivered;
+    decode_cpc(&Value::Package(entries))
+}
+
+/// `cppc_get_perf_ctrs` / `show_feedback_ctrs`: FFH counters are read on
+/// the policy's CPU and masked to their field; an unsupported wraparound
+/// register reads all ones; a malformed FFH register is -EINVAL; a counter
+/// in memory leaves the files out.
+fn smoke_acpi_cppc_feedback_ctrs() -> TestResult {
+    // IA32_TIME_STAMP_COUNTER reads on every CPU, so it stands in for
+    // APERF / MPERF, which a guest may not have.
+    let tsc_low = gas(SPACE_FFH, 32, 0, 0x10);
+    let fixtures = (
+        cpc_with_counters(
+            tsc_low.clone(),
+            gas(SPACE_FFH, 64, 0, 0x10),
+            Value::Integer(0),
+        ),
+        cpc_with_counters(tsc_low.clone(), tsc_low.clone(), Value::Integer(5000)),
+        cpc_with_counters(
+            gas(SPACE_FFH, 0, 0, 0x10),
+            tsc_low.clone(),
+            Value::Integer(0),
+        ),
+        cpc_with_counters(
+            gas(SPACE_SYSTEM_MEMORY, 64, 0, 0xfee0_0000),
+            tsc_low,
+            Value::Integer(0),
+        ),
+    );
+    let (Some(cpc), Some(wrapped), Some(malformed), Some(memory)) = fixtures else {
+        return TestResult::Fail("the counter fixtures must decode");
+    };
+    let here = narf_lib::percpu::current_cpu();
+    let Ok(c) = perf_ctrs(here, &cpc) else {
+        return TestResult::Fail("FFH counters must read on this CPU");
+    };
+    if c.delivered > u64::from(u32::MAX) || c.reference == 0 || c.wraparound_time != u64::MAX {
+        return TestResult::Fail("counters must be masked to their field; no wrap register is ~0");
+    }
+    let root = Kobject::new_root("cpu0");
+    register_acpi_cppc(&root, here, &cpc, Some(Cap1(CAP1_RAW)));
+    let Some(dir) = root.get_child("acpi_cppc") else {
+        return TestResult::Fail("acpi_cppc missing");
+    };
+    let shown = dir.attr_show("feedback_ctrs").unwrap_or_default();
+    let fields: Vec<&str> = shown.trim_end().split(' ').collect();
+    if !shown.ends_with('\n')
+        || fields.len() != 2
+        || !fields[0]
+            .strip_prefix("ref:")
+            .is_some_and(|v| v.parse::<u64>().is_ok())
+        || !fields[1]
+            .strip_prefix("del:")
+            .is_some_and(|v| v.parse::<u64>().is_ok())
+        || dir.attr_show("wraparound_time").as_deref() != Some("18446744073709551615\n")
+    {
+        return TestResult::Fail("feedback_ctrs must read ref:%llu del:%llu");
+    }
+    if perf_ctrs(here, &wrapped).map(|c| c.wraparound_time) != Ok(5000) {
+        return TestResult::Fail("a supported wraparound register must be read");
+    }
+    if perf_ctrs(here, &malformed) != Err(FsError::InvalidData) {
+        return TestResult::Fail("a zero-width FFH register must be -EINVAL");
+    }
+    if narf_lib::smp::remote_barrier_available() {
+        if let Some(other) = online_cpus().find(|&c| c != here) {
+            if perf_ctrs(other, &cpc).is_err() {
+                return TestResult::Fail("another CPU's counters must be read there");
+            }
+        }
+    }
+    let mem_root = Kobject::new_root("cpu1");
+    register_acpi_cppc(&mem_root, here, &memory, Some(Cap1(CAP1_RAW)));
+    if mem_root
+        .get_child("acpi_cppc")
+        .is_none_or(|d| d.has_attr("feedback_ctrs") || d.has_attr("wraparound_time"))
+    {
+        return TestResult::Fail("a memory counter cannot be read here");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/cpufreq_extra", smoke_acpi_cppc_feedback_ctrs);

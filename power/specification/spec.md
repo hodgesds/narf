@@ -304,9 +304,14 @@ is still CAP1's highest perf (a hardware A/B is pending).
 Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
 lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
 (`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table
-naming other registers registers nothing). Not offered: `stats/` (no
-frequency-table transitions), `acpi_cppc/{feedback_ctrs,wraparound_time}`
-(need a read on the CPU itself).
+naming other registers registers nothing). `acpi_cppc/feedback_ctrs`
+(`ref:%llu del:%llu`) and `wraparound_time` follow `cppc_get_perf_ctrs`.
+Each read samples the delivered and reference counters on the policy's CPU
+(FFH fields via `narf_arch::x86_64::msr::rdmsr_safe_on_cpu`, integers as
+they are). An unsupported wraparound register reads all ones, and a zero
+counter is `-EFAULT`. Counters in PCC, memory or I/O space are not read, and
+those files are then left out. Not offered: `stats/` (no frequency-table
+transitions).
 
 `cpufreq_boost` covers core performance boost. The files exist as the
 backend's Linux driver defines them. amd-pstate-epp and acpi-cpufreq (the
