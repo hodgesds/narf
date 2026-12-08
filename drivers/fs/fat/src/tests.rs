@@ -2010,8 +2010,16 @@ fn smoke_fat_batched_file_write() -> TestResult {
         let result = drive(file.write(3, &data));
         let writes = device.writes.lock().clone();
         if refusal == Some(BlockError::IOError) {
-            if !matches!(result, Some(Err(FsError::Io(BlockError::IOError))))
+            // `generic_perform_write`: the partial first sector landed, so
+            // the call reports its 509 bytes, and the next call, from
+            // where this one stopped, gets the media error. Neither is
+            // retried one sector at a time.
+            let rest = drive(file.write(512, &data[509..]));
+            let all = device.writes.lock().clone();
+            if !matches!(result, Some(Ok(509)))
                 || writes.as_slice() != [(4, 1, false), (5, 3, false)]
+                || !matches!(rest, Some(Err(FsError::Io(BlockError::IOError))))
+                || all.as_slice() != [(4, 1, false), (5, 3, false), (5, 3, false)]
             {
                 return TestResult::Fail("grouped write hid or retried a media error");
             }
