@@ -7,7 +7,7 @@
 //!
 //! - `power_save`: the autosuspend delay in seconds, 0 to keep the
 //!   controller up (`param_set_xint` applies a change to every probed
-//!   controller);
+//!   controller, and 0 wakes one that is parked);
 //! - `power_save_controller`: whether the autosuspend may reset the
 //!   controller too, not only suspend its codecs (`azx_runtime_idle`).
 
