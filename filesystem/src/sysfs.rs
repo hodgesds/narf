@@ -58,7 +58,10 @@ pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
+mod firmware;
 pub mod firmware_acpi;
+#[cfg(target_arch = "x86_64")]
+mod firmware_memmap;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
@@ -5597,6 +5600,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
         SysfsProvider {
             name: "dmi",
             populate: populate_dmi
+        },
+        SysfsProvider {
+            name: "firmware",
+            populate: firmware::populate
         },
     ]
 }

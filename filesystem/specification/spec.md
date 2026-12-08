@@ -381,6 +381,13 @@ at most 132 bytes). The source is kept and republished by the `acpi-tables`
 provider. `acpi/interrupts/` is not published: NARF keeps no per-GPE or SCI
 counters to report.
 
+The built-in `firmware` provider publishes the boot-handoff firmware views.
+On x86_64, `/sys/firmware/memmap/<N>/{start,end,type}` is
+`narf_boot::x86_64::firmware_memory_map()` (the bootloader's map with raw E820
+types) sanitized as `e820__update_table` sanitizes it, one entry per range in
+address order: `start` / `end` are "0x%llx\n" with `end` inclusive, and `type`
+is the `e820_type_to_string` name.
+
 `sysfs::kobject_notify(kobj, attribute)` publishes a text-attribute change
 after its value changes. Each open has an independent event cursor (shared
 by dup/fork): `poll`/`epoll` report `POLLPRI|POLLERR` until that open reads

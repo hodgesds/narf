@@ -137,10 +137,12 @@ impl Iterator for TagIter {
 ///
 /// # Safety
 /// - `info_ptr` must point at a valid multiboot2 info struct.
-/// - `out` must be writable for `out_cap` `MemRegion` entries.
+/// - `out` must be writable for `out_cap` `MemRegion` entries, and
+///   `out_types` for `out_cap` `u32`s (each entry's raw E820 type).
 pub unsafe fn parse_memory_map(
     info_ptr: usize,
     out: *mut MemRegion,
+    out_types: *mut u32,
     out_cap: usize,
 ) -> Result<usize, BootError> {
     if out_cap == 0 {
@@ -177,8 +179,9 @@ pub unsafe fn parse_memory_map(
                 4 => MemRegionKind::AcpiNvs,
                 _ => MemRegionKind::Reserved,
             };
-            // SAFETY: out is valid for out_cap entries and i < out_cap.
+            // SAFETY: out and out_types are valid for out_cap entries and i < out_cap.
             unsafe {
+                out_types.add(i).write(e.ty);
                 out.add(i).write(MemRegion {
                     start: PhysAddr::new(e.base_addr),
                     len: e.length,
