@@ -963,6 +963,12 @@ callbacks once per window. Uninspected entries return to the front in their
 original order; delivered level-triggered entries return to the tail. Other
 collectors can process the remaining shared queue concurrently. A wait whose
 task-owned waiter node was never published needs no waiter-lock cleanup.
+The task's record of a blocking wait's epoll descriptor, which the park
+routing, the stall watchdog and the park census read as "parked in
+`epoll_wait` on this fd", is scoped to the call as Linux's on-stack `ep_poll`
+wait entry is: every return of `epoll_wait`, `epoll_pwait` and `epoll_pwait2`
+clears it, so a task that later blocks in a futex, sleep or child wait is not
+seen as an epoll waiter.
 Successive waits round-robin through
 ready level-triggered entries when the ready set exceeds `maxevents`.
 `EPOLLEXCLUSIVE` arbitration is
