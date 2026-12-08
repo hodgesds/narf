@@ -1467,8 +1467,6 @@ pub fn refresh_block_devices() {
         let holders = get_or_create_child(&backing_node, "holders");
         holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
     }
-    let live: Vec<_> = current.values().map(|projection| projection.id).collect();
-    block_queue::prune(&live);
     *published = current;
     populate_device_mapper_control(&root);
 }
