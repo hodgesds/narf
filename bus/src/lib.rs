@@ -56,6 +56,7 @@ pub mod module_usb;
 pub mod module_wireless;
 pub mod msi;
 pub mod msix;
+pub mod of_cpu;
 pub mod of_net;
 pub mod opp;
 pub mod p2pdma;

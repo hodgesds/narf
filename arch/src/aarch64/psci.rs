@@ -350,6 +350,8 @@ pub const FEATURE_AFFINITY_INFO: u32 = 1 << 6;
 static NEGOTIATED_VERSION: AtomicU32 = AtomicU32::new(0);
 static NEGOTIATED_FEATURES: AtomicU32 = AtomicU32::new(0);
 static NEGOTIATED_PRESENT: AtomicU8 = AtomicU8::new(0); // 0 = unprobed, 1 = present, 2 = absent.
+/// `psci_cpu_suspend_feature`: CPU_SUSPEND's PSCI_FEATURES flags.
+static CPU_SUSPEND_FEATURE: AtomicU32 = AtomicU32::new(0);
 
 /// Outcome of [`init`]: the negotiated PSCI version, which of the
 /// functions the firmware implements, and the conduit they were
@@ -395,13 +397,20 @@ pub fn init() -> InitReport {
     if major == 0 && minor == 0 {
         NEGOTIATED_VERSION.store(0, Ordering::Release);
         NEGOTIATED_FEATURES.store(0, Ordering::Release);
+        CPU_SUSPEND_FEATURE.store(0, Ordering::Release);
         NEGOTIATED_PRESENT.store(2, Ordering::Release);
         return report();
     }
     let mut feats = 0u32;
+    let mut suspend_feature = 0u32;
     if major >= 1 {
-        if features(PSCI_CPU_SUSPEND_64) == PSCI_SUCCESS {
+        // psci_init_cpu_suspend: CPU_SUSPEND answers PSCI_FEATURES with
+        // its feature flags (bit 1 = extended StateID, bit 0 = OS-initiated
+        // mode), so any non-negative answer means implemented.
+        let flags = features(PSCI_CPU_SUSPEND_64);
+        if flags >= 0 {
             feats |= FEATURE_CPU_SUSPEND;
+            suspend_feature = flags as u32;
         }
         if features(PSCI_CPU_ON_64) == PSCI_SUCCESS {
             feats |= FEATURE_CPU_ON;
@@ -433,6 +442,7 @@ pub fn init() -> InitReport {
     }
     NEGOTIATED_VERSION.store(((major as u32) << 16) | (minor as u32), Ordering::Release);
     NEGOTIATED_FEATURES.store(feats, Ordering::Release);
+    CPU_SUSPEND_FEATURE.store(suspend_feature, Ordering::Release);
     NEGOTIATED_PRESENT.store(1, Ordering::Release);
     report()
 }
@@ -457,4 +467,89 @@ pub fn cpu_suspend_supported() -> bool {
 /// Whether the last [`init`] call found CPU_ON implemented.
 pub fn cpu_on_supported() -> bool {
     NEGOTIATED_FEATURES.load(Ordering::Acquire) & FEATURE_CPU_ON != 0
+}
+
+// ── CPU_SUSPEND power-state format (PSCI 1.0+ §5.4.2.2) ────────
+
+/// `PSCI_0_2_POWER_STATE_*`: StateID [15:0], StateType bit 16, affinity
+/// level [25:24].
+const POWER_STATE_0_2_MASK: u32 = 0xffff | (1 << 16) | (0x3 << 24);
+const POWER_STATE_0_2_TYPE: u32 = 1 << 16;
+/// `PSCI_1_0_EXT_POWER_STATE_*`: StateID [27:0], StateType bit 30.
+const POWER_STATE_EXT_MASK: u32 = 0x0fff_ffff | (1 << 30);
+const POWER_STATE_EXT_TYPE: u32 = 1 << 30;
+/// `PSCI_1_0_FEATURES_CPU_SUSPEND_PF_MASK`.
+const CPU_SUSPEND_PF_EXT: u32 = 1 << 1;
+
+/// `psci_has_ext_power_state`: the firmware takes the extended StateID
+/// format.
+pub fn has_ext_power_state() -> bool {
+    CPU_SUSPEND_FEATURE.load(Ordering::Acquire) & CPU_SUSPEND_PF_EXT != 0
+}
+
+/// `psci_power_state_is_valid`: no bit outside the negotiated format.
+pub fn power_state_is_valid(state: u32) -> bool {
+    let mask = if has_ext_power_state() {
+        POWER_STATE_EXT_MASK
+    } else {
+        POWER_STATE_0_2_MASK
+    };
+    state & !mask == 0
+}
+
+/// `psci_power_state_loses_context`: a power-down state (StateType set),
+/// which resumes at the entry point rather than after the call.
+pub fn power_state_loses_context(state: u32) -> bool {
+    let mask = if has_ext_power_state() {
+        POWER_STATE_EXT_TYPE
+    } else {
+        POWER_STATE_0_2_TYPE
+    };
+    state & mask != 0
+}
+
+// ── SMCCC discovery (DEN0028 §7) ───────────────────────────────
+
+/// `ARM_SMCCC_VERSION_FUNC_ID`.
+pub const SMCCC_VERSION: u32 = 0x8000_0000;
+/// `ARM_SMCCC_ARCH_FEATURES_FUNC_ID`.
+pub const SMCCC_ARCH_FEATURES: u32 = 0x8000_0001;
+/// `ARM_SMCCC_ARCH_WORKAROUND_1` (Spectre-v2 branch predictor invalidate).
+pub const SMCCC_ARCH_WORKAROUND_1: u32 = 0x8000_8000;
+/// `ARM_SMCCC_ARCH_WORKAROUND_2` (Spectre-v4 SSBD).
+pub const SMCCC_ARCH_WORKAROUND_2: u32 = 0x8000_7fff;
+/// `ARM_SMCCC_ARCH_WORKAROUND_3` (Spectre-BHB).
+pub const SMCCC_ARCH_WORKAROUND_3: u32 = 0x8000_3fff;
+/// `SMCCC_RET_NOT_SUPPORTED`.
+pub const SMCCC_RET_NOT_SUPPORTED: i32 = -1;
+/// `SMCCC_RET_NOT_REQUIRED`.
+pub const SMCCC_RET_NOT_REQUIRED: i32 = -2;
+/// `SMCCC_ARCH_WORKAROUND_RET_UNAFFECTED`.
+pub const SMCCC_ARCH_WORKAROUND_RET_UNAFFECTED: i32 = 1;
+/// `ARM_SMCCC_VERSION_1_0` / `ARM_SMCCC_VERSION_1_1`.
+pub const SMCCC_VERSION_1_0: u32 = 0x1_0000;
+pub const SMCCC_VERSION_1_1: u32 = 0x1_0001;
+
+/// `psci_init_smccc`: SMCCC_VERSION, asked only once PSCI 1.0+ firmware's
+/// PSCI_FEATURES says the call exists (an unknown HVC/SMC is not safe to
+/// issue); 1.0 otherwise.
+pub fn smccc_version() -> u32 {
+    if negotiated_version().0 < 1 || features(SMCCC_VERSION) == PSCI_NOT_SUPPORTED {
+        return SMCCC_VERSION_1_0;
+    }
+    let ret = dispatch(SMCCC_VERSION, 0, 0, 0)[0] as u32;
+    if ret as i32 >= SMCCC_VERSION_1_1 as i32 {
+        ret
+    } else {
+        SMCCC_VERSION_1_0
+    }
+}
+
+/// `arm_smccc_1_1_invoke(ARM_SMCCC_ARCH_FEATURES_FUNC_ID, fid)`'s `a0`:
+/// `SMCCC_RET_NOT_SUPPORTED` below SMCCC 1.1, where no conduit is usable.
+pub fn smccc_arch_features(fid: u32) -> i32 {
+    if smccc_version() < SMCCC_VERSION_1_1 {
+        return SMCCC_RET_NOT_SUPPORTED;
+    }
+    dispatch(SMCCC_ARCH_FEATURES, u64::from(fid), 0, 0)[0] as i32
 }

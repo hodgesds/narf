@@ -198,6 +198,10 @@ unsafe fn configure_aarch64(policy: Policy) -> State {
         return State::Unsupported;
     }
     let expected = matches!(policy, Policy::Protected);
+    // Linux `spectre_v4_enable_hw_mitigation`: DSSBS decides PSTATE.SSBS
+    // on every exception entry, PSTATE.SSBS the code running now.
+    // SAFETY: capability checked above; inherited EL1 contract.
+    unsafe { crate::aarch64::ssbs::set_entry_default(expected) };
     if expected {
         // SAFETY: capability checked above; inherited EL1 contract.
         unsafe { crate::aarch64::ssbs::enable() };
@@ -206,7 +210,10 @@ unsafe fn configure_aarch64(policy: Policy) -> State {
         unsafe { crate::aarch64::ssbs::disable() };
     }
     // SAFETY: same capability and EL1 contract as the write above.
-    if unsafe { crate::aarch64::ssbs::is_enabled() } != expected {
+    if unsafe { crate::aarch64::ssbs::is_enabled() } != expected
+        // SAFETY: as above.
+        || unsafe { crate::aarch64::ssbs::entry_default_protected() } != expected
+    {
         State::Failed
     } else if expected {
         State::Protected
