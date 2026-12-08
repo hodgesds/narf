@@ -1,0 +1,50 @@
+# Partial-config census acceptance case (#2929): net with one
+# driver "n" (e1000), everything else "y". The composition census
+# fixture is per-driver, so the smoke must expect exactly the "y"
+# set — the net gate stays on, only e1000 drops out of the
+# snapshot. Every key is expressed (see `presets_are_complete` in
+# build/cargo-narf/src/dev/configs.rs).
+#
+# NOTE (kernel-test habitat): the census smokes run under
+# `kernel-test`, where narf-verification pulls the facades with
+# default features and feature unification re-enables every
+# driver — so a kernel-test boot of this file still contains
+# e1000 and the smoke passes by agreement, not by absence. The
+# file IS the acceptance case for the production build (where
+# the build's set is the file's set) and for the
+# verification-deps follow-up that will make a kernel-test boot
+# actually exclude a driver. Run the production build with:
+#   cargo narf build build --arch=x86_64 --config partial-census
+# and the kernel-test boot (smokes only) with:
+#   cargo narf test test --arch=x86_64 --config partial-census \
+#     --features cgroup-all,container \
+#     --subsystem frame/census --kernel-tests-only
+
+[drivers.net]
+aqc1xx = "y"
+atheros = "y"
+bnxt = "y"
+cxgb4 = "y"
+e1000 = "n"
+enic = "y"
+forcedeth = "y"
+i40e = "y"
+igb = "y"
+igc = "y"
+ixgbe = "y"
+mlx4 = "y"
+mlx5 = "y"
+realtek = "y"
+rtl8139 = "y"
+tg3 = "y"
+vmxnet3 = "y"
+
+[drivers.storage]
+ahci = "y"
+megaraid = "y"
+mpt3sas = "y"
+rtsx = "y"
+sdhci = "y"
+smartpqi = "y"
+vmd = "y"
+nvme = "y"
