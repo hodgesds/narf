@@ -146,6 +146,11 @@ pub mod platform_profile;
 #[cfg(target_arch = "x86_64")]
 pub mod think_lmi;
 
+/// `/sys/class/firmware-attributes/` drivers: Think-LMI and Dell WMI
+/// sysman BIOS settings and passwords.
+#[cfg(target_arch = "x86_64")]
+pub mod firmware_attributes;
+
 /// Platform driver registry — vendor probe + per-driver init dispatch.
 /// Identifies OEM via SMBIOS Type-1 manufacturer and routes to the
 /// appropriate per-vendor driver at Stage::Subsys.
@@ -411,12 +416,11 @@ pub fn register_initcalls() {
         let _ = registry::probe_and_register();
         InitResult::Ok
     });
-    // Think-LMI probe: best-effort presence check for the Lenovo
-    // BIOS-setting WMI class. After wmi-vendors (GUID registry is
-    // populated by then); harmless everywhere else.
+    // The firmware-attributes drivers (Think-LMI, Dell WMI sysman),
+    // once the GUID registry is populated. Absence is the normal case.
     #[cfg(target_arch = "x86_64")]
-    narf_init::register(Stage::Subsys, "think-lmi", || {
-        let _ = think_lmi::init();
+    narf_init::register(Stage::Subsys, "firmware-attributes", || {
+        firmware_attributes::probe_all();
         InitResult::Ok
     });
     // The rfkill userspace surfaces (/sys/class/rfkill/*, /dev/rfkill)

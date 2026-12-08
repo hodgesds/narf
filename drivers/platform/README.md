@@ -48,9 +48,11 @@ the machine's profile. AMD PMF (`amd_pmf`) is the static power
 slider on Rembrandt/Phoenix/Strix-class AMD laptops: it reads the
 BIOS's per-profile, per-power-source limit tables over the `APMF`
 method and pushes them to the SMU through the mailbox it shares
-with `amd_pmc` (`amd_smu`), re-pushing on every AC change. A
-Think-LMI module implements Lenovo's BIOS-settings WMI protocol for
-ThinkPads.
+with `amd_pmc` (`amd_smu`), re-pushing on every AC change. BIOS
+settings and passwords are published in the firmware-attributes class
+(`/sys/class/firmware-attributes/`) by Think-LMI for Lenovo and WMI
+sysman for Dell; see
+[Firmware attributes](specification/firmware-attributes.md).
 
 Much of the crate is inherently x86-specific. The embedded
 controller reaches its registers through x86 I/O ports, the Intel

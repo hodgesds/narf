@@ -2297,6 +2297,7 @@ dependencies = [
  "narf-scheduler",
  "narf-time",
  "narf-tpm",
+ "zeroize",
 ]
 
 [[package]]

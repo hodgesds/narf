@@ -46,6 +46,9 @@ narf-firmware-fdt    = { path = "../../firmware/fdt" }
 # RFC 6979 deterministic signer (the verifier side is ungated).
 narf-crypto       = { path = "../../crypto", features = ["ecdsa-sign"] }
 async-trait       = "0.1"
+# Wipes BIOS passwords, certificate signatures and the WMI argument
+# buffers that carry them (firmware-attributes authentication).
+zeroize           = { version = "1", default-features = false, features = ["alloc"] }
 
 [features]
 # The fixture smokes parse fixtures into the real AML namespace behind
