@@ -1,0 +1,48 @@
+path	status	missing	owner	note
+/sys/kernel/tracing/	deferred	A trace-event registry with field layouts; production registers no trace events (only the tracing:loaded / tracing:heartbeat probe sites)	tracing/	tracefs stays an empty MemFs by decision (2026-12-07): NARF traces via USDT ProbeSites and emit_event(type_id) with consumer-defined ids, so ftrace's text API has nothing to project
+/sys/kernel/security/ima/	skipped	An IMA runtime (per-file) measurement list; frame/measure.rs keeps only the TCG boot-chain log	crypto/, frame/	ascii_runtime_measurements, binary_runtime_measurements, policy
+/sys/kernel/debug/dri/<dev>/clients	skipped	A per-device open-file list with task and credentials	drivers/gpu/ (drm_registry)	drm_debugfs.c::drm_clients_info
+/sys/kernel/debug/dri/<dev>/gem_names	skipped	GEM flink names	drivers/gpu/	drm_debugfs.c::drm_gem_name_info
+/sys/kernel/debug/dri/<dev>/state	skipped	An atomic-state dump with per-commit change flags	drivers/gpu/ (KMS)	drm_atomic.c::drm_state_info
+/sys/kernel/debug/dri/<dev>/framebuffer	skipped	Framebuffer allocator comm and refcount	drivers/gpu/	drm_framebuffer.c::drm_framebuffer_info
+/sys/kernel/debug/dri/<dev>/amdgpu_vbios	skipped	A VBIOS copy kept after boot	drivers/gpu/ (amdgpu)	-
+/sys/kernel/debug/dri/<dev>/amdgpu_firmware_info	partial	TA, MP5 and most Navi48 firmware types (NARF refuses them with EINVAL, so they are left out)	drivers/gpu/ (amdgpu)	-
+/sys/kernel/debug/dri/<dev>/amdgpu_pm_info	partial	MEM/VCN load, SMC feature mask, VCN power state, clock gating; APUs and non-RDNA2/RDNA4 dGPUs have none	drivers/gpu/ (amdgpu SMU owners)	-
+/sys/kernel/debug/ec/ec0/use_global_lock	gap	_GLK / ACPI global lock handling (always reads N)	aml/, drivers/platform/ (ec)	ec_sys.c
+/sys/kernel/debug/pmc_core/	skipped	An Intel PMC core driver (only LPIT parsing and intel_vsec discovery exist)	drivers/platform/	slp_s0_residency_usec, package_cstate_show, substate_residencies, ltr_show
+/sys/kernel/debug/ieee80211/phy<N>/	skipped	mac80211 hw flags, queue state, power-save counters	wireless/	net/mac80211/debugfs.c
+/sys/kernel/debug/bluetooth/hci<N>/	partial	Only manufacturer, hci_version, hci_revision; no features, conn_info, link-key/LE state files	bluetooth/	net/bluetooth/hci_debugfs.c
+/sys/kernel/debug/block/<disk>/	skipped	blk-mq hctx/ctx debug state	block/	block/blk-mq-debugfs.c
+/sys/kernel/debug/dynamic_debug/control	skipped	A table of per-callsite toggleable debug prints	console/, lib/	also /proc/dynamic_debug/control
+/sys/kernel/debug/sched/ (Linux knobs)	skipped	Executor tunables matching base_slice_ns, migration_cost_ns, preempt, nr_migrate, verbose, domains/	scheduler/	only wake_next, wake_preempt, policy, quantum_unit, steal_strategy, classes exist
+/sys/kernel/debug/amd_pmc/smu_fw_info	gap	Reads hold the PMC IrqSafeSpinLock across SMU mailbox waits (IRQs off up to 1 s if the SMU wedges)	drivers/platform/ (amd_pmc)	same lock design as the lps0 hooks; kept by decision (2026-12-07)
+/sys/power/resume	gap	Writing a device does not start a restore after boot (it records the device for the next hibernate)	power/ (hibernate)	hibernate.c::resume_store
+/sys/power/disk	partial	suspend and test_resume modes (refused with EINVAL)	power/ (hibernate)	-
+/sys/power/wakeup_count	gap	The read does not block while events are in progress	bus/ (wakeup_count)	main.c::wakeup_count_show
+/sys/power/{image_size,reserved_size}	skipped	Image-size policy in the hibernate writer	power/ (hibernate)	-
+/sys/power/{pm_async,sync_on_suspend}	skipped	Async device suspend; a sync-before-suspend switch	power/ (device_pm)	-
+/sys/devices/system/cpu/cpuidle/low_power_idle_{cpu,system}_residency_us	skipped	LPIT residency counters (LPIT is only parsed)	power/, acpi/	-
+/sys/devices/system/cpu/cpu<N>/cpuidle/	partial	Per-state directories exist on x86_64 only; aarch64 has the global files only	power/ (aarch64 idle)	-
+/sys/devices/system/cpu/cpufreq/boost	skipped	Core-performance-boost (CPB / turbo) control	power/ (cpufreq), arch/	also per-policy boost
+/sys/devices/system/cpu/cpufreq/policy<N>/stats/	skipped	P-state transition accounting; the _PSS backend never switches P-states (_PCT programming pending)	power/ (cpufreq)	Linux has none for amd-pstate/intel_pstate either
+/sys/devices/system/cpu/cpu<N>/acpi_cppc/{feedback_ctrs,wraparound_time}	skipped	A way for a sysfs read to sample delivered/reference counters on the target CPU	power/ (cppc)	-
+/sys/devices/system/cpu/amd_pstate/status	gap	Read-only active; no passive/guided mode to switch to	power/ (cpufreq)	-
+/sys/devices/system/cpu/amd_pstate/prefcore	gap	The scheduler does not steer by the preferred-core ranking (no ITMT priorities); reports hardware detection by decision (2026-12-07)	scheduler/	-
+/sys/devices/system/cpu/cpufreq/policy<N>/{amd_pstate_max_freq,cpuinfo_max_freq}	gap	Scale by each CPU's own CAP1 highest perf, not Linux's effective-highest-perf numerator	power/ (cpufreq)	-
+/sys/devices/system/cpu/{vulnerabilities,cpu<N>/cache}/	not-started	aarch64 projections (x86_64 only today)	filesystem/ (sysfs), arch/	-
+/sys/devices/system/cpu/cpufreq/ (aarch64)	not-started	An aarch64 cpufreq backend (cppc_cpufreq / SCMI)	power/	-
+/sys/devices/system/cpu/cpu<N>/cpu_capacity	not-started	arm64 capacity from DT capacity-dmips-mhz	arch/, filesystem/	-
+/sys/devices/system/cpu/{modalias,hotplug/,cpu<N>/microcode/}	not-started	-	filesystem/ (sysfs), arch/	-
+/sys/bus/pci/devices/<BDF>/{revision,boot_vga,enable,local_cpulist,current_link_*,max_link_*,reset,reset_method,remove,driver_override,rom,resource<N>,msi_irqs/,aer_*,label,acpi_index,firmware_node,iommu_group}	not-started	-	filesystem/ (sysfs), bus/	numa_node omitted on purpose (no per-device NUMA mapping)
+/sys/bus/pci/{rescan,slots/,drivers/*/{bind,unbind,new_id}}	not-started	-	bus/	-
+/sys/kernel/iommu_groups/	not-started	-	io/	-
+/sys/class/drm/card<N>-<connector>/{status,enabled,dpms,modes,edid}	not-started	-	drivers/gpu/	-
+/sys/class/i2c-dev/ and /dev/i2c-<N>	not-started	-	drivers/i2c/	ddcutil, i2c-tools
+/sys/class/rtc/rtc0/{wakealarm,max_user_freq,offset}	not-started	An RTC alarm API (also RTC_WKALM_SET ioctls)	time/, filesystem/ (devfs_rtc)	rtcwake; amd_pmc notes "NARF has no RTC alarm API"
+/sys/class/power_supply/BAT<N>/{charge_control_start_threshold,charge_control_end_threshold,charge_behaviour,charge_types}	not-started	-	drivers/platform/ (asus/ideapad/hp WMI), power/	-
+/sys/kernel/cgroup/{features,delegate}	not-started	-	filesystem/ (cgroupfs)	systemd checks nsdelegate, memory_recursiveprot
+/sys/kernel/mm/{hugepages/,ksm/,lru_gen/}	not-started	-	memory/	hugepages_2m= reservation exists
+/sys/kernel/{irq/,kexec_loaded,kexec_crash_loaded,vmcoreinfo,reboot/,fscaps,profiling,rcu_expedited,rcu_normal,address_bits}	not-started	-	various	-
+/sys/kernel/btf/vmlinux	deferred	Kernel BTF (absent by design: kfuncs use Rust-derived descriptors)	bpf/	see userspace/src/handlers/sys_bpf_btf.rs header
+/sys/devices/system/{clocksource/,edac/,machinecheck/}	not-started	-	time/, observability/	-
+/sys/class/net/<if>/queues/tx-<N>/{xps_cpus,xps_rxqs,tx_maxrate}, phys_port_name	not-started	-	net/	-
