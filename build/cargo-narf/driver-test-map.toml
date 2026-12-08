@@ -101,10 +101,13 @@ tags = ["drivers/wireless/mt7921"]
 path = "drivers/wireless/ath10k"
 tags = ["drivers/wireless/ath10k"]
 
-# iwlwifi also has net-side tests in drivers/net/src/iwlwifi/.
+# The net-side iwlwifi tests in drivers/net/src/iwlwifi/ were removed
+# (between Nov 10 and Nov 25, 2026); the entry is wireless-only now.
+# Do not re-add a `drivers/net/iwlwifi` tag unless those tests return —
+# a tag matching nothing voids the whole leaf rule.
 [[leaf]]
 path = "drivers/wireless/iwlwifi"
-tags = ["drivers/wireless/iwlwifi", "drivers/net/iwlwifi"]
+tags = ["drivers/wireless/iwlwifi"]
 
 [[leaf]]
 path = "drivers/wireless/rtw"
