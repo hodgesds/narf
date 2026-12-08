@@ -392,6 +392,27 @@ pub fn register_initcalls() {
             InitResult::Ok
         }
     });
+    // `/sys/firmware/acpi/tables` + `pm_profile` (Linux `acpi_sysfs_init`):
+    // hand the firmware's table pointers to the sysfs projection.
+    narf_init::register(Stage::Late, "acpi-sysfs-tables", || {
+        let Some(rsdp) = narf_acpi::cached_rsdp() else {
+            return InitResult::NotPresent;
+        };
+        // SAFETY: the RSDP the ACPI crate validated and cached at boot;
+        // `parse_rsdp` and `walk_xsdt` bound every read against the
+        // mapped window.
+        let Ok(xsdt) = (unsafe { narf_acpi::parse_rsdp(rsdp) }) else {
+            return InitResult::NotPresent;
+        };
+        let mut entries = alloc::vec::Vec::new();
+        // SAFETY: as above.
+        let _ = unsafe { narf_acpi::walk_xsdt(xsdt, |phys, _| entries.push(phys)) };
+        narf_filesystem::sysfs::firmware_acpi::publish_acpi_tables(
+            &entries,
+            narf_acpi::dsdt_phys(),
+        );
+        InitResult::Ok
+    });
     narf_init::register(Stage::Late, "acpi-thermal-enum", || {
         let n = acpi_thermal::enumerate().len();
         let _ = writeln!(narf_console::Writer, "  acpi-thermal-enum: {} zone(s)", n);

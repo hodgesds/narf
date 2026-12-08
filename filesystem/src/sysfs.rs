@@ -58,6 +58,7 @@ pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
+pub mod firmware_acpi;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]

@@ -367,6 +367,20 @@ value `ascii_filter`ed; the writable `uevent` carries `MODALIAS=`; and
 `/sys/firmware/dmi/tables/{smbios_entry_point,DMI}` are the entry point and
 the walked table, 0400 and sized as them.
 
+`sysfs::firmware_acpi::publish_acpi_tables(xsdt_entries, dsdt)` (called by
+`narf-power`'s `acpi-sysfs-tables` initcall with `narf_acpi`'s XSDT walk and
+DSDT choice) rebuilds ACPICA's root table list — XSDT order, the FADT's DSDT,
+FACS and X_FACS right after the FADT — and publishes
+`/sys/firmware/acpi/tables/<SIG>[N]` as `acpi_table_attr_init` names them
+(an instance number only when a signature repeats), 0400, sized to the table
+and read live through the direct map (`direct_map_read` refuses ranges outside
+the mapped window). `tables/data/{BERT,CCEL}` are the BERT error region and the
+CCEL log area; `tables/dynamic/` stays empty (NARF loads no tables at run
+time); `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
+at most 132 bytes). The source is kept and republished by the `acpi-tables`
+provider. `acpi/interrupts/` is not published: NARF keeps no per-GPE or SCI
+counters to report.
+
 `sysfs::kobject_notify(kobj, attribute)` publishes a text-attribute change
 after its value changes. Each open has an independent event cursor (shared
 by dup/fork): `poll`/`epoll` report `POLLPRI|POLLERR` until that open reads
