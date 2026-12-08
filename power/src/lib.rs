@@ -71,6 +71,7 @@ pub mod cppc;
 
 #[cfg(target_arch = "x86_64")]
 pub mod cpufreq;
+pub mod cpuidle_sysfs;
 #[cfg(target_arch = "x86_64")]
 pub mod hwp;
 #[cfg(target_arch = "x86_64")]

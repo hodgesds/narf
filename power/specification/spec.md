@@ -192,6 +192,31 @@ stale queued refreshes cannot overwrite newer notifications. Coupled `_CSD`
 domains are not entered until a coordination implementation exists. Exact
 hardware admission rules are in [CPU power §2](cpu-power.md#2-c-states-idle).
 
+```rust
+// narf_power_core::executor
+pub fn idle_state_usage(cpu: usize) -> Option<Vec<IdleStateUsage>>; // table + accounting
+pub fn set_idle_state_disabled(cap: &Cap<Power, Grant>, cpu: usize, index: usize,
+                               disabled: bool) -> Result<(), PowerError>;
+pub fn refresh_local_idle_states();
+```
+
+Each CPU keeps Linux `cpuidle_state_usage` per table position: `usage`,
+`time`, `above`/`below` (`cpuidle_enter_state`'s rules against the enabled
+neighbours), `rejected` (a plan dropped at entry because the table changed)
+and a user `disable` bit. Non-POLL accounting is done inside
+`reflect_idle`'s existing per-CPU lock; a POLL entry (one relax) costs two
+cycle-counter reads and owner-only relaxed loads/stores, no locked RMW.
+Counters and disable bits follow a state by id across table rebuilds. A
+disabled state is never offered to the governor; POLL remains the last
+resort. `cpuidle_sysfs` projects this as Linux `drivers/cpuidle/sysfs.c`:
+`/sys/devices/system/cpu/cpuidle/{available_governors,current_driver,
+current_governor,current_governor_ro}` (`acpi_idle` on x86_64, `none`
+elsewhere; `current_governor` switches between `linear-scan` and `menu`) and,
+on x86_64, `cpuN/cpuidle/stateK/{name,desc,latency,residency,power,usage,time,
+rejected,above,below,disable,default_status}`, registered from a task pinned
+to each CPU after it builds its table. LPIT residency is not exposed (LPIT is
+parsed only).
+
 ### 3.2 DVFS
 
 On x86, `cpu_frequency::start()` installs a read-only procfs frequency

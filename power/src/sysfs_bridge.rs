@@ -1076,6 +1076,9 @@ pub fn populate_power_supply_and_thermal() {
     // EC debug surface: /sys/class/ec/ec0/
     register_ec_sysfs();
 
+    // /sys/devices/system/cpu/cpuidle/ and cpuN/cpuidle/stateK/.
+    crate::cpuidle_sysfs::register();
+
     // Userspace suspend trigger: /sys/power/state (not a class
     // tree — a top-level `power` kobject, as in Linux).
     populate_power_state();

@@ -84,6 +84,8 @@ const HALT: IdleState = IdleState {
 #[derive(Clone, Copy, Debug)]
 pub struct IdlePlan {
     state: IdleState,
+    /// The state's position in the CPU's table at `generation`.
+    index: u8,
     stop_tick: bool,
     polls: bool,
     generation: u64,
@@ -110,6 +112,7 @@ impl Default for IdlePlan {
     fn default() -> Self {
         Self {
             state: HALT,
+            index: 1,
             stop_tick: true,
             polls: false,
             generation: 0,
@@ -126,6 +129,25 @@ pub struct IdleStats {
     pub predicted_idle_us: u64,
 }
 
+/// Linux `struct cpuidle_state_usage`: one state's entry accounting.
+#[derive(Clone, Copy, Debug, Default)]
+struct StateCounters {
+    usage: u64,
+    time_ns: u64,
+    above: u64,
+    below: u64,
+    rejected: u64,
+}
+impl StateCounters {
+    const ZERO: Self = Self {
+        usage: 0,
+        time_ns: 0,
+        above: 0,
+        below: 0,
+        rejected: 0,
+    };
+}
+
 struct CpuIdle {
     generation: u64,
     states: [IdleState; MAX_IDLE_STATES],
@@ -135,6 +157,11 @@ struct CpuIdle {
     mwait_polls: bool,
     stats: IdleStats,
     latency_limit_us: u64,
+    /// Per table position; POLL (position 0) counts in [`POLL_ACCT`]
+    /// instead, except `rejected`.
+    counters: [StateCounters; MAX_IDLE_STATES],
+    /// Bit per table position: `CPUIDLE_STATE_DISABLED_BY_USER`.
+    disabled: u16,
 }
 impl CpuIdle {
     const fn new() -> Self {
@@ -150,9 +177,88 @@ impl CpuIdle {
                 predicted_idle_us: 0,
             },
             latency_limit_us: u64::MAX,
+            counters: [StateCounters::ZERO; MAX_IDLE_STATES],
+            disabled: 0,
+        }
+    }
+
+    fn enabled(&self, index: usize) -> bool {
+        self.disabled & (1 << index) == 0
+    }
+
+    /// Linux `cpuidle_enter_state`'s accounting for one entry of the state
+    /// at `index`, resident `ns`: usage, time, and `above` (woke before
+    /// the target residency while a shallower state is enabled) or
+    /// `below` (a deeper enabled state's target residency would have fit).
+    fn account(&mut self, index: usize, ns: u64) {
+        let state = self.states[index];
+        let target_ns = u64::from(state.target_residency_us) * 1_000;
+        let delay_ns = u64::from(state.exit_latency_us) * 1_000;
+        let above = ns < target_ns && (0..index).any(|i| self.enabled(i));
+        let below = ns >= target_ns
+            && ns > delay_ns
+            && (index + 1..self.len)
+                .find(|&i| self.enabled(i))
+                .is_some_and(|i| {
+                    ns - delay_ns >= u64::from(self.states[i].target_residency_us) * 1_000
+                });
+        let counters = &mut self.counters[index];
+        counters.usage = counters.usage.wrapping_add(1);
+        counters.time_ns = counters.time_ns.wrapping_add(ns);
+        counters.above = counters.above.wrapping_add(u64::from(above));
+        counters.below = counters.below.wrapping_add(u64::from(below));
+    }
+
+    /// The shortest POLL residency (cycles) a deeper enabled state would
+    /// have fit (`below` for POLL, whose exit latency is 0).
+    fn poll_below_cycles(&self) -> u64 {
+        (1..self.len)
+            .find(|&i| self.enabled(i))
+            .map_or(u64::MAX, |i| {
+                narf_time::ns_to_cycles(u64::from(self.states[i].target_residency_us) * 1_000)
+                    .max(1)
+            })
+    }
+}
+
+/// POLL accounting, kept outside the per-CPU lock: a POLL entry is one
+/// relax in the scheduler's idle loop and never reaches [`reflect_idle`].
+/// Only the owning CPU, with IRQs masked in [`enter_idle`], writes its
+/// counters, so an update is a relaxed load and store (no locked
+/// read-modify-write); readers on other CPUs load them relaxed.
+#[repr(align(64))]
+struct PollAcct {
+    usage: AtomicU64,
+    time_cycles: AtomicU64,
+    below: AtomicU64,
+    /// [`CpuIdle::poll_below_cycles`], republished under the CPU's lock
+    /// whenever its table or disable mask changes.
+    below_cycles: AtomicU64,
+}
+impl PollAcct {
+    #[inline]
+    fn note(&self, cycles: u64) {
+        let bump = |counter: &AtomicU64, by: u64| {
+            counter.store(
+                counter.load(Ordering::Relaxed).wrapping_add(by),
+                Ordering::Relaxed,
+            )
+        };
+        bump(&self.usage, 1);
+        bump(&self.time_cycles, cycles);
+        if cycles >= self.below_cycles.load(Ordering::Relaxed) {
+            bump(&self.below, 1);
         }
     }
 }
+static POLL_ACCT: [PollAcct; MAX_CPUS] = [const {
+    PollAcct {
+        usage: AtomicU64::new(0),
+        time_cycles: AtomicU64::new(0),
+        below: AtomicU64::new(0),
+        below_cycles: AtomicU64::new(u64::MAX),
+    }
+}; MAX_CPUS];
 #[repr(align(64))]
 struct CpuSlot(IrqSafeSpinLock<CpuIdle>);
 static CPUS: [CpuSlot; MAX_CPUS] =
@@ -303,10 +409,30 @@ fn refresh_states(cpu: usize) {
     }
     states[..len].sort_unstable_by_key(|s| (s.target_residency_us, s.exit_latency_us, s.id));
     let mut current = CPUS[cpu].0.lock();
+    // Accounting and a user disable follow the state (by id) into the
+    // new table; a state that left the table takes its counters with it.
+    let mut counters = [StateCounters::ZERO; MAX_IDLE_STATES];
+    let mut disabled = 0u16;
+    for (i, state) in states[..len].iter().enumerate() {
+        if let Some(old) = current.states[..current.len]
+            .iter()
+            .position(|s| s.id == state.id)
+        {
+            counters[i] = current.counters[old];
+            if !current.enabled(old) {
+                disabled |= 1 << i;
+            }
+        }
+    }
     current.states = states;
     current.len = len;
     current.mwait_polls = mwait_polls;
     current.generation = generation;
+    current.counters = counters;
+    current.disabled = disabled;
+    POLL_ACCT[cpu]
+        .below_cycles
+        .store(current.poll_below_cycles(), Ordering::Relaxed);
 }
 
 /// Whether `entry` is a polling idle given this CPU's MONITOR behaviour.
@@ -348,7 +474,7 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
         return IdlePlan::default();
     }
     refresh_states(hints.cpu);
-    let (states, len, history, latency, generation, mwait_polls) = {
+    let (states, len, history, latency, generation, mwait_polls, disabled) = {
         let state = CPUS[hints.cpu].0.lock();
         (
             state.states,
@@ -357,7 +483,26 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
             state.latency_limit_us,
             state.generation,
             state.mwait_polls,
+            state.disabled,
         )
+    };
+    // A user-disabled state is never offered (Linux governors skip
+    // `cpuidle_state_usage.disable`). `slot` maps an offered position back
+    // to the table's.
+    let (offered, offered_len, slot) = if disabled == 0 {
+        (states, len, IDENTITY_SLOTS)
+    } else {
+        let mut offered = states;
+        let mut slot = IDENTITY_SLOTS;
+        let mut n = 0;
+        for (i, state) in states[..len].iter().enumerate() {
+            if disabled & (1 << i) == 0 {
+                offered[n] = *state;
+                slot[n] = i as u8;
+                n += 1;
+            }
+        }
+        (offered, n, slot)
     };
     let deadline_us = hints.next_deadline_cycles.map_or(u64::MAX, |deadline| {
         narf_time::cycles_to_ns(deadline.saturating_sub(hints.now_cycles)) / 1_000
@@ -379,24 +524,27 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
                 state: CStateIdx(1),
                 stop_tick: true,
             },
-            |g| g.select(&context, &states[..len]),
+            |g| g.select(&context, &offered[..offered_len]),
         )
     });
-    let fits = |s: &&IdleState| {
+    let fits = |s: &IdleState| {
         u64::from(s.exit_latency_us) <= context.latency_limit_us
             && (s.id <= 1 || u64::from(s.target_residency_us) <= predicted)
     };
-    let chosen = states[..len]
-        .iter()
-        .filter(fits)
-        .find(|s| s.id == decision.state.0)
-        // An inaccurate short-idle prediction must not trap the CPU in an
-        // unbounded polling loop. C1 remains a fallback if the latency limit fits.
-        .or_else(|| states[..len].iter().filter(fits).find(|s| s.id == 1))
-        .copied()
-        .unwrap_or(POLL);
+    let pick = |id: u8| {
+        offered[..offered_len]
+            .iter()
+            .position(|s| s.id == id && fits(s))
+    };
+    // An inaccurate short-idle prediction must not trap the CPU in an
+    // unbounded polling loop. C1 remains a fallback if the latency limit
+    // fits; POLL is the last resort even when disabled, as Linux's state 0.
+    let (chosen, index) = pick(decision.state.0)
+        .or_else(|| pick(1))
+        .map_or((POLL, 0), |k| (offered[k], slot[k]));
     IdlePlan {
         state: chosen,
+        index,
         stop_tick: decision.stop_tick,
         polls: entry_polls(chosen.entry, mwait_polls),
         generation,
@@ -421,14 +569,25 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
 /// protocol. Returns with IRQs masked. `true` means a hardware idle state was
 /// entered.
 pub unsafe fn enter_idle(plan: IdlePlan, wake: &AtomicU32, armed: u32) -> bool {
-    if plan.cpu != narf_lib::percpu::current_cpu()
-        || plan.generation != STATE_GENERATION.load(Ordering::Acquire)
-    {
+    if plan.cpu != narf_lib::percpu::current_cpu() {
+        return false;
+    }
+    if plan.generation != STATE_GENERATION.load(Ordering::Acquire) {
+        // Cold: the table changed after selection. Linux counts a refused
+        // entry as `rejected` on the selected state.
+        let mut current = CPUS[plan.cpu].0.lock();
+        let index = usize::from(plan.index);
+        if current.generation == plan.generation && index < current.len {
+            let counters = &mut current.counters[index];
+            counters.rejected = counters.rejected.wrapping_add(1);
+        }
         return false;
     }
     match plan.state.entry {
         IdleEntry::Poll => {
+            let start = narf_time::now_cycles();
             core::hint::spin_loop();
+            POLL_ACCT[plan.cpu].note(narf_time::now_cycles().wrapping_sub(start));
             false
         }
         IdleEntry::Halt => {
@@ -469,7 +628,8 @@ pub fn reflect_idle(cpu: usize, plan: IdlePlan, elapsed_cycles: u64) {
     if cpu >= MAX_CPUS || matches!(plan.state.entry, IdleEntry::Poll) {
         return;
     }
-    let sample = narf_time::cycles_to_ns(elapsed_cycles) / 1_000;
+    let sample_ns = narf_time::cycles_to_ns(elapsed_cycles);
+    let sample = sample_ns / 1_000;
     {
         let mut current = CPUS[cpu].0.lock();
         let old = current.stats.predicted_idle_us;
@@ -486,6 +646,17 @@ pub fn reflect_idle(cpu: usize, plan: IdlePlan, elapsed_cycles: u64) {
             .residency_cycles
             .saturating_add(elapsed_cycles);
         current.stats.last_state = plan.state.id;
+        // Per-state accounting rides the same lock: no extra shared write.
+        let index = if current.generation == plan.generation {
+            Some(usize::from(plan.index))
+        } else {
+            current.states[..current.len]
+                .iter()
+                .position(|s| s.id == plan.state.id)
+        };
+        if let Some(index) = index.filter(|&i| i > 0 && i < current.len) {
+            current.account(index, sample_ns);
+        }
     }
     with_governor(cpu, |governor| {
         if let Some(governor) = governor {
@@ -494,10 +665,109 @@ pub fn reflect_idle(cpu: usize, plan: IdlePlan, elapsed_cycles: u64) {
     });
 }
 
+const IDENTITY_SLOTS: [u8; MAX_IDLE_STATES] = {
+    let mut slots = [0u8; MAX_IDLE_STATES];
+    let mut i = 0;
+    while i < MAX_IDLE_STATES {
+        slots[i] = i as u8;
+        i += 1;
+    }
+    slots
+};
+
+/// One state of a CPU's idle table with its accounting (Linux
+/// `cpuidle_state` + `cpuidle_state_usage`).
+#[derive(Clone, Copy, Debug)]
+pub struct IdleStateUsage {
+    pub state: IdleState,
+    /// Entries.
+    pub usage: u64,
+    /// Total residency, ns.
+    pub time_ns: u64,
+    /// Entries that woke before the target residency while a shallower
+    /// state was enabled.
+    pub above: u64,
+    /// Entries a deeper enabled state's target residency would have fit.
+    pub below: u64,
+    /// Selected plans that were dropped at entry because the table changed.
+    pub rejected: u64,
+    /// `CPUIDLE_STATE_DISABLED_BY_USER`.
+    pub disabled: bool,
+}
+
+/// Build this CPU's idle table now, as its next idle would.
+pub fn refresh_local_idle_states() {
+    refresh_states(narf_lib::percpu::current_cpu());
+}
+
+/// `cpu`'s idle table in selection order (POLL first) with each state's
+/// accounting; `None` until that CPU has built its table.
+pub fn idle_state_usage(cpu: usize) -> Option<alloc::vec::Vec<IdleStateUsage>> {
+    let current = CPUS.get(cpu)?.0.lock();
+    if current.generation == 0 || current.len == 0 {
+        return None;
+    }
+    let poll = &POLL_ACCT[cpu];
+    Some(
+        (0..current.len)
+            .map(|i| {
+                let counters = current.counters[i];
+                let mut row = IdleStateUsage {
+                    state: current.states[i],
+                    usage: counters.usage,
+                    time_ns: counters.time_ns,
+                    above: counters.above,
+                    below: counters.below,
+                    rejected: counters.rejected,
+                    disabled: !current.enabled(i),
+                };
+                if i == 0 {
+                    // POLL's target residency is 0: it is never `above`.
+                    row.usage = poll.usage.load(Ordering::Relaxed);
+                    row.time_ns = narf_time::cycles_to_ns(poll.time_cycles.load(Ordering::Relaxed));
+                    row.above = 0;
+                    row.below = poll.below.load(Ordering::Relaxed);
+                }
+                row
+            })
+            .collect(),
+    )
+}
+
+/// Disable or re-enable the state at `index` of `cpu`'s table for idle
+/// selection (`/sys/devices/system/cpu/cpuN/cpuidle/stateK/disable`).
+pub fn set_idle_state_disabled(
+    cap: &Cap<Power, Grant>,
+    cpu: usize,
+    index: usize,
+    disabled: bool,
+) -> Result<(), PowerError> {
+    cap.check_live()?;
+    let mut current = CPUS.get(cpu).ok_or(PowerError::NoMatchingState)?.0.lock();
+    if index >= current.len {
+        return Err(PowerError::NoMatchingState);
+    }
+    if disabled {
+        current.disabled |= 1 << index;
+    } else {
+        current.disabled &= !(1 << index);
+    }
+    POLL_ACCT[cpu]
+        .below_cycles
+        .store(current.poll_below_cycles(), Ordering::Relaxed);
+    Ok(())
+}
+
 pub(super) fn reset() {
     FIRMWARE.lock().clear();
     for cpu in &CPUS {
         *cpu.0.lock() = CpuIdle::new();
+    }
+    for poll in &POLL_ACCT {
+        poll.usage.store(0, Ordering::Relaxed);
+        poll.time_cycles.store(0, Ordering::Relaxed);
+        poll.below.store(0, Ordering::Relaxed);
+        poll.below_cycles.store(u64::MAX, Ordering::Relaxed);
     }
     STATE_GENERATION.fetch_add(1, Ordering::Release);
 }
