@@ -579,6 +579,11 @@ pub fn install_task_id_lookup(lookup: TaskIdLookupFn) {
         }
         crate::task::with_task_local(tid, |task| task.storage_io.clone())
     });
+    // Disks whose queue has `add_random` on feed completion timings to
+    // the CSPRNG pool (`add_disk_randomness`).
+    narf_block::knobs::install_disk_randomness(Some(
+        narf_filesystem::csprng::add_device_randomness,
+    ));
 }
 
 static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =
