@@ -1502,6 +1502,12 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         false
     }
 
+    /// `true` for a `proc_symlink` entry: [`Self::read`] is the link
+    /// target, and the node stats and lists as a symlink.
+    fn is_symlink(&self) -> bool {
+        false
+    }
+
     /// Handle a write. Default returns `FsError::ReadOnly`.
     fn write(&self, _buf: &[u8]) -> Result<usize, FsError> {
         Err(FsError::ReadOnly)
@@ -1608,6 +1614,24 @@ fn insert_into(map: &mut BTreeMap<String, ProcNode>, components: &[&str], file: 
     }
 }
 
+/// A `proc_symlink` entry (fs/proc/generic.c): a fixed link target, which
+/// path walks follow and `readlink(2)` returns. It stats as `S_IFLNK` 0777
+/// with `st_size` the target's length, as `proc_symlink` sets `de->size`.
+#[derive(Debug)]
+pub struct ProcSymlink(pub &'static str);
+
+impl ProcFile for ProcSymlink {
+    fn read(&self) -> Vec<u8> {
+        self.0.as_bytes().to_vec()
+    }
+    fn is_symlink(&self) -> bool {
+        true
+    }
+    fn perms(&self) -> u16 {
+        0o777
+    }
+}
+
 /// Remove a previously-registered procfs file. Returns `true` iff
 /// an entry existed at that path. Empty parent directories are
 /// left in place — Linux's `remove_proc_entry` does the same.
@@ -1651,6 +1675,7 @@ pub(crate) enum ProcNodeSnapshot {
 pub(crate) enum ProcNodeKind {
     File,
     Dir,
+    Symlink,
 }
 
 /// Look up a node in the registry by relative path.
@@ -1718,6 +1743,7 @@ fn snapshot_dir(m: &BTreeMap<String, ProcNode>) -> Vec<(String, ProcNodeKind)> {
     m.iter()
         .map(|(k, v)| {
             let kind = match v {
+                ProcNode::File(f) if f.is_symlink() => ProcNodeKind::Symlink,
                 ProcNode::File(_) => ProcNodeKind::File,
                 ProcNode::Dir(_) => ProcNodeKind::Dir,
             };
@@ -1831,11 +1857,20 @@ impl FileOps for ProcDynFile {
         Box::pin(async move { result })
     }
     fn stat(&self) -> Stat {
+        let link = self.file.is_symlink();
         Stat {
-            size: 0,
+            size: if link {
+                self.file.read().len() as u64
+            } else {
+                0
+            },
             blocks: 0,
             mode: Mode {
-                file_type: FileType::File,
+                file_type: if link {
+                    FileType::Symlink
+                } else {
+                    FileType::File
+                },
                 perms: self.file.perms(),
             },
             mtime_cycles: self.file.mtime_cycles(),
@@ -2939,6 +2974,7 @@ impl DirOps for ProcRoot {
                 file_type: match kind {
                     ProcNodeKind::File => FileType::File,
                     ProcNodeKind::Dir => FileType::Dir,
+                    ProcNodeKind::Symlink => FileType::Symlink,
                 },
             });
         }
@@ -3029,6 +3065,7 @@ impl DirOps for ProcDynamicDir {
                 let file_type = match kind {
                     ProcNodeKind::File => FileType::File,
                     ProcNodeKind::Dir => FileType::Dir,
+                    ProcNodeKind::Symlink => FileType::Symlink,
                 };
                 DirEntry {
                     name: name.into(),

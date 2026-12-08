@@ -402,6 +402,18 @@ as `esrt/{fw_resource_count,fw_resource_count_max,fw_resource_version}` and
 capsule_flags,last_attempt_version,last_attempt_status}`, all 0400 and read
 live.
 
+With a boot Devicetree (`narf_bus::boot_dtb()`, version 16 or 17), the provider
+builds `/sys/firmware/devicetree/base` as `of_core_init` does: the struct block
+in pre-order, one directory per node named by `kbasename(full_name)` and one
+binary file per property (0444, sized to the value; `security-*` properties
+0400 with size 0). A node without a `name` property gets the one
+`populate_properties` makes (the node name before its unit address, NUL
+terminated). Names that collide in one directory are renamed `<name>#<N>`
+(`safe_name`), properties after a node's first subnode are dropped as libfdt
+drops them, and nodes 63 or more levels deep are skipped (`FDT_MAX_DEPTH`).
+Property files read the reserved firmware blob on demand. `/sys/firmware/fdt`
+(0400) is the whole blob (`of_fdt_raw_init`, without its boot-time CRC check).
+
 `sysfs::kobject_notify(kobj, attribute)` publishes a text-attribute change
 after its value changes. Each open has an independent event cursor (shared
 by dup/fork): `poll`/`epoll` report `POLLPRI|POLLERR` until that open reads
@@ -2907,6 +2919,18 @@ The registry adapter's `open_instance_checked` calls it after the DAC check,
 in the opener's context. A file whose content depends on who opened it, or
 that streams a large body, returns its own `FileOps`, which then serves every
 read and write on that descriptor.
+
+A registry entry can also be a symlink, Linux's `proc_symlink`:
+
+```rust
+fn is_symlink(&self) -> bool { false }        // ProcFile default
+pub struct ProcSymlink(pub &'static str);     // fixed target, 0777
+```
+
+An entry whose `is_symlink()` is true lists as `DT_LNK`, stats as `S_IFLNK`
+with `st_size` the target's length, and `read()` is the target that path
+walks follow and `readlink(2)` returns. `/proc/device-tree` is one
+(`/sys/firmware/devicetree/base`, registered when a Devicetree is present).
 
 ### 3.15 CPU statistics (`/proc/stat`, `/proc/softirqs`, task stat times)
 

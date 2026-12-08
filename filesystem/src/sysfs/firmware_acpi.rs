@@ -190,7 +190,7 @@ fn table_names(list: &[Table]) -> Vec<String> {
 
 /// Attribute names are `&'static str`: keep one copy of each name ever
 /// published.
-fn intern(name: &str) -> &'static str {
+pub(super) fn intern(name: &str) -> &'static str {
     static NAMES: IrqSafeSpinLock<BTreeMap<String, &'static str>> =
         IrqSafeSpinLock::new(BTreeMap::new());
     let mut names = NAMES.lock();
