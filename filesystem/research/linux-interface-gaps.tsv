@@ -46,3 +46,23 @@ path	status	missing	owner	note
 /sys/kernel/btf/vmlinux	deferred	Kernel BTF (absent by design: kfuncs use Rust-derived descriptors)	bpf/	see userspace/src/handlers/sys_bpf_btf.rs header
 /sys/devices/system/{clocksource/,edac/,machinecheck/}	not-started	-	time/, observability/	-
 /sys/class/net/<if>/queues/tx-<N>/{xps_cpus,xps_rxqs,tx_maxrate}, phys_port_name	not-started	-	net/	-
+/sys/bus/usb/devices/usb<N>-port<M>/	skipped	Hub interface kobjects to hang port devices from (connect_type, disable, location, quirks, over_current_count)	drivers/usb/	drivers/usb/core/port.c
+/sys/bus/usb/devices/<intf>/authorized and usb<N>/{authorized,interface_authorized_default}	skipped	Per-interface authorization and a root-hub gate	drivers/usb/	-
+/sys/bus/usb/devices/<dev>/{ltm_capable,rx_lanes,tx_lanes}	skipped	BOS descriptor parsing (LTM) and SuperSpeedPlus lane counts	drivers/usb/	-
+/sys/bus/usb/devices/<dev>/quirks	partial	Only the avoid_reset bit; no USB quirk table	drivers/usb/	-
+/sys/bus/usb/devices/<dev>/authorized	gap	Deauthorizing detaches and re-enumerates the device (new devnum, remove/add uevents) instead of keeping it addressed and unconfigured	drivers/usb/	usb_deauthorize_device
+/sys/bus/usb/devices/<dev>/urbnum	gap	Counts doorbell rings, not URB submissions	drivers/usb/ (xhci)	-
+/sys/bus/pci/devices/<BDF>/power/control	gap	On a function without a runtime-PM driver, auto is stored and reported but has no effect (runtime_status reads unsupported)	power/ (runtime_pm)	-
+/sys/module/workqueue/parameters/power_efficient	skipped	A power-efficient workqueue mode	scheduler/	-
+/sys/module/usbcore/parameters/*	gap	usbcore.* kernel command-line values are not parsed (the usb crate has no narf-boot dependency); runtime writes work	drivers/usb/	-
+/sys/module/pcie_aspm/parameters/policy	gap	Writes return EPERM: NARF leaves ASPM as firmware programmed it (Linux's firmware-owns-ASPM behaviour)	bus/ (aspm)	-
+/sys/module/snd_hda_intel/parameters/power_save	gap	power_save=0 does not wake a controller that is already parked; it stays parked until next use	drivers/sound/ (hda)	-
+/sys/class/powercap/intel-rapl:*	partial	Limits are read-only; only package 0; no AMD per-core zone (needs an MSR read on a chosen CPU); Silvermont-era Atom, Sapphire/Emerald Rapids psys and Hygon not covered	power/ (powercap), arch/	-
+/sys/block/<disk>/queue/{max_sectors_kb,discard_max_bytes,read_ahead_kb,nr_requests,write_cache,rotational,add_random,iostats,nomerges,rq_affinity}	gap	Stored and reported, but nothing consumes them: requests split at the device limit, trim ranges unsplit, no block read-ahead, tag count fixed, no I/O scheduler, no entropy feed, accounting always on, no merging, completions on the driver's CPU	block/, filesystem/ (page_cache)	values come from BlockDevice::topology(); each knob has a LINUX-GAP comment in filesystem/src/sysfs/block_queue.rs
+/sys/block/<disk>/<part>/queue/	partial	Partitions expose only scheduler and logical_block_size	filesystem/ (sysfs)	-
+/sys/firmware/acpi/tables/dynamic/	partial	Tracking of runtime-loaded tables (directory stays empty)	acpi/, aml/	-
+/sys/firmware/acpi/interrupts/	skipped	GPE and SCI counters	aml/, acpi/, power/	gpeXX, sci, sci_not, error, gpe_all, ff_*
+/sys/firmware/efi/ (aarch64)	skipped	An EFI system-table pointer in the aarch64 boot handoff	boot/	x86_64 has fw_platform_size, systab, fw_vendor, runtime, config_table, esrt/
+/sys/firmware/efi/esrt/	gap	Not published when the ESRT lies in E820 RAM the frame allocator owns	boot/, memory/	efi_esrt_init checks otherwise matched
+/sys/firmware/memmap/ (aarch64)	not-started	A raw firmware memory map from the aarch64 boot path	boot/	x86_64 done from the sanitized E820 map
+/sys/firmware/fdt	gap	No boot-time CRC check of the blob	firmware/fdt	-
