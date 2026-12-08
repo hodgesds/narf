@@ -214,8 +214,14 @@ current_governor,current_governor_ro}` (`acpi_idle` on x86_64, `none`
 elsewhere; `current_governor` switches between `linear-scan` and `menu`) and,
 on x86_64, `cpuN/cpuidle/stateK/{name,desc,latency,residency,power,usage,time,
 rejected,above,below,disable,default_status}`, registered from a task pinned
-to each CPU after it builds its table. LPIT residency is not exposed (LPIT is
-parsed only).
+to each CPU after it builds its table. On x86_64 the global directory also
+carries Linux `acpi_lpit.c`'s `low_power_idle_system_residency_us` (the first
+enabled LPIT native entry with a system-memory counter, mapped uncached and
+read at its bit width) and `low_power_idle_cpu_residency_us` (the first with
+an FFH MSR counter, read with `rdmsr_or_gp` on the reading CPU, masked to its
+bit field), each `ticks * 1000000 / frequency` with the frequency from the
+entry or `tsc_khz * 1000`, and present only when the LPIT describes it
+(`narf_acpi::lpit`).
 
 ### 3.2 DVFS
 

@@ -36,6 +36,7 @@ pub mod fan;
 pub mod gpe_wake;
 pub mod ioapic;
 pub mod lid;
+pub mod lpit;
 pub mod smbios;
 
 mod tests;
