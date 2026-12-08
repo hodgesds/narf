@@ -71,6 +71,7 @@ pub mod pci_events;
 pub mod pci_express;
 pub mod pci_ide;
 pub mod pci_link;
+pub mod pci_reset;
 pub mod pcie;
 pub mod pcie_aer;
 pub mod pcie_dpc;
