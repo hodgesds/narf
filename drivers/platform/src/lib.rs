@@ -58,6 +58,8 @@ pub mod fan;
 pub mod intel_hid;
 /// Intel VSEC / PMT — telemetry + crashlog capability discovery.
 #[cfg(target_arch = "x86_64")]
+pub mod intel_pmc_core;
+#[cfg(target_arch = "x86_64")]
 pub mod intel_vsec;
 pub mod ipmi;
 pub mod itco_wdt;
@@ -201,6 +203,17 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "tpm", || {
         tpm::try_init_default();
+        InitResult::Ok
+    });
+    // `pmc_core_probe` (Intel TGL/ADL/RPL): PWRMBASE and `pmc_core/`.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Device, "intel-pmc-core", || {
+        if let Err(error) = intel_pmc_core::init() {
+            if error != intel_pmc_core::PmcError::UnknownCpu {
+                use core::fmt::Write as _;
+                let _ = writeln!(narf_console::Writer, "intel_pmc_core: not bound: {error:?}");
+            }
+        }
         InitResult::Ok
     });
     // `amd_pmc_probe`, once PCI enumeration has listed the root complex: the

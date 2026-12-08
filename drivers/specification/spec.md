@@ -451,6 +451,17 @@ HID is one of `AMDI0102`, `AMDI0103`, `AMDI0105`, `AMDI0107` or `AMDI0108`.
 `param_set_bool`. The root complex `00:00.0` must be Rembrandt, Phoenix or a
 1Ah M20H/M60H part.
 
+**Intel PMC core.** `intel_pmc_core` (Linux `intel/pmc/core.c`) binds on
+TGL-L / ADL-P / RPL-P (`tgl_reg_map`) and ADL-S / RPL / RPL-S / BTL
+(`adl_reg_map`). PWRMBASE is the LPIT SLP_S0 counter address less the map's
+counter offset, else `0xFE000000`. `Pmc` reads it through `Regs`
+(`read32`/`read8`/`write32`) and backs `/sys/kernel/debug/pmc_core/`:
+`slp_s0_residency_usec`, `pch_ip_power_gating_status`, `ltr_show`,
+`ltr_ignore`, `ltr_restore`, `package_cstate_show`,
+`substate_residencies` and `lpm_latch_mode`. The LPM status registers,
+`substate_requirements` (ACPI `_DSM`) and the suspend-time LTR ignore are
+not ported.
+
 **SMU mailbox.** `amd_smu` holds the mailbox that `amd_pmc` and `amd_pmf`
 share:
 
