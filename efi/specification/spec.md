@@ -34,11 +34,15 @@ UEFI Runtime Services + variable + time codecs.
   decode_boot_order, encode_boot_next, boot_variable_name,
   parse_boot_number, LOAD_OPTION_ACTIVE, BOOT_OPTION_ATTRIBUTES}`.
 - `system_table::{TableHeader, signature::*, crc32_ieee,
-  decode_configuration_table}`.
+  decode_configuration_table}`. Each `signature::*` constant is the
+  table's ASCII signature read as a little-endian `u64` (EDK2
+  `SIGNATURE_64`), e.g. `RUNTIME_SERVICES` = `"RUNTSERV"` =
+  `0x56524553544E5552`.
 - `runtime::{install, is_available, get_time, get_variable,
   get_variable_with_attributes, get_next_variable, list_variables,
   set_variable, query_variable_info, reset_system,
-  set_virtual_address_map, validate_table, EfiMemoryDescriptor}`
+  set_virtual_address_map, validate_table, EfiMemoryDescriptor,
+  EFI_ABORTED}`
   provides the validated and allocation-bounded dispatch surface.
   The runtime is live on EFI boots: the boot path preserves the
   final EFI memory map (Multiboot2 tag 17 on x86_64, the
@@ -47,6 +51,38 @@ UEFI Runtime Services + variable + time codecs.
   window and installs the table at its window address. On a
   non-EFI boot no map is preserved and the runtime stays
   unavailable, exactly as before this wiring.
+  - `set_virtual_address_map(rt, descriptors, descriptor_version,
+    virtual_base, virtual_window_size)` tells firmware
+    `DescriptorSize` = 40, the stride of the `EfiMemoryDescriptor`
+    array it is handed. The boot path copies only each firmware
+    descriptor's 40-byte prefix; the firmware's own stride (48 on
+    EDK2-derived firmware) describes the original map, not the copy,
+    so it is not a parameter.
+- `runtime::{CallEnv, set_call_env, disable_after_fault,
+  disabled_after_fault}`: every firmware call goes through the
+  registered `CallEnv` (Linux `arch_efi_call_virt_setup` /
+  `_teardown` around `efi_call_virt_pointer`). The frame registers
+  one before installing the table: calls are serialised
+  (`efi_runtime_lock`) with preemption off and, on x86_64, the
+  caller's FPU state is saved around the call with FCW 0x037F /
+  MXCSR 0x1F80 loaded, and firmware #PF/#GP faults are contained
+  (`efi_crash_gracefully_on_page_fault`): the call returns
+  `EFI_ABORTED` and the runtime is disabled for the rest of the
+  boot (`is_available()` turns false; every later call is refused).
+  Closures handed to the environment own no `Drop` values: an
+  aborted call abandons its frame without unwinding.
+- `memattr::{MemAttrTable, PagePerms, base_perms, page_perms,
+  entry_is_valid, entry_valid_in, table_len, header,
+  EFI_MEMORY_ATTRIBUTES_TABLE_GUID, EFI_MEMORY_WB, EFI_MEMORY_RO,
+  EFI_MEMORY_XP}` (UEFI 2.10 §4.6.4; Linux
+  `drivers/firmware/efi/memattr.c`). Runtime-window permissions:
+  runtime code RW+X (its PE images carry `.data`), everything else
+  RW+NX, uncached without `EFI_MEMORY_WB` (Linux `__map_region`),
+  then per page the first valid Memory Attributes Table entry sets
+  writable iff not `RO` and executable iff not `XP`
+  (`efi_update_mem_attr`). Tables with version > 2, a descriptor
+  size outside [40, memory-map stride] or more than 64k entries are
+  ignored, as Linux's `efi_memattr_init` does.
 
 ## Out of scope
 

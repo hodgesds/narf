@@ -2072,6 +2072,40 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         return;
     }
 
+    // EFI runtime firmware faults (Linux `efi_crash_gracefully_on_page_fault`).
+    // A #PF/#GP raised by firmware code inside a guarded runtime call
+    // aborts that call: resume the guarded-call trampoline's recovery
+    // label on its saved stack, which returns EFI_ABORTED and leaves the
+    // runtime disabled. This runs BEFORE the kernel-mode demand-paging /
+    // COW paths below: firmware only ever receives kernel buffers, so a
+    // firmware fault on a user-half address is a firmware bug (a stale
+    // physical pointer), and servicing it would allocate or COW-split
+    // pages in the calling task's address space on firmware's behalf.
+    // Linux avoids the same hazard by running calls on `efi_mm`. Only
+    // kernel-mode faults whose RIP is firmware code qualify while a
+    // guarded call is in flight (`efi_runtime::guard::recover`); every
+    // other trap pays one compare.
+    if (frame.cs & 3) == 0 && (frame.vector == 13 || frame.vector == 14) {
+        let fault_addr = if frame.vector == 14 {
+            let cr2: u64;
+            // SAFETY: reading CR2 at CPL=0 is always defined.
+            unsafe {
+                core::arch::asm!("mov {v}, cr2", v = out(reg) cr2,
+                    options(nomem, nostack, preserves_flags));
+            }
+            cr2
+        } else {
+            0
+        };
+        if let Some((rip, rsp)) =
+            crate::efi_runtime::recover_firmware_fault(frame.vector, frame.rip, fault_addr)
+        {
+            frame.rip = rip;
+            frame.rsp = rsp;
+            return;
+        }
+    }
+
     // COW write-fault recovery (user-mode only). When a fork()'d
     // process writes a shared, write-protected page for the first
     // time, #PF lands here with the present + write + user bits

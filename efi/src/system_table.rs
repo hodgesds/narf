@@ -15,10 +15,22 @@ use alloc::vec::Vec;
 use crate::variable::Guid;
 
 /// Magic signatures (UEFI 2.10 §4.x) used to identify each table.
+///
+/// Each is the table's eight ASCII signature bytes read as a
+/// little-endian `u64` — EDK2's `SIGNATURE_64(...)` in
+/// `MdePkg/Include/Uefi/UefiSpec.h`. Spelling them as byte strings
+/// keeps a mistyped hex literal from rejecting every real firmware
+/// table: `RUNTIME_SERVICES` was once `0x5652_4553_4E54_4D52`
+/// ("RMTNSERV"), so no machine's Runtime Services table validated.
+/// (Linux's own `EFI_RUNTIME_SERVICES_SIGNATURE` in
+/// `include/linux/efi.h` is also mistyped, but Linux never checks it.)
 pub mod signature {
-    pub const SYSTEM_TABLE: u64 = 0x5453_5953_2049_4249; // "IBI SYST"
-    pub const BOOT_SERVICES: u64 = 0x5652_4553_544F_4F42; // "BOOT SERV"
-    pub const RUNTIME_SERVICES: u64 = 0x5652_4553_4E54_4D52; // "RNTM SERV"
+    /// `EFI_SYSTEM_TABLE_SIGNATURE`, "IBI SYST".
+    pub const SYSTEM_TABLE: u64 = u64::from_le_bytes(*b"IBI SYST");
+    /// `EFI_BOOT_SERVICES_SIGNATURE`, "BOOTSERV".
+    pub const BOOT_SERVICES: u64 = u64::from_le_bytes(*b"BOOTSERV");
+    /// `EFI_RUNTIME_SERVICES_SIGNATURE`, "RUNTSERV".
+    pub const RUNTIME_SERVICES: u64 = u64::from_le_bytes(*b"RUNTSERV");
 }
 
 /// `EFI_TABLE_HEADER` — 24 bytes, prefixes every UEFI table

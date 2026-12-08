@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
+// Related Linux source (v7.4-rc5): arch/x86/platform/efi/efi_64.c
+// (__map_region, efi_update_mem_attr, arch_efi_call_virt_setup),
+// arch/x86/platform/efi/quirks.c (efi_crash_gracefully_on_page_fault),
+// drivers/firmware/efi/runtime-wrappers.c (efi_runtime_lock).
 
 //! EFI Runtime Services bring-up: `SetVirtualAddressMap` + window install.
 //!
@@ -18,7 +22,12 @@
 //! run while firmware code is executable. `install_runtime_window_and_table`
 //! runs AFTER `init_mmu` (in the `Ok` arm, after
 //! `release_early_ceiling`), mapping the runtime regions into the
-//! window and installing the table at its window VA.
+//! window and installing the table at its window VA. It must also
+//! run BEFORE the first `new_user_pml4_on` (`setup_pcid_domains`):
+//! PML4[256..512] is snapshot-copied by value into every per-domain
+//! and user root, so PML4[383] has to exist in the kernel root by
+//! then. A root missing it would fault on firmware entry; the guard
+//! contains that, but the runtime would be disabled for the boot.
 //!
 //! Sequencing (aarch64): both run in the `init_mmu` `Ok` arm after
 //! the GIC remap, before `start_aps`. `enter_virtual_mode` clears
@@ -32,6 +41,22 @@
 //! non-EFI boot. The runtime is an optional service, never a boot
 //! requirement.
 //!
+//! Window permissions follow Linux `__map_region` +
+//! `efi_runtime_update_mappings` (`arch/x86/platform/efi/efi_64.c`):
+//! runtime code RW+X (its PE images carry `.data`), everything else
+//! RW+NX, uncached without `EFI_MEMORY_WB`, then tightened per page by
+//! the firmware's Memory Attributes Table (`narf_efi::memattr`).
+//!
+//! Every runtime call runs in the environment registered with
+//! `narf_efi::runtime::set_call_env` (Linux `arch_efi_call_virt_setup`
+//! / `_teardown`): serialised, preemption off and, on x86_64, with
+//! the interrupted context's FPU state saved around the call and the
+//! UEFI-mandated FCW/MXCSR loaded for it. On x86_64 a fault raised by
+//! firmware code during a call (or during the SVAM transition) is
+//! contained (Linux `efi_crash_gracefully_on_page_fault`): the trap
+//! handler resumes the guarded-call trampoline, the call returns
+//! `EFI_ABORTED` and the runtime is disabled for the rest of the boot.
+//!
 //! Known limitation: on aarch64 the final memory-map buffer is a
 //! pool allocation at an arbitrary address; when it lands at or
 //! above the TTBR1 window's end (PA 0x8000_0000, i.e. on machines
@@ -41,11 +66,14 @@
 //! change could copy the map into a low allocation in the loader.
 
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_boot::firmware as boot_firmware;
+use narf_efi::memattr::{self, MemAttrTable, PagePerms};
 use narf_efi::runtime as efi_runtime;
-use narf_memory::{PhysAddr, VirtAddr};
+#[cfg(target_arch = "aarch64")]
+use narf_memory::PhysAddr;
+use narf_memory::VirtAddr;
 
 /// Physical address of the Runtime Services table, captured by
 /// `enter_virtual_mode` (the table does not move across SVAM, only
@@ -64,8 +92,13 @@ pub enum EfiRuntimeError {
     NoRuntimeServices,
     /// The table header failed validation.
     BadTable,
-    /// `SetVirtualAddressMap` returned an error (or was refused).
-    SvamFailed,
+    /// `SetVirtualAddressMap` returned this error status (or the
+    /// wrapper refused the call).
+    SvamFailed(efi_runtime::EfiStatus),
+    /// Firmware faulted inside `SetVirtualAddressMap`; the call was
+    /// aborted (x86_64 only: the trampoline guard is x86_64's).
+    #[cfg(target_arch = "x86_64")]
+    SvamFaulted,
     /// A runtime region does not fit the firmware window.
     OutOfWindow,
     /// The window slot is already occupied.
@@ -83,10 +116,28 @@ pub enum EfiRuntimeError {
 /// Log a bring-up failure on the console. Boot continues with the
 /// runtime unavailable.
 pub fn log_fail(step: &str, e: EfiRuntimeError) {
-    let _ = writeln!(
-        narf_console::Writer,
-        "  efi: {step} failed ({e:?}) — runtime services unavailable"
-    );
+    match e {
+        EfiRuntimeError::SvamFailed(status) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  efi: {step} failed (SvamFailed status={status:#x}) — runtime services unavailable"
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        EfiRuntimeError::SvamFaulted => {
+            let (vector, rip, addr) = guard::last_fault();
+            let _ = writeln!(
+                narf_console::Writer,
+                "  efi: {step} failed (firmware fault: vector {vector} rip={rip:#x} addr={addr:#x}) — runtime services unavailable"
+            );
+        }
+        _ => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  efi: {step} failed ({e:?}) — runtime services unavailable"
+            );
+        }
+    }
 }
 
 /// x86_64, before `init_mmu`: perform `SetVirtualAddressMap`
@@ -134,20 +185,32 @@ pub fn enter_virtual_mode() -> Result<(), EfiRuntimeError> {
     let rt = rt_phys as *const efi_runtime::EfiRuntimeServicesTable;
     // SAFETY: rt points at the firmware table in identity-mapped memory.
     unsafe { efi_runtime::validate_table(rt) }.map_err(|_| EfiRuntimeError::BadTable)?;
-    // SAFETY: descriptors are the preserved final map; the SVAM
-    // pointer is < 4 GiB, hence executable through the identity map.
-    let status = unsafe {
-        efi_runtime::set_virtual_address_map(
-            rt,
-            map,
-            boot_firmware::efi_memory_map_descriptor_size(),
-            boot_firmware::efi_memory_map_descriptor_version(),
-            narf_memory::EFI_RUNTIME_WINDOW_BASE,
-            narf_memory::EFI_RUNTIME_WINDOW_SIZE,
-        )
-    };
+    let version = boot_firmware::efi_memory_map_descriptor_version();
+    let mut status = efi_runtime::EFI_ABORTED;
+    // The transition runs inside the fault guard: firmware that
+    // faults here (touching memory outside the 0..4 GiB identity map,
+    // say) aborts SVAM instead of taking the boot down. The IDT is
+    // live (`_start_rust` loads it first) and IRQs are masked.
+    let completed = guard::run(|| {
+        // SAFETY: descriptors are the preserved final map; the SVAM
+        // pointer is < 4 GiB, hence executable through the identity
+        // map.
+        status = unsafe {
+            efi_runtime::set_virtual_address_map(
+                rt,
+                map,
+                version,
+                narf_memory::EFI_RUNTIME_WINDOW_BASE,
+                narf_memory::EFI_RUNTIME_WINDOW_SIZE,
+            )
+        };
+    });
+    if !completed {
+        efi_runtime::disable_after_fault();
+        return Err(EfiRuntimeError::SvamFaulted);
+    }
     if efi_runtime::efi_error(status) {
-        return Err(EfiRuntimeError::SvamFailed);
+        return Err(EfiRuntimeError::SvamFailed(status));
     }
     RT_PHYS.store(rt_phys, Ordering::Release);
     Ok(())
@@ -219,14 +282,13 @@ pub fn enter_virtual_mode() -> Result<(), EfiRuntimeError> {
         efi_runtime::set_virtual_address_map(
             rt,
             map,
-            boot_firmware::efi_memory_map_descriptor_size(),
             boot_firmware::efi_memory_map_descriptor_version(),
             narf_memory::EFI_RUNTIME_WINDOW_BASE,
             narf_memory::EFI_RUNTIME_WINDOW_SIZE,
         )
     };
     if efi_runtime::efi_error(status) {
-        return Err(EfiRuntimeError::SvamFailed);
+        return Err(EfiRuntimeError::SvamFailed(status));
     }
     RT_PHYS.store(rt_phys, Ordering::Release);
     Ok(())
@@ -292,6 +354,12 @@ fn clear_ttbr0_exec_block(start: u64, end: u64) -> Result<(), EfiRuntimeError> {
 /// installed; aarch64: TTBR1). On x86_64 PML4[383] must be free;
 /// the window is installed before any user/domain PML4 exists, so
 /// the PML4[256..511] snapshot copy propagates it.
+///
+/// Page permissions follow Linux (module docs): runtime code RW+X,
+/// other regions RW+NX, uncached without `EFI_MEMORY_WB`, each page
+/// then narrowed by the Memory Attributes Table when firmware
+/// publishes one. The call environment is registered before the
+/// table is installed, so no runtime call can bypass it.
 pub fn install_runtime_window_and_table() -> Result<(), EfiRuntimeError> {
     let Some(map) = boot_firmware::efi_memory_map() else {
         return Err(EfiRuntimeError::NoEfiMap);
@@ -315,6 +383,8 @@ pub fn install_runtime_window_and_table() -> Result<(), EfiRuntimeError> {
             return Err(EfiRuntimeError::WindowBusy);
         }
     }
+    let attributes = memory_attributes_table();
+    let mut regions = 0usize;
     for d in map {
         if !d.is_runtime() {
             continue;
@@ -332,34 +402,727 @@ pub fn install_runtime_window_and_table() -> Result<(), EfiRuntimeError> {
         if end > narf_memory::EFI_RUNTIME_WINDOW_SIZE {
             return Err(EfiRuntimeError::OutOfWindow);
         }
-        #[cfg(target_arch = "x86_64")]
-        let flags = if d.is_runtime_code() {
-            narf_memory::paging::PtFlags::PRESENT
-        } else {
-            narf_memory::paging::PtFlags::WRITABLE | narf_memory::paging::PtFlags::NO_EXEC
-        };
-        #[cfg(target_arch = "aarch64")]
-        let flags = if d.is_runtime_code() {
-            narf_memory::paging::PtFlags::AP_RO_EL1
-        } else {
-            narf_memory::paging::PtFlags::PXN | narf_memory::paging::PtFlags::UXN
-        };
+        regions += 1;
         let mut phys = d.physical_start;
         while phys < end {
+            let flags = window_flags(memattr::page_perms(d, phys, attributes.as_ref()));
             let va = narf_memory::EFI_RUNTIME_WINDOW_BASE + phys;
             // SAFETY: root is the live kernel root; phys is a
             // firmware runtime page; the window slot was checked
             // free (x86_64) or is a fresh L1 range (aarch64).
             unsafe {
-                narf_memory::paging::map_4kb(root, VirtAddr::new(va), PhysAddr::new(phys), flags)
+                narf_memory::paging::map_4kb(
+                    root,
+                    VirtAddr::new(va),
+                    narf_memory::PhysAddr::new(phys),
+                    flags,
+                )
             }
             .map_err(|_| EfiRuntimeError::MapFailed)?;
             phys += 4096;
         }
     }
+    efi_runtime::set_call_env(call_env);
     let rt_virt = (narf_memory::EFI_RUNTIME_WINDOW_BASE + rt_phys)
         as *const efi_runtime::EfiRuntimeServicesTable;
     // SAFETY: the window mapping above covers the table's region.
     unsafe { efi_runtime::install(rt_virt) }.map_err(|_| EfiRuntimeError::BadTable)?;
+    match attributes {
+        Some(t) => {
+            let valid = t.valid_entries(map).count();
+            let _ = writeln!(
+                narf_console::Writer,
+                "  efi: runtime services live — {regions} runtime regions in the firmware window; memory attributes table v{} ({valid}/{} entries applied)",
+                t.version,
+                t.entry_count,
+            );
+        }
+        None => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  efi: runtime services live — {regions} runtime regions in the firmware window; no memory attributes table (runtime code mapped RW+X)"
+            );
+        }
+    }
     Ok(())
+}
+
+/// Page-table flags for one window page.
+#[cfg(target_arch = "x86_64")]
+fn window_flags(p: PagePerms) -> narf_memory::paging::PtFlags {
+    use narf_memory::paging::PtFlags;
+    let mut flags = PtFlags::PRESENT;
+    if p.writable {
+        flags |= PtFlags::WRITABLE;
+    }
+    if !p.executable {
+        flags |= PtFlags::NO_EXEC;
+    }
+    if !p.cacheable {
+        // PCD, as Linux sets `_PAGE_PCD` without `EFI_MEMORY_WB`.
+        flags |= PtFlags::NO_CACHE;
+    }
+    flags
+}
+
+/// Page-table flags for one window page. Never EL0-executable;
+/// device memory without `EFI_MEMORY_WB`, as Linux maps EFI MMIO
+/// regions `PROT_DEVICE_nGnRE`.
+#[cfg(target_arch = "aarch64")]
+fn window_flags(p: PagePerms) -> narf_memory::paging::PtFlags {
+    use narf_memory::paging::PtFlags;
+    let mut flags = PtFlags::UXN;
+    if !p.writable {
+        flags = flags | PtFlags::AP_RO_EL1;
+    }
+    if !p.executable {
+        flags = flags | PtFlags::PXN;
+    }
+    if !p.cacheable {
+        flags = flags | PtFlags::ATTR_DEVICE;
+    }
+    flags
+}
+
+/// The firmware's Memory Attributes Table, read in place through the
+/// kernel's mapping of firmware memory. `None` when firmware
+/// publishes none or the table fails Linux's `efi_memattr_init`
+/// checks; the window then keeps the base permissions.
+fn memory_attributes_table() -> Option<MemAttrTable<'static>> {
+    let systab = boot_firmware::firmware_handoff().efi_system_table?;
+    let mat = boot_firmware::find_efi_config_table(
+        systab,
+        &memattr::EFI_MEMORY_ATTRIBUTES_TABLE_GUID,
+        &read_firmware,
+    )?;
+    let mut head = [0u8; memattr::HEADER_SIZE];
+    if !read_firmware(mat, &mut head) {
+        return None;
+    }
+    let stride = boot_firmware::efi_memory_map_descriptor_size();
+    let len = match memattr::table_len(&head, stride) {
+        Ok(len) => len,
+        Err(e) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  efi: ignoring memory attributes table ({e:?})"
+            );
+            return None;
+        }
+    };
+    let ptr = firmware_ptr(mat, len)?;
+    // SAFETY: `firmware_ptr` checked `[mat, mat + len)` lies in
+    // firmware memory the kernel maps for its whole lifetime; the
+    // boot path keeps every non-conventional region reserved, so
+    // nothing reuses it.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+    MemAttrTable::parse(bytes, stride).ok()
+}
+
+/// Kernel pointer to `len` bytes of firmware memory at `phys`, if
+/// the kernel maps all of it: below `LOW_IDENTITY_LIMIT` on x86_64
+/// (the same bound `measure.rs` uses for the TPM logs), below the
+/// direct-map extent on aarch64.
+fn firmware_ptr(phys: u64, len: usize) -> Option<*const u8> {
+    let end = phys.checked_add(len as u64)?;
+    #[cfg(target_arch = "x86_64")]
+    let limit = narf_memory::addr::LOW_IDENTITY_LIMIT;
+    #[cfg(target_arch = "aarch64")]
+    let limit = narf_memory::direct_map_phys_end();
+    if phys == 0 || end > limit {
+        return None;
+    }
+    Some(narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>())
+}
+
+/// `find_efi_config_table` read callback over [`firmware_ptr`].
+fn read_firmware(phys: u64, out: &mut [u8]) -> bool {
+    let Some(src) = firmware_ptr(phys, out.len()) else {
+        return false;
+    };
+    // SAFETY: `firmware_ptr` bounds-checked the range against the
+    // kernel's mapping of firmware memory.
+    unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
+    true
+}
+
+// ── Runtime-call environment ──────────────────────────────────────
+
+/// Serialises runtime calls (Linux `efi_runtime_lock`): UEFI runtime
+/// services are not reentrant. Only task context takes it, never an
+/// IRQ handler, and holders run with preemption off, so a plain
+/// spin is enough.
+static RT_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// Holds [`RT_LOCK`] until dropped.
+struct RtLockGuard;
+
+impl RtLockGuard {
+    fn acquire() -> Self {
+        while RT_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        RtLockGuard
+    }
+}
+
+impl Drop for RtLockGuard {
+    fn drop(&mut self) {
+        RT_LOCK.store(false, Ordering::Release);
+    }
+}
+
+/// The environment every runtime call runs in (Linux
+/// `arch_efi_call_virt_setup` / `_teardown`): preemption off so the
+/// call stays on this CPU, serialised, the interrupted context's FPU
+/// state saved and the UEFI-mandated FCW/MXCSR loaded (UEFI 2.10
+/// §2.3.4.1; firmware may use SSE and the kernel never saves user
+/// FPU state on syscall entry), and firmware faults contained.
+#[cfg(target_arch = "x86_64")]
+unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+    let _preempt = narf_scheduler::preempt_disable();
+    let _serial = RtLockGuard::acquire();
+    // User FP/SIMD state is restored lazily under CR0.TS, and a
+    // kernel-mode #NM is fatal: with TS armed, the XSAVE below (or the
+    // firmware's first SSE instruction) would fault. The scheduler's
+    // sanctioned boundary clears TS and makes the current task's image
+    // live (crypto's `simd::section` does the same), so the save and
+    // restore around the call preserve it. Preemption is off, so it
+    // stays live on this CPU until the restore.
+    let _ = narf_scheduler::stackful::materialize_current_user_fpu();
+    let area = fpu::AREA.0.get().cast::<u8>();
+    // SAFETY: `area` is the 64-byte-aligned save area, owned by the
+    // `RT_LOCK` holder; OSXSAVE is enforced at boot; CR0.TS is clear.
+    unsafe {
+        fpu::save(area);
+        fpu::load_uefi_controls();
+    }
+    let completed = guard::call(thunk, data);
+    // SAFETY: restores what `save` wrote above.
+    unsafe { fpu::restore(area) };
+    if !completed {
+        let (vector, rip, addr) = guard::last_fault();
+        let _ = writeln!(
+            narf_console::Writer,
+            "efi: firmware fault during a runtime call (vector {vector} rip={rip:#x} addr={addr:#x}) — EFI runtime services disabled"
+        );
+    }
+    completed
+}
+
+/// aarch64: serialised with preemption off. FP/SIMD preservation and
+/// fault containment (Linux `__efi_fpsimd_begin`, the arm64
+/// `efi_runtime_fixup_exception`) are not wired here yet.
+#[cfg(target_arch = "aarch64")]
+unsafe fn call_env(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+    let _preempt = narf_scheduler::preempt_disable();
+    let _serial = RtLockGuard::acquire();
+    // SAFETY: forwarded from `narf_efi::runtime::rt_call`.
+    unsafe { thunk(data) };
+    true
+}
+
+/// FPU save area for runtime calls (Linux `efi_fpu_begin` /
+/// `efi_fpu_end`).
+#[cfg(target_arch = "x86_64")]
+mod fpu {
+    use core::cell::UnsafeCell;
+
+    use narf_arch::x86_64::xsave;
+
+    /// One area suffices: only the [`super::RT_LOCK`] holder uses it.
+    #[repr(C, align(64))]
+    pub(super) struct Area(pub(super) UnsafeCell<[u8; xsave::FPU_AREA_SIZE]>);
+
+    // SAFETY: accessed only by the `RT_LOCK` holder.
+    unsafe impl Sync for Area {}
+
+    pub(super) static AREA: Area = Area(UnsafeCell::new([0; xsave::FPU_AREA_SIZE]));
+
+    /// Save every XCR0-enabled component. Plain XSAVE, not XSAVEOPT:
+    /// this one area is shared by all CPUs, and XSAVEOPT may skip
+    /// components it believes unmodified since this CPU's last XRSTOR
+    /// from the same address — whose contents another CPU has since
+    /// overwritten. The header stays zero apart from XSTATE_BV (XSAVE
+    /// writes nothing else there), as standard-form XRSTOR requires.
+    ///
+    /// # Safety
+    /// `area` is [`AREA`], held by the caller; CR4.OSXSAVE is set.
+    pub(super) unsafe fn save(area: *mut u8) {
+        // SAFETY: caller contract; `mask` fits the area.
+        unsafe { xsave::xsave(area, mask()) };
+    }
+
+    /// Restore what [`save`] wrote.
+    ///
+    /// # Safety
+    /// `area` holds a matching [`save`] image.
+    pub(super) unsafe fn restore(area: *const u8) {
+        // SAFETY: caller contract; same mask as `save` (XCR0 does
+        // not change after boot).
+        unsafe { xsave::xrstor(area, mask()) };
+    }
+
+    /// State components a firmware call can disturb: x87, SSE, AVX,
+    /// MPX, AVX-512 and PKRU (XCR0 bits 0–9). AMX tile state is left
+    /// out: firmware does not use it, and it would not fit the area.
+    const FIRMWARE_COMPONENTS: u64 = 0x3FF;
+
+    /// The enabled subset of [`FIRMWARE_COMPONENTS`], falling back to
+    /// x87/SSE/AVX should a CPU's layout ever overflow the area.
+    fn mask() -> u64 {
+        // SAFETY: CR4.OSXSAVE is enforced at boot.
+        let m = unsafe { xsave::read_xcr0() } & FIRMWARE_COMPONENTS;
+        if xsave::area_size_for_mask(m) <= xsave::FPU_AREA_SIZE {
+            m
+        } else {
+            m & 0b111
+        }
+    }
+
+    /// Load the control words UEFI requires on entry to a service:
+    /// x87 FCW 0x037F (`fninit`) and MXCSR 0x1F80 (UEFI 2.10
+    /// §2.3.4.1; Linux `kernel_fpu_begin_mask(KFPU_387 | KFPU_MXCSR)`).
+    ///
+    /// # Safety
+    /// The interrupted context's FPU state was saved first.
+    pub(super) unsafe fn load_uefi_controls() {
+        let mxcsr: u32 = 0x1F80;
+        // SAFETY: plain control-register loads; the prior state is
+        // saved by the caller and restored after the call.
+        unsafe {
+            core::arch::asm!(
+                "fninit",
+                "ldmxcsr [{m}]",
+                m = in(reg) &mxcsr,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+    }
+}
+
+/// Firmware-fault containment for x86_64 runtime calls (Linux
+/// `efi_crash_gracefully_on_page_fault`).
+///
+/// `narf_efi_guarded_call` saves the callee-saved registers and
+/// RFLAGS, publishes its stack pointer in [`RECOVERY_RSP`] and calls
+/// the thunk that enters firmware. If firmware code faults, the
+/// trap handler ([`recover`]) points the trap frame at
+/// `narf_efi_guarded_call_recover` with that stack pointer, so
+/// `iretq` lands back in the trampoline, which restores the saved
+/// registers and RFLAGS and returns "aborted". The firmware frames
+/// (and the thunk's) are abandoned without unwinding, which is why
+/// `narf_efi::runtime::rt_call` closures may own nothing with a
+/// destructor.
+///
+/// Linux only contains page faults, and leaves faults on page 0 to
+/// the oops path because its EFI page table always maps page 0.
+/// NARF maps nothing there, and any fault raised by firmware code
+/// during a guarded call means the same thing, a firmware bug, so
+/// both #PF and #GP are contained wherever they hit.
+#[cfg(target_arch = "x86_64")]
+mod guard {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    use narf_boot::firmware as boot_firmware;
+
+    /// Trampoline stack pointer while a guarded call is in flight, 0
+    /// otherwise. One slot: runtime calls are serialised and the SVAM
+    /// call runs single-threaded at boot.
+    static RECOVERY_RSP: AtomicU64 = AtomicU64::new(0);
+
+    /// The last contained fault, for the log line.
+    static FAULT_VECTOR: AtomicU64 = AtomicU64::new(0);
+    static FAULT_RIP: AtomicU64 = AtomicU64::new(0);
+    static FAULT_ADDR: AtomicU64 = AtomicU64::new(0);
+
+    // SysV: rdi = thunk, rsi = data, rdx = &RECOVERY_RSP. Returns 0
+    // when the thunk returned, 1 when a contained fault resumed at
+    // the recovery label. Entry rsp ≡ 8 (mod 16); the seven pushes
+    // leave it 16-byte aligned for the call.
+    core::arch::global_asm!(
+        ".pushsection .text.narf_efi_guard, \"ax\", @progbits",
+        ".global narf_efi_guarded_call",
+        ".type narf_efi_guarded_call, @function",
+        "narf_efi_guarded_call:",
+        "push rbp",
+        "push rbx",
+        "push r12",
+        "push r13",
+        "push r14",
+        "push r15",
+        "pushfq",
+        "mov rbx, rdx",
+        "mov qword ptr [rbx], rsp",
+        "mov rax, rdi",
+        "mov rdi, rsi",
+        "call rax",
+        "mov qword ptr [rbx], 0",
+        "xor eax, eax",
+        "jmp 2f",
+        ".global narf_efi_guarded_call_recover",
+        "narf_efi_guarded_call_recover:",
+        "mov eax, 1",
+        "2:",
+        "popfq",
+        "pop r15",
+        "pop r14",
+        "pop r13",
+        "pop r12",
+        "pop rbx",
+        "pop rbp",
+        "ret",
+        ".size narf_efi_guarded_call, . - narf_efi_guarded_call",
+        ".popsection",
+    );
+
+    unsafe extern "C" {
+        fn narf_efi_guarded_call(
+            thunk: unsafe extern "C" fn(*mut u8),
+            data: *mut u8,
+            recovery_rsp: *mut u64,
+        ) -> u64;
+        static narf_efi_guarded_call_recover: u8;
+    }
+
+    /// Run `thunk(data)` under the guard. `false` = a firmware fault
+    /// aborted it.
+    pub(super) fn call(thunk: unsafe extern "C" fn(*mut u8), data: *mut u8) -> bool {
+        // SAFETY: the trampoline preserves every callee-saved
+        // register and RFLAGS on both exits; `thunk(data)` is the
+        // caller's call.
+        unsafe { narf_efi_guarded_call(thunk, data, RECOVERY_RSP.as_ptr()) == 0 }
+    }
+
+    /// Run `f` under the guard (the boot-time SVAM call). `f` must
+    /// own nothing with a destructor.
+    pub(super) fn run<F: FnOnce()>(f: F) -> bool {
+        unsafe extern "C" fn thunk<F: FnOnce()>(data: *mut u8) {
+            // SAFETY: `data` is the `Option<F>` owned by `run`.
+            let f = unsafe { &mut *data.cast::<Option<F>>() };
+            if let Some(f) = f.take() {
+                f();
+            }
+        }
+        let mut f = Some(f);
+        call(thunk::<F>, core::ptr::addr_of_mut!(f).cast::<u8>())
+    }
+
+    /// The last contained fault: `(vector, rip, fault address)`.
+    pub(super) fn last_fault() -> (u64, u64, u64) {
+        (
+            FAULT_VECTOR.load(Ordering::Acquire),
+            FAULT_RIP.load(Ordering::Acquire),
+            FAULT_ADDR.load(Ordering::Acquire),
+        )
+    }
+
+    /// True iff `rip` is firmware code: inside the runtime window
+    /// (after SVAM) or inside a runtime-code region's physical range
+    /// (during SVAM, which runs on the boot identity map).
+    fn is_firmware_rip(rip: u64) -> bool {
+        let base = narf_memory::EFI_RUNTIME_WINDOW_BASE;
+        if rip >= base && rip - base < narf_memory::EFI_RUNTIME_WINDOW_SIZE {
+            return true;
+        }
+        boot_firmware::efi_memory_map().is_some_and(|map| {
+            map.iter().any(|d| {
+                d.is_runtime_code()
+                    && rip >= d.physical_start
+                    && rip - d.physical_start < d.byte_len()
+            })
+        })
+    }
+
+    /// Trap-handler hook for kernel-mode #PF/#GP. When firmware code
+    /// faulted inside a guarded call, returns the `(rip, rsp)` to
+    /// resume at; the caller writes both into the trap frame.
+    pub fn recover(vector: u64, rip: u64, fault_addr: u64) -> Option<(u64, u64)> {
+        if vector != 13 && vector != 14 {
+            return None;
+        }
+        let rsp = RECOVERY_RSP.load(Ordering::Acquire);
+        if rsp == 0 || !is_firmware_rip(rip) {
+            return None;
+        }
+        if RECOVERY_RSP
+            .compare_exchange(rsp, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
+        FAULT_VECTOR.store(vector, Ordering::Release);
+        FAULT_RIP.store(rip, Ordering::Release);
+        FAULT_ADDR.store(fault_addr, Ordering::Release);
+        let resume = core::ptr::addr_of!(narf_efi_guarded_call_recover) as u64;
+        Some((resume, rsp))
+    }
+}
+
+/// Trap-handler entry for firmware-fault containment (x86_64): see
+/// [`guard`]. Called for kernel-mode #PF/#GP after every other
+/// recovery surface has declined.
+#[cfg(target_arch = "x86_64")]
+pub fn recover_firmware_fault(vector: u64, rip: u64, fault_addr: u64) -> Option<(u64, u64)> {
+    guard::recover(vector, rip, fault_addr)
+}
+
+// ── Smokes ─────────────────────────────────────────────────────────
+//
+// A few bytes of fake "firmware" are mapped read-only + executable in
+// the runtime window, which PVH-booted test kernels never use, and
+// called the way the runtime wrappers call firmware. Faults raised
+// there must be contained by the real trap handler.
+
+#[cfg(target_arch = "x86_64")]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::paging::PtFlags;
+    use narf_memory::{PhysFrame, VirtAddr};
+
+    use super::{call_env, guard, RT_LOCK};
+
+    /// `mov eax, 42; ret`.
+    const RETURN_42: &[u8] = &[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3];
+    /// `pxor xmm0, xmm0; xor eax, eax; ret`: clobbers caller FPU state.
+    const CLOBBER_XMM0: &[u8] = &[0x66, 0x0F, 0xEF, 0xC0, 0x31, 0xC0, 0xC3];
+
+    /// `movabs rax, addr; mov rax, [rax]; ret`.
+    fn load_from(addr: u64) -> [u8; 14] {
+        let mut code = [0u8; 14];
+        code[0] = 0x48;
+        code[1] = 0xB8;
+        code[2..10].copy_from_slice(&addr.to_le_bytes());
+        code[10..14].copy_from_slice(&[0x48, 0x8B, 0x00, 0xC3]);
+        code
+    }
+
+    /// One page of fake firmware code mapped at its window address.
+    struct FakeFirmware {
+        va: u64,
+        frame: PhysFrame,
+    }
+
+    impl FakeFirmware {
+        fn map(code: &[u8]) -> Result<Self, TestResult> {
+            if narf_efi::runtime::is_available() {
+                return Err(TestResult::Skip("real EFI runtime owns the window"));
+            }
+            let frame = narf_memory::alloc_frame().map_err(|_| TestResult::Fail("alloc_frame"))?;
+            let phys = frame.start_address();
+            // SAFETY: a fresh frame, reachable through the direct map.
+            unsafe {
+                let dst = phys.kernel_mut_ptr::<u8>();
+                core::ptr::write_bytes(dst, 0xCC, 4096);
+                core::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
+            }
+            let va = narf_memory::EFI_RUNTIME_WINDOW_BASE + phys.raw();
+            // SAFETY: the window slot is unused on this boot (checked
+            // above); the frame is ours.
+            let mapped = unsafe {
+                narf_memory::paging::map_4kb(
+                    narf_memory::paging::read_cr3(),
+                    VirtAddr::new(va),
+                    phys,
+                    PtFlags::PRESENT,
+                )
+            };
+            if mapped.is_err() {
+                narf_memory::free_frame(frame);
+                return Err(TestResult::Fail("map fake firmware"));
+            }
+            Ok(Self { va, frame })
+        }
+    }
+
+    impl Drop for FakeFirmware {
+        fn drop(&mut self) {
+            // SAFETY: mapped by `map` in this root; nothing else uses it.
+            let _ = unsafe {
+                narf_memory::paging::unmap_4kb(
+                    narf_memory::paging::read_cr3(),
+                    VirtAddr::new(self.va),
+                )
+            };
+            narf_memory::free_frame(self.frame);
+        }
+    }
+
+    struct Call {
+        va: u64,
+        ret: u64,
+    }
+
+    unsafe extern "C" fn call_fake(data: *mut u8) {
+        // SAFETY: `data` is the test's `Call`.
+        let call = unsafe { &mut *data.cast::<Call>() };
+        // SAFETY: `va` holds the fake firmware routine.
+        let f: unsafe extern "efiapi" fn() -> u64 = unsafe { core::mem::transmute(call.va) };
+        // SAFETY: as above.
+        call.ret = unsafe { f() };
+    }
+
+    fn interrupts_enabled() -> bool {
+        let flags: u64;
+        // SAFETY: reading RFLAGS has no side effects.
+        unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+        flags & (1 << 9) != 0
+    }
+
+    /// A completed guarded call returns the firmware's result.
+    fn smoke_efi_guard_completes() -> TestResult {
+        let _cpu = narf_scheduler::preempt_disable();
+        let fw = match FakeFirmware::map(RETURN_42) {
+            Ok(fw) => fw,
+            Err(r) => return r,
+        };
+        let mut call = Call { va: fw.va, ret: 0 };
+        let completed = guard::call(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>());
+        if !completed || call.ret != 42 {
+            return TestResult::Fail("guarded call did not return the firmware result");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_guard_completes);
+
+    /// A #PF raised by firmware code aborts the call through the real
+    /// trap handler, restoring RFLAGS and the caller's registers.
+    fn smoke_efi_guard_contains_page_fault() -> TestResult {
+        let _cpu = narf_scheduler::preempt_disable();
+        // The window base itself is never mapped (phys 0 is no frame).
+        let target = narf_memory::EFI_RUNTIME_WINDOW_BASE + 0x1000;
+        let fw = match FakeFirmware::map(&load_from(target)) {
+            Ok(fw) => fw,
+            Err(r) => return r,
+        };
+        let if_before = interrupts_enabled();
+        let mut call = Call { va: fw.va, ret: 7 };
+        let completed = guard::call(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>());
+        if completed {
+            return TestResult::Fail("a firmware #PF was not contained");
+        }
+        let (vector, rip, addr) = guard::last_fault();
+        if vector != 14 || rip != fw.va + 10 || addr != target {
+            return TestResult::Fail("recorded fault does not match the firmware #PF");
+        }
+        if call.ret != 7 {
+            return TestResult::Fail("aborted call wrote a result");
+        }
+        if interrupts_enabled() != if_before {
+            return TestResult::Fail("RFLAGS.IF not restored after recovery");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_guard_contains_page_fault);
+
+    /// A #GP (non-canonical access) raised by firmware code is
+    /// contained the same way.
+    fn smoke_efi_guard_contains_general_protection() -> TestResult {
+        let _cpu = narf_scheduler::preempt_disable();
+        let fw = match FakeFirmware::map(&load_from(0x8000_0000_0000_0000)) {
+            Ok(fw) => fw,
+            Err(r) => return r,
+        };
+        let mut call = Call { va: fw.va, ret: 0 };
+        if guard::call(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) {
+            return TestResult::Fail("a firmware #GP was not contained");
+        }
+        let (vector, rip, _) = guard::last_fault();
+        if vector != 13 || rip != fw.va + 10 {
+            return TestResult::Fail("recorded fault does not match the firmware #GP");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_guard_contains_general_protection);
+
+    /// The call environment restores FPU state firmware clobbered,
+    /// and releases the serialising lock even when firmware faults.
+    fn smoke_efi_call_env_preserves_fpu_and_lock() -> TestResult {
+        let _cpu = narf_scheduler::preempt_disable();
+        let fw = match FakeFirmware::map(CLOBBER_XMM0) {
+            Ok(fw) => fw,
+            Err(r) => return r,
+        };
+        const PATTERN: u64 = 0x5A5A_1234_8765_A5A5;
+        let after: u64;
+        let mut call = Call { va: fw.va, ret: 1 };
+        // TS may be armed for a lazily restored user image; the test
+        // touches xmm0 directly, so take the same boundary `call_env` does.
+        let _ = narf_scheduler::stackful::materialize_current_user_fpu();
+        // SAFETY: `movq xmm0, rax` / `movq rax, xmm0` (encoded as bytes:
+        // the soft-float kernel target has no SSE register class). The
+        // kernel itself never uses XMM registers.
+        unsafe {
+            core::arch::asm!(".byte 0x66, 0x48, 0x0f, 0x6e, 0xc0", in("rax") PATTERN,
+                options(nomem, nostack, preserves_flags));
+        }
+        // SAFETY: the fake firmware is mapped; `call` outlives the call.
+        let completed = unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) };
+        // SAFETY: as above.
+        unsafe {
+            core::arch::asm!(".byte 0x66, 0x48, 0x0f, 0x7e, 0xc0", out("rax") after,
+                options(nomem, nostack, preserves_flags));
+        }
+        if !completed || call.ret != 0 {
+            return TestResult::Fail("call through the environment failed");
+        }
+        if after != PATTERN {
+            return TestResult::Fail("firmware clobbered the caller's xmm0");
+        }
+        drop(fw);
+        let target = narf_memory::EFI_RUNTIME_WINDOW_BASE + 0x1000;
+        let fw = match FakeFirmware::map(&load_from(target)) {
+            Ok(fw) => fw,
+            Err(r) => return r,
+        };
+        let mut call = Call { va: fw.va, ret: 0 };
+        // SAFETY: as above.
+        if unsafe { call_env(call_fake, core::ptr::addr_of_mut!(call).cast::<u8>()) } {
+            return TestResult::Fail("a firmware fault was not reported");
+        }
+        if RT_LOCK.load(core::sync::atomic::Ordering::Acquire) {
+            return TestResult::Fail("runtime lock still held after a contained fault");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_call_env_preserves_fpu_and_lock);
+}
+
+/// Smokes that need the real firmware runtime: they skip on PVH /
+/// `-kernel` boots and run on an EFI boot (OVMF / AAVMF, hardware).
+mod live_tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// With firmware runtime services live, the variable services
+    /// work end to end through the window and the call environment:
+    /// enumerate the store (GetNextVariableName) and read the first
+    /// variable back (GetVariable), as efivarfs does when systemd
+    /// mounts it.
+    fn smoke_efi_runtime_live_variables() -> TestResult {
+        if !narf_efi::runtime::is_available() {
+            return TestResult::Skip("no EFI runtime services on this boot");
+        }
+        // SAFETY: the runtime is installed and its environment registered.
+        let vars = match unsafe { narf_efi::runtime::list_variables(4096) } {
+            Ok(vars) => vars,
+            Err(_) => return TestResult::Fail("GetNextVariableName failed on live firmware"),
+        };
+        let Some(first) = vars.first() else {
+            return TestResult::Fail("live firmware reported an empty variable store");
+        };
+        // SAFETY: as above.
+        if unsafe { narf_efi::runtime::get_variable_with_attributes(&first.name, &first.vendor) }
+            .is_err()
+        {
+            return TestResult::Fail("GetVariable failed for an enumerated variable");
+        }
+        if !narf_efi::runtime::is_available() {
+            return TestResult::Fail("a live variable call disabled the runtime");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/runtime", smoke_efi_runtime_live_variables);
 }
