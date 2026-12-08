@@ -142,6 +142,12 @@ const RX_DRAIN_BUDGET: usize = 64;
 /// TX slot-exhaustion retry budget before dropping a frame.
 #[cfg(feature = "builtin")]
 const TX_RETRY_MAX: u32 = 100;
+/// Backoff between TX slot-exhaustion retries. Short so the pump
+/// re-checks for freed slots promptly instead of stalling a full RX
+/// poll interval (1 ms) and then dropping — a dropped frame becomes a
+/// TCP retransmit that collapses the connection's congestion window.
+#[cfg(feature = "builtin")]
+const TX_BACKOFF_NS: u64 = 50_000;
 /// Default Ethernet MTU.
 const DEFAULT_MTU: u32 = 1500;
 /// Wire MTU programmed into SET_PORT (MTU + L2 header + VLAN + FCS).
@@ -1717,9 +1723,22 @@ async fn mlx4_tx_pump(device: Arc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING
         loop {
             match device.transmit(frame.payload()) {
                 Ok(()) => break,
-                Err(Mlx4Error::TxSlotsExhausted) if tries < TX_RETRY_MAX => {
+                Err(Mlx4Error::TxSlotsExhausted) => {
+                    // The send queue is full. Drain completions here so we
+                    // recycle our own TX slots instead of waiting on the RX
+                    // pump, and back-pressure rather than drop: a dropped
+                    // frame becomes a TCP retransmit that collapses the
+                    // window. Give up only when the CQ makes no progress for
+                    // the whole budget (a stalled or down link).
                     tries += 1;
-                    narf_time::sleep_cycles(narf_time::ns_to_cycles(RX_POLL_INTERVAL_NS)).await;
+                    if tries >= TX_RETRY_MAX {
+                        break;
+                    }
+                    if device.drain_datapath(RX_DRAIN_BUDGET) != 0 {
+                        tries = 0;
+                        continue;
+                    }
+                    narf_time::sleep_cycles(narf_time::ns_to_cycles(TX_BACKOFF_NS)).await;
                 }
                 Err(_) => break,
             }
