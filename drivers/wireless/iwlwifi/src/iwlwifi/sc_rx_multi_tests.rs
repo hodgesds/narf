@@ -482,7 +482,7 @@ fn smoke_sc_rss_native_actual_profile_unknown_version_and_malformed_receipt_stay
                     .associate_in_domain(request(true), &he_tests::policy()),
                 service,
             )?
-            .map_err(|_| "Sc unknown RX optimization blocked actual station")?;
+            .map_err(|error| dma_or(error, "Sc unknown RX optimization blocked actual station"))?;
             carrier(guard.device(), true)?;
             let single = {
                 let state = guard
@@ -527,16 +527,22 @@ fn smoke_sc_rss_native_actual_profile_unknown_version_and_malformed_receipt_stay
                 None,
             )?;
             scan(guard.device())?;
-            require(
-                run(
-                    guard
-                        .device()
-                        .associate_in_domain(request(true), &he_tests::policy()),
-                    service,
-                )?
-                .is_err(),
-                "Sc malformed actual RFH receipt enabled station",
-            )?;
+            // A DMA-exhausted association never reaches the malformed
+            // RFH receipt, so the bounded-failure post-conditions below
+            // cannot hold; Skip it like every other association-time DMA
+            // failure instead of mistaking it for the refusal.
+            match run(
+                guard
+                    .device()
+                    .associate_in_domain(request(true), &he_tests::policy()),
+                service,
+            )? {
+                Ok(()) => return Err("Sc malformed actual RFH receipt enabled station"),
+                Err(narf_wireless::WirelessError::DmaAllocationFailed) => {
+                    return Err("iwlwifi DMA allocation failed");
+                }
+                Err(_) => {}
+            }
             terminal(&guard)?;
             carrier(guard.device(), false)?;
             let safe = {
