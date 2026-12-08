@@ -435,6 +435,11 @@ pub(crate) fn port_idle_expired(last_activity_tick: u64, now: u64, window: u64) 
 /// re-resolution would shift a cached index onto the wrong
 /// hub (#892). Split out from the pass itself so the
 /// selection policy is unit-testable without a controller.
+///
+/// The live pass uses [`idle_suspend_candidates_by`] with each device's
+/// own delay; this default-delay form remains for the candidate-selection
+/// test, whose module is x86_64-only, hence the aarch64 allowance.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn idle_suspend_candidates(hubs: &[HubBinding], now: u64) -> Vec<(u8, u8)> {
     idle_suspend_candidates_by(hubs, now, |_, _| Some(IDLE_SUSPEND_NS))
 }
