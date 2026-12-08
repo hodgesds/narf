@@ -118,6 +118,10 @@ jobs:
         with:
           name: release-modules-${{ matrix.arch }}
           path: target/modules-${{ matrix.arch }}
+      # The job runs inside a distro container, where the checked-out
+      # workspace is owned by the host runner user, so git refuses to
+      # operate on it until the path is marked safe.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - env:
           VERSION: ${{ needs.validate.outputs.version }}
         run: packaging/build-release.sh --version "$VERSION" --arch "${{ matrix.arch }}" --skip-build --formats "${{ matrix.format }}" --modules-dir "target/modules-${{ matrix.arch }}"
