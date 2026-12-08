@@ -1,0 +1,647 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Smokes for the USB role switch class, firmware-node lookup and the
+//! Type-C port `data_role` attribute, against a fake switch provider.
+//!
+//! Expected values follow `drivers/usb/roles/class.c`,
+//! `drivers/base/{property,swnode}.c` and `drivers/usb/typec/class.c`.
+
+#![cfg(any(test, feature = "kernel-test"))]
+
+extern crate alloc;
+
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+
+use narf_filesystem::sysfs::{class_register, get_or_create_child, get_root, Kobject};
+use narf_filesystem::uevent::{UeventAction, UeventEnv, UeventReader};
+use narf_filesystem::FsError;
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::errno::{EBUSY, EEXIST, EOPNOTSUPP, EPROBE_DEFER};
+use narf_lib::sync::IrqSafeSpinLock;
+
+use super::*;
+use crate::fwnode::{software_node_register, Fwnode, PropertyEntry};
+use crate::typec::{DataRole, PortDataCaps, TypecConnector, TypecDataRole};
+use crate::typec_class;
+
+/// A provider that records every set, optionally fails, and optionally
+/// reports a hardware role of its own.
+struct FakeSwitch {
+    sets: IrqSafeSpinLock<Vec<UsbRole>>,
+    /// Errno the next sets fail with; 0 = succeed.
+    fail: AtomicI64,
+    /// `Some` → the provider has a `get` returning `hw`.
+    hw: Option<AtomicU8>,
+}
+
+impl FakeSwitch {
+    fn new(with_get: bool) -> Arc<Self> {
+        Arc::new(Self {
+            sets: IrqSafeSpinLock::new(Vec::new()),
+            fail: AtomicI64::new(0),
+            hw: with_get.then(|| AtomicU8::new(UsbRole::None as u8)),
+        })
+    }
+    fn sets(&self) -> Vec<UsbRole> {
+        self.sets.lock().clone()
+    }
+}
+
+impl UsbRoleSwitchOps for FakeSwitch {
+    fn set(&self, role: UsbRole) -> Result<(), i64> {
+        self.sets.lock().push(role);
+        match self.fail.load(Ordering::Relaxed) {
+            0 => {
+                if let Some(hw) = &self.hw {
+                    hw.store(role as u8, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            e => Err(e),
+        }
+    }
+    fn get(&self) -> Option<UsbRole> {
+        self.hw
+            .as_ref()
+            .map(|hw| UsbRole::from_u8(hw.load(Ordering::Relaxed)))
+    }
+}
+
+fn reset() {
+    super::__reset_for_test();
+    typec_class::TYPEC_REGISTRY.lock().clear();
+    crate::fwnode::__reset_software_nodes_for_test();
+    narf_filesystem::sysfs::__reset_for_test();
+}
+
+fn desc(
+    name: Option<&str>,
+    parent_name: &str,
+    parent: SysfsParent,
+    fwnode: Option<Fwnode>,
+    allow: bool,
+    ops: Arc<FakeSwitch>,
+) -> UsbRoleSwitchDesc {
+    UsbRoleSwitchDesc {
+        fwnode,
+        allow_userspace_control: allow,
+        name: name.map(ToString::to_string),
+        parent_name: parent_name.to_string(),
+        parent,
+        ops,
+    }
+}
+
+fn path(parts: &[&str]) -> Option<Arc<Kobject>> {
+    let mut cur = get_root();
+    for p in parts {
+        cur = cur.get_child(p)?;
+    }
+    Some(cur)
+}
+
+fn extra<'a>(ev: &'a UeventEnv, key: &str) -> Option<&'a str> {
+    ev.extras
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn finish(r: Result<(), &'static str>) -> TestResult {
+    reset();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+
+// ── class layout ─────────────────────────────────────────────────────
+
+/// A parentless switch lands under `/sys/devices/virtual/usb_role`, a
+/// parented one in its parent's `usb_role/` glue directory; both are linked
+/// from `/sys/class/usb_role`, carry the `usb_role_switch` uevent and the
+/// software-node links, and are announced with `KOBJ_ADD`.
+fn smoke_usb_role_class_layout() -> TestResult {
+    reset();
+    let r = (|| {
+        let mut events = UeventReader::new();
+        let node = software_node_register("fake-usb-sw", None, Vec::new())
+            .map_err(|_| "software node registration failed")?;
+        let fake = FakeSwitch::new(false);
+        let sw = usb_role_switch_register(desc(
+            None,
+            "fake_sw",
+            SysfsParent::Virtual,
+            Some(node),
+            true,
+            fake,
+        ))
+        .map_err(|_| "register failed")?;
+        if sw.name() != "fake_sw-role-switch" {
+            return Err("switch not named <parent>-role-switch");
+        }
+        let class = class_register("usb_role");
+        if class.get_symlink("fake_sw-role-switch").as_deref()
+            != Some("../../devices/virtual/usb_role/fake_sw-role-switch")
+        {
+            return Err("class link wrong");
+        }
+        let dev = path(&["devices", "virtual", "usb_role", "fake_sw-role-switch"])
+            .ok_or("virtual device node missing")?;
+        if !dev.has_attr("role") || dev.attr_store("role", b"none").is_none() {
+            return Err("role not writable with allow_userspace_control");
+        }
+        if dev.attr_show("uevent").as_deref()
+            != Some("DEVTYPE=usb_role_switch\nUSB_ROLE_SWITCH=fake_sw-role-switch\n")
+        {
+            return Err("uevent body wrong");
+        }
+        if dev.get_symlink("subsystem").as_deref() != Some("../../../../class/usb_role") {
+            return Err("subsystem link wrong");
+        }
+        if dev.get_symlink("device").is_some() {
+            return Err("virtual switch has a device link");
+        }
+        if dev.get_symlink("software_node").as_deref()
+            != Some("../../../../kernel/software_nodes/fake-usb-sw")
+        {
+            return Err("software_node link wrong");
+        }
+        let swdir =
+            path(&["kernel", "software_nodes", "fake-usb-sw"]).ok_or("swnode dir missing")?;
+        if swdir.get_symlink("fake_sw-role-switch").as_deref()
+            != Some("../../../devices/virtual/usb_role/fake_sw-role-switch")
+        {
+            return Err("swnode back-link wrong");
+        }
+        let added = events.drain(8);
+        if added.len() != 1
+            || added[0].action != UeventAction::Add
+            || added[0].devpath != "/devices/virtual/usb_role/fake_sw-role-switch"
+            || added[0].subsystem != "usb_role"
+            || extra(&added[0], "DEVTYPE") != Some("usb_role_switch")
+            || extra(&added[0], "USB_ROLE_SWITCH") != Some("fake_sw-role-switch")
+        {
+            return Err("KOBJ_ADD missing or wrong");
+        }
+
+        // Parented, named, no userspace control.
+        let pci = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "pci0000:00");
+        let xhci = get_or_create_child(&pci, "0000:00:14.0");
+        let sw2 = usb_role_switch_register(desc(
+            Some("intel_xhci_usb_sw"),
+            "intel_xhci_usb_sw",
+            SysfsParent::Device(xhci.clone()),
+            None,
+            false,
+            FakeSwitch::new(false),
+        ))
+        .map_err(|_| "parented register failed")?;
+        let dev2 = path(&[
+            "devices",
+            "pci0000:00",
+            "0000:00:14.0",
+            "usb_role",
+            "intel_xhci_usb_sw-role-switch",
+        ])
+        .ok_or("parented node not in the parent's usb_role dir")?;
+        if dev2.has_attr("role") {
+            return Err("role visible without allow_userspace_control");
+        }
+        if dev2.get_symlink("device").as_deref() != Some("../../../0000:00:14.0") {
+            return Err("device link wrong");
+        }
+        if class
+            .get_symlink("intel_xhci_usb_sw-role-switch")
+            .as_deref()
+            != Some("../../devices/pci0000:00/0000:00:14.0/usb_role/intel_xhci_usb_sw-role-switch")
+        {
+            return Err("parented class link wrong");
+        }
+        let dup = usb_role_switch_register(desc(
+            Some("intel_xhci_usb_sw"),
+            "x",
+            SysfsParent::Virtual,
+            None,
+            false,
+            FakeSwitch::new(false),
+        ));
+        if dup.err() != Some(EEXIST) {
+            return Err("duplicate name not refused with EEXIST");
+        }
+        let _ = events.drain(8);
+        usb_role_switch_unregister(&sw2);
+        let removed = events.drain(8);
+        if removed.len() != 1
+            || removed[0].action != UeventAction::Remove
+            || removed[0].devpath
+                != "/devices/pci0000:00/0000:00:14.0/usb_role/intel_xhci_usb_sw-role-switch"
+        {
+            return Err("KOBJ_REMOVE missing on unregister");
+        }
+        if xhci.get_child("usb_role").is_some()
+            || class.get_symlink("intel_xhci_usb_sw-role-switch").is_some()
+        {
+            return Err("unregister left the node or class link");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!("drivers/extcon/usb_role", smoke_usb_role_class_layout);
+
+// ── role attribute ───────────────────────────────────────────────────
+
+/// `role` reads `%s\n` of the role and accepts role names or a false
+/// `kstrtobool` (meaning none); anything else is EINVAL, and a provider
+/// error leaves the cached role alone.
+fn smoke_usb_role_attr_rules() -> TestResult {
+    reset();
+    let r = (|| {
+        let fake = FakeSwitch::new(false);
+        let _sw = usb_role_switch_register(desc(
+            Some("fake"),
+            "fake",
+            SysfsParent::Virtual,
+            None,
+            true,
+            fake.clone(),
+        ))
+        .map_err(|_| "register failed")?;
+        let dev =
+            path(&["devices", "virtual", "usb_role", "fake-role-switch"]).ok_or("node missing")?;
+        let show = || dev.attr_show("role").unwrap_or_default();
+        let store = |b: &[u8]| dev.attr_store("role", b).unwrap_or(Err(FsError::NotFound));
+        if show() != "none\n" {
+            return Err("initial role not none");
+        }
+        for (input, want) in [
+            (&b"host\n"[..], "host\n"),
+            (b"device", "device\n"),
+            (b"none\n", "none\n"),
+            (b"host", "host\n"),
+            (b"0", "none\n"),
+            (b"device", "device\n"),
+            (b"off\n", "none\n"),
+            (b"host", "host\n"),
+            (b"N", "none\n"),
+        ] {
+            if store(input).is_err() {
+                return Err("valid role write refused");
+            }
+            if show() != want {
+                return Err("role does not read back what was written");
+            }
+        }
+        for bad in [
+            &b"1"[..],
+            b"on",
+            b"yes",
+            b"HOST",
+            b"hostile",
+            b"",
+            b"host\n\n",
+        ] {
+            if store(bad) != Err(FsError::InvalidData) {
+                return Err("invalid role write not EINVAL");
+            }
+        }
+        let before = fake.sets().len();
+        fake.fail.store(EBUSY, Ordering::Relaxed);
+        if store(b"device") != Err(FsError::Busy) {
+            return Err("provider EBUSY not propagated");
+        }
+        fake.fail.store(0, Ordering::Relaxed);
+        if show() != "none\n" || fake.sets().len() != before + 1 {
+            return Err("failed set changed the cached role");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!("drivers/extcon/usb_role", smoke_usb_role_attr_rules);
+
+/// The in-kernel API: get reads the provider's hardware when it has a
+/// `get`, sets emit `KOBJ_CHANGE` only on success, a NULL switch is a no-op,
+/// and an unregistered switch refuses sets with EOPNOTSUPP and reads none.
+fn smoke_usb_role_api_and_change_uevent() -> TestResult {
+    reset();
+    let r = (|| {
+        let fake = FakeSwitch::new(true);
+        let sw = usb_role_switch_register(desc(
+            None,
+            "dwc3.0.auto",
+            SysfsParent::Virtual,
+            None,
+            false,
+            fake.clone(),
+        ))
+        .map_err(|_| "register failed")?;
+        let mut events = UeventReader::new();
+        usb_role_switch_set_role(Some(&sw), UsbRole::Host).map_err(|_| "set host failed")?;
+        let ev = events.drain(8);
+        if ev.len() != 1
+            || ev[0].action != UeventAction::Change
+            || ev[0].devpath != "/devices/virtual/usb_role/dwc3.0.auto-role-switch"
+            || extra(&ev[0], "USB_ROLE_SWITCH") != Some("dwc3.0.auto-role-switch")
+        {
+            return Err("set_role did not send KOBJ_CHANGE");
+        }
+        // The hardware moved on its own: get reads it, not the cache.
+        if let Some(hw) = &fake.hw {
+            hw.store(UsbRole::Device as u8, Ordering::Relaxed);
+        }
+        if usb_role_switch_get_role(Some(&sw)) != UsbRole::Device {
+            return Err("get did not read the provider");
+        }
+        fake.fail.store(EBUSY, Ordering::Relaxed);
+        if sw.set_role(UsbRole::None) != Err(EBUSY) || !events.drain(8).is_empty() {
+            return Err("failed set sent a uevent or lost the errno");
+        }
+        fake.fail.store(0, Ordering::Relaxed);
+        if usb_role_switch_set_role(None, UsbRole::Host).is_err()
+            || usb_role_switch_get_role(None) != UsbRole::None
+        {
+            return Err("NULL switch not a no-op");
+        }
+        usb_role_switch_unregister(&sw);
+        if sw.set_role(UsbRole::Host) != Err(EOPNOTSUPP) || sw.get_role() != UsbRole::None {
+            return Err("unregistered switch still answers");
+        }
+        if usb_role_switches().iter().any(|s| Arc::ptr_eq(s, &sw)) {
+            return Err("unregistered switch still listed");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!(
+    "drivers/extcon/usb_role",
+    smoke_usb_role_api_and_change_uevent
+);
+
+// ── firmware-node lookup ─────────────────────────────────────────────
+
+/// `fwnode_usb_role_switch_get` through a reference, a graph endpoint
+/// and a USB-B connector's parent; a described but unregistered switch
+/// defers, an undescribed one is none.
+fn smoke_usb_role_fwnode_lookup() -> TestResult {
+    reset();
+    let r = (|| {
+        let reg = |n: &str, p: Option<&Fwnode>, props: Vec<PropertyEntry>| {
+            software_node_register(n, p, props).map_err(|_| "swnode register failed")
+        };
+        // Reference: consumer.usb-role-switch = <&ref-sw>.
+        let ref_sw = reg("ref-sw", None, Vec::new())?;
+        let consumer = reg(
+            "consumer",
+            None,
+            vec![PropertyEntry::reference("usb-role-switch", ref_sw.clone())],
+        )?;
+        if fwnode_usb_role_switch_get(Some(&consumer)).err() != Some(EPROBE_DEFER) {
+            return Err("described, unregistered switch did not defer");
+        }
+        let s1 = usb_role_switch_register(desc(
+            Some("ref"),
+            "ref",
+            SysfsParent::Virtual,
+            Some(ref_sw),
+            false,
+            FakeSwitch::new(false),
+        ))
+        .map_err(|_| "register failed")?;
+        match fwnode_usb_role_switch_get(Some(&consumer)) {
+            Ok(Some(s)) if Arc::ptr_eq(&s, &s1) => {}
+            _ => return Err("reference lookup did not find the switch"),
+        }
+
+        // Graph: port@0/endpoint0 ↔ remote port@1/endpoint0 under `ports`.
+        let graph_sw = reg(
+            "graph-sw",
+            None,
+            vec![PropertyEntry::bool("usb-role-switch")],
+        )?;
+        let ports = reg("ports", Some(&graph_sw), Vec::new())?;
+        let rport = reg("port@1", Some(&ports), Vec::new())?;
+        let rep = reg("endpoint0", Some(&rport), Vec::new())?;
+        let conn = reg("connector", None, Vec::new())?;
+        let lport = reg("port@0", Some(&conn), Vec::new())?;
+        let _lep = reg(
+            "endpoint0",
+            Some(&lport),
+            vec![PropertyEntry::reference("remote-endpoint", rep)],
+        )?;
+        let s2 = usb_role_switch_register(desc(
+            Some("graph"),
+            "graph",
+            SysfsParent::Virtual,
+            Some(graph_sw.clone()),
+            false,
+            FakeSwitch::new(false),
+        ))
+        .map_err(|_| "register failed")?;
+        match fwnode_usb_role_switch_get(Some(&conn)) {
+            Ok(Some(s)) if Arc::ptr_eq(&s, &s2) => {}
+            _ => return Err("graph lookup did not find the switch"),
+        }
+        // A remote without the usb-role-switch property is not a match.
+        let plain = reg("plain", None, Vec::new())?;
+        let pport = reg("port@0", Some(&plain), Vec::new())?;
+        let pep = reg("endpoint0", Some(&pport), Vec::new())?;
+        let conn2 = reg("connector2", None, Vec::new())?;
+        let c2port = reg("port@0", Some(&conn2), Vec::new())?;
+        reg(
+            "endpoint0",
+            Some(&c2port),
+            vec![PropertyEntry::reference("remote-endpoint", pep)],
+        )?;
+        if !matches!(fwnode_usb_role_switch_get(Some(&conn2)), Ok(None)) {
+            return Err("graph remote without usb-role-switch matched");
+        }
+
+        // USB-B connector whose parent is the switch.
+        let ctrl = reg("ctrl", None, vec![PropertyEntry::bool("usb-role-switch")])?;
+        let bconn = reg(
+            "connector",
+            Some(&ctrl),
+            vec![PropertyEntry::string("compatible", "usb-b-connector")],
+        )?;
+        let s3 = usb_role_switch_register(desc(
+            Some("ctrl"),
+            "ctrl",
+            SysfsParent::Virtual,
+            Some(ctrl),
+            false,
+            FakeSwitch::new(false),
+        ))
+        .map_err(|_| "register failed")?;
+        match fwnode_usb_role_switch_get(Some(&bconn)) {
+            Ok(Some(s)) if Arc::ptr_eq(&s, &s3) => {}
+            _ => return Err("usb-b-connector parent lookup failed"),
+        }
+        if !matches!(fwnode_usb_role_switch_get(None), Ok(None)) {
+            return Err("no fwnode did not answer none");
+        }
+        // ACPI nodes without a backend have no connections.
+        if !matches!(
+            fwnode_usb_role_switch_get(Some(&Fwnode::Acpi(String::from("\\_SB.UBTC.CR01")))),
+            Ok(None)
+        ) {
+            return Err("backend-less ACPI node found a connection");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!("drivers/extcon/usb_role", smoke_usb_role_fwnode_lookup);
+
+// ── Type-C consumer side ─────────────────────────────────────────────
+
+/// A connector's `set_usb_role` finds its switch through its firmware
+/// node; a lookup deferred because the switch is not registered yet is
+/// completed when the switch registers.
+fn smoke_typec_connector_drives_switch() -> TestResult {
+    reset();
+    let r = (|| {
+        let sw_node =
+            software_node_register("port-sw", None, Vec::new()).map_err(|_| "swnode failed")?;
+        let port_node = software_node_register(
+            "port0",
+            None,
+            vec![PropertyEntry::reference("usb-role-switch", sw_node.clone())],
+        )
+        .map_err(|_| "swnode failed")?;
+        let conn = Arc::new(TypecConnector::new("typec-test"));
+        conn.set_fwnode(Some(port_node));
+        typec_class::typec_register(conn.clone());
+        if conn.set_usb_role(UsbRole::Host) != Err(EPROBE_DEFER) {
+            return Err("missing switch did not defer");
+        }
+        let fake = FakeSwitch::new(false);
+        let sw = usb_role_switch_register(desc(
+            Some("port"),
+            "port",
+            SysfsParent::Virtual,
+            Some(sw_node),
+            false,
+            fake.clone(),
+        ))
+        .map_err(|_| "register failed")?;
+        if fake.sets() != vec![UsbRole::Host] || sw.get_role() != UsbRole::Host {
+            return Err("deferred role not applied at switch registration");
+        }
+        conn.set_usb_role(UsbRole::Device)
+            .map_err(|_| "set device failed")?;
+        conn.set_usb_role(UsbRole::None)
+            .map_err(|_| "set none failed")?;
+        if fake.sets() != vec![UsbRole::Host, UsbRole::Device, UsbRole::None] {
+            return Err("connector roles did not reach the switch");
+        }
+        // A connector without a firmware node has no switch: no-op.
+        let bare = TypecConnector::new("bare");
+        if bare.set_usb_role(UsbRole::Host).is_err() {
+            return Err("connector without fwnode not a no-op");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!(
+    "drivers/extcon/usb_role",
+    smoke_typec_connector_drives_switch
+);
+
+/// `data_role` shows Linux's bracketed format, follows role changes with a
+/// poll notification and `KOBJ_CHANGE`, and its store follows
+/// `data_role_store`'s order of checks.
+fn smoke_typec_data_role_attr() -> TestResult {
+    reset();
+    let r = (|| {
+        let conn = Arc::new(TypecConnector::new("port0"));
+        conn.set_data_caps(PortDataCaps::Drd);
+        let class = class_register("typec");
+        let port = narf_filesystem::sysfs::class_device_register(class, "port0");
+        crate::typec::data_role::add_data_role_attr(&port, &conn);
+        let show = || port.attr_show("data_role").unwrap_or_default();
+        let store = |b: &[u8]| {
+            port.attr_store("data_role", b)
+                .unwrap_or(Err(FsError::NotFound))
+        };
+        if show() != "host [device]\n" {
+            return Err("DRD port without preference does not start as device");
+        }
+        let mut events = UeventReader::new();
+        conn.set_data_role(DataRole::Host);
+        if show() != "[host] device\n" {
+            return Err("host role not shown bracketed");
+        }
+        let ev = events.drain(8);
+        if ev.len() != 1 || ev[0].action != UeventAction::Change {
+            return Err("data role change did not send KOBJ_CHANGE");
+        }
+        conn.set_data_role(DataRole::Host);
+        conn.set_data_role(DataRole::Dual);
+        if !events.drain(8).is_empty() || show() != "[host] device\n" {
+            return Err("unchanged or unresolved role was announced");
+        }
+        // No dr_set: EOPNOTSUPP before the parse.
+        if store(b"bogus") != Err(FsError::Unsupported) {
+            return Err("store without dr_set not EOPNOTSUPP");
+        }
+        let asked: Arc<IrqSafeSpinLock<Vec<TypecDataRole>>> =
+            Arc::new(IrqSafeSpinLock::new(Vec::new()));
+        let a = asked.clone();
+        conn.set_dr_set(Some(Arc::new(
+            move |role: TypecDataRole| -> Result<(), i64> {
+                a.lock().push(role);
+                Ok(())
+            },
+        )));
+        if store(b"bogus") != Err(FsError::InvalidData) {
+            return Err("bad data role not EINVAL");
+        }
+        if store(b"device\n").is_err() || *asked.lock() != vec![TypecDataRole::Device] {
+            return Err("dr_set not called with device");
+        }
+        conn.set_data_caps(PortDataCaps::Dfp);
+        if show() != "[host]\n" {
+            return Err("single-role port format wrong");
+        }
+        if store(b"device") != Err(FsError::Unsupported) {
+            return Err("swap on a non-DRD port not EOPNOTSUPP");
+        }
+        conn.set_data_caps(PortDataCaps::Ufp);
+        if show() != "[device]\n" {
+            return Err("UFP port format wrong");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!("drivers/extcon/usb_role", smoke_typec_data_role_attr);
+
+/// `kstrtobool` and `sysfs_streq` as `lib/` implements them.
+fn smoke_usb_role_parse_helpers() -> TestResult {
+    let ok = kstrtobool(b"Yes") == Some(true)
+        && kstrtobool(b"oN") == Some(true)
+        && kstrtobool(b"oFf") == Some(false)
+        && kstrtobool(b"o") == None
+        && kstrtobool(b"") == None
+        && kstrtobool(b"2") == None
+        && sysfs_streq(b"host\n", "host")
+        && !sysfs_streq(b"host\n\n", "host")
+        && !sysfs_streq(b"hos", "host")
+        && parse_role(b"device\0junk") == Ok(UsbRole::Device);
+    if ok {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("kstrtobool / sysfs_streq / parse_role mismatch")
+    }
+}
+kernel_test_in!("drivers/extcon/usb_role", smoke_usb_role_parse_helpers);

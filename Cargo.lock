@@ -1365,6 +1365,7 @@ dependencies = [
 name = "narf-drivers-extcon"
 version = "7.0.0"
 dependencies = [
+ "narf-block",
  "narf-capabilities",
  "narf-filesystem",
  "narf-kernel-test",

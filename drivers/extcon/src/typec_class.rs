@@ -105,3 +105,21 @@ pub fn typec_register(conn: Arc<TypecConnector>) {
 pub fn typec_count() -> usize {
     TYPEC_REGISTRY.lock().len()
 }
+
+/// Bring connectors whose USB role switch lookup was deferred in line with
+/// a switch that has just registered: every connector that asked for a
+/// role, has a firmware node and holds no switch yet repeats its last
+/// request. Linux re-probes the deferred port driver instead.
+pub fn retry_deferred_role_switches() {
+    let pending: Vec<Arc<TypecConnector>> = TYPEC_REGISTRY
+        .lock()
+        .iter()
+        .filter(|c| c.fwnode().is_some() && c.usb_role_switch().is_none())
+        .cloned()
+        .collect();
+    for conn in pending {
+        if let Some(role) = conn.requested_usb_role() {
+            let _ = conn.set_usb_role(role);
+        }
+    }
+}

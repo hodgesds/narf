@@ -16,6 +16,8 @@ narf-lib          = { path = "../../lib" }
 narf-usbpd        = { path = "../../usbpd" }
 narf-capabilities = { path = "../../capabilities" }
 narf-filesystem   = { path = "../../filesystem" }
+# `FsError::Io(BlockError::IOError)` is how a sysfs store reports -EIO.
+narf-block        = { path = "../../block" }
 narf-kernel-test  = { path = "../../verification/kernel-test" }
 
 [features]

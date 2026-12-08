@@ -18,7 +18,9 @@
 //! ## `/sys/class/typec/port<N>/`
 //!
 //! Per registered `TypecConnector`:
-//! - `data_role`                    — `"host"` / `"device"` / `"dual"`
+//! - `data_role`                    — `"[host] device"` / `"host [device]"` (DRD),
+//!   `"[host]"` / `"[device]"` (single role); writable through the port
+//!   driver's `dr_set`
 //! - `power_role`                   — `"source"` / `"sink"` / `"dual"`
 //! - `port_type`                    — `"source"` / `"sink"` / `"dual"`
 //! - `vconn_source`                 — `"yes"` / `"no"` (stubbed `"no"`)
@@ -38,8 +40,8 @@
 //!
 //! ## Writable attributes (deferred)
 //!
-//! `data_role` and `power_role` writes are stubbed — returns EOPNOTSUPP.
-//! Full write support requires a PD daemon not yet present.
+//! `power_role` writes are not offered. `data_role` writes go to the port
+//! driver's `dr_set` (`crate::typec::data_role`).
 //! Linux ref: `drivers/usb/typec/class.c::typec_port_store_data_role`
 //! (line ~561).
 
@@ -55,7 +57,7 @@ use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_
 
 use crate::class;
 use crate::typec::altmode::SVID_THUNDERBOLT;
-use crate::typec::{altmode::SVID_DISPLAYPORT, AltMode, DataRole, Orientation, PowerRole};
+use crate::typec::{altmode::SVID_DISPLAYPORT, AltMode, Orientation, PowerRole};
 use crate::typec_class;
 
 // ── Extcon class ──────────────────────────────────────────────────────
@@ -129,13 +131,8 @@ pub fn populate_typec_class() {
         let port_name = format!("port{}", idx);
         let port_kobj = class_device_register(class_kobj.clone(), &port_name);
 
-        // `data_role` — Linux: `typec_port_show_data_role` (class.c ~550).
-        let c = conn.clone();
-        kobject_add_attr(&port_kobj, "data_role", move || match c.data_role() {
-            DataRole::Host => "host\n".to_string(),
-            DataRole::Device => "device\n".to_string(),
-            DataRole::Dual => "dual\n".to_string(),
-        });
+        // `data_role` — Linux: `data_role_show` / `data_role_store`.
+        crate::typec::data_role::add_data_role_attr(&port_kobj, conn);
 
         // `power_role` — Linux: `typec_port_show_power_role` (class.c ~578).
         let c = conn.clone();
