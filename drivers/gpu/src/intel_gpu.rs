@@ -2462,6 +2462,31 @@ pub fn poll_dp_hpd_events() {
     }
 }
 
+/// The live HPD level of DDI `ddi` for an HDMI connector's `->detect`
+/// (`intel_gpu_hdmi_kms::install_connector_detect`), read under the same
+/// conditions as a hotplug pass reads it (no firmware display, the
+/// display's legacy guard, an external-display source) but without
+/// running one: no EDID read, publication or modeset. A level the hotplug
+/// monitor has not acted on flags the port for the next pass of the
+/// runtime drain or the IRQ owner's service task (100 ms at most), which
+/// publishes it. `None` when that pass could not run either (the KMS
+/// presenter holds the display).
+pub(crate) fn sense_hdmi_hpd(ddi: crate::intel_gpu_ddi::Ddi) -> Option<bool> {
+    let bar = with_controller(|gpu| (!gpu.firmware_display).then_some(gpu.gtt_mmadr)).flatten()?;
+    let display = crate::intel_gpu_kms::display_for_bar(&bar)?;
+    let _legacy = display.legacy().ok()?;
+    with_display_info(|gpu| {
+        let window = gpu.mode_window();
+        if !gpu.chip.generation.external_display_supported()
+            || crate::intel_gpu_aux::SourceFamily::of(&window).is_none()
+        {
+            return None;
+        }
+        crate::intel_gpu_dp::hpd_live(&window, ddi)
+    })
+    .flatten()
+}
+
 /// Runtime HPD drain interval (HDMI/DP hotplug after boot): the Gen9
 /// IRQ owner's service task wakes on an interrupt or, for a lost edge,
 /// every 100 ms (`intel_gpu_gen9_irq::service_task`); the drain matches

@@ -9,14 +9,16 @@
 //! A driver registers one [`ConnectorDetect`] per card. The core calls it
 //! when a `status` write reprobes a connector that is not forced, as
 //! `drm_helper_probe_single_connector_modes` calls `->detect` through
-//! `drm_helper_probe_detect`. The callback runs without the card lock: it
-//! senses the sink and, as the driver's own hotplug handling does,
-//! publishes into the card what changed (status, EDID, modes), and wakes
-//! its hotplug pass for anything it cannot publish synchronously. It
-//! returns the status it sensed, or `None` when it sensed nothing beyond
-//! what is now published. A sense that contradicts the published status
-//! stands as the connector's status until the driver publishes a
-//! different one (`Card::connector_detected_status`).
+//! `drm_helper_probe_detect`. The callback runs without the card lock and
+//! only senses: like Linux's `->detect` it reads the sink's presence and
+//! never modesets, and unlike it publishes nothing. When the sense differs
+//! from what the driver acted on, the driver's own hotplug handling is
+//! woken or flagged to publish it. The callback returns the status it
+//! sensed, or `None` when it could not sense. A sense that contradicts the
+//! published status stands as the connector's status until the driver
+//! publishes a different one (`Card::connector_detected_status`); a driver
+//! with a callback therefore calls `crate::drm_connector_sysfs::
+//! hpd_irq_event` after each publication, where a spent sense is dropped.
 //!
 //! A card without a callback, or one whose callback cannot sense (busy,
 //! powered down), keeps the detection its driver last published.

@@ -316,30 +316,27 @@ pub(crate) fn withdraw_hdmi_for_bar(bar: &narf_bus::MmioRegion, ddi: Ddi) {
 
 /// The HDMI connectors' `->detect` (`intel_hdmi_detect`) for card `card`,
 /// for the DRM core's `status` reprobe (`crate::drm::connector_detect`):
-/// the driver's own hotplug pass, run now as the hotplug interrupt or the
-/// runtime drain would run it — live HPD, then for a new sink the DDC EDID
-/// read and its publication, for a sink gone the withdrawal. The pass
-/// publishes what it finds, so the callback reports no separate sense.
-/// The panel connector has none: an eDP panel stays connected.
+/// the DDI's live HPD level (`intel_digital_port_connected`), sensed
+/// without a hotplug pass (`intel_gpu::sense_hdmi_hpd`). A level the
+/// driver has not acted on is left to its next hotplug pass, which reads
+/// the EDID and publishes or withdraws the sink; the write itself never
+/// publishes or modesets. The panel connector has none: an eDP panel
+/// stays connected.
 ///
-/// LINUX-GAP: an unchanged HPD level reads no EDID (a monitor swapped
-/// within one pass keeps the old one until its next hotplug), and a pass
-/// the display's KMS presenter keeps out (`Display::legacy`) leaves the
-/// last published detection, as it leaves the drain's.
+/// LINUX-GAP: no DDC EDID read (Linux's HDMI detect reads one and reports
+/// a sink without a readable EDID as disconnected); the status is the HPD
+/// level. While the KMS presenter holds the display nothing is sensed,
+/// and the last published detection stands, as the hotplug pass waits.
 pub(crate) fn install_connector_detect(card: u32) {
     crate::drm::connector_detect::set_connector_detect(
         card,
-        alloc::sync::Arc::new(move |connector| {
-            let hdmi = crate::drm_registry::mode_state(card).is_some_and(|state| {
-                state
-                    .lock()
-                    .connector(connector)
-                    .is_ok_and(|c| c.connector_type == ConnectorType::HdmiA)
-            });
-            if hdmi {
-                crate::intel_gpu::poll_dp_hpd_events();
-            }
-            None
+        alloc::sync::Arc::new(|connector| {
+            let live = crate::intel_gpu::sense_hdmi_hpd(ddi_for_hdmi_connector(connector)?)?;
+            Some(if live {
+                ConnectorStatus::Connected
+            } else {
+                ConnectorStatus::Disconnected
+            })
         }),
     );
 }

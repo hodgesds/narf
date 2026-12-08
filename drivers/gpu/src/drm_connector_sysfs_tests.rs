@@ -739,9 +739,8 @@ fn card_events(h: &Harness, reader: &mut UeventReader) -> Option<Vec<String>> {
 /// for every unforced reprobe (`detect`, or a refused keyword on an
 /// unforced connector) and never for a forced one; a sense that
 /// contradicts the published status is the connector's status, with
-/// `HOTPLUG=1`, until the driver publishes another; a sink sensed gone
-/// loses its modes and EDID; a callback that publishes itself leaves one
-/// connector uevent.
+/// `HOTPLUG=1`, until the driver's hotplug pass publishes another, which
+/// sends nothing more; a sink sensed gone loses its modes and EDID.
 fn smoke_drm_connector_status_detect_callback() -> TestResult {
     use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
     let mut reader = UeventReader::new();
@@ -854,29 +853,6 @@ fn smoke_drm_connector_status_detect_callback() -> TestResult {
         || count() != before + 2
     {
         return TestResult::Fail("unforced reprobe skipped ->detect");
-    }
-    let _ = card_events(&h, &mut reader);
-    // A driver whose ->detect publishes (its hotplug pass) and reports no
-    // separate sense: one connector uevent, no second HOTPLUG=1.
-    let index = h.index;
-    crate::drm::connector_detect::set_connector_detect(
-        index,
-        Arc::new(move |connector| {
-            if let Some(state) = crate::drm_registry::mode_state(index) {
-                let mut card = state.lock();
-                if let Some(c) = card.connectors.iter_mut().find(|c| c.id == connector) {
-                    c.status = ConnectorStatus::Connected;
-                }
-            }
-            hpd_irq_event(index);
-            None
-        }),
-    );
-    if hdmi.attr_store("status", b"detect") != Some(Ok(()))
-        || hdmi.attr_show("status").as_deref() != Some("connected\n")
-        || card_events(&h, &mut reader).as_deref() != Some(&[String::from("31")][..])
-    {
-        return TestResult::Fail("publishing ->detect");
     }
     TestResult::Pass
 }

@@ -253,11 +253,12 @@ last probed status and EDID. Replacing a card's mode state
   `status_store(N, id, force)` applies the force. It runs `->detect`
   (`drm_helper_probe_detect`) without the card lock when the reprobe is
   unforced, never for a forced one. Then it reprobes.
-- A `->detect` callback senses the sink, publishes what changed as the
-  driver's hotplug handling does (or wakes that handling), and returns
-  the sensed status, or `None` when nothing beyond the publication was
-  sensed. A driver with a callback calls `hpd_irq_event` after each
-  publication, which is when a contradicted sense is spent.
+- A `->detect` callback only senses the sink: it never publishes or
+  modesets. When the sense differs from what the driver acted on, it
+  wakes or flags the driver's hotplug handling to publish it. It returns
+  the sensed status, or `None` when it could not sense. A driver with a
+  callback calls `hpd_irq_event` after each publication, which is when a
+  contradicted sense is spent.
 - `Card::check_connectors_changed` is `check_connector_changed`. It
   returns the unforced connectors whose status or EDID changed since the
   last pass, and bumps their epoch.
@@ -302,11 +303,17 @@ last probed status and EDID. Replacing a card's mode state
   `boot_display` (`1`). Without a firmware framebuffer no minor gets it,
   because NARF has no VGA arbiter default device.
 - Drivers' `->detect` callbacks:
-  - Intel HDMI (`intel_gpu_hdmi_kms::install_connector_detect`) runs the
-    driver's hotplug pass (`poll_dp_hpd_events`) now: live HPD, DDC EDID
-    and publication for a new sink, withdrawal for a gone one. An
-    unchanged HPD level reads no EDID. A pass the KMS presenter keeps
-    out leaves the published state. The eDP panel has no detect.
+  - Intel HDMI (`intel_gpu_hdmi_kms::install_connector_detect`) reads
+    the DDI's live HPD level (`intel_gpu::sense_hdmi_hpd`,
+    `intel_gpu_dp::hpd_live`) under the conditions a hotplug pass runs
+    under, without running one. A level the HPD monitor has not acted on
+    flags the port (`HpdMonitor::live`). The next drain or IRQ-owner
+    pass (100 ms at most) then reports it and reads the EDID and
+    publishes. A fall is reported once that pass's sample agrees, in
+    place of the missing long-pulse latch.
+  - The Intel sense reads no EDID; the status is the HPD level. While the
+    KMS presenter holds the display nothing is sensed. The eDP panel has
+    no detect.
   - Navi48 (`amdgpu_navi48_platform::detect_connector`) reads a board
     port's HPD sense under the display owner (`try_lock_unqueued`). When
     the sense contradicts the published presence, it wakes the display
@@ -319,8 +326,9 @@ last probed status and EDID. Replacing a card's mode state
 The `drivers/gpu/drm_connector_sysfs` kernel tests cover names, links,
 formats, status writes, the EDID read, the no-EDID modes, the hotplug
 uevents, GETCONNECTOR under a force, and `->detect` (the registry,
-forced and unforced reprobes, a contradicting sense and its expiry, and
-a callback that publishes).
+forced and unforced reprobes, a contradicting sense and its expiry). The
+`drivers/gpu/intel_gpu_dp` smoke `smoke_hpd_live_sense_flags_reprobe`
+covers the Intel live sense and the pass that confirms it.
 
 ### Intel USB-C display transports
 

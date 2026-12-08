@@ -480,6 +480,9 @@ pub struct HpdMonitor {
     level: [bool; MAX_PORTS],
     pending: u32,
     long: u32,
+    /// Owned bits whose live level a connector `->detect` sensed against
+    /// `level` ([`HpdMonitor::live`]); the next poll confirms them.
+    reprobe: u32,
     profile: Option<HpdProfile>,
     uncertain: bool,
     initialized: bool,
@@ -490,6 +493,7 @@ impl HpdMonitor {
             level: [false; MAX_PORTS],
             pending: 0,
             long: 0,
+            reprobe: 0,
             profile: None,
             uncertain: false,
             initialized: false,
@@ -688,8 +692,46 @@ impl HpdMonitor {
                     return Some(HpdEvent::RetrainRequired(ddi));
                 }
             }
+            // A fall a connector `->detect` sensed (`Self::live`) and this
+            // pass's sample confirms: two low samples, a pass apart, stand
+            // in for the long-pulse latch the removal did not leave.
+            if self.reprobe & bit != 0 {
+                self.reprobe &= !bit;
+                if !now && self.level[index] {
+                    self.level[index] = false;
+                    return Some(HpdEvent::Disconnected(ddi));
+                }
+            }
         }
         None
+    }
+
+    /// `intel_digital_port_connected`'s live-status read for `ddi` (the
+    /// bank's ISR, as [`Self::poll`] samples it), touching no latch: a
+    /// connector `->detect`. A level other than the one this monitor last
+    /// acted on flags the port, so the next poll reports the change (a
+    /// rise it reports anyway; a fall once that poll's sample agrees).
+    /// `None` for a port this monitor does not own, before its sources are
+    /// set up and trusted, or on a failed read.
+    pub fn live<M: MmioWindow + ?Sized>(&mut self, io: &M, ddi: Ddi) -> Option<bool> {
+        if !self.ready(io) {
+            return None;
+        }
+        let (sde_isr, _, _, _) = self.bank().irq();
+        let (index, port) = self
+            .ports()
+            .iter()
+            .enumerate()
+            .find(|(_, p)| p.ddi == ddi)?;
+        let levels = io.read32(sde_isr);
+        if levels == u32::MAX || !io.display_access_ok() {
+            return None;
+        }
+        let now = levels & port.owned != 0;
+        if now != self.level[index] {
+            self.reprobe |= port.owned;
+        }
+        Some(now)
     }
 }
 
@@ -848,6 +890,19 @@ pub fn poll_hpd_event<M: MmioWindow + ?Sized>(mmio: &M) -> Option<HpdEvent> {
 }
 pub(crate) fn hpd_uncertain() -> bool {
     HPD_MONITOR.lock().uncertain()
+}
+
+/// [`HpdMonitor::live`] on the shared monitor, for a connector
+/// `->detect`: the live HPD level of `ddi`, read as [`poll_hpd_event`]
+/// reads it (Gen9: with DC states exited; a refused exit senses nothing),
+/// leaving the hotplug pass to act on it.
+pub fn hpd_live<M: MmioWindow + ?Sized>(mmio: &M, ddi: Ddi) -> Option<bool> {
+    let dc =
+        crate::intel_gpu_gen9_dc_states::acquire(crate::intel_gpu_gen9_dc_states::Gen9DcUser::Hpd)
+            .ok()?;
+    let live = HPD_MONITOR.lock().live(mmio, ddi);
+    drop(dc);
+    live
 }
 
 /// Enable the shared monitor's source latches while keeping its owned SDE
@@ -2513,6 +2568,54 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_dp",
         smoke_hpd_runtime_drain_observes_late_plug
+    );
+
+    fn smoke_hpd_live_sense_flags_reprobe() -> TestResult {
+        // A connector ->detect reads the live level without consuming a
+        // latch; the next pass reports what it sensed: a rise as before,
+        // a fall once that pass's own sample agrees.
+        let caps = fixture_caps(BW_HBR2, 4);
+        let edid = fixture_edid(148_500, 1920, 1080, b"TEST DP MON");
+        let mmio = SinkMmio::new(Ddi::B, DpSink::new(caps, edid));
+        let mut monitor = HpdMonitor::new();
+        let bit = hotplug_bit(Ddi::B).unwrap_or(0);
+        if monitor.live(&mmio, Ddi::B).is_some() {
+            return TestResult::Fail("live sense before the sources are set up");
+        }
+        if monitor.poll(&mmio).is_some() {
+            return TestResult::Fail("first poll with no sink must report nothing");
+        }
+        *mmio.hpd_level.borrow_mut() = bit;
+        if monitor.live(&mmio, Ddi::B) != Some(true)
+            || monitor.poll(&mmio) != Some(HpdEvent::Connected(Ddi::B))
+            || monitor.poll(&mmio).is_some()
+        {
+            return TestResult::Fail("sensed plug not reported once by the next pass");
+        }
+        // A low level without a long-pulse latch is no unplug on its own...
+        *mmio.hpd_level.borrow_mut() = 0;
+        if monitor.poll(&mmio).is_some() {
+            return TestResult::Fail("a single low sample reported an unplug");
+        }
+        // ...until a ->detect sense agrees: the next pass reports it once.
+        if monitor.live(&mmio, Ddi::B) != Some(false)
+            || monitor.poll(&mmio) != Some(HpdEvent::Disconnected(Ddi::B))
+            || monitor.poll(&mmio).is_some()
+        {
+            return TestResult::Fail("sensed unplug not reported once by the next pass");
+        }
+        // A sense that agrees flags nothing; a port not owned senses nothing.
+        if monitor.live(&mmio, Ddi::B) != Some(false)
+            || monitor.poll(&mmio).is_some()
+            || monitor.live(&mmio, Ddi::A).is_some()
+        {
+            return TestResult::Fail("agreeing or unowned sense");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_dp",
+        smoke_hpd_live_sense_flags_reprobe
     );
 
     fn smoke_dp_caps_negotiation_matrix() -> TestResult {
