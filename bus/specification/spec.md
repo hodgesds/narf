@@ -1074,6 +1074,44 @@ in `enter_probe`. `probing_device` names the device of the innermost probe
 on the calling CPU, so `device_pm` registrations made in a probe belong to
 that device.
 
+### 3.18 Operating performance points (OPP)
+
+```rust
+/// Linux drivers/opp/core.c + of.c.
+pub struct opp::OppTable;  pub struct opp::Opp { rates, bandwidth, level, supplies, turbo, suspend, available, dynamic, required, .. }
+pub enum opp::OppError { Invalid, Range, Exists, NoDevice, NoEntry, NoData, Busy }   // errno()
+pub enum opp::OppEvent { Add, Remove, Enable, Disable, AdjustVoltage }
+impl OppTable {
+    pub fn new() -> Arc<Self>;  pub fn from_freqs(&[u64]) -> Result<Arc<Self>, OppError>;
+    pub fn add_dynamic(&self, OppData) -> Result<(), OppError>;  pub fn remove(&self, freq: u64) -> bool;
+    pub fn {enable, disable}(&self, freq: u64) -> Result<(), OppError>;  pub fn adjust_voltage(..);
+    pub fn find_freq_{ceil, floor}(&self, freq: u64) -> Result<Opp, OppError>;
+    pub fn find_freq_exact(&self, freq: u64, available: bool) -> Result<Opp, OppError>;
+    pub fn {count, suspend_freq, opps, max_clock_latency_ns}(&self);
+    pub fn {set_supported_hw, set_prop_name, set_clk_count, set_path_count, set_required}(..);
+    pub fn xlate_required(src: &OppTable, dst: &OppTable, src_opp: &Opp) -> Result<Opp, OppError>;
+    pub fn {register_notifier, unregister_notifier}(..);
+}
+pub fn opp::of::add_table(blob: &[u8], dev_path: &str) -> Result<Arc<OppTable>, OppError>;
+pub fn opp::of::add_table_indexed(blob, dev_path, index, configure: impl FnOnce(&OppTable)) -> ..;
+```
+
+A device's frequency / level / bandwidth points, ordered by key (rates,
+then peak bandwidth, then level) with Linux's duplicate rule (an identical
+available point is dropped, `-EBUSY` as success; another voltage is
+`-EEXIST`). Lookups skip points of the other availability and miss with
+`-ERANGE`. Adds, removes, enable / disable and voltage changes run the
+table's notifiers with no lock held. `of::add_table` reads the device node's
+`operating-points-v2` table (available children; `opp-hz`, `opp-peak-kBps` /
+`opp-avg-kBps`, `opp-level`, `opp-supported-hw`, `opp-microvolt` single or
+triplet, `opp-microamp`, `opp-microwatt`, their `-<prop_name>` variants,
+`turbo-mode`, `opp-suspend`, `clock-latency-ns`, `required-opps`) or the v1
+`operating-points` pairs with `voltage-tolerance`. An `opp-shared` table is
+built once. A table with no supported point is `-ENOENT`. Tables only
+describe points: there is no common clock, regulator or interconnect
+framework, so the caller programs the point it picks. `narf_power::devfreq`
+(`power/` §3.4b) is the consumer.
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.
