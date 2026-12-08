@@ -4334,13 +4334,19 @@ fn update_link_metadata(
 
 /// `linkwatch_do_dev` for a carrier change [`update_link_metadata`]
 /// reported on an up device: `dev_activate` / `dev_deactivate`, then
-/// NETDEV_CHANGE (`netif_state_change`).
+/// `netif_state_change`: NETDEV_CHANGE and the `RTM_NEWLINK` multicast
+/// (`rtmsg_ifinfo`) that tells netlink listeners the new carrier.
 fn notify_state_change(dev: Option<NetIfaceSnapshot>) {
     if let Some(dev) = dev {
         crate::txq::linkwatch_do_dev(&dev);
         crate::netdev_notifier::call_netdevice_notifiers(
             crate::netdev_notifier::NETDEV_CHANGE,
             &dev,
+        );
+        crate::netlink_route::rtmsg_ifinfo(
+            dev.net_ns_id,
+            &dev.name,
+            crate::netlink_route::RTM_NEWLINK,
         );
     }
 }

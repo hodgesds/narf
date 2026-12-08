@@ -473,6 +473,21 @@ refuses with -EOPNOTSUPP), so existing implementers need no change.
   `IFLA_LINKINFO`, `RTM_DELLINK` → the kind's `dellink`, -EOPNOTSUPP for a
   device of no kind).
 
+**Kernel-originated rtnetlink multicasts.** Link changes the kernel makes
+on its own, as opposed to the ones a netlink request makes and announces
+with its notifications, reach route sockets through
+`netlink_route::install_event_sink(RouteEventSink)` (returns the previous
+sink; `clear_event_sink` removes it). `RouteEventSink = fn(net_ns_id,
+group_mask, message)`. The socket layer installs its sink when a
+`NETLINK_ROUTE` socket is created, and queues the message on every route
+socket of `net_ns_id` subscribed to the group (Linux `rtnl_notify` →
+`netlink_broadcast`). `netlink_route::rtmsg_ifinfo(net_ns_id, name,
+msg_type)` builds the device's current ifinfo and publishes it to
+`RTNLGRP_LINK`. `iface` calls it for a driver's carrier change on an up
+device, after `NETDEV_CHANGE` (Linux `netif_state_change`), so a listener
+such as NetworkManager sees `IFF_LOWER_UP` follow the PHY. A carrier change
+on a down device is not announced; it shows when the device opens.
+
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
 queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp
