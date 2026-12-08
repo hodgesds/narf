@@ -27,8 +27,15 @@
 //! `RTC_RD_TIME` reports NARF's current wall-clock time
 //! ([`narf_time::wall::now_wall`], UNIX seconds) converted to
 //! broken-down **UTC** via the Howard Hinnant civil-from-days algorithm
-//! (RTC is conventionally UTC). `RTC_SET_TIME` is accepted and ignored
-//! (returns 0) — NARF treats the RTC as read-mostly, like most VMs.
+//! (RTC is conventionally UTC). `RTC_SET_TIME` validates the time and is
+//! otherwise ignored (returns 0) — NARF treats the RTC as read-mostly,
+//! like most VMs.
+//!
+//! ## Alarms and interrupts
+//!
+//! The ioctl table, the exclusive open, the event `read()` and `poll()`
+//! live in [`crate::rtc_class`], the port of the Linux RTC class core;
+//! this module is the device node and the `struct rtc_time` codec.
 //!
 //! ## Device number
 //!
@@ -37,9 +44,10 @@
 //! `/sys/class/rtc/rtc0/`.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use crate::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
 /// Conventional RTC char device numbers (`/dev/rtc0`).
 /// Linux ref: `Documentation/admin-guide/devices.txt` (misc RTC).
@@ -114,11 +122,12 @@ const _: () = assert!(core::mem::size_of::<RtcTime>() == RTC_TIME_LEN);
 /// writes a `struct rtc_time`. This is the `hwclock --show` path.
 pub const RTC_RD_TIME: u32 = 0x8024_7009;
 /// `ioctl(fd, RTC_SET_TIME, &rtc_time)` — set RTC time. Kernel reads a
-/// `struct rtc_time`. Accepted and ignored (returns 0).
+/// `struct rtc_time`. Validated, then ignored (returns 0).
 pub const RTC_SET_TIME: u32 = 0x4024_700a;
-/// `ioctl(fd, RTC_UIE_ON, 0)` — enable update interrupt. Returns 0.
+/// `ioctl(fd, RTC_UIE_ON, 0)` — enable the once-a-second update
+/// interrupt (`read()` then returns `RTC_UF` events).
 pub const RTC_UIE_ON: u32 = 0x0000_7003;
-/// `ioctl(fd, RTC_UIE_OFF, 0)` — disable update interrupt. Returns 0.
+/// `ioctl(fd, RTC_UIE_OFF, 0)` — disable the update interrupt.
 pub const RTC_UIE_OFF: u32 = 0x0000_7004;
 
 // ── epoch → broken-down UTC ───────────────────────────────────────────
@@ -191,74 +200,6 @@ fn now_rtc_time() -> RtcTime {
     rtc_time_from_unix(w.secs)
 }
 
-// ── user-pointer copy (matches devfs_pty's SMAP-bracketed helpers) ────
-
-/// Copy a [`RtcTime`] out to user memory for `RTC_RD_TIME` — exactly
-/// [`RTC_TIME_LEN`] bytes. The SMAP window mirrors the pty ioctl
-/// helpers; a bare store to a user-only PTE at CPL=0 #PFs once
-/// CR4.SMAP = 1 (true on every CPU NARF boots).
-#[cfg(target_arch = "x86_64")]
-unsafe fn write_user_rtc_time(uptr: usize, v: &RtcTime) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let v = *v;
-    // SAFETY: caller guarantees `uptr` is a valid user pointer sized for
-    // a `struct rtc_time` (36 bytes); `with_user_access` enables SMAP
-    // and `write_unaligned` handles any alignment.
-    unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::write_unaligned(uptr as *mut RtcTime, v);
-        });
-    }
-    Ok(())
-}
-
-/// Read a [`RtcTime`] in from user memory for `RTC_SET_TIME`. Validates
-/// the pointer even though the value is accepted-and-ignored, so a bogus
-/// pointer still faults cleanly rather than silently succeeding.
-#[cfg(target_arch = "x86_64")]
-unsafe fn read_user_rtc_time(uptr: usize) -> Result<RtcTime, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller guarantees `uptr` is a valid user pointer sized for
-    // a `struct rtc_time`; `with_user_access` enables SMAP and
-    // `read_unaligned` handles any alignment.
-    let v = unsafe {
-        narf_arch::x86_64::smap::with_user_access(|| {
-            core::ptr::read_unaligned(uptr as *const RtcTime)
-        })
-    };
-    Ok(v)
-}
-
-// Non-x86_64 fallback — no SMAP; raw pointer ops (the FS ioctl layer is
-// x86_64-only in practice, but keep the surface buildable everywhere).
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn write_user_rtc_time(uptr: usize, v: &RtcTime) -> Result<(), FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    let v = *v;
-    // SAFETY: caller-supplied valid user pointer (its contract); non-null
-    // per the check above; `write_unaligned` writes exactly one 36-byte
-    // `RtcTime` regardless of alignment.
-    unsafe { core::ptr::write_unaligned(uptr as *mut RtcTime, v) };
-    Ok(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-unsafe fn read_user_rtc_time(uptr: usize) -> Result<RtcTime, FsError> {
-    if uptr == 0 {
-        return Err(FsError::InvalidData);
-    }
-    // SAFETY: caller-supplied valid user pointer (its contract); non-null
-    // per the check above; `read_unaligned` reads exactly one 36-byte
-    // `RtcTime` regardless of alignment.
-    Ok(unsafe { core::ptr::read_unaligned(uptr as *const RtcTime) })
-}
-
 // ── /dev/rtc0 device node ─────────────────────────────────────────────
 
 /// `/dev/rtc0` — the RTC char device. All state lives in the global
@@ -269,12 +210,13 @@ unsafe fn read_user_rtc_time(uptr: usize) -> Result<RtcTime, FsError> {
 pub struct DevRtc;
 
 impl FileOps for DevRtc {
-    /// `read()` on an RTC chardev is not the interface programs use
-    /// (`hwclock` uses ioctls). Linux returns update-interrupt event
-    /// longs here; we return EOF (0 bytes) so a stray `read()` doesn't
-    /// hang or error out.
-    fn read<'a>(&'a self, _offset: u64, _buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Ok(0) })
+    /// `rtc_dev_read`: the pending interrupt word (see
+    /// [`crate::rtc_class::read_event`]). An `open()` gets a per-open
+    /// [`crate::rtc_class::RtcFile`]; this serves only callers that read
+    /// the node directly.
+    fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        let r = crate::rtc_class::read_event(buf);
+        Box::pin(async move { r })
     }
 
     fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
@@ -318,34 +260,22 @@ impl FileOps for DevRtc {
         0xd001_0000_0000_0000 | self.rdev().wrapping_add(1)
     }
 
-    /// RTC ioctls. Unknown requests return `Unsupported` → `-ENOTTY`,
-    /// the Linux convention (`rtc_dev_ioctl` default). `hwclock` probes
-    /// `RTC_UIE_ON`/`OFF` and tolerates failure, but returning 0 is
-    /// safest.
-    fn ioctl(&self, cmd: u32, arg: usize) -> Result<u64, FsError> {
-        match cmd {
-            RTC_RD_TIME => {
-                let t = now_rtc_time();
-                // SAFETY: `arg` is a validated user pointer from the
-                // ioctl syscall path, sized for `struct rtc_time`.
-                unsafe { write_user_rtc_time(arg, &t)? };
-                Ok(0)
-            }
-            RTC_SET_TIME => {
-                // Accept-and-ignore: NARF's RTC is read-mostly. Still
-                // read the struct so a bad pointer faults cleanly and
-                // the caller's buffer is validated.
-                // SAFETY: `arg` is a validated user pointer from the
-                // ioctl syscall path, sized for `struct rtc_time`.
-                let _ = unsafe { read_user_rtc_time(arg)? };
-                Ok(0)
-            }
-            // Update-interrupt enable/disable: no periodic IRQ backing,
-            // so treat as a successful no-op (hwclock tolerates either).
-            RTC_UIE_ON | RTC_UIE_OFF => Ok(0),
-            // Everything else → -ENOTTY, matching Linux.
-            _ => Err(FsError::Unsupported),
-        }
+    /// `rtc_dev_open`: the exclusive per-open file (EBUSY while another
+    /// open holds `/dev/rtc0`), which carries the event `read`, `poll` and
+    /// the release that stops the update and periodic interrupts.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        let file: Arc<dyn FileOps> = crate::rtc_class::open(Arc::new(DevRtc))?;
+        Ok(Some(file))
+    }
+
+    /// `rtc_dev_ioctl` (`crate::rtc_class::ioctl`).
+    fn ioctl_user<'a>(
+        &'a self,
+        cmd: u32,
+        arg: u64,
+        ctx: &'a dyn IoctlContext,
+    ) -> FsFuture<'a, u64> {
+        crate::rtc_class::node_ioctl(cmd, arg, ctx)
     }
 }
 

@@ -5384,7 +5384,8 @@ pub fn populate_rtc_class() {
     let rtc0 = class_device_register(class_rtc, "rtc0");
 
     // Static identity. util-linux keys `/dev/rtc0` off this class dir.
-    kobject_add_attr(&rtc0, "name", || "rtc0\n".into());
+    // `name`, `max_user_freq` and `wakealarm` come from the RTC class core.
+    crate::rtc_class::add_sysfs_attrs(&rtc0);
     let dev = format!("{}:{}\n", RTC_MAJOR, RTC_MINOR);
     kobject_add_attr(&rtc0, "dev", move || dev.clone());
     // hctosys=1: this RTC seeded the system clock at boot.

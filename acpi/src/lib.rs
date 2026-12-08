@@ -2037,7 +2037,11 @@ fn gpe_byte_ports_valid(block: GpeBlockInfo) -> bool {
 //   68:  PM1B_CNT_BLK     u32  — optional
 //   88:  PM1_EVT_LEN      u8   — byte length of each EVT block
 //   89:  PM1_CNT_LEN      u8   — byte length of each CNT block
-//   112: FLAGS            u32  — fixed feature flags (bit 21 LPS0)
+//   106: DAY_ALRM         u8   — CMOS index of the RTC day alarm
+//   107: MON_ALRM         u8   — CMOS index of the RTC month alarm
+//   108: CENTURY          u8   — CMOS index of the RTC century
+//   109: IAPC_BOOT_ARCH   u16  — bit 5 NO_CMOS_RTC
+//   112: FLAGS            u32  — fixed feature flags (bit 6 FIXED_RTC, bit 21 LPS0)
 //   148: X_PM1A_EVT_BLK   GAS  (ACPI 2.0+)
 //   160: X_PM1B_EVT_BLK   GAS
 //   172: X_PM1A_CNT_BLK   GAS
@@ -2073,6 +2077,22 @@ pub struct FadtPm {
     /// with S0 low-power idle. Linux's amdgpu takes its s0ix path only
     /// with it set.
     pub low_power_s0: bool,
+    /// FADT `DAY_ALRM` (offset 106): the CMOS RAM index of the RTC
+    /// day-of-month alarm, 0 when the RTC has none.
+    pub day_alarm: u8,
+    /// FADT `MON_ALRM` (offset 107): the CMOS index of the month alarm,
+    /// 0 when absent (valid only with a day alarm).
+    pub month_alarm: u8,
+    /// FADT `CENTURY` (offset 108): the CMOS index of the century byte,
+    /// 0 when absent.
+    pub century: u8,
+    /// FADT flags bit 6, `FIXED_RTC` (Linux `ACPI_FADT_FIXED_RTC`): the RTC
+    /// wake status is *not* in the fixed register space, so the PM1 RTC
+    /// event cannot report the alarm.
+    pub fixed_rtc: bool,
+    /// IAPC_BOOT_ARCH (offset 109) bit 5, `NO_CMOS_RTC` (Linux
+    /// `ACPI_FADT_NO_CMOS_RTC`): the platform has no CMOS RTC.
+    pub no_cmos_rtc: bool,
 }
 
 static FADT_PM: IrqSafeSpinLock<Option<FadtPm>> = IrqSafeSpinLock::new(None);
@@ -2186,6 +2206,13 @@ pub unsafe fn parse_fadt_pm(rsdp_phys: PhysAddr) -> Result<FadtPm, AcpiError> {
         reset_reg_addr,
         reset_value,
         low_power_s0: flags & 1 << 21 != 0, // ACPI 6.5 Table 5.10: LOW_POWER_S0_IDLE_CAPABLE
+        // ACPI 6.5 Table 5.9: DAY_ALRM, MON_ALRM, CENTURY at 106..=108.
+        day_alarm: if total > 106 { body[106] } else { 0 },
+        month_alarm: if total > 107 { body[107] } else { 0 },
+        century: if total > 108 { body[108] } else { 0 },
+        fixed_rtc: flags & 1 << 6 != 0, // Table 5.10: FIXED_RTC
+        // Table 5.11: IAPC_BOOT_ARCH bit 5, CMOS RTC Not Present.
+        no_cmos_rtc: total > 110 && u16::from_le_bytes([body[109], body[110]]) & 1 << 5 != 0,
     };
     *FADT_PM.lock() = Some(pm);
     Ok(pm)

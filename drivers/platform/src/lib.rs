@@ -48,6 +48,9 @@ pub mod buttons;
 /// through SoC-specific MMIO instead.
 #[cfg(target_arch = "x86_64")]
 pub mod ec;
+/// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
+#[cfg(target_arch = "x86_64")]
+pub mod rtc_cmos;
 /// EC hotkey → input-ring bridge. Lives next to the EC since
 /// it depends on the EC's `_Qxx` registry to land events.
 #[cfg(target_arch = "x86_64")]
@@ -258,6 +261,16 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "acpi-ec", || {
         ec::init();
         InitResult::Ok
+    });
+    // rtc-cmos: the CMOS alarm behind /dev/rtc0 and rtc0/wakealarm,
+    // through the ACPI RTC event that `acpi-ec`'s SCI drain delivers.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "rtc-cmos", || {
+        if rtc_cmos::init() {
+            InitResult::Ok
+        } else {
+            InitResult::NotPresent
+        }
     });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-battery", || {

@@ -232,6 +232,25 @@ fn to_bcd(v: u8) -> u8 {
 /// CPL=0; the CMOS I/O ports 0x70/0x71 must be owned by the caller
 /// (boot context, no SMP races).
 pub unsafe fn read_now() -> Result<RtcTime, RtcError> {
+    // SAFETY: caller-asserted.
+    unsafe { read_now_impl(None) }
+}
+
+/// [`read_now`] with the year rule of Linux `mc146818_get_time`: the
+/// century comes from the CMOS index the FADT `CENTURY` field names
+/// (`century_reg`, 0 when the FADT has none) and counts only above 19; a
+/// year still at or below 1969 is taken as 20xx.
+///
+/// # Safety
+/// As [`read_now`].
+pub unsafe fn read_now_fadt(century_reg: u8) -> Result<RtcTime, RtcError> {
+    // SAFETY: caller-asserted.
+    unsafe { read_now_impl(Some(century_reg)) }
+}
+
+/// `fadt_century`: `None` for the boot heuristic on index 0x32, `Some`
+/// for the FADT index (0 = no century register).
+unsafe fn read_now_impl(fadt_century: Option<u8>) -> Result<RtcTime, RtcError> {
     // Wait for UIP to clear (MC146818 §3.1 — update cycle ≤ 1984 µs;
     // one UIP=0 sample guarantees we have at least 244 µs before the
     // next update).
@@ -278,7 +297,13 @@ pub unsafe fn read_now() -> Result<RtcTime, RtcError> {
     // accept any plausible value (19xx/20xx/21xx) and fall back to
     // "20xx assumed".
     // SAFETY: Valid memory or trusted environment
-    let raw_cent = unsafe { read_index(REG_CENTURY) };
+    let raw_cent = match fadt_century {
+        Some(0) => 0,
+        // SAFETY: caller-asserted.
+        Some(reg) => unsafe { read_index(reg) },
+        // SAFETY: caller-asserted.
+        None => unsafe { read_index(REG_CENTURY) },
+    };
 
     // 12-hour format: bit 7 = PM flag on the *raw* register before
     // BCD decode.
@@ -301,12 +326,23 @@ pub unsafe fn read_now() -> Result<RtcTime, RtcError> {
     }
 
     let cent = conv(raw_cent);
-    let full_year: u16 = if (19..=21).contains(&cent) {
+    let full_year: u16 = match fadt_century {
+        // `mc146818_get_time`: years since 1900, plus the century past 19,
+        // and 1900..=1969 read as 2000..=2069.
+        Some(reg) => {
+            let mut y = u16::from(yr);
+            if reg != 0 && cent > 19 {
+                y += u16::from(cent - 19) * 100;
+            }
+            if y <= 69 {
+                y += 100;
+            }
+            1900 + y
+        }
         // Plausible century byte.
-        (cent as u16) * 100 + yr as u16
-    } else {
+        None if (19..=21).contains(&cent) => (cent as u16) * 100 + yr as u16,
         // Fall back to "20xx" for any modern host.
-        2000u16 + yr as u16
+        None => 2000u16 + yr as u16,
     };
 
     Ok(RtcTime {
@@ -490,6 +526,181 @@ pub fn to_unix_seconds(t: WallTime) -> i64 {
 pub unsafe fn aie_enabled() -> bool {
     // SAFETY: caller-asserted.
     unsafe { read_index(REG_STATUS_B) & STATUS_B_AIE != 0 }
+}
+
+// ── Alarm registers (`cmos_set_alarm` / `cmos_read_alarm`) ─────────
+
+/// Status B bit 4 — Update-ended Interrupt Enable.
+const STATUS_B_UIE: u8 = 1 << 4;
+/// Status B bit 6 — Periodic Interrupt Enable.
+const STATUS_B_PIE: u8 = 1 << 6;
+
+/// One programming of the alarm, in the RTC's own calendar: binary
+/// values, `None` meaning "don't care" (`0xff`, match all).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlarmRegs {
+    pub second: Option<u8>,
+    pub minute: Option<u8>,
+    pub hour: Option<u8>,
+    /// Day of month, written to the FADT `DAY_ALRM` register when present.
+    pub mday: Option<u8>,
+    /// Month 1..=12, written to the FADT `MON_ALRM` register when present.
+    pub month: Option<u8>,
+}
+
+/// `cmos_set_alarm`: disable AIE (the next interrupt must not come from
+/// the previous setting), write the hour/minute/second alarm registers
+/// and, when the FADT names them (`day_reg`/`mon_reg` non-zero), the day
+/// and month alarm, then re-enable AIE when `enable`. A field the RTC
+/// cannot match is written `0xff` ("don't care") in BCD mode, as Linux
+/// does; binary mode writes the value as is.
+///
+/// Like `mc146818_avoid_UIP`, the writes wait for the update cycle to end
+/// ("some Intel chipsets disconnect the alarm registers when the clock
+/// update is in progress"); `Err` if it never does.
+///
+/// # Safety
+/// CPL=0; the caller owns the CMOS ports (no concurrent index/data use).
+pub unsafe fn write_alarm(
+    regs: &AlarmRegs,
+    day_reg: u8,
+    mon_reg: u8,
+    enable: bool,
+) -> Result<(), RtcError> {
+    let uip_clear = (0..1_000_000u32).any(|_| {
+        // SAFETY: caller-asserted.
+        let idle = unsafe { read_index(REG_STATUS_A) } & STATUS_A_UIP == 0;
+        core::hint::spin_loop();
+        idle
+    });
+    if !uip_clear {
+        return Err(RtcError::UpdateInProgress);
+    }
+    // SAFETY: caller-asserted.
+    let control = unsafe { read_index(REG_STATUS_B) };
+    let bcd = control & STATUS_B_BIN == 0;
+    let enc = |v: Option<u8>, valid: core::ops::RangeInclusive<u8>| -> u8 {
+        match v {
+            Some(v) if !bcd => v,
+            Some(v) if valid.contains(&v) => to_bcd(v),
+            _ => 0xff,
+        }
+    };
+    // SAFETY: caller-asserted.
+    unsafe {
+        set_irq_bits(STATUS_B_AIE, false);
+        write_index(REG_ALARM_HOUR, enc(regs.hour, 0..=23));
+        write_index(REG_ALARM_MIN, enc(regs.minute, 0..=59));
+        write_index(REG_ALARM_SEC, enc(regs.second, 0..=59));
+        if day_reg != 0 {
+            write_index(day_reg, enc(regs.mday, 1..=31));
+            if mon_reg != 0 {
+                write_index(mon_reg, enc(regs.month, 1..=12));
+            }
+        }
+        if enable {
+            set_irq_bits(STATUS_B_AIE, true);
+        }
+    }
+    Ok(())
+}
+
+/// `cmos_read_alarm`'s register read: the alarm fields in binary, `None`
+/// for a field outside its BCD range (seconds/minutes `< 0x60`, hours
+/// `< 0x24`, day `<= 0x31`, month `<= 0x12`), i.e. "don't care".
+///
+/// # Safety
+/// As [`write_alarm`].
+pub unsafe fn read_alarm(day_reg: u8, mon_reg: u8) -> AlarmRegs {
+    // SAFETY: caller-asserted.
+    let control = unsafe { read_index(REG_STATUS_B) };
+    let bcd = control & STATUS_B_BIN == 0;
+    let dec = |raw: u8, limit: u8| -> Option<u8> {
+        if !bcd {
+            Some(raw)
+        } else if raw <= limit {
+            Some(from_bcd(raw))
+        } else {
+            None
+        }
+    };
+    // SAFETY: caller-asserted.
+    unsafe {
+        AlarmRegs {
+            second: dec(read_index(REG_ALARM_SEC), 0x59),
+            minute: dec(read_index(REG_ALARM_MIN), 0x59),
+            hour: dec(read_index(REG_ALARM_HOUR), 0x23),
+            mday: if day_reg != 0 {
+                dec(read_index(day_reg), 0x31)
+            } else {
+                None
+            },
+            month: if day_reg != 0 && mon_reg != 0 {
+                dec(read_index(mon_reg), 0x12)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// `cmos_irq_enable` / `cmos_irq_disable` for the AIE bit alone: flush
+/// Status C, flip AIE in Status B, flush again. Returns the flags the
+/// flushes read.
+///
+/// # Safety
+/// As [`write_alarm`].
+pub unsafe fn set_alarm_irq(enable: bool) -> u8 {
+    // SAFETY: caller-asserted.
+    unsafe { set_irq_bits(STATUS_B_AIE, enable) }
+}
+
+/// `cmos_irq_disable(cmos, RTC_PIE | RTC_AIE | RTC_UIE)`, as the probe
+/// does: whatever interrupts firmware left enabled are turned off.
+///
+/// # Safety
+/// As [`write_alarm`].
+pub unsafe fn disable_irqs() -> u8 {
+    // SAFETY: caller-asserted.
+    unsafe { set_irq_bits(STATUS_B_PIE | STATUS_B_AIE | STATUS_B_UIE, false) }
+}
+
+/// Read (and so clear) Status C: the `RTC_IRQF`/`AF`/`UF`/`PF` flags.
+///
+/// # Safety
+/// As [`write_alarm`].
+pub unsafe fn ack_irq_flags() -> u8 {
+    // SAFETY: caller-asserted.
+    unsafe { read_index(REG_STATUS_C) }
+}
+
+/// Status B's interrupt-enable bits (`RTC_PIE | RTC_AIE | RTC_UIE`).
+///
+/// # Safety
+/// As [`write_alarm`].
+pub unsafe fn irq_enables() -> u8 {
+    // SAFETY: caller-asserted.
+    unsafe { read_index(REG_STATUS_B) & (STATUS_B_PIE | STATUS_B_AIE | STATUS_B_UIE) }
+}
+
+/// Set or clear `mask` in Status B between two Status C flushes.
+///
+/// # Safety
+/// As [`write_alarm`].
+unsafe fn set_irq_bits(mask: u8, enable: bool) -> u8 {
+    // SAFETY: caller-asserted.
+    unsafe {
+        let mut flags = read_index(REG_STATUS_C);
+        let control = read_index(REG_STATUS_B);
+        let control = if enable {
+            control | mask
+        } else {
+            control & !mask
+        };
+        write_index(REG_STATUS_B, control);
+        flags |= read_index(REG_STATUS_C);
+        flags
+    }
 }
 
 // ── Smokes ─────────────────────────────────────────────────────────

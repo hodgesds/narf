@@ -123,6 +123,7 @@ pub mod procfs;
 pub mod root_bootlog;
 pub mod root_mount;
 pub mod root_selector;
+pub mod rtc_class;
 pub mod rw_refusal;
 pub mod securityfs;
 pub mod super_magic;

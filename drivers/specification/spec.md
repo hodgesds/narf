@@ -720,6 +720,27 @@ access — take the ACPI global lock before the gate, failing after
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
 
+### 3.13 CMOS RTC alarm (`narf_drivers_platform::rtc_cmos`)
+
+The `rtc-cmos` initcall (x86_64, Stage::Subsys) registers the CMOS alarm
+as `rtc0`'s `narf_filesystem::rtc_class::RtcHardware` when an FADT exists
+and its IAPC_BOOT_ARCH does not set `NO_CMOS_RTC`. It ports rtc-cmos's
+alarm half: `cmos_validate_alarm` (one day; one month with the FADT
+`DAY_ALRM` index; one year with `MON_ALRM` too), `cmos_set_alarm` (BCD or
+binary, `0xff` "don't care", written outside the update cycle), and the
+CMOS time read with the FADT `CENTURY` index (`narf_acpi::FadtPm` carries
+`day_alarm`, `month_alarm`, `century`, `fixed_rtc`, `no_cmos_rtc`). IRQ 8
+is not routed, so the alarm always uses Linux's `use_acpi_alarm` path:
+arming sets `RTC_EN` (after clearing `RTC_STS`), disarming clears it, and
+`PlatformEvent::RtcAlarm` from the SCI drain runs `rtc_handler` →
+`cmos_interrupt` → the class core's timer work. `RTC_EN` is also what
+wakes s2idle and S3 (`rtcwake`). The class core keeps its own REALTIME
+hrtimer for the same instant, so an alarm is delivered at runtime even
+where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
+`rtc_cmos rtc_cmos` (the platform-device name; NARF has no PNP bus).
+aarch64 has no alarm hardware: NARF has a PL031 codec but no PL031
+driver, so `rtc0` there has no `RTC_FEATURE_ALARM`.
+
 ## 4. ABI versioning
 
 Modelled directly on `userspace/syscall.rs`'s syscall versioning

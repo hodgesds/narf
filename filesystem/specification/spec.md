@@ -345,6 +345,13 @@ a static symlink with the same destination only consumes the staged entry,
 preserving the static inode and target. `/dev/rtc0` ownership and permissions
 persist across lookups so authorized udev metadata updates survive closing
 the original fd; device identity and RTC operations remain fixed.
+`rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
+open, the `rtc_dev_read`/`poll` event word, the `RTC_*` alarm, update,
+periodic and param ioctls, and `/sys/class/rtc/rtc0/{name,max_user_freq,
+wakealarm}`. A driver registers alarm hardware with
+`rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
+ioctls fail EINVAL and `wakealarm` is absent, as without
+`RTC_FEATURE_ALARM`. `offset` is not published (no `set_offset`).
 
 `sysfs::register_provider(SysfsProvider)` registers a named boot population
 callback. `populate_all()` snapshots callbacks and invokes them without its
@@ -368,7 +375,9 @@ read propagates the callback error to the caller. Kernel callers can use
 `Kobject::attr_show_result` to retain this error.
 
 `sysfs::kobject_add_attr_mode(kobj, name, mode, show)` declares a text
-attribute with a mode other than the default 0444 (0644 with a store), and
+attribute with a mode other than the default 0444 (0644 with a store)
+(`sysfs::attr_mode::kobject_set_attr_mode` re-modes an existing one, e.g. a
+0200 store-only attribute), and
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
