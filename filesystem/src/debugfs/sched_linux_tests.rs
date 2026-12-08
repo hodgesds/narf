@@ -4,8 +4,7 @@
 
 //! The Linux-named `sched/` knobs through the debugfs tree, against Linux
 //! 7.4-rc6 `kernel/sched/debug.c` (`sched_feat_show`, `sched_feat_write`,
-//! `sched_scaling_write`) and `kernel/sched/fair.c` (`update_sysctl`,
-//! `sched_update_scaling`).
+//! `sched_scaling_show`).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -102,50 +101,27 @@ fn smoke_debugfs_sched_features() -> TestResult {
 }
 kernel_test_in!("filesystem/debugfs_sched", smoke_debugfs_sched_features);
 
-/// `base_slice_ns` is 0.75 ms times the log factor of the online CPUs, a
-/// base-0 u32 write replaces it, and `tunable_scaling` renormalizes it.
+/// `base_slice_ns` is the executor's real fair slice and `tunable_scaling`
+/// is NONE; both are read-only, since NARF cannot retune the slice.
 fn smoke_debugfs_sched_base_slice() -> TestResult {
     let (Some(slice), Some(scaling)) = (knob("base_slice_ns"), knob("tunable_scaling")) else {
         return TestResult::Fail("base_slice_ns / tunable_scaling missing");
     };
-    if slice.stat().mode.perms != 0o644 || scaling.stat().mode.perms != 0o644 {
+    if slice.stat().mode.perms != 0o444 || scaling.stat().mode.perms != 0o444 {
         return TestResult::Fail("modes");
     }
-    let cpus = narf_scheduler::online_cpu_set()
-        .bits()
-        .count_ones()
-        .clamp(1, 8);
-    let default = 750_000 * (1 + u64::from(cpus.ilog2()));
-    if read(&scaling) != "1\n" || read(&slice) != alloc::format!("{default}\n") {
-        return TestResult::Fail("defaults");
+    let real = narf_time::cycles_to_ns(narf_scheduler::stackful::DEFAULT_SLICE_CYCLES);
+    if super::sched_base_slice_ns() != real || read(&slice) != alloc::format!("{real}\n") {
+        return TestResult::Fail("base_slice_ns is not the executor slice");
     }
-    if write(&slice, "0x100000\n") != Some(Ok(9)) || read(&slice) != "1048576\n" {
-        return TestResult::Fail("hex write");
+    if read(&scaling) != "0\n" {
+        return TestResult::Fail("tunable_scaling");
     }
-    if super::sched_base_slice_ns() != 1_048_576 {
-        return TestResult::Fail("sched_getattr's base slice did not follow");
-    }
-    if write(&slice, "12ms") != Some(Err(FsError::InvalidData)) {
-        return TestResult::Fail("bad number accepted");
-    }
-    // NONE: normalized = slice / 1, slice unchanged.
-    if write(&scaling, "0") != Some(Ok(1)) || read(&scaling) != "0\n" || read(&slice) != "1048576\n"
+    if write(&slice, "1000000\n") != Some(Err(FsError::PermissionDenied))
+        || write(&scaling, "1") != Some(Err(FsError::PermissionDenied))
+        || super::sched_base_slice_ns() != real
     {
-        return TestResult::Fail("tunable_scaling 0");
-    }
-    if write(&scaling, "3") != Some(Err(FsError::InvalidData))
-        || write(&scaling, " 1") != Some(Err(FsError::InvalidData))
-    {
-        return TestResult::Fail("bad scaling accepted");
-    }
-    // Restore: the default slice, then LOG renormalizes it to 750000.
-    let _ = write(&slice, &alloc::format!("{default}"));
-    let _ = write(&scaling, "1\n");
-    if read(&scaling) != "1\n"
-        || super::NORMALIZED_BASE_SLICE.load(core::sync::atomic::Ordering::Relaxed) != 750_000
-        || super::sched_base_slice_ns() != default
-    {
-        return TestResult::Fail("restore");
+        return TestResult::Fail("a read-only knob accepted a write");
     }
     TestResult::Pass
 }

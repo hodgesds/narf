@@ -376,9 +376,8 @@ fn find_process_by_pid(pid: i32) -> Option<u64> {
     find_task_by_vpid(caller, pid)
 }
 
-/// `sysctl_sched_base_slice`: 0.75 ms scaled by the `tunable_scaling`
-/// factor of `min(cpus, 8)` (log by default, recomputed as CPUs come and
-/// go), or what `/sys/kernel/debug/sched/base_slice_ns` set.
+/// `sysctl_sched_base_slice`: the slice the executor actually gives a fair
+/// task without a custom slice (`/sys/kernel/debug/sched/base_slice_ns`).
 fn sched_base_slice_ns() -> u64 {
     narf_filesystem::debugfs::sched_base_slice_ns()
 }

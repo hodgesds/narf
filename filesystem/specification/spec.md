@@ -57,9 +57,12 @@ input fails with `EINVAL` and leaves the installed policy unchanged.
 `quantum_unit` and `steal_strategy` stay read-only reflectors.
 The Linux-named knobs NARF honours sit beside them: `sched/features`
 (`NEXT_BUDDY` = `wake_next`, `WAKEUP_PREEMPTION` = `wake_preempt`,
-`sched_feat_show`/`sched_feat_write`), `sched/base_slice_ns` and
-`sched/tunable_scaling` (the base slice `sched_getattr` and
-`sched_rr_get_interval` report; `debugfs::sched_base_slice_ns()`).
+`sched_feat_show`/`sched_feat_write`). `sched/base_slice_ns` (the
+executor's real fair slice, `DEFAULT_SLICE_CYCLES` in ns, which
+`sched_getattr` and `sched_rr_get_interval` report;
+`debugfs::sched_base_slice_ns()`) and `sched/tunable_scaling` (`0`, the
+slice does not scale with CPUs) are 0444: the slice is an executor-core
+constant, so Linux's 0644 stores would change nothing.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
