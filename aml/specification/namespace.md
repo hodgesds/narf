@@ -99,6 +99,26 @@ means a resource-bound abort, distinct from a legitimate finite Acquire/Wait
 timeout; evaluation must stop before subsequent unprotected firmware accesses.
 See [synchronization.md](synchronization.md) for owner and unwind semantics.
 
+`Load` (`0x5B 0x20`) and `LoadTable` (`0x5B 0x1F`) run in statement and value
+position (ACPICA `exconfig.c`). `Load` reads its table from a `SystemMemory`
+OpRegion (header, then the table's declared length), a Field or a Buffer;
+the table needs a header, a length within its source and a zero checksum
+(LINUX-GAP: ACPICA only warns on a bad one; NARF refuses it as at boot). An
+identical table already loaded is `AmlError::TableLoad`
+(`AE_ALREADY_EXISTS`); an identical unloaded one is reused, otherwise the
+table is installed. It loads at the root, Ones goes to the target and is
+returned. `LoadTable` finds the first root-list table (XSDT order with the
+DSDT after the FADT, then installed tables) matching the signature and the
+NUL-padded OEM IDs it was given, loads it under `RootPath`, stores
+`ParameterData` into `ParameterPath`, and returns Ones, or Zero when nothing
+matches; it takes string operands only. A failed parse or parameter store
+takes back every object the table added. `table_load::installed_tables()`
+lists installed tables in order; `table_load::subscribe(hook)` registers the
+install handler and returns the tables installed before it (each install
+is reported exactly once). Loads are serialized; new `_Lxx`/`_Exx` methods
+get GPE handlers afterwards. `parse_namespace` marks every table unloaded
+before it rebuilds, and installed tables stay installed.
+
 ## 4. Invariants
 
 Namespace loading does not run `_INI` or deferred table statements. The HID

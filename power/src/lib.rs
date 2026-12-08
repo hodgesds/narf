@@ -412,9 +412,14 @@ pub fn register_initcalls() {
         let mut entries = alloc::vec::Vec::new();
         // SAFETY: as above.
         let _ = unsafe { narf_acpi::walk_xsdt(xsdt, |phys, _| entries.push(phys)) };
+        // Tables AML `Load` installs: those so far are listed with the
+        // firmware's, later ones land in `tables/dynamic/`.
+        let early =
+            narf_aml::table_load::subscribe(narf_filesystem::sysfs::firmware_acpi::table_installed);
         narf_filesystem::sysfs::firmware_acpi::publish_acpi_tables(
             &entries,
             narf_acpi::dsdt_phys(),
+            early,
         );
         InitResult::Ok
     });

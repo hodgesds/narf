@@ -245,7 +245,7 @@ fn ensure_event(path: &str) -> Result<(), AmlError> {
 /// interpreter can yield to a same-CPU holder only with IRQs enabled (no
 /// IrqSafeSpinLock guard may cross that yield). Plain executor polls/early
 /// boot keep the existing responsive pump path and a truthful deadline.
-fn contention_yield() {
+pub(crate) fn contention_yield() {
     if narf_arch::interrupts_enabled() && !narf_lib::context::in_irq() {
         let _ = narf_scheduler::cooperative_yield();
     }

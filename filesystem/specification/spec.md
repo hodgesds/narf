@@ -367,7 +367,7 @@ value `ascii_filter`ed; the writable `uevent` carries `MODALIAS=`; and
 `/sys/firmware/dmi/tables/{smbios_entry_point,DMI}` are the entry point and
 the walked table, 0400 and sized as them.
 
-`sysfs::firmware_acpi::publish_acpi_tables(xsdt_entries, dsdt)` (called by
+`sysfs::firmware_acpi::publish_acpi_tables(xsdt_entries, dsdt, early)` (called by
 `narf-power`'s `acpi-sysfs-tables` initcall with `narf_acpi`'s XSDT walk and
 DSDT choice) rebuilds ACPICA's root table list — XSDT order, the FADT's DSDT,
 FACS and X_FACS right after the FADT — and publishes
@@ -375,8 +375,11 @@ FACS and X_FACS right after the FADT — and publishes
 (an instance number only when a signature repeats), 0400, sized to the table
 and read live through the direct map (`direct_map_read` refuses ranges outside
 the mapped window). `tables/data/{BERT,CCEL}` are the BERT error region and the
-CCEL log area; `tables/dynamic/` stays empty (NARF loads no tables at run
-time); `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
+CCEL log area. Tables AML `Load` installed before publication (`early`, from
+`narf_aml::table_load::subscribe`) are `tables/` entries numbered with the
+firmware's; `firmware_acpi::table_installed`, the install handler, puts later
+ones in `tables/dynamic/` (`acpi_sysfs_table_handler`), each numbered one past
+every earlier table of its signature, read from the installed copy. `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
 at most 132 bytes). The source is kept and republished by the `acpi-tables`
 provider. `/sys/firmware/acpi/interrupts/` is published by
 `narf_drivers_platform::acpi_interrupts` once the SCI handler is installed

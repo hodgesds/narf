@@ -174,6 +174,29 @@ static REGIONS: IrqSafeSpinLock<Vec<OpRegionInfo>> = IrqSafeSpinLock::new(Vec::n
 
 static FIELDS: IrqSafeSpinLock<Vec<FieldInfo>> = IrqSafeSpinLock::new(Vec::new());
 
+/// Lengths of the region tables, for taking back a failed table load.
+#[derive(Debug)]
+pub(crate) struct RegionMark {
+    regions: usize,
+    fields: usize,
+    deferred: usize,
+}
+
+pub(crate) fn region_mark() -> RegionMark {
+    RegionMark {
+        regions: REGIONS.lock().len(),
+        fields: FIELDS.lock().len(),
+        deferred: DEFERRED_REGIONS.lock().len(),
+    }
+}
+
+/// Drop every region and field registered since `mark`.
+pub(crate) fn region_rollback(mark: RegionMark) {
+    REGIONS.lock().truncate(mark.regions);
+    FIELDS.lock().truncate(mark.fields);
+    DEFERRED_REGIONS.lock().truncate(mark.deferred);
+}
+
 // ── Registration ──────────────────────────────────────────────────────────────
 
 /// Register an `OpRegion` declaration.
@@ -279,6 +302,27 @@ fn sysmem_ptr(phys: u64, width_bytes: usize) -> Option<*mut u8> {
     }
     .ok()?;
     Some(mapping.va() as *mut u8)
+}
+
+/// Read `out.len()` bytes of a `SystemMemory` region at `phys` a byte at a
+/// time through the same uncached window as field access (ACPICA
+/// `acpi_ex_region_read`, used by `Load` from an OpRegion). `false` when
+/// the range cannot be mapped.
+pub(crate) fn read_system_memory(phys: u64, out: &mut [u8]) -> bool {
+    if out.is_empty() {
+        return true;
+    }
+    if phys.checked_add(out.len() as u64).is_none() {
+        return false;
+    }
+    let Some(base) = sysmem_ptr(phys, out.len()) else {
+        return false;
+    };
+    for (i, b) in out.iter_mut().enumerate() {
+        // SAFETY: `sysmem_ptr` mapped `[phys, phys + out.len())`.
+        *b = unsafe { core::ptr::read_volatile(base.add(i)) };
+    }
+    true
 }
 
 /// MMIO read of `width_bytes` at physical address `phys`.
