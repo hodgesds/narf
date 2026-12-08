@@ -54,6 +54,7 @@
 
 extern crate alloc;
 
+pub mod attr_wait;
 pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
@@ -6127,8 +6128,14 @@ impl FileOps for SysAttrFile {
         Some(self.poll_readiness() & interest)
     }
 
+    fn arm_readiness_exclusive(&self, id: u64, interest: u32, waker: &Waker) -> Option<Poll<u32>> {
+        attr_wait::arm_exclusive(&self.kobj, self.attr_name, id, interest, waker)
+            .or_else(|| self.arm_readiness(id, interest, waker))
+    }
+
     fn disarm_readiness(&self, id: u64) -> bool {
         self.events.waiters.disarm(id);
+        attr_wait::disarm(&self.kobj, self.attr_name, id);
         true
     }
 
@@ -6150,6 +6157,9 @@ impl FileOps for SysAttrFile {
         // change a read already in flight.
         if buf.is_empty() {
             return Box::pin(async { Ok(0) });
+        }
+        if attr_wait::read_blocked(&self.kobj, self.attr_name, offset) {
+            return Box::pin(async { Err(FsError::WouldBlock) });
         }
         if offset == 0 {
             self.observed.store(

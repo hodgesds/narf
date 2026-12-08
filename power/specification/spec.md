@@ -832,9 +832,10 @@ and an attached LPS0 device), `disk` (`platform` with `\_S4`, `shutdown`,
 `system::current_hibernation_mode` drives the S4 power-down), `resume` /
 `resume_offset` (from `narf.resume=` / `narf.resume_offset=`; writes are
 recorded, no post-boot restore runs), `wakeup_count`
-(`narf_bus::wakeup_count`: a stale count or an event in progress is
-`EINVAL`; an armed check aborts the next suspend before the device fan-out
-with `-EBUSY`, step `suspend`), `pm_freeze_timeout`
+(`narf_bus::wakeup_count`: a read waits while an event is in progress,
+`EINTR` on a signal; a stale count or an event in progress is `EINVAL`; an
+armed check aborts the next suspend before the device fan-out with
+`-EBUSY`, step `suspend`), `pm_freeze_timeout`
 (`freezer::freeze_timeout_msecs`), `pm_wakeup_irq` (`ENODATA` without a
 wake IRQ) and `suspend_stats/` (`suspend_stats`: success/fail per suspend
 entry, failed device/step from the prepare bracket and every device-PM
@@ -846,6 +847,7 @@ LOW_POWER_S0). Not offered for want of backing: `image_size`,
 pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
 pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
 pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
+pub fn narf_bus::wakeup_count::{arm_wait, disarm_wait}(id: u64 /* , &Waker */);
 ```
 
 #### Suspend image and key custody (suspend service, S4)

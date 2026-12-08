@@ -50,6 +50,11 @@ pub fn populate(power: &Arc<Kobject>) {
         resume_offset_store,
     );
     kobject_add_writable_attr(power, "wakeup_count", wakeup_count_show, wakeup_count_store);
+    narf_filesystem::sysfs::attr_wait::kobject_set_attr_wait(
+        power,
+        "wakeup_count",
+        Arc::new(WakeupCountWait),
+    );
     kobject_add_writable_attr(
         power,
         "pm_freeze_timeout",
@@ -300,10 +305,28 @@ fn resume_offset_store(data: &[u8]) -> Result<(), FsError> {
 
 // ── wakeup_count ───────────────────────────────────────────────────
 
-/// `kernel/power/main.c::wakeup_count_show` (`pm_get_wakeup_count`; see
-/// its LINUX-GAP on not blocking).
+/// `kernel/power/main.c::wakeup_count_show`: `pm_get_wakeup_count(&val,
+/// true)`. The read waits ([`WakeupCountWait`]) while wakeup events are in
+/// progress, and a signal ends that wait with `-EINTR`; then this shows the
+/// registered count.
 fn wakeup_count_show() -> String {
     format!("{}\n", narf_bus::wakeup_count::pm_get_wakeup_count().0)
+}
+
+/// The blocking half of `pm_get_wakeup_count(&count, true)`: a read waits
+/// on `wakeup_count_wait_queue` until no wakeup event is in progress.
+struct WakeupCountWait;
+
+impl narf_filesystem::sysfs::attr_wait::AttrWait for WakeupCountWait {
+    fn ready(&self) -> bool {
+        narf_bus::wakeup_count::pm_get_wakeup_count().1
+    }
+    fn arm(&self, id: u64, waker: &core::task::Waker) {
+        narf_bus::wakeup_count::arm_wait(id, waker);
+    }
+    fn disarm(&self, id: u64) {
+        narf_bus::wakeup_count::disarm_wait(id);
+    }
 }
 
 /// `kernel/power/main.c::wakeup_count_store`: `sscanf(buf, "%u")`, then

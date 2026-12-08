@@ -255,6 +255,71 @@ kernel_test_in!(
     smoke_sysfs_power_wakeup_count_round_trip
 );
 
+/// `wakeup_count_show` → `pm_get_wakeup_count(&val, true)`: the file's read
+/// waits while an event is in progress (here: `WouldBlock`, which the read
+/// syscall turns into a park) and shows the count once none is.
+fn smoke_sysfs_power_wakeup_count_read_waits_for_events() -> TestResult {
+    use narf_capabilities::{Cap, Write};
+    use narf_filesystem::DirOps;
+    let addr = narf_bus::addr::PcieAddr::new(0x7f46, 0, 1, 0);
+    let dev = narf_bus::BusDevice {
+        addr: narf_bus::addr::BusAddr::Pcie(addr),
+        id: narf_bus::DeviceId {
+            vendor: 0x1d6a,
+            device: 0x04c0,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+        kind: narf_bus::BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+    };
+    let cap = Cap::<narf_bus::BusDeviceCap, Write>::bootstrap();
+    let saved_sysfs = narf_bus::wakeup::__test_swap_sysfs_hook(None);
+    let saved_class = narf_bus::wakeup::__test_swap_class_hook(None);
+    let power = fresh_power();
+    let r = (|| {
+        let file = narf_filesystem::sysfs::SysKobjDir {
+            kobj: power.clone(),
+        }
+        .lookup("wakeup_count")
+        .ok_or("wakeup_count missing")?;
+        if !narf_bus::wakeup_count::pm_get_wakeup_count().1 {
+            // Another source is mid-event; nothing here can be pinned.
+            return Ok(());
+        }
+        if narf_bus::wakeup::device_init_wakeup(&cap, &dev, true).is_err() {
+            return Err("could not attach a wakeup source");
+        }
+        narf_bus::wakeup::pm_wakeup_event(&dev, 10_000);
+        let mut buf = [0u8; 16];
+        if narf_scheduler::block_on_spin(file.read(0, &mut buf)) != Err(FsError::WouldBlock) {
+            return Err("a read with an event in progress must wait");
+        }
+        let _ = narf_bus::wakeup::device_init_wakeup(&cap, &dev, false);
+        let n = narf_scheduler::block_on_spin(file.read(0, &mut buf))
+            .map_err(|_| "the read must succeed once no event is in progress")?;
+        let expected = alloc::format!("{}\n", narf_bus::wakeup_count::pm_get_wakeup_count().0);
+        if &buf[..n] != expected.as_bytes() {
+            return Err("the read must show the registered count");
+        }
+        Ok(())
+    })();
+    let _ = narf_bus::wakeup::device_init_wakeup(&cap, &dev, false);
+    narf_bus::wakeup::__test_swap_class_hook(saved_class);
+    narf_bus::wakeup::__test_swap_sysfs_hook(saved_sysfs);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_wakeup_count_read_waits_for_events
+);
+
 fn smoke_sysfs_power_freeze_timeout_and_wakeup_irq() -> TestResult {
     let power = fresh_power();
     let saved = crate::freezer::freeze_timeout_msecs();

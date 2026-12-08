@@ -999,7 +999,10 @@ the source. `pm_wakeup_event(dev, msec)` is `pm_wakeup_ws_event`: the event
 is counted (`wakeup_count` too while `events_check_enabled`), an inactive
 source activates, and it relaxes at once for `msec == 0`, else when its
 timer expires (`pm_wakeup_timer_fn`: `expire_count`), evaluated at the next
-event or read. `wakeup_show` / `wakeup_store` are `power/wakeup`
+event or read and by one shared timer armed for the earliest active
+source's expiry. Every deactivation wakes `wakeup_count_wait_queue`
+(`wakeup_count::arm_wait` / `disarm_wait`), on which a blocking
+`/sys/power/wakeup_count` read waits for no event in progress. `wakeup_show` / `wakeup_store` are `power/wakeup`
 (`enabled` / `disabled`, an empty line or `-EINVAL` without the
 capability; the store claims the device through the bus registry's own
 authority). A capability change calls the installed `SysfsHook`

@@ -423,6 +423,13 @@ alone does not consume the event. A logical VT activation notifies
 `/sys/class/tty/tty0/active` after releasing the VT state lock, allowing logind
 to update seat0's active session and transfer device ACLs.
 
+`sysfs::attr_wait::kobject_set_attr_wait(kobj, attribute, Arc<dyn AttrWait>)`
+makes a text attribute's read wait, as a Linux `show` that sleeps
+interruptibly (`wakeup_count_show`): while `AttrWait::ready()` is false a read
+at offset 0 reports `WouldBlock`, the read syscall parks on the file
+(`arm_readiness_exclusive` registers with `AttrWait::arm`, register-then-check)
+and runs again when woken; a signal ends it with `EINTR`. `poll` is unchanged.
+
 ### 3.0 Root-device orchestration
 
 `root_mount::try_mount_root` and `try_mount_root_with` apply every explicit
