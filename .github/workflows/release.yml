@@ -457,6 +457,12 @@ jobs:
     needs: [validate, packages, iso-test, kernel]
     runs-on: ubuntu-latest
     steps:
+      # gh release create --verify-tag shells out to git, so the job
+      # needs a checkout; without it the workspace has no .git and
+      # publish fails after every other job went green.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - uses: actions/download-artifact@v4
         with:
           pattern: package-*
