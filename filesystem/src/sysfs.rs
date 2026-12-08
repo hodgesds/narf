@@ -64,16 +64,16 @@ mod firmware_dt;
 mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
+mod module_kobj;
+mod pci_hooks;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
-mod module_kobj;
-mod pci_hooks;
 pub use module_kobj::{
-    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw,
-    find_module_kobject, is_builtin_module, module_kobject, param_bool_text, param_set_bool,
-    param_set_int, remove_module_kobject,
+    __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
+    is_builtin_module, module_kobject, param_bool_text, param_set_bool, param_set_int,
+    remove_module_kobject,
 };
 pub use pci_hooks::{install_pci_function_hook, PciFunctionHook};
 
