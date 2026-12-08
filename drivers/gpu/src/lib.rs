@@ -813,6 +813,8 @@ pub mod amdgpu_vmhub_regs;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_vmid;
 // Shared by the Intel discrete local-memory pool.
+#[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_debugfs;
 #[cfg(any(feature = "amdgpu", feature = "intel"))]
 #[cfg_attr(not(feature = "amdgpu"), allow(dead_code))]
 pub mod amdgpu_vram;
@@ -833,8 +835,6 @@ pub mod dp_mst_mgr;
 pub mod dp_pcon;
 pub mod drm;
 pub mod drm_debugfs;
-#[cfg(feature = "amdgpu")]
-pub(crate) mod amdgpu_debugfs;
 pub mod drm_devfs_bridge;
 pub mod drm_dsc;
 pub mod drm_fb_hook;
