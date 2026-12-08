@@ -631,9 +631,9 @@ fn smoke_usb_role_parse_helpers() -> TestResult {
     let ok = kstrtobool(b"Yes") == Some(true)
         && kstrtobool(b"oN") == Some(true)
         && kstrtobool(b"oFf") == Some(false)
-        && kstrtobool(b"o") == None
-        && kstrtobool(b"") == None
-        && kstrtobool(b"2") == None
+        && kstrtobool(b"o").is_none()
+        && kstrtobool(b"").is_none()
+        && kstrtobool(b"2").is_none()
         && sysfs_streq(b"host\n", "host")
         && !sysfs_streq(b"host\n\n", "host")
         && !sysfs_streq(b"hos", "host")

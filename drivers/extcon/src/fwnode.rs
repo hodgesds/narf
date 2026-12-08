@@ -319,23 +319,29 @@ pub fn software_node_register(
     parent: Option<&Fwnode>,
     properties: Vec<PropertyEntry>,
 ) -> Result<Fwnode, i64> {
-    let mut nodes = SWNODES.lock();
+    if name.is_empty() || name.contains('/') {
+        return Err(narf_lib::errno::EINVAL);
+    }
+    // The kobject is made outside the registry lock (sysfs work does not
+    // belong under an IRQ-safe lock); the insert re-checks the name.
     let (id, parent_id, parent_kobj) = match parent {
-        Some(Fwnode::Software(p)) => match nodes.iter().find(|n| &n.id == p) {
-            Some(n) => (format!("{p}/{name}"), Some(p.clone()), n.kobj.clone()),
+        Some(Fwnode::Software(p)) => match swnode_kobj(&Fwnode::Software(p.clone())) {
+            Some(kobj) => (format!("{p}/{name}"), Some(p.clone()), kobj),
             None => return Err(narf_lib::errno::EINVAL),
         },
         Some(_) => return Err(narf_lib::errno::EINVAL),
         None => (name.to_string(), None, swnode_kset()),
     };
-    if name.is_empty() || name.contains('/') || nodes.iter().any(|n| n.id == id) {
-        return Err(if name.is_empty() || name.contains('/') {
-            narf_lib::errno::EINVAL
-        } else {
-            narf_lib::errno::EEXIST
-        });
+    if SWNODES.lock().iter().any(|n| n.id == id) {
+        return Err(narf_lib::errno::EEXIST);
     }
-    let kobj = Kobject::new_child(parent_kobj, name);
+    let kobj = Kobject::new_child(parent_kobj.clone(), name);
+    let mut nodes = SWNODES.lock();
+    if nodes.iter().any(|n| n.id == id) {
+        drop(nodes);
+        parent_kobj.remove_child(name);
+        return Err(narf_lib::errno::EEXIST);
+    }
     nodes.push(Swnode {
         id: id.clone(),
         name: name.to_string(),
@@ -365,19 +371,30 @@ pub fn software_node_unregister(node: &Fwnode) {
     let Fwnode::Software(id) = node else {
         return;
     };
-    let mut nodes = SWNODES.lock();
-    let Some(top) = nodes.iter().find(|n| &n.id == id) else {
-        return;
+    let (name, parent_kobj) = {
+        let mut nodes = SWNODES.lock();
+        let Some(top) = nodes.iter().find(|n| &n.id == id) else {
+            return;
+        };
+        let name = top.name.clone();
+        // `None`: a root node, under the kset.
+        let parent_kobj = top
+            .parent
+            .as_ref()
+            .map(|p| nodes.iter().find(|n| &n.id == p).map(|n| n.kobj.clone()));
+        let prefix = format!("{id}/");
+        nodes.retain(|n| &n.id != id && !n.id.starts_with(&prefix));
+        (name, parent_kobj)
     };
-    let parent_kobj = match &top.parent {
-        Some(p) => nodes.iter().find(|n| &n.id == p).map(|n| n.kobj.clone()),
-        None => Some(swnode_kset()),
-    };
-    if let Some(parent) = parent_kobj {
-        parent.remove_child(&top.name);
+    match parent_kobj {
+        None => {
+            swnode_kset().remove_child(&name);
+        }
+        Some(Some(parent)) => {
+            parent.remove_child(&name);
+        }
+        Some(None) => {}
     }
-    let prefix = format!("{id}/");
-    nodes.retain(|n| &n.id != id && !n.id.starts_with(&prefix));
 }
 
 /// `software_node_find_by_name(NULL, name)`: the first registered node

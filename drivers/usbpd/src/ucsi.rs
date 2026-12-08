@@ -161,6 +161,7 @@ fn publish(connector: &Connector) {
         use narf_drivers_extcon::typec::{
             DataRole, FirmwareState, Orientation, PowerRole, TypecConnector,
         };
+        let mut created = false;
         let typec = {
             let mut list = TYPEC.lock();
             if let Some((_, _, c)) = list
@@ -174,7 +175,7 @@ fn publish(connector: &Connector) {
                     alloc::format!("{}:{}", connector.ppm, connector.number).into_boxed_str(),
                 );
                 let c = Arc::new(TypecConnector::new(name));
-                crate::usb_role::ucsi_connector_created(&c, connector);
+                created = true;
                 // #1212: same single publication path as TCPC bindings —
                 // both registries at creation. The sysfs bridge reads only
                 // TYPEC_REGISTRY, so without this UCSI connectors were
@@ -191,6 +192,11 @@ fn publish(connector: &Connector) {
                 c
             }
         };
+        if created {
+            // Firmware node and data capability (AML evaluation): outside
+            // the registry lock, before the first state lands.
+            crate::usb_role::ucsi_connector_created(&typec, connector);
+        }
         typec.update_firmware(FirmwareState {
             orientation: match connector.reversed {
                 Some(false) => Orientation::Normal,

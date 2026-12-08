@@ -16,6 +16,10 @@
 //! /sys/class/usb_role/<name> -> the node
 //! ```
 //!
+//! LINUX-GAP: the `connector` link to the Type-C port the switch serves
+//! (`connector_bind`, through the component framework and the Type-C port
+//! mapper's `_PLD` matching) is not created.
+//!
 //! Linux ref: `drivers/usb/roles/class.c` (`role_show`, `role_store`,
 //! `usb_role_switch_is_visible`, `usb_role_switch_uevent`,
 //! `usb_role_dev_type`), `drivers/base/core.c::dev_uevent`
@@ -87,8 +91,7 @@ pub fn store_error(errno: i64) -> FsError {
 /// Create the switch's node under `parent` (or the virtual devices tree),
 /// link it into the class and announce it with `KOBJ_ADD`. Idempotent.
 pub(super) fn publish(sw: &Arc<UsbRoleSwitch>, parent: Option<&Arc<Kobject>>) {
-    let mut slot = sw.kobj.lock();
-    if slot.is_some() {
+    if sw.kobj.lock().is_some() {
         return;
     }
     // get_device_parent: a class device below a real parent sits in the
@@ -131,9 +134,15 @@ pub(super) fn publish(sw: &Arc<UsbRoleSwitch>, parent: Option<&Arc<Kobject>>) {
     if let Some(fwnode) = sw.fwnode() {
         software_node_notify(&node, fwnode);
     }
-    *slot = Some(node.clone());
+    // The parent first: unpublish reads it once it finds the node.
     *sw.parent.lock() = parent.cloned();
-    drop(slot);
+    {
+        let mut slot = sw.kobj.lock();
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(node.clone());
+    }
     kobject_emit_uevent(&node, UeventAction::Add);
 }
 

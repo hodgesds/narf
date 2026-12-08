@@ -81,6 +81,11 @@ pub fn ucsi_partner_roles(partner_type: u8) -> (UsbRole, Option<TypecDataRole>) 
 
 /// A new UCSI connector's firmware node and data capability, before its
 /// first state lands (`ucsi_register_port` up to `typec_register_port`).
+///
+/// LINUX-GAP: no `dr_set` is installed, so a `data_role` write on a UCSI
+/// port answers EOPNOTSUPP. `ucsi_dr_swap` sends SET_UOR through the PPM,
+/// which the UCSI task owns, and waits for the partner change; a
+/// synchronous sysfs store can do neither.
 pub(crate) fn ucsi_connector_created(typec: &TypecConnector, connector: &Connector) {
     typec.set_fwnode(ucsi_find_fwnode(
         &Fwnode::Acpi(connector.ppm.clone()),
