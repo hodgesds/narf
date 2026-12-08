@@ -46,6 +46,7 @@ pub mod misc;
 pub mod pids;
 #[cfg(feature = "cgroup-psi")]
 pub mod psi;
+pub mod root_flags;
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -1577,6 +1578,7 @@ fn store_core(cg: &Arc<Cgroup>, f: CoreFile, buf: &[u8]) -> Result<usize, FsErro
                 // the writer's namespace → reject (Linux ESRCH-ish).
                 pid = resolve_pid(pid).ok_or(FsError::InvalidData)?;
             }
+            root_flags::check_migration(&cgroup_of(pid), cg)?;
             place(pid, cg)?;
             Ok(buf.len())
         }
@@ -1999,6 +2001,14 @@ impl FileOps for CgroupAttrFile {
     }
 
     fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        let name = match &self.kind {
+            FileKind::Core(f) => f.file_name(),
+            FileKind::Ctrl(_, file) => file,
+            FileKind::CpuStatBase => "cpu.stat",
+        };
+        if let Err(e) = root_flags::check_file_write(&self.cg, name) {
+            return Box::pin(async move { Err(e) });
+        }
         let r = match &self.kind {
             FileKind::Core(f) => store_core(&self.cg, *f, buf),
             FileKind::Ctrl(ctrl, file) => {
@@ -2387,5 +2397,15 @@ impl crate::FsInstance for CgroupFs {
 
     fn name(&self) -> &str {
         "cgroup2"
+    }
+
+    fn show_options(&self) -> String {
+        root_flags::show_options()
+    }
+
+    /// `cgroup_reconfigure`: a remount sets the hierarchy's flags.
+    fn reconfigure(&self, options: &str) -> Result<(), FsError> {
+        root_flags::apply(root_flags::parse(options)?);
+        Ok(())
     }
 }

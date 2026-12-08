@@ -37,6 +37,12 @@ fn efivarfs(r: &MountRequest<'_>) -> Built {
 fn cgroup(_r: &MountRequest<'_>) -> Built {
     #[cfg(feature = "cgroup")]
     {
+        // cgroup2's options are the hierarchy's flags (`cgroup_get_tree` →
+        // `apply_cgroup_root_flags`).
+        if _r.fs_type == "cgroup2" {
+            let flags = crate::cgroupfs::root_flags::parse(_r.options)?;
+            crate::cgroupfs::root_flags::apply(flags);
+        }
         Ok(Arc::new(crate::CgroupFs::new()))
     }
     #[cfg(not(feature = "cgroup"))]

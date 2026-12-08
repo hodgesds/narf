@@ -13,6 +13,9 @@
 //!   `narf_rcu::gp_mode`, `kstrtoint(buf, 0, ..)` on store (`-EINVAL` for
 //!   anything else), with the `rcupdate.` boot parameters mirrored read-only
 //!   under `/sys/module/rcupdate/parameters/` (`module_param(.., int, 0444)`).
+//! - `cgroup/{delegate,features}` (`kernel/cgroup/cgroup.c`
+//!   `cgroup_sysfs_attr_group`): the namespace-delegatable files and the
+//!   cgroup2 mount options this kernel accepts.
 //!
 //! Left out as Linux leaves them out in the equivalent configuration:
 //! `profiling` (no `CONFIG_PROFILING`: NARF has no `/proc/profile` sampling
@@ -86,6 +89,12 @@ pub(super) fn populate(kernel: &Arc<Kobject>) {
     add_builtin_param("rcupdate", "rcu_normal_after_boot", 0o444, || {
         int_text(gp_mode::normal_after_boot())
     });
+    #[cfg(feature = "cgroup")]
+    {
+        let cgroup = get_or_create_child(kernel, "cgroup");
+        kobject_add_attr(&cgroup, "delegate", crate::cgroupfs::root_flags::delegate);
+        kobject_add_attr(&cgroup, "features", crate::cgroupfs::root_flags::features);
+    }
 }
 
 /// Publish `/sys/kernel/fscaps` (`fscaps_show`: `"%d\n", file_caps_enabled`)

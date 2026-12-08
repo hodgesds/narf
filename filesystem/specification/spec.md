@@ -1313,6 +1313,19 @@ removes per-thread membership and controller charges. General migration of an
 existing process's complete thread group and automatic threaded-subtree type
 propagation are not yet provided.
 
+`cgroup2` mount options are the hierarchy's flags (`cgroupfs::root_flags`):
+`nsdelegate`, `favordynmods` and `memory_recursiveprot` are accepted, anything
+else is `EINVAL`. A mount or remount from the initial cgroup namespace sets
+the flags to exactly what it names; one from another namespace changes
+nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a writer
+inside a cgroup namespace gets `EPERM` writing any file of its namespace root
+but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
+`memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
+source or destination cgroup is outside its namespace. `favordynmods` and
+`memory_recursiveprot` are recorded and shown only (no `cgroup_threadgroup_rwsem`;
+`memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`features` list the delegatable files and the accepted options.
+
 `can_fork(parent_pid, parent_tid) -> bool` is Linux `cgroup_can_fork`: fork
 and clone ask it, after the RLIMIT_NPROC and `kernel.threads-max` checks and
 before creating anything, and fail with `EAGAIN` when it is false. It asks
