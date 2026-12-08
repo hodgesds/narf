@@ -64,11 +64,58 @@ const MSI_PREFIX: &str = "";
 pub fn set_msi_chip(vector: u8, domain: &str, dev_name: &str, index: u64) {
     let chip = alloc::format!("{MSI_PREFIX}{domain}-{dev_name}");
     MSI_CHIPS.lock().insert(vector, (chip, index));
+    msi_changed(dev_name);
 }
 
 /// The vector's descriptor is freed (`free_desc`).
 pub(crate) fn forget(vector: u8) {
-    MSI_CHIPS.lock().remove(&vector);
+    let removed = MSI_CHIPS.lock().remove(&vector);
+    if let Some((chip, _)) = removed {
+        if let Some((_, dev)) = split_chip(&chip) {
+            msi_changed(dev);
+        }
+    }
+}
+
+/// `(is_msix, pci_name)` of a PCI MSI chip name.
+fn split_chip(chip: &str) -> Option<(bool, &str)> {
+    let rest = chip.strip_prefix(MSI_PREFIX)?;
+    if let Some(dev) = rest.strip_prefix("PCI-MSIX-") {
+        Some((true, dev))
+    } else {
+        rest.strip_prefix("PCI-MSI-").map(|dev| (false, dev))
+    }
+}
+
+/// The MSI / MSI-X vectors recorded for PCI function `dev_name`
+/// (`pci_name`), ascending: `(vector, is_msix)` — the entries of Linux's
+/// `msi_irqs/` directory (`msi_sysfs_populate_desc`).
+pub fn msi_vectors_of(dev_name: &str) -> Vec<(u8, bool)> {
+    MSI_CHIPS
+        .lock()
+        .iter()
+        .filter_map(|(&v, (chip, _))| match split_chip(chip) {
+            Some((msix, dev)) if dev == dev_name => Some((v, msix)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Receiver of "this PCI function's MSI vectors changed" (`pci_name`).
+pub type MsiChangeHook = fn(dev_name: &str);
+
+static MSI_CHANGE_HOOK: IrqSafeSpinLock<Option<MsiChangeHook>> = IrqSafeSpinLock::new(None);
+
+/// Install the `msi_irqs/` projection's change hook (sysfs).
+pub fn set_msi_change_hook(hook: MsiChangeHook) {
+    *MSI_CHANGE_HOOK.lock() = Some(hook);
+}
+
+fn msi_changed(dev_name: &str) {
+    let hook = *MSI_CHANGE_HOOK.lock();
+    if let Some(hook) = hook {
+        hook(dev_name);
+    }
 }
 
 /// x86: the IO-APIC pin a GSI is (`mp_irqdomain_alloc`: `hwirq =
