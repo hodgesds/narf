@@ -1284,6 +1284,9 @@ pub struct Card {
     /// (`drm_connector_attach_content_protection_property`). Empty unless
     /// a driver attached them.
     pub content_protection: Vec<ContentProtection>,
+    /// The core's own per-connector state: force, DPMS, last probe
+    /// (`crate::drm::connector_state`).
+    pub(crate) connector_core: Vec<crate::drm::connector_state::ConnectorCore>,
 }
 
 /// A connector's "Content Protection" uAPI value
@@ -1561,6 +1564,7 @@ impl Card {
             gfx12_modifiers: false,
             bo_tiling: Vec::new(),
             content_protection: Vec::new(),
+            connector_core: Vec::new(),
         }
     }
     /// The rectangles the last atomic commit of CRTC `crtc`'s synthesized
@@ -3328,6 +3332,7 @@ impl Card {
         {
             e.crtc_id = None;
         }
+        self.update_legacy_modeset_state();
         self.primary_placements
             .retain(|(id, _)| !disabled.contains(id));
         // A native primary's rectangles end with its framebuffer too: the

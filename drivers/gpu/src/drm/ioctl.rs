@@ -590,11 +590,9 @@ fn handle_getconnector(card: &Card, arg: &[u8]) -> Result<DrmIoctlResult, DrmIoc
     // Native timings are authoritative. Distinct timings may share a size
     // and rounded refresh, so Connector::modes can be deduplicated while
     // this exact list is longer. Synthesizing in that case advertises modes
-    // accepts_mode/display_offers must then reject at SETCRTC.
-    let modes: alloc::vec::Vec<DrmModeModeInfo> = match card.native_output(connector_id) {
-        Some(n) => n.timings.clone(),
-        _ => conn.modes.iter().map(mode_to_wire).collect(),
-    };
+    // accepts_mode/display_offers must then reject at SETCRTC. A sysfs
+    // force applies (`connector_probed_modes`).
+    let modes: alloc::vec::Vec<DrmModeModeInfo> = card.connector_probed_modes(connector_id);
 
     let info = DrmModeGetConnector {
         count_modes: modes.len() as u32,
@@ -604,7 +602,9 @@ fn handle_getconnector(card: &Card, arg: &[u8]) -> Result<DrmIoctlResult, DrmIoc
         connector_id: conn.id,
         connector_type: conn.connector_type as u32,
         connector_type_id: conn.connector_type_id,
-        connection: conn.status as u32,
+        connection: card
+            .connector_reported_status(connector_id)
+            .unwrap_or(conn.status) as u32,
         mm_width: 0,
         mm_height: 0,
         subpixel: 1, // SubPixelHorizontalRGB

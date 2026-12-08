@@ -433,6 +433,7 @@ impl AtomicState {
                 }
             }
         }
+        card.update_legacy_modeset_state();
         Ok(())
     }
 }
