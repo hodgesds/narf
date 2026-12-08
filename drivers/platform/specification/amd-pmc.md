@@ -24,9 +24,8 @@ pub struct CpuInfo { pub message: u32, pub argument: u32, pub response: u32, pub
 pub enum PmcError { UnknownCpu(u16), NoS0i3, Absent, Timeout, Busy, Unknown, Failed(u32), Unsupported }
 pub fn cpu_info(root_device: u16) -> Result<CpuInfo, PmcError>;   // amd_pmc_set_cpu_info
 pub fn window(lo: u32, hi: u32) -> u64;                           // the SMN-reported base + 0x10000
-pub trait Mailbox {                                               // mailbox, metrics table, FCH scratch byte
-    fn read32(&mut self, offset: u32) -> u32; fn write32(&mut self, offset: u32, value: u32);
-    fn now_ns(&mut self) -> u64; fn delay_us(&mut self, us: u64);
+pub trait Mailbox: amd_smu::SmuMailbox {                          // metrics table, FCH scratch byte
+    // SmuMailbox: read32, write32, now_ns, set_wait_mode(WaitMode), usleep_range(min_us, max_us)
     fn map_table(&mut self, phys: u64) -> bool; fn table_read32(&mut self, offset: u64) -> u32; fn table_zero(&mut self);
     fn clear_fch_scratch_bit0(&mut self);
 }
@@ -42,7 +41,9 @@ pub fn czn_rtc_hint(mb, st, arg: u32) -> Result<u32, PmcError>;  // amd_pmc_veri
 pub fn idle_mask(mb, st) -> Result<u32, PmcError>;               // amd_pmc_idlemask_read
 pub fn prepare(mb, st) -> Result<(), PmcError>;                  // amd_pmc_s2idle_prepare
 pub struct Check { pub delayed: bool, pub idle_mask: Option<u32> }
-pub fn check(mb, st) -> Check;                                    // amd_pmc_s2idle_check
+pub fn check_needs_delay(mb, st) -> bool;                         // amd_pmc_s2idle_check, before the msleep
+pub fn check_idle_mask(mb, st) -> Option<u32>;                    // ... after it
+pub fn check(mb, st) -> Check;                                    // both, with the delay through mb.usleep_range
 pub fn restore(mb, st) -> (Result<(), PmcError>, Option<Metrics>); // amd_pmc_s2idle_restore
 pub fn init() -> Result<(), PmcError>;                           // amd_pmc_probe + amd_pmc_quirks_init
 pub fn bound() -> bool;
@@ -58,7 +59,8 @@ pub fn read_dmi() -> Dmi;
   with Device attributes;
 - looks the machine up in `fwbug_list` (skipped with
   `amd_pmc.disable_workarounds`);
-- registers an `amd_pmc` handler with `narf_power::lps0`.
+- registers an `amd_pmc` handler with `narf_power::lps0`, and an `amd_pmc`
+  hook with `narf_power::system_pm` (the suspend hold, below).
 
 The handler's steps:
 - **`prepare`:** resets and starts SMU logging, then sends the OS hint with 1.
@@ -74,18 +76,49 @@ Once bound it creates `/sys/kernel/debug/amd_pmc/` (Linux
 metrics table and the not-met time of each constraint IP block, by the
 CPU's `soc15_ip_blk` table), `s0ix_stats` (the FCH S0i3 entry/exit
 timestamps and the residency in µs) and, on a CPU with an idle-mask scratch
-register, `amd_pmc_idlemask` (`SMU idlemask : 0x<mask>`). Each read is live
-under `pmc.lock`.
+register, `amd_pmc_idlemask` (`SMU idlemask : 0x<mask>`). Each read is live.
+`smu_fw_info` and `amd_pmc_idlemask` are async shows: the read awaits
+`pmc.lock` and sleeps in its mailbox waits.
+
+**Locking.** `pmc.lock` is a `narf_lib::mutex::Mutex` (Linux `dev->lock`);
+no mailbox transaction runs with interrupts masked for it. Its users:
+
+| Caller | Context | Lock wait | Mailbox waits |
+|---|---|---|---|
+| debugfs read | system call, own stack | awaited (sleeps) | `usleep_range` sleeps (`WaitMode::current()`) |
+| LPS0 `prepare` / `check` / `restore` | power-service executor poll, boot CPU; `check` in the park | none: the suspend hold | raw-counter spin (`WaitMode::Spin`) |
+| s2idle prepare (`system_pm` hook, S0Idle) | the same task's async prepare | awaited, then held to the paired resume | — |
+| `init` | initcall | uncontended | — |
+
+The LPS0 hooks cannot sleep, and must not wait for a holder that sleeps on
+their CPU (a reader parked in a mailbox wait would never run again). So the
+s2idle prepare takes `pmc.lock` while the power task can still yield, and
+the paired `resume_from_suspend` drops it. In between, the hooks use that
+hold, and a debugfs read sleeps until the resume. Linux gets the same
+exclusion from the freezer: no process runs to hold `dev->lock` there. The
+synchronous `suspend_to_idle` (no async prepare; the kernel-test harness)
+has no hold, and the hooks take the lock without sleeping. The 2.5 s
+`check` delay runs between two lock sections, as Linux's `msleep(2500)`
+runs outside `dev->lock`; under the hold it stays held, so no reader runs
+before the resume. `narf_power::lps0::check` runs the handlers with
+interrupts enabled, as `s2idle_loop` does, so the delay and the polls take
+interrupts. They spin on the raw counter because the park has frozen
+`CLOCK_MONOTONIC`.
 
 ## 4. Invariants
 
-- One mailbox transaction at a time, under the driver's lock (`pmc.lock`).
-- Every wait (the 1 s response timeout, the data-reply delay and the 2.5 s
-  delay) runs on `narf_time::raw_cycles`. The park has frozen
-  `CLOCK_MONOTONIC`, and a wait on it there would never end.
+- One mailbox transaction at a time, under the driver's mutex
+  (`pmc.lock`). No interrupt-masking lock is held across a mailbox wait.
+- A context that cannot sleep never waits for `pmc.lock` while a sleeping
+  holder may exist: the LPS0 hooks run on the suspend hold.
+- Every timeout runs on `narf_time::raw_cycles`. The park has frozen
+  `CLOCK_MONOTONIC`; the LPS0 hooks' waits spin on the raw counter, since a
+  timer sleep there would never end.
 - A message is written only after the previous response is non-zero.
   Every response wait is bounded at 1 s (`PMC_MSG_DELAY_MIN_US` ×
-  `RESPONSE_REGISTER_LOOP_MAX`).
+  `RESPONSE_REGISTER_LOOP_MAX`), with `usleep_range(13, 50)` between
+  reads (`readx_poll_timeout`); a data reply waits
+  `usleep_range(DELAY_MIN_US, 10 * DELAY_MAX_US)`.
 - A failed hint is logged and never stops the suspend, as in Linux.
 
 ## 5. Architecture
@@ -96,8 +129,10 @@ come from `cpu_info`: 0x538/0x9BC/0x980, except 1Ah M20h/M60h (message
 
 ## 6. Dependencies
 
-`narf-power` (`lps0`), `narf-aml` (the HID scan), `narf-bus` (ECAM, root
-complex), `narf-memory` (`ioremap`), `narf-time`.
+`narf-power` (`lps0`, `system_pm`), `narf-aml` (the HID scan), `narf-bus`
+(ECAM, root complex), `narf-memory` (`ioremap`), `narf-time`, `narf-lib`
+(`mutex`), `narf-scheduler` (the wait-mode test), `narf-filesystem`
+(`debugfs`, `wait_sync`).
 
 ## 7. Stage assignment
 
@@ -111,3 +146,9 @@ Stage 5 (Silicon): real S0ix on the AMD laptops and Raphael.
   sources wake it.
 - Cezanne's RTC wake programming stops at its version gate. NARF has no
   RTC alarm API, so no alarm is ever pending: Linux's "no alarm" path.
+- The 2.5 s `check` delay busy-waits (interrupts on) where Linux's
+  `msleep` idles the CPU: the hooks run in an executor poll during the
+  park, with no timer that could end a sleep.
+- The `check` delay condition differs from 7.4-rc6, which delays on every
+  check but the first after `prepare` (`!is_first_check_after_suspend`);
+  NARF delays when the last wakeup reached S0i3 (the metrics status).

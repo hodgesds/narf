@@ -17,16 +17,20 @@
 //! - `amd_pmc_idlemask` (0644, `amd_pmc_idlemask_show`), on a CPU with an
 //!   idle-mask scratch register: `SMU idlemask : 0x<mask>`.
 //!
-//! Every read is a live mailbox, metrics-table or FCH register read under
-//! `pmc.lock`; nothing is cached but the mappings. None of the files takes
-//! a write (Linux's fops have no `.write`).
+//! Every read is a live mailbox, metrics-table or FCH register read;
+//! nothing is cached but the mappings. `smu_fw_info` and `amd_pmc_idlemask`
+//! take `pmc.lock` as Linux's do (`amd_pmc_send_cmd`'s mutex): the read
+//! sleeps until the lock is free (also for a suspend-to-idle's whole
+//! duration, which holds it) and in each mailbox wait. None of the files
+//! takes a write (Linux's fops have no `.write`).
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
-use narf_filesystem::FsError;
+use narf_filesystem::{FsError, FsFuture};
 
 use super::{cpu_id, metrics, Mailbox, PmcError, State, PMC};
 
@@ -223,18 +227,22 @@ fn fs_error(error: PmcError) -> FsError {
     }
 }
 
-fn show_smu_fw_info(out: &mut String) -> Result<(), FsError> {
-    let mut pmc = PMC.lock();
-    let bound = pmc.as_mut().ok_or(FsError::NoDevice)?;
-    // smu_fw_info_show: any failure to read the table is -EINVAL.
-    let t = table(&mut bound.mmio, &mut bound.state).map_err(|_| FsError::InvalidData)?;
-    let ips = ip_blocks(bound.state.cpu, x86_model());
-    out.push_str(&smu_fw_info_text(
-        &t,
-        ips,
-        bound.state.active_ips.unwrap_or(0),
-    ));
-    Ok(())
+/// `smu_fw_info_show`, under `pmc.lock`.
+fn show_smu_fw_info() -> FsFuture<'static, String> {
+    Box::pin(async {
+        PMC.with_lock_async(|bound| {
+            // smu_fw_info_show: any failure to read the table is -EINVAL.
+            let t = table(&mut bound.mmio, &mut bound.state).map_err(|_| FsError::InvalidData)?;
+            let ips = ip_blocks(bound.state.cpu, x86_model());
+            Ok(smu_fw_info_text(
+                &t,
+                ips,
+                bound.state.active_ips.unwrap_or(0),
+            ))
+        })
+        .await
+        .unwrap_or(Err(FsError::NoDevice))
+    })
 }
 
 /// `dev->fch_virt_addr`: the FCH SSC window, mapped on the first read and
@@ -282,12 +290,17 @@ fn show_s0ix_stats(out: &mut String) -> Result<(), FsError> {
     Ok(())
 }
 
-fn show_idlemask(out: &mut String) -> Result<(), FsError> {
-    let mut pmc = PMC.lock();
-    let bound = pmc.as_mut().ok_or(FsError::NoDevice)?;
-    let mask = super::idle_mask(&mut bound.mmio, &mut bound.state).map_err(fs_error)?;
-    out.push_str(&idlemask_text(mask));
-    Ok(())
+/// `amd_pmc_idlemask_show`, under `pmc.lock`.
+fn show_idlemask() -> FsFuture<'static, String> {
+    Box::pin(async {
+        PMC.with_lock_async(|bound| {
+            super::idle_mask(&mut bound.mmio, &mut bound.state)
+                .map(idlemask_text)
+                .map_err(fs_error)
+        })
+        .await
+        .unwrap_or(Err(FsError::NoDevice))
+    })
 }
 
 /// `amd_pmc_dbgfs_register`, once the PMC bound; `idlemask` when its CPU
@@ -298,9 +311,15 @@ pub(super) fn register(idlemask: bool) {
     let Ok(dir) = root.create_dir("amd_pmc") else {
         return;
     };
-    let _ = dir.create_file("smu_fw_info", DebugFile::show(0o644, show_smu_fw_info));
+    let _ = dir.create_file(
+        "smu_fw_info",
+        DebugFile::show_async(0o644, show_smu_fw_info),
+    );
     let _ = dir.create_file("s0ix_stats", DebugFile::show(0o644, show_s0ix_stats));
     if idlemask {
-        let _ = dir.create_file("amd_pmc_idlemask", DebugFile::show(0o644, show_idlemask));
+        let _ = dir.create_file(
+            "amd_pmc_idlemask",
+            DebugFile::show_async(0o644, show_idlemask),
+        );
     }
 }

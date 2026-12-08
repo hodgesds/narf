@@ -5,12 +5,15 @@
 use super::*;
 use crate::amd_pmc_quirks::{lookup, Dmi, Quirk};
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// A PMC: the response register holds the last result, and a message
 /// write replaces it with `answer` (0 never answers) and puts the reply
 /// in the argument register. The clock advances 1 ms per read, plus any
-/// delay. The metrics table is a word array.
+/// wait. The metrics table is a word array.
 struct Fake {
     regs: [u32; 0x400],
     writes: Vec<(u32, u32)>,
@@ -19,7 +22,15 @@ struct Fake {
     replies: Vec<(u32, u32)>,
     info: CpuInfo,
     now: u64,
+    /// The sum of every wait's minimum, in µs.
     delayed_us: u64,
+    /// Every `usleep_range(min, max)` the protocol asked for.
+    waits: Vec<(u64, u64)>,
+    /// The wait mode the last lock holder set.
+    mode: Option<WaitMode>,
+    /// Response reads that see 0 after each message (PMFW still busy).
+    busy: u32,
+    busy_reads: u32,
     table: Option<u64>,
     table_words: [u32; (METRICS_SIZE / 4) as usize],
     fch_clears: u32,
@@ -36,6 +47,10 @@ impl Fake {
             info,
             now: 0,
             delayed_us: 0,
+            waits: Vec::new(),
+            mode: None,
+            busy: 0,
+            busy_reads: 0,
             table: None,
             table_words: [0; (METRICS_SIZE / 4) as usize],
             fch_clears: 0,
@@ -57,12 +72,17 @@ impl Fake {
 }
 impl SmuMailbox for Fake {
     fn read32(&mut self, offset: u32) -> u32 {
+        if offset == self.info.response && self.busy_reads > 0 {
+            self.busy_reads -= 1;
+            return 0;
+        }
         self.regs[offset as usize / 4]
     }
     fn write32(&mut self, offset: u32, value: u32) {
         self.writes.push((offset, value));
         self.regs[offset as usize / 4] = value;
         if offset == self.info.message {
+            self.busy_reads = self.busy;
             self.regs[self.info.response as usize / 4] = self.answer;
             if let Some(&(_, reply)) = self.replies.iter().find(|(m, _)| *m == value) {
                 self.regs[self.info.argument as usize / 4] = reply;
@@ -73,9 +93,13 @@ impl SmuMailbox for Fake {
         self.now += 1_000_000;
         self.now
     }
-    fn delay_us(&mut self, us: u64) {
-        self.delayed_us += us;
-        self.now += us * 1000;
+    fn set_wait_mode(&mut self, mode: WaitMode) {
+        self.mode = Some(mode);
+    }
+    fn usleep_range(&mut self, min_us: u64, max_us: u64) {
+        self.waits.push((min_us, max_us));
+        self.delayed_us += min_us;
+        self.now += min_us * 1000;
     }
 }
 impl Mailbox for Fake {
@@ -463,4 +487,192 @@ fn amd_pmc_debugfs_texts_follow_linux() -> TestResult {
 kernel_test_in!(
     "drivers/platform/amd_pmc",
     amd_pmc_debugfs_texts_follow_linux
+);
+
+/// `readx_poll_timeout(..., PMC_MSG_DELAY_MIN_US, PMC_MSG_DELAY_MIN_US *
+/// RESPONSE_REGISTER_LOOP_MAX)`: between two response reads the mailbox
+/// waits `usleep_range(13, 50)` through its wait hook (which sleeps or
+/// spins as the caller's context allows), never in a hidden spin. A busy
+/// PMFW costs one wait per read that still sees 0; a PMFW that never
+/// answers times out only after the whole second. The data reply waits
+/// `usleep_range(DELAY_MIN_US, 10 * DELAY_MAX_US)`. A masked context never
+/// sleeps, and the raw-counter wait lasts at least what it was asked.
+fn amd_pmc_mailbox_waits_follow_readx_poll_timeout() -> TestResult {
+    let rn = cpu_info(cpu_id::CB).unwrap();
+    let poll = (amd_smu::POLL_SLEEP_MIN_US, amd_smu::MSG_DELAY_MIN_US);
+    if poll != (13, 50) {
+        return TestResult::Fail("poll_timeout_us sleeps usleep_range((50 >> 2) + 1, 50)");
+    }
+    let mut mb = Fake::new(rn, RESULT_OK);
+    mb.busy = 5;
+    if send(&mut mb, &rn, 1, 3).is_err() || mb.waits != [poll; 5] {
+        return TestResult::Fail("a busy PMFW: one usleep_range(13, 50) per busy read");
+    }
+    let mut mb = Fake::new(rn, 0);
+    if send(&mut mb, &rn, 1, 3) != Err(PmcError::Timeout)
+        || mb.waits.is_empty()
+        || mb.waits.iter().any(|&w| w != poll)
+        || mb.now < amd_smu::RESPONSE_TIMEOUT_NS
+    {
+        return TestResult::Fail("a silent PMFW: poll waits only, timeout after 1 s");
+    }
+    let mut mb = Fake::new(rn, RESULT_OK);
+    mb.replies = alloc::vec![(SMU_MSG_GETSMUVERSION, 7)];
+    if send_read(&mut mb, &rn, 0, SMU_MSG_GETSMUVERSION) != Ok(7)
+        || mb.waits != [(DELAY_MIN_US, 10 * DELAY_MAX_US)]
+    {
+        return TestResult::Fail("the data reply waits usleep_range(2000, 30000)");
+    }
+    if narf_lib::sync::without_interrupts(WaitMode::current) != WaitMode::Spin {
+        return TestResult::Fail("a context with interrupts masked chose to sleep");
+    }
+    let start = amd_smu::raw_ns();
+    amd_smu::usleep_range(WaitMode::Spin, 200, 400);
+    if amd_smu::raw_ns().saturating_sub(start) < 200_000 {
+        return TestResult::Fail("the spinning wait ended early");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_mailbox_waits_follow_readx_poll_timeout
+);
+
+fn poll_once<F: Future>(fut: core::pin::Pin<&mut F>) -> Poll<F::Output> {
+    fut.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+static TEST_PMC: Pmc<Fake> = Pmc::new();
+/// The suspend delays `lps0_check` ran, and whether `TEST_PMC.lock` was
+/// held during each.
+static DELAYS: IrqSafeSpinLock<Vec<(u64, bool)>> = IrqSafeSpinLock::new(Vec::new());
+fn record_delay(us: u64) {
+    DELAYS.lock().push((us, TEST_PMC.lock.is_locked()));
+}
+
+/// `pmc.lock` is a mutex, and a suspend-to-idle holds it from its async
+/// prepare to its resume. The hooks then use the hold: no lock wait inside
+/// the park, where nothing can sleep. Without a hold (the synchronous
+/// suspend_to_idle) each hook takes and drops the lock itself, and the
+/// 2.5 s delay runs between two lock sections, as Linux's `msleep(2500)`
+/// runs outside `dev->lock`. The prepare waits for a reader by awaiting
+/// (Pending), not by spinning, and a reader that comes during the suspend
+/// waits until the resume releases the hold. The hooks' waits spin.
+fn amd_pmc_s2idle_hooks_use_the_suspend_hold() -> TestResult {
+    let (mut mb, mut st) = pmc(cpu_id::CB, 0);
+    st.quirk.need_suspend_delay = true;
+    mb.regs[0xd14 / 4] = 0x5a;
+    match TEST_PMC.lock.try_lock() {
+        Some(mut slot) => {
+            *slot = Some(Bound {
+                mmio: mb,
+                state: st,
+            })
+        }
+        None => return TestResult::Fail("test PMC lock held at start"),
+    }
+    DELAYS.lock().clear();
+    let result = (|| {
+        lps0_prepare(&TEST_PMC);
+        lps0_check(&TEST_PMC, record_delay);
+        if TEST_PMC.lock.is_locked() || *DELAYS.lock() != [(SUSPEND_DELAY_US, false)] {
+            return TestResult::Fail("without a hold the delay must run with the lock dropped");
+        }
+        let mode = TEST_PMC
+            .lock
+            .try_lock()
+            .and_then(|g| g.as_ref().and_then(|b| b.mmio.mode));
+        if mode != Some(WaitMode::Spin) {
+            return TestResult::Fail("the hooks' mailbox waits must spin");
+        }
+        // The hold: taken at once when the lock is free, kept across the
+        // hooks.
+        if poll_once(pin!(TEST_PMC.hold())).is_pending() {
+            return TestResult::Fail("the s2idle prepare did not take a free lock");
+        }
+        if !TEST_PMC.held() || TEST_PMC.lock.try_lock().is_some() {
+            return TestResult::Fail("the hold was not kept");
+        }
+        DELAYS.lock().clear();
+        lps0_check(&TEST_PMC, record_delay);
+        lps0_restore(&TEST_PMC);
+        if *DELAYS.lock() != [(SUSPEND_DELAY_US, true)] || !TEST_PMC.held() {
+            return TestResult::Fail("the hooks did not run on the hold");
+        }
+        // A reader during the suspend (a debugfs read) waits for the
+        // resume.
+        let mut reader = pin!(TEST_PMC.with_lock_async(|b| b.state.cpu));
+        if poll_once(reader.as_mut()).is_ready() {
+            return TestResult::Fail("a reader got the lock during the suspend");
+        }
+        TEST_PMC.release();
+        if poll_once(reader.as_mut()) != Poll::Ready(Some(cpu_id::CB)) {
+            return TestResult::Fail("the resume did not hand the lock to the queued reader");
+        }
+        // A reader holding the lock: the prepare queues and returns
+        // Pending, and gets the lock when the reader drops it.
+        let Some(guard) = TEST_PMC.lock.try_lock() else {
+            return TestResult::Fail("the reader left the lock held");
+        };
+        let mut hold = pin!(TEST_PMC.hold());
+        if poll_once(hold.as_mut()).is_ready() {
+            return TestResult::Fail("the prepare took a held lock");
+        }
+        drop(guard);
+        if poll_once(hold.as_mut()).is_pending() || !TEST_PMC.held() {
+            return TestResult::Fail("the prepare did not get the lock its reader released");
+        }
+        TEST_PMC.release();
+        let messages = TEST_PMC
+            .lock
+            .try_lock()
+            .and_then(|g| g.as_ref().map(|b| b.mmio.messages()))
+            .unwrap_or_default();
+        if !messages.contains(&(1, MSG_OS_HINT_RN)) || !messages.contains(&(0, MSG_OS_HINT_RN)) {
+            return TestResult::Fail("the hooks did not reach the PMC");
+        }
+        TestResult::Pass
+    })();
+    TEST_PMC.release();
+    if let Some(mut slot) = TEST_PMC.lock.try_lock() {
+        *slot = None;
+    }
+    result
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_s2idle_hooks_use_the_suspend_hold
+);
+
+static SPIN_LOCK: Mutex<()> = Mutex::new(());
+static SPIN_HELD: IrqSafeSpinLock<Option<MutexGuard<'static, ()>>> = IrqSafeSpinLock::new(None);
+static SPIN_HOOK_CALLS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+fn release_spin_lock() {
+    SPIN_HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    let guard = SPIN_HELD.lock().take();
+    drop(guard);
+}
+
+/// A mailbox-lock waiter that cannot sleep (interrupts masked) keeps
+/// servicing TLB shootdowns while it waits, as every masked spin must: the
+/// spin-wait hook, here releasing the lock, is what ends its wait.
+fn amd_pmc_spinning_lock_waiter_services_masked_work() -> TestResult {
+    let Some(guard) = SPIN_LOCK.try_lock() else {
+        return TestResult::Fail("test lock held at start");
+    };
+    *SPIN_HELD.lock() = Some(guard);
+    SPIN_HOOK_CALLS.store(0, Ordering::Relaxed);
+    let previous = narf_lib::sync::__test_swap_lock_spin_hook(Some(release_spin_lock));
+    narf_lib::sync::without_interrupts(|| drop(amd_smu::lock(&SPIN_LOCK, WaitMode::Spin)));
+    let _ = narf_lib::sync::__test_swap_lock_spin_hook(previous);
+    let leftover = SPIN_HELD.lock().take();
+    drop(leftover);
+    if SPIN_HOOK_CALLS.load(Ordering::Relaxed) == 0 || SPIN_LOCK.is_locked() {
+        return TestResult::Fail("a masked lock waiter did not service the spin-wait hook");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/amd_pmc",
+    amd_pmc_spinning_lock_waiter_services_masked_work
 );

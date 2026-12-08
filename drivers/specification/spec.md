@@ -456,8 +456,15 @@ share:
 
 - the window is reached through SMN `0x13B102E8`/`EC`, plus `0x10000`, over
   a 4 KiB page;
-- the protocol is `amd_*_send_cmd` with a 1 s response timeout;
-- `SmuError::{Timeout, Busy, Unknown, Failed}` cover the response codes.
+- the protocol is `amd_*_send_cmd` with a 1 s response timeout and
+  `usleep_range(13, 50)` between response reads (`readx_poll_timeout`);
+- `SmuError::{Timeout, Busy, Unknown, Failed}` cover the response codes;
+- `SmuMailbox` is `read32`, `write32`, `now_ns`, `set_wait_mode(WaitMode)`
+  and `usleep_range(min_us, max_us)`. `WaitMode::Sleep` sleeps on an
+  hrtimer (a stackful task, interrupts on, outside any handler);
+  `WaitMode::Spin` waits on the raw counter, with interrupts as they are.
+  `WaitMode::current()` picks one, and `amd_smu::lock(&Mutex, mode)` takes
+  a driver's mailbox mutex the same way.
 
 PMF's registers in that window are message `0xA18`, argument `0xA58` and
 response `0xA78`. SMN reads go through `narf_bus::amd_smn::read`, the single
