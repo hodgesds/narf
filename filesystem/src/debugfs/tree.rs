@@ -1,0 +1,630 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The debugfs entry tree: directories, show/store files, binary files and
+//! symlinks that drivers create under `/sys/kernel/debug` without writing
+//! their own `DirOps`/`FileOps` (Linux `fs/debugfs/inode.c`
+//! `debugfs_create_dir` / `debugfs_create_file` / `debugfs_create_symlink`
+//! / `debugfs_remove_recursive`, with `fs/seq_file.c::single_open`'s show
+//! callback for text files).
+//!
+//! Every node takes its inode number from [`super::alloc_ino`] when it is
+//! created (Linux `debugfs_get_inode` → `get_next_ino()`), so a node keeps
+//! its number while it exists and a recreated one gets a fresh number.
+//!
+//! Several owners can share one directory: [`DebugDir::dir`] returns the
+//! existing directory of that name or creates it (DRM core and the Intel
+//! HDCP module both fill `dri/<device>/`). An owner whose entries follow
+//! live state that changes after boot (cards, connectors) registers a
+//! refresh hook on a directory ([`DebugDir::set_refresh`]); the hooks run,
+//! without any tree lock held, before the VFS looks a name up in or lists
+//! that directory, and bring the owner's entries up to date with the
+//! idempotent builder calls below.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+
+/// A text file's show callback (`single_open`'s `show(struct seq_file *)`):
+/// append the file's text to the buffer, or fail the read.
+pub type ShowFn = dyn Fn(&mut String) -> Result<(), FsError> + Send + Sync;
+/// A show callback that waits (on hardware, on a driver's service pass).
+pub type ShowAsyncFn = dyn Fn() -> FsFuture<'static, String> + Send + Sync;
+/// A write handler: takes the whole written buffer; success consumes it.
+pub type StoreFn = dyn Fn(&[u8]) -> Result<(), FsError> + Send + Sync;
+/// A binary file's positioned read (`file_operations.read` with `*ppos`).
+pub type ReadAtFn = dyn Fn(u64, &mut [u8]) -> Result<usize, FsError> + Send + Sync;
+/// A binary file's positioned write; the bytes it took.
+pub type WriteAtFn = dyn Fn(u64, &[u8]) -> Result<usize, FsError> + Send + Sync;
+
+enum Show {
+    Sync(Box<ShowFn>),
+    Async(Box<ShowAsyncFn>),
+}
+
+enum Body {
+    /// A `single_open` text file: rendered on a read at offset 0, later
+    /// offsets continue that rendering.
+    Text {
+        show: Option<Show>,
+        store: Option<Box<StoreFn>>,
+    },
+    /// A positioned binary file.
+    Binary {
+        read: Box<ReadAtFn>,
+        write: Option<Box<WriteAtFn>>,
+    },
+}
+
+/// A file to create with [`DebugDir::create_file`]: its mode (Linux
+/// debugfs files are usually root-only, 0400 or 0600; DRM's are 0444), its
+/// `st_size` and how it reads and writes.
+pub struct DebugFile {
+    mode: u16,
+    size: u64,
+    body: Body,
+}
+
+impl core::fmt::Debug for DebugFile {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DebugFile")
+            .field("mode", &self.mode)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DebugFile {
+    /// A text file rendered by `show` (`debugfs_create_file` with a
+    /// `DEFINE_SHOW_ATTRIBUTE` fops). Writes fail unless [`Self::store`]
+    /// adds a handler.
+    pub fn show<F>(mode: u16, show: F) -> Self
+    where
+        F: Fn(&mut String) -> Result<(), FsError> + Send + Sync + 'static,
+    {
+        Self {
+            mode,
+            size: 0,
+            body: Body::Text {
+                show: Some(Show::Sync(Box::new(show))),
+                store: None,
+            },
+        }
+    }
+
+    /// A text file whose show waits.
+    pub fn show_async<F>(mode: u16, show: F) -> Self
+    where
+        F: Fn() -> FsFuture<'static, String> + Send + Sync + 'static,
+    {
+        Self {
+            mode,
+            size: 0,
+            body: Body::Text {
+                show: Some(Show::Async(Box::new(show))),
+                store: None,
+            },
+        }
+    }
+
+    /// A write-only file (a show-less fops with `.write`); reads fail.
+    pub fn store_only<F>(mode: u16, store: F) -> Self
+    where
+        F: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
+    {
+        Self {
+            mode,
+            size: 0,
+            body: Body::Text {
+                show: None,
+                store: Some(Box::new(store)),
+            },
+        }
+    }
+
+    /// A binary file of `size` bytes read through `read`
+    /// (`debugfs_create_file_size`).
+    pub fn binary<F>(mode: u16, size: u64, read: F) -> Self
+    where
+        F: Fn(u64, &mut [u8]) -> Result<usize, FsError> + Send + Sync + 'static,
+    {
+        Self {
+            mode,
+            size,
+            body: Body::Binary {
+                read: Box::new(read),
+                write: None,
+            },
+        }
+    }
+
+    /// Give a text file a write handler.
+    pub fn store<F>(mut self, store: F) -> Self
+    where
+        F: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
+    {
+        if let Body::Text { store: slot, .. } = &mut self.body {
+            *slot = Some(Box::new(store));
+        }
+        self
+    }
+
+    /// Give a binary file a positioned write handler.
+    pub fn write_at<F>(mut self, write: F) -> Self
+    where
+        F: Fn(u64, &[u8]) -> Result<usize, FsError> + Send + Sync + 'static,
+    {
+        if let Body::Binary { write: slot, .. } = &mut self.body {
+            *slot = Some(Box::new(write));
+        }
+        self
+    }
+}
+
+struct FileNode {
+    ino: u64,
+    mode: u16,
+    size: u64,
+    body: Body,
+}
+
+struct SymlinkNode {
+    ino: u64,
+    target: String,
+}
+
+/// A refresh hook (see [`DebugDir::set_refresh`]).
+type Refresh = fn();
+
+pub(super) struct DirNode {
+    ino: u64,
+    entries: IrqSafeSpinLock<Vec<(String, Node)>>,
+    refresh: IrqSafeSpinLock<Vec<(&'static str, Refresh)>>,
+}
+
+#[derive(Clone)]
+enum Node {
+    Dir(Arc<DirNode>),
+    File(Arc<FileNode>),
+    Symlink(Arc<SymlinkNode>),
+    /// A hand-written subtree ([`DebugDir::mount`], [`super::register_dir`]).
+    Mounted(Arc<dyn DirOps>),
+}
+
+impl Node {
+    fn file_type(&self) -> FileType {
+        match self {
+            Node::Dir(_) | Node::Mounted(_) => FileType::Dir,
+            Node::File(_) => FileType::File,
+            Node::Symlink(_) => FileType::Symlink,
+        }
+    }
+    fn ino(&self) -> u64 {
+        match self {
+            Node::Dir(d) => d.ino,
+            Node::File(f) => f.ino,
+            Node::Symlink(s) => s.ino,
+            Node::Mounted(m) => m.ino(),
+        }
+    }
+}
+
+impl DirNode {
+    pub(super) fn new(ino: u64) -> Self {
+        Self {
+            ino,
+            entries: IrqSafeSpinLock::new(Vec::new()),
+            refresh: IrqSafeSpinLock::new(Vec::new()),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<Node> {
+        self.entries
+            .lock()
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, node)| node.clone())
+    }
+
+    /// Insert `node` as `name` unless the name is taken.
+    fn insert(&self, name: &str, node: Node) -> Result<(), FsError> {
+        if !valid_name(name) {
+            return Err(FsError::InvalidPath);
+        }
+        let mut entries = self.entries.lock();
+        if entries.iter().any(|(n, _)| n == name) {
+            return Err(FsError::AlreadyExists);
+        }
+        entries.push((String::from(name), node));
+        Ok(())
+    }
+
+    /// Run the refresh hooks with no lock held.
+    fn run_refresh(&self) {
+        let hooks: Vec<Refresh> = self.refresh.lock().iter().map(|(_, h)| *h).collect();
+        for hook in hooks {
+            hook();
+        }
+    }
+}
+
+/// A component name: non-empty, no `/`, not `.` or `..`.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+/// The tree under `/sys/kernel/debug` (beside the fixed `sched/`).
+static ROOT: IrqSafeSpinLock<Option<Arc<DirNode>>> = IrqSafeSpinLock::new(None);
+
+pub(super) fn root_node() -> Arc<DirNode> {
+    ROOT.lock()
+        .get_or_insert_with(|| Arc::new(DirNode::new(super::DEBUGFS_ROOT_INO)))
+        .clone()
+}
+
+/// A debugfs directory (the `struct dentry *` `debugfs_create_dir`
+/// returns). Cloning shares the directory.
+#[derive(Clone)]
+pub struct DebugDir(Arc<DirNode>);
+
+impl core::fmt::Debug for DebugDir {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("DebugDir").field(&self.0.ino).finish()
+    }
+}
+
+impl DebugDir {
+    /// `/sys/kernel/debug` itself (a NULL parent). `sched` is the fixed
+    /// tree's and cannot be created here.
+    pub fn root() -> Self {
+        Self(root_node())
+    }
+
+    fn is_root(&self) -> bool {
+        self.0.ino == super::DEBUGFS_ROOT_INO
+    }
+
+    fn reserved(&self, name: &str) -> bool {
+        self.is_root() && name == "sched"
+    }
+
+    /// The directory's inode number.
+    pub fn ino(&self) -> u64 {
+        self.0.ino
+    }
+
+    /// `debugfs_create_dir(name, self)`: a new empty directory;
+    /// `AlreadyExists` when the name is taken.
+    pub fn create_dir(&self, name: &str) -> Result<DebugDir, FsError> {
+        if self.reserved(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        let dir = Arc::new(DirNode::new(super::alloc_ino()));
+        self.0.insert(name, Node::Dir(dir.clone()))?;
+        Ok(DebugDir(dir))
+    }
+
+    /// The directory `name`, created if absent: the shared form several
+    /// owners use for one directory. `None` when `name` is invalid or is
+    /// taken by something other than a tree directory.
+    pub fn dir(&self, name: &str) -> Option<DebugDir> {
+        loop {
+            match self.0.get(name) {
+                Some(Node::Dir(dir)) => return Some(DebugDir(dir)),
+                Some(_) => return None,
+                None => match self.create_dir(name) {
+                    Ok(dir) => return Some(dir),
+                    // Lost a race with another creator: take theirs.
+                    Err(FsError::AlreadyExists) if !self.reserved(name) => continue,
+                    Err(_) => return None,
+                },
+            }
+        }
+    }
+
+    /// The existing tree directory `name`.
+    pub fn child(&self, name: &str) -> Option<DebugDir> {
+        match self.0.get(name)? {
+            Node::Dir(dir) => Some(DebugDir(dir)),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` exists here.
+    pub fn contains(&self, name: &str) -> bool {
+        self.reserved(name) || self.0.get(name).is_some()
+    }
+
+    /// The names of this directory's entries, in creation order.
+    pub fn names(&self) -> Vec<String> {
+        self.0
+            .entries
+            .lock()
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    /// `debugfs_create_file(name, file.mode, self, ...)`; `AlreadyExists`
+    /// when the name is taken.
+    pub fn create_file(&self, name: &str, file: DebugFile) -> Result<(), FsError> {
+        if self.reserved(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        let node = Arc::new(FileNode {
+            ino: super::alloc_ino(),
+            mode: file.mode & 0o7777,
+            size: file.size,
+            body: file.body,
+        });
+        self.0.insert(name, Node::File(node))
+    }
+
+    /// Create `name` from `make` unless it already exists (a refresh
+    /// hook's idempotent form). Whether this call created it.
+    pub fn ensure_file(&self, name: &str, make: impl FnOnce() -> DebugFile) -> bool {
+        !self.contains(name) && self.create_file(name, make()).is_ok()
+    }
+
+    /// `debugfs_create_symlink(name, self, target)`: `target` is returned
+    /// verbatim by `readlink` and resolved relative to this directory.
+    pub fn create_symlink(&self, name: &str, target: &str) -> Result<(), FsError> {
+        if self.reserved(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        let node = Arc::new(SymlinkNode {
+            ino: super::alloc_ino(),
+            target: String::from(target),
+        });
+        self.0.insert(name, Node::Symlink(node))
+    }
+
+    /// The target of symlink `name`.
+    pub fn symlink_target(&self, name: &str) -> Option<String> {
+        match self.0.get(name)? {
+            Node::Symlink(s) => Some(s.target.clone()),
+            _ => None,
+        }
+    }
+
+    /// Place a hand-written directory at `name` (its entries take numbers
+    /// from [`super::alloc_ino`] and carry [`super::attrs`]).
+    pub fn mount(&self, name: &str, dir: Arc<dyn DirOps>) -> Result<(), FsError> {
+        if self.reserved(name) {
+            return Err(FsError::AlreadyExists);
+        }
+        self.0.insert(name, Node::Mounted(dir))
+    }
+
+    /// `debugfs_lookup_and_remove(name, self)`: remove `name` and, for a
+    /// directory, everything under it (`debugfs_remove_recursive`).
+    /// Nothing if absent. Open files keep working on what they opened.
+    pub fn remove(&self, name: &str) {
+        self.0.entries.lock().retain(|(n, _)| n != name);
+    }
+
+    /// Remove every entry (`debugfs_remove_recursive` of the contents).
+    pub fn clear(&self) {
+        self.0.entries.lock().clear();
+    }
+
+    /// Register `owner`'s refresh hook on this directory, replacing an
+    /// earlier hook of the same owner. The hook runs before the VFS looks
+    /// up or lists names here, with no tree lock held, and must only make
+    /// idempotent builder calls ([`Self::dir`], [`Self::ensure_file`],
+    /// [`Self::remove`]); it must not reach the VFS.
+    pub fn set_refresh(&self, owner: &'static str, hook: fn()) {
+        let mut hooks = self.0.refresh.lock();
+        match hooks.iter_mut().find(|(o, _)| *o == owner) {
+            Some(slot) => slot.1 = hook,
+            None => hooks.push((owner, hook)),
+        }
+    }
+
+    /// Drop `owner`'s refresh hook.
+    pub fn clear_refresh(&self, owner: &'static str) {
+        self.0.refresh.lock().retain(|(o, _)| *o != owner);
+    }
+
+    /// This directory as the VFS sees it.
+    pub fn dir_ops(&self) -> Arc<dyn DirOps> {
+        Arc::new(TreeDir(self.0.clone()))
+    }
+}
+
+/// Copy `text` from `offset` into `buf`; the bytes copied (0 at or past
+/// the end).
+pub fn copy_at(text: &[u8], offset: u64, buf: &mut [u8]) -> usize {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(text.len());
+    let n = buf.len().min(text.len() - start);
+    buf[..n].copy_from_slice(&text[start..start + n]);
+    n
+}
+
+// ── VFS view ─────────────────────────────────────────────────────────────
+
+fn dcache_identity(ino: u64) -> (usize, u64, u64) {
+    (super::attrs().dev as usize, 0, ino)
+}
+
+/// A tree directory as `DirOps`. The root's lookups go through
+/// [`super::DebugRoot`], which keeps the fixed `sched/` first.
+pub(super) struct TreeDir(pub(super) Arc<DirNode>);
+
+impl TreeDir {
+    pub(super) fn list(&self) -> Vec<(String, FileType)> {
+        self.0.run_refresh();
+        self.0
+            .entries
+            .lock()
+            .iter()
+            .map(|(n, node)| (n.clone(), node.file_type()))
+            .collect()
+    }
+}
+
+impl DirOps for TreeDir {
+    fn ino(&self) -> u64 {
+        self.0.ino
+    }
+    fn dcache_identity(&self) -> (usize, u64, u64) {
+        dcache_identity(self.0.ino)
+    }
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        super::attrs()
+    }
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        self.0.run_refresh();
+        match self.0.get(name)? {
+            Node::File(file) => Some(Arc::new(OpenFile {
+                node: file,
+                text: IrqSafeSpinLock::new(None),
+            })),
+            Node::Symlink(link) => Some(Arc::new(LinkFile(link))),
+            Node::Dir(_) | Node::Mounted(_) => None,
+        }
+    }
+    fn lookup_dir(&self, name: &str) -> Option<Arc<dyn DirOps>> {
+        self.0.run_refresh();
+        match self.0.get(name)? {
+            Node::Dir(dir) => Some(Arc::new(TreeDir(dir))),
+            Node::Mounted(dir) => Some(dir),
+            Node::File(_) | Node::Symlink(_) => None,
+        }
+    }
+    fn entry_ino(&self, name: &str) -> Option<u64> {
+        self.0.get(name).map(|node| node.ino())
+    }
+    fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+        Box::new(self.list().into_iter().map(|(name, file_type)| DirEntry {
+            name: name.into(),
+            file_type,
+        }))
+    }
+    fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
+        self.list().into_iter().skip(cursor).take(max).collect()
+    }
+}
+
+/// One open of a tree file. A text file keeps the rendering its read at
+/// offset 0 made, so reading on continues the same text (`seq_read`).
+struct OpenFile {
+    node: Arc<FileNode>,
+    text: IrqSafeSpinLock<Option<Arc<String>>>,
+}
+
+impl OpenFile {
+    async fn rendered(&self, offset: u64) -> Result<Arc<String>, FsError> {
+        let cached = if offset == 0 {
+            None
+        } else {
+            self.text.lock().clone()
+        };
+        if let Some(text) = cached {
+            return Ok(text);
+        }
+        let Body::Text { show, .. } = &self.node.body else {
+            return Err(FsError::InvalidData);
+        };
+        let text = match show {
+            Some(Show::Sync(show)) => {
+                let mut text = String::new();
+                show(&mut text)?;
+                text
+            }
+            Some(Show::Async(show)) => show().await?,
+            // Linux: a fops without .read fails the read with EINVAL.
+            None => return Err(FsError::InvalidData),
+        };
+        let text = Arc::new(text);
+        *self.text.lock() = Some(text.clone());
+        Ok(text)
+    }
+}
+
+impl FileOps for OpenFile {
+    fn ino(&self) -> u64 {
+        self.node.ino
+    }
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        super::attrs()
+    }
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        if let Body::Binary { read, .. } = &self.node.body {
+            let result = read(offset, buf);
+            return Box::pin(async move { result });
+        }
+        Box::pin(async move {
+            let text = self.rendered(offset).await?;
+            Ok(copy_at(text.as_bytes(), offset, buf))
+        })
+    }
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        let result = match &self.node.body {
+            Body::Text {
+                store: Some(store), ..
+            } => {
+                if buf.is_empty() {
+                    Ok(0)
+                } else {
+                    store(buf).map(|()| buf.len())
+                }
+            }
+            Body::Binary {
+                write: Some(write), ..
+            } => write(offset, buf),
+            _ => Err(FsError::PermissionDenied),
+        };
+        Box::pin(async move { result })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: self.node.size,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::File,
+                perms: self.node.mode,
+            },
+            mtime_cycles: 0,
+        }
+    }
+}
+
+/// A tree symlink: `stat` reports `Symlink` and `read` returns the target
+/// (the shape the VFS walker and `readlink` take, as sysfs links do).
+struct LinkFile(Arc<SymlinkNode>);
+
+impl FileOps for LinkFile {
+    fn ino(&self) -> u64 {
+        self.0.ino
+    }
+    fn inode_attrs(&self) -> crate::InodeAttrs {
+        super::attrs()
+    }
+    fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        let n = copy_at(self.0.target.as_bytes(), offset, buf);
+        Box::pin(async move { Ok(n) })
+    }
+    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { Err(FsError::ReadOnly) })
+    }
+    fn stat(&self) -> Stat {
+        Stat {
+            size: self.0.target.len() as u64,
+            blocks: 0,
+            mode: Mode {
+                file_type: FileType::Symlink,
+                // debugfs_create_symlink: S_IFLNK | S_IRWXUGO.
+                perms: 0o777,
+            },
+            mtime_cycles: 0,
+        }
+    }
+}

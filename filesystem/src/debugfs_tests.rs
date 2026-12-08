@@ -12,6 +12,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -279,3 +280,294 @@ fn smoke_debugfs_classes_matches_policy() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/debugfs", smoke_debugfs_classes_matches_policy);
+
+// ── Entry tree (`debugfs::DebugDir` / `DebugFile`) ─────────────────────────
+
+fn read_at(file: &Arc<dyn FileOps>, offset: u64, len: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    match poll_once(file.read(offset, &mut buf)) {
+        Some(Ok(n)) => {
+            buf.truncate(n);
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
+/// `debugfs_create_dir` / `debugfs_create_file`: a directory of a show
+/// file (0400), a show/store file (0600) and a 16-byte binary file reached
+/// through the mounted root; names are listed in creation order with
+/// stable inode numbers; taken names and `sched` are `AlreadyExists`; a
+/// show-only file refuses writes; removal takes the subtree away.
+fn smoke_debugfs_tree_files_and_dirs() -> TestResult {
+    use crate::debugfs::{DebugDir, DebugFile};
+    use crate::FileType;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static STORED: AtomicU32 = AtomicU32::new(3);
+
+    const NAME: &str = "narf-test-tree";
+    let root = DebugDir::root();
+    let finish = |result| {
+        DebugDir::root().remove(NAME);
+        result
+    };
+    let Ok(dir) = root.create_dir(NAME) else {
+        return finish(TestResult::Fail("create_dir"));
+    };
+    if root.create_dir(NAME).err() != Some(FsError::AlreadyExists)
+        || root.create_dir("sched").err() != Some(FsError::AlreadyExists)
+        || root.create_dir("a/b").is_ok()
+    {
+        return finish(TestResult::Fail("taken, reserved or invalid names"));
+    }
+    let made = dir
+        .create_file(
+            "hello",
+            DebugFile::show(0o400, |out| {
+                out.push_str("hello\n");
+                Ok(())
+            }),
+        )
+        .and_then(|()| {
+            dir.create_file(
+                "value",
+                DebugFile::show(0o600, |out| {
+                    out.push_str(&alloc::format!("{}\n", STORED.load(Ordering::Relaxed)));
+                    Ok(())
+                })
+                .store(|buf| {
+                    let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
+                    let v = text.trim().parse().map_err(|_| FsError::InvalidData)?;
+                    STORED.store(v, Ordering::Relaxed);
+                    Ok(())
+                }),
+            )
+        })
+        .and_then(|()| {
+            dir.create_file(
+                "blob",
+                DebugFile::binary(0o400, 16, |offset, buf| {
+                    let bytes: Vec<u8> = (0u8..16).collect();
+                    Ok(crate::debugfs::copy_at(&bytes, offset, buf))
+                }),
+            )
+        });
+    if made.is_err()
+        || dir
+            .create_file("hello", DebugFile::show(0o400, |_| Ok(())))
+            .is_ok()
+    {
+        return finish(TestResult::Fail("create_file"));
+    }
+
+    let fs = DebugFs::new();
+    let Some(vfs_dir) = fs.root().lookup_dir(NAME) else {
+        return finish(TestResult::Fail("directory not reachable from the root"));
+    };
+    if vfs_dir.ino() != dir.ino() || fs.root().entry_ino(NAME) != Some(dir.ino()) {
+        return finish(TestResult::Fail("directory inode number"));
+    }
+    let listed: Vec<(String, FileType)> = vfs_dir.enumerate(0, 16);
+    if listed
+        != vec![
+            (String::from("hello"), FileType::File),
+            (String::from("value"), FileType::File),
+            (String::from("blob"), FileType::File),
+        ]
+    {
+        return finish(TestResult::Fail("listing"));
+    }
+    let (Some(hello), Some(value), Some(blob)) = (
+        vfs_dir.lookup("hello"),
+        vfs_dir.lookup("value"),
+        vfs_dir.lookup("blob"),
+    ) else {
+        return finish(TestResult::Fail("file lookup"));
+    };
+    if read_str(&hello) != "hello\n"
+        || hello.stat().mode.perms != 0o400
+        || hello.stat().size != 0
+        || vfs_dir.entry_ino("hello") != Some(hello.ino())
+        || vfs_dir.lookup("hello").map(|f| f.ino()) != Some(hello.ino())
+    {
+        return finish(TestResult::Fail("show file"));
+    }
+    if poll_once(hello.write(0, b"x")) != Some(Err(FsError::PermissionDenied)) {
+        return finish(TestResult::Fail("show-only file took a write"));
+    }
+    if poll_once(value.write(0, b"42\n")) != Some(Ok(3))
+        || STORED.load(Ordering::Relaxed) != 42
+        || read_str(&value) != "42\n"
+        || value.stat().mode.perms != 0o600
+        || poll_once(value.write(0, b"x")) != Some(Err(FsError::InvalidData))
+    {
+        return finish(TestResult::Fail("show/store file"));
+    }
+    if read_at(&blob, 4, 4).as_deref() != Some(&[4u8, 5, 6, 7][..])
+        || read_at(&blob, 14, 8).as_deref() != Some(&[14u8, 15][..])
+        || read_at(&blob, 16, 8).as_deref() != Some(&[][..])
+        || blob.stat().size != 16
+    {
+        return finish(TestResult::Fail("binary file"));
+    }
+    dir.remove("hello");
+    if vfs_dir.lookup("hello").is_some() || dir.names() != ["value", "blob"] {
+        return finish(TestResult::Fail("remove"));
+    }
+    DebugDir::root().remove(NAME);
+    if fs.root().lookup_dir(NAME).is_some() {
+        return TestResult::Fail("recursive remove");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/debugfs", smoke_debugfs_tree_files_and_dirs);
+
+/// Shared directories and refresh hooks: two owners reach one directory
+/// through `dir()`; an owner's hook runs before a lookup and listing and
+/// fills the directory idempotently; symlinks read back their target; a
+/// text file keeps its rendering past offset 0 (`seq_read`) and renders
+/// afresh at offset 0; an async show is awaited.
+fn smoke_debugfs_tree_shared_dirs_and_refresh() -> TestResult {
+    use crate::debugfs::{DebugDir, DebugFile};
+    use crate::FileType;
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    static RENDERS: AtomicU32 = AtomicU32::new(0);
+
+    const NAME: &str = "narf-test-shared";
+    let finish = |result| {
+        DebugDir::root().remove(NAME);
+        result
+    };
+    let (Some(a), Some(b)) = (DebugDir::root().dir(NAME), DebugDir::root().dir(NAME)) else {
+        return finish(TestResult::Fail("dir()"));
+    };
+    if a.ino() != b.ino() || DebugDir::root().dir("sched").is_some() {
+        return finish(TestResult::Fail("shared directory identity"));
+    }
+    fn hook() {
+        RUNS.fetch_add(1, Ordering::Relaxed);
+        if let Some(dir) = crate::debugfs::DebugDir::root().child("narf-test-shared") {
+            dir.ensure_file("late", || {
+                DebugFile::show(0o444, |out| {
+                    out.push_str("late\n");
+                    Ok(())
+                })
+            });
+        }
+    }
+    a.set_refresh("test", hook);
+    a.set_refresh("test", hook);
+    let made = b
+        .create_symlink("link", "../target")
+        .and_then(|()| {
+            b.create_file(
+                "counter",
+                DebugFile::show(0o444, |out| {
+                    let n = RENDERS.fetch_add(1, Ordering::Relaxed);
+                    out.push_str(&alloc::format!("render {n}\n"));
+                    Ok(())
+                }),
+            )
+        })
+        .and_then(|()| {
+            b.create_file(
+                "waits",
+                DebugFile::show_async(0o400, || Box::pin(async { Ok(String::from("ready\n")) })),
+            )
+        });
+    if made.is_err() {
+        return finish(TestResult::Fail("create entries"));
+    }
+    let fs = DebugFs::new();
+    let Some(dir) = fs.root().lookup_dir(NAME) else {
+        return finish(TestResult::Fail("shared directory lookup"));
+    };
+    let before = RUNS.load(Ordering::Relaxed);
+    let listed = dir.enumerate(0, 8);
+    if RUNS.load(Ordering::Relaxed) <= before
+        || listed
+            != vec![
+                (String::from("link"), FileType::Symlink),
+                (String::from("counter"), FileType::File),
+                (String::from("waits"), FileType::File),
+                (String::from("late"), FileType::File),
+            ]
+    {
+        return finish(TestResult::Fail("refresh hook before listing"));
+    }
+    let late_ino = dir.entry_ino("late");
+    let _ = dir.enumerate(0, 8);
+    if dir.entry_ino("late") != late_ino || a.names().len() != 4 {
+        return finish(TestResult::Fail("refresh hook not idempotent"));
+    }
+    match dir.lookup("link") {
+        Some(link)
+            if link.stat().mode.file_type == FileType::Symlink
+                && read_str(&link) == "../target"
+                && b.symlink_target("link").as_deref() == Some("../target") => {}
+        _ => return finish(TestResult::Fail("symlink")),
+    }
+    let Some(counter) = dir.lookup("counter") else {
+        return finish(TestResult::Fail("counter lookup"));
+    };
+    let first = read_at(&counter, 0, 3);
+    let rest = read_at(&counter, 3, 64);
+    let again = read_at(&counter, 0, 64);
+    match (first, rest, again) {
+        (Some(first), Some(rest), Some(again))
+            if [first.as_slice(), rest.as_slice()].concat() == b"render 0\n"[..]
+                && again == b"render 1\n"[..] => {}
+        _ => return finish(TestResult::Fail("seq_read continuity")),
+    }
+    match dir.lookup("waits") {
+        Some(waits) if read_str(&waits) == "ready\n" => {}
+        _ => return finish(TestResult::Fail("async show")),
+    }
+    a.clear_refresh("test");
+    finish(TestResult::Pass)
+}
+kernel_test_in!(
+    "filesystem/debugfs",
+    smoke_debugfs_tree_shared_dirs_and_refresh
+);
+
+/// `register_dir` still places a hand-written directory at the root (here
+/// the `sched/` one under a second name), refuses a taken name and
+/// `sched`, and `unregister_dir` takes it away.
+fn smoke_debugfs_register_dir_mounts_hand_written_dirs() -> TestResult {
+    const NAME: &str = "narf-test-mounted";
+    let fs = DebugFs::new();
+    let Some(sched) = fs.root().lookup_dir("sched") else {
+        return TestResult::Fail("sched/ missing");
+    };
+    if crate::debugfs::register_dir(NAME, sched.clone()).is_err() {
+        return TestResult::Fail("register_dir");
+    }
+    let mounted = fs
+        .root()
+        .lookup_dir(NAME)
+        .and_then(|dir| dir.lookup("wake_next"));
+    let taken = crate::debugfs::register_dir(NAME, sched.clone());
+    let reserved = crate::debugfs::register_dir("sched", sched);
+    let listed = fs
+        .root()
+        .enumerate(0, 64)
+        .iter()
+        .any(|(name, _)| name == NAME);
+    crate::debugfs::unregister_dir(NAME);
+    if mounted.is_none() || !listed {
+        return TestResult::Fail("mounted directory not reachable");
+    }
+    if taken != Err(FsError::AlreadyExists) || reserved != Err(FsError::AlreadyExists) {
+        return TestResult::Fail("taken or reserved name accepted");
+    }
+    if fs.root().lookup_dir(NAME).is_some() {
+        return TestResult::Fail("unregister_dir");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/debugfs",
+    smoke_debugfs_register_dir_mounts_hand_written_dirs
+);

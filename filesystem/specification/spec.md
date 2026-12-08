@@ -58,15 +58,28 @@ input fails with `EINVAL` and leaves the installed policy unchanged.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
-Drivers add top-level debugfs directories with
-`debugfs::register_dir(name: &'static str, dir: Arc<dyn DirOps>)` (Linux
-`debugfs_create_dir(name, NULL)`; a taken name or `sched` is
-`AlreadyExists`) and remove them with `debugfs::unregister_dir(name)`. Their
-entries carry `debugfs::attrs()` (the superblock identity) and inode numbers
-from `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`),
-which never collide with the fixed `sched/` tree. The Intel display driver
-registers `dri/` this way for its HDCP connector files, only with
-`narf.intel.hdcp=1`.
+Drivers build debugfs entries with the entry tree: `debugfs::DebugDir`
+(`root()`, `create_dir(name)` — `debugfs_create_dir`, `AlreadyExists` when
+taken; `dir(name)` — the shared get-or-create form several owners use for
+one directory; `child`, `names`, `remove(name)` —
+`debugfs_lookup_and_remove`, recursive; `create_symlink(name, target)`;
+`mount(name, Arc<dyn DirOps>)` for a hand-written subtree) and
+`create_file(name, debugfs::DebugFile)` / `ensure_file(name, make)`, where
+`DebugFile::show(mode, fn(&mut String))` and `show_async` are
+`single_open` text files (rendered on a read at offset 0, later offsets
+continue that rendering), `.store(fn(&[u8]))` adds a write handler (a file
+without one refuses writes with `PermissionDenied`), and
+`DebugFile::binary(mode, size, read_at)` / `.write_at(..)` are positioned
+binary files. An owner whose entries follow state that changes after boot
+registers `DebugDir::set_refresh(owner, fn())`: the hooks run, with no
+tree lock held, before the VFS looks up or lists that directory, and only
+make idempotent builder calls. `debugfs::register_dir(name: &'static str,
+dir: Arc<dyn DirOps>)` (Linux `debugfs_create_dir(name, NULL)`; a taken name
+or `sched` is `AlreadyExists`) and `debugfs::unregister_dir(name)` keep
+working for hand-written top-level directories. Every entry carries
+`debugfs::attrs()` (the superblock identity) and an inode number from
+`debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
+never collides with the fixed `sched/` tree.
 
 Evdev registration publishes a stable `/sys/devices/platform/narf-input/inputN`
 parent and `eventN` child, class links and the `13:(64+N)` device link, with
