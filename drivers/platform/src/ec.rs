@@ -546,35 +546,32 @@ pub fn ec_query_count() -> u64 {
 // level-triggered SCI line deasserts) and record which events fired
 // in the PENDING_* atomics for sci_drain_task to process.
 
+/// The fixed-event pass (`narf_acpi::events::fixed_event_detect_irq`):
+/// each fired event is counted and its status W1C-cleared so the
+/// level-triggered line deasserts before the ISR exits; the power / sleep
+/// button and RTC bits are recorded for the drain task. Returns whether an
+/// event with a handler fired.
 #[cfg(target_arch = "x86_64")]
-fn record_pm1_irq() {
-    let s = narf_acpi::pm1_status_read();
-    let bits = (s
-        & (narf_acpi::PM1_STS_PWRBTN | narf_acpi::PM1_STS_SLPBTN | narf_acpi::PM1_STS_RTC))
-        as u64;
-    if bits != 0 {
-        // W1C-clear individual bits first so the level-triggered
-        // line deasserts before we exit the ISR.
-        if s & narf_acpi::PM1_STS_PWRBTN != 0 {
-            narf_acpi::pm1_status_clear(narf_acpi::PM1_STS_PWRBTN);
-        }
-        if s & narf_acpi::PM1_STS_SLPBTN != 0 {
-            narf_acpi::pm1_status_clear(narf_acpi::PM1_STS_SLPBTN);
-        }
-        if s & narf_acpi::PM1_STS_RTC != 0 {
-            narf_acpi::pm1_status_clear(narf_acpi::PM1_STS_RTC);
-        }
+fn record_pm1_irq() -> bool {
+    let pass = narf_acpi::events::fixed_event_detect_irq();
+    if pass.notify != 0 {
         // Record for the drain task — OR so concurrent SCIs
         // accumulate without a drain race.
-        PENDING_PM1.fetch_or(bits, Ordering::Release);
+        PENDING_PM1.fetch_or(u64::from(pass.notify), Ordering::Release);
     }
+    pass.handled
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn record_pm1_irq() {}
+fn record_pm1_irq() -> bool {
+    false
+}
 
+/// Record and W1C-clear the block's latched GPEs; returns whether any was
+/// found (`acpi_ev_gpe_detect`'s `ACPI_INTERRUPT_HANDLED`).
 #[cfg(target_arch = "x86_64")]
-fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) {
+fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) -> bool {
+    let mut found = false;
     // Read status registers inline — gpe_block_status_irq uses a
     // stack buffer, no heap allocation.
     let (buf, count) = narf_acpi::gpe_block_status_irq(block);
@@ -587,6 +584,13 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) {
                 continue;
             }
             let gpe_num = block.base_gsi + (byte_idx as u32 * 8) + bit;
+            // A masked GPE whose enable bit is off keeps its status
+            // latched for the unmask (`acpi_mask_gpe`); NARF otherwise
+            // dispatches a latched GPE even with its enable bit clear.
+            if narf_acpi::gpe_wake::masked_and_disabled_irq(block, gpe_num) {
+                continue;
+            }
+            found = true;
             // A parked executor cannot run deferred AML/notify. The real
             // platform wake lease's atomic observer must latch here, while
             // SCI is still deliverable through the s2idle IRQ allowlist.
@@ -599,13 +603,18 @@ fn record_gpe_bits_irq(block: narf_acpi::GpeBlockInfo) {
                 let word = (gpe_num / 64) as usize;
                 let bit_pos = gpe_num % 64;
                 PENDING_GPES[word].fetch_or(1 << bit_pos, Ordering::Release);
+                // gpe_count, from acpi_ev_gpe_dispatch.
+                narf_acpi::events::gpe_count(gpe_num);
             }
         }
     }
+    found
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn record_gpe_bits_irq(_block: narf_acpi::GpeBlockInfo) {}
+fn record_gpe_bits_irq(_block: narf_acpi::GpeBlockInfo) -> bool {
+    false
+}
 
 // ── Non-IRQ (task-context) PM1 / GPE handling ──────────────────────
 //
@@ -806,14 +815,16 @@ impl AcpiEc {
 pub fn dispatch_sci() {
     SCI_FIRES.fetch_add(1, Ordering::Release);
     // Record + W1C-clear PM1 fixed events.
-    record_pm1_irq();
+    let mut handled = record_pm1_irq();
     // Record + W1C-clear GPE block bits.
     if let Some(b) = narf_acpi::gpe0_block() {
-        record_gpe_bits_irq(b);
+        handled |= record_gpe_bits_irq(b);
     }
     if let Some(b) = narf_acpi::gpe1_block() {
-        record_gpe_bits_irq(b);
+        handled |= record_gpe_bits_irq(b);
     }
+    // acpi_irq: acpi_irq_handled / acpi_irq_not_handled.
+    narf_acpi::events::sci_count(handled);
     // Wake the drain task. `clone()` on the Option<Waker> calls
     // the vtable `clone_raw` which increments the Arc refcount —
     // no heap allocation. `wake_by_ref` is an atomic store.
@@ -958,6 +969,16 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
                 return;
             }
         };
+        // acpi_irq_stats_init runs as the SCI handler is installed; the
+        // drain task is the button and RTC events' handler.
+        narf_acpi::events::irq_stats_init();
+        for event in [
+            narf_acpi::events::ACPI_EVENT_POWER_BUTTON,
+            narf_acpi::events::ACPI_EVENT_SLEEP_BUTTON,
+            narf_acpi::events::ACPI_EVENT_RTC,
+        ] {
+            narf_acpi::events::install_fixed_event_handler(event);
+        }
         narf_interrupts::install_handler(vector, dispatch_sci);
 
         // Route the GSI through the IOAPIC owning it. Dest = BSP
@@ -993,6 +1014,7 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         // AML evaluation, notify() calls, and format! happen here in
         // task context (AllocContext::Sleepable is valid).
         narf_scheduler::spawn(sci_drain_task());
+        crate::acpi_interrupts::publish();
     }
 }
 

@@ -32,6 +32,7 @@ extern crate alloc;
 pub mod ac_adapter;
 pub mod battery;
 pub mod buttons;
+pub mod events;
 pub mod fan;
 pub mod gpe_wake;
 pub mod ioapic;

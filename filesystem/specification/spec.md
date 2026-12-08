@@ -378,8 +378,19 @@ the mapped window). `tables/data/{BERT,CCEL}` are the BERT error region and the
 CCEL log area; `tables/dynamic/` stays empty (NARF loads no tables at run
 time); `pm_profile` is the FADT `preferred_profile` ("%d\n", 0 for a FADT of
 at most 132 bytes). The source is kept and republished by the `acpi-tables`
-provider. `acpi/interrupts/` is not published: NARF keeps no per-GPE or SCI
-counters to report.
+provider. `/sys/firmware/acpi/interrupts/` is published by
+`narf_drivers_platform::acpi_interrupts` once the SCI handler is installed
+(`acpi_irq_stats_init`): `gpe%02X` per FADT GPE, `ff_pmtimer`,
+`ff_gbl_lock`, `ff_pwr_btn`, `ff_slp_btn`, `ff_rt_clk`, `gpe_all`, `sci`,
+`sci_not` and `error`, all 0644. A read is `counter_show`'s `%8u` count of
+`narf_acpi::events`, and for a GPE or fixed event its `  EN`, ` STS`,
+dispatch-state (`invalid` without a handler or method or `_PRW` notify list,
+`enabled`, `wake_enabled`, `disabled`) and `masked` / `unmasked` columns; a
+GPE outside NARF's byte-port blocks reads -ENXIO. Writes follow
+`counter_set`: `disable` / `enable` / `clear`, `mask` / `unmask` (GPEs), a
+`kstrtoul` number sets the count, writing `sci` clears every counter, and
+anything else, an event without a handler, or a write to `gpe_all`,
+`sci_not` or `error` is -EINVAL.
 
 The built-in `firmware` provider publishes the boot-handoff firmware views.
 On x86_64, `/sys/firmware/memmap/<N>/{start,end,type}` is

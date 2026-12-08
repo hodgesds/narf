@@ -64,6 +64,31 @@ ACPI status (`clear_acpi_status`: PM1 `PM1_STS_ALL_FIXED` and every GPE),
 enables the wake GPEs only, then writes PM1 control twice (SLP_TYP, then
 SLP_TYP | SLP_EN), as ACPICA does before a sleep state.
 
+`acpi_mask_gpe(number, masked)` is ACPICA's `mask_for_run`: masking clears
+the enable bit, and while masked no run-time path (`enable_gpe`,
+`acpi_enable_gpe`, `acpi_disable_gpe`, lease claim / release,
+`enable_all_runtime_gpes`) writes it, so a claim reads back disabled;
+unmasking sets it again when the GPE has a run-time enable. A second mask or
+unmask is `Stale` (`AE_BAD_PARAMETER`). The SCI handler leaves a masked GPE
+whose enable bit is off latched (`masked_and_disabled_irq`, atomics and one
+port read). `drop_runtime_reference(number)` drops an `acpi_enable_gpe`
+reference, else `enable_gpe`'s run-time enable, as ACPICA's single
+`runtime_count`. `acpi_clear_gpe` W1C-clears the status bit. `gpe_status`
+returns the `ACPI_EVENT_FLAG_*` of `acpi_hw_get_gpe_status` except
+`HAS_HANDLER`, `None` outside every valid block.
+
+`narf_acpi::events` holds the `/sys/firmware/acpi/interrupts` counters
+(`u32` atomics: per GPE below `num_gpes`, per fixed event, `gpe_all`, SCIs
+handled / not handled, `error`), `num_gpes` fixed by `irq_stats_init` from
+the FADT blocks (`acpi_ev_gpe_initialize`: `length / 2 * 8` each, GPE1
+ignored when it overlaps GPE0), the fixed-event handler bits, and the five
+PM1 fixed events: `fixed_event_status` (`acpi_get_event_status`),
+`set_fixed_event_enabled` with readback, `clear_fixed_event`, and
+`fixed_event_detect_irq`, the SCI's pass — it counts and clears each event
+that fired and disables one without a handler. Power / sleep button and RTC
+fire on their status bit alone, as NARF's SCI always handled them; the
+timer and global lock need status and enable, as in ACPICA.
+
 ## 4. Invariants
 
 One wake lease owns a GPE at a time. Register read/modify/write preserves

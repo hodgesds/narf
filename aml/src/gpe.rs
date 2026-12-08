@@ -205,6 +205,15 @@ pub fn dispatch(gpe_num: u32) -> bool {
     false
 }
 
+/// Whether `gpe_num` has a native handler or a `_Lxx` / `_Exx` method
+/// (ACPICA dispatch type `HANDLER` or `METHOD`).
+pub fn has_handler(gpe_num: u32) -> bool {
+    HANDLERS
+        .lock()
+        .iter()
+        .any(|h| h.gpe_num == gpe_num && (h.native.is_some() || h.aml_path.is_some()))
+}
+
 /// Return the total number of registered handlers (AML + native).
 pub fn handler_count() -> usize {
     HANDLERS.lock().len()
