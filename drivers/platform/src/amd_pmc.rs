@@ -579,6 +579,17 @@ impl narf_power::lps0::Handler for Lps0Hooks {
             if let Err(error) = hint {
                 log(format_args!("resume failed: {error:?}"));
             }
+            // amd_pmc_validate_deepest: the S0i3 residency, or 0 when the
+            // last suspend missed the deepest state.
+            if let Some(m) = deepest {
+                narf_power::suspend_stats::pm_report_hw_sleep_time(
+                    if m.s0i3_last_entry_status != 0 {
+                        m.timein_s0i3_lastcapture
+                    } else {
+                        0
+                    },
+                );
+            }
             match deepest {
                 Some(m) if m.s0i3_last_entry_status == 0 => {
                     log(format_args!("Last suspend didn't reach deepest state"));
@@ -659,6 +670,8 @@ pub fn init() -> Result<(), PmcError> {
     BOUND.store(true, Ordering::Release);
     narf_power::lps0::register(&HOOKS);
     debugfs::register(info.scratch.is_some());
+    // amd_pmc_probe: the residency counter is 64 bits wide.
+    narf_power::suspend_stats::pm_report_max_hw_sleep(u64::MAX);
     log(format_args!(
         "root {:#06x}, mailbox at {phys:#x}, OS hint {:#x}",
         root.id.device, info.os_hint

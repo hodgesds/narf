@@ -72,11 +72,12 @@ impl SleepState {
     /// Whether this state exists on the running platform right now.
     /// The trigger refuses unsupported states at write time with
     /// `EINVAL`, matching Linux (a state missing from the `show`
-    /// list cannot be written either).
+    /// list cannot be written either). `mem` exists when the variant
+    /// `/sys/power/mem_sleep` selects does ([`crate::mem_sleep`]).
     pub fn supported(self) -> bool {
         match self {
             SleepState::Freeze => crate::s2idle::s2idle_supported(),
-            SleepState::Mem => crate::suspend::s3_supported(),
+            SleepState::Mem => crate::mem_sleep::current().supported(),
             SleepState::Disk => crate::hibernate::available(),
         }
     }
@@ -114,8 +115,12 @@ pub fn sleep_request_hook_installed() -> bool {
     SLEEP_REQUEST_HOOK.load(Ordering::Acquire) != 0
 }
 
-/// Forward one parsed sleep request to the policy path.
+/// Forward one parsed sleep request to the policy path. A `mem` request
+/// is first resolved to the `/sys/power/mem_sleep` choice (Linux
+/// `state_store`: `state = mem_sleep_current`), so the consumer sees the
+/// state that will actually be entered.
 pub fn request_sleep(state: SleepState) -> Result<(), SleepRequestError> {
+    let state = crate::mem_sleep::resolve(state);
     let h = SLEEP_REQUEST_HOOK.load(Ordering::Acquire);
     if h == 0 {
         return Err(SleepRequestError::NoConsumer);

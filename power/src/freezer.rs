@@ -35,9 +35,28 @@ use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-/// `freeze_timeout_msecs`: how long [`freeze_processes`] waits for every
-/// task to reach a freeze point.
+/// `freeze_timeout_msecs`' boot value: how long [`freeze_processes`] waits
+/// for every task to reach a freeze point.
 pub const FREEZE_TIMEOUT_MS: u64 = 20_000;
+
+/// `freeze_timeout_msecs` (`kernel/power/process.c`), tunable through
+/// `/sys/power/pm_freeze_timeout`.
+static FREEZE_TIMEOUT_MSECS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(FREEZE_TIMEOUT_MS as u32);
+
+/// The current `freeze_timeout_msecs`.
+pub fn freeze_timeout_msecs() -> u32 {
+    FREEZE_TIMEOUT_MSECS.load(Ordering::Acquire)
+}
+
+/// Set `freeze_timeout_msecs` (`pm_freeze_timeout_store`).
+pub fn set_freeze_timeout_msecs(msecs: u32) {
+    FREEZE_TIMEOUT_MSECS.store(msecs, Ordering::Release);
+}
+
+fn freeze_timeout_ns() -> u64 {
+    u64::from(freeze_timeout_msecs()) * 1_000_000
+}
 
 /// What the freezer needs from the task runtime.
 #[derive(Clone, Copy, Debug)]
@@ -122,9 +141,9 @@ fn pass() -> Vec<u64> {
 }
 
 /// `freeze_processes`: freeze every user task, waiting up to
-/// [`FREEZE_TIMEOUT_MS`]. On a timeout it thaws them all again.
+/// [`freeze_timeout_msecs`]. On a timeout it thaws them all again.
 pub async fn freeze_processes() -> Result<(), FreezeError> {
-    freeze_processes_within(FREEZE_TIMEOUT_MS * 1_000_000).await
+    freeze_processes_within(freeze_timeout_ns()).await
 }
 
 /// [`freeze_processes`] with its timeout in nanoseconds.
@@ -144,10 +163,10 @@ pub async fn freeze_processes_within(timeout_ns: u64) -> Result<(), FreezeError>
 
 /// `freeze_kernel_threads`. NARF's kernel tasks are executor futures, not
 /// threads, and its freezable kernel work is `WQ_FREEZABLE` workqueue
-/// work: new work waits, and this waits up to [`FREEZE_TIMEOUT_MS`] for
-/// the running work to finish. On a timeout it thaws them again.
+/// work: new work waits, and this waits up to [`freeze_timeout_msecs`]
+/// for the running work to finish. On a timeout it thaws them again.
 pub async fn freeze_kernel_threads() -> Result<(), FreezeError> {
-    freeze_kernel_threads_within(FREEZE_TIMEOUT_MS * 1_000_000).await
+    freeze_kernel_threads_within(freeze_timeout_ns()).await
 }
 
 /// [`freeze_kernel_threads`] with its timeout in nanoseconds.

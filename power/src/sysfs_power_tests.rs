@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! `/sys/power` formats against Linux `kernel/power/{main,hibernate}.c`.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+
+use narf_filesystem::sysfs::Kobject;
+use narf_filesystem::FsError;
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::{bracketed, new_decode_dev, parse_resume_device, populate};
+use crate::mem_sleep::MemSleep;
+use crate::suspend_stats::{self, SuspendStep};
+
+fn fresh_power() -> Arc<Kobject> {
+    let power = Kobject::new_root("power");
+    populate(&power);
+    power
+}
+
+fn smoke_sysfs_power_bracketed_format() -> TestResult {
+    let two = bracketed([("s2idle", false), ("deep", true)].into_iter());
+    let one = bracketed([("s2idle", true)].into_iter());
+    let none = bracketed(core::iter::empty());
+    if two != "s2idle [deep]\n" || one != "[s2idle]\n" || !none.is_empty() {
+        return TestResult::Fail("bracketed list differs from mem_sleep_show / disk_show");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("power/sysfs_power", smoke_sysfs_power_bracketed_format);
+
+fn smoke_sysfs_power_mem_sleep_selects_mem() -> TestResult {
+    use crate::sleep_request::SleepState;
+    crate::mem_sleep::__reset_for_test();
+    let power = fresh_power();
+    let r = (|| {
+        let offered: alloc::vec::Vec<MemSleep> = MemSleep::ALL
+            .into_iter()
+            .filter(|s| s.supported())
+            .collect();
+        let current = crate::mem_sleep::current();
+        let mut expected = String::new();
+        for s in &offered {
+            if *s == current {
+                expected.push_str(&alloc::format!("[{}] ", s.label()));
+            } else {
+                expected.push_str(&alloc::format!("{} ", s.label()));
+            }
+        }
+        if expected.pop().is_some() {
+            expected.push('\n');
+        }
+        if power.attr_show("mem_sleep") != Some(expected) {
+            return Err("mem_sleep show does not list the offered variants");
+        }
+        if power.attr_store("mem_sleep", b"shallow") != Some(Err(FsError::InvalidData))
+            || power.attr_store("mem_sleep", b"bogus\n") != Some(Err(FsError::InvalidData))
+            || power.attr_store("mem_sleep", b"deep ") != Some(Err(FsError::InvalidData))
+        {
+            return Err("an unknown mem_sleep label must be EINVAL");
+        }
+        for s in MemSleep::ALL {
+            let mut write = alloc::vec::Vec::from(s.label().as_bytes());
+            write.push(b'\n');
+            let stored = power.attr_store("mem_sleep", &write);
+            if !s.supported() {
+                if stored != Some(Err(FsError::InvalidData)) {
+                    return Err("an unoffered variant must be EINVAL");
+                }
+                continue;
+            }
+            if stored != Some(Ok(())) || crate::mem_sleep::current() != s {
+                return Err("an offered variant did not become mem_sleep_current");
+            }
+            if !power
+                .attr_show("mem_sleep")
+                .is_some_and(|text| text.contains(&alloc::format!("[{}]", s.label())))
+            {
+                return Err("the chosen variant is not bracketed");
+            }
+            if crate::mem_sleep::resolve(SleepState::Mem) != s.target()
+                || crate::mem_sleep::resolve(SleepState::Freeze) != SleepState::Freeze
+            {
+                return Err("mem must resolve to the chosen variant");
+            }
+        }
+        Ok(())
+    })();
+    crate::mem_sleep::__reset_for_test();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/sysfs_power", smoke_sysfs_power_mem_sleep_selects_mem);
+
+fn smoke_sysfs_power_disk_modes() -> TestResult {
+    use crate::system::HibernationMode;
+    crate::system::__reset_hibernation_mode_for_test();
+    let power = fresh_power();
+    let r = (|| {
+        if !crate::hibernate::available() {
+            if power.attr_show("disk").as_deref() != Some("[disabled]\n") {
+                return Err("disk must read [disabled] without hibernation");
+            }
+            if power.attr_store("disk", b"shutdown") != Some(Err(FsError::OperationNotPermitted)) {
+                return Err("a disk write without hibernation must be EPERM");
+            }
+            return Ok(());
+        }
+        let platform = crate::system::hibernation_platform_available();
+        let default = crate::system::default_hibernation_mode();
+        let label = |m: HibernationMode| {
+            if m == default {
+                alloc::format!("[{}]", m.label())
+            } else {
+                String::from(m.label())
+            }
+        };
+        let mut expected = String::new();
+        if platform {
+            expected.push_str(&label(HibernationMode::Platform));
+            expected.push(' ');
+        }
+        expected.push_str(&label(HibernationMode::Shutdown));
+        expected.push(' ');
+        expected.push_str(&label(HibernationMode::Reboot));
+        expected.push('\n');
+        if power.attr_show("disk") != Some(expected) {
+            return Err("disk show differs from disk_show");
+        }
+        if power.attr_store("disk", b"reboot\n") != Some(Ok(()))
+            || crate::system::current_hibernation_mode() != HibernationMode::Reboot
+            || !power
+                .attr_show("disk")
+                .is_some_and(|t| t.contains("[reboot]"))
+        {
+            return Err("disk=reboot must select HIBERNATION_REBOOT");
+        }
+        for bad in [
+            &b"suspend"[..],
+            &b"test_resume"[..],
+            &b"bogus"[..],
+            &b"shutdown "[..],
+        ] {
+            if power.attr_store("disk", bad) != Some(Err(FsError::InvalidData)) {
+                return Err("an unoffered hibernation mode must be EINVAL");
+            }
+        }
+        let platform_write = power.attr_store("disk", b"platform");
+        if platform != (platform_write == Some(Ok(()))) {
+            return Err("disk=platform must follow hibernation_ops");
+        }
+        Ok(())
+    })();
+    crate::system::__reset_hibernation_mode_for_test();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/sysfs_power", smoke_sysfs_power_disk_modes);
+
+fn smoke_sysfs_power_resume_device_and_offset() -> TestResult {
+    super::__reset_for_test();
+    let power = fresh_power();
+    let r = (|| {
+        // The parse rules hold regardless of hibernation support.
+        if parse_resume_device("8:2") != Ok((8, 2))
+            || parse_resume_device("259:1:4096") != Ok((259, 1))
+            || parse_resume_device("803") != Ok((8, 3))
+            || parse_resume_device("0x12345678") != Ok((0x456, 0x12378))
+            || parse_resume_device("") != Ok((0, 0))
+            || parse_resume_device("4096:0") != Err(FsError::InvalidData)
+            || parse_resume_device("8:2x") != Err(FsError::InvalidData)
+            || parse_resume_device("/dev/nope") != Err(FsError::InvalidData)
+        {
+            return Err("resume parsing differs from resume_store");
+        }
+        if new_decode_dev(0x12345678) != (0x456, 0x12378) || new_decode_dev(0x803) != (8, 3) {
+            return Err("new_decode_dev differs from Linux");
+        }
+        let shown = power.attr_show("resume").ok_or("resume missing")?;
+        let (major, minor) = super::resume_device();
+        if shown != alloc::format!("{major}:{minor}\n") {
+            return Err("resume must show MAJ:MIN");
+        }
+        if crate::hibernate::available() {
+            if power.attr_store("resume", b"8:2\n") != Some(Ok(()))
+                || power.attr_show("resume").as_deref() != Some("8:2\n")
+            {
+                return Err("a MAJ:MIN write must become the resume device");
+            }
+            if power.attr_store("resume", b"8:2x") != Some(Err(FsError::InvalidData)) {
+                return Err("a malformed resume device must be EINVAL");
+            }
+        } else if power.attr_store("resume", b"garbage") != Some(Ok(())) {
+            return Err("without hibernation a resume write is accepted and ignored");
+        }
+        if power.attr_store("resume_offset", b"0x1000\n") != Some(Ok(()))
+            || power.attr_show("resume_offset").as_deref() != Some("4096\n")
+            || power.attr_store("resume_offset", b"12x") != Some(Err(FsError::InvalidData))
+            || power.attr_show("resume_offset").as_deref() != Some("4096\n")
+        {
+            return Err("resume_offset differs from resume_offset_store/show");
+        }
+        Ok(())
+    })();
+    super::__reset_for_test();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_resume_device_and_offset
+);
+
+fn smoke_sysfs_power_wakeup_count_round_trip() -> TestResult {
+    let power = fresh_power();
+    let was_armed = narf_bus::wakeup::events_check_enabled();
+    let r = (|| {
+        let shown = power
+            .attr_show("wakeup_count")
+            .ok_or("wakeup_count missing")?;
+        let count: u32 = shown
+            .strip_suffix('\n')
+            .and_then(|n| n.parse().ok())
+            .ok_or("wakeup_count must be %u\\n")?;
+        let (_, idle) = narf_bus::wakeup_count::pm_get_wakeup_count();
+        if power.attr_store("wakeup_count", b"x") != Some(Err(FsError::InvalidData)) {
+            return Err("a non-number must be EINVAL");
+        }
+        let stale = alloc::format!("{}\n", count.wrapping_add(1) & 0xffff);
+        if power.attr_store("wakeup_count", stale.as_bytes()) != Some(Err(FsError::InvalidData)) {
+            return Err("a stale count must be EINVAL");
+        }
+        if idle && power.attr_store("wakeup_count", shown.as_bytes()) != Some(Ok(())) {
+            return Err("the count just read must be accepted");
+        }
+        Ok(())
+    })();
+    narf_bus::wakeup::set_events_check_enabled(was_armed);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_wakeup_count_round_trip
+);
+
+fn smoke_sysfs_power_freeze_timeout_and_wakeup_irq() -> TestResult {
+    let power = fresh_power();
+    let saved = crate::freezer::freeze_timeout_msecs();
+    let r = (|| {
+        if power.attr_show("pm_freeze_timeout") != Some(alloc::format!("{saved}\n")) {
+            return Err("pm_freeze_timeout must show freeze_timeout_msecs");
+        }
+        if power.attr_store("pm_freeze_timeout", b"5000\n") != Some(Ok(()))
+            || crate::freezer::freeze_timeout_msecs() != 5000
+            || power.attr_store("pm_freeze_timeout", b"-1") != Some(Err(FsError::InvalidData))
+            || power.attr_store("pm_freeze_timeout", b"0x10") != Some(Err(FsError::InvalidData))
+        {
+            return Err("pm_freeze_timeout store differs from kstrtoul(buf, 10)");
+        }
+        match (
+            narf_interrupts::wake::last_wakeup(),
+            power.attr_show_result("pm_wakeup_irq"),
+        ) {
+            (Some(irq), Ok(text)) if irq != 0 && text == alloc::format!("{irq}\n") => Ok(()),
+            (None, Err(FsError::NoData)) | (Some(0), Err(FsError::NoData)) => Ok(()),
+            _ => Err("pm_wakeup_irq must be the wake IRQ or ENODATA"),
+        }
+    })();
+    crate::freezer::set_freeze_timeout_msecs(saved);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/sysfs_power",
+    smoke_sysfs_power_freeze_timeout_and_wakeup_irq
+);
+
+fn smoke_sysfs_power_suspend_stats_formats() -> TestResult {
+    let saved = suspend_stats::snapshot();
+    suspend_stats::__reset_for_test();
+    let power = fresh_power();
+    let r = (|| {
+        let stats = power
+            .get_child("suspend_stats")
+            .ok_or("suspend_stats missing")?;
+        let show = |name: &str| stats.attr_show(name);
+        if show("success").as_deref() != Some("0\n")
+            || show("fail").as_deref() != Some("0\n")
+            || show("failed_suspend_noirq").as_deref() != Some("0\n")
+            || show("last_failed_dev").as_deref() != Some("\n")
+            || show("last_failed_errno").as_deref() != Some("0\n")
+            || show("last_failed_step").as_deref() != Some("\n")
+        {
+            return Err("fresh suspend_stats differ from Linux's zeroed struct");
+        }
+        suspend_stats::record_suspend(Ok(()));
+        suspend_stats::dpm_save_failed_dev("0000:00:1f.0-with-a-name-longer-than-39-bytes");
+        suspend_stats::dpm_save_failed_step(SuspendStep::SuspendLate);
+        suspend_stats::record_suspend(Err(crate::suspend::SuspendError::Aborted));
+        suspend_stats::dpm_save_failed_dev("nvme0");
+        suspend_stats::dpm_save_failed_step(SuspendStep::Prepare);
+        suspend_stats::dpm_save_errno(-5);
+        if show("success").as_deref() != Some("1\n")
+            || show("fail").as_deref() != Some("2\n")
+            || show("failed_suspend_late").as_deref() != Some("1\n")
+            || show("failed_prepare").as_deref() != Some("1\n")
+            || show("last_failed_dev").as_deref() != Some("nvme0\n")
+            || show("last_failed_errno").as_deref() != Some("-5\n")
+            || show("last_failed_step").as_deref() != Some("prepare\n")
+        {
+            return Err("recorded failures differ from the suspend_stats shows");
+        }
+        // The ring keeps REC_FAILED_NUM entries; the truncated name is 39 bytes.
+        if suspend_stats::snapshot().last_failed_errno() != -5 {
+            return Err("last_failed_errno must be the newest errno");
+        }
+        suspend_stats::dpm_save_failed_dev("x");
+        suspend_stats::dpm_save_failed_dev("0000:00:1f.0-with-a-name-longer-than-39-bytes");
+        if show("last_failed_dev").as_deref() != Some("0000:00:1f.0-with-a-name-longer-than-39\n") {
+            return Err("failed_devs keep strscpy's 39 bytes");
+        }
+        let hw = super::hw_sleep_visible();
+        if stats.has_attr("last_hw_sleep") != hw || stats.has_attr("max_hw_sleep") != hw {
+            return Err("hw sleep attrs must follow ACPI_FADT_LOW_POWER_S0");
+        }
+        suspend_stats::pm_report_max_hw_sleep(u64::MAX);
+        suspend_stats::pm_report_hw_sleep_time(1500);
+        suspend_stats::pm_report_hw_sleep_time(2500);
+        if hw
+            && (show("last_hw_sleep").as_deref() != Some("2500\n")
+                || show("total_hw_sleep").as_deref() != Some("4000\n")
+                || show("max_hw_sleep").as_deref() != Some("18446744073709551615\n"))
+        {
+            return Err("hw sleep times differ from pm_report_hw_sleep_time");
+        }
+        Ok(())
+    })();
+    suspend_stats::__restore_for_test(saved);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("power/sysfs_power", smoke_sysfs_power_suspend_stats_formats);

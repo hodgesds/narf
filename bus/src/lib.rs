@@ -73,6 +73,7 @@ pub mod sriov;
 pub mod vmd_domain;
 pub mod vmd_irq;
 pub mod wakeup;
+pub mod wakeup_count;
 
 pub use acpi_notify::{AcpiNotify, NotifyEvent, NotifyKind};
 

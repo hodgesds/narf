@@ -205,7 +205,7 @@ fn snapshot_and_write(
     // `platform_begin` (`acpi_hibernation_begin`): with the ACPI platform
     // ops (HIBERNATION_PLATFORM), S4 is the ACPI target from the freeze
     // until `platform_end` after the thaw.
-    let mode = crate::system::default_hibernation_mode();
+    let mode = crate::system::current_hibernation_mode();
     let platform = mode == crate::system::HibernationMode::Platform;
     let acpi = platform.then(|| {
         crate::acpi_device_pm::AcpiPmTransition::begin(crate::acpi_device_pm::ACPI_STATE_S4)

@@ -774,6 +774,32 @@ not a wake source). With no composition installed the store keeps
 its fail-closed shape: a supported state's write is refused
 `ENODEV`, never silently dropped.
 
+The rest of `/sys/power` (`sysfs_power::populate`, hooked from
+`populate_power_state`) follows `kernel/power/{main,hibernate}.c` byte for
+byte: `mem_sleep` (`s2idle [deep]`, only the offered variants; `mem` in
+`state` and in `request_sleep` resolves to the choice, `mem_sleep::resolve`;
+default `mem_sleep_default=`, else `deep` with S3 unless FADT LOW_POWER_S0
+and an attached LPS0 device), `disk` (`platform` with `\_S4`, `shutdown`,
+`reboot`; `[disabled]` / `EPERM` without hibernation;
+`system::current_hibernation_mode` drives the S4 power-down), `resume` /
+`resume_offset` (from `narf.resume=` / `narf.resume_offset=`; writes are
+recorded, no post-boot restore runs), `wakeup_count`
+(`narf_bus::wakeup_count`: a stale count or an event in progress is
+`EINVAL`; an armed check aborts the next suspend before the device fan-out
+with `-EBUSY`, step `suspend`), `pm_freeze_timeout`
+(`freezer::freeze_timeout_msecs`), `pm_wakeup_irq` (`ENODATA` without a
+wake IRQ) and `suspend_stats/` (`suspend_stats`: success/fail per suspend
+entry, failed device/step from the prepare bracket and every device-PM
+phase, hw sleep from AMD PMC's S0i3 residency, visible with FADT
+LOW_POWER_S0). Not offered for want of backing: `image_size`,
+`reserved_size`, `pm_async`, `sync_on_suspend`, `pm_test`.
+
+```rust
+pub fn mem_sleep::current() -> MemSleep;  pub fn mem_sleep::set(MemSleep) -> Result<(), ()>;
+pub fn suspend_stats::pm_report_hw_sleep_time(us: u64);  pub fn suspend_stats::pm_report_max_hw_sleep(us: u64);
+pub fn narf_bus::wakeup_count::{pm_get_wakeup_count, pm_save_wakeup_count, pm_wakeup_pending};
+```
+
 #### Suspend image and key custody (suspend service, S4)
 
 The S4 image machinery of the power-suspend security design
@@ -1822,7 +1848,9 @@ power-off ever runs in the notifying (IRQ / SCI subscriber) context.
 #### 3.6.0a Hibernation power-down (S4 entry)
 
 ```rust
-pub enum HibernationMode { Platform, Shutdown }             // hibernation_mode, /sys/power/disk
+pub enum HibernationMode { Platform, Shutdown, Reboot }     // hibernation_mode, /sys/power/disk
+pub fn current_hibernation_mode() -> HibernationMode;       // the /sys/power/disk choice, else the default
+pub fn set_hibernation_mode(mode: HibernationMode) -> Result<(), ()>; // Platform needs \_S4
 pub fn hibernation_mode(s4: Option<(u8, u8)>) -> HibernationMode;
 pub fn default_hibernation_mode() -> HibernationMode;       // narf_aml::evaluate_s4()
 pub fn hibernation_power_down(mode: HibernationMode) -> !;  // power_down()

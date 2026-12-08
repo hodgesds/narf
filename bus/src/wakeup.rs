@@ -212,7 +212,11 @@ pub fn device_wakeup_disable(
     }
     update(cap, device, |f| {
         if f.can_wakeup {
-            // device_wakeup_detach + wakeup_source_unregister.
+            // device_wakeup_detach + wakeup_source_unregister, whose
+            // wakeup_source_destroy relaxes an active source first.
+            if f.stats.active {
+                f.stats.deactivate(now_ns());
+            }
             f.wakeup = false;
             f.stats = WakeupStats::default();
             if let Some(id) = f.ws_id.take() {
@@ -298,6 +302,8 @@ impl WakeupStats {
             return;
         }
         self.active = false;
+        // wakeup_source_deactivate: one more registered event.
+        crate::wakeup_count::note_registered();
         let duration = now.saturating_sub(self.last_time_ns);
         self.total_time_ns += duration;
         self.max_time_ns = self.max_time_ns.max(duration);
@@ -326,6 +332,24 @@ pub fn set_events_check_enabled(enabled: bool) {
 
 fn now_ns() -> u64 {
     narf_time::wall::monotonic_ns()
+}
+
+/// `events_check_enabled`.
+pub fn events_check_enabled() -> bool {
+    EVENTS_CHECK_ENABLED.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// The number of attached sources still active (the in-progress half of
+/// `combined_event_count`), after evaluating every expired timer.
+pub(crate) fn active_sources() -> u32 {
+    let now = now_ns();
+    let mut table = TABLE.lock();
+    let mut active = 0;
+    for (_, flags) in table.iter_mut().filter(|(_, f)| f.wakeup) {
+        flags.stats.expire(now);
+        active += u32::from(flags.stats.active);
+    }
+    active
 }
 
 /// `pm_wakeup_event(dev, msec)` (`pm_wakeup_dev_event(dev, msec, false)` →
