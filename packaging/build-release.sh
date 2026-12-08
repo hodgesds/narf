@@ -405,6 +405,11 @@ BuildArch: $rpm_arch
 Requires: coreutils, grep, sed, util-linux, python3
 Suggests: grub2-tools, sbctl
 
+# The payload is prebuilt files, not compiled sources, so there is
+# nothing for the automatic -debuginfo/-debugsource subpackages to
+# list; without this, rpmbuild fails on the empty debugsource list.
+%global debug_package %{nil}
+
 %description
 NARF is an async-first framekernel with hardware-isolated domains.
 
