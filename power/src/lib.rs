@@ -34,6 +34,7 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
 pub mod freezer;
@@ -202,6 +203,12 @@ extern "C" fn s3_resume_hook_entry() {
 
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    // `devfreq_init` + the built-in governors (`subsys_initcall`s):
+    // `/sys/class/devfreq` and `devfreq/devfreq_summary`.
+    narf_init::register(Stage::Subsys, "devfreq", || {
+        devfreq::init();
+        InitResult::Ok
+    });
     narf_init::register(Stage::PostCore, "cpu-idle", || {
         narf_power_core::init();
         let authority = bootstrap_idle_governor_authority();
