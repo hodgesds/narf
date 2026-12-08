@@ -211,6 +211,11 @@ pub fn register_initcalls() {
         devfreq::init();
         InitResult::Ok
     });
+    // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
+    narf_init::register(Stage::Late, "suspend-stats-debugfs", || {
+        suspend_stats::debugfs::register();
+        InitResult::Ok
+    });
     narf_init::register(Stage::PostCore, "cpu-idle", || {
         narf_power_core::init();
         let authority = bootstrap_idle_governor_authority();

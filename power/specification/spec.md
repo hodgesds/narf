@@ -935,7 +935,8 @@ armed check aborts the next suspend before the device fan-out with
 wake IRQ) and `suspend_stats/` (`suspend_stats`: success/fail per suspend
 entry, failed device/step from the prepare bracket and every device-PM
 phase, hw sleep from AMD PMC's S0i3 residency, visible with FADT
-LOW_POWER_S0), `image_size` / `reserved_size` (`%lu`; defaults two fifths
+LOW_POWER_S0; the same record is `suspend_stats_show`'s
+`/sys/kernel/debug/suspend_stats`), `image_size` / `reserved_size` (`%lu`; defaults two fifths
 of `MemTotal` and 1 MiB; `hibernate::snapshot::preallocate` shrinks every
 registered shrinker until the image fits `max_size` — half of the memory
 less `PAGES_FOR_IO` and twice the reserve — and on towards `image_size`, not
