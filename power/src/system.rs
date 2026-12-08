@@ -232,15 +232,36 @@ pub enum HibernationMode {
     /// `HIBERNATION_REBOOT`: a restart (`kernel_restart`) with the devices
     /// thawed, as `Shutdown` but rebooting.
     Reboot,
+    /// `HIBERNATION_SUSPEND`: suspend to RAM (`mem_sleep_current`) with the
+    /// image on disk (`suspend_devices_and_enter`); a wake resumes from RAM
+    /// and the image is dropped, a failed suspend powers down as
+    /// `Platform` (with `hibernation_ops`) or `Shutdown`, which then stays
+    /// the mode.
+    Suspend,
+    /// `HIBERNATION_TEST_RESUME`: write the image, then read it back and
+    /// restore it at once, without a power-off (`snapshot_test`:
+    /// `swsusp_check` + `load_image_and_restore`).
+    TestResume,
 }
 
 impl HibernationMode {
+    /// Every mode, in `hibernation_modes[]` order.
+    pub const ALL: [HibernationMode; 5] = [
+        HibernationMode::Platform,
+        HibernationMode::Shutdown,
+        HibernationMode::Reboot,
+        HibernationMode::Suspend,
+        HibernationMode::TestResume,
+    ];
+
     /// The `hibernation_modes[]` label (`/sys/power/disk`).
     pub fn label(self) -> &'static str {
         match self {
             HibernationMode::Platform => "platform",
             HibernationMode::Shutdown => "shutdown",
             HibernationMode::Reboot => "reboot",
+            HibernationMode::Suspend => "suspend",
+            HibernationMode::TestResume => "test_resume",
         }
     }
 }
@@ -262,6 +283,8 @@ pub fn current_hibernation_mode() -> HibernationMode {
         1 if hibernation_platform_available() => HibernationMode::Platform,
         2 => HibernationMode::Shutdown,
         3 => HibernationMode::Reboot,
+        4 => HibernationMode::Suspend,
+        5 => HibernationMode::TestResume,
         _ => default_hibernation_mode(),
     }
 }
@@ -274,6 +297,8 @@ pub fn set_hibernation_mode(mode: HibernationMode) -> Result<(), ()> {
         HibernationMode::Platform => 1,
         HibernationMode::Shutdown => 2,
         HibernationMode::Reboot => 3,
+        HibernationMode::Suspend => 4,
+        HibernationMode::TestResume => 5,
     };
     HIBERNATION_MODE.store(raw, Ordering::Release);
     Ok(())
@@ -323,6 +348,9 @@ pub fn hibernation_runs_poweroff(mode: HibernationMode) -> bool {
 ///   callbacks (`pci_device_shutdown`) on the thawed devices.
 /// - **Reboot:** [`reboot`] (`kernel_restart`), with the same device
 ///   shutdown.
+/// - **Suspend / TestResume** do not power down here: the hibernation
+///   suspends or restores instead, and a failed suspend comes back with
+///   the fallback mode. Either one that does arrive powers off.
 pub fn hibernation_power_down(mode: HibernationMode) -> ! {
     match mode {
         #[cfg(target_arch = "x86_64")]

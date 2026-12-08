@@ -14,7 +14,9 @@
 //! 4. With interrupts off, capture the CPU state and take the snapshot.
 //! 5. Thaw the devices to write the image, sealed under a TPM-enrolled
 //!    slot.
-//! 6. Run the devices' poweroff callbacks and power down.
+//! 6. Run the devices' poweroff callbacks and power down; or, by
+//!    `/sys/power/disk`, suspend to RAM with the image on disk (`suspend`),
+//!    or read the image back and restore it at once (`test_resume`).
 //!
 //! The restored image comes back through step 4. It runs the restore
 //! callbacks and thaws everything, and its caller sees `Ok(())`.
@@ -124,6 +126,9 @@ pub enum HibernateError {
     Snapshot(SnapshotError),
     Arch(ArchError),
     Seal(ServiceError),
+    /// `test_resume`: the image was written but reading it back and
+    /// restoring it did not happen.
+    TestResume(ResumeSkip),
 }
 
 /// A sleep claim released on every path out.
@@ -174,7 +179,7 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
     let result = if transition.succeeded() {
         match freezer::freeze_kernel_threads().await {
             Ok(()) => {
-                let result = snapshot_and_write(&file, tpm.as_ref());
+                let result = snapshot_and_write(cap, &file, tpm.as_ref());
                 freezer::thaw_kernel_threads();
                 result
             }
@@ -198,6 +203,7 @@ pub async fn hibernate(cap: &Cap<Power, Invoke>) -> Result<(), HibernateError> {
 /// the restored image (`Ok`) or when the hibernation failed (`Err`), with
 /// the devices running again either way.
 fn snapshot_and_write(
+    cap: &Cap<Power, Invoke>,
     file: &image_file::ImageFile,
     tpm: Option<&TpmAnchor>,
 ) -> Result<(), HibernateError> {
@@ -306,6 +312,50 @@ fn snapshot_and_write(
         return Err(e);
     }
     drop(prealloc);
+    let mut mode = mode;
+    let mut secondary = Some(secondary);
+    match mode {
+        // hibernate(): `snapshot_test` instead of `power_down()`.
+        crate::system::HibernationMode::TestResume => {
+            if let Some(secondary) = secondary.take() {
+                return test_resume(file, secondary);
+            }
+        }
+        // power_down(): `suspend_devices_and_enter(mem_sleep_current)` with
+        // the image on disk. Linux's `create_image` brought the secondary
+        // CPUs back after the snapshot; NARF keeps them stopped for the
+        // write, so they come back here, as an ordinary suspend has them.
+        crate::system::HibernationMode::Suspend => {
+            if let Some(secondary) = secondary.take() {
+                secondary.restart();
+            }
+            match suspend_after_image(cap) {
+                // `goto exit`: `swsusp_unmark`, which `hibernate` does for
+                // an `Ok` that is not the restored image.
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    // `hibernation_mode = hibernation_ops ? PLATFORM :
+                    // SHUTDOWN`, which stays the mode, and on to the
+                    // power-down with the valid image on disk.
+                    mode = if crate::system::hibernation_platform_available() {
+                        crate::system::HibernationMode::Platform
+                    } else {
+                        crate::system::HibernationMode::Shutdown
+                    };
+                    let _ = crate::system::set_hibernation_mode(mode);
+                    narf_console::write_str(&alloc::format!(
+                        "  hibernate: suspend after the image failed ({e:?}); powering down ({})\n",
+                        mode.label()
+                    ));
+                    // The power-down expects the boot CPU alone, as above.
+                    // Without a way to stop the others it still powers
+                    // down (`kernel_power_off` takes them down itself).
+                    secondary = Secondary::stop().ok();
+                }
+            }
+        }
+        _ => {}
+    }
     // `power_down()`. HIBERNATION_SHUTDOWN is `kernel_power_off`: the thawed
     // devices get their shutdown callbacks (`device_shutdown`), never
     // their poweroff ones. HIBERNATION_PLATFORM's `hibernation_platform_enter`
@@ -328,7 +378,9 @@ fn snapshot_and_write(
                 .iter()
                 .any(|o| o.result == Err(device_pm::DeviceSuspendError::Busy))
             {
-                secondary.restart();
+                if let Some(secondary) = secondary {
+                    secondary.restart();
+                }
                 // swsusp_unmark.
                 let _ = file.store().write_all(0, &[0u8; BLOCK as usize]);
                 let _ = file.store().flush();
@@ -338,6 +390,50 @@ fn snapshot_and_write(
         }
     }
     crate::system::hibernation_power_down(mode)
+}
+
+/// `power_down()`'s `HIBERNATION_SUSPEND` arm:
+/// `suspend_devices_and_enter(mem_sleep_current)`, `-ENOSYS`
+/// (`NotImplemented`) when the platform does not offer that state
+/// (`sleep_state_supported`). Runs inside the hibernation's claim on the
+/// sleep transition with the tasks still frozen, as Linux's does.
+fn suspend_after_image(cap: &Cap<Power, Invoke>) -> Result<(), suspend::SuspendError> {
+    let state = crate::mem_sleep::current();
+    let result = if !state.supported() {
+        Err(suspend::SuspendError::NotImplemented)
+    } else {
+        match state {
+            crate::mem_sleep::MemSleep::S2idle => {
+                crate::s2idle::s2idle_devices_and_enter_claimed(cap)
+            }
+            crate::mem_sleep::MemSleep::Deep => {
+                crate::suspend::suspend_devices_and_enter_claimed(cap)
+            }
+        }
+    };
+    // The suspend cores end at Idle; the hibernation still holds the
+    // transition until its claim drops.
+    suspend::set_phase(SuspendPhase::FreezingUserspace);
+    result
+}
+
+/// `hibernate()`'s `snapshot_test` (`HIBERNATION_TEST_RESUME`):
+/// `swsusp_check(false)` + `load_image_and_restore()` — the image just
+/// written is read back, verified and restored in this kernel, without a
+/// power-off. The restored image comes back through [`snapshot_and_write`]'s
+/// `Captured::Restored` arm, which restarts the CPUs `secondary` names and
+/// restores the devices. This returns only when the restore did not happen,
+/// with the devices running again.
+fn test_resume(file: &image_file::ImageFile, secondary: Secondary) -> Result<(), HibernateError> {
+    let skip = resume_from(&file.device, file.resume_offset(), true);
+    narf_console::write_str(&alloc::format!(
+        "  hibernate: test_resume did not restore the image: {skip:?}\n"
+    ));
+    secondary.restart();
+    // Not left behind for a later boot once the system has moved on.
+    let _ = file.store().write_all(0, &[0u8; BLOCK as usize]);
+    let _ = file.store().flush();
+    Err(HibernateError::TestResume(skip))
 }
 
 /// The secondary CPUs a hibernation or a resume stopped
@@ -495,12 +591,15 @@ pub fn software_resume() -> ResumeSkip {
         return ResumeSkip::NotConfigured;
     };
     let offset: u64 = args.parse_value("narf.resume_offset").unwrap_or(0);
-    let skip = resume_from(device, offset);
+    let skip = resume_from(device, offset, false);
     narf_console::write_str(&alloc::format!("  hibernate: no resume: {skip:?}\n"));
     skip
 }
 
-fn resume_from(device: &str, offset: u64) -> ResumeSkip {
+/// `load_image_and_restore` from `device` at block `offset`. `live` is the
+/// `test_resume` case: this kernel wrote the image, its secondary CPUs are
+/// already stopped and the hibernation restarts them.
+fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
     if !arch::SUPPORTED {
         return ResumeSkip::Arch(ArchError::NotImplemented);
     }
@@ -565,7 +664,14 @@ fn resume_from(device: &str, offset: u64) -> ResumeSkip {
     }
     // The boot kernel's own secondary CPUs must not run while the image
     // overwrites the memory their code is in.
-    let secondary = match Secondary::stop() {
+    let stopped = if live {
+        Ok(Secondary {
+            cpus: alloc::vec::Vec::new(),
+        })
+    } else {
+        Secondary::stop()
+    };
+    let secondary = match stopped {
         Ok(s) => s,
         Err(e) => {
             recover();

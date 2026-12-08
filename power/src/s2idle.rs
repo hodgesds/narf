@@ -462,6 +462,15 @@ pub fn __test_suspend_to_idle_bounded(
     }
 }
 
+/// `suspend_devices_and_enter(PM_SUSPEND_TO_IDLE)` for a caller that
+/// already holds the sleep transition (hibernation's `HIBERNATION_SUSPEND`
+/// power-down): the production park, no bound.
+pub(crate) fn s2idle_devices_and_enter_claimed(
+    cap: &Cap<Power, narf_capabilities::Invoke>,
+) -> Result<(), SuspendError> {
+    s2idle_after_claim(cap, None).0
+}
+
 /// The phase walk after the caller has claimed the transition.
 /// Mirrors `suspend::suspend_after_claim` up to the platform step;
 /// `max_halts` is `None` in production (park until a wake event).

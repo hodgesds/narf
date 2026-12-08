@@ -828,8 +828,14 @@ byte: `mem_sleep` (`s2idle [deep]`, only the offered variants; `mem` in
 `state` and in `request_sleep` resolves to the choice, `mem_sleep::resolve`;
 default `mem_sleep_default=`, else `deep` with S3 unless FADT LOW_POWER_S0
 and an attached LPS0 device), `disk` (`platform` with `\_S4`, `shutdown`,
-`reboot`; `[disabled]` / `EPERM` without hibernation;
-`system::current_hibernation_mode` drives the S4 power-down), `resume` /
+`reboot`, `suspend`, `test_resume`; `[disabled]` / `EPERM` without
+hibernation; `system::current_hibernation_mode` drives the S4 power-down:
+`suspend` restarts the secondary CPUs after the write and runs the
+`mem_sleep` suspend core inside the hibernation's claim, a wake drops the
+image and a failure powers down as `platform`/`shutdown`, which stays the
+mode; `test_resume` reads the written image back through the resume path
+(`resume_from` with the CPUs already stopped) and restores it without a
+power-off), `resume` /
 `resume_offset` (from `narf.resume=` / `narf.resume_offset=`; writes are
 recorded, no post-boot restore runs), `wakeup_count`
 (`narf_bus::wakeup_count`: a read waits while an event is in progress,

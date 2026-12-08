@@ -120,18 +120,13 @@ fn mem_sleep_store(data: &[u8]) -> Result<(), FsError> {
 
 // ── disk ───────────────────────────────────────────────────────────
 
-/// The modes `/sys/power/disk` offers, in `hibernation_modes[]` order.
-///
-/// LINUX-GAP: `suspend` (suspend after writing the image) and
-/// `test_resume` have no NARF path and are not offered.
+/// The modes `/sys/power/disk` offers, in `hibernation_modes[]` order:
+/// all of them (`CONFIG_SUSPEND` included), `platform` only with
+/// `hibernation_ops`.
 fn hibernation_modes() -> impl Iterator<Item = HibernationMode> {
-    [
-        HibernationMode::Platform,
-        HibernationMode::Shutdown,
-        HibernationMode::Reboot,
-    ]
-    .into_iter()
-    .filter(|m| *m != HibernationMode::Platform || crate::system::hibernation_platform_available())
+    HibernationMode::ALL.into_iter().filter(|m| {
+        *m != HibernationMode::Platform || crate::system::hibernation_platform_available()
+    })
 }
 
 /// `kernel/power/hibernate.c::disk_show`.
@@ -150,16 +145,10 @@ fn disk_store(data: &[u8]) -> Result<(), FsError> {
         return Err(FsError::OperationNotPermitted);
     }
     let label = first_line(data);
-    let mode = [
-        HibernationMode::Platform,
-        HibernationMode::Shutdown,
-        HibernationMode::Reboot,
-    ]
-    .into_iter()
-    .find(|m| m.label().as_bytes() == label)
-    // LINUX-GAP: `suspend` and `test_resume` (and anything unknown) are
-    // -EINVAL: NARF has no suspend-after-image or test-resume path.
-    .ok_or(FsError::InvalidData)?;
+    let mode = HibernationMode::ALL
+        .into_iter()
+        .find(|m| m.label().as_bytes() == label)
+        .ok_or(FsError::InvalidData)?;
     crate::system::set_hibernation_mode(mode).map_err(|()| FsError::InvalidData)
 }
 

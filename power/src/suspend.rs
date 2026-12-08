@@ -179,6 +179,16 @@ async fn suspend_async_entry(
     result
 }
 
+/// `suspend_devices_and_enter(PM_SUSPEND_MEM)` for a caller that already
+/// holds the sleep transition: hibernation's `power_down` in
+/// `HIBERNATION_SUSPEND` mode, with the image on disk. Leaves the phase at
+/// `Idle`, as the S3 core does on every edge.
+pub(crate) fn suspend_devices_and_enter_claimed(
+    cap: &Cap<Power, narf_capabilities::Invoke>,
+) -> Result<(), SuspendError> {
+    suspend_after_claim(cap)
+}
+
 /// The original interrupt-gated platform/device phase after the caller has
 /// claimed [`PHASE`].  Both public entry points reach this function; keeping
 /// the claim outside it prevents another synchronous caller from racing an

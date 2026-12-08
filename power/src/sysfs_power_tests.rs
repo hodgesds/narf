@@ -128,6 +128,10 @@ fn smoke_sysfs_power_disk_modes() -> TestResult {
         expected.push_str(&label(HibernationMode::Shutdown));
         expected.push(' ');
         expected.push_str(&label(HibernationMode::Reboot));
+        expected.push(' ');
+        expected.push_str(&label(HibernationMode::Suspend));
+        expected.push(' ');
+        expected.push_str(&label(HibernationMode::TestResume));
         expected.push('\n');
         if power.attr_show("disk") != Some(expected) {
             return Err("disk show differs from disk_show");
@@ -140,12 +144,18 @@ fn smoke_sysfs_power_disk_modes() -> TestResult {
         {
             return Err("disk=reboot must select HIBERNATION_REBOOT");
         }
-        for bad in [
-            &b"suspend"[..],
-            &b"test_resume"[..],
-            &b"bogus"[..],
-            &b"shutdown "[..],
+        for (write, mode, shown) in [
+            (&b"suspend\n"[..], HibernationMode::Suspend, "[suspend]"),
+            (&b"test_resume"[..], HibernationMode::TestResume, "[test_resume]"),
         ] {
+            if power.attr_store("disk", write) != Some(Ok(()))
+                || crate::system::current_hibernation_mode() != mode
+                || !power.attr_show("disk").is_some_and(|t| t.contains(shown))
+            {
+                return Err("disk=suspend / test_resume must select that mode");
+            }
+        }
+        for bad in [&b"bogus"[..], &b"shutdown "[..], &b"test"[..]] {
             if power.attr_store("disk", bad) != Some(Err(FsError::InvalidData)) {
                 return Err("an unoffered hibernation mode must be EINVAL");
             }
