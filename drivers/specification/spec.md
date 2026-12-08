@@ -516,8 +516,14 @@ there is no adapter at all.
 heartbeat every interval until a call fails. A BIOS with function 16 gets
 the v2 load heartbeat.
 
-**Locking.** Mailbox batches hold the mailbox lock. No AML method runs
-under it, and AML is evaluated with no lock held.
+**Locking.** Mailbox batches hold the mailbox mutex (`dev->lock`); no
+interrupt-masking lock spans a mailbox wait. No AML method runs under it,
+and AML is evaluated with no lock held. A `platform_profile` write runs
+its batch in the system call, sleeping in the waits. The AC notify (inside
+the SCI drain task's poll) and a profile change from a task poll (HP's
+Fn-P cycle) cannot sleep, so their SMU push goes to a coalescing stackful
+worker. The worker reads the profile and the power source when it runs.
+The probe takes the mutex uncontended.
 
 **Deviations from Linux.**
 

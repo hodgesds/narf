@@ -27,6 +27,16 @@
 //! Also ported: `OS_POWER_SLIDER_UPDATE` (telling the BIOS the slider
 //! position), the v1 SBIOS heartbeat and the v2 load heartbeat.
 //!
+//! **Locking.** The mailbox lock is a mutex (Linux `dev->lock`), never an
+//! interrupt-masking spinlock: a batch waits up to 1 s per SMU response.
+//! A `platform_profile` write runs the batch in its system call and sleeps
+//! in the waits, as Linux does. The contexts that cannot sleep — the AC
+//! notify, which arrives inside the SCI drain task's executor poll, and a
+//! profile change from such a poll (HP's Fn-P cycle) — must not wait for a
+//! holder that sleeps on their CPU, so they hand the SMU push to a stackful
+//! kernel worker, where Linux runs it in process context
+//! (`amd_pmf_pwr_src_notify_call`, `amd_pmf_profile_set`).
+//!
 //! Not ported (see the drivers spec §3.9): Auto Mode, CnQF and Smart PC
 //! (the TEE policy engine), SBIOS request notifications, suspend/resume
 //! heartbeats, and the metrics table. Their APMF bits are logged at
@@ -40,9 +50,10 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_aml::Value;
+use narf_lib::mutex::Mutex;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::amd_smu::{self, MailboxRegs, SmuMailbox};
+use crate::amd_smu::{self, MailboxRegs, SmuMailbox, WaitMode};
 use crate::platform_profile::{self, PlatformProfile, ProfileBackend};
 
 // ── APMF functions (pmf.h) ───────────────────────────────────────────
@@ -616,8 +627,8 @@ struct Bound {
 
 /// Probe state and firmware handle; never held across a mailbox wait.
 static PMF: IrqSafeSpinLock<Option<Bound>> = IrqSafeSpinLock::new(None);
-/// `dev->lock`: one SMU mailbox transaction at a time.
-static MAILBOX: IrqSafeSpinLock<Option<amd_smu::MmioMailbox>> = IrqSafeSpinLock::new(None);
+/// `dev->lock` (a mutex): one SMU mailbox batch at a time.
+static MAILBOX: Mutex<Option<amd_smu::MmioMailbox>> = Mutex::new(None);
 static BOUND: AtomicBool = AtomicBool::new(false);
 
 /// Whether the driver bound.
@@ -656,14 +667,70 @@ fn with_bound<R>(f: impl FnOnce(&mut State, &mut AmlFirmware) -> R) -> Option<R>
     Some(r)
 }
 
-/// The bound mailbox, `MAILBOX` held for each whole batch. No AML runs
-/// inside a batch, so the IRQ-masked lock never spans a method call.
+/// The bound mailbox, `MAILBOX` held for each whole batch, its waits as
+/// the calling context allows ([`WaitMode::current`]). No AML runs inside
+/// a batch. Callers that cannot sleep go through [`defer_push`] instead;
+/// the one exception is the probe, before anything else can hold the lock.
 struct SharedMailbox;
 
 impl MailboxAccess for SharedMailbox {
     fn transact(&mut self, f: &mut dyn FnMut(&mut dyn SmuMailbox)) {
-        if let Some(m) = MAILBOX.lock().as_mut() {
+        let mode = WaitMode::current();
+        let mut guard = amd_smu::lock(&MAILBOX, mode);
+        if let Some(m) = guard.as_mut() {
+            m.set_wait_mode(mode);
             f(m);
+        }
+    }
+}
+
+/// A batch asked for where the caller cannot sleep: noted, and run by the
+/// push worker once the caller's state is stored.
+struct DeferredPush(bool);
+
+impl MailboxAccess for DeferredPush {
+    fn transact(&mut self, _f: &mut dyn FnMut(&mut dyn SmuMailbox)) {
+        self.0 = true;
+    }
+}
+
+/// Pending push-worker jobs: the current profile's limits, and an AC change
+/// (the limits for the new source, then the BIOS slider).
+static PUSH_LIMITS: AtomicBool = AtomicBool::new(false);
+static PUSH_SOURCE: AtomicBool = AtomicBool::new(false);
+static PUSH_WORKER: AtomicBool = AtomicBool::new(false);
+
+/// Queue a push-worker job, starting the worker unless it runs. Jobs
+/// coalesce as `schedule_work` coalesces: each run reads the profile and the
+/// power source current then, so a burst of events costs one push.
+fn defer_push(job: &AtomicBool) {
+    job.store(true, Ordering::SeqCst);
+    if !PUSH_WORKER.swap(true, Ordering::SeqCst) {
+        narf_scheduler::spawn_stackful(async { push_worker() });
+    }
+}
+
+/// The deferred pushes, on a stackful kernel task: its mailbox waits sleep,
+/// and it waits for the lock by sleeping.
+fn push_worker() {
+    loop {
+        loop {
+            if PUSH_SOURCE.swap(false, Ordering::SeqCst) {
+                // The source change pushes the limits too.
+                PUSH_LIMITS.store(false, Ordering::SeqCst);
+                with_bound(|st, fw| power_source_changed(st, fw, &mut SharedMailbox));
+            } else if PUSH_LIMITS.swap(false, Ordering::SeqCst) {
+                with_bound(|st, fw| apply_limits(st, source(fw), &mut SharedMailbox));
+            } else {
+                break;
+            }
+        }
+        PUSH_WORKER.store(false, Ordering::SeqCst);
+        // A job queued after the last check saw the worker still running and
+        // started none: take it, unless a new worker already has.
+        let queued = PUSH_SOURCE.load(Ordering::SeqCst) || PUSH_LIMITS.load(Ordering::SeqCst);
+        if !queued || PUSH_WORKER.swap(true, Ordering::SeqCst) {
+            return;
         }
     }
 }
@@ -672,8 +739,21 @@ fn profile_get() -> Option<PlatformProfile> {
     PMF.lock().as_ref().map(|b| b.st.profile)
 }
 
+/// `amd_pmf_profile_set`. A `platform_profile` write (a system call)
+/// pushes the limits itself; a caller that cannot sleep tells the BIOS and
+/// leaves the push to the worker, which reads the stored profile.
 fn profile_set(profile: PlatformProfile) -> bool {
-    with_bound(|st, fw| set_profile(st, profile, fw, &mut SharedMailbox).is_ok()).unwrap_or(false)
+    if WaitMode::current() == WaitMode::Sleep {
+        return with_bound(|st, fw| set_profile(st, profile, fw, &mut SharedMailbox).is_ok())
+            .unwrap_or(false);
+    }
+    let mut deferred = DeferredPush(false);
+    let ok =
+        with_bound(|st, fw| set_profile(st, profile, fw, &mut deferred).is_ok()).unwrap_or(false);
+    if deferred.0 {
+        defer_push(&PUSH_LIMITS);
+    }
+    ok
 }
 
 /// The `amd-pmf` platform-profile handler (`amd_pmf_profile_probe`'s
@@ -685,8 +765,10 @@ pub const CHOICES: [PlatformProfile; 3] = [
     PlatformProfile::Performance,
 ];
 
+/// `amd_pmf_pwr_src_notify_call`. The notify runs inside the SCI drain
+/// task's poll, so the push goes to the worker.
 fn on_ac_event(_event: &narf_power::ac::AcEvent) {
-    with_bound(|st, fw| power_source_changed(st, fw, &mut SharedMailbox));
+    defer_push(&PUSH_SOURCE);
 }
 
 /// `amd_pmf_probe` + `amd_pmf_init_features` (static slider only).
@@ -719,7 +801,8 @@ pub fn init() -> Result<(), PmfError> {
     let lo = narf_bus::amd_smn::read(cfg_phys, amd_smu::BASE_ADDR_LO).ok_or(PmfError::NoWindow)?;
     let hi = narf_bus::amd_smn::read(cfg_phys, amd_smu::BASE_ADDR_HI).ok_or(PmfError::NoWindow)?;
     let mailbox = amd_smu::MmioMailbox::map(amd_smu::window(lo, hi)).ok_or(PmfError::NoWindow)?;
-    *MAILBOX.lock() = Some(mailbox);
+    // Nothing else can hold the lock before the probe finishes.
+    *amd_smu::lock(&MAILBOX, WaitMode::Spin) = Some(mailbox);
 
     let mut fw = AmlFirmware {
         device: device.path.clone(),
