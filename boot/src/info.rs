@@ -24,7 +24,9 @@ pub enum MemRegionKind {
     AcpiReclaimable,
     /// ACPI NVS.
     AcpiNvs,
-    /// Kernel / bootloader modules — treat as reserved for Stage 1.
+    /// Kernel / bootloader modules, and firmware data the handoff keeps
+    /// out of the allocator (the ESRT, [`crate::esrt`]) — RAM, never
+    /// donated.
     Kernel,
 }
 

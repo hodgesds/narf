@@ -396,7 +396,8 @@ a later entry for a GUID replacing an earlier one) and, on x86_64, `fw_vendor`,
 map, so the values are the physical ones Linux reads before the switch. An
 ESRT (`b122a263-3661-4f68-9929-78f8b0d62180`) that passes `efi_esrt_init`'s
 checks (in one boot-surviving EFI region, version 1, at most 128 entries, header
-and entries inside the region) and is not in RAM NARF's allocator owns appears
+and entries inside the region) and is not in RAM NARF's allocator owns (the
+boot handoff reserves a boot-services-data ESRT first, `narf_boot::esrt`) appears
 as `esrt/{fw_resource_count,fw_resource_count_max,fw_resource_version}` and
 `esrt/entries/entry<N>/{fw_class,fw_type,fw_version,lowest_supported_fw_version,
 capsule_flags,last_attempt_version,last_attempt_status}`, all 0400 and read

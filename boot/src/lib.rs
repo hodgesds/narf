@@ -21,6 +21,7 @@
 
 pub mod args;
 pub mod dtb_crc;
+pub mod esrt;
 pub mod firmware;
 pub mod info;
 

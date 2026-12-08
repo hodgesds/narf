@@ -31,6 +31,13 @@ static mut MEMORY_MAP_LEN: usize = 0;
 /// The raw E820 type of each `MEMORY_MAP` entry, as the bootloader gave it
 /// (the multiboot2 mmap / PVH memmap `type`), for `/sys/firmware/memmap`.
 static mut MEMORY_MAP_TYPES: [u32; MAX_MEM_REGIONS] = [0; MAX_MEM_REGIONS];
+/// The map handed to `frame/` when the handoff kept firmware data out of
+/// usable RAM ([`crate::esrt`]); `MEMORY_MAP` keeps the bootloader's view.
+static mut KERNEL_MAP: [MemRegion; MAX_MEM_REGIONS + 2] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 2];
 
 /// One entry of the bootloader's memory map with its raw E820 type
 /// (1 RAM, 2 reserved, 3 ACPI, 4 NVS, 5 unusable, 7 pmem, 12 legacy pram,
@@ -224,6 +231,10 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         }
     }
 
+    // efi_esrt_init → efi_mem_reserve: an ESRT in boot-services data
+    // stays out of the allocator.
+    let regions = reserve_esrt(regions);
+
     Ok(BootInfo {
         memory_map: regions,
         cmdline: cmdline(),
@@ -234,6 +245,35 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         initramfs,
         framebuffer,
     })
+}
+
+/// `regions` with the ESRT's page-rounded range carved out of usable RAM,
+/// or `regions` itself when there is nothing to reserve (no EFI handoff, no
+/// valid ESRT, not boot-services data) or the carved map does not fit. The
+/// ESRT is optional: it never fails the boot.
+fn reserve_esrt(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let Some(systab) = crate::firmware::firmware_handoff().efi_system_table else {
+        return regions;
+    };
+    let map = crate::firmware::efi_memory_map().unwrap_or(&[]);
+    // Before `init_mmu` the boot.S identity map covers [0, 4 GiB).
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let Some((lo, hi)) = crate::esrt::find(systab, map, &read).and_then(|e| e.reservation()) else {
+        return regions;
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP is written only here, before
+    // the returned slice is handed out.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return regions;
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return regions;
+    }
+    crate::esrt::record_reserved(lo, hi);
+    carved
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

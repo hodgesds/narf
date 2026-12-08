@@ -169,6 +169,15 @@ the aarch64 `parse_raw` records `crc32_be(~0, blob)` over the DTB's
 `early_init_dt_verify` → `of_fdt_crc32`); `/sys/firmware/fdt` is published
 only while the blob still matches it.
 
+`narf_boot::esrt::{find, carve, reserved}`: with an EFI system table and
+memory map in the handoff, `parse_raw` applies `efi_esrt_init`'s checks to
+the ESRT and, when it lies in `EfiBootServicesData`, keeps its page-rounded
+range out of usable RAM before `frame/` donates it (`efi_mem_reserve`): x86_64
+returns a copy of the bootloader map with the range split out as `Kernel`
+(`firmware_memory_map()` keeps the raw E820 view), aarch64 subtracts it with
+the DTB and initrd reservations. `reserved()` reports the range. The ESRT is
+optional: a table that fails the checks, or a map with no room, is skipped.
+
 **Handoff validation checks (binding):**
 
 1. Every retained memory-map region is non-empty, its end address does
