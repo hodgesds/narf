@@ -223,6 +223,17 @@ pub fn split_to_limits(
     }
 }
 
+/// The parent completion of `children`, the pieces one request was split
+/// into (see [`SplitCompletion`]).
+pub(crate) fn join_children(children: Vec<BoxedCompletion>, user_tag: u64) -> BoxedCompletion {
+    Box::pin(SplitCompletion {
+        children,
+        first_err: None,
+        tag: 0,
+        user_tag,
+    })
+}
+
 /// The parent completion of a split request: pending until every child
 /// completed; the first child error is the parent's result; dropping it
 /// drops (cancels) the children still outstanding.

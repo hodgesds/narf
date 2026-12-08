@@ -838,6 +838,17 @@ pub struct PolicyGuard {
     warned: AtomicBool,
     pub(crate) write_parent: Option<DevId>,
     pub(crate) accounting: Accounting,
+    /// The disk's request-queue knobs ([`crate::knobs`]); a partition
+    /// shares its disk's.
+    pub(crate) knobs: Option<Arc<crate::knobs::QueueKnobs>>,
+    /// This guard applies the knobs to its requests: a whole disk, or a
+    /// window straight on the raw driver. A window on the guarded disk
+    /// leaves that to the disk's guard (enforcing twice would take two
+    /// tags per request).
+    pub(crate) staged: bool,
+    /// First 512-byte sector of this registration on its disk, read once
+    /// (`u64::MAX` until then).
+    start_sector: AtomicU64,
 }
 
 impl core::fmt::Debug for PolicyGuard {
@@ -861,7 +872,89 @@ impl PolicyGuard {
             inner,
             warned: AtomicBool::new(false),
             write_parent: None,
+            knobs: None,
+            staged: false,
+            start_sector: AtomicU64::new(u64::MAX),
         }
+    }
+
+    /// The knobs this guard enforces, once their defaults are taken.
+    fn enforcing(&self) -> Option<&Arc<crate::knobs::QueueKnobs>> {
+        let knobs = self.knobs.as_ref().filter(|_| self.staged)?;
+        knobs.ensure(self);
+        knobs.ready().then_some(knobs)
+    }
+
+    /// The knobs, ready, whether or not this guard enforces them.
+    fn ready_knobs(&self) -> Option<&Arc<crate::knobs::QueueKnobs>> {
+        let knobs = self.knobs.as_ref()?;
+        knobs.ensure(self);
+        knobs.ready().then_some(knobs)
+    }
+
+    fn start_sector(&self) -> u64 {
+        match self.start_sector.load(Ordering::Relaxed) {
+            u64::MAX => {
+                let start = self.inner.topology().start_sector;
+                self.start_sector.store(start, Ordering::Relaxed);
+                start
+            }
+            start => start,
+        }
+    }
+
+    /// The lengths, in blocks, of the requests a read or write of
+    /// `n_blocks` at `lba` becomes under `max_sectors_kb`
+    /// (`bio_split_rw`).
+    fn rw_chunks(&self, k: &crate::knobs::QueueKnobs, lba: u64, n_blocks: u64) -> Vec<u64> {
+        let lbs = u64::from(k.logical_block_sectors());
+        let lengths = crate::knobs::split_rw(
+            self.start_sector() + lba * lbs,
+            n_blocks * lbs,
+            k.max_sectors(),
+            k.physical_block_sectors(),
+            k.logical_block_sectors(),
+        );
+        if lengths.len() <= 1 || lengths.iter().any(|n| n % lbs != 0) {
+            return alloc::vec![n_blocks];
+        }
+        lengths.into_iter().map(|n| n / lbs).collect()
+    }
+
+    /// Run a read or write of `n_blocks` at `lba` as the requests
+    /// [`Self::rw_chunks`] cuts it into: `io(lba, blocks, byte offset)`
+    /// for each, accounted and fed to the entropy pool one by one.
+    fn split_io(
+        &self,
+        k: &crate::knobs::QueueKnobs,
+        op: Operation,
+        lba: u64,
+        n_blocks: u16,
+        mut io: impl FnMut(u64, u16, usize) -> Result<(), BlockIoError>,
+    ) -> Result<(), BlockIoError> {
+        let lbs = self.lba_size() as usize;
+        let mut at = lba;
+        let mut offset = 0usize;
+        for n in self.rw_chunks(k, lba, n_blocks.into()) {
+            let result = self.transfer(op, n).finish(io(at, n as u16, offset));
+            k.note_completion();
+            result?;
+            at += n;
+            offset += n as usize * lbs;
+        }
+        Ok(())
+    }
+
+    /// The queued path's view of this guard's enforcement. Its queue
+    /// checks per request that the knobs are ready.
+    fn queue_stage(&self) -> (Option<Arc<crate::knobs::QueueKnobs>>, bool, u64) {
+        let staged = self.staged && self.knobs.is_some();
+        if staged {
+            // Take the defaults now, not on the first request.
+            let _ = self.enforcing();
+        }
+        let start = if staged { self.start_sector() } else { 0 };
+        (self.knobs.clone(), staged, start)
     }
 
     /// The disk this guard belongs to.
@@ -929,6 +1022,40 @@ pub struct PolicyQueue {
     bytes_per_block: u64,
     real_flush: bool,
     accounting: Accounting,
+    knobs: Option<Arc<crate::knobs::QueueKnobs>>,
+    /// Requests go through the knobs' software stage
+    /// ([`crate::dispatch`]).
+    staged: bool,
+    start_sector: u64,
+}
+
+impl PolicyQueue {
+    fn path(&self) -> Option<crate::dispatch::Path<'_>> {
+        let knobs = self.knobs.as_ref().filter(|k| self.staged && k.ready())?;
+        Some(crate::dispatch::Path {
+            knobs,
+            inner: &self.inner,
+            accounting: &self.accounting,
+            key: self.dev,
+            start_sector: self.start_sector,
+        })
+    }
+
+    /// The user declared the write cache write-through.
+    fn cache_disabled(&self) -> bool {
+        self.knobs
+            .as_ref()
+            .is_some_and(|k| k.ready() && k.cache_disabled())
+    }
+
+    /// `discard_max_bytes` was set to 0: discards are not supported.
+    fn discard_disabled(&self, op: crate::BlockOp) -> bool {
+        op == crate::BlockOp::Trim
+            && self
+                .knobs
+                .as_ref()
+                .is_some_and(|k| k.ready() && k.discard_disabled())
+    }
 }
 
 impl core::fmt::Debug for PolicyQueue {
@@ -952,6 +1079,12 @@ impl crate::BlockQueue for PolicyQueue {
                 Err(crate::BlockError::PermissionDenied),
             );
         }
+        if self.discard_disabled(req.op) {
+            return crate::queue::ready_completion(req.user_tag, Err(crate::BlockError::IOError));
+        }
+        if let Some(path) = self.path() {
+            return path.submit(req);
+        }
         let io = self
             .accounting
             .start(req.op.into(), u64::from(req.blocks) * self.bytes_per_block);
@@ -959,6 +1092,11 @@ impl crate::BlockQueue for PolicyQueue {
     }
     /// Forwarded even when writes are refused, as the sync `flush` is.
     fn flush(&self) -> crate::BoxedResult {
+        if self.cache_disabled() {
+            // `submit_bio_noacct`: an empty flush on a queue without a
+            // write cache completes at once, unaccounted.
+            return Box::pin(core::future::ready(Ok(())));
+        }
         if !self.real_flush {
             return self.inner.flush();
         }
@@ -981,10 +1119,19 @@ impl crate::BlockQueue for PolicyQueue {
                 Err(crate::BlockError::PermissionDenied),
             );
         }
+        if self.discard_disabled(req.op) {
+            return crate::queue::ready_completion(req.user_tag, Err(crate::BlockError::IOError));
+        }
+        if let Some(path) = self.path() {
+            return path.submit_sg(req);
+        }
         let io = self
             .accounting
             .start(req.op.into(), u64::from(req.blocks) * self.bytes_per_block);
         io.completion(self.inner.submit_sg(req))
+    }
+    fn supports_sg(&self) -> bool {
+        self.inner.supports_sg()
     }
 }
 
@@ -1000,8 +1147,18 @@ impl BlockDeviceSync for PolicyGuard {
         self.inner.capacity()
     }
     fn read(&self, lba: u64, n_blocks: u16, out: &mut [u8]) -> Result<(), BlockIoError> {
-        self.transfer(Operation::Read, n_blocks.into())
-            .finish(self.inner.read(lba, n_blocks, out))
+        let Some(k) = self.enforcing() else {
+            return self
+                .transfer(Operation::Read, n_blocks.into())
+                .finish(self.inner.read(lba, n_blocks, out));
+        };
+        let lbs = self.lba_size() as usize;
+        self.split_io(k, Operation::Read, lba, n_blocks, |at, n, offset| {
+            let buf = out
+                .get_mut(offset..offset + n as usize * lbs)
+                .ok_or(BlockIoError::BufferTooSmall)?;
+            self.inner.read(at, n, buf)
+        })
     }
     fn is_read_only(&self) -> bool {
         !self.permits_write() || self.inner.is_read_only()
@@ -1009,6 +1166,11 @@ impl BlockDeviceSync for PolicyGuard {
     /// Forwarded even when writes are refused: a flush carries no data and
     /// changes no media contents, it only drains the device's own cache.
     fn flush(&self) -> Result<(), BlockIoError> {
+        if self.ready_knobs().is_some_and(|k| k.cache_disabled()) {
+            // Declared write-through: the flush completes at once
+            // (`submit_bio_noacct`).
+            return Ok(());
+        }
         if !self.has_real_flush() {
             return self.inner.flush();
         }
@@ -1022,24 +1184,53 @@ impl BlockDeviceSync for PolicyGuard {
     fn capabilities(&self) -> crate::registry::BlockCaps {
         self.inner.capabilities()
     }
+    /// The device's topology, with the queue's `rotational` and
+    /// `add_random` knobs in place of what the driver reported.
     fn topology(&self) -> crate::topology::BlockTopology {
-        self.inner.topology()
+        let mut topology = self.inner.topology();
+        if let Some(k) = self.ready_knobs() {
+            topology.rotational = k.rotational();
+            topology.add_random = k.add_random();
+        }
+        topology
     }
     fn write_fua(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
-        if self.permits_write() {
+        if !self.permits_write() {
+            return self.refuse(lba, n_blocks);
+        }
+        if self.ready_knobs().is_some_and(|k| k.cache_disabled()) {
+            // Declared write-through: FUA is dropped (`submit_bio_noacct`).
+            return self.write(lba, n_blocks, data);
+        }
+        let Some(k) = self.enforcing() else {
             return self
                 .transfer(Operation::Write, n_blocks.into())
                 .finish(self.inner.write_fua(lba, n_blocks, data));
-        }
-        self.refuse(lba, n_blocks)
+        };
+        let lbs = self.lba_size() as usize;
+        self.split_io(k, Operation::Write, lba, n_blocks, |at, n, offset| {
+            let buf = data
+                .get(offset..offset + n as usize * lbs)
+                .ok_or(BlockIoError::BufferTooSmall)?;
+            self.inner.write_fua(at, n, buf)
+        })
     }
     fn write(&self, lba: u64, n_blocks: u16, data: &[u8]) -> Result<(), BlockIoError> {
-        if self.permits_write() {
+        if !self.permits_write() {
+            return self.refuse(lba, n_blocks);
+        }
+        let Some(k) = self.enforcing() else {
             return self
                 .transfer(Operation::Write, n_blocks.into())
                 .finish(self.inner.write(lba, n_blocks, data));
-        }
-        self.refuse(lba, n_blocks)
+        };
+        let lbs = self.lba_size() as usize;
+        self.split_io(k, Operation::Write, lba, n_blocks, |at, n, offset| {
+            let buf = data
+                .get(offset..offset + n as usize * lbs)
+                .ok_or(BlockIoError::BufferTooSmall)?;
+            self.inner.write(at, n, buf)
+        })
     }
     /// Discard is advertised only while the policy permits writes:
     /// a trim deallocates media contents, so a read-only guard must
@@ -1053,9 +1244,38 @@ impl BlockDeviceSync for PolicyGuard {
     /// `flush`, which carries no data and is forwarded regardless.
     fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), BlockIoError> {
         if self.permits_write() {
-            return self
-                .transfer(Operation::Discard, n_blocks)
-                .finish(self.inner.trim(lba, n_blocks));
+            let Some(k) = self.enforcing() else {
+                return self
+                    .transfer(Operation::Discard, n_blocks)
+                    .finish(self.inner.trim(lba, n_blocks));
+            };
+            if k.discard_disabled() {
+                // `discard_max_bytes` = 0: `submit_bio_noacct` refuses.
+                return Err(BlockIoError::DriverError);
+            }
+            let lbs = u64::from(k.logical_block_sectors());
+            let lengths = crate::knobs::split_discard(
+                self.start_sector() + lba * lbs,
+                n_blocks * lbs,
+                k.max_discard_sectors(),
+                k.discard_granularity_sectors(),
+                k.logical_block_sectors() * 512,
+            );
+            let blocks: Vec<u64> = if lengths.iter().all(|n| n % lbs == 0) {
+                lengths.into_iter().map(|n| n / lbs).collect()
+            } else {
+                alloc::vec![n_blocks]
+            };
+            let mut at = lba;
+            for n in blocks {
+                let result = self
+                    .transfer(Operation::Discard, n)
+                    .finish(self.inner.trim(at, n));
+                k.note_completion();
+                result?;
+                at += n;
+            }
+            return Ok(());
         }
         refuse_write(
             self.name,
@@ -1068,7 +1288,11 @@ impl BlockDeviceSync for PolicyGuard {
     /// The inner device's queue behind the same write gate.
     fn queue(&self) -> Option<Arc<dyn crate::BlockQueue>> {
         let inner = self.inner.queue()?;
+        let (knobs, staged, start_sector) = self.queue_stage();
         Some(Arc::new(PolicyQueue {
+            knobs,
+            staged,
+            start_sector,
             name: self.name,
             disk: self.disk,
             dev: self.dev,

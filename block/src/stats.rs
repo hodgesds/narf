@@ -3,6 +3,15 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Registry I/O accounting used by Linux diskstats and sysfs.
+//!
+//! A request is counted when it is dispatched to the device and while its
+//! queue's `iostats` knob is on (Linux `blk_account_io_start` sets
+//! `RQF_IO_STAT` only when `blk_queue_io_stat`); one that started while the
+//! knob was off is never counted, even if the knob comes back on before it
+//! completes. A request merged into another counts as a merge of that one
+//! (`blk_account_io_merge_bio`), not as a request of its own. The process
+//! I/O charge (`task_io_account_read` and friends) is per submission and
+//! independent of `iostats`, as in `submit_bio`.
 use alloc::{boxed::Box, sync::Arc};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
@@ -83,7 +92,7 @@ pub fn current_submitter() -> Option<Arc<ProcessStorageIo>> {
     SUBMITTER.get().and_then(|lookup| lookup())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
     Read,
     Write,
@@ -115,6 +124,8 @@ impl From<BlockOp> for Operation {
 #[derive(Clone, Copy, Debug, Default)]
 struct Counts {
     completed: u64,
+    /// Submissions merged into a request already queued (`merges[]`).
+    merged: u64,
     bytes: u64,
     ns: u64,
 }
@@ -165,18 +176,18 @@ impl DiskStats {
         let ms = |ns: u64| ns / 1_000_000;
         [
             r.completed,
-            0,
+            r.merged,
             r.bytes / 512,
             ms(r.ns),
             w.completed,
-            0,
+            w.merged,
             w.bytes / 512,
             ms(w.ns),
             s.in_flight,
             ms(s.busy_ns),
             ms(s.weighted_ns),
             d.completed,
-            0,
+            d.merged,
             d.bytes / 512,
             ms(d.ns),
             f.completed,
@@ -199,6 +210,8 @@ pub(crate) struct Accounting {
     // A scanned partition normally translates directly to the raw disk,
     // bypassing the whole-disk guard. Mirror these transfers to that disk.
     pub(crate) raw_parent: Option<Arc<DiskStats>>,
+    /// The disk's queue knobs: `iostats` gates the disk counters.
+    pub(crate) knobs: Option<Arc<crate::knobs::QueueKnobs>>,
 }
 
 impl Accounting {
@@ -207,6 +220,7 @@ impl Accounting {
             local: Arc::new(DiskStats::new()),
             raw_parent: None,
             charge_submitter,
+            knobs: None,
         }
     }
 
@@ -217,20 +231,46 @@ impl Accounting {
         }
     }
 
-    pub(crate) fn start(&self, op: Operation, bytes: u64) -> Transfer {
-        let start_ns = narf_time::monotonic_ns();
-        self.each(|s| {
-            s.advance(start_ns);
-            s.in_flight += 1;
-            s.in_flight_rw[op.direction()] += 1;
-        });
-        // Capture the owner on submission. Its small counter object can
-        // outlive the task while another CPU polls the completion.
-        let owner = if self.charge_submitter && matches!(op, Operation::Read | Operation::Write) {
+    /// Whether new requests are counted (`blk_queue_io_stat`).
+    fn counting(&self) -> bool {
+        self.knobs.as_ref().is_none_or(|k| k.iostats())
+    }
+
+    /// The process a submission of `op` is charged to, captured in the
+    /// submitter's context. Its small counter object can outlive the task
+    /// while another CPU polls the completion.
+    pub(crate) fn submitter(&self, op: Operation) -> Option<Arc<ProcessStorageIo>> {
+        if self.charge_submitter && matches!(op, Operation::Read | Operation::Write) {
             SUBMITTER.get().and_then(|lookup| lookup())
         } else {
             None
-        };
+        }
+    }
+
+    /// One request of `op` carrying `bytes`, charged to the submitting
+    /// process.
+    pub(crate) fn start(&self, op: Operation, bytes: u64) -> Transfer {
+        let owner = self.submitter(op);
+        self.start_request(op, bytes, owner)
+    }
+
+    /// One request dispatched to the device, charged to `owner` (none for
+    /// a merged request, whose submissions settle their own [`Charge`]).
+    pub(crate) fn start_request(
+        &self,
+        op: Operation,
+        bytes: u64,
+        owner: Option<Arc<ProcessStorageIo>>,
+    ) -> Transfer {
+        let start_ns = narf_time::monotonic_ns();
+        let counted = self.counting();
+        if counted {
+            self.each(|s| {
+                s.advance(start_ns);
+                s.in_flight += 1;
+                s.in_flight_rw[op.direction()] += 1;
+            });
+        }
         Transfer {
             owner,
             accounting: self.clone(),
@@ -238,7 +278,55 @@ impl Accounting {
             bytes,
             start_ns,
             succeeded: false,
+            counted,
         }
+    }
+
+    /// A submission of `op` was merged into a queued request.
+    pub(crate) fn note_merge(&self, op: Operation) {
+        if self.counting() {
+            self.each(|s| {
+                let c = &mut s.ops[op as usize];
+                c.merged = c.merged.wrapping_add(1);
+            });
+        }
+    }
+}
+
+/// The process-I/O half of one submission whose request is accounted
+/// elsewhere (it was merged with others): settled once with the
+/// submission's outcome.
+pub(crate) struct Charge {
+    owner: Option<Arc<ProcessStorageIo>>,
+    op: Operation,
+    bytes: u64,
+}
+
+impl Charge {
+    pub(crate) fn new(owner: Option<Arc<ProcessStorageIo>>, op: Operation, bytes: u64) -> Self {
+        Self { owner, op, bytes }
+    }
+
+    pub(crate) fn into_parts(self) -> (Option<Arc<ProcessStorageIo>>, Operation, u64) {
+        (self.owner, self.op, self.bytes)
+    }
+
+    pub(crate) fn settle(self, succeeded: bool) {
+        if let Some(owner) = self.owner.as_ref().filter(|_| succeeded) {
+            charge_owner(owner, self.op, self.bytes);
+        }
+    }
+}
+
+fn charge_owner(owner: &ProcessStorageIo, op: Operation, bytes: u64) {
+    match op {
+        Operation::Read => owner.each(|c| {
+            c.read_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }),
+        Operation::Write => owner.each(|c| {
+            c.write_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }),
+        Operation::Flush | Operation::Discard => {}
     }
 }
 
@@ -249,9 +337,16 @@ pub(crate) struct Transfer {
     bytes: u64,
     start_ns: u64,
     succeeded: bool,
+    /// Started while `iostats` was on: the disk counters track it.
+    counted: bool,
 }
 
 impl Transfer {
+    /// End the request with its outcome (dropping it records it).
+    pub(crate) fn complete(mut self, succeeded: bool) {
+        self.succeeded = succeeded;
+    }
+
     pub(crate) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
         self.succeeded = result.is_ok();
         result
@@ -270,20 +365,10 @@ impl Transfer {
 impl Drop for Transfer {
     fn drop(&mut self) {
         if let Some(owner) = self.owner.as_ref().filter(|_| self.succeeded) {
-            let bytes = self.bytes;
-            match self.op {
-                Operation::Read => {
-                    owner.each(|c| {
-                        c.read_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    });
-                }
-                Operation::Write => {
-                    owner.each(|c| {
-                        c.write_bytes.fetch_add(bytes, Ordering::Relaxed);
-                    });
-                }
-                Operation::Flush | Operation::Discard => {}
-            }
+            charge_owner(owner, self.op, self.bytes);
+        }
+        if !self.counted {
+            return;
         }
         let end = narf_time::monotonic_ns();
         let direction = self.op.direction();
