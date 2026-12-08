@@ -503,6 +503,9 @@ pub struct Piix4Adapter {
     lock: Arc<AsyncMutex<()>>,
     /// `(multiplexer, shifted port)` for main-host adapters.
     mux: Option<(Arc<Sb800Mux>, u8)>,
+    /// `/sys/devices/` path of the SMBus PCI function (`adap->dev.parent
+    /// = &dev->dev`).
+    parent: Option<String>,
 }
 
 #[async_trait]
@@ -513,6 +516,10 @@ impl I2cBus for Piix4Adapter {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn sysfs_parent(&self) -> Option<String> {
+        self.parent.clone()
     }
 
     async fn smbus_xfer(&self, addr: u8, op: SmbusOp<'_>) -> Result<(), I2cError> {
@@ -618,6 +625,7 @@ pub fn setup_kerncz(
                     mux.clone(),
                     (port as u8) << SB800_PIIX4_PORT_IDX_SHIFT_KERNCZ,
                 )),
+                parent: None,
             }),
             register_spd: port == 0,
         });
@@ -630,6 +638,7 @@ pub fn setup_kerncz(
                 host: Arc::new(Host { io, smba: aux }),
                 lock: Arc::new(AsyncMutex::new(())),
                 mux: None,
+                parent: None,
             }),
             register_spd: true,
         });
@@ -689,8 +698,16 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     let asf = narf_aml::find_node(SB800_ASF_ACPI_PATH).is_some();
     let adapters =
         setup_kerncz(io, pm, revision, imc_active(), asf).ok_or(narf_bus::ProbeError::BadDevice)?;
+    let parent = match device.kind {
+        narf_bus::BusKind::Pcie { addr, .. } => Some(crate::i801::pci_names(addr).1),
+        _ => None,
+    };
     for a in adapters {
-        let bus: Arc<dyn I2cBus> = a.adapter;
+        let mut adapter = a.adapter;
+        if let Some(ad) = Arc::get_mut(&mut adapter) {
+            ad.parent = parent.clone();
+        }
+        let bus: Arc<dyn I2cBus> = adapter;
         let bus = crate::registry::register_unique(bus);
         if a.register_spd {
             crate::spd::register_spd_write_enable(&bus);

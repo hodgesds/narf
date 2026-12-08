@@ -354,7 +354,7 @@ size except quick and block read. SMBus-only hosts override both.
 
 | `I2cError` | Linux errno |
 |---|---|
-| `Nack` | `-ENXIO` |
+| `Nack` | `-ENXIO` from an SMBus host, `-EREMOTEIO` from an I2C master |
 | `Timeout` | `-ETIMEDOUT` |
 | `Busy` | `-EBUSY` |
 | `Unsupported` | `-EOPNOTSUPP` |
@@ -439,6 +439,46 @@ error reaches `write(2)` as its Linux errno:
 
 Not ported from Linux spd5118: the nvmem EEPROM view, thermal-zone
 registration, and the register cache across suspend.
+
+**Adapters and i2c-dev** (`registry`, `xfer`, `i2c_dev`):
+
+- `registry::add_adapter` / `register_unique` give each bus an
+  `I2cAdapter` with the lowest free bus number (`idr_alloc`), `retries`
+  (default 0) and `timeout_ms` (default 1000). `del_adapter` frees the
+  number and drops the adapter's clients and nodes.
+- `I2cBus` gained `master_xfer(&mut [I2cMsg])` (Linux `i2c_msg`, flags
+  `msg_flags::I2C_M_*`; the default runs one `transfer` to one 7-bit
+  target and refuses zero-length messages, `I2C_M_TEN`, `NOSTART` and
+  `RECV_LEN` with `Unsupported`), `adapter_name()` (the Linux
+  `adap->name`, e.g. "Synopsys DesignWare I2C adapter", "SMBus I801
+  adapter at 0000:00:1f.4"), `sysfs_parent()` (the `/sys/devices` path of
+  the parent device) and `linux_errno(I2cError)`.
+- `xfer::transfer` is `i2c_transfer` with the arbitration-loss retry
+  loop; `xfer::smbus_xfer` is `__i2c_smbus_xfer`: block-length checks,
+  native `smbus_xfer` first, then `i2c_smbus_xfer_emulated` (PEC, process
+  call, I2C block) when the adapter has `I2C_FUNC_I2C`. Both return
+  positive Linux errnos.
+- Each adapter is published as `/sys/devices/<parent>/i2c-<N>` (`name`,
+  0200 `new_device` / `delete_device`, `uevent`, `subsystem`), the link
+  `/sys/bus/i2c/devices/i2c-<N>`, the class device
+  `/sys/class/i2c-dev/i2c-<N>` (`name`, `dev` = `89:<N>`, `uevent`) with
+  `/sys/dev/char/89:<N>`, and `/dev/i2c-<N>` (char 89:N, 0600 root:root).
+  Clients appear as `<N>-<addr %04x>` with `name`, `modalias`
+  (`i2c:<name>`) and `uevent` (`MODALIAS=`).
+- `/dev/i2c-<N>` implements `read`, `write` (8192-byte cap) and
+  `I2C_RETRIES`, `I2C_TIMEOUT`, `I2C_SLAVE`, `I2C_SLAVE_FORCE`,
+  `I2C_TENBIT`, `I2C_FUNCS`, `I2C_RDWR` (≤ 42 messages), `I2C_PEC`,
+  `I2C_SMBUS` with `i2cdev_ioctl`'s checks and errnos. `I2C_SLAVE` is
+  `EBUSY` while a bound client (`I2cClient::mark_bound`, set by a client
+  driver's successful probe) owns the address.
+- **Gate:** opening `/dev/i2c-<N>` needs `CAP_SYS_RAWIO` in addition to
+  the file mode (Linux checks the mode only). The descriptor reaches every
+  target on the bus with no driver in between, so NARF treats it like
+  other raw device channels.
+- Gaps: `I2C_TIMEOUT` bounds only the core retry loop (controller
+  drivers keep fixed completion budgets); ten-bit and slave-mode
+  `new_device` addresses are refused with `ENOSYS`; an SMBus-only
+  adapter's `read`/`write` fail with `EINVAL` instead of `EOPNOTSUPP`.
 
 ### 3.9 AMD PMF static power slider (`narf_drivers_platform::amd_pmf`)
 

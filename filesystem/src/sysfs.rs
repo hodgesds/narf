@@ -56,6 +56,7 @@ extern crate alloc;
 
 #[cfg(target_arch = "aarch64")]
 mod arch_topology;
+pub mod attr_mode;
 pub mod attr_wait;
 pub mod bin_ops;
 pub mod block_host;

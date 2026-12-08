@@ -410,6 +410,8 @@ pub fn bind_clients() -> usize {
     for client in narf_drivers_i2c::client::clients_of_kind("spd5118") {
         // Initcall context: no executor poll, spin the probe.
         if let Ok(dev) = narf_scheduler::block_on_spin(probe(&client)) {
+            // Bound: i2c-dev's I2C_SLAVE now reports the address busy.
+            client.mark_bound();
             crate::registry::register(crate::registry::RegisteredSensor {
                 name: "spd5118",
                 description: "JEDEC SPD5118 DDR5 hub temperature sensor",

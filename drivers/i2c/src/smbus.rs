@@ -64,6 +64,16 @@ pub struct I2cFunc(u32);
 impl I2cFunc {
     /// Plain I2C message transfers (`I2C_FUNC_I2C`).
     pub const I2C: Self = Self(0x0000_0001);
+    /// `I2C_FUNC_10BIT_ADDR`.
+    pub const TEN_BIT_ADDR: Self = Self(0x0000_0002);
+    /// `I2C_FUNC_PROTOCOL_MANGLING` (`I2C_M_IGNORE_NAK` and friends).
+    pub const PROTOCOL_MANGLING: Self = Self(0x0000_0004);
+    /// `I2C_FUNC_SMBUS_PEC`.
+    pub const SMBUS_PEC: Self = Self(0x0000_0008);
+    /// `I2C_FUNC_NOSTART`.
+    pub const NOSTART: Self = Self(0x0000_0010);
+    /// `I2C_FUNC_SMBUS_BLOCK_PROC_CALL`.
+    pub const SMBUS_BLOCK_PROC_CALL: Self = Self(0x0000_8000);
     pub const SMBUS_QUICK: Self = Self(0x0001_0000);
     pub const SMBUS_READ_BYTE: Self = Self(0x0002_0000);
     pub const SMBUS_WRITE_BYTE: Self = Self(0x0004_0000);
@@ -71,8 +81,14 @@ impl I2cFunc {
     pub const SMBUS_WRITE_BYTE_DATA: Self = Self(0x0010_0000);
     pub const SMBUS_READ_WORD_DATA: Self = Self(0x0020_0000);
     pub const SMBUS_WRITE_WORD_DATA: Self = Self(0x0040_0000);
+    /// `I2C_FUNC_SMBUS_PROC_CALL`.
+    pub const SMBUS_PROC_CALL: Self = Self(0x0080_0000);
     pub const SMBUS_READ_BLOCK_DATA: Self = Self(0x0100_0000);
     pub const SMBUS_WRITE_BLOCK_DATA: Self = Self(0x0200_0000);
+    /// `I2C_FUNC_SMBUS_READ_I2C_BLOCK`.
+    pub const SMBUS_READ_I2C_BLOCK: Self = Self(0x0400_0000);
+    /// `I2C_FUNC_SMBUS_WRITE_I2C_BLOCK`.
+    pub const SMBUS_WRITE_I2C_BLOCK: Self = Self(0x0800_0000);
 
     /// `I2C_FUNC_SMBUS_BYTE`.
     pub const SMBUS_BYTE: Self = Self(Self::SMBUS_READ_BYTE.0 | Self::SMBUS_WRITE_BYTE.0);
@@ -86,16 +102,47 @@ impl I2cFunc {
     pub const SMBUS_BLOCK_DATA: Self =
         Self(Self::SMBUS_READ_BLOCK_DATA.0 | Self::SMBUS_WRITE_BLOCK_DATA.0);
 
-    /// What [`emulate`] can build from plain I2C messages: everything
-    /// but Quick (a zero-length message) and block read (which needs
-    /// the receive-length message flag the [`I2cOp`] model lacks).
+    /// `I2C_FUNC_SMBUS_I2C_BLOCK`.
+    pub const SMBUS_I2C_BLOCK: Self =
+        Self(Self::SMBUS_READ_I2C_BLOCK.0 | Self::SMBUS_WRITE_I2C_BLOCK.0);
+
+    /// `I2C_FUNC_SMBUS_EMUL`: every SMBus size the core emulates over
+    /// I2C messages for an adapter whose transfers cover them all.
+    pub const SMBUS_EMUL: Self = Self(
+        Self::SMBUS_QUICK.0
+            | Self::SMBUS_BYTE.0
+            | Self::SMBUS_BYTE_DATA.0
+            | Self::SMBUS_WORD_DATA.0
+            | Self::SMBUS_PROC_CALL.0
+            | Self::SMBUS_WRITE_BLOCK_DATA.0
+            | Self::SMBUS_I2C_BLOCK.0
+            | Self::SMBUS_PEC.0,
+    );
+
+    /// What the core can build from plain I2C messages on an adapter whose
+    /// [`I2cBus::transfer`] is the only primitive: everything but Quick (a
+    /// zero-length message) and block read (which needs the
+    /// receive-length message flag the [`I2cOp`] model lacks). The I2C
+    /// block sizes go through the core path ([`crate::xfer::smbus_xfer`]),
+    /// as on the DesignWare core (`DW_IC_DEFAULT_FUNCTIONALITY`).
     pub const EMULATED: Self = Self(
         Self::I2C.0
             | Self::SMBUS_BYTE.0
             | Self::SMBUS_BYTE_DATA.0
             | Self::SMBUS_WORD_DATA.0
-            | Self::SMBUS_WRITE_BLOCK_DATA.0,
+            | Self::SMBUS_WRITE_BLOCK_DATA.0
+            | Self::SMBUS_I2C_BLOCK.0,
     );
+
+    /// From raw `I2C_FUNC_*` bits.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// Bits of `self` not in `other`.
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
 
     /// The raw `I2C_FUNC_*` bits.
     pub const fn bits(self) -> u32 {
