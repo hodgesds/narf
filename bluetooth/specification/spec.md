@@ -253,8 +253,15 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `bluetooth-sysfs` initcall creates `/sys/kernel/debug/bluetooth/`, whose
   refresh hook keeps one `hci<N>/` per live ordinal (a detached one is
   removed) with `manufacturer`, `hci_version` and `hci_revision` (0444,
-  `%llu`, from `ControllerInfo`). The other common, BR/EDR and LE files are
-  not created; the controller keeps no state behind them.
+  `%llu`, from `ControllerInfo`), `hardware_error` (the last Hardware Error
+  event's code, recorded by the pump), `device_id`, `device_list`,
+  `blacklist`, `blocked_keys`, `uuids` (unset / empty: mgmt has no command
+  that fills them), `remote_oob`, `use_debug_keys` and `sc_only_mode` (`N`),
+  `dev_class`, `identity`, `random_address`, `static_address` and
+  `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
+  `ControllerInfo` and `mgmt::debug_state(index)`. `features`, key stores
+  without the fields Linux prints, and every tunable are not created: the
+  bring-up reads no feature pages and the pump's parameters are fixed.
 - `pump` — the HCI event/ACL driver task. `pump::notify_controller_ready(index)`
   (called by both registration paths above) registers a per-controller
   `PumpCore`; `pump::enable_spawning()` (Stage::Late `bluetooth-pump`

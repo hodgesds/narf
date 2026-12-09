@@ -3,22 +3,49 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `/sys/kernel/debug/bluetooth/hciN/` (Linux 7.4-rc6 `af_bluetooth.c`
-//! `bt_debugfs`, `hci_core.c::hci_register_dev`, `hci_debugfs.c::
-//! hci_debugfs_create_common`), one directory per live controller, removed
-//! when it detaches, with the controller's identity as `debugfs_create_u8`
-//! and `debugfs_create_u16` print it (`%llu`, 0444):
+//! `bt_debugfs`, `hci_core.c::hci_register_dev`, `hci_debugfs.c`), one
+//! directory per live controller, removed when it detaches:
 //!
-//! - `manufacturer`, `hci_version`, `hci_revision`: from
+//! - `manufacturer`, `hci_version`, `hci_revision` (0444, `%llu`): from
 //!   HCI_Read_Local_Version_Information, zero until it completes.
+//! - `hardware_error` (0444, `%llu`): the code of the last Hardware Error
+//!   event (`hci_hardware_error_evt`), 0 before one.
+//! - `device_id` (0444): `0000:0000:0000:0000` — NARF's mgmt has no
+//!   SET_DEVICE_ID, so the Device ID record is never set.
+//! - `device_list`, `blacklist`, `blocked_keys`, `uuids` (0444): empty;
+//!   NARF's mgmt has no ADD_DEVICE, BLOCK_DEVICE, SET_BLOCKED_KEYS or
+//!   ADD_UUID, so the lists they fill stay empty.
+//! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
+//!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
+//! - `use_debug_keys`, `sc_only_mode` (0444): `N` — NARF has no
+//!   SET_DEBUG_KEYS and refuses SC-only mode (`HCI_USE_DEBUG_KEYS` and
+//!   `HCI_SC_ONLY` are never set).
+//! - `dev_class` (0444): the Class of Device (`0x%.2x%.2x%.2x`).
+//! - `identity` (0400): `hci_copy_identity_address`, the local IRK and the
+//!   current RPA; `random_address`, `static_address` (0444).
+//! - `identity_resolving_keys` (0400): LOAD_IRKS' keys, newest first as
+//!   `hci_add_irk`'s `list_add_rcu` leaves them; `rpa` is `BDADDR_ANY`, as
+//!   for every mgmt-loaded IRK in Linux until the host resolves an address
+//!   with it (NARF resolves in the controller's resolving list).
 //!
-//! LINUX-GAP: the rest of `hci_debugfs_create_common` and the BR/EDR and LE
-//! files (`features`, `hardware_error`, `device_id`, the device and key
-//! lists, `uuids`, the timing knobs) are not created: the controller keeps
-//! no local feature pages, hardware-error code or debugfs-tunable state.
+//! LINUX-GAP: not created — `features` (the bring-up reads no LMP / LE
+//! feature pages), `voice_setting`, `inquiry_cache`, `white_list*` /
+//! `resolv_list*` (sizes never read), `link_keys` (no BR/EDR link-key
+//! store), `long_term_keys` (bond records keep no LTK type, role or
+//! encryption key size), pairing-distributed IRKs in
+//! `identity_resolving_keys` (they live in the bond store without the RPA
+//! they resolved), and the tunables (`conn_info_*_age`, encryption-key
+//! sizes, `auto_accept_delay`, sniff/idle timeouts, `rpa_timeout`,
+//! `force_static_address`, LE connection and advertising parameters,
+//! `min/max_key_size`, `auth_payload_timeout`, `force_*`, `quirk_*`):
+//! NARF's pump uses fixed values for them, and a store nothing follows
+//! would be a lie.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
@@ -48,6 +75,158 @@ fn field(index: usize, out: &mut String, get: Getter) -> Result<(), FsError> {
     Ok(())
 }
 
+/// `hdev->hw_error_code` per controller index; dropped with the
+/// controller's directory.
+static HW_ERROR: IrqSafeSpinLock<BTreeMap<usize, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+/// `hci_hardware_error_evt`: keep controller `index`'s error code.
+pub(crate) fn note_hardware_error(index: usize, code: u8) {
+    HW_ERROR.lock().insert(index, code);
+}
+
+/// `%pMR`: a wire-order (little-endian) BD_ADDR, most significant first.
+fn bdaddr_r(addr: &[u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]
+    )
+}
+
+/// `%*phN`: bytes as lowercase hex, no separator.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `remote_oob_show`'s lines; `peer` is `[0 public / 1 random, bd_addr]`
+/// and the type printed is the mgmt address type Linux stores.
+pub(crate) fn remote_oob_text(entries: &[([u8; 7], crate::smp::OobData)]) -> String {
+    let mut out = String::new();
+    for (peer, data) in entries {
+        let mut addr = [0u8; 6];
+        addr.copy_from_slice(&peer[1..7]);
+        out.push_str(&format!(
+            "{} (type {}) 2 {} {} {} {}\n",
+            bdaddr_r(&addr),
+            peer[0] + 1,
+            hex(&[0; 16]),
+            hex(&[0; 16]),
+            hex(&data.hash),
+            hex(&data.randomizer)
+        ));
+    }
+    out
+}
+
+/// `identity_show`: `hci_copy_identity_address` (the static address,
+/// random, when there is no public address or BR/EDR is off and a static
+/// address is set; else the public address), the IRK and the RPA.
+pub(crate) fn identity_text(bd_addr: &[u8; 6], state: &crate::mgmt::DebugState) -> String {
+    let static_addr = state.static_addr.unwrap_or([0; 6]);
+    let (addr, kind) = if *bd_addr == [0; 6] || (!state.bredr && static_addr != [0; 6]) {
+        (static_addr, 1)
+    } else {
+        (*bd_addr, 0)
+    };
+    format!(
+        "{} (type {}) {} {}\n",
+        bdaddr_r(&addr),
+        kind,
+        hex(&state.irk),
+        bdaddr_r(&state.rpa.unwrap_or([0; 6]))
+    )
+}
+
+/// `identity_resolving_keys_show`, newest first.
+pub(crate) fn irks_text(irks: &[([u8; 7], [u8; 16])]) -> String {
+    let mut out = String::new();
+    for (peer, irk) in irks.iter().rev() {
+        let mut addr = [0u8; 6];
+        addr.copy_from_slice(&peer[1..7]);
+        out.push_str(&format!(
+            "{} (type {}) {} {}\n",
+            bdaddr_r(&addr),
+            peer[0],
+            hex(irk),
+            bdaddr_r(&[0; 6])
+        ));
+    }
+    out
+}
+
+/// A text file of controller `index`.
+type Show = fn(usize, &mut String) -> Result<(), FsError>;
+
+fn live(index: usize) -> Result<ControllerInfo, FsError> {
+    Ok(controller::get_live(index).ok_or(FsError::NoDevice)?.info())
+}
+
+fn state(index: usize) -> Result<crate::mgmt::DebugState, FsError> {
+    live(index)?;
+    Ok(crate::mgmt::debug_state(
+        u16::try_from(index).map_err(|_| FsError::NoDevice)?,
+    ))
+}
+
+/// The `hci_debugfs.c` text files NARF backs, with their modes.
+const FILES: [(&str, u16, Show); 14] = [
+    ("hardware_error", 0o444, |i, out| {
+        live(i)?;
+        let code = HW_ERROR.lock().get(&i).copied().unwrap_or(0);
+        out.push_str(&unsigned_text(code.into()));
+        Ok(())
+    }),
+    ("device_id", 0o444, |i, out| {
+        live(i)?;
+        out.push_str("0000:0000:0000:0000\n");
+        Ok(())
+    }),
+    ("device_list", 0o444, |i, _| live(i).map(drop)),
+    ("blacklist", 0o444, |i, _| live(i).map(drop)),
+    ("blocked_keys", 0o444, |i, _| live(i).map(drop)),
+    ("uuids", 0o444, |i, _| live(i).map(drop)),
+    ("remote_oob", 0o400, |i, out| {
+        out.push_str(&remote_oob_text(&state(i)?.remote_oob));
+        Ok(())
+    }),
+    ("use_debug_keys", 0o444, |i, out| {
+        live(i)?;
+        out.push_str("N\n");
+        Ok(())
+    }),
+    ("sc_only_mode", 0o444, |i, out| {
+        live(i)?;
+        out.push_str("N\n");
+        Ok(())
+    }),
+    ("dev_class", 0o444, |i, out| {
+        let class = live(i)?.dev_class;
+        out.push_str(&format!(
+            "0x{:02x}{:02x}{:02x}\n",
+            class[2], class[1], class[0]
+        ));
+        Ok(())
+    }),
+    ("identity", 0o400, |i, out| {
+        let info = live(i)?;
+        out.push_str(&identity_text(&info.bd_addr, &state(i)?));
+        Ok(())
+    }),
+    ("random_address", 0o444, |i, out| {
+        let addr = state(i)?.random_addr.unwrap_or([0; 6]);
+        out.push_str(&format!("{}\n", bdaddr_r(&addr)));
+        Ok(())
+    }),
+    ("static_address", 0o444, |i, out| {
+        let addr = state(i)?.static_addr.unwrap_or([0; 6]);
+        out.push_str(&format!("{}\n", bdaddr_r(&addr)));
+        Ok(())
+    }),
+    ("identity_resolving_keys", 0o400, |i, out| {
+        out.push_str(&irks_text(&state(i)?.irks));
+        Ok(())
+    }),
+];
+
 fn bt_dir() -> Option<DebugDir> {
     DebugDir::root().dir("bluetooth")
 }
@@ -66,6 +245,7 @@ fn refresh() {
     for name in stale {
         bt.remove(&name);
     }
+    HW_ERROR.lock().retain(|index, _| live.contains(index));
     for index in live {
         let Some(dir) = bt.dir(&format!("hci{index}")) else {
             continue;
@@ -79,6 +259,9 @@ fn refresh() {
             dir.ensure_file(name, || {
                 DebugFile::show(0o444, move |out| field(index, out, get))
             });
+        }
+        for (name, mode, show) in FILES {
+            dir.ensure_file(name, || DebugFile::show(mode, move |out| show(index, out)));
         }
     }
 }
@@ -111,7 +294,7 @@ mod tests {
         // SAFETY: the vtable's functions do nothing, which is sound for one poll.
         let waker = unsafe { Waker::from_raw(raw_waker()) };
         let mut cx = Context::from_waker(&waker);
-        let mut buf = [0u8; 32];
+        let mut buf = [0u8; 256];
         let mut fut = file.read(0, &mut buf);
         let n = match fut.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(n)) => n,
@@ -170,4 +353,114 @@ mod tests {
         "bluetooth/debugfs",
         smoke_bluetooth_debugfs_hci_dirs_follow_controllers
     );
+
+    /// The `hci_debugfs.c` line formats (`%pMR`, `%*phN`, the identity
+    /// address choice, newest-first IRKs, an LE OOB entry).
+    fn smoke_bluetooth_debugfs_line_formats() -> TestResult {
+        let oob = crate::smp::OobData {
+            hash: [0x11; 16],
+            randomizer: [0x22; 16],
+        };
+        let peer = [1, 0x06, 0x05, 0x04, 0x03, 0x02, 0xc1];
+        let zero = "00".repeat(16);
+        let want = format!(
+            "c1:02:03:04:05:06 (type 2) 2 {zero} {zero} {} {}\n",
+            "11".repeat(16),
+            "22".repeat(16)
+        );
+        if remote_oob_text(&[(peer, oob)]) != want {
+            return TestResult::Fail("remote_oob line");
+        }
+        let mut state = crate::mgmt::DebugState {
+            bredr: true,
+            ..Default::default()
+        };
+        let public = [0x66, 0x55, 0x44, 0x33, 0x22, 0x11];
+        if identity_text(&public, &state)
+            != format!("11:22:33:44:55:66 (type 0) {zero} 00:00:00:00:00:00\n")
+        {
+            return TestResult::Fail("public identity");
+        }
+        state.bredr = false;
+        state.static_addr = Some([0x01, 0, 0, 0, 0, 0xc0]);
+        state.irk = [0xab; 16];
+        state.rpa = Some([0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x4f]);
+        if identity_text(&public, &state)
+            != format!(
+                "c0:00:00:00:00:01 (type 1) {} 4f:0e:0d:0c:0b:0a\n",
+                "ab".repeat(16)
+            )
+        {
+            return TestResult::Fail("LE-only static identity");
+        }
+        let irks = [
+            ([0, 1, 2, 3, 4, 5, 6], [0x01; 16]),
+            ([1, 6, 5, 4, 3, 2, 0xc1], [0x02; 16]),
+        ];
+        let want = format!(
+            "c1:02:03:04:05:06 (type 1) {} 00:00:00:00:00:00\n\
+             06:05:04:03:02:01 (type 0) {} 00:00:00:00:00:00\n",
+            "02".repeat(16),
+            "01".repeat(16)
+        );
+        if irks_text(&irks) != want {
+            return TestResult::Fail("identity_resolving_keys order/format");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/debugfs", smoke_bluetooth_debugfs_line_formats);
+
+    /// A registered controller's `hciN/` carries the backed files with
+    /// Linux's modes and texts.
+    fn smoke_bluetooth_debugfs_hci_files() -> TestResult {
+        crate::transport::__test_reset();
+        controller::__test_reset_controllers();
+        crate::pump::__test_reset();
+        crate::mgmt::__test_reset();
+        let lb = Arc::new(crate::transport::LoopbackTransport::new("debugfs-fixture"));
+        let transport: Arc<dyn crate::transport::HciTransport> = lb;
+        crate::transport::register(transport.clone());
+        let info = ControllerInfo {
+            bd_addr: [0x66, 0x55, 0x44, 0x33, 0x22, 0x11],
+            dev_class: [0x0c, 0x01, 0x1c],
+            ..ControllerInfo::default()
+        };
+        let index = controller::register_ready_transport(transport, info);
+        note_hardware_error(index, 0x2a);
+        init();
+        let result = (|| {
+            let dir = narf_filesystem::debugfs::DebugFs::new()
+                .root()
+                .lookup_dir("bluetooth")?
+                .lookup_dir(&format!("hci{index}"))?;
+            let read = |name: &str| dir.lookup(name).and_then(|f| read_now(&f));
+            let mode = |name: &str| dir.lookup(name).map(|f| f.stat().mode.perms);
+            let zero = "00".repeat(16);
+            Some(
+                read("dev_class")? == "0x1c010c\n"
+                    && read("hardware_error")? == "42\n"
+                    && read("device_id")? == "0000:0000:0000:0000\n"
+                    && read("uuids")?.is_empty()
+                    && read("use_debug_keys")? == "N\n"
+                    && read("sc_only_mode")? == "N\n"
+                    && read("static_address")? == "00:00:00:00:00:00\n"
+                    && read("identity")?
+                        == format!("11:22:33:44:55:66 (type 0) {zero} 00:00:00:00:00:00\n")
+                    && read("remote_oob")?.is_empty()
+                    && mode("identity")? == 0o400
+                    && mode("remote_oob")? == 0o400
+                    && mode("dev_class")? == 0o444,
+            )
+        })();
+        crate::transport::__test_reset();
+        controller::__test_reset_controllers();
+        crate::pump::__test_reset();
+        crate::mgmt::__test_reset();
+        match result {
+            Some(true) => TestResult::Pass,
+            Some(false) => TestResult::Fail("hciN file text or mode"),
+            None => TestResult::Fail("hciN file missing"),
+        }
+    }
+    kernel_test_in!("bluetooth/debugfs", smoke_bluetooth_debugfs_hci_files);
 }

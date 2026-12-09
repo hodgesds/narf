@@ -328,6 +328,53 @@ fn current_settings(index: u16) -> u32 {
     *SETTINGS.lock().entry(index).or_insert(DEFAULT_SETTINGS)
 }
 
+/// The mgmt state `hci_debugfs.c` shows for controller `index`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DebugState {
+    /// BR/EDR is enabled (`HCI_BREDR_ENABLED`).
+    pub bredr: bool,
+    /// `hdev->static_addr`, wire order.
+    pub static_addr: Option<[u8; 6]>,
+    /// `hdev->random_addr`: the address last programmed with LE Set
+    /// Random Address, wire order.
+    pub random_addr: Option<[u8; 6]>,
+    /// `hdev->irk`, the local IRK (zero while privacy is off).
+    pub irk: [u8; 16],
+    /// `hdev->rpa`, wire order.
+    pub rpa: Option<[u8; 6]>,
+    /// LOAD_IRKS' keys: `[address type, bd_addr]` and the key.
+    pub irks: Vec<([u8; 7], [u8; 16])>,
+    /// ADD_REMOTE_OOB_DATA's LE (P-256) data per peer.
+    pub remote_oob: Vec<([u8; 7], crate::smp::OobData)>,
+}
+
+/// Snapshot of controller `index`'s [`DebugState`].
+pub(crate) fn debug_state(index: u16) -> DebugState {
+    DebugState {
+        bredr: SETTINGS
+            .lock()
+            .get(&index)
+            .copied()
+            .unwrap_or(DEFAULT_SETTINGS)
+            & SETTING_BREDR
+            != 0,
+        static_addr: STATIC_ADDR.lock().get(&index).copied(),
+        random_addr: PROGRAMMED_RANDOM_ADDR.lock().get(&index).copied(),
+        irk: PRIVACY.lock().get(&index).map_or([0; 16], |(_, irk)| *irk),
+        rpa: CURRENT_RPA.lock().get(&index).copied(),
+        irks: IRKS
+            .lock()
+            .get(&index)
+            .map(|v| v.iter().map(|e| (e.peer, e.irk)).collect())
+            .unwrap_or_default(),
+        remote_oob: REMOTE_OOB
+            .lock()
+            .get(&index)
+            .map(|m| m.iter().map(|(peer, data)| (*peer, *data)).collect())
+            .unwrap_or_default(),
+    }
+}
+
 fn set_setting_bit(index: u16, bit: u32, on: bool) -> u32 {
     let mut table = SETTINGS.lock();
     let settings = table.entry(index).or_insert(DEFAULT_SETTINGS);
