@@ -345,6 +345,11 @@ pub struct Submitter {
     /// has moved (bounded by `SAMPLE_MAX_AGE_NS` below).
     last_change: core::sync::atomic::AtomicU64,
     sampled_at: core::sync::atomic::AtomicU64,
+    /// FULLSCREEN_3D workload profile for the GFX ring: the SMU hint
+    /// Linux sends on first GFX use and clears after a second idle.
+    /// GFX submissions own it; the idle watch task drives the clear
+    /// side. No other ring touches it.
+    workload: IrqSafeSpinLock<crate::amdgpu_workload_profile::WorkloadProfile>,
 }
 
 impl Submitter {
@@ -502,6 +507,33 @@ impl Submitter {
             crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
         }
     }
+    /// Linux `amdgpu_gfx_profile_ring_begin_use` on the GFX ring: the
+    /// first submission of a busy period sends
+    /// `SetWorkloadMask(FULLSCREEN_3D_MASK)` and spawns the idle watch;
+    /// later submissions only bump the generation. A failed send rolls
+    /// the period back so the next submission retries; the submission
+    /// itself is never failed by a hint. Runs before admission, holding
+    /// no lock, so the mailbox transaction can never stall the submit
+    /// path's owners.
+    async fn begin_gfx_workload(&self) {
+        use crate::amdgpu_workload_profile::{BeginUse, FULLSCREEN_3D_MASK};
+        if self.workload.lock().begin_use() != BeginUse::SendAndWatch {
+            return;
+        }
+        match send_workload_mask(FULLSCREEN_3D_MASK).await {
+            Ok(()) => {
+                narf_scheduler::spawn(workload_idle_watch(self.epoch));
+            }
+            Err(error) => {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi22 workload mask set: {error:?}"
+                );
+                self.workload.lock().abort_begin_use();
+            }
+        }
+    }
 }
 
 impl crate::amdgpu_cs::Submitter for Submitter {
@@ -574,6 +606,13 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 return Err(error);
             }
             let id = submission_ring(&submission.ibs)?;
+            if RINGS[id] == Some(Ring::Gfx) {
+                // Linux `amdgpu_gfx_profile_ring_begin_use`: the first GFX
+                // submission of a busy period sends the FULLSCREEN_3D
+                // workload mask and spawns the idle watch. Compute, SDMA
+                // and media submissions never touch the profile.
+                self.begin_gfx_workload().await;
+            }
             if vm.geometry() != crate::amdgpu_vm::Geometry::GMC11 {
                 return Err(FsError::InvalidData);
             }
@@ -932,6 +971,77 @@ pub(crate) async fn reset_queue(
     true
 }
 
+/// One `SetWorkloadMask` transaction on the installed Navi22 SMU.
+/// `Invalid` when no SMU is installed — Raphael's graphics
+/// coordinator shares this submitter and has no SMU 11.0.7 mailbox —
+/// so the caller treats it as a skipped send, not a device error.
+async fn send_workload_mask(mask: u32) -> Result<(), crate::amdgpu_smu_navi22::Error> {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let smu = slot
+        .as_mut()
+        .ok_or(crate::amdgpu_smu_navi22::Error::Invalid)?;
+    smu.set_workload_mask(mask).await
+}
+
+/// Linux `amdgpu_gfx_profile_idle_work_handler`: after
+/// `IDLE_TIMEOUT_MS` with no new GFX submission, clear the mask; a
+/// submission racing the clear re-sets it and the watch keeps running.
+/// A failed clear send retries after another timeout instead of
+/// dropping the period — the state machine still mirrors PMFW.
+/// Exits when the mask is clear or the submitter is gone (recovery).
+/// The submitter is re-fetched for every state-machine step and never
+/// held across an await, so the watch future stays `'static`.
+async fn workload_idle_watch(epoch: u64) {
+    use crate::amdgpu_workload_profile::{
+        ClearOutcome, ClearStep, CLEAR_MASK, FULLSCREEN_3D_MASK, IDLE_TIMEOUT_MS,
+    };
+    loop {
+        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(IDLE_TIMEOUT_MS).as_instant())
+            .await;
+        let Some(submitter) = current(epoch) else {
+            return;
+        };
+        let step = submitter.workload.lock().begin_clear();
+        let generation = match step {
+            ClearStep::Done => return,
+            ClearStep::Send(generation) => generation,
+        };
+        drop(submitter);
+        match send_workload_mask(CLEAR_MASK).await {
+            Ok(()) => {
+                let Some(submitter) = current(epoch) else {
+                    return;
+                };
+                let outcome = submitter.workload.lock().end_clear(generation);
+                match outcome {
+                    ClearOutcome::Cleared => return,
+                    ClearOutcome::Resend => {
+                        drop(submitter);
+                        // A submission raced the clear: re-set the mask,
+                        // then keep watching for the next idle second.
+                        if send_workload_mask(FULLSCREEN_3D_MASK).await.is_err() {
+                            // PMFW kept the clear but never got the mask
+                            // back; roll the period back so the next
+                            // submission re-sends it, and stop watching.
+                            if let Some(submitter) = current(epoch) {
+                                submitter.workload.lock().abort_begin_use();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                // The mask is still set in PMFW; retry after another
+                // idle timeout. The state machine is untouched, so the
+                // generation check on the retry still catches a
+                // submission that arrived meanwhile.
+                continue;
+            }
+        }
+    }
+}
+
 /// Register the card's submitter over `reader`'s queues, with `vmids` lent
 /// by the memory owner.
 fn install(
@@ -952,6 +1062,7 @@ fn install(
         written: crate::amdgpu_cs::WrittenUserFences::new(),
         last_change: core::sync::atomic::AtomicU64::new(0),
         sampled_at: core::sync::atomic::AtomicU64::new(0),
+        workload: IrqSafeSpinLock::new(crate::amdgpu_workload_profile::WorkloadProfile::new()),
     });
     *CURRENT.lock() = Some(Arc::downgrade(&submitter));
     crate::amdgpu_cs::register_submitter(card, submitter);
