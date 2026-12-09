@@ -480,6 +480,39 @@ impl<'a, M: MmioWindow + ?Sized> IntelAux<'a, M> {
         ctl
     }
 
+    /// The display power one transfer holds (`intel_dp_aux_xfer`'s AUX power
+    /// domain). Gen9: DC5/DC6 exited before the first AUX register access and
+    /// `DC_off` held to the end of the transfer, re-entry deferred after it.
+    /// Display 35 (the LT-PHY windows), where every AUX channel is a `DC_off`
+    /// domain: DC6 exited the same way. Inert on every other display. A
+    /// refused exit touches nothing.
+    #[allow(clippy::type_complexity)]
+    fn dc_holds(
+        &self,
+    ) -> Result<
+        (
+            crate::intel_gpu_gen9_dc_states::Gen9DcGuard<'a>,
+            Option<crate::intel_gpu_dc_states::DcGuard<'a>>,
+        ),
+        crate::intel_gpu_dc_states::DcError,
+    > {
+        let gen9 = crate::intel_gpu_gen9_dc_states::hold(
+            self.gen9_dc,
+            self.mmio,
+            crate::intel_gpu_gen9_dc_states::Gen9DcUser::Aux,
+        )?;
+        let dc35 = if self.mmio.has_lt_phy() {
+            Some(crate::intel_gpu_dc_states::hold(
+                self.dc_off,
+                self.mmio,
+                crate::intel_gpu_dc_states::DcUser::Aux,
+            )?)
+        } else {
+            None
+        };
+        Ok((gen9, dc35))
+    }
+
     /// Issue one request and return the byte count in the reply registers.
     /// `flags` joins the send control word (`aux_send_ctl_flags`).
     fn xfer_once(&self, wire: &[u8], flags: u32) -> Result<usize, AuxError> {
@@ -541,30 +574,7 @@ impl<'a, M: MmioWindow + ?Sized> AuxChannel for IntelAux<'a, M> {
         reply_buf: &'b mut [u8],
     ) -> Result<AuxResponse<'b>, AuxError> {
         let mut wire = AUX_TRANSACTION.try_lock().ok_or(AuxError::Deferred)?;
-        // Gen9: exit DC5/DC6 before the first AUX register access and hold
-        // DC_off to the end of the transfer; re-entry is deferred after it.
-        // A refused exit touches nothing. Inert on every other display.
-        let _dc = crate::intel_gpu_gen9_dc_states::hold(
-            self.gen9_dc,
-            self.mmio,
-            crate::intel_gpu_gen9_dc_states::Gen9DcUser::Aux,
-        )
-        .map_err(|_| AuxError::Deferred)?;
-        // Display 35 (the LT-PHY windows): every AUX channel is a DC_off
-        // domain. Exit DC6 before the first AUX register access and defer
-        // re-entry after the transfer; a refused exit touches nothing.
-        let _dc35 = if self.mmio.has_lt_phy() {
-            Some(
-                crate::intel_gpu_dc_states::hold(
-                    self.dc_off,
-                    self.mmio,
-                    crate::intel_gpu_dc_states::DcUser::Aux,
-                )
-                .map_err(|_| AuxError::Deferred)?,
-            )
-        } else {
-            None
-        };
+        let _dc = self.dc_holds().map_err(|_| AuxError::Deferred)?;
         let inherited = self.mmio.read32(self.aux_ctl_off());
         if inherited == u32::MAX {
             return Err(AuxError::ShortReply);
@@ -625,6 +635,217 @@ impl<'a, M: MmioWindow + ?Sized> AuxChannel for IntelAux<'a, M> {
             return decode_response(raw, 0);
         }
         decode_response(raw, expected_payload)
+    }
+}
+
+// ── Raw transfers for `drm_dp_aux` owners ────────────────────────────
+
+/// The shared transport exclusion held across one whole AUX conversation
+/// (`drm_dp_aux.hw_mutex`): [`IntelAux::transfer_msg`] needs it. Taking it
+/// is a sleeping wait. While it is held, every user that try-locks it
+/// ([`IntelAux::transact`]: link training, PSR, the eDP backlight owner,
+/// HDCP) gets `Deferred`, as those users already get from each other.
+pub struct AuxExclusion(#[allow(dead_code)] narf_lib::mutex::MutexGuard<'static, [u8; 20]>);
+
+impl core::fmt::Debug for AuxExclusion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("AuxExclusion")
+    }
+}
+
+impl AuxExclusion {
+    /// Wait for the exclusion.
+    pub async fn lock() -> Self {
+        Self(AUX_TRANSACTION.lock().await)
+    }
+}
+
+/// `intel_dp_aux_xfer`'s completion wait budget (`intel_dp_aux_wait_done`).
+const AUX_DONE_TIMEOUT_NS: u64 = 10_000_000;
+/// `intel_dp_aux_xfer`'s transfer attempts ("Must try at least 3 times
+/// according to DP spec"), with the one SKL+ AUX clock divider.
+const AUX_XFER_TRIES: usize = 5;
+
+impl<'a, M: MmioWindow + ?Sized> IntelAux<'a, M> {
+    /// `intel_dp_aux_wait_done` as `intel_de_wait_ms(SEND_BUSY clear, 10 ms)`
+    /// polls it (`intel_de_wait_for_register`): sleeps from 10 µs doubling to
+    /// 1 ms, the expiry sampled before the read that ends the wait. The final
+    /// `DDI_AUX_CTL`; `None` when the window reads all-ones (lost access).
+    async fn wait_done(&self) -> Option<u32> {
+        let end = narf_time::monotonic_ns().saturating_add(AUX_DONE_TIMEOUT_NS);
+        let mut wait = 10u64;
+        loop {
+            let expired = narf_time::monotonic_ns() > end;
+            let status = self.mmio.read32(self.aux_ctl_off());
+            if status == u32::MAX {
+                return None;
+            }
+            if status & AUX_CTL_SEND_BUSY == 0 || expired {
+                return Some(status);
+            }
+            narf_time::usleep_range(wait, wait << 1).await;
+            if wait < 1000 {
+                wait <<= 1;
+            }
+        }
+    }
+
+    /// `intel_dp_aux_xfer`: send `send`, return the reply bytes copied into
+    /// `recv` (at most its length). Errors are Linux's positive errnos: a
+    /// channel still busy after 3 ms or a transfer that never completed is
+    /// `EBUSY` (so is a reply size of 0 or over 20), a receive error `EIO`,
+    /// a timeout `ETIMEDOUT`. A window that reads all-ones (no MMIO
+    /// authority) is `EIO`; a refused `DC_off` exit is `EBUSY`.
+    async fn xfer_raw(&self, send: &[u8], recv: &mut [u8], flags: u32) -> Result<usize, i32> {
+        use narf_drivers_i2c::xfer::errno::{EBUSY, EIO, ETIMEDOUT};
+        let _dc = self.dc_holds().map_err(|_| EBUSY)?;
+        let ctl = self.aux_ctl_off();
+        // "Try to wait for any previous AUX channel activity": a foreign
+        // request is never overwritten while SEND_BUSY stays asserted.
+        let mut idle = false;
+        for _ in 0..3 {
+            let status = self.mmio.read32(ctl);
+            if status == u32::MAX {
+                return Err(EIO);
+            }
+            if status & AUX_CTL_SEND_BUSY == 0 {
+                idle = true;
+                break;
+            }
+            narf_time::msleep(1).await;
+        }
+        if !idle {
+            return Err(EBUSY);
+        }
+        if send.len() > 20 || recv.len() > 20 {
+            return Err(crate::drm_dp_helper::E2BIG);
+        }
+        let send_ctl = match self.profile {
+            AuxCtlProfile::Gen12 => native_aux_send_ctl(send.len() as u32),
+            AuxCtlProfile::XeLpdp { tbt_io } => xelpdp_aux_send_ctl(send.len() as u32, tbt_io),
+        } | flags;
+        let mut status = 0;
+        for _ in 0..AUX_XFER_TRIES {
+            self.write_data(send);
+            compiler_fence(Ordering::SeqCst);
+            self.mmio.write32(ctl, send_ctl);
+            compiler_fence(Ordering::SeqCst);
+            status = self.wait_done().await.ok_or(EIO)?;
+            // Clear done status and any errors. Linux writes the status back
+            // as read; a SEND_BUSY that outlived the wait is not re-armed.
+            self.mmio.write32(
+                ctl,
+                (status & !AUX_CTL_SEND_BUSY)
+                    | AUX_CTL_DONE
+                    | AUX_CTL_TIMEOUT_ERROR
+                    | AUX_CTL_RECEIVE_ERROR,
+            );
+            compiler_fence(Ordering::SeqCst);
+            // DP CTS 1.2 Core r1.1 4.2.1.1/4.2.1.2: 400 µs after an error; a
+            // hardware timeout already waited that long.
+            if status & AUX_CTL_TIMEOUT_ERROR != 0 {
+                continue;
+            }
+            if status & AUX_CTL_RECEIVE_ERROR != 0 {
+                narf_time::usleep_range(400, 500).await;
+                continue;
+            }
+            if status & AUX_CTL_DONE != 0 {
+                break;
+            }
+        }
+        if status & AUX_CTL_DONE == 0 {
+            return Err(EBUSY);
+        }
+        if status & AUX_CTL_RECEIVE_ERROR != 0 {
+            return Err(EIO);
+        }
+        // Timeouts occur when the device isn't connected.
+        if status & AUX_CTL_TIMEOUT_ERROR != 0 {
+            return Err(ETIMEDOUT);
+        }
+        let got = ((status & AUX_CTL_MSGSIZE_MASK) >> AUX_CTL_MSGSIZE_SHIFT) as usize;
+        // BSpec: "Message sizes of 0 or >20 are not allowed"; EBUSY lets the
+        // DRM helpers retry.
+        if got == 0 || got > 20 {
+            return Err(EBUSY);
+        }
+        let got = got.min(recv.len());
+        self.read_data(got, recv);
+        Ok(got)
+    }
+
+    /// `intel_dp_aux_transfer`: one `drm_dp_aux_msg`, the reply nibble
+    /// stored in `msg.reply` and never turned into an error (NACK and DEFER
+    /// are replies; [`crate::drm_dp_helper`] applies the DP retry rules). A
+    /// write returns the bytes the sink took (a short-write ACK's count,
+    /// clamped to the request), else the request size; a read returns the
+    /// payload bytes copied into `msg.buffer`. `held` proves the shared
+    /// exclusion. Unlike [`AuxChannel::transact`] this is Linux's transfer
+    /// as is: five attempts, the 10 ms sleeping completion wait, no
+    /// clearing write before the send.
+    pub async fn transfer_msg(
+        &self,
+        held: &AuxExclusion,
+        msg: &mut crate::drm_dp_helper::AuxMsg<'_>,
+    ) -> Result<usize, i32> {
+        use crate::drm_dp_helper::{
+            DP_AUX_I2C_MOT, DP_AUX_I2C_READ, DP_AUX_I2C_WRITE, DP_AUX_I2C_WRITE_STATUS_UPDATE,
+            DP_AUX_NATIVE_READ, DP_AUX_NATIVE_WRITE, E2BIG,
+        };
+        use narf_drivers_i2c::xfer::errno::EINVAL;
+        let _ = held;
+        let size = msg.buffer.len();
+        // intel_dp_aux_header.
+        let mut tx = [0u8; 20];
+        tx[0] = (msg.request << 4) | ((msg.address >> 16) & 0xf) as u8;
+        tx[1] = (msg.address >> 8) as u8;
+        tx[2] = msg.address as u8;
+        tx[3] = (size as u8).wrapping_sub(1);
+        // intel_dp_aux_xfer_flags: the hardware sends the HDCP Aksv.
+        let flags = if msg.request & !DP_AUX_I2C_MOT == DP_AUX_NATIVE_WRITE
+            && msg.address == DP_AUX_HDCP_AKSV
+        {
+            AUX_CTL_AKSV_SELECT
+        } else {
+            0
+        };
+        let mut rx = [0u8; 20];
+        match msg.request & !DP_AUX_I2C_MOT {
+            DP_AUX_NATIVE_WRITE | DP_AUX_I2C_WRITE | DP_AUX_I2C_WRITE_STATUS_UPDATE => {
+                // BARE_ADDRESS_SIZE for an address-only request.
+                let txsize = if size > 0 { 4 + size } else { 3 };
+                if txsize > 20 {
+                    return Err(E2BIG);
+                }
+                tx[4..4 + size].copy_from_slice(msg.buffer);
+                // 0 or 1 data bytes back.
+                let got = self.xfer_raw(&tx[..txsize], &mut rx[..2], flags).await?;
+                msg.reply = rx[0] >> 4;
+                Ok(if got > 1 {
+                    // The number of bytes written in a short write.
+                    usize::from(rx[1]).min(size)
+                } else {
+                    size
+                })
+            }
+            DP_AUX_NATIVE_READ | DP_AUX_I2C_READ => {
+                let txsize = if size > 0 { 4 } else { 3 };
+                let rxsize = size + 1;
+                if rxsize > 20 {
+                    return Err(E2BIG);
+                }
+                let got = self
+                    .xfer_raw(&tx[..txsize], &mut rx[..rxsize], flags)
+                    .await?;
+                msg.reply = rx[0] >> 4;
+                // Assume happy day: the caller checks the reply first.
+                let n = got - 1;
+                msg.buffer[..n].copy_from_slice(&rx[1..got]);
+                Ok(n)
+            }
+            _ => Err(EINVAL),
+        }
     }
 }
 
@@ -1044,4 +1265,193 @@ pub mod tests {
         "drivers/gpu/intel_gpu_aux",
         smoke_aux_xelpdp_profile_preserves_power_request
     );
+
+    // ── transfer_msg (`intel_dp_aux_transfer`) ──────────────────────
+
+    const XE_BASE: u64 = 0x16_F200;
+
+    fn msg_on(
+        mmio: &MockMmio,
+        request: u8,
+        address: u32,
+        buffer: &mut [u8],
+    ) -> (Result<usize, i32>, u8) {
+        let aux = IntelAux::xelpdp(mmio, XE_BASE, false);
+        let held = narf_scheduler::block_on_spin(AuxExclusion::lock());
+        let mut msg = crate::drm_dp_helper::AuxMsg {
+            address,
+            request,
+            reply: 0xff,
+            buffer,
+        };
+        let r = narf_scheduler::block_on_spin(aux.transfer_msg(&held, &mut msg));
+        (r, msg.reply)
+    }
+
+    fn reply_ctl(size: u32) -> u32 {
+        AUX_CTL_DONE | (size << AUX_CTL_MSGSIZE_SHIFT)
+    }
+
+    fn smoke_aux_transfer_msg_returns_reply_nibbles() -> TestResult {
+        use crate::drm_dp_helper::{
+            DP_AUX_I2C_MOT, DP_AUX_I2C_WRITE, DP_AUX_NATIVE_READ, DP_AUX_NATIVE_WRITE,
+        };
+        let ctl = XE_BASE + DDI_AUX_CTL_OFFSET;
+        let data = XE_BASE + DDI_AUX_DATA_OFFSET;
+        // A native read ACK with two bytes.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, reply_ctl(3));
+        mmio.set_read(data, 0x00ab_cd00);
+        let mut buf = [0u8; 2];
+        if msg_on(&mmio, DP_AUX_NATIVE_READ, 0x100, &mut buf) != (Ok(2), 0) || buf != [0xab, 0xcd] {
+            return TestResult::Fail("a native read ACK returns its payload");
+        }
+        if mmio.writes_to(data) != [0x9001_0001] {
+            return TestResult::Fail("header: request, 20-bit address, size - 1");
+        }
+        let ctl_writes = mmio.writes_to(ctl);
+        if ctl_writes
+            != [
+                xelpdp_aux_send_ctl(4, false),
+                reply_ctl(3) | AUX_CTL_DONE | AUX_CTL_TIMEOUT_ERROR | AUX_CTL_RECEIVE_ERROR,
+            ]
+        {
+            return TestResult::Fail("one send, then the status written back to clear it");
+        }
+        // An I2C NACK on a write is a reply, not an error: the size.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, reply_ctl(1));
+        mmio.set_read(data, 0x4000_0000);
+        if msg_on(&mmio, DP_AUX_I2C_WRITE, 0x37, &mut [0x51]) != (Ok(1), 4) {
+            return TestResult::Fail("an I2C NACK reply nibble comes back with the size");
+        }
+        // A short write: the sink's count, clamped to the request.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, reply_ctl(2));
+        mmio.set_read(data, 0x0001_0000);
+        if msg_on(&mmio, DP_AUX_I2C_WRITE, 0x37, &mut [1, 2, 3]) != (Ok(1), 0) {
+            return TestResult::Fail("a partial write returns the bytes the sink took");
+        }
+        mmio.set_read(data, 0x0009_0000);
+        if msg_on(&mmio, DP_AUX_I2C_WRITE, 0x37, &mut [1, 2, 3]) != (Ok(3), 0) {
+            return TestResult::Fail("a partial-write count above the request is clamped");
+        }
+        // A native DEFER on a read: no payload.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, reply_ctl(1));
+        mmio.set_read(data, 0x2000_0000);
+        if msg_on(&mmio, DP_AUX_NATIVE_READ, 0x0, &mut [0u8; 1]) != (Ok(0), 2) {
+            return TestResult::Fail("a native DEFER reply comes back with no payload");
+        }
+        // An address-only I2C write: the three-byte bare address.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, reply_ctl(1));
+        if msg_on(&mmio, DP_AUX_I2C_WRITE | DP_AUX_I2C_MOT, 0x50, &mut []) != (Ok(0), 0)
+            || mmio.writes_to(data) != [0x4000_5000]
+            || mmio.writes_to(ctl).first() != Some(&xelpdp_aux_send_ctl(3, false))
+        {
+            return TestResult::Fail("an address-only request sends BARE_ADDRESS_SIZE bytes");
+        }
+        // The HDCP Aksv write selects the hardware Aksv.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, reply_ctl(1));
+        let _ = msg_on(&mmio, DP_AUX_NATIVE_WRITE, DP_AUX_HDCP_AKSV, &mut [0u8; 5]);
+        if mmio.writes_to(ctl).first()
+            != Some(&(xelpdp_aux_send_ctl(9, false) | AUX_CTL_AKSV_SELECT))
+        {
+            return TestResult::Fail("a native write to DP_AUX_HDCP_AKSV sets AKSV_SELECT");
+        }
+        // Gen12 keeps its own send word.
+        let mmio = MockMmio::default();
+        let gen12 = Ddi::A.base() + DDI_AUX_CTL_OFFSET;
+        mmio.set_read(gen12, reply_ctl(1));
+        let aux = IntelAux::new(&mmio, Ddi::A);
+        let held = narf_scheduler::block_on_spin(AuxExclusion::lock());
+        let mut b = [0u8; 1];
+        let mut msg = crate::drm_dp_helper::AuxMsg {
+            address: 0,
+            request: DP_AUX_NATIVE_READ,
+            reply: 0,
+            buffer: &mut b,
+        };
+        let _ = narf_scheduler::block_on_spin(aux.transfer_msg(&held, &mut msg));
+        if mmio.writes_to(gen12).first() != Some(&native_aux_send_ctl(4)) {
+            return TestResult::Fail("the Gen12 profile sends skl_get_aux_send_ctl's word");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_aux",
+        smoke_aux_transfer_msg_returns_reply_nibbles
+    );
+
+    fn smoke_aux_transfer_msg_errors() -> TestResult {
+        use crate::drm_dp_helper::{DP_AUX_NATIVE_READ, DP_AUX_NATIVE_WRITE, E2BIG};
+        use narf_drivers_i2c::xfer::errno::{EBUSY, EINVAL, EIO, ETIMEDOUT};
+        let ctl = XE_BASE + DDI_AUX_CTL_OFFSET;
+        // A foreign request that stays busy is never overwritten.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, AUX_CTL_SEND_BUSY);
+        if msg_on(&mmio, DP_AUX_NATIVE_READ, 0, &mut [0u8; 1]).0 != Err(EBUSY)
+            || !mmio.writes.borrow().is_empty()
+        {
+            return TestResult::Fail("a channel busy for 3 ms is -EBUSY, untouched");
+        }
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, u32::MAX);
+        if msg_on(&mmio, DP_AUX_NATIVE_READ, 0, &mut [0u8; 1]).0 != Err(EIO)
+            || !mmio.writes.borrow().is_empty()
+        {
+            return TestResult::Fail("a window reading all-ones is -EIO, untouched");
+        }
+        // Timeouts and receive errors are retried five times.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, AUX_CTL_DONE | AUX_CTL_TIMEOUT_ERROR);
+        let sends = |m: &MockMmio| {
+            m.writes_to(ctl)
+                .iter()
+                .filter(|w| *w & AUX_CTL_SEND_BUSY != 0)
+                .count()
+        };
+        if msg_on(&mmio, DP_AUX_NATIVE_READ, 0, &mut [0u8; 1]).0 != Err(ETIMEDOUT)
+            || sends(&mmio) != 5
+        {
+            return TestResult::Fail("a timeout after five attempts is -ETIMEDOUT");
+        }
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, AUX_CTL_DONE | AUX_CTL_RECEIVE_ERROR);
+        if msg_on(&mmio, DP_AUX_NATIVE_READ, 0, &mut [0u8; 1]).0 != Err(EIO) || sends(&mmio) != 5 {
+            return TestResult::Fail("a receive error after five attempts is -EIO");
+        }
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, AUX_CTL_DONE);
+        if msg_on(&mmio, DP_AUX_NATIVE_READ, 0, &mut [0u8; 1]).0 != Err(EBUSY) {
+            return TestResult::Fail("a reply of no bytes is -EBUSY");
+        }
+        // Too large for the five data registers, or not a request.
+        let mmio = MockMmio::default();
+        mmio.set_read(ctl, reply_ctl(1));
+        if msg_on(&mmio, DP_AUX_NATIVE_WRITE, 0, &mut [0u8; 17]).0 != Err(E2BIG)
+            || msg_on(&mmio, DP_AUX_NATIVE_READ, 0, &mut [0u8; 20]).0 != Err(E2BIG)
+            || msg_on(&mmio, 0xa, 0, &mut [0u8; 1]).0 != Err(EINVAL)
+            || !mmio.writes.borrow().is_empty()
+        {
+            return TestResult::Fail("oversized or invalid requests touch nothing");
+        }
+        // The exclusion is the one every try-locking AUX user takes.
+        let held = narf_scheduler::block_on_spin(AuxExclusion::lock());
+        let mut aux = IntelAux::xelpdp(&mmio, XE_BASE, false);
+        let request = AuxRequest {
+            cmd: AuxCommand::NativeRead,
+            address: 0,
+            data: &[0],
+        };
+        let deferred = matches!(aux.transact(&request, &mut [0; 2]), Err(AuxError::Deferred));
+        drop(held);
+        if !deferred {
+            return TestResult::Fail("transact defers while a conversation holds the exclusion");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/gpu/intel_gpu_aux", smoke_aux_transfer_msg_errors);
 }
