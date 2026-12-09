@@ -57,12 +57,15 @@ input fails with `EINVAL` and leaves the installed policy unchanged.
 `quantum_unit` and `steal_strategy` stay read-only reflectors.
 The Linux-named knobs NARF honours sit beside them: `sched/features`
 (`NEXT_BUDDY` = `wake_next`, `WAKEUP_PREEMPTION` = `wake_preempt`,
-`sched_feat_show`/`sched_feat_write`). `sched/base_slice_ns` (the
-executor's real fair slice, `DEFAULT_SLICE_CYCLES` in ns, which
-`sched_getattr` and `sched_rr_get_interval` report;
-`debugfs::sched_base_slice_ns()`) and `sched/tunable_scaling` (`0`, the
-slice does not scale with CPUs) are 0444: the slice is an executor-core
-constant, so Linux's 0644 stores would change nothing.
+`sched_feat_show`/`sched_feat_write`). `sched/base_slice_ns`,
+`sched/migration_cost_ns` and `sched/nr_migrate` are 0644
+`debugfs_create_u32` files over `narf_scheduler::tunables` (`%llu\n`;
+writes parse as `simple_attr_write`: 23 bytes, `kstrtoull` base 0,
+`EINVAL`/`ERANGE`, truncated to `u32`). `base_slice_ns` is the executor's
+fair slice that `sched_getattr` and `sched_rr_get_interval` report
+(`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
+reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale
+with CPUs) is 0444.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 

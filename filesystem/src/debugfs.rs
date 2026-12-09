@@ -37,9 +37,9 @@
 //!   scheduler; `(none)` under any other policy, which dispatches no
 //!   `SchedClass`). Kept separate from `policy` so the policy name and the
 //!   class set are never conflated in one read.
-//! - `features` (rw), `base_slice_ns`, `tunable_scaling` (ro) — the Linux
-//!   knobs NARF honours, and the real values of the ones it cannot tune
-//!   (`sched_linux`).
+//! - `features`, `base_slice_ns`, `migration_cost_ns`, `nr_migrate` (rw),
+//!   `tunable_scaling` (ro) — the Linux knobs NARF honours, and the real
+//!   value of the one it cannot tune (`sched_linux`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -228,12 +228,22 @@ static SCHED_KNOBS: &[SchedKnob] = &[
     SchedKnob {
         name: "base_slice_ns",
         read: sched_linux::base_slice_read,
-        write: None,
+        write: Some(sched_linux::base_slice_write),
     },
     SchedKnob {
         name: "tunable_scaling",
         read: sched_linux::tunable_scaling_read,
         write: None,
+    },
+    SchedKnob {
+        name: "migration_cost_ns",
+        read: sched_linux::migration_cost_read,
+        write: Some(sched_linux::migration_cost_write),
+    },
+    SchedKnob {
+        name: "nr_migrate",
+        read: sched_linux::nr_migrate_read,
+        write: Some(sched_linux::nr_migrate_write),
     },
 ];
 
