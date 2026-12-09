@@ -3914,7 +3914,7 @@ pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], pro
             let ino = if filename.starts_with('[') {
                 0
             } else {
-                let path = crate::handlers::apply_chroot(filename);
+                let path = crate::handlers::resolve_from_pin(task, filename);
                 narf_filesystem::registry()
                     .resolve_absolute(&path, |fs, rel| {
                         crate::handlers::poll_blocking(narf_filesystem::resolve_async(

@@ -1931,7 +1931,7 @@ fn open_impl(
         }
     };
     // Linux open/openat reject an empty pathname with ENOENT. Do this before
-    // cwd normalization: `resolve_cwd_path(task, "")` otherwise collapses to
+    // cwd normalization: `resolve_from_pin(task, "")` otherwise collapses to
     // the cwd itself and accidentally opens a directory. dbus-broker probes an
     // optional empty path this way; opening cwd produced a regular fd that it
     // added to epoll, yielding an infinite readable-at-EOF loop. It is
@@ -2018,7 +2018,7 @@ fn open_impl_reserved(
     // keeps its already-relative-to-the-mount path). This is what makes
     // `ls` (which opens ".") and any relative open work from a shell.
     let path_owned = if mnt_len == 0 {
-        resolve_cwd_path_owned(task, path_owned_raw)
+        resolve_from_pin(task, &path_owned_raw)
     } else {
         path_owned_raw
     };
@@ -3758,7 +3758,7 @@ fn mknod_common(raw_path: &str, mode: u64, dev: u64) -> SyscallReturn {
     // The last-component shape is read off the RAW string first, since
     // normalising erases a trailing slash and a final `.`.
     let last = LastComponent::of(raw_path);
-    let path = resolve_cwd_path(current_task_id(), raw_path);
+    let path = resolve_from_pin(current_task_id(), raw_path);
     let fmt = mode & S_IFMT;
     // `filename_create`: walk errors, then EEXIST for an existing name (or
     // `.`/`..`/`/`), then ENOENT for a trailing slash — all BEFORE the
@@ -3948,7 +3948,7 @@ pub(crate) fn create_unix_socket_node(path: &str) {
     if path.is_empty() || path.starts_with('\0') {
         return;
     }
-    let abs = resolve_cwd_path(current_task_id(), path);
+    let abs = resolve_from_pin(current_task_id(), path);
     let path_ref = abs.trim_end_matches('/');
     if path_ref.is_empty() {
         return;
@@ -4474,7 +4474,7 @@ fn stat_linux_path(ctx: &mut dyn TrapContext, raw: &str, out_arg: u64, follow_fi
     // working directory — not just absolute paths.
     // resolve_cwd_path already re-roots under the task's chroot — do
     // not apply_chroot again or the prefix is composed twice.
-    let path_owned = dir_named.unwrap_or_else(|| resolve_cwd_path(task, raw));
+    let path_owned = dir_named.unwrap_or_else(|| resolve_from_pin(task, raw));
     let _ = (); // silence unused-binding lint when both arms drop the value
     let path: &str = &path_owned;
     // A FOLLOWED `/proc/<pid>/ns/<flavour>` magic link lands on the nsfs
@@ -5034,7 +5034,7 @@ fn unix_socket_path_key_depth(
     if path.is_empty() || path.starts_with('\0') {
         return None;
     }
-    let abs = resolve_cwd_path(current_task_id(), path);
+    let abs = resolve_from_pin(current_task_id(), path);
     let abs = unix_expand_parent_symlinks(abs);
     let path_ref = abs.trim_end_matches('/');
     // CONNECT (follow_final) follows a FINAL symlink at the GLOBAL namespace
@@ -5126,7 +5126,7 @@ fn unix_path_final_node_exists_depth(path: &str, depth: usize) -> bool {
     if path.is_empty() || path.starts_with('\0') {
         return false;
     }
-    let abs = resolve_cwd_path(current_task_id(), path);
+    let abs = resolve_from_pin(current_task_id(), path);
     let abs = unix_expand_parent_symlinks(abs);
     let path_ref = abs.trim_end_matches('/');
     // Follow a final symlink (LOOKUP_FOLLOW) exactly as the key computation
@@ -5265,8 +5265,8 @@ fn link_impl(ctx: &mut dyn TrapContext, old_raw: &str, new_raw: &str) {
     let task = current_task_id();
     let old_last = LastComponent::of(old_raw);
     let new_last = LastComponent::of(new_raw);
-    let old_path = resolve_cwd_path(task, old_raw);
-    let new_path = resolve_cwd_path(task, new_raw);
+    let old_path = resolve_from_pin(task, old_raw);
+    let new_path = resolve_from_pin(task, new_raw);
     // `do_linkat` resolves the OLD name first (`filename_lookup`, no
     // LOOKUP_FOLLOW), so a missing source is -ENOENT (or the walk's
     // -ENOTDIR) whatever is wrong with the new name. A trailing slash makes
@@ -5525,7 +5525,7 @@ fn readlink_impl(
     }
     // resolve_cwd_path already re-roots under the task's chroot — do
     // not apply_chroot again or the prefix is composed twice.
-    let path = resolve_cwd_path(current_task_id(), &raw);
+    let path = resolve_from_pin(current_task_id(), &raw);
     // Resolve the leaf via the ASYNC path in NoFollow mode. The sync
     // `DirOps::lookup` returns None for ext2 (lookups are async there),
     // so the old resolve_parent_absolute(lookup) path reported EINVAL for
@@ -8661,7 +8661,7 @@ fn xattr_lookup(
     // `resolve_cwd_path`, not a bare `apply_chroot`: a RELATIVE name has to
     // be joined onto the cwd before anything can resolve it (`apply_chroot`
     // passes relative paths through untouched).
-    let anchored = resolve_cwd_path(task, &resolve_at_path(task, dfd, raw)?);
+    let anchored = resolve_from_pin(task, &resolve_at_path(task, dfd, raw)?);
     // The VFS-level symlink walk, exactly as `open` runs it:
     //
     //   resolve_vfs_symlink_path(&path_owned, flags & O_NOFOLLOW == 0)
@@ -9724,7 +9724,7 @@ pub(crate) fn do_utimes(
             return;
         }
     };
-    let path = resolve_cwd_path(task, &effective);
+    let path = resolve_from_pin(task, &effective);
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     let target = resolve_file_absolute_ext(&path, follow)
         .map(XattrTarget::File)

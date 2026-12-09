@@ -74,8 +74,8 @@ pub(crate) fn sys_renameat(ctx: &mut dyn TrapContext) {
 
     // Apply the caller's chroot exactly as `sys_rename` does for the cwd
     // form, so a chrooted process renames inside its own namespace.
-    let old_path = resolve_cwd_path(task, &old_path);
-    let new_path = resolve_cwd_path(task, &new_path);
+    let old_path = resolve_from_pin(task, &old_path);
+    let new_path = resolve_from_pin(task, &new_path);
     rename_absolute(
         ctx,
         &old_path,

@@ -79,7 +79,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
                 return;
             }
         };
-        let new_abs = resolve_cwd_path(task, &new_eff);
+        let new_abs = resolve_from_pin(task, &new_eff);
         let r = link_fd_node_impl(task, src_fd as u32, &new_abs);
         ctx.set_return(SyscallReturn::ok(r as u64));
         return;
@@ -123,7 +123,7 @@ pub(crate) fn sys_linkat(ctx: &mut dyn TrapContext) {
         // back to the ordinary path-based link only if this filesystem
         // can't adopt a foreign node (-EOPNOTSUPP from `link_node`).
         if fd::with_table(task, |t| t.get(src_fd).is_some()).unwrap_or(false) {
-            let new_abs = resolve_cwd_path(task, &new_eff);
+            let new_abs = resolve_from_pin(task, &new_eff);
             let r = link_fd_node_impl(task, src_fd, &new_abs);
             if r != -EOPNOTSUPP {
                 ctx.set_return(SyscallReturn::ok(r as u64));

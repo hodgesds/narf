@@ -170,7 +170,7 @@ fn common_path(attr: &[u8; ATTR_BUF], size: usize, allowed_flags: u32) -> Result
     // `resolve_cwd_path`, never `apply_chroot` directly: the latter skips both
     // the cwd join and `//` normalisation, which is how `pivot_root(".", ".")`
     // and systemd's `/run//systemd` paths broke before.
-    Ok(resolve_cwd_path(current_task_id(), &anchored))
+    Ok(resolve_from_pin(current_task_id(), &anchored))
 }
 
 /// Which BPF object class an fd holds, if any.

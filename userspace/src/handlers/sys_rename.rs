@@ -38,8 +38,8 @@ pub(crate) fn sys_rename(ctx: &mut dyn TrapContext) {
     let task = current_task_id();
     let old_last = LastComponent::of(&old_path);
     let new_last = LastComponent::of(&new_path);
-    let old_path = resolve_cwd_path(task, &old_path);
-    let new_path = resolve_cwd_path(task, &new_path);
+    let old_path = resolve_from_pin(task, &old_path);
+    let new_path = resolve_from_pin(task, &new_path);
     rename_absolute(ctx, &old_path, &new_path, old_last, new_last, 0);
 }
 

@@ -41,7 +41,7 @@ use crate::handlers::{
     current_clone_mount_subtree, current_clone_tree_at, current_fs_arc_at, current_mount_arc,
     current_mount_arc_with_source, current_mount_devname_at, current_mount_flags_exact,
     current_mount_list, current_set_mount_flags, current_task_id, fd_path_for_task, mount_admin,
-    parse_proc_self_fd, path_at_or_under, resolve_at_path, resolve_cwd_path, stat_path_dir_aware,
+    parse_proc_self_fd, path_at_or_under, resolve_at_path, resolve_from_pin, stat_path_dir_aware,
 };
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -181,7 +181,7 @@ fn resolve_at_mount_path(task: u64, dfd: u64, raw: &str) -> Result<String, i64> 
     } else {
         resolve_at_path(task, dfd as i64, raw).map_err(|e| -e)?
     };
-    let resolved = resolve_cwd_path(task, &joined);
+    let resolved = resolve_from_pin(task, &joined);
     Ok(if resolved.len() > 1 {
         String::from(resolved.trim_end_matches('/'))
     } else {

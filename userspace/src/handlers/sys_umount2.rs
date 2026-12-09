@@ -111,7 +111,7 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
     // because a symlink's stored target is a name in that view: following it
     // in host space would escape a chroot through its own links.
     let task = current_task_id();
-    let mut visible = resolve_cwd_path_user(task, target_raw.as_str());
+    let mut visible = resolve_from_pin_user(task, target_raw.as_str());
     if flags & UMOUNT_NOFOLLOW == 0 {
         for _ in 0..SYMLOOP_MAX {
             let probe = apply_chroot(visible.trim_end_matches('/'));
@@ -119,7 +119,7 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
                 break;
             };
             visible = if link.starts_with('/') {
-                resolve_cwd_path_user(task, &link)
+                resolve_from_pin_user(task, &link)
             } else {
                 // A relative target resolves against the link's directory.
                 let dir = visible
@@ -127,7 +127,7 @@ pub(crate) fn sys_umount2(ctx: &mut dyn TrapContext) {
                     .rsplit_once('/')
                     .map(|(dir, _)| dir)
                     .unwrap_or("");
-                resolve_cwd_path_user(task, &alloc::format!("{}/{}", dir, link))
+                resolve_from_pin_user(task, &alloc::format!("{}/{}", dir, link))
             };
         }
     }

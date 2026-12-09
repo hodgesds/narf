@@ -25,7 +25,7 @@ pub(crate) fn sys_rmdir(ctx: &mut dyn TrapContext) {
         return;
     }
     let last = LastComponent::of(&path);
-    let path = resolve_cwd_path(current_task_id(), &path);
+    let path = resolve_from_pin(current_task_id(), &path);
     rmdir_absolute(ctx, &path, last);
 }
 

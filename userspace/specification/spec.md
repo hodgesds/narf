@@ -2024,13 +2024,33 @@ reference to their object. `O_NOFOLLOW` preserves the final devtmpfs link and
 A followed proc-fd link lands on the descriptor's file for the path `stat`
 family and `access(2)` too (`stat("/dev/stdin")` with standard input a pipe
 describes the pipe), and a proc-fd link that is NOT the last component is
-jumped by every path syscall: `resolve_cwd_path` and friends rewrite
+jumped by every path syscall: `resolve_from_pin` and friends rewrite
 `/proc/{self,thread-self,<pid>}/fd/N/<rest>` to `<the file's path>/<rest>`
 (`..` in `<rest>` climbs from that file's real directory), so Bun's
 `openat("/proc/self/fd/N/name", O_CREAT|O_EXCL)`, `rename` and `statx`
 through the link reach the directory `N` names. A descriptor with no name
 (a pipe, a socket, a removed directory) is left as written and the walk's
 errno is Linux's (ENOTDIR for a non-directory, ENOENT under a dead one).
+
+Path resolution starts at the process pins, not at strings (Refs #3177).
+`FsPath { dentry, mount_id, active }` is one pinned directory (a `Dentry`
+plus the mount it is on); `FsPaths { root: Option<FsPath>, pwd: FsPath }`
+is a task's pair, kept in `FS_PATH_TABLE` and read through `pwd_pin(task)`
+/ `root_pin(task)`. `chdir` / `chroot` / `fchdir` install pins (dual-written
+with the user-view string, which stays only as a diagnostic mirror until
+the strings are deleted); every other syscall path resolves through
+`resolve_from_pin(task, path)` — relative paths walk from the pwd pin,
+absolute paths from the root pin (or the initial root mount when `root`
+is `None`), with `..`, mount crossings and symlinks decided by dentry
+in `narf_filesystem::resolve_pinned_async`, never by lexical collapse
+or string joins. `resolve_from_pin_user` renders the same resolution in
+the caller's view. `openat2`'s `RESOLVE_*` scope checks are dentry /
+mount-id comparisons against the scope root pin (`ResolveScope.root_pin`):
+BENEATH / IN_ROOT is dentry ancestry, NO_XDEV is the mount id unchanged
+from the dirfd's mount. A pin whose mount was unmounted falls back to
+the legacy string funnel (`resolve_cwd_path`), and downstream VFS calls
+still take host strings and re-resolve them — a remaining TOCTOU window
+a follow-up lane closes by threading the dentry through.
 Executable magic-link stat follows Linux's retained `mm->exe_file` object
 (`kernel/fork.c::get_task_exe_file`, `fs/proc/base.c::proc_exe_link` and
 `proc_pid_get_link`, `fs/namei.c::nd_jump_link`; reference HEAD

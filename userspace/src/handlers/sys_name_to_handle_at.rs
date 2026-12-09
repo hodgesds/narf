@@ -189,7 +189,7 @@ pub(crate) fn sys_name_to_handle_at(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let path = apply_chroot(&raw);
+    let path = resolve_from_pin(task, &raw);
     let mount_id = current_mount_id_at(&path).unwrap_or(0) as i32;
     // Dir-aware resolution (files, directories, mount roots and mount
     // ancestors alike), carrying the object's stable inode. A dir-only

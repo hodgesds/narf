@@ -275,6 +275,7 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
         beneath: resolve & RESOLVE_BENEATH != 0,
         in_root: resolve & RESOLVE_IN_ROOT != 0,
         root: alloc::string::String::new(),
+        root_pin: None,
     };
     if !(scope.beneath || scope.in_root) {
         return Ok(scope);
@@ -308,6 +309,31 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
         fd_path_for_task(task, dirfd as u32).ok_or(EBADF)?
     };
     scope.root = apply_chroot(&root);
+    // The dentry half of the scope root (Refs #3177): the dirfd's
+    // recorded dentry — resolved through the pinned walk from the global
+    // root, since L5 has not recorded the dentry at open time yet — or
+    // the pwd pin for `AT_FDCWD`. `None` leaves the string `root` checks
+    // in place (a detached mount's dirfd).
+    scope.root_pin = if dirfd as u32 as i32 == AT_FDCWD {
+        pwd_pin(task)
+    } else {
+        crate::mqueue::fd_path(task, dirfd as u32)
+            .and_then(|host| {
+                resolve_host_pinned(
+                    task,
+                    &host,
+                    true,
+                    narf_filesystem::PinnedScope::default(),
+                )
+            })
+            .and_then(|resolved| {
+                resolved.target_dentry().map(|dentry| FsPath {
+                    dentry,
+                    mount_id: resolved.mount_id,
+                    active: mount_active_at(task, &resolved.host_path),
+                })
+            })
+    };
     Ok(scope)
 }
 

@@ -88,7 +88,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
             }
             return;
         } else if dirfd == -100 {
-            let path = resolve_cwd_path(task, ".");
+            let path = resolve_from_pin(task, ".");
             access_path(ctx, &path, mode, false, eaccess);
             return;
         } else {
@@ -117,7 +117,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     // cross this final magic link.
     #[cfg(feature = "container")]
     if follow {
-        let path = resolve_cwd_path(task, &effective);
+        let path = resolve_from_pin(task, &effective);
         let proc_prefix = apply_chroot("/proc");
         if let Some(nsfd) = proc_namespace_fd_from_path(task, &path, &proc_prefix) {
             let file: alloc::sync::Arc<dyn narf_filesystem::FileOps> = nsfd;
@@ -147,7 +147,7 @@ fn faccessat_common(ctx: &mut dyn TrapContext, dirfd: u64, path_ptr: u64, mode: 
     // a trailing slash also forces the final link to be followed.
     let path = match literal_walk_check(task, &effective) {
         Ok(Some(dir)) => dir,
-        Ok(None) => resolve_cwd_path(task, &effective),
+        Ok(None) => resolve_from_pin(task, &effective),
         Err(errno) => {
             ctx.set_return(errno_ret(errno));
             return;
