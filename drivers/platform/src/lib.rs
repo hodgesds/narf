@@ -62,9 +62,13 @@ pub mod ec_hotkeys;
 pub mod edac;
 pub mod fan;
 pub mod intel_hid;
-/// Intel VSEC / PMT — telemetry + crashlog capability discovery.
 #[cfg(target_arch = "x86_64")]
 pub mod intel_pmc_core;
+/// Intel PMC USB Type-C mux (`INTC105C`) over the PMC IPC.
+pub mod intel_pmc_mux;
+/// Intel SCU / PMC IPC mailbox (`INTC1026`).
+pub mod intel_scu_ipc;
+/// Intel VSEC / PMT — telemetry + crashlog capability discovery.
 #[cfg(target_arch = "x86_64")]
 pub mod intel_vsec;
 pub mod ipmi;
@@ -362,6 +366,21 @@ pub fn register_initcalls() {
     // retired — the single ACPI brightness owner is
     // `narf_drivers_backlight::acpi_video`, registered from the
     // frame composition root and arbitrated there.
+    // `intel_scu_platform_probe`: the PMC IPC, ahead of its Stage::Late
+    // user below.
+    narf_init::register(
+        Stage::Device,
+        "intel-scu-ipc",
+        intel_scu_ipc::intel_scu_platform_probe_all,
+    );
+    // `pmc_usb_probe`: after narf-drivers-usbpd's Stage::Late
+    // `typec-usb-role-class` initcall has installed the ACPI firmware-node
+    // backend the connector nodes are read through.
+    narf_init::register(
+        Stage::Late,
+        "intel-pmc-mux",
+        intel_pmc_mux::intel_pmc_mux_probe_all,
+    );
     narf_init::register(Stage::Subsys, "intel-hid", || {
         intel_hid::init();
         InitResult::Ok

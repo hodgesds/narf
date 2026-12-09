@@ -767,6 +767,43 @@ Dell and Samsung are not ported: Dell needs the dell-smbios token layer
 by the WMI descriptor, is `dell_laptop::smbios_wmi_call`) and Samsung
 the SABI SMI interface, which NARF does not have.
 
+### 3.15 Intel PMC IPC and PMC USB mux (`narf_drivers_platform::{intel_scu_ipc, intel_pmc_mux}`)
+
+`intel_scu_ipc` is the SCU / PMC IPC mailbox (Linux `intel_scu_ipc.c`,
+`intel_scu_pltdrv.c`): the first memory resource of each present ACPI
+`INTC1026` device (`-ENOMEM` without one) is the register block, one device
+registers (`-EBUSY` for a second) with the class device
+`/sys/class/intel_scu_ipc/intel_scu_ipc`. `IntelScuIpcDev::command_with_size`
+/ `command` / `simple_command` keep Linux's layout (write buffer 0x80, read
+buffer 0x90, command `(size << 16) | (sub << 12) | cmd | IPC_IOC`, at most
+16 bytes each way, `-EINVAL` past that) and outcomes (`-EBUSY` when the
+mailbox is busy at the start, `-ETIMEDOUT` after `IPC_TIMEOUT` = 10 s,
+`-EIO` on the error bit). The commands are futures that sleep: they wait
+for a `narf_lib` mutex (one command at a time) and sleep 25–100 µs between
+status reads (`readx_poll_timeout`), so callers await them from task
+context holding no spinlock. The completion IRQ is not requested (status is
+always polled).
+
+`intel_pmc_mux` binds each present `INTC105C` device (Linux
+`intel_pmc_mux.c`) once the IPC exists (`-EPROBE_DEFER`), at most four
+connector child nodes (`-ERANGE`), and the first present IOM of
+`INTC1072` / `INTC1079` / `INTC107A` / `INTC10EA` (`-ENODEV`), whose status
+register for a port is at `offset + (usb3-port-number - 1) * size`. Each
+connector node (`usb2-port-number`, `usb3-port-number`, optional
+`sbu-orientation` / `hsl-orientation`) registers `<node>-switch`,
+`<node>-mux` (`narf_drivers_extcon::typec_mux`) and a userspace-controllable
+`<node>-role-switch` under `/sys/devices/platform/INTC105C:NN`, and debugfs
+`usb/intel_pmc_mux/INTC105C:NN/port<usb3 - 1>/iom_status` (0400,
+`0x%08x`). The switch records the orientation; the role switch connects
+(with UFP, HSL and SBU orientation bits) or disconnects; the mux sends the
+safe state, USB connect, the DP / TBT / USB4 alternate-mode requests and DP
+HPD, skipping what the IOM status shows is already in effect. Messages are
+`PMC_USBC_CMD` (0xa7) with Linux's bytes; a response with the failure bit
+is `-EBUSY` (tried three times), with the fatal bit `-EIO`. The role switch
+and mux providers are futures that await the IPC (the role-switch class
+holds its sleeping `sw->lock` around them; the IPC mutex nests inside it);
+the orientation switch only records the orientation.
+
 ## 4. ABI versioning
 
 Modelled directly on `userspace/syscall.rs`'s syscall versioning

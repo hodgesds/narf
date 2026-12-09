@@ -19,6 +19,7 @@ narf-capabilities = { path = "../../capabilities" }
 narf-io           = { path = "../../io" }
 narf-memory       = { path = "../../memory" }
 narf-drivers      = { path = "../" }
+narf-drivers-extcon = { path = "../extcon" }
 narf-drivers-platform-thinkpad-led = { path = "thinkpad_led" }
 narf-init         = { path = "../../init" }
 narf-tpm          = { path = "../../tpm" }
