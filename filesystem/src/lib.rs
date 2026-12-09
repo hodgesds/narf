@@ -4465,6 +4465,17 @@ pub struct Mount {
     /// gives the RCU dentry cache the stable root identity Linux gets from
     /// `vfsmount::mnt_root`.
     root: Arc<Dentry>,
+    /// The directory dentry this attachment is grafted at — Linux's
+    /// `struct mount.mnt_mountpoint`. `None` for the initial/root mount,
+    /// which is attached at no directory, and for an attachment whose
+    /// mountpoint did not resolve through the fast RCU walk at attach
+    /// time (cold dcache): the mount itself still works, only the
+    /// follow-down lookup ([`MountNamespace::mount_at_dentry`]) cannot
+    /// see it. Recorded by [`VfsRegistry::mountpoint_for_attach`].
+    mountpoint: Option<Arc<Dentry>>,
+    /// The covering mount's id at attach time — Linux's
+    /// `mnt_parent->mnt_id`. `None` for the initial/root mount.
+    parent: Option<u64>,
     pub handle: Cap<MountPoint, Write>,
     id: u64,
     /// Per-mount VFS flags — Linux's `mnt_flags`, the `MNT_*` set that
@@ -4741,6 +4752,13 @@ impl Mount {
             path,
             fs: self.fs.clone(),
             root: self.root.clone(),
+            // A moved tree keeps its internal parentage: the copies share
+            // the source's mountpoint dentry and parent id, exactly as the
+            // mounts below a pivoted root keep theirs. The moved ROOT's new
+            // attachment point is fixed up by `attach_old_root`, which
+            // grafts it at `put_old`.
+            mountpoint: self.mountpoint.clone(),
+            parent: self.parent,
             handle: Cap::<MountPoint, Write>::bootstrap(),
             id: alloc_mount_id(),
             flags: core::sync::atomic::AtomicU64::new(self.flags()),
@@ -4772,6 +4790,19 @@ impl Mount {
         self.group_id() != 0
     }
 
+    /// The directory dentry this attachment is grafted at
+    /// (`mnt_mountpoint`), or `None` for the initial/root mount and for
+    /// an attachment whose mountpoint did not resolve at attach time.
+    pub fn mountpoint(&self) -> Option<Arc<Dentry>> {
+        self.mountpoint.clone()
+    }
+
+    /// The covering mount's id at attach time (`mnt_parent->mnt_id`), or
+    /// `None` for the initial/root mount.
+    pub fn parent(&self) -> Option<u64> {
+        self.parent
+    }
+
     /// Set (or clear, with `0`) this mount's peer-group id in place — Linux's
     /// `set_mnt_shared` / `change_mnt_propagation` on a live mount.
     pub fn set_group_id(&self, gid: u64) {
@@ -4796,6 +4827,42 @@ impl fmt::Debug for Mount {
             .field("path", &self.path.as_str())
             .field("fs", &self.fs.name())
             .finish_non_exhaustive()
+    }
+}
+
+/// What a mount-table lookup hands out: the attachment's identity and the
+/// two dentries the pinned walk needs, as plain data.
+///
+/// `Mount` itself is not `Clone` — it owns the unmount capability and
+/// mutable atomics — and a lookup must not mint a second `Mount` claiming
+/// the same id with a fresh handle, so lookups return this instead of a
+/// `Mount`. The pinned walk's follow-down needs `id` + `root`; the
+/// `..`-up crossing (Linux `follow_up`) needs `mountpoint` + `parent`.
+#[derive(Clone)]
+pub struct MountLink {
+    /// This attachment's mount id.
+    pub id: u64,
+    /// Canonical root dentry of the attachment (`vfsmount::mnt_root`).
+    pub root: Arc<Dentry>,
+    /// The directory dentry the attachment is grafted at
+    /// (`mnt_mountpoint`), if one was recorded at attach time.
+    pub mountpoint: Option<Arc<Dentry>>,
+    /// The covering mount's id at attach time (`mnt_parent->mnt_id`), if
+    /// one was recorded at attach time.
+    pub parent: Option<u64>,
+    /// This attachment's superblock pin (`s_active`).
+    pub active: Arc<super_active::SuperActive>,
+}
+
+impl MountLink {
+    fn from_mount(mount: &Mount) -> Self {
+        Self {
+            id: mount.id,
+            root: mount.root.clone(),
+            mountpoint: mount.mountpoint.clone(),
+            parent: mount.parent,
+            active: Arc::clone(&mount.active),
+        }
     }
 }
 
@@ -5717,6 +5784,15 @@ impl MountNamespace {
                 path: m.path.clone(),
                 fs: m.fs.clone(),
                 root: m.root.clone(),
+                // A namespace copy is a new attachment over the same
+                // filesystems, so it keeps the source's mountpoint dentry
+                // and parent id verbatim — the same rule as the flags,
+                // peer group, source and superblock pin above. The ids
+                // are fresh in this namespace, so a copied `parent` names
+                // the covering mount's id in the SOURCE namespace; a
+                // lookup by that id must run against the source table.
+                mountpoint: m.mountpoint.clone(),
+                parent: m.parent,
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
                 // A namespace clone copies the mount's flags with it:
@@ -5980,6 +6056,24 @@ impl MountNamespace {
         abs: &str,
     ) -> Option<(u64, bool, Arc<super_active::SuperActive>)> {
         self.store().mount_reference_at(abs)
+    }
+
+    /// The attachment grafted at `dentry` in this namespace, if one was
+    /// recorded at attach time — the walk's follow-down check (Linux
+    /// `__lookup_mnt` / `follow_down`). Pointer identity on the
+    /// mountpoint dentry; the topmost attachment wins when several mounts
+    /// stack at one mountpoint. `None` when no mount in this namespace
+    /// recorded `dentry` as its mountpoint — including mounts whose
+    /// mountpoint did not resolve at attach time.
+    pub fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
+        self.store().mount_link_at_dentry(dentry)
+    }
+
+    /// The attachment with mount id `id` in this namespace, if it is
+    /// still mounted — the parent-chain walk's lookup (Linux
+    /// `follow_up` / `mnt_parent`).
+    pub fn mount_by_id(&self, id: u64) -> Option<MountLink> {
+        self.store().mount_link_by_id(id)
     }
 
     /// Clone the filesystem object of the visible mount covering `abs`.
@@ -6669,6 +6763,42 @@ impl VfsRegistry {
         self.lookup.store(next, &guard);
     }
 
+    /// The mountpoint dentry and covering-mount id a new attachment at
+    /// `path` grafts onto, resolved against the CURRENT (pre-attach)
+    /// table — Linux's `graft_tree` parent (`mnt_parent`) and mountpoint
+    /// (`mnt_mountpoint`), which `do_add_mount` takes from the path
+    /// lookup before grafting.
+    ///
+    /// The covering mount is the one `lookup_covering_mount` finds for
+    /// `path` itself: for a fresh mountpoint that is the mount owning
+    /// the directory, and the walk below lands on the directory's
+    /// dentry; for a mount stacked over an existing mountpoint the
+    /// relative part is empty and the mountpoint IS the covering
+    /// mount's root dentry, with the covering mount as parent — the
+    /// same answer Linux's `follow_down` gives the lookup.
+    ///
+    /// `(None, None)` when there is no covering mount yet (the
+    /// initial/root mount) or the mountpoint does not resolve through
+    /// the fast RCU walk (cold dcache, or a target directory that does
+    /// not exist in the covering filesystem). Callers record that as
+    /// `None`/`None`: the mount still attaches and resolves exactly as
+    /// before, only the follow-down lookup cannot see it. The walk is
+    /// deliberately sync and best-effort — the slow path is async and
+    /// attach runs in sync contexts that must not block on it.
+    ///
+    /// Call before taking the writer lock: the lookup takes only the
+    /// RCU read side.
+    fn mountpoint_for_attach(&self, path: &str) -> (Option<Arc<Dentry>>, Option<u64>) {
+        let Some(covering) = self.lookup_covering_mount(path) else {
+            return (None, None);
+        };
+        let rel = &path[covering.rel_start..];
+        match pathwalk::resolve_directory(covering.root, rel) {
+            pathwalk::FastDirectory::Hit(dentry) => (Some(dentry), Some(covering.id)),
+            _ => (None, None),
+        }
+    }
+
     /// Pin the covering mount from one immutable table version. The returned
     /// `Arc` legitimizes the result before the RCU read section ends, exactly
     /// as Linux converts an RCU-walk mount into a referenced path before a
@@ -6782,6 +6912,9 @@ impl VfsRegistry {
         // is introduced with the module registry.
         let module_pins = mount_module_pins(&arc, None)?;
         let active = super_active::activate(&arc, module_pins.clone());
+        // The mountpoint/parent are resolved against the pre-attach table,
+        // before the writer lock (see `mountpoint_for_attach`).
+        let (mountpoint, parent) = self.mountpoint_for_attach(path);
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6789,6 +6922,8 @@ impl VfsRegistry {
                 path: alloc::string::String::from(path),
                 fs: arc,
                 root,
+                mountpoint,
+                parent,
                 handle,
                 id: alloc_mount_id(),
                 flags: core::sync::atomic::AtomicU64::new(flags),
@@ -6893,6 +7028,11 @@ impl VfsRegistry {
         // is introduced with the module registry.
         let module_pins = mount_module_pins(&fs, devname)?;
         let active = super_active::activate(&fs, module_pins.clone());
+        // The mountpoint/parent are resolved against the pre-attach table,
+        // before the writer lock (see `mountpoint_for_attach`). `attach_bind`
+        // funnels through here, so a bind records the mountpoint of its
+        // target the same way a fresh mount does.
+        let (mountpoint, parent) = self.mountpoint_for_attach(path);
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6900,6 +7040,8 @@ impl VfsRegistry {
                 path: alloc::string::String::from(path),
                 fs,
                 root,
+                mountpoint,
+                parent,
                 handle,
                 id: alloc_mount_id(),
                 flags: core::sync::atomic::AtomicU64::new(flags),
@@ -7250,6 +7392,11 @@ impl VfsRegistry {
                 alloc::format!("{}{}", put_old.trim_end_matches('/'), rel)
             }
         };
+        // The pivot grafts the old tree at `put_old`: the reattached
+        // root's new parent is the mount containing `put_old`, its
+        // mountpoint the `put_old` dentry. Resolved before the writer
+        // lock, like `bind_root` above.
+        let (put_old_mountpoint, put_old_parent) = self.mountpoint_for_attach(put_old);
         let mut q = self.inner.lock();
         let new_top = q.iter().rposition(|m| m.path == new_root);
         let in_new_root = |index: usize, mount: &Mount| {
@@ -7266,6 +7413,8 @@ impl VfsRegistry {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
                 fs,
+                mountpoint: put_old_mountpoint,
+                parent: put_old_parent,
                 handle: Cap::<MountPoint, Write>::bootstrap(),
                 id: alloc_mount_id(),
                 flags: core::sync::atomic::AtomicU64::new(
@@ -7284,7 +7433,18 @@ impl VfsRegistry {
                     .rposition(|m| m.path == old_root)
                     .ok_or(FsError::NotFound)?;
                 originals.push(q[top].id);
-                q[top].attached_copy(String::from(put_old))
+                let mut root_copy = q[top].attached_copy(String::from(put_old));
+                // `attached_copy` preserves the source's parentage, which
+                // is right for the mounts below the old root — but the
+                // moved ROOT is grafted at `put_old`, so its parent is
+                // the mount containing `put_old`. Only override when the
+                // graft point resolved; otherwise keep the preserved
+                // values rather than clobbering them with `None`.
+                if let (Some(mp), Some(pid)) = (&put_old_mountpoint, put_old_parent) {
+                    root_copy.mountpoint = Some(mp.clone());
+                    root_copy.parent = Some(pid);
+                }
+                root_copy
             }
         };
         let root_id = root_copy.id;
@@ -7399,6 +7559,38 @@ impl VfsRegistry {
             }
         }
         None
+    }
+
+    /// The attachment grafted at `dentry`, if one was recorded at attach
+    /// time: the walk's follow-down check (Linux `__lookup_mnt` /
+    /// `follow_down` — is this dentry a mountpoint, and if so onto which
+    /// mount's root does the walk switch?). Pointer identity on the
+    /// mountpoint dentry (`core::ptr::eq` on the addresses — the
+    /// `Arc::ptr_eq` rule for a borrowed dentry): two dentries for the
+    /// same path spelling are different directories after a
+    /// rename/re-create. The topmost attachment wins when several mounts
+    /// stack at one mountpoint, matching `resolve_absolute`. `None` when
+    /// no mount in this table recorded `dentry` as its mountpoint —
+    /// including mounts whose mountpoint did not resolve at attach time.
+    fn mount_link_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
+        let q = self.inner.lock();
+        q.iter()
+            .rev()
+            .find(|m| {
+                m.mountpoint
+                    .as_ref()
+                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
+            })
+            .map(MountLink::from_mount)
+    }
+
+    /// The attachment with mount id `id` in this table, if it is still
+    /// mounted. The parent-chain walk (Linux `follow_up` / `mnt_parent`)
+    /// climbs through this: a mount's `parent` names the covering mount's
+    /// id at attach time.
+    fn mount_link_by_id(&self, id: u64) -> Option<MountLink> {
+        let q = self.inner.lock();
+        q.iter().find(|m| m.id == id).map(MountLink::from_mount)
     }
 
     /// ID of the visible mount covering `abs`.

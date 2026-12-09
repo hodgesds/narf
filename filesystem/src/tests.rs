@@ -7613,3 +7613,187 @@ kernel_test_in!(
     "filesystem/root_selector",
     smoke_root_mount_boot_only_skips_unidentified_disks
 );
+
+// ── #3177 L1b: Mount mountpoint + parent id ─────────────────────────────
+// Refs #3177. The mountpoint dentry and covering-mount id recorded on
+// `Mount` at attach time, and the `mount_at_dentry` / `mount_by_id`
+// lookups the pinned walk uses for follow-down / follow-up.
+//
+// The fixture is a fresh, empty mount namespace (`from_mounts(&[], None)`)
+// so no boot-time mount can cover the test paths: the first attach in it
+// is a genuine root attach (no mountpoint, no parent), and a second
+// attach at the same path stacks exactly on the first — its mountpoint is
+// the first mount's root dentry and its parent the first mount's id, with
+// an empty relative part, so no dcache walk is needed and the expectation
+// does not depend on cache warmth.
+
+/// Build a fresh, empty mount namespace with a MemFs at `/l1b-a` and a
+/// second MemFs stacked on the same path. Returns `(namespace, parent_id,
+/// parent_root_dentry, child_id, child_root_dentry)`. `None` on any setup
+/// failure, so the smokes fail loudly instead of asserting on a half-built
+/// fixture.
+fn l1b_stacked_mounts() -> Option<(
+    alloc::sync::Arc<crate::MountNamespace>,
+    u64,
+    alloc::sync::Arc<crate::Dentry>,
+    u64,
+    alloc::sync::Arc<crate::Dentry>,
+)> {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    let ns = MountNamespace::from_mounts(&[], None);
+    let auth = bootstrap_mount_authority();
+    let parent_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-parent", &[]));
+    ns.mount_arc(&auth, "/l1b-a", parent_fs).ok()?;
+    let parent_id = ns.mount_id_at("/l1b-a")?;
+    let parent_root = ns.resolve_absolute_with_root("/l1b-a", |_, root, _| root)?;
+    let child_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-child", &[]));
+    ns.mount_arc(&auth, "/l1b-a", child_fs).ok()?;
+    let child_id = ns.mount_id_at("/l1b-a")?;
+    let child_root = ns.resolve_absolute_with_root("/l1b-a", |_, root, _| root)?;
+    Some((ns, parent_id, parent_root, child_id, child_root))
+}
+
+fn smoke_mount_records_mountpoint_and_parent() -> TestResult {
+    use alloc::sync::Arc;
+    let Some((ns, parent_id, parent_root, child_id, _child_root)) = l1b_stacked_mounts() else {
+        return TestResult::Fail("stacked-mount fixture failed to build");
+    };
+    if child_id == parent_id {
+        return TestResult::Fail("stacked child reused the parent mount id");
+    }
+    // The first mount in an empty namespace is a root attach: no covering
+    // mount, so no mountpoint and no parent.
+    let Some(parent_link) = ns.mount_by_id(parent_id) else {
+        return TestResult::Fail("mount_by_id missed the parent mount");
+    };
+    if parent_link.mountpoint.is_some() || parent_link.parent.is_some() {
+        return TestResult::Fail("first mount in an empty namespace must record None/None");
+    }
+    // The stacked child grafts onto the parent mount's root dentry.
+    let Some(child_link) = ns.mount_by_id(child_id) else {
+        return TestResult::Fail("mount_by_id missed the child mount");
+    };
+    if child_link.parent != Some(parent_id) {
+        return TestResult::Fail("child mount did not record the covering mount as parent");
+    }
+    if !child_link
+        .mountpoint
+        .as_ref()
+        .is_some_and(|mp| Arc::ptr_eq(mp, &parent_root))
+    {
+        return TestResult::Fail("child mount did not record the parent root as mountpoint");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_mount_records_mountpoint_and_parent);
+
+fn smoke_mount_initial_root_has_no_mountpoint_or_parent() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    let ns = MountNamespace::from_mounts(&[], None);
+    let auth = bootstrap_mount_authority();
+    let fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-root", &[]));
+    if ns.mount_arc(&auth, "/", fs).is_err() {
+        return TestResult::Fail("root mount failed");
+    }
+    let Some(id) = ns.mount_id_at("/") else {
+        return TestResult::Fail("no mount id for the root mount");
+    };
+    let Some(link) = ns.mount_by_id(id) else {
+        return TestResult::Fail("mount_by_id missed the root mount");
+    };
+    if link.mountpoint.is_some() || link.parent.is_some() {
+        return TestResult::Fail("initial root mount must record None/None");
+    }
+    // Nothing is grafted at the root mount's own root dentry.
+    let Some(root) = ns.resolve_absolute_with_root("/", |_, root, _| root) else {
+        return TestResult::Fail("no root dentry for the root mount");
+    };
+    if ns.mount_at_dentry(&root).is_some() {
+        return TestResult::Fail("mount_at_dentry found a mount at the root's own root");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_mount_initial_root_has_no_mountpoint_or_parent
+);
+
+fn smoke_mount_snapshot_preserves_mountpoint_and_parent() -> TestResult {
+    use alloc::sync::Arc;
+    let Some((ns, parent_id, parent_root, child_id, _child_root)) = l1b_stacked_mounts() else {
+        return TestResult::Fail("stacked-mount fixture failed to build");
+    };
+    let snap = ns.snapshot();
+    // The snapshot's topmost mount at `/l1b-a` is the child's copy: a
+    // fresh id, but the mountpoint dentry and parent id copied verbatim —
+    // the parent id names the covering mount in the SOURCE namespace.
+    let Some(copy_id) = snap.mount_id_at("/l1b-a") else {
+        return TestResult::Fail("snapshot has no mount at /l1b-a");
+    };
+    if copy_id == child_id {
+        return TestResult::Fail("snapshot reused the source mount id");
+    }
+    let Some(copy) = snap.mount_by_id(copy_id) else {
+        return TestResult::Fail("mount_by_id missed the snapshot copy");
+    };
+    if copy.parent != Some(parent_id) {
+        return TestResult::Fail("snapshot copy did not preserve the parent id");
+    }
+    if !copy
+        .mountpoint
+        .as_ref()
+        .is_some_and(|mp| Arc::ptr_eq(mp, &parent_root))
+    {
+        return TestResult::Fail("snapshot copy did not preserve the mountpoint dentry");
+    }
+    // The follow-down lookup in the snapshot finds the copy by the same
+    // mountpoint dentry.
+    let Some(found) = snap.mount_at_dentry(&parent_root) else {
+        return TestResult::Fail("mount_at_dentry missed the snapshot copy");
+    };
+    if found.id != copy_id {
+        return TestResult::Fail("mount_at_dentry found the wrong mount in the snapshot");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_mount_snapshot_preserves_mountpoint_and_parent
+);
+
+fn smoke_mount_at_dentry_lookup() -> TestResult {
+    use crate::{Dentry, FsInstance, MemFs};
+    use alloc::sync::Arc;
+    let Some((ns, _parent_id, parent_root, child_id, child_root)) = l1b_stacked_mounts() else {
+        return TestResult::Fail("stacked-mount fixture failed to build");
+    };
+    // Positive: the parent's root dentry is the child's mountpoint, and
+    // the lookup returns the child's root dentry alongside its id.
+    let Some(found) = ns.mount_at_dentry(&parent_root) else {
+        return TestResult::Fail("mount_at_dentry missed the stacked child");
+    };
+    if found.id != child_id {
+        return TestResult::Fail("mount_at_dentry found the wrong mount");
+    }
+    if !Arc::ptr_eq(&found.root, &child_root) {
+        return TestResult::Fail("mount_at_dentry returned the wrong root dentry");
+    }
+    // Negative: the child's own root is no mount's mountpoint.
+    if ns.mount_at_dentry(&child_root).is_some() {
+        return TestResult::Fail("mount_at_dentry matched the child's own root");
+    }
+    // Negative: a dentry from a filesystem that is not mounted anywhere.
+    let other: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("l1b-other", &[]));
+    let other_root = Dentry::root(other.root());
+    if ns.mount_at_dentry(&other_root).is_some() {
+        return TestResult::Fail("mount_at_dentry matched an unmounted dentry");
+    }
+    // Negative: an id no mount carries.
+    if ns.mount_by_id(u64::MAX).is_some() {
+        return TestResult::Fail("mount_by_id matched an unknown id");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_mount_at_dentry_lookup);
