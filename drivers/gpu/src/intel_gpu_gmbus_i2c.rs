@@ -71,7 +71,7 @@ pub(crate) struct GmbusAdapter<W: MmioWindow + Send + Sync + core::fmt::Debug> {
     /// Registry key: unique per GPU and pin.
     key: String,
     /// `"i915 gmbus <pin>"`.
-    name: String,
+    adapter_name: String,
     parent: Option<String>,
     pin: PinPair,
     window: W,
@@ -84,7 +84,7 @@ impl<W: MmioWindow + Send + Sync + core::fmt::Debug> GmbusAdapter<W> {
     pub(crate) fn new(key: String, pin_name: &str, pin: PinPair, window: W) -> Self {
         Self {
             key,
-            name: crate::drm_i2c::i915_gmbus_name(pin_name),
+            adapter_name: crate::drm_i2c::i915_gmbus_name(pin_name),
             parent: None,
             pin,
             window,
@@ -133,10 +133,7 @@ impl<W: MmioWindow + Send + Sync + core::fmt::Debug + 'static> I2cBus for GmbusA
             .iter_mut()
             .map(|op| match op {
                 I2cOp::Write(data) => GmbusMsg::Write { addr, data },
-                I2cOp::Read(buf) => GmbusMsg::Read {
-                    addr,
-                    buf: &mut **buf,
-                },
+                I2cOp::Read(buf) => GmbusMsg::Read { addr, buf },
             })
             .collect();
         self.run(&mut msgs).await
@@ -181,7 +178,7 @@ impl<W: MmioWindow + Send + Sync + core::fmt::Debug + 'static> I2cBus for GmbusA
     }
 
     fn adapter_name(&self) -> &str {
-        &self.name
+        &self.adapter_name
     }
 
     fn sysfs_parent(&self) -> Option<String> {
