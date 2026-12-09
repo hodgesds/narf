@@ -15,8 +15,10 @@
 //! of that read and production has none to give: `seed` publishes the board
 //! limits and the hwmon node, and measurements read empty.
 //! `thermal_alert`/`hw_ctf_alert` are the interrupt side, confirmed against
-//! the IRQ alone because no sensor can be read yet; throttling is counted
-//! from the SMU-to-driver interrupt (`thermal`). `power1_cap` is validated
+//! the IRQ alone because no sensor can be read yet; throttling will be
+//! counted from the SMU-to-driver interrupt (`thermal`) once the platform
+//! run loop lands and drives `Monitor::handle` — today no production
+//! caller of it exists, so the counter stays zero. `power1_cap` is validated
 //! by [`power_cap_request`] but not writable until the platform can apply
 //! it, so hwmon publishes read-only.
 use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};

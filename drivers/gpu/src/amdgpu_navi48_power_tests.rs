@@ -583,3 +583,42 @@ kernel_test_in!(
     "drivers/gpu/navi48-power",
     navi48_performance_pending_writes_coalesce_and_cancel_without_applying
 );
+
+/// What the IH drain does with a high-threshold thermal event: the
+/// monitor's `Ok(true)` raises one delayed software-CTF confirmation
+/// (`thermal_alert`), and a second event while it is pending raises no
+/// second one. This is the drain → `thermal_alert` link, driven
+/// through the production entry point: a full `Service::drain` needs
+/// hardware IH rings and a real-MMIO monitor, so no fixture can drive
+/// it, and the spawned confirmation itself ends in a poweroff on a
+/// confirmed trip, so the test never lets it get there — it bumps
+/// `GENERATION` and cancels the slot right after the claim, so the
+/// spawned task sees a stale generation and returns before reading
+/// metrics. `GENERATION` is left bumped on purpose: restoring it
+/// would re-arm the trip.
+fn navi48_ih_thermal_event_raises_one_delayed_confirmation() -> TestResult {
+    let generation = GENERATION.load(Ordering::Acquire);
+    // The drain's `Ok(true)` arm, exactly: one alert per hot episode.
+    thermal_alert(118);
+    if ALERTS.claim(generation).is_some() {
+        return TestResult::Fail("a pending alert must refuse a second claim");
+    }
+    // A second event while the confirmation is pending raises nothing.
+    thermal_alert(118);
+    if ALERTS.claim(generation).is_some() {
+        return TestResult::Fail("a second thermal event must not raise a second alert");
+    }
+    // Disarm the spawned confirmation before it can run: it must see a
+    // stale generation and return without reading metrics or tripping.
+    GENERATION.store(generation.wrapping_add(1).max(1), Ordering::Release);
+    ALERTS.cancel();
+    if ALERTS.claim(GENERATION.load(Ordering::Acquire)).is_none() {
+        return TestResult::Fail("the alert slot must be free again after cancel");
+    }
+    ALERTS.cancel();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48-power",
+    navi48_ih_thermal_event_raises_one_delayed_confirmation
+);

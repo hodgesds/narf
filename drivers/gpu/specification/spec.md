@@ -4744,7 +4744,9 @@ callback and SMUIO14.0.2 retain 0xe4/0xe5; unrelated revisions remain rejected.
 ### RX 6000/RX 9000 device queries, scheduling and memory pressure
 
 Native RX 6000 and RX 9000 primary/render INFO ioctls serve TIMESTAMP and
-SENSOR through `amdgpu_info_stats` under their retained platform owner. RX 9000
+SENSOR through `amdgpu_info_stats` under their retained platform owner.
+The sensor read itself takes only the per-generation SMU lock, never the
+owner, so it cannot stall submission or presentation. RX 9000
 acquires a runtime-PM reference before OWNER, so suspended devices resume before
 MMIO. Timestamp sampling uses SMUIO11 bank 1 offsets 0x102/0x103 on discrete
 RDNA2 and SMUIO14.0.2 offsets 0x2d/0x2e on RDNA4. A bounded high/low/high sample
@@ -5770,13 +5772,15 @@ The power fields are watts on Renoir (`CurrentSocketPower`,
 two decoders keep distinct types. The staging area is zeroed before
 each transfer, so an acknowledged but unwritten table decodes as
 zeros rather than stale data. A clean rejection is that read's error
-and the next read asks again; a terminal SMU failure is kept and
-returned to later readers without mailbox traffic. Each read is
+and the next read asks again; so is a timeout or a truncated table —
+only errors no later read can fix (a read before the buffer is
+published, a missing MP1 window) are kept and returned to later
+readers without mailbox traffic. Each read is
 folded into `ApuSnapshot` (`metrics` with the time it was read,
 `error`, `reads`) like the discrete owners' `Snapshot` — the last
 reading retained across a failure, never fabricated.
 `amdgpu_apu_platform::attach` publishes the buffer, keeps the owner
-and its mailbox in the platform's `OWNER` mutex and spawns nothing;
+and its mailbox in the `TELEMETRY` mutex and spawns nothing;
 `amdgpu_apu_platform::read_metrics().await` is the one path to them.
 It registers the Linux APU hwmon set that the metrics table backs
 (`hwmon_attributes_visible`: no fan, PWM, temperature limits,
@@ -5861,7 +5865,8 @@ applied level and profile, and PMFW's PPT limit read once). Through the shared
 `amdgpu_hwmon` it publishes `/sys/class/hwmon/hwmon<N>` (first free N) named
 `amdgpu`. It spawns no monitor, as Linux has none: an idle system sends PMFW
 no sensor message. A measurement attribute read is one
-`amdgpu_navi48_platform::read_metrics_with` under the platform owner, which is
+`amdgpu_navi48_platform::read_metrics_with` under the SMU lock alone,
+never the platform owner, which is
 `Smu::read_metrics` and its 1 ms cache; labels and board limits need no
 hardware. A stopped owner (suspend, reset, loss) answers EBUSY or its cause
 without taking the platform owner, as `amdgpu_pm_get_access_if_active` neither
@@ -5900,14 +5905,14 @@ own, and Linux's SMU14 interrupt handler handles no throttling context.
 Software CTF is interrupt-driven, as `smu_v14_0_irq_process` and
 `smu_swctf_delayed_work_handler`: the THM high-threshold interrupt armed at
 `software_shutdown_temp` starts one 50 ms delay per owner
-(`thermal_alert`), after which the hotspot is read under the platform owner.
-At or above the limit — or, fail-safe as in Linux, with no reading or no
+(`thermal_alert`), after which the hotspot is read through the SMU lock
+alone. At or above the limit — or, fail-safe as in Linux, with no reading or no
 limit — it requests the existing orderly hardware-protection shutdown
 (`hw_protection_shutdown`, 10 s filesystem-sync budget and its independent
-forced fallback). The decision runs synchronously under the same platform
-owner that produced the reading, so reset/PM cannot publish a successor
-between generation validation and notification. Only the first trip per hot
-episode notifies; a reading below the limit ends that episode. Platform
+forced fallback). The decision is gated on the interrupt's captured
+generation (`thermal_trip_if_current`), so a reset/PM successor published
+between the reading and the notification is never notified by the stale
+task. Only the first trip per hot episode notifies; a reading below the limit ends that episode. Platform
 diagnostics carry the latest snapshot: the last reading and when it was
 read, the count of reads, and the stop cause. The DRM card's `power_dpm_force_performance_level` accepts native
 RX 9000 `auto|low|high` through `amdgpu_navi48_power::request_level` and
@@ -5967,7 +5972,7 @@ non-retryable. A returned failure stops the service and fails the handoff.
 
 Exact THM sources0/1 count high/low events; THM has no guessed per-vector ACK.
 A high alert coalesces one owner-bound confirmation task with Linux's50 ms
-SW CTF delay. It reads a fresh hotspot under the platform owner. Confirmed
+SW CTF delay. It reads a fresh hotspot through the SMU lock alone. Confirmed
 below-threshold data dismisses the alert; unreadable data after a known high
 IRQ requests shutdown as smu_swctf_delayed_work_handler does. Reset/PM cancels
 the old pending claim and generation, and an old task cannot clear a new
@@ -12387,7 +12392,8 @@ operation fails the owner. Cancellation retains the in-flight state.
 `amdgpu_navi22_power`: the shared `amdgpu_hwmon` node
 `/sys/class/hwmon/hwmon<N>` named `amdgpu`. It spawns no monitor, as Linux has
 none: an idle system sends PMFW no sensor message. A measurement attribute
-read is one `amdgpu_navi22_platform::read_sensor` under the platform owner, of
+read is one `amdgpu_navi22_platform::read_sensor` under the SMU lock alone,
+never the platform owner, of
 the `Sensor` that `sensor_of(name)` gives — Linux's getter for that attribute —
 so a burst of attribute reads costs one metrics transfer per 1 ms. A failed
 read is that read's errno: a timed-out metrics query reports ETIMEDOUT, and
@@ -12436,8 +12442,11 @@ and admits the per-ASIC report (`Platform::log_throttling`,
 `smu->ppt_funcs->log_thermal_throttling_event`) once per 59 s window
 (`adev->throttling_logging_rs`: `(60 - 1) * HZ`, burst 1). sienna_cichlid has
 no such callback in Linux, so on Navi22 the event is counted and nothing is
-logged. The Navi31 interrupt path counts the same context
-(`amdgpu_navi31_thermal::Status::throttling`).
+logged. The Navi31 interrupt path will count the same context
+(`amdgpu_navi31_thermal::Status::throttling`) once the platform run loop
+lands and drives `Monitor::handle`: today no production caller of it
+exists and the counter stays zero, so this is wired code awaiting its
+activator, not live counting.
 NARF has no userspace poweroff helper or write-back, so `orderly_poweroff(true)`
 reduces to its forced fallback, `narf_power::system::power_off()`.
 `amdgpu_navi22_thermal::status()` (also in platform `Diagnostics::thermal`)

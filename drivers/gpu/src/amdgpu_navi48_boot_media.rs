@@ -197,14 +197,16 @@ impl ColdBoot {
             let doorbells =
                 unsafe { mes::map_doorbells(&hw.pci, &hw.authority) }.map_err(Error::Mes)?;
             // SAFETY: no competing media owner or power writer.
-            let power = unsafe {
-                hw.smu
-                    .as_mut()
-                    .ok_or(Error::Invalid)?
-                    .set_vcn_power(true)
-                    .await
-            }
-            .map_err(Error::Smu)?;
+            let power = {
+                let mut slot = smu::lock().await;
+                unsafe {
+                    slot.as_mut()
+                        .ok_or(Error::Invalid)?
+                        .set_vcn_power(true)
+                        .await
+                }
+                .map_err(Error::Smu)?
+            };
             hw.power = Some(power);
             let firmware = hw.psp.as_ref().ok_or(Error::Invalid)?.media_firmware();
             let vcn = hw.vcn.as_mut().ok_or(Error::Invalid)?;
@@ -279,16 +281,16 @@ impl ColdBoot {
             // SAFETY: no client publication; the proof drained its whole ring.
             unsafe { hw.vcn.as_mut().ok_or(Error::Invalid)?.stop().await }.map_err(Error::Vcn)?;
             // SAFETY: stop proved VCPU/LMI retirement before domain power-down.
-            hw.power = Some(
+            hw.power = Some({
+                let mut slot = smu::lock().await;
                 unsafe {
-                    hw.smu
-                        .as_mut()
+                    slot.as_mut()
                         .ok_or(Error::Invalid)?
                         .set_vcn_power(false)
                         .await
                 }
-                .map_err(Error::Smu)?,
-            );
+                .map_err(Error::Smu)?
+            });
             let handle = hw.vcn_owner.ok_or(Error::Invalid)?;
             dispatch::retire(handle).map_err(|_| Error::Interrupts(ih::Error::Protocol))?;
             hw.vcn_owner = None;

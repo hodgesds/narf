@@ -125,7 +125,8 @@ fn observe_thermal(generation: u64, hotspot_milli: Option<i32>, limit: u16) {
     }
 }
 /// The retained thermal IRQ controller captured a high-threshold event.
-/// One task per owner waits 50 ms, then confirms under OWNER. No IRQ-safe
+/// One task per owner waits 50 ms, then confirms through the SMU lock
+/// alone, never the platform owner. No IRQ-safe
 /// lock is held while it waits or requests the orderly worker.
 pub(crate) fn thermal_alert(limit: u16) {
     let generation = GENERATION.load(Ordering::Acquire);
@@ -212,8 +213,8 @@ pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
 }
 
-/// Record what one owner-serialized metrics read returned. Called under the
-/// platform owner, so records keep firmware acquisition order; a stopped
+/// Record what one SMU-lock-serialized metrics read returned. Called under
+/// the SMU lock, so records keep firmware acquisition order; a stopped
 /// owner's late answer is not recorded.
 pub(crate) fn note(metrics: &Result<Metrics, smu::Error>, now_ns: u64) {
     let mut published = SNAPSHOT.lock();

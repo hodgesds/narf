@@ -188,23 +188,24 @@ fn register_node() -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> 
     Some(node)
 }
 
-/// Publish a hwmon device with selected writable attributes. A measured
-/// attribute's failed read is its errno; a writable one reads its stored
-/// value, which needs no hardware.
+/// Publish a hwmon device with selected writable attributes. A failed
+/// read is its errno, whether or not the attribute is writable: the
+/// fallible writable helper carries the show error to the reader instead
+/// of rendering an empty string.
 pub(crate) fn publish_writable(
     names: Vec<&'static str>,
     show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
     writable: &[&'static str],
     store: fn(&'static str, &[u8]) -> Result<(), narf_filesystem::FsError>,
 ) {
-    use narf_filesystem::sysfs::{kobject_add_fallible_attr, kobject_add_writable_attr};
+    use narf_filesystem::sysfs::{kobject_add_fallible_attr, kobject_add_fallible_writable_attr};
     let Some(node) = register_node() else { return };
     for name in names {
         if writable.contains(&name) {
-            kobject_add_writable_attr(
+            kobject_add_fallible_writable_attr(
                 &node,
                 name,
-                move || show(name).unwrap_or_default(),
+                move || show(name),
                 move |b| store(name, b),
             );
         } else {

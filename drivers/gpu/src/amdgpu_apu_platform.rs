@@ -13,7 +13,7 @@
 //!      different message or table definitions and keep their own owner;
 //!   3. allocate the owner with its own DMA-coherent buffer
 //!      (`with_coherent_buffer`), publish the buffer's address once
-//!      (`publish_dram_addr`), retain owner and mailbox in [`OWNER`] and
+//!      (`publish_dram_addr`), retain owner and mailbox in [`TELEMETRY`] and
 //!      publish the hwmon node.
 //!
 //! # Sensors on demand
@@ -50,7 +50,7 @@
 //!
 //! Both the owner and the mailbox are then retained for the device
 //! lifetime: the owner is leaked into a `&'static mut` held, with the
-//! mailbox, by [`OWNER`]. The leak is deliberate, not a shortcut: the
+//! mailbox, by [`TELEMETRY`]. The leak is deliberate, not a shortcut: the
 //! SMU keeps DMAing into the published buffer after
 //! `publish_dram_addr` (dropping the owner would free frames the SMU
 //! still writes). This matches the leaked-`Box` PerCpu precedent in
@@ -106,12 +106,12 @@ struct Retained {
     owner: &'static mut ApuTelemetryOwner<DmaBuffer>,
     mailbox: SmuRegsOwned,
 }
-static OWNER: Mutex<Option<Retained>> = Mutex::new(None);
+static TELEMETRY: Mutex<Option<Retained>> = Mutex::new(None);
 
 /// One metrics read for a sensor reader, on demand, through the owner's
 /// 1 ms cache. `NotPublished` when no owner is attached.
 pub(crate) async fn read_metrics() -> Result<ApuMetrics, ApuError> {
-    let mut owner = OWNER.lock().await;
+    let mut owner = TELEMETRY.lock().await;
     let retained = owner.as_mut().ok_or(ApuError::NotPublished)?;
     crate::amdgpu_smu_apu_telemetry::read(
         retained.owner,
@@ -289,7 +289,7 @@ pub(crate) fn attach() {
     // Retain both for the device lifetime: the SMU keeps DMAing into
     // the published buffer. The leak is deliberate — see the module
     // docs. `ATTACHED` admits one attach, so the slot is free.
-    let Some(mut slot) = OWNER.try_lock() else {
+    let Some(mut slot) = TELEMETRY.try_lock() else {
         return;
     };
     *slot = Some(Retained { owner, mailbox });

@@ -714,23 +714,32 @@ fn apu_read_publishes_snapshot_and_gpu_temp() -> TestResult {
         if smu.writes.len() != writes || writes != 9 {
             return TestResult::Fail("the provider must not reach the mailbox");
         }
-        // A terminal failure is kept. The mailbox is idle, takes the
+        // A timed-out transfer is that read's error, not a bricked
+        // owner: the APU has no recovery path, so the next read
+        // retries the transfer. The mailbox is idle, takes the
         // transfer and never answers it.
         smu.stage_read(MP1_BASE + MP1_C2PMSG_RESP_REL, 1);
         let failed = read(&mut owner, &mut smu, at + 1_000_000_000);
         if failed != Err(ApuError::Smu(SmuError::ResponseTimeout)) {
             return TestResult::Fail("unanswered transfer must time out");
         }
-        // Later readers get that error, and an SMU that would answer now
-        // is not asked: its staged reply stays unread.
+        // A later reader asks again: an SMU that answers now is
+        // heard, its staged reply is consumed, and the snapshot
+        // clears the error and carries the new reading.
         owner.buffer.stage_dma_table(&v13_table());
         stage_ok(&mut smu, MP1_BASE);
-        if read(&mut owner, &mut smu, at + 2_000_000_000) != failed || smu.reads.len() != 3 {
-            return TestResult::Fail("terminal failure must stop mailbox traffic");
+        if read(&mut owner, &mut smu, at + 2_000_000_000).map(|m| m.edge_temperature_milli_c())
+            != Ok(52350)
+            || !smu.reads.is_empty()
+        {
+            return TestResult::Fail("a timed-out owner must retry the next read");
         }
         let snap = snapshot().unwrap();
-        if snap.reads != 3 || snap.error.is_none() || snap.metrics.map(|(t, _)| t) != Some(at) {
-            return TestResult::Fail("failed reads keep the last reading and record the error");
+        if snap.reads != 3
+            || snap.error.is_some()
+            || snap.metrics.map(|(t, _)| t) != Some(at + 2_000_000_000)
+        {
+            return TestResult::Fail("a retried read must clear the error and publish");
         }
         TestResult::Pass
     })
@@ -738,4 +747,31 @@ fn apu_read_publishes_snapshot_and_gpu_temp() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/smu_apu_telemetry",
     apu_read_publishes_snapshot_and_gpu_temp
+);
+
+/// Only errors no later read can fix are terminal: a timeout, a
+/// truncated table or a clean rejection must all retry on the next
+/// read, since the APU owner has no recovery path.
+fn apu_terminal_errors_are_only_unfixable_ones() -> TestResult {
+    // Terminal: caller-ordering and configuration faults.
+    if !ApuError::NotPublished.is_terminal() || !ApuError::Smu(SmuError::NoMp1Base).is_terminal() {
+        return TestResult::Fail("unfixable errors must stay terminal");
+    }
+    // Non-terminal: every failure the SMU itself may recover from.
+    for error in [
+        ApuError::Smu(SmuError::Rejected(0xfc)),
+        ApuError::Smu(SmuError::HandshakeTimeout),
+        ApuError::Smu(SmuError::ResponseTimeout),
+        ApuError::DecodeFailed,
+        ApuError::BufferTooSmall,
+    ] {
+        if error.is_terminal() {
+            return TestResult::Fail("a recoverable failure must not be terminal");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/smu_apu_telemetry",
+    apu_terminal_errors_are_only_unfixable_ones
 );

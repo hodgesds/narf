@@ -17,6 +17,7 @@ use crate::{amdgpu::AmdGpu, amdgpu_discovery as discovery, amdgpu_smc_firmware a
 use alloc::vec::Vec;
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
+use narf_lib::mutex::{Mutex, MutexGuard};
 
 // linux-ctx: hdr=mp seg=0
 // linux: mmMP1_SMN_C2PMSG_66
@@ -1355,6 +1356,44 @@ impl InterruptAck {
 pub struct Smu {
     profile: &'static crate::amdgpu_rdna2::Profile,
     engine: Engine<Mmio>,
+}
+
+/// The SMU11 mailbox, serialized by this lock alone.
+///
+/// Linux holds `smu->message_lock` across a mailbox transaction and the
+/// metrics-table cache behind its own lock; the platform owner
+/// (display/submit/modeset) is never involved. A sensor read takes only
+/// this lock, so it can delay another SMU user for one transaction but
+/// never submission or presentation. The SMU is installed here when a
+/// boot completes (`ColdBoot::run`) and taken out again at recovery or
+/// teardown, so an empty slot means "no live SMU", never a stale one.
+static SMU: Mutex<Option<Smu>> = Mutex::new(None);
+
+/// Acquire the SMU11 mailbox for one transaction. Never held across a
+/// platform-owner acquisition: sensor reads take only this lock, and
+/// boot/power/media paths take it under the platform owner, in that
+/// order, so the two orders can never invert.
+pub(crate) async fn lock() -> MutexGuard<'static, Option<Smu>> {
+    SMU.lock().await
+}
+
+/// Install the SMU of a completed boot. Called once per boot, from
+/// `ColdBoot::run`, after the boot stages filled it.
+pub(crate) async fn install(smu: Smu) {
+    *SMU.lock().await = Some(smu);
+}
+
+/// Take the installed SMU out, dropping it: recovery and teardown.
+/// A sensor read in flight finishes first; a later one finds no SMU.
+pub(crate) async fn take() -> Option<Smu> {
+    SMU.lock().await.take()
+}
+
+/// Take the installed SMU without waiting: teardown from a sync context.
+/// `None` when a sensor read holds the lock; the caller reports `Busy`
+/// and the teardown is retried.
+pub(crate) fn try_take() -> Option<Smu> {
+    SMU.try_lock().and_then(|mut slot| slot.take())
 }
 impl Smu {
     pub(crate) async fn memory_range(&mut self, boot_khz: u64) -> Result<(u64, u64), Error> {

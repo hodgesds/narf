@@ -15,6 +15,7 @@ use crate::{
 use alloc::vec::Vec;
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
+use narf_lib::mutex::{Mutex, MutexGuard};
 pub use profile::{ActivityCoefficients, CustomCoefficients, PowerProfile, ProfileCoefficients};
 
 const MESSAGE: u32 = 0x82;
@@ -1040,6 +1041,44 @@ pub struct Smu {
     /// The VBIOS boot UCLK (firmware_info), in MHz.
     boot_uclk_mhz: Option<u32>,
     boot_gfx_mhz: Option<u32>,
+}
+
+/// The SMU14 mailbox, serialized by this lock alone.
+///
+/// Linux holds `smu->message_lock` across a mailbox transaction and the
+/// metrics-table cache behind its own lock; the platform owner
+/// (display/submit/modeset) is never involved. A sensor read takes only
+/// this lock, so it can delay another SMU user for one transaction but
+/// never submission or presentation. The SMU is installed here when a
+/// boot completes (`ColdBoot::run`) and taken out again at recovery or
+/// teardown, so an empty slot means "no live SMU", never a stale one.
+static SMU: Mutex<Option<Smu>> = Mutex::new(None);
+
+/// Acquire the SMU14 mailbox for one transaction. Never held across a
+/// platform-owner acquisition: sensor reads take only this lock, and
+/// boot/power/media paths take it under the platform owner, in that
+/// order, so the two orders can never invert.
+pub(crate) async fn lock() -> MutexGuard<'static, Option<Smu>> {
+    SMU.lock().await
+}
+
+/// Install the SMU of a completed boot. Called once per boot, from
+/// `ColdBoot::run`, after the boot stages filled it.
+pub(crate) async fn install(smu: Smu) {
+    *SMU.lock().await = Some(smu);
+}
+
+/// Take the installed SMU out, dropping it: recovery and teardown.
+/// A sensor read in flight finishes first; a later one finds no SMU.
+pub(crate) async fn take() -> Option<Smu> {
+    SMU.lock().await.take()
+}
+
+/// Take the installed SMU without waiting: teardown from a sync context.
+/// `None` when a sensor read holds the lock; the caller reports `Busy`
+/// and the teardown is retried.
+pub(crate) fn try_take() -> Option<Smu> {
+    SMU.try_lock().and_then(|mut slot| slot.take())
 }
 
 /// `AMDGPU_INFO_DEV_INFO`'s clocks under DPM (amdgpu_dpm_get_sclk/mclk,

@@ -7,9 +7,9 @@
 //! Linux polls nothing here: a hwmon or sysfs read takes the pm lock, asks
 //! PMFW for what that one attribute needs and returns, and the metrics table
 //! is reused inside `smu_cmn_get_metrics_table`'s 1 ms window. This module
-//! does the same through the retained SMU owner. No task refreshes telemetry
+//! does the same through the SMU lock. No task refreshes telemetry
 //! and nothing diffs successive samples: an idle system sends PMFW no sensor
-//! message, and a read holds the platform owner for at most the traffic of
+//! message, and a read holds the SMU lock for at most the traffic of
 //! Linux's getter (see [`sensor_of`]).
 //!
 //! Throttling is PMFW's to report, through the SMU-to-driver interrupt
@@ -60,8 +60,8 @@ pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
 }
 
-/// Record what one owner-serialized read returned. Called under the platform
-/// owner, so records keep firmware acquisition order; a stopped owner's late
+/// Record what one SMU-serialized read returned. Called under the SMU
+/// lock, so records keep firmware acquisition order; a stopped owner's late
 /// answer is not recorded.
 pub(crate) fn note(value: &Result<Value, smu::Error>, now_ns: u64) {
     let mut published = SNAPSHOT.lock();

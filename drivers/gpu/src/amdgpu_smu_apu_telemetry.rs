@@ -203,12 +203,23 @@ impl From<SmuError> for ApuError {
 }
 
 impl ApuError {
-    /// Terminal for the owner: a clean rejection leaves it reusable and
-    /// the last reading standing, exactly as the discrete owners treat
-    /// `smu::Error::Rejected`; after a timeout, revocation or device
-    /// loss no later read reaches the mailbox.
+    /// Terminal for the owner: only errors no later read can fix.
+    /// `NotPublished` is a caller-ordering fault (refresh before the
+    /// attach published the buffer) and `NoMp1Base` a configuration
+    /// fault (no MP1 window was discovered); retrying either changes
+    /// nothing. Every other failure retries on the next read, exactly
+    /// like a clean rejection: the APU owner has no recovery or
+    /// rebuild path (unlike the discrete owners, whose timeout stays
+    /// terminal per owner and a fresh owner arrives on recovery), so
+    /// a single `ResponseTimeout` or `DecodeFailed` must not brick
+    /// APU sensors for the life of the boot. A wedged SMU fails each
+    /// retry the same bounded way a healthy read costs, and the last
+    /// good reading stands in the meantime.
     pub fn is_terminal(&self) -> bool {
-        !matches!(self, ApuError::Smu(SmuError::Rejected(_)))
+        matches!(
+            self,
+            ApuError::NotPublished | ApuError::Smu(SmuError::NoMp1Base)
+        )
     }
 }
 
@@ -334,8 +345,10 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
     /// `smu_cmn_get_metrics_table` without `bypass_cache`. Inside the
     /// cache window the last transferred table answers and the mailbox
     /// is not touched; outside it one [`refresh`](Self::refresh) runs.
-    /// A terminal failure is kept: later reads return it without
-    /// mailbox traffic (see [`ApuError::is_terminal`]).
+    /// Only a terminal failure is kept: later reads return it without
+    /// mailbox traffic (see [`ApuError::is_terminal`]). Any other
+    /// failure is that read's error and the next read retries the
+    /// transfer; the last good reading stands until one succeeds.
     pub fn metrics<M: SmuMmio>(
         &mut self,
         mmio: &mut M,
@@ -362,8 +375,8 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
     /// decoded for this generation.
     ///
     /// A clean rejection returns the error and leaves the last reading
-    /// standing; any other failure is terminal for the owner (see
-    /// [`ApuError::is_terminal`]).
+    /// standing; so does any other non-terminal failure — the next
+    /// read retries the transfer (see [`ApuError::is_terminal`]).
     pub fn refresh<M: SmuMmio>(&mut self, mmio: &mut M) -> Result<ApuMetrics, ApuError> {
         if !self.published {
             return Err(ApuError::NotPublished);
