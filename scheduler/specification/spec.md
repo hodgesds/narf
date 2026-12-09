@@ -899,10 +899,24 @@ wake inbox is empty, and the head is runnable, direct-eligible and resident on
 this CPU; the blocking task must itself be direct-eligible, not realtime, and
 not runnable (a preempted or yielding task leaves its queue position to the
 executor). Any
-other block returns to the executor, which owns the full scan, the fold of
-cross-CPU wakes into `READY`, and the per-round maintenance. The 64-return
+other block returns to the executor, which owns the full scan and the
+per-round maintenance. The 64-return
 bound on a direct batch is unchanged, so that maintenance still runs at the
 same bounded interval.
+Before that pick the blocking task folds the wakes staged for its CPU into
+`READY` on its own stack (`fold_wakes_before_block`), as the executor round
+would have. Linux activates a local wake at once and folds a remote one in
+`sched_ttwu_pending`, so `__schedule` always picks from a queue that holds its
+wakees; here a wake of a parked task is staged until an executor round or a
+return to user mode, and a task that wakes another and then blocks inside one
+system call reaches neither in between. The fold runs with interrupts enabled,
+after the task has withdrawn its current-task publication (so it cannot be
+preempted or moved), and only when the lock-free conditions above hold, the
+policy permits direct transfers, and at least 16 KiB of the task's kernel
+stack is left below the block (the fold moves task slots by value, and a
+block can sit at the bottom of the deepest call chains); under any other
+condition the executor folds as before. A wake that arrives after the fold
+still sends the block through the executor.
 
 The root of a direct handoff stays in its executor's frame while its target
 runs: it is in no queue and no wake list, so a wake stages nothing for it. The

@@ -1743,6 +1743,27 @@ unsafe fn prepare_direct_arch_state(task: &KernelTask) {
     }
 }
 
+/// Stack a blocking task must still have below it to fold staged wakes on
+/// its own stack. The fold moves task slots by value through a few frames,
+/// and a block can sit at the bottom of the deepest call chains the kernel
+/// has (see [`DEFAULT_KERNEL_STACK_BYTES`]). Below this the executor folds,
+/// on a stack that is shallow at that point.
+const FOLD_STACK_RESERVE: usize = 16 * 1024;
+
+/// Kernel stack left below the caller's frame. The caller must be running on
+/// `task`'s stack; a frame anywhere else reads as no room.
+#[inline]
+fn stack_room(task: &KernelTask) -> usize {
+    let marker = 0u8;
+    let here = core::ptr::from_ref(&marker) as u64;
+    let (base, top) = task.stack_bounds();
+    if here < base || here >= top {
+        0
+    } else {
+        (here - base) as usize
+    }
+}
+
 #[inline]
 fn direct_handoff_gate_open(cpu: usize, source: *mut KernelTask) -> bool {
     let direct_state = &DIRECT_HANDOFF[cpu];
@@ -1782,6 +1803,25 @@ unsafe fn try_direct_handoff(
     let direct_state = &DIRECT_HANDOFF[cpu];
     if !direct_handoff_gate_open(cpu, source) {
         return false;
+    }
+    // A block picks its successor from `READY`. Fold what was woken before
+    // the block first, as the executor round would have: a wake issued
+    // earlier in this same system call is still staged. This runs with
+    // interrupts enabled (a masked park never comes here) and after the
+    // source withdrew its current-task publication, so no preemption can
+    // move the fold to another CPU.
+    // SAFETY: caller supplies the live current stackful task.
+    let source_ref = unsafe { &*source };
+    let blocking = !select_yield_peer
+        && task_wake_cell(source_ref).is_some_and(|cell| {
+            cell.direct_eligible.load(Ordering::Acquire) && !cell.flag.load(Ordering::Acquire)
+        });
+    if blocking && stack_room(source_ref) >= FOLD_STACK_RESERVE {
+        debug_assert!(
+            narf_arch::interrupts_enabled(),
+            "wake fold before a block entered with interrupts masked"
+        );
+        crate::fold_wakes_before_block(cpu);
     }
     narf_lib::sync::without_interrupts(|| {
         let urgent = crate::take_urgent_wake_cell(cpu);
@@ -10373,6 +10413,9 @@ pub mod tests {
         Exception,
         /// A slot carrying a blocking-I/O wake, which the policy prefers.
         BlockingWakee,
+        /// Only the peer, and its wake is still staged when the root
+        /// blocks: the block folds it and switches straight to the peer.
+        StagedWake,
     }
 
     /// A task that blocks with no exact wakee switches straight to the head
@@ -10477,14 +10520,21 @@ pub mod tests {
                 // this task, so the peer is the queue head when this task
                 // runs again.
                 wake_peer(&parent);
-                if !cooperative_yield() || parent.peer_runs.load(Ordering::Acquire) != 1 {
+                if case == BlockPick::StagedWake {
+                    // No trip through the executor: the wake is still staged
+                    // when this task blocks, as it is for a task that wakes
+                    // its peer and blocks inside one system call.
+                    if !crate::wake_list_pending(this_cpu()) {
+                        parent.fail(9);
+                    }
+                } else if !cooperative_yield() || parent.peer_runs.load(Ordering::Acquire) != 1 {
                     parent.fail(4);
                     return Poll::Ready(());
                 }
                 let ran = parent.clone();
                 let other = async move { ran.exception_ran.store(true, Ordering::Release) };
                 match case {
-                    BlockPick::Head => {}
+                    BlockPick::Head | BlockPick::StagedWake => {}
                     BlockPick::Exception => {
                         crate::spawn_with_spec(
                             other,
@@ -10530,10 +10580,11 @@ pub mod tests {
                 }
                 let direct = direct_handoff_count() != before
                     && parent.peer_ran_direct.load(Ordering::Acquire);
-                if direct != (case == BlockPick::Head) {
+                let expect_direct = matches!(case, BlockPick::Head | BlockPick::StagedWake);
+                if direct != expect_direct {
                     parent.fail(6);
                 }
-                if case != BlockPick::Head && !parent.exception_first.load(Ordering::Acquire) {
+                if !expect_direct && !parent.exception_first.load(Ordering::Acquire) {
                     parent.fail(7);
                 }
                 wake_peer(&parent);
@@ -10559,6 +10610,11 @@ pub mod tests {
             6 if case == BlockPick::Head => {
                 return TestResult::Fail("a block did not switch directly to the queue head")
             }
+            6 if case == BlockPick::StagedWake => {
+                return TestResult::Fail(
+                    "a block did not fold the wake staged before it and switch to the wakee",
+                )
+            }
             6 => {
                 return TestResult::Fail(
                     "a block switched directly past a slot that outranks the head",
@@ -10568,6 +10624,7 @@ pub mod tests {
                 return TestResult::Fail("the slot that outranks the queue head did not run first")
             }
             8 => return TestResult::Fail("the spawned wakee was not in the run queue"),
+            9 => return TestResult::Fail("the wake before the block was not staged"),
             _ => return TestResult::Fail("unexpected block pick failure"),
         }
         if !finished || peer_runs != 3 {
@@ -10595,6 +10652,14 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_block_defers_to_queued_blocking_wakee
+    );
+
+    fn smoke_block_folds_staged_wake_before_pick() -> TestResult {
+        block_pick_fixture(BlockPick::StagedWake)
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_block_folds_staged_wake_before_pick
     );
 
     /// A task whose block switched straight to the queue head is still in

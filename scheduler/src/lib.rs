@@ -1824,6 +1824,52 @@ pub(crate) fn claim_direct_yield_target(cpu: usize, current: u64) -> Option<Dire
     claim_direct_handoff_slot(cpu, slot)
 }
 
+/// The lock-free conditions of [`claim_direct_block_target`]: `cpu`'s shape
+/// is uniform, and nothing is published that the executor's pick would act on
+/// first (a reschedule request, a scheduling-policy update, an exact wake or
+/// a buddy).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn direct_block_pick_open(cpu: usize) -> bool {
+    class_fifo_uniform(cpu)
+        && !need_resched_pending(cpu)
+        && !user_policy::request_pending(cpu)
+        && URGENT_WAKE[cpu].task.load(Ordering::Acquire) == 0
+        && WAKE_NEXT[cpu].load(Ordering::Acquire) == 0
+}
+
+/// Fold the wakes staged for `cpu` into `READY[cpu]` on the stack of a task
+/// that is about to block there, so that its pick of a successor sees them.
+/// Returns how many were folded.
+///
+/// Linux activates a local wake at once (`ttwu_do_activate`) and folds a
+/// remote one in `sched_ttwu_pending`, so the queue `__schedule` picks from
+/// holds every wakee (`kernel/sched/core.c`). Here a wake of a parked task is
+/// staged, and folded at the next executor round or return to user mode. A
+/// task that wakes another and then blocks inside the same system call
+/// reaches neither in between: its wakee was left in the inbox, and the block
+/// went through the executor to fetch it.
+///
+/// Nothing is folded unless the block could still pick on this stack: the
+/// conditions of [`direct_block_pick_open`] hold and the installed policy
+/// permits direct transfers, which also means no policy callback observes the
+/// enqueue from here. Otherwise the executor round the block is about to
+/// take folds as before.
+///
+/// Must run on `cpu`, on the blocking task's own stack, with interrupts
+/// enabled, no scheduler lock held, and the task no longer preemptible: the
+/// same context as the fold at the return to user mode.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn fold_wakes_before_block(cpu: usize) -> usize {
+    if cpu >= READY.len()
+        || !wake_list_pending(cpu)
+        || !direct_block_pick_open(cpu)
+        || !policy::direct_handoff_allowed(CpuId(cpu as u32))
+    {
+        return 0;
+    }
+    activate_pending_wakes(cpu)
+}
+
 /// Claim the slot the executor would dispatch next, for a task that blocks on
 /// `cpu` without an exact wakee: pick the next task and switch to it from the
 /// blocking task's own stack (Linux `__schedule` -> `pick_next_task` ->
@@ -1836,16 +1882,14 @@ pub(crate) fn claim_direct_yield_target(cpu: usize, current: u64) -> Option<Dire
 /// no wake waits to be folded into `READY`, no queued slot carries a
 /// blocking-I/O wake, and the head of `READY` is runnable. Anything else
 /// returns `None` and the block goes through the executor, which owns the
-/// full scan.
+/// full scan. The caller folds the wakes staged before the block first
+/// ([`fold_wakes_before_block`]); one that arrives after that fold still
+/// sends the block through the executor.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<DirectHandoffTarget> {
     if cpu >= READY.len()
         || current == TaskId::NONE.raw()
-        || !class_fifo_uniform(cpu)
-        || need_resched_pending(cpu)
-        || user_policy::request_pending(cpu)
-        || URGENT_WAKE[cpu].task.load(Ordering::Acquire) != 0
-        || WAKE_NEXT[cpu].load(Ordering::Acquire) != 0
+        || !direct_block_pick_open(cpu)
         || wake_list_pending(cpu)
         || !policy::direct_handoff_allowed(CpuId(cpu as u32))
     {
