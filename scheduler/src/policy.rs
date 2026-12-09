@@ -1563,6 +1563,17 @@ pub(crate) fn class_fifo_fast_pick_count() -> u64 {
     CLASS_FIFO_FAST_PICKS.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// Picks that offered the queue to the policy's `pick_wakeup`, for the test
+/// that proves the offer stops once no blocking-I/O wakee is queued.
+#[cfg(any(test, feature = "kernel-test"))]
+static WAKEUP_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn wakeup_scan_count() -> u64 {
+    WAKEUP_SCANS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Pop a validated policy selection from the CPU's ready queue.
 pub(crate) fn pick_next_slot(
     scheduler: Option<&dyn Scheduler>,
@@ -1619,8 +1630,11 @@ pub(crate) fn pick_next_slot(
 
     // Providers identify a wakee; the installed policy decides whether that
     // information changes its selection. The usual validation scan below
-    // retains authority over eligibility, class and priority.
-    let wake_request = if urgent_id == 0 && crate::blocking::possible(cpu.0 as usize) {
+    // retains authority over eligibility, class and priority. The policy is
+    // asked only while such a wakee is in the queue.
+    let wake_request = if urgent_id == 0 && crate::blocking::queued(cpu.0 as usize, q) {
+        #[cfg(any(test, feature = "kernel-test"))]
+        WAKEUP_SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         scheduler.and_then(|policy| policy.pick_wakeup(cpu, &RunQueue::projected(q)))
     } else {
         None

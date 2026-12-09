@@ -1839,15 +1839,8 @@ pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<Dire
         return None;
     }
     // The executor offers a queued blocking-I/O wakee to the policy before
-    // its FIFO pick and accounts for the choice. `blocking::possible` only
-    // says that this CPU has received such a wake at some time, which is true
-    // of every CPU that has served a socket, so it cannot decide this: look
-    // for a wakee that is queued now.
-    if blocking::possible(cpu)
-        && queue
-            .iter()
-            .any(|slot| slot.awake.blocking_wake.load(Ordering::Acquire))
-    {
+    // its FIFO pick and accounts for the choice.
+    if blocking::queued(cpu, queue) {
         return None;
     }
     claim_direct_handoff_slot(cpu, slot)
@@ -5252,6 +5245,7 @@ fn try_activate_parked_local(cell: &WakeCell) -> bool {
         publish_possible_class(cpu, entry.slot.spec.class.rank());
         publish_class_fifo_shape(cpu, &mut entry.slot);
         note_runnable_peer(cpu as u32, entry.slot.id.raw());
+        blocking::note_queued(cpu, &entry.slot.awake);
         queue.push_back(entry.slot);
         true
     })
@@ -5427,6 +5421,7 @@ fn activate_wake_list(cpu: usize) -> usize {
         }
         policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
             let mut ready = READY[cpu].lock();
+            blocking::note_queued(cpu, &slot.awake);
             ready
                 .as_mut()
                 .expect("scheduler: wake-inbox drain before init")
@@ -5651,9 +5646,6 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // A selection that requeues before execution has spent no CPU credit.
     // Executed picks have already consumed this marker at their charge site.
     slot.dispatch_reason = policy::DispatchReason::Policy;
-    if slot.awake.blocking_wake.load(Ordering::Acquire) {
-        blocking::mark_possible(cpu);
-    }
     // EEVDF-lite: place a NEWLY ADMITTED task at the target CPU's virtual-time
     // floor so it neither starts with unbounded credit (vruntime 0 would look
     // infinitely starved) nor jumps ahead of resident work. Requeue/Migrate keep
@@ -5749,6 +5741,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     let qlen = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
         let mut q = READY[cpu].lock();
         let queue = q.as_mut().expect("scheduler: spawn before init");
+        blocking::note_queued(cpu, &slot.awake);
         queue.push_back(slot);
         let len = queue.len();
         if let Some(scheduler) = scheduler.filter(|policy| policy::observes_queue_events(*policy)) {
@@ -6869,6 +6862,9 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                 // The slot is queue-visible from here on, whichever way the
                 // donation below ends.
                 publish_class_fifo_shape(cpu, &mut entry.slot);
+                // The only entry into this queue on this path: the moves
+                // below take the slot out and put it back under one lock.
+                blocking::note_queued(cpu, &entry.slot.awake);
                 ready.push_back(entry.slot);
                 ready.len() - 1
             };

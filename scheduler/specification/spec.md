@@ -726,6 +726,19 @@ observable and supplies the fallback. Wake metadata is advisory, retained
 independently for every task until execution begins; it neither transfers a
 continuation nor changes affinity, budget authority or wake delivery.
 
+The core calls `pick_wakeup` only while a slot in the CPU's run queue carries
+such metadata. A per-CPU gate is opened by the waker, after it has published
+the task's mark, and by every insertion of a marked slot into `READY`. A pick
+that finds the gate open closes it, looks at the queue under the queue lock,
+and opens it again only if a marked slot is there. The gate therefore closes
+at the first pick after the last blocking-I/O wakee has left the queue, with
+nothing to release and nothing that can leak; while it is closed a pick pays
+one load. This is the lifetime Linux gives its next buddy (`cfs_rq->next`,
+set by `set_next_buddy` at the wake and dropped by `clear_buddies` when the
+entity is picked or dequeued, `kernel/sched/fair.c`). A wake that reads the
+task's home CPU while the task moves to another one can open the wrong gate;
+that wake is dispatched in queue order, as an untagged wake is.
+
 `on_task_runtime` receives the core's already-computed charged TSC cycles,
 excluding IRQ and direct-peer execution, after each poll and before the next
 selection. It runs under the CPU policy lock without a READY lock. The current
@@ -876,11 +889,10 @@ synchronous wake, the peer a `sched_yield` selects, and, for a block with
 neither, the head of `READY`. The last is taken only when the exception count
 is zero, the installed policy permits direct transfers, no reschedule request
 or scheduling-policy update is waiting for the executor, no exact or buddy wake
-is pending for the next pick, no queued slot carries a blocking-I/O wake (the
-per-CPU "has ever received one" gate alone does not close the path), the wake
-inbox is empty, and the head is runnable, direct-eligible and resident on this
-CPU; the blocking task must itself be direct-eligible, not realtime, and not
-runnable (a preempted or yielding task leaves its queue position to the
+is pending for the next pick, no queued slot carries a blocking-I/O wake, the
+wake inbox is empty, and the head is runnable, direct-eligible and resident on
+this CPU; the blocking task must itself be direct-eligible, not realtime, and
+not runnable (a preempted or yielding task leaves its queue position to the
 executor). Any
 other block returns to the executor, which owns the full scan, the fold of
 cross-CPU wakes into `READY`, and the per-round maintenance. The 64-return

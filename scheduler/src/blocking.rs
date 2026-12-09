@@ -5,28 +5,79 @@
 //! Blocking-I/O wake metadata. Placement and dispatch decisions remain policy
 //! callbacks; this module only publishes the exact scheduler-owned wakee.
 
+use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{RawWaker, RawWakerVTable, Waker};
 
-// Conservative overhead gate only. Once a CPU has received this kind of wake,
-// policies may inspect the per-task metadata. It never selects a task, and a
-// stale true cannot change eligibility or scheduling authority.
+// Overhead gate for the wake scan: set while a slot in the CPU's run queue may
+// carry a blocking-I/O wake. It never selects a task, and neither a stale true
+// nor a stale false can change eligibility or scheduling authority.
+//
+// The gate follows the queue instead of latching. Whoever makes a marked slot
+// visible in `READY[cpu]` opens it: the waker, after it has published the mark
+// (`wake_ref`), and every insertion into the queue (`note_queued`). The pick
+// closes it again once it finds no marked slot queued (`queued`). A wake hint
+// that names a queued task and goes away when that task leaves the queue is
+// Linux's next buddy (`cfs_rq->next`: `set_next_buddy`, `clear_buddies`,
+// `kernel/sched/fair.c`).
+//
+// Every access is `SeqCst`. The waker stores the mark and then opens the gate;
+// the pick closes the gate and then reads the marks. One of the two therefore
+// sees the other's store, so a marked slot in the queue is never left behind
+// a closed gate. The one exception is a wake that reads the task's home while
+// the task moves to another CPU and opens the gate of the CPU it left: that
+// wake is dispatched in queue order, as an untagged wake is.
 static POSSIBLE: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
 
 pub(crate) fn mark_possible(cpu: usize) {
     if let Some(possible) = POSSIBLE.get(cpu) {
-        if !possible.load(Ordering::Acquire) {
-            possible.store(true, Ordering::Release);
+        if !possible.load(Ordering::SeqCst) {
+            possible.store(true, Ordering::SeqCst);
         }
     }
 }
 
+#[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn possible(cpu: usize) -> bool {
     POSSIBLE
         .get(cpu)
-        .is_some_and(|state| state.load(Ordering::Acquire))
+        .is_some_and(|state| state.load(Ordering::SeqCst))
+}
+
+/// A slot is entering `READY[cpu]`. Open the CPU's gate if the slot carries a
+/// blocking-I/O wake. The caller holds that queue's lock, which orders this
+/// against the pick's check in [`queued`].
+#[inline]
+pub(crate) fn note_queued(cpu: usize, cell: &crate::WakeCell) {
+    if cell.blocking_wake.load(Ordering::SeqCst) {
+        mark_possible(cpu);
+    }
+}
+
+/// Whether a slot in `queue` carries a blocking-I/O wake. `queue` is
+/// `READY[cpu]` and the caller holds its lock.
+///
+/// With the gate closed this is one load. With it open the queue is the
+/// authority: the gate is closed first and opened again only if a marked slot
+/// is found, so it closes by itself at the first pick after the last such slot
+/// has left, and nothing has to release it.
+pub(crate) fn queued(cpu: usize, queue: &VecDeque<crate::TaskSlot>) -> bool {
+    let Some(gate) = POSSIBLE.get(cpu) else {
+        return false;
+    };
+    if !gate.load(Ordering::SeqCst) {
+        return false;
+    }
+    gate.store(false, Ordering::SeqCst);
+    let queued = queue
+        .iter()
+        .any(|slot| slot.awake.blocking_wake.load(Ordering::SeqCst));
+    if queued {
+        gate.store(true, Ordering::SeqCst);
+    }
+    queued
 }
 
 pub(crate) fn reset(cpu: usize) {
@@ -70,8 +121,9 @@ unsafe fn wake_ref(data: *const ()) {
     if !cell.direct_eligible.load(Ordering::Acquire) {
         return;
     }
-    let home = cell.cpu.load(Ordering::Acquire);
-    cell.blocking_wake.store(true, Ordering::Release);
+    // Mark first, then read the home and open its gate: see `POSSIBLE`.
+    cell.blocking_wake.store(true, Ordering::SeqCst);
+    let home = cell.cpu.load(Ordering::SeqCst);
     mark_possible(home as usize);
     // Placement may already have kicked home before this metadata was
     // published. Publish another normal kick so its request is visible.

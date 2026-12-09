@@ -10282,9 +10282,6 @@ pub mod tests {
         // A reschedule request sends a block through the executor. Start from
         // none, whatever an earlier test left behind.
         crate::__test_clear_need_resched(this_cpu());
-        // Every CPU that has served a socket has this gate set for good. By
-        // itself it must not close the path; only a queued wakee does.
-        crate::blocking::mark_possible(this_cpu());
         let pinned = crate::affinity::Affinity::pinned(crate::affinity::CpuId(this_cpu() as u32));
         let state = Arc::new(State {
             peer_waker: IrqSafeSpinLock::new(None),
@@ -10390,6 +10387,10 @@ pub mod tests {
                         }
                     }
                 }
+                // The wake-scan gate is open, as a socket wake leaves it
+                // until a pick finds no wakee queued. An open gate does not
+                // send the block through the executor; a queued wakee does.
+                crate::blocking::mark_possible(this_cpu());
                 *parent.root_waker.lock() = Some(cx.waker().clone());
                 let before = direct_handoff_count();
                 // SAFETY: this is the current task on its own stack, with its
