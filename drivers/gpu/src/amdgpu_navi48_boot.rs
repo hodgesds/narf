@@ -1730,7 +1730,12 @@ impl ColdBoot {
         if self.state() != State::MemoryReady {
             return Err(FsError::NoDevice);
         }
-        Ok(self.power_info().is_some())
+        Ok(self
+            .sequence
+            .backend
+            .smu
+            .as_ref()
+            .is_some_and(|smu| smu.power_status().is_some()))
     }
     pub(crate) async fn sensor_pstates(
         &mut self,
@@ -1744,12 +1749,22 @@ impl ColdBoot {
             .await
             .map_err(crate::amdgpu_info_stats::smu14_error)
     }
-    pub(crate) fn power_info(
-        &self,
-    ) -> Option<(Option<smu::Limits>, smu::GfxLevel, smu::PowerProfile)> {
-        let smu = self.sequence.backend.smu.as_ref()?;
-        (self.state() == State::MemoryReady && smu.power_status().is_some())
-            .then(|| (smu.limits(), smu.gfx_level(), smu.power_profile()))
+    /// What the power module starts an owner from: the board limits, the
+    /// control state this SMU owner holds and PMFW's current power limit
+    /// (`smu_late_init`; one PPSMC message).
+    pub(crate) async fn power_seed(&mut self) -> Option<crate::amdgpu_navi48_power::Seed> {
+        if self.state() != State::MemoryReady {
+            return None;
+        }
+        let smu = self.sequence.backend.smu.as_mut()?;
+        smu.power_status()?;
+        Some(crate::amdgpu_navi48_power::Seed {
+            limits: smu.limits(),
+            gfx_level: smu.gfx_level(),
+            profile: smu.power_profile(),
+            coefficients: smu.profile_coefficients(),
+            ppt_limit_w: smu.read_ppt_limit().await.ok(),
+        })
     }
     fn power_owner(&mut self) -> Result<&mut smu::Smu, Error> {
         if self.state() != State::MemoryReady {
@@ -1757,21 +1772,15 @@ impl ColdBoot {
         }
         self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)
     }
-    /// One PMFW telemetry refresh. It shares only the PPSMC mailbox, which
-    /// this owner serializes with the display power transition.
-    pub(crate) async fn power_sample(
-        &mut self,
-    ) -> Result<crate::amdgpu_navi48_power::Sample, Error> {
-        let smu = self.power_owner()?;
-        let telemetry = smu.read_telemetry().await;
-        Ok(crate::amdgpu_navi48_power::Sample {
-            protected: telemetry.is_ok_and(|t| smu.protected(t.enabled)),
-            telemetry,
-            limits: smu.limits(),
-            gfx_level: smu.gfx_level(),
-            profile: smu.power_profile(),
-            coefficients: smu.profile_coefficients(),
-        })
+    /// The PMFW metrics table for one sensor read, on demand (Linux
+    /// `smu_v14_0_2_read_sensor`), served from `smu_cmn_get_metrics_table`'s
+    /// cache inside its window. It shares only the PPSMC mailbox, which this
+    /// owner serializes with the display power transition.
+    pub(crate) async fn read_metrics(&mut self) -> Result<smu::Metrics, smu::Error> {
+        let smu = self.power_owner().map_err(|_| smu::Error::Busy)?;
+        let metrics = smu.read_metrics().await;
+        crate::amdgpu_navi48_power::note(&metrics, narf_time::monotonic_ns());
+        metrics
     }
     /// PPT only; display and memory constraints stay with the display owner.
     pub async fn set_power_cap(&mut self, watts: u32) -> Result<(), Error> {

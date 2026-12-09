@@ -7,10 +7,12 @@
 //! `mp_11_0_offset.h`: MP1 index 0, message=66, argument=82, response=90.
 //! Board tables use a retained VRAM transfer buffer. Cold-boot power setup
 //! enables a restricted GFX DPM and autonomous protection policy. After it,
-//! the same buffer carries PMFW metrics (`smu_cmn_get_metrics_table`) and the
-//! owner arms the SMU11 THM/MP1 alert sources (`smu_v11_0_set_irq_state`).
+//! the same buffer carries PMFW metrics on demand, cached as
+//! `smu_cmn_get_metrics_table` caches them (nothing here refreshes on a
+//! timer), and the owner arms the SMU11 THM/MP1 alert sources
+//! (`smu_v11_0_set_irq_state`).
 use crate::amdgpu_smu_navi22_telemetry::{self as telemetry, METRICS_BYTES, METRICS_TABLE};
-pub use crate::amdgpu_smu_navi22_telemetry::{Layout, Limits, Metrics, Telemetry};
+pub use crate::amdgpu_smu_navi22_telemetry::{Layout, Limits, Metrics, Sensor, Value};
 use crate::{amdgpu::AmdGpu, amdgpu_discovery as discovery, amdgpu_smc_firmware as firmware};
 use alloc::vec::Vec;
 use narf_bus::{BusDeviceCap, MmioRegion};
@@ -89,6 +91,10 @@ const PCIE_DATA2: u32 = 0xf;
 // linux-ctx: reset
 // linux: n/a (NARF bound for smu_cmn's usec_timeout * 20 polls)
 const MESSAGE_TIMEOUT_MS: u64 = 2000;
+/// `smu_cmn_get_metrics_table`: a metrics transfer is reused until it is more
+/// than this old (`time_after(jiffies, metrics_time + msecs_to_jiffies(1))`).
+// linux: n/a (msecs_to_jiffies(1) in smu_cmn.c:smu_cmn_get_metrics_table)
+const METRICS_CACHE_NS: u64 = 1_000_000;
 /// Bound on PMFW raising MP1_FIRMWARE_FLAGS.INTERRUPTS_ENABLED after PSP's
 /// LOAD_IP_FW. Linux checks it once in smu_start_smc_engine, much later in
 /// hw_init; NARF asks right after the upload, so it polls (bounded).
@@ -359,6 +365,8 @@ trait Io {
     fn smuio(&mut self, register: u32) -> Result<u32, Error>;
     /// RREG32_PCIE(MP1_FIRMWARE_FLAGS) (`smu_v11_0_check_fw_status`).
     fn firmware_flags(&mut self) -> Result<u32, Error>;
+    /// Monotonic nanoseconds: the `jiffies` the metrics cache is aged by.
+    fn now_ns(&self) -> u64;
 }
 #[derive(Debug)]
 struct Mmio {
@@ -475,6 +483,9 @@ impl Io for Mmio {
         // SAFETY: SMUIO bank bounded through SVI0_TEL_PLANE0; read-only.
         Ok(unsafe { self.regs.read32(at) })
     }
+    fn now_ns(&self) -> u64 {
+        narf_time::monotonic_ns()
+    }
     fn firmware_flags(&mut self) -> Result<u32, Error> {
         let index = Self::bank(self.pcie, PCIE_INDEX2, PCIE_DATA2)?;
         let data = Self::bank(self.pcie, PCIE_DATA2, PCIE_DATA2)?;
@@ -564,6 +575,13 @@ struct Engine<I: Io> {
     scpm: bool,
     /// Opt-in gating bits added to the allowed mask at runtime.
     gating_allowed: u64,
+    /// `smu_table->metrics_table` and `metrics_time`: the last
+    /// TABLE_SMU_METRICS transfer and when it completed.
+    metrics: Option<(u64, [u8; METRICS_BYTES])>,
+    /// `smu->pstate_table`: Linux fills it once
+    /// (`sienna_cichlid_populate_umd_state_clk`) and serves every later
+    /// `AMDGPU_INFO_SENSOR_*_PSTATE_*` read from it.
+    pstates: Option<crate::amdgpu_info_stats::Pstates>,
 }
 /// SMU11 PPSMC result codes, as decoded by Linux's smu_msg_v1_decode_response.
 fn mailbox_complete(response: u32) -> Result<bool, Error> {
@@ -905,6 +923,9 @@ impl<I: Io> Engine<I> {
         boot_gfx: Option<u32>,
         boot_memory: Option<u32>,
     ) -> Result<crate::amdgpu_info_stats::Pstates, Error> {
+        if let Some(pstates) = self.pstates {
+            return Ok(pstates);
+        }
         let resume = self.begin_runtime()?;
         let result = async {
             let enabled = self.running().await?;
@@ -944,57 +965,13 @@ impl<I: Io> Engine<I> {
         } else {
             self.end_runtime(resume, &result);
         }
+        self.pstates = result.ok();
         result
     }
-    /// Linux `smu_cmn_get_metrics_table` (SMU -> DRAM of TABLE_SMU_METRICS
-    /// into the retained driver table), the running features,
-    /// `sienna_cichlid_get_power_limit` (AC, PPT0) and the register sensors
-    /// `smu_v11_0_get_gfx_vdd` / `smu_v11_0_get_fan_speed_pwm`.
-    async fn read_telemetry(&mut self) -> Result<Telemetry, Error> {
-        let layout =
-            Layout::for_profile(self.profile, self.versions.ok_or(Error::Invalid)?.firmware);
-        let limits = self.limits.ok_or(Error::Invalid)?;
-        let resume = self.begin_runtime()?;
-        let result = async {
-            // Zeroed staging: an acknowledged but unwritten table reads as
-            // zeros, never as the board table that shared this buffer.
-            self.access_table(|io, memory| io.write_table(memory, &[0; METRICS_BYTES]))?;
-            self.command(TRANSFER_TO_DRIVER, METRICS_TABLE).await?;
-            let mut bytes = [0; METRICS_BYTES];
-            self.access_table(|io, memory| io.read_table(memory, &mut bytes))?;
-            let enabled = self.running().await?;
-            // smu_v11_0_get_current_power_limit: PPT0, POWER_SOURCE_AC (0),
-            // only while FEATURE_PPT runs; else the table's AC limit.
-            let ppt_limit_w = if enabled & telemetry::FEATURE_PPT != 0 {
-                match self.command(GET_PPT_LIMIT, 0).await {
-                    Ok(watts) => watts,
-                    Err(Error::Rejected(_)) => u32::from(limits.ppt_table_w),
-                    Err(error) => return Err(error),
-                }
-            } else {
-                u32::from(limits.ppt_table_w)
-            };
-            let (vid, fdo, status) = self.access(|io| {
-                Ok::<_, Error>((
-                    io.smuio(SVI0_TEL_PLANE0)?,
-                    io.thm(CG_FDO_CTRL1)?,
-                    io.thm(CG_THERMAL_STATUS)?,
-                ))
-            })??;
-            if [vid, fdo, status].contains(&u32::MAX) {
-                return Err(Error::DeviceGone);
-            }
-            Ok(Telemetry {
-                layout,
-                metrics: Metrics::decode(&bytes, layout),
-                enabled,
-                ppt_limit_w,
-                vddgfx_mv: telemetry::vddgfx_mv(vid),
-                fan_pwm: telemetry::fan_pwm(fdo, status),
-            })
-        }
-        .await;
-        if result == Err(Error::Timeout) {
+    /// A sensor query that timed out leaves its command in the mailbox:
+    /// only the late acknowledgement releases it (`check_runtime_mailbox`).
+    fn end_sensor<T>(&mut self, resume: State, result: Result<T, Error>) -> Result<T, Error> {
+        if matches!(result, Err(Error::Timeout)) {
             self.state = State::AwaitingTelemetry {
                 display_power_ready: resume == State::DisplayPowerReady,
             };
@@ -1002,6 +979,96 @@ impl<I: Io> Engine<I> {
         }
         self.end_runtime(resume, &result);
         result
+    }
+    /// Linux `smu_cmn_get_metrics_table`: SMU -> DRAM of TABLE_SMU_METRICS
+    /// into the retained driver table, unless the last transfer is within
+    /// the cache window. Every hwmon, sysfs, `AMDGPU_INFO_SENSOR` and
+    /// debugfs read of a metrics field comes through here, so a burst of
+    /// attribute reads costs one PPSMC message and an idle system none.
+    async fn metrics(&mut self) -> Result<Metrics, Error> {
+        let layout =
+            Layout::for_profile(self.profile, self.versions.ok_or(Error::Invalid)?.firmware);
+        // The transfer buffer is the board table's until that is parsed.
+        if self.limits.is_none() {
+            return Err(Error::Invalid);
+        }
+        // A cached table is admitted like a transfer: a failed, busy or
+        // powered-down owner answers with its error, not with old data.
+        let resume = self.begin_runtime()?;
+        if let Some((at, bytes)) = &self.metrics {
+            if self.io.now_ns().saturating_sub(*at) <= METRICS_CACHE_NS {
+                self.state = resume;
+                return Ok(Metrics::decode(bytes, layout));
+            }
+        }
+        let result = async {
+            // Zeroed staging: an acknowledged but unwritten table reads as
+            // zeros, never as the board table that shared this buffer.
+            self.access_table(|io, memory| io.write_table(memory, &[0; METRICS_BYTES]))?;
+            self.command(TRANSFER_TO_DRIVER, METRICS_TABLE).await?;
+            let mut bytes = [0; METRICS_BYTES];
+            self.access_table(|io, memory| io.read_table(memory, &mut bytes))?;
+            Ok(bytes)
+        }
+        .await;
+        let bytes = self.end_sensor(resume, result)?;
+        self.metrics = Some((self.io.now_ns(), bytes));
+        Ok(Metrics::decode(&bytes, layout))
+    }
+    /// `sienna_cichlid_get_power_limit`: PPT0 for the AC source
+    /// (`smu_v11_0_get_current_power_limit`, POWER_SOURCE_AC = 0) while
+    /// FEATURE_PPT runs, else the board table's AC limit. Linux asks PMFW on
+    /// every `power1_cap` read for MP1 11.0.7/11/12/13 (`smu_get_power_limit`).
+    async fn power_limit(&mut self) -> Result<u32, Error> {
+        let table = u32::from(self.limits.ok_or(Error::Invalid)?.ppt_table_w);
+        let resume = self.begin_runtime()?;
+        let result = async {
+            if self.running().await? & telemetry::FEATURE_PPT == 0 {
+                return Ok(table);
+            }
+            match self.command(GET_PPT_LIMIT, 0).await {
+                Ok(watts) => Ok(watts),
+                Err(Error::Rejected(_)) => Ok(table),
+                Err(error) => Err(error),
+            }
+        }
+        .await;
+        self.end_sensor(resume, result)
+    }
+    /// A register sensor: no PPSMC message, so the mailbox state is not
+    /// involved. All-ones is a removed device.
+    fn register<const N: usize>(
+        &mut self,
+        read: impl FnOnce(&mut I) -> Result<[u32; N], Error>,
+    ) -> Result<[u32; N], Error> {
+        if self.limits.is_none() {
+            return Err(Error::Invalid);
+        }
+        if let Some(error) = self.runtime_error {
+            return Err(error);
+        }
+        let values = self.access(read)??;
+        if values.contains(&u32::MAX) {
+            self.runtime_error = Some(Error::DeviceGone);
+            self.state = State::Failed;
+            return Err(Error::DeviceGone);
+        }
+        Ok(values)
+    }
+    /// One sensor read with the traffic of Linux's getter for it
+    /// (`sienna_cichlid_read_sensor`, `smu_v11_0_get_fan_speed_pwm`,
+    /// `smu_v11_0_get_gfx_vdd`, `sienna_cichlid_get_power_limit`).
+    async fn read_sensor(&mut self, sensor: Sensor) -> Result<Value, Error> {
+        match sensor {
+            Sensor::Metrics => self.metrics().await.map(Value::Metrics),
+            Sensor::FanPwm => self
+                .register(|io| Ok([io.thm(CG_FDO_CTRL1)?, io.thm(CG_THERMAL_STATUS)?]))
+                .map(|[fdo, status]| Value::FanPwm(telemetry::fan_pwm(fdo, status))),
+            Sensor::Vddgfx => self
+                .register(|io| Ok([io.smuio(SVI0_TEL_PLANE0)?]))
+                .map(|[vid]| Value::Vddgfx(telemetry::vddgfx_mv(vid))),
+            Sensor::PowerLimit => self.power_limit().await.map(Value::PowerLimit),
+        }
     }
     /// `smu_v11_0_enable_thermal_alert`: when the board has a thermal
     /// controller, `smu_v11_0_set_irq_state(ENABLE)` programs the THM
@@ -1403,6 +1470,8 @@ impl Smu {
                 protection: None,
                 scpm: false,
                 gating_allowed: 0,
+                metrics: None,
+                pstates: None,
             },
         })
     }
@@ -1462,15 +1531,12 @@ impl Smu {
     pub fn limits(&self) -> Option<Limits> {
         self.engine.limits
     }
-    /// Every protection feature running after boot setup still runs.
-    pub fn protected(&self, enabled: u64) -> bool {
-        self.engine.protected(enabled)
-    }
-    /// One PMFW metrics refresh after boot power setup. It shares the
-    /// retained transfer buffer and the mailbox. After a timeout, both stay
-    /// reserved until firmware replies and a new sample can be requested.
-    pub async fn read_telemetry(&mut self) -> Result<Telemetry, Error> {
-        self.engine.read_telemetry().await
+    /// One sensor read after boot power setup, on demand: nothing calls
+    /// this on a timer. A metrics read shares the retained transfer buffer
+    /// and the mailbox, at most once per cache window; after a timeout both
+    /// stay reserved until firmware replies.
+    pub async fn read_sensor(&mut self, sensor: Sensor) -> Result<Value, Error> {
+        self.engine.read_sensor(sensor).await
     }
     pub(crate) async fn read_pstates(
         &mut self,

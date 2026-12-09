@@ -5,7 +5,7 @@
 //! Navi48 SMU14 cold boot: version handshake, firmware-owned board table and
 //! bounded GFX DPM/protection policy. Linux smu_v14_0{,_2_ppt}.c,
 //! smu14_driver_if_v14_0.h and smu_v14_0_2_pptable.h define this wire format.
-pub use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, Telemetry};
+pub use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics};
 use crate::{
     amdgpu::AmdGpu,
     amdgpu_discovery as ip,
@@ -22,6 +22,9 @@ const ARGUMENT: u32 = 0x92;
 const RESPONSE: u32 = 0x9a;
 pub const DRIVER_INTERFACE: u32 = 0x2e;
 const TRANSFER_BYTES: usize = 0x4000;
+/// `smu_cmn_get_metrics_table`: a metrics transfer is reused until it is more
+/// than this old (`time_after(jiffies, metrics_time + msecs_to_jiffies(1))`).
+const METRICS_CACHE_NS: u64 = 1_000_000;
 const COMBO_BYTES: usize = 5812;
 const DRIVER_BYTES: usize = 1344;
 const POWER_BYTES: usize = 4468;
@@ -226,6 +229,8 @@ trait Io {
     fn write_buffer(&mut self, offset: usize, bytes: &[u8]);
     fn read_buffer(&mut self, offset: usize, bytes: &mut [u8]);
     fn flush(&mut self) -> Result<(), Error>;
+    /// Monotonic nanoseconds: the `jiffies` the metrics cache is aged by.
+    fn now_ns(&self) -> u64;
 }
 struct Op<F>(F);
 impl<F: FnOnce() -> T, T> CapOp<BusDeviceCap, Write> for Op<F> {
@@ -244,6 +249,9 @@ struct Mmio {
     buffer: MmioRegion,
 }
 impl Io for Mmio {
+    fn now_ns(&self) -> u64 {
+        narf_time::monotonic_ns()
+    }
     fn read(&mut self, reg: u32) -> u32 {
         // SAFETY: constructor bounds MP1 bank one through RESPONSE.
         unsafe { self.regs.read32(self.base + reg as u64 * 4) }
@@ -331,6 +339,13 @@ struct Engine<I: Io> {
     /// The features running after boot configuration (Linux's SUPPORTED
     /// feature list, smu_smc_hw_setup).
     boot_enabled: u64,
+    /// `smu_table->metrics_table` and `metrics_time`: the last
+    /// TABLE_SMU_METRICS transfer and when it completed.
+    metrics: Option<(u64, [u8; METRICS_BYTES])>,
+    /// `smu->pstate_table`: Linux fills it once
+    /// (`smu_v14_0_2_populate_umd_state_clk`) and serves every later
+    /// `AMDGPU_INFO_SENSOR_*_PSTATE_*` read from it.
+    pstates: Option<crate::amdgpu_info_stats::Pstates>,
 }
 impl<I: Io> Engine<I> {
     fn access<T>(&mut self, f: impl FnOnce(&mut I) -> T) -> Result<T, Error> {
@@ -601,6 +616,9 @@ impl<I: Io> Engine<I> {
         boot_gfx: Option<u32>,
         boot_memory: Option<u32>,
     ) -> Result<crate::amdgpu_info_stats::Pstates, Error> {
+        if let Some(pstates) = self.pstates {
+            return Ok(pstates);
+        }
         let resume = self.begin_runtime()?;
         let result = async {
             let low = u64::from(self.command(0xc, 0).await?);
@@ -642,6 +660,7 @@ impl<I: Io> Engine<I> {
         } else {
             self.end_runtime(resume, &result);
         }
+        self.pstates = result.ok();
         result
     }
     fn begin_runtime(&mut self) -> Result<State, Error> {
@@ -788,9 +807,20 @@ impl<I: Io> Engine<I> {
         Ok(low | (u64::from(self.command(0xd, 0).await?) << 32))
     }
     /// Linux `smu_cmn_get_metrics_table` (TABLE_SMU_METRICS, SMU -> VRAM),
-    /// the running feature mask and `smu_v14_0_get_ppt_limit` (AC source).
-    async fn read_telemetry(&mut self) -> Result<Telemetry, Error> {
+    /// unless the last transfer is within the cache window. Every hwmon,
+    /// sysfs, `AMDGPU_INFO_SENSOR` and debugfs read comes through here
+    /// (`smu_v14_0_2_get_smu_metrics_data`), so a burst of attribute reads
+    /// costs one table transfer and an idle system none.
+    async fn read_metrics(&mut self) -> Result<Metrics, Error> {
+        // A cached table is admitted like a transfer: a failed, busy or
+        // powered-down owner answers with its error, not with old data.
         let resume = self.begin_runtime()?;
+        if let Some((at, bytes)) = &self.metrics {
+            if self.io.now_ns().saturating_sub(*at) <= METRICS_CACHE_NS {
+                self.state = resume;
+                return Ok(Metrics::decode(bytes));
+            }
+        }
         let result = async {
             // Zeroed staging: an acknowledged but unwritten table reads as
             // zeros, never as the stale board table that shared this buffer.
@@ -799,15 +829,24 @@ impl<I: Io> Engine<I> {
             self.transfer(0x12, METRICS_TABLE).await?;
             let mut bytes = [0; METRICS_BYTES];
             self.access(|io| io.read_buffer(0, &mut bytes))?;
-            let enabled = self.running().await?;
-            let ppt_limit_w = self.command(0x33, 0).await?;
-            Ok(Telemetry {
-                metrics: Metrics::decode(&bytes),
-                enabled,
-                ppt_limit_w,
-            })
+            Ok(bytes)
         }
         .await;
+        self.end_runtime(resume, &result);
+        let bytes = result?;
+        self.metrics = Some((self.io.now_ns(), bytes));
+        Ok(Metrics::decode(&bytes))
+    }
+    /// Linux `smu_v14_0_get_current_power_limit` (AC source), which
+    /// `smu_late_init` reads once into `smu->current_power_limit`; hwmon
+    /// `power1_cap` then reads that copy, not PMFW.
+    async fn read_ppt_limit(&mut self) -> Result<u32, Error> {
+        let power = self.power.ok_or(Error::Invalid)?;
+        if power.enabled & (1 << 23) == 0 {
+            return Err(Error::Unsupported);
+        }
+        let resume = self.begin_runtime()?;
+        let result = self.command(0x33, 0).await;
         self.end_runtime(resume, &result);
         result
     }
@@ -1090,6 +1129,8 @@ impl Smu {
                 protection: 0,
                 gfx_level: GfxLevel::Auto,
                 profile: PowerProfile::BootupDefault,
+                metrics: None,
+                pstates: None,
                 coefficients: None,
                 custom_coefficients: None,
                 baco: BacoState::Exit,
@@ -1142,17 +1183,18 @@ impl Smu {
     pub fn limits(&self) -> Option<Limits> {
         self.engine.limits
     }
-    /// Whether every autonomous protection running after boot configuration
-    /// (throttlers, firmware CTF, fan control, ...) is still enabled.
-    pub fn protected(&self, enabled: u64) -> bool {
-        self.engine.protected(enabled)
-    }
     pub fn gfx_level(&self) -> GfxLevel {
         self.engine.gfx_level
     }
-    /// One PMFW metrics/feature/PPT refresh. Requires configured power.
-    pub async fn read_telemetry(&mut self) -> Result<Telemetry, Error> {
-        self.engine.read_telemetry().await
+    /// The PMFW metrics table, on demand: nothing calls this on a timer.
+    /// At most one table transfer per cache window; requires configured
+    /// power.
+    pub async fn read_metrics(&mut self) -> Result<Metrics, Error> {
+        self.engine.read_metrics().await
+    }
+    /// PMFW's AC PPT0 limit in watts, read once per owner.
+    pub async fn read_ppt_limit(&mut self) -> Result<u32, Error> {
+        self.engine.read_ppt_limit().await
     }
     /// Permit SMU-to-host interrupts only after the retained thermal/IH
     /// owner is ready to acknowledge them.

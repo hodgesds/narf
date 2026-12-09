@@ -45,20 +45,26 @@ kernel_test_in!(
     rdna4_profile_abi_exposes_factory_and_custom_profiles
 );
 
-fn rdna4_profile_telemetry_keeps_the_last_applied_factory_profile() -> TestResult {
-    let mut s = sample(Ok(telemetry(0, 0)), true);
-    s.profile = smu::PowerProfile::Compute;
-    let (snapshot, _) = update(None, s);
-    assert_eq!(snapshot.profile, smu::PowerProfile::Compute);
-    let mut failed = sample(Err(smu::Error::Rejected(0xfd)), true);
-    failed.profile = smu::PowerProfile::Compute;
-    let (snapshot, _) = update(Some(snapshot), failed);
-    assert_eq!(snapshot.profile, smu::PowerProfile::Compute);
-    TestResult::Pass
+/// The applied profile is the control's own state: sensor reads, failed or
+/// not, leave it alone.
+fn rdna4_profile_sensor_reads_keep_the_last_applied_factory_profile() -> TestResult {
+    with_published(|| {
+        restart(seed(Some(limits(true)), None));
+        assert_eq!(
+            snapshot().unwrap().profile,
+            smu::PowerProfile::BootupDefault
+        );
+        super::super::profile::applied(smu::PowerProfile::Compute, None);
+        note(&Ok(metrics(60, 0)), 1);
+        note(&Err(smu::Error::Rejected(0xfd)), 2);
+        let s = snapshot().unwrap();
+        assert_eq!((s.profile, s.reads), (smu::PowerProfile::Compute, 2));
+        TestResult::Pass
+    })
 }
 kernel_test_in!(
     "drivers/gpu/rdna4-policy",
-    rdna4_profile_telemetry_keeps_the_last_applied_factory_profile
+    rdna4_profile_sensor_reads_keep_the_last_applied_factory_profile
 );
 
 fn rdna4_profile_show_uses_the_firmware_coefficient_cache() -> TestResult {

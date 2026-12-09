@@ -270,13 +270,3 @@ impl Limits {
             && metrics.hotspot_milli / 1000 >= i32::from(self.software_shutdown_c)
     }
 }
-
-/// One serialized telemetry refresh from the retained SMU owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Telemetry {
-    pub metrics: Metrics,
-    /// Running PMFW features; see `protected`.
-    pub enabled: u64,
-    /// PMFW `GetPptLimit` for the AC source, in watts (hwmon `power1_cap`).
-    pub ppt_limit_w: u32,
-}

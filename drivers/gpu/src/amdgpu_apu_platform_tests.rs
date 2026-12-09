@@ -9,12 +9,13 @@
 //! driver-IF headers (`smu12_driver_if.h`,
 //! `smu13_driver_if_v13_0_4.h`) — the same source the production
 //! constants were written from — so the fake and the code cannot
-//! agree on a wrong constant. The end-to-end attach fixture (publish
-//! → monitor → snapshot → `gpu_temp_mc`) lives in
+//! agree on a wrong constant. The end-to-end read fixture (publish
+//! → read → snapshot → `gpu_temp_mc`) lives in
 //! `amdgpu_smu_apu_telemetry_tests` beside the fake buffer and the
 //! hand-built metrics tables; this file pins the version-detection
 //! half of the attach (the step that refuses any SMU generation
-//! outside the discovered Renoir/Phoenix IPs and their metrics ABIs).
+//! outside the discovered Renoir/Phoenix IPs and their metrics ABIs)
+//! and the hwmon node's on-demand reads.
 
 use crate::amdgpu_smu::{
     detect_version, MockSmu, SmuVersion, MP1_C2PMSG_ARG_REL, MP1_C2PMSG_MSG_REL,
@@ -108,4 +109,105 @@ fn apu_detect_version_refuses_silent_smu() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/apu_platform",
     apu_detect_version_refuses_silent_smu
+);
+
+/// The owner as a hwmon reader sees it: every metrics read is counted.
+struct Readings {
+    metrics: Result<super::ApuMetrics, super::ApuError>,
+    reads: u32,
+}
+impl super::Source for Readings {
+    async fn metrics(&mut self) -> Result<super::ApuMetrics, super::ApuError> {
+        self.reads += 1;
+        self.metrics
+    }
+}
+
+fn run<T>(future: impl core::future::Future<Output = T>) -> T {
+    narf_scheduler::block_on_spin(future)
+}
+
+/// A hwmon measurement is one metrics read, made when the attribute is
+/// read; labels ask the owner nothing. Units are Linux amdgpu_pm.c's.
+fn apu_hwmon_reads_metrics_on_demand() -> TestResult {
+    use super::{show, ApuError, ApuMetrics};
+    use crate::amdgpu_smu::{SmuError, SmuMetrics, SmuMetricsV12};
+    use narf_filesystem::FsError;
+    let mut owner = Readings {
+        metrics: Ok(ApuMetrics::V13(SmuMetrics {
+            gfxclk_mhz: 2400,
+            vddgfx_mv: 1100,
+            vddsoc_mv: 950,
+            gfx_temperature_centi_c: 5235,
+            soc_temperature_centi_c: 6100,
+            ..SmuMetrics::default()
+        })),
+        reads: 0,
+    };
+    for (name, text) in [
+        ("temp1_label", "edge\n"),
+        ("in0_label", "vddgfx\n"),
+        ("in1_label", "vddnb\n"),
+        ("freq1_label", "sclk\n"),
+    ] {
+        if run(show(&mut owner, name)).as_deref() != Ok(text) {
+            return TestResult::Fail("APU hwmon label");
+        }
+    }
+    if owner.reads != 0 {
+        return TestResult::Fail("a label reached the SMU owner");
+    }
+    for (name, text) in [
+        // METRICS_TEMPERATURE_EDGE is whole degrees: 52.35 C reads 52000.
+        ("temp1_input", "52000\n"),
+        ("in0_input", "1100\n"),
+        ("in1_input", "950\n"),
+        ("freq1_input", "2400000000\n"),
+    ] {
+        owner.reads = 0;
+        if run(show(&mut owner, name)).as_deref() != Ok(text) || owner.reads != 1 {
+            return TestResult::Fail("one metrics read per APU measurement, in hwmon units");
+        }
+    }
+    // Every published attribute is one of the two kinds above.
+    if super::attributes().len() != 8 {
+        return TestResult::Fail("APU hwmon attribute set");
+    }
+    // Renoir reads the same attributes from its own layout.
+    owner.metrics = Ok(ApuMetrics::V12(SmuMetricsV12 {
+        gfxclk_mhz: 1800,
+        vddgfx_mv: 1050,
+        vddsoc_mv: 900,
+        gfx_temperature_centi_c: 4875,
+        ..SmuMetricsV12::default()
+    }));
+    if run(show(&mut owner, "temp1_input")).as_deref() != Ok("48000\n")
+        || run(show(&mut owner, "freq1_input")).as_deref() != Ok("1800000000\n")
+    {
+        return TestResult::Fail("Renoir APU measurement");
+    }
+    // A failed read is that read's errno; labels still answer.
+    for (cause, errno) in [
+        (ApuError::NotPublished, FsError::NoDevice),
+        (
+            ApuError::Smu(SmuError::Rejected(0xff)),
+            FsError::InvalidData,
+        ),
+        (
+            ApuError::Smu(SmuError::ResponseTimeout),
+            FsError::InvalidData,
+        ),
+    ] {
+        owner.metrics = Err(cause);
+        if run(show(&mut owner, "temp1_input")) != Err(errno)
+            || run(show(&mut owner, "temp1_label")).as_deref() != Ok("edge\n")
+        {
+            return TestResult::Fail("failed APU read");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/apu_platform",
+    apu_hwmon_reads_metrics_on_demand
 );

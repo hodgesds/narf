@@ -5,7 +5,6 @@
 use super::*;
 #[path = "amdgpu_navi48_profile_tests.rs"]
 mod profile_tests;
-use crate::amdgpu_smu_navi48_telemetry::Metrics;
 use alloc::format;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -50,18 +49,17 @@ fn navi48_power_cap_writes_follow_amdgpu_hwmon_units_and_range() -> TestResult {
         power_cap_request(None, b"300000000"),
         Err(FsError::NoDevice)
     );
-    let snapshot = Snapshot {
-        telemetry: None,
-        limits: l,
-        protected: true,
-        gfx_level: smu::GfxLevel::Auto,
-        profile: smu::PowerProfile::BootupDefault,
-        coefficients: None,
-        error: None,
-        samples: 0,
-    };
-    assert_eq!(show(Some(&snapshot), "power1_cap_min"), "273000000\n");
-    assert_eq!(show(Some(&snapshot), "power1_cap_max"), "340000000\n");
+    let snapshot = state(l, None);
+    let mut smu = owner(60);
+    assert_eq!(
+        text(&mut smu, Some(&snapshot), "power1_cap_min"),
+        "273000000\n"
+    );
+    assert_eq!(
+        text(&mut smu, Some(&snapshot), "power1_cap_max"),
+        "340000000\n"
+    );
+    assert_eq!(smu.reads, 0);
     assert!(attributes(false).contains(&"power1_cap_min"));
     TestResult::Pass
 }
@@ -69,85 +67,212 @@ kernel_test_in!(
     "drivers/gpu/navi48-power",
     navi48_power_cap_writes_follow_amdgpu_hwmon_units_and_range
 );
-fn telemetry(hotspot_c: i32, throttlers: u32) -> Telemetry {
-    Telemetry {
-        metrics: Metrics {
-            counter: 7,
-            edge_milli: 61_000,
-            hotspot_milli: hotspot_c * 1000,
-            mem_milli: 70_000,
-            fan_rpm: 1620,
-            fan_pwm: 127,
-            socket_power_w: 287,
-            vddgfx_mv: 1050,
-            vddsoc_mv: Some(950),
-            gfx_mhz: 2450,
-            uclk_mhz: 1258,
-            throttlers,
-            ..Metrics::default()
-        },
-        enabled: 0x3e80_0000,
-        ppt_limit_w: 304,
+fn metrics(hotspot_c: i32, throttlers: u32) -> Metrics {
+    Metrics {
+        counter: 7,
+        edge_milli: 61_000,
+        hotspot_milli: hotspot_c * 1000,
+        mem_milli: 70_000,
+        fan_rpm: 1620,
+        fan_pwm: 127,
+        socket_power_w: 287,
+        vddgfx_mv: 1050,
+        vddsoc_mv: Some(950),
+        gfx_mhz: 2450,
+        uclk_mhz: 1258,
+        throttlers,
+        ..Metrics::default()
     }
 }
-fn sample(telemetry: Result<Telemetry, smu::Error>, protected: bool) -> Sample {
-    Sample {
-        telemetry,
-        limits: Some(limits(true)),
-        protected,
+fn seed(limits: Option<Limits>, ppt_limit_w: Option<u32>) -> Seed {
+    Seed {
+        limits,
         gfx_level: smu::GfxLevel::Auto,
         profile: smu::PowerProfile::BootupDefault,
         coefficients: None,
+        ppt_limit_w,
     }
+}
+fn state(limits: Option<Limits>, ppt_limit_w: Option<u32>) -> Snapshot {
+    seed(limits, ppt_limit_w).snapshot()
 }
 
-fn navi48_power_snapshot_reports_transitions_once() -> TestResult {
-    let seed = Snapshot {
-        telemetry: None,
-        limits: Some(limits(true)),
-        protected: false,
-        gfx_level: smu::GfxLevel::Auto,
-        profile: smu::PowerProfile::BootupDefault,
-        coefficients: None,
-        error: None,
-        samples: 0,
-    };
-    let (s, e) = update(Some(seed), sample(Ok(telemetry(77, 1 << 14)), true));
-    assert_eq!(e.started, 1 << 14);
-    assert!(!e.protection_lost && !e.software_shutdown && e.failed.is_none());
-    assert!(s.protected && s.samples == 1 && s.error.is_none());
-    // Same throttler again: no event. A new one plus one ending.
-    let (s, e) = update(Some(s), sample(Ok(telemetry(77, 1 << 14)), true));
-    assert_eq!(e, Events::default());
-    let (s, e) = update(Some(s), sample(Ok(telemetry(77, 1 << 1)), true));
-    assert_eq!((e.started, e.stopped), (1 << 1, 1 << 14));
-    // Software shutdown temperature reported on entry only.
-    let (s, e) = update(Some(s), sample(Ok(telemetry(118, 0)), true));
-    assert!(e.software_shutdown);
-    let (s, e) = update(Some(s), sample(Ok(telemetry(119, 0)), true));
-    assert!(!e.software_shutdown);
-    // Lost protection reported once; a failed refresh keeps the last sample.
-    let (s, e) = update(Some(s), sample(Ok(telemetry(60, 0)), false));
-    assert!(e.protection_lost && !s.protected);
-    let (s, e) = update(Some(s), sample(Ok(telemetry(60, 0)), false));
-    assert!(!e.protection_lost);
-    let (s, e) = update(Some(s), sample(Err(smu::Error::Rejected(0xfc)), false));
-    assert_eq!(e.failed, Some(smu::Error::Rejected(0xfc)));
-    assert_eq!(s.telemetry, Some(telemetry(60, 0)));
-    assert_eq!((s.error, s.samples), (Some(smu::Error::Rejected(0xfc)), 7));
-    let (s, e) = update(Some(s), sample(Err(smu::Error::Rejected(0xfc)), false));
-    assert!(e.failed.is_none() && s.error.is_some());
-    // Lost protection on the very first sample is reported too.
-    let (_, e) = update(Some(seed), sample(Ok(telemetry(60, 0)), false));
-    assert!(e.protection_lost);
-    assert_eq!(throttler_names((1 << 1) | (1 << 14)), "temp-hotspot,ppt0");
+/// The SMU owner as a sensor reader sees it: every metrics read that
+/// reaches it is counted.
+struct Smu {
+    metrics: Metrics,
+    answer: Result<(), smu::Error>,
+    reads: u32,
+}
+impl Source for Smu {
+    async fn metrics(&mut self) -> Result<Metrics, smu::Error> {
+        self.reads += 1;
+        self.answer.map(|()| self.metrics)
+    }
+}
+fn owner(hotspot_c: i32) -> Smu {
+    Smu {
+        metrics: metrics(hotspot_c, 0),
+        answer: Ok(()),
+        reads: 0,
+    }
+}
+fn run<T>(future: impl core::future::Future<Output = T>) -> T {
+    narf_scheduler::block_on_spin(future)
+}
+/// Run `test` against a scratch published snapshot, then restore the one
+/// that was there.
+fn with_published<T>(test: impl FnOnce() -> T) -> T {
+    let saved = *SNAPSHOT.lock();
+    *SNAPSHOT.lock() = None;
+    let result = test();
+    *SNAPSHOT.lock() = saved;
+    result
+}
+
+/// A new owner spawns no poller and asks PMFW nothing: an idle system has
+/// no SMU sensor traffic. (The removed monitor was a task spawned with
+/// every owner that sampled at once and every second after.)
+fn navi48_power_owner_polls_nothing() -> TestResult {
+    with_published(|| {
+        let tasks = narf_scheduler::total_task_count();
+        restart(seed(Some(limits(true)), Some(304)));
+        if narf_scheduler::total_task_count() != tasks {
+            return TestResult::Fail("a new power owner spawned a task");
+        }
+        let s = snapshot().unwrap();
+        if (s.reads, s.metrics, s.error) != (0, None, None) {
+            return TestResult::Fail("a new owner already carries a reading");
+        }
+        if s.edge_milli(0, u64::MAX).is_some() {
+            return TestResult::Fail("temperature without a read");
+        }
+        // The first read is a reading, not an event: PMFW's throttler
+        // status is a field of it, and no temperature in it is acted on
+        // (the software CTF check belongs to the THM interrupt).
+        let first = metrics(200, (1 << 1) | (1 << 14));
+        note(&Ok(first), 31_000_000_000);
+        let s = snapshot().unwrap();
+        if (s.reads, s.metrics, s.error) != (1, Some((31_000_000_000, first)), None) {
+            return TestResult::Fail("the read is recorded as a reading");
+        }
+        if HOT_NOTIFIED.load(Ordering::Acquire) {
+            return TestResult::Fail("a sensor read ran the thermal shutdown check");
+        }
+        // A failed read is counted and keeps the last reading.
+        note(&Err(smu::Error::Rejected(0xfc)), 32_000_000_000);
+        let s = snapshot().unwrap();
+        assert_eq!((s.reads, s.metrics), (2, Some((31_000_000_000, first))));
+        assert_eq!(s.edge_milli(31_000_000_005, 10), Some(61_000));
+        assert_eq!(s.edge_milli(31_000_000_011, 10), None);
+        // A stopped owner refuses readers before the platform owner is
+        // waited on, records nothing, and reports no temperature.
+        stop();
+        assert_eq!(run(read_metrics()), Err(smu::Error::Busy));
+        note(&Ok(metrics(90, 0)), 33_000_000_000);
+        let s = snapshot().unwrap();
+        assert_eq!((s.reads, s.error), (2, Some(smu::Error::Busy)));
+        assert_eq!(s.edge_milli(31_000_000_005, 10), None);
+        assert!(!controls_live(Some(s)));
+        // Its successor starts clean.
+        restart(seed(Some(limits(true)), None));
+        let s = snapshot().unwrap();
+        assert_eq!((s.reads, s.metrics, s.error), (0, None, None));
+        TestResult::Pass
+    })
+}
+kernel_test_in!("drivers/gpu/navi48-power", navi48_power_owner_polls_nothing);
+
+/// A hwmon measurement is one metrics read, made when the attribute is
+/// read; labels, board limits and `power1_cap` ask the SMU nothing.
+fn navi48_hwmon_reads_metrics_on_demand() -> TestResult {
+    let s = state(Some(limits(true)), Some(250));
+    let mut smu = owner(77);
+    for name in [
+        "temp1_label",
+        "temp2_crit",
+        "temp3_crit_hyst",
+        "temp2_emergency",
+        "pwm1_enable",
+        "pwm1_max",
+        "fan1_min",
+        "fan1_max",
+        "in0_label",
+        "power1_cap",
+        "power1_cap_default",
+        "power1_cap_min",
+        "power1_cap_max",
+        "power1_label",
+        "freq2_label",
+    ] {
+        assert!(!measured(name), "{name}");
+        assert!(!run(show(&mut smu, Some(&s), name)).unwrap().is_empty());
+    }
+    if smu.reads != 0 {
+        return TestResult::Fail("a label, limit or power1_cap reached the SMU");
+    }
+    for name in [
+        "temp1_input",
+        "temp2_input",
+        "temp3_input",
+        "pwm1",
+        "fan1_input",
+        "in0_input",
+        "in1_input",
+        "power1_average",
+        "power1_input",
+        "freq1_input",
+        "freq2_input",
+    ] {
+        smu.reads = 0;
+        assert!(measured(name), "{name}");
+        assert!(!run(show(&mut smu, Some(&s), name)).unwrap().is_empty());
+        if smu.reads != 1 {
+            return TestResult::Fail("one metrics read per measurement");
+        }
+    }
+    // Every visible attribute is either static or one metrics read.
+    assert_eq!(
+        attributes(true)
+            .into_iter()
+            .filter(|name| measured(name))
+            .count(),
+        11
+    );
+    // The value shown is the one this read fetched.
+    assert_eq!(
+        run(show(&mut smu, Some(&s), "temp2_input")).unwrap(),
+        "77000\n"
+    );
+    smu.metrics = metrics(81, 0);
+    assert_eq!(
+        run(show(&mut smu, Some(&s), "temp2_input")).unwrap(),
+        "81000\n"
+    );
+    // A failed read is that read's errno; static attributes still answer.
+    for (cause, errno) in [
+        (smu::Error::Busy, FsError::Busy),
+        (smu::Error::DeviceGone, FsError::NoDevice),
+        (smu::Error::Rejected(0xfd), FsError::InvalidData),
+        (smu::Error::Timeout, FsError::InvalidData),
+    ] {
+        smu.answer = Err(cause);
+        assert_eq!(run(show(&mut smu, Some(&s), "temp1_input")), Err(errno));
+        assert_eq!(
+            run(show(&mut smu, Some(&s), "temp1_crit")).unwrap(),
+            "100000\n"
+        );
+    }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi48-power",
-    navi48_power_snapshot_reports_transitions_once
+    navi48_hwmon_reads_metrics_on_demand
 );
 
+fn text(smu: &mut Smu, state: Option<&Snapshot>, name: &str) -> String {
+    run(show(smu, state, name)).unwrap()
+}
 fn navi48_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
     let names = attributes(true);
     assert_eq!(names.len(), 37); // includes SOC voltage/input power and cap bounds
@@ -156,31 +281,16 @@ fn navi48_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
     assert!(!fanless
         .iter()
         .any(|n| n.starts_with("pwm") || n.starts_with("fan")));
-    let mut s = Snapshot {
-        telemetry: None,
-        limits: None,
-        protected: false,
-        gfx_level: smu::GfxLevel::Auto,
-        profile: smu::PowerProfile::BootupDefault,
-        coefficients: None,
-        error: None,
-        samples: 0,
-    };
-    // No fake zeroes before data exists; labels and fixed ranges are static.
-    for name in [
-        "temp1_input",
-        "temp1_crit",
-        "power1_cap",
-        "fan1_max",
-        "freq1_input",
-    ] {
-        assert_eq!(show(Some(&s), name), "");
+    let mut smu = owner(77);
+    // No fake zeroes before limits exist; labels and fixed ranges are static.
+    let bare = state(None, None);
+    for name in ["temp1_crit", "power1_cap", "fan1_max", "power1_cap_min"] {
+        assert_eq!(text(&mut smu, Some(&bare), name), "");
     }
-    assert_eq!(show(None, "temp2_label"), "junction\n");
-    assert_eq!(show(None, "pwm1_enable"), "2\n");
-    assert_eq!(show(None, "pwm1_max"), "255\n");
-    s.telemetry = Some(telemetry(77, 0));
-    s.limits = Some(limits(true));
+    assert_eq!(text(&mut smu, None, "temp2_label"), "junction\n");
+    assert_eq!(text(&mut smu, None, "pwm1_enable"), "2\n");
+    assert_eq!(text(&mut smu, None, "pwm1_max"), "255\n");
+    let s = state(Some(limits(true)), Some(304));
     for (name, value) in [
         ("temp1_input", "61000\n"),
         ("temp2_input", "77000\n"),
@@ -212,16 +322,38 @@ fn navi48_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
         ("freq2_label", "mclk\n"),
         ("unknown", ""),
     ] {
-        assert_eq!(show(Some(&s), name), value, "{name}");
+        assert_eq!(text(&mut smu, Some(&s), name), value, "{name}");
     }
     for name in &names {
-        assert!(!show(Some(&s), name).is_empty(), "{name}");
+        assert!(!text(&mut smu, Some(&s), name).is_empty(), "{name}");
     }
-    let t = s.telemetry.as_mut().unwrap();
-    t.metrics.vddsoc_mv = None;
-    t.metrics.socket_power_w = u16::MAX;
-    assert_eq!(show(Some(&s), "in1_input"), "");
-    assert_eq!(show(Some(&s), "power1_input"), "");
+    // `power1_cap` is `smu->current_power_limit`: PMFW's limit at start,
+    // then the last accepted write; the board default if PMFW was not asked.
+    assert_eq!(
+        text(
+            &mut smu,
+            Some(&state(Some(limits(true)), Some(280))),
+            "power1_cap"
+        ),
+        "280000000\n"
+    );
+    assert_eq!(
+        text(
+            &mut smu,
+            Some(&state(Some(limits(true)), None)),
+            "power1_cap"
+        ),
+        "304000000\n"
+    );
+    with_published(|| {
+        restart(seed(Some(limits(true)), Some(304)));
+        applied_power_cap(290);
+        assert_eq!(snapshot().unwrap().ppt_limit_w, Some(290));
+    });
+    smu.metrics.vddsoc_mv = None;
+    smu.metrics.socket_power_w = u16::MAX;
+    assert_eq!(text(&mut smu, Some(&s), "in1_input"), "");
+    assert_eq!(text(&mut smu, Some(&s), "power1_input"), "");
     TestResult::Pass
 }
 kernel_test_in!(
@@ -250,48 +382,32 @@ kernel_test_in!(
     navi48_hwmon_publishes_next_free_class_node
 );
 
-fn navi48_thermal_shutdown_uses_fresh_data_once_per_hot_episode() -> TestResult {
+/// `smu_swctf_delayed_work_handler`: the high-threshold interrupt is
+/// confirmed by one hotspot read after the delay, and only that interrupt
+/// runs the check.
+fn navi48_thermal_shutdown_confirms_the_interrupt_once_per_hot_episode() -> TestResult {
     use core::sync::atomic::AtomicBool;
     let hot = AtomicBool::new(false);
-    let fresh = |c| sample(Ok(telemetry(c, 0)), true);
-    assert!(!thermal_trip(&hot, None, None));
-    assert!(!thermal_trip(
-        &hot,
-        Some(&sample(Err(smu::Error::Timeout), false)),
-        None
-    ));
-    assert!(!thermal_trip(&hot, Some(&fresh(117)), None));
-    assert!(thermal_trip(&hot, Some(&fresh(118)), None));
-    assert!(!thermal_trip(&hot, Some(&fresh(119)), None));
-    // Failed periodic telemetry neither fabricates a trip nor ends a hot episode.
-    assert!(!thermal_trip(
-        &hot,
-        Some(&sample(Err(smu::Error::Rejected(0xfc)), false)),
-        None
-    ));
-    assert!(!thermal_trip(&hot, Some(&fresh(119)), Some(118)));
-    assert!(!thermal_trip(&hot, Some(&fresh(117)), Some(118)));
-    assert!(thermal_trip(&hot, Some(&fresh(118)), Some(118)));
-    assert!(!thermal_trip(&hot, Some(&fresh(100)), None));
-    // A high IRQ cannot be dismissed without a fresh below-threshold reading.
-    assert!(thermal_trip(&hot, None, Some(118)));
-    assert!(!thermal_trip(&hot, None, Some(118)));
-    assert!(!thermal_trip(&hot, Some(&fresh(40)), Some(118)));
-    let mut no_limit = fresh(200);
-    no_limit.limits = None;
-    assert!(!thermal_trip(&hot, Some(&no_limit), None));
-    no_limit.limits = Some(Limits {
-        software_shutdown_c: 0,
-        ..limits(true)
-    });
-    assert!(!thermal_trip(&hot, Some(&no_limit), None));
-    // Delayed confirmed-IRQ fallback retains its known armed limit.
-    assert!(thermal_trip(&hot, Some(&no_limit), Some(118)));
+    // Cooled below the limit by the time of the read: nothing.
+    assert!(!thermal_trip(&hot, Some(117_999), 118));
+    // Confirmed at the limit: shutdown, once per hot episode.
+    assert!(thermal_trip(&hot, Some(118_000), 118));
+    assert!(!thermal_trip(&hot, Some(119_000), 118));
+    // A reading below the limit ends the episode.
+    assert!(!thermal_trip(&hot, Some(100_000), 118));
+    assert!(thermal_trip(&hot, Some(118_000), 118));
+    assert!(!thermal_trip(&hot, Some(40_000), 118));
+    // A high IRQ cannot be dismissed without a reading below the limit.
+    assert!(thermal_trip(&hot, None, 118));
+    assert!(!thermal_trip(&hot, None, 118));
+    assert!(!thermal_trip(&hot, Some(40_000), 118));
+    // No software shutdown temperature: Linux skips the read and shuts down.
+    assert!(thermal_trip(&hot, Some(20_000), 0));
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi48-power",
-    navi48_thermal_shutdown_uses_fresh_data_once_per_hot_episode
+    navi48_thermal_shutdown_confirms_the_interrupt_once_per_hot_episode
 );
 
 fn navi48_thermal_alert_cancellation_and_owner_change_cannot_notify_successor() -> TestResult {
@@ -319,11 +435,11 @@ fn navi48_thermal_alert_cancellation_and_owner_change_cannot_notify_successor() 
         &owner,
         4,
         &hot,
-        Some(&sample(Ok(telemetry(200, 0)), true)),
-        Some(118)
+        Some(200_000),
+        118
     ));
     assert!(!hot.load(Ordering::Acquire));
-    assert!(thermal_trip_if_current(&owner, 5, &hot, None, Some(118)));
+    assert!(thermal_trip_if_current(&owner, 5, &hot, None, 118));
     drop(new);
     assert!(slots.claim(5).is_some());
     TestResult::Pass
@@ -351,7 +467,7 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
     ] {
         assert_eq!(parse_level(text), wanted);
     }
-    let (mut applied, _) = update(None, sample(Ok(telemetry(60, 0)), true));
+    let mut applied = state(Some(limits(true)), Some(304));
     assert_eq!(level_name(None), "auto");
     for (level, name) in [
         (smu::GfxLevel::Auto, "auto"),
@@ -362,13 +478,8 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
         assert_eq!(level_name(Some(applied)), name);
     }
     assert!(controls_live(Some(applied)));
-    applied.error = Some(smu::Error::Rejected(0xfc));
-    assert!(controls_live(Some(applied)));
-    for error in [
-        smu::Error::DeviceGone,
-        smu::Error::Revoked,
-        smu::Error::Timeout,
-    ] {
+    // A stopped owner (reset, suspend) takes no control writes.
+    for error in [smu::Error::Busy, smu::Error::DeviceGone] {
         applied.error = Some(error);
         assert!(!controls_live(Some(applied)));
         assert_eq!(level_name(Some(applied)), "high");

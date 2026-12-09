@@ -57,8 +57,13 @@ struct Fake {
     metrics: Vec<u8>,
     dpm_count: u32,
     activity: [[u8; 140]; 8],
+    /// The monotonic clock the metrics cache reads.
+    now_ns: u64,
 }
 impl Io for Fake {
+    fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
     fn wait_poll_limit(&self) -> Option<u32> {
         // The model answers every message synchronously in write(): the
         // response is final before the wait's first read. A wait still
@@ -225,6 +230,7 @@ fn fixture() -> (Pool, Engine<Fake>) {
                 metrics: vec![0; METRICS_BYTES],
                 dpm_count: 0x8000_0002,
                 activity: [[0x5a; 140]; 8],
+                now_ns: 0,
             },
             authority: Cap::bootstrap(),
             memory,
@@ -241,6 +247,8 @@ fn fixture() -> (Pool, Engine<Fake>) {
             custom_coefficients: None,
             baco: BacoState::Exit,
             boot_enabled: 0,
+            metrics: None,
+            pstates: None,
         },
     )
 }
@@ -1000,25 +1008,18 @@ fn smu14_telemetry_decodes_metrics_limits_and_protection() -> TestResult {
         }
     );
     e.io.metrics = metrics(40, 30);
-    let t = run(e.read_telemetry()).unwrap();
-    assert_eq!(
-        e.io.commands,
-        [
-            (0xe, 8),
-            (0xf, 0x3000),
-            (0x12, 5),
-            (0xc, 0),
-            (0xd, 0),
-            (0x33, 0)
-        ]
-    );
+    // A metrics read is the table transfer alone: no feature mask and no
+    // power-limit query ride along.
+    let m = run(e.read_metrics()).unwrap();
+    assert_eq!(e.io.commands, [(0xe, 8), (0xf, 0x3000), (0x12, 5)]);
     assert!(!e.io.violation);
     assert_eq!(e.state, State::PowerReady);
-    let m = t.metrics;
-    assert_eq!(
-        (m.counter, t.ppt_limit_w, t.enabled),
-        (0x1234, 304, ALLOWED)
-    );
+    assert_eq!(m.counter, 0x1234);
+    // `smu_late_init` reads PMFW's limit once (`smu->current_power_limit`).
+    e.io.commands.clear();
+    assert_eq!(run(e.read_ppt_limit()), Ok(304));
+    assert_eq!(e.io.commands, [(0x33, 0)]);
+    assert_eq!(e.state, State::PowerReady);
     assert_eq!(
         (m.edge_milli, m.hotspot_milli, m.mem_milli),
         (61_000, 77_000, 70_000)
@@ -1036,17 +1037,22 @@ fn smu14_telemetry_decodes_metrics_limits_and_protection() -> TestResult {
     assert_eq!(m.throttlers, (1 << 1) | (1 << 14));
     assert_eq!((m.pcie_rate, m.pcie_width), (4, 16));
     // Unknown SOC voltage must not alias GFX or become a bogus 65 V value.
+    // Each of these readers arrives after the previous table's window.
+    let later = |e: &mut Engine<Fake>| {
+        e.io.now_ns += METRICS_CACHE_NS + 1;
+        run(e.read_metrics()).unwrap()
+    };
     put16(&mut e.io.metrics, 110, u16::MAX);
-    let missing = run(e.read_telemetry()).unwrap().metrics;
+    let missing = later(&mut e);
     assert_eq!(missing.vddsoc_mv, None);
     assert_eq!(missing.vddgfx_mv, 1050);
     put16(&mut e.io.metrics, 110, 0);
-    assert_eq!(run(e.read_telemetry()).unwrap().metrics.vddsoc_mv, Some(0));
+    assert_eq!(later(&mut e).vddsoc_mv, Some(0));
     // Idle (at the busy threshold) selects post-deep-sleep averages, and a
     // negative-overflow UCLK activity reads as zero (smu_safe_u16_nn).
     e.io.metrics = metrics(5, 0xfff0);
     e.io.metrics[168] = 100;
-    let m = run(e.read_telemetry()).unwrap().metrics;
+    let m = later(&mut e);
     assert_eq!((m.gfx_mhz, m.fclk_mhz, m.mem_mhz), (120, 400, 96));
     assert_eq!((m.mem_activity, m.fan_pwm), (0, 255));
     assert!(!limits.software_shutdown(&m));
@@ -1086,24 +1092,75 @@ kernel_test_in!(
     smu14_missing_board_limits_and_fanless_boards
 );
 
-fn smu14_telemetry_rejection_is_recoverable_but_timeout_is_terminal() -> TestResult {
-    let (_, mut e) = fixture();
-    assert_eq!(run(e.read_telemetry()), Err(Error::Busy));
-    assert!(e.io.commands.is_empty());
-    for message in [0x12, 0xc, 0x33] {
-        let (_, mut e) = powered();
-        e.io.reject = Some(message);
-        assert_eq!(run(e.read_telemetry()), Err(Error::Rejected(0xfd)));
-        assert_eq!(e.state, State::PowerReady);
-        e.io.reject = None;
-        assert!(run(e.read_telemetry()).is_ok());
+/// Nothing asks PMFW for sensors until a reader does; a read then fetches a
+/// fresh metrics table, and readers inside `smu_cmn_get_metrics_table`'s
+/// 1 ms window share it.
+fn smu14_metrics_are_read_on_demand_through_the_cache() -> TestResult {
+    let (_, mut e) = powered();
+    e.io.metrics = metrics(40, 30);
+    if !e.io.commands.is_empty() {
+        return TestResult::Fail("sensor traffic without a reader");
     }
+    e.io.now_ns = 31_000_000_000;
+    let first = run(e.read_metrics()).unwrap();
+    assert_eq!(first.hotspot_milli, 77_000);
+    assert_eq!(e.io.commands, [(0xe, 8), (0xf, 0x3000), (0x12, 5)]);
+    // PMFW's table moves on; readers inside the window get the cached one
+    // and neither the mailbox nor the transfer buffer is touched.
+    e.io.metrics = metrics(5, 0);
+    e.io.memory[..METRICS_BYTES].fill(0xab);
+    for age in [0, 1, METRICS_CACHE_NS / 2, METRICS_CACHE_NS] {
+        e.io.now_ns = 31_000_000_000 + age;
+        if run(e.read_metrics()) != Ok(first) {
+            return TestResult::Fail("read inside the cache window");
+        }
+    }
+    if e.io.commands.len() != 3 || e.io.memory[..METRICS_BYTES].iter().any(|b| *b != 0xab) {
+        return TestResult::Fail("cached read reached PMFW or the buffer");
+    }
+    assert_eq!(e.state, State::PowerReady);
+    // The first reader past the window fetches a fresh table, once.
+    e.io.now_ns = 31_000_000_000 + METRICS_CACHE_NS + 1;
+    let fresh = run(e.read_metrics()).unwrap();
+    if fresh == first || run(e.read_metrics()) != Ok(fresh) {
+        return TestResult::Fail("stale table served");
+    }
+    assert_eq!(e.io.commands[3..], [(0xe, 8), (0xf, 0x3000), (0x12, 5)]);
+    // A cached table is not an answer from an owner that cannot be asked.
+    e.state = State::Failed;
+    assert_eq!(run(e.read_metrics()), Err(Error::Busy));
+    assert_eq!(e.io.commands.len(), 6);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi48",
+    smu14_metrics_are_read_on_demand_through_the_cache
+);
+
+fn smu14_sensor_rejection_is_recoverable_but_timeout_is_terminal() -> TestResult {
+    let (_, mut e) = fixture();
+    assert_eq!(run(e.read_metrics()), Err(Error::Busy));
+    assert_eq!(run(e.read_ppt_limit()), Err(Error::Invalid));
+    assert!(e.io.commands.is_empty());
+    let (_, mut e) = powered();
+    e.io.reject = Some(0x12);
+    assert_eq!(run(e.read_metrics()), Err(Error::Rejected(0xfd)));
+    assert_eq!(e.state, State::PowerReady);
+    e.io.reject = None;
+    assert!(run(e.read_metrics()).is_ok());
+    let (_, mut e) = powered();
+    e.io.reject = Some(0x33);
+    assert_eq!(run(e.read_ppt_limit()), Err(Error::Rejected(0xfd)));
+    assert_eq!(e.state, State::PowerReady);
+    e.io.reject = None;
+    assert_eq!(run(e.read_ppt_limit()), Ok(304));
     let (pool, mut e) = powered();
     e.io.stall = Some(0x12);
-    assert_eq!(run(e.read_telemetry()), Err(Error::Timeout));
+    assert_eq!(run(e.read_metrics()), Err(Error::Timeout));
     assert_eq!(e.state, State::Failed);
     let n = e.io.commands.len();
-    assert_eq!(run(e.read_telemetry()), Err(Error::Busy));
+    assert_eq!(run(e.read_metrics()), Err(Error::Busy));
+    assert_eq!(run(e.read_ppt_limit()), Err(Error::Busy));
     assert_eq!(run(e.set_gfx_level(GfxLevel::High)), Err(Error::Busy));
     assert_eq!(e.io.commands.len(), n);
     drop(e);
@@ -1111,25 +1168,25 @@ fn smu14_telemetry_rejection_is_recoverable_but_timeout_is_terminal() -> TestRes
         return TestResult::Fail("timed out metrics DMA buffer recycled");
     }
     let (_, mut e) = powered();
-    e.io.stall = Some(0xd);
+    e.io.stall = Some(0x12);
     {
-        let mut f = core::pin::pin!(e.read_telemetry());
+        let mut f = core::pin::pin!(e.read_metrics());
         assert!(f
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending());
     }
     assert_eq!(e.state, State::Runtime);
-    assert_eq!(run(e.read_telemetry()), Err(Error::Busy));
+    assert_eq!(run(e.read_metrics()), Err(Error::Busy));
     let (_, mut e) = powered();
     e.io.revoke = Some((0x33, e.authority));
-    assert_eq!(run(e.read_telemetry()), Err(Error::Revoked));
+    assert_eq!(run(e.read_ppt_limit()), Err(Error::Revoked));
     assert_eq!(e.state, State::Failed);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi48",
-    smu14_telemetry_rejection_is_recoverable_but_timeout_is_terminal
+    smu14_sensor_rejection_is_recoverable_but_timeout_is_terminal
 );
 
 fn smu14_gfx_levels_use_soft_limits_only() -> TestResult {
@@ -1329,7 +1386,7 @@ fn smu14_deep_sleep_walks_linux_order_and_keeps_protection() -> TestResult {
             Err(Error::Features(_))
         ));
         assert_eq!(e.state, State::Failed);
-        assert_eq!(run(e.read_telemetry()), Err(Error::Busy));
+        assert_eq!(run(e.read_metrics()), Err(Error::Busy));
     }
     TestResult::Pass
 }
@@ -1357,7 +1414,7 @@ fn smu14_deep_sleep_refusal_stops_the_walk_and_is_not_terminal() -> TestResult {
     expected.extend([(8, 1 << 12), (0xc, 0), (0xd, 0)]);
     assert_eq!(sent, expected);
     assert_eq!(e.state, State::DisplayPowerReady);
-    assert!(run(e.read_telemetry()).is_ok());
+    assert!(run(e.read_metrics()).is_ok());
     // The high half refused on the first bit: nothing after GFXCLK.
     let (_, mut e) = displayed();
     e.io.reject = Some(9);

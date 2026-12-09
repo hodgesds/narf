@@ -21,6 +21,10 @@
 //!   has none, so Linux logs nothing for it and neither does NARF), others
 //!   are ignored.
 //!
+//! This interrupt is the only source of throttling reports: nothing reads
+//! the metrics table's throttler status on a timer, so there is no first
+//! sample to mistake for an event.
+//!
 //! The power-off is Linux's `hw_protection_shutdown`, not a direct S5 from
 //! the IV task: `narf_power::orderly::hw_protection_shutdown` queues a forced
 //! orderly power-off (the userspace `kernel.poweroff_cmd`; if that cannot be
@@ -136,7 +140,9 @@ pub fn status() -> Status {
 
 /// Effects the handler needs; production uses the retained owner.
 pub(crate) trait Platform {
-    /// A fresh hotspot reading in millidegrees (the SW CTF re-check).
+    /// The hotspot in millidegrees for the SW CTF re-check: Linux's
+    /// `read_sensor(AMDGPU_PP_SENSOR_HOTSPOT_TEMP)`, the metrics table
+    /// through its cache.
     async fn hotspot(&mut self) -> Option<i32>;
     fn limits(&self) -> Option<Limits>;
     /// `MP1_SMN_IH_SW_INT_CTRL.INT_ACK`.
@@ -236,16 +242,15 @@ pub(crate) async fn handle<P: Platform>(platform: &mut P, iv: &Iv) -> Action {
 }
 
 struct Hardware {
-    power_epoch: u64,
     ack: smu::InterruptAck,
     limits: Option<Limits>,
 }
 impl Platform for Hardware {
     async fn hotspot(&mut self) -> Option<i32> {
-        let telemetry = crate::amdgpu_navi22_platform::power_sample(self.power_epoch)
-            .await
-            .ok()?;
-        Some(telemetry.metrics.hotspot_milli)
+        match crate::amdgpu_navi22_platform::read_sensor(smu::Sensor::Metrics).await {
+            Ok(smu::Value::Metrics(metrics)) => Some(metrics.hotspot_milli),
+            _ => None,
+        }
     }
     fn now_ns(&self) -> u64 {
         narf_time::monotonic_ns()
@@ -299,11 +304,7 @@ pub(crate) fn spawn(
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     STATUS.lock().armed = Some(alert);
     for mut subscription in subscriptions {
-        let mut hw = Hardware {
-            ack,
-            limits,
-            power_epoch: crate::amdgpu_navi22_power::epoch(),
-        };
+        let mut hw = Hardware { ack, limits };
         narf_scheduler::spawn(async move {
             loop {
                 match subscription.wait().await {

@@ -5,24 +5,24 @@
 //! APU SMU telemetry owner (Renoir/Phoenix, SMU 12/13) — #1698, the #1186
 //! remainder.
 //!
-//! The discrete owners (`amdgpu_smu_navi22`, `amdgpu_smu_navi48`) refresh
-//! PMFW metrics through a retained VRAM transfer buffer and publish the
-//! last sample on a 1 s cadence. APU-only machines had no equivalent: the
-//! v13.0.4 metrics decode existed (`amdgpu_smu::parse_metrics`) but the DMA
-//! transfer handshake that would refresh it was unwired. This module is
-//! that owner, for both APU generations:
+//! Sensors are read on demand, as in Linux: nothing here runs on a timer.
+//! A reader (the APU hwmon node, `amdgpu_apu_platform`) asks this owner
+//! for the metrics table; the owner answers from the table it last
+//! fetched while that is within `smu_cmn_get_metrics_table`'s 1 ms cache
+//! window and otherwise transfers a fresh one. An idle machine sends the
+//! SMU no telemetry message. The owner is:
 //!
 //!   - a DMA-coherent transfer buffer, owned by this owner and published
 //!     to the SMU with `PPSMC_MSG_SetDriverDramAddrHigh`/`Low`
 //!     (High then Low, as Linux `smu_v13_0_set_driver_table_location`
 //!     and the discrete `upload` path do it);
 //!   - a transfer + decode step (`PPSMC_MSG_TransferTableSmu2Dram` with
-//!     `TABLE_SMU_METRICS`, then `parse_metrics` / `parse_metrics_v12`)
-//!     on a 1 s cadence, publishing the last [`ApuMetrics`] the way the
-//!     discrete owners publish their `Snapshot` — retained across a
-//!     rejected refresh, never fabricated;
-//!   - the last sample exposed through [`snapshot()`] for diagnostics and
-//!     for the `gpu_temp_mc` provider.
+//!     `TABLE_SMU_METRICS`, then `parse_metrics` / `parse_metrics_v12`),
+//!     run when a reader asks outside the cache window
+//!     ([`ApuTelemetryOwner::metrics`]);
+//!   - the last reading a reader fetched, exposed through [`snapshot()`]
+//!     for diagnostics and for the `gpu_temp_mc` provider, which reads
+//!     it without causing a transfer.
 //!
 //! Grounded in the Linux amdgpu driver (yocto mirror of mainline, fetched
 //! 2026-11-06; the NARF in-tree v13 decode was re-checked against the
@@ -43,26 +43,19 @@
 //!     `sizeof(SmuMetrics_t)`, `PAGE_SIZE` allocation. The buffer here
 //!     is one page ([`APU_METRICS_BUFFER_BYTES`]); the struct occupies
 //!     the first 160 (v13) / 148 (v12) bytes of it.
-//!   - `smu_cmn_get_metrics_table` serves a 1 ms cache; the 1 s NARF
-//!     cadence ([`POLL_MS`], as in `amdgpu_navi22_power`) is well
-//!     inside Linux's own refresh behaviour.
+//!   - `smu_cmn_get_metrics_table` refreshes when the cached table is
+//!     more than 1 ms old ([`METRICS_CACHE_NS`]) and no more often.
 //!
 //! What this module deliberately does NOT do:
 //!
 //!   - It does not wire into `AmdGpu::initialize` or any APU platform
 //!     task: the attach lives in `amdgpu_apu_platform::attach`, which
-//!     allocates the owner (or
-//!     [`ApuTelemetryOwner::with_coherent_buffer`]), calls
-//!     [`ApuTelemetryOwner::publish_dram_addr`] once, then
-//!     `let epoch = begin_epoch(); narf_scheduler::spawn(monitor(owner,
-//!     mmio, epoch))` with the owner and the owned mailbox retained
-//!     `'static` (cf. `amdgpu_navi22_power::start`, which spawns
-//!     against the discrete platform singleton).
+//!     allocates the owner ([`ApuTelemetryOwner::with_coherent_buffer`]),
+//!     calls [`ApuTelemetryOwner::publish_dram_addr`] once and retains
+//!     the owner and the owned mailbox for readers.
 //!   - It does not register the `gpu_temp_mc` provider. That half lives
-//!     in `amdgpu_smu_temp` (PR #1697 wired the discrete arms; the APU
-//!     arm in `gpu_temp_mc_from` reads `snapshot()`'s
-//!     [`ApuSnapshot::edge_temperature_milli_c`], consulted after the
-//!     discrete owners).
+//!     in `amdgpu_smu_temp`, whose APU arm reads `snapshot()`'s
+//!     [`ApuSnapshot::edge_milli`], consulted after the discrete owners.
 //!
 //! # Lifetime
 //!
@@ -70,10 +63,7 @@
 //! buffer must stay alive as long as the SMU is live: dropping the
 //! owner frees its frames while the SMU may still DMA into them. Keep
 //! the owner retained for the device lifetime (a `'static` slot at the
-//! attach site); [`stop`] only stops the monitor, it does not
-//! unpublish the address.
-
-use core::sync::atomic::{AtomicU64, Ordering};
+//! attach site).
 
 use narf_driver_runtime::{alloc_coherent, DmaBuffer, DomainId};
 use narf_io::DmaDirection;
@@ -97,9 +87,10 @@ pub const APU_METRICS_TABLE: u32 = 7;
 /// occupies the first 160 (v13) / 148 (v12) bytes.
 pub const APU_METRICS_BUFFER_BYTES: usize = 4096;
 
-/// Refresh period; also hwmon's natural update granularity. Same value
-/// as the discrete owners (`amdgpu_navi22_power::POLL_MS`).
-pub const POLL_MS: u64 = 1000; // linux: n/a (NARF refresh period)
+/// How long a fetched metrics table answers readers before the next one
+/// is transferred: `smu_cmn_get_metrics_table` refreshes when
+/// `time_after(jiffies, metrics_time + msecs_to_jiffies(1))`.
+pub const METRICS_CACHE_NS: u64 = 1_000_000; // linux-lit: 1=msecs_to_jiffies(1)
 
 /// The DMA transfer buffer the SMU writes the metrics table into.
 ///
@@ -212,10 +203,10 @@ impl From<SmuError> for ApuError {
 }
 
 impl ApuError {
-    /// Terminal for the cadence monitor: a clean rejection leaves the
-    /// owner reusable and the last sample standing, exactly as the
-    /// discrete monitor treats `smu::Error::Rejected`; timeout,
-    /// revocation and device loss end the loop.
+    /// Terminal for the owner: a clean rejection leaves it reusable and
+    /// the last reading standing, exactly as the discrete owners treat
+    /// `smu::Error::Rejected`; after a timeout, revocation or device
+    /// loss no later read reaches the mailbox.
     pub fn is_terminal(&self) -> bool {
         !matches!(self, ApuError::Smu(SmuError::Rejected(_)))
     }
@@ -237,6 +228,9 @@ pub struct ApuTelemetryOwner<B: MetricsBuffer> {
     buffer: B,
     published: bool,
     last: Option<ApuMetrics>,
+    /// When `last` was transferred (monotonic ns): the cache's
+    /// `metrics_time`. `None` until the first transfer succeeds.
+    fetched_at: Option<u64>,
     samples: u64,
     error: Option<ApuError>,
 }
@@ -255,6 +249,7 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
             buffer,
             published: false,
             last: None,
+            fetched_at: None,
             samples: 0,
             error: None,
         })
@@ -299,7 +294,7 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
         self.last
     }
 
-    /// Successful refreshes so far.
+    /// Successful table transfers so far.
     pub fn samples(&self) -> u64 {
         self.samples
     }
@@ -335,15 +330,39 @@ impl<B: MetricsBuffer> ApuTelemetryOwner<B> {
         Ok(())
     }
 
-    /// One metrics refresh: Linux `smu_cmn_get_metrics_table` for the
-    /// APU generations. The staging area is zeroed first (an
-    /// acknowledged but unwritten table reads as zeros, never as stale
-    /// data — as in the discrete `read_telemetry`), then
-    /// `TransferTableSmu2Dram` asks the SMU to DMA `TABLE_SMU_METRICS`
-    /// into it, and the staged bytes are decoded for this generation.
+    /// The metrics table for one reader at `now_ns` (monotonic): Linux
+    /// `smu_cmn_get_metrics_table` without `bypass_cache`. Inside the
+    /// cache window the last transferred table answers and the mailbox
+    /// is not touched; outside it one [`refresh`](Self::refresh) runs.
+    /// A terminal failure is kept: later reads return it without
+    /// mailbox traffic (see [`ApuError::is_terminal`]).
+    pub fn metrics<M: SmuMmio>(
+        &mut self,
+        mmio: &mut M,
+        now_ns: u64,
+    ) -> Result<ApuMetrics, ApuError> {
+        if let Some(error) = self.error.filter(ApuError::is_terminal) {
+            return Err(error);
+        }
+        if let (Some(at), Some(metrics)) = (self.fetched_at, self.last) {
+            if now_ns.saturating_sub(at) <= METRICS_CACHE_NS {
+                return Ok(metrics);
+            }
+        }
+        let metrics = self.refresh(mmio)?;
+        self.fetched_at = Some(now_ns);
+        Ok(metrics)
+    }
+
+    /// One metrics transfer: Linux `smu_cmn_update_table` for the APU
+    /// generations. The staging area is zeroed first (an acknowledged
+    /// but unwritten table reads as zeros, never as stale data — as in
+    /// the discrete owners), then `TransferTableSmu2Dram` asks the SMU
+    /// to DMA `TABLE_SMU_METRICS` into it, and the staged bytes are
+    /// decoded for this generation.
     ///
-    /// A clean rejection returns the error and leaves the last sample
-    /// standing; any other failure is terminal for the monitor (see
+    /// A clean rejection returns the error and leaves the last reading
+    /// standing; any other failure is terminal for the owner (see
     /// [`ApuError::is_terminal`]).
     pub fn refresh<M: SmuMmio>(&mut self, mmio: &mut M) -> Result<ApuMetrics, ApuError> {
         if !self.published {
@@ -395,109 +414,75 @@ impl ApuTelemetryOwner<DmaBuffer> {
     }
 }
 
-/// Last telemetry state, published to diagnostics and to the power
+/// What readers last fetched, published to diagnostics and to the power
 /// service's `gpu_temp_mc` provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApuSnapshot {
-    /// Most recent successful sample; retained across a rejected refresh.
-    pub metrics: Option<ApuMetrics>,
-    /// Error of the latest refresh, cleared by the next success.
+    /// The metrics of the last read a reader asked for and when it was
+    /// answered (monotonic ns). Never refreshed on its own; retained
+    /// across a failed read.
+    pub metrics: Option<(u64, ApuMetrics)>,
+    /// Error of the latest read, cleared by the next success.
     pub error: Option<ApuError>,
-    /// Successful refreshes so far.
-    pub samples: u64,
+    /// Reads that reached the owner.
+    pub reads: u64,
 }
 
 impl ApuSnapshot {
-    /// Edge temperature in milli-degrees Celsius from the last
-    /// published sample. `None` when the owner never published — the
-    /// field stays unknown rather than reporting a fabricated zero
-    /// (the hwmon class rule). This is the value the `gpu_temp_mc`
-    /// arm reads (`amdgpu_smu_temp::gpu_temp_mc_from`, after the
-    /// discrete owners).
-    pub fn edge_temperature_milli_c(&self) -> Option<i32> {
-        self.metrics.map(|m| m.edge_temperature_milli_c())
+    /// Edge temperature in milli-degrees Celsius of the last read, if a
+    /// reader fetched one no more than `max_age_ns` before `now_ns`.
+    /// `None` otherwise: the field stays unknown rather than reporting
+    /// a stale or fabricated value (the hwmon class rule). This is what
+    /// the `gpu_temp_mc` arm reads (`amdgpu_smu_temp::gpu_temp_mc_from`,
+    /// after the discrete owners).
+    pub(crate) fn edge_milli(&self, now_ns: u64, max_age_ns: u64) -> Option<i32> {
+        let (at, metrics) = self.metrics?;
+        now_ns
+            .checked_sub(at)
+            .is_some_and(|age| age <= max_age_ns)
+            .then(|| metrics.edge_temperature_milli_c())
     }
 }
 
 static SNAPSHOT: IrqSafeSpinLock<Option<ApuSnapshot>> = IrqSafeSpinLock::new(None);
-/// Bumped by `begin_epoch` / `stop`, so a monitor of a replaced owner exits.
-static EPOCH: AtomicU64 = AtomicU64::new(0);
 
-/// Last published APU telemetry state. `None` before the first
-/// `publish_sample` (the monitor seeds it via `begin_epoch` + refresh,
-/// as the discrete `start` does).
+/// What APU sensor readers last fetched. `None` before the first read.
 pub fn snapshot() -> Option<ApuSnapshot> {
     *SNAPSHOT.lock()
 }
 
-/// Fold one refresh into the published state: a success replaces the
-/// sample and clears the error; a failure keeps the last sample and
-/// records the error. A failed refresh proves nothing new about the
-/// last good reading.
-fn update(previous: Option<ApuSnapshot>, sample: Result<ApuMetrics, ApuError>) -> ApuSnapshot {
-    let (metrics, error) = match sample {
-        Ok(m) => (Some(m), None),
+/// Fold one read into the published state: a success replaces the
+/// reading and clears the error; a failure keeps the last reading and
+/// records the error. A failed read proves nothing new about the last
+/// good reading.
+fn update(
+    previous: Option<ApuSnapshot>,
+    read: Result<ApuMetrics, ApuError>,
+    now_ns: u64,
+) -> ApuSnapshot {
+    let (metrics, error) = match read {
+        Ok(m) => (Some((now_ns, m)), None),
         Err(e) => (previous.and_then(|p| p.metrics), Some(e)),
     };
     ApuSnapshot {
         metrics,
         error,
-        samples: previous.map_or(0, |p| p.samples) + u64::from(error.is_none()),
+        reads: previous.map_or(0, |p| p.reads) + 1,
     }
 }
 
-/// Fold one sample into the published snapshot. The monitor calls
-/// this after every refresh, success or failure.
-fn publish_sample(sample: Result<ApuMetrics, ApuError>) -> ApuSnapshot {
-    let snapshot = {
-        let mut published = SNAPSHOT.lock();
-        let snapshot = update(*published, sample);
-        *published = Some(snapshot);
-        snapshot
-    };
-    snapshot
-}
-
-/// Start a monitor epoch: bumps the epoch counter and returns the new
-/// value. The attach site spawns `monitor(owner, mmio, epoch)` with
-/// it; a later `begin_epoch` / `stop` makes that monitor exit.
-pub fn begin_epoch() -> u64 {
-    EPOCH.fetch_add(1, Ordering::AcqRel) + 1
-}
-
-/// Stop the current monitor (recovery quiesce or device loss). The
-/// published snapshot keeps whatever it last held. Does not unpublish
-/// the DMA address — the SMU retains it (see the module docs).
-pub fn stop() {
-    EPOCH.fetch_add(1, Ordering::AcqRel);
-}
-
-/// Poll until a terminal SMU failure or a restart. Each refresh holds
-/// the mailbox only for its own messages; a clean rejection is
-/// published and retried after [`POLL_MS`], a terminal failure ends
-/// the loop. Mirrors `amdgpu_navi22_power::monitor`, minus the
-/// platform-owner lookup (the APU attach site owns the owner and the
-/// mailbox and passes both in).
-pub async fn monitor<M: SmuMmio, B: MetricsBuffer>(
+/// One reader's metrics read at `now_ns`, through the owner's cache,
+/// folded into the published snapshot. The caller serializes owner and
+/// mailbox (the platform's retained slot).
+pub(crate) fn read<M: SmuMmio, B: MetricsBuffer>(
     owner: &mut ApuTelemetryOwner<B>,
     mmio: &mut M,
-    epoch: u64,
-) {
-    loop {
-        if EPOCH.load(Ordering::Acquire) != epoch {
-            return;
-        }
-        let sample = owner.refresh(mmio);
-        if EPOCH.load(Ordering::Acquire) != epoch {
-            return;
-        }
-        let terminal = sample.as_ref().err().is_some_and(ApuError::is_terminal);
-        publish_sample(sample);
-        if terminal {
-            return;
-        }
-        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(POLL_MS).as_instant()).await;
-    }
+    now_ns: u64,
+) -> Result<ApuMetrics, ApuError> {
+    let read = owner.metrics(mmio, now_ns);
+    let mut published = SNAPSHOT.lock();
+    *published = Some(update(*published, read, now_ns));
+    read
 }
 
 #[cfg(feature = "kernel-test")]

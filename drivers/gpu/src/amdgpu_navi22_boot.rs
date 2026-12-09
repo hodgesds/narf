@@ -1827,24 +1827,29 @@ impl ColdBoot {
             .await
             .map_err(Error::Smu)
     }
-    /// One PMFW telemetry refresh through the retained SMU owner after a
-    /// completed boot. It shares only the PPSMC mailbox and the retained
-    /// transfer buffer, both serialized by the caller's owner lock.
-    pub(crate) async fn power_sample(
+    /// One on-demand sensor read through the retained SMU owner after a
+    /// completed boot (Linux `smu_read_sensor` and the hwmon getters). A
+    /// metrics read shares the PPSMC mailbox and the retained transfer
+    /// buffer, both serialized by the caller's owner lock, and is served
+    /// from `smu_cmn_get_metrics_table`'s cache inside its window.
+    pub(crate) async fn read_sensor(
         &mut self,
-    ) -> Result<crate::amdgpu_navi22_power::Sample, Error> {
+        sensor: smu::Sensor,
+    ) -> Result<smu::Value, smu::Error> {
         if !matches!(self.sequence.state, State::FirmwareReady(_))
             || self.sequence.backend.power_status.is_none()
         {
-            return Err(Error::Busy);
+            return Err(smu::Error::Busy);
         }
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
-        let telemetry = smu.read_telemetry().await;
-        Ok(crate::amdgpu_navi22_power::Sample {
-            protected: telemetry.is_ok_and(|t| smu.protected(t.enabled)),
-            telemetry,
-            limits: smu.limits(),
-        })
+        let smu = self
+            .sequence
+            .backend
+            .smu
+            .as_mut()
+            .ok_or(smu::Error::Invalid)?;
+        let value = smu.read_sensor(sensor).await;
+        crate::amdgpu_navi22_power::note(&value, narf_time::monotonic_ns());
+        value
     }
     /// Arm the SMU11 THM/MP1 alert sources after a completed boot with power
     /// setup (Linux smu_smc_hw_setup runs after IH hw_init). Returns the
