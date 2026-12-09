@@ -14,9 +14,9 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat};
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeTicketSpinLock};
+use narf_lib::sync::{IrqSafeSpinLock, IrqSafeTicketSpinLock, IrqSafeTicketSpinLockGuard};
 
 use crate::errno::{to_ret, *};
 use crate::fd;
@@ -153,7 +153,29 @@ struct EpollRegistration {
     file: Weak<dyn FileOps>,
     offset: u64,
     state: IrqSafeSpinLock<EpollItemState>,
+    /// The instance this registration belongs to; see [`EpollBackref`]. Every
+    /// per-fd wake takes this lock, so it also orders a wake against the
+    /// registration's retirement. Nothing else is taken with it held by a
+    /// path that already holds `state` or a provider lock.
+    instance: IrqSafeSpinLock<EpollBackref>,
 }
+
+/// The instance a registration belongs to (Linux `epitem::ep`), reached by
+/// the per-fd wake without taking a reference on the epoll file.
+///
+/// The pointer is read and cleared only under the registration's `instance`
+/// lock. [`EpollInstance::retire_registration`] and the instance's `Drop`
+/// clear it before the instance can be destroyed, so a wake that finds it set
+/// has a live instance for as long as it holds the lock. Linux gets the same
+/// guarantee from running `ep_poll_callback` under the source's wait-queue
+/// lock, which `ep_unregister_pollwait` takes; a provider here may fire a
+/// waker it copied out of its own lock, so the registration carries the lock.
+#[derive(Debug)]
+struct EpollBackref(Option<core::ptr::NonNull<EpollInstance>>);
+
+// SAFETY: the pointer is dereferenced only under the registration's
+// `instance` lock, by the protocol above, and `EpollInstance` is `Sync`.
+unsafe impl Send for EpollBackref {}
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 struct EpollItemState {
@@ -171,6 +193,7 @@ impl EpollRegistration {
         offset: u64,
         events: u32,
         data: u64,
+        instance: &EpollInstance,
     ) -> Arc<Self> {
         Arc::new(Self {
             fd,
@@ -188,7 +211,37 @@ impl EpollRegistration {
                 last_mask: 0,
                 cell_backed: false,
             }),
+            instance: IrqSafeSpinLock::new(EpollBackref(Some(core::ptr::NonNull::from(instance)))),
         })
+    }
+
+    /// `collect_ready_pass`'s delivery decision for a registration that is
+    /// polled rather than listed, without acting on it.
+    fn deliverable(self: &Arc<Self>) -> bool {
+        let item = self.snapshot();
+        if (item.events & EPOLLONESHOT) != 0
+            && (item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE)) == 0
+        {
+            return false;
+        }
+        let Some(file) = item.file.upgrade() else {
+            return false;
+        };
+        let cur = file.poll_readiness_at(item.offset);
+        let want = item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
+        let ready = cur & (want | EPOLLERR | EPOLLHUP);
+        if ready == 0 {
+            return false;
+        }
+        // An edge-triggered registration delivers only bits it has not
+        // reported yet.
+        (item.events & EPOLLET) == 0 || (ready & !item.last_mask) != 0
+    }
+
+    /// Cut the per-fd wake off from the instance. Waits out a wake that is
+    /// inside the instance now; none enters it afterwards.
+    fn detach_instance(&self) {
+        self.instance.lock().0 = None;
     }
 
     fn snapshot(self: &Arc<Self>) -> EpollSnapshot {
@@ -245,6 +298,8 @@ pub struct EpollInstance {
     /// Linux's single `rdllist`: callbacks only link/refresh registrations,
     /// while delivery snapshots a bounded window and polls without the lock.
     ready: IrqSafeTicketSpinLock<EpollReady>,
+    /// What `ready` held at its last release; see [`ReadySummary`].
+    ready_summary: ReadySummary,
     /// Shared-epoll sleepers, kept off the ready-list lock.
     waiters: IrqSafeTicketSpinLock<EpollWaiters>,
     /// Lockless equivalent of Linux's `waitqueue_active(&ep->wq)`: avoid taking
@@ -529,6 +584,118 @@ impl EpollReady {
     }
 }
 
+/// Lock-free summary of [`EpollReady`]: how many registrations are listed and
+/// how many only a rescan can observe.
+///
+/// Linux `ep_events_available` reads `rdllist` and `ovflist` without
+/// `ep->lock` before it decides to scan. This is that check. Every holder of
+/// `ready` republishes the counts before it releases the lock
+/// ([`ReadyGuard`]), so a reader sees the state as of some release.
+///
+/// The answer is a hint: it may be stale by the time it is used. It only
+/// decides whether a scan is worth the lock. A waiter that goes on to sleep
+/// still publishes itself and then rechecks under `ready`
+/// ([`EpollInstance::park_recheck`]), which is what orders it against
+/// [`EpollInstance::push_ready`].
+#[derive(Debug)]
+struct ReadySummary {
+    listed: AtomicUsize,
+    always_poll: AtomicUsize,
+}
+
+impl ReadySummary {
+    const fn new() -> Self {
+        Self {
+            listed: AtomicUsize::new(0),
+            always_poll: AtomicUsize::new(0),
+        }
+    }
+
+    fn publish(&self, ready: &EpollReady) {
+        Self::set(&self.listed, ready.len);
+        Self::set(&self.always_poll, ready.always_poll.len());
+    }
+
+    /// Writers hold `ready`, so an unchanged count skips the store and the
+    /// line stays shared between the lock-free readers.
+    fn set(slot: &AtomicUsize, value: usize) {
+        if slot.load(Ordering::Relaxed) != value {
+            slot.store(value, Ordering::Release);
+        }
+    }
+
+    /// Nothing is listed and no registration needs a rescan.
+    fn nothing_to_scan(&self) -> bool {
+        self.listed.load(Ordering::Acquire) == 0 && !self.rescans()
+    }
+
+    /// Some registration is not queued on its provider and has to be polled.
+    fn rescans(&self) -> bool {
+        self.always_poll.load(Ordering::Acquire) != 0
+    }
+}
+
+/// `ready` held. Republishes [`ReadySummary`] when it is released.
+struct ReadyGuard<'a> {
+    summary: &'a ReadySummary,
+    ready: IrqSafeTicketSpinLockGuard<'a, EpollReady>,
+}
+
+impl core::ops::Deref for ReadyGuard<'_> {
+    type Target = EpollReady;
+
+    fn deref(&self) -> &EpollReady {
+        &self.ready
+    }
+}
+
+impl core::ops::DerefMut for ReadyGuard<'_> {
+    fn deref_mut(&mut self) -> &mut EpollReady {
+        &mut self.ready
+    }
+}
+
+impl Drop for ReadyGuard<'_> {
+    fn drop(&mut self) {
+        // Still under the lock: the guard field is released after this body.
+        self.summary.publish(&self.ready);
+    }
+}
+
+/// What a waiter that has just published itself needs to know about the ready
+/// side, read in one acquisition of `ready` (Linux `ep_poll` queues the wait
+/// entry and calls `ep_events_available` under one `ep->lock`).
+struct ParkRecheck {
+    listed: bool,
+    /// Registrations only a rescan can observe.
+    always_poll: Vec<Arc<EpollRegistration>>,
+    /// Nested instances, whose own timers bound this sleep.
+    deadline_poll: Vec<Arc<EpollRegistration>>,
+}
+
+impl ParkRecheck {
+    /// Would `collect_ready` deliver at least one event right now? A listed
+    /// registration is sufficient; a fallback one is decided exactly as
+    /// `collect_ready_pass` decides it, without acting on it.
+    fn deliverable(&self) -> bool {
+        self.listed || self.always_poll.iter().any(EpollRegistration::deliverable)
+    }
+
+    /// Every registration is queued on its provider's wait queue, so a
+    /// provider event always reaches the ready list and the parked waiter.
+    fn wakes_only_through_ready_list(&self) -> bool {
+        self.always_poll.is_empty() && self.deadline_poll.is_empty()
+    }
+
+    fn nearest_poll_deadline(&self) -> Option<u64> {
+        self.always_poll
+            .iter()
+            .chain(self.deadline_poll.iter())
+            .filter_map(|registration| registration.file.upgrade()?.poll_deadline())
+            .min()
+    }
+}
+
 impl Drop for EpollReady {
     fn drop(&mut self) {
         // Convert and drop every raw queue-owned Arc reference.
@@ -723,19 +890,22 @@ fn poll_item_readiness(item: &EpollSnapshot) -> u32 {
 // A `set` edge on that cell lists THIS fd on the instance ready-list and wakes
 // the parked poller, so epoll_wait drains the ready-list (O(ready)) instead of
 // rescanning the whole interest set. Owns an Arc<EpollFdWake> refcount through
-// the RawWaker vtable; a Weak<dyn FileOps> (the epoll's own open file — the
-// instance is only reachable through it) avoids keeping the epoll alive past
-// its close.
+// the RawWaker vtable. The instance is reached through the registration's
+// back-pointer (`EpollBackref`, Linux `epitem::ep`): the wake takes no
+// reference on the epoll file, so it neither keeps the epoll alive past its
+// close nor writes the reference count every waiter's fd lookup writes.
 struct EpollFdWake {
-    ep: Weak<dyn FileOps>,
     registration: Arc<EpollRegistration>,
 }
 
 fn efw_fire(w: &EpollFdWake) {
-    if let Some(ops) = w.ep.upgrade() {
-        if let Some(inst) = as_epoll(&ops) {
-            inst.push_ready(&w.registration);
-        }
+    let backref = w.registration.instance.lock();
+    if let Some(instance) = backref.0 {
+        // SAFETY: the back-pointer is cleared under this lock before the
+        // instance is destroyed (`EpollBackref`), the lock is held across the
+        // call, and the instance lives in the `Arc` its file owns, so it has
+        // not moved since the registration was created.
+        unsafe { instance.as_ref() }.push_ready(&w.registration);
     }
 }
 
@@ -768,12 +938,8 @@ unsafe fn efw_drop(p: *const ()) {
     drop(unsafe { Arc::from_raw(p as *const EpollFdWake) });
 }
 
-fn epoll_fd_waker(
-    epfd_file: &Arc<dyn FileOps>,
-    registration: &Arc<EpollRegistration>,
-) -> core::task::Waker {
+fn epoll_fd_waker(registration: &Arc<EpollRegistration>) -> core::task::Waker {
     let arc = Arc::new(EpollFdWake {
-        ep: Arc::downgrade(epfd_file),
         registration: Arc::clone(registration),
     });
     let raw = Arc::into_raw(arc) as *const ();
@@ -900,12 +1066,19 @@ enum CtlModOutcome {
 }
 
 impl EpollInstance {
+    fn lock_ready(&self) -> ReadyGuard<'_> {
+        ReadyGuard {
+            summary: &self.ready_summary,
+            ready: self.ready.lock(),
+        }
+    }
+
     fn list_ready(&self, registration: &Arc<EpollRegistration>) -> bool {
-        self.ready.lock().list(registration)
+        self.lock_ready().list(registration)
     }
 
     fn ready_list_empty(&self) -> bool {
-        self.ready.lock().is_empty()
+        self.lock_ready().is_empty()
     }
 
     /// List `fd` as ready (its per-fd waker fired) and wake the parked poller.
@@ -1007,6 +1180,7 @@ impl EpollInstance {
                 always_poll: BTreeMap::new(),
                 deadline_poll: BTreeMap::new(),
             }),
+            ready_summary: ReadySummary::new(),
             waiters: IrqSafeTicketSpinLock::new(EpollWaiters {
                 head: core::ptr::null_mut(),
                 tail: core::ptr::null_mut(),
@@ -1032,8 +1206,11 @@ impl EpollInstance {
         data: u64,
         epfd_file: &Arc<dyn FileOps>,
     ) -> bool {
+        // The per-fd wake keeps a plain pointer to this instance, which is
+        // sound only for the instance that lives behind the epoll file.
+        debug_assert!(as_epoll(epfd_file).is_some_and(|instance| core::ptr::eq(instance, self)));
         let sub_id = next_sub_id();
-        let registration = EpollRegistration::new(fd, sub_id, file, offset, events, data);
+        let registration = EpollRegistration::new(fd, sub_id, file, offset, events, data, self);
         let mut reaped = None;
         {
             let mut g = self.inner.lock();
@@ -1060,7 +1237,7 @@ impl EpollInstance {
         // Arm the persistent per-fd waker OUTSIDE the instance lock (arming a
         // socket takes its state lock; the cell has its own lock) and seed the
         // ready-list if the fd is already ready (Linux ep_insert's initial poll).
-        self.arm_item_persistent(&registration, file, epfd_file, sub_id, events);
+        self.arm_item_persistent(&registration, file, sub_id, events);
         true
     }
 
@@ -1068,10 +1245,13 @@ impl EpollInstance {
     /// identity-checked ready/fallback removal prevents a delayed DEL of an old
     /// numeric fd from unlinking its replacement.
     fn retire_registration(&self, registration: &Arc<EpollRegistration>) -> u64 {
+        // First, and with nothing else held: a per-fd wake holds the
+        // registration's `instance` lock across `push_ready`.
+        registration.detach_instance();
         let _state = registration.state.lock();
         registration.active.store(false, Ordering::Release);
         let sub_id = registration.sub_id.load(Ordering::Relaxed);
-        let mut ready = self.ready.lock();
+        let mut ready = self.lock_ready();
         ready.unlink(registration);
         ready.remove_always_poll(registration);
         ready.remove_deadline_poll(registration);
@@ -1086,7 +1266,6 @@ impl EpollInstance {
         &self,
         registration: &Arc<EpollRegistration>,
         file: &Arc<dyn FileOps>,
-        epfd_file: &Arc<dyn FileOps>,
         sub_id: u64,
         events: u32,
     ) {
@@ -1107,7 +1286,7 @@ impl EpollInstance {
         }
         let want = events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
         let interest = want | EPOLLERR | EPOLLHUP;
-        let fd_waker = epoll_fd_waker(epfd_file, registration);
+        let fd_waker = epoll_fd_waker(registration);
         let armed = if (events & EPOLLEXCLUSIVE) != 0 {
             file.arm_readiness_persistent_exclusive(sub_id, interest, &fd_waker)
         } else {
@@ -1123,7 +1302,7 @@ impl EpollInstance {
                 file.disarm_readiness(sub_id);
                 return;
             }
-            let mut ready = self.ready.lock();
+            let mut ready = self.lock_ready();
             let mut seeded = false;
             match armed {
                 Some(ready_bits) => {
@@ -1209,6 +1388,7 @@ impl EpollInstance {
         data: u64,
         epfd_file: &Arc<dyn FileOps>,
     ) -> CtlModOutcome {
+        debug_assert!(as_epoll(epfd_file).is_some_and(|instance| core::ptr::eq(instance, self)));
         let (registration, old_sub_id, new_sub_id) = {
             let g = self.inner.lock();
             let Some(item) = g.interest.get(&fd) else {
@@ -1250,7 +1430,7 @@ impl EpollInstance {
         // Re-arm the persistent waker with the new interest
         // and re-seed the ready-list, so a still-ready fd fires a fresh edge —
         // dbus-broker's queued-reply flush depends on this MOD-rearm.
-        self.arm_item_persistent(&registration, file, epfd_file, new_sub_id, events);
+        self.arm_item_persistent(&registration, file, new_sub_id, events);
         CtlModOutcome::Applied
     }
 
@@ -1399,31 +1579,26 @@ impl EpollInstance {
         self.disarm_wait_node(unsafe { &(*uctx).epoll_wait_node });
     }
 
-    /// Two-tier delivery: bounded batches over the ready-list plus one fair
-    /// non-cell-backed source, then (only if needed) a scan of the non-cell
-    /// fallback set. Durable registrations make the ready-list authoritative
-    /// for cell-backed files, so an empty eventfd/socket/pipe wait never scans
-    /// the cold interest tree. Results come back in a stack-backed
-    /// [`SmallBuf`], not a heap `Vec` — see there.
     fn collect_ready(
         &self,
         task_id: u64,
         maxevents: usize,
     ) -> SmallBuf<(u32, u64), COLLECT_STACK_CAP> {
-        // ep_send_events counts delivered events, not stale candidates, toward
-        // maxevents. Keep looking after an empty batch so a drained fd cannot
-        // hide a live one behind it or force a needless park/self-wake cycle.
-        // The first ready-lock acquisition samples the scan budget; subsequent
-        // batches only spend it. Repeated callbacks cannot keep this call alive
-        // indefinitely. Stop on the first nonempty batch, before revisiting any
-        // LT entries it requeued.
+        // A nested instance keeps its level in step with the list under
+        // `ready` (`finish_ready_cycle_with`, `poll_readiness`), so only an
+        // instance nobody watches takes the lock-free answers below.
+        let lock_free = !self.has_nested_parent.load(Ordering::Acquire);
+        // Linux `ep_events_available`, read before any lock: with nothing
+        // listed and nothing to rescan there is nothing to scan. A caller
+        // that goes on to sleep publishes itself and rechecks under `ready`
+        // (`park_recheck`), so a registration listed after this read is not
+        // missed.
+        if lock_free && self.ready_summary.nothing_to_scan() {
+            return SmallBuf::new();
+        }
         let mut scan_remaining = usize::MAX;
-        // Reserve only the requested count on the common immediately-ready
-        // path. Once stale entries are found, amortize queue locking over a
-        // private window, independent of a caller's maxevents=1. Other waiters
-        // may continue collecting the rest of the shared FIFO.
         let mut candidate_limit = maxevents.max(1);
-        loop {
+        let listed_remains = loop {
             let (fast, ready_remains) = self.collect_ready_pass(
                 task_id,
                 maxevents,
@@ -1436,9 +1611,15 @@ impl EpollInstance {
                 return fast;
             }
             if scan_remaining == 0 {
-                break;
+                break ready_remains;
             }
             candidate_limit = candidate_limit.max(COLLECT_STACK_CAP);
+        };
+        // The fallback pass polls the registrations that are not queued on a
+        // provider. Without any it would take `ready` twice to find nothing.
+        if lock_free && !self.ready_summary.rescans() {
+            self.finish_ready_cycle_with(listed_remains);
+            return SmallBuf::new();
         }
         let (fallback, ready_remains) = self.collect_ready_pass(
             task_id,
@@ -1493,7 +1674,7 @@ impl EpollInstance {
         // This is the role Linux's private txlist+ovflist pair serves, without a
         // global generation counter.
         let candidates: SmallBuf<ReadyCandidate, COLLECT_STACK_CAP> = if full {
-            let ready = self.ready.lock();
+            let ready = self.lock_ready();
             let mut entries: SmallBuf<ReadyCandidate, COLLECT_STACK_CAP> = SmallBuf::new();
             for (registration, _) in ready.always_poll.values() {
                 entries.push((Arc::clone(registration), false));
@@ -1509,7 +1690,7 @@ impl EpollInstance {
             // callbacks only mark them PENDING; no event can be lost while we
             // skip stale entries without repeatedly locking the shared queue.
             {
-                let mut ready = self.ready.lock();
+                let mut ready = self.lock_ready();
                 *scan_remaining = (*scan_remaining).min(ready.len);
                 let limit = candidate_limit.min(*scan_remaining);
                 let always = if ready.always_poll.is_empty() {
@@ -1656,7 +1837,7 @@ impl EpollInstance {
                 .iter()
                 .any(|(_, _, dequeued, _, disarm_cold_indexes)| *dequeued || *disarm_cold_indexes);
         let ready_remains = if needs_ready_write {
-            let mut ready = self.ready.lock();
+            let mut ready = self.lock_ready();
             for (registration, sub_id, dequeued, keep_ready, disarm_cold_indexes) in
                 ready_updates.iter()
             {
@@ -1679,7 +1860,7 @@ impl EpollInstance {
             }
             !ready.is_empty()
         } else {
-            !self.ready.lock().is_empty()
+            !self.lock_ready().is_empty()
         };
 
         // The caller performs ep_done_scan's waiter/nested-epoll handoff once
@@ -1687,98 +1868,31 @@ impl EpollInstance {
         (results, ready_remains)
     }
 
-    /// True when every registration is queued on its provider's wait queue,
-    /// so a provider event always reaches this instance's ready list and
-    /// parked waiter. A fallback (non-queued) registration, or a nested epoll
-    /// (whose own fallback items only a rescan can observe), still needs the
-    /// generic I/O waiter.
-    fn wakes_only_through_ready_list(&self) -> bool {
-        let ready = self.ready.lock();
-        ready.always_poll.is_empty() && ready.deadline_poll.is_empty()
-    }
-
-    fn fallback_registrations(&self) -> Vec<Arc<EpollRegistration>> {
-        self.ready
-            .lock()
-            .always_poll
-            .values()
-            .map(|(registration, _)| Arc::clone(registration))
-            .collect()
+    /// Everything a waiter that has just published itself needs from the
+    /// ready side, in one acquisition of `ready`.
+    fn park_recheck(&self) -> ParkRecheck {
+        fn registrations(
+            index: &BTreeMap<i32, (Arc<EpollRegistration>, u64)>,
+        ) -> Vec<Arc<EpollRegistration>> {
+            index
+                .values()
+                .map(|(registration, _)| Arc::clone(registration))
+                .collect()
+        }
+        let ready = self.lock_ready();
+        ParkRecheck {
+            listed: !ready.is_empty(),
+            always_poll: registrations(&ready.always_poll),
+            deadline_poll: registrations(&ready.deadline_poll),
+        }
     }
 
     /// Would `collect_ready` deliver at least one event right now?
     /// Mirrors [`Self::collect_ready_pass`]'s per-fd delivery decision EXACTLY
     /// — same readiness source and EPOLLONESHOT/EPOLLET edge — but takes no
-    /// action. A non-empty authoritative ready-list is sufficient; only legacy
-    /// non-cell sources require polling.
-    ///
-    /// This is the correct predicate for the register-then-recheck self-wake at
-    /// park. Linux `ep_poll` rechecks with `ep_events_available()` — the SAME
-    /// ready-list that `ep_try_send_events` drains (fs/eventpoll.c) — so the
-    /// recheck and the delivery agree and a park cannot self-wake forever.
-    /// [`Self::poll_readiness`] is the wrong predicate here because a passive
-    /// nested-epoll / `poll(2)` query is level-based, while this direct wait must
-    /// honor consumed EPOLLET edges. Mixing the predicates can self-wake every
-    /// re-execution and create a 100%-CPU `epoll_wait` livelock.
+    /// action; see [`ParkRecheck::deliverable`].
     fn has_deliverable(&self, _task_id: u64) -> bool {
-        if !self.ready_list_empty() {
-            return true;
-        }
-        for registration in self.fallback_registrations() {
-            let item = registration.snapshot();
-            // Disarmed EPOLLONESHOT items deliver nothing.
-            if (item.events & EPOLLONESHOT) != 0
-                && (item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE)) == 0
-            {
-                continue;
-            }
-            let cur = match item.file.upgrade() {
-                Some(f) => f.poll_readiness_at(item.offset),
-                None => continue,
-            };
-            let want = item.events & !(EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE);
-            let ready = cur & (want | EPOLLERR | EPOLLHUP);
-            if ready == 0 {
-                continue;
-            }
-            // EPOLLET: a fresh edge only — a rising mask bit or ready-list
-            // membership (the wait-queue edge), exactly as `collect_ready_pass`.
-            if (item.events & EPOLLET) != 0 {
-                let new_bits = ready & !item.last_mask;
-                if new_bits == 0 {
-                    continue;
-                }
-            }
-            return true;
-        }
-        false
-    }
-
-    /// Earliest absolute monotonic-ns deadline at which any fd in the
-    /// interest set will become readable on its own timed schedule (a
-    /// `timerfd`). Returns `None` when no interest fd is time-driven.
-    ///
-    /// A parked `epoll_wait` consults this to clamp its scheduler wake-up:
-    /// timerfd expiries don't fire a readiness *notify*, so without this a
-    /// timerfd armed in an epoll set with an infinite timeout would never
-    /// wake the waiter (it parks forever) — the dead-repaint-loop failure.
-    fn nearest_poll_deadline(&self, _task_id: u64) -> Option<u64> {
-        let registrations: Vec<_> = {
-            let ready = self.ready.lock();
-            ready
-                .always_poll
-                .values()
-                .chain(ready.deadline_poll.values())
-                .map(|(registration, _)| Arc::clone(registration))
-                .collect()
-        };
-        let mut earliest: Option<u64> = None;
-        for registration in registrations {
-            if let Some(d) = registration.file.upgrade().and_then(|o| o.poll_deadline()) {
-                earliest = Some(earliest.map_or(d, |e| e.min(d)));
-            }
-        }
-        earliest
+        self.park_recheck().deliverable()
     }
 }
 
@@ -1836,7 +1950,7 @@ impl FileOps for EpollInstance {
             }
             return narf_filesystem::POLL_IN;
         }
-        for registration in self.fallback_registrations() {
+        for registration in self.park_recheck().always_poll {
             let item = registration.snapshot();
             let events = item.events;
             let last_mask = item.last_mask;
@@ -1900,7 +2014,7 @@ impl FileOps for EpollInstance {
             // operation. Clearing is a falling edge and invokes no callbacks;
             // a provider callback waiting on `ready` lists first and raises the
             // cell after this lock is released.
-            let ready = self.ready.lock();
+            let ready = self.lock_ready();
             if !ready.is_empty() {
                 drop(ready);
                 self.self_readiness.set(narf_filesystem::POLL_IN, 0);
@@ -1976,7 +2090,7 @@ impl FileOps for EpollInstance {
     fn poll_deadline(&self) -> Option<u64> {
         // Cross-table cycle backstop — see `POLL_NEST_DEPTH`.
         let _nest = NestGuard::enter()?;
-        self.nearest_poll_deadline(current_task_id())
+        self.park_recheck().nearest_poll_deadline()
     }
 
     /// Recover the concrete instance from an `Arc<dyn FileOps>` — how
@@ -2021,12 +2135,15 @@ impl Drop for EpollInstance {
     /// Disarm every interest fd's persistent `eppoll_entry` waker so no stale
     /// entry lingers in a still-live shared Readiness cell after the epoll fd
     /// closes (Linux `ep_free` walks the rbtree calling `ep_remove` →
-    /// `ep_unregister_pollwait`). A fired stale waker would already be a no-op
-    /// (its `Weak<epoll file>` no longer upgrades), but leaving the map entry
-    /// would leak a slot on a long-lived socket watched by short-lived epolls.
+    /// `ep_unregister_pollwait`). Each registration is first cut off from the
+    /// instance: a provider may still hold a copy of its waker, and that copy
+    /// must not reach an instance that is going away. Leaving the map entry
+    /// would also leak a slot on a long-lived socket watched by short-lived
+    /// epolls.
     fn drop(&mut self) {
         let items = core::mem::take(&mut self.inner.lock().interest);
         for item in items.values() {
+            item.registration.detach_instance();
             let _state = item.registration.state.lock();
             item.registration.active.store(false, Ordering::Release);
             if let Some(file) = item.registration.file.upgrade() {
@@ -2908,6 +3025,7 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                         // (armed persistently at CTL_ADD) can unpark it. The cells
                         // are already armed for the fd's lifetime, so this is O(1),
                         // not a per-wait O(n) re-arm.
+                        let mut published_recheck = None;
                         if let Some(w) = narf_scheduler::stackful::current_stackful_waker() {
                             // SAFETY: `uctx_ptr` is CURRENT for this trap and
                             // remains owned by the live task while it parks.
@@ -2930,10 +3048,16 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                             // this mirrors collect_ready, a benign always-writable
                             // EPOLLOUT or an already-consumed EPOLLET edge does NOT
                             // trigger, so it cannot spin.
-                            if instance.has_deliverable(task) {
+                            // One acquisition of `ready` answers this and
+                            // the two questions below (Linux `ep_poll` rechecks
+                            // under the `ep->lock` that queued the entry).
+                            let recheck = instance.park_recheck();
+                            if recheck.deliverable() {
                                 w.wake_by_ref();
                             }
+                            published_recheck = Some(recheck);
                         }
+                        let recheck = published_recheck.unwrap_or_else(|| instance.park_recheck());
                         // SAFETY: Valid memory or trusted environment
                         unsafe {
                             let uc = &*uctx_ptr;
@@ -2952,7 +3076,7 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                             // above is the whole wake path, so stay off the
                             // generic I/O waiter list and its wake-all herd.
                             uc.durable_io_wait
-                                .store(instance.wakes_only_through_ready_list(), Ordering::Release);
+                                .store(recheck.wakes_only_through_ready_list(), Ordering::Release);
                             // Re-publish this call's park deadline.
                             // `own_stack_park_until` zeroes
                             // `sleep_deadline_ns` when a park ends, and
@@ -2992,7 +3116,7 @@ fn epoll_wait_common(ctx: &mut dyn TrapContext, is_pwait: bool, timeout_override
                             // 100%-CPU spin. Leave the existing deadline (the
                             // user timeout, or unbounded) and rely on the fd's
                             // own readiness wake / the backstop instead.
-                            if let Some(timer_dl) = instance.nearest_poll_deadline(task) {
+                            if let Some(timer_dl) = recheck.nearest_poll_deadline() {
                                 let now = narf_scheduler::narf_time::monotonic_ns();
                                 if timer_dl > now {
                                     let cur = uc.sleep_deadline_ns.load(Ordering::Acquire);
@@ -3241,7 +3365,7 @@ mod tests {
         let file = MaskFile::new(mask);
         let ep = EpollInstance::new();
         let file_ops = file.clone() as Arc<dyn FileOps>;
-        let registration = EpollRegistration::new(FD, 1, &file_ops, 0, events, 0);
+        let registration = EpollRegistration::new(FD, 1, &file_ops, 0, events, 0, &ep);
         {
             let mut state = registration.state.lock();
             state.last_mask = last_mask;
@@ -3257,8 +3381,7 @@ mod tests {
             );
         }
         if !cell_backed {
-            ep.ready
-                .lock()
+            ep.lock_ready()
                 .always_poll
                 .insert(FD, (Arc::clone(&registration), 1));
         }
@@ -3388,18 +3511,17 @@ mod tests {
 
     fn smoke_epoll_stale_arm_cannot_overwrite_mod() -> TestResult {
         let ep = EpollInstance::new();
-        let ep_ops = ep.clone() as Arc<dyn FileOps>;
         let file = RaceFile::new(0, true, false);
         let file_ops = file.clone() as Arc<dyn FileOps>;
-        let registration = EpollRegistration::new(FD, 0x101, &file_ops, 0, EPOLLIN, 0);
+        let registration = EpollRegistration::new(FD, 0x101, &file_ops, 0, EPOLLIN, 0, &ep);
         file.attach(&registration);
 
-        ep.arm_item_persistent(&registration, &file_ops, &ep_ops, 0x101, EPOLLIN);
+        ep.arm_item_persistent(&registration, &file_ops, 0x101, EPOLLIN);
 
         if file.readiness.waiter_count() != 0 {
             return TestResult::Fail("stale arm completion must disarm only its old subscription");
         }
-        if registration.state.lock().cell_backed || !ep.ready.lock().always_poll.is_empty() {
+        if registration.state.lock().cell_backed || !ep.lock_ready().always_poll.is_empty() {
             return TestResult::Fail("stale arm completion must not commit provider metadata");
         }
 
@@ -3407,7 +3529,7 @@ mod tests {
         // snapshot and arm the newer MOD's id on behalf of stale work.
         file.mutate_on_arm.store(false, Ordering::Release);
         let current = *registration.state.lock();
-        ep.arm_item_persistent(&registration, &file_ops, &ep_ops, 0x101, EPOLLIN);
+        ep.arm_item_persistent(&registration, &file_ops, 0x101, EPOLLIN);
         if file.readiness.waiter_count() != 0 || *registration.state.lock() != current {
             return TestResult::Fail(
                 "a pre-provider stale arm must not arm the newer subscription",
@@ -3483,7 +3605,7 @@ mod tests {
         let ep = EpollInstance::new();
         let file = RaceFile::new(POLL_IN, false, true);
         let file_ops = file.clone() as Arc<dyn FileOps>;
-        let registration = EpollRegistration::new(FD, 0x201, &file_ops, 0, EPOLLIN, 0xCAFE);
+        let registration = EpollRegistration::new(FD, 0x201, &file_ops, 0, EPOLLIN, 0xCAFE, &ep);
         file.attach(&registration);
         registration.state.lock().cell_backed = true;
         ep.inner.lock().interest.insert(
@@ -3538,16 +3660,14 @@ mod tests {
 
         // A delayed old-fd cleanup must not remove a fallback record belonging
         // to a replacement registration with the same numeric descriptor.
-        let old = EpollRegistration::new(FD, 0x301, &file_ops, 0, EPOLLIN, 0);
-        let replacement = EpollRegistration::new(FD, 0x302, &file_ops, 0, EPOLLIN, 0);
-        ep.ready
-            .lock()
+        let old = EpollRegistration::new(FD, 0x301, &file_ops, 0, EPOLLIN, 0, &ep);
+        let replacement = EpollRegistration::new(FD, 0x302, &file_ops, 0, EPOLLIN, 0, &ep);
+        ep.lock_ready()
             .always_poll
             .insert(FD, (Arc::clone(&replacement), 0x302));
         ep.retire_registration(&old);
         let replacement_survived = ep
-            .ready
-            .lock()
+            .lock_ready()
             .always_poll
             .get(&FD)
             .is_some_and(|(current, id)| *id == 0x302 && Arc::ptr_eq(current, &replacement));
@@ -3887,7 +4007,7 @@ mod tests {
         if !parent.ctl_add(FD + 1, &child_ops, 0, EPOLLIN, 0, &parent_ops) {
             return TestResult::Fail("parent CTL_ADD failed");
         }
-        if parent.nearest_poll_deadline(TASK) != Some(DEADLINE) {
+        if parent.park_recheck().nearest_poll_deadline() != Some(DEADLINE) {
             return TestResult::Fail(
                 "cell-backed nested epoll must remain in the deadline-forwarding index",
             );
@@ -4107,7 +4227,7 @@ mod tests {
         let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
 
         let detached = {
-            let mut ready = ep.ready.lock();
+            let mut ready = ep.lock_ready();
             if ready.len != 1 {
                 return TestResult::Fail("seeded ready registration must be linked once");
             }
@@ -4125,14 +4245,14 @@ mod tests {
             return TestResult::Fail("racing callback must requeue an active registration");
         }
         {
-            let mut ready = ep.ready.lock();
+            let mut ready = ep.lock_ready();
             if ready.len != 0 || registration.ready_state.load(Ordering::Acquire) != READY_PENDING {
                 return TestResult::Fail("racing callback must mark the detached node PENDING");
             }
             ready.finish_poll(&detached, false);
         }
         let raced = {
-            let mut ready = ep.ready.lock();
+            let mut ready = ep.lock_ready();
             if ready.len != 1 {
                 return TestResult::Fail("poll completion must publish one pending occurrence");
             }
@@ -4145,7 +4265,7 @@ mod tests {
             return TestResult::Fail("detach/requeue must preserve the stable registration node");
         }
         {
-            let mut ready = ep.ready.lock();
+            let mut ready = ep.lock_ready();
             ready.finish_poll(&raced, false);
             if !ready.is_empty() || registration.ready_state.load(Ordering::Acquire) != READY_IDLE {
                 return TestResult::Fail("second poll completion must retire the occurrence");
@@ -4154,11 +4274,11 @@ mod tests {
 
         // CTL_DEL must unlink an arbitrary node without scanning the FIFO.
         let file_ops = file as Arc<dyn FileOps>;
-        let first = EpollRegistration::new(FD + 1, 2, &file_ops, 0, EPOLLIN, 0);
-        let middle = EpollRegistration::new(FD + 2, 3, &file_ops, 0, EPOLLIN, 0);
-        let last = EpollRegistration::new(FD + 3, 4, &file_ops, 0, EPOLLIN, 0);
+        let first = EpollRegistration::new(FD + 1, 2, &file_ops, 0, EPOLLIN, 0, &ep);
+        let middle = EpollRegistration::new(FD + 2, 3, &file_ops, 0, EPOLLIN, 0, &ep);
+        let last = EpollRegistration::new(FD + 3, 4, &file_ops, 0, EPOLLIN, 0, &ep);
         {
-            let mut ready = ep.ready.lock();
+            let mut ready = ep.lock_ready();
             ready.list(&first);
             ready.list(&middle);
             ready.list(&last);
@@ -4660,7 +4780,9 @@ mod tests {
         if ep.ctl_mod(MUTED, &muted_ops, EPOLLET, 0xB, &ep_ops) != CtlModOutcome::Applied {
             return TestResult::Fail("CTL_MOD to EPOLLET alone failed");
         }
-        if !ep.ready.lock().always_poll.is_empty() || !ep.wakes_only_through_ready_list() {
+        if !ep.lock_ready().always_poll.is_empty()
+            || !ep.park_recheck().wakes_only_through_ready_list()
+        {
             return TestResult::Fail(
                 "a socket registered without IN or OUT fell back to the polled set",
             );
@@ -4703,4 +4825,205 @@ mod tests {
         "userspace/epoll",
         smoke_epoll_directionless_socket_interest_waits_for_hangup
     );
+
+    /// `collect_ready` answers "nothing to scan" from the lock-free summary
+    /// (Linux `ep_events_available`), and every holder of `ready` republishes
+    /// the summary when it releases the lock. Listing through the bare lock
+    /// leaves the summary behind, which shows that the empty wait never
+    /// looked at the list; the next guarded release republishes it and the
+    /// same call delivers.
+    fn smoke_epoll_empty_collect_reads_ready_summary() -> TestResult {
+        __test_reset();
+        let (ep, _f) = one_fd(EPOLLIN, POLL_IN, 0, true, false);
+        let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+        if !ep.collect_ready(TASK, 1).is_empty() {
+            return TestResult::Fail("an instance with nothing listed must deliver nothing");
+        }
+        // The bare lock bypasses `ReadyGuard`, so the summary still reads idle.
+        ep.ready.lock().list(&registration);
+        if !ep.collect_ready(TASK, 1).is_empty() {
+            return TestResult::Fail(
+                "an empty wait must be answered from the summary, without scanning `ready`",
+            );
+        }
+        drop(ep.lock_ready());
+        if ep.collect_ready(TASK, 1).is_empty() {
+            return TestResult::Fail(
+                "a registration listed under `ready` must be delivered once the holder releases",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_empty_collect_reads_ready_summary
+    );
+
+    /// The three orders in which one event can meet one waiter on its way to
+    /// sleep. The waiter reads "nothing to scan" without the lock, publishes
+    /// itself, and rechecks under `ready`; the producer lists under `ready`
+    /// and then looks for a published waiter. In every order the event
+    /// reaches the waiter: delivered, seen by the recheck, or woken.
+    fn smoke_epoll_no_lost_wake_around_empty_check() -> TestResult {
+        __test_reset();
+        let woke = || TEST_WOKE[0].swap(false, Ordering::Relaxed);
+
+        // Event, then the empty check: the check reports it.
+        {
+            let (ep, _f) = one_fd(EPOLLIN, POLL_IN, 0, true, false);
+            let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+            ep.push_ready(&registration);
+            if ep.collect_ready(TASK, 1).is_empty() {
+                return TestResult::Fail("an event listed before the check must be delivered");
+            }
+        }
+
+        // Empty check, then the event, then the waiter publishes itself:
+        // the producer found nobody to wake, so the recheck must see it.
+        {
+            let (ep, _f) = one_fd(EPOLLIN, POLL_IN, 0, true, false);
+            let ep_ops = ep.clone() as Arc<dyn FileOps>;
+            let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+            let node = EpollWaitNode::new();
+            woke();
+            if !ep.collect_ready(TASK, 1).is_empty() {
+                return TestResult::Fail("nothing was listed yet");
+            }
+            ep.push_ready(&registration);
+            if woke() {
+                return TestResult::Fail("no waiter was published for the producer to wake");
+            }
+            ep.set_parked_waker(&node, &ep_ops, &test_waker(0));
+            let seen = ep.park_recheck().deliverable();
+            ep.disarm_wait_node(&node);
+            if !seen {
+                return TestResult::Fail(
+                    "an event listed between the empty check and the park must be seen by the recheck",
+                );
+            }
+        }
+
+        // Empty check, then the waiter publishes itself, then the event:
+        // the recheck saw nothing, so the producer must wake the waiter.
+        {
+            let (ep, _f) = one_fd(EPOLLIN, POLL_IN, 0, true, false);
+            let ep_ops = ep.clone() as Arc<dyn FileOps>;
+            let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+            let node = EpollWaitNode::new();
+            woke();
+            if !ep.collect_ready(TASK, 1).is_empty() {
+                return TestResult::Fail("nothing was listed yet");
+            }
+            ep.set_parked_waker(&node, &ep_ops, &test_waker(0));
+            if ep.park_recheck().deliverable() {
+                ep.disarm_wait_node(&node);
+                return TestResult::Fail("nothing was listed when the waiter rechecked");
+            }
+            ep.push_ready(&registration);
+            let woken = woke();
+            ep.disarm_wait_node(&node);
+            if !woken {
+                return TestResult::Fail("an event after the park must wake the published waiter");
+            }
+            if ep.collect_ready(TASK, 1).is_empty() {
+                return TestResult::Fail("the woken waiter must find the event");
+            }
+        }
+        __test_reset();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_no_lost_wake_around_empty_check
+    );
+
+    /// The per-fd wake reaches its instance through the registration's
+    /// back-pointer, not through a reference on the epoll file (Linux
+    /// `epitem::ep`): arming an interest leaves the file's reference counts
+    /// alone, and a wake still lists the registration.
+    fn smoke_epoll_fd_wake_takes_no_reference_on_epoll_file() -> TestResult {
+        __test_reset();
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        let file_ops = crate::io_mux::EventFd::new(0, 0) as Arc<dyn FileOps>;
+        let strong = Arc::strong_count(&ep_ops);
+        let weak = Arc::weak_count(&ep_ops);
+        if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x51, &ep_ops) {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        if Arc::strong_count(&ep_ops) != strong || Arc::weak_count(&ep_ops) != weak {
+            return TestResult::Fail("an armed interest must hold no reference on the epoll file");
+        }
+        if !ep.ready_list_empty() {
+            return TestResult::Fail("an eventfd at zero must not be listed");
+        }
+        {
+            // An eventfd write completes without yielding.
+            let payload = 1u64.to_ne_bytes();
+            let waker = test_waker(3);
+            let mut cx = core::task::Context::from_waker(&waker);
+            let mut write = file_ops.write(0, &payload);
+            if write.as_mut().poll(&mut cx) != core::task::Poll::Ready(Ok(8)) {
+                return TestResult::Fail("eventfd write failed");
+            }
+        }
+        if ep.ready_list_empty() {
+            return TestResult::Fail("the eventfd's wake must list its registration");
+        }
+        if Arc::strong_count(&ep_ops) != strong || Arc::weak_count(&ep_ops) != weak {
+            return TestResult::Fail("a wake must leave the epoll file's reference counts alone");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_fd_wake_takes_no_reference_on_epoll_file
+    );
+
+    /// A provider may keep a copy of a registration's waker past the
+    /// registration's life in the instance. Once the registration is retired
+    /// (`EPOLL_CTL_DEL`) or the instance is gone, firing that copy reaches
+    /// nothing.
+    fn smoke_epoll_stale_fd_wake_reaches_nothing() -> TestResult {
+        __test_reset();
+        let file = MaskFile::new(POLL_IN);
+        let file_ops = file.clone() as Arc<dyn FileOps>;
+
+        // Retired by CTL_DEL: the instance is alive, the wake must not list.
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x61, &ep_ops) {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+        let stale = epoll_fd_waker(&registration);
+        stale.wake_by_ref();
+        if ep.ready_list_empty() {
+            return TestResult::Fail("a live registration's wake must list it");
+        }
+        if !ep.ctl_del(FD, &file_ops) {
+            return TestResult::Fail("CTL_DEL failed");
+        }
+        stale.wake_by_ref();
+        if !ep.ready_list_empty() {
+            return TestResult::Fail("a retired registration's wake must not list it");
+        }
+
+        // The instance is destroyed with the interest still registered.
+        let ep = EpollInstance::new();
+        let ep_ops = ep.clone() as Arc<dyn FileOps>;
+        if !ep.ctl_add(FD, &file_ops, 0, EPOLLIN, 0x62, &ep_ops) {
+            return TestResult::Fail("CTL_ADD failed");
+        }
+        let registration = Arc::clone(&ep.inner.lock().interest[&FD].registration);
+        let stale = epoll_fd_waker(&registration);
+        drop(ep_ops);
+        drop(ep);
+        if registration.instance.lock().0.is_some() {
+            return TestResult::Fail("destroying the instance must cut its registrations off");
+        }
+        stale.wake_by_ref();
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/epoll", smoke_epoll_stale_fd_wake_reaches_nothing);
 }

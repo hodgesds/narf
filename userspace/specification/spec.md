@@ -949,6 +949,18 @@ separate fallback-poll set. Blocking epoll waiters likewise use one task-owned
 intrusive node, split into eligible and selected queue partitions, so selection,
 re-arm, timeout/signal removal, and forced-exit cleanup are O(1) and the IRQ
 callback neither allocates nor drops a waker.
+An epoll wait first asks, without the ready-list lock, whether anything is
+listed or needs a rescan (Linux `ep_events_available`); every holder of the
+ready-list lock republishes those counts before releasing it. The lock-free
+answer is only a hint that saves the scan. A waiter that goes on to sleep
+publishes itself and then rechecks listing, fallback registrations and nested
+deadlines in one acquisition of the ready-list lock, which is what orders it
+against a provider callback; an instance watched by another epoll keeps the
+locked scan. A provider callback reaches its instance through a back-pointer
+in the registration (Linux `epitem::ep`) and takes no reference on the epoll
+file. The pointer is read and cleared under a per-registration lock;
+`EPOLL_CTL_DEL`, reaping a dead interest and destruction of the instance clear
+it first, so a waker copy that a provider still holds reaches nothing.
 Every ADD/MOD provider arm carries a fresh immutable subscription id. Completion
 may publish cell/fallback metadata only while that exact id remains current;
 stale work disarms only its own id. Delivery similarly validates the sampled id
