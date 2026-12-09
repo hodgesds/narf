@@ -578,6 +578,7 @@ impl Sdma {
         vm: crate::amdgpu_navi22_submit::VmRef,
         context: u64,
         ibs: &[crate::amdgpu_navi22_submit::Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, Error> {
         if self.engine.state != State::Verified || usize::from(instance) >= self.engine.queues.len()
         {
@@ -588,10 +589,13 @@ impl Sdma {
             &mut e.hw,
             &mut e.queues[usize::from(instance)],
             state,
-            crate::amdgpu_navi22_submit::Ring::Sdma(instance),
-            vm,
-            context,
-            ibs,
+            crate::amdgpu_navi22_submit::SubmitArgs {
+                ring: crate::amdgpu_navi22_submit::Ring::Sdma(instance),
+                vm,
+                context,
+                ibs,
+                user_fence,
+            },
         )
     }
     /// See `Gfx::fences`.

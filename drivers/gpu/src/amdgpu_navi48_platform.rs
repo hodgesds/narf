@@ -507,7 +507,7 @@ fn register_submitter(
             jpeg_slots: narf_lib::sync::IrqSafeSpinLock::new(
                 [None; crate::amdgpu_jpeg_navi48::SLOTS],
             ),
-            contexts: narf_lib::sync::IrqSafeSpinLock::new([(0, 0); RINGS]),
+            contexts: [const { narf_lib::sync::IrqSafeSpinLock::new((0, 0)) }; RINGS],
             vmids: narf_lib::sync::IrqSafeSpinLock::new(crate::amdgpu_vmid::VmidManager::new(
                 CLIENT_VMIDS.0,
                 CLIENT_VMIDS.1,
@@ -519,6 +519,9 @@ fn register_submitter(
             watch: narf_lib::sync::IrqSafeSpinLock::new(watches),
             gangs: narf_lib::sync::IrqSafeSpinLock::new(gangs::Ledger::new()),
             device_recovery: core::sync::atomic::AtomicBool::new(false),
+            written: crate::amdgpu_cs::WrittenUserFences::new(),
+            last_change: core::sync::atomic::AtomicU64::new(0),
+            sampled_at: core::sync::atomic::AtomicU64::new(0),
         });
         *SUBMITTER.lock() = Some(submitter.clone());
         crate::amdgpu_info::publish_navi48_media(
@@ -1551,15 +1554,28 @@ struct Submitter {
     /// MMHUB VMIDs are independent of the graphics/compute/SDMA namespace.
     mm_vmids: narf_lib::sync::IrqSafeSpinLock<crate::amdgpu_vmid::VmidManager>,
     /// Each ring's last job's context, `(VmState::owner, ctx_id)`: the
-    /// scheduler entity Linux compares for AMDGPU_HAVE_CTX_SWITCH. Touched
-    /// only under OWNER.
-    contexts: narf_lib::sync::IrqSafeSpinLock<[(u64, u32); RINGS]>,
-    /// Each ring's jobs in flight and whether it hung.
+    /// scheduler entity Linux compares for AMDGPU_HAVE_CTX_SWITCH. One
+    /// lock per ring: a submit on GFX never waits on a submit on SDMA.
+    /// Touched only under OWNER.
+    contexts: [narf_lib::sync::IrqSafeSpinLock<(u64, u32)>; RINGS],
+    /// Each ring's jobs in flight and whether it hung. A single short
+    /// lock: the ledger is only read and translated here, never sampled
+    /// under it, and splitting it would touch every reset/replay path.
+    /// The emit path (OWNER + per-ring contexts) is per-ring.
     watch: narf_lib::sync::IrqSafeSpinLock<[crate::amdgpu_ring_watch::RingWatch; RINGS]>,
     /// Every unfinished graphics/compute gang and its aggregate leader.
     gangs: narf_lib::sync::IrqSafeSpinLock<gangs::Ledger>,
     /// This generation already asked for whole-device recovery.
     device_recovery: core::sync::atomic::AtomicBool,
+    /// Tickets whose user fence the ring wrote at emit time (see
+    /// `amdgpu_cs::WrittenUserFences`).
+    written: crate::amdgpu_cs::WrittenUserFences,
+    /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
+    /// and the monotonic instant of that sample: `progress()` returns the
+    /// cached per-ring sequences without touching the device while neither
+    /// has moved (bounded by `SAMPLE_MAX_AGE_NS` below).
+    last_change: core::sync::atomic::AtomicU64,
+    sampled_at: core::sync::atomic::AtomicU64,
 }
 /// Why a ring's reset failed.
 #[derive(Debug)]
@@ -1583,6 +1599,10 @@ const SDMA_RING: u32 = 2;
 const MEDIA_RING: u32 = 3;
 const JPEG_RING: u32 = 4;
 const RINGS: usize = 5;
+/// How long a cached fence sample stays fresh without an interrupt: a lost
+/// IRQ must not leave a query stale forever. One watchdog interval
+/// (`amdgpu_navi48_dispatch::WATCHDOG_MS`).
+const SAMPLE_MAX_AGE_NS: u64 = 100_000_000; // linux: n/a (NARF poll policy)
 /// Whether `ticket` is complete, given each ring's completed sequence
 /// (32-bit sequences wrap).
 fn job_done(completed: [u32; RINGS], ticket: u64) -> bool {
@@ -1592,9 +1612,23 @@ fn job_done(completed: [u32; RINGS], ticket: u64) -> bool {
         .is_some_and(|&c| c.wrapping_sub(ticket as u32) as i32 >= 0)
 }
 impl Submitter {
+    /// Each ring's last translated completed sequence, from the watch
+    /// ledgers: the per-ring fence cache. Readers use it without touching
+    /// the device; only a sample that proves more moves a ring forward.
+    fn cached_completed(&self) -> [u32; RINGS] {
+        let watches = self.watch.lock();
+        core::array::from_fn(|i| watches[i].completed())
+    }
     /// Every ring's completed sequence, retiring what completed jobs held.
-    /// None when the device stopped answering.
+    /// None when the device stopped answering. A fence query reads the
+    /// cache, not the device: a full sample runs only when an interrupt
+    /// landed since the last one, or the cached snapshot is older than
+    /// `SAMPLE_MAX_AGE_NS` (a lost IRQ must not leave a query stale
+    /// forever). The cached path still retires, so a job emitted after the
+    /// last sample retires as soon as its sequence is already covered —
+    /// with no MMIO at all.
     fn progress(&self) -> Option<[u32; RINGS]> {
+        use core::sync::atomic::Ordering;
         let generation = READ_GENERATION.lock();
         if *generation != self.generation {
             return None;
@@ -1608,6 +1642,24 @@ impl Submitter {
             }
             core::array::from_fn::<_, RINGS, _>(|i| watches[i].refusing().is_some())
         };
+        if !frozen.iter().any(|f| *f) {
+            let now = narf_time::monotonic_ns();
+            let changed = crate::amdgpu_fence_navi22::change_sequence();
+            if self.last_change.load(Ordering::Acquire) == changed
+                && now.saturating_sub(self.sampled_at.load(Ordering::Acquire)) < SAMPLE_MAX_AGE_NS
+            {
+                let completed = self.cached_completed();
+                drop(generation);
+                {
+                    let mut gangs = self.gangs.lock();
+                    let mut watches = self.watch.lock();
+                    gangs.preserve_errors(&mut watches);
+                    gangs.retire(completed);
+                }
+                crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
+                return Some(completed);
+            }
+        }
         let mut completed = [0; RINGS];
         let live = (|| {
             for (ring, (c, pipe)) in completed.iter_mut().zip(PIPES).enumerate() {
@@ -1658,6 +1710,12 @@ impl Submitter {
                 *done = watch.progress(*done, now);
             }
         }
+        self.last_change.store(
+            crate::amdgpu_fence_navi22::change_sequence(),
+            Ordering::Release,
+        );
+        self.sampled_at
+            .store(narf_time::monotonic_ns(), Ordering::Release);
         drop(generation);
         {
             // Canonical nested order is gangs -> watch, with READ_GENERATION
@@ -1670,6 +1728,66 @@ impl Submitter {
         }
         crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
         Some(completed)
+    }
+    /// One ring's completed sequence, sampled and adopted into the cache.
+    /// `None` when the device stopped answering (the submitter stops all
+    /// rings, as `progress()` does) or the generation moved: the caller
+    /// still checks the ledger first, so a terminal error is not masked.
+    /// A frozen ring returns its cached sequence without sampling.
+    fn progress_ring(&self, ring: usize) -> Option<u32> {
+        {
+            let generation = READ_GENERATION.lock();
+            if *generation != self.generation {
+                return None;
+            }
+        }
+        if crate::amdgpu_navi48_interrupts::blocked() {
+            let mut watches = self.watch.lock();
+            for watch in watches.iter_mut() {
+                watch.freeze();
+            }
+            return Some(watches[ring].completed());
+        }
+        let frozen = self.watch.lock()[ring].refusing().is_some();
+        if frozen {
+            return Some(self.watch.lock()[ring].completed());
+        }
+        let sampled = match ring {
+            0 | 1 => self.fence.completed(PIPES[ring]).ok(),
+            2 => match &self.sdma_fence {
+                Some(sdma) => sdma.completed().ok(),
+                None => Some(0),
+            },
+            3 => match *self.media_fence.lock() {
+                Some(media) => media.completed().ok(),
+                None => Some(0),
+            },
+            4 => match *self.jpeg_fence.lock() {
+                Some(jpeg) => jpeg.completed().ok(),
+                None => Some(0),
+            },
+            _ => return None,
+        };
+        let Some(raw) = sampled else {
+            crate::amdgpu_navi48_interrupts::lose();
+            self.stop_all();
+            return None;
+        };
+        let now = narf_time::monotonic_ns();
+        let completed = {
+            let mut watches = self.watch.lock();
+            let mut completed = core::array::from_fn(|i| watches[i].completed());
+            completed[ring] = watches[ring].progress(raw, now);
+            completed
+        };
+        {
+            let mut gangs = self.gangs.lock();
+            let mut watches = self.watch.lock();
+            gangs.preserve_errors(&mut watches);
+            gangs.retire(completed);
+        }
+        crate::amdgpu_cs::retire(self.card, &|t| self.complete(completed, t));
+        Some(completed[ring])
     }
     /// Time out the front job of every ring that has held it too long,
     /// and recover the rings that can be.
@@ -1801,7 +1919,7 @@ impl Submitter {
                             let _generation = READ_GENERATION.lock();
                             for &r in affected {
                                 // Next normal submission must establish its context.
-                                self.contexts.lock()[r] = (0, 0);
+                                *self.contexts[r].lock() = (0, 0);
                                 self.watch.lock()[r].recovered(narf_time::monotonic_ns());
                             }
                         }
@@ -1883,15 +2001,28 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         crate::amdgpu_gfx12_queue::MAX_JOB_IBS as u32
     }
     fn signalled(&self, ticket: u64) -> bool {
-        // A revoked or vanished device makes no more progress; report done
-        // so waiters cannot wedge.
-        self.progress().is_none_or(|completed| {
-            self.complete(completed, ticket) || self.error(ticket).is_some()
+        // Fast path: the cached per-ring sequences (updated from IRQ)
+        // already prove it — no device read. A revoked or vanished device
+        // makes no more progress; report done so waiters cannot wedge.
+        if self.complete(self.cached_completed(), ticket) || self.error(ticket).is_some() {
+            return true;
+        }
+        if *READ_GENERATION.lock() != self.generation || crate::amdgpu_navi48_interrupts::failed() {
+            return true;
+        }
+        // Not proven by the cache: sample only this ticket's ring.
+        let ring = (ticket >> 32) as usize;
+        self.progress_ring(ring).is_none_or(|_| {
+            self.complete(self.cached_completed(), ticket) || self.error(ticket).is_some()
         })
     }
     fn retired(&self, ticket: u64) -> bool {
-        self.progress()
-            .is_some_and(|completed| self.complete(completed, ticket))
+        if self.complete(self.cached_completed(), ticket) {
+            return true;
+        }
+        let ring = (ticket >> 32) as usize;
+        let _ = self.progress_ring(ring);
+        self.complete(self.cached_completed(), ticket)
     }
     fn error(&self, ticket: u64) -> Option<narf_filesystem::FsError> {
         self.gangs
@@ -1973,20 +2104,6 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 narf_time::monotonic_ns().saturating_add(crate::amdgpu_ring_watch::JOB_TIMEOUT_NS);
             let entity = (request.owner, submission.ctx_id);
             let result = loop {
-                // Media restore uses cached GC configuration. Video/JPEG
-                // traffic alone must not keep the graphics island awake.
-                let (_gc, mut owner) = if ring < SDMA_RING {
-                    let (gc, owner) = gc_owner().await?;
-                    (Some(gc), owner)
-                } else {
-                    (None, OWNER.lock().await)
-                };
-                let boot = owner.as_mut().ok_or(FsError::NoDevice)?;
-                if matches!(ring, MEDIA_RING | JPEG_RING) {
-                    boot.begin_media_use(ring == JPEG_RING)
-                        .await
-                        .map_err(|_| FsError::NoDevice)?;
-                }
                 if health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                     health.mark_canceled();
                     break Err(FsError::Canceled);
@@ -2005,6 +2122,10 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 if let Some(error) = self.watch.lock()[ring as usize].refusing() {
                     break Err(error);
                 }
+                // Sample progress WITHOUT the owner: a stale sample is
+                // conservative for VMID reuse (it can only say "not done"
+                // for a job that since completed), and a fence sample on
+                // this ring must never block another ring's emit.
                 let completed = self.progress().ok_or(FsError::NoDevice)?;
                 let done = |t| job_done(completed, t);
                 // A JPEG slot is free once the job whose copy it holds is done.
@@ -2015,13 +2136,26 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                         .position(|t| t.is_none_or(done))
                 });
                 if slot == Some(None) {
-                    drop(owner);
                     if narf_time::monotonic_ns() >= deadline {
                         break Err(FsError::Busy);
                     }
                     narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant())
                         .await;
                     continue;
+                }
+                // Media restore uses cached GC configuration. Video/JPEG
+                // traffic alone must not keep the graphics island awake.
+                let (_gc, mut owner) = if ring < SDMA_RING {
+                    let (gc, owner) = gc_owner().await?;
+                    (Some(gc), owner)
+                } else {
+                    (None, OWNER.lock().await)
+                };
+                let boot = owner.as_mut().ok_or(FsError::NoDevice)?;
+                if matches!(ring, MEDIA_RING | JPEG_RING) {
+                    boot.begin_media_use(ring == JPEG_RING)
+                        .await
+                        .map_err(|_| FsError::NoDevice)?;
                 }
                 let grant = self.vmids_for(ring).lock().grab(request, &done);
                 let Some(grant) = grant else {
@@ -2034,7 +2168,7 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                 job.vmid = grant.vmid;
                 job.flush = grant.needs_flush;
                 job.map_pasid = grant.map_pasid;
-                job.ctx_switch = self.contexts.lock()[ring as usize] != entity;
+                job.ctx_switch = *self.contexts[ring as usize].lock() != entity;
                 if let Some(Some(slot)) = slot {
                     // SAFETY: OWNER; the slot's previous job completed and
                     // the slot is recorded for this job once it publishes.
@@ -2050,6 +2184,18 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                         Err(crate::amdgpu_jpeg_navi48::Error::Busy) => break Err(FsError::Busy),
                         Err(_) => break Err(FsError::NoDevice),
                     }
+                }
+                // The ring writes the user fence after the job fence when
+                // the slot is 8-byte aligned (a 64-bit RELEASE_MEM / two
+                // SDMA writes need it); otherwise the CPU fallback writes
+                // on retire. The ticket is reserved here, before publish,
+                // so the packet carries exactly the ticket the ioctl
+                // returns — media and JPEG rings refuse user fences above.
+                if let Some(address) = submission.user_fence_addr.filter(|&a| a % 8 == 0) {
+                    let reserved = self.watch.lock()[ring as usize]
+                        .reserve_submission()
+                        .map_err(|_| FsError::OutOfMemory)?;
+                    job.user_fence = Some((address, (u64::from(ring) << 32) | u64::from(reserved)));
                 }
                 // SAFETY: OWNER, the granted hub VMID and generic CS's
                 // retained resource list cover synchronous publication.
@@ -2072,11 +2218,14 @@ impl crate::amdgpu_cs::Submitter for Submitter {
                         narf_time::monotonic_ns(),
                     );
                     let ticket = u64::from(ring) << 32 | u64::from(seq);
+                    if job.user_fence.is_some() {
+                        self.written.note(ticket);
+                    }
                     if let Some(Some(slot)) = slot {
                         self.jpeg_slots.lock()[slot] = Some(ticket);
                     }
                     self.vmids_for(ring).lock().commit(request, grant, ticket);
-                    self.contexts.lock()[ring as usize] = entity;
+                    *self.contexts[ring as usize].lock() = entity;
                     seq
                 });
             };
@@ -2098,17 +2247,28 @@ impl crate::amdgpu_cs::Submitter for Submitter {
             if (ticket >> 32) as usize >= RINGS {
                 return Err(FsError::InvalidData);
             }
+            let ring = (ticket >> 32) as usize;
             loop {
-                let completed = self.progress().ok_or(FsError::NoDevice)?;
-                if self.complete(completed, ticket) || self.error(ticket).is_some() {
+                let observed = crate::amdgpu_fence_navi22::change_sequence();
+                let sampled = self.progress_ring(ring);
+                if self.complete(self.cached_completed(), ticket) || self.error(ticket).is_some() {
                     return Ok(true);
                 }
+                let _ = sampled.ok_or(FsError::NoDevice)?;
                 if narf_time::monotonic_ns() >= deadline_ns {
                     return Ok(false);
                 }
-                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+                // The interrupt worker notifies on completion; a lost IRQ
+                // must not sleep out the whole ticket deadline, so cap
+                // each park at one watchdog interval.
+                let cap =
+                    deadline_ns.min(narf_time::monotonic_ns().saturating_add(SAMPLE_MAX_AGE_NS));
+                crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
             }
         })
+    }
+    fn user_fence_written(&self, ticket: u64) -> bool {
+        self.written.written(ticket)
     }
 }
 

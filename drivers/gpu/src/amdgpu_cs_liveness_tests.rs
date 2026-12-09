@@ -5,7 +5,7 @@
 use super::*;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 struct Faults {
     ring: u32,
     ready: AtomicBool,
@@ -240,4 +240,114 @@ fn cs_job_fence_reports_its_engines_signal_time() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu/fence-time",
     cs_job_fence_reports_its_engines_signal_time
+);
+
+/// `WrittenUserFences` remembers only the last 64 ring-written tickets:
+/// the CPU fallback stays off for a just-submitted job, and an old ticket
+/// falls out of the window instead of growing the ledger forever.
+fn cs_written_user_fences_keep_only_the_last_64() -> TestResult {
+    let written = WrittenUserFences::new();
+    for ticket in 0..70u64 {
+        written.note(ticket);
+    }
+    if written.written(5) || written.written(6) {
+        return TestResult::Fail("an evicted ticket still reads as ring-written");
+    }
+    if !written.written(6 + 64 - 1) || !written.written(69) {
+        return TestResult::Fail("a recent ticket does not read as ring-written");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/fence-wait",
+    cs_written_user_fences_keep_only_the_last_64
+);
+
+/// A submitter whose async `wait` records every call, for the fence-wait
+/// test: signalled state, call count, and the answer it returns.
+struct WaitRecorder {
+    signalled: AtomicBool,
+    calls: AtomicU64,
+    result: AtomicU8,
+}
+impl WaitRecorder {
+    fn new() -> Self {
+        Self {
+            signalled: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            result: AtomicU8::new(0),
+        }
+    }
+    fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+impl Submitter for WaitRecorder {
+    fn submit<'a>(
+        &'a self,
+        _: &'a VmState,
+        _: &'a Submission,
+        _: &'a Arc<crate::amdgpu_ctx::Health>,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
+        Box::pin(async { Err(FsError::Unsupported) })
+    }
+    fn signalled(&self, _: u64) -> bool {
+        self.signalled.load(Ordering::Acquire)
+    }
+    fn retired(&self, _: u64) -> bool {
+        false
+    }
+    fn error(&self, _: u64) -> Option<FsError> {
+        None
+    }
+    fn ring_for(&self, _: u32, _: u32, _: u32) -> Option<u32> {
+        Some(0)
+    }
+    fn wait(
+        &self,
+        _: u64,
+        _: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, FsError>> + Send + '_>> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let result = self.result.load(Ordering::Acquire);
+        Box::pin(async move {
+            match result {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(FsError::NoDevice),
+            }
+        })
+    }
+}
+
+/// `DmaFence::wait` parks on the engine's async wait — no 50 µs
+/// busy-spin: an unsignalled fence calls `engine.wait` exactly once and
+/// returns its answer, a lost device reads as signalled, and an already
+/// signalled fence answers from the fast path without waiting at all.
+fn cs_job_fence_wait_parks_on_the_engines_wait() -> TestResult {
+    const CARD: u32 = 0xfeed_0407;
+    let recorder = Arc::new(WaitRecorder::new());
+    let engine: Arc<dyn Submitter> = recorder.clone();
+    let fence = JobFence::new(&engine, CARD, 7, 1);
+    let wait = |fence: &Arc<JobFence>| crate::drm::syncobj::DmaFence::wait(&**fence, 1_000_000);
+    if wait(&fence) || recorder.calls() != 1 {
+        return TestResult::Fail("an uncompleted fence did not park on the engine's wait once");
+    }
+    // A lost device reads as signalled, so a waiter can never wedge on a
+    // fence that will never land.
+    recorder.result.store(2, Ordering::Release);
+    if !wait(&fence) {
+        return TestResult::Fail("an errored fence did not read as signalled");
+    }
+    // Already signalled: the fast path answers without waiting.
+    recorder.signalled.store(true, Ordering::Release);
+    let before = recorder.calls();
+    if !wait(&fence) || recorder.calls() != before {
+        return TestResult::Fail("a signalled fence waited instead of answering at once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/fence-wait",
+    cs_job_fence_wait_parks_on_the_engines_wait
 );

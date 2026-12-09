@@ -288,6 +288,7 @@ fn vm_tables_live_in_vram_like_amdgpu_vm_pt_create() -> TestResult {
             fence: 0x1000,
             seq: 1,
             wptr: 0,
+            user_fence: None,
         },
     );
     // WRITE_DATA to GCVM_CONTEXT3_PAGE_TABLE_BASE_ADDR_LO32/HI32 (0x1667 + 6).
@@ -308,6 +309,91 @@ fn vm_tables_live_in_vram_like_amdgpu_vm_pt_create() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/amdgpu-vm/vram-tables",
     vm_tables_live_in_vram_like_amdgpu_vm_pt_create
+);
+
+/// A GTT buffer of `pages` pages mapped R/W/X at `va` in `vm`, returning
+/// the object behind the mapping (as `map_gtt`, which keeps no handle).
+fn map_gtt_object(
+    gem: &crate::amdgpu_gem::GemState,
+    vm: &VmState,
+    va: u64,
+    pages: u64,
+) -> alloc::sync::Arc<crate::amdgpu_gem::GemObject> {
+    let size = pages * 4096;
+    let mut create = [0u8; 32];
+    create[0..8].copy_from_slice(&size.to_le_bytes());
+    create[16..24].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+    crate::amdgpu_gem::dispatch(
+        amd(uapi::DRM_AMDGPU_GEM_CREATE),
+        create.as_mut_ptr() as usize,
+        gem,
+    )
+    .unwrap();
+    let handle = u32::from_le_bytes(create[0..4].try_into().unwrap());
+    let mut map = [0u8; 40];
+    map[0..4].copy_from_slice(&create[0..4]);
+    map[8..12].copy_from_slice(&uapi::AMDGPU_VA_OP_MAP.to_le_bytes());
+    map[12..16].copy_from_slice(&0x0eu32.to_le_bytes());
+    map[16..24].copy_from_slice(&va.to_le_bytes());
+    map[32..40].copy_from_slice(&size.to_le_bytes());
+    dispatch(
+        amd(uapi::DRM_AMDGPU_GEM_VA),
+        map.as_mut_ptr() as usize,
+        vm,
+        gem,
+        None,
+    )
+    .unwrap();
+    gem.lookup(handle).unwrap()
+}
+
+/// `va_of` is the ring-written user fence's address: a mapped buffer's
+/// bytes resolve to their VA plus the buffer offset, a range past the
+/// mapping resolves to nothing (the CPU fallback writes instead), an
+/// unmapped buffer has no address, and an unmap takes the address away.
+fn vm_va_of_finds_a_mapped_buffers_gpu_address() -> TestResult {
+    const CARD: u32 = 0xfa17_0102;
+    const VA: u64 = 0x0000_0001_0020_0000;
+    let vram = Vram::new();
+    let _registered = Registered(CARD);
+    register_table_heap(CARD, vram.heap());
+    let gem = crate::amdgpu_gem::GemState::new();
+    let vm = VmState::for_card(CARD);
+    let object = map_gtt_object(&gem, &vm, VA, 1);
+    if vm.va_of(&object, 0, 8) != Some(VA) {
+        return TestResult::Fail("the buffer's first bytes did not resolve to their VA");
+    }
+    if vm.va_of(&object, 4088, 8) != Some(VA + 4088) {
+        return TestResult::Fail("the buffer's last 8 bytes did not resolve");
+    }
+    if vm.va_of(&object, 4089, 8).is_some() || vm.va_of(&object, 4096, 8).is_some() {
+        return TestResult::Fail("a range past the mapping resolved to an address");
+    }
+    // A second buffer, created but never mapped, has no GPU address.
+    let mut create = [0u8; 32];
+    create[0..8].copy_from_slice(&4096u64.to_le_bytes());
+    create[16..24].copy_from_slice(&u64::from(uapi::AMDGPU_GEM_DOMAIN_GTT).to_le_bytes());
+    crate::amdgpu_gem::dispatch(
+        amd(uapi::DRM_AMDGPU_GEM_CREATE),
+        create.as_mut_ptr() as usize,
+        &gem,
+    )
+    .unwrap();
+    let other = gem
+        .lookup(u32::from_le_bytes(create[0..4].try_into().unwrap()))
+        .unwrap();
+    if vm.va_of(&other, 0, 8).is_some() {
+        return TestResult::Fail("an unmapped buffer resolved to an address");
+    }
+    unmap(&gem, &vm, VA, 1);
+    if vm.va_of(&object, 0, 8).is_some() {
+        return TestResult::Fail("an unmapped buffer kept its address");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu-vm/vram-tables",
+    vm_va_of_finds_a_mapped_buffers_gpu_address
 );
 
 /// A card without a table heap keeps system-memory tables (VALID|SYSTEM|

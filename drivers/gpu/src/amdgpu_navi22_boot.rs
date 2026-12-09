@@ -560,7 +560,7 @@ pub(crate) fn route_fences(
                     Ok(iv) => {
                         if let Some(engine) = fence_engine(&iv) {
                             crate::amdgpu_fence_navi22::notify(engine);
-                            crate::amdgpu_navi22_cs::fence_interrupt();
+                            crate::amdgpu_navi22_cs::fence_interrupt(engine);
                         } else if fault {
                             // An old IH task may have waited across a reset.
                             // Never charge its fault to the replacement owner.
@@ -2131,6 +2131,7 @@ impl ColdBoot {
         vm: crate::amdgpu_navi22_submit::VmRef,
         context: u64,
         ibs: &[crate::amdgpu_navi22_submit::Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, Error> {
         use crate::amdgpu_navi22_submit::Ring;
         if !self.queues_verified() {
@@ -2146,9 +2147,9 @@ impl ColdBoot {
             .as_mut()
             .ok_or(Error::Invalid)?;
         match ring {
-            Ring::Gfx => queues.gfx.submit(state, vm, context, ibs),
-            Ring::Compute => queues.compute.submit(state, vm, context, ibs),
-            Ring::Sdma(i) => queues.sdma.submit(i, state, vm, context, ibs),
+            Ring::Gfx => queues.gfx.submit(state, vm, context, ibs, user_fence),
+            Ring::Compute => queues.compute.submit(state, vm, context, ibs, user_fence),
+            Ring::Sdma(i) => queues.sdma.submit(i, state, vm, context, ibs, user_fence),
         }
         .map_err(Error::Queues)
     }

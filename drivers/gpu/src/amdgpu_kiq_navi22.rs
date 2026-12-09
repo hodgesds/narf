@@ -660,6 +660,7 @@ impl Compute {
         vm: crate::amdgpu_navi22_submit::VmRef,
         context: u64,
         ibs: &[crate::amdgpu_navi22_submit::Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, Error> {
         if self.engine.state != State::Verified {
             return Err(Error::Busy);
@@ -669,10 +670,13 @@ impl Compute {
             &mut e.hw,
             &mut e.compute,
             state,
-            crate::amdgpu_navi22_submit::Ring::Compute,
-            vm,
-            context,
-            ibs,
+            crate::amdgpu_navi22_submit::SubmitArgs {
+                ring: crate::amdgpu_navi22_submit::Ring::Compute,
+                vm,
+                context,
+                ibs,
+                user_fence,
+            },
         )
     }
     /// See `Gfx::fences`.

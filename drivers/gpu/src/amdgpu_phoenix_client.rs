@@ -169,6 +169,7 @@ impl Backend {
                 ibs: &[],
                 fence: base,
                 seq: PROBE,
+                user_fence: None,
             };
             let words =
                 submit::encode_cp(&config.layout, &submit::gfxhub_regs(config.die), &frame)?;

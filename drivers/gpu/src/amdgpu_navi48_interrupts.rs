@@ -425,6 +425,7 @@ impl Service {
                 // Deliver after the monitor captured and acknowledged its
                 // evidence, so a woken owner never races the latch.
                 let mut unmatched = [None; 32];
+                let mut signaled = false;
                 {
                     let mut table = dispatch::TABLE.lock();
                     for ((slot, event), deliver) in unmatched
@@ -436,14 +437,29 @@ impl Service {
                             continue;
                         }
                         let delivery = table.route(event, src::classify(event));
+                        // A completion (or a fault) moved a ring's fence:
+                        // wake the fence waiters, whose cached sample is
+                        // now stale. Other deliveries leave the cache
+                        // alone — the watchdog's 100 ms cap still bounds
+                        // a wait when a vector is lost.
+                        if matches!(
+                            delivery,
+                            dispatch::Delivery::Signaled | dispatch::Delivery::Faulted(_)
+                        ) {
+                            signaled = true;
+                        }
                         *slot = reason(delivery).map(|r| (*event, r));
                     }
+                }
+                if signaled {
+                    crate::amdgpu_fence_navi22::notify_all();
                 }
                 self.log(&unmatched);
                 if batch.lost {
                     // Overwritten vectors may have held completions, display
                     // events or faults: wake every owner to re-check, and
                     // read the VM latches whose IVs may be gone.
+                    crate::amdgpu_fence_navi22::notify_all();
                     dispatch::TABLE.lock().lost();
                     match self.faults.sweep() {
                         Ok(found) => {

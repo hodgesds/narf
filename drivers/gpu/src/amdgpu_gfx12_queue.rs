@@ -127,6 +127,10 @@ pub struct Job {
     /// The first IB asked for `AMDGPU_IB_FLAG_EMIT_MEM_SYNC`: invalidate
     /// and write back the GPU caches before the IBs.
     pub mem_sync: bool,
+    /// Ring-written user fence (`AMDGPU_CHUNK_ID_FENCE`): the GPU address
+    /// of the client's 8-byte slot and the full ticket to write there once
+    /// the IBs complete. `None` keeps the CPU fallback on retire.
+    pub user_fence: Option<(u64, u64)>,
 }
 /// Two fully validated GC12 slots, still invisible to both consumers.
 /// OWNER must exclude every queue publisher/reset between preparation and
@@ -164,6 +168,7 @@ impl Job {
             map_pasid: true,
             ctx_switch: true,
             mem_sync: false,
+            user_fence: None,
         })
     }
     fn ibs(&self) -> &[(u64, u32)] {
@@ -263,6 +268,13 @@ fn job_packets(
             }
         }
         b.release_mem_fence(fence, u64::from(seq), false, true)?;
+        if let Some((address, ticket)) = job.user_fence {
+            // The job's own fence first, then the user fence: a client
+            // polling the slot sees the ticket only after the IBs ran.
+            // One 64-bit RELEASE_MEM, no interrupt — a polling reader
+            // never sees a torn value.
+            b.release_mem_fence(address, ticket, true, false)?;
+        }
         let used = b.words().len();
         b.nop(256 - used - 1)
     })();

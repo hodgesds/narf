@@ -188,6 +188,7 @@ async fn execute(
             bo_handles: None,
             dependencies: Vec::new(),
             user_fence: None,
+            user_fence_addr: None,
         };
         let ticket = engine
             .submit(&client.vm, &submission, &client.health)

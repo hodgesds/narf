@@ -532,6 +532,20 @@ fn job_words(
         ])?;
     }
     slot.push(&[0x30005, fence as u32, (fence >> 32) as u32, seq])?;
+    if let Some((address, ticket)) = job.user_fence {
+        // The job's own fence first, then the user fence, high dword
+        // first: a client polling the slot sees the ticket only after the
+        // IBs ran, and never a newer low half under an older high half.
+        // SDMA_OP_WRITE / SUBOP_WRITE_LINEAR of one dword each.
+        slot.push(&[
+            2,
+            (address + 4) as u32,
+            ((address + 4) >> 32) as u32,
+            0,
+            (ticket >> 32) as u32,
+        ])?;
+        slot.push(&[2, address as u32, (address >> 32) as u32, 0, ticket as u32])?;
+    }
     Ok(slot.words)
 }
 #[derive(Debug)]

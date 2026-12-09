@@ -1127,6 +1127,78 @@ kernel_test_in!(
     gfx12_hdp_acknowledgement_precedes_execution_on_both_queues
 );
 
+/// The ring writes the user fence as one 64-bit RELEASE_MEM after the job
+/// fence: the full ticket in one packet, so a polling reader never sees a
+/// torn value. With no user fence the frame carries no such packet.
+fn gfx12_job_packets_write_the_user_fence_after_the_job_fence() -> TestResult {
+    let (_pool, e, _mes, _aperture, _target) = fixture();
+    let (gc, oss, nbio) = (
+        (e.layout.gc / 4) as u32,
+        (e.layout.oss / 4) as u32,
+        (e.layout.nbio / 4) as u32,
+    );
+    let job = Job {
+        user_fence: Some((0xc_0000_1000, 7)),
+        ..Job::new(3, 0x42, 0x1_0000_8001, &[(0x2_0000_1000, 64)]).unwrap()
+    };
+    let words = match job_packets(Pipe::Graphics, job, gc, oss, nbio, 0x8_0000_5000, 7) {
+        Ok(words) => words,
+        Err(_) => return TestResult::Fail("a well-formed gfx job was refused"),
+    };
+    let job_fence = [
+        0xc006_4900,
+        0x0660_0514,
+        0x2200_0000,
+        0x0000_5000,
+        0x8,
+        7,
+        0,
+        0,
+    ];
+    let user_fence = [
+        0xc006_4900,
+        0x0660_0514,
+        0x4000_0000,
+        0x0000_1000,
+        0xc,
+        7,
+        0,
+        0,
+    ];
+    let Some(at_job) = words.windows(8).position(|w| w == job_fence) else {
+        return TestResult::Fail("no RELEASE_MEM job fence in the gfx frame");
+    };
+    let Some(at_user) = words.windows(8).position(|w| w == user_fence) else {
+        return TestResult::Fail("no 64-bit RELEASE_MEM user fence in the gfx frame");
+    };
+    if at_user <= at_job {
+        return TestResult::Fail("the user fence was not written after the job fence");
+    }
+    let plain = match job_packets(
+        Pipe::Graphics,
+        Job {
+            user_fence: None,
+            ..job
+        },
+        gc,
+        oss,
+        nbio,
+        0x8_0000_5000,
+        7,
+    ) {
+        Ok(words) => words,
+        Err(_) => return TestResult::Fail("a well-formed gfx job was refused"),
+    };
+    if plain.windows(8).any(|w| w == user_fence) {
+        return TestResult::Fail("a frame without a user fence wrote one anyway");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx12",
+    gfx12_job_packets_write_the_user_fence_after_the_job_fence
+);
+
 /// gfx_v12_0_reset_kcq's queue half: a reset dequeue and SPI queue reset
 /// under the compute selection (the prior one restored), waiting for the
 /// HQD to go idle; then the descriptor as first built, a NOP ring and

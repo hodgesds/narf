@@ -1961,6 +1961,7 @@ impl Gfx {
         vm: crate::amdgpu_navi22_submit::VmRef,
         context: u64,
         ibs: &[crate::amdgpu_navi22_submit::Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, Error> {
         if self.engine.state != GfxState::Verified {
             return Err(Error::Busy);
@@ -1970,10 +1971,13 @@ impl Gfx {
             &mut e.hw,
             &mut e.queue,
             state,
-            crate::amdgpu_navi22_submit::Ring::Gfx,
-            vm,
-            context,
-            ibs,
+            crate::amdgpu_navi22_submit::SubmitArgs {
+                ring: crate::amdgpu_navi22_submit::Ring::Gfx,
+                vm,
+                context,
+                ibs,
+                user_fence,
+            },
         )
     }
     /// Last fence sequence the ring wrote, and the one a new submission
