@@ -163,6 +163,15 @@ pub(super) fn populate_node(node_kobj: &Arc<Kobject>, node: u32) {
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+/// The mode `stat` reports for attribute `name` of `dir`: the declared
+/// override, else 0644/0444 by writability. `Kobject::attr_mode` alone
+/// holds only the overrides.
+fn vfs_mode(dir: &Arc<Kobject>, name: &str) -> Option<u16> {
+    use crate::DirOps;
+    let file = super::SysKobjDir { kobj: dir.clone() }.lookup(name)?;
+    Some(file.stat().mode.perms)
+}
+
 /// The 2 MiB hstate directory carries `hstate_attrs` with `"%lu\n"` values
 /// that track the pool, and an `nr_hugepages` write resizes it.
 fn smoke_sysfs_hugepages_2m_attrs() -> TestResult {
@@ -194,10 +203,18 @@ fn smoke_sysfs_hugepages_2m_attrs() -> TestResult {
             return TestResult::Fail("an hstate attribute is missing or not \"%lu\\n\"");
         }
     }
-    if dir.attr_mode("free_hugepages") != Some(0o444)
-        || dir.attr_mode("nr_hugepages") != Some(0o644)
-    {
-        return TestResult::Fail("hstate attribute modes differ from Linux");
+    // `hstate_attrs`: the three counts 0644 (`HSTATE_ATTR`), the rest 0444.
+    for (name, mode) in [
+        ("nr_hugepages", 0o644),
+        ("nr_hugepages_mempolicy", 0o644),
+        ("nr_overcommit_hugepages", 0o644),
+        ("free_hugepages", 0o444),
+        ("resv_hugepages", 0o444),
+        ("surplus_hugepages", 0o444),
+    ] {
+        if vfs_mode(&dir, name) != Some(mode) {
+            return TestResult::Fail("hstate attribute modes differ from Linux");
+        }
     }
     // 2 MiB has no smaller hstate to demote into.
     if dir.attr_show("demote").is_some() {
@@ -251,8 +268,8 @@ fn smoke_sysfs_hugepages_1g_demote_attrs() -> TestResult {
     if dir.attr_show("demote_size").as_deref() != Some("2048kB\n") {
         return TestResult::Fail("demote_size is not \"2048kB\\n\"");
     }
-    if dir.attr_mode("demote") != Some(0o200) {
-        return TestResult::Fail("demote is not write-only");
+    if vfs_mode(&dir, "demote") != Some(0o200) || vfs_mode(&dir, "demote_size") != Some(0o644) {
+        return TestResult::Fail("demote is not 0200 or demote_size not 0644");
     }
     // Only a smaller present hstate is a valid demote size.
     if dir.attr_store("demote_size", b"1G\n") != Some(Err(FsError::InvalidData)) {
