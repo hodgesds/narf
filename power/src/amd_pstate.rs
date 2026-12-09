@@ -157,6 +157,8 @@ struct CpuData {
     epp_default_ac: u8,
     epp_default_dc: u8,
     raw_epp: bool,
+    /// The EPP was written as `default` (`show_energy_performance_preference`).
+    default_epp: bool,
     /// `policy->cpuinfo.{min_freq,max_freq}`.
     cpuinfo_min_freq: u32,
     cpuinfo_max_freq: u32,
@@ -193,6 +195,7 @@ impl CpuData {
         epp_default_ac: 0,
         epp_default_dc: 0,
         raw_epp: false,
+        default_epp: false,
         cpuinfo_min_freq: 0,
         cpuinfo_max_freq: 0,
         min: 0,
@@ -326,6 +329,14 @@ fn update_min_max_limit(d: &mut CpuData) {
     let mut perf = d.perf;
     perf.max_limit_perf = perf.freq_to_perf(d.nominal_freq, d.max);
     d.max_limit_freq = d.max;
+    if !d.boost_supported {
+        // Without boost support the request never exceeds the nominal
+        // performance (Linux `amd_pstate_update`, v7.1-rc5 L822-826):
+        // `set_boost` only refuses the switch, it does not cap the
+        // request.
+        perf.max_limit_perf = perf.max_limit_perf.min(perf.nominal_perf);
+        d.max_limit_freq = d.max_limit_freq.min(d.nominal_freq);
+    }
     if d.policy == Policy::Performance {
         // MinPerf is nominal_perf, not highest_perf (which throttled
         // power-limited platforms, Linux commit 0c411b39e4f4c) and not
@@ -346,6 +357,10 @@ fn epp_update_limit(cpu: u32, d: &mut CpuData, policy_change: bool) -> Result<()
         update_min_max_limit(d);
     }
     let epp = if d.policy == Policy::Performance {
+        // The request's EPP is the policy's, not the one last written: a
+        // raw or default EPP must not read back under performance.
+        d.raw_epp = false;
+        d.default_epp = false;
         cppc_epp::PERFORMANCE
     } else {
         Request(d.cppc_req_cached).energy_performance_preference()
@@ -364,9 +379,11 @@ fn thermal_max_freq(d: &CpuData) -> u32 {
     (u64::from(d.cpuinfo_max_freq) * u64::from(permille) / 1000) as u32
 }
 
-/// `cpufreq_set_policy` for a `setpolicy` driver: aggregate the frequency
-/// requests, `amd_pstate_verify`, then `amd_pstate_epp_set_policy`.
-fn set_policy_locked(cpu: u32, d: &mut CpuData, policy: Policy) -> Result<(), CpuFreqError> {
+/// The `cpufreq_set_policy` aggregation: `policy->min` / `policy->max`
+/// from the frequency requests, the cooling bound and `cpuinfo`
+/// (`amd_pstate_verify`). The MSR is untouched: a suspended policy
+/// aggregates the new limits and [`resume`] writes them.
+fn aggregate_limits(d: &mut CpuData) -> Result<(), CpuFreqError> {
     // freq_qos_read_value(FREQ_QOS_MIN / FREQ_QOS_MAX). The boost request
     // (`policy->boost_freq_req`) is `cpuinfo.max_freq`, which the clamp
     // below applies.
@@ -390,6 +407,13 @@ fn set_policy_locked(cpu: u32, d: &mut CpuData, policy: Policy) -> Result<(), Cp
     if d.cpuinfo_max_freq == 0 {
         return Err(CpuFreqError::NotEnabled);
     }
+    Ok(())
+}
+
+/// `cpufreq_set_policy` for a `setpolicy` driver: aggregate the frequency
+/// requests, `amd_pstate_verify`, then `amd_pstate_epp_set_policy`.
+fn set_policy_locked(cpu: u32, d: &mut CpuData, policy: Policy) -> Result<(), CpuFreqError> {
+    aggregate_limits(d)?;
     d.policy = policy;
     epp_update_limit(cpu, d, true)
 }
@@ -573,6 +597,11 @@ fn online_cpus() -> impl Iterator<Item = u32> {
 /// when at least one came up (`cpufreq_register_driver` fails with no
 /// policy).
 ///
+/// A CPU whose CAP1 read fails is skipped: the numerator comes from the
+/// first good CAP1, so one bad CPU does not fail the driver for the rest.
+/// The system-sleep and processor-notification callbacks register here,
+/// not at worker start, so a successful bring-up always has them.
+///
 /// Where Linux fails a CPU whose `_CPC` has no nominal frequency, NARF
 /// falls back to its measured base frequency
 /// ([`crate::cpu_frequency::reference_khz`]).
@@ -584,7 +613,7 @@ pub fn register_driver() -> Result<usize, CpuFreqError> {
             crate::cpufreq_extra::note_cap1_of(cpu as usize, raw);
         }
     }
-    let prefcore = crate::cpufreq_extra::prefcore_detected().unwrap_or(false);
+    let prefcore = crate::cpufreq_extra::prefcore_detected_known().unwrap_or(false);
     let caps = crate::cpufreq_extra::cpc_perf_caps();
     let reference = crate::cpu_frequency::reference_khz();
     let performance_profile =
@@ -601,7 +630,7 @@ pub fn register_driver() -> Result<usize, CpuFreqError> {
             .filter(|&f| f != 0)
             .or_else(|| reference.and_then(|khz| u32::try_from(khz).ok()))
             .unwrap_or(0);
-        let Ok(numerator) = crate::cpufreq_extra::effective_highest_perf(cpu as usize)
+        let Ok(numerator) = crate::cpufreq_extra::effective_highest_perf_known(cpu as usize)
             .map_err(|_| ())
             .and_then(|n| u8::try_from(n).map_err(|_| ()))
         else {
@@ -632,6 +661,12 @@ pub fn register_driver() -> Result<usize, CpuFreqError> {
     if policies == 0 {
         return Err(CpuFreqError::NoBackend);
     }
+    // The driver's own bring-up, not the worker start: a successful
+    // register without these would leave no S3 or highest-perf-change
+    // handling. Both registrations replace an earlier entry of the same
+    // name or path, so a second register is harmless.
+    register_system_pm();
+    register_processor_notify();
     // ITMT: sched_set_itmt_support() goes here, when `prefcore`.
     if let Some(d) = online_cpus().find_map(snapshot) {
         let line = alloc::format!(
@@ -661,11 +696,16 @@ pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
 }
 
 /// `refresh_frequency_limits`: re-aggregate the frequency requests and
-/// apply them, the policy unchanged.
+/// apply them, the policy unchanged. On a suspended policy the request
+/// stays the suspend one: the limits are aggregated for [`resume`].
 pub fn refresh_limits(cpu: u32) -> Result<(), CpuFreqError> {
     with_policy(cpu, |d| {
+        aggregate_limits(d)?;
+        if d.suspended {
+            return Ok(());
+        }
         let policy = d.policy;
-        set_policy_locked(cpu, d, policy)
+        epp_update_limit(cpu, d, true)
     })
 }
 
@@ -706,6 +746,22 @@ pub fn set_epp(cpu: u32, epp: u8, raw: bool) -> Result<(), CpuFreqError> {
         }
         write_epp(cpu, d, epp)?;
         d.raw_epp = raw;
+        d.default_epp = false;
+        Ok(())
+    })
+}
+
+/// `store_energy_performance_preference` for `default`: the policy's
+/// default EPP, which then reads back as `default`.
+pub fn set_epp_default(cpu: u32) -> Result<(), CpuFreqError> {
+    with_policy(cpu, |d| {
+        if d.policy == Policy::Performance {
+            return Err(CpuFreqError::Busy);
+        }
+        let epp = d.epp_default_dc;
+        write_epp(cpu, d, epp)?;
+        d.raw_epp = false;
+        d.default_epp = true;
         Ok(())
     })
 }
@@ -833,6 +889,10 @@ pub fn update_limits(cpu: u32) -> Result<Option<(u8, u8)>, CpuFreqError> {
     if prev == cur {
         return Ok(None);
     }
+    // The recorded CAP1 is the detection and numerator input: keep its
+    // highest-perf field in step, so the scheduler's ranking source and
+    // this one cannot diverge.
+    crate::cpufreq_extra::note_highest_perf(cpu as usize, cur);
     // ITMT: when `cur < u8::MAX`, sched_set_itmt_core_prio(cur, cpu) and
     // sched_update_asym_prefer_cpu(cpu, prev, cur) go here.
     Ok(Some((prev, cur)))
@@ -955,6 +1015,12 @@ pub fn epp(cpu: u32) -> Option<(u8, bool)> {
             d.raw_epp,
         )
     })
+}
+
+/// Whether `cpu`'s EPP was written as `default`
+/// (`show_energy_performance_preference`).
+pub fn epp_is_default(cpu: u32) -> bool {
+    snapshot(cpu).is_some_and(|d| d.default_epp)
 }
 
 /// `cpudata->epp_default_dc`: what the preference `default` stands for.

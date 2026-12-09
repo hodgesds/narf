@@ -319,10 +319,10 @@ policy's frequency request (`freq_qos_update_request`), which stays with the
 policy across governor changes and is clamped into the cpuinfo range and
 below the maximum rather than refused; a value that does not fit an `s32`
 is EINVAL. `energy_performance_preference` takes a number 0–255, written as
-it is and read back as a number, or `default` (the policy's default EPP),
-`performance`, `balance_performance`, `balance_power`, `power`; `custom`
-and unknown names are EINVAL, and any write under the `performance` policy
-is EBUSY. `energy_performance_available_preferences` lists `performance`
+it is and read back as a number, or `default` (the policy's default EPP,
+which reads back as `default`), `performance`, `balance_performance`,
+`balance_power`, `power`; `custom` and unknown names are EINVAL, and any
+write under the `performance` policy is EBUSY. `energy_performance_available_preferences` lists `performance`
 under the performance policy and otherwise `default performance
 balance_performance balance_power power custom`. `scaling_setspeed` reads
 `<unsupported>` and refuses writes: there is no governor. A store is
@@ -367,7 +367,9 @@ and the scheduler does not use it yet),
 and per policy `amd_pstate_{max_freq,lowest_nonlinear_freq,highest_perf}`
 plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
 `amd_pstate_highest_perf` follows `amd_get_effective_highest_perf`: the
-first online CPU's CAP1 highest perf without preferred cores, else 196 on
+first online CPU whose CAP1 is known gives the numerator without
+preferred cores (a CPU whose CAP1 read fails has no policy but does not
+fail the driver), else 196 on
 family 19h models 70h–7Fh and on Zen 5 performance cores of
 heterogeneous parts, the CPU's own value on other heterogeneous cores,
 and 166 otherwise. `amd_pstate_max_freq` and `cpuinfo_max_freq` are
@@ -543,6 +545,10 @@ policy does.
   default EPP and the first request written. The `cpu-pstate` initcall only
   probes CAP1 on the boot CPU; it writes nothing. A CPU whose bring-up
   fails is logged and has no policy; with no policy at all `enable` fails.
+  A CPU whose CAP1 read fails is skipped outright: the numerator comes
+  from the first online CPU whose CAP1 is known, so one bad CPU does not
+  fail the driver. The system-sleep hook and the processor-notification
+  handler register here too, so a successful bring-up always has them.
 - **Performance scale.** `perf.highest_perf` is the boost-ratio numerator
   (`amd_get_boost_ratio_numerator`: 166 on a preferred-core desktop part),
   the same on every core. CAP1's highest-perf field is a per-core ranking
@@ -561,7 +567,8 @@ policy does.
   when the BIOS left the rest of the request zero) or the lowest nonlinear
   frequency. The request's max perf is `freq_to_perf(policy->max)`; its min
   perf is `freq_to_perf(policy->min)`, or under the performance policy
-  `min(nominal_perf, max_limit_perf)`.
+  `min(nominal_perf, max_limit_perf)`. Without boost support the request's
+  max perf is capped at the nominal perf (`amd_pstate_update`).
 - **Policies.** `performance` and `powersave` only. Both keep the whole
   range, boost included; they differ in the minimum and the EPP. The
   request is `(min_limit_perf, desired 0, max_limit_perf, EPP)` with EPP 0
@@ -578,7 +585,8 @@ policy does.
   puts the BIOS's minimum back into each request; resume enables CPPC and
   rewrites each policy's request on its CPU, after re-reading the request
   MSR into the cache so a firmware-reset register is not mistaken for the
-  cached value.
+  cached value. A limit refresh on a suspended policy aggregates the new
+  limits but leaves the suspend request in the MSR; resume writes them.
 - **Locking.** One `IrqSafeSpinLock` per policy (Linux `policy->rwsem`),
   held across the MSR write on the policy's CPU; policies never wait on
   each other, and no global lock is on the request path. The ranking and
@@ -587,7 +595,9 @@ policy does.
   and re-reads it in `update_limits` (`amd_pstate_update_limits`), which
   the ACPI processor highest-perf-changed notification (0x85,
   `acpi_processor_notify` → `cpufreq_update_limits`) runs for the notified
-  processor's CPU; `register_processor_notify` installs the handler on
+  processor's CPU; a ranking change also updates the recorded CAP1, so
+  detection and the numerator read the new value.
+  `register_processor_notify` installs the handler on
   every processor object. The driver makes no scheduler call. The three
   places where Linux calls
   `sched_set_itmt_core_prio` / `sched_set_itmt_support` /

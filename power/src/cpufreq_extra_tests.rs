@@ -265,6 +265,71 @@ fn smoke_amd_pstate_global_and_policy() -> TestResult {
 }
 kernel_test_in!("power/cpufreq_extra", smoke_amd_pstate_global_and_policy);
 
+/// One CPU's unreadable CAP1 must not veto the numerator for the rest:
+/// `prefcore_detected_known` and `effective_highest_perf_known` read
+/// only the CPUs whose CAP1 is known.
+fn numerator_tolerates_unknown_cap1() -> Result<(), &'static str> {
+    // Three online CPUs, as `register_driver`'s pre-read leaves them.
+    // The topology guard restores the real CPU count and online bitmap.
+    let _topo = narf_lib::smp::__reset_for_test_scoped();
+    narf_lib::smp::set_cpu_count(3);
+    for cpu in 1..3 {
+        narf_lib::smp::__test_fake_online(cpu);
+    }
+    let saved: Vec<(usize, Option<u64>)> = (0..3).map(|c| (c, cap1(c).map(|v| v.0))).collect();
+    let r = (|| {
+        for c in 0..3 {
+            __set_cap1_for_test(c, Some(CAP1_RAW));
+        }
+        if prefcore_detected_known() != Some(false) {
+            return Err("uniform highest perf is no preferred core");
+        }
+        // CPU 0's CAP1 unknown: detection still runs on the rest, the
+        // numerator is the first good CAP1's, and only CPU 0 fails.
+        __set_cap1_for_test(0, None);
+        if prefcore_detected_known() != Some(false)
+            || effective_highest_perf_known(0).is_ok()
+            || effective_highest_perf_known(1).map_err(|_| "numerator must be known")? != 196
+        {
+            return Err("an unknown CAP1 must fail only its own CPU");
+        }
+        // A differing ranking on a known CPU still detects prefcore, and
+        // the numerator is the same one the strict read gives.
+        __set_cap1_for_test(1, Some((166 << 24) | (CAP1_RAW & 0x00ff_ffff)));
+        __set_cap1_for_test(0, Some(CAP1_RAW));
+        let strict = effective_highest_perf(2).map_err(|_| "numerator must be known")?;
+        __set_cap1_for_test(0, None);
+        if prefcore_detected_known() != Some(true)
+            || effective_highest_perf_known(2).map_err(|_| "numerator must be known")? != strict
+        {
+            return Err("prefcore detection must use the known CAP1s");
+        }
+        // Nothing known at all: no detection, no numerator.
+        for c in 0..3 {
+            __set_cap1_for_test(c, None);
+        }
+        if prefcore_detected_known().is_some() || effective_highest_perf_known(1).is_ok() {
+            return Err("no known CAP1 must mean no numerator");
+        }
+        Ok(())
+    })();
+    for (c, raw) in saved {
+        __set_cap1_for_test(c, raw);
+    }
+    r
+}
+
+fn smoke_numerator_tolerates_unknown_cap1() -> TestResult {
+    match numerator_tolerates_unknown_cap1() {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/cpufreq_extra",
+    smoke_numerator_tolerates_unknown_cap1
+);
+
 /// `amd_get_effective_highest_perf`'s branches: the shared numerator
 /// without preferred cores, 196 on family 19h models 70h–7Fh (Phoenix /
 /// Hawk Point) and on Zen 5 performance cores of heterogeneous parts, the

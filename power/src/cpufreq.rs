@@ -365,7 +365,9 @@ pub fn start_workers() {
     if backend() == Backend::AmdCppc {
         // amd-pstate in active mode has no governor: no worker, no
         // scheduler hook. What is left of `cpufreq_online` is the policy's
-        // boost state, and the driver's sysfs and system-sleep callbacks.
+        // boost state, and the driver's sysfs. The system-sleep and
+        // processor-notification callbacks register in `register_driver`,
+        // not here, so a successful bring-up always has them.
         if WORKERS_STARTED.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -376,8 +378,6 @@ pub fn start_workers() {
             }
         }
         crate::cpufreq_extra::try_register();
-        crate::amd_pstate::register_system_pm();
-        crate::amd_pstate::register_processor_notify();
         return;
     }
     // Linux `cpufreq_update_util`: the scheduler tells the governor
@@ -1195,15 +1195,18 @@ pub fn store_scaling_max_khz(cpu: u32, khz: u64) -> Result<(), CpuFreqError> {
 /// `show_energy_performance_preference`, without the newline.
 ///
 /// amd-pstate: the number when the EPP was written as one (`raw_epp`),
-/// else its profile name; `InvalidPolicy` (`-EINVAL`) for a value with no
-/// name. HWP: the profile name, or the byte itself for a value written
-/// through the EPP syscall.
+/// `default` when it was written as `default`, else its profile name;
+/// `InvalidPolicy` (`-EINVAL`) for a value with no name. HWP: the profile
+/// name, or the byte itself for a value written through the EPP syscall.
 pub fn show_epp(cpu: u32) -> Result<String, CpuFreqError> {
     use alloc::string::ToString as _;
     if backend() == Backend::AmdCppc {
         let (epp, raw) = crate::amd_pstate::epp(cpu).ok_or(CpuFreqError::NotEnabled)?;
         if raw {
             return Ok(alloc::format!("{epp}"));
+        }
+        if crate::amd_pstate::epp_is_default(cpu) {
+            return Ok("default".to_string());
         }
         return epp_linux_name(epp)
             .map(|name| name.to_string())
@@ -1231,7 +1234,7 @@ pub fn store_epp(cpu: u32, text: &str) -> Result<(), CpuFreqError> {
             None => {
                 let epp = match text {
                     "default" => {
-                        crate::amd_pstate::epp_default(cpu).ok_or(CpuFreqError::NotEnabled)?
+                        return crate::amd_pstate::set_epp_default(cpu);
                     }
                     "custom" => return Err(CpuFreqError::InvalidPolicy),
                     name => epp_from_linux_name(name).ok_or(CpuFreqError::InvalidPolicy)?,
@@ -2305,10 +2308,11 @@ mod smoke_tests {
         if show_epp(cpu).as_deref() != Ok("balance_power") {
             return Err("a named EPP must read back by name");
         }
-        // `default` is the policy's default EPP: the firmware's (0) here.
+        // `default` is the policy's default EPP: the firmware's (0) here,
+        // and it reads back as `default`, not by the value's name.
         store_epp(cpu, "default").map_err(|_| "default refused")?;
-        if show_epp(cpu).as_deref() != Ok("performance") {
-            return Err("`default` must be the policy's default EPP");
+        if show_epp(cpu).as_deref() != Ok("default") {
+            return Err("`default` must read back as `default`");
         }
         // A number is written as it is and reads back as a number, even
         // when it has a name; `custom` is not a value.

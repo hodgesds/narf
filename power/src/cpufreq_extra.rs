@@ -86,6 +86,20 @@ pub(crate) fn note_cap1_of(cpu: usize, raw: u64) {
     CAP1_SEEN[cpu].store(true, Ordering::Release);
 }
 
+/// Record a new highest-perf field for `cpu`'s CAP1, keeping the other
+/// fields: [`crate::amd_pstate::update_limits`] re-read the ranking from
+/// the MSR, and the recorded CAP1 is the detection and numerator input —
+/// it must not go stale after a ranking change. A CPU whose CAP1 was
+/// never recorded gains none here.
+pub(crate) fn note_highest_perf(cpu: usize, highest: u8) {
+    if cpu >= MAX_CPUS || !CAP1_SEEN[cpu].load(Ordering::Acquire) {
+        return;
+    }
+    let prev = CAP1[cpu].load(Ordering::Relaxed);
+    let next = (prev & !(0xff << 24)) | (u64::from(highest) << 24);
+    CAP1[cpu].store(next, Ordering::Relaxed);
+}
+
 /// `cpu`'s CAP1, once it was read.
 pub fn cap1(cpu: usize) -> Option<Cap1> {
     (cpu < MAX_CPUS && CAP1_SEEN[cpu].load(Ordering::Acquire))
@@ -111,6 +125,27 @@ pub fn prefcore_detected() -> Option<bool> {
         }
     }
     Some(false)
+}
+
+/// Online CPUs whose CAP1 is known.
+fn known_online_cpus() -> impl Iterator<Item = (usize, Cap1)> {
+    online_cpus().filter_map(|cpu| cap1(cpu).map(|c| (cpu, c)))
+}
+
+/// [`prefcore_detected`] over the online CPUs whose CAP1 is known:
+/// `None` only when none is known. A CPU whose CAP1 read failed does
+/// not veto detection for the rest.
+pub(crate) fn prefcore_detected_known() -> Option<bool> {
+    let mut first = None;
+    for (_, c) in known_online_cpus() {
+        let highest = c.highest_perf();
+        match first {
+            None => first = Some(highest),
+            Some(h) if h != highest => return Some(true),
+            Some(_) => {}
+        }
+    }
+    first.map(|_| false)
 }
 
 /// `arch/x86/kernel/acpi/cppc.c::CPPC_HIGHEST_PERF_PERFORMANCE`.
@@ -198,6 +233,26 @@ pub(crate) fn effective_highest_perf(cpu: usize) -> Result<u32, FsError> {
         prefcore,
         boost_numerator: u32::from(cap1_of(first)?.highest_perf()),
         own: u32::from(cap1_of(cpu)?.highest_perf()),
+        family,
+        model,
+        htr_cores: HTR_CORES.load(Ordering::Relaxed),
+        performance_core: AMD_TYPE[cpu].load(Ordering::Relaxed) == AMD_CPU_TYPE_PERFORMANCE,
+    }))
+}
+
+/// [`effective_highest_perf`] from the online CPUs whose CAP1 is known:
+/// the numerator comes from the first good CAP1, and a CPU whose CAP1
+/// read failed gets `NoDevice` for itself only — it must not fail the
+/// driver for the rest (Linux brings up each CPU's policy independently).
+pub(crate) fn effective_highest_perf_known(cpu: usize) -> Result<u32, FsError> {
+    let prefcore = prefcore_detected_known().ok_or(FsError::NoDevice)?;
+    let first = known_online_cpus().next().ok_or(FsError::NoDevice)?.1;
+    let own = cap1_of(cpu)?;
+    let (family, model) = family_model();
+    Ok(effective_highest_perf_for(HighestPerfInputs {
+        prefcore,
+        boost_numerator: u32::from(first.highest_perf()),
+        own: u32::from(own.highest_perf()),
         family,
         model,
         htr_cores: HTR_CORES.load(Ordering::Relaxed),

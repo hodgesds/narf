@@ -282,6 +282,42 @@ kernel_test_in!(
     smoke_amd_pstate_powersave_keeps_range_and_epp
 );
 
+/// `store_energy_performance_preference` for `default`: the policy's
+/// default EPP, which reads back as `default` — including when the value
+/// has no profile name — and a later write clears it.
+fn epp_default_show() -> Result<(), &'static str> {
+    bring_up(desktop())?;
+    let bpf = cppc_epp::BALANCED_PERFORMANCE;
+    if epp_is_default(0) {
+        return Err("a fresh policy's EPP is the default value, not a default write");
+    }
+    set_epp_default(0).map_err(|_| "default refused")?;
+    if msr_req(0) != request(92, 166, bpf) || !epp_is_default(0) {
+        return Err("default must write the policy's default EPP");
+    }
+    set_epp(0, bpf, false).map_err(|_| "EPP refused")?;
+    if epp_is_default(0) {
+        return Err("a named EPP must clear the default flag");
+    }
+    set_epp_default(0).map_err(|_| "default refused")?;
+    set_epp(0, 0x55, true).map_err(|_| "raw EPP refused")?;
+    if epp_is_default(0) || epp(0) != Some((0x55, true)) {
+        return Err("a raw EPP must clear the default flag");
+    }
+    // Under performance the request's EPP is the policy's, so the flag
+    // clears with it.
+    set_policy(0, Policy::Performance).map_err(|_| "performance refused")?;
+    if epp_is_default(0) || epp(0) != Some((0, false)) {
+        return Err("performance must clear the EPP source flags");
+    }
+    Ok(())
+}
+
+fn smoke_amd_pstate_epp_default_show() -> TestResult {
+    finish(epp_default_show())
+}
+kernel_test_in!("power/amd_pstate", smoke_amd_pstate_epp_default_show);
+
 /// `scaling_min_freq` / `scaling_max_freq` are frequency requests:
 /// verified against `cpuinfo`, kept across policy changes, and turned
 /// into perf by `amd_pstate_update_min_max_limit`.
@@ -451,7 +487,8 @@ fn boost() -> Result<(), &'static str> {
         return Err("boost on must restore the maximum frequency");
     }
     // No X86_FEATURE_CPB, or HWCR[CpbDis] set by the BIOS: no boost
-    // support, set_boost is refused, and nothing is capped.
+    // support, set_boost is refused, and the request caps at the nominal
+    // perf (Linux `amd_pstate_update_min_max_limit`).
     crate::cpufreq::__reset_for_test();
     __set_msrs_for_test(0, cap1(186), 0, 0);
     __set_msrs_for_test(1, cap1(186), 0, MSR_K7_HWCR_CPB_DIS);
@@ -467,9 +504,9 @@ fn boost() -> Result<(), &'static str> {
     for cpu in [0, 1] {
         if boost_supported(cpu)
             || set_boost(cpu, false) != Err(CpuFreqError::Unsupported)
-            || msr_req(cpu) != request(92, 166, bpf)
+            || msr_req(cpu) != request(92, 143, bpf)
         {
-            return Err("without boost support set_boost must be refused");
+            return Err("without boost support the request must cap at nominal");
         }
     }
     Ok(())
@@ -549,6 +586,9 @@ kernel_test_in!("power/amd_pstate", smoke_amd_pstate_invalid_capabilities);
 /// ranking and nothing in the request.
 fn prefcore_ranking_update() -> Result<(), &'static str> {
     bring_up(desktop())?;
+    // The recorded CAP1 for this CPU, as `register_driver`'s pre-read
+    // leaves it: the ranking change must keep it in step.
+    crate::cpufreq_extra::__set_cap1_for_test(3, Some(cap1(181)));
     let before = __msrs_for_test(3);
     if update_limits(3) != Ok(None) {
         return Err("an unchanged ranking must report no change");
@@ -560,6 +600,10 @@ fn prefcore_ranking_update() -> Result<(), &'static str> {
     if perf(3).map(|p| p.highest_perf) != Some(166) || __msrs_for_test(3) != before {
         return Err("a ranking change must not touch the request");
     }
+    if crate::cpufreq_extra::cap1(3).map(|c| c.highest_perf()) != Some(191) {
+        return Err("a ranking change must update the recorded CAP1");
+    }
+    crate::cpufreq_extra::__set_cap1_for_test(3, None);
     // Without preferred cores there is no ranking to follow.
     crate::cpufreq::__reset_for_test();
     __set_msrs_for_test(0, cap1(166), 0, 0);
@@ -650,6 +694,21 @@ fn thermal_bound() -> Result<(), &'static str> {
     if msr_req(0) != request(92, 92, bpf) || msr_req(1) != request(92, 166, bpf) {
         return Err("releasing the bound must leave only the user's limits");
     }
+    // Level 255 (0 permille): the maximum frequency request is 0, so
+    // `cpufreq_verify_within_cpu_limits` floors every policy at
+    // cpuinfo.min_freq: min and max perf 14 on every CPU.
+    crate::cpufreq::set_thermal_limit_permille(0);
+    for cpu in 0..RANKINGS.len() as u32 {
+        if limits(cpu).map(|l| (l.min, l.max)) != Some((MIN_KHZ, MIN_KHZ))
+            || msr_req(cpu) != request(14, 14, bpf)
+        {
+            return Err("a zero ceiling must floor every CPU at cpuinfo.min_freq");
+        }
+    }
+    crate::cpufreq::set_thermal_limit_permille(1000);
+    if msr_req(0) != request(92, 92, bpf) || msr_req(1) != request(92, 166, bpf) {
+        return Err("releasing the floor must restore the limits");
+    }
     Ok(())
 }
 
@@ -657,3 +716,34 @@ fn smoke_amd_pstate_thermal_bound() -> TestResult {
     finish(thermal_bound())
 }
 kernel_test_in!("power/amd_pstate", smoke_amd_pstate_thermal_bound);
+
+/// `refresh_frequency_limits` on a suspended policy aggregates the new
+/// limits but leaves the suspend request in the MSR until `resume`.
+fn refresh_limits_suspended() -> Result<(), &'static str> {
+    bring_up(desktop())?;
+    crate::cpufreq::__force_backend_for_test(crate::cpufreq::Backend::AmdCppc);
+    let bpf = cppc_epp::BALANCED_PERFORMANCE;
+    // The fixture's BIOS request is zero, so the BIOS min is 0.
+    suspend(0).map_err(|_| "suspend failed")?;
+    let suspended = msr_req(0);
+    if suspended != request(0, 166, bpf) {
+        return Err("suspend must write the BIOS-min request");
+    }
+    crate::cpufreq::set_thermal_limit_permille(800);
+    if msr_req(0) != suspended || limits(0).map(|l| l.max) != Some(4_365_684) {
+        return Err("a refresh during suspend must aggregate, not write");
+    }
+    resume(0).map_err(|_| "resume failed")?;
+    if msr_req(0) != request(92, 133, bpf) {
+        return Err("resume must write the aggregated limits");
+    }
+    Ok(())
+}
+
+fn smoke_amd_pstate_refresh_limits_suspended() -> TestResult {
+    finish(refresh_limits_suspended())
+}
+kernel_test_in!(
+    "power/amd_pstate",
+    smoke_amd_pstate_refresh_limits_suspended
+);
