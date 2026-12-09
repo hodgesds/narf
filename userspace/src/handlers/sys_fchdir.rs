@@ -94,6 +94,12 @@ pub(crate) fn sys_fchdir(ctx: &mut dyn TrapContext) {
     let active = fd::with_table(task, |table| table.description(fd))
         .flatten()
         .and_then(|description| description.mount_reference());
-    set_fs_pwd(task, user_abs, active);
+    // Dual-write (Refs #3177): pin the directory the fd's path names,
+    // best-effort — the path is the name as recorded at open, so a
+    // rename since the open leaves the pin untouched instead of naming
+    // the wrong directory. L5 records the fd's own dentry at open and
+    // makes this exact.
+    let pin = resolve_dir_dentry_absolute(&resolve_cwd_path(task, &path));
+    set_fs_pwd(task, user_abs, active, pin);
     ctx.set_return(SyscallReturn::ok(0));
 }

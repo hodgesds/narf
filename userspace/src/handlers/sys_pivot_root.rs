@@ -156,13 +156,22 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
     // `new.mnt`, the mount the new root is: taken before the old root is
     // attached, which for `pivot_root(".", ".")` stacks it on that path.
     let new_root_active = mount_active_at(task, &new_root_resolved);
+    // Dual-write (Refs #3177): resolve the new root's dentry BEFORE the
+    // attach rearranges the spellings — the dentry object is stable
+    // across it, the path is not.
+    let new_root_pin = resolve_dir_dentry_absolute(&new_root_resolved);
     let _ = current_attach_old_root(
         &trim(&prior_root),
         &trim(&new_root_resolved),
         &trim(&put_old_resolved),
     );
     // Install the new root.
-    set_fs_root(task, new_root_resolved.clone(), new_root_active.clone());
+    set_fs_root(
+        task,
+        new_root_resolved.clone(),
+        new_root_active.clone(),
+        new_root_pin.clone(),
+    );
     // The cwd directory is physically unchanged, but the root moved — recompute
     // the cwd in the NEW root's frame. Without this, a following relative
     // resolution (systemd's `umount2(".", MNT_DETACH)` / `mount(".", "/",
@@ -191,6 +200,7 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
         &new_root_resolved,
         &put_old_resolved,
         new_root_active,
+        new_root_pin,
     );
     ctx.set_return(SyscallReturn::ok(0));
 }

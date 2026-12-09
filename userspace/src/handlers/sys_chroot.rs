@@ -123,6 +123,11 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
-    set_root_dir(task, resolved);
+    // Dual-write (Refs #3177): pin the resolved root dentry alongside
+    // the string root. A root that does not resolve to a dentry (a
+    // symlink the walk could not expand, a racing rename) installs the
+    // string only and leaves the root pin as it is.
+    let pin = resolve_dir_dentry_absolute(&resolved);
+    set_root_dir(task, resolved, pin);
     ctx.set_return(SyscallReturn::ok(0));
 }

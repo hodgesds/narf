@@ -108,6 +108,15 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
     }
     // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is on.
     let active = mount_active_at(task, &resolved);
-    set_fs_pwd(task, user_abs, active);
+    // Dual-write (Refs #3177): pin the resolved directory alongside the
+    // string cwd. `resolved` is already symlink-expanded, so the dentry
+    // walk names the same directory the string does; a racing rename or
+    // unlink between validation and install leaves the pin untouched.
+    set_fs_pwd(
+        task,
+        user_abs,
+        active,
+        resolve_dir_dentry_absolute(&resolved),
+    );
     ctx.set_return(SyscallReturn::ok(0));
 }

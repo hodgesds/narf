@@ -3965,6 +3965,103 @@ kernel_test_in!(
     smoke_abi_fsx_pivot_root_moves_every_task_at_the_old_root
 );
 
+// ── fs_struct pins: the L2 dual-write (Refs #3177) ────────────────────
+//
+// `chdir` / `chroot` install a pinned dentry alongside the string tables,
+// and an fs_struct copy carries both pins with it. The strings stay
+// authoritative — every assertion here reads the pins only, and the
+// existing chdir / chroot / pivot smokes still read the strings.
+fn smoke_abi_fsx_fs_path_dual_write() -> TestResult {
+    with_memfs("/abi-pin", "abi-pin", &[("f", b"hi")], || {
+        const CHILD: u64 = 0xC3A4;
+        crate::handlers::__test_cwd_reset();
+        crate::handlers::__test_root_dir_reset();
+        // A fresh task has no pins: the tables start empty.
+        if crate::handlers::pwd_pin(FAKE_TASK).is_some()
+            || crate::handlers::root_pin(FAKE_TASK).is_some()
+        {
+            return Err("a fresh task must have no fs pins");
+        }
+        // A child directory inside the fixture mount, so the pin has a
+        // parent chain to render against the mount root.
+        if call(
+            Syscall::Mkdir.raw(),
+            a1(c"/abi-pin/sub".as_ptr() as u64, 0o755),
+        ) != Some(0)
+        {
+            return Err("setup mkdir of the fixture subdir failed");
+        }
+        // chdir onto the mount root, then into the subdir: the two pwd
+        // pins must name the same mount, and the subdir's dentry must
+        // render as `/sub` from the mount root.
+        if call(Syscall::Chdir.raw(), a1(c"/abi-pin".as_ptr() as u64, 0)) != Some(0) {
+            return Err("chdir onto the fixture mount failed");
+        }
+        let mount_root = crate::handlers::pwd_pin(FAKE_TASK).ok_or("chdir installed no pwd pin")?;
+        if call(Syscall::Chdir.raw(), a1(c"/abi-pin/sub".as_ptr() as u64, 0)) != Some(0) {
+            return Err("chdir into the fixture subdir failed");
+        }
+        let sub = crate::handlers::pwd_pin(FAKE_TASK)
+            .ok_or("chdir into the subdir installed no pwd pin")?;
+        if crate::handlers::root_pin(FAKE_TASK).is_some() {
+            return Err("chdir must not install a root pin");
+        }
+        if sub.mount_id != mount_root.mount_id {
+            return Err("the subdir pin names a different mount than the mount root");
+        }
+        if sub.active.is_none() || mount_root.active.is_none() {
+            return Err("a pwd pin must hold its superblock");
+        }
+        if narf_filesystem::Dentry::d_path(&sub.dentry, &mount_root.dentry).as_deref()
+            != Some("/sub")
+        {
+            return Err("the subdir pin does not render as /sub from the mount root");
+        }
+        // The strings are untouched by the dual-write: still authoritative.
+        if crate::handlers::cwd_of(FAKE_TASK) != "/abi-pin/sub" {
+            return Err("the dual-write changed the string cwd");
+        }
+        // chroot onto the mount root: the root pin names the same mount
+        // root dentry the first chdir pinned.
+        if call(Syscall::Chroot.raw(), a0(c"/abi-pin".as_ptr() as u64)) != Some(0) {
+            return Err("chroot onto the fixture mount failed");
+        }
+        let root = crate::handlers::root_pin(FAKE_TASK).ok_or("chroot installed no root pin")?;
+        if root.mount_id != mount_root.mount_id {
+            return Err("the root pin names a different mount than the mount root");
+        }
+        if !alloc::sync::Arc::ptr_eq(&root.dentry, &mount_root.dentry) {
+            return Err("the root pin is not the mount root dentry");
+        }
+        if narf_filesystem::Dentry::d_path(&root.dentry, &mount_root.dentry).as_deref() != Some("/")
+        {
+            return Err("the root pin does not render as / from the mount root");
+        }
+        if crate::handlers::root_dir_of(FAKE_TASK).as_deref() != Some("/abi-pin") {
+            return Err("the dual-write changed the string root");
+        }
+        // An fs_struct copy carries both pins: the child names the same
+        // directory objects, then drops them on exit.
+        crate::handlers::fs_fork(FAKE_TASK, CHILD, false);
+        let child_pwd =
+            crate::handlers::pwd_pin(CHILD).ok_or("an fs_struct copy installed no pwd pin")?;
+        let child_root =
+            crate::handlers::root_pin(CHILD).ok_or("an fs_struct copy installed no root pin")?;
+        let copied = alloc::sync::Arc::ptr_eq(&child_pwd.dentry, &sub.dentry)
+            && child_pwd.mount_id == sub.mount_id
+            && alloc::sync::Arc::ptr_eq(&child_root.dentry, &root.dentry)
+            && child_root.mount_id == root.mount_id;
+        crate::handlers::__test_fs_release(CHILD);
+        if !copied {
+            return Err("an fs_struct copy did not carry the pins");
+        }
+        crate::handlers::__test_cwd_reset();
+        crate::handlers::__test_root_dir_reset();
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fsx_fs_path_dual_write);
+
 // ── name_to_handle_at / open_by_handle_at ─────────────────────────────
 //
 // name_to_handle_at: arg0=dirfd (AT_FDCWD), arg1=NUL-term path,
