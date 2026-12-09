@@ -302,6 +302,16 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             }
             return;
         }
+        if sock.domain == crate::socket::AF_UNIX
+            && sock.kind == crate::socket::SOCK_STREAM
+            && sock.is_unix_connected()
+            && !endpoint.nonblocking()
+            && !sock.is_nonblock()
+        {
+            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+            handler_sys_socket_recv::unix_blocking_recv(ctx, &sock, user_ptr, count, resumed);
+            return;
+        }
     }
 
     if let Some(ret) = tty_background_access(task, endpoint.ops.as_ref(), false) {

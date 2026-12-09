@@ -14498,3 +14498,40 @@ kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_nl80211_get_reg_and_key_errnos
 );
+
+/// A blocking read(2) on a connected AF_UNIX stream takes the socket's own
+/// path: it returns what is queued, no more than the buffer holds, leaves the
+/// rest for the next call, and reports end of file once the peer has closed.
+fn smoke_abi_socket_unix_stream_blocking_read_takes_queued_bytes() -> TestResult {
+    with_setup(|| {
+        let (tx, rx) = make_pair(SOCK_STREAM)?;
+        let msg = b"hello world";
+        if call(
+            Syscall::Write.raw(),
+            a2(tx, msg.as_ptr() as u64, msg.len() as u64),
+        ) != Some(msg.len() as i64)
+        {
+            return Err("write to the stream pair failed");
+        }
+        let read = Syscall::Read.raw();
+        let mut dst = [0u8; 16];
+        if call(read, a2(rx, dst.as_mut_ptr() as u64, 5)) != Some(5) || &dst[..5] != b"hello" {
+            return Err("a short read did not take the head of the stream");
+        }
+        if call(read, a2(rx, dst.as_mut_ptr() as u64, dst.len() as u64)) != Some(6)
+            || &dst[..6] != b" world"
+        {
+            return Err("the next read did not take the rest of the stream");
+        }
+        let _ = call(Syscall::Close.raw(), a0(tx));
+        if call(read, a2(rx, dst.as_mut_ptr() as u64, dst.len() as u64)) != Some(0) {
+            return Err("read after the peer closed was not end of file");
+        }
+        let _ = call(Syscall::Close.raw(), a0(rx));
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_stream_blocking_read_takes_queued_bytes
+);

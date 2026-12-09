@@ -1047,6 +1047,11 @@ send that finds the peer already gone is `EPIPE` plus SIGPIPE unless
 `MSG_NOSIGNAL`. `O_NONBLOCK` and `MSG_DONTWAIT` return `EAGAIN` immediately.
 `sendmmsg(2)` returns an already-transmitted prefix without retrying it; when
 its first message would block it follows the same park-or-`EAGAIN` rule.
+A blocking `read(2)` on a connected AF_UNIX stream socket waits the same way
+on the receive ring and takes the data in the handler once woken (Linux
+`unix_stream_read_generic`); it does not return to user mode to issue the
+call again. A signal or the SO_RCVTIMEO timeout ends it as described for
+sends above.
 These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
 the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
 `UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued

@@ -428,6 +428,100 @@ fn stream_park(
     park_reexecute_on_fd_until(ctx, sock, interest, deadline)
 }
 
+/// Blocking `read(2)` on a connected AF_UNIX stream socket — Linux
+/// `sock_read_iter` → `unix_stream_read_generic` (net/unix/af_unix.c).
+///
+/// A reader that finds the queue empty sleeps and, once woken, takes the data
+/// from here. It used to return to user mode with the instruction pointer
+/// rewound and run the whole system call a second time.
+pub(super) fn unix_blocking_recv(
+    ctx: &mut dyn TrapContext,
+    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    buf_ptr: u64,
+    buf_len: usize,
+    mut resumed: Option<u64>,
+) {
+    use crate::socket::{SockError, SocketOp, SocketOpResult};
+    const CHUNK: usize = 64 * 1024;
+    let wake_interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+    let mut staging = alloc::vec![0u8; core::cmp::min(buf_len, CHUNK)];
+    let mut total = 0usize;
+    let mut waited = false;
+    loop {
+        let want = core::cmp::min(staging.len(), buf_len - total);
+        let received = match sock.dispatch_op(SocketOp::Recv {
+            buf: &mut staging[..want],
+            flags: 0,
+        }) {
+            SocketOpResult::Received { n, .. } => Ok(n),
+            SocketOpResult::ReceivedTruncated { copied, .. } => Ok(copied),
+            SocketOpResult::Err(err) => Err(err),
+            _ => Err(SockError::Stack(EINVAL as i32)),
+        };
+        match received {
+            Ok(n) => {
+                // read(2) has no ancillary output: discard the rights and the
+                // credential that travelled with these bytes, as
+                // `SocketFile::read` does.
+                drop(sock.unix_take_recv_fds());
+                let _ = sock.recvmsg_cred();
+                if waited {
+                    // Woken for this data; what is left is the next reader's.
+                    sock.unix_stream_relay(wake_interest);
+                }
+                let n = n.min(want);
+                // SAFETY: the caller validated the user range.
+                if n > 0 && unsafe { copy_to_user(buf_ptr + total as u64, &staging[..n]) }.is_err()
+                {
+                    if total == 0 {
+                        ctx.set_return(errno_ret(EFAULT));
+                    } else {
+                        ctx.set_return(SyscallReturn::ok(total as u64));
+                    }
+                    return;
+                }
+                total += n;
+                if n < want || total == buf_len {
+                    ctx.set_return(SyscallReturn::ok(total as u64));
+                    return;
+                }
+            }
+            Err(_) if total > 0 => {
+                ctx.set_return(SyscallReturn::ok(total as u64));
+                return;
+            }
+            Err(SockError::WouldBlock) => {
+                match stream_wait_with_progress(
+                    ctx,
+                    sock,
+                    wake_interest,
+                    sock.rcvtimeo(),
+                    resumed,
+                    0,
+                ) {
+                    StreamWait::Retry(deadline) => {
+                        resumed = deadline;
+                        waited = true;
+                    }
+                    StreamWait::Return => {
+                        ctx.set_return(SyscallReturn::ok(0));
+                        return;
+                    }
+                    StreamWait::Fail(err) => {
+                        ctx.set_return(SyscallReturn::ok((-(err.errno() as i64)) as u64));
+                        return;
+                    }
+                    StreamWait::Restart => return,
+                }
+            }
+            Err(err) => {
+                ctx.set_return(SyscallReturn::ok((-(err.errno() as i64)) as u64));
+                return;
+            }
+        }
+    }
+}
+
 /// Rewind RIP onto the syscall instruction and mark the frame
 /// restart-pending, exactly as a re-executing park leaves it, so the exit
 /// trap treats a signal as `-ERESTARTSYS`: SA_RESTART re-runs the call from
