@@ -145,7 +145,7 @@ static TYPEC: IrqSafeSpinLock<Vec<TypecEntry>> = IrqSafeSpinLock::new(Vec::new()
 pub fn connectors() -> Vec<Connector> {
     CONNECTORS.lock().clone()
 }
-pub(crate) fn invalidate(path: &str) {
+pub(crate) async fn invalidate(path: &str) {
     for old in connectors().into_iter().filter(|c| c.ppm == path) {
         let mut unavailable = Connector::new(path, old.number);
         unavailable.capability = old.capability;
@@ -154,14 +154,15 @@ pub(crate) fn invalidate(path: &str) {
         unavailable.ppm_features = old.ppm_features;
         unavailable.typec_version = old.typec_version;
         unavailable.pd_version = old.pd_version;
-        publish(&unavailable);
+        publish(&unavailable).await;
     }
 }
 /// Seams for smokes outside this module: publish a connector state, find
 /// its class connector, and forget every published connector.
 #[cfg(feature = "kernel-test")]
 pub(crate) fn publish_for_test(connector: &Connector) {
-    publish(connector);
+    // The test harness runs outside any task.
+    narf_scheduler::block_on_spin(publish(connector));
 }
 #[cfg(feature = "kernel-test")]
 pub(crate) fn typec_for_test(
@@ -185,7 +186,10 @@ pub fn register_observer(observer: Arc<dyn ConnectorObserver>) {
         observer.changed(&connector);
     }
 }
-fn publish(connector: &Connector) {
+/// Record a connector state and mirror a change into the class. Awaits
+/// the USB role switch's provider, which may sleep; no registry lock is
+/// held across it.
+async fn publish(connector: &Connector) {
     let mut previous = None;
     let changed = {
         let mut list = CONNECTORS.lock();
@@ -268,7 +272,7 @@ fn publish(connector: &Connector) {
             audio: connector.partner_type == 6,
             displayport: connector.active_mode.is_some_and(|m| m.svid == 0xff01),
         });
-        crate::usb_role::ucsi_connector_changed(&typec, previous.as_ref(), connector);
+        crate::usb_role::ucsi_connector_changed(&typec, previous.as_ref(), connector).await;
         crate::typec_devices::ucsi_sync_class(&typec, connector);
         let observers = OBSERVERS.lock().clone();
         for observer in observers {
@@ -447,7 +451,7 @@ impl<T: Transport> Ppm<T> {
         // Command/error, connect, partner, direction, operating mode and CAM.
         self.command(5 | 0xD905_0000, &mut [], false).await?;
         for port in &ports {
-            publish(port);
+            publish(port).await;
         }
         Ok(ports)
     }
@@ -600,7 +604,7 @@ impl<T: Transport> Ppm<T> {
                 let before = (port.connected, port.power_mode);
                 self.refresh(port, true).await?;
                 self.refresh_details(port, before).await?;
-                publish(port);
+                publish(port).await;
             }
         }
         Ok(())
@@ -794,7 +798,7 @@ mod tests {
             svid: 0xff01,
             vdo: 0,
         });
-        publish(&c);
+        publish_for_test(&c);
         // Publication → TYPEC_REGISTRY exactly once, with firmware state.
         let registry = narf_drivers_extcon::typec_class::TYPEC_REGISTRY.lock();
         if registry.len() != 1 {
@@ -815,7 +819,7 @@ mod tests {
             return TestResult::Fail("UCSI connector firmware state not reflected in class");
         }
         // A repeat publish of identical state adds no second entry.
-        publish(&c);
+        publish_for_test(&c);
         if narf_drivers_extcon::typec_class::TYPEC_REGISTRY
             .lock()
             .len()
@@ -829,7 +833,7 @@ mod tests {
         off.source = false;
         off.usb = false;
         off.active_mode = None;
-        publish(&off);
+        publish_for_test(&off);
         if narf_drivers_extcon::typec_class::TYPEC_REGISTRY
             .lock()
             .len()

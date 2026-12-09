@@ -21,6 +21,7 @@
 //! stack to drive it either — so in device role the port stops enumerating
 //! as a host port and nothing on the NARF side answers as a USB device.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -38,8 +39,8 @@ use narf_drivers_extcon::fwnode::{
     PropertyEntry,
 };
 use narf_drivers_extcon::usb_role::{
-    usb_role_switch_register, usb_role_switch_unregister, SysfsParent, UsbRole, UsbRoleSwitch,
-    UsbRoleSwitchDesc, UsbRoleSwitchOps,
+    usb_role_switch_register, usb_role_switch_unregister, SysfsParent, UsbRole, UsbRoleFuture,
+    UsbRoleSwitch, UsbRoleSwitchDesc, UsbRoleSwitchOps,
 };
 use narf_filesystem::sysfs::{
     get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr, kobject_emit_uevent,
@@ -75,6 +76,9 @@ pub const DUAL_ROLE_CFG1: u64 = 0x6c;
 pub const HOST_MODE: u32 = 1 << 29;
 /// `DUAL_ROLE_CFG1_POLL_TIMEOUT`, in milliseconds.
 pub const DUAL_ROLE_CFG1_POLL_TIMEOUT_MS: u64 = 1000;
+/// The sleep between CFG1 reads, `usleep_range(5000, 10000)`.
+const CFG1_POLL_MIN_US: u64 = 5000;
+const CFG1_POLL_MAX_US: u64 = 10000;
 
 /// The switch's register window (`data->base`, `readl` / `writel`).
 pub trait DualRoleRegs: Send + Sync {
@@ -120,27 +124,26 @@ impl DualRoleRegs for XhciWindow {
     }
 }
 
-/// `pm_runtime_get_sync` from a synchronous caller. The device has no
-/// runtime-PM callbacks and no runtime-PM parent (NARF's xHCI has no
-/// runtime PM), so its resume never waits on another task: it completes in
-/// one poll unless a concurrent idle on another CPU is mid-transition, which
-/// is also callback-free. Polling with a no-op waker keeps this legal from
-/// inside an executor task, where `block_on` is not.
-fn rpm_get_sync(dev: &Arc<RuntimePmDevice>) {
-    let fut = dev.get_sync();
-    let mut fut = core::pin::pin!(fut);
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut done = false;
-    narf_scheduler::responsive_spin_until(
-        || {
-            if !done {
-                done = fut.as_mut().poll(&mut cx).is_ready();
+/// `acpi_acquire_global_lock(ACPI_WAIT_FOREVER)`, sleeping between
+/// attempts while AML or the firmware holds the lock (ACPICA sleeps on the
+/// global-lock semaphore). Bounded by the AML interpreter's indefinite-wait
+/// limit, as `acquire_global_lock(u16::MAX)` is. `false` if it was not
+/// taken.
+async fn acquire_global_lock() -> bool {
+    let deadline = narf_time::Deadline::after_ms(narf_aml::sync::MAX_INDEFINITE_WAIT_MS);
+    loop {
+        match narf_aml::sync::acquire_global_lock(0) {
+            Ok(true) => return true,
+            Ok(false) if !deadline.expired() => {
+                narf_time::usleep_range(GLOBAL_LOCK_RETRY_US, 2 * GLOBAL_LOCK_RETRY_US).await;
             }
-            done
-        },
-        narf_time::Deadline::after_ms(DUAL_ROLE_CFG1_POLL_TIMEOUT_MS),
-    );
+            _ => return false,
+        }
+    }
 }
+
+/// The sleep between global-lock attempts, in microseconds.
+const GLOBAL_LOCK_RETRY_US: u64 = 1000;
 
 /// `struct intel_xhci_usb_data` with its `set` / `get` operations.
 pub struct IntelXhciUsbSw {
@@ -175,21 +178,27 @@ impl IntelXhciUsbSw {
     }
 }
 
-impl UsbRoleSwitchOps for IntelXhciUsbSw {
-    /// `intel_xhci_usb_set_role`.
-    fn set(&self, role: UsbRole) -> Result<(), i64> {
+impl IntelXhciUsbSw {
+    /// `intel_xhci_usb_set_role`. Sleeps: in the runtime resume, while the
+    /// ACPI global lock is contended, and between CFG1 reads. The global
+    /// lock covers only the CFG0 read-modify-write, never a sleep: the
+    /// runtime resume comes before it (Linux takes the lock first; the
+    /// device has no runtime-PM callbacks, so the order changes nothing
+    /// AML can see).
+    async fn set_role(&self, role: UsbRole) -> Result<(), i64> {
+        let _ = self.rpm.get_sync().await;
         // On many CHT devices ACPI event handlers read-modify-write CFG0
         // too: take the ACPI global lock around ours. NARF's global-lock
         // mutex exists with or without a FACS, so there is no
         // AE_NOT_CONFIGURED case; any failure is -EIO.
-        if !matches!(narf_aml::sync::acquire_global_lock(u16::MAX), Ok(true)) {
+        if !acquire_global_lock().await {
+            let _ = self.rpm.put();
             let _ = writeln!(
                 narf_console::Writer,
                 "  {DRV_NAME}: Error could not acquire lock"
             );
             return Err(EIO);
         }
-        rpm_get_sync(&self.rpm);
         let mut val = self.regs.read32(DUAL_ROLE_CFG0);
         let drd_config = match role {
             UsbRole::None => {
@@ -216,8 +225,8 @@ impl UsbRoleSwitchOps for IntelXhciUsbSw {
         self.regs.write32(DUAL_ROLE_CFG0, val);
         let _ = narf_aml::sync::release_global_lock();
 
-        // In most cases the switch takes about 600 ms; poll CFG1 every
-        // 5 ms (usleep_range(5000, 10000)) until the timeout.
+        // In most cases the switch takes about 600 ms: read CFG1, sleep
+        // 5-10 ms (usleep_range(5000, 10000)), until the timeout.
         let timeout = narf_time::Deadline::after_ms(self.poll_timeout_ms.load(Ordering::Relaxed));
         loop {
             let cfg1 = self.regs.read32(DUAL_ROLE_CFG1);
@@ -225,10 +234,10 @@ impl UsbRoleSwitchOps for IntelXhciUsbSw {
                 let _ = self.rpm.put();
                 return Ok(());
             }
+            narf_time::usleep_range(CFG1_POLL_MIN_US, CFG1_POLL_MAX_US).await;
             if timeout.expired() {
                 break;
             }
-            narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(5));
         }
         let _ = self.rpm.put();
         let _ = writeln!(
@@ -239,17 +248,26 @@ impl UsbRoleSwitchOps for IntelXhciUsbSw {
     }
 
     /// `intel_xhci_usb_get_role`.
-    fn get(&self) -> Option<UsbRole> {
-        rpm_get_sync(&self.rpm);
+    async fn get_role(&self) -> UsbRole {
+        let _ = self.rpm.get_sync().await;
         let val = self.regs.read32(DUAL_ROLE_CFG0);
         let _ = self.rpm.put();
-        Some(if val & SW_IDPIN == 0 {
+        if val & SW_IDPIN == 0 {
             UsbRole::Host
         } else if val & SW_VBUS_VALID != 0 {
             UsbRole::Device
         } else {
             UsbRole::None
-        })
+        }
+    }
+}
+
+impl UsbRoleSwitchOps for IntelXhciUsbSw {
+    fn set(&self, role: UsbRole) -> UsbRoleFuture<'_, Result<(), i64>> {
+        Box::pin(self.set_role(role))
+    }
+    fn get(&self) -> UsbRoleFuture<'_, Option<UsbRole>> {
+        Box::pin(async move { Some(self.get_role().await) })
     }
 }
 

@@ -24,7 +24,8 @@ use narf_drivers_extcon::fwnode::{
 };
 use narf_drivers_extcon::typec::{PortDataCaps, TypecConnector, TypecDataRole};
 use narf_drivers_extcon::usb_role::{
-    usb_role_switch_register, SysfsParent, UsbRole, UsbRoleSwitchDesc, UsbRoleSwitchOps,
+    install_work_spawner, usb_role_switch_register, SysfsParent, UsbRole, UsbRoleFuture,
+    UsbRoleSwitchDesc, UsbRoleSwitchOps,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::errno::EAGAIN;
@@ -84,10 +85,16 @@ impl FwnodeBackend for FakeAcpi {
 struct Recorder(IrqSafeSpinLock<Vec<UsbRole>>);
 
 impl UsbRoleSwitchOps for Recorder {
-    fn set(&self, role: UsbRole) -> Result<(), i64> {
+    fn set(&self, role: UsbRole) -> UsbRoleFuture<'_, Result<(), i64>> {
         self.0.lock().push(role);
-        Ok(())
+        alloc::boxed::Box::pin(core::future::ready(Ok(())))
     }
+}
+
+/// Run a port driver future to completion from the test harness, which
+/// runs outside any task.
+fn wait<F: core::future::Future>(f: F) -> F::Output {
+    narf_scheduler::block_on_spin(f)
 }
 
 impl Recorder {
@@ -136,6 +143,9 @@ fn typec_of(number: u8) -> Option<Arc<TypecConnector>> {
 fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
     reset();
     let previous = install_backend(FwnodeKind::Acpi, Some(&FAKE_ACPI));
+    // The deferred role is applied in the registering caller, not by a task
+    // the harness does not run.
+    let spawner = install_work_spawner(None);
     let r = (|| {
         let mut c = Connector::new(PPM, 2);
         c.available = true;
@@ -144,7 +154,7 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
         c.usb = true;
         c.capability = 1 << 2;
         // Published before the switch exists: deferred, then applied.
-        publish(&c);
+        wait(publish(&c));
         let typec = typec_of(2).ok_or("UCSI connector not created")?;
         if typec.fwnode() != Some(Fwnode::Acpi(CR02.to_string()))
             || typec.data_caps() != PortDataCaps::Drd
@@ -157,14 +167,14 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
             return Err("deferred UFP-partner host role not applied at registration");
         }
         c.partner_type = 1;
-        publish(&c);
+        wait(publish(&c));
         if rec.sets() != vec![UsbRole::Host, UsbRole::Device]
             || typec.typec_data_role() != TypecDataRole::Device
         {
             return Err("DFP partner did not switch to device");
         }
         c.power_mode = 3;
-        publish(&c);
+        wait(publish(&c));
         if rec.sets().len() != 2 {
             return Err("a power-mode change set the role");
         }
@@ -172,7 +182,7 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
         c.partner_type = 0;
         c.usb = false;
         c.power_mode = 0;
-        publish(&c);
+        wait(publish(&c));
         if rec.sets().last() != Some(&UsbRole::None)
             || typec.typec_data_role() != TypecDataRole::Device
         {
@@ -180,7 +190,7 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
         }
         c.connected = true;
         c.partner_type = 3;
-        publish(&c);
+        wait(publish(&c));
         if rec.sets().last() != Some(&UsbRole::None)
             || rec.sets().len() != 4
             || typec.typec_data_role() != TypecDataRole::Host
@@ -190,7 +200,7 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
         let mut gone = c.clone();
         gone.available = false;
         gone.connected = false;
-        publish(&gone);
+        wait(publish(&gone));
         if rec.sets().len() != 4 {
             return Err("an unavailable PPM changed the role");
         }
@@ -200,7 +210,7 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
         c1.connected = true;
         c1.partner_type = 2;
         c1.usb = true;
-        publish(&c1);
+        wait(publish(&c1));
         let t1 = typec_of(1).ok_or("connector 1 not created")?;
         if t1.usb_role_switch().is_some()
             || t1.fwnode() != Some(Fwnode::Acpi(CR01.to_string()))
@@ -213,7 +223,7 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
         c3.available = true;
         c3.connected = true;
         c3.partner_type = 2;
-        publish(&c3);
+        wait(publish(&c3));
         if typec_of(3).and_then(|t| t.fwnode()) != Some(Fwnode::Acpi(PRT9.to_string()))
             || typec_of(3).and_then(|t| t.requested_usb_role()) != Some(UsbRole::None)
         {
@@ -221,6 +231,7 @@ fn smoke_ucsi_partner_drives_role_switch() -> TestResult {
         }
         Ok(())
     })();
+    install_work_spawner(spawner);
     install_backend(FwnodeKind::Acpi, previous);
     reset();
     match r {
@@ -344,12 +355,12 @@ fn smoke_tcpm_attach_drives_role_switch() -> TestResult {
         if port.state() != PortState::AttachedSrc {
             return Err("Rd did not attach as source");
         }
-        crate::sync_typec_connector(&conn, &port);
+        wait(crate::sync_typec_connector(&conn, &port));
         if rec.sets() != vec![UsbRole::Host] || conn.typec_data_role() != TypecDataRole::Host {
             return Err("source attach not host");
         }
         let dr_set = tcpm_dr_set(port.clone());
-        if dr_set(TypecDataRole::Device) != Err(EAGAIN) {
+        if wait(dr_set(TypecDataRole::Device)) != Err(EAGAIN) {
             return Err("dr_set before a contract not EAGAIN");
         }
         *chip.0.lock() = CcStatus {
@@ -357,7 +368,7 @@ fn smoke_tcpm_attach_drives_role_switch() -> TestResult {
             cc2: CcState::Open,
         };
         let _ = port.step(&cap);
-        crate::sync_typec_connector(&conn, &port);
+        wait(crate::sync_typec_connector(&conn, &port));
         if rec.sets() != vec![UsbRole::Host, UsbRole::None] {
             return Err("detach not none");
         }
@@ -369,7 +380,7 @@ fn smoke_tcpm_attach_drives_role_switch() -> TestResult {
         if port.state() != PortState::AttachedSnk {
             return Err("Rp did not attach as sink");
         }
-        crate::sync_typec_connector(&conn, &port);
+        wait(crate::sync_typec_connector(&conn, &port));
         if rec.sets() != vec![UsbRole::Host, UsbRole::None, UsbRole::Device]
             || conn.typec_data_role() != TypecDataRole::Device
         {

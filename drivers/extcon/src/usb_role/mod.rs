@@ -21,21 +21,34 @@
 //! carrying `USB_ROLE_SWITCH=<name>`; [`usb_role_switch_get_role`] reads
 //! the hardware through the provider's `get` when it has one, the cached
 //! role otherwise.
+//!
+//! **Sleeping.** A provider may sleep in `set` and `get` (the Intel xHCI
+//! switch waits up to a second for its mux), so both return futures and
+//! the class serializes them with `sw->lock`, an async
+//! [`narf_lib::mutex::Mutex`] held across the provider's await, as Linux
+//! holds its mutex. Consumers await [`usb_role_switch_set_role`] from task
+//! context; the `role` attribute waits through
+//! [`narf_filesystem::wait_sync`]. The class's spinlocks (the registry,
+//! the published node) cover snapshots only, never a provider call.
 
 extern crate alloc;
 
 pub mod sysfs;
 mod tests;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use narf_filesystem::sysfs::Kobject;
 use narf_lib::errno::{EEXIST, EOPNOTSUPP, EPROBE_DEFER};
-use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
+use narf_lib::mutex::Mutex;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::fwnode::{
     fwnode_connection_find_match, fwnode_device_is_compatible, fwnode_get_parent,
@@ -77,15 +90,49 @@ pub fn usb_role_string(role: UsbRole) -> &'static str {
     USB_ROLES[role as usize]
 }
 
+/// A provider operation in progress. Providers may sleep in it; the class
+/// awaits it holding `sw->lock`.
+pub type UsbRoleFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// The provider half of a switch (`usb_role_switch_set_t` /
-/// `usb_role_switch_get_t`). Errors are positive Linux errnos.
+/// `usb_role_switch_get_t`). Errors are positive Linux errnos. Both may
+/// sleep (wait on timers, runtime PM, other locks): the class calls them
+/// from task context with `sw->lock`, a sleeping lock, held, and never
+/// with a spinlock held.
 pub trait UsbRoleSwitchOps: Send + Sync {
     /// Program the hardware for `role`.
-    fn set(&self, role: UsbRole) -> Result<(), i64>;
+    fn set(&self, role: UsbRole) -> UsbRoleFuture<'_, Result<(), i64>>;
     /// Read the role back from hardware. `None` means the provider has no
     /// `get` (`desc->get == NULL`): the class reports the last role set.
-    fn get(&self) -> Option<UsbRole> {
-        None
+    fn get(&self) -> UsbRoleFuture<'_, Option<UsbRole>> {
+        Box::pin(core::future::ready(None))
+    }
+}
+
+/// Class work that runs outside its caller: the role a Type-C port asked
+/// for before its switch registered, applied once it has
+/// ([`crate::typec_class::retry_deferred_role_switches`]).
+pub type UsbRoleWork = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+/// How [`run_work`] starts class work.
+static WORK_SPAWNER: IrqSafeSpinLock<Option<fn(UsbRoleWork)>> = IrqSafeSpinLock::new(None);
+
+/// Install the function that starts class work as a task of its own (the
+/// executor's `spawn`, which the Type-C port drivers install with the
+/// class), returning the previous one. `None` runs the work to completion
+/// in its caller.
+pub fn install_work_spawner(spawn: Option<fn(UsbRoleWork)>) -> Option<fn(UsbRoleWork)> {
+    core::mem::replace(&mut *WORK_SPAWNER.lock(), spawn)
+}
+
+/// Start `work`: as a task when a spawner is installed, else in the
+/// caller through [`narf_filesystem::wait_sync`] (parked on a user task,
+/// spun where there is no task, as the boot and test harness are).
+pub(crate) fn run_work(work: UsbRoleWork) {
+    let spawner = *WORK_SPAWNER.lock();
+    match spawner {
+        Some(spawn) => spawn(work),
+        None => narf_filesystem::wait_sync(work),
     }
 }
 
@@ -139,10 +186,11 @@ pub struct UsbRoleSwitch {
     registered: AtomicBool,
     /// The last role set successfully (`sw->role`).
     role: AtomicU8,
-    /// `sw->lock`: serializes the provider callbacks. Providers may wait on
-    /// hardware (the Intel xHCI switch polls up to a second), so this is a
-    /// plain spinlock taken with interrupts enabled, never the IRQ-safe one.
-    lock: SpinLock<()>,
+    /// `sw->lock` (a mutex in Linux too): serializes the provider
+    /// callbacks and is held across their awaits, so a provider that sleeps
+    /// (the Intel xHCI switch waits up to a second for its mux) does so
+    /// with no CPU spinning or masked for the lock's sake.
+    lock: Mutex<()>,
     /// The device node, once published.
     kobj: IrqSafeSpinLock<Option<Arc<Kobject>>>,
     /// The parent device node, once published under one.
@@ -180,21 +228,18 @@ impl UsbRoleSwitch {
         self.kobj.lock().clone()
     }
 
-    /// `usb_role_switch_set_role`: `-EOPNOTSUPP` once unregistered; on
-    /// success the role is cached and a `KOBJ_CHANGE` uevent sent.
-    pub fn set_role(&self, role: UsbRole) -> Result<(), i64> {
+    /// `usb_role_switch_set_role`: `-EOPNOTSUPP` once unregistered; else
+    /// the provider's `set` under `sw->lock`, and on success the role is
+    /// cached and a `KOBJ_CHANGE` uevent sent before the lock is released.
+    /// May sleep: call it from task context, holding no spinlock.
+    pub async fn set_role(&self, role: UsbRole) -> Result<(), i64> {
         if !self.is_registered() {
             return Err(EOPNOTSUPP);
         }
-        let result = {
-            let _guard = self.lock.lock(IrqsEnabled);
-            let result = self.ops.set(role);
-            if result.is_ok() {
-                self.role.store(role as u8, Ordering::Release);
-            }
-            result
-        };
+        let _guard = self.lock.lock().await;
+        let result = self.ops.set(role).await;
         if result.is_ok() {
+            self.role.store(role as u8, Ordering::Release);
             if let Some(kobj) = self.kobject() {
                 narf_filesystem::sysfs::kobject_emit_uevent(
                     &kobj,
@@ -205,16 +250,18 @@ impl UsbRoleSwitch {
         result
     }
 
-    /// `usb_role_switch_get_role`: `none` once unregistered; the provider's
-    /// hardware read when it has one, the cached role otherwise.
-    pub fn get_role(&self) -> UsbRole {
+    /// `usb_role_switch_get_role`: `none` once unregistered; else, under
+    /// `sw->lock`, the provider's hardware read when it has one, the cached
+    /// role otherwise. May sleep, as [`Self::set_role`].
+    pub async fn get_role(&self) -> UsbRole {
         if !self.is_registered() {
             return UsbRole::None;
         }
-        let _guard = self.lock.lock(IrqsEnabled);
-        self.ops
-            .get()
-            .unwrap_or_else(|| UsbRole::from_u8(self.role.load(Ordering::Acquire)))
+        let _guard = self.lock.lock().await;
+        match self.ops.get().await {
+            Some(role) => role,
+            None => UsbRole::from_u8(self.role.load(Ordering::Acquire)),
+        }
     }
 
     /// Publish a [`SysfsParent::Deferred`] switch under its parent device
@@ -241,7 +288,7 @@ pub fn usb_role_switch_register(desc: UsbRoleSwitchDesc) -> Result<Arc<UsbRoleSw
         ops: desc.ops,
         registered: AtomicBool::new(true),
         role: AtomicU8::new(UsbRole::None as u8),
-        lock: SpinLock::new(()),
+        lock: Mutex::new(()),
         kobj: IrqSafeSpinLock::new(None),
         parent: IrqSafeSpinLock::new(None),
     });
@@ -272,16 +319,22 @@ pub fn usb_role_switch_unregister(sw: &Arc<UsbRoleSwitch>) {
 
 /// `usb_role_switch_set_role` on an optional switch: no switch is a
 /// successful no-op, as `IS_ERR_OR_NULL(sw)` is in Linux.
-pub fn usb_role_switch_set_role(sw: Option<&Arc<UsbRoleSwitch>>, role: UsbRole) -> Result<(), i64> {
+pub async fn usb_role_switch_set_role(
+    sw: Option<&Arc<UsbRoleSwitch>>,
+    role: UsbRole,
+) -> Result<(), i64> {
     match sw {
-        Some(sw) => sw.set_role(role),
+        Some(sw) => sw.set_role(role).await,
         None => Ok(()),
     }
 }
 
 /// `usb_role_switch_get_role` on an optional switch.
-pub fn usb_role_switch_get_role(sw: Option<&Arc<UsbRoleSwitch>>) -> UsbRole {
-    sw.map_or(UsbRole::None, |sw| sw.get_role())
+pub async fn usb_role_switch_get_role(sw: Option<&Arc<UsbRoleSwitch>>) -> UsbRole {
+    match sw {
+        Some(sw) => sw.get_role().await,
+        None => UsbRole::None,
+    }
 }
 
 /// `usb_role_switch_find_by_fwnode` (`class_find_device_by_fwnode`).

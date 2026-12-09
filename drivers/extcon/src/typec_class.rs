@@ -165,19 +165,28 @@ pub fn typec_count() -> usize {
 }
 
 /// Bring connectors whose USB role switch lookup was deferred in line with
-/// a switch that has just registered: every connector that asked for a
-/// role, has a firmware node and holds no switch yet repeats its last
-/// request. Linux re-probes the deferred port driver instead.
+/// a switch that has just registered: each such connector repeats its last
+/// request, once. Linux re-probes the deferred port driver instead.
+///
+/// Called by the registering provider; the sets run as class work
+/// ([`crate::usb_role::install_work_spawner`]), not in the provider's
+/// probe, because the switch's `set` may sleep.
 pub fn retry_deferred_role_switches() {
-    let pending: Vec<Arc<TypecConnector>> = TYPEC_REGISTRY
-        .lock()
-        .iter()
-        .filter(|c| c.fwnode().is_some() && c.usb_role_switch().is_none())
-        .cloned()
-        .collect();
-    for conn in pending {
-        if let Some(role) = conn.requested_usb_role() {
-            let _ = conn.set_usb_role(role);
+    let ports: Vec<Arc<TypecConnector>> = TYPEC_REGISTRY.lock().clone();
+    if ports.iter().any(|c| c.usb_role_deferred()) {
+        crate::usb_role::run_work(alloc::boxed::Box::pin(apply_deferred_role_switches()));
+    }
+}
+
+/// The work [`retry_deferred_role_switches`] starts: every registered
+/// connector whose last lookup deferred repeats its last request. A
+/// connector is claimed once per deferral, so concurrent runs never repeat
+/// a set.
+pub async fn apply_deferred_role_switches() {
+    let ports: Vec<Arc<TypecConnector>> = TYPEC_REGISTRY.lock().clone();
+    for conn in ports {
+        if let Some(role) = conn.take_deferred_usb_role() {
+            let _ = conn.set_usb_role(role).await;
         }
     }
 }

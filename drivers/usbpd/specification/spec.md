@@ -106,7 +106,10 @@ exists to avoid competing with firmware for the same controller.
   detach and DR-swap outcomes set the role as `tcpm_set_roles` does for a
   DRD port; TCPC connectors are DRD with a `dr_set` that requests a DR_Swap
   (`-EAGAIN` before a contract; the swap is requested, not awaited). The
-  sink-attach data role is the sink engine's DFP state.
+  sink-attach data role is the sink engine's DFP state. The UCSI task
+  (`publish`) and the TCPM task (`sync_typec_connector`) await the switch,
+  whose provider may sleep; the `typec-usb-role-class` initcall installs
+  the executor's `spawn` as the role-switch class's work spawner.
 - `fwnode_acpi::install` serves ACPI firmware nodes to
   `narf_drivers_extcon::fwnode`: `_DSD` device properties, child `Device`
   objects, references to devices, `_STA` availability; `_DSD` data subnodes

@@ -43,7 +43,9 @@ pub fn data_role_show(caps: PortDataCaps, role: TypecDataRole) -> String {
 
 /// `data_role_store`: `-EOPNOTSUPP` without a port-driver `dr_set`,
 /// `-EINVAL` for anything but `device`/`host`, `-EOPNOTSUPP` on a port that
-/// is not DRD, else the port driver's answer.
+/// is not DRD, else the port driver's answer. The swap may sleep: the
+/// store waits for it through [`narf_filesystem::wait_sync`], which parks
+/// the writing task (sysfs calls stores with no lock of its own held).
 pub fn data_role_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
     if !conn.has_dr_set() {
         return Err(narf_lib::errno::EOPNOTSUPP);
@@ -54,7 +56,7 @@ pub fn data_role_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
         Some(_) => TypecDataRole::Host,
         None => return Err(narf_lib::errno::EINVAL),
     };
-    conn.request_data_role(role)
+    narf_filesystem::wait_sync(conn.request_data_role(role))
 }
 
 /// Add `data_role` to the port's node and record the node so data role

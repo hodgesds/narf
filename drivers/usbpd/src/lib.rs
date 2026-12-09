@@ -94,6 +94,11 @@ pub fn register_initcalls() {
     // (extcon_class_init, typec_init, usb_roles_init).
     narf_init::register(Stage::Late, "typec-usb-role-class", || {
         fwnode_acpi::install();
+        // The class's own work (a deferred port role applied when its switch
+        // registers) runs as a task: switch providers may sleep.
+        narf_drivers_extcon::usb_role::install_work_spawner(Some(|work| {
+            narf_scheduler::spawn(work);
+        }));
         narf_drivers_extcon::class::class_init();
         narf_drivers_extcon::typec_class::typec_init();
         narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
@@ -261,7 +266,9 @@ pub(crate) fn publish_tcpc_connector(
 /// leaves class state untouched.
 /// Orientation comes from the live CC snapshot; a failed CC read leaves
 /// the previous orientation in place rather than inventing one.
-pub(crate) fn sync_typec_connector(
+///
+/// Awaits the USB role switch's provider, which may sleep.
+pub(crate) async fn sync_typec_connector(
     conn: &Arc<narf_drivers_extcon::typec::TypecConnector>,
     port: &tcpm::TcpmPort,
 ) {
@@ -304,7 +311,7 @@ pub(crate) fn sync_typec_connector(
     // Partner, cable, power operation mode and VCONN role.
     typec_devices::tcpm_sync_class(conn, port);
     // tcpm_set_roles / tcpm_reset_port → tcpm_mux_set's USB role.
-    usb_role::tcpm_sync_usb_role(conn, port);
+    usb_role::tcpm_sync_usb_role(conn, port).await;
 }
 
 /// Spawn an async task that drives one TCPM port to a Ready contract
@@ -352,7 +359,7 @@ fn spawn_tcpm_task(
             if port.state() != last_logged_state {
                 last_logged_state = port.state();
                 // #1211: mirror the new attach/role state into the class.
-                sync_typec_connector(&typec, &port);
+                sync_typec_connector(&typec, &port).await;
                 let _ = writeln!(
                     narf_console::Writer,
                     "  tcpm: {} → {:?}",
@@ -416,7 +423,7 @@ fn spawn_tcpm_task(
                     );
                     // PortState does not change on a DR swap, so the
                     // state-change branch above does not fire: sync here.
-                    sync_typec_connector(&typec, &port);
+                    sync_typec_connector(&typec, &port).await;
                     narf_scheduler::yield_now().await;
                 }
                 PortStepOutcome::VconnSwapped { now_supplying } => {

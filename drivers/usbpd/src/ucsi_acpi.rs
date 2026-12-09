@@ -305,7 +305,7 @@ pub(crate) fn probe() -> narf_init::InitResult {
                     match result {
                         Ok(()) => failures = 0,
                         Err(e) => {
-                            super::ucsi::invalidate(&path);
+                            super::ucsi::invalidate(&path).await;
                             failures += 1;
                             pm.reset.store(true, Ordering::Release);
                             let _ = writeln!(

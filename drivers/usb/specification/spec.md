@@ -1537,9 +1537,11 @@ also consult upstream Linux GPL sources.
   `driver` links, `/sys/bus/platform` links, runtime-PM `power/`), whose
   `roles::intel_xhci` driver registers the `intel_xhci_usb_sw-role-switch`
   USB role switch (software node `intel-xhci-usb-sw`, userspace control
-  allowed). `set` programs `DUAL_ROLE_CFG0` under the ACPI global lock and
-  polls `DUAL_ROLE_CFG1.HOST_MODE` for up to 1 s (`-ETIMEDOUT`); `get`
-  decodes CFG0; Cherry Trail's managed software node `sw_switch_disable`
+  allowed). `set` (async) resumes the device (`get_sync`), programs
+  `DUAL_ROLE_CFG0` under the ACPI global lock (taken with sleeps between
+  attempts, released before any await) and reads
+  `DUAL_ROLE_CFG1.HOST_MODE` every 5-10 ms (`usleep_range`) for up to 1 s
+  (`-ETIMEDOUT`); `get` decodes CFG0; Cherry Trail's managed software node `sw_switch_disable`
   leaves the DRD config untouched. A failure to create the device is
   logged and does not fail the host controller. The device role switches
   the port to the xDCI, for which NARF has neither a controller driver nor

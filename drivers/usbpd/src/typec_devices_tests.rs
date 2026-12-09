@@ -246,7 +246,7 @@ fn smoke_tcpm_typec_class_sync() -> TestResult {
         if port.state() != crate::tcpm::PortState::AttachedSnk {
             return Err("Rp did not attach as sink");
         }
-        crate::sync_typec_connector(&conn, &port);
+        narf_scheduler::block_on_spin(crate::sync_typec_connector(&conn, &port));
         let partner = conn
             .partner_desc()
             .ok_or("partner not registered at attach")?;
@@ -277,7 +277,7 @@ fn smoke_tcpm_typec_class_sync() -> TestResult {
             cc2: CcState::Open,
         };
         let _ = port.step(&auth);
-        crate::sync_typec_connector(&conn, &port);
+        narf_scheduler::block_on_spin(crate::sync_typec_connector(&conn, &port));
         // tcpm_reset_port leaves the power operation mode as it was.
         if conn.has_partner()
             || conn.has_cable()

@@ -14,7 +14,9 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::task::{Context, Waker};
 
 use narf_bus::PcieAddr;
 use narf_drivers_extcon::usb_role::UsbRole;
@@ -127,6 +129,12 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),
     }
+}
+
+/// Run a switch future to completion from the test harness, as the sysfs
+/// `role` attribute does.
+fn wait<F: Future>(f: F) -> F::Output {
+    narf_filesystem::wait_sync(f)
 }
 
 fn fake_pci_node() -> Arc<Kobject> {
@@ -344,7 +352,7 @@ fn smoke_intel_xhci_sw_registers() -> TestResult {
         // written anyway, and the cached role unchanged.
         regs.stuck.store(true, Ordering::Relaxed);
         dev.provider().__set_poll_timeout_ms_for_test(30);
-        if dev.switch().set_role(UsbRole::Host) != Err(ETIMEDOUT) {
+        if wait(dev.switch().set_role(UsbRole::Host)) != Err(ETIMEDOUT) {
             return Err("unconfirmed switch not ETIMEDOUT");
         }
         if regs.cfg0() & SW_IDPIN != 0 {
@@ -364,6 +372,50 @@ fn smoke_intel_xhci_sw_registers() -> TestResult {
 }
 kernel_test_in!("drivers/usb/roles", smoke_intel_xhci_sw_registers);
 
+/// The CFG1 poll sleeps: a set whose mux has not switched yet returns
+/// `Pending` after writing CFG0 (its timer armed, the runtime-PM reference
+/// held, `sw->lock` held so a `role` read waits), and completes once the
+/// mux reports the new mode.
+fn smoke_intel_xhci_sw_set_sleeps() -> TestResult {
+    reset();
+    let r = (|| {
+        let _pci = fake_pci_node();
+        let regs = FakeRegs::new(0);
+        let dev = create(0x5aa8, regs.clone())?;
+        regs.stuck.store(true, Ordering::Relaxed);
+        regs.cfg1.store(0, Ordering::Relaxed);
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut set = core::pin::pin!(dev.switch().set_role(UsbRole::Host));
+        if set.as_mut().poll(&mut cx).is_ready() {
+            return Err("unconfirmed set did not sleep");
+        }
+        if regs.cfg0() & SW_IDPIN != 0 || regs.cfg0() & SW_IDPIN_EN == 0 {
+            return Err("CFG0 not written before the sleep");
+        }
+        if dev.provider().runtime_pm().state().usage_count != 1 {
+            return Err("runtime PM reference not held across the sleep");
+        }
+        let mut read = core::pin::pin!(dev.switch().get_role());
+        if read.as_mut().poll(&mut cx).is_ready() {
+            return Err("get did not wait for the sleeping set");
+        }
+        // The mux switches.
+        regs.cfg1.store(HOST_MODE, Ordering::Relaxed);
+        if wait(set.as_mut()) != Ok(()) {
+            return Err("set not confirmed once CFG1 reports host");
+        }
+        if wait(read.as_mut()) != UsbRole::Host {
+            return Err("get did not read host after the set");
+        }
+        if dev.provider().runtime_pm().state().usage_count != 0 {
+            return Err("runtime PM reference leaked");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!("drivers/usb/roles", smoke_intel_xhci_sw_set_sleeps);
+
 /// Cherry Trail: the managed software node's `sw_switch_disable` keeps the
 /// firmware's DRD config and software-switch enable bits untouched, and the
 /// platform device links its unnamed software node.
@@ -376,15 +428,11 @@ fn smoke_intel_xhci_sw_cherrytrail() -> TestResult {
         if dev.provider().enable_sw_switch() {
             return Err("sw_switch_disable not honoured");
         }
-        dev.switch()
-            .set_role(UsbRole::Host)
-            .map_err(|_| "set host failed")?;
+        wait(dev.switch().set_role(UsbRole::Host)).map_err(|_| "set host failed")?;
         if regs.cfg0() != SW_IDPIN_EN | DRD_CONFIG_STATIC_DEVICE {
             return Err("CHT set touched DRD config or SW_SWITCH_EN");
         }
-        dev.switch()
-            .set_role(UsbRole::Device)
-            .map_err(|_| "set device failed")?;
+        wait(dev.switch().set_role(UsbRole::Device)).map_err(|_| "set device failed")?;
         if regs.cfg0() != SW_VBUS_VALID | SW_IDPIN_EN | SW_IDPIN | DRD_CONFIG_STATIC_DEVICE {
             return Err("CHT device role bits wrong");
         }

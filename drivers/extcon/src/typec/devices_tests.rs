@@ -162,8 +162,9 @@ fn smoke_typec_port_layout_and_attrs() -> TestResult {
 
         // A DRD port whose driver can swap gets a writable data_role.
         let c2 = Arc::new(TypecConnector::new("typec-t2"));
-        c2.set_dr_set(Some(Arc::new(|_: TypecDataRole| -> Result<(), i64> {
-            Ok(())
+        c2.set_dr_set(Some(Arc::new(|_: TypecDataRole| {
+            let ok: crate::typec::DrSetFuture = alloc::boxed::Box::pin(core::future::ready(Ok(())));
+            ok
         })));
         typec_register(c2.clone());
         let p2 = node(&["devices", "virtual", "typec", "port2"]).ok_or("port2 node missing")?;

@@ -20,7 +20,9 @@ use alloc::sync::Arc;
 use core::fmt::Write as _;
 
 use narf_drivers_extcon::fwnode::{fwnode_children, fwnode_property_read_u32, Fwnode};
-use narf_drivers_extcon::typec::{DrSetFn, PortDataCaps, TypecConnector, TypecDataRole};
+use narf_drivers_extcon::typec::{
+    DrSetFn, DrSetFuture, PortDataCaps, TypecConnector, TypecDataRole,
+};
 use narf_drivers_extcon::usb_role::{usb_role_string, UsbRole};
 use narf_lib::errno::{EAGAIN, EPROBE_DEFER};
 
@@ -84,9 +86,9 @@ pub fn ucsi_partner_roles(partner_type: u8) -> (UsbRole, Option<TypecDataRole>) 
 /// `typec_register_port`).
 ///
 /// LINUX-GAP: no `dr_set` is installed, so `data_role` is read-only (0444)
-/// on a UCSI port. `ucsi_dr_swap` sends SET_UOR through the PPM, which the
-/// UCSI task owns, and waits for the partner change; a synchronous sysfs
-/// store can do neither.
+/// on a UCSI port. `ucsi_dr_swap` sends SET_UOR through the PPM and waits
+/// for the partner change; the PPM belongs to the UCSI task, which takes
+/// no commands from outside it.
 pub(crate) fn ucsi_connector_created(typec: &TypecConnector, connector: &Connector) {
     typec.set_fwnode(ucsi_find_fwnode(
         &Fwnode::Acpi(connector.ppm.clone()),
@@ -101,7 +103,10 @@ pub(crate) fn ucsi_connector_created(typec: &TypecConnector, connector: &Connect
 /// the `UCSI_USB4_IMPLIES_USB` quirk, which `ucsi_acpi` does not set, the
 /// USB-data flag does not gate it). An unavailable connector — a
 /// transport failure, not a detach — changes nothing.
-pub(crate) fn ucsi_connector_changed(
+///
+/// Awaits the switch's provider, which may sleep, as Linux's connector
+/// work does in `usb_role_switch_set_role`.
+pub(crate) async fn ucsi_connector_changed(
     typec: &TypecConnector,
     previous: Option<&Connector>,
     connector: &Connector,
@@ -128,7 +133,7 @@ pub(crate) fn ucsi_connector_changed(
     if let Some(data_role) = data_role {
         typec.set_typec_data_role(data_role);
     }
-    match typec.set_usb_role(role) {
+    match typec.set_usb_role(role).await {
         // Applied when the switch registers.
         Ok(()) | Err(EPROBE_DEFER) => {}
         Err(_) => {
@@ -159,8 +164,10 @@ fn tcpm_data_role(port: &TcpmPort) -> Option<TypecDataRole> {
 
 /// `tcpm_set_roles` / `tcpm_mux_set`'s USB role for a DRD port: host while
 /// the data role is host, device otherwise; `tcpm_reset_port` (detach,
-/// error recovery) sets none. BIST changes nothing.
-pub(crate) fn tcpm_sync_usb_role(typec: &TypecConnector, port: &TcpmPort) {
+/// error recovery) sets none. BIST changes nothing. Awaits the switch's
+/// provider, which may sleep, as Linux's state machine does under
+/// `port->lock`.
+pub(crate) async fn tcpm_sync_usb_role(typec: &TypecConnector, port: &TcpmPort) {
     let role = match port.state() {
         PortState::Unattached | PortState::ErrorRecovery => UsbRole::None,
         PortState::AttachedSnk | PortState::AttachedSrc => match tcpm_data_role(port) {
@@ -169,7 +176,7 @@ pub(crate) fn tcpm_sync_usb_role(typec: &TypecConnector, port: &TcpmPort) {
         },
         PortState::Bist => return,
     };
-    let _ = typec.set_usb_role(role);
+    let _ = typec.set_usb_role(role).await;
 }
 
 /// `tcpm_dr_set` for a TCPC port: `-EAGAIN` (reported as EBUSY, see
@@ -180,26 +187,31 @@ pub(crate) fn tcpm_sync_usb_role(typec: &TypecConnector, port: &TcpmPort) {
 ///
 /// LINUX-GAP: the swap is requested, not awaited — the TCPM task performs
 /// it and the class data role follows when it completes, where Linux waits
-/// up to `PD_ROLE_SWAP_TIMEOUT` and returns the swap's status. A sysfs store
-/// cannot wait on the TCPM task.
+/// up to `PD_ROLE_SWAP_TIMEOUT` and returns the swap's status. The op may
+/// sleep, but NARF's PD engines report no swap outcome (Accept, Reject,
+/// Wait) to wait for.
 pub(crate) fn tcpm_dr_set(port: Arc<TcpmPort>) -> DrSetFn {
     Arc::new(move |role: TypecDataRole| {
-        // SRC_READY / SNK_READY.
-        if !port.contract_live() {
-            return Err(EAGAIN);
-        }
-        if tcpm_data_role(&port) == Some(role) {
-            return Ok(());
-        }
-        let requested = match port.state() {
-            PortState::AttachedSrc => port.initiate_dr_swap(),
-            PortState::AttachedSnk => port.initiate_sink_dr_swap(),
-            _ => false,
-        };
-        if requested {
-            Ok(())
-        } else {
-            Err(EAGAIN)
-        }
+        let port = port.clone();
+        let swap: DrSetFuture = alloc::boxed::Box::pin(async move {
+            // SRC_READY / SNK_READY.
+            if !port.contract_live() {
+                return Err(EAGAIN);
+            }
+            if tcpm_data_role(&port) == Some(role) {
+                return Ok(());
+            }
+            let requested = match port.state() {
+                PortState::AttachedSrc => port.initiate_dr_swap(),
+                PortState::AttachedSnk => port.initiate_sink_dr_swap(),
+                _ => false,
+            };
+            if requested {
+                Ok(())
+            } else {
+                Err(EAGAIN)
+            }
+        });
+        swap
     })
 }

@@ -44,8 +44,11 @@ pub mod pd;
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_usbpd::tcpc::{CcState, CcStatus};
@@ -160,9 +163,14 @@ impl TypecDataRole {
     }
 }
 
+/// A port driver's data-role swap in progress.
+pub type DrSetFuture = Pin<Box<dyn Future<Output = Result<(), i64>> + Send + 'static>>;
+
 /// A port driver's data-role swap request (`typec_operations.dr_set`).
-/// Errors are positive Linux errnos.
-pub type DrSetFn = Arc<dyn Fn(TypecDataRole) -> Result<(), i64> + Send + Sync>;
+/// Errors are positive Linux errnos. The swap may sleep (Linux's
+/// `tcpm_dr_set` waits for the partner): the class awaits the returned
+/// future from task context with none of its locks held.
+pub type DrSetFn = Arc<dyn Fn(TypecDataRole) -> DrSetFuture + Send + Sync>;
 
 /// Connector state reported by an ACPI UCSI PPM. Pin assignment can be
 /// unavailable; publishing DP presence must not invent a mux configuration.
@@ -223,6 +231,9 @@ struct ConnectorState {
     /// The USB role the port driver last asked for, kept so a switch that
     /// registers after a deferred lookup can be brought in line.
     usb_role: Option<UsbRole>,
+    /// The last switch lookup deferred (`-EPROBE_DEFER`): the role is
+    /// applied when a switch registers.
+    usb_role_deferred: bool,
     /// The port's sysfs node, for `data_role` change notification.
     kobj: Option<alloc::sync::Weak<narf_filesystem::sysfs::Kobject>>,
 }
@@ -318,6 +329,7 @@ impl TypecConnector {
                 dr_set: None,
                 role_sw: None,
                 usb_role: None,
+                usb_role_deferred: false,
                 kobj: None,
             }),
         }
@@ -333,15 +345,18 @@ impl TypecConnector {
     /// the mux if one is attached.
     pub fn update_cc(&self, cc: CcStatus) {
         let orient = orientation_from_cc(cc);
-        let mut g = self.inner.lock();
-        let turned = g.orientation != orient;
-        g.orientation = orient;
-        // Propagate to mux if present.
-        if let Some(mux) = g.mux.clone() {
-            let setting = MuxSetting::from_orientation(orient);
-            mux.configure(setting);
+        let (turned, mux) = {
+            let mut g = self.inner.lock();
+            let turned = g.orientation != orient;
+            g.orientation = orient;
+            (turned, g.mux.clone())
+        };
+        // Propagate to the mux, if present, outside the connector lock: the
+        // mux is a driver (Linux's typec_switch_set runs under no class
+        // lock); the port driver serializes its own calls.
+        if let Some(mux) = mux {
+            mux.configure(MuxSetting::from_orientation(orient));
         }
-        drop(g);
         if turned {
             // typec_set_orientation: notify `orientation`, KOBJ_CHANGE.
             self.notify_port("orientation");
@@ -449,8 +464,9 @@ impl TypecConnector {
     }
 
     /// `data_role_store` past its parse: `-EOPNOTSUPP` without a `dr_set`
-    /// or on a port that is not DRD, else the port driver's answer.
-    pub fn request_data_role(&self, role: TypecDataRole) -> Result<(), i64> {
+    /// or on a port that is not DRD, else the port driver's answer, awaited
+    /// with no connector lock held (the swap may sleep).
+    pub async fn request_data_role(&self, role: TypecDataRole) -> Result<(), i64> {
         let (op, caps) = {
             let g = self.inner.lock();
             (g.dr_set.clone(), g.cap.data)
@@ -459,7 +475,7 @@ impl TypecConnector {
         if caps != PortDataCaps::Drd {
             return Err(narf_lib::errno::EOPNOTSUPP);
         }
-        op(role)
+        op(role).await
     }
 
     /// Record the sysfs node `data_role` changes are announced on.
@@ -486,7 +502,10 @@ impl TypecConnector {
     /// `-EPROBE_DEFER`; the role is remembered and applied when it
     /// registers ([`crate::typec_class::retry_deferred_role_switches`]) —
     /// where Linux defers the whole port driver probe instead.
-    pub fn set_usb_role(&self, role: UsbRole) -> Result<(), i64> {
+    ///
+    /// The switch's provider may sleep: this awaits it with no connector
+    /// lock held, so call it from task context.
+    pub async fn set_usb_role(&self, role: UsbRole) -> Result<(), i64> {
         let (cached, fwnode) = {
             let mut g = self.inner.lock();
             g.usb_role = Some(role);
@@ -494,20 +513,40 @@ impl TypecConnector {
         };
         let sw = match cached {
             Some(sw) => sw,
-            None => match fwnode_usb_role_switch_get(fwnode.as_ref())? {
-                Some(sw) => {
-                    self.inner.lock().role_sw = Some(sw.clone());
-                    sw
+            None => {
+                let found = fwnode_usb_role_switch_get(fwnode.as_ref());
+                let mut g = self.inner.lock();
+                g.usb_role_deferred = matches!(found, Err(narf_lib::errno::EPROBE_DEFER));
+                match found? {
+                    Some(sw) => {
+                        g.role_sw = Some(sw.clone());
+                        sw
+                    }
+                    None => return Ok(()),
                 }
-                None => return Ok(()),
-            },
+            }
         };
-        sw.set_role(role)
+        sw.set_role(role).await
     }
 
     /// The USB role last requested through [`Self::set_usb_role`].
     pub fn requested_usb_role(&self) -> Option<UsbRole> {
         self.inner.lock().usb_role
+    }
+
+    /// Whether the last switch lookup deferred.
+    pub fn usb_role_deferred(&self) -> bool {
+        self.inner.lock().usb_role_deferred
+    }
+
+    /// Claim a deferred role, once: the requested role if the last lookup
+    /// deferred, clearing the mark.
+    pub(crate) fn take_deferred_usb_role(&self) -> Option<UsbRole> {
+        let mut g = self.inner.lock();
+        if !core::mem::take(&mut g.usb_role_deferred) {
+            return None;
+        }
+        g.usb_role
     }
 
     /// Mark an Alt Mode as entered (or exited) and update cable
@@ -521,8 +560,9 @@ impl TypecConnector {
         } else {
             g.alt_modes.retain(|m| *m != mode);
         }
-        // Program the mux for the highest-priority active mode.
-        if let Some(mux) = g.mux.clone() {
+        // Program the mux for the highest-priority active mode, outside the
+        // connector lock (see `update_cc`).
+        let programmed = g.mux.clone().map(|mux| {
             let orient = g.orientation;
             let setting = if g
                 .alt_modes
@@ -541,9 +581,12 @@ impl TypecConnector {
             } else {
                 MuxSetting::from_orientation(orient)
             };
+            (mux, setting)
+        });
+        drop(g);
+        if let Some((mux, setting)) = programmed {
             mux.configure(setting);
         }
-        drop(g);
         // Update extcon cable bits.
         match mode {
             AltMode::DisplayPort(_) => self.update_cable_state(Cable::Dp, entered),

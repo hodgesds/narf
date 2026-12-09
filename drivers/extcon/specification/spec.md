@@ -69,12 +69,18 @@ never touches one (zero `mux` matches in `drivers/usb/typec/ucsi/ucsi.c`).
 under `/sys/devices/virtual/usb_role/` or its parent's `usb_role/`
 directory (`SysfsParent::Deferred` waits for `publish_under`), linked from
 `/sys/class/usb_role`; `usb_roles_init` creates the class directory.
-`UsbRoleSwitch::set_role` / `get_role` follow `usb_role_switch_set_role` /
-`_get_role`: `-EOPNOTSUPP` / `none` once unregistered, a successful set
-caches the role and sends `KOBJ_CHANGE`, get reads the provider's
-`UsbRoleSwitchOps::get` when it has one. The `role` attribute exists only
-with `allow_userspace_control` (Linux's `is_visible`) and parses as
-`role_store` (role names, or a false `kstrtobool` for none).
+`UsbRoleSwitch::set_role` / `get_role` (and the `usb_role_switch_set_role`
+/ `_get_role` free functions) are async and follow Linux's: `-EOPNOTSUPP` /
+`none` once unregistered, a successful set caches the role and sends
+`KOBJ_CHANGE`, get reads the provider's `UsbRoleSwitchOps::get` when it
+has one. Provider `set` / `get` return futures (`UsbRoleFuture`) and may
+sleep; the class awaits them holding `sw->lock`, a `narf_lib::mutex::Mutex`
+(Linux's mutex), and holds no spinlock across them. The `role` attribute
+exists only with `allow_userspace_control` (Linux's `is_visible`), parses
+as `role_store` (role names, or a false `kstrtobool` for none) and waits
+through `narf_filesystem::wait_sync`. Class work (a deferred port role)
+runs through the spawner the port drivers install
+(`install_work_spawner`), in the caller when none is installed.
 `fwnode_usb_role_switch_get` / `usb_role_switch_get` find a switch from a
 firmware node: a `usb-b-connector`'s parent, graph endpoints, then
 `usb-role-switch` references; a described switch that is not registered is
@@ -84,11 +90,15 @@ and OF, software nodes (`software_node_register`, `/sys/kernel/software_nodes`
 with the `software_node` device links) and `fwnode_connection_find_match`.
 `TypecConnector` carries the port's `Fwnode`, `PortDataCaps`, class data
 role (`TypecDataRole`, `typec_set_data_role` semantics: notify and
-`KOBJ_CHANGE` on change) and the port driver's `dr_set`;
-`set_usb_role(UsbRole)` drives the switch its firmware node names, and a
-deferred lookup is completed when the switch registers
-(`typec_class::retry_deferred_role_switches`). `typec::data_role` serves
-`data_role` in Linux's bracketed format with `data_role_store`'s checks.
+`KOBJ_CHANGE` on change) and the port driver's `dr_set` (`DrSetFn`, which
+returns a `DrSetFuture` and may sleep; `request_data_role` is async);
+`set_usb_role(UsbRole)` (async) drives the switch its firmware node names,
+and a deferred lookup is completed, once, when the switch registers
+(`typec_class::retry_deferred_role_switches` starts
+`apply_deferred_role_switches` as class work). `typec::data_role` serves
+`data_role` in Linux's bracketed format with `data_role_store`'s checks,
+waiting for the swap through `wait_sync`. Port driver ops (`dr_set`, the
+role switch, the `TypecMux`) are called with no connector lock held.
 
 ## 4. Invariants
 

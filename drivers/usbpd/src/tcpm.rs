@@ -2997,7 +2997,7 @@ pub(crate) mod tests {
         if port.state() != PortState::AttachedSrc {
             return TestResult::Fail("expected AttachedSrc after Rd attach");
         }
-        crate::sync_typec_connector(&conn, &port);
+        narf_scheduler::block_on_spin(crate::sync_typec_connector(&conn, &port));
         if conn.power_role() != narf_drivers_extcon::typec::PowerRole::Source
             || conn.data_role() != narf_drivers_extcon::typec::DataRole::Host
             || conn.orientation() != narf_drivers_extcon::typec::Orientation::Normal
@@ -3010,7 +3010,7 @@ pub(crate) mod tests {
         if port.state() != PortState::Unattached {
             return TestResult::Fail("expected Unattached after CC open");
         }
-        crate::sync_typec_connector(&conn, &port);
+        narf_scheduler::block_on_spin(crate::sync_typec_connector(&conn, &port));
         if conn.power_role() != narf_drivers_extcon::typec::PowerRole::Dual
             || conn.data_role() != narf_drivers_extcon::typec::DataRole::Dual
             || conn.orientation() != narf_drivers_extcon::typec::Orientation::Unknown

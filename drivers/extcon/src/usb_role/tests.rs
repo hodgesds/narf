@@ -12,11 +12,14 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use core::future::Future;
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, Ordering};
+use core::task::{Context, Poll, Waker};
 
 use narf_filesystem::sysfs::{class_register, get_or_create_child, get_root, Kobject};
 use narf_filesystem::uevent::{UeventAction, UeventEnv, UeventReader};
@@ -54,9 +57,9 @@ impl FakeSwitch {
 }
 
 impl UsbRoleSwitchOps for FakeSwitch {
-    fn set(&self, role: UsbRole) -> Result<(), i64> {
+    fn set(&self, role: UsbRole) -> UsbRoleFuture<'_, Result<(), i64>> {
         self.sets.lock().push(role);
-        match self.fail.load(Ordering::Relaxed) {
+        let result = match self.fail.load(Ordering::Relaxed) {
             0 => {
                 if let Some(hw) = &self.hw {
                     hw.store(role as u8, Ordering::Relaxed);
@@ -64,13 +67,61 @@ impl UsbRoleSwitchOps for FakeSwitch {
                 Ok(())
             }
             e => Err(e),
-        }
+        };
+        Box::pin(core::future::ready(result))
     }
-    fn get(&self) -> Option<UsbRole> {
-        self.hw
+    fn get(&self) -> UsbRoleFuture<'_, Option<UsbRole>> {
+        let role = self
+            .hw
             .as_ref()
-            .map(|hw| UsbRole::from_u8(hw.load(Ordering::Relaxed)))
+            .map(|hw| UsbRole::from_u8(hw.load(Ordering::Relaxed)));
+        Box::pin(core::future::ready(role))
     }
+}
+
+/// A provider whose `set` sleeps until the test opens its gate, as a
+/// provider waiting on hardware does.
+struct GateSwitch {
+    open: AtomicBool,
+    /// Sets that reached the provider.
+    entered: AtomicU32,
+    sets: IrqSafeSpinLock<Vec<UsbRole>>,
+}
+
+impl UsbRoleSwitchOps for GateSwitch {
+    fn set(&self, role: UsbRole) -> UsbRoleFuture<'_, Result<(), i64>> {
+        Box::pin(async move {
+            self.entered.fetch_add(1, Ordering::AcqRel);
+            core::future::poll_fn(|_| {
+                if self.open.load(Ordering::Acquire) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            self.sets.lock().push(role);
+            Ok(())
+        })
+    }
+}
+
+/// Run a class future to completion from the test harness, as the sysfs
+/// attributes do.
+fn wait<F: Future>(f: F) -> F::Output {
+    narf_filesystem::wait_sync(f)
+}
+
+/// Poll `f` once with a waker that does nothing.
+fn poll_once<F: Future>(f: core::pin::Pin<&mut F>) -> Poll<F::Output> {
+    f.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// Work the class handed to its spawner during a smoke.
+static QUEUED: IrqSafeSpinLock<Vec<UsbRoleWork>> = IrqSafeSpinLock::new(Vec::new());
+
+fn queue_work(work: UsbRoleWork) {
+    QUEUED.lock().push(work);
 }
 
 fn reset() {
@@ -344,7 +395,7 @@ fn smoke_usb_role_api_and_change_uevent() -> TestResult {
         ))
         .map_err(|_| "register failed")?;
         let mut events = UeventReader::new();
-        usb_role_switch_set_role(Some(&sw), UsbRole::Host).map_err(|_| "set host failed")?;
+        wait(usb_role_switch_set_role(Some(&sw), UsbRole::Host)).map_err(|_| "set host failed")?;
         let ev = events.drain(8);
         if ev.len() != 1
             || ev[0].action != UeventAction::Change
@@ -357,21 +408,23 @@ fn smoke_usb_role_api_and_change_uevent() -> TestResult {
         if let Some(hw) = &fake.hw {
             hw.store(UsbRole::Device as u8, Ordering::Relaxed);
         }
-        if usb_role_switch_get_role(Some(&sw)) != UsbRole::Device {
+        if wait(usb_role_switch_get_role(Some(&sw))) != UsbRole::Device {
             return Err("get did not read the provider");
         }
         fake.fail.store(EBUSY, Ordering::Relaxed);
-        if sw.set_role(UsbRole::None) != Err(EBUSY) || !events.drain(8).is_empty() {
+        if wait(sw.set_role(UsbRole::None)) != Err(EBUSY) || !events.drain(8).is_empty() {
             return Err("failed set sent a uevent or lost the errno");
         }
         fake.fail.store(0, Ordering::Relaxed);
-        if usb_role_switch_set_role(None, UsbRole::Host).is_err()
-            || usb_role_switch_get_role(None) != UsbRole::None
+        if wait(usb_role_switch_set_role(None, UsbRole::Host)).is_err()
+            || wait(usb_role_switch_get_role(None)) != UsbRole::None
         {
             return Err("NULL switch not a no-op");
         }
         usb_role_switch_unregister(&sw);
-        if sw.set_role(UsbRole::Host) != Err(EOPNOTSUPP) || sw.get_role() != UsbRole::None {
+        if wait(sw.set_role(UsbRole::Host)) != Err(EOPNOTSUPP)
+            || wait(sw.get_role()) != UsbRole::None
+        {
             return Err("unregistered switch still answers");
         }
         if usb_role_switches().iter().any(|s| Arc::ptr_eq(s, &sw)) {
@@ -384,6 +437,65 @@ fn smoke_usb_role_api_and_change_uevent() -> TestResult {
 kernel_test_in!(
     "drivers/extcon/usb_role",
     smoke_usb_role_api_and_change_uevent
+);
+
+/// `sw->lock` is a sleeping lock held across the provider's `set`: while
+/// one set sleeps in the provider, a second set and a get wait for the lock
+/// (pending, not spinning) and reach the provider only after the first
+/// set's uevent.
+fn smoke_usb_role_set_sleeps_under_lock() -> TestResult {
+    reset();
+    let r = (|| {
+        let gate = Arc::new(GateSwitch {
+            open: AtomicBool::new(false),
+            entered: AtomicU32::new(0),
+            sets: IrqSafeSpinLock::new(Vec::new()),
+        });
+        let sw = usb_role_switch_register(UsbRoleSwitchDesc {
+            fwnode: None,
+            allow_userspace_control: false,
+            name: None,
+            parent_name: "gate".to_string(),
+            parent: SysfsParent::Virtual,
+            ops: gate.clone(),
+        })
+        .map_err(|_| "register failed")?;
+        let mut events = UeventReader::new();
+        let mut first = core::pin::pin!(sw.set_role(UsbRole::Host));
+        let mut second = core::pin::pin!(sw.set_role(UsbRole::Device));
+        let mut read = core::pin::pin!(sw.get_role());
+        if poll_once(first.as_mut()).is_ready() || gate.entered.load(Ordering::Acquire) != 1 {
+            return Err("first set did not sleep in the provider");
+        }
+        if poll_once(second.as_mut()).is_ready()
+            || poll_once(read.as_mut()).is_ready()
+            || gate.entered.load(Ordering::Acquire) != 1
+        {
+            return Err("second set or get did not wait for sw->lock");
+        }
+        gate.open.store(true, Ordering::Release);
+        if poll_once(first.as_mut()) != Poll::Ready(Ok(())) {
+            return Err("first set did not finish once the provider woke");
+        }
+        if events.drain(8).len() != 1 {
+            return Err("first set's uevent missing");
+        }
+        if poll_once(second.as_mut()) != Poll::Ready(Ok(())) {
+            return Err("second set did not run after the first");
+        }
+        if poll_once(read.as_mut()) != Poll::Ready(UsbRole::Device) {
+            return Err("get did not run last with the cached role");
+        }
+        if *gate.sets.lock() != vec![UsbRole::Host, UsbRole::Device] {
+            return Err("provider sets out of order");
+        }
+        Ok(())
+    })();
+    finish(r)
+}
+kernel_test_in!(
+    "drivers/extcon/usb_role",
+    smoke_usb_role_set_sleeps_under_lock
 );
 
 // ── firmware-node lookup ─────────────────────────────────────────────
@@ -505,9 +617,11 @@ kernel_test_in!("drivers/extcon/usb_role", smoke_usb_role_fwnode_lookup);
 
 /// A connector's `set_usb_role` finds its switch through its firmware
 /// node; a lookup deferred because the switch is not registered yet is
-/// completed when the switch registers.
+/// completed when the switch registers — as class work handed to the work
+/// spawner, not inside the provider's registration, and once.
 fn smoke_typec_connector_drives_switch() -> TestResult {
     reset();
+    let previous = install_work_spawner(Some(queue_work));
     let r = (|| {
         let sw_node =
             software_node_register("port-sw", None, Vec::new()).map_err(|_| "swnode failed")?;
@@ -520,7 +634,8 @@ fn smoke_typec_connector_drives_switch() -> TestResult {
         let conn = Arc::new(TypecConnector::new("typec-test"));
         conn.set_fwnode(Some(port_node));
         typec_class::typec_register(conn.clone());
-        if conn.set_usb_role(UsbRole::Host) != Err(EPROBE_DEFER) {
+        if wait(conn.set_usb_role(UsbRole::Host)) != Err(EPROBE_DEFER) || !conn.usb_role_deferred()
+        {
             return Err("missing switch did not defer");
         }
         let fake = FakeSwitch::new(false);
@@ -533,23 +648,73 @@ fn smoke_typec_connector_drives_switch() -> TestResult {
             fake.clone(),
         ))
         .map_err(|_| "register failed")?;
-        if fake.sets() != vec![UsbRole::Host] || sw.get_role() != UsbRole::Host {
-            return Err("deferred role not applied at switch registration");
+        if !fake.sets().is_empty() {
+            return Err("deferred role set inside the switch registration");
         }
-        conn.set_usb_role(UsbRole::Device)
-            .map_err(|_| "set device failed")?;
-        conn.set_usb_role(UsbRole::None)
-            .map_err(|_| "set none failed")?;
+        let queued = core::mem::take(&mut *QUEUED.lock());
+        if queued.len() != 1 {
+            return Err("deferred role not handed to the work spawner");
+        }
+        for work in queued {
+            wait(work);
+        }
+        if fake.sets() != vec![UsbRole::Host]
+            || wait(sw.get_role()) != UsbRole::Host
+            || conn.usb_role_deferred()
+        {
+            return Err("deferred role not applied by the class work");
+        }
+        // Claimed once: another run repeats nothing.
+        wait(typec_class::apply_deferred_role_switches());
+        if fake.sets().len() != 1 {
+            return Err("deferred role applied twice");
+        }
+        wait(conn.set_usb_role(UsbRole::Device)).map_err(|_| "set device failed")?;
+        wait(conn.set_usb_role(UsbRole::None)).map_err(|_| "set none failed")?;
         if fake.sets() != vec![UsbRole::Host, UsbRole::Device, UsbRole::None] {
             return Err("connector roles did not reach the switch");
         }
         // A connector without a firmware node has no switch: no-op.
         let bare = TypecConnector::new("bare");
-        if bare.set_usb_role(UsbRole::Host).is_err() {
+        if wait(bare.set_usb_role(UsbRole::Host)).is_err() || bare.usb_role_deferred() {
             return Err("connector without fwnode not a no-op");
+        }
+        // Without a spawner the work runs in the registering caller.
+        install_work_spawner(None);
+        let late_node =
+            software_node_register("late-sw", None, Vec::new()).map_err(|_| "swnode failed")?;
+        let late_port = software_node_register(
+            "port1",
+            None,
+            vec![PropertyEntry::reference(
+                "usb-role-switch",
+                late_node.clone(),
+            )],
+        )
+        .map_err(|_| "swnode failed")?;
+        let late = Arc::new(TypecConnector::new("typec-late"));
+        late.set_fwnode(Some(late_port));
+        typec_class::typec_register(late.clone());
+        if wait(late.set_usb_role(UsbRole::Device)) != Err(EPROBE_DEFER) {
+            return Err("second missing switch did not defer");
+        }
+        let late_fake = FakeSwitch::new(false);
+        usb_role_switch_register(desc(
+            Some("late"),
+            "late",
+            SysfsParent::Virtual,
+            Some(late_node),
+            false,
+            late_fake.clone(),
+        ))
+        .map_err(|_| "register failed")?;
+        if late_fake.sets() != vec![UsbRole::Device] || !QUEUED.lock().is_empty() {
+            return Err("deferred role not applied in the caller without a spawner");
         }
         Ok(())
     })();
+    install_work_spawner(previous);
+    QUEUED.lock().clear();
     finish(r)
 }
 kernel_test_in!(
@@ -597,12 +762,11 @@ fn smoke_typec_data_role_attr() -> TestResult {
         let asked: Arc<IrqSafeSpinLock<Vec<TypecDataRole>>> =
             Arc::new(IrqSafeSpinLock::new(Vec::new()));
         let a = asked.clone();
-        conn.set_dr_set(Some(Arc::new(
-            move |role: TypecDataRole| -> Result<(), i64> {
-                a.lock().push(role);
-                Ok(())
-            },
-        )));
+        conn.set_dr_set(Some(Arc::new(move |role: TypecDataRole| {
+            a.lock().push(role);
+            let ok: crate::typec::DrSetFuture = Box::pin(core::future::ready(Ok(())));
+            ok
+        })));
         if store(b"bogus") != Err(FsError::InvalidData) {
             return Err("bad data role not EINVAL");
         }

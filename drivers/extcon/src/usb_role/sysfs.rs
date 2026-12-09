@@ -107,11 +107,15 @@ pub(super) fn publish(sw: &Arc<UsbRoleSwitch>, parent: Option<&Arc<Kobject>>) {
         kobject_add_writable_attr(
             &node,
             "role",
+            // Both wait on `sw->lock` and the provider, which may sleep:
+            // through wait_sync, which parks the writing task (sysfs calls
+            // these with no lock of its own held).
             move || {
                 // role_show: sprintf(buf, "%s\n", usb_roles[role]).
-                let role = show_sw
-                    .upgrade()
-                    .map_or(super::UsbRole::None, |sw| sw.get_role());
+                let role = match show_sw.upgrade() {
+                    Some(sw) => narf_filesystem::wait_sync(sw.get_role()),
+                    None => super::UsbRole::None,
+                };
                 format!("{}\n", usb_role_string(role))
             },
             move |buf| {
@@ -120,7 +124,7 @@ pub(super) fn publish(sw: &Arc<UsbRoleSwitch>, parent: Option<&Arc<Kobject>>) {
                 let sw = store_sw
                     .upgrade()
                     .ok_or(store_error(narf_lib::errno::EOPNOTSUPP))?;
-                sw.set_role(role).map_err(store_error)
+                narf_filesystem::wait_sync(sw.set_role(role)).map_err(store_error)
             },
         );
     }
