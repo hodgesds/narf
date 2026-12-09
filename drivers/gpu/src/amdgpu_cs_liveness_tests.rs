@@ -17,6 +17,7 @@ impl Submitter for Faults {
         _: &'a VmState,
         _: &'a Submission,
         _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
@@ -207,6 +208,7 @@ fn cs_job_fence_reports_its_engines_signal_time() -> TestResult {
             _: &'a VmState,
             _: &'a Submission,
             _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Unsupported) })
         }

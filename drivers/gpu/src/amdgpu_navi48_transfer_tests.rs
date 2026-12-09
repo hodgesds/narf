@@ -504,6 +504,7 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
             _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async move {
                 assert_ne!(self.lost.progress.load(Ordering::Acquire), u64::MAX);

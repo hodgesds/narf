@@ -547,7 +547,7 @@ struct MappedObject {
 /// Keyed by start address so an overlap check is two neighbour lookups rather
 /// than a scan. Linux keeps the same thing in an interval tree per
 /// `amdgpu_vm`, one per DRM file.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct VmState(alloc::sync::Arc<VmInner>);
 
 /// Shared VM state, retained by a relocation transaction while its file closes.

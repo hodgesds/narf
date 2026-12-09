@@ -14360,17 +14360,24 @@ paths; only the tables differ.
   with WAIT_FOR_SUBMIT, waited up to 5 s then ETIME), `BO_HANDLES` or a
   `bo_list_handle` (not both, EINVAL; unknown list ENOENT), `FENCE`,
   `DEPENDENCIES`/`SCHEDULED_DEPENDENCIES`. In-fences and dependencies are
-  waited for before queueing — the ioctl waits, where Linux's scheduler
-  would hold the job. Out points get the job's `JobFence`
+  attached to the job as scheduler-side dependencies, and the ioctl returns
+  after queueing — where Linux's scheduler would hold the job, one drainer
+  per ring waits for them (5 s at most, then the job fails `TimedOut` and
+  the ring moves on) and emits in queue order. A dependency on an earlier
+  job of the same ring is dropped: the per-ring FIFO already orders it
+  first. Out points get the job's `JobFence`
   (`SyncObjCore::add_point` for a non-zero point, the payload otherwise).
-  Implicit sync (amdgpu_cs_sync_rings / amdgpu_cs_submit): before queueing,
-  the ioctl waits for every unsignalled fence on the reservation of each
-  listed BO and of the user-fence BO, except fences of the open's own
-  address space (`DrmFence::owner` == `VmState::owner`,
+  Implicit sync (amdgpu_cs_sync_rings / amdgpu_cs_submit): the ioctl
+  collects every unsignalled fence on the reservation of each listed BO
+  and of the user-fence BO as scheduler-side dependencies instead of
+  waiting for them, except fences of the open's own address space
+  (`DrmFence::owner` == `VmState::owner`,
   `AMDGPU_SYNC_NE_OWNER`); on `EXPLICIT_SYNC` buffers only KERNEL fences
-  are waited for; the job
+  are collected; the job
   then becomes each of those BOs' WRITE fence. A BO the job does not list
-  gets no fence, as in Linux.
+  gets no fence, as in Linux. The `WAIT_FOR_SUBMIT` timeline wait is the
+  only dependency wait left in the ioctl (5 s cap); kernel fences stay in
+  the ioctl too (5 s cap), as residency, not submission dependencies.
 - `amdgpu_bo_list`: `dispatch(cmd, arg, &BoListTable, &GemState)` is
   `DRM_IOCTL_AMDGPU_BO_LIST` (CREATE / UPDATE / DESTROY, entries read as
   `amdgpu_bo_create_list_entry_array` reads them, > 128 Ki EINVAL, unknown
@@ -14394,7 +14401,12 @@ paths; only the tables differ.
 
 Jobs are named by tickets: the CS handle, opaque to clients, with the ring
 index in its high 32 bits (`Submitter::ring_for` maps an IP/ring to it).
-An address space keeps its last ticket per ring (`VmState::last_jobs`); a
+A ticket is a scheduler sequence, allocated when the job is queued; it is
+NOT the hardware fence sequence the ring writes when the job is emitted.
+Each engine translates a ticket to its hardware fence in `signalled`,
+`wait`, `error`, `retired` and `signal_time`, so a queued job's fence
+answers "not signalled" until the job is emitted and completes. An address
+space keeps its last ticket per ring (`VmState::last_jobs`); a
 deferred free waits for all of them, and GEM_WAIT_IDLE for each.
 Dependencies must name a ring the engine serves and a handle of that ring.
 A `FENCE` chunk (`Submission::user_fence`: handle, offset) names a
@@ -14404,8 +14416,16 @@ there by the CPU when a fence read retires the job (`GemMapping` retains
 the exact placement through `defer_until`), never replacing a newer handle of the same ring.
 
 Timeouts (`amdgpu_ring_watch`): `Submitter::submit` takes the submitting
-context's `amdgpu_ctx::Health`. A `RingWatch` per ring follows its jobs;
-the front job's timeout (`JOB_TIMEOUT_NS`, amdgpu's 2 s lockup default)
+context's `amdgpu_ctx::Health` and the job's scheduler-side dependencies,
+queues the job on its ring's per-ring FIFO, and returns its ticket at
+once. One drainer per ring waits for the dependencies (5 s at most, then
+the job fails `TimedOut`), then emits in queue order; the admission
+permit is held only around each emit attempt, never across a throttle
+wait. A job that fails before emission never retires and reports its
+error through `WAIT_CS`. A `RingWatch` per ring follows its jobs; a
+ticket is reserved at queue time and published with its hardware fence
+at emission, so two jobs queued before either emits never share a ticket.
+The front job's timeout (`JOB_TIMEOUT_NS`, amdgpu's 2 s lockup default)
 counts from when it reached the front, and past it the ring is hung: that
 job's `Submitter::error` is `TimedOut` and its context guilty. The ring
 refuses new jobs (`Canceled`) and freezes memory retirement. Later jobs in
@@ -14700,7 +14720,10 @@ per entity. The last IB's entity is the leader, as Linux
 `amdgpu_cs_p1_ib`/`amdgpu_cs_job_idx` specify. Generic CS invokes
 `Submitter::validate_submission` before dependency waits or BO placement;
 Navi4 refuses unknown routes, oversized groups and SDMA/media mixed gangs.
-The actual native submission repeats validation. DRM version and
+A gang spans two rings and its two tickets must be emitted atomically in
+reservation order on both rings, which the per-ring FIFO cannot express:
+gangs bypass queueing and wait for their dependencies synchronously in
+`submit`, as the ioctl used to. The actual native submission repeats validation. DRM version and
 ACCEL_WORKING remain unchanged; this is not a Mesa acceptance indication.
 
 Under OWNER, `Queues::prepare_gang([Job; 2])` validates both GC12 frames

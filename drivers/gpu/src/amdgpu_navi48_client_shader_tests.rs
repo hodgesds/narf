@@ -71,6 +71,7 @@ impl Submitter for Model {
         space: &'a vm::VmState,
         submission: &'a Submission,
         _health: &'a Arc<amdgpu_ctx::Health>,
+        _: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async move {
             let ib = submission.ibs[0];

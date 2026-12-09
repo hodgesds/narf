@@ -5,6 +5,12 @@
 //! API completion and physical retirement are separate on the native RDNA2
 //! queues. Only observed writebacks can retire memory; reset/loss errors
 //! wake clients while every unconfirmed resource remains quarantined.
+//!
+//! A job queued behind its dependencies has a scheduler ticket but no
+//! hardware fence yet: it can neither complete nor hang a ring until the
+//! drainer publishes it, and a job that fails before emission never
+//! retires (its ticket may pass the ring's completion watermark, but it
+//! never ran).
 use super::{ring_index, RING_IDS};
 use crate::amdgpu_ctx::Health;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
@@ -18,12 +24,20 @@ const SIGNAL_TIMES: usize = 256; // linux: n/a (NARF bound on recorded fence tim
 pub(super) struct Jobs {
     epoch: u64,
     completed: [u32; RING_IDS],
+    /// The highest scheduler ticket observed complete per ring id. Rings
+    /// complete in scheduler order, so a ticket at or below the watermark
+    /// is done even after it left `pending`.
+    done_ticket: [u32; RING_IDS],
     pub terminal: Option<FsError>,
-    /// (ticket, context health, VMID the job ran in; 0 when not recorded).
-    pending: Vec<(u64, Arc<Health>, u8)>,
+    /// (scheduler ticket, hardware fence once emitted — `None` while the
+    /// job is queued — context health, VMID the job ran in; 0 when not
+    /// recorded).
+    pending: Vec<(u64, Option<u64>, Arc<Health>, u8)>,
     /// Jobs a recovery failed while the submitter carried on, with their
-    /// error, kept after they retire. Bounded: the oldest entries go first.
-    failed: Vec<(u64, FsError)>,
+    /// hardware fence (`None` for a job that failed before emission, which
+    /// never ran) and their error, kept after they retire. Bounded: the
+    /// oldest entries go first.
+    failed: Vec<(u64, Option<u64>, FsError)>,
     /// Sequences a VCN engine reset force-completed, per ring id: after
     /// the first, up to the second (`cancel`). They end with `-ECANCELED`.
     cancelled: Vec<(usize, u32, u32)>,
@@ -348,12 +362,45 @@ mod tests {
         "drivers/gpu/amdgpu/fence-time",
         rdna2_jobs_record_their_signal_time
     );
+    /// A queued job has no hardware fence: it neither retires nor blames
+    /// a timeout, however far the ring's completions advance; publishing
+    /// it makes it a normal job, and a job that fails before emission
+    /// reports its error without retiring.
+    fn rdna2_queued_jobs_wait_for_publication() -> TestResult {
+        let mut jobs = Jobs::new(9);
+        let (queued, running) = (ticket(9, 0, 3), ticket(9, 0, 4));
+        jobs.queued(queued, &Arc::new(Health::default()));
+        jobs.emitted(running, &Arc::default());
+        let mut completed = [0; RING_IDS];
+        completed[0] = u32::MAX;
+        jobs.observe(completed);
+        if !jobs.retired(running) || jobs.retired(queued) || jobs.oldest(0).is_some() {
+            return TestResult::Fail("a queued job retired or was blamed for a timeout");
+        }
+        jobs.published(queued, ticket(9, 0, 7), 0);
+        jobs.observe(completed);
+        if !jobs.retired(queued) || jobs.error(queued).is_some() {
+            return TestResult::Fail("a published job did not complete");
+        }
+        let failed = ticket(9, 0, 5);
+        jobs.queued(failed, &Arc::default());
+        jobs.fail_queued(failed, FsError::TimedOut);
+        if jobs.error(failed) != Some(FsError::TimedOut) || jobs.retired(failed) {
+            return TestResult::Fail("a failed queued job kept no error or retired");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/fence-errors",
+        rdna2_queued_jobs_wait_for_publication
+    );
 }
 impl Jobs {
     pub fn new(epoch: u64) -> Self {
         Self {
             epoch,
             completed: [0; RING_IDS],
+            done_ticket: [0; RING_IDS],
             terminal: None,
             pending: Vec::new(),
             failed: Vec::new(),
@@ -362,13 +409,50 @@ impl Jobs {
             signalled_at: VecDeque::new(),
         }
     }
+    /// Whether the job's hardware fence passed (or an older scheduler
+    /// ticket's completion already subsumed it: rings complete in
+    /// scheduler order, so the watermark answers for jobs that already
+    /// left `pending`). A queued job has no hardware fence and never
+    /// retires; a job that failed before emission never retires either,
+    /// however far the watermark advanced past its ticket; a ticket of
+    /// another epoch never retires here.
     pub fn retired(&self, ticket: u64) -> bool {
         let ring = (ticket >> 32) as u32;
-        ring & !15 == ring_index(self.epoch, 0)
-            && self
-                .completed
-                .get((ring & 15) as usize)
-                .is_some_and(|&done| crate::amdgpu_fence_navi22::signaled(done, ticket as u32))
+        if ring & !15 != ring_index(self.epoch, 0) {
+            return false;
+        }
+        if self
+            .failed
+            .iter()
+            .find(|(t, _, _)| *t == ticket)
+            .is_some_and(|(_, hw, _)| hw.is_none())
+        {
+            return false;
+        }
+        if self
+            .pending
+            .iter()
+            .find(|(t, _, _, _)| *t == ticket)
+            .is_some_and(|(_, hw, _, _)| hw.is_none())
+        {
+            return false;
+        }
+        let id = (ring & 15) as usize;
+        if (ticket as u32).wrapping_sub(self.done_ticket[id]) as i32 <= 0 {
+            return true;
+        }
+        self.hw(ticket).is_some_and(|hw| {
+            self.completed
+                .get(id)
+                .is_some_and(|&done| crate::amdgpu_fence_navi22::signaled(done, hw as u32))
+        })
+    }
+    /// The hardware fence of a queued-or-running job, if it was emitted.
+    pub fn hw(&self, ticket: u64) -> Option<u64> {
+        self.pending
+            .iter()
+            .find(|(t, _, _, _)| *t == ticket)
+            .and_then(|(_, hw, _, _)| *hw)
     }
     /// Each ring's last observed completed sequence: the per-ring fence
     /// cache. Readers use it without touching the device; only a sample
@@ -418,18 +502,31 @@ impl Jobs {
         self.completed = completed;
         let epoch = self.epoch;
         // amdgpu_fence_process: every job this sample completes signals now.
+        // Queued jobs have no hardware fence yet and never complete here.
         let now = narf_time::wall::monotonic_ns().max(1);
-        let signalled_at = &mut self.signalled_at;
-        self.pending.retain(|(ticket, _, _)| {
-            let done = super::job_done(epoch, completed, *ticket);
-            if done {
-                if signalled_at.len() == SIGNAL_TIMES {
-                    signalled_at.pop_front();
-                }
-                signalled_at.push_back((*ticket, now));
+        let done: Vec<(u64, u64)> = self
+            .pending
+            .iter()
+            .filter_map(|(ticket, hw, _, _)| match hw {
+                Some(hw) if super::job_done(epoch, completed, *hw) => Some((*ticket, *hw)),
+                _ => None,
+            })
+            .collect();
+        for (ticket, hw) in &done {
+            let id = ring_id(*ticket);
+            self.done_ticket[id] = *ticket as u32;
+            // A job whose fence was force-completed by an engine reset
+            // keeps its error after its hardware ticket is forgotten.
+            if self.cancelled.iter().any(|&r| forced(epoch, r, *hw)) {
+                self.fail(*ticket, FsError::Canceled);
             }
-            !done
-        });
+            if self.signalled_at.len() == SIGNAL_TIMES {
+                self.signalled_at.pop_front();
+            }
+            self.signalled_at.push_back((*ticket, now));
+        }
+        self.pending
+            .retain(|(ticket, _, _, _)| !done.iter().any(|(t, _)| t == ticket));
     }
     pub fn emitted(&mut self, ticket: u64, health: &Arc<Health>) {
         self.emitted_on(ticket, health, 0);
@@ -440,21 +537,49 @@ impl Jobs {
         if self.terminal.is_some() {
             health.mark_canceled();
         }
-        self.pending.push((ticket, health.clone(), vmid));
+        self.pending
+            .push((ticket, Some(ticket), health.clone(), vmid));
     }
-    /// The oldest unfinished job on `ring` (the one a timeout blames) and
-    /// its VMID.
+    /// A job queued behind its dependencies, before its hardware fence
+    /// exists: its scheduler ticket is already handed out, so waiters and
+    /// the hang detector must find it, but nothing may treat it as running.
+    pub fn queued(&mut self, ticket: u64, health: &Arc<Health>) {
+        self.pending.push((ticket, None, health.clone(), 0));
+    }
+    /// The queued job was emitted with hardware fence `hw` on VMID `vmid`.
+    pub fn published(&mut self, ticket: u64, hw: u64, vmid: u8) {
+        if let Some(entry) = self.pending.iter_mut().find(|(t, _, _, _)| *t == ticket) {
+            entry.1 = Some(hw);
+            entry.3 = vmid;
+        }
+    }
+    /// A queued job failed before emission (its dependencies never
+    /// signalled, or its context died): record the error and drop the
+    /// ledger entry, so no later sample treats it as a running job. The
+    /// entry keeps no hardware fence, so it never retires — but note the
+    /// bound: once `FAILED_KEPT` later failures evict it, the watermark
+    /// may retire it, and a user-fence hold still deferred for it would
+    /// then be written. That needs a failed job with a user fence followed
+    /// by that many later failures; the client already knows it failed
+    /// from `WAIT_CS`.
+    pub fn fail_queued(&mut self, ticket: u64, error: FsError) {
+        self.pending.retain(|(t, _, _, _)| *t != ticket);
+        self.fail(ticket, error);
+    }
+    /// The oldest unfinished RUNNING job on `ring` (the one a timeout
+    /// blames) and its VMID. Queued jobs have no hardware fence and cannot
+    /// hang a ring.
     pub fn oldest(&self, ring: usize) -> Option<(u64, u8)> {
         self.pending
             .iter()
-            .find(|(ticket, _, _)| ring_id(*ticket) == ring)
-            .map(|(ticket, _, vmid)| (*ticket, *vmid))
+            .find(|(ticket, hw, _, _)| hw.is_some() && ring_id(*ticket) == ring)
+            .map(|(ticket, _, _, vmid)| (*ticket, *vmid))
     }
     /// A recovery freed the ring that `ticket`'s job stalled: that job fails
     /// with its context guilty (`TimedOut`), and nothing else does. The ring
     /// and every other job carry on.
     pub fn recovered(&mut self, ticket: u64) {
-        if let Some((_, health, _)) = self.pending.iter().find(|(t, _, _)| *t == ticket) {
+        if let Some((_, _, health, _)) = self.pending.iter().find(|(t, _, _, _)| *t == ticket) {
             health.mark_guilty();
         }
         self.fail(ticket, FsError::TimedOut);
@@ -469,7 +594,7 @@ impl Jobs {
         let behind: Vec<u64> = self
             .pending
             .iter()
-            .map(|(t, _, _)| *t)
+            .map(|(t, _, _, _)| *t)
             .filter(|t| *t != ticket && ring_id(*t) == ring)
             .collect();
         for t in behind {
@@ -480,13 +605,15 @@ impl Jobs {
         if self.failed.len() == FAILED_KEPT {
             self.failed.remove(0);
         }
-        self.failed.push((ticket, error));
+        // The hardware fence the job ran with, if any: a job that failed
+        // before emission has none, and must never retire.
+        self.failed.push((ticket, self.hw(ticket), error));
     }
     pub fn finish(&mut self, error: FsError) {
         if self.terminal.is_none() || error == FsError::NoDevice {
             self.terminal = Some(error);
         }
-        for (_, health, _) in &self.pending {
+        for (_, _, health, _) in &self.pending {
             health.mark_canceled();
         }
     }
@@ -498,7 +625,11 @@ impl Jobs {
     }
     /// The oldest pending job of ring `ring` timed out (`-ETIME`).
     fn mark_guilty(&mut self, ring: usize) {
-        if let Some((_, health, _)) = self.pending.iter().find(|(t, _, _)| ring_id(*t) == ring) {
+        if let Some((_, _, health, _)) = self
+            .pending
+            .iter()
+            .find(|(t, hw, _, _)| hw.is_some() && ring_id(*t) == ring)
+        {
             health.mark_guilty();
         }
     }
@@ -509,9 +640,11 @@ impl Jobs {
     /// submissions fail (`drm_sched_entity_error`); no context is guilty.
     pub fn cancel(&mut self, ring: usize, after: u32, upto: u32) {
         let epoch = self.epoch;
-        for (ticket, health, _) in &self.pending {
-            if forced(epoch, (ring, after, upto), *ticket) {
-                health.mark_canceled();
+        for (_ticket, hw, health, _) in &self.pending {
+            if let Some(hw) = hw {
+                if forced(epoch, (ring, after, upto), *hw) {
+                    health.mark_canceled();
+                }
             }
         }
         self.cancelled.push((ring, after, upto));
@@ -521,10 +654,14 @@ impl Jobs {
     /// `drm_sched_suspend_timeout`). The job stays outstanding and reports
     /// `-ETIME` once its fence lands; its context's next submission fails.
     pub fn time_out(&mut self, ring: usize) {
-        if let Some((ticket, health, _)) = self.pending.iter().find(|(t, _, _)| ring_id(*t) == ring)
-        {
+        let found = self
+            .pending
+            .iter()
+            .find(|(t, hw, _, _)| hw.is_some() && ring_id(*t) == ring)
+            .map(|(ticket, _, health, _)| (*ticket, health.clone()));
+        if let Some((ticket, health)) = found {
             health.mark_guilty();
-            self.timed_out.push(*ticket);
+            self.timed_out.push(ticket);
         }
     }
     /// When job `ticket` was seen complete (`Submitter::signal_time`).
@@ -536,12 +673,17 @@ impl Jobs {
             .map(|&(_, at)| at)
     }
     pub fn error(&self, ticket: u64) -> Option<FsError> {
-        if let Some(&(_, error)) = self.failed.iter().find(|(t, _)| *t == ticket) {
+        if let Some(&(_, _, error)) = self.failed.iter().find(|(t, _, _)| *t == ticket) {
             return Some(error);
         }
         let epoch = self.epoch;
-        if self.cancelled.iter().any(|&r| forced(epoch, r, ticket)) {
-            return Some(FsError::Canceled);
+        // A force-completed job's error survives its retirement: `observe`
+        // backstops it into `failed` when it pops, and a job still pending
+        // answers from its hardware fence here.
+        if let Some(hw) = self.hw(ticket) {
+            if self.cancelled.iter().any(|&r| forced(epoch, r, hw)) {
+                return Some(FsError::Canceled);
+            }
         }
         if self.retired(ticket) {
             return self
@@ -553,8 +695,8 @@ impl Jobs {
             if error == FsError::Canceled {
                 self.pending
                     .iter()
-                    .find(|(t, _, _)| *t == ticket)
-                    .and_then(|(_, h, _)| h.error())
+                    .find(|(t, _, _, _)| *t == ticket)
+                    .and_then(|(_, _, h, _)| h.error())
                     .unwrap_or(error)
             } else {
                 error

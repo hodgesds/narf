@@ -76,8 +76,11 @@
 //! 5 s, -ETIME), a dependency on a job its context's ring never emitted
 //! -EINVAL.
 //!
-//! LINUX-GAP: Linux's scheduler holds the job until its dependencies signal
-//! and the ioctl returns at once; here the ioctl waits before queueing.
+//! The ioctl no longer waits for a submission's dependencies: in-syncobj
+//! fences, legacy `DEPENDENCIES` and implicit sync on listed BOs travel
+//! with the job as scheduler-side dependencies ([`Submitter::submit`]),
+//! and the job is emitted once they signal. Only the `WAIT_FOR_SUBMIT`
+//! timeline wait (5 s cap) and the kernel-fence waits stay in the ioctl.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -529,10 +532,20 @@ pub fn parse(
 ///
 /// Jobs are named by tickets: opaque to clients (the CS handle), with the
 /// ring index in the high 32 bits, so tickets of different rings are never
-/// compared.
+/// compared. A ticket is a scheduler sequence, allocated when the job is
+/// queued; it is NOT the hardware fence sequence the ring writes when the
+/// job is emitted. The engine translates a ticket to its hardware fence
+/// in [`signalled`](Self::signalled), [`wait`](Self::wait),
+/// [`error`](Self::error), [`retired`](Self::retired) and
+/// [`signal_time`](Self::signal_time), so a queued job's fence answers
+/// "not signalled" until the job is emitted and completes.
 pub trait Submitter: Send + Sync {
-    /// Queue `submission` in the address space `vm`; returns its sequence,
-    /// which `AMDGPU_CS` hands back as the fence handle.
+    /// Queue `submission` behind `deps` in the address space `vm` and
+    /// return its ticket at once — without waiting for the dependencies
+    /// or the ring — as the fence handle `AMDGPU_CS` hands back. The job
+    /// is emitted once its dependencies signal and its ring's throttle
+    /// allows; the engine runs one drainer per ring, in queue order, so a
+    /// job never overtakes an earlier job of its ring.
     ///
     /// The job reports a hang or its cancellation to `health`, its
     /// context's.
@@ -541,6 +554,7 @@ pub trait Submitter: Send + Sync {
         vm: &'a VmState,
         submission: &'a Submission,
         health: &'a Arc<crate::amdgpu_ctx::Health>,
+        deps: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>>;
     /// Refuse unsupported entity combinations before dependency waits or BO
     /// placement changes; actual submission rechecks its live admission.
@@ -643,6 +657,129 @@ pub(crate) fn submitter(card: u32) -> Option<Arc<dyn Submitter>> {
         .iter()
         .find(|(c, _)| *c == card)
         .map(|(_, s)| s.clone())
+}
+
+/// One job waiting for its ring: the validated submission, the address
+/// space it runs in (retained so the space cannot die under a queued job),
+/// its context's health, its scheduler-side dependencies, and the ticket
+/// `AMDGPU_CS` already handed back for it.
+pub(crate) struct QueuedJob {
+    pub vm: VmState,
+    pub submission: Submission,
+    pub health: Arc<crate::amdgpu_ctx::Health>,
+    pub deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+    pub ticket: u64,
+}
+impl core::fmt::Debug for QueuedJob {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("QueuedJob")
+            .field("ticket", &self.ticket)
+            .field("ctx_id", &self.submission.ctx_id)
+            .field("ibs", &self.submission.ibs.len())
+            .field("deps", &self.deps.len())
+            .finish()
+    }
+}
+
+/// A ring's scheduler queue (Linux `drm_sched` in miniature): jobs wait
+/// here for their dependencies and their ring's throttle instead of in the
+/// ioctl, so the submitting CPU overlaps the GPU instead of serializing
+/// behind it once per frame. One drainer serves a queue; [`push`](Self::push)
+/// says whether the caller must spawn it, and the drainer stands down
+/// through [`stand_down`](Self::stand_down) only when the queue is
+/// provably empty, so a job enqueued between the last pop and the stand-down
+/// is never left without a drainer.
+#[derive(Debug)]
+pub(crate) struct SubmitQueue {
+    jobs: IrqSafeSpinLock<alloc::collections::VecDeque<QueuedJob>>,
+    draining: core::sync::atomic::AtomicBool,
+}
+impl SubmitQueue {
+    pub(crate) const fn new() -> Self {
+        Self {
+            jobs: IrqSafeSpinLock::new(alloc::collections::VecDeque::new()),
+            draining: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    /// Push `job` on the ring's FIFO; true when no drainer is serving the
+    /// queue and the caller must spawn one.
+    pub(crate) fn push(&self, job: QueuedJob) -> bool {
+        let mut jobs = self.jobs.lock();
+        jobs.push_back(job);
+        !self
+            .draining
+            .swap(true, core::sync::atomic::Ordering::AcqRel)
+    }
+    /// Pop the head job, if any.
+    pub(crate) fn pop(&self) -> Option<QueuedJob> {
+        self.jobs.lock().pop_front()
+    }
+    /// Stand the drainer down; true only when the queue is empty under the
+    /// lock. A non-empty queue keeps the drainer, which loops back to pop.
+    pub(crate) fn stand_down(&self) -> bool {
+        let jobs = self.jobs.lock();
+        if jobs.is_empty() {
+            self.draining
+                .store(false, core::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Bound on waiting for a queued job's scheduler-side dependencies before
+/// failing it with `TimedOut`. The ioctl's other waits cap at 5 s, and an
+/// unbounded head would stall its whole ring; Linux's scheduler job timeout
+/// bounds the same wait.
+const DEP_WAIT_NS: u64 = 5_000_000_000;
+
+/// Wait until every dependency in `deps` signals, polling at 100 µs.
+/// `TimedOut` past `deadline_ns`, `NoDevice` when the card's placement is
+/// lost (terminal recovery), so a drainer never parks on a dead card or a
+/// fence that never signals. A signalled-with-error fence still unblocks
+/// the dependent, as in Linux: the error belongs to the failed job, whose
+/// own fence reports it.
+pub(crate) async fn wait_deps(
+    card: u32,
+    deps: &[Arc<dyn narf_filesystem::DrmFence>],
+    deadline_ns: u64,
+) -> Result<(), FsError> {
+    loop {
+        if deps.iter().all(|f| f.is_signalled()) {
+            return Ok(());
+        }
+        crate::amdgpu_gem::ensure_placement_live(card)?;
+        if narf_time::monotonic_ns() >= deadline_ns {
+            return Err(FsError::TimedOut);
+        }
+        narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+    }
+}
+
+/// The deadline a ring's drainer waits for one queued job's dependencies.
+pub(crate) fn dep_deadline() -> u64 {
+    narf_time::monotonic_ns().saturating_add(DEP_WAIT_NS)
+}
+
+/// Drop dependencies the per-ring FIFO already orders: a fence of the same
+/// (card, ring) context with an older sequence than `ticket` was queued
+/// ahead of this job on the same ring, so the ring runs it first without
+/// waiting (`DrmFence::context`/`seqno` document the same elision; Linux's
+/// scheduler orders one entity's jobs the same way). Anything else —
+/// another ring, another card, another recovery epoch — still waits.
+pub(crate) fn elide_ordered_deps(
+    card: u32,
+    ticket: u64,
+    deps: Vec<Arc<dyn narf_filesystem::DrmFence>>,
+) -> Vec<Arc<dyn narf_filesystem::DrmFence>> {
+    let context = u64::from(card) << 32 | (ticket >> 32);
+    deps.into_iter()
+        .filter(|f| {
+            !(f.context() == Some(context)
+                && (ticket as u32).wrapping_sub(f.seqno() as u32) as i32 > 0)
+        })
+        .collect()
 }
 
 /// The last ticket each (card, ring) handed out — `centity->sequence - 1`,
@@ -1156,20 +1293,22 @@ pub async fn dispatch_async(
         }
         None => None,
     };
+    // Scheduler-side dependencies (Linux `amdgpu_cs` + `drm_sched`): the
+    // ioctl no longer waits for full GPU completion of the legacy
+    // dependencies, the in-syncobj fences, or the implicit sync below
+    // before queueing — that serialized the submitting CPU behind the GPU
+    // once per frame. The fences travel with the job; its ring's drainer
+    // emits it once they signal. A dependency whose job already failed
+    // does not refuse the submission: its fence signals (with the error on
+    // the failed job's own fence), and the dependent runs, as in Linux.
+    // Only the WAIT_FOR_SUBMIT timeline wait above (5 s cap) and the
+    // kernel-fence waits below stay in the ioctl.
+    let mut deps: Vec<Arc<dyn narf_filesystem::DrmFence>> = Vec::new();
     for job in after {
-        while !job.engine.signalled(job.seq) {
-            crate::amdgpu_gem::ensure_placement_live(card)?;
-            nap().await;
-        }
-        if let Some(error) = job.engine.error(job.seq) {
-            return Err(error);
-        }
+        deps.push(job as Arc<dyn narf_filesystem::DrmFence>);
     }
     for fence in waits {
-        while !fence.is_signalled() {
-            crate::amdgpu_gem::ensure_placement_live(card)?;
-            nap().await;
-        }
+        deps.extend(crate::drm::syncobj::to_drm_leaves(&fence));
     }
     // amdgpu_cs_sync_rings: implicit sync on each locked buffer's
     // reservation — the listed BOs and the user fence BO — skipping fences
@@ -1199,7 +1338,10 @@ pub async fn dispatch_async(
                 nap().await;
             }
         }
-        // An EXPLICIT_SYNC buffer still waits for kernel work on it.
+        // An EXPLICIT_SYNC buffer still waits for kernel work on it, as
+        // above (the kernel loop already settled those fences); a
+        // Bookkeep fence instead becomes a scheduler-side dependency of
+        // this job, waited for by its ring's drainer rather than here.
         let usage = if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_EXPLICIT_SYNC) != 0 {
             narf_filesystem::dma_buf::DmaResvUsage::Kernel
         } else {
@@ -1210,9 +1352,13 @@ pub async fn dispatch_async(
             if fence.owner() == Some(own) {
                 continue;
             }
-            while !fence.is_signalled() {
-                crate::amdgpu_gem::ensure_placement_live(card)?;
-                nap().await;
+            if usage == narf_filesystem::dma_buf::DmaResvUsage::Kernel {
+                while !fence.is_signalled() {
+                    crate::amdgpu_gem::ensure_placement_live(card)?;
+                    nap().await;
+                }
+            } else {
+                deps.push(fence);
             }
         }
     }
@@ -1228,8 +1374,8 @@ pub async fn dispatch_async(
         }
     }
     // Includes queue publication, note_job and reservation-fence attachment;
-    // a relocator must never miss a job between those operations. Dependencies
-    // are awaited first so other submissions can satisfy them.
+    // a relocator must never miss a job between those operations. The
+    // dependencies travel with the job now; the drainer waits for them.
     let _placement = crate::amdgpu_gem::lock_placement_live(card).await?;
     // A cancelled relocation can leave kernel DMA alive after releasing the
     // card gate. Re-sample move fences after admission, including BOs omitted
@@ -1273,7 +1419,9 @@ pub async fn dispatch_async(
             .await?;
         }
     }
-    let seq = engine.submit(vm, &submission, &health).await?;
+    // Queue the job behind its scheduler-side dependencies and return its
+    // ticket at once; the ring's drainer emits it once they signal.
+    let seq = engine.submit(vm, &submission, &health, &deps).await?;
     note_issued(card, seq);
     // What this space drops from now on waits for this job.
     vm.note_job(seq);

@@ -14207,6 +14207,8 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
     struct Fake {
         completed: AtomicU64,
         seen: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u32, Option<u64>)>>,
+        /// The dependency contexts of the last submitted job.
+        deps: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<Option<u64>>>,
         /// The last job's context health, and a job that "hung".
         health:
             narf_lib::sync::IrqSafeSpinLock<Option<alloc::sync::Arc<crate::amdgpu_ctx::Health>>>,
@@ -14218,10 +14220,12 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
             vm: &'a VmState,
             s: &'a crate::amdgpu_cs::Submission,
             health: &'a alloc::sync::Arc<crate::amdgpu_ctx::Health>,
+            deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>>
         {
             Box::pin(async move {
                 *self.health.lock() = Some(health.clone());
+                *self.deps.lock() = deps.iter().map(|d| d.context()).collect();
                 let mut seen = self.seen.lock();
                 seen.push((s.ibs[0].va_start, s.ibs[0].length_dw, vm.root_pde()));
                 Ok(seen.len() as u64)
@@ -14380,6 +14384,7 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
     let fake = alloc::sync::Arc::new(Fake {
         completed: AtomicU64::new(0),
         seen: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+        deps: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
         health: narf_lib::sync::IrqSafeSpinLock::new(None),
         hung: AtomicU64::new(0),
     });
@@ -14522,6 +14527,56 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         if run(cs_cmd, &mut c.req).is_err() {
             return Some("CS with a BO list");
         }
+        // Scheduler-side dependencies: a CS that lists a buffer carrying
+        // another owner's unsignalled fence and names an unsignalled
+        // in-syncobj fence returns at once, with both fences travelling
+        // with the job — the ioctl no longer waits for full GPU
+        // completion of either before queueing.
+        let pending_h = {
+            let mut t = syncobjs.lock();
+            t.create_with_fence(crate::drm::syncobj::BinaryFence::new())
+                .unwrap_or(0)
+        };
+        struct Foreign;
+        impl narf_filesystem::DrmFence for Foreign {
+            fn is_signalled(&self) -> bool {
+                false
+            }
+            fn wait(&self, _: u64) -> bool {
+                false
+            }
+            fn context(&self) -> Option<u64> {
+                Some(0xdead)
+            }
+        }
+        gem.object(handle)?.dma_buf().resv.add_fence(
+            alloc::sync::Arc::new(Foreign),
+            narf_filesystem::dma_buf::DmaResvUsage::Bookkeep,
+        );
+        let (_keep, listed) = list(handle);
+        let mut c = cs_with(&[
+            (u::AMDGPU_CHUNK_ID_BO_HANDLES, listed),
+            (u::AMDGPU_CHUNK_ID_SYNCOBJ_IN, alloc::vec![pending_h]),
+        ]);
+        {
+            let mut job = core::pin::pin!(dispatch_async(
+                card,
+                cs_cmd,
+                c.req.as_mut_ptr() as usize,
+                &cs_open,
+            ));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            if !matches!(
+                core::future::Future::poll(job.as_mut(), &mut cx),
+                core::task::Poll::Ready(Ok(_))
+            ) {
+                return Some("a CS with unsignalled dependencies returns at once");
+            }
+        }
+        let got = fake.deps.lock().clone();
+        if got.len() != 2 || !got.contains(&Some(0xdead)) {
+            return Some("both unsignalled fences travel with the job");
+        }
         let (_keep, bad) = list(handle + 7);
         let mut c = cs_with(&[(u::AMDGPU_CHUNK_ID_BO_HANDLES, bad)]);
         if run(cs_cmd, &mut c.req) != Err(FsError::NotFound) {
@@ -14622,8 +14677,11 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
         {
             return Some("the job is the buffer's writer");
         }
-        // Another context's fence on the buffer holds the next listing job
-        // back; the ring's own unfinished job does not.
+        // Another context's fence on the buffer travels with the next
+        // listing job as a scheduler-side dependency: the ioctl returns
+        // at once instead of waiting for the other writer, and the job
+        // is queued behind its fence (the ring's drainer waits for it).
+        // The ring's own unfinished job does not hold it back.
         struct Gate(core::sync::atomic::AtomicBool);
         impl narf_filesystem::DrmFence for Gate {
             fn is_signalled(&self) -> bool {
@@ -14648,21 +14706,21 @@ fn smoke_amdgpu_cs_submits_through_a_card_submitter() -> TestResult {
                 &cs_open,
             ));
             let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-            if core::future::Future::poll(job.as_mut(), &mut cx).is_ready()
-                || fake.seen.lock().len() != seen
-            {
-                return Some("a job ran before the buffer's other writer");
+            if !matches!(
+                core::future::Future::poll(job.as_mut(), &mut cx),
+                core::task::Poll::Ready(Ok(_))
+            ) {
+                return Some("a job with an unsignalled reservation fence returns at once");
             }
-            // GEM_WAIT_IDLE sees the pending writer too.
+            if fake.seen.lock().len() != seen + 1 || !fake.deps.lock().contains(&Some(0xdead)) {
+                return Some("the other writer travels with the queued job");
+            }
+            // GEM_WAIT_IDLE still sees the pending writer.
             let mut w = idle_req(handle);
             if run(idle_cmd, &mut w).is_err()
                 || u32::from_le_bytes(w[0..4].try_into().unwrap()) != 1
             {
                 return Some("GEM_WAIT_IDLE with a pending reservation fence");
-            }
-            gate.0.store(true, Ordering::SeqCst);
-            if narf_scheduler::block_on_spin(job).is_err() || fake.seen.lock().len() != seen + 1 {
-                return Some("the job after the other writer signalled");
             }
         }
         // EXPLICIT_SYNC buffers skip the wait.
@@ -16331,6 +16389,7 @@ fn smoke_amdgpu_info_available_rings_follow_the_submitter() -> TestResult {
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
             _: &'a alloc::sync::Arc<crate::amdgpu_ctx::Health>,
+            _: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
         ) -> core::pin::Pin<Box<dyn core::future::Future<Output = Result<u64, FsError>> + Send + 'a>>
         {
             Box::pin(async { Err(FsError::Unsupported) })

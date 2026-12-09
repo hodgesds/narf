@@ -26,6 +26,7 @@ impl Engine for Routes {
         _: &'a crate::amdgpu_vm::VmState,
         _: &'a Submission,
         _: &'a Arc<Health>,
+        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
@@ -207,8 +208,9 @@ fn navi4_gang_reset_remembers_completed_leader_errors_and_never_replays_peer() -
     let mut tickets = [0; 2];
     for i in 0..2 {
         watches[i].reserve_errors(2).unwrap();
-        watches[i].reserve_submission().unwrap();
-        tickets[i] = (i as u64) << 32 | u64::from(watches[i].submitted(1, job, health.clone(), 0));
+        let ticket = watches[i].reserve().unwrap();
+        tickets[i] =
+            (i as u64) << 32 | u64::from(watches[i].submitted(ticket, 1, job, health.clone(), 0));
     }
     let mut ledger = Ledger::new();
     ledger.reserve().unwrap();
@@ -237,8 +239,8 @@ fn navi4_gang_follower_error_survives_aggregate_metadata_retirement() -> TestRes
     let job = queues::Job::new(1, 0x45, 0x1234_0007, &[(0x10000, 8)]).unwrap();
     for watch in &mut watches[..2] {
         watch.reserve_errors(2).unwrap();
-        watch.reserve_submission().unwrap();
-        watch.submitted(1, job, health.clone(), 0);
+        let ticket = watch.reserve().unwrap();
+        watch.submitted(ticket, 1, job, health.clone(), 0);
         watch.progress(1, 1);
     }
     let mut ledger = Ledger::new();
@@ -272,6 +274,7 @@ fn navi4_gang_unrelated_relocation_does_not_retire_error_signals() -> TestResult
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a Submission,
             _: &'a Arc<Health>,
+            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             Box::pin(async { Err(FsError::Unsupported) })
         }

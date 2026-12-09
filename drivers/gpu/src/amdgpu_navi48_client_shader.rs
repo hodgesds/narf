@@ -177,7 +177,7 @@ async fn execute(
                 user_fence_addr: None,
             };
             let ticket = engine
-                .submit(&client.vm, &submission, &client.health)
+                .submit(&client.vm, &submission, &client.health, &[])
                 .await?;
             // No await separates returned publication from its VM lifetime
             // receipt. RETAINED already holds all BOs and roots before submit.
