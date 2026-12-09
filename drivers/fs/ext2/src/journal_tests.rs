@@ -1072,6 +1072,7 @@ pub(crate) fn ext3_image(recover: bool, links: u16, mode: u16) -> Vec<u8> {
     put_le16(sb, 56, 0xEF53);
     put_le16(sb, 58, 1); // EXT2_VALID_FS: Linux journals keep it set
     put_le32(sb, 76, 1);
+    put_le32(sb, 84, 11); // s_first_ino (rev-1 volumes must name it; Linux rejects < 11)
     put_le16(sb, 88, INODE_SIZE as u16);
     put_le32(sb, 92, 0x4); // has_journal
     put_le32(sb, 96, 0x2 | if recover { 0x4 } else { 0 }); // filetype, RECOVER
