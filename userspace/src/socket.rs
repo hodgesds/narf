@@ -12307,6 +12307,42 @@ impl SocketFile {
         tx.set_sndbuf(sndbuf);
     }
 
+    /// The ring a blocking read (`POLL_IN`) or write (`POLL_OUT`) of this
+    /// connected AF_UNIX stream sleeps on — Linux `sk_sleep(sk)` of the
+    /// socket whose queue the caller waits for. `None` for every other
+    /// socket, and for an interest naming both directions or neither.
+    pub(crate) fn unix_stream_wait_ring(&self, interest: u32) -> Option<Arc<RingBuf>> {
+        if self.domain != AF_UNIX || self.kind != SOCK_STREAM {
+            return None;
+        }
+        let want_in = interest & narf_filesystem::POLL_IN != 0;
+        let want_out = interest & narf_filesystem::POLL_OUT != 0;
+        if want_in == want_out {
+            return None;
+        }
+        match &*self.state.lock() {
+            SocketState::UnixConnected { rx, tx, .. } => {
+                Some(if want_in { rx.clone() } else { tx.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    /// Hand a wake on to the next blocked reader or writer of this stream.
+    ///
+    /// Blocked stream callers are exclusive waiters: an event wakes one of
+    /// them. The one it woke calls this when it is done — after it took what
+    /// it wanted, or when it leaves without taking anything (signal,
+    /// timeout) — so that data or room still there reaches the next sleeper.
+    /// Linux needs no such step for sockets because `u->iolock` lets only
+    /// one reader sleep on the queue; pipes, whose readers are exclusive as
+    /// here, do the same with `wake_next_reader` (fs/pipe.c).
+    pub(crate) fn unix_stream_relay(&self, interest: u32) {
+        if let Some(ring) = self.unix_stream_wait_ring(interest) {
+            ring.relay(interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT));
+        }
+    }
+
     /// AF_UNIX `sendmsg` with an SCM_RIGHTS fd batch: writes `buf` to the
     /// stream and queues `fds` for the peer's next `recvmsg`. Only valid on
     /// a connected AF_UNIX stream socket.
@@ -12433,6 +12469,15 @@ const UNIX_DEFAULT_SNDBUF: usize = 212_992;
 /// no longer do this, see `pipe_queue::Transfer`). Bulk transfers keep the
 /// ordinary wake so the running endpoint can batch.
 const UNIX_URGENT_HANDOFF_MAX: usize = 4096;
+
+/// A blocked reader or writer of a stream waits on its ring's cell with the
+/// task's own wait entry (Linux: `DEFINE_WAIT` on `sk_sleep(sk)`), and the
+/// entry keeps the ring alive while it is queued.
+impl narf_lib::readiness::ReadinessOwner for RingBuf {
+    fn readiness(&self) -> &narf_lib::readiness::Readiness {
+        &self.readiness
+    }
+}
 
 /// `SKB_DATA_ALIGN(sizeof(struct skb_shared_info))` on x86_64/aarch64.
 const SKB_SHINFO_SIZE: usize = 320;
@@ -12909,7 +12954,13 @@ impl RingBuf {
             // remaining data operation can relay the wake to another waiter.
             self.readiness.set_wake_all(add, clear);
         } else if urgent {
-            let selected = self.readiness.set_event_with_exclusive_wake(
+            // Linux `sock_def_readable` / `unix_write_space`:
+            // `wake_up_interruptible_sync_poll` (net/core/sock.c,
+            // net/unix/af_unix.c). The one blocked peer the event selects is
+            // handed to the scheduler as a synchronous wake, which places it
+            // with the waker and, like `WF_SYNC`, does not ask to preempt the
+            // waker: a sender that keeps writing keeps running.
+            let _ = self.readiness.set_event_with_exclusive_wake(
                 add,
                 clear,
                 event,
@@ -12917,13 +12968,12 @@ impl RingBuf {
                     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     narf_scheduler::wake_urgent_task(waker, task_id);
                     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    waker.wake_by_ref();
+                    {
+                        let _ = task_id;
+                        waker.wake_by_ref();
+                    }
                 },
             );
-            if let Some(task_id) = selected {
-                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                narf_scheduler::stackful::note_urgent_wake_preempt(task_id);
-            }
         } else {
             self.readiness.set_event(add, clear, event);
         }
@@ -12952,6 +13002,18 @@ impl RingBuf {
     #[inline]
     fn readiness(&self) -> &narf_lib::readiness::Readiness {
         &self.readiness
+    }
+
+    /// Wake the next exclusive waiter for `bit` when that level is still up.
+    /// No edge is published and no observer is notified: this only passes on
+    /// work a woken waiter left behind (see `SocketFile::unix_stream_relay`).
+    fn relay(&self, bit: u32) {
+        if bit == 0 || !self.readiness.has_waiters() {
+            return;
+        }
+        let _ = self
+            .readiness
+            .set_event_with_continuation(0, 0, 0, bit, |_, waker| waker.wake_by_ref());
     }
 
     #[inline]
@@ -14497,6 +14559,116 @@ fn smoke_unix_stream_write_selects_one_exclusive_reader() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_unix_stream_write_selects_one_exclusive_reader
+);
+
+/// A blocked stream reader waits with its own entry on the ring. The write
+/// that wakes it takes the entry off, so a later write wakes the next sleeper
+/// and never the reader that is already runnable; with no sleeper left the
+/// ring has no waiter at all.
+fn smoke_unix_stream_wait_entry_is_woken_once() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_lib::readiness::WaitNode;
+
+    let ring = Arc::new(RingBuf::new());
+    let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+    let first = Arc::new(AtomicU32::new(0));
+    let second = Arc::new(AtomicU32::new(0));
+    let first_node = alloc::boxed::Box::pin(WaitNode::new());
+    let second_node = alloc::boxed::Box::pin(WaitNode::new());
+    if first_node
+        .as_ref()
+        .prepare(ring.clone(), 1, interest, true, counting_waker(&first))
+        .is_ready()
+        || second_node
+            .as_ref()
+            .prepare(ring.clone(), 2, interest, true, counting_waker(&second))
+            .is_ready()
+    {
+        return TestResult::Fail("empty ring was readable");
+    }
+    if ring.write_stream_with_fds(b"a", Vec::new(), None) != Ok(1) {
+        return TestResult::Fail("stream write failed");
+    }
+    if first.load(Ordering::Relaxed) != 1
+        || second.load(Ordering::Relaxed) != 0
+        || first_node.is_queued()
+        || !second_node.is_queued()
+    {
+        return TestResult::Fail("a write must wake the oldest reader and take it off the ring");
+    }
+    if ring.write_stream_with_fds(b"b", Vec::new(), None) != Ok(1)
+        || first.load(Ordering::Relaxed) != 1
+        || second.load(Ordering::Relaxed) != 1
+    {
+        return TestResult::Fail("a later write woke a reader that was already runnable");
+    }
+    if ring.readiness().has_waiters() {
+        return TestResult::Fail("woken readers stayed registered on the ring");
+    }
+    if ring.write_stream_with_fds(b"c", Vec::new(), None) != Ok(1)
+        || first.load(Ordering::Relaxed) != 1
+        || second.load(Ordering::Relaxed) != 1
+    {
+        return TestResult::Fail("a write with no sleeper woke somebody");
+    }
+    // Leaving the wait after the wake needs no lock: hold the cell's and see.
+    first_node.finish();
+    second_node.finish();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_stream_wait_entry_is_woken_once
+);
+
+/// One write wakes one blocked reader. When that reader leaves data behind,
+/// its relay wakes the next one; when it drained the ring, the relay wakes
+/// nobody.
+fn smoke_unix_stream_relay_follows_the_level() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use narf_lib::readiness::WaitNode;
+
+    let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+    for (payload, relayed) in [(&b"ab"[..], 1), (&b"a"[..], 0)] {
+        let ring = Arc::new(RingBuf::new());
+        let first = Arc::new(AtomicU32::new(0));
+        let second = Arc::new(AtomicU32::new(0));
+        let first_node = alloc::boxed::Box::pin(WaitNode::new());
+        let second_node = alloc::boxed::Box::pin(WaitNode::new());
+        if first_node
+            .as_ref()
+            .prepare(ring.clone(), 1, interest, true, counting_waker(&first))
+            .is_ready()
+            || second_node
+                .as_ref()
+                .prepare(ring.clone(), 2, interest, true, counting_waker(&second))
+                .is_ready()
+        {
+            return TestResult::Fail("empty ring was readable");
+        }
+        if ring.write_stream_with_fds(payload, Vec::new(), None) != Ok(payload.len())
+            || first.load(Ordering::Relaxed) != 1
+            || second.load(Ordering::Relaxed) != 0
+        {
+            return TestResult::Fail("one write did not wake exactly one reader");
+        }
+        let mut byte = [0u8; 1];
+        if ring.read(&mut byte, false) != 1 {
+            return TestResult::Fail("the woken reader found no data");
+        }
+        ring.relay(narf_filesystem::POLL_IN);
+        if second.load(Ordering::Relaxed) != relayed || first.load(Ordering::Relaxed) != 1 {
+            return TestResult::Fail("the relay did not follow the data left in the ring");
+        }
+        if second_node.is_queued() != (relayed == 0) {
+            return TestResult::Fail("the relay left the wrong reader on the ring");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_stream_relay_follows_the_level
 );
 
 fn smoke_unix_stream_blocking_wakes_preserve_observers_and_close() -> TestResult {

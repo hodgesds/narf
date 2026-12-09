@@ -360,7 +360,7 @@ pub(super) fn stream_wait_with_progress(
         }
     };
     sock_progress_store(ctx, sock, done);
-    if park_reexecute_on_fd_until(ctx, sock, interest, deadline) {
+    if stream_park(ctx, sock, interest, deadline) {
         // A `true` return means control is back in this handler: the
         // own-stack park already ended, or the fd was ready at arm time (a
         // legacy longjmp park never returns). RIP is still rewound. Drop the
@@ -370,13 +370,62 @@ pub(super) fn stream_wait_with_progress(
         let _ = sock_progress_take(ctx, sock);
         let _ = sock_timeo_take(ctx, sock);
         if done == 0 && has_interrupting_signal(current_task_id()) {
+            // Leaving without the data or room this task may have been
+            // woken for: pass the wake on.
+            sock.unix_stream_relay(interest);
             return interrupted(ctx);
         }
         return StreamWait::Retry((deadline != u64::MAX).then_some(deadline));
     }
     let _ = sock_progress_take(ctx, sock);
     let _ = sock_timeo_take(ctx, sock);
+    sock.unix_stream_relay(interest);
     timed_out()
+}
+
+/// Sleep until `sock` shows `interest` or `deadline` passes; the return value
+/// is that of [`park_reexecute_on_fd_until`].
+///
+/// A connected AF_UNIX stream waits with the task's own wait entry on the
+/// ring's readiness cell: Linux `unix_stream_data_wait` and
+/// `sock_wait_for_wmem`, a `DEFINE_WAIT` on `sk_sleep(sk)` (net/unix/af_unix.c,
+/// net/core/sock.c). The entry is exclusive, so the peer's sync wake selects
+/// this task, and the wake takes it off the cell: later sends find no waiter
+/// and do not wake a reader that is already runnable. Callers pass a wake
+/// they do not use on with `SocketFile::unix_stream_relay`. Every other
+/// socket keeps its keyed registration.
+fn stream_park(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    interest: u32,
+    deadline: u64,
+) -> bool {
+    if ctx.rip() != 0 {
+        if let (Some(ring), Some(uctx), Some(waker)) = (
+            sock.unix_stream_wait_ring(interest),
+            crate::user_task::current_user_task(),
+            narf_scheduler::stackful::current_stackful_waker(),
+        ) {
+            // SAFETY: the running task's own context, pinned for its life.
+            let node = unsafe { (*uctx).io_wait_node.as_ref() };
+            return match node.prepare(ring, current_task_id(), interest, true, waker) {
+                core::task::Poll::Ready(_) => {
+                    #[cfg(target_arch = "x86_64")]
+                    const SYSCALL_INSN_LEN: u64 = 2;
+                    #[cfg(target_arch = "aarch64")]
+                    const SYSCALL_INSN_LEN: u64 = 4;
+                    ctx.set_rip(ctx.rip().wrapping_sub(SYSCALL_INSN_LEN));
+                    true
+                }
+                core::task::Poll::Pending => {
+                    let parked = park_reexecute_on_io_until(ctx, deadline, true);
+                    node.finish();
+                    parked
+                }
+            };
+        }
+    }
+    park_reexecute_on_fd_until(ctx, sock, interest, deadline)
 }
 
 /// Rewind RIP onto the syscall instruction and mark the frame

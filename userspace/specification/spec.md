@@ -1047,6 +1047,19 @@ send that finds the peer already gone is `EPIPE` plus SIGPIPE unless
 `MSG_NOSIGNAL`. `O_NONBLOCK` and `MSG_DONTWAIT` return `EAGAIN` immediately.
 `sendmmsg(2)` returns an already-transmitted prefix without retrying it; when
 its first message would block it follows the same park-or-`EAGAIN` rule.
+These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
+the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
+`UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
+exclusive. The peer's publication selects one such waiter per event, wakes
+it with the scheduler's synchronous handoff (Linux `sock_def_readable` /
+`unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
+preempt the waker) and takes its entry off the ring, so later sends do not
+wake a reader that is already runnable. Because one event wakes one waiter,
+a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
+has taken what it wanted and when it leaves on a signal or timeout; the
+next sleeper is woken only if data or room is still there. Poll, epoll and
+the re-executing waits (`recv`, `recvmsg`, `accept`, `connect`) keep their
+keyed, non-exclusive registrations and are woken by every event.
 Native `read(2)`, `write(2)`, `readv(2)`, and `writev(2)` resolve the
 descriptor and required access mode before user-range or iovec import,
 including zero-length operations. Scalar buffers and every imported iovec are

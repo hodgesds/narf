@@ -293,6 +293,12 @@ pub struct UserTaskCtx {
     /// registration, wake selection, re-arm, and removal O(1) linkage without
     /// a task-id map or callback-time allocation.
     pub(crate) epoll_wait_node: alloc::sync::Arc<crate::epoll::EpollWaitNode>,
+    /// The task's wait entry for a blocking sleep on one readiness cell —
+    /// Linux's on-stack `wait_queue_entry` (`DEFINE_WAIT`). It lives here and
+    /// not on the kernel stack because a forced task exit can discard a
+    /// parked stack without unwinding it; dropping this context then unlinks
+    /// the entry. A task sleeps in one such wait at a time.
+    pub(crate) io_wait_node: core::pin::Pin<alloc::boxed::Box<narf_lib::readiness::WaitNode>>,
     /// Futex word address this task is blocked on (`FUTEX_WAIT`), or 0 when
     /// not futex-waiting. Set by `sys_futex` before it yields; the poll
     /// routine registers `cx.waker()` in the per-uaddr futex wait queue so a
@@ -1042,6 +1048,7 @@ impl UserTaskCtx {
             sigpending: AtomicBool::new(true),
             epoll_wait_fd: AtomicU64::new(0),
             epoll_wait_node: crate::epoll::EpollWaitNode::new(),
+            io_wait_node: alloc::boxed::Box::pin(narf_lib::readiness::WaitNode::new()),
             futex_uaddr: AtomicU64::new(0),
             futex_namespace: AtomicU64::new(0),
             futex_park_gen: AtomicU64::new(0),

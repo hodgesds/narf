@@ -238,6 +238,10 @@ pub(super) fn unix_stream_send_loop(
         match send_unit(done) {
             Ok(n) if n > 0 => {
                 done += n;
+                if waited {
+                    // Woken for room; what is left is the next writer's.
+                    sock.unix_stream_relay(narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP);
+                }
                 continue;
             }
             Ok(_) | Err(SockError::WouldBlock) => {}
