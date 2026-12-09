@@ -115,6 +115,8 @@ struct Hardware {
     vblank_refs: usize,
     /// The discrete display IP the install proved (`DiscreteDisplayIp`).
     discrete: Option<crate::intel_gpu_xe2lpd::DiscreteDisplayIp>,
+    /// `panel_settle` waits still owed (each pending once).
+    panel_settles: usize,
 }
 /// Sink AUX writes are logged in the MMIO write log at this pseudo offset
 /// plus the DPCD address, so register and sink order can be compared.
@@ -211,6 +213,7 @@ impl MockPlatform {
                 vblank_irq_stuck: false,
                 vblank_refs: 0,
                 discrete: None,
+                panel_settles: 0,
             })),
             Arc::new(AtomicBool::new(false)),
             false,
@@ -1283,6 +1286,19 @@ impl Platform for MockPlatform {
         self.0.lock().writes.push((PANEL_LOG, 1));
         Box::pin(async { Ok(()) })
     }
+    fn panel_settle(&self) -> Option<Wait<'_>> {
+        let mut hw = self.0.lock();
+        hw.panel_settles = hw.panel_settles.checked_sub(1)?;
+        let mut waited = false;
+        Some(Box::pin(core::future::poll_fn(move |cx| {
+            if waited {
+                return Poll::Ready(());
+            }
+            waited = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })))
+    }
     fn fbc_carve(&self, size: u64, min_limit: u32) -> Poll<Option<(u32, u64, u32)>> {
         let mut hw = self.0.lock();
         hw.fbc_carve_polls += 1;
@@ -1439,6 +1455,41 @@ fn smoke_kms_cross_open_serialization_and_legacy_exclusion() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/intel_gpu_kms",
     smoke_kms_cross_open_serialization_and_legacy_exclusion
+);
+
+/// A session on the dark panel waits out a `drm_dp_aux` VDD power-up or
+/// power-cycle delay with the owner released (`wait_panel_power_cycle` run
+/// by whoever powers the panel next); a lit panel never waits.
+fn smoke_kms_dark_panel_session_settles_with_the_owner_released() -> TestResult {
+    let platform = MockPlatform::new();
+    let device = device(&platform);
+    device.state.try_lock().expect("idle owner").panel_off = true;
+    platform.0.lock().panel_settles = 2;
+    let mut session = Box::pin(device.session());
+    if once(session.as_mut()).is_ready() {
+        return TestResult::Fail("a session on the settling dark panel did not wait");
+    }
+    if device.state.try_lock().is_none() {
+        return TestResult::Fail("the owner was held across the settle");
+    }
+    let Ok(guard) = complete(session) else {
+        return TestResult::Fail("the settled session was refused");
+    };
+    if !guard.state.panel_off || platform.0.lock().panel_settles != 0 {
+        return TestResult::Fail("every owed settle is waited out, then the owner kept");
+    }
+    drop(guard);
+    device.state.try_lock().expect("idle owner").panel_off = false;
+    platform.0.lock().panel_settles = 1;
+    drop(complete(device.session()));
+    if platform.0.lock().panel_settles != 1 {
+        return TestResult::Fail("a session on a lit panel waits for no settle");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    smoke_kms_dark_panel_session_settles_with_the_owner_released
 );
 
 fn smoke_kms_pause_cancellation_retains_transaction_until_next_client() -> TestResult {

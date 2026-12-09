@@ -15,24 +15,30 @@
 //! ([`IntelAux::transfer_msg`]): the reply nibble comes back as
 //! `msg->reply`, so [`crate::drm_dp_helper`] applies the DP retry rules.
 //! Around it, as `intel_dp_aux_xfer` does:
-//! - The KMS owner's mutex ([`Display::aux_conversation`]) for the whole
-//!   I2C transfer or DPCD access: the panel's link training, PSR and PPS
-//!   sequencing and every external route change (TC connect, PHY
+//! - The KMS owner's mutex ([`Display::aux_conversation`]) for each AUX
+//!   transaction, never across a sleep longer than one transaction (at most
+//!   tens of ms with the hardware's retries): the panel's link training, PSR
+//!   and PPS sequencing and every external route change (TC connect, PHY
 //!   ownership, AUX power) run under it, as `intel_pps_lock` and
 //!   `intel_digital_port_lock` (`intel_tc_port_lock` on Type-C) keep them
 //!   apart from a transfer. The function is resumed and in D0, and
-//!   `DC_off` (the AUX power domain) is held.
+//!   `DC_off` (the AUX power domain) is held. A route that goes or changes
+//!   between the transactions of one I2C transfer or DPCD access ends it.
 //! - The AUX exclusion every other NARF AUX user try-locks (the eDP
 //!   backlight owner, PSR, link training, HDCP), taken with a sleeping wait
 //!   for each AUX transaction ([`AuxExclusion`]).
-//! - eDP: VDD (`intel_pps_vdd_on_unlocked`) when the panel has no power:
-//!   the power-cycle delay, `EDP_FORCE_VDD`, then the power-up delay, all
-//!   sleeping. The force drops `5 * panel_power_cycle_delay` after the last
-//!   transfer (`edp_panel_vdd_schedule_off`) under the same owner, which
-//!   then keeps the panel's power-cycle delay before anything may power it
-//!   again; system suspend drops it at once (`intel_pps_vdd_off_sync`).
-//!   AUX A's power request is raised first when it is down
-//!   (`xelpdp_aux_power_well_enable`).
+//! - eDP: VDD (`intel_pps_vdd_on_unlocked`) when the panel has no power.
+//!   Each step runs under the owner without sleeping; every wait (the rest
+//!   of the power-cycle delay since `panel_power_off_time`, the
+//!   sequencer's idle cycle in 10 ms polls for at most 5 s, the power-up
+//!   delay after `EDP_FORCE_VDD`) releases it, and the next step re-checks
+//!   the panel. The force drops `5 * panel_power_cycle_delay` after the
+//!   last transfer (`edp_panel_vdd_schedule_off`), under the owner for the
+//!   drop only, which stamps `panel_power_off_time`; system suspend drops
+//!   it at once (`intel_pps_vdd_off_sync`). A KMS session on the dark panel
+//!   waits out the power-up delay and the power-cycle delay a drop started
+//!   before it keeps the owner ([`panel_settle_ns`]). AUX A's power request
+//!   is raised first when it is down (`xelpdp_aux_power_well_enable`).
 //! - External ports (DDI B and Type-C): the live DP SST or MST route NARF
 //!   holds on the port, which owns its TC connection, PHY and AUX power. A
 //!   port without one is disconnected for this channel: `-ENXIO`, as
@@ -51,14 +57,19 @@
 //! - A display without a KMS owner (no console scanout) gets no channel.
 //! - A connected external sink NARF declined to drive gets `-ENXIO`: NARF
 //!   holds no TC connection or AUX power for it.
-//! - The AUX exclusion is held per AUX transaction, not across a whole I2C
-//!   transfer: the eDP backlight owner and HDCP may put a native
-//!   transaction between two I2C-over-AUX messages, which `hw_mutex` keeps
-//!   out in Linux (KMS's own users cannot: they need the owner's mutex).
+//! - The KMS owner and the AUX exclusion are held per AUX transaction, not
+//!   across a whole I2C transfer or DPCD access: link training, PSR, the
+//!   eDP backlight owner and HDCP may put a native transaction between two
+//!   I2C-over-AUX messages, which `hw_mutex` keeps out in Linux.
 //! - VDD is forced only while the panel has no power; Linux forces it for
 //!   every eDP transfer.
 //! - AUX A's power request stays raised once raised, as the KMS panel path
 //!   leaves it; Linux drops the power well with its last reference.
+//! - KMS's own panel power-off stamps no `panel_power_off_time`: the
+//!   sequencer times that cycle (`PP_CYCLE_DELAY_ACTIVE`), which the VDD
+//!   path polls. The system-resume relight runs outside KMS sessions and
+//!   does not wait for the power-cycle delay a suspend-time VDD drop
+//!   started.
 //! - No `cpu_latency_qos` request around a transfer.
 //! - The `DRM_EDID_QUIRK_DP_DPCD_PROBE` quirk and the TBT long-HPD DPCD
 //!   probe are not applied.
@@ -96,7 +107,7 @@ use crate::intel_gpu_aux::{
     XELPDP_AUX_CH_CTL_POWER_STATUS,
 };
 use crate::intel_gpu_edp::{PanelDelays, PP_CONTROL, PP_STATUS};
-use crate::intel_gpu_kms::{Display, Physical};
+use crate::intel_gpu_kms::{AuxConversation, Display, Physical};
 use crate::intel_gpu_xe2lpd::DisplayIp;
 use crate::intel_gpu_xelpg::XeLpgPort;
 use crate::intel_gpu_xelpg_external::{ExternalDisplayProfile, MtlPortPolicy};
@@ -247,40 +258,59 @@ fn owner_errno(e: FsError) -> i32 {
 #[async_trait]
 impl AuxOwner for KmsOwner {
     async fn open(&self, port: XeLpgPort) -> Result<Box<dyn DpAuxTransfer + '_>, i32> {
-        let conversation = self.display.aux_conversation().await.map_err(owner_errno)?;
-        let route = if port == XeLpgPort::A {
-            Some((XeLpgPort::A.aux_base(), false))
-        } else {
-            crate::intel_gpu_xelpg_external::dp_route_aux(port).map_err(|()| EBUSY)?
-        };
         Ok(Box::new(Conversation {
             display: &self.display,
-            conversation,
             port,
-            route,
+            route: None,
+            vdd_poll: None,
         }))
     }
 }
 
-/// A conversation on one channel, the KMS owner held.
+/// A conversation on one channel. It holds no lock between transactions:
+/// each AUX transaction takes the KMS owner for itself.
 struct Conversation<'a> {
     display: &'a Arc<Display>,
-    conversation: crate::intel_gpu_kms::AuxConversation<'a>,
     port: XeLpgPort,
-    /// The channel's AUX block base and Thunderbolt IO selection; `None`
-    /// for an external port without a live DP route.
-    route: Option<(u64, bool)>,
+    /// The route the first transaction found: the channel's AUX block base
+    /// and Thunderbolt IO selection, `None` for an external port without a
+    /// live DP route.
+    route: Option<Option<(u64, bool)>>,
+    /// When this conversation began waiting for the sequencer's idle cycle.
+    vdd_poll: Option<u64>,
 }
 
 impl Conversation<'_> {
-    /// `intel_pps_vdd_on_unlocked` for the panel, taking the VDD reference
-    /// (`pps.vdd_wakeref`) when it forces VDD.
-    async fn edp_vdd_on(&self) -> Result<(), i32> {
-        let view = self.conversation.view();
-        let io = view.window();
-        if !vdd_needed(io)? {
-            return Ok(());
+    /// The channel's AUX block for this transaction. A route that went or
+    /// changed since the conversation's first transaction ends it.
+    fn route(&mut self) -> Result<(u64, bool), i32> {
+        let now = if self.port == XeLpgPort::A {
+            Some((XeLpgPort::A.aux_base(), false))
+        } else {
+            crate::intel_gpu_xelpg_external::dp_route_aux(self.port).map_err(|()| EBUSY)?
+        };
+        if *self.route.get_or_insert(now) != now {
+            return Err(ENXIO);
         }
+        // DP 1.4a link CTS 4.2.1.5: abort on a disconnected port.
+        now.ok_or(ENXIO)
+    }
+
+    /// One step of `intel_pps_vdd_on_unlocked`, under the owner and never
+    /// sleeping: `Ok(None)` when the transfer may run, `Ok(Some(t))` when
+    /// the owner must be released until monotonic time `t` and the step
+    /// taken again.
+    fn edp_vdd_step(&mut self, owner: &AuxConversation<'_>) -> Result<Option<u64>, i32> {
+        let view = owner.view();
+        let io = view.window();
+        let delays = crate::intel_gpu_edp::panel_delays();
+        let now = narf_time::monotonic_ns();
+        match vdd_step(io, delays, now, PpsTimes::load(), &mut self.vdd_poll)? {
+            VddStep::Ready => return Ok(None),
+            VddStep::Wait(until) => return Ok(Some(until)),
+            VddStep::Force => {}
+        }
+        // pps.vdd_wakeref: the AUX power domain and the display wakeref.
         let power = if VDD.lock().is_some() {
             None
         } else {
@@ -292,22 +322,19 @@ impl Conversation<'_> {
                 .map_err(|_| EBUSY)?,
             )
         };
-        let off_at = VDD_OFF_AT.load(Ordering::Acquire);
-        let forced = vdd_force(
-            io,
-            crate::intel_gpu_edp::panel_delays(),
-            (off_at != 0).then_some(off_at),
-        )
-        .await?;
-        if !forced {
-            return Ok(());
-        }
+        let dark = vdd_force(io)?;
+        self.vdd_poll = None;
+        let now = narf_time::monotonic_ns();
+        // "If the panel wasn't on, delay before accessing aux channel": the
+        // power-up delay, which KMS sessions on the dark panel wait out too.
+        let settle = dark.then(|| now.saturating_add(pps_ms(delays.t1_t3) * 1_000_000));
+        VDD_SETTLE_UNTIL.store(settle.unwrap_or(0), Ordering::Release);
         let spawn = {
             let mut vdd = VDD.lock();
             if vdd.is_none() {
                 *vdd = power.map(|power| Vdd {
                     _power: power,
-                    off_at: u64::MAX,
+                    off_at: now.saturating_add(vdd_off_delay_ns()),
                 });
             }
             vdd.is_some() && !VDD_WORKER.swap(true, Ordering::AcqRel)
@@ -315,42 +342,57 @@ impl Conversation<'_> {
         if spawn {
             narf_scheduler::spawn(vdd_off_worker(self.display.clone()));
         }
-        Ok(())
+        Ok(settle)
+    }
+}
+
+async fn sleep_until(until: u64) {
+    let now = narf_time::monotonic_ns();
+    if until > now {
+        narf_time::sleep(core::time::Duration::from_nanos(until - now)).await;
     }
 }
 
 #[async_trait]
 impl DpAuxTransfer for Conversation<'_> {
-    /// `intel_dp_aux_transfer` over `intel_dp_aux_xfer`.
+    /// `intel_dp_aux_transfer` over `intel_dp_aux_xfer`, the KMS owner held
+    /// for this one transaction.
     async fn transfer(&mut self, msg: &mut AuxMsg<'_>) -> Result<usize, i32> {
-        // DP 1.4a link CTS 4.2.1.5: abort on a disconnected port.
-        let (base, tbt_io) = self.route.ok_or(ENXIO)?;
+        let display = self.display;
         let edp = self.port == XeLpgPort::A;
-        if edp {
-            self.edp_vdd_on().await?;
-        }
-        let held = AuxExclusion::lock().await;
-        let view = self.conversation.view();
-        let io = view.window();
-        let result = if edp {
-            aux_power_on(io, XeLpgPort::A).await
-        } else {
-            Ok(())
-        };
-        let result = match result {
-            Ok(()) => {
-                IntelAux::xelpdp(io, base, tbt_io)
-                    .transfer_msg(&held, msg)
-                    .await
+        loop {
+            let owner = display.aux_conversation().await.map_err(owner_errno)?;
+            let (base, tbt_io) = self.route()?;
+            if edp {
+                if let Some(until) = self.edp_vdd_step(&owner)? {
+                    drop(owner);
+                    sleep_until(until).await;
+                    continue;
+                }
             }
-            Err(e) => Err(e),
-        };
-        drop(held);
-        if edp {
-            // intel_pps_vdd_off_unlocked(false): the delayed VDD off.
-            vdd_rearm();
+            let held = AuxExclusion::lock().await;
+            let view = owner.view();
+            let io = view.window();
+            let result = if edp {
+                aux_power_on(io, XeLpgPort::A).await
+            } else {
+                Ok(())
+            };
+            let result = match result {
+                Ok(()) => {
+                    IntelAux::xelpdp(io, base, tbt_io)
+                        .transfer_msg(&held, msg)
+                        .await
+                }
+                Err(e) => Err(e),
+            };
+            drop(held);
+            if edp {
+                // intel_pps_vdd_off_unlocked(false): the delayed VDD off.
+                vdd_rearm();
+            }
+            return result;
         }
-        result
     }
 }
 
@@ -367,9 +409,57 @@ struct Vdd {
 static VDD: IrqSafeSpinLock<Option<Vdd>> = IrqSafeSpinLock::new(None);
 /// The delayed-off worker is running.
 static VDD_WORKER: AtomicBool = AtomicBool::new(false);
-/// `pps.panel_power_off_time` of the last VDD drop with the panel off, in
-/// monotonic ns (0: none).
-static VDD_OFF_AT: AtomicU64 = AtomicU64::new(0);
+/// `pps.panel_power_off_time`: the last VDD drop that left the panel
+/// without power, in monotonic ns (0: none).
+static PANEL_POWER_OFF_AT: AtomicU64 = AtomicU64::new(0);
+/// The end of the power-up delay after a VDD force on a panel without
+/// power, in monotonic ns (0: none).
+static VDD_SETTLE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// The panel's PPS timing this module keeps (the `struct intel_pps` times
+/// its VDD path reads; `last_power_on` and `last_backlight_off` time T8 and
+/// T9, which only the KMS backlight paths sequence).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PpsTimes {
+    /// `panel_power_off_time` (0: none).
+    panel_power_off: u64,
+    /// The VDD power-up delay's end (0: none).
+    vdd_settle: u64,
+}
+
+impl PpsTimes {
+    fn load() -> Self {
+        Self {
+            panel_power_off: PANEL_POWER_OFF_AT.load(Ordering::Acquire),
+            vdd_settle: VDD_SETTLE_UNTIL.load(Ordering::Acquire),
+        }
+    }
+
+    /// `wait_panel_power_cycle`'s software half: when the power-cycle delay
+    /// since `panel_power_off_time` ends.
+    fn power_cycle_ready(self, delays: PanelDelays) -> u64 {
+        if self.panel_power_off == 0 {
+            return 0;
+        }
+        self.panel_power_off
+            .saturating_add(pps_ms(delays.t11_t12) * 1_000_000)
+    }
+
+    /// When a power sequence or AUX access on the dark panel may start.
+    fn settled_at(self, delays: PanelDelays) -> u64 {
+        self.vdd_settle.max(self.power_cycle_ready(delays))
+    }
+}
+
+/// How long a KMS session on the dark panel must wait, owner released,
+/// before it may power the panel or reach its AUX: inside this module's VDD
+/// power-up delay, or inside the power-cycle delay its VDD drop started
+/// (`wait_panel_power_cycle`, whoever powers the panel next).
+pub(crate) fn panel_settle_ns() -> Option<u64> {
+    let until = PpsTimes::load().settled_at(crate::intel_gpu_edp::panel_delays());
+    let now = narf_time::monotonic_ns();
+    (until > now).then(|| until - now)
+}
 
 /// `pps_units_to_msecs`: 100 µs units to ms, rounded up.
 const fn pps_ms(units: u16) -> u64 {
@@ -387,54 +477,61 @@ fn vdd_rearm() {
     }
 }
 
-/// The panel has neither power nor a VDD force.
-fn vdd_needed<M: MmioWindow + ?Sized>(io: &M) -> Result<bool, i32> {
+/// The next step of the VDD sequence for an eDP transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VddStep {
+    /// The panel has power or VDD is forced and settled: transfer.
+    Ready,
+    /// Release the owner and sleep until this monotonic time.
+    Wait(u64),
+    /// Force VDD now.
+    Force,
+}
+
+/// `intel_pps_vdd_on_unlocked` up to the force, as one non-sleeping step
+/// at `now`. A forced VDD inside its power-up delay waits for its end; a
+/// panel with power or a settled force is ready; otherwise
+/// `wait_panel_power_cycle` runs as waits: the rest of the power-cycle
+/// delay since `panel_power_off_time`, then the sequencer's idle cycle
+/// (`wait_panel_status`: 10 ms polls from `poll`'s start; after 5 s Linux
+/// logs the timeout and forces anyway, and so does this).
+fn vdd_step<M: MmioWindow + ?Sized>(
+    io: &M,
+    delays: PanelDelays,
+    now: u64,
+    times: PpsTimes,
+    poll: &mut Option<u64>,
+) -> Result<VddStep, i32> {
+    if times.vdd_settle > now {
+        return Ok(VddStep::Wait(times.vdd_settle));
+    }
     let status = io.read32(PP_STATUS);
     let control = io.read32(PP_CONTROL);
     if status == u32::MAX || control == u32::MAX {
         return Err(EIO);
     }
-    Ok(status & PP_ON == 0 && control & EDP_FORCE_VDD == 0)
+    if status & PP_ON != 0 || control & EDP_FORCE_VDD != 0 {
+        return Ok(VddStep::Ready);
+    }
+    let ready = times.power_cycle_ready(delays);
+    if ready > now {
+        return Ok(VddStep::Wait(ready));
+    }
+    if status & IDLE_CYCLE_MASK != IDLE_CYCLE_VALUE {
+        let start = *poll.get_or_insert(now);
+        if now.saturating_sub(start) < PANEL_STATUS_TIMEOUT_MS * 1_000_000 {
+            return Ok(VddStep::Wait(
+                now.saturating_add(PANEL_STATUS_POLL_MS * 1_000_000),
+            ));
+        }
+    }
+    Ok(VddStep::Force)
 }
 
-/// `wait_panel_status`: sleep 10 ms, then sample, for up to 5 s. A
-/// timeout is logged by Linux and the sequence goes on; so it does here.
-async fn wait_panel_status<M: MmioWindow + ?Sized>(io: &M, mask: u32, value: u32) -> bool {
-    let end = narf_time::monotonic_ns().saturating_add(PANEL_STATUS_TIMEOUT_MS * 1_000_000);
-    loop {
-        narf_time::msleep(PANEL_STATUS_POLL_MS).await;
-        let expired = narf_time::monotonic_ns() > end;
-        let status = io.read32(PP_STATUS);
-        if status != u32::MAX && status & mask == value {
-            return true;
-        }
-        if expired || status == u32::MAX {
-            return false;
-        }
-    }
-}
-
-/// `intel_pps_vdd_on_unlocked` for a panel without power or a VDD force:
-/// `wait_panel_power_cycle` (the rest of the power-cycle delay since
-/// `off_at`, then the sequencer's own), `EDP_FORCE_VDD`, then the
-/// power-up delay while the panel still has no power. `Ok(false)` when the
-/// panel has power or VDD is already forced (nothing is written).
-async fn vdd_force<M: MmioWindow + ?Sized>(
-    io: &M,
-    delays: PanelDelays,
-    off_at: Option<u64>,
-) -> Result<bool, i32> {
-    if !vdd_needed(io)? {
-        return Ok(false);
-    }
-    if let Some(off_at) = off_at {
-        let cycle = pps_ms(delays.t11_t12) * 1_000_000;
-        let since = narf_time::monotonic_ns().saturating_sub(off_at);
-        if since < cycle {
-            narf_time::sleep(core::time::Duration::from_nanos(cycle - since)).await;
-        }
-    }
-    let _ = wait_panel_status(io, IDLE_CYCLE_MASK, IDLE_CYCLE_VALUE).await;
+/// `intel_pps_vdd_on_unlocked`'s write: `EDP_FORCE_VDD` on, posted.
+/// `Ok(true)` while the panel still has no power (the power-up delay is
+/// owed before the AUX channel).
+fn vdd_force<M: MmioWindow + ?Sized>(io: &M) -> Result<bool, i32> {
     let control = io.read32(PP_CONTROL);
     if control == u32::MAX {
         return Err(EIO);
@@ -442,11 +539,11 @@ async fn vdd_force<M: MmioWindow + ?Sized>(
     io.write32(PP_CONTROL, control | EDP_FORCE_VDD);
     compiler_fence(Ordering::SeqCst);
     let _ = io.read32(PP_CONTROL);
-    // "If the panel wasn't on, delay before accessing aux channel".
-    if io.read32(PP_STATUS) & PP_ON == 0 {
-        narf_time::msleep(pps_ms(delays.t1_t3)).await;
+    let status = io.read32(PP_STATUS);
+    if status == u32::MAX {
+        return Err(EIO);
     }
-    Ok(true)
+    Ok(status & PP_ON == 0)
 }
 
 /// `intel_pps_vdd_off_sync_unlocked`'s register half: clear
@@ -465,23 +562,23 @@ fn vdd_unforce<M: MmioWindow + ?Sized>(io: &M) -> Option<bool> {
 }
 
 /// `intel_pps_vdd_off_sync`: drop a VDD force this module holds, under
-/// the KMS owner. `true` when the panel was left without power.
-pub(crate) fn edp_vdd_off_sync(view: &AuxView<'_>) -> bool {
+/// the KMS owner, stamping `panel_power_off_time` when the panel is left
+/// without power. Never sleeps: whoever powers the panel next waits out the
+/// power-cycle delay ([`panel_settle_ns`]).
+pub(crate) fn edp_vdd_off_sync(view: &AuxView<'_>) {
     let Some(vdd) = VDD.lock().take() else {
-        return false;
+        return;
     };
-    let off = vdd_unforce(view.window()) == Some(true);
-    if off {
-        VDD_OFF_AT.store(narf_time::monotonic_ns().max(1), Ordering::Release);
+    VDD_SETTLE_UNTIL.store(0, Ordering::Release);
+    if vdd_unforce(view.window()) == Some(true) {
+        PANEL_POWER_OFF_AT.store(narf_time::monotonic_ns().max(1), Ordering::Release);
     }
     drop(vdd);
-    off
 }
 
 /// `edp_panel_vdd_work`: once no transfer has re-armed it for
 /// `5 * panel_power_cycle_delay`, drop the VDD force under the KMS owner,
-/// then keep the owner for the panel's power-cycle delay so no panel power
-/// sequence starts inside it.
+/// taken only for the drop.
 async fn vdd_off_worker(display: Arc<Display>) {
     loop {
         let off_at = {
@@ -494,13 +591,12 @@ async fn vdd_off_worker(display: Arc<Display>) {
                 }
             }
         };
-        let now = narf_time::monotonic_ns();
-        if off_at > now {
-            narf_time::sleep(core::time::Duration::from_nanos(off_at - now)).await;
+        if off_at > narf_time::monotonic_ns() {
+            sleep_until(off_at).await;
             continue;
         }
-        let conversation = match display.aux_conversation().await {
-            Ok(conversation) => conversation,
+        let owner = match display.aux_conversation().await {
+            Ok(owner) => owner,
             Err(FsError::Busy) => {
                 vdd_rearm();
                 continue;
@@ -513,6 +609,7 @@ async fn vdd_off_worker(display: Arc<Display>) {
                 continue;
             }
         };
+        // A transfer may have re-armed it while the owner was awaited.
         if VDD
             .lock()
             .as_ref()
@@ -520,11 +617,7 @@ async fn vdd_off_worker(display: Arc<Display>) {
         {
             continue;
         }
-        if edp_vdd_off_sync(&conversation.view()) {
-            let cycle = pps_ms(crate::intel_gpu_edp::panel_delays().t11_t12);
-            narf_time::msleep(cycle).await;
-        }
-        drop(conversation);
+        edp_vdd_off_sync(&owner.view());
     }
 }
 

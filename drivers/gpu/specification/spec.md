@@ -649,17 +649,24 @@ is installed) registers the display-14/20/30/35 channels: AUX A when DDI A
 drives the panel, then each external port the display drives and the VBT
 declares DP, named `AUX A/DDI A/PHY A`, `AUX B/DDI B/PHY B`,
 `AUX USBC<n>/DDI TC<n>/PHY TC<n>` (`intel_dp_aux_init`), probe off, parented
-to the PCI function; the eDP connector's `ddc` is AUX A's adapter. A
-conversation holds `intel_gpu_kms::Display::aux_conversation` (the KMS owner
-mutex, D0, `DC_off`); each transaction takes `intel_gpu_aux::AuxExclusion`
+to the PCI function; the eDP connector's `ddc` is AUX A's adapter. Each AUX
+transaction holds `intel_gpu_kms::Display::aux_conversation` (the KMS owner
+mutex, D0, `DC_off`) for itself only, takes `intel_gpu_aux::AuxExclusion`
 (the try-locked transport lock, waited for) and runs
 `IntelAux::transfer_msg` (`intel_dp_aux_transfer`/`intel_dp_aux_xfer`:
 reply nibble in `msg.reply`, five attempts, sleeping waits, Linux errnos;
-`transact` is unchanged). eDP: a dark panel gets VDD (`EDP_FORCE_VDD`, power
-cycle and power-up delays, AUX A's power request), dropped
+`transact` is unchanged); a route that changes between transactions ends the
+conversation. eDP: a dark panel gets VDD (`EDP_FORCE_VDD`, AUX A's power
+request) in non-sleeping steps under the owner; the power-cycle remainder
+since `panel_power_off_time`, the 10 ms idle-cycle polls (5 s bound) and the
+power-up delay are slept with the owner released. The force drops
 `5 * panel_power_cycle_delay` after the last transfer or at system suspend
-(`Platform::aux_vdd_off_sync`). External ports transfer only over the live DP
-route on the port (`intel_gpu_xelpg_external::dp_route_aux`), else `-ENXIO`.
+(`Platform::aux_vdd_off_sync`), without sleeping, stamping
+`panel_power_off_time`; `Platform::panel_settle` makes a KMS session on the
+dark panel wait out the power-up and power-cycle delays with the owner
+released (`intel_dp_aux::panel_settle_ns`). External ports transfer only
+over the live DP route on the port (`intel_gpu_xelpg_external::dp_route_aux`),
+else `-ENXIO`.
 Not registered: display 9/11/12 and discrete Arc displays (no sleeping owner
 covers their PPS, port and TC state).
 

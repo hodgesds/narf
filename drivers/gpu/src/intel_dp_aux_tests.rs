@@ -3,8 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! i915 DP AUX channel smokes: the channel names and the ports that get
-//! one, the eDP VDD force and drop (`intel_pps_vdd_on_unlocked`,
-//! `intel_pps_vdd_off_sync_unlocked`), AUX A's power request, and the
+//! one, the eDP VDD steps, force and drop (`intel_pps_vdd_on_unlocked` with
+//! its waits taken with the owner released, `intel_pps_vdd_off_sync_unlocked`),
+//! AUX A's power request, and the
 //! registration (adapters, `/dev/drm_dp_aux<N>`, the eDP connector's
 //! `ddc`) over a fake owner and sink.
 
@@ -66,36 +67,87 @@ kernel_test_in!(
 );
 
 fn smoke_intel_dp_aux_edp_vdd() -> TestResult {
+    const MS: u64 = 1_000_000;
     let delays = PanelDelays {
-        t1_t3: 10,
-        t11_t12: 10,
+        t1_t3: 2100,
+        t11_t12: 5000,
         ..PanelDelays::SPEC_DEFAULTS
     };
-    let force = |io: &MockMmio| narf_scheduler::block_on_spin(vdd_force(io, delays, None));
-    // A powered panel needs no force.
+    let dark = || {
+        let io = MockMmio::default();
+        io.set_read(PP_STATUS, 0);
+        io.set_read(PP_CONTROL, 0x60);
+        io
+    };
+    let none = PpsTimes::default();
+    let now = 10_000 * MS;
+    // A powered panel, or one already forced, is ready: nothing written.
     let io = MockMmio::default();
     io.set_read(PP_STATUS, PP_ON | 0x8);
     io.set_read(PP_CONTROL, PANEL_POWER_ON);
-    if force(&io) != Ok(false) || !io.writes.borrow().is_empty() {
-        return TestResult::Fail("a powered panel is left alone");
+    let mut poll = None;
+    if vdd_step(&io, delays, now, none, &mut poll) != Ok(VddStep::Ready) {
+        return TestResult::Fail("a powered panel needs no force");
     }
-    // A dark panel: off-idle, then EDP_FORCE_VDD on the control word.
-    let io = MockMmio::default();
-    io.set_read(PP_STATUS, 0);
-    io.set_read(PP_CONTROL, 0x60);
-    if force(&io) != Ok(true) || io.writes_to(PP_CONTROL) != [0x60 | EDP_FORCE_VDD] {
-        return TestResult::Fail("a dark panel gets EDP_FORCE_VDD");
-    }
-    let io = MockMmio::default();
-    io.set_read(PP_STATUS, 0);
+    let io = dark();
     io.set_read(PP_CONTROL, EDP_FORCE_VDD);
-    if force(&io) != Ok(false) || !io.writes.borrow().is_empty() {
+    if vdd_step(&io, delays, now, none, &mut poll) != Ok(VddStep::Ready)
+        || !io.writes.borrow().is_empty()
+    {
         return TestResult::Fail("a forced VDD is not forced again");
     }
     let io = MockMmio::default();
     io.set_read(PP_STATUS, u32::MAX);
     io.set_read(PP_CONTROL, u32::MAX);
-    if force(&io) != Err(EIO) || !io.writes.borrow().is_empty() {
+    if vdd_step(&io, delays, now, none, &mut poll) != Err(EIO) {
+        return TestResult::Fail("an unreadable sequencer is -EIO");
+    }
+    // wait_panel_power_cycle: the rest of the 500 ms since the drop.
+    let io = dark();
+    let off = PpsTimes {
+        panel_power_off: now - 200 * MS,
+        vdd_settle: 0,
+    };
+    if vdd_step(&io, delays, now, off, &mut poll) != Ok(VddStep::Wait(now + 300 * MS))
+        || off.settled_at(delays) != now + 300 * MS
+    {
+        return TestResult::Fail("the power-cycle remainder is waited out, owner released");
+    }
+    if vdd_step(&io, delays, now + 300 * MS, off, &mut poll) != Ok(VddStep::Force) {
+        return TestResult::Fail("an idle sequencer after the cycle is forced");
+    }
+    // The sequencer's own cycle: 10 ms polls, then the force after 5 s.
+    let io = dark();
+    io.set_read(PP_STATUS, PP_CYCLE_DELAY_ACTIVE);
+    let mut poll = None;
+    if vdd_step(&io, delays, now, none, &mut poll) != Ok(VddStep::Wait(now + 10 * MS))
+        || poll != Some(now)
+        || vdd_step(&io, delays, now + 4_990 * MS, none, &mut poll)
+            != Ok(VddStep::Wait(now + 5_000 * MS))
+        || vdd_step(&io, delays, now + 5_000 * MS, none, &mut poll) != Ok(VddStep::Force)
+    {
+        return TestResult::Fail("wait_panel_status polls 10 ms for at most 5 s");
+    }
+    // A force inside its power-up delay holds every step off.
+    let settling = PpsTimes {
+        panel_power_off: 0,
+        vdd_settle: now + 210 * MS,
+    };
+    let io = dark();
+    io.set_read(PP_CONTROL, EDP_FORCE_VDD);
+    if vdd_step(&io, delays, now, settling, &mut poll) != Ok(VddStep::Wait(now + 210 * MS))
+        || settling.settled_at(delays) != now + 210 * MS
+    {
+        return TestResult::Fail("the power-up delay is waited out, owner released");
+    }
+    // The force: EDP_FORCE_VDD on the control word, the power-up delay owed.
+    let io = dark();
+    if vdd_force(&io) != Ok(true) || io.writes_to(PP_CONTROL) != [0x60 | EDP_FORCE_VDD] {
+        return TestResult::Fail("a dark panel gets EDP_FORCE_VDD");
+    }
+    let io = MockMmio::default();
+    io.set_read(PP_CONTROL, u32::MAX);
+    if vdd_force(&io) != Err(EIO) || !io.writes.borrow().is_empty() {
         return TestResult::Fail("an unreadable sequencer is -EIO, untouched");
     }
     // The drop.
@@ -114,7 +166,7 @@ fn smoke_intel_dp_aux_edp_vdd() -> TestResult {
     if vdd_unforce(&io).is_some() || !io.writes.borrow().is_empty() {
         return TestResult::Fail("no force, nothing to drop");
     }
-    if pps_ms(2100) != 210 || pps_ms(6101) != 611 {
+    if pps_ms(2100) != 210 || pps_ms(6101) != 611 || none.settled_at(delays) != 0 {
         return TestResult::Fail("pps_units_to_msecs rounds 100 us units up");
     }
     TestResult::Pass

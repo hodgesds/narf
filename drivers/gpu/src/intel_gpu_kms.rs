@@ -358,6 +358,14 @@ pub(crate) trait Platform:
     /// a `drm_dp_aux` conversation left on the panel ([`crate::intel_dp_aux`])
     /// is dropped now. Runs under this owner's mutex. Default: none.
     fn aux_vdd_off_sync(&self) {}
+    /// The wait a session on the dark panel owes before it keeps this
+    /// owner: the power-up delay of a VDD force a `drm_dp_aux` channel is
+    /// sequencing, or the power-cycle delay its VDD drop started
+    /// (`wait_panel_power_cycle`, run by whoever powers the panel next).
+    /// The session waits with the owner released. Default: none.
+    fn panel_settle(&self) -> Option<Wait<'_>> {
+        None
+    }
     /// A vblank reference on Pipe A through a display interrupt owner
     /// (`drm_vblank_get`, its interrupt unmasked while held). Default: no
     /// display interrupt owner, and vblank waits read the frame counter.
@@ -1067,6 +1075,12 @@ impl Platform for Physical {
     fn aux_vdd_off_sync(&self) {
         crate::intel_dp_aux::edp_vdd_off_sync(&self.aux_view());
     }
+    fn panel_settle(&self) -> Option<Wait<'_>> {
+        let ns = crate::intel_dp_aux::panel_settle_ns()?;
+        Some(Box::pin(narf_time::sleep(
+            core::time::Duration::from_nanos(ns),
+        )))
+    }
     /// Display 9 with the Gen9 interrupt owner (`narf.intel.gen9_irq=1`):
     /// Pipe A's vblank interrupt (`bdw_enable_vblank`). Display 11 and
     /// later have no display interrupt owner.
@@ -1473,9 +1487,10 @@ impl Display {
         self.platform.internal_primary_claimed()
     }
 
-    /// One `drm_dp_aux` conversation on this display's AUX channels
-    /// ([`crate::intel_dp_aux`]): the function resumed and in D0, this
-    /// owner's mutex held, and `DC_off` (the AUX power domain) held. The
+    /// One `drm_dp_aux` AUX transaction (or VDD step) on this display's
+    /// AUX channels ([`crate::intel_dp_aux`]), never held across a longer
+    /// sleep: the function resumed and in D0, this owner's mutex held, and
+    /// `DC_off` (the AUX power domain) held. The
     /// panel's link training, PSR and PPS sequencing and every external
     /// route change (TC connect, PHY ownership, AUX power) run under the
     /// same mutex, as `intel_pps_lock` and `intel_digital_port_lock` keep
@@ -2268,6 +2283,17 @@ impl<M: Platform> Device<M> {
         // touches a register, and stays active until the session ends.
         let rpm = self.platform.display_rpm().await?;
         let mut state = self.state.lock().await;
+        // A dark panel inside a `drm_dp_aux` VDD power-up delay or the
+        // power-cycle delay a VDD drop started: wait it out with the owner
+        // released, then take it again and re-check.
+        while state.panel_off {
+            let Some(settle) = self.platform.panel_settle() else {
+                break;
+            };
+            drop(state);
+            settle.await;
+            state = self.state.lock().await;
+        }
         if state.blocked || state.failed || self.platform.reset_lost() {
             return Err(FsError::NoDevice);
         }
