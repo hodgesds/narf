@@ -304,21 +304,34 @@ fn smoke_pl031_qemu_alarm_interrupt() -> TestResult {
     if !rtc_class::has_alarm() || !rtc_class::name_show().starts_with("rtc-pl031 ") {
         return TestResult::Fail("rtc0 is not the PL031");
     }
-    let before = irq_count();
-    let now = i64::from(dev.read_time());
-    if dev.set_alarm(now + 2, now, true).is_err() {
-        return TestResult::Fail("set_alarm two seconds out");
+    // An earlier smoke's kick may still be due to run the class core's
+    // timer work, whose `alarm_disable` (no timers queued) would mask the
+    // alarm armed below; swapping the hardware in place drops the kick.
+    let hw = rtc_class::__swap_hardware_for_test(None);
+    rtc_class::__swap_hardware_for_test(hw);
+    for _attempt in 0..2 {
+        let before = irq_count();
+        let now = i64::from(dev.read_time());
+        if dev.set_alarm(now + 2, now, true).is_err() {
+            return TestResult::Fail("set_alarm two seconds out");
+        }
+        // A test-only wait with interrupts deliverable: the driver never
+        // polls.
+        let deadline = narf_time::monotonic_ns() + 4_000_000_000;
+        while irq_count() == before && narf_time::monotonic_ns() < deadline {
+            narf_scheduler::block_on(narf_time::sleep_ms(50));
+        }
+        let disarmed = dev.io.read(RTCIMSC) & RTC_BIT_AI == 0;
+        let _ = dev.alarm_irq_enable(false);
+        if irq_count() != before {
+            return TestResult::Pass;
+        }
+        // Masked under us by a late timer-work run: arm once more.
+        if !disarmed {
+            break;
+        }
     }
-    // A test-only wait with interrupts deliverable: the driver never polls.
-    let deadline = narf_time::monotonic_ns() + 5_000_000_000;
-    while irq_count() == before && narf_time::monotonic_ns() < deadline {
-        narf_scheduler::block_on(narf_time::sleep_ms(50));
-    }
-    let _ = dev.alarm_irq_enable(false);
-    if irq_count() == before {
-        return TestResult::Fail("no PL031 alarm interrupt within five seconds");
-    }
-    TestResult::Pass
+    TestResult::Fail("no PL031 alarm interrupt within four seconds")
 }
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!(
