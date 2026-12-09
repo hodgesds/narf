@@ -5986,8 +5986,10 @@ static COMMIT_TIME_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 static COMMIT_TIME_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// What transactions cost on this machine: one console line per
-/// [`COMMIT_TIME_WINDOW`] commits, since every mutator waits for them and only
-/// a real root shows their size.
+/// [`COMMIT_TIME_WINDOW`] commits. The time is the freeze — the part of a
+/// commit every mutator waits for (`TRANS_STATE_COMMIT_START` to
+/// `UNBLOCKED`; the write-out after it runs with the transaction open) —
+/// and only a real root shows its size.
 fn note_commit_time(gen: u64, cycles: u64) {
     use core::sync::atomic::Ordering::Relaxed;
     COMMIT_TIME_TOTAL.fetch_add(cycles, Relaxed);
