@@ -1925,7 +1925,14 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   order's block statistics. Each successful ownership handoff updates
   one per-node atomic free-page total after removing a frame from the free pool
   or after publishing it back; watermark and aggregate-free checks read those
-  counters without walking or locking all buddy zones. Cache refill, spill,
+  counters without walking or locking all buddy zones. The per-zone gates
+  (zone watermarks, the Dma32 lowmem reserve, the reclaim goal, cache sizing)
+  read each zone's free-list and managed page counts from a lock-free copy
+  that every zone-lock holder republishes as it releases the lock (Linux
+  `zone_page_state` / `zone_managed_pages` under `zone_watermark_fast`), so
+  the values are exactly a lock holder's and no allocation takes a zone lock
+  to read a counter: a frame served from the per-CPU cache takes none. A zone
+  is reachable only through the guard that republishes. Cache refill, spill,
   and drain merely move already-free frames and therefore do not change the
   total. Batched final-owner return uses fixed
   64-frame stack chunks and holds the cache lock through buddy publication of
