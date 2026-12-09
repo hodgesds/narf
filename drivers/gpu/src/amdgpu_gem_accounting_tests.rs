@@ -299,7 +299,7 @@ fn a_walk_copies_the_handles_out_and_counts_with_the_table_free() -> TestResult 
         || !Arc::ptr_eq(&candidates[1], &second)
         || !Arc::ptr_eq(&candidates[2], &third)
     {
-        return TestResult::Fail("eviction candidates are not each buffer once, oldest first");
+        return TestResult::Fail("eviction candidates are not each buffer once, coldest first");
     }
     TestResult::Pass
 }

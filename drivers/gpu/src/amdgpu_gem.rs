@@ -587,6 +587,10 @@ pub struct GemObject {
     /// monotonic_ns before which a lookup does not try to move the buffer
     /// again (0: no such time): set when a move was refused at publication.
     retry_ns: AtomicU64,
+    /// monotonic_ns this buffer was last named by a CS validation/lookup
+    /// (creation counts as the first use): evictions walk coldest first, as
+    /// TTM's LRU does.
+    last_used_ns: AtomicU64,
     stats: Option<Arc<stats::CardStats>>,
 }
 
@@ -688,6 +692,23 @@ impl GemObject {
                 accounting::note_first_eviction(self.card, self.byte_len);
             }
         }
+    }
+    /// Stamp this buffer used now: a CS validation/lookup names it, so it
+    /// moves to the hot end of the eviction order, as TTM moves a validated
+    /// BO to its LRU tail.
+    fn record_use(&self) {
+        self.last_used_ns
+            .store(narf_time::monotonic_ns(), Ordering::Relaxed);
+    }
+    /// The last-use stamp `record_use` writes, for eviction order.
+    pub(crate) fn last_used_ns(&self) -> u64 {
+        self.last_used_ns.load(Ordering::Relaxed)
+    }
+    /// Test-only last-use stamp, so an eviction test can order buffers
+    /// without depending on the clock advancing between creations.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn set_last_used_ns(&self, ns: u64) {
+        self.last_used_ns.store(ns, Ordering::Relaxed);
     }
     /// Refuse CPU/deferred/unregistered leases before asynchronous copying,
     /// not only at commit: a deferred CPU writer could race staging reads.
@@ -1511,25 +1532,31 @@ pub fn set_lru_eviction(card: u32, on: bool) {
     }
 }
 
-/// The buffers an eviction on card `card` considers, oldest first, each
+/// The buffers an eviction on card `card` considers, coldest first, each
 /// once: every live buffer of an LRU card (`set_lru_eviction`), else those
-/// its opens' handle tables hold.
+/// its opens' handle tables hold. A buffer no recent CS named goes before
+/// one still in use, as TTM's LRU does; ties keep creation order (the sort
+/// is stable, and a fresh buffer's stamp is its creation time).
 fn eviction_candidates(card: u32) -> Vec<Arc<GemObject>> {
-    if LRU_CARDS.lock().contains(&card) {
-        return card_objects(card);
-    }
-    let tables: Vec<_> = GEM_TABLES
-        .lock()
-        .iter()
-        .filter(|(c, _)| *c == card)
-        .filter_map(|(_, table)| table.upgrade())
-        .collect();
-    table_objects(&tables)
+    let mut candidates = if LRU_CARDS.lock().contains(&card) {
+        card_objects(card)
+    } else {
+        let tables: Vec<_> = GEM_TABLES
+            .lock()
+            .iter()
+            .filter(|(c, _)| *c == card)
+            .filter_map(|(_, table)| table.upgrade())
+            .collect();
+        table_objects(&tables)
+    };
+    candidates.sort_by_key(|object| object.last_used_ns());
+    candidates
 }
 
-/// Every live buffer created on card `card`, oldest first. The registry's
-/// IRQ-safe lock is held only to upgrade its entries into storage reserved
-/// beforehand: nothing is allocated, compared or dropped under it.
+/// Every live buffer created on card `card`, in registry (creation) order.
+/// The registry's IRQ-safe lock is held only to upgrade its entries into
+/// storage reserved beforehand: nothing is allocated, compared or dropped
+/// under it.
 fn card_objects(card: u32) -> Vec<Arc<GemObject>> {
     let mut objects: Vec<Arc<GemObject>> = Vec::new();
     loop {
@@ -2197,6 +2224,7 @@ impl GemState {
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
             retry_ns: AtomicU64::new(0),
+            last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
         })
     }
@@ -2221,6 +2249,9 @@ impl GemState {
     }
     fn validated(&self, handle: u32) -> Option<Arc<GemObject>> {
         let object = self.get(handle)?;
+        // A validation names the buffer for this submission: it is hot now,
+        // so evictions take colder buffers first.
+        object.record_use();
         let target_vram = object.preferred_domains() & u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM) != 0;
         if target_vram == object.system() && !object.move_deferred() {
             // Lookup's opportunistic promotion must not publish VRAM while
@@ -2348,6 +2379,7 @@ impl GemState {
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
             retry_ns: AtomicU64::new(0),
+            last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
         })?;
         Ok((handle, pitch, byte_len))
@@ -2376,6 +2408,7 @@ impl GemState {
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
             retry_ns: AtomicU64::new(0),
+            last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
         };
         let handle = self.insert(object)?;
@@ -2589,6 +2622,7 @@ impl CreateRequest {
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
             retry_ns: AtomicU64::new(0),
+            last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
         }
     }
@@ -2855,6 +2889,7 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
         retry_ns: AtomicU64::new(0),
+        last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         stats: None,
     };
     let handle = state.insert(object)?;

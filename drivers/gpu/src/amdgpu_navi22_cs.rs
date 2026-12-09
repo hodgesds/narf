@@ -644,6 +644,9 @@ pub async fn register(boot: &mut crate::amdgpu_navi22_boot::ColdBoot) {
                     });
             }
             crate::amdgpu_gem::register_vram_heap(card, heap.clone());
+            // Evictions see every buffer of the card, framebuffer-only ones
+            // included, as TTM's LRU does.
+            crate::amdgpu_gem::set_lru_eviction(card, true);
             // amdgpu_vm_pt_create on a dGPU: client page tables live in this
             // CPU-visible VRAM, committed by the HDP flush (both hubs walk
             // them; MMHUB cannot walk system-RAM tables). Before any job:
@@ -834,6 +837,9 @@ pub fn register_raphael(boot: &mut crate::amdgpu_raphael_boot::ColdBoot) {
         }
         if let Some((chunk, heap)) = client.as_ref() {
             crate::amdgpu_gem::register_vram_heap(card, heap.clone());
+            // Evictions see every buffer of the card, framebuffer-only ones
+            // included, as TTM's LRU does.
+            crate::amdgpu_gem::set_lru_eviction(card, true);
             let _ = writeln!(
                 narf_console::Writer,
                 "amdgpu: raphael client VRAM heap {} MiB, VMIDs {first}-{last}",
