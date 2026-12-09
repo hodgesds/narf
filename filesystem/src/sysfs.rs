@@ -60,6 +60,7 @@ mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
 mod clocksource;
+mod edac;
 mod firmware;
 pub mod firmware_acpi;
 mod firmware_dt;
@@ -67,12 +68,11 @@ mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
 mod hugetlb;
-mod edac;
-#[cfg(target_arch = "x86_64")]
-mod machinecheck;
 pub(crate) mod kernel_irq;
 mod ksm;
 mod ksysfs;
+#[cfg(target_arch = "x86_64")]
+mod machinecheck;
 mod module_kobj;
 mod pci_hooks;
 #[cfg(target_arch = "x86_64")]

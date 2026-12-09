@@ -52,19 +52,19 @@ pub mod ec;
 /// it depends on the EC's `_Qxx` registry to land events.
 #[cfg(target_arch = "x86_64")]
 pub mod ec_hotkeys;
+#[cfg(target_arch = "x86_64")]
+pub mod edac;
 pub mod fan;
 pub mod intel_hid;
 /// Intel VSEC / PMT — telemetry + crashlog capability discovery.
 #[cfg(target_arch = "x86_64")]
 pub mod intel_vsec;
 pub mod ipmi;
-#[cfg(target_arch = "x86_64")]
-pub mod mce;
-#[cfg(target_arch = "x86_64")]
-pub mod edac;
 pub mod itco_wdt;
 #[cfg(target_arch = "x86_64")]
 pub mod lid;
+#[cfg(target_arch = "x86_64")]
+pub mod mce;
 /// Intel MEI / HECI — host interface to the CSME. Uses PCI
 /// config-space firmware-status words and an MMIO register block
 /// that only appear on Intel PCHs.

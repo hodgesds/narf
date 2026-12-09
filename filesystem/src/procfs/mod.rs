@@ -3474,7 +3474,11 @@ fn hugetlb_report_meminfo(s: &mut String) {
         h.surplus,
         hugetlb::DEFAULT_HSTATE.bytes() / 1024
     );
-    let _ = writeln!(s, "Hugetlb:        {:>8} kB", hugetlb::hugetlb_total_bytes() / 1024);
+    let _ = writeln!(
+        s,
+        "Hugetlb:        {:>8} kB",
+        hugetlb::hugetlb_total_bytes() / 1024
+    );
 }
 
 /// Bytes `fs/proc_namespace.c::mangle()` escapes in a device name or

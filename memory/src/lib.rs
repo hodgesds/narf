@@ -38,12 +38,12 @@ pub mod context;
 pub mod diag;
 pub mod domain_heap;
 pub mod domain_state;
+pub mod edac;
 pub mod frame;
 pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
-pub mod edac;
 mod ioremap_cache;
 #[cfg(feature = "kasan")]
 pub mod kasan;
