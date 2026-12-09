@@ -149,8 +149,8 @@ pub mod thinkpad {
         hkey: String,
         /// `tp_features.battery_force_primary` (`battery_quirk_table`).
         force_primary: bool,
-        /// `msleep` for `tpacpi_battery_set_validate`.
-        delay_us: fn(u64),
+        /// `msleep(ms)` for `tpacpi_battery_set_validate`.
+        msleep: fn(u64),
         state: IrqSafeSpinLock<State>,
     }
 
@@ -168,13 +168,13 @@ pub mod thinkpad {
             acpi: Arc<dyn AcpiMethods>,
             hkey: &str,
             force_primary: bool,
-            delay_us: fn(u64),
+            msleep: fn(u64),
         ) -> Arc<Self> {
             Arc::new(Self {
                 acpi,
                 hkey: String::from(hkey),
                 force_primary,
-                delay_us,
+                msleep,
                 state: IrqSafeSpinLock::new(State::default()),
             })
         }
@@ -262,7 +262,7 @@ pub mod thinkpad {
             if self.get(what, battery)? == value {
                 return Ok(());
             }
-            (self.delay_us)(500_000);
+            (self.msleep)(500);
             if self.get(what, battery)? == value {
                 return Ok(());
             }
@@ -556,6 +556,13 @@ pub mod thinkpad {
         vendor_lenovo && bios_model(bios_version).is_some_and(|m| QUIRKS.contains(&m))
     }
 
+    /// Linux `msleep` from a sysfs store: a timer-wheel sleep, through
+    /// `wait_sync`, which parks the writing task (no lock is held here;
+    /// `Kobject::attr_store` drops its map lock before calling in).
+    fn msleep(ms: u64) {
+        narf_filesystem::wait_sync(narf_time::msleep(ms));
+    }
+
     /// `tpacpi_battery_init`: register the hook for the HKEY device at
     /// `hkey`.
     pub fn register(hkey: &str) -> crate::battery_hook::HookId {
@@ -567,7 +574,7 @@ pub mod thinkpad {
             Arc::new(crate::battery_hook::AmlMethods),
             hkey,
             force_primary(lenovo, &dmi.bios_version),
-            crate::amd_smu::spin_us,
+            msleep,
         );
         crate::battery_hook::battery_hook_register(Arc::new(Hook(tp)))
     }

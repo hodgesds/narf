@@ -112,7 +112,12 @@ impl Drop for TestBattery {
     }
 }
 
-fn no_delay(_: u64) {}
+/// Milliseconds the ThinkPad backend asked to sleep.
+static SLEPT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn record_msleep(ms: u64) {
+    SLEPT_MS.fetch_add(ms, Ordering::AcqRel);
+}
 
 fn eio() -> FsError {
     ext::eio()
@@ -268,7 +273,8 @@ fn smoke_battery_hook_thinkpad() -> TestResult {
     });
     let acpi = Arc::new(thinkpad_fake(&fw));
     let bat = TestBattery::publish("BATHK-tp", "\\_SB.PCI0.LPC0.EC0.BAT0");
-    let tp = thinkpad::Thinkpad::new(acpi.clone(), HKEY, false, no_delay);
+    SLEPT_MS.store(0, Ordering::Release);
+    let tp = thinkpad::Thinkpad::new(acpi.clone(), HKEY, false, record_msleep);
     let id = battery_hook_register(Arc::new(thinkpad::Hook(tp)));
     let result = (|| {
         if !battery_hook_registered(id) {
@@ -320,10 +326,19 @@ fn smoke_battery_hook_thinkpad() -> TestResult {
         {
             return TestResult::Fail("an unavailable behaviour must be EINVAL");
         }
-        // The EC ignores the write: read back twice, then EIO.
+        // Every write so far read back at once: no sleep.
+        if SLEPT_MS.load(Ordering::Acquire) != 0 {
+            return TestResult::Fail("a confirmed write must not sleep");
+        }
+        // The EC ignores the write: read back, msleep(500), read back
+        // again, then EIO. Only force-discharge (1 → 0) misses;
+        // inhibit is already 0.
         fw.stuck.store(true, Ordering::Release);
         if bat.store("charge_behaviour", "auto") != Some(Err(eio())) {
             return TestResult::Fail("an unconfirmed behaviour must be EIO");
+        }
+        if SLEPT_MS.load(Ordering::Acquire) != 500 {
+            return TestResult::Fail("an unconfirmed write must msleep(500) once");
         }
         fw.stuck.store(false, Ordering::Release);
         if bat.store("charge_behaviour", "auto") != Some(Ok(()))
