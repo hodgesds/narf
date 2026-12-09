@@ -276,8 +276,13 @@ that motivates kernel-page-table-isolation.
 
 - Kernel↔user: a per-CPU baseline, not full coverage. On
   x86_64, Automatic IBRS (or legacy IBRS where Auto-IBRS is
-  unavailable) plus STIBP and SSBD, applied per CPU at boot
-  (`arch/src/speculation.rs`, `arch/src/x86_64/spec_ctrl.rs`);
+  unavailable) plus STIBP, applied per CPU at boot
+  (`arch/src/speculation.rs`, `arch/src/x86_64/spec_ctrl.rs`),
+  with Speculative Store Bypass mitigated per task rather
+  than in that baseline: SSBD is set while a task runs that
+  asked for it through `prctl(PR_SET_SPECULATION_CTRL)` or
+  that seccomp opted in (Linux's default `prctl` mode), and
+  for every task only with `spec_store_bypass_disable=on`;
   on aarch64, PSTATE.SSBS. That is the whole of the enforced
   kernel↔user posture. IBPB (`spec_ctrl::ibpb`) and the L1D
   flush (`spec_ctrl::l1d_flush`) exist as unwired primitives
