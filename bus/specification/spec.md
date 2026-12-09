@@ -1147,7 +1147,9 @@ pub fn pci_driver_core::{driver_names, bound_driver, can_unbind}(..);
 pub fn pci_enable::{enable_count, enable_store}(..);          // enable_cnt
 pub fn pci_reset::{reset_supported_at_add, reset_method_show, reset_method_store, reset_function, reset_store}(..);
 pub fn pci_reset::set_acpi_reset_hook(fn(&BusDevice, probe: bool) -> Result<(), PciOpError>);
-pub fn pci_reset::register_reset_hooks(driver: &'static str, prepare: fn(BusDevice), done: fn(BusDevice));
+pub fn pci_reset::register_reset_hooks(driver: &'static str,
+    prepare: fn(BusDevice, &Cap<BusDeviceCap, Write>) -> Result<(), PciOpError>, // Err: reset refused
+    done: fn(BusDevice, &Cap<BusDeviceCap, Write>));
 pub fn pci_remove::{remove, rescan_all, rescan_device_bus}(&Cap<BusRegistryCap, Grant>, ..);
 pub fn pci_resources::{record, resources, find_resource}(..);  // sized BARs + ROM, recorded once
 pub fn pci_resources::sized_bar(BusAddr, idx: u8) -> Option<(u64, u64)>; // what read_bar last sized

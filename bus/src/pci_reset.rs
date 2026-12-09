@@ -19,19 +19,23 @@
 //! built-in driver without them keeps its device: a reset under a driver
 //! that cannot re-initialise would leave it driving dead state, so the
 //! reset answers `-EBUSY` (Linux warns "resetting" and proceeds).
+//! LINUX-GAP: `reset_prepare` may refuse (an `Err` ends the reset with
+//! that error before the device is touched), where Linux's is void and
+//! the driver cancels whatever it has in flight: NARF's drivers refuse
+//! rather than reset under DMA they could not stop.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use narf_capabilities::{Cap, Grant};
+use narf_capabilities::{Cap, Grant, Write};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::addr::BusAddr;
 use crate::device::BusDevice;
 use crate::pci_cfg::{self, exp};
 use crate::pci_driver_core::PciOpError;
-use crate::registry::BusRegistryCap;
+use crate::registry::{BusDeviceCap, BusRegistryCap};
 
 /// `pci_reset_fn_methods[]` names, indexed by method number (0 = end of
 /// list). `PCI_NUM_RESET_METHODS` is the table length.
@@ -76,21 +80,28 @@ pub fn set_acpi_reset_hook(hook: AcpiResetHook) {
     ACPI_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
-/// A driver's `pci_error_handlers::reset_prepare` / `reset_done`.
-pub type ResetHook = fn(device: BusDevice);
+/// A driver's `pci_error_handlers::reset_prepare`: quiesce and drop
+/// hardware state, with the function's authority. `Err` keeps the device
+/// (the reset answers that error and touches nothing).
+pub type ResetPrepareHook =
+    fn(device: BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Result<(), PciOpError>;
 
-static HOOKS: IrqSafeSpinLock<Vec<(&'static str, ResetHook, ResetHook)>> =
+/// A driver's `pci_error_handlers::reset_done`: re-initialise after the
+/// reset (and the config-space restore).
+pub type ResetDoneHook = fn(device: BusDevice, cap: &Cap<BusDeviceCap, Write>);
+
+static HOOKS: IrqSafeSpinLock<Vec<(&'static str, ResetPrepareHook, ResetDoneHook)>> =
     IrqSafeSpinLock::new(Vec::new());
 
 /// Register driver `name`'s `reset_prepare` (quiesce, drop hardware
 /// state) and `reset_done` (re-initialise) callbacks.
-pub fn register_reset_hooks(name: &'static str, prepare: ResetHook, done: ResetHook) {
+pub fn register_reset_hooks(name: &'static str, prepare: ResetPrepareHook, done: ResetDoneHook) {
     let mut g = HOOKS.lock();
     g.retain(|e| e.0 != name);
     g.push((name, prepare, done));
 }
 
-fn hooks_of(name: &str) -> Option<(ResetHook, ResetHook)> {
+fn hooks_of(name: &str) -> Option<(ResetPrepareHook, ResetDoneHook)> {
     HOOKS
         .lock()
         .iter()
@@ -509,7 +520,7 @@ pub fn reset_function(
     let (_, cap) = crate::registry::claim_device_cap(authority, device.addr)
         .map_err(|_| PciOpError::NoDevice)?;
     if let Some((prepare, _)) = hooks {
-        prepare(*device);
+        prepare(*device, &cap)?;
     }
     // pci_dev_save_and_disable: D0 first (PM registers default to D0
     // after reset), then the snapshot, then Command = INTx-disable.
@@ -544,7 +555,7 @@ pub fn reset_function(
         let _ = crate::msix::restore_msix(&cap, device, msix);
     }
     if let Some((_, done)) = hooks {
-        done(*device);
+        done(*device, &cap);
     }
     drop(bridge_lock);
     rc
