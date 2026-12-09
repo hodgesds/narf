@@ -808,6 +808,16 @@ impl Physical {
         }
     }
 }
+/// The panel's AUX A on display 14 and later (PSR's sink AUX): the
+/// XELPDP control word, which keeps `XELPDP_DP_AUX_CH_CTL_POWER_REQUEST`
+/// raised on every write (`skl_get_aux_send_ctl` for DISPLAY_VER >= 14), as
+/// the eDP backlight owner's channel does.
+pub(crate) fn psr_aux_a<W: crate::intel_gpu_aux::MmioWindow + ?Sized>(
+    io: &W,
+) -> crate::intel_gpu_aux::IntelAux<'_, W> {
+    crate::intel_gpu_aux::IntelAux::with_base(io, crate::intel_gpu_xelpg::XeLpgPort::A.aux_base())
+}
+
 impl Platform for Physical {
     fn published_epoch(&self) -> Option<u64> {
         let backend = crate::drm_registry::card(self.index)?.intel_user_backend()?;
@@ -1011,22 +1021,18 @@ impl Platform for Physical {
         match self.generation {
             Generation::LunarLake => {
                 let pica = crate::intel_gpu_xe2lpd::PicaFlushed(self);
-                crate::intel_gpu_aux::IntelAux::new(&pica, crate::intel_gpu_ddi::Ddi::A)
-                    .transact(request, reply)
+                psr_aux_a(&pica).transact(request, reply)
             }
             Generation::PantherLake if self.nova() => {
                 let view = crate::intel_gpu_xe3plpd::View(self);
-                crate::intel_gpu_aux::IntelAux::new(&view, crate::intel_gpu_ddi::Ddi::A)
-                    .transact(request, reply)
+                psr_aux_a(&view).transact(request, reply)
             }
             Generation::PantherLake => {
                 let flush = self.display30.is_some_and(|d30| d30.flush);
                 let view = crate::intel_gpu_xe3lpd::View::new(self, flush);
-                crate::intel_gpu_aux::IntelAux::new(&view, crate::intel_gpu_ddi::Ddi::A)
-                    .transact(request, reply)
+                psr_aux_a(&view).transact(request, reply)
             }
-            _ => crate::intel_gpu_aux::IntelAux::new(self, crate::intel_gpu_ddi::Ddi::A)
-                .transact(request, reply),
+            _ => psr_aux_a(self).transact(request, reply),
         }
     }
     fn psr_wm_level_disabled(&self) -> Option<bool> {

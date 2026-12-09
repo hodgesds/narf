@@ -1457,6 +1457,44 @@ kernel_test_in!(
     smoke_kms_cross_open_serialization_and_legacy_exclusion
 );
 
+/// PSR's AUX A on display 14+ writes the XELPDP control word: the channel's
+/// power request stays raised on every write (Gen12's word would clear it).
+fn smoke_kms_psr_aux_keeps_the_aux_power_request() -> TestResult {
+    use crate::dp_aux::{AuxChannel as _, AuxCommand, AuxRequest};
+    use crate::intel_gpu_aux::{
+        AUX_CTL_DONE, AUX_CTL_MSGSIZE_SHIFT, XELPDP_AUX_CH_CTL_POWER_REQUEST,
+    };
+    let ctl = crate::intel_gpu_xelpg::XeLpgPort::A.aux_ctl();
+    let io = crate::intel_gpu_aux::tests::MockMmio::default();
+    // DONE with a one-byte reply (an ACK).
+    io.set_read(
+        ctl,
+        XELPDP_AUX_CH_CTL_POWER_REQUEST | AUX_CTL_DONE | (1 << AUX_CTL_MSGSIZE_SHIFT),
+    );
+    let request = AuxRequest {
+        cmd: AuxCommand::NativeWrite,
+        address: 0x170,
+        data: &[0],
+    };
+    let mut reply = [0u8; 17];
+    if psr_aux_a(&io).transact(&request, &mut reply).is_err() {
+        return TestResult::Fail("PSR's AUX A write was not acked");
+    }
+    let writes = io.writes_to(ctl);
+    if writes.len() != 2
+        || writes
+            .iter()
+            .any(|w| w & XELPDP_AUX_CH_CTL_POWER_REQUEST == 0)
+    {
+        return TestResult::Fail("PSR's AUX A dropped XELPDP_DP_AUX_CH_CTL_POWER_REQUEST");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_kms",
+    smoke_kms_psr_aux_keeps_the_aux_power_request
+);
+
 /// A session on the dark panel waits out a `drm_dp_aux` VDD power-up or
 /// power-cycle delay with the owner released (`wait_panel_power_cycle` run
 /// by whoever powers the panel next); a lit panel never waits.
