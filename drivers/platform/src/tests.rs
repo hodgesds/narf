@@ -2176,33 +2176,6 @@ kernel_test_in!(
     smoke_thinkpad_hkey_brightness_reaches_input_ring
 );
 
-/// ThinkPad battery conservation set/get round-trip.
-fn smoke_thinkpad_battery_conservation_round_trip() -> TestResult {
-    use crate::thinkpad_acpi::{
-        __test_reset, battery_conservation_enabled, set_battery_conservation,
-    };
-
-    __test_reset();
-
-    if battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be false after reset");
-    }
-    set_battery_conservation(true);
-    if !battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be true after set(true)");
-    }
-    set_battery_conservation(false);
-    if battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be false after set(false)");
-    }
-    __test_reset();
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/platform/thinkpad_acpi",
-    smoke_thinkpad_battery_conservation_round_trip
-);
-
 /// ThinkPad dock-in / dock-out HKEY decode.
 fn smoke_thinkpad_dock_hkey_decode() -> TestResult {
     use crate::thinkpad_acpi::{decode_hkey_event, HkeyEvent};

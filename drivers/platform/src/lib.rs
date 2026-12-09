@@ -153,7 +153,7 @@ pub mod think_lmi;
 pub mod registry;
 
 /// Lenovo ThinkPad ACPI platform driver.
-/// Hotkeys via HKEY, LED control, battery conservation, fan control.
+/// Hotkeys via HKEY, battery charge-control hook, fan control.
 #[cfg(target_arch = "x86_64")]
 pub mod thinkpad_acpi;
 

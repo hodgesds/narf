@@ -13,7 +13,8 @@
 //!     mechanisms, never one setter. This file keeps only the HKEY
 //!     dispatch; its 0x60C0 arm calls back into the LED crate to
 //!     re-assert the mic-mute state.
-//!   - Battery conservation mode (stop charging at ~60%)
+//!   - Battery charge control: the HKEY battery hook in
+//!     `battery_charge::thinkpad` (thresholds, `charge_behaviour`)
 //!   - Fan control: level set via the EC field
 //!     `\_SB.PCI0.LPC0.EC0.HFSP` (8-bit, offset 0x2F, `dsdt.dsl:5201`).
 //!     `\_HFNF` does not exist in this firmware (zero hits, decompiled +
@@ -37,8 +38,6 @@
 //!     evaluates `\HFNF` on firmware that declares it; this firmware
 //!     does not, so NARF writes the EC field HFSP directly instead
 //!     (see `set_fan_level`).
-//!   - `battery_conservation_mode_show/store()` — reads/writes BIOS WMI
-//!     variable index 0x44 (line ~9400).
 //!
 //! ## HKEY device
 //!
@@ -59,7 +58,7 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_input::{push_key, KeyCode};
 
@@ -83,49 +82,6 @@ pub const HKEY_TABLET_EXIT: u32 = 0x6021;
 /// Mic-mute LED sync notification.
 /// Reference: `thinkpad_acpi.c` notify 0x60C0 micmute-led handler.
 pub const HKEY_MIC_MUTE_LED: u32 = 0x60C0;
-
-// ── Battery conservation mode ──────────────────────────────────────────
-
-/// Global battery conservation state (set stop-at-60% when true).
-/// Linux stores this in the BIOS NVRAM via WMI index 0x44.
-/// Reference: `thinkpad_acpi.c::tpacpi_battery_conservation_mode_show`.
-static BATTERY_CONSERVATION: AtomicBool = AtomicBool::new(false);
-
-/// Return the current battery conservation mode state.
-pub fn battery_conservation_enabled() -> bool {
-    BATTERY_CONSERVATION.load(Ordering::Relaxed)
-}
-
-/// Enable or disable battery conservation mode (stop-charge-at-60%).
-///
-/// In a live kernel this would write BIOS WMI method `BCTG` / BIOS
-/// NVRAM index 0x44 via the Lenovo BIOS WMI surface
-/// (`thinkpad_acpi.c::tpacpi_battery_conservation_mode_store`).
-/// Here we record the state locally and would trigger the WMI write;
-/// the WMI invocation path is wired in `do_set_conservation`.
-///
-/// Reference: `thinkpad_acpi.c` line ~9430 — writes Arg0=0x21 or 0x20
-/// to `HBIF` (Battery Information) WMI method depending on enable/disable.
-pub fn set_battery_conservation(enable: bool) {
-    BATTERY_CONSERVATION.store(enable, Ordering::Release);
-    do_set_conservation(enable);
-}
-
-fn do_set_conservation(enable: bool) {
-    // Invoke `\_SB.PCI0.LPC0.EC0.HKEY.BCTG` (HBIF WMI index 0x44) via AML.
-    // DSDT-verified: BCTG is a method of HKEY (`dsdt.dsl:18854`, inside
-    // `Scope (HKEY)` under `Scope (\_SB.PCI0.LPC0.EC0)`), not of the EC.
-    // ThinkPad BIOS WMI GUID: "3FC0DE0C-2A72-4B88-BDC5-1D24E64AB5C6"
-    // Command byte: 0x21 = enable conservation, 0x20 = disable.
-    // Reference: thinkpad_acpi.c `tpacpi_battery_conservation_mode_store`.
-    let cmd: u64 = if enable { 0x21 } else { 0x20 };
-    // Best-effort: if the AML method doesn't exist on this system,
-    // the state is still recorded in BATTERY_CONSERVATION.
-    let _ = narf_aml::eval::evaluate_method(
-        r"\_SB.PCI0.LPC0.EC0.HKEY.BCTG",
-        &[narf_aml::Value::Integer(cmd)],
-    );
-}
 
 // ── Fan control ────────────────────────────────────────────────────────
 
@@ -354,6 +310,5 @@ pub fn init() {
 pub fn __test_reset() {
     HOTKEY_COUNT.store(0, Ordering::Relaxed);
     DOCK_IN_COUNT.store(0, Ordering::Relaxed);
-    BATTERY_CONSERVATION.store(false, Ordering::Relaxed);
     FAN_LEVEL.store(0, Ordering::Relaxed);
 }
