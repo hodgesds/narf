@@ -1873,14 +1873,6 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         return;
     }
 
-    // #MC (vector 18, its own IST stack): Linux `do_machine_check`. Returns
-    // when the error is contained, panics when it is not; never reaches the
-    // probe / signal paths below (`super::mce`).
-    if frame.vector == 18 {
-        super::mce::machine_check(frame);
-        return;
-    }
-
     // External IRQ path (vectors 32..=255). Dispatch through the
     // generic dispatch table (driver-registered IRQ wakers) and then
     // EOI. Vector 32 still hits the timer-tick counter directly so
@@ -2064,6 +2056,15 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         if is_tick && (frame.cs & 3) == 3 {
             narf_userspace::handlers::freeze_on_user_tick();
         }
+        return;
+    }
+
+    // #MC (vector 18, its own IST stack): Linux `do_machine_check`. Returns
+    // when the error is contained, panics when it is not; never reaches the
+    // probe / signal paths below (`super::mce`). After the IRQ path, so an
+    // interrupt pays nothing for it.
+    if frame.vector == 18 {
+        super::mce::machine_check(frame);
         return;
     }
 
