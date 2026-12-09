@@ -8195,3 +8195,80 @@ kernel_test_in!(
     "scheduler",
     smoke_scheduler_kernel_any_load_balances_initial_placement
 );
+
+/// Public-surface frequency-hint proof: a policy reaches the governor
+/// through the public methods alone — the free function
+/// [`crate::set_freq_hint`] and [`CpuSchedContext::set_freq_hint`] /
+/// [`CpuSchedContext::clear_freq_hint`] — with no `power` dependency
+/// and no backend knowledge. The hook delivers the exact hint (util,
+/// explicit target, clear) for the exact CPU. Pins the shape an
+/// out-of-crate policy sees; the out-of-crate proof is
+/// `scheduler/policy-example`, whose policy sets hints from `on_tick`.
+/// The capturing hook stays installed after this smoke (there is no
+/// uninstall API, same as the CPU-state hook); no other smoke uses
+/// the frequency-hint hook.
+fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
+    use crate::policy::{active_quantum_unit, CpuSchedContext, CurrentTask};
+    use crate::{CpuId, FreqHint};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static SEEN_CPU: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SEEN_HINT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    fn encode(hint: FreqHint) -> u64 {
+        match hint {
+            FreqHint::Util(u) => u64::from(u),
+            FreqHint::TargetKhz(khz) => (1u64 << 63) | khz,
+            FreqHint::Clear => u64::MAX - 1,
+        }
+    }
+    fn capture(cpu: CpuId, hint: FreqHint) {
+        SEEN_CPU.store(u64::from(cpu.0), Ordering::Release);
+        SEEN_HINT.store(encode(hint), Ordering::Release);
+    }
+
+    crate::set_freq_hint_hook(capture);
+
+    // Free function: util hint for a CPU.
+    SEEN_CPU.store(u64::MAX, Ordering::Release);
+    SEEN_HINT.store(u64::MAX, Ordering::Release);
+    crate::set_freq_hint(CpuId(2), FreqHint::Util(750));
+    if SEEN_CPU.load(Ordering::Acquire) != 2 || SEEN_HINT.load(Ordering::Acquire) != 750 {
+        return TestResult::Fail("set_freq_hint did not deliver Util(750) for cpu 2");
+    }
+
+    // Context method: explicit target for the context's CPU.
+    let ctx = CpuSchedContext {
+        cpu: CpuId(3),
+        topology: crate::topology::current(),
+        vfloor: 0,
+        elapsed: 0,
+        quantum_unit: active_quantum_unit(),
+        current: CurrentTask {
+            id: crate::TaskId(0),
+            class: crate::priority::SchedClass::from_rank(0),
+            priority: crate::priority::Priority(0),
+            vruntime: 0,
+            vdeadline: 0,
+        },
+    };
+    SEEN_CPU.store(u64::MAX, Ordering::Release);
+    SEEN_HINT.store(u64::MAX, Ordering::Release);
+    ctx.set_freq_hint(FreqHint::TargetKhz(5_000_000));
+    if SEEN_CPU.load(Ordering::Acquire) != 3
+        || SEEN_HINT.load(Ordering::Acquire) != (1u64 << 63) | 5_000_000
+    {
+        return TestResult::Fail("ctx.set_freq_hint did not deliver TargetKhz for cpu 3");
+    }
+
+    // Context method: clear withdraws the hint.
+    SEEN_CPU.store(u64::MAX, Ordering::Release);
+    SEEN_HINT.store(u64::MAX, Ordering::Release);
+    ctx.clear_freq_hint();
+    if SEEN_CPU.load(Ordering::Acquire) != 3 || SEEN_HINT.load(Ordering::Acquire) != u64::MAX - 1 {
+        return TestResult::Fail("ctx.clear_freq_hint did not deliver Clear for cpu 3");
+    }
+
+    TestResult::Pass
+}
+kernel_test_in!("scheduler", smoke_sched_public_freq_hint_reaches_hook);

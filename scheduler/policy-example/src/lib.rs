@@ -11,8 +11,8 @@
 //! architecture context-switch functions.
 
 use narf_scheduler::{
-    BudgetEligibility, CpuId, RunQueue, SchedClass, SchedTopology, Scheduler, TaskHandle, TaskMeta,
-    TaskQueueEvent, WorkKind, MAX_CPUS,
+    BudgetEligibility, CpuId, CpuSchedContext, FreqHint, RunQueue, SchedClass, SchedTopology,
+    Scheduler, TaskHandle, TaskMeta, TaskQueueEvent, WorkKind, MAX_CPUS,
 };
 
 /// Example budget-aware strict-class policy.
@@ -100,6 +100,21 @@ impl Scheduler for BudgetAwareClassPolicy {
         // Otherwise the built-in idle-sibling search over the same public
         // surface (LLC, then node, then any CPU).
         topology.select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
+    }
+
+    fn on_tick(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) {
+        // The schedutil-hint shape: the policy knows its queue depth,
+        // so it states the frequency instead of letting the governor
+        // infer it from sampled utilisation. A backlogged CPU wants
+        // full frequency; a drained one returns to governor control.
+        // This is the same public surface an out-of-tree policy uses —
+        // no `power` dependency, no backend knowledge.
+        let backlogged = queue.iter_meta().any(|(_, meta)| meta.runnable);
+        if backlogged {
+            ctx.set_freq_hint(FreqHint::Util(1000));
+        } else {
+            ctx.clear_freq_hint();
+        }
     }
 
     fn on_task_queue_event(&self, _cpu: CpuId, _event: TaskQueueEvent) {
@@ -255,5 +270,30 @@ mod tests {
         assert_eq!(place(&topology, 0, &[2, 3], &[0, 1, 6, 7]), None);
         // Nothing idle at all: no placement.
         assert_eq!(place(&topology, 0, &[], &[0, 1, 2, 3, 4, 5, 6, 7]), None);
+    }
+
+    #[test]
+    fn freq_hint_round_trip_through_public_api() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use narf_scheduler::{set_freq_hint, set_freq_hint_hook, FreqHint};
+
+        static SEEN: AtomicU64 = AtomicU64::new(u64::MAX);
+        fn capture(_cpu: CpuId, hint: FreqHint) {
+            SEEN.store(
+                match hint {
+                    FreqHint::Util(u) => u64::from(u),
+                    FreqHint::TargetKhz(khz) => (1u64 << 63) | khz,
+                    FreqHint::Clear => u64::MAX - 1,
+                },
+                Ordering::Release,
+            );
+        }
+        set_freq_hint_hook(capture);
+        set_freq_hint(CpuId(1), FreqHint::Util(500));
+        assert_eq!(SEEN.load(Ordering::Acquire), 500);
+        set_freq_hint(CpuId(1), FreqHint::TargetKhz(4_000_000));
+        assert_eq!(SEEN.load(Ordering::Acquire), (1u64 << 63) | 4_000_000);
+        set_freq_hint(CpuId(1), FreqHint::Clear);
+        assert_eq!(SEEN.load(Ordering::Acquire), u64::MAX - 1);
     }
 }

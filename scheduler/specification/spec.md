@@ -1159,6 +1159,40 @@ the live one. The one exception is the per-LLC idle-core hint:
 whoever runs the idle-core search maintains the flag for the LLCs it
 scans.
 
+**Frequency hints for custom policies
+(`scheduler/src/policy.rs`, `scheduler/src/lib.rs`).** A policy
+states the frequency it wants through the public methods — the
+value-carrying half of Linux `cpufreq_update_util` (schedutil's
+input is the scheduler's utilisation, and a policy that knows its
+workload may state the frequency directly instead):
+
+```rust
+pub enum FreqHint { Util(u16), TargetKhz(u64), Clear }
+/// On the context the hooks receive:
+impl CpuSchedContext {
+    pub fn set_freq_hint(&self, hint: FreqHint);
+    pub fn clear_freq_hint(&self);
+}
+/// Context-less form, for hooks that take no context:
+pub fn set_freq_hint(cpu: CpuId, hint: FreqHint);
+/// Governor-side install (the `power` crate calls this once):
+pub fn set_freq_hint_hook(f: fn(CpuId, FreqHint));
+```
+
+The hint is advisory to the governor, not a hardware program: the
+cpufreq side translates it per backend — the governor worker
+replaces its sampled utilisation under the schedutil-shaped
+policies on HWP / `_PSS`, and amd-pstate's setpolicy driver (which
+has no governor to steer) turns it into a minimum-frequency
+request — and the thermal ceiling still binds. A hint is sticky
+until replaced or cleared. The transport follows the CPU-state
+edge hook's shape (a static hook, no `power` dependency in the
+scheduler crate), and the hook itself only stores atomics and wakes
+the governor, so it is safe from any policy hook including
+interrupt context. `Performance` keeps its max and `Userspace`
+keeps its governor-owned speed — the hint is schedutil input, not
+a policy override.
+
 **Lifecycle-hook gaps (known, not fixed here).** The hooks give a
 custom policy everything it needs to decide *except* topology-change
 notification:

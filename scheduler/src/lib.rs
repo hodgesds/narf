@@ -156,9 +156,9 @@ pub use policy::{
     active_quantum_unit, cpu_state, current_scheduler_is_class, current_scheduler_name,
     current_scheduler_quantum_unit, install_builtin_policy, install_scheduler, set_default_policy,
     ClassScheduler, CpuIdleMeta, CpuLoad, CpuSchedContext, CpuState, CpuStateChange, CurrentTask,
-    DispatchReason, FifoScheduler, PriorityScheduler, QuantumUnit, RunQueue, SchedPolicy, SchedRow,
-    Scheduler, SchedulerError, TaskDequeueReason, TaskEnqueueReason, TaskHandle, TaskMeta,
-    TaskQueueEvent, TaskRuntime, WakeReason,
+    DispatchReason, FifoScheduler, FreqHint, PriorityScheduler, QuantumUnit, RunQueue, SchedPolicy,
+    SchedRow, Scheduler, SchedulerError, TaskDequeueReason, TaskEnqueueReason, TaskHandle,
+    TaskMeta, TaskQueueEvent, TaskRuntime, WakeReason,
 };
 pub use priority::{Priority, SchedClass, SmtSharePolicy, WorkKind};
 pub use stackful::{preempt_count, preempt_disable, PreemptGuard};
@@ -3315,6 +3315,45 @@ pub(crate) fn cpu_state_hook() -> Option<fn(CpuId, CpuState, CpuState)> {
     // SAFETY: `p` was set by `set_cpu_state_hook` from a
     // `fn(CpuId, CpuState, CpuState)`.
     Some(unsafe { core::mem::transmute::<usize, fn(CpuId, CpuState, CpuState)>(p) })
+}
+
+/// Frequency-hint hook for the built-in cpufreq governor (Linux
+/// `cpufreq_update_util` with a value: the governor's schedutil input
+/// is the scheduler's utilisation, and a policy that knows its
+/// workload may state the frequency directly). `0` = not installed →
+/// hints are dropped. A hook (not a direct call) keeps
+/// `narf-scheduler` free of a `power` dependency; the governor
+/// installs it once from `start_workers`.
+static FREQ_HINT_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Wire the frequency-hint hook. The hook runs wherever a policy
+/// calls [`CpuSchedContext::set_freq_hint`] / [`set_freq_hint`] —
+/// inside a policy hook, possibly in interrupt context — so it must
+/// be nonblocking, must not allocate, and must not take any scheduler
+/// lock. It may run in interrupt context; a hook that needs more
+/// than atomics must defer the work (e.g. via a stored waker), as
+/// the cpufreq side does.
+pub fn set_freq_hint_hook(f: fn(CpuId, policy::FreqHint)) {
+    FREQ_HINT_HOOK.store(f as usize, Ordering::Release);
+}
+
+/// Deliver a frequency hint for `cpu` to the installed governor hook,
+/// if any. No-op while no governor installed one. This is the
+/// context-less form of [`CpuSchedContext::set_freq_hint`], for the
+/// hooks that take no context (`on_install`, `on_cpu_attach` /
+/// `on_cpu_detach`, `on_task_queue_event`) and for policy background
+/// logic.
+#[inline]
+pub fn set_freq_hint(cpu: CpuId, hint: policy::FreqHint) {
+    let p = FREQ_HINT_HOOK.load(Ordering::Acquire);
+    if p == 0 {
+        return;
+    }
+    // SAFETY: `p` was set by `set_freq_hint_hook` from a
+    // `fn(CpuId, FreqHint)`.
+    let f: fn(CpuId, policy::FreqHint) =
+        unsafe { core::mem::transmute::<usize, fn(CpuId, policy::FreqHint)>(p) };
+    f(cpu, hint);
 }
 
 /// Hook to arm a one-shot architecture clockevent at the given cycle value

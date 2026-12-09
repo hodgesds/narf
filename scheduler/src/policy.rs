@@ -275,6 +275,56 @@ pub struct CpuSchedContext {
     pub quantum_unit: QuantumUnit,
 }
 
+impl CpuSchedContext {
+    /// Ask the cpufreq governor for `hint` on this CPU (Linux
+    /// `cpufreq_update_util` with a value: the schedutil input is the
+    /// scheduler's utilisation, and a policy that knows its workload
+    /// may state the frequency directly instead). Delivered through
+    /// the installed frequency-hint hook ([`crate::set_freq_hint`]);
+    /// a no-op while no governor installed one. Safe from any hook
+    /// the core calls the policy from — the hook itself only stores
+    /// atomics and wakes the governor, never a lock or an MSR write.
+    #[inline]
+    pub fn set_freq_hint(&self, hint: FreqHint) {
+        crate::set_freq_hint(self.cpu, hint);
+    }
+
+    /// Withdraw any frequency hint this policy set on this CPU; the
+    /// CPU returns to governor/policy control. See
+    /// [`CpuSchedContext::set_freq_hint`].
+    #[inline]
+    pub fn clear_freq_hint(&self) {
+        crate::set_freq_hint(self.cpu, FreqHint::Clear);
+    }
+}
+
+/// A scheduler policy's frequency request for one CPU.
+///
+/// This is the value-carrying half of the Linux `cpufreq_update_util`
+/// shape: schedutil's input is the scheduler's utilisation (PELT),
+/// and a policy that knows its workload may state the frequency
+/// directly instead. The hint is advisory to the governor, not a
+/// hardware program: the cpufreq side translates it per backend (the
+/// governor worker on HWP / `_PSS`, a minimum-frequency request on
+/// amd-pstate's setpolicy driver, where there is no governor to steer)
+/// and the thermal ceiling still binds. A hint is sticky until
+/// replaced or cleared — the governor keeps honouring it on every
+/// tick, it is not a one-shot.
+///
+/// Delivered through the frequency-hint hook ([`crate::set_freq_hint`]);
+/// policies never name the `power` crate or a backend, so an
+/// out-of-tree policy sets frequency through this type alone.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FreqHint {
+    /// schedutil-style utilisation, permille 0..=1000. Values above
+    /// 1000 saturate to 1000 at the consumer.
+    Util(u16),
+    /// Explicit frequency target in kHz.
+    TargetKhz(u64),
+    /// Withdraw any hint: the CPU returns to governor/policy control.
+    Clear,
+}
+
 /// Lean per-slot projection for eligibility policies (`EevdfScheduler`) — only
 /// the fields a dispatch/wake decision needs, WITHOUT materialising the full
 /// [`TaskMeta`] (which copies the budget, account, and view). Produced by
