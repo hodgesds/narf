@@ -618,9 +618,22 @@ impl Drop for Rebind {
 /// refuses the move `Busy`.
 pub(crate) const RELOCATE_WAIT_NS: u64 = 5_000_000_000;
 
-/// Move an idle BO and rebind every registered VM which maps it. Waiting
-/// occurs before releasing any address lease; cancellation leaves mappings
+/// Move a BO and rebind every registered VM which maps it. Waiting occurs
+/// before releasing any address lease; cancellation leaves mappings
 /// untouched. CPU leases and unregistered VM mappings still pin backing.
+///
+/// Two move paths, as in Linux's TTM: when the card has a transfer engine
+/// for the direction, the move is a single async SDMA copy with a move
+/// fence, and it does NOT wait for the buffer to go idle — only for its
+/// KERNEL fences (a clear still landing, a prior move), so a buffer in
+/// flight every frame can still be promoted. The replaced source backing
+/// is retained until the outstanding fences signal (see
+/// [`GemObject::retire_placement`](crate::amdgpu_gem::GemObject::retire_placement)).
+/// The writer-tear window this accepts — the copy reading a source a
+/// concurrent job is still writing — is the same window Linux accepts for
+/// TTM moves. When no engine can move the buffer, the CPU copy runs
+/// instead, and it still waits for idle first, as before: a CPU copy
+/// cannot run under a live reader.
 pub(crate) async fn relocate(
     gate: &crate::amdgpu_gem::PlacementGuard,
     object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
@@ -638,6 +651,7 @@ pub(crate) async fn relocate(
     if object.pinned() {
         return Err(FsError::Busy);
     }
+    object.prune_retired();
     let vms: Vec<_> = VMS
         .lock()
         .iter()
@@ -665,30 +679,63 @@ pub(crate) async fn relocate(
             bindings.extend(mapped.into_iter().map(|(m, e)| (vm.clone(), m, e)));
         }
     }
+    // Decide the move path before waiting: an engine copy needs no idle
+    // wait, a CPU copy does. A GFX12 DCC buffer moves through the card's
+    // engine whatever its VRAM (amdgpu_ttm_copy_mem_to_mem's decompressing
+    // read and compressing write), as an above-BAR one does; never by CPU
+    // copy. A visible-VRAM buffer moves through the engine too when the
+    // card registered a transfer engine for it.
+    let source = object.placement();
+    let transfer = crate::amdgpu_gem::vram_transfer(card);
+    let engine = crate::amdgpu_gem::moves_by_engine(object);
+    let engine_move = if to_vram {
+        source.system && (engine || transfer.is_some())
+    } else {
+        source.hidden_address().is_some()
+            || engine
+            || (transfer.is_some() && source.vram_address().is_some())
+    };
     let deadline = narf_time::monotonic_ns().saturating_add(RELOCATE_WAIT_NS);
-    if let Some(engine) = crate::amdgpu_cs::submitter(card) {
-        for ticket in jobs {
-            if !engine.wait(ticket, deadline).await? {
-                return Err(FsError::Busy);
-            }
-            if let Some(error) = engine.error(ticket) {
-                return Err(error);
+    if engine_move {
+        // Async move: wait only for KERNEL fences — a clear still landing,
+        // a prior move — never for the jobs still reading the source.
+        for fence in object
+            .dma_buf()
+            .resv
+            .fences(narf_filesystem::dma_buf::DmaResvUsage::Kernel)
+        {
+            while !fence.is_signalled() {
+                if narf_time::monotonic_ns() >= deadline {
+                    return Err(FsError::Busy);
+                }
+                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
             }
         }
-        crate::amdgpu_cs::retire(card, &|ticket| engine.retired(ticket));
-    } else if !jobs.is_empty() {
-        return Err(FsError::NoDevice);
-    }
-    for fence in object
-        .dma_buf()
-        .resv
-        .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
-    {
-        while !fence.is_signalled() {
-            if narf_time::monotonic_ns() >= deadline {
-                return Err(FsError::Busy);
+    } else {
+        if let Some(engine) = crate::amdgpu_cs::submitter(card) {
+            for ticket in jobs {
+                if !engine.wait(ticket, deadline).await? {
+                    return Err(FsError::Busy);
+                }
+                if let Some(error) = engine.error(ticket) {
+                    return Err(error);
+                }
             }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+            crate::amdgpu_cs::retire(card, &|ticket| engine.retired(ticket));
+        } else if !jobs.is_empty() {
+            return Err(FsError::NoDevice);
+        }
+        for fence in object
+            .dma_buf()
+            .resv
+            .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
+        {
+            while !fence.is_signalled() {
+                if narf_time::monotonic_ns() >= deadline {
+                    return Err(FsError::Busy);
+                }
+                narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant()).await;
+            }
         }
     }
     // Above-BAR sources and NO_CPU_ACCESS System sources have no CPU
@@ -699,44 +746,64 @@ pub(crate) async fn relocate(
         .collect();
     leases.sort_unstable();
     leases.dedup();
-    // A GFX12 DCC buffer moves through the card's engine whatever its VRAM
-    // (amdgpu_ttm_copy_mem_to_mem's decompressing read and compressing
-    // write), as an above-BAR one does; never by CPU copy.
-    let engine = crate::amdgpu_gem::moves_by_engine(object);
     let staged = if !to_vram {
         let source = object.placement();
-        if source.hidden_address().is_some() || engine {
+        if source.hidden_address().is_some()
+            || engine
+            || (transfer.is_some() && source.vram_address().is_some())
+        {
             object.check_transfer_source(&source, leases.len())?;
             if !object.allows_system() {
                 return Err(FsError::Busy);
             }
             let mut destination = crate::amdgpu_gem::GemPlacement::new_system(object.byte_len)?;
-            crate::amdgpu_gem::readback(gate, object, &source, &mut destination).await?;
-            Some((source, alloc::sync::Arc::new(destination)))
+            match crate::amdgpu_gem::readback(gate, object, &source, &mut destination).await {
+                Ok(()) => Some((source, alloc::sync::Arc::new(destination))),
+                // The engine went away (suspend withdrew it) between the
+                // plan and the copy: fall back to the CPU copy below.
+                Err(FsError::Unsupported | FsError::NoDevice) => None,
+                Err(error) => return Err(error),
+            }
         } else {
             None
         }
     } else {
         let source = object.placement();
         if source.system {
+            let mut staged = None;
+            // A NO_CPU_ACCESS buffer goes to the hidden pool first (the
+            // ~12 GiB past the BAR), never to scarce visible VRAM.
             match crate::amdgpu_gem::hidden_destination(card, object) {
                 Ok(destination) => {
                     object.check_transfer_source(&source, leases.len())?;
                     let destination = alloc::sync::Arc::new(destination);
-                    crate::amdgpu_gem::upload(gate, object, &source, &destination).await?;
-                    Some((source, destination))
+                    match crate::amdgpu_gem::upload(gate, object, &source, &destination).await {
+                        Ok(()) => staged = Some((source.clone(), destination)),
+                        Err(FsError::Unsupported | FsError::NoDevice) => {}
+                        Err(error) => return Err(error),
+                    }
                 }
-                Err(FsError::Unsupported | FsError::NoSpace) if engine => {
-                    object.check_transfer_source(&source, leases.len())?;
-                    let destination = alloc::sync::Arc::new(
-                        crate::amdgpu_gem::cpu_mapping::destination(object, true)?,
-                    );
-                    crate::amdgpu_gem::upload(gate, object, &source, &destination).await?;
-                    Some((source, destination))
-                }
-                Err(FsError::Unsupported | FsError::NoSpace) => None,
+                Err(FsError::Unsupported | FsError::NoSpace) => {}
                 Err(error) => return Err(error),
             }
+            // Otherwise the engine moves it into visible VRAM (a DCC
+            // buffer, or any buffer on a card with a transfer engine).
+            if staged.is_none() && (engine || transfer.is_some()) {
+                match crate::amdgpu_gem::cpu_mapping::destination(object, true) {
+                    Ok(destination) => {
+                        object.check_transfer_source(&source, leases.len())?;
+                        let destination = alloc::sync::Arc::new(destination);
+                        match crate::amdgpu_gem::upload(gate, object, &source, &destination).await {
+                            Ok(()) => staged = Some((source, destination)),
+                            Err(FsError::Unsupported | FsError::NoDevice) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(FsError::Unsupported | FsError::NoSpace) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            staged
         } else {
             None
         }
@@ -756,6 +823,22 @@ pub(crate) async fn relocate(
         None => crate::amdgpu_gem::cpu_mapping::relocate(object, to_vram),
     };
     drop(rebind);
+    // An async move committed while jobs were in flight: retain the
+    // replaced source until those jobs signal, or the GPU reads freed
+    // memory. A move committed with nothing outstanding frees it at once
+    // with `staged` below.
+    if result.is_ok() {
+        if let Some((source, _)) = &staged {
+            if !object
+                .dma_buf()
+                .resv
+                .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
+                .is_empty()
+            {
+                object.retire_placement(source.clone());
+            }
+        }
+    }
     drop(staged);
     result
 }

@@ -343,8 +343,11 @@ impl ColdBoot {
             .reserve_client_vmids()
             .map_err(Error::MemoryHubs)
     }
-    /// Half of the carve-out the display left, as a client heap: Navi22's
-    /// policy. Everything an APU's pool holds is CPU-mapped.
+    /// All of the carve-out the display left, minus the shared driver
+    /// reserve (see [`crate::amdgpu_vram_boot::driver_reserve`]), as a
+    /// client heap. Everything an APU's pool holds is CPU-mapped. Halving
+    /// the carve-out here stranded half the aperture for no reason; Linux
+    /// manages the whole carve-out as one allocator.
     pub fn reserve_client_vram(
         &mut self,
     ) -> Result<(crate::amdgpu_vram::Reservation, crate::amdgpu_gem::VramHeap), Error> {
@@ -353,7 +356,9 @@ impl ColdBoot {
             return Err(Error::Busy);
         }
         let (fb_base, fb_offset) = self.gmc.framebuffer().ok_or(Error::Invalid)?;
-        let size = (self.pool.available() / 2) & !(ALIGN - 1);
+        let size = (self.pool.available()
+            - crate::amdgpu_vram_boot::driver_reserve(self.pool.size(), self.pool.available()))
+            & !(ALIGN - 1);
         if size < 64 << 20 {
             return Err(Error::Allocation);
         }

@@ -1364,6 +1364,7 @@ fn userptr_backing_follows_pins_and_refuses_mmap_export_and_moves() -> TestResul
         dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
+        retired: IrqSafeSpinLock::new(Vec::new()),
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         stats: None,

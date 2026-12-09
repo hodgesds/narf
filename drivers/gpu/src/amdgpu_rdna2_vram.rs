@@ -248,15 +248,17 @@ pub(crate) fn clearer() -> Arc<dyn crate::amdgpu_gem::VramClear> {
     Arc::new(Clearer(engine()))
 }
 
-/// Copy an idle invisible BO through the kernel's reserved BAR window into
-/// private System backing. Caller holds card placement admission throughout.
+/// Copy a VRAM BO through the kernel's reserved BAR window into private
+/// System backing: hidden VRAM past the BAR, or visible VRAM the caller
+/// chose to move through the engine instead of the CPU. Caller holds card
+/// placement admission throughout.
 async fn readback(
     card: u32,
     object: &Arc<crate::amdgpu_gem::GemObject>,
     source: &Arc<crate::amdgpu_gem::GemPlacement>,
     destination: &mut crate::amdgpu_gem::GemPlacement,
 ) -> Result<(), FsError> {
-    let address = source.hidden_address().ok_or(FsError::InvalidData)?;
+    let address = source.vram_address().ok_or(FsError::InvalidData)?;
     let binding = BINDING
         .lock()
         .as_ref()
@@ -345,7 +347,7 @@ async fn upload(
     source: &Arc<crate::amdgpu_gem::GemPlacement>,
     destination: &Arc<crate::amdgpu_gem::GemPlacement>,
 ) -> Result<(), FsError> {
-    let address = destination.hidden_address().ok_or(FsError::InvalidData)?;
+    let address = destination.vram_address().ok_or(FsError::InvalidData)?;
     let binding = BINDING
         .lock()
         .as_ref()

@@ -757,8 +757,20 @@ pub async fn register(boot: &mut crate::amdgpu_navi22_boot::ColdBoot) {
     let Some(reader) = boot.client_fence_reader() else {
         return;
     };
-    let hidden_ready =
-        boot.unmapped_pool().is_some() && crate::amdgpu_rdna2_vram::publish(card, boot).is_ok();
+    // Publish the SDMA copy/clear engine whenever the stage can be
+    // reserved, independent of the unmapped pool: on a ReBAR system there
+    // is no VRAM past the BAR, but visible VRAM still moves and clears
+    // through the engine. Before this the engine only existed when an
+    // unmapped pool existed, so a ReBAR system had no engine at all.
+    let engine_ready = crate::amdgpu_rdna2_vram::publish(card, boot).is_ok();
+    if engine_ready {
+        crate::amdgpu_gem::register_vram_transfer(
+            card,
+            Some(crate::amdgpu_rdna2_vram::reader(card)),
+        );
+        crate::amdgpu_gem::register_vram_clearer(card, Some(crate::amdgpu_rdna2_vram::clearer()));
+    }
+    let hidden_ready = boot.unmapped_pool().is_some() && engine_ready;
     let lent = match boot.reserve_client_vmids() {
         Ok(lent) => lent,
         Err(error) => {

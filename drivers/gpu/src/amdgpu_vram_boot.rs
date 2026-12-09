@@ -53,6 +53,27 @@ pub struct Protected {
     pub range: Range<u64>,
 }
 
+/// Future driver-owner headroom, AFTER firmware, existing displays and the
+/// complete requested media set are charged to Pool. A small 256 MiB aperture
+/// keeps 32 MiB (staging/cursors and checked later display allocation); large
+/// apertures keep one eighth, capped 512 MiB. Never derive the floor from the
+/// post-proof remainder or silently trim requested codecs to admit a client.
+/// Future display requests still need their actual checked allocation; this
+/// floor is not a promise that every multi-monitor combination fits a BAR.
+///
+/// Shared client-heap policy: the client heap takes everything the pool has
+/// free minus this reserve (never half the pool — halving stranded half the
+/// visible aperture on small-BAR parts, and Linux manages the whole aperture
+/// as one allocator). The reserve protects post-boot boot-pool users — queue
+/// memory, DCN tables, GMC VM tables, IH rings — that allocate after the
+/// client heap is carved out. Navi48 already used this formula; Navi22 and
+/// the APUs now share it.
+pub(crate) fn driver_reserve(aperture: u64, available: u64) -> u64 {
+    (32u64 << 20)
+        .max((aperture / 8).min(512 << 20))
+        .min(available)
+}
+
 /// An inventory, not proof of ownership. Creating the allocator remains unsafe
 /// until the caller accounts for every client and serializes GPU reconfiguration.
 #[derive(Debug)]
