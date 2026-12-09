@@ -1185,7 +1185,15 @@ runs before userspace can turn the flag off.
 `reset_function` takes the upstream bridge's and the function's device
 locks, runs the driver's prepare hook, saves the header and PCIe control
 registers and MSI / MSI-X state, tries the enabled methods in order
-(`device_specific` and `cxl_bus` are never available) and restores.
+and restores. `device_specific` is `pci_dev_specific_reset` over the
+`pci_dev_reset_methods[]` entries for devices NARF drives
+(`nvme_disable_and_flr` for Samsung `144d:a804`, `delay_250ms_after_flr`
+for `8086:0953`, `8086:0a54` and `025e:f1ac`, `reset_qualcomm_wlan` for
+WCN6855 `17cb:1103`); `cxl_bus` is never available (no CXL). The `bus`
+method refuses functions Linux marks `PCI_DEV_FLAGS_NO_BUS_RESET`
+(`quirk_no_bus_reset`, `quirk_nvidia_no_bus_reset`: Atheros AR9xxx /
+QCA988x, WCN6855 / WCN7850, SDX62 / SDX65, ASM1164, DG1 and others).
+`PciOpError::TimedOut` is `-ETIMEDOUT`.
 Nothing a sysfs populate asks for writes the device: ROM BARs are sized
 only at enumeration (`registry::init`, and a rescan before it attaches
 drivers), reset methods are probed once per function by reading

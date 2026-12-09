@@ -75,6 +75,7 @@ pub mod pci_ide;
 pub mod pci_link;
 pub mod pci_remove;
 pub mod pci_reset;
+pub(crate) mod pci_reset_quirks;
 pub mod pci_resource_io;
 pub mod pci_resources;
 pub mod pci_rom;

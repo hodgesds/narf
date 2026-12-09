@@ -47,6 +47,7 @@ pub(super) fn errno(e: PciOpError) -> FsError {
         PciOpError::Io => FsError::Io(narf_block::BlockError::IOError),
         PciOpError::NotSupported => FsError::NotATty,
         PciOpError::Permission => FsError::OperationNotPermitted,
+        PciOpError::TimedOut => FsError::TransferTimedOut,
     }
 }
 

@@ -51,6 +51,8 @@ pub enum PciOpError {
     NotSupported,
     /// `-EPERM`.
     Permission,
+    /// `-ETIMEDOUT`.
+    TimedOut,
 }
 
 impl From<ProbeError> for PciOpError {
