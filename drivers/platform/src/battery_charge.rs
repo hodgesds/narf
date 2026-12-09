@@ -17,11 +17,10 @@
 //! | [`ideapad`] | lenovo/ideapad-laptop.c (VPC `GBMD`/`SBMC`) | `charge_types` extension |
 //! | [`hp`] | hp/hp-wmi.c (`HPWMI_BATTERY_CHARGE_MODE`) | `charge_behaviour` extension |
 //! | [`acer`] | acer-wmi-battery.c (WMI methods 19/20/21) | `temp`, `charge_types` extension |
+//! | `crate::dell_battery` | dell/dell-laptop.c (dell-smbios tokens over WMI) | start/end thresholds, `charge_types` |
 //!
-//! Not ported, each a transport NARF lacks: dell-laptop (the dell-smbios
-//! token layer: the SMBIOS 0xDA token table, the WMI calling buffer sized
-//! by dell-wmi-descriptor, and the dcdbas SMI fallback) and samsung-laptop
-//! (the SABI SMI interface; `samsung_laptop.rs` only encodes commands).
+//! Not ported: samsung-laptop (the SABI SMI interface; `samsung_laptop.rs`
+//! only encodes commands).
 
 use alloc::format;
 use alloc::string::String;
@@ -59,7 +58,7 @@ fn log(args: core::fmt::Arguments<'_>) {
 
 /// One `DEVICE_ATTR_RW` of a hook's attribute group on `kobj`; `show` and
 /// `store` get the battery's ACPI name.
-fn add_rw_attr<S, T>(kobj: &Kobject, name: &'static str, bid: &str, show: S, store: T)
+pub(crate) fn add_rw_attr<S, T>(kobj: &Kobject, name: &'static str, bid: &str, show: S, store: T)
 where
     S: Fn(&str) -> Result<String, FsError> + Send + Sync + 'static,
     T: Fn(&str, &str) -> Result<(), FsError> + Send + Sync + 'static,
@@ -74,7 +73,7 @@ where
 }
 
 /// `device_remove_groups`.
-fn remove_attrs(kobj: &Kobject, names: &[&str]) {
+pub(crate) fn remove_attrs(kobj: &Kobject, names: &[&str]) {
     for name in names {
         kobject_remove_attr(kobj, name);
     }

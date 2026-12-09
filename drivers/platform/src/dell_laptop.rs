@@ -18,11 +18,11 @@
 //! - WMI event decode (9DBB GUID) → KEY_* via input layer; the
 //!   mic-mute key (0x0150) reports the distinct `KEY_MICMUTE`
 //!
-//! LINUX-GAP: battery charge control (`dell-laptop.c`
-//! `BAT_CUSTOM_CHARGE_*` tokens) needs the SMBIOS 0xDA token table
-//! (`dell-smbios-base.c`), which is not parsed; the SMM transport
-//! (`dell-smbios-smm.c`) and the `/dev/wmi/dell-smbios` character
-//! device are not provided.
+//! - The dell-smbios token layer (`crate::dell_smbios`) over this
+//!   transport, and battery charge control on it (`crate::dell_battery`)
+//!
+//! LINUX-GAP: the SMM transport (`dell-smbios-smm.c`, dcdbas) and the
+//! `/dev/wmi/dell-smbios` character device are not provided.
 //!
 //! Keyboard backlight is NOT owned here: the single Dell path is
 //! the backlight crate's WMI device (`dell::kbd_backlight`, #956).
@@ -254,21 +254,40 @@ pub fn smbios_wmi_probe() -> Result<u32, SmbiosWmiProbeError> {
 /// least that long (`wmidev_invoke_method`'s `min_size`, else
 /// `-ENODATA`); its first 36 bytes are copied back as `std`.
 pub fn smbios_wmi_call(cmd: &DellSmbiosCmd) -> Option<(u32, u32, u32, u32)> {
+    smbios_wmi_invoke(cmd)
+        .ok()
+        .map(|o| (o[0], o[1], o[2], o[3]))
+}
+
+/// [`smbios_wmi_call`] with the errno `dell_smbios_wmi_call` returns:
+/// ENODEV while unbound (`dell_smbios_call` with no backend), EIO when the
+/// method fails (`ACPI_FAILURE`), ENODATA when the reply is not a buffer
+/// at least the call's length (`wmidev_invoke_method`'s `min_size`; NARF
+/// does not tell a missing reply's ENOMSG apart), ENOMEM when the buffer
+/// cannot be allocated. `Ok` is out0..out3.
+pub fn smbios_wmi_invoke(cmd: &DellSmbiosCmd) -> Result<[u32; 4], i32> {
+    const EIO: i32 = 5;
+    const ENOMEM: i32 = 12;
+    const ENODEV: i32 = 19;
+    const ENODATA: i32 = 61;
     let len = SMBIOS_WMI_LEN.load(Ordering::Acquire) as usize;
     if len == 0 {
-        return None;
+        return Err(ENODEV);
     }
-    let guid = find_guid(DELL_WMI_SMBIOS_GUID)?;
+    let guid = find_guid(DELL_WMI_SMBIOS_GUID).ok_or(ENODEV)?;
     let mut input = Vec::new();
-    input.try_reserve_exact(len).ok()?;
+    input.try_reserve_exact(len).map_err(|_| ENOMEM)?;
     input.extend_from_slice(&cmd.encode());
     input.resize(len, 0);
-    match narf_aml::wmi::invoke_method(&guid, 1, &[narf_aml::Value::Buffer(input)]).ok()? {
-        narf_aml::Value::Buffer(b) if b.len() >= len => {
-            let std: &[u8; CALLING_BUFFER_LEN] = b[..CALLING_BUFFER_LEN].try_into().ok()?;
-            Some(DellSmbiosCmd::decode_response(std))
+    match narf_aml::wmi::invoke_method(&guid, 1, &[narf_aml::Value::Buffer(input)]) {
+        Ok(narf_aml::Value::Buffer(b)) if b.len() >= len => {
+            let std: &[u8; CALLING_BUFFER_LEN] =
+                b[..CALLING_BUFFER_LEN].try_into().map_err(|_| ENODATA)?;
+            let (a, b, c, d) = DellSmbiosCmd::decode_response(std);
+            Ok([a, b, c, d])
         }
-        _ => None,
+        Ok(_) => Err(ENODATA),
+        Err(_) => Err(EIO),
     }
 }
 
@@ -438,8 +457,15 @@ pub fn init() {
     }
     // `init_dell_smbios_wmi`: the WMI backend registers only when the
     // BIOS flags table (SMBIOS 0xB1) says ACPI WMI.
-    if smbios_wmi_supported() {
-        let _ = smbios_wmi_probe();
+    let wmi = if smbios_wmi_supported() {
+        smbios_wmi_probe().is_ok()
+    } else {
+        false
+    };
+    // `dell_smbios_init` (tokens, then the backends), then dell-laptop's
+    // battery hook on top of it.
+    if crate::dell_smbios::init(wmi).is_ok() {
+        crate::dell_battery::init();
     }
     // `dell_wmi_init`: firmware on the `dell_wmi_smbios_list` machines
     // only delivers WMI events after the class 17 / select 3

@@ -775,10 +775,21 @@ because the firmware has no read), IdeaPad (`GBMD`/`SBMC` as the
 `charge_types` extension), HP (`HPWMI_BATTERY_CHARGE_MODE` as the
 `charge_behaviour` extension, on the boards in Linux's quirk table) and
 Acer (acer-wmi-battery: `temp` and the health mode as `charge_types`).
-Dell and Samsung are not ported: Dell needs the dell-smbios token layer
-(the SMBIOS 0xDA token table; the SMBIOS-over-WMI call transport, sized
-by the WMI descriptor, is `dell_laptop::smbios_wmi_call`) and Samsung
-the SABI SMI interface, which NARF does not have.
+Dell (`dell_battery`, dell-laptop's hook on `BAT0` on a
+`dell_device_table` machine) adds `charge_types`,
+`charge_control_start_threshold` and `charge_control_end_threshold` over
+the dell-smbios token layer (`dell_smbios`): `TokenTable` parses every
+SMBIOS 0xDA structure (`parse_da_table`, `zero_duplicates`,
+`find_token`, `class_is_supported`), and `DellSmbios` runs
+`dell_send_request` / `dell_send_request_for_tokenid` (`CLASS_TOKEN_READ`
+/ `CLASS_TOKEN_WRITE`, `SELECT_TOKEN_STD`, input[0] the token location,
+`USE_TVAL`) through `trait SmbiosBackend`, whose one implementation is
+the SMBIOS-over-WMI transport (`dell_laptop::smbios_wmi_invoke`, method 1
+with the buffer sized by the WMI descriptor); `dell_smbios_error` maps
+output[0]. The layer binds only on a type-11 OEM string `Dell System`,
+`Alienware` or `www.dell.com` with the WMI backend bound; the dcdbas SMM
+backend is not provided. Samsung is not ported: samsung-laptop needs the
+SABI SMI interface, which NARF does not have.
 
 ### 3.15 Intel PMC IPC and PMC USB mux (`narf_drivers_platform::{intel_scu_ipc, intel_pmc_mux}`)
 

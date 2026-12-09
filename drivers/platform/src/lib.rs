@@ -168,10 +168,16 @@ pub mod registry;
 #[cfg(target_arch = "x86_64")]
 pub mod thinkpad_acpi;
 
+/// Dell battery charge control over the dell-smbios tokens (dell-laptop).
+#[cfg(target_arch = "x86_64")]
+pub mod dell_battery;
 /// Dell laptop platform driver.
 /// SMBIOS SMI commands, WMI hotkeys, keyboard backlight, battery charge limit.
 #[cfg(target_arch = "x86_64")]
 pub mod dell_laptop;
+/// The dell-smbios token layer (0xDA token table, token calls).
+#[cfg(target_arch = "x86_64")]
+pub mod dell_smbios;
 
 /// HP WMI platform driver.
 /// BIOS GUID queries, hotkeys, wireless toggle, Coolsense fan profile.
