@@ -89,9 +89,15 @@ BtrfsVolume::sync_fs(&self) -> Result<(), FsError>  // syncfs: commit + superblo
 ```
 
 All write profiles apply the commit metadata reserve check before staging
-another operation. Space pressure may commit a batch before `MAX_BATCH_OPS`;
-the operation cap is an upper bound, not a promised transaction size. Explicit
-sync commits the final partial batch. Tests inspecting committed tree roots
+another operation. A transaction ends as one ends in Linux, and for no other
+reason: its age reaches the commit interval (`transaction_kthread`; 30 s, or
+the `commit=` mount option), an operation's metadata reservation does not fit
+(space pressure: commit, then retry; `flush_space` with `COMMIT_TRANS`), an
+operation borrowed the global reserve (`FsBatch::must_commit`), or something
+asks for one (`sync`/`syncfs`, an `fsync` the tree-log cannot serve,
+administrative work, unmount). There is no bound on the number of operations
+(the 512-operation cap is gone: `smoke_btrfs_many_operations_one_transaction`).
+Explicit sync commits the open batch. Tests inspecting committed tree roots
 must sync successfully before checking their height.
 
 Every node for one `(filesystem core, fs-tree id, inode)` retains shared inode
@@ -600,7 +606,7 @@ the transaction for its whole span (`begin_admin`). A commit closes the
 transaction: it waits for every joined operation to leave and lets none join
 until it is done, ahead of the joiners that arrived after it. A joined
 operation that needs a commit or a chunk of its own (`with_space_retry`, a
-full batch, growth, a shared tree made private) steps out, closes, does it
+batch that must commit, growth, a shared tree made private) steps out, closes, does it
 and joins again (`VolCore::exclusive`). One orphan is evicted at a time
 (`reaper`). Tested on four CPUs
 (`smoke_btrfs_concurrent_creates_get_distinct_numbers`,
@@ -851,8 +857,7 @@ tree):
 | `cleanup_transaction` / `btrfs_handle_fs_error` on a write-out error (`scrub_continue`) | a failed write-out aborts the filesystem (loudly: every operation since the last durable generation is lost), puts the batch's subvolume roots back to the last durable commit (`WriteOut::rollback`), and a batch opened over it is dropped at its flush instead of committed (`flush_batch_closed`) |
 
 Who finishes the write-out: the committer, once the transaction is open
-again (`flush_batch_from` for an operation that filled the batch or the
-commit timer; `commit_through` for `fsync`/`syncfs`/`msync`), or — if that
+again (`flush_batch_from` for an operation whose batch must commit; `commit_through` for `fsync`/`syncfs`/`msync`), or — if that
 caller's future was cancelled — whoever next needs it: every commit before
 it starts (`commit_txn_inner`, so every other transaction run under
 `exclusive` sees it complete), administrative work (`begin_admin`, which
