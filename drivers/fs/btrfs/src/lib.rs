@@ -40,6 +40,7 @@ pub mod csum;
 pub mod cycles;
 pub mod databuf;
 pub mod decompress_cache;
+pub(crate) mod device_opts;
 pub mod dir;
 pub mod extent;
 pub mod format;
@@ -144,6 +145,8 @@ fn btrfs_fstype_builder(
     if !read_only && volume.is_read_only() {
         return Err(FsError::ReadOnly);
     }
+    let mut options = options;
+    device_opts::apply(&volume, &mut options);
     volume.set_mount_options(options);
     Ok(volume)
 }

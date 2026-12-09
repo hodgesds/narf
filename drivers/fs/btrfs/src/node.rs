@@ -2114,6 +2114,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let current = self.mount_options();
         parsed.subvol = current.subvol;
         parsed.read_only = self.is_read_only();
+        // `btrfs_info_to_ctx`: a remount starts from the mounted options, so
+        // `ssd` (asked for or device-derived) stays unless `nossd` is given.
+        parsed.ssd = parsed.ssd.or(current.ssd);
         self.set_mount_options(parsed);
         Ok(())
     }
