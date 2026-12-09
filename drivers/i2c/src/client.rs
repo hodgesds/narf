@@ -55,6 +55,35 @@ pub struct I2cClient {
     /// The ACPI namespace object the client was enumerated from
     /// (`ACPI_COMPANION`).
     acpi_handle: Option<String>,
+    /// The interrupt the companion's `_CRS` names.
+    acpi_irq: Option<AcpiIrq>,
+}
+
+/// The interrupt `i2c_acpi_get_irq` finds in an ACPI client's `_CRS`: the
+/// first `Interrupt` / `IRQ` descriptor, else the first `GpioInt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpiIrq {
+    /// A GSI, with the descriptor's wake capability.
+    Gsi { gsi: u32, wake_capable: bool },
+    /// Pin `pin` of the GPIO controller `controller` (its namespace path).
+    Gpio {
+        controller: String,
+        pin: u16,
+        wake_capable: bool,
+    },
+}
+
+/// What `i2c_acpi_get_info` hands `i2c_new_client_device` for an ACPI
+/// device: the client's name (the ACPI device name, `acpi_set_modalias`),
+/// its companion and its interrupt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpiBoardInfo {
+    /// The ACPI device name (`SYNA8018:00`).
+    pub name: String,
+    /// The companion's namespace object.
+    pub handle: String,
+    /// The interrupt from `_CRS`.
+    pub irq: Option<AcpiIrq>,
 }
 
 impl I2cClient {
@@ -96,6 +125,11 @@ impl I2cClient {
     /// The ACPI namespace object of the client's ACPI companion.
     pub fn acpi_handle(&self) -> Option<&str> {
         self.acpi_handle.as_deref()
+    }
+
+    /// The interrupt the ACPI companion's `_CRS` names.
+    pub fn acpi_irq(&self) -> Option<&AcpiIrq> {
+        self.acpi_irq.as_ref()
     }
 }
 
@@ -143,20 +177,29 @@ pub fn new_client_device(
     addr: u8,
     kind: &'static str,
 ) -> Result<Arc<I2cClient>, I2cError> {
-    instantiate(bus, addr, Cow::Borrowed(kind), false, None)
+    instantiate(bus, addr, Cow::Borrowed(kind), false)
 }
 
 /// `i2c_acpi_register_device`'s `i2c_new_client_device`: a client
-/// enumerated from the ACPI device `handle`, whose device name is
-/// `acpi_name` (`acpi_set_modalias` makes it the client's `name`). Errors
-/// as [`new_client_device`].
+/// enumerated from an ACPI device, named after it. Errors as
+/// [`new_client_device`].
 pub fn new_acpi_client_device(
     bus: &Arc<dyn I2cBus>,
     addr: u8,
-    acpi_name: String,
-    handle: String,
+    info: AcpiBoardInfo,
 ) -> Result<Arc<I2cClient>, I2cError> {
-    instantiate(bus, addr, Cow::Owned(acpi_name), false, Some(handle))
+    let AcpiBoardInfo { name, handle, irq } = info;
+    instantiate_with(bus, addr, Cow::Owned(name), false, Some(handle), irq)
+}
+
+/// The client enumerated from the ACPI device `handle`, on any adapter
+/// (`acpi_device_enumerated`).
+pub fn find_acpi_client(handle: &str) -> Option<Arc<I2cClient>> {
+    CLIENTS
+        .lock()
+        .iter()
+        .find(|c| c.acpi_handle.as_deref() == Some(handle))
+        .cloned()
 }
 
 /// The client at `addr` on `bus`, if one is registered.
@@ -175,7 +218,7 @@ pub fn new_userspace_device(
     addr: u8,
     kind: alloc::string::String,
 ) -> Result<Arc<I2cClient>, I2cError> {
-    instantiate(bus, addr, Cow::Owned(kind), true, None)
+    instantiate(bus, addr, Cow::Owned(kind), true)
 }
 
 fn instantiate(
@@ -183,7 +226,17 @@ fn instantiate(
     addr: u8,
     kind: Cow<'static, str>,
     userspace: bool,
+) -> Result<Arc<I2cClient>, I2cError> {
+    instantiate_with(bus, addr, kind, userspace, None, None)
+}
+
+fn instantiate_with(
+    bus: &Arc<dyn I2cBus>,
+    addr: u8,
+    kind: Cow<'static, str>,
+    userspace: bool,
     acpi_handle: Option<String>,
+    acpi_irq: Option<AcpiIrq>,
 ) -> Result<Arc<I2cClient>, I2cError> {
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
@@ -195,6 +248,7 @@ fn instantiate(
         bound: AtomicBool::new(false),
         userspace,
         acpi_handle,
+        acpi_irq,
     });
     {
         let mut g = CLIENTS.lock();

@@ -120,16 +120,6 @@ pub fn bufsize_for(parsed: &narf_hid::ReportDescriptor) -> usize {
     bufsize
 }
 
-/// The name the ACPI scan gave the device of `path`
-/// (`acpi_device_set_name`), which the I2C core makes its client's name
-/// (`i2c_acpi_get_info` → `acpi_set_modalias`). `None` when the scan has
-/// no device for `path` (Linux then creates no client). Runs the scan
-/// (AML) if it has not run yet.
-pub fn acpi_device_name(path: &str) -> Option<String> {
-    let devices = narf_aml::acpi_scan::acpi_bus_scan();
-    narf_aml::acpi_scan::find(&devices, path).map(|i| devices[i].name.clone())
-}
-
 /// The `struct hid_device` identity `__i2c_hid_core_probe`
 /// (`i2c-hid-core.c:1040`) gives a device named `client_name` by ACPI,
 /// whose I2C client device is at sysfs path `client_path` (the HID

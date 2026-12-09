@@ -127,6 +127,8 @@ pub fn register_unique(bus: Arc<dyn I2cBus>) -> Arc<dyn I2cBus> {
         insert(&mut g, bus.clone())
     };
     crate::i2c_dev::attach_adapter(&adapter);
+    // i2c_register_adapter → i2c_acpi_register_devices.
+    crate::acpi::register_devices(&adapter);
     bus
 }
 
@@ -142,6 +144,8 @@ pub fn add_adapter(bus: Arc<dyn I2cBus>) -> Option<Arc<I2cAdapter>> {
         insert(&mut g, bus)
     };
     crate::i2c_dev::attach_adapter(&adapter);
+    // i2c_register_adapter → i2c_acpi_register_devices.
+    crate::acpi::register_devices(&adapter);
     Some(adapter)
 }
 

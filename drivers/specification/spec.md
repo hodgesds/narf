@@ -465,13 +465,21 @@ registration, and the register cache across suspend.
   `/sys/dev/char/89:<N>`, and `/dev/i2c-<N>` (char 89:N, 0600 root:root).
   Clients appear as `<N>-<addr %04x>` with `name`, `modalias`
   (`i2c:<name>`) and `uevent` (`MODALIAS=`).
-  `client::new_acpi_client_device(bus, addr, acpi_name, handle)` is
-  `i2c_acpi_register_device`: the client is named `i2c-<ACPI name>`,
-  takes the companion's `acpi:` modalias and is bound to it
-  (`firmware_node` / `physical_node`) until unregistered.
-  `client::find_client(bus, addr)` and `i2c_dev::client_sysfs_path(client)`
-  look a client and its directory up. LINUX-GAP: only the clients a NARF
-  driver binds (i2c-hid) are created from ACPI, not every ACPI I2C device.
+  `I2cBus::acpi_companion()` names an adapter's ACPI node (the DesignWare
+  LPSS / FCH adapters; default `None`). Registering such an adapter runs
+  `acpi::register_devices` (`i2c_acpi_register_devices`): every scanned
+  `Device` that is present or functional, not `LNXVIDEO`, not in
+  `ignore_serial_bus_ids`, and whose first resolvable non-zero
+  `I2cSerialBus` names the companion gets a client through
+  `client::new_acpi_client_device(bus, addr, AcpiBoardInfo { name, handle,
+  irq })`, once per ACPI device. The client is named `i2c-<ACPI name>`,
+  takes the companion's `acpi:` modalias, is bound to it (`firmware_node` /
+  `physical_node`) until unregistered, and keeps the `_CRS` interrupt
+  (`AcpiIrq`: first Interrupt / IRQ descriptor, else first GpioInt).
+  `_CRS` is evaluated once per boot. `client::find_client(bus, addr)`,
+  `client::find_acpi_client(handle)` and `i2c_dev::client_sysfs_path(client)`
+  look clients up. LINUX-GAP: no `_DEP` wait, no 10-bit clients, `PRP0001`
+  names, or DMI skip quirks.
 - `/dev/i2c-<N>` implements `read`, `write` (8192-byte cap) and
   `I2C_RETRIES`, `I2C_TIMEOUT`, `I2C_SLAVE`, `I2C_SLAVE_FORCE`,
   `I2C_TENBIT`, `I2C_FUNCS`, `I2C_RDWR` (≤ 42 messages), `I2C_PEC`,

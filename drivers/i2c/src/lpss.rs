@@ -540,6 +540,12 @@ impl<R: DwRegs> I2cBus for LpssI2c<R> {
         &self.name
     }
 
+    /// The controller's ACPI node, which the probe uses as the registry
+    /// key: `i2c_dw_probe` sets it as the adapter's node (`device_set_node`).
+    fn acpi_companion(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
     /// `i2c_dw_probe_master` leaves `adap->name` empty, so
     /// `i2c_dw_probe` names it "Synopsys DesignWare I2C adapter"; the
     /// registry key stays the ACPI path.

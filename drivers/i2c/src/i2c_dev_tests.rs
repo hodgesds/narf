@@ -674,8 +674,11 @@ fn smoke_i2c_dev_acpi_client() -> TestResult {
         let client = crate::client::new_acpi_client_device(
             adapter.bus(),
             0x2c,
-            name.clone(),
-            handle.clone(),
+            crate::client::AcpiBoardInfo {
+                name: name.clone(),
+                handle: handle.clone(),
+                irq: None,
+            },
         )
         .map_err(|_| "ACPI client refused")?;
         let dir_name = alloc::format!("i2c-{name}");

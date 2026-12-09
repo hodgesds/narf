@@ -27,6 +27,7 @@
 
 extern crate alloc;
 
+pub mod acpi;
 pub mod amd_fch;
 pub mod client;
 pub mod dw;
@@ -166,6 +167,14 @@ pub trait I2cBus: Send + Sync + core::fmt::Debug {
     /// e.g. `pci0000:00/0000:00:14.0`. `None` places the adapter at
     /// `/sys/devices/i2c-N`, where Linux puts an adapter without a parent.
     fn sysfs_parent(&self) -> Option<alloc::string::String> {
+        None
+    }
+
+    /// The namespace object of the adapter's ACPI companion
+    /// (`ACPI_COMPANION_SET(&adap->dev, …)`), e.g. `\_SB.I2CA`. Registering
+    /// an adapter that has one creates a client for every ACPI device whose
+    /// `I2cSerialBus` names it ([`acpi::register_devices`]).
+    fn acpi_companion(&self) -> Option<alloc::string::String> {
         None
     }
 
