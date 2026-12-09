@@ -983,6 +983,7 @@ pub fn intel_pmc_mux_probe_all() -> narf_init::InitResult {
         }
         let name = intel_scu_ipc::acpi_device_name(&node.path, PMC_USB_ACPI_HID);
         let parent = intel_scu_ipc::acpi_platform_device_node(
+            &node.path,
             &name,
             PMC_USB_DRIVER,
             &intel_scu_ipc::acpi_modalias(&node.path, PMC_USB_ACPI_HID),

@@ -21,6 +21,8 @@ extern crate alloc;
 pub mod ac_adapter;
 #[cfg(target_arch = "x86_64")]
 pub mod acer_wmi;
+/// ACPI device objects in sysfs and their physical nodes (`acpi_scan_init`).
+pub mod acpi_bus_sysfs;
 /// `/sys/firmware/acpi/interrupts/` (Linux `drivers/acpi/sysfs.c`).
 pub mod acpi_interrupts;
 #[cfg(target_arch = "x86_64")]
@@ -226,6 +228,8 @@ pub fn register_initcalls() {
     surface_acpi::register_initcalls();
     #[cfg(target_arch = "x86_64")]
     system76_acpi::register_initcalls();
+    // acpi_scan_init: the ACPI device objects, before any driver binds.
+    narf_init::register(Stage::Subsys, "acpi-scan", acpi_bus_sysfs::init);
     narf_init::register(Stage::Subsys, "smbus", || {
         smbus::register_pci_driver();
         InitResult::Ok

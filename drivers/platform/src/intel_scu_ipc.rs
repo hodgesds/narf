@@ -46,6 +46,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_aml::resource::ResourceItem;
+use narf_drivers_extcon::fwnode::relative_link;
 use narf_filesystem::sysfs::{
     class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
     kobject_emit_uevent, Kobject,
@@ -359,9 +360,13 @@ fn unpublish(scu: &IntelScuIpcDev) {
 
 // ── ACPI platform devices ────────────────────────────────────────
 
-/// `acpi_device_set_name`: `<HID>:<instance>`, the instance being the
-/// device's position among devices with that `_HID` (two hex digits).
+/// `dev_name` of the ACPI device of `path` (`acpi_device_set_name`), as the
+/// namespace scan named it; before a scan, `<HID>:<instance>` with the
+/// instance the device's position among devices with that `_HID`.
 pub(crate) fn acpi_device_name(path: &str, hid: &str) -> String {
+    if let Some(name) = crate::acpi_bus_sysfs::device_name(path) {
+        return name;
+    }
     let instance = narf_aml::find_all_devices_by_hid(hid)
         .iter()
         .position(|n| n.path == path)
@@ -369,8 +374,12 @@ pub(crate) fn acpi_device_name(path: &str, hid: &str) -> String {
     format!("{hid}:{instance:02x}")
 }
 
-/// `create_pnp_modalias`: `acpi:<HID>:` followed by each `_CID` and `:`.
+/// `create_pnp_modalias`: `acpi:<HID>:` followed by each `_CID` and `:`
+/// (the scanned device's IDs, `_CLS` included, once scanned).
 pub(crate) fn acpi_modalias(path: &str, hid: &str) -> String {
+    if let Some(modalias) = crate::acpi_bus_sysfs::device_modalias(path) {
+        return modalias;
+    }
     let mut s = format!("acpi:{hid}:");
     for cid in narf_aml::device_cids(path) {
         s.push_str(&cid);
@@ -432,31 +441,32 @@ pub(crate) fn first_irq(items: &[ResourceItem]) -> Option<u32> {
     })
 }
 
-/// The platform device an ACPI device enumerates as:
-/// `/sys/devices/platform/<name>` with its `subsystem` link, the
-/// `/sys/bus/platform/devices` link, `modalias` and `uevent`
-/// (`DRIVER=`, `MODALIAS=`).
+/// The platform device the ACPI device of `path` enumerates as
+/// (`acpi_create_platform_device`): named `name`, under the primary
+/// physical node of its ACPI parent when that has one, else under
+/// `/sys/devices/platform`, with its `subsystem` link, the
+/// `/sys/bus/platform/devices` link, `modalias`, `uevent` (`DRIVER=`,
+/// `MODALIAS=`) and `firmware_node` (`acpi_bind_one`).
 ///
-/// LINUX-GAP: Linux parents the device on its ACPI parent's physical node
-/// when that has one (`acpi_create_platform_device`); NARF keeps it under
-/// `/sys/devices/platform`. The `driver`, `firmware_node` and `power/`
-/// entries are not created.
-pub(crate) fn acpi_platform_device_node(name: &str, driver: &str, modalias: &str) -> Arc<Kobject> {
+/// LINUX-GAP: the `driver` link and the `power/` group are not created.
+pub(crate) fn acpi_platform_device_node(
+    path: &str,
+    name: &str,
+    driver: &str,
+    modalias: &str,
+) -> Arc<Kobject> {
     let root = get_root();
-    let platform = get_or_create_child(&get_or_create_child(&root, "devices"), "platform");
-    let node = get_or_create_child(&platform, name);
-    let bus_devices = get_or_create_child(
-        &get_or_create_child(&get_or_create_child(&root, "bus"), "platform"),
-        "devices",
-    );
-    node.add_symlink("subsystem", "../../../bus/platform");
-    bus_devices.add_symlink(
-        String::from(name),
-        format!("../../../devices/platform/{name}"),
-    );
+    let parent = crate::acpi_bus_sysfs::platform_parent(path)
+        .unwrap_or_else(|| get_or_create_child(&get_or_create_child(&root, "devices"), "platform"));
+    let node = get_or_create_child(&parent, name);
+    let bus = get_or_create_child(&get_or_create_child(&root, "bus"), "platform");
+    let bus_devices = get_or_create_child(&bus, "devices");
+    node.add_symlink("subsystem", relative_link(&node, &bus));
+    bus_devices.add_symlink(String::from(name), relative_link(&bus_devices, &node));
     let alias = format!("{modalias}\n");
     kobject_add_attr(&node, "modalias", move || alias.clone());
     kobject_add_uevent_attr(&node, format!("DRIVER={driver}\nMODALIAS={modalias}\n"));
+    let _ = narf_filesystem::sysfs::acpi_bus::acpi_bind_one(&node, path);
     node
 }
 
@@ -529,6 +539,7 @@ fn probe_one(path: &str, name: &str) -> Result<(), i64> {
     }
     .map_err(|_| ENOMEM)?;
     let parent = acpi_platform_device_node(
+        path,
         name,
         INTEL_SCU_DRIVER,
         &acpi_modalias(path, INTEL_SCU_ACPI_HID),

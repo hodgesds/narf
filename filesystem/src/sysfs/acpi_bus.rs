@@ -152,7 +152,7 @@ static GLOBAL: Slot = IrqSafeSpinLock::new(None);
 
 /// Publish the enumerated ACPI devices under `/sys/devices` and
 /// `/sys/bus/acpi`, and keep them for every later sysfs populate. A second
-/// call replaces the list (and drops the bindings).
+/// call with other devices replaces the list and drops the bindings.
 pub fn publish_acpi_devices(devices: Vec<AcpiSysfsDevice>) {
     publish_in(&GLOBAL, get_root(), devices);
     register_provider(SysfsProvider {
@@ -188,13 +188,29 @@ pub fn acpi_device_kobj(handle: &str) -> Option<Arc<Kobject>> {
 }
 
 pub(super) fn publish_in(slot: &Slot, root: Arc<Kobject>, devices: Vec<AcpiSysfsDevice>) {
-    let physical = devices.iter().map(|_| Vec::new()).collect();
-    *slot.lock() = Some(Registry {
-        root,
-        devices: Arc::new(devices),
-        nodes: Vec::new(),
-        physical,
-    });
+    {
+        let mut guard = slot.lock();
+        // Publishing the same devices again keeps their bindings.
+        let same = guard.as_ref().is_some_and(|reg| {
+            Arc::ptr_eq(&reg.root, &root)
+                && reg.devices.len() == devices.len()
+                && reg
+                    .devices
+                    .iter()
+                    .zip(&devices)
+                    .all(|(a, b)| a.name == b.name && a.handle == b.handle)
+        });
+        let physical = match guard.take() {
+            Some(reg) if same => reg.physical,
+            _ => devices.iter().map(|_| Vec::new()).collect(),
+        };
+        *guard = Some(Registry {
+            root,
+            devices: Arc::new(devices),
+            nodes: Vec::new(),
+            physical,
+        });
+    }
     populate_in(slot);
 }
 

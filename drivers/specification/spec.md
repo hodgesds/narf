@@ -828,7 +828,7 @@ register for a port is at `offset + (usb3-port-number - 1) * size`. Each
 connector node (`usb2-port-number`, `usb3-port-number`, optional
 `sbu-orientation` / `hsl-orientation`) registers `<node>-switch`,
 `<node>-mux` (`narf_drivers_extcon::typec_mux`) and a userspace-controllable
-`<node>-role-switch` under `/sys/devices/platform/INTC105C:NN`, and debugfs
+`<node>-role-switch` under its platform device `INTC105C:NN`, and debugfs
 `usb/intel_pmc_mux/INTC105C:NN/port<usb3 - 1>/iom_status` (0400,
 `0x%08x`). The switch records the orientation; the role switch connects
 (with UFP, HSL and SBU orientation bits) or disconnects; the mux sends the
@@ -839,6 +839,16 @@ is `-EBUSY` (tried three times), with the fatal bit `-EIO`. The role switch
 and mux providers are futures that await the IPC (the role-switch class
 holds its sleeping `sw->lock` around them; the IPC mutex nests inside it);
 the orientation switch only records the orientation.
+
+Both platform devices are created as `acpi_create_platform_device` creates
+them: named after their ACPI device (`acpi_bus_sysfs::device_name`), under
+the primary physical node of the ACPI parent (else `/sys/devices/platform`),
+with `firmware_node` bound to the ACPI device. `acpi_bus_sysfs::init`
+(Stage::Subsys `acpi-scan`) runs the namespace scan once, publishes it with
+`sysfs::acpi_bus` and installs the PCI function hook that binds every
+function (and each root bus's host bridge `pci<seg>:<bus>`) to its
+companion: `acpi_find_child_device` by `_ADR` at each hop from the PCI root
+whose `_SEG` / `_BBN` names the root bus, never running AML.
 
 ## 4. ABI versioning
 

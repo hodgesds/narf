@@ -38,7 +38,8 @@
 //!
 //! Every identification object (`_HID`, `_CID`, `_CLS`, `_UID`, `_ADR`,
 //! `_STA`, `_STR`, `_SUN`, `_HRV`) is evaluated once, here, with the strict
-//! evaluator, and recorded: readers of [`AcpiDevice`] never run AML. The
+//! evaluator (the compatible one where the strict one refuses a scalar
+//! object), and recorded: readers of [`AcpiDevice`] never run AML. The
 //! scan does what Linux's does to *find* devices and nothing it does to
 //! *configure* them: no `_ON` for a power resource whose `_STA` fails, no
 //! `_DSW` / `_PSW`, no `acpi_bus_init_power`.
@@ -102,6 +103,9 @@ pub const ACPI_FADT_HW_REDUCED: u32 = 1 << 20;
 const IGNORE_DEP_IDS: [&str; 3] = ["PNP0D80", "INT33BD", "LATT2021"];
 /// `root_device_ids` of the PCI root scan handler.
 const PCI_ROOT_ID: &str = "PNP0A03";
+
+/// Objects whose package elements are object references.
+const REFERENCE_PACKAGES: [&str; 6] = ["_DEP", "_PR0", "_PR1", "_PR2", "_PR3", "_PRW"];
 
 const ROOT: &str = "\\";
 /// `acpi_gbl_pre_defined_names` that are namespace containers, in the
@@ -499,7 +503,17 @@ impl Ns {
                 _ => {}
             }
         }
-        match crate::eval::strict::evaluate_object(&path, &[]) {
+        if let Ok(v) = crate::eval::strict::evaluate_object(&path, &[]) {
+            return Evaluated::Value(v);
+        }
+        // The strict evaluator refuses what it does not model (Serialized
+        // methods, say). Drivers read these objects through the compatible
+        // evaluator, so its answer is the one they act on; the reference
+        // packages need the strict evaluator's object references.
+        if REFERENCE_PACKAGES.contains(&name) {
+            return Evaluated::Failed;
+        }
+        match crate::eval::evaluate_object(&path, &[]) {
             Ok(v) => Evaluated::Value(v),
             Err(_) => Evaluated::Failed,
         }
