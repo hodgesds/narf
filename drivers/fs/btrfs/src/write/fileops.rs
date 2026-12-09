@@ -46,13 +46,13 @@ pub const FALLOC_FL_ZERO_RANGE: u32 = 0x10;
 const MAX_PREALLOC_EXTENT: u64 = 8 << 20;
 
 // `btrfs_file_extent_item` offsets.
-const FE_COMPRESSION: usize = 16;
-const FE_TYPE: usize = 20;
-const FE_DISK_BYTENR: usize = 21;
-const FE_DISK_NUM: usize = 29;
-const FE_OFFSET: usize = 37;
-const FE_NUM_BYTES: usize = 45;
-const FE_RAM_BYTES: usize = 8;
+pub(super) const FE_COMPRESSION: usize = 16;
+pub(super) const FE_TYPE: usize = 20;
+pub(super) const FE_DISK_BYTENR: usize = 21;
+pub(super) const FE_DISK_NUM: usize = 29;
+pub(super) const FE_OFFSET: usize = 37;
+pub(super) const FE_NUM_BYTES: usize = 45;
+pub(super) const FE_RAM_BYTES: usize = 8;
 
 /// What one `EXTENT_DATA` item covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +107,7 @@ impl FileItem {
     }
 
     /// The data-ref identity this item holds on its disk extent.
-    fn ref_id(&self, root: u64, ino: u64) -> Result<DataRefId, FsError> {
+    pub(super) fn ref_id(&self, root: u64, ino: u64) -> Result<DataRefId, FsError> {
         Ok(DataRefId {
             bytenr: le64(&self.body, FE_DISK_BYTENR)?,
             len: le64(&self.body, FE_DISK_NUM)?,
@@ -121,7 +121,7 @@ impl FileItem {
     }
 
     /// Bytes this item contributes to the inode's `nbytes`.
-    fn nbytes(&self) -> u64 {
+    pub(super) fn nbytes(&self) -> u64 {
         match self.kind {
             Kind::Hole => 0,
             Kind::Inline | Kind::Disk { .. } => self.end - self.start,
@@ -252,7 +252,7 @@ pub(super) fn carve(
 }
 
 /// A `^no-holes` explicit hole item covering `[start, start + len)`.
-fn hole_item(gen: u64, len: u64) -> Vec<u8> {
+pub(super) fn hole_item(gen: u64, len: u64) -> Vec<u8> {
     let mut v = alloc::vec![0u8; 53];
     v[0..8].copy_from_slice(&gen.to_le_bytes());
     v[FE_RAM_BYTES..FE_RAM_BYTES + 8].copy_from_slice(&len.to_le_bytes());
@@ -270,7 +270,7 @@ fn prealloc_item(gen: u64, bytenr: u64, len: u64) -> Vec<u8> {
 
 /// Uncovered sub-ranges of `[a, b)`. Inline and disk-backed items cover;
 /// explicit hole items cover only when `holes_cover`.
-fn gaps(items: &[FileItem], a: u64, b: u64, holes_cover: bool) -> Vec<(u64, u64)> {
+pub(super) fn gaps(items: &[FileItem], a: u64, b: u64, holes_cover: bool) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     let mut at = a;
     for item in items.iter().filter(|i| holes_cover || i.kind != Kind::Hole) {
@@ -291,7 +291,7 @@ fn gaps(items: &[FileItem], a: u64, b: u64, holes_cover: bool) -> Vec<(u64, u64)
     out
 }
 
-fn no_holes<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> bool {
+pub(super) fn no_holes<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> bool {
     vol.superblock().incompat_flags & format::INCOMPAT_NO_HOLES != 0
 }
 

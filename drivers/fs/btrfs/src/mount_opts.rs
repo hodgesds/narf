@@ -80,6 +80,10 @@ pub struct MountOptions {
     /// `commit=N` seconds.
     pub commit_secs: Option<u32>,
     pub autodefrag: bool,
+    /// `notreelog` (`Some(true)`): every `fsync` commits the transaction
+    /// instead of writing a log tree. `treelog` is `Some(false)`; `None` =
+    /// neither given, which leaves the filesystem's setting as it is.
+    pub notreelog: Option<bool>,
 }
 
 fn parse_compress(value: Option<&str>, force: bool) -> Result<Option<Compression>, FsError> {
@@ -160,6 +164,8 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             }
             ("autodefrag", None) => out.autodefrag = true,
             ("noautodefrag", None) => out.autodefrag = false,
+            ("notreelog", None) => out.notreelog = Some(true),
+            ("treelog", None) => out.notreelog = Some(false),
             // Pure run-time behaviour with no format impact.
             (
                 "barrier"
@@ -173,8 +179,6 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
                 | "noenospc_debug"
                 | "datacow"
                 | "datasum"
-                | "treelog"
-                | "notreelog"
                 | "skip_balance",
                 None,
             ) => {}
@@ -232,6 +236,9 @@ impl MountOptions {
         }
         if self.autodefrag {
             out.push_str(",autodefrag");
+        }
+        if self.notreelog == Some(true) {
+            out.push_str(",notreelog");
         }
         out
     }

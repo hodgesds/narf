@@ -63,7 +63,7 @@ fn mount(img: &Path) -> Result<Arc<dyn FsInstance>, String> {
     let (fsid, node, _) = dev::image_identity(img);
     let dev = Arc::new(RecDev::open(img, 512, fsid, node));
     narf::register_root(dev, &fsid)?;
-    Ok(narf::mount_root_rw(&fsid, "@", &[])?.remove(0))
+    Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
 }
 
 fn sync(dir: &Arc<dyn DirOps>) -> Result<(), String> {

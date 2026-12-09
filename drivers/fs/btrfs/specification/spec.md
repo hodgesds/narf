@@ -571,25 +571,78 @@ read-write. An unlinked inode's fs-verity items go with the rest of its items
 when it is evicted, as `btrfs_truncate_inode_items` removes every item of the
 inode.
 
-`fsync` and `fdatasync` of a file commit the open transaction and write its
-superblock if any change to the inode is not yet durable
-(`BtrfsVolume::sync_object`): staging records, per subvolume tree, the newest
-generation that edited a key of each objectid, and a file whose entry is
-gone or no newer than the last superblock written returns at once (Linux
-`btrfs_sync_file` with the inode's `last_trans` committed). On a directory,
-and for `syncfs`, everything staged so far is made durable
-(`sync_to_disk_exclusive`). Concurrent callers share commits: each waits for
-the operations in flight only, not for those queued behind them, and after
-the first has committed, the
+`fsync` and `fdatasync` of a regular file go through the tree-log
+(`BtrfsVolume::fsync_file`, `write::tree_log`; Linux `btrfs_sync_file`): the
+transaction does not commit. Staging records, per subvolume tree, the newest
+generation that edited a key of each objectid and the count of the staged
+operation that did; a file whose entry is gone or no newer than the last
+superblock written returns at once (`skip_inode_logging`). Otherwise, under
+the inode lock and joined to the transaction, the inode is logged: its
+items that differ from the committed tree — the inode item, its name
+references, all its xattrs, every file extent item that is new, changed or
+past the end of the file, a hole for each range that lost its data, and the
+checksums of the data extents the transaction created — go into the
+subvolume's log tree (owner `BTRFS_TREE_LOG_OBJECTID`, generation = the
+running transaction's). The inode lock is dropped, and the log is synced
+(`tree_log::sync_log`, Linux `btrfs_sync_log`): a log root tree naming every
+log tree is written, the last commit's superblock is waited for, and that
+superblock is rewritten with `log_root`/`log_root_level` set — pre-flush,
+FUA primary, mirrors, as for a commit. Concurrent `fsync`s share a sync
+(`log_transid` against the synced count); an inode already in the log and
+unchanged since writes nothing. A commit's superblock drops the pointer
+(`read_raw_superblock`), which is the end of the log.
+
+Log blocks are carved from the open batch's allocator and never recorded
+by the commit; they, and every data extent a log names that the
+transaction then drops, are pinned until the commit's superblock is durable
+(`log_gen`, `batch_stage_refs`). A log block is never rewritten: each
+logging copies its path from the last log root, so an interrupted sync
+leaves the previous log whole. An inode logged earlier and changed since is
+logged again by the next logging, and one unlinked since stays as it was
+logged, so every log on the device holds each of its inodes as some
+operation left it, never older than its last `fsync`
+(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`).
+
+The transaction commits instead (`Logged::Commit`,
+Linux `BTRFS_LOG_FORCE_COMMIT`) for: `notreelog`; an allocator without a
+free-space tree; a subvolume created in this transaction; the log out of
+metadata space; any error on the way (`log_full_commit`, Linux
+`btrfs_set_log_full_commit`); and the cases Linux serves by logging more
+than the one inode, which this driver does not log yet — a directory, any
+inode that is not a regular file, an inode whose item carries generation 0
+(replay reads that as "the inode exists"), an inode the committed tree has whose
+names changed in this transaction, a new inode with an extended reference
+or in a directory that is itself new, a new inode displacing a name whose
+previous holder gained names in this transaction. A file with no link left
+is neither logged nor committed. On a directory, and for `syncfs`,
+everything staged so far is made durable (`sync_to_disk_exclusive`).
+Concurrent commits share: each waits for the operations in flight only,
+not for those queued behind them, and after the first has committed the
 others find their generation durable and return
-(`smoke_btrfs_fsync_waits_for_the_running_operation_only`; the `release`
-scenario's `group commit` crash case). `fdatasync`
-is not weaker: the size and extent items a write's data is read back through
-live in the open batch until it commits, so a device flush alone makes
-nothing of that write durable (`smoke_btrfs_fdatasync_survives_a_later_crash`;
-Linux `btrfs_sync_file` ignores `datasync` too). Neither goes through a tree
-log: the driver replays a log at mount and can write one (`write_log`), but
-`fsync` does not use it.
+(`smoke_btrfs_fsync_logs_beside_running_operations`; the `release`
+scenario's `group commit` crash case). `fdatasync` is not weaker: the size
+and extent items a write's data is read back through are logged either way
+(`smoke_btrfs_fdatasync_survives_a_later_crash`; Linux `btrfs_sync_file`
+logs the same inode state for both).
+
+At mount, `write::log_replay::replay_log` merges a pending log into the
+subvolume trees in Linux's order (`btrfs_recover_log_trees`): every logged
+inode item with its xattrs (`overwrite_item`, `replay_xattr_deletes`, the
+drop of extents past the logged size), then names (`add_inode_ref`,
+unlinking a conflicting entry first) and file extents (`replay_one_extent`:
+a new extent gets its extent item and the checksums from the log, a
+committed one a reference), then link counts
+(`fixup_inode_link_counts`), all as one transaction whose commit clears the
+pointer. The log's blocks and the data extents it names are withheld from
+every allocator for the duration. Directory items are replayed as before
+(`DIR_LOG_INDEX` ranges unlink what the log lacks, logged `DIR_INDEX`
+items are inserted with their `DIR_ITEM` twin). Under the `RootRw` profile
+the read-write gate admits
+a filesystem with a pending log only when `log_replay::replayable` finds
+nothing in it beyond what this replay covers in full (regular files; names
+only for files the committed tree lacks): a log Linux wrote for a directory
+keeps the mount read-only, with the log in place for Linux to replay.
+Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 
 Operations of different inodes run side by side (`txn_gate`, Linux
 `num_writers` and `TRANS_STATE_COMMIT_START`). An operation takes its locks
@@ -628,7 +681,8 @@ read-only for its lifetime, is logged, and makes later read-write mounts of
 it fail. A read-write `mount -t btrfs` that cannot be honoured returns
 `FsError::ReadOnly` (EROFS). A read-only core with an unreplayed fsync log
 mounts the committed trees without replaying it (Linux `nologreplay`),
-logs a warning, and leaves the log for the next writable mount. Data extents are allocated only from DATA block
+logs a warning, and leaves the log for the next writable mount: files
+fsynced after the last commit show their committed state there. Data extents are allocated only from DATA block
 groups and tree blocks only from METADATA ones. A write through an open file
 uses the inode item from the tree, never the node's cached copy.
 
@@ -884,8 +938,9 @@ dirty node-cache entries survive invalidation, eviction, shrink and a
 device fill; a cancelled write-out is finished by the next sync, and a crash
 image cut before it shows the old generation; with a write-out held
 (`WRITE_OUT_HOLD`), a new operation completes, an fsync after the hand-over
-waits for the next commit, and crash images cut during, between and after
-the two overlapping commits each show exactly one generation; a failed
+logs its file and waits for the commit its log hangs off, and crash images
+cut during, between and after show the old generation, the new one, or the
+new one with the log replayed; a failed
 write-out with a later batch open aborts and leaves the device at the last
 durable generation. `smoke_btrfs_superblock_releases_only_its_own_pins`
 covers the per-generation pins.

@@ -325,28 +325,25 @@ therefore writable without leaving superblock copies out of sync. On a
 multi-device commit the same common transaction state is written to every
 member while each member retains its own embedded devid, size and UUID fields.
 
-**fsync / tree-log.** Every mutation is a synchronous commit — it flips the
-superblock to a new generation and flushes the device before returning — so a
-file's data is durable the moment `write` returns and `FileOps::fsync` only
-re-issues a device-flush barrier (there is no deferred transaction to force out).
-The **tree-log** is therefore used for crash *recovery*, not deferred durability:
-`replay_log` runs once at mount, and if the superblock names an unreplayed log
-(`log_root != 0`, as a crash between an fsync and the next commit leaves it) it
-preloads every mapped subvolume log, merges each into its own fs tree with
-path-COW commits, and zeroes the pointer only after all roots recover. `write_log`
-produces such a log — the mounted subvolume's log tree plus the `log_root` tree
-mapping `subvolid → log`, in currently-free space (like btrfs's
-pinned log extents, deliberately not recorded in the extent/free-space trees) —
-so the write+replay round-trip is exercised in-kernel
-(`smoke_btrfs_tree_log_replay` and the nested-subvolume replay smoke). Ordinary
-logged items are upserted, while modern
-`DIR_LOG_INDEX` authoritative ranges replay missing entries through the normal
-unlink/rmdir transactions. Logged directory indexes also reconstruct their
-hash-keyed `DIR_ITEM` twins; log-only range markers never leak into the FS tree.
-Log emission targets the mounted subvolume, and replay applies every
-`subvolid -> log` mapping before clearing the superblock pointer. Ordinary
-mutations in any writable mounted subvolume remain synchronous full commits and
-do not depend on the log for durability.
+**fsync / tree-log.** Operations accumulate in one open transaction that
+commits on age (`commit=`, 30 s), space pressure or request. `fsync` of a
+regular file does not commit it: `write::tree_log` writes the file's changed
+items into a log tree and rewrites the last committed superblock to name it
+(`log_root`), as Linux `btrfs_sync_file` / `btrfs_sync_log` do; the cases the
+log does not carry (directories, renamed files, `notreelog`, no free-space
+tree, errors) commit instead. `write::log_replay::replay_log` runs once at
+mount: if the superblock names a log (`log_root != 0`, as a crash between an
+fsync and the next commit leaves it) it preloads every mapped subvolume log,
+replays each into its own fs tree in Linux's order (inode items, then names
+and file extents with their checksums, then link counts) as one transaction,
+and clears the pointer with that transaction's commit. `write_log` is a test
+vehicle that writes an arbitrary log — the mounted subvolume's log tree plus
+the `log_root` tree mapping `subvolid → log`, in currently-free space — so
+directory replay is exercised in-kernel (`smoke_btrfs_tree_log_replay` and
+the nested-subvolume replay smoke). `DIR_LOG_INDEX` authoritative ranges
+replay missing entries through the normal unlink/rmdir transactions; logged
+directory indexes also reconstruct their hash-keyed `DIR_ITEM` twins;
+log-only range markers never leak into the FS tree.
 
 Bound (fails loudly): trees grow to at most `BTRFS_MAX_LEVEL` (8) levels. Trees
 taller than two levels are exercised in-kernel (`smoke_btrfs_tall_tree` writes and

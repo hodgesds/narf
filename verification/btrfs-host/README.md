@@ -41,6 +41,13 @@ pass), and the run reports the most any commit allocated beyond its batch's
 reservation. `scale` takes a few minutes and about 2 GiB of disk at the
 default `--ops`; it scales down with it and is then not held to the tree
 depth.
+An `fsync` of a file writes a tree-log instead of committing. The workload
+models it: a superblock that names a log must mount to the commit it hangs
+off with the log replayed — each logged file at its logged paths, as it was
+when the log was last written — and a commit's superblock rewritten without
+the log an `fsync` had synced fails the run. The scenarios that end a
+transaction with an `fsync` and count, cost or cut its commit (`release`,
+`scale`, `overwrite`, `enospc`) mount with `notreelog`.
 Defaults are seed 1, 2 seeds per scenario, 3000 ops in `root` (the others
 scale from it), 48 crash cut points in `root` (0 disables the crash pass),
 and 3 concurrent `btrfs check` processes. Run it with
