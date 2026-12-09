@@ -13,11 +13,11 @@
 //!   `/sys/devices/system/cpu/cpufreq/boost` and each `policyN/boost`
 //!   exist. The driver's boost starts as `X86_FEATURE_CPB`. A policy
 //!   supports boost when its CPU reads `MSR_K7_HWCR` with `CPB_DIS` clear
-//!   (`amd_pstate_init_boost_support`); its `set_boost` caps
-//!   `cpuinfo_max_freq` at the nominal frequency, or lifts the cap
-//!   (`amd_pstate_cpu_boost_update`), which bounds `scaling_max_freq` and
-//!   the CPPC request's max perf ([`crate::cpufreq::set_turbo_cap`]). It
-//!   writes no MSR.
+//!   (`amd_pstate_init_boost_support`, [`crate::amd_pstate`]); its
+//!   `set_boost` caps `cpuinfo_max_freq` at the nominal frequency, or
+//!   lifts the cap, and refreshes the policy's limits
+//!   (`amd_pstate_set_boost`), which bounds `scaling_max_freq` and the
+//!   CPPC request's max perf. It writes no MSR but the request.
 //! - [`Backend::AcpiPss`] (`acpi-cpufreq`) has `set_boost` when the CPU has
 //!   `X86_FEATURE_CPB` or `X86_FEATURE_IDA` (`acpi_cpufreq_boost_init`).
 //!   Its boost starts as CPU 0's MSR state (`boost_state(0)`), and every
@@ -35,9 +35,10 @@
 //!   backend has no global percentage limits or dynamic-boost mode for
 //!   them to read or set.
 //!
-//! Per-policy state is set up when each CPU's governor worker has seeded
-//! that CPU ([`cpu_online`], `cpufreq_online`'s `policy_set_boost` to the
-//! driver's boost).
+//! Per-policy state is set up when the policy comes up (`cpufreq_online`'s
+//! `policy_set_boost` to the driver's boost): [`policy_online`] for
+//! amd-pstate, whose driver brings every policy up from one CPU, and
+//! [`cpu_online`] on the CPU itself where a governor worker seeds it.
 
 use alloc::format;
 use alloc::string::String;
@@ -87,7 +88,7 @@ pub enum BoostError {
     /// The MSR access on the policy's CPU faulted or could not be run
     /// there.
     Io,
-    /// The policy's cpufreq slot is not seeded.
+    /// The CPU has no cpufreq policy yet.
     NotReady,
 }
 
@@ -118,7 +119,7 @@ fn vendor_intel_like() -> bool {
 
 /// `X86_FEATURE_CPB`: CPUID 0x8000_0007 EDX[9], which `init_amd_zen1`
 /// also forces on bare-metal Zen 1 (erratum 1076).
-fn cpu_has_cpb() -> bool {
+pub(crate) fn cpu_has_cpb() -> bool {
     // SAFETY: extended leaf 0 is defined on x86_64; 0x8000_0007 is read
     // only when the maximum extended leaf covers it.
     let edx = unsafe {
@@ -157,12 +158,6 @@ pub fn driver_has_boost() -> bool {
 }
 
 // ── MSR helpers, run on the target CPU ─────────────────────────────
-
-/// Read `MSR_K7_HWCR` on this CPU (`u64::MAX` on a fault: the bit pattern
-/// a real HWCR never has, since bits 63..32 include reserved ones).
-fn read_hwcr(_: u64) -> u64 {
-    rdmsr_or_gp_nested(MSR_K7_HWCR).unwrap_or(u64::MAX)
-}
 
 /// acpi-cpufreq `boost_state` on this CPU: 1 boosting, 0 not, `u64::MAX`
 /// when the MSR read faulted or the vendor has neither bit.
@@ -256,7 +251,11 @@ fn driver_set_boost(cpu: usize, on: bool) -> Result<(), BoostError> {
             if !boost_supported(cpu) {
                 return Err(BoostError::NotSupported);
             }
-            crate::cpufreq::set_turbo_cap(cpu as u32, !on).map_err(|_| BoostError::NotReady)
+            crate::cpufreq::set_turbo_cap(cpu as u32, !on).map_err(|e| match e {
+                crate::cpufreq::CpuFreqError::Unsupported => BoostError::NotSupported,
+                crate::cpufreq::CpuFreqError::RequestGp => BoostError::Io,
+                _ => BoostError::NotReady,
+            })
         }
         // acpi-cpufreq set_boost: boost_set_msr on each CPU of the policy.
         Backend::AcpiPss => match on_cpu(cpu, boost_set_msr_local, u64::from(on))? {
@@ -282,11 +281,33 @@ fn policy_set_boost(cpu: usize, enable: bool) -> Result<(), BoostError> {
     Ok(())
 }
 
+/// `cpu`'s amd-pstate policy came up; callable from any CPU.
+/// `policy->boost_supported` is the driver's
+/// (`amd_pstate_init_boost_support` read `MSR_K7_HWCR` on the policy's
+/// CPU), then `cpufreq_online`'s
+/// `policy_set_boost(policy, cpufreq_boost_enabled())`.
+pub fn policy_online(cpu: usize) {
+    if cpu >= MAX_CPUS || backend() != Backend::AmdCppc {
+        return;
+    }
+    driver_init();
+    let _guard = LOCK.lock();
+    SUPPORTED[cpu].store(
+        crate::amd_pstate::boost_supported(cpu as u32),
+        Ordering::Release,
+    );
+    ONLINE[cpu].store(true, Ordering::Release);
+    if boost_supported(cpu) {
+        // "If the set_boost fails, the online operation is not affected."
+        let _ = policy_set_boost(cpu, DRIVER_BOOST.load(Ordering::Acquire));
+    }
+}
+
 /// The running CPU's policy came up (its cpufreq worker seeded it):
-/// `amd_pstate_init_boost_support` / acpi-cpufreq's
-/// `policy->boost_supported = true`, then `cpufreq_online`'s
-/// `policy_set_boost(policy, cpufreq_boost_enabled())`; for intel_pstate,
-/// `intel_pstate_cpu_online`'s `no_turbo` limit.
+/// acpi-cpufreq's `policy->boost_supported = true`, then
+/// `cpufreq_online`'s `policy_set_boost(policy, cpufreq_boost_enabled())`;
+/// for intel_pstate, `intel_pstate_cpu_online`'s `no_turbo` limit.
+/// amd-pstate policies come up through [`policy_online`].
 pub fn cpu_online(cpu: usize) {
     if cpu >= MAX_CPUS || cpu != narf_lib::percpu::current_cpu() {
         return;
@@ -294,12 +315,6 @@ pub fn cpu_online(cpu: usize) {
     driver_init();
     let _guard = LOCK.lock();
     match backend() {
-        Backend::AmdCppc => {
-            // rdmsrq_on_cpu(cpudata->cpu, MSR_K7_HWCR): this is that CPU.
-            let hwcr = read_hwcr(0);
-            let supported = cpu_has_cpb() && hwcr != u64::MAX && hwcr & MSR_K7_HWCR_CPB_DIS == 0;
-            SUPPORTED[cpu].store(supported, Ordering::Release);
-        }
         Backend::AcpiPss if driver_has_boost() => SUPPORTED[cpu].store(true, Ordering::Release),
         Backend::IntelHwp => {
             let _ = crate::cpufreq::set_turbo_cap(cpu as u32, NO_TURBO.load(Ordering::Acquire));

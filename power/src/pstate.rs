@@ -332,8 +332,7 @@ pub enum InitOutcome {
 }
 
 /// Same as [`init`] but uses `wrmsr_or_gp` for the writes so a
-/// BIOS-locked MSR doesn't wedge boot. Symmetric to
-/// [`crate::cppc::init_or_gp`]; safe to call without `unsafe`
+/// BIOS-locked MSR doesn't wedge boot. Safe to call without `unsafe`
 /// because the fallible variants catch traps.
 pub fn init_or_gp() -> InitOutcome {
     use narf_arch::x86_64::msr::wrmsr_or_gp;

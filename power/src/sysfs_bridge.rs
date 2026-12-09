@@ -1106,6 +1106,22 @@ fn parse_khz(data: &[u8]) -> Result<u64, narf_filesystem::FsError> {
     text.trim().parse::<u64>().map_err(|_| FsError::InvalidData)
 }
 
+/// The errno of a refused cpufreq store: `-EBUSY`, `-EOPNOTSUPP`, `-EIO`
+/// for an MSR access that failed on the policy's CPU, else `-EINVAL`.
+#[cfg(target_arch = "x86_64")]
+fn cpufreq_store_error(e: crate::cpufreq::CpuFreqError) -> narf_filesystem::FsError {
+    use crate::cpufreq::CpuFreqError;
+    use narf_filesystem::FsError;
+    match e {
+        CpuFreqError::Busy => FsError::Busy,
+        CpuFreqError::Unsupported => FsError::OperationNotSupported,
+        CpuFreqError::RequestGp | CpuFreqError::EnableGp | CpuFreqError::CapabilitiesGp => {
+            FsError::Io(narf_block::BlockError::IOError)
+        }
+        _ => FsError::InvalidData,
+    }
+}
+
 /// NARF has one frequency policy per logical CPU. Both telemetry and
 /// governor controls use the policy object, regardless of initcall order.
 /// Linux drivers/cpufreq/cpufreq.c exposes the per-CPU path as a symlink.
@@ -1128,10 +1144,10 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
     use narf_filesystem::FsError;
     let policy = cpufreq_policy(cpu_dir, cpu);
 
-    // scaling_governor (rw): the Linux governor name; `schedutil`
-    // is NARF's Balanced. An unknown name is EINVAL; an unseeded
-    // CPU (no backend window yet) is EINVAL until its worker
-    // seeds the slot.
+    // scaling_governor (rw): the Linux governor name. amd-pstate has
+    // the performance and powersave policies; on the other backends
+    // `schedutil` is NARF's Balanced. An unknown name is EINVAL, as is a
+    // CPU without a policy.
     kobject_add_writable_attr(
         &policy,
         "scaling_governor",
@@ -1142,15 +1158,13 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
         },
         move |data: &[u8]| {
             let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
-            let policy =
-                crate::cpufreq::policy_from_linux_name(text.trim()).ok_or(FsError::InvalidData)?;
-            crate::cpufreq::set_policy(cpu, policy).map_err(|_| FsError::InvalidData)
+            crate::cpufreq::store_governor(cpu, text.trim()).map_err(cpufreq_store_error)
         },
     );
 
-    // scaling_available_governors (ro): alphabetical, Linux order.
+    // scaling_available_governors (ro): the active driver's.
     kobject_add_attr(&policy, "scaling_available_governors", || {
-        "performance powersave schedutil userspace\n".to_string()
+        alloc::format!("{}\n", crate::cpufreq::available_governors())
     });
 
     // scaling_driver (ro): intel_pstate / amd-pstate-epp / acpi-cpufreq.
@@ -1183,9 +1197,10 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
     // cpuinfo_transition_latency (ro): -1 = unknown (CPUFREQ_ETERNAL).
     kobject_add_attr(&policy, "cpuinfo_transition_latency", || "-1\n".to_string());
 
-    // scaling_min_freq / scaling_max_freq (rw): policy window.
-    // One bound at a time, keeping the other; an inverted window
-    // is EINVAL.
+    // scaling_min_freq / scaling_max_freq (rw): the policy's limits.
+    // On amd-pstate a store is a frequency request that stays with the
+    // policy; on the other backends it moves one bound of the window,
+    // keeping the other, and an inverted window is EINVAL.
     kobject_add_writable_attr(
         &policy,
         "scaling_min_freq",
@@ -1195,13 +1210,8 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
                 .unwrap_or_default()
         },
         move |data: &[u8]| {
-            let khz = parse_khz(data)?;
-            let max = crate::cpufreq::current_perf(cpu)
-                .ok_or(FsError::InvalidData)?
-                .max;
-            let min_perf =
-                crate::cpufreq::khz_to_perf_for_cpu(cpu, khz).ok_or(FsError::InvalidData)?;
-            crate::cpufreq::set_window(cpu, min_perf, max).map_err(|_| FsError::InvalidData)
+            crate::cpufreq::store_scaling_min_khz(cpu, parse_khz(data)?)
+                .map_err(cpufreq_store_error)
         },
     );
     kobject_add_writable_attr(
@@ -1213,13 +1223,8 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
                 .unwrap_or_default()
         },
         move |data: &[u8]| {
-            let khz = parse_khz(data)?;
-            let min = crate::cpufreq::current_perf(cpu)
-                .ok_or(FsError::InvalidData)?
-                .min;
-            let max_perf =
-                crate::cpufreq::khz_to_perf_for_cpu(cpu, khz).ok_or(FsError::InvalidData)?;
-            crate::cpufreq::set_window(cpu, min, max_perf).map_err(|_| FsError::InvalidData)
+            crate::cpufreq::store_scaling_max_khz(cpu, parse_khz(data)?)
+                .map_err(cpufreq_store_error)
         },
     );
 
@@ -1243,30 +1248,32 @@ pub fn register_cpufreq_cpu(cpu_dir: &Arc<narf_filesystem::sysfs::Kobject>, cpu:
                 crate::cpufreq::set_userspace_speed(cpu, khz).map_err(|_| FsError::InvalidData)
             },
         );
+        // The store first, then the show that may fail (amd-pstate's
+        // -EINVAL for an EPP without a name) over its placeholder.
         kobject_add_writable_attr(
             &policy,
             "energy_performance_preference",
-            move || {
-                crate::cpufreq::current_perf(cpu)
-                    .map(|p| match crate::cpufreq::epp_linux_name(p.epp) {
-                        Some(name) => alloc::format!("{name}\n"),
-                        // A raw byte written via the EPP syscall
-                        // has no profile name; Linux never has
-                        // this case — report the byte itself.
-                        None => alloc::format!("{}\n", p.epp),
-                    })
-                    .unwrap_or_default()
-            },
+            String::new,
             move |data: &[u8]| {
                 let text = core::str::from_utf8(data).map_err(|_| FsError::InvalidData)?;
-                let epp =
-                    crate::cpufreq::epp_from_linux_name(text.trim()).ok_or(FsError::InvalidData)?;
-                crate::cpufreq::set_epp(cpu, epp).map_err(|_| FsError::InvalidData)
+                crate::cpufreq::store_epp(cpu, text.trim()).map_err(cpufreq_store_error)
             },
         );
-        kobject_add_attr(&policy, "energy_performance_available_preferences", || {
-            "default performance balance_performance balance_power power\n".to_string()
-        });
+        narf_filesystem::sysfs::kobject_add_fallible_attr(
+            &policy,
+            "energy_performance_preference",
+            move || match crate::cpufreq::show_epp(cpu) {
+                Ok(epp) => Ok(alloc::format!("{epp}\n")),
+                // No policy yet: empty, as the other policy files read.
+                Err(crate::cpufreq::CpuFreqError::NotEnabled) => Ok(String::new()),
+                Err(e) => Err(cpufreq_store_error(e)),
+            },
+        );
+        kobject_add_attr(
+            &policy,
+            "energy_performance_available_preferences",
+            move || alloc::format!("{}\n", crate::cpufreq::available_epp_preferences(cpu)),
+        );
     }
 
     // affected_cpus / related_cpus (ro): NARF policies are per-CPU,
@@ -2225,185 +2232,278 @@ mod tests {
     // perf 1..200 → cpuinfo 38_000..7_600_000 kHz. The reference
     // is forced so the round-trips do not depend on host CPUID.
 
+    /// A policy kobject for a forced backend, seeded with perf
+    /// 1 / 100 / 200, and its CPU. The CPU is not the one the test runs
+    /// on, so a governor backend's store only marks the slot and kicks a
+    /// worker that is not there: no request MSR is written.
     #[cfg(target_arch = "x86_64")]
-    fn smoke_sysfs_cpufreq_governor_round_trip() -> TestResult {
+    fn cpufreq_test_policy(
+        backend: crate::cpufreq::Backend,
+    ) -> Result<(u32, Arc<narf_filesystem::sysfs::Kobject>), &'static str> {
         use crate::cpufreq;
         use narf_filesystem::sysfs::Kobject;
+        let cpu = if narf_lib::percpu::current_cpu() == 0 {
+            1
+        } else {
+            0
+        };
+        cpufreq::__force_backend_for_test(backend);
+        crate::cpu_frequency::__set_reference_khz_for_test(3_800_000);
+        cpufreq::__seed_slot_for_test(cpu, 1, 100, 200);
+        let root = Kobject::new_root("cpu");
+        register_cpufreq_cpu(&root, cpu);
+        let policy = root
+            .get_child("cpufreq")
+            .and_then(|dir| dir.get_child(if cpu == 0 { "policy0" } else { "policy1" }))
+            .ok_or("cpufreq policy kobject missing")?;
+        Ok((cpu, policy))
+    }
+
+    /// amd-pstate-epp's files, as Linux's active mode has them: the
+    /// performance and powersave policies only, powersave over the full
+    /// range, `scaling_{min,max}_freq` as clamped frequency requests, and
+    /// EPP writes refused with EBUSY under performance. The test policy
+    /// starts as an undefined PM profile does (performance); its lowest
+    /// nonlinear perf is 51, 1_938_000 kHz.
+    #[cfg(target_arch = "x86_64")]
+    fn cpufreq_amd_pstate_files() -> Result<(), &'static str> {
         use narf_filesystem::FsError;
+        let (cpu, policy) = cpufreq_test_policy(crate::cpufreq::Backend::AmdCppc)?;
+        let show = |name: &str| policy.attr_show(name);
+        let store = |name: &str, data: &[u8]| policy.attr_store(name, data);
+        // scaling_cur_freq is owned by the telemetry bridge, not
+        // re-registered here.
+        if show("scaling_cur_freq").is_some() {
+            return Err("scaling_cur_freq must not be re-registered");
+        }
+        if show("scaling_driver").as_deref() != Some("amd-pstate-epp\n")
+            || store("scaling_driver", b"acpi-cpufreq").is_some()
+        {
+            return Err("scaling_driver must report the detected driver read-only");
+        }
+        if show("scaling_available_governors").as_deref() != Some("performance powersave\n") {
+            return Err("active mode must list performance and powersave only");
+        }
+        if show("scaling_governor").as_deref() != Some("performance\n")
+            || show("energy_performance_preference").as_deref() != Some("performance\n")
+            || show("energy_performance_available_preferences").as_deref() != Some("performance\n")
+        {
+            return Err("performance policy: EPP performance, and only that on offer");
+        }
+        // policy->min is the lowest nonlinear frequency even under
+        // performance (the request's floor is the nominal perf).
+        if show("scaling_min_freq").as_deref() != Some("1938000\n")
+            || show("scaling_max_freq").as_deref() != Some("7600000\n")
+            || show("cpuinfo_min_freq").as_deref() != Some("38000\n")
+            || show("cpuinfo_max_freq").as_deref() != Some("7600000\n")
+        {
+            return Err("initial limits");
+        }
+        if show("cpuinfo_transition_latency").as_deref() != Some("-1\n")
+            || show("affected_cpus") != Some(alloc::format!("{cpu}\n"))
+            || show("related_cpus") != Some(alloc::format!("{cpu}\n"))
+        {
+            return Err("latency / affected / related cpus");
+        }
+        if store("energy_performance_preference", b"balance_performance")
+            != Some(Err(FsError::Busy))
+        {
+            return Err("an EPP write under performance must be EBUSY");
+        }
+        for name in [&b"schedutil"[..], b"userspace", b"balanced", b"bogus\n"] {
+            if store("scaling_governor", name) != Some(Err(FsError::InvalidData)) {
+                return Err("active mode must refuse every other governor");
+            }
+        }
+        // Powersave: the range is unchanged, boost included.
+        if store("scaling_governor", b"powersave\n") != Some(Ok(()))
+            || show("scaling_governor").as_deref() != Some("powersave\n")
+            || show("scaling_min_freq").as_deref() != Some("1938000\n")
+            || show("scaling_max_freq").as_deref() != Some("7600000\n")
+            || crate::cpufreq::current_perf(cpu).map(|p| (p.min, p.max)) != Some((51, 200))
+        {
+            return Err("powersave must keep the full range");
+        }
+        if show("energy_performance_available_preferences").as_deref()
+            != Some("default performance balance_performance balance_power power custom \n")
+        {
+            return Err("available EPP preferences under powersave");
+        }
+        if store("energy_performance_preference", b"power") != Some(Ok(()))
+            || show("energy_performance_preference").as_deref() != Some("power\n")
+            || store("energy_performance_preference", b"balance_performance\n") != Some(Ok(()))
+            || show("energy_performance_preference").as_deref() != Some("balance_performance\n")
+        {
+            return Err("EPP stores must land and read back");
+        }
+        if store("energy_performance_preference", b"200") != Some(Ok(()))
+            || show("energy_performance_preference").as_deref() != Some("200\n")
+            || store("energy_performance_preference", b"bogus") != Some(Err(FsError::InvalidData))
+            || store("energy_performance_preference", b"custom") != Some(Err(FsError::InvalidData))
+        {
+            return Err("a numeric EPP reads back as a number; unknown names are EINVAL");
+        }
+        // Writing powersave again changes nothing (power-profiles-daemon
+        // writes the governor on every profile change).
+        if store("scaling_governor", b"powersave") != Some(Ok(()))
+            || show("energy_performance_preference").as_deref() != Some("200\n")
+            || show("scaling_max_freq").as_deref() != Some("7600000\n")
+        {
+            return Err("rewriting powersave must keep the EPP and the range");
+        }
+        if store("scaling_max_freq", b"5700000") != Some(Ok(()))
+            || show("scaling_max_freq").as_deref() != Some("5700000\n")
+            || store("scaling_min_freq", b"38000") != Some(Ok(()))
+            || show("scaling_min_freq").as_deref() != Some("38000\n")
+        {
+            return Err("limit stores must land and read back");
+        }
+        // A min above the max is clamped to it, not refused.
+        if store("scaling_min_freq", b"9999999") != Some(Ok(()))
+            || show("scaling_min_freq").as_deref() != Some("5700000\n")
+        {
+            return Err("a min above the max must clamp");
+        }
+        if store("scaling_max_freq", b"garbage") != Some(Err(FsError::InvalidData))
+            || store("scaling_min_freq", b"") != Some(Err(FsError::InvalidData))
+        {
+            return Err("garbage and empty freq stores must be refused");
+        }
+        // No governor, so no setspeed.
+        if show("scaling_setspeed").as_deref() != Some("<unsupported>\n")
+            || store("scaling_setspeed", b"3800000") != Some(Err(FsError::InvalidData))
+        {
+            return Err("scaling_setspeed must be unsupported");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_sysfs_cpufreq_governor_round_trip() -> TestResult {
         let cleanup = || {
             __reset_for_test();
-            cpufreq::__reset_for_test();
+            crate::cpufreq::__reset_for_test();
             crate::cpu_frequency::__reset_reference_khz_for_test();
         };
         cleanup();
-        cpufreq::__force_backend_for_test(cpufreq::Backend::AmdCppc);
-        crate::cpu_frequency::__set_reference_khz_for_test(3_800_000);
-        cpufreq::__seed_slot_for_test(0, 1, 100, 200);
-
-        let root = Kobject::new_root("cpu");
-        register_cpufreq_cpu(&root, 0);
-        let policy = match root
-            .get_child("cpufreq")
-            .and_then(|dir| dir.get_child("policy0"))
-        {
-            Some(p) => p,
-            None => {
-                cleanup();
-                return TestResult::Fail("cpufreq/policy0 kobject missing");
-            }
-        };
-        // scaling_cur_freq is owned by the telemetry bridge, not
-        // re-registered here.
-        if policy.attr_show("scaling_cur_freq").is_some() {
-            cleanup();
-            return TestResult::Fail("scaling_cur_freq must not be re-registered");
-        }
-        if policy.attr_show("scaling_governor").as_deref() != Some("performance\n") {
-            cleanup();
-            return TestResult::Fail("initial governor must be performance");
-        }
-        if policy.attr_show("energy_performance_preference").as_deref() != Some("performance\n") {
-            cleanup();
-            return TestResult::Fail("initial EPP must be performance (0x00)");
-        }
-        if policy.attr_show("scaling_min_freq").as_deref() != Some("3800000\n")
-            || policy.attr_show("scaling_max_freq").as_deref() != Some("7600000\n")
-        {
-            cleanup();
-            return TestResult::Fail("initial window must be nominal..max (Performance)");
-        }
-        if policy.attr_show("cpuinfo_min_freq").as_deref() != Some("38000\n")
-            || policy.attr_show("cpuinfo_max_freq").as_deref() != Some("7600000\n")
-        {
-            cleanup();
-            return TestResult::Fail("cpuinfo range must be (38000, 7600000) kHz");
-        }
-        if policy.attr_show("cpuinfo_transition_latency").as_deref() != Some("-1\n") {
-            cleanup();
-            return TestResult::Fail("transition latency must be -1 (unknown)");
-        }
-        if policy.attr_show("scaling_available_governors").as_deref()
-            != Some("performance powersave schedutil userspace\n")
-        {
-            cleanup();
-            return TestResult::Fail("available governors content");
-        }
-        if policy.attr_show("scaling_driver").as_deref() != Some("amd-pstate-epp\n")
-            || policy
-                .attr_store("scaling_driver", b"acpi-cpufreq")
-                .is_some()
-        {
-            cleanup();
-            return TestResult::Fail("scaling_driver must report the detected driver read-only");
-        }
-        if policy
-            .attr_show("energy_performance_available_preferences")
-            .as_deref()
-            != Some("default performance balance_performance balance_power power\n")
-        {
-            cleanup();
-            return TestResult::Fail("available EPP preferences content");
-        }
-        if policy.attr_show("affected_cpus").as_deref() != Some("0\n")
-            || policy.attr_show("related_cpus").as_deref() != Some("0\n")
-        {
-            cleanup();
-            return TestResult::Fail("affected/related cpus must be the CPU itself");
-        }
-        // The Balanced override stays available: storing "schedutil"
-        // drops the window floor to the hardware minimum and the
-        // EPP back to balance_performance.
-        if policy.attr_store("scaling_governor", b"schedutil") != Some(Ok(()))
-            || policy.attr_show("scaling_governor").as_deref() != Some("schedutil\n")
-            || policy.attr_show("scaling_min_freq").as_deref() != Some("38000\n")
-            || policy.attr_show("energy_performance_preference").as_deref()
-                != Some("balance_performance\n")
-        {
-            cleanup();
-            return TestResult::Fail("governor store schedutil must land and read back");
-        }
-        // Storing "performance" moves the window floor to nominal
-        // and the EPP to 0x00 (the policy's own window, not a
-        // sysfs-side effect).
-        if policy.attr_store("scaling_governor", b"performance") != Some(Ok(()))
-            || policy.attr_show("scaling_governor").as_deref() != Some("performance\n")
-        {
-            cleanup();
-            return TestResult::Fail("governor store performance must land and read back");
-        }
-        if policy.attr_show("scaling_min_freq").as_deref() != Some("3800000\n")
-            || policy.attr_show("energy_performance_preference").as_deref() != Some("performance\n")
-        {
-            cleanup();
-            return TestResult::Fail("performance policy must floor the window at nominal");
-        }
-        if policy.attr_store("scaling_governor", b"balanced") != Some(Err(FsError::InvalidData)) {
-            cleanup();
-            return TestResult::Fail("the balanced alias must be refused");
-        }
-        if policy.attr_store("scaling_governor", b"bogus\n") != Some(Err(FsError::InvalidData)) {
-            cleanup();
-            return TestResult::Fail("unknown governor must be refused");
-        }
-        if policy.attr_store("scaling_max_freq", b"5700000") != Some(Ok(()))
-            || policy.attr_show("scaling_max_freq").as_deref() != Some("5700000\n")
-        {
-            cleanup();
-            return TestResult::Fail("max freq store must land perf 150 and read back");
-        }
-        if policy.attr_store("scaling_min_freq", b"1900000") != Some(Ok(()))
-            || policy.attr_show("scaling_min_freq").as_deref() != Some("1900000\n")
-        {
-            cleanup();
-            return TestResult::Fail("min freq store must land perf 50 and read back");
-        }
-        if policy.attr_store("scaling_min_freq", b"9999999") != Some(Err(FsError::InvalidData)) {
-            cleanup();
-            return TestResult::Fail("min above max must be refused");
-        }
-        if policy.attr_store("scaling_max_freq", b"garbage") != Some(Err(FsError::InvalidData))
-            || policy.attr_store("scaling_min_freq", b"") != Some(Err(FsError::InvalidData))
-        {
-            cleanup();
-            return TestResult::Fail("garbage and empty freq stores must be refused");
-        }
-        if policy.attr_store("energy_performance_preference", b"power") != Some(Ok(()))
-            || policy.attr_show("energy_performance_preference").as_deref() != Some("power\n")
-        {
-            cleanup();
-            return TestResult::Fail("EPP store power must land and read back");
-        }
-        if policy.attr_store("energy_performance_preference", b"default") != Some(Ok(()))
-            || policy.attr_show("energy_performance_preference").as_deref()
-                != Some("balance_performance\n")
-        {
-            cleanup();
-            return TestResult::Fail("EPP store default must land balance_performance");
-        }
-        if policy.attr_store("energy_performance_preference", b"bogus")
-            != Some(Err(FsError::InvalidData))
-        {
-            cleanup();
-            return TestResult::Fail("unknown EPP profile must be refused");
-        }
-        if policy.attr_show("scaling_setspeed").as_deref() != Some("<unsupported>\n")
-            || policy.attr_store("scaling_setspeed", b"3800000") != Some(Err(FsError::InvalidData))
-            || policy.attr_store("scaling_governor", b"userspace\n") != Some(Ok(()))
-            || policy.attr_store("scaling_setspeed", b"4294967296")
-                != Some(Err(FsError::InvalidData))
-            || policy.attr_store("scaling_setspeed", b"3800000\n") != Some(Ok(()))
-            || policy.attr_show("scaling_setspeed").as_deref() != Some("3800000\n")
-        {
-            cleanup();
-            return TestResult::Fail("userspace governor must accept a kHz request and report it");
-        }
+        let r = cpufreq_amd_pstate_files();
         cleanup();
-        TestResult::Pass
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "power/sysfs_bridge",
         smoke_sysfs_cpufreq_governor_round_trip
+    );
+
+    /// The governor backends (intel_pstate here) keep the four NARF
+    /// governors, the perf window stores and `scaling_setspeed`.
+    #[cfg(target_arch = "x86_64")]
+    fn cpufreq_hwp_files() -> Result<(), &'static str> {
+        use narf_filesystem::FsError;
+        let (_, policy) = cpufreq_test_policy(crate::cpufreq::Backend::IntelHwp)?;
+        let show = |name: &str| policy.attr_show(name);
+        let store = |name: &str, data: &[u8]| policy.attr_store(name, data);
+        if show("scaling_governor").as_deref() != Some("performance\n")
+            || show("energy_performance_preference").as_deref() != Some("performance\n")
+        {
+            return Err("initial governor and EPP must be performance");
+        }
+        if show("scaling_min_freq").as_deref() != Some("3800000\n")
+            || show("scaling_max_freq").as_deref() != Some("7600000\n")
+            || show("cpuinfo_min_freq").as_deref() != Some("38000\n")
+            || show("cpuinfo_max_freq").as_deref() != Some("7600000\n")
+        {
+            return Err("initial window must be nominal..max (Performance)");
+        }
+        if show("scaling_available_governors").as_deref()
+            != Some("performance powersave schedutil userspace\n")
+            || show("scaling_driver").as_deref() != Some("intel_pstate\n")
+            || show("energy_performance_available_preferences").as_deref()
+                != Some("default performance balance_performance balance_power power\n")
+        {
+            return Err("governor / driver / EPP lists");
+        }
+        // The Balanced override stays available: storing "schedutil"
+        // drops the window floor to the hardware minimum and the
+        // EPP back to balance_performance.
+        if store("scaling_governor", b"schedutil") != Some(Ok(()))
+            || show("scaling_governor").as_deref() != Some("schedutil\n")
+            || show("scaling_min_freq").as_deref() != Some("38000\n")
+            || show("energy_performance_preference").as_deref() != Some("balance_performance\n")
+        {
+            return Err("governor store schedutil must land and read back");
+        }
+        // Storing "performance" moves the window floor to nominal
+        // and the EPP to 0x00 (the policy's own window, not a
+        // sysfs-side effect).
+        if store("scaling_governor", b"performance") != Some(Ok(()))
+            || show("scaling_governor").as_deref() != Some("performance\n")
+            || show("scaling_min_freq").as_deref() != Some("3800000\n")
+            || show("energy_performance_preference").as_deref() != Some("performance\n")
+        {
+            return Err("performance policy must floor the window at nominal");
+        }
+        if store("scaling_governor", b"balanced") != Some(Err(FsError::InvalidData))
+            || store("scaling_governor", b"bogus\n") != Some(Err(FsError::InvalidData))
+        {
+            return Err("unknown governors must be refused");
+        }
+        if store("scaling_max_freq", b"5700000") != Some(Ok(()))
+            || show("scaling_max_freq").as_deref() != Some("5700000\n")
+            || store("scaling_min_freq", b"1900000") != Some(Ok(()))
+            || show("scaling_min_freq").as_deref() != Some("1900000\n")
+        {
+            return Err("window stores must land perf 150 / 50 and read back");
+        }
+        if store("scaling_min_freq", b"9999999") != Some(Err(FsError::InvalidData))
+            || store("scaling_max_freq", b"garbage") != Some(Err(FsError::InvalidData))
+            || store("scaling_min_freq", b"") != Some(Err(FsError::InvalidData))
+        {
+            return Err("min above max, garbage and empty stores must be refused");
+        }
+        if store("energy_performance_preference", b"power") != Some(Ok(()))
+            || show("energy_performance_preference").as_deref() != Some("power\n")
+            || store("energy_performance_preference", b"default") != Some(Ok(()))
+            || show("energy_performance_preference").as_deref() != Some("balance_performance\n")
+            || store("energy_performance_preference", b"bogus") != Some(Err(FsError::InvalidData))
+        {
+            return Err("EPP profile stores");
+        }
+        if show("scaling_setspeed").as_deref() != Some("<unsupported>\n")
+            || store("scaling_setspeed", b"3800000") != Some(Err(FsError::InvalidData))
+            || store("scaling_governor", b"userspace\n") != Some(Ok(()))
+            || store("scaling_setspeed", b"4294967296") != Some(Err(FsError::InvalidData))
+            || store("scaling_setspeed", b"3800000\n") != Some(Ok(()))
+            || show("scaling_setspeed").as_deref() != Some("3800000\n")
+        {
+            return Err("userspace governor must accept a kHz request and report it");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_sysfs_cpufreq_hwp_governor_round_trip() -> TestResult {
+        let cleanup = || {
+            __reset_for_test();
+            crate::cpufreq::__reset_for_test();
+            crate::cpu_frequency::__reset_reference_khz_for_test();
+        };
+        cleanup();
+        let r = cpufreq_hwp_files();
+        cleanup();
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!(
+        "power/sysfs_bridge",
+        smoke_sysfs_cpufreq_hwp_governor_round_trip
     );
 
     /// EPP attributes exist only for the HWP / CPPC backends;
@@ -2461,10 +2561,9 @@ mod tests {
         smoke_sysfs_cpufreq_epp_absent_without_epp_backend
     );
 
-    /// An unseeded CPU (backend live, worker has not seeded the
-    /// slot yet) reads empty and refuses stores — the
-    /// milliseconds-long window between `cpufreq-init` and the
-    /// first worker poll, not a missing backend.
+    /// A CPU without a policy (backend live, but the CPU's bring-up
+    /// failed or its worker has not seeded the slot yet) reads empty
+    /// and refuses stores; that is not a missing backend.
     #[cfg(target_arch = "x86_64")]
     fn smoke_sysfs_cpufreq_unseeded_cpu() -> TestResult {
         use crate::cpufreq;
@@ -2503,9 +2602,10 @@ mod tests {
         }
         if policy.attr_show("cpuinfo_min_freq").as_deref() != Some("")
             || policy.attr_show("scaling_min_freq").as_deref() != Some("")
+            || policy.attr_show("energy_performance_preference").as_deref() != Some("")
         {
             cleanup();
-            return TestResult::Fail("unseeded freq attrs must read empty");
+            return TestResult::Fail("unseeded freq and EPP attrs must read empty");
         }
         cleanup();
         TestResult::Pass

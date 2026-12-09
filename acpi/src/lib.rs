@@ -2098,6 +2098,13 @@ pub struct FadtPm {
     /// (`ACPI_FADT_POWER_BUTTON`, `ACPI_FADT_SLEEP_BUTTON`,
     /// `ACPI_FADT_HW_REDUCED`, …).
     pub flags: u32,
+    /// FADT `Preferred_PM_Profile` (offset 45; ACPI 6.5 Table 5.9), as
+    /// `acpi_gbl_FADT.preferred_profile`: 0 (unspecified) for a FADT no
+    /// longer than `ACPI_FADT_V2_SIZE` (132 bytes), where ACPICA's
+    /// `acpi_tb_convert_fadt` clears the then-reserved byte. 1 desktop,
+    /// 2 mobile, 3 workstation, 4 enterprise server, 5 SOHO server,
+    /// 6 appliance PC, 7 performance server, 8 tablet.
+    pub preferred_pm_profile: u8,
 }
 
 static FADT_PM: IrqSafeSpinLock<Option<FadtPm>> = IrqSafeSpinLock::new(None);
@@ -2219,6 +2226,7 @@ pub unsafe fn parse_fadt_pm(rsdp_phys: PhysAddr) -> Result<FadtPm, AcpiError> {
         // Table 5.11: IAPC_BOOT_ARCH bit 5, CMOS RTC Not Present.
         no_cmos_rtc: total > 110 && u16::from_le_bytes([body[109], body[110]]) & 1 << 5 != 0,
         flags,
+        preferred_pm_profile: if total > 132 { body[45] } else { 0 },
     };
     *FADT_PM.lock() = Some(pm);
     Ok(pm)

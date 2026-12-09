@@ -13,14 +13,15 @@
 //!   lowest_freq,nominal_freq}` from the processor's `_CPC` (Linux
 //!   `drivers/acpi/cppc_acpi.c`).
 //!
-//! Every value comes from `MSR_AMD_CPPC_CAP1` as each CPU's cpufreq worker
-//! read it on that CPU ([`note_cap1`]), the reference frequency NARF's
-//! cpufreq converts with, and the `_CPC` package. Frequencies are
-//! amd-pstate's `perf_to_freq` (rounded up), and the maximum
-//! ([`amd_max_freq_khz`], also `cpuinfo_max_freq`) scales by the effective
-//! highest perf. Sysfs readers never read
-//! an MSR or wait for another CPU, so the files register once every online
-//! CPU has reported its CAP1 ([`try_register`]).
+//! The amd-pstate files show the policy's own values
+//! ([`crate::amd_pstate`]: `cpudata->{max_freq,perf,prefcore_ranking}`).
+//! This module keeps what the driver needs before a policy exists: every
+//! CPU's `MSR_AMD_CPPC_CAP1` and core type ([`note_cap1_of`]), from which
+//! preferred cores are detected and the boost-ratio numerator follows
+//! ([`effective_highest_perf`]), and each processor's `_CPC`
+//! ([`cpc_perf_caps`]). Sysfs readers never read an MSR or wait for
+//! another CPU, so the files register once every online CPU's CAP1 is
+//! known ([`try_register`]).
 //!
 //! `boost` and `cpufreq/boost` are [`crate::cpufreq_boost`]'s.
 //!
@@ -62,21 +63,30 @@ const AMD_TYPE_UNKNOWN: u8 = 0xff;
 /// `AMD_CPU_TYPE_PERFORMANCE` (arch/x86/include/asm/topology.h).
 const AMD_CPU_TYPE_PERFORMANCE: u8 = 0;
 
-/// Record the CAP1 value the running CPU just read (cpufreq seeding).
-pub(crate) fn note_cap1(raw: u64) {
-    let cpu = narf_lib::percpu::current_cpu();
-    if cpu < MAX_CPUS {
-        let (htr, amd_type) = read_core_type();
-        if htr {
-            HTR_CORES.store(true, Ordering::Relaxed);
-        }
-        AMD_TYPE[cpu].store(amd_type, Ordering::Relaxed);
-        CAP1[cpu].store(raw, Ordering::Relaxed);
-        CAP1_SEEN[cpu].store(true, Ordering::Release);
-    }
+/// [`read_core_type`] on the CPU it is called on, packed for
+/// `smp_call::call_on_cpu`: bit 8 the feature, bits 7..0 the type.
+fn core_type_call(_: u64) -> u64 {
+    let (htr, amd_type) = read_core_type();
+    (u64::from(htr) << 8) | u64::from(amd_type)
 }
 
-/// `cpu`'s CAP1, once its worker read it.
+/// Record `cpu`'s CAP1 as read on that CPU, with the core type CPUID
+/// reports there (amd-pstate's driver bring-up).
+pub(crate) fn note_cap1_of(cpu: usize, raw: u64) {
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    let packed = narf_lib::smp_call::call_on_cpu(cpu as u32, core_type_call, 0)
+        .unwrap_or(u64::from(AMD_TYPE_UNKNOWN));
+    if packed & (1 << 8) != 0 {
+        HTR_CORES.store(true, Ordering::Relaxed);
+    }
+    AMD_TYPE[cpu].store(packed as u8, Ordering::Relaxed);
+    CAP1[cpu].store(raw, Ordering::Relaxed);
+    CAP1_SEEN[cpu].store(true, Ordering::Release);
+}
+
+/// `cpu`'s CAP1, once it was read.
 pub fn cap1(cpu: usize) -> Option<Cap1> {
     (cpu < MAX_CPUS && CAP1_SEEN[cpu].load(Ordering::Acquire))
         .then(|| Cap1(CAP1[cpu].load(Ordering::Relaxed)))
@@ -177,9 +187,10 @@ pub(crate) fn effective_highest_perf_for(i: HighestPerfInputs) -> u32 {
     CPPC_HIGHEST_PERF_PREFCORE
 }
 
-/// [`effective_highest_perf_for`] from the recorded CAP1s and core types.
-/// `NoDevice` while an online CPU's CAP1 is unknown.
-fn effective_highest_perf(cpu: usize) -> Result<u32, FsError> {
+/// [`effective_highest_perf_for`] from the recorded CAP1s and core types:
+/// the boost-ratio numerator, amd-pstate's `perf.highest_perf`. `NoDevice`
+/// while an online CPU's CAP1 is unknown.
+pub(crate) fn effective_highest_perf(cpu: usize) -> Result<u32, FsError> {
     let prefcore = prefcore_detected().ok_or(FsError::NoDevice)?;
     let first = online_cpus().next().ok_or(FsError::NoDevice)?;
     let (family, model) = family_model();
@@ -252,6 +263,14 @@ fn amd_get_max_frequency(cpu: usize) -> u32 {
     }
 }
 
+/// [`amd_get_max_frequency`] in kHz, where the table knows the part.
+pub(crate) fn amd_table_max_freq_khz(cpu: usize) -> Option<u32> {
+    match amd_get_max_frequency(cpu) {
+        0 => None,
+        mhz => Some(mhz * 1000),
+    }
+}
+
 /// amd-pstate's `cpudata->max_freq` (`amd_pstate_init_freq`), in kHz:
 /// [`amd_get_max_frequency`] when it knows the part, else
 /// `perf_to_freq(nominal_freq, perf.highest_perf)` where `msr_init_perf`
@@ -282,25 +301,35 @@ pub fn register_policy(policy: &Arc<Kobject>, cpu: usize, prefcore: bool) {
     // show_amd_pstate_max_freq: cpudata->max_freq, also cpuinfo.max_freq
     // with boost on.
     kobject_add_fallible_attr(policy, "amd_pstate_max_freq", move || {
+        if let Some(limits) = crate::amd_pstate::limits(cpu as u32) {
+            return Ok(format!("{}\n", limits.max_freq));
+        }
         let cap = cap1_of(cpu)?;
         let reference = crate::cpu_frequency::reference_khz().ok_or(FsError::NoDevice)?;
         let khz = amd_max_freq_khz(cpu, cap.nominal_perf(), reference).ok_or(FsError::NoDevice)?;
         Ok(format!("{khz}\n"))
     });
     kobject_add_fallible_attr(policy, "amd_pstate_lowest_nonlinear_freq", move || {
+        if let Some(limits) = crate::amd_pstate::limits(cpu as u32) {
+            return Ok(format!("{}\n", limits.lowest_nonlinear));
+        }
         perf_khz(cpu, cap1_of(cpu)?.lowest_nonlinear_perf())
     });
-    // `show_amd_pstate_highest_perf` prints `perf.highest_perf`, which
-    // `amd_pstate_init_perf` sets to `amd_get_effective_highest_perf`.
-    // LINUX-GAP: the frequencies scale by it, but the CPPC request's max
-    // perf stays the CPU's own CAP1 highest perf, where Linux's is bounded
-    // by this numerator (`max_limit_perf`); changing the request needs a
-    // hardware A/B on preferred-core parts.
+    // `show_amd_pstate_highest_perf` prints `perf.highest_perf`, the
+    // numerator `msr_init_perf` took: the request's upper bound on every
+    // core, and not the CPU's ranking below.
     kobject_add_fallible_attr(policy, "amd_pstate_highest_perf", move || {
+        if let Some(perf) = crate::amd_pstate::perf(cpu as u32) {
+            return Ok(format!("{}\n", perf.highest_perf));
+        }
         Ok(format!("{}\n", effective_highest_perf(cpu)?))
     });
     if prefcore {
+        // `cpudata->prefcore_ranking`: CAP1's highest-perf field.
         kobject_add_fallible_attr(policy, "amd_pstate_prefcore_ranking", move || {
+            if let Some(ranking) = crate::amd_pstate::prefcore_ranking(cpu) {
+                return Ok(format!("{ranking}\n"));
+            }
             Ok(format!("{}\n", cap1_of(cpu)?.highest_perf()))
         });
         kobject_add_attr(policy, "amd_pstate_hw_prefcore", || {
@@ -680,7 +709,7 @@ pub fn register_acpi_cppc(
 
 /// Each processor object's ACPI path and logical CPU (Processor ProcID
 /// or ACPI0007 `_UID`, through the MADT to the APIC id).
-fn processor_paths() -> Vec<(String, usize)> {
+pub(crate) fn processor_paths() -> Vec<(String, usize)> {
     let mut nodes = Vec::new();
     narf_aml::for_each_node_of_kind(NodeKind::Processor, |node| nodes.push(node.clone()));
     narf_aml::for_each_device(|node| {
@@ -710,9 +739,24 @@ fn processor_paths() -> Vec<(String, usize)> {
         .collect()
 }
 
-/// Register everything once the CPPC backend runs and every online CPU
-/// has reported its CAP1 (called after each CPU's cpufreq seeding and from
-/// the cpufreq sysfs registration; the last one to see all CPUs wins).
+/// `cppc_get_perf_caps` for every processor object with a readable
+/// `_CPC`: (logical CPU, caps). amd-pstate takes the nominal and lowest
+/// frequency (MHz) from it (`amd_pstate_init_freq`).
+pub(crate) fn cpc_perf_caps() -> Vec<(usize, PerfCaps)> {
+    processor_paths()
+        .into_iter()
+        .filter_map(|(path, cpu)| {
+            let value =
+                narf_aml::eval::strict::evaluate_object(&format!("{path}._CPC"), &[]).ok()?;
+            let caps = perf_caps(&decode_cpc(&value)?, cap1(cpu)).ok()?;
+            Some((cpu, caps))
+        })
+        .collect()
+}
+
+/// Register everything once the CPPC backend runs and every online CPU's
+/// CAP1 is known (called after the driver's bring-up and from the cpufreq
+/// sysfs registration).
 pub fn try_register() {
     if backend() != Backend::AmdCppc || online_cpus().any(|cpu| cap1(cpu).is_none()) {
         return;

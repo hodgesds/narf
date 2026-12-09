@@ -150,7 +150,6 @@ pub mod epp {
 mod x86 {
     use super::*;
     use narf_arch::x86_64::cpuid::cpuid;
-    use narf_arch::x86_64::msr::{rdmsr, wrmsr};
 
     /// AMD APM Vol 2 §17 / PPR: `CPUID(0x8000_0008).EBX[27] = CPPC`.
     /// Set when the core implements the CPPC MSRs at
@@ -171,121 +170,37 @@ mod x86 {
         ebx & (1 << 27) != 0
     }
 
-    /// Read `MSR_AMD_CPPC_CAP1`. Caller must have verified `supported()`.
-    ///
-    /// # Safety
-    /// CPL = 0; CPPC supported on this core.
-    pub unsafe fn read_cap1() -> Cap1 {
-        // SAFETY: caller-asserted.
-        Cap1(unsafe { rdmsr(MSR_AMD_CPPC_CAP1) })
-    }
-
-    /// Set the master CPPC enable bit. Sticky — once set the MSR
-    /// can't be cleared without a reset.
-    ///
-    /// # Safety
-    /// CPL = 0; CPPC supported on this core.
-    pub unsafe fn enable() {
-        // SAFETY: caller-asserted.
-        unsafe {
-            wrmsr(MSR_AMD_CPPC_ENABLE, ENABLE_BIT);
-        }
-    }
-
-    /// Program `MSR_AMD_CPPC_REQ` from a built `Request`.
-    ///
-    /// # Safety
-    /// CPL = 0; CPPC enabled on this core.
-    pub unsafe fn write_request(req: Request) {
-        // SAFETY: caller-asserted.
-        unsafe {
-            wrmsr(MSR_AMD_CPPC_REQ, req.0);
-        }
-    }
-
-    /// Boot-time bring-up: if CPPC is supported, enable it and
-    /// program a "use the full perf range, balanced EPP" request so
-    /// the firmware governor is allowed to climb to highest_perf.
-    /// Returns `Some(cap1)` when programmed, `None` otherwise.
-    ///
-    /// # Safety
-    /// CPL = 0, boot context.
-    pub unsafe fn init() -> Option<Cap1> {
-        if !supported() {
-            return None;
-        }
-        // SAFETY: gated by `supported()`.
-        unsafe {
-            enable();
-        }
-        // SAFETY: same.
-        let caps = unsafe { read_cap1() };
-        let req = Request::build(
-            caps.lowest_perf(),
-            caps.highest_perf(),
-            /*desired*/ 0,
-            epp::BALANCED_PERFORMANCE,
-        );
-        // SAFETY: same; ENABLE_BIT was set above.
-        unsafe {
-            write_request(req);
-        }
-        Some(caps)
-    }
-
-    /// Outcome of [`init_or_gp`] — distinguishes "we didn't try"
-    /// from "we tried and got `#GP`" so the cpu-pstate initcall can
-    /// surface the difference in its status line.
+    /// What the boot probe found.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub enum InitOutcome {
+    pub enum ProbeOutcome {
         /// CPUID says CPPC isn't supported on this core.
         NotSupported,
-        /// `MSR_AMD_CPPC_ENABLE` write `#GP`'d — BIOS likely locked
-        /// the MSR. CPU stays at firmware-chosen P-state.
-        EnableGp,
-        /// Enable succeeded; reading `MSR_AMD_CPPC_CAP1` `#GP`'d.
+        /// CPUID has CPPC, but reading `MSR_AMD_CPPC_CAP1` `#GP`'d.
         Cap1Gp,
-        /// Enable + cap1 succeeded; programming `MSR_AMD_CPPC_REQ`
-        /// `#GP`'d.
-        ReqGp,
-        /// Full happy path: enabled + programmed.
-        Ok(Cap1),
+        /// CPPC is there; the boot CPU's capabilities.
+        Present(Cap1),
     }
 
-    /// Same as [`init`] but uses `wrmsr_or_gp` / `rdmsr_or_gp` so a
-    /// firmware lock on the CPPC MSRs doesn't wedge boot — the
-    /// caller gets a structured outcome instead of an `#GP` panic.
+    /// Boot-time detection on the running CPU: CPUID, then the
+    /// capabilities through `rdmsr_or_gp`, so an MSR the firmware hides
+    /// does not wedge boot.
     ///
-    /// References (clean-room, public-spec only):
-    /// - AMD APM Vol 2 §17 (Collaborative Processor Performance
-    ///   Control) — `https://www.amd.com/system/files/TechDocs/24593.pdf`
-    /// - AMD PPR (Processor Programming Reference) for the relevant
-    ///   family — `https://www.amd.com/en/support/tech-docs` (per-
-    ///   family PPRs).
-    pub fn init_or_gp() -> InitOutcome {
-        use narf_arch::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
+    /// It writes nothing. `MSR_AMD_CPPC_ENABLE` and `MSR_AMD_CPPC_REQ`
+    /// belong to the amd-pstate driver ([`crate::amd_pstate`]), which
+    /// programs every CPU and first reads the request the BIOS left
+    /// (`bios_min_perf`): a request written here, on the boot CPU only,
+    /// would be taken for the BIOS's.
+    pub fn probe_or_gp() -> ProbeOutcome {
+        use narf_arch::x86_64::msr::rdmsr_or_gp;
         if !supported() {
-            return InitOutcome::NotSupported;
+            return ProbeOutcome::NotSupported;
         }
-        if wrmsr_or_gp(MSR_AMD_CPPC_ENABLE, ENABLE_BIT).is_err() {
-            return InitOutcome::EnableGp;
+        match rdmsr_or_gp(MSR_AMD_CPPC_CAP1) {
+            Ok(v) => ProbeOutcome::Present(Cap1(v)),
+            Err(_) => ProbeOutcome::Cap1Gp,
         }
-        let cap1 = match rdmsr_or_gp(MSR_AMD_CPPC_CAP1) {
-            Ok(v) => Cap1(v),
-            Err(_) => return InitOutcome::Cap1Gp,
-        };
-        let req = Request::build(
-            cap1.lowest_perf(),
-            cap1.highest_perf(),
-            0,
-            epp::BALANCED_PERFORMANCE,
-        );
-        if wrmsr_or_gp(MSR_AMD_CPPC_REQ, req.0).is_err() {
-            return InitOutcome::ReqGp;
-        }
-        InitOutcome::Ok(cap1)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-pub use x86::{enable, init, init_or_gp, read_cap1, supported, write_request, InitOutcome};
+pub use x86::{probe_or_gp, supported, ProbeOutcome};

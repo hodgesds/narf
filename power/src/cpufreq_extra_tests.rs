@@ -133,6 +133,8 @@ fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
 kernel_test_in!("power/cpufreq_extra", smoke_acpi_cppc_decode_and_perf_caps);
 
 fn amd_pstate_case(cpus: &[usize], cpu: usize) -> Result<(), &'static str> {
+    // No driver policy yet: the files read the recorded CAP1.
+    crate::amd_pstate::__reset_for_test();
     crate::cpu_frequency::__set_reference_khz_for_test(3_300_000);
     let root = Kobject::new_root("cpu");
     register_global(&root);
@@ -195,16 +197,42 @@ fn amd_pstate_case(cpus: &[usize], cpu: usize) -> Result<(), &'static str> {
     if ranked.attr_show("amd_pstate_max_freq") != Some(alloc::format!("{want}\n")) {
         return Err("amd_pstate_max_freq must scale by the effective highest perf");
     }
+    // The driver's policy for this CPU: ranking 196, numerator as above.
     // cpuinfo.max_freq is the same max_freq, and the unrestricted
     // scaling_max_freq reads it; cpuinfo.min_freq is perf_to_freq(lowest)
-    // = DIV_ROUND_UP(3300000 * 30, 140) = 707143.
+    // = DIV_ROUND_UP(3300000 * 30, 140) = 707143. The amd_pstate files
+    // then show the policy's own values.
     crate::cpufreq::__force_backend_for_test(crate::cpufreq::Backend::AmdCppc);
-    crate::cpufreq::__seed_slot_for_test(cpu as u32, 30, 140, 196);
+    crate::amd_pstate::__seed_numerator_for_test(cpu as u32, 30, 140, 196, numerator as u8);
     let range = crate::cpufreq::cpuinfo_khz_range(cpu as u32);
     let window = crate::cpufreq::window_khz(cpu as u32);
+    let request_max = crate::cpufreq::current_perf(cpu as u32).map(|p| u32::from(p.max));
+    let shown = (
+        ranked.attr_show("amd_pstate_max_freq"),
+        ranked.attr_show("amd_pstate_highest_perf"),
+        ranked.attr_show("amd_pstate_prefcore_ranking"),
+        ranked.attr_show("amd_pstate_lowest_nonlinear_freq"),
+    );
     crate::cpufreq::__reset_for_test();
     if range != Some((707_143, want)) || window.map(|w| w.1) != Some(want) {
         return Err("cpuinfo_max_freq must be amd-pstate's max_freq");
+    }
+    // The request's max is the numerator on every core, not the ranking
+    // (where a model table sets the maximum frequency, its perf).
+    if amd_get_max_frequency(cpu) == 0 && request_max != Some(numerator) {
+        return Err("the request's max perf must be the numerator");
+    }
+    // The test policy's lowest nonlinear perf is 85:
+    // DIV_ROUND_UP(3300000 * 85, 140) = 2003572.
+    if shown
+        != (
+            Some(alloc::format!("{want}\n")),
+            Some(alloc::format!("{numerator}\n")),
+            Some("196\n".into()),
+            Some("2003572\n".into()),
+        )
+    {
+        return Err("the amd_pstate files must show the policy's values");
     }
     __set_cap1_for_test(cpu, None);
     if prefcore_detected().is_some()

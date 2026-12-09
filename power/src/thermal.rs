@@ -11,12 +11,18 @@
 //! Actuation is the inline active-cooling governor: on a band
 //! crossing `record_temp` runs the installed `CoolingPolicy`
 //! (default `StepPolicy`) and drives every registered
-//! `CoolingDevice` — fans for active cooling, the cpufreq device
-//! for passive (ACPI 6.5 §11.3) throttling — without going through
-//! the event bus, so no subscriber callback can re-enter the
-//! registry lock. `subscribe()` is the observer surface for async
-//! consumers (logging, userspace notification); it is not the
-//! actuation path (#914).
+//! `CoolingDevice` (the fans) without going through the event bus,
+//! so no subscriber callback can re-enter the registry lock.
+//! `subscribe()` is the observer surface for async consumers
+//! (logging, userspace notification); it is not the actuation path
+//! (#914).
+//!
+//! Processors are not among those devices. Passive (ACPI 6.5 §11.3)
+//! cooling throttles the processors a zone's `_PSL` lists, so it is
+//! driven per zone by the ACPI bridge
+//! ([`crate::acpi_thermal::sample_all`]) with this registry's policy
+//! level for the zone ([`policy_level`]); a zone that lists no
+//! processor moves the fans only.
 //!
 //! Stage-4 scope here:
 //! - Data types + registry. No real sensor plumbing — `arch/`
@@ -342,6 +348,20 @@ pub fn record_temp(zone: u32, milli_c: i32) -> Result<ThermalState, ThermalError
     }
 
     Ok(new_state)
+}
+
+/// The cooling level the installed policy asks for while `zone` is in
+/// `state` at `milli_c`: the level [`record_temp`] drives when the zone
+/// enters that state. `None` without a registry or a policy.
+pub fn policy_level(zone: u32, state: ThermalState, milli_c: i32) -> Option<u8> {
+    let event = match state {
+        ThermalState::Normal => ThermalEvent::Normal { zone, milli_c },
+        ThermalState::Warm => ThermalEvent::Warm { zone, milli_c },
+        ThermalState::Critical => ThermalEvent::Critical { zone, milli_c },
+    };
+    let r = REG.lock();
+    let policy = r.as_ref()?.policy.as_ref()?;
+    Some(policy.level_for(&event))
 }
 
 /// Read a zone's current temperature.
