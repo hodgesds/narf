@@ -281,6 +281,15 @@ fn link(
     linked
 }
 
+// Manual `Default`: `#[derive(Default)]` is not available here — the
+// pinned toolchain caps array `Default` at 32 elements, and this struct
+// holds `[T; MAX_CPUS]` arrays.
+impl Default for SchedTopology {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SchedTopology {
     /// An empty topology: no CPU registered, no ranking, no idle-core
     /// hint. The live instance is [`current`]; this constructor is for
