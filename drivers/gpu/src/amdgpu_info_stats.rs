@@ -213,25 +213,26 @@ impl Backend for crate::amdgpu_navi22_boot::ColdBoot {
     fn dpm_enabled(&self) -> Result<bool, FsError> {
         self.sensor_dpm_enabled()
     }
+    /// `sienna_cichlid_read_sensor`: every metrics field from one read of
+    /// the cached table, VDDGFX from its register (`smu_v11_0_get_gfx_vdd`).
     async fn telemetry(&mut self) -> Result<Sensors, FsError> {
-        let t = self
-            .power_sample()
-            .await
-            .map_err(|error| match error {
-                crate::amdgpu_navi22_boot::Error::Smu(error) => smu_error(error),
-                _ => FsError::NoDevice,
-            })?
-            .telemetry
-            .map_err(smu_error)?;
+        use crate::amdgpu_smu_navi22::{Sensor, Value};
+        let Value::Metrics(m) = self.read_sensor(Sensor::Metrics).await.map_err(smu_error)? else {
+            return Err(FsError::InvalidData);
+        };
+        let Value::Vddgfx(vddgfx_mv) = self.read_sensor(Sensor::Vddgfx).await.map_err(smu_error)?
+        else {
+            return Err(FsError::InvalidData);
+        };
         Ok(Sensors {
-            gfx_mhz: u32::from(t.metrics.gfx_mhz),
-            memory_mhz: t.metrics.uclk_mhz,
-            temperature_milli: t.metrics.edge_milli as u32,
-            load: u32::from(t.metrics.gfx_activity),
-            power_w: u32::from(t.metrics.socket_power_w),
-            voltage_mv: u32::from(t.vddgfx_mv),
-            soc_voltage_mv: t.metrics.vddsoc_mv.map(u32::from),
-            input_power_w: latest_power_w(t.metrics.socket_power_w),
+            gfx_mhz: u32::from(m.gfx_mhz),
+            memory_mhz: m.uclk_mhz,
+            temperature_milli: m.edge_milli as u32,
+            load: u32::from(m.gfx_activity),
+            power_w: u32::from(m.socket_power_w),
+            voltage_mv: u32::from(vddgfx_mv),
+            soc_voltage_mv: m.vddsoc_mv.map(u32::from),
+            input_power_w: latest_power_w(m.socket_power_w),
         })
     }
     async fn pstates(&mut self) -> Result<Pstates, FsError> {
@@ -245,22 +246,19 @@ impl Backend for crate::amdgpu_navi48_boot::ColdBoot {
     fn dpm_enabled(&self) -> Result<bool, FsError> {
         self.sensor_dpm_enabled()
     }
+    /// `smu_v14_0_2_read_sensor`: every field from one read of the cached
+    /// metrics table.
     async fn telemetry(&mut self) -> Result<Sensors, FsError> {
-        let t = self
-            .power_sample()
-            .await
-            .map_err(|_| FsError::NoDevice)?
-            .telemetry
-            .map_err(smu14_error)?;
+        let m = self.read_metrics().await.map_err(smu14_error)?;
         Ok(Sensors {
-            gfx_mhz: u32::from(t.metrics.gfx_mhz),
-            memory_mhz: t.metrics.uclk_mhz,
-            temperature_milli: t.metrics.edge_milli as u32,
-            load: u32::from(t.metrics.gfx_activity),
-            power_w: u32::from(t.metrics.socket_power_w),
-            voltage_mv: u32::from(t.metrics.vddgfx_mv),
-            soc_voltage_mv: t.metrics.vddsoc_mv.map(u32::from),
-            input_power_w: latest_power_w(t.metrics.socket_power_w),
+            gfx_mhz: u32::from(m.gfx_mhz),
+            memory_mhz: m.uclk_mhz,
+            temperature_milli: m.edge_milli as u32,
+            load: u32::from(m.gfx_activity),
+            power_w: u32::from(m.socket_power_w),
+            voltage_mv: u32::from(m.vddgfx_mv),
+            soc_voltage_mv: m.vddsoc_mv.map(u32::from),
+            input_power_w: latest_power_w(m.socket_power_w),
         })
     }
     async fn pstates(&mut self) -> Result<Pstates, FsError> {
@@ -271,6 +269,8 @@ pub(crate) fn smu14_error(error: crate::amdgpu_smu_navi48::Error) -> FsError {
     use crate::amdgpu_smu_navi48::Error;
     match error {
         Error::Revoked | Error::DeviceGone => FsError::NoDevice,
+        // Linux -EBUSY: the owner is suspended, resetting or mid-command.
+        Error::Busy => FsError::Busy,
         _ => FsError::InvalidData,
     }
 }

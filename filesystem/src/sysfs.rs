@@ -924,6 +924,24 @@ where
     kobj.store_attrs.lock().insert(name, Arc::new(store));
 }
 
+/// [`kobject_add_writable_attr`] for an attribute whose read can fail:
+/// the show callback's error is the read's error, not an empty string.
+/// A measured attribute that is also writable must use this: a failed
+/// read rendered as `""` would silently report nothing instead of the
+/// failure (see `amdgpu_hwmon::publish_writable`).
+pub fn kobject_add_fallible_writable_attr<F, G>(
+    kobj: &Kobject,
+    name: &'static str,
+    show: F,
+    store: G,
+) where
+    F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
+    G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
+{
+    kobject_add_fallible_attr(kobj, name, show);
+    kobj.store_attrs.lock().insert(name, Arc::new(store));
+}
+
 /// Install a writable `uevent` attr on `kobj`: `show()` returns `body`, and
 /// `store()` — what `udevadm trigger` / `echo add > uevent` writes — parses
 /// the verb and re-broadcasts a netlink uevent for `kobj`.

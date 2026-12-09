@@ -1089,14 +1089,6 @@ impl ColdBoot {
     pub(crate) fn pci_function(&self) -> (narf_bus::BusDevice, Cap<BusDeviceCap, Write>) {
         (self.sequence.backend.pci, self.sequence.backend.authority)
     }
-    /// `amdgpu_device_supports_baco` for this owner's PMFW and board.
-    pub(crate) fn bamaco_support(&self) -> u8 {
-        self.sequence
-            .backend
-            .smu
-            .as_ref()
-            .map_or(0, smu::Smu::bamaco_support)
-    }
     /// `amdgpu_device_baco_enter` (no RAS doorbell interrupt on NBIF 6.3.1).
     ///
     /// # Safety
@@ -1110,7 +1102,8 @@ impl ColdBoot {
         if self.reset.as_ref().map(|r| r.mode()) != Some(crate::amdgpu_reset_navi22::Mode::Resume) {
             return Err(Error::Busy);
         }
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut().ok_or(Error::Invalid)?;
         // SAFETY: forwarded contract.
         unsafe { smu.baco_enter(bamaco, armd3) }
             .await
@@ -1122,7 +1115,8 @@ impl ColdBoot {
     /// # Safety
     /// After `enter_baco`, with the PCI function back in D0.
     pub(crate) async unsafe fn exit_baco(&mut self, armd3: bool) -> Result<(), Error> {
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut().ok_or(Error::Invalid)?;
         // SAFETY: forwarded contract.
         let clear = unsafe { smu.baco_exit(armd3) }.await.map_err(Error::Smu)?;
         if clear {
@@ -1187,10 +1181,11 @@ impl ColdBoot {
             return Err(Error::Busy);
         }
         let hardware = &mut self.sequence.backend;
+        let limits = smu::lock().await.as_ref().and_then(smu::Smu::limits);
         let thermal = crate::amdgpu_navi48_power::thermal::Monitor::new(
             &hardware.gpu,
             hardware.authority,
-            hardware.smu.as_ref().and_then(smu::Smu::limits),
+            limits,
         );
         let vupdate = crate::amdgpu_navi48_interrupts::vupdate::Monitor::new(
             &hardware.gpu,
@@ -1211,9 +1206,8 @@ impl ColdBoot {
             }
             .map_err(Error::Interrupts)?;
             if allow_thermal {
-                hardware
-                    .smu
-                    .as_mut()
+                let mut slot = smu::lock().await;
+                slot.as_mut()
                     .ok_or(Error::Invalid)?
                     .allow_ih_interrupt()
                     .await
@@ -1730,7 +1724,12 @@ impl ColdBoot {
         if self.state() != State::MemoryReady {
             return Err(FsError::NoDevice);
         }
-        Ok(self.power_info().is_some())
+        // `power` mirrors the SMU's power status: it is set by the
+        // PowerSetup stage from `configure_power` and refreshed from the
+        // SMU whenever the SMU's power status changes, so its presence
+        // already proves a live SMU; the SMU itself lives behind its
+        // own lock now (see `run`).
+        Ok(self.sequence.backend.power.is_some())
     }
     pub(crate) async fn sensor_pstates(
         &mut self,
@@ -1738,56 +1737,76 @@ impl ColdBoot {
         if !self.sensor_dpm_enabled()? {
             return Err(FsError::NotFound);
         }
-        self.power_owner()
-            .map_err(|_| FsError::NoDevice)?
+        let mut slot = self.smu_slot().await.map_err(|_| FsError::NoDevice)?;
+        slot.as_mut()
+            .ok_or(FsError::NoDevice)?
             .read_pstates()
             .await
             .map_err(crate::amdgpu_info_stats::smu14_error)
     }
-    pub(crate) fn power_info(
-        &self,
-    ) -> Option<(Option<smu::Limits>, smu::GfxLevel, smu::PowerProfile)> {
-        let smu = self.sequence.backend.smu.as_ref()?;
-        (self.state() == State::MemoryReady && smu.power_status().is_some())
-            .then(|| (smu.limits(), smu.gfx_level(), smu.power_profile()))
-    }
-    fn power_owner(&mut self) -> Result<&mut smu::Smu, Error> {
+    /// What the power module starts an owner from: the board limits, the
+    /// control state this SMU owner holds and PMFW's current power limit
+    /// (`smu_late_init`; one PPSMC message).
+    pub(crate) async fn power_seed(&mut self) -> Option<crate::amdgpu_navi48_power::Seed> {
         if self.state() != State::MemoryReady {
-            return Err(Error::Busy);
+            return None;
         }
-        self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)
-    }
-    /// One PMFW telemetry refresh. It shares only the PPSMC mailbox, which
-    /// this owner serializes with the display power transition.
-    pub(crate) async fn power_sample(
-        &mut self,
-    ) -> Result<crate::amdgpu_navi48_power::Sample, Error> {
-        let smu = self.power_owner()?;
-        let telemetry = smu.read_telemetry().await;
-        Ok(crate::amdgpu_navi48_power::Sample {
-            protected: telemetry.is_ok_and(|t| smu.protected(t.enabled)),
-            telemetry,
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut()?;
+        smu.power_status()?;
+        Some(crate::amdgpu_navi48_power::Seed {
             limits: smu.limits(),
             gfx_level: smu.gfx_level(),
             profile: smu.power_profile(),
             coefficients: smu.profile_coefficients(),
+            ppt_limit_w: smu.read_ppt_limit().await.ok(),
         })
+    }
+    /// Acquire the SMU14 mailbox for one transaction, after the
+    /// completed-boot gate the old `power_owner` applied. The SMU lock
+    /// is the only serialization: the platform owner is never taken here.
+    async fn smu_slot(
+        &mut self,
+    ) -> Result<narf_lib::mutex::MutexGuard<'static, Option<smu::Smu>>, Error> {
+        if self.state() != State::MemoryReady {
+            return Err(Error::Busy);
+        }
+        Ok(smu::lock().await)
+    }
+    /// The PMFW metrics table for one sensor read, on demand (Linux
+    /// `smu_v14_0_2_read_sensor`), served from `smu_cmn_get_metrics_table`'s
+    /// cache inside its window. It shares only the PPSMC mailbox,
+    /// serialized by the SMU lock alone: the platform owner is never
+    /// taken here, so a sensor read cannot stall submission or display.
+    pub(crate) async fn read_metrics(&mut self) -> Result<smu::Metrics, smu::Error> {
+        let mut slot = self.smu_slot().await.map_err(|_| smu::Error::Busy)?;
+        let metrics = match slot.as_mut() {
+            Some(smu) => smu.read_metrics().await,
+            None => Err(smu::Error::Busy),
+        };
+        crate::amdgpu_navi48_power::note(&metrics, narf_time::monotonic_ns());
+        metrics
     }
     /// PPT only; display and memory constraints stay with the display owner.
     pub async fn set_power_cap(&mut self, watts: u32) -> Result<(), Error> {
-        self.power_owner()?
+        let mut slot = self.smu_slot().await?;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
             .set_ppt_limit(watts)
             .await
             .map_err(Error::Smu)
     }
     pub async fn set_gfx_level(&mut self, level: smu::GfxLevel) -> Result<(), Error> {
-        self.power_owner()?
+        let mut slot = self.smu_slot().await?;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
             .set_gfx_level(level)
             .await
             .map_err(Error::Smu)
     }
     pub(crate) async fn enable_gfxoff(&mut self) -> Result<bool, Error> {
-        if !self.power_owner()?.gfxoff_supported() {
+        let mut slot = self.smu_slot().await?;
+        if !slot.as_mut().ok_or(Error::Invalid)?.gfxoff_supported() {
             return Ok(false);
         }
         self.sequence
@@ -1795,21 +1814,19 @@ impl ColdBoot {
             .rs64
             .enable_gfxoff()
             .map_err(Error::Rs64)?;
-        let enabled = self
-            .power_owner()?
+        let enabled = slot
+            .as_mut()
+            .ok_or(Error::Invalid)?
             .configure_gfxoff()
             .await
             .map_err(Error::Smu)?;
-        self.sequence.backend.power = self
-            .sequence
-            .backend
-            .smu
-            .as_ref()
-            .and_then(smu::Smu::power_status);
+        self.sequence.backend.power = slot.as_ref().and_then(smu::Smu::power_status);
         Ok(enabled)
     }
     pub(crate) async fn gfx_off_control(&mut self, allow: bool) -> Result<(), Error> {
-        self.power_owner()?
+        let mut slot = self.smu_slot().await?;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
             .gfx_off_control(allow)
             .await
             .map_err(Error::Smu)
@@ -1860,12 +1877,8 @@ impl ColdBoot {
             return Err(clocks::Error::Busy);
         }
         let clocks = self.clocks.as_mut().map_err(|e| *e)?;
-        let smu = self
-            .sequence
-            .backend
-            .smu
-            .as_mut()
-            .ok_or(clocks::Error::Invalid)?;
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut().ok_or(clocks::Error::Invalid)?;
         let starting = clocks.status().state == clocks::State::Prepared;
         if starting {
             // SAFETY: retained matching SMU and drained owned engines. The
@@ -1899,7 +1912,8 @@ impl ColdBoot {
         if let Err(e) = wm_ranges {
             log_policy(format_args!("watermark ranges not sent: {e:?}"));
         }
-        let deep_sleep = match self.sequence.backend.smu.as_mut() {
+        let mut slot = smu::lock().await;
+        let deep_sleep = match slot.as_mut() {
             // SAFETY: the kernel engines' owners tolerate GFXCLK deep sleep
             // as Linux's do; every plan's watermarks carry DML's
             // self-refresh exit latencies and the deep-sleep DCFCLK floor,
@@ -4478,11 +4492,23 @@ impl ColdBoot {
     /// the unified MES12 firmware queues and the DMUB capability handshake.
     /// It does not establish userspace queues or a native display mode.
     pub async fn run(&mut self) -> Result<Report, Error> {
+        // A previous boot's SMU must not survive into this one: a sensor
+        // read during the stages would reach a stale mailbox owner.
+        // Recovery and resume rebuilds go through here too, so the clear
+        // covers them as well as cold boot.
+        let _ = smu::take().await;
         let report = self.sequence.run().await?;
+        // Publish the SMU behind its own lock, not the platform owner:
+        // from here on a sensor read takes only the SMU lock. The
+        // profile restore below needs it, so install before it runs.
+        if let Some(smu) = self.sequence.backend.smu.take() {
+            smu::install(smu).await;
+        }
         // Restore before fresh queue/media/display power admission or clients.
         let profile = self.power_profile;
-        self.set_profile_tuned(profile, self.custom_profile).await?;
-        if let Err(error) = self.power_owner()?.read_profiles().await {
+        let _ = self.set_profile_tuned(profile, self.custom_profile).await?;
+        let mut slot = self.smu_slot().await?;
+        if let Err(error) = slot.as_mut().ok_or(Error::Invalid)?.read_profiles().await {
             log_policy(format_args!("workload coefficients unavailable: {error:?}"));
             // Clean firmware refusal is optional. An interrupted mailbox is not.
             if !matches!(error, smu::Error::Rejected(_)) {

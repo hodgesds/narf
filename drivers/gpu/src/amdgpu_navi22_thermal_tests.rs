@@ -34,6 +34,7 @@ enum Effect {
     Hotspot,
     Ack,
     Acdc,
+    LogThrottling,
     PowerOff(Shutdown),
 }
 struct Model {
@@ -41,8 +42,20 @@ struct Model {
     limits: Option<Limits>,
     ack: Result<(), smu::Error>,
     effects: Vec<Effect>,
+    /// The monotonic clock the handler reads.
+    now_ns: u64,
+    throttling: crate::amdgpu_smu_throttle::Throttling,
 }
 impl Platform for Model {
+    fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
+    fn throttling(&self) -> &crate::amdgpu_smu_throttle::Throttling {
+        &self.throttling
+    }
+    async fn log_throttling(&mut self) {
+        self.effects.push(Effect::LogThrottling);
+    }
     async fn hotspot(&mut self) -> Option<i32> {
         self.effects.push(Effect::Hotspot);
         self.hotspot
@@ -71,6 +84,8 @@ fn model(hotspot: Option<i32>, limits: Option<Limits>) -> Model {
         limits,
         ack: Ok(()),
         effects: Vec::new(),
+        now_ns: 0,
+        throttling: crate::amdgpu_smu_throttle::Throttling::new(),
     }
 }
 fn run<T>(future: impl core::future::Future<Output = T>) -> T {
@@ -154,11 +169,10 @@ kernel_test_in!(
 );
 
 fn navi22_smu_to_driver_acks_before_context_handling() -> TestResult {
-    let before = status();
     let mut m = model(None, Some(limits(118)));
     run(handle(&mut m, &iv(0x1f, 0xfe, CONTEXT_THERMAL_THROTTLING)));
-    if m.effects != vec![Effect::Ack] || status().throttling != before.throttling + 1 {
-        return TestResult::Fail("throttling context");
+    if m.effects != vec![Effect::Ack, Effect::LogThrottling] || m.throttling.count() != 1 {
+        return TestResult::Fail("throttling context must ack, count, then log");
     }
     let mut m = model(None, Some(limits(118)));
     run(handle(&mut m, &iv(0x1f, 0xfe, CONTEXT_DC)));
@@ -176,4 +190,54 @@ fn navi22_smu_to_driver_acks_before_context_handling() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/navi22-thermal",
     navi22_smu_to_driver_acks_before_context_handling
+);
+
+/// PMFW reports throttling through the SMU-to-driver interrupt and nothing
+/// else does: every interrupt is acknowledged and counted
+/// (`smu->throttle_int_counter`), and the ASIC logger runs once per
+/// `throttling_logging_rs` window however long the storm lasts.
+fn navi22_throttling_interrupt_logs_once_per_window() -> TestResult {
+    use crate::amdgpu_smu_throttle::LOG_INTERVAL_NS;
+    let throttle = iv(0x1f, 0xfe, CONTEXT_THERMAL_THROTTLING);
+    // The first interrupt may arrive at any uptime.
+    let mut m = model(None, Some(limits(118)));
+    m.now_ns = 31_000_000_000;
+    let start = m.now_ns;
+    for _ in 0..200 {
+        run(handle(&mut m, &throttle));
+        m.now_ns += 250_000_000;
+    }
+    // 200 interrupts over 50 s: one window.
+    let logs = |m: &Model| {
+        m.effects
+            .iter()
+            .filter(|e| **e == Effect::LogThrottling)
+            .count()
+    };
+    let acks = |m: &Model| m.effects.iter().filter(|e| **e == Effect::Ack).count();
+    if (logs(&m), acks(&m), m.throttling.count()) != (1, 200, 200) {
+        return TestResult::Fail("one log per window, every interrupt acked and counted");
+    }
+    if m.effects[..2] != [Effect::Ack, Effect::LogThrottling] {
+        return TestResult::Fail("the first interrupt of a window is the one logged");
+    }
+    // The first interrupt past the window logs again, once.
+    m.now_ns = start + LOG_INTERVAL_NS + 1;
+    run(handle(&mut m, &throttle));
+    run(handle(&mut m, &throttle));
+    if (logs(&m), m.throttling.count()) != (2, 202) {
+        return TestResult::Fail("the window must reopen");
+    }
+    // Other contexts never reach the logger or the counter.
+    let mut m = model(None, Some(limits(118)));
+    run(handle(&mut m, &iv(0x1f, 0xfe, 0x2)));
+    run(handle(&mut m, &iv(0x0f, 1, 0)));
+    if logs(&m) != 0 || m.throttling.count() != 0 {
+        return TestResult::Fail("only THERMAL_THROTTLING is throttling");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-thermal",
+    navi22_throttling_interrupt_logs_once_per_window
 );

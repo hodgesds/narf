@@ -1173,7 +1173,10 @@ impl ColdBoot {
         if !matches!(self.sequence.state, State::FirmwareReady(_)) {
             return Err(narf_filesystem::FsError::NoDevice);
         }
-        Ok(self.sequence.backend.power_status.is_some() && self.sequence.backend.smu.is_some())
+        // `power_status` is only set by the PowerSetup stage, which
+        // requires the SMU, so its presence already proves a live SMU;
+        // the SMU itself lives behind its own lock now (see `run`).
+        Ok(self.sequence.backend.power_status.is_some())
     }
     pub(crate) async fn sensor_pstates(
         &mut self,
@@ -1188,8 +1191,8 @@ impl ColdBoot {
             .as_ref()
             .and_then(|v| crate::amdgpu_info::boot_sclk_10khz(v.bytes()))
             .map(|v| v / 100);
-        h.smu
-            .as_mut()
+        let mut slot = smu::lock().await;
+        slot.as_mut()
             .ok_or(narf_filesystem::FsError::NotFound)?
             .read_pstates(boot_gfx, u32::try_from(self.boot_mclk_khz / 1000).ok())
             .await
@@ -1755,7 +1758,18 @@ impl ColdBoot {
             .and_then(psp::Psp::gfx_boot_status)
     }
     pub async fn run(&mut self) -> Result<Report, Error> {
-        self.sequence.run().await
+        // A previous boot's SMU must not survive into this one: a sensor
+        // read during the stages would reach a stale mailbox owner.
+        // Recovery and resume rebuilds go through here too, so the clear
+        // covers them as well as cold boot.
+        let _ = smu::take().await;
+        let report = self.sequence.run().await?;
+        // Publish the SMU behind its own lock, not the platform owner:
+        // from here on a sensor read takes only the SMU lock.
+        if let Some(smu) = self.sequence.backend.smu.take() {
+            smu::install(smu).await;
+        }
+        Ok(report)
     }
     fn dmub_mut(&mut self) -> Result<&mut crate::amdgpu_dmub_navi22::Dmub, Error> {
         if !matches!(self.sequence.state, State::FirmwareReady(_))
@@ -1805,46 +1819,50 @@ impl ColdBoot {
         self.dmub_mut()?.poll_notification().map_err(Error::Dmub)
     }
     /// Board limits of the retained SMU owner once boot power setup ran.
-    pub fn power_limits(&self) -> Option<smu::Limits> {
+    /// Async: the SMU lives behind its own lock, and a sensor read may
+    /// hold it for one mailbox transaction.
+    pub async fn power_limits(&self) -> Option<smu::Limits> {
         if !matches!(self.sequence.state, State::FirmwareReady(_)) {
             return None;
         }
         let h = &self.sequence.backend;
-        h.power_status.and(h.smu.as_ref()?.limits())
+        h.power_status?;
+        smu::lock().await.as_ref()?.limits()
     }
     /// Read the current UCLK limits under the retained MP1 owner.
     pub(crate) async fn memory_clock_range(&mut self) -> Result<(u64, u64), Error> {
         if !matches!(self.sequence.state, State::FirmwareReady(_)) {
             return Err(Error::Busy);
         }
-        let hardware = &mut self.sequence.backend;
         let boot_khz = self.boot_mclk_khz;
-        hardware
-            .smu
-            .as_mut()
+        let mut slot = smu::lock().await;
+        slot.as_mut()
             .ok_or(Error::Invalid)?
             .memory_range(boot_khz)
             .await
             .map_err(Error::Smu)
     }
-    /// One PMFW telemetry refresh through the retained SMU owner after a
-    /// completed boot. It shares only the PPSMC mailbox and the retained
-    /// transfer buffer, both serialized by the caller's owner lock.
-    pub(crate) async fn power_sample(
+    /// One on-demand sensor read through the SMU lock after a
+    /// completed boot (Linux `smu_read_sensor` and the hwmon getters). A
+    /// metrics read shares the PPSMC mailbox and the retained transfer
+    /// buffer, both serialized by the SMU lock alone, and is served
+    /// from `smu_cmn_get_metrics_table`'s cache inside its window. The
+    /// platform owner is never taken here, so a sensor read cannot
+    /// stall submission or presentation.
+    pub(crate) async fn read_sensor(
         &mut self,
-    ) -> Result<crate::amdgpu_navi22_power::Sample, Error> {
+        sensor: smu::Sensor,
+    ) -> Result<smu::Value, smu::Error> {
         if !matches!(self.sequence.state, State::FirmwareReady(_))
             || self.sequence.backend.power_status.is_none()
         {
-            return Err(Error::Busy);
+            return Err(smu::Error::Busy);
         }
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
-        let telemetry = smu.read_telemetry().await;
-        Ok(crate::amdgpu_navi22_power::Sample {
-            protected: telemetry.is_ok_and(|t| smu.protected(t.enabled)),
-            telemetry,
-            limits: smu.limits(),
-        })
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut().ok_or(smu::Error::Invalid)?;
+        let value = smu.read_sensor(sensor).await;
+        crate::amdgpu_navi22_power::note(&value, narf_time::monotonic_ns());
+        value
     }
     /// Arm the SMU11 THM/MP1 alert sources after a completed boot with power
     /// setup (Linux smu_smc_hw_setup runs after IH hw_init). Returns the
@@ -1857,7 +1875,8 @@ impl ColdBoot {
         {
             return Err(Error::Busy);
         }
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut().ok_or(Error::Invalid)?;
         let alert = smu.enable_thermal_alert().await.map_err(Error::Smu)?;
         Ok((alert, smu.interrupt_ack()))
     }
@@ -1866,8 +1885,12 @@ impl ColdBoot {
         if !matches!(self.sequence.state, State::FirmwareReady(_)) {
             return Err(Error::Busy);
         }
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
-        smu.reenable_acdc_interrupt().await.map_err(Error::Smu)
+        let mut slot = smu::lock().await;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
+            .reenable_acdc_interrupt()
+            .await
+            .map_err(Error::Smu)
     }
     /// Every kernel queue passed its ring and IB tests.
     pub fn queues_verified(&self) -> bool {
@@ -1918,8 +1941,9 @@ impl ColdBoot {
     ) -> Result<(), Error> {
         let h = &mut self.sequence.backend;
         let media = h.media.as_mut().ok_or(Error::Invalid)?;
+        let mut slot = smu::lock().await;
         let mut control = crate::amdgpu_vcn_navi22::idle::Owned {
-            smu: h.smu.as_mut(),
+            smu: slot.as_mut(),
             psp: h.psp.as_mut().ok_or(Error::Invalid)?,
         };
         media
@@ -2089,7 +2113,10 @@ impl ColdBoot {
             return Err(Error::Busy);
         }
         let psp = self.sequence.backend.psp.take().ok_or(Error::Invalid)?;
-        self.sequence.backend.smu.take();
+        // Teardown from a sync context cannot wait for an in-flight
+        // sensor read; the SMU stays installed until the next boot
+        // clears it, and the Released state below refuses readers first.
+        let _ = smu::try_take();
         self.sequence.state = State::Released;
         Ok(psp)
     }
@@ -2246,8 +2273,9 @@ impl ColdBoot {
     ) -> Result<u32, Error> {
         let h = &mut self.sequence.backend;
         let media = h.media.as_mut().ok_or(Error::Invalid)?;
+        let mut slot = smu::lock().await;
         let mut control = crate::amdgpu_vcn_navi22::idle::Owned {
-            smu: h.smu.as_mut(),
+            smu: slot.as_mut(),
             psp: h.psp.as_mut().ok_or(Error::Invalid)?,
         };
         media
@@ -2261,8 +2289,9 @@ impl ColdBoot {
         let Some(media) = h.media.as_mut() else {
             return Ok(false);
         };
+        let mut slot = smu::lock().await;
         let mut control = crate::amdgpu_vcn_navi22::idle::Owned {
-            smu: h.smu.as_mut(),
+            smu: slot.as_mut(),
             psp: h.psp.as_mut().ok_or(Error::Invalid)?,
         };
         media.idle(&mut control, now).await.map_err(Error::Media)
@@ -2284,8 +2313,11 @@ impl ColdBoot {
         // SAFETY: this cold-boot owner exclusively owns the matching media,
         // PSP TMR and both hubs, with no competing publisher under OWNER.
         unsafe { media.stop().await }.map_err(Error::Media)?;
-        if let Some(smu) = h.smu.as_mut().filter(|_| !gated) {
-            smu.set_vcn_power(active, false).await.map_err(Error::Smu)?;
+        if !gated {
+            let mut slot = smu::lock().await;
+            if let Some(smu) = slot.as_mut() {
+                smu.set_vcn_power(active, false).await.map_err(Error::Smu)?;
+            }
         }
         Ok(())
     }
@@ -2334,7 +2366,8 @@ impl ColdBoot {
             .map_err(|e| Error::Modeset(modeset::Error::Bios(e)))?
             .with_dmub(route.as_ref().map(|r| r as _));
         let board = modeset::Board::from_vbios(vbios, *crystal).map_err(Error::Modeset)?;
-        let smu = h.smu.as_mut().ok_or(Error::Invalid)?;
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut().ok_or(Error::Invalid)?;
         let display = h.display.as_mut().ok_or(Error::Invalid)?;
         let links: alloc::vec::Vec<_> = display.connectors().to_vec();
         let index = links
@@ -2505,7 +2538,8 @@ impl ColdBoot {
             .map_err(|e| Error::Modeset(modeset::Error::Bios(e)))?
             .with_dmub(route.as_ref().map(|r| r as _));
         let board = modeset::Board::from_vbios(vbios, *crystal).map_err(Error::Modeset)?;
-        let smu = h.smu.as_mut().ok_or(Error::Invalid)?;
+        let mut slot = smu::lock().await;
+        let smu = slot.as_mut().ok_or(Error::Invalid)?;
         let display = h.display.as_mut().ok_or(Error::Invalid)?;
         let links: alloc::vec::Vec<_> = display.connectors().to_vec();
         // SAFETY: this cold-boot owner holds the whole GPU; the caller's
@@ -3291,12 +3325,17 @@ impl ColdBoot {
 /// Reached on a default boot: the fb handoff applies the default list
 /// (`BootOptions::power_saving`) after the native modeset.
 impl ColdBoot {
-    fn power_saving_parts(
-        &mut self,
+    /// The SMU is passed in by the caller, which holds the SMU lock:
+    /// this is a sync split of a completed boot and cannot await the
+    /// lock itself, and the lock must stay held while the returned
+    /// `Parts` drive the mailbox.
+    fn power_saving_parts<'a>(
+        &'a mut self,
+        smu: Option<&'a mut smu::Smu>,
     ) -> Result<
         (
-            crate::amdgpu_navi22_power_saving::Parts<'_>,
-            &mut Option<crate::amdgpu_navi22_power_saving::Retained>,
+            crate::amdgpu_navi22_power_saving::Parts<'a>,
+            &'a mut Option<crate::amdgpu_navi22_power_saving::Retained>,
         ),
         Error,
     > {
@@ -3312,7 +3351,7 @@ impl ColdBoot {
             )
         });
         let h = &mut self.sequence.backend;
-        let smu = h.smu.as_mut().ok_or(Error::Invalid)?;
+        let smu = smu.ok_or(Error::Invalid)?;
         Ok((
             crate::amdgpu_navi22_power_saving::Parts {
                 gpu: &h.gpu,
@@ -3334,7 +3373,8 @@ impl ColdBoot {
         &mut self,
         optin: crate::amdgpu_navi22_power_policy::OptIn,
     ) -> Result<crate::amdgpu_navi22_power_saving::Applied, Error> {
-        let (parts, retained) = self.power_saving_parts()?;
+        let mut slot = smu::lock().await;
+        let (parts, retained) = self.power_saving_parts(slot.as_mut())?;
         // SAFETY: forwarded caller contract; parts are this completed boot's.
         unsafe { crate::amdgpu_navi22_power_saving::apply(parts, optin, retained) }
             .await
@@ -3345,7 +3385,8 @@ impl ColdBoot {
     /// # Safety
     /// As `apply_power_saving`, with the GFXOFF controller stopped.
     pub(crate) async unsafe fn remove_power_saving(&mut self) -> Result<(), Error> {
-        let (parts, retained) = self.power_saving_parts()?;
+        let mut slot = smu::lock().await;
+        let (parts, retained) = self.power_saving_parts(slot.as_mut())?;
         // SAFETY: forwarded caller contract.
         unsafe { crate::amdgpu_navi22_power_saving::remove(parts, retained) }
             .await
@@ -3364,13 +3405,21 @@ impl ColdBoot {
         &mut self,
         level: crate::amdgpu_smu_navi22::GfxLevel,
     ) -> Result<(), Error> {
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
-        smu.set_gfx_level(level).await.map_err(Error::Smu)
+        let mut slot = smu::lock().await;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
+            .set_gfx_level(level)
+            .await
+            .map_err(Error::Smu)
     }
     /// The PMFW running feature mask.
     pub(crate) async fn running_features(&mut self) -> Result<u64, Error> {
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
-        smu.running_features().await.map_err(Error::Smu)
+        let mut slot = smu::lock().await;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
+            .running_features()
+            .await
+            .map_err(Error::Smu)
     }
     /// This owner's PCI function and device authority, for runtime-PM
     /// registration (as `amdgpu_navi48_boot::ColdBoot::pci_function`).
@@ -3393,8 +3442,12 @@ impl ColdBoot {
         }) {
             return Err(Error::Busy);
         }
-        let smu = self.sequence.backend.smu.as_mut().ok_or(Error::Invalid)?;
-        smu.gfx_off_control(allow).await.map_err(Error::Smu)
+        let mut slot = smu::lock().await;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
+            .gfx_off_control(allow)
+            .await
+            .map_err(Error::Smu)
     }
 }
 

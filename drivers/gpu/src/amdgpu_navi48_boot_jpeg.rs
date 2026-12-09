@@ -49,16 +49,18 @@ impl Hardware {
                     .map_err(|_| Error::Interrupts(ih::Error::Busy))?,
                 );
             }
-            // SAFETY: exclusive JPEG lifetime; no address was submitted yet
-            // (or the client ring's retirement was proved before power-down).
-            let power = unsafe {
-                self.smu
-                    .as_mut()
-                    .ok_or(Error::Invalid)?
-                    .set_jpeg_power(true)
-                    .await
-            }
-            .map_err(Error::Smu)?;
+            let power = {
+                let mut slot = smu::lock().await;
+                // SAFETY: exclusive JPEG lifetime; no address was submitted yet
+                // (or the client ring's retirement was proved before power-down).
+                unsafe {
+                    slot.as_mut()
+                        .ok_or(Error::Invalid)?
+                        .set_jpeg_power(true)
+                        .await
+                }
+                .map_err(Error::Smu)?
+            };
             self.power = Some(power);
             let jpeg = self.jpeg.as_mut().ok_or(Error::Invalid)?;
             // SAFETY: matching power/GMC/range and retained IRQ registration.
@@ -80,17 +82,17 @@ impl Hardware {
             }
             // SAFETY: proof drained its commands; all clients remain excluded.
             unsafe { jpeg.stop().await }.map_err(Error::Jpeg)?;
-            // SAFETY: JRBC/JMI writes retired before static domain power-down.
-            self.power = Some(
+            self.power = Some({
+                let mut slot = smu::lock().await;
+                // SAFETY: JRBC/JMI writes retired before static domain power-down.
                 unsafe {
-                    self.smu
-                        .as_mut()
+                    slot.as_mut()
                         .ok_or(Error::Invalid)?
                         .set_jpeg_power(false)
                         .await
                 }
-                .map_err(Error::Smu)?,
-            );
+                .map_err(Error::Smu)?
+            });
             dispatch::retire(self.jpeg_owner.ok_or(Error::Invalid)?)
                 .map_err(|_| Error::Interrupts(ih::Error::Protocol))?;
             self.jpeg_owner = None;
@@ -116,17 +118,17 @@ impl Hardware {
         let jpeg = self.jpeg.as_mut().ok_or(Error::Invalid)?;
         // SAFETY: all publishers excluded; resources retained on failure.
         unsafe { jpeg.reset_stop().await }.map_err(Error::Jpeg)?;
-        // SAFETY: JMI reset and power gating proved JRBC/decoder retirement.
-        self.power = Some(
+        self.power = Some({
+            let mut slot = smu::lock().await;
+            // SAFETY: JMI reset and power gating proved JRBC/decoder retirement.
             unsafe {
-                self.smu
-                    .as_mut()
+                slot.as_mut()
                     .ok_or(Error::Invalid)?
                     .set_jpeg_power(false)
                     .await
             }
-            .map_err(Error::Smu)?,
-        );
+            .map_err(Error::Smu)?
+        });
         Ok(())
     }
 }

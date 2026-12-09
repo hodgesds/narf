@@ -16,10 +16,6 @@
 //! the ids rather than echoing them.
 
 use super::*;
-use core::{
-    future::Future,
-    task::{Context, Poll, Waker},
-};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::amdgpu_smu::{
@@ -539,32 +535,35 @@ fn apu_update_fold_retains_across_rejection() -> TestResult {
         None => return TestResult::Fail("fixture table did not decode"),
     };
     let rejected = ApuError::Smu(SmuError::Rejected(0xFF));
-    // A failure before any success: no sample, error recorded, no count.
-    let s0 = update(None, Err(ApuError::NotPublished));
-    if s0.metrics.is_some() || s0.error.is_none() || s0.samples != 0 {
-        return TestResult::Fail("failed first refresh must publish no sample");
+    // A failure before any success: no reading, error recorded.
+    let s0 = update(None, Err(ApuError::NotPublished), 10);
+    if s0.metrics.is_some() || s0.error.is_none() || s0.reads != 1 {
+        return TestResult::Fail("failed first read must publish no reading");
     }
-    // Success: sample recorded, error cleared, count bumped.
-    let s1 = update(Some(s0), Ok(sample));
-    if s1.metrics != Some(sample) || s1.error.is_some() || s1.samples != 1 {
-        return TestResult::Fail("successful refresh must publish the sample");
+    // Success: reading recorded with its time, error cleared.
+    let s1 = update(Some(s0), Ok(sample), 20);
+    if s1.metrics != Some((20, sample)) || s1.error.is_some() || s1.reads != 2 {
+        return TestResult::Fail("successful read must publish the reading");
     }
-    // Rejection: sample retained, error recorded, count unchanged.
-    let s2 = update(Some(s1), Err(rejected));
-    if s2.metrics != Some(sample) || s2.error != Some(rejected) || s2.samples != 1 {
-        return TestResult::Fail("rejection must retain the sample and the count");
+    // Rejection: reading and its time retained, error recorded.
+    let s2 = update(Some(s1), Err(rejected), 30);
+    if s2.metrics != Some((20, sample)) || s2.error != Some(rejected) || s2.reads != 3 {
+        return TestResult::Fail("rejection must retain the reading");
     }
-    // Next success: error cleared, count bumped.
-    let s3 = update(Some(s2), Ok(sample));
-    if s3.metrics != Some(sample) || s3.error.is_some() || s3.samples != 2 {
-        return TestResult::Fail("a later success must clear the error and bump the count");
+    // Next success: error cleared, reading replaced.
+    let s3 = update(Some(s2), Ok(sample), 40);
+    if s3.metrics != Some((40, sample)) || s3.error.is_some() || s3.reads != 4 {
+        return TestResult::Fail("a later success must clear the error");
     }
-    // The snapshot's edge accessor reads the retained sample; an empty
-    // snapshot reports nothing rather than a fabricated zero.
-    if s3.edge_temperature_milli_c() != Some(52350) {
+    // The edge accessor reports the reading only while it is current; an
+    // empty snapshot reports nothing rather than a fabricated zero.
+    if s3.edge_milli(40, 0) != Some(52350) || s3.edge_milli(44, 4) != Some(52350) {
         return TestResult::Fail("snapshot edge must be 52350 mC");
     }
-    if s0.edge_temperature_milli_c().is_some() {
+    if s3.edge_milli(45, 4).is_some() || s3.edge_milli(39, u64::MAX).is_some() {
+        return TestResult::Fail("a reading outside its age bound must not be reported");
+    }
+    if s0.edge_milli(10, u64::MAX).is_some() {
         return TestResult::Fail("an empty snapshot must report no edge temperature");
     }
     TestResult::Pass
@@ -574,101 +573,205 @@ kernel_test_in!(
     apu_update_fold_retains_across_rejection
 );
 
-fn apu_monitor_publishes_first_refresh_then_exits_on_epoch_change() -> TestResult {
-    let mut smu = MockSmu::new();
-    stage_ok(&mut smu, MP1_BASE);
-    stage_ok(&mut smu, MP1_BASE);
-    stage_ok(&mut smu, MP1_BASE);
-    let mut buf = FakeBuffer::new(DMA_ADDR);
-    buf.stage_dma_table(&v13_table());
-    let mut owner = match ApuTelemetryOwner::new(SmuVersion::V13, MP1_BASE, buf) {
-        Ok(o) => o,
-        Err(_) => return TestResult::Fail("owner construction failed"),
-    };
-    if owner.publish_dram_addr(&mut smu).is_err() {
-        return TestResult::Fail("publish_dram_addr failed");
-    }
-    let epoch = begin_epoch();
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut fut = alloc::boxed::Box::pin(monitor(&mut owner, &mut smu, epoch));
-    // First poll: refresh + publish, then Pending on the 1 s sleep.
-    if !matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
-        return TestResult::Fail("monitor must pend on its first sleep after publishing");
-    }
-    let snap = match snapshot() {
-        Some(s) => s,
-        None => return TestResult::Fail("monitor must publish its first refresh"),
-    };
-    if snap.edge_temperature_milli_c() != Some(52350) {
-        return TestResult::Fail("monitor must publish edge 52350 mC");
-    }
-    drop(fut); // dropping cancels the timer-wheel slot
-
-    // A monitor whose epoch was superseded exits immediately.
-    let stale_epoch = begin_epoch();
-    stop();
-    let mut fut2 = alloc::boxed::Box::pin(monitor(&mut owner, &mut smu, stale_epoch));
-    if !matches!(fut2.as_mut().poll(&mut cx), Poll::Ready(())) {
-        return TestResult::Fail("monitor must exit when its epoch is superseded");
-    }
-    TestResult::Pass
+/// Run `test` against a scratch published snapshot, then restore the one
+/// that was there.
+fn with_published<T>(test: impl FnOnce() -> T) -> T {
+    let saved = *SNAPSHOT.lock();
+    *SNAPSHOT.lock() = None;
+    let result = test();
+    *SNAPSHOT.lock() = saved;
+    result
 }
-kernel_test_in!(
-    "drivers/gpu/amdgpu/smu_apu_telemetry",
-    apu_monitor_publishes_first_refresh_then_exits_on_epoch_change
-);
 
-fn apu_attach_publishes_snapshot_and_gpu_temp() -> TestResult {
-    // The attach seam, end to end on a synthetic Phoenix APU:
-    // publish the owner's buffer through the scripted mailbox,
-    // begin the epoch, drive the monitor exactly as the spawned
-    // task would, and read the temperature back through the
-    // provider — the same chain production runs, minus the
-    // controller resolution, the DMA allocation and the spawn
-    // itself (all three need live hardware / the executor).
+/// A published v13 owner and its mailbox, with the publish traffic done.
+fn published_owner() -> Option<(ApuTelemetryOwner<FakeBuffer>, MockSmu)> {
     let mut smu = MockSmu::new();
     stage_ok(&mut smu, MP1_BASE);
     stage_ok(&mut smu, MP1_BASE);
-    stage_ok(&mut smu, MP1_BASE);
-    let mut buf = FakeBuffer::new(DMA_ADDR);
-    buf.stage_dma_table(&v13_table());
-    let mut owner = match ApuTelemetryOwner::new(SmuVersion::V13, MP1_BASE, buf) {
-        Ok(o) => o,
-        Err(_) => return TestResult::Fail("owner construction failed"),
-    };
-    let epoch = match crate::amdgpu_apu_platform::publish_and_begin_epoch(&mut owner, &mut smu) {
-        Ok(epoch) => epoch,
-        Err(_) => return TestResult::Fail("attach publish failed"),
+    let mut owner =
+        ApuTelemetryOwner::new(SmuVersion::V13, MP1_BASE, FakeBuffer::new(DMA_ADDR)).ok()?;
+    crate::amdgpu_apu_platform::publish(&mut owner, &mut smu).ok()?;
+    Some((owner, smu))
+}
+
+/// Nothing asks the SMU for metrics until a reader does: a read then
+/// transfers a fresh table, and readers inside
+/// `smu_cmn_get_metrics_table`'s 1 ms window share it.
+fn apu_metrics_are_read_on_demand_through_the_cache() -> TestResult {
+    let Some((mut owner, mut smu)) = published_owner() else {
+        return TestResult::Fail("owner publish failed");
     };
     if !owner.is_published() {
         return TestResult::Fail("attach must publish the DRAM address");
     }
-    // First poll: refresh + publish, then Pending on the 1 s sleep.
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut fut = alloc::boxed::Box::pin(monitor(&mut owner, &mut smu, epoch));
-    if !matches!(fut.as_mut().poll(&mut cx), Poll::Pending) {
-        return TestResult::Fail("monitor must pend on its first sleep after publishing");
+    // Two publish messages, three register writes each, and nothing more
+    // however long the owner sits unread.
+    let transfers = |smu: &MockSmu| (smu.writes.len() - 6) / 3;
+    if smu.writes.len() != 6 || owner.samples() != 0 || owner.last().is_some() {
+        return TestResult::Fail("metrics traffic without a reader");
     }
-    drop(fut); // dropping cancels the timer-wheel slot
-    stop();
-    let snap = match snapshot() {
-        Some(s) => s,
-        None => return TestResult::Fail("attach must publish a snapshot"),
-    };
-    if snap.edge_temperature_milli_c() != Some(52350) {
-        return TestResult::Fail("attached snapshot edge must be 52350 mC");
+    let start = 31_000_000_000;
+    owner.buffer.stage_dma_table(&v13_table());
+    stage_ok(&mut smu, MP1_BASE);
+    match owner.metrics(&mut smu, start) {
+        Ok(m) if m.edge_temperature_milli_c() == 52350 => {}
+        _ => return TestResult::Fail("a read must fetch and decode a fresh table"),
     }
-    // The provider reads the attach-published snapshot through its
-    // APU arm. The live `gpu_temp_mc()` composition is covered by
-    // the Navi22 fuse test (`amdgpu_smu_temp_tests`); this asserts
-    // the APU arm itself, which is order-independent against the
-    // discrete snapshots other tests publish.
-    if crate::amdgpu_smu_temp::gpu_temp_mc_from(None, None, None, snapshot()) != Some(52350) {
-        return TestResult::Fail("gpu_temp_mc must be 52350 mC on the synthetic APU");
+    if transfers(&smu) != 1 {
+        return TestResult::Fail("one read must be one table transfer");
+    }
+    // The SMU's table moves on; readers inside the window get the cached
+    // one. No response is staged: a mailbox access here would not decode.
+    let mut hotter = v13_table();
+    put16(&mut hotter, 0x50, 6000); // GfxTemperature 60.00 C
+    owner.buffer.stage_dma_table(&hotter);
+    for age in [0, 1, METRICS_CACHE_NS / 2, METRICS_CACHE_NS] {
+        match owner.metrics(&mut smu, start + age) {
+            Ok(m) if m.edge_temperature_milli_c() == 52350 => {}
+            _ => return TestResult::Fail("read inside the cache window"),
+        }
+    }
+    if transfers(&smu) != 1 || owner.samples() != 1 {
+        return TestResult::Fail("cached read reached the SMU");
+    }
+    // The first reader past the window transfers a fresh table, once.
+    stage_ok(&mut smu, MP1_BASE);
+    let fresh = owner.metrics(&mut smu, start + METRICS_CACHE_NS + 1);
+    let again = owner.metrics(&mut smu, start + METRICS_CACHE_NS + 2);
+    if fresh.map(|m| m.edge_temperature_milli_c()) != Ok(60000)
+        || again != fresh
+        || transfers(&smu) != 2
+    {
+        return TestResult::Fail("stale table served or fetched twice");
+    }
+    // A clean rejection is that read's error; the next reader asks again.
+    stage_reject(&mut smu, MP1_BASE);
+    let later = start + 1_000_000_000;
+    if !matches!(
+        owner.metrics(&mut smu, later),
+        Err(ApuError::Smu(SmuError::Rejected(_)))
+    ) {
+        return TestResult::Fail("rejected transfer must be the read's error");
+    }
+    owner.buffer.stage_dma_table(&v13_table());
+    stage_ok(&mut smu, MP1_BASE);
+    if owner
+        .metrics(&mut smu, later + 1)
+        .map(|m| m.edge_temperature_milli_c())
+        != Ok(52350)
+    {
+        return TestResult::Fail("owner not reusable after a rejection");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/amdgpu/smu_apu_telemetry",
-    apu_attach_publishes_snapshot_and_gpu_temp
+    apu_metrics_are_read_on_demand_through_the_cache
+);
+
+/// The read seam, end to end on a synthetic Phoenix APU: publish the
+/// owner's buffer through the scripted mailbox, read as a hwmon reader
+/// does, and see the reading reach the published snapshot and the power
+/// service's provider arm — which itself never asks the SMU.
+fn apu_read_publishes_snapshot_and_gpu_temp() -> TestResult {
+    with_published(|| {
+        let Some((mut owner, mut smu)) = published_owner() else {
+            return TestResult::Fail("owner publish failed");
+        };
+        // Before any reader: nothing published, nothing to report.
+        if snapshot().is_some()
+            || crate::amdgpu_smu_temp::gpu_temp_mc_from(None, None, snapshot(), 0).is_some()
+        {
+            return TestResult::Fail("a reading exists before any reader asked");
+        }
+        let at = 40_000_000_000;
+        owner.buffer.stage_dma_table(&v13_table());
+        stage_ok(&mut smu, MP1_BASE);
+        if read(&mut owner, &mut smu, at).map(|m| m.edge_temperature_milli_c()) != Ok(52350) {
+            return TestResult::Fail("read must return edge 52350 mC");
+        }
+        let snap = match snapshot() {
+            Some(s) => s,
+            None => return TestResult::Fail("a read must publish a snapshot"),
+        };
+        if snap.reads != 1 || snap.error.is_some() || snap.metrics.map(|(t, _)| t) != Some(at) {
+            return TestResult::Fail("published reading must carry its time");
+        }
+        // The provider's APU arm reports that reading while it is current
+        // and sends nothing: the mailbox saw publish + one transfer.
+        let writes = smu.writes.len();
+        let max_age = crate::amdgpu_smu_temp::MAX_AGE_NS;
+        if crate::amdgpu_smu_temp::gpu_temp_mc_from(None, None, snapshot(), at + max_age)
+            != Some(52350)
+        {
+            return TestResult::Fail("gpu_temp_mc must be 52350 mC on the synthetic APU");
+        }
+        if crate::amdgpu_smu_temp::gpu_temp_mc_from(None, None, snapshot(), at + max_age + 1)
+            .is_some()
+        {
+            return TestResult::Fail("an aged reading must read unknown, not stale");
+        }
+        if smu.writes.len() != writes || writes != 9 {
+            return TestResult::Fail("the provider must not reach the mailbox");
+        }
+        // A timed-out transfer is that read's error, not a bricked
+        // owner: the APU has no recovery path, so the next read
+        // retries the transfer. The mailbox is idle, takes the
+        // transfer and never answers it.
+        smu.stage_read(MP1_BASE + MP1_C2PMSG_RESP_REL, 1);
+        let failed = read(&mut owner, &mut smu, at + 1_000_000_000);
+        if failed != Err(ApuError::Smu(SmuError::ResponseTimeout)) {
+            return TestResult::Fail("unanswered transfer must time out");
+        }
+        // A later reader asks again: an SMU that answers now is
+        // heard, its staged reply is consumed, and the snapshot
+        // clears the error and carries the new reading.
+        owner.buffer.stage_dma_table(&v13_table());
+        stage_ok(&mut smu, MP1_BASE);
+        if read(&mut owner, &mut smu, at + 2_000_000_000).map(|m| m.edge_temperature_milli_c())
+            != Ok(52350)
+            || !smu.reads.is_empty()
+        {
+            return TestResult::Fail("a timed-out owner must retry the next read");
+        }
+        let snap = snapshot().unwrap();
+        if snap.reads != 3
+            || snap.error.is_some()
+            || snap.metrics.map(|(t, _)| t) != Some(at + 2_000_000_000)
+        {
+            return TestResult::Fail("a retried read must clear the error and publish");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/smu_apu_telemetry",
+    apu_read_publishes_snapshot_and_gpu_temp
+);
+
+/// Only errors no later read can fix are terminal: a timeout, a
+/// truncated table or a clean rejection must all retry on the next
+/// read, since the APU owner has no recovery path.
+fn apu_terminal_errors_are_only_unfixable_ones() -> TestResult {
+    // Terminal: caller-ordering and configuration faults.
+    if !ApuError::NotPublished.is_terminal() || !ApuError::Smu(SmuError::NoMp1Base).is_terminal() {
+        return TestResult::Fail("unfixable errors must stay terminal");
+    }
+    // Non-terminal: every failure the SMU itself may recover from.
+    for error in [
+        ApuError::Smu(SmuError::Rejected(0xfc)),
+        ApuError::Smu(SmuError::HandshakeTimeout),
+        ApuError::Smu(SmuError::ResponseTimeout),
+        ApuError::DecodeFailed,
+        ApuError::BufferTooSmall,
+    ] {
+        if error.is_terminal() {
+            return TestResult::Fail("a recoverable failure must not be terminal");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/smu_apu_telemetry",
+    apu_terminal_errors_are_only_unfixable_ones
 );

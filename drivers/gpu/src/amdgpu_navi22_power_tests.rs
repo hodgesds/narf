@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 use super::*;
-use crate::amdgpu_smu_navi22_telemetry::{Layout, Metrics};
+use alloc::vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 fn limits(fan: bool) -> Limits {
@@ -21,79 +21,159 @@ fn limits(fan: bool) -> Limits {
         dc_by_gpio: false,
     }
 }
-fn telemetry(hotspot_c: i32, throttlers: u32) -> Telemetry {
-    Telemetry {
-        layout: Layout::V2,
-        metrics: Metrics {
-            edge_milli: 52_000,
-            hotspot_milli: hotspot_c * 1000,
-            mem_milli: 60_000,
-            fan_rpm: 1450,
-            socket_power_w: 171,
-            vddsoc_mv: Some(1000),
-            gfx_mhz: 2554,
-            uclk_mhz: 1000,
-            throttlers,
-            ..Metrics::default()
-        },
-        enabled: 0,
-        ppt_limit_w: 186,
-        vddgfx_mv: 1150,
-        fan_pwm: Some(96),
+fn metrics(hotspot_c: i32, throttlers: u32) -> Metrics {
+    Metrics {
+        edge_milli: 52_000,
+        hotspot_milli: hotspot_c * 1000,
+        mem_milli: 60_000,
+        fan_rpm: 1450,
+        socket_power_w: 171,
+        vddsoc_mv: Some(1000),
+        gfx_mhz: 2554,
+        uclk_mhz: 1000,
+        throttlers,
+        ..Metrics::default()
     }
 }
-fn sample(telemetry: Result<Telemetry, smu::Error>, protected: bool) -> Sample {
-    Sample {
-        telemetry,
-        limits: Some(limits(true)),
-        protected,
+fn state(limits: Option<Limits>, ppt_default_w: Option<u32>) -> Snapshot {
+    Snapshot {
+        limits,
+        ppt_default_w,
+        error: None,
+        metrics: None,
+        reads: 0,
     }
 }
 
-fn navi22_power_snapshot_reports_transitions_once() -> TestResult {
-    let (s, e) = update(None, sample(Ok(telemetry(70, 1 << 13)), true));
-    if e.started != 1 << 13 || e.protection_lost || e.software_shutdown || s.samples != 1 {
-        return TestResult::Fail("first sample events");
+/// The SMU owner as a sensor reader sees it: every read that reaches it is
+/// recorded, in order.
+struct Smu {
+    metrics: Metrics,
+    answer: Result<(), smu::Error>,
+    reads: Vec<Sensor>,
+}
+impl Source for Smu {
+    async fn read(&mut self, sensor: Sensor) -> Result<Value, smu::Error> {
+        self.reads.push(sensor);
+        self.answer?;
+        Ok(match sensor {
+            Sensor::Metrics => Value::Metrics(self.metrics),
+            Sensor::FanPwm => Value::FanPwm(Some(96)),
+            Sensor::Vddgfx => Value::Vddgfx(1150),
+            Sensor::PowerLimit => Value::PowerLimit(186),
+        })
     }
-    if s.ppt_default_w != Some(186) {
-        return TestResult::Fail("default power limit not captured from PMFW");
+}
+fn owner(hotspot_c: i32) -> Smu {
+    Smu {
+        metrics: metrics(hotspot_c, 0),
+        answer: Ok(()),
+        reads: Vec::new(),
     }
-    let mut lowered = telemetry(70, 0);
-    lowered.ppt_limit_w = 150;
-    let (s, e) = update(Some(s), sample(Ok(lowered), true));
-    if e.stopped != 1 << 13 || e.started != 0 || s.ppt_default_w != Some(186) {
-        return TestResult::Fail("throttling end / default limit kept");
+}
+fn run<T>(future: impl core::future::Future<Output = T>) -> T {
+    narf_scheduler::block_on_spin(future)
+}
+/// Run `test` against a scratch published snapshot, then restore the one
+/// that was there.
+fn with_published<T>(test: impl FnOnce() -> T) -> T {
+    let saved = *SNAPSHOT.lock();
+    *SNAPSHOT.lock() = None;
+    let result = test();
+    *SNAPSHOT.lock() = saved;
+    result
+}
+
+/// Starting an owner spawns no poller and asks PMFW nothing: an idle system
+/// has no SMU sensor traffic. (The removed monitor was a task spawned here
+/// that sampled at once and every second after.)
+fn navi22_power_start_polls_nothing() -> TestResult {
+    with_published(|| {
+        let tasks = narf_scheduler::total_task_count();
+        seed(Some(limits(true)), Some(186));
+        if narf_scheduler::total_task_count() != tasks {
+            return TestResult::Fail("starting the power owner spawned a task");
+        }
+        let s = snapshot().unwrap();
+        if (s.reads, s.metrics, s.error) != (0, None, None) {
+            return TestResult::Fail("a new owner already carries a reading");
+        }
+        // Nothing to report to the power service until a reader asks.
+        if s.edge_milli(0, u64::MAX).is_some() {
+            return TestResult::Fail("temperature without a read");
+        }
+        // A recovered owner keeps the PMFW default it could not re-read.
+        seed(Some(limits(true)), None);
+        if snapshot().unwrap().ppt_default_w != Some(186) {
+            return TestResult::Fail("default power limit lost across recovery");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("drivers/gpu/navi22-power", navi22_power_start_polls_nothing);
+
+/// A hwmon read asks the owner for exactly what Linux's getter for that
+/// attribute reads, when it is read; labels and board limits ask nothing.
+fn navi22_hwmon_reads_each_attribute_on_demand() -> TestResult {
+    let s = state(Some(limits(true)), Some(186));
+    let mut smu = owner(77);
+    for name in [
+        "temp1_label",
+        "temp2_crit",
+        "temp3_crit_hyst",
+        "temp2_emergency",
+        "pwm1_enable",
+        "pwm1_max",
+        "fan1_max",
+        "fan1_enable",
+        "in0_label",
+        "power1_cap_default",
+        "power1_label",
+        "freq2_label",
+    ] {
+        if run(show(&mut smu, Some(&s), name)).unwrap().is_empty() {
+            return TestResult::Fail("static attribute without a value");
+        }
     }
-    let (s, e) = update(Some(s), sample(Ok(telemetry(118, 0)), true));
-    if !e.software_shutdown {
-        return TestResult::Fail("software shutdown temperature not reported");
+    if !smu.reads.is_empty() {
+        return TestResult::Fail("a label or board limit reached the SMU");
     }
-    let (s, e) = update(Some(s), sample(Ok(telemetry(119, 0)), false));
-    if e.software_shutdown || !e.protection_lost {
-        return TestResult::Fail("repeated emergency / protection loss");
+    for (name, sensor) in [
+        ("temp1_input", Sensor::Metrics),
+        ("temp2_input", Sensor::Metrics),
+        ("temp3_input", Sensor::Metrics),
+        ("fan1_input", Sensor::Metrics),
+        ("fan1_target", Sensor::Metrics),
+        ("in1_input", Sensor::Metrics),
+        ("power1_average", Sensor::Metrics),
+        ("power1_input", Sensor::Metrics),
+        ("freq1_input", Sensor::Metrics),
+        ("freq2_input", Sensor::Metrics),
+        ("pwm1", Sensor::FanPwm),
+        ("in0_input", Sensor::Vddgfx),
+        ("power1_cap", Sensor::PowerLimit),
+    ] {
+        smu.reads.clear();
+        if run(show(&mut smu, Some(&s), name)).unwrap().is_empty() || smu.reads != vec![sensor] {
+            return TestResult::Fail("one read of the attribute's own sensor");
+        }
     }
-    let (s, e) = update(Some(s), sample(Err(smu::Error::Rejected(0xfe)), true));
-    if e.failed != Some(smu::Error::Rejected(0xfe))
-        || s.telemetry != Some(telemetry(119, 0))
-        || s.protected
-        || s.samples != 4
-    {
-        return TestResult::Fail("failed refresh must retain the last sample");
-    }
-    let (s, e) = update(Some(s), sample(Err(smu::Error::TelemetryPending), true));
-    if e.failed.is_some() || e.resumed {
-        return TestResult::Fail("repeated failure reported twice");
-    }
-    let (s, e) = update(Some(s), sample(Ok(telemetry(70, 0)), true));
-    assert!(e.resumed);
-    assert_eq!(s.samples, 5);
-    let (_, e) = update(Some(s), sample(Ok(telemetry(71, 0)), true));
-    assert!(!e.resumed);
+    // Every read is fresh: the value shown is the one the owner returned
+    // for this read, not one kept from an earlier reader.
+    assert_eq!(
+        run(show(&mut smu, Some(&s), "temp2_input")).unwrap(),
+        "77000\n"
+    );
+    smu.metrics = metrics(81, 0);
+    assert_eq!(
+        run(show(&mut smu, Some(&s), "temp2_input")).unwrap(),
+        "81000\n"
+    );
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi22-power",
-    navi22_power_snapshot_reports_transitions_once
+    navi22_hwmon_reads_each_attribute_on_demand
 );
 
 fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
@@ -107,31 +187,19 @@ fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
     {
         return TestResult::Fail("fanless board exposes fan attributes");
     }
-    let mut s = Snapshot {
-        telemetry: None,
-        limits: None,
-        protected: false,
-        ppt_default_w: None,
-        error: None,
-        samples: 0,
-    };
-    for name in [
-        "temp1_input",
-        "temp2_crit",
-        "power1_cap",
-        "fan1_max",
-        "pwm1",
-    ] {
-        if !show(Some(&s), name).unwrap().is_empty() {
+    let mut smu = owner(77);
+    // Without board limits a limit reads empty, never as a fake zero.
+    let bare = state(None, None);
+    for name in ["temp2_crit", "fan1_max", "power1_cap_default"] {
+        if !run(show(&mut smu, Some(&bare), name)).unwrap().is_empty() {
             return TestResult::Fail("fake value before data");
         }
     }
-    s.limits = Some(limits(true));
-    if show(Some(&s), "power1_cap_default").unwrap() != "203000000\n" {
+    let table = state(Some(limits(true)), None);
+    if run(show(&mut smu, Some(&table), "power1_cap_default")).unwrap() != "203000000\n" {
         return TestResult::Fail("table AC limit fallback");
     }
-    s.telemetry = Some(telemetry(77, 0));
-    s.ppt_default_w = Some(186);
+    let s = state(Some(limits(true)), Some(186));
     for (name, value) in [
         ("temp1_input", "52000\n"),
         ("temp2_input", "77000\n"),
@@ -157,20 +225,19 @@ fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
         ("freq1_input", "2554000000\n"),
         ("freq2_input", "1000000000\n"),
     ] {
-        if show(Some(&s), name).unwrap() != value {
+        if run(show(&mut smu, Some(&s), name)).unwrap() != value {
             return TestResult::Fail("hwmon value or unit");
         }
     }
     for name in &names {
-        if show(Some(&s), name).unwrap().is_empty() {
+        if run(show(&mut smu, Some(&s), name)).unwrap().is_empty() {
             return TestResult::Fail("visible attribute without a value");
         }
     }
-    let t = s.telemetry.as_mut().unwrap();
-    t.metrics.vddsoc_mv = None;
-    t.metrics.socket_power_w = u16::MAX;
-    assert_eq!(show(Some(&s), "in1_input").unwrap(), "");
-    assert_eq!(show(Some(&s), "power1_input").unwrap(), "");
+    smu.metrics.vddsoc_mv = None;
+    smu.metrics.socket_power_w = u16::MAX;
+    assert_eq!(run(show(&mut smu, Some(&s), "in1_input")).unwrap(), "");
+    assert_eq!(run(show(&mut smu, Some(&s), "power1_input")).unwrap(), "");
     TestResult::Pass
 }
 kernel_test_in!(
@@ -178,8 +245,10 @@ kernel_test_in!(
     navi22_hwmon_follows_linux_amdgpu_units_and_visibility
 );
 
-fn navi22_hwmon_failed_refresh_and_recovery() -> TestResult {
-    let (good, _) = update(None, sample(Ok(telemetry(73, 0)), true));
+/// A failed read is that read's errno and nothing else: static attributes
+/// still answer, and the next read asks again.
+fn navi22_hwmon_failed_read_and_recovery() -> TestResult {
+    let s = state(Some(limits(true)), Some(186));
     for (cause, errno) in [
         (smu::Error::Timeout, FsError::TransferTimedOut),
         (smu::Error::TelemetryPending, FsError::TransferTimedOut),
@@ -187,9 +256,8 @@ fn navi22_hwmon_failed_refresh_and_recovery() -> TestResult {
         (smu::Error::Busy, FsError::Busy),
         (smu::Error::DeviceGone, FsError::NoDevice),
     ] {
-        let (failed, _) = update(Some(good), sample(Err(cause), false));
-        assert_eq!(failed.telemetry, good.telemetry);
-        assert_eq!(failed.current_telemetry(), None);
+        let mut smu = owner(73);
+        smu.answer = Err(cause);
         for attr in [
             "freq1_input",
             "freq2_input",
@@ -201,23 +269,152 @@ fn navi22_hwmon_failed_refresh_and_recovery() -> TestResult {
             "fan1_input",
             "pwm1",
         ] {
-            assert_eq!(show(Some(&failed), attr), Err(errno));
+            assert_eq!(run(show(&mut smu, Some(&s), attr)), Err(errno));
         }
-        for attr in [
-            "freq1_label",
-            "temp2_crit",
-            "power1_cap_default",
-            "fan1_max",
+        let asked = smu.reads.len();
+        for (attr, value) in [
+            ("freq1_label", "sclk\n"),
+            ("temp2_crit", "110000\n"),
+            ("power1_cap_default", "186000000\n"),
+            ("fan1_max", "3300\n"),
         ] {
-            assert_eq!(show(Some(&failed), attr), show(Some(&good), attr));
+            assert_eq!(run(show(&mut smu, Some(&s), attr)).unwrap(), value);
         }
+        assert_eq!(smu.reads.len(), asked);
+        smu.answer = Ok(());
+        smu.metrics = metrics(65, 0);
+        assert_eq!(
+            run(show(&mut smu, Some(&s), "temp2_input")).unwrap(),
+            "65000\n"
+        );
     }
-    let (rejected, _) = update(Some(good), sample(Err(smu::Error::Rejected(0xfd)), false));
-    let (fresh, _) = update(Some(rejected), sample(Ok(telemetry(65, 0)), true));
-    assert_eq!(show(Some(&fresh), "temp2_input").unwrap(), "65000\n");
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/navi22-power",
-    navi22_hwmon_failed_refresh_and_recovery
+    navi22_hwmon_failed_read_and_recovery
+);
+
+/// A suspended, recovering or lost owner refuses readers with its error
+/// before anything waits on the platform owner (Linux
+/// `amdgpu_pm_get_access_if_active`).
+fn navi22_power_stopped_owner_refuses_readers() -> TestResult {
+    assert_eq!(gate(None), Err(smu::Error::Busy));
+    assert_eq!(gate(Some(&state(Some(limits(true)), None))), Ok(()));
+    with_published(|| {
+        // No owner: a reader is refused without reaching the platform.
+        assert_eq!(run(read(Sensor::Metrics)), Err(smu::Error::Busy));
+        seed(Some(limits(true)), Some(186));
+        note(&Ok(Value::Metrics(metrics(70, 0))), 1_000);
+        stop(None);
+        assert_eq!(run(read(Sensor::Metrics)), Err(smu::Error::Busy));
+        // A read that was already at the owner is not recorded.
+        note(&Ok(Value::Metrics(metrics(90, 0))), 2_000);
+        let s = snapshot().unwrap();
+        assert_eq!((s.reads, s.metrics), (1, Some((1_000, metrics(70, 0)))));
+        // Nor is the stopped owner's last reading a current temperature.
+        assert_eq!(s.edge_milli(1_000, u64::MAX), None);
+        stop(Some(smu::Error::DeviceGone));
+        assert_eq!(run(read(Sensor::Vddgfx)), Err(smu::Error::DeviceGone));
+        // Recovery starts a clean owner.
+        seed(Some(limits(true)), None);
+        let s = snapshot().unwrap();
+        assert_eq!((s.reads, s.metrics, s.error), (0, None, None));
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    navi22_power_stopped_owner_refuses_readers
+);
+
+/// The first metrics read is a reading, not an event. PMFW's throttler
+/// status is a field of it; throttling is reported by PMFW's interrupt
+/// (`amdgpu_navi22_thermal`), so a read with throttlers set, at boot or
+/// later, counts and reports nothing.
+fn navi22_power_first_read_reports_no_throttling() -> TestResult {
+    with_published(|| {
+        let before = crate::amdgpu_navi22_thermal::status().throttling;
+        seed(Some(limits(true)), Some(186));
+        // THROTTLER_TEMP_HOTSPOT_BIT (2): "temp-hotspot", as the removed
+        // poller reported 31 s into every boot.
+        let first = metrics(70, 1 << 2);
+        note(&Ok(Value::Metrics(first)), 31_000_000_000);
+        let s = snapshot().unwrap();
+        if (s.reads, s.metrics, s.error) != (1, Some((31_000_000_000, first)), None) {
+            return TestResult::Fail("the read is recorded as a reading");
+        }
+        note(&Ok(Value::Metrics(metrics(70, 0))), 32_000_000_000);
+        note(&Ok(Value::Metrics(metrics(70, 1 << 2))), 33_000_000_000);
+        if crate::amdgpu_navi22_thermal::status().throttling != before {
+            return TestResult::Fail("a metrics read was counted as throttling");
+        }
+        // Only a metrics read replaces the reading; every read is counted.
+        note(&Ok(Value::Vddgfx(1150)), 34_000_000_000);
+        note(&Err(smu::Error::Rejected(0xfe)), 35_000_000_000);
+        let s = snapshot().unwrap();
+        if s.reads != 5 || s.metrics.map(|(at, _)| at) != Some(33_000_000_000) {
+            return TestResult::Fail("reads counted, last metrics kept");
+        }
+        // The power service sees that reading while it is current.
+        assert_eq!(s.edge_milli(33_000_000_000 + 5, 10), Some(52_000));
+        assert_eq!(s.edge_milli(33_000_000_000 + 11, 10), None);
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    navi22_power_first_read_reports_no_throttling
+);
+
+/// Restore a `None`-returning GPU provider after the end-to-end test,
+/// mirroring the hwmon CPU-provider tests: the fused snapshot must not keep
+/// a test's provider afterwards.
+fn restore_none_gpu_provider() {
+    use alloc::sync::Arc;
+    let cap = narf_power::bootstrap_power_authority();
+    let providers = narf_power::service::StateProviders {
+        ac_adapter: None,
+        lid: None,
+        battery: None,
+        extra_batteries: None,
+        cpu_temp_mc: None,
+        gpu_temp_mc: Some(Arc::new(|| None)),
+    };
+    let _ = narf_power::service::register_state_providers(&cap, providers);
+}
+
+/// End to end: what a sensor reader fetched from the Navi22 owner reaches
+/// the power service's fused snapshot as `gpu_temp_mc` once the provider is
+/// registered, and a snapshot before any reader asked carries none: the
+/// power service itself never asks the SMU.
+fn smu_temp_provider_fuses_into_power_snapshot() -> TestResult {
+    with_published(|| {
+        seed(Some(limits(true)), Some(186));
+        crate::amdgpu_smu_temp::register_gpu_temp_provider();
+        // Taking the service's snapshot runs the provider. It asks this
+        // owner for nothing, and the owner has nothing to report yet.
+        let _ = narf_power::service::snapshot();
+        let now = narf_time::monotonic_ns();
+        let idle = crate::amdgpu_smu_temp::gpu_temp_mc_from(snapshot(), None, None, now);
+        let reads = snapshot().unwrap().reads;
+        note(&Ok(Value::Metrics(metrics(70, 0))), now);
+        let direct = crate::amdgpu_smu_temp::gpu_temp_mc();
+        let fused = narf_power::service::snapshot().gpu_temp_mc;
+        restore_none_gpu_provider();
+        if idle.is_some() || reads != 0 {
+            return TestResult::Fail("the power service snapshot read a sensor");
+        }
+        if direct != Some(52_000) {
+            return TestResult::Fail("provider must report the reader's Navi22 edge reading");
+        }
+        if fused != Some(52_000) {
+            return TestResult::Fail("snapshot gpu_temp_mc must carry the edge reading");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!(
+    "drivers/gpu/smu-temp",
+    smu_temp_provider_fuses_into_power_snapshot
 );

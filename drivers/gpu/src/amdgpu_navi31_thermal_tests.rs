@@ -104,13 +104,17 @@ fn navi31_thermal_irq_arm_ack_and_fan_limits_match_smu130() -> TestResult {
         .unwrap();
     assert_eq!(e.status.high_c, 118);
     assert!(!e.status.fan_abnormal);
-    // AC/DC/throttling contexts only count.
+    // AC/DC/throttling contexts only count; throttling has its own counter
+    // (`smu->throttle_int_counter`) and no other effect.
     e.handle(event(CLIENT_MP1, SMU_TO_DRIVER, 0x3)).unwrap();
-    e.handle(event(CLIENT_MP1, SMU_TO_DRIVER, 0x7)).unwrap();
+    assert_eq!(e.status.throttling, 0);
+    e.handle(event(CLIENT_MP1, SMU_TO_DRIVER, THERMAL_THROTTLING))
+        .unwrap();
     assert_eq!(
         (e.status.high, e.status.low, e.status.smu, e.status.hw_ctf),
         (1, 1, 4, 1)
     );
+    assert_eq!((e.status.throttling, e.status.high_c), (1, 118));
     e.stop().unwrap();
     assert_eq!(e.status.state, State::Stopped);
     assert_eq!(

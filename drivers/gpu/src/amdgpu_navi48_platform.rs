@@ -458,8 +458,8 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     }
     narf_scheduler::spawn(prove_queue_interrupts());
     idle::start();
-    if let Some((limits, level, profile)) = boot.power_info() {
-        crate::amdgpu_navi48_power::start(limits, level, profile);
+    if let Some(seed) = boot.power_seed().await {
+        crate::amdgpu_navi48_power::start(seed);
     }
     register_submitter(
         boot,
@@ -669,13 +669,14 @@ async fn rings_idle(ms: u64) -> bool {
         narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
     }
 }
-/// `amdgpu_device_supports_baco` for the running owner.
+/// `amdgpu_device_supports_baco` for the running owner. Read through
+/// the SMU lock alone: the byte depends on mutable SMU state (BACO
+/// state, power status), and no platform-owner state is involved.
 pub async fn bamaco_support() -> u8 {
-    OWNER
-        .lock()
+    crate::amdgpu_smu_navi48::lock()
         .await
         .as_ref()
-        .map_or(0, |b| b.bamaco_support())
+        .map_or(0, crate::amdgpu_smu_navi48::Smu::bamaco_support)
 }
 /// The running owner's PCI function and device authority.
 pub(crate) async fn pci_function() -> Option<(
@@ -1252,6 +1253,11 @@ async unsafe fn restart(
     // SAFETY: OWNER excludes async access; readers, IH and publication were
     // withdrawn. The caller excludes all external CPU mappings and PCI users.
     unsafe { old.run_reset().await }?;
+    // The reset invalidated the old SMU: clear the static before the
+    // rebuild, so a sensor read during it finds no SMU (DeviceGone)
+    // rather than the stale pre-reset one. ColdBoot::run installs the
+    // fresh Smu when the rebuild completes.
+    let _ = crate::amdgpu_smu_navi48::take().await;
     // SAFETY: the successful whole-device reset is the hardware-stop proof.
     // Keep the actual guard through new-owner publication; on later failure
     // the stopped old clients cannot reach the unpublished replacement.
@@ -1335,8 +1341,10 @@ async unsafe fn restart(
     RECOVERY_STATE.store(2, Ordering::Release);
     idle::start();
     crate::amdgpu_navi48_gfxoff::start();
-    if let Some((limits, level, profile)) = owner.as_ref().and_then(|b| b.power_info()) {
-        crate::amdgpu_navi48_power::restart(limits, level, profile);
+    if let Some(boot) = owner.as_mut() {
+        if let Some(seed) = boot.power_seed().await {
+            crate::amdgpu_navi48_power::restart(seed);
+        }
     }
     if restart_display {
         // SAFETY: caller's external writer exclusions and the existing native
@@ -2119,18 +2127,31 @@ pub(crate) async fn pm_info_text() -> Result<alloc::string::String, narf_filesys
     crate::amdgpu_debugfs::pm_info_text(boot).await
 }
 
-/// One PMFW telemetry refresh, serialized with every retained owner user.
-pub(crate) async fn power_sample_with<T>(
-    publish: impl FnOnce(Result<crate::amdgpu_navi48_power::Sample, boot::Error>) -> T,
+/// One on-demand metrics read, serialized by the SMU lock alone: never
+/// the platform owner, so a sensor read cannot stall submission or
+/// presentation. The SMU lock is held for one table transfer outside
+/// the cache window and for nothing inside it. `DeviceGone` when no
+/// SMU is installed.
+pub(crate) async fn read_metrics_with<T>(
+    publish: impl FnOnce(
+        Result<crate::amdgpu_smu_navi48::Metrics, crate::amdgpu_smu_navi48::Error>,
+    ) -> T,
 ) -> T {
-    let mut owner = OWNER.lock().await;
-    let sample = match owner.as_mut() {
-        Some(boot) => boot.power_sample().await,
-        None => Err(boot::Error::Invalid),
+    // The SMU lock is released before the callback runs: the thermal
+    // owner/generation decision must not hold the mailbox, and the
+    // callback is synchronous and holds no IRQ lock.
+    let metrics = {
+        let mut slot = crate::amdgpu_smu_navi48::lock().await;
+        match slot.as_mut() {
+            Some(smu) => {
+                let metrics = smu.read_metrics().await;
+                crate::amdgpu_navi48_power::note(&metrics, narf_time::monotonic_ns());
+                metrics
+            }
+            None => Err(crate::amdgpu_smu_navi48::Error::DeviceGone),
+        }
     };
-    // The thermal owner/generation decision runs before reset or suspend
-    // can acquire OWNER. The callback is synchronous and holds no IRQ lock.
-    publish(sample)
+    publish(metrics)
 }
 /// hwmon `power1_cap`: the AC PPT0 limit in watts, within the board range.
 pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {
@@ -2140,7 +2161,9 @@ pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {
         .as_mut()
         .ok_or(boot::Error::Invalid)?
         .set_power_cap(watts)
-        .await
+        .await?;
+    crate::amdgpu_navi48_power::applied_power_cap(watts);
+    Ok(())
 }
 /// Linux `power_dpm_force_performance_level` restricted to GFXCLK soft
 /// limits. Display, memory and fabric clocks stay pinned by their owner.
@@ -2184,9 +2207,9 @@ pub(crate) async fn set_power_profile_current(
         return Err(boot::Error::Invalid);
     }
     let boot = owner.as_mut().ok_or(boot::Error::Invalid)?;
-    boot.set_profile_tuned(selection.profile, selection.custom)
+    let coefficients = boot
+        .set_profile_tuned(selection.profile, selection.custom)
         .await?;
-    let coefficients = boot.profile_coefficients();
     crate::amdgpu_navi48_power::applied_profile(selection.profile, coefficients);
     Ok(())
 }

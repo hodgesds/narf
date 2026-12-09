@@ -2,21 +2,26 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Navi31 runtime power state. The last telemetry sample, the board limits,
-//! throttling/protection reporting and the Linux amdgpu hwmon ABI
-//! (amdgpu_pm.c `hwmon_attributes`) from that sample. Fan control stays
-//! automatic: smu_v13_0_0_ppt.c provides no fan-mode or PWM setters, so
+//! Navi31 runtime power state: the board limits and the Linux amdgpu hwmon
+//! ABI (amdgpu_pm.c `hwmon_attributes`). Fan control stays automatic:
+//! smu_v13_0_0_ppt.c provides no fan-mode or PWM setters, so
 //! `pwm1`/`pwm1_enable` are read-only as in Linux.
 //!
-//! Unlike Navi48 this module spawns no refresh monitor and owns no
-//! platform singleton: live SMU telemetry waits on lane 2 (#2464) and the
-//! platform run loop on lane 1 (#2459). Until they land, `seed` publishes
-//! the board limits and the hwmon node, and the snapshot carries no sample;
+//! Sensors are read on demand, as in Linux and as the Navi22 and Navi48
+//! owners do: a hwmon read asks the SMU owner for the metrics table through
+//! `smu_cmn_get_metrics_table`'s cache, and nothing refreshes or diffs
+//! samples on a timer. This module owns no platform singleton and Navi31 has
+//! no runtime SMU owner yet (#2464, #2459), so [`show`] is given the metrics
+//! of that read and production has none to give: `seed` publishes the board
+//! limits and the hwmon node, and measurements read empty.
 //! `thermal_alert`/`hw_ctf_alert` are the interrupt side, confirmed against
-//! the IRQ alone because no sample exists to read yet. `power1_cap` is
-//! validated by [`power_cap_request`] but not writable until the platform
-//! can apply it, so hwmon publishes read-only.
-use crate::amdgpu_smu_navi31_telemetry::{Limits, Telemetry, CRIT_HYST_MILLI, THROTTLERS};
+//! the IRQ alone because no sensor can be read yet; throttling will be
+//! counted from the SMU-to-driver interrupt (`thermal`) once the platform
+//! run loop lands and drives `Monitor::handle` — today no production
+//! caller of it exists, so the counter stays zero. `power1_cap` is validated
+//! by [`power_cap_request`] but not writable until the platform can apply
+//! it, so hwmon publishes read-only.
+use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::FsError;
@@ -116,142 +121,28 @@ pub fn hw_ctf_alert() {
     });
 }
 
-/// A telemetry refresh failure, as the future SMU owner will report it.
-/// The owner (lane 2, #2464) replaces this with its own error type when it
-/// lands; until then refreshes only fail closed, never with a live error.
+/// Why sensor reads are refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshError {
     Rejected(u32),
     DeviceGone,
 }
 
-/// Last telemetry state, published to diagnostics and hwmon.
+/// What sensor reads are answered from besides the hardware, for hwmon and
+/// diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Most recent successful sample; retained across a rejected refresh.
-    pub telemetry: Option<Telemetry>,
     pub limits: Option<Limits>,
-    /// Every protection running after boot is still running in `telemetry`.
-    pub protected: bool,
-    /// Error of the latest refresh, cleared by the next success.
+    /// `smu->current_power_limit`; None until an SMU owner reads it.
+    pub ppt_limit_w: Option<u32>,
+    /// Set when the owner was stopped for a reset.
     pub error: Option<RefreshError>,
-    pub samples: u64,
-}
-
-/// One owner-serialized refresh, as returned by the platform.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sample {
-    pub telemetry: Result<Telemetry, RefreshError>,
-    pub limits: Option<Limits>,
-    pub protected: bool,
 }
 
 static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
-}
-
-/// Notable transitions between two snapshots, for the console.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Events {
-    /// Throttlers that started limiting since the previous sample.
-    pub started: u32,
-    /// Throttlers that stopped limiting.
-    pub stopped: u32,
-    pub protection_lost: bool,
-    /// Hotspot reached `software_shutdown_temp` (Linux would power off).
-    pub software_shutdown: bool,
-    /// The first failed refresh after a success (or at start).
-    pub failed: Option<RefreshError>,
-}
-
-/// Fold one refresh into the published state.
-pub fn update(previous: Option<Snapshot>, sample: Sample) -> (Snapshot, Events) {
-    let mut events = Events::default();
-    let old = previous.and_then(|p| p.telemetry);
-    let telemetry = sample.telemetry.ok().or(old);
-    let error = sample.telemetry.err();
-    // A failed refresh proves nothing new about protection; keep the last.
-    let protected = match sample.telemetry {
-        Ok(_) => sample.protected,
-        Err(_) => previous.is_some_and(|p| p.protected),
-    };
-    if let (Ok(new), Some(limits)) = (sample.telemetry, sample.limits) {
-        let was = old.is_some_and(|t| limits.software_shutdown(&t.metrics));
-        events.software_shutdown = limits.software_shutdown(&new.metrics) && !was;
-    }
-    if let Ok(new) = sample.telemetry {
-        let before = old.map_or(0, |t| t.metrics.throttlers);
-        events.started = new.metrics.throttlers & !before;
-        events.stopped = before & !new.metrics.throttlers;
-        events.protection_lost =
-            !sample.protected && previous.is_none_or(|p| p.protected || p.telemetry.is_none());
-    }
-    if error.is_some() && previous.is_none_or(|p| p.error.is_none()) {
-        events.failed = error;
-    }
-    let snapshot = Snapshot {
-        telemetry,
-        limits: sample.limits,
-        protected,
-        error,
-        samples: previous.map_or(0, |p| p.samples) + u64::from(error.is_none()),
-    };
-    (snapshot, events)
-}
-
-// TODO(narf): unused until the platform run loop lands (#2459) — it calls
-// `report` after each `update`, as Navi48's monitor does.
-#[allow(dead_code)]
-fn throttler_names(mask: u32) -> String {
-    let names: Vec<&str> = THROTTLERS
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| mask & (1 << i) != 0)
-        .map(|(_, n)| *n)
-        .collect();
-    names.join(",")
-}
-
-// TODO(narf): unused until the platform run loop lands (#2459) — it calls
-// `report` after each `update`, as Navi48's monitor does.
-#[allow(dead_code)]
-fn report(snapshot: &Snapshot, events: Events) {
-    use core::fmt::Write;
-    let mut w = narf_console::Writer;
-    if events.started != 0 {
-        let _ = writeln!(
-            w,
-            "amdgpu: navi31 PMFW throttling: {}",
-            throttler_names(events.started)
-        );
-    }
-    if events.stopped != 0 {
-        let _ = writeln!(
-            w,
-            "amdgpu: navi31 PMFW throttling ended: {}",
-            throttler_names(events.stopped)
-        );
-    }
-    if events.protection_lost {
-        let enabled = snapshot.telemetry.map_or(0, |t| t.enabled);
-        let _ = writeln!(
-            w,
-            "amdgpu: navi31 PMFW protection feature stopped (running {enabled:#x})"
-        );
-    }
-    if events.software_shutdown {
-        let hotspot = snapshot.telemetry.map_or(0, |t| t.metrics.hotspot_milli);
-        let _ = writeln!(
-            w,
-            "amdgpu: navi31 EMERGENCY: hotspot {} mC at software shutdown temperature",
-            hotspot
-        );
-    }
-    if let Some(error) = events.failed {
-        let _ = writeln!(w, "amdgpu: navi31 PMFW telemetry failed: {error:?}");
-    }
 }
 
 /// Linux amdgpu hwmon attribute names, filtered as `hwmon_attributes_visible`
@@ -277,10 +168,8 @@ pub fn power_cap_request(limits: Option<Limits>, bytes: &[u8]) -> Result<u32, Fs
     Ok(watts)
 }
 
-fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
-    let t = snapshot.and_then(|s| s.telemetry);
+fn reading(snapshot: Option<&Snapshot>, m: Option<Metrics>) -> crate::amdgpu_hwmon::Reading {
     let l = snapshot.and_then(|s| s.limits);
-    let m = t.map(|t| t.metrics);
     crate::amdgpu_hwmon::Reading {
         temp: [
             m.map(|m| m.edge_milli),
@@ -305,7 +194,7 @@ fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
         vddsoc_mv: m.and_then(|m| m.vddsoc_mv),
         power_average_w: m.map(|m| m.socket_power_w.into()),
         power_input_w: m.and_then(|m| crate::amdgpu_info_stats::latest_power_w(m.socket_power_w)),
-        power_cap_w: t.map(|t| t.ppt_limit_w),
+        power_cap_w: snapshot.and_then(|s| s.ppt_limit_w),
         power_cap_default_w: l.map(|l| l.ppt_default_w.into()),
         power_cap_min_w: l.map(|l| l.ppt_min_w),
         power_cap_max_w: l.map(|l| l.ppt_max_w),
@@ -315,10 +204,12 @@ fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
     }
 }
 
-/// One attribute's sysfs text. Values needing telemetry or board limits read
-/// empty (an error to lm-sensors) until available, never as a fake zero.
-pub fn show(snapshot: Option<&Snapshot>, name: &str) -> String {
-    crate::amdgpu_hwmon::show(&reading(snapshot), name)
+/// One attribute's sysfs text from the board limits and, for a measurement,
+/// the metrics table read for this attribute (`smu_v13_0_0_read_sensor`).
+/// Values without their source read empty (an error to lm-sensors), never
+/// as a fake zero.
+pub fn show(snapshot: Option<&Snapshot>, metrics: Option<Metrics>, name: &str) -> String {
+    crate::amdgpu_hwmon::show(&reading(snapshot, metrics), name)
 }
 
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`.
@@ -326,13 +217,14 @@ pub fn show(snapshot: Option<&Snapshot>, name: &str) -> String {
 pub fn publish(limits: Option<Limits>) {
     crate::amdgpu_hwmon::publish(
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
-        |name| Ok(show(snapshot().as_ref(), name)),
+        // No runtime SMU owner to read the metrics table from yet.
+        |name| Ok(show(snapshot().as_ref(), None, name)),
     );
 }
 
 /// Seed limits and publish hwmon. Call once, after the retained boot
-/// succeeded. No refresh monitor is spawned: live telemetry waits on the
-/// SMU owner (#2464) and the platform run loop (#2459).
+/// succeeded. Nothing is spawned: sensors are read when asked for, once an
+/// SMU owner exists to ask (#2464, #2459).
 pub fn seed(limits: Option<Limits>) {
     {
         let mut published = SNAPSHOT.lock();
@@ -340,25 +232,22 @@ pub fn seed(limits: Option<Limits>) {
             return;
         }
         *published = Some(Snapshot {
-            telemetry: None,
             limits,
-            protected: false,
+            ppt_limit_w: None,
             error: None,
-            samples: 0,
         });
     }
     publish(limits);
 }
 
-/// Stop the old telemetry producer before reset, including one that already
-/// sampled and is waiting to publish. Recovery creates exactly one successor.
+/// Refuse the old owner's readers and pending thermal confirmations before
+/// reset. Recovery creates exactly one successor.
 pub fn stop() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
     ALERTS.cancel();
     HOT_NOTIFIED.store(false, Ordering::Release);
     HW_CTF_NOTIFIED.store(false, Ordering::Release);
     if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-        snapshot.protected = false;
         snapshot.error = Some(RefreshError::DeviceGone);
     }
 }

@@ -341,9 +341,10 @@ pub(crate) async fn gc_owner() -> Result<
     }
 }
 
-/// Runtime services of a completed (or recovered) owner: PMFW telemetry and
-/// hwmon, then the SMU11 thermal interrupts. They run as executor tasks that
-/// take the owner lock per refresh. Failures are reported, never fatal.
+/// Runtime services of a completed (or recovered) owner: hwmon over
+/// on-demand sensor reads, then the SMU11 thermal interrupts. No task polls
+/// PMFW: a sensor read takes the SMU lock when a reader asks, an interrupt
+/// task when its IV arrives. Failures are reported, never fatal.
 async fn start_services(boot: &mut boot::ColdBoot) {
     use core::fmt::Write;
     crate::amdgpu_info::publish_rdna2_memory_clocks(boot.memory_clock_range().await.ok());
@@ -358,10 +359,18 @@ async fn start_services(boot: &mut boot::ColdBoot) {
     if boot.queues_verified() {
         crate::amdgpu_navi22_tdr::start();
     }
-    let Some(limits) = boot.power_limits() else {
+    let Some(limits) = boot.power_limits().await else {
         return;
     };
-    crate::amdgpu_navi22_power::start(Some(limits));
+    // smu_late_init: the default power limit is PMFW's at start.
+    let ppt_default_w = match boot
+        .read_sensor(crate::amdgpu_smu_navi22::Sensor::PowerLimit)
+        .await
+    {
+        Ok(crate::amdgpu_smu_navi22::Value::PowerLimit(watts)) => Some(watts),
+        _ => None,
+    };
+    crate::amdgpu_navi22_power::start(Some(limits), ppt_default_w);
     let Some(ih) = boot.interrupts() else {
         return;
     };
@@ -520,6 +529,9 @@ impl crate::amdgpu_navi22_recovery::Backend for Recovering<'_> {
     }
     async fn reinitialize(&mut self) -> Result<boot::Report, boot::Error> {
         let old = self.owner.take().ok_or(boot::Error::Invalid)?;
+        // Take the old SMU out before the rebuild: a sensor read during
+        // recovery must find no SMU, not the stale one.
+        let _ = crate::amdgpu_smu_navi22::take().await;
         // SAFETY: quiesce completed; probe's PCI function for this GPU.
         let new = unsafe { old.into_recovery(self.device) }?;
         if let Some(ih) = new.interrupts() {
@@ -962,6 +974,9 @@ async unsafe fn resume_rebuilt(suspended: &mut Suspended) -> Result<(), boot::Er
     let device = amdgpu::pci_device().ok_or(boot::Error::Busy)?;
     let mut owner = OWNER.lock().await;
     let old = owner.take().ok_or(boot::Error::Invalid)?;
+    // Take the old SMU out before the rebuild: a sensor read during
+    // recovery must find no SMU, not the stale one.
+    let _ = crate::amdgpu_smu_navi22::take().await;
     // SAFETY: quiesce completed; probe's PCI function for this GPU.
     let new = match unsafe { old.into_recovery(device) } {
         Ok(new) => new,
@@ -1088,25 +1103,21 @@ pub(crate) async fn reenable_acdc() -> Result<(), crate::amdgpu_smu_navi22::Erro
     })
 }
 
-/// One PMFW telemetry refresh, serialized with every retained owner user.
-pub(crate) async fn power_sample(
-    epoch: u64,
-) -> Result<crate::amdgpu_smu_navi22::Telemetry, crate::amdgpu_smu_navi22::Error> {
-    use crate::{amdgpu_navi22_power as power, amdgpu_smu_navi22::Error};
-    let mut owner = OWNER.lock().await;
-    // A thermal IRQ still needs its fresh hotspot for the shutdown decision.
-    // Epochs govern publication only. OWNER serializes the hardware access.
-    let sample = match owner.as_mut() {
-        Some(boot) => boot.power_sample().await.map_err(|error| match error {
-            boot::Error::Busy => Error::Busy,
-            boot::Error::Smu(cause) => cause,
-            _ => Error::Invalid,
-        }),
-        None => Err(Error::DeviceGone),
+/// One on-demand sensor read, serialized by the SMU lock alone: never
+/// the platform owner, so a sensor read cannot stall submission or
+/// presentation. The SMU lock is held for that sensor's traffic alone:
+/// none for a register sensor, one PPSMC message for a metrics read
+/// outside the cache window. `DeviceGone` when no SMU is installed.
+pub(crate) async fn read_sensor(
+    sensor: crate::amdgpu_smu_navi22::Sensor,
+) -> Result<crate::amdgpu_smu_navi22::Value, crate::amdgpu_smu_navi22::Error> {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let value = match slot.as_mut() {
+        Some(smu) => smu.read_sensor(sensor).await,
+        None => Err(crate::amdgpu_smu_navi22::Error::DeviceGone),
     };
-    // Keep the monitor and thermal IRQ samples in firmware acquisition order.
-    power::publish_sample(epoch, sample);
-    sample?.telemetry
+    crate::amdgpu_navi22_power::note(&value, narf_time::monotonic_ns());
+    value
 }
 
 /// Faults logged before the service only counts them (Linux rate-limits

@@ -2,17 +2,26 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Navi48 runtime power monitor. A task refreshes PMFW telemetry through the
-//! retained SMU owner (Linux caches the same metrics table for sysfs reads),
-//! reports throttling, lost protection and software-CTF temperatures, and
-//! serves the Linux amdgpu hwmon ABI (amdgpu_pm.c `hwmon_attributes`) from the
-//! last sample. Fan control stays automatic: smu_v14_0_2_ppt.c provides no
-//! fan-mode or PWM setters, so `pwm1`/`pwm1_enable` are read-only as in Linux.
+//! Navi48 sensors, power controls and the Linux amdgpu hwmon ABI
+//! (amdgpu_pm.c `hwmon_attributes`), on demand.
+//!
+//! Linux polls nothing here: a hwmon or sysfs read takes the pm lock, reads
+//! the metrics table through `smu_cmn_get_metrics_table`'s 1 ms cache and
+//! returns. This module does the same through the retained SMU owner. No
+//! task refreshes telemetry and nothing diffs successive samples: an idle
+//! system sends PMFW no sensor message. The software CTF check runs from the
+//! THM interrupt alone (`thermal`, `thermal_alert`), as
+//! `smu_swctf_delayed_work_handler` does; SMU14's interrupt handler has no
+//! throttling context (`smu_v14_0_irq_process`), so nothing reports one.
+//!
+//! Fan control stays automatic: smu_v14_0_2_ppt.c provides no fan-mode or
+//! PWM setters, so `pwm1`/`pwm1_enable` are read-only as in Linux.
 //! `power1_cap` is writable (amdgpu_hwmon_set_power_cap: microwatts to watts,
-//! checked against `power1_cap_{min,max}`). Factory workload controls below
+//! checked against `power1_cap_{min,max}`) and reads
+//! `smu->current_power_limit`, not PMFW. Factory workload controls below
 //! change only the selected heuristics and previously admitted sleep bits.
 use crate::amdgpu_smu_navi48 as smu;
-use crate::amdgpu_smu_navi48_telemetry::{Limits, Telemetry, CRIT_HYST_MILLI, THROTTLERS};
+use crate::amdgpu_smu_navi48_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use narf_filesystem::FsError;
@@ -75,22 +84,18 @@ async fn alert_delay<'a>(
     delay.await;
     lease
 }
-/// Decide only from a fresh reading. A known thermal-high IRQ is fail-safe
-/// if its confirmation cannot read the sensor; unavailable periodic data
-/// alone is not evidence of a trip and never clears a hot-episode latch.
+/// `smu_swctf_delayed_work_handler`, once per hot episode: the high-threshold
+/// interrupt armed at `limit` is confirmed by the hotspot read after the
+/// delay. It is fail-safe: a hotspot that cannot be read, or a board with no
+/// limit, is the emergency. A reading below the limit ends the episode.
 fn thermal_trip(
     notified: &core::sync::atomic::AtomicBool,
-    sample: Option<&Sample>,
-    irq_limit: Option<u16>,
+    hotspot_milli: Option<i32>,
+    limit: u16,
 ) -> bool {
-    let fresh = sample.and_then(|s| s.telemetry.as_ref().ok());
-    let limit = irq_limit
-        .or_else(|| sample.and_then(|s| s.limits).map(|l| l.software_shutdown_c))
-        .filter(|&l| l != 0);
-    let hot = match (fresh, limit) {
-        (Some(t), Some(limit)) => t.metrics.hotspot_milli / 1000 >= i32::from(limit),
-        _ if irq_limit.is_some() => true,
-        _ => return false,
+    let hot = match hotspot_milli {
+        Some(hotspot) if limit != 0 => hotspot / 1000 >= i32::from(limit),
+        _ => true,
     };
     if !hot {
         notified.store(false, Ordering::Release);
@@ -98,20 +103,21 @@ fn thermal_trip(
     }
     !notified.swap(true, Ordering::AcqRel)
 }
-/// Called inside the platform OWNER critical section that supplied sample.
-/// Stop/restart change GENERATION under that same owner: a stale sensor
-/// read can never request shutdown after a reset/PM successor is published.
+/// Called inside the platform OWNER critical section that supplied the
+/// reading. Stop/restart change GENERATION under that same owner: a stale
+/// sensor read can never request shutdown after a reset/PM successor is
+/// published.
 fn thermal_trip_if_current(
     owner: &AtomicU64,
     generation: u64,
     notified: &core::sync::atomic::AtomicBool,
-    sample: Option<&Sample>,
-    irq_limit: Option<u16>,
+    hotspot_milli: Option<i32>,
+    limit: u16,
 ) -> bool {
-    owner.load(Ordering::Acquire) == generation && thermal_trip(notified, sample, irq_limit)
+    owner.load(Ordering::Acquire) == generation && thermal_trip(notified, hotspot_milli, limit)
 }
-fn observe_thermal(generation: u64, sample: Option<&Sample>, irq_limit: Option<u16>) {
-    if thermal_trip_if_current(&GENERATION, generation, &HOT_NOTIFIED, sample, irq_limit) {
+fn observe_thermal(generation: u64, hotspot_milli: Option<i32>, limit: u16) {
+    if thermal_trip_if_current(&GENERATION, generation, &HOT_NOTIFIED, hotspot_milli, limit) {
         narf_power::orderly::hw_protection_shutdown(
             "RX 9000 GPU software critical temperature",
             FORCED_POWEROFF_MS,
@@ -119,7 +125,8 @@ fn observe_thermal(generation: u64, sample: Option<&Sample>, irq_limit: Option<u
     }
 }
 /// The retained thermal IRQ controller captured a high-threshold event.
-/// One task per owner waits 50 ms, then confirms under OWNER. No IRQ-safe
+/// One task per owner waits 50 ms, then confirms through the SMU lock
+/// alone, never the platform owner. No IRQ-safe
 /// lock is held while it waits or requests the orderly worker.
 pub(crate) fn thermal_alert(limit: u16) {
     let generation = GENERATION.load(Ordering::Acquire);
@@ -135,47 +142,96 @@ pub(crate) fn thermal_alert(limit: u16) {
         if GENERATION.load(Ordering::Acquire) != generation {
             return;
         }
-        crate::amdgpu_navi48_platform::power_sample_with(|sample| {
-            observe_thermal(generation, sample.as_ref().ok(), Some(limit));
+        // Linux reads AMDGPU_PP_SENSOR_HOTSPOT_TEMP: the metrics table
+        // through its cache.
+        crate::amdgpu_navi48_platform::read_metrics_with(|metrics| {
+            observe_thermal(generation, metrics.ok().map(|m| m.hotspot_milli), limit);
         })
         .await;
     });
 }
 
-/// Refresh period; also hwmon's natural update granularity.
-pub const POLL_MS: u64 = 1000;
-
-/// Last telemetry state, published to diagnostics and hwmon.
+/// What sensor reads and controls are answered from besides the hardware,
+/// for hwmon, sysfs and diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
-    /// Most recent successful sample; retained across a rejected refresh.
-    pub telemetry: Option<Telemetry>,
+    /// The metrics of the last read a reader asked for and when it was
+    /// answered (monotonic ns). Never refreshed on its own.
+    pub metrics: Option<(u64, Metrics)>,
     pub limits: Option<Limits>,
-    /// Every protection running after boot is still running in `telemetry`.
-    pub protected: bool,
+    /// `smu->current_power_limit`: PMFW's limit when the owner started
+    /// (`smu_late_init`), then the last accepted `power1_cap` write.
+    pub ppt_limit_w: Option<u32>,
     pub gfx_level: smu::GfxLevel,
     pub profile: smu::PowerProfile,
     pub coefficients: Option<smu::ProfileCoefficients>,
-    /// Error of the latest refresh, cleared by the next success.
+    /// Why reads and controls are refused without touching the hardware:
+    /// the owner was stopped for a reset or suspend.
     pub error: Option<smu::Error>,
-    pub samples: u64,
+    /// Metrics reads that reached the SMU owner since it started.
+    pub reads: u64,
 }
 
-/// One owner-serialized refresh, as returned by the platform.
+impl Snapshot {
+    /// The edge temperature of the last read, if a reader fetched one no
+    /// more than `max_age_ns` before `now_ns`.
+    pub(crate) fn edge_milli(&self, now_ns: u64, max_age_ns: u64) -> Option<i32> {
+        let (at, metrics) = self.metrics?;
+        let current = now_ns.checked_sub(at).is_some_and(|age| age <= max_age_ns);
+        (self.error.is_none() && current).then_some(metrics.edge_milli)
+    }
+}
+
+/// What a new owner starts from: its board limits, the control state the
+/// SMU owner booted with and PMFW's power limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sample {
-    pub telemetry: Result<Telemetry, smu::Error>,
+pub(crate) struct Seed {
     pub limits: Option<Limits>,
-    pub protected: bool,
     pub gfx_level: smu::GfxLevel,
     pub profile: smu::PowerProfile,
     pub coefficients: Option<smu::ProfileCoefficients>,
+    pub ppt_limit_w: Option<u32>,
+}
+impl Seed {
+    fn snapshot(self) -> Snapshot {
+        Snapshot {
+            metrics: None,
+            limits: self.limits,
+            ppt_limit_w: self.ppt_limit_w,
+            gfx_level: self.gfx_level,
+            profile: self.profile,
+            coefficients: self.coefficients,
+            error: None,
+            reads: 0,
+        }
+    }
 }
 
 static SNAPSHOT: IrqSafeSpinLock<Option<Snapshot>> = IrqSafeSpinLock::new(None);
 
 pub fn snapshot() -> Option<Snapshot> {
     *SNAPSHOT.lock()
+}
+
+/// Record what one SMU-lock-serialized metrics read returned. Called under
+/// the SMU lock, so records keep firmware acquisition order; a stopped
+/// owner's late answer is not recorded.
+pub(crate) fn note(metrics: &Result<Metrics, smu::Error>, now_ns: u64) {
+    let mut published = SNAPSHOT.lock();
+    let Some(snapshot) = published.as_mut().filter(|s| s.error.is_none()) else {
+        return;
+    };
+    snapshot.reads += 1;
+    if let Ok(metrics) = metrics {
+        snapshot.metrics = Some((now_ns, *metrics));
+    }
+}
+/// `smu_v14_0_set_power_limit`: `smu->current_power_limit = limit` once
+/// PMFW accepted it, while OWNER is retained.
+pub(crate) fn applied_power_cap(watts: u32) {
+    if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
+        snapshot.ppt_limit_w = Some(watts);
+    }
 }
 
 /// Serializes queued sysfs changes without holding an IRQ-safe lock.
@@ -205,7 +261,7 @@ pub fn level() -> &'static str {
     level_name(snapshot())
 }
 fn controls_live(snapshot: Option<Snapshot>) -> bool {
-    snapshot.is_some_and(|s| s.error.is_none_or(|e| matches!(e, smu::Error::Rejected(_))))
+    snapshot.is_some_and(|s| s.error.is_none())
 }
 /// Caller holds OWNER, excluding stop/restart and stale read publication.
 pub(crate) fn level_owner_current(generation: u64) -> bool {
@@ -259,139 +315,6 @@ pub fn request_level(text: &str) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Notable transitions between two snapshots, for the console.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Events {
-    /// Throttlers that started limiting since the previous sample.
-    pub started: u32,
-    /// Throttlers that stopped limiting.
-    pub stopped: u32,
-    pub protection_lost: bool,
-    /// Hotspot reached `software_shutdown_temp` (Linux would power off).
-    pub software_shutdown: bool,
-    /// The first failed refresh after a success (or at start).
-    pub failed: Option<smu::Error>,
-}
-
-/// Fold one refresh into the published state.
-pub(crate) fn update(previous: Option<Snapshot>, sample: Sample) -> (Snapshot, Events) {
-    let mut events = Events::default();
-    let old = previous.and_then(|p| p.telemetry);
-    let telemetry = sample.telemetry.ok().or(old);
-    let error = sample.telemetry.err();
-    // A failed refresh proves nothing new about protection; keep the last.
-    let protected = match sample.telemetry {
-        Ok(_) => sample.protected,
-        Err(_) => previous.is_some_and(|p| p.protected),
-    };
-    if let (Ok(new), Some(limits)) = (sample.telemetry, sample.limits) {
-        let was = old.is_some_and(|t| limits.software_shutdown(&t.metrics));
-        events.software_shutdown = limits.software_shutdown(&new.metrics) && !was;
-    }
-    if let Ok(new) = sample.telemetry {
-        let before = old.map_or(0, |t| t.metrics.throttlers);
-        events.started = new.metrics.throttlers & !before;
-        events.stopped = before & !new.metrics.throttlers;
-        events.protection_lost =
-            !sample.protected && previous.is_none_or(|p| p.protected || p.telemetry.is_none());
-    }
-    if error.is_some() && previous.is_none_or(|p| p.error.is_none()) {
-        events.failed = error;
-    }
-    let snapshot = Snapshot {
-        telemetry,
-        limits: sample.limits,
-        protected,
-        gfx_level: sample.gfx_level,
-        profile: sample.profile,
-        coefficients: sample.coefficients,
-        error,
-        samples: previous.map_or(0, |p| p.samples) + u64::from(error.is_none()),
-    };
-    (snapshot, events)
-}
-
-fn throttler_names(mask: u32) -> String {
-    let names: Vec<&str> = THROTTLERS
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| mask & (1 << i) != 0)
-        .map(|(_, n)| *n)
-        .collect();
-    names.join(",")
-}
-
-fn report(snapshot: &Snapshot, events: Events) {
-    use core::fmt::Write;
-    let mut w = narf_console::Writer;
-    if events.started != 0 {
-        let _ = writeln!(
-            w,
-            "amdgpu: navi48 PMFW throttling: {}",
-            throttler_names(events.started)
-        );
-    }
-    if events.stopped != 0 {
-        let _ = writeln!(
-            w,
-            "amdgpu: navi48 PMFW throttling ended: {}",
-            throttler_names(events.stopped)
-        );
-    }
-    if events.protection_lost {
-        let enabled = snapshot.telemetry.map_or(0, |t| t.enabled);
-        let _ = writeln!(
-            w,
-            "amdgpu: navi48 PMFW protection feature stopped (running {enabled:#x})"
-        );
-    }
-    if events.software_shutdown {
-        // The fresh sample already requested the orderly protection worker
-        // under OWNER. Keep console evidence separate from that decision.
-        let hotspot = snapshot.telemetry.map_or(0, |t| t.metrics.hotspot_milli);
-        let _ = writeln!(
-            w,
-            "amdgpu: navi48 EMERGENCY: hotspot {} mC at software shutdown temperature",
-            hotspot
-        );
-    }
-    if let Some(error) = events.failed {
-        let _ = writeln!(w, "amdgpu: navi48 PMFW telemetry failed: {error:?}");
-    }
-}
-
-/// Poll until a terminal SMU failure. Each refresh holds the platform owner
-/// only for its mailbox commands.
-async fn monitor(generation: u64) {
-    loop {
-        if GENERATION.load(Ordering::Acquire) != generation {
-            return;
-        }
-        let published = crate::amdgpu_navi48_platform::power_sample_with(|result| {
-            let sample = result.ok()?;
-            if GENERATION.load(Ordering::Acquire) != generation {
-                return None;
-            }
-            observe_thermal(generation, Some(&sample), None);
-            let terminal =
-                matches!(sample.telemetry, Err(e) if !matches!(e, smu::Error::Rejected(_)));
-            let mut published = SNAPSHOT.lock();
-            let (snapshot, events) = update(*published, sample);
-            *published = Some(snapshot);
-            Some((snapshot, events, terminal))
-        })
-        .await;
-        let Some((snapshot, events, terminal)) = published else {
-            return;
-        };
-        report(&snapshot, events);
-        if terminal {
-            return;
-        }
-        narf_time::SleepUntil::new(narf_time::Deadline::after_ms(POLL_MS).as_instant()).await;
-    }
-}
-
 /// Linux amdgpu hwmon attribute names, filtered as `hwmon_attributes_visible`
 /// does for a fan-equipped (or fanless) SMU14.0.2 dGPU (no RPM setters).
 pub(crate) fn attributes(fan: bool) -> Vec<&'static str> {
@@ -419,8 +342,8 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     }
     let watts = power_cap_request(snapshot().and_then(|s| s.limits), bytes)?;
     // sysfs stores run in a syscall; the SMU exchange needs the async
-    // platform owner, so apply on the executor and report through the next
-    // telemetry sample (power1_cap reads PMFW's GetPptLimit).
+    // platform owner, so apply on the executor. power1_cap reads the
+    // accepted limit (`smu->current_power_limit`) once PMFW took it.
     narf_scheduler::spawn(async move {
         if let Err(e) = crate::amdgpu_navi48_platform::set_power_cap(watts).await {
             use core::fmt::Write as _;
@@ -433,10 +356,58 @@ fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
     Ok(())
 }
 
-fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
-    let t = snapshot.and_then(|s| s.telemetry);
-    let l = snapshot.and_then(|s| s.limits);
-    let m = t.map(|t| t.metrics);
+/// Where a metrics read is answered: the retained SMU owner in production.
+pub(crate) trait Source {
+    async fn metrics(&mut self) -> Result<Metrics, smu::Error>;
+}
+
+/// Linux `amdgpu_pm_get_access_if_active`: a suspended or resetting device
+/// answers with its error and is not woken or waited for.
+fn gate(state: Option<&Snapshot>) -> Result<(), smu::Error> {
+    match state {
+        None => Err(smu::Error::Busy),
+        Some(state) => state.error.map_or(Ok(()), Err),
+    }
+}
+
+/// One metrics read for a sysfs reader.
+pub(crate) async fn read_metrics() -> Result<Metrics, smu::Error> {
+    gate(snapshot().as_ref())?;
+    crate::amdgpu_navi48_platform::read_metrics_with(|metrics| metrics).await
+}
+
+struct Owner;
+impl Source for Owner {
+    async fn metrics(&mut self) -> Result<Metrics, smu::Error> {
+        read_metrics().await
+    }
+}
+
+/// Whether a hwmon attribute is a metrics-table field: every measurement
+/// is, on SMU14 (`smu_v14_0_2_read_sensor`, `smu_v14_0_2_get_fan_speed_pwm`
+/// and `_rpm`). Labels and board limits need no hardware, and `power1_cap`
+/// is `smu->current_power_limit` (`smu_get_power_limit` asks PMFW only for
+/// the MP1 versions it lists; 14.0.x is not one).
+pub(crate) fn measured(name: &str) -> bool {
+    matches!(
+        name,
+        "temp1_input"
+            | "temp2_input"
+            | "temp3_input"
+            | "pwm1"
+            | "fan1_input"
+            | "fan1_target"
+            | "in0_input"
+            | "in1_input"
+            | "power1_average"
+            | "power1_input"
+            | "freq1_input"
+            | "freq2_input"
+    )
+}
+
+fn reading(state: Option<&Snapshot>, m: Option<Metrics>) -> crate::amdgpu_hwmon::Reading {
+    let l = state.and_then(|s| s.limits);
     crate::amdgpu_hwmon::Reading {
         temp: [
             m.map(|m| m.edge_milli),
@@ -461,7 +432,9 @@ fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
         vddsoc_mv: m.and_then(|m| m.vddsoc_mv),
         power_average_w: m.map(|m| m.socket_power_w.into()),
         power_input_w: m.and_then(|m| crate::amdgpu_info_stats::latest_power_w(m.socket_power_w)),
-        power_cap_w: t.map(|t| t.ppt_limit_w),
+        power_cap_w: state
+            .and_then(|s| s.ppt_limit_w)
+            .or(l.map(|l| l.ppt_default_w.into())),
         power_cap_default_w: l.map(|l| l.ppt_default_w.into()),
         power_cap_min_w: l.map(|l| l.ppt_min_w),
         power_cap_max_w: l.map(|l| l.ppt_max_w),
@@ -471,74 +444,66 @@ fn reading(snapshot: Option<&Snapshot>) -> crate::amdgpu_hwmon::Reading {
     }
 }
 
-/// One attribute's sysfs text. Values needing telemetry or board limits read
-/// empty (an error to lm-sensors) until available, never as a fake zero.
-pub(crate) fn show(snapshot: Option<&Snapshot>, name: &str) -> String {
-    crate::amdgpu_hwmon::show(&reading(snapshot), name)
+/// One attribute's sysfs text. Labels, board limits and `power1_cap` come
+/// from `state` alone; a measurement is one `source` read of the metrics
+/// table, and its failure is the read's error (Linux returns the getter's
+/// errno).
+pub(crate) async fn show(
+    source: &mut impl Source,
+    state: Option<&Snapshot>,
+    name: &str,
+) -> Result<String, FsError> {
+    let metrics = if measured(name) {
+        Some(
+            source
+                .metrics()
+                .await
+                .map_err(crate::amdgpu_info_stats::smu14_error)?,
+        )
+    } else {
+        None
+    };
+    Ok(crate::amdgpu_hwmon::show(&reading(state, metrics), name))
 }
 
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`.
 pub(crate) fn publish(limits: Option<Limits>) {
     crate::amdgpu_hwmon::publish_writable(
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
-        |name| show(snapshot().as_ref(), name),
+        |name| narf_filesystem::wait_sync(show(&mut Owner, snapshot().as_ref(), name)),
         &["power1_cap"],
         store,
     );
 }
 
-/// Seed limits, publish hwmon and start the monitor. Call once, after the
-/// retained boot succeeded.
-pub(crate) fn start(limits: Option<Limits>, gfx_level: smu::GfxLevel, profile: smu::PowerProfile) {
+/// Seed the owner's state and publish hwmon. Call once, after the retained
+/// boot succeeded. Nothing is spawned: sensors are read when asked for.
+pub(crate) fn start(seed: Seed) {
     {
         let mut published = SNAPSHOT.lock();
         if published.is_some() {
             return;
         }
-        *published = Some(Snapshot {
-            telemetry: None,
-            limits,
-            protected: false,
-            gfx_level,
-            profile,
-            coefficients: None,
-            error: None,
-            samples: 0,
-        });
+        *published = Some(seed.snapshot());
     }
-    publish(limits);
-    narf_scheduler::spawn(monitor(GENERATION.load(Ordering::Acquire)));
+    publish(seed.limits);
 }
 
-/// Stop the old telemetry producer before reset, including one that already
-/// sampled and is waiting to publish. Recovery creates exactly one successor.
+/// Refuse reads and controls before reset or suspend (Linux -EBUSY from
+/// `amdgpu_pm_dev_state_check`), and fence a thermal confirmation already
+/// waiting on the old owner. Recovery creates exactly one successor.
 pub(crate) fn stop() {
     GENERATION.fetch_add(1, Ordering::AcqRel);
     ALERTS.cancel();
     if let Some(snapshot) = SNAPSHOT.lock().as_mut() {
-        snapshot.protected = false;
-        snapshot.error = Some(smu::Error::DeviceGone);
+        snapshot.error = Some(smu::Error::Busy);
     }
 }
-pub(crate) fn restart(
-    limits: Option<Limits>,
-    gfx_level: smu::GfxLevel,
-    profile: smu::PowerProfile,
-) {
-    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+pub(crate) fn restart(seed: Seed) {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
     ALERTS.cancel();
-    *SNAPSHOT.lock() = Some(Snapshot {
-        telemetry: None,
-        limits,
-        protected: false,
-        gfx_level,
-        profile,
-        coefficients: None,
-        error: None,
-        samples: 0,
-    });
     // The original boot already published hwmon; do not register a second node.
-    narf_scheduler::spawn(monitor(generation));
+    *SNAPSHOT.lock() = Some(seed.snapshot());
 }
 
 #[cfg(feature = "kernel-test")]

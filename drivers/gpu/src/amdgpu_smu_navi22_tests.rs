@@ -135,8 +135,13 @@ struct Fake {
     fw_reads: usize,
     /// Feature bits PMFW refuses to change.
     sticky: u64,
+    /// The monotonic clock the metrics cache reads.
+    now_ns: u64,
 }
 impl Io for Fake {
+    fn now_ns(&self) -> u64 {
+        self.now_ns
+    }
     fn write_table(
         &mut self,
         _memory: &crate::amdgpu_vram::Reservation,
@@ -350,6 +355,7 @@ fn engine() -> Engine<Fake> {
             fw_not_ready: 0,
             fw_reads: 0,
             sticky: 0,
+            now_ns: 0,
         },
         authority: Cap::bootstrap(),
         state: State::Prepared,
@@ -361,6 +367,8 @@ fn engine() -> Engine<Fake> {
         protection: None,
         scpm: false,
         gating_allowed: 0,
+        metrics: None,
+        pstates: None,
     }
 }
 fn run<T>(future: impl Future<Output = T>) -> T {
@@ -1141,6 +1149,7 @@ kernel_test_in!(
 );
 
 fn rdna2_pstates_use_profile_clocks_and_live_dpm_endpoints() -> TestResult {
+    const DPM: u64 = (1 << 1) | (1 << 3); // FEATURE_DPM_GFXCLK | FEATURE_DPM_UCLK
     for (profile, gfx, memory) in [
         (&crate::amdgpu_rdna2::NAVI21, 1825, 1000),
         (&crate::amdgpu_rdna2::NAVI22, 1825, 1000),
@@ -1149,7 +1158,7 @@ fn rdna2_pstates_use_profile_clocks_and_live_dpm_endpoints() -> TestResult {
     ] {
         let (mut e, _pool) = powered_engine(0x413f00);
         e.profile = profile;
-        e.io.running |= (1 << 1) | (1 << 3);
+        e.io.running |= DPM;
         let before = e.io.writes.len();
         let p = run(e.read_pstates(None, None)).unwrap();
         assert_eq!(
@@ -1167,7 +1176,18 @@ fn rdna2_pstates_use_profile_clocks_and_live_dpm_endpoints() -> TestResult {
                 (DPM_FREQ_BY_INDEX, 0x20001),
             ]
         );
-        e.io.running &= !(1 << 3);
+        // `smu->pstate_table` is populated once: a later reader of the
+        // stable/peak sensors asks PMFW nothing.
+        let before = e.io.writes.len();
+        e.io.running &= !DPM;
+        assert_eq!(run(e.read_pstates(Some(600), Some(900))), Ok(p));
+        assert_eq!(e.io.writes.len(), before);
+        assert_eq!(e.state, State::PowerReady);
+
+        // UCLK DPM off: the boot memory clock, and no UCLK level query.
+        let (mut e, _pool) = powered_engine(0x413f00);
+        e.profile = profile;
+        e.io.running = (e.io.running | DPM) & !(1 << 3);
         let before = e.io.writes.len();
         assert_eq!(
             run(e.read_pstates(None, Some(900))).unwrap().memory_peak,
@@ -1176,11 +1196,15 @@ fn rdna2_pstates_use_profile_clocks_and_live_dpm_endpoints() -> TestResult {
         assert!(!commands(&e.io.writes[before..])
             .iter()
             .any(|&(msg, arg)| msg == DPM_FREQ_BY_INDEX && arg >> 16 == 2));
-        e.io.running &= !(1 << 1);
+
+        // Both off: boot clocks, and without them nothing is published.
+        let (mut e, _pool) = powered_engine(0x413f00);
+        e.profile = profile;
+        e.io.running &= !DPM;
+        assert_eq!(run(e.read_pstates(None, None)), Err(Error::Invalid));
+        assert_eq!(e.state, State::PowerReady);
         let p = run(e.read_pstates(Some(600), Some(900))).unwrap();
         assert_eq!((p.gfx_peak, p.memory_peak), (600, 900));
-        assert_eq!(e.state, State::PowerReady);
-        assert_eq!(run(e.read_pstates(None, None)), Err(Error::Invalid));
         assert_eq!(e.state, State::PowerReady);
     }
     TestResult::Pass
@@ -1240,45 +1264,93 @@ fn commands(writes: &[(u32, u32)]) -> Vec<(u32, u32)> {
         .collect()
 }
 
-fn smu_navi22_telemetry_transfers_metrics_through_retained_buffer() -> TestResult {
+fn sensor_metrics(engine: &mut Engine<Fake>) -> Result<Metrics, Error> {
+    run(engine.read_sensor(Sensor::Metrics)).map(|value| match value {
+        Value::Metrics(metrics) => metrics,
+        other => panic!("metrics read returned {other:?}"),
+    })
+}
+
+/// Nothing asks PMFW for sensors until a reader does; a read then fetches a
+/// fresh metrics table, and readers inside `smu_cmn_get_metrics_table`'s
+/// 1 ms window share it.
+fn smu_navi22_sensors_are_read_on_demand_through_the_metrics_cache() -> TestResult {
     let (mut engine, _pool) = powered_engine(0x413f00);
-    let t = match run(engine.read_telemetry()) {
-        Ok(t) => t,
-        Err(_) => return TestResult::Fail("telemetry refresh failed"),
+    if !commands(&engine.io.writes).is_empty() || engine.io.flushes != 0 {
+        return TestResult::Fail("sensor traffic without a reader");
+    }
+    engine.io.now_ns = 31_000_000_000;
+    let m = match sensor_metrics(&mut engine) {
+        Ok(m) => m,
+        Err(_) => return TestResult::Fail("metrics read failed"),
     };
-    if commands(&engine.io.writes)
-        != [
-            (TRANSFER_TO_DRIVER, METRICS_TABLE),
-            (RUNNING_LOW, 0),
-            (RUNNING_HIGH, 0),
-            (GET_PPT_LIMIT, 0),
-        ]
-    {
-        return TestResult::Fail("smu_cmn_get_metrics_table / GetPptLimit order");
+    // One table transfer and nothing else: no feature mask, no PPT query.
+    if commands(&engine.io.writes) != [(TRANSFER_TO_DRIVER, METRICS_TABLE)] {
+        return TestResult::Fail("smu_cmn_get_metrics_table is one message");
     }
     if engine.io.flushes != 1 || engine.io.invalidates != 1 {
         return TestResult::Fail("HDP flush before / invalidate after the transfer");
     }
-    if t.layout != Layout::V2
-        || t.metrics.hotspot_milli != 63_000
-        || t.metrics.fan_rpm != 1350
-        || t.ppt_limit_w != 186
-        || t.vddgfx_mv != 1150
-        || t.metrics.vddsoc_mv != Some(1000)
-        || t.fan_pwm != Some(128)
+    if m.hotspot_milli != 63_000
+        || m.fan_rpm != 1350
+        || m.vddsoc_mv != Some(1000)
         || engine.state != State::PowerReady
-        || !engine.protected(t.enabled)
-        || engine.protected(t.enabled & !(1 << 31))
     {
-        return TestResult::Fail("decoded telemetry / protection / state");
+        return TestResult::Fail("decoded metrics / state");
+    }
+    // PMFW's table moves on; readers inside the window get the cached one
+    // and the mailbox, the transfer buffer and HDP are left alone.
+    engine.io.metrics[76..78].copy_from_slice(&70u16.to_le_bytes());
+    for age in [0, 1, METRICS_CACHE_NS / 2, METRICS_CACHE_NS] {
+        engine.io.now_ns = 31_000_000_000 + age;
+        if sensor_metrics(&mut engine).map(|m| m.hotspot_milli) != Ok(63_000) {
+            return TestResult::Fail("read inside the cache window");
+        }
+    }
+    if commands(&engine.io.writes).len() != 1
+        || engine.io.flushes != 1
+        || engine.io.invalidates != 1
+    {
+        return TestResult::Fail("cached read reached PMFW");
+    }
+    // The first reader past the window fetches a fresh table, once.
+    engine.io.now_ns = 31_000_000_000 + METRICS_CACHE_NS + 1;
+    if sensor_metrics(&mut engine).map(|m| m.hotspot_milli) != Ok(70_000)
+        || sensor_metrics(&mut engine).map(|m| m.hotspot_milli) != Ok(70_000)
+        || commands(&engine.io.writes)
+            != [
+                (TRANSFER_TO_DRIVER, METRICS_TABLE),
+                (TRANSFER_TO_DRIVER, METRICS_TABLE),
+            ]
+    {
+        return TestResult::Fail("stale table served or fetched twice");
+    }
+    // Register sensors (`smu_v11_0_get_gfx_vdd`,
+    // `smu_v11_0_get_fan_speed_pwm`) send no message.
+    let writes = engine.io.writes.len();
+    if run(engine.read_sensor(Sensor::Vddgfx)) != Ok(Value::Vddgfx(1150))
+        || run(engine.read_sensor(Sensor::FanPwm)) != Ok(Value::FanPwm(Some(128)))
+        || engine.io.writes.len() != writes
+        || engine.state != State::PowerReady
+    {
+        return TestResult::Fail("register sensors");
+    }
+    // `power1_cap`: Linux asks PMFW each time (`smu_get_power_limit`).
+    if run(engine.read_sensor(Sensor::PowerLimit)) != Ok(Value::PowerLimit(186))
+        || commands(&engine.io.writes[writes..])
+            != [(RUNNING_LOW, 0), (RUNNING_HIGH, 0), (GET_PPT_LIMIT, 0)]
+        || engine.state != State::PowerReady
+    {
+        return TestResult::Fail("sienna_cichlid_get_power_limit");
+    }
+    if !engine.protected(engine.io.running) || engine.protected(engine.io.running & !(1 << 31)) {
+        return TestResult::Fail("protection mask");
     }
     // Old PMFW: V1 layout. PPT not running: the table's AC limit, no query.
     let (mut engine, _pool) = powered_engine(0x412c00);
     engine.io.running &= !(1 << 24);
-    let t = run(engine.read_telemetry()).unwrap();
-    if t.layout != Layout::V1
-        || t.metrics.fan_rpm != 900
-        || t.ppt_limit_w != 203
+    if sensor_metrics(&mut engine).map(|m| m.fan_rpm) != Ok(900)
+        || run(engine.read_sensor(Sensor::PowerLimit)) != Ok(Value::PowerLimit(203))
         || commands(&engine.io.writes).contains(&(GET_PPT_LIMIT, 0))
     {
         return TestResult::Fail("V1 PMFW / PPT fallback");
@@ -1286,7 +1358,7 @@ fn smu_navi22_telemetry_transfers_metrics_through_retained_buffer() -> TestResul
     // A rejected PPT query falls back as in sienna_cichlid_get_power_limit.
     let (mut engine, _pool) = powered_engine(0x413f00);
     engine.io.reject = Some((GET_PPT_LIMIT, 0xfe));
-    if run(engine.read_telemetry()).map(|t| t.ppt_limit_w) != Ok(203)
+    if run(engine.read_sensor(Sensor::PowerLimit)) != Ok(Value::PowerLimit(203))
         || engine.state != State::PowerReady
     {
         return TestResult::Fail("rejected GetPptLimit");
@@ -1295,67 +1367,94 @@ fn smu_navi22_telemetry_transfers_metrics_through_retained_buffer() -> TestResul
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
-    smu_navi22_telemetry_transfers_metrics_through_retained_buffer
+    smu_navi22_sensors_are_read_on_demand_through_the_metrics_cache
 );
 
-fn smu_navi22_telemetry_rejection_cancellation_and_removal() -> TestResult {
+fn smu_navi22_sensor_rejection_cancellation_and_removal() -> TestResult {
     let mut engine = ready_engine();
-    if run(engine.read_telemetry()) != Err(Error::Invalid) {
-        return TestResult::Fail("telemetry before the board table");
+    for sensor in [
+        Sensor::Metrics,
+        Sensor::FanPwm,
+        Sensor::Vddgfx,
+        Sensor::PowerLimit,
+    ] {
+        if run(engine.read_sensor(sensor)) != Err(Error::Invalid) {
+            return TestResult::Fail("sensor before the board table");
+        }
     }
-    // Rejected transfer: idle mailbox, reusable owner.
+    if !engine.io.writes.is_empty() {
+        return TestResult::Fail("refused sensor read reached PMFW");
+    }
+    // Rejected transfer: idle mailbox, reusable owner, nothing cached.
     let (mut engine, _pool) = powered_engine(0x413f00);
     engine.io.reject = Some((TRANSFER_TO_DRIVER, 0xff));
-    if run(engine.read_telemetry()) != Err(Error::Rejected(0xff))
+    if sensor_metrics(&mut engine) != Err(Error::Rejected(0xff))
         || engine.state != State::PowerReady
     {
         return TestResult::Fail("rejection made the owner unusable");
     }
     engine.io.reject = None;
-    if run(engine.read_telemetry()).is_err() {
+    if sensor_metrics(&mut engine).map(|m| m.hotspot_milli) != Ok(63_000) {
         return TestResult::Fail("owner not reusable after rejection");
     }
     // Cancellation retains Runtime, even if a reply appears later.
     let (mut engine, _pool) = powered_engine(0x413f00);
     engine.io.stall = Some(TRANSFER_TO_DRIVER);
     {
-        let mut future = core::pin::pin!(engine.read_telemetry());
+        let mut future = core::pin::pin!(engine.read_sensor(Sensor::Metrics));
         let mut cx = Context::from_waker(Waker::noop());
         if future.as_mut().poll(&mut cx).is_ready() {
             return TestResult::Fail("stalled transfer completed");
         }
     }
     engine.io.response = 1;
-    if engine.state != State::Runtime || run(engine.read_telemetry()) != Err(Error::Busy) {
-        return TestResult::Fail("cancelled refresh replayable");
+    if engine.state != State::Runtime || sensor_metrics(&mut engine) != Err(Error::Busy) {
+        return TestResult::Fail("cancelled read replayable");
     }
-    // A removed device (all-ones sensors) is terminal.
+    // A removed device (all-ones registers) is terminal, also for a reader
+    // still inside the metrics cache window.
     let (mut engine, _pool) = powered_engine(0x413f00);
+    if sensor_metrics(&mut engine).is_err() {
+        return TestResult::Fail("metrics before removal");
+    }
     engine.io.smuio_vid = u32::MAX;
-    if run(engine.read_telemetry()) != Err(Error::DeviceGone) || engine.state != State::Failed {
+    if run(engine.read_sensor(Sensor::Vddgfx)) != Err(Error::DeviceGone)
+        || engine.state != State::Failed
+        || sensor_metrics(&mut engine) != Err(Error::DeviceGone)
+    {
         return TestResult::Fail("device loss accepted");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
-    smu_navi22_telemetry_rejection_cancellation_and_removal
+    smu_navi22_sensor_rejection_cancellation_and_removal
 );
 
 fn smu_navi22_late_telemetry_reply_requires_a_fresh_transfer() -> TestResult {
-    for (message, reply, resume) in [
-        (TRANSFER_TO_DRIVER, 1, State::PowerReady),
-        (GET_PPT_LIMIT, 0xfd, State::DisplayPowerReady),
+    for (message, sensor, reply, resume) in [
+        (TRANSFER_TO_DRIVER, Sensor::Metrics, 1, State::PowerReady),
+        (
+            GET_PPT_LIMIT,
+            Sensor::PowerLimit,
+            0xfd,
+            State::DisplayPowerReady,
+        ),
     ] {
         let (mut engine, _pool) = powered_engine(0x413f00);
         engine.state = resume;
         engine.io.stall = Some(message);
-        assert_eq!(run(engine.read_telemetry()), Err(Error::TelemetryPending));
+        assert_eq!(
+            run(engine.read_sensor(sensor)),
+            Err(Error::TelemetryPending)
+        );
         let writes = engine.io.writes.len();
         let reads = engine.io.reads;
+        let flushes = engine.io.flushes;
         let invalidates = engine.io.invalidates;
         engine.io.buffer.fill(0xab);
-        assert_eq!(run(engine.read_telemetry()), Err(Error::TelemetryPending));
+        // Every mailbox user waits for the late reply, readers included.
+        assert_eq!(sensor_metrics(&mut engine), Err(Error::TelemetryPending));
         assert_eq!(
             run(engine.set_gfx_level(GfxLevel::Auto)),
             Err(Error::TelemetryPending)
@@ -1370,7 +1469,7 @@ fn smu_navi22_late_telemetry_reply_requires_a_fresh_transfer() -> TestResult {
         );
         assert_eq!(engine.io.reads - reads, 4);
         assert_eq!(engine.io.writes.len(), writes);
-        assert_eq!(engine.io.flushes, 1);
+        assert_eq!(engine.io.flushes, flushes);
         assert_eq!(engine.io.invalidates, invalidates);
         assert!(engine.io.buffer.iter().all(|byte| *byte == 0xab));
 
@@ -1378,19 +1477,14 @@ fn smu_navi22_late_telemetry_reply_requires_a_fresh_transfer() -> TestResult {
         engine.io.stall = None;
         engine.io.metrics[76..78].copy_from_slice(&72u16.to_le_bytes());
         assert_eq!(
-            run(engine.read_telemetry()).unwrap().metrics.hotspot_milli,
-            72_000
+            sensor_metrics(&mut engine).map(|m| m.hotspot_milli),
+            Ok(72_000)
         );
         assert_eq!(
             commands(&engine.io.writes[writes..]),
-            [
-                (TRANSFER_TO_DRIVER, METRICS_TABLE),
-                (RUNNING_LOW, 0),
-                (RUNNING_HIGH, 0),
-                (GET_PPT_LIMIT, 0)
-            ]
+            [(TRANSFER_TO_DRIVER, METRICS_TABLE)]
         );
-        assert_eq!(engine.io.flushes, 2);
+        assert_eq!(engine.io.flushes, flushes + 1);
         assert_eq!(engine.io.invalidates, invalidates + 1);
         assert_eq!(engine.state, resume);
     }
@@ -1409,16 +1503,16 @@ fn smu_navi22_invalid_reply_and_mutating_timeout_stop_submission() -> TestResult
     ] {
         let (mut engine, _pool) = powered_engine(0x413f00);
         engine.io.stall = Some(TRANSFER_TO_DRIVER);
-        assert_eq!(run(engine.read_telemetry()), Err(Error::TelemetryPending));
+        assert_eq!(sensor_metrics(&mut engine), Err(Error::TelemetryPending));
         let writes = engine.io.writes.len();
         engine.io.response = response;
         if error == Error::Revoked {
             engine.authority.revoke();
         }
-        assert_eq!(run(engine.read_telemetry()), Err(error));
+        assert_eq!(sensor_metrics(&mut engine), Err(error));
         assert_eq!(engine.state, State::Failed);
         engine.io.response = 1;
-        assert_eq!(run(engine.read_telemetry()), Err(error));
+        assert_eq!(sensor_metrics(&mut engine), Err(error));
         assert_eq!(engine.io.writes.len(), writes);
         assert_eq!(engine.io.flushes, 1);
     }
@@ -1430,7 +1524,7 @@ fn smu_navi22_invalid_reply_and_mutating_timeout_stop_submission() -> TestResult
     );
     let writes = engine.io.writes.len();
     engine.io.response = 1;
-    assert_eq!(run(engine.read_telemetry()), Err(Error::Timeout));
+    assert_eq!(sensor_metrics(&mut engine), Err(Error::Timeout));
     assert_eq!(engine.io.writes.len(), writes);
     assert_eq!(engine.io.flushes, 0);
     TestResult::Pass
@@ -1806,12 +1900,12 @@ fn rdna2_runtime_banks_metrics_and_thermal_alerts() -> TestResult {
         let pcie = if layout == Layout::V3 { 152 } else { 150 };
         e.io.metrics[pcie] = 3;
         e.io.metrics[pcie + 1] = 8;
-        let t = run(e.read_telemetry()).unwrap();
-        if t.layout != layout
-            || t.metrics.fan_rpm != 1350
-            || t.metrics.pcie_rate != 3
-            || t.metrics.pcie_width != 8
-            || t.metrics.vddsoc_mv != Some(1000)
+        let m = sensor_metrics(&mut e).unwrap();
+        if Layout::for_profile(profile, version) != layout
+            || m.fan_rpm != 1350
+            || m.pcie_rate != 3
+            || m.pcie_width != 8
+            || m.vddsoc_mv != Some(1000)
             || !run(e.enable_thermal_alert()).unwrap().armed
         {
             return TestResult::Fail("family telemetry/thermal alert");

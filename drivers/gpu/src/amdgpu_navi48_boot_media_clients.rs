@@ -139,14 +139,17 @@ impl ColdBoot {
             unsafe { hw.retire_client_jpeg().await }?;
         }
         let vcn = hw.vcn.as_mut().ok_or(Error::Invalid)?;
-        let smu = hw.smu.as_mut().ok_or(Error::Invalid)?;
         // SAFETY: all publishers are excluded and pending resources remain
         // retained. Failure to drain/idle requires whole-device recovery.
         unsafe { vcn.stop().await }.map_err(Error::Vcn)?;
-        // SAFETY: VCPU/LMI retirement precedes static domain power-down.
-        hw.power = Some(unsafe { smu.set_vcn_power(false).await }.map_err(Error::Smu)?);
-        // SAFETY: exclusive static media owner, no concurrent PM transition.
-        let power = unsafe { smu.set_vcn_power(true).await }.map_err(Error::Smu)?;
+        let power = {
+            let mut slot = smu::lock().await;
+            let smu = slot.as_mut().ok_or(Error::Invalid)?;
+            // SAFETY: VCPU/LMI retirement precedes static domain power-down.
+            hw.power = Some(unsafe { smu.set_vcn_power(false).await }.map_err(Error::Smu)?);
+            // SAFETY: exclusive static media owner, no concurrent PM transition.
+            unsafe { smu.set_vcn_power(true).await }.map_err(Error::Smu)?
+        };
         hw.power = Some(power);
         let firmware = hw.psp.as_ref().ok_or(Error::Invalid)?.media_firmware();
         // SAFETY: retained PSP TMR/GMC, power and backing on the same GPU.

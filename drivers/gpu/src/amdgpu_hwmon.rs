@@ -5,9 +5,12 @@
 //! Generic amdgpu hwmon class device, shared by the discrete SMU owners
 //! (Navi48 SMU14, Navi22 SMU11). Attribute names, labels and units follow
 //! Linux amdgpu_pm.c (`hwmon_attributes`, `hwmon_attributes_visible` for a
-//! SOC15 dGPU, and the `amdgpu_hwmon_show_*` scaling). Each generation maps
-//! its last telemetry sample to a [`Reading`]; fan control stays automatic,
-//! so every attribute here is read-only.
+//! SOC15 dGPU, and the `amdgpu_hwmon_show_*` scaling). Each attribute is
+//! rendered when it is read: its generation fetches what that attribute
+//! needs from the SMU owner (as `amdgpu_hwmon_show_*` call
+//! `amdgpu_dpm_read_sensor`) and maps it to a [`Reading`]. Nothing here
+//! keeps a periodically refreshed sample. Fan control stays automatic, so
+//! every fan attribute is read-only.
 use alloc::{format, string::String, vec::Vec};
 
 /// One snapshot in hwmon units' sources. `None` reads as an empty attribute
@@ -185,20 +188,28 @@ fn register_node() -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> 
     Some(node)
 }
 
-/// Publish a hwmon device with selected writable attributes.
+/// Publish a hwmon device with selected writable attributes. A failed
+/// read is its errno, whether or not the attribute is writable: the
+/// fallible writable helper carries the show error to the reader instead
+/// of rendering an empty string.
 pub(crate) fn publish_writable(
     names: Vec<&'static str>,
-    show: fn(&'static str) -> String,
+    show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
     writable: &[&'static str],
     store: fn(&'static str, &[u8]) -> Result<(), narf_filesystem::FsError>,
 ) {
-    use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_writable_attr};
+    use narf_filesystem::sysfs::{kobject_add_fallible_attr, kobject_add_fallible_writable_attr};
     let Some(node) = register_node() else { return };
     for name in names {
         if writable.contains(&name) {
-            kobject_add_writable_attr(&node, name, move || show(name), move |b| store(name, b));
+            kobject_add_fallible_writable_attr(
+                &node,
+                name,
+                move || show(name),
+                move |b| store(name, b),
+            );
         } else {
-            kobject_add_attr(&node, name, move || show(name));
+            kobject_add_fallible_attr(&node, name, move || show(name));
         }
     }
 }

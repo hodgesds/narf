@@ -355,20 +355,33 @@ impl Limits {
     }
 }
 
-/// One serialized telemetry refresh from the retained SMU owner.
+/// What one sensor read asks of the retained SMU owner: the PMFW traffic
+/// Linux's getter for the same attribute issues, and no more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Telemetry {
-    pub layout: Layout,
-    pub metrics: Metrics,
-    /// Running PMFW features.
-    pub enabled: u64,
-    /// PMFW `GetPptLimit` (PPT0, AC source) in watts; the table's AC limit
-    /// when PPT is not running, as `sienna_cichlid_get_power_limit`.
-    pub ppt_limit_w: u32,
-    /// `smu_v11_0_get_gfx_vdd`, in mV (hwmon `in0_input`).
-    pub vddgfx_mv: u16,
-    /// `smu_v11_0_get_fan_speed_pwm`, 0-255; None when FMAX_DUTY100 is 0.
-    pub fan_pwm: Option<u8>,
+pub enum Sensor {
+    /// `sienna_cichlid_get_smu_metrics_data`: the metrics table through
+    /// `smu_cmn_get_metrics_table`'s cache (temperatures, fan RPM, socket
+    /// power, clocks, activity, VDDSOC). At most one PPSMC message.
+    Metrics,
+    /// `smu_v11_0_get_fan_speed_pwm`: two THM registers, no PPSMC message.
+    FanPwm,
+    /// `smu_v11_0_get_gfx_vdd`: one SMUIO register, no PPSMC message.
+    Vddgfx,
+    /// `sienna_cichlid_get_power_limit` (hwmon `power1_cap`): the running
+    /// feature mask, then `GetPptLimit` while PPT runs.
+    PowerLimit,
+}
+/// The answer to one [`Sensor`] read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Value {
+    Metrics(Metrics),
+    /// 0-255; None when FMAX_DUTY100 is 0.
+    FanPwm(Option<u8>),
+    /// mV (hwmon `in0_input`).
+    Vddgfx(u16),
+    /// PPT0, AC source, in watts; the table's AC limit when PPT is not
+    /// running or PMFW rejects the query.
+    PowerLimit(u32),
 }
 
 #[cfg(feature = "kernel-test")]

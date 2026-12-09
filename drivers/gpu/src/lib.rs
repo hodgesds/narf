@@ -764,6 +764,8 @@ pub mod amdgpu_smu_strix;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_smu_temp;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_smu_throttle;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_smu_v12;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_smu_v13;

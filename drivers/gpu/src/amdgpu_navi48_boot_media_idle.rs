@@ -70,17 +70,17 @@ impl Hardware {
         if let Some(jpeg) = self.jpeg.as_mut() {
             jpeg.allow_clock_sleep();
         }
-        // SAFETY: DPG is live; only board-supported media bits are admitted.
-        self.power = Some(
+        self.power = Some({
+            let mut slot = smu::lock().await;
+            // SAFETY: DPG is live; only board-supported media bits are admitted.
             unsafe {
-                self.smu
-                    .as_mut()
+                slot.as_mut()
                     .ok_or(Error::Invalid)?
                     .configure_media_power(true)
                     .await
             }
-            .map_err(Error::Smu)?,
-        );
+            .map_err(Error::Smu)?
+        });
         self.media_idle.pending = false;
         Ok(())
     }
@@ -95,17 +95,17 @@ impl Hardware {
             return Ok(());
         }
         self.media_idle.pending = true;
-        // SAFETY: OWNER excludes publishers and all engine memory stays pinned.
-        self.power = Some(
+        self.power = Some({
+            let mut slot = smu::lock().await;
+            // SAFETY: OWNER excludes publishers and all engine memory stays pinned.
             unsafe {
-                self.smu
-                    .as_mut()
+                slot.as_mut()
                     .ok_or(Error::Invalid)?
                     .configure_media_power(false)
                     .await
             }
-            .map_err(Error::Smu)?,
-        );
+            .map_err(Error::Smu)?
+        });
         self.media_idle.pending = false;
         Ok(())
     }
@@ -130,12 +130,20 @@ impl Hardware {
             return Ok(());
         }
         h.media_idle.pending = true;
-        let smu = h.smu.as_mut().ok_or(Error::Invalid)?;
         // SAFETY: OWNER retains the stopped hardware, all memory and IRQs;
         // normal idle kept the shared NBIO range and the codec context.
         if jpeg {
-            // SAFETY: idle proved JPEG stopped; OWNER retains its backing.
-            let power = unsafe { smu.set_jpeg_power(true).await }.map_err(Error::Smu)?;
+            let power = {
+                let mut slot = smu::lock().await;
+                // SAFETY: idle proved JPEG stopped; OWNER retains its backing.
+                unsafe {
+                    slot.as_mut()
+                        .ok_or(Error::Invalid)?
+                        .set_jpeg_power(true)
+                        .await
+                }
+                .map_err(Error::Smu)?
+            };
             h.power = Some(power);
             // SAFETY: matching retained VCN/NBIO/GMC and completed power-up.
             unsafe {
@@ -147,8 +155,17 @@ impl Hardware {
             }
             .map_err(Error::Jpeg)?;
         } else {
-            // SAFETY: idle proved VCN stopped; OWNER retains its backing.
-            let power = unsafe { smu.set_vcn_power(true).await }.map_err(Error::Smu)?;
+            let power = {
+                let mut slot = smu::lock().await;
+                // SAFETY: idle proved VCN stopped; OWNER retains its backing.
+                unsafe {
+                    slot.as_mut()
+                        .ok_or(Error::Invalid)?
+                        .set_vcn_power(true)
+                        .await
+                }
+                .map_err(Error::Smu)?
+            };
             h.power = Some(power);
             let firmware = h.psp.as_ref().ok_or(Error::Invalid)?.media_firmware();
             // SAFETY: matching TMR/GMC/IRQ owner and completed power-up.
@@ -222,10 +239,11 @@ impl ColdBoot {
                 }
             };
             if stopped {
-                let smu = h.smu.as_mut().ok_or(Error::Invalid)?;
                 // SAFETY: physical fences, RPTR and DMA-clean shutdown
                 // completed before the power message; backing stays pinned.
-                h.power = Some(
+                let power = {
+                    let mut slot = smu::lock().await;
+                    let smu = slot.as_mut().ok_or(Error::Invalid)?;
                     if jpeg {
                         // SAFETY: the JPEG hardware stop above proved retirement.
                         unsafe { smu.set_jpeg_power(false).await }
@@ -233,8 +251,9 @@ impl ColdBoot {
                         // SAFETY: the VCN hardware stop above proved retirement.
                         unsafe { smu.set_vcn_power(false).await }
                     }
-                    .map_err(Error::Smu)?,
-                );
+                    .map_err(Error::Smu)?
+                };
+                h.power = Some(power);
             }
             h.media_idle.pending = false;
         }

@@ -15,8 +15,15 @@
 //!   orderly power-off, as `orderly_poweroff(true)`.
 //! - MP1 (0x1f) src 0xfe, SMU-to-driver: `INT_ACK` first, then context
 //!   AC (3) / DC (4) re-arm AC/DC delivery (`ReenableAcDcInterrupt`), thermal
-//!   throttling (7) increments the throttle counter (sienna_cichlid has no
-//!   `log_thermal_throttling_event`), others are ignored.
+//!   throttling (7) increments the throttle counter and, at most once per
+//!   `throttling_logging_rs` window, runs the ASIC's
+//!   `log_thermal_throttling_event` (`amdgpu_smu_throttle`; sienna_cichlid
+//!   has none, so Linux logs nothing for it and neither does NARF), others
+//!   are ignored.
+//!
+//! This interrupt is the only source of throttling reports: nothing reads
+//! the metrics table's throttler status on a timer, so there is no first
+//! sample to mistake for an event.
 //!
 //! The power-off is Linux's `hw_protection_shutdown`, not a direct S5 from
 //! the IV task: `narf_power::orderly::hw_protection_shutdown` queues a forced
@@ -121,13 +128,21 @@ static STATUS: IrqSafeSpinLock<Status> = IrqSafeSpinLock::new(Status {
     shutdown: None,
 });
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// `smu->throttle_int_counter` and `adev->throttling_logging_rs`.
+static THROTTLING: crate::amdgpu_smu_throttle::Throttling =
+    crate::amdgpu_smu_throttle::Throttling::new();
 pub fn status() -> Status {
-    *STATUS.lock()
+    Status {
+        throttling: THROTTLING.count(),
+        ..*STATUS.lock()
+    }
 }
 
 /// Effects the handler needs; production uses the retained owner.
 pub(crate) trait Platform {
-    /// A fresh hotspot reading in millidegrees (the SW CTF re-check).
+    /// The hotspot in millidegrees for the SW CTF re-check: Linux's
+    /// `read_sensor(AMDGPU_PP_SENSOR_HOTSPOT_TEMP)`, the metrics table
+    /// through its cache.
     async fn hotspot(&mut self) -> Option<i32>;
     fn limits(&self) -> Option<Limits>;
     /// `MP1_SMN_IH_SW_INT_CTRL.INT_ACK`.
@@ -137,6 +152,13 @@ pub(crate) trait Platform {
     async fn delay_ms(&mut self, ms: u64);
     /// Requests the orderly hardware-protection power-off; returns.
     fn power_off(&mut self, reason: Shutdown);
+    /// Monotonic nanoseconds, for the throttling log window.
+    fn now_ns(&self) -> u64;
+    /// This GPU's `throttle_int_counter` and `throttling_logging_rs`.
+    fn throttling(&self) -> &crate::amdgpu_smu_throttle::Throttling;
+    /// `smu_throttling_logging_work_fn`: the ASIC's
+    /// `log_thermal_throttling_event`, admitted by the window.
+    async fn log_throttling(&mut self);
 }
 
 fn log(args: core::fmt::Arguments<'_>) {
@@ -205,7 +227,12 @@ pub(crate) async fn handle<P: Platform>(platform: &mut P, iv: &Iv) -> Action {
                         log(format_args!("Ack AC/DC interrupt Failed! {error:?}"));
                     }
                 }
-                CONTEXT_THERMAL_THROTTLING => STATUS.lock().throttling += 1,
+                CONTEXT_THERMAL_THROTTLING => {
+                    let now = platform.now_ns();
+                    if platform.throttling().interrupt(now) {
+                        platform.log_throttling().await;
+                    }
+                }
                 _ => {}
             }
         }
@@ -215,17 +242,24 @@ pub(crate) async fn handle<P: Platform>(platform: &mut P, iv: &Iv) -> Action {
 }
 
 struct Hardware {
-    power_epoch: u64,
     ack: smu::InterruptAck,
     limits: Option<Limits>,
 }
 impl Platform for Hardware {
     async fn hotspot(&mut self) -> Option<i32> {
-        let telemetry = crate::amdgpu_navi22_platform::power_sample(self.power_epoch)
-            .await
-            .ok()?;
-        Some(telemetry.metrics.hotspot_milli)
+        match crate::amdgpu_navi22_platform::read_sensor(smu::Sensor::Metrics).await {
+            Ok(smu::Value::Metrics(metrics)) => Some(metrics.hotspot_milli),
+            _ => None,
+        }
     }
+    fn now_ns(&self) -> u64 {
+        narf_time::monotonic_ns()
+    }
+    fn throttling(&self) -> &crate::amdgpu_smu_throttle::Throttling {
+        &THROTTLING
+    }
+    /// sienna_cichlid_ppt_funcs has no `log_thermal_throttling_event`.
+    async fn log_throttling(&mut self) {}
     fn limits(&self) -> Option<Limits> {
         self.limits
     }
@@ -270,11 +304,7 @@ pub(crate) fn spawn(
     let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
     STATUS.lock().armed = Some(alert);
     for mut subscription in subscriptions {
-        let mut hw = Hardware {
-            ack,
-            limits,
-            power_epoch: crate::amdgpu_navi22_power::epoch(),
-        };
+        let mut hw = Hardware { ack, limits };
         narf_scheduler::spawn(async move {
             loop {
                 match subscription.wait().await {

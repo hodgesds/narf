@@ -345,16 +345,6 @@ impl Limits {
     }
 }
 
-/// One serialized telemetry refresh from the retained SMU owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Telemetry {
-    pub metrics: Metrics,
-    /// Running PMFW features; see [`protected`].
-    pub enabled: u64,
-    /// PMFW `GetPptLimit` for the AC source, in watts (hwmon `power1_cap`).
-    pub ppt_limit_w: u32,
-}
-
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_smu_navi31_telemetry_tests.rs"]
 mod tests;
