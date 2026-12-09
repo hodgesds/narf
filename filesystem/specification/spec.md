@@ -2136,11 +2136,17 @@ else 1024. The global `cpufreq/` exists with no driver.
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
 logical CPUs. A host `CAP_SYS_ADMIN` writer can write `protected` to reapply
-and verify the baseline across an already protected, fully online CPU set.
-Concurrent writes and unavailable CPUs can return `EBUSY`. An explicit
-`disabled` write returns `EPERM` because sysfs credentials alone do not
-establish workload isolation. Changes on authorized isolated workloads can
-be coordinated by the kernel interrupt subsystem.
+and verify the baseline across an already protected, fully online CPU set, or
+to restore it after a `disabled` write. Writing `disabled` lowers the
+baseline: it is the operator asserting the machine is single-tenant — every
+workload that can run on these CPUs belongs to one trust domain (for example
+a local gaming setup) that permits the weaker policy — accepting the loss of
+the cross-workload isolation the protected baseline provides, and restoring
+`protected` before running mutually untrusted workloads. The assertion is
+recorded in the live per-CPU state, which the file reads back. A failed
+transition rolls back the CPUs already touched. Concurrent writes and
+unavailable CPUs can return `EBUSY`. Changes on authorized isolated workloads
+can be coordinated by the kernel interrupt subsystem.
 
 On x86 the CPU telemetry worker snapshots CPUID once on its owning CPU,
 including identity, address widths, CLFLUSH size and Linux feature names.
