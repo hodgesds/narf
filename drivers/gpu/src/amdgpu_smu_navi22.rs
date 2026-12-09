@@ -49,6 +49,7 @@ const MAX_DPM_FREQ: u32 = 0x1e; // linux: PPSMC_MSG_GetMaxDpmFreq
 const DPM_FREQ_BY_INDEX: u32 = 0x1f; // linux: PPSMC_MSG_GetDpmFreqByIndex
 const TRANSFER_TO_DRIVER: u32 = 0x12; // linux: PPSMC_MSG_TransferTableSmu2Dram
 const GET_PPT_LIMIT: u32 = 0x33; // linux: PPSMC_MSG_GetPptLimit
+const SET_PPT_LIMIT: u32 = 0x32; // linux: PPSMC_MSG_SetPptLimit
 const REENABLE_ACDC_INTERRUPT: u32 = 0x34; // linux: PPSMC_MSG_ReenableAcDcInterrupt
                                            // smu_v11_0_7_ppsmc.h runtime feature and GFXOFF messages.
 const ENABLE_FEATURES_LOW: u32 = 0x8; // linux: PPSMC_MSG_EnableSmuFeaturesLow
@@ -1091,6 +1092,52 @@ impl<I: Io> Engine<I> {
         .await;
         self.end_sensor(resume, result)
     }
+    /// Linux `smu_v11_0_set_ppt_limit`: PPT0 `SetPptLimit` in watts, which
+    /// needs the PPT feature (`FEATURE_PPT_BIT`) running. The caller
+    /// validates the watts against the board's powerplay range first.
+    async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
+        if watts == 0 || watts > 0xffff {
+            return Err(Error::Invalid);
+        }
+        let resume = self.begin_runtime()?;
+        let result = async {
+            if self.running().await? & telemetry::FEATURE_PPT == 0 {
+                return Err(Error::Unsupported);
+            }
+            self.command(SET_PPT_LIMIT, watts).await.map(|_| ())
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result
+    }
+    /// Linux `smu_v11_0_get_dpm_ultimate_freq`'s enumeration, via
+    /// `PPSMC_MSG_GetDpmFreqByIndex`: index 0xff returns the count, then
+    /// each index returns that level in MHz. The DPM level table behind a
+    /// `pp_dpm_*` file.
+    async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
+        let resume = self.begin_runtime()?;
+        let result = async {
+            let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
+            let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)?;
+            let mut levels = Vec::with_capacity(count as usize + 1);
+            for index in 0..=count {
+                let raw = self
+                    .command(DPM_FREQ_BY_INDEX, clock << 16 | u32::from(index))
+                    .await?;
+                levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
+            }
+            Ok(levels)
+        }
+        .await;
+        if result == Err(Error::Invalid) {
+            // A malformed read-only table is unknown metadata. The
+            // acknowledged mailbox remains reusable.
+            self.state = resume;
+            result
+        } else {
+            self.end_sensor(resume, result)
+        }
+    }
     /// A register sensor: no PPSMC message, so the mailbox state is not
     /// involved. All-ones is a removed device.
     fn register<const N: usize>(
@@ -1640,6 +1687,7 @@ impl Smu {
             info.software_shutdown_celsius,
             info.thermal_controller,
             info.platform_caps,
+            info.od_power_min_percent,
         );
         Ok(())
     }
@@ -1724,6 +1772,11 @@ impl Smu {
     /// [`Engine::set_gfx_level`]. Rejection leaves the owner reusable.
     pub async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
         self.engine.set_gfx_level(level).await
+    }
+    /// Set the PPT0 power limit in watts through PMFW; see
+    /// [`Engine::set_ppt_limit`].
+    pub(crate) async fn set_ppt_limit(&mut self, watts: u32) -> Result<(), Error> {
+        self.engine.set_ppt_limit(watts).await
     }
     /// The `pp_dpm_*` level list for one `PPCLK_e` domain; see
     /// [`Engine::dpm_levels`].

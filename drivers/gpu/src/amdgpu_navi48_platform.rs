@@ -459,16 +459,7 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     narf_scheduler::spawn(prove_queue_interrupts());
     idle::start();
     if let Some(seed) = boot.power_seed().await {
-        let hwmon = crate::amdgpu_navi48_power::start(seed);
-        if !hwmon.is_empty() {
-            // The DRM sysfs projection may already exist or not yet;
-            // `link_hwmon` records the node either way so the later side
-            // completes the link. The probed discrete device is this GPU:
-            // the driver owns exactly one discrete controller.
-            if let Some(pci) = crate::amdgpu::pci_device() {
-                crate::drm_sysfs_bridge::link_hwmon(pci.id.vendor, pci.id.device, &hwmon);
-            }
-        }
+        crate::amdgpu_navi48_power::start(seed);
     }
     register_submitter(
         boot,

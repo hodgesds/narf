@@ -61,9 +61,9 @@ const V3_PCIE_RATE: usize = 152;
 // linux: THROTTLER_COUNT
 pub const THROTTLER_COUNT: usize = 20;
 // PPCLK_e indices.
-const PPCLK_GFXCLK: usize = 0; // linux: PPCLK_GFXCLK
+pub(crate) const PPCLK_GFXCLK: usize = 0; // linux: PPCLK_GFXCLK
 const PPCLK_SOCCLK: usize = 1; // linux: PPCLK_SOCCLK
-const PPCLK_UCLK: usize = 2; // linux: PPCLK_UCLK
+pub(crate) const PPCLK_UCLK: usize = 2; // linux: PPCLK_UCLK
 const PPCLK_FCLK: usize = 3; // linux: PPCLK_FCLK
 const PPCLK_DCEFCLK: usize = 8; // linux: PPCLK_DCEFCLK
 /// `SMU_11_0_7_GFX_BUSY_THRESHOLD`: at or below it the post-DS average is used.
@@ -79,6 +79,12 @@ const SOCKET_POWER_LIMIT_AC: usize = 12;
 // linux: offsetof(PPTable_t, TemperatureLimit)
 const TEMPERATURE_LIMIT: usize = 52; // u16[TEMP_COUNT]: EDGE, HOTSPOT, MEM
 const FAN_MAXIMUM_RPM: usize = 1018; // linux: offsetof(PPTable_t, FanMaximumRpm)
+                                     // linux: offsetof(PPTable_t, DpmDescriptor); each entry is 28 bytes and
+                                     // `SnapToDiscrete` is its second byte: 0 is a fine-grained DPM clock,
+                                     // 1 a discrete one (`sienna_cichlid_is_support_fine_grained_dpm`).
+const DPM_DESCRIPTOR: usize = 160;
+const DPM_DESCRIPTOR_BYTES: usize = 28;
+const DPM_DESCRIPTOR_SNAP_TO_DISCRETE: usize = 1;
 pub(crate) const PPTABLE_BYTES: usize = 1668; // linux: sizeof(PPTable_t)
 /// Linux smu_v11_0.h `CTF_OFFSET_{EDGE,HOTSPOT,MEM}`.
 const CTF_OFFSET: i32 = 5; // linux: CTF_OFFSET_EDGE
@@ -273,6 +279,38 @@ pub(crate) fn fan_pwm(fdo_ctrl1: u32, thermal_status: u32) -> Option<u8> {
     (duty100 != 0).then(|| (duty * 255 / duty100).min(255) as u8)
 }
 
+/// Linux `sienna_cichlid_get_power_limit`'s `power1_cap` range, in watts:
+/// the maximum is the AC table limit (NARF never enables overdrive, so the
+/// upper percentage is always 0); the minimum is that limit lowered by the
+/// overdrive minimum percentage when the board supports PPT overdrive, else
+/// the whole range (Linux's `lower = 100` → min 0).
+pub(crate) fn ppt_range(default_w: u16, od_min_percent: Option<u32>) -> (u32, u32) {
+    let default_w = u32::from(default_w);
+    let lower = od_min_percent.unwrap_or(100).min(100);
+    (default_w * (100 - lower) / 100, default_w)
+}
+
+// Offsets into the outer powerplay table (`smu_11_0_7_powerplay_table`):
+// the overdrive table follows the 46-byte header and the 136-byte
+// power-saving clock table, at byte 182; its `cap` array is 12 bytes in
+// (revision + reserve + feature/setting counts), `max` 32 bytes after that,
+// `min` a further 256 bytes on (`ODCAP_POWER_LIMIT` is capability 3,
+// `ODSETTING_POWERPERCENTAGE` is setting 8).
+const OVERDRIVE_TABLE: usize = 182;
+const OVERDRIVE_CAP_POWER_LIMIT: usize = OVERDRIVE_TABLE + 12 + 3;
+const OVERDRIVE_MIN_POWER_PERCENTAGE: usize = OVERDRIVE_TABLE + 12 + 32 + 256 + 32;
+
+/// The overdrive minimum power percentage from the outer powerplay table,
+/// when the board supports PPT overdrive (`smu_11_0_7_overdrive_table`
+/// `cap[ODCAP_POWER_LIMIT]` set, `min[ODSETTING_POWERPERCENTAGE]`);
+/// `None` when it does not, or when the table is too short to say.
+pub(crate) fn overdrive_ppt_min_percent(outer: &[u8]) -> Option<u32> {
+    if outer.len() < OVERDRIVE_MIN_POWER_PERCENTAGE + 4 {
+        return None;
+    }
+    (outer[OVERDRIVE_CAP_POWER_LIMIT] != 0).then(|| u32_at(outer, OVERDRIVE_MIN_POWER_PERCENTAGE))
+}
+
 /// Firmware thermal/fan/power limits, as Linux's `smu_temperature_range`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -291,6 +329,19 @@ pub struct Limits {
     /// AC `SocketPowerLimitAc[PPT0]`, in watts: the fallback Linux reports
     /// when `GetPptLimit` is unavailable.
     pub ppt_table_w: u16,
+    /// The `power1_cap` range Linux's `sienna_cichlid_get_power_limit`
+    /// reports: the maximum is the AC table limit, the minimum that limit
+    /// lowered by the overdrive minimum percentage when the board supports
+    /// PPT overdrive, else zero. NARF never enables overdrive, so the
+    /// maximum is never raised above the table limit.
+    pub ppt_min_w: u32,
+    pub ppt_max_w: u32,
+    /// Whether GFXCLK/UCLK use fine-grained DPM (`DpmDescriptor`
+    /// `SnapToDiscrete == 0`): a fine-grained clock's DPM table holds only
+    /// its range, so its `pp_dpm_*` file prints min, max and the current
+    /// clock instead of a level list.
+    pub gfx_fine_grained: bool,
+    pub uclk_fine_grained: bool,
     /// Powerplay `thermal_controller_type`; zero skips the THM/MP1 alert
     /// enable, as `smu_v11_0_enable_thermal_alert`.
     pub thermal_controller: u8,
@@ -300,13 +351,16 @@ pub struct Limits {
 impl Limits {
     /// `table` is the uploaded `PPTable_t`; `software_shutdown_c`,
     /// `thermal_controller` and `platform_caps` come from the powerplay
-    /// header. Missing temperature limits are refused rather than reported
-    /// as a 0 °C critical threshold.
+    /// header; `od_min_percent` is the overdrive minimum power percentage
+    /// from the outer powerplay table, when the board supports PPT
+    /// overdrive. Missing temperature limits are refused rather than
+    /// reported as a 0 °C critical threshold.
     pub(crate) fn from_table(
         table: &[u8],
         software_shutdown_c: u16,
         thermal_controller: u8,
         platform_caps: u32,
+        od_min_percent: Option<u32>,
     ) -> Option<Self> {
         if table.len() < PPTABLE_BYTES {
             return None;
@@ -319,6 +373,12 @@ impl Limits {
         }
         let features = u64::from(u32_at(table, FEATURES_TO_RUN))
             | u64::from(u32_at(table, FEATURES_TO_RUN + 4)) << 32;
+        let ppt_table_w = u16_at(table, SOCKET_POWER_LIMIT_AC);
+        let (ppt_min_w, ppt_max_w) = ppt_range(ppt_table_w, od_min_percent);
+        let fine_grained = |clock: usize| {
+            table[DPM_DESCRIPTOR + clock * DPM_DESCRIPTOR_BYTES + DPM_DESCRIPTOR_SNAP_TO_DISCRETE]
+                == 0
+        };
         Some(Self {
             edge_crit_milli: edge * 1000,
             edge_emergency_milli: (edge + CTF_OFFSET) * 1000,
@@ -329,7 +389,11 @@ impl Limits {
             software_shutdown_c,
             fan_max_rpm: (features & FEATURE_FAN_CONTROL != 0)
                 .then(|| u16_at(table, FAN_MAXIMUM_RPM)),
-            ppt_table_w: u16_at(table, SOCKET_POWER_LIMIT_AC),
+            ppt_table_w,
+            ppt_min_w,
+            ppt_max_w,
+            gfx_fine_grained: fine_grained(PPCLK_GFXCLK),
+            uclk_fine_grained: fine_grained(PPCLK_UCLK),
             thermal_controller,
             dc_by_gpio: platform_caps & PLATFORM_CAP_HARDWAREDC != 0,
         })

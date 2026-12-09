@@ -59,7 +59,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::{
-    class_register, get_or_create_child, get_root, kobject_add_attr,
+    class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_fallible_attr,
     kobject_add_fallible_writable_attr, kobject_add_uevent_attr, kobject_add_writable_attr,
     kobject_emit_uevent, Kobject,
 };
@@ -82,68 +82,6 @@ fn remember_card_node(idx: u32, kobj: &Arc<Kobject>) {
 }
 
 /// PCI device nodes of populated DRM cards, keyed by PCI IDs, so a
-/// hwmon device published after the sysfs projection can still link
-/// itself under its card's `/sys/.../device/hwmon/` (Linux puts the
-/// hwmon class device there as a child of the PCI function).
-static DEVICE_NODES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u16, u16, Arc<Kobject>)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
-
-/// hwmon node names published before the sysfs projection, keyed by
-/// PCI IDs: the populate side completes the link then.
-static HWMON_NAMES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u16, u16, String)>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
-
-fn remember_device_node(vid: u16, did: u16, kobj: &Arc<Kobject>) {
-    let mut nodes = DEVICE_NODES.lock();
-    nodes.retain(|(v, d, _)| !(*v == vid && *d == did));
-    nodes.push((vid, did, kobj.clone()));
-}
-
-fn hwmon_published_for(vid: u16, did: u16) -> Option<String> {
-    HWMON_NAMES
-        .lock()
-        .iter()
-        .find(|(v, d, _)| *v == vid && *d == did)
-        .map(|(_, _, n)| n.clone())
-}
-
-fn add_hwmon_link(dev_kobj: &Arc<Kobject>, name: &str) {
-    // Linux: `/sys/.../<BDF>/hwmon/` holds one symlink per hwmon device,
-    // pointing at the class node. Four levels below /sys here
-    // (devices/pci…/<BDF>/hwmon), so four `..` reach the class dir.
-    let hwmon = get_or_create_child(dev_kobj, "hwmon");
-    hwmon.add_symlink(
-        String::from(name),
-        format!("../../../../class/hwmon/{name}"),
-    );
-}
-
-/// Record a published hwmon node for (`vid`, `did`) and link it under
-/// that card's PCI device node when the projection already exists.
-/// Either side may run first — boot publishes hwmon after the DRM card
-/// registers, but the Stage::Late projection order against boot is not
-/// fixed — so the link is completed by whichever runs second: this
-/// records the name for the populate side, and the populate side
-/// checks the record. Returns whether the link was added now.
-/// Idempotent: re-linking the same name replaces the same symlink.
-pub(crate) fn link_hwmon(vid: u16, did: u16, name: &str) -> bool {
-    {
-        let mut names = HWMON_NAMES.lock();
-        names.retain(|(v, d, _)| !(*v == vid && *d == did));
-        names.push((vid, did, String::from(name)));
-    }
-    let Some(dev) = DEVICE_NODES
-        .lock()
-        .iter()
-        .find(|(v, d, _)| *v == vid && *d == did)
-        .map(|(_, _, k)| k.clone())
-    else {
-        return false;
-    };
-    add_hwmon_link(&dev, name);
-    true
-}
-
 /// `drm_sysfs_connector_property_event`: a `change` uevent on card `card`'s
 /// primary minor with `HOTPLUG=1`, `CONNECTOR=<id>` and `PROPERTY=<id>`,
 /// then the minor's own uevent variables (`dev_uevent`). Drivers send it
@@ -326,6 +264,20 @@ fn add_pp_dpm(kobj: &Kobject, card: &Arc<dyn crate::drm_registry::DrmCard>) {
             move |data: &[u8]| store.set_pp_dpm(name, &utf8(data)?),
         );
     }
+}
+
+/// `pp_dpm_sclk`/`pp_dpm_mclk` on the PCI device node only (Linux puts
+/// them on the DRM device, not the minor): the DPM level tables with the
+/// current level marked. Reads are live SMU queries; a failed read is the
+/// reader's errno.
+fn add_pp_dpm_controls(kobj: &Kobject, card: &Arc<dyn crate::drm_registry::DrmCard>) {
+    if !card.pp_dpm_clocks() {
+        return;
+    }
+    let show = card.clone();
+    kobject_add_fallible_attr(kobj, "pp_dpm_sclk", move || show.pp_dpm_sclk());
+    let show = card.clone();
+    kobject_add_fallible_attr(kobj, "pp_dpm_mclk", move || show.pp_dpm_mclk());
 }
 
 /// The `/sys/.../card<N>/uevent` body. MAJOR + DEVNAME are load-bearing for
@@ -603,14 +555,17 @@ fn populate_card_node(
     add_power_controls(&dev_kobj, &card);
     // `pp_dpm_*` live on the PCI device node only, as on Linux
     // (`/sys/class/drm/card<N>/device/pp_dpm_sclk`); the card node never
-    // carries them.
+    // carries them. The generic writable set and the SCLK/MCLK-specific
+    // read-only set publish the same two files: exactly one runs per
+    // card — the generic set when the card has DPM-table names — so a
+    // real card never registers the same attribute twice.
     add_pp_dpm(&dev_kobj, &card);
-    // Remember the PCI device node for the hwmon link, and complete a
-    // link whose hwmon node published before this projection.
-    remember_device_node(card.vendor_id(), card.device_id(), &dev_kobj);
-    if let Some(name) = hwmon_published_for(card.vendor_id(), card.device_id()) {
-        add_hwmon_link(&dev_kobj, &name);
+    if card.pp_dpm_names().is_empty() {
+        add_pp_dpm_controls(&dev_kobj, &card);
     }
+    // The card's hwmon node under the device directory
+    // (`.../device/hwmon/hwmon<N>`), the Linux path.
+    card.populate_hwmon_device_dir(&dev_kobj);
     // amdgpu_vram_mgr's and amdgpu_gtt_mgr's mem_info_* on the PCI device,
     // read at each open of the attribute.
     #[cfg(feature = "amdgpu")]
@@ -895,6 +850,20 @@ pub mod tests {
                 _ => Err(narf_filesystem::FsError::InvalidData),
             }
         }
+        fn pp_dpm_clocks(&self) -> bool {
+            true
+        }
+        fn pp_dpm_sclk(&self) -> Result<String, narf_filesystem::FsError> {
+            Ok(String::from("0: 500Mhz \n1: 2000Mhz *\n"))
+        }
+        fn pp_dpm_mclk(&self) -> Result<String, narf_filesystem::FsError> {
+            Ok(String::from("0: 100Mhz \n1: 1000Mhz *\n"))
+        }
+        fn populate_hwmon_device_dir(&self, dev_kobj: &Arc<narf_filesystem::sysfs::Kobject>) {
+            let hwmon = narf_filesystem::sysfs::get_or_create_child(dev_kobj, "hwmon");
+            let node = narf_filesystem::sysfs::get_or_create_child(&hwmon, "hwmon0");
+            narf_filesystem::sysfs::kobject_add_attr(&node, "name", || "amdgpu\n".into());
+        }
     }
     fn drm_factory_profile_sysfs_uses_the_live_card_methods() -> TestResult {
         let object = Kobject::new_root("profile-fixture");
@@ -955,6 +924,48 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/drm_sysfs",
         smoke_drm_canonical_ancestry_reaches_pci
+    );
+    fn drm_pp_dpm_and_device_hwmon_live_under_the_device_dir() -> TestResult {
+        narf_filesystem::sysfs::__reset_for_test();
+        let class = class_register("drm");
+        populate_card_node(class, Arc::new(PciFixture), 0);
+        let root = get_root();
+        let Some(pci) = root
+            .get_child("devices")
+            .and_then(|devices| devices.get_child("pci0000:00"))
+            .and_then(|host| host.get_child("0000:00:10.0"))
+        else {
+            return TestResult::Fail("fixture PCI parent missing");
+        };
+        if pci.attr_show("pp_dpm_sclk") != Some(String::from("0: 500Mhz \n1: 2000Mhz *\n"))
+            || pci.attr_show("pp_dpm_mclk") != Some(String::from("0: 100Mhz \n1: 1000Mhz *\n"))
+        {
+            return TestResult::Fail("pp_dpm files missing from the device directory");
+        }
+        if pci.attr_is_writable("pp_dpm_sclk") || pci.attr_is_writable("pp_dpm_mclk") {
+            return TestResult::Fail("pp_dpm files must be read-only");
+        }
+        let Some(card) = pci.get_child("drm").and_then(|drm| drm.get_child("card0")) else {
+            return TestResult::Fail("card minor missing");
+        };
+        if card.attr_show("pp_dpm_sclk").is_some() || card.attr_show("pp_dpm_mclk").is_some() {
+            return TestResult::Fail("pp_dpm files belong on the device, not the minor");
+        }
+        let Some(hwmon) = pci
+            .get_child("hwmon")
+            .and_then(|hwmon| hwmon.get_child("hwmon0"))
+        else {
+            return TestResult::Fail("device-directory hwmon node missing");
+        };
+        if hwmon.attr_show("name") != Some(String::from("amdgpu\n")) {
+            return TestResult::Fail("device-directory hwmon node unnamed");
+        }
+        narf_filesystem::sysfs::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/drm_sysfs",
+        drm_pp_dpm_and_device_hwmon_live_under_the_device_dir
     );
 
     #[cfg(feature = "intel")]
@@ -1310,64 +1321,6 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/drm_sysfs",
         smoke_drm_diagnostics_are_live_on_the_device_node
-    );
-
-    /// The hwmon link completes whichever side runs second: hwmon
-    /// publishing before the projection, or the projection first.
-    fn smoke_drm_hwmon_link_completes_from_either_side() -> TestResult {
-        narf_filesystem::sysfs::__reset_for_test();
-        // hwmon first: the link is recorded, the populate side adds it.
-        if link_hwmon(0xf00d, 0x600d, "hwmon0") {
-            return TestResult::Fail("no device node exists yet, so no link yet");
-        }
-        let card: Arc<dyn crate::drm_registry::DrmCard> = Arc::new(DiagFixture {
-            did: 0x600d,
-            busy: core::sync::atomic::AtomicU32::new(0),
-        });
-        populate_card_node(class_register("drm"), card, 1);
-        let root = get_root();
-        let Some(pci) = root
-            .get_child("devices")
-            .and_then(|devices| devices.get_child("pci0000:00"))
-            .and_then(|host| host.get_child("0000:00:11.0"))
-        else {
-            return TestResult::Fail("fixture PCI parent missing");
-        };
-        let Some(hwmon) = pci.get_child("hwmon") else {
-            return TestResult::Fail("populate did not complete the hwmon link");
-        };
-        if hwmon.get_symlink("hwmon0").as_deref() != Some("../../../../class/hwmon/hwmon0") {
-            return TestResult::Fail("hwmon link target is not the class node");
-        }
-        // Projection first: the link is added at once, and re-linking is
-        // idempotent.
-        narf_filesystem::sysfs::__reset_for_test();
-        let card: Arc<dyn crate::drm_registry::DrmCard> = Arc::new(DiagFixture {
-            did: 0x600e,
-            busy: core::sync::atomic::AtomicU32::new(0),
-        });
-        populate_card_node(class_register("drm"), card, 2);
-        if !link_hwmon(0xf00d, 0x600e, "hwmon1") || !link_hwmon(0xf00d, 0x600e, "hwmon1") {
-            return TestResult::Fail("link after populate must add the link");
-        }
-        let root = get_root();
-        let Some(hwmon) = root
-            .get_child("devices")
-            .and_then(|devices| devices.get_child("pci0000:00"))
-            .and_then(|host| host.get_child("0000:00:12.0"))
-            .and_then(|pci| pci.get_child("hwmon"))
-        else {
-            return TestResult::Fail("link after populate left no hwmon child");
-        };
-        if hwmon.get_symlink("hwmon1").as_deref() != Some("../../../../class/hwmon/hwmon1") {
-            return TestResult::Fail("hwmon link target is not the class node");
-        }
-        narf_filesystem::sysfs::__reset_for_test();
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "drivers/gpu/drm_sysfs",
-        smoke_drm_hwmon_link_completes_from_either_side
     );
 
     /// A cached busy% is only a fallback while it is fresh.

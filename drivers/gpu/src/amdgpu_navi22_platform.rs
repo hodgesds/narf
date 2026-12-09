@@ -370,14 +370,7 @@ async fn start_services(boot: &mut boot::ColdBoot) {
         Ok(crate::amdgpu_smu_navi22::Value::PowerLimit(watts)) => Some(watts),
         _ => None,
     };
-    let hwmon = crate::amdgpu_navi22_power::start(Some(limits), ppt_default_w);
-    if !hwmon.is_empty() {
-        // The DRM sysfs projection may already exist (Stage::Late runs
-        // before this boot finishes) or not yet; `link_hwmon` records the
-        // node either way so the later side completes the link.
-        let (vid, did) = boot.pci_ids();
-        crate::drm_sysfs_bridge::link_hwmon(vid, did, &hwmon);
-    }
+    crate::amdgpu_navi22_power::start(Some(limits), ppt_default_w);
     let Some(ih) = boot.interrupts() else {
         return;
     };
@@ -1137,6 +1130,59 @@ pub(crate) async fn dpm_levels(
         Some(smu) => smu.dpm_levels(clock).await,
         None => Err(crate::amdgpu_smu_navi22::Error::DeviceGone),
     }
+}
+
+/// Linux `amdgpu_get_pp_dpm_clock` for SCLK: the GFXCLK DPM levels with
+/// the current level marked.
+pub(crate) async fn pp_dpm_sclk() -> Result<alloc::string::String, narf_filesystem::FsError> {
+    pp_dpm(crate::amdgpu_smu_navi22_telemetry::PPCLK_GFXCLK).await
+}
+
+/// Linux `amdgpu_get_pp_dpm_clock` for MCLK: the UCLK DPM levels with the
+/// current level marked.
+pub(crate) async fn pp_dpm_mclk() -> Result<alloc::string::String, narf_filesystem::FsError> {
+    pp_dpm(crate::amdgpu_smu_navi22_telemetry::PPCLK_UCLK).await
+}
+
+/// One `pp_dpm_*` file. The levels come from the SMU lock alone, like a
+/// sensor read; the current clock is the metrics table's current clock,
+/// and the fine-grained flag is the board limits'. A failed read is the
+/// reader's errno.
+async fn pp_dpm(clock: usize) -> Result<alloc::string::String, narf_filesystem::FsError> {
+    use crate::amdgpu_info_stats::smu_error;
+    use crate::amdgpu_smu_navi22::{Sensor, Value};
+    let gfx = clock == crate::amdgpu_smu_navi22_telemetry::PPCLK_GFXCLK;
+    let current_mhz = match read_sensor(Sensor::Metrics).await {
+        Ok(Value::Metrics(m)) => {
+            if gfx {
+                m.gfx_current_mhz
+            } else {
+                m.uclk_mhz
+            }
+        }
+        Ok(_) => return Err(narf_filesystem::FsError::InvalidData),
+        Err(error) => return Err(smu_error(error)),
+    };
+    let fine_grained = crate::amdgpu_navi22_power::snapshot()
+        .and_then(|s| s.limits)
+        .map(|l| {
+            if gfx {
+                l.gfx_fine_grained
+            } else {
+                l.uclk_fine_grained
+            }
+        })
+        .unwrap_or(false);
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    let levels = match slot.as_mut() {
+        Some(smu) => smu.dpm_levels(clock as u32).await.map_err(smu_error)?,
+        None => return Err(narf_filesystem::FsError::NoDevice),
+    };
+    Ok(crate::amdgpu_navi22_power::render_pp_dpm(
+        &levels,
+        current_mhz,
+        fine_grained,
+    ))
 }
 
 /// Faults logged before the service only counts them (Linux rate-limits
@@ -3940,6 +3986,19 @@ pub async fn set_soft_range(clock: u32, min_mhz: u32, max_mhz: u32) -> Result<()
         .as_mut()
         .ok_or(boot::Error::Invalid)?
         .set_soft_range(clock, min_mhz, max_mhz)
+        .await
+}
+
+/// hwmon `power1_cap`: the PPT0 limit in watts, through PMFW. Unlike
+/// Navi48 there is no runtime-PM access here, as with `set_gfx_level`:
+/// the platform owner serializes the exchange, and `power1_cap` reads
+/// PMFW every time, so no accepted value needs recording.
+pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {
+    let mut owner = OWNER.lock().await;
+    owner
+        .as_mut()
+        .ok_or(boot::Error::Invalid)?
+        .set_power_cap(watts)
         .await
 }
 

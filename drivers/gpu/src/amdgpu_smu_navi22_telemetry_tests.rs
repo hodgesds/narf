@@ -142,6 +142,8 @@ fn pptable(fan: bool) -> Vec<u8> {
     put16(&mut t, 54, 110); // [HOTSPOT]
     put16(&mut t, 56, 100); // [MEM]
     put16(&mut t, 1018, 3300); // FanMaximumRpm
+    t[161] = 0; // DpmDescriptor[GFXCLK].SnapToDiscrete: fine-grained
+    t[217] = 1; // DpmDescriptor[UCLK].SnapToDiscrete: discrete
     t
 }
 
@@ -149,7 +151,7 @@ fn navi22_board_limits_follow_sienna_thermal_range() -> TestResult {
     if PPTABLE_BYTES != crate::amdgpu_power_navi22::SMC_BYTES {
         return TestResult::Fail("PPTable size differs from the uploaded table");
     }
-    let l = Limits::from_table(&pptable(true), 118, 0x13, 0x4).unwrap();
+    let l = Limits::from_table(&pptable(true), 118, 0x13, 0x4, Some(30)).unwrap();
     if l != (Limits {
         edge_crit_milli: 100_000,
         edge_emergency_milli: 105_000,
@@ -160,6 +162,10 @@ fn navi22_board_limits_follow_sienna_thermal_range() -> TestResult {
         software_shutdown_c: 118,
         fan_max_rpm: Some(3300),
         ppt_table_w: 203,
+        ppt_min_w: 142,
+        ppt_max_w: 203,
+        gfx_fine_grained: true,
+        uclk_fine_grained: false,
         thermal_controller: 0x13,
         dc_by_gpio: true,
     }) {
@@ -168,14 +174,14 @@ fn navi22_board_limits_follow_sienna_thermal_range() -> TestResult {
     if l.alert_window() != (0, 118) {
         return TestResult::Fail("THM alert window");
     }
-    let fanless = Limits::from_table(&pptable(false), 300, 0, 0).unwrap();
+    let fanless = Limits::from_table(&pptable(false), 300, 0, 0, None).unwrap();
     if fanless.fan_max_rpm.is_some() || fanless.dc_by_gpio || fanless.alert_window() != (0, 255) {
         return TestResult::Fail("fanless board / clamped window");
     }
     let mut zero = pptable(true);
     put16(&mut zero, 54, 0);
-    if Limits::from_table(&zero, 118, 1, 0).is_some()
-        || Limits::from_table(&pptable(true)[..PPTABLE_BYTES - 1], 118, 1, 0).is_some()
+    if Limits::from_table(&zero, 118, 1, 0, None).is_some()
+        || Limits::from_table(&pptable(true)[..PPTABLE_BYTES - 1], 118, 1, 0, None).is_some()
     {
         return TestResult::Fail("missing limit or truncated table accepted");
     }
@@ -198,6 +204,43 @@ fn navi22_board_limits_follow_sienna_thermal_range() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
     navi22_board_limits_follow_sienna_thermal_range
+);
+
+/// The `power1_cap` range is Linux's `sienna_cichlid_get_power_limit`: the
+/// overdrive minimum percentage from the outer powerplay table lowers the
+/// AC table limit; without PPT overdrive the whole range is settable.
+fn navi22_power_cap_range_follows_overdrive_table() -> TestResult {
+    // Outer table: cap[POWER_LIMIT] at 197, min[POWERPERCENTAGE] at 514.
+    let mut outer = vec![0u8; 600];
+    if overdrive_ppt_min_percent(&outer).is_some() {
+        return TestResult::Fail("unset overdrive capability must parse as None");
+    }
+    outer[197] = 1;
+    put32(&mut outer, 514, 30);
+    if overdrive_ppt_min_percent(&outer) != Some(30) {
+        return TestResult::Fail("overdrive minimum percentage");
+    }
+    if overdrive_ppt_min_percent(&outer[..518]).is_none()
+        || overdrive_ppt_min_percent(&outer[..517]).is_some()
+    {
+        return TestResult::Fail("overdrive table length guard");
+    }
+    if ppt_range(203, Some(30)) != (142, 203)
+        || ppt_range(203, None) != (0, 203)
+        || ppt_range(203, Some(150)) != (0, 203)
+    {
+        return TestResult::Fail("power1_cap range");
+    }
+    // The range rides on the board limits: no overdrive, no floor.
+    let l = Limits::from_table(&pptable(true), 118, 0x13, 0x4, None).unwrap();
+    if (l.ppt_min_w, l.ppt_max_w) != (0, 203) {
+        return TestResult::Fail("no-overdrive board has no cap floor");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    navi22_power_cap_range_follows_overdrive_table
 );
 
 fn navi22_register_sensors_match_smu_v11_0() -> TestResult {

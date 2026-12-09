@@ -2539,6 +2539,31 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             Err(FsError::Unsupported)
         }
     }
+    fn pp_dpm_clocks(&self) -> bool {
+        self.rdna2()
+    }
+    fn pp_dpm_sclk(&self) -> Result<String, FsError> {
+        if !self.rdna2() {
+            return Err(FsError::Unsupported);
+        }
+        narf_filesystem::wait_sync(crate::amdgpu_navi22_platform::pp_dpm_sclk())
+    }
+    fn pp_dpm_mclk(&self) -> Result<String, FsError> {
+        if !self.rdna2() {
+            return Err(FsError::Unsupported);
+        }
+        narf_filesystem::wait_sync(crate::amdgpu_navi22_platform::pp_dpm_mclk())
+    }
+    fn populate_hwmon_device_dir(&self, dev_kobj: &Arc<narf_filesystem::sysfs::Kobject>) {
+        if self.rdna4() {
+            crate::amdgpu_navi48_power::publish_device_hwmon(dev_kobj);
+        } else if self.rdna2() {
+            crate::amdgpu_navi22_power::publish_device_hwmon(dev_kobj);
+        }
+        // Navi31 has no runtime SMU owner yet (#2464, #2459) and its class
+        // hwmon node is not published in production, so there is no
+        // device-directory node either.
+    }
 }
 
 // ── Installation helper ────────────────────────────────────────────────────

@@ -5863,7 +5863,8 @@ After a successful retained boot, `amdgpu_navi48_platform::run` starts
 `amdgpu_navi48_power` with `ColdBoot::power_seed()` (board limits, the
 applied level and profile, and PMFW's PPT limit read once). Through the shared
 `amdgpu_hwmon` it publishes `/sys/class/hwmon/hwmon<N>` (first free N) named
-`amdgpu`. It spawns no monitor, as Linux has none: an idle system sends PMFW
+`amdgpu`, and the node is also published under the DRM device directory
+(`.../device/hwmon/hwmon<N>`), the Linux path. It spawns no monitor, as Linux has none: an idle system sends PMFW
 no sensor message. A measurement attribute read is one
 `amdgpu_navi48_platform::read_metrics_with` under the SMU lock alone,
 never the platform owner, which is
@@ -12432,16 +12433,30 @@ the last reading with the time it was read, the count of reads and the stop
 cause. The timeout log includes the SMU11 message, parameter and response. A
 late answer from a stopped or replaced owner is not recorded.
 
-Attributes are the Linux SMU11 dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
+Attributes are the Linux SMU11 dGPU set: `temp1..3` (edge/junction/mem) with crit/crit_hyst
 (-273150)/emergency; with a fan `pwm1` (register duty), `pwm1_enable` 2,
 `pwm1_min/max`, `fan1_input/min/max/target`, `fan1_enable` 0; `in0` vddgfx and
 `in1` vddsoc; `power1_average/input/cap/cap_default` (µW; input uses the
 latest firmware-averaged sample; default is the first PMFW limit, else the
 table's AC limit); `freq1` sclk and `freq2` mclk (Hz). Fan control stays in
-PMFW automatic mode. The shared diagnostics surface — live
-`gpu_busy_percent`, `pp_dpm_*` files on the PCI device node and the
-`device/hwmon` link — is described in the Navi48 power section above
-and applies to Navi22 unchanged, with instantaneous `CurrClock`
+PMFW automatic mode. `power1_cap` is writable as amdgpu_hwmon_set_power_cap
+(decimal µW, truncated to W) and accepts only the board's non-overdrive AC
+range, reported by `power1_cap_min`/`power1_cap_max` (`Limits::{ppt_min_w,
+ppt_max_w}`: the AC table limit, the minimum lowered by the overdrive minimum
+percentage when the board supports PPT overdrive); out-of-range writes are
+EINVAL, and 0 is rejected (it means the default only for the default limit
+type, which hwmon does not use). The store validates synchronously and
+`amdgpu_navi22_platform::set_power_cap(w)` applies SetPptLimit (0x32) on the
+executor, which needs the PPT feature; `power1_cap` reads PMFW on every read,
+so the new limit is visible without recording it. The hwmon node is also
+published under the DRM device directory (`.../device/hwmon/hwmon<N>`, the
+Linux path), and `pp_dpm_sclk`/`pp_dpm_mclk` on the device directory show the
+DPM level tables in Linux's `smu_cmn_print_dpm_clk_levels` format (the
+current level marked; a fine-grained clock prints its range; deep sleep is
+an `S:` line), read on demand from the SMU with no new polling. The shared
+diagnostics surface — live `gpu_busy_percent`, `pp_dpm_*` files on the PCI
+device node and the `device/hwmon` link — is described in the Navi48 power
+section above and applies to Navi22 unchanged, with instantaneous `CurrClock`
 frequencies marking the current level. Nothing diffs successive readings, so the driver reports
 no throttler transitions of its own; throttling is PMFW's to report through
 the SMU-to-driver interrupt, and shutdown policy belongs to the thermal

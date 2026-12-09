@@ -44,6 +44,9 @@ fn table() -> Vec<u8> {
     bytes
 }
 fn bios(id: u32) -> Vec<u8> {
+    bios_table(&table(), id)
+}
+fn bios_table(table: &[u8], id: u32) -> Vec<u8> {
     let mut bytes = vec![0; 0x400 + TABLE_BYTES];
     bytes[..2].copy_from_slice(&[0x55, 0xaa]);
     put16(&mut bytes, 0x48, 0x80);
@@ -57,9 +60,30 @@ fn bios(id: u32) -> Vec<u8> {
     put32(&mut bytes, 0x13c, id);
     bytes[0x200..0x328].fill(0x5a);
     bytes[0x200..0x204].copy_from_slice(&[40, 1, 4, 9]); // 296 bytes
-    bytes[0x400..].copy_from_slice(&table());
+    bytes[0x400..].copy_from_slice(table);
     bytes
 }
+/// The overdrive minimum power percentage rides from the outer powerplay
+/// table into `Info`, for the `power1_cap` range.
+fn navi22_power_table_carries_overdrive_ppt_range() -> TestResult {
+    let mut firmware = table();
+    firmware[197] = 1;
+    put32(&mut firmware, 514, 30);
+    let prepared = prepare(&bios_table(&firmware, 0), None, identity()).unwrap();
+    if prepared.info().od_power_min_percent != Some(30) {
+        return TestResult::Fail("overdrive minimum percentage from the outer table");
+    }
+    firmware[197] = 0;
+    let prepared = prepare(&bios_table(&firmware, 0), None, identity()).unwrap();
+    if prepared.info().od_power_min_percent.is_some() {
+        return TestResult::Fail("unset overdrive capability must parse as None");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/power-navi22",
+    navi22_power_table_carries_overdrive_ppt_range
+);
 fn navi22_power_selects_board_source_and_preserves_sku_fields() -> TestResult {
     let mut firmware = table();
     firmware[DRIVER_BYTES + 100] = 0x7b;
