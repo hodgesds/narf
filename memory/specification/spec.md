@@ -2167,6 +2167,14 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   invalidation of its own, so the grow first drains every deferred-flush
   range overlapping it, the publisher gate `map_region` and fixed relocation
   already run: no CPU may reach a parked unmap's frames through the tail.
+- Every publisher of a mapping runs that gate: before publication, and under
+  the VMA transaction that keeps a new unmap from parking in the range
+  meanwhile, it drains the deferred-flush ranges overlapping what it
+  publishes. The publishers are `map_region`, hugetlb mapping, in-place
+  growth, fixed and movable relocation (`MREMAP_MAYMOVE`, and
+  `MREMAP_DONTUNMAP` whatever chose the destination), shared relocation and
+  aliasing, brk growth, and stack growth. Linux needs no such rule: munmap
+  completes `tlb_finish_mmu` before its range can be handed out again.
 - Non-fixed base-page relocation installs the disjoint destination before
   removing the source, publishes backing ownership exactly once, invalidates
   source translations before freeing a truncated tail, and leaves it intact

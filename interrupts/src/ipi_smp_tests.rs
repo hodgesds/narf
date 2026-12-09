@@ -828,6 +828,147 @@ kernel_test_in!(
     smoke_tlb_grow_over_deferred_unmap_seen_by_peer
 );
 
+/// A movable mremap lands in the first free hole, usually the VA of a
+/// mapping the program just unmapped, and invalidates only its source. The
+/// peer caches page Y; the boot CPU munmaps Y (parked in the deferred-flush
+/// quarantine) and relocates a page holding `2` onto Y's VA. Before the fix
+/// the relocation left the quarantine undrained and the peer kept reading
+/// Y's old frame through the moved mapping.
+fn smoke_tlb_relocate_over_deferred_unmap_seen_by_peer() -> TestResult {
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    let Some(space) = new_space(7) else {
+        return TestResult::Skip("could not build a test address space");
+    };
+    let hole = USER_VA + 0x1000;
+    let source = USER_VA + 0x40_0000;
+    let (Some(old), Some(moved)) = (frame_with(1), frame_with(2)) else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    if [(hole, old), (source, moved)].into_iter().any(|(va, frame)| {
+        space
+            .map_region(Region {
+                base: VirtAddr::new(va),
+                len: 0x1000,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: alloc::vec![frame].into(),
+            })
+            .is_err()
+    })
+        // SAFETY: fresh user root built by `new_for_user`.
+        || unsafe { space.materialize() }.is_err()
+    {
+        return TestResult::Fail("could not map the hole and source pages");
+    }
+    let saw = match peer_reread(&space, cpu, hole, 1, || {
+        space.punch_fixed(VirtAddr::new(hole), 0x1000).is_ok()
+            // SAFETY: both ranges lie in `space`'s own live root, which the
+            // boot CPU edits without running it.
+            && unsafe {
+                space.relocate_region(
+                    VirtAddr::new(source),
+                    0x1000,
+                    VirtAddr::new(hole),
+                    0x1000,
+                )
+            }
+            .is_ok()
+    }) {
+        Ok(saw) => saw,
+        Err(why) => return TestResult::Fail(why),
+    };
+    report(format_args!(
+        "relocate over deferred unmap: cpu{cpu} tag {} read {saw:#x} from the destination",
+        space.translation_tag()
+    ));
+    if saw != 2 {
+        return TestResult::Fail("a peer read the moved mapping through the unmapped page's frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_relocate_over_deferred_unmap_seen_by_peer
+);
+
+/// Growing the break republishes heap VA a brk shrink unmapped. The peer
+/// caches the last heap page; the boot CPU trims it (a tail punch of the
+/// heap mapping, parked in the deferred-flush quarantine), grows the break
+/// back over it and backs the page with `2`. Before the fix the growth left
+/// the quarantine undrained: the peer kept reading the trimmed page's frame
+/// while every other CPU saw the new one.
+fn smoke_tlb_brk_regrow_over_deferred_shrink_seen_by_peer() -> TestResult {
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    // SAFETY: builds a fresh user root sharing the kernel half.
+    let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+        return TestResult::Skip("could not build a test address space");
+    };
+    let space = Arc::new(space);
+    let tail = USER_VA + 0x1000;
+    let (Some(kept), Some(old)) = (frame_with(7), frame_with(1)) else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    if space
+        .map_region(Region {
+            base: VirtAddr::new(USER_VA),
+            len: 0x2000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![kept, old].into(),
+        })
+        .is_err()
+        // SAFETY: fresh user root built by `new_for_user`.
+        || unsafe { space.materialize() }.is_err()
+    {
+        return TestResult::Fail("could not map the heap");
+    }
+    let saw = match peer_reread(&space, cpu, tail, 1, || {
+        if space.punch_fixed(VirtAddr::new(tail), 0x1000).is_err()
+            || space
+                .brk_extend_region(VirtAddr::new(USER_VA), tail, 1)
+                .is_err()
+        {
+            return false;
+        }
+        // SAFETY: the boot CPU never ran `space`, so it caches nothing for
+        // the tail; the demand install edits `space`'s own root.
+        if unsafe { space.demand_alloc_page(VirtAddr::new(tail)) }.is_err() {
+            return false;
+        }
+        let Some(frame) = space
+            .lookup(VirtAddr::new(tail))
+            .and_then(|region| {
+                let index = ((tail - region.base.as_u64()) >> 12) as usize;
+                region.phys.get(index).copied()
+            })
+            .filter(|frame| frame.raw() != 0)
+        else {
+            return false;
+        };
+        // SAFETY: the frame was just demand-allocated for the tail and is
+        // reachable through the direct map.
+        unsafe { frame.kernel_mut_ptr::<u64>().write_volatile(2) };
+        true
+    }) {
+        Ok(saw) => saw,
+        Err(why) => return TestResult::Fail(why),
+    };
+    report(format_args!(
+        "brk regrow over deferred shrink: cpu{cpu} tag {} read {saw:#x} from the tail",
+        space.translation_tag()
+    ));
+    if saw != 2 {
+        return TestResult::Fail("a peer read the regrown heap through the trimmed page's frame");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_brk_regrow_over_deferred_shrink_seen_by_peer
+);
+
 static KVA: AtomicU64 = AtomicU64::new(0);
 
 /// A kernel (vmalloc) mapping the peer cached while running one address

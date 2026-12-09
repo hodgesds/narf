@@ -4824,6 +4824,201 @@ kernel_test_in!(
     smoke_memory_grow_region_drains_deferred_unmap_of_tail
 );
 
+/// A fresh user address space in which a munmap of the page at `parked` is
+/// still sitting in the deferred-flush quarantine, for the publisher-gate
+/// cases below. A second page in the same page table stays mapped, so the
+/// unmap is one that parks rather than one that drains.
+fn space_with_parked_unmap(parked: u64) -> Result<crate::AddressSpace, TestResult> {
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    // SAFETY: fresh user root used only by the calling smoke.
+    let a = unsafe { AddressSpace::new_for_user() }
+        .map_err(|_| TestResult::Skip("new_for_user failed"))?;
+    for base in [parked, parked + 0x10_000] {
+        if a.map_region(Region {
+            base: VirtAddr::new(base),
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0)].into(),
+        })
+        .is_err()
+        {
+            return Err(TestResult::Fail("test mappings were rejected"));
+        }
+    }
+    if a.punch_fixed(VirtAddr::new(parked), 0x1000).is_err() {
+        return Err(TestResult::Fail("munmap of the page failed"));
+    }
+    if !a.__test_deferred_flush_overlaps(VirtAddr::new(parked), 0x1000) {
+        return Err(TestResult::Skip("the munmap was not deferred"));
+    }
+    Ok(a)
+}
+
+/// Growing the break republishes heap VA a brk shrink unmapped. The shrink
+/// is a small punch that parks in the deferred-flush quarantine, so the grow
+/// must retire it first, as `map_region` does. Before the fix it did not: a
+/// CPU that had cached a trimmed heap page kept reaching its parked frame
+/// while other CPUs faulted in a fresh one, so two threads saw different
+/// memory at the same heap address. Linux `do_brk_flags` runs after the
+/// shrink's `tlb_finish_mmu` (the `brk` syscall, mm/mmap.c).
+fn smoke_memory_brk_grow_drains_deferred_unmap() -> TestResult {
+    use crate::VirtAddr;
+
+    const HEAP_TAIL: u64 = 0x0000_0080_1200_0000;
+    let a = match space_with_parked_unmap(HEAP_TAIL) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.brk_extend_region(VirtAddr::new(HEAP_TAIL), HEAP_TAIL, 1)
+        .is_err()
+    {
+        return TestResult::Fail("brk growth over the unmapped page failed");
+    }
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(HEAP_TAIL), 0x1000) {
+        return TestResult::Fail("brk growth published heap a deferred munmap still quarantines");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_brk_grow_drains_deferred_unmap
+);
+
+/// A movable mremap lands in the first free hole, which is usually the VA
+/// of a mapping the program just unmapped. Its move invalidates the source
+/// only, so it must retire a parked unmap of the destination first. Linux
+/// `move_vma` (mm/mremap.c) can rely on the earlier munmap being complete.
+fn smoke_memory_relocate_drains_deferred_unmap_of_destination() -> TestResult {
+    use crate::{PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const HOLE: u64 = 0x0000_0080_1400_0000;
+    const SOURCE: u64 = 0x0000_0080_1480_0000;
+    let a = match space_with_parked_unmap(HOLE) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.map_region(Region {
+        base: VirtAddr::new(SOURCE),
+        len: 0x1000,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("source mapping was rejected");
+    }
+    // SAFETY: both ranges lie in this smoke's own live user root.
+    if unsafe { a.relocate_region(VirtAddr::new(SOURCE), 0x1000, VirtAddr::new(HOLE), 0x1000) }
+        .is_err()
+    {
+        return TestResult::Fail("relocation into the unmapped hole failed");
+    }
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(HOLE), 0x1000) {
+        return TestResult::Fail("mremap moved a mapping onto VA a deferred munmap quarantines");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_relocate_drains_deferred_unmap_of_destination
+);
+
+/// MREMAP_DONTUNMAP with a hinted or kernel-chosen destination reaches the
+/// move without passing the fixed wrapper's gate; it must drain as well.
+fn smoke_memory_dontunmap_drains_deferred_unmap_of_destination() -> TestResult {
+    use crate::{MremapLimits, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const HOLE: u64 = 0x0000_0080_1600_0000;
+    const SOURCE: u64 = 0x0000_0080_1680_0000;
+    let a = match space_with_parked_unmap(HOLE) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.map_region(Region {
+        base: VirtAddr::new(SOURCE),
+        len: 0x1000,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("source mapping was rejected");
+    }
+    let moved = a.with_vma_transaction(|| {
+        // SAFETY: the VMA transaction is held and both ranges lie in this
+        // smoke's own live user root.
+        unsafe {
+            a.dontunmap_region_locked_limited(
+                VirtAddr::new(SOURCE),
+                0x1000,
+                VirtAddr::new(HOLE),
+                MremapLimits::UNLIMITED,
+            )
+        }
+    });
+    if moved.is_err() {
+        return TestResult::Fail("MREMAP_DONTUNMAP into the unmapped hole failed");
+    }
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(HOLE), 0x1000) {
+        return TestResult::Fail(
+            "MREMAP_DONTUNMAP moved pages onto VA a deferred munmap quarantines",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_dontunmap_drains_deferred_unmap_of_destination
+);
+
+/// Stack growth publishes the gap under the guard page. A mapping that used
+/// to sit there may have an unmap still parked, which the growth must retire
+/// before the stack covers that VA (Linux `expand_downwards`, mm/vma.c).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_stack_growth_drains_deferred_unmap_below_guard() -> TestResult {
+    use crate::{PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const GUARD: u64 = 0x0000_0080_1800_1000;
+    let below = GUARD - 0x1000;
+    let a = match space_with_parked_unmap(below) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.map_region(Region {
+        base: VirtAddr::new(GUARD),
+        len: 0x1000,
+        perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("stack guard was rejected");
+    }
+    // Mapping the guard is itself a publication next to the parked page; it
+    // must not have drained it, or the growth below proves nothing.
+    if !a.__test_deferred_flush_overlaps(VirtAddr::new(below), 0x1000) {
+        return TestResult::Skip("the munmap did not stay deferred");
+    }
+    // SAFETY: live user root; the fault lands in this smoke's guard page.
+    let grown = unsafe { a.try_grow_stack(VirtAddr::new(GUARD + 8)) };
+    let still_parked = a.__test_deferred_flush_overlaps(VirtAddr::new(below), 0x1000);
+    // Same disposal as the stack-growth smokes above.
+    core::mem::forget(a);
+    if grown.is_err() {
+        return TestResult::Fail("stack growth over the unmapped page failed");
+    }
+    if still_parked {
+        return TestResult::Fail("stack growth published VA a deferred munmap still quarantines");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_stack_growth_drains_deferred_unmap_below_guard
+);
+
 /// A relocating mremap must move live translations and ownership together:
 /// the old leaves disappear, resident frames reappear at the destination
 /// without copying, and a grown tail stays absent for demand paging.

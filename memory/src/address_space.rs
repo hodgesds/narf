@@ -4144,6 +4144,16 @@ impl AddressSpace {
             .filter(|end| *end <= Self::USER_HALF_END)
             .ok_or(AddressSpaceError::OutOfRange)?;
 
+        // Deferred-flush publisher gate (see `map_region_inner`). A brk
+        // shrink tail-punches the heap, and a small punch parks in the
+        // quarantine with no cross-CPU invalidation; growing the break again
+        // publishes the same VA. Without the drain a CPU that cached a
+        // trimmed heap page keeps reaching its parked frame while every other
+        // CPU faults a fresh one in: two threads then see different memory
+        // at one heap address (glibc trims and regrows the main arena this
+        // way). Linux has no quarantine: `do_brk_flags` runs only after the
+        // shrinking `do_vmi_align_munmap` finished its `tlb_finish_mmu`.
+        self.flush_deferred_if_overlapping(grow_lo, add_pages as u64);
         let mut regions = self.regions.lock();
         let mut tail_perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::BRK_HEAP;
         tail_perms.0 |= regions.future_lock.region_bits().0;
@@ -6246,6 +6256,15 @@ impl AddressSpace {
         let (old_lo, old_hi, new_lo, new_hi) =
             Self::relocation_bounds(old_base, old_len, new_base, new_len)?;
 
+        // Deferred-flush publisher gate (see `map_region_inner`). A movable
+        // mremap lands in the first hole the unmapped-area search finds,
+        // which is very often the VA of a mapping the program just unmapped
+        // and whose unmap is still parked. The move invalidates the source
+        // range only, so without the drain a CPU that cached the previous
+        // mapping keeps reaching its parked frames through the relocated
+        // one. Linux `move_vma` needs no such step: the earlier munmap's
+        // `tlb_finish_mmu` completed before the hole could be found.
+        self.flush_deferred_if_overlapping(new_lo, (new_hi - new_lo) >> 12);
         // Preserve the established huge -> regular lock ordering. Keeping
         // both tables locked through leaf installation makes the region table
         // the authority for the entire move: no sibling can map or tear down
@@ -7027,6 +7046,11 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let (old_lo, old_hi, new_lo, new_hi) =
             Self::relocation_bounds(old_base, len, new_base, len)?;
+        // Deferred-flush publisher gate (see `map_region_inner`): the
+        // hinted and cursor-chosen destinations reach here without passing
+        // the fixed wrapper's gate, and the pages move to a VA whose earlier
+        // unmap may still be parked.
+        self.flush_deferred_if_overlapping(new_lo, (new_hi - new_lo) >> 12);
         self.check_dontunmap_source_locked(old_base, len)?;
         let huge = self.huge_regions.lock();
         if huge.iter().any(|region| {
@@ -11899,6 +11923,14 @@ impl AddressSpace {
         };
 
         let _vma_guard = self.vma_transaction.lock();
+        // Deferred-flush publisher gate (see `map_region_inner`): the grown
+        // interval, new guard page included, is published below with no
+        // invalidation of its own, and a mapping that used to sit under the
+        // stack may have an unmap still parked there. The held VMA
+        // transaction keeps a new unmap from parking in it before
+        // publication. Linux `expand_downwards` relies on the earlier
+        // munmap having finished its `tlb_finish_mmu`.
+        self.flush_deferred_if_overlapping(plan.new_guard_base, plan.npages.saturating_add(1));
         let huge = self.huge_regions.lock();
         let mut regions = self.regions.lock();
         let huge_bytes = huge
