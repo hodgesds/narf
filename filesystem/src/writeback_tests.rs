@@ -992,8 +992,11 @@ fn smoke_writeback_sync_does_not_miss_dropped_direct_writeback() -> TestResult {
     };
     // Start direct writeback and stall it in `writepages`: the guard is
     // armed and `I_SYNC` is set.
-    let mut direct = core::pin::pin!(writeback::write_inode_now(&gated.wb, true));
-    if poll_mut(&mut direct).is_some() {
+    // Boxed, not `pin!`: dropping a `Pin<&mut _>` is a no-op, so the
+    // `drop(direct)` below only ends the guard's life if the future
+    // itself is owned — and the guard's exit is what this test is about.
+    let mut direct = Box::pin(writeback::write_inode_now(&gated.wb, true));
+    if poll_mut(&mut direct.as_mut()).is_some() {
         return TestResult::Fail("a stalled direct writeback completed");
     }
     // A second inode, dirtied strictly after the first, so it sits on

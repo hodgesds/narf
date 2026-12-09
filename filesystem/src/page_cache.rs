@@ -2551,9 +2551,7 @@ impl WritebackIter<'_> {
         }
         // A mapping without a host inode has no writeback state to walk:
         // the iterator is empty (see `FileMapping::writeback_iter`).
-        let Some(host) = self.host else {
-            return None;
-        };
+        let host = self.host?;
         let cache = &self.mapping.cache;
         let (fs_id, inode) = (self.mapping.fs_id, self.mapping.inode);
         let integrity = wbc.sync_mode == WbSyncMode::All;
