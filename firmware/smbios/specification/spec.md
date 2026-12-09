@@ -59,15 +59,18 @@ runs before `pci-probe-all` (`Stage::Device`), mirroring Linux's
 `dmi_setup` from `setup_arch`. It ports `drivers/firmware/dmi_scan.c`
 (`src/discover.rs`):
 
-1. **EFI** (`narf_boot::firmware_handoff().efi_system_table`, i.e.
-   multiboot2 tag 12 from Limine / GRUB on UEFI): the system table
-   must carry `EFI_SYSTEM_TABLE_SIGNATURE` (`efi_systab_init`); its
-   configuration table (`nr_tables` @104, `tables` @112, 24-byte
-   `{guid, u64}` rows, at most `MAX_EFI_CONFIG_TABLES`, a later
-   duplicate GUID overriding) yields `efi.smbios3`
+1. **EFI** (`narf_boot::efi_config_tables()`): the boot handoff's
+   `efi_config_parse_tables` (boot/ §3), run in `parse_raw` on the
+   system table from multiboot2 tag 12 or `/chosen`, before `frame/`'s
+   `SetVirtualAddressMap` converts the configuration-table pointer.
+   The system table must carry `EFI_SYSTEM_TABLE_SIGNATURE`
+   (`efi_systab_init`); its rows (`nr_tables` @104, `tables` @112,
+   24-byte `{guid, u64}`, at most `MAX_EFI_CONFIG_TABLES`, a later
+   duplicate GUID overriding) yield `efi.smbios3`
    (`SMBIOS3_TABLE_GUID`) and `efi.smbios` (`SMBIOS_TABLE_GUID`).
-   `efi.smbios3` is tried first; if it fails to decode or its table
-   cannot be read, `efi.smbios`.
+   `dmi-scan` runs after the transition and does not walk the system
+   table itself. `efi.smbios3` is tried first; if it fails to decode
+   or its table cannot be read, `efi.smbios`.
 2. **Loader copies** (NARF addition — Linux is its own EFI stub): the
    multiboot2 tag-13 entry points, `_SM3_` before `_SM_`.
 3. **Legacy scan**, only when EFI is not enabled and only on x86_64
@@ -276,13 +279,11 @@ pub struct KernelPhys;                           // direct-map reader, < 512 GiB
 pub struct TableLocation { pub base: u64, pub len: u32, pub num: u16, pub version: u32 }
 pub enum Source { EfiSmbios3, EfiSmbios, LoaderSmbios3, LoaderSmbios,
                   LegacySmbios3, LegacySmbios }
-pub struct Sources { pub efi_system_table: Option<u64>,
+pub struct Sources { pub efi: Option<narf_boot::EfiConfigTables>, // recorded at handoff
                      pub loader_smbios3: Option<[u8; 32]>,
                      pub loader_smbios: Option<[u8; 32]>, pub legacy_scan: bool }
 pub fn smbios3_present(buf: &[u8; 32]) -> Option<TableLocation>; // dmi_smbios3_present
 pub fn dmi_present(buf: &[u8; 32]) -> Option<TableLocation>;     // dmi_present
-pub fn efi_smbios_tables(systab: u64, mem: &dyn PhysRead)
-    -> Option<(Option<u64>, Option<u64>)>;       // (efi.smbios3, efi.smbios); None = not EFI
 pub fn scan_legacy_region<T>(region: &[u8],
     try_entry: impl FnMut(&[u8; 32], bool /*sm3*/) -> Option<T>) -> Option<T>;
 pub fn scan_machine(src: &Sources, mem: &dyn PhysRead) -> Option<RawTable>;
@@ -349,6 +350,7 @@ table regardless of what ran later.
 | `smoke_smbios_ep3_linux_window`      | `_SM3_` 24..=32, checksum, be24 version |
 | `smoke_smbios_ep_linux_window`       | `_SM_` 30..=32, fixups, bare `_DMI_` |
 | `smoke_smbios_efi_config_table`      | GUID rows, last duplicate wins, signature |
+| `smoke_smbios_efi_tables_recorded_before_svam` | B650I handoff: `efi.smbios3` recorded before the converted pointer; found via `EfiSmbios3`, not the loader copy |
 | `smoke_smbios_scan_machine_efi_precedence` | SMBIOS3 first, fallback to 32-bit |
 | `smoke_smbios_scan_machine_no_legacy_under_efi` | no F-segment scan under EFI; loader tag; unreadable table |
 | `smoke_smbios_legacy_scan_order`     | SM3 pass first, q-16 window, last paragraph |

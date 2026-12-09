@@ -336,6 +336,19 @@ fn esrt_reservation() -> Option<(u64, u64)> {
     crate::esrt::find(systab, map, &read)?.reservation()
 }
 
+/// The Memory Attributes Table the EFI handoff publishes
+/// ([`crate::memattr`]), read through the direct map as [`store_efi_handoff`]
+/// reads the EFI memory map. Before `frame/`'s `SetVirtualAddressMap`,
+/// which converts the system table's `ConfigurationTable` pointer.
+fn memattr_handoff() -> Option<Result<crate::memattr::MemAttr, crate::memattr::Refused>> {
+    let systab = crate::firmware::firmware_handoff().efi_system_table?;
+    // efi_memattr_init runs only with an EFI memory map.
+    crate::firmware::efi_memory_map()?;
+    let stride = crate::firmware::efi_memory_map_descriptor_size();
+    let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+    crate::memattr::find(systab, stride, &read)
+}
+
 /// Parse a Linux-compatible U-Boot-style FDT handoff.
 ///
 /// Tolerates a null or bogus DTB pointer: when QEMU's `-kernel` path
@@ -386,6 +399,12 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // SetVirtualAddressMap step. Absent on device-tree-only boots.
     if let Some(blob) = dtb {
         store_efi_handoff(blob);
+        // efi_config_parse_tables: record the configuration-table entries
+        // later consumers read, before SetVirtualAddressMap converts the
+        // ConfigurationTable pointer.
+        let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+        // SAFETY: single-threaded boot, before any reader runs.
+        unsafe { crate::firmware::record_efi_config_tables(&read) };
         // early_init_dt_verify: of_fdt_crc32 over fdt_totalsize bytes.
         if let Some(phys) = dtb_phys {
             crate::dtb_crc::record(phys.raw(), blob);
@@ -465,6 +484,74 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
                         crate::bgrt::record_accepted(bgrt);
                     }
                 }
+            }
+        }
+        // efi_config_parse_tables + efi_memattr_init: the Memory Attributes
+        // Table, kept out of the allocator. Recorded as used only when kept.
+        match memattr_handoff() {
+            None => {}
+            Some(Err(refused)) => crate::memattr::record(Err(refused)),
+            Some(Ok(table)) => match table.reservation() {
+                Some((lo, hi))
+                    if reservation_len + usize::from(initramfs.is_some()) < reservations.len() =>
+                {
+                    reservations[reservation_len] = Reservation {
+                        addr: lo,
+                        size: hi - lo,
+                    };
+                    reservation_len += 1;
+                    crate::memattr::record(Ok(table));
+                }
+                _ => crate::memattr::record(Err(crate::memattr::Refused::NotKept(table))),
+            },
+        }
+        // efi_tpm_eventlog_init: the TPM event logs too. A main log that
+        // cannot be kept is not used; a final-events table that cannot be
+        // kept is not appended.
+        if let Some(tables) = crate::firmware::efi_config_tables() {
+            let (log, note) = crate::tpm_eventlog::init(&tables, &read);
+            // Leave the initrd's slot free.
+            let (cap, initrd_slot) = (reservations.len(), usize::from(initramfs.is_some()));
+            let free = |len: usize| len + initrd_slot < cap;
+            match log {
+                None => crate::tpm_eventlog::record(None, note),
+                Some(mut log) => match log.log_reservation() {
+                    Some((lo, hi)) if free(reservation_len) => {
+                        reservations[reservation_len] = Reservation {
+                            addr: lo,
+                            size: hi - lo,
+                        };
+                        reservation_len += 1;
+                        let mut note = note;
+                        if let Some(f) = log.final_log {
+                            match log.final_reservation() {
+                                Some((lo, hi)) if free(reservation_len) => {
+                                    reservations[reservation_len] = Reservation {
+                                        addr: lo,
+                                        size: hi - lo,
+                                    };
+                                    reservation_len += 1;
+                                }
+                                _ => {
+                                    log.final_log = None;
+                                    note = Some(crate::tpm_eventlog::Note::FinalNotKept {
+                                        phys: f.phys,
+                                        size: crate::tpm_eventlog::EFI_TCG2_FINAL_EVENTS_TABLE_SIZE
+                                            + f.size,
+                                    });
+                                }
+                            }
+                        }
+                        crate::tpm_eventlog::record(Some(log), note);
+                    }
+                    _ => crate::tpm_eventlog::record(
+                        None,
+                        Some(crate::tpm_eventlog::Note::LogNotKept {
+                            phys: log.log,
+                            size: log.log_size,
+                        }),
+                    ),
+                },
             }
         }
         if let Some(initrd) = initramfs {

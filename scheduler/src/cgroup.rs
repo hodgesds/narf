@@ -229,9 +229,10 @@ pub fn apply_priority(pid: u64, nice: i8) -> bool {
         if let Some(ref mut dq) = *g {
             if let Some(slot) = dq.iter_mut().find(|s| s.id == want) {
                 slot.spec.priority = priority;
-                // The slot is already queue-visible. Poison the homogeneous
-                // ClassScheduler shortcut under the same queue lock before a
-                // later dispatch can observe a non-default priority.
+                // The slot is already queue-visible. Recount it under the
+                // same queue lock, before a later dispatch can observe the
+                // new priority: a non-default one closes the homogeneous
+                // ClassScheduler shortcut, a return to the default reopens it.
                 crate::publish_class_fifo_shape(cpu, slot);
                 return true;
             }

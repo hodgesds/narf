@@ -570,6 +570,17 @@ pub(crate) struct WriteStamp {
     registered: bool,
 }
 
+/// [`write_stamp`] for a write to `ops`. An object that holds no file pages
+/// ([`super::holds_file_pages`]) has no batch to be ordered against, so its
+/// writes register nothing and take no lock.
+pub(crate) fn write_stamp_for(ops: &dyn FileOps) -> WriteStamp {
+    if super::holds_file_pages(ops) {
+        write_stamp()
+    } else {
+        WriteStamp::locked()
+    }
+}
+
 pub(crate) fn write_stamp() -> WriteStamp {
     let mut in_flight = IN_FLIGHT.lock();
     let seq = WRITEBACK_SEQ.load(Ordering::Acquire);
@@ -583,7 +594,8 @@ pub(crate) fn write_stamp() -> WriteStamp {
 impl WriteStamp {
     /// For a write made under the file's writeback lock: no batch of this
     /// file can run between the write and its report, so the report always
-    /// settles the bytes and holds no other page back.
+    /// settles the bytes and holds no other page back. Also the stamp of a
+    /// write to an object without file pages, which has no batches at all.
     fn locked() -> Self {
         Self {
             seq: u64::MAX,
@@ -1440,6 +1452,13 @@ pub(crate) async fn write_and_note(
     offset: u64,
     bytes: Vec<u8>,
 ) -> (Result<usize, FsError>, Vec<u8>) {
+    // A pipe, socket or anon-inode file has no pages to keep in step with:
+    // Linux reaches `generic_perform_write` only through a file's
+    // `address_space`, and `eventfd_write` or `sock_write_iter` never does.
+    if !super::holds_file_pages(ops.as_ref()) {
+        let result = ops.write(offset, &bytes).await;
+        return (result, bytes);
+    }
     let entry = entry_identity(ops.as_ref())
         .and_then(lookup)
         .map(|(file, _)| file);

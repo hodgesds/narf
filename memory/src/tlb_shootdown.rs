@@ -262,6 +262,9 @@ pub fn active_as_bitmap(cpu: u32) -> u64 {
 
 /// Idle-CPU mask: bit `i` = 1 => CPU `i` is between task polls and may
 /// defer an x86 software invalidation to `mark_busy` before its next dispatch.
+/// An idle CPU can still have a user root loaded (lazy TLB); it then keeps
+/// reading as running that root, so an invalidation that frees page-table
+/// pages interrupts it instead (`freed_tables_targets`).
 static IDLE_MASK: AtomicU64 = AtomicU64::new(0);
 
 /// CPUs that elided an IPI while idle and therefore owe a complete local
@@ -416,6 +419,25 @@ fn tag0_roots_tracked() -> bool {
     narf_arch::x86_64::cr::NARF_X86_CACHED_CR4.load(Ordering::Acquire)
         & narf_arch::x86_64::cr::CR4_PCIDE
         == 0
+}
+
+/// Online CPUs whose live or announced CR3 root is `root`: the CPUs running a
+/// task of that address space and the CPUs that hold it lazily, between
+/// tasks or idle (Linux `mm_cpumask`). These are the CPUs an invalidation of
+/// the address space must reach; [`shootdown_owned`] interrupts them, or, for
+/// an idle one when no page-table page is freed, charges it a flush before
+/// its next dispatch.
+///
+/// A snapshot for diagnostics and tests: senders go through `shootdown*`,
+/// whose handshakes close the races against a concurrent load.
+#[cfg(target_arch = "x86_64")]
+pub fn root_holder_mask(root: u64) -> u64 {
+    running_root_mask(
+        narf_lib::smp::online_bitmap(),
+        root,
+        &CURRENT_ROOT,
+        &LOADING_ROOT,
+    )
 }
 
 /// CPUs among `candidates` whose live or announced CR3 root is `root`.

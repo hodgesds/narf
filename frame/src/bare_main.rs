@@ -1027,6 +1027,80 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
+    // `mitigations=` (Linux `mitigations_parse_cmdline`): the global switch
+    // the selections below start from. Recorded before any of them reads it.
+    {
+        use narf_arch::mitigations;
+        let selection = mitigations::parse_cmdline(
+            narf_boot::args().tokens(),
+            mitigations::ARCH_HAS_ATTACK_VECTORS,
+            |unsupported| {
+                let _ = writeln!(console::Writer, "{unsupported}");
+            },
+        );
+        mitigations::select(selection);
+        // Linux `cpu_print_attack_vectors`, which only x86 has.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = writeln!(console::Writer, "{selection}");
+        }
+        // NARF's only arm64 mitigation is SSBS, always on. Linux would turn
+        // it off here; NARF has no arm64 mode that runs tasks without it.
+        #[cfg(target_arch = "aarch64")]
+        if selection.off() {
+            let _ = writeln!(
+                console::Writer,
+                "mitigations=off: the Spectre-v4 (SSBS) mitigation stays on"
+            );
+        }
+    }
+
+    // Spectre v2: whether the baseline protects the kernel (Automatic IBRS
+    // or IBRS) and sets STIBP, from `mitigations=` (Linux
+    // `spectre_v2_select_mitigation`, `spectre_v2_user_select_mitigation`).
+    // A deselected half is logged with Linux's line for it
+    // (`spectre_v2_strings[SPECTRE_V2_NONE]`,
+    // `spectre_v2_user_strings[SPECTRE_V2_USER_NONE]`).
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::spec_ctrl;
+        let spectre_v2 = spec_ctrl::select_spectre_v2_mitigation();
+        if spec_ctrl::spectre_v2_bug_present() {
+            if !spectre_v2.kernel {
+                let _ = writeln!(console::Writer, "Spectre V2 : Vulnerable");
+            }
+            // Linux says nothing about user space on a CPU without STIBP.
+            if !spectre_v2.stibp && spec_ctrl::features().stibp {
+                let _ = writeln!(console::Writer, "Spectre V2 : User space: Vulnerable");
+            }
+        }
+    }
+
+    // Speculative Store Bypass: one mode for the system, selected here from
+    // `spec_store_bypass_disable=` / `nospec_store_bypass_disable`,
+    // `mitigations=` and the boot CPU, before any CPU applies its policy
+    // (Linux `ssb_select_mitigation`). The default is per-task control
+    // through prctl; the line below is the one Linux logs.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::spec_ctrl;
+        let selection = spec_ctrl::parse_ssb_cmdline(narf_boot::args().tokens());
+        if let Some(value) = selection.ignored {
+            let _ = writeln!(
+                console::Writer,
+                "Speculative Store Bypass: Ignoring unknown spec_store_bypass_disable option ({value})."
+            );
+        }
+        let ssb = spec_ctrl::select_ssb_mitigation(selection.cmd);
+        if ssb.bug {
+            let _ = writeln!(
+                console::Writer,
+                "Speculative Store Bypass: {}",
+                ssb.mode.as_str()
+            );
+        }
+    }
+
     // Apply the protected boot policy on the BSP itself. The API is
     // current-CPU scoped so future per-core policy changes cannot silently
     // weaken siblings. APs repeat this before becoming scheduler-visible.
@@ -3674,20 +3748,23 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     // the resulting gap instead of assuming a log
                     // exists; a malformed log fails closed (nothing
                     // replayed) and is reported.
+                    // What efi_tpm_eventlog_init reported at handoff.
+                    if let Some(note) = narf_boot::tpm_eventlog::note() {
+                        let _ = writeln!(console::Writer, "  measured-boot: {}", note);
+                    }
                     match measure::ingest_firmware_event_log() {
                         Ok(ingest) => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  measured-boot: firmware event log ingested: {} main + {} final events{}",
+                                "  measured-boot: firmware event log ingested: {} main + {} final events",
                                 ingest.main_events,
-                                ingest.final_events,
-                                if ingest.full_chain { " (full chain)" } else { " (final-events only)" }
+                                ingest.final_events
                             );
                         }
                         Err(measure::FirmwareIngestError::NoFirmwareLog) => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  measured-boot: no firmware event log published (non-EFI or no TCG2 table)"
+                                "  measured-boot: no firmware event log published (non-EFI or no TPM event log table)"
                             );
                         }
                         Err(e) => {

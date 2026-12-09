@@ -2633,3 +2633,54 @@ kernel_test_in!(
     "userspace/writeback",
     smoke_fill_racing_an_invalidation_is_read_again
 );
+
+/// A write to an object that holds no file pages — an eventfd here, likewise a
+/// pipe, a socket or any other anon-inode file — stays out of the cache's
+/// bookkeeping: it registers no in-flight stamp and counts no content change
+/// (Linux `eventfd_write` never reaches `generic_perform_write`). A file
+/// keeps both.
+fn smoke_write_to_object_without_file_pages_skips_cache_bookkeeping() -> TestResult {
+    let in_flight = || IN_FLIGHT.lock().values().sum::<usize>();
+    let eventfd = crate::io_mux::EventFd::new(0, 0) as Arc<dyn FileOps>;
+    if crate::mapped_file::holds_file_pages(eventfd.as_ref()) {
+        return TestResult::Fail("an eventfd was classed as holding file pages");
+    }
+    let changes = content_changes(eventfd.mmap_backing_identity());
+    let registered = in_flight();
+    {
+        let stamp = write_stamp_for(eventfd.as_ref());
+        if in_flight() != registered {
+            return TestResult::Fail("an eventfd write registered an in-flight stamp");
+        }
+        drop(stamp);
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut write = core::pin::pin!(write_and_note(
+        Arc::clone(&eventfd),
+        0,
+        1u64.to_ne_bytes().to_vec()
+    ));
+    match write.as_mut().poll(&mut cx) {
+        Poll::Ready((Ok(8), _)) => {}
+        _ => return TestResult::Fail("the eventfd write did not complete"),
+    }
+    if content_changes(eventfd.mmap_backing_identity()) != changes || in_flight() != registered {
+        return TestResult::Fail("an eventfd write went through the page cache's bookkeeping");
+    }
+
+    let fixture = Fixture::new(1);
+    if !crate::mapped_file::holds_file_pages(fixture.ops().as_ref()) {
+        return TestResult::Fail("a regular file was classed as holding no file pages");
+    }
+    let stamp = write_stamp_for(fixture.ops().as_ref());
+    let held = in_flight();
+    drop(stamp);
+    if held != registered + 1 {
+        return TestResult::Fail("a file write must register its in-flight stamp");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/writeback",
+    smoke_write_to_object_without_file_pages_skips_cache_bookkeeping
+);

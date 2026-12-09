@@ -259,12 +259,126 @@ fn account_freed_frames(node: usize, pages: usize) {
     ALLOC.node_free_frames[node].fetch_add(pages, Ordering::Relaxed);
 }
 
+/// Lock-free copy of one buddy zone's page counters, for readers that only
+/// need the numbers: the watermark and lowmem-reserve gates every allocation
+/// consults, kswapd's reclaim goal, the per-CPU cache sizing.
+///
+/// The zone's own bookkeeping (`BuddyZone::free_frame_count`,
+/// `BuddyZone::total_frames`) changes only under the zone lock, and every
+/// holder republishes both counters as it releases the lock
+/// ([`ZoneLockGuard`]'s `Drop`). A reader therefore sees exactly the values a
+/// lock holder left behind — the state it would have read by taking the lock
+/// just after that holder — without taking it. This is Linux's
+/// `zone_page_state(zone, NR_FREE_PAGES)` / `zone_managed_pages(zone)`, which
+/// `zone_watermark_fast` reads as plain atomics and never under `zone->lock`
+/// (mm/page_alloc.c, include/linux/vmstat.h).
+///
+/// Kept on its own cache line so readers on other CPUs do not share a line
+/// with the lock word or the free lists.
 #[repr(align(64))]
-struct BuddyZoneLock(IrqSafeSpinLock<BuddyZone>);
+struct ZoneCounters {
+    /// Base pages on the zone's buddy free lists (per-CPU caches excluded).
+    free: AtomicUsize,
+    /// Base pages the zone manages.
+    total: AtomicUsize,
+}
+
+impl ZoneCounters {
+    #[inline]
+    fn publish(&self, zone: &BuddyZone) {
+        // A hold that changed nothing (a statistics read, a refused
+        // allocation) leaves the line clean for the readers.
+        let free = zone.free_frame_count();
+        if self.free.load(Ordering::Relaxed) != free {
+            self.free.store(free, Ordering::Release);
+        }
+        let total = zone.total_frames();
+        if self.total.load(Ordering::Relaxed) != total {
+            self.total.store(total, Ordering::Release);
+        }
+    }
+}
+
+/// One buddy zone behind its lock, with the lock-free counter copy readers
+/// use instead of the lock. The zone is reachable only through [`Self::lock`]
+/// / [`Self::try_lock`], whose guard republishes the counters on release, so
+/// no path can change a zone and leave the copy stale.
+#[repr(C, align(64))]
+struct BuddyZoneLock {
+    zone: IrqSafeSpinLock<BuddyZone>,
+    counters: ZoneCounters,
+}
 
 impl BuddyZoneLock {
     const fn new_in_zone(zone: buddy::Zone) -> Self {
-        Self(IrqSafeSpinLock::new(BuddyZone::new_in_zone(zone)))
+        Self {
+            zone: IrqSafeSpinLock::new(BuddyZone::new_in_zone(zone)),
+            counters: ZoneCounters {
+                free: AtomicUsize::new(0),
+                total: AtomicUsize::new(0),
+            },
+        }
+    }
+
+    #[inline]
+    fn lock(&self) -> ZoneLockGuard<'_> {
+        ZoneLockGuard {
+            zone: self.zone.lock(),
+            counters: &self.counters,
+        }
+    }
+
+    #[inline]
+    fn try_lock(&self) -> Option<ZoneLockGuard<'_>> {
+        self.zone.try_lock().map(|zone| ZoneLockGuard {
+            zone,
+            counters: &self.counters,
+        })
+    }
+
+    /// Base pages on the zone's buddy free lists, as the last lock holder
+    /// left them. Lock-free.
+    #[inline]
+    fn free_frames(&self) -> usize {
+        self.counters.free.load(Ordering::Acquire)
+    }
+
+    /// Base pages the zone manages, as the last lock holder left them.
+    /// Lock-free.
+    #[inline]
+    fn total_frames(&self) -> usize {
+        self.counters.total.load(Ordering::Acquire)
+    }
+}
+
+/// A held buddy-zone lock. Republishes the zone's counters into its
+/// [`ZoneCounters`] before the lock is released.
+struct ZoneLockGuard<'a> {
+    zone: narf_lib::sync::IrqSafeSpinLockGuard<'a, BuddyZone>,
+    counters: &'a ZoneCounters,
+}
+
+impl core::ops::Deref for ZoneLockGuard<'_> {
+    type Target = BuddyZone;
+    #[inline]
+    fn deref(&self) -> &BuddyZone {
+        &self.zone
+    }
+}
+
+impl core::ops::DerefMut for ZoneLockGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut BuddyZone {
+        &mut self.zone
+    }
+}
+
+impl Drop for ZoneLockGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Runs before the field drop that releases the lock: the published
+        // pair is this hold's final state, and no later holder's.
+        self.counters.publish(&self.zone);
     }
 }
 
@@ -290,7 +404,7 @@ static REBALANCE_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 /// the scale tests can state how much work one interrupts-off section of the
 /// allocator is allowed to do. Everywhere else it is the bare lock guard.
 struct ZoneGuard {
-    zone: narf_lib::sync::IrqSafeSpinLockGuard<'static, BuddyZone>,
+    zone: ZoneLockGuard<'static>,
     #[cfg(feature = "kernel-test")]
     node: usize,
     #[cfg(feature = "kernel-test")]
@@ -335,7 +449,7 @@ impl Drop for ZoneGuard {
 /// Take (`node`, `zone`)'s zone lock for an allocation or free.
 #[inline]
 fn lock_zone(node: usize, zone: buddy::Zone) -> ZoneGuard {
-    let zone = ZONES[node][zone.index()].0.lock();
+    let zone = ZONES[node][zone.index()].lock();
     ZoneGuard {
         #[cfg(feature = "kernel-test")]
         entry: zone.op_stats(),
@@ -520,7 +634,7 @@ pub fn write_free_state(out: &mut impl fmt::Write) -> fmt::Result {
         let mut blocks = [[0usize; BUDDY_ORDER_COUNT]; buddy::NUM_MIGRATE_TYPES];
         let mut busy = false;
         for zone_entry in ZONES[node].iter() {
-            let Some(zone) = zone_entry.0.try_lock() else {
+            let Some(zone) = zone_entry.try_lock() else {
                 busy = true;
                 break;
             };
@@ -1286,8 +1400,8 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
     // split is a property of each frame's address from the start, not a
     // later carve-out: every donated range is split at the 4 GiB
     // boundary and each half goes to its own zone.
-    let mut zone0_dma = ZONES[0][buddy::Zone::Dma32.index()].0.lock();
-    let mut zone0_normal = ZONES[0][buddy::Zone::Normal.index()].0.lock();
+    let mut zone0_dma = ZONES[0][buddy::Zone::Dma32.index()].lock();
+    let mut zone0_normal = ZONES[0][buddy::Zone::Normal.index()].lock();
     // First pass: count total + reserved frames for stats.
     for r in usable {
         let start = r.start.raw();
@@ -1351,7 +1465,7 @@ pub unsafe fn init_from_map(usable: &[UsableRegion], exclude: &[(u64, u64)]) {
     #[cfg(feature = "frame-alloc-audit")]
     for zones in &ZONES {
         for zone in zones {
-            zone.0.lock().enable_audit();
+            zone.lock().enable_audit();
         }
     }
     // Publish only after every free list and accounting field is complete.
@@ -1407,13 +1521,13 @@ pub fn reserve_for_slab_promotion() {
     let need: usize = ZONES
         .iter()
         .flat_map(|zones| zones.iter())
-        .map(|zone| zone.0.lock().reservation_bytes())
+        .map(|zone| zone.lock().reservation_bytes())
         .sum();
     ensure_bootstrap_headroom(need);
 
     for zones in &ZONES {
         for zone in zones {
-            zone.0.lock().reserve_growth_capacity();
+            zone.lock().reserve_growth_capacity();
         }
     }
     // Give every boot frame a state word, then have each zone mirror its free
@@ -1435,7 +1549,7 @@ pub fn reserve_for_slab_promotion() {
     FRAME_INDEX.fill(buddy::STATE_LEGACY);
     for (node, zones) in ZONES.iter().enumerate() {
         for zone in zones {
-            zone.0.lock().enable_index(&FRAME_INDEX, node);
+            zone.lock().enable_index(&FRAME_INDEX, node);
         }
     }
     // `frame-poison-check`: every free frame holds the poison from here on,
@@ -1445,7 +1559,7 @@ pub fn reserve_for_slab_promotion() {
     {
         for zones in &ZONES {
             for zone in zones {
-                zone.0.lock().poison_free_blocks();
+                zone.lock().poison_free_blocks();
             }
         }
         FRAME_INDEX.enable_content_check();
@@ -1696,8 +1810,8 @@ pub fn rebalance_to_topology() {
     // atomically to later hot paths.
     for z in 0..buddy::NUM_ZONES {
         for (target, target_zones) in ZONES.iter().enumerate().skip(1) {
-            let mut src = ZONES[0][z].0.lock();
-            let mut dst = target_zones[z].0.lock();
+            let mut src = ZONES[0][z].lock();
+            let mut dst = target_zones[z].lock();
             src.drain_into(&mut dst, |frame_no| {
                 let phys = frame_no << PAGE_SHIFT;
                 phys_to_node(phys) == target
@@ -1707,7 +1821,7 @@ pub fn rebalance_to_topology() {
     for (node, zones) in ZONES.iter().enumerate() {
         let mut total = 0usize;
         for (zi, zone) in zones.iter().enumerate() {
-            let zone_total = zone.0.lock().free_frame_count();
+            let zone_total = zone.lock().free_frame_count();
             ALLOC.node_total_frames_zoned[node][zi].store(zone_total, Ordering::Relaxed);
             total += zone_total;
         }
@@ -1813,8 +1927,8 @@ pub unsafe fn online_memory_range(
     let end_frame = first_frame + frame_count;
     let dma_end = end_frame.min(buddy::Zone::DMA32_LIMIT_FRAME);
     let normal_start = first_frame.max(buddy::Zone::DMA32_LIMIT_FRAME);
-    let mut zone_dma = ZONES[node][buddy::Zone::Dma32.index()].0.lock();
-    let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].0.lock();
+    let mut zone_dma = ZONES[node][buddy::Zone::Dma32.index()].lock();
+    let mut zone_normal = ZONES[node][buddy::Zone::Normal.index()].lock();
     let can_donate = (first_frame >= dma_end
         || zone_dma.can_donate_without_growth(first_frame, dma_end - first_frame))
         && (normal_start >= end_frame
@@ -1898,17 +2012,17 @@ pub fn offline_memory_range(start: PhysAddr, len: u64) -> Result<usize, MemoryHo
     let normal_start = first_frame.max(buddy::Zone::DMA32_LIMIT_FRAME);
     let mut removed_dma = false;
     if first_frame < dma_end {
-        let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].0.lock();
+        let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].lock();
         if !zone.remove_free_range(first_frame, dma_end - first_frame) {
             return Err(MemoryHotplugError::Busy);
         }
         removed_dma = true;
     }
     if normal_start < end_frame {
-        let mut zone = ZONES[range.node][buddy::Zone::Normal.index()].0.lock();
+        let mut zone = ZONES[range.node][buddy::Zone::Normal.index()].lock();
         if !zone.remove_free_range(normal_start, end_frame - normal_start) {
             if removed_dma {
-                let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].0.lock();
+                let mut zone = ZONES[range.node][buddy::Zone::Dma32.index()].lock();
                 zone.donate(first_frame, dma_end - first_frame);
             }
             return Err(MemoryHotplugError::Busy);
@@ -6199,6 +6313,7 @@ fn frame_node_mask() -> u64 {
 }
 
 /// Managed base pages in `zone`, summed over every node holding frames.
+/// Lock-free: reads each zone's published counter ([`ZoneCounters`]).
 pub fn zone_total(zone: buddy::Zone) -> usize {
     let mut total = 0;
     let mut nodes = frame_node_mask();
@@ -6208,7 +6323,7 @@ pub fn zone_total(zone: buddy::Zone) -> usize {
         if node >= MAX_NUMA_NODES {
             break;
         }
-        total += lock_zone(node, zone).total_frames();
+        total += ZONES[node][zone.index()].total_frames();
     }
     total
 }
@@ -6219,6 +6334,10 @@ pub fn zone_total(zone: buddy::Zone) -> usize {
 /// Cached frames count as free here, as in Linux where pcp pages count
 /// toward the zone's free pages; the reserve gates therefore see the
 /// same free count the allocator can actually hand out.
+///
+/// Lock-free, like Linux's `zone_page_state(z, NR_FREE_PAGES)`: this runs
+/// in the reserve gate of every frame allocation, where taking the zone
+/// lock for a counter would put one global lock on every CPU's fast path.
 pub fn zone_free(zone: buddy::Zone) -> usize {
     let mut free = 0;
     let mut nodes = frame_node_mask();
@@ -6228,28 +6347,28 @@ pub fn zone_free(zone: buddy::Zone) -> usize {
         if node >= MAX_NUMA_NODES {
             break;
         }
-        free += lock_zone(node, zone).free_frame_count();
+        free += ZONES[node][zone.index()].free_frames();
         free += FRAME_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed);
         free += 2 * PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed);
     }
     free
 }
 
-/// Managed base pages in (`node`, `zone`).
+/// Managed base pages in (`node`, `zone`). Lock-free ([`ZoneCounters`]).
 pub fn node_zone_total(node: usize, zone: buddy::Zone) -> usize {
     if node >= MAX_NUMA_NODES {
         return 0;
     }
-    lock_zone(node, zone).total_frames()
+    ZONES[node][zone.index()].total_frames()
 }
 
 /// Free base pages in (`node`, `zone`) — buddy free lists plus that
-/// node's per-CPU caches for the zone.
+/// node's per-CPU caches for the zone. Lock-free ([`ZoneCounters`]).
 pub fn node_zone_free(node: usize, zone: buddy::Zone) -> usize {
     if node >= MAX_NUMA_NODES {
         return 0;
     }
-    lock_zone(node, zone).free_frame_count()
+    ZONES[node][zone.index()].free_frames()
         + FRAME_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed)
         + 2 * PAIR_CACHE_FREE[node][zone.index()].load(Ordering::Relaxed)
 }
@@ -6292,7 +6411,7 @@ pub fn node_free_blocks_zoned(node: usize, zone: buddy::Zone) -> [usize; BUDDY_O
         return counts;
     }
     let zi = zone.index();
-    let zone = ZONES[node][zi].0.lock();
+    let zone = ZONES[node][zi].lock();
     for (order, count) in counts.iter_mut().enumerate() {
         *count = zone.free_block_count(order as u8);
     }
@@ -6319,7 +6438,7 @@ pub fn node_free_blocks_zoned_mt(
     if node >= MAX_NUMA_NODES {
         return counts;
     }
-    let zone = ZONES[node][zone.index()].0.lock();
+    let zone = ZONES[node][zone.index()].lock();
     for (order, count) in counts.iter_mut().enumerate() {
         *count = zone.free_block_count_mt(order as u8, mt);
     }
@@ -6339,7 +6458,7 @@ pub fn is_numa_aware() -> bool {
 pub fn validate_no_overlap() -> Result<(), (usize, u64, u8, u8)> {
     for (i, zones) in ZONES.iter().enumerate() {
         for zone in zones {
-            if let Err((f, oa, ob)) = zone.0.lock().validate_no_overlap() {
+            if let Err((f, oa, ob)) = zone.lock().validate_no_overlap() {
                 return Err((i, f, oa, ob));
             }
         }
@@ -6369,16 +6488,68 @@ fn smoke_buddy_zone_locks_are_independent() -> narf_kernel_test::TestResult {
             }
         }
     }
-    let _held = ZONES[0][0].0.lock();
-    if ZONES[0][1].0.try_lock().is_none() {
+    let _held = ZONES[0][0].lock();
+    if ZONES[0][1].try_lock().is_none() {
         return TestResult::Fail("locking one zone blocks the other zone of the same node");
     }
-    if ZONES[1][0].0.try_lock().is_none() {
+    if ZONES[1][0].try_lock().is_none() {
         return TestResult::Fail("locking one buddy zone blocks another node");
     }
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("memory/frame", smoke_buddy_zone_locks_are_independent);
+
+/// The lock-free counters the watermark gates read are the zone's own: under
+/// a zone's lock, with every earlier holder's release behind us, the
+/// published pair equals the zone's bookkeeping. A path that changed a zone
+/// without republishing (boot seeding, the NUMA rebalance, hot-add) would
+/// leave the gates comparing a stale free count against the watermarks.
+#[cfg(feature = "kernel-test")]
+fn smoke_zone_counters_match_the_zone_under_its_lock() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+
+    let mut managed = 0usize;
+    for zones in ZONES.iter() {
+        for entry in zones.iter() {
+            let zone = entry.lock();
+            if entry.free_frames() != zone.free_frame_count() {
+                return TestResult::Fail("published free count differs from the zone's");
+            }
+            if entry.total_frames() != zone.total_frames() {
+                return TestResult::Fail("published managed count differs from the zone's");
+            }
+            managed += zone.total_frames();
+        }
+    }
+    if managed == 0 {
+        return TestResult::Fail("no buddy zone manages any frame");
+    }
+    // The readers built on the counters agree with a locked walk.
+    for zone in [buddy::Zone::Dma32, buddy::Zone::Normal] {
+        let mut total = 0usize;
+        let mut nodes = frame_node_mask();
+        while nodes != 0 {
+            let node = nodes.trailing_zeros() as usize;
+            nodes &= nodes - 1;
+            if node >= MAX_NUMA_NODES {
+                break;
+            }
+            total += ZONES[node][zone.index()].lock().total_frames();
+            if node_zone_total(node, zone) != ZONES[node][zone.index()].lock().total_frames() {
+                return TestResult::Fail("node_zone_total differs from the locked zone");
+            }
+        }
+        if zone_total(zone) != total {
+            return TestResult::Fail("zone_total differs from the locked zones");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "memory/frame",
+    smoke_zone_counters_match_the_zone_under_its_lock
+);
 
 /// `alloc_pages_below` (Linux `dma_set_coherent_mask` semantics): every
 /// byte of the block is <= the limit, and a limit no RAM satisfies is an
@@ -7695,7 +7866,7 @@ mod scale_tests {
     fn op_stats(node: usize) -> buddy::ZoneOpStats {
         let mut total = buddy::ZoneOpStats::default();
         for zone in &ZONES[node] {
-            let stats = zone.0.lock().op_stats();
+            let stats = zone.lock().op_stats();
             total.frees += stats.frees;
             total.allocs += stats.allocs;
             total.find_steps += stats.find_steps;
@@ -7970,6 +8141,75 @@ mod scale_tests {
         scale_zone_lock_traffic_follows_the_zone_batch
     );
 
+    /// A frame served from this CPU's cache takes no zone lock at all: not for
+    /// the frame, and not for the counters its reserve gate compares against
+    /// the zone's watermarks and lowmem reserve. Linux reads those counters as
+    /// atomics (`zone_watermark_fast` -> `zone_page_state`, mm/page_alloc.c),
+    /// so `zone->lock` is taken once per pcp batch and never per page. Reading
+    /// them under the zone lock instead cost every user allocation four
+    /// acquisitions of one global lock and every kernel allocation three.
+    ///
+    /// The hold counter is per node, not per CPU, so another CPU allocating
+    /// from the same node can add to it; the quietest of a few attempts is the
+    /// figure that belongs to this CPU's allocations.
+    fn scale_cached_order0_alloc_takes_no_zone_lock() -> TestResult {
+        const FRAMES: usize = 8;
+        const ATTEMPTS: usize = 16;
+        let node = match scale_node() {
+            Ok(node) => node,
+            Err(skip) => return skip,
+        };
+        if !affordable(node, FRAMES) {
+            return TestResult::Skip("not enough free order-0 frames on this node");
+        }
+        let holds = &ZONE_HOLD_STATS[node];
+        let mut least = u64::MAX;
+        for _ in 0..ATTEMPTS {
+            // Leave at least `FRAMES` of the node's frames in this CPU's
+            // cache, so the allocations below need no refill.
+            let Some(primed) = take_frames(node, FRAMES) else {
+                return TestResult::Skip("not enough free order-0 frames on this node");
+            };
+            for phys in &primed {
+                free_pages(PhysFrame::new(*phys), 0);
+            }
+            let before = holds.acquisitions.load(Ordering::Relaxed);
+            let mut taken = [PhysAddr::new(0); FRAMES];
+            let mut count = 0usize;
+            for (i, slot) in taken.iter_mut().enumerate() {
+                let ctx = if i % 2 == 0 {
+                    AllocContext::User
+                } else {
+                    AllocContext::Kernel
+                };
+                let Ok(frame) = alloc_frame_on_inner_ctx(node, ctx) else {
+                    break;
+                };
+                *slot = frame.start_address();
+                count += 1;
+            }
+            let acquisitions = holds.acquisitions.load(Ordering::Relaxed) - before;
+            for phys in &taken[..count] {
+                free_pages(PhysFrame::new(*phys), 0);
+            }
+            if count != FRAMES {
+                return TestResult::Skip("the reserve gate refused an order-0 allocation");
+            }
+            least = least.min(acquisitions);
+            if least == 0 {
+                return TestResult::Pass;
+            }
+        }
+        fail(format!(
+            "{least} zone-lock acquisitions for {FRAMES} cached order-0 allocations in the \
+             quietest of {ATTEMPTS} attempts; a cached allocation must take none"
+        ))
+    }
+    kernel_test_in!(
+        "memory/frame/scale",
+        scale_cached_order0_alloc_takes_no_zone_lock
+    );
+
     /// Frames parked in per-CPU caches must stay reachable for a higher-order
     /// allocation: a drain has to put every one of them back in the buddy,
     /// coalesced. Split an order-10 block into its 1024 frames, free them one
@@ -8089,7 +8329,7 @@ mod scale_tests {
             ZONES.iter().all(|node_zones| {
                 node_zones
                     .iter()
-                    .all(|zone| zone.0.lock().validate_index().is_ok())
+                    .all(|zone| zone.lock().validate_index().is_ok())
             })
         };
         if !lists_agree() {

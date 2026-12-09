@@ -141,6 +141,8 @@ enum CtxPhase {
     /// fspick, or after fsmount (`vfs_clean_context`): parameters and
     /// CMD_RECONFIGURE accepted.
     ReconfParams,
+    /// A CMD_RECONFIGURE is running with the context lock released.
+    Reconfiguring,
     /// A CMD_CREATE / CMD_RECONFIGURE failed; the context is dead.
     Failed,
 }
@@ -550,6 +552,13 @@ pub(crate) fn reconfigure_super(
     if sb_mask & !sb::RMT_MASK != 0 {
         return Err(EINVAL);
     }
+    // Every disk filesystem's `->reconfigure` starts with `sync_filesystem`
+    // (`fat_reconfigure`, `ext2_reconfigure`, `btrfs_reconfigure`, ext4 and
+    // xfs before going read-only): what the superblock still holds in memory
+    // reaches the disk under the options it was written with. Done here once
+    // for every filesystem; it returns at once for a read-only superblock,
+    // and a failure does not stop the remount, as it does not there.
+    let _ = crate::handlers::poll_blocking(narf_filesystem::sync_filesystem(fs));
     // `reconfigure_super` always calls the filesystem's `->reconfigure`: a
     // devpts remount with no options resets every option to its default
     // (`devpts_reconfigure`). A filesystem with no reconfigure op ignores an
@@ -1187,28 +1196,49 @@ pub fn sys_fsconfig(ctx: &mut dyn TrapContext) {
         // `vfs_cmd_reconfigure`: only from FS_CONTEXT_RECONF_PARAMS (fspick,
         // or after fsmount), else -EBUSY; a failure leaves the context FAILED.
         FSCONFIG_CMD_RECONFIGURE => {
-            let result = with_contexts(|m| {
+            // Claim the context, then release its IRQ-safe lock before the
+            // filesystem syncs and reconfigures: both wait for I/O. Linux
+            // holds `fc->uapi_mutex`, a sleeping lock, across the call; the
+            // `Reconfiguring` phase answers a concurrent `fsconfig` EBUSY as
+            // CMD_CREATE's `Creating` does.
+            let inputs = with_contexts(|m| {
                 let context = m.get_mut(&id)?;
                 if context.phase != CtxPhase::ReconfParams {
                     return Some(Err(None));
                 }
                 let fs = context.created.clone()?;
-                let options = filesystem_reconfigure_options(context);
-                let result = reconfigure_super(&fs, context.sb_flags, context.sb_mask, &options);
-                match result {
-                    // `vfs_clean_context`: the filesystem's parameters and
-                    // `sb_flags` are dropped, the phase returns to taking
-                    // parameters. `sb_flags_mask` is NOT reset there, so a
-                    // second bare CMD_RECONFIGURE re-applies the masked bits
-                    // from the now-zero `sb_flags` — Linux's behaviour too.
-                    Ok(()) => {
-                        context.options.clear();
-                        context.sb_flags = 0;
-                    }
-                    Err(_) => context.phase = CtxPhase::Failed,
-                }
-                Some(result.map_err(Some))
+                context.phase = CtxPhase::Reconfiguring;
+                Some(Ok((
+                    fs,
+                    context.sb_flags,
+                    context.sb_mask,
+                    filesystem_reconfigure_options(context),
+                )))
             });
+            let result = match inputs {
+                Some(Ok((fs, sb_flags, sb_mask, options))) => {
+                    let result = reconfigure_super(&fs, sb_flags, sb_mask, &options);
+                    with_contexts(|m| {
+                        let context = m.get_mut(&id)?;
+                        match result {
+                            // `vfs_clean_context`: the filesystem's parameters
+                            // and `sb_flags` are dropped, the phase returns to
+                            // taking parameters. `sb_flags_mask` is NOT reset
+                            // there, so a second bare CMD_RECONFIGURE re-applies
+                            // the masked bits from the now-zero `sb_flags` —
+                            // Linux's behaviour too.
+                            Ok(()) => {
+                                context.options.clear();
+                                context.sb_flags = 0;
+                                context.phase = CtxPhase::ReconfParams;
+                            }
+                            Err(_) => context.phase = CtxPhase::Failed,
+                        }
+                        Some(result.map_err(Some))
+                    })
+                }
+                other => other.map(|claimed| claimed.map(|_| ())),
+            };
             match result {
                 Some(Ok(())) => ctx.set_return(ok(0)),
                 Some(Err(None)) => ctx.set_return(err(EBUSY)),

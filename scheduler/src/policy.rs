@@ -212,8 +212,8 @@ pub struct CpuLoad {
 /// slot is detached from the queue during its poll, so this is how a policy
 /// sees the runner. `vdeadline` is the runner's EEVDF virtual-deadline
 /// protection horizon (`vruntime`-at-dispatch + base slice). Fair policies
-/// check current's runnable eligibility before honoring that protection. See
-/// `specification/scheduling-policies.md` §5.
+/// honor that protection first and test current's runnable eligibility once
+/// it has run out. See `specification/scheduling-policies.md` §5.
 #[derive(Copy, Clone, Debug)]
 pub struct CurrentTask {
     pub id: TaskId,
@@ -332,6 +332,8 @@ pub enum DispatchReason {
 }
 
 /// Actual core-charged execution, excluding IRQ and direct-peer execution.
+/// The run of a direct-transfer target is its own record, delivered when the
+/// target switches away.
 #[derive(Copy, Clone, Debug)]
 pub struct TaskRuntime {
     pub task: TaskHandle,
@@ -393,6 +395,9 @@ pub struct CpuStateChange {
 /// slot.
 pub struct RunQueue<'a> {
     pub(crate) inner: &'a VecDeque<crate::TaskSlot>,
+    /// A runnable task of this CPU that is in no queue; see
+    /// [`RunQueue::with_waiting`].
+    pub(crate) waiting: Option<SchedRow>,
 }
 
 impl<'a> fmt::Debug for RunQueue<'a> {
@@ -409,7 +414,25 @@ impl<'a> RunQueue<'a> {
     /// `pick_next_for_cpu`.
     #[inline]
     pub(crate) fn projected(q: &'a VecDeque<crate::TaskSlot>) -> Self {
-        Self { inner: q }
+        Self {
+            inner: q,
+            waiting: None,
+        }
+    }
+
+    /// [`projected`](Self::projected) for a wake-preemption decision, plus
+    /// one runnable task of this CPU that is in no queue: the woken root of a
+    /// direct handoff, whose slot its executor keeps while the target runs.
+    /// [`iter_sched`](Self::iter_sched) yields it after the queued slots, so
+    /// a hook that weighs the running task against its peers counts it. It
+    /// has no slot to pick: `len`, `front` and `iter_meta` describe the queue
+    /// alone.
+    #[inline]
+    pub(crate) fn with_waiting(
+        q: &'a VecDeque<crate::TaskSlot>,
+        waiting: Option<SchedRow>,
+    ) -> Self {
+        Self { inner: q, waiting }
     }
 
     /// Number of slots currently on the queue.
@@ -444,22 +467,29 @@ impl<'a> RunQueue<'a> {
     /// NO per-slot `TaskMeta` (budget/account/view) copy — an EevdfScheduler
     /// pick/preempt scan is O(n) in cheap `Copy` rows. One shared `now_cycles()`
     /// for the whole scan. Does not allocate.
+    ///
+    /// In a wake-preemption decision the scan can end with one row for a
+    /// runnable task that is in no queue (the woken root of a direct handoff).
+    /// A pick never sees that row.
     pub fn iter_sched(&self) -> impl Iterator<Item = SchedRow> + '_ {
         let now = narf_time::now_cycles();
-        self.inner.iter().map(move |slot| SchedRow {
-            wake_reason: slot
-                .awake
-                .blocking_wake
-                .load(Ordering::Acquire)
-                .then_some(WakeReason::BlockingIo),
-            handle: TaskHandle::from_id(slot.id),
-            class: slot.spec.class,
-            priority: slot.spec.priority,
-            eligibility: crate::user_policy::budget_view(slot, now).eligibility,
-            runnable: slot.awake.executor_runnable(),
-            addr_space: slot.addr_space.is_some(),
-            vruntime: slot.sched_vruntime(),
-        })
+        self.inner
+            .iter()
+            .map(move |slot| SchedRow {
+                wake_reason: slot
+                    .awake
+                    .blocking_wake
+                    .load(Ordering::Acquire)
+                    .then_some(WakeReason::BlockingIo),
+                handle: TaskHandle::from_id(slot.id),
+                class: slot.spec.class,
+                priority: slot.spec.priority,
+                eligibility: crate::user_policy::budget_view(slot, now).eligibility,
+                runnable: slot.awake.executor_runnable(),
+                addr_space: slot.addr_space.is_some(),
+                vruntime: slot.sched_vruntime(),
+            })
+            .chain(self.waiting)
     }
 
     /// Handle for the front-most candidate, without detaching it.
@@ -562,8 +592,9 @@ pub trait Scheduler: Any + Send + Sync + 'static {
         None
     }
 
-    /// Observe charged execution at an executor boundary, with no READY lock
-    /// held. The currently installed policy receives the event; execution may
+    /// Observe charged execution: at an executor boundary, or as the target
+    /// of a direct transfer switches away. No READY lock is held. The
+    /// currently installed policy receives the event; execution may
     /// have begun under a prior policy during replacement. This never changes
     /// core budget charging. Must not allocate, block or re-enter scheduling.
     fn on_task_runtime(&self, _cpu: CpuId, _runtime: TaskRuntime) {}
@@ -1552,6 +1583,57 @@ pub(crate) fn account_task_runtime(cpu: usize, task: TaskId, cycles: u64, reason
     });
 }
 
+/// Deliver the run of a direct-transfer target to `cpu`'s policy.
+///
+/// The executor reports every dispatch it charges. A direct run has no
+/// executor round: it is reported as the target switches away, on `cpu`,
+/// with interrupts masked and no queue lock held. A wake dispatch is always
+/// reported. An ordinary one is reported only while the built-in
+/// blocking-I/O credit has debt for it to repay, which is all the policies
+/// that permit direct transfers do with it; that keeps the policy slot lock
+/// off the common direct switch.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn account_direct_runtime(
+    cpu: usize,
+    task: TaskId,
+    cycles: u64,
+    reason: DispatchReason,
+) {
+    if reason == DispatchReason::Policy && blocking::settled(cpu) {
+        return;
+    }
+    account_task_runtime(cpu, task, cycles, reason);
+}
+
+/// Test hook: `cpu`'s blocking-I/O wake credit, in cycles.
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn blocking_credit(cpu: usize) -> i64 {
+    blocking::credit(cpu)
+}
+
+/// Picks that took the homogeneous-FIFO shortcut below, for the tests that
+/// prove the shortcut is in use.
+#[cfg(any(test, feature = "kernel-test"))]
+static CLASS_FIFO_FAST_PICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn class_fifo_fast_pick_count() -> u64 {
+    CLASS_FIFO_FAST_PICKS.load(core::sync::atomic::Ordering::Acquire)
+}
+
+/// Picks that offered the queue to the policy's `pick_wakeup`, for the test
+/// that proves the offer stops once no blocking-I/O wakee is queued.
+#[cfg(any(test, feature = "kernel-test"))]
+static WAKEUP_SCANS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn wakeup_scan_count() -> u64 {
+    WAKEUP_SCANS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Pop a validated policy selection from the CPU's ready queue.
 pub(crate) fn pick_next_slot(
     scheduler: Option<&dyn Scheduler>,
@@ -1608,8 +1690,11 @@ pub(crate) fn pick_next_slot(
 
     // Providers identify a wakee; the installed policy decides whether that
     // information changes its selection. The usual validation scan below
-    // retains authority over eligibility, class and priority.
-    let wake_request = if urgent_id == 0 && crate::blocking::possible(cpu.0 as usize) {
+    // retains authority over eligibility, class and priority. The policy is
+    // asked only while such a wakee is in the queue.
+    let wake_request = if urgent_id == 0 && crate::blocking::queued(cpu.0 as usize, q) {
+        #[cfg(any(test, feature = "kernel-test"))]
+        WAKEUP_SCANS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         scheduler.and_then(|policy| policy.pick_wakeup(cpu, &RunQueue::projected(q)))
     } else {
         None
@@ -1632,14 +1717,17 @@ pub(crate) fn pick_next_slot(
         && q.front().is_some_and(|slot| slot.awake.executor_runnable());
 
     // The common executor queue contains only always-eligible Default/NORMAL
-    // tasks. Enqueue and live-priority mutation publish a monotone per-CPU
-    // guard before any exception becomes queue-visible, so the head is the
+    // tasks. Enqueue and live-priority mutation count an exception on this
+    // CPU before it becomes queue-visible, and the count falls again when the
+    // exception parks, moves or is dropped, so with a zero count the head is the
     // ClassScheduler's next FIFO position. Sleeping tasks are owned by the
     // per-CPU PARKED map, so READY's head is runnable except during a bounded
     // direct-handoff claim. This turns each common pick into one deque pop;
     // buddy ordering, a claimed head, mixed classes/priorities, budgets, and
     // cap-gated tasks retain the authoritative scan below.
     if class_fifo_fast {
+        #[cfg(any(test, feature = "kernel-test"))]
+        CLASS_FIFO_FAST_PICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Mirror the full scan's peer refresh before detaching the winner. A
         // queue with one slot has no peer; retaining a stale true there makes
         // sched_yield repeatedly switch to an empty executor. Publish before

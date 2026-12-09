@@ -1743,6 +1743,27 @@ unsafe fn prepare_direct_arch_state(task: &KernelTask) {
     }
 }
 
+/// Stack a blocking task must still have below it to fold staged wakes on
+/// its own stack. The fold moves task slots by value through a few frames,
+/// and a block can sit at the bottom of the deepest call chains the kernel
+/// has (see [`DEFAULT_KERNEL_STACK_BYTES`]). Below this the executor folds,
+/// on a stack that is shallow at that point.
+const FOLD_STACK_RESERVE: usize = 16 * 1024;
+
+/// Kernel stack left below the caller's frame. The caller must be running on
+/// `task`'s stack; a frame anywhere else reads as no room.
+#[inline]
+fn stack_room(task: &KernelTask) -> usize {
+    let marker = 0u8;
+    let here = core::ptr::from_ref(&marker) as u64;
+    let (base, top) = task.stack_bounds();
+    if here < base || here >= top {
+        0
+    } else {
+        (here - base) as usize
+    }
+}
+
 #[inline]
 fn direct_handoff_gate_open(cpu: usize, source: *mut KernelTask) -> bool {
     let direct_state = &DIRECT_HANDOFF[cpu];
@@ -1758,6 +1779,18 @@ fn direct_handoff_gate_open(cpu: usize, source: *mut KernelTask) -> bool {
 /// Try one transfer inside a bounded task-to-task batch. The target stays
 /// resident in READY under `direct_claimed`; only the fixed root may start the
 /// next transfer, and the batch must cross the executor after 64 returns.
+///
+/// The target is the exact wakee of a synchronous wake, the peer a
+/// `sched_yield` selects, or, for a task that blocks with neither, the head of
+/// the run queue or the queued blocking-I/O wakee the policy prefers to it:
+/// the blocking task picks its successor and switches to it without an
+/// executor round in between.
+///
+/// Per-task state that follows the running task is switched in
+/// [`prepare_direct_arch_state`], the one place both this transfer and the
+/// return to the root go through. State added for a task (Linux
+/// `__switch_to_xtra`, `arch/x86/kernel/process.c`) belongs there and in the
+/// executor's resume path, `poll_to_yield`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe fn try_direct_handoff(
     cpu: usize,
@@ -1771,6 +1804,25 @@ unsafe fn try_direct_handoff(
     let direct_state = &DIRECT_HANDOFF[cpu];
     if !direct_handoff_gate_open(cpu, source) {
         return false;
+    }
+    // A block picks its successor from `READY`. Fold what was woken before
+    // the block first, as the executor round would have: a wake issued
+    // earlier in this same system call is still staged. This runs with
+    // interrupts enabled (a masked park never comes here) and after the
+    // source withdrew its current-task publication, so no preemption can
+    // move the fold to another CPU.
+    // SAFETY: caller supplies the live current stackful task.
+    let source_ref = unsafe { &*source };
+    let blocking = !select_yield_peer
+        && task_wake_cell(source_ref).is_some_and(|cell| {
+            cell.direct_eligible.load(Ordering::Acquire) && !cell.flag.load(Ordering::Acquire)
+        });
+    if blocking && stack_room(source_ref) >= FOLD_STACK_RESERVE {
+        debug_assert!(
+            narf_arch::interrupts_enabled(),
+            "wake fold before a block entered with interrupts masked"
+        );
+        crate::fold_wakes_before_block(cpu);
     }
     narf_lib::sync::without_interrupts(|| {
         let urgent = crate::take_urgent_wake_cell(cpu);
@@ -1789,6 +1841,9 @@ unsafe fn try_direct_handoff(
             }
             return false;
         }
+        // Set: a preemption or a yield, which leaves the source runnable.
+        // Clear: a block, and any wake from here on is a wake of the root.
+        let source_runnable = source_cell.flag.load(Ordering::Acquire);
         let mut target = if let Some(cell) = urgent {
             let Some(target) = crate::claim_direct_handoff_target(cpu, &cell) else {
                 // Restore the ordinary home wake after an exact direct claim
@@ -1802,8 +1857,32 @@ unsafe fn try_direct_handoff(
                 return false;
             };
             target
-        } else {
+        } else if source_runnable {
+            // Still runnable: a preemption or a cooperative yield. Its place
+            // in the queue is the executor's to decide.
             return false;
+        } else {
+            // A genuine block with no exact wakee. Pick the next task here,
+            // on the blocking task's stack, when the executor's pick would
+            // choose the same one without its full scan.
+            let Some(target) = crate::claim_direct_block_target(cpu, source_cell.task) else {
+                return false;
+            };
+            target
+        };
+        // A claimed target this transfer cannot enter goes back to the
+        // executor: as its exact next choice, or, when the policy preferred
+        // it for its blocking-I/O wake, with the mark that makes the
+        // executor's pick put the same question to the policy and charge
+        // the answer.
+        let decline = |target: &crate::DirectHandoffTarget| {
+            if target.reason == crate::policy::DispatchReason::Wakeup {
+                crate::blocking::restore(cpu, &target.cell);
+                crate::release_direct_handoff_target(&target.cell, true);
+            } else {
+                crate::release_direct_handoff_target(&target.cell, true);
+                fallback(&target.cell);
+            }
         };
         // SAFETY: the run-queue claim keeps this non-null stackful target
         // allocation alive and excludes executor dispatch until release.
@@ -1816,27 +1895,50 @@ unsafe fn try_direct_handoff(
                 != target_ref.user_context.load(Ordering::Acquire).is_null()
             || target_ref.completed.load(Ordering::Acquire)
         {
-            crate::release_direct_handoff_target(&target.cell, true);
-            fallback(&target.cell);
+            decline(&target);
             return false;
         }
 
         let root_exec = source_ref.exec_ctx.load(Ordering::Acquire);
         if root_exec.is_null() {
-            crate::release_direct_handoff_target(&target.cell, true);
-            fallback(&target.cell);
+            decline(&target);
             return false;
         }
         let root_as = match crate::activate_direct_task(target.id, target.addr_space.take()) {
             Ok(root_as) => root_as,
             Err(()) => {
-                crate::release_direct_handoff_target(&target.cell, true);
-                fallback(&target.cell);
+                decline(&target);
                 return false;
             }
         };
 
         let root_sched = crate::current_sched_snapshot(cpu);
+        // The root's slot stays in its executor's frame while the target
+        // runs, so no run-queue scan finds it. Keep what a wake-preemption
+        // decision needs to weigh it against the target once it is woken:
+        // see `runnable_direct_root`. A nested poll leaves another task's
+        // snapshot published; the root is then not offered as a peer.
+        let root_sched_valid = root_sched.id.raw() == source_cell.task;
+        if root_sched_valid {
+            let started = source_ref.tsc_started.load(Ordering::Acquire);
+            let ran = if started == 0 {
+                0
+            } else {
+                narf_time::now_cycles().saturating_sub(started)
+            };
+            direct_state
+                .root_vruntime
+                .store(root_sched.vruntime.wrapping_add(ran), Ordering::Relaxed);
+            direct_state
+                .root_class
+                .store(root_sched.class.rank(), Ordering::Relaxed);
+            direct_state
+                .root_priority
+                .store(root_sched.priority.raw(), Ordering::Relaxed);
+        }
+        direct_state
+            .root_sched_valid
+            .store(root_sched_valid, Ordering::Relaxed);
         crate::publish_sched_snapshot(cpu, target.sched);
         crate::bump_vfloor(cpu, target.sched.vruntime);
 
@@ -1855,10 +1957,31 @@ unsafe fn try_direct_handoff(
             "direct handoff replaced a live root address space"
         );
         direct_state.root.store(source, Ordering::Release);
+        direct_state.target_wakeup.store(
+            target.reason == crate::policy::DispatchReason::Wakeup,
+            Ordering::Relaxed,
+        );
         let target_raw = Arc::into_raw(target.cell.clone()).cast_mut();
         let old = direct_state.target.swap(target_raw, Ordering::AcqRel);
         debug_assert!(old.is_null(), "nested direct target publication");
         direct_state.active.store(true, Ordering::Release);
+        // A wake that found the blocking root still published as this CPU's
+        // running task took it for a wake of the runner: it marked no
+        // runnable peer and raised no notification, leaving both to the
+        // executor the root was about to return to. The root is published
+        // off the CPU now, so a wake from here on does both itself. This
+        // check is for the one that came just before: store the identity,
+        // fence, then load the wake bit, against the waker's swap of the
+        // wake bit followed by its load of the identity. Linux closes the
+        // same window with `p->on_rq` and `p->on_cpu` in `try_to_wake_up`
+        // (`kernel/sched/core.c`).
+        if !source_runnable {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if source_cell.flag.load(Ordering::SeqCst) {
+                crate::note_runnable_peer(cpu as u32, source_cell.task);
+                crate::notify_wake_cpu(cpu as u32);
+            }
+        }
 
         user_perf_switch(source_cell.task, false, source_ref);
         user_perf_switch(target.id, true, target_ref);
@@ -1931,6 +2054,17 @@ unsafe fn finish_direct_handoff(cpu: usize, current: *mut KernelTask, preempted:
             .direct_runtime_cycles
             .fetch_add(ran, Ordering::AcqRel)
     };
+    // The executor reports each dispatch it charges to the policy. This run
+    // had no executor round, so it is reported from here: interrupts are
+    // masked and no queue lock is held, as that hook requires.
+    let reason = if direct_state.target_wakeup.swap(false, Ordering::Relaxed) {
+        crate::policy::DispatchReason::Wakeup
+    } else {
+        crate::policy::DispatchReason::Policy
+    };
+    // SAFETY: same owned target-cell reference established above.
+    let target_id = crate::TaskId(unsafe { (*target).task });
+    crate::policy::account_direct_runtime(cpu, target_id, ran, reason);
     // The root resumes the same slice. Exclude the cycles just charged to
     // the target from the elapsed time that preemption checks will see.
     let root_started = root_ref.tsc_started.load(Ordering::Acquire);
@@ -2200,14 +2334,25 @@ const MAX_DIRECT_ROOT_RETURNS: u32 = 64;
 #[repr(C, align(64))]
 struct DirectHandoffState {
     active: AtomicBool,
-    _active_pad: [u8; 7],
+    /// Whether `root_vruntime`, `root_class` and `root_priority` describe the
+    /// root of this handoff; see [`runnable_direct_root`].
+    root_sched_valid: AtomicBool,
+    root_class: core::sync::atomic::AtomicU8,
+    root_priority: core::sync::atomic::AtomicI8,
+    /// The target was picked for its blocking-I/O wake: its run is charged
+    /// to the policy as a wake dispatch when it ends.
+    target_wakeup: AtomicBool,
+    _active_pad: [u8; 3],
     root: AtomicPtr<KernelTask>,
     root_as: DirectRootAsCell,
     target: AtomicPtr<crate::WakeCell>,
     returned_root: AtomicPtr<KernelTask>,
     foreign_cycles: AtomicU64,
+    /// The root's virtual runtime as it switched to its target: the value it
+    /// was dispatched with plus what it has run since.
+    root_vruntime: AtomicU64,
     returns: AtomicU32,
-    _pad: [u8; 12],
+    _pad: [u8; 4],
 }
 
 /// Address-space owner displaced by a direct handoff on one CPU.
@@ -2257,14 +2402,19 @@ impl DirectHandoffState {
     const fn new() -> Self {
         Self {
             active: AtomicBool::new(false),
-            _active_pad: [0; 7],
+            root_sched_valid: AtomicBool::new(false),
+            root_class: core::sync::atomic::AtomicU8::new(0),
+            root_priority: core::sync::atomic::AtomicI8::new(0),
+            target_wakeup: AtomicBool::new(false),
+            _active_pad: [0; 3],
             root: AtomicPtr::new(core::ptr::null_mut()),
             root_as: DirectRootAsCell::new(),
             target: AtomicPtr::new(core::ptr::null_mut()),
             returned_root: AtomicPtr::new(core::ptr::null_mut()),
             foreign_cycles: AtomicU64::new(0),
+            root_vruntime: AtomicU64::new(0),
             returns: AtomicU32::new(0),
-            _pad: [0; 12],
+            _pad: [0; 4],
         }
     }
 }
@@ -2282,6 +2432,60 @@ static DIRECT_RETURN_COUNT: AtomicU64 = AtomicU64::new(0);
 #[inline]
 fn direct_handoff_active(cpu: usize) -> bool {
     DIRECT_HANDOFF[cpu].active.load(Ordering::Acquire)
+}
+
+/// The root of `cpu`'s direct handoff as a wake-preemption peer of the target
+/// running there, once a wake has made it runnable. `None` when no handoff is
+/// active, the root is still blocked, or the caller is not on `cpu`.
+///
+/// The root's slot stays in its executor's frame for the whole handoff, so a
+/// wake for it stages nothing in the wake list and no run-queue scan sees it.
+/// It is a runnable task of this CPU all the same, and the decision whether
+/// it preempts the target is the one a wake of any queued task gets (Linux
+/// `try_to_wake_up` -> `wakeup_preempt`, `kernel/sched/core.c`). The row
+/// carries the class and priority the root was dispatched with and its
+/// virtual runtime as it switched away. A dispatched, direct-eligible task
+/// has budget left, so it is offered as eligible.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn runnable_direct_root(cpu: usize) -> Option<crate::policy::SchedRow> {
+    let direct_state = DIRECT_HANDOFF.get(cpu)?;
+    if !direct_state.active.load(Ordering::Acquire) {
+        return None;
+    }
+    // A handoff begins and ends on its own CPU with interrupts masked, so
+    // masking them here holds the state, and the root it pins, still.
+    narf_lib::sync::without_interrupts(|| {
+        if this_cpu() != cpu
+            || !direct_state.active.load(Ordering::Acquire)
+            || !direct_state.root_sched_valid.load(Ordering::Relaxed)
+        {
+            return None;
+        }
+        let root = direct_state.root.load(Ordering::Acquire);
+        if root.is_null() {
+            return None;
+        }
+        // SAFETY: an active handoff pins its off-queue root until the target
+        // switches away, which happens on this CPU and cannot while
+        // interrupts are masked here.
+        let root = unsafe { &*root };
+        let cell = task_wake_cell(root)?;
+        if !cell.flag.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(crate::policy::SchedRow {
+            wake_reason: None,
+            handle: crate::policy::TaskHandle::from_id(crate::TaskId(cell.task)),
+            class: crate::priority::SchedClass::from_rank(
+                direct_state.root_class.load(Ordering::Relaxed),
+            ),
+            priority: crate::priority::Priority(direct_state.root_priority.load(Ordering::Relaxed)),
+            eligibility: crate::BudgetEligibility::Eligible,
+            runnable: true,
+            addr_space: !root.user_context.load(Ordering::Acquire).is_null(),
+            vruntime: direct_state.root_vruntime.load(Ordering::Relaxed),
+        })
+    })
 }
 
 /// Cycles included in the root adapter's wall interval but executed by its
@@ -5245,6 +5449,26 @@ pub unsafe fn maybe_resched_syscall_exit() {
     }
 }
 
+/// Fold the wakes published for `cpu` into its run queue, on the running
+/// task's stack as it returns to user mode. Returns whether any of them is a
+/// new runnable peer of that task, which is what asks for a wake-preemption
+/// decision.
+///
+/// A woken root of this CPU's direct handoff counts although the fold moved
+/// nothing for it: see [`runnable_direct_root`]. One exception is the exact
+/// synchronous wake issued on this CPU, whose waker is expected to block and
+/// then switches to the root itself (`try_direct_return_to_root`). Linux
+/// `preempt_sync` (`kernel/sched/fair.c`) likewise leaves a `WF_SYNC` waker
+/// its CPU. Such a root is still a peer in every decision another wake or
+/// the end of the protected slice asks for.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn fold_user_return_wakes(cpu: usize) -> bool {
+    let activated = crate::activate_pending_wakes(cpu);
+    activated != 0
+        || runnable_direct_root(cpu)
+            .is_some_and(|root| !crate::local_exact_wake_names(cpu, root.handle.task_id().raw()))
+}
+
 /// Finish an own-stack return to user mode with interrupts masked. A wake IPI
 /// received during a syscall stays pending until here. Queue growth and policy
 /// callbacks run with interrupts enabled on the task stack, after hard-IRQ
@@ -5293,11 +5517,7 @@ pub unsafe fn finish_user_return() {
             }
             notified |= crate::wake_notification_pending(cpu);
         }
-        let activated = if notified {
-            crate::activate_pending_wakes(cpu)
-        } else {
-            0
-        };
+        let woken = notified && fold_user_return_wakes(cpu);
         // Linux wakeup_preempt_fair skips a second decision when rescheduling
         // is already requested. Activation still runs first, so the executor
         // sees every published wake before selecting the next task.
@@ -5305,7 +5525,7 @@ pub unsafe fn finish_user_return() {
             crate::need_resched_pending(cpu) || task.need_resched.load(Ordering::Acquire);
         if resched_pending {
             task.wake_preempt_at.store(0, Ordering::Release);
-        } else if activated != 0 || reconsider {
+        } else if woken || reconsider {
             let started = task.tsc_started.load(Ordering::Acquire);
             let elapsed = narf_time::now_cycles().saturating_sub(started);
             let decision =
@@ -10022,6 +10242,853 @@ pub mod tests {
             TestResult::Pass
         }
     }
+
+    /// A slot that needs more than default-class FIFO selection closes the
+    /// direct transfer and the O(1) pick only while it is published on the
+    /// CPU. No queue reset runs between its departure and the checks: the
+    /// count must fall on its own.
+    fn smoke_direct_handoff_resumes_after_exception_leaves() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        use narf_capabilities::{Cap, Grant};
+        use narf_lib::sync::IrqSafeSpinLock;
+
+        const BOUND: usize = 64;
+        struct State {
+            target_waker: IrqSafeSpinLock<Option<Waker>>,
+            target_runs: AtomicU32,
+            exception_ran: AtomicBool,
+            failure: AtomicU32,
+            finished: AtomicBool,
+        }
+        impl State {
+            fn fail(&self, code: u32) {
+                let _ = self
+                    .failure
+                    .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        crate::__reset_queues_for_test();
+        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
+            return TestResult::Fail("install_scheduler(Class) failed");
+        }
+        let cpu = this_cpu();
+        if !crate::class_fifo_uniform(cpu) {
+            return TestResult::Fail("an empty CPU did not start with the uniform FIFO shape");
+        }
+        let pinned = crate::affinity::Affinity::pinned(crate::affinity::CpuId(cpu as u32));
+        let state = Arc::new(State {
+            target_waker: IrqSafeSpinLock::new(None),
+            target_runs: AtomicU32::new(0),
+            exception_ran: AtomicBool::new(false),
+            failure: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        });
+        let options = crate::StackfulOptions {
+            no_preempt: true,
+            ..Default::default()
+        };
+        let child = state.clone();
+        let target = crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("target wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                // Arm before counting the run, so the root never sees a run
+                // whose waker is not yet published.
+                *child.target_waker.lock() = Some(cx.waker().clone());
+                // The third run is the direct transfer; it parks again, so
+                // the task completes on an ordinary executor dispatch.
+                if child.target_runs.fetch_add(1, Ordering::AcqRel) < 3 {
+                    Poll::Pending
+                } else {
+                    *child.target_waker.lock() = None;
+                    Poll::Ready(())
+                }
+            }),
+            options,
+        );
+        let parent = state.clone();
+        crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("root wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                let cpu = this_cpu();
+                if parent.target_runs.load(Ordering::Acquire) != 1 {
+                    parent.fail(1);
+                    return Poll::Ready(());
+                }
+                // A niced slot becomes runnable on this CPU.
+                let ran = parent.clone();
+                crate::spawn_with_spec(
+                    async move {
+                        if crate::class_fifo_uniform(this_cpu()) {
+                            ran.fail(2);
+                        }
+                        ran.exception_ran.store(true, Ordering::Release);
+                    },
+                    crate::TaskSpec {
+                        priority: crate::priority::Priority(-20),
+                        affinity: pinned,
+                        ..crate::TaskSpec::unthrottled()
+                    },
+                );
+                if crate::class_fifo_uniform(cpu) {
+                    parent.fail(3);
+                }
+                let refused = direct_handoff_count();
+                let wake = parent.target_waker.lock().take().expect("target armed");
+                crate::wake_preempt_task(wake, target.raw());
+                if !cooperative_yield() {
+                    parent.fail(4);
+                }
+                // The niced slot was queued: nothing may run ahead of it.
+                if direct_handoff_count() != refused {
+                    parent.fail(5);
+                }
+                // It outranks this task, so it has run and gone by now. Give
+                // the target its turn to park again as well.
+                for _ in 0..BOUND {
+                    if parent.target_runs.load(Ordering::Acquire) >= 2 {
+                        break;
+                    }
+                    let _ = cooperative_yield();
+                }
+                if !parent.exception_ran.load(Ordering::Acquire)
+                    || parent.target_runs.load(Ordering::Acquire) != 2
+                {
+                    parent.fail(6);
+                    return Poll::Ready(());
+                }
+                if !crate::class_fifo_uniform(cpu) {
+                    parent.fail(7);
+                }
+                let before = direct_handoff_count();
+                let wake = parent
+                    .target_waker
+                    .lock()
+                    .take()
+                    .expect("target armed again");
+                crate::wake_preempt_task(wake, target.raw());
+                if !cooperative_yield() {
+                    parent.fail(8);
+                }
+                if direct_handoff_count() == before {
+                    parent.fail(9);
+                }
+                if parent.target_runs.load(Ordering::Acquire) != 3 {
+                    parent.fail(10);
+                }
+                let wake = parent.target_waker.lock().take();
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+                parent.finished.store(true, Ordering::Release);
+                Poll::Ready(())
+            }),
+            options,
+        );
+        let saved = USE_OWN_STACK.swap(true, Ordering::AcqRel);
+        crate::run_until_empty();
+        // The O(1) pick: two ordinary slots on the CPU that held the niced one.
+        let fast = crate::policy::class_fifo_fast_pick_count();
+        for _ in 0..2 {
+            crate::spawn_with_spec(
+                async {},
+                crate::TaskSpec {
+                    affinity: pinned,
+                    ..crate::TaskSpec::unthrottled()
+                },
+            );
+        }
+        let uniform = crate::class_fifo_uniform(cpu);
+        crate::run_until_empty();
+        USE_OWN_STACK.store(saved, Ordering::Release);
+        let fast_picks = crate::policy::class_fifo_fast_pick_count().wrapping_sub(fast);
+        let failure = state.failure.load(Ordering::Acquire);
+        let finished = state.finished.load(Ordering::Acquire);
+        crate::__reset_queues_for_test();
+        match failure {
+            0 => {}
+            1 => return TestResult::Fail("root ran before the target armed its waker"),
+            2 => return TestResult::Fail("a running niced slot left the FIFO shape uniform"),
+            3 => return TestResult::Fail("a queued niced slot left the FIFO shape uniform"),
+            4 | 8 => return TestResult::Fail("root could not yield"),
+            5 => return TestResult::Fail("a direct transfer ran ahead of a queued niced slot"),
+            6 => return TestResult::Fail("the niced slot or the target did not run in turn"),
+            7 => return TestResult::Fail("the FIFO shape stayed closed after the niced slot left"),
+            9 => return TestResult::Fail("no direct transfer after the niced slot left"),
+            10 => return TestResult::Fail("the direct transfer did not run the exact wakee"),
+            _ => return TestResult::Fail("unexpected FIFO shape recovery failure"),
+        }
+        if !finished {
+            return TestResult::Fail("FIFO shape recovery root did not finish");
+        }
+        if !uniform || fast_picks == 0 {
+            return TestResult::Fail("the O(1) pick did not resume after the niced slot left");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_direct_handoff_resumes_after_exception_leaves
+    );
+
+    /// What is queued beside the peer when the root of [`block_pick_fixture`]
+    /// blocks.
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum BlockPick {
+        /// Only the peer: the block switches straight to it.
+        Head,
+        /// A niced slot, which outranks the peer.
+        Exception,
+        /// A slot carrying a blocking-I/O wake, which the policy prefers,
+        /// and which is not a task a direct transfer can enter.
+        BlockingWakee,
+        /// Only the peer, and its wake is still staged when the root
+        /// blocks: the block folds it and switches straight to the peer.
+        StagedWake,
+    }
+
+    /// A task that blocks with no exact wakee switches straight to the head
+    /// of the run queue. When something the executor would pick ahead of the
+    /// head is queued as well, the block must go through the executor so that
+    /// its pick keeps its ordering.
+    fn block_pick_fixture(case: BlockPick) -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        use narf_capabilities::{Cap, Grant};
+        use narf_lib::sync::IrqSafeSpinLock;
+
+        struct State {
+            peer_waker: IrqSafeSpinLock<Option<Waker>>,
+            root_waker: IrqSafeSpinLock<Option<Waker>>,
+            peer_runs: AtomicU32,
+            peer_ran_direct: AtomicBool,
+            exception_ran: AtomicBool,
+            exception_first: AtomicBool,
+            failure: AtomicU32,
+            finished: AtomicBool,
+        }
+        impl State {
+            fn fail(&self, code: u32) {
+                let _ = self
+                    .failure
+                    .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        crate::__reset_queues_for_test();
+        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
+            return TestResult::Fail("install_scheduler(Class) failed");
+        }
+        // A reschedule request sends a block through the executor. Start from
+        // none, whatever an earlier test left behind.
+        crate::__test_clear_need_resched(this_cpu());
+        let pinned = crate::affinity::Affinity::pinned(crate::affinity::CpuId(this_cpu() as u32));
+        let state = Arc::new(State {
+            peer_waker: IrqSafeSpinLock::new(None),
+            root_waker: IrqSafeSpinLock::new(None),
+            peer_runs: AtomicU32::new(0),
+            peer_ran_direct: AtomicBool::new(false),
+            exception_ran: AtomicBool::new(false),
+            exception_first: AtomicBool::new(false),
+            failure: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        });
+        let options = crate::StackfulOptions {
+            no_preempt: true,
+            ..Default::default()
+        };
+        let child = state.clone();
+        crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("peer wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                *child.peer_waker.lock() = Some(cx.waker().clone());
+                match child.peer_runs.fetch_add(1, Ordering::AcqRel) {
+                    0 => Poll::Pending,
+                    1 => {
+                        child
+                            .peer_ran_direct
+                            .store(direct_handoff_active(this_cpu()), Ordering::Release);
+                        child.exception_first.store(
+                            child.exception_ran.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
+                        let wake = child.root_waker.lock().take();
+                        match wake {
+                            Some(wake) => wake.wake(),
+                            None => child.fail(1),
+                        }
+                        Poll::Pending
+                    }
+                    _ => {
+                        *child.peer_waker.lock() = None;
+                        Poll::Ready(())
+                    }
+                }
+            }),
+            options,
+        );
+        let parent = state.clone();
+        crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("root wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                let wake_peer = |state: &State| {
+                    let wake = state.peer_waker.lock().clone();
+                    match wake {
+                        Some(wake) => wake.wake(),
+                        None => state.fail(2),
+                    }
+                };
+                if parent.peer_runs.load(Ordering::Acquire) != 1 {
+                    parent.fail(3);
+                    return Poll::Ready(());
+                }
+                // An ordinary wake, with no exact-wakee hint. One trip
+                // through the executor folds it into the run queue, behind
+                // this task, so the peer is the queue head when this task
+                // runs again.
+                wake_peer(&parent);
+                if case == BlockPick::StagedWake {
+                    // No trip through the executor: the wake is still staged
+                    // when this task blocks, as it is for a task that wakes
+                    // its peer and blocks inside one system call.
+                    if !crate::wake_list_pending(this_cpu()) {
+                        parent.fail(9);
+                    }
+                } else if !cooperative_yield() || parent.peer_runs.load(Ordering::Acquire) != 1 {
+                    parent.fail(4);
+                    return Poll::Ready(());
+                }
+                let ran = parent.clone();
+                let other = async move { ran.exception_ran.store(true, Ordering::Release) };
+                match case {
+                    BlockPick::Head | BlockPick::StagedWake => {}
+                    BlockPick::Exception => {
+                        crate::spawn_with_spec(
+                            other,
+                            crate::TaskSpec {
+                                priority: crate::priority::Priority(-20),
+                                affinity: pinned,
+                                ..crate::TaskSpec::unthrottled()
+                            },
+                        );
+                    }
+                    BlockPick::BlockingWakee => {
+                        // An ordinary slot behind the peer, woken as a socket
+                        // read would wake it.
+                        let id = crate::spawn_with_spec(
+                            other,
+                            crate::TaskSpec {
+                                affinity: pinned,
+                                ..crate::TaskSpec::unthrottled()
+                            },
+                        );
+                        let ready = crate::READY[this_cpu()].lock();
+                        let slot = ready
+                            .as_ref()
+                            .and_then(|queue| queue.iter().find(|slot| slot.id == id));
+                        match slot {
+                            Some(slot) => slot.awake.blocking_wake.store(true, Ordering::Release),
+                            None => parent.fail(8),
+                        }
+                    }
+                }
+                // The wake-scan gate is open, as a socket wake leaves it
+                // until a pick finds no wakee queued. An open gate does not
+                // send the block through the executor; a queued wakee that
+                // the block cannot switch to does.
+                crate::blocking::mark_possible(this_cpu());
+                *parent.root_waker.lock() = Some(cx.waker().clone());
+                let before = direct_handoff_count();
+                // SAFETY: this is the current task on its own stack, with its
+                // executor continuation pinned across the switch. Its runnable
+                // flag is clear, so this is a genuine block.
+                unsafe { yield_current_stackful() };
+                if parent.peer_runs.load(Ordering::Acquire) != 2 {
+                    parent.fail(5);
+                }
+                let direct = direct_handoff_count() != before
+                    && parent.peer_ran_direct.load(Ordering::Acquire);
+                let expect_direct = matches!(case, BlockPick::Head | BlockPick::StagedWake);
+                if direct != expect_direct {
+                    parent.fail(6);
+                }
+                if !expect_direct && !parent.exception_first.load(Ordering::Acquire) {
+                    parent.fail(7);
+                }
+                wake_peer(&parent);
+                parent.finished.store(true, Ordering::Release);
+                Poll::Ready(())
+            }),
+            options,
+        );
+        let saved = USE_OWN_STACK.swap(true, Ordering::AcqRel);
+        crate::run_until_empty();
+        USE_OWN_STACK.store(saved, Ordering::Release);
+        let failure = state.failure.load(Ordering::Acquire);
+        let finished = state.finished.load(Ordering::Acquire);
+        let peer_runs = state.peer_runs.load(Ordering::Acquire);
+        crate::__reset_queues_for_test();
+        match failure {
+            0 => {}
+            1 => return TestResult::Fail("the peer ran before the root blocked"),
+            2 => return TestResult::Fail("the peer did not publish its waker"),
+            3 => return TestResult::Fail("root ran before the peer parked"),
+            4 => return TestResult::Fail("the peer ran before the root reached its block"),
+            5 => return TestResult::Fail("the peer did not run while the root was blocked"),
+            6 if case == BlockPick::Head => {
+                return TestResult::Fail("a block did not switch directly to the queue head")
+            }
+            6 if case == BlockPick::StagedWake => {
+                return TestResult::Fail(
+                    "a block did not fold the wake staged before it and switch to the wakee",
+                )
+            }
+            6 => {
+                return TestResult::Fail(
+                    "a block switched directly past a slot that outranks the head",
+                )
+            }
+            7 => {
+                return TestResult::Fail("the slot that outranks the queue head did not run first")
+            }
+            8 => return TestResult::Fail("the spawned wakee was not in the run queue"),
+            9 => return TestResult::Fail("the wake before the block was not staged"),
+            _ => return TestResult::Fail("unexpected block pick failure"),
+        }
+        if !finished || peer_runs != 3 {
+            return TestResult::Fail("block pick fixture did not run to completion");
+        }
+        TestResult::Pass
+    }
+
+    fn smoke_block_switches_directly_to_queue_head() -> TestResult {
+        block_pick_fixture(BlockPick::Head)
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_block_switches_directly_to_queue_head
+    );
+
+    fn smoke_block_defers_to_queued_exception() -> TestResult {
+        block_pick_fixture(BlockPick::Exception)
+    }
+    kernel_test_in!("scheduler/stackful", smoke_block_defers_to_queued_exception);
+
+    fn smoke_block_defers_to_queued_blocking_wakee() -> TestResult {
+        block_pick_fixture(BlockPick::BlockingWakee)
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_block_defers_to_queued_blocking_wakee
+    );
+
+    fn smoke_block_folds_staged_wake_before_pick() -> TestResult {
+        block_pick_fixture(BlockPick::StagedWake)
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_block_folds_staged_wake_before_pick
+    );
+
+    /// A block switches straight to a queued task that carries a
+    /// blocking-I/O wake when the policy prefers it, ahead of the queue head,
+    /// and the run is charged to the policy's wake credit as the executor
+    /// charges the same dispatch.
+    fn smoke_block_switches_directly_to_blocking_wakee() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        use narf_capabilities::{Cap, Grant};
+        use narf_lib::sync::IrqSafeSpinLock;
+
+        struct State {
+            wakers: [IrqSafeSpinLock<Option<Waker>>; 2],
+            root_waker: IrqSafeSpinLock<Option<Waker>>,
+            runs: [AtomicU32; 2],
+            /// Which of the two peers was given the blocking-I/O wake: the
+            /// one that is not the queue head.
+            wakee: AtomicU32,
+            /// How long the wakee runs, in cycles: twice the whole credit,
+            /// so that no ordinary run before the root looks at the credit
+            /// again can repay what the wakee's run was charged.
+            burn: AtomicU64,
+            wakee_ran_direct: AtomicBool,
+            wakee_ran_first: AtomicBool,
+            failure: AtomicU32,
+            finished: AtomicBool,
+        }
+        impl State {
+            fn fail(&self, code: u32) {
+                let _ = self
+                    .failure
+                    .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            }
+            fn runs(&self) -> [u32; 2] {
+                [
+                    self.runs[0].load(Ordering::Acquire),
+                    self.runs[1].load(Ordering::Acquire),
+                ]
+            }
+        }
+        crate::__reset_queues_for_test();
+        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
+            return TestResult::Fail("install_scheduler(Class) failed");
+        }
+        crate::__test_clear_need_resched(this_cpu());
+        let state = Arc::new(State {
+            wakers: [IrqSafeSpinLock::new(None), IrqSafeSpinLock::new(None)],
+            root_waker: IrqSafeSpinLock::new(None),
+            runs: [AtomicU32::new(0), AtomicU32::new(0)],
+            wakee: AtomicU32::new(u32::MAX),
+            burn: AtomicU64::new(0),
+            wakee_ran_direct: AtomicBool::new(false),
+            wakee_ran_first: AtomicBool::new(false),
+            failure: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        });
+        let options = crate::StackfulOptions {
+            no_preempt: true,
+            ..Default::default()
+        };
+        let mut ids = [crate::TaskId::NONE; 2];
+        for (index, id) in ids.iter_mut().enumerate() {
+            let child = state.clone();
+            *id = crate::spawn_stackful_with_options(
+                core::future::poll_fn(move |cx| {
+                    let cell = crate::scheduler_wake_cell(cx.waker()).expect("peer wake cell");
+                    cell.direct_eligible.store(true, Ordering::Release);
+                    *child.wakers[index].lock() = Some(cx.waker().clone());
+                    let run = child.runs[index].fetch_add(1, Ordering::AcqRel);
+                    if run == 0 {
+                        return Poll::Pending;
+                    }
+                    if run == 1 && child.wakee.load(Ordering::Acquire) == index as u32 {
+                        child
+                            .wakee_ran_direct
+                            .store(direct_handoff_active(this_cpu()), Ordering::Release);
+                        child.wakee_ran_first.store(
+                            child.runs[1 - index].load(Ordering::Acquire) == 1,
+                            Ordering::Release,
+                        );
+                        // Give the run a length for the policy to charge.
+                        let burn = child.burn.load(Ordering::Acquire).max(1);
+                        let start = narf_time::now_cycles();
+                        while narf_time::now_cycles().saturating_sub(start) < burn {
+                            core::hint::spin_loop();
+                        }
+                        let wake = child.root_waker.lock().take();
+                        match wake {
+                            Some(wake) => wake.wake(),
+                            None => child.fail(1),
+                        }
+                        return Poll::Pending;
+                    }
+                    *child.wakers[index].lock() = None;
+                    Poll::Ready(())
+                }),
+                options,
+            );
+        }
+        let parent = state.clone();
+        crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cpu = this_cpu();
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("root wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                let wake = |index: usize| {
+                    let wake = parent.wakers[index].lock().clone();
+                    match wake {
+                        Some(wake) => wake.wake(),
+                        None => parent.fail(2),
+                    }
+                };
+                if parent.runs() != [1, 1] {
+                    parent.fail(3);
+                    return Poll::Ready(());
+                }
+                // Ordinary wakes. One trip through the executor folds both
+                // peers into the run queue behind this task.
+                wake(0);
+                wake(1);
+                if !cooperative_yield() || parent.runs() != [1, 1] {
+                    parent.fail(4);
+                    return Poll::Ready(());
+                }
+                // Mark the peer behind the queue head as a socket read would
+                // have woken it, and leave the wake-scan gate open with it.
+                let marked = {
+                    let ready = crate::READY[cpu].lock();
+                    ready.as_ref().and_then(|queue| {
+                        let front = queue.front()?.id;
+                        let head = ids.iter().position(|id| *id == front)?;
+                        let slot = queue.iter().find(|slot| slot.id == ids[1 - head])?;
+                        slot.awake.blocking_wake.store(true, Ordering::Release);
+                        Some(1 - head)
+                    })
+                };
+                let Some(wakee) = marked else {
+                    parent.fail(5);
+                    return Poll::Ready(());
+                };
+                parent.wakee.store(wakee as u32, Ordering::Release);
+                crate::blocking::mark_possible(cpu);
+                let credit = crate::policy::blocking_credit(cpu);
+                parent
+                    .burn
+                    .store((credit.max(0) as u64).saturating_mul(2), Ordering::Release);
+                *parent.root_waker.lock() = Some(cx.waker().clone());
+                let before = direct_handoff_count();
+                // SAFETY: this is the current task on its own stack, with its
+                // executor continuation pinned across the switch. Its runnable
+                // flag is clear, so this is a genuine block.
+                unsafe { yield_current_stackful() };
+                if direct_handoff_count() == before
+                    || !parent.wakee_ran_direct.load(Ordering::Acquire)
+                {
+                    parent.fail(6);
+                }
+                if !parent.wakee_ran_first.load(Ordering::Acquire) {
+                    parent.fail(7);
+                }
+                if crate::policy::blocking_credit(cpu) >= credit {
+                    parent.fail(8);
+                }
+                wake(wakee);
+                parent.finished.store(true, Ordering::Release);
+                Poll::Ready(())
+            }),
+            options,
+        );
+        let saved = USE_OWN_STACK.swap(true, Ordering::AcqRel);
+        crate::run_until_empty();
+        USE_OWN_STACK.store(saved, Ordering::Release);
+        let failure = state.failure.load(Ordering::Acquire);
+        let finished = state.finished.load(Ordering::Acquire);
+        let runs = state.runs();
+        crate::__reset_queues_for_test();
+        match failure {
+            0 => {}
+            1 => return TestResult::Fail("the wakee ran before the root blocked"),
+            2 => return TestResult::Fail("a peer did not publish its waker"),
+            3 => return TestResult::Fail("root ran before both peers parked"),
+            4 => return TestResult::Fail("a peer ran before the root reached its block"),
+            5 => return TestResult::Fail("the peers were not queued behind one another"),
+            6 => return TestResult::Fail(
+                "a block did not switch directly to the blocking-I/O wakee the policy preferred",
+            ),
+            7 => return TestResult::Fail("the queue head ran before the preferred wakee"),
+            8 => {
+                return TestResult::Fail(
+                    "the wakee's direct run was not charged to the policy's wake credit",
+                )
+            }
+            _ => return TestResult::Fail("unexpected blocking wakee failure"),
+        }
+        if !finished || runs[0] + runs[1] != 5 {
+            return TestResult::Fail("blocking wakee fixture did not run to completion");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_block_switches_directly_to_blocking_wakee
+    );
+
+    /// A task whose block switched straight to the queue head is still in
+    /// its executor's frame when a wake reaches it. The wake counts at the
+    /// head's next return to user mode all the same, and the fair rule
+    /// weighs the two as it would had the woken task been queued: the head
+    /// keeps its protected slice and gives way after it.
+    fn smoke_woken_direct_root_preempts_target() -> TestResult {
+        use crate::policy::WakePreemption;
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        use narf_capabilities::{Cap, Grant};
+        use narf_lib::sync::IrqSafeSpinLock;
+
+        struct State {
+            peer_waker: IrqSafeSpinLock<Option<Waker>>,
+            root_waker: IrqSafeSpinLock<Option<Waker>>,
+            peer_runs: AtomicU32,
+            peer_done: AtomicBool,
+            root_resumed: AtomicBool,
+            failure: AtomicU32,
+            finished: AtomicBool,
+        }
+        impl State {
+            fn fail(&self, code: u32) {
+                let _ = self
+                    .failure
+                    .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        crate::__reset_queues_for_test();
+        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
+            return TestResult::Fail("install_scheduler(Class) failed");
+        }
+        crate::__test_clear_need_resched(this_cpu());
+        let state = Arc::new(State {
+            peer_waker: IrqSafeSpinLock::new(None),
+            root_waker: IrqSafeSpinLock::new(None),
+            peer_runs: AtomicU32::new(0),
+            peer_done: AtomicBool::new(false),
+            root_resumed: AtomicBool::new(false),
+            failure: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        });
+        let options = crate::StackfulOptions {
+            no_preempt: true,
+            ..Default::default()
+        };
+        let child = state.clone();
+        crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("peer wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                *child.peer_waker.lock() = Some(cx.waker().clone());
+                match child.peer_runs.fetch_add(1, Ordering::AcqRel) {
+                    0 => Poll::Pending,
+                    1 => {
+                        // Running as the direct target of the root's block.
+                        let cpu = this_cpu();
+                        let me = crate::current_task_id().raw();
+                        // Longer than any slice, and than the root has run.
+                        let long = u64::MAX / 4;
+                        if !direct_handoff_active(cpu) {
+                            child.fail(5);
+                        }
+                        // The root is blocked: there is no peer to weigh.
+                        if fold_user_return_wakes(cpu)
+                            || crate::wake_preempt_policy_decision(me, long)
+                                != WakePreemption::KeepRunning
+                        {
+                            child.fail(6);
+                        }
+                        let wake = child.root_waker.lock().take();
+                        match wake {
+                            Some(wake) => wake.wake(),
+                            None => child.fail(1),
+                        }
+                        // What the return to user mode does next: the wake
+                        // raised this CPU's notification, and the fold
+                        // counts the woken root.
+                        if !crate::wake_notification_pending(cpu) || !fold_user_return_wakes(cpu) {
+                            child.fail(7);
+                        }
+                        // The peer keeps its protected slice.
+                        if crate::wake_preempt_policy_decision(me, 0) == WakePreemption::Now {
+                            child.fail(8);
+                        }
+                        // Past the slice, and ahead of the root, it gives way.
+                        if crate::wake_preempt_policy_decision(me, long) != WakePreemption::Now {
+                            child.fail(9);
+                        }
+                        // Cede as the return to user mode does on that
+                        // answer. The root runs before this poll goes on.
+                        let before = direct_return_count();
+                        if !cooperative_yield()
+                            || !child.root_resumed.load(Ordering::Acquire)
+                            || direct_return_count() == before
+                        {
+                            child.fail(10);
+                        }
+                        child.peer_done.store(true, Ordering::Release);
+                        *child.peer_waker.lock() = None;
+                        Poll::Ready(())
+                    }
+                    _ => {
+                        child.fail(11);
+                        *child.peer_waker.lock() = None;
+                        Poll::Ready(())
+                    }
+                }
+            }),
+            options,
+        );
+        let parent = state.clone();
+        crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("root wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                if parent.peer_runs.load(Ordering::Acquire) != 1 {
+                    parent.fail(2);
+                    return Poll::Ready(());
+                }
+                // An ordinary wake. One trip through the executor folds it
+                // into the run queue, so the peer is the queue head when
+                // this task runs again.
+                let wake = parent.peer_waker.lock().clone();
+                match wake {
+                    Some(wake) => wake.wake(),
+                    None => parent.fail(3),
+                }
+                if !cooperative_yield() || parent.peer_runs.load(Ordering::Acquire) != 1 {
+                    parent.fail(4);
+                    return Poll::Ready(());
+                }
+                *parent.root_waker.lock() = Some(cx.waker().clone());
+                // SAFETY: this is the current task on its own stack, with its
+                // executor continuation pinned across the switch. Its runnable
+                // flag is clear, so this is a genuine block.
+                unsafe { yield_current_stackful() };
+                // Resumed by the peer's yield, with the peer still in its
+                // poll.
+                if parent.peer_runs.load(Ordering::Acquire) != 2
+                    || parent.peer_done.load(Ordering::Acquire)
+                {
+                    parent.fail(12);
+                }
+                parent.root_resumed.store(true, Ordering::Release);
+                parent.finished.store(true, Ordering::Release);
+                Poll::Ready(())
+            }),
+            options,
+        );
+        let saved = USE_OWN_STACK.swap(true, Ordering::AcqRel);
+        crate::run_until_empty();
+        USE_OWN_STACK.store(saved, Ordering::Release);
+        let failure = state.failure.load(Ordering::Acquire);
+        let finished = state.finished.load(Ordering::Acquire);
+        let peer_done = state.peer_done.load(Ordering::Acquire);
+        crate::__reset_queues_for_test();
+        match failure {
+            0 => {}
+            1 => return TestResult::Fail("the root did not publish its waker"),
+            2 => return TestResult::Fail("root ran before the peer parked"),
+            3 => return TestResult::Fail("the peer did not publish its waker"),
+            4 => return TestResult::Fail("the peer ran before the root reached its block"),
+            5 => return TestResult::Fail("the root's block did not switch directly to the peer"),
+            6 => return TestResult::Fail("a blocked root was weighed against its target"),
+            7 => {
+                return TestResult::Fail(
+                    "a wake of the root was not counted at its target's return to user mode",
+                )
+            }
+            8 => return TestResult::Fail("a woken root preempted its target's protected slice"),
+            9 => {
+                return TestResult::Fail("a woken root did not preempt its target after the slice")
+            }
+            10 => {
+                return TestResult::Fail("the target's yield did not resume the woken root first")
+            }
+            12 => return TestResult::Fail("the root resumed only after its target finished"),
+            _ => return TestResult::Fail("unexpected root wake preemption failure"),
+        }
+        if !finished || !peer_done {
+            return TestResult::Fail("root wake preemption fixture did not run to completion");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_woken_direct_root_preempts_target
+    );
 
     fn smoke_direct_exit_returns_to_runnable_root() -> TestResult {
         direct_exit_fixture(DirectExitCase::RunnableRoot)

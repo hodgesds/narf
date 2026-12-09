@@ -183,6 +183,9 @@ fn load_and_start() -> Result<(), LoadError> {
     let mut builder = Multiboot2Builder::new(handoff.bytes_mut())?;
     builder.command_line(bundle.cmdline)?;
     builder.initramfs(initramfs.address(), bundle.initramfs.len() as u64)?;
+    // Linux's x86 stub publishes the TPM event log after loading the initrd
+    // and before setting up graphics (efi_stub_entry, x86-stub.c).
+    crate::tpm::retrieve_eventlog("NARF native EFI", None);
     if let Some(table) = uefi::table::system_table_raw() {
         builder.tag(12, &(table.as_ptr() as u64).to_le_bytes())?;
     }

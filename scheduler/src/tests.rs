@@ -2046,6 +2046,241 @@ fn smoke_scheduler_address_space_handoff() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("scheduler", smoke_scheduler_address_space_handoff);
 
+/// Lazy TLB at the handoff itself: the round ends (and the CPU may idle) with
+/// the user root still loaded, so the next thread of that process loads
+/// nothing and a task of another process loads once. While it holds the root
+/// the CPU stays in the set an invalidation of that address space reaches,
+/// and it lets go once the address space has no user left.
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn smoke_scheduler_lazy_root_survives_round_end() -> TestResult {
+    extern crate alloc;
+    use alloc::sync::Arc;
+    use narf_memory::AddressSpace;
+
+    #[cfg(target_arch = "x86_64")]
+    const ROOT_MASK: u64 = 0x000f_ffff_ffff_f000;
+    #[cfg(target_arch = "aarch64")]
+    const ROOT_MASK: u64 = 0x0000_ffff_ffff_f000;
+
+    crate::__reset_queues_for_test();
+    let cpu = narf_lib::percpu::current_cpu();
+    // SAFETY: the kernel test harness runs at CPL0/EL1.
+    let loaded = || unsafe { crate::read_active_address_space_root() };
+    #[cfg(target_arch = "x86_64")]
+    let holds = |space: &AddressSpace| {
+        narf_memory::tlb_shootdown::root_holder_mask(space.root.as_u64()) & (1u64 << cpu) != 0
+    };
+    // aarch64 invalidates by broadcast TLBI; there is no holder set to keep.
+    #[cfg(target_arch = "aarch64")]
+    let holds = |space: &AddressSpace| loaded() & ROOT_MASK == space.root.as_u64() & ROOT_MASK;
+
+    let executor_root = loaded();
+    // SAFETY: paging is enabled in the kernel test environment.
+    let first = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc first AS"));
+    // SAFETY: as above.
+    let second = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc second AS"));
+    // One user each, as a spawned task would hold.
+    first.scheduler_attach_user_task();
+    second.scheduler_attach_user_task();
+
+    let mut handoff = crate::AddressSpaceHandoff::default();
+    let start = crate::root_load_count(cpu);
+    let loads = || crate::root_load_count(cpu) - start;
+    let mut failure = None;
+    let mut check = |ok: bool, what: &'static str| {
+        if !ok && failure.is_none() {
+            failure = Some(what);
+        }
+    };
+
+    handoff.prepare(Some(&first), cpu);
+    check(
+        loads() == 1,
+        "the first user dispatch did not load its root once",
+    );
+    // The task blocks; the round ends; the CPU may idle.
+    handoff.retain_lazy(cpu);
+    check(
+        loaded() & ROOT_MASK == first.root.as_u64() & ROOT_MASK,
+        "the round end dropped a root that still has a user",
+    );
+    check(
+        holds(&first),
+        "a CPU holding a root lazily left the set its invalidations reach",
+    );
+    // A thread of the same process runs next.
+    handoff.prepare(Some(&first), cpu);
+    check(
+        loads() == 1,
+        "a block between two threads of one process loaded a root",
+    );
+    // A task of another process runs next.
+    handoff.retain_lazy(cpu);
+    handoff.prepare(Some(&second), cpu);
+    check(
+        loads() == 2,
+        "a block between two processes did not load exactly one root",
+    );
+    check(
+        holds(&second) && !holds(&first),
+        "the holder set did not follow the loaded root",
+    );
+    // The last user leaves while the CPU holds the root.
+    handoff.retain_lazy(cpu);
+    check(holds(&second), "a live root was dropped at round end");
+    let last = second.scheduler_detach_user_task();
+    handoff.retain_lazy(cpu);
+    check(last, "the test's user reference was not the last");
+    check(
+        loads() == 3 && loaded() == executor_root,
+        "a root with no user left stayed loaded past the round end",
+    );
+    check(
+        !holds(&second) && Arc::strong_count(&second) == 1,
+        "the executor kept a reference to a root with no user left",
+    );
+    drop(handoff);
+    let _ = first.scheduler_detach_user_task();
+    if loaded() != executor_root {
+        return TestResult::Fail("the executor root was not restored");
+    }
+    match failure {
+        Some(what) => TestResult::Fail(what),
+        None => TestResult::Pass,
+    }
+}
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+kernel_test_in!(
+    "scheduler/lazy_tlb",
+    smoke_scheduler_lazy_root_survives_round_end
+);
+
+/// Root loads across real executor rounds. Two tasks take turns for `ROUNDS`
+/// rounds, each round ending with both runnable again. Threads of one process
+/// must load no root at all in that time; two processes load one per switch.
+/// Before lazy TLB every round also restored the executor root and loaded the
+/// first task's root again.
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn lazy_root_rounds_fixture(same_process: bool) -> TestResult {
+    extern crate alloc;
+    use crate::{spawn_user, Affinity, CpuId, TaskSpec};
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::task::Poll;
+    use narf_memory::AddressSpace;
+
+    const WARMUP: u64 = 4;
+    const ROUNDS: u64 = 32;
+    // One stray kernel task may run in the window: a restore and a reload.
+    const SLACK: u64 = 2;
+
+    crate::__reset_queues_for_test();
+    let cpu = narf_lib::percpu::current_cpu();
+    // SAFETY: paging is enabled in the kernel test environment.
+    let first = Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc first AS"));
+    let second = if same_process {
+        Arc::clone(&first)
+    } else {
+        // SAFETY: as above.
+        Arc::new(unsafe { AddressSpace::new_for_user() }.expect("alloc second AS"))
+    };
+    let window = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+    let spec = TaskSpec {
+        affinity: Affinity::pinned(CpuId(cpu as u32)),
+        ..TaskSpec::unthrottled()
+    };
+    let turns = |observer: Option<Arc<(AtomicU64, AtomicU64)>>| {
+        let mut polls = 0u64;
+        core::future::poll_fn(move |cx| {
+            polls += 1;
+            if let Some(window) = observer.as_ref() {
+                let loads = crate::root_load_count(narf_lib::percpu::current_cpu());
+                if polls == WARMUP {
+                    window.0.store(loads, Ordering::Release);
+                } else if polls == WARMUP + ROUNDS {
+                    window.1.store(loads, Ordering::Release);
+                }
+            }
+            if polls >= WARMUP + ROUNDS {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })
+    };
+    spawn_user(
+        crate::alloc_task_id(),
+        turns(Some(Arc::clone(&window))),
+        spec,
+        Arc::clone(&first),
+    );
+    spawn_user(
+        crate::alloc_task_id(),
+        turns(None),
+        spec,
+        Arc::clone(&second),
+    );
+    crate::run_until_empty();
+
+    let before = window.0.load(Ordering::Acquire);
+    let after = window.1.load(Ordering::Acquire);
+    if before == 0 || after < before {
+        return TestResult::Fail("the observing task did not run its rounds");
+    }
+    let loads = after - before;
+    if same_process {
+        if loads > SLACK {
+            return TestResult::Fail("threads of one process reloaded their root between rounds");
+        }
+    } else if loads > 2 * ROUNDS + SLACK {
+        return TestResult::Fail("two processes loaded more than one root per switch");
+    } else if loads < 2 * ROUNDS {
+        return TestResult::Fail("two processes switched without loading each root");
+    }
+    TestResult::Pass
+}
+
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn smoke_scheduler_thread_switch_loads_no_root() -> TestResult {
+    lazy_root_rounds_fixture(true)
+}
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+kernel_test_in!(
+    "scheduler/lazy_tlb",
+    smoke_scheduler_thread_switch_loads_no_root
+);
+
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn smoke_scheduler_process_switch_loads_one_root() -> TestResult {
+    lazy_root_rounds_fixture(false)
+}
+#[cfg(all(
+    feature = "kernel-test",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+kernel_test_in!(
+    "scheduler/lazy_tlb",
+    smoke_scheduler_process_switch_loads_one_root
+);
+
 /// An own-stack exec may activate a replacement address space without
 /// returning through the outer future's original `TaskSlot` first. The
 /// handoff must notice that the poll body changed ACTIVE_USER_AS, restore the
@@ -4599,8 +4834,10 @@ kernel_test_in!(
     smoke_scheduler_vruntime_accumulates_and_floor_inits
 );
 
-/// Linux checks eligibility before protecting the running entity. Exercise
-/// both orderings, exact eligibility boundaries, and the bounded-credit view.
+/// A fair peer never preempts the runner inside its protected slice, however
+/// far the runner's live runtime has passed it; once the slice has run, an
+/// ineligible runner yields at once. Exercise the slice boundary, exact
+/// eligibility boundaries past it, and the bounded-credit view.
 fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     use crate::eevdf::FairWake;
     use crate::policy::{CpuSchedContext, CurrentTask, QuantumUnit, WakePreemption};
@@ -4625,13 +4862,24 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
         }
         fair.decision()
     };
-    if decide(10 * BASE, 0, 10 * BASE, &[9 * BASE]) != WakePreemption::Now {
-        return TestResult::Fail("ineligible current retained protection against an owed sleeper");
-    }
-    if decide(0, 0, 0, &[0]) != WakePreemption::After(1)
-        || decide(0, 1, 0, &[0]) != WakePreemption::Now
+    // A single peer slightly behind the runner: the common ping-pong, where
+    // the waker has run a little longer than the partner it just woke.
+    if decide(0, 1, 0, &[0]) != WakePreemption::After(BASE)
+        || decide(0, BASE - 1, 0, &[0]) != WakePreemption::After(BASE)
     {
-        return TestResult::Fail("equal-runtime eligibility boundary must be exact");
+        return TestResult::Fail("a waking peer preempted the runner inside its protected slice");
+    }
+    if decide(0, BASE, 0, &[0]) != WakePreemption::Now {
+        return TestResult::Fail("an ineligible runner kept the CPU past its protected slice");
+    }
+    if decide(0, 0, 0, &[0]) != WakePreemption::After(BASE) {
+        return TestResult::Fail("an equal-runtime peer was not deferred to the slice end");
+    }
+    // The same holds against a sleeper carrying its full credit.
+    if decide(10 * BASE, 0, 10 * BASE, &[9 * BASE]) != WakePreemption::After(BASE)
+        || decide(10 * BASE, BASE, 10 * BASE, &[9 * BASE]) != WakePreemption::Now
+    {
+        return TestResult::Fail("sleeper credit overrode or outlived the protected slice");
     }
     // The other queued peer changes eligibility. A pairwise comparison against
     // the earliest sleeper alone would incorrectly preempt this eligible runner.
@@ -4645,12 +4893,16 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     if decide(10 * BASE, 0, 10 * BASE, &[20 * BASE]) != WakePreemption::After(10 * BASE + 1) {
         return TestResult::Fail("ahead-of-service wakee preempted an eligible current");
     }
-    if decide(1, 0, 0, &[1, 2]) != WakePreemption::After(1)
-        || decide(1, 1, 0, &[1, 2]) != WakePreemption::Now
+    // Past the protected slice the eligibility boundary is exact: the peers
+    // average BASE + 1.5, so the runner, which started at 1, is still eligible
+    // after BASE of elapsed runtime and not after BASE + 1.
+    let peers = [1 + BASE, 2 + BASE];
+    if decide(1, BASE, 0, &peers) != WakePreemption::After(BASE + 1)
+        || decide(1, BASE + 1, 0, &peers) != WakePreemption::Now
     {
         return TestResult::Fail("fractional average was rounded across eligibility boundary");
     }
-    if decide(0, 0, 10 * BASE, &[1]) != WakePreemption::After(1) {
+    if decide(0, 0, 10 * BASE, &[1]) != WakePreemption::After(BASE) {
         return TestResult::Fail("runner and peer used different sleeper-credit bounds");
     }
     if decide(u64::MAX - BASE, 0, 0, &[u64::MAX, u64::MAX]) != WakePreemption::After(BASE + 1) {
@@ -7199,7 +7451,15 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
         let queue = ready.as_mut().unwrap();
         for (class, priority, elapsed, expected) in [
             (SchedClass::Default, Priority::NORMAL, 0, false),
-            (SchedClass::Default, Priority::NORMAL, 1, true),
+            // Inside the protected slice a fair peer waits; past it the
+            // runner, now behind that peer, yields.
+            (SchedClass::Default, Priority::NORMAL, 1, false),
+            (
+                SchedClass::Default,
+                Priority::NORMAL,
+                crate::EEVDF_BASE_SLICE,
+                true,
+            ),
             (SchedClass::Default, Priority::HIGH, 0, true),
             (SchedClass::Batch, Priority::HIGH, u64::MAX, false),
             (SchedClass::Realtime, Priority::NORMAL, 0, true),
@@ -7214,7 +7474,7 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
                 crate::ClassScheduler.wakeup_preempt(&ctx, &RunQueue::projected(queue)) == expected;
             if class == SchedClass::Default && priority == Priority::NORMAL && elapsed == 0 {
                 valid &= crate::ClassScheduler.wakeup_preemption(&ctx, &RunQueue::projected(queue))
-                    == crate::policy::WakePreemption::After(1);
+                    == crate::policy::WakePreemption::After(crate::EEVDF_BASE_SLICE);
             }
         }
         ctx.current.class = SchedClass::Realtime;

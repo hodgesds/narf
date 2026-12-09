@@ -443,3 +443,31 @@ pub async fn collect_for<B: BlockDevice + 'static>(
     }
     Ok(out)
 }
+
+/// Up to `max` items of `objectid`/`item_type` whose key offset is at least
+/// `from`, in key order, and whether more such items follow them. readdir's
+/// `DIR_INDEX` walk from `ctx->pos` (Linux `btrfs_real_readdir` seeks to
+/// `(ino, DIR_INDEX, ctx->pos)`).
+pub async fn collect_range<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    root: u64,
+    objectid: u64,
+    item_type: u8,
+    from: u64,
+    max: usize,
+) -> Result<(Vec<(BtrfsKey, Vec<u8>)>, bool), FsError> {
+    let start = BtrfsKey::new(objectid, item_type, from);
+    let mut cursor = Cursor::seek(vol, root, &start).await?;
+    let mut out = Vec::new();
+    while let Some((key, data)) = cursor.current()? {
+        if key.objectid != objectid || key.item_type != item_type {
+            break;
+        }
+        if out.len() == max {
+            return Ok((out, true));
+        }
+        out.push((key, data.to_vec()));
+        cursor.advance().await?;
+    }
+    Ok((out, false))
+}

@@ -1174,6 +1174,24 @@ impl FileOps for ProcFdFile {
     }
 }
 
+/// `proc_readfd_common` (`/proc/<pid>/fd`, `/proc/<pid>/fdinfo`): fd `n`
+/// is at directory position `n + 2` and a read at a position starts with
+/// the lowest open fd at or above it (`fget_task_next`), so fds closed
+/// between two reads never hide one still open.
+fn readdir_fds(pid: u64, file_type: FileType, pos: u64, max: usize) -> Vec<crate::ReaddirEntry> {
+    let mut fds = hook_fd_list(pid).unwrap_or_default();
+    fds.sort_unstable();
+    fds.into_iter()
+        .filter(|&fd| u64::from(fd) + 2 >= pos)
+        .take(max)
+        .map(|fd| crate::ReaddirEntry {
+            name: fd.to_string(),
+            file_type,
+            next: u64::from(fd) + 3,
+        })
+        .collect()
+}
+
 impl DirOps for ProcFdDir {
     fn dir_owners(&self) -> (u32, u32) {
         super::task_file_owners(self.pid)
@@ -1205,6 +1223,10 @@ impl DirOps for ProcFdDir {
             });
         }
         Box::new(entries.into_iter())
+    }
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        let entries = readdir_fds(self.pid, FileType::Symlink, pos, max);
+        Box::pin(async move { Ok(entries) })
     }
 }
 
@@ -1307,6 +1329,10 @@ impl DirOps for ProcFdInfoDir {
             });
         }
         Box::new(entries.into_iter())
+    }
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        let entries = readdir_fds(self.pid, FileType::File, pos, max);
+        Box::pin(async move { Ok(entries) })
     }
 }
 
@@ -1772,6 +1798,33 @@ impl DirOps for ProcTaskDir {
             .collect();
         Box::new(entries.into_iter())
     }
+    /// `proc_task_readdir` lists the group leader first, then the other
+    /// threads; a read that stopped resumes at the thread it could not
+    /// return (the tid it keeps in `file->private_data`). Here the leader is
+    /// at `DIR_POS_FIRST` and every other thread at its tid + 3, so a
+    /// position resumes at the lowest tid not yet listed whatever exited
+    /// in between.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        let mut tids = self.tids().into_iter();
+        let leader = tids.next();
+        let leader = leader
+            .filter(|_| pos <= crate::DIR_POS_FIRST)
+            .map(|tid| (tid, crate::DIR_POS_FIRST + 1));
+        let others = tids
+            .map(|tid| (tid, tid.saturating_add(4).min(crate::DIR_POS_MAX)))
+            .filter(|&(_, next)| next > pos);
+        let entries = leader
+            .into_iter()
+            .chain(others)
+            .take(max)
+            .map(|(tid, next)| crate::ReaddirEntry {
+                name: tid.to_string(),
+                file_type: FileType::Dir,
+                next,
+            })
+            .collect();
+        Box::pin(async move { Ok(entries) })
+    }
 }
 
 // ── Smoke tests ─────────────────────────────────────────────────────
@@ -1994,6 +2047,8 @@ fn test_thread_stat(tid: u64) -> Option<super::ThreadStat> {
         syscall,
         wchan: parked.then(|| alloc::string::String::from("futex")),
         processor: 0,
+        spec_store_bypass: 0,
+        spec_indirect_branch: 0,
     })
 }
 

@@ -25,6 +25,8 @@ pub mod dtb_crc;
 pub mod esrt;
 pub mod firmware;
 pub mod info;
+pub mod memattr;
+pub mod tpm_eventlog;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
@@ -34,8 +36,8 @@ pub mod aarch64;
 
 pub use args::KernelCmdline;
 pub use firmware::{
-    find_efi_config_table, firmware_handoff, tcg2_log_tables, FirmwareHandoff, SmbiosEntryCopy,
-    Tcg2LogTables,
+    efi_config_tables, find_efi_config_table, firmware_handoff, EfiConfigTables, FirmwareHandoff,
+    SmbiosEntryCopy,
 };
 pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo};
 
@@ -51,7 +53,9 @@ pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKin
 /// Recognized tokens today (see the module docs on [`args`]): `safe_mode`,
 /// `stop_at=<stage>`, `nosmp`, `root=<spec>`, `init=<path>`, `no_redis`,
 /// `hugepages_2m=N`, `hugepages_1g=N`, `mt_echo_threads=N`,
-/// `rcu_stall_panic`, plus feature-gated `trace_comm=`, `test_subsystem=`,
+/// `rcu_stall_panic`, `mitigations=<off|auto|auto,nosmt>[,<vector>...]`,
+/// `spec_store_bypass_disable=<mode>`,
+/// `nospec_store_bypass_disable`, plus feature-gated `trace_comm=`, `test_subsystem=`,
 /// `test_subsystem_exclude=`, `bpf_bench[_n]`, `bpf_fuzz_{n,seed,trace}`.
 /// Unknown tokens are ignored
 /// and never abort boot; the full string is still exposed via

@@ -2539,3 +2539,99 @@ fn smoke_minix_single_sub_lbs_write_block() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/minix", smoke_minix_single_sub_lbs_write_block);
+
+/// `minix_readdir` positions are slot offsets: unlink zeroes a slot in
+/// place, so emptying a directory a batch at a time — `rm -r` through
+/// `getdents64` — returns every name once, and an entry's `next` still
+/// resumes right after it once names before it are gone. Positions counted
+/// from the start of the listing skipped one name per name unlinked.
+fn smoke_minix_readdir_positions_survive_unlinks() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsInstance, DIR_POS_FIRST};
+    use narf_lib::id::DomainId;
+
+    use super::volume::MinixVolume;
+
+    let device = RamBlockDevice::from_image(512, build_minix3_image_writable());
+    let volume = match poll_once(MinixVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    let mut created: Vec<alloc::string::String> = Vec::new();
+    for i in 0..24 {
+        let name = alloc::format!("file-{i:02}");
+        if !matches!(poll_once(root.create(&name)), Some(Ok(_))) {
+            return TestResult::Fail("create failed");
+        }
+        created.push(name);
+    }
+    // seekdir after unlinks.
+    let all = match poll_once(root.readdir_async(DIR_POS_FIRST, 64)) {
+        Some(Ok(all)) => all,
+        _ => return TestResult::Fail("readdir_async failed"),
+    };
+    let listed: Vec<&str> = all
+        .iter()
+        .map(|e| e.name.as_str())
+        .filter(|name| *name != "." && *name != "..")
+        .collect();
+    if listed.len() != created.len() + 1 {
+        return TestResult::Fail("the root did not list hi.txt and the created names");
+    }
+    let mark = all.len() / 2;
+    for entry in all[..mark].iter().step_by(2) {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        if !matches!(poll_once(root.unlink(&entry.name)), Some(Ok(()))) {
+            return TestResult::Fail("unlink failed");
+        }
+    }
+    let resumed = match poll_once(root.readdir_async(all[mark].next, 64)) {
+        Some(Ok(resumed)) => resumed,
+        _ => return TestResult::Fail("readdir_async at a telldir position failed"),
+    };
+    let names: Vec<&str> = resumed.iter().map(|e| e.name.as_str()).collect();
+    let expected: Vec<&str> = all[mark + 1..].iter().map(|e| e.name.as_str()).collect();
+    if names != expected {
+        return TestResult::Fail(
+            "seeking to an entry's position after unlinks lost or repeated names",
+        );
+    }
+    // rm -r: unlink each batch before reading the next.
+    let mut pos = DIR_POS_FIRST;
+    for _ in 0..1024 {
+        let batch = match poll_once(root.readdir_async(pos, 3)) {
+            Some(Ok(batch)) => batch,
+            _ => return TestResult::Fail("readdir_async failed"),
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for entry in batch {
+            pos = entry.next;
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            if !matches!(poll_once(root.unlink(&entry.name)), Some(Ok(()))) {
+                return TestResult::Fail("unlink failed");
+            }
+        }
+    }
+    let remaining = match poll_once(root.readdir_async(DIR_POS_FIRST, 64)) {
+        Some(Ok(left)) => left
+            .iter()
+            .filter(|e| e.name != "." && e.name != "..")
+            .count(),
+        _ => return TestResult::Fail("readdir_async failed"),
+    };
+    if remaining != 0 {
+        return TestResult::Fail("emptying the directory a batch at a time skipped names");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/minix/readdir",
+    smoke_minix_readdir_positions_survive_unlinks
+);

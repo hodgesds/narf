@@ -1330,6 +1330,34 @@ kernel_test_in!(
     smoke_paging_local_range_unmap_batches_present_leaves
 );
 
+/// Two address spaces' page-table locks never share a cache line: each
+/// shard is line-aligned and a line long, so page faults in one process do
+/// not bounce the line another process's faults are taking.
+#[cfg(target_arch = "x86_64")]
+fn smoke_paging_pt_lock_shards_own_their_cache_lines() -> TestResult {
+    use crate::paging::pt_lock_for;
+    use crate::PhysAddr;
+
+    let address = |root: u64| core::ptr::from_ref(pt_lock_for(PhysAddr::new(root))) as usize;
+    let mut previous = address(0);
+    if previous & 63 != 0 {
+        return TestResult::Fail("a page-table lock shard is not cache-line aligned");
+    }
+    for page in 1..64u64 {
+        let shard = address(page << 12);
+        if shard & 63 != 0 || shard.abs_diff(previous) < 64 {
+            return TestResult::Fail("two page-table lock shards share a cache line");
+        }
+        previous = shard;
+    }
+    if address(64 << 12) != address(0) {
+        return TestResult::Fail("the shard index no longer wraps at the shard count");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory", smoke_paging_pt_lock_shards_own_their_cache_lines);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_paging_scatter_range_maps_present_and_skips_lazy() -> TestResult {
     #[cfg(feature = "kernel-test")]
@@ -4822,6 +4850,461 @@ fn smoke_memory_grow_region_drains_deferred_unmap_of_tail() -> TestResult {
 kernel_test_in!(
     "memory/mremap_grow",
     smoke_memory_grow_region_drains_deferred_unmap_of_tail
+);
+
+/// A fresh user address space in which a munmap of the page at `parked` is
+/// still sitting in the deferred-flush quarantine, for the publisher-gate
+/// cases below. A second page in the same page table stays mapped, so the
+/// unmap is one that parks rather than one that drains.
+fn space_with_parked_unmap(parked: u64) -> Result<crate::AddressSpace, TestResult> {
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    // SAFETY: fresh user root used only by the calling smoke.
+    let a = unsafe { AddressSpace::new_for_user() }
+        .map_err(|_| TestResult::Skip("new_for_user failed"))?;
+    for base in [parked, parked + 0x10_000] {
+        if a.map_region(Region {
+            base: VirtAddr::new(base),
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0)].into(),
+        })
+        .is_err()
+        {
+            return Err(TestResult::Fail("test mappings were rejected"));
+        }
+    }
+    if a.punch_fixed(VirtAddr::new(parked), 0x1000).is_err() {
+        return Err(TestResult::Fail("munmap of the page failed"));
+    }
+    if !a.__test_deferred_flush_overlaps(VirtAddr::new(parked), 0x1000) {
+        return Err(TestResult::Skip("the munmap was not deferred"));
+    }
+    Ok(a)
+}
+
+/// Growing the break republishes heap VA a brk shrink unmapped. The shrink
+/// is a small punch that parks in the deferred-flush quarantine, so the grow
+/// must retire it first, as `map_region` does. Before the fix it did not: a
+/// CPU that had cached a trimmed heap page kept reaching its parked frame
+/// while other CPUs faulted in a fresh one, so two threads saw different
+/// memory at the same heap address. Linux `do_brk_flags` runs after the
+/// shrink's `tlb_finish_mmu` (the `brk` syscall, mm/mmap.c).
+fn smoke_memory_brk_grow_drains_deferred_unmap() -> TestResult {
+    use crate::VirtAddr;
+
+    const HEAP_TAIL: u64 = 0x0000_0080_1200_0000;
+    let a = match space_with_parked_unmap(HEAP_TAIL) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.brk_extend_region(VirtAddr::new(HEAP_TAIL), HEAP_TAIL, 1)
+        .is_err()
+    {
+        return TestResult::Fail("brk growth over the unmapped page failed");
+    }
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(HEAP_TAIL), 0x1000) {
+        return TestResult::Fail("brk growth published heap a deferred munmap still quarantines");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_brk_grow_drains_deferred_unmap
+);
+
+/// A movable mremap lands in the first free hole, which is usually the VA
+/// of a mapping the program just unmapped. Its move invalidates the source
+/// only, so it must retire a parked unmap of the destination first. Linux
+/// `move_vma` (mm/mremap.c) can rely on the earlier munmap being complete.
+fn smoke_memory_relocate_drains_deferred_unmap_of_destination() -> TestResult {
+    use crate::{PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const HOLE: u64 = 0x0000_0080_1400_0000;
+    const SOURCE: u64 = 0x0000_0080_1480_0000;
+    let a = match space_with_parked_unmap(HOLE) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.map_region(Region {
+        base: VirtAddr::new(SOURCE),
+        len: 0x1000,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("source mapping was rejected");
+    }
+    // SAFETY: both ranges lie in this smoke's own live user root.
+    if unsafe { a.relocate_region(VirtAddr::new(SOURCE), 0x1000, VirtAddr::new(HOLE), 0x1000) }
+        .is_err()
+    {
+        return TestResult::Fail("relocation into the unmapped hole failed");
+    }
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(HOLE), 0x1000) {
+        return TestResult::Fail("mremap moved a mapping onto VA a deferred munmap quarantines");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_relocate_drains_deferred_unmap_of_destination
+);
+
+/// MREMAP_DONTUNMAP with a hinted or kernel-chosen destination reaches the
+/// move without passing the fixed wrapper's gate; it must drain as well.
+fn smoke_memory_dontunmap_drains_deferred_unmap_of_destination() -> TestResult {
+    use crate::{MremapLimits, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const HOLE: u64 = 0x0000_0080_1600_0000;
+    const SOURCE: u64 = 0x0000_0080_1680_0000;
+    let a = match space_with_parked_unmap(HOLE) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.map_region(Region {
+        base: VirtAddr::new(SOURCE),
+        len: 0x1000,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("source mapping was rejected");
+    }
+    let moved = a.with_vma_transaction(|| {
+        // SAFETY: the VMA transaction is held and both ranges lie in this
+        // smoke's own live user root.
+        unsafe {
+            a.dontunmap_region_locked_limited(
+                VirtAddr::new(SOURCE),
+                0x1000,
+                VirtAddr::new(HOLE),
+                MremapLimits::UNLIMITED,
+            )
+        }
+    });
+    if moved.is_err() {
+        return TestResult::Fail("MREMAP_DONTUNMAP into the unmapped hole failed");
+    }
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(HOLE), 0x1000) {
+        return TestResult::Fail(
+            "MREMAP_DONTUNMAP moved pages onto VA a deferred munmap quarantines",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_dontunmap_drains_deferred_unmap_of_destination
+);
+
+/// Stack growth publishes the gap under the guard page. A mapping that used
+/// to sit there may have an unmap still parked, which the growth must retire
+/// before the stack covers that VA (Linux `expand_downwards`, mm/vma.c).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_stack_growth_drains_deferred_unmap_below_guard() -> TestResult {
+    use crate::{PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const GUARD: u64 = 0x0000_0080_1800_1000;
+    let below = GUARD - 0x1000;
+    let a = match space_with_parked_unmap(below) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    if a.map_region(Region {
+        base: VirtAddr::new(GUARD),
+        len: 0x1000,
+        perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
+        phys: alloc::vec![PhysAddr::new(0)].into(),
+    })
+    .is_err()
+    {
+        return TestResult::Fail("stack guard was rejected");
+    }
+    // Mapping the guard is itself a publication next to the parked page; it
+    // must not have drained it, or the growth below proves nothing.
+    if !a.__test_deferred_flush_overlaps(VirtAddr::new(below), 0x1000) {
+        return TestResult::Skip("the munmap did not stay deferred");
+    }
+    // SAFETY: live user root; the fault lands in this smoke's guard page.
+    let grown = unsafe { a.try_grow_stack(VirtAddr::new(GUARD + 8)) };
+    let still_parked = a.__test_deferred_flush_overlaps(VirtAddr::new(below), 0x1000);
+    // Same disposal as the stack-growth smokes above.
+    core::mem::forget(a);
+    if grown.is_err() {
+        return TestResult::Fail("stack growth over the unmapped page failed");
+    }
+    if still_parked {
+        return TestResult::Fail("stack growth published VA a deferred munmap still quarantines");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_stack_growth_drains_deferred_unmap_below_guard
+);
+
+/// A fresh user address space with one private anonymous mapping of `pages`
+/// pages at `base`, every page resident. `base` is 2 MiB aligned and nothing
+/// else is mapped, so unmapping it empties (and detaches) its page tables.
+#[cfg(target_arch = "x86_64")]
+fn space_with_resident_mapping(base: u64, pages: u64) -> Result<crate::AddressSpace, TestResult> {
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    // SAFETY: fresh user root used only by the calling smoke.
+    let a = unsafe { AddressSpace::new_for_user() }
+        .map_err(|_| TestResult::Skip("new_for_user failed"))?;
+    if a.map_region(Region {
+        base: VirtAddr::new(base),
+        len: pages << 12,
+        perms: RegionPerms::READ | RegionPerms::WRITE,
+        phys: alloc::vec![PhysAddr::new(0); pages as usize].into(),
+    })
+    .is_err()
+    {
+        return Err(TestResult::Fail("test mapping was rejected"));
+    }
+    for page in 0..pages {
+        // SAFETY: the page lies in this smoke's own live user root.
+        if unsafe { a.demand_alloc_page(VirtAddr::new(base + (page << 12))) }.is_err() {
+            return Err(TestResult::Skip("frame allocator drained"));
+        }
+    }
+    Ok(a)
+}
+
+/// What a private anonymous munmap costs the CPU that issues it, by size:
+/// one INVLPG per page up to Linux's `tlb_single_page_flush_ceiling` (33,
+/// arch/x86/mm/tlb.c `flush_tlb_mm_range`), one full flush and no INVLPG
+/// past it, and nothing of its own when the unmap fills the deferred-flush
+/// batch, because the drain's invalidation covers this CPU too. Below the
+/// batch threshold the unmap parks even though it empties its page table.
+///
+/// Before the fix the ceiling was 512 and the batch was charged with the
+/// page-table granule instead of the mapping: a 256-page munmap issued 256
+/// INVLPGs and then a full flush, and a 1-page munmap that emptied its page
+/// table paid a cross-CPU broadcast.
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+fn smoke_memory_munmap_flush_counts_follow_single_page_ceiling() -> TestResult {
+    use crate::x86_64::paging::local_flush_stats;
+    use crate::VirtAddr;
+
+    const BASE: u64 = 0x0000_0080_2000_0000;
+    // (pages, INVLPGs, full flushes, parked)
+    const CASES: [(u64, u64, u64, bool); 5] = [
+        (1, 1, 0, true),
+        (32, 32, 0, true),
+        (33, 33, 0, true),
+        (256, 0, 1, true),
+        (600, 0, 0, false),
+    ];
+    for (pages, want_invlpg, want_full, want_parked) in CASES {
+        let a = match space_with_resident_mapping(BASE, pages) {
+            Ok(a) => a,
+            Err(result) => return result,
+        };
+        let len = pages << 12;
+        // Interrupts stay masked across the measurement so both snapshots
+        // read this CPU's counters and nothing else unmaps in between.
+        let (unmapped, invlpg, full) = narf_lib::sync::without_interrupts(|| {
+            let before = local_flush_stats::snapshot();
+            let unmapped = a.punch_fixed(VirtAddr::new(BASE), len).is_ok();
+            let after = local_flush_stats::snapshot();
+            (unmapped, after.0 - before.0, after.1 - before.1)
+        });
+        let parked = a.__test_deferred_flush_overlaps(VirtAddr::new(BASE), len);
+        drop(a);
+        if !unmapped {
+            return TestResult::Fail("munmap failed");
+        }
+        if parked != want_parked {
+            return TestResult::Fail(if want_parked {
+                "a munmap below the batch threshold paid a cross-CPU invalidation"
+            } else {
+                "a munmap that fills the batch stayed parked"
+            });
+        }
+        if invlpg != want_invlpg {
+            return TestResult::Fail("munmap issued the wrong number of INVLPGs");
+        }
+        if full != want_full {
+            return TestResult::Fail("munmap issued the wrong number of local full flushes");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_munmap_flush_counts_follow_single_page_ceiling
+);
+
+/// The quarantine is charged with the pages of the mappings it holds, not
+/// with the 2 MiB page-table granule their invalidation spans. Three
+/// 200-page mappings, each alone in its own granule: the first two park,
+/// the third takes the batch past 512 pages and drains all three. Before
+/// the fix each unmap that emptied a page table was charged 512 pages and
+/// drained on the spot, so the batching never happened.
+#[cfg(target_arch = "x86_64")]
+fn smoke_memory_deferred_unmaps_batch_by_mapped_pages() -> TestResult {
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const BASE: u64 = 0x0000_0080_2400_0000;
+    const GRANULE: u64 = 2 * 1024 * 1024;
+    const PAGES: u64 = 200;
+    // SAFETY: fresh user root used only by this smoke.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    let bases = [BASE, BASE + GRANULE, BASE + 2 * GRANULE];
+    for base in bases {
+        if a.map_region(Region {
+            base: VirtAddr::new(base),
+            len: PAGES << 12,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0); PAGES as usize].into(),
+        })
+        .is_err()
+        {
+            return TestResult::Fail("test mappings were rejected");
+        }
+        // One resident page gives the mapping a page table to empty.
+        // SAFETY: the page lies in this smoke's own live user root.
+        if unsafe { a.demand_alloc_page(VirtAddr::new(base)) }.is_err() {
+            return TestResult::Skip("frame allocator drained");
+        }
+    }
+    let parked = |base: u64| a.__test_deferred_flush_overlaps(VirtAddr::new(base), PAGES << 12);
+    for (index, base) in bases.into_iter().enumerate() {
+        if a.punch_fixed(VirtAddr::new(base), PAGES << 12).is_err() {
+            return TestResult::Fail("munmap failed");
+        }
+        let last = index == bases.len() - 1;
+        if !last && !bases[..=index].iter().all(|&base| parked(base)) {
+            return TestResult::Fail("a munmap below the page threshold drained the batch");
+        }
+        if last && bases.iter().any(|&base| parked(base)) {
+            return TestResult::Fail("the batch outlived its page threshold");
+        }
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_deferred_unmaps_batch_by_mapped_pages
+);
+
+/// The same charge on the splitting punch: a munmap across two mappings
+/// that empties their page table parks its two pages.
+#[cfg(target_arch = "x86_64")]
+fn smoke_memory_deferred_punch_batches_by_punched_pages() -> TestResult {
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const BASE: u64 = 0x0000_0080_2C00_0000;
+    // SAFETY: fresh user root used only by this smoke.
+    let a = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => a,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    for base in [BASE, BASE + 0x1000] {
+        if a.map_region(Region {
+            base: VirtAddr::new(base),
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0)].into(),
+        })
+        .is_err()
+        {
+            return TestResult::Fail("test mappings were rejected");
+        }
+        // SAFETY: the page lies in this smoke's own live user root.
+        if unsafe { a.demand_alloc_page(VirtAddr::new(base)) }.is_err() {
+            return TestResult::Skip("frame allocator drained");
+        }
+    }
+    if a.regions_snapshot().len() != 2 {
+        return TestResult::Skip("the two test mappings were merged");
+    }
+    if a.punch_fixed(VirtAddr::new(BASE), 0x2000).is_err() {
+        return TestResult::Fail("munmap across both mappings failed");
+    }
+    if !a.__test_deferred_flush_overlaps(VirtAddr::new(BASE), 0x2000) {
+        return TestResult::Fail("a two-page punch paid a cross-CPU invalidation");
+    }
+    a.flush_deferred();
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(BASE), 0x2000) {
+        return TestResult::Fail("an explicit drain left the punch parked");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_deferred_punch_batches_by_punched_pages
+);
+
+/// A parked unmap gives nothing back before its invalidation: the leaf is
+/// gone, the frame is still owned by the address space, and the parked span
+/// covers the whole granule of the page table the unmap detached, so a new
+/// mapping anywhere under that table drains first. The explicit drain then
+/// releases the frame.
+#[cfg(target_arch = "x86_64")]
+fn smoke_memory_deferred_unmap_keeps_frames_until_drain() -> TestResult {
+    use crate::VirtAddr;
+
+    const BASE: u64 = 0x0000_0080_2E00_0000;
+    const PAGES: u64 = 8;
+    let a = match space_with_resident_mapping(BASE, PAGES) {
+        Ok(a) => a,
+        Err(result) => return result,
+    };
+    let va = VirtAddr::new(BASE + 0x3000);
+    let Some(frame) = a
+        .lookup(va)
+        .and_then(|region| region.phys.get(3).copied())
+        .filter(|frame| frame.raw() != 0)
+    else {
+        return TestResult::Fail("the test page was not resident");
+    };
+    if !crate::rmap::contains_owner(frame, a.root, va) {
+        return TestResult::Skip("the resident page has no reverse-map owner");
+    }
+    if a.punch_fixed(VirtAddr::new(BASE), PAGES << 12).is_err() {
+        return TestResult::Fail("munmap failed");
+    }
+    // SAFETY: read-only walk of this smoke's own live root.
+    if unsafe { translate_arch(a.root, va) }.is_some() {
+        return TestResult::Fail("a parked munmap left its leaf in place");
+    }
+    if !a.__test_deferred_flush_overlaps(VirtAddr::new(BASE), PAGES << 12) {
+        return TestResult::Fail("the munmap was not parked");
+    }
+    if !crate::rmap::contains_owner(frame, a.root, va) {
+        return TestResult::Fail("a parked munmap released its frame before the invalidation");
+    }
+    // The unmap emptied and detached its page table, so the pending span is
+    // the table's whole 2 MiB granule, not just the eight pages.
+    if !a.__test_deferred_flush_overlaps(VirtAddr::new(BASE + 0x10_0000), 0x1000) {
+        return TestResult::Fail("the parked span does not cover the detached page table");
+    }
+    a.flush_deferred();
+    if a.__test_deferred_flush_overlaps(VirtAddr::new(BASE), PAGES << 12) {
+        return TestResult::Fail("an explicit drain left the munmap parked");
+    }
+    if crate::rmap::contains_owner(frame, a.root, va) {
+        return TestResult::Fail("the drain did not release the parked frame");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "memory/deferred_flush",
+    smoke_memory_deferred_unmap_keeps_frames_until_drain
 );
 
 /// A relocating mremap must move live translations and ownership together:

@@ -82,6 +82,7 @@ pub mod bpffs;
 pub mod caller;
 pub mod killable;
 pub mod sync_wait;
+pub use super_active::{flush_deactivations, sync_filesystem, SuperActive};
 pub use sync_wait::wait_sync;
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
@@ -126,6 +127,7 @@ pub mod root_selector;
 pub mod rtc_class;
 pub mod rw_refusal;
 pub mod securityfs;
+pub mod super_active;
 pub mod super_magic;
 pub mod sync_all;
 pub mod sysfs;
@@ -1304,6 +1306,189 @@ pub struct DirEntry {
     pub file_type: FileType,
 }
 
+// ── Directory positions (Linux `dir_context::pos`, `d_off`) ────────
+
+/// Position of `.`: `dir_emit_dots` emits it at 0.
+pub const DIR_POS_DOT: u64 = 0;
+/// Position of `..`: `dir_emit_dots` emits it at 1.
+pub const DIR_POS_DOTDOT: u64 = 1;
+/// The position [`DirOps::readdir_async`] is first called with: the
+/// filesystem's first entry. `dir_emit_dots` leaves `ctx->pos` here.
+pub const DIR_POS_FIRST: u64 = 2;
+/// The largest directory position: `loff_t` is signed, `lseek` refuses a
+/// negative offset and `getdents` reports `d_off` as one (Linux `LLONG_MAX`).
+pub const DIR_POS_MAX: u64 = i64::MAX as u64;
+
+/// One entry of a positioned directory read — what a Linux filesystem's
+/// `->iterate_shared` passes `dir_emit`, plus where the listing resumes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaddirEntry {
+    pub name: String,
+    pub file_type: FileType,
+    /// The position that continues the listing after this entry: the
+    /// `ctx->pos` the filesystem leaves once it has emitted it, which
+    /// `getdents` reports as the entry's `d_off` and stores in the file
+    /// position. Resuming at it returns the entries that follow, whatever
+    /// was added to or removed from the directory in between.
+    pub next: u64,
+}
+
+/// [`DirOps::readdir_async`] for a directory that has no stable per-entry
+/// positions: the `n`-th entry of [`DirOps::enumerate_async`] (or the
+/// synchronous [`DirOps::enumerate`] when the async side answers
+/// `Unsupported`) sits at `DIR_POS_FIRST + n`.
+///
+/// Correct for a directory whose entry set cannot change (a read-only
+/// filesystem) and for synthetic ones listed from a fixed table; a mutable
+/// directory needs its own positions — removing an entry the listing has
+/// passed shifts every later ordinal down by one, and the next read skips
+/// an entry.
+pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(
+    dir: &D,
+    pos: u64,
+    max: usize,
+) -> Result<Vec<ReaddirEntry>, FsError> {
+    let first = pos.max(DIR_POS_FIRST);
+    if first >= DIR_POS_MAX {
+        return Ok(Vec::new());
+    }
+    let ordinal = usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX);
+    let entries = match dir.enumerate_async(ordinal, max).await {
+        Err(FsError::Unsupported) => dir.enumerate(ordinal, max),
+        other => other?,
+    };
+    Ok(entries
+        .into_iter()
+        .zip(first + 1..)
+        .map(|((name, file_type), next)| ReaddirEntry {
+            name,
+            file_type,
+            next: next.min(DIR_POS_MAX),
+        })
+        .collect())
+}
+
+/// What an open directory keeps between reads — Linux's `file->private_data`
+/// for a directory: overlayfs's `ovl_dir_file` holds the merged listing it
+/// serves positions from. One per open file description, shared by its
+/// `dup`/`fork` aliases, empty until a filesystem's
+/// [`DirOps::readdir_stream_async`] stores something in it.
+///
+/// Reads of one description are serialized by its position lock
+/// (`fdget_pos`), so a filesystem replaces the state whole and never races
+/// another read of the same open.
+#[derive(Clone)]
+pub struct DirStream {
+    state: Arc<IrqSafeSpinLock<Option<Arc<dyn core::any::Any + Send + Sync>>>>,
+}
+
+impl Default for DirStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for DirStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirStream")
+            .field("set", &self.state.lock().is_some())
+            .finish()
+    }
+}
+
+impl DirStream {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(IrqSafeSpinLock::new(None)),
+        }
+    }
+
+    /// The state the directory stored, if it is a `T`.
+    pub fn get<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let state = self.state.lock().clone()?;
+        state.downcast::<T>().ok()
+    }
+
+    /// Replace the stored state (`None` empties it).
+    pub fn set<T: core::any::Any + Send + Sync>(&self, state: Option<Arc<T>>) {
+        let state = state.map(|state| state as Arc<dyn core::any::Any + Send + Sync>);
+        *self.state.lock() = state;
+    }
+}
+
+/// The end of a kernfs directory: `kernfs_fop_readdir` leaves `ctx->pos`
+/// at `INT_MAX` once it has emitted the last entry, and no name hashes there.
+pub const KERNFS_DIR_POS_END: u64 = i32::MAX as u64;
+
+/// Linux `kernfs_name_hash` for a name with no namespace tag: the
+/// `full_name_hash` of the name with salt 0, cut to 31 bits, kept off 0 and 1
+/// (`.` and `..`) and below `INT_MAX` (the end of the directory). It is the
+/// directory position of the name in sysfs and cgroupfs. Bytes are taken
+/// unsigned, as on arm64 (`char` is signed on x86_64, which only changes the
+/// hash of non-ASCII names).
+pub fn kernfs_name_hash(name: &str) -> u64 {
+    // `init_name_hash(0)`, then `partial_name_hash` per byte.
+    let hash = name.bytes().fold(0u64, |hash, c| {
+        let c = u64::from(c);
+        hash.wrapping_add(c << 4)
+            .wrapping_add(c >> 4)
+            .wrapping_mul(11)
+    });
+    // `end_name_hash`: `hash_long(hash, 32)` = `hash_64`.
+    let hash = (hash.wrapping_mul(0x61C8_8646_80B5_83EB) >> 32) & 0x7fff_ffff;
+    // Reserve 0, 1 and `INT_MAX`.
+    if hash < DIR_POS_FIRST {
+        hash + 2
+    } else {
+        hash.min(KERNFS_DIR_POS_END - 1)
+    }
+}
+
+/// [`DirOps::readdir_async`] for a kernfs directory (sysfs, cgroupfs) —
+/// Linux `kernfs_fop_readdir`. The entries are listed in order of
+/// ([`kernfs_name_hash`], name), as the kernfs rbtree holds them, and an
+/// entry's position is its hash: a read at `pos` starts with the first
+/// entry whose hash is at least `pos`, each entry's `next` is the hash of
+/// the one after it, and the last one's is [`KERNFS_DIR_POS_END`]. Removing
+/// a name the reader has not reached, or one it has, moves no other name.
+///
+/// Linux also keeps the node it stopped at in `file->private_data`, which
+/// tells apart names whose hashes collide; without it a read resumed inside
+/// such a group starts again at its first name, so the group's names can be
+/// returned twice, never skipped.
+pub fn readdir_by_name_hash(
+    entries: Vec<(String, FileType)>,
+    pos: u64,
+    max: usize,
+) -> Vec<ReaddirEntry> {
+    if pos >= KERNFS_DIR_POS_END {
+        return Vec::new();
+    }
+    let mut hashed: Vec<(u64, String, FileType)> = entries
+        .into_iter()
+        .map(|(name, file_type)| (kernfs_name_hash(&name), name, file_type))
+        .collect();
+    hashed.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let start = hashed.partition_point(|entry| entry.0 < pos);
+    let nexts: Vec<u64> = hashed
+        .iter()
+        .skip(start + 1)
+        .map(|entry| entry.0)
+        .chain(core::iter::once(KERNFS_DIR_POS_END))
+        .take(max)
+        .collect();
+    hashed
+        .into_iter()
+        .skip(start)
+        .zip(nexts)
+        .map(|((_, name, file_type), next)| ReaddirEntry {
+            name,
+            file_type,
+            next,
+        })
+        .collect()
+}
+
 // ── FileOps / DirOps ───────────────────────────────────────────────
 
 /// Driver-owned completion primitive exposed through a DRM `sync_file`.
@@ -1385,6 +1570,9 @@ pub struct ReadOptions {
 /// Per-file async op surface. Methods take `&self` because a file
 /// node may be looked up concurrently from multiple tasks; per-file
 /// state (e.g. an offset cursor) lives in the *handle*, not here.
+/// The most bytes one [`FileOps::read_now`] or [`FileOps::write_now`] moves.
+pub const SYNC_IO_MAX: usize = 64;
+
 pub trait FileOps: Send + Sync {
     /// Retained PHC identity for dynamic clock fds; ordinary files have none.
     fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
@@ -1418,6 +1606,55 @@ pub trait FileOps: Send + Sync {
     /// Write `buf` at `offset`. Returns `FsError::ReadOnly` for the
     /// initramfs and the virtiofs skeleton.
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize>;
+
+    /// Whether this object takes a small read or write as a plain call:
+    /// [`Self::read_now`] and [`Self::write_now`].
+    ///
+    /// Linux file operations are synchronous calls: `eventfd_read` and
+    /// `eventfd_write` (fs/eventfd.c) move eight bytes under a spinlock and
+    /// return. [`Self::read`] and [`Self::write`] return a boxed future,
+    /// which is an allocation however short the operation, and their callers
+    /// stage the bytes in a `Vec`. An object opts in when a transfer never
+    /// waits for I/O, moves at most [`SYNC_IO_MAX`] bytes, and has nothing
+    /// the caller applies around file data: no position, no size limit, no
+    /// inode flags, no change notification. That is an anon-inode counter,
+    /// not file contents. Default: no.
+    fn sync_io(&self) -> bool {
+        false
+    }
+
+    /// Read into `buf` now. `buf` is the caller's buffer cut to at most
+    /// [`SYNC_IO_MAX`] bytes. `WouldBlock` means nothing can be read without
+    /// waiting; the caller then waits as it does for [`Self::read`]. Called
+    /// only when [`Self::sync_io`] is true.
+    fn read_now(&self, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Write `buf`, a whole request of at most [`SYNC_IO_MAX`] bytes, now.
+    /// The counterpart of [`Self::read_now`]; longer requests go to
+    /// [`Self::write`].
+    fn write_now(&self, _buf: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Queue `waker` until [`Self::write_now`] with this `buf` can make
+    /// progress, for a caller that got `WouldBlock` from it and has to wait.
+    /// `Some(Ready)` means try again now; `Some(Pending)` means the waiter is
+    /// queued under `id` and [`Self::disarm_readiness`] removes it.
+    ///
+    /// The default, `None`, says that waiting for `POLL_OUT` is the same
+    /// thing. An object overrides this when it is not: an eventfd is
+    /// writable for poll while a large enough value still does not fit
+    /// (Linux `eventfd_write` sleeps on `ULLONG_MAX - count > ucnt`).
+    fn arm_write_now(
+        &self,
+        _id: u64,
+        _buf: &[u8],
+        _waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        None
+    }
 
     /// The hardware-device LED-output write path (input devices
     /// only): validate a buffer of evdev records as a pure `EV_LED`
@@ -2759,6 +2996,54 @@ pub trait DirOps: Send + Sync {
     ) -> FsFuture<'a, alloc::vec::Vec<(alloc::string::String, FileType)>> {
         let entries = self.enumerate(cursor, max);
         Box::pin(async move { Ok(entries) })
+    }
+
+    /// Linux `->iterate_shared`: up to `max` entries starting at directory
+    /// position `pos`, each with the position that resumes after it
+    /// ([`ReaddirEntry::next`]). `getdents` drives this.
+    ///
+    /// Positions are the filesystem's own cookies, opaque to the caller,
+    /// and must satisfy:
+    ///
+    /// - The VFS emits `.` and `..` at [`DIR_POS_DOT`] and
+    ///   [`DIR_POS_DOTDOT`] and calls this with `pos >= DIR_POS_FIRST`;
+    ///   [`DIR_POS_FIRST`] is the start of the listing. Every `next` is at
+    ///   least [`DIR_POS_FIRST`] and at most [`DIR_POS_MAX`]. A filesystem
+    ///   that stores `.` and `..` (ext2, a FAT subdirectory) may list them;
+    ///   the VFS passes over them.
+    /// - Resuming at an entry's `next` continues with the entries after it.
+    ///   An entry neither added nor removed since the listing started (or
+    ///   was rewound) is returned exactly once across a sequence of reads,
+    ///   each started at the last `next` the previous one returned —
+    ///   whatever else was created, unlinked or renamed in between. A
+    ///   position is therefore NOT an ordinal: it must survive the removal
+    ///   of the entries before it (POSIX `readdir`, Linux btrfs
+    ///   `DIR_INDEX` offsets, tmpfs `simple_offset`, ext2/FAT byte offsets).
+    /// - Fewer than `max` entries means the listing is exhausted.
+    /// - Any position a `next` named stays valid after the entry it followed
+    ///   is removed (`telldir`/`seekdir` round-trip).
+    ///
+    /// The default serves [`readdir_by_ordinal`], which meets this only for a
+    /// directory whose entry set does not change; every mutable filesystem
+    /// overrides it.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        Box::pin(readdir_by_ordinal(self, pos, max))
+    }
+
+    /// [`Self::readdir_async`] for an open directory whose per-open state
+    /// is `stream` — `->iterate_shared` with the file's `private_data`.
+    /// `getdents64` calls this one. A directory whose positions are not
+    /// stable on their own keeps what makes them stable in `stream`
+    /// (overlayfs's merged listing, `ovl_iterate`); the default keeps
+    /// nothing and reads at `pos`.
+    fn readdir_stream_async<'a>(
+        &'a self,
+        stream: &'a DirStream,
+        pos: u64,
+        max: usize,
+    ) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        let _ = stream;
+        self.readdir_async(pos, max)
     }
 
     /// This directory's permission bits (low 12 bits of the mode).
@@ -4204,6 +4489,9 @@ pub struct Mount {
     /// (see [`mount_module_pins`]). `None` for mounts over built-in
     /// filesystems and devices.
     module_pins: Option<Arc<ModuleMountPins>>,
+    /// This mount's active reference on its superblock (`s_active`): the
+    /// last one to go syncs the filesystem (see [`super_active`]).
+    active: Arc<super_active::SuperActive>,
 }
 
 /// Every `MNT_*` bit that has ever been set on any mount, OR-ed together.
@@ -4462,6 +4750,7 @@ impl Mount {
             // owning module(s): the pin is per attachment, and this
             // is a new attachment over the same filesystem.
             module_pins: self.module_pins.clone(),
+            active: Arc::clone(&self.active),
         }
     }
 
@@ -4778,6 +5067,7 @@ struct MountLookup {
     root: Weak<Dentry>,
     id: u64,
     devname: Option<Arc<str>>,
+    active: Weak<super_active::SuperActive>,
 }
 
 struct MountLookupTable {
@@ -4804,6 +5094,7 @@ impl MountLookupTable {
                     root: Arc::downgrade(&mount.root),
                     id: mount.id,
                     devname: mount.devname.clone(),
+                    active: Arc::downgrade(&mount.active),
                 })
                 .collect(),
         }
@@ -5303,8 +5594,9 @@ fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
     g.push(Arc::downgrade(ns));
 }
 
-/// Every filesystem instance mounted anywhere — the initial mount table plus
-/// every live private mount namespace — deduplicated by
+/// Every filesystem instance mounted anywhere — the initial mount table,
+/// every live private mount namespace, and every superblock a lazy unmount
+/// detached while files on it stay open — deduplicated by
 /// [`FsInstance::backing_identity`] (one entry per superblock: a bind mount
 /// and its source are the same filesystem). Directory-rooted mounts are listed
 /// before file-rooted ones, so when a superblock is reachable both ways the
@@ -5323,6 +5615,8 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     for ns in private {
         all.extend(ns.store().inner.lock().iter().map(|m| m.fs.clone()));
     }
+    // A lazily detached superblock with files still open is in no table.
+    all.extend(super_active::active_filesystems());
     dedupe_superblocks(all)
 }
 
@@ -5446,6 +5740,8 @@ impl MountNamespace {
                 // A namespace clone is a new attachment over the same
                 // filesystem, so it shares the source mount's hold.
                 module_pins: m.module_pins.clone(),
+                // `clone_mnt` takes an `s_active` reference of its own.
+                active: Arc::clone(&m.active),
             })
             .collect();
         let id = alloc_mount_ns_id();
@@ -5676,6 +5972,14 @@ impl MountNamespace {
     /// Mount identity and root membership in this namespace's visible view.
     pub fn mount_identity_at(&self, abs: &str) -> Option<(u64, bool)> {
         self.store().mount_identity_at(abs)
+    }
+
+    /// [`VfsRegistry::mount_reference_at`] in this namespace.
+    pub fn mount_reference_at(
+        &self,
+        abs: &str,
+    ) -> Option<(u64, bool, Arc<super_active::SuperActive>)> {
+        self.store().mount_reference_at(abs)
     }
 
     /// Clone the filesystem object of the visible mount covering `abs`.
@@ -5910,7 +6214,10 @@ impl MountNamespace {
         // Linux removes the attachment under namespace_lock, then releases
         // mount references after namespace_unlock for the same reason: final
         // filesystem/dentry destructors may take unrelated locks or wake work.
-        drop(mount);
+        // The last mount of the superblock shuts it down before returning
+        // (`cleanup_mnt` → `deactivate_super`).
+        let Mount { active, .. } = mount;
+        super_active::deactivate(active);
         notify_mount_change();
         Ok(())
     }
@@ -6474,6 +6781,7 @@ impl VfsRegistry {
         // Pins are taken before the mount-table lock, so no lock order
         // is introduced with the module registry.
         let module_pins = mount_module_pins(&arc, None)?;
+        let active = super_active::activate(&arc, module_pins.clone());
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6491,6 +6799,7 @@ impl VfsRegistry {
                 group_id: core::sync::atomic::AtomicU64::new(0),
                 devname: None,
                 module_pins,
+                active,
             },
             Placement::Beneath,
         );
@@ -6583,6 +6892,7 @@ impl VfsRegistry {
         // Pins are taken before the mount-table lock, so no lock order
         // is introduced with the module registry.
         let module_pins = mount_module_pins(&fs, devname)?;
+        let active = super_active::activate(&fs, module_pins.clone());
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6600,6 +6910,7 @@ impl VfsRegistry {
                 group_id: core::sync::atomic::AtomicU64::new(0),
                 devname: devname.map(Arc::from),
                 module_pins,
+                active,
             },
             placement,
         );
@@ -6921,7 +7232,10 @@ impl VfsRegistry {
                     .ok_or(FsError::NotFound)?;
                 let rel = String::from(&old_root[covering.rel_start..]);
                 let fs = build_bind_fs(&covering.fs, covering.root, &rel)?;
-                Some((fs, covering.devname))
+                // The bind shares the covering mount's superblock, so this
+                // is a reference on its `SuperActive`.
+                let active = super_active::activate(&fs, None);
+                Some((fs, covering.devname, active))
             }
         };
         let relocate = |path: &str| -> String {
@@ -6948,7 +7262,7 @@ impl VfsRegistry {
         };
         let mut originals = Vec::new();
         let root_copy = match bind_root {
-            Some((fs, devname)) => Mount {
+            Some((fs, devname, active)) => Mount {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
                 fs,
@@ -6962,6 +7276,7 @@ impl VfsRegistry {
                 // The reattached old root shares the covering mount's
                 // hold on its owning module(s).
                 module_pins: covering_mount(&q[..], old_root).and_then(|m| m.module_pins.clone()),
+                active,
             },
             None => {
                 let top = q
@@ -7060,6 +7375,32 @@ impl VfsRegistry {
             .map(|mount| (mount.id, mount.rel_start == abs.len()))
     }
 
+    /// [`Self::mount_identity_at`] with an active reference on the covering
+    /// mount's superblock — what a file opened through the mount holds
+    /// (`file->f_path.mnt`), so a lazily detached mount is shut down only
+    /// when its last open file goes. `None` once the mount is gone.
+    pub fn mount_reference_at(
+        &self,
+        abs: &str,
+    ) -> Option<(u64, bool, Arc<super_active::SuperActive>)> {
+        if abs.is_empty() || abs.as_bytes()[0] != b'/' {
+            return None;
+        }
+        // Retried as `lookup_covering_mount` retries: a detach may retire
+        // the mount between the table load and the upgrade.
+        for _ in 0..3 {
+            let guard = narf_rcu::pin();
+            let table = self.lookup.load(&guard);
+            let mount = covering_mount_lookup(&table.as_ref()?.mounts, abs)?;
+            if let Some(active) = mount.active.upgrade() {
+                let suffix = &abs[mount.path.len()..];
+                let rel_start = abs.len() - suffix.strip_prefix('/').unwrap_or(suffix).len();
+                return Some((mount.id, rel_start == abs.len(), active));
+            }
+        }
+        None
+    }
+
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
         self.mount_identity_at(abs).map(|identity| identity.0)
@@ -7091,7 +7432,10 @@ impl VfsRegistry {
         // Linux removes the attachment under namespace_lock, then releases
         // mount references after namespace_unlock. Keep arbitrary filesystem
         // and dentry destructors out of this IRQ-safe writer critical section.
-        drop(m);
+        // The last mount of the superblock shuts it down before returning
+        // (`cleanup_mnt` → `deactivate_super`).
+        let Mount { active, .. } = m;
+        super_active::deactivate(active);
         notify_mount_change();
         Ok(())
     }

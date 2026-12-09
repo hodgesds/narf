@@ -499,6 +499,57 @@ impl<B: BlockDevice + 'static> DirOps for MinixNode<B> {
         })
     }
 
+    /// `minix_readdir`: an entry's position is the byte offset of its slot,
+    /// rounded up to a slot boundary, and its `next` the offset of the slot
+    /// after it (`ctx->pos += chi->s_dirsize`). Unlink zeroes the slot in
+    /// place and create fills the first free one, so no live entry moves.
+    /// `DIR_POS_FIRST` reads from slot 0 (the on-disk `.` and `..`, which
+    /// the VFS passes over).
+    fn readdir_async<'a>(
+        &'a self,
+        pos: u64,
+        max: usize,
+    ) -> FsFuture<'a, Vec<narf_filesystem::ReaddirEntry>> {
+        Box::pin(async move {
+            let inode = self.ensure_inode().await?;
+            if !inode.is_dir() {
+                return Err(FsError::InvalidPath);
+            }
+            let nl = self.volume.sb.name_len;
+            let entry_sz = nl.entry_size() as u64;
+            let from = if pos <= narf_filesystem::DIR_POS_FIRST {
+                0
+            } else {
+                pos.div_ceil(entry_sz).saturating_mul(entry_sz)
+            };
+            let bytes = self.volume.read_dir_bytes(&inode).await?;
+            let mut out = Vec::new();
+            let mut off = from;
+            while out.len() < max && off.saturating_add(entry_sz) <= bytes.len() as u64 {
+                let slot = off as usize;
+                off += entry_sz;
+                let Some(entry) = MxDirEntry::decode(nl, &bytes, slot) else {
+                    continue;
+                };
+                // MINIX keeps no type in the entry; the inode has it.
+                let child = self.volume.read_inode(entry.ino as u32).await?;
+                let file_type = if child.is_dir() {
+                    FileType::Dir
+                } else if child.is_symlink() {
+                    FileType::Symlink
+                } else {
+                    FileType::File
+                };
+                out.push(narf_filesystem::ReaddirEntry {
+                    name: entry.name,
+                    file_type,
+                    next: off,
+                });
+            }
+            Ok(out)
+        })
+    }
+
     fn create<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[name]);

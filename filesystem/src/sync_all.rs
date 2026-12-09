@@ -240,8 +240,12 @@ mod tests {
         let private_syncs = private.root.syncs.load(Ordering::Acquire);
         let flushes = disk.flushes.load(Ordering::Acquire);
 
-        // A second pass after the private namespace is gone skips it.
+        // Tearing the private namespace down drops the filesystem's last
+        // mount, whose shutdown syncs it once (`deactivate_super`); a second
+        // `sync(2)` pass after that skips it.
         drop(ns);
+        crate::fs_registry::mount_wait(crate::flush_deactivations());
+        let private_shutdown = private.root.syncs.load(Ordering::Acquire);
         let _ = run_sync_all();
         let private_after = private.root.syncs.load(Ordering::Acquire);
 
@@ -257,7 +261,10 @@ mod tests {
         if private_syncs != 1 {
             return TestResult::Fail("a filesystem in a private mount namespace was not synced");
         }
-        if private_after != 1 {
+        if private_shutdown != 2 {
+            return TestResult::Fail("tearing a namespace down did not sync its last mount");
+        }
+        if private_after != private_shutdown {
             return TestResult::Fail("a dropped namespace's filesystem was still synced");
         }
         if flushes != 1 {

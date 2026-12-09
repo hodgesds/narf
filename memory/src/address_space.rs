@@ -886,9 +886,11 @@ impl Region {
 /// Deferred remote-TLB-flush batch — see the `AddressSpace::deferred_flush`
 /// field doc for the full contract. Regions keep OWNERSHIP of their data
 /// frames while parked here; `page_tables` holds detached (already
-/// unregistered) page-table frames. `pages` counts 4 KiB units for the
-/// drain threshold; `ranges` are the page-aligned `[lo, hi)` virtual spans
-/// whose remote invalidation is still pending.
+/// unregistered) page-table frames. `pages` counts the 4 KiB pages of the
+/// unmapped mappings themselves for the drain threshold; `ranges` are the
+/// page-aligned `[lo, hi)` virtual spans whose remote invalidation is still
+/// pending. The two differ: emptying a page table widens the span to whole
+/// 2 MiB granules, but the memory held back is still only the mapping's.
 #[derive(Default)]
 struct DeferredFlush {
     ranges: Vec<(u64, u64)>,
@@ -905,7 +907,11 @@ impl DeferredFlush {
     /// Drain threshold in 4 KiB pages: one tag-wide broadcast per this much
     /// quarantined memory. 512 pages (2 MiB) matches the ranged-flush
     /// ceiling — past it a single flush was already tag-wide, so batching
-    /// N unmaps into one costs no extra invalidation breadth.
+    /// N unmaps into one costs no extra invalidation breadth. Charged with
+    /// the pages of the unmapped mappings, never with the invalidation
+    /// span: a span is at least one 512-page granule whenever the unmap
+    /// emptied a page table, so charging it drained every such unmap at
+    /// once and the batch never formed.
     const DRAIN_PAGES: u64 = 512;
     /// Range-list cap so the overlap probe stays O(small).
     const MAX_RANGES: usize = 64;
@@ -2888,12 +2894,33 @@ pub struct AddressSpace {
     ///
     /// Correctness contract: a quarantined frame is never reused before the
     /// batch flush (frames free only at drain), and no VA inside a pending
-    /// range may be re-mapped before a drain (`map_region_inner` and the
-    /// punch paths call [`Self::flush_deferred_if_overlapping`]). A remote
-    /// CPU with a stale translation can still touch the OLD frame during
-    /// the window — undefined behaviour for the program (access after
-    /// munmap) but never corruption of anyone else's memory, the same
-    /// window Linux's batched reclaim flush accepts.
+    /// range may be re-mapped before a drain (every publisher of a mapping
+    /// calls [`Self::flush_deferred_if_overlapping`] first: `map_region`,
+    /// huge mappings, in-place and relocating mremap, brk and stack
+    /// growth). A remote CPU with a stale translation can still touch the
+    /// OLD frame during the window — undefined behaviour for the program
+    /// (access after munmap) but never corruption of anyone else's memory,
+    /// the same window Linux's batched reclaim flush accepts.
+    ///
+    /// A detached page table parks the same way. It is empty when it is
+    /// detached and unreachable from the root afterwards, so nothing can
+    /// write an entry into it; a CPU whose paging-structure cache still
+    /// names it can only walk into a not-present entry. That walk cannot
+    /// stick: a page fault drops the cached entries used for the faulting
+    /// address (Intel SDM Vol. 3A §4.10.4.1), and AMD processors flush them
+    /// and repeat the walk from memory before reporting the fault (AMD APM
+    /// Vol. 2 §5.5, "Use of Cached Entries When Reporting a Page Fault
+    /// Exception"). A neighbour that later faults a page in under a new
+    /// table therefore costs such a CPU at most one spurious fault, which
+    /// `demand_page_in`'s already-backed branch answers with an INVLPG and
+    /// a retry. The frame returns to the allocator after the drain's
+    /// tag-wide invalidation, like the data frames.
+    ///
+    /// The unmapping CPU retires its own translations before the unmap
+    /// returns, so the thread that called munmap faults on its next access:
+    /// by the drain when the unmap filled the batch, otherwise by an INVLPG
+    /// per page up to Linux's `tlb_single_page_flush_ceiling` and one full
+    /// flush past it (`x86_64::paging::invalidate_local_range`).
     deferred_flush: IrqSafeSpinLock<DeferredFlush>,
     /// Per-AS mmap cursor: next free virt for a no-hint mmap.
     /// Lives here (not on a single global) so each process gets its
@@ -4144,6 +4171,16 @@ impl AddressSpace {
             .filter(|end| *end <= Self::USER_HALF_END)
             .ok_or(AddressSpaceError::OutOfRange)?;
 
+        // Deferred-flush publisher gate (see `map_region_inner`). A brk
+        // shrink tail-punches the heap, and a small punch parks in the
+        // quarantine with no cross-CPU invalidation; growing the break again
+        // publishes the same VA. Without the drain a CPU that cached a
+        // trimmed heap page keeps reaching its parked frame while every other
+        // CPU faults a fresh one in: two threads then see different memory
+        // at one heap address (glibc trims and regrows the main arena this
+        // way). Linux has no quarantine: `do_brk_flags` runs only after the
+        // shrinking `do_vmi_align_munmap` finished its `tlb_finish_mmu`.
+        self.flush_deferred_if_overlapping(grow_lo, add_pages as u64);
         let mut regions = self.regions.lock();
         let mut tail_perms = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::BRK_HEAP;
         tail_perms.0 |= regions.future_lock.region_bits().0;
@@ -6246,6 +6283,15 @@ impl AddressSpace {
         let (old_lo, old_hi, new_lo, new_hi) =
             Self::relocation_bounds(old_base, old_len, new_base, new_len)?;
 
+        // Deferred-flush publisher gate (see `map_region_inner`). A movable
+        // mremap lands in the first hole the unmapped-area search finds,
+        // which is very often the VA of a mapping the program just unmapped
+        // and whose unmap is still parked. The move invalidates the source
+        // range only, so without the drain a CPU that cached the previous
+        // mapping keeps reaching its parked frames through the relocated
+        // one. Linux `move_vma` needs no such step: the earlier munmap's
+        // `tlb_finish_mmu` completed before the hole could be found.
+        self.flush_deferred_if_overlapping(new_lo, (new_hi - new_lo) >> 12);
         // Preserve the established huge -> regular lock ordering. Keeping
         // both tables locked through leaf installation makes the region table
         // the authority for the entire move: no sibling can map or tear down
@@ -7027,6 +7073,11 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let (old_lo, old_hi, new_lo, new_hi) =
             Self::relocation_bounds(old_base, len, new_base, len)?;
+        // Deferred-flush publisher gate (see `map_region_inner`): the
+        // hinted and cursor-chosen destinations reach here without passing
+        // the fixed wrapper's gate, and the pages move to a VA whose earlier
+        // unmap may still be parked.
+        self.flush_deferred_if_overlapping(new_lo, (new_hi - new_lo) >> 12);
         self.check_dontunmap_source_locked(old_base, len)?;
         let huge = self.huge_regions.lock();
         if huge.iter().any(|region| {
@@ -8003,13 +8054,16 @@ impl AddressSpace {
             // region is gone, so no walk can create a table under the root
             // again; the invalidation retires every cached walk of the root,
             // which may still be some CPU's lazy active root, before a table
-            // frame is freed. A leftover leaf has no region backing it; only
-            // its reverse-map entry is retired, as final teardown does.
+            // frame is freed. Such a CPU may be idle, so the invalidation is
+            // the table-freeing one, which interrupts an idle holder instead
+            // of leaving it a deferred flush. A leftover leaf has no region
+            // backing it; only its reverse-map entry is retired, as final
+            // teardown does.
             unsafe {
                 crate::x86_64::paging::free_user_subtrees_keep_root(
                     root,
                     || {
-                        crate::tlb_shootdown::shootdown_owned(
+                        crate::tlb_shootdown::shootdown_owned_freeing_tables(
                             root.as_u64(),
                             crate::tlb_shootdown::ShootdownRequest::for_tag(tag),
                         )
@@ -8221,29 +8275,81 @@ impl AddressSpace {
                 .expect("exact VMA disappeared under region lock");
             // The punched range stops being mapped: its guard markers go too.
             regions.drop_guards(lo, hi);
-            if self.root.as_u64() != 0 {
-                // SAFETY: the removed node's authoritative backing remains
-                // owned by `region`, and both structural locks still exclude
-                // a replacement until every local leaf has been retired.
-                unsafe { self.unmap_region_leaves_local(&region) };
-            }
-            drop(regions);
-            drop(huge);
-            let reclaimed = self.detach_empty_page_tables(region.base, region.len >> 12);
             // Private anonymous whole-VMA munmap — the malloc/free and
             // thread-stack-exit hot shape — joins the deferred-flush batch
             // instead of paying a broadcast per call (see `deferred_flush`).
             // SHARED regions keep the synchronous path: their frames may
             // return to an external owner's cache, which must not observe a
             // deferred release.
-            if !region.perms.contains(RegionPerms::SHARED)
-                && !region.perms.contains(RegionPerms::FILE_DEMAND)
+            let deferred = !region.perms.contains(RegionPerms::SHARED)
+                && !region.perms.contains(RegionPerms::FILE_DEMAND);
+            // The deferred path clears its leaves with no invalidation and
+            // retires this CPU's translations once, after it knows whether
+            // the unmap filled the batch: a drain's flush covers this CPU
+            // too, so an INVLPG per leaf ahead of it would be wasted, and
+            // past Linux's `tlb_single_page_flush_ceiling` one flush is
+            // cheaper than the INVLPGs. The VMA transaction keeps interrupts
+            // off until then, so this CPU runs no user code in between.
+            #[cfg(target_arch = "x86_64")]
+            let cleared = if self.root.as_u64() == 0 {
+                None
+            } else if deferred {
+                // SAFETY: as in the other arm; the local invalidation this
+                // variant leaves out is issued after the deferral decision.
+                unsafe { self.unmap_region_leaves_unflushed(&region) }
+            } else {
+                // SAFETY: the removed node's authoritative backing remains
+                // owned by `region`, and both structural locks still exclude
+                // a replacement until every local leaf has been retired.
+                unsafe { self.unmap_region_leaves_local(&region) };
+                None
+            };
+            #[cfg(not(target_arch = "x86_64"))]
             {
+                if self.root.as_u64() != 0 {
+                    // SAFETY: the removed node's authoritative backing
+                    // remains owned by `region`, and both structural locks
+                    // still exclude a replacement until every local leaf has
+                    // been retired.
+                    unsafe { self.unmap_region_leaves_local(&region) };
+                }
+            }
+            drop(regions);
+            drop(huge);
+            let reclaimed = self.detach_empty_page_tables(region.base, region.len >> 12);
+            if deferred {
+                #[cfg(target_arch = "x86_64")]
+                let detached = reclaimed.is_some();
                 let (pt_frames, span_lo, span_pages) = match reclaimed {
                     Some((frames, rlo, rspan)) => (frames, rlo.as_u64(), rspan),
                     None => (Vec::new(), region.base.as_u64(), region.len >> 12),
                 };
-                self.defer_unmap_flush(span_lo, span_pages, region, pt_frames);
+                let broadcast = self.defer_unmap_flush(span_lo, span_pages, region, pt_frames);
+                // Parked: no cross-CPU invalidation ran, so this CPU's own
+                // translations are still to retire. With no leaf cleared, a
+                // detached table still leaves this CPU's paging-structure
+                // cache naming it; one INVLPG drops those entries (Intel SDM
+                // Vol. 3A §4.10.4.1).
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let local = if broadcast {
+                        None
+                    } else {
+                        cleared.or(detached.then_some((lo, lo + 0x1000)))
+                    };
+                    if let Some((clo, chi)) = local {
+                        // SAFETY: CPL=0; the cross-CPU half stays owed by
+                        // the quarantine, which holds the frames until then.
+                        unsafe {
+                            crate::x86_64::paging::invalidate_local_range(
+                                VirtAddr::new(clo),
+                                (chi - clo) >> 12,
+                            )
+                        };
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                let _ = broadcast;
                 return Ok(());
             }
             match &reclaimed {
@@ -8566,7 +8672,7 @@ impl AddressSpace {
                 Some((frames, rlo, rspan)) => (frames, rlo.as_u64(), rspan),
                 None => (Vec::new(), base.as_u64(), (hi - lo) >> 12),
             };
-            self.defer_punch_flush(span_lo, span_pages, to_free, pt_frames);
+            self.defer_punch_flush(span_lo, span_pages, (hi - lo) >> 12, to_free, pt_frames);
             return Ok(());
         }
         if punched_pages > 0 {
@@ -8956,15 +9062,26 @@ impl AddressSpace {
     /// instead of paying a per-call cross-CPU broadcast: the region keeps
     /// owning its data frames, detached page tables ride along, and one
     /// coalesced tag-wide invalidation retires the whole batch at the
-    /// threshold. Callers must already have torn down the range's leaves
-    /// LOCALLY. Falls back to an immediate drain when the batch is full.
+    /// threshold. Callers must already have cleared the range's leaves.
+    /// Falls back to an immediate drain when the batch is full.
+    ///
+    /// `[base, base + pages)` is the span the pending invalidation must
+    /// cover — whole page-table granules when `page_tables` is not empty —
+    /// and is what a later publication is checked against. The drain
+    /// threshold is charged with the region's own pages instead.
+    ///
+    /// Returns whether a cross-CPU invalidation ran before returning (the
+    /// batch drained, or could not be queued). That invalidation covers the
+    /// calling CPU as well. `false` means the unmap is parked and the
+    /// caller still owes this CPU's own invalidation of the range.
+    #[must_use]
     fn defer_unmap_flush(
         &self,
         base: u64,
         pages: u64,
         region: Region,
         page_tables: Vec<crate::frame::PhysFrame>,
-    ) {
+    ) -> bool {
         enum Outcome {
             Queued,
             Drain(DeferredFlush),
@@ -8981,9 +9098,9 @@ impl AddressSpace {
                 Outcome::Fallback(region, page_tables)
             } else {
                 d.ranges.push((base, base.saturating_add(pages << 12)));
+                d.pages = d.pages.saturating_add(region.len.div_ceil(0x1000));
                 d.regions.push(region);
                 d.page_tables.extend(page_tables);
-                d.pages = d.pages.saturating_add(pages);
                 if d.pages >= DeferredFlush::DRAIN_PAGES
                     || d.ranges.len() >= DeferredFlush::MAX_RANGES
                 {
@@ -8994,10 +9111,20 @@ impl AddressSpace {
             }
         };
         match outcome {
-            Outcome::Queued => {}
-            Outcome::Drain(batch) => self.drain_deferred_batch(batch),
+            Outcome::Queued => false,
+            Outcome::Drain(batch) => {
+                self.drain_deferred_batch(batch);
+                true
+            }
             Outcome::Fallback(region, page_tables) => {
-                self.flush_region_broadcast(VirtAddr::new(base), pages);
+                // Detached tables are freed below, so CPUs idling on this
+                // root are interrupted rather than deferred, as on every
+                // other path that frees tables.
+                self.flush_region_broadcast_tables(
+                    VirtAddr::new(base),
+                    pages,
+                    !page_tables.is_empty(),
+                );
                 if self.root.as_u64() != 0 {
                     self.free_region_frames(&region);
                 }
@@ -9006,18 +9133,23 @@ impl AddressSpace {
                     // broadcast above retired stale walks.
                     unsafe { crate::frame::free_unique_frame_batch(&page_tables) };
                 }
+                true
             }
         }
     }
 
     /// Splitting-punch sibling of [`Self::defer_unmap_flush`]: park a
     /// punched range's extracted data frames (plus detached page tables)
-    /// without an owning region. Same threshold-drain behaviour; falls back
-    /// to a synchronous flush + free when the quarantine cannot reserve.
+    /// without an owning region. Same threshold-drain behaviour, charged
+    /// with the `punched_pages` of the punch window rather than the
+    /// invalidation span `[base, base + pages)`; falls back to a
+    /// synchronous flush + free when the quarantine cannot reserve. The
+    /// caller has already retired the calling CPU's own translations.
     fn defer_punch_flush(
         &self,
         base: u64,
         pages: u64,
+        punched_pages: u64,
         frames: Vec<crate::frame::PhysFrame>,
         page_tables: Vec<crate::frame::PhysFrame>,
     ) {
@@ -9037,7 +9169,7 @@ impl AddressSpace {
                 d.ranges.push((base, base.saturating_add(pages << 12)));
                 d.loose_frames.extend(frames);
                 d.page_tables.extend(page_tables);
-                d.pages = d.pages.saturating_add(pages);
+                d.pages = d.pages.saturating_add(punched_pages);
                 if d.pages >= DeferredFlush::DRAIN_PAGES
                     || d.ranges.len() >= DeferredFlush::MAX_RANGES
                 {
@@ -9051,7 +9183,12 @@ impl AddressSpace {
             Outcome::Queued => {}
             Outcome::Drain(batch) => self.drain_deferred_batch(batch),
             Outcome::Fallback(frames, page_tables) => {
-                self.flush_region_broadcast(VirtAddr::new(base), pages);
+                // As in `defer_unmap_flush`: freed tables interrupt idlers.
+                self.flush_region_broadcast_tables(
+                    VirtAddr::new(base),
+                    pages,
+                    !page_tables.is_empty(),
+                );
                 if self.root.as_u64() != 0 {
                     crate::frame::free_frame_batch(&frames);
                 }
@@ -9130,8 +9267,10 @@ impl AddressSpace {
     /// One batched cross-CPU TLB invalidation for `pages` pages starting at
     /// `base`. A lifetime PCID can remain cached on CPUs this AS previously
     /// ran on even when it is single-threaded, so nonzero tags target the
-    /// conservative residency history. Tag 0 reloads CR3 on switches and only
-    /// needs the remote half for a CLONE_VM-shared address space. Ranged
+    /// conservative residency history. A tag-0 root is cached only by the CPUs
+    /// whose CR3 holds it, which includes a CPU that keeps it loaded after its
+    /// task stopped running (lazy TLB); those are the CPUs the remote half
+    /// reaches. Ranged
     /// invalidation covers small spans; a tag-wide invalidation is used past
     /// the ceiling (mirroring Linux's `tlb_single_page_flush_ceiling`). Callers
     /// MUST have already torn down / rewritten the covered leaves and must call
@@ -9405,6 +9544,45 @@ impl AddressSpace {
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     unsafe fn unmap_region_leaves_local(&self, _region: &Region) {}
 
+    /// [`Self::unmap_region_leaves_local`] with NO invalidation, not even
+    /// this CPU's: every resident leaf of `region` is cleared and nothing
+    /// else happens. Returns the page-aligned `[lo, hi)` span enclosing every
+    /// run that had a leaf to clear — Linux's `mmu_gather` `start`/`end`
+    /// (`__tlb_adjust_range`, include/asm-generic/tlb.h) — or `None` when no
+    /// leaf was present, in which case this CPU holds no translation of the
+    /// region to retire.
+    ///
+    /// # Safety
+    /// Same contract as [`Self::unmap_region_leaves_local`], PLUS: before
+    /// this CPU can run user code of this address space again, the caller
+    /// must retire its translations for the returned span, either with
+    /// `x86_64::paging::invalidate_local_range` or with a cross-CPU
+    /// invalidation that covers the span.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn unmap_region_leaves_unflushed(&self, region: &Region) -> Option<(u64, u64)> {
+        let mut cleared: Option<(u64, u64)> = None;
+        for (first, slots) in region.phys.chunks(0, region.phys.len()) {
+            let base = VirtAddr::new(region.base.as_u64() + first as u64 * 4096);
+            Self::for_each_resident_run(base, slots, |run, pages| {
+                // SAFETY: the run is page-aligned, names authoritative live
+                // backing, and inherits the caller's live-root contract.
+                let removed = unsafe {
+                    crate::x86_64::paging::unmap_4kb_range_unflushed(self.root, run, pages)
+                };
+                // An error is treated as "may have cleared leaves": the
+                // span then errs towards invalidating too much.
+                if removed != Ok(0) {
+                    let (lo, hi) = (run.as_u64(), run.as_u64() + (pages << 12));
+                    cleared = Some(match cleared {
+                        Some((clo, chi)) => (clo.min(lo), chi.max(hi)),
+                        None => (lo, hi),
+                    });
+                }
+            });
+        }
+        cleared
+    }
+
     /// Clear only allocated backing blocks in a region-relative interval.
     ///
     /// # Safety
@@ -9432,6 +9610,22 @@ impl AddressSpace {
     /// authoritative for the supplied virtual window through the call.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     unsafe fn unmap_backing_leaves_local(&self, base: VirtAddr, backing: &[PhysAddr]) {
+        Self::for_each_resident_run(base, backing, |run, pages| {
+            // SAFETY: the run is page-aligned, names authoritative live
+            // backing, and inherits the caller's live-root contract.
+            unsafe { self.unmap_virtual_range_local(run, pages) };
+        });
+    }
+
+    /// Call `visit(run_base, pages)` for each maximal run of resident
+    /// (non-zero) slots in `backing`, the backing of the virtual window that
+    /// starts at `base`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn for_each_resident_run(
+        base: VirtAddr,
+        backing: &[PhysAddr],
+        mut visit: impl FnMut(VirtAddr, u64),
+    ) {
         let mut cursor = 0usize;
         while cursor < backing.len() {
             while cursor < backing.len() && backing[cursor].raw() == 0 {
@@ -9450,10 +9644,7 @@ impl AddressSpace {
             let Some(run_base) = base.as_u64().checked_add(offset) else {
                 return;
             };
-            let pages = (cursor - start) as u64;
-            // SAFETY: the run is page-aligned, names authoritative live
-            // backing, and inherits the caller's live-root contract.
-            unsafe { self.unmap_virtual_range_local(VirtAddr::new(run_base), pages) };
+            visit(VirtAddr::new(run_base), (cursor - start) as u64);
         }
     }
 
@@ -11899,6 +12090,14 @@ impl AddressSpace {
         };
 
         let _vma_guard = self.vma_transaction.lock();
+        // Deferred-flush publisher gate (see `map_region_inner`): the grown
+        // interval, new guard page included, is published below with no
+        // invalidation of its own, and a mapping that used to sit under the
+        // stack may have an unmap still parked there. The held VMA
+        // transaction keeps a new unmap from parking in it before
+        // publication. Linux `expand_downwards` relies on the earlier
+        // munmap having finished its `tlb_finish_mmu`.
+        self.flush_deferred_if_overlapping(plan.new_guard_base, plan.npages.saturating_add(1));
         let huge = self.huge_regions.lock();
         let mut regions = self.regions.lock();
         let huge_bytes = huge

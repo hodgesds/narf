@@ -223,7 +223,9 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
         return;
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
-    if count == 0 {
+    // An object with a synchronous entry sees an empty request too, as
+    // `f_op->read` does (`eventfd_read`: under eight bytes is -EINVAL).
+    if count == 0 && !endpoint.ops.sync_io() {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -235,6 +237,37 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             // destination range was validated before pipe lookup.
             unsafe { copy_raw_to_user(user_ptr + offset as u64, src, len) }
         });
+        return;
+    }
+
+    // An object with a synchronous entry — an eventfd counter — is read into
+    // a buffer on this stack: no staging `Vec`, no boxed future. Linux
+    // `eventfd_read` (fs/eventfd.c) is the same straight call. A read that
+    // has to wait sleeps until the object is readable and is issued again.
+    if endpoint.ops.sync_io() {
+        let mut small = [0u8; narf_filesystem::SYNC_IO_MAX];
+        let want = core::cmp::min(count, small.len());
+        match endpoint.ops.read_now(&mut small[..want]) {
+            Ok(read) => {
+                let read = read.min(want);
+                // SAFETY: the user range was validated above.
+                if let Err(errno) = unsafe { copy_to_user(user_ptr, &small[..read]) } {
+                    ctx.set_return(errno_ret(errno as i64));
+                } else {
+                    ctx.set_return(SyscallReturn::ok(read as u64));
+                }
+            }
+            Err(narf_filesystem::FsError::WouldBlock) => {
+                if endpoint.read_options().nonblocking {
+                    ctx.set_return(errno_ret(EAGAIN));
+                } else if has_interrupting_signal(task) {
+                    ctx.set_return(errno_ret(EINTR));
+                } else if !park_blocking_read(ctx, endpoint.ops.as_ref()) {
+                    ctx.set_return(SyscallReturn::ok(0));
+                }
+            }
+            Err(error) => ctx.set_return(errno_ret(copy_fs_errno(error))),
+        }
         return;
     }
 
@@ -300,6 +333,29 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
                 }
                 Err(e) => ctx.set_return(errno_ret(e as i64)),
             }
+            return;
+        }
+        // An AF_UNIX stream is read straight from its ring, blocking or
+        // not: `SocketFile::read` would box a future around the same
+        // receive, behind a staging buffer of the caller's full length.
+        if sock.domain == crate::socket::AF_UNIX
+            && sock.kind == crate::socket::SOCK_STREAM
+            && sock.is_unix_connected()
+        {
+            let nonblocking = endpoint.nonblocking() || sock.is_nonblock();
+            let resumed = if nonblocking {
+                None
+            } else {
+                handler_sys_socket_recv::sock_timeo_take(ctx, &sock)
+            };
+            handler_sys_socket_recv::unix_blocking_recv(
+                ctx,
+                &sock,
+                user_ptr,
+                count,
+                resumed,
+                nonblocking,
+            );
             return;
         }
     }

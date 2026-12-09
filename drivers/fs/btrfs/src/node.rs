@@ -16,7 +16,8 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, FsIoctlReply,
-    FsQuotaInherit, FsStat, FsStatx, FsStatxTimestamp, Mode, Stat,
+    FsQuotaInherit, FsStat, FsStatx, FsStatxTimestamp, Mode, ReaddirEntry, Stat, DIR_POS_FIRST,
+    DIR_POS_MAX,
 };
 
 use crate::btree;
@@ -1648,6 +1649,46 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
             for (_key, body) in items.iter().skip(cursor).take(max) {
                 for entry in decode_dir_items(body)? {
                     out.push((entry.name.clone(), entry.file_type()));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// `btrfs_real_readdir`: the position of an entry is its `DIR_INDEX` key
+    /// offset — assigned once when the name is linked, never reused, and
+    /// untouched by the unlink of any other name — so the walk resumes at
+    /// `(ino, DIR_INDEX, pos)` and an unlink between two reads cannot shift
+    /// what is left. An entry's `next` is its index + 1 (`ctx->pos++` after
+    /// `dir_emit`); after the last entry the position becomes `INT_MAX`
+    /// (`LLONG_MAX` once indexes reach it), Linux's guard against returning
+    /// entries created after the listing reached its end.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        Box::pin(async move {
+            const INT_MAX: u64 = i32::MAX as u64;
+            let vol = self.volume()?;
+            let from = pos.max(DIR_POS_FIRST);
+            let (items, more) = with_root_retry!(self, vol, |root| {
+                btree::collect_range(&*vol, root, self.ino, format::DIR_INDEX_KEY, from, max).await
+            })?;
+            let last = items.len();
+            let mut out = Vec::with_capacity(last);
+            for (n, (key, body)) in items.iter().enumerate() {
+                let next = if n + 1 == last && !more {
+                    if key.offset.saturating_add(1) >= INT_MAX {
+                        DIR_POS_MAX
+                    } else {
+                        INT_MAX
+                    }
+                } else {
+                    key.offset.saturating_add(1).min(DIR_POS_MAX)
+                };
+                for entry in decode_dir_items(body)? {
+                    out.push(ReaddirEntry {
+                        name: entry.name.clone(),
+                        file_type: entry.file_type(),
+                        next,
+                    });
                 }
             }
             Ok(out)

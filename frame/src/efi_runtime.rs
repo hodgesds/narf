@@ -45,7 +45,9 @@
 //! `efi_runtime_update_mappings` (`arch/x86/platform/efi/efi_64.c`):
 //! runtime code RW+X (its PE images carry `.data`), everything else
 //! RW+NX, uncached without `EFI_MEMORY_WB`, then tightened per page by
-//! the firmware's Memory Attributes Table (`narf_efi::memattr`).
+//! the firmware's Memory Attributes Table (`narf_efi::memattr`), which
+//! the boot handoff finds before `SetVirtualAddressMap` and keeps out of
+//! the page allocator (`narf_boot::memattr`).
 //!
 //! Every runtime call runs in the environment registered with
 //! `narf_efi::runtime::set_call_env` (Linux `arch_efi_call_virt_setup`
@@ -69,7 +71,8 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_boot::firmware as boot_firmware;
-use narf_efi::memattr::{self, MemAttrTable, PagePerms};
+use narf_boot::memattr::{MemAttr, Refused};
+use narf_efi::memattr::{self, MemAttrTable, PagePerms, TableError};
 use narf_efi::runtime as efi_runtime;
 #[cfg(target_arch = "aarch64")]
 use narf_memory::PhysAddr;
@@ -484,39 +487,106 @@ fn window_flags(p: PagePerms) -> narf_memory::paging::PtFlags {
     flags
 }
 
-/// The firmware's Memory Attributes Table, read in place through the
-/// kernel's mapping of firmware memory. `None` when firmware
-/// publishes none or the table fails Linux's `efi_memattr_init`
-/// checks; the window then keeps the base permissions.
+/// The firmware's Memory Attributes Table, as the boot handoff found
+/// and kept it ([`narf_boot::memattr`]). The handoff looks it up
+/// before `SetVirtualAddressMap`, which converts the system table's
+/// `ConfigurationTable` pointer to a runtime virtual address, and
+/// keeps its pages out of the page allocator (Linux
+/// `efi_config_parse_tables` + `efi_memattr_init`). `None` when
+/// firmware publishes none or the table is not used, which is
+/// reported as Linux reports it; the window then keeps the base
+/// permissions.
 fn memory_attributes_table() -> Option<MemAttrTable<'static>> {
-    let systab = boot_firmware::firmware_handoff().efi_system_table?;
-    let mat = boot_firmware::find_efi_config_table(
-        systab,
-        &memattr::EFI_MEMORY_ATTRIBUTES_TABLE_GUID,
-        &read_firmware,
-    )?;
-    let mut head = [0u8; memattr::HEADER_SIZE];
-    if !read_firmware(mat, &mut head) {
-        return None;
-    }
     let stride = boot_firmware::efi_memory_map_descriptor_size();
-    let len = match memattr::table_len(&head, stride) {
-        Ok(len) => len,
-        Err(e) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  efi: ignoring memory attributes table ({e:?})"
-            );
-            return None;
+    match narf_boot::memattr::handoff()? {
+        Ok(table) => kept_table(table, stride),
+        Err(refused) => {
+            warn_refused(refused, stride);
+            None
         }
+    }
+}
+
+/// Read a table the handoff kept, in place through the kernel's
+/// mapping of firmware memory (Linux `efi_memattr_apply_permissions`).
+/// `stride` is the EFI memory map's descriptor size.
+fn kept_table(table: MemAttr, stride: usize) -> Option<MemAttrTable<'static>> {
+    let mapped = usize::try_from(table.size)
+        .ok()
+        .and_then(|len| Some((firmware_ptr(table.phys, len)?, len)));
+    let Some((ptr, len)) = mapped else {
+        warn_refused(Refused::Unreadable { phys: table.phys }, stride);
+        return None;
     };
-    let ptr = firmware_ptr(mat, len)?;
-    // SAFETY: `firmware_ptr` checked `[mat, mat + len)` lies in
-    // firmware memory the kernel maps for its whole lifetime; the
-    // boot path keeps every non-conventional region reserved, so
-    // nothing reuses it.
+    // SAFETY: `firmware_ptr` checked `[phys, phys + len)` lies in
+    // memory the kernel maps for its whole lifetime, and the boot
+    // handoff kept the table's pages out of the page allocator, so
+    // nothing reuses them.
     let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-    MemAttrTable::parse(bytes, stride).ok()
+    match MemAttrTable::parse(bytes, stride) {
+        Ok(t) => Some(t),
+        Err(error) => {
+            let (version, entry_count, descriptor_size, _) =
+                memattr::header(bytes).unwrap_or_default();
+            warn_refused(
+                Refused::Rejected {
+                    phys: table.phys,
+                    version,
+                    descriptor_size,
+                    entry_count,
+                    error,
+                },
+                stride,
+            );
+            None
+        }
+    }
+}
+
+/// Report a published table that is not used, in the words of Linux
+/// `efi_memattr_init` (`pr_fmt` "efi: memattr: ").
+fn warn_refused(refused: Refused, stride: usize) {
+    let mut w = narf_console::Writer;
+    let _ = match refused {
+        Refused::Unreadable { phys }
+        | Refused::Rejected {
+            phys,
+            error: TableError::Short,
+            ..
+        } => writeln!(
+            w,
+            "  efi: memattr: Failed to map EFI Memory Attributes table @ {phys:#x}"
+        ),
+        Refused::Rejected {
+            error: TableError::Version(version),
+            ..
+        } => writeln!(
+            w,
+            "  efi: memattr: Unexpected EFI Memory Attributes table version {version}"
+        ),
+        Refused::Rejected {
+            error: TableError::DescriptorSize(size),
+            ..
+        } => writeln!(
+            w,
+            "  efi: memattr: Unexpected EFI Memory Attributes descriptor size {size} (expected: {stride})"
+        ),
+        Refused::Rejected {
+            version,
+            descriptor_size,
+            entry_count,
+            error: TableError::TooManyEntries(_),
+            ..
+        } => writeln!(
+            w,
+            "  efi: memattr: [Firmware Bug]: Corrupted EFI Memory Attributes Table detected! (version == {version}, desc_size == {descriptor_size}, num_entries == {entry_count})"
+        ),
+        Refused::NotKept(table) => writeln!(
+            w,
+            "  efi: memattr: no room in the memory map to reserve the EFI Memory Attributes table @ {:#x}; ignoring it",
+            table.phys
+        ),
+    };
 }
 
 /// Kernel pointer to `len` bytes of firmware memory at `phys`, if
@@ -533,17 +603,6 @@ fn firmware_ptr(phys: u64, len: usize) -> Option<*const u8> {
         return None;
     }
     Some(narf_memory::PhysAddr::new(phys).kernel_ptr::<u8>())
-}
-
-/// `find_efi_config_table` read callback over [`firmware_ptr`].
-fn read_firmware(phys: u64, out: &mut [u8]) -> bool {
-    let Some(src) = firmware_ptr(phys, out.len()) else {
-        return false;
-    };
-    // SAFETY: `firmware_ptr` bounds-checked the range against the
-    // kernel's mapping of firmware memory.
-    unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
-    true
 }
 
 // ── Runtime-call environment ──────────────────────────────────────
@@ -1089,6 +1148,140 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("efi/runtime", smoke_efi_call_env_preserves_fpu_and_lock);
+}
+
+/// The Memory Attributes Table on real memory, in boot order: the
+/// handoff finds it through the configuration table, firmware's
+/// `SetVirtualAddressMap` rewrites the system table's
+/// `ConfigurationTable` pointer to its runtime virtual address (EDK2
+/// `RuntimeDriverSetVirtualAddressMap`; AMI firmware on a Gigabyte B650I
+/// AORUS ULTRA lost its table this way), and the window mapping reads the
+/// table the handoff recorded through the kernel's firmware reader.
+mod memattr_tests {
+    use narf_efi::memattr::{self, EFI_MEMORY_RO, EFI_MEMORY_WB, EFI_MEMORY_XP};
+    use narf_efi::runtime::{EfiMemoryDescriptor, MEMORY_TYPE_RUNTIME_SERVICES_CODE};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::{PhysAddr, PhysFrame};
+
+    use super::{firmware_ptr, kept_table};
+
+    const STRIDE: usize = 48;
+    /// The runtime code image the table describes (never dereferenced).
+    const CODE: u64 = 0x8000_0000;
+
+    /// The test's frames, freed on every exit.
+    struct Frames([PhysFrame; 2]);
+
+    impl Drop for Frames {
+        fn drop(&mut self) {
+            for f in self.0 {
+                narf_memory::free_frame(f);
+            }
+        }
+    }
+
+    /// Reads through [`firmware_ptr`], the kernel's view of firmware
+    /// memory.
+    fn read(phys: u64, out: &mut [u8]) -> bool {
+        let Some(src) = firmware_ptr(phys, out.len()) else {
+            return false;
+        };
+        // SAFETY: `firmware_ptr` bounds-checked the range.
+        unsafe { core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
+        true
+    }
+
+    /// Store `bytes` at `phys`, inside one of the test's frames.
+    fn put(phys: u64, bytes: &[u8]) {
+        let dst = PhysAddr::new(phys).kernel_mut_ptr::<u8>();
+        // SAFETY: the caller's range lies in a frame the test owns,
+        // reachable through the direct map.
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+    }
+
+    /// One 48-byte table entry over `pages` pages of [`CODE`] at `offset`.
+    fn entry(offset: u64, pages: u64, attribute: u64) -> [u8; STRIDE] {
+        let mut e = [0u8; STRIDE];
+        e[0..4].copy_from_slice(&MEMORY_TYPE_RUNTIME_SERVICES_CODE.to_le_bytes());
+        e[8..16].copy_from_slice(&(CODE + offset).to_le_bytes());
+        e[24..32].copy_from_slice(&pages.to_le_bytes());
+        e[32..40].copy_from_slice(&attribute.to_le_bytes());
+        e
+    }
+
+    fn smoke_efi_memattr_applied_after_svam() -> TestResult {
+        let Ok(a) = narf_memory::alloc_frame() else {
+            return TestResult::Fail("alloc_frame");
+        };
+        let Ok(b) = narf_memory::alloc_frame() else {
+            narf_memory::free_frame(a);
+            return TestResult::Fail("alloc_frame");
+        };
+        let frames = Frames([a, b]);
+        // Runtime data: the system table and, after it, the
+        // configuration table. Boot-services pool: the MAT, past the
+        // 0x18-byte pool header.
+        let systab = frames.0[0].start_address().raw();
+        let config = systab + 0x100;
+        let mat = frames.0[1].start_address().raw() + 0x18;
+        let mut st = [0u8; 120];
+        st[0..8].copy_from_slice(&narf_boot::firmware::EFI_SYSTEM_TABLE_SIGNATURE.to_le_bytes());
+        st[104..112].copy_from_slice(&2u64.to_le_bytes());
+        st[112..120].copy_from_slice(&config.to_le_bytes());
+        put(systab, &st);
+        let mut cfg = [0u8; 48];
+        cfg[0..16].copy_from_slice(&narf_boot::esrt::EFI_SYSTEM_RESOURCE_TABLE_GUID);
+        cfg[16..24].copy_from_slice(&0x8647_2b98u64.to_le_bytes());
+        cfg[24..40].copy_from_slice(&memattr::EFI_MEMORY_ATTRIBUTES_TABLE_GUID);
+        cfg[40..48].copy_from_slice(&mat.to_le_bytes());
+        put(config, &cfg);
+        let mut head = [0u8; 16];
+        for (i, v) in [2u32, 2, STRIDE as u32, 0].into_iter().enumerate() {
+            head[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        put(mat, &head);
+        put(mat + 16, &entry(0, 2, EFI_MEMORY_RO));
+        put(mat + 16 + STRIDE as u64, &entry(0x2000, 2, EFI_MEMORY_XP));
+
+        // Boot handoff, before SetVirtualAddressMap.
+        let Some(Ok(kept)) = narf_boot::memattr::find(systab, STRIDE, &read) else {
+            return TestResult::Fail("the handoff must find the table");
+        };
+        // SetVirtualAddressMap converts the pointer; a walk now misses
+        // the table, as it did on the hardware.
+        let converted = narf_memory::EFI_RUNTIME_WINDOW_BASE + config;
+        put(systab + 112, &converted.to_le_bytes());
+        if narf_boot::find_efi_config_table(
+            systab,
+            &memattr::EFI_MEMORY_ATTRIBUTES_TABLE_GUID,
+            &read,
+        )
+        .is_some()
+        {
+            return TestResult::Fail("fixture: a walk after SVAM must miss the table");
+        }
+        // The window mapping uses what the handoff recorded.
+        let Some(t) = kept_table(kept, STRIDE) else {
+            return TestResult::Fail("the kept table must be used after SVAM");
+        };
+        let region = EfiMemoryDescriptor {
+            memory_type: MEMORY_TYPE_RUNTIME_SERVICES_CODE,
+            physical_start: CODE,
+            virtual_start: 0,
+            number_of_pages: 4,
+            attribute: EfiMemoryDescriptor::ATTRIBUTE_RUNTIME | EFI_MEMORY_WB,
+        };
+        if t.version != 2 || t.valid_entries(&[region]).count() != 2 {
+            return TestResult::Fail("table entries not read back");
+        }
+        let text = memattr::page_perms(&region, CODE + 0x1000, Some(&t));
+        let data = memattr::page_perms(&region, CODE + 0x3000, Some(&t));
+        if text.writable || !text.executable || !data.writable || data.executable {
+            return TestResult::Fail("RO / XP not applied to the runtime code image");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("efi/memattr", smoke_efi_memattr_applied_after_svam);
 }
 
 /// Smokes that need the real firmware runtime: they skip on PVH /

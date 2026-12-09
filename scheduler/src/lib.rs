@@ -926,6 +926,8 @@ impl Drop for TaskSlot {
         // construction-site increment. The slot's final drop is the
         // one place every task lifetime ends, whatever removal path ran.
         TOTAL_TASKS.fetch_sub(1, Ordering::Relaxed);
+        // Whatever path removed the slot, it no longer shapes a run queue.
+        retire_class_fifo_shape(self);
         // The task's user reference, unless its exit already gave it up
         // (`exit_mm`). The registry entry, not `addr_space`, is the one
         // `scheduler_attach_user_task` paired with: an exec moves it at once,
@@ -1074,15 +1076,21 @@ static WAKE_NEXT: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
 struct UrgentWakeHint {
     /// Read-only empty check on ordinary dispatch. Every writer holds `cell`.
     task: AtomicU64,
+    /// The waker that published `task` was running on this CPU: it is the
+    /// one expected to block and hand the CPU over. Written under `cell`
+    /// before `task`, and meaningful only beside a nonzero `task`.
+    local: AtomicBool,
     cell: IrqSafeSpinLock<Option<Arc<WakeCell>>>,
 }
 
 impl UrgentWakeHint {
     const NEW: Self = Self {
         task: AtomicU64::new(0),
+        local: AtomicBool::new(false),
         cell: IrqSafeSpinLock::new(None),
     };
 
+    /// A scalar hint, always published by a waker on this CPU.
     fn publish_id(&self, task: u64) {
         let replaced = {
             let mut cell = self.cell.lock();
@@ -1091,16 +1099,18 @@ impl UrgentWakeHint {
             } else {
                 cell.take()
             };
+            self.local.store(true, Ordering::Relaxed);
             self.task.store(task, Ordering::Release);
             old
         };
         drop(replaced);
     }
 
-    fn publish_cell(&self, task: u64, owned: Option<Arc<WakeCell>>) {
+    fn publish_cell(&self, task: u64, owned: Option<Arc<WakeCell>>, local: bool) {
         let replaced = {
             let mut cell = self.cell.lock();
             let old = core::mem::replace(&mut *cell, owned);
+            self.local.store(local, Ordering::Relaxed);
             self.task.store(task, Ordering::Release);
             old
         };
@@ -1230,8 +1240,19 @@ fn hint_urgent_next_on(home: u32, task: u64, cell: *const WakeCell) {
         } else {
             None
         };
-        URGENT_WAKE[home as usize].publish_cell(task, owned);
+        let local = home as usize == narf_lib::percpu::current_cpu();
+        URGENT_WAKE[home as usize].publish_cell(task, owned, local);
     }
+}
+
+/// Whether `cpu`'s exact synchronous-wake hint names `task` and came from a
+/// waker running on `cpu`, as opposed to one on another CPU, which does not
+/// give `cpu` up when it blocks.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn local_exact_wake_names(cpu: usize, task: u64) -> bool {
+    URGENT_WAKE.get(cpu).is_some_and(|hint| {
+        task != 0 && hint.task.load(Ordering::Acquire) == task && hint.local.load(Ordering::Relaxed)
+    })
 }
 
 /// Consume the exact synchronous-wake cell on `cpu`. Used first by a running
@@ -1643,6 +1664,9 @@ pub(crate) struct DirectHandoffTarget {
     pub cell: Arc<WakeCell>,
     pub addr_space: Option<Arc<AddressSpace>>,
     pub sched: policy::CurrentTask,
+    /// Why the pick chose this slot. A wake dispatch is charged to the policy
+    /// when the run ends, as the executor charges the one it grants.
+    pub reason: policy::DispatchReason,
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1778,6 +1802,7 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
             vruntime,
             vdeadline: vruntime.wrapping_add(EEVDF_BASE_SLICE),
         },
+        reason: policy::DispatchReason::Policy,
     })
 }
 
@@ -1801,6 +1826,119 @@ pub(crate) fn claim_direct_yield_target(cpu: usize, current: u64) -> Option<Dire
             && direct_handoff_slot_eligible(slot, CpuId(cpu as u32))
     })?;
     claim_direct_handoff_slot(cpu, slot)
+}
+
+/// The lock-free conditions of [`claim_direct_block_target`]: `cpu`'s shape
+/// is uniform, and nothing is published that the executor's pick would act on
+/// first (a reschedule request, a scheduling-policy update, an exact wake or
+/// a buddy).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn direct_block_pick_open(cpu: usize) -> bool {
+    class_fifo_uniform(cpu)
+        && !need_resched_pending(cpu)
+        && !user_policy::request_pending(cpu)
+        && URGENT_WAKE[cpu].task.load(Ordering::Acquire) == 0
+        && WAKE_NEXT[cpu].load(Ordering::Acquire) == 0
+}
+
+/// Fold the wakes staged for `cpu` into `READY[cpu]` on the stack of a task
+/// that is about to block there, so that its pick of a successor sees them.
+/// Returns how many were folded.
+///
+/// Linux activates a local wake at once (`ttwu_do_activate`) and folds a
+/// remote one in `sched_ttwu_pending`, so the queue `__schedule` picks from
+/// holds every wakee (`kernel/sched/core.c`). Here a wake of a parked task is
+/// staged, and folded at the next executor round or return to user mode. A
+/// task that wakes another and then blocks inside the same system call
+/// reaches neither in between: its wakee was left in the inbox, and the block
+/// went through the executor to fetch it.
+///
+/// Nothing is folded unless the block could still pick on this stack: the
+/// conditions of [`direct_block_pick_open`] hold and the installed policy
+/// permits direct transfers, which also means no policy callback observes the
+/// enqueue from here. Otherwise the executor round the block is about to
+/// take folds as before.
+///
+/// Must run on `cpu`, on the blocking task's own stack, with interrupts
+/// enabled, no scheduler lock held, and the task no longer preemptible: the
+/// same context as the fold at the return to user mode.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn fold_wakes_before_block(cpu: usize) -> usize {
+    if cpu >= READY.len()
+        || !wake_list_pending(cpu)
+        || !direct_block_pick_open(cpu)
+        || !policy::direct_handoff_allowed(CpuId(cpu as u32))
+    {
+        return 0;
+    }
+    activate_pending_wakes(cpu)
+}
+
+/// Claim the slot the executor would dispatch next, for a task that blocks on
+/// `cpu` without an exact wakee: pick the next task and switch to it from the
+/// blocking task's own stack (Linux `__schedule` -> `pick_next_task` ->
+/// `context_switch`, `kernel/sched/core.c`).
+///
+/// Only the cases [`policy::pick_next_slot`] decides without its full scan
+/// are taken here, so the choice is the one the executor round would have
+/// made: the CPU's shape is uniform, no reschedule or scheduling-policy
+/// update is waiting for the executor, no exact or buddy wake is pending for
+/// the pick, no wake waits to be folded into `READY`, and the head of `READY`
+/// is runnable. The pick is then the head, unless a queued slot carries a
+/// blocking-I/O wake and the policy's `pick_wakeup` prefers one. In a uniform
+/// queue the executor takes that runnable choice as it is and charges its
+/// run to the policy as a wake dispatch; here the claim carries the reason
+/// ([`DirectHandoffTarget::reason`]) and the end of the direct run charges
+/// it. Anything else returns `None` and the block goes through the executor,
+/// which owns the full scan. The caller folds the wakes staged before the
+/// block first ([`fold_wakes_before_block`]); one that arrives after that
+/// fold still sends the block through the executor.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<DirectHandoffTarget> {
+    if cpu >= READY.len()
+        || current == TaskId::NONE.raw()
+        || !direct_block_pick_open(cpu)
+        || wake_list_pending(cpu)
+    {
+        return None;
+    }
+    let cpu_id = CpuId(cpu as u32);
+    // The policy slot, then the queue: the order of the executor's own pick.
+    policy::with_scheduler(cpu_id, |scheduler| {
+        if !policy::policy_allows_direct_handoff(scheduler) {
+            return None;
+        }
+        let ready = READY[cpu].lock();
+        let queue = ready.as_ref()?;
+        let head = queue.front()?;
+        if !head.awake.executor_runnable() {
+            return None;
+        }
+        // The executor offers a queued blocking-I/O wakee to the policy
+        // before its FIFO pick. Make the same offer. A stale or unrunnable
+        // answer leaves the decision to the executor's validation.
+        let preferred = if blocking::queued(cpu, queue) {
+            scheduler
+                .and_then(|policy| policy.pick_wakeup(cpu_id, &policy::RunQueue::projected(queue)))
+        } else {
+            None
+        };
+        let (slot, reason) = match preferred {
+            Some(handle) => (
+                queue
+                    .iter()
+                    .find(|slot| slot.id == handle.task_id() && slot.awake.executor_runnable())?,
+                policy::DispatchReason::Wakeup,
+            ),
+            None => (head, policy::DispatchReason::Policy),
+        };
+        if slot.awake.task == current {
+            return None;
+        }
+        let mut target = claim_direct_handoff_slot(cpu, slot)?;
+        target.reason = reason;
+        Some(target)
+    })
 }
 
 /// Claim one exact urgent wakee for direct execution on `cpu`.
@@ -1902,6 +2040,7 @@ pub(crate) fn activate_direct_task(
             return Err(());
         };
         next_as.activate().map_err(|_| ())?;
+        note_root_load();
     }
     let previous = core::mem::replace(&mut *active, next);
     // Retarget the task id while the active-AS lock is still held, so the
@@ -2181,26 +2320,35 @@ static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
 /// paths may only change it false->true. A stale true costs one harmless
 /// executor round, while a wake cannot be hidden behind a stale false as long
 /// as every false->true runnable transition calls `note_runnable_peer`.
-/// `class_mask` and `class_fifo_uniform` are deliberately monotone; see
-/// [`publish_possible_class`] and [`publish_class_fifo_shape`].
+/// `class_mask` is deliberately monotone; see [`publish_possible_class`].
+/// `class_fifo_exceptions` counts the slots that currently break the uniform
+/// shape; see [`publish_class_fifo_shape`].
 #[repr(align(64))]
 struct PerCpuRunnableState {
     peer: AtomicBool,
     class_mask: core::sync::atomic::AtomicU8,
-    /// True until a slot that needs more than default-class FIFO selection can
-    /// appear on this CPU. A false positive would violate class/priority or
-    /// budget ordering, so publication only moves true -> false outside a
-    /// hermetic test reset.
-    class_fifo_uniform: AtomicBool,
+    /// Number of slots published on this CPU that need more than default-class
+    /// FIFO selection: a non-default class or priority, a periodic budget or a
+    /// budget cap. It covers the slots in READY, in the wake inbox and the one
+    /// the executor is running; a parked slot is not counted. Zero means the
+    /// direct handoff and the O(1) FIFO pick cannot bypass class, priority or
+    /// budget ordering. Each counted slot records its CPU in
+    /// `TaskSlot::class_fifo_cpu`, so the count falls again when the slot
+    /// parks, moves or is dropped (Linux keeps the same kind of live count in
+    /// `rq->nr_running != rq->cfs.h_nr_queued`, `__pick_next_task`).
+    class_fifo_exceptions: core::sync::atomic::AtomicU32,
 }
 static RUNNABLE_STATE: [PerCpuRunnableState; narf_lib::percpu::MAX_CPUS] = [const {
     PerCpuRunnableState {
         peer: AtomicBool::new(false),
         class_mask: core::sync::atomic::AtomicU8::new(0),
-        class_fifo_uniform: AtomicBool::new(true),
+        class_fifo_exceptions: core::sync::atomic::AtomicU32::new(0),
     }
 };
     narf_lib::percpu::MAX_CPUS];
+
+/// `TaskSlot::class_fifo_cpu` of a slot no CPU counts.
+const CLASS_FIFO_UNCOUNTED: u32 = u32::MAX;
 
 #[inline]
 pub(crate) fn publish_runnable_peer(cpu: usize, present: bool) {
@@ -2226,33 +2374,68 @@ fn publish_possible_class(cpu: usize, rank: u8) {
     }
 }
 
-/// Publish whether an incoming slot preserves the default ClassScheduler's
-/// homogeneous FIFO shape. The bit is a conservative shortcut guard, never
-/// dispatch authority: once an exceptional slot has been visible on a CPU it
-/// stays false until a hermetic test reset, even after that slot leaves.
+/// Whether `slot` needs more than default-class FIFO selection.
 #[inline]
-fn publish_class_fifo_shape(cpu: usize, slot: &TaskSlot) {
-    if cpu < RUNNABLE_STATE.len()
-        && (slot.spec.class != SchedClass::Default
-            || slot.spec.priority != Priority::NORMAL
-            || slot.spec.budget != ResourceBudget::unthrottled()
-            || slot.spec.budget_cap.is_some())
-    {
+fn slot_breaks_class_fifo(slot: &TaskSlot) -> bool {
+    slot.spec.class != SchedClass::Default
+        || slot.spec.priority != Priority::NORMAL
+        || slot.spec.budget != ResourceBudget::unthrottled()
+        || slot.spec.budget_cap.is_some()
+}
+
+/// Publish whether `slot` preserves the default ClassScheduler's homogeneous
+/// FIFO shape on `cpu`. Call it before the slot becomes visible in READY or
+/// the wake inbox, and again under the queue lock after every change to the
+/// slot's class, priority or budget while it is there. The count is a
+/// shortcut guard, never dispatch authority.
+///
+/// A slot is counted on at most one CPU. The new CPU is counted before the
+/// old one is released, so a move never opens a window in which neither CPU
+/// sees the exception. A missed release only keeps a CPU on the full scan; a
+/// missed publication is the unsafe direction, which is why every path that
+/// makes a slot runnable goes through here.
+#[inline]
+fn publish_class_fifo_shape(cpu: usize, slot: &mut TaskSlot) {
+    let counted = if cpu < RUNNABLE_STATE.len() && slot_breaks_class_fifo(slot) {
+        cpu as u32
+    } else {
+        CLASS_FIFO_UNCOUNTED
+    };
+    if slot.class_fifo_cpu == counted {
+        return;
+    }
+    if counted != CLASS_FIFO_UNCOUNTED {
         RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
-            .store(false, Ordering::Release);
+            .class_fifo_exceptions
+            .fetch_add(1, Ordering::AcqRel);
+    }
+    retire_class_fifo_shape(slot);
+    slot.class_fifo_cpu = counted;
+}
+
+/// Stop counting `slot` on the CPU that counts it. Parking and the slot's
+/// final drop call this; a slot that moves is retired by the publication on
+/// its destination.
+#[inline]
+fn retire_class_fifo_shape(slot: &mut TaskSlot) {
+    let counted = core::mem::replace(&mut slot.class_fifo_cpu, CLASS_FIFO_UNCOUNTED);
+    if let Some(state) = RUNNABLE_STATE.get(counted as usize) {
+        let before = state.class_fifo_exceptions.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(before != 0, "class FIFO exception count underflow");
     }
 }
 
-/// Whether every slot ever published to this CPU since init/reset had the
-/// same always-eligible class and priority. An Acquire pairs with enqueue's
-/// Release before the slot becomes visible in READY or the wake inbox.
+/// Whether every slot now published on this CPU has the same always-eligible
+/// class and priority and no budget. The Acquire pairs with the publisher's
+/// increment, which precedes the slot becoming visible in READY or the wake
+/// inbox.
 #[inline]
 pub(crate) fn class_fifo_uniform(cpu: usize) -> bool {
     cpu < RUNNABLE_STATE.len()
         && RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
+            .class_fifo_exceptions
             .load(Ordering::Acquire)
+            == 0
 }
 
 #[inline]
@@ -2260,19 +2443,30 @@ pub(crate) fn has_higher_possible_class(cpu: usize, rank: u8) -> bool {
     if cpu >= RUNNABLE_STATE.len() {
         return true;
     }
+    // The mask remembers every class this CPU has ever seen. The live count
+    // is exact: with no exception published, every runnable slot here is in
+    // the default class, so nothing outranks a default or higher class.
+    if rank >= SchedClass::Default.rank() && class_fifo_uniform(cpu) {
+        return false;
+    }
     let higher = u8::MAX << rank.saturating_add(1);
     RUNNABLE_STATE[cpu].class_mask.load(Ordering::Acquire) & higher != 0
 }
 
 /// A task became runnable on `home`. Do not count a wake of the task already
 /// executing there as a peer; its own cooperative re-arm is the hot case.
+///
+/// A direct handoff retargets the snapshot while its blocking source may be
+/// woken from another CPU; it looks at the wake bit again afterwards
+/// (`stackful::try_direct_handoff`). The load here follows the waker's swap
+/// of that bit, and is `SeqCst` for that pairing.
 #[inline]
 fn note_runnable_peer(home: u32, task: u64) {
     let cpu = home as usize;
     if task == 0 || cpu >= RUNNABLE_STATE.len() {
         return;
     }
-    if CURRENT_SCHED[cpu].id.load(Ordering::Acquire) != task {
+    if CURRENT_SCHED[cpu].id.load(Ordering::SeqCst) != task {
         RUNNABLE_STATE[cpu].peer.store(true, Ordering::Release);
     }
 }
@@ -2342,9 +2536,9 @@ pub(crate) fn wake_preempt_policy_decision(
         return WakePreemption::KeepRunning;
     }
     // Publish the runner's dispatch vruntime + how long it has run (`elapsed`).
-    // The policy forms the runner's current clock as `vruntime + elapsed` and
-    // checks eligibility before protecting its virtual request. See
-    // `EevdfScheduler::wakeup_preemption`.
+    // The policy forms the runner's current clock as `vruntime + elapsed`,
+    // protects its virtual request, and tests eligibility once that has run
+    // out. See `EevdfScheduler::wakeup_preemption`.
     let dispatch_vruntime = snap.vruntime.load(Ordering::Relaxed);
     let ctx = policy::CpuSchedContext {
         cpu: CpuId(cpu as u32),
@@ -2360,11 +2554,17 @@ pub(crate) fn wake_preempt_policy_decision(
         },
     };
     let cpu_id = CpuId(cpu as u32);
+    // The root of a direct handoff is in no queue, and is a runnable peer of
+    // the target running here once a wake has reached it.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let waiting = stackful::runnable_direct_root(cpu);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let waiting = None;
     policy::try_with_scheduler(cpu_id, |scheduler| match scheduler {
         Some(s) => match READY[cpu].try_lock() {
             Some(q) => q
                 .as_ref()
-                .map(|d| s.wakeup_preemption(&ctx, &policy::RunQueue::projected(d)))
+                .map(|d| s.wakeup_preemption(&ctx, &policy::RunQueue::with_waiting(d, waiting)))
                 .unwrap_or(WakePreemption::KeepRunning),
             None => WakePreemption::KeepRunning,
         },
@@ -3723,6 +3923,10 @@ pub(crate) struct TaskSlot {
     /// writes it. Initialised to the target CPU's `VFLOOR` at admission so a new
     /// task gets no unbounded head-start.
     pub(crate) vruntime: u64,
+    /// The CPU whose `class_fifo_exceptions` counts this slot, or
+    /// [`CLASS_FIFO_UNCOUNTED`]. Written only by
+    /// [`publish_class_fifo_shape`] and [`retire_class_fifo_shape`].
+    class_fifo_cpu: u32,
 }
 
 impl TaskSlot {
@@ -4061,9 +4265,6 @@ pub fn init() {
         *PARKED[cpu].lock() = Some(ParkedTasks::new());
         RUNNABLE_STATE[cpu].peer.store(false, Ordering::Release);
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
-        RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
-            .store(true, Ordering::Release);
         let _ = URGENT_WAKE[cpu].take_task();
     }
     // Wire the default `ClassScheduler` into the policy slot
@@ -4112,9 +4313,6 @@ pub fn __reset_queues_for_test() {
         }
         RUNNABLE_STATE[cpu].peer.store(false, Ordering::Release);
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
-        RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
-            .store(true, Ordering::Release);
         let _ = URGENT_WAKE[cpu].take_task();
         IDLE_BALANCE_KICKED[cpu].store(false, Ordering::Relaxed);
     }
@@ -5149,9 +5347,11 @@ fn try_activate_parked_local(cell: &WakeCell) -> bool {
             unlink_parked_wake(cpu, cell);
             entry
         };
+        let mut entry = entry;
         publish_possible_class(cpu, entry.slot.spec.class.rank());
-        publish_class_fifo_shape(cpu, &entry.slot);
+        publish_class_fifo_shape(cpu, &mut entry.slot);
         note_runnable_peer(cpu as u32, entry.slot.id.raw());
+        blocking::note_queued(cpu, &entry.slot.awake);
         queue.push_back(entry.slot);
         true
     })
@@ -5327,6 +5527,7 @@ fn activate_wake_list(cpu: usize) -> usize {
         }
         policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
             let mut ready = READY[cpu].lock();
+            blocking::note_queued(cpu, &slot.awake);
             ready
                 .as_mut()
                 .expect("scheduler: wake-inbox drain before init")
@@ -5511,8 +5712,15 @@ pub fn __test_take_wake_cpu(waker: &Waker) -> Option<u32> {
 /// Publish parked ownership, then recheck the wake after the SeqCst token
 /// store. Paired with the waker's SeqCst flag swap and token load, this closes
 /// the store/load race where both sides would otherwise miss one another.
-fn park_slot(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) -> Option<ParkedSlot> {
+fn park_slot(
+    cpu: usize,
+    mut slot: TaskSlot,
+    reason: policy::TaskEnqueueReason,
+) -> Option<ParkedSlot> {
     let id = slot.id;
+    // A sleeping slot does not shape the run queue. Every path that makes it
+    // runnable again publishes it first.
+    retire_class_fifo_shape(&mut slot);
     let mut parked = PARKED[cpu].lock();
     let slots = parked.as_mut().expect("scheduler: park before init");
     let index = slots.insert(cpu, ParkedSlot { slot, reason });
@@ -5544,9 +5752,6 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     // A selection that requeues before execution has spent no CPU credit.
     // Executed picks have already consumed this marker at their charge site.
     slot.dispatch_reason = policy::DispatchReason::Policy;
-    if slot.awake.blocking_wake.load(Ordering::Acquire) {
-        blocking::mark_possible(cpu);
-    }
     // EEVDF-lite: place a NEWLY ADMITTED task at the target CPU's virtual-time
     // floor so it neither starts with unbounded credit (vruntime 0 would look
     // infinitely starved) nor jumps ahead of resident work. Requeue/Migrate keep
@@ -5589,7 +5794,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     }
     // Publish the conservative ClassScheduler shortcut guard before the slot
     // can become visible either in READY or in the remote wake inbox.
-    publish_class_fifo_shape(cpu, &slot);
+    publish_class_fifo_shape(cpu, &mut slot);
     note_runnable_peer(cpu as u32, slot.id.raw());
     let me = narf_lib::percpu::current_cpu();
 
@@ -5642,6 +5847,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     let qlen = policy::with_scheduler(CpuId(cpu as u32), |scheduler| {
         let mut q = READY[cpu].lock();
         let queue = q.as_mut().expect("scheduler: spawn before init");
+        blocking::note_queued(cpu, &slot.awake);
         queue.push_back(slot);
         let len = queue.len();
         if let Some(scheduler) = scheduler.filter(|policy| policy::observes_queue_events(*policy)) {
@@ -5813,6 +6019,7 @@ where
         rt_reservation: None,
         nproc_guard: None,
         vruntime: 0,
+        class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -5885,6 +6092,7 @@ where
         rt_reservation: Some(reservation),
         nproc_guard: None,
         vruntime: 0,
+        class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -6182,6 +6390,7 @@ where
         rt_reservation: None,
         nproc_guard: Some(NprocGuard::new()),
         vruntime: 0,
+        class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -6753,9 +6962,15 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                     .lock()
                     .as_mut()
                     .and_then(|parked| parked.remove(&target));
-                let entry = entry?;
+                let mut entry = entry?;
                 unlink_parked_wake(cpu, &entry.slot.awake);
                 activated_reason = Some(entry.reason);
+                // The slot is queue-visible from here on, whichever way the
+                // donation below ends.
+                publish_class_fifo_shape(cpu, &mut entry.slot);
+                // The only entry into this queue on this path: the moves
+                // below take the slot out and put it back under one lock.
+                blocking::note_queued(cpu, &entry.slot.awake);
                 ready.push_back(entry.slot);
                 ready.len() - 1
             };
@@ -6861,9 +7076,9 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                     } else {
                         park_slot(cpu, slot, reason)
                     };
-                    if let Some(ParkedSlot { slot, reason }) = activated {
+                    if let Some(ParkedSlot { mut slot, reason }) = activated {
                         publish_possible_class(cpu, slot.spec.class.rank());
-                        publish_class_fifo_shape(cpu, &slot);
+                        publish_class_fifo_shape(cpu, &mut slot);
                         note_runnable_peer(cpu as u32, slot.id.raw());
                         ready.push_back(slot);
                         if let Some(scheduler) =
@@ -6933,7 +7148,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
             }
             if activated_reason.is_some() {
                 publish_possible_class(cpu, slot.spec.class.rank());
-                publish_class_fifo_shape(cpu, &slot);
+                publish_class_fifo_shape(cpu, &mut slot);
             }
             match placement {
                 crate::donation::EnqueueDonee::HeadOfQueue => ready.push_front(slot),
@@ -7332,7 +7547,10 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     if task != TaskId::NONE.raw()
         && CURRENT_TASK
             .get(home as usize)
-            .is_some_and(|slot| slot.0.load(Ordering::Acquire) == task)
+            // `SeqCst`, after the waker's swap of the wake bit: a direct
+            // handoff retargets this identity and then looks at the bit
+            // again (`stackful::try_direct_handoff`).
+            .is_some_and(|slot| slot.0.load(Ordering::SeqCst) == task)
     {
         return;
     }
@@ -8037,19 +8255,56 @@ fn report_parked_queue_idle() {
     narf_rcu::report_idle();
 }
 
-/// Scoped executor address-space handoff, mirroring Linux `active_mm`.
+/// Scoped executor address-space handoff, mirroring Linux `active_mm` and
+/// lazy TLB (`context_switch` -> `enter_lazy_tlb` and `switch_mm_irqs_off`,
+/// `kernel/sched/core.c` and `arch/x86/mm/tlb.c`; `cpu_tlbstate.loaded_mm`).
 ///
-/// Consecutive user tasks sharing the exact same `Arc<AddressSpace>` retain
-/// their root without a register access. A different-MM user task switches
-/// directly to its root. A kernel task, maintenance boundary, or return to the
-/// caller restores the executor's incoming root. `active` keeps the installed
-/// page tables alive until after hardware has stopped referencing them, and
-/// `Drop` is the backstop for every normal early-return path.
+/// `active` is the user address space whose root this CPU has loaded. It
+/// stays loaded after the task that used it stops running: across the end of
+/// a queue round, the executor's maintenance and idle. The next user task of
+/// the same `Arc<AddressSpace>` then runs without a register access, and one
+/// of a different address space switches directly to its root, so a block
+/// between two threads of one process costs no root load and a block between
+/// two processes costs one.
+///
+/// The root is given up, and the executor's incoming root restored, when a
+/// kernel task is dispatched, when the held address space has lost its last
+/// user (see [`Self::retain_lazy`]), and when the executor returns to its
+/// caller. Kernel tasks therefore always run on the executor's root; only the
+/// executor's own code and interrupt handlers run on a borrowed user root,
+/// as system calls already do.
+///
+/// While the root is held the CPU reads as running it to
+/// `narf_memory::tlb_shootdown` (`CURRENT_ROOT`), so every invalidation of
+/// that address space still reaches this CPU: by IPI, or, while the CPU is
+/// marked idle and no page-table page is being freed, as a flush owed before
+/// its next dispatch (`mark_busy`). `active` keeps the installed page tables
+/// alive until after hardware has stopped referencing them, and `Drop` is the
+/// backstop for every normal early-return path.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Debug, Default)]
 struct AddressSpaceHandoff {
     incoming_root: Option<u64>,
     active: Option<Arc<AddressSpace>>,
+}
+
+/// Root loads this CPU's scheduler paths performed, for the tests that count
+/// them per block.
+#[cfg(any(test, feature = "kernel-test"))]
+static ROOT_LOADS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+#[inline]
+fn note_root_load() {
+    #[cfg(any(test, feature = "kernel-test"))]
+    ROOT_LOADS[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn root_load_count(cpu: usize) -> u64 {
+    ROOT_LOADS[cpu.min(narf_lib::percpu::MAX_CPUS - 1)].load(Ordering::Acquire)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -8077,6 +8332,7 @@ impl AddressSpaceHandoff {
         }
 
         if next.activate().is_ok() {
+            note_root_load();
             // Replace only after activate completes, keeping the previous page
             // tables alive for the entire direct hardware-root transition.
             let previous = self.active.replace(Arc::clone(next));
@@ -8104,11 +8360,32 @@ impl AddressSpaceHandoff {
             return;
         };
         // SAFETY: `incoming` was read from this CPU immediately before the
-        // first user root was installed. PCID/ASID configuration is unchanged
-        // during one executor round and `active` keeps the old root alive until
-        // this exact restore completes.
+        // first user root was installed, and it is the root of the context
+        // that entered this executor, which outlives the executor's scope.
+        // `active` keeps the old root alive until this exact restore
+        // completes.
         unsafe { restore_active_address_space_root(incoming, cpu) };
+        note_root_load();
         drop(active);
+    }
+
+    /// End of a queue round: keep the loaded user root for the next task
+    /// (Linux `enter_lazy_tlb`), unless nothing can run through it again.
+    ///
+    /// An address space with no user left (`mm_users` zero) has been or is
+    /// being torn down by `exit_mmap`. Holding its root would only pin the
+    /// root page and its context tag, so the CPU lets go at the first round
+    /// end that sees it. The teardown's own invalidation interrupts every
+    /// CPU that holds the root, idle or not, which brings an idle holder
+    /// back here.
+    fn retain_lazy(&mut self, cpu: usize) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.scheduler_user_tasks() == 0)
+        {
+            self.restore(cpu);
+        }
     }
 
     /// Reconcile the address space published by the poll body with the root
@@ -8346,10 +8623,12 @@ pub fn run_until_empty() {
             bump_vfloor(cpu, slot.vruntime);
             publish_current_sched(cpu, &slot);
 
-            // Linux-style `active_mm` handoff: same-MM peers keep the current
-            // root, different user MMs switch directly, and a kernel task
-            // restores the executor root before its poll. The guard retains
-            // every installed root through the hardware transition.
+            // Linux-style `active_mm` handoff: a task of the address space
+            // this CPU already has loaded, whether from the previous dispatch
+            // or held lazily since an earlier round, keeps the root; a
+            // different user MM switches directly; and a kernel task restores
+            // the executor root before its poll. The guard retains every
+            // installed root through the hardware transition.
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             address_space_handoff.prepare(slot.addr_space.as_ref(), cpu);
 
@@ -8512,11 +8791,15 @@ pub fn run_until_empty() {
             }
         }
 
-        // No active user mapping may cross into RCU maintenance, stealing,
-        // sleep pumps, device work, idle, or the caller. Same-MM retention is
-        // deliberately bounded to adjacent dispatches in one queue round.
+        // The last user root stays loaded across RCU maintenance, stealing,
+        // the sleep pumps and idle, so that the next task of that address
+        // space, or of another one, pays at most one root load. None of this
+        // code touches user addresses, and it is the code that already runs
+        // on a user root inside a system call or an interrupt. The root is
+        // dropped for a kernel task, for an address space with no user left,
+        // and on return to the caller.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        address_space_handoff.restore(cpu);
+        address_space_handoff.retain_lazy(cpu);
 
         // RCU maintenance: if this CPU holds deferred reclamations (e.g. a
         // retired `Box<KernelTask>` from a completed slot's drop), publish

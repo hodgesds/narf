@@ -305,18 +305,30 @@ The optional userspace PMU hook brackets every stackful continuation in
 executor context after run-queue locks have been released. `running=true`
 precedes the switch into the task and `running=false` follows every switch
 back, including preemption and migration.
-The executor owns a scoped `active_mm`-style address-space handoff across
-adjacent dispatches. Consecutive user tasks sharing the same
-`Arc<AddressSpace>` retain the installed architecture root; different user
-address spaces switch directly; a kernel task restores the executor root
-before its poll. The slot moves its strong `Arc` owner into the CPU-local
+The executor owns a scoped `active_mm`-style address-space handoff with lazy
+TLB (Linux `context_switch` -> `enter_lazy_tlb`, `switch_mm_irqs_off`,
+`cpu_tlbstate.loaded_mm`). The user root a CPU has loaded stays loaded after
+its task stops running: a later user task sharing the same
+`Arc<AddressSpace>`, in the same round or after any number of round ends and
+idle periods, runs without a root load; a different user address space
+switches directly; a kernel task restores the executor root before its poll.
+A block between two threads of one process therefore costs no root load and
+a block between two processes one. The slot moves its strong `Arc` owner into the CPU-local
 active handoff before polling and moves the observed owner back afterward;
 the hot switch does not clone or drop a shared reference. The installed root
 remains strongly owned until after the
-hardware transition. The executor also restores its incoming root before RCU
-maintenance, stealing, device/sleep pumps, idle, or return. Policy callbacks
-may therefore execute with the prior task's user low-half root active, as Linux
-scheduler callbacks do; they must use only kernel-owned addresses. On x86_64
+hardware transition. The executor restores its incoming root before a kernel
+task, before return to its caller, and at the first round end that finds the
+held address space with no user left (`scheduler_user_tasks() == 0`: the
+address space has been or is being torn down, and its own invalidation
+interrupts every CPU holding the root, which brings an idle holder to that
+round end). RCU maintenance, stealing, the sleep pumps and idle run with the
+held root loaded. Policy callbacks and that executor code may therefore
+execute with the prior task's user low-half root active, as Linux scheduler
+callbacks and the idle task do; they must use only kernel-owned addresses.
+While a CPU holds a root it reads as running it to
+`narf_memory::tlb_shootdown`, so every invalidation of that address space
+reaches it (memory §4). On x86_64
 the kernel high half is present in every user root and SMAP blocks accidental
 supervisor access to user leaves; on aarch64 the kernel remains in TTBR1. If a
 poll body replaces and activates its address space (notably inline `execve`),
@@ -545,10 +557,14 @@ wake is either processed by the loop or delivered as a pending user-mode IRQ.
 `CurrentTask` includes the dispatched priority as well as class and virtual
 runtime. The class policy preserves equal-priority realtime FIFO order and
 batch/idle batching, and preempts for higher class/priority. For equal-priority
-fair peers it shares EEVDF's equal-weight adaptation of Linux `vruntime_eligible`
-and `__pick_eevdf`: include the running task's elapsed service in the runnable
-average, drop protection immediately when current is ineligible, otherwise
-honor its virtual request deadline before comparing eligible deadlines. The
+fair peers it shares EEVDF's equal-weight adaptation of Linux `protect_slice`,
+`vruntime_eligible` and `pick_eevdf`: the running task keeps a protected slice
+of one base slice from its dispatch, inside which no fair peer preempts it;
+past that slice, include the running task's elapsed service in the runnable
+average, yield at once when current is ineligible, and otherwise compare
+eligible deadlines. Protection comes first because a parked task keeps its
+frozen runtime, where Linux places a waking task by its preserved lag; see
+`scheduling-policies.md` §5. The
 same bounded sleeper-credit view applies to the runner and queued peers. Exact
 wide sums avoid rounding eligibility across a boundary. The decision uses one
 allocation-free O(n) scan of the existing queue; weighted/group scheduling,
@@ -694,6 +710,11 @@ ineligible handle falls back to the first eligible core-owned slot. When no
 slot is dispatchable, the core may detach one slot only for cap/affinity
 maintenance and rechecks its budget before polling. A faulty policy therefore
 cannot detach, duplicate, lose, run throttled work, or strand a task.
+The projection handed to `wakeup_preemption` and `wakeup_preempt` can end with
+one `SchedRow` for a runnable task of the CPU that is in no queue: the woken
+root of a direct handoff (below). `iter_sched` yields it after the queued
+slots. It has no slot, so `len`, `front` and `iter_meta` describe the queue
+alone and no pick hook is ever shown it.
 
 Each CPU has a local publication slot containing a generation-stamped reference
 to the active policy. Dispatch takes no global policy lock and performs no
@@ -710,9 +731,26 @@ observable and supplies the fallback. Wake metadata is advisory, retained
 independently for every task until execution begins; it neither transfers a
 continuation nor changes affinity, budget authority or wake delivery.
 
+The core calls `pick_wakeup` only while a slot in the CPU's run queue carries
+such metadata. A per-CPU gate is opened by the waker, after it has published
+the task's mark, and by every insertion of a marked slot into `READY`. A pick
+that finds the gate open closes it, looks at the queue under the queue lock,
+and opens it again only if a marked slot is there. The gate therefore closes
+at the first pick after the last blocking-I/O wakee has left the queue, with
+nothing to release and nothing that can leak; while it is closed a pick pays
+one load. This is the lifetime Linux gives its next buddy (`cfs_rq->next`,
+set by `set_next_buddy` at the wake and dropped by `clear_buddies` when the
+entity is picked or dequeued, `kernel/sched/fair.c`). A wake that reads the
+task's home CPU while the task moves to another one can open the wrong gate;
+that wake is dispatched in queue order, as an untagged wake is.
+
 `on_task_runtime` receives the core's already-computed charged TSC cycles,
 excluding IRQ and direct-peer execution, after each poll and before the next
-selection. It runs under the CPU policy lock without a READY lock. The current
+selection. The run of a direct-transfer target is an event of its own,
+delivered on that CPU as the target switches away: always for a `Wakeup`
+dispatch, and for an ordinary one only while ClassScheduler's credit has debt
+for it to repay, which keeps the policy lock off the common direct switch.
+It runs under the CPU policy lock without a READY lock. The current
 policy receives the event even when execution began before replacement; it
 must tolerate unknown task handles and must not allocate or re-enter scheduling.
 `DispatchReason::Wakeup` means the policy granted a preferred dispatch. It is
@@ -817,14 +855,20 @@ and a separate capped-slot index observes revocation without walking uncapped
 sleepers.
 
 `ClassScheduler` may detach the `READY` head in O(1) when there is no pending
-wake-next buddy and a monotone per-CPU guard proves that every slot published
-there since initialization was default-class, normal-priority, unbudgeted, and
-uncapped. Admission, activation, migration, demotion, and live priority
-mutation publish a false guard before exceptional state becomes runnable-queue
-visible; the guard is never restored outside a hermetic test reset.
-Consequently a stale false only disables the shortcut, while a true value
-proves the runnable head is the strict-class FIFO position. Any exceptional
-slot and every external policy retain the full validation scan.
+wake-next buddy and a per-CPU count proves that every slot now published there
+is default-class, normal-priority, unbudgeted, and uncapped. The count covers
+the slots in `READY`, the slots in the wake inbox and the slot the executor is
+running; a parked slot is not counted. Admission, activation, migration,
+demotion, and live priority mutation count an exceptional slot before it
+becomes runnable-queue visible. The slot records the CPU that counts it, so the
+count falls when the slot parks, moves to another CPU (the destination is
+counted first) or is dropped, and the shortcut and the direct transfer below
+engage again once the last exceptional slot has left. Nothing resets the count
+by hand, so a missed release can only leave the shortcut disabled, while a zero
+count proves the runnable head is the strict-class FIFO position. Linux decides
+the same way from live counts (`__pick_next_task`, `kernel/sched/core.c`:
+`rq->nr_running == rq->cfs.h_nr_queued`). Any exceptional slot and every
+external policy retain the full validation scan.
 
 The other pre-scan executor selection is an exact synchronous-handoff hint for
 an awake task with no periodic budget: that state proves the highest
@@ -834,7 +878,9 @@ under its home queue lock; external policies, periodic/capped/donated targets,
 and non-default task classes always retain the full callback and validation
 scan. Under `ClassScheduler`, a monotone per-CPU mask of classes admitted or
 migrated there conservatively forces the full scan once a higher class could be
-present. Mixed priority or budget metadata also disables the shortcut. A buddy
+present; a zero exception count overrides the mask for the default and higher
+classes, since it proves that no such slot is runnable there now. Mixed
+priority or budget metadata also disables the shortcut. A buddy
 is honored only within the winning class and priority, and must match the
 winning deadline for equal-priority realtime work. This preserves the class
 policy's ordering before applying the buddy preference. Stale summary bits can
@@ -843,6 +889,82 @@ runnable-peer hint from queue cardinality before removal (one runnable slot has 
 slots are peers), using the same store-before-wake ordering as the full scan.
 The exact-handoff path leaves the hint conservatively set until a later full
 scan. Neither can erase a later concurrent wake.
+
+A task that blocks picks its successor on its own stack whenever the executor
+would have chosen the same slot without its full scan, as Linux `__schedule`
+does (`pick_next_task` then `context_switch`, `kernel/sched/core.c`). The
+direct transfer therefore has three sources of a target: the exact wakee of a
+synchronous wake, the peer a `sched_yield` selects, and, for a block with
+neither, the block-time pick: the head of `READY`, or a queued blocking-I/O
+wakee when the policy's `pick_wakeup` prefers one. The last is taken only when
+the exception count is zero, the installed policy permits direct transfers, no
+reschedule request or scheduling-policy update is waiting for the executor, no
+exact or buddy wake is pending for the next pick, the wake inbox is empty, and
+the picked slot is runnable, direct-eligible and resident on this CPU; the
+blocking task must itself be direct-eligible, not realtime, and not runnable
+(a preempted or yielding task leaves its queue position to the executor). Any
+other block returns to the executor, which owns the full scan and the
+per-round maintenance. The 64-return bound on a direct batch is unchanged, so
+that maintenance still runs at the same bounded interval.
+The block-time pick asks the policy under the same locks, in the same order,
+as the executor's pick (policy slot, then `READY`), and only while a queued
+slot carries wake metadata. In a uniform queue the executor takes a runnable
+`pick_wakeup` answer as it is and charges the run as a `Wakeup` dispatch; the
+direct transfer records the same reason and delivers the run to
+`on_task_runtime` when the target switches away, so a blocking-I/O wakee
+spends the same credit on either path and, once the credit is spent, waits its
+turn in queue order on both. A preferred wakee that the transfer cannot enter
+(not a stackful direct-eligible task, another address-space kind, a first run)
+keeps its wake metadata and is left to the executor, which asks the policy
+again and charges its answer.
+Before that pick the blocking task folds the wakes staged for its CPU into
+`READY` on its own stack (`fold_wakes_before_block`), as the executor round
+would have. Linux activates a local wake at once and folds a remote one in
+`sched_ttwu_pending`, so `__schedule` always picks from a queue that holds its
+wakees; here a wake of a parked task is staged until an executor round or a
+return to user mode, and a task that wakes another and then blocks inside one
+system call reaches neither in between. The fold runs with interrupts enabled,
+after the task has withdrawn its current-task publication (so it cannot be
+preempted or moved), and only when the lock-free conditions above hold, the
+policy permits direct transfers, and at least 16 KiB of the task's kernel
+stack is left below the block (the fold moves task slots by value, and a
+block can sit at the bottom of the deepest call chains); under any other
+condition the executor folds as before. A wake that arrives after the fold
+still sends the block through the executor.
+
+The root of a direct handoff stays in its executor's frame while its target
+runs: it is in no queue and no wake list, so a wake stages nothing for it. The
+wake still sets its runnable flag and raises its CPU's wake notification (an
+IPI from another CPU), and the target's next return to user mode treats the
+runnable root as it treats a wake it has just folded into `READY`: it asks the
+policy for a wake-preemption decision, in which the root is a peer with the
+class and priority it was dispatched with and the virtual runtime it had when
+it switched away (Linux `try_to_wake_up` then `wakeup_preempt`,
+`kernel/sched/core.c`). `Now` makes the target yield while runnable, which
+returns to the root directly inside the 64-return bound and through the
+executor otherwise; `After` is looked at again at the usual user-return
+boundary. One wake does not ask for a decision: the exact synchronous wake
+issued on the same CPU, whose waker is expected to block and then switches to
+the root itself (Linux `preempt_sync`, `kernel/sched/fair.c`). The exact-wake
+hint records whether its waker ran on the hinted CPU for this. A root named
+that way is still a peer in every decision another wake or the end of the
+protected slice asks for.
+A wake that reaches the source of a handoff while it is still published as its
+CPU's running task takes it for a wake of the runner and neither marks a
+runnable peer nor raises the notification. The handoff therefore looks at the
+source's runnable flag once more after publishing the target as running (store
+the identity, fence, load the flag, against the waker's swap of the flag and
+load of the identity) and does both itself when a block was woken in that
+window.
+The root's slot does not move while it is pinned, so a woken root cannot be
+placed on an idle CPU until its target leaves this one; the preempted target
+is what becomes movable. Parking the root from its own stack needs the
+executor to stop owning the slot it is polling and is not done here.
+
+Per-task hardware state that follows the running task is switched in one
+place on the direct path, `prepare_direct_arch_state`, which both the transfer
+to a target and the return to the root go through; the executor's resume path
+is `poll_to_yield`. State added per task belongs in both.
 
 Policy replacement is a first-class rolling operation ordered by an atomic
 generation ticket. `on_install` runs once before publication;
@@ -1250,6 +1372,21 @@ dispatch, migration, and direct handoff. With allocation inactive, switches
 perform a gate check with no PID lookup or MSR access. Real CPU resets and
 sleep invalidate active register ownership before resumed work uses it.
 
+The same identity carries the task's Speculative Store Bypass Disable request
+(`TaskCputime::set_ssbd`, Linux `TIF_SSBD`). Whenever `transition` installs a
+context word that names a task different from the previous word's, it calls
+`narf_arch::x86_64::spec_ctrl::switch_task_ssbd(cpu, task.ssbd)`: the hook
+sits beside the store of the task's CPU, inside the transition's
+interrupt-masked write section. Every way a task comes to run passes it:
+executor dispatch, stackful switch-in, direct handoff and its return, and the
+restore after a nested poll. Words that name no task (the executor between
+polls, idle, softirq) do not call it, so the CPU keeps the last task's
+setting until another task is installed; the CPU's SSBD register
+(`SPEC_CTRL`, or the AMD `LS_CFG` / `VIRT_SPEC_CTRL` form the system has) is
+written only when the incoming task's setting differs from that. A task changing its own request
+calls `cputime::refresh_ssbd()`; a change made to another task applies at
+that task's next switch-in.
+
 Linux `kernel/sched/cputime.c` with `VIRT_CPU_ACCOUNTING_GEN` (time measured at
 every transition) and `IRQ_TIME_ACCOUNTING` (interrupt time removed from the
 interrupted context). Source of `/proc/stat`'s CPU lines and `ctxt`, and of
@@ -1262,7 +1399,13 @@ impl TaskCputime {
     pub const fn new() -> Self;
     pub fn sample(&self) -> TaskTimes;      // includes the open span
     pub fn set_nice(&self, nice: i8);       // nice > 0 ⇒ `nice` column
+    #[cfg(target_arch = "x86_64")]
+    pub fn set_ssbd(&self, on: bool);       // Linux TIF_SSBD
+    #[cfg(target_arch = "x86_64")]
+    pub fn ssbd(&self) -> bool;
 }
+#[cfg(target_arch = "x86_64")]
+pub fn cputime::refresh_ssbd();             // apply the running task's TIF_SSBD now
 pub struct TaskTimes { pub utime_ns: u64, pub stime_ns: u64 }
 pub struct CpuTimes { pub user, nice, system, idle, iowait, irq, softirq, steal: u64 } // ns
 pub fn cpu_times(cpu: usize) -> CpuTimes;   // lock-free, includes the open span
@@ -1489,12 +1632,24 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
   stack — pays only its own small frames.
 - A task initially polls in its spawn domain and resumes in its saved domain;
   scope entry/exit updates the same task-owned logical authority state.
+- **On x86_64 a task runs with its own Speculative Store Bypass setting.**
+  While a CPU's context word names task T, that CPU's `SPEC_CTRL.SSBD`
+  equals T's `TIF_SSBD` as of the word's installation or T's last
+  `cputime::refresh_ssbd()` (§3.4.1). User code of T runs only under a word
+  that names T, so no task's user code runs with another task's setting. The
+  hook must stay at the single point every switch passes, `cputime`'s
+  `transition`; a switch path that changed the running task without
+  installing its identity there would break both this and CPU-time
+  accounting.
 - A user task polls with its own address-space root active. On both
   architectures the executor captures the complete incoming root once, retains
   an `Arc` to every root while hardware can reference it, skips the register
   write for an exact same-MM successor, and switches directly to a different
-  user MM. A kernel task or end-of-round maintenance boundary restores the
-  incoming root before proceeding. Lifetime-scoped x86 PCIDs and aarch64 ASIDs
+  user MM. The loaded user root is kept across round ends and idle while its
+  address space has a user; a kernel task, an address space with no user left,
+  or return to the caller restores the incoming root before proceeding. A CPU
+  never has a user root loaded that `tlb_shootdown` does not record for it, and
+  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and aarch64 ASIDs
   make nonzero-tag user switches non-flushing; a tag is not reused until the
   memory subsystem completes a system-wide invalidation. A poll-time address-space
   replacement is reconciled before either root owner is dropped and forces a
@@ -1517,6 +1672,17 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
 - `donate_to` does not bypass capability checks; caller must hold a
   `Cap<Task, Invoke>` (Stage 3).
 - The executor never holds a lock across a poll boundary.
+- A direct transfer never selects a task the executor's next pick on that CPU
+  could rank differently: every target is claimed under its home queue lock
+  while the CPU's exception count is zero, and a block without an exact wakee
+  takes only the `READY` head.
+- A wake of the root of a direct handoff is a wake-preemption event for the
+  handoff's target. The wake, or the handoff's own second look at the root's
+  runnable flag when the wake arrived before the target was published as
+  running, marks a runnable peer and raises the CPU's wake notification; the
+  target's return to user mode that consumes the notification weighs the root
+  as a peer. Only an exact synchronous wake issued on that CPU is left to its
+  waker's block. The root's slot never moves while it is pinned.
 - A task that parks with hardware IRQs masked cannot use direct handoff. The
   receiving executor runs with IRQs enabled, while the saved exception
   continuation resumes masked until its architecture epilogue restores the

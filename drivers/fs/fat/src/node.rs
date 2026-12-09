@@ -117,6 +117,9 @@ struct DirectoryScanner<B: BlockDevice> {
     lfn_buffer: [u16; 256],
     lfn_len: usize,
     lfn_checksum: u8,
+    /// Byte offset in the directory of the next slot to examine; just past
+    /// the short entry of the entry [`Self::next`] returned last.
+    pos: u64,
 }
 
 impl<B: BlockDevice + 'static> DirectoryScanner<B> {
@@ -130,7 +133,47 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
             lfn_buffer: [0; 256],
             lfn_len: 0,
             lfn_checksum: 0,
+            pos: 0,
         }
+    }
+
+    /// Continue the scan at byte offset `pos` of the directory, which must be
+    /// a slot boundary. A position past the end of the directory's chain
+    /// leaves the scanner exhausted.
+    async fn seek(&mut self, pos: u64) -> Result<(), FsError> {
+        let bps = self.volume.bpb.bytes_per_sec as u64;
+        let cluster_bytes = bps * self.volume.bpb.sec_per_clus as u64;
+        let mut within = pos;
+        if let Some(mut cluster) = self.current_cluster.filter(|cluster| *cluster != 0) {
+            // A cluster-chained directory: follow the chain to the cluster
+            // holding `pos`.
+            let mut hops = pos / cluster_bytes;
+            within = pos % cluster_bytes;
+            while hops > 0 {
+                match self.volume.next_cluster(cluster).await? {
+                    super::fat::FatEntry::Next(next) => cluster = next,
+                    _ => {
+                        self.current_cluster = None;
+                        return Ok(());
+                    }
+                }
+                hops -= 1;
+            }
+            self.current_cluster = Some(cluster);
+        }
+        // The FAT12/16 fixed root is one run of sectors; `current_lba` ends
+        // the scan past it.
+        self.sector_in_cluster = u32::try_from(within / bps).map_err(|_| FsError::InvalidPath)?;
+        self.entry_in_sector = ((within % bps) / DIR_ENTRY_SIZE as u64) as u32;
+        self.sector = None;
+        self.lfn_len = 0;
+        self.pos = pos;
+        Ok(())
+    }
+
+    /// See [`Self::pos`].
+    fn pos(&self) -> u64 {
+        self.pos
     }
 
     /// LBA of the sector currently being scanned.
@@ -183,6 +226,7 @@ impl<B: BlockDevice + 'static> DirectoryScanner<B> {
                 if entry.is_end() {
                     return Ok(None);
                 }
+                self.pos += DIR_ENTRY_SIZE as u64;
                 if entry.is_free() {
                     self.lfn_len = 0;
                     self.entry_in_sector += 1;
@@ -1520,6 +1564,56 @@ impl<B: BlockDevice + 'static> DirOps for FatNode<B> {
                     }
                 }
                 count += 1;
+            }
+            Ok(out)
+        })
+    }
+
+    /// `fat_readdir`: an entry's position is the byte offset of its first
+    /// slot in the directory and its `next` the offset just past its short
+    /// entry (`ctx->pos = cpos`). Unlink only marks the entry's slots
+    /// deleted and create fills free slots in place, so no other entry ever
+    /// moves and the offsets survive any change between two reads. The
+    /// listing starts at byte 0 for `DIR_POS_FIRST` (the root's
+    /// `fake_offset`; a subdirectory's on-disk `.` and `..` lead it there);
+    /// any later position must be slot-aligned, or the read fails with
+    /// ENOENT as Linux's does.
+    fn readdir_async<'a>(
+        &'a self,
+        pos: u64,
+        max: usize,
+    ) -> FsFuture<'a, Vec<narf_filesystem::ReaddirEntry>> {
+        Box::pin(async move {
+            let start = if pos <= narf_filesystem::DIR_POS_FIRST {
+                0
+            } else if pos % DIR_ENTRY_SIZE as u64 != 0 {
+                return Err(FsError::NotFound);
+            } else {
+                pos
+            };
+            if start >= narf_filesystem::DIR_POS_MAX {
+                return Ok(Vec::new());
+            }
+            let mut scanner = DirectoryScanner::new(self.volume.clone(), {
+                let g = self.state.lock();
+                g.first_cluster
+            });
+            scanner.seek(start).await?;
+            let mut out = Vec::new();
+            while out.len() < max {
+                let Some((name, entry, _, _)) = scanner.next().await? else {
+                    break;
+                };
+                let file_type = if entry.is_directory() {
+                    FileType::Dir
+                } else {
+                    FileType::File
+                };
+                out.push(narf_filesystem::ReaddirEntry {
+                    name,
+                    file_type,
+                    next: scanner.pos(),
+                });
             }
             Ok(out)
         })

@@ -21,7 +21,11 @@
 //!   `_SM_` and/or `_SM3_`).
 //!
 //! The multiboot2 information structure is transient, so the
-//! entry-point bytes are copied here during `parse_raw`.
+//! entry-point bytes are copied here during `parse_raw`. The system
+//! table's configuration table is walked there too
+//! ([`efi_config_parse_tables`]), before `SetVirtualAddressMap` turns
+//! its pointer into a runtime virtual address, and the entries are
+//! kept for later consumers ([`efi_config_tables`]).
 
 /// One entry-point structure copied out of a multiboot2 SMBIOS tag.
 /// `bytes[..len]` is the structure as the loader copied it; the rest
@@ -240,26 +244,26 @@ pub fn runtime_services_table(
     }
 }
 
-// ── EFI configuration-table lookup for the TPM event logs (#1071) ──
+// ── EFI configuration-table lookup ────────────────────────────────
 
 /// `EFI_SYSTEM_TABLE_SIGNATURE` ("IBI SYST", UEFI 2.10 §4).
 pub const EFI_SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
 
 /// NARF bound on EFI configuration-table entries walked (Linux
 /// trusts `nr_tables`; a corrupt count must not make the walk read
-/// unbounded memory). Same bound as `firmware/smbios`'s
-/// `MAX_EFI_CONFIG_TABLES`, same rationale.
+/// unbounded memory).
 pub const MAX_EFI_CONFIG_TABLES: u64 = 1024;
 
 /// Locate one EFI configuration-table entry by GUID.
 ///
 /// Reads the EFI system table at `efi_system_table` through `read`
 /// (`false` = the range cannot be read) and walks its configuration
-/// table array, returning the entry's table address. Mirrors
-/// `firmware/smbios`'s `efi_smbios_tables` (same systab layout:
-/// signature check, `nr_tables` u64 @104, `tables` u64 @112,
-/// 24-byte `{GUID, u64}` entries, entry count capped at
-/// [`MAX_EFI_CONFIG_TABLES`]).
+/// table array, returning the entry's table address. Same walk as
+/// [`efi_config_parse_tables`] (signature check, `nr_tables` u64
+/// @104, `tables` u64 @112, 24-byte `{GUID, u64}` entries, entry
+/// count capped at [`MAX_EFI_CONFIG_TABLES`]), but the first match
+/// is returned. Only meaningful before `SetVirtualAddressMap`, which
+/// turns `tables` into a runtime virtual address (boot/ §4).
 ///
 /// `guid` is compared in EFI wire byte order (data1/data2/data3
 /// little-endian, tail verbatim) — pass a
@@ -291,44 +295,116 @@ pub fn find_efi_config_table(
     None
 }
 
-/// The firmware TPM event-log tables visible through the EFI
-/// configuration table, if any.
+// ── efi_config_parse_tables: entries recorded at handoff ──────────
+
+/// `SMBIOS3_TABLE_GUID` f2fd1544-9794-4a2c-992e-e5bbcf20e394 in EFI
+/// byte order (`EFI_GUID` = u32, u16, u16 little-endian, then 8 bytes).
+pub const SMBIOS3_TABLE_GUID: [u8; 16] = [
+    0x44, 0x15, 0xfd, 0xf2, 0x94, 0x97, 0x2c, 0x4a, 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94,
+];
+/// `SMBIOS_TABLE_GUID` eb9d2d31-2d88-11d3-9a16-0090273fc14d.
+pub const SMBIOS_TABLE_GUID: [u8; 16] = [
+    0x31, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
+];
+
+/// The configuration-table entries Linux's `efi_config_parse_tables`
+/// keeps in `struct efi` for consumers that run after
+/// `SetVirtualAddressMap`. Firmware converts the system table's
+/// `ConfigurationTable` pointer to a runtime virtual address in that
+/// call (EDK2 `RuntimeDriverSetVirtualAddressMap`); the entries'
+/// table addresses stay physical. So the walk runs once, in
+/// `parse_raw`, and later consumers read what it recorded
+/// ([`efi_config_tables`]) instead of walking again.
+///
+/// `None` = no entry for that GUID (`EFI_INVALID_TABLE_ADDR`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tcg2LogTables {
-    /// `LINUX_EFI_TPM_EVENT_LOG_GUID` table: the main TCG2 event
-    /// log wrapped in a `linux_efi_tpm_eventlog` header (installed
-    /// by an EFI stub or a bootloader following that convention).
-    pub main_log: Option<u64>,
-    /// `EFI_TCG2_FINAL_EVENTS_TABLE_GUID` table: the final-events
-    /// table (events logged after the last `GetEventLog` call).
-    pub final_events: Option<u64>,
+pub struct EfiConfigTables {
+    /// `efi.smbios3`: the `SMBIOS3_TABLE_GUID` entry point.
+    pub smbios3: Option<u64>,
+    /// `efi.smbios`: the `SMBIOS_TABLE_GUID` entry point.
+    pub smbios: Option<u64>,
+    /// `efi.tpm_log`: the `LINUX_EFI_TPM_EVENT_LOG_GUID` main TCG2 event
+    /// log in its `linux_efi_tpm_eventlog` wrapper, installed by an EFI
+    /// stub (or a loader following that convention) from `GetEventLog`.
+    pub tpm_log: Option<u64>,
+    /// `efi.tpm_final_log`: the `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`
+    /// final-events table (events logged after the first `GetEventLog`).
+    pub tpm_final_log: Option<u64>,
 }
 
-/// Surface the firmware TCG2 event-log tables to `frame::measure`
-/// (#1071): walk the EFI configuration table from the system-table
-/// pointer the bootloader handed over
-/// ([`FirmwareHandoff::efi_system_table`], multiboot2 tag 12) and
-/// locate both log tables. `None` fields mean the table is absent
-/// (non-EFI boot, or firmware/a bootloader that does not publish
-/// that log) — never an error: the caller reports the absence and
-/// the measured-boot cross-check surfaces the resulting gap
-/// instead of assuming a log exists.
-pub fn tcg2_log_tables(
+/// `efi_systab_init`'s signature check + `efi_config_parse_tables` for
+/// a 64-bit system table at `efi_system_table`, read through `read`
+/// (`false` = the range cannot be read). `None` when the system table
+/// cannot be read or its signature does not match (EFI is then not
+/// enabled); otherwise the recognised entries, a later duplicate GUID
+/// replacing an earlier one as in Linux's table loop. An unreadable
+/// entry ends the walk.
+pub fn efi_config_parse_tables(
     efi_system_table: u64,
     read: &dyn Fn(u64, &mut [u8]) -> bool,
-) -> Tcg2LogTables {
-    Tcg2LogTables {
-        main_log: find_efi_config_table(
-            efi_system_table,
-            &narf_efi::tcg2::LINUX_EFI_TPM_EVENT_LOG_GUID.0,
-            read,
-        ),
-        final_events: find_efi_config_table(
-            efi_system_table,
-            &narf_efi::tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0,
-            read,
-        ),
+) -> Option<EfiConfigTables> {
+    // EFI_SYSTEM_TABLE (x86_64): hdr(24) fw_vendor(8) fw_revision(4+4)
+    // con_in_handle con_in con_out_handle con_out stderr_handle stderr
+    // runtime boottime (8 each) nr_tables(8 @104) tables(8 @112).
+    let mut st = [0u8; 120];
+    if !read(efi_system_table, &mut st) {
+        return None;
     }
+    if u64::from_le_bytes(st[0..8].try_into().unwrap()) != EFI_SYSTEM_TABLE_SIGNATURE {
+        return None;
+    }
+    let nr = u64::from_le_bytes(st[104..112].try_into().unwrap());
+    let tables = u64::from_le_bytes(st[112..120].try_into().unwrap());
+    let mut out = EfiConfigTables::default();
+    for i in 0..nr.min(MAX_EFI_CONFIG_TABLES) {
+        // efi_config_table_64_t { efi_guid_t guid; u64 table; }
+        let mut e = [0u8; 24];
+        if !read(tables.wrapping_add(i * 24), &mut e) {
+            break;
+        }
+        let table = u64::from_le_bytes(e[16..24].try_into().unwrap());
+        let guid = <[u8; 16]>::try_from(&e[..16]).unwrap();
+        let slot = if guid == SMBIOS3_TABLE_GUID {
+            &mut out.smbios3
+        } else if guid == SMBIOS_TABLE_GUID {
+            &mut out.smbios
+        } else if guid == narf_efi::tcg2::LINUX_EFI_TPM_EVENT_LOG_GUID.0 {
+            &mut out.tpm_log
+        } else if guid == narf_efi::tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0 {
+            &mut out.tpm_final_log
+        } else {
+            continue;
+        };
+        *slot = Some(table);
+    }
+    Some(out)
+}
+
+static mut EFI_CONFIG_TABLES: Option<EfiConfigTables> = None;
+
+/// Walk the handed-over system table's configuration table
+/// ([`efi_config_parse_tables`]) and record the result for
+/// [`efi_config_tables`]. Called from the per-arch `parse_raw`, after
+/// the handoff is stored and before `frame/`'s `SetVirtualAddressMap`.
+///
+/// # Safety
+/// Single-threaded boot path: no reader may run concurrently.
+pub(crate) unsafe fn record_efi_config_tables(read: &dyn Fn(u64, &mut [u8]) -> bool) {
+    let tables = firmware_handoff()
+        .efi_system_table
+        .and_then(|systab| efi_config_parse_tables(systab, read));
+    // SAFETY: caller contract — single writer before any reader.
+    unsafe { core::ptr::addr_of_mut!(EFI_CONFIG_TABLES).write(tables) };
+}
+
+/// `efi_enabled(EFI_CONFIG_TABLES)` and the entries
+/// `efi_config_parse_tables` recorded at handoff. `None` before
+/// `parse_raw` runs, on a non-EFI boot, and when the system table
+/// could not be read.
+pub fn efi_config_tables() -> Option<EfiConfigTables> {
+    // SAFETY: written once in `parse_raw` before any other CPU or task
+    // runs; every later access is a read of a `Copy` value.
+    unsafe { core::ptr::addr_of!(EFI_CONFIG_TABLES).read() }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -336,14 +412,14 @@ mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn smoke_firmware_tcg2_log_tables_found() -> TestResult {
+    fn smoke_firmware_config_tables_tpm_found() -> TestResult {
         // Fake physical memory: system table at 0x1000, config
         // table at 0x2000 with three entries.
         let mut mem = [0u8; 0x3000];
         mem[0x1000..0x1008].copy_from_slice(&EFI_SYSTEM_TABLE_SIGNATURE.to_le_bytes());
         mem[0x1000 + 104..0x1000 + 112].copy_from_slice(&3u64.to_le_bytes());
         mem[0x1000 + 112..0x1000 + 120].copy_from_slice(&0x2000u64.to_le_bytes());
-        // Entry 0: an unrelated GUID (SMBIOS3) — must be skipped.
+        // Entry 0: SMBIOS3.
         let smbios3: [u8; 16] = [
             0x44, 0x15, 0xfd, 0xf2, 0x94, 0x97, 0x2c, 0x4a, 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20,
             0xe3, 0x94,
@@ -367,12 +443,14 @@ mod tests {
             out.copy_from_slice(&mem[start..end]);
             true
         };
-        let tables = tcg2_log_tables(0x1000, &read);
-        if tables.main_log != Some(0x4000) {
-            return TestResult::Fail("main log table not found");
-        }
-        if tables.final_events != Some(0x3000) {
-            return TestResult::Fail("final-events table not found");
+        let want = EfiConfigTables {
+            smbios3: Some(0x5000),
+            tpm_log: Some(0x4000),
+            tpm_final_log: Some(0x3000),
+            ..EfiConfigTables::default()
+        };
+        if efi_config_parse_tables(0x1000, &read) != Some(want) {
+            return TestResult::Fail("efi.tpm_log / efi.tpm_final_log not recorded");
         }
         // An unknown GUID matches nothing.
         if find_efi_config_table(0x1000, &[0xAAu8; 16], &read).is_some() {
@@ -380,9 +458,9 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("boot/firmware", smoke_firmware_tcg2_log_tables_found);
+    kernel_test_in!("boot/firmware", smoke_firmware_config_tables_tpm_found);
 
-    fn smoke_firmware_tcg2_log_tables_absent() -> TestResult {
+    fn smoke_firmware_config_tables_absent() -> TestResult {
         let mem = [0u8; 0x3000];
         let read = |phys: u64, out: &mut [u8]| -> bool {
             let start = phys as usize;
@@ -395,17 +473,31 @@ mod tests {
             out.copy_from_slice(&mem[start..end]);
             true
         };
-        // All-zero memory: no "IBI SYST" signature.
-        if tcg2_log_tables(0x1000, &read) != Tcg2LogTables::default() {
+        // All-zero memory: no "IBI SYST" signature, EFI not enabled.
+        if efi_config_parse_tables(0x1000, &read).is_some() {
             return TestResult::Fail("zeroed memory yielded tables");
         }
         // Unreadable system table.
-        if tcg2_log_tables(0x9000, &read) != Tcg2LogTables::default() {
+        if efi_config_parse_tables(0x9000, &read).is_some() {
             return TestResult::Fail("unreadable systab yielded tables");
         }
         TestResult::Pass
     }
-    kernel_test_in!("boot/firmware", smoke_firmware_tcg2_log_tables_absent);
+    kernel_test_in!("boot/firmware", smoke_firmware_config_tables_absent);
+
+    /// `parse_raw` records the configuration table of the system table
+    /// it was handed (before `SetVirtualAddressMap`), so consumers that
+    /// run later never walk it themselves.
+    fn smoke_firmware_efi_config_tables_recorded() -> TestResult {
+        if firmware_handoff().efi_system_table.is_none() {
+            return TestResult::Skip("not an EFI boot");
+        }
+        if efi_config_tables().is_none() {
+            return TestResult::Fail("parse_raw must record the EFI configuration table");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/firmware", smoke_firmware_efi_config_tables_recorded);
 
     fn smoke_firmware_efi_memory_map_store_and_read() -> TestResult {
         // On a real boot parse_raw already stored the firmware map;

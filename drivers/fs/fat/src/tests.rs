@@ -2354,6 +2354,175 @@ fn smoke_fat_single_partial_sector_write() -> TestResult {
 }
 kernel_test_in!("drivers/fs/fat", smoke_fat_single_partial_sector_write);
 
+// ── readdir positions (Linux `fat_readdir`) ─────────────────────────
+
+/// Read `dir` from `DIR_POS_FIRST` in `batch`-entry `readdir_async` calls,
+/// unlinking every entry a call returns before the next one — what `rm -r`
+/// does through `getdents64`. Returns the names unlinked; a FAT
+/// subdirectory's own `.` and `..` are passed over.
+fn fat_unlink_while_reading(
+    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    batch: usize,
+) -> Result<alloc::vec::Vec<alloc::string::String>, &'static str> {
+    let mut pos = narf_filesystem::DIR_POS_FIRST;
+    let mut removed = alloc::vec::Vec::new();
+    for _ in 0..1024 {
+        let entries = match poll_once(dir.readdir_async(pos, batch)) {
+            Some(Ok(entries)) => entries,
+            _ => return Err("readdir_async failed"),
+        };
+        if entries.is_empty() {
+            return Ok(removed);
+        }
+        for entry in entries {
+            if entry.next % 32 != 0 {
+                return Err("a FAT readdir position is not a slot offset");
+            }
+            pos = entry.next;
+            if entry.name == "." || entry.name == ".." {
+                continue;
+            }
+            if !matches!(poll_once(dir.unlink(&entry.name)), Some(Ok(()))) {
+                return Err("unlinking a listed name failed");
+            }
+            removed.push(entry.name);
+        }
+    }
+    Err("readdir_async never reached the end of the directory")
+}
+
+/// `fat_readdir` positions are the byte offset after each entry's short
+/// slot. Unlinking only marks an entry's slots deleted, so names unlinked
+/// between two reads never move the ones not yet read: emptying a
+/// subdirectory of long names (an LFN run of three slots each, spanning a
+/// cluster chain) a batch at a time returns every name once, and so does
+/// the fixed FAT12 root. Positions counted from the start of the listing —
+/// what the VFS used before — skipped one name per name already unlinked.
+fn smoke_fat_readdir_positions_survive_unlinks() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    let device = RamBlockDevice::from_image(512, build_fat12_image(256, &[]));
+    let volume = match poll_once(FatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let root = volume.root();
+    let sub = match poll_once(root.mkdir("SUB")) {
+        Some(Ok(sub)) => sub,
+        _ => return TestResult::Fail("mkdir SUB failed"),
+    };
+    let mut created = alloc::vec::Vec::new();
+    for i in 0..30 {
+        let name = alloc::format!("long name number {i:02}.txt");
+        if !matches!(poll_once(sub.create(&name)), Some(Ok(_))) {
+            return TestResult::Fail("create of a long name failed");
+        }
+        created.push(name);
+    }
+    // An unaligned position is not an entry boundary: Linux's ENOENT.
+    if !matches!(
+        poll_once(sub.readdir_async(33, 4)),
+        Some(Err(FsError::NotFound))
+    ) {
+        return TestResult::Fail("an unaligned FAT position did not fail with NotFound");
+    }
+    let mut removed = match fat_unlink_while_reading(&sub, 4) {
+        Ok(removed) => removed,
+        Err(why) => return TestResult::Fail(why),
+    };
+    created.sort_unstable();
+    removed.sort_unstable();
+    if removed != created {
+        return TestResult::Fail("emptying a subdirectory a batch at a time skipped names");
+    }
+    if !matches!(poll_once(root.rmdir("SUB")), Some(Ok(()))) {
+        return TestResult::Fail("rmdir of the emptied subdirectory failed");
+    }
+
+    // The fixed root: sixteen slots, no `.` or `..` on disk.
+    let mut created = alloc::vec::Vec::new();
+    for i in 0..12 {
+        let name = alloc::format!("F{i:02}.TXT");
+        if !matches!(poll_once(root.create(&name)), Some(Ok(_))) {
+            return TestResult::Fail("create in the FAT12 root failed");
+        }
+        created.push(name);
+    }
+    let mut removed = match fat_unlink_while_reading(&root, 3) {
+        Ok(removed) => removed,
+        Err(why) => return TestResult::Fail(why),
+    };
+    removed.sort_unstable();
+    if removed != created {
+        return TestResult::Fail("emptying the FAT12 root a batch at a time skipped names");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat/readdir",
+    smoke_fat_readdir_positions_survive_unlinks
+);
+
+/// `telldir`/`seekdir` on FAT: an entry's `next` resumes at the entry after
+/// it even after names before it were unlinked.
+fn smoke_fat_readdir_seek_after_unlinks() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::FatVolume;
+
+    let device = RamBlockDevice::from_image(512, build_fat12_image(256, &[]));
+    let volume = match poll_once(FatVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let sub = match poll_once(volume.root().mkdir("SUB")) {
+        Some(Ok(sub)) => sub,
+        _ => return TestResult::Fail("mkdir SUB failed"),
+    };
+    for i in 0..20 {
+        let name = alloc::format!("entry with a long name {i:02}");
+        if !matches!(poll_once(sub.create(&name)), Some(Ok(_))) {
+            return TestResult::Fail("create failed");
+        }
+    }
+    let all = match poll_once(sub.readdir_async(narf_filesystem::DIR_POS_FIRST, 64)) {
+        Some(Ok(all)) => all,
+        _ => return TestResult::Fail("readdir_async failed"),
+    };
+    // `.`, `..` and the twenty names.
+    if all.len() != 22 {
+        return TestResult::Fail("the subdirectory did not list its dots and twenty names");
+    }
+    let mark = 11;
+    for entry in all[2..mark].iter().step_by(2) {
+        if !matches!(poll_once(sub.unlink(&entry.name)), Some(Ok(()))) {
+            return TestResult::Fail("unlink failed");
+        }
+    }
+    let resumed = match poll_once(sub.readdir_async(all[mark].next, 64)) {
+        Some(Ok(resumed)) => resumed,
+        _ => return TestResult::Fail("readdir_async at a telldir position failed"),
+    };
+    let names: alloc::vec::Vec<&str> = resumed.iter().map(|e| e.name.as_str()).collect();
+    let expected: alloc::vec::Vec<&str> = all[mark + 1..].iter().map(|e| e.name.as_str()).collect();
+    if names != expected {
+        return TestResult::Fail(
+            "seeking to an entry's position after unlinks lost or repeated names",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/fat/readdir",
+    smoke_fat_readdir_seek_after_unlinks
+);
+
 // ── Device-request reproducers (Linux FAT I/O parity) ───────────────
 
 #[path = "tests_io.rs"]

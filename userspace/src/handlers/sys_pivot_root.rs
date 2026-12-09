@@ -153,30 +153,44 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
             alloc::string::String::from(path)
         }
     };
+    // `new.mnt`, the mount the new root is: taken before the old root is
+    // attached, which for `pivot_root(".", ".")` stacks it on that path.
+    let new_root_active = mount_active_at(task, &new_root_resolved);
     let _ = current_attach_old_root(
         &trim(&prior_root),
         &trim(&new_root_resolved),
         &trim(&put_old_resolved),
     );
     // Install the new root.
-    set_root_dir(task, new_root_resolved.clone());
+    set_fs_root(task, new_root_resolved.clone(), new_root_active.clone());
     // The cwd directory is physically unchanged, but the root moved — recompute
     // the cwd in the NEW root's frame. Without this, a following relative
     // resolution (systemd's `umount2(".", MNT_DETACH)` / `mount(".", "/",
     // MS_MOVE)` right after `pivot_root(".", ".")`) re-applies the new chroot
     // prefix on top of the still-old cwd, yielding a doubly-prefixed path that
-    // matches no mount → ENOENT → 226/EXIT_NAMESPACE. A cwd at or above the new
-    // root clamps to "/".
-    let new_cwd = if cwd_host == new_root_resolved {
-        alloc::string::String::from("/")
-    } else if let Some(rest) = cwd_host
-        .strip_prefix(new_root_resolved.as_str())
-        .filter(|r| r.starts_with('/'))
-    {
-        alloc::string::String::from(rest)
-    } else {
-        alloc::string::String::from("/")
-    };
+    // matches no mount → ENOENT → 226/EXIT_NAMESPACE. A cwd at the old root
+    // moves to the new one; any other is where the new root sees it, under
+    // put_old if it is in the old tree.
+    let new_cwd = pivot_cwd(
+        &cwd_host,
+        &prior_root,
+        &new_root_resolved,
+        &put_old_resolved,
+    );
     set_cwd(task, &new_cwd);
+    // `chroot_fs_refs`: a cwd at the old root moves onto the new root's
+    // mount; any other keeps the mount it is on.
+    if cwd_host.trim_end_matches('/') == prior_root.trim_end_matches('/') {
+        set_fs_pwd_mount(task, new_root_active.clone());
+    }
+    // And for every other task of the namespace: one whose root or cwd is
+    // the old root moves to the new one.
+    chroot_fs_refs(
+        task,
+        &prior_root,
+        &new_root_resolved,
+        &put_old_resolved,
+        new_root_active,
+    );
     ctx.set_return(SyscallReturn::ok(0));
 }

@@ -2667,3 +2667,55 @@ kernel_test_in!(
     "filesystem/pty",
     smoke_pty_clearing_ixon_restarts_stopped_output
 );
+
+// ── readdir positions ─────────────────────────────────────────────────────────
+
+/// A `/dev/pts` entry's position is its inode number, so ptys closed after
+/// a read listed them (a terminal multiplexer closing sessions while
+/// `ls /dev/pts` runs) do not hide the ones still open from the next read.
+fn smoke_devpts_readdir_survives_close_of_listed_ptys() -> TestResult {
+    const PTYS: usize = 12;
+    __reset_for_test();
+    let fsi = crate::devfs_pty::boot_devpts();
+    let mut open: alloc::vec::Vec<Arc<crate::devfs_pty::Pty>> = alloc::vec::Vec::new();
+    for _ in 0..PTYS {
+        match crate::devfs_pty::ptmx_open(&fsi) {
+            Ok(pty) => open.push(pty),
+            Err(_) => return TestResult::Fail("opening a pty failed"),
+        }
+    }
+    let dir = DevPts::boot();
+    let mut listed = alloc::vec::Vec::new();
+    let mut pos = crate::DIR_POS_FIRST;
+    for _ in 0..PTYS * 2 {
+        let batch = match poll_once(dir.readdir_async(pos, 3)) {
+            Some(Ok(batch)) => batch,
+            _ => return TestResult::Fail("readdir_async failed"),
+        };
+        let Some(last) = batch.last() else {
+            break;
+        };
+        pos = last.next;
+        for entry in batch {
+            // Close each pty as soon as a read has listed it.
+            if let Ok(index) = entry.name.parse::<u32>() {
+                for pty in open.iter().filter(|pty| pty.index == index) {
+                    crate::devfs_pty::ptmx_close(pty);
+                }
+            }
+            listed.push(entry.name);
+        }
+    }
+    drop(open);
+    __reset_for_test();
+    let mut expected = alloc::vec![alloc::string::String::from("ptmx")];
+    expected.extend((0..PTYS).map(|index| alloc::format!("{index}")));
+    if listed != expected {
+        return TestResult::Fail("a read skipped or repeated a pty after listed ones closed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pty/readdir",
+    smoke_devpts_readdir_survives_close_of_listed_ptys
+);

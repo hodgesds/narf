@@ -569,8 +569,9 @@ create the file. The panic handler does not enter filesystem transactions.
 
 `all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>>` lists every
 filesystem mounted in the initial table or in any live private mount
-namespace, one per superblock (`backing_identity`; directory-rooted mounts
-win over file-rooted ones). `sync_all::sync_all() -> impl Future<Output =
+namespace, and every superblock a lazy unmount detached while files on it
+are still open (§3.5.2), one per superblock (`backing_identity`;
+directory-rooted mounts win over file-rooted ones). `sync_all::sync_all() -> impl Future<Output =
 SyncReport>` is Linux `ksys_sync`: `syncfs` each of them, then
 `flush_block_devices()` — one flush per disk that has an entry the
 `narf.disks` policy lets write (a read-only disk received no write from this
@@ -832,6 +833,10 @@ pub trait DirOps {
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
     fn read_with_options<'a>(&'a self, offset: u64, buf: &'a mut [u8], options: ReadOptions) -> FsFuture<'a, usize>;
+    fn sync_io(&self) -> bool;                                    // default false
+    fn read_now(&self, buf: &mut [u8]) -> Result<usize, FsError>; // only when sync_io()
+    fn write_now(&self, buf: &[u8]) -> Result<usize, FsError>;    // only when sync_io()
+    fn arm_write_now(&self, id: u64, buf: &[u8], waker: &Waker) -> Option<Poll<u32>>; // default None
     fn ioctl_user(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> FsFuture<'_, u64>;
     fn has_flush(&self) -> bool;
     fn anon_name(&self) -> Option<&'static str>; // anon_inodefs name, e.g. "[eventfd]"
@@ -1084,6 +1089,30 @@ process-local numeric fd.
 `/proc/<pid>/status` renders through a fallible formatter and returns
 `FsError::OutOfMemory` if its snapshot cannot grow under memory pressure;
 diagnostic reads must not invoke the kernel allocation-failure handler.
+After `Seccomp_filters:` it carries the rest of Linux's `task_seccomp`
+(`fs/proc/array.c`): `Speculation_Store_Bypass:` and
+`SpeculationIndirectBranch:`. `ProcTaskInfo::spec_store_bypass` and
+`ProcTaskInfo::spec_indirect_branch` hold what Linux's
+`arch_prctl_spec_ctrl_get(task, PR_SPEC_STORE_BYPASS)` and
+`(task, PR_SPEC_INDIRECT_BRANCH)` return for the task, a `PR_SPEC_*` mask
+or a negative errno, and `procfs/spec_status.rs` renders them with Linux's
+text:
+
+| value | `Speculation_Store_Bypass:` | `SpeculationIndirectBranch:` |
+|---|---|---|
+| `-EINVAL` | `unknown` | `unsupported` |
+| `PR_SPEC_NOT_AFFECTED` | `not vulnerable` | `not affected` |
+| `PR_SPEC_PRCTL \| PR_SPEC_FORCE_DISABLE` | `thread force mitigated` | `conditional force disabled` |
+| `PR_SPEC_PRCTL \| PR_SPEC_DISABLE` | `thread mitigated` | `conditional disabled` |
+| `PR_SPEC_PRCTL \| PR_SPEC_ENABLE` | `thread vulnerable` | `conditional enabled` |
+| `PR_SPEC_ENABLE` | `vulnerable` | `always enabled` |
+| `PR_SPEC_DISABLE` | `globally mitigated` | `always disabled` |
+| anything else | `vulnerable` | `unknown` |
+
+`PR_SPEC_PRCTL | PR_SPEC_DISABLE_NOEXEC` is "anything else", as on Linux.
+The state is per thread: `ThreadStat` carries the same two fields, and
+`/proc/<pid>/task/<tid>/status` and `/proc/<tid>/status` report the
+thread's own.
 `open_instance_checked` runs after open permission checks, accepts whether
 write access was requested, and can reject the open. It defaults to calling
 `open_instance`; `O_PATH` bypasses per-open setup. Procfs map nodes use it to
@@ -1214,6 +1243,27 @@ synchronous, allocation-free, no-await relocation contract is unchanged.
 `DmaResv::generation` counts fence additions without allocating or
 sampling driver fences, so a caller that saw no unsignalled fence can later
 prove none was added.
+
+`FileOps::sync_io()` marks an object whose small reads and writes are plain
+calls, as every Linux `file_operations` entry is (`eventfd_read`,
+`eventfd_write`, fs/eventfd.c). `read(2)` and `write(2)` then call
+`read_now` / `write_now` with a buffer on the handler's stack, at most
+`SYNC_IO_MAX` (64) bytes, instead of staging the bytes in a `Vec` and
+polling the boxed future `read` / `write` return. An object may opt in only
+if a transfer never waits for I/O, never moves more than `SYNC_IO_MAX`
+bytes however long the caller's buffer is, and has nothing the VFS applies
+around file data: no position, no size limit, no inode flags, no change
+notification. `WouldBlock` from either call means the caller has to wait,
+and it then waits as it does for `read` / `write`. `read` and `write`
+remain the entry for every other caller and must give the same result.
+A caller that has to wait for `write_now` queues itself with
+`arm_write_now(id, buf, waker)`: `Ready` means try again, `Pending` means
+it is queued until `disarm_readiness(id)`. `None`, the default, means
+waiting for `POLL_OUT` is equivalent. The eventfd overrides it, because a
+counter below its limit is writable for poll while a large enough value
+still does not fit (Linux `eventfd_write` sleeps on
+`ULLONG_MAX - count > ucnt`, and every read wakes it).
+The eventfd is the one implementor.
 
 `FileOps::anon_name()` names an `anon_inodefs` file as Linux's
 `anon_inode_getfile(name, ...)` does (`[eventfd]`, `[timerfd]`, `[eventpoll]`,
@@ -1659,6 +1709,101 @@ nothing. Both readdir surfaces (`getdents64` and the NARF-native
 `listdir`) apply the fallback for an async `Unsupported`, so they
 agree entry for entry.
 
+#### 3.4.1 Directory positions (`getdents64`, `telldir`, `seekdir`)
+
+```rust
+pub const DIR_POS_DOT: u64 = 0;
+pub const DIR_POS_DOTDOT: u64 = 1;
+pub const DIR_POS_FIRST: u64 = 2;
+pub const DIR_POS_MAX: u64 = i64::MAX as u64;
+
+pub struct ReaddirEntry { pub name: String, pub file_type: FileType, pub next: u64 }
+
+pub trait DirOps {
+    // `->iterate_shared` from directory position `pos` (>= DIR_POS_FIRST):
+    // up to `max` entries, each with the position that resumes after it.
+    fn readdir_async(&self, pos: u64, max: usize) -> FsFuture<'_, Vec<ReaddirEntry>>;
+    // The same for an open directory whose per-open state is `stream`
+    // (`file->private_data`); default: `readdir_async`.
+    fn readdir_stream_async<'a>(&'a self, stream: &'a DirStream, pos: u64, max: usize)
+        -> FsFuture<'a, Vec<ReaddirEntry>>;
+}
+pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(dir: &D, pos: u64, max: usize)
+    -> Result<Vec<ReaddirEntry>, FsError>;
+
+// Per-open directory state, one per open file description.
+#[derive(Clone, Default)]
+pub struct DirStream { /* Arc<lock<Option<Arc<dyn Any + Send + Sync>>>> */ }
+impl DirStream {
+    pub fn new() -> Self;
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>>;
+    pub fn set<T: Any + Send + Sync>(&self, state: Option<Arc<T>>);
+}
+
+// kernfs (sysfs, cgroupfs, resctrl) positions.
+pub const KERNFS_DIR_POS_END: u64 = i32::MAX as u64;
+pub fn kernfs_name_hash(name: &str) -> u64;
+pub fn readdir_by_name_hash(entries: Vec<(String, FileType)>, pos: u64, max: usize)
+    -> Vec<ReaddirEntry>;
+```
+
+A directory description's file position is Linux's `dir_context::pos`: a
+cookie of the filesystem's own. `getdents64` emits `.` and `..` at
+`DIR_POS_DOT` and `DIR_POS_DOTDOT` (`dir_emit_dots`), calls
+`readdir_stream_async` with the description's `DirStream` at the position
+(at least `DIR_POS_FIRST`), reports every
+record's `next` as its `d_off`, and stores the `next` of the last record it
+copied. A `.` or `..` a filesystem lists itself (ext2, FAT and MINIX
+subdirectories hold them on disk) is passed over. The position is read,
+used and stored under the description's position lock (`fdget_pos`).
+`lseek(SEEK_SET)` to any `d_off` (`seekdir` to a `telldir` value) resumes
+right after the entry that reported it.
+
+Positions are stable across changes to the directory: unlinking a name
+never moves another name's position, so a reader that unlinks what each
+call returns (`rm -r`, `find -delete`) sees every remaining name once.
+
+| Filesystem | Position | Linux |
+| --- | --- | --- |
+| btrfs | `DIR_INDEX` key offset; `next` = index + 1; `INT_MAX` (`LLONG_MAX` past it) after the last; a new name's index comes from a per-directory count that only grows while mounted, so a removed index is not reissued | `btrfs_real_readdir`, `btrfs_set_inode_index` |
+| tmpfs / ramfs (MemFs) | per-name offset in `3..S32_MAX`, given at link time cyclically, newest first; `S32_MAX` is the end; a rename to a new name takes a new offset, over a name that name's, an exchange keeps both | `simple_offset`, `offset_readdir` |
+| ext2 / ext3 / ext4 | byte offset of the record; a stale offset resumes at the next record boundary of its block | `ext2_readdir`, `ext4_readdir` (linear) |
+| ext4 HTREE directories | `hash2pos` of the name's hash, `(major >> 1) << 32 \| minor`, in hash order; `EXT4_HTREE_EOF_32BIT << 32` after the last | `ext4_dx_readdir` |
+| FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
+| MINIX | slot offset, rounded up to a slot | `minix_readdir` |
+| procfs root | fixed entries from 2, `self`/`thread-self` at 256/257, process `n` at `258 + n` | `proc_root_readdir`, `proc_pid_readdir` |
+| procfs `<pid>/fd`, `<pid>/fdinfo` | fd `n` at `n + 2`; a read resumes at the lowest open fd at or above the position | `proc_readfd_common` |
+| procfs `<pid>/task` | the group leader at 2, thread `t` at `t + 3` | `proc_task_readdir` (ordinal, resumed by the tid in `private_data`) |
+| sysfs, cgroupfs, resctrl (kernfs) | `kernfs_name_hash` of the name; entries in (hash, name) order; `INT_MAX` after the last | `kernfs_fop_readdir` |
+| overlayfs | ordinal in the merged listing the open took at its first read or last rewind to `DIR_POS_FIRST`, kept in its `DirStream`; names removed later are still listed, names added later are not, until a rewind | `ovl_iterate` (`ovl_dir_cache`) |
+| devpts | inode number: `ptmx` at 2, pty `n` at `n + 3` | `dcache_readdir` (cursor dentry) |
+| FUSE | the server's offset + 2: the position less 2 is sent as `fuse_read_in::offset`, an entry's `next` is its `fuse_dirent::off` + 2; one FUSE_OPENDIR handle per open, kept in its `DirStream` and released (FUSE_RELEASEDIR) when the description goes | `fuse_readdir` (uncached) |
+| procfs per-pid fixed tables, registry directories, others | ordinal from `DIR_POS_FIRST` (`readdir_by_ordinal`, the default) | `proc_pident_readdir`, `proc_readdir_de` (both ordinal); `dcache_readdir` cursor |
+
+Positions at or above `DIR_POS_MAX - 2^16` belong to the VFS: after the
+filesystem's last entry `getdents64` lists the child mounts the filesystem
+does not itself list there (a mount over a listed name only gives that
+entry the mount's type). A filesystem's own positions stay below that range.
+The NARF-native `listdir` keeps an ordinal cursor (`enumerate_async`).
+
+Known differences: ext4 HTREE names whose 63-bit positions are equal are
+returned again by a read resumed between them (Linux keeps the rest of the
+chain in the open file), and a one-block unindexed directory on a
+`dir_index` volume is read linearly, as NARF never indexes it later
+(`make_indexed_dir`); btrfs does not snapshot the directory's last index at open
+(`btrfs_opendir`'s `last_index`), so a name renamed within a directory
+during a listing can be listed again under its new index; kernfs
+directories do not keep the node a read stopped at (`file->private_data`),
+so a read resumed inside a group of names with one 31-bit hash starts that
+group again (names repeat, none are skipped); the FUSE handle is opened at
+the first read, not at `open(2)`; a FUSE cookie within 2^16 + 2 of
+`LLONG_MAX` falls in the VFS's mount range; 9p (9P2000, whose only
+transport is the in-kernel loopback) still reads a fresh fid and lists by
+ordinal, where `v9fs_dir_readdir` reads the open's fid at byte offsets; and
+directories still on the ordinal default whose entry set changes (debugfs,
+securityfs, mqueuefs, exFAT, UDF) shift positions when an entry before the
+reader's is removed. The NARF-native `listdir` keeps its ordinal cursor.
+
 ### 3.5 Mount
 
 ```rust
@@ -1806,6 +1951,10 @@ is its root from one routing snapshot, in either a registry or namespace.
 Open descriptions can retain that identity without querying a later mount
 that covers the same spelling.
 
+`mount_reference_at(path) -> Option<(u64, bool, Arc<SuperActive>)>` is
+`mount_identity_at` plus an active reference on the covering mount's
+superblock (§3.5.2), which an open file description holds.
+
 Every attachment receives a nonzero mount ID, and `mount_id_at` reports the
 newest visible mount so Linux `name_to_handle_at(2)` can expose mount identity.
 Open file descriptions retain the mount ID visible at open time, including for
@@ -1858,8 +2007,20 @@ On x86, `/sys/devices/system/cpu/vulnerabilities/` publishes the Linux
 read-only vulnerability attributes. For `spectre_v2` and
 `spec_store_bypass`, each read samples the online CPU mask and the controls
 verified by the most recent per-CPU policy transition. A common verified
-AutoIBRS configuration reports the mechanism, STIBP and IBPB policy. A common
-verified SSBD setting reports disabled speculative store bypass. Other outcomes
+AutoIBRS configuration reports the mechanism, STIBP and IBPB policy.
+Where `mitigations=` deselected the kernel mitigation and the CPUs run
+without it, `spectre_v2` reads Linux's
+`Vulnerable; IBPB: disabled; STIBP: disabled` (or `STIBP: always-on` while
+STIBP is still selected), and `Not affected` on a CPU without the flaw; a
+deselected STIBP reads `STIBP: disabled` rather than `unverified`.
+`spec_store_bypass` carries Linux's `ssb_strings[]` for the system's
+Speculative Store Bypass mode (`arch/specification/cpu-security.md`):
+`Not affected` on a CPU without the flaw, `Vulnerable` when nothing mitigates
+it, `Mitigation: Speculative Store Bypass disabled` when SSBD is verified in
+every online CPU's baseline, and
+`Mitigation: Speculative Store Bypass disabled via prctl` (the default) or
+`... via prctl and seccomp` when every online CPU's task switch is verified
+and armed. Other outcomes
 describe the known state or report unknown, including mixed or unverified
 online CPUs. The remaining attributes report `Not affected` only when
 the per-CPU telemetry snapshots establish hardware immunity across every
@@ -2001,6 +2162,54 @@ Classic `MS_MOVE` moves the topmost source mount, with every mount attached
 below it, to the target without changing their filesystem objects
 (`do_move_mount`); the moved tree is the newest attachment there, on top of
 what the target had.
+
+#### 3.5.2 Superblock lifetime and unmount sync
+
+```rust
+pub struct SuperActive; // one per superblock, shared through Arc
+pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError>;
+pub async fn flush_deactivations();
+```
+
+`SuperActive` is Linux's `super_block::s_active`: one per superblock
+(`FsInstance::backing_identity`), its `Arc` count the active references.
+Every `Mount` holds one — a bind, a namespace's copy and `pivot_root`'s
+reattachment share the source's — and so does every open file description
+opened by path through a mount (`file->f_path.mnt`), taken with
+`mount_reference_at` when the open records its name. The `struct path`
+references a task keeps are references too (userspace spec): its root and
+cwd (`fs->root`, `fs->pwd`), every file mapping made by `mmap(2)`
+(`vma->vm_file`, shared by the mapping's splits, moves and fork copies) and
+its executable (`mm->exe_file`).
+
+When the last reference goes the superblock is shut down: `sync_filesystem`
+(`syncfs` through the root; nothing for a superblock whose `sb_flags` say
+read-only, as Linux returns early for `sb_rdonly`), then the release of the
+mount's module pins (`put_filesystem` after `kill_sb`). Errors are ignored,
+as `generic_shutdown_super` ignores them.
+
+- `VfsRegistry::unmount` and `MountNamespace::unmount` remove the mount under
+  the table lock, release it, and when theirs was the last reference run the
+  shutdown before returning — `umount(2)`'s `cleanup_mnt` task work. An
+  unmount that leaves another mount of the superblock syncs nothing.
+- Any other last reference — the final close of a file on a lazily detached
+  (`MNT_DETACH`) mount, the last task leaving it as root or cwd, the
+  `munmap` of its last mapping, the exit or exec of the last program run
+  from it, a private namespace torn down with its last task — is
+  dropped by a destructor, which queues the shutdown for a kernel worker task
+  (`delayed_mntput`). `flush_deactivations` runs the queued ones on the
+  caller and waits for any the worker is running.
+- A remount (`mount(MS_REMOUNT)`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) runs
+  `sync_filesystem` before the filesystem's reconfigure, as every Linux disk
+  filesystem's `->reconfigure` does.
+
+Every file mapping is one: those `mmap(2)` makes, the private copies
+`MAP_POPULATE` and `MAP_LOCKED` read at once (which keep their file-owner
+row, as Linux keeps `vm_file`), and the segments of the ELF interpreter the
+exec loader maps; the program's own segments are covered by `mm->exe_file`.
+A task's root and cwd are kept as paths, so after `MNT_DETACH` the
+reference keeps the superblock active but a walk from them no longer
+reaches the detached mount (§10).
 
 ### 3.6 Filesystem driver interface
 
@@ -3294,6 +3503,12 @@ in `drivers/platform/specification/firmware-attributes.md`.
   so callers can seek past them without re-reading. The FS core
   never releases a `FileCap`'s backing inode ref until all in-flight
   submissions against it have drained terminal completions.
+- **A superblock is synced when its last active reference goes**
+  (§3.5.2): the last unmount syncs it before returning, a lazily detached
+  one when its last open file closes, never one marked read-only.
+- **Directory positions are the filesystem's cookies** (§3.4.1). A
+  directory's file position is the `next` of the last entry returned,
+  never an entry count; unlinking a name moves no other name's position.
 
 ## 5. Architecture notes
 
@@ -3464,4 +3679,30 @@ process if not needed (production hardening).
 
 ## 10. Open questions
 
-(none — all v0.1 questions resolved in §8)
+(All v0.1 questions are resolved in §8.)
+
+### 10.1 A task's root and cwd as `struct path`
+
+A task's root and cwd are kept as path strings (`ROOT_DIR_TABLE`,
+`CWD_TABLE`, keyed by fs_struct), each with a reference on the
+superblock of the mount it was taken on (§3.5.2). Linux keeps them as
+`struct path`, a mount and a dentry, and resolution starts from those
+objects, not from a string looked up again in the mount table. The
+differences that follow:
+
+- After `umount2(MNT_DETACH)` the reference keeps the superblock active,
+  but a walk from a root or cwd on the detached mount resolves its path in
+  the live table and no longer reaches the detached tree, where Linux
+  keeps walking it.
+- A root or cwd whose path is later covered by another mount, or moved
+  with `MS_MOVE`, follows the path, not the mount and directory it was
+  taken on.
+- A cwd outside the task's root cannot be expressed: Linux's `chroot(2)`
+  without a `chdir` leaves one, and `pivot_root` leaves a task's cwd at the
+  old root where it is when the new root falls outside that task's root,
+  where Linux moves it.
+
+Closing them means resolving from a (mount, directory) pair held by the
+fs_struct, which changes the path walk's starting point for every
+syscall that takes a relative path or `AT_FDCWD`. That redesign is
+deferred.

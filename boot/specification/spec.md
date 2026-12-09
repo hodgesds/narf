@@ -125,18 +125,56 @@ pub fn x86_64::firmware_memory_map() -> impl Iterator<Item = FirmwareMapEntry>;
 // CONFIG_FIRMWARE_MEMMAP populator either). Empty before parse_raw.
 pub fn aarch64::usable_memory_map() -> impl Iterator<Item = MemRegion>;
 
-// EFI configuration-table lookup for the firmware TPM event logs
-// (#1071). The table walk is generic over the GUID; the TCG2
-// pair is surfaced together:
-pub struct Tcg2LogTables {
-    pub main_log: Option<u64>,     // LINUX_EFI_TPM_EVENT_LOG_GUID
-    pub final_events: Option<u64>, // EFI_TCG2_FINAL_EVENTS_TABLE_GUID
+// efi_systab_init's signature check + efi_config_parse_tables, run by
+// parse_raw on the handed-over system table before SetVirtualAddressMap
+// and recorded for later consumers (Linux `struct efi`). None = not an
+// EFI boot / unreadable system table; a None field = no such entry.
+pub const SMBIOS3_TABLE_GUID: [u8; 16];
+pub const SMBIOS_TABLE_GUID: [u8; 16];
+pub struct EfiConfigTables {
+    pub smbios3: Option<u64>,       // efi.smbios3
+    pub smbios: Option<u64>,        // efi.smbios
+    pub tpm_log: Option<u64>,       // efi.tpm_log (LINUX_EFI_TPM_EVENT_LOG_GUID)
+    pub tpm_final_log: Option<u64>, // efi.tpm_final_log (EFI_TCG2_FINAL_EVENTS_TABLE_GUID)
 }
+pub fn efi_config_parse_tables(efi_system_table: u64,
+                               read: &dyn Fn(u64, &mut [u8]) -> bool)
+    -> Option<EfiConfigTables>;
+pub fn efi_config_tables() -> Option<EfiConfigTables>;
+
+// One configuration-table entry by GUID (first match), for the
+// parse_raw lookups that keep a table (ESRT, BGRT, MAT):
 pub fn find_efi_config_table(efi_system_table: u64, guid: &[u8; 16],
                              read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<u64>;
-pub fn tcg2_log_tables(efi_system_table: u64,
-                       read: &dyn Fn(u64, &mut [u8]) -> bool) -> Tcg2LogTables;
+
+// narf_boot::tpm_eventlog — Linux efi_tpm_eventlog_init at handoff:
+// keep efi.tpm_log (sizeof(*log_tbl) + size) and, when the main log is
+// TCG2, efi.tpm_final_log (16-byte header + nr_events records sized by
+// the main log's Spec ID event) out of the page allocator. Nothing is
+// kept without a main log.
+pub const LINUX_EFI_TPM_EVENTLOG_SIZE: u64;       // 12
+pub const EFI_TCG2_FINAL_EVENTS_TABLE_SIZE: u64;  // 16
+pub struct FinalEventsLog { pub phys: u64, pub nr_events: u64,
+                            pub size: u64 }       // efi_tpm_final_log_size
+pub struct TpmEventLog { pub log: u64, pub log_size: u64,
+                         pub final_log: Option<FinalEventsLog> }
+impl TpmEventLog {
+    pub fn log_reservation(&self) -> Option<(u64, u64)>;   // page-rounded
+    pub fn final_reservation(&self) -> Option<(u64, u64)>;
+}
+pub enum Note { LogUnreadable { phys: u64 }, LogNotKept { phys: u64, size: u64 },
+                FinalAbsent, FinalInvalid, FinalUnreadable { phys: u64 },
+                FinalUnparsable, FinalNotKept { phys: u64, size: u64 } } // Display = Linux text
+pub fn init(tables: &EfiConfigTables, read: &dyn Fn(u64, &mut [u8]) -> bool)
+    -> (Option<TpmEventLog>, Option<Note>);
+pub fn handoff() -> Option<TpmEventLog>;         // what parse_raw kept
+pub fn note() -> Option<Note>;
 ```
+
+`frame::measure` ingests the firmware log from `tpm_eventlog::handoff()`
+as Linux's `tpm_read_log_efi` reads `efi.tpm_log`: the main log whole,
+then the final-events records past `final_events_preboot_size`, reading
+only the kept ranges. Without a kept main log nothing is ingested.
 
 Multiboot2 tag 13's payload is `u8 major, u8 minor, u8 reserved[6]`
 followed by the loader's copy of the entry-point structure (Limine:
@@ -194,6 +232,33 @@ size. The page-rounded image is kept out of usable RAM like the ESRT, and
 `accepted()` returns the table only when it was (or the image is empty),
 for `/sys/firmware/acpi/bgrt/`.
 
+```rust
+// narf_boot::memattr — EFI Memory Attributes Table at handoff
+// (Linux efi_config_parse_tables MEMATTR row + efi_memattr_init).
+pub struct MemAttr { pub phys: u64, pub size: u64 }    // efi_mem_attr_table, tbl_size
+impl MemAttr { pub fn reservation(&self) -> Option<(u64, u64)>; } // page-rounded
+pub enum Refused {
+    Unreadable { phys: u64 },                           // "Failed to map"
+    Rejected { phys: u64, version: u32, descriptor_size: u32,
+               entry_count: u32, error: narf_efi::memattr::TableError },
+    NotKept(MemAttr),                                   // no room to reserve
+}
+pub fn find(efi_system_table: u64, stride: usize,
+            read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Result<MemAttr, Refused>>;
+pub fn handoff() -> Option<Result<MemAttr, Refused>>;
+```
+
+With an EFI system table and memory map in the handoff, `parse_raw` looks the
+table up through the configuration table, applies `efi_memattr_init`'s header
+checks (version ≤ 2, descriptor size in [40, memory-map stride], at most 64k
+entries) and keeps the table's page-rounded range out of usable RAM, whatever
+its memory type (x86_64: a further copy of the map with the range split out
+as `Kernel`; aarch64: one more reservation). `handoff()` is `Ok` only for a
+table that was kept; `frame/`'s `efi_runtime` reads it from there when it maps
+the firmware window, and reports an `Err` as Linux's `efi_memattr_init` does.
+The table is optional: a refused table, or a map with no room, never fails the
+boot.
+
 **Handoff validation checks (binding):**
 
 1. Every retained memory-map region is non-empty, its end address does
@@ -239,6 +304,20 @@ from turning into a kernel-side memory-corruption primitive.
   critical section per `console/` §3.1. `boot/` is responsible for
   passing both the physical UART base and the kernel-virtual UART
   base to `memory/` as part of the MMU-bringup input.
+- **The EFI configuration table is walked by physical address only
+  before `SetVirtualAddressMap`.** The transition converts the system
+  table's `ConfigurationTable` pointer to its runtime virtual address
+  (EDK2 `RuntimeDriverSetVirtualAddressMap`; the entries' table
+  pointers stay physical). Linux reads the tables in `efi_init`, before
+  the transition; `parse_raw` does the same for the Memory Attributes
+  Table, the ESRT, the BGRT, the `efi_config_parse_tables` entries
+  (`efi_config_tables`) and the TPM event logs (`tpm_eventlog`), and
+  records what it found. A walk after
+  the transition must first map the pointer back through the final
+  memory map's runtime descriptors, as `/sys/firmware/efi` does. A table
+  that may live in RAM the allocator is given (`EfiBootServicesData`) is
+  kept out of the allocator by `parse_raw`, before `frame/` builds it
+  (Linux `efi_mem_reserve` / `memblock_reserve`).
 
 ## 5. Architecture notes
 
@@ -378,4 +457,14 @@ the kernel's register or struct layout.
 
 ## 10. Open questions
 
-(none — all v0.1 questions resolved in §8)
+- NARF's UEFI loader publishes `LINUX_EFI_TPM_EVENT_LOG_GUID` as
+  Linux's EFI stub does (`build/uefi-loader/src/tpm.rs`, a port of
+  `efi_retrieve_eventlog`: `GetEventLog`, a copy in ACPI-reclaim pool,
+  `final_events_preboot_size`), built by the same
+  `narf_efi::tcg2::LinuxEventLogPlan` the handoff's sizing shares. GRUB's
+  Multiboot2 path and Limine do not: with only the firmware's
+  final-events table there is no main log, so, as in Linux, no firmware
+  log is kept or ingested on those boots.
+- `EFI_CC_FINAL_EVENTS_TABLE_GUID` (Linux `CCFinalLog`, also
+  `efi.tpm_final_log`) is not recorded: its records carry
+  measurement-register indices, which the PCR shadow does not model.

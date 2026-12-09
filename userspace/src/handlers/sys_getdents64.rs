@@ -24,93 +24,71 @@ fn dirent_type(ftype: narf_filesystem::FileType) -> u8 {
     }
 }
 
-fn enumerate_batch(
+/// One `->iterate_shared` batch of `dir`, open with per-open state
+/// `stream`, from directory position `pos`.
+fn readdir_batch(
     dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-    cursor: usize,
-    batch_max: usize,
-) -> Result<alloc::vec::Vec<(alloc::string::String, narf_filesystem::FileType)>, i64> {
-    // `iterate_dir` takes the directory with `down_read_killable`.
-    let batch = match crate::killable_wait::enumerate(dir, cursor, batch_max) {
-        Ok(batch) => batch,
-        Err(crate::killable_wait::Killed) => return Err(EINTR),
-    };
-    match batch {
-        Some(Ok(entries)) => Ok(entries),
-        Some(Err(narf_filesystem::FsError::Unsupported)) => {
-            let mut entries = alloc::vec::Vec::new();
-            entries.try_reserve(batch_max).map_err(|_| ENOMEM)?;
-            for entry in dir.iter().skip(cursor).take(batch_max) {
-                let mut name = alloc::string::String::new();
-                name.try_reserve_exact(entry.name.len())
-                    .map_err(|_| ENOMEM)?;
-                name.push_str(&entry.name);
-                entries.push((name, entry.file_type));
-            }
-            Ok(entries)
-        }
-        Some(Err(error)) => Err(copy_fs_errno(error)),
-        None => Err(EIO),
-    }
-}
-
-/// Snapshot up-to `max` merged-stream entries starting at `start`:
-/// the directory's own entries first, then its immediate child mounts.
-/// `path` is the fd's recorded path (`None` when the fd carries none).
-///
-/// With no child mounts this is exactly [`enumerate_batch`]. With
-/// children, a mount point is a directory entry the way Linux's
-/// dentries make it one, so `ls /` shows `proc`, `sys`, `dev`, … A
-/// mount's type wins where its name collides with an underlying entry
-/// (the mount covers it), and a colliding mount is not listed twice.
-///
-/// A full filesystem window cannot contain mounts — they come after
-/// every filesystem entry — so the fast path serves it untouched and
-/// the merge only runs once the filesystem is exhausted inside (or
-/// before) the window. Placing the mounts then needs the exact
-/// filesystem count and name set, which is the whole listing up to
-/// [`MERGE_ENTRY_CAP`]; past that cap the boundary is unknowable and
-/// the listing serves the filesystem's entries only. `d_ino` for a
-/// mount child stays the cursor placeholder `entry_ino` leaves for
-/// entries a directory cannot name without a lookup, as for procfs
-/// entries today.
-const MERGE_ENTRY_CAP: usize = 4096;
-
-fn merged_snapshot(
-    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
-    path: Option<&str>,
-    start: usize,
+    stream: &narf_filesystem::DirStream,
+    pos: u64,
     max: usize,
-) -> Result<alloc::vec::Vec<(alloc::string::String, narf_filesystem::FileType)>, i64> {
-    let mounts = path.map(current_child_mounts).unwrap_or_default();
-    if mounts.is_empty() {
-        return enumerate_batch(dir, start, max);
+) -> Result<alloc::vec::Vec<narf_filesystem::ReaddirEntry>, i64> {
+    // `iterate_dir` takes the directory with `down_read_killable`.
+    match crate::killable_wait::readdir(dir, stream, pos, max) {
+        Ok(Some(Ok(entries))) => Ok(entries),
+        Ok(Some(Err(error))) => Err(copy_fs_errno(error)),
+        Ok(None) => Err(EIO),
+        Err(crate::killable_wait::Killed) => Err(EINTR),
     }
-    // A full filesystem window holds no mounts.
-    let window = enumerate_batch(dir, start, max)?;
-    if window.len() == max {
-        return Ok(window);
-    }
-    // The filesystem is exhausted inside (or before) this window; the
-    // merged stream needs the exact filesystem count and name set.
-    let fs = enumerate_batch(dir, 0, MERGE_ENTRY_CAP)?;
-    if fs.len() == MERGE_ENTRY_CAP && !enumerate_batch(dir, MERGE_ENTRY_CAP, 1)?.is_empty() {
-        // Too many filesystem entries to place the mounts: serve the
-        // filesystem window only. (`fs.len() == CAP` with an empty probe
-        // means the count is exactly CAP, and the merge below runs.)
-        return Ok(window);
-    }
-    let mut merged = fs;
-    for (mname, mtype) in mounts {
-        match merged.iter_mut().find(|(name, _)| *name == mname) {
-            Some((_, ftype)) => *ftype = mtype,
-            None => merged.push((mname, mtype)),
-        }
-    }
-    Ok(merged.into_iter().skip(start).take(max).collect())
 }
 
-/// Directory positions `dir_emit_dots` gives `.` and `..`; the filesystem's
-/// own entries start after them.
+/// Child mounts of a directory are listed after its own entries, at
+/// positions `DIR_POS_MOUNTS + n` for the `n`-th mount the filesystem does
+/// not itself list (`n < MOUNT_POS_SPAN`).
+///
+/// A mount point is a directory entry the way Linux's dentries make it one,
+/// so `ls /` shows `proc`, `sys`, `dev`, … even over a root filesystem that
+/// has no such directories (the initramfs, a kernel-test root). A mount
+/// whose name the filesystem lists covers that entry: the entry keeps its
+/// filesystem position and takes the mount's type, and the mount is not
+/// listed again. A filesystem's own positions stay below this range (its
+/// end-of-directory values — btrfs `INT_MAX`, tmpfs `S32_MAX` — included);
+/// once it reports the end, the listing continues here.
+const MOUNT_POS_SPAN: u64 = 1 << 16;
+const DIR_POS_MOUNTS: u64 = narf_filesystem::DIR_POS_MAX - MOUNT_POS_SPAN;
+
+/// Whether `dir` itself holds an entry called `name`.
+fn fs_lists(dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>, name: &str) -> bool {
+    matches!(poll_blocking(dir.lookup_dir_async(name)), Some(Ok(_)))
+        || matches!(poll_blocking(dir.lookup_async(name)), Some(Ok(_)))
+}
+
+/// Up to `max` child-mount entries of `dir` (opened on `path`), the `n`-th
+/// one the filesystem does not list being at `DIR_POS_MOUNTS + n`, starting
+/// with the one at `pos`.
+fn mount_entries(
+    dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    mounts: &[(alloc::string::String, narf_filesystem::FileType)],
+    pos: u64,
+    max: usize,
+) -> alloc::vec::Vec<narf_filesystem::ReaddirEntry> {
+    let skip = pos.saturating_sub(DIR_POS_MOUNTS);
+    mounts
+        .iter()
+        .filter(|(name, _)| !fs_lists(dir, name))
+        .zip(DIR_POS_MOUNTS + 1..DIR_POS_MOUNTS + MOUNT_POS_SPAN)
+        .skip(usize::try_from(skip).unwrap_or(usize::MAX))
+        .take(max)
+        .map(|((name, file_type), next)| narf_filesystem::ReaddirEntry {
+            name: name.clone(),
+            file_type: *file_type,
+            next,
+        })
+        .collect()
+}
+
+/// Room in a filesystem batch for a `.` and `..` it lists itself (ext2, a
+/// FAT subdirectory), which are passed over below, so they never stand in
+/// for an entry that would fit.
 const DOT_ENTRIES: usize = 2;
 
 /// `d_ino` of `.` and `..` for the directory open as `ops`, opened on the
@@ -161,8 +139,18 @@ fn dot_inos(
 /// `dir_emit_dots` emits them for dcache_readdir, btrfs, procfs, kernfs and
 /// the FAT root, and as ext2 and FAT subdirectories hold them on disk. They
 /// are produced here, once for every filesystem; the filesystem's entries
-/// follow at position 2 onwards, and any `.` or `..` a filesystem lists
-/// itself is passed over so it is never reported twice.
+/// follow from position 2 (`DIR_POS_FIRST`), and any `.` or `..` a
+/// filesystem lists itself is passed over so it is never reported twice.
+///
+/// The file position is the directory position Linux keeps in `f_pos`:
+/// `->iterate_shared` (`DirOps::readdir_stream_async`, with the description's
+/// `DirStream` as `private_data`) is called at it, every record
+/// reports the position that resumes after it as `d_off`, and the position
+/// after the last record copied is stored back. Positions are the
+/// filesystem's own cookies (btrfs `DIR_INDEX` offsets, tmpfs offsets, ext2
+/// and FAT byte offsets), so entries unlinked between two calls do not shift
+/// the ones not yet returned, and `lseek` to any `d_off` (`seekdir`) resumes
+/// right after the entry that reported it.
 pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
     let args = *ctx.args();
     let fd = args.arg0 as u32;
@@ -184,14 +172,12 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
         {
             return None;
         }
-        let name = table
-            .description(fd)
-            .and_then(|description| description.name())
-            .filter(|name| !name.deleted);
-        Some((entry.ops.clone(), table.offset(fd)?, name))
+        let description = table.description(fd)?;
+        let name = description.name().filter(|name| !name.deleted);
+        Some((entry.ops.clone(), description, name))
     })
     .flatten();
-    let Some((ops, offset, name)) = entry else {
+    let Some((ops, description, name)) = entry else {
         ctx.set_return(fail(EBADF));
         return;
     };
@@ -199,66 +185,116 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
         ctx.set_return(fail(ENOTDIR));
         return;
     };
-    let mut cursor = offset as usize;
+    // `fdget_pos`: a directory's position is read, used and stored under
+    // `f_pos_lock`, so two threads reading one descriptor each get the
+    // entries after the other's, never the same ones twice.
+    let _position_guard = if description.locks_position(ops.as_ref()) {
+        match poll_blocking(description.position_lock.lock()) {
+            Some(guard) => Some(guard),
+            None => {
+                ctx.set_return(fail(EIO));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let offset = description.offset();
+    // The position after the last record consumed — copied out, or a
+    // filesystem-listed dot passed over.
+    let mut cursor = offset;
 
     // One look-ahead entry distinguishes EOF from a first record that cannot
-    // fit. The cap bounds kernel allocation for arbitrarily large user buffers
-    // while retaining O(N) traversal across normal directory scans.
-    const SNAPSHOT_ENTRY_CAP: usize = 4096;
+    // fit. The cap bounds kernel allocation for arbitrarily large user buffers.
+    const BATCH_ENTRY_CAP: usize = 4096;
     const MINIMUM_RECORD: usize = 24;
     let batch_max = (out_len / MINIMUM_RECORD)
         .saturating_add(1)
-        .clamp(1, SNAPSHOT_ENTRY_CAP);
-    // Room for a `.` and `..` the filesystem lists itself, which are passed
-    // over below, so they never stand in for an entry that would fit.
-    let fs_batch = batch_max.saturating_add(DOT_ENTRIES);
-    let snapshot = match merged_snapshot(
-        &dir,
-        name.as_ref().map(|name| &*name.path),
-        cursor.saturating_sub(DOT_ENTRIES),
-        fs_batch,
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(errno) => {
-            ctx.set_return(fail(errno));
-            return;
-        }
-    };
-    let dots: &[&str] = match cursor {
-        0 => &[".", ".."],
-        1 => &[".."],
-        _ => &[],
-    };
-    let (dot_ino, dotdot_ino) = if dots.is_empty() {
-        (0, 0)
-    } else {
-        dot_inos(&ops, name.as_ref().map(|name| &*name.path))
-    };
-    let mut pending = alloc::vec::Vec::new();
-    if pending.try_reserve_exact(dots.len() + snapshot.len()).is_err() {
+        .clamp(1, BATCH_ENTRY_CAP);
+    let path = name.as_ref().map(|name| &*name.path);
+
+    // `dir_emit_dots`.
+    let mut pending: alloc::vec::Vec<(narf_filesystem::ReaddirEntry, bool)> =
+        alloc::vec::Vec::new();
+    if pending.try_reserve(batch_max).is_err() {
         ctx.set_return(fail(ENOMEM));
         return;
     }
-    for dot in dots {
-        pending.push((
-            alloc::string::String::from(*dot),
-            narf_filesystem::FileType::Dir,
-            true,
-        ));
+    let dot = |name: &str, next: u64| narf_filesystem::ReaddirEntry {
+        name: alloc::string::String::from(name),
+        file_type: narf_filesystem::FileType::Dir,
+        next,
+    };
+    if offset == narf_filesystem::DIR_POS_DOT {
+        pending.push((dot(".", narf_filesystem::DIR_POS_DOTDOT), true));
     }
-    for (name, ftype) in snapshot {
-        pending.push((name, ftype, false));
+    if offset <= narf_filesystem::DIR_POS_DOTDOT {
+        pending.push((dot("..", narf_filesystem::DIR_POS_FIRST), true));
+    }
+    let (dot_ino, dotdot_ino) = if pending.is_empty() {
+        (0, 0)
+    } else {
+        dot_inos(&ops, path)
+    };
+
+    // The filesystem's own entries, then the child mounts it does not list.
+    let mounts = path.map(current_child_mounts).unwrap_or_default();
+    let mut mount_pos = (offset >= DIR_POS_MOUNTS && !mounts.is_empty()).then_some(offset);
+    if mount_pos.is_none() && offset < narf_filesystem::DIR_POS_MAX {
+        let fs_batch = batch_max.saturating_add(DOT_ENTRIES);
+        let fs_pos = offset.max(narf_filesystem::DIR_POS_FIRST);
+        let entries = match readdir_batch(&dir, &description.dir_stream, fs_pos, fs_batch) {
+            Ok(entries) => entries,
+            Err(errno) => {
+                ctx.set_return(fail(errno));
+                return;
+            }
+        };
+        let exhausted = entries.len() < fs_batch;
+        if pending.try_reserve(entries.len()).is_err() {
+            ctx.set_return(fail(ENOMEM));
+            return;
+        }
+        for mut entry in entries {
+            // A mount covering a listed name gives the entry its type.
+            if let Some((_, mount_type)) = mounts.iter().find(|(m, _)| *m == entry.name) {
+                entry.file_type = *mount_type;
+            }
+            pending.push((entry, false));
+        }
+        if exhausted && !mounts.is_empty() {
+            // The listing goes on with the mounts: the filesystem's last
+            // entry resumes there, whatever end position it reported.
+            if let Some((last, false)) = pending.last_mut() {
+                last.next = DIR_POS_MOUNTS;
+            }
+            mount_pos = Some(DIR_POS_MOUNTS);
+        }
+    }
+    if let Some(pos) = mount_pos {
+        let room = batch_max.saturating_sub(pending.len()).max(1);
+        let entries = mount_entries(&dir, &mounts, pos, room);
+        if pending.try_reserve(entries.len()).is_err() {
+            ctx.set_return(fail(ENOMEM));
+            return;
+        }
+        pending.extend(entries.into_iter().map(|entry| (entry, false)));
     }
 
     let mut written = 0usize;
     let mut terminal_error = None;
     let mut record = alloc::vec::Vec::new();
-    for (name, ftype, is_dot) in pending {
-        if !is_dot && (name == "." || name == "..") {
+    for (entry, is_dot) in pending {
+        if !is_dot && (entry.name == "." || entry.name == "..") {
             // Emitted above, at positions 0 and 1.
-            cursor = cursor.saturating_add(1);
+            cursor = entry.next;
             continue;
         }
+        let narf_filesystem::ReaddirEntry {
+            name,
+            file_type: ftype,
+            next,
+        } = entry;
         let name = name.as_bytes();
         // Linux verify_dirent_name(): an empty, slash-containing, or
         // PATH_MAX-sized component indicates a corrupt filesystem record.
@@ -288,7 +324,6 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
             break;
         }
 
-        let next_cursor = cursor.saturating_add(1);
         record.clear();
         if record.try_reserve_exact(reclen).is_err() {
             terminal_error = Some(ENOMEM);
@@ -296,17 +331,19 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
         }
         record.resize(reclen, 0);
         // `filldir64`: `d_ino` is the entry's inode number. A directory that
-        // cannot name it without a lookup keeps the cursor placeholder.
+        // cannot name it without a lookup keeps the position placeholder
+        // (never 0, which glibc's readdir skips).
         let d_ino = match (is_dot, name) {
             (true, b".") => dot_ino,
             (true, _) => dotdot_ino,
             (false, _) => core::str::from_utf8(name)
                 .ok()
                 .and_then(|name| dir.entry_ino(name))
-                .unwrap_or(next_cursor as u64),
+                .unwrap_or(next),
         };
         record[..8].copy_from_slice(&d_ino.to_ne_bytes());
-        record[8..16].copy_from_slice(&(next_cursor as u64).to_ne_bytes());
+        // `d_off`: the position that resumes after this entry.
+        record[8..16].copy_from_slice(&next.to_ne_bytes());
         record[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
         if legacy {
             record[18..18 + name.len()].copy_from_slice(name);
@@ -327,11 +364,11 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
             break;
         }
         written += reclen;
-        cursor = next_cursor;
+        cursor = next;
     }
 
     if written != 0 {
-        fd::with_table(task, |table| table.set_offset(fd, cursor as u64));
+        description.set_offset(cursor);
         ctx.set_return(SyscallReturn::ok(written as u64));
     } else if let Some(errno) = terminal_error {
         ctx.set_return(fail(errno));

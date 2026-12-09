@@ -32,8 +32,10 @@ static mut MEMORY_MAP_LEN: usize = 0;
 /// (the multiboot2 mmap / PVH memmap `type`), for `/sys/firmware/memmap`.
 static mut MEMORY_MAP_TYPES: [u32; MAX_MEM_REGIONS] = [0; MAX_MEM_REGIONS];
 /// The map handed to `frame/` when the handoff kept firmware data out of
-/// usable RAM ([`crate::esrt`], [`crate::bgrt`]); `MEMORY_MAP` keeps the
-/// bootloader's view. Each kept range splits at most one region in three.
+/// usable RAM ([`crate::esrt`], [`crate::bgrt`], [`crate::memattr`],
+/// [`crate::tpm_eventlog`]);
+/// `MEMORY_MAP` keeps the bootloader's view. Each kept range adds at most
+/// two regions.
 static mut KERNEL_MAP: [MemRegion; MAX_MEM_REGIONS + 2] = [MemRegion {
     start: PhysAddr::new(0),
     len: 0,
@@ -45,6 +47,27 @@ static mut KERNEL_MAP_BGRT: [MemRegion; MAX_MEM_REGIONS + 4] = [MemRegion {
     len: 0,
     kind: MemRegionKind::Reserved,
 }; MAX_MEM_REGIONS + 4];
+/// The map after the Memory Attributes Table is carved out of
+/// [`KERNEL_MAP_BGRT`]'s.
+static mut KERNEL_MAP_MEMATTR: [MemRegion; MAX_MEM_REGIONS + 6] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 6];
+/// The map after the firmware TPM event log is carved out of
+/// [`KERNEL_MAP_MEMATTR`]'s.
+static mut KERNEL_MAP_TPM_LOG: [MemRegion; MAX_MEM_REGIONS + 8] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 8];
+/// The map after the TPM final-events table is carved out of
+/// [`KERNEL_MAP_TPM_LOG`]'s.
+static mut KERNEL_MAP_TPM_FINAL: [MemRegion; MAX_MEM_REGIONS + 10] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 10];
 
 /// One entry of the bootloader's memory map with its raw E820 type
 /// (1 RAM, 2 reserved, 3 ACPI, 4 NVS, 5 unusable, 7 pmem, 12 legacy pram,
@@ -238,11 +261,23 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         }
     }
 
+    // efi_config_parse_tables: record the configuration-table entries
+    // later consumers read, while the system table's ConfigurationTable
+    // pointer is still physical.
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe { crate::firmware::record_efi_config_tables(&read) };
+
     // efi_esrt_init → efi_mem_reserve: an ESRT in boot-services data
     // stays out of the allocator.
     let regions = reserve_esrt(regions);
     // efi_bgrt_init → efi_mem_reserve: the boot logo too.
     let regions = reserve_bgrt(regions);
+    // efi_config_parse_tables + efi_memattr_init: find the Memory
+    // Attributes Table before SetVirtualAddressMap and keep it.
+    let regions = reserve_memattr(regions);
+    // efi_tpm_eventlog_init: the TPM event logs too.
+    let regions = reserve_tpm_eventlog(regions);
 
     Ok(BootInfo {
         memory_map: regions,
@@ -311,6 +346,114 @@ fn reserve_bgrt(regions: &'static [MemRegion]) -> &'static [MemRegion] {
     }
     crate::bgrt::record_accepted(bgrt);
     carved
+}
+
+/// `regions` with the Memory Attributes Table's page-rounded range carved
+/// out of usable RAM, as [`reserve_esrt`] does for the ESRT, and the
+/// outcome recorded for `frame/` ([`crate::memattr::handoff`]). Runs before
+/// `frame/`'s `SetVirtualAddressMap`, after which the system table no
+/// longer names its configuration table by physical address. The table is
+/// optional: it never fails the boot.
+fn reserve_memattr(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let Some(systab) = crate::firmware::firmware_handoff().efi_system_table else {
+        return regions;
+    };
+    // efi_memattr_init runs only with an EFI memory map, whose stride
+    // bounds the table's descriptor size.
+    if crate::firmware::efi_memory_map().is_none() {
+        return regions;
+    }
+    let stride = crate::firmware::efi_memory_map_descriptor_size();
+    // Before `init_mmu` the boot.S identity map covers [0, 4 GiB).
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let table = match crate::memattr::find(systab, stride, &read) {
+        None => return regions,
+        Some(Err(refused)) => {
+            crate::memattr::record(Err(refused));
+            return regions;
+        }
+        Some(Ok(table)) => table,
+    };
+    let not_kept = |regions| {
+        crate::memattr::record(Err(crate::memattr::Refused::NotKept(table)));
+        regions
+    };
+    let Some((lo, hi)) = table.reservation() else {
+        return not_kept(regions);
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP_MEMATTR is written only
+    // here, before the returned slice is handed out.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP_MEMATTR) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return not_kept(regions);
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return not_kept(regions);
+    }
+    crate::memattr::record(Ok(table));
+    carved
+}
+
+/// Keep the firmware TPM event logs `efi_tpm_eventlog_init` sizes
+/// ([`crate::tpm_eventlog`]) out of usable RAM: the main log, then the
+/// final-events table. A main log that cannot be kept is not used; a
+/// final-events table that cannot be kept is not appended.
+fn reserve_tpm_eventlog(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let Some(tables) = crate::firmware::efi_config_tables() else {
+        return regions;
+    };
+    // Before `init_mmu` the boot.S identity map covers [0, 4 GiB).
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let (log, note) = crate::tpm_eventlog::init(&tables, &read);
+    let Some(mut log) = log else {
+        crate::tpm_eventlog::record(None, note);
+        return regions;
+    };
+    // SAFETY: single-threaded boot; the KERNEL_MAP_TPM_* buffers are
+    // written only here, before the returned slice is handed out.
+    let (out_log, out_final) = unsafe {
+        (
+            &mut *core::ptr::addr_of_mut!(KERNEL_MAP_TPM_LOG),
+            &mut *core::ptr::addr_of_mut!(KERNEL_MAP_TPM_FINAL),
+        )
+    };
+    let carve =
+        |regions: &[MemRegion], range: Option<(u64, u64)>, out: &'static mut [MemRegion]| {
+            let (lo, hi) = range?;
+            let n = crate::esrt::carve(regions, lo, hi, out).ok()?;
+            let out: &'static [MemRegion] = out;
+            let carved = &out[..n];
+            validate_memory_map(carved).is_ok().then_some(carved)
+        };
+    let Some(regions) = carve(regions, log.log_reservation(), out_log) else {
+        let not_kept = crate::tpm_eventlog::Note::LogNotKept {
+            phys: log.log,
+            size: log.log_size,
+        };
+        crate::tpm_eventlog::record(None, Some(not_kept));
+        return regions;
+    };
+    let Some(f) = log.final_log else {
+        crate::tpm_eventlog::record(Some(log), note);
+        return regions;
+    };
+    match carve(regions, log.final_reservation(), out_final) {
+        Some(carved) => {
+            crate::tpm_eventlog::record(Some(log), note);
+            carved
+        }
+        None => {
+            log.final_log = None;
+            let not_kept = crate::tpm_eventlog::Note::FinalNotKept {
+                phys: f.phys,
+                size: crate::tpm_eventlog::EFI_TCG2_FINAL_EVENTS_TABLE_SIZE + f.size,
+            };
+            crate::tpm_eventlog::record(Some(log), Some(not_kept));
+            regions
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]

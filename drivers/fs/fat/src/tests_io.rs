@@ -1006,3 +1006,53 @@ fn smoke_fat_io_failed_write_short_count() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/fat/io", smoke_fat_io_failed_write_short_count);
+
+/// `umount` writes out what the volume keeps for its `sync_fs`: Linux
+/// `cleanup_mnt` → `deactivate_super` → `generic_shutdown_super` →
+/// `sync_filesystem` → `fat_sync_fs` → `fat_clusters_flush`. A write's
+/// clusters reach the FAT when the write ends, but FSInfo's free count and
+/// next-free hint only on a sync; the unmount of the volume's last mount is
+/// one, so the device holds the new FSInfo once `unmount` returns.
+fn smoke_fat_io_umount_writes_fsinfo() -> TestResult {
+    let g = esp_like();
+    let image = Image::new(g);
+    let free0 = image.free_count();
+    let dev = image.install(Some((free0, 2)));
+    let Some(volume) = mount(&dev) else {
+        return TestResult::Fail("mount failed");
+    };
+    let at = "/__narf_fat_umount_fsinfo";
+    let registry = narf_filesystem::registry();
+    let Ok(handle) = registry.mount_arc(
+        &narf_filesystem::bootstrap_mount_authority(),
+        at,
+        volume.clone(),
+    ) else {
+        return TestResult::Fail("attaching the volume failed");
+    };
+    let clusters = 4usize;
+    let bytes = pattern_bytes(clusters * g.cluster_bytes(), 0x5A);
+    let written = match drive(volume.root().create("UMOUNT.BIN")) {
+        Some(Ok(file)) => matches!(drive(file.write(0, &bytes)), Some(Ok(n)) if n == bytes.len()),
+        _ => false,
+    };
+    let before = fsinfo(&dev);
+    let unmounted = registry.unmount(&handle, at).is_ok();
+    let after = fsinfo(&dev);
+    if !written || !unmounted {
+        return TestResult::Fail("create, write or unmount failed");
+    }
+    if before != (free0, 2) {
+        return TestResult::Fail("fixture: FSInfo was written before any sync");
+    }
+    let (first, _) = dir_entry(&dev, &g, 0);
+    let chain = device_chain(&dev, &g, first, clusters + 1);
+    if chain.len() != clusters {
+        return TestResult::Fail("the file's cluster chain is not on the device");
+    }
+    if after != (free0 - clusters as u32, chain[clusters - 1]) {
+        return TestResult::Fail("umount returned without writing FSInfo (no sync_filesystem)");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/fat/io", smoke_fat_io_umount_writes_fsinfo);

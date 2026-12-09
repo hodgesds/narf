@@ -572,6 +572,12 @@ pub(crate) struct MappingProvenance {
     /// shared mapping): stores through this mapping can dirty the file, so
     /// its open is one writeback can write through.
     pub(crate) writable: bool,
+    /// The reference `vma->vm_file`'s `f_path.mnt` holds on the mount the
+    /// mapped descriptor was opened through. Shared by every split, move and
+    /// fork copy of the mapping, so a lazily detached filesystem with a
+    /// mapping left is not synced and torn down until the last one goes.
+    /// Held for its drop.
+    pub(crate) _mount: Option<Arc<narf_filesystem::SuperActive>>,
 }
 
 /// One file-owner row's provenance, as `/proc/<pid>/maps` needs it.
@@ -4791,6 +4797,25 @@ pub fn truncate_file_mappings(
     Ok(())
 }
 
+/// Whether `ops` can have pages in the shared-mapping cache, so that a write
+/// to it has to be kept in step with them.
+///
+/// A stream (pipe, FIFO), a socket and an anon-inode file (eventfd, timerfd,
+/// signalfd, epoll, ...) cannot: their writes are not bytes at a file offset.
+/// Linux gives none of them an `address_space` that `generic_perform_write`
+/// or `filemap_fault` serves — a pipe and a socket have their own buffers,
+/// and every `anon_inodefs` file shares one inode with no page cache. Their
+/// writes skip the cache's bookkeeping: no in-flight stamp, no content-change
+/// count, no cache lock. Everything else, a file whose backend this cannot
+/// classify included, keeps it.
+pub(crate) fn holds_file_pages(ops: &dyn FileOps) -> bool {
+    !(ops.is_stream()
+        || ops.anon_name().is_some()
+        || ops
+            .as_any()
+            .is_some_and(|any| any.is::<crate::socket::SocketFile>()))
+}
+
 /// Fold a completed `write(2)`-family write into every cached page it
 /// overlaps, so live `MAP_SHARED` mappings observe the new bytes and a later
 /// writeback cannot resurrect the pre-write image.
@@ -4823,7 +4848,7 @@ pub(crate) fn note_file_written(
     bytes: &[u8],
     stamp: writeback::WriteStamp,
 ) {
-    if bytes.is_empty() {
+    if bytes.is_empty() || !holds_file_pages(ops.as_ref()) {
         return;
     }
     // Before the fold: a fill that read from before this write must not be
@@ -4906,7 +4931,7 @@ pub(crate) use writeback::{
 };
 pub(crate) use writeback::{
     fallocate_serialized, flush_file_for_read, overlay_dirty, size_change_serialized,
-    sync_all_files, throttle_dirtier, unmapped, writable_mapping, write_stamp,
+    sync_all_files, throttle_dirtier, unmapped, writable_mapping, write_stamp, write_stamp_for,
 };
 
 #[cfg(feature = "kernel-test")]

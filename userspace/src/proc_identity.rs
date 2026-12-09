@@ -21,6 +21,11 @@ pub(crate) struct ExecutableFile {
     pub ops: Arc<dyn narf_filesystem::FileOps>,
     pub mount_id: Option<u64>,
     pub mount_root: bool,
+    /// The reference `mm->exe_file`'s `f_path.mnt` holds on the mount the
+    /// executable was opened through: a lazily detached filesystem a
+    /// running program was exec'd from is not synced and torn down until
+    /// the program has exited or exec'd something else. Held for its drop.
+    pub _mount: Option<Arc<narf_filesystem::SuperActive>>,
 }
 
 impl core::fmt::Debug for ExecutableFile {
@@ -238,6 +243,7 @@ mod tests {
                     ops: executable.clone(),
                     mount_id: Some(41),
                     mount_root: false,
+                    _mount: None,
                 });
                 state.mappings = Some(mappings.clone());
             });

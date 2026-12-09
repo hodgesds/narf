@@ -370,7 +370,7 @@ fn unix_stream_sendmsg_all(
     // what it was handed, so it gets a copy until one succeeds.
     let mut fds = Some(fds);
     let outcome =
-        handler_sys_socket_send::unix_stream_send_loop(ctx, sock, total.len(), resumed_timeo, |done| {
+        handler_sys_socket_send::unix_stream_send_loop(ctx, sock, total.len(), resumed_timeo, false, |done| {
             let unit_fds = match (&fds, done) {
                 (Some(f), 0) => f.clone(),
                 _ => alloc::vec::Vec::new(),

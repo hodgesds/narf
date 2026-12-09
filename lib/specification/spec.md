@@ -267,6 +267,12 @@ impl Readiness {
         &self, add: u32, clear: u32, event: u32
     ) -> Option<u64>;
     pub fn set_wake_all(&self, add: u32, clear: u32);
+    pub fn publish_sample(&self, sample: u64, add: u32, clear: u32, event: u32);
+    pub fn publish_sample_with_exclusive_wake(
+        &self, sample: u64, add: u32, clear: u32, event: u32,
+        wake_exclusive: impl FnOnce(u64, &Waker),
+    ) -> Option<u64>;
+    pub fn publish_sample_wake_all(&self, sample: u64, add: u32, clear: u32);
     pub fn set_event_with_continuation(
         &self, add: u32, clear: u32, event: u32, continuation: u32,
         wake: impl FnMut(u64, &Waker),
@@ -296,12 +302,59 @@ ordinary observers fired or the event made no waiter eligible. `set_wake_all` is
 the terminal-state form: it wakes and logically dequeues all exclusive waiters
 without dropping their wakers.
 
+The `publish_sample*` calls are the same three publications for a provider
+that samples its level under its own lock and publishes after releasing it.
+The provider numbers its samples in the order of the changes they describe.
+The cell takes the level only from a sample newer than the last one it took;
+an older sample leaves the level alone and delivers its event against the
+level now in the cell. Publishers that overtake each other between sampling
+and publishing therefore cannot leave an older level behind, and the provider
+needs no lock of its own around the publication: the wake runs holding the
+cell's lock and nothing else, which is what Linux holds in `__wake_up` when
+`sk_data_ready` runs after `unix_state_unlock` (net/unix/af_unix.c). A cell
+takes its levels through the numbered calls or the unnumbered ones, not both.
+AF_UNIX rings publish this way.
+
 `set_event_with_continuation` publishes directed provider events and relays
 remaining work to one exclusive waiter in the other direction. Pipes use OUT
 events with IN continuation after a read, and the reverse after a write.
 Continuation alone does not create a poll edge. The callback can run once per
 direction under the readiness lock and must neither allocate nor drop wakers.
 This prevents available data/space from stranding other exclusive blockers.
+
+```rust
+pub trait ReadinessOwner: Send + Sync {
+    fn readiness(&self) -> &Readiness;
+}
+pub struct WaitNode; // Send, !Sync, !Unpin
+impl WaitNode {
+    pub const fn new() -> Self;
+    pub fn prepare(self: Pin<&Self>, owner: Arc<dyn ReadinessOwner>, id: u64,
+                   interest: u32, exclusive: bool, waker: Waker) -> Poll<u32>;
+    pub fn is_queued(&self) -> bool;
+    pub fn finish(&self);
+}
+```
+
+`WaitNode` is the entry a blocking system call waits with: Linux's
+`wait_queue_entry` with `autoremove_wake_function` (kernel/sched/wait.c). The
+waiter owns it; the cell holds only intrusive links, oldest first. `prepare`
+checks the level and queues the node under the cell lock, so it has the same
+lost-wake-free contract as the keyed arms. It allocates nothing and moves the
+waker in instead of cloning it. A wake that selects the node — any event for an
+ordinary node, one event for the oldest matching exclusive node, a terminal
+wake for all — wakes it and then unlinks it under the cell lock. Later events
+therefore do not wake a task that is already runnable, `has_waiters` turns
+false with the wake, and `finish` after a wake takes no lock. `finish` before
+a wake unlinks under the lock. Exclusive nodes are served before keyed
+exclusive registrations, which never leave the queue. The exclusive-wake
+callbacks receive the node's `id` and a reference to its waker.
+
+A queued node holds its `ReadinessOwner`, so the cell cannot go away under it.
+The node must not move while queued (`Pin`) and is unlinked by `Drop`: a task
+torn down while parked does not have to be resumed for the list to stay
+sound, provided its node is dropped. The wake drops nothing — node and waker
+stay the waiter's — so it remains legal from IRQ context.
 
 ```rust
 pub struct WaitQueue;

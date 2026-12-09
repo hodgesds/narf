@@ -233,11 +233,32 @@ static IO_WAKERS: [narf_lib::sync::IrqSafeSpinLock<Option<WakerShard>>; WAKE_SHA
 
 pub fn io_waker_init() {
     for shard in IO_WAKERS.iter() {
-        *shard.lock() = Some(WakerShard {
+        let mut g = shard.lock();
+        if let Some(old) = g.as_ref() {
+            IO_WAITERS_REGISTERED.fetch_sub(old.wakers.len(), core::sync::atomic::Ordering::SeqCst);
+        }
+        *g = Some(WakerShard {
             wakers: alloc::collections::BTreeMap::new(),
             pending: alloc::collections::BTreeSet::new(),
         });
     }
+}
+
+/// How many wakers the I/O waiter registry holds, over all shards. Changed
+/// under the shard lock that changes the map.
+static IO_WAITERS_REGISTERED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any task is parked on the I/O waiter registry.
+///
+/// A provider whose waiters sleep on its own readiness cell uses this to
+/// skip the registry wake when nobody is parked there. Read it after the
+/// state change has been published under the provider's lock: a task that
+/// registers afterwards re-checks its descriptors under that same lock
+/// (`poll::installed_poll_files_ready`, `epoll_fd_has_ready`) and sees the
+/// change, and one that registered before is counted here.
+pub(crate) fn io_waiters_registered() -> bool {
+    IO_WAITERS_REGISTERED.load(core::sync::atomic::Ordering::SeqCst) != 0
 }
 
 // ── Targeted-wake ownership: TCB id → owning task ───────────────────
@@ -394,7 +415,9 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
             // A targeted wake raced us and was latched — consume it, do not park.
             return true;
         }
-        s.wakers.insert(task_id, waker);
+        if s.wakers.insert(task_id, waker).is_none() {
+            IO_WAITERS_REGISTERED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
     }
     false
 }
@@ -405,7 +428,9 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
 pub fn drop_io_waiter(task_id: u64) {
     let mut g = IO_WAKERS[io_waker_shard(task_id)].lock();
     if let Some(s) = g.as_mut() {
-        s.wakers.remove(&task_id);
+        if s.wakers.remove(&task_id).is_some() {
+            IO_WAITERS_REGISTERED.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        }
         s.pending.remove(&task_id);
     }
 }
@@ -506,7 +531,10 @@ pub(crate) fn wake_io_owner(owner: u64) {
         let mut g = IO_WAKERS[io_waker_shard(owner)].lock();
         if let Some(s) = g.as_mut() {
             match s.wakers.remove(&owner) {
-                w @ Some(_) => w,
+                w @ Some(_) => {
+                    IO_WAITERS_REGISTERED.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+                    w
+                }
                 None => {
                     // Owner not parked yet (still between its readiness check and
                     // `register_io_waiter`, or simply running): LATCH the wake so
@@ -542,7 +570,9 @@ fn wake_all_io_waiters() {
     for shard in IO_WAKERS.iter() {
         let mut g = shard.lock();
         if let Some(s) = g.as_mut() {
-            wakers.extend(core::mem::take(&mut s.wakers));
+            let taken = core::mem::take(&mut s.wakers);
+            IO_WAITERS_REGISTERED.fetch_sub(taken.len(), core::sync::atomic::Ordering::SeqCst);
+            wakers.extend(taken);
         }
     }
     for (task_id, w) in wakers {
@@ -5854,11 +5884,14 @@ fn read_pipe_user(
                     ctx.set_return(errno_ret(EINTR));
                     return;
                 }
-                if !park_reexecute_on_fd(
-                    ctx,
-                    endpoint.ops.as_ref(),
-                    narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
-                ) {
+                // Linux `anon_pipe_read`:
+                // `wait_event_interruptible_exclusive(pipe->rd_wait, ...)`.
+                let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+                let parked = park_on_wait_entry(ctx, || pipe.wait_owner(), interest, u64::MAX)
+                    .unwrap_or_else(|| {
+                        park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), interest)
+                    });
+                if !parked {
                     ctx.set_return(errno_ret(EAGAIN));
                     return;
                 }
@@ -5923,12 +5956,12 @@ unsafe fn write_pipe_user(
         // re-execute as before) so signal delivery can distinguish
         // SA_RESTART from EINTR. Once a prefix is committed, keep it on
         // this stack and return it rather than replaying the write.
+        // Linux `anon_pipe_write`:
+        // `wait_event_interruptible_exclusive(pipe->wr_wait, ...)`.
+        let interest = narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
         if total == 0
-            && park_reexecute_on_fd(
-                ctx,
-                endpoint.ops.as_ref(),
-                narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR,
-            )
+            && park_on_wait_entry(ctx, || pipe.wait_owner(), interest, u64::MAX)
+                .unwrap_or_else(|| park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), interest))
         {
             if has_interrupting_signal(task) {
                 // This writer may have been the one exclusive waiter a read
@@ -6276,7 +6309,7 @@ fn copy_fd_to_fd(
             } else {
                 let mut sink_off = step_out_off;
                 crate::pipe::splice_to_sink(input_ops.as_ref(), want, |bytes| {
-                    let stamp = crate::mapped_file::write_stamp();
+                    let stamp = crate::mapped_file::write_stamp_for(output_ops.as_ref());
                     // The payload mutex is sleepable. Keep the source prefix
                     // until the sink accepts it, including an asynchronous sink.
                     let result = poll_blocking(output_ops.write(sink_off, bytes))
@@ -6316,7 +6349,7 @@ fn copy_fd_to_fd(
             if n == 0 {
                 break;
             }
-            let stamp = crate::mapped_file::write_stamp();
+            let stamp = crate::mapped_file::write_stamp_for(output_ops.as_ref());
             match poll_blocking(output_ops.write(step_out_off, &kbuf))
                 .unwrap_or(Err(narf_filesystem::FsError::WouldBlock))
             {
@@ -15623,6 +15656,53 @@ fn park_reexecute_on_io_until(
         }
     }
     false // The precondition above guarantees the legacy hook is present.
+}
+
+/// Sleep until `owner`'s readiness cell shows `interest` or `deadline`
+/// passes, queued with the task's own wait entry.
+///
+/// Linux `wait_event_interruptible_exclusive`, and `DEFINE_WAIT` with
+/// `prepare_to_wait_exclusive` (kernel/sched/wait.c): the entry belongs to the
+/// task (`UserTaskCtx::io_wait_node`), is queued exclusive, and the wake that
+/// selects it takes it off the cell (`autoremove_wake_function`). Queueing
+/// allocates nothing and clones no waker, and later events do not wake a task
+/// that is already runnable.
+///
+/// The return value is that of [`park_reexecute_on_fd_until`]. `None` when
+/// there is no entry to wait with (the test harness, a task without its own
+/// stack, an object `owner` does not cover); the caller then waits with a
+/// keyed registration.
+pub(crate) fn park_on_wait_entry(
+    ctx: &mut dyn TrapContext,
+    owner: impl FnOnce() -> Option<alloc::sync::Arc<dyn narf_lib::readiness::ReadinessOwner>>,
+    interest: u32,
+    deadline: u64,
+) -> Option<bool> {
+    if ctx.rip() == 0 {
+        return None;
+    }
+    let uctx = crate::user_task::current_user_task()?;
+    let waker = narf_scheduler::stackful::current_stackful_waker()?;
+    let owner = owner()?;
+    // SAFETY: the running task's own context, pinned for its life.
+    let node = unsafe { (*uctx).io_wait_node.as_ref() };
+    Some(
+        match node.prepare(owner, current_task_id(), interest, true, waker) {
+            Poll::Ready(_) => {
+                #[cfg(target_arch = "x86_64")]
+                const SYSCALL_INSN_LEN: u64 = 2;
+                #[cfg(target_arch = "aarch64")]
+                const SYSCALL_INSN_LEN: u64 = 4;
+                ctx.set_rip(ctx.rip().wrapping_sub(SYSCALL_INSN_LEN));
+                true
+            }
+            Poll::Pending => {
+                let parked = park_reexecute_on_io_until(ctx, deadline, true);
+                node.finish();
+                parked
+            }
+        },
+    )
 }
 
 /// Park a blocking syscall on one descriptor's durable readiness cell, then

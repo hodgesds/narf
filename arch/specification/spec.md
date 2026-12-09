@@ -349,10 +349,185 @@ pub fn speculation::state(cpu: usize) -> speculation::State;
 /// Unconfigured, transitioning, unsupported or failed CPUs yield None.
 #[cfg(target_arch = "x86_64")]
 pub struct speculation::X86Controls {
-    pub auto_ibrs: bool, pub ibrs: bool, pub stibp: bool, pub ssbd: bool,
+    pub auto_ibrs: bool, pub ibrs: bool, pub stibp: bool,
+    pub ssbd: bool,        // SSBD set in the baseline, for every task
+    pub ssbd_switch: bool, // SSBD verified switchable; task switch armed
 }
 #[cfg(target_arch = "x86_64")]
 pub fn speculation::x86_controls(cpu: usize) -> Option<speculation::X86Controls>;
+
+/// `mitigations=`: Linux `kernel/cpu.c` (`mitigations_parse_cmdline`,
+/// `cpu_mitigations_off`, `cpu_mitigations_auto_nosmt`,
+/// `cpu_attack_vector_mitigated`). Both architectures parse and record it;
+/// see `cpu-security.md` for what follows it.
+pub enum mitigations::CpuMitigations { Off, Auto, AutoNosmt }
+pub enum mitigations::AttackVector { UserKernel, UserUser, GuestHost, GuestGuest }
+pub enum mitigations::SmtMitigations { Off, Auto, On }
+pub const mitigations::ARCH_HAS_ATTACK_VECTORS: bool; // x86_64 only
+pub enum mitigations::Unsupported<'a> { Value(&'a str), Option(&'a str) } // Display: Linux's pr_crit text
+pub struct mitigations::Mitigations { /* global option, vector mask, SMT */ }
+impl mitigations::Mitigations {
+    pub const DEFAULT: Self; // auto; user_kernel + user_user; SMT auto
+    /// One `mitigations=<arg>` on top of the earlier ones.
+    pub fn apply<'a>(&mut self, arg: &'a str, attack_vectors: bool)
+        -> Result<(), mitigations::Unsupported<'a>>;
+    pub const fn global(self) -> mitigations::CpuMitigations;
+    pub const fn smt(self) -> mitigations::SmtMitigations;
+    pub const fn off(self) -> bool;
+    pub const fn auto_nosmt(self) -> bool;
+    pub const fn attack_vector_mitigated(self, vector: mitigations::AttackVector) -> bool;
+}
+// Display for Mitigations: Linux `cpu_print_attack_vectors`.
+pub fn mitigations::parse_cmdline<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+    attack_vectors: bool,
+    unsupported: impl FnMut(mitigations::Unsupported<'a>),
+) -> mitigations::Mitigations;
+/// Record the selection: once, on the boot CPU, before any mitigation is
+/// selected from it.
+pub fn mitigations::select(mitigations: mitigations::Mitigations);
+pub fn mitigations::selected() -> mitigations::Mitigations; // DEFAULT if never recorded
+pub fn mitigations::cpu_mitigations_off() -> bool;
+pub fn mitigations::cpu_mitigations_auto_nosmt() -> bool;
+pub fn mitigations::cpu_attack_vector_mitigated(vector: mitigations::AttackVector) -> bool;
+
+/// Spectre v2 (x86_64): what `mitigations=` leaves of the baseline. Linux
+/// `should_mitigate_vuln`, `spectre_v2_select_mitigation` and
+/// `spectre_v2_user_select_mitigation` for their `auto` commands.
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::spec_ctrl::Bug { SpectreV2, SpectreV2User, SpecStoreBypass }
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::should_mitigate_vuln(
+    bug: x86_64::spec_ctrl::Bug,
+    mitigations: mitigations::Mitigations,
+) -> bool;
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::spec_ctrl::SpectreV2Status {
+    pub kernel: bool, // Automatic IBRS, else legacy IBRS
+    pub stibp: bool,  // STIBP for every task
+}
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::spectre_v2_select(
+    mitigations: mitigations::Mitigations,
+) -> x86_64::spec_ctrl::SpectreV2Status;
+/// Select from `mitigations::selected()`: once, on the boot CPU, before
+/// its first `configure_current_cpu`.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::select_spectre_v2_mitigation() -> x86_64::spec_ctrl::SpectreV2Status;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::spectre_v2_status() -> x86_64::spec_ctrl::SpectreV2Status;
+
+/// Speculative Store Bypass (x86_64): one system-wide mode, selected on the
+/// boot CPU before its first `configure_current_cpu`. Linux
+/// `enum ssb_mitigation`, `ssb_parse_cmdline`, `ssb_select_mitigation`.
+/// `auto` follows `mitigations::selected()`. See `cpu-security.md`.
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::spec_ctrl::SsbMode { None, Disable, Prctl, Seccomp }
+#[cfg(target_arch = "x86_64")]
+impl x86_64::spec_ctrl::SsbMode {
+    pub const fn as_str(self) -> &'static str; // Linux `ssb_strings[]`
+    pub const fn per_task(self) -> bool;       // Prctl | Seccomp
+}
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::spec_ctrl::SsbStatus { pub mode: SsbMode, pub bug: bool }
+#[cfg(target_arch = "x86_64")]
+impl x86_64::spec_ctrl::SsbStatus {
+    pub const fn report(self) -> &'static str; // "Not affected" without the flaw
+}
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::spec_ctrl::SsbCmd { Auto, On, Off, Prctl, Seccomp }
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::spec_ctrl::SsbCmdline<'a> {
+    pub cmd: SsbCmd, pub ignored: Option<&'a str>,
+}
+/// `spec_store_bypass_disable=` / `nospec_store_bypass_disable` from the
+/// command line's whitespace-separated tokens.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::parse_ssb_cmdline<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+) -> x86_64::spec_ctrl::SsbCmdline<'a>;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::select_ssb_mitigation(cmd: SsbCmd) -> SsbStatus;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::ssb_status() -> SsbStatus; // `auto` if never selected
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::spectre_v2_bug_present() -> bool;
+/// Make this CPU's SSBD follow the incoming task (`TIF_SSBD`), in the
+/// register of the system's `SsbdForm`. Writes it only when the task's
+/// setting differs from the CPU's.
+/// Safety: CPL0, on `cpu` itself, interrupts masked.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::spec_ctrl::switch_task_ssbd(cpu: usize, ssbd: bool);
+/// The setting `cpu`'s task switch last applied (its compare mirror).
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::task_ssbd(cpu: usize) -> bool;
+
+/// Where SSBD lives: `IA32_SPEC_CTRL`, AMD's paravirtual `VIRT_SPEC_CTRL`,
+/// or a family-specific bit of AMD's `LS_CFG`, which the threads of a Zen
+/// core share. Linux `X86_FEATURE_{SPEC_CTRL_SSBD,AMD_SSBD,VIRT_SSBD,
+/// LS_CFG_SSBD}`. One value for the system. See `cpu-security.md`.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::amd_ssbd::MSR_AMD64_VIRT_SPEC_CTRL: u32 = 0xC001_011F;
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::amd_ssbd::SsbdForm {
+    None, SpecCtrl, VirtSpecCtrl, LsCfg { bit: u8, core_shared: bool },
+}
+#[cfg(target_arch = "x86_64")]
+impl x86_64::amd_ssbd::SsbdForm {
+    pub const fn msr(self) -> Option<u32>;
+    pub const fn mask(self) -> u64;
+    pub const fn is_amd(self) -> bool; // VirtSpecCtrl | LsCfg
+}
+/// Select the form from the executing CPU; `select_ssb_mitigation` calls it
+/// on the boot CPU. On an `LS_CFG` CPU it toggles the bit once.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::amd_ssbd::select_form() -> x86_64::amd_ssbd::SsbdForm;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::amd_ssbd::form() -> x86_64::amd_ssbd::SsbdForm;
+/// Whether SSBD is in force for the executing thread, read from the form's
+/// register (on a shared core: this thread's own hold). Safety: CPL0 on `cpu`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::amd_ssbd::thread_ssbd(cpu: usize) -> Option<bool>;
+
+/// The MSRs a system sleep carries on the boot CPU: Linux
+/// `pm_save_spec_msr` (`arch/x86/power/cpu.c`). SPEC_CTRL, TSX_CTRL,
+/// TSX_FORCE_ABORT, MCU_OPT_CTRL, AMD LS_CFG and DE_CFG, each saved when
+/// its `Gate` feature is present and the MSR reads.
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::pm_msr::Gate {
+    SpecCtrl, TsxCtrl, TsxForceAbort, SrbdsCtrl, LsCfgSsbd, LfenceRdtsc,
+}
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::pm_msr::SAVED_MSRS: [(u32, x86_64::pm_msr::Gate); 6];
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::pm_msr::SavedMsrs { /* valid mask + values */ }
+#[cfg(target_arch = "x86_64")]
+impl x86_64::pm_msr::SavedMsrs {
+    pub const EMPTY: Self;
+    pub fn save(has: impl Fn(Gate) -> bool, read: impl Fn(u32) -> Result<u64, MsrFault>) -> Self;
+    /// Writes every saved value back; returns the entries that did not
+    /// read back as saved, one bit per `SAVED_MSRS` index.
+    pub fn restore(
+        &self,
+        read: impl Fn(u32) -> Result<u64, MsrFault>,
+        write: impl Fn(u32, u64) -> Result<(), MsrFault>,
+    ) -> u8;
+    pub fn value(&self, msr: u32) -> Option<u64>;
+}
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::pm_msr::lost_bit(msr: u32) -> u8;
+/// Called by `s3_resume::save_resume_context`. Safety: CPL0 on the CPU
+/// that will wake, interrupts masked, no task switch before the sleep.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::pm_msr::save_context();
+/// Called by `s3_resume::s3_wake_continuation`, for S3 and for a restored
+/// hibernation image. Re-runs the CPU's policy transition if SPEC_CTRL did
+/// not take its saved value. Safety: CPL0 on the saving CPU, interrupts
+/// masked, kernel page tables, IDT and per-CPU base live.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::pm_msr::restore_context() -> u8;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::pm_msr::saved_context() -> x86_64::pm_msr::SavedMsrs;
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::alloc_counter_filtered(
@@ -666,6 +841,48 @@ pub mod xsave {
   after AIBRSE is active; rejected AIBRSE writes retain legacy IBRS. Failed
   multi-MSR transitions attempt to restore the complete entry policy before
   publishing `Failed`.
+- **x86 `SPEC_CTRL.SSBD` belongs to the selected Speculative Store Bypass
+  mode, and in the per-task modes to the running task.** The mode is
+  selected once on the boot CPU, before any CPU's first transition, and is
+  read-only afterwards. The baseline owns the SSBD bit in every mode and
+  sets it only in `SsbMode::Disable`. In `Prctl`/`Seccomp` a Protected
+  transition verifies that the CPU takes and drops SSBD, arms that CPU's
+  task switch with the verified baseline, and restores the running task's
+  bit before returning; a CPU that advertises SSBD and fails the check is
+  `Failed`. `switch_task_ssbd` runs only on its own CPU with interrupts
+  masked, so it never interleaves with a transition, and it writes
+  `SPEC_CTRL` only as `baseline | SSBD?` and only when the incoming task's
+  setting differs from the CPU's. A raw `spec_ctrl::write` disarms the
+  switch until the next transition. The invariant the scheduler relies on:
+  while a CPU's installed task identity names task T, `SPEC_CTRL.SSBD` on
+  that CPU equals T's setting as of that installation or T's last refresh.
+- **The same holds for the AMD forms of SSBD, with one weakening on a
+  shared core.** `VIRT_SPEC_CTRL` and the `LS_CFG` bit of families 15h and
+  16h are per-thread registers and follow the rules above bit for bit. The
+  `LS_CFG` bit of a Zen core is the OR of what its threads want
+  (`amd_ssbd::CoreSsb`): a thread changes the count only for itself, on
+  its own CPU with interrupts masked, and the register only under the
+  core's lock, on the 0-to-1 and 1-to-0 edges; a policy transition writes
+  what the count demands and never clears the bit under a sibling that
+  wants it. So while a CPU's installed task identity names a task with
+  SSBD, the core's bit is set; a task without SSBD may run with it set.
+  A thread is linked to its core once and stays linked across offlining.
+- **The mitigation selection is made once, before any CPU applies it.**
+  The boot CPU records `mitigations=` (`mitigations::select`), then selects
+  the Spectre v2 baseline and the Speculative Store Bypass mode from it,
+  then runs its first `configure_current_cpu`; nothing writes any of the
+  three afterwards. Every CPU's Protected transition applies the same
+  selection, so `State::Protected` means "the selected baseline was
+  verified on this CPU", which under `mitigations=off` is an empty one. A
+  control the selection leaves out is still owned by the baseline and is
+  cleared, never left as firmware set it.
+- **The boot CPU's speculation MSRs survive a system sleep.**
+  `s3_resume::save_resume_context` saves Linux's `pm_save_spec_msr` list
+  (`x86_64::pm_msr`) and `s3_wake_continuation` writes it back before the
+  device resume hook runs, for S3 and for a restored hibernation image. A
+  `SPEC_CTRL` that does not read back as saved re-runs the CPU's policy
+  transition, so the published state is never one the wake did not verify.
+  The application processors reapply their policy in their bring-up.
 - **All domain / TLB / cache / MSR intrinsics are wrapped with
   `compiler_fence(SeqCst)` before and after the `asm!`.** Under fat
   LTO (see `build/` §4) the `"memory"` clobber alone is not enough

@@ -108,6 +108,11 @@ Where `name_max` is 14 for the legacy magic flavours and 30 for
 the long-name flavours. A zero `d_ino` marks an unused entry.
 Names are NUL-terminated (or end at `name_max`).
 
+A readdir position (`DirOps::readdir_async`) is the byte offset of a slot,
+rounded up to a slot boundary as `minix_readdir` does; an entry's `next` is
+the slot after it. Unlink zeroes the slot in place and create fills the
+first free one, so a linked entry's position never moves.
+
 ## 6. Zone indexing
 
 Logical block within a file → zone number lookup uses a tiered

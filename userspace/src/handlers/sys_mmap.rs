@@ -512,9 +512,6 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     // a DSO's VMAs by `(dev, ino)` and reads the ELF header at the offset-0
     // one, so ld.so's mappings must not look anonymous.
     //
-    // LINUX-GAP: the eager private-file copy (MAP_POPULATE / MAP_LOCKED
-    // without MAP_NONBLOCK) registers no file owner and therefore still
-    // renders as `00:00 0` with no path; Linux keeps `vm_file` there too.
     // A memfd has no open path; `show_map_vma` prints its `d_path`,
     // `/memfd:<name> (deleted)`.
     // `VM_MAYWRITE` of a shared file mapping: only a descriptor open for
@@ -539,6 +536,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 })
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
+            _mount: fd::with_table(current_task_id(), |table| table.description(fd as u32))
+                .flatten()
+                .and_then(|description| description.mount_reference()),
         })
     });
     // Filesystem identity callbacks run before every VMA/owner transaction.
@@ -1310,6 +1310,14 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             // Each first touch reads exactly that file page into a private frame.
             alloc::vec::Vec::new()
         } else {
+            // `MAP_POPULATE` / `MAP_LOCKED`: the private copies are read now,
+            // but the VMA is still the file's (`vm_file`). It gets the owner
+            // row a lazy private mapping gets — provenance, mount reference,
+            // truncate revocation — over frames already resident, the state
+            // a lazy one reaches once every page has been touched.
+            private_file_ops = Some(Arc::clone(&ops));
+            narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
+            narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
             match load_file_mapping_pages(&ops, offset, len_bytes, pages) {
                 Ok(frames) => frames,
                 Err(()) => {
@@ -1379,7 +1387,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 } else {
                     RegionPerms(0)
                 }
-        } else if lazy_private_file {
+        } else if private_file_ops.is_some() {
+            // An eagerly read private mapping too: a page a truncate zaps
+            // faults back through the file (SIGBUS past EOF), not as zero.
             perms | RegionPerms::FILE_DEMAND
         } else {
             perms
@@ -1500,6 +1510,21 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         }
                     },
                     |receipt| {
+                        if !lazy_private_file {
+                            // The eagerly read copies are the region's
+                            // frames: map them now, as an unowned
+                            // mapping would.
+                            // SAFETY: the root and VMA transaction remain live.
+                            return match unsafe { as_ref.materialize_mapping_locked(receipt) } {
+                                Ok(()) => Ok(()),
+                                Err(error) => {
+                                    // SAFETY: the VMA transaction remains held
+                                    // and the receipt names a private mapping.
+                                    let _ = unsafe { as_ref.rollback_mapping_locked(receipt) };
+                                    Err(error)
+                                }
+                            };
+                        }
                         eager_file_population = as_ref
                             .perms_covering(receipt.base(), receipt.len())
                             .is_some_and(|perms| {

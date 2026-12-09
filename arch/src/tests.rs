@@ -170,7 +170,7 @@ kernel_test_in!("arch/speculation", smoke_speculation_state_is_per_cpu);
 #[cfg(target_arch = "x86_64")]
 fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
     use crate::x86_64::spec_ctrl::{
-        desired_value, SpecCtrlFeatures, SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP,
+        desired_value, Baseline, SpecCtrlFeatures, SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP,
     };
     let unowned = 1u64 << 40;
     let features = SpecCtrlFeatures {
@@ -181,22 +181,77 @@ fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
         l1d_flush: false,
         auto_ibrs: false,
     };
-    let (enabled, supported) = match desired_value(unowned | SPEC_CTRL_STIBP, features, true) {
+    let (enabled, supported) = match desired_value(
+        unowned | SPEC_CTRL_STIBP,
+        features,
+        true,
+        Baseline::auto(true),
+    ) {
         Some(values) => values,
         None => return TestResult::Fail("supported policy unexpectedly returned None"),
     };
     if supported != SPEC_CTRL_IBRS | SPEC_CTRL_SSBD {
         return TestResult::Fail("policy mask included an unsupported feature");
     }
-    if enabled & unowned == 0 || enabled & SPEC_CTRL_STIBP == 0 {
+    if enabled & unowned == 0 || enabled & SPEC_CTRL_STIBP == 0 || enabled & supported != supported
+    {
         return TestResult::Fail("enable policy clobbered a pre-existing bit");
     }
-    let (disabled, _) = desired_value(enabled, features, false).unwrap();
+    let (disabled, _) = desired_value(enabled, features, false, Baseline::auto(true)).unwrap();
     if disabled & unowned == 0
         || disabled & SPEC_CTRL_STIBP == 0
         || disabled & (SPEC_CTRL_IBRS | SPEC_CTRL_SSBD) != 0
     {
         return TestResult::Fail("disable policy clobbered unsupported or unowned bits");
+    }
+    // Outside `spec_store_bypass_disable=on` the baseline owns SSBD without
+    // setting it: a value left by firmware or a previous kernel is cleared,
+    // and the bit is then the running task's.
+    let (per_task, owned) = desired_value(enabled, features, true, Baseline::auto(false)).unwrap();
+    if owned != supported
+        || per_task & SPEC_CTRL_SSBD != 0
+        || per_task & SPEC_CTRL_IBRS == 0
+        || per_task & unowned == 0
+        || per_task & SPEC_CTRL_STIBP == 0
+    {
+        return TestResult::Fail("per-task SSBD baseline set SSBD or dropped another bit");
+    }
+    // A control `mitigations=` deselected is owned and left clear, like
+    // SSBD above; the ones still selected are set.
+    let all = SpecCtrlFeatures {
+        stibp: true,
+        ..features
+    };
+    let every = SPEC_CTRL_IBRS | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
+    for (baseline, want) in [
+        (
+            Baseline {
+                ibrs: false,
+                stibp: false,
+                ssbd: false,
+            },
+            0,
+        ),
+        (
+            Baseline {
+                ibrs: false,
+                stibp: true,
+                ssbd: false,
+            },
+            SPEC_CTRL_STIBP,
+        ),
+        (
+            Baseline {
+                ibrs: true,
+                stibp: false,
+                ssbd: true,
+            },
+            SPEC_CTRL_IBRS | SPEC_CTRL_SSBD,
+        ),
+    ] {
+        if desired_value(unowned | every, all, true, baseline) != Some((unowned | want, every)) {
+            return TestResult::Fail("a deselected baseline control was set or left unowned");
+        }
     }
     TestResult::Pass
 }
@@ -210,10 +265,14 @@ kernel_test_in!(
 fn smoke_amd_speculation_registers() -> TestResult {
     use crate::x86_64::msr::{MsrFault::GeneralProtection, IA32_EFER};
     use crate::x86_64::spec_ctrl::{
-        apply_controls, ApplyResult, SpecCtrlFeatures, EFER_AUTOIBRS, MSR_IA32_SPEC_CTRL,
+        apply_controls, ApplyResult, Baseline, SpecCtrlFeatures, EFER_AUTOIBRS, MSR_IA32_SPEC_CTRL,
         SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP, VERIFIED_AUTO_IBRS,
     };
     use core::cell::Cell;
+
+    // `mitigations=auto`, with and without `spec_store_bypass_disable=on`.
+    let on = Baseline::auto(true);
+    let per_task = Baseline::auto(false);
 
     let ibpb = SpecCtrlFeatures::from_leaves(0, 1 << 12 | 1 << 25, 0);
     if !ibpb.ibpb || ibpb.ibrs || ibpb.ssbd {
@@ -241,9 +300,9 @@ fn smoke_amd_speculation_registers() -> TestResult {
             Err(GeneralProtection)
         }
     };
-    if apply_controls(auto_only, true, read, write) != Ok(VERIFIED_AUTO_IBRS)
+    if apply_controls(auto_only, true, per_task, read, write) != Ok(VERIFIED_AUTO_IBRS)
         || efer.get() != 0x901 | EFER_AUTOIBRS
-        || apply_controls(auto_only, false, read, write) != Ok(0)
+        || apply_controls(auto_only, false, per_task, read, write) != Ok(0)
         || efer.get() != 0x901
     {
         return TestResult::Fail(
@@ -253,7 +312,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
 
     // A hypervisor which silently ignores AIBRSE must either use verified
     // legacy IBRS or fail when unavailable.
-    if apply_controls(auto_only, true, read, |_, _| Ok(())) != Err(ApplyResult::Fault) {
+    if apply_controls(auto_only, true, per_task, read, |_, _| Ok(())) != Err(ApplyResult::Fault) {
         return TestResult::Fail("ignored AutoIBRS write reported protection");
     }
     let ryzen = SpecCtrlFeatures::from_leaves(0x1000_0010, 0x791e_f257, 0x0006_2fcf);
@@ -274,16 +333,30 @@ fn smoke_amd_speculation_registers() -> TestResult {
         }
         _ => Err(GeneralProtection),
     };
+    // `spec_store_bypass_disable=on`: SSBD is part of every CPU's baseline.
     let amd_bits = SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
     if !ryzen.ibpb
-        || apply_controls(ryzen, true, read, write) != Ok(VERIFIED_AUTO_IBRS | amd_bits as u8)
+        || apply_controls(ryzen, true, on, read, write) != Ok(VERIFIED_AUTO_IBRS | amd_bits as u8)
         || ctrl.get() != 1 << 42 | amd_bits
         || efer.get() != 0x901 | EFER_AUTOIBRS
-        || apply_controls(ryzen, false, read, write) != Ok(0)
+        || apply_controls(ryzen, false, on, read, write) != Ok(0)
         || ctrl.get() != 1 << 42
         || efer.get() != 0x901
     {
         return TestResult::Fail("Ryzen 7600X policy failed enable or disable/readback");
+    }
+    // The default, per-task control: the baseline is AutoIBRS + STIBP and
+    // clears an SSBD that was already set.
+    ctrl.set(1 << 42 | SPEC_CTRL_SSBD);
+    if apply_controls(ryzen, true, per_task, read, write)
+        != Ok(VERIFIED_AUTO_IBRS | SPEC_CTRL_STIBP as u8)
+        || ctrl.get() != 1 << 42 | SPEC_CTRL_STIBP
+        || efer.get() != 0x901 | EFER_AUTOIBRS
+        || apply_controls(ryzen, false, per_task, read, write) != Ok(0)
+        || ctrl.get() != 1 << 42
+        || efer.get() != 0x901
+    {
+        return TestResult::Fail("Ryzen 7600X default baseline set SSBD or left it set");
     }
     let ignore_auto = |reg, value| {
         if reg == IA32_EFER {
@@ -292,7 +365,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
             write(reg, value)
         }
     };
-    if apply_controls(ryzen, true, read, ignore_auto) != Ok((SPEC_CTRL_IBRS | amd_bits) as u8) {
+    if apply_controls(ryzen, true, on, read, ignore_auto) != Ok((SPEC_CTRL_IBRS | amd_bits) as u8) {
         return TestResult::Fail("failed AutoIBRS readback did not select legacy IBRS");
     }
     // Simulate a SPEC_CTRL implementation ignoring writes. Once the requested
@@ -304,7 +377,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
             write(reg, value)
         }
     };
-    if apply_controls(ryzen, true, read, ignore_ctrl) != Err(ApplyResult::Fault)
+    if apply_controls(ryzen, true, on, read, ignore_ctrl) != Err(ApplyResult::Fault)
         || efer.get() != 0x901
     {
         return TestResult::Fail("SPEC_CTRL readback failure did not roll back AutoIBRS");
@@ -313,6 +386,1529 @@ fn smoke_amd_speculation_registers() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/speculation", smoke_amd_speculation_registers);
+
+/// `spec_store_bypass_disable=` and `nospec_store_bypass_disable`, as Linux's
+/// `ssb_parse_cmdline` / `nossb_parse_cmdline` early parameters read them.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssb_cmdline() -> TestResult {
+    use crate::x86_64::spec_ctrl::{parse_ssb_cmdline, SsbCmd};
+    let parse = |line: &'static str| parse_ssb_cmdline(line.split_ascii_whitespace());
+    for (line, want) in [
+        ("", SsbCmd::Auto),
+        ("quiet root=PARTLABEL=NARF_ROOT nosmp", SsbCmd::Auto),
+        ("spec_store_bypass_disable=auto", SsbCmd::Auto),
+        ("spec_store_bypass_disable=on", SsbCmd::On),
+        ("spec_store_bypass_disable=off", SsbCmd::Off),
+        ("spec_store_bypass_disable=prctl", SsbCmd::Prctl),
+        ("spec_store_bypass_disable=seccomp", SsbCmd::Seccomp),
+        (
+            "quiet spec_store_bypass_disable=seccomp nosmp",
+            SsbCmd::Seccomp,
+        ),
+        // Each occurrence overwrites the one before.
+        (
+            "spec_store_bypass_disable=on spec_store_bypass_disable=prctl",
+            SsbCmd::Prctl,
+        ),
+        // `nospec_store_bypass_disable` wins wherever it stands.
+        ("nospec_store_bypass_disable", SsbCmd::Off),
+        (
+            "nospec_store_bypass_disable spec_store_bypass_disable=on",
+            SsbCmd::Off,
+        ),
+        (
+            "spec_store_bypass_disable=on nospec_store_bypass_disable",
+            SsbCmd::Off,
+        ),
+        // Parameter names take `-` for `_`.
+        ("spec-store-bypass-disable=on", SsbCmd::On),
+        ("nospec-store-bypass-disable", SsbCmd::Off),
+        // A bare name has no value to act on; other keys do not match.
+        ("spec_store_bypass_disable", SsbCmd::Auto),
+        ("xspec_store_bypass_disable=on", SsbCmd::Auto),
+        ("spec_store_bypass_disable_x=on", SsbCmd::Auto),
+        // What follows `--` belongs to init.
+        ("-- spec_store_bypass_disable=on", SsbCmd::Auto),
+        (
+            "spec_store_bypass_disable=seccomp -- nospec_store_bypass_disable",
+            SsbCmd::Seccomp,
+        ),
+    ] {
+        let parsed = parse(line);
+        if parsed.cmd != want || parsed.ignored.is_some() {
+            return TestResult::Fail("spec_store_bypass_disable= selected the wrong mode");
+        }
+    }
+    // An unknown value is ignored and reported; a valid one elsewhere stands.
+    let unknown = parse("spec_store_bypass_disable=yes");
+    let kept = parse("spec_store_bypass_disable=on spec_store_bypass_disable=ON");
+    if unknown.cmd != SsbCmd::Auto
+        || unknown.ignored != Some("yes")
+        || kept.cmd != SsbCmd::On
+        || kept.ignored != Some("ON")
+    {
+        return TestResult::Fail("unknown spec_store_bypass_disable= value was not ignored");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssb_cmdline);
+
+/// Mode selection (Linux `ssb_select_mitigation`), the flaw's detection
+/// (`cpu_set_bug_bits`) and the strings each mode reports (`ssb_strings`).
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssb_mode_selection() -> TestResult {
+    use crate::x86_64::ident::Vendor;
+    use crate::x86_64::spec_ctrl::{
+        spectre_v2_bug, ssb_bug, ssb_select, SsbCmd, SsbMode, SsbStatus, ARCH_CAP_SSB_NO,
+    };
+    for (cmd, want) in [
+        (SsbCmd::Auto, SsbMode::Prctl),
+        (SsbCmd::Prctl, SsbMode::Prctl),
+        (SsbCmd::Seccomp, SsbMode::Seccomp),
+        (SsbCmd::On, SsbMode::Disable),
+        (SsbCmd::Off, SsbMode::None),
+    ] {
+        if ssb_select(cmd, true, true, true) != want {
+            return TestResult::Fail("spec_store_bypass_disable= mapped to the wrong mode");
+        }
+        // Nothing to mitigate, or nothing to mitigate it with.
+        if ssb_select(cmd, false, true, true) != SsbMode::None
+            || ssb_select(cmd, true, false, true) != SsbMode::None
+        {
+            return TestResult::Fail("a mode was selected without the flaw or without SSBD");
+        }
+        // With the user-to-user vector unmitigated (`mitigations=off`),
+        // `auto` selects nothing; a mode asked for by name still stands.
+        let unmitigated = if cmd == SsbCmd::Auto {
+            SsbMode::None
+        } else {
+            want
+        };
+        if ssb_select(cmd, true, true, false) != unmitigated {
+            return TestResult::Fail("mitigations= changed more than the auto mode, or not that");
+        }
+    }
+    if SsbMode::Prctl.per_task() != SsbMode::Seccomp.per_task()
+        || !SsbMode::Prctl.per_task()
+        || SsbMode::Disable.per_task()
+        || SsbMode::None.per_task()
+    {
+        return TestResult::Fail("per-task modes misclassified");
+    }
+    for (mode, bug, want) in [
+        (SsbMode::None, true, "Vulnerable"),
+        (
+            SsbMode::Disable,
+            true,
+            "Mitigation: Speculative Store Bypass disabled",
+        ),
+        (
+            SsbMode::Prctl,
+            true,
+            "Mitigation: Speculative Store Bypass disabled via prctl",
+        ),
+        (
+            SsbMode::Seccomp,
+            true,
+            "Mitigation: Speculative Store Bypass disabled via prctl and seccomp",
+        ),
+        (SsbMode::None, false, "Not affected"),
+    ] {
+        if (SsbStatus { mode, bug }).report() != want {
+            return TestResult::Fail("Speculative Store Bypass report differs from Linux");
+        }
+    }
+    // Zen 4 (family 19h) and current Intel cores have the flaw; AMD families
+    // 0fh to 12h, the Silvermont/Airmont Atoms, the in-order Atoms and CPUs
+    // enumerating SSB_NO do not.
+    let affected = [
+        (Vendor::Amd, 0x19, 0x61, 0, false),
+        (Vendor::Amd, 0x17, 0x60, 0, false),
+        (Vendor::Hygon, 0x18, 0x00, 0, false),
+        (Vendor::Intel, 6, 0x9E, 0, false),
+        (Vendor::Zhaoxin, 7, 0x3B, 0, false),
+    ];
+    let unaffected = [
+        (Vendor::Amd, 0x0f, 0x6B, 0, false),
+        (Vendor::Amd, 0x12, 0x01, 0, false),
+        (Vendor::Amd, 0x1a, 0x44, 0, true),
+        (Vendor::Intel, 6, 0x37, 0, false),
+        (Vendor::Intel, 6, 0x4C, 0, false),
+        (Vendor::Intel, 6, 0x1C, 0, false),
+        (Vendor::Intel, 6, 0x9E, ARCH_CAP_SSB_NO, false),
+    ];
+    if affected
+        .iter()
+        .any(|&(vendor, family, model, caps, no)| !ssb_bug(vendor, family, model, caps, no))
+        || unaffected
+            .iter()
+            .any(|&(vendor, family, model, caps, no)| ssb_bug(vendor, family, model, caps, no))
+    {
+        return TestResult::Fail("Speculative Store Bypass susceptibility differs from Linux");
+    }
+    if !spectre_v2_bug(Vendor::Amd, 0x19, 0x61)
+        || spectre_v2_bug(Vendor::Zhaoxin, 7, 0x3B)
+        || spectre_v2_bug(Vendor::Intel, 6, 0x1C)
+    {
+        return TestResult::Fail("Spectre v2 susceptibility differs from Linux");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssb_mode_selection);
+
+/// `mitigations=` is read as Linux reads it (`mitigations_parse_cmdline`):
+/// a global option matched as a prefix, then the attack vectors to leave
+/// unmitigated where the architecture has them, with Linux's two
+/// "Unsupported" outcomes and its accumulation across occurrences.
+fn smoke_mitigations_cmdline() -> TestResult {
+    use crate::mitigations::{
+        parse_cmdline, AttackVector, CpuMitigations, Mitigations, SmtMitigations, Unsupported,
+    };
+    use AttackVector::{GuestGuest, GuestHost, UserKernel, UserUser};
+
+    let vectors = |m: Mitigations| {
+        [UserKernel, UserUser, GuestHost, GuestGuest].map(|v| m.attack_vector_mitigated(v))
+    };
+    let both = [true, true, false, false];
+    let default = Mitigations::DEFAULT;
+    if default.global() != CpuMitigations::Auto
+        || vectors(default) != both
+        || default.smt() != SmtMitigations::Auto
+        || default.off()
+        || default.auto_nosmt()
+    {
+        return TestResult::Fail("the default selection is not Linux's");
+    }
+    // (value, attack-vector controls, result, global, vectors, smt)
+    let none = [false; 4];
+    let cases = [
+        (
+            "auto",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        (
+            "off",
+            true,
+            Ok(()),
+            CpuMitigations::Off,
+            none,
+            SmtMitigations::Off,
+        ),
+        (
+            "off",
+            false,
+            Ok(()),
+            CpuMitigations::Off,
+            none,
+            SmtMitigations::Off,
+        ),
+        (
+            "auto,nosmt",
+            false,
+            Ok(()),
+            CpuMitigations::AutoNosmt,
+            both,
+            SmtMitigations::On,
+        ),
+        (
+            "auto,no_user_user",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            [true, false, false, false],
+            SmtMitigations::Auto,
+        ),
+        (
+            "auto,no_user_kernel,no_cross_thread",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            [false, true, false, false],
+            SmtMitigations::Off,
+        ),
+        (
+            "auto,nosmt,no_user_user",
+            true,
+            Ok(()),
+            CpuMitigations::AutoNosmt,
+            [true, false, false, false],
+            SmtMitigations::On,
+        ),
+        (
+            "auto,nosmt,no_cross_thread",
+            true,
+            Ok(()),
+            CpuMitigations::AutoNosmt,
+            both,
+            SmtMitigations::Off,
+        ),
+        (
+            "auto,no_guest_host,no_guest_guest",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // Without attack-vector controls the list is unsupported; the
+        // global option it follows has been applied.
+        (
+            "auto,no_user_user",
+            false,
+            Err(Unsupported::Value("auto,no_user_user")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // No global option at all: nothing changes.
+        (
+            "on",
+            true,
+            Err(Unsupported::Value("on")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // The global option is a prefix match: this is `off`, and then junk.
+        (
+            "offline",
+            true,
+            Err(Unsupported::Value("offline")),
+            CpuMitigations::Off,
+            none,
+            SmtMitigations::Off,
+        ),
+        // An unknown vector stops the list where it stands.
+        (
+            "auto,bogus,no_user_user",
+            true,
+            Err(Unsupported::Option("bogus")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        (
+            "auto,no_user_user,bogus,no_user_kernel",
+            true,
+            Err(Unsupported::Option("bogus")),
+            CpuMitigations::Auto,
+            [true, false, false, false],
+            SmtMitigations::Auto,
+        ),
+        (
+            "auto,",
+            true,
+            Err(Unsupported::Option("")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // Vector names are exact, unlike the global option.
+        (
+            "auto,no_user_users",
+            true,
+            Err(Unsupported::Option("no_user_users")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+    ];
+    for (arg, attack_vectors, want, global, mitigated, smt) in cases {
+        let mut m = Mitigations::DEFAULT;
+        if m.apply(arg, attack_vectors) != want
+            || m.global() != global
+            || vectors(m) != mitigated
+            || m.smt() != smt
+            || m.off() != (global == CpuMitigations::Off)
+            || m.auto_nosmt() != (global == CpuMitigations::AutoNosmt)
+        {
+            return TestResult::Fail("a mitigations= value was not read as Linux reads it");
+        }
+    }
+    // Occurrences accumulate: `auto` after `off` restores the global option
+    // and neither the vectors nor the SMT setting, as on Linux.
+    let mut m = Mitigations::DEFAULT;
+    if m.apply("off", true) != Ok(())
+        || m.apply("auto", true) != Ok(())
+        || m.off()
+        || vectors(m) != none
+        || m.smt() != SmtMitigations::Off
+    {
+        return TestResult::Fail("a later mitigations=auto did not accumulate as on Linux");
+    }
+    // The command line: every occurrence in order, nothing after `--`, and
+    // no other parameter.
+    let mut reported = [None, None];
+    let mut count = 0;
+    let line = "quiet mitigations=auto,nosmt xmitigations=off mitigations \
+                mitigations=wrong mitigations=auto,no_user_user,x -- mitigations=off";
+    let parsed = parse_cmdline(line.split_ascii_whitespace(), true, |what| {
+        if let Some(slot) = reported.get_mut(count) {
+            *slot = Some(what);
+        }
+        count += 1;
+    });
+    if parsed.global() != CpuMitigations::Auto
+        || vectors(parsed) != [true, false, false, false]
+        || parsed.smt() != SmtMitigations::On
+        || count != 2
+        || reported
+            != [
+                Some(Unsupported::Value("wrong")),
+                Some(Unsupported::Option("x")),
+            ]
+    {
+        return TestResult::Fail("the command line's mitigations= was misread");
+    }
+    if parse_cmdline(
+        "quiet -- mitigations=off".split_ascii_whitespace(),
+        true,
+        |_| {},
+    ) != Mitigations::DEFAULT
+    {
+        return TestResult::Fail("an init argument was read as mitigations=");
+    }
+    // Linux's log lines.
+    struct Line {
+        bytes: [u8; 96],
+        len: usize,
+    }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let end = self.len + s.len();
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(core::fmt::Error)?
+                .copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let renders = |what: &dyn core::fmt::Display, want: &str| {
+        let mut line = Line {
+            bytes: [0; 96],
+            len: 0,
+        };
+        core::fmt::write(&mut line, format_args!("{what}")).is_ok()
+            && line.bytes.get(..line.len) == Some(want.as_bytes())
+    };
+    let mut off = Mitigations::DEFAULT;
+    let _ = off.apply("off", true);
+    if !renders(
+        &Mitigations::DEFAULT,
+        "Enabled attack vectors: user_kernel, user_user, SMT mitigations: auto",
+    ) || !renders(&off, "Enabled attack vectors: SMT mitigations: off")
+    {
+        return TestResult::Fail("the attack vector line differs from Linux");
+    }
+    if !renders(
+        &Unsupported::Value("wrong"),
+        "Unsupported mitigations=wrong, system may still be vulnerable",
+    ) || !renders(
+        &Unsupported::Option("x"),
+        "Unsupported mitigations options x",
+    ) {
+        return TestResult::Fail("an unsupported-value message differs from Linux");
+    }
+    // The recorded selection survives its packing, for every combination.
+    let before = crate::mitigations::selected();
+    let mut ok = true;
+    for arg in [
+        "off",
+        "auto",
+        "auto,nosmt",
+        "auto,no_user_user",
+        "auto,nosmt,no_user_kernel,no_cross_thread",
+    ] {
+        let mut m = Mitigations::DEFAULT;
+        let _ = m.apply(arg, true);
+        crate::mitigations::__select_for_test(m);
+        ok &= crate::mitigations::selected() == m
+            && crate::mitigations::cpu_mitigations_off() == m.off()
+            && crate::mitigations::cpu_mitigations_auto_nosmt() == m.auto_nosmt()
+            && crate::mitigations::cpu_attack_vector_mitigated(UserUser)
+                == m.attack_vector_mitigated(UserUser);
+    }
+    crate::mitigations::__select_for_test(before);
+    if !ok {
+        return TestResult::Fail("the recorded mitigations= selection was not read back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("arch/speculation", smoke_mitigations_cmdline);
+
+/// What `mitigations=` does to the mitigations NARF has on x86_64: the
+/// kernel's Spectre v2 mitigation follows the user-to-kernel vector, STIBP
+/// the user-to-user vector and the cross-thread setting, and Speculative
+/// Store Bypass's `auto` the user-to-user vector (Linux
+/// `should_mitigate_vuln` and the three `*_select_mitigation`). The CPU's
+/// baseline then sets exactly what was selected.
+#[cfg(target_arch = "x86_64")]
+fn smoke_mitigations_select_x86_baseline() -> TestResult {
+    use crate::mitigations::Mitigations;
+    use crate::x86_64::msr::{MsrFault::GeneralProtection, IA32_EFER};
+    use crate::x86_64::spec_ctrl::{
+        apply_controls, should_mitigate_vuln, spectre_v2_select, ssb_select, Baseline, Bug,
+        SpecCtrlFeatures, SpectreV2Status, SsbCmd, SsbMode, EFER_AUTOIBRS, MSR_IA32_SPEC_CTRL,
+        SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP, VERIFIED_AUTO_IBRS,
+    };
+    use core::cell::Cell;
+
+    // (value, kernel mitigation, STIBP, SSB mode for `auto`)
+    for (arg, kernel, stibp, ssb) in [
+        ("auto", true, true, SsbMode::Prctl),
+        ("auto,nosmt", true, true, SsbMode::Prctl),
+        ("off", false, false, SsbMode::None),
+        ("auto,no_user_kernel", false, true, SsbMode::Prctl),
+        ("auto,no_user_user", true, false, SsbMode::None),
+        ("auto,no_cross_thread", true, false, SsbMode::Prctl),
+        (
+            "auto,no_guest_host,no_guest_guest",
+            true,
+            true,
+            SsbMode::Prctl,
+        ),
+    ] {
+        let mut m = Mitigations::DEFAULT;
+        if m.apply(arg, true).is_err() {
+            return TestResult::Fail("a supported mitigations= value was refused");
+        }
+        let mitigate = should_mitigate_vuln(Bug::SpecStoreBypass, m);
+        if spectre_v2_select(m) != (SpectreV2Status { kernel, stibp })
+            || should_mitigate_vuln(Bug::SpectreV2, m) != kernel
+            || ssb_select(SsbCmd::Auto, true, true, mitigate) != ssb
+            // A mode asked for by name is not second-guessed.
+            || ssb_select(SsbCmd::On, true, true, mitigate) != SsbMode::Disable
+            || ssb_select(SsbCmd::Seccomp, true, true, mitigate) != SsbMode::Seccomp
+        {
+            return TestResult::Fail("mitigations= selected the wrong x86 mitigations");
+        }
+    }
+
+    // A Zen 4 with everything set by firmware or a previous kernel.
+    let ryzen = SpecCtrlFeatures::from_leaves(0x1000_0010, 0x791e_f257, 0x0006_2fcf);
+    let efer = Cell::new(0x901 | EFER_AUTOIBRS);
+    let ctrl = Cell::new(1 << 42 | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD);
+    let read = |reg| match reg {
+        IA32_EFER => Ok(efer.get()),
+        MSR_IA32_SPEC_CTRL => Ok(ctrl.get()),
+        _ => Err(GeneralProtection),
+    };
+    let write = |reg, value| match reg {
+        IA32_EFER => {
+            efer.set(value);
+            Ok(())
+        }
+        MSR_IA32_SPEC_CTRL => {
+            ctrl.set(value);
+            Ok(())
+        }
+        _ => Err(GeneralProtection),
+    };
+    let baseline = |ibrs, stibp, ssbd| Baseline { ibrs, stibp, ssbd };
+    // (baseline, verified bits, EFER.AIBRSE, SPEC_CTRL)
+    for (selected, verified, aibrse, spec_ctrl) in [
+        // mitigations=off: nothing is set, and what was set is cleared.
+        (baseline(false, false, false), 0, 0, 0),
+        // mitigations=off spec_store_bypass_disable=on.
+        (
+            baseline(false, false, true),
+            SPEC_CTRL_SSBD as u8,
+            0,
+            SPEC_CTRL_SSBD,
+        ),
+        // mitigations=auto,no_user_kernel.
+        (
+            baseline(false, true, false),
+            SPEC_CTRL_STIBP as u8,
+            0,
+            SPEC_CTRL_STIBP,
+        ),
+        // mitigations=auto,no_user_user.
+        (
+            baseline(true, false, false),
+            VERIFIED_AUTO_IBRS,
+            EFER_AUTOIBRS,
+            0,
+        ),
+        // The default.
+        (
+            baseline(true, true, false),
+            VERIFIED_AUTO_IBRS | SPEC_CTRL_STIBP as u8,
+            EFER_AUTOIBRS,
+            SPEC_CTRL_STIBP,
+        ),
+    ] {
+        efer.set(0x901 | EFER_AUTOIBRS);
+        ctrl.set(1 << 42 | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD);
+        if apply_controls(ryzen, true, selected, read, write) != Ok(verified)
+            || efer.get() != 0x901 | aibrse
+            || ctrl.get() != 1 << 42 | spec_ctrl
+        {
+            return TestResult::Fail("the baseline did not set exactly the selected controls");
+        }
+    }
+    // Legacy IBRS follows the kernel selection too.
+    let legacy = SpecCtrlFeatures::from_leaves(1 << 26 | 1 << 27, 0, 0);
+    ctrl.set(SPEC_CTRL_IBRS | SPEC_CTRL_STIBP);
+    if apply_controls(legacy, true, baseline(false, true, false), read, write)
+        != Ok(SPEC_CTRL_STIBP as u8)
+        || ctrl.get() != SPEC_CTRL_STIBP
+        || apply_controls(legacy, true, baseline(true, false, false), read, write)
+            != Ok(SPEC_CTRL_IBRS as u8)
+        || ctrl.get() != SPEC_CTRL_IBRS
+    {
+        return TestResult::Fail("legacy IBRS did not follow the kernel selection");
+    }
+    // A CPU that will not drop Automatic IBRS keeps it and is reported so.
+    efer.set(0x901 | EFER_AUTOIBRS);
+    ctrl.set(0);
+    let ignore_efer = |reg, value| {
+        if reg == IA32_EFER {
+            Ok(())
+        } else {
+            write(reg, value)
+        }
+    };
+    if apply_controls(
+        ryzen,
+        true,
+        baseline(false, false, false),
+        read,
+        ignore_efer,
+    ) != Ok(VERIFIED_AUTO_IBRS)
+        || efer.get() != 0x901 | EFER_AUTOIBRS
+    {
+        return TestResult::Fail("a refused AutoIBRS clear was reported as cleared");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_mitigations_select_x86_baseline);
+
+/// The running system's baseline is the one selected at boot from the
+/// recorded `mitigations=`: no deselected control is set on this CPU, and
+/// every selected one the CPU has was verified.
+#[cfg(target_arch = "x86_64")]
+fn smoke_mitigations_live_baseline_follows_selection() -> TestResult {
+    use crate::speculation::{state, x86_controls, State};
+    use crate::x86_64::spec_ctrl::{spectre_v2_select, spectre_v2_status, SpecCtrlFeatures};
+
+    let selected = spectre_v2_status();
+    if selected != spectre_v2_select(crate::mitigations::selected()) {
+        return TestResult::Fail("the Spectre v2 selection does not follow mitigations=");
+    }
+    let cpu = crate::narf_arch_cpu_id();
+    if state(cpu) != State::Protected {
+        return TestResult::Skip("this CPU does not run the protected baseline");
+    }
+    let Some(controls) = x86_controls(cpu) else {
+        return TestResult::Skip("no verified SPEC_CTRL configuration on this CPU");
+    };
+    let features = SpecCtrlFeatures::probe();
+    if !selected.stibp && controls.stibp || !selected.kernel && controls.ibrs {
+        return TestResult::Fail("a deselected Spectre v2 control is set on this CPU");
+    }
+    if selected.stibp && features.stibp && !controls.stibp
+        || selected.kernel
+            && (features.auto_ibrs || features.ibrs)
+            && !(controls.auto_ibrs || controls.ibrs)
+    {
+        return TestResult::Fail("a selected Spectre v2 control is not set on this CPU");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "arch/speculation",
+    smoke_mitigations_live_baseline_follows_selection
+);
+
+/// The task switch writes SPEC_CTRL only when the incoming task's SSBD
+/// differs from the CPU's, on top of the CPU's own baseline, and an unarmed
+/// CPU records the request without writing.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_switch_writes_on_change() -> TestResult {
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::spec_ctrl::{
+        verify_ssbd_switch, SsbdSwitch, MSR_IA32_SPEC_CTRL, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP,
+    };
+    use core::cell::Cell;
+
+    let msr = Cell::new(1 << 42 | SPEC_CTRL_STIBP);
+    let writes = Cell::new(0u32);
+    let write = |value| {
+        msr.set(value);
+        writes.set(writes.get() + 1);
+    };
+    let slot = SsbdSwitch::new();
+
+    // Unarmed: the request is recorded, SPEC_CTRL is not touched.
+    slot.switch(true, write);
+    if writes.get() != 0 || !slot.task() {
+        return TestResult::Fail("an unarmed CPU wrote SPEC_CTRL or lost the task's request");
+    }
+    // Arming gives the running task its SSBD back, on top of the baseline.
+    let base = 1 << 42 | SPEC_CTRL_STIBP;
+    if !slot.arm(base | SPEC_CTRL_SSBD, |value| {
+        write(value);
+        true
+    }) || writes.get() != 1
+        || msr.get() != base | SPEC_CTRL_SSBD
+    {
+        return TestResult::Fail("arming did not restore the running task's SSBD");
+    }
+    // Opted-in task to opted-in task: no write. To a default task: one
+    // write clearing SSBD and nothing else. Default to default: no write.
+    // Back to the opted-in task: one write setting it.
+    for (ssbd, total, want) in [
+        (true, 1, base | SPEC_CTRL_SSBD),
+        (false, 2, base),
+        (false, 2, base),
+        (true, 3, base | SPEC_CTRL_SSBD),
+        (true, 3, base | SPEC_CTRL_SSBD),
+        (false, 4, base),
+    ] {
+        slot.switch(ssbd, write);
+        if writes.get() != total || msr.get() != want || slot.task() != ssbd {
+            return TestResult::Fail("SPEC_CTRL was not written exactly when SSBD changed");
+        }
+    }
+    // A failed re-arm leaves the CPU unarmed, and a disarmed CPU stops
+    // writing while still following the task.
+    slot.switch(true, write);
+    slot.disarm();
+    if slot.arm(base, |_| false) {
+        return TestResult::Fail("arming succeeded although SPEC_CTRL refused SSBD");
+    }
+    let before = writes.get();
+    slot.switch(false, write);
+    if writes.get() != before || slot.task() {
+        return TestResult::Fail("a disarmed CPU wrote SPEC_CTRL");
+    }
+
+    // Verification: SSBD must read back set and then clear; the MSR is left
+    // at the baseline. A CPU that ignores or faults the write is refused.
+    let ctrl = Cell::new(1 << 42 | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD);
+    let read = |reg| {
+        if reg == MSR_IA32_SPEC_CTRL {
+            Ok(ctrl.get())
+        } else {
+            Err(GeneralProtection)
+        }
+    };
+    let honest = |_reg, value| {
+        ctrl.set(value);
+        Ok(())
+    };
+    if verify_ssbd_switch(read, honest) != Some(base) || ctrl.get() != base {
+        return TestResult::Fail("SSBD switch verification rejected a working SPEC_CTRL");
+    }
+    if verify_ssbd_switch(read, |_, _| Ok(())).is_some()
+        || verify_ssbd_switch(read, |_, _| Err(GeneralProtection)).is_some()
+        || verify_ssbd_switch(|_| Err(GeneralProtection), honest).is_some()
+    {
+        return TestResult::Fail("SSBD switch verification accepted a SPEC_CTRL that ignores SSBD");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_switch_writes_on_change);
+
+/// On a CPU that booted into a per-task mode, the policy transition leaves
+/// the baseline without SSBD and the task switch armed; a re-applied policy
+/// keeps the running task's SSBD.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_policy_arms_task_switch() -> TestResult {
+    use crate::speculation::{configure_current_cpu, x86_controls, Policy, State};
+    use crate::x86_64::amd_ssbd::thread_ssbd;
+    use crate::x86_64::spec_ctrl::{ssb_status, switch_task_ssbd, task_ssbd, SsbMode};
+    let cpu = crate::narf_arch_cpu_id();
+    let ssb = ssb_status();
+    let Some(controls) = x86_controls(cpu) else {
+        return TestResult::Skip("no verified SPEC_CTRL configuration on this CPU");
+    };
+    match ssb.mode {
+        SsbMode::Disable if !controls.ssbd || controls.ssbd_switch => {
+            return TestResult::Fail(
+                "spec_store_bypass_disable=on did not set SSBD in the baseline",
+            )
+        }
+        SsbMode::None if controls.ssbd || controls.ssbd_switch => {
+            return TestResult::Fail("SSBD is in use although no mode was selected")
+        }
+        SsbMode::Prctl | SsbMode::Seccomp if controls.ssbd => {
+            return TestResult::Fail("a per-task mode left SSBD set in the baseline")
+        }
+        _ => {}
+    }
+    if !controls.ssbd_switch {
+        return TestResult::Skip("this CPU did not boot into per-task SSBD");
+    }
+    narf_lib::sync::without_interrupts(|| {
+        let was = task_ssbd(cpu);
+        // SAFETY: CPL0 on `cpu` with interrupts masked; the armed CPU
+        // verified its SSBD register takes the bit.
+        unsafe { switch_task_ssbd(cpu, true) };
+        // SAFETY: CPL0 on `cpu`; an armed CPU has the register.
+        let set = unsafe { thread_ssbd(cpu) } == Some(true);
+        // SAFETY: the test owns this pinned CPU; the policy is only re-applied.
+        let state = unsafe { configure_current_cpu(Policy::Protected) };
+        // SAFETY: as above.
+        let kept = unsafe { thread_ssbd(cpu) } == Some(true);
+        // SAFETY: as the first switch.
+        unsafe { switch_task_ssbd(cpu, false) };
+        // SAFETY: as above.
+        let cleared = unsafe { thread_ssbd(cpu) } == Some(false);
+        // SAFETY: as the first switch.
+        unsafe { switch_task_ssbd(cpu, was) };
+        if !set {
+            TestResult::Fail("an opted-in task did not get SSBD")
+        } else if state != State::Protected || !kept {
+            TestResult::Fail("re-applying the policy dropped the running task's SSBD")
+        } else if !cleared {
+            TestResult::Fail("a default task kept SSBD")
+        } else {
+            TestResult::Pass
+        }
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_policy_arms_task_switch);
+
+/// Which register carries SSBD is selected as Linux selects it: `SPEC_CTRL`
+/// where it is enumerated there (which takes precedence over the virtual
+/// form), then `VIRT_SPEC_CTRL`, then the `LS_CFG` bit of the family, and
+/// only where that register carries the bit.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_form_selection() -> TestResult {
+    use crate::x86_64::amd_ssbd::{
+        self, core_key, form_for, Msrs, SsbdForm, MSR_AMD64_VIRT_SPEC_CTRL,
+    };
+    use crate::x86_64::ident::Vendor;
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::MSR_AMD64_LS_CFG;
+    use crate::x86_64::spec_ctrl::{MSR_IA32_SPEC_CTRL, SPEC_CTRL_SSBD};
+    use core::cell::Cell;
+
+    let asked = Cell::new(0u32);
+    let zen = SsbdForm::LsCfg {
+        bit: 10,
+        core_shared: true,
+    };
+    // (vendor, family, SPEC_CTRL SSBD, VIRT_SSBD, LS_CFG works, form,
+    //  whether LS_CFG is looked at)
+    for (vendor, family, spec_ctrl, virt, works, want, probed) in [
+        (
+            Vendor::Amd,
+            0x19,
+            true,
+            false,
+            true,
+            SsbdForm::SpecCtrl,
+            false,
+        ),
+        (
+            Vendor::Intel,
+            6,
+            true,
+            false,
+            true,
+            SsbdForm::SpecCtrl,
+            false,
+        ),
+        // AMD_SSBD takes precedence over VIRT_SSBD.
+        (
+            Vendor::Amd,
+            0x17,
+            true,
+            true,
+            true,
+            SsbdForm::SpecCtrl,
+            false,
+        ),
+        (
+            Vendor::Amd,
+            0x17,
+            false,
+            true,
+            true,
+            SsbdForm::VirtSpecCtrl,
+            false,
+        ),
+        (
+            Vendor::Amd,
+            0x15,
+            false,
+            false,
+            true,
+            SsbdForm::LsCfg {
+                bit: 54,
+                core_shared: false,
+            },
+            true,
+        ),
+        (
+            Vendor::Amd,
+            0x16,
+            false,
+            false,
+            true,
+            SsbdForm::LsCfg {
+                bit: 33,
+                core_shared: false,
+            },
+            true,
+        ),
+        (Vendor::Amd, 0x17, false, false, true, zen, true),
+        (Vendor::Hygon, 0x18, false, false, true, zen, true),
+        // The register is not there, or does not carry the bit.
+        (Vendor::Amd, 0x17, false, false, false, SsbdForm::None, true),
+        // No LS_CFG bit is known for these, so none is tried.
+        (Vendor::Amd, 0x14, false, false, true, SsbdForm::None, false),
+        (Vendor::Amd, 0x19, false, false, true, SsbdForm::None, false),
+        (Vendor::Intel, 6, false, false, true, SsbdForm::None, false),
+    ] {
+        asked.set(0);
+        let form = form_for(vendor, family, spec_ctrl, virt, |_bit| {
+            asked.set(asked.get() + 1);
+            works
+        });
+        if form != want || (asked.get() != 0) != probed {
+            return TestResult::Fail("the SSBD form differs from the one Linux selects");
+        }
+    }
+    if SsbdForm::SpecCtrl.msr() != Some(MSR_IA32_SPEC_CTRL)
+        || SsbdForm::VirtSpecCtrl.msr() != Some(MSR_AMD64_VIRT_SPEC_CTRL)
+        || MSR_AMD64_VIRT_SPEC_CTRL != 0xC001_011F
+        || zen.msr() != Some(MSR_AMD64_LS_CFG)
+        || SsbdForm::None.msr().is_some()
+        || SsbdForm::SpecCtrl.mask() != SPEC_CTRL_SSBD
+        || SsbdForm::VirtSpecCtrl.mask() != SPEC_CTRL_SSBD
+        || zen.mask() != 1 << 10
+        || SsbdForm::None.mask() != 0
+        || SsbdForm::SpecCtrl.is_amd()
+        || SsbdForm::None.is_amd()
+        || !SsbdForm::VirtSpecCtrl.is_amd()
+        || !zen.is_amd()
+    {
+        return TestResult::Fail("an SSBD form names the wrong register or bit");
+    }
+
+    // LS_CFG must read, and take and drop the bit. It is left as found.
+    let reg = Cell::new(0u64);
+    let read = |msr| {
+        if msr == MSR_AMD64_LS_CFG {
+            Ok(reg.get())
+        } else {
+            Err(GeneralProtection)
+        }
+    };
+    let honest = Msrs {
+        read,
+        write: |_, value| {
+            reg.set(value);
+            Ok(())
+        },
+    };
+    for found in [0x0000_0200_0000_0040u64, 0x0000_0200_0000_0040 | 1 << 10] {
+        reg.set(found);
+        if !honest.probe_ls_cfg(10) || reg.get() != found {
+            return TestResult::Fail("a working LS_CFG was refused or left changed");
+        }
+    }
+    reg.set(0x40);
+    let ignored = Msrs {
+        read,
+        write: |_, _| Ok(()),
+    };
+    let faulting = Msrs {
+        read,
+        write: |_, _| Err(GeneralProtection),
+    };
+    let absent = Msrs {
+        read: |_| Err(GeneralProtection),
+        write: |_, _| Ok(()),
+    };
+    // A bit that reads as set whatever is written.
+    let stuck = Msrs {
+        read: |_| Ok(0x40 | 1 << 10),
+        write: |_, _| Ok(()),
+    };
+    if ignored.probe_ls_cfg(10)
+        || faulting.probe_ls_cfg(10)
+        || absent.probe_ls_cfg(10)
+        || stuck.probe_ls_cfg(10)
+        || reg.get() != 0x40
+    {
+        return TestResult::Fail("an LS_CFG that does not carry SSBD was accepted");
+    }
+
+    // A core is the APIC ID without its SMT bits: from the thread level of
+    // the extended topology leaf, else from AMD's leaf 8000_001Eh (Zen 1),
+    // else every CPU is its own.
+    if core_key(Some((1, 1 << 8, 5)), Some((9, 1 << 8)), 7) != 2
+        || core_key(Some((0, 1 << 8, 5)), None, 7) != 5
+        // Sub-leaf 0 is not the thread level: fall through.
+        || core_key(Some((1, 2 << 8, 5)), Some((9, 1 << 8)), 7) != 4
+        || core_key(None, Some((9, 1 << 8)), 7) != 4
+        || core_key(None, Some((8, 1 << 8)), 7) != 4
+        || core_key(None, Some((9, 0)), 7) != 9
+        || core_key(None, None, 7) != 7
+    {
+        return TestResult::Fail("SMT siblings were not grouped by core");
+    }
+
+    // The system's selection is read back as recorded.
+    let before = amd_ssbd::form();
+    let mut kept = true;
+    for form in [
+        SsbdForm::None,
+        SsbdForm::SpecCtrl,
+        SsbdForm::VirtSpecCtrl,
+        zen,
+        SsbdForm::LsCfg {
+            bit: 54,
+            core_shared: false,
+        },
+    ] {
+        amd_ssbd::__set_form_for_test(form);
+        kept &= amd_ssbd::form() == form;
+    }
+    amd_ssbd::__set_form_for_test(before);
+    if !kept {
+        return TestResult::Fail("the selected SSBD form was not read back");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_form_selection);
+
+/// The forms outside `SPEC_CTRL` whose bit belongs to one thread: the
+/// `LS_CFG` bit of families 15h and 16h, and `VIRT_SPEC_CTRL`. The baseline
+/// owns the bit, a per-task mode first sees it take and drop, and the task
+/// switch writes the form's own value on top of the verified base.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_ls_cfg_and_virt_forms() -> TestResult {
+    use crate::x86_64::amd_ssbd::{
+        hold_thread, CoreSsb, Hold, Msrs, SsbdForm, MSR_AMD64_VIRT_SPEC_CTRL,
+    };
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::MSR_AMD64_LS_CFG;
+    use crate::x86_64::spec_ctrl::{SsbdSwitch, SPEC_CTRL_SSBD};
+    use core::cell::Cell;
+
+    let cores = [const { CoreSsb::new() }; 2];
+    let ls_cfg = Cell::new(0u64);
+    let virt = Cell::new(0u64);
+    let writes = Cell::new(0u32);
+    let read = |msr| match msr {
+        MSR_AMD64_LS_CFG => Ok(ls_cfg.get()),
+        MSR_AMD64_VIRT_SPEC_CTRL => Ok(virt.get()),
+        _ => Err(GeneralProtection),
+    };
+    let msrs = Msrs {
+        read,
+        write: |msr, value| {
+            writes.set(writes.get() + 1);
+            match msr {
+                MSR_AMD64_LS_CFG => ls_cfg.set(value),
+                MSR_AMD64_VIRT_SPEC_CTRL => virt.set(value),
+                _ => return Err(GeneralProtection),
+            }
+            Ok(())
+        },
+    };
+    // These forms have no core to share with: the core is never asked for.
+    let core_asked = Cell::new(false);
+    let core = || {
+        core_asked.set(true);
+        0
+    };
+
+    // Family 15h: bit 54, with other bits of LS_CFG that must survive.
+    let form = SsbdForm::LsCfg {
+        bit: 54,
+        core_shared: false,
+    };
+    let (base, mask) = (0x0000_0200_0000_0040u64, 1u64 << 54);
+    // Firmware left the bit set; a baseline without it takes it.
+    ls_cfg.set(base | mask);
+    if hold_thread(&cores, 0, core, form, Hold::Clear, &msrs) != Some(base) || ls_cfg.get() != base
+    {
+        return TestResult::Fail("the baseline did not own and clear the LS_CFG bit");
+    }
+    // spec_store_bypass_disable=on: Linux `x86_amd_ssb_disable`.
+    if hold_thread(&cores, 0, core, form, Hold::Set, &msrs) != Some(base)
+        || ls_cfg.get() != base | mask
+    {
+        return TestResult::Fail("the baseline did not set the LS_CFG bit for every task");
+    }
+    // A per-task mode: the bit is seen to take and drop, and is left clear.
+    writes.set(0);
+    if hold_thread(&cores, 0, core, form, Hold::ClearVerified, &msrs) != Some(base)
+        || ls_cfg.get() != base
+        || writes.get() < 3
+    {
+        return TestResult::Fail("per-task LS_CFG SSBD was armed without a toggle");
+    }
+    // The task switch: Linux `amd_set_core_ssb_state` off Zen is a plain
+    // write of the base with or without the bit.
+    let slot = SsbdSwitch::new();
+    let written = Cell::new(u64::MAX);
+    if !slot.arm_with(base, mask, |_| false) {
+        return TestResult::Fail("arming wrote although no task had opted in");
+    }
+    for (ssbd, want) in [(true, base | mask), (true, u64::MAX), (false, base)] {
+        written.set(u64::MAX);
+        slot.switch(ssbd, |value| written.set(value));
+        if written.get() != want {
+            return TestResult::Fail("the task switch wrote the wrong LS_CFG value");
+        }
+    }
+    // A register that swallows the write fails the transition.
+    let ignored = Msrs {
+        read,
+        write: |_, _| Ok(()),
+    };
+    if hold_thread(&cores, 0, core, form, Hold::Set, &ignored).is_some()
+        || hold_thread(&cores, 0, core, form, Hold::ClearVerified, &ignored).is_some()
+    {
+        return TestResult::Fail("an LS_CFG that ignores SSBD was reported as applied");
+    }
+
+    // VIRT_SPEC_CTRL: Linux writes it whole (`amd_set_ssb_virt_state`), so
+    // the base is zero whatever the register held.
+    let form = SsbdForm::VirtSpecCtrl;
+    virt.set(1 << 7 | SPEC_CTRL_SSBD);
+    if hold_thread(&cores, 0, core, form, Hold::Clear, &msrs) != Some(0)
+        || virt.get() != 0
+        || hold_thread(&cores, 0, core, form, Hold::Set, &msrs) != Some(0)
+        || virt.get() != SPEC_CTRL_SSBD
+        || hold_thread(&cores, 0, core, form, Hold::ClearVerified, &msrs) != Some(0)
+        || virt.get() != 0
+    {
+        return TestResult::Fail("VIRT_SPEC_CTRL SSBD was not written as Linux writes it");
+    }
+    let slot = SsbdSwitch::new();
+    slot.switch(true, |_| {});
+    // Arming gives the running, opted-in task the bit back.
+    written.set(u64::MAX);
+    if !slot.arm_with(0, form.mask(), |value| {
+        written.set(value);
+        true
+    }) || written.get() != SPEC_CTRL_SSBD
+    {
+        return TestResult::Fail("arming VIRT_SPEC_CTRL did not restore the task's SSBD");
+    }
+    slot.switch(false, |value| written.set(value));
+    if written.get() != 0 {
+        return TestResult::Fail("the task switch wrote the wrong VIRT_SPEC_CTRL value");
+    }
+    // SPEC_CTRL's own form and a CPU without SSBD are not this module's.
+    if hold_thread(&cores, 0, core, SsbdForm::SpecCtrl, Hold::Set, &msrs).is_some()
+        || hold_thread(&cores, 0, core, SsbdForm::None, Hold::Set, &msrs).is_some()
+        || core_asked.get()
+    {
+        return TestResult::Fail("a form without a core or without a register was mishandled");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_ls_cfg_and_virt_forms);
+
+/// The `LS_CFG` SSBD bit of a Zen core is shared by its threads. As in
+/// Linux `amd_set_core_ssb_state`, the first thread whose task wants SSBD
+/// sets it and the last one to stop wanting it clears it; a policy
+/// transition on one thread never clears it under the other.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_zen_core_coordination() -> TestResult {
+    use crate::x86_64::amd_ssbd::{hold_thread, CoreSsb, Hold, Msrs, SsbdForm};
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::MSR_AMD64_LS_CFG;
+    use core::cell::Cell;
+
+    let form = SsbdForm::LsCfg {
+        bit: 10,
+        core_shared: true,
+    };
+    let (base, mask) = (0x0000_0200_0000_0040u64, 1u64 << 10);
+    // CPUs 0 and 1 are the threads of core 7, CPU 2 is alone on core 9,
+    // CPU 3 never comes up. One LS_CFG per core, as on the hardware.
+    let cores = [const { CoreSsb::new() }; 4];
+    let regs = [Cell::new(base | mask), Cell::new(base)];
+    let core_of = |cpu: usize| if cpu < 2 { 0 } else { 1 };
+    let key_of = |cpu: usize| if cpu < 2 { 7 } else { 9 };
+    // Writes that cleared the bit, per core: the event that would expose a
+    // sibling's opted-in task.
+    let clears = [Cell::new(0u32), Cell::new(0u32)];
+    let hold_as = |cpu: usize, key: u32, hold: Hold| {
+        let reg = &regs[core_of(cpu)];
+        let cleared = &clears[core_of(cpu)];
+        let msrs = Msrs {
+            read: |msr| {
+                if msr == MSR_AMD64_LS_CFG {
+                    Ok(reg.get())
+                } else {
+                    Err(GeneralProtection)
+                }
+            },
+            write: |msr, value: u64| {
+                if msr != MSR_AMD64_LS_CFG {
+                    return Err(GeneralProtection);
+                }
+                if value & mask == 0 {
+                    cleared.set(cleared.get() + 1);
+                }
+                reg.set(value);
+                Ok(())
+            },
+        };
+        hold_thread(&cores, cpu, || key, form, hold, &msrs)
+    };
+    let hold = |cpu: usize, hold: Hold| hold_as(cpu, key_of(cpu), hold);
+    // The task switch's write: the armed base, with or without the bit.
+    let writes = Cell::new(0u32);
+    let switch = |cpu: usize, ssbd: bool| {
+        CoreSsb::set(&cores, cpu, ssbd, || {
+            writes.set(writes.get() + 1);
+            regs[core_of(cpu)].set(base | if ssbd { mask } else { 0 });
+        });
+    };
+    let core = |cpu: usize| regs[core_of(cpu)].get();
+
+    // A CPU that has not come up has no core to count on.
+    switch(3, true);
+    if writes.get() != 0 || CoreSsb::local(&cores, 3) {
+        return TestResult::Fail("an unlinked CPU wrote LS_CFG");
+    }
+    // Bring-up in a per-task mode: each thread takes the bit firmware left
+    // set, sees it toggle, and leaves it clear.
+    for cpu in 0..3 {
+        if hold(cpu, Hold::ClearVerified) != Some(base) || core(cpu) != base {
+            return TestResult::Fail("a Zen thread did not verify and clear LS_CFG SSBD");
+        }
+    }
+    // (cpu, task wants SSBD, LS_CFG writes so far, threads of core 7 that
+    //  want it, core 7's bit)
+    for (cpu, ssbd, total, wanted, set) in [
+        // The first sibling enables SSBD for the core.
+        (0, true, 1, 1, true),
+        // The second finds it set and only counts.
+        (1, true, 1, 2, true),
+        // The same task again: nothing.
+        (1, true, 1, 2, true),
+        // One sibling stops: the other's task still wants the bit.
+        (0, false, 1, 1, true),
+        (0, false, 1, 1, true),
+        // The last sibling disables it for the core.
+        (1, false, 2, 0, false),
+        (0, true, 3, 1, true),
+        (0, false, 4, 0, false),
+    ] {
+        switch(cpu, ssbd);
+        if writes.get() != total
+            || CoreSsb::wanted(&cores, 0) != wanted
+            || CoreSsb::wanted(&cores, 1) != wanted
+            || CoreSsb::local(&cores, cpu) != ssbd
+            || (core(0) & mask != 0) != set
+            || core(0) & !mask != base
+        {
+            return TestResult::Fail("Zen siblings did not share LS_CFG SSBD as on Linux");
+        }
+    }
+    // The other core is its own.
+    switch(2, true);
+    if CoreSsb::wanted(&cores, 2) != 1
+        || CoreSsb::wanted(&cores, 0) != 0
+        || core(2) != base | mask
+        || core(0) != base
+    {
+        return TestResult::Fail("a core's SSBD count leaked to another core");
+    }
+    switch(2, false);
+
+    // A policy transition on one thread while the sibling's task wants the
+    // bit: no toggle, the bit is never cleared, and it is confirmed set.
+    switch(1, true);
+    clears[0].set(0);
+    if hold(0, Hold::ClearVerified) != Some(base)
+        || clears[0].get() != 0
+        || core(0) != base | mask
+        || CoreSsb::wanted(&cores, 0) != 1
+    {
+        return TestResult::Fail("a transition cleared LS_CFG SSBD under a sibling's task");
+    }
+    // A sleep lost the bit while the sibling's task wanted it: the
+    // transition puts it back.
+    regs[0].set(base);
+    if hold(0, Hold::Clear) != Some(base) || core(0) != base | mask {
+        return TestResult::Fail("a transition did not restore the core's lost SSBD");
+    }
+    // This thread takes its own hold (spec_store_bypass_disable=on, or its
+    // running task's bit back), then the sibling's task stops: still set.
+    if hold(0, Hold::Set) != Some(base) || CoreSsb::wanted(&cores, 0) != 2 {
+        return TestResult::Fail("a transition's own hold was not counted");
+    }
+    switch(1, false);
+    if core(0) != base | mask || CoreSsb::wanted(&cores, 0) != 1 {
+        return TestResult::Fail("a sibling's switch cleared the bit this thread holds");
+    }
+    // Taking the same hold again counts once; dropping it clears the core.
+    if hold(0, Hold::Set) != Some(base)
+        || CoreSsb::wanted(&cores, 0) != 1
+        || hold(0, Hold::Clear) != Some(base)
+        || CoreSsb::wanted(&cores, 0) != 0
+        || core(0) != base
+    {
+        return TestResult::Fail("a thread's hold on LS_CFG SSBD was not balanced");
+    }
+    // A CPU is linked once: a later bring-up cannot move it to another core.
+    switch(1, true);
+    if hold_as(0, 9, Hold::Clear) != Some(base)
+        || CoreSsb::wanted(&cores, 0) != 1
+        || CoreSsb::wanted(&cores, 2) != 0
+        || core(0) != base | mask
+    {
+        return TestResult::Fail("a linked CPU was moved to another core's count");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_zen_core_coordination);
+
+/// The running system's form agrees with its mode and with what this CPU
+/// verified: an enumerated `SPEC_CTRL.SSBD` is the form, no form means no
+/// mode, and the form's own register shows the bit the CPU claims.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_form_live() -> TestResult {
+    use crate::speculation::x86_controls;
+    use crate::x86_64::amd_ssbd::{self, SsbdForm};
+    use crate::x86_64::spec_ctrl::{ssb_status, task_ssbd, SpecCtrlFeatures, SsbMode};
+
+    let form = amd_ssbd::form();
+    let ssb = ssb_status();
+    if SpecCtrlFeatures::probe().ssbd != (form == SsbdForm::SpecCtrl) {
+        return TestResult::Fail("SPEC_CTRL.SSBD is enumerated and is not the system's form");
+    }
+    if form == SsbdForm::None && ssb.mode != SsbMode::None {
+        return TestResult::Fail("a Speculative Store Bypass mode was selected without SSBD");
+    }
+    let cpu = crate::narf_arch_cpu_id();
+    let Some(controls) = x86_controls(cpu) else {
+        return TestResult::Skip("no verified speculation controls on this CPU");
+    };
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: CPL0 on `cpu`, which cannot change under masked interrupts.
+        let in_force = unsafe { amd_ssbd::thread_ssbd(cpu) };
+        if controls.ssbd && in_force != Some(true) {
+            TestResult::Fail("SSBD is in the baseline and not in the form's register")
+        } else if controls.ssbd_switch && in_force != Some(task_ssbd(cpu)) {
+            TestResult::Fail("the form's register disagrees with the running task's SSBD")
+        } else {
+            TestResult::Pass
+        }
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_form_live);
+
+/// The MSRs a sleep carries are Linux's `pm_save_spec_msr` list: saved when
+/// the CPU has the feature and the MSR reads, written back in list order,
+/// and a value that does not take is reported.
+#[cfg(target_arch = "x86_64")]
+fn smoke_sleep_saved_msrs_list_and_restore() -> TestResult {
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::{
+        lost_bit, Gate, SavedMsrs, MSR_AMD64_DE_CFG, MSR_AMD64_LS_CFG, MSR_IA32_MCU_OPT_CTRL,
+        MSR_IA32_TSX_CTRL, SAVED_MSRS,
+    };
+    use crate::x86_64::rtm_abort::MSR_IA32_TSX_FORCE_ABORT;
+    use crate::x86_64::spec_ctrl::{MSR_IA32_SPEC_CTRL, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP};
+    use core::cell::Cell;
+
+    let listed = [
+        (MSR_IA32_SPEC_CTRL, Gate::SpecCtrl),
+        (MSR_IA32_TSX_CTRL, Gate::TsxCtrl),
+        (MSR_IA32_TSX_FORCE_ABORT, Gate::TsxForceAbort),
+        (MSR_IA32_MCU_OPT_CTRL, Gate::SrbdsCtrl),
+        (MSR_AMD64_LS_CFG, Gate::LsCfgSsbd),
+        (MSR_AMD64_DE_CFG, Gate::LfenceRdtsc),
+    ];
+    if SAVED_MSRS != listed {
+        return TestResult::Fail("the saved MSRs are not Linux's pm_save_spec_msr list");
+    }
+
+    // A register bank indexed like the list. `None` faults.
+    let bank: [Cell<Option<u64>>; 6] = [const { Cell::new(None) }; 6];
+    let slot = |msr| SAVED_MSRS.iter().position(|&(listed, _)| listed == msr);
+    let read = |msr| {
+        slot(msr)
+            .and_then(|i| bank[i].get())
+            .ok_or(GeneralProtection)
+    };
+    let order: [Cell<u32>; 6] = [const { Cell::new(0) }; 6];
+    let writes = Cell::new(0usize);
+    let write = |msr: u32, value: u64| -> Result<(), crate::x86_64::msr::MsrFault> {
+        let i = slot(msr).ok_or(GeneralProtection)?;
+        if bank[i].get().is_none() {
+            return Err(GeneralProtection);
+        }
+        bank[i].set(Some(value));
+        if let Some(seen) = order.get(writes.get()) {
+            seen.set(msr);
+        }
+        writes.set(writes.get() + 1);
+        Ok(())
+    };
+
+    // A Zen 4 boot CPU going to sleep while a task with SSBD runs: SPEC_CTRL
+    // and DE_CFG are listed. LS_CFG reads, but its feature is absent; the
+    // TSX force-abort feature is claimed, but the MSR faults.
+    let spec_ctrl = SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
+    let de_cfg = (1 << 1) | (1 << 9);
+    bank[0].set(Some(spec_ctrl));
+    bank[4].set(Some(0x1234));
+    bank[5].set(Some(de_cfg));
+    let has = |gate| {
+        matches!(
+            gate,
+            Gate::SpecCtrl | Gate::TsxForceAbort | Gate::LfenceRdtsc
+        )
+    };
+    let saved = SavedMsrs::save(has, read);
+    if saved.value(MSR_IA32_SPEC_CTRL) != Some(spec_ctrl)
+        || saved.value(MSR_AMD64_DE_CFG) != Some(de_cfg)
+    {
+        return TestResult::Fail("a listed, readable MSR was not saved");
+    }
+    if saved.value(MSR_AMD64_LS_CFG).is_some()
+        || saved.value(MSR_IA32_TSX_FORCE_ABORT).is_some()
+        || saved.value(MSR_IA32_TSX_CTRL).is_some()
+        || saved.value(MSR_IA32_MCU_OPT_CTRL).is_some()
+    {
+        return TestResult::Fail("an MSR without its feature, or one that faults, was saved");
+    }
+
+    // Firmware hands the CPU back with the controls at their reset values.
+    bank[0].set(Some(0));
+    bank[4].set(Some(0x9999));
+    bank[5].set(Some(1 << 1));
+    if saved.restore(read, write) != 0 {
+        return TestResult::Fail("a restore that took every value reported a loss");
+    }
+    if bank[0].get() != Some(spec_ctrl) || bank[5].get() != Some(de_cfg) {
+        return TestResult::Fail("the wake did not put the saved MSRs back");
+    }
+    if bank[4].get() != Some(0x9999) || writes.get() != 2 {
+        return TestResult::Fail("the wake wrote an MSR that was not saved");
+    }
+    if order[0].get() != MSR_IA32_SPEC_CTRL || order[1].get() != MSR_AMD64_DE_CFG {
+        return TestResult::Fail("the saved MSRs were not restored in list order");
+    }
+
+    // A value the CPU refuses, by fault or by ignoring it, is reported for
+    // that MSR; the others are still restored.
+    bank[0].set(Some(0));
+    bank[5].set(Some(1 << 1));
+    let ignore_spec_ctrl = |msr, value| {
+        if msr == MSR_IA32_SPEC_CTRL {
+            Ok(())
+        } else {
+            write(msr, value)
+        }
+    };
+    if saved.restore(read, ignore_spec_ctrl) != lost_bit(MSR_IA32_SPEC_CTRL)
+        || bank[5].get() != Some(de_cfg)
+    {
+        return TestResult::Fail("an ignored SPEC_CTRL write was not reported as lost");
+    }
+    bank[5].set(Some(1 << 1));
+    let fault_de_cfg = |msr, value| {
+        if msr == MSR_AMD64_DE_CFG {
+            Err(GeneralProtection)
+        } else {
+            write(msr, value)
+        }
+    };
+    if saved.restore(read, fault_de_cfg) != lost_bit(MSR_AMD64_DE_CFG)
+        || bank[0].get() != Some(spec_ctrl)
+    {
+        return TestResult::Fail("a faulting DE_CFG write was not reported as lost");
+    }
+
+    // Nothing saved, nothing written.
+    let before = writes.get();
+    if SavedMsrs::EMPTY.restore(read, write) != 0 || writes.get() != before {
+        return TestResult::Fail("an empty context wrote an MSR");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_sleep_saved_msrs_list_and_restore);
+
+/// The boot CPU's wake path puts `IA32_SPEC_CTRL` back. The suspend side is
+/// `save_resume_context`, which both S3 and the hibernation capture call;
+/// the wake side is `pm_msr::restore_context`, which `s3_wake_continuation`
+/// calls for both. In between, the MSR is cleared as firmware leaves it.
+#[cfg(target_arch = "x86_64")]
+fn smoke_wake_restores_speculation_msrs() -> TestResult {
+    use crate::speculation::{reverify_current_cpu, state, State};
+    use crate::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
+    use crate::x86_64::pm_msr::{self, lost_bit};
+    use crate::x86_64::s3_resume::{__reset_for_test, save_resume_context};
+    use crate::x86_64::spec_ctrl::MSR_IA32_SPEC_CTRL;
+
+    let cpu = crate::narf_arch_cpu_id();
+    narf_lib::sync::without_interrupts(|| {
+        let Ok(before) = rdmsr_or_gp(MSR_IA32_SPEC_CTRL) else {
+            return TestResult::Skip("no IA32_SPEC_CTRL on this CPU");
+        };
+        if before == 0 {
+            return TestResult::Skip("IA32_SPEC_CTRL holds no control on this CPU");
+        }
+        let published = state(cpu);
+        // SAFETY: CPL0 with interrupts masked; the save only reads.
+        unsafe { save_resume_context() };
+        let saved = pm_msr::saved_context().value(MSR_IA32_SPEC_CTRL);
+        let cleared =
+            wrmsr_or_gp(MSR_IA32_SPEC_CTRL, 0).is_ok() && rdmsr_or_gp(MSR_IA32_SPEC_CTRL) == Ok(0);
+        // SAFETY: CPL0 on the CPU that saved, interrupts masked, kernel
+        // tables live.
+        let lost = unsafe { pm_msr::restore_context() };
+        let after = rdmsr_or_gp(MSR_IA32_SPEC_CTRL);
+        // The fallback for a CPU that refuses the saved value: its last
+        // transition again, which must leave a healthy CPU as it was.
+        // SAFETY: the test owns this pinned CPU; the policy is only
+        // re-applied.
+        let reverified = unsafe { reverify_current_cpu() };
+        let settled = rdmsr_or_gp(MSR_IA32_SPEC_CTRL);
+        __reset_for_test();
+        if saved != Some(before) {
+            TestResult::Fail("the suspend side did not save IA32_SPEC_CTRL")
+        } else if !cleared {
+            // Put back by the restore above; nothing was tested.
+            TestResult::Skip("IA32_SPEC_CTRL cannot be cleared on this CPU")
+        } else if after != Ok(before) || lost & lost_bit(MSR_IA32_SPEC_CTRL) != 0 {
+            TestResult::Fail("the wake path left IA32_SPEC_CTRL at its reset value")
+        } else if state(cpu) != reverified
+            || (matches!(published, State::Protected | State::Disabled)
+                && (reverified != published || settled != Ok(before)))
+        {
+            TestResult::Fail("re-running the policy transition changed a healthy CPU")
+        } else {
+            TestResult::Pass
+        }
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_wake_restores_speculation_msrs);
 
 fn smoke_arch_percpu_basic() -> TestResult {
     use crate::percpu::{current_cpu_id, ThisCpu, MAX_CPUS};

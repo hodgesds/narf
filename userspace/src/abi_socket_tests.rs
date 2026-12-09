@@ -1074,6 +1074,93 @@ fn make_pair(kind: u64) -> Result<(u64, u64), &'static str> {
     Ok((fd0, fd1))
 }
 
+/// Slab allocations and frees so far, on every CPU.
+fn slab_operations() -> u64 {
+    let stats = narf_memory::slab::magazine_stats();
+    stats.mag_hit_count.wrapping_add(stats.mag_miss_count)
+}
+
+/// A short message costs the same to receive whatever the size of the buffer
+/// offered for it: the bytes are staged by what the socket holds. `read(2)`
+/// allocated and zeroed a buffer of the request's size, and `recv(2)` did so
+/// for every request.
+fn smoke_abi_unix_stream_receive_stages_what_is_queued() -> TestResult {
+    with_setup(|| {
+        const ROUNDS: u64 = 256;
+        const MSG_DONTWAIT: u64 = 0x40;
+        const LARGE: usize = 1024;
+        let probe = slab_operations();
+        drop(core::hint::black_box(alloc::vec![0u8; LARGE]));
+        if slab_operations() == probe {
+            return Err("the slab counters did not see an allocation of the request's size");
+        }
+        let (tx, rx) = make_pair(SOCK_STREAM)?;
+        let write = Syscall::Write.raw();
+        let read = Syscall::Read.raw();
+        let recv = Syscall::SocketRecv.raw();
+        let message = [0x5au8; 8];
+        let mut small = [0u8; 64];
+        let mut large = alloc::vec![0u8; LARGE];
+        let send = || call(write, a2(tx, message.as_ptr() as u64, 8)) == Some(8);
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            if !send() || call(read, a2(rx, small.as_mut_ptr() as u64, 64)) != Some(8) {
+                return Err("a short stream message was not read into a small buffer");
+            }
+        }
+        let baseline = slab_operations().wrapping_sub(start);
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            if !send() || call(read, a2(rx, large.as_mut_ptr() as u64, LARGE as u64)) != Some(8) {
+                return Err("a short stream message was not read into a large buffer");
+            }
+        }
+        let read_large = slab_operations().wrapping_sub(start);
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            if !send()
+                || call(
+                    recv,
+                    a3(rx, large.as_mut_ptr() as u64, LARGE as u64, MSG_DONTWAIT),
+                ) != Some(8)
+            {
+                return Err("a short stream message was not received into a large buffer");
+            }
+        }
+        let recv_large = slab_operations().wrapping_sub(start);
+        // The whole request is still delivered when that much is queued.
+        let filled = [0xa5u8; 512];
+        let all = call(write, a2(tx, filled.as_ptr() as u64, 512)) == Some(512)
+            && call(read, a2(rx, large.as_mut_ptr() as u64, LARGE as u64)) == Some(512)
+            && large[..512] == filled[..];
+        let empty = call(
+            recv,
+            a3(rx, large.as_mut_ptr() as u64, LARGE as u64, MSG_DONTWAIT),
+        );
+        let _ = call(Syscall::Close.raw(), a0(tx));
+        let _ = call(Syscall::Close.raw(), a0(rx));
+        if !all {
+            return Err("a read did not take all the queued bytes its buffer had room for");
+        }
+        if empty != Some(-11) {
+            return Err("a non-blocking receive on an empty stream was not EAGAIN");
+        }
+        // One stray operation a round is allowed for whatever else runs
+        // meanwhile; a staging buffer costs two.
+        if read_large > baseline.saturating_add(ROUNDS) {
+            return Err("a short message read into a large buffer allocated for the request");
+        }
+        if recv_large > baseline.saturating_add(ROUNDS) {
+            return Err("a short message received into a large buffer allocated for the request");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_unix_stream_receive_stages_what_is_queued
+);
+
 fn add_level_epollin(fd: u64) -> Result<u64, &'static str> {
     let epfd = call(Syscall::EpollCreate.raw(), a0(0)).ok_or("epoll_create status")?;
     if epfd < 0 {
@@ -14497,4 +14584,111 @@ fn smoke_abi_nl80211_get_reg_and_key_errnos() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_nl80211_get_reg_and_key_errnos
+);
+
+/// A blocking read(2) on a connected AF_UNIX stream takes the socket's own
+/// path: it returns what is queued, no more than the buffer holds, leaves the
+/// rest for the next call, and reports end of file once the peer has closed.
+fn smoke_abi_socket_unix_stream_blocking_read_takes_queued_bytes() -> TestResult {
+    with_setup(|| {
+        let (tx, rx) = make_pair(SOCK_STREAM)?;
+        let msg = b"hello world";
+        if call(
+            Syscall::Write.raw(),
+            a2(tx, msg.as_ptr() as u64, msg.len() as u64),
+        ) != Some(msg.len() as i64)
+        {
+            return Err("write to the stream pair failed");
+        }
+        let read = Syscall::Read.raw();
+        let mut dst = [0u8; 16];
+        if call(read, a2(rx, dst.as_mut_ptr() as u64, 5)) != Some(5) || &dst[..5] != b"hello" {
+            return Err("a short read did not take the head of the stream");
+        }
+        if call(read, a2(rx, dst.as_mut_ptr() as u64, dst.len() as u64)) != Some(6)
+            || &dst[..6] != b" world"
+        {
+            return Err("the next read did not take the rest of the stream");
+        }
+        let _ = call(Syscall::Close.raw(), a0(tx));
+        if call(read, a2(rx, dst.as_mut_ptr() as u64, dst.len() as u64)) != Some(0) {
+            return Err("read after the peer closed was not end of file");
+        }
+        let _ = call(Syscall::Close.raw(), a0(rx));
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_stream_blocking_read_takes_queued_bytes
+);
+
+// ── read/write on a non-blocking AF_UNIX stream ─────────────────────
+//
+// read(2) and write(2) take the stream's own receive and send path whether
+// or not the descriptor blocks. Linux `unix_stream_read_generic` and
+// `unix_stream_sendmsg` with MSG_DONTWAIT (net/unix/af_unix.c): an empty
+// queue is EAGAIN, a write queues what fits, a closed peer reads as end of
+// file.
+fn smoke_abi_socket_unix_stream_nonblocking_read_write() -> TestResult {
+    with_setup(|| {
+        const SOCK_NONBLOCK: u64 = 0o4000;
+        const EAGAIN_RET: i64 = -11;
+        let read = Syscall::Read.raw();
+        let write = Syscall::Write.raw();
+        let (a, b) = make_pair(SOCK_STREAM | SOCK_NONBLOCK)?;
+        let mut out = [0u8; 600];
+        if call(read, a2(b, out.as_mut_ptr() as u64, 16)) != Some(EAGAIN_RET) {
+            return Err("reading an empty non-blocking stream was not EAGAIN");
+        }
+        // One message that is staged on the handler's stack, one that is not.
+        let small = *b"ping";
+        let large = [0x5au8; 600];
+        if call(write, a2(a, small.as_ptr() as u64, 4)) != Some(4) {
+            return Err("a small write was not taken whole");
+        }
+        if call(read, a2(b, out.as_mut_ptr() as u64, 16)) != Some(4) || out[..4] != small[..] {
+            return Err("a small read did not return the bytes written");
+        }
+        if call(write, a2(a, large.as_ptr() as u64, 600)) != Some(600) {
+            return Err("a 600-byte write was not taken whole");
+        }
+        // A short buffer takes the head, a long one what is left.
+        if call(read, a2(b, out.as_mut_ptr() as u64, 100)) != Some(100)
+            || out[..100] != large[..100]
+        {
+            return Err("a short read did not take the head of the queue");
+        }
+        if call(read, a2(b, out.as_mut_ptr() as u64, 600)) != Some(500)
+            || out[..500] != large[..500]
+        {
+            return Err("a long read did not take the rest of the queue");
+        }
+        if call(read, a2(b, out.as_mut_ptr() as u64, 16)) != Some(EAGAIN_RET) {
+            return Err("reading a drained stream was not EAGAIN");
+        }
+        let _ = call(Syscall::Close.raw(), a0(a));
+        if call(read, a2(b, out.as_mut_ptr() as u64, 16)) != Some(0) {
+            return Err("a closed peer did not read as end of file");
+        }
+        let _ = call(Syscall::Close.raw(), a0(b));
+
+        // More than the send buffer holds: what fits is queued, then EAGAIN.
+        let (a, b) = make_pair(SOCK_STREAM | SOCK_NONBLOCK)?;
+        let bulk = alloc::vec![0x33u8; 512 * 1024];
+        match call(write, a2(a, bulk.as_ptr() as u64, bulk.len() as u64)) {
+            Some(n) if n > 0 && (n as usize) < bulk.len() => {}
+            _ => return Err("a write larger than the send buffer was not cut to what fits"),
+        }
+        if call(write, a2(a, bulk.as_ptr() as u64, 16)) != Some(EAGAIN_RET) {
+            return Err("a write to a full stream was not EAGAIN");
+        }
+        let _ = call(Syscall::Close.raw(), a0(a));
+        let _ = call(Syscall::Close.raw(), a0(b));
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_socket_unix_stream_nonblocking_read_write
 );

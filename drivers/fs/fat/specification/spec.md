@@ -136,6 +136,13 @@ flush (QEMU validation of the panic path only).
   returns their count, and that size is published (`generic_perform_write`).
   The head of an empty file is stamped into its entry only after the write
   succeeds, so this is what keeps a failed first write from orphaning it.
+- **Directory positions** (`fat_readdir`): `readdir_async` positions are
+  byte offsets in the directory — an entry at its first slot (the start of
+  its LFN run), its `next` the slot after its short entry. Position 2 is
+  byte 0 (the root's `fake_offset`; a subdirectory's on-disk `.` and `..`
+  come first there); any later position that is not slot-aligned is
+  `NotFound` (ENOENT). Unlink only marks slots deleted and create fills free
+  slots in place, so no entry's position moves while it stays linked.
 - **Atomic Metadata Updates:** Directory entry updates and FAT chain allocations must be ordered to prevent data loss on crash (as much as the format allows).
 - **Concurrency:** Multiple readers allowed; single writer per file/directory (gated by VFS caps).
 
@@ -158,7 +165,7 @@ flush (QEMU validation of the panic path only).
 ## 8. Open questions
 
 - **Write Caching:** resolved: write-back FAT sector cache, written at the end of each mutating operation and at sync (see §4). NARF has no flusher thread, so there is no age-based write-back; a periodic one would let the per-operation write-back go.
-- **Unmount:** `umount` does not call `syncfs`, so FSInfo changed since the last sync is not written (it is a hint; the FAT and data were written when their operations ended). Linux's `generic_shutdown_super` syncs the filesystem first.
+- **Unmount (resolved):** the last unmount of a volume syncs it before `umount` returns (filesystem spec §3.5.2, Linux `generic_shutdown_super` → `sync_filesystem` → `fat_sync_fs`), so FSInfo changed since the last sync is written; a lazily detached volume is synced when its last open file closes, and a remount syncs first as `fat_reconfigure` does.
 - **Character Encoding:** How to handle UTF-16 in LFNs relative to NARF's UTF-8 internal strings?
 
 ## References

@@ -327,11 +327,20 @@ Mount listings — `/proc/<pid>/mountinfo`, `/proc/<pid>/mounts`, `listmount`
 and `statmount` — show the mounts the reader's root reaches, each once, with
 mount points relative to that root and unique ids in attachment order. After
 a pivot a reader in the new root sees the old root's mounts at `put_old`, not
-at their former paths; a task still rooted in the old root (Linux's
-`chroot_fs_refs` would have moved it, NARF does not) sees the old root's tree
+at their former paths; a task still rooted in the old tree (one chrooted
+below the old root, which `chroot_fs_refs` leaves where it is) sees that tree
 as it was, without the new root's subtree or the `put_old` attachment.
 Mounts left below a `put_old` attachment that is no longer mounted belong to
 no tree and are not listed.
+As Linux `chroot_fs_refs` does, the swap moves every task of the caller's
+mount namespace, not only the caller: each one whose root is the old root
+gets the new root, and each whose cwd is at the old root moves to the new
+root; both then hold the new root's mount reference (`fs->root`,
+`fs->pwd`). Tasks sharing an fs_struct (`CLONE_FS`) move together. A cwd is a path in its root's frame,
+so one that stays where it was under a moved root is re-expressed from the
+new root: inside the new root's tree, or under `put_old` in the old tree.
+A cwd at the old root under a root that did not move is left where it is
+when the new root is outside that root.
 A directory descriptor opened inside that old root follows it to `put_old`:
 `fchdir` to it lands at its `put_old` location while the attachment is
 mounted, as bubblewrap's `fchdir` back to the old root after its second
@@ -448,7 +457,22 @@ mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
 `umount2(2)` reaches only the mount a walk reaches at its target: the path
 of a covered mount is `ENOENT`, or `EINVAL` where the cover has a directory
-there.
+there. When the mount was its superblock's last reference, `umount2` returns
+only after the filesystem is synced (`cleanup_mnt` → `deactivate_super` →
+`sync_filesystem`, filesystem spec §3.5.2). After `MNT_DETACH`, the sync runs
+when the last reference on the mount is released: a description opened
+through it (`file->f_path.mnt`), a task's root or cwd on it (`fs->root`,
+`fs->pwd`: taken by `chroot`, `pivot_root`, `chdir`, `fchdir` — from the
+descriptor's own reference — copied by a fork without `CLONE_FS`, dropped
+when the fs_struct's last user exits), a file mapping (`vma->vm_file`: one
+made by `mmap(2)`, from the mapped descriptor's reference, an eagerly read
+`MAP_POPULATE`/`MAP_LOCKED` private copy included, or a segment of the ELF
+interpreter `execve` maps) or the executable of a running program
+(`mm->exe_file`, held until it exits or execs). `mount(MS_REMOUNT)` and
+`fsconfig(FSCONFIG_CMD_RECONFIGURE)` sync the filesystem before
+reconfiguring it. `FSCONFIG_CMD_RECONFIGURE` releases the fs-context table
+lock for that I/O; a concurrent `fsconfig` on the same context gets `EBUSY`
+meanwhile.
 Mount listings print each mount's Linux filesystem type
 (`FsInstance::fs_type`: `vfat`, `fuse.<subtype>`, `tmpfs` for an in-memory
 tree, the source's type for a bind), and `/proc/filesystems` lists only
@@ -762,9 +786,55 @@ The Linux-compatibility syscall surface includes stored `prctl(2)` process
 state required by service managers and brokers. Capability-shaped controls
 such as `PR_SET_KEEPCAPS` round-trip according to the Linux ABI but do not mint
 or retain NARF capabilities; authority remains capability-object based.
-`PR_GET_SPECULATION_CTRL` and `PR_SET_SPECULATION_CTRL` return `ENODEV` for
-unimplemented per-task speculation control. Nonzero reserved arguments
-return `EINVAL`. The architecture baseline is scoped to a logical CPU.
+`PR_GET_SPECULATION_CTRL` and `PR_SET_SPECULATION_CTRL` implement Linux's
+per-task speculation control (`userspace/src/speculation.rs`). Nonzero
+reserved arguments return `EINVAL` before the control is looked at, and a
+control the architecture does not have returns `ENODEV`.
+
+- `PR_SPEC_STORE_BYPASS` on x86_64 follows `ssb_prctl_get` / `ssb_prctl_set`
+  for the system's mode (`arch/specification/cpu-security.md`). In the
+  per-task modes, the default, a task reports `PR_SPEC_PRCTL` with
+  `PR_SPEC_ENABLE`, `PR_SPEC_DISABLE`, `PR_SPEC_FORCE_DISABLE` or
+  `PR_SPEC_DISABLE_NOEXEC`, and may set any of them: `PR_SPEC_FORCE_DISABLE`
+  is permanent (`PR_SPEC_ENABLE` and `PR_SPEC_DISABLE_NOEXEC` then return
+  `EPERM`), any other value returns `ERANGE`. In the other modes the get
+  reports `PR_SPEC_ENABLE` (vulnerable), `PR_SPEC_DISABLE` (always
+  mitigated) or `PR_SPEC_NOT_AFFECTED`, and every set returns `ENXIO`.
+  **A task that does not ask is not protected against Speculative Store
+  Bypass, as on Linux.**
+- The state is the task's (`Task::spec_flags`, Linux `PFA_SPEC_SSB_*`).
+  `fork`/`clone` copy it to the new task; `execve` keeps it, except that
+  `PR_SPEC_DISABLE_NOEXEC` ends there. The disable flag is mirrored into the
+  scheduler's `TIF_SSBD` (`TaskCputime::set_ssbd`), applied to the CPU at
+  once for the calling task and at the next switch-in for any other.
+- Under `spec_store_bypass_disable=seccomp`, a task entering seccomp strict
+  mode, or installing a filter without `SECCOMP_FILTER_FLAG_SPEC_ALLOW`, is
+  force-disabled, as are the threads a `TSYNC` install moves into seccomp
+  (`arch_seccomp_spec_mitigate`).
+- `PR_SPEC_INDIRECT_BRANCH` on x86_64 follows `ib_prctl_get` / `ib_prctl_set`
+  for what NARF runs: no IBPB between tasks, STIBP always on where the CPU
+  has it. Neither is under task control, so the get reports `PR_SPEC_DISABLE`
+  (STIBP on), `PR_SPEC_ENABLE` (no STIBP) or `PR_SPEC_NOT_AFFECTED`, a set
+  that asks for the current state succeeds and the opposite returns `EPERM`.
+  Linux with conditional IBPB reports `PR_SPEC_PRCTL | PR_SPEC_ENABLE` here.
+- `PR_SPEC_L1D_FLUSH` on x86_64 reports `PR_SPEC_FORCE_DISABLE` and refuses
+  every set with `EPERM`: NARF has no opt-in L1D flush.
+- On aarch64 only `PR_SPEC_STORE_BYPASS` exists. NARF runs every task with
+  the mitigation on (Linux `ssbd=force-on`): the get reports
+  `PR_SPEC_NOT_AFFECTED` where the CPU has SSBS and `PR_SPEC_ENABLE` where
+  it does not; `PR_SPEC_DISABLE` and `PR_SPEC_FORCE_DISABLE` succeed and are
+  recorded and inherited; `PR_SPEC_ENABLE` and `PR_SPEC_DISABLE_NOEXEC`
+  return `EPERM`.
+- `/proc/<pid>/status` shows each thread's state on its
+  `Speculation_Store_Bypass:` and `SpeculationIndirectBranch:` lines
+  (`speculation::status_value`, rendered by `filesystem/` with Linux's
+  `task_seccomp` text): what `PR_GET_SPECULATION_CTRL` would return to that
+  thread. With the default mode a task reads `thread vulnerable` until it
+  opts in, then `thread mitigated` or `thread force mitigated`;
+  `spec_store_bypass_disable=on` reads `globally mitigated`. The indirect
+  branch line reads `always disabled` where STIBP is on, `always enabled`
+  where it is not. On aarch64 it reads `unknown`, as on Linux, whose arm64
+  `arch_prctl_spec_ctrl_get` returns `-ENODEV` for that control.
 `rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
 and performs critical-section aborts across preemption and CPU migration;
 returning success without those semantics is forbidden on preemptive SMP.
@@ -925,6 +995,18 @@ separate fallback-poll set. Blocking epoll waiters likewise use one task-owned
 intrusive node, split into eligible and selected queue partitions, so selection,
 re-arm, timeout/signal removal, and forced-exit cleanup are O(1) and the IRQ
 callback neither allocates nor drops a waker.
+An epoll wait first asks, without the ready-list lock, whether anything is
+listed or needs a rescan (Linux `ep_events_available`); every holder of the
+ready-list lock republishes those counts before releasing it. The lock-free
+answer is only a hint that saves the scan. A waiter that goes on to sleep
+publishes itself and then rechecks listing, fallback registrations and nested
+deadlines in one acquisition of the ready-list lock, which is what orders it
+against a provider callback; an instance watched by another epoll keeps the
+locked scan. A provider callback reaches its instance through a back-pointer
+in the registration (Linux `epitem::ep`) and takes no reference on the epoll
+file. The pointer is read and cleared under a per-registration lock;
+`EPOLL_CTL_DEL`, reaping a dead interest and destruction of the instance clear
+it first, so a waker copy that a provider still holds reaches nothing.
 Every ADD/MOD provider arm carries a fresh immutable subscription id. Completion
 may publish cell/fallback metadata only while that exact id remains current;
 stale work disarms only its own id. Delivery similarly validates the sampled id
@@ -1011,6 +1093,82 @@ send that finds the peer already gone is `EPIPE` plus SIGPIPE unless
 `MSG_NOSIGNAL`. `O_NONBLOCK` and `MSG_DONTWAIT` return `EAGAIN` immediately.
 `sendmmsg(2)` returns an already-transmitted prefix without retrying it; when
 its first message would block it follows the same park-or-`EAGAIN` rule.
+A blocking `read(2)` on a connected AF_UNIX stream socket waits the same way
+on the receive ring and takes the data in the handler once woken (Linux
+`unix_stream_read_generic`); it does not return to user mode to issue the
+call again. A signal or the SO_RCVTIMEO timeout ends it as described for
+sends above.
+These in-place AF_UNIX stream waits sleep on the ring's readiness cell with
+the task's own wait entry (`narf_lib::readiness::WaitNode`, held in
+`UserTaskCtx::io_wait_node` so that a forced task exit unlinks it), queued
+exclusive. The peer's publication selects one such waiter per event, wakes
+it with the scheduler's synchronous handoff (Linux `sock_def_readable` /
+`unix_write_space`: `wake_up_interruptible_sync_poll`, which never asks to
+preempt the waker) and takes its entry off the ring, so later sends do not
+wake a reader that is already runnable. Because one event wakes one waiter,
+a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
+has taken what it wanted and when it leaves on a signal or timeout; the
+next sleeper is woken only if data or room is still there. Poll and epoll
+keep their keyed, non-exclusive registrations and are woken by every event.
+`recv`, `recvfrom`, `recvmsg`, `accept`, `accept4` and `connect` on any
+socket family also finish in the handler: a blocking call that finds nothing
+sleeps there (`socket_wait_in_place`) and performs the operation again once
+woken, with the socket it resolved on entry, as Linux sleeps inside
+`sock_recvmsg`, `inet_csk_accept` and `inet_wait_for_connect`. A signal ends
+an untimed wait with the frame left restart-pending and a timed one with
+`EINTR`; an expired `SO_RCVTIMEO` / `SO_SNDTIMEO` returns `EAGAIN` (for
+`connect`, the errno of the call that began waiting). On an AF_UNIX stream
+these receives wait with the exclusive wait entry and relay as above; every
+other socket keeps its keyed registration for the wait. A task that cannot
+sleep on its own stack still re-executes the call.
+A send or receive wakes its peer holding the readiness cell's lock and no
+other: the socket's state lock is released before the ring is written or
+read, and the ring's own lock before the level is published. Each ring
+operation numbers the level it leaves behind, and the cell takes a level
+only from a newer sample (`Readiness::publish_sample`), so operations that
+overtake each other on the way to the cell cannot publish a stale level.
+Linux calls `sk_data_ready` after `unix_state_unlock` and `unix_write_space`
+from the skb destructor; `__wake_up` holds the wait-queue lock.
+A stream or datagram ring's send also woke the reader through the legacy
+I/O-waiter registry; it now does so only while a task is parked on that
+registry (`handlers::io_waiters_registered`). A task that registers later
+re-checks its descriptors after registering, under the lock the sender
+published under, so it cannot miss the data.
+A non-blocking `read(2)` or `write(2)` on an AF_UNIX stream socket takes
+that same handler path and never waits: a read returns what is queued or
+`EAGAIN`, a write queues what fits and returns that or `EAGAIN` (Linux
+`unix_stream_read_generic` / `unix_stream_sendmsg` with `MSG_DONTWAIT`).
+Neither goes through `FileOps::read` / `write`, so no future is boxed, and
+a transfer of at most 256 bytes is staged on the handler's stack instead of
+in a heap buffer. A send copies each byte of the request from user memory
+once, in units of at most 64 KiB, and keeps a unit it could not queue in
+full across the wait for room (Linux `unix_stream_sendmsg` copies an skb's
+worth after `sock_alloc_send_pskb` returns).
+A receive stages what the socket holds, not what the caller asked for: the
+handler reads the queued byte count first when the request exceeds 256
+bytes, so a large buffer offered for a short message is neither allocated
+nor zeroed, and returns once it has taken everything that was queued.
+`recv` / `recvfrom` with no flag but `MSG_DONTWAIT` and no address to report
+takes this path too. Bytes still pass through a kernel staging buffer in
+both directions (twice on a send, once on a receive); Linux copies between
+user memory and the skb directly.
+`read(2)` and `write(2)` on an object with a synchronous entry
+(`FileOps::sync_io`, the eventfd) call `read_now` / `write_now` with a
+buffer on the handler's stack: no staging allocation and no boxed future.
+The results are those of the generic path; the file position is not used
+and stays where it was (Linux `eventfd_read` / `eventfd_write` leave
+`f_pos` alone). An empty request reaches the entry as well, since
+`vfs_read` / `vfs_write` have no zero-count shortcut. A call that has to
+wait parks and is issued again: a read until the object is readable, a
+write until the object says the request can go through
+(`FileOps::arm_write_now`).
+An eventfd follows Linux `eventfd_read` / `eventfd_write`: a write whose
+count is not exactly eight bytes, or whose value is `ULLONG_MAX`, is
+`EINVAL`; a read of under eight bytes is `EINVAL`; a write that would take
+the counter past `ULLONG_MAX - 1` is `EAGAIN` under `O_NONBLOCK` and
+otherwise sleeps until reads have made room for that value. With
+`EFD_SEMAPHORE` a read takes one and returns 1. Every write wakes the
+readers and every read wakes the writers.
 Native `read(2)`, `write(2)`, `readv(2)`, and `writev(2)` resolve the
 descriptor and required access mode before user-range or iovec import,
 including zero-length operations. Scalar buffers and every imported iovec are
@@ -1563,6 +1721,13 @@ exclusive waiter on its own side when work remains (`wake_next_reader` /
 `wake_next_writer`); one that leaves its park for a signal restart without
 transferring passes the wakeup on (`Endpoint::pass_on_wakeup`), since Linux's
 selected exclusive waiter would have consumed it.
+A blocked `read`, `write`, `readv` or `writev` on an anonymous pipe waits
+with the task's own wait entry (`handlers::park_on_wait_entry`, `Endpoint::wait_owner`), as
+the AF_UNIX stream waits below do: queueing allocates nothing, and the wake
+that selects the entry takes it off the pipe, so a later transfer finds no
+waiter and wakes nobody (Linux `wait_event_interruptible_exclusive`,
+`autoremove_wake_function`). Named FIFOs, the splice family and a write that
+has already moved bytes keep their keyed exclusive registrations.
 Readiness wakeups are being consolidated behind a single durable per-descriptor
 cell (`narf_lib::readiness::Readiness`): registering a waiter and checking the
 current readiness are fused under one lock, so a `poll`/`epoll` waiter can never
@@ -2478,6 +2643,12 @@ whoever's job that is.
   until no stamp older than that batch is still alive, so the write always
   finds the page to report to. A stamp newer than a page's last batch does
   not hold the page, so a writer that never pauses cannot keep it unsettled.
+  All of this applies only to an object that can have cached pages. A
+  stream (pipe, FIFO), a socket and an anon-inode file (eventfd, timerfd,
+  signalfd, epoll and the like) cannot: Linux gives none of them an
+  `address_space` that `generic_perform_write` serves. A write to one
+  registers no stamp, counts no content change and takes neither the
+  writeback lock nor the cache lock (`mapped_file::holds_file_pages`).
 - *Lock order.* The file's writeback lock (an async mutex) is outermost:
   `write(2)`, a writeback batch, and the size changes take it before the
   filesystem's own locks and before the cache lock; nothing that holds a

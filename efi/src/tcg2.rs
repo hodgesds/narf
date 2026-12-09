@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Linux reference: drivers/firmware/efi/libstub/tpm.c
+// (efi_retrieve_tcg2_eventlog), include/linux/tpm_eventlog.h
+// (__calc_tpm2_event_size), drivers/firmware/efi/tpm.c, Linux 7.1.0-rc5
+// (ecd997b0189a).
 // Linux kernel credits: see LICENSES.md.
 
 //! TCG2 event-log codecs — the firmware side of measured boot.
@@ -33,8 +37,15 @@
 //!   leading bytes already present in the main log are skipped, never
 //!   replayed twice), and the zero-record terminator (an all-zero
 //!   record header ends a zero-padded log area).
+//! - **Linux** `include/linux/tpm_eventlog.h` (`__calc_tpm2_event_size`)
+//!   and `drivers/firmware/efi/tpm.c` (`tpm2_calc_event_log_size`):
+//!   final-events records are sized with the digest sizes the main
+//!   log's Spec ID event declares ([`calc_event_log_size`]), and the
+//!   EFI stub sizes the log it copies the same way
+//!   ([`LinuxEventLogPlan`], used by NARF's UEFI loader).
 //!
-//! What this crate does NOT do: read physical memory, walk the EFI
+//! What this crate does NOT do: read physical memory (record sizing
+//! goes through the caller's reader), walk the EFI
 //! configuration table, or replay anything into a PCR shadow. Those
 //! are the boot handoff's (`narf_boot::firmware`) and
 //! `frame::measure`'s jobs; this module is pure wire decoding so
@@ -70,6 +81,39 @@ pub const LINUX_EFI_TPM_EVENT_LOG_GUID: Guid = Guid::new(
     [0x96, 0x67, 0x1f, 0xae, 0x07, 0xb7, 0x47, 0xfa],
 );
 
+/// `EFI_TCG2_PROTOCOL_GUID` (`{607f766c-7455-42be-930b-e4d76db2720f}`)
+/// — the TCG2 protocol whose `GetEventLog` an EFI stub copies the main
+/// log from.
+pub const EFI_TCG2_PROTOCOL_GUID: Guid = Guid::new(
+    0x607f_766c,
+    0x7455,
+    0x42be,
+    [0x93, 0x0b, 0xe4, 0xd7, 0x6d, 0xb2, 0x72, 0x0f],
+);
+
+/// `EFI_CC_MEASUREMENT_PROTOCOL_GUID`
+/// (`{96751a3d-72f4-41a6-a794-ed5d0e67ae6b}`) — the confidential-computing
+/// measurement protocol (TDX), which Linux's stub falls back to when
+/// there is no TCG2 protocol. Its log is in the TCG2 format.
+pub const EFI_CC_MEASUREMENT_PROTOCOL_GUID: Guid = Guid::new(
+    0x9675_1a3d,
+    0x72f4,
+    0x41a6,
+    [0xa7, 0x94, 0xed, 0x5d, 0x0e, 0x67, 0xae, 0x6b],
+);
+
+/// `EFI_CC_FINAL_EVENTS_TABLE_GUID`
+/// (`{dd4a4648-2de7-4665-964d-21d9ef5fb446}`) — the CC protocol's
+/// final-events table. The stub sizes `final_events_preboot_size` from
+/// it; Linux's kernel also records it as `efi.tpm_final_log`, NARF's
+/// boot handoff does not (boot/ §10).
+pub const EFI_CC_FINAL_EVENTS_TABLE_GUID: Guid = Guid::new(
+    0xdd4a_4648,
+    0x2de7,
+    0x4665,
+    [0x96, 0x4d, 0x21, 0xd9, 0xef, 0x5f, 0xb4, 0x46],
+);
+
 /// `EFI_TCG2_FINAL_EVENTS_TABLE_VERSION` — the only defined version
 /// of the final-events table. Anything else is a future format this
 /// decoder does not understand; [`decode_final_events_table_header`]
@@ -82,6 +126,10 @@ pub const EFI_TCG2_FINAL_EVENTS_TABLE_VERSION: u64 = 1;
 /// into a SHA-256 shadow and is rejected by
 /// [`decode_linux_tpm_event_log_header`].
 pub const EFI_TCG2_EVENT_LOG_FORMAT_TCG_2: u8 = 2;
+
+/// `EFI_TCG2_EVENT_LOG_FORMAT_TCG_1_2` — a SHA-1 `TCG_PCR_EVENT` log,
+/// what Linux's stub asks `GetEventLog` for when there is no TCG2 log.
+pub const EFI_TCG2_EVENT_LOG_FORMAT_TCG_1_2: u8 = 1;
 
 /// `TPM_ALG_SHA1` (TCG Algorithm Registry) — digest size 20.
 pub const TPM_ALG_SHA1: u16 = 0x0004;
@@ -537,4 +585,277 @@ pub fn parse_final_events(
         return Err(Tcg2LogError::BadPrebootSize);
     }
     Ok(events)
+}
+
+// ── Record sizing (`__calc_tpm2_event_size`) ─────────────────────
+
+/// `sizeof(struct linux_efi_tpm_eventlog)`: `u32 size`,
+/// `u32 final_events_preboot_size`, `u8 version`, `u8 log[]`, padded to
+/// the `u32` alignment. `log[]` itself starts at byte 9; Linux allocates
+/// and reserves this plus `size`.
+pub const LINUX_EFI_TPM_EVENTLOG_SIZE: usize = 12;
+
+/// `sizeof(struct tcpa_event)`: `pcr_index`, `event_type`, a SHA-1
+/// `pcr_value[20]`, `event_size`, then the event.
+const TCPA_EVENT_SIZE: u64 = 32;
+
+/// The longest Spec ID event read to size records: the 32-byte
+/// `TCG_PCR_EVENT` header, the 28-byte `TCG_EfiSpecIdEventStruct` head,
+/// at most [`MAX_SPEC_ID_ALGORITHMS`] four-byte digest-size entries and a
+/// vendor-info block of at most 255 bytes.
+pub const SPEC_ID_EVENT_MAX: usize = 32 + 28 + 4 * MAX_SPEC_ID_ALGORITHMS as usize + 1 + 255;
+
+/// The digest-size table of a main log's Spec ID event, by which
+/// Linux's `__calc_tpm2_event_size` sizes every `TCG_PCR_EVENT2` record.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SpecIdDigestSizes {
+    count: usize,
+    algs: [(u16, u16); MAX_SPEC_ID_ALGORITHMS as usize],
+}
+
+impl SpecIdDigestSizes {
+    /// The Spec ID event at the head of `log` (`log_tbl->log`: a
+    /// `TCG_PCR_EVENT` whose event is a `TCG_EfiSpecIdEventStruct`).
+    /// `None` unless, as `__calc_tpm2_event_size` checks, the header
+    /// event is on PCR 0, of type `EV_NO_ACTION`, with an all-zero
+    /// digest, and the event carries the "Spec ID Event03" signature and
+    /// a non-zero `numberOfAlgorithms`. NARF also refuses more than
+    /// [`MAX_SPEC_ID_ALGORITHMS`] and a digest-size table past the
+    /// event's end.
+    pub fn from_log_head(log: &[u8]) -> Option<Self> {
+        let header = log.get(..32)?;
+        let pcr = u32::from_le_bytes(header[0..4].try_into().ok()?);
+        let event_type = u32::from_le_bytes(header[4..8].try_into().ok()?);
+        if pcr != 0 || event_type != EV_NO_ACTION || header[8..28].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let event_size = u32::from_le_bytes(header[28..32].try_into().ok()?) as usize;
+        let event = log.get(32..32usize.checked_add(event_size)?)?;
+        if event.get(0..16)? != SPEC_ID_SIGNATURE.as_slice() {
+            return None;
+        }
+        let count = u32::from_le_bytes(event.get(24..28)?.try_into().ok()?);
+        if count == 0 || count > MAX_SPEC_ID_ALGORITHMS {
+            return None;
+        }
+        let count = count as usize;
+        let table = event.get(28..28 + 4 * count)?;
+        let mut algs = [(0u16, 0u16); MAX_SPEC_ID_ALGORITHMS as usize];
+        for (slot, e) in algs.iter_mut().zip(table.chunks_exact(4)) {
+            *slot = (
+                u16::from_le_bytes([e[0], e[1]]),
+                u16::from_le_bytes([e[2], e[3]]),
+            );
+        }
+        Some(Self { count, algs })
+    }
+
+    /// [`Self::from_log_head`] over the log at `log`, read through `read`
+    /// (`false` = the range cannot be read): the 32-byte header, then the
+    /// whole event, at most [`SPEC_ID_EVENT_MAX`] bytes in all.
+    pub fn read_at(log: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Self> {
+        let mut buf = [0u8; SPEC_ID_EVENT_MAX];
+        if !read(log, &mut buf[..32]) {
+            return None;
+        }
+        let event_size = u32::from_le_bytes(buf[28..32].try_into().ok()?) as usize;
+        let len = 32usize
+            .checked_add(event_size)
+            .filter(|&n| n <= SPEC_ID_EVENT_MAX)?;
+        if !read(log.checked_add(32)?, &mut buf[32..len]) {
+            return None;
+        }
+        Self::from_log_head(&buf[..len])
+    }
+
+    fn digest_size(&self, alg: u16) -> Option<u64> {
+        self.algs[..self.count]
+            .iter()
+            .find(|(a, _)| *a == alg)
+            .map(|&(_, size)| u64::from(size))
+    }
+}
+
+/// `__calc_tpm2_event_size`: the bytes of the `TCG_PCR_EVENT2` record at
+/// `at`, sized with `sizes`, reading firmware memory through `read`
+/// (`false` = the range cannot be read). `None` (Linux: 0) when the record
+/// cannot be sized: its digest count differs from the Spec ID event's, it
+/// names an algorithm the Spec ID event does not declare, or it is a
+/// type-0 record with an empty event (the zero-padding terminator). NARF
+/// also refuses an unreadable field and an event larger than
+/// [`MAX_TCG2_EVENT_SIZE`]. The event body is not read.
+pub fn calc_tpm2_event_size(
+    sizes: &SpecIdDigestSizes,
+    at: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<u64> {
+    // pcrIndex, eventType, digests.count.
+    let mut head = [0u8; 12];
+    if !read(at, &mut head) {
+        return None;
+    }
+    let event_type = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+    let digests = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+    if digests as usize != sizes.count {
+        return None;
+    }
+    let mut off = 12u64;
+    for _ in 0..digests {
+        let mut alg = [0u8; 2];
+        if !read(at.checked_add(off)?, &mut alg) {
+            return None;
+        }
+        off += 2 + sizes.digest_size(u16::from_le_bytes(alg))?;
+    }
+    let mut event_size = [0u8; 4];
+    if !read(at.checked_add(off)?, &mut event_size) {
+        return None;
+    }
+    let event_size = u64::from(u32::from_le_bytes(event_size));
+    if event_type == 0 && event_size == 0 {
+        return None;
+    }
+    if event_size > MAX_TCG2_EVENT_SIZE as u64 {
+        return None;
+    }
+    Some(off + 4 + event_size)
+}
+
+/// `tpm2_calc_event_log_size` (the kernel's `efi_tpm_eventlog_init`): the
+/// bytes `count` `TCG_PCR_EVENT2` records starting at `at` occupy, each
+/// sized by [`calc_tpm2_event_size`]. `None` (Linux: -1) when any record
+/// cannot be sized. NARF also refuses more than [`MAX_TCG2_LOG_EVENTS`]
+/// records and a total above [`MAX_TCG2_LOG_BYTES`].
+pub fn calc_event_log_size(
+    sizes: &SpecIdDigestSizes,
+    at: u64,
+    count: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<u64> {
+    if count > MAX_TCG2_LOG_EVENTS as u64 {
+        return None;
+    }
+    let mut size = 0u64;
+    for _ in 0..count {
+        size = size.checked_add(calc_tpm2_event_size(sizes, at.checked_add(size)?, read)?)?;
+        if size > MAX_TCG2_LOG_BYTES as u64 {
+            return None;
+        }
+    }
+    Some(size)
+}
+
+// ── The EFI stub's copy (`efi_retrieve_tcg2_eventlog`) ──────────────
+
+/// What Linux's EFI stub publishes under
+/// [`LINUX_EFI_TPM_EVENT_LOG_GUID`] from a `GetEventLog` result
+/// (`efi_retrieve_tcg2_eventlog`, drivers/firmware/efi/libstub/tpm.c),
+/// before the copy: a `linux_efi_tpm_eventlog` of
+/// [`LINUX_EFI_TPM_EVENTLOG_SIZE`] + `log_size` bytes.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct LinuxEventLogPlan {
+    /// The `GetEventLog` format: [`EFI_TCG2_EVENT_LOG_FORMAT_TCG_2`] or
+    /// [`EFI_TCG2_EVENT_LOG_FORMAT_TCG_1_2`].
+    pub version: u8,
+    /// `EventLogLocation`: the first entry.
+    pub location: u64,
+    /// The bytes from the first entry through the end of the last.
+    pub log_size: u32,
+    /// The bytes of the final-events records already logged when the log
+    /// was retrieved (they are in the copied log too).
+    pub final_events_preboot_size: u32,
+}
+
+impl LinuxEventLogPlan {
+    /// Size the log `GetEventLog` returned (`location`, `last_entry`) and
+    /// the final-events records already logged, as
+    /// `efi_retrieve_tcg2_eventlog` does:
+    ///
+    /// - no last entry: an empty log, still published;
+    /// - a TCG2 log: the last entry sized by `__calc_tpm2_event_size`
+    ///   with the first entry's Spec ID event (0 when it cannot be sized,
+    ///   so the copy ends at the last entry's start);
+    /// - a TCG 1.2 log: `sizeof(struct tcpa_event) + event_size`;
+    /// - `final_events_preboot_size`: the final-events table's records
+    ///   (`final_table`, TCG2 only), sized one by one until one cannot be.
+    ///
+    /// `None` when the result cannot be expressed: a last entry before
+    /// the first, or a log larger than the `u32` `size` field (Linux would
+    /// fail the pool allocation or truncate).
+    pub fn new(
+        version: u8,
+        location: u64,
+        last_entry: u64,
+        final_table: Option<u64>,
+        read: &dyn Fn(u64, &mut [u8]) -> bool,
+    ) -> Option<Self> {
+        // A TCG2 log opens with the Spec ID event every record is sized
+        // by; read only when a record is sized, as the stub does.
+        let sizes = || SpecIdDigestSizes::read_at(location, read);
+        let log_size = if last_entry == 0 {
+            0
+        } else {
+            let last_size = if version > EFI_TCG2_EVENT_LOG_FORMAT_TCG_1_2 {
+                sizes()
+                    .and_then(|sizes| calc_tpm2_event_size(&sizes, last_entry, read))
+                    .unwrap_or(0)
+            } else {
+                let mut event_size = [0u8; 4];
+                if read(last_entry.checked_add(28)?, &mut event_size) {
+                    TCPA_EVENT_SIZE + u64::from(u32::from_le_bytes(event_size))
+                } else {
+                    0
+                }
+            };
+            last_entry.checked_sub(location)?.checked_add(last_size)?
+        };
+        let mut preboot = 0u64;
+        if let Some(table) = final_table {
+            let mut nr = [0u8; 8];
+            let nr = if read(table.checked_add(8)?, &mut nr) {
+                u64::from_le_bytes(nr)
+            } else {
+                0
+            };
+            let events = table.checked_add(16)?;
+            if let Some(sizes) = (nr != 0).then(sizes).flatten() {
+                for _ in 0..nr.min(MAX_TCG2_LOG_EVENTS as u64) {
+                    let Some(size) = events
+                        .checked_add(preboot)
+                        .and_then(|at| calc_tpm2_event_size(&sizes, at, read))
+                    else {
+                        break;
+                    };
+                    preboot += size;
+                }
+            }
+        }
+        Some(Self {
+            version,
+            location,
+            log_size: u32::try_from(log_size).ok()?,
+            final_events_preboot_size: u32::try_from(preboot).ok()?,
+        })
+    }
+
+    /// The pool allocation the stub makes: `sizeof(*log_tbl) + log_size`.
+    pub fn table_size(&self) -> usize {
+        LINUX_EFI_TPM_EVENTLOG_SIZE + self.log_size as usize
+    }
+
+    /// Fill `table` ([`Self::table_size`] bytes) as the stub does: zero
+    /// it, write `size`, `final_events_preboot_size` and `version`, and
+    /// copy the log into `log[]` (byte 9) through `read`. `false` when
+    /// `table` is the wrong size or the log cannot be read.
+    pub fn fill(&self, table: &mut [u8], read: &dyn Fn(u64, &mut [u8]) -> bool) -> bool {
+        if table.len() != self.table_size() {
+            return false;
+        }
+        table.fill(0);
+        table[0..4].copy_from_slice(&self.log_size.to_le_bytes());
+        table[4..8].copy_from_slice(&self.final_events_preboot_size.to_le_bytes());
+        table[8] = self.version;
+        let log = &mut table[9..9 + self.log_size as usize];
+        log.is_empty() || read(self.location, log)
+    }
 }

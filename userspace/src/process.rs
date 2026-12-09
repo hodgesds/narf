@@ -434,6 +434,9 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
     // — never a whole-file slurp into a kernel `Vec` (the old
     // `read_path_and_file_from_vfs` path, with its 64 MiB cap and
     // fallible bulk allocation).
+    // With the file goes the reference on the mount it was opened through,
+    // which its segments hold as `vma->vm_file` does.
+    let mut interp_mount = None;
     let interp_fs_owned: Option<(alloc::sync::Arc<dyn narf_filesystem::FileOps>, u64)> = image
         .interp
         .as_deref()
@@ -456,7 +459,10 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                 interp_noexec = true;
                 return None;
             }
-            resolve_exec_file(&resolved)
+            let opened = resolve_exec_file(&resolved)?;
+            interp_mount =
+                crate::handlers::mount_active_at(crate::handlers::current_task_id(), &resolved);
+            Some(opened)
         });
     if interp_noexec {
         return Err(ProcessLoadError::InterpNoExec);
@@ -516,6 +522,15 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                         ops: alloc::sync::Arc::clone(file),
                         size: *size,
                     };
+                    // What `/proc/<pid>/maps` printed from the exec image
+                    // table for these segments, now on their owner rows.
+                    let provenance = alloc::sync::Arc::new(crate::mapped_file::MappingProvenance {
+                        device: file.inode_attrs().dev,
+                        inode: file.ino(),
+                        pathname: Some(alloc::string::String::from(name)),
+                        writable: false,
+                        _mount: interp_mount.take(),
+                    });
                     // SAFETY: Live AS, well-separated `interp_bias`
                     // (argument above): the interp segments cannot collide
                     // with pages already mapped; `source` is the resolved
@@ -527,6 +542,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                             interp_bias,
                             Some(file),
                             true,
+                            Some(&provenance),
                         )
                     }?
                 }

@@ -777,6 +777,7 @@ mod tests {
             rt_reservation: None,
             nproc_guard: None,
             vruntime: 0,
+            class_fifo_cpu: crate::CLASS_FIFO_UNCOUNTED,
         };
         // Test-fixture slot: keep the maintained live-task count
         // balanced — `Drop for TaskSlot` decrements it (issue #2134).

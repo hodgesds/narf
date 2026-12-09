@@ -13,6 +13,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
 
+pub mod mitigations;
 pub mod mmio;
 pub mod percpu;
 pub mod speculation;

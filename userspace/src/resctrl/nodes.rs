@@ -154,6 +154,17 @@ impl DirOps for Node {
         }
         Box::new(entries.into_iter())
     }
+    /// resctrl is a kernfs filesystem (`kernfs_fop_readdir`): positions are
+    /// name hashes, so a group removed during a listing moves no other.
+    fn readdir_async<'a>(
+        &'a self,
+        pos: u64,
+        max: usize,
+    ) -> FsFuture<'a, Vec<narf_filesystem::ReaddirEntry>> {
+        let entries =
+            narf_filesystem::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
+        Box::pin(async move { Ok(entries) })
+    }
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             if !matches!(self.kind, Kind::Group(0)) {

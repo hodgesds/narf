@@ -709,3 +709,153 @@ kernel_test_in!(
     "syscall_abi/execve_pagein/fs_interp_not_relocated_nor_slurped",
     smoke_execve_fs_interp_not_relocated_nor_slurped
 );
+
+/// A filesystem that counts its `syncfs` calls and serves the names of a
+/// memfs, for an interpreter whose mount a test detaches.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "container"
+))]
+struct SyncCountDir {
+    files: Arc<dyn narf_filesystem::DirOps>,
+    syncs: core::sync::atomic::AtomicUsize,
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "container"
+))]
+impl core::fmt::Debug for SyncCountDir {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SyncCountDir").finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "container"
+))]
+impl narf_filesystem::DirOps for SyncCountDir {
+    fn lookup(&self, name: &str) -> Option<Arc<dyn FileOps>> {
+        self.files.lookup(name)
+    }
+    fn iter<'a>(
+        &'a self,
+    ) -> alloc::boxed::Box<dyn Iterator<Item = narf_filesystem::DirEntry> + 'a> {
+        alloc::boxed::Box::new(core::iter::empty())
+    }
+    fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+        self.syncs.fetch_add(1, Ordering::AcqRel);
+        alloc::boxed::Box::pin(async { Ok(()) })
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "container"
+))]
+struct SyncCountFs {
+    root: Arc<SyncCountDir>,
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "container"
+))]
+impl narf_filesystem::FsInstance for SyncCountFs {
+    fn root(&self) -> Arc<dyn narf_filesystem::DirOps> {
+        self.root.clone()
+    }
+    fn name(&self) -> &str {
+        "pxld-sync"
+    }
+}
+
+/// The interpreter's segments hold the mount it was opened through, as
+/// every `vm_file` mapping does: `umount2(MNT_DETACH)` of the interpreter's
+/// filesystem while a program it loads into is alive leaves the superblock
+/// active, and it is synced once the address space goes.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "container"
+))]
+fn smoke_execve_fs_interp_segments_hold_the_mount() -> TestResult {
+    setup();
+    let _aslr = crate::tests::UserAslrGuard::off();
+    // `umount2` below is passed a kernel string as its user path.
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let finish = |verdict: TestResult| -> TestResult {
+        crate::handlers::clear_current_mount_namespace_for_test();
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        teardown();
+        verdict
+    };
+    set_task(0x71_e2);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    crate::handlers::clear_current_mount_namespace_for_test();
+
+    const CLONE_NEWNS: u64 = 0x0002_0000;
+    const MNT_DETACH: u64 = 2;
+    narf_filesystem::__test_ensure_mount_target("/");
+    let mut uctx = NsStubCtx {
+        args: ns_flags_args(CLONE_NEWNS),
+        ret: None,
+    };
+    crate::handlers::sys_unshare(&mut uctx);
+    if !matches!(uctx.ret, Some(r) if r.value == 0) {
+        return finish(TestResult::Fail("unshare(CLONE_NEWNS) failed"));
+    }
+    let interp = build_interp_elf();
+    let files = narf_filesystem::MemFs::with_seeds("pxld", &[("ld.so", interp.as_slice())]);
+    let fs = Arc::new(SyncCountFs {
+        root: Arc::new(SyncCountDir {
+            files: narf_filesystem::FsInstance::root(&files),
+            syncs: core::sync::atomic::AtomicUsize::new(0),
+        }),
+    });
+    let syncs = || fs.root.syncs.load(Ordering::Acquire);
+    let auth = narf_filesystem::bootstrap_mount_authority();
+    let mounted: Arc<dyn narf_filesystem::FsInstance> = fs.clone();
+    if crate::handlers::current_mount_arc(&auth, "/pxinterp", mounted).is_err() {
+        return finish(TestResult::Fail("private mount of /pxinterp failed"));
+    }
+    let proc = match try_load(build_interp_program_elf()) {
+        Ok(p) => p,
+        Err(_) => return finish(TestResult::Fail("file-sourced load with FS interp failed")),
+    };
+    let mut umount = NsStubCtx {
+        args: SyscallArgs {
+            arg0: c"/pxinterp".as_ptr() as u64,
+            arg1: MNT_DETACH,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_umount2(&mut umount);
+    narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+    let while_loaded = syncs();
+    let pid = proc.pid;
+    drop(proc);
+    crate::release_pid(pid);
+    narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+    let after = syncs();
+    finish(if !matches!(umount.ret, Some(r) if r.value == 0) {
+        TestResult::Fail("umount2(MNT_DETACH) of the interpreter's mount failed")
+    } else if while_loaded != 0 {
+        TestResult::Fail("a lazy unmount synced while the interpreter's segments were mapped")
+    } else if after != 1 {
+        TestResult::Fail("the interpreter's filesystem was not synced once its mappings went")
+    } else {
+        TestResult::Pass
+    })
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "container"
+))]
+kernel_test_in!(
+    "syscall_abi/execve_pagein/fs_interp_segments_hold_the_mount",
+    smoke_execve_fs_interp_segments_hold_the_mount
+);

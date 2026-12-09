@@ -7,6 +7,7 @@
 pub mod acpi;
 pub mod amd_ga;
 pub mod amd_pstate;
+pub mod amd_ssbd;
 pub mod amd_vi;
 pub mod asm;
 pub mod avx10;
@@ -52,6 +53,7 @@ pub mod pebs;
 pub mod pit;
 pub mod pks;
 pub mod pku;
+pub mod pm_msr;
 pub mod pmi;
 pub mod pmu;
 pub mod pmu_events;

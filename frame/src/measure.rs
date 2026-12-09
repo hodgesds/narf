@@ -9,7 +9,10 @@
 // - drivers/char/tpm/tpm-chip.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/char/tpm/tpm-chip.c
 //   Original authors: IBM Corporation, Intel Corporation
-// Modified for NARF. Attribution updated 2026-12-04.
+// - drivers/char/tpm/eventlog/efi.c (GPL-2.0-or-later)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/char/tpm/eventlog/efi.c
+//   Original authors: Google (Thiebaud Weksteen)
+// Modified for NARF. Attribution updated 2026-12-08.
 
 //! Measured Boot Support — hardware-anchored TCB integrity.
 //!
@@ -279,9 +282,12 @@ pub fn hardware_dispatch_active() -> bool {
 // prefix + NARF events — is what a verifier replays. Without this,
 // quotes over the boot PCRs attest NARF's extends only.
 //
-// The handoff is the EFI configuration table
-// (`narf_boot::firmware::tcg2_log_tables`, multiboot2 tag 12's
-// system-table pointer); the wire decoding is pure
+// The logs are the ones the boot handoff recorded and kept
+// (`narf_boot::tpm_eventlog`, Linux `efi_config_parse_tables` +
+// `efi_tpm_eventlog_init`, before `SetVirtualAddressMap`); reading
+// them follows Linux `tpm_read_log_efi`: the main log, then the
+// final-events records the handoff sized, past the
+// `final_events_preboot_size` prefix. The wire decoding is pure
 // (`narf_efi::tcg2`), so both are tested against synthetic,
 // spec-built bytes. Ingest runs once, first, in the measured-boot
 // initcall — before `install_attestation_hooks` publishes the log
@@ -327,11 +333,6 @@ pub struct FirmwareIngest {
     /// preboot dedup skip — records already in the main log are
     /// not counted twice).
     pub final_events: usize,
-    /// True when a main log was present and parsed cleanly end to
-    /// end. The final-events table's absence does not clear this:
-    /// the read-back cross-check arbitrates whether the chain is
-    /// actually complete.
-    pub full_chain: bool,
 }
 
 /// Why a firmware event-log ingest failed. Every variant fails
@@ -343,7 +344,9 @@ pub enum FirmwareIngestError {
     /// The log already holds NARF events, or an extend was already
     /// recorded — the firmware prefix can no longer be its head.
     TooLate,
-    /// No EFI system table, or neither TCG2 log table published.
+    /// No main log was kept at handoff: not an EFI boot, or no
+    /// `LINUX_EFI_TPM_EVENT_LOG_GUID` table (`tpm_read_log_efi`'s
+    /// `-ENODEV`). A final-events table alone is not used.
     NoFirmwareLog,
     /// A firmware table's bytes could not be read (out of range,
     /// above the identity-map limit, or aarch64 where no identity
@@ -352,8 +355,8 @@ pub enum FirmwareIngestError {
     /// The main log's declared size exceeds
     /// [`narf_efi::tcg2::MAX_TCG2_LOG_BYTES`].
     MainLogTooLarge,
-    /// The final-events table declares more than
-    /// [`narf_efi::tcg2::MAX_TCG2_LOG_EVENTS`] events.
+    /// The final-events records the handoff sized exceed
+    /// [`narf_efi::tcg2::MAX_TCG2_LOG_BYTES`].
     FinalTableTooLarge,
     /// The main log failed to parse.
     BadMainLog(narf_efi::tcg2::Tcg2LogError),
@@ -446,9 +449,9 @@ impl ParsedFirmwareEvent {
     }
 }
 
-/// Ingest the firmware TCG2 event log: locate it through the EFI
-/// configuration table, parse it, and replay it into the shadow
-/// and the head of the log. Runs once, first, in the measured-boot
+/// Ingest the firmware TCG2 event log: read the logs the boot
+/// handoff kept, parse them, and replay them into the shadow and
+/// the head of the log. Runs once, first, in the measured-boot
 /// initcall; a retry after a failure is allowed (the
 /// exactly-once flag is set only on success), but a retry after
 /// success — or after any NARF extend — is refused.
@@ -466,95 +469,84 @@ pub fn ingest_firmware_event_log() -> Result<FirmwareIngest, FirmwareIngestError
 }
 
 fn ingest_firmware_event_log_inner() -> Result<FirmwareIngest, FirmwareIngestError> {
-    use narf_efi::tcg2;
-    let handoff = narf_boot::firmware::firmware_handoff();
-    let systab = handoff
-        .efi_system_table
-        .ok_or(FirmwareIngestError::NoFirmwareLog)?;
-    let tables = narf_boot::firmware::tcg2_log_tables(systab, &read_firmware_phys);
-    if tables.main_log.is_none() && tables.final_events.is_none() {
-        return Err(FirmwareIngestError::NoFirmwareLog);
-    }
+    let log = narf_boot::tpm_eventlog::handoff().ok_or(FirmwareIngestError::NoFirmwareLog)?;
+    let (events, main_events, final_events) = read_firmware_log(&log, &read_firmware_phys)?;
+    // Phase 2 — apply in stream order. The guards in
+    // `ingest_firmware_event_log` guarantee the log is empty and
+    // nothing was extended yet, so these land at the head of the
+    // log and the shadow starts from them.
+    apply_firmware_replay(&events, main_events, final_events)
+}
 
-    // Phase 1 — parse everything before touching the shadow or the
-    // log, so a malformed tail cannot leave a half-replayed prefix.
-    let mut events: Vec<ParsedFirmwareEvent> = Vec::new();
-    let mut main_events = 0usize;
-    let mut final_events = 0usize;
-    let mut full_chain = false;
-    let mut expected_digest_count: Option<u32> = None;
-    let mut preboot_size = 0usize;
-    if let Some(addr) = tables.main_log {
-        let mut header = [0u8; 9];
-        if !read_firmware_phys(addr, &mut header) {
-            return Err(FirmwareIngestError::UnreadableFirmwareMemory);
-        }
-        let log_header = tcg2::decode_linux_tpm_event_log_header(&header).ok_or(
-            FirmwareIngestError::BadMainLog(tcg2::Tcg2LogError::UnsupportedLogVersion),
-        )?;
-        if log_header.size as usize > tcg2::MAX_TCG2_LOG_BYTES {
-            return Err(FirmwareIngestError::MainLogTooLarge);
-        }
-        let size = log_header.size as usize;
-        let mut log_bytes = alloc::vec![0u8; size];
-        if size > 0 {
-            let Some(log_addr) = addr.checked_add(9) else {
-                return Err(FirmwareIngestError::UnreadableFirmwareMemory);
-            };
-            if !read_firmware_phys(log_addr, &mut log_bytes) {
-                return Err(FirmwareIngestError::UnreadableFirmwareMemory);
-            }
-        }
-        let (spec, parsed) =
-            tcg2::parse_tcg2_log(&log_bytes).map_err(FirmwareIngestError::BadMainLog)?;
-        expected_digest_count = Some(spec.number_of_algorithms);
-        preboot_size = log_header.final_events_preboot_size as usize;
-        main_events = parsed.len();
-        full_chain = true;
-        events.extend(parsed.into_iter().map(ParsedFirmwareEvent::from_tcg2));
+/// Phase 1, `tpm_read_log_efi`: parse the main log the handoff kept,
+/// then append the final-events records it sized, past the
+/// `final_events_preboot_size` bytes the main log already holds —
+/// all before touching the shadow or the log, so a malformed tail
+/// cannot leave a half-replayed prefix. Returns the events and the
+/// main / final counts. Reads go through `read` (`false` = the range
+/// cannot be read) and stay inside the ranges the handoff kept.
+fn read_firmware_log(
+    log: &narf_boot::tpm_eventlog::TpmEventLog,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Result<(Vec<ParsedFirmwareEvent>, usize, usize), FirmwareIngestError> {
+    use narf_efi::tcg2;
+    let mut header = [0u8; 9];
+    if !read(log.log, &mut header) {
+        return Err(FirmwareIngestError::UnreadableFirmwareMemory);
     }
-    if let Some(addr) = tables.final_events {
-        let mut header = [0u8; 16];
-        if !read_firmware_phys(addr, &mut header) {
+    // NARF replays into a SHA-256 shadow, so a TCG 1.2 (SHA-1) log,
+    // which Linux would still expose, is refused.
+    let log_header = tcg2::decode_linux_tpm_event_log_header(&header).ok_or(
+        FirmwareIngestError::BadMainLog(tcg2::Tcg2LogError::UnsupportedLogVersion),
+    )?;
+    let size = log_header.size as usize;
+    if size > tcg2::MAX_TCG2_LOG_BYTES {
+        return Err(FirmwareIngestError::MainLogTooLarge);
+    }
+    // Only what the handoff kept is read.
+    if 9 + size as u64 > log.log_size {
+        return Err(FirmwareIngestError::UnreadableFirmwareMemory);
+    }
+    // An empty log fails to parse (Linux: "UEFI TPM log area empty").
+    let mut log_bytes = alloc::vec![0u8; size];
+    if size > 0 && !read(log.log + 9, &mut log_bytes) {
+        return Err(FirmwareIngestError::UnreadableFirmwareMemory);
+    }
+    let (spec, parsed) =
+        tcg2::parse_tcg2_log(&log_bytes).map_err(FirmwareIngestError::BadMainLog)?;
+    let main_events = parsed.len();
+    let mut events: Vec<ParsedFirmwareEvent> = parsed
+        .into_iter()
+        .map(ParsedFirmwareEvent::from_tcg2)
+        .collect();
+    // Appended only when the handoff sized the final-events table
+    // (`efi_tpm_final_log_size != 0`); the header decode above
+    // guarantees the main log is TCG2.
+    let mut final_events = 0usize;
+    if let Some(f) = log.final_log.filter(|f| f.size != 0) {
+        let size = usize::try_from(f.size)
+            .ok()
+            .filter(|&n| n <= tcg2::MAX_TCG2_LOG_BYTES)
+            .ok_or(FirmwareIngestError::FinalTableTooLarge)?;
+        let at = f
+            .phys
+            .checked_add(narf_boot::tpm_eventlog::EFI_TCG2_FINAL_EVENTS_TABLE_SIZE)
+            .ok_or(FirmwareIngestError::UnreadableFirmwareMemory)?;
+        let mut window = alloc::vec![0u8; size];
+        if !read(at, &mut window) {
             return Err(FirmwareIngestError::UnreadableFirmwareMemory);
-        }
-        let table_header = tcg2::decode_final_events_table_header(&header).ok_or(
-            FirmwareIngestError::BadFinalTable(tcg2::Tcg2LogError::UnsupportedLogVersion),
-        )?;
-        if table_header.number_of_events > tcg2::MAX_TCG2_LOG_EVENTS as u64 {
-            return Err(FirmwareIngestError::FinalTableTooLarge);
-        }
-        // The table has no total length: copy a bounded window
-        // sized by the event count (4 KiB per event is far above
-        // any real firmware record) and walk exactly
-        // `number_of_events` records out of it.
-        let window_len =
-            ((table_header.number_of_events as usize) * 4096).min(tcg2::MAX_TCG2_LOG_BYTES);
-        let mut window = alloc::vec![0u8; window_len];
-        if window_len > 0 {
-            let Some(events_addr) = addr.checked_add(16) else {
-                return Err(FirmwareIngestError::UnreadableFirmwareMemory);
-            };
-            if !read_firmware_phys(events_addr, &mut window) {
-                return Err(FirmwareIngestError::UnreadableFirmwareMemory);
-            }
         }
         let parsed = tcg2::parse_final_events(
             &window,
-            table_header.number_of_events,
-            expected_digest_count,
-            preboot_size,
+            f.nr_events,
+            Some(spec.number_of_algorithms),
+            log_header.final_events_preboot_size as usize,
         )
         .map_err(FirmwareIngestError::BadFinalTable)?;
         final_events = parsed.len();
         events.extend(parsed.into_iter().map(ParsedFirmwareEvent::from_tcg2));
     }
-
-    // Phase 2 — apply in stream order. The guards in
-    // `ingest_firmware_event_log` guarantee the log is empty and
-    // nothing was extended yet, so these land at the head of the
-    // log and the shadow starts from them.
-    apply_firmware_replay(&events, main_events, final_events, full_chain)
+    Ok((events, main_events, final_events))
 }
 
 /// Apply already-parsed firmware events to the shadow and the head
@@ -566,7 +558,6 @@ fn apply_firmware_replay(
     events: &[ParsedFirmwareEvent],
     main_events: usize,
     final_events: usize,
-    full_chain: bool,
 ) -> Result<FirmwareIngest, FirmwareIngestError> {
     if FIRMWARE_INGESTED.load(Ordering::Acquire) {
         return Err(FirmwareIngestError::AlreadyIngested);
@@ -592,7 +583,6 @@ fn apply_firmware_replay(
     let outcome = FirmwareIngest {
         main_events,
         final_events,
-        full_chain,
     };
     FIRMWARE_INGESTED.store(true, Ordering::Release);
     *FIRMWARE_INGEST.lock() = Some(outcome);
@@ -1528,11 +1518,11 @@ fn smoke_measure_firmware_ingest_replays_spec_log() -> TestResult {
         .into_iter()
         .map(ParsedFirmwareEvent::from_tcg2)
         .collect();
-    let outcome = match apply_firmware_replay(&events, 4, 0, true) {
+    let outcome = match apply_firmware_replay(&events, 4, 0) {
         Ok(o) => o,
         Err(_) => return TestResult::Fail("firmware replay refused"),
     };
-    if outcome.main_events != 4 || outcome.final_events != 0 || !outcome.full_chain {
+    if outcome.main_events != 4 || outcome.final_events != 0 {
         return TestResult::Fail("ingest outcome wrong");
     }
     // The firmware prefix is the head of the log, in stream order.
@@ -1579,7 +1569,7 @@ fn smoke_measure_firmware_ingest_replays_spec_log() -> TestResult {
         return TestResult::Fail("firmware event bytes not preserved");
     }
     // Guards: a second replay is refused, and the state is untouched.
-    match apply_firmware_replay(&events, 4, 0, true) {
+    match apply_firmware_replay(&events, 4, 0) {
         Err(FirmwareIngestError::AlreadyIngested) => {}
         _ => return TestResult::Fail("second replay not refused"),
     }
@@ -1589,7 +1579,7 @@ fn smoke_measure_firmware_ingest_replays_spec_log() -> TestResult {
     // TooLate: after any NARF extend, a replay is refused.
     __reset_for_test();
     let _ = extend_shadow(4, &[0xCDu8; 32]);
-    match apply_firmware_replay(&events, 4, 0, true) {
+    match apply_firmware_replay(&events, 4, 0) {
         Err(FirmwareIngestError::TooLate) => {}
         _ => return TestResult::Fail("replay after extend not refused"),
     }
@@ -1624,6 +1614,287 @@ kernel_test_in!(
     smoke_measure_firmware_ingest_absent_without_efi
 );
 
+/// `tpm_read_log_efi` over the logs the handoff keeps: the main log
+/// whole, then the final-events records past
+/// `final_events_preboot_size`. The handoff record comes from
+/// `narf_boot::tpm_eventlog::init` over the same memory, as
+/// `parse_raw` builds it before `SetVirtualAddressMap`.
+fn smoke_measure_firmware_log_read_like_tpm_read_log_efi() -> TestResult {
+    use narf_boot::tpm_eventlog::{self, TpmEventLog};
+    const LOG: u64 = 0x8a3d_5018;
+    const FINAL: u64 = 0x97fe_f000;
+    // ExitBootServices lands in both logs; one more event follows it
+    // in the final-events table only.
+    let shared = fw_event2_record(
+        5,
+        0x8000_0007,
+        [0x31u8; 32],
+        b"Exit Boot Services Invocation",
+    );
+    let late = fw_event2_record(5, 0x8000_0007, [0x32u8; 32], b"Exit Boot Services Returned");
+    let main = [fw_synthetic_log(), shared.clone()].concat();
+    let wrap = |preboot: usize| {
+        let mut l = Vec::new();
+        fw_push_u32(&mut l, main.len() as u32);
+        fw_push_u32(&mut l, preboot as u32);
+        l.push(2);
+        l.extend_from_slice(&main);
+        l
+    };
+    let mut fin = Vec::new();
+    fin.extend_from_slice(&1u64.to_le_bytes());
+    fin.extend_from_slice(&2u64.to_le_bytes());
+    fin.extend_from_slice(&shared);
+    fin.extend_from_slice(&late);
+    let read_in = |log: &[u8], fin: &[u8], at: u64, buf: &mut [u8]| -> bool {
+        [(LOG, log), (FINAL, fin)].iter().any(|(base, bytes)| {
+            let Some(off) = at.checked_sub(*base) else {
+                return false;
+            };
+            let Some(src) = bytes.get(off as usize..off as usize + buf.len()) else {
+                return false;
+            };
+            buf.copy_from_slice(src);
+            true
+        })
+    };
+    let tables = narf_boot::EfiConfigTables {
+        tpm_log: Some(LOG),
+        tpm_final_log: Some(FINAL),
+        ..Default::default()
+    };
+    let handoff = |log: &[u8]| -> Option<TpmEventLog> {
+        tpm_eventlog::init(&tables, &|at: u64, buf: &mut [u8]| {
+            read_in(log, &fin, at, buf)
+        })
+        .0
+    };
+
+    let log = wrap(shared.len());
+    let Some(kept) = handoff(&log) else {
+        return TestResult::Fail("the handoff keeps the main log");
+    };
+    if kept.final_log.map(|f| (f.nr_events, f.size))
+        != Some((2, (shared.len() + late.len()) as u64))
+    {
+        return TestResult::Fail("the handoff sizes both final records");
+    }
+    let Ok((events, main_events, final_events)) =
+        read_firmware_log(&kept, &|at: u64, buf: &mut [u8]| {
+            read_in(&log, &fin, at, buf)
+        })
+    else {
+        return TestResult::Fail("the kept logs must read");
+    };
+    // Spec ID + 3 synthetic records + ExitBootServices; the final
+    // table adds only the event after its preboot prefix.
+    if main_events != 5 || final_events != 1 || events.len() != 6 {
+        return TestResult::Fail("main log whole, final records past the preboot prefix");
+    }
+    if events[5].digest != [0x32u8; 32] || events[4].digest != [0x31u8; 32] {
+        return TestResult::Fail("the appended record follows the main log");
+    }
+    // A preboot size off a record boundary is a corrupt prefix:
+    // nothing is replayed.
+    let skewed = wrap(shared.len() - 1);
+    let Some(kept) = handoff(&skewed) else {
+        return TestResult::Fail("the handoff keeps the skewed main log");
+    };
+    match read_firmware_log(&kept, &|at: u64, buf: &mut [u8]| {
+        read_in(&skewed, &fin, at, buf)
+    }) {
+        Err(FirmwareIngestError::BadFinalTable(narf_efi::tcg2::Tcg2LogError::BadPrebootSize)) => {}
+        _ => return TestResult::Fail("a skewed preboot size must refuse the final table"),
+    }
+    // Only the kept bytes are read: a header that grew since the
+    // handoff is refused.
+    let short = TpmEventLog {
+        log_size: kept.log_size - 4,
+        ..kept
+    };
+    match read_firmware_log(&short, &|at: u64, buf: &mut [u8]| {
+        read_in(&skewed, &fin, at, buf)
+    }) {
+        Err(FirmwareIngestError::UnreadableFirmwareMemory) => {}
+        _ => return TestResult::Fail("a log larger than what was kept must not be read"),
+    }
+    // Without a main log nothing is kept, so nothing is ingested.
+    let fw_only = narf_boot::EfiConfigTables {
+        tpm_final_log: Some(FINAL),
+        ..Default::default()
+    };
+    if tpm_eventlog::init(&fw_only, &|at: u64, buf: &mut [u8]| {
+        read_in(&log, &fin, at, buf)
+    })
+    .0
+    .is_some()
+    {
+        return TestResult::Fail("a final-events table alone is not used");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "frame/measure",
+    smoke_measure_firmware_log_read_like_tpm_read_log_efi
+);
+
+/// The table NARF's UEFI loader installs (`build/uefi-loader/src/tpm.rs`,
+/// Linux's `efi_retrieve_eventlog`), built the way the loader builds it:
+/// `LinuxEventLogPlan::new` over the firmware's `GetEventLog` answer,
+/// then `fill` into the `EfiACPIReclaimMemory` pool the configuration
+/// table names. The kernel then finds it before `SetVirtualAddressMap`
+/// (`efi_config_parse_tables` -> `tpm_eventlog::init`) and reads it as
+/// `tpm_read_log_efi` does (`read_firmware_log`), never touching the
+/// firmware's own copy.
+fn smoke_measure_firmware_log_from_loader_table() -> TestResult {
+    use narf_boot::tpm_eventlog;
+    use narf_efi::tcg2::{self, LinuxEventLogPlan};
+    const SYSTAB: u64 = 0x9003_c018;
+    const CONFIG: u64 = 0x9003_cc98;
+    // The firmware's log, where GetEventLog points.
+    const FW_LOG: u64 = 0x8a3c_0000;
+    // The loader's pool copy.
+    const TABLE: u64 = 0x8a3d_5018;
+    const FINAL: u64 = 0x97fe_f000;
+    fn read_blobs(blobs: &[(u64, &[u8])], at: u64, buf: &mut [u8]) -> bool {
+        blobs.iter().any(|(base, bytes)| {
+            let Some(off) = at.checked_sub(*base) else {
+                return false;
+            };
+            let Some(src) = bytes.get(off as usize..off as usize + buf.len()) else {
+                return false;
+            };
+            buf.copy_from_slice(src);
+            true
+        })
+    }
+    let final_table = |records: &[&[u8]]| {
+        let mut t = Vec::new();
+        t.extend_from_slice(&1u64.to_le_bytes());
+        t.extend_from_slice(&(records.len() as u64).to_le_bytes());
+        for r in records {
+            t.extend_from_slice(r);
+        }
+        t
+    };
+    // An earlier GetEventLog caller left one event in both logs; the
+    // two ExitBootServices events land in the final table only.
+    let earlier = fw_event2_record(4, 0x8000_0003, [0x41u8; 32], b"\\EFI\\BOOT\\BOOTX64.EFI");
+    let ebs = fw_event2_record(
+        5,
+        0x8000_0007,
+        [0x42u8; 32],
+        b"Exit Boot Services Invocation",
+    );
+    let ebs_done = fw_event2_record(5, 0x8000_0007, [0x43u8; 32], b"Exit Boot Services Returned");
+    let fw_main = [fw_synthetic_log(), earlier.clone()].concat();
+    let last_entry = FW_LOG + (fw_main.len() - earlier.len()) as u64;
+
+    // The loader, before ExitBootServices.
+    let fin_then = final_table(&[&earlier]);
+    let fw_read = |at: u64, buf: &mut [u8]| {
+        read_blobs(&[(FW_LOG, &fw_main[..]), (FINAL, &fin_then[..])], at, buf)
+    };
+    let Some(plan) = LinuxEventLogPlan::new(
+        tcg2::EFI_TCG2_EVENT_LOG_FORMAT_TCG_2,
+        FW_LOG,
+        last_entry,
+        Some(FINAL),
+        &fw_read,
+    ) else {
+        return TestResult::Fail("the loader sizes the firmware log");
+    };
+    if plan.log_size as usize != fw_main.len()
+        || plan.final_events_preboot_size as usize != earlier.len()
+    {
+        return TestResult::Fail("the loader sizes the log through its last entry");
+    }
+    let mut table = alloc::vec![0u8; plan.table_size()];
+    if table.len() != tcg2::LINUX_EFI_TPM_EVENTLOG_SIZE + fw_main.len()
+        || !plan.fill(&mut table, &fw_read)
+    {
+        return TestResult::Fail("the loader fills sizeof(*log_tbl) + log_size");
+    }
+
+    // The kernel: the configuration table, then the handoff.
+    let fin_now = final_table(&[&earlier, &ebs, &ebs_done]);
+    let mut cfg = Vec::new();
+    for (guid, at) in [
+        (tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0, FINAL),
+        (tcg2::LINUX_EFI_TPM_EVENT_LOG_GUID.0, TABLE),
+    ] {
+        cfg.extend_from_slice(&guid);
+        cfg.extend_from_slice(&at.to_le_bytes());
+    }
+    let mut st = [0u8; 120];
+    st[0..8].copy_from_slice(&narf_boot::firmware::EFI_SYSTEM_TABLE_SIGNATURE.to_le_bytes());
+    st[104..112].copy_from_slice(&2u64.to_le_bytes());
+    st[112..120].copy_from_slice(&CONFIG.to_le_bytes());
+    let blobs: [(u64, &[u8]); 4] = [
+        (SYSTAB, &st[..]),
+        (CONFIG, &cfg[..]),
+        (TABLE, &table[..]),
+        (FINAL, &fin_now[..]),
+    ];
+    let read = |at: u64, buf: &mut [u8]| read_blobs(&blobs, at, buf);
+    let Some(tables) = narf_boot::firmware::efi_config_parse_tables(SYSTAB, &read) else {
+        return TestResult::Fail("the configuration table parses");
+    };
+    if tables.tpm_log != Some(TABLE) || tables.tpm_final_log != Some(FINAL) {
+        return TestResult::Fail("efi.tpm_log names the loader's table");
+    }
+    let (Some(kept), None) = tpm_eventlog::init(&tables, &read) else {
+        return TestResult::Fail("the handoff keeps the loader's table without a note");
+    };
+    // The reservation is the whole pool allocation: header + log.
+    if kept.log != TABLE || kept.log_size != table.len() as u64 {
+        return TestResult::Fail("the handoff reserves sizeof(*log_tbl) + size");
+    }
+    if kept.final_log.map(|f| (f.nr_events, f.size))
+        != Some((3, (earlier.len() + ebs.len() + ebs_done.len()) as u64))
+    {
+        return TestResult::Fail("the handoff sizes the final table");
+    }
+    let Ok((events, main_events, final_events)) = read_firmware_log(&kept, &read) else {
+        return TestResult::Fail("the loader's table reads like tpm_read_log_efi");
+    };
+    // Spec ID + 3 synthetic records + the earlier event; the final
+    // table adds the two events past the preboot prefix.
+    if main_events != 5 || final_events != 2 || events.len() != 7 {
+        return TestResult::Fail("main log whole, final records past preboot");
+    }
+    if events[4].digest != [0x41u8; 32]
+        || events[5].digest != [0x42u8; 32]
+        || events[6].digest != [0x43u8; 32]
+    {
+        return TestResult::Fail("ExitBootServices follows the copied log");
+    }
+
+    // A TCG 1.2 log (the loader's fallback) is kept and reserved, but
+    // only TCG2 logs have a final table and a SHA-256 bank to replay.
+    let mut v1 = table.clone();
+    v1[8] = tcg2::EFI_TCG2_EVENT_LOG_FORMAT_TCG_1_2;
+    let blobs: [(u64, &[u8]); 4] = [
+        (SYSTAB, &st[..]),
+        (CONFIG, &cfg[..]),
+        (TABLE, &v1[..]),
+        (FINAL, &fin_now[..]),
+    ];
+    let read = |at: u64, buf: &mut [u8]| read_blobs(&blobs, at, buf);
+    let (Some(kept), Some(tpm_eventlog::Note::FinalInvalid)) = tpm_eventlog::init(&tables, &read)
+    else {
+        return TestResult::Fail("a TCG 1.2 table is kept with the Linux note");
+    };
+    if kept.log_size != table.len() as u64 || read_firmware_log(&kept, &read).is_ok() {
+        return TestResult::Fail("a TCG 1.2 table is reserved, not replayed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "frame/measure",
+    smoke_measure_firmware_log_from_loader_table
+);
+
 fn smoke_measure_firmware_cross_check_matches_and_mismatches() -> TestResult {
     narf_tpm::registry::__reset_for_test();
     __reset_for_test();
@@ -1645,7 +1916,7 @@ fn smoke_measure_firmware_cross_check_matches_and_mismatches() -> TestResult {
         .into_iter()
         .map(ParsedFirmwareEvent::from_tcg2)
         .collect();
-    if apply_firmware_replay(&events, 4, 0, true).is_err() {
+    if apply_firmware_replay(&events, 4, 0).is_err() {
         narf_tpm::registry::__reset_for_test();
         __reset_for_test();
         return TestResult::Fail("firmware replay refused");

@@ -45,6 +45,20 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
         .unwrap_or(false);
     // MSG_WAITALL on a blocking kernel-TCP socket waits for the full length
     // (Linux `tcp_recvmsg_locked`: `target = sock_rcvlowat(sk, waitall, len)`).
+    // With no flag but MSG_DONTWAIT and no address to report, a receive on a
+    // connected AF_UNIX stream is `read(2)`: Linux `sock_read_iter` and
+    // `sock_recvmsg` both end in `unix_stream_read_generic`. It takes the
+    // same handler path, which stages what is queued (on the stack for a
+    // small message) instead of a zeroed copy of the whole request.
+    if flags & !MSG_DONTWAIT == 0
+        && args.arg4 == 0
+        && sock.domain == crate::socket::AF_UNIX
+        && sock.kind == crate::socket::SOCK_STREAM
+        && sock.is_unix_connected()
+    {
+        unix_blocking_recv(ctx, &sock, buf_ptr, buf_len, resumed, nonblock);
+        return;
+    }
     const MSG_WAITALL: u32 = 0x100;
     if flags & MSG_WAITALL != 0 && flags & crate::socket::MSG_PEEK == 0 && !nonblock && buf_len > 0
     {
@@ -69,10 +83,39 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
         }
     }
     let mut buf = alloc::vec![0u8; buf_len];
-    let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
-        buf: &mut buf,
-        flags,
-    });
+    // Linux `sock_recvmsg` sleeps inside the protocol's receive
+    // (`unix_stream_data_wait`, `__skb_wait_for_more_packets`,
+    // `sk_wait_data`) and takes the data once woken. It does not return to
+    // user mode to issue the call again, and neither does this.
+    let wake_interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+    let mut resumed = resumed;
+    let mut waited = false;
+    let result = loop {
+        let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
+            buf: &mut buf,
+            flags,
+        });
+        if nonblock
+            || !matches!(
+                result,
+                crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock)
+            )
+        {
+            break result;
+        }
+        match socket_wait_in_place(ctx, &sock, wake_interest, sock.rcvtimeo(), resumed, EAGAIN) {
+            Some(deadline) => {
+                resumed = deadline;
+                waited = true;
+            }
+            None => return,
+        }
+    };
+    if waited {
+        // An AF_UNIX stream sleeper is woken one per event: pass on what
+        // this call leaves behind.
+        sock.unix_stream_relay(wake_interest);
+    }
     let (result, truncated_full_len) = match result {
         crate::socket::SocketOpResult::ReceivedTruncated {
             copied,
@@ -277,6 +320,40 @@ fn sock_progress_store(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile, 
     }
 }
 
+/// Sleep inside a blocking socket call that has moved nothing yet.
+///
+/// Linux sleeps inside the protocol call (`unix_stream_data_wait`,
+/// `__skb_wait_for_more_packets`, `sk_wait_data`, `inet_csk_wait_for_connect`,
+/// `inet_wait_for_connect`) and carries on from there once woken. The
+/// handler does the same. `Some(deadline)`: try the operation again, keeping
+/// that SO_*TIMEO deadline for the next wait. `None`: the call is over; its
+/// return value is set, or the frame is left restart-pending for a signal.
+/// `timeout_errno` is what an expired timeout returns.
+///
+/// A task that cannot sleep on its own stack still returns to user mode and
+/// issues the call again; this function does not return to its caller then.
+pub(super) fn socket_wait_in_place(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    interest: u32,
+    timeo: Option<u64>,
+    resumed: Option<u64>,
+    timeout_errno: i64,
+) -> Option<Option<u64>> {
+    match stream_wait_with_progress(ctx, sock, interest, timeo, resumed, 0) {
+        StreamWait::Retry(deadline) => Some(deadline),
+        StreamWait::Fail(crate::socket::SockError::WouldBlock) => {
+            ctx.set_return(errno_ret(timeout_errno));
+            None
+        }
+        StreamWait::Fail(err) => {
+            ctx.set_return(SyscallReturn::ok((-(err.errno() as i64)) as u64));
+            None
+        }
+        StreamWait::Return | StreamWait::Restart => None,
+    }
+}
+
 /// What a progress-keeping stream wait decided.
 pub(super) enum StreamWait {
     /// The wait ended on this task's own stack: retry the transfer in place
@@ -360,7 +437,7 @@ pub(super) fn stream_wait_with_progress(
         }
     };
     sock_progress_store(ctx, sock, done);
-    if park_reexecute_on_fd_until(ctx, sock, interest, deadline) {
+    if stream_park(ctx, sock, interest, deadline) {
         // A `true` return means control is back in this handler: the
         // own-stack park already ended, or the fd was ready at arm time (a
         // legacy longjmp park never returns). RIP is still rewound. Drop the
@@ -370,13 +447,182 @@ pub(super) fn stream_wait_with_progress(
         let _ = sock_progress_take(ctx, sock);
         let _ = sock_timeo_take(ctx, sock);
         if done == 0 && has_interrupting_signal(current_task_id()) {
+            // Leaving without the data or room this task may have been
+            // woken for: pass the wake on.
+            sock.unix_stream_relay(interest);
             return interrupted(ctx);
         }
         return StreamWait::Retry((deadline != u64::MAX).then_some(deadline));
     }
     let _ = sock_progress_take(ctx, sock);
     let _ = sock_timeo_take(ctx, sock);
+    sock.unix_stream_relay(interest);
     timed_out()
+}
+
+/// Sleep until `sock` shows `interest` or `deadline` passes; the return value
+/// is that of [`park_reexecute_on_fd_until`].
+///
+/// A connected AF_UNIX stream waits with the task's own wait entry on the
+/// ring's readiness cell: Linux `unix_stream_data_wait` and
+/// `sock_wait_for_wmem`, a `DEFINE_WAIT` on `sk_sleep(sk)` (net/unix/af_unix.c,
+/// net/core/sock.c). The entry is exclusive, so the peer's sync wake selects
+/// this task, and the wake takes it off the cell: later sends find no waiter
+/// and do not wake a reader that is already runnable. Callers pass a wake
+/// they do not use on with `SocketFile::unix_stream_relay`. Every other
+/// socket keeps its keyed registration.
+fn stream_park(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    interest: u32,
+    deadline: u64,
+) -> bool {
+    park_on_wait_entry(
+        ctx,
+        || {
+            let ring: alloc::sync::Arc<dyn narf_lib::readiness::ReadinessOwner> =
+                sock.unix_stream_wait_ring(interest)?;
+            Some(ring)
+        },
+        interest,
+        deadline,
+    )
+    .unwrap_or_else(|| park_reexecute_on_fd_until(ctx, sock, interest, deadline))
+}
+
+/// The largest AF_UNIX stream transfer `read(2)` and `write(2)` stage on the
+/// handler's stack instead of in a heap buffer.
+pub(super) const SMALL_MESSAGE: usize = 256;
+
+/// `read(2)` on a connected AF_UNIX stream socket — Linux `sock_read_iter` →
+/// `unix_stream_read_generic` (net/unix/af_unix.c).
+///
+/// A blocking reader that finds the queue empty sleeps and, once woken, takes
+/// the data from here. It used to return to user mode with the instruction
+/// pointer rewound and run the whole system call a second time. With
+/// `nonblocking` (`O_NONBLOCK`) an empty queue is `EAGAIN`.
+pub(super) fn unix_blocking_recv(
+    ctx: &mut dyn TrapContext,
+    sock: &alloc::sync::Arc<crate::socket::SocketFile>,
+    buf_ptr: u64,
+    buf_len: usize,
+    mut resumed: Option<u64>,
+    nonblocking: bool,
+) {
+    use crate::socket::{SockError, SocketOp, SocketOpResult};
+    const CHUNK: usize = 64 * 1024;
+    let wake_interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+    // A small read goes from the ring to user memory through this stack,
+    // without a staging allocation.
+    let mut small = [0u8; SMALL_MESSAGE];
+    let mut large = alloc::vec::Vec::new();
+    let mut total = 0usize;
+    let mut waited = false;
+    loop {
+        let left = buf_len - total;
+        // The staging buffer is sized by what the ring holds, not by what the
+        // caller asked for: a large buffer offered for a short message is
+        // neither allocated nor zeroed, and a message of at most
+        // `SMALL_MESSAGE` bytes stays on this stack whatever the request.
+        // Linux copies each skb straight to the caller
+        // (`unix_stream_read_actor`, `skb_copy_datagram_iter`) and has no
+        // staging to size.
+        let room = left.min(CHUNK);
+        let queued = if left > SMALL_MESSAGE {
+            sock.unix_stream_queued()
+        } else {
+            left
+        };
+        // An empty ring is still asked for a byte, so that the socket
+        // answers "would block" or end of stream.
+        let want = room.min(queued.max(1));
+        // This pass takes all that was queued and the caller had room for
+        // more: the read ends with it, as Linux returns once the queue is
+        // empty and something was copied.
+        let drained = queued != 0 && queued < room;
+        let staging: &mut [u8] = if want <= SMALL_MESSAGE {
+            &mut small[..want]
+        } else {
+            if large.len() < want {
+                large.resize(want, 0u8);
+            }
+            &mut large[..want]
+        };
+        let received = match sock.dispatch_op(SocketOp::Recv {
+            buf: &mut staging[..],
+            flags: 0,
+        }) {
+            SocketOpResult::Received { n, .. } => Ok(n),
+            SocketOpResult::ReceivedTruncated { copied, .. } => Ok(copied),
+            SocketOpResult::Err(err) => Err(err),
+            _ => Err(SockError::Stack(EINVAL as i32)),
+        };
+        match received {
+            Ok(n) => {
+                // read(2) has no ancillary output: discard the rights and the
+                // credential that travelled with these bytes, as
+                // `SocketFile::read` does.
+                drop(sock.unix_take_recv_fds());
+                let _ = sock.recvmsg_cred();
+                if waited {
+                    // Woken for this data; what is left is the next reader's.
+                    sock.unix_stream_relay(wake_interest);
+                }
+                let n = n.min(want);
+                // SAFETY: the caller validated the user range.
+                if n > 0 && unsafe { copy_to_user(buf_ptr + total as u64, &staging[..n]) }.is_err()
+                {
+                    if total == 0 {
+                        ctx.set_return(errno_ret(EFAULT));
+                    } else {
+                        ctx.set_return(SyscallReturn::ok(total as u64));
+                    }
+                    return;
+                }
+                total += n;
+                if n < want || total == buf_len || drained {
+                    ctx.set_return(SyscallReturn::ok(total as u64));
+                    return;
+                }
+            }
+            Err(_) if total > 0 => {
+                ctx.set_return(SyscallReturn::ok(total as u64));
+                return;
+            }
+            Err(SockError::WouldBlock) if nonblocking => {
+                ctx.set_return(errno_ret(EAGAIN));
+                return;
+            }
+            Err(SockError::WouldBlock) => {
+                match stream_wait_with_progress(
+                    ctx,
+                    sock,
+                    wake_interest,
+                    sock.rcvtimeo(),
+                    resumed,
+                    0,
+                ) {
+                    StreamWait::Retry(deadline) => {
+                        resumed = deadline;
+                        waited = true;
+                    }
+                    StreamWait::Return => {
+                        ctx.set_return(SyscallReturn::ok(0));
+                        return;
+                    }
+                    StreamWait::Fail(err) => {
+                        ctx.set_return(SyscallReturn::ok((-(err.errno() as i64)) as u64));
+                        return;
+                    }
+                    StreamWait::Restart => return,
+                }
+            }
+            Err(err) => {
+                ctx.set_return(SyscallReturn::ok((-(err.errno() as i64)) as u64));
+                return;
+            }
+        }
+    }
 }
 
 /// Rewind RIP onto the syscall instruction and mark the frame

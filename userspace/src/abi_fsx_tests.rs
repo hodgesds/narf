@@ -3870,6 +3870,101 @@ fn smoke_abi_fsx_pivot_root_pos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_fsx_pivot_root_pos);
 
+/// `chroot_fs_refs`: pivot_root moves every task of the caller's mount
+/// namespace whose root or cwd is the old root, not only the caller. Here
+/// two other tasks share the caller's namespace and root ("/"): one with
+/// its cwd at the root, which moves to the new root with it, and one with
+/// its cwd in the old tree, which stays that directory, now seen under
+/// put_old. A task in another namespace keeps its root.
+fn smoke_abi_fsx_pivot_root_moves_every_task_at_the_old_root() -> TestResult {
+    const AT_ROOT: u64 = 0xC3A1;
+    const IN_TREE: u64 = 0xC3A2;
+    const ELSEWHERE: u64 = 0xC3A3;
+    with_setup(|| {
+        const CLONE_NEWNS: u64 = 0x0002_0000;
+        const MNT_DETACH: u64 = 2;
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        if call(Syscall::Unshare.raw(), a0(CLONE_NEWNS)) != Some(0) {
+            return Err("unshare(CLONE_NEWNS) failed");
+        }
+        let ns = crate::handlers::current_mount_namespace()
+            .ok_or("unshare(CLONE_NEWNS) installed no namespace")?;
+        let mut tasks = alloc::vec::Vec::new();
+        for tid in [AT_ROOT, IN_TREE, ELSEWHERE] {
+            crate::task::release_task(tid);
+            tasks.push(crate::task::Task::new_registered(tid, tid));
+        }
+        crate::handlers::install_mount_namespace(AT_ROOT, alloc::sync::Arc::clone(&ns));
+        crate::handlers::install_mount_namespace(IN_TREE, ns);
+        crate::handlers::set_cwd(IN_TREE, "/abi-pvf-dir");
+        let result = (|| {
+            if call(
+                Syscall::Mount.raw(),
+                a4(
+                    c"none".as_ptr() as u64,
+                    c"/abi-pvf-new".as_ptr() as u64,
+                    c"tmpfs".as_ptr() as u64,
+                    0,
+                    0,
+                ),
+            ) != Some(0)
+                || call(
+                    Syscall::Mkdirat.raw(),
+                    a3(AT_FDCWD, c"/abi-pvf-new/old".as_ptr() as u64, 0o755, 0),
+                ) != Some(0)
+            {
+                return Err("the new root tmpfs and its put_old were not set up");
+            }
+            if call(
+                Syscall::PivotRoot.raw(),
+                a2(
+                    c"/abi-pvf-new".as_ptr() as u64,
+                    c"/abi-pvf-new/old".as_ptr() as u64,
+                    0,
+                ),
+            ) != Some(0)
+            {
+                return Err("pivot_root into the tmpfs failed");
+            }
+            let detached = call(
+                Syscall::Umount2.raw(),
+                a1(c"/old".as_ptr() as u64, MNT_DETACH),
+            );
+            if crate::handlers::root_dir_of(AT_ROOT).as_deref() != Some("/abi-pvf-new")
+                || crate::handlers::cwd_of(AT_ROOT) != "/"
+            {
+                return Err("a task with its root and cwd at the old root did not move");
+            }
+            if crate::handlers::root_dir_of(IN_TREE).as_deref() != Some("/abi-pvf-new") {
+                return Err("a task with its root at the old root did not get the new root");
+            }
+            if crate::handlers::cwd_of(IN_TREE) != "/old/abi-pvf-dir" {
+                return Err("a cwd in the old tree is not seen under put_old");
+            }
+            if crate::handlers::root_dir_of(ELSEWHERE).is_some_and(|root| root != "/") {
+                return Err("pivot_root moved the root of a task in another namespace");
+            }
+            if detached != Some(0) {
+                return Err("umount2(put_old, MNT_DETACH) after pivot_root failed");
+            }
+            Ok(())
+        })();
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        // teardown() resets every task's mount namespace.
+        for tid in [AT_ROOT, IN_TREE, ELSEWHERE] {
+            crate::task::release_task(tid);
+        }
+        drop(tasks);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pivot-fs-refs",
+    smoke_abi_fsx_pivot_root_moves_every_task_at_the_old_root
+);
+
 // ── name_to_handle_at / open_by_handle_at ─────────────────────────────
 //
 // name_to_handle_at: arg0=dirfd (AT_FDCWD), arg1=NUL-term path,

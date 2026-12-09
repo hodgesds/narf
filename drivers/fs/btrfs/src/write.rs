@@ -7128,20 +7128,29 @@ async fn next_inode_number<B: BlockDevice + 'static>(
     Ok(max + 1)
 }
 
-/// Next `DIR_INDEX` sequence for directory `dir_ino`: one past the highest
-/// existing index (indices 0/1 are reserved for `.`/`..`, so the first real
-/// entry is 2).
+/// Next `DIR_INDEX` sequence for directory `dir_ino` — Linux
+/// `btrfs_set_inode_index`. The directory's count is kept for the mount and
+/// only ever grows, so a name removed from the top of the directory does not
+/// give its index to the next one created. The first time, the count starts
+/// one past the highest index on disk (`btrfs_set_inode_index_count`;
+/// indices 0/1 are `.`/`..`, so an empty directory's first entry is 2).
 async fn next_dir_index<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     fs_root: u64,
     dir_ino: u64,
 ) -> Result<u64, FsError> {
+    let tree = vol.fs_tree_id();
+    if let Some(index) = vol.take_dir_index(tree, dir_ino, None) {
+        return Ok(index);
+    }
     let ceiling = BtrfsKey::new(dir_ino, format::DIR_INDEX_KEY + 1, 0);
     let max = match btree::last_before(vol, fs_root, &ceiling).await? {
         Some((k, _)) if k.objectid == dir_ino && k.item_type == format::DIR_INDEX_KEY => k.offset,
         _ => 1,
     };
-    Ok(max + 1)
+    let first = max.checked_add(1).ok_or(FsError::NoSpace)?;
+    vol.take_dir_index(tree, dir_ino, Some(first))
+        .ok_or(FsError::NoSpace)
 }
 
 /// Allocate the next ordinary subvolume/tree objectid from the root tree.
@@ -8955,6 +8964,7 @@ pub async fn rmdir_dir<B: BlockDevice + 'static>(
     }
 
     commit_fs_edits_reclaiming(vol, &edits, Vec::new()).await?;
+    vol.forget_dir_index(vol.fs_tree_id(), child_ino);
     Ok(())
 }
 
@@ -9190,6 +9200,7 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         .map_err(|e| rename_fail_step("commit_fs_edits", old_name, new_name, e))?;
     if let Some(ino) = destroyed_target {
         vol.bump_cache_generation(vol.fs_tree_id(), ino);
+        vol.forget_dir_index(vol.fs_tree_id(), ino);
     }
     if let Some(ino) = orphaned_target {
         vol.note_orphan(vol.fs_tree_id(), ino);
@@ -9418,6 +9429,7 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
     commit_fs_edits(vol, &edits, dropped_data, Vec::new()).await?;
     if let Some(ino) = destroyed_target {
         vol.bump_cache_generation(vol.fs_tree_id(), ino);
+        vol.forget_dir_index(vol.fs_tree_id(), ino);
     }
     if let Some(ino) = orphaned_target {
         vol.note_orphan(vol.fs_tree_id(), ino);

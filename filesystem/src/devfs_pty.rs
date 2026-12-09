@@ -3757,6 +3757,10 @@ impl core::fmt::Debug for DevPts {
     }
 }
 
+/// The inode number of devpts's `ptmx` node (`mknod_ptmx`); a pty's is its
+/// index + 3 (`devpts_pty_new`).
+const DEVPTS_PTMX_INO: u64 = 2;
+
 impl DirOps for DevPts {
     fn ino(&self) -> u64 {
         1
@@ -3813,7 +3817,7 @@ impl DirOps for DevPts {
     /// [`PtySlave::ino`] report through `stat`.
     fn entry_ino(&self, name: &str) -> Option<u64> {
         if name == "ptmx" {
-            return Some(2);
+            return Some(DEVPTS_PTMX_INO);
         }
         let index: u32 = name.parse().ok()?;
         self.fsi.lookup(index).map(|_| u64::from(index) + 3)
@@ -3839,6 +3843,34 @@ impl DirOps for DevPts {
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
         Box::pin(async move { Ok(self.enumerate(cursor, max)) })
+    }
+
+    /// An entry's position is its inode number — 2 for `ptmx`, `index + 3`
+    /// for a pty ([`Self::entry_ino`]) — so a pty closed while the directory
+    /// is listed moves no other. Linux's `dcache_readdir` gets the same from
+    /// the cursor dentry it keeps in the directory's child list; its `d_off`
+    /// counts entries instead.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        let mut indices = self.fsi.indices();
+        indices.sort_unstable();
+        let ptmx = (DEVPTS_PTMX_INO >= pos).then(|| crate::ReaddirEntry {
+            name: String::from("ptmx"),
+            file_type: FileType::Special,
+            next: DEVPTS_PTMX_INO + 1,
+        });
+        let ptys = indices
+            .into_iter()
+            .filter(|&index| u64::from(index) + 3 >= pos)
+            .map(|index| {
+                let mut tmp = [0u8; 10];
+                crate::ReaddirEntry {
+                    name: String::from(u32_to_str(index, &mut tmp)),
+                    file_type: FileType::Special,
+                    next: u64::from(index) + 4,
+                }
+            });
+        let entries = ptmx.into_iter().chain(ptys).take(max).collect();
+        Box::pin(async move { Ok(entries) })
     }
 
     fn as_any(&self) -> Option<&dyn core::any::Any> {

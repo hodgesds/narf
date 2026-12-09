@@ -39,7 +39,7 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
                 if sock.domain == crate::socket::AF_UNIX
                     && sock.kind == crate::socket::SOCK_STREAM
                 {
-                    unix_blocking_send(ctx, flags, &sock, buf_ptr, buf_len, resumed);
+                    unix_blocking_send(ctx, flags, &sock, buf_ptr, buf_len, resumed, false);
                     return;
                 }
                 if let Some(tcb) = sock.kernel_tcb_id() {
@@ -151,6 +151,78 @@ pub(super) fn tcp_blocking_send(
     }
 }
 
+/// The part of a stream send that has been copied in from user memory and is
+/// not queued in full yet.
+///
+/// Linux `unix_stream_sendmsg` (net/unix/af_unix.c) copies each skb's bytes
+/// once, after `sock_alloc_send_pskb` has waited for room. A send that waits
+/// here keeps what it copied: it used to fetch the whole unsent rest from
+/// user memory again after every wait, a megabyte at a time.
+pub(super) struct SendStaging {
+    small: [u8; handler_sys_socket_recv::SMALL_MESSAGE],
+    large: alloc::vec::Vec<u8>,
+    /// Request offset of the first staged byte.
+    start: usize,
+    /// Staged bytes; zero before the first fetch.
+    len: usize,
+    on_heap: bool,
+}
+
+impl SendStaging {
+    /// The most that is copied in at a time. Linux sizes an skb at up to
+    /// `sk_sndbuf / 2 - 64` bytes, about 100 KiB by default.
+    const CHUNK: usize = 64 * 1024;
+
+    pub(super) fn new() -> Self {
+        Self {
+            small: [0u8; handler_sys_socket_recv::SMALL_MESSAGE],
+            large: alloc::vec::Vec::new(),
+            start: 0,
+            len: 0,
+            on_heap: false,
+        }
+    }
+
+    /// The staged bytes of a `total`-byte request from offset `done` on.
+    ///
+    /// When `done` lies outside what is staged, the next chunk is fetched
+    /// with `fetch(offset, dst, len)`, which must write `len` bytes at `dst`
+    /// or fail. A chunk of at most `SMALL_MESSAGE` bytes stays on the stack.
+    pub(super) fn from(
+        &mut self,
+        done: usize,
+        total: usize,
+        mut fetch: impl FnMut(usize, *mut u8, usize) -> Result<(), crate::socket::SockError>,
+    ) -> Result<&[u8], crate::socket::SockError> {
+        if done < self.start || done >= self.start + self.len {
+            let want = core::cmp::min(Self::CHUNK, total.saturating_sub(done));
+            self.len = 0;
+            if want <= self.small.len() {
+                fetch(done, self.small.as_mut_ptr(), want)?;
+                self.on_heap = false;
+            } else {
+                self.large.clear();
+                self.large
+                    .try_reserve_exact(want)
+                    .map_err(|_| crate::socket::SockError::NoMemory)?;
+                fetch(done, self.large.as_mut_ptr(), want)?;
+                // SAFETY: the capacity is at least `want` and `fetch` wrote
+                // `want` bytes there.
+                unsafe { self.large.set_len(want) };
+                self.on_heap = true;
+            }
+            self.start = done;
+            self.len = want;
+        }
+        let at = done - self.start;
+        Ok(if self.on_heap {
+            &self.large[at..self.len]
+        } else {
+            &self.small[at..self.len]
+        })
+    }
+}
+
 /// The AF_UNIX counterpart of [`tcp_blocking_send`]: `send`/`sendto`/`write`
 /// on a BLOCKING connected stream. See [`unix_stream_send_loop`].
 pub(super) fn unix_blocking_send(
@@ -160,16 +232,19 @@ pub(super) fn unix_blocking_send(
     buf_ptr: u64,
     buf_len: usize,
     resumed: Option<u64>,
+    nonblocking: bool,
 ) {
-    const CHUNK: usize = 1 << 20;
-    let outcome = unix_stream_send_loop(ctx, sock, buf_len, resumed, |done| {
-        let want = core::cmp::min(CHUNK, buf_len - done);
-        // SAFETY: the caller validated the complete range. This bounded copy
-        // still handles an unmap race; after committed progress Linux returns
-        // that prefix rather than replacing it with EFAULT.
-        let payload = unsafe { copy_from_user_vec(buf_ptr + done as u64, want) }
-            .map_err(|errno| crate::socket::SockError::Stack(errno as i32))?;
-        sock.unix_sendmsg(&payload, alloc::vec::Vec::new(), None)
+    let mut staging = SendStaging::new();
+    let outcome = unix_stream_send_loop(ctx, sock, buf_len, resumed, nonblocking, |done| {
+        let bytes = staging.from(done, buf_len, |offset, dst, len| {
+            // SAFETY: the caller validated the complete range and `dst` has
+            // room for `len` bytes. This bounded copy still handles an unmap
+            // race; after committed progress Linux returns that prefix
+            // rather than replacing it with EFAULT.
+            unsafe { copy_raw_from_user(dst, buf_ptr + offset as u64, len) }
+                .map_err(|errno| crate::socket::SockError::Stack(errno as i32))
+        })?;
+        sock.unix_sendmsg(bytes, alloc::vec::Vec::new(), None)
     });
     match outcome {
         UnixSend::Done(n) => ctx.set_return(SyscallReturn::ok(n as u64)),
@@ -226,6 +301,7 @@ pub(super) fn unix_stream_send_loop(
     sock: &crate::socket::SocketFile,
     len: usize,
     mut resumed_timeo: Option<u64>,
+    nonblocking: bool,
     mut send_unit: impl FnMut(usize) -> Result<usize, crate::socket::SockError>,
 ) -> UnixSend {
     use crate::socket::SockError;
@@ -238,6 +314,10 @@ pub(super) fn unix_stream_send_loop(
         match send_unit(done) {
             Ok(n) if n > 0 => {
                 done += n;
+                if waited {
+                    // Woken for room; what is left is the next writer's.
+                    sock.unix_stream_relay(narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP);
+                }
                 continue;
             }
             Ok(_) | Err(SockError::WouldBlock) => {}
@@ -265,6 +345,17 @@ pub(super) fn unix_stream_send_loop(
                     out_pipe: err == SockError::Pipe,
                 }
             }
+        }
+        if nonblocking {
+            // MSG_DONTWAIT: what was queued, or EAGAIN.
+            return if done > 0 {
+                UnixSend::Done(done)
+            } else {
+                UnixSend::Err {
+                    err: SockError::WouldBlock,
+                    out_pipe: false,
+                }
+            };
         }
         match handler_sys_socket_recv::stream_wait_with_progress(
             ctx,
@@ -343,5 +434,65 @@ pub(super) fn socket_send_would_block(
         narf_filesystem::POLL_OUT | narf_filesystem::POLL_HUP,
         sock.sndtimeo(),
         resumed,
+    );
+}
+
+#[cfg(feature = "kernel-test")]
+mod staging_tests {
+    use super::SendStaging;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A send that goes out in pieces fetches each byte of the request from
+    /// user memory once, however often it has to wait in between.
+    fn send_in_pieces(total: usize, piece: usize) -> Result<(), &'static str> {
+        let source: alloc::vec::Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let mut fetched = 0usize;
+        let mut staging = SendStaging::new();
+        let mut done = 0usize;
+        while done < total {
+            let mut staged = 0usize;
+            // Two looks at the same offset stand for a send that found no
+            // room, waited and came back.
+            for _ in 0..2 {
+                let bytes = staging
+                    .from(done, total, |offset, dst, len| {
+                        fetched += len;
+                        // SAFETY: `SendStaging::from` passes room for `len`
+                        // bytes, and `offset + len` is within the request.
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(source[offset..].as_ptr(), dst, len)
+                        };
+                        Ok(())
+                    })
+                    .map_err(|_| "staging failed")?;
+                if bytes.is_empty() || bytes[0] != source[done] {
+                    return Err("the staged bytes do not start at the unsent offset");
+                }
+                if *bytes != source[done..done + bytes.len()] {
+                    return Err("the staged bytes are not the request's");
+                }
+                staged = bytes.len();
+            }
+            // The ring takes a piece of what was offered.
+            done += piece.min(staged);
+        }
+        if fetched != total {
+            return Err("a byte was fetched from user memory more than once");
+        }
+        Ok(())
+    }
+
+    fn smoke_unix_stream_send_copies_each_byte_once() -> TestResult {
+        // A stack-staged message, one heap chunk, and several chunks.
+        for (total, piece) in [(200usize, 7usize), (5_000, 1_024), (200_000, 30_000)] {
+            if let Err(message) = send_in_pieces(total, piece) {
+                return TestResult::Fail(message);
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/socket",
+        smoke_unix_stream_send_copies_each_byte_once
     );
 }

@@ -1472,6 +1472,9 @@ fn set_mode_strict() -> SyscallReturn {
     }
     st.mode = SECCOMP_MODE_STRICT;
     set(task, st);
+    // seccomp_assign_mode(current, SECCOMP_MODE_STRICT, 0): strict mode has
+    // no flags, so it always asks for the speculation mitigations.
+    crate::speculation::seccomp_mitigate(task);
     SyscallReturn::ok(0)
 }
 
@@ -1612,12 +1615,20 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
             filter: Some(filter.clone()),
         },
     );
+    // seccomp_assign_mode: "assume default seccomp processes want spec flaw
+    // mitigation", unless the filter was installed with SPEC_ALLOW.
+    let mitigate = flags & SECCOMP_FILTER_FLAG_SPEC_ALLOW == 0;
+    if mitigate {
+        crate::speculation::seccomp_mitigate(task);
+    }
     // seccomp_sync_threads.
     let nnp = crate::handlers::task_no_new_privs(task);
     for &t in &siblings {
         if nnp {
             crate::handlers::task_set_no_new_privs(t);
         }
+        // Only a thread this call moves into seccomp is assigned the mode.
+        let entering = get(t).mode == SECCOMP_MODE_DISABLED;
         set(
             t,
             TaskSeccomp {
@@ -1625,6 +1636,9 @@ fn set_mode_filter(flags: u32, uargs: u64) -> SyscallReturn {
                 filter: Some(filter.clone()),
             },
         );
+        if entering && mitigate {
+            crate::speculation::seccomp_mitigate(t);
+        }
     }
     SyscallReturn::ok(listener_fd.unwrap_or(0) as u64)
 }
