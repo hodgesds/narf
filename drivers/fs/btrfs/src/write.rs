@@ -1912,6 +1912,41 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
     );
 }
 
+/// Start the discard worker for a freshly mounted volume (Linux
+/// `discard=async` runs its discards from a work item,
+/// `btrfs_discard_workfn`, rather than from the commit itself).
+///
+/// It holds a `Weak`, not an `Arc`, like the commit timer: failing to
+/// upgrade is how the task learns the volume is gone, and it ends there.
+/// One pass a second over the queue; a pass TRIMs only entries no running
+/// reader can still reference. Off in kernel-test builds (see
+/// `discard_worker_on`): tests drive [`VolCore::drain_discards`] directly
+/// instead of racing a background pass.
+///
+/// [`VolCore::drain_discards`]: crate::volume::VolCore::drain_discards
+pub(crate) fn spawn_discard_worker<B: BlockDevice + 'static>(
+    core: &alloc::sync::Arc<crate::volume::VolCore<B>>,
+) {
+    let weak = alloc::sync::Arc::downgrade(core);
+    // Boxed before `spawn`, as in `spawn_orphan_reaper`.
+    narf_scheduler::spawn_with_spec(
+        alloc::boxed::Box::pin(async move {
+            let second = narf_time::wall::ns_to_cycles(1_000_000_000);
+            loop {
+                narf_time::sleep_cycles(second).await;
+                let Some(core) = weak.upgrade() else {
+                    return;
+                };
+                if !core.discard_worker_on() || core.is_core_read_only() {
+                    continue;
+                }
+                core.drain_discards().await;
+            }
+        }),
+        background_task_spec(),
+    );
+}
+
 /// Whether the open batch, if any, has already COWed `vol`'s fs tree.
 async fn batch_owns_fs_tree<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> bool {
     vol.fs_batch()

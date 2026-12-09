@@ -31,6 +31,7 @@ mod commit_scale;
 mod concurrent_ops;
 mod data_cache;
 mod default_acl;
+mod discard;
 mod dir_xattr;
 mod extent_window;
 mod group_commit;
@@ -351,11 +352,30 @@ struct WritableSparseDevice {
 /// flushes (a device whose REQ_PREFLUSH errors).
 static FAIL_FLUSHES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Test-only: while set, every [`WritableSparseDevice`] reports trim support
+/// (a device whose `trim` issues the hardware command). Off by default: a
+/// device that reported trim would flip the discard default on every mount
+/// in the suite.
+static TRIM_ENABLED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// TRIMs issued while [`TRIM_ENABLED`] is set, `(lba, blocks)`, in issue
+/// order. Tests clear it before asserting.
+static RECORDED_TRIMS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
 impl narf_block::BlockDeviceSync for WritableSparseDevice {
     fn flush(&self) -> Result<(), narf_block::BlockIoError> {
         if FAIL_FLUSHES.load(core::sync::atomic::Ordering::Acquire) {
             return Err(narf_block::BlockIoError::DriverError);
         }
+        Ok(())
+    }
+    fn supports_trim(&self) -> bool {
+        TRIM_ENABLED.load(core::sync::atomic::Ordering::Acquire)
+    }
+    fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), narf_block::BlockIoError> {
+        RECORDED_TRIMS.lock().push((lba, n_blocks));
         Ok(())
     }
     fn lba_size(&self) -> u32 {
@@ -8149,7 +8169,7 @@ fn smoke_btrfs_mount_options_cachyos_fstab() -> TestResult {
     {
         return TestResult::Fail("compress=zstd:1 not recorded");
     }
-    if opts.discard != Discard::Async || opts.ssd != Some(true) || !opts.space_cache_v2 {
+    if opts.discard != Some(Discard::Async) || opts.ssd != Some(true) || !opts.space_cache_v2 {
         return TestResult::Fail("ssd/discard=async/space_cache=v2 not recorded");
     }
     if opts.render() != ",compress=zstd:1,ssd,discard=async,space_cache=v2" {

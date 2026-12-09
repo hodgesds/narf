@@ -28,7 +28,7 @@
 //! | `TRANS_STATE_RUNNING`: writers join | gate open, [`TxnGate::join`] |
 //! | `COMMIT_START`/`COMMIT_DOING`: no new joins, `num_writers` drains, the trees of the commit are built | [`TxnGate::close`], then the freeze (`write::commit_txn_inner`) |
 //! | `UNBLOCKED`: `running_transaction = NULL`, `transaction_wait` woken; writers start the next transaction | the close is dropped once the commit is published (`VolCore::commit_handing_over`); the next batch opens at `gen + 1` |
-//! | `btrfs_write_and_wait_transaction`, `write_all_supers` | the write-out lane (`BtrfsVolume::finish_write_out`), with the gate open |
+//! | `btrfs_write_and_wait_transaction`, `write_all_supers` | the write-out lane (`BtrfsVolume::finish_write_out`), with the gate open on the handing-over path; callers that already hold the close run their write-out under it |
 //! | `SUPER_COMMITTED`/`COMPLETED`: pinned extents released | `note_durable`, `unpin_through(gen)` |
 //!
 //! What Linux does before `COMMIT_START` with writers still joined

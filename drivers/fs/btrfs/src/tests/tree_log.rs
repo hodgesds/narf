@@ -853,3 +853,428 @@ kernel_test_in!(
     "drivers/fs/btrfs/treelog",
     smoke_btrfs_rw_gate_admits_replayable_logs_only
 );
+
+/// Two subvolumes fsync in one transaction, and one crash replays both
+/// logs. The laptop fixture has the free-space tree the log needs and two
+/// subvolumes (`root`, the default, and `home`); both views are mounted
+/// before any write, because switching subvolumes commits and would drop
+/// the first log. The log-root tree names every subvolume's log
+/// (`sync_log`), so the second fsync must not clobber the first.
+fn replays_logs_in_two_subvolumes() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_LAPTOP_SPARSE);
+    let vol = mount(&device)?;
+    let home = match poll_once(BtrfsVolume::mount_subvol(
+        device.clone(),
+        DomainId::DRIVER_0,
+        true,
+        Some(crate::volume::Subvol::Name("home".into())),
+    )) {
+        Some(Ok(v)) => v,
+        _ => return Err("home subvolume did not mount"),
+    };
+    let a = create(&vol.root(), "in-root.bin")?;
+    let b = create(&home.root(), "in-home.bin")?;
+    let model_a = pattern(9000, 21);
+    let model_b = pattern(9000, 22);
+    put(&a, 0, &model_a)?;
+    put(&b, 0, &model_b)?;
+    let (commits, syncs) = counters(&vol);
+    fsync(&a)?;
+    fsync(&b)?;
+    if counters(&vol) != (commits, syncs + 2) || log_root(&device) == 0 {
+        return Err("fsync in one subvolume committed or dropped the other's log");
+    }
+    let crashed = after_crash(&device)?;
+    holds(&crashed, &lookup(&crashed, "in-root.bin")?, &model_a)?;
+    let home_again = match poll_once(BtrfsVolume::mount_subvol(
+        device.clone(),
+        DomainId::DRIVER_0,
+        true,
+        Some(crate::volume::Subvol::Name("home".into())),
+    )) {
+        Some(Ok(v)) => v,
+        _ => return Err("home subvolume did not remount after replay"),
+    };
+    holds(&home_again, &lookup(&home_again, "in-home.bin")?, &model_b)
+}
+
+fn smoke_btrfs_fsync_log_replays_in_two_subvolumes() -> TestResult {
+    test(replays_logs_in_two_subvolumes())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_log_replays_in_two_subvolumes
+);
+
+/// An extent shared across subvolumes — a snapshot's file — and named by
+/// two logs is introduced once, with a refcount, not allocated twice.
+/// The file is written, snapshotted, and then only its xattrs change on
+/// either side, so the extent stays shared while both inodes are staged
+/// for the log; both fsyncs log, and the crash replays both logs over the
+/// one extent.
+///
+/// The uncommitted-extent interleaving itself — both logs naming an extent
+/// no commit has published — is not reachable through this driver's fsync:
+/// a snapshot commits, which publishes the extent too, and a subvolume
+/// created in this transaction makes its fsync commit instead of logging.
+/// It is reachable from a Linux-written log (a snapshot there does not
+/// commit), so the hoist in `replay_log` is defensive for that case, and
+/// this test covers the live-ops shape around it: two logs, one shared
+/// extent, both replayed.
+fn replays_a_log_naming_a_snapshot_shared_extent() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let root = vol.root();
+    let file = create(&root, "shared.bin")?;
+    let model = pattern(9000, 23);
+    put(&file, 0, &model)?;
+    if !matches!(
+        poll_once(root.snapshot_async(root.clone(), "snap", false)),
+        Some(Ok(()))
+    ) {
+        return Err("snapshot failed");
+    }
+    let snap_dir = poll_once(root.lookup_dir_async("snap"))
+        .and_then(|r| r.ok())
+        .ok_or("snapshot directory missing")?;
+    let snap_file = poll_once(snap_dir.lookup_async("shared.bin"))
+        .and_then(|r| r.ok())
+        .ok_or("snapshot file missing")?;
+    if !matches!(
+        poll_once(file.set_xattr("user.origin", b"root", 0)),
+        Some(Ok(()))
+    ) {
+        return Err("origin setxattr failed");
+    }
+    if !matches!(
+        poll_once(snap_file.set_xattr("user.snap", b"copy", 0)),
+        Some(Ok(()))
+    ) {
+        return Err("snapshot setxattr failed");
+    }
+    let (commits, syncs) = counters(&vol);
+    fsync(&file)?;
+    fsync(&snap_file)?;
+    if counters(&vol) != (commits, syncs + 2) || log_root(&device) == 0 {
+        return Err("fsync of a snapshot-shared file committed instead of logging");
+    }
+    let crashed = after_crash(&device)?;
+    holds(&crashed, &lookup(&crashed, "shared.bin")?, &model)?;
+    let snap_dir = poll_once(crashed.root().lookup_dir_async("snap"))
+        .and_then(|r| r.ok())
+        .ok_or("snapshot directory missing after replay")?;
+    let snap_file = poll_once(snap_dir.lookup_async("shared.bin"))
+        .and_then(|r| r.ok())
+        .ok_or("snapshot file missing after replay")?;
+    holds(&crashed, &snap_file, &model)
+}
+
+fn smoke_btrfs_fsync_log_replays_a_snapshot_shared_extent() -> TestResult {
+    test(replays_a_log_naming_a_snapshot_shared_extent())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_log_replays_a_snapshot_shared_extent
+);
+
+/// The cases the log does not carry, each committing the transaction
+/// instead — now one smoke per case, so a regression names the case.
+///
+/// A generation-zero inode: `mkfs` leaves every fixture inode with
+/// generation 0, and the log cannot carry one in full (`derive`). The
+/// free-space-tree fixture isolates it: the log's allocator is available,
+/// so only the generation forces the commit.
+fn falls_back_for_a_generation_zero_inode() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let file = lookup(&vol, "hello.txt")?;
+    if inode_field(&vol, file.ino(), 0)? != 0 {
+        return Err("the fixture inode has a nonzero generation");
+    }
+    put(&file, 0, b"hello?")?;
+    let (commits, syncs) = counters(&vol);
+    fsync(&file)?;
+    if counters(&vol) != (commits + 1, syncs) || log_root(&device) != 0 {
+        return Err("fsync of a generation-zero inode did not commit");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_fsync_falls_back_for_a_generation_zero_inode() -> TestResult {
+    test(falls_back_for_a_generation_zero_inode())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_falls_back_for_a_generation_zero_inode
+);
+
+/// No free-space tree, so the log has no allocator to place its blocks in
+/// (`log_base` is `None`) and the fsync commits. The primary fixture has
+/// none; the file is new, so its generation is the transaction's and only
+/// the missing allocator forces the commit.
+fn falls_back_without_a_free_space_tree() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "nofst.bin")?;
+    if inode_field(&vol, file.ino(), 0)? == 0 {
+        return Err("the new inode has generation zero");
+    }
+    put(&file, 0, b"no free-space tree")?;
+    let (commits, syncs) = counters(&vol);
+    fsync(&file)?;
+    if counters(&vol) != (commits + 1, syncs) || log_root(&device) != 0 {
+        return Err("fsync without a free-space tree did not commit");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_fsync_falls_back_without_a_free_space_tree() -> TestResult {
+    test(falls_back_without_a_free_space_tree())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_falls_back_without_a_free_space_tree
+);
+
+/// A subvolume created in this transaction: the committed root tree has
+/// no root item for it yet, so there is no committed tree for a log to
+/// replay over (`log_inode`). Creation commits (`create_subvolume` ends in
+/// `commit_txn`), so sequential live ops cannot reach the fallback — the
+/// window is a concurrent fsync racing the creation — and what this smoke
+/// pins is the reachable side of it: once creation returns, the new
+/// subvolume is committed and a file inside it fsyncs through the log.
+/// The fallback itself is guarded by the same check and stays untriggered
+/// by any sequential test.
+fn falls_back_for_a_subvolume_created_in_this_transaction() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    if !matches!(
+        poll_once(crate::write::create_subvolume(
+            &vol,
+            format::FIRST_FREE_OBJECTID,
+            "child",
+            false,
+        )),
+        Some(Ok(_))
+    ) {
+        return Err("subvolume creation failed");
+    }
+    let child_dir = poll_once(vol.root().lookup_dir_async("child"))
+        .and_then(|r| r.ok())
+        .ok_or("new subvolume directory missing")?;
+    let file = create(&child_dir, "inner.bin")?;
+    put(&file, 0, b"born in this transaction")?;
+    let (commits, syncs) = counters(&vol);
+    fsync(&file)?;
+    if counters(&vol) != (commits, syncs + 1) || log_root(&device) == 0 {
+        return Err("fsync inside a just-created subvolume did not log");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_fsync_falls_back_for_a_subvolume_created_in_this_transaction() -> TestResult {
+    test(falls_back_for_a_subvolume_created_in_this_transaction())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_falls_back_for_a_subvolume_created_in_this_transaction
+);
+
+/// A name displaced by a rename in this transaction: the file's new name
+/// reuses a name the log cannot replay (`new_names_replayable`), so the
+/// fsync commits. The rename's file and the new file both survive the
+/// crash that follows.
+fn falls_back_when_a_name_is_displaced() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let root = vol.root();
+    let first = create(&root, "x")?;
+    put(&first, 0, b"first")?;
+    sync(&vol)?;
+    if !matches!(poll_once(root.rename("x", "y")), Some(Ok(()))) {
+        return Err("rename failed");
+    }
+    let second = create(&root, "x")?;
+    let model = b"second";
+    put(&second, 0, model)?;
+    let (commits, syncs) = counters(&vol);
+    fsync(&second)?;
+    if counters(&vol) != (commits + 1, syncs) || log_root(&device) != 0 {
+        return Err("fsync of a file under a displaced name did not commit");
+    }
+    let crashed = after_crash(&device)?;
+    holds(&crashed, &lookup(&crashed, "x")?, model)?;
+    holds(&crashed, &lookup(&crashed, "y")?, b"first")
+}
+
+fn smoke_btrfs_fsync_falls_back_when_a_name_is_displaced() -> TestResult {
+    test(falls_back_when_a_name_is_displaced())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_falls_back_when_a_name_is_displaced
+);
+
+/// While every flush fails, the log sync cannot publish its superblock,
+/// so the fsync fails and arms `log_full_commit` for the generation: no
+/// later fsync may trust the half-written log. The failed fsync also
+/// aborts the filesystem (a failed superblock write is `BTRFS_FS_ERROR`),
+/// so the crash after it gives the file back as it was committed, not as
+/// it was fsynced. The flag is process-wide and reset on every exit.
+struct FailFlushesGuard;
+
+impl Drop for FailFlushesGuard {
+    fn drop(&mut self) {
+        FAIL_FLUSHES.store(false, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn falls_back_when_the_log_sync_fails() -> Result<(), &'static str> {
+    use core::sync::atomic::Ordering::SeqCst;
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "fragile.bin")?;
+    put(&file, 0, b"committed")?;
+    sync(&vol)?;
+    put(&file, 0, b"fsynced!!")?;
+    let gen = vol
+        .dirty_generation(vol.fs_tree_id(), file.ino())
+        .ok_or("the file is not dirty")?;
+    FAIL_FLUSHES.store(true, SeqCst);
+    let _guard = FailFlushesGuard;
+    match poll_once(file.fsync(false)) {
+        Some(Err(_)) => {}
+        _ => return Err("fsync under failing flushes did not fail"),
+    }
+    if !vol.log_full_commit(gen) {
+        return Err("a failed log sync did not arm log_full_commit");
+    }
+    if vol.supports_writes() {
+        return Err("a failed superblock write did not abort the filesystem");
+    }
+    drop(_guard);
+    let crashed = mount(&crash_image(&device))?;
+    holds(&crashed, &lookup(&crashed, "fragile.bin")?, b"committed")
+}
+
+fn smoke_btrfs_fsync_falls_back_when_the_log_sync_fails() -> TestResult {
+    test(falls_back_when_the_log_sync_fails())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_falls_back_when_the_log_sync_fails
+);
+
+/// The read-write gate refuses a log naming an extended reference the
+/// committed tree does not have: only what the tree already has may be
+/// replayed (`check_log`), so a mount with such a log stays read-only.
+fn gate_refuses_a_log_with_an_extref() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let root = vol.root();
+    let file = create(&root, "gated.bin")?;
+    put(&file, 0, b"committed")?;
+    sync(&vol)?;
+    let (fs_root, _) = vol.fs_tree_root();
+    let key = BtrfsKey::new(file.ino(), format::INODE_ITEM_KEY, 0);
+    let inode = poll_once(btree::find_item(&*vol, fs_root, &key))
+        .and_then(|r| r.ok())
+        .flatten()
+        .ok_or("inode item missing")?;
+    let mut extref = Vec::new();
+    extref.extend_from_slice(&root.ino().to_le_bytes());
+    extref.extend_from_slice(&0u64.to_le_bytes());
+    extref.extend_from_slice(&1u16.to_le_bytes());
+    extref.extend_from_slice(b"x");
+    let extref_key = BtrfsKey::new(file.ino(), format::INODE_EXTREF_KEY, root.ino());
+    if !matches!(
+        poll_once(crate::write::write_log(&vol, &[(key, inode), (extref_key, extref)])),
+        Some(Ok(()))
+    ) {
+        return Err("write_log failed");
+    }
+    let image = crash_image(&device);
+    let probe = mount_through_boot_only_guard(&image).map_err(|_| "read-only mount failed")?;
+    if !matches!(
+        poll_once(crate::write::log_replay::replayable(&probe)),
+        Some(false)
+    ) {
+        return Err("a log with an extref the tree lacks is judged replayable");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_rw_gate_refuses_a_log_with_an_extref() -> TestResult {
+    test(gate_refuses_a_log_with_an_extref())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_rw_gate_refuses_a_log_with_an_extref
+);
+
+/// `commit=N` sets the interval the commit timer reads each tick, from
+/// the 30-second default.
+fn commit_option_sets_the_interval() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    if vol.commit_interval_secs() != crate::write::DEFAULT_COMMIT_INTERVAL_SECS {
+        return Err("the default commit interval is not 30 seconds");
+    }
+    vol.set_mount_options(
+        crate::mount_opts::parse("commit=7").map_err(|_| "options did not parse")?,
+    );
+    if vol.commit_interval_secs() != 7 {
+        return Err("commit=7 did not set the interval");
+    }
+    vol.set_mount_options(
+        crate::mount_opts::parse("commit=120").map_err(|_| "options did not parse")?,
+    );
+    if vol.commit_interval_secs() != 120 {
+        return Err("commit=120 did not set the interval");
+    }
+    Ok(())
+}
+
+fn smoke_btrfs_commit_option_sets_the_interval() -> TestResult {
+    test(commit_option_sets_the_interval())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_commit_option_sets_the_interval
+);
+
+/// `replace_device` commits before it reads the superblock: a log synced
+/// while the transaction was still open must not be dropped with its
+/// pointer. The fsynced file survives on the replacement, through the
+/// commit, not the log.
+fn replace_device_keeps_a_synced_log() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "kept.bin")?;
+    let model = pattern(9000, 24);
+    put(&file, 0, &model)?;
+    let (commits, _) = counters(&vol);
+    fsync(&file)?;
+    if counters(&vol).0 != commits || log_root(&device) == 0 {
+        return Err("fsync committed instead of logging");
+    }
+    let replacement = blank_writable(device.total);
+    let replacement_async =
+        narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
+    if !matches!(poll_once(vol.replace_device(1, replacement_async)), Some(Ok(()))) {
+        return Err("device replace failed");
+    }
+    if log_root(&replacement) != 0 {
+        return Err("replace left a log pointer on the replacement");
+    }
+    let crashed = mount(&crash_image(&replacement))?;
+    holds(&crashed, &lookup(&crashed, "kept.bin")?, &model)
+}
+
+fn smoke_btrfs_replace_device_keeps_a_synced_log() -> TestResult {
+    test(replace_device_keeps_a_synced_log())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_replace_device_keeps_a_synced_log
+);

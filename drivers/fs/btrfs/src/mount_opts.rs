@@ -72,7 +72,11 @@ pub struct MountOptions {
     pub read_only: bool,
     /// `None` = `compress=no` / not given: new data is written uncompressed.
     pub compress: Option<Compression>,
-    pub discard: Discard,
+    /// `None` = not given: the device default applies (`discard=async` on
+    /// non-rotational devices with discard support, off otherwise —
+    /// [`crate::device_opts`]). `Some(Off)` is an explicit `nodiscard` and
+    /// wins over the default, as do `Some(Sync)` and `Some(Async)`.
+    pub discard: Option<Discard>,
     /// `ssd` / `nossd` / `ssd_spread`; `None` = auto-detect.
     pub ssd: Option<bool>,
     /// `space_cache=v2` was requested (the free-space tree).
@@ -153,9 +157,9 @@ pub fn parse(options: &str) -> Result<MountOptions, FsError> {
             ("errors", Some("continue" | "remount-ro" | "panic")) => {}
             ("compress", v) => out.compress = parse_compress(v, false)?,
             ("compress-force", v) => out.compress = parse_compress(v, true)?,
-            ("discard", None | Some("sync")) => out.discard = Discard::Sync,
-            ("discard", Some("async")) => out.discard = Discard::Async,
-            ("nodiscard", None) => out.discard = Discard::Off,
+            ("discard", None | Some("sync")) => out.discard = Some(Discard::Sync),
+            ("discard", Some("async")) => out.discard = Some(Discard::Async),
+            ("nodiscard", None) => out.discard = Some(Discard::Off),
             ("ssd" | "ssd_spread", None) => out.ssd = Some(true),
             ("nossd" | "nossd_spread", None) => out.ssd = Some(false),
             ("space_cache", Some("v2")) => out.space_cache_v2 = true,
@@ -222,9 +226,9 @@ impl MountOptions {
             None => {}
         }
         match self.discard {
-            Discard::Off => {}
-            Discard::Sync => out.push_str(",discard"),
-            Discard::Async => out.push_str(",discard=async"),
+            None | Some(Discard::Off) => {}
+            Some(Discard::Sync) => out.push_str(",discard"),
+            Some(Discard::Async) => out.push_str(",discard=async"),
         }
         // The free-space tree is what NARF maintains whenever the superblock
         // declares it; record only the explicit request.

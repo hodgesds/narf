@@ -718,6 +718,7 @@ async fn fixup_inode<B: BlockDevice + 'static>(
 async fn replay_log_items<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     log_items: Vec<(BtrfsKey, Vec<u8>)>,
+    introduced: &mut BTreeSet<u64>,
 ) -> Result<(), FsError> {
     ensure_private_subvol(vol).await?;
     let csums = LogCsums::of(vol, &log_items)?;
@@ -813,15 +814,17 @@ async fn replay_log_items<B: BlockDevice + 'static>(
         inodes.insert(key.objectid);
     }
 
-    // `LOG_WALK_REPLAY_ALL`: names and file extents, in key order.
-    let mut introduced: BTreeSet<u64> = BTreeSet::new();
+    // `LOG_WALK_REPLAY_ALL`: names and file extents, in key order. The
+    // `introduced` set lives across every log of the replay: an extent
+    // shared across subvolumes (a snapshot's file) and named by two logs
+    // is recorded as new data once, with a refcount, not allocated twice.
     for (key, body) in &log_items {
         if ignored.contains(&key.objectid) {
             continue;
         }
         match key.item_type {
             format::EXTENT_DATA_KEY => {
-                replay_extent(vol, *key, body, &csums, &mut introduced).await?;
+                replay_extent(vol, *key, body, &csums, introduced).await?;
             }
             format::INODE_REF_KEY if inodes.contains(&key.objectid) => {
                 replay_names(vol, *key, body).await?;
@@ -952,6 +955,9 @@ pub async fn replay_log<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Resul
     let replayed = async {
         let _one_transaction = vol.hold_commits();
         let original_root = vol.fs_tree_id();
+        // One set for the whole replay, so an extent shared across
+        // subvolumes is introduced once (see `replay_log_items`).
+        let mut introduced: BTreeSet<u64> = BTreeSet::new();
         for log in logs {
             if log.root_id != vol.fs_tree_id() {
                 vol.switch_to_subvol(&crate::volume::Subvol::Id(log.root_id))
@@ -960,7 +966,7 @@ pub async fn replay_log<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Resul
             if !vol.supports_writes() {
                 return Err(FsError::Unsupported);
             }
-            replay_log_items(vol, log.items).await?;
+            replay_log_items(vol, log.items, &mut introduced).await?;
         }
         if original_root != vol.fs_tree_id() {
             vol.switch_to_subvol(&crate::volume::Subvol::Id(original_root))

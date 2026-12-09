@@ -730,14 +730,23 @@ impl ReaderEpochs {
     }
 
     /// A commit made these ranges unreachable from every tree a reader
-    /// starting from now on can sample.
-    fn retire(&mut self, ranges: alloc::vec::Vec<(u64, u64)>) {
+    /// starting from now on can sample. Returns the epoch the ranges were
+    /// retired at: a reader that started in that epoch or earlier may still
+    /// reference them.
+    fn retire(&mut self, ranges: &[(u64, u64)]) -> u64 {
+        let epoch = self.current;
         if !self.active.is_empty() {
-            let epoch = self.current;
             self.retired
-                .extend(ranges.into_iter().map(|(start, len)| (epoch, start, len)));
+                .extend(ranges.iter().map(|&(start, len)| (epoch, start, len)));
         }
         self.current += 1;
+        epoch
+    }
+
+    /// No running reader started in `epoch` or earlier, so a range retired
+    /// at `epoch` is safe to TRIM: nothing can still read the freed blocks.
+    fn epoch_clear(&self, epoch: u64) -> bool {
+        self.active.keys().next().map_or(true, |&oldest| oldest > epoch)
     }
 
     fn prune(&mut self) {
@@ -1022,6 +1031,162 @@ impl<B: BlockDevice> VolCore<B> {
     /// max+1, so a later directory can be given the same one.
     pub(crate) fn forget_dir_index(&self, tree: u64, dir: u64) {
         self.dir_index_cnt.lock().remove(&(tree, dir));
+    }
+
+    /// The discard mode (Linux `fs_info->mount_opt` `DISCARD_*`).
+    pub(crate) fn discard_mode(&self) -> crate::mount_opts::Discard {
+        use crate::mount_opts::Discard;
+        match self.discard_mode.load(core::sync::atomic::Ordering::Acquire) {
+            1 => Discard::Sync,
+            2 => Discard::Async,
+            _ => Discard::Off,
+        }
+    }
+
+    /// Whether the background discard worker runs.
+    pub(crate) fn discard_worker_on(&self) -> bool {
+        self.discard_worker_on
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Test-only: turn the background discard worker on or off.
+    pub(crate) fn set_discard_worker_on(&self, on: bool) {
+        self.discard_worker_on
+            .store(on, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Record the per-member discard limits captured at mount
+    /// (`devid` → (`max_discard_sectors`, `discard_granularity` bytes)).
+    pub(crate) fn set_discard_limits(&self, limits: alloc::vec::Vec<(u64, u32, u32)>) {
+        *self.discard_limits.lock() = limits.into_iter().collect();
+    }
+
+    /// Set the discard mode. Turning it off drops the queued TRIMs and
+    /// releases their worker pins, so the ranges become allocatable at once
+    /// (a TRIM is advisory: dropping one never loses data, it only leaves
+    /// the blocks allocated on the device).
+    pub(crate) fn set_discard_mode(&self, mode: crate::mount_opts::Discard) {
+        use crate::mount_opts::Discard;
+        let raw = match mode {
+            Discard::Off => 0,
+            Discard::Sync => 1,
+            Discard::Async => 2,
+        };
+        self.discard_mode
+            .store(raw, core::sync::atomic::Ordering::Release);
+        if mode == Discard::Off {
+            self.discard_pending.lock().clear();
+            self.pinned
+                .lock()
+                .retain(|&(gen, _, _)| gen != DISCARD_PIN_GEN);
+        }
+    }
+
+    /// Release one worker pin: the TRIM of exactly this range was issued.
+    fn drop_discard_pin(&self, start: u64, len: u64) {
+        self.pinned.lock().retain(|&(gen, s, l)| {
+            !(gen == DISCARD_PIN_GEN && s == start && l == len)
+        });
+    }
+
+    /// TRIM one logical range on every device that holds a copy of it, in
+    /// pieces the member accepts: mirrored profiles TRIM every copy, RAID5/6
+    /// only the data stripe (parity is never a freed range to TRIM). A
+    /// mapping failure or a TRIM error drops the piece — TRIM is advisory
+    /// and the range stays allocated on the device either way.
+    async fn trim_range(&self, start: u64, len: u64) {
+        let mut at = start;
+        let end = start.saturating_add(len);
+        while at < end {
+            let (contig, stripes) = {
+                let state = self.state.lock();
+                let chunk_map = &state.chunk_map;
+                let contig = match chunk_map.max_contiguous(at) {
+                    Ok(contig) => contig,
+                    Err(_) => return,
+                };
+                let stripes = match chunk_map.map_logical_stripes(at) {
+                    Ok(stripes) => stripes,
+                    Err(_) => return,
+                };
+                (contig, stripes)
+            };
+            let piece = contig.min(end - at);
+            for stripe in stripes {
+                self.trim_on_device(stripe.devid, stripe.physical, piece)
+                    .await;
+            }
+            at += piece;
+        }
+    }
+
+    /// TRIM `[physical, physical + len)` on one member, aligned to the
+    /// member's discard granularity and split to its maximum discard size.
+    async fn trim_on_device(&self, devid: u64, physical: u64, len: u64) {
+        let Some((device, block_size)) = self
+            .devices
+            .lock()
+            .get(&devid)
+            .map(|member| (member.device.clone(), member.block_size))
+        else {
+            return;
+        };
+        let (max_sectors, granularity) = self
+            .discard_limits
+            .lock()
+            .get(&devid)
+            .copied()
+            .unwrap_or((0, 0));
+        // 0 is "not reported": an unbounded discard, aligned to the sector
+        // size (Linux falls back the same way from a missing granularity).
+        let max_bytes = u64::from(if max_sectors == 0 { u32::MAX } else { max_sectors }) * 512;
+        let gran = u64::from(if granularity == 0 {
+            self.sectorsize
+        } else {
+            granularity
+        })
+        .max(1);
+        let lba_size = block_size.max(1) as u64;
+        let mut p = physical.div_ceil(gran) * gran;
+        let end = physical.saturating_add(len) / gran * gran;
+        while p < end {
+            let bytes = (end - p).min(max_bytes);
+            let blocks = bytes / lba_size;
+            if blocks > 0 {
+                device
+                    .discard(narf_block::LbaRange {
+                        start: p / lba_size,
+                        blocks,
+                    })
+                    .await;
+            }
+            p += bytes;
+        }
+    }
+
+    /// One pass over the discard queue: TRIM every entry no running reader
+    /// can still reference and release its worker pin. Bounded: entries a
+    /// reader may still read stay queued for the next pass. The queue lock
+    /// is not held while TRIMs issue, so the worker never blocks the
+    /// allocator's pin lock behind device I/O.
+    pub(crate) async fn drain_discards(&self) {
+        let ready: alloc::vec::Vec<(u64, u64, u64)> = {
+            let mut pending = self.discard_pending.lock();
+            let mut ready = alloc::vec::Vec::new();
+            pending.retain(|&(epoch, start, len)| {
+                if self.reader_epochs.lock().epoch_clear(epoch) {
+                    ready.push((epoch, start, len));
+                    false
+                } else {
+                    true
+                }
+            });
+            ready
+        };
+        for (_, start, len) in ready {
+            self.trim_range(start, len).await;
+            self.drop_discard_pin(start, len);
+        }
     }
 
     /// The live [`MmapAnchor`] of inode `ino` in fs tree `tree`, created on
@@ -1363,6 +1528,14 @@ impl CacheGenerations {
 /// superblock, chunk map, node cache, the running transaction and its
 /// allocator, pinned extents, and the commit timer.
 #[derive(Debug)]
+/// The pin generation of a range freed by a durable commit and waiting for
+/// its TRIM ([`VolCore::discard_pending`]). No real transaction ever has
+/// this generation, so [`VolCore::unpin_through`] never releases such a pin:
+/// only the discard worker does, once the TRIM is issued. The allocator
+/// withholds the range until then, so it can never be handed out before its
+/// TRIM completes.
+pub(crate) const DISCARD_PIN_GEN: u64 = u64::MAX;
+
 pub struct VolCore<B: BlockDevice> {
     /// Live [`MmapAnchor`]s and the content generations backing
     /// `FileOps::mmap_cache_generation` ([`InodeTables`]), by
@@ -1478,6 +1651,23 @@ pub struct VolCore<B: BlockDevice> {
     log_gen: core::sync::atomic::AtomicU64,
     /// `notreelog`.
     notreelog: core::sync::atomic::AtomicBool,
+    /// Discard mode (Linux `fs_info->mount_opt` `DISCARD_*`): 0 = off,
+    /// 1 = sync, 2 = async. Set at mount (the device default, or an
+    /// explicit option) and by remount.
+    discard_mode: core::sync::atomic::AtomicU8,
+    /// Ranges a durable commit freed, waiting for their TRIM
+    /// `(reader epoch retired at, start, len)`. The worker TRIMs only
+    /// entries no running reader can still reference; the allocator
+    /// withholds every entry through a [`DISCARD_PIN_GEN`] pin until then.
+    discard_pending: Mutex<alloc::vec::Vec<(u64, u64, u64)>>,
+    /// Per-member discard limits from the device topology at mount
+    /// (`devid` → (`max_discard_sectors`, `discard_granularity` bytes));
+    /// 0 in either slot is "not reported".
+    discard_limits: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>>,
+    /// Whether the background discard worker runs: not in kernel-test
+    /// builds, whose tests drive [`VolCore::drain_discards`] themselves
+    /// (as with `reaper_on`), unless a test turns it on.
+    discard_worker_on: core::sync::atomic::AtomicBool,
     /// Raw `flags` word of the selected superblock (for [`crate::rw_gate`]).
     super_flags: u64,
     /// The write-safety gate's verdict, computed once at mount: `Some` means
@@ -1947,6 +2137,18 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 .notreelog
                 .store(notreelog, core::sync::atomic::Ordering::Release);
         }
+        // `discard` is the filesystem's too: a mount or remount that does
+        // not name it leaves the mode as it is (the mount default, or the
+        // previous remount's choice); an explicit mode replaces it, and
+        // turning it off drops the queued TRIMs and their pins. The stored
+        // options keep the effective mode, so `show_options` stays truthful
+        // across a remount that does not name it.
+        let mut options = options;
+        if let Some(discard) = options.discard {
+            self.core.set_discard_mode(discard);
+        } else {
+            options.discard = Some(self.core.discard_mode());
+        }
         *self.mount_options.lock() = options;
     }
 
@@ -2055,6 +2257,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .lock()
             .values()
             .map(|member| member.device.clone())
+            .collect()
+    }
+
+    /// The member devices with their devids, in devid order.
+    pub(crate) fn member_devices_with_ids(&self) -> Vec<(u64, Arc<B>)> {
+        self.devices
+            .lock()
+            .iter()
+            .map(|(&devid, member)| (devid, member.device.clone()))
             .collect()
     }
 
@@ -2227,6 +2438,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 offset += take as u64;
             }
         }
+        // A synced tree-log's pointer lives only in the superblock: commit
+        // first, so the fsynced data is durable in the trees and the log
+        // `read_raw_superblock` drops is no longer needed. Without this a
+        // log synced while the transaction was still open would be lost
+        // with the pointer (its data would survive only in the log).
+        self.sync_to_disk().await?;
         let raw = self.read_raw_superblock().await?;
         self.devices.lock().insert(devid, replacement);
         self.write_superblock(&raw).await?;
@@ -3547,6 +3764,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             log_full_commit: core::sync::atomic::AtomicU64::new(0),
             log_gen: core::sync::atomic::AtomicU64::new(0),
             notreelog: core::sync::atomic::AtomicBool::new(false),
+            discard_mode: core::sync::atomic::AtomicU8::new(0),
+            discard_pending: Mutex::new(alloc::vec::Vec::new()),
+            discard_limits: IrqSafeSpinLock::new(BTreeMap::new()),
+            discard_worker_on: core::sync::atomic::AtomicBool::new(
+                cfg!(not(feature = "kernel-test")),
+            ),
             timer_started: core::sync::atomic::AtomicBool::new(false),
             commit_interval_secs: core::sync::atomic::AtomicU32::new(
                 crate::write::DEFAULT_COMMIT_INTERVAL_SECS,
@@ -3970,6 +4193,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         {
             crate::write::spawn_commit_timer(&self.core);
             crate::write::spawn_orphan_reaper(&self.core);
+            crate::write::spawn_discard_worker(&self.core);
         }
     }
 
@@ -4003,7 +4227,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// any mount of a read-only superblock asks for rw. Refused when a member
     /// device itself refuses writes, the filesystem is degraded, or the
     /// superblock carries a compat_ro feature the writer does not maintain.
-    /// A pending tree-log cannot exist here: a read-only mount refuses one.
+    /// A pending tree-log CAN exist here — a read-only mount leaves an
+    /// unreplayed log in place — so the check below refuses the flip while
+    /// one is pending; the log is replayed only by a writable mount.
     pub(crate) fn make_writable(self: &Arc<Self>) -> Result<(), FsError> {
         if !self.core_read_only() {
             return Ok(());
@@ -4872,6 +5098,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // `write_all_supers` — and only what the transactions this image
         // covers freed.
         self.unpin_through(format::super_generation(&raw).unwrap_or(0));
+        // `discard=sync`: TRIM what this commit freed before the sync
+        // returns, bounded to ranges no reader still references (Linux
+        // issues the discards from `btrfs_commit_transaction` under
+        // `discard=sync`). Async mode leaves them to the worker.
+        if self.core.discard_mode() == crate::mount_opts::Discard::Sync {
+            self.core.drain_discards().await;
+        }
         Ok(())
     }
 
@@ -5004,7 +5237,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// a newer transaction freed stay pinned: the durable superblock still
     /// names the trees that use them.
     pub(crate) fn unpin_through(&self, gen: u64) {
-        let ranges: alloc::vec::Vec<(u64, u64)> = {
+        // The re-pin happens in the same critical section as the release:
+        // between them the allocator could hand the range out before its
+        // TRIM completes. The queue itself is filled after the retire, once
+        // the epoch is known; the pins (not the queue) are what withhold
+        // the ranges, so no window opens.
+        let (ranges, queue) = {
             let mut pinned = self.pinned.lock();
             let mut released = alloc::vec::Vec::new();
             pinned.retain(|&(freed_at, start, len)| {
@@ -5014,9 +5252,21 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 }
                 !release
             });
-            released
+            let queue = self.discard_mode() != crate::mount_opts::Discard::Off
+                && !released.is_empty();
+            if queue {
+                for &(start, len) in &released {
+                    pinned.push((DISCARD_PIN_GEN, start, len));
+                }
+            }
+            (released, queue)
         };
-        self.reader_epochs.lock().retire(ranges);
+        let epoch = self.reader_epochs.lock().retire(&ranges);
+        if queue {
+            self.discard_pending
+                .lock()
+                .extend(ranges.iter().map(|&(start, len)| (epoch, start, len)));
+        }
     }
 
     /// Publish a node this volume has just written, so the read that follows
