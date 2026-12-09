@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 struct Nic(Arc<mlx4::Mlx4Eth>);
 impl network::Nic for Nic {
     fn transmit(&self, frame: &[u8]) -> Result<(), i32> {
-        self.0.transmit(frame).map_err(|error| match error {
+        self.0.transmit(frame, false).map_err(|error| match error {
             mlx4::Mlx4Error::TxSlotsExhausted => -11,
             mlx4::Mlx4Error::FrameTooLarge => -90,
             mlx4::Mlx4Error::NoDatapath => -19,
