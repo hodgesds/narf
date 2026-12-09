@@ -285,11 +285,15 @@ kernel_test_in!(
 /// makes the next check a first one again. On the first check the
 /// `need_suspend_delay` quirk delays unless `delay_suspend=0` or
 /// `disable_workarounds`, and `delay_suspend=1` always delays. The idle
-/// mask is the CPU's scratch register; Cezanne's needs SMU 55.37.
+/// mask is the CPU's scratch register; Cezanne's needs SMU 55.37. Before
+/// any prepare `is_first_check_after_suspend` is still false (the device
+/// struct starts zeroed), so such a check delays.
 fn amd_pmc_check_delays_as_linux_does() -> TestResult {
     let (mut mb, mut st) = pmc(cpu_id::CB, 0);
-    if check_needs_delay(&st) {
-        return TestResult::Fail("a check before any prepare is not a first check");
+    if st.first_check || !check_needs_delay(&st) {
+        return TestResult::Fail(
+            "a check before any prepare must delay, as Linux's zeroed flag does",
+        );
     }
     let _ = prepare(&mut mb, &mut st);
     mb.waits.clear();
