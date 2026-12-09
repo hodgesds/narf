@@ -86,6 +86,16 @@ pub(crate) fn reset(cpu: usize) {
     }
 }
 
+/// Give a slot back the blocking-I/O mark a direct claim consumed, when the
+/// transfer it was claimed for does not happen. The slot is still in
+/// `cpu`'s queue, so the gate opens with it and the executor's pick offers
+/// it to the policy again.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn restore(cpu: usize, cell: &crate::WakeCell) {
+    cell.blocking_wake.store(true, Ordering::SeqCst);
+    mark_possible(cpu);
+}
+
 /// Clone a scheduler task waker for a blocking-I/O registration. The clone
 /// retains the same WakeCell allocation and wake delivery, with blocking-I/O
 /// metadata offered to Scheduler::pick_wakeup. Foreign/mismatched wakers

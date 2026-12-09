@@ -1664,6 +1664,9 @@ pub(crate) struct DirectHandoffTarget {
     pub cell: Arc<WakeCell>,
     pub addr_space: Option<Arc<AddressSpace>>,
     pub sched: policy::CurrentTask,
+    /// Why the pick chose this slot. A wake dispatch is charged to the policy
+    /// when the run ends, as the executor charges the one it grants.
+    pub reason: policy::DispatchReason,
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1799,6 +1802,7 @@ fn claim_direct_handoff_slot(cpu: usize, slot: &TaskSlot) -> Option<DirectHandof
             vruntime,
             vdeadline: vruntime.wrapping_add(EEVDF_BASE_SLICE),
         },
+        reason: policy::DispatchReason::Policy,
     })
 }
 
@@ -1875,38 +1879,66 @@ pub(crate) fn fold_wakes_before_block(cpu: usize) -> usize {
 /// blocking task's own stack (Linux `__schedule` -> `pick_next_task` ->
 /// `context_switch`, `kernel/sched/core.c`).
 ///
-/// Only the case the FIFO pick in [`policy::pick_next_slot`] covers is taken
-/// here, so the choice is the one the executor round would have made: the
-/// CPU's shape is uniform, no reschedule or scheduling-policy update is
-/// waiting for the executor, no exact or buddy wake is pending for the pick,
-/// no wake waits to be folded into `READY`, no queued slot carries a
-/// blocking-I/O wake, and the head of `READY` is runnable. Anything else
-/// returns `None` and the block goes through the executor, which owns the
-/// full scan. The caller folds the wakes staged before the block first
-/// ([`fold_wakes_before_block`]); one that arrives after that fold still
-/// sends the block through the executor.
+/// Only the cases [`policy::pick_next_slot`] decides without its full scan
+/// are taken here, so the choice is the one the executor round would have
+/// made: the CPU's shape is uniform, no reschedule or scheduling-policy
+/// update is waiting for the executor, no exact or buddy wake is pending for
+/// the pick, no wake waits to be folded into `READY`, and the head of `READY`
+/// is runnable. The pick is then the head, unless a queued slot carries a
+/// blocking-I/O wake and the policy's `pick_wakeup` prefers one. In a uniform
+/// queue the executor takes that runnable choice as it is and charges its
+/// run to the policy as a wake dispatch; here the claim carries the reason
+/// ([`DirectHandoffTarget::reason`]) and the end of the direct run charges
+/// it. Anything else returns `None` and the block goes through the executor,
+/// which owns the full scan. The caller folds the wakes staged before the
+/// block first ([`fold_wakes_before_block`]); one that arrives after that
+/// fold still sends the block through the executor.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<DirectHandoffTarget> {
     if cpu >= READY.len()
         || current == TaskId::NONE.raw()
         || !direct_block_pick_open(cpu)
         || wake_list_pending(cpu)
-        || !policy::direct_handoff_allowed(CpuId(cpu as u32))
     {
         return None;
     }
-    let ready = READY[cpu].lock();
-    let queue = ready.as_ref()?;
-    let slot = queue.front()?;
-    if slot.awake.task == current || !slot.awake.executor_runnable() {
-        return None;
-    }
-    // The executor offers a queued blocking-I/O wakee to the policy before
-    // its FIFO pick and accounts for the choice.
-    if blocking::queued(cpu, queue) {
-        return None;
-    }
-    claim_direct_handoff_slot(cpu, slot)
+    let cpu_id = CpuId(cpu as u32);
+    // The policy slot, then the queue: the order of the executor's own pick.
+    policy::with_scheduler(cpu_id, |scheduler| {
+        if !policy::policy_allows_direct_handoff(scheduler) {
+            return None;
+        }
+        let ready = READY[cpu].lock();
+        let queue = ready.as_ref()?;
+        let head = queue.front()?;
+        if !head.awake.executor_runnable() {
+            return None;
+        }
+        // The executor offers a queued blocking-I/O wakee to the policy
+        // before its FIFO pick. Make the same offer. A stale or unrunnable
+        // answer leaves the decision to the executor's validation.
+        let preferred = if blocking::queued(cpu, queue) {
+            scheduler
+                .and_then(|policy| policy.pick_wakeup(cpu_id, &policy::RunQueue::projected(queue)))
+        } else {
+            None
+        };
+        let (slot, reason) = match preferred {
+            Some(handle) => (
+                queue
+                    .iter()
+                    .find(|slot| slot.id == handle.task_id() && slot.awake.executor_runnable())?,
+                policy::DispatchReason::Wakeup,
+            ),
+            None => (head, policy::DispatchReason::Policy),
+        };
+        if slot.awake.task == current {
+            return None;
+        }
+        let mut target = claim_direct_handoff_slot(cpu, slot)?;
+        target.reason = reason;
+        Some(target)
+    })
 }
 
 /// Claim one exact urgent wakee for direct execution on `cpu`.

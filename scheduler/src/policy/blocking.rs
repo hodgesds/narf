@@ -52,6 +52,22 @@ pub(super) fn pick(cpu: CpuId, queue: &RunQueue<'_>) -> Option<TaskHandle> {
     })
 }
 
+/// Whether `cpu`'s credit is whole: an ordinary dispatch then has nothing to
+/// repay, and [`charge`] ignores it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(super) fn settled(cpu: usize) -> bool {
+    CREDITS
+        .get(cpu)
+        .is_none_or(|credit| credit.0.load(Ordering::Relaxed) >= CREDIT)
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+pub(super) fn credit(cpu: usize) -> i64 {
+    CREDITS
+        .get(cpu)
+        .map_or(CREDIT, |credit| credit.0.load(Ordering::Relaxed))
+}
+
 pub(super) fn charge(cpu: usize, runtime: TaskRuntime) {
     let Some(credit) = CREDITS.get(cpu) else {
         return;
@@ -66,7 +82,9 @@ pub(super) fn charge(cpu: usize, runtime: TaskRuntime) {
     } else {
         old.saturating_add(cycles).min(CREDIT)
     };
-    // CPU-local executor callbacks are serialized, including nested polls.
+    // This CPU's policy slot lock, which masks interrupts, serializes the
+    // core's deliveries: executor rounds, nested polls included, and the end
+    // of a direct run.
     // Overshoot remains debt; ordinary CPU time repays it, capped at one fair
     // quantum. Neither repeated wakes nor short dispatches manufacture credit.
     credit.0.store(new, Ordering::Relaxed);

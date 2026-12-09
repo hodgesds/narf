@@ -746,7 +746,11 @@ that wake is dispatched in queue order, as an untagged wake is.
 
 `on_task_runtime` receives the core's already-computed charged TSC cycles,
 excluding IRQ and direct-peer execution, after each poll and before the next
-selection. It runs under the CPU policy lock without a READY lock. The current
+selection. The run of a direct-transfer target is an event of its own,
+delivered on that CPU as the target switches away: always for a `Wakeup`
+dispatch, and for an ordinary one only while ClassScheduler's credit has debt
+for it to repay, which keeps the policy lock off the common direct switch.
+It runs under the CPU policy lock without a READY lock. The current
 policy receives the event even when execution began before replacement; it
 must tolerate unknown task handles and must not allocate or re-enter scheduling.
 `DispatchReason::Wakeup` means the policy granted a preferred dispatch. It is
@@ -886,23 +890,33 @@ slots are peers), using the same store-before-wake ordering as the full scan.
 The exact-handoff path leaves the hint conservatively set until a later full
 scan. Neither can erase a later concurrent wake.
 
-A task that blocks picks its successor on its own stack whenever the executor's
-FIFO pick would have chosen the same slot, as Linux `__schedule` does
-(`pick_next_task` then `context_switch`, `kernel/sched/core.c`). The direct
-transfer therefore has three sources of a target: the exact wakee of a
+A task that blocks picks its successor on its own stack whenever the executor
+would have chosen the same slot without its full scan, as Linux `__schedule`
+does (`pick_next_task` then `context_switch`, `kernel/sched/core.c`). The
+direct transfer therefore has three sources of a target: the exact wakee of a
 synchronous wake, the peer a `sched_yield` selects, and, for a block with
-neither, the head of `READY`. The last is taken only when the exception count
-is zero, the installed policy permits direct transfers, no reschedule request
-or scheduling-policy update is waiting for the executor, no exact or buddy wake
-is pending for the next pick, no queued slot carries a blocking-I/O wake, the
-wake inbox is empty, and the head is runnable, direct-eligible and resident on
-this CPU; the blocking task must itself be direct-eligible, not realtime, and
-not runnable (a preempted or yielding task leaves its queue position to the
-executor). Any
+neither, the block-time pick: the head of `READY`, or a queued blocking-I/O
+wakee when the policy's `pick_wakeup` prefers one. The last is taken only when
+the exception count is zero, the installed policy permits direct transfers, no
+reschedule request or scheduling-policy update is waiting for the executor, no
+exact or buddy wake is pending for the next pick, the wake inbox is empty, and
+the picked slot is runnable, direct-eligible and resident on this CPU; the
+blocking task must itself be direct-eligible, not realtime, and not runnable
+(a preempted or yielding task leaves its queue position to the executor). Any
 other block returns to the executor, which owns the full scan and the
-per-round maintenance. The 64-return
-bound on a direct batch is unchanged, so that maintenance still runs at the
-same bounded interval.
+per-round maintenance. The 64-return bound on a direct batch is unchanged, so
+that maintenance still runs at the same bounded interval.
+The block-time pick asks the policy under the same locks, in the same order,
+as the executor's pick (policy slot, then `READY`), and only while a queued
+slot carries wake metadata. In a uniform queue the executor takes a runnable
+`pick_wakeup` answer as it is and charges the run as a `Wakeup` dispatch; the
+direct transfer records the same reason and delivers the run to
+`on_task_runtime` when the target switches away, so a blocking-I/O wakee
+spends the same credit on either path and, once the credit is spent, waits its
+turn in queue order on both. A preferred wakee that the transfer cannot enter
+(not a stackful direct-eligible task, another address-space kind, a first run)
+keeps its wake metadata and is left to the executor, which asks the policy
+again and charges its answer.
 Before that pick the blocking task folds the wakes staged for its CPU into
 `READY` on its own stack (`fold_wakes_before_block`), as the executor round
 would have. Linux activates a local wake at once and folds a remote one in

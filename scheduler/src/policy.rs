@@ -332,6 +332,8 @@ pub enum DispatchReason {
 }
 
 /// Actual core-charged execution, excluding IRQ and direct-peer execution.
+/// The run of a direct-transfer target is its own record, delivered when the
+/// target switches away.
 #[derive(Copy, Clone, Debug)]
 pub struct TaskRuntime {
     pub task: TaskHandle,
@@ -590,8 +592,9 @@ pub trait Scheduler: Any + Send + Sync + 'static {
         None
     }
 
-    /// Observe charged execution at an executor boundary, with no READY lock
-    /// held. The currently installed policy receives the event; execution may
+    /// Observe charged execution: at an executor boundary, or as the target
+    /// of a direct transfer switches away. No READY lock is held. The
+    /// currently installed policy receives the event; execution may
     /// have begun under a prior policy during replacement. This never changes
     /// core budget charging. Must not allocate, block or re-enter scheduling.
     fn on_task_runtime(&self, _cpu: CpuId, _runtime: TaskRuntime) {}
@@ -1578,6 +1581,35 @@ pub(crate) fn account_task_runtime(cpu: usize, task: TaskId, cycles: u64, reason
             );
         }
     });
+}
+
+/// Deliver the run of a direct-transfer target to `cpu`'s policy.
+///
+/// The executor reports every dispatch it charges. A direct run has no
+/// executor round: it is reported as the target switches away, on `cpu`,
+/// with interrupts masked and no queue lock held. A wake dispatch is always
+/// reported. An ordinary one is reported only while the built-in
+/// blocking-I/O credit has debt for it to repay, which is all the policies
+/// that permit direct transfers do with it; that keeps the policy slot lock
+/// off the common direct switch.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn account_direct_runtime(
+    cpu: usize,
+    task: TaskId,
+    cycles: u64,
+    reason: DispatchReason,
+) {
+    if reason == DispatchReason::Policy && blocking::settled(cpu) {
+        return;
+    }
+    account_task_runtime(cpu, task, cycles, reason);
+}
+
+/// Test hook: `cpu`'s blocking-I/O wake credit, in cycles.
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn blocking_credit(cpu: usize) -> i64 {
+    blocking::credit(cpu)
 }
 
 /// Picks that took the homogeneous-FIFO shortcut below, for the tests that
