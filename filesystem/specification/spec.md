@@ -2659,7 +2659,32 @@ fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
   stamp an inode past a concurrent sync's cutoff and hide data dirtied
   before that sync from it. Single-inode writeback
   (`filemap_fdatawrite*`, `write_inode_now`) runs outside any pass and is
-  mediated against passes by `I_SYNC` instead.
+  NOT mediated against passes by `I_SYNC` alone: `I_SYNC` makes a pass
+  wait for the in-flight writeback, but it does not stop the
+  single-inode path's exit from re-stamping the inode past a concurrent
+  sync's cutoff. See "Direct writeback and the sync cutoff" below.
+
+**Direct writeback and the sync cutoff.** The cutoff lives in
+`wb_writeback`'s `dirtied_before`, captured once at pass start for sync
+passes (refreshed per round only for kupdate/background passes);
+`move_expired_inodes` admits only `dirtied_when <= dirtied_before` from
+`b_dirty`, and `b_more_io` bypasses the cutoff by design (its inodes were
+already selected for I/O). Direct writeback runs outside the pass lock,
+so its two exit paths — normal still-dirty completion of
+`writeback_single_inode`, and `SyncGuard::drop` when the future is
+dropped half-way — move the inode to `b_more_io` (`requeue_io`) instead
+of redirtying it to `b_dirty`, and do NOT re-stamp `dirtied_when`. A
+naive preserve-the-stamp redirty into `b_dirty` would break
+`move_expired_inodes`' early break: the lists are keyed by a rising
+`seq` and ordered by `dirtied_when` only through the insertion /
+re-stamp policy, so a re-stamped inode ahead of an older one would
+stop the scan. The caller observes the drop through `sync_complete`,
+which wakes `WaitForSync` waiters; the pass's next queue round drains
+`b_more_io` into `b_io` with no cutoff filter, so a sync in flight when
+the drop happened still writes the pre-cutoff data before it returns.
+Accepted: a `b_more_io` inode bypasses the kupdate cutoff — one
+possibly-early write of data that was already selected for I/O.
+Pass-internal redirties keep re-stamping (the pass lock covers them).
 - A path that removes folios whose blocks it then frees (truncate, hole
   punch, collapse) must exclude or wait for writeback of them first:
   `remove_range` drops a folio under writeback from the cache, and its
@@ -2678,12 +2703,18 @@ wait, never allocate.
 **Dirty inodes.** `FileMapping::mark_dirty` tags the folio dirty and, when
 that folio was clean, calls `WbInode::mark_dirty(I_DIRTY_PAGES)`; a
 filesystem that defers inode writes calls `mark_dirty(I_DIRTY_SYNC |
-I_DIRTY_DATASYNC)` itself. A clean inode joins the head of its bdi's
-`b_dirty` stamped with `jiffies` (`dirtied_when`), and the first one arms
-the flusher. An inode on a writeback list holds a strong reference to its
-node, so dirty data outlives the last `close`; an unlinked inode
-(`clear_nlink`) is not held, and its pages are discarded at the last drop
-(Linux `generic_drop_inode` + `truncate_inode_pages_final`).
+I_DIRTY_DATASYNC)` itself. ext2 does exactly that on a non-journaled
+volume: a `write(2)` that allocates marks the inode `I_DIRTY_DATASYNC`
+and lets writeback persist it, so allocation no longer forces synchronous
+metadata I/O; on a journaled volume the journal write stays synchronous,
+and times-only changes and failed writes still persist at once (a failed
+write's partial allocation must be owned on disk, not rolled back).
+A clean inode joins the head of its bdi's `b_dirty` stamped with
+`jiffies` (`dirtied_when`), and the first one arms the flusher. An inode
+on a writeback list holds a strong reference to its node, so dirty data
+outlives the last `close`; an unlinked inode (`clear_nlink`) is not held,
+and its pages are discarded at the last drop (Linux
+`generic_drop_inode` + `truncate_inode_pages_final`).
 
 **Flusher.** Each bdi has one delayed work item on the unbound `writeback`
 workqueue (`bdi_wq()`); Linux `wb_workfn` → `wb_do_writeback`. It runs
@@ -2762,7 +2793,12 @@ passes run in the caller instead of being queued to the flusher; a cyclic
 `WritebackIter` walk runs to the end of the file and never wraps within a
 pass; a store
 through a mapping is not throttled in the fault and does not update mtime;
-the per-task throttle state is a fixed hashed table.
+the per-task throttle state is a 256-slot table keyed by task id, not by
+hash: each slot is owner-tagged (`TaskThrottle::owner`, task id + 1, 0 =
+free) and claimed by CAS, so unrelated tasks never share throttle state —
+a full table falls back to one shared overflow slot rather than
+mis-throttling a live task. The per-CPU ratelimit state (`current` and
+`prev` jiffies) is still shared, as in Linux.
 
 ### 3.8 Linux FUSE compatibility
 

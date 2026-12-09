@@ -41,7 +41,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::writeback::dirty_throttle::balance_dirty_pages_ratelimited;
 use narf_filesystem::writeback::{
-    self, InodeWritebackOps, WbInode, WritebackControl, I_DIRTY_SYNC,
+    self, InodeWritebackOps, WbInode, WritebackControl, I_DIRTY_DATASYNC, I_DIRTY_SYNC,
 };
 use narf_filesystem::{
     DirEntry as VfsDirEntry, DirOps, FileFolio, FileMapping, FileOps, FileType, FsError, FsFuture,
@@ -813,8 +813,9 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         // From the cached inode, not the disk: a store through a mapping
         // moves the times in the cache (fault context cannot persist them),
         // and persisting a disk-read copy here would drop them when this
-        // folio allocates blocks. The cache is the freshest known state —
-        // the write funnel keeps it identical to disk on every inode write.
+        // folio allocates blocks; on a non-journaled volume an allocating
+        // write leaves the cache ahead of disk until writeback, so the
+        // cache, not the disk, is the freshest known state.
         let mut inode = self.load_inode().await?;
         let before = (inode.blocks, inode.block);
         let size = inode.size;
@@ -886,12 +887,28 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         if allocated {
             self.queue_ordered();
         }
+        // On a journaled volume the inode goes to the journal with the
+        // write, so the metadata is ordered against the data. On a
+        // non-journaled volume there is no ordering to keep: an allocating
+        // write must not force synchronous metadata I/O — the inode is
+        // marked datasync-dirty and `->write_inode` persists it through
+        // writeback, like the data. A write that only moves the times, or
+        // a failed write, still persists synchronously, as before: the
+        // times-only case is what the on-disk mtime test pins, and a failed
+        // write's partial allocation must be owned on disk, not left to a
+        // cached inode the restore below would roll back.
+        let deferred = allocated && !self.volume.journaling();
         let persisted = if changed {
-            self.volume.write_inode(inode_no, &inode).await
+            if deferred {
+                self.wb.mark_dirty(I_DIRTY_DATASYNC);
+                Ok(())
+            } else {
+                self.volume.write_inode(inode_no, &inode).await
+            }
         } else {
             Ok(())
         };
-        if persisted.is_err() || (result.is_err() && changed) {
+        if persisted.is_err() || (result.is_err() && changed && !deferred) {
             // The cached inode ran ahead of the disk while the write was
             // in progress; put it back to what the disk holds — keeping
             // times a mapping store already moved, which this write did not
@@ -1017,11 +1034,11 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
     }
 
     /// `->write_inode`: persist the cached inode. The cached inode is the
-    /// freshest known state — the volume's write funnel keeps it identical
-    /// to disk on every inode write, and `write(2)` publishes size and
-    /// block map to it per chunk — so writing it back cannot regress any
-    /// field, including times a mapping store updated, which fault context
-    /// cannot persist itself (see `note_mapped_store`).
+    /// freshest known state — `write(2)` publishes size and block map to
+    /// it per chunk, and on a non-journaled volume an allocating write
+    /// leaves it ahead of disk until this runs — so writing it back cannot
+    /// regress any field, including times a mapping store updated, which
+    /// fault context cannot persist itself (see `note_mapped_store`).
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let inode = self.load_inode().await?;

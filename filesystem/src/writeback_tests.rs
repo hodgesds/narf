@@ -596,6 +596,124 @@ kernel_test_in!(
     smoke_writeback_dirtier_throttles_over_dirty_limit
 );
 
+/// The per-task throttle state is per task: two tasks that hash to the
+/// same slot of the old fixed table (1001 and 1145 both landed on slot
+/// 166) no longer share accounting, and a task's slot is released when
+/// it exits, so the next task to claim it starts fresh.
+fn smoke_writeback_throttle_state_is_per_task() -> TestResult {
+    use crate::killable::{replace_kill_hooks, KillHooks};
+    use dirty_throttle::{release_task_throttle, task_account_dirtied};
+
+    // 1001 and 1145 collide under the old hash (`(id * golden) >> 56`):
+    // both landed on slot 166, so on the old code the second task's
+    // dirtied pages landed in the first task's counters.
+    static TASK_A_HOOKS: KillHooks = KillHooks {
+        current: || 1001,
+        pending: |_| false,
+        arm: |_, _| {},
+        disarm: |_| {},
+        owner: || 0,
+    };
+    static TASK_B_HOOKS: KillHooks = KillHooks {
+        current: || 1145,
+        pending: |_| false,
+        arm: |_, _| {},
+        disarm: |_| {},
+        owner: || 0,
+    };
+    let previous = replace_kill_hooks(Some(&TASK_A_HOOKS));
+    let result = (|| -> Result<(), &'static str> {
+        task_account_dirtied(10);
+        if dirty_throttle::__task_throttle_for_test().0 != 10 {
+            return Err("task A's dirtied pages did not land in its slot");
+        }
+        replace_kill_hooks(Some(&TASK_B_HOOKS));
+        task_account_dirtied(5);
+        if dirty_throttle::__task_throttle_for_test().0 != 5 {
+            return Err("task B's dirtied pages did not land in its own slot");
+        }
+        replace_kill_hooks(Some(&TASK_A_HOOKS));
+        if dirty_throttle::__task_throttle_for_test().0 != 10 {
+            return Err("task B's dirtying leaked into task A's slot");
+        }
+        // Exit releases A's slot: a fresh claim starts from the defaults.
+        release_task_throttle(1001);
+        let (dirtied, pause, when) = dirty_throttle::__task_throttle_for_test();
+        if dirtied != 0 || when != 0 || pause <= 0 {
+            return Err("releasing task A did not reset its slot");
+        }
+        // Leave nothing for the next test: release B too, and put the
+        // per-CPU ratelimit back.
+        release_task_throttle(1145);
+        dirty_throttle::__reset_current_task_throttle();
+        replace_kill_hooks(Some(&TASK_B_HOOKS));
+        dirty_throttle::__reset_current_task_throttle();
+        Ok(())
+    })();
+    replace_kill_hooks(previous);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_throttle_state_is_per_task
+);
+
+/// Throttle shares are per device: with one device holding all the
+/// recent writeout, its background threshold is (nearly) the whole
+/// global one while the other device's is the floor — so the same dirt
+/// on each device flushes one and not the other.
+fn smoke_writeback_throttle_shares_are_per_device() -> TestResult {
+    let fx1 = Fixture::new("wb-test-multi-bdi-1");
+    let fx2 = Fixture::new("wb-test-multi-bdi-2");
+    if !fx1.set_limits(100, 200) || dirty_throttle::set_dirty_expire_interval(30000).is_err() {
+        return TestResult::Fail("could not set the dirty limits");
+    }
+    // Seed device 1's share: all the recent writeout is its own. (1024
+    // pages, not a handful: the share is a fraction of the global
+    // completions, and anything earlier in the boot contributes to the
+    // denominator — the seed has to dominate it.)
+    let seed = Node::new(&fx1, 1);
+    if !seed.write_pages(0..1024, 0xA1)
+        || poll(writeback::sync_inodes_sb(&fx1.bdi)).is_none()
+        || fx1.disk.writes() != 1024
+    {
+        return TestResult::Fail("could not seed device 1's writeout share");
+    }
+    // The same dirt on each device: 12 pages, global dirty 24 — under
+    // the background threshold of 100, so only the per-device line
+    // decides.
+    let node1 = Node::new(&fx1, 2);
+    let node2 = Node::new(&fx2, 1);
+    if !node1.write_pages(0..12, 0xA2) || !node2.write_pages(0..12, 0xA3) {
+        return TestResult::Fail("could not dirty the pages");
+    }
+    if dirty_throttle::wb_over_bg_thresh(&fx1.bdi) {
+        return TestResult::Fail("the device holding the share is over its background threshold");
+    }
+    if !dirty_throttle::wb_over_bg_thresh(&fx2.bdi) {
+        return TestResult::Fail("the device without a share is not over its background threshold");
+    }
+    // And the flusher agrees: one pass writes device 2's pages and leaves
+    // device 1's dirty.
+    if poll(fx1.bdi.__flusher_pass()).is_none() || poll(fx2.bdi.__flusher_pass()).is_none() {
+        return TestResult::Fail("a flusher pass had to wait");
+    }
+    if fx2.disk.writes() != 12 {
+        return TestResult::Fail("the flusher did not write the device without a share");
+    }
+    if fx1.disk.writes() != 1024 || node1.wb.state() & I_DIRTY == 0 {
+        return TestResult::Fail("the flusher wrote the device holding the share");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_throttle_shares_are_per_device
+);
+
 /// `fsync` over a range (`filemap_write_and_wait_range`) writes exactly the
 /// dirty pages of the range and leaves the rest dirty.
 fn smoke_writeback_fsync_range_writes_and_waits() -> TestResult {
@@ -634,6 +752,55 @@ fn smoke_writeback_fsync_range_writes_and_waits() -> TestResult {
 kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_fsync_range_writes_and_waits
+);
+
+/// An `O_SYNC` write does not return before its bytes are on disk: the
+/// range write stalls while the device is gated, and only completes — data
+/// and inode — once the gate opens. (The `filemap_write_and_wait_range`
+/// half is covered by the test above; this one covers the wait itself and
+/// the inode half `O_SYNC` owes.)
+fn smoke_writeback_osync_write_waits_for_disk() -> TestResult {
+    let fx = Fixture::new("wb-test-osync");
+    let gated = GatedNode::new(&fx, 1);
+    if !gated.write(0, 0x95) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    gated.wb.mark_dirty(I_DIRTY_SYNC);
+    // The range write stalls while the gate is shut: an O_SYNC write
+    // started now must not return.
+    let mut write = core::pin::pin!(writeback::filemap_write_and_wait_range(
+        &gated.wb,
+        0,
+        PAGE - 1,
+    ));
+    if poll_mut(&mut write).is_some() {
+        return TestResult::Fail("an O_SYNC write returned while the device was gated");
+    }
+    if fx.disk.page(1, 0).is_some() {
+        return TestResult::Fail("the gated device saw the byte before the gate opened");
+    }
+    // Open the gate: the write completes, data on disk.
+    gated.gate.store(2, Ordering::Release);
+    if poll_mut(&mut write) != Some(Ok(())) {
+        return TestResult::Fail("the O_SYNC write did not complete once the gate opened");
+    }
+    if fx.disk.page(1, 0) != Some(0x95) {
+        return TestResult::Fail("the O_SYNC write did not put the byte on disk");
+    }
+    // And the inode half: `O_SYNC` owes the inode too.
+    if poll(writeback::sync_inode_metadata(&gated.wb, true)) != Some(Ok(()))
+        || fx.disk.inode_writes.load(Ordering::Acquire) != 1
+    {
+        return TestResult::Fail("the O_SYNC write did not persist the inode");
+    }
+    if gated.wb.state() & I_DIRTY != 0 {
+        return TestResult::Fail("the O_SYNC write left the inode dirty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_osync_write_waits_for_disk
 );
 
 /// `sync_file_range`: `WRITE` alone starts writeback of the range, the
@@ -802,6 +969,121 @@ kernel_test_in!(
     smoke_writeback_sync_does_not_miss_flusher_redirty
 );
 
+/// A dropped direct-writeback future must not hide data from a concurrent
+/// sync: `write_inode_now` on an inode, dropped half-way, leaves the inode
+/// for another turn (`b_more_io`) without re-stamping it, so the sync whose
+/// cutoff predates the drop still writes it. (Linux has no such exit — a
+/// kernel thread always returns from `writeback_single_inode`.)
+fn smoke_writeback_sync_does_not_miss_dropped_direct_writeback() -> TestResult {
+    let fx = Fixture::new("wb-test-sync-drop");
+    let gated = GatedNode::new(&fx, 1);
+    let plain = Node::new(&fx, 2);
+    if !fx.set_limits(1 << 19, 1 << 20) || !gated.write(0, 0x71) {
+        return TestResult::Fail("could not set up the dirty page");
+    }
+    // Spin until `jiffies` is past `mark + 1`: a stamp taken after this
+    // is strictly later than anything stamped at `mark`.
+    let advance = |mark: u64| -> bool {
+        let end = narf_time::monotonic_ns() + 5_000_000_000;
+        while jiffies() <= mark + 1 && narf_time::monotonic_ns() < end {
+            core::hint::spin_loop();
+        }
+        jiffies() > mark + 1
+    };
+    // Start direct writeback and stall it in `writepages`: the guard is
+    // armed and `I_SYNC` is set.
+    let mut direct = core::pin::pin!(writeback::write_inode_now(&gated.wb, true));
+    if poll_mut(&mut direct).is_some() {
+        return TestResult::Fail("a stalled direct writeback completed");
+    }
+    // A second inode, dirtied strictly after the first, so it sits on
+    // `b_dirty` newer than the gated one when the drop would redirty it.
+    if !advance(jiffies()) || !plain.write(0, 0x72) {
+        return TestResult::Fail("could not set up the newer dirty inode");
+    }
+    // Start the sync pass. It must not run ahead of the direct writeback:
+    // its cutoff is taken now, before anything is dropped.
+    let mut sync = core::pin::pin!(writeback::sync_inodes_sb(&fx.bdi));
+    if poll_mut(&mut sync).is_some() {
+        return TestResult::Fail("a sync pass completed while the inode was under writeback");
+    }
+    // Let the drop land after the sync's cutoff.
+    if !advance(jiffies()) {
+        return TestResult::Fail("jiffies did not advance past the sync cutoff");
+    }
+    // Drop the direct writeback half-way: the guard's exit must not
+    // re-stamp the gated inode past the sync's cutoff.
+    drop(direct);
+    // Now let the sync's `writepages` write for real. Both inodes were
+    // dirty before the sync began, so the sync must write both.
+    gated.gate.store(2, Ordering::Release);
+    if poll_mut(&mut sync).is_none() {
+        return TestResult::Fail("sync of an idle device had to wait");
+    }
+    if fx.disk.writes() != 2 || fx.disk.page(1, 0) != Some(0x71) || fx.disk.page(2, 0) != Some(0x72)
+    {
+        return TestResult::Fail("sync missed data dirtied before it began");
+    }
+    if gated.wb.state() & I_DIRTY != 0 || plain.wb.state() & I_DIRTY != 0 {
+        return TestResult::Fail("sync left an inode dirty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_sync_does_not_miss_dropped_direct_writeback
+);
+
+/// A store through a shared mapping survives a sync: the byte reaches the
+/// device and the inode's times with it — the `sync` half of mmap-store
+/// durability, where the test above only covers the
+/// `filemap_write_and_wait_range` half.
+fn smoke_writeback_mmap_store_survives_sync() -> TestResult {
+    let fx = Fixture::new("wb-test-mmap-sync");
+    let node = Node::new(&fx, 1);
+    let Some(folio) = node.folio(0) else {
+        return TestResult::Fail("could not fill the page");
+    };
+    let phys = node.mapping.mmap_frame(&folio, 0x5eed_0001);
+    let result = (|| {
+        if !page_cache::mapped_folio_write_fault(phys) {
+            return Err("the store to a mapped page was not taken");
+        }
+        folio.write(0, &[0x93]);
+        if fx.disk.page(1, 0).is_some() {
+            return Err("a mapped store reached the device before any sync");
+        }
+        if poll(writeback::sync_inodes_sb(&fx.bdi)).is_none() {
+            return Err("sync of an idle device had to wait");
+        }
+        if fx.disk.page(1, 0) != Some(0x93) {
+            return Err("sync did not write the stored byte");
+        }
+        if fx.disk.inode_writes.load(Ordering::Acquire) != 1 {
+            return Err("sync did not persist the inode the store dirtied");
+        }
+        if node.wb.state() & I_DIRTY != 0 {
+            return Err("sync left the inode dirty");
+        }
+        // A second sync writes nothing more.
+        let writes = fx.disk.writes();
+        poll(writeback::sync_inodes_sb(&fx.bdi));
+        if fx.disk.writes() != writes {
+            return Err("a clean sync wrote again");
+        }
+        Ok(())
+    })();
+    page_cache::release_mapped_folio(phys);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_mmap_store_survives_sync
+);
+
 /// Truncate under writeback: the filesystem must not free or reuse the
 /// blocks of a folio under writeback, and a page truncated away while its
 /// write is in flight is still written once — the write owns its bytes
@@ -845,6 +1127,48 @@ fn smoke_writeback_truncate_under_writeback_waits_out_the_write() -> TestResult 
 kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_truncate_under_writeback_waits_out_the_write
+);
+
+/// Dirtied during writeback is not lost: a page dirtied while the
+/// flusher is stalled on the inode's first page is picked up by the
+/// same pass — the writeback iterator re-scans the dirty tags on each
+/// step — and the inode comes out clean.
+fn smoke_writeback_mark_dirty_during_writeback_is_not_lost() -> TestResult {
+    let fx = Fixture::new("wb-test-mark-dirty-wb");
+    let gated = GatedNode::new(&fx, 1);
+    if !gated.write(0, 0x96) {
+        return TestResult::Fail("could not set up the dirty page");
+    }
+    // Stall the flusher with the first folio under writeback.
+    gated.gate.store(3, Ordering::Release);
+    let mut flusher = core::pin::pin!(fx.bdi.__flusher_pass());
+    if poll_mut(&mut flusher).is_some() {
+        return TestResult::Fail("a stalled flusher pass completed");
+    }
+    if !gated.wb.mapping_tagged_writeback() {
+        return TestResult::Fail("the flusher did not hand out the folio before stalling");
+    }
+    // Dirty a second page underneath the in-flight write.
+    if !gated.write(1, 0x97) {
+        return TestResult::Fail("could not dirty the second page");
+    }
+    // Let the write finish: one pass writes both pages.
+    gated.gate.store(2, Ordering::Release);
+    if poll_mut(&mut flusher).is_none() {
+        return TestResult::Fail("the flusher did not finish after the gate opened");
+    }
+    if fx.disk.writes() != 2 || fx.disk.page(1, 0) != Some(0x96) || fx.disk.page(1, 1) != Some(0x97)
+    {
+        return TestResult::Fail("the flusher missed the page dirtied during writeback");
+    }
+    if gated.wb.state() & I_DIRTY != 0 {
+        return TestResult::Fail("the flusher left the inode dirty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_mark_dirty_during_writeback_is_not_lost
 );
 
 /// Unmount: the dirty inode outlives its last user reference (writeback

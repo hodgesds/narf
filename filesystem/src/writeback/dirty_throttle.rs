@@ -798,10 +798,18 @@ fn wb_min_pause(
 /// `nr_dirtied_pause`, `dirty_paused_when`.
 ///
 /// The filesystem layer has no task structure to keep them in, so they live
-/// in a table indexed by a hash of the task id. Two tasks that collide
-/// share a slot and are throttled as one, which errs towards pausing.
+/// in owner-tagged slots of a fixed table: a task claims the slot its id
+/// hashes to (linear probe on a taken slot), and the slot is released when
+/// the task exits ([`release_task_throttle`], wired to the userspace
+/// thread-exit observers). Two live tasks never share a slot, so an
+/// unrelated task's dirtying cannot throttle this one. A task that finds
+/// the table full, or that runs outside any task (id 0), uses the shared
+/// overflow slot — the only case where throttle state is shared, and only
+/// among tasks that could not claim a slot.
 #[repr(align(64))]
 struct TaskThrottle {
+    /// The claiming task's id plus one; 0 when the slot is free.
+    owner: AtomicU64,
     /// Pages dirtied since the last check of the limits.
     nr_dirtied: AtomicI64,
     /// Check the limits after dirtying this many.
@@ -814,15 +822,85 @@ const TASK_SLOTS: usize = 256;
 
 static TASK_THROTTLE: [TaskThrottle; TASK_SLOTS] = [const {
     TaskThrottle {
+        owner: AtomicU64::new(0),
         nr_dirtied: AtomicI64::new(0),
         nr_dirtied_pause: AtomicI64::new(DIRTY_POLL_THRESH as i64),
         dirty_paused_when: AtomicU64::new(0),
     }
 }; TASK_SLOTS];
 
+/// The shared slot for a caller outside any task and for a task that finds
+/// the table full (see [`TaskThrottle`]).
+static OVERFLOW_THROTTLE: TaskThrottle = TaskThrottle {
+    owner: AtomicU64::new(0),
+    nr_dirtied: AtomicI64::new(0),
+    nr_dirtied_pause: AtomicI64::new(DIRTY_POLL_THRESH as i64),
+    dirty_paused_when: AtomicU64::new(0),
+};
+
+/// The tag a task claims a slot with: its id plus one, so 0 stays free.
+fn task_tag(task: u64) -> u64 {
+    task.wrapping_add(1)
+}
+
+fn task_home(task: u64) -> usize {
+    (task.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+}
+
 fn current_throttle() -> &'static TaskThrottle {
     let task = crate::killable::current_task();
-    &TASK_THROTTLE[(task.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize]
+    if task == 0 {
+        return &OVERFLOW_THROTTLE;
+    }
+    let tag = task_tag(task);
+    let mut index = task_home(task);
+    for _ in 0..TASK_SLOTS {
+        let slot = &TASK_THROTTLE[index];
+        let owner = slot.owner.load(Ordering::Acquire);
+        if owner == tag {
+            return slot;
+        }
+        if owner == 0
+            && slot
+                .owner
+                .compare_exchange(0, tag, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return slot;
+        }
+        index = (index + 1) % TASK_SLOTS;
+    }
+    &OVERFLOW_THROTTLE
+}
+
+/// Release `task`'s throttle slot (thread exit): the slot's counters go
+/// back to their initial values and the slot is free for another task. A
+/// task that never claimed a slot, or that only ever used the overflow
+/// slot, releases nothing. Called from the userspace thread-exit
+/// observers; harmless to call for a task with no slot.
+pub fn release_task_throttle(task: u64) {
+    if task == 0 {
+        return;
+    }
+    let tag = task_tag(task);
+    let mut index = task_home(task);
+    // The whole table: a slot between home and the owner's may have been
+    // freed after the owner claimed, so no free slot proves the owner is
+    // not further along.
+    for _ in 0..TASK_SLOTS {
+        let slot = &TASK_THROTTLE[index];
+        if slot.owner.load(Ordering::Acquire) == tag {
+            // Counters first, ownership last: a task that claims the slot
+            // after this store sees the reset values.
+            slot.nr_dirtied.store(0, Ordering::Relaxed);
+            slot.nr_dirtied_pause
+                .store(DIRTY_POLL_THRESH as i64, Ordering::Relaxed);
+            slot.dirty_paused_when.store(0, Ordering::Relaxed);
+            slot.owner.store(0, Ordering::Release);
+            return;
+        }
+        index = (index + 1) % TASK_SLOTS;
+    }
 }
 
 /// `bdp_ratelimits`: pages dirtied on this CPU since a task last checked
@@ -972,6 +1050,18 @@ pub async fn balance_dirty_pages_ratelimited(inode: &Arc<WbInode>) {
     if nr_dirtied >= ratelimit {
         balance_dirty_pages(wb, task, nr_dirtied.max(0) as u64).await;
     }
+}
+
+/// The current task's throttle state, for a test that models two tasks:
+/// `(nr_dirtied, nr_dirtied_pause, dirty_paused_when)`.
+#[doc(hidden)]
+pub fn __task_throttle_for_test() -> (i64, i64, u64) {
+    let slot = current_throttle();
+    (
+        slot.nr_dirtied.load(Ordering::Relaxed),
+        slot.nr_dirtied_pause.load(Ordering::Relaxed),
+        slot.dirty_paused_when.load(Ordering::Relaxed),
+    )
 }
 
 /// Forget the calling task's dirtied-page count and pause history (tests):

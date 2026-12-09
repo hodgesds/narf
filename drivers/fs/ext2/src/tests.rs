@@ -1165,7 +1165,7 @@ kernel_test_in!(
 /// used to leave the on-disk times stale (Linux `file_modified`).
 fn smoke_ext2_write_updates_times_on_overwrite() -> TestResult {
     use narf_block::ram::RamBlockDevice;
-    use narf_filesystem::{FileOps, FsInstance};
+    use narf_filesystem::FsInstance;
     use narf_lib::id::DomainId;
 
     use crate::volume::Ext2Volume;
@@ -1228,12 +1228,76 @@ kernel_test_in!(
     smoke_ext2_write_updates_times_on_overwrite
 );
 
+/// A `write(2)` that allocates on a non-journaled volume does not persist
+/// the inode synchronously: the on-disk size and block count stay stale
+/// until writeback, and a sync then persists them. (The times-only case
+/// above still persists at once.)
+fn smoke_ext2_allocating_write_defers_inode_to_writeback() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    if volume.journaling() {
+        return TestResult::Fail("the test image is journaled");
+    }
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let before = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode"),
+    };
+    if before.size != 10 {
+        return TestResult::Fail("the test file is not 10 bytes");
+    }
+    // Extend past EOF: a fresh page, so the write allocates blocks.
+    if !matches!(poll_once(file.write(8192, b"X")), Some(Ok(1))) {
+        return TestResult::Fail("the extending write failed");
+    }
+    // In stat at once...
+    if file.stat().size != 8193 {
+        return TestResult::Fail("the extending write did not grow the file");
+    }
+    // ...but not on disk: the inode write went through writeback.
+    let on_disk = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    if on_disk.size != 10 || on_disk.blocks != before.blocks {
+        return TestResult::Fail("the allocating write persisted the inode synchronously");
+    }
+    // A sync persists it through writeback.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("syncfs failed");
+    }
+    let after = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode after sync"),
+    };
+    if after.size != 8193 || after.blocks <= before.blocks {
+        return TestResult::Fail("sync did not persist the allocated inode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_allocating_write_defers_inode_to_writeback
+);
+
 /// A store through a shared mapping updates mtime and ctime too (Linux
 /// `page_mkwrite` -> `file_update_time`): the fault moves the times in
 /// the cached inode at once, and a sync persists them to disk.
 fn smoke_ext2_mmap_store_updates_times() -> TestResult {
     use narf_block::ram::RamBlockDevice;
-    use narf_filesystem::{page_cache, FileOps, FsInstance};
+    use narf_filesystem::{page_cache, FsInstance};
     use narf_lib::id::DomainId;
 
     use crate::volume::Ext2Volume;

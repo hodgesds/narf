@@ -1316,10 +1316,20 @@ fn writeback_chunk_size(wb: &BackingDevInfo, work: &WbWork) -> i64 {
 /// `I_SYNC` on an inode, set by whoever made the guard: writeback of the
 /// inode is running. A pass that finishes requeues the inode itself and
 /// calls [`Self::complete`]. A pass whose future is dropped half-way leaves
-/// through `Drop`: the inode goes back to `b_dirty` (or off the lists, if
-/// it is clean) and `I_SYNC` is cleared, so nobody waits for ever on
-/// writeback nothing is running. Linux has no such exit — a kernel thread
-/// in `writeback_single_inode` always returns from it.
+/// through `Drop`: the inode goes to `b_more_io` — the "needs another turn"
+/// list — or off the lists, if it is clean, and `I_SYNC` is cleared, so
+/// nobody waits for ever on writeback nothing is running. Linux has no such
+/// exit — a kernel thread in `writeback_single_inode` always returns from
+/// it.
+///
+/// `b_more_io`, not `b_dirty`: a redirty stamps the inode with the current
+/// time, and this future runs outside any pass — the pass lock does not
+/// cover it — so that stamp could land past a concurrent sync's cutoff and
+/// hide data dirtied before that sync from it. `b_more_io` is drained into
+/// `b_io` without a cutoff filter (its inodes were already selected for
+/// I/O), so the sync that was in flight still writes the inode before it
+/// returns, and the inode keeps its original `dirtied_when`, which keeps
+/// `b_dirty` ordered by it (see the design note in §3.7a).
 struct SyncGuard<'a> {
     inode: &'a Arc<WbInode>,
     armed: bool,
@@ -1355,7 +1365,9 @@ impl Drop for SyncGuard<'_> {
             } else if state & I_DIRTY_ALL == 0 {
                 wb.io_list_del_locked(&mut lists, inode, &mut st)
             } else {
-                wb.redirty_tail_locked(&mut lists, inode, &mut st)
+                // Still dirty: another turn, not a redirty — see the
+                // struct docs.
+                wb.requeue_io(&mut lists, inode, &mut st)
             };
             (unpin, inode.sync_complete(&mut st))
         };
@@ -1522,8 +1534,10 @@ async fn writeback_single_inode(
                 // Clean: off the lists.
                 unpin = wb.io_list_del_locked(&mut lists, inode, &mut st);
             } else if state & I_SYNC_QUEUED == 0 {
-                // Still dirty and not queued for I/O: keep it on `b_dirty`.
-                unpin = wb.redirty_tail_locked(&mut lists, inode, &mut st);
+                // Still dirty and not queued for I/O: another turn, not a
+                // redirty — the same cutoff reason as `SyncGuard::drop`
+                // (this runs outside any pass too).
+                unpin = wb.requeue_io(&mut lists, inode, &mut st);
             }
         }
         (unpin, sync.complete(&mut st))
@@ -1900,7 +1914,9 @@ pub async fn writeback_inodes_sb(wb: &Arc<BackingDevInfo>, _reason: WbReason) {
 /// (`BackingDevInfo::pass_lock`), not by the lists and `I_SYNC` alone:
 /// those let a flusher redirty stamp an inode past this sync's cutoff. The
 /// lock is released before waiting for in-flight writeback below: that wait
-/// is for folios, not for a pass.
+/// is for folios, not for a pass. Single-inode writeback outside any pass
+/// cannot stamp past the cutoff either: its exit paths requeue to
+/// `b_more_io` instead of redirtying (see `SyncGuard`).
 pub async fn sync_inodes_sb(wb: &Arc<BackingDevInfo>) {
     let mut work = WbWork {
         nr_pages: i64::MAX,
