@@ -58,8 +58,16 @@ enum DentryTarget {
 /// unhash it and advance `sequence`; a later lookup publishes another dentry.
 /// This makes an RCU reader's sampled fields immutable while retaining the
 /// Linux rule that the sampled sequence must be validated before use.
+///
+/// The one exception is a same-directory rename
+/// ([`rename_dentry_same_dir`]): the dentry keeps its identity and parent
+/// and only its name changes. The name lives behind an RCU cell so that
+/// change is an atomic pointer swap — an RCU reader never observes a torn
+/// name, and the old spelling stays readable until the grace period ends —
+/// while the sequence is bumped on both sides of the swap so a reader
+/// sampling across it retries instead of mixing old and new spellings.
 pub struct Dentry {
-    name: String,
+    name: RcuAtomic<String>,
     parent: Option<Arc<Dentry>>,
     target: DentryTarget,
     sequence: AtomicU64,
@@ -68,8 +76,9 @@ pub struct Dentry {
 
 impl core::fmt::Debug for Dentry {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let guard = narf_rcu::pin();
         f.debug_struct("Dentry")
-            .field("name", &self.name)
+            .field("name", &self.name_under(&guard))
             .field(
                 "positive",
                 &matches!(self.target, DentryTarget::Positive { .. }),
@@ -90,7 +99,7 @@ impl Dentry {
 
     fn new_root(directory: Arc<dyn DirOps>, hashed: bool) -> Arc<Self> {
         Arc::new(Self {
-            name: "/".to_string(),
+            name: RcuAtomic::new("/".to_string()),
             parent: None,
             target: DentryTarget::Positive {
                 file: None,
@@ -117,8 +126,37 @@ impl Dentry {
     /// possibly torn value.
     pub fn name(&self) -> Option<String> {
         let sequence = self.read_sequence()?;
-        let name = self.name.clone();
+        let guard = narf_rcu::pin();
+        let name = self.name_under(&guard)?.to_string();
         self.sequence_valid(sequence).then_some(name)
+    }
+
+    /// The current name under an RCU guard the caller holds. The borrow
+    /// is tied to the guard: the old spelling stays alive until the
+    /// guard's grace period ends, so a concurrent in-place rename can
+    /// never make this dangle or tear.
+    fn name_under<'g>(&self, guard: &'g ReadGuard<'static>) -> Option<&'g str> {
+        self.name.load(guard).as_ref().map(String::as_str)
+    }
+
+    /// Swap this dentry's name in place (Linux `d_move`'s name half).
+    /// The caller must hold the writer lock for every bucket that can
+    /// contain this dentry: no other writer can be moving or invalidating
+    /// it, and the bucket transfer below is atomic with the rename.
+    ///
+    /// The sequence is bumped on both sides of the swap — the seqlock
+    /// pattern — so a reader that sampled the old sequence and loads the
+    /// name after the swap fails validation and retries, and a reader
+    /// that loads the name first still validates against the sequence it
+    /// sampled. Either way the reader sees one spelling or retries; it
+    /// never mixes the old name with the new sequence. The new name node
+    /// is allocated here, under the bucket lock, as MemFs already
+    /// allocates its directory map under its own IRQ-safe lock.
+    fn rename_name(&self, new_name: &str) {
+        self.sequence.fetch_add(1, Ordering::AcqRel);
+        let guard = narf_rcu::pin();
+        self.name.store(RcuOwned::new(new_name.to_string()), &guard);
+        self.sequence.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Sequence-validated read of this dentry's parent.
@@ -371,6 +409,14 @@ fn names_equal(fold_case: bool, cached: &str, name: &str) -> bool {
     }
 }
 
+/// Mark every set bucket as under mutation, so `lookup_token` refuses
+/// new publications into those chains until the guard drops.
+fn mark_buckets_active(buckets: &Bitmap<DENTRY_BUCKET_COUNT>) {
+    for bucket in buckets.iter_set() {
+        ACTIVE_MUTATIONS[bucket].fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// Begin changing `names` in an RCU-walkable directory.
 ///
 /// Every alias of each affected dentry is unhashed before the backing
@@ -390,9 +436,7 @@ pub fn begin_path_mutation(parent: &dyn DirOps, names: &[&str]) -> PathMutationG
         }
     }
 
-    for bucket in buckets.iter_set() {
-        ACTIVE_MUTATIONS[bucket].fetch_add(1, Ordering::AcqRel);
-    }
+    mark_buckets_active(&buckets);
     if names.is_empty() {
         for bucket in buckets.iter_set() {
             invalidate_bucket(parent, None, bucket);
@@ -403,6 +447,183 @@ pub fn begin_path_mutation(parent: &dyn DirOps, names: &[&str]) -> PathMutationG
         }
     }
     PathMutationGuard { buckets }
+}
+
+/// Begin a same-directory rename of `old_name` to `new_name`.
+///
+/// Like [`begin_path_mutation`] for both names — both hash chains are
+/// guarded, so no concurrent lookup can publish a competing dentry for
+/// either spelling while the rename runs — but only the DESTINATION is
+/// unhashed (a rename-over victim is dead from the start). The source
+/// dentry stays hashed under its old name until the caller moves it with
+/// [`rename_dentry_same_dir`] once the backing rename has succeeded; a
+/// refused rename therefore leaves the source exactly as it was. Hold
+/// the returned guard until the move (or the refusal) is complete.
+pub fn begin_path_rename(parent: &dyn DirOps, old_name: &str, new_name: &str) -> PathMutationGuard {
+    let parent_key = directory_key(parent);
+    let fold_case = parent.dcache_case_insensitive();
+    let mut buckets = Bitmap::new();
+    buckets.set(hash(parent_key, old_name, fold_case));
+    buckets.set(hash(parent_key, new_name, fold_case));
+    mark_buckets_active(&buckets);
+    invalidate_bucket(
+        parent,
+        Some(new_name),
+        hash(parent_key, new_name, fold_case),
+    );
+    PathMutationGuard { buckets }
+}
+
+/// Move every cached alias of (`parent`, `old_name`) to `new_name` in
+/// place (Linux `d_move` for the same-parent case).
+///
+/// Each moved dentry keeps its identity — the same `Arc`, the same
+/// parent — only its name changes, so a pin to the renamed directory
+/// (and any child's parent chain through it) survives the rename and
+/// [`Dentry::d_path`] renders the new name. The move is atomic with
+/// respect to RCU readers: the bucket transfer runs under the writer
+/// locks of both chains, and each name swap is bracketed by sequence
+/// bumps, so a concurrent walk sees the old spelling, the new spelling,
+/// or retries — never a torn mix.
+///
+/// Returns the first moved dentry, or `None` when nothing was cached
+/// for the old name (cold dcache): the next lookup then publishes fresh
+/// under the new name. A negative dentry for the old name is left alone
+/// — the name is still absent after the rename — and a stale entry at
+/// the new name is unhashed and dropped, so a rename-over victim never
+/// shadows the moved dentry.
+///
+/// The caller must hold the [`begin_path_rename`] guard for both names:
+/// without it a concurrent lookup could publish a second dentry for
+/// either spelling while the move runs. Cross-directory renames are
+/// NOT moved by this function — the moved dentry's parent pointer
+/// cannot be re-pointed at this layer, where only the parent `DirOps`
+/// (not its dentry) is in hand — so those keep the unhash + republish
+/// path, as does `RENAME_EXCHANGE`, which swaps two names at once.
+pub fn rename_dentry_same_dir(
+    parent: &dyn DirOps,
+    old_name: &str,
+    new_name: &str,
+) -> Option<Arc<Dentry>> {
+    let parent_key = directory_key(parent);
+    let fold_case = parent.dcache_case_insensitive();
+    let old_bucket = hash(parent_key, old_name, fold_case);
+    let new_bucket = hash(parent_key, new_name, fold_case);
+
+    // Lock in index order; one lock when both names share a bucket.
+    let (first, second) = if old_bucket <= new_bucket {
+        (old_bucket, new_bucket)
+    } else {
+        (new_bucket, old_bucket)
+    };
+    let _first = DENTRY_WRITERS[first].lock();
+    let _second = if second != first {
+        Some(DENTRY_WRITERS[second].lock())
+    } else {
+        None
+    };
+    let guard = narf_rcu::pin();
+
+    let snapshot = |bucket: usize| -> (Vec<Arc<Dentry>>, usize, u64) {
+        match DENTRY_BUCKETS[bucket].load(&guard).as_ref() {
+            Some(bucket) => (bucket.entries.clone(), bucket.replace, bucket.generation),
+            None => (Vec::new(), 0, 0),
+        }
+    };
+    let publish = |bucket: usize, entries: Vec<Arc<Dentry>>, replace: usize, generation: u64| {
+        DENTRY_BUCKETS[bucket].store(
+            RcuOwned::new(DentryBucket {
+                entries,
+                replace,
+                generation: generation.wrapping_add(1),
+            }),
+            &guard,
+        );
+    };
+    let is_source = |dentry: &Dentry| -> bool {
+        dentry
+            .name_under(&guard)
+            .is_some_and(|cached| names_equal(fold_case, cached, old_name))
+            && dentry_parent_directory_is(dentry, parent)
+            && !dentry.is_negative()
+            && dentry.read_sequence().is_some()
+    };
+    let is_victim = |dentry: &Dentry| -> bool {
+        dentry
+            .name_under(&guard)
+            .is_some_and(|cached| names_equal(fold_case, cached, new_name))
+            && dentry_parent_directory_is(dentry, parent)
+    };
+
+    let (mut old_entries, old_replace, old_generation) = snapshot(old_bucket);
+    // Every positive, hashed alias of the old name moves. (A directory
+    // reached through a bind mount has one alias per attachment; all of
+    // them name the same entry, so all of them take the new name.)
+    let mut moving: Vec<Arc<Dentry>> = Vec::new();
+    old_entries.retain(|dentry| {
+        if is_source(dentry) {
+            moving.push(dentry.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let moved = moving.first().cloned();
+    if moving.is_empty() {
+        return None;
+    }
+    // Swap each name before publication, so no snapshot ever pairs a
+    // chain with the wrong spelling.
+    for dentry in &moving {
+        dentry.rename_name(new_name);
+    }
+
+    if new_bucket == old_bucket {
+        // One chain holds both spellings: the sources left it, the
+        // victims leave it, the moved dentries rejoin it. Length is
+        // unchanged or smaller, so no eviction is needed.
+        old_entries.retain(|dentry| {
+            if is_victim(dentry) {
+                dentry.unhash();
+                false
+            } else {
+                true
+            }
+        });
+        old_entries.extend(moving);
+        publish(old_bucket, old_entries, old_replace, old_generation);
+        return moved;
+    }
+
+    let (mut new_entries, mut new_replace, new_generation) = snapshot(new_bucket);
+    // A stale entry at the new name is unhashed and dropped, so it can
+    // never shadow the moved dentry. (The rename guard normally removed
+    // it already; this is the defensive half for a caller that moved a
+    // dentry without one.)
+    new_entries.retain(|dentry| {
+        if is_victim(dentry) {
+            dentry.unhash();
+            false
+        } else {
+            true
+        }
+    });
+    // The destination chain gains entries; evict round-robin when it is
+    // already full, exactly as `cache` does.
+    for dentry in moving {
+        if new_entries.len() == DENTRY_BUCKET_WAYS {
+            let index = new_replace % DENTRY_BUCKET_WAYS;
+            let evicted = new_entries[index].clone();
+            new_entries[index] = dentry;
+            evicted.unhash();
+            new_replace = new_replace.wrapping_add(1);
+        } else {
+            new_entries.push(dentry);
+        }
+    }
+    publish(old_bucket, old_entries, old_replace, old_generation);
+    publish(new_bucket, new_entries, new_replace, new_generation);
+    moved
 }
 
 impl Drop for PathMutationGuard {
@@ -477,8 +698,11 @@ fn invalidate_bucket(parent: &dyn DirOps, name: Option<&str>, bucket_index: usiz
         let mut changed = false;
         let mut next = Vec::with_capacity(bucket.entries.len());
         for dentry in &bucket.entries {
-            let matches = name.is_none_or(|name| names_equal(fold_case, &dentry.name, name))
-                && dentry_parent_directory_is(dentry, parent);
+            let matches = name.is_none_or(|name| {
+                dentry
+                    .name_under(&guard)
+                    .is_some_and(|cached| names_equal(fold_case, cached, name))
+            }) && dentry_parent_directory_is(dentry, parent);
             if matches {
                 changed = true;
             } else {
@@ -505,8 +729,11 @@ fn invalidate_bucket(parent: &dyn DirOps, name: Option<&str>, bucket_index: usiz
             continue;
         }
         for dentry in &bucket.entries {
-            let matches = name.is_none_or(|name| names_equal(fold_case, &dentry.name, name))
-                && dentry_parent_directory_is(dentry, parent);
+            let matches = name.is_none_or(|name| {
+                dentry
+                    .name_under(&guard)
+                    .is_some_and(|cached| names_equal(fold_case, cached, name))
+            }) && dentry_parent_directory_is(dentry, parent);
             if matches {
                 dentry.unhash();
             }
@@ -518,11 +745,18 @@ fn invalidate_bucket(parent: &dyn DirOps, name: Option<&str>, bucket_index: usiz
     }
 }
 
-fn dentry_matches(dentry: &Dentry, parent: &Dentry, name: &str) -> bool {
+fn dentry_matches(
+    guard: &ReadGuard<'static>,
+    dentry: &Dentry,
+    parent: &Dentry,
+    name: &str,
+) -> bool {
     let fold_case = parent
         .directory_ref()
         .is_some_and(|directory| directory.dcache_case_insensitive());
-    names_equal(fold_case, &dentry.name, name)
+    dentry
+        .name_under(guard)
+        .is_some_and(|cached| names_equal(fold_case, cached, name))
         && dentry
             .parent
             .as_ref()
@@ -545,7 +779,7 @@ fn lookup_rcu<'guard>(
         .entries
         .iter()
         .rev()
-        .find(|dentry| dentry_matches(dentry, parent, name))?;
+        .find(|dentry| dentry_matches(guard, dentry, parent, name))?;
     let sequence = child.read_sequence()?;
     token_valid(parent, token).then_some((child, sequence, token))
 }
@@ -623,17 +857,21 @@ fn cache(
             || (Vec::with_capacity(DENTRY_BUCKET_WAYS), 0, 0),
             |bucket| (bucket.entries.clone(), bucket.replace, bucket.generation),
         );
-        drop(guard);
 
+        // The guard stays live for the name match: the match borrows each
+        // dentry's current spelling from its RCU name cell, and the old
+        // spelling is only guaranteed alive while this guard is held.
         let existing = entries
             .iter()
-            .position(|dentry| dentry_matches(dentry, parent.as_ref(), name));
+            .position(|dentry| dentry_matches(&guard, dentry, parent.as_ref(), name));
+        drop(guard);
+
         let reusable = existing.filter(|index| reusable_target(&entries[*index].target, &target));
         let merged = existing
             .map(|index| merged_target(&entries[index].target, target.clone()))
             .unwrap_or_else(|| target.clone());
         let dentry = Arc::new(Dentry {
-            name: name.to_string(),
+            name: RcuAtomic::new(name.to_string()),
             parent: Some(parent.clone()),
             target: merged,
             sequence: AtomicU64::new(1),
@@ -825,7 +1063,7 @@ pub(crate) fn reference_directory(
     directory: Arc<dyn DirOps>,
 ) -> Arc<Dentry> {
     Arc::new(Dentry {
-        name: name.to_string(),
+        name: RcuAtomic::new(name.to_string()),
         parent: Some(parent.clone()),
         target: DentryTarget::Positive {
             file: None,
@@ -1429,15 +1667,14 @@ mod tests {
     }
     kernel_test_in!("filesystem/dcache", smoke_dpath_not_under_root_returns_none);
 
-    /// A rename through the filesystem publishes the new name; the render
-    /// follows it. (The rename itself unhashes the old dentry and publishes
-    /// another — the design's in-place name change, where the same dentry
-    /// object is re-spelled, has no in-tree mechanism yet; see the lane
-    /// report. This test covers the render side: a re-resolved chain under
-    /// the new name renders the new name.)
+    /// A rename through the filesystem moves the cached dentry in place:
+    /// the same `a` object answers under the new name, and a child below
+    /// it renders the new spelling — a pin to the renamed directory (or
+    /// to anything under it) survives the rename instead of reading as
+    /// deleted.
     fn smoke_dpath_renamed_dentry_renders_new_name() -> TestResult {
         verdict((|| {
-            let (dir, root, _a, _c) = dpath_tree("dpath-rename")?;
+            let (dir, root, a, _c) = dpath_tree("dpath-rename")?;
             if !matches!(poll_once(dir.rename("a", "a2")), Some(Ok(()))) {
                 return Err("renaming the fixture directory failed");
             }
@@ -1449,12 +1686,179 @@ mod tests {
             if Dentry::d_path(&c2, &root).as_deref() != Some("/a2/b/c") {
                 return Err("d_path did not render the renamed directory's new name");
             }
+            // Identity: the `a` dentry the test already holds is the
+            // parent of `b` under the new spelling — the rename moved
+            // the object, it did not publish a replacement.
+            let Some(Some(b2)) = c2.parent() else {
+                return Err("the renamed child's parent did not resolve");
+            };
+            let Some(Some(a2)) = b2.parent() else {
+                return Err("the renamed directory's parent did not resolve");
+            };
+            if !Arc::ptr_eq(&a, &a2) {
+                return Err("the rename published a new dentry instead of moving the old one");
+            }
+            if a.name().as_deref() != Some("a2") {
+                return Err("the moved dentry did not take the new name");
+            }
             Ok(())
         })())
     }
     kernel_test_in!(
         "filesystem/dcache",
         smoke_dpath_renamed_dentry_renders_new_name
+    );
+
+    /// The in-place move itself, without a filesystem rename: the same
+    /// `a` object comes back, its name is the new spelling, the child
+    /// below it renders the new name, the old spelling stops resolving,
+    /// and the new spelling resolves to the same object.
+    fn smoke_dcache_rename_same_dir_keeps_identity() -> TestResult {
+        verdict((|| {
+            let (dir, root, a, c) = dpath_tree("dcache-rename-identity")?;
+            let moved = {
+                let _guard = begin_path_rename(dir.as_ref(), "a", "a2");
+                rename_dentry_same_dir(dir.as_ref(), "a", "a2")
+            };
+            let Some(moved) = moved else {
+                return Err("the rename moved nothing for a cached directory");
+            };
+            if !Arc::ptr_eq(&a, &moved) {
+                return Err("the rename returned a different dentry object");
+            }
+            if a.name().as_deref() != Some("a2") {
+                return Err("the moved dentry did not take the new name");
+            }
+            if Dentry::d_path(&c, &root).as_deref() != Some("/a2/b/c") {
+                return Err("a child's d_path did not render the new name");
+            }
+            if matches!(
+                resolve_directory(Arc::clone(&root), "a"),
+                FastDirectory::Hit(_)
+            ) {
+                return Err("the old spelling still resolved after the rename");
+            }
+            match resolve_directory(Arc::clone(&root), "a2") {
+                FastDirectory::Hit(found) if Arc::ptr_eq(&a, &found) => {}
+                _ => return Err("the new spelling did not resolve to the moved dentry"),
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_rename_same_dir_keeps_identity
+    );
+
+    /// A rename of a name nothing cached moves nothing, returns `None`,
+    /// and leaves the live chain alone; the next lookup publishes fresh
+    /// under the new name as before.
+    fn smoke_dcache_rename_cold_name_returns_none() -> TestResult {
+        verdict((|| {
+            let (dir, root, _a, c) = dpath_tree("dcache-rename-cold")?;
+            let moved = {
+                let _guard = begin_path_rename(dir.as_ref(), "ghost", "ghost2");
+                rename_dentry_same_dir(dir.as_ref(), "ghost", "ghost2")
+            };
+            if moved.is_some() {
+                return Err("the rename moved a dentry that was never cached");
+            }
+            if Dentry::d_path(&c, &root).as_deref() != Some("/a/b/c") {
+                return Err("a cold rename disturbed the live chain");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_rename_cold_name_returns_none
+    );
+
+    /// Renaming over an existing name unhashes the victim: the moved
+    /// directory answers under the new name and the victim file no
+    /// longer does.
+    fn smoke_dcache_rename_over_victim_unhashes_it() -> TestResult {
+        verdict((|| {
+            let (dir, root, a, _c) = dpath_tree("dcache-rename-victim")?;
+            if !matches!(poll_once(dir.create("target")), Some(Ok(_))) {
+                return Err("creating the victim file failed");
+            }
+            // Warm the victim through the reference walk, which publishes
+            // its dentry; the fast walk below then answers from the cache.
+            if crate::resolve_dentry(Arc::clone(&root), "target").is_err() {
+                return Err("resolving the victim file failed");
+            }
+            if !matches!(
+                map_fast_file(resolve_file(Arc::clone(&root), "target")),
+                Some(Ok(_))
+            ) {
+                return Err("the victim file fixture did not warm");
+            }
+            let moved = {
+                let _guard = begin_path_rename(dir.as_ref(), "a", "target");
+                rename_dentry_same_dir(dir.as_ref(), "a", "target")
+            };
+            let Some(moved) = moved else {
+                return Err("the rename moved nothing for a cached directory");
+            };
+            if !Arc::ptr_eq(&a, &moved) {
+                return Err("the rename returned a different dentry object");
+            }
+            match resolve_directory(Arc::clone(&root), "target") {
+                FastDirectory::Hit(found) if Arc::ptr_eq(&a, &found) => {}
+                _ => return Err("the new spelling did not resolve to the moved dentry"),
+            }
+            if matches!(
+                map_fast_file(resolve_file(Arc::clone(&root), "target")),
+                Some(Ok(_))
+            ) {
+                return Err("the victim file still answered under the renamed-over name");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_rename_over_victim_unhashes_it
+    );
+
+    /// The documented boundary: a cross-directory rename keeps the
+    /// unhash + republish path — the moved dentry's parent pointer
+    /// cannot be re-pointed at the `DirOps` layer, where the new parent
+    /// dentry is not in hand — so a pin to the moved directory reads as
+    /// deleted until a later lane wires the cross-directory move.
+    fn smoke_dcache_rename_cross_dir_still_republishes() -> TestResult {
+        verdict((|| {
+            let (dir, root, a, c) = dpath_tree("dcache-rename-cross-dir")?;
+            let Some(Ok(dest)) = poll_once(dir.mkdir("dest")) else {
+                return Err("creating the destination directory failed");
+            };
+            if !matches!(
+                poll_once(dir.rename_to("a", dest.as_ref(), "a2", 0)),
+                Some(Ok(()))
+            ) {
+                return Err("renaming the fixture directory across directories failed");
+            }
+            // The old dentry is unhashed: the child's chain through it
+            // no longer renders.
+            if Dentry::d_path(&c, &root).is_some() {
+                return Err("d_path rendered across an unhashed cross-directory rename");
+            }
+            if a.name().is_some() {
+                return Err("the unhashed source dentry still reported a name");
+            }
+            // And the new spelling resolves fresh under the destination.
+            let c2 = crate::resolve_directory_dentry(Arc::clone(&root), "dest/a2/b/c")
+                .map_err(|_| "resolving the cross-directory renamed path failed")?;
+            if Dentry::d_path(&c2, &root).as_deref() != Some("/dest/a2/b/c") {
+                return Err("d_path did not render the cross-directory renamed path");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dcache_rename_cross_dir_still_republishes
     );
 
     /// The retry half of `d_path`: a sequence change landing between

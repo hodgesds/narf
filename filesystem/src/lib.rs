@@ -182,7 +182,9 @@ pub use page_cache::{
     BlockMapping, CacheFolio, FileFolio, FileMapping, Filled, FolioRef, FolioSlice, PageCache,
     PageKey, PAGE_SIZE,
 };
-pub use pathwalk::{begin_path_mutation, Dentry, PathMutationGuard};
+pub use pathwalk::{
+    begin_path_mutation, begin_path_rename, rename_dentry_same_dir, Dentry, PathMutationGuard,
+};
 pub use posix_acl::{
     posix_acl_create, posix_acl_permission, posix_acl_update_mode, AclCreate, AclDecision,
     AclEntry, AclType, PosixAcl, ACL_EXECUTE, ACL_GROUP, ACL_GROUP_OBJ, ACL_MASK, ACL_OTHER,
