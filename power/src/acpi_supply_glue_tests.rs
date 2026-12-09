@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Linux ACPI battery / AC device placement: drivers/acpi/battery.c
-// (sysfs_add_battery), drivers/acpi/ac.c (acpi_ac_probe).
+// Linux ACPI battery / AC / thermal device placement: drivers/acpi/battery.c
+// (sysfs_add_battery), drivers/acpi/ac.c (acpi_ac_probe),
+// drivers/acpi/thermal.c (acpi_thermal_zone_sysfs_add).
 // Linux kernel credits: see LICENSES.md.
 
 //! Supplies of a namespace object without an ACPI device stay parentless;
 //! with one (any device the scan published that has no physical node yet
 //! stands in), the battery sits under the ACPI device and the AC adapter
-//! under its platform device.
+//! under its platform device, and a thermal zone links to and from its
+//! ACPI device.
 
 use alloc::format;
 use alloc::string::String;
@@ -31,7 +33,7 @@ fn result(r: Result<(), &'static str>) -> TestResult {
 
 /// A device the ACPI scan published, present, with no physical node:
 /// `(dev_name, handle)`.
-pub(super) fn free_acpi_device() -> Option<(String, String)> {
+fn free_acpi_device() -> Option<(String, String)> {
     narf_aml::acpi_scan::scanned()?.iter().find_map(|d| {
         let h = d.handle.clone()?;
         (acpi_device_kobj(&h).is_some()
@@ -55,7 +57,7 @@ fn dir_at(path: &str) -> Option<Arc<Kobject>> {
 }
 
 /// Undo `acpi_platform_device` for `pdev`, named `name`.
-pub(super) fn remove_platform_device(pdev: &Arc<Kobject>, name: &str) {
+fn remove_platform_device(pdev: &Arc<Kobject>, name: &str) {
     acpi_unbind_one(pdev);
     let bus = get_or_create_child(&get_or_create_child(&get_root(), "bus"), "platform");
     get_or_create_child(&bus, "devices").remove_symlink(name);
@@ -127,3 +129,60 @@ fn smoke_power_acpi_supply_parents() -> TestResult {
     result(r)
 }
 kernel_test_in!("power/acpi_supply_glue", smoke_power_acpi_supply_parents);
+
+/// `acpi_thermal_zone_sysfs_add`: `thermal_zone` in the ACPI device,
+/// `device` in the zone; neither without an ACPI device.
+fn smoke_power_acpi_thermal_zone_links() -> TestResult {
+    let class = class_register("thermal");
+    let tz = class_device_register(class.clone(), "narf_test_zone");
+    thermal_zone_links("\\_SB.NARF.NONE", &tz);
+    if tz.get_symlink("device").is_some() {
+        class.remove_child("narf_test_zone");
+        return TestResult::Fail("device link without an ACPI device");
+    }
+    let Some((name, handle)) = free_acpi_device() else {
+        class.remove_child("narf_test_zone");
+        return TestResult::Pass;
+    };
+    thermal_zone_links(&handle, &tz);
+    let adev = acpi_device_kobj(&handle);
+    let pdev = acpi_primary_physical_node(&handle);
+    let r = (|| {
+        let adev = adev.as_ref().ok_or("scanned device has no directory")?;
+        let apath = adev.path();
+        let depth = apath.split('/').filter(|c| !c.is_empty()).count() - 1;
+        check(
+            adev.get_symlink("thermal_zone")
+                == Some(format!(
+                    "{}class/thermal/narf_test_zone",
+                    "../".repeat(depth)
+                )),
+            "thermal_zone link in the ACPI device",
+        )?;
+        check(
+            tz.get_symlink("device")
+                == Some(format!("../../../{}", apath.trim_start_matches("/sys/"))),
+            "device link in the zone",
+        )?;
+        check(
+            pdev.as_ref().is_some_and(|p| {
+                p.attr_show("uevent")
+                    .is_some_and(|u| u.starts_with("DRIVER=acpi-thermal\n"))
+            }),
+            "acpi-thermal platform device",
+        )?;
+        Ok(())
+    })();
+    if let Some(adev) = &adev {
+        adev.remove_symlink("thermal_zone");
+    }
+    if let Some(pdev) = &pdev {
+        remove_platform_device(pdev, &name);
+    }
+    class.remove_child("narf_test_zone");
+    result(r)
+}
+kernel_test_in!(
+    "power/acpi_supply_glue",
+    smoke_power_acpi_thermal_zone_links
+);

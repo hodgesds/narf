@@ -731,6 +731,7 @@ pub fn register_thermal_zone_sysfs(zone: ThermalZone, index: u32) {
     let class = class_register("thermal");
     let node_name = format!("thermal_zone{}", index);
     let kobj = class_device_register(class, &node_name);
+    crate::acpi_supply_glue::thermal_zone_links(&zone.path, &kobj);
 
     // "type" → zone name (e.g. "TZ00")
     // Linux ref: `thermal_sysfs.c` (no explicit line shown; `type` attr
