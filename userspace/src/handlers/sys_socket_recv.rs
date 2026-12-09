@@ -400,32 +400,17 @@ fn stream_park(
     interest: u32,
     deadline: u64,
 ) -> bool {
-    if ctx.rip() != 0 {
-        if let (Some(ring), Some(uctx), Some(waker)) = (
-            sock.unix_stream_wait_ring(interest),
-            crate::user_task::current_user_task(),
-            narf_scheduler::stackful::current_stackful_waker(),
-        ) {
-            // SAFETY: the running task's own context, pinned for its life.
-            let node = unsafe { (*uctx).io_wait_node.as_ref() };
-            return match node.prepare(ring, current_task_id(), interest, true, waker) {
-                core::task::Poll::Ready(_) => {
-                    #[cfg(target_arch = "x86_64")]
-                    const SYSCALL_INSN_LEN: u64 = 2;
-                    #[cfg(target_arch = "aarch64")]
-                    const SYSCALL_INSN_LEN: u64 = 4;
-                    ctx.set_rip(ctx.rip().wrapping_sub(SYSCALL_INSN_LEN));
-                    true
-                }
-                core::task::Poll::Pending => {
-                    let parked = park_reexecute_on_io_until(ctx, deadline, true);
-                    node.finish();
-                    parked
-                }
-            };
-        }
-    }
-    park_reexecute_on_fd_until(ctx, sock, interest, deadline)
+    park_on_wait_entry(
+        ctx,
+        || {
+            let ring: alloc::sync::Arc<dyn narf_lib::readiness::ReadinessOwner> =
+                sock.unix_stream_wait_ring(interest)?;
+            Some(ring)
+        },
+        interest,
+        deadline,
+    )
+    .unwrap_or_else(|| park_reexecute_on_fd_until(ctx, sock, interest, deadline))
 }
 
 /// The largest AF_UNIX stream transfer `read(2)` and `write(2)` stage on the

@@ -1657,6 +1657,13 @@ exclusive waiter on its own side when work remains (`wake_next_reader` /
 `wake_next_writer`); one that leaves its park for a signal restart without
 transferring passes the wakeup on (`Endpoint::pass_on_wakeup`), since Linux's
 selected exclusive waiter would have consumed it.
+A blocked `read`, `write`, `readv` or `writev` on an anonymous pipe waits
+with the task's own wait entry (`handlers::park_on_wait_entry`, `Endpoint::wait_owner`), as
+the AF_UNIX stream waits below do: queueing allocates nothing, and the wake
+that selects the entry takes it off the pipe, so a later transfer finds no
+waiter and wakes nobody (Linux `wait_event_interruptible_exclusive`,
+`autoremove_wake_function`). Named FIFOs, the splice family and a write that
+has already moved bytes keep their keyed exclusive registrations.
 Readiness wakeups are being consolidated behind a single durable per-descriptor
 cell (`narf_lib::readiness::Readiness`): registering a waiter and checking the
 current readiness are fused under one lock, so a `poll`/`epoll` waiter can never

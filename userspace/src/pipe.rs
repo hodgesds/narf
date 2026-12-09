@@ -132,6 +132,18 @@ impl<'a> Endpoint<'a> {
         };
         self.publish(transfer);
     }
+    /// The pipe a blocking read or write sleeps on with the task's own wait
+    /// entry (`handlers::park_on_wait_entry`): Linux
+    /// `wait_event_interruptible_exclusive` on `rd_wait` / `wr_wait`. A named
+    /// FIFO keeps its keyed registration, which carries the open-rendezvous
+    /// rules of `FifoHandle::arm_data`.
+    pub(crate) fn wait_owner(&self) -> Option<Arc<dyn narf_lib::readiness::ReadinessOwner>> {
+        match self {
+            Self::Read(read) => Some(read.shared.clone()),
+            Self::Write(write) => Some(write.shared.clone()),
+            Self::Named(_) => None,
+        }
+    }
     fn packetized(&self) -> bool {
         match self {
             Self::Read(_) => false,
@@ -510,6 +522,16 @@ struct PipeShared {
     /// Linux `pipe_inode_info::poll_usage`: once a persistent poll/epoll
     /// registration exists, same-level I/O events must continue firing.
     poll_usage: AtomicBool,
+}
+
+/// A blocked reader or writer queues its own wait entry on the pipe's cell.
+/// The first waiter starts the lazily maintained cell, as every other
+/// readiness accessor does.
+impl narf_lib::readiness::ReadinessOwner for PipeShared {
+    fn readiness(&self) -> &narf_lib::readiness::Readiness {
+        self.activate_readiness();
+        &self.readiness
+    }
 }
 
 impl PipeShared {
@@ -1389,6 +1411,72 @@ mod wake_tests {
     kernel_test_in!(
         "userspace/pipe",
         smoke_pipe_write_wakes_blocked_reader_only_on_empty_edge
+    );
+
+    /// A blocked reader waits with its own entry (`Endpoint::wait_owner`):
+    /// Linux `wait_event_interruptible_exclusive`, whose entry the wake
+    /// removes (`autoremove_wake_function`). One write wakes one reader, a
+    /// reader that slept passes the wake on, and a woken reader is no longer
+    /// queued on the pipe.
+    fn smoke_pipe_blocked_reader_waits_with_its_own_entry() -> TestResult {
+        use narf_lib::readiness::WaitNode;
+        let (r, w) = pipe_pair();
+        let Some(owner) = Endpoint::Read(&r).wait_owner() else {
+            return TestResult::Fail("an anonymous pipe has no wait owner");
+        };
+        let interest = POLL_IN | POLL_HUP;
+        let (first, first_waker) = counter();
+        let (second, second_waker) = counter();
+        let a = alloc::boxed::Box::pin(WaitNode::new());
+        let b = alloc::boxed::Box::pin(WaitNode::new());
+        if a.as_ref()
+            .prepare(owner.clone(), 0x91_0101, interest, true, first_waker)
+            .is_ready()
+            || b.as_ref()
+                .prepare(owner.clone(), 0x91_0102, interest, true, second_waker)
+                .is_ready()
+        {
+            return TestResult::Fail("empty pipe did not queue a blocking reader");
+        }
+        if r.shared.poll_usage.load(Ordering::Acquire) {
+            return TestResult::Fail("a blocking reader set poll_usage");
+        }
+        if write(&w, &[1; 8], false) != Ok(8) || wakes(&first) != 1 || wakes(&second) != 0 {
+            return TestResult::Fail(
+                "a write to an empty pipe did not wake only the oldest reader",
+            );
+        }
+        if a.is_queued() || !b.is_queued() {
+            return TestResult::Fail("the wake did not take the selected entry off the pipe");
+        }
+        // The woken reader takes part of the data and, having slept, passes
+        // the wake on (`wake_next_reader`).
+        if read(&r, 4, true) != Ok(4) || wakes(&second) != 1 || b.is_queued() {
+            return TestResult::Fail("a reader that slept did not pass the wake on");
+        }
+        if r.shared.readiness.has_waiters() {
+            return TestResult::Fail("woken readers are still queued on the pipe");
+        }
+        // The last writer's close wakes a queued entry too.
+        let (third, third_waker) = counter();
+        if read(&r, 4, true) != Ok(4)
+            || a.as_ref()
+                .prepare(owner, 0x91_0101, interest, true, third_waker)
+                .is_ready()
+        {
+            return TestResult::Fail("drained pipe did not queue a blocking reader");
+        }
+        drop(w);
+        if wakes(&third) != 1 || a.is_queued() {
+            return TestResult::Fail("the last writer's close did not wake the queued reader");
+        }
+        a.finish();
+        b.finish();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/pipe",
+        smoke_pipe_blocked_reader_waits_with_its_own_entry
     );
 
     /// `anon_pipe_read` sets `wake_writer` only when it retires a buffer of a

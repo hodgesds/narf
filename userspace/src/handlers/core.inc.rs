@@ -5884,11 +5884,14 @@ fn read_pipe_user(
                     ctx.set_return(errno_ret(EINTR));
                     return;
                 }
-                if !park_reexecute_on_fd(
-                    ctx,
-                    endpoint.ops.as_ref(),
-                    narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP,
-                ) {
+                // Linux `anon_pipe_read`:
+                // `wait_event_interruptible_exclusive(pipe->rd_wait, ...)`.
+                let interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+                let parked = park_on_wait_entry(ctx, || pipe.wait_owner(), interest, u64::MAX)
+                    .unwrap_or_else(|| {
+                        park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), interest)
+                    });
+                if !parked {
                     ctx.set_return(errno_ret(EAGAIN));
                     return;
                 }
@@ -5953,12 +5956,12 @@ unsafe fn write_pipe_user(
         // re-execute as before) so signal delivery can distinguish
         // SA_RESTART from EINTR. Once a prefix is committed, keep it on
         // this stack and return it rather than replaying the write.
+        // Linux `anon_pipe_write`:
+        // `wait_event_interruptible_exclusive(pipe->wr_wait, ...)`.
+        let interest = narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
         if total == 0
-            && park_reexecute_on_fd(
-                ctx,
-                endpoint.ops.as_ref(),
-                narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR,
-            )
+            && park_on_wait_entry(ctx, || pipe.wait_owner(), interest, u64::MAX)
+                .unwrap_or_else(|| park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), interest))
         {
             if has_interrupting_signal(task) {
                 // This writer may have been the one exclusive waiter a read
@@ -15653,6 +15656,53 @@ fn park_reexecute_on_io_until(
         }
     }
     false // The precondition above guarantees the legacy hook is present.
+}
+
+/// Sleep until `owner`'s readiness cell shows `interest` or `deadline`
+/// passes, queued with the task's own wait entry.
+///
+/// Linux `wait_event_interruptible_exclusive`, and `DEFINE_WAIT` with
+/// `prepare_to_wait_exclusive` (kernel/sched/wait.c): the entry belongs to the
+/// task (`UserTaskCtx::io_wait_node`), is queued exclusive, and the wake that
+/// selects it takes it off the cell (`autoremove_wake_function`). Queueing
+/// allocates nothing and clones no waker, and later events do not wake a task
+/// that is already runnable.
+///
+/// The return value is that of [`park_reexecute_on_fd_until`]. `None` when
+/// there is no entry to wait with (the test harness, a task without its own
+/// stack, an object `owner` does not cover); the caller then waits with a
+/// keyed registration.
+pub(crate) fn park_on_wait_entry(
+    ctx: &mut dyn TrapContext,
+    owner: impl FnOnce() -> Option<alloc::sync::Arc<dyn narf_lib::readiness::ReadinessOwner>>,
+    interest: u32,
+    deadline: u64,
+) -> Option<bool> {
+    if ctx.rip() == 0 {
+        return None;
+    }
+    let uctx = crate::user_task::current_user_task()?;
+    let waker = narf_scheduler::stackful::current_stackful_waker()?;
+    let owner = owner()?;
+    // SAFETY: the running task's own context, pinned for its life.
+    let node = unsafe { (*uctx).io_wait_node.as_ref() };
+    Some(
+        match node.prepare(owner, current_task_id(), interest, true, waker) {
+            Poll::Ready(_) => {
+                #[cfg(target_arch = "x86_64")]
+                const SYSCALL_INSN_LEN: u64 = 2;
+                #[cfg(target_arch = "aarch64")]
+                const SYSCALL_INSN_LEN: u64 = 4;
+                ctx.set_rip(ctx.rip().wrapping_sub(SYSCALL_INSN_LEN));
+                true
+            }
+            Poll::Pending => {
+                let parked = park_reexecute_on_io_until(ctx, deadline, true);
+                node.finish();
+                parked
+            }
+        },
+    )
 }
 
 /// Park a blocking syscall on one descriptor's durable readiness cell, then
