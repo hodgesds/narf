@@ -53,6 +53,7 @@ mod ucsi_acpi;
 pub mod ucsi_altmodes;
 pub mod ucsi_displayport;
 mod ucsi_mux;
+pub mod ucsi_pd;
 pub mod usb_role;
 
 mod tests;

@@ -73,6 +73,12 @@ pub struct Connector {
     /// dropped (`ucsi_register_altmodes` with recipient SOP / SOP').
     pub partner_modes: Vec<AltMode>,
     pub plug_modes: Vec<AltMode>,
+    /// The connector's source and sink PDOs, read at init
+    /// (`ucsi_register_device_pdos`).
+    pub port_pdos: crate::ucsi_pd::UcsiPdos,
+    /// The partner's, read once per connection under a PD contract
+    /// (`ucsi_register_partner_pdos`); `None` until then.
+    pub partner_pdos: Option<crate::ucsi_pd::UcsiPdos>,
 }
 
 /// One alternate mode a PPM reported. `index` is its position among the
@@ -110,6 +116,8 @@ impl Connector {
             plug_altmodes: None,
             partner_modes: Vec::new(),
             plug_modes: Vec::new(),
+            port_pdos: crate::ucsi_pd::UcsiPdos::default(),
+            partner_pdos: None,
         }
     }
 
@@ -163,6 +171,7 @@ pub(crate) async fn invalidate(path: &str) {
         unavailable.ppm_features = old.ppm_features;
         unavailable.typec_version = old.typec_version;
         unavailable.pd_version = old.pd_version;
+        unavailable.port_pdos = old.port_pdos;
         publish(&unavailable).await;
     }
 }
@@ -447,7 +456,12 @@ impl<T: Transport> Ppm<T> {
                 return Err(Error::Protocol);
             }
             port.capability = u32::from_le_bytes(cap);
-            // ucsi_register_port: ucsi_register_altmodes(con, UCSI_RECIPIENT_CON).
+            // ucsi_register_port: ucsi_register_device_pdos's reads, then
+            // ucsi_register_altmodes(con, UCSI_RECIPIENT_CON).
+            port.port_pdos = crate::ucsi_pd::UcsiPdos {
+                source: self.get_pdos(number, false, true).await?,
+                sink: self.get_pdos(number, false, false).await?,
+            };
             port.modes = self.read_altmodes(number, RECIPIENT_CON, &[]).await?;
             self.refresh(&mut port, false).await?;
             self.refresh_details(&mut port, (false, 0)).await?;
@@ -507,6 +521,7 @@ impl<T: Transport> Ppm<T> {
             port.plug_altmodes = None;
             port.partner_modes.clear();
             port.plug_modes.clear();
+            port.partner_pdos = None;
         }
         if !port.connected {
             return Ok(());
@@ -549,7 +564,56 @@ impl<T: Transport> Ppm<T> {
             };
             port.partner_altmodes = Some(port.partner_modes.len() as u8);
         }
+        // ucsi_register_partner_pdos's reads: the source PDOs, then the
+        // sink PDOs if those were read.
+        if port.power_mode == UCSI_PWR_OPMODE_PD && port.partner_pdos.is_none() {
+            let source = self.get_pdos(port.number, true, true).await?;
+            let sink = match source {
+                Some(_) => self.get_pdos(port.number, true, false).await?,
+                None => None,
+            };
+            port.partner_pdos = Some(crate::ucsi_pd::UcsiPdos { source, sink });
+        }
         Ok(())
+    }
+    /// `ucsi_get_pdos`: the connector's or its partner's `source` or sink
+    /// PDOs, four per GET_PDOS (`UCSI_MAX_PDOS`) and the rest up to
+    /// `PDO_MAX_OBJECTS` when four came back. Without
+    /// `UCSI_CAP_PDO_DETAILS` none are read. A PPM error on either read is
+    /// `None`; a transport failure propagates.
+    pub(crate) async fn get_pdos(
+        &mut self,
+        number: u8,
+        partner: bool,
+        source: bool,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        use crate::ucsi_pd::{ucsi_cmd_get_pdos, UCSI_CAP_PDO_DETAILS, UCSI_MAX_PDOS};
+        use narf_drivers_extcon::typec::usb_power_delivery::PDO_MAX_OBJECTS;
+        let mut pdos = Vec::new();
+        if self.features & UCSI_CAP_PDO_DETAILS == 0 {
+            return Ok(Some(pdos));
+        }
+        for (offset, num) in [
+            (0, UCSI_MAX_PDOS),
+            (UCSI_MAX_PDOS, PDO_MAX_OBJECTS - UCSI_MAX_PDOS),
+        ] {
+            let command = ucsi_cmd_get_pdos(number, partner, offset, num, source);
+            let mut data = [0u8; 4 * UCSI_MAX_PDOS];
+            let Some(len) = optional(self.command(command, &mut data[..4 * num], false).await)?
+            else {
+                return Ok(None);
+            };
+            let got = len / 4;
+            pdos.extend(
+                data[..4 * got]
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            );
+            if got < UCSI_MAX_PDOS {
+                break;
+            }
+        }
+        Ok(Some(pdos))
     }
     /// `ucsi_register_altmodes`' reading: GET_ALTERNATE_MODES for
     /// `recipient` one offset at a time, up to `num_alt_modes` for the
@@ -731,6 +795,9 @@ mod altmodes_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "ucsi_mux_tests.rs"]
 mod mux_tests;
+#[cfg(feature = "kernel-test")]
+#[path = "ucsi_pd_tests.rs"]
+mod pd_tests;
 
 #[cfg(feature = "kernel-test")]
 mod tests {

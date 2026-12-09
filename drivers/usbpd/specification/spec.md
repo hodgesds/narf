@@ -157,6 +157,16 @@ exists to avoid competing with firmware for the same controller.
   `register_ppm(path, ..)` give the alternate-mode operations the PPM's
   command path; `ucsi_acpi` serializes it with its own polls behind one
   async lock.
+- UCSI Power Delivery objects (`ucsi_pd`): with `UCSI_CAP_PDO_DETAILS`,
+  GET_PDOS is read four PDOs at a time, up to seven. The connector's source
+  and sink PDOs are read at init (`Connector::port_pdos`). The partner's
+  are read once per connection under a PD contract, source then sink
+  (`partner_pdos`, where `None` means a failed read). The connector's
+  `pd<N>`, with the PPM's PD revision, registers with the first available
+  state and the port links to it. A PD partner's object registers under
+  the partner. A failed read stops it as `ucsi_register_partner_pdos`
+  does. Otherwise it gets its capabilities and the partner's link. It goes
+  first at disconnect.
 - DisplayPort over UCSI (`ucsi_displayport`): the connector's DisplayPort
   mode (or NVIDIA VirtualLink) has its VDO completed with DP signalling,
   receptacle and pin assignments C / D / E. Its ops answer the DisplayPort

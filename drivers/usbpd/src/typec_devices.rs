@@ -172,14 +172,18 @@ pub fn ucsi_cable_desc(c: &Connector, flags: u8) -> TypecCableDesc {
 /// SOP' plug once GET_CABLE_PROPERTY answered, and the alternate modes
 /// and their counts once known), unregister cable and partner on
 /// disconnect, and follow the power operation mode. An unavailable PPM
-/// changes nothing. The connector's own alternate modes register with
-/// the first available state ([`crate::ucsi_altmodes`]).
+/// changes nothing. The connector's own PD object and alternate modes
+/// register with the first available state ([`crate::ucsi_pd`],
+/// [`crate::ucsi_altmodes`]); the partner's PD object follows its PD
+/// contract and goes first at disconnect.
 pub fn ucsi_sync_class(typec: &Arc<TypecConnector>, c: &Connector) {
     if !c.available {
         return;
     }
+    crate::ucsi_pd::ucsi_register_device_pdos(typec, c);
     crate::ucsi_altmodes::ucsi_register_port_altmodes(typec, c);
     if !c.connected {
+        crate::ucsi_pd::ucsi_unregister_partner_pdos(typec);
         crate::ucsi_altmodes::ucsi_unregister_partner_altmodes(typec);
         let _ = typec_unregister_cable(typec);
         let _ = typec_unregister_partner(typec);
@@ -203,6 +207,9 @@ pub fn ucsi_sync_class(typec: &Arc<TypecConnector>, c: &Connector) {
     }
     if checked {
         crate::ucsi_altmodes::ucsi_altmode_update_active(typec, c);
+    }
+    if c.power_mode == UCSI_PWR_OPMODE_PD {
+        crate::ucsi_pd::ucsi_register_partner_pdos(typec, c);
     }
     if let Some(flags) = c.cable_flags {
         if !typec.has_cable() {
