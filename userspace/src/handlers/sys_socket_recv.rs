@@ -45,6 +45,20 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
         .unwrap_or(false);
     // MSG_WAITALL on a blocking kernel-TCP socket waits for the full length
     // (Linux `tcp_recvmsg_locked`: `target = sock_rcvlowat(sk, waitall, len)`).
+    // With no flag but MSG_DONTWAIT and no address to report, a receive on a
+    // connected AF_UNIX stream is `read(2)`: Linux `sock_read_iter` and
+    // `sock_recvmsg` both end in `unix_stream_read_generic`. It takes the
+    // same handler path, which stages what is queued (on the stack for a
+    // small message) instead of a zeroed copy of the whole request.
+    if flags & !MSG_DONTWAIT == 0
+        && args.arg4 == 0
+        && sock.domain == crate::socket::AF_UNIX
+        && sock.kind == crate::socket::SOCK_STREAM
+        && sock.is_unix_connected()
+    {
+        unix_blocking_recv(ctx, &sock, buf_ptr, buf_len, resumed, nonblock);
+        return;
+    }
     const MSG_WAITALL: u32 = 0x100;
     if flags & MSG_WAITALL != 0 && flags & crate::socket::MSG_PEEK == 0 && !nonblock && buf_len > 0
     {
@@ -502,18 +516,40 @@ pub(super) fn unix_blocking_recv(
     // without a staging allocation.
     let mut small = [0u8; SMALL_MESSAGE];
     let mut large = alloc::vec::Vec::new();
-    let staging: &mut [u8] = if buf_len <= SMALL_MESSAGE {
-        &mut small[..buf_len]
-    } else {
-        large.resize(core::cmp::min(buf_len, CHUNK), 0u8);
-        &mut large
-    };
     let mut total = 0usize;
     let mut waited = false;
     loop {
-        let want = core::cmp::min(staging.len(), buf_len - total);
+        let left = buf_len - total;
+        // The staging buffer is sized by what the ring holds, not by what the
+        // caller asked for: a large buffer offered for a short message is
+        // neither allocated nor zeroed, and a message of at most
+        // `SMALL_MESSAGE` bytes stays on this stack whatever the request.
+        // Linux copies each skb straight to the caller
+        // (`unix_stream_read_actor`, `skb_copy_datagram_iter`) and has no
+        // staging to size.
+        let room = left.min(CHUNK);
+        let queued = if left > SMALL_MESSAGE {
+            sock.unix_stream_queued()
+        } else {
+            left
+        };
+        // An empty ring is still asked for a byte, so that the socket
+        // answers "would block" or end of stream.
+        let want = room.min(queued.max(1));
+        // This pass takes all that was queued and the caller had room for
+        // more: the read ends with it, as Linux returns once the queue is
+        // empty and something was copied.
+        let drained = queued != 0 && queued < room;
+        let staging: &mut [u8] = if want <= SMALL_MESSAGE {
+            &mut small[..want]
+        } else {
+            if large.len() < want {
+                large.resize(want, 0u8);
+            }
+            &mut large[..want]
+        };
         let received = match sock.dispatch_op(SocketOp::Recv {
-            buf: &mut staging[..want],
+            buf: &mut staging[..],
             flags: 0,
         }) {
             SocketOpResult::Received { n, .. } => Ok(n),
@@ -544,7 +580,7 @@ pub(super) fn unix_blocking_recv(
                     return;
                 }
                 total += n;
-                if n < want || total == buf_len {
+                if n < want || total == buf_len || drained {
                     ctx.set_return(SyscallReturn::ok(total as u64));
                     return;
                 }

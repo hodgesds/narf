@@ -12418,6 +12418,15 @@ impl SocketFile {
         matches!(&*self.state.lock(), SocketState::UnixConnected { .. })
     }
 
+    /// Bytes a connected AF_UNIX socket could read now; 0 for any other
+    /// socket. A receive sizes its staging buffer with this.
+    pub(crate) fn unix_stream_queued(&self) -> usize {
+        match &*self.state.lock() {
+            SocketState::UnixConnected { rx, .. } => rx.len(),
+            _ => 0,
+        }
+    }
+
     /// Send an AF_UNIX datagram with SCM_RIGHTS. `sd_notify` uses this exact
     /// shape for `FDSTORE=1`: descriptor-bearing notification datagrams are
     /// not AF_UNIX streams, so they must bypass `unix_sendmsg`'s stream ring.

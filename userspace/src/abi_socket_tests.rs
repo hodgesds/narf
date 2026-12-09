@@ -1074,6 +1074,93 @@ fn make_pair(kind: u64) -> Result<(u64, u64), &'static str> {
     Ok((fd0, fd1))
 }
 
+/// Slab allocations and frees so far, on every CPU.
+fn slab_operations() -> u64 {
+    let stats = narf_memory::slab::magazine_stats();
+    stats.mag_hit_count.wrapping_add(stats.mag_miss_count)
+}
+
+/// A short message costs the same to receive whatever the size of the buffer
+/// offered for it: the bytes are staged by what the socket holds. `read(2)`
+/// allocated and zeroed a buffer of the request's size, and `recv(2)` did so
+/// for every request.
+fn smoke_abi_unix_stream_receive_stages_what_is_queued() -> TestResult {
+    with_setup(|| {
+        const ROUNDS: u64 = 256;
+        const MSG_DONTWAIT: u64 = 0x40;
+        const LARGE: usize = 1024;
+        let probe = slab_operations();
+        drop(core::hint::black_box(alloc::vec![0u8; LARGE]));
+        if slab_operations() == probe {
+            return Err("the slab counters did not see an allocation of the request's size");
+        }
+        let (tx, rx) = make_pair(SOCK_STREAM)?;
+        let write = Syscall::Write.raw();
+        let read = Syscall::Read.raw();
+        let recv = Syscall::SocketRecv.raw();
+        let message = [0x5au8; 8];
+        let mut small = [0u8; 64];
+        let mut large = alloc::vec![0u8; LARGE];
+        let send = || call(write, a2(tx, message.as_ptr() as u64, 8)) == Some(8);
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            if !send() || call(read, a2(rx, small.as_mut_ptr() as u64, 64)) != Some(8) {
+                return Err("a short stream message was not read into a small buffer");
+            }
+        }
+        let baseline = slab_operations().wrapping_sub(start);
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            if !send() || call(read, a2(rx, large.as_mut_ptr() as u64, LARGE as u64)) != Some(8) {
+                return Err("a short stream message was not read into a large buffer");
+            }
+        }
+        let read_large = slab_operations().wrapping_sub(start);
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            if !send()
+                || call(
+                    recv,
+                    a3(rx, large.as_mut_ptr() as u64, LARGE as u64, MSG_DONTWAIT),
+                ) != Some(8)
+            {
+                return Err("a short stream message was not received into a large buffer");
+            }
+        }
+        let recv_large = slab_operations().wrapping_sub(start);
+        // The whole request is still delivered when that much is queued.
+        let filled = [0xa5u8; 512];
+        let all = call(write, a2(tx, filled.as_ptr() as u64, 512)) == Some(512)
+            && call(read, a2(rx, large.as_mut_ptr() as u64, LARGE as u64)) == Some(512)
+            && large[..512] == filled[..];
+        let empty = call(
+            recv,
+            a3(rx, large.as_mut_ptr() as u64, LARGE as u64, MSG_DONTWAIT),
+        );
+        let _ = call(Syscall::Close.raw(), a0(tx));
+        let _ = call(Syscall::Close.raw(), a0(rx));
+        if !all {
+            return Err("a read did not take all the queued bytes its buffer had room for");
+        }
+        if empty != Some(-11) {
+            return Err("a non-blocking receive on an empty stream was not EAGAIN");
+        }
+        // One stray operation a round is allowed for whatever else runs
+        // meanwhile; a staging buffer costs two.
+        if read_large > baseline.saturating_add(ROUNDS) {
+            return Err("a short message read into a large buffer allocated for the request");
+        }
+        if recv_large > baseline.saturating_add(ROUNDS) {
+            return Err("a short message received into a large buffer allocated for the request");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_unix_stream_receive_stages_what_is_queued
+);
+
 fn add_level_epollin(fd: u64) -> Result<u64, &'static str> {
     let epfd = call(Syscall::EpollCreate.raw(), a0(0)).ok_or("epoll_create status")?;
     if epfd < 0 {

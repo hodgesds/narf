@@ -1098,6 +1098,14 @@ in a heap buffer. A send copies each byte of the request from user memory
 once, in units of at most 64 KiB, and keeps a unit it could not queue in
 full across the wait for room (Linux `unix_stream_sendmsg` copies an skb's
 worth after `sock_alloc_send_pskb` returns).
+A receive stages what the socket holds, not what the caller asked for: the
+handler reads the queued byte count first when the request exceeds 256
+bytes, so a large buffer offered for a short message is neither allocated
+nor zeroed, and returns once it has taken everything that was queued.
+`recv` / `recvfrom` with no flag but `MSG_DONTWAIT` and no address to report
+takes this path too. Bytes still pass through a kernel staging buffer in
+both directions (twice on a send, once on a receive); Linux copies between
+user memory and the skb directly.
 `read(2)` and `write(2)` on an object with a synchronous entry
 (`FileOps::sync_io`, the eventfd) call `read_now` / `write_now` with a
 buffer on the handler's stack: no staging allocation and no boxed future.
