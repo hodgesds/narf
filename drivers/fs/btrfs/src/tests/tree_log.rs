@@ -1322,7 +1322,10 @@ fn gate_refuses_a_log_with_an_extref() -> Result<(), &'static str> {
     extref.extend_from_slice(b"x");
     let extref_key = BtrfsKey::new(file.ino(), format::INODE_EXTREF_KEY, root.ino());
     if !matches!(
-        poll_once(crate::write::write_log(&vol, &[(key, inode), (extref_key, extref)])),
+        poll_once(crate::write::write_log(
+            &vol,
+            &[(key, inode), (extref_key, extref)]
+        )),
         Some(Ok(()))
     ) {
         return Err("write_log failed");
@@ -1395,7 +1398,10 @@ fn replace_device_keeps_a_synced_log() -> Result<(), &'static str> {
     let replacement = blank_writable(device.total);
     let replacement_async =
         narf_block::SyncBlock::new(replacement.clone() as Arc<dyn narf_block::BlockDeviceSync>);
-    if !matches!(poll_once(vol.replace_device(1, replacement_async)), Some(Ok(()))) {
+    if !matches!(
+        poll_once(vol.replace_device(1, replacement_async)),
+        Some(Ok(()))
+    ) {
         return Err("device replace failed");
     }
     if log_root(&replacement) != 0 {

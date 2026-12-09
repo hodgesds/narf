@@ -31,8 +31,8 @@ mod commit_scale;
 mod concurrent_ops;
 mod data_cache;
 mod default_acl;
-mod discard;
 mod dir_xattr;
+mod discard;
 mod extent_window;
 mod group_commit;
 mod grow_tall;
@@ -356,8 +356,7 @@ static FAIL_FLUSHES: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// (a device whose `trim` issues the hardware command). Off by default: a
 /// device that reported trim would flip the discard default on every mount
 /// in the suite.
-static TRIM_ENABLED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+static TRIM_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// TRIMs issued while [`TRIM_ENABLED`] is set, `(lba, blocks)`, in issue
 /// order. Tests clear it before asserting.

@@ -746,7 +746,10 @@ impl ReaderEpochs {
     /// No running reader started in `epoch` or earlier, so a range retired
     /// at `epoch` is safe to TRIM: nothing can still read the freed blocks.
     fn epoch_clear(&self, epoch: u64) -> bool {
-        self.active.keys().next().map_or(true, |&oldest| oldest > epoch)
+        self.active
+            .keys()
+            .next()
+            .map_or(true, |&oldest| oldest > epoch)
     }
 
     fn prune(&mut self) {
@@ -1036,7 +1039,10 @@ impl<B: BlockDevice> VolCore<B> {
     /// The discard mode (Linux `fs_info->mount_opt` `DISCARD_*`).
     pub(crate) fn discard_mode(&self) -> crate::mount_opts::Discard {
         use crate::mount_opts::Discard;
-        match self.discard_mode.load(core::sync::atomic::Ordering::Acquire) {
+        match self
+            .discard_mode
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
             1 => Discard::Sync,
             2 => Discard::Async,
             _ => Discard::Off,
@@ -1049,16 +1055,13 @@ impl<B: BlockDevice> VolCore<B> {
             .load(core::sync::atomic::Ordering::Acquire)
     }
 
-    /// Test-only: turn the background discard worker on or off.
-    pub(crate) fn set_discard_worker_on(&self, on: bool) {
-        self.discard_worker_on
-            .store(on, core::sync::atomic::Ordering::Release);
-    }
-
     /// Record the per-member discard limits captured at mount
     /// (`devid` → (`max_discard_sectors`, `discard_granularity` bytes)).
     pub(crate) fn set_discard_limits(&self, limits: alloc::vec::Vec<(u64, u32, u32)>) {
-        *self.discard_limits.lock() = limits.into_iter().collect();
+        *self.discard_limits.lock() = limits
+            .into_iter()
+            .map(|(devid, max, gran)| (devid, (max, gran)))
+            .collect();
     }
 
     /// Set the discard mode. Turning it off drops the queued TRIMs and
@@ -1084,9 +1087,9 @@ impl<B: BlockDevice> VolCore<B> {
 
     /// Release one worker pin: the TRIM of exactly this range was issued.
     fn drop_discard_pin(&self, start: u64, len: u64) {
-        self.pinned.lock().retain(|&(gen, s, l)| {
-            !(gen == DISCARD_PIN_GEN && s == start && l == len)
-        });
+        self.pinned
+            .lock()
+            .retain(|&(gen, s, l)| !(gen == DISCARD_PIN_GEN && s == start && l == len));
     }
 
     /// TRIM one logical range on every device that holds a copy of it, in
@@ -1139,7 +1142,11 @@ impl<B: BlockDevice> VolCore<B> {
             .unwrap_or((0, 0));
         // 0 is "not reported": an unbounded discard, aligned to the sector
         // size (Linux falls back the same way from a missing granularity).
-        let max_bytes = u64::from(if max_sectors == 0 { u32::MAX } else { max_sectors }) * 512;
+        let max_bytes = u64::from(if max_sectors == 0 {
+            u32::MAX
+        } else {
+            max_sectors
+        }) * 512;
         let gran = u64::from(if granularity == 0 {
             self.sectorsize
         } else {
@@ -1524,10 +1531,6 @@ impl CacheGenerations {
     }
 }
 
-/// The filesystem-wide half of a mount (Linux `btrfs_fs_info`): devices,
-/// superblock, chunk map, node cache, the running transaction and its
-/// allocator, pinned extents, and the commit timer.
-#[derive(Debug)]
 /// The pin generation of a range freed by a durable commit and waiting for
 /// its TRIM ([`VolCore::discard_pending`]). No real transaction ever has
 /// this generation, so [`VolCore::unpin_through`] never releases such a pin:
@@ -1536,6 +1539,10 @@ impl CacheGenerations {
 /// TRIM completes.
 pub(crate) const DISCARD_PIN_GEN: u64 = u64::MAX;
 
+/// The filesystem-wide half of a mount (Linux `btrfs_fs_info`): devices,
+/// superblock, chunk map, node cache, the running transaction and its
+/// allocator, pinned extents, and the commit timer.
+#[derive(Debug)]
 pub struct VolCore<B: BlockDevice> {
     /// Live [`MmapAnchor`]s and the content generations backing
     /// `FileOps::mmap_cache_generation` ([`InodeTables`]), by
@@ -1659,7 +1666,7 @@ pub struct VolCore<B: BlockDevice> {
     /// `(reader epoch retired at, start, len)`. The worker TRIMs only
     /// entries no running reader can still reference; the allocator
     /// withholds every entry through a [`DISCARD_PIN_GEN`] pin until then.
-    discard_pending: Mutex<alloc::vec::Vec<(u64, u64, u64)>>,
+    discard_pending: IrqSafeSpinLock<alloc::vec::Vec<(u64, u64, u64)>>,
     /// Per-member discard limits from the device topology at mount
     /// (`devid` → (`max_discard_sectors`, `discard_granularity` bytes));
     /// 0 in either slot is "not reported".
@@ -3765,11 +3772,11 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             log_gen: core::sync::atomic::AtomicU64::new(0),
             notreelog: core::sync::atomic::AtomicBool::new(false),
             discard_mode: core::sync::atomic::AtomicU8::new(0),
-            discard_pending: Mutex::new(alloc::vec::Vec::new()),
+            discard_pending: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             discard_limits: IrqSafeSpinLock::new(BTreeMap::new()),
-            discard_worker_on: core::sync::atomic::AtomicBool::new(
-                cfg!(not(feature = "kernel-test")),
-            ),
+            discard_worker_on: core::sync::atomic::AtomicBool::new(cfg!(not(
+                feature = "kernel-test"
+            ))),
             timer_started: core::sync::atomic::AtomicBool::new(false),
             commit_interval_secs: core::sync::atomic::AtomicU32::new(
                 crate::write::DEFAULT_COMMIT_INTERVAL_SECS,
@@ -5252,8 +5259,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 }
                 !release
             });
-            let queue = self.discard_mode() != crate::mount_opts::Discard::Off
-                && !released.is_empty();
+            let queue =
+                self.discard_mode() != crate::mount_opts::Discard::Off && !released.is_empty();
             if queue {
                 for &(start, len) in &released {
                     pinned.push((DISCARD_PIN_GEN, start, len));

@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::mount_opts::Discard;
-use narf_filesystem::{DirOps, FileOps};
+use narf_filesystem::{DirOps, FileOps, FsInstance};
 
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
 
@@ -70,9 +70,9 @@ fn recorded_trims() -> Vec<(u64, u64)> {
 /// Whether any recorded TRIM overlaps the LBA range
 /// `[lba_start, lba_start + lba_len)`.
 fn covers(recorded: &[(u64, u64)], lba_start: u64, lba_len: u64) -> bool {
-    recorded.iter().any(|&(start, blocks)| {
-        start < lba_start + lba_len && start + blocks > lba_start
-    })
+    recorded
+        .iter()
+        .any(|&(start, blocks)| start < lba_start + lba_len && start + blocks > lba_start)
 }
 
 /// Apply the mount default the way the mount constructor does
@@ -96,14 +96,10 @@ fn defaults_to_async_when_every_member_trims() -> Result<(), &'static str> {
     if crate::device_opts::discard_option(None, false, false).is_some() {
         return Err("a device without trim support defaulted to a discard mode");
     }
-    if crate::device_opts::discard_option(Some(Discard::Off), false, true)
-        != Some(Discard::Off)
-    {
+    if crate::device_opts::discard_option(Some(Discard::Off), false, true) != Some(Discard::Off) {
         return Err("an explicit nodiscard did not win over the default");
     }
-    if crate::device_opts::discard_option(Some(Discard::Sync), false, true)
-        != Some(Discard::Sync)
-    {
+    if crate::device_opts::discard_option(Some(Discard::Sync), false, true) != Some(Discard::Sync) {
         return Err("an explicit discard=sync did not win over the default");
     }
 
@@ -157,8 +153,7 @@ fn async_discard_trims_what_a_commit_freed() -> Result<(), &'static str> {
     let model = pattern(9000, 31);
     put(&file, &model)?;
     sync(&vol)?;
-    let (logical, len) = file_data_extent(&vol, file.ino())
-        .ok_or("the file has no data extent")?;
+    let (logical, len) = file_data_extent(&vol, file.ino()).ok_or("the file has no data extent")?;
     let physical = vol
         .map_logical_stripes(logical)
         .map_err(|_| "the extent did not map")?
@@ -166,10 +161,7 @@ fn async_discard_trims_what_a_commit_freed() -> Result<(), &'static str> {
         .next()
         .ok_or("the extent mapped nowhere")?
         .physical;
-    if !matches!(
-        poll_once(vol.root().unlink("doomed.bin")),
-        Some(Ok(()))
-    ) {
+    if !matches!(poll_once(vol.root().unlink("doomed.bin")), Some(Ok(()))) {
         return Err("unlink failed");
     }
     sync(&vol)?;
@@ -221,8 +213,7 @@ fn sync_discard_trims_at_commit() -> Result<(), &'static str> {
     let file = create(&vol.root(), "doomed.bin")?;
     put(&file, &pattern(9000, 32))?;
     sync(&vol)?;
-    let (logical, len) = file_data_extent(&vol, file.ino())
-        .ok_or("the file has no data extent")?;
+    let (logical, len) = file_data_extent(&vol, file.ino()).ok_or("the file has no data extent")?;
     let physical = vol
         .map_logical_stripes(logical)
         .map_err(|_| "the extent did not map")?
@@ -230,10 +221,7 @@ fn sync_discard_trims_at_commit() -> Result<(), &'static str> {
         .next()
         .ok_or("the extent mapped nowhere")?
         .physical;
-    if !matches!(
-        poll_once(vol.root().unlink("doomed.bin")),
-        Some(Ok(()))
-    ) {
+    if !matches!(poll_once(vol.root().unlink("doomed.bin")), Some(Ok(()))) {
         return Err("unlink failed");
     }
     sync(&vol)?;
@@ -264,10 +252,7 @@ fn discard_off_abandons_queued_trims() -> Result<(), &'static str> {
     let file = create(&vol.root(), "doomed.bin")?;
     put(&file, &pattern(9000, 33))?;
     sync(&vol)?;
-    if !matches!(
-        poll_once(vol.root().unlink("doomed.bin")),
-        Some(Ok(()))
-    ) {
+    if !matches!(poll_once(vol.root().unlink("doomed.bin")), Some(Ok(()))) {
         return Err("unlink failed");
     }
     sync(&vol)?;

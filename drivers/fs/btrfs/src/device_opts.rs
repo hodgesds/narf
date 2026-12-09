@@ -49,6 +49,17 @@ pub(crate) fn discard_option(
     }
 }
 
+/// `ssd` unless the mount said otherwise or a member rotates — Linux
+/// defaults `ssd` on non-rotational devices (`btrfs_open_one_device` /
+/// `set_device_specific_options`). An explicit `ssd`/`nossd` always wins;
+/// `None` means the mount did not name one.
+pub(crate) fn ssd_option(requested: Option<bool>, rotating: bool) -> Option<bool> {
+    match requested {
+        None if !rotating => Some(true),
+        other => other,
+    }
+}
+
 /// Apply the device-specific options to the options a mount asked for.
 pub(crate) fn apply(volume: &BtrfsVolume<SyncBlock>, options: &mut MountOptions) {
     options.ssd = ssd_option(options.ssd, rotating(volume));
