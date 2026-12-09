@@ -594,8 +594,16 @@ no `I2C_M_RECV_LEN`).
 `drm_i2c` is the vendor-neutral half: Linux adapter names
 (`amdgpu_dm_i2c_name`, `amdgpu_dm_aux_name`, `i915_gmbus_name`),
 `pci_parent`, and `register(card, bus)` / `unregister_card(card)` /
-`adapters_of(card)`. AMD DC DDC engines and DP AUX (I2C-over-AUX) channels
-are not registered yet: their owners live in the per-ASIC display stacks.
+`adapters_of(card)`. `amdgpu_dm_i2c::install_apu_hdmi` (APU display
+bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x / 3.5) as
+`AMDGPU DM i2c hw bus <N>`, where N is its index in the VBIOS display-path
+table (the DC link index). The adapter transfers through the native DDC
+owner's mutex, the same one HDMI detection, SCDC and modesets take, and
+follows `amdgpu_dm_i2c_xfer`: one command, any failure `-EIO`, and the
+function bits `I2C | SMBUS_EMUL`. Not registered: APU DP/eDP links (DMUB
+AUX pads), the `AMDGPU DM aux hw bus <N>` I2C-over-AUX adapters (DMUB AUX
+has no I2C-over-AUX request), Navi48 (its native DDC runs only
+EDID/SCDC/DDC-CI-shaped transactions) and the OEM bus.
 
 `intel_gpu_vbt` parses the VBT (`validate_vbt`, `Vbt::parse`, `children`,
 `encoders(platform)`, `use_ssc`, `panel_type`, `edp_panel`, `psr_panel`,

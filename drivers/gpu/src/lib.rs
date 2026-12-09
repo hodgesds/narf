@@ -715,6 +715,8 @@ pub(crate) mod amdgpu_apu_hdmi;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_apu_hdmi_takeover;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_dm_i2c;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_bridge;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_nbio_v7_2;
