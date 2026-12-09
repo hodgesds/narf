@@ -1216,3 +1216,133 @@ fn smoke_abi_fdio2_open_cloexec_every_path_pos() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_fdio2_open_cloexec_every_path_pos);
+
+// ── eventfd — the synchronous read/write entry ──────────────────────
+//
+// read(2) and write(2) reach an eventfd through `FileOps::read_now` /
+// `write_now`. The results must stay those of Linux `eventfd_read` /
+// `eventfd_write` (fs/eventfd.c): eight bytes each way, the summed counter,
+// EAGAIN on an empty non-blocking counter, EINVAL for a short buffer.
+
+fn smoke_abi_fdio2_eventfd_sync_entry_object() -> TestResult {
+    use narf_filesystem::{FileOps, FsError};
+    let efd = crate::io_mux::EventFd::new(0, 0);
+    if !efd.sync_io() {
+        return TestResult::Fail("an eventfd offers no synchronous entry");
+    }
+    let mut out = [0u8; 8];
+    if efd.read_now(&mut out) != Err(FsError::WouldBlock) {
+        return TestResult::Fail("reading an empty counter did not report would-block");
+    }
+    if efd.write_now(&5u64.to_le_bytes()) != Ok(8) || efd.write_now(&2u64.to_le_bytes()) != Ok(8) {
+        return TestResult::Fail("the synchronous write did not take eight bytes");
+    }
+    if efd.write_now(&[0u8; 4]) != Err(FsError::InvalidPath) {
+        return TestResult::Fail("a short synchronous write was not refused");
+    }
+    if efd.read_now(&mut out) != Ok(8) || u64::from_le_bytes(out) != 7 {
+        return TestResult::Fail("the synchronous read did not return the summed counter");
+    }
+    if efd.read_now(&mut out) != Err(FsError::WouldBlock) {
+        return TestResult::Fail("the read did not reset the counter");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi", smoke_abi_fdio2_eventfd_sync_entry_object);
+
+fn smoke_abi_fdio2_eventfd_read_write_small() -> TestResult {
+    with_setup(|| {
+        const EFD_NONBLOCK: u64 = 0o4000;
+        const EAGAIN_RET: i64 = -11;
+        const EINVAL_RET: i64 = -22;
+        let efd = match call(Syscall::Eventfd.raw(), a1(0, EFD_NONBLOCK)) {
+            Some(n) if n >= 0 => n as u64,
+            _ => return Err("eventfd did not return a fresh fd"),
+        };
+        let read = Syscall::Read.raw();
+        let write = Syscall::Write.raw();
+        let mut out = [0u8; 16];
+        if call(read, a2(efd, out.as_mut_ptr() as u64, 8)) != Some(EAGAIN_RET) {
+            return Err("reading an empty non-blocking eventfd was not EAGAIN");
+        }
+        let three = 3u64.to_le_bytes();
+        let four = 4u64.to_le_bytes();
+        if call(write, a2(efd, three.as_ptr() as u64, 8)) != Some(8)
+            || call(write, a2(efd, four.as_ptr() as u64, 8)) != Some(8)
+        {
+            return Err("an eight-byte eventfd write did not return 8");
+        }
+        if call(write, a2(efd, three.as_ptr() as u64, 4)) != Some(EINVAL_RET) {
+            return Err("a four-byte eventfd write was not EINVAL");
+        }
+        // A buffer longer than the counter still reads exactly eight bytes.
+        if call(read, a2(efd, out.as_mut_ptr() as u64, out.len() as u64)) != Some(8)
+            || out[..8] != 7u64.to_le_bytes()
+        {
+            return Err("the eventfd read did not return the summed counter");
+        }
+        if call(read, a2(efd, out.as_mut_ptr() as u64, 8)) != Some(EAGAIN_RET) {
+            return Err("the eventfd read did not reset the counter");
+        }
+        let _ = call(Syscall::Close.raw(), a0(efd));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fdio2_eventfd_read_write_small);
+
+/// Slab allocations and frees so far, on every CPU.
+fn slab_operations() -> u64 {
+    let stats = narf_memory::slab::magazine_stats();
+    stats.mag_hit_count.wrapping_add(stats.mag_miss_count)
+}
+
+/// An eight-byte eventfd write and read allocate nothing. Through
+/// `FileOps::write` and `read` each call staged the bytes in a `Vec` and
+/// boxed a future: four allocations and four frees a round.
+fn smoke_abi_fdio2_eventfd_small_io_does_not_allocate() -> TestResult {
+    with_setup(|| {
+        const EFD_NONBLOCK: u64 = 0o4000;
+        const ROUNDS: u64 = 512;
+        let probe = slab_operations();
+        drop(core::hint::black_box(alloc::boxed::Box::new(0u64)));
+        if slab_operations() == probe {
+            return Err("the slab counters did not see an allocation");
+        }
+        let efd = match call(Syscall::Eventfd.raw(), a1(0, EFD_NONBLOCK)) {
+            Some(n) if n >= 0 => n as u64,
+            _ => return Err("eventfd did not return a fresh fd"),
+        };
+        let read = Syscall::Read.raw();
+        let write = Syscall::Write.raw();
+        let one = 1u64.to_le_bytes();
+        let mut out = [0u8; 8];
+        // What the two calls cost up to the transfer: a zero-length write and
+        // read resolve the descriptor, check the range and return.
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            let _ = call(write, a2(efd, one.as_ptr() as u64, 0));
+            let _ = call(read, a2(efd, out.as_mut_ptr() as u64, 0));
+        }
+        let baseline = slab_operations().wrapping_sub(start);
+        let start = slab_operations();
+        for _ in 0..ROUNDS {
+            if call(write, a2(efd, one.as_ptr() as u64, 8)) != Some(8)
+                || call(read, a2(efd, out.as_mut_ptr() as u64, 8)) != Some(8)
+            {
+                return Err("an eight-byte eventfd write or read failed");
+            }
+        }
+        let used = slab_operations().wrapping_sub(start);
+        let _ = call(Syscall::Close.raw(), a0(efd));
+        // One stray operation a round is allowed for whatever else runs
+        // meanwhile; the staged path needs eight.
+        if used > baseline.saturating_add(ROUNDS) {
+            return Err("an eight-byte eventfd write and read allocated");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fdio2_eventfd_small_io_does_not_allocate
+);

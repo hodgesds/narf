@@ -1570,6 +1570,9 @@ pub struct ReadOptions {
 /// Per-file async op surface. Methods take `&self` because a file
 /// node may be looked up concurrently from multiple tasks; per-file
 /// state (e.g. an offset cursor) lives in the *handle*, not here.
+/// The most bytes one [`FileOps::read_now`] or [`FileOps::write_now`] moves.
+pub const SYNC_IO_MAX: usize = 64;
+
 pub trait FileOps: Send + Sync {
     /// Retained PHC identity for dynamic clock fds; ordinary files have none.
     fn hardware_clock(&self) -> Option<Arc<dyn narf_time::phc::HardwareClock>> {
@@ -1603,6 +1606,37 @@ pub trait FileOps: Send + Sync {
     /// Write `buf` at `offset`. Returns `FsError::ReadOnly` for the
     /// initramfs and the virtiofs skeleton.
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize>;
+
+    /// Whether this object takes a small read or write as a plain call:
+    /// [`Self::read_now`] and [`Self::write_now`].
+    ///
+    /// Linux file operations are synchronous calls: `eventfd_read` and
+    /// `eventfd_write` (fs/eventfd.c) move eight bytes under a spinlock and
+    /// return. [`Self::read`] and [`Self::write`] return a boxed future,
+    /// which is an allocation however short the operation, and their callers
+    /// stage the bytes in a `Vec`. An object opts in when a transfer never
+    /// waits for I/O, moves at most [`SYNC_IO_MAX`] bytes, and has nothing
+    /// the caller applies around file data: no position, no size limit, no
+    /// inode flags, no change notification. That is an anon-inode counter,
+    /// not file contents. Default: no.
+    fn sync_io(&self) -> bool {
+        false
+    }
+
+    /// Read into `buf` now. `buf` is the caller's buffer cut to at most
+    /// [`SYNC_IO_MAX`] bytes. `WouldBlock` means nothing can be read without
+    /// waiting; the caller then waits as it does for [`Self::read`]. Called
+    /// only when [`Self::sync_io`] is true.
+    fn read_now(&self, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::Unsupported)
+    }
+
+    /// Write `buf`, a whole request of at most [`SYNC_IO_MAX`] bytes, now.
+    /// The counterpart of [`Self::read_now`]; longer requests go to
+    /// [`Self::write`].
+    fn write_now(&self, _buf: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::Unsupported)
+    }
 
     /// The hardware-device LED-output write path (input devices
     /// only): validate a buffer of evdev records as a pure `EV_LED`

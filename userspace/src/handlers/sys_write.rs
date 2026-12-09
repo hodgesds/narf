@@ -45,6 +45,34 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // An object with a synchronous entry — an eventfd counter — is written
+    // from a buffer on this stack: no staging `Vec`, no boxed future. Linux
+    // `eventfd_write` (fs/eventfd.c) is the same straight call. A write that
+    // has to wait takes the path below, which parks.
+    if count <= narf_filesystem::SYNC_IO_MAX && endpoint.ops.sync_io() {
+        let mut small = [0u8; narf_filesystem::SYNC_IO_MAX];
+        // SAFETY: the user range was validated above.
+        if let Err(errno) = unsafe { copy_from_user(&mut small[..count], user_ptr) } {
+            ctx.set_return(errno_ret(errno as i64));
+            return;
+        }
+        match endpoint.ops.write_now(&small[..count]) {
+            Ok(written) => {
+                ctx.set_return(SyscallReturn::ok(written as u64));
+                return;
+            }
+            Err(narf_filesystem::FsError::WouldBlock) if !endpoint.nonblocking() => {}
+            Err(narf_filesystem::FsError::WouldBlock) => {
+                ctx.set_return(errno_ret(EAGAIN));
+                return;
+            }
+            Err(error) => {
+                ctx.set_return(errno_ret(copy_fs_errno(error)));
+                return;
+            }
+        }
+    }
+
     // Preserve AF_PACKET's packet_snd errnos and datagram atomicity instead
     // of translating them through the narrower FileOps error enum/chunk loop.
     if let Some(packet) = crate::socket::packet::packet_socket_of(endpoint.ops.as_ref()) {

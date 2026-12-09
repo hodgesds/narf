@@ -1070,6 +1070,12 @@ I/O-waiter registry; it now does so only while a task is parked on that
 registry (`handlers::io_waiters_registered`). A task that registers later
 re-checks its descriptors after registering, under the lock the sender
 published under, so it cannot miss the data.
+`read(2)` and `write(2)` on an object with a synchronous entry
+(`FileOps::sync_io`, the eventfd) call `read_now` / `write_now` with a
+buffer on the handler's stack: no staging allocation and no boxed future.
+The results are those of the generic path; the file position is not used
+and stays where it was (Linux `eventfd_read` / `eventfd_write` leave
+`f_pos` alone). A call that would have to wait takes the generic path.
 Native `read(2)`, `write(2)`, `readv(2)`, and `writev(2)` resolve the
 descriptor and required access mode before user-range or iovec import,
 including zero-length operations. Scalar buffers and every imported iovec are

@@ -84,95 +84,103 @@ impl FileOps for EventFd {
     }
 
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            if buf.len() < 8 {
-                return Err(FsError::InvalidPath);
-            }
-            let (v, _was_saturated) = if self.semaphore {
-                let mut cur = self.counter.load(Ordering::Acquire);
-                loop {
-                    if cur == 0 {
-                        // Linux fs/eventfd.c::eventfd_read — a zero counter is
-                        // -EAGAIN, never 0. Ok(0) here would read as EOF to any
-                        // consumer that did not also consult an opt-in.
-                        return Err(FsError::WouldBlock);
-                    }
-                    match self.counter.compare_exchange_weak(
-                        cur,
-                        cur - 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break (1, cur >= u64::MAX - 1),
-                        Err(observed) => cur = observed,
-                    }
-                }
-            } else {
-                let cur = self.counter.swap(0, Ordering::AcqRel);
-                if cur == 0 {
-                    return Err(FsError::WouldBlock);
-                }
-                (cur, cur >= u64::MAX - 1)
-            };
-            // A read does not create a new writable edge unless the counter
-            // was saturated; that false→true transition is handled by `set`.
-            self.sync_readiness(POLL_OUT, false);
-            buf[..8].copy_from_slice(&v.to_le_bytes());
-            Ok(8)
-        })
+        Box::pin(async move { self.read_now(buf) })
     }
 
-    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move {
-            if buf.len() < 8 {
-                return Err(FsError::InvalidPath);
-            }
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&buf[..8]);
-            let add = u64::from_le_bytes(bytes);
-            // u64::MAX is the eventfd "overflow" sentinel; reject.
-            if add == u64::MAX {
-                return Err(FsError::InvalidPath);
-            }
+    /// Linux `eventfd_read` and `eventfd_write` are plain calls; so are
+    /// these, and `read(2)`/`write(2)` reach them without a future.
+    fn sync_io(&self) -> bool {
+        true
+    }
+
+    fn read_now(&self, buf: &mut [u8]) -> Result<usize, FsError> {
+        if buf.len() < 8 {
+            return Err(FsError::InvalidPath);
+        }
+        let (v, _was_saturated) = if self.semaphore {
             let mut cur = self.counter.load(Ordering::Acquire);
             loop {
-                let Some(next) = cur.checked_add(add) else {
-                    return Err(FsError::InvalidPath);
-                };
-                if next == u64::MAX {
-                    return Err(FsError::InvalidPath);
+                if cur == 0 {
+                    // Linux fs/eventfd.c::eventfd_read — a zero counter is
+                    // -EAGAIN, never 0. Ok(0) here would read as EOF to any
+                    // consumer that did not also consult an opt-in.
+                    return Err(FsError::WouldBlock);
                 }
                 match self.counter.compare_exchange_weak(
                     cur,
-                    next,
+                    cur - 1,
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
-                    Ok(_) => break,
+                    Ok(_) => break (1, cur >= u64::MAX - 1),
                     Err(observed) => cur = observed,
                 }
             }
-            // Wake tasks parked in poll/epoll on THIS eventfd via its durable
-            // readiness cell — a TARGETED wake of just this fd's waiters.
-            // `sync_readiness` sets POLL_IN and fires the cell's wait-queue, which
-            // wakes every poll/epoll waiter armed on it (both arm the cell:
-            // poll via `arm_readiness_cells`, epoll via `arm_readiness_persistent`),
-            // including a glib `g_poll`/ppoll worker on its wakeup eventfd. The
-            // former `narf_net::readiness::notify(0)` here was a wake-ALL broadcast
-            // (an eventfd carries no TCB owner key) kept "belt-and-suspenders"
-            // during the durable-readiness migration — but glib clients write
-            // their wakeup eventfd thousands of times/sec, so each write woke
-            // EVERY parked io-waiter system-wide (a thundering herd: unrelated
-            // system daemons observed woken 60k+ times, an IPI/HLT storm that
-            // starves the actual producer). The cell wake above is the correct
-            // targeted path now that poll+epoll both arm cells, so the broadcast
-            // is dropped.
-            // A write to an already-readable counter is a same-level event and
-            // needs an explicit notify. Empty→readable is a rising edge already
-            // woken exactly once by `set`.
-            self.sync_readiness(POLL_IN, cur != 0);
-            Ok(8)
-        })
+        } else {
+            let cur = self.counter.swap(0, Ordering::AcqRel);
+            if cur == 0 {
+                return Err(FsError::WouldBlock);
+            }
+            (cur, cur >= u64::MAX - 1)
+        };
+        // A read does not create a new writable edge unless the counter
+        // was saturated; that false→true transition is handled by `set`.
+        self.sync_readiness(POLL_OUT, false);
+        buf[..8].copy_from_slice(&v.to_le_bytes());
+        Ok(8)
+    }
+
+    fn write<'a>(&'a self, _offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move { self.write_now(buf) })
+    }
+
+    fn write_now(&self, buf: &[u8]) -> Result<usize, FsError> {
+        if buf.len() < 8 {
+            return Err(FsError::InvalidPath);
+        }
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&buf[..8]);
+        let add = u64::from_le_bytes(bytes);
+        // u64::MAX is the eventfd "overflow" sentinel; reject.
+        if add == u64::MAX {
+            return Err(FsError::InvalidPath);
+        }
+        let mut cur = self.counter.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(add) else {
+                return Err(FsError::InvalidPath);
+            };
+            if next == u64::MAX {
+                return Err(FsError::InvalidPath);
+            }
+            match self
+                .counter
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+        // Wake tasks parked in poll/epoll on THIS eventfd via its durable
+        // readiness cell — a TARGETED wake of just this fd's waiters.
+        // `sync_readiness` sets POLL_IN and fires the cell's wait-queue, which
+        // wakes every poll/epoll waiter armed on it (both arm the cell:
+        // poll via `arm_readiness_cells`, epoll via `arm_readiness_persistent`),
+        // including a glib `g_poll`/ppoll worker on its wakeup eventfd. The
+        // former `narf_net::readiness::notify(0)` here was a wake-ALL broadcast
+        // (an eventfd carries no TCB owner key) kept "belt-and-suspenders"
+        // during the durable-readiness migration — but glib clients write
+        // their wakeup eventfd thousands of times/sec, so each write woke
+        // EVERY parked io-waiter system-wide (a thundering herd: unrelated
+        // system daemons observed woken 60k+ times, an IPI/HLT storm that
+        // starves the actual producer). The cell wake above is the correct
+        // targeted path now that poll+epoll both arm cells, so the broadcast
+        // is dropped.
+        // A write to an already-readable counter is a same-level event and
+        // needs an explicit notify. Empty→readable is a rising edge already
+        // woken exactly once by `set`.
+        self.sync_readiness(POLL_IN, cur != 0);
+        Ok(8)
     }
 
     fn stat(&self) -> Stat {

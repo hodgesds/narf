@@ -238,6 +238,37 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
         return;
     }
 
+    // An object with a synchronous entry — an eventfd counter — is read into
+    // a buffer on this stack: no staging `Vec`, no boxed future. Linux
+    // `eventfd_read` (fs/eventfd.c) is the same straight call. A read that
+    // has to wait takes the path below, which parks.
+    if endpoint.ops.sync_io() {
+        let mut small = [0u8; narf_filesystem::SYNC_IO_MAX];
+        let want = core::cmp::min(count, small.len());
+        match endpoint.ops.read_now(&mut small[..want]) {
+            Ok(read) => {
+                let read = read.min(want);
+                // SAFETY: the user range was validated above.
+                if let Err(errno) = unsafe { copy_to_user(user_ptr, &small[..read]) } {
+                    ctx.set_return(errno_ret(errno as i64));
+                } else {
+                    ctx.set_return(SyscallReturn::ok(read as u64));
+                }
+                return;
+            }
+            Err(narf_filesystem::FsError::WouldBlock)
+                if !endpoint.read_options().nonblocking => {}
+            Err(narf_filesystem::FsError::WouldBlock) => {
+                ctx.set_return(errno_ret(EAGAIN));
+                return;
+            }
+            Err(error) => {
+                ctx.set_return(errno_ret(copy_fs_errno(error)));
+                return;
+            }
+        }
+    }
+
     // AF_PACKET's read path can return protocol-specific errnos such as a
     // pending ENETDOWN. FileOps::read has no errno-preserving error carrier,
     // so run packet_recvmsg directly, as sock_read_iter does in Linux.

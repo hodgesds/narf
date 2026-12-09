@@ -833,6 +833,9 @@ pub trait DirOps {
 pub struct ReadOptions { pub nonblocking: bool } // Default: false
 pub trait FileOps {
     fn read_with_options<'a>(&'a self, offset: u64, buf: &'a mut [u8], options: ReadOptions) -> FsFuture<'a, usize>;
+    fn sync_io(&self) -> bool;                                    // default false
+    fn read_now(&self, buf: &mut [u8]) -> Result<usize, FsError>; // only when sync_io()
+    fn write_now(&self, buf: &[u8]) -> Result<usize, FsError>;    // only when sync_io()
     fn ioctl_user(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> FsFuture<'_, u64>;
     fn has_flush(&self) -> bool;
     fn anon_name(&self) -> Option<&'static str>; // anon_inodefs name, e.g. "[eventfd]"
@@ -1215,6 +1218,20 @@ synchronous, allocation-free, no-await relocation contract is unchanged.
 `DmaResv::generation` counts fence additions without allocating or
 sampling driver fences, so a caller that saw no unsignalled fence can later
 prove none was added.
+
+`FileOps::sync_io()` marks an object whose small reads and writes are plain
+calls, as every Linux `file_operations` entry is (`eventfd_read`,
+`eventfd_write`, fs/eventfd.c). `read(2)` and `write(2)` then call
+`read_now` / `write_now` with a buffer on the handler's stack, at most
+`SYNC_IO_MAX` (64) bytes, instead of staging the bytes in a `Vec` and
+polling the boxed future `read` / `write` return. An object may opt in only
+if a transfer never waits for I/O, never moves more than `SYNC_IO_MAX`
+bytes however long the caller's buffer is, and has nothing the VFS applies
+around file data: no position, no size limit, no inode flags, no change
+notification. `WouldBlock` from either call means the caller has to wait,
+and it then waits as it does for `read` / `write`. `read` and `write`
+remain the entry for every other caller and must give the same result.
+The eventfd is the one implementor.
 
 `FileOps::anon_name()` names an `anon_inodefs` file as Linux's
 `anon_inode_getfile(name, ...)` does (`[eventfd]`, `[timerfd]`, `[eventpoll]`,
