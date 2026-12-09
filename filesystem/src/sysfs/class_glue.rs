@@ -5,21 +5,23 @@
 // (sysfs_create_link) / fs/kernfs/symlink.c (kernfs_get_target_path).
 // Linux kernel credits: see LICENSES.md.
 
-//! A class device that has a parent device, and plain device-to-device
-//! links.
+//! Class devices placed as `device_add` places them, and plain
+//! device-to-device links.
 //!
 //! `device_add` puts a class device whose parent is not itself a class
 //! device in a directory named after the class under the parent
-//! (`get_device_parent`): `<parent>/power_supply/BAT0`. The class
-//! directory then holds a link to it, and the device links back to its
-//! parent (`device`) and its class (`subsystem`)
+//! (`get_device_parent`): `<parent>/power_supply/BAT0`. A class device
+//! without a parent goes in the class's directory under
+//! `/sys/devices/virtual`: `/sys/devices/virtual/thermal/thermal_zone0`.
+//! The class directory then holds a link to it, and the device links back
+//! to its parent (`device`, when it has one) and its class (`subsystem`)
 //! (`device_add_class_symlinks`).
 
 use alloc::string::String;
 use alloc::sync::Arc;
 
 use super::block_host::rel_link;
-use super::{class_register, get_or_create_child, Kobject};
+use super::{class_register, get_or_create_child, get_root, Kobject};
 
 /// `sysfs_create_link(kobj, target, name)`: a link in `kobj` to `target`,
 /// stored relative as kernfs stores it.
@@ -36,10 +38,30 @@ pub fn class_device_with_parent(
     class: &'static str,
     name: &str,
 ) -> Arc<Kobject> {
-    let glue = get_or_create_child(parent, class);
+    class_device_add(parent, Some(parent), class, name)
+}
+
+/// `device_add` of class device `name` of `class` without a parent:
+/// `/sys/devices/virtual/<class>/<name>/`, its `subsystem` link, and
+/// `/sys/class/<class>/<name>` pointing at it. Returns the device's
+/// directory (the existing one when called again).
+pub fn class_device_virtual(class: &'static str, name: &str) -> Arc<Kobject> {
+    let virtual_dir = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "virtual");
+    class_device_add(&virtual_dir, None, class, name)
+}
+
+fn class_device_add(
+    glue_parent: &Arc<Kobject>,
+    parent: Option<&Arc<Kobject>>,
+    class: &'static str,
+    name: &str,
+) -> Arc<Kobject> {
+    let glue = get_or_create_child(glue_parent, class);
     let node = get_or_create_child(&glue, name);
     let class_dir = class_register(class);
-    sysfs_create_link(&node, parent, "device");
+    if let Some(parent) = parent {
+        sysfs_create_link(&node, parent, "device");
+    }
     sysfs_create_link(&node, &class_dir, "subsystem");
     sysfs_create_link(&class_dir, &node, name);
     node

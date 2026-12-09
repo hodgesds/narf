@@ -77,9 +77,12 @@ supply sits under its ACPI device (`…/PNP0C0A:00/power_supply/BAT<n>`,
 (`…/ACPI0003:00/power_supply/<bid>`, `acpi_ac_probe`), each with `device`,
 `subsystem` and a `/sys/class/power_supply/<name>` link. A namespace object
 without a published ACPI device keeps a parentless class directory. Each
-ACPI thermal zone gets its `acpi-thermal` platform device, a `thermal_zone`
-link in its ACPI device (`LNXTHERM:<nn>`) and a `device` link back
-(`acpi_thermal_zone_sysfs_add`).
+ACPI thermal zone is a parentless thermal class device,
+`/sys/devices/virtual/thermal/thermal_zone<N>` linked from
+`/sys/class/thermal`, with `type` `acpitz` (`acpi_thermal_register_thermal_zone`);
+cooling devices sit beside it as `cooling_device<N>`. The zone gets its
+`acpi-thermal` platform device, a `thermal_zone` link in its ACPI device
+(`LNXTHERM:<nn>`) and a `device` link back (`acpi_thermal_zone_sysfs_add`).
 
 `power_supply_ext` ports the power_supply extension core
 (`power_supply_register_extension` / `_unregister_extension`) and the

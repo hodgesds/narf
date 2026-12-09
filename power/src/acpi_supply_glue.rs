@@ -22,9 +22,6 @@
 //! - thermal (`acpi_thermal_zone_sysfs_add`): the ACPI device links
 //!   `thermal_zone` to the zone, the zone links `device` back.
 //!
-//! LINUX-GAP: the zone directory itself stays in `/sys/class/thermal`
-//! (Linux: `/sys/devices/virtual/thermal/thermal_zone<N>` and a class link).
-//!
 //! A supply whose namespace object has no ACPI device in sysfs (no scan
 //! published it) keeps a parentless directory in `/sys/class/power_supply`.
 

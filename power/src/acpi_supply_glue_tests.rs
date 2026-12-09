@@ -130,38 +130,87 @@ fn smoke_power_acpi_supply_parents() -> TestResult {
 }
 kernel_test_in!("power/acpi_supply_glue", smoke_power_acpi_supply_parents);
 
-/// `acpi_thermal_zone_sysfs_add`: `thermal_zone` in the ACPI device,
-/// `device` in the zone; neither without an ACPI device.
+/// Undo `class_device_virtual("thermal", name)`.
+fn remove_virtual_thermal(name: &str) {
+    class_register("thermal").remove_symlink(name);
+    if let Some(glue) = dir_at("/sys/devices/virtual/thermal") {
+        glue.remove_child(name);
+    }
+}
+
+/// An ACPI zone and a cooling device are parentless thermal class
+/// devices (`/sys/devices/virtual/thermal/…`, linked from
+/// `/sys/class/thermal`); the zone's `type` is `acpitz`. With an ACPI
+/// device, `acpi_thermal_zone_sysfs_add` links `thermal_zone` in it and
+/// `device` in the zone.
 fn smoke_power_acpi_thermal_zone_links() -> TestResult {
     let class = class_register("thermal");
-    let tz = class_device_register(class.clone(), "narf_test_zone");
-    thermal_zone_links("\\_SB.NARF.NONE", &tz);
-    if tz.get_symlink("device").is_some() {
-        class.remove_child("narf_test_zone");
-        return TestResult::Fail("device link without an ACPI device");
+    crate::sysfs_bridge::register_thermal_zone_sysfs(
+        crate::acpi_thermal::ThermalZone {
+            path: String::from("\\_TZ.NRFT"),
+        },
+        97,
+    );
+    let _ = crate::sysfs_bridge::register_cooling_device_sysfs(
+        crate::sysfs_bridge::CoolingDeviceNode::new("Fan", 7),
+        97,
+    );
+    let r = (|| {
+        let tz = dir_at("/sys/devices/virtual/thermal/thermal_zone97")
+            .ok_or("zone not under /sys/devices/virtual/thermal")?;
+        check(
+            tz.attr_show("type").as_deref() == Some("acpitz\n"),
+            "ACPI zone type is not acpitz",
+        )?;
+        check(
+            class.get_symlink("thermal_zone97").as_deref()
+                == Some("../../devices/virtual/thermal/thermal_zone97")
+                && tz.get_symlink("subsystem").as_deref() == Some("../../../../class/thermal"),
+            "zone class / subsystem links",
+        )?;
+        check(
+            tz.get_symlink("device").is_none(),
+            "device link without an ACPI device",
+        )?;
+        check(
+            dir_at("/sys/devices/virtual/thermal/cooling_device97")
+                .is_some_and(|c| c.attr_show("max_state").as_deref() == Some("7\n"))
+                && class.get_symlink("cooling_device97").as_deref()
+                    == Some("../../devices/virtual/thermal/cooling_device97"),
+            "cooling device not under /sys/devices/virtual/thermal",
+        )?;
+        Ok(())
+    })();
+    remove_virtual_thermal("thermal_zone97");
+    remove_virtual_thermal("cooling_device97");
+    if let Err(e) = r {
+        return TestResult::Fail(e);
     }
     let Some((name, handle)) = free_acpi_device() else {
-        class.remove_child("narf_test_zone");
         return TestResult::Pass;
     };
+    let tz = narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", "narf_test_zone");
     thermal_zone_links(&handle, &tz);
     let adev = acpi_device_kobj(&handle);
     let pdev = acpi_primary_physical_node(&handle);
     let r = (|| {
         let adev = adev.as_ref().ok_or("scanned device has no directory")?;
         let apath = adev.path();
-        let depth = apath.split('/').filter(|c| !c.is_empty()).count() - 1;
+        let depth = apath.split('/').filter(|c| !c.is_empty()).count() - 2;
         check(
             adev.get_symlink("thermal_zone")
                 == Some(format!(
-                    "{}class/thermal/narf_test_zone",
+                    "{}virtual/thermal/narf_test_zone",
                     "../".repeat(depth)
                 )),
             "thermal_zone link in the ACPI device",
         )?;
         check(
             tz.get_symlink("device")
-                == Some(format!("../../../{}", apath.trim_start_matches("/sys/"))),
+                == Some(format!(
+                    "../../../{}",
+                    apath.trim_start_matches("/sys/devices/")
+                )),
             "device link in the zone",
         )?;
         check(
@@ -179,7 +228,7 @@ fn smoke_power_acpi_thermal_zone_links() -> TestResult {
     if let Some(pdev) = &pdev {
         remove_platform_device(pdev, &name);
     }
-    class.remove_child("narf_test_zone");
+    remove_virtual_thermal("narf_test_zone");
     result(r)
 }
 kernel_test_in!(

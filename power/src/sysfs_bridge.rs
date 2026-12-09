@@ -721,31 +721,22 @@ pub fn register_ac_sysfs(adapter: AcAdapter) {
 
 // ── thermal class ─────────────────────────────────────────────────────
 
-/// Register `/sys/class/thermal/thermal_zone<n>/` for `zone`.
+/// Register `/sys/devices/virtual/thermal/thermal_zone<n>/` (and its
+/// `/sys/class/thermal/thermal_zone<n>` link) for `zone`.
 ///
 /// Linux ref: `drivers/thermal/thermal_sysfs.c` — attrs registered via
 /// `device_create_file` calls in `thermal_zone_device_register_with_trips`
 /// (thermal_core.c), exposing the callbacks described at the top of
-/// `thermal_sysfs.c`.
+/// `thermal_sysfs.c`. The zone has no parent device, so `device_register`
+/// places it under `/sys/devices/virtual/thermal`.
 pub fn register_thermal_zone_sysfs(zone: ThermalZone, index: u32) {
-    let class = class_register("thermal");
     let node_name = format!("thermal_zone{}", index);
-    let kobj = class_device_register(class, &node_name);
+    let kobj = narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", &node_name);
     crate::acpi_supply_glue::thermal_zone_links(&zone.path, &kobj);
 
-    // "type" → zone name (e.g. "TZ00")
-    // Linux ref: `thermal_sysfs.c` (no explicit line shown; `type` attr
-    //   is registered per-zone in `thermal_zone_device_register_with_trips`,
-    //   returning `tz->type`).
-    let zone_name = zone.path.clone();
-    // Extract just the last component of the AML path (e.g. "TZ00" from
-    // "\\_TZ.TZ00") to match what Linux exposes as the zone type.
-    let zone_type_str: String = zone_name
-        .rsplit('.')
-        .next()
-        .unwrap_or(&zone_name)
-        .to_string();
-    kobject_add_attr(&kobj, "type", move || format!("{}\n", zone_type_str));
+    // "type" → `tz->type`: `acpi_thermal_register_thermal_zone`
+    // (drivers/acpi/thermal.c) registers every ACPI zone as "acpitz".
+    kobject_add_attr(&kobj, "type", || "acpitz\n".to_string());
 
     // "temp" → milli-degrees Celsius, from _TMP deciKelvin.
     // Linux ref: `temp_show` at thermal_sysfs.c:36 — calls
@@ -894,17 +885,18 @@ fn register_trip_point_attrs(kobj: &narf_filesystem::sysfs::Kobject, zone: &Ther
     }
 }
 
-/// Register `/sys/class/thermal/cooling_device<n>/` for one cooling device.
+/// Register `/sys/devices/virtual/thermal/cooling_device<n>/` (and its
+/// `/sys/class/thermal/cooling_device<n>` link) for one cooling device.
 ///
 /// Linux ref: `thermal_cooling_device_register` + `thermal_sysfs.c`:
 ///   `max_state_show` (line 511), `cur_state_show/store` (lines 519/533),
-///   `type_show` (thermal_sysfs.c).
+///   `type_show` (thermal_sysfs.c). The device has no parent, so it sits
+///   under `/sys/devices/virtual/thermal`.
 ///
 /// Returns the `CoolingDeviceNode` so callers can read/write `cur_state`.
 pub fn register_cooling_device_sysfs(dev: CoolingDeviceNode, index: u32) -> CoolingDeviceNode {
-    let class = class_register("thermal");
     let node_name = format!("cooling_device{}", index);
-    let kobj = class_device_register(class, &node_name);
+    let kobj = narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", &node_name);
 
     let dev_type = dev.dev_type;
     kobject_add_attr(&kobj, "type", move || format!("{}\n", dev_type));
@@ -1071,7 +1063,7 @@ pub fn populate_power_supply_and_thermal() {
         register_ac_sysfs(ac);
     }
 
-    // Thermal zones → /sys/class/thermal/thermal_zone<n>/
+    // Thermal zones → /sys/devices/virtual/thermal/thermal_zone<n>/
     for (i, zone) in crate::acpi_thermal::enumerate().into_iter().enumerate() {
         register_thermal_zone_sysfs(zone, i as u32);
     }
@@ -1315,6 +1307,16 @@ mod tests {
     fn read_attr(kobj: &Arc<narf_filesystem::sysfs::Kobject>, attr: &str) -> Option<String> {
         kobj.attr_show(attr)
             .map(|s| s.trim_end_matches('\n').to_string())
+    }
+
+    /// `/sys/devices/virtual/thermal/<name>`, where parentless thermal
+    /// class devices live.
+    fn virtual_thermal_dir(name: &str) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+        narf_filesystem::sysfs::get_root()
+            .get_child("devices")?
+            .get_child("virtual")?
+            .get_child("thermal")?
+            .get_child(name)
     }
 
     fn battery_reading_fixture(unit: u64) -> BatteryReading {
@@ -1826,10 +1828,8 @@ mod tests {
         // Set level 3.
         *dev.cur_state.lock() = 3u64;
 
-        // Read it back via the class kobject.
-        let class = class_register("thermal");
-        // The registered kobject is "cooling_device0".
-        let kobj = match class.get_child("cooling_device0") {
+        // Read it back via the device directory.
+        let kobj = match virtual_thermal_dir("cooling_device0") {
             Some(k) => k,
             None => return TestResult::Fail("cooling_device0 not registered under thermal class"),
         };
@@ -1936,8 +1936,7 @@ mod tests {
         let dev = CoolingDeviceNode::new("Fan", 7);
         register_cooling_device_sysfs(dev, 1);
 
-        let class = class_register("thermal");
-        let kobj = match class.get_child("cooling_device1") {
+        let kobj = match virtual_thermal_dir("cooling_device1") {
             Some(k) => k,
             None => return TestResult::Fail("cooling_device1 not found"),
         };
@@ -1956,10 +1955,10 @@ mod tests {
         let class = class_register("thermal");
         let kobj = class_device_register(class, "thermal_zone0-type-test");
 
-        kobject_add_attr(&kobj, "type", || "TZ00\n".to_string());
+        kobject_add_attr(&kobj, "type", || "acpitz\n".to_string());
 
         match read_attr(&kobj, "type").as_deref() {
-            Some("TZ00") => TestResult::Pass,
+            Some("acpitz") => TestResult::Pass,
             _ => TestResult::Fail("type attr mismatch"),
         }
     }
