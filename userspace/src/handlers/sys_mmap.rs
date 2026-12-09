@@ -1041,6 +1041,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 narf_filesystem::install_mmap_truncate_hook(
                     crate::mapped_file::truncate_file_mappings,
                 );
+                // The file's page cache writes back what is stored through
+                // the mapping: a clean page is mapped read-only and its
+                // first store is reported.
+                crate::mapped_file::track_shared_writes();
                 let region = Region {
                     base: VirtAddr::new(base),
                     len,

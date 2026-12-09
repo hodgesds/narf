@@ -453,6 +453,22 @@ pub(super) fn write_protect_pages(anchor: usize, pages: &[(u64, PhysAddr)]) {
     }
 }
 
+/// The filesystem page cache's `folio_mkclean` hook
+/// (`narf_filesystem::page_cache::install_mkclean_hook`): writeback cleared
+/// the dirty flag of the folio at byte `offset` of the file `anchor`, frame
+/// `phys`, and is about to write it.
+pub(super) fn mkclean_page(anchor: usize, offset: u64, phys: u64) {
+    write_protect_pages(anchor, &[(offset, PhysAddr::new(phys))]);
+}
+
+/// Dirty tracking for writable shared file mappings: the memory crate asks
+/// this module whether a shared page's PTE may be writable and tells it of
+/// the first store to one that is not. Installed before the first region
+/// that needs it exists.
+pub(crate) fn track_shared_writes() {
+    writeback::register_shrinker();
+}
+
 /// Pages one hold of a mapper's VMA transaction may unmap. That
 /// transaction is an interrupts-off spinlock, and every zap under it ends
 /// in a cross-CPU TLB shootdown; a fault in the same address space and every
@@ -3883,6 +3899,11 @@ pub(crate) fn page_cache_stats() -> narf_filesystem::procfs::PageCacheStats {
 /// then the first store must fault and be recorded. A frame that is not a
 /// cache page is not this cache's to restrict.
 pub(crate) fn shared_page_write_enabled(phys: u64) -> bool {
+    // A folio of a filesystem's own page cache (a direct-provider mapping):
+    // that cache records its dirty state and writes it back.
+    if let Some(dirty) = narf_filesystem::page_cache::mapped_folio_write_enabled(phys) {
+        return dirty;
+    }
     let pages = SHARED_FILE_PAGES.lock();
     if let Some(page) = pages.by_phys.get(&phys) {
         return page.dirty;
@@ -3899,6 +3920,9 @@ pub(crate) fn shared_page_write_enabled(phys: u64) -> bool {
 /// writable. A batch holding the page has an image from before this store,
 /// so the page is written again after it.
 pub(crate) fn shared_page_write_fault(phys: u64) -> bool {
+    if narf_filesystem::page_cache::mapped_folio_write_fault(phys) {
+        return true;
+    }
     let mut pages = SHARED_FILE_PAGES.lock();
     if !pages.by_phys.contains_key(&phys) {
         return ghost_write_fault(&mut pages, phys);

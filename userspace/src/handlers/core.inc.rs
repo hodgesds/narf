@@ -11271,10 +11271,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
                 ctx.set_return(errno_ret(EOPNOTSUPP)); // -EOPNOTSUPP
                 return;
             }
-            // What remains is honourable as-is: RWF_DSYNC / RWF_SYNC promise
-            // the write reaches stable storage before returning, which an
-            // in-memory coherent filesystem already satisfies, and RWF_HIPRI
-            // is a scheduling hint.
+            // What remains is honoured below: RWF_DSYNC / RWF_SYNC promise
+            // the write reaches stable storage before returning
+            // (`generic_write_sync`, in `killable_wait::write`), and
+            // RWF_HIPRI is a scheduling hint.
         }
     }
 
@@ -11369,7 +11369,11 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             };
             // `generic_perform_write`: killable, see `killable_wait::write`.
             // `killable_wait::write` also tells the file's cached pages.
-            match crate::killable_wait::write(&endpoint.ops, off, &mut payload) {
+            let sync = crate::killable_wait::WriteSync::of_description(
+                endpoint.description.status_flags(),
+            )
+            .with_rwf(if v2 { a.arg5 } else { 0 });
+            match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
                     ctx.set_return(errno_ret(EINTR));

@@ -39,9 +39,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
+use narf_filesystem::writeback::dirty_throttle::balance_dirty_pages_ratelimited;
+use narf_filesystem::writeback::{self, InodeWritebackOps, WbInode, WritebackControl};
 use narf_filesystem::{
     DirEntry as VfsDirEntry, DirOps, FileFolio, FileMapping, FileOps, FileType, FsError, FsFuture,
-    FsIoctlReply, Mode, ReaddirEntry, Stat, DIR_POS_FIRST, PAGE_SIZE,
+    FsIoctlReply, Mode, ReaddirEntry, Stat, WritebackFolio, DIR_POS_FIRST, PAGE_SIZE,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -49,6 +51,11 @@ use super::dir::{for_each_entry, ftype, parse_entry};
 use super::inode::{Inode, S_IFMT};
 use super::superblock::compat;
 use super::volume::Ext2Volume;
+
+/// The most one hold of the volume's update lock copies into the page cache
+/// in `write(2)`, after which the writer is throttled against the dirty
+/// limits before it goes on: 256 pages.
+const WRITE_RUN: usize = 256 * PAGE_SIZE;
 
 #[derive(Debug, Copy, Clone)]
 pub struct Ext2NodeState {
@@ -76,6 +83,13 @@ pub struct Ext2Node<B: BlockDevice + 'static> {
     /// incarnation as well as the inode number, so a freed-and-reused inode
     /// number can never alias a still-live node's pages.
     mapping: FileMapping,
+    /// The inode's writeback state (Linux `i_state`, `dirtied_when` and its
+    /// place on the superblock's dirty-inode lists). `mapping` is built over
+    /// it, so dirtying a page dirties the inode.
+    wb: Arc<WbInode>,
+    /// On the running transaction's ordered-data list
+    /// (`Ext2Volume::ordered_add`).
+    ordered: core::sync::atomic::AtomicBool,
     /// Its last link went while this node was live (Linux: `i_nlink == 0`
     /// with references outstanding). The inode and its blocks are released
     /// when the node drops, not at unlink.
@@ -91,9 +105,11 @@ impl<B: BlockDevice + 'static> Drop for Ext2Node<B> {
         if self.orphaned.load(core::sync::atomic::Ordering::Acquire) {
             self.volume.queue_orphan(self.inode_no);
         }
-        // `evict` -> `truncate_inode_pages_final`: the in-memory inode's
-        // pages go with it.
-        self.mapping.remove_from(0);
+        // `evict` -> `inode_io_list_del` + `truncate_inode_pages_final`: the
+        // in-memory inode leaves the writeback lists and its pages go with
+        // it. A linked inode with dirty pages never gets here: writeback
+        // holds its node until they are written.
+        self.wb.evict();
     }
 }
 
@@ -101,18 +117,23 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// Build the cache's node for `inode_no`. Called by `Ext2Volume` under
     /// its icache lock; nothing else may construct a node.
     pub(crate) fn new_cached(volume: Arc<Ext2Volume<B>>, inode_no: u32, inode: Inode) -> Arc<Self> {
-        let mapping = volume.new_file_mapping(inode_no);
-        Arc::new_cyclic(|self_weak| Self {
-            inode_no,
-            self_weak: self_weak.clone(),
-            mapping,
-            orphaned: core::sync::atomic::AtomicBool::new(false),
-            state: IrqSafeSpinLock::new(Ext2NodeState {
+        Arc::new_cyclic(|self_weak: &Weak<Self>| {
+            let ops: Weak<dyn InodeWritebackOps> = self_weak.clone();
+            let wb = volume.new_wb_inode(inode_no, ops);
+            Self {
                 inode_no,
-                stat: Self::stat_from_inode(&volume, &inode),
-                inode: Some(inode),
-            }),
-            volume,
+                self_weak: self_weak.clone(),
+                mapping: FileMapping::with_host(wb.clone()),
+                wb,
+                ordered: core::sync::atomic::AtomicBool::new(false),
+                orphaned: core::sync::atomic::AtomicBool::new(false),
+                state: IrqSafeSpinLock::new(Ext2NodeState {
+                    inode_no,
+                    stat: Self::stat_from_inode(&volume, &inode),
+                    inode: Some(inode),
+                }),
+                volume,
+            }
         })
     }
 
@@ -125,6 +146,10 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     pub(crate) fn mark_orphaned(&self) {
         self.orphaned
             .store(true, core::sync::atomic::Ordering::Release);
+        // `generic_drop_inode`: with no link left the inode is evicted at
+        // its last reference, dirty pages and all, so writeback stops
+        // keeping the node.
+        self.wb.clear_nlink();
     }
 
     /// Replace the cached inode with what was just written to disk. Called
@@ -342,18 +367,19 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         Ok(len)
     }
 
-    /// `generic_perform_write`, write-through: copy each chunk into the
-    /// cached page (reading the page first when it is not resident, like
-    /// `write_begin`), then write the filesystem blocks it touched straight
-    /// from that page. Readers and mappings see the new bytes as soon as
-    /// they are in the page; the disk has them before this returns, so a
-    /// write needs no later writeback and fsync only has mapped stores to
-    /// flush. The caller holds `inode_update_lock` and persists `inode`.
+    /// `generic_perform_write`: for each chunk, `write_begin` brings the
+    /// page into the cache (reading it first when it is not resident) and
+    /// allocates the blocks under the bytes to be written
+    /// (`block_write_begin` with `ext2_get_block`), the chunk is copied into
+    /// the page, and `write_end` marks the page dirty. No file data reaches
+    /// the device here: readers and mappings see the new bytes in the page,
+    /// and writeback ([`InodeWritebackOps::writepages`]) writes them later —
+    /// the flusher, `fsync`, `sync`. Allocating in `write` means a full
+    /// filesystem fails the write (ENOSPC) rather than its writeback. The
+    /// caller holds `inode_update_lock` and persists `inode`.
     ///
     /// Returns the bytes written; a failure after some progress reports the
-    /// progress (Linux returns a short write). A page whose block write
-    /// failed keeps the new bytes and is marked dirty, so the cache never
-    /// silently reverts and writeback retries it.
+    /// progress (Linux returns a short write).
     async fn write_file(
         &self,
         inode: &mut Inode,
@@ -387,18 +413,20 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
                     Err(_) => return Ok(done),
                 }
             };
-            folio.write(in_page, &src[done..done + n]);
-            let written = self
+            // Before the copy: a chunk whose blocks cannot be allocated
+            // leaves the page as it was.
+            let allocated = self
                 .volume
-                .write_file_page(inode_no, inode, page, &folio, in_page, in_page + n, true)
+                .alloc_file_page_blocks(inode_no, inode, page, in_page, in_page + n)
                 .await;
-            if let Err(error) = written {
-                self.mapping.mark_dirty(page);
+            if let Err(error) = allocated {
                 if done == 0 {
                     return Err(error);
                 }
                 return Ok(done);
             }
+            folio.write(in_page, &src[done..done + n]);
+            self.mapping.mark_dirty(page);
             done += n;
             let end = pos + n as u64;
             if end > inode.size {
@@ -469,6 +497,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let Some(end) = clip(inode.size) else {
             return Ok(());
         };
+        self.write_back_dirty_locked(first_page, end_page).await?;
         self.mapping.remove_range(first_page, end_page);
         let result = self.punch_blocks(inode_no, &mut inode, offset, end).await;
         // `file_modified`, whether or not the punch got all the way.
@@ -510,6 +539,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         } else {
             None
         };
+        self.write_back_dirty_locked(first_page, end_page).await?;
         self.mapping.remove_range(first_page, end_page);
         let result = self
             .zero_range_blocks(inode_no, &mut inode, offset, end, bs)
@@ -607,6 +637,7 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let _update = self.volume.lock_inode_updates().await;
         let mut inode = self.volume.read_inode(inode_no).await?;
         let new_size = validate(&self.volume, &inode)?;
+        self.write_back_dirty_locked(start_page, u64::MAX).await?;
         self.mapping.remove_from(start_page);
         let (first, blocks) = (offset / bs, len / bs);
         let result = if insert {
@@ -693,44 +724,162 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
             .await
     }
 
-    /// Write the dirty pages in `[first_page, end_page)` to disk (Linux
-    /// `filemap_write_and_wait_range` over `->writepages`): every block of
-    /// each page inside EOF, allocating holes, then persist the inode if
-    /// that allocated anything. A page whose write fails is re-marked dirty
-    /// and the error is returned.
+    /// Write the dirty pages in `[first_page, end_page)` to disk and wait for
+    /// them (Linux `filemap_write_and_wait_range`). A page whose write fails
+    /// is left clean with the error recorded on the mapping, and the error
+    /// is returned.
     pub(crate) async fn write_back_dirty(
         &self,
         first_page: u64,
         end_page: u64,
     ) -> Result<(), FsError> {
-        let _update = self.volume.lock_inode_updates().await;
-        let dirty = self.mapping.take_dirty(first_page, end_page);
-        if dirty.is_empty() {
+        let Some((start, end)) = Self::page_range_bytes(first_page, end_page) else {
             return Ok(());
+        };
+        writeback::filemap_write_and_wait_range(&self.wb, start, end).await
+    }
+
+    /// [`Self::write_back_dirty`] for a caller that holds
+    /// `inode_update_lock`: what was dirtied between an unlocked writeback
+    /// and taking the lock is written before the pages under it are dropped
+    /// (Linux holds `i_rwsem` across both). Nothing is under writeback while
+    /// the lock is held, so there is nothing to wait for.
+    async fn write_back_dirty_locked(&self, first_page: u64, end_page: u64) -> Result<(), FsError> {
+        let Some((start, end)) = Self::page_range_bytes(first_page, end_page) else {
+            return Ok(());
+        };
+        let mut wbc = WritebackControl::sync_range(start, end);
+        let written = self.writepages_locked(&mut wbc).await;
+        written.and(self.wb.check_errors())
+    }
+
+    /// Pages `[first_page, end_page)` as an inclusive byte range.
+    fn page_range_bytes(first_page: u64, end_page: u64) -> Option<(u64, u64)> {
+        if end_page <= first_page {
+            return None;
         }
+        let page = PAGE_SIZE as u64;
+        let start = first_page.checked_mul(page)?;
+        let end = end_page
+            .checked_mul(page)
+            .map_or(u64::MAX, |bytes| bytes - 1);
+        Some((start, end))
+    }
+
+    /// `ext4_jbd2_inode_add_write`: blocks were allocated under data this
+    /// inode only has in its page cache. On a journaled volume the running
+    /// transaction now references them, so the data must reach the device
+    /// before it commits.
+    fn queue_ordered(&self) {
+        use core::sync::atomic::Ordering;
+        if self.volume.journaling() && !self.ordered.swap(true, Ordering::AcqRel) {
+            self.volume.ordered_add(self.self_weak.clone());
+        }
+    }
+
+    /// The commit's half of `data=ordered`: write every dirty page of this
+    /// inode. The caller (the commit) holds `inode_update_lock`.
+    pub(crate) async fn write_ordered_data(&self) {
+        self.ordered
+            .store(false, core::sync::atomic::Ordering::Release);
+        let mut wbc = WritebackControl::sync_range(0, u64::MAX);
+        // A failed page is recorded on the mapping for `fsync` to report.
+        let _ = self.writepages_locked(&mut wbc).await;
+    }
+
+    /// `->writepages` with `inode_update_lock` held by the caller.
+    async fn writepages_locked(&self, wbc: &mut WritebackControl) -> Result<(), FsError> {
+        let mut iter = self.mapping.writeback_iter();
+        let mut error = Ok(());
+        while let Some(folio) = iter.next(wbc, &mut error).await {
+            error = self.write_folio(&folio).await;
+            folio.end(error);
+        }
+        error
+    }
+
+    /// `->writepage` for one folio under writeback (`ext2_writepages` →
+    /// `mpage_writepages` → `ext2_get_block`): every block of each page
+    /// inside EOF goes to the device from the folio, then the inode is
+    /// persisted if that allocated anything. Blocks under bytes `write(2)`
+    /// put there were allocated by the write; a hole is allocated here only
+    /// under a folio a user mapping may have stored into, whose write fault
+    /// cannot allocate (Linux `block_page_mkwrite`). The caller holds
+    /// `inode_update_lock`.
+    async fn write_folio(&self, folio: &WritebackFolio) -> Result<(), FsError> {
         let inode_no = self.inode_no;
         let mut inode = self.volume.read_inode(inode_no).await?;
         let before = (inode.blocks, inode.block);
         let size = inode.size;
         let mut result = Ok(());
-        for folio in &dirty {
-            let page_start = folio.page() * PAGE_SIZE as u64;
+        for index in 0..folio.pages() {
+            let page = folio.page() + index as u64;
+            let page_start = page * PAGE_SIZE as u64;
             if page_start >= size {
-                continue; // wholly past EOF: nothing of it is file data
+                break; // wholly past EOF: nothing of it is file data
             }
             let hi = (size - page_start).min(PAGE_SIZE as u64) as usize;
-            if let Err(error) = self
+            result = self
                 .volume
-                .write_file_page(inode_no, &mut inode, folio.page(), folio, 0, hi, true)
-                .await
-            {
-                self.mapping.mark_dirty(folio.page());
-                result = Err(error);
+                .write_file_page(
+                    inode_no,
+                    &mut inode,
+                    page,
+                    &folio.folio(index),
+                    0,
+                    hi,
+                    folio.mapped(),
+                )
+                .await;
+            if result.is_err() {
+                break;
             }
         }
         if (inode.blocks, inode.block) != before {
-            self.volume.write_inode(inode_no, &inode).await?;
+            result = result.and(self.volume.write_inode(inode_no, &inode).await);
         }
+        result
+    }
+
+    /// One run of `write(2)`: see [`FileOps::write`].
+    async fn write_run(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        let _update = self.volume.lock_inode_updates().await;
+        // The data is only cached here; a volume that writes nothing must
+        // refuse it now, not when writeback finds it cannot write.
+        if self.volume.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        // Mutations start from the current on-disk inode.
+        let inode_no = self.state.lock().inode_no;
+        let mut inode = self.volume.read_inode(inode_no).await?;
+        if inode.is_dir() || inode.is_socket() {
+            return Err(FsError::InvalidPath);
+        }
+        let before = inode;
+        let result = self.write_file(&mut inode, offset, buf).await;
+        // The inode is written when the write changed it: a larger size, or
+        // blocks allocated — also by a chunk that then failed, whose block
+        // the inode must count, or e2fsck finds a block nothing owns or an
+        // `i_blocks` that is short. A write inside the file over blocks it
+        // already has changes nothing on disk until writeback.
+        let allocated = inode.blocks != before.blocks || inode.block != before.block;
+        let changed = allocated || inode.size != before.size;
+        if allocated {
+            self.queue_ordered();
+        }
+        let persisted = if changed {
+            self.volume.write_inode(inode_no, &inode).await
+        } else {
+            Ok(())
+        };
+        if persisted.is_err() || (result.is_err() && changed) {
+            // The cached inode ran ahead of the disk while the write was
+            // in progress; put it back to what the disk holds.
+            if let Ok(on_disk) = self.volume.read_inode(inode_no).await {
+                self.set_cached_inode(on_disk);
+            }
+        }
+        persisted?;
         result
     }
 
@@ -817,6 +966,31 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     }
 }
 
+impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
+    /// `ext2_writepages` / `ext4_writepages`: write the dirty folios `wbc`
+    /// asks for. Each folio is written under one hold of the volume's update
+    /// lock, taken before the folio leaves the dirty state: the lock is what
+    /// keeps the inode's block map still while it is read (and, under a
+    /// mapped folio, grown), and with it held nothing of this volume is
+    /// under writeback — so truncate, hole punching and the journal's
+    /// commit, which all hold it, never see a folio whose write is in
+    /// flight. Releasing it between folios lets writers in.
+    fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let mut iter = self.mapping.writeback_iter();
+            let mut error = Ok(());
+            loop {
+                let _update = self.volume.lock_inode_updates().await;
+                let Some(folio) = iter.next(wbc, &mut error).await else {
+                    return error;
+                };
+                error = self.write_folio(&folio).await;
+                folio.end(error);
+            }
+        })
+    }
+}
+
 impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     /// Stored file data: no `.poll`, so `epoll_ctl` refuses it. Decided per
     /// inode — a FIFO or device node living in this filesystem dispatches
@@ -855,46 +1029,53 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
         })
     }
 
+    /// `ext4_buffered_write_iter` → `generic_perform_write`: the bytes go
+    /// into the page cache and the pages are marked dirty; writeback puts
+    /// them on the device. Linux throttles the writer once per folio
+    /// (`balance_dirty_pages_ratelimited`) with the inode locked; the lock
+    /// here is the volume's, which a sleeping writer must not hold, so a
+    /// long write is done in runs of [`WRITE_RUN`] bytes and throttled
+    /// between them.
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            let _update = self.volume.lock_inode_updates().await;
-            // Mutations start from the current on-disk inode.
-            let inode_no = self.state.lock().inode_no;
-            let mut inode = self.volume.read_inode(inode_no).await?;
-            if inode.is_dir() || inode.is_socket() {
-                return Err(FsError::InvalidPath);
-            }
-            let before = inode;
-            let result = self.write_file(&mut inode, offset, buf).await;
-            // A first page that failed after its block was allocated and
-            // mapped still changed the block map (and maybe a leaf on disk):
-            // the inode must count it, or e2fsck finds a block nothing owns
-            // or an `i_blocks` that is short.
-            let remapped = inode.blocks != before.blocks || inode.block != before.block;
-            let persisted = match &result {
-                // Nothing reached the file: leave the inode as it was.
-                Err(_) if !remapped => Ok(()),
-                _ => self.volume.write_inode(inode_no, &inode).await,
-            };
-            if persisted.is_err() || result.is_err() {
-                // The cached inode ran ahead of the disk while the write was
-                // in progress; put it back to what the disk holds.
-                if let Ok(on_disk) = self.volume.read_inode(inode_no).await {
-                    self.set_cached_inode(on_disk);
+            let mut done = 0usize;
+            loop {
+                let run = &buf[done..buf.len().min(done.saturating_add(WRITE_RUN))];
+                match self.write_run(offset + done as u64, run).await {
+                    Ok(n) => {
+                        done += n;
+                        if n != 0 {
+                            balance_dirty_pages_ratelimited(&self.wb).await;
+                        }
+                        if n < run.len() || done == buf.len() {
+                            return Ok(done);
+                        }
+                    }
+                    Err(error) if done == 0 => return Err(error),
+                    Err(_) => return Ok(done),
                 }
             }
-            persisted?;
-            result
         })
     }
 
-    fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
+    fn fsync<'a>(&'a self, data_only: bool) -> FsFuture<'a, ()> {
+        self.fsync_range(0, u64::MAX, data_only)
+    }
+
+    /// `ext4_sync_file`: write this inode's dirty pages in the range and
+    /// wait for them (`file_write_and_wait_range`), then commit the journal
+    /// and flush the device's volatile cache so data and inode are durable.
+    fn fsync_range<'a>(&'a self, start: u64, end: u64, _data_only: bool) -> FsFuture<'a, ()> {
         Box::pin(async move {
-            // `ext4_sync_file`: write back this inode's dirty pages, then
-            // flush the device's volatile cache so the data is durable.
-            self.write_back_dirty(0, u64::MAX).await?;
+            writeback::filemap_write_and_wait_range(&self.wb, start, end).await?;
             self.volume.sync_metadata().await
         })
+    }
+
+    /// `sync_file_range(2)`: start and/or wait for writeback of the range's
+    /// pages. No metadata, no device flush.
+    fn sync_file_range<'a>(&'a self, start: u64, end: u64, flags: u32) -> FsFuture<'a, ()> {
+        Box::pin(writeback::sync_file_range(&self.wb, start, end, flags))
     }
 
     fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
@@ -948,8 +1129,10 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
     }
 
     /// `filemap_fault`: expose the same canonical folio used by read/write.
-    /// The mapping is conservatively dirty from its first fault because NARF
-    /// does not yet collect hardware PTE dirty bits for filesystem writeback.
+    /// The page is not dirtied here: its PTE is writable only while the
+    /// folio is dirty, and the first store through the mapping faults into
+    /// `page_cache::mapped_folio_write_fault`, which dirties folio and inode
+    /// (Linux `page_mkwrite`). Writeback write-protects the page again.
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
         Box::pin(async move {
             if offset % PAGE_SIZE as u64 != 0 || offset >= self.stat().size {
@@ -966,8 +1149,9 @@ impl<B: BlockDevice + 'static> FileOps for Ext2Node<B> {
                 if !folio.published() {
                     continue;
                 }
-                assert!(self.mapping.mark_dirty(page));
-                return Ok(folio.mmap_frame());
+                return Ok(self
+                    .mapping
+                    .mmap_frame(&folio, self.mmap_backing_identity()));
             }
         })
     }

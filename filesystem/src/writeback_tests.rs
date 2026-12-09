@@ -3,3 +3,874 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Kernel smokes for background writeback (`crate::writeback`).
+//!
+//! A small filesystem stands in for a real one: each inode's node buffers
+//! `write` in a [`FileMapping`] built over its [`WbInode`] and implements
+//! `->writepages` with the canonical [`FileMapping::writeback_iter`] loop
+//! onto a "disk" that counts what reaches it. The tests then check what
+//! Linux promises: `write` does no device I/O; the flusher writes an inode
+//! once it is older than `dirty_expire_centisecs`, when dirty memory passes
+//! the background threshold, and when reclaim or `sync` asks; a dirtier over
+//! the dirty limit sleeps; `fsync`, `sync` and unmount leave nothing behind;
+//! and the `/proc/sys/vm` knobs decide all of it.
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::future::Future;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::task::{Context, Poll, Waker};
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_time::timer::HZ;
+
+use crate::page_cache::{self, FileFolio, FileMapping, PageCache, WritebackFolio, PAGE_SIZE};
+use crate::writeback::dirty_throttle::{self, balance_dirty_pages_ratelimited, KnobSnapshot};
+use crate::writeback::{
+    self, BackingDevInfo, InodeWritebackOps, NodeStat, WbInode, WbReason, WbStat, WbSyncMode,
+    WritebackControl, I_DIRTY, I_DIRTY_PAGES, I_DIRTY_SYNC,
+};
+use crate::{FsError, FsFuture};
+
+const PAGE: u64 = PAGE_SIZE as u64;
+
+/// Poll `fut` once. Everything here completes in one poll unless it has to
+/// wait for a timer (a throttled dirtier).
+fn poll<F: Future>(fut: F) -> Option<F::Output> {
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
+}
+
+/// The device under the test filesystem.
+struct Disk {
+    /// The first byte of each page that was written: `(ino, page)`.
+    pages: IrqSafeSpinLock<BTreeMap<(u64, u64), u8>>,
+    /// Pages written.
+    writes: AtomicUsize,
+    /// `->write_inode` calls.
+    inode_writes: AtomicUsize,
+    /// Fail every page write with EIO.
+    fail: AtomicBool,
+}
+
+impl Disk {
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::Acquire)
+    }
+
+    fn page(&self, ino: u64, page: u64) -> Option<u8> {
+        self.pages.lock().get(&(ino, page)).copied()
+    }
+
+    fn write(&self, ino: u64, folio: &WritebackFolio) -> Result<(), FsError> {
+        if self.fail.load(Ordering::Acquire) {
+            return Err(FsError::Io(narf_block::BlockError::IOError));
+        }
+        for index in 0..folio.pages() {
+            let mut byte = [0u8; 1];
+            folio.folio(index).read(0, &mut byte);
+            self.pages
+                .lock()
+                .insert((ino, folio.page() + index as u64), byte[0]);
+            self.writes.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+}
+
+/// One mounted test filesystem: its writeback context, its page cache, its
+/// disk. Dropping it unmounts, and puts the dirty knobs back.
+struct Fixture {
+    bdi: Arc<BackingDevInfo>,
+    cache: Arc<PageCache>,
+    disk: Arc<Disk>,
+    knobs: KnobSnapshot,
+    /// Dirty and writeback pages in the system when the fixture was made:
+    /// thresholds are set relative to it, so other filesystems' pages do
+    /// not decide the outcome.
+    base: u64,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let knobs = dirty_throttle::__knobs_for_test();
+        dirty_throttle::__reset_current_task_throttle();
+        let bdi = BackingDevInfo::register(name);
+        let cache = Arc::new(PageCache::with_capacity(4096));
+        cache.attach_bdi(&bdi);
+        let base = writeback::node_page_state_snapshot(NodeStat::FileDirty)
+            + writeback::node_page_state_snapshot(NodeStat::Writeback);
+        Self {
+            bdi,
+            cache,
+            disk: Arc::new(Disk {
+                pages: IrqSafeSpinLock::new(BTreeMap::new()),
+                writes: AtomicUsize::new(0),
+                inode_writes: AtomicUsize::new(0),
+                fail: AtomicBool::new(false),
+            }),
+            knobs,
+            base,
+        }
+    }
+
+    /// Set the background and dirty thresholds to `background` and `dirty`
+    /// pages above what was dirty when the fixture was made.
+    fn set_limits(&self, background: u64, dirty: u64) -> bool {
+        dirty_throttle::set_dirty_background_bytes((self.base + background) * PAGE).is_ok()
+            && dirty_throttle::set_dirty_bytes((self.base + dirty) * PAGE).is_ok()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // What a failed test left dirty is let go with the superblock.
+        self.bdi.unregister();
+        dirty_throttle::__restore_knobs_for_test(self.knobs);
+        dirty_throttle::__reset_current_task_throttle();
+    }
+}
+
+/// An in-memory inode of the test filesystem.
+struct Node {
+    ino: u64,
+    mapping: FileMapping,
+    wb: Arc<WbInode>,
+    disk: Arc<Disk>,
+}
+
+impl Node {
+    fn new(fx: &Fixture, ino: u64) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let ops: Weak<dyn InodeWritebackOps> = weak.clone();
+            let wb = WbInode::new(&fx.bdi, fx.cache.clone(), 0, ino, ops);
+            Self {
+                ino,
+                mapping: FileMapping::with_host(wb.clone()),
+                wb,
+                disk: fx.disk.clone(),
+            }
+        })
+    }
+
+    /// The cached page `page`, a hole (zeros) when it was not resident.
+    fn folio(&self, page: u64) -> Option<FileFolio> {
+        poll(
+            self.mapping
+                .get_or_fill(page, |folio| async move { Ok(folio) }),
+        )?
+        .ok()
+    }
+
+    /// `write(2)` of `byte` at the start of `page`: into the page cache,
+    /// marked dirty, and nothing else.
+    fn write(&self, page: u64, byte: u8) -> bool {
+        let Some(folio) = self.folio(page) else {
+            return false;
+        };
+        folio.write(0, &[byte]);
+        self.mapping.mark_dirty(page)
+    }
+
+    fn write_pages(&self, mut pages: core::ops::Range<u64>, byte: u8) -> bool {
+        pages.all(|page| self.write(page, byte))
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.wb.evict();
+    }
+}
+
+impl InodeWritebackOps for Node {
+    fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let mut iter = self.mapping.writeback_iter();
+            let mut error = Ok(());
+            while let Some(folio) = iter.next(wbc, &mut error).await {
+                error = self.disk.write(self.ino, &folio);
+                folio.end(error);
+            }
+            error
+        })
+    }
+
+    fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
+        self.disk.inode_writes.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// `write` copies into the page cache and returns: the pages and the inode
+/// are dirty, the inode is queued for the flusher, the flusher's timer is
+/// armed — and the device saw nothing.
+fn smoke_writeback_write_does_no_device_io() -> TestResult {
+    let fx = Fixture::new("wb-test-write");
+    let node = Node::new(&fx, 1);
+    let dirtied = fx.bdi.stat_sum(WbStat::Dirtied);
+    if !node.write_pages(0..8, 0xA1) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    if fx.disk.writes() != 0 {
+        return TestResult::Fail("write reached the device");
+    }
+    if node.wb.state() & I_DIRTY_PAGES == 0 || !node.wb.__on_io_list() {
+        return TestResult::Fail("a written inode is not on the dirty list");
+    }
+    if !node.wb.mapping_tagged_dirty() || node.wb.mapping_tagged_writeback() {
+        return TestResult::Fail("the written pages are not tagged dirty");
+    }
+    if fx.bdi.stat_sum(WbStat::Reclaimable) != 8 || fx.bdi.stat_sum(WbStat::Dirtied) != dirtied + 8
+    {
+        return TestResult::Fail("the dirty pages are not accounted to the device");
+    }
+    if !fx.bdi.has_dirty_io() || !fx.bdi.flusher_pending() {
+        return TestResult::Fail("the first dirty inode did not arm the flusher");
+    }
+    // Writing the same pages again dirties nothing new.
+    if !node.write_pages(0..8, 0xA2) || fx.bdi.stat_sum(WbStat::Reclaimable) != 8 {
+        return TestResult::Fail("a redirtied page was accounted twice");
+    }
+    // The data is only in memory until something writes it back.
+    poll(writeback::sync_inodes_sb(&fx.bdi));
+    if fx.disk.writes() != 8 || fx.disk.page(1, 7) != Some(0xA2) {
+        return TestResult::Fail("sync did not write the pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_write_does_no_device_io
+);
+
+/// The periodic pass leaves an inode alone until it has been dirty for
+/// `dirty_expire_centisecs`, then writes it, takes it off the lists and
+/// lets its node go.
+fn smoke_writeback_periodic_pass_writes_expired_inodes() -> TestResult {
+    let fx = Fixture::new("wb-test-expire");
+    let node = Node::new(&fx, 1);
+    // A short writeback interval, so a backdated `last_old_flush` makes the
+    // periodic pass due however early in the boot this runs.
+    if !fx.set_limits(1 << 19, 1 << 20)
+        || dirty_throttle::set_dirty_writeback_interval(1).is_err()
+        || dirty_throttle::set_dirty_expire_interval(3000).is_err()
+    {
+        return TestResult::Fail("could not set the knobs");
+    }
+    if !node.write_pages(0..4, 0xB1) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    fx.bdi.__expire_periodic_timer();
+    if poll(fx.bdi.__flusher_pass()).is_none() || fx.disk.writes() != 0 {
+        return TestResult::Fail("the periodic pass wrote an inode that had not expired");
+    }
+    // Thirty seconds and a bit later.
+    node.wb.__age(30 * HZ + 1);
+    fx.bdi.__expire_periodic_timer();
+    if poll(fx.bdi.__flusher_pass()) != Some(4) || fx.disk.writes() != 4 {
+        return TestResult::Fail("the periodic pass did not write the expired inode");
+    }
+    if node.wb.state() & I_DIRTY != 0 || node.wb.__on_io_list() || fx.bdi.has_dirty_io() {
+        return TestResult::Fail("a written inode stayed on the dirty lists");
+    }
+    if fx.bdi.stat_sum(WbStat::Reclaimable) != 0 || fx.bdi.stat_sum(WbStat::Writeback) != 0 {
+        return TestResult::Fail("written pages are still accounted dirty");
+    }
+    if Arc::strong_count(&node) != 1 {
+        return TestResult::Fail("a clean inode still holds its node");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_periodic_pass_writes_expired_inodes
+);
+
+/// A dirtier that takes dirty memory over the background threshold starts
+/// the flusher and is not made to wait; the flusher then writes although
+/// nothing has expired.
+fn smoke_writeback_background_threshold_kicks_flusher() -> TestResult {
+    let fx = Fixture::new("wb-test-background");
+    let node = Node::new(&fx, 1);
+    // Under the threshold: the flusher has nothing to do yet.
+    // (Enough pages that the batched per-CPU counters cannot hide them.)
+    if !fx.set_limits(4096, 1 << 20) || !node.write_pages(0..512, 0xC1) {
+        return TestResult::Fail("could not set up the dirty pages");
+    }
+    if poll(fx.bdi.__flusher_pass()) != Some(0) || fx.disk.writes() != 0 {
+        return TestResult::Fail("the flusher wrote under the background threshold");
+    }
+    // Over it.
+    if !fx.set_limits(8, 1 << 20) {
+        return TestResult::Fail("could not lower dirty_background_bytes");
+    }
+    if poll(balance_dirty_pages_ratelimited(&node.wb)).is_none() {
+        return TestResult::Fail("a dirtier under the dirty limit was made to wait");
+    }
+    if !fx.bdi.flusher_pending() && fx.disk.writes() == 0 {
+        return TestResult::Fail("passing the background threshold did not start the flusher");
+    }
+    poll(fx.bdi.__flusher_pass());
+    poll(writeback::sync_inodes_sb(&fx.bdi));
+    if fx.disk.writes() != 512 {
+        return TestResult::Fail("background writeback did not write the dirty pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_background_threshold_kicks_flusher
+);
+
+/// Over the dirty limit `balance_dirty_pages` puts the dirtier to sleep
+/// (and has the flusher running); once the limit is raised the same
+/// dirtier goes straight through.
+fn smoke_writeback_dirtier_throttles_over_dirty_limit() -> TestResult {
+    let fx = Fixture::new("wb-test-throttle");
+    let node = Node::new(&fx, 1);
+    if !fx.set_limits(8, 16) || !node.write_pages(0..512, 0xD1) {
+        return TestResult::Fail("could not set up the dirty pages");
+    }
+    // One poll: a throttled dirtier is asleep on a timer.
+    if poll(balance_dirty_pages_ratelimited(&node.wb)).is_some() {
+        return TestResult::Fail("a dirtier over dirty_bytes was not throttled");
+    }
+    if fx.disk.writes() != 0 {
+        return TestResult::Fail("the throttled dirtier did the writeback itself");
+    }
+    if !fx.bdi.flusher_pending() {
+        return TestResult::Fail("the throttled dirtier did not start the flusher");
+    }
+    // The knob is live: with room again nobody waits.
+    if !fx.set_limits(1 << 19, 1 << 20) {
+        return TestResult::Fail("could not raise dirty_bytes");
+    }
+    dirty_throttle::__reset_current_task_throttle();
+    if !node.write_pages(512..576, 0xD2) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    if poll(balance_dirty_pages_ratelimited(&node.wb)).is_none() {
+        return TestResult::Fail("a dirtier under the raised limit was throttled");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_dirtier_throttles_over_dirty_limit
+);
+
+/// `fsync` over a range (`filemap_write_and_wait_range`) writes exactly the
+/// dirty pages of the range and leaves the rest dirty.
+fn smoke_writeback_fsync_range_writes_and_waits() -> TestResult {
+    let fx = Fixture::new("wb-test-fsync");
+    let node = Node::new(&fx, 7);
+    if !node.write_pages(0..8, 0xE1) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    let synced = poll(writeback::filemap_write_and_wait_range(
+        &node.wb,
+        2 * PAGE,
+        4 * PAGE - 1,
+    ));
+    if synced != Some(Ok(())) || fx.disk.writes() != 2 {
+        return TestResult::Fail("fsync of two pages did not write two pages");
+    }
+    if fx.disk.page(7, 2) != Some(0xE1) || fx.disk.page(7, 3) != Some(0xE1) {
+        return TestResult::Fail("fsync wrote the wrong pages");
+    }
+    if fx.disk.page(7, 1).is_some() || fx.disk.page(7, 4).is_some() {
+        return TestResult::Fail("fsync wrote pages outside its range");
+    }
+    if fx.bdi.stat_sum(WbStat::Reclaimable) != 6 {
+        return TestResult::Fail("pages outside the fsync range are no longer dirty");
+    }
+    let synced = poll(writeback::filemap_write_and_wait_range(
+        &node.wb,
+        0,
+        u64::MAX,
+    ));
+    if synced != Some(Ok(())) || fx.disk.writes() != 8 || node.wb.mapping_tagged_dirty() {
+        return TestResult::Fail("fsync of the file left dirty pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_fsync_range_writes_and_waits
+);
+
+/// `sync_file_range`: `WRITE` alone starts writeback of the range, the
+/// three flags together are an integrity write of it, and neither touches
+/// the inode.
+fn smoke_writeback_sync_file_range_writes_the_range() -> TestResult {
+    let fx = Fixture::new("wb-test-sfr");
+    let node = Node::new(&fx, 3);
+    if !node.write_pages(0..6, 0xE5) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    node.wb.mark_dirty(I_DIRTY_SYNC);
+    let wrote = poll(writeback::sync_file_range(
+        &node.wb,
+        0,
+        2 * PAGE - 1,
+        writeback::SYNC_FILE_RANGE_WRITE,
+    ));
+    if wrote != Some(Ok(())) || fx.disk.writes() != 2 {
+        return TestResult::Fail("SYNC_FILE_RANGE_WRITE did not write its range");
+    }
+    let all = writeback::SYNC_FILE_RANGE_WAIT_BEFORE
+        | writeback::SYNC_FILE_RANGE_WRITE
+        | writeback::SYNC_FILE_RANGE_WAIT_AFTER;
+    let wrote = poll(writeback::sync_file_range(
+        &node.wb,
+        4 * PAGE,
+        6 * PAGE - 1,
+        all,
+    ));
+    if wrote != Some(Ok(())) || fx.disk.writes() != 4 || fx.disk.page(3, 5) != Some(0xE5) {
+        return TestResult::Fail("write-and-wait did not write its range");
+    }
+    if fx.disk.inode_writes.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("sync_file_range wrote the inode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_sync_file_range_writes_the_range
+);
+
+/// `sync`/`syncfs` (`writeback_inodes_sb` + `sync_inodes_sb`) write every
+/// dirty page of every inode of the superblock and the dirty inodes
+/// themselves; `sync(2)`'s wake reaches the device's flusher first.
+fn smoke_writeback_sync_writes_every_inode() -> TestResult {
+    let fx = Fixture::new("wb-test-sync");
+    let nodes: Vec<Arc<Node>> = (1..=3).map(|ino| Node::new(&fx, ino)).collect();
+    for (index, node) in nodes.iter().enumerate() {
+        if !node.write_pages(0..5, 0xF0 + index as u8) {
+            return TestResult::Fail("could not write to the page cache");
+        }
+    }
+    // An inode dirty without a dirty page (a timestamp).
+    let attr_only = Node::new(&fx, 9);
+    attr_only.wb.mark_dirty(I_DIRTY_SYNC);
+    writeback::wakeup_flusher_threads(WbReason::Sync);
+    if !fx.bdi.flusher_pending() {
+        return TestResult::Fail("sync did not wake the device's flusher");
+    }
+    if poll(writeback::writeback_inodes_sb(&fx.bdi, WbReason::Sync)).is_none()
+        || poll(writeback::sync_inodes_sb(&fx.bdi)).is_none()
+    {
+        return TestResult::Fail("sync of an idle device had to wait");
+    }
+    if fx.disk.writes() != 15 {
+        return TestResult::Fail("sync did not write every dirty page");
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if fx.disk.page(node.ino, 4) != Some(0xF0 + index as u8) || node.wb.state() & I_DIRTY != 0
+        {
+            return TestResult::Fail("sync left an inode dirty");
+        }
+    }
+    if fx.disk.inode_writes.load(Ordering::Acquire) != 1 || attr_only.wb.state() & I_DIRTY != 0 {
+        return TestResult::Fail("sync did not write the dirty inode");
+    }
+    if fx.bdi.has_dirty_io() || fx.bdi.__listed_inodes() != 0 {
+        return TestResult::Fail("sync left inodes on the writeback lists");
+    }
+    if fx.bdi.check_errors().is_err() {
+        return TestResult::Fail("a clean sync reported a write error");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_sync_writes_every_inode
+);
+
+/// Unmount: the dirty inode outlives its last user reference (writeback
+/// holds the node), the final sync writes it, and unregistering the device
+/// leaves nothing listed and no flusher armed.
+fn smoke_writeback_unmount_persists_and_lets_go() -> TestResult {
+    let fx = Fixture::new("wb-test-umount");
+    let node = Node::new(&fx, 1);
+    if !node.write_pages(0..3, 0x11) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    // The last close.
+    let weak = Arc::downgrade(&node);
+    drop(node);
+    if weak.upgrade().is_none() {
+        return TestResult::Fail("a dirty inode was evicted with its data unwritten");
+    }
+    // `generic_shutdown_super`: sync, then the device goes.
+    poll(writeback::sync_inodes_sb(&fx.bdi));
+    if fx.disk.writes() != 3 || fx.disk.page(1, 2) != Some(0x11) {
+        return TestResult::Fail("unmount did not write the dirty pages");
+    }
+    if weak.upgrade().is_some() {
+        return TestResult::Fail("a clean inode nobody uses was kept");
+    }
+    // An inode whose writes fail stays dirty; the device going lets it go.
+    let stuck = Node::new(&fx, 2);
+    if !stuck.write_pages(0..2, 0x22) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    stuck.wb.mark_dirty(I_DIRTY_SYNC);
+    fx.bdi.unregister();
+    if fx.bdi.__listed_inodes() != 0
+        || fx.bdi.has_dirty_io()
+        || fx.bdi.flusher_pending()
+        || Arc::strong_count(&stuck) != 1
+    {
+        return TestResult::Fail("an unregistered device still holds inodes");
+    }
+    // Nothing is queued for a device that is gone.
+    let late = Node::new(&fx, 3);
+    late.wb.mark_dirty(I_DIRTY_SYNC);
+    if late.wb.__on_io_list() || fx.bdi.flusher_pending() {
+        return TestResult::Fail("an inode was queued on an unregistered device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_unmount_persists_and_lets_go
+);
+
+/// Reclaim that cannot free enough wakes the flushers
+/// (`wakeup_flusher_threads(WB_REASON_VMSCAN)`), and the pass that follows
+/// writes everything, expired or not.
+fn smoke_writeback_reclaim_wakes_flusher() -> TestResult {
+    let fx = Fixture::new("wb-test-reclaim");
+    let node = Node::new(&fx, 1);
+    if !fx.set_limits(1 << 19, 1 << 20) || !node.write_pages(0..16, 0x31) {
+        return TestResult::Fail("could not set up the dirty pages");
+    }
+    if poll(fx.bdi.__flusher_pass()) != Some(0) {
+        return TestResult::Fail("the flusher wrote with nothing asking it to");
+    }
+    // What `narf_memory::reclaim::try_to_free` calls when it falls short.
+    narf_memory::reclaim::wake_flushers();
+    if !fx.bdi.flusher_pending() {
+        return TestResult::Fail("reclaim did not wake the flusher");
+    }
+    if poll(fx.bdi.__flusher_pass()) != Some(16) || fx.disk.writes() != 16 {
+        return TestResult::Fail("the flusher did not write what reclaim asked for");
+    }
+    // Clean again, the pages are reclaim's to take.
+    if node.wb.mapping_tagged_dirty() || node.mapping.drop_clean_range(0, 16) != 16 {
+        return TestResult::Fail("written pages could not be reclaimed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_reclaim_wakes_flusher
+);
+
+/// The work item itself: asked to write, the flusher runs on the writeback
+/// workqueue with nobody calling it by hand.
+fn smoke_writeback_flusher_runs_on_workqueue() -> TestResult {
+    let fx = Fixture::new("wb-test-workqueue");
+    let node = Node::new(&fx, 1);
+    if !node.write_pages(0..16, 0x41) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    fx.bdi.start_writeback(WbReason::Sync);
+    // The flusher is a work item: run executor rounds (its worker) until it
+    // has written, as the workqueue's own tests do.
+    let end = narf_time::monotonic_ns() + 5_000_000_000;
+    while fx.disk.writes() < 16 && narf_time::monotonic_ns() < end {
+        let _ = narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+    if fx.disk.writes() != 16 {
+        return TestResult::Fail("the flusher work did not write the dirty pages");
+    }
+    poll(writeback::sync_inodes_sb(&fx.bdi));
+    if node.wb.state() & I_DIRTY != 0 {
+        return TestResult::Fail("the flusher left the inode dirty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_flusher_runs_on_workqueue
+);
+
+/// The `/proc/sys/vm` dirty knobs: ratio and bytes exclude each other, bad
+/// values are refused, the thresholds follow them, a shorter
+/// `dirty_expire_centisecs` makes the periodic pass write sooner, and
+/// `dirty_writeback_centisecs = 0` turns the periodic pass off.
+fn smoke_writeback_knobs_are_live() -> TestResult {
+    let fx = Fixture::new("wb-test-knobs");
+    if dirty_throttle::set_dirty_bytes(64 * PAGE).is_err()
+        || dirty_throttle::dirty_ratio() != 0
+        || dirty_throttle::set_dirty_background_bytes(16 * PAGE).is_err()
+        || dirty_throttle::dirty_background_ratio() != 0
+    {
+        return TestResult::Fail("setting the byte limits did not retire the ratios");
+    }
+    if dirty_throttle::global_dirty_limits() != (16, 64) {
+        return TestResult::Fail("the thresholds do not follow the byte limits");
+    }
+    if dirty_throttle::set_dirty_ratio(20).is_err()
+        || dirty_throttle::dirty_bytes() != 0
+        || dirty_throttle::set_dirty_background_ratio(10).is_err()
+        || dirty_throttle::dirty_background_bytes() != 0
+    {
+        return TestResult::Fail("setting the ratios did not retire the byte limits");
+    }
+    let (background, dirty) = dirty_throttle::global_dirty_limits();
+    if background == 0 || background >= dirty {
+        return TestResult::Fail("the ratio thresholds are not ordered");
+    }
+    if dirty_throttle::set_dirty_ratio(101).is_ok()
+        || dirty_throttle::set_dirty_bytes(PAGE).is_ok()
+        || dirty_throttle::set_dirty_background_bytes(0).is_ok()
+    {
+        return TestResult::Fail("an out-of-range limit was accepted");
+    }
+    // A freshly dirtied inode: young at the default thirty seconds, due
+    // at once when the expiry is zero.
+    let node = Node::new(&fx, 1);
+    if !fx.set_limits(1 << 19, 1 << 20)
+        || dirty_throttle::set_dirty_writeback_interval(1).is_err()
+        || dirty_throttle::set_dirty_expire_interval(3000).is_err()
+        || !node.write_pages(0..4, 0x51)
+    {
+        return TestResult::Fail("could not set up the dirty pages");
+    }
+    fx.bdi.__expire_periodic_timer();
+    if poll(fx.bdi.__flusher_pass()) != Some(0) {
+        return TestResult::Fail("an inode younger than dirty_expire_centisecs was written");
+    }
+    if dirty_throttle::set_dirty_expire_interval(0).is_err() {
+        return TestResult::Fail("could not set dirty_expire_centisecs");
+    }
+    fx.bdi.__expire_periodic_timer();
+    if poll(fx.bdi.__flusher_pass()) != Some(4) {
+        return TestResult::Fail("lowering dirty_expire_centisecs did not expire the inode");
+    }
+    // `dirty_writeback_centisecs = 0`: no periodic pass at all.
+    if dirty_throttle::set_dirty_writeback_interval(0).is_err() {
+        return TestResult::Fail("could not disable periodic writeback");
+    }
+    // The change woke the flusher; let that pass.
+    poll(fx.bdi.__flusher_pass());
+    let written = fx.disk.writes();
+    let late = Node::new(&fx, 2);
+    if !late.write_pages(0..4, 0x52) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    fx.bdi.__expire_periodic_timer();
+    if poll(fx.bdi.__flusher_pass()) != Some(0) || fx.disk.writes() != written {
+        return TestResult::Fail("periodic writeback ran with dirty_writeback_centisecs = 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/writeback", smoke_writeback_knobs_are_live);
+
+/// A memory-cleaning pass stops at `nr_to_write` and a cyclic one resumes
+/// where the last stopped; a folio redirtied while it was being written is
+/// written again.
+fn smoke_writeback_iter_honours_the_control() -> TestResult {
+    let fx = Fixture::new("wb-test-iter");
+    let node = Node::new(&fx, 1);
+    if !node.write_pages(0..8, 0x61) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    let mut wbc = WritebackControl::flush_range(0, u64::MAX);
+    wbc.range_cyclic = true;
+    wbc.nr_to_write = 3;
+    if poll(writeback::filemap_fdatawrite_wbc(&node.wb, &mut wbc)) != Some(Ok(())) {
+        return TestResult::Fail("a bounded pass failed");
+    }
+    if fx.disk.writes() != 3 || wbc.nr_to_write != 0 || fx.disk.page(1, 3).is_some() {
+        return TestResult::Fail("the pass did not stop at nr_to_write");
+    }
+    wbc.nr_to_write = 3;
+    poll(writeback::filemap_fdatawrite_wbc(&node.wb, &mut wbc));
+    if fx.disk.writes() != 6 || fx.disk.page(1, 5) != Some(0x61) || fx.disk.page(1, 6).is_some()
+    {
+        return TestResult::Fail("the cyclic pass did not resume where it stopped");
+    }
+    // A range pass writes only its range, whatever is dirty outside it.
+    let mut wbc = WritebackControl::flush_range(7 * PAGE, 8 * PAGE - 1);
+    poll(writeback::filemap_fdatawrite_wbc(&node.wb, &mut wbc));
+    if fx.disk.writes() != 7 || fx.disk.page(1, 7) != Some(0x61) || fx.disk.page(1, 6).is_some()
+    {
+        return TestResult::Fail("a range pass wrote outside its range");
+    }
+    // A write that lands while the folio is under writeback is not lost.
+    let mut wbc = WritebackControl::sync_range(0, u64::MAX);
+    if wbc.sync_mode != WbSyncMode::All {
+        return TestResult::Fail("sync_range is not an integrity pass");
+    }
+    let mut iter = node.mapping.writeback_iter();
+    let mut error = Ok(());
+    let Some(Some(folio)) = poll(iter.next(&mut wbc, &mut error)) else {
+        return TestResult::Fail("the last dirty folio was not handed out");
+    };
+    if folio.page() != 6 || !node.wb.mapping_tagged_writeback() {
+        return TestResult::Fail("the folio handed out is not under writeback");
+    }
+    if !node.write(6, 0x62) {
+        return TestResult::Fail("could not write to a folio under writeback");
+    }
+    folio.end(Ok(()));
+    if node.wb.mapping_tagged_writeback() || !node.wb.mapping_tagged_dirty() {
+        return TestResult::Fail("a folio redirtied under writeback ended clean");
+    }
+    poll(writeback::sync_inodes_sb(&fx.bdi));
+    if fx.disk.page(1, 6) != Some(0x62) {
+        return TestResult::Fail("the write made under writeback never reached the device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_iter_honours_the_control
+);
+
+/// A failed write is recorded on the mapping and on the superblock, each
+/// reported once (`fsync`, `syncfs`), and the folio is not left dirty to be
+/// retried for ever.
+fn smoke_writeback_error_is_reported_once() -> TestResult {
+    let fx = Fixture::new("wb-test-error");
+    let node = Node::new(&fx, 1);
+    if !node.write_pages(0..1, 0x71) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    fx.disk.fail.store(true, Ordering::Release);
+    poll(writeback::writeback_inodes_sb(&fx.bdi, WbReason::Sync));
+    if node.wb.mapping_tagged_dirty() || node.wb.mapping_tagged_writeback() {
+        return TestResult::Fail("a folio whose write failed stayed dirty");
+    }
+    fx.disk.fail.store(false, Ordering::Release);
+    let io = Err(FsError::Io(narf_block::BlockError::IOError));
+    if poll(writeback::filemap_write_and_wait_range(
+        &node.wb,
+        0,
+        u64::MAX,
+    )) != Some(io)
+    {
+        return TestResult::Fail("fsync did not report the background write error");
+    }
+    if poll(writeback::filemap_write_and_wait_range(
+        &node.wb,
+        0,
+        u64::MAX,
+    )) != Some(Ok(()))
+    {
+        return TestResult::Fail("the write error was reported twice");
+    }
+    if fx.bdi.check_errors() != io || fx.bdi.check_errors().is_err() {
+        return TestResult::Fail("syncfs did not report the write error exactly once");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_error_is_reported_once
+);
+
+/// Writeback keeps a dirty linked inode's node, but not an unlinked one's:
+/// that is evicted at its last reference and its pages are never written.
+fn smoke_writeback_unlinked_inode_is_not_kept() -> TestResult {
+    let fx = Fixture::new("wb-test-unlink");
+    let node = Node::new(&fx, 1);
+    if !node.write_pages(0..4, 0x81) {
+        return TestResult::Fail("could not write to the page cache");
+    }
+    if Arc::strong_count(&node) != 2 {
+        return TestResult::Fail("a dirty inode is not held for writeback");
+    }
+    node.wb.clear_nlink();
+    if Arc::strong_count(&node) != 1 {
+        return TestResult::Fail("an unlinked inode is still held for writeback");
+    }
+    drop(node);
+    if fx.bdi.__listed_inodes() != 0 || fx.bdi.stat_sum(WbStat::Reclaimable) != 0 {
+        return TestResult::Fail("an evicted inode left dirty state behind");
+    }
+    poll(writeback::sync_inodes_sb(&fx.bdi));
+    if fx.disk.writes() != 0 {
+        return TestResult::Fail("the pages of a deleted file were written");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_unlinked_inode_is_not_kept
+);
+
+/// A page handed to a shared mapping is writable only while dirty: the
+/// first store is reported and dirties page and inode (`page_mkwrite`),
+/// writeback makes the page read-only again (`folio_mkclean`), and a second
+/// store is written back too.
+fn smoke_writeback_mapped_page_dirties_on_store() -> TestResult {
+    let fx = Fixture::new("wb-test-mmap");
+    let node = Node::new(&fx, 1);
+    let Some(folio) = node.folio(0) else {
+        return TestResult::Fail("could not fill the page");
+    };
+    let phys = node.mapping.mmap_frame(&folio, 0x5eed_0000);
+    let result = (|| {
+        if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+            return Err("a clean mapped page is writable");
+        }
+        if node.wb.state() & I_DIRTY != 0 || fx.bdi.has_dirty_io() {
+            return Err("mapping a page dirtied it");
+        }
+        for byte in [0x91u8, 0x92] {
+            // The store: the write-protect fault, then the store itself.
+            if !page_cache::mapped_folio_write_fault(phys) {
+                return Err("the store to a mapped page was not taken");
+            }
+            if page_cache::mapped_folio_write_enabled(phys) != Some(true) {
+                return Err("a dirty mapped page is not writable");
+            }
+            folio.write(0, &[byte]);
+            if node.wb.state() & I_DIRTY_PAGES == 0 || !node.wb.__on_io_list() {
+                return Err("a store through a mapping did not dirty the inode");
+            }
+            let synced = poll(writeback::filemap_write_and_wait_range(
+                &node.wb,
+                0,
+                u64::MAX,
+            ));
+            if synced != Some(Ok(())) || fx.disk.page(1, 0) != Some(byte) {
+                return Err("the stored byte did not reach the device");
+            }
+            if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+                return Err("a written page is still writable through its mapping");
+            }
+        }
+        // Clean and mapped: nothing more is written.
+        poll(writeback::sync_inodes_sb(&fx.bdi));
+        if fx.disk.writes() != 2 {
+            return Err("a mapped page nobody stored to was written");
+        }
+        Ok(())
+    })();
+    page_cache::release_mapped_folio(phys);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_mapped_page_dirties_on_store
+);

@@ -2712,8 +2712,9 @@ hook re-installs the page's PTEs read-only in every address space mapping
 so no store is lost and a page written once is written back once.
 
 **Lock order.** `BackingDevInfo::list_lock` → `WbInode::i_lock` → the page
-cache lock. All are `IrqSafeSpinLock`s, never held across `.await`, a
-filesystem callback, or a wake. Nothing on the write path is shared between
+cache lock; `BackingDevInfo::work_lock` (queueing the flusher against
+`unregister`, Linux `wb->work_lock`) is taken alone. All are
+`IrqSafeSpinLock`s, never held across `.await` or a filesystem callback. Nothing on the write path is shared between
 superblocks: the bdi registry is taken only by `sync(2)`, reclaim's flusher
 wake and (un)mount. The mapped-folio registry lock is taken alone.
 

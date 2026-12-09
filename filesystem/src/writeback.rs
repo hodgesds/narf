@@ -57,8 +57,10 @@
 //! # Locks
 //!
 //! Order: `BackingDevInfo::list_lock` → `WbInode::i_lock` → the page cache's
-//! lock. All three are [`IrqSafeSpinLock`]s and none is held across an
-//! `.await` or while a filesystem callback runs. There is no lock shared
+//! lock. `BackingDevInfo::work_lock` nests inside nothing: it is taken alone
+//! around queueing the flusher (Linux `wb->work_lock`). All are
+//! [`IrqSafeSpinLock`]s and none is held across an `.await` or while a
+//! filesystem callback runs. There is no lock shared
 //! between superblocks on the write path: dirtying a folio takes the page
 //! cache lock of its superblock, and the first dirtying of a clean inode
 //! takes that superblock's `list_lock`. The global registry ([`BDI_LIST`])
@@ -728,6 +730,9 @@ pub struct BackingDevInfo {
     list_lock: IrqSafeSpinLock<WbLists>,
     /// `wb->dwork`: the flusher.
     dwork: DelayedWork,
+    /// `wb->work_lock`: queueing the flusher against `unregister`, so
+    /// nothing queues `dwork` once the device is no longer registered.
+    work_lock: IrqSafeSpinLock<()>,
     /// Whether `dwork` was ever queued, so an unused device is torn down
     /// without waiting for a flusher that never ran.
     dwork_used: AtomicBool,
@@ -791,14 +796,6 @@ pub fn bdi_wq() -> &'static Workqueue {
     }
 }
 
-/// Forget `bdi_wq` after the test harness dropped the worker pools
-/// (`narf_scheduler::workqueue::__reset_for_test`); the next use allocates a
-/// fresh one.
-#[doc(hidden)]
-pub fn __reset_bdi_wq_for_test() {
-    BDI_WQ.store(core::ptr::null_mut(), Ordering::Release);
-}
-
 impl BackingDevInfo {
     /// `bdi_alloc` + `bdi_register`: a writeback context for one superblock.
     /// `name` labels it (the device name). Attach it to the superblock's
@@ -817,6 +814,7 @@ impl BackingDevInfo {
                 seq: 0,
             }),
             dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
+            work_lock: IrqSafeSpinLock::new(()),
             dwork_used: AtomicBool::new(false),
             stats: PerCpuCounters::new(),
             completions: dirty_throttle::FpropLocal::new(),
@@ -852,8 +850,12 @@ impl BackingDevInfo {
     /// (the unmount synced first; what is left belongs to a filesystem that
     /// shut down on an error). Idempotent.
     pub fn unregister(self: &Arc<Self>) {
-        if self.state.fetch_and(!WB_REGISTERED, Ordering::AcqRel) & WB_REGISTERED == 0 {
-            return;
+        {
+            // Make sure nobody queues the flusher from here on.
+            let _work = self.work_lock.lock();
+            if self.state.fetch_and(!WB_REGISTERED, Ordering::AcqRel) & WB_REGISTERED == 0 {
+                return;
+            }
         }
         BDI_LIST.lock().retain(|bdi| !Arc::ptr_eq(bdi, self));
         let mut pins: Vec<Option<HostPin>> = Vec::new();
@@ -875,9 +877,12 @@ impl BackingDevInfo {
         drop(pins);
         drop(orphans);
         if self.dwork_used.load(Ordering::Acquire) {
-            // The flusher may be queued or running; it borrows `dwork`
-            // inside this allocation. Keep the allocation until it is
-            // neither (`cancel_delayed_work_sync` in `wb_shutdown`).
+            // Disarm the flusher's timer and take it off the queue now;
+            // nothing re-arms it for an unregistered device.
+            let _ = workqueue::cancel_delayed_work(&self.dwork);
+            // A pass that is running still borrows `dwork` inside this
+            // allocation: keep the allocation until it has returned
+            // (`cancel_delayed_work_sync` in `wb_shutdown`).
             let this = self.clone();
             narf_scheduler::spawn(async move {
                 let _ = workqueue::cancel_delayed_work_sync(&this.dwork).await;
@@ -1137,13 +1142,15 @@ impl BackingDevInfo {
 
     /// `wb_wakeup`: run the flusher now.
     fn wakeup(&self) {
+        let _work = self.work_lock.lock();
         if !self.registered() {
             return;
         }
         self.dwork_used.store(true, Ordering::Release);
         // SAFETY: `dwork` lives in this allocation, which `BDI_LIST` holds
         // while the device is registered and `unregister` keeps until the
-        // work is neither pending nor running.
+        // work is neither pending nor running; `work_lock` keeps this from
+        // queueing it after `unregister` looked.
         unsafe { workqueue::mod_delayed_work(bdi_wq(), &self.dwork, 0) };
     }
 
@@ -1151,6 +1158,7 @@ impl BackingDevInfo {
     /// unless it is due sooner.
     fn wakeup_delayed(&self) {
         let interval = dirty_throttle::dirty_writeback_interval();
+        let _work = self.work_lock.lock();
         if !self.registered() || interval == 0 {
             return;
         }
@@ -1237,6 +1245,76 @@ fn writeback_chunk_size(wb: &BackingDevInfo, work: &WbWork) -> i64 {
     pages - pages % MIN_WRITEBACK_PAGES
 }
 
+/// `I_SYNC` on an inode, set by whoever made the guard: writeback of the
+/// inode is running. A pass that finishes requeues the inode itself and
+/// calls [`Self::complete`]. A pass whose future is dropped half-way leaves
+/// through `Drop`: the inode goes back to `b_dirty` (or off the lists, if
+/// it is clean) and `I_SYNC` is cleared, so nobody waits for ever on
+/// writeback nothing is running. Linux has no such exit — a kernel thread
+/// in `writeback_single_inode` always returns from it.
+struct SyncGuard<'a> {
+    inode: &'a Arc<WbInode>,
+    armed: bool,
+}
+
+impl<'a> SyncGuard<'a> {
+    fn new(inode: &'a Arc<WbInode>) -> Self {
+        Self { inode, armed: true }
+    }
+
+    /// `inode_sync_complete`, by a pass that requeued the inode under the
+    /// locks `st` was taken with. Returns the waiters to wake once they are
+    /// released.
+    fn complete(mut self, st: &mut InodeLocked) -> Vec<Waker> {
+        self.armed = false;
+        self.inode.sync_complete(st)
+    }
+}
+
+impl Drop for SyncGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let inode = self.inode;
+        let wb = &inode.bdi;
+        let (unpin, waiters) = {
+            let mut lists = wb.list_lock.lock();
+            let mut st = inode.i_lock.lock();
+            let state = inode.i_state.load(Ordering::SeqCst);
+            let unpin = if state & I_FREEING != 0 {
+                None
+            } else if state & I_DIRTY_ALL == 0 {
+                wb.io_list_del_locked(&mut lists, inode, &mut st)
+            } else {
+                wb.redirty_tail_locked(&mut lists, inode, &mut st)
+            };
+            (unpin, inode.sync_complete(&mut st))
+        };
+        for waker in waiters {
+            waker.wake();
+        }
+        drop(unpin);
+    }
+}
+
+/// The inode-dirty bits `__writeback_single_inode` cleared before calling
+/// `->write_inode`, put back if that call's future is dropped before it
+/// returns: an inode nobody finished writing is still dirty.
+struct RedirtyInode<'a> {
+    inode: &'a WbInode,
+    flags: u32,
+}
+
+impl Drop for RedirtyInode<'_> {
+    fn drop(&mut self) {
+        if self.flags != 0 {
+            let _st = self.inode.i_lock.lock();
+            self.inode.i_state.fetch_or(self.flags, Ordering::SeqCst);
+        }
+    }
+}
+
 /// `do_writepages`.
 async fn do_writepages(
     inode: &Arc<WbInode>,
@@ -1301,7 +1379,12 @@ async fn writeback_single_inode_locked(
         dirty
     };
     if dirty & !I_DIRTY_PAGES != 0 {
+        let mut pending = RedirtyInode {
+            inode,
+            flags: dirty & !I_DIRTY_PAGES,
+        };
         let wrote = ops.write_inode(wbc).await;
+        pending.flags = 0;
         if result.is_ok() {
             result = wrote;
         }
@@ -1341,6 +1424,7 @@ async fn writeback_single_inode(
         }
         WaitForSync(inode).await;
     };
+    let sync = SyncGuard::new(inode);
     let result = writeback_single_inode_locked(inode, &ops, wbc).await;
     let wb = &inode.bdi;
     let (unpin, waiters) = {
@@ -1357,7 +1441,7 @@ async fn writeback_single_inode(
                 unpin = wb.redirty_tail_locked(&mut lists, inode, &mut st);
             }
         }
-        (unpin, inode.sync_complete(&mut st))
+        (unpin, sync.complete(&mut st))
     };
     for waker in waiters {
         waker.wake();
@@ -1443,6 +1527,7 @@ async fn writeback_sb_inodes(wb: &Arc<BackingDevInfo>, work: &mut WbWork) -> i64
             }
             Pick::Write(inode, ops) => (inode, ops),
         };
+        let sync = SyncGuard::new(&inode);
         let write_chunk = writeback_chunk_size(wb, work);
         wbc.nr_to_write = write_chunk;
         wbc.pages_skipped = 0;
@@ -1459,7 +1544,7 @@ async fn writeback_sb_inodes(wb: &Arc<BackingDevInfo>, work: &mut WbWork) -> i64
                 total_wrote = total_wrote.saturating_add(1);
             }
             let unpin = wb.requeue_inode(&mut lists, &inode, &mut st, &wbc, dirtied_before);
-            (unpin, inode.sync_complete(&mut st))
+            (unpin, sync.complete(&mut st))
         };
         for waker in waiters {
             waker.wake();
