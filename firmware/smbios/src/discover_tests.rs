@@ -10,10 +10,12 @@
 use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+use narf_boot::firmware::{efi_config_parse_tables, EFI_SYSTEM_TABLE_SIGNATURE};
+use narf_boot::EfiConfigTables;
+
 use crate::{
-    self as smbios, dmi_present, efi_smbios_tables, scan_legacy_region, scan_machine,
-    smbios3_present, PhysRead, RawTable, Source, Sources, TableLocation,
-    EFI_SYSTEM_TABLE_SIGNATURE, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
+    self as smbios, dmi_present, scan_legacy_region, scan_machine, smbios3_present, PhysRead,
+    RawTable, Source, Sources, TableLocation, SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID,
 };
 
 macro_rules! check {
@@ -146,6 +148,16 @@ fn efi_mem(rows: &[([u8; 16], u64)], sig: u64) -> Mem {
     m
 }
 
+/// What the boot handoff records for the system table at `systab` in
+/// `m` (`efi_config_parse_tables`, run in `parse_raw`).
+fn parsed_at(m: &Mem, systab: u64) -> Option<EfiConfigTables> {
+    efi_config_parse_tables(systab, &|at: u64, buf: &mut [u8]| m.read(at, buf))
+}
+
+fn parsed(m: &Mem) -> Option<EfiConfigTables> {
+    parsed_at(m, SYSTAB)
+}
+
 fn has_product(t: &RawTable, want: &[u8]) -> bool {
     t.structures_of_type(1)
         .first()
@@ -247,20 +259,21 @@ fn smoke_smbios_efi_config_table() -> TestResult {
         EFI_SYSTEM_TABLE_SIGNATURE,
     );
     check!(
-        efi_smbios_tables(SYSTAB, &m) == Some((Some(EP3), Some(EP))),
+        parsed(&m)
+            == Some(EfiConfigTables {
+                smbios3: Some(EP3),
+                smbios: Some(EP),
+            }),
         "both GUIDs found; last duplicate wins"
     );
     let m = efi_mem(&[(SMBIOS_TABLE_GUID, EP)], EFI_SYSTEM_TABLE_SIGNATURE ^ 1);
-    check!(
-        efi_smbios_tables(SYSTAB, &m).is_none(),
-        "bad signature = no EFI"
-    );
+    check!(parsed(&m).is_none(), "bad signature = no EFI");
     let m = efi_mem(&[(other, 1)], EFI_SYSTEM_TABLE_SIGNATURE);
     check!(
-        efi_smbios_tables(SYSTAB, &m) == Some((None, None)),
+        parsed(&m) == Some(EfiConfigTables::default()),
         "no SMBIOS rows"
     );
-    check!(efi_smbios_tables(0x5000, &m).is_none(), "unreadable systab");
+    check!(parsed_at(&m, 0x5000).is_none(), "unreadable systab");
     TestResult::Pass
 }
 kernel_test_in!("firmware/smbios", smoke_smbios_efi_config_table);
@@ -283,7 +296,7 @@ fn smoke_smbios_scan_machine_efi_precedence() -> TestResult {
     padded.resize(table.len() + 64, 0);
     m.put(TABLE, &padded);
     let src = Sources {
-        efi_system_table: Some(SYSTAB),
+        efi: parsed(&m),
         legacy_scan: true,
         ..Sources::default()
     };
@@ -335,7 +348,7 @@ fn smoke_smbios_scan_machine_no_legacy_under_efi() -> TestResult {
     m.put(0xF0000, &region);
     m.put(TABLE, &table);
     let efi = Sources {
-        efi_system_table: Some(SYSTAB),
+        efi: parsed(&m),
         legacy_scan: true,
         ..Sources::default()
     };
@@ -377,6 +390,96 @@ fn smoke_smbios_scan_machine_no_legacy_under_efi() -> TestResult {
 kernel_test_in!(
     "firmware/smbios",
     smoke_smbios_scan_machine_no_legacy_under_efi
+);
+
+/// The Gigabyte B650I AORUS ULTRA handoff (AMI UEFI, NARF's UEFI
+/// loader): system table 0x9003c018, configuration table 0x9003cc98,
+/// `SMBIOS3_TABLE_GUID` → 0x8dbf5000 among six entries, plus the
+/// loader's multiboot2 copy of the same entry point. `frame/`'s
+/// `SetVirtualAddressMap` runs before `dmi-scan`, and the firmware
+/// converts the `ConfigurationTable` pointer to a runtime virtual
+/// address in the NARF window, which NARF's physical reads refuse.
+fn smoke_smbios_efi_tables_recorded_before_svam() -> TestResult {
+    const HW_SYSTAB: u64 = 0x9003_c018;
+    const HW_CFG: u64 = 0x9003_cc98;
+    const HW_EP3: u64 = 0x8dbf_5000;
+    const HW_TABLE: u64 = 0x8dbf_6000;
+    let table = sample_table();
+    let rows: [([u8; 16], u64); 6] = [
+        ([0x11; 16], 0x9802_3000),    // ACPI
+        ([0x22; 16], 0x9802_3014),    // ACPI 2.0
+        ([0x33; 16], 0x97fe_f000),    // TCG2 final events
+        (SMBIOS3_TABLE_GUID, HW_EP3), // SMBIOS 3.0
+        ([0x44; 16], 0x822b_b018),    // memory attributes
+        ([0x55; 16], 0x8647_2b98),    // ESRT
+    ];
+    let mem_with = |tables: u64| {
+        let mut st = [0u8; 120];
+        st[0..8].copy_from_slice(&EFI_SYSTEM_TABLE_SIGNATURE.to_le_bytes());
+        st[104..112].copy_from_slice(&(rows.len() as u64).to_le_bytes());
+        st[112..120].copy_from_slice(&tables.to_le_bytes());
+        let mut cfg = Vec::new();
+        for (g, t) in &rows {
+            cfg.extend_from_slice(g);
+            cfg.extend_from_slice(&t.to_le_bytes());
+        }
+        let mut m = Mem::new();
+        m.put(HW_SYSTAB, &st);
+        m.put(HW_CFG, &cfg);
+        m.put(HW_EP3, &sm3_entry(HW_TABLE, table.len() as u32, 24));
+        m.put(HW_TABLE, &table);
+        m
+    };
+    let loader_copy = Some(sm3_entry(HW_TABLE, table.len() as u32, 24));
+
+    // parse_raw, before SetVirtualAddressMap: the entry is recorded.
+    let m = mem_with(HW_CFG);
+    let recorded = parsed_at(&m, HW_SYSTAB);
+    check!(
+        recorded.and_then(|t| t.smbios3) == Some(HW_EP3),
+        "the handoff records efi.smbios3"
+    );
+
+    // dmi-scan runs after SetVirtualAddressMap. Walking the system
+    // table then finds EFI enabled but no SMBIOS row, which sent the
+    // scan to the loader's copy.
+    let m = mem_with(narf_memory::EFI_RUNTIME_WINDOW_BASE + HW_CFG);
+    let walked_late = parsed_at(&m, HW_SYSTAB);
+    check!(
+        walked_late == Some(EfiConfigTables::default()),
+        "a walk after SetVirtualAddressMap cannot read the entries"
+    );
+    let late = Sources {
+        efi: walked_late,
+        loader_smbios3: loader_copy,
+        legacy_scan: true,
+        ..Sources::default()
+    };
+    check!(
+        scan_machine(&late, &m).and_then(|t| t.source()) == Some(Source::LoaderSmbios3),
+        "the late walk falls back to the loader's copy"
+    );
+
+    // The recorded entry finds the EFI SMBIOS 3 table.
+    let src = Sources {
+        efi: recorded,
+        loader_smbios3: loader_copy,
+        legacy_scan: true,
+        ..Sources::default()
+    };
+    let Some(t) = scan_machine(&src, &m) else {
+        return TestResult::Fail("the recorded efi.smbios3 must locate the table");
+    };
+    check!(
+        t.source() == Some(Source::EfiSmbios3),
+        "found via efi.smbios3"
+    );
+    check!(has_product(&t, b"NARF-Box"), "type-1 product string");
+    TestResult::Pass
+}
+kernel_test_in!(
+    "firmware/smbios",
+    smoke_smbios_efi_tables_recorded_before_svam
 );
 
 fn smoke_smbios_legacy_scan_order() -> TestResult {

@@ -125,6 +125,21 @@ pub fn x86_64::firmware_memory_map() -> impl Iterator<Item = FirmwareMapEntry>;
 // CONFIG_FIRMWARE_MEMMAP populator either). Empty before parse_raw.
 pub fn aarch64::usable_memory_map() -> impl Iterator<Item = MemRegion>;
 
+// efi_systab_init's signature check + efi_config_parse_tables, run by
+// parse_raw on the handed-over system table before SetVirtualAddressMap
+// and recorded for later consumers (Linux `struct efi`). None = not an
+// EFI boot / unreadable system table; a None field = no such entry.
+pub const SMBIOS3_TABLE_GUID: [u8; 16];
+pub const SMBIOS_TABLE_GUID: [u8; 16];
+pub struct EfiConfigTables {
+    pub smbios3: Option<u64>,      // efi.smbios3
+    pub smbios: Option<u64>,       // efi.smbios
+}
+pub fn efi_config_parse_tables(efi_system_table: u64,
+                               read: &dyn Fn(u64, &mut [u8]) -> bool)
+    -> Option<EfiConfigTables>;
+pub fn efi_config_tables() -> Option<EfiConfigTables>;
+
 // EFI configuration-table lookup for the firmware TPM event logs
 // (#1071). The table walk is generic over the GUID; the TCG2
 // pair is surfaced together:
@@ -272,7 +287,8 @@ from turning into a kernel-side memory-corruption primitive.
   (EDK2 `RuntimeDriverSetVirtualAddressMap`; the entries' table
   pointers stay physical). Linux reads the tables in `efi_init`, before
   the transition; `parse_raw` does the same for the Memory Attributes
-  Table, the ESRT and the BGRT, and records what it found. A walk after
+  Table, the ESRT, the BGRT and the `efi_config_parse_tables` entries
+  (`efi_config_tables`), and records what it found. A walk after
   the transition must first map the pointer back through the final
   memory map's runtime descriptors, as `/sys/firmware/efi` does. A table
   that may live in RAM the allocator is given (`EfiBootServicesData`) is
@@ -417,10 +433,8 @@ the kernel's register or struct layout.
 
 ## 10. Open questions
 
-- Two lookups still walk the EFI configuration table after
-  `SetVirtualAddressMap` without mapping the converted pointer back (§4):
-  `firmware/smbios`'s `efi_smbios_tables` (dmi-scan falls back to the
-  loader's tag-13 copy) and `tcg2_log_tables` (measured boot misses
-  `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`). Both should take addresses recorded
-  at handoff, as Linux's `efi_config_parse_tables` records `efi.smbios3`
-  and `efi.tpm_final_log`.
+- `tcg2_log_tables` still walks the EFI configuration table after
+  `SetVirtualAddressMap` without mapping the converted pointer back (§4),
+  so measured boot misses `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`. It should
+  take the addresses `efi_config_parse_tables` records at handoff, as
+  Linux records `efi.tpm_log` and `efi.tpm_final_log`.

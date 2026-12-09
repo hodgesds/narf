@@ -246,6 +246,13 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         }
     }
 
+    // efi_config_parse_tables: record the configuration-table entries
+    // later consumers read, while the system table's ConfigurationTable
+    // pointer is still physical.
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    // SAFETY: single-threaded boot, before any reader runs.
+    unsafe { crate::firmware::record_efi_config_tables(&read) };
+
     // efi_esrt_init → efi_mem_reserve: an ESRT in boot-services data
     // stays out of the allocator.
     let regions = reserve_esrt(regions);

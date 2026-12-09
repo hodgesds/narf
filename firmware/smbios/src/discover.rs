@@ -8,9 +8,10 @@
 //!
 //! - [`smbios3_present`] / [`dmi_present`] = `dmi_smbios3_present` /
 //!   `dmi_present` (anchor, length window, checksums, version fixups);
-//! - [`efi_smbios_tables`] = the `SMBIOS3_TABLE_GUID` /
-//!   `SMBIOS_TABLE_GUID` matches of `efi_config_parse_tables` (after
-//!   `efi_systab_init`'s signature check);
+//! - `efi.smbios3` / `efi.smbios` = the `SMBIOS3_TABLE_GUID` /
+//!   `SMBIOS_TABLE_GUID` entries `efi_config_parse_tables` recorded at
+//!   the boot handoff ([`narf_boot::efi_config_tables`]), before
+//!   `SetVirtualAddressMap` converted the configuration-table pointer;
 //! - [`scan_legacy_region`] = the non-EFI 0xF0000 two-pass anchor
 //!   search of `dmi_scan_machine`;
 //! - [`scan_machine`] = `dmi_scan_machine`'s precedence, extended with
@@ -25,17 +26,7 @@
 
 use alloc::vec::Vec;
 
-/// `SMBIOS3_TABLE_GUID` f2fd1544-9794-4a2c-992e-e5bbcf20e394 in EFI
-/// byte order (`EFI_GUID` = u32, u16, u16 little-endian, then 8 bytes).
-pub const SMBIOS3_TABLE_GUID: [u8; 16] = [
-    0x44, 0x15, 0xfd, 0xf2, 0x94, 0x97, 0x2c, 0x4a, 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94,
-];
-/// `SMBIOS_TABLE_GUID` eb9d2d31-2d88-11d3-9a16-0090273fc14d.
-pub const SMBIOS_TABLE_GUID: [u8; 16] = [
-    0x31, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
-];
-/// `EFI_SYSTEM_TABLE_SIGNATURE` ("IBI SYST").
-pub const EFI_SYSTEM_TABLE_SIGNATURE: u64 = 0x5453_5953_2049_4249;
+pub use narf_boot::firmware::{SMBIOS3_TABLE_GUID, SMBIOS_TABLE_GUID};
 /// `SMBIOS_ENTRY_POINT_SCAN_START` and the 64 KiB window Linux maps.
 pub const SMBIOS_ENTRY_POINT_SCAN_START: u64 = 0xF0000;
 pub const SMBIOS_ENTRY_POINT_SCAN_LEN: usize = 0x10000;
@@ -44,9 +35,6 @@ pub const SMBIOS_ENTRY_POINT_SCAN_LEN: usize = 0x10000;
 /// bogus value would have NARF copy gigabytes. Real tables are a few
 /// KiB.
 pub const MAX_TABLE_LEN: u32 = 1 << 20;
-/// NARF bound on EFI configuration-table entries walked (Linux trusts
-/// `nr_tables`).
-pub const MAX_EFI_CONFIG_TABLES: u64 = 1024;
 
 /// Reads physical memory. `false` = the range cannot be read.
 pub trait PhysRead {
@@ -139,42 +127,6 @@ pub fn dmi_present(buf: &[u8; 32]) -> Option<TableLocation> {
     })
 }
 
-/// `efi_systab_init` + the SMBIOS rows of `efi_config_parse_tables`
-/// for a 64-bit system table at `systab`: `None` when the signature
-/// does not match (EFI is then not enabled); otherwise
-/// `(efi.smbios3, efi.smbios)`, a later duplicate GUID overriding an
-/// earlier one as in Linux's table loop.
-pub fn efi_smbios_tables(systab: u64, mem: &dyn PhysRead) -> Option<(Option<u64>, Option<u64>)> {
-    // EFI_SYSTEM_TABLE (x86_64): hdr(24) fw_vendor(8) fw_revision(4+4)
-    // con_in_handle con_in con_out_handle con_out stderr_handle stderr
-    // runtime boottime (8 each) nr_tables(8 @104) tables(8 @112).
-    let mut st = [0u8; 120];
-    if !mem.read(systab, &mut st) {
-        return None;
-    }
-    let sig = u64::from_le_bytes(st[0..8].try_into().unwrap());
-    if sig != EFI_SYSTEM_TABLE_SIGNATURE {
-        return None;
-    }
-    let nr = u64::from_le_bytes(st[104..112].try_into().unwrap());
-    let tables = u64::from_le_bytes(st[112..120].try_into().unwrap());
-    let (mut s3, mut s) = (None, None);
-    for i in 0..nr.min(MAX_EFI_CONFIG_TABLES) {
-        // efi_config_table_64_t { efi_guid_t guid; u64 table; }
-        let mut e = [0u8; 24];
-        if !mem.read(tables.wrapping_add(i * 24), &mut e) {
-            break;
-        }
-        let table = u64::from_le_bytes(e[16..24].try_into().unwrap());
-        if e[0..16] == SMBIOS3_TABLE_GUID {
-            s3 = Some(table);
-        } else if e[0..16] == SMBIOS_TABLE_GUID {
-            s = Some(table);
-        }
-    }
-    Some((s3, s))
-}
-
 /// The non-EFI branch of `dmi_scan_machine` over `region` (the 64 KiB
 /// at 0xF0000): a sliding 32-byte window, first looking for `_SM3_` at
 /// every paragraph but the last, then repeating for `_SM_`/`_DMI_`
@@ -213,12 +165,15 @@ pub fn scan_legacy_region<T>(
     None
 }
 
-/// What the scan may look at. `efi_system_table`, `loader_smbios3`
-/// and `loader_smbios` come from the boot handoff; `legacy_scan` is
+/// What the scan may look at, all from the boot handoff but
+/// `legacy_scan`. `efi` is `efi_enabled(EFI_CONFIG_TABLES)` with the
+/// `efi.smbios3` / `efi.smbios` entries recorded before
+/// `SetVirtualAddressMap`; `loader_smbios3` / `loader_smbios` are the
+/// loader's multiboot2 copies; `legacy_scan` is
 /// `CONFIG_DMI_SCAN_MACHINE_NON_EFI_FALLBACK` (x86 only).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Sources {
-    pub efi_system_table: Option<u64>,
+    pub efi: Option<narf_boot::EfiConfigTables>,
     pub loader_smbios3: Option<[u8; 32]>,
     pub loader_smbios: Option<[u8; 32]>,
     pub legacy_scan: bool,
@@ -246,9 +201,9 @@ fn dmi_entry_point(buf: &[u8; 32]) -> &[u8] {
 /// (`smbios_entry_point`: `buf[6]` bytes of an `_SM3_` one, see
 /// [`dmi_entry_point`] for the 32-bit ones).
 ///
-/// 1. EFI (system table signature valid): `efi.smbios3` first, then
-///    `efi.smbios` — the 64-bit entry point has precedence and a
-///    failure to decode it falls back to the 32-bit one.
+/// 1. EFI (configuration table parsed at handoff): `efi.smbios3`
+///    first, then `efi.smbios` — the 64-bit entry point has precedence
+///    and a failure to decode it falls back to the 32-bit one.
 /// 2. The loader's multiboot2 copies, same precedence (NARF addition:
 ///    Linux is its own EFI stub and has no such tag).
 /// 3. Only when EFI is not enabled, the 0xF0000 anchor scan.
@@ -267,17 +222,16 @@ pub fn scan_machine(src: &Sources, mem: &dyn PhysRead) -> Option<RawTable> {
         let mut b = [0u8; 32];
         mem.read(phys, &mut b).then_some(b)
     };
-    let efi = src
-        .efi_system_table
-        .and_then(|st| efi_smbios_tables(st, mem));
-    if let Some((s3, s)) = efi {
-        if let Some(t) = s3
+    if let Some(efi) = src.efi {
+        if let Some(t) = efi
+            .smbios3
             .and_then(read32)
             .and_then(|b| try_sm3(&b, Source::EfiSmbios3))
         {
             return Some(t);
         }
-        if let Some(t) = s
+        if let Some(t) = efi
+            .smbios
             .and_then(read32)
             .and_then(|b| try_sm(&b, Source::EfiSmbios))
         {
@@ -296,7 +250,7 @@ pub fn scan_machine(src: &Sources, mem: &dyn PhysRead) -> Option<RawTable> {
     {
         return Some(t);
     }
-    if efi.is_some() || !src.legacy_scan {
+    if src.efi.is_some() || !src.legacy_scan {
         return None;
     }
     let mut region = alloc::vec![0u8; SMBIOS_ENTRY_POINT_SCAN_LEN];
@@ -551,7 +505,7 @@ pub(crate) fn dmi_setup() -> narf_init::InitResult {
     use core::fmt::Write as _;
     let h = narf_boot::firmware_handoff();
     let src = Sources {
-        efi_system_table: h.efi_system_table,
+        efi: narf_boot::efi_config_tables(),
         loader_smbios3: h.smbios3_entry.map(|e| e.bytes),
         loader_smbios: h.smbios_entry.map(|e| e.bytes),
         legacy_scan: cfg!(target_arch = "x86_64"),

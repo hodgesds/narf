@@ -399,6 +399,12 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     // SetVirtualAddressMap step. Absent on device-tree-only boots.
     if let Some(blob) = dtb {
         store_efi_handoff(blob);
+        // efi_config_parse_tables: record the configuration-table entries
+        // later consumers read, before SetVirtualAddressMap converts the
+        // ConfigurationTable pointer.
+        let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+        // SAFETY: single-threaded boot, before any reader runs.
+        unsafe { crate::firmware::record_efi_config_tables(&read) };
         // early_init_dt_verify: of_fdt_crc32 over fdt_totalsize bytes.
         if let Some(phys) = dtb_phys {
             crate::dtb_crc::record(phys.raw(), blob);

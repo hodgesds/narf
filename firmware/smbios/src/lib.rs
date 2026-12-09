@@ -32,10 +32,9 @@ mod ident;
 mod tests;
 
 pub use discover::{
-    boot_table, dmi_present, efi_smbios_tables, raw_structures_of_type, scan_legacy_region,
-    scan_machine, smbios3_present, KernelPhys, PhysRead, RawStructure, RawTable, Source, Sources,
-    TableLocation, EFI_SYSTEM_TABLE_SIGNATURE, MAX_EFI_CONFIG_TABLES, MAX_TABLE_LEN,
-    SMBIOS3_TABLE_GUID, SMBIOS_ENTRY_POINT_SCAN_LEN, SMBIOS_ENTRY_POINT_SCAN_START,
+    boot_table, dmi_present, raw_structures_of_type, scan_legacy_region, scan_machine,
+    smbios3_present, KernelPhys, PhysRead, RawStructure, RawTable, Source, Sources, TableLocation,
+    MAX_TABLE_LEN, SMBIOS3_TABLE_GUID, SMBIOS_ENTRY_POINT_SCAN_LEN, SMBIOS_ENTRY_POINT_SCAN_START,
     SMBIOS_TABLE_GUID,
 };
 pub use ident::{DmiField, DmiIdent};
