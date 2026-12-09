@@ -681,10 +681,8 @@ impl Superblock {
         }
         // Group count in u128: `total + blocks_per_group` can overflow u64
         // when a corrupt superblock claims near-2^64 blocks.
-        let groups = (total as u128 - u128::from(self.first_data_block)
-            + u128::from(self.blocks_per_group)
-            - 1)
-            / u128::from(self.blocks_per_group);
+        let groups = (total as u128 - u128::from(self.first_data_block))
+            .div_ceil(u128::from(self.blocks_per_group));
         let desc_per_block = u128::from(bs) / u128::from(self.effective_desc_size() as u64);
         if groups > ((1u128 << 32) - desc_per_block) {
             return Err(GeometryError::GroupCountTooLarge(
