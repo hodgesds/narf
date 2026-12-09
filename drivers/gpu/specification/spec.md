@@ -4756,8 +4756,10 @@ current PCI authority, and the owner excludes reset/BAR teardown.
 
 SENSOR replies are u32: effective-average SCLK and instantaneous UCLK in MHz,
 edge temperature in mC, GPU load in percent, average socket power in watts and
-VDDGFX in mV. They refresh the actual SMU11/SMU14 telemetry transport instead
-of returning the power monitor's last good sample after a failed refresh.
+VDDGFX in mV. Each query reads the SMU11/SMU14 metrics table through the
+owner's 1 ms metrics cache (Linux `smu_cmn_get_metrics_table`): queries inside
+that window share one table transfer, and a failed read is that query's error,
+never an older reading.
 VDDNB exposes the dGPU VDD_SOC rail in mV: SMU11's live
 CurrSocVoltageOffset VID at metrics byte 68 uses Linux gpu_metrics' conversion
 (155000 - 625 * VID) / 100; VID zero is unreported and underflowing encodings
@@ -4771,8 +4773,9 @@ instantaneous measurement or substitute total board power or a configured
 power cap. All-ones power is unavailable. The shared hwmon node also exposes
 in1_input/in1_label (mV, vddsoc) and power1_input (microWatts) from these
 sources; absent data reads empty there, as for other hwmon measurements.
-Stable/peak GFX/MCLK queries read the current DPM table endpoints using
-GetDpmFreqByIndex, masking bit 31 and refusing empty/oversized tables. Clock
+Stable/peak GFX/MCLK queries report the DPM table endpoints, read once per
+owner with GetDpmFreqByIndex (masking bit 31 and refusing empty/oversized
+tables) and kept, as Linux keeps `smu->pstate_table`. Clock
 DPM disabled uses validated VBIOS boot clocks. RDNA2 standard clocks follow
 sienna_cichlid_populate_umd_state_clk (Navi21/22: 1825/1000 MHz, Navi23:
 1950/676 MHz, Navi24: 2200/1000 MHz); peaks are the table maxima. RDNA4 standard
@@ -5726,14 +5729,20 @@ protections (THROTTLERS, GTHR, ACDC, VR0HOT, FW_CTF, FAN_CONTROL,
 FAN_ABNORMAL) are running; `protected(enabled)` checks a later mask still
 contains all of them. No narf path disables a protection feature.
 
-`read_telemetry().await` requires configured power and mirrors Linux
-`smu_cmn_get_metrics_table`: it zeroes and flushes the staging buffer,
-transfers TABLE_SMU_METRICS (5) to VRAM, decodes `SmuMetrics_t`
+`read_metrics().await` requires configured power and is Linux
+`smu_cmn_get_metrics_table`, called only when something reads a sensor: within
+1 ms of the last transfer (`METRICS_CACHE_NS`, by `Io::now_ns`) it returns
+that table; otherwise it zeroes and flushes the staging buffer, transfers
+TABLE_SMU_METRICS (5) to VRAM and decodes `SmuMetrics_t`
 (`get_smu_metrics_data`: temperatures in millidegrees, busy-threshold GFX/FCLK/
 UCLK averages, `smu_safe_u16_nn` activity, fan PWM percent scaled to 0–255,
 socket/board watts, VDDGFX mV, current clocks, and a throttler bit per nonzero
-`ThrottlingPercentage`), then reads the running feature mask and
-`GetPptLimit` for the AC source. `set_gfx_level(Auto|Low|High)` issues only
+`ThrottlingPercentage`). A cached read is admitted like a transfer, so a
+failed, busy or powered-down owner returns its error instead of an older
+table. `read_ppt_limit().await` is `GetPptLimit` for the AC source with the PPT
+feature running (`smu_v14_0_get_current_power_limit`); the platform asks once
+per owner, as `smu_late_init` fills `smu->current_power_limit`.
+`set_gfx_level(Auto|Low|High)` issues only
 GFXCLK `SetSoftMaxByFreq` then `SetSoftMinByFreq`, as Linux
 `smu_v14_0_set_performance_level` does for GFXCLK (automatic `0xffff`/0
 bounds, `SMU_V14_SOFT_FREQ_ROUND` on manual maxima); display, memory and
@@ -5747,7 +5756,10 @@ telemetry owner, `amdgpu_smu_apu_telemetry::ApuTelemetryOwner`, because
 the discrete owners' VRAM transfer buffer does not exist there: the
 owner holds a DMA-coherent page-sized buffer and publishes its device
 address with `SetDriverDramAddrHigh` then `SetDriverDramAddrLow`
-(Linux `smu_v13_0_set_driver_table_location`), then on a 1 s cadence
+(Linux `smu_v13_0_set_driver_table_location`). Nothing polls it: when a
+sensor is read, `ApuTelemetryOwner::metrics(mmio, now_ns)` returns the table
+of the last transfer inside `METRICS_CACHE_NS` (1 ms, Linux
+`smu_cmn_get_metrics_table`) and otherwise
 sends `TransferTableSmu2Dram` with `TABLE_SMU_METRICS` — 7 on both
 APU generations (`smu12_driver_if.h`, `smu13_driver_if_v13_0_4.h`;
 the discrete value is 5 and must not be "unified" with it) — and
@@ -5757,15 +5769,24 @@ The power fields are watts on Renoir (`CurrentSocketPower`,
 `ApuPower`, `dGpuPower` in `[W]`) and milliwatts on Phoenix, so the
 two decoders keep distinct types. The staging area is zeroed before
 each transfer, so an acknowledged but unwritten table decodes as
-zeros rather than stale data. The last sample is published like the
-discrete owners' `Snapshot` — retained across a clean rejection,
-never fabricated — and the monitor exits on a terminal SMU failure
-or an epoch change. The owner does not itself register the
-`gpu_temp_mc` provider: `amdgpu_smu_temp::gpu_temp_mc` reads its
-last published sample after the discrete owners, and attaching the
-owner at APU bring-up (the `'static` owner + mailbox slot, cf.
-`amdgpu_navi22_power::start`) is a separate integration step — no
-APU platform singleton exists on main to attach it to.
+zeros rather than stale data. A clean rejection is that read's error
+and the next read asks again; a terminal SMU failure is kept and
+returned to later readers without mailbox traffic. Each read is
+folded into `ApuSnapshot` (`metrics` with the time it was read,
+`error`, `reads`) like the discrete owners' `Snapshot` — the last
+reading retained across a failure, never fabricated.
+`amdgpu_apu_platform::attach` publishes the buffer, keeps the owner
+and its mailbox in the platform's `OWNER` mutex and spawns nothing;
+`amdgpu_apu_platform::read_metrics().await` is the one path to them.
+It registers the Linux APU hwmon set that the metrics table backs
+(`hwmon_attributes_visible`: no fan, PWM, temperature limits,
+temp2/temp3, power caps or freq2 on an APU): `temp1_input`/`_label`
+(edge, whole degrees as `METRICS_TEMPERATURE_EDGE`), `in0` vddgfx,
+`in1` vddnb and `freq1` sclk, each measurement one `read_metrics`.
+`power1_average` is not published: Renoir's socket-power unit depends
+on the PMFW version. The owner does not itself register the
+`gpu_temp_mc` provider: `amdgpu_smu_temp::gpu_temp_mc` consults its
+snapshot after the discrete owners'.
 
 `unsafe deep_sleep_control().await` is `smu_v14_0_deep_sleep_control(true)`
 as SMU 14.0.2 maps it: for each DS feature of Linux's walk the board supports
@@ -5835,15 +5856,24 @@ submission cannot misclassify initialization as device loss.
 SMU acceptance does not establish physical GFXOFF entry.
 
 After a successful retained boot, `amdgpu_navi48_platform::run` starts
-`amdgpu_navi48_power`. Through the shared `amdgpu_hwmon` it publishes `/sys/class/hwmon/hwmon<N>` (first free N)
-named `amdgpu` and spawns a monitor that refreshes telemetry every second,
-holding the platform owner only for each refresh, like Linux's cached metrics
-table. The last published edge temperature also feeds the power service:
-`amdgpu_smu_temp::gpu_temp_mc` reads it live and the Stage::Late
-`amdgpu-power-providers` initcall registers it as the service's
-`gpu_temp_mc` provider, so the fused snapshot carries the GPU package
-temperature; with no published sample the field stays unknown, never
-fabricated. Attributes follow Linux amdgpu_pm.c for an SMU14.0.2 dGPU: `temp1..3`
+`amdgpu_navi48_power` with `ColdBoot::power_seed()` (board limits, the
+applied level and profile, and PMFW's PPT limit read once). Through the shared
+`amdgpu_hwmon` it publishes `/sys/class/hwmon/hwmon<N>` (first free N) named
+`amdgpu`. It spawns no monitor, as Linux has none: an idle system sends PMFW
+no sensor message. A measurement attribute read is one
+`amdgpu_navi48_platform::read_metrics_with` under the platform owner, which is
+`Smu::read_metrics` and its 1 ms cache; labels and board limits need no
+hardware. A stopped owner (suspend, reset, loss) answers EBUSY or its cause
+without taking the platform owner, as `amdgpu_pm_get_access_if_active` neither
+wakes nor waits for the device. A failed read is that read's errno.
+The power service gets the package temperature without asking PMFW:
+`amdgpu_smu_temp::gpu_temp_mc`, registered by the Stage::Late
+`amdgpu-power-providers` initcall as the service's `gpu_temp_mc` provider,
+reports the edge temperature of the last sensor read (hwmon, sysfs,
+`AMDGPU_INFO_SENSOR`, debugfs) while that is no older than one power-service
+period (`MAX_AGE_NS`), from the first of the Navi22, Navi48 and APU owners
+that has one; otherwise the field is unknown, never fabricated or stale.
+Attributes follow Linux amdgpu_pm.c for an SMU14.0.2 dGPU: `temp1..3`
 (edge/junction/mem) `_input/_label/_crit/_crit_hyst` (-273150)/`_emergency`;
 with PMFW fan control, read-only `pwm1` (0–255), `pwm1_enable` 2 (automatic),
 `pwm1_min/max`, `fan1_input/min/max`; `in0` (vddgfx, mV); `power1_average`,
@@ -5857,23 +5887,29 @@ and message limits, the minimum lowered by the overdrive minimum percentage
 when the board supports PPT overdrive); out-of-range writes are EINVAL. The
 store validates synchronously and `amdgpu_navi48_platform::set_power_cap(w)`
 applies SetPptLimit (0x32) on the executor, which needs the PPT feature
-(FEATURE_THROTTLERS_BIT); the next sample's GetPptLimit is what `power1_cap`
-reads. `amdgpu_hwmon::publish_writable` adds writable attributes to the shared
-hwmon node. `power1_input` uses the latest firmware-averaged socket-power
-sample, and `in1_input` reports VDD_SOC as described above. Values read empty
-until a sample or board limit exists, never as a fake zero. The monitor logs
-throttlers starting and ending, loss of a recorded protection, the first
-failed refresh, and hotspot reaching `software_shutdown_temp`. A fresh
-successful sample at that threshold requests the existing orderly hardware-
-protection shutdown (`hw_protection_shutdown`, 10 s filesystem-sync budget
-and its independent forced fallback). The decision runs synchronously under
-the same platform owner that produced the reading, so reset/PM cannot publish
-a successor between generation validation and notification. Only the first
-trip per hot episode notifies; a fresh below-threshold reading ends that
-episode, while missing data or an owner change does not. Cached telemetry
-remains useful for hwmon but never fabricates a fresh trip. A clean PMFW
-rejection keeps polling; a terminal SMU failure stops the monitor. Platform diagnostics carry the latest
-snapshot. The DRM card's `power_dpm_force_performance_level` accepts native
+(FEATURE_THROTTLERS_BIT); an accepted write is recorded
+(`applied_power_cap`) and is what `power1_cap` reads, as Linux's
+`smu->current_power_limit`. `amdgpu_hwmon::publish_writable` adds writable
+attributes to the shared hwmon node; its `show` returns
+`Result<String, FsError>`, so a failed sensor read is the reader's errno.
+`power1_input` uses the firmware-averaged socket power of that read, and
+`in1_input` reports VDD_SOC as described above. A board limit that does not
+exist reads empty, never as a fake zero. Nothing diffs successive readings:
+the driver reports no throttler transitions and no protection changes of its
+own, and Linux's SMU14 interrupt handler handles no throttling context.
+Software CTF is interrupt-driven, as `smu_v14_0_irq_process` and
+`smu_swctf_delayed_work_handler`: the THM high-threshold interrupt armed at
+`software_shutdown_temp` starts one 50 ms delay per owner
+(`thermal_alert`), after which the hotspot is read under the platform owner.
+At or above the limit — or, fail-safe as in Linux, with no reading or no
+limit — it requests the existing orderly hardware-protection shutdown
+(`hw_protection_shutdown`, 10 s filesystem-sync budget and its independent
+forced fallback). The decision runs synchronously under the same platform
+owner that produced the reading, so reset/PM cannot publish a successor
+between generation validation and notification. Only the first trip per hot
+episode notifies; a reading below the limit ends that episode. Platform
+diagnostics carry the latest snapshot: the last reading and when it was
+read, the count of reads, and the stop cause. The DRM card's `power_dpm_force_performance_level` accepts native
 RX 9000 `auto|low|high` through `amdgpu_navi48_power::request_level` and
 `amdgpu_navi48_platform::set_gfx_level`; listed Navi48/Navi44 cards and the
 exact discovery-supported OEM controller use the same owner. The parser
@@ -12321,42 +12357,51 @@ with FEATURE_FAN_CONTROL) and `SocketPowerLimitAc[PPT0]` from the uploaded
 `thermal_controller_type` and HARDWAREDC cap; `*_emergency` adds `CTF_OFFSET`
 (5 °C) and a zero/255 limit is refused.
 
-After boot power setup, `Smu::read_telemetry().await` zeroes and HDP-flushes the
-retained `DriverDramAddr` buffer, sends `TransferTableSmu2Dram` (0x12, table 5),
-invalidates HDP (`HDP_READ_CACHE_INVALIDATE`) and decodes the table, then reads
-the running features, `GetPptLimit` (0x33, PPT0/AC; the table limit when PPT is
-not running or the query is rejected), `SMUSVI0_TEL_PLANE0` VDDCOR
-(`smu_v11_0_get_gfx_vdd`) and the THM `CG_FDO_CTRL1`/`CG_THERMAL_STATUS` PWM
-duty (`smu_v11_0_get_fan_speed_pwm`). Runtime commands move `PowerReady`/
+After boot power setup, `Smu::read_sensor(sensor).await` reads one sensor on
+demand with the traffic of Linux's getter for it; nothing calls it on a timer.
+`Sensor::Metrics` is `smu_cmn_get_metrics_table`: within 1 ms of the last
+transfer (`METRICS_CACHE_NS`, by `Io::now_ns`) it returns that table; otherwise
+it zeroes and HDP-flushes the retained `DriverDramAddr` buffer, sends
+`TransferTableSmu2Dram` (0x12, table 5), invalidates HDP
+(`HDP_READ_CACHE_INVALIDATE`) and decodes the table — one PPSMC message. A
+cached read is admitted like a transfer, so a failed, busy or powered-down
+owner returns its error instead of an older table. `Sensor::PowerLimit` is
+`sienna_cichlid_get_power_limit`: the running features, then `GetPptLimit`
+(0x33, PPT0/AC; the table limit when PPT is not running or the query is
+rejected). `Sensor::Vddgfx` is the `SMUSVI0_TEL_PLANE0` VDDCOR register
+(`smu_v11_0_get_gfx_vdd`) and `Sensor::FanPwm` the THM
+`CG_FDO_CTRL1`/`CG_THERMAL_STATUS` duty (`smu_v11_0_get_fan_speed_pwm`);
+neither sends a message. Runtime commands move `PowerReady`/
 `DisplayPowerReady` through `Runtime`. A clean rejection restores the previous
-state. A timed-out telemetry query enters `AwaitingTelemetry`. The next runtime
+state. A timed-out metrics query enters `AwaitingTelemetry`. The next runtime
 operation checks the response register once before touching the mailbox or the
 retained buffer. Zero keeps both reserved. A late success or documented firmware
-rejection releases them and restores the previous power state. A new telemetry
-request always transfers fresh metrics. An unrecognized response, revocation,
-device loss or a timeout during a state-changing operation fails the owner.
-Cancellation retains the in-flight state.
-`Smu::protected(enabled)` checks that the PPT/TDC/VR0HOT/FW_CTF/FAN/THERMAL
-features running at boot still run. `ColdBoot::power_limits()` and
-`power_sample().await` expose this after `FirmwareReady`.
+rejection releases them and restores the previous power state; the late table
+is not served, so the next metrics read transfers a fresh one. An unrecognized
+response, revocation, device loss or a timeout during a state-changing
+operation fails the owner. Cancellation retains the in-flight state.
+`ColdBoot::power_limits()` and `read_sensor(sensor).await` expose this after
+`FirmwareReady`.
 
-`amdgpu_navi22_platform::run` then starts `amdgpu_navi22_power`: the shared
-`amdgpu_hwmon` node `/sys/class/hwmon/hwmon<N>` named `amdgpu` and a 1 s
-monitor that takes the owner lock per refresh. The last published edge
-temperature also feeds the power service: `amdgpu_smu_temp::gpu_temp_mc`
-reads it live and the Stage::Late `amdgpu-power-providers` initcall
-registers it as the service's `gpu_temp_mc` provider, so the fused
-snapshot carries the GPU package temperature. A failed refresh or a quiesced
-owner makes the Navi22 temperature unavailable to the service. In hwmon,
-sample-dependent attributes propagate the firmware error until the next
-successful refresh. A timed-out sensor query reports ETIMEDOUT while the
-monitor checks for a late response at its usual one-second interval.
-A state-changing timeout requires owner recovery. Quiesce reports EBUSY and device loss
-reports ENODEV. Labels, board limits and the default power cap remain readable.
-Diagnostic snapshots retain the last successful measurement alongside its
-error. The timeout log includes the SMU11 message, parameter and response.
-The monitor logs when the first fresh sample is available after a failure.
-A refresh from a replaced owner cannot republish that measurement.
+`amdgpu_navi22_platform::run` then reads the PMFW power limit once and starts
+`amdgpu_navi22_power`: the shared `amdgpu_hwmon` node
+`/sys/class/hwmon/hwmon<N>` named `amdgpu`. It spawns no monitor, as Linux has
+none: an idle system sends PMFW no sensor message. A measurement attribute
+read is one `amdgpu_navi22_platform::read_sensor` under the platform owner, of
+the `Sensor` that `sensor_of(name)` gives — Linux's getter for that attribute —
+so a burst of attribute reads costs one metrics transfer per 1 ms. A failed
+read is that read's errno: a timed-out metrics query reports ETIMEDOUT, and
+the next read checks for the late response before asking again. A
+state-changing timeout requires owner recovery. A stopped owner (quiesce:
+EBUSY; device loss: ENODEV) answers without taking the platform owner, as
+`amdgpu_pm_get_access_if_active` neither wakes nor waits for the device.
+Labels, board limits and the default power cap remain readable. The power
+service gets the package temperature through `amdgpu_smu_temp::gpu_temp_mc`
+(see the RX 9000 power section): the edge temperature of the last sensor read
+while it is current, never a PMFW query of its own. Diagnostic snapshots carry
+the last reading with the time it was read, the count of reads and the stop
+cause. The timeout log includes the SMU11 message, parameter and response. A
+late answer from a stopped or replaced owner is not recorded.
 
 Attributes are the Linux SMU11 dGPU set, read-only: `temp1..3` (edge/junction/mem) with crit/crit_hyst
 (-273150)/emergency; with a fan `pwm1` (register duty), `pwm1_enable` 2,
@@ -12364,9 +12409,10 @@ Attributes are the Linux SMU11 dGPU set, read-only: `temp1..3` (edge/junction/me
 `in1` vddsoc; `power1_average/input/cap/cap_default` (µW; input uses the
 latest firmware-averaged sample; default is the first PMFW limit, else the
 table's AC limit); `freq1` sclk and `freq2` mclk (Hz). Fan control stays in
-PMFW automatic mode. The monitor logs throttling start/end, lost protection,
-the first failed refresh and hotspot at `software_shutdown_temp`; shutdown
-policy belongs to the thermal interrupts below. Model-tested only.
+PMFW automatic mode. Nothing diffs successive readings, so the driver reports
+no throttler transitions of its own; throttling is PMFW's to report through
+the SMU-to-driver interrupt, and shutdown policy belongs to the thermal
+interrupts, both below. Model-tested only.
 
 `Smu::enable_thermal_alert().await` (`ColdBoot::enable_thermal_alert`) follows
 `smu_v11_0_enable_thermal_alert`: with a nonzero `thermal_controller_type` it
@@ -12383,7 +12429,15 @@ sets `INT_ACK` without the mailbox. After telemetry, `run` subscribes the four
 re-reads the hotspot and, at or above `software_shutdown_temp` — or with no
 reading or no limit, as `smu_swctf_delayed_work_handler` — logs the SW CTF and
 powers off; H2L only logs; GPIO19 CTF logs and powers off at once; SMU-to-driver
-acknowledges, then AC/DC (3/4) re-arms AC/DC and thermal throttling (7) counts.
+acknowledges, then AC/DC (3/4) re-arms AC/DC and thermal throttling (7) goes
+through `amdgpu_smu_throttle::Throttling::interrupt(now_ns)`, Linux
+`smu_v11_0_irq_process`: it counts every event (`smu->throttle_int_counter`)
+and admits the per-ASIC report (`Platform::log_throttling`,
+`smu->ppt_funcs->log_thermal_throttling_event`) once per 59 s window
+(`adev->throttling_logging_rs`: `(60 - 1) * HZ`, burst 1). sienna_cichlid has
+no such callback in Linux, so on Navi22 the event is counted and nothing is
+logged. The Navi31 interrupt path counts the same context
+(`amdgpu_navi31_thermal::Status::throttling`).
 NARF has no userspace poweroff helper or write-back, so `orderly_poweroff(true)`
 reduces to its forced fallback, `narf_power::system::power_off()`.
 `amdgpu_navi22_thermal::status()` (also in platform `Diagnostics::thermal`)
@@ -16579,7 +16633,7 @@ the boot framebuffer reservation remains intact even after success.
 
 The clock and hub adapters implement the actual per-generation interfaces:
 DCN2.1 has fixed 164 KiB DET and captures its DPM table through the existing
-PPSMU telemetry owner's retained DMA buffer before the monitor starts;
+PPSMU telemetry owner's retained DMA buffer before sensors can be read;
 Rembrandt/Phoenix share a validated 304-byte table; Raphael retains its SMN
 mailbox and 176-byte table; Strix uses MP1 segment 0 and a 404-byte table.
 Strix display initialization wakes the shared DIO/OPTC power islands and

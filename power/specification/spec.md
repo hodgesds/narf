@@ -2598,11 +2598,15 @@ fallback, `None` when neither driver has probed (the field
 stays unknown, never a fabricated zero). The dependency cannot
 run the other way (hwmon already depends on platform), and the
 merge semantics of `register_state_providers` make the order
-between the two compositions immaterial. `gpu_temp_mc` has no
-provider yet: the amdgpu SMU temperature exists only as a
-decode of a metrics-table snapshot with no live in-kernel
-handle, so the field remains `None` in production (#914
-remainder).
+between the two compositions immaterial. `gpu_temp_mc` is
+registered by `narf-drivers-gpu` (`amdgpu-power-providers`,
+Stage::Late). It never queries the SMU: Linux polls no GPU
+sensors, so the provider reports the edge temperature of the
+last sensor read some reader made (hwmon, sysfs,
+`AMDGPU_INFO_SENSOR`, debugfs) while that reading is no older
+than one `monitor::POLL_INTERVAL_MS`, and `None` otherwise —
+unknown, never a stale or fabricated value. A system on which
+nothing reads GPU sensors therefore has no `gpu_temp_mc`.
 
 The platform battery provider behind `StateProviders.battery`
 is itself multi-source. The composition root
