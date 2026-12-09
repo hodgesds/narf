@@ -270,6 +270,9 @@ pub fn init() -> bool {
         }
     });
     rtc_class::register_hardware(Arc::new(rtc));
+    // `rtc_hctosys`: rtc0's time sets the system clock (again: the boot
+    // path's CMOS anchor is the persistent clock, not hctosys).
+    narf_time::hctosys::rtc_hctosys("rtc_cmos rtc_cmos", rtc.read_time());
     if fadt.fixed_rtc {
         let _ = writeln!(
             narf_console::Writer,

@@ -25,11 +25,13 @@
 //! The SPI is armed for system wake (`devm_pm_set_wake_irq` on a device
 //! `device_init_wakeup` enabled).
 //!
-//! **Time base.** The class core keeps alarms in NARF wall-clock seconds;
-//! the PL031 counter may run on another epoch (NARF does not set the wall
-//! clock from it), so an alarm is written at `RTCDR + (alarm − wall_now)`
-//! and must land in the counter's 32-bit range (`range_max = U32_MAX`,
-//! `rtc_valid_range`'s ERANGE).
+//! **Time base.** Once bound as rtc0 the counter sets the system clock
+//! (`rtc_hctosys`, [`narf_time::hctosys`]), so `/sys/class/rtc/rtc0/
+//! hctosys` reads 1. The class core keeps alarms in NARF wall-clock
+//! seconds, which a later `settimeofday` moves off the counter, so an
+//! alarm is written at `RTCDR + (alarm − wall_now)` and must land in the
+//! counter's 32-bit range (`range_max = U32_MAX`, `rtc_valid_range`'s
+//! ERANGE).
 //!
 //! LINUX-GAP: the ST Micro derivatives (`stv1_pl031`, `stv2_pl031`:
 //! clockwatch, the weekday fix and stv2's calendar registers) are not
@@ -492,11 +494,16 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
     // `devm_pm_set_wake_irq` on a wakeup-enabled device.
     let _ = narf_interrupts::wake::enable_irq_wake(line.vector());
     *LINE.lock() = Some(line);
-    rtc_class::register_hardware(dev);
+    rtc_class::register_hardware(dev.clone());
     log(format_args!(
         "{DRIVER_NAME} {}: registered as rtc0",
         node.bus_id
     ));
+    // `rtc_hctosys`: rtc0's counter sets the system clock.
+    narf_time::hctosys::rtc_hctosys(
+        &format!("{DRIVER_NAME} {}", node.bus_id),
+        Ok(i64::from(dev.read_time())),
+    );
     Ok(())
 }
 

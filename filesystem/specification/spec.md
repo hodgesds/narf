@@ -358,7 +358,8 @@ the original fd; device identity and RTC operations remain fixed.
 `rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
 open, the `rtc_dev_read`/`poll` event word, the `RTC_*` alarm, update,
 periodic and param ioctls, and `/sys/class/rtc/rtc0/{name,max_user_freq,
-wakealarm}`. A driver registers alarm hardware with
+wakealarm}`. `rtc0/hctosys` is `narf_time::hctosys::hctosys_show`. A
+driver registers alarm hardware with
 `rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
 ioctls fail EINVAL and `wakealarm` is absent, as without
 `RTC_FEATURE_ALARM`. `offset` is not published (no `set_offset`).

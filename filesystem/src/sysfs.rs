@@ -5389,8 +5389,10 @@ pub fn populate_rtc_class() {
     crate::rtc_class::add_sysfs_attrs(&rtc0);
     let dev = format!("{}:{}\n", RTC_MAJOR, RTC_MINOR);
     kobject_add_attr(&rtc0, "dev", move || dev.clone());
-    // hctosys=1: this RTC seeded the system clock at boot.
-    kobject_add_attr(&rtc0, "hctosys", || "1\n".into());
+    // `hctosys_show`: 1 once rtc0's driver set the system clock from it.
+    kobject_add_attr(&rtc0, "hctosys", || {
+        narf_time::hctosys::hctosys_show("rtc0").into()
+    });
 
     // Live time attrs — recomputed on every read from the wall clock.
     kobject_add_attr(

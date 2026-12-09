@@ -754,6 +754,11 @@ core's timer work. `name` reads `rtc-pl031 <addr>.<node>`
 (`of_device_make_bus_id`, e.g. `rtc-pl031 9010000.pl031`). A node without
 an interrupt is not bound, leaving `rtc0` without `RTC_FEATURE_ALARM`.
 
+Both drivers, once registered, pass their clock reading to
+`narf_time::hctosys::rtc_hctosys` (Linux `rtc_hctosys` for rtc0), which
+sets the wall clock and makes `rtc0/hctosys` read 1. On aarch64 that is
+the first and only time the wall clock is set from firmware.
+
 ### 3.14 Battery hooks and charge control (`narf_drivers_platform::{battery_hook, battery_charge}`)
 
 `battery_hook_register(Arc<dyn BatteryHook>) -> HookId` and
