@@ -293,6 +293,27 @@ pub fn acpi_full_pathname(handle: &str) -> String {
     out
 }
 
+/// `acpi_device_bid` of the device of namespace object `handle`
+/// (`acpi_device_get_busid`): `ACPI` for the root, otherwise the object's
+/// NameSeg with up to two trailing `_` dropped (`EC0_` → `EC0`, `AC__` →
+/// `AC`, `A___` → `A_`). The fixed-feature buttons (`PWRF`, `SLPF`) have
+/// no handle.
+pub fn acpi_device_bid(handle: &str) -> String {
+    let rest = handle.strip_prefix('\\').unwrap_or(handle);
+    let Some(seg) = rest.rsplit('.').find(|s| !s.is_empty()) else {
+        return String::from("ACPI");
+    };
+    let mut bid: Vec<u8> = seg.bytes().take(4).collect();
+    bid.resize(4, b'_');
+    for i in (2..=3).rev() {
+        if bid[i] != b'_' {
+            break;
+        }
+        bid.truncate(i);
+    }
+    bid.into_iter().map(char::from).collect()
+}
+
 /// `acpi_ex_eisa_id_to_string`: the 32-bit compressed EISA ID (higher
 /// bits are dropped) as three letters and four upper-case hex digits.
 pub fn eisa_id_to_string(compressed: u64) -> String {

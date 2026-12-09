@@ -603,8 +603,14 @@ impl BatterySupply {
 /// Publish only an enumerated battery, in the units its real info reports.
 /// Failed initial info is retried by the bounded lazy cache and notifications;
 /// unit-specific files appear when a successful read identifies their units.
-pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
-    let kobj = crate::acpi_supply_glue::battery_supply_dir(&bat.path, &format!("BAT{index}"));
+/// The supply is named after the battery's ACPI device (`acpi_device_bid`,
+/// `sysfs_add_battery`), e.g. `BAT0`; a second supply of the same name is
+/// not registered (`power_supply_register` fails with `-EEXIST`).
+pub fn register_battery_sysfs(bat: BatteryDevice) {
+    let name = narf_aml::acpi_scan::acpi_device_bid(&bat.path);
+    let Some(kobj) = crate::acpi_supply_glue::battery_supply_dir(&bat.path, &name) else {
+        return;
+    };
     let acpi_path = bat.path.clone();
     let initial = BatteryReading::read(&bat, None);
     let supply = Arc::new(BatterySupply {
@@ -652,9 +658,10 @@ pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
     // replace its static show callback with the same live snapshot as attrs.
     narf_filesystem::sysfs::kobject_add_uevent_attr(&kobj, String::new());
     let event_supply = supply.clone();
+    let event_name = name.clone();
     kobject_add_attr(&kobj, "uevent", move || {
-        let name = format!("BAT{index}");
-        event_supply.reading().uevent(&name) + &crate::power_supply_ext::uevent_lines(&name)
+        event_supply.reading().uevent(&event_name)
+            + &crate::power_supply_ext::uevent_lines(&event_name)
     });
     let weak = Arc::downgrade(&supply);
     crate::battery::subscribe(move |event| {
@@ -666,25 +673,18 @@ pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
         }
     });
     // Battery hooks (charge-control extensions) attach from here on.
-    crate::power_supply_ext::battery_published(&format!("BAT{index}"), &acpi_path, &kobj);
-}
-
-/// Power-supply name for an `ACPI0003` adapter: its ACPI device name
-/// (last namespace segment, e.g. `\\_SB.PCI0.LPCB.ACAD` -> `ACAD`), as
-/// Linux's `acpi_device_bid()` names it (drivers/acpi/ac.c). Falls back
-/// to `AC` for a degenerate path.
-fn ac_supply_name(path: &str) -> String {
-    match path.rsplit('.').next().map(|s| s.trim_start_matches('\\')) {
-        Some(seg) if !seg.is_empty() => seg.to_string(),
-        _ => "AC".to_string(),
-    }
+    crate::power_supply_ext::battery_published(&name, &acpi_path, &kobj);
 }
 
 /// Enumerated mains adapter with a real cached `_PSR` value. Firmware errors
 /// remain errors in sysfs and are omitted from its self-consistent uevent.
+/// The supply is named after the adapter's ACPI device (`acpi_device_bid`,
+/// `acpi_ac_probe`), e.g. `ACAD`.
 pub fn register_ac_sysfs(adapter: AcAdapter) {
-    let name = ac_supply_name(&adapter.path);
-    let kobj = crate::acpi_supply_glue::ac_supply_dir(&adapter.path, &name);
+    let name = narf_aml::acpi_scan::acpi_device_bid(&adapter.path);
+    let Some(kobj) = crate::acpi_supply_glue::ac_supply_dir(&adapter.path, &name) else {
+        return;
+    };
     kobject_add_attr(&kobj, "type", || "Mains\n".to_string());
     let initial = adapter.present();
     let cache = Arc::new(SupplyCache::new(initial));
@@ -731,7 +731,11 @@ pub fn register_ac_sysfs(adapter: AcAdapter) {
 /// places it under `/sys/devices/virtual/thermal`.
 pub fn register_thermal_zone_sysfs(zone: ThermalZone, index: u32) {
     let node_name = format!("thermal_zone{}", index);
-    let kobj = narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", &node_name);
+    let Some(kobj) =
+        narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", &node_name)
+    else {
+        return;
+    };
     crate::acpi_supply_glue::thermal_zone_links(&zone.path, &kobj);
 
     // "type" → `tz->type`: `acpi_thermal_register_thermal_zone`
@@ -896,7 +900,11 @@ fn register_trip_point_attrs(kobj: &narf_filesystem::sysfs::Kobject, zone: &Ther
 /// Returns the `CoolingDeviceNode` so callers can read/write `cur_state`.
 pub fn register_cooling_device_sysfs(dev: CoolingDeviceNode, index: u32) -> CoolingDeviceNode {
     let node_name = format!("cooling_device{}", index);
-    let kobj = narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", &node_name);
+    let Some(kobj) =
+        narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", &node_name)
+    else {
+        return dev;
+    };
 
     let dev_type = dev.dev_type;
     kobject_add_attr(&kobj, "type", move || format!("{}\n", dev_type));
@@ -1052,9 +1060,9 @@ pub fn populate_power_state() {
 /// `register_cooling_device_sysfs`; this function only does the
 /// read-only sensor/status side.
 pub fn populate_power_supply_and_thermal() {
-    // Batteries: PNP0C0A devices → /sys/class/power_supply/BAT<n>/
-    for (i, bat) in crate::battery::enumerate().into_iter().enumerate() {
-        register_battery_sysfs(bat, i as u32);
+    // Batteries: PNP0C0A devices → <ACPI device>/power_supply/<bid>/
+    for bat in crate::battery::enumerate() {
+        register_battery_sysfs(bat);
     }
 
     // AC adapters: one /sys/class/power_supply/<bid>/ per ACPI0003
@@ -1715,14 +1723,12 @@ mod tests {
     // ── AC supply naming follows the ACPI device name ───────────────
 
     fn smoke_sysfs_ac_supply_name_is_device_bid() -> TestResult {
-        if ac_supply_name("\\_SB.PCI0.LPCB.ACAD") != "ACAD" {
+        use narf_aml::acpi_scan::acpi_device_bid;
+        if acpi_device_bid("\\_SB.PCI0.LPCB.ACAD") != "ACAD" {
             return TestResult::Fail("nested path must name the supply by its last segment");
         }
-        if ac_supply_name("\\_SB.AC") != "AC" {
+        if acpi_device_bid("\\_SB.AC") != "AC" {
             return TestResult::Fail("\\_SB.AC must name the supply AC");
-        }
-        if ac_supply_name("\\") != "AC" {
-            return TestResult::Fail("degenerate path must fall back to AC");
         }
         TestResult::Pass
     }

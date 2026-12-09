@@ -141,7 +141,8 @@ IDs, names `<first ID>:%02x` and parents. Each `AcpiDevice` records `_HID`
 `_HRV`, `_EJ0`, power manageability and resources, and the `_SEG` / `_BBN`
 of a PCI root. It runs AML with no lock held; `scanned()`, `device_name()`,
 `find_child_device()` (glue.c scoring) and `pci_root()` read the record and
-never run AML.
+never run AML. `acpi_device_bid(handle)` is `acpi_device_get_busid`'s bus id
+(`ACPI` for the root, else the NameSeg less up to two trailing `_`).
 
 ## 4. Invariants
 

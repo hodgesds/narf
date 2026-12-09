@@ -17,6 +17,7 @@
 //! to its parent (`device`, when it has one) and its class (`subsystem`)
 //! (`device_add_class_symlinks`).
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 
@@ -32,20 +33,23 @@ pub fn sysfs_create_link(kobj: &Kobject, target: &Kobject, name: &str) {
 /// `device_add` of class device `name` of `class` with parent `parent`:
 /// `<parent>/<class>/<name>/`, its `device` and `subsystem` links, and
 /// `/sys/class/<class>/<name>` pointing at it. Returns the device's
-/// directory (the existing one when called again).
+/// directory (the existing one when called again), `None` when the class
+/// already has another device of that name (`device_add` fails with
+/// `-EEXIST` creating the class link).
 pub fn class_device_with_parent(
     parent: &Arc<Kobject>,
     class: &'static str,
     name: &str,
-) -> Arc<Kobject> {
+) -> Option<Arc<Kobject>> {
     class_device_add(parent, Some(parent), class, name)
 }
 
 /// `device_add` of class device `name` of `class` without a parent:
 /// `/sys/devices/virtual/<class>/<name>/`, its `subsystem` link, and
 /// `/sys/class/<class>/<name>` pointing at it. Returns the device's
-/// directory (the existing one when called again).
-pub fn class_device_virtual(class: &'static str, name: &str) -> Arc<Kobject> {
+/// directory (the existing one when called again), `None` when the class
+/// already has another device of that name.
+pub fn class_device_virtual(class: &'static str, name: &str) -> Option<Arc<Kobject>> {
     let virtual_dir = get_or_create_child(&get_or_create_child(&get_root(), "devices"), "virtual");
     class_device_add(&virtual_dir, None, class, name)
 }
@@ -55,16 +59,24 @@ fn class_device_add(
     parent: Option<&Arc<Kobject>>,
     class: &'static str,
     name: &str,
-) -> Arc<Kobject> {
-    let glue = get_or_create_child(glue_parent, class);
-    let node = get_or_create_child(&glue, name);
+) -> Option<Arc<Kobject>> {
     let class_dir = class_register(class);
+    let glue = get_or_create_child(glue_parent, class);
+    // The class directory names each of its devices once: a directory of
+    // a parentless legacy registration, or a link to another device.
+    let own = rel_link(&class_dir.path(), &format!("{}/{name}", glue.path()));
+    if class_dir.get_child(name).is_some()
+        || class_dir.get_symlink(name).is_some_and(|link| link != own)
+    {
+        return None;
+    }
+    let node = get_or_create_child(&glue, name);
     if let Some(parent) = parent {
         sysfs_create_link(&node, parent, "device");
     }
     sysfs_create_link(&node, &class_dir, "subsystem");
     sysfs_create_link(&class_dir, &node, name);
-    node
+    Some(node)
 }
 
 #[cfg(feature = "kernel-test")]

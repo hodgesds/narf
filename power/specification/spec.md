@@ -71,12 +71,16 @@ and capacity level come from firmware, never fixed healthy readings. Existing
 synthetic UUID/store and netlink event handling is retained.
 
 Each battery / AC adapter also gets the platform device its Linux driver
-binds (`acpi-battery`, `ac`; `acpi_bus::acpi_platform_device`). The battery
-supply sits under its ACPI device (`…/PNP0C0A:00/power_supply/BAT<n>`,
-`sysfs_add_battery`), the AC supply under the platform device
-(`…/ACPI0003:00/power_supply/<bid>`, `acpi_ac_probe`), each with `device`,
-`subsystem` and a `/sys/class/power_supply/<name>` link. A namespace object
-without a published ACPI device keeps a parentless class directory. Each
+binds (`acpi-battery`, `ac`; `acpi_bus::acpi_platform_device`). Both
+supplies are named after their ACPI device's bus id
+(`aml::acpi_scan::acpi_device_bid`: the NameSeg less up to two trailing
+`_`, e.g. `BAT0`, `ACAD`). The battery supply sits under its ACPI device
+(`…/PNP0C0A:00/power_supply/<bid>`, `sysfs_add_battery`), the AC supply
+under the platform device (`…/ACPI0003:00/power_supply/<bid>`,
+`acpi_ac_probe`), each with `device`, `subsystem` and a
+`/sys/class/power_supply/<name>` link; a second supply of a name already in
+the class is not registered (`-EEXIST`). A namespace object without a
+published ACPI device keeps a parentless class directory. Each
 ACPI thermal zone is a parentless thermal class device,
 `/sys/devices/virtual/thermal/thermal_zone<N>` linked from
 `/sys/class/thermal`, with `type` `acpitz` (`acpi_thermal_register_thermal_zone`);

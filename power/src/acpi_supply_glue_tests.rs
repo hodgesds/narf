@@ -71,10 +71,18 @@ fn smoke_power_acpi_supply_parents() -> TestResult {
     let class = class_register("power_supply");
     let lone = battery_supply_dir("\\_SB.NARF.NONE", "NARFTB0");
     let r = check(
-        lone.path() == "/sys/class/power_supply/NARFTB0"
-            && lone.get_symlink("subsystem").as_deref() == Some("../../../class/power_supply"),
+        lone.as_ref().is_some_and(|lone| {
+            lone.path() == "/sys/class/power_supply/NARFTB0"
+                && lone.get_symlink("subsystem").as_deref() == Some("../../../class/power_supply")
+        }),
         "supply without an ACPI device not parentless",
-    );
+    )
+    .and_then(|()| {
+        check(
+            ac_supply_dir("\\_SB.NARF.NON2", "NARFTB0").is_none(),
+            "a second supply of the same name",
+        )
+    });
     class.remove_child("NARFTB0");
     if let Err(e) = r {
         return TestResult::Fail(e);
@@ -89,6 +97,8 @@ fn smoke_power_acpi_supply_parents() -> TestResult {
     let pdev = acpi_primary_physical_node(&handle);
     let ac = ac_supply_dir(&handle, "NARFTA0");
     let r = (|| {
+        let bat = bat.as_ref().ok_or("battery supply refused")?;
+        let ac = ac.as_ref().ok_or("AC supply refused")?;
         check(
             bat.path() == format!("{}/power_supply/NARFTB1", adev.path()),
             "battery supply not under its ACPI device",
@@ -189,7 +199,11 @@ fn smoke_power_acpi_thermal_zone_links() -> TestResult {
     let Some((name, handle)) = free_acpi_device() else {
         return TestResult::Pass;
     };
-    let tz = narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", "narf_test_zone");
+    let Some(tz) =
+        narf_filesystem::sysfs::class_glue::class_device_virtual("thermal", "narf_test_zone")
+    else {
+        return TestResult::Fail("zone refused");
+    };
     thermal_zone_links(&handle, &tz);
     let adev = acpi_device_kobj(&handle);
     let pdev = acpi_primary_physical_node(&handle);

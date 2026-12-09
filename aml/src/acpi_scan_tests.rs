@@ -452,3 +452,24 @@ fn smoke_acpi_scan_find_child() -> TestResult {
     })())
 }
 kernel_test_in!("aml/acpi_scan", smoke_acpi_scan_find_child);
+
+/// `acpi_device_get_busid`: the NameSeg with at most two trailing `_`
+/// dropped; `ACPI` for the root.
+fn smoke_acpi_scan_device_bid() -> TestResult {
+    let cases = [
+        ("\\", "ACPI"),
+        ("\\_SB.PCI0.LPCB.EC0.BAT0", "BAT0"),
+        ("\\_SB.PCI0.LPCB.EC0", "EC0"),
+        ("\\_SB.AC", "AC"),
+        ("\\_SB.A", "A_"),
+        ("\\_TZ.TZ00", "TZ00"),
+        ("\\_SB", "_SB"),
+    ];
+    for (handle, bid) in cases {
+        if acpi_device_bid(handle) != bid {
+            return TestResult::Fail("bus id differs from acpi_device_get_busid");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("aml/acpi_scan", smoke_acpi_scan_device_bid);

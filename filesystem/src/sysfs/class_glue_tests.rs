@@ -21,8 +21,12 @@ fn check(ok: bool, what: &'static str) -> Result<(), &'static str> {
 fn smoke_sysfs_class_device_with_parent() -> TestResult {
     let devices = get_or_create_child(&get_root(), "devices");
     let parent = get_or_create_child(&devices, "narf-class-glue-test");
-    let node = class_device_with_parent(&parent, "power_supply", "NARFTBAT");
+    let Some(node) = class_device_with_parent(&parent, "power_supply", "NARFTBAT") else {
+        devices.remove_child("narf-class-glue-test");
+        return TestResult::Fail("class device refused");
+    };
     let class = class_register("power_supply");
+    let other = get_or_create_child(&devices, "narf-class-glue-other");
     let r = (|| {
         check(
             node.path() == "/sys/devices/narf-class-glue-test/power_supply/NARFTBAT",
@@ -42,16 +46,19 @@ fn smoke_sysfs_class_device_with_parent() -> TestResult {
             "/sys/class link",
         )?;
         check(
-            Arc::ptr_eq(
-                &node,
-                &class_device_with_parent(&parent, "power_supply", "NARFTBAT"),
-            ),
+            class_device_with_parent(&parent, "power_supply", "NARFTBAT")
+                .is_some_and(|again| Arc::ptr_eq(&node, &again)),
             "second call made another directory",
+        )?;
+        check(
+            class_device_with_parent(&other, "power_supply", "NARFTBAT").is_none(),
+            "a second device of the same name in the class",
         )?;
         Ok(())
     })();
     class.remove_symlink("NARFTBAT");
     devices.remove_child("narf-class-glue-test");
+    devices.remove_child("narf-class-glue-other");
     match r {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),
@@ -65,9 +72,9 @@ kernel_test_in!(
 /// A parentless class device: `/sys/devices/virtual/<class>/<name>`, no
 /// `device` link.
 fn smoke_sysfs_class_device_virtual() -> TestResult {
-    let node = class_device_virtual("thermal", "narf_glue_zone");
     let class = class_register("thermal");
     let r = (|| {
+        let node = class_device_virtual("thermal", "narf_glue_zone").ok_or("refused")?;
         check(
             node.path() == "/sys/devices/virtual/thermal/narf_glue_zone",
             "parentless class device not under /sys/devices/virtual",

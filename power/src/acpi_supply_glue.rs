@@ -36,16 +36,22 @@ const BATTERY_DRIVER: &str = "acpi-battery";
 const AC_DRIVER: &str = "ac";
 const THERMAL_DRIVER: &str = "acpi-thermal";
 
-/// A supply with no parent device: `/sys/class/power_supply/<name>`.
-fn parentless_supply(name: &str) -> Arc<Kobject> {
-    let kobj = class_device_register(class_register("power_supply"), name);
+/// A supply with no parent device: `/sys/class/power_supply/<name>`;
+/// `None` when the class already has a device of that name.
+fn parentless_supply(name: &str) -> Option<Arc<Kobject>> {
+    let class = class_register("power_supply");
+    if class.get_symlink(name).is_some() || class.get_child(name).is_some() {
+        return None;
+    }
+    let kobj = class_device_register(class, name);
     kobj.add_symlink("subsystem", "../../../class/power_supply");
-    kobj
+    Some(kobj)
 }
 
 /// The `power_supply` device directory of the battery of namespace object
-/// `handle`, named `name`.
-pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Arc<Kobject> {
+/// `handle`, named `name`; `None` when the class already has another
+/// supply of that name (`power_supply_register` fails with `-EEXIST`).
+pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Option<Arc<Kobject>> {
     let _ = acpi_platform_device(handle, BATTERY_DRIVER);
     match acpi_device_kobj(handle) {
         Some(adev) => class_device_with_parent(&adev, "power_supply", name),
@@ -54,8 +60,8 @@ pub(crate) fn battery_supply_dir(handle: &str, name: &str) -> Arc<Kobject> {
 }
 
 /// The `power_supply` device directory of the AC adapter of namespace
-/// object `handle`, named `name`.
-pub(crate) fn ac_supply_dir(handle: &str, name: &str) -> Arc<Kobject> {
+/// object `handle`, named `name`; `None` as for a battery.
+pub(crate) fn ac_supply_dir(handle: &str, name: &str) -> Option<Arc<Kobject>> {
     match acpi_platform_device(handle, AC_DRIVER) {
         Some(pdev) => class_device_with_parent(&pdev, "power_supply", name),
         None => parentless_supply(name),

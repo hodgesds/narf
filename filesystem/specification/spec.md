@@ -2736,7 +2736,9 @@ name)` places a class device as `device_add` does
 (`<parent>/<class>/<name>` with `device` / `subsystem` links and the
 `/sys/class/<class>/<name>` link); `class_device_virtual(class, name)` is
 the parentless case (`/sys/devices/virtual/<class>/<name>`, no `device`
-link); `sysfs_create_link(kobj, target, name)` stores a relative link.
+link); both return `None` when the class already has another device of
+that name (`-EEXIST`). `sysfs_create_link(kobj, target, name)` stores a
+relative link.
 `/sys/module/<name>/` is the module kset (kernel/params.c), shared by
 built-in parameters and loadable modules:
 
