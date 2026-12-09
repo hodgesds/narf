@@ -380,6 +380,74 @@ kernel_test_in!(
     smoke_abi_lazy_umount_waits_for_a_mapping
 );
 
+/// The same with `MAP_POPULATE`, whose private copies are read at `mmap`:
+/// the VMA is still the file's (`vm_file`), and holds its mount.
+fn smoke_abi_lazy_umount_waits_for_a_populated_mapping() -> TestResult {
+    const PROT_READ: u64 = 1;
+    const MAP_PRIVATE: u64 = 2;
+    const MAP_POPULATE: u64 = 0x8000;
+    with_count_files_fs(c"/abi-umount-populate", |fs| {
+        // SAFETY: kernel tests run with paging enabled; the new root inherits
+        // only the kernel half and is owned by this test.
+        let aspace = match unsafe { narf_memory::AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return Err("failed to create the test address space"),
+        };
+        *MAP_AS.lock() = Some(aspace);
+        crate::handlers::install_address_space_lookup(lookup_map_as);
+        let result = (|| {
+            let fd = match call(
+                Syscall::Openat.raw(),
+                a3(AT_FDCWD, c"/abi-umount-populate/f".as_ptr() as u64, 0, 0),
+            ) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("opening the file failed"),
+            };
+            let mapped = call(
+                Syscall::Mmap.raw(),
+                SyscallArgs {
+                    arg0: 0,
+                    arg1: 4096,
+                    arg2: PROT_READ,
+                    arg3: MAP_PRIVATE | MAP_POPULATE,
+                    arg4: fd,
+                    arg5: 0,
+                },
+            );
+            let _ = call(Syscall::Close.raw(), a0(fd));
+            let addr = match mapped {
+                Some(addr) if addr > 0 => addr as u64,
+                _ => return Err("mmap(MAP_POPULATE) of the file failed"),
+            };
+            let detached = umount2(c"/abi-umount-populate", MNT_DETACH);
+            narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+            let synced_while_mapped = fs.syncs();
+            let unmapped = call(Syscall::Munmap.raw(), a1(addr, 4096));
+            narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+            if detached != Some(0) {
+                return Err("umount2(MNT_DETACH) failed");
+            }
+            if unmapped != Some(0) {
+                return Err("munmap failed");
+            }
+            if synced_while_mapped != 0 {
+                return Err("a lazy unmount synced while a populated mapping of it was left");
+            }
+            if fs.syncs() != 1 {
+                return Err("the munmap of the populated mapping did not sync the filesystem");
+            }
+            Ok(())
+        })();
+        crate::handlers::restore_address_space_lookup(None);
+        *MAP_AS.lock() = None;
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/umount-sync",
+    smoke_abi_lazy_umount_waits_for_a_populated_mapping
+);
+
 /// `umount2(MNT_DETACH)` of the filesystem a running program was exec'd
 /// from leaves the superblock active — `mm->exe_file` holds the mount — and
 /// it is synced once the task's executable is replaced (exec, exit).

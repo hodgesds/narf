@@ -232,7 +232,7 @@ pub unsafe fn load_elf_into_at(
     // SAFETY: forwarding this function's own contract; `None` selects the
     // historical eager-copy path unchanged — with no file there is no
     // demand-paged segment. The writable flag is moot without a file.
-    unsafe { load_elf_into_at_file(bytes, addr_space, vaddr_bias, None, true) }
+    unsafe { load_elf_into_at_file(bytes, addr_space, vaddr_bias, None, true, None) }
 }
 
 /// [`load_elf_into_at`], optionally demand-paging the file image.
@@ -282,12 +282,13 @@ pub unsafe fn load_elf_into_at(
 ///
 /// Returns the entry point. Demand-paged segments fault in on first touch
 /// after the new image starts; there is no eager page-in.
-pub unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
+pub(crate) unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
     vaddr_bias: u64,
     file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
+    provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
     let image = crate::elf::parse_from(src)?;
     // An image goes only into an address space laid out for its class: an
@@ -307,6 +308,7 @@ pub unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
             vaddr_bias,
             file,
             demand_writable_segments,
+            provenance,
         )
     }
 }
@@ -322,6 +324,11 @@ pub unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
 /// # Safety
 /// Same contract as [`load_elf_into_at_file`]; additionally `image` must be the
 /// parse of `src`, since the segment offsets it carries are used to read it.
+///
+/// `provenance`, when given, is what each demand-paged segment's owner row
+/// carries (`vma->vm_file`): its identity and the reference on the mount
+/// the file was opened through. The program's own segments pass `None`:
+/// the exec image table names them, and `mm->exe_file` holds their mount.
 unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     image: &ExecImage,
     src: &S,
@@ -329,6 +336,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
     vaddr_bias: u64,
     file: Option<&alloc::sync::Arc<dyn narf_filesystem::FileOps>>,
     demand_writable_segments: bool,
+    provenance: Option<&alloc::sync::Arc<crate::mapped_file::MappingProvenance>>,
 ) -> Result<u64, LoadBytesError> {
     if image.segments.is_empty() {
         return Err(LoadBytesError::Load(LoadError::NoSegments));
@@ -535,9 +543,12 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 // reproduced.
                                 zero_from: (seg.mem_size > seg.file_size)
                                     .then(|| seg.file_off.wrapping_add(seg.file_size)),
-                                // Exec provenance lives in the exec image table
-                                // (`/proc/<pid>/maps` consults it after owners).
-                                provenance: None,
+                                // The program's identity lives in the exec
+                                // image table (`/proc/<pid>/maps` consults it
+                                // after owners); an interpreter's segments
+                                // carry theirs, with its mount, as any
+                                // `vm_file` mapping does.
+                                provenance: provenance.cloned(),
                             },
                             || {
                                 // SAFETY: the VMA transaction and the owner
@@ -722,7 +733,8 @@ pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
         // the bias was chosen and checked against the compat window above.
         // The program image demand-pages writable segments too: nothing
         // writes its pages before first touch (see `load_elf_into_at_file`).
-        let entry = unsafe { load_image_into_at(&image, src, &addr_space, bias, file, true) }?;
+        let entry =
+            unsafe { load_image_into_at(&image, src, &addr_space, bias, file, true, None) }?;
         // SAFETY: AS constructed by `new_for_user_compat32`; regions just
         // pushed by `load_image_into_at`.
         unsafe { addr_space.materialize() }
@@ -761,7 +773,7 @@ pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     // SAFETY: Valid memory or trusted environment
     // The program image demand-pages writable segments too: nothing
     // writes its pages before first touch (see `load_elf_into_at_file`).
-    let entry = unsafe { load_image_into_at(&image, src, &addr_space, bias, file, true) }?;
+    let entry = unsafe { load_image_into_at(&image, src, &addr_space, bias, file, true, None) }?;
 
     // Install PTEs.
     // SAFETY: AS constructed by `new_for_user`; regions just pushed

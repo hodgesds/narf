@@ -2142,12 +2142,13 @@ as `generic_shutdown_super` ignores them.
   `sync_filesystem` before the filesystem's reconfigure, as every Linux disk
   filesystem's `->reconfigure` does.
 
-Not yet references, unlike Linux: the segments of an ELF interpreter the
-exec loader maps (the libraries it maps itself with `mmap(2)` are), and a
-`MAP_POPULATE`/`MAP_LOCKED` private file copy, which registers no file
-owner. A task's root and cwd are kept as paths, so after `MNT_DETACH` the
+Every file mapping is one: those `mmap(2)` makes, the private copies
+`MAP_POPULATE` and `MAP_LOCKED` read at once (which keep their file-owner
+row, as Linux keeps `vm_file`), and the segments of the ELF interpreter the
+exec loader maps; the program's own segments are covered by `mm->exe_file`.
+A task's root and cwd are kept as paths, so after `MNT_DETACH` the
 reference keeps the superblock active but a walk from them no longer
-reaches the detached mount.
+reaches the detached mount (§10).
 
 ### 3.6 Filesystem driver interface
 
@@ -3617,4 +3618,29 @@ process if not needed (production hardening).
 
 ## 10. Open questions
 
-(none — all v0.1 questions resolved in §8)
+(All v0.1 questions are resolved in §8.)
+
+### 10.1 A task's root and cwd as `struct path`
+
+A task's root and cwd are kept as path strings (`ROOT_DIR_TABLE`,
+`CWD_TABLE`, keyed by fs_struct), each with a reference on the
+superblock of the mount it was taken on (§3.5.2). Linux keeps them as
+`struct path`, a mount and a dentry, and resolution starts from those
+objects, not from a string looked up again in the mount table. The
+differences that follow:
+
+- After `umount2(MNT_DETACH)` the reference keeps the superblock active,
+  but a walk from a root or cwd on the detached mount resolves its path in
+  the live table and no longer reaches the detached tree, where Linux
+  keeps walking it.
+- A root or cwd whose path is later covered by another mount, or moved
+  with `MS_MOVE`, follows the path, not the mount and directory it was
+  taken on.
+- A cwd outside the task's root cannot be expressed. `pivot_root` clamps
+  the caller's to its new root, and leaves another task's cwd where it is
+  when the new root falls outside that task's root.
+
+Closing them means resolving from a (mount, directory) pair held by the
+fs_struct, which changes the path walk's starting point for every
+syscall that takes a relative path or `AT_FDCWD`. That redesign is
+deferred.
