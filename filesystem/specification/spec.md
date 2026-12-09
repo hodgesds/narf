@@ -1983,8 +1983,15 @@ On x86, `/sys/devices/system/cpu/vulnerabilities/` publishes the Linux
 read-only vulnerability attributes. For `spectre_v2` and
 `spec_store_bypass`, each read samples the online CPU mask and the controls
 verified by the most recent per-CPU policy transition. A common verified
-AutoIBRS configuration reports the mechanism, STIBP and IBPB policy. A common
-verified SSBD setting reports disabled speculative store bypass. Other outcomes
+AutoIBRS configuration reports the mechanism, STIBP and IBPB policy.
+`spec_store_bypass` carries Linux's `ssb_strings[]` for the system's
+Speculative Store Bypass mode (`arch/specification/cpu-security.md`):
+`Not affected` on a CPU without the flaw, `Vulnerable` when nothing mitigates
+it, `Mitigation: Speculative Store Bypass disabled` when SSBD is verified in
+every online CPU's baseline, and
+`Mitigation: Speculative Store Bypass disabled via prctl` (the default) or
+`... via prctl and seccomp` when every online CPU's task switch is verified
+and armed. Other outcomes
 describe the known state or report unknown, including mixed or unverified
 online CPUs. The remaining attributes report `Not affected` only when
 the per-CPU telemetry snapshots establish hardware immunity across every

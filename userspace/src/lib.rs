@@ -99,6 +99,7 @@ mod rps_files;
 pub mod seccomp;
 pub mod select;
 pub mod socket;
+pub mod speculation;
 pub mod syscall;
 pub mod sysvipc;
 pub mod task;

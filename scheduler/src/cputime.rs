@@ -117,6 +117,11 @@ pub struct TaskCputime {
     cpu: AtomicU32,
     /// `task_nice(p) > 0`: this task's user time is the `nice` column.
     nice: AtomicBool,
+    /// Linux `TIF_SSBD`: the task runs with Speculative Store Bypass
+    /// disabled. Kept alongside the dispatch identity, as the resctrl token
+    /// is, so the switch path reads it without looking the task up.
+    #[cfg(target_arch = "x86_64")]
+    ssbd: AtomicBool,
     /// Time spent runnable but waiting for a CPU, in TSC cycles (Linux
     /// `sched_info.run_delay`, `/proc/<pid>/schedstat`'s second field).
     run_delay_cycles: AtomicU64,
@@ -160,6 +165,8 @@ impl TaskCputime {
             stime_ns: AtomicU64::new(0),
             cpu: AtomicU32::new(u32::MAX),
             nice: AtomicBool::new(false),
+            #[cfg(target_arch = "x86_64")]
+            ssbd: AtomicBool::new(false),
             run_delay_cycles: AtomicU64::new(0),
             dispatches: AtomicU64::new(0),
         }
@@ -200,6 +207,21 @@ impl TaskCputime {
     /// the `nice` column (`account_user_time`) from its next user entry.
     pub fn set_nice(&self, nice: i8) {
         self.nice.store(nice > 0, Ordering::Relaxed);
+    }
+
+    /// Set or clear the task's Speculative Store Bypass Disable request
+    /// (Linux `TIF_SSBD`). It reaches the CPU the next time the task is
+    /// switched in; a task changing its own calls [`refresh_ssbd`] to apply
+    /// it at once.
+    #[cfg(target_arch = "x86_64")]
+    pub fn set_ssbd(&self, on: bool) {
+        self.ssbd.store(on, Ordering::Release);
+    }
+
+    /// Whether the task asked to run with Speculative Store Bypass disabled.
+    #[cfg(target_arch = "x86_64")]
+    pub fn ssbd(&self) -> bool {
+        self.ssbd.load(Ordering::Acquire)
     }
 
     /// Current `utime`/`stime`, including the open span when the task is
@@ -520,6 +542,28 @@ unsafe fn transition(next: impl FnOnce(ContextWord) -> ContextWord) -> ContextWo
         if !task.is_null() && task != task_of(old) {
             // SAFETY: caller contract — `task` is live while installed.
             unsafe { (*task).cpu.store(cpu as u32, Ordering::Release) };
+            // Speculative Store Bypass follows the task (Linux
+            // `__switch_to_xtra` -> `__speculation_ctrl_update`, TIF_SSBD).
+            // A task comes to run on this CPU only by having its identity
+            // installed here: executor dispatch (`poll_with_domain` ->
+            // `dispatch_enter`), and every stackful switch-in through
+            // `stackful::cputime_switch_to` (`poll_to_yield`, the direct
+            // handoff in `try_direct_handoff` and its return in
+            // `finish_direct_handoff`), and the restore after a nested
+            // poll. This is not the address-space switch: two tasks of one
+            // process differ here and share a root. Words that name no task
+            // (the executor between polls, idle, softirq) leave the CPU as
+            // the last task had it; no user code runs under them. SPEC_CTRL
+            // is written only when the incoming task differs from that one.
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: caller contract — on `cpu` with interrupts masked,
+            // and `task` is live while installed.
+            unsafe {
+                narf_arch::x86_64::spec_ctrl::switch_task_ssbd(
+                    cpu,
+                    (*task).ssbd.load(Ordering::Relaxed),
+                );
+            }
         }
         let identity = match new & CTX_MASK {
             CTX_IDLE => IDLE_IDENTITY,
@@ -548,6 +592,29 @@ pub fn refresh_cache_allocation() -> bool {
         let token =
             unsafe { task.as_ref() }.map_or(0, |t| t.cache_allocation.load(Ordering::Acquire));
         crate::cache_allocation::switch(cpu, token)
+    })
+}
+
+/// Apply the running task's Speculative Store Bypass request to this CPU
+/// now, after the task changed its own ([`TaskCputime::set_ssbd`]): Linux
+/// `speculation_ctrl_update_current`. A change made to another task needs
+/// no call; it applies when that task is next switched in.
+#[cfg(target_arch = "x86_64")]
+pub fn refresh_ssbd() {
+    masked(|| {
+        let cpu = this_cpu();
+        let task = task_of(CELLS[cpu].cur.load(Ordering::Relaxed));
+        // SAFETY: only this CPU changes its context, with interrupts masked,
+        // and the installed task is live while installed.
+        if let Some(task) = unsafe { task.as_ref() } {
+            // SAFETY: on `cpu` with interrupts masked.
+            unsafe {
+                narf_arch::x86_64::spec_ctrl::switch_task_ssbd(
+                    cpu,
+                    task.ssbd.load(Ordering::Relaxed),
+                );
+            }
+        }
     })
 }
 

@@ -63,6 +63,8 @@ pub unsafe fn enable_bhi_dis_s() {
     unsafe {
         wrmsr(MSR_IA32_SPEC_CTRL, v | SPEC_CTRL_BHI_DIS_S);
     }
+    // The per-task SSBD switch rewrites SPEC_CTRL from its own baseline.
+    crate::x86_64::spec_ctrl::rebase_ssbd_switch(SPEC_CTRL_BHI_DIS_S, 0);
 }
 
 /// Clear the bit.
@@ -76,4 +78,5 @@ pub unsafe fn disable_bhi_dis_s() {
     unsafe {
         wrmsr(MSR_IA32_SPEC_CTRL, v & !SPEC_CTRL_BHI_DIS_S);
     }
+    crate::x86_64::spec_ctrl::rebase_ssbd_switch(0, SPEC_CTRL_BHI_DIS_S);
 }

@@ -1372,6 +1372,20 @@ dispatch, migration, and direct handoff. With allocation inactive, switches
 perform a gate check with no PID lookup or MSR access. Real CPU resets and
 sleep invalidate active register ownership before resumed work uses it.
 
+The same identity carries the task's Speculative Store Bypass Disable request
+(`TaskCputime::set_ssbd`, Linux `TIF_SSBD`). Whenever `transition` installs a
+context word that names a task different from the previous word's, it calls
+`narf_arch::x86_64::spec_ctrl::switch_task_ssbd(cpu, task.ssbd)`: the hook
+sits beside the store of the task's CPU, inside the transition's
+interrupt-masked write section. Every way a task comes to run passes it:
+executor dispatch, stackful switch-in, direct handoff and its return, and the
+restore after a nested poll. Words that name no task (the executor between
+polls, idle, softirq) do not call it, so the CPU keeps the last task's
+setting until another task is installed; `SPEC_CTRL` is written only when the
+incoming task's setting differs from that. A task changing its own request
+calls `cputime::refresh_ssbd()`; a change made to another task applies at
+that task's next switch-in.
+
 Linux `kernel/sched/cputime.c` with `VIRT_CPU_ACCOUNTING_GEN` (time measured at
 every transition) and `IRQ_TIME_ACCOUNTING` (interrupt time removed from the
 interrupted context). Source of `/proc/stat`'s CPU lines and `ctxt`, and of
@@ -1384,7 +1398,13 @@ impl TaskCputime {
     pub const fn new() -> Self;
     pub fn sample(&self) -> TaskTimes;      // includes the open span
     pub fn set_nice(&self, nice: i8);       // nice > 0 ⇒ `nice` column
+    #[cfg(target_arch = "x86_64")]
+    pub fn set_ssbd(&self, on: bool);       // Linux TIF_SSBD
+    #[cfg(target_arch = "x86_64")]
+    pub fn ssbd(&self) -> bool;
 }
+#[cfg(target_arch = "x86_64")]
+pub fn cputime::refresh_ssbd();             // apply the running task's TIF_SSBD now
 pub struct TaskTimes { pub utime_ns: u64, pub stime_ns: u64 }
 pub struct CpuTimes { pub user, nice, system, idle, iowait, irq, softirq, steal: u64 } // ns
 pub fn cpu_times(cpu: usize) -> CpuTimes;   // lock-free, includes the open span
@@ -1611,6 +1631,15 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
   stack — pays only its own small frames.
 - A task initially polls in its spawn domain and resumes in its saved domain;
   scope entry/exit updates the same task-owned logical authority state.
+- **On x86_64 a task runs with its own Speculative Store Bypass setting.**
+  While a CPU's context word names task T, that CPU's `SPEC_CTRL.SSBD`
+  equals T's `TIF_SSBD` as of the word's installation or T's last
+  `cputime::refresh_ssbd()` (§3.4.1). User code of T runs only under a word
+  that names T, so no task's user code runs with another task's setting. The
+  hook must stay at the single point every switch passes, `cputime`'s
+  `transition`; a switch path that changed the running task without
+  installing its identity there would break both this and CPU-time
+  accounting.
 - A user task polls with its own address-space root active. On both
   architectures the executor captures the complete incoming root once, retains
   an `Arc` to every root while hardware can reference it, skips the register

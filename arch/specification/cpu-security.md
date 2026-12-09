@@ -7,7 +7,9 @@
 This spec also defines the cross-architecture, per-CPU **baseline**
 speculation policy in `arch::speculation`. The protected boot default maps to
 AMD Automatic IBRS when advertised and accepted, otherwise legacy IBRS, plus
-STIBP + SSBD on x86_64; aarch64 uses PSTATE.SSBS. Automatic IBRS is enabled
+STIBP on x86_64; aarch64 uses PSTATE.SSBS. SSBD is not part of the x86_64
+baseline unless the command line asks for it: it follows the running task
+(see "Speculative Store Bypass" below). Automatic IBRS is enabled
 through `IA32_EFER.AIBRSE` and legacy `IA32_SPEC_CTRL.IBRS` is then cleared, so
 the privilege-transition protection does not penalise user-mode indirect
 branches. A hypervisor that enumerates but rejects AIBRSE falls back to legacy
@@ -42,6 +44,61 @@ On x86, the interrupt subsystem can coordinate this primitive across all CPUs.
 The host sysfs interface reports the current policy and can reapply a protected
 baseline. Runtime requests to weaken the baseline still require a workload
 isolation authority above the HAL.
+
+### Speculative Store Bypass (x86_64)
+
+NARF treats Speculative Store Bypass (Spectre v4) as Linux does
+(`arch/x86/kernel/cpu/bugs.c`). The system runs in one mode, selected on the
+boot CPU before any CPU applies its policy and never changed afterwards:
+
+| `spec_store_bypass_disable=` | mode (`spec_ctrl::SsbMode`) | `SPEC_CTRL.SSBD` | `vulnerabilities/spec_store_bypass` and boot log |
+|---|---|---|---|
+| `off`, or `nospec_store_bypass_disable` | `None` | never set | `Vulnerable` |
+| `on` | `Disable` | set in every CPU's baseline | `Mitigation: Speculative Store Bypass disabled` |
+| `prctl`; `auto`; absent | `Prctl` | set while a task that asked for it runs | `Mitigation: Speculative Store Bypass disabled via prctl` |
+| `seccomp` | `Seccomp` | as `Prctl`; a task entering seccomp without `SECCOMP_FILTER_FLAG_SPEC_ALLOW` is force-disabled | `Mitigation: Speculative Store Bypass disabled via prctl and seccomp` |
+
+**The default is `Prctl`: a task is not protected against Speculative Store
+Bypass unless it opts in** with `prctl(PR_SET_SPECULATION_CTRL,
+PR_SPEC_STORE_BYPASS, ...)`, exactly as on Linux. SSBD costs every
+store-to-load forward of every task; Linux made the same trade in 2018 and
+NARF follows it. A deployment that wants the old always-on posture boots with
+`spec_store_bypass_disable=on`.
+
+Selection (`spec_ctrl::select_ssb_mitigation`, Linux `ssb_select_mitigation`):
+
+- A CPU without the flaw is `None` and reports `Not affected`. The flaw
+  (`X86_BUG_SPEC_STORE_BYPASS`) is assumed unless the CPU is on Linux's
+  `NO_SSB` / `NO_SPECULATION` whitelist (AMD families 0fh to 12h, the
+  Silvermont and Airmont Atoms, Knights Landing/Mill, the in-order Atoms) or
+  enumerates `IA32_ARCH_CAPABILITIES.SSB_NO` or AMD `SSB_NO`
+  (CPUID 8000_0008h EBX[26]).
+- A CPU with the flaw and no `SPEC_CTRL` SSBD control is `None` and reports
+  `Vulnerable`, whatever the command line says.
+- `spec_store_bypass_disable=` takes the last valid value; an unknown value is
+  ignored and logged. `nospec_store_bypass_disable` anywhere on the line wins.
+  Parameter names accept `-` for `_`, and parsing stops at a standalone `--`.
+
+Only the `SPEC_CTRL` form of SSBD is driven: Intel `SPEC_CTRL_SSBD`
+(CPUID 7.0 EDX[31]) and AMD `AMD_SSBD` (CPUID 8000_0008h EBX[24]). That
+control is per logical CPU, so switching it for one task needs no SMT-sibling
+coordination; Zen 2 and later, including Zen 4, advertise it. Linux also
+drives AMD's `LS_CFG` form (families 15h to 17h without `AMD_SSBD`, where the
+bit is shared by the two threads of a Zen core and needs a per-core
+reference count) and the paravirtual `VIRT_SPEC_CTRL` form. NARF drives
+neither: those CPUs select `None`.
+
+Per-task switching (`spec_ctrl::switch_task_ssbd`, Linux
+`__speculation_ctrl_update`): in the per-task modes each CPU's policy
+transition leaves SSBD clear in the baseline, verifies that `SPEC_CTRL` takes
+and drops the bit, records the verified baseline and arms that CPU's task
+switch (`X86Controls::ssbd_switch`). A CPU that advertises SSBD and does not
+honour it fails the transition. The scheduler then calls `switch_task_ssbd`
+with the incoming task's `TIF_SSBD` whenever it installs a task identity on a
+CPU; the function compares against the CPU's own mirror of the running
+task's setting and writes `SPEC_CTRL` (baseline, with or without SSBD) only
+when they differ. A re-applied policy restores the running task's bit before
+it returns. An unarmed CPU records requests and writes nothing.
 
 A per-workload syscall/cgroup controller belongs above this HAL. It resolves policy
 to a CPU set, pins or drains affected tasks, accounts for SMT siblings, then
@@ -161,6 +218,19 @@ lives where the page-table builder is.
 to x86 SSBD: **0 forbids** potentially exploitable speculative store bypass;
 1 permits it. v8.5+ provides `MSR SSBS, #0/#1`
 or via `MSR SCTLR_EL1.DSSBS`.
+
+NARF enters EL0 with `SPSR_EL1` zero, so every task runs with
+`PSTATE.SSBS` clear: the mitigation is always on where the CPU has SSBS.
+That is Linux's `ssbd=force-on` policy (`arch/arm64/kernel/proton-pack.c`),
+and `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_STORE_BYPASS)` answers as Linux
+does under it: a task may ask for the mitigation it already has, and may not
+turn it off. Linux's default, `ssbd=kernel`, runs user tasks with
+`PSTATE.SSBS` set unless they opt in; NARF does not implement that policy,
+nor the firmware (`ARCH_WORKAROUND_2`) mitigation for CPUs without SSBS. The
+prctl answer does not consult Linux's list of cores that do not have the
+flaw (`spectre_v4_safe_list`), which the sysfs attribute does
+(`filesystem/src/sysfs/vulnerabilities_arm64.rs`): such a core without SSBS
+reports `PR_SPEC_ENABLE` where Linux reports `PR_SPEC_NOT_AFFECTED`.
 
 ### 3.3 API
 

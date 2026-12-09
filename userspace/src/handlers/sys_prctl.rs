@@ -368,11 +368,28 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             // prctl has no flags, so TSYNC & co. are seccomp(2)-only.
             ctx.set_return(crate::seccomp::prctl_set_seccomp(arg_a, arg_b));
         }
-        52 /* PR_GET_SPECULATION_CTRL */ | 53 /* PR_SET_SPECULATION_CTRL */ => {
-            // Linux validates unused arguments before consulting the architecture.
-            // NARF's baseline follows a CPU. No per-task control is implemented.
-            let invalid = args.arg3 != 0 || args.arg4 != 0 || (op == 52 && arg_b != 0);
-            ctx.set_return(errno_ret(if invalid { EINVAL } else { ENODEV }));
+        crate::speculation::PR_GET_SPECULATION_CTRL => {
+            // kernel/sys.c: `if (arg3 || arg4 || arg5) return -EINVAL;`,
+            // before the architecture is consulted.
+            ctx.set_return(if arg_b != 0 || args.arg3 != 0 || args.arg4 != 0 {
+                errno_ret(EINVAL)
+            } else {
+                match crate::speculation::prctl_get(task, arg_a) {
+                    Ok(state) => SyscallReturn::ok(state),
+                    Err(errno) => errno_ret(errno),
+                }
+            });
+        }
+        crate::speculation::PR_SET_SPECULATION_CTRL => {
+            // kernel/sys.c: `if (arg4 || arg5) return -EINVAL;`.
+            ctx.set_return(if args.arg3 != 0 || args.arg4 != 0 {
+                errno_ret(EINVAL)
+            } else {
+                match crate::speculation::prctl_set(task, arg_a, arg_b) {
+                    Ok(()) => SyscallReturn::ok(0),
+                    Err(errno) => errno_ret(errno),
+                }
+            });
         }
         0x53564d41 /* PR_SET_VMA */ => {
             ctx.set_return(SyscallReturn::ok(0));

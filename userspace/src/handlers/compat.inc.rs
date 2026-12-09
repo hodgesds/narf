@@ -3538,6 +3538,10 @@ fn do_execve_resolved(
     // was set for (`setarch -R prog`). An IA-32 image takes
     // `set_personality_ia32` and `elf_read_implies_exec` instead.
     personality_exec_image(task, &new_proc.address_space);
+    // `arch_setup_new_exec`: a Speculative Store Bypass disable asked for
+    // with PR_SPEC_DISABLE_NOEXEC does not reach the new image. This runs
+    // on the exec'ing task, so the CPU's SSBD is dropped here too.
+    crate::speculation::exec(task);
     // The alternate signal stack, robust-list head, and clear_child_tid
     // uaddr all point into the OLD image's address space — Linux clears
     // all three on exec. A surviving sigaltstack sp would have the next

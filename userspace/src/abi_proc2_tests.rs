@@ -68,26 +68,92 @@ fn smoke_abi_proc2_getpgid_other_pid() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_proc2_getpgid_other_pid);
 
 fn smoke_abi_prctl_speculation_controls() -> TestResult {
+    use crate::speculation::{
+        PR_GET_SPECULATION_CTRL as GET, PR_SET_SPECULATION_CTRL as SET, PR_SPEC_DISABLE,
+        PR_SPEC_ENABLE, PR_SPEC_NOT_AFFECTED, PR_SPEC_PRCTL, PR_SPEC_STORE_BYPASS,
+    };
     with_setup(|| {
-        const GET: u64 = 52;
-        const SET: u64 = 53;
-        const ENODEV: i64 = -19;
-        for selector in [0, 1, 2, u64::MAX] {
-            if call(Syscall::Prctl.raw(), a1(GET, selector)) != Some(ENODEV)
-                || call(Syscall::Prctl.raw(), a2(SET, selector, 4)) != Some(ENODEV)
-            {
-                return Err("unimplemented per-task speculation control must return ENODEV");
-            }
-        }
+        // kernel/sys.c rejects nonzero unused arguments before it consults
+        // the architecture: arg3..arg5 for GET, arg4..arg5 for SET.
         for args in [
             a2(GET, 0, 1),
             a3(GET, 0, 0, 1),
             a4(GET, 0, 0, 0, 1),
             a3(SET, 0, 4, 1),
             a4(SET, 0, 4, 0, 1),
+            a2(GET, u64::MAX, 1),
+            a3(SET, u64::MAX, 4, 1),
         ] {
             if call(Syscall::Prctl.raw(), args) != Some(EINVAL) {
                 return Err("nonzero reserved speculation argument must return EINVAL");
+            }
+        }
+        // A speculation control the architecture does not have is ENODEV.
+        for selector in [3, 64, u64::MAX] {
+            if call(Syscall::Prctl.raw(), a1(GET, selector)) != Some(ENODEV)
+                || call(Syscall::Prctl.raw(), a2(SET, selector, PR_SPEC_DISABLE)) != Some(ENODEV)
+            {
+                return Err("an unknown speculation control must return ENODEV");
+            }
+        }
+        // PR_SPEC_STORE_BYPASS exists on both architectures, and its answer
+        // is a state mask, never an error.
+        let ssb = call(Syscall::Prctl.raw(), a1(GET, PR_SPEC_STORE_BYPASS));
+        let known = [
+            PR_SPEC_NOT_AFFECTED,
+            PR_SPEC_ENABLE,
+            PR_SPEC_DISABLE,
+            PR_SPEC_PRCTL | PR_SPEC_ENABLE,
+        ];
+        if !ssb.is_some_and(|state| known.contains(&(state as u64))) {
+            return Err("PR_SPEC_STORE_BYPASS must report a speculation state");
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::speculation::{
+                PR_SPEC_FORCE_DISABLE, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_L1D_FLUSH,
+            };
+            use narf_arch::x86_64::spec_ctrl::{ssb_status, SsbMode};
+            // The answer is the booted mode's (Linux `ssb_prctl_get`).
+            let booted = ssb_status();
+            let want = match booted.mode {
+                SsbMode::None if booted.bug => PR_SPEC_ENABLE,
+                SsbMode::None => PR_SPEC_NOT_AFFECTED,
+                SsbMode::Disable => PR_SPEC_DISABLE,
+                SsbMode::Prctl | SsbMode::Seccomp => PR_SPEC_PRCTL | PR_SPEC_ENABLE,
+            };
+            if ssb != Some(want as i64) {
+                return Err("PR_SPEC_STORE_BYPASS does not report the booted mode");
+            }
+            // NARF runs no IBPB between tasks and STIBP always on where the
+            // CPU has it; neither is a task's to change (`ib_prctl_get`).
+            let ib = call(Syscall::Prctl.raw(), a1(GET, PR_SPEC_INDIRECT_BRANCH));
+            let refused = match ib.map(|state| state as u64) {
+                Some(PR_SPEC_DISABLE) => PR_SPEC_ENABLE,
+                Some(PR_SPEC_ENABLE) => PR_SPEC_DISABLE,
+                Some(PR_SPEC_NOT_AFFECTED) => PR_SPEC_ENABLE,
+                _ => return Err("PR_SPEC_INDIRECT_BRANCH must report a fixed state"),
+            };
+            if ib != Some(PR_SPEC_NOT_AFFECTED as i64)
+                && call(
+                    Syscall::Prctl.raw(),
+                    a2(SET, PR_SPEC_INDIRECT_BRANCH, refused),
+                ) != Some(EPERM)
+            {
+                return Err("a task changed indirect-branch speculation it does not control");
+            }
+            if call(Syscall::Prctl.raw(), a2(SET, PR_SPEC_INDIRECT_BRANCH, 0)) != Some(ERANGE) {
+                return Err("an unknown indirect-branch control must return ERANGE");
+            }
+            // No opt-in L1D flush (`l1d_flush_prctl_get` / `_set`).
+            if call(Syscall::Prctl.raw(), a1(GET, PR_SPEC_L1D_FLUSH))
+                != Some(PR_SPEC_FORCE_DISABLE as i64)
+                || call(
+                    Syscall::Prctl.raw(),
+                    a2(SET, PR_SPEC_L1D_FLUSH, PR_SPEC_ENABLE),
+                ) != Some(EPERM)
+            {
+                return Err("PR_SPEC_L1D_FLUSH must be reported force-disabled");
             }
         }
         Ok(())

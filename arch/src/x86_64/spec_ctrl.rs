@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
+// Related Linux source (v7.1-rc5): arch/x86/kernel/cpu/bugs.c,
+// arch/x86/kernel/cpu/common.c, arch/x86/kernel/process.c.
 // Linux kernel credits: see LICENSES.md.
 
 //! Speculative-execution mitigations: IBRS / IBPB / STIBP / SSBD.
@@ -25,20 +27,50 @@
 //! - CPUID(0x8000_0021, 0).EAX[8] = AMD Automatic IBRS supported.
 //!
 //! Stage cut: feature detection + per-CPU enable for Automatic IBRS (falling
-//! back to legacy IBRS), STIBP, and SSBD, plus `ibpb()` and `l1d_flush()`
+//! back to legacy IBRS) and STIBP, plus `ibpb()` and `l1d_flush()`
 //! standalone barriers. The baseline does not issue an IBPB on task switches.
+//!
+//! ## Speculative Store Bypass
+//!
+//! SSBD is not part of that baseline unless the command line asks for it.
+//! As on Linux (`arch/x86/kernel/cpu/bugs.c`, `ssb_select_mitigation`), the
+//! system runs in one [`SsbMode`], chosen on the boot CPU from
+//! `spec_store_bypass_disable=` / `nospec_store_bypass_disable`
+//! ([`parse_ssb_cmdline`], [`select_ssb_mitigation`]):
+//!
+//! | mode      | `SPEC_CTRL.SSBD`                                        |
+//! |-----------|---------------------------------------------------------|
+//! | `None`    | never set                                               |
+//! | `Disable` | set in every CPU's baseline                             |
+//! | `Prctl`   | follows the running task ([`switch_task_ssbd`])         |
+//! | `Seccomp` | as `Prctl`; seccomp tasks are opted in by the kernel    |
+//!
+//! `auto`, the default, is `Prctl` on a CPU that has the flaw and the
+//! control. Only the `SPEC_CTRL` form of SSBD is driven (Intel
+//! `SPEC_CTRL_SSBD`, AMD `AMD_SSBD`); it is a per-logical-CPU control, so
+//! the per-task switch needs no SMT-sibling coordination. The AMD
+//! `LS_CFG` (families 15h to 17h without `AMD_SSBD`) and `VIRT_SPEC_CTRL`
+//! forms, which Linux also drives, are not: such a CPU reports `None`.
 
 #![cfg(target_arch = "x86_64")]
 #![allow(dead_code)]
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+
+use narf_lib::percpu::MAX_CPUS;
 
 use crate::x86_64::cpuid::cpuid;
-use crate::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp, IA32_EFER};
+use crate::x86_64::ident::Vendor;
+use crate::x86_64::msr::{rdmsr_or_gp, wrmsr, wrmsr_or_gp, IA32_EFER};
 
 pub const MSR_IA32_SPEC_CTRL: u32 = 0x48;
 pub const MSR_IA32_PRED_CMD: u32 = 0x49;
 pub const MSR_IA32_FLUSH_CMD: u32 = 0x10B;
+pub const MSR_IA32_ARCH_CAPABILITIES: u32 = 0x10A;
+
+/// `IA32_ARCH_CAPABILITIES.SSB_NO`: not susceptible to Speculative Store
+/// Bypass.
+pub const ARCH_CAP_SSB_NO: u64 = 1 << 4;
 
 pub const SPEC_CTRL_IBRS: u64 = 1 << 0;
 pub const SPEC_CTRL_STIBP: u64 = 1 << 1;
@@ -109,8 +141,7 @@ impl SpecCtrlFeatures {
     }
 }
 
-static FEATURES_RAW: [AtomicU8; narf_lib::percpu::MAX_CPUS] =
-    [const { AtomicU8::new(0xFF) }; narf_lib::percpu::MAX_CPUS];
+static FEATURES_RAW: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0xFF) }; MAX_CPUS];
 
 /// Cached features. Probes on first call.
 pub fn features() -> SpecCtrlFeatures {
@@ -163,15 +194,23 @@ pub unsafe fn write(bits: u64) {
         return;
     }
     // A raw write bypasses policy readback. Reapply the policy before
-    // advertising a verified state for this CPU again.
+    // advertising a verified state for this CPU again. The task switch must
+    // not put the old baseline back over it either.
     crate::speculation::invalidate_current_cpu();
+    disarm_ssbd_switch(crate::narf_arch_cpu_id());
     let _ = wrmsr_or_gp(MSR_IA32_SPEC_CTRL, bits);
 }
 
+/// The SPEC_CTRL value the baseline wants and the bits it owns. `ssbd` says
+/// whether the baseline itself sets SSBD ([`SsbMode::Disable`]); the bit is
+/// owned either way, so a value firmware or a previous kernel left behind is
+/// cleared (Linux clears `SPEC_CTRL_MITIGATIONS_MASK` from
+/// `x86_spec_ctrl_base` the same way).
 pub(crate) fn desired_value(
     old: u64,
     features: SpecCtrlFeatures,
     enable: bool,
+    ssbd: bool,
 ) -> Option<(u64, u64)> {
     let supported = (if features.ibrs { SPEC_CTRL_IBRS } else { 0 })
         | (if features.stibp { SPEC_CTRL_STIBP } else { 0 })
@@ -179,12 +218,14 @@ pub(crate) fn desired_value(
     if supported == 0 {
         return None;
     }
-    let new = if enable {
-        old | supported
+    let set = if !enable {
+        0
+    } else if ssbd {
+        supported
     } else {
-        old & !supported
+        supported & !SPEC_CTRL_SSBD
     };
-    Some((new, supported))
+    Some(((old & !supported) | set, supported))
 }
 
 /// Enable or disable this module's baseline controls on the current CPU.
@@ -215,12 +256,17 @@ pub unsafe fn apply_default_controls(enable: bool) -> ApplyResult {
 
 /// Packed read-back bits. Low bits have their architectural SPEC_CTRL positions.
 pub(crate) const VERIFIED_AUTO_IBRS: u8 = 1 << 3;
+/// This CPU's SPEC_CTRL was verified to take and drop SSBD on top of the
+/// baseline, and its task switch is armed with that baseline.
+pub(crate) const VERIFIED_SSBD_SWITCH: u8 = 1 << 4;
 
 /// Apply locally probed controls. Register access is passed in so tests can
 /// exercise feature combinations and fault/rollback paths without changing CPUs.
+/// `ssbd` is whether the baseline sets SSBD on every CPU ([`desired_value`]).
 pub(crate) fn apply_controls(
     features: SpecCtrlFeatures,
     enable: bool,
+    ssbd: bool,
     read: impl Fn(u32) -> Result<u64, super::msr::MsrFault>,
     write: impl Fn(u32, u64) -> Result<(), super::msr::MsrFault>,
 ) -> Result<u8, ApplyResult> {
@@ -264,7 +310,8 @@ pub(crate) fn apply_controls(
         }
     }
 
-    let (mut new_ctrl, mask) = desired_value(old_ctrl, features, enable).unwrap_or((old_ctrl, 0));
+    let (mut new_ctrl, mask) =
+        desired_value(old_ctrl, features, enable, ssbd).unwrap_or((old_ctrl, 0));
     if auto_ibrs && features.ibrs {
         new_ctrl &= !SPEC_CTRL_IBRS;
     }
@@ -279,7 +326,8 @@ pub(crate) fn apply_controls(
 }
 
 /// Enable Automatic IBRS where available, otherwise legacy IBRS, plus the
-/// supported STIBP and SSBD controls on this CPU.
+/// supported STIBP control on this CPU, and SSBD as the selected
+/// [`SsbMode`] directs.
 ///
 /// # Safety
 /// CPL = 0.
@@ -315,6 +363,447 @@ pub unsafe fn l1d_flush() {
     // wrmsr_or_gp: feature is microcode-gated even when
     // CPUID(7,0).EDX[28] is set — best-effort.
     let _ = wrmsr_or_gp(MSR_IA32_FLUSH_CMD, FLUSH_CMD_L1D);
+}
+
+// ── Speculative Store Bypass (Spectre v4) ───────────────────────────
+//
+// Related Linux source (v7.1-rc5, e7ae89a0c97c):
+//   arch/x86/kernel/cpu/bugs.c    ssb_parse_cmdline, nossb_parse_cmdline,
+//                                 ssb_select_mitigation, ssb_apply_mitigation,
+//                                 ssb_strings, update_spec_ctrl_cond
+//   arch/x86/kernel/cpu/common.c  cpu_set_bug_bits, cpu_vuln_whitelist
+//   arch/x86/kernel/process.c     __speculation_ctrl_update
+
+/// How the system treats Speculative Store Bypass: Linux
+/// `enum ssb_mitigation`. One value for the whole system, selected on the
+/// boot CPU.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum SsbMode {
+    /// `SPEC_STORE_BYPASS_NONE`: SSBD is never set.
+    None = 0,
+    /// `SPEC_STORE_BYPASS_DISABLE`: SSBD is set on every CPU, for every task.
+    Disable = 1,
+    /// `SPEC_STORE_BYPASS_PRCTL`: SSBD is set only while a task that asked
+    /// for it through `prctl(PR_SET_SPECULATION_CTRL)` runs.
+    Prctl = 2,
+    /// `SPEC_STORE_BYPASS_SECCOMP`: as [`SsbMode::Prctl`], and a task that
+    /// enters seccomp without `SECCOMP_FILTER_FLAG_SPEC_ALLOW` is opted in.
+    Seccomp = 3,
+}
+
+impl SsbMode {
+    /// Linux `ssb_strings[]`: the text of
+    /// `/sys/devices/system/cpu/vulnerabilities/spec_store_bypass` and of
+    /// the boot log line, for a CPU that has the flaw.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "Vulnerable",
+            Self::Disable => "Mitigation: Speculative Store Bypass disabled",
+            Self::Prctl => "Mitigation: Speculative Store Bypass disabled via prctl",
+            Self::Seccomp => "Mitigation: Speculative Store Bypass disabled via prctl and seccomp",
+        }
+    }
+
+    /// Whether SSBD follows the running task (`Prctl` or `Seccomp`).
+    #[must_use]
+    pub const fn per_task(self) -> bool {
+        matches!(self, Self::Prctl | Self::Seccomp)
+    }
+}
+
+/// The system's Speculative Store Bypass state.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SsbStatus {
+    pub mode: SsbMode,
+    /// The boot CPU has the flaw (Linux `X86_BUG_SPEC_STORE_BYPASS`).
+    pub bug: bool,
+}
+
+impl SsbStatus {
+    /// What Linux reports for this state: `Not affected` without the flaw,
+    /// otherwise the mode's `ssb_strings[]` entry.
+    #[must_use]
+    pub const fn report(self) -> &'static str {
+        if self.bug {
+            self.mode.as_str()
+        } else {
+            "Not affected"
+        }
+    }
+
+    const fn pack(self) -> u8 {
+        self.mode as u8 | if self.bug { SSB_BUG } else { 0 }
+    }
+
+    const fn unpack(packed: u8) -> Self {
+        Self {
+            mode: match packed & SSB_MODE_MASK {
+                1 => SsbMode::Disable,
+                2 => SsbMode::Prctl,
+                3 => SsbMode::Seccomp,
+                _ => SsbMode::None,
+            },
+            bug: packed & SSB_BUG != 0,
+        }
+    }
+}
+
+/// What `spec_store_bypass_disable=` asks for.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum SsbCmd {
+    /// `auto`, and the default: per-task control where the CPU needs it.
+    Auto,
+    /// `on`: SSBD for every task.
+    On,
+    /// `off`, and `nospec_store_bypass_disable`: no mitigation.
+    Off,
+    /// `prctl`: per-task control.
+    Prctl,
+    /// `seccomp`: per-task control, with seccomp tasks opted in.
+    Seccomp,
+}
+
+/// The command line's Speculative Store Bypass selection.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SsbCmdline<'a> {
+    pub cmd: SsbCmd,
+    /// The last `spec_store_bypass_disable=` value that named no mode. It was
+    /// ignored; Linux logs
+    /// `Ignoring unknown spec_store_bypass_disable option (<value>).`
+    pub ignored: Option<&'a str>,
+}
+
+/// Linux `parameq`: parameter names match with `-` and `_` interchangeable.
+fn param_is(key: &str, name: &str) -> bool {
+    let dash = |b: u8| if b == b'-' { b'_' } else { b };
+    key.len() == name.len()
+        && key
+            .bytes()
+            .zip(name.bytes())
+            .all(|(a, b)| dash(a) == dash(b))
+}
+
+/// Read `spec_store_bypass_disable=` and `nospec_store_bypass_disable` from
+/// the kernel command line's whitespace-separated `tokens`, as Linux's
+/// `ssb_parse_cmdline` and `nossb_parse_cmdline` early parameters do:
+///
+/// - `spec_store_bypass_disable=auto|on|off|prctl|seccomp` selects a mode;
+///   the last one wins, and a value that names no mode is ignored.
+/// - `nospec_store_bypass_disable` anywhere selects `off`, whatever
+///   `spec_store_bypass_disable=` says before or after it.
+/// - Parsing stops at a standalone `--`: what follows belongs to init.
+pub fn parse_ssb_cmdline<'a>(tokens: impl Iterator<Item = &'a str>) -> SsbCmdline<'a> {
+    let mut cmd = SsbCmd::Auto;
+    let mut nossb = false;
+    let mut ignored = None;
+    for token in tokens {
+        if token == "--" {
+            break;
+        }
+        let (key, value) = match token.split_once('=') {
+            Some((key, value)) => (key, Some(value)),
+            None => (token, None),
+        };
+        if param_is(key, "nospec_store_bypass_disable") {
+            nossb = true;
+            cmd = SsbCmd::Off;
+        } else if param_is(key, "spec_store_bypass_disable") && !nossb {
+            match value {
+                Some("auto") => cmd = SsbCmd::Auto,
+                Some("on") => cmd = SsbCmd::On,
+                Some("off") => cmd = SsbCmd::Off,
+                Some("prctl") => cmd = SsbCmd::Prctl,
+                Some("seccomp") => cmd = SsbCmd::Seccomp,
+                Some(other) => ignored = Some(other),
+                None => {}
+            }
+        }
+    }
+    SsbCmdline { cmd, ignored }
+}
+
+/// Intel family 6 models Linux lists as `NO_SPECULATION`: in-order Atoms
+/// with none of the speculation flaws. Families 4 and 5, which the same
+/// list names, cannot run long mode.
+fn no_speculation(vendor: Vendor, family: u16, model: u16) -> bool {
+    // Bonnell, Bonnell-MID, Saltwell-MID, Saltwell-tablet, Saltwell.
+    vendor == Vendor::Intel && family == 6 && matches!(model, 0x1C | 0x26 | 0x27 | 0x35 | 0x36)
+}
+
+/// Whether a CPU has the Speculative Store Bypass flaw: Linux
+/// `X86_BUG_SPEC_STORE_BYPASS`, set by `cpu_set_bug_bits` unless the CPU is
+/// on the `NO_SSB` whitelist, or enumerates `ARCH_CAP_SSB_NO` or AMD
+/// `SSB_NO`.
+pub(crate) fn ssb_bug(
+    vendor: Vendor,
+    family: u16,
+    model: u16,
+    arch_caps: u64,
+    amd_ssb_no: bool,
+) -> bool {
+    if no_speculation(vendor, family, model) {
+        return false;
+    }
+    let no_ssb = match vendor {
+        // Silvermont, Silvermont-D, Silvermont-MID, Airmont, Knights
+        // Landing, Knights Mill, Yonah, Silvermont-MID2, Airmont-NP.
+        Vendor::Intel => {
+            family == 6
+                && matches!(
+                    model,
+                    0x37 | 0x4D | 0x4A | 0x4C | 0x57 | 0x85 | 0x0E | 0x5A | 0x75
+                )
+        }
+        Vendor::Amd => matches!(family, 0x0f..=0x12),
+        _ => false,
+    };
+    !no_ssb && arch_caps & ARCH_CAP_SSB_NO == 0 && !amd_ssb_no
+}
+
+/// Whether a CPU has the Spectre v2 flaw: Linux `X86_BUG_SPECTRE_V2`, set
+/// unless the CPU is on the `NO_SPECULATION` or `NO_SPECTRE_V2` whitelist.
+pub(crate) fn spectre_v2_bug(vendor: Vendor, family: u16, model: u16) -> bool {
+    let no_spectre_v2 = matches!(vendor, Vendor::Centaur | Vendor::Zhaoxin) && family == 7;
+    !(no_speculation(vendor, family, model) || no_spectre_v2)
+}
+
+/// [`spectre_v2_bug`] for the CPU executing this.
+#[must_use]
+pub fn spectre_v2_bug_present() -> bool {
+    let id = super::ident::read();
+    spectre_v2_bug(id.vendor, id.family, id.model)
+}
+
+/// [`ssb_bug`] for the CPU executing this.
+fn probe_ssb_bug() -> bool {
+    let id = super::ident::read();
+    // SAFETY: leaf 0 and the extended maximum are always defined.
+    let max_basic = unsafe { cpuid(0, 0).0 };
+    // SAFETY: as above.
+    let max_ext = unsafe { cpuid(0x8000_0000, 0).0 };
+    // CPUID.7:EDX[29] enumerates IA32_ARCH_CAPABILITIES. A VMM may advertise
+    // the MSR and fault its read; that is no evidence of immunity.
+    // SAFETY: leaf 7 is queried only when enumerated.
+    let arch_caps = if max_basic >= 7 && unsafe { cpuid(7, 0).3 } & (1 << 29) != 0 {
+        rdmsr_or_gp(MSR_IA32_ARCH_CAPABILITIES).unwrap_or(0)
+    } else {
+        0
+    };
+    // CPUID.8000_0008:EBX[26] is AMD's SSB_NO.
+    let amd = matches!(id.vendor, Vendor::Amd | Vendor::Hygon);
+    // SAFETY: the leaf is queried only when enumerated.
+    let amd_ssb_no =
+        amd && max_ext >= 0x8000_0008 && unsafe { cpuid(0x8000_0008, 0).1 } & (1 << 26) != 0;
+    ssb_bug(id.vendor, id.family, id.model, arch_caps, amd_ssb_no)
+}
+
+/// Linux `ssb_select_mitigation`: the mode for a CPU that has the flaw
+/// (`bug`) and the SPEC_CTRL control (`ssbd`). `auto` is `prctl`: NARF has
+/// no attack-vector controls that would turn the user-to-user vector off.
+pub(crate) fn ssb_select(cmd: SsbCmd, bug: bool, ssbd: bool) -> SsbMode {
+    if !bug || !ssbd {
+        return SsbMode::None;
+    }
+    match cmd {
+        SsbCmd::Auto | SsbCmd::Prctl => SsbMode::Prctl,
+        SsbCmd::On => SsbMode::Disable,
+        SsbCmd::Off => SsbMode::None,
+        SsbCmd::Seccomp => SsbMode::Seccomp,
+    }
+}
+
+const SSB_MODE_MASK: u8 = 0b11;
+const SSB_BUG: u8 = 1 << 2;
+const SSB_SELECTED: u8 = 1 << 7;
+
+/// The selected [`SsbStatus`], packed. Written at boot, before any CPU
+/// applies its policy and before any task runs (Linux's `ssb_mode` is
+/// `__ro_after_init`).
+static SSB: AtomicU8 = AtomicU8::new(0);
+
+/// Select the system's Speculative Store Bypass mode from `cmd` and the
+/// properties of the CPU executing this. The boot CPU calls it once, before
+/// its first [`crate::speculation::configure_current_cpu`]; every CPU then
+/// applies the result. A system that never calls it runs `auto`.
+pub fn select_ssb_mitigation(cmd: SsbCmd) -> SsbStatus {
+    let bug = probe_ssb_bug();
+    let status = SsbStatus {
+        mode: ssb_select(cmd, bug, SpecCtrlFeatures::probe().ssbd),
+        bug,
+    };
+    SSB.store(status.pack() | SSB_SELECTED, Ordering::Release);
+    status
+}
+
+/// The system's Speculative Store Bypass state.
+pub fn ssb_status() -> SsbStatus {
+    let packed = SSB.load(Ordering::Acquire);
+    if packed & SSB_SELECTED == 0 {
+        return select_ssb_mitigation(SsbCmd::Auto);
+    }
+    SsbStatus::unpack(packed)
+}
+
+/// One CPU's per-task SSBD state. Only that CPU writes it, with interrupts
+/// masked; a line of its own keeps a busy CPU's updates off its neighbours.
+#[derive(Debug)]
+#[repr(align(64))]
+pub(crate) struct SsbdSwitch {
+    /// Whether the task this CPU last switched to runs with SSBD (Linux
+    /// `TIF_SSBD` of `current`).
+    task: AtomicBool,
+    /// The verified SPEC_CTRL baseline of this CPU with SSBD clear (Linux
+    /// `x86_spec_ctrl_base`), or [`SSBD_UNARMED`] while the baseline owns
+    /// SSBD or nothing has verified that this CPU can switch it. An unarmed
+    /// CPU records what its task asks for and writes nothing.
+    base: AtomicU64,
+}
+
+/// SPEC_CTRL has reserved high bits, so no baseline reads back as this.
+const SSBD_UNARMED: u64 = u64::MAX;
+
+impl SsbdSwitch {
+    pub(crate) const fn new() -> Self {
+        Self {
+            task: AtomicBool::new(false),
+            base: AtomicU64::new(SSBD_UNARMED),
+        }
+    }
+
+    /// Linux `__speculation_ctrl_update` for `TIF_SSBD`: `write` the new
+    /// SPEC_CTRL value if the incoming task's `ssbd` differs from what this
+    /// CPU is running with, and not otherwise.
+    #[inline]
+    pub(crate) fn switch(&self, ssbd: bool, write: impl FnOnce(u64)) {
+        if self.task.load(Ordering::Relaxed) == ssbd {
+            return;
+        }
+        self.task.store(ssbd, Ordering::Relaxed);
+        let base = self.base.load(Ordering::Relaxed);
+        if base != SSBD_UNARMED {
+            write(base | if ssbd { SPEC_CTRL_SSBD } else { 0 });
+        }
+    }
+
+    /// Arm the switch with a verified `base` and give the running task its
+    /// SSBD back: the transition that verified `base` left the bit clear.
+    pub(crate) fn arm(&self, base: u64, write: impl FnOnce(u64) -> bool) -> bool {
+        let base = base & !SPEC_CTRL_SSBD;
+        if self.task.load(Ordering::Relaxed) && !write(base | SPEC_CTRL_SSBD) {
+            return false;
+        }
+        self.base.store(base, Ordering::Relaxed);
+        true
+    }
+
+    pub(crate) fn disarm(&self) {
+        self.base.store(SSBD_UNARMED, Ordering::Relaxed);
+    }
+
+    pub(crate) fn task(&self) -> bool {
+        self.task.load(Ordering::Relaxed)
+    }
+}
+
+static SSBD_SWITCH: [SsbdSwitch; MAX_CPUS] = [const { SsbdSwitch::new() }; MAX_CPUS];
+
+/// Make this CPU's `SPEC_CTRL.SSBD` follow the task it is switching to:
+/// the SSBD half of Linux `__switch_to_xtra` / `__speculation_ctrl_update`.
+/// `ssbd` is the incoming task's `TIF_SSBD`. The MSR is written only when
+/// that differs from the task the CPU ran last; the common case is one load
+/// and a compare.
+///
+/// `SPEC_CTRL.SSBD` is a per-logical-CPU control on every CPU this drives
+/// (Intel `SPEC_CTRL_SSBD`, AMD `AMD_SSBD`), so there is no SMT sibling to
+/// coordinate with; Linux coordinates siblings only for the `LS_CFG` form.
+///
+/// # Safety
+///
+/// Must execute at CPL0 on `cpu` itself, with interrupts masked, so that the
+/// compare, the write and the CPU's baseline all belong to one CPU and no
+/// policy transition runs in between.
+#[inline]
+pub unsafe fn switch_task_ssbd(cpu: usize, ssbd: bool) {
+    let Some(slot) = SSBD_SWITCH.get(cpu) else {
+        return;
+    };
+    slot.switch(ssbd, |value| {
+        // SAFETY: an armed baseline is this CPU's own SPEC_CTRL value, read
+        // back at its last policy transition, which also verified that the
+        // MSR takes SSBD on top of it. The caller is on that CPU at CPL0.
+        unsafe { wrmsr(MSR_IA32_SPEC_CTRL, value) }
+    });
+}
+
+/// Whether `cpu`'s running task has SSBD: the mirror [`switch_task_ssbd`]
+/// compares against.
+#[must_use]
+pub fn task_ssbd(cpu: usize) -> bool {
+    SSBD_SWITCH.get(cpu).is_some_and(SsbdSwitch::task)
+}
+
+/// Establish that SPEC_CTRL takes and drops SSBD on top of the baseline
+/// just applied: write it set, read it back, write it clear, read it back.
+/// Returns the baseline with SSBD clear, which is how the MSR is left.
+pub(crate) fn verify_ssbd_switch(
+    read: impl Fn(u32) -> Result<u64, super::msr::MsrFault>,
+    write: impl Fn(u32, u64) -> Result<(), super::msr::MsrFault>,
+) -> Option<u64> {
+    let base = read(MSR_IA32_SPEC_CTRL).ok()? & !SPEC_CTRL_SSBD;
+    let set = write(MSR_IA32_SPEC_CTRL, base | SPEC_CTRL_SSBD).is_ok()
+        && matches!(read(MSR_IA32_SPEC_CTRL), Ok(seen) if seen & SPEC_CTRL_SSBD != 0);
+    let cleared = write(MSR_IA32_SPEC_CTRL, base).is_ok()
+        && matches!(read(MSR_IA32_SPEC_CTRL), Ok(seen) if seen & SPEC_CTRL_SSBD == 0);
+    (set && cleared).then_some(base)
+}
+
+/// Verify and arm the current CPU's per-task SSBD switch after its baseline
+/// was applied. `false` when the CPU advertises SSBD and does not honour it.
+///
+/// # Safety
+///
+/// As [`crate::speculation::configure_current_cpu`]: CPL0 on `cpu`, inside
+/// its policy transition, interrupts masked.
+pub(crate) unsafe fn arm_ssbd_switch(cpu: usize) -> bool {
+    let Some(slot) = SSBD_SWITCH.get(cpu) else {
+        return false;
+    };
+    let Some(base) = verify_ssbd_switch(rdmsr_or_gp, wrmsr_or_gp) else {
+        return false;
+    };
+    slot.arm(base, |value| wrmsr_or_gp(MSR_IA32_SPEC_CTRL, value).is_ok())
+}
+
+/// Stop the current CPU's task switch from writing SPEC_CTRL until its next
+/// successful policy transition.
+pub(crate) fn disarm_ssbd_switch(cpu: usize) {
+    if let Some(slot) = SSBD_SWITCH.get(cpu) {
+        slot.disarm();
+    }
+}
+
+/// Carry a SPEC_CTRL bit another module just changed on this CPU into the
+/// armed baseline, so the next task switch does not undo it.
+pub(crate) fn rebase_ssbd_switch(set: u64, clear: u64) {
+    if let Some(slot) = SSBD_SWITCH.get(crate::narf_arch_cpu_id()) {
+        let base = slot.base.load(Ordering::Relaxed);
+        if base != SSBD_UNARMED {
+            slot.base
+                .store((base | set) & !clear & !SPEC_CTRL_SSBD, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Test hook: replace the system's Speculative Store Bypass state and return
+/// the previous one. Arms no CPU, so a per-task mode forced on a CPU that
+/// did not boot into one records task requests without writing SPEC_CTRL.
+#[doc(hidden)]
+pub fn __set_ssb_status_for_test(status: SsbStatus) -> SsbStatus {
+    let previous = ssb_status();
+    SSB.store(status.pack() | SSB_SELECTED, Ordering::Release);
+    previous
 }
 
 #[doc(hidden)]

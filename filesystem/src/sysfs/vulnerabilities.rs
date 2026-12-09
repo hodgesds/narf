@@ -11,6 +11,7 @@ use crate::procfs::{vulnerability_facts, VulnerabilityFacts};
 use alloc::sync::Arc;
 use narf_arch::speculation::{x86_controls, X86Controls};
 use narf_arch::x86_64::ident::Vendor;
+use narf_arch::x86_64::spec_ctrl::{ssb_status, SsbMode, SsbStatus};
 
 #[derive(Clone, Copy)]
 enum Vulnerability {
@@ -115,8 +116,28 @@ impl HardwareIssue {
     }
 }
 
+/// `spec_store_bypass` when no CPU's controls bear on the answer: Linux
+/// `cpu_show_common` reports `Not affected` without the flaw, and
+/// `ssb_strings[SPEC_STORE_BYPASS_NONE]` when nothing mitigates it.
+fn store_bypass_unconditional(ssb: SsbStatus) -> Option<&'static str> {
+    if !ssb.bug {
+        Some("Not affected\n")
+    } else if ssb.mode == SsbMode::None {
+        Some("Vulnerable\n")
+    } else {
+        None
+    }
+}
+
 impl Vulnerability {
-    fn describe(self, controls: X86Controls) -> &'static str {
+    /// One CPU's line. `ssb` is the system's Speculative Store Bypass
+    /// state; a mode is reported only where the CPU's verified controls
+    /// carry it out: SSBD in the baseline for `Disable`, an armed task
+    /// switch for the per-task modes.
+    fn describe(self, controls: X86Controls, ssb: SsbStatus) -> &'static str {
+        if let (Self::StoreBypass, Some(line)) = (self, store_bypass_unconditional(ssb)) {
+            return line;
+        }
         if controls == X86Controls::default() {
             return "Unknown: NARF baseline disabled, CPU susceptibility unassessed\n";
         }
@@ -135,14 +156,31 @@ impl Vulnerability {
                 "Unknown: IBRS enabled, kernel-entry protection unverified\n"
             }
             Self::SpectreV2 => "Unknown: no verified kernel branch prediction mitigation\n",
-            Self::StoreBypass if controls.ssbd => "Mitigation: Speculative Store Bypass disabled\n",
-            Self::StoreBypass => {
-                "Unknown: no verified SSBD mitigation, CPU susceptibility unassessed\n"
-            }
+            // Linux `ssb_strings[]`, each with its newline.
+            Self::StoreBypass => match ssb.mode {
+                SsbMode::Disable if controls.ssbd => {
+                    "Mitigation: Speculative Store Bypass disabled\n"
+                }
+                SsbMode::Prctl if controls.ssbd_switch => {
+                    "Mitigation: Speculative Store Bypass disabled via prctl\n"
+                }
+                SsbMode::Seccomp if controls.ssbd_switch => {
+                    "Mitigation: Speculative Store Bypass disabled via prctl and seccomp\n"
+                }
+                _ => "Unknown: SSBD control unverified on this CPU\n",
+            },
         }
     }
 
-    fn status(self, mut online: u64, get: impl Fn(usize) -> Option<X86Controls>) -> &'static str {
+    fn status(
+        self,
+        mut online: u64,
+        get: impl Fn(usize) -> Option<X86Controls>,
+        ssb: SsbStatus,
+    ) -> &'static str {
+        if let (Self::StoreBypass, Some(line)) = (self, store_bypass_unconditional(ssb)) {
+            return line;
+        }
         let mut result = None;
         while online != 0 {
             let cpu = online.trailing_zeros() as usize;
@@ -150,7 +188,7 @@ impl Vulnerability {
             let Some(controls) = get(cpu) else {
                 return "Unknown: controls unverified on one or more online CPUs\n";
             };
-            let current = self.describe(controls);
+            let current = self.describe(controls, ssb);
             if result.is_some_and(|prior| prior != current) {
                 return "Unknown: mitigation state differs across online CPUs\n";
             }
@@ -167,7 +205,9 @@ pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> u64) {
         ("spec_store_bypass", Vulnerability::StoreBypass),
     ] {
         kobject_add_attr(&dir, name, move || {
-            issue.status(online_mask(), x86_controls).into()
+            issue
+                .status(online_mask(), x86_controls, ssb_status())
+                .into()
         });
     }
     for &(name, issue) in HARDWARE_REPORTS {
@@ -184,6 +224,7 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
         stibp: true,
         ssbd: true,
         ibrs: false,
+        ssbd_switch: false,
     };
     let disabled = X86Controls::default();
     let get = |cpu| match cpu {
@@ -191,19 +232,23 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
         2 => Some(disabled),
         _ => None,
     };
-    if Vulnerability::SpectreV2.status(0b1001, get)
+    let on = SsbStatus {
+        mode: SsbMode::Disable,
+        bug: true,
+    };
+    if Vulnerability::SpectreV2.status(0b1001, get, on)
         != "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n"
-        || Vulnerability::StoreBypass.status(0b1001, get)
+        || Vulnerability::StoreBypass.status(0b1001, get, on)
             != "Mitigation: Speculative Store Bypass disabled\n"
     {
         return TestResult::Fail("offline CPUs affected a vulnerability result");
     }
     for mask in [0, 0b0011, 0b1101] {
         if !Vulnerability::SpectreV2
-            .status(mask, get)
+            .status(mask, get, on)
             .starts_with("Unknown")
             || !Vulnerability::StoreBypass
-                .status(mask, get)
+                .status(mask, get, on)
                 .starts_with("Unknown")
         {
             return TestResult::Fail("empty, unknown or mixed CPU set reported a mitigation");
@@ -230,6 +275,103 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("filesystem/sysfs/lscpu", smoke_sysfs_vulnerability_reports);
+
+/// `spec_store_bypass` carries Linux's `ssb_strings[]` for each mode, and a
+/// mode is claimed only where the CPUs' verified controls carry it out.
+fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // The baseline of the default mode: no SSBD, an armed task switch.
+    let switching = X86Controls {
+        auto_ibrs: true,
+        stibp: true,
+        ssbd: false,
+        ibrs: false,
+        ssbd_switch: true,
+    };
+    let always = X86Controls {
+        ssbd: true,
+        ssbd_switch: false,
+        ..switching
+    };
+    let all = |controls: X86Controls| move |_cpu: usize| Some(controls);
+    let status = |mode: SsbMode, bug: bool, controls: X86Controls| {
+        Vulnerability::StoreBypass.status(0b11, all(controls), SsbStatus { mode, bug })
+    };
+    for (mode, controls, want) in [
+        (
+            SsbMode::Prctl,
+            switching,
+            "Mitigation: Speculative Store Bypass disabled via prctl\n",
+        ),
+        (
+            SsbMode::Seccomp,
+            switching,
+            "Mitigation: Speculative Store Bypass disabled via prctl and seccomp\n",
+        ),
+        (
+            SsbMode::Disable,
+            always,
+            "Mitigation: Speculative Store Bypass disabled\n",
+        ),
+        (SsbMode::None, switching, "Vulnerable\n"),
+    ] {
+        if status(mode, true, controls) != want {
+            return TestResult::Fail("spec_store_bypass does not carry Linux's string for a mode");
+        }
+    }
+    // Without the flaw the mode and the controls do not matter, and neither
+    // does a CPU with no SPEC_CTRL at all.
+    let none = |_cpu: usize| None;
+    let unaffected = SsbStatus {
+        mode: SsbMode::None,
+        bug: false,
+    };
+    let vulnerable = SsbStatus {
+        mode: SsbMode::None,
+        bug: true,
+    };
+    if status(SsbMode::None, false, X86Controls::default()) != "Not affected\n"
+        || Vulnerability::StoreBypass.status(0b1, none, unaffected) != "Not affected\n"
+        || Vulnerability::StoreBypass.status(0b1, none, vulnerable) != "Vulnerable\n"
+    {
+        return TestResult::Fail("spec_store_bypass misreports an unaffected or unmitigated CPU");
+    }
+    // A mode the CPUs do not carry out is not reported: always-on SSBD is
+    // not per-task control, and the reverse.
+    if !status(SsbMode::Prctl, true, always).starts_with("Unknown")
+        || !status(SsbMode::Seccomp, true, always).starts_with("Unknown")
+        || !status(SsbMode::Disable, true, switching).starts_with("Unknown")
+    {
+        return TestResult::Fail("spec_store_bypass claimed a mode no CPU control backs");
+    }
+    // One CPU that cannot switch SSBD makes the per-task claim unknown.
+    let mixed = |cpu: usize| Some(if cpu == 0 { switching } else { always });
+    let prctl = SsbStatus {
+        mode: SsbMode::Prctl,
+        bug: true,
+    };
+    if !Vulnerability::StoreBypass
+        .status(0b11, mixed, prctl)
+        .starts_with("Unknown")
+    {
+        return TestResult::Fail("spec_store_bypass hid a CPU without per-task SSBD");
+    }
+    // The live attribute is the live mode's line.
+    let root = Kobject::new_root("cpu");
+    populate(&root, || 1);
+    let live = root
+        .get_child("vulnerabilities")
+        .and_then(|dir| dir.attr_show("spec_store_bypass"));
+    let want = Vulnerability::StoreBypass.status(1, x86_controls, ssb_status());
+    if live.as_deref() != Some(want) {
+        return TestResult::Fail("spec_store_bypass attribute does not report the live mode");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/sysfs/lscpu",
+    smoke_sysfs_spec_store_bypass_modes
+);
 
 fn smoke_sysfs_vulnerability_evidence() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;

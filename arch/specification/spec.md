@@ -349,10 +349,56 @@ pub fn speculation::state(cpu: usize) -> speculation::State;
 /// Unconfigured, transitioning, unsupported or failed CPUs yield None.
 #[cfg(target_arch = "x86_64")]
 pub struct speculation::X86Controls {
-    pub auto_ibrs: bool, pub ibrs: bool, pub stibp: bool, pub ssbd: bool,
+    pub auto_ibrs: bool, pub ibrs: bool, pub stibp: bool,
+    pub ssbd: bool,        // SSBD set in the baseline, for every task
+    pub ssbd_switch: bool, // SSBD verified switchable; task switch armed
 }
 #[cfg(target_arch = "x86_64")]
 pub fn speculation::x86_controls(cpu: usize) -> Option<speculation::X86Controls>;
+
+/// Speculative Store Bypass (x86_64): one system-wide mode, selected on the
+/// boot CPU before its first `configure_current_cpu`. Linux
+/// `enum ssb_mitigation`, `ssb_parse_cmdline`, `ssb_select_mitigation`.
+/// See `cpu-security.md`.
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::spec_ctrl::SsbMode { None, Disable, Prctl, Seccomp }
+#[cfg(target_arch = "x86_64")]
+impl x86_64::spec_ctrl::SsbMode {
+    pub const fn as_str(self) -> &'static str; // Linux `ssb_strings[]`
+    pub const fn per_task(self) -> bool;       // Prctl | Seccomp
+}
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::spec_ctrl::SsbStatus { pub mode: SsbMode, pub bug: bool }
+#[cfg(target_arch = "x86_64")]
+impl x86_64::spec_ctrl::SsbStatus {
+    pub const fn report(self) -> &'static str; // "Not affected" without the flaw
+}
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::spec_ctrl::SsbCmd { Auto, On, Off, Prctl, Seccomp }
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::spec_ctrl::SsbCmdline<'a> {
+    pub cmd: SsbCmd, pub ignored: Option<&'a str>,
+}
+/// `spec_store_bypass_disable=` / `nospec_store_bypass_disable` from the
+/// command line's whitespace-separated tokens.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::parse_ssb_cmdline<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+) -> x86_64::spec_ctrl::SsbCmdline<'a>;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::select_ssb_mitigation(cmd: SsbCmd) -> SsbStatus;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::ssb_status() -> SsbStatus; // `auto` if never selected
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::spectre_v2_bug_present() -> bool;
+/// Make this CPU's SPEC_CTRL.SSBD follow the incoming task (`TIF_SSBD`).
+/// Writes the MSR only when the task's setting differs from the CPU's.
+/// Safety: CPL0, on `cpu` itself, interrupts masked.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::spec_ctrl::switch_task_ssbd(cpu: usize, ssbd: bool);
+/// The setting `cpu`'s task switch last applied (its compare mirror).
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::task_ssbd(cpu: usize) -> bool;
 
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::alloc_counter_filtered(
@@ -666,6 +712,21 @@ pub mod xsave {
   after AIBRSE is active; rejected AIBRSE writes retain legacy IBRS. Failed
   multi-MSR transitions attempt to restore the complete entry policy before
   publishing `Failed`.
+- **x86 `SPEC_CTRL.SSBD` belongs to the selected Speculative Store Bypass
+  mode, and in the per-task modes to the running task.** The mode is
+  selected once on the boot CPU, before any CPU's first transition, and is
+  read-only afterwards. The baseline owns the SSBD bit in every mode and
+  sets it only in `SsbMode::Disable`. In `Prctl`/`Seccomp` a Protected
+  transition verifies that the CPU takes and drops SSBD, arms that CPU's
+  task switch with the verified baseline, and restores the running task's
+  bit before returning; a CPU that advertises SSBD and fails the check is
+  `Failed`. `switch_task_ssbd` runs only on its own CPU with interrupts
+  masked, so it never interleaves with a transition, and it writes
+  `SPEC_CTRL` only as `baseline | SSBD?` and only when the incoming task's
+  setting differs from the CPU's. A raw `spec_ctrl::write` disarms the
+  switch until the next transition. The invariant the scheduler relies on:
+  while a CPU's installed task identity names task T, `SPEC_CTRL.SSBD` on
+  that CPU equals T's setting as of that installation or T's last refresh.
 - **All domain / TLB / cache / MSR intrinsics are wrapped with
   `compiler_fence(SeqCst)` before and after the `asm!`.** Under fat
   LTO (see `build/` §4) the `"memory"` clobber alone is not enough

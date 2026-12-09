@@ -786,9 +786,45 @@ The Linux-compatibility syscall surface includes stored `prctl(2)` process
 state required by service managers and brokers. Capability-shaped controls
 such as `PR_SET_KEEPCAPS` round-trip according to the Linux ABI but do not mint
 or retain NARF capabilities; authority remains capability-object based.
-`PR_GET_SPECULATION_CTRL` and `PR_SET_SPECULATION_CTRL` return `ENODEV` for
-unimplemented per-task speculation control. Nonzero reserved arguments
-return `EINVAL`. The architecture baseline is scoped to a logical CPU.
+`PR_GET_SPECULATION_CTRL` and `PR_SET_SPECULATION_CTRL` implement Linux's
+per-task speculation control (`userspace/src/speculation.rs`). Nonzero
+reserved arguments return `EINVAL` before the control is looked at, and a
+control the architecture does not have returns `ENODEV`.
+
+- `PR_SPEC_STORE_BYPASS` on x86_64 follows `ssb_prctl_get` / `ssb_prctl_set`
+  for the system's mode (`arch/specification/cpu-security.md`). In the
+  per-task modes, the default, a task reports `PR_SPEC_PRCTL` with
+  `PR_SPEC_ENABLE`, `PR_SPEC_DISABLE`, `PR_SPEC_FORCE_DISABLE` or
+  `PR_SPEC_DISABLE_NOEXEC`, and may set any of them: `PR_SPEC_FORCE_DISABLE`
+  is permanent (`PR_SPEC_ENABLE` and `PR_SPEC_DISABLE_NOEXEC` then return
+  `EPERM`), any other value returns `ERANGE`. In the other modes the get
+  reports `PR_SPEC_ENABLE` (vulnerable), `PR_SPEC_DISABLE` (always
+  mitigated) or `PR_SPEC_NOT_AFFECTED`, and every set returns `ENXIO`.
+  **A task that does not ask is not protected against Speculative Store
+  Bypass, as on Linux.**
+- The state is the task's (`Task::spec_flags`, Linux `PFA_SPEC_SSB_*`).
+  `fork`/`clone` copy it to the new task; `execve` keeps it, except that
+  `PR_SPEC_DISABLE_NOEXEC` ends there. The disable flag is mirrored into the
+  scheduler's `TIF_SSBD` (`TaskCputime::set_ssbd`), applied to the CPU at
+  once for the calling task and at the next switch-in for any other.
+- Under `spec_store_bypass_disable=seccomp`, a task entering seccomp strict
+  mode, or installing a filter without `SECCOMP_FILTER_FLAG_SPEC_ALLOW`, is
+  force-disabled, as are the threads a `TSYNC` install moves into seccomp
+  (`arch_seccomp_spec_mitigate`).
+- `PR_SPEC_INDIRECT_BRANCH` on x86_64 follows `ib_prctl_get` / `ib_prctl_set`
+  for what NARF runs: no IBPB between tasks, STIBP always on where the CPU
+  has it. Neither is under task control, so the get reports `PR_SPEC_DISABLE`
+  (STIBP on), `PR_SPEC_ENABLE` (no STIBP) or `PR_SPEC_NOT_AFFECTED`, a set
+  that asks for the current state succeeds and the opposite returns `EPERM`.
+  Linux with conditional IBPB reports `PR_SPEC_PRCTL | PR_SPEC_ENABLE` here.
+- `PR_SPEC_L1D_FLUSH` on x86_64 reports `PR_SPEC_FORCE_DISABLE` and refuses
+  every set with `EPERM`: NARF has no opt-in L1D flush.
+- On aarch64 only `PR_SPEC_STORE_BYPASS` exists. NARF runs every task with
+  the mitigation on (Linux `ssbd=force-on`): the get reports
+  `PR_SPEC_NOT_AFFECTED` where the CPU has SSBS and `PR_SPEC_ENABLE` where
+  it does not; `PR_SPEC_DISABLE` and `PR_SPEC_FORCE_DISABLE` succeed and are
+  recorded and inherited; `PR_SPEC_ENABLE` and `PR_SPEC_DISABLE_NOEXEC`
+  return `EPERM`.
 `rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
 and performs critical-section aborts across preemption and CPU migration;
 returning success without those semantics is forbidden on preemptive SMP.

@@ -1027,6 +1027,31 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
+    // Speculative Store Bypass: one mode for the system, selected here from
+    // `spec_store_bypass_disable=` / `nospec_store_bypass_disable` and the
+    // boot CPU, before any CPU applies its policy (Linux
+    // `ssb_select_mitigation`). The default is per-task control through
+    // prctl; the line below is the one Linux logs.
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::spec_ctrl;
+        let selection = spec_ctrl::parse_ssb_cmdline(narf_boot::args().tokens());
+        if let Some(value) = selection.ignored {
+            let _ = writeln!(
+                console::Writer,
+                "Speculative Store Bypass: Ignoring unknown spec_store_bypass_disable option ({value})."
+            );
+        }
+        let ssb = spec_ctrl::select_ssb_mitigation(selection.cmd);
+        if ssb.bug {
+            let _ = writeln!(
+                console::Writer,
+                "Speculative Store Bypass: {}",
+                ssb.mode.as_str()
+            );
+        }
+    }
+
     // Apply the protected boot policy on the BSP itself. The API is
     // current-CPU scoped so future per-core policy changes cannot silently
     // weaken siblings. APs repeat this before becoming scheduler-visible.

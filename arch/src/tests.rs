@@ -181,22 +181,36 @@ fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
         l1d_flush: false,
         auto_ibrs: false,
     };
-    let (enabled, supported) = match desired_value(unowned | SPEC_CTRL_STIBP, features, true) {
+    let (enabled, supported) = match desired_value(unowned | SPEC_CTRL_STIBP, features, true, true)
+    {
         Some(values) => values,
         None => return TestResult::Fail("supported policy unexpectedly returned None"),
     };
     if supported != SPEC_CTRL_IBRS | SPEC_CTRL_SSBD {
         return TestResult::Fail("policy mask included an unsupported feature");
     }
-    if enabled & unowned == 0 || enabled & SPEC_CTRL_STIBP == 0 {
+    if enabled & unowned == 0 || enabled & SPEC_CTRL_STIBP == 0 || enabled & supported != supported
+    {
         return TestResult::Fail("enable policy clobbered a pre-existing bit");
     }
-    let (disabled, _) = desired_value(enabled, features, false).unwrap();
+    let (disabled, _) = desired_value(enabled, features, false, true).unwrap();
     if disabled & unowned == 0
         || disabled & SPEC_CTRL_STIBP == 0
         || disabled & (SPEC_CTRL_IBRS | SPEC_CTRL_SSBD) != 0
     {
         return TestResult::Fail("disable policy clobbered unsupported or unowned bits");
+    }
+    // Outside `spec_store_bypass_disable=on` the baseline owns SSBD without
+    // setting it: a value left by firmware or a previous kernel is cleared,
+    // and the bit is then the running task's.
+    let (per_task, owned) = desired_value(enabled, features, true, false).unwrap();
+    if owned != supported
+        || per_task & SPEC_CTRL_SSBD != 0
+        || per_task & SPEC_CTRL_IBRS == 0
+        || per_task & unowned == 0
+        || per_task & SPEC_CTRL_STIBP == 0
+    {
+        return TestResult::Fail("per-task SSBD baseline set SSBD or dropped another bit");
     }
     TestResult::Pass
 }
@@ -241,9 +255,9 @@ fn smoke_amd_speculation_registers() -> TestResult {
             Err(GeneralProtection)
         }
     };
-    if apply_controls(auto_only, true, read, write) != Ok(VERIFIED_AUTO_IBRS)
+    if apply_controls(auto_only, true, false, read, write) != Ok(VERIFIED_AUTO_IBRS)
         || efer.get() != 0x901 | EFER_AUTOIBRS
-        || apply_controls(auto_only, false, read, write) != Ok(0)
+        || apply_controls(auto_only, false, false, read, write) != Ok(0)
         || efer.get() != 0x901
     {
         return TestResult::Fail(
@@ -253,7 +267,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
 
     // A hypervisor which silently ignores AIBRSE must either use verified
     // legacy IBRS or fail when unavailable.
-    if apply_controls(auto_only, true, read, |_, _| Ok(())) != Err(ApplyResult::Fault) {
+    if apply_controls(auto_only, true, false, read, |_, _| Ok(())) != Err(ApplyResult::Fault) {
         return TestResult::Fail("ignored AutoIBRS write reported protection");
     }
     let ryzen = SpecCtrlFeatures::from_leaves(0x1000_0010, 0x791e_f257, 0x0006_2fcf);
@@ -274,16 +288,30 @@ fn smoke_amd_speculation_registers() -> TestResult {
         }
         _ => Err(GeneralProtection),
     };
+    // `spec_store_bypass_disable=on`: SSBD is part of every CPU's baseline.
     let amd_bits = SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
     if !ryzen.ibpb
-        || apply_controls(ryzen, true, read, write) != Ok(VERIFIED_AUTO_IBRS | amd_bits as u8)
+        || apply_controls(ryzen, true, true, read, write) != Ok(VERIFIED_AUTO_IBRS | amd_bits as u8)
         || ctrl.get() != 1 << 42 | amd_bits
         || efer.get() != 0x901 | EFER_AUTOIBRS
-        || apply_controls(ryzen, false, read, write) != Ok(0)
+        || apply_controls(ryzen, false, true, read, write) != Ok(0)
         || ctrl.get() != 1 << 42
         || efer.get() != 0x901
     {
         return TestResult::Fail("Ryzen 7600X policy failed enable or disable/readback");
+    }
+    // The default, per-task control: the baseline is AutoIBRS + STIBP and
+    // clears an SSBD that was already set.
+    ctrl.set(1 << 42 | SPEC_CTRL_SSBD);
+    if apply_controls(ryzen, true, false, read, write)
+        != Ok(VERIFIED_AUTO_IBRS | SPEC_CTRL_STIBP as u8)
+        || ctrl.get() != 1 << 42 | SPEC_CTRL_STIBP
+        || efer.get() != 0x901 | EFER_AUTOIBRS
+        || apply_controls(ryzen, false, false, read, write) != Ok(0)
+        || ctrl.get() != 1 << 42
+        || efer.get() != 0x901
+    {
+        return TestResult::Fail("Ryzen 7600X default baseline set SSBD or left it set");
     }
     let ignore_auto = |reg, value| {
         if reg == IA32_EFER {
@@ -292,7 +320,8 @@ fn smoke_amd_speculation_registers() -> TestResult {
             write(reg, value)
         }
     };
-    if apply_controls(ryzen, true, read, ignore_auto) != Ok((SPEC_CTRL_IBRS | amd_bits) as u8) {
+    if apply_controls(ryzen, true, true, read, ignore_auto) != Ok((SPEC_CTRL_IBRS | amd_bits) as u8)
+    {
         return TestResult::Fail("failed AutoIBRS readback did not select legacy IBRS");
     }
     // Simulate a SPEC_CTRL implementation ignoring writes. Once the requested
@@ -304,7 +333,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
             write(reg, value)
         }
     };
-    if apply_controls(ryzen, true, read, ignore_ctrl) != Err(ApplyResult::Fault)
+    if apply_controls(ryzen, true, true, read, ignore_ctrl) != Err(ApplyResult::Fault)
         || efer.get() != 0x901
     {
         return TestResult::Fail("SPEC_CTRL readback failure did not roll back AutoIBRS");
@@ -313,6 +342,320 @@ fn smoke_amd_speculation_registers() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/speculation", smoke_amd_speculation_registers);
+
+/// `spec_store_bypass_disable=` and `nospec_store_bypass_disable`, as Linux's
+/// `ssb_parse_cmdline` / `nossb_parse_cmdline` early parameters read them.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssb_cmdline() -> TestResult {
+    use crate::x86_64::spec_ctrl::{parse_ssb_cmdline, SsbCmd};
+    let parse = |line: &'static str| parse_ssb_cmdline(line.split_ascii_whitespace());
+    for (line, want) in [
+        ("", SsbCmd::Auto),
+        ("quiet root=PARTLABEL=NARF_ROOT nosmp", SsbCmd::Auto),
+        ("spec_store_bypass_disable=auto", SsbCmd::Auto),
+        ("spec_store_bypass_disable=on", SsbCmd::On),
+        ("spec_store_bypass_disable=off", SsbCmd::Off),
+        ("spec_store_bypass_disable=prctl", SsbCmd::Prctl),
+        ("spec_store_bypass_disable=seccomp", SsbCmd::Seccomp),
+        (
+            "quiet spec_store_bypass_disable=seccomp nosmp",
+            SsbCmd::Seccomp,
+        ),
+        // Each occurrence overwrites the one before.
+        (
+            "spec_store_bypass_disable=on spec_store_bypass_disable=prctl",
+            SsbCmd::Prctl,
+        ),
+        // `nospec_store_bypass_disable` wins wherever it stands.
+        ("nospec_store_bypass_disable", SsbCmd::Off),
+        (
+            "nospec_store_bypass_disable spec_store_bypass_disable=on",
+            SsbCmd::Off,
+        ),
+        (
+            "spec_store_bypass_disable=on nospec_store_bypass_disable",
+            SsbCmd::Off,
+        ),
+        // Parameter names take `-` for `_`.
+        ("spec-store-bypass-disable=on", SsbCmd::On),
+        ("nospec-store-bypass-disable", SsbCmd::Off),
+        // A bare name has no value to act on; other keys do not match.
+        ("spec_store_bypass_disable", SsbCmd::Auto),
+        ("xspec_store_bypass_disable=on", SsbCmd::Auto),
+        ("spec_store_bypass_disable_x=on", SsbCmd::Auto),
+        // What follows `--` belongs to init.
+        ("-- spec_store_bypass_disable=on", SsbCmd::Auto),
+        (
+            "spec_store_bypass_disable=seccomp -- nospec_store_bypass_disable",
+            SsbCmd::Seccomp,
+        ),
+    ] {
+        let parsed = parse(line);
+        if parsed.cmd != want || parsed.ignored.is_some() {
+            return TestResult::Fail("spec_store_bypass_disable= selected the wrong mode");
+        }
+    }
+    // An unknown value is ignored and reported; a valid one elsewhere stands.
+    let unknown = parse("spec_store_bypass_disable=yes");
+    let kept = parse("spec_store_bypass_disable=on spec_store_bypass_disable=ON");
+    if unknown.cmd != SsbCmd::Auto
+        || unknown.ignored != Some("yes")
+        || kept.cmd != SsbCmd::On
+        || kept.ignored != Some("ON")
+    {
+        return TestResult::Fail("unknown spec_store_bypass_disable= value was not ignored");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssb_cmdline);
+
+/// Mode selection (Linux `ssb_select_mitigation`), the flaw's detection
+/// (`cpu_set_bug_bits`) and the strings each mode reports (`ssb_strings`).
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssb_mode_selection() -> TestResult {
+    use crate::x86_64::ident::Vendor;
+    use crate::x86_64::spec_ctrl::{
+        spectre_v2_bug, ssb_bug, ssb_select, SsbCmd, SsbMode, SsbStatus, ARCH_CAP_SSB_NO,
+    };
+    for (cmd, want) in [
+        (SsbCmd::Auto, SsbMode::Prctl),
+        (SsbCmd::Prctl, SsbMode::Prctl),
+        (SsbCmd::Seccomp, SsbMode::Seccomp),
+        (SsbCmd::On, SsbMode::Disable),
+        (SsbCmd::Off, SsbMode::None),
+    ] {
+        if ssb_select(cmd, true, true) != want {
+            return TestResult::Fail("spec_store_bypass_disable= mapped to the wrong mode");
+        }
+        // Nothing to mitigate, or nothing to mitigate it with.
+        if ssb_select(cmd, false, true) != SsbMode::None
+            || ssb_select(cmd, true, false) != SsbMode::None
+        {
+            return TestResult::Fail("a mode was selected without the flaw or without SSBD");
+        }
+    }
+    if SsbMode::Prctl.per_task() != SsbMode::Seccomp.per_task()
+        || !SsbMode::Prctl.per_task()
+        || SsbMode::Disable.per_task()
+        || SsbMode::None.per_task()
+    {
+        return TestResult::Fail("per-task modes misclassified");
+    }
+    for (mode, bug, want) in [
+        (SsbMode::None, true, "Vulnerable"),
+        (
+            SsbMode::Disable,
+            true,
+            "Mitigation: Speculative Store Bypass disabled",
+        ),
+        (
+            SsbMode::Prctl,
+            true,
+            "Mitigation: Speculative Store Bypass disabled via prctl",
+        ),
+        (
+            SsbMode::Seccomp,
+            true,
+            "Mitigation: Speculative Store Bypass disabled via prctl and seccomp",
+        ),
+        (SsbMode::None, false, "Not affected"),
+    ] {
+        if (SsbStatus { mode, bug }).report() != want {
+            return TestResult::Fail("Speculative Store Bypass report differs from Linux");
+        }
+    }
+    // Zen 4 (family 19h) and current Intel cores have the flaw; AMD families
+    // 0fh to 12h, the Silvermont/Airmont Atoms, the in-order Atoms and CPUs
+    // enumerating SSB_NO do not.
+    let affected = [
+        (Vendor::Amd, 0x19, 0x61, 0, false),
+        (Vendor::Amd, 0x17, 0x60, 0, false),
+        (Vendor::Hygon, 0x18, 0x00, 0, false),
+        (Vendor::Intel, 6, 0x9E, 0, false),
+        (Vendor::Zhaoxin, 7, 0x3B, 0, false),
+    ];
+    let unaffected = [
+        (Vendor::Amd, 0x0f, 0x6B, 0, false),
+        (Vendor::Amd, 0x12, 0x01, 0, false),
+        (Vendor::Amd, 0x1a, 0x44, 0, true),
+        (Vendor::Intel, 6, 0x37, 0, false),
+        (Vendor::Intel, 6, 0x4C, 0, false),
+        (Vendor::Intel, 6, 0x1C, 0, false),
+        (Vendor::Intel, 6, 0x9E, ARCH_CAP_SSB_NO, false),
+    ];
+    if affected
+        .iter()
+        .any(|&(vendor, family, model, caps, no)| !ssb_bug(vendor, family, model, caps, no))
+        || unaffected
+            .iter()
+            .any(|&(vendor, family, model, caps, no)| ssb_bug(vendor, family, model, caps, no))
+    {
+        return TestResult::Fail("Speculative Store Bypass susceptibility differs from Linux");
+    }
+    if !spectre_v2_bug(Vendor::Amd, 0x19, 0x61)
+        || spectre_v2_bug(Vendor::Zhaoxin, 7, 0x3B)
+        || spectre_v2_bug(Vendor::Intel, 6, 0x1C)
+    {
+        return TestResult::Fail("Spectre v2 susceptibility differs from Linux");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssb_mode_selection);
+
+/// The task switch writes SPEC_CTRL only when the incoming task's SSBD
+/// differs from the CPU's, on top of the CPU's own baseline, and an unarmed
+/// CPU records the request without writing.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_switch_writes_on_change() -> TestResult {
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::spec_ctrl::{
+        verify_ssbd_switch, SsbdSwitch, MSR_IA32_SPEC_CTRL, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP,
+    };
+    use core::cell::Cell;
+
+    let msr = Cell::new(1 << 42 | SPEC_CTRL_STIBP);
+    let writes = Cell::new(0u32);
+    let write = |value| {
+        msr.set(value);
+        writes.set(writes.get() + 1);
+    };
+    let slot = SsbdSwitch::new();
+
+    // Unarmed: the request is recorded, SPEC_CTRL is not touched.
+    slot.switch(true, write);
+    if writes.get() != 0 || !slot.task() {
+        return TestResult::Fail("an unarmed CPU wrote SPEC_CTRL or lost the task's request");
+    }
+    // Arming gives the running task its SSBD back, on top of the baseline.
+    let base = 1 << 42 | SPEC_CTRL_STIBP;
+    if !slot.arm(base | SPEC_CTRL_SSBD, |value| {
+        write(value);
+        true
+    }) || writes.get() != 1
+        || msr.get() != base | SPEC_CTRL_SSBD
+    {
+        return TestResult::Fail("arming did not restore the running task's SSBD");
+    }
+    // Opted-in task to opted-in task: no write. To a default task: one
+    // write clearing SSBD and nothing else. Default to default: no write.
+    // Back to the opted-in task: one write setting it.
+    for (ssbd, total, want) in [
+        (true, 1, base | SPEC_CTRL_SSBD),
+        (false, 2, base),
+        (false, 2, base),
+        (true, 3, base | SPEC_CTRL_SSBD),
+        (true, 3, base | SPEC_CTRL_SSBD),
+        (false, 4, base),
+    ] {
+        slot.switch(ssbd, write);
+        if writes.get() != total || msr.get() != want || slot.task() != ssbd {
+            return TestResult::Fail("SPEC_CTRL was not written exactly when SSBD changed");
+        }
+    }
+    // A failed re-arm leaves the CPU unarmed, and a disarmed CPU stops
+    // writing while still following the task.
+    slot.switch(true, write);
+    slot.disarm();
+    if slot.arm(base, |_| false) {
+        return TestResult::Fail("arming succeeded although SPEC_CTRL refused SSBD");
+    }
+    let before = writes.get();
+    slot.switch(false, write);
+    if writes.get() != before || slot.task() {
+        return TestResult::Fail("a disarmed CPU wrote SPEC_CTRL");
+    }
+
+    // Verification: SSBD must read back set and then clear; the MSR is left
+    // at the baseline. A CPU that ignores or faults the write is refused.
+    let ctrl = Cell::new(1 << 42 | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD);
+    let read = |reg| {
+        if reg == MSR_IA32_SPEC_CTRL {
+            Ok(ctrl.get())
+        } else {
+            Err(GeneralProtection)
+        }
+    };
+    let honest = |_reg, value| {
+        ctrl.set(value);
+        Ok(())
+    };
+    if verify_ssbd_switch(read, honest) != Some(base) || ctrl.get() != base {
+        return TestResult::Fail("SSBD switch verification rejected a working SPEC_CTRL");
+    }
+    if verify_ssbd_switch(read, |_, _| Ok(())).is_some()
+        || verify_ssbd_switch(read, |_, _| Err(GeneralProtection)).is_some()
+        || verify_ssbd_switch(|_| Err(GeneralProtection), honest).is_some()
+    {
+        return TestResult::Fail("SSBD switch verification accepted a SPEC_CTRL that ignores SSBD");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_switch_writes_on_change);
+
+/// On a CPU that booted into a per-task mode, the policy transition leaves
+/// the baseline without SSBD and the task switch armed; a re-applied policy
+/// keeps the running task's SSBD.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_policy_arms_task_switch() -> TestResult {
+    use crate::speculation::{configure_current_cpu, x86_controls, Policy, State};
+    use crate::x86_64::spec_ctrl::{
+        self, ssb_status, switch_task_ssbd, task_ssbd, SsbMode, SPEC_CTRL_SSBD,
+    };
+    let cpu = crate::narf_arch_cpu_id();
+    let ssb = ssb_status();
+    let Some(controls) = x86_controls(cpu) else {
+        return TestResult::Skip("no verified SPEC_CTRL configuration on this CPU");
+    };
+    match ssb.mode {
+        SsbMode::Disable if !controls.ssbd || controls.ssbd_switch => {
+            return TestResult::Fail(
+                "spec_store_bypass_disable=on did not set SSBD in the baseline",
+            )
+        }
+        SsbMode::None if controls.ssbd || controls.ssbd_switch => {
+            return TestResult::Fail("SSBD is in use although no mode was selected")
+        }
+        SsbMode::Prctl | SsbMode::Seccomp if controls.ssbd => {
+            return TestResult::Fail("a per-task mode left SSBD set in the baseline")
+        }
+        _ => {}
+    }
+    if !controls.ssbd_switch {
+        return TestResult::Skip("this CPU did not boot into per-task SSBD");
+    }
+    narf_lib::sync::without_interrupts(|| {
+        let was = task_ssbd(cpu);
+        // SAFETY: CPL0 on `cpu` with interrupts masked; the armed CPU
+        // verified SPEC_CTRL takes SSBD.
+        unsafe { switch_task_ssbd(cpu, true) };
+        // SAFETY: SPEC_CTRL exists on an armed CPU.
+        let set = unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD != 0;
+        // SAFETY: the test owns this pinned CPU; the policy is only re-applied.
+        let state = unsafe { configure_current_cpu(Policy::Protected) };
+        // SAFETY: as above.
+        let kept = unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD != 0;
+        // SAFETY: as the first switch.
+        unsafe { switch_task_ssbd(cpu, false) };
+        // SAFETY: as above.
+        let cleared = unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD == 0;
+        // SAFETY: as the first switch.
+        unsafe { switch_task_ssbd(cpu, was) };
+        if !set {
+            TestResult::Fail("an opted-in task did not get SPEC_CTRL.SSBD")
+        } else if state != State::Protected || !kept {
+            TestResult::Fail("re-applying the policy dropped the running task's SSBD")
+        } else if !cleared {
+            TestResult::Fail("a default task kept SPEC_CTRL.SSBD")
+        } else {
+            TestResult::Pass
+        }
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_policy_arms_task_switch);
 
 fn smoke_arch_percpu_basic() -> TestResult {
     use crate::percpu::{current_cpu_id, ThisCpu, MAX_CPUS};

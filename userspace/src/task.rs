@@ -174,6 +174,10 @@ pub struct Task {
     /// `SECCOMP_WORK_UNKNOWN` until the entry path or a mode change resolves
     /// it; only `SECCOMP_WORK_NONE` lets the entry skip seccomp.
     pub(crate) seccomp_work: AtomicU8,
+    /// Speculation-control flags (Linux `PFA_SPEC_SSB_*` in
+    /// `task_struct::atomic_flags`): what `prctl(PR_SET_SPECULATION_CTRL)`
+    /// or seccomp asked for. See `crate::speculation`.
+    pub(crate) spec_flags: AtomicU8,
     /// Set by `exit_group(2)` (Linux `signal->group_exit`): the whole
     /// thread group is terminating. Consulted so a sibling that races
     /// the group exit reports the group's status.
@@ -309,6 +313,7 @@ impl Task {
             rlimits_rebound: AtomicBool::new(false),
             group_exiting: core::sync::atomic::AtomicBool::new(false),
             seccomp_work: AtomicU8::new(crate::seccomp::SECCOMP_WORK_UNKNOWN),
+            spec_flags: AtomicU8::new(0),
             uctx: UserTaskCtx::new(),
             poll_files: narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new()),
             select_park: narf_lib::sync::IrqSafeSpinLock::new(None),
@@ -333,6 +338,14 @@ impl Task {
             t.uctx
                 .default_timer_slack_ns
                 .store(slack, Ordering::Relaxed);
+        }
+        // copy_process: the child inherits the creator's speculation-control
+        // state, so a task that disabled Speculative Store Bypass cannot shed
+        // that by forking. Set before the task is registered or runnable.
+        if let Some(flags) = with_task_ref(crate::handlers::current_task_id(), |parent| {
+            parent.spec_flags.load(Ordering::Acquire)
+        }) {
+            crate::speculation::inherit(&t, flags);
         }
         task_registry_shard(tid).tasks.lock().insert(tid, t.clone());
         // /proc/[pid]/stat starttime source — every task (spawn, fork,

@@ -17,7 +17,9 @@ use narf_lib::percpu::MAX_CPUS;
 pub enum Policy {
     /// Remove the controls owned by this module.
     Disabled,
-    /// Enable every supported baseline control.
+    /// Enable every supported baseline control. On x86_64 SSBD belongs to
+    /// the baseline only in `SsbMode::Disable`; in the per-task modes this
+    /// arms the CPU's task switch instead (`x86_64::spec_ctrl`).
     Protected,
 }
 
@@ -36,6 +38,11 @@ static STATES: [AtomicU8; MAX_CPUS] =
     [const { AtomicU8::new(State::Unconfigured as u8) }; MAX_CPUS];
 // State and its verified register bits are published in a single snapshot.
 const STATE_BITS: u8 = 3;
+// The verified x86 controls share the byte with the state. Its five spare
+// bits are all taken; a sixth control needs a wider slot.
+#[cfg(target_arch = "x86_64")]
+const _: () =
+    assert!(crate::x86_64::spec_ctrl::VERIFIED_SSBD_SWITCH.leading_zeros() >= STATE_BITS as u32);
 static TRANSITIONING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 /// Owns one current-CPU transition and restores the caller's IRQ state.
@@ -152,7 +159,11 @@ pub struct X86Controls {
     pub auto_ibrs: bool,
     pub ibrs: bool,
     pub stibp: bool,
+    /// SSBD is set in this CPU's baseline, for every task.
     pub ssbd: bool,
+    /// This CPU switches SSBD with the running task: it was verified to
+    /// take and drop the bit, and its task switch is armed.
+    pub ssbd_switch: bool,
 }
 
 /// Baseline controls verified on this CPU by the last completed policy
@@ -170,23 +181,47 @@ pub fn x86_controls(cpu: usize) -> Option<X86Controls> {
         ibrs: u64::from(bits) & SPEC_CTRL_IBRS != 0,
         stibp: u64::from(bits) & SPEC_CTRL_STIBP != 0,
         ssbd: u64::from(bits) & SPEC_CTRL_SSBD != 0,
+        ssbd_switch: bits & VERIFIED_SSBD_SWITCH != 0,
     })
 }
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn configure_x86(policy: Policy) -> (State, u8) {
     use crate::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
-    use crate::x86_64::spec_ctrl::{apply_controls, ApplyResult, SpecCtrlFeatures};
+    use crate::x86_64::spec_ctrl::{
+        apply_controls, arm_ssbd_switch, disarm_ssbd_switch, ssb_status, ApplyResult,
+        SpecCtrlFeatures, SsbMode, VERIFIED_SSBD_SWITCH,
+    };
     let enable = matches!(policy, Policy::Protected);
-    match apply_controls(SpecCtrlFeatures::probe(), enable, rdmsr_or_gp, wrmsr_or_gp) {
-        Ok(bits) => (
-            if enable {
-                State::Protected
-            } else {
-                State::Disabled
-            },
-            bits,
-        ),
+    let cpu = crate::narf_arch_cpu_id();
+    let features = SpecCtrlFeatures::probe();
+    let ssb = ssb_status().mode;
+    // The baseline is about to change under the task switch's feet. Nothing
+    // switches tasks here: the transition runs with interrupts masked.
+    disarm_ssbd_switch(cpu);
+    let baseline_ssbd = ssb == SsbMode::Disable;
+    match apply_controls(features, enable, baseline_ssbd, rdmsr_or_gp, wrmsr_or_gp) {
+        Ok(mut bits) => {
+            if enable && ssb.per_task() && features.ssbd {
+                // The baseline left SSBD clear. Prove this CPU can give it
+                // to a task that asks, and hand the running task its own
+                // setting back. A CPU that advertises SSBD and does not
+                // honour it cannot keep the prctl contract.
+                // SAFETY: inherited from `configure_current_cpu`.
+                if !unsafe { arm_ssbd_switch(cpu) } {
+                    return (State::Failed, 0);
+                }
+                bits |= VERIFIED_SSBD_SWITCH;
+            }
+            (
+                if enable {
+                    State::Protected
+                } else {
+                    State::Disabled
+                },
+                bits,
+            )
+        }
         Err(ApplyResult::Unsupported) => (State::Unsupported, 0),
         Err(_) => (State::Failed, 0),
     }

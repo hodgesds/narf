@@ -381,3 +381,114 @@ fn smoke_cputime_dispatches_count() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/cputime", smoke_cputime_dispatches_count);
+
+/// Speculative Store Bypass follows the task whose identity the CPU has
+/// installed, through every way a task comes to run: executor dispatch, a
+/// stackful switch (the shape of a direct handoff and its return), and the
+/// restore after a nested poll. Words that name no task, and the user/kernel
+/// boundary, leave it alone. On a CPU that booted into per-task SSBD the
+/// check reads `SPEC_CTRL` itself; elsewhere it reads the per-CPU mirror
+/// the switch compares against.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_follows_the_running_task() -> TestResult {
+    use narf_arch::x86_64::spec_ctrl::{self, task_ssbd, SPEC_CTRL_SSBD};
+
+    let opted = TaskCputime::new();
+    opted.set_ssbd(true);
+    let also_opted = TaskCputime::new();
+    also_opted.set_ssbd(true);
+    let default = TaskCputime::new();
+    if !opted.ssbd() || default.ssbd() {
+        return TestResult::Fail("a task's SSBD request did not read back");
+    }
+
+    let outcome = narf_lib::sync::without_interrupts(|| {
+        let cpu = narf_lib::percpu::current_cpu();
+        let armed = narf_arch::speculation::x86_controls(cpu).is_some_and(|c| c.ssbd_switch);
+        let cpu_has = |want: bool| {
+            task_ssbd(cpu) == want
+                // SAFETY: CPL0; an armed CPU has SPEC_CTRL.
+                && (!armed || (unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD != 0) == want)
+        };
+        // The default task is outermost, so the CPU is left without SSBD.
+        let outer = cputime::dispatch_enter(&default, false);
+        let result = (|| {
+            if !cpu_has(false) {
+                return Err("a default task was dispatched with SSBD set");
+            }
+            let dispatch = cputime::dispatch_enter(&opted, false);
+            if !cpu_has(true) {
+                return Err("dispatching an opted-in task did not set SSBD");
+            }
+            // The user/kernel boundary keeps the task, and so its SSBD.
+            // SAFETY: interrupts are masked.
+            unsafe { cputime::user_enter_irqs_off() };
+            let in_user = cpu_has(true);
+            // SAFETY: as above.
+            unsafe { cputime::user_exit_irqs_off() };
+            if !in_user || !cpu_has(true) {
+                return Err("an opted-in task lost SSBD across the user/kernel boundary");
+            }
+            // Idle names no task: nothing is written on the way in or out.
+            let idle = cputime::idle_enter();
+            let while_idle = cpu_has(true);
+            cputime::idle_exit(idle);
+            if !while_idle || !cpu_has(true) {
+                return Err("an idle bracket changed the task's SSBD");
+            }
+            // A stackful switch to a default task and back, as a direct
+            // handoff and its return make it.
+            let saved = cputime::context_swap(cputime::FRESH_CONTEXT, &default);
+            if !cpu_has(false) {
+                return Err("switching to a default task left SSBD set");
+            }
+            let _ = cputime::context_swap(saved, core::ptr::null());
+            if !cpu_has(true) {
+                return Err("switching back to an opted-in task did not set SSBD");
+            }
+            // A nested poll of another opted-in task, and its return.
+            let nested = cputime::dispatch_enter(&also_opted, false);
+            let in_nested = cpu_has(true);
+            cputime::dispatch_exit(nested);
+            if !in_nested || !cpu_has(true) {
+                return Err("SSBD dropped between two opted-in tasks");
+            }
+            cputime::dispatch_exit(dispatch);
+            if !cpu_has(false) {
+                return Err("returning to a default task left SSBD set");
+            }
+            // prctl on the running task applies at once.
+            default.set_ssbd(true);
+            cputime::refresh_ssbd();
+            let set = cpu_has(true);
+            default.set_ssbd(false);
+            cputime::refresh_ssbd();
+            if !set || !cpu_has(false) {
+                return Err("a task's change to its own SSBD was not applied at once");
+            }
+            // A change made to another task waits for its next switch-in.
+            opted.set_ssbd(false);
+            also_opted.set_ssbd(false);
+            let other = cputime::dispatch_enter(&opted, false);
+            let cleared = cpu_has(false);
+            also_opted.set_ssbd(true);
+            let untouched = cpu_has(false);
+            cputime::dispatch_exit(other);
+            let nested = cputime::dispatch_enter(&also_opted, false);
+            let applied = cpu_has(true);
+            cputime::dispatch_exit(nested);
+            if !cleared || !untouched || !applied || !cpu_has(false) {
+                return Err("another task's SSBD change did not apply at its switch-in");
+            }
+            Ok(())
+        })();
+        cputime::dispatch_exit(outer);
+        result
+    });
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("scheduler/speculation", smoke_ssbd_follows_the_running_task);
