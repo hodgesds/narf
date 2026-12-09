@@ -126,3 +126,28 @@ fn smoke_debugfs_sched_base_slice() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/debugfs_sched", smoke_debugfs_sched_base_slice);
+
+/// `wakeup_sources` (0444) at the debugfs root reads the bus layer's
+/// `wakeup_sources_stats_text`.
+fn smoke_debugfs_wakeup_sources() -> TestResult {
+    super::super::create_wakeup_sources();
+    let Some(file) = DebugFs::new().root().lookup("wakeup_sources") else {
+        return TestResult::Fail("wakeup_sources missing");
+    };
+    if file.stat().mode.perms != 0o444 {
+        return TestResult::Fail("wakeup_sources mode");
+    }
+    let mut buf = vec![0u8; 4096];
+    let text = match poll_once(file.read(0, &mut buf)) {
+        Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+        _ => return TestResult::Fail("wakeup_sources read"),
+    };
+    if !text.starts_with("name\t\tactive_count\tevent_count\t") {
+        return TestResult::Fail("wakeup_sources header");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/debugfs_wakeup_sources",
+    smoke_debugfs_wakeup_sources
+);

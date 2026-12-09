@@ -7957,6 +7957,7 @@ impl FileOps for InitramfsFile {
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     dynamic_debug::register_initcalls();
+    debugfs::register_initcalls();
     narf_init::register(Stage::Fs, "devfs-mount", || {
         mount_devfs_default();
         InitResult::Ok

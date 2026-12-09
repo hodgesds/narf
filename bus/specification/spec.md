@@ -964,6 +964,9 @@ pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
 pub fn wakeup::pm_wakeup_event(device: &BusDevice, msec: u32);
 pub fn wakeup::wakeup_stats(device: &BusDevice) -> Option<WakeupStats>;
+// /sys/kernel/debug/wakeup_sources: header, sources newest first, then
+// `deleted` (destroyed sources' sums, wakeup_source_record).
+pub fn wakeup::wakeup_sources_stats_text() -> String;
 pub fn wakeup::set_events_check_enabled(enabled: bool);
 pub fn wakeup::wakeup_show(device: &BusDevice) -> String;
 pub fn wakeup::wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError>;

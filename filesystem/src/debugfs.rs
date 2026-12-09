@@ -236,6 +236,25 @@ static SCHED_KNOBS: &[SchedKnob] = &[
     },
 ];
 
+/// `wakeup_sources_init` (`drivers/base/power/wakeup.c`):
+/// `/sys/kernel/debug/wakeup_sources` (0444) over `narf_bus::wakeup`.
+fn create_wakeup_sources() {
+    DebugDir::root().ensure_file("wakeup_sources", || {
+        DebugFile::show(0o444, |out| {
+            out.push_str(&narf_bus::wakeup::wakeup_sources_stats_text());
+            Ok(())
+        })
+    });
+}
+
+pub(crate) fn register_initcalls() {
+    use narf_init::{InitResult, Stage};
+    narf_init::register(Stage::Fs, "debugfs-wakeup-sources", || {
+        create_wakeup_sources();
+        InitResult::Ok
+    });
+}
+
 /// The debugfs instance mounted at `/sys/kernel/debug` (`mount -t debugfs`).
 #[derive(Debug, Default)]
 pub struct DebugFs;
