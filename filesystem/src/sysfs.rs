@@ -4223,7 +4223,7 @@ fn populate_cpu_devices_with(
     #[cfg(target_arch = "x86_64")]
     vulnerabilities::populate(&cpu_dir, online_mask);
     #[cfg(target_arch = "x86_64")]
-    speculation_control::populate(&cpu_dir, online_mask);
+    speculation_control::populate(&cpu_dir, locations, online_mask);
     #[cfg(target_arch = "aarch64")]
     cpu_arm64::populate(&cpu_dir, n, online_mask);
 
@@ -4233,6 +4233,8 @@ fn populate_cpu_devices_with(
         let cpu_kobj = get_or_create_child(&cpu_dir, &cpu_name);
         #[cfg(target_arch = "x86_64")]
         cacheinfo::populate(&cpu_kobj, cpu, n, online_mask);
+        #[cfg(target_arch = "x86_64")]
+        speculation_control::populate_cpu(&cpu_kobj, cpu, locations, online_mask);
 
         if let Some(node) = sysfs_cpu_node(cpu) {
             // Match Linux's cpuN/nodeM backlink.  The node-side cpuN link is

@@ -92,7 +92,17 @@ pub(crate) fn register_current_cpu() {
     );
 }
 
-pub(crate) fn llc_id(cpu: CpuId) -> Option<u64> {
+/// Last-level-cache identity of one logical CPU, as published by
+/// [`register_current_cpu`] during BSP/AP scheduler startup.
+///
+/// The identity is the opaque value from
+/// `narf_arch::x86_64::cache_topology::current_llc_id` (or `None` where the
+/// CPU reports no shared-cache identity, e.g. a CPU without the cache
+/// topology leaf). It is the grouping sysfs uses for per-LLC policy files:
+/// CPUs sharing an LLC share an identity, and the identity is stable once
+/// published. `None` is not a group of its own — callers that cannot
+/// distinguish LLCs must fall back to a single all-CPU group.
+pub fn llc_id(cpu: CpuId) -> Option<u64> {
     let value = LLC_IDS.get(cpu.0 as usize)?.load(Ordering::Acquire);
     (value != UNKNOWN_LLC).then_some(value)
 }

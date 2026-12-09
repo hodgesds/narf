@@ -2146,7 +2146,39 @@ the cross-workload isolation the protected baseline provides, and restoring
 recorded in the live per-CPU state, which the file reads back. A failed
 transition rolls back the CPUs already touched. Concurrent writes and
 unavailable CPUs can return `EBUSY`. Changes on authorized isolated workloads
-can be coordinated by the kernel interrupt subsystem.
+can be coordinated by the kernel interrupt subsystem. Toggling is unlimited:
+re-applying the policy a CPU already runs is a no-op success, and every write
+is a fresh transition with rollback on failure — there is no latch, counter,
+or one-way step in the store path or the transport. The same control exists
+per topology domain as a mask naming the CPUs the write moves:
+`cpu<N>/speculation_control` (one logical CPU), `core<N>/` (the SMT siblings
+of one physical core), `llc<N>/` (the CPUs sharing one last-level cache), and
+`node<N>/` (the CPUs of one NUMA node), each with a `cpus` membership list;
+the system-wide file remains the all-domains operation, and reads `mixed`
+while domains disagree. The level follows the mitigation's own topology:
+Spectre v2 (IBRS/STIBP) and SSB in its `SPEC_CTRL`/`VIRT_SPEC_CTRL` form are
+per-logical-CPU controls (`SPEC_CTRL` is a per-CPU MSR; the code states SSBD
+there "is a per-logical-CPU bit, so the per-task switch needs no
+SMT-sibling coordination"), while SSB in its `LS_CFG` form (AMD family 17h /
+Hygon) is per-core (the bit belongs to the core: a write by one thread
+changes it for both). IBPB and L1D_FLUSH are per-core barriers, not baseline
+policy, and are not controlled by this file. No runtime mitigation operates
+at LLC or NUMA level today; those files are coarser masks over per-CPU
+controls, present so a future mitigation whose coverage is an LLC or a node
+is controlled at that level. A write's effective mask is its domain expanded
+to the union of the mitigations' domains: on a core-shared `LS_CFG` system
+any mask rounds up to whole cores, so a `cpu<N>` write moves both SMT
+siblings together and the per-CPU state — the single source of truth, there
+is no per-domain state — never disagrees with the shared hardware bit; on
+`SPEC_CTRL` systems a `cpu<N>` write moves exactly that CPU. The `node<N>`
+files live under `cpu/`, not under `/sys/devices/system/node/node<N>/`,
+because the node directories are populated by a callback that never sees
+the CPU set. Groups are a populate-time snapshot, in first-CPU order; a CPU
+whose identity is unknown collapses the machine to a single group covering
+every online CPU. A per-domain write refuses with `EBUSY` when a member is
+offline, so it never silently moves only part of a domain. Linux has no
+per-domain control at all: its mitigation selection is a boot-time
+system-wide choice, and the only runtime granularity is per-task `prctl`.
 
 On x86 the CPU telemetry worker snapshots CPUID once on its owning CPU,
 including identity, address widths, CLFLUSH size and Linux feature names.

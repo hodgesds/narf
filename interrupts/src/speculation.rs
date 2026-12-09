@@ -113,31 +113,97 @@ fn apply(cpu: usize, here: usize, vector: u8, policy: Policy) -> Result<(), Erro
 /// belong to a trust domain permitting the weaker policy until it is restored.
 /// The transport itself establishes no such authorization or isolation.
 pub unsafe fn apply_all(policy: Policy) -> Result<(), Error> {
-    transition(policy, false)
+    let domain = all_cpus().ok_or(Error::Unsupported)?;
+    transition(policy, false, domain)
+}
+
+/// Apply one policy to the CPUs in `mask` only. CPUs outside the mask are
+/// untouched and their state is not consulted. Requires every CPU in the
+/// mask to be online; a partially online domain fails with [`Error::Busy`]
+/// and touches nothing. A failure restores the prior policy on CPUs already
+/// touched, and a failed restoration is reported. An empty mask, or a mask
+/// naming a CPU the kernel does not know, is [`Error::Unsupported`].
+///
+/// This is the per-domain form of [`apply_all`]: the sysfs per-LLC files
+/// pass one LLC's CPU mask, so one LLC can run `Disabled` while the rest of
+/// the machine stays `Protected`.
+///
+/// # Safety
+///
+/// As [`apply_all`], for the CPUs in `mask`: the caller must own the
+/// machine policy for the transition, and disabling additionally requires
+/// that all workloads which can run on these CPUs belong to a trust domain
+/// permitting the weaker policy until it is restored.
+pub unsafe fn apply_to_mask(policy: Policy, mask: u64) -> Result<(), Error> {
+    transition(policy, false, mask)
 }
 
 /// Read back and reassert the protected baseline on a fully protected CPU set.
 /// Neither the forward operation nor recovery can select Disabled.
 pub fn reapply_protected() -> Result<(), Error> {
-    transition(Policy::Protected, true)
+    let domain = all_cpus().ok_or(Error::Unsupported)?;
+    transition(Policy::Protected, true, domain)
 }
 
-fn transition(policy: Policy, protected_only: bool) -> Result<(), Error> {
-    let mut guard = VECTOR.try_lock().ok_or(Error::Busy)?;
+/// The per-domain form of [`reapply_protected`]: re-read and reassert the
+/// protected baseline on the CPUs in `mask`. Refuses a domain that is not
+/// fully protected ([`Error::Busy`]); use [`apply_to_mask`] to restore a
+/// domain running `Disabled`.
+pub fn reapply_protected_mask(mask: u64) -> Result<(), Error> {
+    transition(Policy::Protected, true, mask)
+}
+
+/// Mask of every logical CPU the kernel knows, or `None` when the count is
+/// unusable.
+fn all_cpus() -> Option<u64> {
     let count = smp::cpu_count();
     if count == 0 || count as usize > smp::MAX_CPUS || count > 64 {
+        None
+    } else {
+        Some(u64::MAX >> (64 - count))
+    }
+}
+
+/// Which CPUs a transition moves. Pure, so the masked transition is testable
+/// without hardware: `protected_only` re-applies the whole domain (the
+/// re-verify path), otherwise only the CPUs whose state differs from the
+/// requested policy move. Re-applying the policy a CPU already runs is a
+/// no-op success — there is no latch, counter, or one-way step anywhere in
+/// the transition, so enable/disable may repeat without limit.
+fn targets_for(policy: Policy, protected_only: bool, domain: u64, was_protected: u64) -> u64 {
+    if protected_only {
+        domain
+    } else {
+        let desired = if policy == Policy::Protected {
+            domain
+        } else {
+            0
+        };
+        // Masked to the domain: `was_protected` is built from domain CPUs
+        // only, but the XOR must never name a CPU outside it.
+        (was_protected ^ desired) & domain
+    }
+}
+
+fn transition(policy: Policy, protected_only: bool, domain: u64) -> Result<(), Error> {
+    let mut guard = VECTOR.try_lock().ok_or(Error::Busy)?;
+    let all = all_cpus().ok_or(Error::Unsupported)?;
+    if domain == 0 || domain & !all != 0 {
         return Err(Error::Unsupported);
     }
-    let all = u64::MAX >> (64 - count);
-    if smp::online_bitmap() != all {
+    if smp::online_bitmap() & domain != domain {
         return Err(Error::Busy);
     }
+    let count = smp::cpu_count() as usize;
     let here = narf_lib::percpu::current_cpu();
-    if here >= count as usize {
+    if here >= count {
         return Err(Error::Busy);
     }
     let mut was_protected = 0u64;
-    for cpu in 0..count as usize {
+    let mut remaining = domain;
+    while remaining != 0 {
+        let cpu = remaining.trailing_zeros() as usize;
+        remaining &= remaining - 1;
         match state(cpu) {
             State::Protected => was_protected |= 1u64 << cpu,
             State::Disabled => {}
@@ -145,15 +211,10 @@ fn transition(policy: Policy, protected_only: bool) -> Result<(), Error> {
             _ => return Err(Error::Failed),
         }
     }
-    let desired = if policy == Policy::Protected { all } else { 0 };
-    if protected_only && was_protected != all {
+    if protected_only && was_protected != domain {
         return Err(Error::Busy);
     }
-    let targets = if protected_only {
-        all
-    } else {
-        was_protected ^ desired
-    };
+    let targets = targets_for(policy, protected_only, domain, was_protected);
     if targets == 0 {
         return Ok(());
     }
@@ -174,7 +235,7 @@ fn transition(policy: Policy, protected_only: bool) -> Result<(), Error> {
         targets,
         was_protected,
         policy,
-        || smp::online_bitmap() == all,
+        || smp::online_bitmap() & domain == domain,
         |cpu, request| apply(cpu, here, vector, request),
     )
 }
@@ -268,3 +329,31 @@ fn rollback_on_partial_transition() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("interrupts/speculation", rollback_on_partial_transition);
+
+/// The masked transition moves exactly the CPUs whose state differs, and
+/// re-applying the policy a domain already runs is a no-op — the property
+/// unlimited enable/disable toggling rests on. A domain outside the mask is
+/// never a target, in either direction.
+fn masked_targets_only_move_differing_cpus() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // Domain 0b0111: CPUs 0,1 protected, CPU 2 disabled.
+    if targets_for(Policy::Disabled, false, 0b0111, 0b0011) != 0b0011
+        || targets_for(Policy::Protected, false, 0b0111, 0b0011) != 0b0100
+        || targets_for(Policy::Disabled, false, 0b0111, 0b0111) != 0b0111
+        || targets_for(Policy::Protected, false, 0b0111, 0b0111) != 0
+        || targets_for(Policy::Disabled, false, 0b0111, 0) != 0
+        || targets_for(Policy::Protected, false, 0b0111, 0) != 0b0111
+        // Re-verify re-applies the whole domain, even already-protected CPUs.
+        || targets_for(Policy::Protected, true, 0b0111, 0b0111) != 0b0111
+        || targets_for(Policy::Protected, true, 0b0111, 0b0011) != 0b0111
+        // CPUs outside the domain are never targets.
+        || targets_for(Policy::Disabled, false, 0b0011, 0b1111) != 0b0011
+    {
+        return TestResult::Fail("masked transition targets the wrong CPUs");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "interrupts/speculation",
+    masked_targets_only_move_differing_cpus
+);
