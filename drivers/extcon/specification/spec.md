@@ -158,6 +158,22 @@ that rules the mode out: one that is not e-marked, a USB 2.0-only passive
 cable, or an active cable without an SOP' mode. No class lock is held across an op, a driver
 callback or a mux set.
 
+`typec::usb_power_delivery` is the `usb_power_delivery` class (Linux
+`pd.c`). `usb_power_delivery_register(parent, UsbPowerDeliveryDesc)` adds
+`pd<lowest free N>` under a class-device parent or under
+`/sys/devices/virtual/usb_power_delivery`, with `revision`, `version` (when
+not 0) and `KOBJ_ADD`. `usb_power_delivery_register_capabilities(pd, role,
+pdos)` adds `source-capabilities/` or `sink-capabilities/` with one
+`<position>:<type>` directory per PDO (fixed, battery, variable, PPS, SPR
+AVS; at most 7, ending at a 0 PDO; `-EEXIST` for a role already there).
+These directories send no uevents. `usb_power_delivery_link_device` /
+`_unlink_device` keep a device's `usb_power_delivery` link.
+`typec_port_set_usb_power_delivery` / `typec_partner_set_usb_power_delivery`
+link the port or partner, or unlink it on `None`. The port's link is
+restored when the port publishes again and dropped when it unregisters.
+`typec_partner_usb_power_delivery_register` puts the object under the
+partner (`-ENODEV` without one). `typec_init` registers the class.
+
 ## 4. Invariants
 
 State updates release the connector lock before subscriber callbacks.

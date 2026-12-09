@@ -133,10 +133,11 @@ pub fn typec_unregister(conn: &Arc<TypecConnector>) {
     crate::typec::devices::unpublish_port(conn);
 }
 
-/// `typec_init`'s `bus_register(&typec_bus)` and
-/// `class_register(&typec_class)`: `/sys/bus/typec` and `/sys/class/typec`
-/// exist with or without ports.
+/// `typec_init`'s `usb_power_delivery_init`, `bus_register(&typec_bus)`
+/// and `class_register(&typec_class)`: `/sys/class/usb_power_delivery`,
+/// `/sys/bus/typec` and `/sys/class/typec` exist with or without ports.
 pub fn typec_init() {
+    crate::typec::usb_power_delivery::usb_power_delivery_init();
     crate::typec::bus::typec_bus_init();
     let _ = crate::typec::devices::class_dir();
 }
@@ -159,6 +160,7 @@ pub fn __reset_for_test() {
     for conn in &ports {
         crate::typec::devices::unpublish_port(conn);
     }
+    crate::typec::usb_power_delivery::__reset_for_test();
 }
 
 /// Return the number of registered Type-C connectors.

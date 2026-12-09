@@ -35,8 +35,10 @@
 //! has the parent's node passes it to [`typec_register_port`].
 //! LINUX-GAP: no `power/` group on these devices, no partner `identity/`
 //! (Discover Identity on SOP is not read into the class), no
-//! `usb_power_delivery` capabilities, no `physical_location` / USB port
-//! links (the Type-C port mapper).
+//! `physical_location` / USB port links (the Type-C port mapper).
+//!
+//! The port's and partner's `usb_power_delivery` links to their PD objects
+//! are kept by [`super::usb_power_delivery`].
 //!
 //! Alternate-mode devices (`port<N>.<M>`, `port<N>-partner.<M>`,
 //! `port<N>-plug<P>.<M>`) are published under these nodes by
@@ -218,6 +220,20 @@ pub(crate) struct PortClass {
     node: Option<Arc<Kobject>>,
     partner: Option<PartnerState>,
     cable: Option<CableState>,
+}
+
+impl PortClass {
+    /// The port's node, while published.
+    pub(crate) fn port_node(&self) -> Option<Arc<Kobject>> {
+        self.node.clone()
+    }
+    pub(crate) fn has_partner(&self) -> bool {
+        self.partner.is_some()
+    }
+    /// The partner's node, while published.
+    pub(crate) fn partner_node(&self) -> Option<Arc<Kobject>> {
+        self.partner.as_ref().and_then(|p| p.node.clone())
+    }
 }
 
 #[derive(Debug)]
@@ -582,6 +598,7 @@ pub(crate) fn publish_port(conn: &Arc<TypecConnector>) {
         g.class.node = Some(node.clone());
     }
     kobject_emit_uevent(&node, UeventAction::Add);
+    super::usb_power_delivery::port_published(conn, &node);
     super::altmodes::publish_children(conn, AltmodeParent::Port);
     publish_partner(conn);
     publish_cable(conn);
@@ -594,6 +611,7 @@ pub(crate) fn unpublish_port(conn: &TypecConnector) {
     let _ = typec_unregister_partner(conn);
     // ucsi_unregister_altmodes(con, UCSI_RECIPIENT_CON) before the port.
     super::altmodes::unregister_children(conn, AltmodeParent::Port);
+    let _ = super::usb_power_delivery::typec_port_set_usb_power_delivery(conn, None);
     let (node, parent, fwnode) = {
         let mut g = conn.inner.lock();
         g.kobj = None;
@@ -716,6 +734,7 @@ fn publish_partner(conn: &Arc<TypecConnector>) {
         }
     }
     kobject_emit_uevent(&node, UeventAction::Add);
+    super::usb_power_delivery::partner_published(conn, &node);
     super::altmodes::publish_children(conn, AltmodeParent::Partner);
 }
 
@@ -749,6 +768,7 @@ pub fn typec_unregister_partner(conn: &TypecConnector) -> Result<(), i64> {
     // (`ucsi_unregister_partner`, `tcpm_typec_disconnect`); any left go
     // with the partner.
     super::altmodes::unregister_children(conn, AltmodeParent::Partner);
+    super::usb_power_delivery::partner_unregistered(conn);
     let (partner, port) = {
         let mut g = conn.inner.lock();
         (g.class.partner.take(), g.class.node.clone())

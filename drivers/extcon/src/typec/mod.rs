@@ -44,6 +44,7 @@ pub mod devices;
 pub mod mux;
 pub mod pd;
 mod port_mux;
+pub mod usb_power_delivery;
 
 pub use port_mux::{apply_deferred_typec_muxes, retry_deferred_typec_muxes};
 
@@ -247,6 +248,8 @@ struct ConnectorState {
     port_mux: port_mux::PortMux,
     /// The port's, partner's and plugs' alternate-mode devices.
     altmodes: altmodes::AltmodeSet,
+    /// The PD objects the port and partner link to.
+    pd: usb_power_delivery::PdLinks,
 }
 
 impl core::fmt::Debug for ConnectorState {
@@ -344,6 +347,7 @@ impl TypecConnector {
                 kobj: None,
                 port_mux: port_mux::PortMux::default(),
                 altmodes: altmodes::AltmodeSet::default(),
+                pd: usb_power_delivery::PdLinks::default(),
             }),
         }
     }
