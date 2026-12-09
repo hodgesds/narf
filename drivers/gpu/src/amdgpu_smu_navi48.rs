@@ -71,8 +71,14 @@ const DEEP_SLEEP_WALK: [(u64, &str); 5] = [
     (1 << 13, "LCLK"),
 ];
 const PPCLK_GFXCLK: u32 = 0;
+/// `PPCLK_e`, smu14_driver_if_v14_0.h: the shared numbering (GFXCLK 0,
+/// SOCCLK 1, UCLK 2, FCLK 3) — the same table `amdgpu_navi31_dpm` cites for
+/// SMU13, and Navi48's own PPCLK_UCLK below.
+const PPCLK_SOCCLK: u32 = 1;
 const PPCLK_UCLK: u32 = 2;
 const FEATURE_DPM_UCLK: u64 = 1 << 3;
+/// smu14_driver_if_v14_0.h: `FEATURE_DPM_SOCCLK_BIT` 5.
+const FEATURE_DPM_SOCCLK: u64 = 1 << 5;
 const MSG_ENTER_BACO: u32 = 0x15;
 const MSG_EXIT_BACO: u32 = 0x16;
 const MSG_ARM_D3: u32 = 0x17;
@@ -175,8 +181,8 @@ pub struct PowerStatus {
     pub enabled: u64,
     pub gfx_min_mhz: u16,
     pub gfx_max_mhz: u16,
-    /// The UCLK DPM range, read once display power enables UCLK DPM; until
-    /// then memory runs at its boot clock.
+    /// The UCLK DPM range, read once UCLK DPM runs (at cold boot when the
+    /// board supports it); until then memory runs at its boot clock.
     pub uclk_mhz: Option<(u16, u16)>,
 }
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -509,7 +515,12 @@ impl<I: Io> Engine<I> {
         }
         self.state = State::ConfiguringPower;
         let result = async {
-            let allowed = self.features & ALLOWED;
+            // Linux's init mask (`smu_smc_hw_setup`): the boot mask plus the
+            // board-supported display DPM bits (UCLK/FCLK/SOCCLK/DCN), so
+            // UCLK DPM is live from cold boot instead of waiting for the
+            // first modeset. The display transition re-sends this same mask
+            // and keeps its later authority over clock floors.
+            let allowed = self.features & (ALLOWED | DISPLAY);
             self.command(0x36, 0).await?; // DC BTC on the firmware's board table.
             self.command(5, (allowed >> 32) as u32).await?;
             self.command(4, allowed as u32).await?;
@@ -519,17 +530,53 @@ impl<I: Io> Engine<I> {
             if enabled & REQUIRED != REQUIRED || enabled & !allowed != 0 {
                 return Err(Error::Features(enabled));
             }
+            {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi48 smu features enabled={enabled:#018x} allowed={allowed:#018x}"
+                );
+            }
             let min = self.command(0x1d, 0).await?;
             let max = self.command(0x1e, 0).await?;
             if min == 0 || min > max || max > u16::MAX as u32 {
                 return Err(Error::Invalid);
+            }
+            // smu_v14_0_get_dpm_ultimate_freq: GetMin/MaxDpmFreq of PPCLK_UCLK
+            // now that its DPM runs at cold boot (was display-only).
+            let uclk = if enabled & FEATURE_DPM_UCLK != 0 {
+                let min = self.command(0x1d, PPCLK_UCLK << 16).await?;
+                let max = self.command(0x1e, PPCLK_UCLK << 16).await?;
+                if min == 0 || min > max || max > u32::from(u16::MAX) {
+                    return Err(Error::Invalid);
+                }
+                Some((min as u16, max as u16))
+            } else {
+                None
+            };
+            // Linux-AUTO soft ranges (`smu_v14_0_set_soft_freq_limited_range`,
+            // as `smu_late_init` replays them at probe): soft-max 0xffff
+            // then soft-min 0, so PMFW runs the full DPM-table range from
+            // cold boot instead of its power-on defaults. Only clocks whose
+            // DPM feature actually runs get a range, as Linux skips disabled
+            // clocks. The display owner re-programs floors later; this only
+            // sets the boot-time automatic range.
+            for (clk, runs) in [
+                (PPCLK_GFXCLK, true),
+                (PPCLK_SOCCLK, enabled & FEATURE_DPM_SOCCLK != 0),
+                (PPCLK_UCLK, enabled & FEATURE_DPM_UCLK != 0),
+            ] {
+                if runs {
+                    self.command(0x1a, clk << 16 | 0xffff).await?;
+                    self.command(0x19, clk << 16).await?;
+                }
             }
             Ok(PowerStatus {
                 allowed,
                 enabled,
                 gfx_min_mhz: min as u16,
                 gfx_max_mhz: max as u16,
-                uclk_mhz: None,
+                uclk_mhz: uclk,
             })
         }
         .await;

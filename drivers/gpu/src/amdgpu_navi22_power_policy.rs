@@ -34,6 +34,7 @@ const fn bit(n: u32) -> u64 {
 }
 pub const SMU_DPM_UCLK: u64 = bit(3); // linux-lit: 3=FEATURE_DPM_UCLK_BIT
 pub const SMU_DPM_FCLK: u64 = bit(4); // linux-lit: 4=FEATURE_DPM_FCLK_BIT
+pub const SMU_DPM_SOCCLK: u64 = bit(5); // linux-lit: 5=FEATURE_DPM_SOCCLK_BIT
 pub const SMU_MEM_VDDCI_SCALING: u64 = bit(10); // linux-lit: 10=FEATURE_MEM_VDDCI_SCALING_BIT
 pub const SMU_MEM_MVDD_SCALING: u64 = bit(11); // linux-lit: 11=FEATURE_MEM_MVDD_SCALING_BIT
 /// DS_GFXCLK, DS_SOCCLK, DS_FCLK, DS_LCLK, DS_DCEFCLK, DS_UCLK, GFX_ULV.

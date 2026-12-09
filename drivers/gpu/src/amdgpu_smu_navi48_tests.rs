@@ -356,10 +356,11 @@ fn smu14_board_roundtrip_and_protection_policy() -> TestResult {
     if e.io.violation
         || e.io.uploaded != e.io.board[DRIVER_BYTES..]
         || e.state != State::PowerReady
-        || p.allowed != ALLOWED
-        || p.enabled != ALLOWED
+        || p.allowed != ALLOWED | DISPLAY
+        || p.enabled != ALLOWED | DISPLAY
         || p.gfx_min_mhz != 500
         || p.gfx_max_mhz != 3100
+        || p.uclk_mhz != Some((96, 1258))
         || e.io.commands
             != [
                 (3, 0),
@@ -371,13 +372,23 @@ fn smu14_board_roundtrip_and_protection_policy() -> TestResult {
                 (0xf, 0x3000),
                 (0x13, 0),
                 (0x36, 0),
-                (5, (ALLOWED >> 32) as u32),
-                (4, ALLOWED as u32),
+                (5, ((ALLOWED | DISPLAY) >> 32) as u32),
+                (4, (ALLOWED | DISPLAY) as u32),
                 (6, 0),
                 (0xc, 0),
                 (0xd, 0),
                 (0x1d, 0),
                 (0x1e, 0),
+                // UCLK DPM now runs at cold boot, so its range is read here.
+                (0x1d, 2 << 16),
+                (0x1e, 2 << 16),
+                // Linux-AUTO soft ranges, max before min: GFXCLK, SOCCLK, UCLK.
+                (0x1a, 0xffff),
+                (0x19, 0),
+                (0x1a, 0x1_ffff),
+                (0x19, 0x1_0000),
+                (0x1a, 0x2_ffff),
+                (0x19, 0x2_0000),
             ]
         || run(e.configure_power()) != Err(Error::Busy)
     {
@@ -674,6 +685,43 @@ fn smu14_display_policy_enables_only_required_clocks_and_preserves_protection() 
 kernel_test_in!(
     "drivers/gpu/smu-navi48",
     smu14_display_policy_enables_only_required_clocks_and_preserves_protection
+);
+
+/// The display transition after a cold boot that already enabled display
+/// DPM: the same allowed mask is re-sent, the UCLK range is re-read, and
+/// the display path keeps its later authority over clock floors.
+fn smu14_display_power_after_cold_boot_keeps_authority() -> TestResult {
+    let (_, mut e) = fixture();
+    run(e.verify()).unwrap();
+    run(e.read_board()).unwrap();
+    run(e.upload_board()).unwrap();
+    let power = run(e.configure_power()).unwrap();
+    if power.allowed != ALLOWED | DISPLAY || power.uclk_mhz != Some((96, 1258)) {
+        return TestResult::Fail("cold boot did not enable UCLK DPM");
+    }
+    e.io.commands.clear();
+    let displayed = run(e.enable_display_power()).unwrap();
+    if displayed.allowed != power.allowed
+        || displayed.uclk_mhz != Some((96, 1258))
+        || e.io.commands
+            != [
+                (5, (power.allowed >> 32) as u32),
+                (4, power.allowed as u32),
+                (8, DISPLAY as u32),
+                (12, 0),
+                (13, 0),
+                (0x1d, 2 << 16),
+                (0x1e, 2 << 16),
+            ]
+        || e.state != State::DisplayPowerReady
+    {
+        return TestResult::Fail("display transition after cold-boot DPM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi48",
+    smu14_display_power_after_cold_boot_keeps_authority
 );
 
 /// DEV_INFO clocks follow amdgpu_dpm_get_sclk/mclk: the GFXCLK DPM range,
