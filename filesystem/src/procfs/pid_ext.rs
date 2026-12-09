@@ -2047,6 +2047,8 @@ fn test_thread_stat(tid: u64) -> Option<super::ThreadStat> {
         syscall,
         wchan: parked.then(|| alloc::string::String::from("futex")),
         processor: 0,
+        spec_store_bypass: 0,
+        spec_indirect_branch: 0,
     })
 }
 

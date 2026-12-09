@@ -74,6 +74,7 @@ pub(crate) fn hook_thread_list(pid: u64) -> Option<Vec<u64>> {
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
 
+mod spec_status;
 #[cfg(target_arch = "x86_64")]
 mod x86_cpuinfo;
 #[cfg(target_arch = "x86_64")]
@@ -328,6 +329,13 @@ pub struct ProcTaskInfo {
     pub seccomp_mode: u8,
     /// `Seccomp_filters:` — the number of filters attached to the task.
     pub seccomp_filters: u32,
+    /// `Speculation_Store_Bypass:` — what Linux's
+    /// `arch_prctl_spec_ctrl_get(task, PR_SPEC_STORE_BYPASS)` returns for the
+    /// task: a `PR_SPEC_*` mask, or a negative errno.
+    pub spec_store_bypass: i64,
+    /// `SpeculationIndirectBranch:` — the same for
+    /// `PR_SPEC_INDIRECT_BRANCH`.
+    pub spec_indirect_branch: i64,
     /// Field 39 of `/proc/[pid]/stat` — CPU number last executed on.
     pub processor: u32,
 }
@@ -752,6 +760,11 @@ pub struct ThreadStat {
     pub wchan: Option<String>,
     /// CPU number last executed on (`processor`, `/proc/[pid]/stat` field 39).
     pub processor: u32,
+    /// This thread's speculation-control state, as in [`ProcTaskInfo`]:
+    /// `prctl(PR_SET_SPECULATION_CTRL)` is per thread, and so are the two
+    /// lines of `task/<tid>/status`.
+    pub spec_store_bypass: i64,
+    pub spec_indirect_branch: i64,
 }
 type ThreadStatFn = fn(u64) -> Option<ThreadStat>;
 
@@ -2044,12 +2057,15 @@ impl FileOps for ProcPidFile {
             };
             // `/proc/<tid>`: the thread's own pid field and state.
             let thread_view = self.thread.map(|tid| {
-                let thread_stat = hook_thread_stat(tid).map(|t| (t.state, t.processor));
-                (tid, thread_stat)
+                let stat = hook_thread_stat(tid);
+                let speculation = stat
+                    .as_ref()
+                    .map(|t| (t.spec_store_bypass, t.spec_indirect_branch));
+                (tid, stat.map(|t| (t.state, t.processor)), speculation)
             });
             let body = match field {
                 PidField::Stat => match thread_view {
-                    Some((tid, thread_stat)) => render_stat(&ProcTaskInfo {
+                    Some((tid, thread_stat, _)) => render_stat(&ProcTaskInfo {
                         pid: tid,
                         state: thread_stat.map_or(info.state, |(state, _)| state),
                         processor: thread_stat.map_or(info.processor, |(_, cpu)| cpu),
@@ -2058,11 +2074,16 @@ impl FileOps for ProcPidFile {
                     None => render_stat(&info),
                 },
                 PidField::Status => match thread_view {
-                    // Tgid stays the group's; Pid/NSpid and State are the
-                    // thread's (`proc_pid_status`).
-                    Some((tid, thread_stat)) => try_render_status(
+                    // Tgid stays the group's; Pid/NSpid, State and the
+                    // speculation-control state are the thread's
+                    // (`proc_pid_status`).
+                    Some((tid, thread_stat, speculation)) => try_render_status(
                         &ProcTaskInfo {
                             state: thread_stat.map_or(info.state, |(state, _)| state),
+                            spec_store_bypass: speculation
+                                .map_or(info.spec_store_bypass, |(ssb, _)| ssb),
+                            spec_indirect_branch: speculation
+                                .map_or(info.spec_indirect_branch, |(_, ib)| ib),
                             ..info
                         },
                         Some(tid),
@@ -4368,6 +4389,15 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
             info.seccomp_mode, info.seccomp_filters
         ),
     );
+    // The rest of `task_seccomp`: the task's speculation-control state.
+    proc_status_write(
+        &mut s,
+        format_args!(
+            "Speculation_Store_Bypass:\t{}\nSpeculationIndirectBranch:\t{}\n",
+            spec_status::store_bypass(info.spec_store_bypass),
+            spec_status::indirect_branch(info.spec_indirect_branch),
+        ),
+    )?;
     // Linux prints `%*pb` over `nr_cpu_ids` bits (not the mask's value), so
     // every process on one machine renders the same width — libnuma sizes
     // its CPU bitmap from it and then parses the node cpumaps against it.
@@ -5325,6 +5355,8 @@ fn sample_task_info() -> ProcTaskInfo {
         no_new_privs: false,
         seccomp_mode: 0,
         seccomp_filters: 0,
+        spec_store_bypass: 0,
+        spec_indirect_branch: 0,
         processor: 0,
     }
 }
@@ -5496,6 +5528,146 @@ fn smoke_status_reports_real_capabilities() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs", smoke_status_reports_real_capabilities);
+
+/// `status` carries Linux's two speculation lines between `Seccomp_filters:`
+/// and `Cpus_allowed:`, with `task_seccomp`'s text for every answer
+/// `arch_prctl_spec_ctrl_get` can give.
+fn smoke_status_reports_speculation_control() -> TestResult {
+    // `PR_SPEC_*`, `include/uapi/linux/prctl.h`; errnos negated.
+    const PRCTL: i64 = 1;
+    const ENABLE: i64 = 2;
+    const DISABLE: i64 = 4;
+    const FORCE_DISABLE: i64 = 8;
+    const DISABLE_NOEXEC: i64 = 16;
+    const EINVAL: i64 = -22;
+    const ENODEV: i64 = -19;
+    for (state, text) in [
+        (EINVAL, "unknown"),
+        (0, "not vulnerable"),
+        (PRCTL | FORCE_DISABLE, "thread force mitigated"),
+        (PRCTL | DISABLE, "thread mitigated"),
+        (PRCTL | ENABLE, "thread vulnerable"),
+        (DISABLE, "globally mitigated"),
+        (ENABLE, "vulnerable"),
+        // Linux has no case for these two; they fall to the default.
+        (PRCTL | DISABLE_NOEXEC, "vulnerable"),
+        (ENODEV, "vulnerable"),
+    ] {
+        let body = render_status(&ProcTaskInfo {
+            spec_store_bypass: state,
+            ..sample_task_info()
+        });
+        if !body.contains(&format!("\nSpeculation_Store_Bypass:\t{text}\n")) {
+            return TestResult::Fail("status has the wrong Speculation_Store_Bypass text");
+        }
+    }
+    for (state, text) in [
+        (EINVAL, "unsupported"),
+        (0, "not affected"),
+        (PRCTL | FORCE_DISABLE, "conditional force disabled"),
+        (PRCTL | DISABLE, "conditional disabled"),
+        (PRCTL | ENABLE, "conditional enabled"),
+        (ENABLE, "always enabled"),
+        (DISABLE, "always disabled"),
+        (ENODEV, "unknown"),
+    ] {
+        let body = render_status(&ProcTaskInfo {
+            spec_indirect_branch: state,
+            ..sample_task_info()
+        });
+        if !body.contains(&format!("\nSpeculationIndirectBranch:\t{text}\n")) {
+            return TestResult::Fail("status has the wrong SpeculationIndirectBranch text");
+        }
+    }
+    let body = render_status(&ProcTaskInfo {
+        spec_store_bypass: PRCTL | DISABLE,
+        spec_indirect_branch: DISABLE,
+        ..sample_task_info()
+    });
+    if !body.contains(
+        "Seccomp_filters:\t0\nSpeculation_Store_Bypass:\tthread mitigated\n\
+         SpeculationIndirectBranch:\talways disabled\nCpus_allowed:\t",
+    ) {
+        return TestResult::Fail("the speculation lines are not where task_seccomp puts them");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs",
+    smoke_status_reports_speculation_control
+);
+
+/// `prctl(PR_SET_SPECULATION_CTRL)` is per thread, so `task/<tid>/status`
+/// reports the thread's own state and `/proc/<pid>/status` the leader's.
+fn smoke_thread_status_reports_its_own_speculation_control() -> TestResult {
+    // The leader left Speculative Store Bypass enabled; thread 8 was
+    // force-disabled (it entered seccomp, say).
+    fn leader(_pid: u64, _query: TaskInfoQuery) -> Option<ProcTaskInfo> {
+        Some(ProcTaskInfo {
+            spec_store_bypass: 1 | 2,
+            spec_indirect_branch: 4,
+            ..sample_task_info()
+        })
+    }
+    fn thread(tid: u64) -> Option<ThreadStat> {
+        (tid == 8).then(|| ThreadStat {
+            comm: String::from("worker"),
+            utime_ticks: 0,
+            stime_ticks: 0,
+            state: 'S',
+            tgid: Some(7),
+            syscall: None,
+            wchan: None,
+            processor: 0,
+            spec_store_bypass: 1 | 8,
+            spec_indirect_branch: 2,
+        })
+    }
+    struct Restore(usize, usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TASK_INFO_HOOK.store(self.0, Ordering::Release);
+            __test_thread_stat_hook_restore(self.1);
+        }
+    }
+    let _restore = Restore(
+        TASK_INFO_HOOK.swap(leader as TaskInfoFn as usize, Ordering::AcqRel),
+        __test_thread_stat_hook_swap(Some(thread)),
+    );
+    let read = |thread| {
+        let file = ProcPidFile {
+            pid: 7,
+            thread,
+            field: PidField::Status,
+            ino: 0,
+            rendered: narf_lib::sync::IrqSafeSpinLock::new(None),
+        };
+        let mut buf = alloc::vec![0u8; 8192];
+        match poll_once(file.read(0, &mut buf)) {
+            Some(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            _ => String::new(),
+        }
+    };
+    let process = read(None);
+    let worker = read(Some(8));
+    if !process.contains(
+        "Speculation_Store_Bypass:\tthread vulnerable\n\
+         SpeculationIndirectBranch:\talways disabled\n",
+    ) {
+        return TestResult::Fail("/proc/<pid>/status did not report the leader's state");
+    }
+    if !worker.contains(
+        "Speculation_Store_Bypass:\tthread force mitigated\n\
+         SpeculationIndirectBranch:\talways enabled\n",
+    ) {
+        return TestResult::Fail("task/<tid>/status did not report the thread's own state");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs",
+    smoke_thread_status_reports_its_own_speculation_control
+);
 
 /// `status` distinguishes blocked, ignored and caught signals.
 ///
@@ -5731,6 +5903,8 @@ fn smoke_pid_stat_real_fields() -> TestResult {
         no_new_privs: false,
         seccomp_mode: 0,
         seccomp_filters: 0,
+        spec_store_bypass: 0,
+        spec_indirect_branch: 0,
         processor: 0,
     };
     let line = render_stat(&info);
@@ -5902,6 +6076,8 @@ fn sample_info() -> ProcTaskInfo {
         no_new_privs: false,
         seccomp_mode: 0,
         seccomp_filters: 0,
+        spec_store_bypass: 0,
+        spec_indirect_branch: 0,
         processor: 0,
     }
 }

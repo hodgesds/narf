@@ -1089,6 +1089,30 @@ process-local numeric fd.
 `/proc/<pid>/status` renders through a fallible formatter and returns
 `FsError::OutOfMemory` if its snapshot cannot grow under memory pressure;
 diagnostic reads must not invoke the kernel allocation-failure handler.
+After `Seccomp_filters:` it carries the rest of Linux's `task_seccomp`
+(`fs/proc/array.c`): `Speculation_Store_Bypass:` and
+`SpeculationIndirectBranch:`. `ProcTaskInfo::spec_store_bypass` and
+`ProcTaskInfo::spec_indirect_branch` hold what Linux's
+`arch_prctl_spec_ctrl_get(task, PR_SPEC_STORE_BYPASS)` and
+`(task, PR_SPEC_INDIRECT_BRANCH)` return for the task, a `PR_SPEC_*` mask
+or a negative errno, and `procfs/spec_status.rs` renders them with Linux's
+text:
+
+| value | `Speculation_Store_Bypass:` | `SpeculationIndirectBranch:` |
+|---|---|---|
+| `-EINVAL` | `unknown` | `unsupported` |
+| `PR_SPEC_NOT_AFFECTED` | `not vulnerable` | `not affected` |
+| `PR_SPEC_PRCTL \| PR_SPEC_FORCE_DISABLE` | `thread force mitigated` | `conditional force disabled` |
+| `PR_SPEC_PRCTL \| PR_SPEC_DISABLE` | `thread mitigated` | `conditional disabled` |
+| `PR_SPEC_PRCTL \| PR_SPEC_ENABLE` | `thread vulnerable` | `conditional enabled` |
+| `PR_SPEC_ENABLE` | `vulnerable` | `always enabled` |
+| `PR_SPEC_DISABLE` | `globally mitigated` | `always disabled` |
+| anything else | `vulnerable` | `unknown` |
+
+`PR_SPEC_PRCTL | PR_SPEC_DISABLE_NOEXEC` is "anything else", as on Linux.
+The state is per thread: `ThreadStat` carries the same two fields, and
+`/proc/<pid>/task/<tid>/status` and `/proc/<tid>/status` report the
+thread's own.
 `open_instance_checked` runs after open permission checks, accepts whether
 write access was requested, and can reject the open. It defaults to calling
 `open_instance`; `O_PATH` bypasses per-open setup. Procfs map nodes use it to

@@ -9068,6 +9068,14 @@ pub fn proc_thread_stat(tid: u64) -> Option<narf_filesystem::procfs::ThreadStat>
         state: live_task_state(task),
         tgid: task_to_pid_raw(task),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(task)).unwrap_or(0),
+        spec_store_bypass: crate::speculation::status_value(
+            task,
+            crate::speculation::PR_SPEC_STORE_BYPASS,
+        ),
+        spec_indirect_branch: crate::speculation::status_value(
+            task,
+            crate::speculation::PR_SPEC_INDIRECT_BRANCH,
+        ),
     })
 }
 
@@ -10205,6 +10213,14 @@ pub fn proc_task_info(
         no_new_privs: read_prctl(tid).no_new_privs,
         seccomp_mode: crate::seccomp::mode_of(tid),
         seccomp_filters: crate::seccomp::filter_count_of(tid) as u32,
+        spec_store_bypass: crate::speculation::status_value(
+            tid,
+            crate::speculation::PR_SPEC_STORE_BYPASS,
+        ),
+        spec_indirect_branch: crate::speculation::status_value(
+            tid,
+            crate::speculation::PR_SPEC_INDIRECT_BRANCH,
+        ),
         processor: narf_scheduler::task_last_cpu(narf_scheduler::TaskId(tid)).unwrap_or(0),
         // `get_task_tracer` is pid-keyed and returns the tracer's pid, so
         // it goes back out through the reader's namespace like every other

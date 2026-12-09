@@ -267,6 +267,18 @@ pub(crate) fn prctl_get(tid: u64, which: u64) -> Result<u64, i64> {
     }
 }
 
+/// What Linux's `arch_prctl_spec_ctrl_get(task, which)` returns for task
+/// `tid`, as an `int`: the state mask, or the negated errno. This is the
+/// value `task_seccomp` (`fs/proc/array.c`) turns into the
+/// `Speculation_Store_Bypass:` and `SpeculationIndirectBranch:` lines of
+/// `/proc/<pid>/status`.
+pub(crate) fn status_value(tid: u64, which: u64) -> i64 {
+    match prctl_get(tid, which) {
+        Ok(state) => state as i64,
+        Err(errno) => -errno,
+    }
+}
+
 /// `prctl(PR_SET_SPECULATION_CTRL, which, ctrl)` for task `tid`: Linux
 /// `arch_prctl_spec_ctrl_set`.
 pub(crate) fn prctl_set(tid: u64, which: u64, ctrl: u64) -> Result<(), i64> {
@@ -753,6 +765,67 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("syscall_abi/speculation", smoke_abi_ssb_seccomp_mitigation);
+
+    /// `/proc/<pid>/status` prints `status_value`: what
+    /// PR_GET_SPECULATION_CTRL would return to that task, or the negated
+    /// errno, for the task named and not for the caller.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_proc_status_speculation_values() -> TestResult {
+        use narf_arch::x86_64::spec_ctrl::SsbMode;
+        const IB: u64 = PR_SPEC_INDIRECT_BRANCH;
+        // Never registered: a task with no speculation-control state.
+        const STRANGER: u64 = FAKE_TASK + 61;
+        let prctl = PR_SPEC_PRCTL as i64;
+        with_setup(|| {
+            in_mode(SsbMode::Prctl, true, || {
+                if status_value(FAKE_TASK, SSB) != prctl | PR_SPEC_ENABLE as i64 {
+                    return Err("a task that asked for nothing is not `thread vulnerable`");
+                }
+                if set(SSB, PR_SPEC_FORCE_DISABLE) != Some(0) {
+                    return Err("PR_SPEC_FORCE_DISABLE was refused in prctl mode");
+                }
+                if status_value(FAKE_TASK, SSB) != prctl | PR_SPEC_FORCE_DISABLE as i64
+                    || Some(status_value(FAKE_TASK, SSB)) != get(SSB)
+                {
+                    return Err("the status value is not what PR_GET_SPECULATION_CTRL returns");
+                }
+                if status_value(STRANGER, SSB) != prctl | PR_SPEC_ENABLE as i64 {
+                    return Err("the status value is the caller's, not the named task's");
+                }
+                Ok(())
+            })?;
+            in_mode(SsbMode::Disable, true, || {
+                if status_value(FAKE_TASK, SSB) != PR_SPEC_DISABLE as i64 {
+                    return Err("mode `on` is not `globally mitigated`");
+                }
+                Ok(())
+            })?;
+            in_mode(SsbMode::None, true, || {
+                if status_value(FAKE_TASK, SSB) != PR_SPEC_ENABLE as i64 {
+                    return Err("an unmitigated system is not `vulnerable`");
+                }
+                Ok(())
+            })?;
+            in_mode(SsbMode::None, false, || {
+                if status_value(FAKE_TASK, SSB) != PR_SPEC_NOT_AFFECTED as i64 {
+                    return Err("an unaffected CPU is not `not vulnerable`");
+                }
+                Ok(())
+            })?;
+            if Some(status_value(FAKE_TASK, IB)) != get(IB) {
+                return Err("SpeculationIndirectBranch is not PR_SPEC_INDIRECT_BRANCH's answer");
+            }
+            if status_value(FAKE_TASK, 99) != -ENODEV {
+                return Err("an unknown control is not the negated errno");
+            }
+            Ok(())
+        })
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!(
+        "syscall_abi/speculation",
+        smoke_proc_status_speculation_values
+    );
 
     /// aarch64 runs with the mitigation forced on: a task may ask for what
     /// it has, and that request is inherited; it may not turn it off.

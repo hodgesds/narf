@@ -825,6 +825,16 @@ control the architecture does not have returns `ENODEV`.
   it does not; `PR_SPEC_DISABLE` and `PR_SPEC_FORCE_DISABLE` succeed and are
   recorded and inherited; `PR_SPEC_ENABLE` and `PR_SPEC_DISABLE_NOEXEC`
   return `EPERM`.
+- `/proc/<pid>/status` shows each thread's state on its
+  `Speculation_Store_Bypass:` and `SpeculationIndirectBranch:` lines
+  (`speculation::status_value`, rendered by `filesystem/` with Linux's
+  `task_seccomp` text): what `PR_GET_SPECULATION_CTRL` would return to that
+  thread. With the default mode a task reads `thread vulnerable` until it
+  opts in, then `thread mitigated` or `thread force mitigated`;
+  `spec_store_bypass_disable=on` reads `globally mitigated`. The indirect
+  branch line reads `always disabled` where STIBP is on, `always enabled`
+  where it is not. On aarch64 it reads `unknown`, as on Linux, whose arm64
+  `arch_prctl_spec_ctrl_get` returns `-ENODEV` for that control.
 `rseq(2)` returns `ENOSYS` until the kernel maintains the registered ABI area
 and performs critical-section aborts across preemption and CPU migration;
 returning success without those semantics is forbidden on preemptive SMP.
