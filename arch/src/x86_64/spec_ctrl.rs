@@ -46,11 +46,13 @@
 //! | `Seccomp` | as `Prctl`; seccomp tasks are opted in by the kernel    |
 //!
 //! `auto`, the default, is `Prctl` on a CPU that has the flaw and the
-//! control. Only the `SPEC_CTRL` form of SSBD is driven (Intel
-//! `SPEC_CTRL_SSBD`, AMD `AMD_SSBD`); it is a per-logical-CPU control, so
-//! the per-task switch needs no SMT-sibling coordination. The AMD
-//! `LS_CFG` (families 15h to 17h without `AMD_SSBD`) and `VIRT_SPEC_CTRL`
-//! forms, which Linux also drives, are not: such a CPU reports `None`.
+//! control. The control is `SPEC_CTRL.SSBD` on Intel CPUs and on AMD CPUs
+//! with `AMD_SSBD`; it is a per-logical-CPU bit, so the per-task switch
+//! needs no SMT-sibling coordination. Older AMD CPUs have it in `LS_CFG`
+//! (families 15h to 17h) or, under a hypervisor, in `VIRT_SPEC_CTRL`:
+//! [`super::amd_ssbd`] selects the system's [`SsbdForm`] and carries those
+//! two, including Linux's per-core count for the `LS_CFG` bit of a Zen
+//! core. In the table above, read `SPEC_CTRL.SSBD` as the form's bit.
 
 #![cfg(target_arch = "x86_64")]
 #![allow(dead_code)]
@@ -59,6 +61,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
 
+use super::amd_ssbd::{self, SsbdForm};
 use crate::mitigations::{AttackVector, Mitigations, SmtMitigations};
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::ident::Vendor;
@@ -720,7 +723,8 @@ pub fn spectre_v2_status() -> SpectreV2Status {
 }
 
 /// Linux `ssb_select_mitigation`: the mode for a CPU that has the flaw
-/// (`bug`) and the SPEC_CTRL control (`ssbd`). `auto` is `prctl` while the
+/// (`bug`) and an SSBD control in any form (`ssbd`, Linux
+/// `X86_FEATURE_SSBD`). `auto` is `prctl` while the
 /// system mitigates the user-to-user vector (`mitigate`,
 /// [`should_mitigate_vuln`]) and nothing otherwise; `mitigations=off` turns
 /// that vector off. A mode asked for by name is not second-guessed.
@@ -754,7 +758,12 @@ pub fn select_ssb_mitigation(cmd: SsbCmd) -> SsbStatus {
     let bug = probe_ssb_bug();
     let mitigate = should_mitigate_vuln(Bug::SpecStoreBypass, crate::mitigations::selected());
     let status = SsbStatus {
-        mode: ssb_select(cmd, bug, SpecCtrlFeatures::probe().ssbd, mitigate),
+        mode: ssb_select(
+            cmd,
+            bug,
+            amd_ssbd::select_form() != SsbdForm::None,
+            mitigate,
+        ),
         bug,
     };
     SSB.store(status.pack() | SSB_SELECTED, Ordering::Release);
@@ -778,14 +787,19 @@ pub(crate) struct SsbdSwitch {
     /// Whether the task this CPU last switched to runs with SSBD (Linux
     /// `TIF_SSBD` of `current`).
     task: AtomicBool,
-    /// The verified SPEC_CTRL baseline of this CPU with SSBD clear (Linux
-    /// `x86_spec_ctrl_base`), or [`SSBD_UNARMED`] while the baseline owns
+    /// The verified baseline of this CPU's SSBD register with SSBD clear
+    /// (Linux `x86_spec_ctrl_base`, or `x86_amd_ls_cfg_base` on a CPU whose
+    /// SSBD is in `LS_CFG`), or [`SSBD_UNARMED`] while the baseline owns
     /// SSBD or nothing has verified that this CPU can switch it. An unarmed
     /// CPU records what its task asks for and writes nothing.
     base: AtomicU64,
+    /// The SSBD bit in that register (Linux `SPEC_CTRL_SSBD`, or
+    /// `x86_amd_ls_cfg_ssbd_mask`).
+    mask: AtomicU64,
 }
 
-/// SPEC_CTRL has reserved high bits, so no baseline reads back as this.
+/// SPEC_CTRL and LS_CFG have reserved high bits, so no baseline reads back
+/// as this.
 const SSBD_UNARMED: u64 = u64::MAX;
 
 impl SsbdSwitch {
@@ -793,12 +807,13 @@ impl SsbdSwitch {
         Self {
             task: AtomicBool::new(false),
             base: AtomicU64::new(SSBD_UNARMED),
+            mask: AtomicU64::new(SPEC_CTRL_SSBD),
         }
     }
 
     /// Linux `__speculation_ctrl_update` for `TIF_SSBD`: `write` the new
-    /// SPEC_CTRL value if the incoming task's `ssbd` differs from what this
-    /// CPU is running with, and not otherwise.
+    /// value of the SSBD register if the incoming task's `ssbd` differs
+    /// from what this CPU is running with, and not otherwise.
     #[inline]
     pub(crate) fn switch(&self, ssbd: bool, write: impl FnOnce(u64)) {
         if self.task.load(Ordering::Relaxed) == ssbd {
@@ -807,17 +822,25 @@ impl SsbdSwitch {
         self.task.store(ssbd, Ordering::Relaxed);
         let base = self.base.load(Ordering::Relaxed);
         if base != SSBD_UNARMED {
-            write(base | if ssbd { SPEC_CTRL_SSBD } else { 0 });
+            let mask = self.mask.load(Ordering::Relaxed);
+            write(base | if ssbd { mask } else { 0 });
         }
     }
 
-    /// Arm the switch with a verified `base` and give the running task its
-    /// SSBD back: the transition that verified `base` left the bit clear.
+    /// Arm the switch with a verified SPEC_CTRL `base` and give the running
+    /// task its SSBD back: the transition that verified `base` left the bit
+    /// clear.
     pub(crate) fn arm(&self, base: u64, write: impl FnOnce(u64) -> bool) -> bool {
-        let base = base & !SPEC_CTRL_SSBD;
-        if self.task.load(Ordering::Relaxed) && !write(base | SPEC_CTRL_SSBD) {
+        self.arm_with(base, SPEC_CTRL_SSBD, write)
+    }
+
+    /// [`Self::arm`] for a register whose SSBD bit is `mask`.
+    pub(crate) fn arm_with(&self, base: u64, mask: u64, write: impl FnOnce(u64) -> bool) -> bool {
+        let base = base & !mask;
+        if self.task.load(Ordering::Relaxed) && !write(base | mask) {
             return false;
         }
+        self.mask.store(mask, Ordering::Relaxed);
         self.base.store(base, Ordering::Relaxed);
         true
     }
@@ -833,15 +856,17 @@ impl SsbdSwitch {
 
 static SSBD_SWITCH: [SsbdSwitch; MAX_CPUS] = [const { SsbdSwitch::new() }; MAX_CPUS];
 
-/// Make this CPU's `SPEC_CTRL.SSBD` follow the task it is switching to:
-/// the SSBD half of Linux `__switch_to_xtra` / `__speculation_ctrl_update`.
-/// `ssbd` is the incoming task's `TIF_SSBD`. The MSR is written only when
-/// that differs from the task the CPU ran last; the common case is one load
-/// and a compare.
+/// Make this CPU's SSBD follow the task it is switching to: the SSBD half
+/// of Linux `__switch_to_xtra` / `__speculation_ctrl_update`. `ssbd` is the
+/// incoming task's `TIF_SSBD`. The register is written only when that
+/// differs from the task the CPU ran last; the common case is one load and
+/// a compare.
 ///
-/// `SPEC_CTRL.SSBD` is a per-logical-CPU control on every CPU this drives
-/// (Intel `SPEC_CTRL_SSBD`, AMD `AMD_SSBD`), so there is no SMT sibling to
-/// coordinate with; Linux coordinates siblings only for the `LS_CFG` form.
+/// Which register depends on the system's [`SsbdForm`]. `SPEC_CTRL.SSBD`
+/// is a per-logical-CPU control (Intel `SPEC_CTRL_SSBD`, AMD `AMD_SSBD`),
+/// and so is the paravirtual `VIRT_SPEC_CTRL`. The `LS_CFG` bit of a Zen
+/// core is shared by its threads, and `amd_ssbd` counts them as Linux's
+/// `amd_set_core_ssb_state` does.
 ///
 /// # Safety
 ///
@@ -853,11 +878,14 @@ pub unsafe fn switch_task_ssbd(cpu: usize, ssbd: bool) {
     let Some(slot) = SSBD_SWITCH.get(cpu) else {
         return;
     };
-    slot.switch(ssbd, |value| {
+    slot.switch(ssbd, |value| match amd_ssbd::form() {
         // SAFETY: an armed baseline is this CPU's own SPEC_CTRL value, read
         // back at its last policy transition, which also verified that the
         // MSR takes SSBD on top of it. The caller is on that CPU at CPL0.
-        unsafe { wrmsr(MSR_IA32_SPEC_CTRL, value) }
+        SsbdForm::SpecCtrl => unsafe { wrmsr(MSR_IA32_SPEC_CTRL, value) },
+        // SAFETY: as above, for the form's own register; the caller's
+        // contract is the callee's.
+        form => unsafe { amd_ssbd::switch_thread(cpu, form, ssbd, value) },
     });
 }
 
@@ -900,6 +928,24 @@ pub(crate) unsafe fn arm_ssbd_switch(cpu: usize) -> bool {
     slot.arm(base, |value| wrmsr_or_gp(MSR_IA32_SPEC_CTRL, value).is_ok())
 }
 
+/// [`arm_ssbd_switch`] for a CPU whose SSBD is in `VIRT_SPEC_CTRL` or
+/// `LS_CFG`. `base` is that register with SSBD clear, as
+/// `amd_ssbd::hold_current_thread` verified it and left it.
+///
+/// # Safety
+///
+/// As [`arm_ssbd_switch`].
+pub(crate) unsafe fn arm_amd_ssbd_switch(cpu: usize, form: SsbdForm, base: u64) -> bool {
+    let Some(slot) = SSBD_SWITCH.get(cpu) else {
+        return false;
+    };
+    slot.arm_with(base, form.mask(), |_| {
+        // The running task opted in: give it the bit back, verified.
+        // SAFETY: inherited from this function's contract.
+        unsafe { amd_ssbd::hold_current_thread(cpu, form, amd_ssbd::Hold::Set) }.is_some()
+    })
+}
+
 /// Stop the current CPU's task switch from writing SPEC_CTRL until its next
 /// successful policy transition.
 pub(crate) fn disarm_ssbd_switch(cpu: usize) {
@@ -911,6 +957,10 @@ pub(crate) fn disarm_ssbd_switch(cpu: usize) {
 /// Carry a SPEC_CTRL bit another module just changed on this CPU into the
 /// armed baseline, so the next task switch does not undo it.
 pub(crate) fn rebase_ssbd_switch(set: u64, clear: u64) {
+    // Only the SPEC_CTRL form's armed baseline is a SPEC_CTRL value.
+    if amd_ssbd::form() != SsbdForm::SpecCtrl {
+        return;
+    }
     if let Some(slot) = SSBD_SWITCH.get(crate::narf_arch_cpu_id()) {
         let base = slot.base.load(Ordering::Relaxed);
         if base != SSBD_UNARMED {

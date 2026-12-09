@@ -1127,9 +1127,8 @@ kernel_test_in!("arch/speculation", smoke_ssbd_switch_writes_on_change);
 #[cfg(target_arch = "x86_64")]
 fn smoke_ssbd_policy_arms_task_switch() -> TestResult {
     use crate::speculation::{configure_current_cpu, x86_controls, Policy, State};
-    use crate::x86_64::spec_ctrl::{
-        self, ssb_status, switch_task_ssbd, task_ssbd, SsbMode, SPEC_CTRL_SSBD,
-    };
+    use crate::x86_64::amd_ssbd::thread_ssbd;
+    use crate::x86_64::spec_ctrl::{ssb_status, switch_task_ssbd, task_ssbd, SsbMode};
     let cpu = crate::narf_arch_cpu_id();
     let ssb = ssb_status();
     let Some(controls) = x86_controls(cpu) else {
@@ -1155,26 +1154,26 @@ fn smoke_ssbd_policy_arms_task_switch() -> TestResult {
     narf_lib::sync::without_interrupts(|| {
         let was = task_ssbd(cpu);
         // SAFETY: CPL0 on `cpu` with interrupts masked; the armed CPU
-        // verified SPEC_CTRL takes SSBD.
+        // verified its SSBD register takes the bit.
         unsafe { switch_task_ssbd(cpu, true) };
-        // SAFETY: SPEC_CTRL exists on an armed CPU.
-        let set = unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD != 0;
+        // SAFETY: CPL0 on `cpu`; an armed CPU has the register.
+        let set = unsafe { thread_ssbd(cpu) } == Some(true);
         // SAFETY: the test owns this pinned CPU; the policy is only re-applied.
         let state = unsafe { configure_current_cpu(Policy::Protected) };
         // SAFETY: as above.
-        let kept = unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD != 0;
+        let kept = unsafe { thread_ssbd(cpu) } == Some(true);
         // SAFETY: as the first switch.
         unsafe { switch_task_ssbd(cpu, false) };
         // SAFETY: as above.
-        let cleared = unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD == 0;
+        let cleared = unsafe { thread_ssbd(cpu) } == Some(false);
         // SAFETY: as the first switch.
         unsafe { switch_task_ssbd(cpu, was) };
         if !set {
-            TestResult::Fail("an opted-in task did not get SPEC_CTRL.SSBD")
+            TestResult::Fail("an opted-in task did not get SSBD")
         } else if state != State::Protected || !kept {
             TestResult::Fail("re-applying the policy dropped the running task's SSBD")
         } else if !cleared {
-            TestResult::Fail("a default task kept SPEC_CTRL.SSBD")
+            TestResult::Fail("a default task kept SSBD")
         } else {
             TestResult::Pass
         }
@@ -1182,6 +1181,543 @@ fn smoke_ssbd_policy_arms_task_switch() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/speculation", smoke_ssbd_policy_arms_task_switch);
+
+/// Which register carries SSBD is selected as Linux selects it: `SPEC_CTRL`
+/// where it is enumerated there (which takes precedence over the virtual
+/// form), then `VIRT_SPEC_CTRL`, then the `LS_CFG` bit of the family, and
+/// only where that register carries the bit.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_form_selection() -> TestResult {
+    use crate::x86_64::amd_ssbd::{
+        self, core_key, form_for, Msrs, SsbdForm, MSR_AMD64_VIRT_SPEC_CTRL,
+    };
+    use crate::x86_64::ident::Vendor;
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::MSR_AMD64_LS_CFG;
+    use crate::x86_64::spec_ctrl::{MSR_IA32_SPEC_CTRL, SPEC_CTRL_SSBD};
+    use core::cell::Cell;
+
+    let asked = Cell::new(0u32);
+    let zen = SsbdForm::LsCfg {
+        bit: 10,
+        core_shared: true,
+    };
+    // (vendor, family, SPEC_CTRL SSBD, VIRT_SSBD, LS_CFG works, form,
+    //  whether LS_CFG is looked at)
+    for (vendor, family, spec_ctrl, virt, works, want, probed) in [
+        (
+            Vendor::Amd,
+            0x19,
+            true,
+            false,
+            true,
+            SsbdForm::SpecCtrl,
+            false,
+        ),
+        (
+            Vendor::Intel,
+            6,
+            true,
+            false,
+            true,
+            SsbdForm::SpecCtrl,
+            false,
+        ),
+        // AMD_SSBD takes precedence over VIRT_SSBD.
+        (
+            Vendor::Amd,
+            0x17,
+            true,
+            true,
+            true,
+            SsbdForm::SpecCtrl,
+            false,
+        ),
+        (
+            Vendor::Amd,
+            0x17,
+            false,
+            true,
+            true,
+            SsbdForm::VirtSpecCtrl,
+            false,
+        ),
+        (
+            Vendor::Amd,
+            0x15,
+            false,
+            false,
+            true,
+            SsbdForm::LsCfg {
+                bit: 54,
+                core_shared: false,
+            },
+            true,
+        ),
+        (
+            Vendor::Amd,
+            0x16,
+            false,
+            false,
+            true,
+            SsbdForm::LsCfg {
+                bit: 33,
+                core_shared: false,
+            },
+            true,
+        ),
+        (Vendor::Amd, 0x17, false, false, true, zen, true),
+        (Vendor::Hygon, 0x18, false, false, true, zen, true),
+        // The register is not there, or does not carry the bit.
+        (Vendor::Amd, 0x17, false, false, false, SsbdForm::None, true),
+        // No LS_CFG bit is known for these, so none is tried.
+        (Vendor::Amd, 0x14, false, false, true, SsbdForm::None, false),
+        (Vendor::Amd, 0x19, false, false, true, SsbdForm::None, false),
+        (Vendor::Intel, 6, false, false, true, SsbdForm::None, false),
+    ] {
+        asked.set(0);
+        let form = form_for(vendor, family, spec_ctrl, virt, |_bit| {
+            asked.set(asked.get() + 1);
+            works
+        });
+        if form != want || (asked.get() != 0) != probed {
+            return TestResult::Fail("the SSBD form differs from the one Linux selects");
+        }
+    }
+    if SsbdForm::SpecCtrl.msr() != Some(MSR_IA32_SPEC_CTRL)
+        || SsbdForm::VirtSpecCtrl.msr() != Some(MSR_AMD64_VIRT_SPEC_CTRL)
+        || MSR_AMD64_VIRT_SPEC_CTRL != 0xC001_011F
+        || zen.msr() != Some(MSR_AMD64_LS_CFG)
+        || SsbdForm::None.msr().is_some()
+        || SsbdForm::SpecCtrl.mask() != SPEC_CTRL_SSBD
+        || SsbdForm::VirtSpecCtrl.mask() != SPEC_CTRL_SSBD
+        || zen.mask() != 1 << 10
+        || SsbdForm::None.mask() != 0
+        || SsbdForm::SpecCtrl.is_amd()
+        || SsbdForm::None.is_amd()
+        || !SsbdForm::VirtSpecCtrl.is_amd()
+        || !zen.is_amd()
+    {
+        return TestResult::Fail("an SSBD form names the wrong register or bit");
+    }
+
+    // LS_CFG must read, and take and drop the bit. It is left as found.
+    let reg = Cell::new(0u64);
+    let read = |msr| {
+        if msr == MSR_AMD64_LS_CFG {
+            Ok(reg.get())
+        } else {
+            Err(GeneralProtection)
+        }
+    };
+    let honest = Msrs {
+        read,
+        write: |_, value| {
+            reg.set(value);
+            Ok(())
+        },
+    };
+    for found in [0x0000_0200_0000_0040u64, 0x0000_0200_0000_0040 | 1 << 10] {
+        reg.set(found);
+        if !honest.probe_ls_cfg(10) || reg.get() != found {
+            return TestResult::Fail("a working LS_CFG was refused or left changed");
+        }
+    }
+    reg.set(0x40);
+    let ignored = Msrs {
+        read,
+        write: |_, _| Ok(()),
+    };
+    let faulting = Msrs {
+        read,
+        write: |_, _| Err(GeneralProtection),
+    };
+    let absent = Msrs {
+        read: |_| Err(GeneralProtection),
+        write: |_, _| Ok(()),
+    };
+    // A bit that reads as set whatever is written.
+    let stuck = Msrs {
+        read: |_| Ok(0x40 | 1 << 10),
+        write: |_, _| Ok(()),
+    };
+    if ignored.probe_ls_cfg(10)
+        || faulting.probe_ls_cfg(10)
+        || absent.probe_ls_cfg(10)
+        || stuck.probe_ls_cfg(10)
+        || reg.get() != 0x40
+    {
+        return TestResult::Fail("an LS_CFG that does not carry SSBD was accepted");
+    }
+
+    // A core is the APIC ID without its SMT bits: from the thread level of
+    // the extended topology leaf, else from AMD's leaf 8000_001Eh (Zen 1),
+    // else every CPU is its own.
+    if core_key(Some((1, 1 << 8, 5)), Some((9, 1 << 8)), 7) != 2
+        || core_key(Some((0, 1 << 8, 5)), None, 7) != 5
+        // Sub-leaf 0 is not the thread level: fall through.
+        || core_key(Some((1, 2 << 8, 5)), Some((9, 1 << 8)), 7) != 4
+        || core_key(None, Some((9, 1 << 8)), 7) != 4
+        || core_key(None, Some((8, 1 << 8)), 7) != 4
+        || core_key(None, Some((9, 0)), 7) != 9
+        || core_key(None, None, 7) != 7
+    {
+        return TestResult::Fail("SMT siblings were not grouped by core");
+    }
+
+    // The system's selection is read back as recorded.
+    let before = amd_ssbd::form();
+    let mut kept = true;
+    for form in [
+        SsbdForm::None,
+        SsbdForm::SpecCtrl,
+        SsbdForm::VirtSpecCtrl,
+        zen,
+        SsbdForm::LsCfg {
+            bit: 54,
+            core_shared: false,
+        },
+    ] {
+        amd_ssbd::__set_form_for_test(form);
+        kept &= amd_ssbd::form() == form;
+    }
+    amd_ssbd::__set_form_for_test(before);
+    if !kept {
+        return TestResult::Fail("the selected SSBD form was not read back");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_form_selection);
+
+/// The forms outside `SPEC_CTRL` whose bit belongs to one thread: the
+/// `LS_CFG` bit of families 15h and 16h, and `VIRT_SPEC_CTRL`. The baseline
+/// owns the bit, a per-task mode first sees it take and drop, and the task
+/// switch writes the form's own value on top of the verified base.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_ls_cfg_and_virt_forms() -> TestResult {
+    use crate::x86_64::amd_ssbd::{
+        hold_thread, CoreSsb, Hold, Msrs, SsbdForm, MSR_AMD64_VIRT_SPEC_CTRL,
+    };
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::MSR_AMD64_LS_CFG;
+    use crate::x86_64::spec_ctrl::{SsbdSwitch, SPEC_CTRL_SSBD};
+    use core::cell::Cell;
+
+    let cores = [const { CoreSsb::new() }; 2];
+    let ls_cfg = Cell::new(0u64);
+    let virt = Cell::new(0u64);
+    let writes = Cell::new(0u32);
+    let read = |msr| match msr {
+        MSR_AMD64_LS_CFG => Ok(ls_cfg.get()),
+        MSR_AMD64_VIRT_SPEC_CTRL => Ok(virt.get()),
+        _ => Err(GeneralProtection),
+    };
+    let msrs = Msrs {
+        read,
+        write: |msr, value| {
+            writes.set(writes.get() + 1);
+            match msr {
+                MSR_AMD64_LS_CFG => ls_cfg.set(value),
+                MSR_AMD64_VIRT_SPEC_CTRL => virt.set(value),
+                _ => return Err(GeneralProtection),
+            }
+            Ok(())
+        },
+    };
+    // These forms have no core to share with: the core is never asked for.
+    let core_asked = Cell::new(false);
+    let core = || {
+        core_asked.set(true);
+        0
+    };
+
+    // Family 15h: bit 54, with other bits of LS_CFG that must survive.
+    let form = SsbdForm::LsCfg {
+        bit: 54,
+        core_shared: false,
+    };
+    let (base, mask) = (0x0000_0200_0000_0040u64, 1u64 << 54);
+    // Firmware left the bit set; a baseline without it takes it.
+    ls_cfg.set(base | mask);
+    if hold_thread(&cores, 0, core, form, Hold::Clear, &msrs) != Some(base) || ls_cfg.get() != base
+    {
+        return TestResult::Fail("the baseline did not own and clear the LS_CFG bit");
+    }
+    // spec_store_bypass_disable=on: Linux `x86_amd_ssb_disable`.
+    if hold_thread(&cores, 0, core, form, Hold::Set, &msrs) != Some(base)
+        || ls_cfg.get() != base | mask
+    {
+        return TestResult::Fail("the baseline did not set the LS_CFG bit for every task");
+    }
+    // A per-task mode: the bit is seen to take and drop, and is left clear.
+    writes.set(0);
+    if hold_thread(&cores, 0, core, form, Hold::ClearVerified, &msrs) != Some(base)
+        || ls_cfg.get() != base
+        || writes.get() < 3
+    {
+        return TestResult::Fail("per-task LS_CFG SSBD was armed without a toggle");
+    }
+    // The task switch: Linux `amd_set_core_ssb_state` off Zen is a plain
+    // write of the base with or without the bit.
+    let slot = SsbdSwitch::new();
+    let written = Cell::new(u64::MAX);
+    if !slot.arm_with(base, mask, |_| false) {
+        return TestResult::Fail("arming wrote although no task had opted in");
+    }
+    for (ssbd, want) in [(true, base | mask), (true, u64::MAX), (false, base)] {
+        written.set(u64::MAX);
+        slot.switch(ssbd, |value| written.set(value));
+        if written.get() != want {
+            return TestResult::Fail("the task switch wrote the wrong LS_CFG value");
+        }
+    }
+    // A register that swallows the write fails the transition.
+    let ignored = Msrs {
+        read,
+        write: |_, _| Ok(()),
+    };
+    if hold_thread(&cores, 0, core, form, Hold::Set, &ignored).is_some()
+        || hold_thread(&cores, 0, core, form, Hold::ClearVerified, &ignored).is_some()
+    {
+        return TestResult::Fail("an LS_CFG that ignores SSBD was reported as applied");
+    }
+
+    // VIRT_SPEC_CTRL: Linux writes it whole (`amd_set_ssb_virt_state`), so
+    // the base is zero whatever the register held.
+    let form = SsbdForm::VirtSpecCtrl;
+    virt.set(1 << 7 | SPEC_CTRL_SSBD);
+    if hold_thread(&cores, 0, core, form, Hold::Clear, &msrs) != Some(0)
+        || virt.get() != 0
+        || hold_thread(&cores, 0, core, form, Hold::Set, &msrs) != Some(0)
+        || virt.get() != SPEC_CTRL_SSBD
+        || hold_thread(&cores, 0, core, form, Hold::ClearVerified, &msrs) != Some(0)
+        || virt.get() != 0
+    {
+        return TestResult::Fail("VIRT_SPEC_CTRL SSBD was not written as Linux writes it");
+    }
+    let slot = SsbdSwitch::new();
+    slot.switch(true, |_| {});
+    // Arming gives the running, opted-in task the bit back.
+    written.set(u64::MAX);
+    if !slot.arm_with(0, form.mask(), |value| {
+        written.set(value);
+        true
+    }) || written.get() != SPEC_CTRL_SSBD
+    {
+        return TestResult::Fail("arming VIRT_SPEC_CTRL did not restore the task's SSBD");
+    }
+    slot.switch(false, |value| written.set(value));
+    if written.get() != 0 {
+        return TestResult::Fail("the task switch wrote the wrong VIRT_SPEC_CTRL value");
+    }
+    // SPEC_CTRL's own form and a CPU without SSBD are not this module's.
+    if hold_thread(&cores, 0, core, SsbdForm::SpecCtrl, Hold::Set, &msrs).is_some()
+        || hold_thread(&cores, 0, core, SsbdForm::None, Hold::Set, &msrs).is_some()
+        || core_asked.get()
+    {
+        return TestResult::Fail("a form without a core or without a register was mishandled");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_ls_cfg_and_virt_forms);
+
+/// The `LS_CFG` SSBD bit of a Zen core is shared by its threads. As in
+/// Linux `amd_set_core_ssb_state`, the first thread whose task wants SSBD
+/// sets it and the last one to stop wanting it clears it; a policy
+/// transition on one thread never clears it under the other.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_zen_core_coordination() -> TestResult {
+    use crate::x86_64::amd_ssbd::{hold_thread, CoreSsb, Hold, Msrs, SsbdForm};
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::MSR_AMD64_LS_CFG;
+    use core::cell::Cell;
+
+    let form = SsbdForm::LsCfg {
+        bit: 10,
+        core_shared: true,
+    };
+    let (base, mask) = (0x0000_0200_0000_0040u64, 1u64 << 10);
+    // CPUs 0 and 1 are the threads of core 7, CPU 2 is alone on core 9,
+    // CPU 3 never comes up. One LS_CFG per core, as on the hardware.
+    let cores = [const { CoreSsb::new() }; 4];
+    let regs = [Cell::new(base | mask), Cell::new(base)];
+    let core_of = |cpu: usize| if cpu < 2 { 0 } else { 1 };
+    let key_of = |cpu: usize| if cpu < 2 { 7 } else { 9 };
+    // Writes that cleared the bit, per core: the event that would expose a
+    // sibling's opted-in task.
+    let clears = [Cell::new(0u32), Cell::new(0u32)];
+    let hold_as = |cpu: usize, key: u32, hold: Hold| {
+        let reg = &regs[core_of(cpu)];
+        let cleared = &clears[core_of(cpu)];
+        let msrs = Msrs {
+            read: |msr| {
+                if msr == MSR_AMD64_LS_CFG {
+                    Ok(reg.get())
+                } else {
+                    Err(GeneralProtection)
+                }
+            },
+            write: |msr, value: u64| {
+                if msr != MSR_AMD64_LS_CFG {
+                    return Err(GeneralProtection);
+                }
+                if value & mask == 0 {
+                    cleared.set(cleared.get() + 1);
+                }
+                reg.set(value);
+                Ok(())
+            },
+        };
+        hold_thread(&cores, cpu, || key, form, hold, &msrs)
+    };
+    let hold = |cpu: usize, hold: Hold| hold_as(cpu, key_of(cpu), hold);
+    // The task switch's write: the armed base, with or without the bit.
+    let writes = Cell::new(0u32);
+    let switch = |cpu: usize, ssbd: bool| {
+        CoreSsb::set(&cores, cpu, ssbd, || {
+            writes.set(writes.get() + 1);
+            regs[core_of(cpu)].set(base | if ssbd { mask } else { 0 });
+        });
+    };
+    let core = |cpu: usize| regs[core_of(cpu)].get();
+
+    // A CPU that has not come up has no core to count on.
+    switch(3, true);
+    if writes.get() != 0 || CoreSsb::local(&cores, 3) {
+        return TestResult::Fail("an unlinked CPU wrote LS_CFG");
+    }
+    // Bring-up in a per-task mode: each thread takes the bit firmware left
+    // set, sees it toggle, and leaves it clear.
+    for cpu in 0..3 {
+        if hold(cpu, Hold::ClearVerified) != Some(base) || core(cpu) != base {
+            return TestResult::Fail("a Zen thread did not verify and clear LS_CFG SSBD");
+        }
+    }
+    // (cpu, task wants SSBD, LS_CFG writes so far, threads of core 7 that
+    //  want it, core 7's bit)
+    for (cpu, ssbd, total, wanted, set) in [
+        // The first sibling enables SSBD for the core.
+        (0, true, 1, 1, true),
+        // The second finds it set and only counts.
+        (1, true, 1, 2, true),
+        // The same task again: nothing.
+        (1, true, 1, 2, true),
+        // One sibling stops: the other's task still wants the bit.
+        (0, false, 1, 1, true),
+        (0, false, 1, 1, true),
+        // The last sibling disables it for the core.
+        (1, false, 2, 0, false),
+        (0, true, 3, 1, true),
+        (0, false, 4, 0, false),
+    ] {
+        switch(cpu, ssbd);
+        if writes.get() != total
+            || CoreSsb::wanted(&cores, 0) != wanted
+            || CoreSsb::wanted(&cores, 1) != wanted
+            || CoreSsb::local(&cores, cpu) != ssbd
+            || (core(0) & mask != 0) != set
+            || core(0) & !mask != base
+        {
+            return TestResult::Fail("Zen siblings did not share LS_CFG SSBD as on Linux");
+        }
+    }
+    // The other core is its own.
+    switch(2, true);
+    if CoreSsb::wanted(&cores, 2) != 1
+        || CoreSsb::wanted(&cores, 0) != 0
+        || core(2) != base | mask
+        || core(0) != base
+    {
+        return TestResult::Fail("a core's SSBD count leaked to another core");
+    }
+    switch(2, false);
+
+    // A policy transition on one thread while the sibling's task wants the
+    // bit: no toggle, the bit is never cleared, and it is confirmed set.
+    switch(1, true);
+    clears[0].set(0);
+    if hold(0, Hold::ClearVerified) != Some(base)
+        || clears[0].get() != 0
+        || core(0) != base | mask
+        || CoreSsb::wanted(&cores, 0) != 1
+    {
+        return TestResult::Fail("a transition cleared LS_CFG SSBD under a sibling's task");
+    }
+    // A sleep lost the bit while the sibling's task wanted it: the
+    // transition puts it back.
+    regs[0].set(base);
+    if hold(0, Hold::Clear) != Some(base) || core(0) != base | mask {
+        return TestResult::Fail("a transition did not restore the core's lost SSBD");
+    }
+    // This thread takes its own hold (spec_store_bypass_disable=on, or its
+    // running task's bit back), then the sibling's task stops: still set.
+    if hold(0, Hold::Set) != Some(base) || CoreSsb::wanted(&cores, 0) != 2 {
+        return TestResult::Fail("a transition's own hold was not counted");
+    }
+    switch(1, false);
+    if core(0) != base | mask || CoreSsb::wanted(&cores, 0) != 1 {
+        return TestResult::Fail("a sibling's switch cleared the bit this thread holds");
+    }
+    // Taking the same hold again counts once; dropping it clears the core.
+    if hold(0, Hold::Set) != Some(base)
+        || CoreSsb::wanted(&cores, 0) != 1
+        || hold(0, Hold::Clear) != Some(base)
+        || CoreSsb::wanted(&cores, 0) != 0
+        || core(0) != base
+    {
+        return TestResult::Fail("a thread's hold on LS_CFG SSBD was not balanced");
+    }
+    // A CPU is linked once: a later bring-up cannot move it to another core.
+    switch(1, true);
+    if hold_as(0, 9, Hold::Clear) != Some(base)
+        || CoreSsb::wanted(&cores, 0) != 1
+        || CoreSsb::wanted(&cores, 2) != 0
+        || core(0) != base | mask
+    {
+        return TestResult::Fail("a linked CPU was moved to another core's count");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_zen_core_coordination);
+
+/// The running system's form agrees with its mode and with what this CPU
+/// verified: an enumerated `SPEC_CTRL.SSBD` is the form, no form means no
+/// mode, and the form's own register shows the bit the CPU claims.
+#[cfg(target_arch = "x86_64")]
+fn smoke_ssbd_form_live() -> TestResult {
+    use crate::speculation::x86_controls;
+    use crate::x86_64::amd_ssbd::{self, SsbdForm};
+    use crate::x86_64::spec_ctrl::{ssb_status, task_ssbd, SpecCtrlFeatures, SsbMode};
+
+    let form = amd_ssbd::form();
+    let ssb = ssb_status();
+    if SpecCtrlFeatures::probe().ssbd != (form == SsbdForm::SpecCtrl) {
+        return TestResult::Fail("SPEC_CTRL.SSBD is enumerated and is not the system's form");
+    }
+    if form == SsbdForm::None && ssb.mode != SsbMode::None {
+        return TestResult::Fail("a Speculative Store Bypass mode was selected without SSBD");
+    }
+    let cpu = crate::narf_arch_cpu_id();
+    let Some(controls) = x86_controls(cpu) else {
+        return TestResult::Skip("no verified speculation controls on this CPU");
+    };
+    narf_lib::sync::without_interrupts(|| {
+        // SAFETY: CPL0 on `cpu`, which cannot change under masked interrupts.
+        let in_force = unsafe { amd_ssbd::thread_ssbd(cpu) };
+        if controls.ssbd && in_force != Some(true) {
+            TestResult::Fail("SSBD is in the baseline and not in the form's register")
+        } else if controls.ssbd_switch && in_force != Some(task_ssbd(cpu)) {
+            TestResult::Fail("the form's register disagrees with the running task's SSBD")
+        } else {
+            TestResult::Pass
+        }
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_ssbd_form_live);
 
 /// The MSRs a sleep carries are Linux's `pm_save_spec_msr` list: saved when
 /// the CPU has the feature and the MSR reads, written back in list order,

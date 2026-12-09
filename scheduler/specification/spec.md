@@ -1381,8 +1381,9 @@ interrupt-masked write section. Every way a task comes to run passes it:
 executor dispatch, stackful switch-in, direct handoff and its return, and the
 restore after a nested poll. Words that name no task (the executor between
 polls, idle, softirq) do not call it, so the CPU keeps the last task's
-setting until another task is installed; `SPEC_CTRL` is written only when the
-incoming task's setting differs from that. A task changing its own request
+setting until another task is installed; the CPU's SSBD register
+(`SPEC_CTRL`, or the AMD `LS_CFG` / `VIRT_SPEC_CTRL` form the system has) is
+written only when the incoming task's setting differs from that. A task changing its own request
 calls `cputime::refresh_ssbd()`; a change made to another task applies at
 that task's next switch-in.
 

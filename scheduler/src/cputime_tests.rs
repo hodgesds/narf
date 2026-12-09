@@ -387,11 +387,13 @@ kernel_test_in!("scheduler/cputime", smoke_cputime_dispatches_count);
 /// stackful switch (the shape of a direct handoff and its return), and the
 /// restore after a nested poll. Words that name no task, and the user/kernel
 /// boundary, leave it alone. On a CPU that booted into per-task SSBD the
-/// check reads `SPEC_CTRL` itself; elsewhere it reads the per-CPU mirror
-/// the switch compares against.
+/// check reads the CPU's SSBD register itself (`SPEC_CTRL`, or the AMD
+/// form the system has); elsewhere it reads the per-CPU mirror the switch
+/// compares against.
 #[cfg(target_arch = "x86_64")]
 fn smoke_ssbd_follows_the_running_task() -> TestResult {
-    use narf_arch::x86_64::spec_ctrl::{self, task_ssbd, SPEC_CTRL_SSBD};
+    use narf_arch::x86_64::amd_ssbd::thread_ssbd;
+    use narf_arch::x86_64::spec_ctrl::task_ssbd;
 
     let opted = TaskCputime::new();
     opted.set_ssbd(true);
@@ -407,8 +409,8 @@ fn smoke_ssbd_follows_the_running_task() -> TestResult {
         let armed = narf_arch::speculation::x86_controls(cpu).is_some_and(|c| c.ssbd_switch);
         let cpu_has = |want: bool| {
             task_ssbd(cpu) == want
-                // SAFETY: CPL0; an armed CPU has SPEC_CTRL.
-                && (!armed || (unsafe { spec_ctrl::read() } & SPEC_CTRL_SSBD != 0) == want)
+                // SAFETY: CPL0 on `cpu`; an armed CPU has the register.
+                && (!armed || unsafe { thread_ssbd(cpu) } == Some(want))
         };
         // The default task is outermost, so the CPU is left without SSBD.
         let outer = cputime::dispatch_enter(&default, false);

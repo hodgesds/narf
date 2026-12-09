@@ -133,32 +133,70 @@ Selection (`spec_ctrl::select_ssb_mitigation`, Linux `ssb_select_mitigation`):
   Silvermont and Airmont Atoms, Knights Landing/Mill, the in-order Atoms) or
   enumerates `IA32_ARCH_CAPABILITIES.SSB_NO` or AMD `SSB_NO`
   (CPUID 8000_0008h EBX[26]).
-- A CPU with the flaw and no `SPEC_CTRL` SSBD control is `None` and reports
-  `Vulnerable`, whatever the command line says.
+- A CPU with the flaw and no SSBD control in any of the three forms below
+  is `None` and reports `Vulnerable`, whatever the command line says.
 - `spec_store_bypass_disable=` takes the last valid value; an unknown value is
   ignored and logged. `nospec_store_bypass_disable` anywhere on the line wins.
   Parameter names accept `-` for `_`, and parsing stops at a standalone `--`.
 
-Only the `SPEC_CTRL` form of SSBD is driven: Intel `SPEC_CTRL_SSBD`
-(CPUID 7.0 EDX[31]) and AMD `AMD_SSBD` (CPUID 8000_0008h EBX[24]). That
-control is per logical CPU, so switching it for one task needs no SMT-sibling
-coordination; Zen 2 and later, including Zen 4, advertise it. Linux also
-drives AMD's `LS_CFG` form (families 15h to 17h without `AMD_SSBD`, where the
-bit is shared by the two threads of a Zen core and needs a per-core
-reference count) and the paravirtual `VIRT_SPEC_CTRL` form. NARF drives
-neither: those CPUs select `None`.
+Where SSBD lives (`x86_64::amd_ssbd::SsbdForm`), selected on the boot CPU
+with Linux's precedence (`init_speculation_control`, `bsp_init_amd`,
+`bsp_init_hygon`):
+
+| form | register | selected when | scope of the bit |
+|---|---|---|---|
+| `SpecCtrl` | `IA32_SPEC_CTRL` (48h) bit 2 | CPUID 7.0 EDX[31] (Intel `SPEC_CTRL_SSBD`) or 8000_0008h EBX[24] (`AMD_SSBD`; Zen 2 and later, including Zen 4) | logical CPU |
+| `VirtSpecCtrl` | `VIRT_SPEC_CTRL` (C001_011Fh) bit 2 | otherwise, CPUID 8000_0008h EBX[25] (`VIRT_SSBD`: a guest) | virtual CPU |
+| `LsCfg` | `LS_CFG` (C001_1020h) bit 54 / 33 / 10 | otherwise, AMD family 15h / 16h / 17h, and Hygon (bit 10), if the register carries the bit | logical CPU on 15h and 16h; **the core** on Zen (17h, Hygon) |
+| `None` | | otherwise | |
+
+`LS_CFG` is not enumerated. Linux takes the form if the register reads; NARF
+also requires that the boot CPU's register takes and drops the bit, because
+a mode NARF reports is one it verified, and a hypervisor that swallows the
+write is not a mitigation. Such a system selects `None`.
+
+The three forms follow the same rules. The baseline owns the bit: set on
+every CPU in `Disable` (Linux `x86_amd_ssb_disable`), cleared otherwise,
+including a value firmware left. A per-task mode first sees the register take
+and drop the bit, then arms the CPU's task switch with the register's
+verified base. A register that does not do as told fails the CPU's
+transition. A CPU with one of the AMD forms and neither `SPEC_CTRL` nor
+Automatic IBRS (families 15h and 16h, early Zen 1 microcode) is no longer
+`Unsupported`: it has a baseline, which is its SSBD.
+
+On Zen the `LS_CFG` bit belongs to the core, so its two threads cannot each
+write it for their own task. NARF does what Linux does
+(`amd_set_core_ssb_state`, `speculative_store_bypass_ht_init`): each thread
+records whether it wants SSBD, the core counts the threads that do, the
+first one to want it sets the bit and the last one to stop wanting it clears
+it, under a per-core lock. A thread is linked to its core's count the first
+time it applies a policy; cores are told apart by APIC ID without the SMT
+bits, from the thread level of the extended topology leaf or, on Zen 1, from
+CPUID 8000_001Eh. Consequences:
+
+- A task without SSBD runs with it while its core's other thread runs a
+  task that has it. That is Linux's behaviour and the only safe one.
+- A policy transition on one thread never clears the bit while the other
+  thread wants it: it skips the toggle and confirms the bit reads set.
+- A thread that goes idle keeps its hold, because idle names no task and
+  NARF switches SSBD only when a task identity is installed. The core's
+  other thread then keeps running with SSBD until this thread runs a task
+  without it. Linux drops the hold on the switch to its idle task.
+- `Disable` holds the bit for every thread through the same count, so a
+  runtime `Policy::Disabled` on one thread does not strip its sibling.
 
 Per-task switching (`spec_ctrl::switch_task_ssbd`, Linux
 `__speculation_ctrl_update`): in the per-task modes each CPU's policy
-transition leaves SSBD clear in the baseline, verifies that `SPEC_CTRL` takes
-and drops the bit, records the verified baseline and arms that CPU's task
-switch (`X86Controls::ssbd_switch`). A CPU that advertises SSBD and does not
-honour it fails the transition. The scheduler then calls `switch_task_ssbd`
-with the incoming task's `TIF_SSBD` whenever it installs a task identity on a
-CPU; the function compares against the CPU's own mirror of the running
-task's setting and writes `SPEC_CTRL` (baseline, with or without SSBD) only
-when they differ. A re-applied policy restores the running task's bit before
-it returns. An unarmed CPU records requests and writes nothing.
+transition leaves SSBD clear in the baseline, verifies that the form's
+register takes and drops the bit, records the verified baseline and arms
+that CPU's task switch (`X86Controls::ssbd_switch`). A CPU that advertises
+SSBD and does not honour it fails the transition. The scheduler then calls
+`switch_task_ssbd` with the incoming task's `TIF_SSBD` whenever it installs a
+task identity on a CPU; the function compares against the CPU's own mirror
+of the running task's setting and writes the form's register (baseline, with
+or without SSBD; on a Zen `LS_CFG` core, through the core's count) only when
+they differ. A re-applied policy restores the running task's bit before it
+returns. An unarmed CPU records requests and writes nothing.
 
 ### System sleep (x86_64)
 
@@ -175,7 +213,7 @@ Linux instead (`arch/x86/power/cpu.c`): `x86_64::pm_msr` saves the MSRs of
 | `IA32_TSX_CTRL` (122h) | `IA32_ARCH_CAPABILITIES.TSX_CTRL` (`MSR_TSX_CTRL`) |
 | `IA32_TSX_FORCE_ABORT` (10Fh) | CPUID 7.0 EDX[13] (`TSX_FORCE_ABORT`) |
 | `IA32_MCU_OPT_CTRL` (123h) | CPUID 7.0 EDX[9] (`SRBDS_CTRL`) |
-| AMD `LS_CFG` (C001_1020h) | SSBD is an `LS_CFG` bit (`LS_CFG_SSBD`) |
+| AMD `LS_CFG` (C001_1020h) | the system's SSBD form is `LsCfg` (`LS_CFG_SSBD`) |
 | AMD `DE_CFG` (C001_1029h) | AMD or Hygon (`LFENCE_RDTSC`) |
 
 An MSR is saved only if its feature is present and it reads without a fault.
@@ -191,9 +229,10 @@ which the wake trampoline already replays.
   image alike (Linux `msr_restore_context`, the last step of
   `__restore_processor_state`).
 - **Read-back**: the published state of a CPU promises a read-back. If
-  `SPEC_CTRL` does not take its saved value, the CPU's last policy transition
-  runs again and either verifies the controls or publishes `Failed`. Linux
-  does not look.
+  `SPEC_CTRL` or `LS_CFG` does not take its saved value, the CPU's last
+  policy transition runs again and either verifies the controls or publishes
+  `Failed`. Linux does not look. `VIRT_SPEC_CTRL` is not on Linux's list, so
+  a CPU whose SSBD is there always runs its transition again on the way up.
 
 Linux reloads microcode on the boot CPU before it restores these MSRs,
 because microcode provides some of them. NARF has no microcode reload on

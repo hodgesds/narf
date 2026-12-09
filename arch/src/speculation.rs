@@ -209,15 +209,21 @@ pub fn x86_controls(cpu: usize) -> Option<X86Controls> {
 
 #[cfg(target_arch = "x86_64")]
 unsafe fn configure_x86(policy: Policy) -> (State, u8) {
+    use crate::x86_64::amd_ssbd::{self, Hold};
     use crate::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
     use crate::x86_64::spec_ctrl::{
-        apply_controls, arm_ssbd_switch, disarm_ssbd_switch, spectre_v2_status, ssb_status,
-        ApplyResult, Baseline, SpecCtrlFeatures, SsbMode, VERIFIED_SSBD_SWITCH,
+        apply_controls, arm_amd_ssbd_switch, arm_ssbd_switch, disarm_ssbd_switch,
+        spectre_v2_status, ssb_status, ApplyResult, Baseline, SpecCtrlFeatures, SsbMode,
+        SPEC_CTRL_SSBD, VERIFIED_SSBD_SWITCH,
     };
     let enable = matches!(policy, Policy::Protected);
     let cpu = crate::narf_arch_cpu_id();
     let features = SpecCtrlFeatures::probe();
     let ssb = ssb_status().mode;
+    // Where the system's SSBD lives. In `SPEC_CTRL` it is one of the bits
+    // `apply_controls` owns; in `VIRT_SPEC_CTRL` or `LS_CFG` it is applied
+    // below, to the same rules.
+    let form = amd_ssbd::form();
     // The baseline is about to change under the task switch's feet. Nothing
     // switches tasks here: the transition runs with interrupts masked.
     disarm_ssbd_switch(cpu);
@@ -229,31 +235,59 @@ unsafe fn configure_x86(policy: Policy) -> (State, u8) {
         stibp: spectre_v2.stibp,
         ssbd: ssb == SsbMode::Disable,
     };
-    match apply_controls(features, enable, baseline, rdmsr_or_gp, wrmsr_or_gp) {
-        Ok(mut bits) => {
-            if enable && ssb.per_task() && features.ssbd {
-                // The baseline left SSBD clear. Prove this CPU can give it
-                // to a task that asks, and hand the running task its own
-                // setting back. A CPU that advertises SSBD and does not
-                // honour it cannot keep the prctl contract.
-                // SAFETY: inherited from `configure_current_cpu`.
-                if !unsafe { arm_ssbd_switch(cpu) } {
-                    return (State::Failed, 0);
-                }
-                bits |= VERIFIED_SSBD_SWITCH;
-            }
-            (
-                if enable {
-                    State::Protected
-                } else {
-                    State::Disabled
-                },
-                bits,
-            )
+    let mut bits = match apply_controls(features, enable, baseline, rdmsr_or_gp, wrmsr_or_gp) {
+        Ok(bits) => bits,
+        // Neither SPEC_CTRL nor Automatic IBRS, but an SSBD of its own:
+        // AMD families 15h and 16h, and Zen 1 before its microcode update.
+        Err(ApplyResult::Unsupported) if form.is_amd() => 0,
+        Err(ApplyResult::Unsupported) => return (State::Unsupported, 0),
+        Err(_) => return (State::Failed, 0),
+    };
+    let per_task = enable && ssb.per_task();
+    if form.is_amd() {
+        // The baseline owns the form's SSBD bit as it owns SPEC_CTRL's:
+        // set for every task in `SsbMode::Disable` (Linux
+        // `x86_amd_ssb_disable`), clear otherwise, and for a per-task mode
+        // shown to take and drop first.
+        let hold = if enable && baseline.ssbd {
+            Hold::Set
+        } else if per_task {
+            Hold::ClearVerified
+        } else {
+            Hold::Clear
+        };
+        // SAFETY: inherited from `configure_current_cpu`.
+        let Some(base) = (unsafe { amd_ssbd::hold_current_thread(cpu, form, hold) }) else {
+            return (State::Failed, 0);
+        };
+        if hold == Hold::Set {
+            bits |= SPEC_CTRL_SSBD as u8;
         }
-        Err(ApplyResult::Unsupported) => (State::Unsupported, 0),
-        Err(_) => (State::Failed, 0),
+        // SAFETY: inherited from `configure_current_cpu`.
+        if per_task && !unsafe { arm_amd_ssbd_switch(cpu, form, base) } {
+            return (State::Failed, 0);
+        }
+    } else if per_task && features.ssbd {
+        // The baseline left SSBD clear. Prove this CPU can give it to a
+        // task that asks, and hand the running task its own setting back.
+        // A CPU that advertises SSBD and does not honour it cannot keep
+        // the prctl contract.
+        // SAFETY: inherited from `configure_current_cpu`.
+        if !unsafe { arm_ssbd_switch(cpu) } {
+            return (State::Failed, 0);
+        }
     }
+    if per_task && (form.is_amd() || features.ssbd) {
+        bits |= VERIFIED_SSBD_SWITCH;
+    }
+    (
+        if enable {
+            State::Protected
+        } else {
+            State::Disabled
+        },
+        bits,
+    )
 }
 
 #[cfg(target_arch = "aarch64")]

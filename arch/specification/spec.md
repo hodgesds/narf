@@ -452,14 +452,42 @@ pub fn x86_64::spec_ctrl::select_ssb_mitigation(cmd: SsbCmd) -> SsbStatus;
 pub fn x86_64::spec_ctrl::ssb_status() -> SsbStatus; // `auto` if never selected
 #[cfg(target_arch = "x86_64")]
 pub fn x86_64::spec_ctrl::spectre_v2_bug_present() -> bool;
-/// Make this CPU's SPEC_CTRL.SSBD follow the incoming task (`TIF_SSBD`).
-/// Writes the MSR only when the task's setting differs from the CPU's.
+/// Make this CPU's SSBD follow the incoming task (`TIF_SSBD`), in the
+/// register of the system's `SsbdForm`. Writes it only when the task's
+/// setting differs from the CPU's.
 /// Safety: CPL0, on `cpu` itself, interrupts masked.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn x86_64::spec_ctrl::switch_task_ssbd(cpu: usize, ssbd: bool);
 /// The setting `cpu`'s task switch last applied (its compare mirror).
 #[cfg(target_arch = "x86_64")]
 pub fn x86_64::spec_ctrl::task_ssbd(cpu: usize) -> bool;
+
+/// Where SSBD lives: `IA32_SPEC_CTRL`, AMD's paravirtual `VIRT_SPEC_CTRL`,
+/// or a family-specific bit of AMD's `LS_CFG`, which the threads of a Zen
+/// core share. Linux `X86_FEATURE_{SPEC_CTRL_SSBD,AMD_SSBD,VIRT_SSBD,
+/// LS_CFG_SSBD}`. One value for the system. See `cpu-security.md`.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::amd_ssbd::MSR_AMD64_VIRT_SPEC_CTRL: u32 = 0xC001_011F;
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::amd_ssbd::SsbdForm {
+    None, SpecCtrl, VirtSpecCtrl, LsCfg { bit: u8, core_shared: bool },
+}
+#[cfg(target_arch = "x86_64")]
+impl x86_64::amd_ssbd::SsbdForm {
+    pub const fn msr(self) -> Option<u32>;
+    pub const fn mask(self) -> u64;
+    pub const fn is_amd(self) -> bool; // VirtSpecCtrl | LsCfg
+}
+/// Select the form from the executing CPU; `select_ssb_mitigation` calls it
+/// on the boot CPU. On an `LS_CFG` CPU it toggles the bit once.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::amd_ssbd::select_form() -> x86_64::amd_ssbd::SsbdForm;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::amd_ssbd::form() -> x86_64::amd_ssbd::SsbdForm;
+/// Whether SSBD is in force for the executing thread, read from the form's
+/// register (on a shared core: this thread's own hold). Safety: CPL0 on `cpu`.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::amd_ssbd::thread_ssbd(cpu: usize) -> Option<bool>;
 
 /// The MSRs a system sleep carries on the boot CPU: Linux
 /// `pm_save_spec_msr` (`arch/x86/power/cpu.c`). SPEC_CTRL, TSX_CTRL,
@@ -828,6 +856,17 @@ pub mod xsave {
   switch until the next transition. The invariant the scheduler relies on:
   while a CPU's installed task identity names task T, `SPEC_CTRL.SSBD` on
   that CPU equals T's setting as of that installation or T's last refresh.
+- **The same holds for the AMD forms of SSBD, with one weakening on a
+  shared core.** `VIRT_SPEC_CTRL` and the `LS_CFG` bit of families 15h and
+  16h are per-thread registers and follow the rules above bit for bit. The
+  `LS_CFG` bit of a Zen core is the OR of what its threads want
+  (`amd_ssbd::CoreSsb`): a thread changes the count only for itself, on
+  its own CPU with interrupts masked, and the register only under the
+  core's lock, on the 0-to-1 and 1-to-0 edges; a policy transition writes
+  what the count demands and never clears the bit under a sibling that
+  wants it. So while a CPU's installed task identity names a task with
+  SSBD, the core's bit is set; a task without SSBD may run with it set.
+  A thread is linked to its core once and stays linked across offlining.
 - **The mitigation selection is made once, before any CPU applies it.**
   The boot CPU records `mitigations=` (`mitigations::select`), then selects
   the Spectre v2 baseline and the Speculative Store Bypass mode from it,

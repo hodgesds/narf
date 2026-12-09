@@ -28,6 +28,7 @@
 
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::amd_ssbd::{self, SsbdForm};
 use super::ident::Vendor;
 use super::msr::{rdmsr_or_gp, wrmsr_or_gp, MsrFault};
 use super::rtm_abort::MSR_IA32_TSX_FORCE_ABORT;
@@ -147,8 +148,8 @@ pub fn lost_bit(msr: u32) -> u8 {
 fn has(gate: Gate) -> bool {
     use super::cpuid::cpuid;
     let id = super::ident::read();
-    // SAFETY: leaf 0 and the extended maximum are always defined.
-    let (max_basic, max_ext) = unsafe { (cpuid(0, 0).0, cpuid(0x8000_0000, 0).0) };
+    // SAFETY: leaf 0 is always defined.
+    let max_basic = unsafe { cpuid(0, 0).0 };
     let leaf7_edx = if max_basic >= 7 {
         // SAFETY: the leaf is enumerated.
         unsafe { cpuid(7, 0).3 }
@@ -169,23 +170,9 @@ fn has(gate: Gate) -> bool {
         }
         Gate::TsxForceAbort => leaf7_edx & (1 << 13) != 0,
         Gate::SrbdsCtrl => leaf7_edx & (1 << 9) != 0,
-        // Linux `bsp_init_amd` / `bsp_init_hygon`: AMD families 15h to 17h
-        // and Hygon, when CPUID.8000_0008:EBX enumerates neither AMD_SSBD
-        // (bit 24) nor VIRT_SSBD (bit 25).
-        Gate::LsCfgSsbd => {
-            let family_has_bit = match id.vendor {
-                Vendor::Amd => (0x15..=0x17).contains(&id.family),
-                Vendor::Hygon => true,
-                _ => false,
-            };
-            let ebx = if max_ext >= 0x8000_0008 {
-                // SAFETY: the leaf is enumerated.
-                unsafe { cpuid(0x8000_0008, 0).1 }
-            } else {
-                0
-            };
-            family_has_bit && ebx & ((1 << 24) | (1 << 25)) == 0
-        }
+        // Linux `X86_FEATURE_LS_CFG_SSBD`: the system's SSBD is an `LS_CFG`
+        // bit (`amd_ssbd::select_form`).
+        Gate::LsCfgSsbd => matches!(amd_ssbd::form(), SsbdForm::LsCfg { .. }),
         // Linux sets the feature for every vendor whose LFENCE serialises
         // and lets the first read drop the CPUs without the MSR. Only AMD
         // and Hygon have it; older families of theirs still fail the read.
@@ -213,9 +200,10 @@ pub unsafe fn save_context() {
 /// these MSRs; a write that faults here is survived, as there.
 ///
 /// The published speculation state of a CPU promises a read-back
-/// (`crate::speculation::state`). If `IA32_SPEC_CTRL` does not take its
-/// saved value, the CPU's last policy transition runs again and either
-/// verifies the controls or records the failure. Returns the
+/// (`crate::speculation::state`). If `IA32_SPEC_CTRL` or `LS_CFG` does not
+/// take its saved value, or the CPU's SSBD is in `VIRT_SPEC_CTRL`, which
+/// the list does not carry, the CPU's last policy transition runs again
+/// and either verifies the controls or records the failure. Returns the
 /// [`SavedMsrs::restore`] result.
 ///
 /// # Safety
@@ -224,7 +212,11 @@ pub unsafe fn save_context() {
 pub unsafe fn restore_context() -> u8 {
     let saved = *CONTEXT.lock();
     let lost = saved.restore(rdmsr_or_gp, wrmsr_or_gp);
-    if lost & lost_bit(MSR_IA32_SPEC_CTRL) != 0 {
+    // The registers a policy transition verifies. `VIRT_SPEC_CTRL` is not
+    // on Linux's list, so a CPU whose SSBD is there is always put through
+    // its transition again.
+    let verified = lost_bit(MSR_IA32_SPEC_CTRL) | lost_bit(MSR_AMD64_LS_CFG);
+    if lost & verified != 0 || amd_ssbd::form() == SsbdForm::VirtSpecCtrl {
         // SAFETY: the caller's contract is that of a policy transition on
         // the current CPU.
         let _ = unsafe { crate::speculation::reverify_current_cpu() };
