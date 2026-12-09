@@ -890,7 +890,9 @@ impl BackingDevInfo {
                 return false;
             }
         }
-        BDI_LIST.lock().retain(|bdi| !Arc::ptr_eq(bdi, self));
+        BDI_LIST
+            .lock()
+            .retain(|bdi| !core::ptr::eq(Arc::as_ptr(bdi), self));
         let mut pins: Vec<Option<HostPin>> = Vec::new();
         let orphans: Vec<Arc<WbInode>> = {
             let mut lists = self.list_lock.lock();
