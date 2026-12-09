@@ -68,6 +68,19 @@ zero-filled and long sources truncated; Integer/String sources receive AML
 implicit conversion. Public callers receive snapshots, not mutable handles.
 No namespace/object lock spans nested evaluation or region I/O.
 
+A CreateXxxField/CreateField source that names a data object binds the field
+to that path. Any other source (an Arg, a Local, a method call, DerefOf, a
+literal) binds the field to the Buffer descriptor the operand resolves to; an
+Integer or String source first converts to a new Buffer. Stores through such a
+field reach the Arg/Local, and the caller that passed the buffer, and reads see
+later stores to the descriptor (ACPICA `acpi_ds_init_buffer_field`). The field
+must fit the buffer, so a zero CreateField length or a field past the end fails
+with `OperandValue`. It is a temporary node owned by the creating method frame,
+deleted when that method returns or fails. A second live frame creating the
+same path fails with `TypeMismatch`, ACPICA's `AE_ALREADY_EXISTS`; NARF does
+not serialize methods. Method-local Names and path-bound fields still persist
+across evaluations.
+
 Buffer construction uses `max(declared length, initializer byte count)` and
 zero-fills the remaining bytes. Package and VarPackage construction retains
 exactly the declared number of slots: excess initializer entries are truncated,

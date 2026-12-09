@@ -24,7 +24,7 @@ use alloc::sync::Arc;
 #[path = "eval_object.rs"]
 mod objects;
 pub(crate) use objects::Object;
-use objects::{Object as Value, Reference, Slot};
+use objects::{Bytes, Object as Value, Reference, Slot};
 #[path = "eval_convert.rs"]
 mod convert;
 #[path = "eval_load.rs"]
@@ -138,6 +138,39 @@ struct EvalState {
     /// method call means the gauge restarts per frame — the
     /// cross-frame budget is `call_depth`.
     nest_depth: u32,
+    /// Namespace nodes this frame created that die with it.
+    temporaries: Temporaries,
+}
+
+/// Fields a method created over an Arg, Local or other unnamed Buffer.
+/// ACPICA deletes the nodes a method created when it returns
+/// (dsmethod.c::acpi_ds_terminate_control_method); dropping the frame's
+/// state does the same here on every exit: `Return`, fall-through or error.
+///
+/// LINUX-GAP: method-local `Name`s and fields over a named Buffer outlive
+/// the method here (each evaluation reuses its node), where ACPICA deletes
+/// them too.
+struct Temporaries {
+    frame: u64,
+    paths: Vec<String>,
+}
+
+impl Temporaries {
+    fn new() -> Self {
+        static NEXT_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+        Self {
+            frame: NEXT_FRAME.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            paths: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Temporaries {
+    fn drop(&mut self) {
+        if !self.paths.is_empty() {
+            crate::remove_bound_fields(&self.paths, self.frame);
+        }
+    }
 }
 
 impl EvalState {
@@ -154,6 +187,7 @@ impl EvalState {
             scope: alloc::string::String::from(scope),
             call_depth: 0,
             nest_depth: 0,
+            temporaries: Temporaries::new(),
         }
     }
 
@@ -1103,19 +1137,11 @@ fn eval_term(
                 // CreateField (variable-width): 0x5B 0x13
                 // SourceBuf BitIndex NumBits NameString.
                 0x13 => {
-                    let src_path = match buf[*cur..].first() {
-                        Some(b) if is_name_lead(*b) => Some(read_buffer_source(buf,cur,state)?),
-                        _ => {
-                            let _ = eval_term_arg(buf, cur, state)?;
-                            None
-                        }
-                    };
+                    let source = read_field_source(buf, cur, state)?;
                     let bit_idx = eval_term_arg(buf, cur, state)?.as_integer();
                     let bit_len = eval_term_arg(buf, cur, state)?.as_integer();
                     let name = read_name_string(buf, cur, &state.scope)?;
-                    if let Some(src) = src_path {
-                        crate::register_buffer_field(&name, &src, bit_idx, bit_len);
-                    }
+                    create_buffer_field(&name, source, bit_idx, 1, bit_len, state)?;
                 }
                 // LoadTableOp: 0x5B 0x1F  six TermArgs.
                 0x1F => {
@@ -1241,37 +1267,27 @@ fn eval_term(
         }
 
         // CreateXxxField — buffer field declarations (audit #9).
-        // SourceBuf is grammatically a TermArg but in practice
-        // it's almost always a NameString naming the source
-        // Buffer (`Name(BUFR, Buffer() {...})` then
-        // `CreateWordField(BUFR, 8, IRQF)` etc.). Snoop at the
-        // first byte: if it's a name lead, read it as a path
-        // and register a BufferField; otherwise consume the
-        // TermArg + the index + name and skip registration.
+        // A NameString source naming a data object (`Name(BUFR,
+        // Buffer() {...})` then `CreateWordField(BUFR, 8, IRQF)`)
+        // registers a field bound to that path. Any other source —
+        // Arg, Local, a method call, DerefOf, a literal — binds the
+        // field to the Buffer object itself (`_OSC`'s
+        // `CreateDWordField(Arg3, Zero, CDW1)`; see `read_field_source`).
         0x8D | 0x8C | 0x8B | 0x8A | 0x8F => {
-            let (kind_bits_per_unit, _name) = match buf[*cur..].first() {
-                Some(b) if is_name_lead(*b) => {
-                    let src = read_buffer_source(buf,cur,state)?;
-                    (Some(src), false)
-                }
-                _ => {
-                    let _ = eval_term_arg(buf, cur, state)?;
-                    (None, true)
-                }
-            };
+            let source = read_field_source(buf, cur, state)?;
             let idx = eval_term_arg(buf, cur, state)?.as_integer();
             let name = read_name_string(buf, cur, &state.scope)?;
-            if let Some(src) = kind_bits_per_unit {
-                let (bit_offset, bit_length) = match op {
-                    0x8D => (idx, 1),         // CreateBitField
-                    0x8C => (idx * 8, 8),     // CreateByteField
-                    0x8B => (idx * 8, 16),    // CreateWordField
-                    0x8A => (idx * 8, 32),    // CreateDWordField
-                    0x8F => (idx * 8, 64),    // CreateQWordField
-                    _ => unreachable!(),
-                };
-                crate::register_buffer_field(&name, &src, bit_offset, bit_length);
-            }
+            // dsopcode.c::acpi_ds_init_buffer_field: CreateBitField takes
+            // a bit index, the others a byte index.
+            let (unit_bits, bit_length) = match op {
+                0x8D => (1, 1),   // CreateBitField
+                0x8C => (8, 8),   // CreateByteField
+                0x8B => (8, 16),  // CreateWordField
+                0x8A => (8, 32),  // CreateDWordField
+                0x8F => (8, 64),  // CreateQWordField
+                _ => unreachable!(),
+            };
+            create_buffer_field(&name, source, idx, unit_bits, bit_length, state)?;
         }
         // (CreateField is extended 0x5B 0x13, handled in the EXT
         // branch above. The bare 0x13 at statement level isn't
@@ -1285,7 +1301,7 @@ fn eval_term(
     Ok(Signal::None)
 }
 
-fn read_buffer_source(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<String, AmlError> {
+fn read_buffer_source(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<AmlNode, AmlError> {
     let relative = !matches!(buf.get(*cur).copied(), Some(ROOT_CHAR | PARENT_PREFIX));
     let name = read_name_string(buf, cur, if relative { "\\" } else { &state.scope })?;
     let lookup = if relative {
@@ -1293,8 +1309,185 @@ fn read_buffer_source(buf: &[u8], cur: &mut usize, state: &EvalState) -> Result<
     } else {
         &name
     };
-    let node = resolve_name(lookup, &state.scope).ok_or(AmlError::NameNotFound)?;
-    Ok(node.path)
+    resolve_name(lookup, &state.scope).ok_or(AmlError::NameNotFound)
+}
+
+/// The SourceBuf operand of CreateXxxField / CreateField.
+enum FieldSource {
+    /// A NameString naming a data object: the field follows that path.
+    Named(String),
+    /// Any other TermArg: the field refers to this Buffer object.
+    Object(Bytes),
+}
+
+/// Read a CreateXxxField / CreateField source operand.
+///
+/// ACPICA dsopcode.c::acpi_ds_eval_buffer_field_operands resolves the
+/// operand to its object, and acpi_ds_init_buffer_field binds the field to
+/// that object (`buffer_field.buffer_obj`) — the object an Arg or Local
+/// holds, not a copy. exresop.c's ARGI_BUFFER converts an Integer or
+/// String operand to a new Buffer first (exconvrt.c::acpi_ex_convert_to_buffer);
+/// anything else is AE_AML_OPERAND_TYPE.
+///
+/// A NameString naming a data object keeps NARF's path binding, which
+/// reaches the same canonical object (`named_object`). A name that resolves
+/// to a Method is a call, so it evaluates as a TermArg with its arguments.
+fn read_field_source(
+    buf: &[u8],
+    cur: &mut usize,
+    state: &mut EvalState,
+) -> Result<FieldSource, AmlError> {
+    if buf.get(*cur).copied().is_some_and(is_name_lead) {
+        let mut probe = *cur;
+        let node = read_buffer_source(buf, &mut probe, state)?;
+        if node.kind != NodeKind::Method {
+            *cur = probe;
+            return Ok(FieldSource::Named(node.path));
+        }
+    }
+    let bytes = match eval_term_arg(buf, cur, state)? {
+        Value::Buffer(bytes) => bytes,
+        value @ (Value::Integer(_) | Value::String(_)) => {
+            let PublicValue::Buffer(bytes) = convert::to_buffer(&value.snapshot()?) else {
+                return Err(AmlError::TypeMismatch);
+            };
+            Arc::new(narf_lib::sync::IrqSafeSpinLock::new(bytes))
+        }
+        _ => return Err(AmlError::TypeMismatch),
+    };
+    Ok(FieldSource::Object(bytes))
+}
+
+/// Create the BufferField `name` (dsopcode.c::acpi_ds_init_buffer_field).
+///
+/// A field over an unnamed Buffer object must fit that buffer: a zero
+/// CreateField length is AE_AML_OPERAND_VALUE and a field past the end is
+/// AE_AML_BUFFER_LIMIT, both `OperandValue` here (as Index past the end
+/// is). The node lives until this method returns (`Temporaries`).
+///
+/// LINUX-GAP: the path-bound form still registers without these checks,
+/// as it always has; ACPICA applies them to a named Buffer too.
+fn create_buffer_field(
+    name: &str,
+    source: FieldSource,
+    index: u64,
+    unit_bits: u64,
+    bit_length: u64,
+    state: &mut EvalState,
+) -> Result<(), AmlError> {
+    match source {
+        FieldSource::Named(path) => {
+            let bit_offset = index.wrapping_mul(unit_bits);
+            crate::register_buffer_field(name, &path, bit_offset, bit_length);
+        }
+        FieldSource::Object(bytes) => {
+            let bit_offset = index.checked_mul(unit_bits).ok_or(AmlError::OperandValue)?;
+            let end = bit_offset
+                .checked_add(bit_length)
+                .ok_or(AmlError::OperandValue)?;
+            if bit_length == 0 || end > (bytes.lock().len() as u64).saturating_mul(8) {
+                return Err(AmlError::OperandValue);
+            }
+            let frame = state.temporaries.frame;
+            crate::register_bound_buffer_field(name, bytes, frame, bit_offset, bit_length)?;
+            if !state.temporaries.paths.iter().any(|path| path == name) {
+                state.temporaries.paths.push(name.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read a BufferField node's value.
+fn buffer_field_value(node: &AmlNode) -> Result<Value, AmlError> {
+    match node.buffer_field.as_ref().and_then(|field| {
+        crate::bound_field_buffer(field).map(|bytes| (bytes, field.bit_offset, field.bit_length))
+    }) {
+        Some((bytes, offset, length)) => read_bound_field(&bytes, offset, length),
+        None => Ok(Value::Integer(crate::read_buffer_field(&node.path))),
+    }
+}
+
+/// exfield.c::acpi_ex_read_data_from_field for a field over a Buffer
+/// object: the field's bits of the buffer as it is now, as an Integer when
+/// they fit one, else a Buffer.
+///
+/// LINUX-GAP: ACPICA also returns a CreateField field that would fit an
+/// Integer as a Buffer (`is_create_field`); NARF returns an Integer up to
+/// 64 bits for every Create opcode, as its path-bound fields do.
+fn read_bound_field(bytes: &Bytes, bit_offset: u64, bit_length: u64) -> Result<Value, AmlError> {
+    let out = {
+        let bytes = bytes.lock();
+        let end = bit_offset
+            .checked_add(bit_length)
+            .ok_or(AmlError::OperandValue)?;
+        if end > (bytes.len() as u64).saturating_mul(8) {
+            return Err(AmlError::OperandValue);
+        }
+        let (start, length) = (bit_offset as usize, bit_length as usize);
+        let mut out = alloc::vec![0u8; length.div_ceil(8)];
+        for (i, byte) in out.iter_mut().enumerate() {
+            let bit = start + i * 8;
+            let (index, shift) = (bit / 8, bit % 8);
+            *byte = bytes[index] >> shift;
+            if shift != 0 {
+                if let Some(next) = bytes.get(index + 1) {
+                    *byte |= next << (8 - shift);
+                }
+            }
+        }
+        if length % 8 != 0 {
+            if let Some(last) = out.last_mut() {
+                *last &= (1u8 << (length % 8)) - 1;
+            }
+        }
+        out
+    };
+    Ok(if bit_length <= 64 {
+        Value::Integer(
+            out.iter()
+                .enumerate()
+                .fold(0, |value, (i, b)| value | (u64::from(*b) << (i * 8))),
+        )
+    } else {
+        Value::buffer(out)
+    })
+}
+
+/// exfield.c::acpi_ex_write_data_to_field → exfldio.c::acpi_ex_insert_into_field
+/// for a field over a Buffer object: the source as bytes (an Integer LSB
+/// first), truncated or zero-extended to the field, written into the buffer
+/// in place. Bits outside the field keep their values.
+fn write_bound_field(
+    bytes: &Bytes,
+    bit_offset: u64,
+    bit_length: u64,
+    value: Value,
+) -> Result<(), AmlError> {
+    // Copy the source before locking the destination: it may be the same
+    // buffer (`Store(Arg3, CDW1)` with CDW1 over Arg3).
+    let data = match value.resolve()? {
+        Value::Integer(value) => value.to_le_bytes().to_vec(),
+        Value::Buffer(source) | Value::String(source) => source.lock().clone(),
+        _ => return Err(AmlError::TypeMismatch),
+    };
+    let mut bytes = bytes.lock();
+    let end = bit_offset
+        .checked_add(bit_length)
+        .ok_or(AmlError::OperandValue)?;
+    if end > (bytes.len() as u64).saturating_mul(8) {
+        return Err(AmlError::OperandValue);
+    }
+    for bit in 0..bit_length {
+        let source = data
+            .get((bit / 8) as usize)
+            .map_or(0, |byte| (byte >> (bit % 8)) & 1);
+        let dest = bit_offset + bit;
+        let byte = &mut bytes[(dest / 8) as usize];
+        let mask = 1u8 << (dest % 8);
+        *byte = (*byte & !mask) | (source << (dest % 8));
+    }
+    Ok(())
 }
 
 /// Evaluate the next TermArg at `*cur`, returning its Value.
@@ -1894,9 +2087,7 @@ fn eval_term_arg_inner(
                     }
                     // BufferField read (audit #9). Returns the
                     // bit-slice as Integer (max 64 bits).
-                    crate::NodeKind::BufferField => {
-                        Value::Integer(crate::read_buffer_field(&node.path))
-                    }
+                    crate::NodeKind::BufferField => buffer_field_value(&node)?,
                     // Field read (audit #2/#3 sister of write).
                     // Routes through oregion::read_field so the
                     // returned value reflects current hardware
@@ -2162,7 +2353,7 @@ fn named_object(path: &str) -> Result<Value, AmlError> {
                     crate::oregion::read_field_value(path).map_err(|_| AmlError::FieldAccess)?,
                 )
             }
-            NodeKind::BufferField => return Ok(Value::Integer(crate::read_buffer_field(path))),
+            NodeKind::BufferField => return buffer_field_value(&node),
             _ => name_value_to_value(node.value.clone().ok_or(AmlError::TypeMismatch)?)?,
         };
         let mut ns = crate::NAMESPACE.lock();
@@ -2185,6 +2376,9 @@ fn store_named_object(path: &str, value: Value) -> Result<(), AmlError> {
             .map_err(|_| AmlError::FieldAccess),
         NodeKind::BufferField => {
             let field = node.buffer_field.ok_or(AmlError::TypeMismatch)?;
+            if let Some(bytes) = crate::bound_field_buffer(&field) {
+                return write_bound_field(&bytes, field.bit_offset, field.bit_length, value);
+            }
             store_named_buffer_field(
                 &field.source_path,
                 field.bit_offset,

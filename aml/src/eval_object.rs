@@ -20,7 +20,7 @@ use alloc::{
 use narf_lib::sync::IrqSafeSpinLock;
 
 pub(super) type Slot = Arc<IrqSafeSpinLock<Object>>;
-type Bytes = Arc<IrqSafeSpinLock<Vec<u8>>>;
+pub(super) type Bytes = Arc<IrqSafeSpinLock<Vec<u8>>>;
 type Elements = Arc<IrqSafeSpinLock<Vec<Object>>>;
 // Serialize package edge admission with insertion, including stores into
 // different packages on different CPUs. No evaluation/region IO occurs here.

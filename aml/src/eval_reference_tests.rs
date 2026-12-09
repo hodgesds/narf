@@ -554,3 +554,323 @@ kernel_test_in!(
     "aml/extents",
     declared_extents_are_bounded_and_do_not_consume_siblings
 );
+
+// ── Buffer fields over Args, Locals and other unnamed Buffers ──────────────
+//
+// dsopcode.c::acpi_ds_init_buffer_field binds a CreateXxxField / CreateField
+// to the Buffer object its source resolves to; exfield.c reads and writes go
+// through that object; dsmethod.c::acpi_ds_terminate_control_method deletes
+// the field node when the method returns.
+
+const CDW1: &[u8; 4] = b"CDW1";
+const CDW2: &[u8; 4] = b"CDW2";
+const CDW3: &[u8; 4] = b"CDW3";
+
+fn dwords(values: [u32; 3]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+fn osc_writes_through_arg3_and_returns_it() -> TestResult {
+    // SAFETY: serialized scoped namespace fixture; BufferFields are RAM only.
+    let _scope = unsafe { crate::__test_namespace_scope() };
+    result((|| {
+        // Method(_OSC, 4) {
+        //   CreateDWordField(Arg3, Zero, CDW1)
+        //   CreateDWordField(Arg3, 4, CDW2)
+        //   CreateDWordField(Arg3, 8, CDW3)
+        //   And(CDW3, 0x1D, CDW3)   // mask unsupported control bits
+        //   Or(CDW1, 0x10, CDW1)    // capabilities masked
+        //   Return(Arg3)
+        // }
+        let mut code = Vec::new();
+        for (index, field) in [(0u8, CDW1), (4, CDW2), (8, CDW3)] {
+            code.extend_from_slice(&[0x8a, 0x6b, 0x0a, index]);
+            code.extend_from_slice(field);
+        }
+        code.push(0x7b);
+        code.extend_from_slice(CDW3);
+        code.extend_from_slice(&[0x0a, 0x1d]);
+        code.extend_from_slice(CDW3);
+        code.push(0x7d);
+        code.extend_from_slice(CDW1);
+        code.extend_from_slice(&[0x0a, 0x10]);
+        code.extend_from_slice(CDW1);
+        code.extend_from_slice(&[0xa4, 0x6b]);
+        let mut body = method(b"_OSC", 4, &code);
+        // Method(CALR) {
+        //   Store(Buffer(12){0, 0x1F, 0xFF}, Local0)
+        //   _OSC(Buffer(16){}, One, 3, Local0)
+        //   Return(Local0)          // the callee's writes, by reference
+        // }
+        let mut code = alloc::vec![0x70];
+        code.extend(buffer(&dwords([0, 0x1f, 0xff])));
+        code.push(0x60);
+        code.extend_from_slice(b"_OSC");
+        code.extend(buffer(&[0; 16]));
+        code.extend_from_slice(&[0x01, 0x0a, 3, 0x60, 0xa4, 0x60]);
+        body.extend(method(b"CALR", 0, &code));
+        parse(&body)?;
+
+        let expected = Value::Buffer(dwords([0x10, 0x1f, 0x1d]));
+        let args = [
+            Value::Buffer(alloc::vec![0; 16]),
+            Value::Integer(1),
+            Value::Integer(3),
+            Value::Buffer(dwords([0, 0x1f, 0xff])),
+        ];
+        if crate::eval::evaluate_method_value("\\_OSC", &args) != Ok(expected.clone()) {
+            return Err("_OSC field stores not visible through Return(Arg3)");
+        }
+        if crate::eval::evaluate_method_value("\\CALR", &[]) != Ok(expected) {
+            return Err("callee field stores not visible in the caller's Local");
+        }
+        for field in [CDW1, CDW2, CDW3] {
+            let mut path = alloc::string::String::from("\\_OSC.");
+            path.push_str(core::str::from_utf8(field).map_err(|_| "field name")?);
+            if crate::find_node(&path).is_some() {
+                return Err("_OSC temporary field outlived the method");
+            }
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("aml/buffer-fields", osc_writes_through_arg3_and_returns_it);
+
+fn local_and_call_result_fields_bind_their_buffer() -> TestResult {
+    // SAFETY: serialized scoped namespace fixture; BufferFields are RAM only.
+    let _scope = unsafe { crate::__test_namespace_scope() };
+    result((|| {
+        // Method(LOCF) {
+        //   Store(Buffer(4){0x11, 0x22, 0x33, 0x44}, Local0)
+        //   CreateWordField(Local0, One, LWRD)
+        //   Store(0xBEEF, LWRD)
+        //   Return(Local0)
+        // }
+        let mut code = alloc::vec![0x70];
+        code.extend(buffer(&[0x11, 0x22, 0x33, 0x44]));
+        code.extend_from_slice(&[0x60, 0x8b, 0x60, 0x01]);
+        code.extend_from_slice(b"LWRD");
+        code.extend_from_slice(&[0x70, 0x0b, 0xef, 0xbe]);
+        code.extend_from_slice(b"LWRD");
+        code.extend_from_slice(&[0xa4, 0x60]);
+        let mut body = method(b"LOCF", 0, &code);
+        // Method(GETB) { Return(Buffer(4){1, 2, 3, 4}) }
+        // Method(MCSR) { CreateDWordField(GETB(), Zero, MFLD)  Return(MFLD) }
+        let mut code = alloc::vec![0xa4];
+        code.extend(buffer(&[1, 2, 3, 4]));
+        body.extend(method(b"GETB", 0, &code));
+        let mut code = alloc::vec![0x8a];
+        code.extend_from_slice(b"GETB");
+        code.push(0x00);
+        code.extend_from_slice(b"MFLD");
+        code.push(0xa4);
+        code.extend_from_slice(b"MFLD");
+        body.extend(method(b"MCSR", 0, &code));
+        // Name(WOUT, Buffer(9){})  Name(NOUT, Zero)
+        // Method(CFLD, 1) {
+        //   CreateField(Arg0, 4, 8, NIBS)    // straddles bytes 0 and 1
+        //   CreateField(Arg0, 0, 72, WIDE)   // wider than an Integer
+        //   Store(0xAB, NIBS)
+        //   Store(WIDE, WOUT)
+        //   Store(NIBS, NOUT)
+        //   Return(Arg0)
+        // }
+        body.extend(name(b"WOUT", &package(0x11, &[0x0a, 9])));
+        body.extend(name(b"NOUT", &[0x00]));
+        let mut code = alloc::vec![0x5b, 0x13, 0x68, 0x0a, 4, 0x0a, 8];
+        code.extend_from_slice(b"NIBS");
+        code.extend_from_slice(&[0x5b, 0x13, 0x68, 0x00, 0x0a, 72]);
+        code.extend_from_slice(b"WIDE");
+        code.extend_from_slice(&[0x70, 0x0a, 0xab]);
+        code.extend_from_slice(b"NIBS");
+        code.extend_from_slice(b"\x70WIDEWOUT\x70NIBSNOUT\xa4\x68");
+        body.extend(method(b"CFLD", 1, &code));
+        parse(&body)?;
+
+        if crate::eval::evaluate_method_value("\\LOCF", &[])
+            != Ok(Value::Buffer(alloc::vec![0x11, 0xef, 0xbe, 0x44]))
+        {
+            return Err("Local buffer field store not visible through the Local");
+        }
+        if crate::eval::evaluate_method_value("\\MCSR", &[]) != Ok(Value::Integer(0x0403_0201)) {
+            return Err("field over a method call result");
+        }
+        let mut wide = alloc::vec![0x0f, 0xf0, 0, 0, 0, 0, 0, 0, 0x5a, 0xff];
+        let result = crate::eval::evaluate_method_value("\\CFLD", &[Value::Buffer(wide.clone())]);
+        wide[0] = 0xbf;
+        wide[1] = 0xfa;
+        if result != Ok(Value::Buffer(wide.clone())) {
+            return Err("CreateField bit splice not visible through Arg0");
+        }
+        if crate::read_name_as_buffer("\\WOUT").as_deref() != Some(&wide[..9])
+            || crate::eval::evaluate_object("\\NOUT", &[]) != Ok(Value::Integer(0xab))
+        {
+            return Err("CreateField wide Buffer read or field read-back");
+        }
+        if ["\\LOCF.LWRD", "\\MCSR.MFLD", "\\CFLD.NIBS", "\\CFLD.WIDE"]
+            .iter()
+            .any(|path| crate::find_node(path).is_some())
+        {
+            return Err("temporary field outlived the method");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "aml/buffer-fields",
+    local_and_call_result_fields_bind_their_buffer
+);
+
+fn arg_field_reads_later_buffer_stores() -> TestResult {
+    // SAFETY: serialized scoped namespace fixture; BufferFields are RAM only.
+    let _scope = unsafe { crate::__test_namespace_scope() };
+    result((|| {
+        // Name(SBUF, Buffer(4){})  Name(SOUT, Zero)
+        // Method(SRD1, 1) {
+        //   CreateDWordField(Arg0, Zero, SFLD)
+        //   Store(Buffer(4){0x78, 0x56, 0x34, 0x12}, SBUF)  // copies in place
+        //   Store(SFLD, SOUT)
+        //   Store(0x9A, Index(Arg0, 3))
+        //   Return(SFLD)
+        // }
+        // Method(SRDC) { Return(SRD1(SBUF)) }
+        let mut body = name(b"SBUF", &buffer(&[0; 4]));
+        body.extend(name(b"SOUT", &[0x00]));
+        let mut code = alloc::vec![0x8a, 0x68, 0x00];
+        code.extend_from_slice(b"SFLD");
+        code.push(0x70);
+        code.extend(buffer(&[0x78, 0x56, 0x34, 0x12]));
+        code.extend_from_slice(b"SBUF\x70SFLDSOUT");
+        code.extend_from_slice(&[0x70, 0x0a, 0x9a, 0x88, 0x68, 0x0a, 3, 0x00]);
+        code.extend_from_slice(b"\xa4SFLD");
+        body.extend(method(b"SRD1", 1, &code));
+        body.extend(method(b"SRDC", 0, b"\xa4SRD1SBUF"));
+        parse(&body)?;
+        if crate::eval::evaluate_method_value("\\SRDC", &[]) != Ok(Value::Integer(0x9a34_5678))
+            || crate::eval::evaluate_object("\\SOUT", &[]) != Ok(Value::Integer(0x1234_5678))
+        {
+            return Err("Arg field did not read later stores to its buffer");
+        }
+        if crate::read_name_as_buffer("\\SBUF") != Some(alloc::vec![0x78, 0x56, 0x34, 0x9a]) {
+            return Err("named Buffer passed as Arg0 lost the callee's store");
+        }
+        if crate::find_node("\\SRD1.SFLD").is_some() {
+            return Err("temporary field outlived the method");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("aml/buffer-fields", arg_field_reads_later_buffer_stores);
+
+fn arg_field_past_buffer_end_is_an_error() -> TestResult {
+    // SAFETY: serialized scoped namespace fixture; BufferFields are RAM only.
+    let _scope = unsafe { crate::__test_namespace_scope() };
+    result((|| {
+        // Method(FITS, 1) { CreateDWordField(Arg0, Zero, FFLD)  Return(FFLD) }
+        // Method(OOR1, 1) { CreateDWordField(Arg0, One, OFLD)  Return(One) }
+        // Method(OOR2, 1) { CreateField(Arg0, 30, 3, OFLD)  Return(One) }
+        // Method(ZLEN, 1) { CreateField(Arg0, Zero, Zero, OFLD)  Return(One) }
+        // Method(PART, 1) {
+        //   CreateByteField(Arg0, Zero, PFLD)    // fits, then the method fails
+        //   CreateQWordField(Arg0, Zero, OFLD)
+        // }
+        let mut code = alloc::vec![0x8a, 0x68, 0x00];
+        code.extend_from_slice(b"FFLD");
+        code.push(0xa4);
+        code.extend_from_slice(b"FFLD");
+        let mut body = method(b"FITS", 1, &code);
+        for (method_name, create) in [
+            (b"OOR1", &[0x8a, 0x68, 0x01][..]),
+            (b"OOR2", &[0x5b, 0x13, 0x68, 0x0a, 30, 0x0a, 3][..]),
+            (b"ZLEN", &[0x5b, 0x13, 0x68, 0x00, 0x00][..]),
+        ] {
+            let mut code = create.to_vec();
+            code.extend_from_slice(b"OFLD");
+            code.extend_from_slice(&[0xa4, 0x01]);
+            body.extend(method(method_name, 1, &code));
+        }
+        let mut code = alloc::vec![0x8c, 0x68, 0x00];
+        code.extend_from_slice(b"PFLD");
+        code.extend_from_slice(&[0x8f, 0x68, 0x00]);
+        code.extend_from_slice(b"OFLD");
+        body.extend(method(b"PART", 1, &code));
+        parse(&body)?;
+
+        let four = [Value::Buffer(alloc::vec![1, 2, 3, 4])];
+        if crate::eval::evaluate_method_value("\\FITS", &four) != Ok(Value::Integer(0x0403_0201)) {
+            return Err("a field that exactly fits the buffer");
+        }
+        for path in ["\\OOR1", "\\OOR2", "\\ZLEN", "\\PART"] {
+            if crate::eval::evaluate_method_value(path, &four) != Err(AmlError::OperandValue) {
+                return Err("field past the buffer end (AE_AML_BUFFER_LIMIT) or zero length");
+            }
+        }
+        if [
+            "\\OOR1.OFLD",
+            "\\OOR2.OFLD",
+            "\\ZLEN.OFLD",
+            "\\PART.OFLD",
+            "\\PART.PFLD",
+        ]
+        .iter()
+        .any(|path| crate::find_node(path).is_some())
+        {
+            return Err("failed method left a field node behind");
+        }
+        // A non-Buffer source that cannot convert is AE_AML_OPERAND_TYPE.
+        let package = [Value::Package(alloc::vec![Value::Integer(0); 4])];
+        if crate::eval::evaluate_method_value("\\FITS", &package) != Err(AmlError::TypeMismatch) {
+            return Err("Package source accepted as a buffer");
+        }
+        // An Integer converts to an 8-byte buffer (ARGI_BUFFER).
+        if crate::eval::evaluate_method_value("\\FITS", &[Value::Integer(0x1_2345_6789)])
+            != Ok(Value::Integer(0x2345_6789))
+        {
+            return Err("Integer source not converted to a Buffer");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("aml/buffer-fields", arg_field_past_buffer_end_is_an_error);
+
+fn recursive_field_creation_does_not_rebind_the_outer_frame() -> TestResult {
+    // SAFETY: serialized scoped namespace fixture; BufferFields are RAM only.
+    let _scope = unsafe { crate::__test_namespace_scope() };
+    result((|| {
+        // Method(RECU, 2) {
+        //   CreateByteField(Arg0, Zero, RFLD)
+        //   If (Arg1) { Return(RECU(Buffer(1){0x22}, Zero)) }
+        //   Return(RFLD)
+        // }
+        let mut code = alloc::vec![0x8c, 0x68, 0x00];
+        code.extend_from_slice(b"RFLD");
+        let mut then = alloc::vec![0x69, 0xa4];
+        then.extend_from_slice(b"RECU");
+        then.extend(buffer(&[0x22]));
+        then.push(0x00);
+        code.extend(package(0xa0, &then));
+        code.push(0xa4);
+        code.extend_from_slice(b"RFLD");
+        parse(&method(b"RECU", 2, &code))?;
+        let arg = Value::Buffer(alloc::vec![0x11]);
+        if crate::eval::evaluate_method_value("\\RECU", &[arg.clone(), Value::Integer(0)])
+            != Ok(Value::Integer(0x11))
+        {
+            return Err("single frame field read");
+        }
+        // ACPICA: AE_ALREADY_EXISTS for the inner frame's RFLD.
+        if crate::eval::evaluate_method_value("\\RECU", &[arg, Value::Integer(1)])
+            != Err(AmlError::TypeMismatch)
+        {
+            return Err("inner frame rebound the outer frame's live field");
+        }
+        if crate::find_node("\\RECU.RFLD").is_some() {
+            return Err("outer frame's field survived the failed method");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "aml/buffer-fields",
+    recursive_field_creation_does_not_rebind_the_outer_frame
+);
