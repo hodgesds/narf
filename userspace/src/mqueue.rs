@@ -765,13 +765,30 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
         // Sample the root bit with its mount id, then retain it on the open
         // description. Looking up the pathname again during statx would
         // describe a later overmount instead of this descriptor's f_path.
-        let identity = crate::handlers::mount_namespace_of(task).map_or_else(
-            || narf_filesystem::registry().mount_identity_at(&path),
-            |ns| ns.mount_identity_at(&path),
-        );
-        let mount_root = identity.is_some_and(|(id, root)| Some(id) == mount_id && root);
+        // The same lookup takes the reference on the mount's superblock that
+        // the file holds (`file->f_path.mnt`).
+        let (mount_root, active) = match mount_reference(task, &path, mount_id) {
+            Some((root, active)) => (root, Some(active)),
+            None => (false, None),
+        };
+        description.hold_mount(active);
         crate::fd::names::bind(&description, path, mount_id, mount_root, is_dir);
     }
+}
+
+/// Whether `path` is the root of mount `mount_id` in `task`'s namespace,
+/// with an active reference on that mount's superblock; `None` when the
+/// mount covering `path` is no longer `mount_id`.
+fn mount_reference(
+    task: u64,
+    path: &str,
+    mount_id: Option<u64>,
+) -> Option<(bool, Arc<narf_filesystem::SuperActive>)> {
+    let (id, root, active) = crate::handlers::mount_namespace_of(task).map_or_else(
+        || narf_filesystem::registry().mount_reference_at(path),
+        |ns| ns.mount_reference_at(path),
+    )?;
+    (Some(id) == mount_id).then_some((root, active))
 }
 
 /// `fd` was just opened with `O_TMPFILE` inside the directory `dir`:
@@ -784,6 +801,7 @@ pub(crate) fn register_fd_tmpfile(task: u64, fd: u32, dir: &str, mount_id: Optio
     .flatten();
     if let Some((ops, description)) = opened {
         let path = alloc::format!("{}/#{}", dir.trim_end_matches('/'), ops.ino());
+        description.hold_mount(mount_reference(task, dir, mount_id).map(|(_, active)| active));
         crate::fd::names::bind_unlinked(&description, path, mount_id);
     }
 }

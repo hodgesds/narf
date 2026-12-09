@@ -569,8 +569,9 @@ create the file. The panic handler does not enter filesystem transactions.
 
 `all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>>` lists every
 filesystem mounted in the initial table or in any live private mount
-namespace, one per superblock (`backing_identity`; directory-rooted mounts
-win over file-rooted ones). `sync_all::sync_all() -> impl Future<Output =
+namespace, and every superblock a lazy unmount detached while files on it
+are still open (§3.5.2), one per superblock (`backing_identity`;
+directory-rooted mounts win over file-rooted ones). `sync_all::sync_all() -> impl Future<Output =
 SyncReport>` is Linux `ksys_sync`: `syncfs` each of them, then
 `flush_block_devices()` — one flush per disk that has an entry the
 `narf.disks` policy lets write (a read-only disk received no write from this
@@ -1864,6 +1865,10 @@ is its root from one routing snapshot, in either a registry or namespace.
 Open descriptions can retain that identity without querying a later mount
 that covers the same spelling.
 
+`mount_reference_at(path) -> Option<(u64, bool, Arc<SuperActive>)>` is
+`mount_identity_at` plus an active reference on the covering mount's
+superblock (§3.5.2), which an open file description holds.
+
 Every attachment receives a nonzero mount ID, and `mount_id_at` reports the
 newest visible mount so Linux `name_to_handle_at(2)` can expose mount identity.
 Open file descriptions retain the mount ID visible at open time, including for
@@ -2059,6 +2064,45 @@ Classic `MS_MOVE` moves the topmost source mount, with every mount attached
 below it, to the target without changing their filesystem objects
 (`do_move_mount`); the moved tree is the newest attachment there, on top of
 what the target had.
+
+#### 3.5.2 Superblock lifetime and unmount sync
+
+```rust
+pub struct SuperActive; // one per superblock, shared through Arc
+pub async fn sync_filesystem(fs: &Arc<dyn FsInstance>) -> Result<(), FsError>;
+pub async fn flush_deactivations();
+```
+
+`SuperActive` is Linux's `super_block::s_active`: one per superblock
+(`FsInstance::backing_identity`), its `Arc` count the active references.
+Every `Mount` holds one — a bind, a namespace's copy and `pivot_root`'s
+reattachment share the source's — and so does every open file description
+opened by path through a mount (`file->f_path.mnt`), taken with
+`mount_reference_at` when the open records its name.
+
+When the last reference goes the superblock is shut down: `sync_filesystem`
+(`syncfs` through the root; nothing for a superblock whose `sb_flags` say
+read-only, as Linux returns early for `sb_rdonly`), then the release of the
+mount's module pins (`put_filesystem` after `kill_sb`). Errors are ignored,
+as `generic_shutdown_super` ignores them.
+
+- `VfsRegistry::unmount` and `MountNamespace::unmount` remove the mount under
+  the table lock, release it, and when theirs was the last reference run the
+  shutdown before returning — `umount(2)`'s `cleanup_mnt` task work. An
+  unmount that leaves another mount of the superblock syncs nothing.
+- Any other last reference — the final close of a file on a lazily detached
+  (`MNT_DETACH`) mount, a private namespace torn down with its last task — is
+  dropped by a destructor, which queues the shutdown for a kernel worker task
+  (`delayed_mntput`). `flush_deactivations` runs the queued ones on the
+  caller and waits for any the worker is running.
+- A remount (`mount(MS_REMOUNT)`, `fsconfig(FSCONFIG_CMD_RECONFIGURE)`) runs
+  `sync_filesystem` before the filesystem's reconfigure, as every Linux disk
+  filesystem's `->reconfigure` does.
+
+Not yet references, unlike Linux: a mapping of a file (`vma->vm_file`), a
+task's working directory or root on a lazily detached mount, and an
+executable being run. A lazily detached superblock whose last open file
+closes is shut down even if one of those still uses it.
 
 ### 3.6 Filesystem driver interface
 
@@ -3352,6 +3396,9 @@ in `drivers/platform/specification/firmware-attributes.md`.
   so callers can seek past them without re-reading. The FS core
   never releases a `FileCap`'s backing inode ref until all in-flight
   submissions against it have drained terminal completions.
+- **A superblock is synced when its last active reference goes**
+  (§3.5.2): the last unmount syncs it before returning, a lazily detached
+  one when its last open file closes, never one marked read-only.
 - **Directory positions are the filesystem's cookies** (§3.4.1). A
   directory's file position is the `next` of the last entry returned,
   never an entry count; unlinking a name moves no other name's position.

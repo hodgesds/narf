@@ -448,7 +448,15 @@ mount below it (`do_move_mount`) and put the tree on top at the target; a
 target inside the moved tree, the mount itself included, is `ELOOP`.
 `umount2(2)` reaches only the mount a walk reaches at its target: the path
 of a covered mount is `ENOENT`, or `EINVAL` where the cover has a directory
-there.
+there. When the mount was its superblock's last reference, `umount2` returns
+only after the filesystem is synced (`cleanup_mnt` → `deactivate_super` →
+`sync_filesystem`, filesystem spec §3.5.2). After `MNT_DETACH`, a description
+opened through the mount holds that reference (`file->f_path.mnt`), so the
+sync runs when the last such description is released. `mount(MS_REMOUNT)` and
+`fsconfig(FSCONFIG_CMD_RECONFIGURE)` sync the filesystem before
+reconfiguring it. `FSCONFIG_CMD_RECONFIGURE` releases the fs-context table
+lock for that I/O; a concurrent `fsconfig` on the same context gets `EBUSY`
+meanwhile.
 Mount listings print each mount's Linux filesystem type
 (`FsInstance::fs_type`: `vfat`, `fuse.<subtype>`, `tmpfs` for an in-memory
 tree, the source's type for a bind), and `/proc/filesystems` lists only

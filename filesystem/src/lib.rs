@@ -82,6 +82,7 @@ pub mod bpffs;
 pub mod caller;
 pub mod killable;
 pub mod sync_wait;
+pub use super_active::{flush_deactivations, sync_filesystem, SuperActive};
 pub use sync_wait::wait_sync;
 #[cfg(feature = "cgroup")]
 pub mod cgroupfs;
@@ -126,6 +127,7 @@ pub mod root_selector;
 pub mod rtc_class;
 pub mod rw_refusal;
 pub mod securityfs;
+pub mod super_active;
 pub mod super_magic;
 pub mod sync_all;
 pub mod sysfs;
@@ -4298,6 +4300,9 @@ pub struct Mount {
     /// (see [`mount_module_pins`]). `None` for mounts over built-in
     /// filesystems and devices.
     module_pins: Option<Arc<ModuleMountPins>>,
+    /// This mount's active reference on its superblock (`s_active`): the
+    /// last one to go syncs the filesystem (see [`super_active`]).
+    active: Arc<super_active::SuperActive>,
 }
 
 /// Every `MNT_*` bit that has ever been set on any mount, OR-ed together.
@@ -4556,6 +4561,7 @@ impl Mount {
             // owning module(s): the pin is per attachment, and this
             // is a new attachment over the same filesystem.
             module_pins: self.module_pins.clone(),
+            active: Arc::clone(&self.active),
         }
     }
 
@@ -4872,6 +4878,7 @@ struct MountLookup {
     root: Weak<Dentry>,
     id: u64,
     devname: Option<Arc<str>>,
+    active: Weak<super_active::SuperActive>,
 }
 
 struct MountLookupTable {
@@ -4898,6 +4905,7 @@ impl MountLookupTable {
                     root: Arc::downgrade(&mount.root),
                     id: mount.id,
                     devname: mount.devname.clone(),
+                    active: Arc::downgrade(&mount.active),
                 })
                 .collect(),
         }
@@ -5397,8 +5405,9 @@ fn note_private_mount_ns(ns: &Arc<MountNamespace>) {
     g.push(Arc::downgrade(ns));
 }
 
-/// Every filesystem instance mounted anywhere — the initial mount table plus
-/// every live private mount namespace — deduplicated by
+/// Every filesystem instance mounted anywhere — the initial mount table,
+/// every live private mount namespace, and every superblock a lazy unmount
+/// detached while files on it stay open — deduplicated by
 /// [`FsInstance::backing_identity`] (one entry per superblock: a bind mount
 /// and its source are the same filesystem). Directory-rooted mounts are listed
 /// before file-rooted ones, so when a superblock is reachable both ways the
@@ -5417,6 +5426,8 @@ pub fn all_mounted_filesystems() -> Vec<Arc<dyn FsInstance>> {
     for ns in private {
         all.extend(ns.store().inner.lock().iter().map(|m| m.fs.clone()));
     }
+    // A lazily detached superblock with files still open is in no table.
+    all.extend(super_active::active_filesystems());
     dedupe_superblocks(all)
 }
 
@@ -5540,6 +5551,8 @@ impl MountNamespace {
                 // A namespace clone is a new attachment over the same
                 // filesystem, so it shares the source mount's hold.
                 module_pins: m.module_pins.clone(),
+                // `clone_mnt` takes an `s_active` reference of its own.
+                active: Arc::clone(&m.active),
             })
             .collect();
         let id = alloc_mount_ns_id();
@@ -5770,6 +5783,14 @@ impl MountNamespace {
     /// Mount identity and root membership in this namespace's visible view.
     pub fn mount_identity_at(&self, abs: &str) -> Option<(u64, bool)> {
         self.store().mount_identity_at(abs)
+    }
+
+    /// [`VfsRegistry::mount_reference_at`] in this namespace.
+    pub fn mount_reference_at(
+        &self,
+        abs: &str,
+    ) -> Option<(u64, bool, Arc<super_active::SuperActive>)> {
+        self.store().mount_reference_at(abs)
     }
 
     /// Clone the filesystem object of the visible mount covering `abs`.
@@ -6004,7 +6025,10 @@ impl MountNamespace {
         // Linux removes the attachment under namespace_lock, then releases
         // mount references after namespace_unlock for the same reason: final
         // filesystem/dentry destructors may take unrelated locks or wake work.
-        drop(mount);
+        // The last mount of the superblock shuts it down before returning
+        // (`cleanup_mnt` → `deactivate_super`).
+        let Mount { active, .. } = mount;
+        super_active::deactivate(active);
         notify_mount_change();
         Ok(())
     }
@@ -6568,6 +6592,7 @@ impl VfsRegistry {
         // Pins are taken before the mount-table lock, so no lock order
         // is introduced with the module registry.
         let module_pins = mount_module_pins(&arc, None)?;
+        let active = super_active::activate(&arc, module_pins.clone());
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6585,6 +6610,7 @@ impl VfsRegistry {
                 group_id: core::sync::atomic::AtomicU64::new(0),
                 devname: None,
                 module_pins,
+                active,
             },
             Placement::Beneath,
         );
@@ -6677,6 +6703,7 @@ impl VfsRegistry {
         // Pins are taken before the mount-table lock, so no lock order
         // is introduced with the module registry.
         let module_pins = mount_module_pins(&fs, devname)?;
+        let active = super_active::activate(&fs, module_pins.clone());
         let mut q = self.inner.lock();
         attach_mount(
             &mut q,
@@ -6694,6 +6721,7 @@ impl VfsRegistry {
                 group_id: core::sync::atomic::AtomicU64::new(0),
                 devname: devname.map(Arc::from),
                 module_pins,
+                active,
             },
             placement,
         );
@@ -7015,7 +7043,10 @@ impl VfsRegistry {
                     .ok_or(FsError::NotFound)?;
                 let rel = String::from(&old_root[covering.rel_start..]);
                 let fs = build_bind_fs(&covering.fs, covering.root, &rel)?;
-                Some((fs, covering.devname))
+                // The bind shares the covering mount's superblock, so this
+                // is a reference on its `SuperActive`.
+                let active = super_active::activate(&fs, None);
+                Some((fs, covering.devname, active))
             }
         };
         let relocate = |path: &str| -> String {
@@ -7042,7 +7073,7 @@ impl VfsRegistry {
         };
         let mut originals = Vec::new();
         let root_copy = match bind_root {
-            Some((fs, devname)) => Mount {
+            Some((fs, devname, active)) => Mount {
                 path: String::from(put_old),
                 root: pathwalk::Dentry::root(fs.root()),
                 fs,
@@ -7056,6 +7087,7 @@ impl VfsRegistry {
                 // The reattached old root shares the covering mount's
                 // hold on its owning module(s).
                 module_pins: covering_mount(&q[..], old_root).and_then(|m| m.module_pins.clone()),
+                active,
             },
             None => {
                 let top = q
@@ -7154,6 +7186,32 @@ impl VfsRegistry {
             .map(|mount| (mount.id, mount.rel_start == abs.len()))
     }
 
+    /// [`Self::mount_identity_at`] with an active reference on the covering
+    /// mount's superblock — what a file opened through the mount holds
+    /// (`file->f_path.mnt`), so a lazily detached mount is shut down only
+    /// when its last open file goes. `None` once the mount is gone.
+    pub fn mount_reference_at(
+        &self,
+        abs: &str,
+    ) -> Option<(u64, bool, Arc<super_active::SuperActive>)> {
+        if abs.is_empty() || abs.as_bytes()[0] != b'/' {
+            return None;
+        }
+        // Retried as `lookup_covering_mount` retries: a detach may retire
+        // the mount between the table load and the upgrade.
+        for _ in 0..3 {
+            let guard = narf_rcu::pin();
+            let table = self.lookup.load(&guard);
+            let mount = covering_mount_lookup(&table.as_ref()?.mounts, abs)?;
+            if let Some(active) = mount.active.upgrade() {
+                let suffix = &abs[mount.path.len()..];
+                let rel_start = abs.len() - suffix.strip_prefix('/').unwrap_or(suffix).len();
+                return Some((mount.id, rel_start == abs.len(), active));
+            }
+        }
+        None
+    }
+
     /// ID of the visible mount covering `abs`.
     pub fn mount_id_at(&self, abs: &str) -> Option<u64> {
         self.mount_identity_at(abs).map(|identity| identity.0)
@@ -7185,7 +7243,10 @@ impl VfsRegistry {
         // Linux removes the attachment under namespace_lock, then releases
         // mount references after namespace_unlock. Keep arbitrary filesystem
         // and dentry destructors out of this IRQ-safe writer critical section.
-        drop(m);
+        // The last mount of the superblock shuts it down before returning
+        // (`cleanup_mnt` → `deactivate_super`).
+        let Mount { active, .. } = m;
+        super_active::deactivate(active);
         notify_mount_change();
         Ok(())
     }

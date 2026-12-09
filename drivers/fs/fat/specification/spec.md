@@ -165,7 +165,7 @@ flush (QEMU validation of the panic path only).
 ## 8. Open questions
 
 - **Write Caching:** resolved: write-back FAT sector cache, written at the end of each mutating operation and at sync (see §4). NARF has no flusher thread, so there is no age-based write-back; a periodic one would let the per-operation write-back go.
-- **Unmount:** `umount` does not call `syncfs`, so FSInfo changed since the last sync is not written (it is a hint; the FAT and data were written when their operations ended). Linux's `generic_shutdown_super` syncs the filesystem first.
+- **Unmount (resolved):** the last unmount of a volume syncs it before `umount` returns (filesystem spec §3.5.2, Linux `generic_shutdown_super` → `sync_filesystem` → `fat_sync_fs`), so FSInfo changed since the last sync is written; a lazily detached volume is synced when its last open file closes, and a remount syncs first as `fat_reconfigure` does.
 - **Character Encoding:** How to handle UTF-16 in LFNs relative to NARF's UTF-8 internal strings?
 
 ## References

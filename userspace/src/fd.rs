@@ -137,6 +137,11 @@ pub(crate) struct OpenFileDescription {
     /// `*at` syscall's directory, the inotify/fanotify close event `__fput`
     /// sends (`fsnotify_close`).
     name: IrqSafeSpinLock<Option<names::FileName>>,
+    /// The active reference on the superblock of the mount the file was
+    /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
+    /// lazily detached mount, and so its superblock, alive until `__fput`
+    /// drops it last. Dropped with the description, after its `Drop` ran.
+    mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
 }
 
 impl core::fmt::Debug for OpenFileDescription {
@@ -252,6 +257,15 @@ fn append_lock_index(ops: &Arc<dyn FileOps>) -> usize {
 }
 
 impl OpenFileDescription {
+    /// Hold `active`, the superblock of the mount this file was opened
+    /// through, for as long as the description lives. A file opened on one
+    /// path has one mount; naming it again replaces the reference.
+    pub(crate) fn hold_mount(&self, active: Option<Arc<narf_filesystem::SuperActive>>) {
+        let previous = core::mem::replace(&mut *self.mount.lock(), active);
+        // Released outside the lock: it may be the superblock's last.
+        drop(previous);
+    }
+
     /// Whether read/write/lseek serialize on this description's position —
     /// Linux `fdget_pos()`, which takes `f_pos_lock` only for files with
     /// `FMODE_ATOMIC_POS`. `do_dentry_open` sets that for regular files and
@@ -739,6 +753,7 @@ impl FdTable {
             fasync_waiter_id: next_fasync_waiter_id(),
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
+            mount: IrqSafeSpinLock::new(None),
         })
     }
 
