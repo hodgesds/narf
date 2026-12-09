@@ -13,8 +13,9 @@
 //! `charge_control_end_threshold_acpi_get` / `_set` calls,
 //! `galaxybook_battery_ext_property_get` / `_set` (0 stored for "no
 //! limit", reported as 100), and `galaxybook_battery_threshold_init`
-//! ("Samsung Galaxy Book Battery Extension" on every battery). The device
-//! is the ACPI node with a `galaxybook_device_ids` HID.
+//! ("Samsung Galaxy Book Battery Extension" on every battery). The
+//! driver binds by ACPI HID (`galaxybook_device_ids`) from its own
+//! initcall, independent of samsung-laptop's SMBIOS vendor gate.
 //!
 //! LINUX-GAP: only the battery extension is ported. The ACPI notify
 //! handler and the notification enable (`GB_SASB_NOTIFICATIONS`), the
@@ -296,17 +297,44 @@ pub fn probe(acpi: Arc<dyn AcpiMethods>, device: &str) -> Result<Option<HookId>,
     Ok(battery_threshold_init(gb))
 }
 
-/// Bind the first ACPI device with a `galaxybook_device_ids` HID.
-pub fn init() -> Option<HookId> {
-    let device = DEVICE_IDS.iter().find_map(|hid| {
-        narf_aml::find_all_devices_by_hid(hid)
-            .into_iter()
-            .next()
-            .map(|d| d.path)
-    })?;
-    probe(Arc::new(crate::battery_hook::AmlMethods), &device)
-        .ok()
-        .flatten()
+/// `galaxybook_platform_driver`: bind every present ACPI device with a
+/// `galaxybook_device_ids` HID (the driver's `acpi_match_table`), each
+/// through `galaxybook_probe`. A bound device is the platform device
+/// `/sys/devices/platform/<HID>:<instance>`.
+///
+/// LINUX-GAP: Linux enumerates the platform device whether or not a
+/// driver binds; NARF publishes it only once the probe succeeds.
+pub fn galaxybook_probe_all() -> narf_init::InitResult {
+    use crate::intel_scu_ipc::{
+        acpi_device_name, acpi_device_present, acpi_modalias, acpi_platform_device_node,
+    };
+    let mut bound = 0usize;
+    for hid in DEVICE_IDS {
+        for node in narf_aml::find_all_devices_by_hid(hid) {
+            if !acpi_device_present(&node.path) {
+                continue;
+            }
+            let name = acpi_device_name(&node.path, hid);
+            match probe(Arc::new(crate::battery_hook::AmlMethods), &node.path) {
+                Ok(_) => {
+                    let modalias = acpi_modalias(&node.path, hid);
+                    acpi_platform_device_node(&name, DRIVER_NAME, &modalias);
+                    bound += 1;
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        narf_console::Writer,
+                        "{DRIVER_NAME} {name}: probe with driver {DRIVER_NAME} failed with error -{e}"
+                    );
+                }
+            }
+        }
+    }
+    if bound == 0 {
+        narf_init::InitResult::NotPresent
+    } else {
+        narf_init::InitResult::Ok
+    }
 }
 
 #[cfg(feature = "kernel-test")]

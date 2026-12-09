@@ -209,8 +209,6 @@ pub fn init() {
             narf_aml::sync::register_notify_handler(&dev.path, handle_samsung_notify_aml);
         }
     }
-    // samsung-galaxybook binds its own ACPI HIDs (SAM0426..SAMB430).
-    let _ = crate::samsung_galaxybook::init();
 }
 
 // ── Test helpers ──────────────────────────────────────────────────────

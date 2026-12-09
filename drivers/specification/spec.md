@@ -789,7 +789,8 @@ with the buffer sized by the WMI descriptor); `dell_smbios_error` maps
 output[0]. The layer binds only on a type-11 OEM string `Dell System`,
 `Alienware` or `www.dell.com` with the WMI backend bound; the dcdbas SMM
 backend is not provided. Samsung Galaxy Books (`samsung_galaxybook`,
-HIDs `SAM0426`..`SAM0430`, `SAMB430`, probed from `samsung_laptop::init`)
+HIDs `SAM0426`..`SAM0430`, `SAMB430`, bound by HID from the
+`samsung-galaxybook` initcall, `galaxybook_probe_all`)
 get the `samsung-galaxybook` extension's `charge_control_end_threshold`:
 `SDLS(1)`, the power-management feature enable, then the 21-byte `sawb`
 buffer through `CSFI` (`safn` 0x5843, `sasb` 0x7a, `gunm` 0x82, `guds`

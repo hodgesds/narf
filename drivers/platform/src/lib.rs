@@ -318,6 +318,14 @@ pub fn register_initcalls() {
         ac_adapter::init();
         InitResult::Ok
     });
+    // samsung-galaxybook: bound by ACPI HID (SAM0426..SAMB430), not
+    // through samsung-laptop's SMBIOS vendor gate.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Subsys,
+        "samsung-galaxybook",
+        samsung_galaxybook::galaxybook_probe_all,
+    );
     narf_init::register(Stage::Subsys, "acpi-thermal", || {
         thermal::init();
         InitResult::Ok
