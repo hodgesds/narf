@@ -215,7 +215,10 @@ pub fn show(snapshot: Option<&Snapshot>, metrics: Option<Metrics>, name: &str) -
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`.
 /// Read-only until the platform can apply `power1_cap` writes.
 pub fn publish(limits: Option<Limits>) {
-    crate::amdgpu_hwmon::publish(
+    // No runtime SMU owner to link from yet (#2464, #2459): the node
+    // name is dropped, so no `/sys/class/drm/card<N>/device/hwmon/`
+    // link is recorded until the platform can name its device.
+    let _ = crate::amdgpu_hwmon::publish(
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
         // No runtime SMU owner to read the metrics table from yet.
         |name| Ok(show(snapshot().as_ref(), None, name)),

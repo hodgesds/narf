@@ -1804,6 +1804,22 @@ impl ColdBoot {
             .await
             .map_err(Error::Smu)
     }
+    /// Pin one `PPCLK_e` domain's soft min/max, as a `pp_dpm_*` store
+    /// asks. Bounds are MHz; the SMU layer rejects an empty or inverted
+    /// range before any message is sent.
+    pub async fn set_soft_range(
+        &mut self,
+        clock: u32,
+        min_mhz: u32,
+        max_mhz: u32,
+    ) -> Result<(), Error> {
+        let mut slot = self.smu_slot().await?;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
+            .set_soft_range(clock, min_mhz, max_mhz)
+            .await
+            .map_err(Error::Smu)
+    }
     pub(crate) async fn enable_gfxoff(&mut self) -> Result<bool, Error> {
         let mut slot = self.smu_slot().await?;
         if !slot.as_mut().ok_or(Error::Invalid)?.gfxoff_supported() {

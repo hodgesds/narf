@@ -294,9 +294,18 @@ pub(crate) fn attach() {
     };
     *slot = Some(Retained { owner, mailbox });
     drop(slot);
-    crate::amdgpu_hwmon::publish(attributes(), |name| {
+    let hwmon = crate::amdgpu_hwmon::publish(attributes(), |name| {
         narf_filesystem::wait_sync(show(&mut Owner, name))
     });
+    if !hwmon.is_empty() {
+        // The DRM sysfs projection may already exist or not yet;
+        // `link_hwmon` records the node either way so the later side
+        // completes the link.
+        if let Some((vid, did)) = crate::amdgpu::with_controller(|gpu| (gpu.chip.vid, gpu.chip.did))
+        {
+            crate::drm_sysfs_bridge::link_hwmon(vid, did, &hwmon);
+        }
+    }
     let _ = writeln!(
         narf_console::Writer,
         "amdgpu: APU telemetry attached (SMU {version:?}, sensors on demand)"

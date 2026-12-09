@@ -102,6 +102,34 @@ pub trait DrmCard: Send + Sync {
         Err(narf_filesystem::FsError::Unsupported)
     }
 
+    /// Whether this card can ever report a GPU busy percentage. Separate
+    /// from [`DrmCard::gpu_busy_percent`] because the sysfs file is
+    /// published once at registration — before any sensor read — and must
+    /// not freeze the first sample (or its absence) into the attribute.
+    /// Defaults to `false`; amdgpu overrides it.
+    fn gpu_busy_available(&self) -> bool {
+        false
+    }
+
+    /// The `pp_dpm_*` file names this card publishes on its PCI device
+    /// node, or empty when it has no DPM-table source (Navi31, APU).
+    /// Linux ref: `amdgpu_get_pp_dpm_sclk` and siblings.
+    fn pp_dpm_names(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Linux `pp_dpm_*` show for one file name. A failed live read is
+    /// the reader's error, not an empty string.
+    fn pp_dpm(&self, _name: &str) -> Result<alloc::string::String, narf_filesystem::FsError> {
+        Err(narf_filesystem::FsError::Unsupported)
+    }
+
+    /// `pp_dpm_*` store: pin one domain to a level index. `Unsupported`
+    /// where the card has no level control.
+    fn set_pp_dpm(&self, _name: &str, _text: &str) -> Result<(), narf_filesystem::FsError> {
+        Err(narf_filesystem::FsError::Unsupported)
+    }
+
     /// Immutable, firmware-derived Intel capabilities for this card instance.
     /// This is neither an engine inventory nor a submission-readiness claim.
     #[cfg(feature = "intel")]

@@ -176,6 +176,15 @@ impl ApuMetrics {
             ApuMetrics::V13(m) => m.hotspot_temperature_milli_c(),
         }
     }
+
+    /// GPU busy percentage, as Linux's `amdgpu_get_gpu_busy_percent`
+    /// reports it from the same `AverageGfxActivity` field.
+    pub fn gfx_activity_percent(&self) -> u16 {
+        match self {
+            ApuMetrics::V12(m) => m.gfx_activity_percent(),
+            ApuMetrics::V13(m) => m.gfx_activity_percent(),
+        }
+    }
 }
 
 /// APU telemetry owner failures.

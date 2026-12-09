@@ -164,42 +164,52 @@ pub(crate) fn show(r: &Reading, name: &str) -> String {
 }
 
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`, each
-/// attribute rendered on read by `show`.
+/// attribute rendered on read by `show`. Returns the node name
+/// (`hwmon<N>`), empty when no node could be registered; the caller
+/// links it under the DRM device node (see
+/// `drm_sysfs_bridge::link_hwmon`), which is what puts it at
+/// `/sys/class/drm/card<N>/device/hwmon/` as on Linux.
 pub(crate) fn publish(
     names: Vec<&'static str>,
     show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
-) {
-    if let Some(node) = register_node() {
-        for name in names {
-            narf_filesystem::sysfs::kobject_add_fallible_attr(&node, name, move || show(name));
-        }
+) -> String {
+    let Some((name, node)) = register_node() else {
+        return String::new();
+    };
+    for name in names {
+        narf_filesystem::sysfs::kobject_add_fallible_attr(&node, name, move || show(name));
     }
+    name
 }
 
-fn register_node() -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> {
+fn register_node() -> Option<(String, alloc::sync::Arc<narf_filesystem::sysfs::Kobject>)> {
     use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
     let class = class_register("hwmon");
     let taken = class.child_names();
     let index = (0..).find(|i| !taken.iter().any(|n| *n == format!("hwmon{i}")))?;
-    let node = class_device_register(class, &format!("hwmon{index}"));
+    let name = format!("hwmon{index}");
+    let node = class_device_register(class, &name);
     kobject_add_attr(&node, "name", || "amdgpu\n".into());
     // Linux hwmon class devices have no device node, so no DEVNAME/MAJOR.
     narf_filesystem::sysfs::kobject_add_uevent_attr(&node, String::new());
-    Some(node)
+    Some((name, node))
 }
 
 /// Publish a hwmon device with selected writable attributes. A failed
 /// read is its errno, whether or not the attribute is writable: the
 /// fallible writable helper carries the show error to the reader instead
-/// of rendering an empty string.
+/// of rendering an empty string. Returns the node name (`hwmon<N>`),
+/// empty when no node could be registered.
 pub(crate) fn publish_writable(
     names: Vec<&'static str>,
     show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
     writable: &[&'static str],
     store: fn(&'static str, &[u8]) -> Result<(), narf_filesystem::FsError>,
-) {
+) -> String {
     use narf_filesystem::sysfs::{kobject_add_fallible_attr, kobject_add_fallible_writable_attr};
-    let Some(node) = register_node() else { return };
+    let Some((name, node)) = register_node() else {
+        return String::new();
+    };
     for name in names {
         if writable.contains(&name) {
             kobject_add_fallible_writable_attr(
@@ -212,6 +222,7 @@ pub(crate) fn publish_writable(
             kobject_add_fallible_attr(&node, name, move || show(name));
         }
     }
+    name
 }
 
 /// `kstrtou32(buf, 10)` as sysfs stores parse it: decimal, optional

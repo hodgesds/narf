@@ -3412,6 +3412,29 @@ impl ColdBoot {
             .await
             .map_err(Error::Smu)
     }
+    /// Pin one `PPCLK_e` domain's soft min/max, as a `pp_dpm_*` store
+    /// asks. Bounds are MHz; the SMU layer rejects an empty or inverted
+    /// range before any message is sent.
+    pub(crate) async fn set_soft_range(
+        &mut self,
+        clock: u32,
+        min_mhz: u32,
+        max_mhz: u32,
+    ) -> Result<(), Error> {
+        let mut slot = smu::lock().await;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
+            .set_soft_range(clock, min_mhz, max_mhz)
+            .await
+            .map_err(Error::Smu)
+    }
+    /// The probed PCI vendor/device IDs, for the hwmon sysfs link.
+    pub(crate) fn pci_ids(&self) -> (u16, u16) {
+        (
+            self.sequence.backend.gpu.chip.vid,
+            self.sequence.backend.gpu.chip.did,
+        )
+    }
     /// The PMFW running feature mask.
     pub(crate) async fn running_features(&mut self) -> Result<u64, Error> {
         let mut slot = smu::lock().await;

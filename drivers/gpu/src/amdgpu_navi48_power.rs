@@ -315,6 +315,50 @@ pub fn request_level(text: &str) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Queue a `pp_dpm_*` level pin. The clock name and index are validated
+/// now, so a malformed write fails the write itself; the index is
+/// resolved against the live level list on the executor, and the pin —
+/// that domain's soft min/max at the level's frequency — applies
+/// serialized with the other controls and fenced to the owner that
+/// admitted it. A later force-level write restores the AUTO bounds and
+/// drops the pin; see `amdgpu_pp_dpm`.
+pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
+    use crate::amdgpu_pp_dpm::Clock;
+    let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
+    let index = crate::amdgpu_pp_dpm::parse_level(text.as_bytes())?;
+    let generation = GENERATION.load(Ordering::Acquire);
+    if !controls_live(snapshot()) {
+        return Err(FsError::NoDevice);
+    }
+    let request = LEVEL_REQUEST.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    narf_scheduler::spawn(async move {
+        let result = run_level_request(&LEVEL_CONTROL, &LEVEL_REQUEST, request, async {
+            let levels = crate::amdgpu_navi48_platform::dpm_levels(clock.ppclk())
+                .await
+                .map_err(crate::amdgpu_navi48_boot::Error::Smu)?;
+            let pin = crate::amdgpu_pp_dpm::resolve_pin(&levels, index)
+                .map_err(|_| crate::amdgpu_navi48_boot::Error::Invalid)?;
+            crate::amdgpu_navi48_platform::set_soft_range_current(
+                clock.ppclk(),
+                pin.mhz,
+                pin.mhz,
+                generation,
+            )
+            .await
+        })
+        .await;
+        if let Some(Err(error)) = result {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna4 {} pin to level {index} failed: {error:?}",
+                clock.name()
+            );
+        }
+    });
+    Ok(())
+}
+
 /// Linux amdgpu hwmon attribute names, filtered as `hwmon_attributes_visible`
 /// does for a fan-equipped (or fanless) SMU14.0.2 dGPU (no RPM setters).
 pub(crate) fn attributes(fan: bool) -> Vec<&'static str> {
@@ -466,27 +510,52 @@ pub(crate) async fn show(
     Ok(crate::amdgpu_hwmon::show(&reading(state, metrics), name))
 }
 
+/// Linux `pp_dpm_*` show for one clock domain: the level list from
+/// PMFW (`GetDpmFreqByIndex`) plus the running level from the same
+/// read's metrics table. GFXCLK uses the metrics average — SMU14
+/// decodes no instantaneous GFXCLK `CurrClock` — while UCLK, FCLK and
+/// SOCCLK use their instantaneous `CurrClock` entries.
+pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String, FsError> {
+    use crate::amdgpu_pp_dpm::Clock;
+    let levels = crate::amdgpu_navi48_platform::dpm_levels(clock.ppclk())
+        .await
+        .map_err(crate::amdgpu_info_stats::smu14_error)?;
+    let m = read_metrics()
+        .await
+        .map_err(crate::amdgpu_info_stats::smu14_error)?;
+    let current = match clock {
+        Clock::Sclk => u32::from(m.gfx_mhz),
+        Clock::Mclk => m.uclk_mhz,
+        Clock::Fclk => m.fclk_current_mhz,
+        Clock::Socclk => m.socclk_mhz,
+    };
+    Ok(crate::amdgpu_pp_dpm::format_levels(&levels, Some(current)))
+}
+
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`.
-pub(crate) fn publish(limits: Option<Limits>) {
+/// Returns the node name (`hwmon<N>`).
+pub(crate) fn publish(limits: Option<Limits>) -> String {
     crate::amdgpu_hwmon::publish_writable(
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
         |name| narf_filesystem::wait_sync(show(&mut Owner, snapshot().as_ref(), name)),
         &["power1_cap"],
         store,
-    );
+    )
 }
 
 /// Seed the owner's state and publish hwmon. Call once, after the retained
 /// boot succeeded. Nothing is spawned: sensors are read when asked for.
-pub(crate) fn start(seed: Seed) {
+/// Returns the hwmon node name (`hwmon<N>`) on the first publish, empty
+/// afterwards — the caller links it under the DRM device node only once.
+pub(crate) fn start(seed: Seed) -> String {
     {
         let mut published = SNAPSHOT.lock();
         if published.is_some() {
-            return;
+            return String::new();
         }
         *published = Some(seed.snapshot());
     }
-    publish(seed.limits);
+    publish(seed.limits)
 }
 
 /// Refuse reads and controls before reset or suspend (Linux -EBUSY from

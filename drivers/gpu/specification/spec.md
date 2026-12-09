@@ -5932,6 +5932,29 @@ The card and PCI-device sysfs `pp_power_profile_mode` use
 backed on both RDNA4 dies by `amdgpu_navi48_power::{profiles, request_profile}`.
 Reads list factory presets plus CUSTOM (6), mark the applied profile with `*`
 and show firmware-read GFXCLK/FCLK coefficients when the table query succeeded.
+
+GPU-busy% and the `pp_dpm_*` files are the shared diagnostics surface
+(`amdgpu_pp_dpm`, `drm_sysfs_bridge`, `DrmCard::gpu_busy_percent`).
+`gpu_busy_percent` is read live on every open from the current metrics
+table — `AverageGfxActivity` on Navi22/Navi48 and the APU metrics tables
+— falling back to a snapshot no older than 5 s, never a fabricated zero;
+Navi31 has no runtime SMU owner and reads empty. The PCI device node
+carries `pp_dpm_sclk`, `pp_dpm_mclk`, `pp_dpm_fclk` and `pp_dpm_socclk`
+on Navi22 and Navi48 only (the APU has no DPM-table source, Navi31 has
+no SMU owner). A read walks the live DPM table with
+`GetDpmFreqByIndex` (count first, then every level) and marks the level
+matching the current frequency — instantaneous `CurrClock` on Navi22,
+the metrics average for GFXCLK on Navi48 — with `*`, in Linux's
+`"%d: %uMhz %s\n"` format. A write pins that domain's soft min/max to
+the level's frequency (Linux `smu_force_clk_levels`), without requiring
+`manual` first — `manual` stays refused with EOPNOTSUPP — and a later
+force-level write restores AUTO bounds and drops the pin; last writer
+wins per domain. The hwmon node is linked from the DRM device node as
+`device/hwmon` with a `hwmon<N>` symlink to
+`../../../../class/hwmon/hwmon<N>`, as on Linux: `amdgpu_hwmon::publish`
+returns the node name, the platform links it when the PCI device node
+already exists, and the sysfs projection completes the link from the
+recorded name if hwmon published first.
 They issue no mailbox transaction. Stores accept one decimal profile ID or
 `6 <clock> <fps> <min_type> <min_mhz> <booster_type> <booster_mhz> <limit>
 <error> <error_rate>`; clock 0 is GFXCLK and 1 FCLK. Surrounding whitespace is
@@ -12415,7 +12438,11 @@ Attributes are the Linux SMU11 dGPU set, read-only: `temp1..3` (edge/junction/me
 `in1` vddsoc; `power1_average/input/cap/cap_default` (µW; input uses the
 latest firmware-averaged sample; default is the first PMFW limit, else the
 table's AC limit); `freq1` sclk and `freq2` mclk (Hz). Fan control stays in
-PMFW automatic mode. Nothing diffs successive readings, so the driver reports
+PMFW automatic mode. The shared diagnostics surface — live
+`gpu_busy_percent`, `pp_dpm_*` files on the PCI device node and the
+`device/hwmon` link — is described in the Navi48 power section above
+and applies to Navi22 unchanged, with instantaneous `CurrClock`
+frequencies marking the current level. Nothing diffs successive readings, so the driver reports
 no throttler transitions of its own; throttling is PMFW's to report through
 the SMU-to-driver interrupt, and shutdown policy belongs to the thermal
 interrupts, both below. Model-tested only.

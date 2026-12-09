@@ -370,7 +370,14 @@ async fn start_services(boot: &mut boot::ColdBoot) {
         Ok(crate::amdgpu_smu_navi22::Value::PowerLimit(watts)) => Some(watts),
         _ => None,
     };
-    crate::amdgpu_navi22_power::start(Some(limits), ppt_default_w);
+    let hwmon = crate::amdgpu_navi22_power::start(Some(limits), ppt_default_w);
+    if !hwmon.is_empty() {
+        // The DRM sysfs projection may already exist (Stage::Late runs
+        // before this boot finishes) or not yet; `link_hwmon` records the
+        // node either way so the later side completes the link.
+        let (vid, did) = boot.pci_ids();
+        crate::drm_sysfs_bridge::link_hwmon(vid, did, &hwmon);
+    }
     let Some(ih) = boot.interrupts() else {
         return;
     };
@@ -1118,6 +1125,18 @@ pub(crate) async fn read_sensor(
     };
     crate::amdgpu_navi22_power::note(&value, narf_time::monotonic_ns());
     value
+}
+
+/// The `pp_dpm_*` level list for one `PPCLK_e` domain, one SMU-lock
+/// walk: never the platform owner, as [`read_sensor`].
+pub(crate) async fn dpm_levels(
+    clock: u32,
+) -> Result<alloc::vec::Vec<u32>, crate::amdgpu_smu_navi22::Error> {
+    let mut slot = crate::amdgpu_smu_navi22::lock().await;
+    match slot.as_mut() {
+        Some(smu) => smu.dpm_levels(clock).await,
+        None => Err(crate::amdgpu_smu_navi22::Error::DeviceGone),
+    }
 }
 
 /// Faults logged before the service only counts them (Linux rate-limits
@@ -3910,6 +3929,17 @@ pub async fn set_gfx_level(level: crate::amdgpu_smu_navi22::GfxLevel) -> Result<
         .as_mut()
         .ok_or(boot::Error::Invalid)?
         .set_gfx_level(level)
+        .await
+}
+
+/// Pin one `PPCLK_e` domain's soft min/max, as a `pp_dpm_*` store asks.
+/// Bounds are MHz; the SMU layer rejects an empty or inverted range.
+pub async fn set_soft_range(clock: u32, min_mhz: u32, max_mhz: u32) -> Result<(), boot::Error> {
+    let mut owner = OWNER.lock().await;
+    owner
+        .as_mut()
+        .ok_or(boot::Error::Invalid)?
+        .set_soft_range(clock, min_mhz, max_mhz)
         .await
 }
 

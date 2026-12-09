@@ -203,18 +203,45 @@ fn seed(limits: Option<Limits>, ppt_default_w: Option<u32>) {
     });
 }
 
+/// Linux `pp_dpm_*` show for one clock domain: the level list from
+/// PMFW (`GetDpmFreqByIndex`) plus the running level from the same
+/// read's metrics table (`CurrClock`). A metrics failure fails the
+/// read rather than listing levels with no marker, as the hwmon reads
+/// do for their measurements.
+pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String, FsError> {
+    use crate::amdgpu_pp_dpm::Clock;
+    gate(snapshot().as_ref()).map_err(crate::amdgpu_info_stats::smu_error)?;
+    let levels = crate::amdgpu_navi22_platform::dpm_levels(clock.ppclk())
+        .await
+        .map_err(crate::amdgpu_info_stats::smu_error)?;
+    let current = match read(Sensor::Metrics).await {
+        Ok(Value::Metrics(m)) => Some(match clock {
+            Clock::Sclk => m.gfx_current_mhz,
+            Clock::Mclk => m.uclk_mhz,
+            Clock::Fclk => m.fclk_current_mhz,
+            Clock::Socclk => m.socclk_mhz,
+        }),
+        Ok(_) => None,
+        Err(error) => return Err(crate::amdgpu_info_stats::smu_error(error)),
+    };
+    Ok(crate::amdgpu_pp_dpm::format_levels(&levels, current))
+}
+
 /// Seed limits and publish hwmon once for the current owner. A recovered
 /// owner calls this again: the hwmon node persists. `ppt_default_w` is the
 /// PMFW limit the platform read once for this owner; a failed read keeps
-/// the previous owner's.
-pub(crate) fn start(limits: Option<Limits>, ppt_default_w: Option<u32>) {
+/// the previous owner's. Returns the hwmon node name (`hwmon<N>`) on the
+/// first publish, empty afterwards — the caller links it under the DRM
+/// device node only once.
+pub(crate) fn start(limits: Option<Limits>, ppt_default_w: Option<u32>) -> String {
     seed(limits, ppt_default_w);
     if !PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        crate::amdgpu_hwmon::publish(
+        return crate::amdgpu_hwmon::publish(
             attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
             |name| narf_filesystem::wait_sync(show(&mut Owner, snapshot().as_ref(), name)),
         );
     }
+    String::new()
 }
 
 /// Refuse further reads: `Busy` across a suspend or recovery, the cause

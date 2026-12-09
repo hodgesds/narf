@@ -214,6 +214,60 @@ pub fn request_level(text: &str) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Queue a `pp_dpm_*` level pin. The clock name and index are validated
+/// now, so a malformed write fails the write itself; the index is
+/// resolved against the live level list on the executor, and the pin —
+/// that domain's soft min/max at the level's frequency — applies
+/// serialized with the other controls. A later force-level write
+/// restores the AUTO bounds and drops the pin; see `amdgpu_pp_dpm`.
+pub fn request_dpm_level(name: &str, text: &str) -> Result<(), FsError> {
+    use crate::amdgpu_pp_dpm::Clock;
+    let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
+    let index = crate::amdgpu_pp_dpm::parse_level(text.as_bytes())?;
+    if !ready() {
+        return Err(FsError::NoDevice);
+    }
+    narf_scheduler::spawn(async move {
+        let _serial = CONTROL.lock().await;
+        if !ready() {
+            return;
+        }
+        let levels = match crate::amdgpu_navi22_platform::dpm_levels(clock.ppclk()).await {
+            Ok(levels) => levels,
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: rdna2 {} levels unreadable: {error:?}",
+                    clock.name()
+                );
+                return;
+            }
+        };
+        let pin = match crate::amdgpu_pp_dpm::resolve_pin(&levels, index) {
+            Ok(pin) => pin,
+            Err(error) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: rdna2 {} level {index} invalid: {error:?}",
+                    clock.name()
+                );
+                return;
+            }
+        };
+        if let Err(error) =
+            crate::amdgpu_navi22_platform::set_soft_range(clock.ppclk(), pin.mhz, pin.mhz).await
+        {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: rdna2 {} pin to {} MHz failed: {error:?}",
+                clock.name(),
+                pin.mhz
+            );
+        }
+    });
+    Ok(())
+}
+
 /// Queue a `pp_features` change. Validation against the running mask runs
 /// now, so malformed or forbidden masks fail the write itself.
 pub fn request_features(text: &str) -> Result<(), FsError> {
