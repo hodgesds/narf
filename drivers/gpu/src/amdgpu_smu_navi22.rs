@@ -42,6 +42,7 @@ const RUNNING_HIGH: u32 = 0xd; // linux: PPSMC_MSG_GetRunningSmuFeaturesHigh
 /// GFXCLK performance levels, shared with the Navi48 owner.
 pub use crate::amdgpu_smu_navi48::GfxLevel;
 const SET_SOFT_MIN_BY_FREQ: u32 = 0x19; // linux: PPSMC_MSG_SetSoftMinByFreq
+const SET_WORKLOAD_MASK: u32 = 0x22; // linux: PPSMC_MSG_SetWorkloadMask
 const SET_SOFT_MAX_BY_FREQ: u32 = 0x1a; // linux: PPSMC_MSG_SetSoftMaxByFreq
 const MIN_DPM_FREQ: u32 = 0x1d; // linux: PPSMC_MSG_GetMinDpmFreq
 const MAX_DPM_FREQ: u32 = 0x1e; // linux: PPSMC_MSG_GetMaxDpmFreq
@@ -1305,6 +1306,19 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
+    /// `PPSMC_MSG_SetWorkloadMask` (`smu_v11_0_7_ppsmc.h`: 0x22): the
+    /// FULLSCREEN_3D hint Linux sends on first GFX use
+    /// (`amdgpu_gfx_profile_ring_begin_use`) and clears after a second
+    /// idle (`amdgpu_gfx_profile_idle_work_handler`). A clean PMFW
+    /// rejection leaves the owner reusable, as for every other runtime
+    /// message; a timeout is terminal.
+    async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
+        let resume = self.begin_runtime()?;
+        let result = self.command(SET_WORKLOAD_MASK, mask).await.map(|_| ());
+        self.end_runtime(resume, &result);
+        result
+    }
+    /// The PMFW running feature mask (`smu_cmn_get_enabled_mask`).
     async fn running_features(&mut self) -> Result<u64, Error> {
         let resume = self.begin_runtime()?;
         let result = self.running().await;
@@ -1725,6 +1739,12 @@ impl Smu {
         max_mhz: u32,
     ) -> Result<(), Error> {
         self.engine.set_soft_range(clock, min_mhz, max_mhz).await
+    }
+    /// FULLSCREEN_3D workload hint (`PPSMC_MSG_SetWorkloadMask`, 0x22 on
+    /// SMU 11.0.7): `amdgpu_workload_profile::FULLSCREEN_3D_MASK` on first
+    /// GFX use, `CLEAR_MASK` on idle. Rejection leaves the owner reusable.
+    pub(crate) async fn set_workload_mask(&mut self, mask: u32) -> Result<(), Error> {
+        self.engine.set_workload_mask(mask).await
     }
     /// The PMFW running feature mask, for `pp_features`.
     pub async fn running_features(&mut self) -> Result<u64, Error> {
