@@ -212,8 +212,8 @@ pub struct CpuLoad {
 /// slot is detached from the queue during its poll, so this is how a policy
 /// sees the runner. `vdeadline` is the runner's EEVDF virtual-deadline
 /// protection horizon (`vruntime`-at-dispatch + base slice). Fair policies
-/// check current's runnable eligibility before honoring that protection. See
-/// `specification/scheduling-policies.md` §5.
+/// honor that protection first and test current's runnable eligibility once
+/// it has run out. See `specification/scheduling-policies.md` §5.
 #[derive(Copy, Clone, Debug)]
 pub struct CurrentTask {
     pub id: TaskId,

@@ -2443,9 +2443,9 @@ pub(crate) fn wake_preempt_policy_decision(
         return WakePreemption::KeepRunning;
     }
     // Publish the runner's dispatch vruntime + how long it has run (`elapsed`).
-    // The policy forms the runner's current clock as `vruntime + elapsed` and
-    // checks eligibility before protecting its virtual request. See
-    // `EevdfScheduler::wakeup_preemption`.
+    // The policy forms the runner's current clock as `vruntime + elapsed`,
+    // protects its virtual request, and tests eligibility once that has run
+    // out. See `EevdfScheduler::wakeup_preemption`.
     let dispatch_vruntime = snap.vruntime.load(Ordering::Relaxed);
     let ctx = policy::CpuSchedContext {
         cpu: CpuId(cpu as u32),

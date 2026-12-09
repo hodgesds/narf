@@ -4834,8 +4834,10 @@ kernel_test_in!(
     smoke_scheduler_vruntime_accumulates_and_floor_inits
 );
 
-/// Linux checks eligibility before protecting the running entity. Exercise
-/// both orderings, exact eligibility boundaries, and the bounded-credit view.
+/// A fair peer never preempts the runner inside its protected slice, however
+/// far the runner's live runtime has passed it; once the slice has run, an
+/// ineligible runner yields at once. Exercise the slice boundary, exact
+/// eligibility boundaries past it, and the bounded-credit view.
 fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     use crate::eevdf::FairWake;
     use crate::policy::{CpuSchedContext, CurrentTask, QuantumUnit, WakePreemption};
@@ -4860,13 +4862,24 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
         }
         fair.decision()
     };
-    if decide(10 * BASE, 0, 10 * BASE, &[9 * BASE]) != WakePreemption::Now {
-        return TestResult::Fail("ineligible current retained protection against an owed sleeper");
-    }
-    if decide(0, 0, 0, &[0]) != WakePreemption::After(1)
-        || decide(0, 1, 0, &[0]) != WakePreemption::Now
+    // A single peer slightly behind the runner: the common ping-pong, where
+    // the waker has run a little longer than the partner it just woke.
+    if decide(0, 1, 0, &[0]) != WakePreemption::After(BASE)
+        || decide(0, BASE - 1, 0, &[0]) != WakePreemption::After(BASE)
     {
-        return TestResult::Fail("equal-runtime eligibility boundary must be exact");
+        return TestResult::Fail("a waking peer preempted the runner inside its protected slice");
+    }
+    if decide(0, BASE, 0, &[0]) != WakePreemption::Now {
+        return TestResult::Fail("an ineligible runner kept the CPU past its protected slice");
+    }
+    if decide(0, 0, 0, &[0]) != WakePreemption::After(BASE) {
+        return TestResult::Fail("an equal-runtime peer was not deferred to the slice end");
+    }
+    // The same holds against a sleeper carrying its full credit.
+    if decide(10 * BASE, 0, 10 * BASE, &[9 * BASE]) != WakePreemption::After(BASE)
+        || decide(10 * BASE, BASE, 10 * BASE, &[9 * BASE]) != WakePreemption::Now
+    {
+        return TestResult::Fail("sleeper credit overrode or outlived the protected slice");
     }
     // The other queued peer changes eligibility. A pairwise comparison against
     // the earliest sleeper alone would incorrectly preempt this eligible runner.
@@ -4880,12 +4893,16 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     if decide(10 * BASE, 0, 10 * BASE, &[20 * BASE]) != WakePreemption::After(10 * BASE + 1) {
         return TestResult::Fail("ahead-of-service wakee preempted an eligible current");
     }
-    if decide(1, 0, 0, &[1, 2]) != WakePreemption::After(1)
-        || decide(1, 1, 0, &[1, 2]) != WakePreemption::Now
+    // Past the protected slice the eligibility boundary is exact: the peers
+    // average BASE + 1.5, so the runner, which started at 1, is still eligible
+    // after BASE of elapsed runtime and not after BASE + 1.
+    let peers = [1 + BASE, 2 + BASE];
+    if decide(1, BASE, 0, &peers) != WakePreemption::After(BASE + 1)
+        || decide(1, BASE + 1, 0, &peers) != WakePreemption::Now
     {
         return TestResult::Fail("fractional average was rounded across eligibility boundary");
     }
-    if decide(0, 0, 10 * BASE, &[1]) != WakePreemption::After(1) {
+    if decide(0, 0, 10 * BASE, &[1]) != WakePreemption::After(BASE) {
         return TestResult::Fail("runner and peer used different sleeper-credit bounds");
     }
     if decide(u64::MAX - BASE, 0, 0, &[u64::MAX, u64::MAX]) != WakePreemption::After(BASE + 1) {
@@ -7434,7 +7451,15 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
         let queue = ready.as_mut().unwrap();
         for (class, priority, elapsed, expected) in [
             (SchedClass::Default, Priority::NORMAL, 0, false),
-            (SchedClass::Default, Priority::NORMAL, 1, true),
+            // Inside the protected slice a fair peer waits; past it the
+            // runner, now behind that peer, yields.
+            (SchedClass::Default, Priority::NORMAL, 1, false),
+            (
+                SchedClass::Default,
+                Priority::NORMAL,
+                crate::EEVDF_BASE_SLICE,
+                true,
+            ),
             (SchedClass::Default, Priority::HIGH, 0, true),
             (SchedClass::Batch, Priority::HIGH, u64::MAX, false),
             (SchedClass::Realtime, Priority::NORMAL, 0, true),
@@ -7449,7 +7474,7 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
                 crate::ClassScheduler.wakeup_preempt(&ctx, &RunQueue::projected(queue)) == expected;
             if class == SchedClass::Default && priority == Priority::NORMAL && elapsed == 0 {
                 valid &= crate::ClassScheduler.wakeup_preemption(&ctx, &RunQueue::projected(queue))
-                    == crate::policy::WakePreemption::After(1);
+                    == crate::policy::WakePreemption::After(crate::EEVDF_BASE_SLICE);
             }
         }
         ctx.current.class = SchedClass::Realtime;

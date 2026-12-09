@@ -158,23 +158,37 @@ existing equal-weight accounting and uniform virtual requests:
 - **Pick:** within the top budget eligibility tier and class, choose the
   earliest deadline. Uniform requests make the minimum-runtime peer the
   earliest deadline candidate.
-- **Wake:** follow `vruntime_eligible` and `__pick_eevdf` ordering. Include the
-  runner's elapsed service when computing runnable eligibility. An ineligible
-  runner loses slice protection immediately. An eligible runner retains its
-  virtual request until it expires, then competes with eligible peers by
-  deadline. ClassScheduler applies this rule only within its strict
-  class/priority tier; equal-priority realtime FIFO/RR order remains intact.
-- **Deferred check:** retain the earlier applicable boundary: protection expiry
-  or the first cycle at which current becomes ineligible. Equal-weight
-  eligibility compares exact sums, without rounding the average or imposing a
-  fixed wall-time grace period. `After` remains a request for the core's existing
-  safe-boundary recheck; it does not arm a new timer.
+- **Wake:** the runner keeps a protected slice of one `BASE_SLICE` from its
+  dispatch (Linux `set_protect_slice`/`protect_slice`, `RUN_TO_PARITY`). Inside
+  it no fair peer preempts, whatever the eligibility comparison says. Past it,
+  follow `vruntime_eligible` and `pick_eevdf`: include the runner's elapsed
+  service when computing runnable eligibility; an ineligible runner yields at
+  once; an eligible runner whose request has expired competes with eligible
+  peers by deadline. ClassScheduler applies this rule only within its strict
+  class/priority tier, so a higher class or priority still preempts at once;
+  equal-priority realtime FIFO/RR order remains intact.
+
+  Protection comes before eligibility because of how sleepers are placed.
+  Linux places a waking task by the lag it had when it left the queue
+  (`place_entity`), so a peer that slept while the runner served its slice
+  does not make the runner ineligible, and `pick_eevdf` can test eligibility
+  first. NARF keeps a parked task's runtime frozen (the bounded sleeper
+  credit above), so that same service does count against the runner: testing
+  eligibility first preempted the waker of every synchronous exchange as soon
+  as it had run a little longer than its partner. The cost of the order
+  chosen is that a peer which really is owed service waits up to one
+  `BASE_SLICE`, where Linux would let a positive-lag task preempt.
+- **Deferred check:** inside the protected slice the next boundary is its end;
+  past it, the first cycle at which current becomes ineligible. Equal-weight
+  eligibility compares exact sums, without rounding the average. `After`
+  remains a request for the core's existing safe-boundary recheck; it does not
+  arm a new timer.
 
 Both sides of the comparison use the same bounded-credit view. One
 allocation-free O(n) scan accumulates the runtime sum and earliest candidate;
 NARF does not yet provide Linux's weighted/group accounting, variable request
-sizes, persistent per-entity deadlines or augmented runqueue tree. This change
-borrows the eligibility-before-protection decision, not those data structures.
+sizes, persistent per-entity deadlines and lag, or augmented runqueue tree. It
+borrows the protected-slice wake decision, not those data structures.
 `BASE_SLICE` remains derived from `DEFAULT_SLICE_CYCLES`. Existing core budget,
 class, affinity and safe context-switch checks remain authoritative.
 
