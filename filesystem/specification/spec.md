@@ -2596,8 +2596,9 @@ sizes the on-demand read-ahead of files on the disk: a description's
 `file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
 `page_cache_async_ra`) takes `ra_pages` from it on first use, and
 `posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
-act on that state as `generic_fadvise` does. `stable_writes`,
-`rq_affinity` and `io_poll` are reported only. Disks also expose `inflight`, `alignment_offset`,
+act on that state as `generic_fadvise` does. `rq_affinity` picks the
+completion CPU (`block/` §3). `stable_writes` and `io_poll` are reported
+only. Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /

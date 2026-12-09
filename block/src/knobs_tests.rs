@@ -827,3 +827,142 @@ fn smoke_block_knobs_plug_merges() -> TestResult {
     })
 }
 kernel_test_in!("block/queue-knobs", smoke_block_knobs_plug_merges);
+
+// ── Completion CPU (rq_affinity) ──────────────────────────────────
+
+/// `blk_mq_complete_need_ipi`'s choice: 2 the submitting CPU (the
+/// completing one once it is offline), 0 the completing CPU, 1 the
+/// executor's own placement.
+fn smoke_block_rq_affinity_choice() -> TestResult {
+    use crate::dispatch::completion_cpu;
+    let online = |cpu: u32| cpu != 7;
+    let cases = [
+        (2u8, 3u32, 5u32, Some(3u32)),
+        (2, 5, 5, Some(5)),
+        (2, 7, 5, Some(5)),
+        (0, 3, 5, Some(5)),
+        (1, 3, 5, None),
+    ];
+    for (aff, submit, here, want) in cases {
+        if completion_cpu(aff, submit, here, online) != want {
+            return TestResult::Fail("rq_affinity completion CPU choice");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("block/queue-knobs", smoke_block_rq_affinity_choice);
+
+/// The executor task whose waker the completion smoke polls with: parks
+/// until `PARKER_DONE`, publishing its waker.
+static PARKER_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+static PARKER_DONE: AtomicBool = AtomicBool::new(false);
+
+struct Parker;
+
+impl Future for Parker {
+    type Output = ();
+    fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if PARKER_DONE.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        *PARKER_WAKER.lock() = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+/// `CallFn` completing a held request on the CPU it runs on.
+fn complete_held_here(arg: u64) -> u64 {
+    // SAFETY: the smoke keeps this `Held` alive until the call returns.
+    unsafe { &*(arg as *const Held) }.complete();
+    0
+}
+
+/// Complete held request `i` on `cpu` (IPI context there).
+fn complete_on(rig: &Rig, i: usize, cpu: u32) -> Result<(), &'static str> {
+    let held = rig.q.held.lock().get(i).cloned().ok_or("no held request")?;
+    narf_lib::smp_call::call_on_cpu(cpu, complete_held_here, Arc::as_ptr(&held) as u64)
+        .map(|_| ())
+        .map_err(|_| "cross-CPU completion call failed")
+}
+
+/// A request submitted on this CPU and completed on another: with
+/// `rq_affinity` 2 its wake asks the executor for the submitting CPU, with
+/// 0 for the completing one, both for a request that went straight out and
+/// for one that waited for a tag; with 1 nothing is asked.
+fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
+    let me = narf_lib::percpu::current_cpu() as u32;
+    let online = narf_lib::smp::online_bitmap() & !(1u64 << me);
+    if online == 0 {
+        return TestResult::Skip("needs a second online CPU");
+    }
+    let other = online.trailing_zeros();
+    PARKER_DONE.store(false, Ordering::Release);
+    *PARKER_WAKER.lock() = None;
+    let spec = narf_scheduler::TaskSpec {
+        affinity: narf_scheduler::Affinity::pinned(narf_scheduler::CpuId(me)),
+        ..narf_scheduler::TaskSpec::kernel_any()
+    };
+    narf_scheduler::spawn_with_spec(Parker, spec);
+    narf_scheduler::poll_one_round();
+    let Some(task) = PARKER_WAKER.lock().clone() else {
+        return TestResult::Fail("the parked task published no waker");
+    };
+    let result = with_disk("kq-rqaff", 4, topo(), |rig| {
+        rig.q.hold.store(true, Ordering::Relaxed);
+        let q = rig.queue().ok_or("no queue")?;
+        let mut owners = Vec::new();
+        let mut submit = |lba: u64| -> Result<BoxedCompletion, &'static str> {
+            let (cap, _, owner) = buffer(1).ok_or("buffer allocation failed")?;
+            owners.push(owner);
+            let mut f = q.submit(request(BlockOp::Read, lba, 8, cap));
+            if poll(&mut f, &task).is_some() {
+                return Err("a held request completed");
+            }
+            Ok(f)
+        };
+        let mut out = Ok(());
+        // Straight to the device: requests 0, 1, 2.
+        for (i, (aff, want)) in [(2u8, Some(me)), (0, Some(other)), (1, None)]
+            .into_iter()
+            .enumerate()
+        {
+            rig.knobs.set_rq_affinity(u32::from(aff));
+            let mut f = submit(i as u64 * 100)?;
+            let _ = narf_scheduler::__test_take_wake_cpu(&task);
+            complete_on(rig, i, other)?;
+            let asked = narf_scheduler::__test_take_wake_cpu(&task);
+            if poll(&mut f, &task).is_none() {
+                out = Err("a completed request did not finish");
+            } else if asked != want {
+                out = Err("an issued request's completion asked for the wrong CPU");
+            }
+        }
+        // One tag: request 3 goes out, request 4 waits and is dispatched
+        // when 3 completes, then completes on the other CPU.
+        rig.knobs.set_rq_affinity(2);
+        rig.knobs.set_nr_requests(1).map_err(|_| "nr_requests 1")?;
+        let mut first = submit(300)?;
+        let mut waiting = submit(400)?;
+        rig.q.complete(3);
+        if poll(&mut first, &task).is_none() || poll(&mut waiting, &task).is_some() {
+            out = Err("the waiting request was not dispatched");
+        }
+        let _ = narf_scheduler::__test_take_wake_cpu(&task);
+        complete_on(rig, 4, other)?;
+        let asked = narf_scheduler::__test_take_wake_cpu(&task);
+        if poll(&mut waiting, &task).is_none() {
+            out = Err("the waited request did not finish");
+        } else if asked != Some(me) {
+            out = Err("a waited request's completion did not ask for the submitting CPU");
+        }
+        for o in owners {
+            narf_io::unregister(o);
+        }
+        out
+    });
+    PARKER_DONE.store(true, Ordering::Release);
+    task.wake();
+    narf_scheduler::poll_one_round();
+    result
+}
+kernel_test_in!("block/queue-knobs", smoke_block_rq_affinity_completion_cpu);

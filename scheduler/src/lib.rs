@@ -1155,6 +1155,8 @@ static URGENT_WAKE: [UrgentWakeHint; narf_lib::percpu::MAX_CPUS] =
     [const { UrgentWakeHint::NEW }; narf_lib::percpu::MAX_CPUS];
 
 const NO_SYNC_REQUEUE_CPU: u32 = u32::MAX;
+/// [`WakeCell::wake_cpu`]: no [`wake_on`] destination pending.
+const NO_WAKE_CPU: u32 = u32::MAX;
 
 /// Narrow directed wake for I/O owners only (boot flag `io_next`). The generic
 /// `WAKE_NEXT` path names EVERY wake its CPU's next-buddy and was measured to
@@ -1599,6 +1601,9 @@ pub(crate) struct WakeCell {
     /// executor, where ordinary affinity and CPU-lifecycle validation plus the
     /// normal migration enqueue path still own placement.
     sync_requeue_cpu: AtomicU32,
+    /// One-shot CPU a [`wake_on`] asked the woken task to run on, or
+    /// [`NO_WAKE_CPU`]. Consumed by the task's next runnable [`enqueue_on`].
+    wake_cpu: AtomicU32,
     /// The task is an idle worker waiting for work (a workqueue worker
     /// parked on its pool's idle list, Linux `WORKER_IDLE`). Set by the task
     /// itself before it parks, cleared when it runs again, so it is stable
@@ -1946,6 +1951,7 @@ fn new_wake_cell_with_cputime(
         direct_runtime_cycles: AtomicU64::new(0),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: Some(cputime),
     })
 }
@@ -5446,6 +5452,62 @@ fn activate_drained_wake(cpu: usize, cell: &WakeCell) -> usize {
     1
 }
 
+/// Where a runnable slot carrying a [`wake_on`] destination goes: that CPU
+/// when the task may run there (its affinity, user-task SMP, the CPU online
+/// and running its executor), else `cpu`. A slot that is not runnable yet
+/// keeps the request for the enqueue that follows its wake.
+#[cold]
+fn take_wake_cpu(slot: &TaskSlot, cpu: usize, reason: &mut policy::TaskEnqueueReason) -> usize {
+    if !slot.awake.executor_runnable() {
+        return cpu;
+    }
+    let target = slot.awake.wake_cpu.swap(NO_WAKE_CPU, Ordering::Relaxed);
+    let to = CpuId(target);
+    let movable = target as usize != cpu
+        && (target as usize) < narf_lib::percpu::MAX_CPUS
+        && narf_lib::smp::is_online(target)
+        && matches!(
+            policy::cpu_state(to),
+            policy::CpuState::Active | policy::CpuState::Idle
+        )
+        && slot.spec.affinity.allowed.contains(to)
+        && (slot.addr_space.is_none() || user_task_smp_enabled());
+    if !movable {
+        return cpu;
+    }
+    if !matches!(*reason, policy::TaskEnqueueReason::Admitted) {
+        *reason = policy::TaskEnqueueReason::Migrated;
+    }
+    target as usize
+}
+
+/// Wake `waker`'s task and have it run on `cpu` (Linux's block layer
+/// completing a request on another CPU, `blk_mq_complete_send_ipi`, whose
+/// wake then finds the task there). The wake itself is an ordinary
+/// `wake_by_ref`, safe from IRQ context; the move happens at the task's
+/// next runnable enqueue, in executor context, and only when the task may
+/// run on `cpu`. A waker that is not an executor task's is woken plainly.
+pub fn wake_on(waker: &Waker, cpu: u32) {
+    if core::ptr::eq(waker.vtable(), &TASK_VTABLE) && (cpu as usize) < narf_lib::percpu::MAX_CPUS {
+        // SAFETY: vtable identity proves `data` is a live `WakeCell` from
+        // `make_waker`; the borrowed Waker keeps its Arc alive.
+        let cell = unsafe { &*waker.data().cast::<WakeCell>() };
+        // Published by the wake's SeqCst flag swap below; read after the
+        // enqueuer observes the flag.
+        cell.wake_cpu.store(cpu, Ordering::Relaxed);
+    }
+    waker.wake_by_ref();
+}
+
+/// Take the [`wake_on`] destination still pending on an executor task's
+/// waker (smokes). `None` for a foreign waker or when none is pending.
+#[doc(hidden)]
+pub fn __test_take_wake_cpu(waker: &Waker) -> Option<u32> {
+    let cell = scheduler_wake_cell(waker)?;
+    let cpu = cell.wake_cpu.swap(NO_WAKE_CPU, Ordering::Relaxed);
+    (cpu != NO_WAKE_CPU).then_some(cpu)
+}
+
 /// Publish parked ownership, then recheck the wake after the SeqCst token
 /// store. Paired with the waker's SeqCst flag swap and token load, this closes
 /// the store/load race where both sides would otherwise miss one another.
@@ -5471,7 +5533,13 @@ fn park_slot(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) -> O
 }
 
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
-fn enqueue_on(cpu: usize, mut slot: TaskSlot, reason: policy::TaskEnqueueReason) {
+fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
+    // A [`wake_on`] destination: one relaxed load unless one is pending.
+    let cpu = if slot.awake.wake_cpu.load(Ordering::Relaxed) == NO_WAKE_CPU {
+        cpu
+    } else {
+        take_wake_cpu(&slot, cpu, &mut reason)
+    };
     user_policy::refresh(&mut slot, cpu);
     // A selection that requeues before execution has spent no CPU credit.
     // Executed picks have already consumed this marker at their charge site.
@@ -10777,6 +10845,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         direct_runtime_cycles: AtomicU64::new(0),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: None,
     });
     let waker = make_waker(awake.clone());

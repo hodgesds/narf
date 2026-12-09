@@ -231,6 +231,8 @@ pub fn forward_progress_count() -> u64;  // fatal-watchdog snapshot
 pub fn note_urgent_wake_preempt(woken: u64);
 /// Consume one exact waiter's waker; preserve ordinary remote placement.
 pub fn wake_preempt_task(waker: core::task::Waker, expected_task: u64);
+/// Wake and ask for the task to run on `cpu` (block rq_affinity 0 / 2).
+pub fn wake_on(waker: &core::task::Waker, cpu: u32);
 /// Recognize task wakers whose wake_by_ref can publish with IRQs masked.
 pub fn is_scheduler_waker(waker: &core::task::Waker) -> bool;
 /// Alias a native task waker with advisory blocking-I/O wake metadata.
@@ -413,6 +415,14 @@ wakes do not publish the generic idle-sibling placement hint; allowing an idle
 thief to pull the just-woken endpoint would undo co-location and the local
 urgent-buddy handoff. Once the pair is co-located, the existing bounded local
 direct path may handle later exchanges.
+`wake_on` stores a one-shot destination in the task's `WakeCell` and then
+wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
+runnable `enqueue_on` (the activation of its staged wake, or wake
+placement's own move) consumes it and enqueues on that CPU instead when the
+task's affinity allows it, user-task SMP permits it and the CPU is online
+and `Active`/`Idle`; otherwise the destination is dropped. Foreign wakers
+are woken plainly. An enqueue with no destination pending pays one relaxed
+load.
 `wake_preempt_task` preserves an exact local futex wake's scheduler-owned
 `WakeCell` instead of rediscovering it through a task-id queue scan. The wake
 still publishes the durable runnable bit and activation inbox entry first.

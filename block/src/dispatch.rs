@@ -46,6 +46,17 @@
 //! requests ([`crate::BlockQueue::supports_sg`]) can carry the result. A
 //! request that cannot be re-described goes to the device whole.
 //!
+//! * **Completion CPU** (`rq_affinity`) — a request remembers the CPU it
+//!   was submitted on (`rq->mq_ctx->cpu`). NARF finishes a request in the
+//!   submitting task, so the CPU a completion's wake runs that task on is
+//!   the CPU the completion work runs on: 2 (`QUEUE_FLAG_SAME_FORCE`) the
+//!   submitting CPU, 0 the CPU the completion fired on (the interrupt's),
+//!   through `narf_scheduler::wake_on` ([`completion_cpu`], after
+//!   `blk_mq_complete_need_ipi`). 1 (`QUEUE_FLAG_SAME_COMP`, the default) is
+//!   the executor's ordinary wake placement: the task's CPU, which is the
+//!   submitting CPU unless the task has moved, or an idle CPU sharing its
+//!   cache.
+//!
 //! Lock order: `Stage::st` → `Entry::st` → `WakeList::wakers`. No lock is
 //! held across a driver call or a poll.
 
@@ -416,22 +427,105 @@ impl Drop for Inflight {
 }
 
 /// The future of a request that got a tag at submission.
-struct InflightFuture(Inflight);
+struct InflightFuture {
+    inflight: Inflight,
+    /// The submitting CPU.
+    cpu: u32,
+    /// The waker the request is polled with while `rq_affinity` is not 1.
+    wake: Option<Arc<CompletionWake>>,
+}
 
 impl Future for InflightFuture {
     type Output = BlockCompletion;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<BlockCompletion> {
-        self.get_mut().0.poll_done(cx)
+        let this = self.get_mut();
+        if this.inflight.knobs.rq_affinity() == 1 {
+            return this.inflight.poll_done(cx);
+        }
+        let knobs = &this.inflight.knobs;
+        let wake = this.wake.get_or_insert_with(|| {
+            Arc::new(CompletionWake {
+                waker: IrqSafeSpinLock::new(None),
+                cpu: this.cpu,
+                knobs: knobs.clone(),
+            })
+        });
+        {
+            let mut w = wake.waker.lock();
+            if !w.as_ref().is_some_and(|old| old.will_wake(cx.waker())) {
+                *w = Some(cx.waker().clone());
+            }
+        }
+        let waker = Waker::from(wake.clone());
+        this.inflight.poll_done(&mut Context::from_waker(&waker))
+    }
+}
+
+/// Where a completion's wake should run the submitting task
+/// (`blk_mq_complete_need_ipi` with `rq_affinity` 0 / 2): 2 the submitting
+/// CPU while it is online, else the completing CPU; 0 the completing CPU.
+/// `None` for 1: the executor's own placement.
+pub(crate) fn completion_cpu(
+    rq_affinity: u8,
+    submit_cpu: u32,
+    completing_cpu: u32,
+    online: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    match rq_affinity {
+        2 if online(submit_cpu) => Some(submit_cpu),
+        0 | 2 => Some(completing_cpu),
+        _ => None,
+    }
+}
+
+/// Wake `waker` for a request submitted on `submit_cpu` that completed on
+/// this CPU, per the queue's `rq_affinity`.
+fn complete_wake(waker: &Waker, knobs: &QueueKnobs, submit_cpu: u32) {
+    let here = narf_lib::percpu::current_cpu() as u32;
+    match completion_cpu(
+        knobs.rq_affinity(),
+        submit_cpu,
+        here,
+        narf_lib::smp::is_online,
+    ) {
+        Some(cpu) => narf_scheduler::wake_on(waker, cpu),
+        None => waker.wake_by_ref(),
+    }
+}
+
+/// The waker a request with `rq_affinity` 0 or 2 is polled with: the
+/// device's completion lands here and wakes the submitter per
+/// [`completion_cpu`].
+struct CompletionWake {
+    waker: IrqSafeSpinLock<Option<Waker>>,
+    cpu: u32,
+    knobs: Arc<QueueKnobs>,
+}
+
+impl alloc::task::Wake for CompletionWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        let waker = self.waker.lock().clone();
+        if let Some(waker) = waker {
+            complete_wake(&waker, &self.knobs, self.cpu);
+        }
     }
 }
 
 // ── queued requests ──────────────────────────────────────────────
 
 /// The wakers of an entry's parts; also the waker its in-flight request is
-/// polled with, so the device's completion wakes every part.
+/// polled with, so the device's completion wakes every part (per the
+/// queue's `rq_affinity`, toward the CPU the request was submitted on).
 struct WakeList {
     wakers: IrqSafeSpinLock<Vec<Option<Waker>>>,
     epoch: AtomicU64,
+    /// The CPU the entry's request was submitted on (a merged submission
+    /// completes with the request it joined).
+    cpu: u32,
+    knobs: Arc<QueueKnobs>,
 }
 
 impl WakeList {
@@ -456,14 +550,26 @@ impl WakeList {
             w.wake_by_ref();
         }
     }
+
+    /// The device completed the request: wake every part per
+    /// `rq_affinity`.
+    fn complete(&self) {
+        if self.knobs.rq_affinity() == 1 {
+            return self.wake_all();
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        for w in self.wakers.lock().iter().flatten() {
+            complete_wake(w, &self.knobs, self.cpu);
+        }
+    }
 }
 
 impl alloc::task::Wake for WakeList {
     fn wake(self: Arc<Self>) {
-        self.wake_all();
+        self.complete();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.wake_all();
+        self.complete();
     }
 }
 
@@ -528,6 +634,8 @@ impl Entry {
             wake: Arc::new(WakeList {
                 wakers: IrqSafeSpinLock::new(Vec::new()),
                 epoch: AtomicU64::new(0),
+                cpu: narf_lib::percpu::current_cpu() as u32,
+                knobs: path.knobs.clone(),
             }),
         })
     }
@@ -1152,7 +1260,8 @@ impl Path<'_> {
         let merges = knobs.nomerges() != 2;
         let task = narf_scheduler::current_task_id().raw();
         let nr_hw = knobs.nr_hw_queues() as usize;
-        let hctx = narf_lib::percpu::current_cpu() % nr_hw;
+        let cpu = narf_lib::percpu::current_cpu();
+        let hctx = cpu % nr_hw;
         let mut st = stage.st.lock();
         if st.hctx.len() < nr_hw {
             st.hctx.resize_with(nr_hw, Hctx::default);
@@ -1218,9 +1327,11 @@ impl Path<'_> {
             };
             let (owner, op, bytes) = charge.into_parts();
             let io = self.accounting.start_request(op, bytes, owner);
-            return Box::pin(InflightFuture(Inflight::start(
-                self.inner, req, tag, io, knobs,
-            )));
+            return Box::pin(InflightFuture {
+                inflight: Inflight::start(self.inner, req, tag, io, knobs),
+                cpu: cpu as u32,
+                wake: None,
+            });
         }
         // 4. Wait for a tag.
         let entry = Entry::new(self, hctx, req, charge);

@@ -602,10 +602,13 @@ submission future observes its completion or is dropped. Tags are numbered
 per hardware queue, lowest free first (`rq->tag`); `hctx_tags()` reports
 which are in use for blk-mq debugfs (filesystem §3).
 
-`rq_affinity` is stored and reported only: a NARF completion finishes in
-the submitting task on whatever CPU the executor runs it (Linux
-`rq_affinity = 1`); 0 and 2 need executor wake placement. The I/O
-scheduler stays `none`.
+A request remembers its submitting CPU (`rq->mq_ctx->cpu`; a merged
+submission takes the request's). A NARF completion finishes in the
+submitting task, so `rq_affinity` picks the CPU the completion's wake runs
+that task on (`dispatch::completion_cpu`, after `blk_mq_complete_need_ipi`):
+2 the submitting CPU while it is online, 0 the CPU the completion fired on,
+both through `narf_scheduler::wake_on`; 1 (the default) is the executor's
+ordinary wake placement. The I/O scheduler stays `none`.
 
 ## 4. Invariants & safety properties
 

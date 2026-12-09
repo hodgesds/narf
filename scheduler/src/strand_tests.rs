@@ -2480,3 +2480,76 @@ fn smoke_scheduler_idle_balance_tunables() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/tunables", smoke_scheduler_idle_balance_tunables);
+
+/// `wake_on` (block `rq_affinity` 0 / 2): the woken task runs on the CPU
+/// asked for, moved at its next runnable enqueue — here the activation of
+/// its staged wake — not inside the wake. A task whose affinity forbids
+/// that CPU, or a CPU that is not online, keeps its own; the request is
+/// consumed either way.
+fn smoke_scheduler_wake_on_moves_wakee() -> TestResult {
+    reset_probes();
+    let me = narf_lib::percpu::current_cpu();
+    let aps = live_aps();
+    let Some(ap) = (0..MAX_CPUS).find(|cpu| aps & (1u64 << cpu) != 0) else {
+        return TestResult::Skip("needs a second CPU that really came up");
+    };
+    let offline = (1..MAX_CPUS)
+        .rev()
+        .find(|cpu| !narf_lib::smp::is_online(*cpu as u32));
+    let pinned = Affinity::pinned(CpuId(me as u32));
+    let (Some((_, moved_cell)), Some((_, pinned_cell))) = (
+        park_probe_on(0, 1, me, None),
+        park_probe_on(1, 1, me, Some(pinned)),
+    ) else {
+        reset_probes();
+        return TestResult::Fail("could not park the probes on this CPU");
+    };
+    let parked_offline = match offline {
+        Some(_) => park_probe_on(2, 1, me, None).map(|(_, cell)| cell),
+        None => None,
+    };
+    let (Some(w0), Some(w1)) = (take_waker(0), take_waker(1)) else {
+        reset_probes();
+        return TestResult::Fail("the probes published no waker");
+    };
+    crate::wake_on(&w0, ap as u32);
+    crate::wake_on(&w1, ap as u32);
+    let w2 = parked_offline.as_ref().and_then(|_| take_waker(2));
+    if let (Some(w), Some(cpu)) = (w2.as_ref(), offline) {
+        crate::wake_on(w, cpu as u32);
+    }
+    // This CPU activates the staged wakes; the movable one goes to the AP.
+    let ran = wait_for(WAKE_BOUND_NS, || {
+        crate::poll_one_round();
+        polls(0) == 2 && polls(1) == 2 && (w2.is_none() || polls(2) == 2)
+    });
+    let moved_to = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    let pinned_on = PROBE_LAST_CPU[1].load(Ordering::Acquire);
+    let offline_on = PROBE_LAST_CPU[2].load(Ordering::Acquire);
+    let consumed = [
+        Some(&moved_cell),
+        Some(&pinned_cell),
+        parked_offline.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|cell| cell.wake_cpu.load(Ordering::Acquire) == crate::NO_WAKE_CPU);
+    reset_probes();
+    if !ran {
+        return TestResult::Fail("a task woken with wake_on did not run");
+    }
+    if moved_to != ap {
+        return TestResult::Fail("wake_on did not run the task on the CPU asked for");
+    }
+    if pinned_on != me {
+        return TestResult::Fail("wake_on moved a task its affinity pins");
+    }
+    if w2.is_some() && offline_on != me {
+        return TestResult::Fail("wake_on moved a task to an offline CPU");
+    }
+    if !consumed {
+        return TestResult::Fail("a wake_on request outlived the enqueue it was for");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/wake_on", smoke_scheduler_wake_on_moves_wakee);

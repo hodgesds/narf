@@ -274,10 +274,10 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
     );
 
     // rq_affinity: `queue_rq_affinity_store`; values other than 0–2 are
-    // accepted and ignored. LINUX-GAP: a NARF completion always finishes
-    // in the submitting task, on the CPU the executor runs it on — the
-    // `rq_affinity=1` behaviour; 0 (finish where the interrupt lands) and
-    // 2 (force the submitting CPU) would need executor wake placement.
+    // accepted and ignored. A NARF completion finishes in the submitting
+    // task, so the CPU its wake runs the task on is the completion CPU:
+    // 2 the submitting CPU, 0 the CPU the completion fired on, 1 the
+    // executor's wake placement (narf_block::dispatch).
     knob_attr(
         queue,
         "rq_affinity",
