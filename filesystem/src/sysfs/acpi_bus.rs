@@ -180,6 +180,12 @@ pub fn acpi_primary_physical_node(handle: &str) -> Option<Arc<Kobject>> {
     primary_in(&GLOBAL, handle)
 }
 
+/// `ACPI_COMPANION(dev)`: the namespace object of the ACPI device `dev`
+/// is bound to by [`acpi_bind_one`], if any.
+pub fn acpi_companion(dev: &Kobject) -> Option<String> {
+    companion_in(&GLOBAL, dev)
+}
+
 /// The directory of the ACPI device of `handle`.
 pub fn acpi_device_kobj(handle: &str) -> Option<Arc<Kobject>> {
     let guard = GLOBAL.lock();
@@ -543,6 +549,16 @@ pub(super) fn unbind_in(slot: &Slot, dev: &Kobject) {
         acpi_node.remove_symlink(&link);
         dev.remove_symlink("firmware_node");
     }
+}
+
+pub(super) fn companion_in(slot: &Slot, dev: &Kobject) -> Option<String> {
+    let guard = slot.lock();
+    let reg = guard.as_ref()?;
+    let idx = reg
+        .physical
+        .iter()
+        .position(|list| list.iter().any(|pn| same(&pn.dev, dev)))?;
+    reg.devices.get(idx)?.handle.clone()
 }
 
 pub(super) fn primary_in(slot: &Slot, handle: &str) -> Option<Arc<Kobject>> {

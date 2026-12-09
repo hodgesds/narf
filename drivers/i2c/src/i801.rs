@@ -125,6 +125,8 @@ pub struct I801Smbus {
     adapter_name: String,
     /// `/sys/devices/` path of the PCI function.
     parent: Option<String>,
+    /// The PCI function's ACPI companion (`acpi_use_parent_companion`).
+    companion: Option<String>,
     mmio: MmioRegion,
     bus: AsyncMutex<()>,
     pub(crate) enabled: AtomicBool,
@@ -136,6 +138,7 @@ impl I801Smbus {
             adapter_name: name.clone(),
             name,
             parent: None,
+            companion: None,
             mmio,
             bus: AsyncMutex::new(()),
             enabled: AtomicBool::new(true),
@@ -340,6 +343,10 @@ impl I2cBus for I801Smbus {
     fn sysfs_parent(&self) -> Option<String> {
         self.parent.clone()
     }
+
+    fn acpi_companion(&self) -> Option<String> {
+        self.companion.clone()
+    }
 }
 
 /// `pci_name` and the root-bus `/sys/devices/` path of a PCI function.
@@ -379,6 +386,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // LINUX-GAP: the IDF variant ("SMBus I801 IDF adapter") is not
         // probed; NARF binds the main function only.
         smbus.adapter_name = format!("SMBus I801 adapter at {slot}");
+        // i801_probe: `adapter.dev.parent = &dev->dev`, then
+        // acpi_use_parent_companion.
+        smbus.companion = crate::adapter_parent::pci_function_companion(&path);
         smbus.parent = Some(path);
     }
     let driver = Arc::new(smbus);

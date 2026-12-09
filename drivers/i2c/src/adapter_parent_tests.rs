@@ -4,12 +4,14 @@
 // (i2c_register_adapter), drivers/i2c/i2c-dev.c (i2cdev_attach_adapter),
 // drivers/i2c/busses/i2c-designware-common.c (i2c_dw_probe),
 // drivers/acpi/glue.c (acpi_device_notify, acpi_bind_one),
-// fs/kernfs/symlink.c (kernfs_get_target_path).
+// fs/kernfs/symlink.c (kernfs_get_target_path), include/linux/acpi.h
+// (acpi_preset_companion), drivers/acpi/glue.c (acpi_find_child_device).
 // Linux kernel credits: see LICENSES.md.
 
 //! An adapter with a parent sits below it and every link follows it; an
 //! adapter with an ACPI companion is bound to it; a DesignWare
-//! controller's parent is its platform device. Devices the ACPI scan
+//! controller's parent is its platform device; an SMBus adapter's
+//! companion comes from its PCI function's. Devices the ACPI scan
 //! published with no physical node stand in for the controllers.
 
 use alloc::boxed::Box;
@@ -304,3 +306,108 @@ fn smoke_i2c_designware_parent() -> TestResult {
     result(r)
 }
 kernel_test_in!("drivers-i2c/adapter_parent", smoke_i2c_designware_parent);
+
+/// `ACPI_COMPANION(&pci_dev->dev)`: the object a PCI function was bound to
+/// (its `firmware_node`), none without one; a stand-in bound and unbound.
+fn smoke_i2c_pci_function_companion() -> TestResult {
+    let r = (|| {
+        check(
+            pci_function_companion("pci0000:00/narf-none").is_none(),
+            "an unpublished function has a companion",
+        )?;
+        for device in narf_bus::snapshot() {
+            let narf_bus::BusKind::Pcie { addr, .. } = device.kind else {
+                continue;
+            };
+            let path = crate::i801::pci_names(addr).1;
+            let Some(node) = devices_node(&path) else {
+                continue;
+            };
+            let link = node.get_symlink("firmware_node");
+            let ok = match pci_function_companion(&path) {
+                Some(h) => acpi_device_kobj(&h).is_some_and(|adev| {
+                    link.as_deref().is_some_and(|l| {
+                        l.ends_with(adev.path().trim_start_matches("/sys/devices/"))
+                    })
+                }),
+                None => link.is_none(),
+            };
+            check(ok, "companion differs from the function's firmware_node")?;
+        }
+        Ok(())
+    })();
+    if r.is_err() {
+        return result(r);
+    }
+    let Some((_, handle)) = free_acpi_devices().into_iter().next() else {
+        return TestResult::Pass;
+    };
+    let devices = get_or_create_child(&get_root(), "devices");
+    let fake = get_or_create_child(&devices, "narf-smbus-fn");
+    let r = (|| {
+        check(
+            pci_function_companion("narf-smbus-fn").is_none(),
+            "unbound stand-in has a companion",
+        )?;
+        check(acpi_bind_one(&fake, &handle).is_ok(), "bind stand-in")?;
+        check(
+            pci_function_companion("narf-smbus-fn").as_deref() == Some(handle.as_str()),
+            "companion of the bound stand-in",
+        )?;
+        acpi_unbind_one(&fake);
+        check(
+            pci_function_companion("narf-smbus-fn").is_none(),
+            "companion after unbind",
+        )?;
+        Ok(())
+    })();
+    acpi_unbind_one(&fake);
+    devices.remove_child("narf-smbus-fn");
+    result(r)
+}
+kernel_test_in!(
+    "drivers-i2c/adapter_parent",
+    smoke_i2c_pci_function_companion
+);
+
+/// `acpi_preset_companion`: the child with the port's `_ADR` (the only
+/// one with it), none under a missing parent or for an unused `_ADR`.
+fn smoke_i2c_preset_companion() -> TestResult {
+    let r = check(
+        preset_companion("\\_SB.NARF.NONE", 0).is_none(),
+        "a missing parent has a child",
+    );
+    if r.is_err() {
+        return result(r);
+    }
+    let Some(devices) = narf_aml::acpi_scan::scanned() else {
+        return TestResult::Pass;
+    };
+    let unique = devices.iter().find_map(|d| {
+        let (parent, adr) = (d.parent?, d.adr?);
+        let alone = devices
+            .iter()
+            .filter(|o| o.parent == Some(parent) && o.adr == Some(adr))
+            .count()
+            == 1;
+        let ph = devices[parent].handle.clone()?;
+        alone.then(|| (ph, adr, d.handle.clone()))
+    });
+    let Some((parent, adr, handle)) = unique else {
+        return TestResult::Pass;
+    };
+    result(
+        check(
+            preset_companion(&parent, adr) == handle,
+            "child with the port's _ADR",
+        )
+        .and_then(|()| {
+            check(
+                devices.iter().any(|o| o.adr == Some(u64::MAX))
+                    || preset_companion(&parent, u64::MAX).is_none(),
+                "child for an unused _ADR",
+            )
+        }),
+    )
+}
+kernel_test_in!("drivers-i2c/adapter_parent", smoke_i2c_preset_companion);

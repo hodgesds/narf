@@ -473,10 +473,15 @@ registration, and the register cache across suspend.
   (`dw_i2c_acpi_match` ids) or `intel-lpss` (`intel_lpss_acpi_ids`), else
   the ACPI device's existing physical node, else none (LINUX-GAP: no
   `i2c_designware.<id>` MFD cell under `intel-lpss`).
-  `I2cBus::acpi_companion()` names an adapter's ACPI node (the DesignWare
-  LPSS / FCH adapters; default `None`); the adapter directory is bound to
-  it (`firmware_node` / `physical_node`, `acpi_device_notify`) while
-  published. Registering such an adapter runs
+  `I2cBus::acpi_companion()` names an adapter's ACPI node (default
+  `None`): the DesignWare LPSS / FCH controller's node; for i801 the
+  companion of its PCI function (`acpi_use_parent_companion`,
+  `adapter_parent::pci_function_companion(path)`, the object the function
+  was bound to); for each piix4 port that companion's child with `_ADR`
+  `hw_port_nr` (main ports 0, 2; aux 1; `acpi_preset_companion`,
+  `adapter_parent::preset_companion(parent, addr)`). The adapter directory
+  is bound to it (`firmware_node` / `physical_node`, `acpi_device_notify`)
+  while published. Registering such an adapter runs
   `acpi::register_devices` (`i2c_acpi_register_devices`): every scanned
   `Device` that is present or functional, not `LNXVIDEO`, not in
   `ignore_serial_bus_ids`, and whose first resolvable non-zero

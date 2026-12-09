@@ -2723,7 +2723,8 @@ groups; a provider republishes it. Values are the recorded ones
 (LINUX-GAP: `status` does not re-run `_STA`; `real_power_state` is absent).
 `acpi_bind_one(dev, handle)` / `acpi_unbind_one(dev)` add / drop
 `firmware_node` and `physical_node[N]` (`glue.c`), `-EEXIST` for a second
-companion; `acpi_primary_physical_node(handle)` is
+companion; `acpi_companion(dev)` is `ACPI_COMPANION(dev)`, the object
+`dev` is bound to; `acpi_primary_physical_node(handle)` is
 `acpi_bus_get_primary_device`; `set_acpi_power_state_hook` supplies
 `power_state`; `acpi_device_modalias(handle)` is the recorded `acpi:`
 modalias a companion lends its physical device;

@@ -262,7 +262,7 @@ fn smoke_sysfs_acpi_device_attrs() -> TestResult {
 kernel_test_in!("filesystem/sysfs_acpi", smoke_sysfs_acpi_device_attrs);
 
 /// `acpi_bind_one` / `acpi_unbind_one`: link names, id reuse, `-EEXIST`,
-/// and the primary physical node.
+/// the primary physical node and `ACPI_COMPANION`.
 fn smoke_sysfs_acpi_bind_physical_nodes() -> TestResult {
     let slot: Slot = IrqSafeSpinLock::new(None);
     let root = Kobject::new_root("acpi-bind-test");
@@ -307,10 +307,16 @@ fn smoke_sysfs_acpi_bind_physical_nodes() -> TestResult {
             primary_in(&slot, "\\_SB.PCI0").is_some_and(|p| Arc::ptr_eq(&p, &host)),
             "primary physical node",
         )?;
+        check(
+            companion_in(&slot, &pdev).as_deref() == Some("\\_SB.PCI0")
+                && companion_in(&slot, &other).is_none(),
+            "ACPI_COMPANION of a bound / unbound device",
+        )?;
         unbind_in(&slot, &host);
         check(
             host.get_symlink("firmware_node").is_none()
-                && pci0.get_symlink("physical_node").is_none(),
+                && pci0.get_symlink("physical_node").is_none()
+                && companion_in(&slot, &host).is_none(),
             "unbind left a link",
         )?;
         check(

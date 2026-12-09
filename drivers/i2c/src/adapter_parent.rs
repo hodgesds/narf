@@ -4,7 +4,10 @@
 // (i2c_dw_probe: device_set_node, adap->dev.parent),
 // drivers/i2c/busses/i2c-designware-platdrv.c (dw_i2c_acpi_match),
 // drivers/mfd/intel-lpss-acpi.c (intel_lpss_acpi_ids),
-// drivers/acpi/acpi_platform.c (acpi_create_platform_device).
+// drivers/acpi/acpi_platform.c (acpi_create_platform_device),
+// drivers/i2c/busses/i2c-i801.c (i801_probe), drivers/i2c/busses/i2c-piix4.c
+// (piix4_add_adapter, piix4_add_adapters_sb800), include/linux/acpi.h
+// (acpi_use_parent_companion, acpi_preset_companion).
 // Linux kernel credits: see LICENSES.md.
 
 //! Where a bus driver puts its adapter: the parent device
@@ -16,11 +19,22 @@
 //! platform device (`acpi_create_platform_device`, named like its ACPI
 //! device), the platform driver binds it, and `i2c_dw_probe` adds the
 //! adapter under it. [`designware_parent`] is that device.
+//!
+//! The SMBus drivers ([`crate::i801`], [`crate::piix4`]) add their
+//! adapters under the PCI function and give them an ACPI companion taken
+//! from the function's: the function's own (`acpi_use_parent_companion`
+//! in `i801_probe`), or its child with the port's `_ADR`
+//! (`acpi_preset_companion` in `piix4_add_adapter`).
+//! [`pci_function_companion`] reads the companion the PCI function was
+//! bound to when sysfs added it; [`preset_companion`] finds the child.
 
 use alloc::string::String;
 use alloc::sync::Arc;
 
-use narf_filesystem::sysfs::acpi_bus::{acpi_platform_device, acpi_primary_physical_node};
+use narf_aml::acpi_scan;
+use narf_filesystem::sysfs::acpi_bus::{
+    acpi_companion, acpi_platform_device, acpi_primary_physical_node,
+};
 use narf_filesystem::sysfs::{get_root, Kobject};
 
 /// The device at `path` below `/sys/devices`, when it is published.
@@ -68,6 +82,24 @@ pub fn designware_parent(hid: &str, handle: &str) -> Option<String> {
         .and_then(|driver| acpi_platform_device(handle, driver))
         .or_else(|| acpi_primary_physical_node(handle))?;
     devices_relative(&node)
+}
+
+/// `ACPI_COMPANION(&pci_dev->dev)` of the PCI function at `path` below
+/// `/sys/devices`: the namespace object it is bound to, `None` when it has
+/// no companion or is not published.
+pub fn pci_function_companion(path: &str) -> Option<String> {
+    let node = devices_node(path)?;
+    acpi_companion(&node)
+}
+
+/// `acpi_preset_companion(dev, parent, addr)`: the child of the ACPI device
+/// of `parent` whose `_ADR` is `addr`, as `acpi_find_child_device(parent,
+/// addr, false)` picks it among several. Reads the recorded scan.
+pub fn preset_companion(parent: &str, addr: u64) -> Option<String> {
+    let devices = acpi_scan::scanned()?;
+    let parent = acpi_scan::find(&devices, parent)?;
+    let child = acpi_scan::find_child_device(&devices, parent, addr, false)?;
+    devices[child].handle.clone()
 }
 
 #[cfg(feature = "kernel-test")]
