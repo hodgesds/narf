@@ -290,6 +290,7 @@ impl Submitter for WaitRecorder {
         _: &'a VmState,
         _: &'a Submission,
         _: &'a Arc<crate::amdgpu_ctx::Health>,
+        _: &'a [Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         Box::pin(async { Err(FsError::Unsupported) })
     }
