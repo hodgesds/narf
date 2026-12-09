@@ -177,9 +177,11 @@ pub fn shutdowns() -> u64 {
 async fn run(shutdown: Shutdown) {
     let _ = sync_filesystem(&shutdown.fs).await;
     // Nothing writes back to a superblock that is gone: inodes a failed
-    // sync left dirty are let go rather than kept for a flusher.
+    // sync left dirty are let go rather than kept for a flusher. Wait for
+    // a flusher pass that is running to return first, so unmount does not
+    // return while a pass is still writing to the volume.
     if let Some(bdi) = shutdown.fs.bdi() {
-        bdi.unregister();
+        bdi.unregister_and_wait().await;
     }
     drop(shutdown);
     SHUTDOWNS.fetch_add(1, Ordering::AcqRel);

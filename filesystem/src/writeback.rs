@@ -58,11 +58,15 @@
 //!
 //! Order: `BackingDevInfo::list_lock` → `WbInode::i_lock` → the page cache's
 //! lock. `BackingDevInfo::work_lock` nests inside nothing: it is taken alone
-//! around queueing the flusher (Linux `wb->work_lock`). All are
-//! [`IrqSafeSpinLock`]s and none is held across an `.await` or while a
-//! filesystem callback runs. There is no lock shared
-//! between superblocks on the write path: dirtying a folio takes the page
-//! cache lock of its superblock, and the first dirtying of a clean inode
+//! around queueing the flusher (Linux `wb->work_lock`).
+//! `BackingDevInfo::pass_lock` nests outside them all: it is taken alone,
+//! before any other writeback lock, around a whole `wb_writeback` pass, and
+//! — unlike the spinlocks — it is held across `.await`s, because a pass
+//! awaits device I/O; it is an async [`Mutex`], never taken while another
+//! lock is held. The spinlocks are [`IrqSafeSpinLock`]s and none is held
+//! across an `.await` or while a filesystem callback runs. There is no lock
+//! shared between superblocks on the write path: dirtying a folio takes the
+//! page cache lock of its superblock, and the first dirtying of a clean inode
 //! takes that superblock's `list_lock`. The global registry ([`BDI_LIST`])
 //! is taken only by `sync(2)`, reclaim's flusher wake and (un)mount.
 //!
@@ -89,6 +93,7 @@ use core::sync::atomic::{
 };
 use core::task::{Context, Poll, Waker};
 
+use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
@@ -221,7 +226,9 @@ pub enum WbSyncMode {
     All,
 }
 
-/// `enum wb_reason`: why a flusher pass was asked for.
+/// `enum wb_reason`: why a flusher pass was asked for. `FsFreeSpace` and
+/// `ForkerThread` have no producer yet (a free-space callback, the
+/// flusher-thread spawn); they are Linux's variants, kept for parity.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum WbReason {
@@ -254,8 +261,6 @@ pub struct WritebackControl {
     /// Tag the dirty folios first and write only those, so a writer that
     /// keeps dirtying cannot livelock the pass.
     pub tagged_writepages: bool,
-    /// Called from memory reclaim.
-    pub for_reclaim: bool,
     /// Ignore the range: continue from where the last pass over this inode
     /// stopped (`mapping->writeback_index`).
     pub range_cyclic: bool,
@@ -276,7 +281,6 @@ impl WritebackControl {
             for_kupdate: false,
             for_background: false,
             tagged_writepages: false,
-            for_reclaim: false,
             range_cyclic: false,
             for_sync: false,
         }
@@ -733,6 +737,14 @@ pub struct BackingDevInfo {
     /// `wb->work_lock`: queueing the flusher against `unregister`, so
     /// nothing queues `dwork` once the device is no longer registered.
     work_lock: IrqSafeSpinLock<()>,
+    /// Serialises `wb_writeback` passes on this device: the flusher's pass,
+    /// `writeback_inodes_sb` and `sync_inodes_sb` never interleave. Linux
+    /// runs one `wb_writeback_work` at a time on the `wb` work list; without
+    /// this, a redirty during a flusher pass stamps the inode with the
+    /// current time, past a concurrent sync's cutoff, and the sync returns
+    /// with data dirtied before it began still unwritten. An async
+    /// [`Mutex`]: a pass awaits device I/O while holding it.
+    pass_lock: Mutex<()>,
     /// Whether `dwork` was ever queued, so an unused device is torn down
     /// without waiting for a flusher that never ran.
     dwork_used: AtomicBool,
@@ -815,6 +827,7 @@ impl BackingDevInfo {
             }),
             dwork: DelayedWork::new(WorkFn::Async(wb_workfn), false),
             work_lock: IrqSafeSpinLock::new(()),
+            pass_lock: Mutex::new(()),
             dwork_used: AtomicBool::new(false),
             stats: PerCpuCounters::new(),
             completions: dirty_throttle::FpropLocal::new(),
@@ -845,16 +858,17 @@ impl BackingDevInfo {
         bdi
     }
 
-    /// `bdi_unregister` → `wb_shutdown`: the superblock is going. Nothing is
-    /// queued on the flusher afterwards and inodes still listed are let go
-    /// (the unmount synced first; what is left belongs to a filesystem that
-    /// shut down on an error). Idempotent.
-    pub fn unregister(self: &Arc<Self>) {
+    /// Detach this device from the flusher: nothing is queued on it
+    /// afterwards and inodes still listed are let go (the unmount synced
+    /// first; what is left belongs to a filesystem that shut down on an
+    /// error). Returns whether this call did the detaching; a second call
+    /// does nothing. Idempotent.
+    fn detach(&self) -> bool {
         {
             // Make sure nobody queues the flusher from here on.
             let _work = self.work_lock.lock();
             if self.state.fetch_and(!WB_REGISTERED, Ordering::AcqRel) & WB_REGISTERED == 0 {
-                return;
+                return false;
             }
         }
         BDI_LIST.lock().retain(|bdi| !Arc::ptr_eq(bdi, self));
@@ -876,6 +890,19 @@ impl BackingDevInfo {
         };
         drop(pins);
         drop(orphans);
+        true
+    }
+
+    /// `bdi_unregister` → `wb_shutdown` for a caller that cannot wait (a
+    /// `Drop`): detach, disarm the flusher's timer, and keep this
+    /// allocation alive in a spawned task until a running pass has
+    /// returned. Unmount must not use this — it must await
+    /// [`Self::unregister_and_wait`] so it does not return while a pass is
+    /// still writing.
+    pub fn unregister(self: &Arc<Self>) {
+        if !self.detach() {
+            return;
+        }
         if self.dwork_used.load(Ordering::Acquire) {
             // Disarm the flusher's timer and take it off the queue now;
             // nothing re-arms it for an unregistered device.
@@ -888,6 +915,26 @@ impl BackingDevInfo {
                 let _ = workqueue::cancel_delayed_work_sync(&this.dwork).await;
             });
         }
+    }
+
+    /// `bdi_unregister` → `wb_shutdown` for the unmount path: detach, then
+    /// wait for a flusher pass that is running to return before the caller
+    /// drops the superblock (Linux `wb_shutdown` waits for the work the
+    /// same way). The caller holds this `Arc` across the wait, so the
+    /// allocation cannot go away under the running pass; taking the pass
+    /// lock last also waits out a pass driven directly (a test's
+    /// `__flusher_pass`), which the workqueue cancel cannot see.
+    pub async fn unregister_and_wait(self: &Arc<Self>) {
+        if !self.detach() {
+            return;
+        }
+        if self.dwork_used.load(Ordering::Acquire) {
+            // Disarm the flusher's timer and take it off the queue now;
+            // nothing re-arms it for an unregistered device.
+            let _ = workqueue::cancel_delayed_work(&self.dwork);
+            let _ = workqueue::cancel_delayed_work_sync(&self.dwork).await;
+        }
+        let _pass = self.pass_lock.lock().await;
     }
 
     pub fn name(&self) -> &str {
@@ -1315,6 +1362,14 @@ impl Drop for RedirtyInode<'_> {
     }
 }
 
+/// How often an integrity pass retries `->writepages` on `OutOfMemory`
+/// before giving up: 50 retries, one `HZ/50` sleep each (one second at
+/// `HZ = 1000`). Each retry re-tags the folios dirty at the time, so an
+/// unbounded retry could keep picking up dirties that arrived after the
+/// sync started and never return under sustained OOM plus a sustained
+/// writer.
+pub(crate) const MAX_OOM_RETRIES: u32 = 50;
+
 /// `do_writepages`.
 async fn do_writepages(
     inode: &Arc<WbInode>,
@@ -1326,9 +1381,18 @@ async fn do_writepages(
     }
     let wb = &inode.bdi;
     dirty_throttle::wb_bandwidth_estimate_start(wb);
+    let mut retries = 0;
     let result = loop {
         let result = ops.writepages(wbc).await;
         if result != Err(FsError::OutOfMemory) || wbc.sync_mode != WbSyncMode::All {
+            break result;
+        }
+        retries += 1;
+        if retries > MAX_OOM_RETRIES {
+            // Sustained OOM, not a transient allocation failure: record it
+            // so the sync that waited reports it instead of returning
+            // success with the data still dirty.
+            inode.set_error(FsError::OutOfMemory);
             break result;
         }
         // Integrity writeback cannot give up on a transient allocation
@@ -1471,7 +1535,6 @@ async fn writeback_sb_inodes(wb: &Arc<BackingDevInfo>, work: &mut WbWork) -> i64
         for_background: work.for_background,
         for_sync: work.for_sync,
         range_cyclic: work.range_cyclic,
-        for_reclaim: false,
     };
     let start_time = jiffies();
     let mut total_wrote: i64 = 0;
@@ -1619,11 +1682,13 @@ async fn wb_writeback(wb: &Arc<BackingDevInfo>, work: &mut WbWork) -> i64 {
     nr_pages - work.nr_pages
 }
 
-/// `get_nr_dirty_pages`: the dirty pages plus the dirty inodes, so an inode
-/// dirty without a dirty page still gets a pass.
+/// `get_nr_dirty_pages`: this device's dirty pages plus its dirty inodes,
+/// so an inode dirty without a dirty page still gets a pass. Per-device
+/// (`WB_RECLAIMABLE`, the exact sum), not the global `NR_FILE_DIRTY`:
+/// another device's dirt must not stretch this pass's bound.
 fn get_nr_dirty_pages(wb: &BackingDevInfo) -> i64 {
     let inodes = wb.list_lock.lock().len() as u64;
-    global_node_page_state(NodeStat::FileDirty)
+    wb.stat_sum(WbStat::Reclaimable)
         .saturating_add(inodes)
         .min(i64::MAX as u64) as i64
 }
@@ -1701,6 +1766,13 @@ async fn wb_check_background_flush(wb: &Arc<BackingDevInfo>) -> i64 {
 
 /// `wb_do_writeback`: one flusher pass.
 async fn wb_do_writeback(wb: &Arc<BackingDevInfo>) -> i64 {
+    // One pass at a time on this device (Linux: one `wb_writeback_work` at
+    // a time on the `wb` work list). A sync pass in the caller and the
+    // flusher's pass must not interleave: a redirty during a flusher pass
+    // stamps the inode with the current time, past a concurrent sync's
+    // cutoff, and the sync would return with data dirtied before it began
+    // still unwritten.
+    let _pass = wb.pass_lock.lock().await;
     wb.state.fetch_or(WB_WRITEBACK_RUNNING, Ordering::AcqRel);
     let mut wrote = wb_check_start_all(wb).await;
     wrote = wrote.saturating_add(wb_check_old_data_flush(wb).await);
@@ -1771,12 +1843,18 @@ async fn wait_sb_inodes(wb: &BackingDevInfo) {
 }
 
 /// `writeback_inodes_sb`: start writeback of everything dirty on the
-/// superblock, without waiting for the I/O. The first, non-blocking half of
-/// Linux `sync_filesystem`.
+/// superblock, without waiting for the I/O to complete. The first half of
+/// Linux `sync_filesystem` — but unlike Linux, which queues the pass to
+/// the flusher, this runs the pass in the caller and awaits the submission
+/// of the writeback, so `sync_filesystem` effectively runs two passes back
+/// to back with `sync_inodes_sb` (which then waits for the I/O).
+/// Serialised against the flusher's pass and a sync pass by the per-device
+/// pass lock (see `wb_do_writeback`).
 pub async fn writeback_inodes_sb(wb: &Arc<BackingDevInfo>, _reason: WbReason) {
     if !wb.has_dirty_io() {
         return;
     }
+    let _pass = wb.pass_lock.lock().await;
     let mut work = WbWork {
         nr_pages: get_nr_dirty_pages(wb),
         sync_mode: WbSyncMode::None,
@@ -1796,8 +1874,12 @@ pub async fn writeback_inodes_sb(wb: &Arc<BackingDevInfo>, _reason: WbReason) {
 /// when it returns; what is dirtied meanwhile may not be.
 ///
 /// The pass runs in the caller rather than being queued to the flusher and
-/// waited for: the lists and `I_SYNC` already serialise it against a
-/// flusher pass, and `sync(2)` then needs no worker to make progress.
+/// waited for, so `sync(2)` needs no worker to make progress. It is
+/// serialised against the flusher's pass by the per-device pass lock
+/// (`BackingDevInfo::pass_lock`), not by the lists and `I_SYNC` alone:
+/// those let a flusher redirty stamp an inode past this sync's cutoff. The
+/// lock is released before waiting for in-flight writeback below: that wait
+/// is for folios, not for a pass.
 pub async fn sync_inodes_sb(wb: &Arc<BackingDevInfo>) {
     let mut work = WbWork {
         nr_pages: i64::MAX,
@@ -1808,7 +1890,10 @@ pub async fn sync_inodes_sb(wb: &Arc<BackingDevInfo>) {
         for_background: false,
         for_sync: true,
     };
-    wb_writeback(wb, &mut work).await;
+    {
+        let _pass = wb.pass_lock.lock().await;
+        wb_writeback(wb, &mut work).await;
+    }
     wait_sb_inodes(wb).await;
 }
 
@@ -1940,6 +2025,13 @@ pub async fn sync_file_range(
     end: u64,
     flags: u32,
 ) -> Result<(), FsError> {
+    // The syscall handler rejects unknown flags with EINVAL too; the
+    // library fn must not silently mask them for its other callers.
+    if flags & !(SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER)
+        != 0
+    {
+        return Err(FsError::InvalidData);
+    }
     if end < start {
         return Ok(());
     }

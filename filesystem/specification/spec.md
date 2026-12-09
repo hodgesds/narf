@@ -2188,9 +2188,9 @@ its executable (`mm->exe_file`).
 When the last reference goes the superblock is shut down: `sync_filesystem`
 (`syncfs` through the root; nothing for a superblock whose `sb_flags` say
 read-only, as Linux returns early for `sb_rdonly`), then
-`BackingDevInfo::unregister` on `FsInstance::bdi()` if the filesystem has a
-writeback context (`bdi_unregister`: the flusher stops and inodes a failed
-sync left dirty are let go, §3.7a), then the release of the mount's module
+`BackingDevInfo::unregister_and_wait` on `FsInstance::bdi()` if the filesystem has a
+writeback context (`bdi_unregister`: the flusher stops, a running pass is
+waited out, and inodes a failed sync left dirty are let go, §3.7a), then the release of the mount's module
 pins (`put_filesystem` after `kill_sb`). Errors are ignored,
 as `generic_shutdown_super` ignores them.
 
@@ -2464,7 +2464,8 @@ nothing below runs for it.
    `write_inode` if inode metadata is deferred).
 4. In `write`: copy into the folio, `mapping.mark_dirty(page)`, update the
    in-memory inode, and after dropping every filesystem lock
-   `balance_dirty_pages_ratelimited(&wb).await` once per folio dirtied.
+   `balance_dirty_pages_ratelimited(&wb).await` once per write run (ext2
+   throttles between 256-page runs, not per folio).
 5. `FileOps::fsync_range` = `filemap_write_and_wait_range(&wb, start, end)`
    then the filesystem's own metadata sync; `FileOps::sync_file_range` =
    `writeback::sync_file_range(&wb, start, end, flags)`; `syncfs` and
@@ -2472,9 +2473,11 @@ nothing below runs for it.
    `sync_inodes_sb(&bdi)`, then the filesystem's `sync_fs`, reporting
    `bdi.check_errors()`.
 6. The node's drop calls `wb.evict()`; the last unlink calls
-   `wb.clear_nlink()`; the superblock's teardown calls `bdi.unregister()`
-   (the VFS does so after the final `sync_filesystem` of a deactivated
-   superblock, §3.5.2).
+   `wb.clear_nlink()`; the superblock's teardown awaits
+   `bdi.unregister_and_wait()` (the VFS does so after the final
+   `sync_filesystem` of a deactivated superblock, §3.5.2), so unmount does
+   not return while a flusher pass is still writing. The sync
+   `bdi.unregister()` is only for a caller that cannot wait (a `Drop`).
 7. `mmap_fault` hands out `mapping.mmap_frame(&folio, self.mmap_backing_identity())`
    and does **not** mark the page dirty: the first store through the mapping
    does (write-notify below).
@@ -2494,7 +2497,6 @@ pub struct WritebackControl {
     pub for_kupdate: bool,
     pub for_background: bool,
     pub tagged_writepages: bool,
-    pub for_reclaim: bool,
     pub range_cyclic: bool,
     pub for_sync: bool,
 }
@@ -2535,6 +2537,7 @@ impl WbInode {
 impl BackingDevInfo {
     pub fn register(name: &str) -> Arc<Self>;
     pub fn unregister(self: &Arc<Self>);
+    pub async fn unregister_and_wait(self: &Arc<Self>);
     pub fn start_writeback(&self, reason: WbReason);  // wb_start_writeback
     pub fn start_background_writeback(&self);         // wb_start_background_writeback
     pub fn has_dirty_io(&self) -> bool;
@@ -2631,12 +2634,31 @@ fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
   under writeback, remembers the first error and continues. Under
   `WbSyncMode::None` it skips folios under writeback and stops at the first
   error or when `nr_to_write` is used up.
-- `writepages` is called with no writeback lock held and may run
-  concurrently with `write(2)`, a mapping fault and truncate on the same
-  inode. There are no stable pages: a `write(2)` may modify a folio that is
+- An `OutOfMemory` from `->writepages` in an integrity pass is retried at
+  most `MAX_OOM_RETRIES` times (50, one `HZ/50` sleep each) and then
+  recorded on the mapping and returned: each retry re-tags the folios
+  dirty at the time, so an unbounded retry could keep picking up dirties
+  that arrived after the sync started and never return.
+- `writepages` is called with no writeback spinlock held and may run
+  concurrently with `write(2)` and a mapping fault on the same inode.
+  There are no stable pages: a `write(2)` may modify a folio that is
   under writeback (it is then dirty again). A filesystem that checksums or
   compresses must snapshot the bytes it submits (`FileFolio::read`) or wait
-  with `FileMapping::wait_writeback_range`.
+  with `FileMapping::wait_writeback_range`. It must NOT run concurrently
+  with truncate, punch, collapse or insert over a folio under writeback:
+  freeing or reusing the blocks under such a folio while the device reads
+  them is the filesystem's exclusion to enforce (ext2 holds its per-folio
+  `inode_update_lock` across the whole writeback of that folio) — see the
+  exclusion bullet below.
+- Passes on one device are serialised: the flusher's pass,
+  `writeback_inodes_sb` and `sync_inodes_sb` never interleave
+  (`BackingDevInfo::pass_lock`, an async mutex held across a whole
+  `wb_writeback` pass — Linux runs one `wb_writeback_work` at a time on
+  the `wb` work list). A redirty during a flusher pass therefore cannot
+  stamp an inode past a concurrent sync's cutoff and hide data dirtied
+  before that sync from it. Single-inode writeback
+  (`filemap_fdatawrite*`, `write_inode_now`) runs outside any pass and is
+  mediated against passes by `I_SYNC` instead.
 - A path that removes folios whose blocks it then frees (truncate, hole
   punch, collapse) must exclude or wait for writeback of them first:
   `remove_range` drops a folio under writeback from the cache, and its
@@ -2713,7 +2735,10 @@ so no store is lost and a page written once is written back once.
 
 **Lock order.** `BackingDevInfo::list_lock` → `WbInode::i_lock` → the page
 cache lock; `BackingDevInfo::work_lock` (queueing the flusher against
-`unregister`, Linux `wb->work_lock`) is taken alone. All are
+`unregister`, Linux `wb->work_lock`) is taken alone.
+`BackingDevInfo::pass_lock` (an async `Mutex`, one writeback pass at a
+time per device) is taken alone and may be held across `.await`, never
+with any other writeback lock held. All the spinlocks are
 `IrqSafeSpinLock`s, never held across `.await` or a filesystem callback. Nothing on the write path is shared between
 superblocks: the bdi registry is taken only by `sync(2)`, reclaim's flusher
 wake and (un)mount. The mapped-folio registry lock is taken alone.
@@ -2722,7 +2747,9 @@ wake and (un)mount. The mapped-folio registry lock is taken alone.
 memcg dirty domains); no lazytime (`I_DIRTY_TIME`), `laptop_mode`,
 `strictlimit` or per-bdi `min_ratio`/`max_ratio`; writeback errors are
 `AS_EIO`/`AS_ENOSPC` flags, not an `errseq_t` per open file; integrity
-passes run in the caller instead of being queued to the flusher; a store
+passes run in the caller instead of being queued to the flusher; a cyclic
+`WritebackIter` walk runs to the end of the file and never wraps within a
+pass; a store
 through a mapping is not throttled in the fault and does not update mtime;
 the per-task throttle state is a fixed hashed table.
 

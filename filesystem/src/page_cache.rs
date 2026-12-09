@@ -2295,16 +2295,15 @@ impl FileMapping {
     /// `writeback_iter`: walk the dirty folios of this mapping that a
     /// `->writepages` call for `wbc` must write. See [`WritebackIter`].
     ///
-    /// # Panics
-    /// If the mapping has no host ([`Self::with_host`]).
+    /// A mapping without a host inode has no writeback state to walk, so
+    /// the iterator is empty — `->writepages` is only ever called on a
+    /// hosted mapping, and a caller that walks one without a host has a
+    /// bug (the filesystem forgot `with_host`), but it gets no folios
+    /// rather than a panic in the writeback path.
     pub fn writeback_iter(&self) -> WritebackIter<'_> {
-        let host = self
-            .host
-            .as_ref()
-            .expect("writeback of a file mapping without a host inode");
         WritebackIter {
             mapping: self,
-            host,
+            host: self.host.as_ref(),
             index: 0,
             end: 0,
             handed: None,
@@ -2506,7 +2505,7 @@ impl FileFolio {
 #[derive(Debug)]
 pub struct WritebackIter<'a> {
     mapping: &'a FileMapping,
-    host: &'a Arc<WbInode>,
+    host: Option<&'a Arc<WbInode>>,
     /// The next page to look at.
     index: u64,
     /// The last page of the walk, inclusive.
@@ -2543,6 +2542,11 @@ impl WritebackIter<'_> {
         if self.done {
             return None;
         }
+        // A mapping without a host inode has no writeback state to walk:
+        // the iterator is empty (see `FileMapping::writeback_iter`).
+        let Some(host) = self.host else {
+            return None;
+        };
         let cache = &self.mapping.cache;
         let (fs_id, inode) = (self.mapping.fs_id, self.mapping.inode);
         let integrity = wbc.sync_mode == WbSyncMode::All;
@@ -2558,7 +2562,7 @@ impl WritebackIter<'_> {
                     }
                 } else if error.is_err() || wbc.nr_to_write <= 0 {
                     if wbc.range_cyclic {
-                        self.host.set_writeback_index(head + pages as u64);
+                        host.set_writeback_index(head + pages as u64);
                     }
                     self.done = true;
                     return None;
@@ -2571,7 +2575,7 @@ impl WritebackIter<'_> {
                 // runs to the end of the file; it does not wrap, so a pass
                 // never waits on a folio it holds itself.
                 if wbc.range_cyclic {
-                    self.index = self.host.writeback_index();
+                    self.index = host.writeback_index();
                     self.end = u64::MAX;
                 } else {
                     self.index = wbc.range_start / PAGE_SIZE as u64;
@@ -2587,7 +2591,7 @@ impl WritebackIter<'_> {
             match cache.writeback_get(fs_id, inode, self.index, self.end, tagged, integrity) {
                 WritebackGet::Done => {
                     if wbc.range_cyclic {
-                        self.host.set_writeback_index(0);
+                        host.set_writeback_index(0);
                     }
                     *error = self.saved_err.map_or(Ok(()), Err);
                     self.done = true;

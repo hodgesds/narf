@@ -21,12 +21,12 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_time::timer::HZ;
+use narf_time::timer::{jiffies, HZ};
 
 use crate::page_cache::{self, FileFolio, FileMapping, PageCache, WritebackFolio, PAGE_SIZE};
 use crate::writeback::dirty_throttle::{self, balance_dirty_pages_ratelimited, KnobSnapshot};
@@ -42,6 +42,17 @@ const PAGE: u64 = PAGE_SIZE as u64;
 /// wait for a timer (a throttled dirtier).
 fn poll<F: Future>(fut: F) -> Option<F::Output> {
     let mut fut = core::pin::pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(value) => Some(value),
+        Poll::Pending => None,
+    }
+}
+
+/// Poll a future the test holds and drives in turn with another one — a
+/// flusher pass and a sync pass interleaved by hand, each polled again
+/// after the other has moved.
+fn poll_mut<F: Future>(fut: &mut core::pin::Pin<&mut F>) -> Option<F::Output> {
     let mut cx = Context::from_waker(Waker::noop());
     match fut.as_mut().poll(&mut cx) {
         Poll::Ready(value) => Some(value),
@@ -206,6 +217,169 @@ impl InodeWritebackOps for Node {
 
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
         self.disk.inode_writes.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// An inode whose `->writepages` the test drives by hand: stalled, then
+/// making no progress, then writing for real.
+struct GatedNode {
+    ino: u64,
+    mapping: FileMapping,
+    wb: Arc<WbInode>,
+    disk: Arc<Disk>,
+    /// 0 stalls `writepages`, 1 returns without writing, 2 writes, 3
+    /// stalls with a folio under writeback.
+    gate: AtomicU8,
+    /// A pass has entered `writepages` (for the unregister-wait test).
+    entered: AtomicBool,
+}
+
+impl GatedNode {
+    fn new(fx: &Fixture, ino: u64) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let ops: Weak<dyn InodeWritebackOps> = weak.clone();
+            let wb = WbInode::new(&fx.bdi, fx.cache.clone(), 0, ino, ops);
+            Self {
+                ino,
+                mapping: FileMapping::with_host(wb.clone()),
+                wb,
+                disk: fx.disk.clone(),
+                gate: AtomicU8::new(0),
+                entered: AtomicBool::new(false),
+            }
+        })
+    }
+
+    /// `write(2)` of `byte` at the start of `page`: into the page cache,
+    /// marked dirty, and nothing else.
+    fn write(&self, page: u64, byte: u8) -> bool {
+        let Some(folio) = self.folio(page) else {
+            return false;
+        };
+        folio.write(0, &[byte]);
+        self.mapping.mark_dirty(page)
+    }
+
+    /// The cached page `page`, a hole (zeros) when it was not resident.
+    fn folio(&self, page: u64) -> Option<FileFolio> {
+        poll(
+            self.mapping
+                .get_or_fill(page, |folio| async move { Ok(folio) }),
+        )?
+        .ok()
+    }
+}
+
+impl Drop for GatedNode {
+    fn drop(&mut self) {
+        self.wb.evict();
+    }
+}
+
+impl InodeWritebackOps for GatedNode {
+    fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.entered.store(true, Ordering::Release);
+            // Wait for the test to open the gate. Each poll re-checks the
+            // flag, so a manual re-poll resumes this future (the test
+            // drives both passes by hand with a no-op waker).
+            core::future::poll_fn(|_| {
+                if self.gate.load(Ordering::Acquire) == 0 {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            if self.gate.load(Ordering::Acquire) == 1 {
+                // No progress: the folio stays dirty and nothing reaches
+                // the disk — a filesystem whose folios were all busy.
+                return Ok(());
+            }
+            let mut iter = self.mapping.writeback_iter();
+            let mut error = Ok(());
+            while let Some(folio) = iter.next(wbc, &mut error).await {
+                if self.gate.load(Ordering::Acquire) == 3 {
+                    // Stall with the folio under writeback: the test
+                    // truncates the page away underneath the in-flight
+                    // write, which must still complete.
+                    core::future::poll_fn(|_| {
+                        if self.gate.load(Ordering::Acquire) == 3 {
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    })
+                    .await;
+                }
+                error = self.disk.write(self.ino, &folio);
+                folio.end(error);
+            }
+            error
+        })
+    }
+
+    fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
+        self.disk.inode_writes.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// An inode whose `->writepages` always fails with `OutOfMemory` and
+/// counts the calls, for the retry cap.
+struct OomNode {
+    mapping: FileMapping,
+    wb: Arc<WbInode>,
+    calls: AtomicU32,
+}
+
+impl OomNode {
+    fn new(fx: &Fixture, ino: u64) -> Arc<Self> {
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let ops: Weak<dyn InodeWritebackOps> = weak.clone();
+            let wb = WbInode::new(&fx.bdi, fx.cache.clone(), 0, ino, ops);
+            Self {
+                mapping: FileMapping::with_host(wb.clone()),
+                wb,
+                calls: AtomicU32::new(0),
+            }
+        })
+    }
+
+    /// The cached page `page`, a hole (zeros) when it was not resident.
+    fn folio(&self, page: u64) -> Option<FileFolio> {
+        poll(
+            self.mapping
+                .get_or_fill(page, |folio| async move { Ok(folio) }),
+        )?
+        .ok()
+    }
+
+    /// `write(2)` of `byte` at the start of `page`: into the page cache,
+    /// marked dirty, and nothing else.
+    fn write(&self, page: u64, byte: u8) -> bool {
+        let Some(folio) = self.folio(page) else {
+            return false;
+        };
+        folio.write(0, &[byte]);
+        self.mapping.mark_dirty(page)
+    }
+}
+
+impl Drop for OomNode {
+    fn drop(&mut self) {
+        self.wb.evict();
+    }
+}
+
+impl InodeWritebackOps for OomNode {
+    fn writepages<'a>(&'a self, _wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async { Err(FsError::OutOfMemory) })
+    }
+
+    fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -476,8 +650,7 @@ fn smoke_writeback_sync_writes_every_inode() -> TestResult {
         return TestResult::Fail("sync did not write every dirty page");
     }
     for (index, node) in nodes.iter().enumerate() {
-        if fx.disk.page(node.ino, 4) != Some(0xF0 + index as u8) || node.wb.state() & I_DIRTY != 0
-        {
+        if fx.disk.page(node.ino, 4) != Some(0xF0 + index as u8) || node.wb.state() & I_DIRTY != 0 {
             return TestResult::Fail("sync left an inode dirty");
         }
     }
@@ -495,6 +668,129 @@ fn smoke_writeback_sync_writes_every_inode() -> TestResult {
 kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_sync_writes_every_inode
+);
+
+/// A flusher pass and a sync pass on the same device never interleave:
+/// the flusher redirtying an inode (its `writepages` made no progress)
+/// must not stamp it past the sync's cutoff and hide data dirtied before
+/// the sync from that sync (Linux: one `wb_writeback_work` at a time on
+/// the `wb` work list). The stamp only happens when a newer inode sits on
+/// `b_dirty`, so the test dirties a second inode after the first.
+fn smoke_writeback_sync_does_not_miss_flusher_redirty() -> TestResult {
+    let fx = Fixture::new("wb-test-sync-redirty");
+    let gated = GatedNode::new(&fx, 1);
+    let plain = Node::new(&fx, 2);
+    if !fx.set_limits(1 << 19, 1 << 20)
+        || dirty_throttle::set_dirty_expire_interval(0).is_err()
+        || !gated.write(0, 0x71)
+    {
+        return TestResult::Fail("could not set up the dirty page");
+    }
+    // The periodic pass takes everything at once.
+    fx.bdi.__expire_periodic_timer();
+    // Spin until `jiffies` is past `mark + 1`: a stamp taken after this
+    // is strictly later than anything stamped at `mark`.
+    let advance = |mark: u64| -> bool {
+        let end = narf_time::monotonic_ns() + 5_000_000_000;
+        while jiffies() <= mark + 1 && narf_time::monotonic_ns() < end {
+            core::hint::spin_loop();
+        }
+        jiffies() > mark + 1
+    };
+    // Stall `writepages` and start the flusher's pass: it takes the gated
+    // inode and waits in `writepages`.
+    let mut flusher = core::pin::pin!(fx.bdi.__flusher_pass());
+    if poll_mut(&mut flusher).is_some() {
+        return TestResult::Fail("a stalled flusher pass completed");
+    }
+    // A second inode, dirtied strictly after the first, so it sits on
+    // `b_dirty` newer than the gated one when the flusher redirties it.
+    if !advance(jiffies()) || !plain.write(0, 0x72) {
+        return TestResult::Fail("could not set up the newer dirty inode");
+    }
+    // Start the sync pass. It must not run ahead of the flusher: its
+    // cutoff is taken now, before the flusher redirties anything.
+    let mut sync = core::pin::pin!(writeback::sync_inodes_sb(&fx.bdi));
+    if poll_mut(&mut sync).is_some() {
+        return TestResult::Fail("a sync pass completed while the flusher held the inode");
+    }
+    // Let the flusher's redirty land after the sync's cutoff.
+    if !advance(jiffies()) {
+        return TestResult::Fail("jiffies did not advance past the sync cutoff");
+    }
+    // The flusher's `writepages` makes no progress: it redirties the
+    // gated inode, stamped with the current time — past the sync's
+    // cutoff, because the plain inode on `b_dirty` is newer than it.
+    gated.gate.store(1, Ordering::Release);
+    if poll_mut(&mut flusher) != Some(0) {
+        return TestResult::Fail("the flusher pass did not finish with no progress");
+    }
+    if fx.disk.writes() != 0 {
+        return TestResult::Fail("the flusher wrote a page it made no progress on");
+    }
+    // Now let the sync's `writepages` write for real. Both inodes were
+    // dirty before the sync began, so the sync must write both.
+    gated.gate.store(2, Ordering::Release);
+    if poll_mut(&mut sync).is_none() {
+        return TestResult::Fail("sync of an idle device had to wait");
+    }
+    if fx.disk.writes() != 2 || fx.disk.page(1, 0) != Some(0x71) || fx.disk.page(2, 0) != Some(0x72)
+    {
+        return TestResult::Fail("sync missed data dirtied before it began");
+    }
+    if gated.wb.state() & I_DIRTY != 0 || plain.wb.state() & I_DIRTY != 0 {
+        return TestResult::Fail("sync left an inode dirty");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_sync_does_not_miss_flusher_redirty
+);
+
+/// Truncate under writeback: the filesystem must not free or reuse the
+/// blocks of a folio under writeback, and a page truncated away while its
+/// write is in flight is still written once — the write owns its bytes
+/// through the folio, the truncation only drops the cache slot.
+fn smoke_writeback_truncate_under_writeback_waits_out_the_write() -> TestResult {
+    let fx = Fixture::new("wb-test-truncate-wb");
+    let gated = GatedNode::new(&fx, 1);
+    if !gated.write(0, 0x71) {
+        return TestResult::Fail("could not set up the dirty page");
+    }
+    // Stall the flusher with the folio under writeback.
+    gated.gate.store(3, Ordering::Release);
+    let mut flusher = core::pin::pin!(fx.bdi.__flusher_pass());
+    if poll_mut(&mut flusher).is_some() {
+        return TestResult::Fail("a stalled flusher pass completed");
+    }
+    if !gated.wb.mapping_tagged_writeback() {
+        return TestResult::Fail("the flusher did not hand out the folio before stalling");
+    }
+    // Truncate the page away underneath the in-flight write.
+    if gated.mapping.remove_range(0, 1) != 1 {
+        return TestResult::Fail("truncate did not drop the page under writeback");
+    }
+    // Let the write finish: the byte still reaches the device, the page
+    // stays gone, and the writeback accounting balances.
+    gated.gate.store(2, Ordering::Release);
+    if poll_mut(&mut flusher).is_none() {
+        return TestResult::Fail("the flusher did not finish after the truncate");
+    }
+    if fx.disk.writes() != 1 || fx.disk.page(1, 0) != Some(0x71) {
+        return TestResult::Fail("the in-flight write did not reach the device");
+    }
+    if gated.mapping.drop_clean_range(0, 1) != 0 {
+        return TestResult::Fail("the truncated page is still in the cache");
+    }
+    if fx.bdi.stat_sum(WbStat::Writeback) != 0 || fx.bdi.stat_sum(WbStat::Reclaimable) != 0 {
+        return TestResult::Fail("writeback accounting leaked across the truncate");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_truncate_under_writeback_waits_out_the_write
 );
 
 /// Unmount: the dirty inode outlives its last user reference (writeback
@@ -545,6 +841,52 @@ fn smoke_writeback_unmount_persists_and_lets_go() -> TestResult {
 kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_unmount_persists_and_lets_go
+);
+
+/// Unmount waits for the flusher: `unregister_and_wait` stays pending
+/// while a pass is stalled inside `writepages` on the workqueue, and
+/// returns only after the pass has written the dirty page.
+fn smoke_writeback_unregister_waits_for_the_flusher() -> TestResult {
+    let fx = Fixture::new("wb-test-unregister-wait");
+    let gated = GatedNode::new(&fx, 1);
+    if !gated.write(0, 0x71) {
+        return TestResult::Fail("could not set up the dirty page");
+    }
+    // Stall the flusher's pass inside `writepages`, on the workqueue.
+    fx.bdi.start_writeback(WbReason::Sync);
+    let end = narf_time::monotonic_ns() + 5_000_000_000;
+    while !gated.entered.load(Ordering::Acquire) && narf_time::monotonic_ns() < end {
+        let _ = narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+    if !gated.entered.load(Ordering::Acquire) {
+        return TestResult::Fail("the flusher did not start on the workqueue");
+    }
+    // Unmount waits: the wait must stay pending while the pass is stalled.
+    let mut wait = core::pin::pin!(fx.bdi.unregister_and_wait());
+    if poll_mut(&mut wait).is_some() {
+        return TestResult::Fail("unmount returned while the flusher was still writing");
+    }
+    // Let the pass write for real, then the wait must finish.
+    gated.gate.store(2, Ordering::Release);
+    let end = narf_time::monotonic_ns() + 5_000_000_000;
+    while poll_mut(&mut wait).is_none() {
+        if narf_time::monotonic_ns() >= end {
+            return TestResult::Fail("unmount did not return after the flusher finished");
+        }
+        let _ = narf_scheduler::poll_one_round();
+    }
+    if fx.disk.writes() != 1 || fx.disk.page(1, 0) != Some(0x71) {
+        return TestResult::Fail("the waited-out pass did not write the dirty page");
+    }
+    if fx.bdi.__listed_inodes() != 0 || fx.bdi.has_dirty_io() {
+        return TestResult::Fail("unregister left inodes listed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_unregister_waits_for_the_flusher
 );
 
 /// Reclaim that cannot free enough wakes the flushers
@@ -701,15 +1043,13 @@ fn smoke_writeback_iter_honours_the_control() -> TestResult {
     }
     wbc.nr_to_write = 3;
     poll(writeback::filemap_fdatawrite_wbc(&node.wb, &mut wbc));
-    if fx.disk.writes() != 6 || fx.disk.page(1, 5) != Some(0x61) || fx.disk.page(1, 6).is_some()
-    {
+    if fx.disk.writes() != 6 || fx.disk.page(1, 5) != Some(0x61) || fx.disk.page(1, 6).is_some() {
         return TestResult::Fail("the cyclic pass did not resume where it stopped");
     }
     // A range pass writes only its range, whatever is dirty outside it.
     let mut wbc = WritebackControl::flush_range(7 * PAGE, 8 * PAGE - 1);
     poll(writeback::filemap_fdatawrite_wbc(&node.wb, &mut wbc));
-    if fx.disk.writes() != 7 || fx.disk.page(1, 7) != Some(0x61) || fx.disk.page(1, 6).is_some()
-    {
+    if fx.disk.writes() != 7 || fx.disk.page(1, 7) != Some(0x61) || fx.disk.page(1, 6).is_some() {
         return TestResult::Fail("a range pass wrote outside its range");
     }
     // A write that lands while the folio is under writeback is not lost.
@@ -783,6 +1123,45 @@ fn smoke_writeback_error_is_reported_once() -> TestResult {
 kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_error_is_reported_once
+);
+
+/// An integrity writeback that keeps hitting `OutOfMemory` gives up after
+/// a bounded number of retries instead of looping for ever, and the error
+/// is recorded on the mapping so the sync that waited reports it.
+fn smoke_writeback_oom_retries_are_capped() -> TestResult {
+    let fx = Fixture::new("wb-test-oom-cap");
+    let node = OomNode::new(&fx, 1);
+    if !node.write(0, 0x71) {
+        return TestResult::Fail("could not set up the dirty page");
+    }
+    let mut write = core::pin::pin!(writeback::write_inode_now(&node.wb, true));
+    let end = narf_time::monotonic_ns() + 10_000_000_000;
+    let result = loop {
+        if let Some(result) = poll_mut(&mut write) {
+            break result;
+        }
+        if narf_time::monotonic_ns() >= end {
+            return TestResult::Fail("an out-of-memory write did not give up");
+        }
+        let _ = narf_scheduler::poll_one_round();
+    };
+    if result != Err(FsError::OutOfMemory) {
+        return TestResult::Fail("an out-of-memory write did not report OutOfMemory");
+    }
+    if node.calls.load(Ordering::Acquire) != writeback::MAX_OOM_RETRIES + 1 {
+        return TestResult::Fail("an out-of-memory write was retried without a cap");
+    }
+    if node.wb.check_errors() != Err(FsError::OutOfMemory) {
+        return TestResult::Fail("the capped out-of-memory error was not recorded on the mapping");
+    }
+    if node.wb.check_errors() != Ok(()) {
+        return TestResult::Fail("the out-of-memory error was reported twice");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_oom_retries_are_capped
 );
 
 /// Writeback keeps a dirty linked inode's node, but not an unlinked one's:

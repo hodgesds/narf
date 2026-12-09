@@ -559,8 +559,7 @@ pub(crate) fn write(
     let bytes = core::mem::take(payload);
     let file = ops.clone();
     let op = async move {
-        let (result, bytes) =
-            crate::mapped_file::write_and_note(file.clone(), offset, bytes).await;
+        let (result, bytes) = crate::mapped_file::write_and_note(file.clone(), offset, bytes).await;
         let result = match result {
             Ok(written) if written != 0 && sync != WriteSync::None => {
                 let last = offset.saturating_add(written as u64 - 1);
