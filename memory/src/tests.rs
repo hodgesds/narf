@@ -1330,6 +1330,34 @@ kernel_test_in!(
     smoke_paging_local_range_unmap_batches_present_leaves
 );
 
+/// Two address spaces' page-table locks never share a cache line: each
+/// shard is line-aligned and a line long, so page faults in one process do
+/// not bounce the line another process's faults are taking.
+#[cfg(target_arch = "x86_64")]
+fn smoke_paging_pt_lock_shards_own_their_cache_lines() -> TestResult {
+    use crate::paging::pt_lock_for;
+    use crate::PhysAddr;
+
+    let address = |root: u64| core::ptr::from_ref(pt_lock_for(PhysAddr::new(root))) as usize;
+    let mut previous = address(0);
+    if previous & 63 != 0 {
+        return TestResult::Fail("a page-table lock shard is not cache-line aligned");
+    }
+    for page in 1..64u64 {
+        let shard = address(page << 12);
+        if shard & 63 != 0 || shard.abs_diff(previous) < 64 {
+            return TestResult::Fail("two page-table lock shards share a cache line");
+        }
+        previous = shard;
+    }
+    if address(64 << 12) != address(0) {
+        return TestResult::Fail("the shard index no longer wraps at the shard count");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("memory", smoke_paging_pt_lock_shards_own_their_cache_lines);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_paging_scatter_range_maps_present_and_skips_lazy() -> TestResult {
     #[cfg(feature = "kernel-test")]

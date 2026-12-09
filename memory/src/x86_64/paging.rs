@@ -1015,8 +1015,21 @@ use crate::VirtAddr;
 // broadcast free to collect its ACKs. `ensure_next_table` is the only nested
 // callee and never re-enters these functions, so the non-reentrant lock is safe.
 const PT_LOCK_SHARDS: usize = 64;
-static PT_LOCKS: [narf_lib::sync::IrqSafeSpinLock<()>; PT_LOCK_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(()) }; PT_LOCK_SHARDS];
+
+/// One page-table lock shard on a cache line of its own. Unpadded, the 64
+/// locks sat in a line or two, so every page fault and unmap wrote a line
+/// that the faults of every other address space on every other CPU were
+/// writing too: unrelated processes bounced it between cores without ever
+/// contending for a lock. Linux gives each mm its own `page_table_lock` and
+/// each page-table page its own split lock (`ptlock_ptr`,
+/// include/linux/mm.h), so two processes never share a lock's line.
+#[repr(align(64))]
+struct PtLockShard(narf_lib::sync::IrqSafeSpinLock<()>);
+
+const _: () = assert!(core::mem::size_of::<PtLockShard>() == 64);
+
+static PT_LOCKS: [PtLockShard; PT_LOCK_SHARDS] =
+    [const { PtLockShard(narf_lib::sync::IrqSafeSpinLock::new(())) }; PT_LOCK_SHARDS];
 #[cfg(feature = "kernel-test")]
 static RANGE_PT_WALKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1031,7 +1044,7 @@ pub fn __range_pt_walks_for_test() -> u64 {
 #[inline]
 pub(crate) fn pt_lock_for(pml4_phys: PhysAddr) -> &'static narf_lib::sync::IrqSafeSpinLock<()> {
     // Roots are page-aligned; index by the page number's low bits.
-    &PT_LOCKS[((pml4_phys.raw() >> 12) as usize) & (PT_LOCK_SHARDS - 1)]
+    &PT_LOCKS[((pml4_phys.raw() >> 12) as usize) & (PT_LOCK_SHARDS - 1)].0
 }
 
 /// Map one naturally aligned 2 MiB user page.
