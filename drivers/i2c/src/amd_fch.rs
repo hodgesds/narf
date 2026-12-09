@@ -201,6 +201,9 @@ pub struct AmdFchI2c<R = MmioDwRegs> {
     /// speed; `enable()` then programs the fixed default
     /// constants, exactly as before #772.
     bus_speed_hz: Option<u32>,
+    /// The adapter's parent below `/sys/devices` (`adap->dev.parent`),
+    /// set by probe from [`crate::adapter_parent::designware_parent`].
+    parent: Option<String>,
 }
 
 impl<R> core::fmt::Debug for AmdFchI2c<R> {
@@ -254,6 +257,7 @@ impl<R: DwRegs> AmdFchI2c<R> {
             enabled: AtomicBool::new(false),
             last_target: AtomicU8::new(0xff), // 0xff = sentinel "no cached target"
             bus_speed_hz: None,
+            parent: None,
         }
     }
 
@@ -268,6 +272,13 @@ impl<R: DwRegs> AmdFchI2c<R> {
     /// probe logging.
     pub fn bus_speed_hz(&self) -> Option<u32> {
         self.bus_speed_hz
+    }
+
+    /// Record the adapter's parent device, a path below `/sys/devices`
+    /// (`adap->dev.parent = dev->dev` in `i2c_dw_probe`). Probe calls
+    /// this before registering the adapter.
+    pub fn set_sysfs_parent(&mut self, parent: Option<String>) {
+        self.parent = parent;
     }
 
     #[inline]
@@ -548,6 +559,10 @@ impl<R: DwRegs> I2cBus for AmdFchI2c<R> {
         Some(self.name.clone())
     }
 
+    fn sysfs_parent(&self) -> Option<String> {
+        self.parent.clone()
+    }
+
     /// `i2c_dw_probe_master` leaves `adap->name` empty, so
     /// `i2c_dw_probe` names it "Synopsys DesignWare I2C adapter"; the
     /// registry key stays the ACPI path.
@@ -686,7 +701,7 @@ pub fn probe_all() -> usize {
                 node.path,
                 hid
             );
-            if probe_one(&node.path).is_some() {
+            if probe_one(hid, &node.path).is_some() {
                 count += 1;
             }
         }
@@ -702,7 +717,7 @@ pub fn probe_all() -> usize {
     count
 }
 
-fn probe_one(path: &str) -> Option<()> {
+fn probe_one(hid: &str, path: &str) -> Option<()> {
     use core::fmt::Write;
 
     // Select only this driver-owned ACPI device. Copy its own scalar Name
@@ -773,7 +788,6 @@ fn probe_one(path: &str) -> Option<()> {
     // declares a speed; enable() keeps its fixed defaults.
     driver.set_bus_speed_hz(crate::dw_speed::bus_speed_hz(path));
     let bus_speed = driver.bus_speed_hz();
-    let driver = Arc::new(driver);
 
     if let Err(e) = driver.probe_component_type() {
         let _ = writeln!(
@@ -795,6 +809,10 @@ fn probe_one(path: &str) -> Option<()> {
         return None;
     }
 
+    // i2c_dw_probe: `adap->dev.parent = dev->dev`, the controller's
+    // platform device.
+    driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
+    let driver = Arc::new(driver);
     let registered = crate::registry::register_unique(driver.clone());
     let _ = writeln!(
         narf_console::Writer,

@@ -317,8 +317,10 @@ fn smoke_i2c_acpi_register_devices() -> TestResult {
             "find_acpi_client",
         )?;
         check(
-            crate::i2c_dev::client_sysfs_path(c).as_deref()
-                == Some(format!("/sys/devices/i2c-{}/i2c-NRFT0001:00", adapter.nr()).as_str()),
+            crate::i2c_dev::client_sysfs_path(c).is_some_and(|p| {
+                crate::i2c_dev::adapter_sysfs_path(&adapter)
+                    .is_some_and(|a| p == format!("{a}/i2c-NRFT0001:00"))
+            }),
             "client directory",
         )?;
         Ok(())

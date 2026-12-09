@@ -28,6 +28,7 @@
 extern crate alloc;
 
 pub mod acpi;
+pub mod adapter_parent;
 pub mod amd_fch;
 pub mod client;
 pub mod dw;
@@ -172,8 +173,10 @@ pub trait I2cBus: Send + Sync + core::fmt::Debug {
 
     /// The namespace object of the adapter's ACPI companion
     /// (`ACPI_COMPANION_SET(&adap->dev, …)`), e.g. `\_SB.I2CA`. Registering
-    /// an adapter that has one creates a client for every ACPI device whose
-    /// `I2cSerialBus` names it ([`acpi::register_devices`]).
+    /// an adapter that has one binds its `i2c-<N>` directory to it
+    /// (`firmware_node` / `physical_node`) and creates a client for every
+    /// ACPI device whose `I2cSerialBus` names it
+    /// ([`acpi::register_devices`]).
     fn acpi_companion(&self) -> Option<alloc::string::String> {
         None
     }

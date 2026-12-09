@@ -464,9 +464,19 @@ registration, and the register cache across suspend.
   `/sys/class/i2c-dev/i2c-<N>` (`name`, `dev` = `89:<N>`, `uevent`) with
   `/sys/dev/char/89:<N>`, and `/dev/i2c-<N>` (char 89:N, 0600 root:root).
   Clients appear as `<N>-<addr %04x>` with `name`, `modalias`
-  (`i2c:<name>`) and `uevent` (`MODALIAS=`).
+  (`i2c:<name>`) and `uevent` (`MODALIAS=`). Links are relative as
+  `kernfs_get_target_path` makes them (the class device's `device` is
+  `../../../i2c-<N>`); `i2c_dev::adapter_sysfs_path(adapter)` is the
+  adapter's directory. The DesignWare LPSS / FCH adapters sit under the
+  controller's platform device, `adapter_parent::designware_parent(hid,
+  handle)`: `acpi_platform_device` bound to `i2c_designware`
+  (`dw_i2c_acpi_match` ids) or `intel-lpss` (`intel_lpss_acpi_ids`), else
+  the ACPI device's existing physical node, else none (LINUX-GAP: no
+  `i2c_designware.<id>` MFD cell under `intel-lpss`).
   `I2cBus::acpi_companion()` names an adapter's ACPI node (the DesignWare
-  LPSS / FCH adapters; default `None`). Registering such an adapter runs
+  LPSS / FCH adapters; default `None`); the adapter directory is bound to
+  it (`firmware_node` / `physical_node`, `acpi_device_notify`) while
+  published. Registering such an adapter runs
   `acpi::register_devices` (`i2c_acpi_register_devices`): every scanned
   `Device` that is present or functional, not `LNXVIDEO`, not in
   `ignore_serial_bus_ids`, and whose first resolvable non-zero

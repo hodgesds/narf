@@ -12,7 +12,9 @@
 //!   (or `/sys/devices/i2c-<N>` without a parent), with `name`,
 //!   `new_device`, `delete_device` (both 0200), an empty `uevent` and the
 //!   `subsystem` link, and `/sys/bus/i2c/devices/i2c-<N>` pointing at it
-//!   (`i2c_register_adapter`, `i2c_adapter_groups`);
+//!   (`i2c_register_adapter`, `i2c_adapter_groups`); an adapter with an
+//!   ACPI companion is bound to it (`firmware_node` / `physical_node`), as
+//!   `device_add` → `acpi_device_notify` binds it;
 //! - the i2c-dev class device `i2c-<N>/i2c-dev/i2c-<N>` with `name`, `dev`
 //!   (`89:<N>`), `uevent`, `subsystem` and `device`, reached through
 //!   `/sys/class/i2c-dev/i2c-<N>` and `/sys/dev/char/89:<N>`
@@ -178,23 +180,11 @@ fn bus_devices() -> Arc<Kobject> {
 /// `/sys/devices` itself otherwise (a parentless `device_add`).
 fn parent_dir(adapter: &I2cAdapter) -> Arc<Kobject> {
     let devices = sys_child(&["devices"]);
-    if let Some(path) = adapter.bus().sysfs_parent() {
-        let mut k = devices.clone();
-        let mut found = true;
-        for c in path.split('/').filter(|c| !c.is_empty()) {
-            match k.get_child(c) {
-                Some(next) => k = next,
-                None => {
-                    found = false;
-                    break;
-                }
-            }
-        }
-        if found {
-            return k;
-        }
-    }
-    devices
+    adapter
+        .bus()
+        .sysfs_parent()
+        .and_then(|path| crate::adapter_parent::devices_node(&path))
+        .unwrap_or(devices)
 }
 
 /// Create `/sys/class/i2c-dev` (`class_register(&i2c_dev_class)`) and the
@@ -217,6 +207,12 @@ pub fn attach_adapter(adapter: &Arc<I2cAdapter>) {
     let name = format!("i2c-{nr}");
     let dir = get_or_create_child(&parent_dir(adapter), &name);
     let path = dir.path();
+    // device_add → acpi_device_notify → acpi_bind_one(dev, NULL): the
+    // companion the bus driver set (`ACPI_COMPANION_SET`,
+    // `device_set_node`).
+    if let Some(handle) = adapter.bus().acpi_companion() {
+        let _ = narf_filesystem::sysfs::acpi_bus::acpi_bind_one(&dir, &handle);
+    }
 
     // i2c_adapter_groups: name, new_device, delete_device.
     let a = adapter.clone();
@@ -312,6 +308,8 @@ pub fn detach_adapter(adapter: &Arc<I2cAdapter>) {
     }
     sys_child(&["class", "i2c-dev"]).remove_symlink(&name);
     sys_child(&["dev", "char"]).remove_symlink(&format!("{I2C_MAJOR}:{}", adapter.nr()));
+    // device_del → acpi_device_notify_remove → acpi_unbind_one.
+    narf_filesystem::sysfs::acpi_bus::acpi_unbind_one(&entry.dir);
     bus_devices().remove_symlink(&name);
     kobject_emit_uevent(&entry.dir, UeventAction::Remove);
     parent_of(&entry.dir).map(|p| p.remove_child(&name));
@@ -343,6 +341,12 @@ fn published(adapter: &I2cAdapter) -> Option<Arc<Published>> {
 /// it is published: what a DRM connector's `ddc` link points at.
 pub fn adapter_kobject(adapter: &I2cAdapter) -> Option<Arc<Kobject>> {
     published(adapter).map(|p| p.dir.clone())
+}
+
+/// The sysfs path of `adapter`'s device (`/sys/devices/.../i2c-<N>`),
+/// `None` while it is not published.
+pub fn adapter_sysfs_path(adapter: &I2cAdapter) -> Option<String> {
+    published(adapter).map(|p| p.dir.path())
 }
 
 /// The `<nr>-<addr>` name of a client device (`i2c_dev_set_name`).
