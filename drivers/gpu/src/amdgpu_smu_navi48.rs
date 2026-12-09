@@ -612,6 +612,26 @@ impl<I: Io> Engine<I> {
         let raw = self.command(0x1f, clock << 16 | last).await?;
         crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)
     }
+    /// The `pp_dpm_*` level list for one `PPCLK_e` domain: the count from
+    /// `GetDpmFreqByIndex(0xff)`, then every level's frequency, lowest
+    /// first. Linux `amdgpu_get_pp_dpm_sclk` reads the same cached DPM
+    /// table; NARF walks PMFW on demand, as its hwmon reads do.
+    async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
+        let resume = self.begin_runtime()?;
+        let result = async {
+            let raw = self.command(0x1f, clock << 16 | 0xff).await?; // GetDpmFreqByIndex
+            let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)? + 1;
+            let mut levels = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let raw = self.command(0x1f, clock << 16 | index).await?;
+                levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
+            }
+            Ok(levels)
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result
+    }
     async fn read_pstates(
         &mut self,
         boot_gfx: Option<u32>,
@@ -936,6 +956,34 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
+    /// SetSoftMaxByFreq then SetSoftMinByFreq on one `PPCLK_e` domain,
+    /// with the same `SMU_V14_SOFT_FREQ_ROUND` on the maximum that
+    /// `set_gfx_level` applies (soft max is the bound plus one, capped).
+    /// A `pp_dpm_*` pin passes the same frequency for both bounds; unlike
+    /// the GFXCLK-only level path this reaches UCLK, SOCCLK and FCLK
+    /// too, so the caller owns the display-floor consequences (see
+    /// `amdgpu_pp_dpm`). The recorded GFXCLK level is untouched: a pin
+    /// is per-domain, not a level change.
+    async fn set_soft_range(
+        &mut self,
+        clock: u32,
+        min_mhz: u32,
+        max_mhz: u32,
+    ) -> Result<(), Error> {
+        let resume = self.begin_runtime()?;
+        let result = async {
+            if min_mhz == 0 || min_mhz > max_mhz || max_mhz > u32::from(u16::MAX) {
+                return Err(Error::Invalid);
+            }
+            let soft_max = (max_mhz + 1).min(0xffff);
+            self.command(0x1a, clock << 16 | soft_max).await?;
+            self.command(0x19, clock << 16 | min_mhz).await?;
+            Ok(())
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result
+    }
     /// Linux `smu_v14_0_deep_sleep_control(true)`: for every DS feature of
     /// the walk the board supports (its FeaturesToRun), in Linux's order,
     /// EnableSmuFeaturesLow/High of that bit, stopping at the first PMFW
@@ -1237,6 +1285,21 @@ impl Smu {
     /// protection are untouched; a clean rejection leaves the owner usable.
     pub async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
         self.engine.set_gfx_level(level).await
+    }
+    /// The `pp_dpm_*` level list for one `PPCLK_e` domain; see
+    /// [`Engine::dpm_levels`].
+    pub(crate) async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
+        self.engine.dpm_levels(clock).await
+    }
+    /// Pin one `PPCLK_e` domain's soft min/max; see
+    /// [`Engine::set_soft_range`].
+    pub async fn set_soft_range(
+        &mut self,
+        clock: u32,
+        min_mhz: u32,
+        max_mhz: u32,
+    ) -> Result<(), Error> {
+        self.engine.set_soft_range(clock, min_mhz, max_mhz).await
     }
     /// Set the AC PPT0 socket power limit (watts). The caller validates it
     /// against `Limits::{ppt_min_w, ppt_max_w}`; every protection keeps

@@ -340,6 +340,50 @@ kernel_test_in!(
     "drivers/gpu/navi48",
     rdna4_pstate_errors_and_cancellation_keep_native_mailbox_ownership
 );
+
+/// The `pp_dpm_*` level list is the count query plus one
+/// `GetDpmFreqByIndex` per level, lowest first.
+fn rdna4_dpm_levels_walk_the_full_table() -> TestResult {
+    let (_pool, mut e) = pstate_engine();
+    e.io.dpm_count = 3;
+    let before = e.io.commands.len();
+    assert_eq!(run(e.dpm_levels(0)), Ok(alloc::vec![3100, 3100, 3100]));
+    assert_eq!(
+        e.io.commands[before..],
+        [(0x1f, 0xff), (0x1f, 0), (0x1f, 1), (0x1f, 2),]
+    );
+    assert_eq!(e.state, State::DisplayPowerReady);
+    // A bad count fails before any level is published.
+    e.io.dpm_count = 0;
+    assert_eq!(run(e.dpm_levels(0)), Err(Error::Invalid));
+    assert_eq!(e.state, State::DisplayPowerReady);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/navi48", rdna4_dpm_levels_walk_the_full_table);
+
+/// A `pp_dpm_*` pin is SoftMax then SoftMin on that domain, with
+/// SMU14's `+1` rounding on the maximum that `set_gfx_level` applies;
+/// an empty or inverted range is refused before any message is sent.
+fn rdna4_set_soft_range_pins_one_domain_max_before_min() -> TestResult {
+    let (_pool, mut e) = pstate_engine();
+    let before = e.io.commands.len();
+    assert_eq!(run(e.set_soft_range(2, 1000, 1000)), Ok(()));
+    assert_eq!(
+        e.io.commands[before..],
+        [(0x1a, (2 << 16) | 1001), (0x19, (2 << 16) | 1000),]
+    );
+    assert_eq!(e.state, State::DisplayPowerReady);
+    let before = e.io.commands.len();
+    assert_eq!(run(e.set_soft_range(2, 0, 1000)), Err(Error::Invalid));
+    assert_eq!(run(e.set_soft_range(2, 1200, 1000)), Err(Error::Invalid));
+    assert_eq!(e.io.commands.len(), before);
+    assert_eq!(e.state, State::DisplayPowerReady);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48",
+    rdna4_set_soft_range_pins_one_domain_max_before_min
+);
 fn smu14_board_roundtrip_and_protection_policy() -> TestResult {
     let (pool, mut e) = fixture();
     if run(e.verify())

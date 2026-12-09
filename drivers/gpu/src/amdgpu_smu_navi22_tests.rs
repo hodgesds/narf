@@ -1252,6 +1252,61 @@ kernel_test_in!(
     "drivers/gpu/smu-navi22",
     rdna2_pstate_failures_do_not_publish_or_replay_pending_commands
 );
+
+/// The `pp_dpm_*` level list is the count query plus one
+/// `GetDpmFreqByIndex` per level, lowest first.
+fn rdna2_dpm_levels_walk_the_full_table() -> TestResult {
+    let (mut e, _pool) = powered_engine(0x413f00);
+    e.io.dpm_count = 3;
+    let before = e.io.writes.len();
+    assert_eq!(run(e.dpm_levels(0)), Ok(alloc::vec![2600, 2600, 2600]));
+    assert_eq!(
+        commands(&e.io.writes[before..]),
+        vec![
+            (DPM_FREQ_BY_INDEX, 0xff),
+            (DPM_FREQ_BY_INDEX, 0),
+            (DPM_FREQ_BY_INDEX, 1),
+            (DPM_FREQ_BY_INDEX, 2),
+        ]
+    );
+    assert_eq!(e.state, State::PowerReady);
+    // A bad count fails before any level is published.
+    e.io.dpm_count = 0;
+    assert_eq!(run(e.dpm_levels(0)), Err(Error::Invalid));
+    assert_eq!(e.state, State::PowerReady);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    rdna2_dpm_levels_walk_the_full_table
+);
+
+/// A `pp_dpm_*` pin is SoftMax then SoftMin on that domain, the order
+/// `set_gfx_level` uses; an empty or inverted range is refused before
+/// any message is sent.
+fn rdna2_set_soft_range_pins_one_domain_max_before_min() -> TestResult {
+    let (mut e, _pool) = powered_engine(0x413f00);
+    let before = e.io.writes.len();
+    assert_eq!(run(e.set_soft_range(2, 1000, 1000)), Ok(()));
+    assert_eq!(
+        commands(&e.io.writes[before..]),
+        vec![
+            (SET_SOFT_MAX_BY_FREQ, (2 << 16) | 1000),
+            (SET_SOFT_MIN_BY_FREQ, (2 << 16) | 1000),
+        ]
+    );
+    assert_eq!(e.state, State::PowerReady);
+    let before = e.io.writes.len();
+    assert_eq!(run(e.set_soft_range(2, 0, 1000)), Err(Error::Invalid));
+    assert_eq!(run(e.set_soft_range(2, 1200, 1000)), Err(Error::Invalid));
+    assert_eq!(e.io.writes.len(), before);
+    assert_eq!(e.state, State::PowerReady);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    rdna2_set_soft_range_pins_one_domain_max_before_min
+);
 fn commands(writes: &[(u32, u32)]) -> Vec<(u32, u32)> {
     // (message, argument) of each RESPONSE/ARGUMENT/MESSAGE publication.
     writes

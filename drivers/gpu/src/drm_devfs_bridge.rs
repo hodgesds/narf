@@ -2362,6 +2362,13 @@ impl AmdgpuCard {
                     .is_some_and(|d| d.id.vendor == self.vid && d.id.device == self.did)
                     && crate::amdgpu::is_navi48()))
     }
+    /// A Renoir/Rembrandt/Raphael/Phoenix/Strix APU, served by the APU
+    /// telemetry owner. RDNA2 APUs match the APU profile list;
+    /// Renoir/Phoenix/Strix match the family fallback.
+    fn apu(&self) -> bool {
+        crate::amdgpu_rdna2::apu_for_pci_id(self.vid, self.did).is_some()
+            || crate::amdgpu::family_for_pci_id(self.vid, self.did).is_some_and(|f| f.is_apu())
+    }
     pub fn new(
         card_name: String,
         vid: u16,
@@ -2379,6 +2386,20 @@ impl AmdgpuCard {
             vbios_ver,
         }
     }
+}
+
+/// A cached busy% is only a fallback while it is fresh: a stale value
+/// under load would mislead the measurement this file exists for.
+/// `metrics` is the last read's timestamp (monotonic ns) and its
+/// `AverageGfxActivity`.
+#[cfg(feature = "amdgpu")]
+pub(crate) fn fresh_busy(metrics: Option<(u64, u16)>) -> Option<u32> {
+    const MAX_AGE_NS: u64 = 5_000_000_000;
+    let (at, busy) = metrics?;
+    let now = narf_time::wall::monotonic_ns();
+    now.checked_sub(at)
+        .is_some_and(|age| age <= MAX_AGE_NS)
+        .then_some(u32::from(busy))
 }
 
 #[cfg(feature = "amdgpu")]
@@ -2404,9 +2425,50 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
     fn vbios_version(&self) -> Option<&str> {
         self.vbios_ver.as_deref()
     }
+    fn gpu_busy_available(&self) -> bool {
+        true
+    }
     fn gpu_busy_percent(&self) -> Option<u32> {
-        // Live measurement requires SMU telemetry — deferred.
-        Some(0)
+        // A live metrics read, as Linux's getter takes it: the cached
+        // snapshot only covers reads another reader already asked for,
+        // and a benchmark sampling this file is usually the only reader.
+        // A failed live read falls back to a fresh snapshot, never to a
+        // fabricated zero.
+        if self.rdna4() {
+            if let Ok(m) = narf_filesystem::wait_sync(crate::amdgpu_navi48_power::read_metrics()) {
+                return Some(u32::from(m.gfx_activity));
+            }
+            return fresh_busy(
+                crate::amdgpu_navi48_power::snapshot()
+                    .and_then(|s| s.metrics)
+                    .map(|(at, m)| (at, m.gfx_activity)),
+            );
+        }
+        if self.rdna2() {
+            if let Ok(crate::amdgpu_smu_navi22::Value::Metrics(m)) = narf_filesystem::wait_sync(
+                crate::amdgpu_navi22_power::read(crate::amdgpu_smu_navi22::Sensor::Metrics),
+            ) {
+                return Some(u32::from(m.gfx_activity));
+            }
+            return fresh_busy(
+                crate::amdgpu_navi22_power::snapshot()
+                    .and_then(|s| s.metrics)
+                    .map(|(at, m)| (at, m.gfx_activity)),
+            );
+        }
+        if self.apu() {
+            if let Ok(m) = narf_filesystem::wait_sync(crate::amdgpu_apu_platform::read_metrics()) {
+                return Some(u32::from(m.gfx_activity_percent()));
+            }
+            return fresh_busy(
+                crate::amdgpu_smu_apu_telemetry::snapshot()
+                    .and_then(|s| s.metrics)
+                    .map(|(at, m)| (at, m.gfx_activity_percent())),
+            );
+        }
+        // Navi31 has no runtime SMU owner yet (#2464, #2459): no live
+        // read and no metrics snapshot, so no measurement at all.
+        None
     }
     fn power_state(&self) -> &str {
         "D0"
@@ -2449,6 +2511,33 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             return Err(FsError::Unsupported);
         }
         crate::amdgpu_rdna2_power_controls::request_features(mask)
+    }
+    fn pp_dpm_names(&self) -> &'static [&'static str] {
+        if self.rdna2() || self.rdna4() {
+            &["pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk", "pp_dpm_socclk"]
+        } else {
+            &[]
+        }
+    }
+    fn pp_dpm(&self, name: &str) -> Result<String, FsError> {
+        use crate::amdgpu_pp_dpm::Clock;
+        let clock = Clock::parse(name).ok_or(FsError::InvalidData)?;
+        if self.rdna4() {
+            narf_filesystem::wait_sync(crate::amdgpu_navi48_power::pp_dpm(clock))
+        } else if self.rdna2() {
+            narf_filesystem::wait_sync(crate::amdgpu_navi22_power::pp_dpm(clock))
+        } else {
+            Err(FsError::Unsupported)
+        }
+    }
+    fn set_pp_dpm(&self, name: &str, text: &str) -> Result<(), FsError> {
+        if self.rdna4() {
+            crate::amdgpu_navi48_power::request_dpm_level(name, text)
+        } else if self.rdna2() {
+            crate::amdgpu_rdna2_power_controls::request_dpm_level(name, text)
+        } else {
+            Err(FsError::Unsupported)
+        }
     }
 }
 

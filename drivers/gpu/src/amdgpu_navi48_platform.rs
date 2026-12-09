@@ -459,7 +459,16 @@ pub async unsafe fn run() -> Result<boot::Report, boot::Error> {
     narf_scheduler::spawn(prove_queue_interrupts());
     idle::start();
     if let Some(seed) = boot.power_seed().await {
-        crate::amdgpu_navi48_power::start(seed);
+        let hwmon = crate::amdgpu_navi48_power::start(seed);
+        if !hwmon.is_empty() {
+            // The DRM sysfs projection may already exist or not yet;
+            // `link_hwmon` records the node either way so the later side
+            // completes the link. The probed discrete device is this GPU:
+            // the driver owns exactly one discrete controller.
+            if let Some(pci) = crate::amdgpu::pci_device() {
+                crate::drm_sysfs_bridge::link_hwmon(pci.id.vendor, pci.id.device, &hwmon);
+            }
+        }
     }
     register_submitter(
         boot,
@@ -2153,6 +2162,18 @@ pub(crate) async fn read_metrics_with<T>(
     };
     publish(metrics)
 }
+/// The `pp_dpm_*` level list for one `PPCLK_e` domain, serialized by the
+/// SMU lock alone: never the platform owner, as [`read_metrics_with`].
+/// `DeviceGone` when no SMU is installed.
+pub(crate) async fn dpm_levels(
+    clock: u32,
+) -> Result<alloc::vec::Vec<u32>, crate::amdgpu_smu_navi48::Error> {
+    let mut slot = crate::amdgpu_smu_navi48::lock().await;
+    match slot.as_mut() {
+        Some(smu) => smu.dpm_levels(clock).await,
+        None => Err(crate::amdgpu_smu_navi48::Error::DeviceGone),
+    }
+}
 /// hwmon `power1_cap`: the AC PPT0 limit in watts, within the board range.
 pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {
     let _rpm = crate::amdgpu_navi48_runtime_pm::access().await?;
@@ -2192,6 +2213,41 @@ async fn apply_gfx_level(
         .set_gfx_level(level)
         .await?;
     crate::amdgpu_navi48_power::applied_level(level);
+    Ok(())
+}
+
+/// Pin one `PPCLK_e` domain's soft min/max, as a `pp_dpm_*` store asks.
+/// Bounds are MHz. The recorded GFXCLK level is untouched: a pin is
+/// per-domain, not a level change.
+pub async fn set_soft_range(clock: u32, min_mhz: u32, max_mhz: u32) -> Result<(), boot::Error> {
+    apply_soft_range(clock, min_mhz, max_mhz, None).await
+}
+
+/// A queued sysfs write belongs to exactly the owner that admitted it.
+pub(crate) async fn set_soft_range_current(
+    clock: u32,
+    min_mhz: u32,
+    max_mhz: u32,
+    generation: u64,
+) -> Result<(), boot::Error> {
+    apply_soft_range(clock, min_mhz, max_mhz, Some(generation)).await
+}
+async fn apply_soft_range(
+    clock: u32,
+    min_mhz: u32,
+    max_mhz: u32,
+    generation: Option<u64>,
+) -> Result<(), boot::Error> {
+    let _rpm = crate::amdgpu_navi48_runtime_pm::access().await?;
+    let mut owner = OWNER.lock().await;
+    if generation.is_some_and(|g| !crate::amdgpu_navi48_power::level_owner_current(g)) {
+        return Err(boot::Error::Invalid);
+    }
+    owner
+        .as_mut()
+        .ok_or(boot::Error::Invalid)?
+        .set_soft_range(clock, min_mhz, max_mhz)
+        .await?;
     Ok(())
 }
 

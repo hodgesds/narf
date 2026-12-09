@@ -59,8 +59,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::{
-    class_register, get_or_create_child, get_root, kobject_add_attr, kobject_add_uevent_attr,
-    kobject_add_writable_attr, kobject_emit_uevent, Kobject,
+    class_register, get_or_create_child, get_root, kobject_add_attr,
+    kobject_add_fallible_writable_attr, kobject_add_uevent_attr, kobject_add_writable_attr,
+    kobject_emit_uevent, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
 
@@ -78,6 +79,69 @@ fn remember_card_node(idx: u32, kobj: &Arc<Kobject>) {
     let mut nodes = CARD_NODES.lock();
     nodes.retain(|(i, _)| *i != idx);
     nodes.push((idx, kobj.clone()));
+}
+
+/// PCI device nodes of populated DRM cards, keyed by PCI IDs, so a
+/// hwmon device published after the sysfs projection can still link
+/// itself under its card's `/sys/.../device/hwmon/` (Linux puts the
+/// hwmon class device there as a child of the PCI function).
+static DEVICE_NODES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u16, u16, Arc<Kobject>)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// hwmon node names published before the sysfs projection, keyed by
+/// PCI IDs: the populate side completes the link then.
+static HWMON_NAMES: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u16, u16, String)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+fn remember_device_node(vid: u16, did: u16, kobj: &Arc<Kobject>) {
+    let mut nodes = DEVICE_NODES.lock();
+    nodes.retain(|(v, d, _)| !(*v == vid && *d == did));
+    nodes.push((vid, did, kobj.clone()));
+}
+
+fn hwmon_published_for(vid: u16, did: u16) -> Option<String> {
+    HWMON_NAMES
+        .lock()
+        .iter()
+        .find(|(v, d, _)| *v == vid && *d == did)
+        .map(|(_, _, n)| n.clone())
+}
+
+fn add_hwmon_link(dev_kobj: &Arc<Kobject>, name: &str) {
+    // Linux: `/sys/.../<BDF>/hwmon/` holds one symlink per hwmon device,
+    // pointing at the class node. Four levels below /sys here
+    // (devices/pci…/<BDF>/hwmon), so four `..` reach the class dir.
+    let hwmon = get_or_create_child(dev_kobj, "hwmon");
+    hwmon.add_symlink(
+        String::from(name),
+        format!("../../../../class/hwmon/{name}"),
+    );
+}
+
+/// Record a published hwmon node for (`vid`, `did`) and link it under
+/// that card's PCI device node when the projection already exists.
+/// Either side may run first — boot publishes hwmon after the DRM card
+/// registers, but the Stage::Late projection order against boot is not
+/// fixed — so the link is completed by whichever runs second: this
+/// records the name for the populate side, and the populate side
+/// checks the record. Returns whether the link was added now.
+/// Idempotent: re-linking the same name replaces the same symlink.
+pub(crate) fn link_hwmon(vid: u16, did: u16, name: &str) -> bool {
+    {
+        let mut names = HWMON_NAMES.lock();
+        names.retain(|(v, d, _)| !(*v == vid && *d == did));
+        names.push((vid, did, String::from(name)));
+    }
+    let Some(dev) = DEVICE_NODES
+        .lock()
+        .iter()
+        .find(|(v, d, _)| *v == vid && *d == did)
+        .map(|(_, _, k)| k.clone())
+    else {
+        return false;
+    };
+    add_hwmon_link(&dev, name);
+    true
 }
 
 /// `drm_sysfs_connector_property_event`: a `change` uevent on card `card`'s
@@ -238,6 +302,28 @@ fn add_power_controls(kobj: &Kobject, card: &Arc<dyn crate::drm_registry::DrmCar
             "pp_power_profile_mode",
             move || show.power_profiles().unwrap_or_default(),
             move |data: &[u8]| store.set_power_profile(&utf8(data)?),
+        );
+    }
+}
+
+/// Linux `pp_dpm_*` on the PCI device node only: a failed live read is
+/// the reader's error, not an empty string, so the fallible helper is
+/// used for both directions.
+fn add_pp_dpm(kobj: &Kobject, card: &Arc<dyn crate::drm_registry::DrmCard>) {
+    let utf8 = |data: &[u8]| {
+        core::str::from_utf8(data)
+            .map(String::from)
+            .map_err(|_| narf_filesystem::FsError::InvalidData)
+    };
+    for name in card.pp_dpm_names() {
+        let name = *name;
+        let show = card.clone();
+        let store = card.clone();
+        kobject_add_fallible_writable_attr(
+            kobj,
+            name,
+            move || show.pp_dpm(name),
+            move |data: &[u8]| store.set_pp_dpm(name, &utf8(data)?),
         );
     }
 }
@@ -494,8 +580,18 @@ fn populate_card_node(
         let ver_owned = String::from(ver);
         kobject_add_attr(&kobj, "vbios_version", move || format!("{}\n", ver_owned));
     }
-    if let Some(pct) = card.gpu_busy_percent() {
-        kobject_add_attr(&kobj, "gpu_busy_percent", move || format!("{}\n", pct));
+    // `gpu_busy_percent` is read live on every open: the value at
+    // registration time is a boot-time zero (or no measurement at all),
+    // and freezing it would report a dead GPU under load. A card that
+    // can never measure it gets no file; a live read with no measurement
+    // yet reads empty, never a fake zero.
+    if card.gpu_busy_available() {
+        let show = card.clone();
+        kobject_add_attr(&kobj, "gpu_busy_percent", move || {
+            show.gpu_busy_percent()
+                .map(|pct| format!("{pct}\n"))
+                .unwrap_or_default()
+        });
     }
     {
         let ps = String::from(card.power_state());
@@ -505,6 +601,16 @@ fn populate_card_node(
     // Linux tools (`/sys/class/drm/card<N>/device/pp_features`) look.
     add_power_controls(&kobj, &card);
     add_power_controls(&dev_kobj, &card);
+    // `pp_dpm_*` live on the PCI device node only, as on Linux
+    // (`/sys/class/drm/card<N>/device/pp_dpm_sclk`); the card node never
+    // carries them.
+    add_pp_dpm(&dev_kobj, &card);
+    // Remember the PCI device node for the hwmon link, and complete a
+    // link whose hwmon node published before this projection.
+    remember_device_node(card.vendor_id(), card.device_id(), &dev_kobj);
+    if let Some(name) = hwmon_published_for(card.vendor_id(), card.device_id()) {
+        add_hwmon_link(&dev_kobj, &name);
+    }
     // amdgpu_vram_mgr's and amdgpu_gtt_mgr's mem_info_* on the PCI device,
     // read at each open of the attribute.
     #[cfg(feature = "amdgpu")]
@@ -1087,4 +1193,203 @@ pub mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/gpu/drm_sysfs", smoke_drm_connector_property_event);
+
+    /// A fake amdgpu card with live diagnostics: busy% advances on every
+    /// read (proving the attribute is not frozen at registration) and
+    /// `pp_dpm_*` files with canned levels.
+    #[derive(Debug)]
+    struct DiagFixture {
+        did: u16,
+        busy: core::sync::atomic::AtomicU32,
+    }
+    impl crate::drm_registry::DrmCard for DiagFixture {
+        fn name(&self) -> &str {
+            "diag-fixture"
+        }
+        fn driver(&self) -> &str {
+            "amdgpu"
+        }
+        fn vendor_id(&self) -> u16 {
+            0xf00d
+        }
+        fn device_id(&self) -> u16 {
+            self.did
+        }
+        fn subsystem_vendor(&self) -> u16 {
+            0
+        }
+        fn subsystem_device(&self) -> u16 {
+            0
+        }
+        fn vbios_version(&self) -> Option<&str> {
+            None
+        }
+        fn gpu_busy_available(&self) -> bool {
+            true
+        }
+        fn gpu_busy_percent(&self) -> Option<u32> {
+            Some(
+                self.busy
+                    .fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+            )
+        }
+        fn power_state(&self) -> &str {
+            "D0"
+        }
+        fn pp_dpm_names(&self) -> &'static [&'static str] {
+            &["pp_dpm_sclk", "pp_dpm_mclk", "pp_dpm_fclk", "pp_dpm_socclk"]
+        }
+        fn pp_dpm(&self, name: &str) -> Result<String, narf_filesystem::FsError> {
+            match name {
+                "pp_dpm_sclk" => Ok(String::from("0: 500Mhz \n1: 1000Mhz *\n")),
+                "pp_dpm_mclk" => Ok(String::from("0: 96Mhz \n1: 1000Mhz *\n")),
+                "pp_dpm_fclk" => Ok(String::from("0: 500Mhz *\n")),
+                "pp_dpm_socclk" => Ok(String::from("0: 500Mhz *\n")),
+                _ => Err(narf_filesystem::FsError::InvalidData),
+            }
+        }
+        fn set_pp_dpm(&self, name: &str, text: &str) -> Result<(), narf_filesystem::FsError> {
+            if crate::amdgpu_pp_dpm::Clock::parse(name).is_none() {
+                return Err(narf_filesystem::FsError::InvalidData);
+            }
+            match text.trim() {
+                "0" | "1" => Ok(()),
+                _ => Err(narf_filesystem::FsError::InvalidData),
+            }
+        }
+    }
+
+    /// `gpu_busy_percent` is read live on every open and the `pp_dpm_*`
+    /// files live on the PCI device node only, as on Linux.
+    fn smoke_drm_diagnostics_are_live_on_the_device_node() -> TestResult {
+        narf_filesystem::sysfs::__reset_for_test();
+        let card: Arc<dyn crate::drm_registry::DrmCard> = Arc::new(DiagFixture {
+            did: 0x600d,
+            busy: core::sync::atomic::AtomicU32::new(42),
+        });
+        populate_card_node(class_register("drm"), card, 1);
+        let root = get_root();
+        let Some(pci) = root
+            .get_child("devices")
+            .and_then(|devices| devices.get_child("pci0000:00"))
+            .and_then(|host| host.get_child("0000:00:11.0"))
+        else {
+            return TestResult::Fail("fixture PCI parent missing");
+        };
+        let Some(minor) = pci.get_child("drm").and_then(|drm| drm.get_child("card1")) else {
+            return TestResult::Fail("card1 node missing");
+        };
+        // Two reads advance: the attribute calls the card on every open
+        // instead of freezing the registration-time sample.
+        if minor.attr_show("gpu_busy_percent") != Some(String::from("42\n"))
+            || minor.attr_show("gpu_busy_percent") != Some(String::from("43\n"))
+        {
+            return TestResult::Fail("gpu_busy_percent is not read live");
+        }
+        if minor.attr_show("pp_dpm_sclk").is_some() {
+            return TestResult::Fail("pp_dpm_sclk must not sit on the card node");
+        }
+        let dev = pci.clone();
+        if dev.attr_show("pp_dpm_sclk") != Some(String::from("0: 500Mhz \n1: 1000Mhz *\n"))
+            || !dev.attr_is_writable("pp_dpm_sclk")
+            || dev.attr_store("pp_dpm_sclk", b"1\n") != Some(Ok(()))
+            || dev.attr_store("pp_dpm_sclk", b"9\n")
+                != Some(Err(narf_filesystem::FsError::InvalidData))
+        {
+            return TestResult::Fail("pp_dpm_sclk missing, read-only or unvalidated");
+        }
+        if dev.attr_show("pp_dpm_mclk") != Some(String::from("0: 96Mhz \n1: 1000Mhz *\n"))
+            || dev.attr_show("pp_dpm_fclk") != Some(String::from("0: 500Mhz *\n"))
+            || dev.attr_show("pp_dpm_socclk") != Some(String::from("0: 500Mhz *\n"))
+        {
+            return TestResult::Fail("a pp_dpm_* domain is missing from the device node");
+        }
+        narf_filesystem::sysfs::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/drm_sysfs",
+        smoke_drm_diagnostics_are_live_on_the_device_node
+    );
+
+    /// The hwmon link completes whichever side runs second: hwmon
+    /// publishing before the projection, or the projection first.
+    fn smoke_drm_hwmon_link_completes_from_either_side() -> TestResult {
+        narf_filesystem::sysfs::__reset_for_test();
+        // hwmon first: the link is recorded, the populate side adds it.
+        if link_hwmon(0xf00d, 0x600d, "hwmon0") {
+            return TestResult::Fail("no device node exists yet, so no link yet");
+        }
+        let card: Arc<dyn crate::drm_registry::DrmCard> = Arc::new(DiagFixture {
+            did: 0x600d,
+            busy: core::sync::atomic::AtomicU32::new(0),
+        });
+        populate_card_node(class_register("drm"), card, 1);
+        let root = get_root();
+        let Some(pci) = root
+            .get_child("devices")
+            .and_then(|devices| devices.get_child("pci0000:00"))
+            .and_then(|host| host.get_child("0000:00:11.0"))
+        else {
+            return TestResult::Fail("fixture PCI parent missing");
+        };
+        let Some(hwmon) = pci.get_child("hwmon") else {
+            return TestResult::Fail("populate did not complete the hwmon link");
+        };
+        if hwmon.get_symlink("hwmon0").as_deref() != Some("../../../../class/hwmon/hwmon0") {
+            return TestResult::Fail("hwmon link target is not the class node");
+        }
+        // Projection first: the link is added at once, and re-linking is
+        // idempotent.
+        narf_filesystem::sysfs::__reset_for_test();
+        let card: Arc<dyn crate::drm_registry::DrmCard> = Arc::new(DiagFixture {
+            did: 0x600e,
+            busy: core::sync::atomic::AtomicU32::new(0),
+        });
+        populate_card_node(class_register("drm"), card, 2);
+        if !link_hwmon(0xf00d, 0x600e, "hwmon1") || !link_hwmon(0xf00d, 0x600e, "hwmon1") {
+            return TestResult::Fail("link after populate must add the link");
+        }
+        let root = get_root();
+        let Some(hwmon) = root
+            .get_child("devices")
+            .and_then(|devices| devices.get_child("pci0000:00"))
+            .and_then(|host| host.get_child("0000:00:12.0"))
+            .and_then(|pci| pci.get_child("hwmon"))
+        else {
+            return TestResult::Fail("link after populate left no hwmon child");
+        };
+        if hwmon.get_symlink("hwmon1").as_deref() != Some("../../../../class/hwmon/hwmon1") {
+            return TestResult::Fail("hwmon link target is not the class node");
+        }
+        narf_filesystem::sysfs::__reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/drm_sysfs",
+        smoke_drm_hwmon_link_completes_from_either_side
+    );
+
+    /// A cached busy% is only a fallback while it is fresh.
+    #[cfg(feature = "amdgpu")]
+    fn smoke_drm_fresh_busy_only_trusts_recent_samples() -> TestResult {
+        let now = narf_time::wall::monotonic_ns();
+        if crate::drm_devfs_bridge::fresh_busy(Some((now, 42))) != Some(42) {
+            return TestResult::Fail("a current sample is trusted");
+        }
+        if crate::drm_devfs_bridge::fresh_busy(Some((now.saturating_sub(6_000_000_000), 42)))
+            .is_some()
+        {
+            return TestResult::Fail("a 6 s old sample is stale");
+        }
+        if crate::drm_devfs_bridge::fresh_busy(None).is_some() {
+            return TestResult::Fail("no sample is no measurement");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "amdgpu")]
+    kernel_test_in!(
+        "drivers/gpu/drm_sysfs",
+        smoke_drm_fresh_busy_only_trusts_recent_samples
+    );
 }

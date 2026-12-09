@@ -917,6 +917,26 @@ impl<I: Io> Engine<I> {
         let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | last).await?;
         crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)
     }
+    /// The `pp_dpm_*` level list for one `PPCLK_e` domain: the count from
+    /// `GetDpmFreqByIndex(0xff)`, then every level's frequency, lowest
+    /// first. Linux `amdgpu_get_pp_dpm_sclk` reads the same cached DPM
+    /// table; NARF walks PMFW on demand, as its hwmon reads do.
+    async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
+        let resume = self.begin_runtime()?;
+        let result = async {
+            let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
+            let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)? + 1;
+            let mut levels = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | index).await?;
+                levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
+            }
+            Ok(levels)
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result
+    }
     /// Linux's UMD profiling clocks and the actual last GFX/UCLK DPM levels.
     /// Disabled clock DPM uses firmware_info boot values, as set_default_dpm_table.
     async fn read_pstates(
@@ -1223,7 +1243,32 @@ impl<I: Io> Engine<I> {
         self.end_runtime(resume, &result);
         result
     }
-    /// The PMFW running feature mask (`smu_cmn_get_enabled_mask`).
+    /// `smu_v11_0_set_soft_freq_limited_range` for one `PPCLK_e` domain:
+    /// SoftMax then SoftMin, the order `set_gfx_level` uses. A
+    /// `pp_dpm_*` pin passes the same frequency for both bounds; unlike
+    /// the GFXCLK-only level path this reaches UCLK, SOCCLK and FCLK
+    /// too, so the caller owns the display-floor consequences (see
+    /// `amdgpu_pp_dpm`).
+    async fn set_soft_range(
+        &mut self,
+        clock: u32,
+        min_mhz: u32,
+        max_mhz: u32,
+    ) -> Result<(), Error> {
+        let resume = self.begin_runtime()?;
+        let result = async {
+            if min_mhz == 0 || min_mhz > max_mhz || max_mhz > u32::from(u16::MAX) {
+                return Err(Error::Invalid);
+            }
+            let clk = clock << 16;
+            self.command(SET_SOFT_MAX_BY_FREQ, clk | max_mhz).await?;
+            self.command(SET_SOFT_MIN_BY_FREQ, clk | min_mhz).await?;
+            Ok(())
+        }
+        .await;
+        self.end_runtime(resume, &result);
+        result
+    }
     async fn running_features(&mut self) -> Result<u64, Error> {
         let resume = self.begin_runtime()?;
         let result = self.running().await;
@@ -1627,6 +1672,21 @@ impl Smu {
     /// [`Engine::set_gfx_level`]. Rejection leaves the owner reusable.
     pub async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
         self.engine.set_gfx_level(level).await
+    }
+    /// The `pp_dpm_*` level list for one `PPCLK_e` domain; see
+    /// [`Engine::dpm_levels`].
+    pub(crate) async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
+        self.engine.dpm_levels(clock).await
+    }
+    /// Pin one `PPCLK_e` domain's soft min/max; see
+    /// [`Engine::set_soft_range`].
+    pub async fn set_soft_range(
+        &mut self,
+        clock: u32,
+        min_mhz: u32,
+        max_mhz: u32,
+    ) -> Result<(), Error> {
+        self.engine.set_soft_range(clock, min_mhz, max_mhz).await
     }
     /// The PMFW running feature mask, for `pp_features`.
     pub async fn running_features(&mut self) -> Result<u64, Error> {

@@ -633,6 +633,8 @@ pub use amdgpu_rdna2_board_power as amdgpu_power_navi22;
 #[cfg(feature = "amdgpu")]
 mod amdgpu_admission;
 #[cfg(feature = "amdgpu")]
+pub mod amdgpu_pp_dpm;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_psp;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_psp13;
