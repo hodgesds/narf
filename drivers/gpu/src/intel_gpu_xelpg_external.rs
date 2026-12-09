@@ -5506,6 +5506,23 @@ pub fn event_slot(port: XeLpgPort) -> usize {
         .map_or(0, |service| service.event_slot(port))
 }
 
+/// A `drm_dp_aux` conversation on `port` ([`crate::intel_dp_aux`]): the AUX
+/// block base and Thunderbolt IO selection of the live DP SST or MST route
+/// on it, which holds the port's TC connection, PHY ownership and AUX power
+/// while it is live. `Ok(None)` when no live DP route holds the port;
+/// `Err(())` while a pass holds the service.
+pub(crate) fn dp_route_aux(port: XeLpgPort) -> Result<Option<(u64, bool)>, ()> {
+    let service = SERVICE.try_lock().ok_or(())?;
+    Ok(match service.route_on(port).filter(|r| r.live()) {
+        Some(MtlRoute::Dp(r)) => Some((r.probe.port.aux_base(), r.probe.tbt())),
+        Some(MtlRoute::Mst(r)) => {
+            let (base, tbt, _) = r.hdcp_streams();
+            Some((base, tbt))
+        }
+        Some(MtlRoute::Hdmi(_)) | None => None,
+    })
+}
+
 /// HDCP (`crate::intel_hdcp_live`): the live DP, HDMI or DP MST route,
 /// unless a pass holds the service. An MST route reports its streams, the
 /// master's first, and `transcoder` is the master's.

@@ -642,10 +642,26 @@ and without MOT, DPCD write/read; the reply nibble and length as
 `amdgpu_dm_process_dmub_aux_transfer_sync` reads them, without poisoning the
 mailbox on a NACK, DEFER or partial-write reply) under the APU display owner
 mutex (`amdgpu_platform::aux_owner`). Errnos follow
-`dm_dp_aux_transfer_result`. Not registered: DPIA links, dGPU links, Intel
-AUX channels (`intel_dp_aux_init`'s `AUX <ch>/<encoder>` names need an AUX
-owner outside KMS with eDP VDD, AUX power-well/DC_off and TC-port holds and a
-raw reply-nibble transfer).
+`dm_dp_aux_transfer_result`. Not registered: DPIA links, dGPU links.
+
+`intel_dp_aux::install(card_index, device)` (Intel probe, after the KMS owner
+is installed) registers the display-14/20/30/35 channels: AUX A when DDI A
+drives the panel, then each external port the display drives and the VBT
+declares DP, named `AUX A/DDI A/PHY A`, `AUX B/DDI B/PHY B`,
+`AUX USBC<n>/DDI TC<n>/PHY TC<n>` (`intel_dp_aux_init`), probe off, parented
+to the PCI function; the eDP connector's `ddc` is AUX A's adapter. A
+conversation holds `intel_gpu_kms::Display::aux_conversation` (the KMS owner
+mutex, D0, `DC_off`); each transaction takes `intel_gpu_aux::AuxExclusion`
+(the try-locked transport lock, waited for) and runs
+`IntelAux::transfer_msg` (`intel_dp_aux_transfer`/`intel_dp_aux_xfer`:
+reply nibble in `msg.reply`, five attempts, sleeping waits, Linux errnos;
+`transact` is unchanged). eDP: a dark panel gets VDD (`EDP_FORCE_VDD`, power
+cycle and power-up delays, AUX A's power request), dropped
+`5 * panel_power_cycle_delay` after the last transfer or at system suspend
+(`Platform::aux_vdd_off_sync`). External ports transfer only over the live DP
+route on the port (`intel_gpu_xelpg_external::dp_route_aux`), else `-ENXIO`.
+Not registered: display 9/11/12 and discrete Arc displays (no sleeping owner
+covers their PPS, port and TC state).
 
 `/dev/drm_dp_aux<N>` (`drm_dp_aux_dev`, Linux `drm_dp_aux_dev.c`): `init()`
 (`Stage::Subsys` initcall) creates `/sys/class/drm_dp_aux_dev` and the devfs

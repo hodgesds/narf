@@ -354,6 +354,10 @@ pub(crate) trait Platform:
     fn suspend_panel_off(&self) -> bool {
         false
     }
+    /// `intel_dp_encoder_suspend`'s `intel_pps_vdd_off_sync`: a VDD force
+    /// a `drm_dp_aux` conversation left on the panel ([`crate::intel_dp_aux`])
+    /// is dropped now. Runs under this owner's mutex. Default: none.
+    fn aux_vdd_off_sync(&self) {}
     /// A vblank reference on Pipe A through a display interrupt owner
     /// (`drm_vblank_get`, its interrupt unmasked while held). Default: no
     /// display interrupt owner, and vblank waits read the frame counter.
@@ -437,6 +441,22 @@ impl Physical {
     fn nova(&self) -> bool {
         self.display30
             .is_some_and(|display| display.ip == crate::intel_gpu_xe2lpd::DisplayIp::NovaLakeS)
+    }
+
+    /// [`AuxConversation::view`].
+    fn aux_view(&self) -> crate::intel_dp_aux::AuxView<'_> {
+        use crate::intel_dp_aux::AuxView;
+        match self.generation {
+            Generation::LunarLake => AuxView::Xe2Lpd(crate::intel_gpu_xe2lpd::PicaFlushed(self)),
+            Generation::PantherLake if self.nova() => {
+                AuxView::Xe3pLpd(crate::intel_gpu_xe3plpd::View(self))
+            }
+            Generation::PantherLake => AuxView::Xe3Lpd(crate::intel_gpu_xe3lpd::View::new(
+                self,
+                self.display30.is_some_and(|d30| d30.flush),
+            )),
+            _ => AuxView::Xelpdp(self),
+        }
     }
 
     fn integrated_display_ip(&self) -> Option<crate::intel_gpu_xe2lpd::DisplayIp> {
@@ -1044,6 +1064,9 @@ impl Platform for Physical {
     fn suspend_panel_off(&self) -> bool {
         self.nova()
     }
+    fn aux_vdd_off_sync(&self) {
+        crate::intel_dp_aux::edp_vdd_off_sync(&self.aux_view());
+    }
     /// Display 9 with the Gen9 interrupt owner (`narf.intel.gen9_irq=1`):
     /// Pipe A's vblank interrupt (`bdw_enable_vblank`). Display 11 and
     /// later have no display interrupt owner.
@@ -1443,6 +1466,64 @@ impl Display {
     /// The display's BAR0 region, for the HDMI KMS connector model.
     pub(crate) fn bar(&self) -> narf_bus::MmioRegion {
         self.platform.bar
+    }
+
+    /// DDI A drives the internal panel: Pipe A is claimed for it.
+    pub(crate) fn internal_panel(&self) -> bool {
+        self.platform.internal_primary_claimed()
+    }
+
+    /// One `drm_dp_aux` conversation on this display's AUX channels
+    /// ([`crate::intel_dp_aux`]): the function resumed and in D0, this
+    /// owner's mutex held, and `DC_off` (the AUX power domain) held. The
+    /// panel's link training, PSR and PPS sequencing and every external
+    /// route change (TC connect, PHY ownership, AUX power) run under the
+    /// same mutex, as `intel_pps_lock` and `intel_digital_port_lock` keep
+    /// `intel_dp_aux_xfer` apart from them. `NoDevice` while the display is
+    /// suspended, failed or lost to a GT reset; `Busy` when `DC_off` is
+    /// refused.
+    pub(crate) async fn aux_conversation(&self) -> Result<AuxConversation<'_>, FsError> {
+        let rpm = self.platform.display_rpm().await?;
+        let state = self.state.lock().await;
+        if state.blocked
+            || state.failed
+            || self.platform.reset_lost()
+            || narf_bus::pci::power_state(&self.platform.cap, &self.platform.device)
+                != Ok(Some(narf_bus::pci::PciPowerState::D0))
+        {
+            return Err(FsError::NoDevice);
+        }
+        let power = crate::intel_gpu_dc_states::acquire_for_bar(
+            &self.platform.bar,
+            crate::intel_gpu_dc_states::DcUser::Aux,
+        )
+        .map_err(|_| FsError::Busy)?;
+        Ok(AuxConversation {
+            platform: &self.platform,
+            _state: state,
+            _power: power,
+            _rpm: rpm,
+        })
+    }
+}
+
+/// A held [`Display::aux_conversation`]. Released in order: the mutex,
+/// `DC_off`, the runtime-PM reference.
+#[derive(Debug)]
+pub(crate) struct AuxConversation<'a> {
+    platform: &'a Physical,
+    _state: MutexGuard<'a, State<Physical>>,
+    _power: crate::intel_gpu_dc_states::DcRef,
+    _rpm: Option<DisplayWakeref>,
+}
+
+impl AuxConversation<'_> {
+    /// The display's register view for AUX and PPS, the one its panel and
+    /// external passes use: display 14 raw, display 20 PICA-relocated with
+    /// Wa_15015404425's flushes, display 30 the Panther Lake view, display 35
+    /// the Nova Lake view.
+    pub(crate) fn view(&self) -> crate::intel_dp_aux::AuxView<'_> {
+        self.platform.aux_view()
     }
 }
 
@@ -2230,6 +2311,7 @@ impl<M: Platform> Device<M> {
         };
         guard.restore_console().await?;
         self.platform.color_restored();
+        self.platform.aux_vdd_off_sync();
         if self.platform.suspend_panel_off() {
             guard.panel_off().await?;
         }

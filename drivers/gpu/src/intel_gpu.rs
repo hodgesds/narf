@@ -1757,6 +1757,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     if let Some(console) = kms_console {
         crate::intel_gpu_kms::install(card_index, kms_generation, gt_bar, device, cap, console);
+        // intel_dp_aux_init + drm_dp_aux_register: the display-14+ owner's
+        // DP AUX channels and the eDP connector's ddc.
+        crate::intel_dp_aux::install(card_index, &device);
     }
     // Display-14/20/30 DC service: an external route that stays live or
     // quarantined between hotplug passes keeps DC5/DC6 re-entry refused.
