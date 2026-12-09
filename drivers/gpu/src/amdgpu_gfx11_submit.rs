@@ -844,6 +844,7 @@ impl Jobs {
     /// cached value (a stale sample never steps a ring back), retire that
     /// ring's newly completed jobs and stamp their signal times. The other
     /// ring's cached sequence — and its pending jobs — are untouched.
+    /// Queued jobs have no hardware fence yet and never complete here.
     fn observe_ring(&mut self, ring: usize, seq: u32) {
         if self.terminal.is_some() {
             return;
@@ -858,20 +859,26 @@ impl Jobs {
         let completed = self.completed;
         let epoch = self.epoch;
         let now = narf_time::wall::monotonic_ns().max(1);
-        let signalled_at = &mut self.signalled_at;
-        self.pending.retain(|(ticket, _, _)| {
-            if jobs_ring_id(*ticket) != ring {
-                return true;
-            }
-            let done = job_done(epoch, completed, *ticket);
-            if done {
-                if signalled_at.len() == SIGNAL_TIMES {
-                    signalled_at.pop_front();
+        let done_tickets: Vec<u64> = self
+            .pending
+            .iter()
+            .filter_map(|(ticket, hw, _, _)| match hw {
+                Some(hw) if jobs_ring_id(*ticket) == ring && job_done(epoch, completed, *hw) => {
+                    Some(*ticket)
                 }
-                signalled_at.push_back((*ticket, now));
+                _ => None,
+            })
+            .collect();
+        for ticket in &done_tickets {
+            let id = jobs_ring_id(*ticket);
+            self.done_ticket[id] = *ticket as u32;
+            if self.signalled_at.len() == SIGNAL_TIMES {
+                self.signalled_at.pop_front();
             }
-            !done
-        });
+            self.signalled_at.push_back((*ticket, now));
+        }
+        self.pending
+            .retain(|(ticket, _, _, _)| !done_tickets.contains(ticket));
     }
     fn observe(&mut self, completed: [u32; RING_IDS]) {
         if self.terminal.is_some() {
