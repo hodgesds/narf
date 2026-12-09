@@ -1622,6 +1622,11 @@ pub fn tlb_shootdown::shootdown_owned(owner_root: u64, req: ShootdownRequest);
 /// interrupted instead of deferred, since it may walk the tables speculatively
 /// while servicing interrupts.
 pub fn tlb_shootdown::shootdown_owned_freeing_tables(owner_root: u64, req: ShootdownRequest);
+/// x86_64. Online CPUs whose live or announced root is `root`: those running
+/// a task of the address space and those holding it lazily between tasks or
+/// while idle (Linux `mm_cpumask`). A snapshot for diagnostics and tests;
+/// senders use `shootdown*`.
+pub fn tlb_shootdown::root_holder_mask(root: u64) -> u64;
 /// Kernel-range unmap (Linux `vunmap_range` + one `flush_tlb_kernel_range`):
 /// clear up to 32 leaves per `pt_lock` hold, invalidate once on every online
 /// CPU, then release each frame. aarch64 loops `unmap_4kb` (TLBI ...IS).
@@ -2578,6 +2583,20 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   intermediate descriptor only after proving the destination leaf absent;
   requirements are derived independently per leaf, failed maps leave existing
   permissions unchanged, and leaf flags remain the final authority.
+- **An invalidation reaches every CPU that can cache the address space,
+  lazy holders included.** A CPU can cache a user root's translations only
+  while that root is its live or announced CR3 (tag 0) or its tag is in the
+  CPU's residency history (lifetime PCIDs). The scheduler keeps a user root
+  loaded after its task stops running, across round ends and idle, and runs
+  the next task of that address space without a CR3 write, so "holds the
+  root" is decided from `CURRENT_ROOT`/`LOADING_ROOT`, never from whether a
+  task of the address space is running (Linux `mm_cpumask`, which a lazy CPU
+  stays in). A holder that is not idle is interrupted. An idle holder is
+  charged a full non-global flush that `mark_busy` performs before the next
+  dispatch whether or not that dispatch writes CR3; when the invalidation
+  frees page-table pages it is interrupted instead, because it may walk them
+  speculatively while it services interrupts (Linux `freed_tables`). Every
+  path that frees page-table pages passes `freed_tables` to its flush.
 - **A swap-out batch snapshots a victim only once no CPU can store to it.**
   It reserves one contiguous slot run, validates every same-root leaf before
   publishing any swap PTE, replaces each leaf with an atomic exchange that
@@ -2632,11 +2651,19 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   Scheduler restore and own-stack resume preserve a current nonzero tag;
   mapping mutation invalidates every CPU in that tag's residency history, and
   final-owner teardown completes a tag-wide shootdown before allocator reuse.
-  Tag 0 reloads CR3 without NOFLUSH on every address-space switch, so an
-  ordinary mutation of a single-threaded address space needs only its local
-  invalidation; a `CLONE_VM`-shared tag-0 address space still broadcasts because
-  it may execute concurrently on another CPU. Foreign mutation and forced
-  reaping retain unconditional cross-CPU invalidation.
+  A tag-0 root reloads CR3 without NOFLUSH whenever a CPU switches to it, so
+  only the CPUs whose CR3 holds the root can cache its translations. That set
+  is `CURRENT_ROOT`/`LOADING_ROOT` (`tlb_shootdown::root_holder_mask`), and it
+  includes a CPU that keeps the root loaded after its task stopped running:
+  the scheduler holds a user root across round ends and idle (lazy TLB,
+  scheduler §3.1) and skips the CR3 write for the next task of that address
+  space. Every mutation therefore runs the remote half against that set,
+  whether or not the address space is `CLONE_VM`-shared; an address space
+  changing itself with no other holder sends no IPI. An idle holder is charged
+  a full flush before its next dispatch (`mark_busy`), which does not depend on
+  a CR3 write, except when page-table pages are freed, which interrupts it.
+  Foreign mutation and forced reaping retain unconditional cross-CPU
+  invalidation.
   A CPU rejoining after the gate closes flushes all local contexts before it is
   marked online, covering shootdowns that occurred while it was offline.
 - Paging: 4-level (possibly 5-level where CPUID says so).

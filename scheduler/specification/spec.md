@@ -305,18 +305,30 @@ The optional userspace PMU hook brackets every stackful continuation in
 executor context after run-queue locks have been released. `running=true`
 precedes the switch into the task and `running=false` follows every switch
 back, including preemption and migration.
-The executor owns a scoped `active_mm`-style address-space handoff across
-adjacent dispatches. Consecutive user tasks sharing the same
-`Arc<AddressSpace>` retain the installed architecture root; different user
-address spaces switch directly; a kernel task restores the executor root
-before its poll. The slot moves its strong `Arc` owner into the CPU-local
+The executor owns a scoped `active_mm`-style address-space handoff with lazy
+TLB (Linux `context_switch` -> `enter_lazy_tlb`, `switch_mm_irqs_off`,
+`cpu_tlbstate.loaded_mm`). The user root a CPU has loaded stays loaded after
+its task stops running: a later user task sharing the same
+`Arc<AddressSpace>`, in the same round or after any number of round ends and
+idle periods, runs without a root load; a different user address space
+switches directly; a kernel task restores the executor root before its poll.
+A block between two threads of one process therefore costs no root load and
+a block between two processes one. The slot moves its strong `Arc` owner into the CPU-local
 active handoff before polling and moves the observed owner back afterward;
 the hot switch does not clone or drop a shared reference. The installed root
 remains strongly owned until after the
-hardware transition. The executor also restores its incoming root before RCU
-maintenance, stealing, device/sleep pumps, idle, or return. Policy callbacks
-may therefore execute with the prior task's user low-half root active, as Linux
-scheduler callbacks do; they must use only kernel-owned addresses. On x86_64
+hardware transition. The executor restores its incoming root before a kernel
+task, before return to its caller, and at the first round end that finds the
+held address space with no user left (`scheduler_user_tasks() == 0`: the
+address space has been or is being torn down, and its own invalidation
+interrupts every CPU holding the root, which brings an idle holder to that
+round end). RCU maintenance, stealing, the sleep pumps and idle run with the
+held root loaded. Policy callbacks and that executor code may therefore
+execute with the prior task's user low-half root active, as Linux scheduler
+callbacks and the idle task do; they must use only kernel-owned addresses.
+While a CPU holds a root it reads as running it to
+`narf_memory::tlb_shootdown`, so every invalidation of that address space
+reaches it (memory §4). On x86_64
 the kernel high half is present in every user root and SMAP blocks accidental
 supervisor access to user leaves; on aarch64 the kernel remains in TTBR1. If a
 poll body replaces and activates its address space (notably inline `execve`),
@@ -1525,8 +1537,11 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
   architectures the executor captures the complete incoming root once, retains
   an `Arc` to every root while hardware can reference it, skips the register
   write for an exact same-MM successor, and switches directly to a different
-  user MM. A kernel task or end-of-round maintenance boundary restores the
-  incoming root before proceeding. Lifetime-scoped x86 PCIDs and aarch64 ASIDs
+  user MM. The loaded user root is kept across round ends and idle while its
+  address space has a user; a kernel task, an address space with no user left,
+  or return to the caller restores the incoming root before proceeding. A CPU
+  never has a user root loaded that `tlb_shootdown` does not record for it, and
+  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and aarch64 ASIDs
   make nonzero-tag user switches non-flushing; a tag is not reused until the
   memory subsystem completes a system-wide invalidation. A poll-time address-space
   replacement is reconciled before either root owner is dropped and forces a

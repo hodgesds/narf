@@ -1952,6 +1952,7 @@ pub(crate) fn activate_direct_task(
             return Err(());
         };
         next_as.activate().map_err(|_| ())?;
+        note_root_load();
     }
     let previous = core::mem::replace(&mut *active, next);
     // Retarget the task id while the active-AS lock is still held, so the
@@ -8149,19 +8150,56 @@ fn report_parked_queue_idle() {
     narf_rcu::report_idle();
 }
 
-/// Scoped executor address-space handoff, mirroring Linux `active_mm`.
+/// Scoped executor address-space handoff, mirroring Linux `active_mm` and
+/// lazy TLB (`context_switch` -> `enter_lazy_tlb` and `switch_mm_irqs_off`,
+/// `kernel/sched/core.c` and `arch/x86/mm/tlb.c`; `cpu_tlbstate.loaded_mm`).
 ///
-/// Consecutive user tasks sharing the exact same `Arc<AddressSpace>` retain
-/// their root without a register access. A different-MM user task switches
-/// directly to its root. A kernel task, maintenance boundary, or return to the
-/// caller restores the executor's incoming root. `active` keeps the installed
-/// page tables alive until after hardware has stopped referencing them, and
-/// `Drop` is the backstop for every normal early-return path.
+/// `active` is the user address space whose root this CPU has loaded. It
+/// stays loaded after the task that used it stops running: across the end of
+/// a queue round, the executor's maintenance and idle. The next user task of
+/// the same `Arc<AddressSpace>` then runs without a register access, and one
+/// of a different address space switches directly to its root, so a block
+/// between two threads of one process costs no root load and a block between
+/// two processes costs one.
+///
+/// The root is given up, and the executor's incoming root restored, when a
+/// kernel task is dispatched, when the held address space has lost its last
+/// user (see [`Self::retain_lazy`]), and when the executor returns to its
+/// caller. Kernel tasks therefore always run on the executor's root; only the
+/// executor's own code and interrupt handlers run on a borrowed user root,
+/// as system calls already do.
+///
+/// While the root is held the CPU reads as running it to
+/// `narf_memory::tlb_shootdown` (`CURRENT_ROOT`), so every invalidation of
+/// that address space still reaches this CPU: by IPI, or, while the CPU is
+/// marked idle and no page-table page is being freed, as a flush owed before
+/// its next dispatch (`mark_busy`). `active` keeps the installed page tables
+/// alive until after hardware has stopped referencing them, and `Drop` is the
+/// backstop for every normal early-return path.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Debug, Default)]
 struct AddressSpaceHandoff {
     incoming_root: Option<u64>,
     active: Option<Arc<AddressSpace>>,
+}
+
+/// Root loads this CPU's scheduler paths performed, for the tests that count
+/// them per block.
+#[cfg(any(test, feature = "kernel-test"))]
+static ROOT_LOADS: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicU64::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+#[inline]
+fn note_root_load() {
+    #[cfg(any(test, feature = "kernel-test"))]
+    ROOT_LOADS[narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1)]
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn root_load_count(cpu: usize) -> u64 {
+    ROOT_LOADS[cpu.min(narf_lib::percpu::MAX_CPUS - 1)].load(Ordering::Acquire)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -8189,6 +8227,7 @@ impl AddressSpaceHandoff {
         }
 
         if next.activate().is_ok() {
+            note_root_load();
             // Replace only after activate completes, keeping the previous page
             // tables alive for the entire direct hardware-root transition.
             let previous = self.active.replace(Arc::clone(next));
@@ -8216,11 +8255,32 @@ impl AddressSpaceHandoff {
             return;
         };
         // SAFETY: `incoming` was read from this CPU immediately before the
-        // first user root was installed. PCID/ASID configuration is unchanged
-        // during one executor round and `active` keeps the old root alive until
-        // this exact restore completes.
+        // first user root was installed, and it is the root of the context
+        // that entered this executor, which outlives the executor's scope.
+        // `active` keeps the old root alive until this exact restore
+        // completes.
         unsafe { restore_active_address_space_root(incoming, cpu) };
+        note_root_load();
         drop(active);
+    }
+
+    /// End of a queue round: keep the loaded user root for the next task
+    /// (Linux `enter_lazy_tlb`), unless nothing can run through it again.
+    ///
+    /// An address space with no user left (`mm_users` zero) has been or is
+    /// being torn down by `exit_mmap`. Holding its root would only pin the
+    /// root page and its context tag, so the CPU lets go at the first round
+    /// end that sees it. The teardown's own invalidation interrupts every
+    /// CPU that holds the root, idle or not, which brings an idle holder
+    /// back here.
+    fn retain_lazy(&mut self, cpu: usize) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.scheduler_user_tasks() == 0)
+        {
+            self.restore(cpu);
+        }
     }
 
     /// Reconcile the address space published by the poll body with the root
@@ -8458,10 +8518,12 @@ pub fn run_until_empty() {
             bump_vfloor(cpu, slot.vruntime);
             publish_current_sched(cpu, &slot);
 
-            // Linux-style `active_mm` handoff: same-MM peers keep the current
-            // root, different user MMs switch directly, and a kernel task
-            // restores the executor root before its poll. The guard retains
-            // every installed root through the hardware transition.
+            // Linux-style `active_mm` handoff: a task of the address space
+            // this CPU already has loaded, whether from the previous dispatch
+            // or held lazily since an earlier round, keeps the root; a
+            // different user MM switches directly; and a kernel task restores
+            // the executor root before its poll. The guard retains every
+            // installed root through the hardware transition.
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             address_space_handoff.prepare(slot.addr_space.as_ref(), cpu);
 
@@ -8624,11 +8686,15 @@ pub fn run_until_empty() {
             }
         }
 
-        // No active user mapping may cross into RCU maintenance, stealing,
-        // sleep pumps, device work, idle, or the caller. Same-MM retention is
-        // deliberately bounded to adjacent dispatches in one queue round.
+        // The last user root stays loaded across RCU maintenance, stealing,
+        // the sleep pumps and idle, so that the next task of that address
+        // space, or of another one, pays at most one root load. None of this
+        // code touches user addresses, and it is the code that already runs
+        // on a user root inside a system call or an interrupt. The root is
+        // dropped for a kernel task, for an address space with no user left,
+        // and on return to the caller.
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        address_space_handoff.restore(cpu);
+        address_space_handoff.retain_lazy(cpu);
 
         // RCU maintenance: if this CPU holds deferred reclamations (e.g. a
         // retired `Box<KernelTask>` from a completed slot's drop), publish

@@ -8054,13 +8054,16 @@ impl AddressSpace {
             // region is gone, so no walk can create a table under the root
             // again; the invalidation retires every cached walk of the root,
             // which may still be some CPU's lazy active root, before a table
-            // frame is freed. A leftover leaf has no region backing it; only
-            // its reverse-map entry is retired, as final teardown does.
+            // frame is freed. Such a CPU may be idle, so the invalidation is
+            // the table-freeing one, which interrupts an idle holder instead
+            // of leaving it a deferred flush. A leftover leaf has no region
+            // backing it; only its reverse-map entry is retired, as final
+            // teardown does.
             unsafe {
                 crate::x86_64::paging::free_user_subtrees_keep_root(
                     root,
                     || {
-                        crate::tlb_shootdown::shootdown_owned(
+                        crate::tlb_shootdown::shootdown_owned_freeing_tables(
                             root.as_u64(),
                             crate::tlb_shootdown::ShootdownRequest::for_tag(tag),
                         )
@@ -9264,8 +9267,10 @@ impl AddressSpace {
     /// One batched cross-CPU TLB invalidation for `pages` pages starting at
     /// `base`. A lifetime PCID can remain cached on CPUs this AS previously
     /// ran on even when it is single-threaded, so nonzero tags target the
-    /// conservative residency history. Tag 0 reloads CR3 on switches and only
-    /// needs the remote half for a CLONE_VM-shared address space. Ranged
+    /// conservative residency history. A tag-0 root is cached only by the CPUs
+    /// whose CR3 holds it, which includes a CPU that keeps it loaded after its
+    /// task stopped running (lazy TLB); those are the CPUs the remote half
+    /// reaches. Ranged
     /// invalidation covers small spans; a tag-wide invalidation is used past
     /// the ceiling (mirroring Linux's `tlb_single_page_flush_ceiling`). Callers
     /// MUST have already torn down / rewritten the covered leaves and must call
