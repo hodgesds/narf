@@ -24,14 +24,16 @@ fn dirent_type(ftype: narf_filesystem::FileType) -> u8 {
     }
 }
 
-/// One `->iterate_shared` batch of `dir` from directory position `pos`.
+/// One `->iterate_shared` batch of `dir`, open with per-open state
+/// `stream`, from directory position `pos`.
 fn readdir_batch(
     dir: &alloc::sync::Arc<dyn narf_filesystem::DirOps>,
+    stream: &narf_filesystem::DirStream,
     pos: u64,
     max: usize,
 ) -> Result<alloc::vec::Vec<narf_filesystem::ReaddirEntry>, i64> {
     // `iterate_dir` takes the directory with `down_read_killable`.
-    match crate::killable_wait::readdir(dir, pos, max) {
+    match crate::killable_wait::readdir(dir, stream, pos, max) {
         Ok(Some(Ok(entries))) => Ok(entries),
         Ok(Some(Err(error))) => Err(copy_fs_errno(error)),
         Ok(None) => Err(EIO),
@@ -141,7 +143,8 @@ fn dot_inos(
 /// filesystem lists itself is passed over so it is never reported twice.
 ///
 /// The file position is the directory position Linux keeps in `f_pos`:
-/// `->iterate_shared` (`DirOps::readdir_async`) is called at it, every record
+/// `->iterate_shared` (`DirOps::readdir_stream_async`, with the description's
+/// `DirStream` as `private_data`) is called at it, every record
 /// reports the position that resumes after it as `d_off`, and the position
 /// after the last record copied is stored back. Positions are the
 /// filesystem's own cookies (btrfs `DIR_INDEX` offsets, tmpfs offsets, ext2
@@ -240,7 +243,7 @@ pub(super) fn sys_getdents_common(ctx: &mut dyn TrapContext, legacy: bool) {
     if mount_pos.is_none() && offset < narf_filesystem::DIR_POS_MAX {
         let fs_batch = batch_max.saturating_add(DOT_ENTRIES);
         let fs_pos = offset.max(narf_filesystem::DIR_POS_FIRST);
-        let entries = match readdir_batch(&dir, fs_pos, fs_batch) {
+        let entries = match readdir_batch(&dir, &description.dir_stream, fs_pos, fs_batch) {
             Ok(entries) => entries,
             Err(errno) => {
                 ctx.set_return(fail(errno));

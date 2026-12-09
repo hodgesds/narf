@@ -355,6 +355,47 @@ impl OverlayDir {
         self.upper.get()
     }
 
+    /// The merged directory's names, sorted — `ovl_dir_read_merged`. Layers
+    /// are read top-down with ASYNC enumeration, so a block-backed (ext4)
+    /// lower's entries are listed: its synchronous `enumerate` returns
+    /// nothing that is not already cached, and an ext4 home's ~/.config used
+    /// to list empty through the overlay. A whiteout hides the name in the
+    /// layers below it and an opaque directory ends the walk.
+    async fn merged_entries(&self) -> Result<Vec<(String, FileType)>, FsError> {
+        let mut merged = BTreeMap::new();
+        let mut hidden = BTreeSet::new();
+        let mut layers = Vec::new();
+        if let Some(upper) = self.upper_dir() {
+            layers.push(upper);
+        }
+        layers.extend(self.lowers.iter().cloned());
+
+        for layer in layers {
+            let entries = layer.enumerate_async(0, usize::MAX).await?;
+            let mut opaque = false;
+            for (name, _) in &entries {
+                if name == OPAQUE_MARKER {
+                    opaque = true;
+                } else if let Some(target) = name.strip_prefix(WHITEOUT_PREFIX) {
+                    hidden.insert(target.to_string());
+                }
+            }
+            for (name, file_type) in entries {
+                if name.starts_with(WHITEOUT_PREFIX)
+                    || hidden.contains(&name)
+                    || merged.contains_key(&name)
+                {
+                    continue;
+                }
+                merged.insert(name, file_type);
+            }
+            if opaque {
+                break;
+            }
+        }
+        Ok(merged.into_iter().collect())
+    }
+
     /// Which layer, if any, positively holds `name` in a lower (a file or a
     /// directory), stopping at the first whiteout. Async so a block-backed
     /// (ext4) lower is probed through the async path. (The sync counterpart was
@@ -632,6 +673,13 @@ impl OverlayDir {
     }
 }
 
+/// The merged listing an open overlay directory reads from — Linux's
+/// `ovl_dir_cache`: the names of every layer, whiteouts and the entries they
+/// hide removed, from the open's first read or last rewind.
+struct OverlayDirCache {
+    entries: Vec<(String, FileType)>,
+}
+
 impl DirOps for OverlayDir {
     fn ino(&self) -> u64 {
         self.upper_dir().map_or_else(
@@ -782,43 +830,55 @@ impl DirOps for OverlayDir {
         cursor: usize,
         max: usize,
     ) -> FsFuture<'a, Vec<(String, FileType)>> {
-        // Merge layers via ASYNC enumeration so a block-backed (ext4) lower's
-        // entries are actually listed — its synchronous `enumerate` (which the
-        // previous impl wrapped) returns nothing that is not already cached, so
-        // an ext4 home's ~/.config listed empty through the overlay.
         Box::pin(async move {
-            let mut merged = BTreeMap::new();
-            let mut hidden = BTreeSet::new();
-            let mut layers = Vec::new();
-            if let Some(upper) = self.upper_dir() {
-                layers.push(upper);
-            }
-            layers.extend(self.lowers.iter().cloned());
-
-            for layer in layers {
-                let entries = layer.enumerate_async(0, usize::MAX).await?;
-                let mut opaque = false;
-                for (name, _) in &entries {
-                    if name == OPAQUE_MARKER {
-                        opaque = true;
-                    } else if let Some(target) = name.strip_prefix(WHITEOUT_PREFIX) {
-                        hidden.insert(target.to_string());
-                    }
-                }
-                for (name, file_type) in entries {
-                    if name.starts_with(WHITEOUT_PREFIX)
-                        || hidden.contains(&name)
-                        || merged.contains_key(&name)
-                    {
-                        continue;
-                    }
-                    merged.insert(name, file_type);
-                }
-                if opaque {
-                    break;
-                }
-            }
+            let merged = self.merged_entries().await?;
             Ok(merged.into_iter().skip(cursor).take(max).collect())
+        })
+    }
+
+    /// Linux `ovl_iterate` for a merged directory: the listing is read from
+    /// every layer once, when the open directory is first read or is
+    /// rewound to its start, and kept with the open file (`ovl_dir_cache`,
+    /// held by `ovl_dir_file`); later reads of that open serve positions in
+    /// it. Names created or removed after the listing was taken change no
+    /// other name's position: like Linux, the open sees them after a rewind.
+    fn readdir_stream_async<'a>(
+        &'a self,
+        stream: &'a crate::DirStream,
+        pos: u64,
+        max: usize,
+    ) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        Box::pin(async move {
+            let first = pos.max(crate::DIR_POS_FIRST);
+            if first >= crate::DIR_POS_MAX {
+                return Ok(Vec::new());
+            }
+            let cache = match stream.get::<OverlayDirCache>() {
+                // `ovl_dir_reset` drops the cache on a rewind; a read past
+                // the start keeps the one its earlier positions came from.
+                Some(cache) if first > crate::DIR_POS_FIRST => cache,
+                _ => {
+                    let cache = Arc::new(OverlayDirCache {
+                        entries: self.merged_entries().await?,
+                    });
+                    stream.set(Some(cache.clone()));
+                    cache
+                }
+            };
+            // `ovl_seek_cursor`: a position counts entries of the listing.
+            let skip = usize::try_from(first - crate::DIR_POS_FIRST).unwrap_or(usize::MAX);
+            Ok(cache
+                .entries
+                .iter()
+                .zip(crate::DIR_POS_FIRST + 1..)
+                .skip(skip)
+                .take(max)
+                .map(|((name, file_type), next)| crate::ReaddirEntry {
+                    name: name.clone(),
+                    file_type: *file_type,
+                    next: next.min(crate::DIR_POS_MAX),
+                })
+                .collect())
         })
     }
 

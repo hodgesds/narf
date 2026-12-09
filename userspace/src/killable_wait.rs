@@ -522,16 +522,21 @@ pub(crate) fn write(ops: &Arc<dyn FileOps>, offset: u64, payload: &mut Vec<u8>) 
     }))
 }
 
-/// `getdents64` batch from directory position `pos` — `iterate_dir`'s
+/// `getdents64` batch from directory position `pos` of the open directory
+/// whose per-open state is `stream` — `iterate_dir`'s
 /// `down_read_killable(&inode->i_rwsem)` around `->iterate_shared`.
 #[track_caller]
 pub(crate) fn readdir(
     dir: &Arc<dyn DirOps>,
+    stream: &narf_filesystem::DirStream,
     pos: u64,
     max: usize,
 ) -> Waited<Vec<narf_filesystem::ReaddirEntry>> {
     let dir = dir.clone();
-    wait(Box::pin(async move { dir.readdir_async(pos, max).await }))
+    let stream = stream.clone();
+    wait(Box::pin(async move {
+        dir.readdir_stream_async(&stream, pos, max).await
+    }))
 }
 
 /// A durability wait — `fsync`/`fdatasync` (`ops.fsync`), `syncfs`

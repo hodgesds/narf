@@ -1674,15 +1674,29 @@ pub trait DirOps {
     // `->iterate_shared` from directory position `pos` (>= DIR_POS_FIRST):
     // up to `max` entries, each with the position that resumes after it.
     fn readdir_async(&self, pos: u64, max: usize) -> FsFuture<'_, Vec<ReaddirEntry>>;
+    // The same for an open directory whose per-open state is `stream`
+    // (`file->private_data`); default: `readdir_async`.
+    fn readdir_stream_async<'a>(&'a self, stream: &'a DirStream, pos: u64, max: usize)
+        -> FsFuture<'a, Vec<ReaddirEntry>>;
 }
 pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(dir: &D, pos: u64, max: usize)
     -> Result<Vec<ReaddirEntry>, FsError>;
+
+// Per-open directory state, one per open file description.
+#[derive(Clone, Default)]
+pub struct DirStream { /* Arc<lock<Option<Arc<dyn Any + Send + Sync>>>> */ }
+impl DirStream {
+    pub fn new() -> Self;
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>>;
+    pub fn set<T: Any + Send + Sync>(&self, state: Option<Arc<T>>);
+}
 ```
 
 A directory description's file position is Linux's `dir_context::pos`: a
 cookie of the filesystem's own. `getdents64` emits `.` and `..` at
 `DIR_POS_DOT` and `DIR_POS_DOTDOT` (`dir_emit_dots`), calls
-`readdir_async` at the position (at least `DIR_POS_FIRST`), reports every
+`readdir_stream_async` with the description's `DirStream` at the position
+(at least `DIR_POS_FIRST`), reports every
 record's `next` as its `d_off`, and stores the `next` of the last record it
 copied. A `.` or `..` a filesystem lists itself (ext2, FAT and MINIX
 subdirectories hold them on disk) is passed over. The position is read,
@@ -1702,7 +1716,8 @@ call returns (`rm -r`, `find -delete`) sees every remaining name once.
 | FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
 | MINIX | slot offset, rounded up to a slot | `minix_readdir` |
 | procfs root | fixed entries from 2, `self`/`thread-self` at 256/257, process `n` at `258 + n` | `proc_root_readdir`, `proc_pid_readdir` |
-| others | ordinal from `DIR_POS_FIRST` (`readdir_by_ordinal`, the default) | `dcache_readdir` cursor |
+| overlayfs | ordinal in the merged listing the open took at its first read or last rewind to `DIR_POS_FIRST`, kept in its `DirStream`; names removed later are still listed, names added later are not, until a rewind | `ovl_iterate` (`ovl_dir_cache`) |
+| procfs per-pid fixed tables, registry directories, others | ordinal from `DIR_POS_FIRST` (`readdir_by_ordinal`, the default) | `proc_pident_readdir`, `proc_readdir_de` (both ordinal); `dcache_readdir` cursor |
 
 Positions at or above `DIR_POS_MAX - 2^16` belong to the VFS: after the
 filesystem's last entry `getdents64` lists the child mounts the filesystem
@@ -1715,9 +1730,11 @@ not in hash order with hash cookies (`ext4_dx_readdir`), so an entry a leaf
 split moves while a listing is in progress can be skipped or repeated;
 btrfs does not snapshot the directory's last index at open
 (`btrfs_opendir`'s `last_index`), so a name renamed within a directory
-during a listing can be listed again under its new index; directories with the
-ordinal default (overlayfs merged directories, FUSE, 9p, sysfs, devpts,
-cgroupfs) shift positions when an entry before the reader's is removed.
+during a listing can be listed again under its new index; directories still on the
+ordinal default whose entry set changes (sysfs, cgroupfs, resctrl, devpts,
+procfs `<pid>/fd` and `<pid>/task`, FUSE, 9p, debugfs, securityfs,
+mqueuefs, exFAT, UDF) shift positions when an entry before the
+reader's is removed. The NARF-native `listdir` keeps its ordinal cursor.
 
 ### 3.5 Mount
 

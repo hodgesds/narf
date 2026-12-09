@@ -249,8 +249,19 @@ fn fat() -> Result<Arc<dyn FsInstance>, &'static str> {
 /// `count` files must be returned exactly once, and the directory must end
 /// up empty.
 fn unlink_while_reading(dirfd: u64, count: usize, buf_len: usize) -> Result<(), &'static str> {
+    let created = populate(dirfd, count)?;
+    drain_while_reading(dirfd, created, buf_len)
+}
+
+/// [`unlink_while_reading`]'s loop over a directory that holds exactly the
+/// names `created`.
+fn drain_while_reading(
+    dirfd: u64,
+    mut created: Vec<String>,
+    buf_len: usize,
+) -> Result<(), &'static str> {
     use core::fmt::Write as _;
-    let mut created = populate(dirfd, count)?;
+    let count = created.len();
     let mut removed = Vec::with_capacity(count);
     let mut buf = vec![0u8; buf_len];
     let mut calls = 0usize;
@@ -331,6 +342,17 @@ fn seek_across_unlinks(dirfd: u64, count: usize) -> Result<(), &'static str> {
         return Err("seekdir after unlinks did not list exactly the remaining later names");
     }
     Ok(())
+}
+
+/// A writable overlay of two empty tmpfs layers.
+fn overlay() -> Result<Arc<dyn FsInstance>, &'static str> {
+    let upper = FsInstance::root(&MemFs::new("readdir-ovl-upper"));
+    let lower = FsInstance::root(&MemFs::new("readdir-ovl-lower"));
+    Ok(Arc::new(narf_filesystem::OverlayFs::new(
+        "overlay",
+        upper,
+        vec![lower],
+    )))
 }
 
 /// The fixture constructor of one filesystem under test.
@@ -462,4 +484,60 @@ fn smoke_abi_readdir_btrfs_index_not_reused() -> TestResult {
 kernel_test_in!(
     "syscall_abi/readdir-btrfs-index",
     smoke_abi_readdir_btrfs_index_not_reused
+);
+
+/// `ovl_iterate`: an open merged directory serves positions from the
+/// listing it took at its first read, so `rm -r` over an overlay directory
+/// sees every name once.
+fn smoke_abi_readdir_unlink_while_reading_overlay() -> TestResult {
+    rm_r("/abi-rd-ovl", overlay, 300, 256)
+}
+kernel_test_in!(
+    "syscall_abi/readdir-unlink",
+    smoke_abi_readdir_unlink_while_reading_overlay
+);
+
+/// The same over a merged directory: half the names in the lower layer
+/// (each unlink leaves a whiteout in the upper), half created through the
+/// overlay into the upper.
+fn smoke_abi_readdir_unlink_while_reading_overlay_merged() -> TestResult {
+    const AT: &str = "/abi-rd-ovl-merged";
+    with_setup(|| {
+        let lower = FsInstance::root(&MemFs::new("readdir-ovl-merged-lower"));
+        let lower_d = crate::handlers::poll_io_to_completion(lower.mkdir("d"))
+            .and_then(Result::ok)
+            .ok_or("mkdir in the lower layer failed")?;
+        let mut names = Vec::new();
+        for i in 0..150 {
+            let name = alloc::format!("l{i:04}");
+            crate::handlers::poll_io_to_completion(lower_d.create(&name))
+                .and_then(Result::ok)
+                .ok_or("creating a lower-layer file failed")?;
+            names.push(name);
+        }
+        let upper = FsInstance::root(&MemFs::new("readdir-ovl-merged-upper"));
+        let fs: Arc<dyn FsInstance> = Arc::new(narf_filesystem::OverlayFs::new(
+            "overlay",
+            upper,
+            vec![lower],
+        ));
+        let handle = registry()
+            .mount_arc(&bootstrap_mount_authority(), AT, fs)
+            .map_err(|_| "mounting the overlay failed")?;
+        let result = (|| {
+            let dir = openat(AT_FDCWD, "/abi-rd-ovl-merged/d", O_DIRECTORY, 0)?;
+            let result = populate(dir, 150).and_then(|created| {
+                names.extend(created);
+                drain_while_reading(dir, core::mem::take(&mut names), 256)
+            });
+            close(dir);
+            result
+        })();
+        let _ = registry().unmount(&handle, AT);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/readdir-unlink",
+    smoke_abi_readdir_unlink_while_reading_overlay_merged
 );

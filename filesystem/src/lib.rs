@@ -1368,6 +1368,54 @@ pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(
         .collect())
 }
 
+/// What an open directory keeps between reads — Linux's `file->private_data`
+/// for a directory: overlayfs's `ovl_dir_file` holds the merged listing it
+/// serves positions from. One per open file description, shared by its
+/// `dup`/`fork` aliases, empty until a filesystem's
+/// [`DirOps::readdir_stream_async`] stores something in it.
+///
+/// Reads of one description are serialized by its position lock
+/// (`fdget_pos`), so a filesystem replaces the state whole and never races
+/// another read of the same open.
+#[derive(Clone)]
+pub struct DirStream {
+    state: Arc<IrqSafeSpinLock<Option<Arc<dyn core::any::Any + Send + Sync>>>>,
+}
+
+impl Default for DirStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for DirStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirStream")
+            .field("set", &self.state.lock().is_some())
+            .finish()
+    }
+}
+
+impl DirStream {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(IrqSafeSpinLock::new(None)),
+        }
+    }
+
+    /// The state the directory stored, if it is a `T`.
+    pub fn get<T: core::any::Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let state = self.state.lock().clone()?;
+        state.downcast::<T>().ok()
+    }
+
+    /// Replace the stored state (`None` empties it).
+    pub fn set<T: core::any::Any + Send + Sync>(&self, state: Option<Arc<T>>) {
+        let state = state.map(|state| state as Arc<dyn core::any::Any + Send + Sync>);
+        *self.state.lock() = state;
+    }
+}
+
 // ── FileOps / DirOps ───────────────────────────────────────────────
 
 /// Driver-owned completion primitive exposed through a DRM `sync_file`.
@@ -2855,6 +2903,22 @@ pub trait DirOps: Send + Sync {
     /// overrides it.
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
         Box::pin(readdir_by_ordinal(self, pos, max))
+    }
+
+    /// [`Self::readdir_async`] for an open directory whose per-open state
+    /// is `stream` — `->iterate_shared` with the file's `private_data`.
+    /// `getdents64` calls this one. A directory whose positions are not
+    /// stable on their own keeps what makes them stable in `stream`
+    /// (overlayfs's merged listing, `ovl_iterate`); the default keeps
+    /// nothing and reads at `pos`.
+    fn readdir_stream_async<'a>(
+        &'a self,
+        stream: &'a DirStream,
+        pos: u64,
+        max: usize,
+    ) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        let _ = stream;
+        self.readdir_async(pos, max)
     }
 
     /// This directory's permission bits (low 12 bits of the mode).

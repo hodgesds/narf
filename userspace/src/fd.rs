@@ -142,6 +142,10 @@ pub(crate) struct OpenFileDescription {
     /// lazily detached mount, and so its superblock, alive until `__fput`
     /// drops it last. Dropped with the description, after its `Drop` ran.
     mount: IrqSafeSpinLock<Option<Arc<narf_filesystem::SuperActive>>>,
+    /// A directory's per-open readdir state — Linux's `file->private_data`
+    /// for a directory (overlayfs's merged listing). `getdents64` passes it
+    /// to `DirOps::readdir_stream_async` under `position_lock`.
+    pub(crate) dir_stream: narf_filesystem::DirStream,
 }
 
 impl core::fmt::Debug for OpenFileDescription {
@@ -754,6 +758,7 @@ impl FdTable {
             fasync_ops: Arc::downgrade(&entry.ops),
             name: IrqSafeSpinLock::new(None),
             mount: IrqSafeSpinLock::new(None),
+            dir_stream: narf_filesystem::DirStream::new(),
         })
     }
 
