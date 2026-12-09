@@ -692,12 +692,10 @@ pub mod system76 {
 pub mod asus {
     use super::*;
 
-    pub const METHODID_DSTS: u32 = 0x5354_5344;
-    pub const METHODID_DCTS: u32 = 0x5354_4344;
-    pub const METHODID_DEVS: u32 = 0x5356_4544;
+    use crate::asus_wmi::{evaluate_method3_on, AsusWmiError, DSTS_PRESENCE_BIT, METHODID_DEVS};
+
+    /// `ASUS_WMI_DEVID_RSOC`.
     pub const DEVID_RSOC: u32 = 0x0012_0057;
-    const UNSUPPORTED_METHOD: u32 = 0xFFFF_FFFE;
-    const DSTS_PRESENCE_BIT: u32 = 0x0001_0000;
     const ATTR: &str = "charge_control_end_threshold";
 
     opaque_debug!(Asus);
@@ -722,31 +720,14 @@ pub mod asus {
             })
         }
 
-        /// `asus_wmi_evaluate_method3`: a 24-byte `struct bios_args`
-        /// through `wmi_evaluate_method(guid, 0, method_id)`.
+        /// `asus_wmi_evaluate_method`, errors as errnos.
         fn evaluate(&self, method_id: u32, arg0: u32, arg1: u32) -> Result<u32, FsError> {
-            let mut args = [0u8; 24];
-            args[0..4].copy_from_slice(&arg0.to_le_bytes());
-            args[4..8].copy_from_slice(&arg1.to_le_bytes());
-            let out = self
-                .acpi
-                .evaluate(
-                    &self.wmi_method,
-                    &[
-                        Value::Integer(0),
-                        Value::Integer(u64::from(method_id)),
-                        Value::Buffer(args.to_vec()),
-                    ],
-                )
-                .map_err(|_| eio())?;
-            let tmp = match out {
-                Some(Value::Integer(v)) => v as u32,
-                _ => 0,
-            };
-            if tmp == UNSUPPORTED_METHOD {
-                return Err(FsError::NoDevice);
-            }
-            Ok(tmp)
+            evaluate_method3_on(&*self.acpi, &self.wmi_method, method_id, arg0, arg1, 0).map_err(
+                |e| match e {
+                    AsusWmiError::Io => eio(),
+                    AsusWmiError::NoDevice => FsError::NoDevice,
+                },
+            )
         }
 
         /// `asus_wmi_set_devstate`.
@@ -835,20 +816,11 @@ pub mod asus {
         }
     }
 
-    /// `asus_wmi_battery_init` for the management GUID `guid`: the hook
-    /// registers when `RSOC` is present. `_UID` "ASUSWMI" selects DCTS
-    /// over DSTS (`asus_wmi_platform_init`).
-    pub fn register(guid: &narf_aml::wmi::WmiGuid) -> Option<crate::battery_hook::HookId> {
-        let acpi: Arc<dyn AcpiMethods> = Arc::new(crate::battery_hook::AmlMethods);
-        let method = guid.method_path()?;
-        let uid = acpi
-            .evaluate(&method_path(&guid.device_path, "_UID"), &[])
-            .ok()??;
-        let dsts_id = match uid {
-            Value::String(s) if s == "ASUSWMI" => METHODID_DCTS,
-            _ => METHODID_DSTS,
-        };
-        let asus = Asus::new(acpi, &method, dsts_id);
+    /// `asus_wmi_battery_init`, from the asus-wmi probe with the
+    /// management method `wm` and its DSTS id: the hook registers when
+    /// `RSOC` is present.
+    pub fn register(wm: &str, dsts_id: u32) -> Option<crate::battery_hook::HookId> {
+        let asus = Asus::new(Arc::new(crate::battery_hook::AmlMethods), wm, dsts_id);
         if !asus.dev_is_present(DEVID_RSOC) {
             return None;
         }

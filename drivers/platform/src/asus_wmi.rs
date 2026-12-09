@@ -37,48 +37,77 @@ pub const ASUS_WMI_GUID: &str = "97845ED0-4E6D-11DE-8A39-0800200C9A66";
 
 // ── ASUS WMI device IDs (DEVID) ───────────────────────────────────────
 
-/// Device IDs passed as Arg0 to `asus_wmi_set_devstate` / get.
+/// Device IDs: `bios_args.arg0` of `asus_wmi_set_devstate` / DSTS.
 /// Reference: `asus-wmi.c::ASUS_WMI_DEVID_*` constants.
 pub const DEVID_KBD_BACKLIGHT: u32 = 0x00050021;
 pub const DEVID_TOUCHPAD: u32 = 0x00100011;
 pub const DEVID_WLAN: u32 = 0x00010011;
 pub const DEVID_BLUETOOTH: u32 = 0x00010013;
 pub const DEVID_GPU_MUX: u32 = 0x00090016; // Optimus/MUX switch
+/// `ASUS_WMI_DEVID_DGPU`: discrete GPU on/off (`dgpu_disable`).
+pub const DEVID_DGPU: u32 = 0x00090020;
 pub const DEVID_THERMAL_CTRL: u32 = 0x00120075;
 pub const DEVID_FAN_BOOST: u32 = 0x00110018;
 
+// ── WMI method ids ────────────────────────────────────────────────────
+
+/// `ASUS_WMI_METHODID_DSTS`: device status.
+pub const METHODID_DSTS: u32 = 0x5354_5344;
+/// `ASUS_WMI_METHODID_DCTS`: device status on `_UID` "ASUSWMI" firmware.
+pub const METHODID_DCTS: u32 = 0x5354_4344;
+/// `ASUS_WMI_METHODID_DEVS`: device set.
+pub const METHODID_DEVS: u32 = 0x5356_4544;
+/// `ASUS_WMI_UNSUPPORTED_METHOD`.
+pub const UNSUPPORTED_METHOD: u32 = 0xFFFF_FFFE;
+/// `ASUS_WMI_DSTS_PRESENCE_BIT`.
+pub const DSTS_PRESENCE_BIT: u32 = 0x0001_0000;
+/// `ASUS_FAN_BOOST_MODES_MASK`: the overboost and silent mode bits.
+const FAN_BOOST_MODES_MASK: u32 = 0x03;
+
 // ── Thermal throttle policy ───────────────────────────────────────────
 
-/// ASUS thermal throttle policy.
-/// Reference: `asus-wmi.c::enum throttle_thermal_policy` (line ~820).
+/// ASUS thermal throttle policy: the values written to
+/// `ASUS_WMI_DEVID_THROTTLE_THERMAL_POLICY`.
+/// Reference: `asus-wmi.c` `ASUS_THROTTLE_THERMAL_POLICY_DEFAULT` (0),
+/// `_OVERBOOST` (1), `_SILENT` (2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ThrottlePolicy {
-    /// Quiet / power-save mode.
-    Quiet = 0,
-    /// Balanced (default).
-    Balanced = 1,
-    /// Turbo / performance mode.
-    Turbo = 2,
+    /// Balanced (`ASUS_THROTTLE_THERMAL_POLICY_DEFAULT`).
+    Balanced = 0,
+    /// Turbo / performance (`_OVERBOOST`).
+    Turbo = 1,
+    /// Quiet / power-save (`_SILENT`).
+    Quiet = 2,
 }
 
-static THROTTLE_POLICY: AtomicU32 = AtomicU32::new(1);
+static THROTTLE_POLICY: AtomicU32 = AtomicU32::new(ThrottlePolicy::Balanced as u32);
 
-/// Get the current throttle thermal policy.
+/// Get the current throttle thermal policy (the last one written; the
+/// firmware has no read for it).
 pub fn throttle_policy() -> ThrottlePolicy {
     match THROTTLE_POLICY.load(Ordering::Relaxed) {
-        0 => ThrottlePolicy::Quiet,
-        2 => ThrottlePolicy::Turbo,
+        1 => ThrottlePolicy::Turbo,
+        2 => ThrottlePolicy::Quiet,
         _ => ThrottlePolicy::Balanced,
     }
 }
 
 /// Set the throttle thermal policy by writing `DEVID_THERMAL_CTRL`.
 ///
-/// Reference: `asus-wmi.c::throttle_thermal_policy_set_default()` —
-/// calls `asus_wmi_set_devstate(DEVID_THERMAL_CTRL, value, NULL)`.
-pub fn set_throttle_policy(policy: ThrottlePolicy) {
+/// Reference: `asus-wmi.c::throttle_thermal_policy_write()` — the mode
+/// is recorded first, then `asus_wmi_set_devstate`; a result other
+/// than 1 is EIO.
+///
+/// LINUX-GAP: Vivobooks that expose
+/// `ASUS_WMI_DEVID_THROTTLE_THERMAL_POLICY_VIVO` (other value order) are
+/// not handled; the profile registers only where the standard devid is
+/// present.
+pub fn set_throttle_policy(policy: ThrottlePolicy) -> Result<(), AsusWmiError> {
     THROTTLE_POLICY.store(policy as u32, Ordering::Release);
-    set_devstate(DEVID_THERMAL_CTRL, policy as u32);
+    match set_devstate(DEVID_THERMAL_CTRL, policy as u32)? {
+        1 => Ok(()),
+        _ => Err(AsusWmiError::Io),
+    }
 }
 
 // ── Fan curve ─────────────────────────────────────────────────────────
@@ -175,51 +204,145 @@ pub fn fan_boost_mode() -> FanBoostMode {
 
 /// Set the fan boost mode by writing `DEVID_FAN_BOOST`.
 ///
-/// Reference: `asus-wmi.c::fan_boost_mode_set()` — calls
-/// `asus_wmi_set_devstate(ASUS_WMI_DEVID_FAN_BOOST_MODE, value)`.
-pub fn set_fan_boost_mode(mode: FanBoostMode) {
+/// Reference: `asus-wmi.c::fan_boost_mode_write()` — the mode is
+/// recorded first, then `asus_wmi_set_devstate`; a result other than 1
+/// is EIO.
+pub fn set_fan_boost_mode(mode: FanBoostMode) -> Result<(), AsusWmiError> {
     FAN_BOOST_MODE.store(mode as u32, Ordering::Release);
-    set_devstate(DEVID_FAN_BOOST, mode as u32);
+    match set_devstate(DEVID_FAN_BOOST, mode as u32)? {
+        1 => Ok(()),
+        _ => Err(AsusWmiError::Io),
+    }
 }
 
 // ── Optimus GPU power ─────────────────────────────────────────────────
 
 static DGPU_ENABLED: AtomicBool = AtomicBool::new(true);
 
-/// Return whether the discrete GPU is enabled.
-/// Reference: `asus-wmi.c` GPU MUX (`DEVID_GPU_MUX`) — 0=iGPU, 1=dGPU.
+/// Return whether the discrete GPU is enabled (the last state written).
 pub fn dgpu_enabled() -> bool {
     DGPU_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Enable or disable the discrete GPU (Optimus MUX switch).
-/// Reference: `asus-wmi.c::dgpu_disable_store()` — writes `DEVID_GPU_MUX`.
-pub fn set_dgpu_enabled(enabled: bool) {
-    DGPU_ENABLED.store(enabled, Ordering::Release);
-    set_devstate(DEVID_GPU_MUX, if enabled { 1 } else { 0 });
+/// Enable or disable the discrete GPU.
+/// Reference: `asus-wmi.c::dgpu_disable_store()` — writes `disable`
+/// (1 = dGPU off) to `ASUS_WMI_DEVID_DGPU`; a result above 1 is EIO.
+/// (`DEVID_GPU_MUX` is the separate MUX mode, `gpu_mux_mode`.)
+pub fn set_dgpu_enabled(enabled: bool) -> Result<(), AsusWmiError> {
+    match set_devstate(DEVID_DGPU, u32::from(!enabled))? {
+        r if r > 1 => Err(AsusWmiError::Io),
+        _ => {
+            DGPU_ENABLED.store(enabled, Ordering::Release);
+            Ok(())
+        }
+    }
 }
 
 // ── WMI devstate helper ───────────────────────────────────────────────
 
-/// Call the ASUS WMI `DEVS` (device set) method with `devid` and `ctrl`.
-///
-/// Reference: `asus-wmi.c::asus_wmi_set_devstate()` — invokes the WMI
-/// GUID method `ASUS_WMI_MGMT_GUID` with method_id=1 (DEVS), and args
-/// `[instance=0, devid, ctrl_param]`.
-pub fn set_devstate(devid: u32, ctrl: u32) {
-    let guids = narf_aml::wmi::list_guids();
-    let guid_bytes = crate::wmi_vendors::guid_str_to_bytes(ASUS_WMI_GUID);
-    if let Some(gb) = guid_bytes {
-        for g in &guids {
-            if g.guid == gb {
-                let args = [
-                    narf_aml::Value::Integer(devid as u64),
-                    narf_aml::Value::Integer(ctrl as u64),
-                ];
-                let _ = narf_aml::wmi::invoke_method(g, 1, &args);
-                break;
-            }
-        }
+/// An `asus_wmi_evaluate_method` failure.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AsusWmiError {
+    /// `-EIO`: the WMI method failed (or no management GUID).
+    Io,
+    /// `-ENODEV`: the firmware returned `ASUS_WMI_UNSUPPORTED_METHOD`
+    /// (or, from DSTS, `~0`).
+    NoDevice,
+}
+
+/// `struct bios_args`: six packed little-endian u32s, `arg0`..`arg5`.
+pub fn bios_args(arg0: u32, arg1: u32, arg2: u32) -> [u8; 24] {
+    let mut args = [0u8; 24];
+    args[0..4].copy_from_slice(&arg0.to_le_bytes());
+    args[4..8].copy_from_slice(&arg1.to_le_bytes());
+    args[8..12].copy_from_slice(&arg2.to_le_bytes());
+    args
+}
+
+/// `asus_wmi_evaluate_method3` on the management method `wm` (the GUID's
+/// `WMxx`): `wmi_evaluate_method(ASUS_WMI_MGMT_GUID, 0, method_id,
+/// bios_args)`, i.e. `WMxx(0, method_id, Buffer(bios_args))`. An Integer
+/// result is the return value (0 otherwise); `UNSUPPORTED_METHOD` is
+/// ENODEV.
+pub fn evaluate_method3_on(
+    acpi: &dyn crate::battery_hook::AcpiMethods,
+    wm: &str,
+    method_id: u32,
+    arg0: u32,
+    arg1: u32,
+    arg2: u32,
+) -> Result<u32, AsusWmiError> {
+    use narf_aml::Value;
+    let out = acpi
+        .evaluate(
+            wm,
+            &[
+                Value::Integer(0),
+                Value::Integer(u64::from(method_id)),
+                Value::Buffer(bios_args(arg0, arg1, arg2).to_vec()),
+            ],
+        )
+        .map_err(|_| AsusWmiError::Io)?;
+    let tmp = match out {
+        Some(Value::Integer(v)) => v as u32,
+        _ => 0,
+    };
+    if tmp == UNSUPPORTED_METHOD {
+        return Err(AsusWmiError::NoDevice);
+    }
+    Ok(tmp)
+}
+
+/// The management GUID's `WMxx` method, when the GUID is enumerated.
+pub fn mgmt_method() -> Option<alloc::string::String> {
+    let want = crate::wmi_vendors::guid_str_to_bytes(ASUS_WMI_GUID)?;
+    narf_aml::wmi::list_guids()
+        .into_iter()
+        .find(|g| g.guid == want)?
+        .method_path()
+}
+
+/// `asus->dsts_id`, chosen at probe from the WMI device's `_UID`.
+static DSTS_ID: AtomicU32 = AtomicU32::new(METHODID_DSTS);
+
+/// `asus_wmi_evaluate_method(method_id, arg0, arg1, &retval)`.
+pub fn evaluate_method(method_id: u32, arg0: u32, arg1: u32) -> Result<u32, AsusWmiError> {
+    let wm = mgmt_method().ok_or(AsusWmiError::Io)?;
+    evaluate_method3_on(
+        &crate::battery_hook::AmlMethods,
+        &wm,
+        method_id,
+        arg0,
+        arg1,
+        0,
+    )
+}
+
+/// `asus_wmi_set_devstate`: `DEVS(dev_id, ctrl_param)`, returning the
+/// firmware's result word.
+pub fn set_devstate(dev_id: u32, ctrl: u32) -> Result<u32, AsusWmiError> {
+    evaluate_method(METHODID_DEVS, dev_id, ctrl)
+}
+
+/// `asus_wmi_get_devstate`: DSTS (or DCTS) of `dev_id`; `~0` is ENODEV.
+pub fn get_devstate(dev_id: u32) -> Result<u32, AsusWmiError> {
+    match evaluate_method(DSTS_ID.load(Ordering::Acquire), dev_id, 0)? {
+        u32::MAX => Err(AsusWmiError::NoDevice),
+        v => Ok(v),
+    }
+}
+
+/// `asus_wmi_dev_is_present`.
+pub fn dev_is_present(dev_id: u32) -> bool {
+    get_devstate(dev_id).is_ok_and(|v| v & DSTS_PRESENCE_BIT != 0)
+}
+
+/// `asus_wmi_platform_init`'s DSTS choice: `_UID` "ASUSWMI" uses DCTS,
+/// any other `_UID` DSTS; no `_UID` fails the probe.
+pub fn dsts_id_for_uid(uid: Option<&narf_aml::Value>) -> Option<u32> {
+    match uid? {
+        narf_aml::Value::String(s) if s == "ASUSWMI" => Some(METHODID_DCTS),
+        _ => Some(METHODID_DSTS),
     }
 }
 
@@ -298,13 +421,11 @@ fn on_asus_event(ev: &narf_aml::wmi::WmiEvent) {
 /// starts unblocked and tracks software writes.
 /// Reference: `asus-wmi.c::asus_wmi_rfkill_ops` / set_devstate.
 fn rfkill_set_wlan(blocked: bool) -> bool {
-    set_devstate(DEVID_WLAN, if blocked { 0 } else { 1 });
-    true
+    set_devstate(DEVID_WLAN, u32::from(!blocked)).is_ok()
 }
 
 fn rfkill_set_bluetooth(blocked: bool) -> bool {
-    set_devstate(DEVID_BLUETOOTH, if blocked { 0 } else { 1 });
-    true
+    set_devstate(DEVID_BLUETOOTH, u32::from(!blocked)).is_ok()
 }
 
 fn profile_get() -> Option<crate::platform_profile::PlatformProfile> {
@@ -328,51 +449,72 @@ fn profile_set(p: crate::platform_profile::PlatformProfile) -> bool {
         P::Performance => ThrottlePolicy::Turbo,
         _ => return false,
     };
-    set_throttle_policy(policy);
-    true
+    set_throttle_policy(policy).is_ok()
 }
 
 /// Initialise the ASUS WMI platform driver.
-/// Reference: `asus-wmi.c::asus_wmi_probe()` — registers the WMI
-/// event handler for `ASUS_WMI_MGMT_GUID`.
+/// Reference: `asus-wmi.c::asus_wmi_add()` — `asus_wmi_platform_init`
+/// (the `_UID` DSTS choice; no `_UID` fails the probe), then each
+/// feature registers only where its devid is present.
 pub fn init() {
-    let guids = narf_aml::wmi::list_guids();
-    let guid_bytes = crate::wmi_vendors::guid_str_to_bytes(ASUS_WMI_GUID);
-    if let Some(gb) = guid_bytes {
-        for g in &guids {
-            if g.guid == gb {
-                narf_aml::wmi::subscribe_event(g, on_asus_event);
-                // The GUID's presence is the probe: register the
-                // rfkill radios and the throttle-policy profile
-                // backend (asus-wmi.c registers both from probe).
-                crate::rfkill::register_radio(
-                    "asus-wlan",
-                    crate::rfkill::RadioType::Wlan,
-                    Some(rfkill_set_wlan),
-                );
-                crate::rfkill::register_radio(
-                    "asus-bluetooth",
-                    crate::rfkill::RadioType::Bluetooth,
-                    Some(rfkill_set_bluetooth),
-                );
-                use crate::platform_profile::PlatformProfile as P;
-                const CHOICES: &[P] = &[P::Quiet, P::Balanced, P::Performance];
-                crate::platform_profile::register_backend(
-                    crate::platform_profile::ProfileBackend {
-                        name: "asus-wmi",
-                        choices: CHOICES,
-                        get: profile_get,
-                        set: profile_set,
-                    },
-                );
-                // The GUID's presence is also the fan probe: expose
-                // the fan boost mode as a CoolingDevice so the
-                // thermal governor can drive it (#911).
-                crate::fan::register_asus_fan();
-                // `asus_wmi_battery_init`: the RSOC charge threshold.
-                let _ = crate::battery_charge::asus::register(g);
-            }
-        }
+    use crate::battery_hook::AcpiMethods;
+    let Some(want) = crate::wmi_vendors::guid_str_to_bytes(ASUS_WMI_GUID) else {
+        return;
+    };
+    let Some(g) = narf_aml::wmi::list_guids()
+        .into_iter()
+        .find(|g| g.guid == want)
+    else {
+        return;
+    };
+    let uid = crate::battery_hook::AmlMethods
+        .evaluate(&alloc::format!("{}._UID", g.device_path), &[])
+        .ok()
+        .flatten();
+    let Some(dsts_id) = dsts_id_for_uid(uid.as_ref()) else {
+        return;
+    };
+    DSTS_ID.store(dsts_id, Ordering::Release);
+    narf_aml::wmi::subscribe_event(&g, on_asus_event);
+    // `asus_new_rfkill`: a radio whose devid is not present is skipped.
+    if dev_is_present(DEVID_WLAN) {
+        crate::rfkill::register_radio(
+            "asus-wlan",
+            crate::rfkill::RadioType::Wlan,
+            Some(rfkill_set_wlan),
+        );
+    }
+    if dev_is_present(DEVID_BLUETOOTH) {
+        crate::rfkill::register_radio(
+            "asus-bluetooth",
+            crate::rfkill::RadioType::Bluetooth,
+            Some(rfkill_set_bluetooth),
+        );
+    }
+    // `platform_profile_setup`: only with the throttle policy devid,
+    // and the default policy is written at probe.
+    if dev_is_present(DEVID_THERMAL_CTRL) {
+        use crate::platform_profile::PlatformProfile as P;
+        const CHOICES: &[P] = &[P::Quiet, P::Balanced, P::Performance];
+        crate::platform_profile::register_backend(crate::platform_profile::ProfileBackend {
+            name: "asus-wmi",
+            choices: CHOICES,
+            get: profile_get,
+            set: profile_set,
+        });
+        let _ = set_throttle_policy(ThrottlePolicy::Balanced);
+    }
+    // `fan_boost_mode_check_present`: present with at least one mode
+    // bit. The fan boost mode is exposed as a CoolingDevice so the
+    // thermal governor can drive it (#911).
+    if get_devstate(DEVID_FAN_BOOST)
+        .is_ok_and(|v| v & DSTS_PRESENCE_BIT != 0 && v & FAN_BOOST_MODES_MASK != 0)
+    {
+        crate::fan::register_asus_fan();
+    }
+    // `asus_wmi_battery_init`: the RSOC charge threshold.
+    if let Some(wm) = g.method_path() {
+        let _ = crate::battery_charge::asus::register(&wm, dsts_id);
     }
 }
 
@@ -382,7 +524,8 @@ pub fn init() {
 #[doc(hidden)]
 pub fn __test_reset() {
     EVENT_COUNT.store(0, Ordering::Relaxed);
-    THROTTLE_POLICY.store(1, Ordering::Relaxed);
+    THROTTLE_POLICY.store(ThrottlePolicy::Balanced as u32, Ordering::Relaxed);
+    DSTS_ID.store(METHODID_DSTS, Ordering::Relaxed);
     FAN_BOOST_MODE.store(0, Ordering::Relaxed);
     DGPU_ENABLED.store(true, Ordering::Relaxed);
     *FAN_CURVE.lock() = FanCurve {

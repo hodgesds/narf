@@ -372,14 +372,20 @@ fn smoke_battery_hook_system76_asus_ideapad() -> TestResult {
             })
             .method(ASUS_WM, |a| match a.get(2) {
                 // DSTS(RSOC): present; DEVS(RSOC, v): 1 = done.
-                Some(Value::Buffer(b)) if int(a, 1) == u64::from(asus::METHODID_DSTS) => {
+                Some(Value::Buffer(b))
+                    if int(a, 1) == u64::from(crate::asus_wmi::METHODID_DSTS) =>
+                {
                     ret(if b[0..4] == asus::DEVID_RSOC.to_le_bytes() {
                         0x0001_0000
                     } else {
                         0
                     })
                 }
-                Some(Value::Buffer(_)) if int(a, 1) == u64::from(asus::METHODID_DEVS) => ret(1),
+                Some(Value::Buffer(_))
+                    if int(a, 1) == u64::from(crate::asus_wmi::METHODID_DEVS) =>
+                {
+                    ret(1)
+                }
                 _ => ret(0xFFFF_FFFE),
             })
             .method(&alloc::format!("{VPC}.GBMD"), move |_| {
@@ -422,7 +428,7 @@ fn smoke_battery_hook_system76_asus_ideapad() -> TestResult {
     }
 
     // ASUS: the threshold is reset to 100 at add, then cached.
-    let a = asus::Asus::new(acpi.clone(), ASUS_WM, asus::METHODID_DSTS);
+    let a = asus::Asus::new(acpi.clone(), ASUS_WM, crate::asus_wmi::METHODID_DSTS);
     if !a.dev_is_present(asus::DEVID_RSOC) {
         return TestResult::Fail("ASUS RSOC presence");
     }
@@ -436,7 +442,7 @@ fn smoke_battery_hook_system76_asus_ideapad() -> TestResult {
         if reset
             != vec![
                 Value::Integer(0),
-                Value::Integer(u64::from(asus::METHODID_DEVS)),
+                Value::Integer(u64::from(crate::asus_wmi::METHODID_DEVS)),
                 Value::Buffer(args.to_vec()),
             ]
             || bat.show("charge_control_end_threshold").as_deref() != Ok("100\n")

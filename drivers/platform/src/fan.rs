@@ -509,13 +509,15 @@ impl CoolingDevice for AsusFan {
         // Coalesce, as in ThinkpadFan::set_level — each change is a
         // WMI method invocation.
         if self.last.swap(want as u32, Ordering::AcqRel) != want as u32 {
-            crate::asus_wmi::set_fan_boost_mode(want);
+            // `set_level` has no error path; a refused write leaves the
+            // recorded mode, as `fan_boost_mode_store` does.
+            let _ = crate::asus_wmi::set_fan_boost_mode(want);
         }
     }
 }
 
 /// Register the ASUS fan as a cooling device. Called from
-/// `asus_wmi::init()` when the ASUS WMI GUID is present (the
+/// `asus_wmi::init()` when the fan boost devid is present (the
 /// driver's probe). Registration failure is logged, never
 /// swallowed silently.
 #[cfg(target_arch = "x86_64")]
