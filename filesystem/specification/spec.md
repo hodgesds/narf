@@ -2667,7 +2667,13 @@ registered driver and `/sys/kernel/iommu_groups/<n>/{devices/,type,
 reserved_regions}` (the directory is empty while no IOMMU translates), and
 follows the bus crate's events: a rescanned function alone is populated
 and announced (`add`), a removed one announced (`remove`) and unpublished
-with its links, and bind / unbind update the `driver` links. The ACPI owner
+with its links, and bind / unbind update the `driver` links. Bind,
+unbind, driver-set and MSI-vector changes arrive from driver paths
+(possibly under a driver's spinlock), so they are queued and applied in
+order by a `system_wq` work, by every PCI sysfs write once its bus
+operation returns, and before an add or remove; add and remove come from
+rescan / remove outside any probe and are applied inline, so a re-added
+function is populated before a driver can bind it. The ACPI owner
 (`power/`) installs `sysfs::pci_dev::firmware_attrs` as a PCI function hook
 once ACPI companions resolve, which republishes the companion-dependent
 files. `firmware_node` is not published: NARF has no ACPI device kobjects.

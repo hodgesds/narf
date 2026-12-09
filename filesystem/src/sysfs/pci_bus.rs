@@ -12,16 +12,31 @@
 //! `pci_drv_attrs` (`drivers/pci/pci-driver.c`), `pci_slot_ktype`
 //! (`drivers/pci/slot.c`), `iommu_group_ktype` / `iommu_group_attr_*`
 //! (`drivers/iommu/iommu.c`).
+//!
+//! Bind, unbind, driver-set and MSI-vector changes are reported from
+//! inside driver paths — a probe that enables MSI, possibly holding its
+//! own spinlock — so their sysfs updates are queued ([`defer`]) and
+//! applied in order outside them ([`apply_pending`]): by a `system_wq`
+//! work, by every PCI sysfs write once its bus operation returned (so a
+//! write's own effect is visible when it completes), and before an add
+//! or remove. Add and remove are applied inline: `pci_remove` reports
+//! them from a rescan or remove, outside any probe and holding no
+//! spinlock (its rescan-remove and device locks are flag locks), and a
+//! re-added function's first populate — the one that sizes its BARs —
+//! must land before `device_attach` can hand it to a driver.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::pci_events::PciEvent;
 use narf_bus::registry::BusRegistryCap;
-use narf_bus::{BusDevice, BusKind};
+use narf_bus::{BusDevice, BusKind, PcieAddr};
 use narf_capabilities::{Cap, Grant};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use super::pci_dev::{add_store_attr, device_kobj, errno};
 use super::{
@@ -223,12 +238,44 @@ fn clear_bin_ops(kobj: &Arc<Kobject>) {
     }
 }
 
-/// `device_release_driver`: the `driver` link and the driver's link to
-/// the function go.
+/// `/sys/bus/pci/drivers/<driver>/`, created with the driver's link.
+fn driver_dir(driver: &str) -> Arc<Kobject> {
+    let root = get_root();
+    let bus = get_or_create_child(&root, "bus");
+    let pci = get_or_create_child(&bus, "pci");
+    let drivers = get_or_create_child(&pci, "drivers");
+    get_or_create_child(&drivers, driver)
+}
+
+/// `driver_sysfs_add`: the `driver` link and the driver's link to the
+/// function, while `driver` still has it.
+fn bound(d: &BusDevice, driver: &'static str) {
+    let BusKind::Pcie { addr, .. } = d.kind else {
+        return;
+    };
+    let Some(kobj) = device_kobj(addr) else {
+        return;
+    };
+    if narf_bus::pci_driver_core::bound_driver(d.addr) != Some(driver) {
+        return;
+    }
+    let slot = pci_slot_name(addr);
+    driver_dir(driver).add_symlink(
+        slot.clone(),
+        format!("../../../../devices/{}/{slot}", pci_host_name(addr)),
+    );
+    kobj.add_symlink("driver", format!("../../../bus/pci/drivers/{driver}"));
+}
+
+/// `driver_sysfs_remove`: the `driver` link and the driver's link to the
+/// function go, unless the same driver has bound it again since.
 fn unbound(d: &BusDevice, driver: &str) {
     let BusKind::Pcie { addr, .. } = d.kind else {
         return;
     };
+    if narf_bus::pci_driver_core::bound_driver(d.addr) == Some(driver) {
+        return;
+    }
     if let Some(kobj) = device_kobj(addr) {
         kobj.remove_symlink("driver");
     }
@@ -242,40 +289,146 @@ fn unbound(d: &BusDevice, driver: &str) {
     }
 }
 
-fn on_event(ev: &PciEvent) {
-    match ev {
-        PciEvent::Added(d) => {
-            // `device_add`: this function's kobject and attributes, its
-            // slot and IOMMU group, then KOBJ_ADD.
-            super::populate_pci_function(d.addr);
-            sync_slots();
-            sync_iommu_groups();
-            if let BusKind::Pcie { addr, .. } = d.kind {
-                if let Some(kobj) = device_kobj(addr) {
-                    kobject_emit_uevent(&kobj, UeventAction::Add);
-                }
-            }
+/// `device_add` for a function a rescan found: this function's kobject
+/// and attributes, its slot and IOMMU group, then KOBJ_ADD.
+fn added(d: &BusDevice) {
+    super::populate_pci_function(d.addr);
+    sync_slots();
+    sync_iommu_groups();
+    if let BusKind::Pcie { addr, .. } = d.kind {
+        if let Some(kobj) = device_kobj(addr) {
+            kobject_emit_uevent(&kobj, UeventAction::Add);
         }
-        PciEvent::Removed(d) => {
-            removed(d);
-            sync_slots();
-            sync_iommu_groups();
-        }
-        PciEvent::Bound(..) => super::publish_pci_driver_bindings(),
-        PciEvent::Unbound(d, driver) => unbound(d, driver),
-        PciEvent::DriversChanged => sync_drivers(),
     }
 }
 
+/// A sysfs update reported from a driver path, applied later.
+#[derive(Copy, Clone, Debug)]
+enum Pending {
+    Bound(BusDevice, &'static str),
+    Unbound(BusDevice, &'static str),
+    DriversChanged,
+    Msi(PcieAddr),
+}
+
+static PENDING: IrqSafeSpinLock<Vec<Pending>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Held by the one context applying [`PENDING`], so updates land in the
+/// order they were reported.
+static APPLYING: AtomicBool = AtomicBool::new(false);
+
+/// How long a PCI sysfs write waits for another context's apply.
+const APPLY_WAIT_MS: u64 = 10_000;
+
+static APPLY_WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(apply_work));
+
+fn apply_work(_: WorkRef) {
+    apply_pending();
+}
+
+/// Queue `update` and kick the work that applies it. Takes only the queue
+/// lock and the workqueue's pool lock (both leaf locks, callable with a
+/// driver's spinlock held); a duplicate state sync already queued is not
+/// queued twice.
+fn defer(update: Pending) {
+    {
+        let mut q = PENDING.lock();
+        let queued = q.iter().any(|p| match (p, &update) {
+            (Pending::DriversChanged, Pending::DriversChanged) => true,
+            (Pending::Msi(a), Pending::Msi(b)) => a == b,
+            _ => false,
+        });
+        if queued {
+            return;
+        }
+        q.push(update);
+    }
+    // Before the workqueues exist (early boot) this queues nothing; the
+    // next PCI sysfs write, add or remove applies the queue, and the Late
+    // `publish_pci_driver_bindings` covers boot-time bindings.
+    // SAFETY: a static work is never moved or freed.
+    let _ = unsafe { workqueue::queue_work(workqueue::system_wq(), &APPLY_WORK) };
+}
+
+/// Apply every queued update, in order. Returns once the queue is empty,
+/// waiting (bounded) for another context that is applying it. Must not be
+/// called with a spinlock held or from an applied update.
+pub(super) fn apply_pending() {
+    let take = || {
+        APPLYING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    };
+    if !take() {
+        let mut taken = false;
+        let _ = narf_scheduler::responsive_spin_until(
+            || {
+                taken = take();
+                taken
+            },
+            narf_time::Deadline::after_ms(APPLY_WAIT_MS),
+        );
+        if !taken {
+            return;
+        }
+    }
+    loop {
+        let batch = core::mem::take(&mut *PENDING.lock());
+        if batch.is_empty() {
+            break;
+        }
+        for update in batch {
+            match update {
+                Pending::Bound(d, driver) => bound(&d, driver),
+                Pending::Unbound(d, driver) => unbound(&d, driver),
+                Pending::DriversChanged => sync_drivers(),
+                Pending::Msi(addr) => {
+                    if let Some(kobj) = device_kobj(addr) {
+                        super::pci_dev::sync_msi_irqs(&kobj, addr);
+                    }
+                }
+            }
+        }
+    }
+    APPLYING.store(false, Ordering::Release);
+}
+
+fn on_event(ev: &PciEvent) {
+    match *ev {
+        PciEvent::Added(d) => {
+            apply_pending();
+            added(&d);
+        }
+        PciEvent::Removed(d) => {
+            apply_pending();
+            removed(&d);
+            sync_slots();
+            sync_iommu_groups();
+        }
+        PciEvent::Bound(d, driver) => defer(Pending::Bound(d, driver)),
+        PciEvent::Unbound(d, driver) => defer(Pending::Unbound(d, driver)),
+        PciEvent::DriversChanged => defer(Pending::DriversChanged),
+    }
+}
+
+/// `pci_name` (`ssss:bb:dd.f`, hex) back to the function's address,
+/// without touching the registry: the MSI hook runs inside a driver's
+/// vector setup.
+fn parse_pci_name(name: &str) -> Option<PcieAddr> {
+    let (segment, rest) = name.split_once(':')?;
+    let (bus, rest) = rest.split_once(':')?;
+    let (device, function) = rest.split_once('.')?;
+    Some(PcieAddr::new(
+        u16::from_str_radix(segment, 16).ok()?,
+        u8::from_str_radix(bus, 16).ok()?,
+        u8::from_str_radix(device, 16).ok()?,
+        u8::from_str_radix(function, 16).ok()?,
+    ))
+}
+
 fn on_msi_change(dev_name: &str) {
-    let Some(d) = narf_bus::find_pci_device(dev_name) else {
-        return;
-    };
-    let BusKind::Pcie { addr, .. } = d.kind else {
-        return;
-    };
-    if let Some(kobj) = device_kobj(addr) {
-        super::pci_dev::sync_msi_irqs(&kobj, addr);
+    if let Some(addr) = parse_pci_name(dev_name) {
+        defer(Pending::Msi(addr));
     }
 }
 

@@ -436,6 +436,79 @@ kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_resource_files);
 
 /// An unbound, non-bridge, non-display function other than the host
 /// bridge: one whose removal disturbs no driver.
+/// Driver-path updates are queued, not applied inline, and the queue
+/// applies them in order: a state sync is queued once, an unbind whose
+/// driver no longer has the function drops its links, and MSI vectors
+/// resync.
+fn smoke_sysfs_pci_deferred_updates() -> TestResult {
+    use super::{apply_pending, defer, on_event, parse_pci_name, Pending, APPLYING, PENDING};
+    use core::sync::atomic::Ordering;
+    if parse_pci_name("0000:02:1f.7") != Some(PcieAddr::new(0, 2, 0x1f, 7))
+        || parse_pci_name("10001:00:00.0").is_some()
+        || parse_pci_name("0000:02:1f").is_some()
+    {
+        return TestResult::Fail("pci_name parse");
+    }
+    let Some((d, addr, kobj)) = pci_functions()
+        .into_iter()
+        .find(|(d, _, _)| narf_bus::pci_driver_core::bound_driver(d.addr).is_none())
+    else {
+        return TestResult::Skip("no unbound function");
+    };
+    const DRV: &str = "narf-test-deferred";
+    let slot = narf_bus::pci_name(addr);
+    // Stand in for an applier so the work cannot drain the queue here.
+    if APPLYING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return TestResult::Skip("another context is applying PCI updates");
+    }
+    super::driver_dir(DRV).add_symlink(slot.clone(), String::from("x"));
+    kobj.add_symlink("driver", format!("../../../bus/pci/drivers/{DRV}"));
+    defer(Pending::Msi(addr));
+    defer(Pending::Msi(addr));
+    on_event(&narf_bus::pci_events::PciEvent::Unbound(d, DRV));
+    let (msi, unbinds) = {
+        let q = PENDING.lock();
+        (
+            q.iter()
+                .filter(|p| matches!(p, Pending::Msi(a) if *a == addr))
+                .count(),
+            q.iter()
+                .filter(|p| matches!(p, Pending::Unbound(_, n) if *n == DRV))
+                .count(),
+        )
+    };
+    let linked = kobj.get_symlink("driver").is_some();
+    APPLYING.store(false, Ordering::Release);
+    apply_pending();
+    let unlinked =
+        kobj.get_symlink("driver").is_none() && super::driver_dir(DRV).get_symlink(&slot).is_none();
+    if let Some(drivers) = get_root()
+        .get_child("bus")
+        .and_then(|b| b.get_child("pci"))
+        .and_then(|p| p.get_child("drivers"))
+    {
+        drivers.remove_child(DRV);
+    }
+    if msi != 1 || unbinds != 1 || !linked {
+        return TestResult::Fail("driver-path updates must queue (state syncs once)");
+    }
+    if !unlinked {
+        return TestResult::Fail("queued unbind left the links");
+    }
+    if !PENDING.lock().is_empty() {
+        return TestResult::Fail("apply left updates queued");
+    }
+    let vectors = narf_interrupts::irq_desc::msi_vectors_of(&slot);
+    if vectors.is_empty() != kobj.get_child("msi_irqs").is_none() {
+        return TestResult::Fail("msi_irqs out of step after apply");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_deferred_updates);
+
 fn removable_function() -> Option<(BusDevice, PcieAddr)> {
     pci_functions().into_iter().find_map(|(d, addr, _)| {
         let class = d.id.class >> 16;

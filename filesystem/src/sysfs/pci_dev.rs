@@ -88,6 +88,20 @@ pub(super) fn kstrtoul0(buf: &[u8]) -> Result<u64, FsError> {
     }
 }
 
+/// A PCI write's store: the bus operation, then the sysfs updates it
+/// queued (bind / unbind links, MSI vectors), so they are visible when the
+/// write returns.
+fn applying<G>(store: G) -> impl Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static
+where
+    G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
+{
+    move |buf| {
+        let r = store(buf);
+        super::pci_bus::apply_pending();
+        r
+    }
+}
+
 /// Add a write-only attribute declared with `mode` (no `show`: reading is
 /// refused, as kernfs refuses a read open of a file with no read
 /// permission).
@@ -96,7 +110,9 @@ where
     G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
 {
     kobject_add_fallible_attr(kobj, name, || Err(FsError::PermissionDenied));
-    kobj.store_attrs.lock().insert(name, Arc::new(store));
+    kobj.store_attrs
+        .lock()
+        .insert(name, Arc::new(applying(store)));
     kobj.modes.lock().insert(name, mode);
 }
 
@@ -106,7 +122,7 @@ where
     F: Fn() -> String + Send + Sync + 'static,
     G: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
 {
-    kobject_add_writable_attr(kobj, name, show, store);
+    kobject_add_writable_attr(kobj, name, show, applying(store));
     kobj.modes.lock().insert(name, mode);
 }
 

@@ -1850,9 +1850,8 @@ fn pci_irq_line(device: &narf_bus::BusDevice) -> u8 {
 /// early sysfs population runs before `Stage::Device` probing binds
 /// anything, so a populate-time call alone would see an empty snapshot.
 ///
-/// A binding removed after publication (`driver_match::detach`) leaves
-/// its links behind until the next populate: stale-link removal on
-/// detach is a follow-up, not part of this change.
+/// A binding removed after publication (`driver_match::detach`) loses its
+/// links through the bus events `sysfs::pci_bus` follows.
 pub fn publish_pci_driver_bindings() {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
