@@ -89,10 +89,50 @@ BtrfsVolume::sync_fs(&self) -> Result<(), FsError>  // syncfs: commit + superblo
 ```
 
 All write profiles apply the commit metadata reserve check before staging
-another operation. Space pressure may commit a batch before `MAX_BATCH_OPS`;
-the operation cap is an upper bound, not a promised transaction size. Explicit
-sync commits the final partial batch. Tests inspecting committed tree roots
+another operation. A transaction ends as one ends in Linux, and for no other
+reason: its age reaches the commit interval (`transaction_kthread`; 30 s, or
+the `commit=` mount option), an operation's metadata reservation does not fit
+(space pressure: commit, then retry; `flush_space` with `COMMIT_TRANS`), an
+operation borrowed the global reserve (`FsBatch::must_commit`), or something
+asks for one (`sync`/`syncfs`, an `fsync` the tree-log cannot serve,
+administrative work, unmount). There is no bound on the number of operations
+(the 512-operation cap is gone: `smoke_btrfs_many_operations_one_transaction`).
+Explicit sync commits the open batch. Tests inspecting committed tree roots
 must sync successfully before checking their height.
+
+Discard (`discard`, `discard=async`, `discard=sync`, `nodiscard`)
+
+Linux 6.2+ defaults `discard=async` on non-rotational devices with discard
+support, and this driver does the same: a mount that does not name `discard`
+gets async when no member rotates and every member reports trim support
+(`device_opts::discard_option` — the "every member" bar is conservative, so
+one member without trim leaves the default off rather than trimming a
+subset); an explicit `discard`, `discard=sync`, `discard=async` or
+`nodiscard` always wins. The mode is the filesystem's (`VolCore`): a remount
+that does not name it keeps the mode, and `show_options` keeps listing it.
+
+What a durable commit freed is TRIMmed, never before: `unpin_through`
+enqueues the ranges it releases and re-pins them with `DISCARD_PIN_GEN`
+(`u64::MAX`, which no real transaction has) in the same critical section as
+the release, so the allocator can never hand a range out before its TRIM
+completes. The entry carries the reader epoch the ranges were retired at;
+a TRIM issues only once no running reader started in that epoch or earlier
+(`ReaderEpochs::epoch_clear`) — a TRIM while an older-epoch reader is active
+would return device garbage to it. The worker (`spawn_discard_worker`, one
+pass a second, off in kernel-test builds where tests drive `drain_discards`
+directly) pops entries without holding the queue lock, maps each logical
+range to its physical copies (`map_logical_stripes` bounded by
+`max_contiguous` — every copy for mirrored profiles, the data stripe only
+for RAID5/6), aligns and splits each copy by the member's discard
+granularity and maximum discard size (captured from the device topology at
+mount; 0 is "not reported" and reads as unbounded / the sector size), issues
+`BlockDevice::discard`, and only then releases the worker pin. Under
+`discard=sync` the same drain runs at the end of `write_staged_now`, so the
+commit that freed a range TRIMs it before the sync returns, bounded the same
+way (no reader is ever waited for). Turning discard off drops the queue and
+its pins, so the ranges become allocatable at once. TRIM is advisory
+throughout: a mapping failure or a TRIM error drops the piece, and the
+range stays allocated on the device either way.
 
 Every node for one `(filesystem core, fs-tree id, inode)` retains shared inode
 metadata, size, and mapping identity. Creation acquires that reference before
@@ -565,25 +605,80 @@ read-write. An unlinked inode's fs-verity items go with the rest of its items
 when it is evicted, as `btrfs_truncate_inode_items` removes every item of the
 inode.
 
-`fsync` and `fdatasync` of a file commit the open transaction and write its
-superblock if any change to the inode is not yet durable
-(`BtrfsVolume::sync_object`): staging records, per subvolume tree, the newest
-generation that edited a key of each objectid, and a file whose entry is
-gone or no newer than the last superblock written returns at once (Linux
-`btrfs_sync_file` with the inode's `last_trans` committed). On a directory,
-and for `syncfs`, everything staged so far is made durable
-(`sync_to_disk_exclusive`). Concurrent callers share commits: each waits for
-the operations in flight only, not for those queued behind them, and after
-the first has committed, the
+`fsync` and `fdatasync` of a regular file go through the tree-log
+(`BtrfsVolume::fsync_file`, `write::tree_log`; Linux `btrfs_sync_file`): the
+transaction does not commit. Staging records, per subvolume tree, the newest
+generation that edited a key of each objectid and the count of the staged
+operation that did; a file whose entry is gone or no newer than the last
+superblock written returns at once (`skip_inode_logging`). Otherwise, under
+the inode lock and joined to the transaction, the inode is logged: its
+items that differ from the committed tree — the inode item, its name
+references, all its xattrs, every file extent item that is new, changed or
+past the end of the file, a hole for each range that lost its data, and the
+checksums of the data extents the transaction created — go into the
+subvolume's log tree (owner `BTRFS_TREE_LOG_OBJECTID`, generation = the
+running transaction's). The inode lock is dropped, and the log is synced
+(`tree_log::sync_log`, Linux `btrfs_sync_log`): a log root tree naming every
+log tree is written, the last commit's superblock is waited for, and that
+superblock is rewritten with `log_root`/`log_root_level`/`log_root_transid`
+set — the transid is the running transaction's, the generation the log
+tree's blocks carry, which recovery reads the log-root tree with — pre-flush,
+FUA primary, mirrors, as for a commit. Concurrent `fsync`s share a sync
+(`log_transid` against the synced count); an inode already in the log and
+unchanged since writes nothing. A commit's superblock drops the pointer
+and the transid (`read_raw_superblock`), which is the end of the log.
+
+Log blocks are carved from the open batch's allocator and never recorded
+by the commit; they, and every data extent a log names that the
+transaction then drops, are pinned until the commit's superblock is durable
+(`log_gen`, `batch_stage_refs`). A log block is never rewritten: each
+logging copies its path from the last log root, so an interrupted sync
+leaves the previous log whole. An inode logged earlier and changed since is
+logged again by the next logging, and one unlinked since stays as it was
+logged, so every log on the device holds each of its inodes as some
+operation left it, never older than its last `fsync`
+(`smoke_btrfs_fsync_log_keeps_a_file_unlinked_since`).
+
+The transaction commits instead (`Logged::Commit`,
+Linux `BTRFS_LOG_FORCE_COMMIT`) for: `notreelog`; an allocator without a
+free-space tree; a subvolume created in this transaction; the log out of
+metadata space; any error on the way (`log_full_commit`, Linux
+`btrfs_set_log_full_commit`); and the cases Linux serves by logging more
+than the one inode, which this driver does not log yet — a directory, any
+inode that is not a regular file, an inode whose item carries generation 0
+(replay reads that as "the inode exists"), an inode the committed tree has whose
+names changed in this transaction, a new inode with an extended reference
+or in a directory that is itself new, a new inode displacing a name whose
+previous holder gained names in this transaction. A file with no link left
+is neither logged nor committed. On a directory, and for `syncfs`,
+everything staged so far is made durable (`sync_to_disk_exclusive`).
+Concurrent commits share: each waits for the operations in flight only,
+not for those queued behind them, and after the first has committed the
 others find their generation durable and return
-(`smoke_btrfs_fsync_waits_for_the_running_operation_only`; the `release`
-scenario's `group commit` crash case). `fdatasync`
-is not weaker: the size and extent items a write's data is read back through
-live in the open batch until it commits, so a device flush alone makes
-nothing of that write durable (`smoke_btrfs_fdatasync_survives_a_later_crash`;
-Linux `btrfs_sync_file` ignores `datasync` too). Neither goes through a tree
-log: the driver replays a log at mount and can write one (`write_log`), but
-`fsync` does not use it.
+(`smoke_btrfs_fsync_logs_beside_running_operations`; the `release`
+scenario's `group commit` crash case). `fdatasync` is not weaker: the size
+and extent items a write's data is read back through are logged either way
+(`smoke_btrfs_fdatasync_survives_a_later_crash`; Linux `btrfs_sync_file`
+logs the same inode state for both).
+
+At mount, `write::log_replay::replay_log` merges a pending log into the
+subvolume trees in Linux's order (`btrfs_recover_log_trees`): every logged
+inode item with its xattrs (`overwrite_item`, `replay_xattr_deletes`, the
+drop of extents past the logged size), then names (`add_inode_ref`,
+unlinking a conflicting entry first) and file extents (`replay_one_extent`:
+a new extent gets its extent item and the checksums from the log, a
+committed one a reference), then link counts
+(`fixup_inode_link_counts`), all as one transaction whose commit clears the
+pointer. The log's blocks and the data extents it names are withheld from
+every allocator for the duration. Directory items are replayed as before
+(`DIR_LOG_INDEX` ranges unlink what the log lacks, logged `DIR_INDEX`
+items are inserted with their `DIR_ITEM` twin). Under the `RootRw` profile
+the read-write gate admits
+a filesystem with a pending log only when `log_replay::replayable` finds
+nothing in it beyond what this replay covers in full (regular files; names
+only for files the committed tree lacks): a log Linux wrote for a directory
+keeps the mount read-only, with the log in place for Linux to replay.
+Tests: `drivers/fs/btrfs/treelog` (`src/tests/tree_log.rs`).
 
 Operations of different inodes run side by side (`txn_gate`, Linux
 `num_writers` and `TRANS_STATE_COMMIT_START`). An operation takes its locks
@@ -600,7 +695,7 @@ the transaction for its whole span (`begin_admin`). A commit closes the
 transaction: it waits for every joined operation to leave and lets none join
 until it is done, ahead of the joiners that arrived after it. A joined
 operation that needs a commit or a chunk of its own (`with_space_retry`, a
-full batch, growth, a shared tree made private) steps out, closes, does it
+batch that must commit, growth, a shared tree made private) steps out, closes, does it
 and joins again (`VolCore::exclusive`). One orphan is evicted at a time
 (`reaper`). Tested on four CPUs
 (`smoke_btrfs_concurrent_creates_get_distinct_numbers`,
@@ -622,7 +717,8 @@ read-only for its lifetime, is logged, and makes later read-write mounts of
 it fail. A read-write `mount -t btrfs` that cannot be honoured returns
 `FsError::ReadOnly` (EROFS). A read-only core with an unreplayed fsync log
 mounts the committed trees without replaying it (Linux `nologreplay`),
-logs a warning, and leaves the log for the next writable mount. Data extents are allocated only from DATA block
+logs a warning, and leaves the log for the next writable mount: files
+fsynced after the last commit show their committed state there. Data extents are allocated only from DATA block
 groups and tree blocks only from METADATA ones. A write through an open file
 uses the inode item from the tree, never the node's cached copy.
 
@@ -851,8 +947,7 @@ tree):
 | `cleanup_transaction` / `btrfs_handle_fs_error` on a write-out error (`scrub_continue`) | a failed write-out aborts the filesystem (loudly: every operation since the last durable generation is lost), puts the batch's subvolume roots back to the last durable commit (`WriteOut::rollback`), and a batch opened over it is dropped at its flush instead of committed (`flush_batch_closed`) |
 
 Who finishes the write-out: the committer, once the transaction is open
-again (`flush_batch_from` for an operation that filled the batch or the
-commit timer; `commit_through` for `fsync`/`syncfs`/`msync`), or — if that
+again (`flush_batch_from` for an operation whose batch must commit; `commit_through` for `fsync`/`syncfs`/`msync`), or — if that
 caller's future was cancelled — whoever next needs it: every commit before
 it starts (`commit_txn_inner`, so every other transaction run under
 `exclusive` sees it complete), administrative work (`begin_admin`, which
@@ -879,8 +974,9 @@ dirty node-cache entries survive invalidation, eviction, shrink and a
 device fill; a cancelled write-out is finished by the next sync, and a crash
 image cut before it shows the old generation; with a write-out held
 (`WRITE_OUT_HOLD`), a new operation completes, an fsync after the hand-over
-waits for the next commit, and crash images cut during, between and after
-the two overlapping commits each show exactly one generation; a failed
+logs its file and waits for the commit its log hangs off, and crash images
+cut during, between and after show the old generation, the new one, or the
+new one with the log replayed; a failed
 write-out with a later batch open aborts and leaves the device at the last
 durable generation. `smoke_btrfs_superblock_releases_only_its_own_pins`
 covers the per-generation pins.

@@ -25,7 +25,7 @@ the reservation, wall time — reported), `overwrite` (files of 1,000 to
 file is written back; single-page overwrites at random and in file order
 must not visit more fs-tree nodes, read more from the device or — loosely —
 take longer as the file's extent count grows; then sequential writes in
-128 KiB and 4 KiB calls, with MiB/s reported) and `release` (files of 1,
+128 KiB and 4 KiB calls, with MiB/s reported), `release` (files of 1,
 1,000 and 100,000 extents, a 256 MiB and a 1 GiB file on a 6 GiB filesystem,
 truncated to nothing and unlinked: each must succeed, allocate no METADATA
 chunk, and reserve no more per step than a step's worth; then truncates and
@@ -35,12 +35,24 @@ zero-range and a preallocation over 1,000 and 100,000 extents, with the
 device writes and tree nodes each step writes reported, and their crash
 cuts with the states each step boundary leaves, on filesystems with and
 without `no-holes`; and a directory orphan as Linux `rmdir` leaves one,
-evicted by the next mount). Every commit is audited against the
+evicted by the next mount) and `log-oracle` (Linux's verdict on a
+tree-log NARF wrote: NARF fsyncs a committed file and stops without
+committing, so the image carries a pending log; Linux userspace must
+replay it — a writable `btrfs check` — and the file must come back
+through `btrfs restore` and a NARF remount as it was fsynced, with the
+log gone and its transid the committed generation plus one). Every commit is audited against the
 on-disk free-space tree (in `scale`, every commit of its second workload
 pass), and the run reports the most any commit allocated beyond its batch's
 reservation. `scale` takes a few minutes and about 2 GiB of disk at the
 default `--ops`; it scales down with it and is then not held to the tree
 depth.
+An `fsync` of a file writes a tree-log instead of committing. The workload
+models it: a superblock that names a log must mount to the commit it hangs
+off with the log replayed — each logged file at its logged paths, as it was
+when the log was last written — and a commit's superblock rewritten without
+the log an `fsync` had synced fails the run. The scenarios that end a
+transaction with an `fsync` and count, cost or cut its commit (`release`,
+`scale`, `overwrite`, `enospc`) mount with `notreelog`.
 Defaults are seed 1, 2 seeds per scenario, 3000 ops in `root` (the others
 scale from it), 48 crash cut points in `root` (0 disables the crash pass),
 and 3 concurrent `btrfs check` processes. Run it with

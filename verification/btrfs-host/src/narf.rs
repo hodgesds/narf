@@ -124,8 +124,29 @@ pub fn mount_root_rw(
     root_subvol: &str,
     others: &[&str],
 ) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+    mount_root_with(fsid, root_subvol, others, "")
+}
+
+/// [`mount_root_rw`] with `notreelog`: every `fsync` commits the
+/// transaction instead of writing a tree-log. For the scenarios that end a
+/// transaction with an `fsync` and count, cost or cut its commit.
+pub fn mount_root_rw_notreelog(
+    fsid: &[u8; 16],
+    root_subvol: &str,
+    others: &[&str],
+) -> Result<Vec<Arc<dyn FsInstance>>, String> {
+    mount_root_with(fsid, root_subvol, others, ",notreelog")
+}
+
+fn mount_root_with(
+    fsid: &[u8; 16],
+    root_subvol: &str,
+    others: &[&str],
+    extra: &str,
+) -> Result<Vec<Arc<dyn FsInstance>>, String> {
     let uuid = uuid_string(fsid);
-    let cmdline = format!("root=UUID={uuid} rootflags=subvol=/{root_subvol},{FSTAB_OPTS} rw");
+    let cmdline =
+        format!("root=UUID={uuid} rootflags=subvol=/{root_subvol},{FSTAB_OPTS}{extra} rw");
     let spec = narf_filesystem::root_selector::RootSpec::from_cmdline(&cmdline);
     let plan = narf_filesystem::root_mount::plan_root(DiskPolicy::RootRw, true, &spec);
     if plan.read_only || plan.tmpfs_overlay || !plan.designate {
@@ -158,7 +179,7 @@ pub fn mount_root_rw(
     }
     out.push(root);
     for sv in others {
-        let fs = mount(&format!("subvol=/{sv},{FSTAB_OPTS}"), false)
+        let fs = mount(&format!("subvol=/{sv},{FSTAB_OPTS}{extra}"), false)
             .map_err(|e| format!("fstab mount of {sv}: {e:?}"))?;
         out.push(fs);
     }

@@ -85,7 +85,9 @@ mod free_space_edit_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "write/free_space_tests.rs"]
 mod free_space_tests;
+pub(crate) mod log_replay;
 pub(crate) mod reserve;
+pub(crate) mod tree_log;
 use crate::block_group::{self, BgHome};
 use crate::btree::{
     self, internal_blockptr, internal_child_slot, internal_key, leaf_item_data, leaf_item_key,
@@ -882,13 +884,14 @@ pub async fn cow_write_file<B: BlockDevice + 'static>(
         }
         with_space_retry(vol, || cow_write_file_once(vol, ino, inode, offset, data)).await
     };
-    flush_if_full(vol).await?;
+    flush_if_due(vol).await?;
     written
 }
 
-/// Commit the open batch if it filled while commits were held
+/// Commit the open batch if it came to need a commit
+/// ([`FsBatch::must_commit`]) while commits were held
 /// ([`crate::volume::VolCore::hold_commits`]).
-pub(crate) async fn flush_if_full<B: BlockDevice + 'static>(
+pub(crate) async fn flush_if_due<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
 ) -> Result<(), FsError> {
     if vol.commits_held() {
@@ -899,7 +902,7 @@ pub(crate) async fn flush_if_full<B: BlockDevice + 'static>(
         .lock()
         .await
         .as_ref()
-        .is_some_and(|batch| batch.is_full());
+        .is_some_and(|batch| batch.must_commit());
     if full {
         flush_batch_from(vol, FlushOrigin::StagingOperation).await?;
     }
@@ -1317,7 +1320,7 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
     edits.push(Edit::Upsert(inode_key, new_inode));
 
     batch_stage_refs(vol, batch, &edits, dropped_data, converted.added, new_data).await?;
-    let full = batch.is_full() && !vol.commits_held();
+    let full = batch.must_commit() && !vol.commits_held();
     drop(guard);
     // Staged: the batch records the extents now, and its allocator has them
     // (carved from it, or withheld from it when it was built).
@@ -1348,23 +1351,26 @@ fn fs_commit_from(out: CowOut, gen: u64, csum_type: u16) -> Result<FsCommit, FsE
 
 // ── Batched transaction ────────────────────────────────────────────
 
-/// How many operations accumulate into one on-disk transaction.
-///
-/// Every operation used to be its own transaction, which meant every single
-/// `create`/`unlink`/`write` paid a full commit: recording its blocks,
-/// then a writeout of the whole extent + csum + root + free-space set. Those
-/// costs are per *transaction*, not per operation, so batching amortises them.
-///
-/// Linux bounds a transaction by time and space pressure, and `fsync` covers
-/// whoever cannot wait. All three exist here ([`spawn_commit_timer`],
-/// [`reserve`], [`BtrfsVolume::sync_to_disk`]), so this is only a
-/// cap on what one commit must process, and a low one is not free: a commit
-/// on a real root takes hundreds of milliseconds and every writer queues behind
-/// it, and at a commit per eight operations a desktop session starting up ran
-/// them back to back, at some thirty write operations a second system-wide.
-pub(crate) const MAX_BATCH_OPS: usize = 512;
-
 /// Operations accumulated into one not-yet-committed transaction.
+///
+/// What ends a transaction is what ends one in Linux
+/// (`fs/btrfs/transaction.c`, `fs/btrfs/disk-io.c::transaction_kthread`,
+/// `fs/btrfs/space-info.c`), and nothing else:
+///
+///  * its age — [`spawn_commit_timer`] commits it once it has been open for
+///    the commit interval (`fs_info->commit_interval`, 30 s unless `commit=`);
+///  * space pressure — an operation whose metadata reservation does not fit
+///    commits it and retries ([`with_space_retry`], Linux `flush_space` with
+///    `COMMIT_TRANS`), and one that borrowed the global reserve commits it
+///    before anything else is accepted (`force_commit`);
+///  * an explicit request — `sync`/`syncfs`, an `fsync` the tree-log cannot
+///    serve, administrative work, unmount.
+///
+/// There is no bound on the number of operations: Linux has none (a
+/// transaction's size is bounded by the space its delayed refs and dirty
+/// metadata may reserve), and the cap this driver had (512 operations) made
+/// a busy desktop commit about once a second, every commit closing the
+/// transaction to all writers while it froze.
 ///
 /// The batch owns the three things that must be shared across its operations
 /// rather than rebuilt per operation:
@@ -1443,10 +1449,50 @@ impl FsBatch {
     }
 
     /// Whether the transaction must commit before it takes another
-    /// operation: it holds [`MAX_BATCH_OPS`], or one of them borrowed the
-    /// global reserve.
-    pub(crate) fn is_full(&self) -> bool {
-        self.ops >= MAX_BATCH_OPS || self.force_commit
+    /// operation: one of its operations borrowed the global reserve.
+    pub(crate) fn must_commit(&self) -> bool {
+        self.force_commit
+    }
+
+    /// For the tree-log: the batch's generation and the root subvolume
+    /// `tree_id` had when the batch opened — the committed tree a log of
+    /// this transaction is replayed over. `None` when the batch has not
+    /// touched the subvolume, or allocates without a free-space tree (log
+    /// blocks are carved from free space the commit never records, which
+    /// only the free-space view can give back).
+    fn log_base(&self, tree_id: u64) -> Option<(u64, (u64, u8))> {
+        if !matches!(self.alloc, Allocator::Reclaim { .. }) {
+            return None;
+        }
+        self.trees
+            .get(&tree_id)
+            .map(|tree| (self.gen, tree.base_root))
+    }
+
+    /// Metadata bytes the commit of the batch as it stands keeps back for
+    /// its own blocks (the bound [`batch_stage_refs`] holds every operation
+    /// to).
+    fn commit_need_bytes(&self, nodesize: u64) -> u64 {
+        let ref_items = |cow: &CowState| cow.shared.as_ref().map_or(0, |s| s.refs.item_count());
+        let (new_meta, freed_meta, refs) =
+            self.trees
+                .values()
+                .fold((0usize, 0usize, 0usize), |sum, tree| {
+                    (
+                        sum.0 + tree.cow.pending.len(),
+                        sum.1 + tree.cow.freed.len(),
+                        sum.2 + ref_items(&tree.cow),
+                    )
+                });
+        let load = reserve::CommitLoad {
+            new_data: self.new_data.len() as u64,
+            dropped_data: self.dropped_data.len() as u64,
+            added_data: self.added_data.len() as u64,
+            new_meta: new_meta as u64,
+            freed_meta: freed_meta as u64,
+            ref_items: refs as u64,
+        };
+        self.geometry.ordinary_need(&load).saturating_mul(nodesize)
     }
 
     /// A representative subvolume tree this batch COWs.
@@ -1662,7 +1708,7 @@ async fn alloc_metadata_ahead<B: BlockDevice + 'static>(
 /// uncommitted indefinitely — on Linux they become durable within thirty
 /// seconds with no fsync. Batching made that worse by making transactions
 /// hold more, which is why it arrives with the batching rather than before it.
-const COMMIT_INTERVAL_SECS: u64 = 30;
+pub(crate) const DEFAULT_COMMIT_INTERVAL_SECS: u32 = 30;
 
 /// The interval as a cycle count, overridable by tests.
 ///
@@ -1681,7 +1727,7 @@ const COMMIT_INTERVAL_SECS: u64 = 30;
 static COMMIT_INTERVAL_OVERRIDE: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
-fn commit_interval_cycles() -> u64 {
+fn commit_interval_cycles<B: BlockDevice>(core: &crate::volume::VolCore<B>) -> u64 {
     #[cfg(feature = "kernel-test")]
     {
         let over = COMMIT_INTERVAL_OVERRIDE.load(core::sync::atomic::Ordering::Acquire);
@@ -1689,7 +1735,13 @@ fn commit_interval_cycles() -> u64 {
             return over;
         }
     }
-    narf_time::wall::ns_to_cycles(COMMIT_INTERVAL_SECS * 1_000_000_000)
+    mounted_commit_interval_cycles(core)
+}
+
+/// The filesystem's commit interval (`fs_info->commit_interval`: thirty
+/// seconds, or the `commit=` mount option) as a cycle count.
+fn mounted_commit_interval_cycles<B: BlockDevice>(core: &crate::volume::VolCore<B>) -> u64 {
+    narf_time::wall::ns_to_cycles(u64::from(core.commit_interval_secs()) * 1_000_000_000)
 }
 
 /// Test-only: run the interval check against `cycles` instead of thirty
@@ -1700,7 +1752,7 @@ pub(crate) fn __test_set_commit_interval_cycles(cycles: u64) {
 }
 
 /// Commit the open transaction if it has been open for longer than
-/// [`COMMIT_INTERVAL_SECS`].
+/// the commit interval ([`DEFAULT_COMMIT_INTERVAL_SECS`], or `commit=`).
 ///
 /// This is the body of Linux's `transaction_kthread`, which wakes on
 /// `fs_info->commit_interval`, compares the running transaction's age against
@@ -1721,7 +1773,7 @@ pub(crate) async fn commit_if_stale<B: BlockDevice + 'static>(
             // goes back to sleep when `fs_info->running_transaction` is NULL.
             Some(batch) if batch.ops > 0 => {
                 let age = narf_time::now_cycles().saturating_sub(batch.opened_at);
-                age >= commit_interval_cycles()
+                age >= commit_interval_cycles(vol)
             }
             _ => false,
         }
@@ -1814,23 +1866,81 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
     // Boxed before `spawn`, as in `spawn_orphan_reaper`.
     narf_scheduler::spawn_with_spec(
         alloc::boxed::Box::pin(async move {
-            let tick = commit_interval_cycles();
+            let second = narf_time::wall::ns_to_cycles(1_000_000_000);
             loop {
-                narf_time::sleep_cycles(tick).await;
                 let Some(core) = weak.upgrade() else {
                     return;
                 };
-                // One timer per filesystem, whichever mounts are open: commit as
-                // the subvolume the running transaction belongs to.
-                if core.is_core_read_only() {
-                    continue; // remounted read-only: nothing may commit
+                // `transaction_kthread`: sleep for the interval, or — with a
+                // transaction open that has not aged out — until it does
+                // (`delay -= secs_to_jiffies(delta - 1)`, capped at the
+                // interval), so no transaction stays open for much longer
+                // than the interval. A timer that only woke every interval
+                // let one opened just after a wake-up live for two.
+                let interval = mounted_commit_interval_cycles(&core);
+                let mut delay = interval;
+                // Remounted read-only: nothing may commit.
+                if !core.is_core_read_only() {
+                    let open = core
+                        .fs_batch()
+                        .lock()
+                        .await
+                        .as_ref()
+                        .filter(|batch| batch.has_ops())
+                        .map(|batch| (batch.tree_id(), batch.opened_at));
+                    if let Some((tree, opened_at)) = open {
+                        let age = narf_time::now_cycles().saturating_sub(opened_at);
+                        if age < commit_interval_cycles(&core) {
+                            delay = interval
+                                .saturating_sub(age)
+                                .saturating_add(second)
+                                .min(interval);
+                        } else {
+                            // One timer per filesystem, whichever mounts
+                            // are open: commit as the subvolume the running
+                            // transaction belongs to.
+                            let view = BtrfsVolume::view_for_tree(&core, tree);
+                            let _ = commit_if_stale(&view).await;
+                        }
+                    }
                 }
-                let tree = match core.fs_batch().lock().await.as_ref() {
-                    Some(batch) => batch.tree_id(),
-                    None => continue,
+                drop(core);
+                narf_time::sleep_cycles(delay.max(second)).await;
+            }
+        }),
+        background_task_spec(),
+    );
+}
+
+/// Start the discard worker for a freshly mounted volume (Linux
+/// `discard=async` runs its discards from a work item,
+/// `btrfs_discard_workfn`, rather than from the commit itself).
+///
+/// It holds a `Weak`, not an `Arc`, like the commit timer: failing to
+/// upgrade is how the task learns the volume is gone, and it ends there.
+/// One pass a second over the queue; a pass TRIMs only entries no running
+/// reader can still reference. Off in kernel-test builds (see
+/// `discard_worker_on`): tests drive [`VolCore::drain_discards`] directly
+/// instead of racing a background pass.
+///
+/// [`VolCore::drain_discards`]: crate::volume::VolCore::drain_discards
+pub(crate) fn spawn_discard_worker<B: BlockDevice + 'static>(
+    core: &alloc::sync::Arc<crate::volume::VolCore<B>>,
+) {
+    let weak = alloc::sync::Arc::downgrade(core);
+    // Boxed before `spawn`, as in `spawn_orphan_reaper`.
+    narf_scheduler::spawn_with_spec(
+        alloc::boxed::Box::pin(async move {
+            let second = narf_time::wall::ns_to_cycles(1_000_000_000);
+            loop {
+                narf_time::sleep_cycles(second).await;
+                let Some(core) = weak.upgrade() else {
+                    return;
                 };
-                let view = BtrfsVolume::view_for_tree(&core, tree);
-                let _ = commit_if_stale(&view).await;
+                if !core.discard_worker_on() || core.is_core_read_only() {
+                    continue;
+                }
+                core.drain_discards().await;
             }
         }),
         background_task_spec(),
@@ -1932,7 +2042,8 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
     // estimated need fails here with `NoSpace` — before it is staged, so
     // nothing is lost — and the space retry commits accumulated work or grows
     // the filesystem instead. This applies to every write profile: a small
-    // mixed-group fixture can exhaust commit space well before MAX_BATCH_OPS.
+    // mixed-group fixture exhausts commit space within a few hundred
+    // operations.
     //
     // The need is a bound on what the commit of the batch *with this
     // operation in it* allocates for its own edits, doubled, over the global
@@ -2022,7 +2133,15 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
         }
         match batch.new_data.iter().position(|d| d.id.bytenr == id.bytenr) {
             Some(born_here) => {
-                batch.new_data.remove(born_here);
+                let born = batch.new_data.remove(born_here);
+                // A log of this transaction may name the extent (an `fsync`
+                // logged the file before this operation dropped it), and the
+                // log outlives the batch: it is replayed until the commit's
+                // superblock is on the device. Linux pins every extent a
+                // transaction frees until then (`btrfs_pin_extent`).
+                if vol.log_gen() == batch.gen {
+                    vol.pin_extent(batch.gen, born.id.bytenr, born.id.len);
+                }
             }
             None => batch.dropped_data.push(id),
         }
@@ -2084,7 +2203,8 @@ static META_RESERVE_NEED: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 /// is reported honestly.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum FlushOrigin {
-    /// The operation that filled the batch, still on the stack. It will get
+    /// The operation whose staging made the batch commit (it borrowed the
+    /// global reserve), still on the stack. It will get
     /// the error as its own return value, so it is not among the losses.
     StagingOperation,
     /// Anything else — a sync, a non-batchable transaction, a re-root. Every
@@ -2162,7 +2282,7 @@ async fn commit_batch<B: BlockDevice + 'static>(
             // why the only honest response is to stop accepting writes.
             //
             // The single-operation case does NOT come through here: when the
-            // operation that filled the batch is the one on the stack, it
+            // operation that made the batch commit is the one on the stack, it
             // receives this error as its own return value, which is an
             // accurate report and not a loss. That is the path a quota hard
             // limit takes.
@@ -2507,7 +2627,7 @@ async fn commit_fs_edits_once<B: BlockDevice + 'static>(
         qgroup_reserve_meta(vol, batch, vol.fs_tree_id(), edits.len()).await?;
         batch.op_reclaims = reclaiming;
         batch_stage(vol, batch, edits, dropped_data, new_data).await?;
-        batch.is_full() && !vol.commits_held()
+        batch.must_commit() && !vol.commits_held()
     };
     if full {
         flush_batch_from(vol, FlushOrigin::StagingOperation).await?;
@@ -5952,8 +6072,10 @@ static COMMIT_TIME_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 static COMMIT_TIME_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// What transactions cost on this machine: one console line per
-/// [`COMMIT_TIME_WINDOW`] commits, since every mutator waits for them and only
-/// a real root shows their size.
+/// [`COMMIT_TIME_WINDOW`] commits. The time is the freeze — the part of a
+/// commit every mutator waits for (`TRANS_STATE_COMMIT_START` to
+/// `UNBLOCKED`; the write-out after it runs with the transaction open) —
+/// and only a real root shows its size.
 fn note_commit_time(gen: u64, cycles: u64) {
     use core::sync::atomic::Ordering::Relaxed;
     COMMIT_TIME_TOTAL.fetch_add(cycles, Relaxed);
@@ -7008,7 +7130,7 @@ async fn set_inode_attrs_once<B: BlockDevice + 'static>(
             Vec::new(),
         )
         .await?;
-        batch.is_full() && !vol.commits_held()
+        batch.must_commit() && !vol.commits_held()
     };
     if full {
         flush_batch_from(vol, FlushOrigin::StagingOperation).await?;
@@ -9755,7 +9877,31 @@ fn log_root_item(gen: u64, bytenr: u64, level: u8) -> Vec<u8> {
 }
 
 /// Pack `items` (key-ordered) into a tree whose node headers record `owner`,
-/// allocate its blocks from `alloc`, and write them. Returns `(root, level)`.
+/// in blocks allocated from `alloc`. Returns the stamped nodes, the root and
+/// its level; nothing is written.
+async fn pack_owned_tree<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+    alloc: &mut Allocator,
+    gen: u64,
+    owner: u64,
+    items: &[(BtrfsKey, Vec<u8>)],
+) -> Result<(Vec<(u64, Vec<u8>)>, u64, u8), FsError> {
+    // A header template stamped with the tree's owner and the flags of a
+    // block written by this transaction (WRITTEN, mixed backrefs: what
+    // Linux's tree checker requires of every block it reads); capacity
+    // holds every item.
+    let mut header = vol.read_node(vol.fs_tree_root().0).await?[..HEADER_SIZE].to_vec();
+    normalize_cow_header(&mut header, owner);
+    let body_total: usize = items.iter().map(|(_, b)| b.len()).sum();
+    let capacity = HEADER_SIZE + items.len() * LEAF_ITEM_SIZE + body_total + HEADER_SIZE;
+    let refs: Vec<(BtrfsKey, &[u8])> = items.iter().map(|(k, b)| (*k, b.as_slice())).collect();
+    let leaf = pack_leaf(&header, &refs, capacity);
+    let groups = group_items(vol, &leaf)?;
+    let addrs = alloc_nodes(alloc, vol, tree_block_count(groups.len(), vol.nodesize()))?;
+    pack_tree_at(vol, &leaf, &groups, &addrs, gen)
+}
+
+/// [`pack_owned_tree`], written to the device. Returns `(root, level)`.
 async fn write_owned_tree<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     alloc: &mut Allocator,
@@ -9763,16 +9909,7 @@ async fn write_owned_tree<B: BlockDevice + 'static>(
     owner: u64,
     items: &[(BtrfsKey, Vec<u8>)],
 ) -> Result<(u64, u8), FsError> {
-    // A header template stamped with the tree's owner; capacity holds every item.
-    let mut header = vol.read_node(vol.fs_tree_root().0).await?[..HEADER_SIZE].to_vec();
-    header[HDR_OWNER..HDR_OWNER + 8].copy_from_slice(&owner.to_le_bytes());
-    let body_total: usize = items.iter().map(|(_, b)| b.len()).sum();
-    let capacity = HEADER_SIZE + items.len() * LEAF_ITEM_SIZE + body_total + HEADER_SIZE;
-    let refs: Vec<(BtrfsKey, &[u8])> = items.iter().map(|(k, b)| (*k, b.as_slice())).collect();
-    let leaf = pack_leaf(&header, &refs, capacity);
-    let groups = group_items(vol, &leaf)?;
-    let addrs = alloc_nodes(alloc, vol, tree_block_count(groups.len(), vol.nodesize()))?;
-    let (nodes, root, level) = pack_tree_at(vol, &leaf, &groups, &addrs, gen)?;
+    let (nodes, root, level) = pack_owned_tree(vol, alloc, gen, owner, items).await?;
     let refs: Vec<(u64, &[u8])> = nodes.iter().map(|(a, b)| (*a, b.as_slice())).collect();
     vol.write_nodes(&refs, false).await?;
     drop(refs);
@@ -9781,7 +9918,7 @@ async fn write_owned_tree<B: BlockDevice + 'static>(
 
 /// Write a tree-log recording `items` for the mounted subvolume and point the
 /// superblock at it **without** committing them to the fs tree — the fsync fast
-/// path a subsequent mount replays ([`replay_log`]). `items` are fs-tree items
+/// path a subsequent mount replays ([`log_replay::replay_log`]). `items` are fs-tree items
 /// (keyed the same) to merge into the fs tree on replay, plus optional standard
 /// `DIR_LOG_INDEX` authoritative ranges used to represent directory deletions.
 ///
@@ -9816,221 +9953,20 @@ pub async fn write_log<B: BlockDevice + 'static>(
         write_owned_tree(vol, &mut alloc, gen, format::TREE_LOG_OBJECTID, &root_items).await?;
 
     // Point the superblock at the log-root tree. The committed generation is left
-    // unchanged: the log is an overlay on it, applied at mount.
+    // unchanged: the log is an overlay on it, applied at mount. The transid
+    // is the log's generation, as `sync_log` writes it
+    // (`btrfs_set_super_log_root_transid`): a fabricated log with it zero
+    // would be one Linux recovery could not read back.
     let mut raw = vol.read_raw_superblock().await?;
     raw[format::OFF_LOG_ROOT..format::OFF_LOG_ROOT + 8]
         .copy_from_slice(&log_root_tree.to_le_bytes());
+    raw[format::OFF_LOG_ROOT_LEVEL] = log_root_tree_level;
     raw[format::OFF_LOG_ROOT_TRANSID..format::OFF_LOG_ROOT_TRANSID + 8]
         .copy_from_slice(&gen.to_le_bytes());
-    raw[format::OFF_LOG_ROOT_LEVEL] = log_root_tree_level;
     crate::checksum::stamp_block(vol.csum_type(), &mut raw)?;
     vol.flush().await?;
     vol.write_superblock(&raw).await?;
     Ok(())
-}
-
-/// If the superblock names an unreplayed tree-log, merge it into the fs tree and
-/// clear the pointer — btrfs crash recovery, run once at mount. Returns whether a
-/// log was replayed.
-///
-/// Ordinary items are `Upsert`ed into the fs tree. Before those upserts, modern
-/// `DIR_LOG_INDEX` authoritative ranges remove each committed `DIR_INDEX` entry
-/// whose index/name is absent from the log, using the normal unlink/rmdir COW
-/// paths so inode refs, link counts, data extents, checksums and parent metadata
-/// stay consistent. Log-only range items are never copied into the FS tree.
-async fn replay_log_items<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    log_items: Vec<(BtrfsKey, Vec<u8>)>,
-) -> Result<(), FsError> {
-    ensure_private_subvol(vol).await?;
-    // Current Linux kernels log directory indexes only. Decode them once up
-    // front both to validate the log before applying ranges and to make
-    // same-index/name authority checks unambiguous.
-    let mut logged_dir_indexes = Vec::new();
-    for (key, body) in &log_items {
-        if key.item_type != format::DIR_INDEX_KEY {
-            continue;
-        }
-        let entries = decode_dir_items(body)?;
-        if entries.len() != 1 {
-            return Err(FsError::InvalidData);
-        }
-        logged_dir_indexes.push((key.objectid, key.offset, entries[0].name.clone()));
-    }
-
-    // Linux tree logs describe directory removals indirectly: each range says
-    // the log is authoritative for DIR_INDEX offsets [start, end]. A committed
-    // entry in that range which has no same-index/name entry in the log was
-    // deleted before fsync and must be unlinked during recovery.
-    let mut deletions = Vec::new();
-    for (range_key, range_body) in &log_items {
-        if range_key.item_type != format::DIR_LOG_INDEX_KEY {
-            continue;
-        }
-        if range_body.len() != 8 {
-            return Err(FsError::InvalidData);
-        }
-        let range_end = le64(range_body, 0)?;
-        if range_end < range_key.offset {
-            return Err(FsError::InvalidData);
-        }
-        let (fs_root, _) = vol.fs_tree_root();
-        for (key, body) in
-            btree::collect_for(vol, fs_root, range_key.objectid, format::DIR_INDEX_KEY).await?
-        {
-            if key.offset < range_key.offset || key.offset > range_end {
-                continue;
-            }
-            let entries = decode_dir_items(&body)?;
-            if entries.len() != 1 {
-                return Err(FsError::InvalidData); // DIR_INDEX offsets are unique
-            }
-            let entry = &entries[0];
-            let present = logged_dir_indexes.iter().any(|(dir, index, name)| {
-                *dir == key.objectid && *index == key.offset && *name == entry.name
-            });
-            if !present
-                && !deletions
-                    .iter()
-                    .any(|(dir, index, _, _)| *dir == key.objectid && *index == key.offset)
-            {
-                deletions.push((key.objectid, key.offset, entry.name.clone(), entry.ftype));
-            }
-        }
-    }
-    deletions.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-    for (parent, _index, name, ftype) in deletions {
-        let result = if ftype == format::FT_DIR {
-            rmdir_dir(vol, parent, &name).await
-        } else {
-            unlink_file(vol, parent, &name).await
-        };
-        match result {
-            Ok(()) | Err(FsError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    // Merge ordinary logged items after deletions. Range markers are log-only
-    // metadata and must never appear in the committed FS tree.
-    let mut edits = Vec::new();
-    for (key, body) in log_items {
-        if key.item_type == format::DIR_LOG_ITEM_KEY || key.item_type == format::DIR_LOG_INDEX_KEY {
-            continue;
-        }
-        edits.push(Edit::Upsert(key, body.clone()));
-        if key.item_type != format::DIR_INDEX_KEY {
-            continue;
-        }
-
-        // Linux no longer logs the hash-keyed DIR_ITEM twin. Reconstruct it
-        // from the logged DIR_INDEX body so lookup and readdir remain coherent.
-        // Merge at record granularity because multiple logged/existing names can
-        // share the same CRC32C hash bucket.
-        let entries = decode_dir_items(&body)?;
-        if entries.len() != 1 {
-            return Err(FsError::InvalidData);
-        }
-        let entry = &entries[0];
-        let dir_item_key = BtrfsKey::new(
-            key.objectid,
-            format::DIR_ITEM_KEY,
-            u64::from(name_hash(entry.name.as_bytes())),
-        );
-        let (fs_root, _) = vol.fs_tree_root();
-        let pending = edits.iter().rposition(|edit| edit.key() == &dir_item_key);
-        let mut bucket = match pending.map(|slot| match &edits[slot] {
-            Edit::Upsert(_, pending_body) => pending_body.clone(),
-            Edit::Delete(_) => Vec::new(),
-        }) {
-            Some(body) => body,
-            None => btree::find_item(vol, fs_root, &dir_item_key)
-                .await?
-                .unwrap_or_default(),
-        };
-        if find_dir_item(&bucket, &entry.name).is_ok() {
-            bucket = remove_dir_item(&bucket, &entry.name)?;
-        }
-        bucket = append_dir_item(Some(&bucket), &entry.name, &body)?;
-        let edit = Edit::Upsert(dir_item_key, bucket);
-        if let Some(slot) = pending {
-            edits[slot] = edit;
-        } else {
-            edits.push(edit);
-        }
-    }
-    if !edits.is_empty() {
-        commit_fs_edits(vol, &edits, Vec::new(), Vec::new()).await?;
-    }
-
-    Ok(())
-}
-
-/// Replay every subvolume mapping in the log-root tree. All log items are read
-/// before the first transaction because log blocks are pinned-but-unaccounted
-/// and may be reused by a replay commit's allocator.
-pub async fn replay_log<B: BlockDevice + 'static>(vol: &BtrfsVolume<B>) -> Result<bool, FsError> {
-    let sb = vol.superblock();
-    if sb.log_root == 0 {
-        return Ok(false);
-    }
-    let start = BtrfsKey::new(format::TREE_LOG_OBJECTID, format::ROOT_ITEM_KEY, 0);
-    let mut cursor = btree::Cursor::seek(vol, sb.log_root, &start).await?;
-    let mut logs = Vec::new();
-    while let Some((key, root_item)) = cursor.current()? {
-        if key.objectid != format::TREE_LOG_OBJECTID || key.item_type != format::ROOT_ITEM_KEY {
-            break;
-        }
-        if root_item.len() < 239 {
-            return Err(FsError::InvalidData);
-        }
-        let log_root = le64(root_item, 176)?;
-        let mut items = Vec::new();
-        let mut log_cursor = btree::Cursor::seek(vol, log_root, &BtrfsKey::new(0, 0, 0)).await?;
-        while let Some((item_key, body)) = log_cursor.current()? {
-            items.push((item_key, body.to_vec()));
-            log_cursor.advance().await?;
-        }
-        logs.push((key.offset, items));
-        cursor.advance().await?;
-    }
-    if logs.is_empty() {
-        return Err(FsError::InvalidData);
-    }
-
-    let original_root = vol.fs_tree_id();
-    for (root_id, items) in logs {
-        if root_id != vol.fs_tree_id() {
-            vol.switch_to_subvol(&crate::volume::Subvol::Id(root_id))
-                .await?;
-        }
-        if !vol.supports_writes() {
-            return Err(FsError::Unsupported);
-        }
-        replay_log_items(vol, items).await?;
-    }
-    if original_root != vol.fs_tree_id() {
-        vol.switch_to_subvol(&crate::volume::Subvol::Id(original_root))
-            .await?;
-    }
-
-    // Clear the log pointer only after every mapped root is authoritative —
-    // which means committed and durable, not merely applied. The replay above
-    // goes through the ordinary batched write path, so its edits sit in an
-    // open batch whose superblock has not been written. Clearing the pointer
-    // without this sync destroys the log while what it described is still only
-    // in memory, and a crash in that window loses the replay outright.
-    vol.sync_to_disk().await?;
-    let mut raw = vol.read_raw_superblock().await?;
-    raw[format::OFF_LOG_ROOT..format::OFF_LOG_ROOT + 8].copy_from_slice(&0u64.to_le_bytes());
-    raw[format::OFF_LOG_ROOT_TRANSID..format::OFF_LOG_ROOT_TRANSID + 8]
-        .copy_from_slice(&0u64.to_le_bytes());
-    raw[format::OFF_LOG_ROOT_LEVEL] = 0;
-    crate::checksum::stamp_block(vol.csum_type(), &mut raw)?;
-    vol.flush().await?;
-    vol.write_superblock(&raw).await?;
-    vol.clear_log_root();
-    Ok(true)
 }
 
 /// Allocated physical ranges belonging to one member, in device-offset order.

@@ -32,6 +32,7 @@ mod concurrent_ops;
 mod data_cache;
 mod default_acl;
 mod dir_xattr;
+mod discard;
 mod extent_window;
 mod group_commit;
 mod grow_tall;
@@ -46,6 +47,7 @@ mod safety;
 mod sg_io;
 mod snapshot_gen;
 mod snapshots;
+mod tree_log;
 mod two_handles;
 mod verified_copies;
 mod write_buffers;
@@ -350,11 +352,29 @@ struct WritableSparseDevice {
 /// flushes (a device whose REQ_PREFLUSH errors).
 static FAIL_FLUSHES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Test-only: while set, every [`WritableSparseDevice`] reports trim support
+/// (a device whose `trim` issues the hardware command). Off by default: a
+/// device that reported trim would flip the discard default on every mount
+/// in the suite.
+static TRIM_ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// TRIMs issued while [`TRIM_ENABLED`] is set, `(lba, blocks)`, in issue
+/// order. Tests clear it before asserting.
+static RECORDED_TRIMS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<(u64, u64)>> =
+    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
 impl narf_block::BlockDeviceSync for WritableSparseDevice {
     fn flush(&self) -> Result<(), narf_block::BlockIoError> {
         if FAIL_FLUSHES.load(core::sync::atomic::Ordering::Acquire) {
             return Err(narf_block::BlockIoError::DriverError);
         }
+        Ok(())
+    }
+    fn supports_trim(&self) -> bool {
+        TRIM_ENABLED.load(core::sync::atomic::Ordering::Acquire)
+    }
+    fn trim(&self, lba: u64, n_blocks: u64) -> Result<(), narf_block::BlockIoError> {
+        RECORDED_TRIMS.lock().push((lba, n_blocks));
         Ok(())
     }
     fn lba_size(&self) -> u32 {
@@ -8148,7 +8168,7 @@ fn smoke_btrfs_mount_options_cachyos_fstab() -> TestResult {
     {
         return TestResult::Fail("compress=zstd:1 not recorded");
     }
-    if opts.discard != Discard::Async || opts.ssd != Some(true) || !opts.space_cache_v2 {
+    if opts.discard != Some(Discard::Async) || opts.ssd != Some(true) || !opts.space_cache_v2 {
         return TestResult::Fail("ssd/discard=async/space_cache=v2 not recorded");
     }
     if opts.render() != ",compress=zstd:1,ssd,discard=async,space_cache=v2" {
@@ -10088,13 +10108,16 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_laptop_image);
 
 // ── Batched transactions ───────────────────────────────────────────
 
+/// Creates the batching smokes run between two syncs.
+const BATCHED_CREATES: usize = 512;
+
 /// Many operations batch while metadata pressure may force an early commit.
 ///
 /// This is the property the batch exists for. The superblock generation is
 /// bumped once per *transaction* by `commit_roots`, so counting generations
 /// across a run of operations counts transactions directly. A small fixture
-/// need not fit MAX_BATCH_OPS in one transaction: that is a cap, and space
-/// reclaim may commit earlier. The saving is everything a commit does — the
+/// need not fit every create in one transaction: space reclaim may commit
+/// earlier. The saving is everything a commit does — the
 /// extent-tree fixed point
 /// and the writeout of the extent, csum, root and free-space trees — which is
 /// per transaction and not per operation.
@@ -10124,7 +10147,7 @@ fn smoke_btrfs_batch_commits_many_ops_with_space_reclaim() -> TestResult {
     }
 
     let before = vol.superblock().generation;
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !matches!(
             poll_once(root.create(&format!("batch-{i}.txt"))),
             Some(Ok(_))
@@ -10137,7 +10160,7 @@ fn smoke_btrfs_batch_commits_many_ops_with_space_reclaim() -> TestResult {
         return TestResult::Fail("batched creates failed to sync");
     }
     let after = vol.superblock().generation;
-    if after <= before || after >= before + crate::write::MAX_BATCH_OPS as u64 {
+    if after <= before || after >= before + BATCHED_CREATES as u64 {
         return TestResult::Fail("creates did not amortize commits");
     }
 
@@ -10148,7 +10171,7 @@ fn smoke_btrfs_batch_commits_many_ops_with_space_reclaim() -> TestResult {
         _ => return TestResult::Fail("batched creates did not remount"),
     };
     let names = dir_names(&fresh.root());
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !names.iter().any(|n| n == &format!("batch-{i}.txt")) {
             return TestResult::Fail("a batched create was lost");
         }
@@ -10418,7 +10441,7 @@ fn smoke_btrfs_quota_volume_batches() -> TestResult {
     }
 
     let before = vol.superblock().generation;
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !matches!(poll_once(root.create(&format!("q-{i}.txt"))), Some(Ok(_))) {
             return TestResult::Fail("a batched create on a quota volume failed");
         }
@@ -10427,7 +10450,7 @@ fn smoke_btrfs_quota_volume_batches() -> TestResult {
         return TestResult::Fail("quota batched creates failed to sync");
     }
     let after = vol.superblock().generation;
-    if after <= before || after >= before + crate::write::MAX_BATCH_OPS as u64 {
+    if after <= before || after >= before + BATCHED_CREATES as u64 {
         return TestResult::Fail("quota creates did not amortize commits");
     }
     let snapshot = RamBlockDevice::from_image(512, device.snapshot());
@@ -10436,7 +10459,7 @@ fn smoke_btrfs_quota_volume_batches() -> TestResult {
         _ => return TestResult::Fail("quota batched creates did not remount"),
     };
     let names = dir_names(&fresh.root());
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !names.iter().any(|n| n == &format!("q-{i}.txt")) {
             return TestResult::Fail("a batched create on a quota volume was lost");
         }

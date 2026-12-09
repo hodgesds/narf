@@ -67,6 +67,83 @@ pub fn check(img: &Path, data_csum: bool) -> Result<(), String> {
     )
 }
 
+/// A superblock's log fields, as `btrfs inspect-internal dump-super`
+/// prints them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogSuper {
+    pub generation: u64,
+    pub log_root: u64,
+    pub log_root_transid: u64,
+    pub log_root_level: u64,
+}
+
+/// The log fields of `img`'s primary superblock.
+pub fn log_super(img: &Path) -> Result<LogSuper, String> {
+    let out = btrfs()
+        .args(["inspect-internal", "dump-super"])
+        .arg(img)
+        .output()
+        .map_err(|e| format!("dump-super: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "dump-super failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let mut fields = [
+        ("generation", 0u64),
+        ("log_root", 0u64),
+        ("log_root_transid", 0u64),
+        ("log_root_level", 0u64),
+    ];
+    let mut seen = [false; 4];
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut words = line.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        // `log_root_transid (deprecated)` splits with `(deprecated)`
+        // second, so its value is the last field, not the second.
+        let value = if first == "log_root_transid" {
+            line.split_whitespace().last()
+        } else {
+            words.next()
+        };
+        for (i, (name, v)) in fields.iter_mut().enumerate() {
+            if *name == first {
+                *v = value
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("dump-super: bad {name} in {line:?}"))?;
+                seen[i] = true;
+            }
+        }
+    }
+    if seen.iter().any(|s| !s) {
+        return Err(format!("dump-super of {} lacks a log field", img.display()));
+    }
+    Ok(LogSuper {
+        generation: fields[0].1,
+        log_root: fields[1].1,
+        log_root_transid: fields[2].1,
+        log_root_level: fields[3].1,
+    })
+}
+
+/// `btrfs check` without `--readonly`: Linux opens the image writable and
+/// replays a pending tree-log, then checks the replayed state. Run only on
+/// a copy: the replay commits and the log is gone afterwards.
+pub fn check_writable(img: &Path) -> Result<(), String> {
+    let mut c = btrfs();
+    c.arg("check")
+        .arg(img)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    wait_check(
+        c.spawn().map_err(|e| format!("spawn btrfs check: {e}"))?,
+        "writable (log replay)",
+    )
+}
+
 /// A subvolume from the root tree: id, its parent subvolume and its name.
 #[derive(Clone, Debug)]
 pub struct SubvolInfo {

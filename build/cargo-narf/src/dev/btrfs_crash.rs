@@ -9,15 +9,18 @@
 //! a disposable btrfs NVMe image, prints `NARF-BTRFS-CRASH: COMMITTED`, and
 //! keeps writing uncommitted noise. The host SIGKILLs QEMU the moment that
 //! line arrives, so the stop lands mid-transaction with I/O in flight. Boot
-//! 2 (`narf.btrfs_crash=verify`) mounts the same image read-only and must
-//! find the fsynced file intact. Then host `btrfs check --readonly` must pass.
+//! 2 (`narf.btrfs_crash=verify`) mounts the same image, which replays the
+//! tree-log the `fsync` left, and must find the fsynced file intact. Then
+//! host `btrfs check --readonly` must pass on the replayed image.
 //! The guest half is `drivers/fs/btrfs/src/crash_check.rs`.
 //!
 //! The kill happens at the QEMU process, so data that QEMU had handed to the
 //! host page cache survives. What the test proves is that everything `fsync`
-//! promised had left the guest (its trees, the pre-flush, and the FUA
-//! superblock) when `fsync` returned, and that the uncommitted transaction
-//! open at kill time leaves a consistent image behind.
+//! promised had left the guest (the file's data, its log tree, the
+//! pre-flush, and the FUA superblock naming the log) when `fsync` returned,
+//! that the mount's replay rebuilds the file from it, and that the
+//! uncommitted transaction open at kill time leaves a consistent image
+//! behind.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};

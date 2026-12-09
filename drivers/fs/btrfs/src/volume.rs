@@ -260,8 +260,8 @@ fn node_cache_budget() -> usize {
 /// One, because staging a second buys nothing measurable. Deferring the
 /// superblock was worth having when every operation committed — it was then
 /// the only thing amortising a write and a barrier across more than one
-/// mutation. Now that a transaction carries up to `MAX_BATCH_OPS`
-/// operations, that amortisation has already happened, and the superblock is
+/// mutation. Now that a transaction carries every operation of its commit
+/// interval, that amortisation has already happened, and the superblock is
 /// one write per batch rather than one per operation. Interleaved paired runs
 /// of the write smoke put a depth of 1 at 2.51e9 cycles against 2.49e9 for a
 /// depth of 2 — a 0.7% difference on a host whose run-to-run spread is nearer
@@ -730,14 +730,26 @@ impl ReaderEpochs {
     }
 
     /// A commit made these ranges unreachable from every tree a reader
-    /// starting from now on can sample.
-    fn retire(&mut self, ranges: alloc::vec::Vec<(u64, u64)>) {
+    /// starting from now on can sample. Returns the epoch the ranges were
+    /// retired at: a reader that started in that epoch or earlier may still
+    /// reference them.
+    fn retire(&mut self, ranges: &[(u64, u64)]) -> u64 {
+        let epoch = self.current;
         if !self.active.is_empty() {
-            let epoch = self.current;
             self.retired
-                .extend(ranges.into_iter().map(|(start, len)| (epoch, start, len)));
+                .extend(ranges.iter().map(|&(start, len)| (epoch, start, len)));
         }
         self.current += 1;
+        epoch
+    }
+
+    /// No running reader started in `epoch` or earlier, so a range retired
+    /// at `epoch` is safe to TRIM: nothing can still read the freed blocks.
+    fn epoch_clear(&self, epoch: u64) -> bool {
+        self.active
+            .keys()
+            .next()
+            .map_or(true, |&oldest| oldest > epoch)
     }
 
     fn prune(&mut self) {
@@ -1024,6 +1036,166 @@ impl<B: BlockDevice> VolCore<B> {
         self.dir_index_cnt.lock().remove(&(tree, dir));
     }
 
+    /// The discard mode (Linux `fs_info->mount_opt` `DISCARD_*`).
+    pub(crate) fn discard_mode(&self) -> crate::mount_opts::Discard {
+        use crate::mount_opts::Discard;
+        match self
+            .discard_mode
+            .load(core::sync::atomic::Ordering::Acquire)
+        {
+            1 => Discard::Sync,
+            2 => Discard::Async,
+            _ => Discard::Off,
+        }
+    }
+
+    /// Whether the background discard worker runs.
+    pub(crate) fn discard_worker_on(&self) -> bool {
+        self.discard_worker_on
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record the per-member discard limits captured at mount
+    /// (`devid` → (`max_discard_sectors`, `discard_granularity` bytes)).
+    pub(crate) fn set_discard_limits(&self, limits: alloc::vec::Vec<(u64, u32, u32)>) {
+        *self.discard_limits.lock() = limits
+            .into_iter()
+            .map(|(devid, max, gran)| (devid, (max, gran)))
+            .collect();
+    }
+
+    /// Set the discard mode. Turning it off drops the queued TRIMs and
+    /// releases their worker pins, so the ranges become allocatable at once
+    /// (a TRIM is advisory: dropping one never loses data, it only leaves
+    /// the blocks allocated on the device).
+    pub(crate) fn set_discard_mode(&self, mode: crate::mount_opts::Discard) {
+        use crate::mount_opts::Discard;
+        let raw = match mode {
+            Discard::Off => 0,
+            Discard::Sync => 1,
+            Discard::Async => 2,
+        };
+        self.discard_mode
+            .store(raw, core::sync::atomic::Ordering::Release);
+        if mode == Discard::Off {
+            self.discard_pending.lock().clear();
+            self.pinned
+                .lock()
+                .retain(|&(gen, _, _)| gen != DISCARD_PIN_GEN);
+        }
+    }
+
+    /// Release one worker pin: the TRIM of exactly this range was issued.
+    fn drop_discard_pin(&self, start: u64, len: u64) {
+        self.pinned
+            .lock()
+            .retain(|&(gen, s, l)| !(gen == DISCARD_PIN_GEN && s == start && l == len));
+    }
+
+    /// TRIM one logical range on every device that holds a copy of it, in
+    /// pieces the member accepts: mirrored profiles TRIM every copy, RAID5/6
+    /// only the data stripe (parity is never a freed range to TRIM). A
+    /// mapping failure or a TRIM error drops the piece — TRIM is advisory
+    /// and the range stays allocated on the device either way.
+    async fn trim_range(&self, start: u64, len: u64) {
+        let mut at = start;
+        let end = start.saturating_add(len);
+        while at < end {
+            let (contig, stripes) = {
+                let state = self.state.lock();
+                let chunk_map = &state.chunk_map;
+                let contig = match chunk_map.max_contiguous(at) {
+                    Ok(contig) => contig,
+                    Err(_) => return,
+                };
+                let stripes = match chunk_map.map_logical_stripes(at) {
+                    Ok(stripes) => stripes,
+                    Err(_) => return,
+                };
+                (contig, stripes)
+            };
+            let piece = contig.min(end - at);
+            for stripe in stripes {
+                self.trim_on_device(stripe.devid, stripe.physical, piece)
+                    .await;
+            }
+            at += piece;
+        }
+    }
+
+    /// TRIM `[physical, physical + len)` on one member, aligned to the
+    /// member's discard granularity and split to its maximum discard size.
+    async fn trim_on_device(&self, devid: u64, physical: u64, len: u64) {
+        let Some((device, block_size)) = self
+            .devices
+            .lock()
+            .get(&devid)
+            .map(|member| (member.device.clone(), member.block_size))
+        else {
+            return;
+        };
+        let (max_sectors, granularity) = self
+            .discard_limits
+            .lock()
+            .get(&devid)
+            .copied()
+            .unwrap_or((0, 0));
+        // 0 is "not reported": an unbounded discard, aligned to the sector
+        // size (Linux falls back the same way from a missing granularity).
+        let max_bytes = u64::from(if max_sectors == 0 {
+            u32::MAX
+        } else {
+            max_sectors
+        }) * 512;
+        let gran = u64::from(if granularity == 0 {
+            self.sectorsize
+        } else {
+            granularity
+        })
+        .max(1);
+        let lba_size = block_size.max(1) as u64;
+        let mut p = physical.div_ceil(gran) * gran;
+        let end = physical.saturating_add(len) / gran * gran;
+        while p < end {
+            let bytes = (end - p).min(max_bytes);
+            let blocks = bytes / lba_size;
+            if blocks > 0 {
+                device
+                    .discard(narf_block::LbaRange {
+                        start: p / lba_size,
+                        blocks,
+                    })
+                    .await;
+            }
+            p += bytes;
+        }
+    }
+
+    /// One pass over the discard queue: TRIM every entry no running reader
+    /// can still reference and release its worker pin. Bounded: entries a
+    /// reader may still read stay queued for the next pass. The queue lock
+    /// is not held while TRIMs issue, so the worker never blocks the
+    /// allocator's pin lock behind device I/O.
+    pub(crate) async fn drain_discards(&self) {
+        let ready: alloc::vec::Vec<(u64, u64, u64)> = {
+            let mut pending = self.discard_pending.lock();
+            let mut ready = alloc::vec::Vec::new();
+            pending.retain(|&(epoch, start, len)| {
+                if self.reader_epochs.lock().epoch_clear(epoch) {
+                    ready.push((epoch, start, len));
+                    false
+                } else {
+                    true
+                }
+            });
+            ready
+        };
+        for (_, start, len) in ready {
+            self.trim_range(start, len).await;
+            self.drop_discard_pin(start, len);
+        }
+    }
+
     /// The live [`MmapAnchor`] of inode `ino` in fs tree `tree`, created on
     /// first use. An anchor removes its own entry when its last holder
     /// drops it ([`MmapAnchor`]'s `Drop`).
@@ -1088,6 +1260,12 @@ impl<B: BlockDevice> VolCore<B> {
     /// The transaction accumulating operations that have not committed yet.
     pub(crate) fn fs_batch(&self) -> &Mutex<Option<crate::write::FsBatch>> {
         &self.fs_batch
+    }
+
+    /// Seconds a transaction may stay open (`fs_info->commit_interval`).
+    pub(crate) fn commit_interval_secs(&self) -> u32 {
+        self.commit_interval_secs
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     /// Transaction cost counters ([`crate::stats::CommitStats`]).
@@ -1353,6 +1531,14 @@ impl CacheGenerations {
     }
 }
 
+/// The pin generation of a range freed by a durable commit and waiting for
+/// its TRIM ([`VolCore::discard_pending`]). No real transaction ever has
+/// this generation, so [`VolCore::unpin_through`] never releases such a pin:
+/// only the discard worker does, once the TRIM is issued. The allocator
+/// withholds the range until then, so it can never be handed out before its
+/// TRIM completes.
+pub(crate) const DISCARD_PIN_GEN: u64 = u64::MAX;
+
 /// The filesystem-wide half of a mount (Linux `btrfs_fs_info`): devices,
 /// superblock, chunk map, node cache, the running transaction and its
 /// allocator, pinned extents, and the commit timer.
@@ -1453,7 +1639,42 @@ pub struct VolCore<B: BlockDevice> {
     /// xattrs — is keyed by its number. `fsync` of a file whose entry is gone
     /// or durable has nothing to wait for (Linux `btrfs_inode_in_log` /
     /// `inode->last_trans <= last_committed` in `btrfs_sync_file`).
-    dirty_objects: IrqSafeSpinLock<BTreeMap<(u64, u64), u64>>,
+    dirty_objects: IrqSafeSpinLock<BTreeMap<(u64, u64), (u64, u64)>>,
+    /// Counts staged operations, so the tree-log can tell whether an object
+    /// changed after it was logged (Linux `inode->last_sub_trans` against
+    /// `last_log_commit`). The second half of a `dirty_objects` entry.
+    stage_seq: core::sync::atomic::AtomicU64,
+    /// The log trees of the running transaction ([`crate::write::tree_log`];
+    /// Linux `root->log_root` under `root->log_mutex`).
+    tree_log: Mutex<crate::write::tree_log::LogState>,
+    /// One log sync at a time (Linux `log_root_tree->log_mutex`); logging
+    /// goes on beside it.
+    log_sync: Mutex<()>,
+    /// The generation whose `fsync`s must commit instead of logging (Linux
+    /// `fs_info->last_trans_log_full_commit`).
+    log_full_commit: core::sync::atomic::AtomicU64,
+    /// The generation log trees were last written for: what a log names
+    /// stays unallocated until the commit that replaces the log.
+    log_gen: core::sync::atomic::AtomicU64,
+    /// `notreelog`.
+    notreelog: core::sync::atomic::AtomicBool,
+    /// Discard mode (Linux `fs_info->mount_opt` `DISCARD_*`): 0 = off,
+    /// 1 = sync, 2 = async. Set at mount (the device default, or an
+    /// explicit option) and by remount.
+    discard_mode: core::sync::atomic::AtomicU8,
+    /// Ranges a durable commit freed, waiting for their TRIM
+    /// `(reader epoch retired at, start, len)`. The worker TRIMs only
+    /// entries no running reader can still reference; the allocator
+    /// withholds every entry through a [`DISCARD_PIN_GEN`] pin until then.
+    discard_pending: IrqSafeSpinLock<alloc::vec::Vec<(u64, u64, u64)>>,
+    /// Per-member discard limits from the device topology at mount
+    /// (`devid` → (`max_discard_sectors`, `discard_granularity` bytes));
+    /// 0 in either slot is "not reported".
+    discard_limits: IrqSafeSpinLock<BTreeMap<u64, (u32, u32)>>,
+    /// Whether the background discard worker runs: not in kernel-test
+    /// builds, whose tests drive [`VolCore::drain_discards`] themselves
+    /// (as with `reaper_on`), unless a test turns it on.
+    discard_worker_on: core::sync::atomic::AtomicBool,
     /// Raw `flags` word of the selected superblock (for [`crate::rw_gate`]).
     super_flags: u64,
     /// The write-safety gate's verdict, computed once at mount: `Some` means
@@ -1467,6 +1688,9 @@ pub struct VolCore<B: BlockDevice> {
     sharing_checked: core::sync::atomic::AtomicBool,
     /// The commit timer (Linux `transaction_kthread`) runs once per core.
     timer_started: core::sync::atomic::AtomicBool,
+    /// Seconds a transaction may stay open before the commit timer commits
+    /// it (Linux `fs_info->commit_interval`): 30, or the `commit=` option.
+    commit_interval_secs: core::sync::atomic::AtomicU32,
     /// A remount to read-only is draining the running transaction: new
     /// operations are refused while the commit it forces still writes.
     frozen: core::sync::atomic::AtomicBool,
@@ -1490,7 +1714,8 @@ pub struct VolCore<B: BlockDevice> {
     /// Commits staged since the superblock last reached disk.
     staged_count: core::sync::atomic::AtomicUsize,
     /// Multi-stage operations in flight ([`VolCore::hold_commits`]): while
-    /// non-zero, a full batch is not committed between their stages.
+    /// non-zero, a batch that must commit ([`crate::write::FsBatch::must_commit`])
+    /// is not committed between their stages.
     commit_holds: core::sync::atomic::AtomicUsize,
     /// Test-only: abort the next commit after its nodes are written but before
     /// the superblock, standing in for a crash at the one instant the COW
@@ -1897,7 +2122,40 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// Record the data options of the mount that built this volume.
+    ///
+    /// `commit=N` sets the filesystem's commit interval, as
+    /// `btrfs_parse_param` sets `fs_info->commit_interval`: 0 means the
+    /// default, and a mount that does not give the option leaves the
+    /// interval as it is (`btrfs_info_to_ctx` on a remount).
     pub fn set_mount_options(&self, options: crate::mount_opts::MountOptions) {
+        if let Some(secs) = options.commit_secs {
+            let secs = match secs {
+                0 => crate::write::DEFAULT_COMMIT_INTERVAL_SECS,
+                secs => secs,
+            };
+            self.core
+                .commit_interval_secs
+                .store(secs, core::sync::atomic::Ordering::Release);
+        }
+        // `notreelog` is the filesystem's (`fs_info->mount_opt`): a mount or
+        // remount that names neither it nor `treelog` leaves it alone.
+        if let Some(notreelog) = options.notreelog {
+            self.core
+                .notreelog
+                .store(notreelog, core::sync::atomic::Ordering::Release);
+        }
+        // `discard` is the filesystem's too: a mount or remount that does
+        // not name it leaves the mode as it is (the mount default, or the
+        // previous remount's choice); an explicit mode replaces it, and
+        // turning it off drops the queued TRIMs and their pins. The stored
+        // options keep the effective mode, so `show_options` stays truthful
+        // across a remount that does not name it.
+        let mut options = options;
+        if let Some(discard) = options.discard {
+            self.core.set_discard_mode(discard);
+        } else {
+            options.discard = Some(self.core.discard_mode());
+        }
         *self.mount_options.lock() = options;
     }
 
@@ -2006,6 +2264,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .lock()
             .values()
             .map(|member| member.device.clone())
+            .collect()
+    }
+
+    /// The member devices with their devids, in devid order.
+    pub(crate) fn member_devices_with_ids(&self) -> Vec<(u64, Arc<B>)> {
+        self.devices
+            .lock()
+            .iter()
+            .map(|(&devid, member)| (devid, member.device.clone()))
             .collect()
     }
 
@@ -2178,6 +2445,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 offset += take as u64;
             }
         }
+        // A synced tree-log's pointer lives only in the superblock: commit
+        // first, so the fsynced data is durable in the trees and the log
+        // `read_raw_superblock` drops is no longer needed. Without this a
+        // log synced while the transaction was still open would be lost
+        // with the pointer (its data would survive only in the log).
+        self.sync_to_disk().await?;
         let raw = self.read_raw_superblock().await?;
         self.devices.lock().insert(devid, replacement);
         self.write_superblock(&raw).await?;
@@ -3492,7 +3765,22 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             durable_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             staged_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             dirty_objects: IrqSafeSpinLock::new(BTreeMap::new()),
+            stage_seq: core::sync::atomic::AtomicU64::new(0),
+            tree_log: Mutex::new(crate::write::tree_log::LogState::default()),
+            log_sync: Mutex::new(()),
+            log_full_commit: core::sync::atomic::AtomicU64::new(0),
+            log_gen: core::sync::atomic::AtomicU64::new(0),
+            notreelog: core::sync::atomic::AtomicBool::new(false),
+            discard_mode: core::sync::atomic::AtomicU8::new(0),
+            discard_pending: IrqSafeSpinLock::new(alloc::vec::Vec::new()),
+            discard_limits: IrqSafeSpinLock::new(BTreeMap::new()),
+            discard_worker_on: core::sync::atomic::AtomicBool::new(cfg!(not(
+                feature = "kernel-test"
+            ))),
             timer_started: core::sync::atomic::AtomicBool::new(false),
+            commit_interval_secs: core::sync::atomic::AtomicU32::new(
+                crate::write::DEFAULT_COMMIT_INTERVAL_SECS,
+            ),
             frozen: core::sync::atomic::AtomicBool::new(false),
             devices: IrqSafeSpinLock::new(devices),
             staged_super: IrqSafeSpinLock::new(None),
@@ -3679,7 +3967,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// - it opens again (UNBLOCKED), and this commit's write-out runs while
     ///   new operations join the next transaction (to COMPLETED).
     ///
-    /// A joined caller (an operation that filled the batch) steps out for
+    /// A joined caller (an operation whose batch must commit) steps out for
     /// all of it, as [`Self::exclusive`] does, and joins again only once its
     /// commit is complete: its own join is not what holds the next commit's
     /// close back while this write-out runs.
@@ -3794,11 +4082,80 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     pub(crate) fn note_staged(&self, tree: u64, objectids: impl Iterator<Item = u64>, gen: u64) {
         self.staged_gen
             .fetch_max(gen, core::sync::atomic::Ordering::AcqRel);
+        let seq = self
+            .stage_seq
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+            + 1;
         let mut dirty = self.dirty_objects.lock();
         for objectid in objectids {
-            let slot = dirty.entry((tree, objectid)).or_insert(gen);
-            *slot = (*slot).max(gen);
+            let slot = dirty.entry((tree, objectid)).or_insert((gen, seq));
+            *slot = (slot.0.max(gen), seq);
         }
+    }
+
+    /// The count of staged operations so far. Read before sampling a tree
+    /// root: the tree then holds at least every operation up to it.
+    pub(crate) fn stage_seq(&self) -> u64 {
+        self.stage_seq.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The [`Self::stage_seq`] of the last operation that changed object
+    /// `objectid` of tree `tree` and is not durable by a commit yet; 0 if
+    /// there is none.
+    pub(crate) fn staged_seq(&self, tree: u64, objectid: u64) -> u64 {
+        self.dirty_objects
+            .lock()
+            .get(&(tree, objectid))
+            .map_or(0, |&(_, seq)| seq)
+    }
+
+    /// The running transaction's log trees.
+    pub(crate) fn tree_log(&self) -> &Mutex<crate::write::tree_log::LogState> {
+        &self.tree_log
+    }
+
+    /// Serialises log syncs.
+    pub(crate) fn log_sync_lock(&self) -> &Mutex<()> {
+        &self.log_sync
+    }
+
+    /// Whether `fsync` may use the tree-log (`notreelog` unset).
+    pub(crate) fn treelog_enabled(&self) -> bool {
+        !self.notreelog.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `fsync`s of generation `gen` must commit (Linux
+    /// `btrfs_need_log_full_commit`).
+    pub(crate) fn log_full_commit(&self, gen: u64) -> bool {
+        self.log_full_commit
+            .load(core::sync::atomic::Ordering::Acquire)
+            == gen
+    }
+
+    /// Make every further `fsync` of generation `gen` commit (Linux
+    /// `btrfs_set_log_full_commit`).
+    pub(crate) fn set_log_full_commit(&self, gen: u64) {
+        self.log_full_commit
+            .store(gen, core::sync::atomic::Ordering::Release);
+    }
+
+    /// The generation log trees were last written for, 0 if never.
+    pub(crate) fn log_gen(&self) -> u64 {
+        self.log_gen.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A log tree of generation `gen` is about to be written. Called with
+    /// the batch locked, as [`Self::log_gen`] is read.
+    pub(crate) fn note_log_written(&self, gen: u64) {
+        self.log_gen
+            .store(gen, core::sync::atomic::Ordering::Release);
+    }
+
+    /// A superblock naming a log is on the device.
+    pub(crate) fn note_log_synced(&self) {
+        self.stats
+            .log_syncs
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The generation whose superblock must be durable before every change
@@ -3808,7 +4165,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.dirty_objects
             .lock()
             .get(&(tree, objectid))
-            .copied()
+            .map(|&(gen, _)| gen)
             .filter(|&gen| gen > durable)
     }
 
@@ -3826,7 +4183,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .durable_gen
             .fetch_max(gen, core::sync::atomic::Ordering::AcqRel);
         if gen > before {
-            self.dirty_objects.lock().retain(|_, staged| *staged > gen);
+            self.dirty_objects.lock().retain(|_, staged| staged.0 > gen);
         }
     }
 
@@ -3843,6 +4200,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         {
             crate::write::spawn_commit_timer(&self.core);
             crate::write::spawn_orphan_reaper(&self.core);
+            crate::write::spawn_discard_worker(&self.core);
         }
     }
 
@@ -3876,7 +4234,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// any mount of a read-only superblock asks for rw. Refused when a member
     /// device itself refuses writes, the filesystem is degraded, or the
     /// superblock carries a compat_ro feature the writer does not maintain.
-    /// A pending tree-log cannot exist here: a read-only mount refuses one.
+    /// A pending tree-log CAN exist here — a read-only mount leaves an
+    /// unreplayed log in place — so the check below refuses the flip while
+    /// one is pending; the log is replayed only by a writable mount.
     pub(crate) fn make_writable(self: &Arc<Self>) -> Result<(), FsError> {
         if !self.core_read_only() {
             return Ok(());
@@ -3909,7 +4269,17 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     async fn apply_rw_gate(&self) {
         let profile = crate::rw_gate::active_profile();
         let sb = self.superblock();
-        let verdict = match crate::rw_gate::check_superblock(&sb, self.super_flags, profile) {
+        // A pending log is grounds for refusal only when its replay is not
+        // implemented in full here (`write::log_replay::replayable`): one
+        // this driver wrote is replayed, as Linux replays its own at mount.
+        let mut gate_sb = sb.clone();
+        if gate_sb.log_root != 0
+            && !self.core_read_only()
+            && crate::write::log_replay::replayable(self).await
+        {
+            gate_sb.log_root = 0;
+        }
+        let verdict = match crate::rw_gate::check_superblock(&gate_sb, self.super_flags, profile) {
             Ok(()) if self.core_read_only() => crate::rw_gate::check_trees_basic(self).await,
             Ok(()) => {
                 let verdict = crate::rw_gate::check_trees(self).await;
@@ -4069,7 +4439,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             );
             return self.select_default_root().await;
         }
-        crate::write::replay_log(self).await?;
+        crate::write::log_replay::replay_log(self).await?;
         self.select_default_root().await?;
         self.recover_orphans().await
     }
@@ -4460,9 +4830,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// Keep a multi-stage operation (truncate's tail zeroing then its size
     /// change, a write's EOF-tail zeroing then the write) in one transaction:
-    /// until the returned guard drops, filling the batch does not commit it,
-    /// so a crash can expose all of the operation or none of it. The caller
-    /// commits a batch left full afterwards (`write::flush_if_full`).
+    /// until the returned guard drops, a batch that comes to need a commit
+    /// is not committed, so a crash can expose all of the operation or none
+    /// of it. The caller commits it afterwards (`write::flush_if_due`).
     pub(crate) fn hold_commits(&self) -> CommitHold<'_> {
         self.commit_holds
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -4517,12 +4887,57 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.commit_through(self.newest_generation()).await
     }
 
-    /// `fsync` of object `objectid` (a file) of this mount's tree: make every
-    /// change to it durable. Nothing to do if none is newer than the last
-    /// superblock written (Linux `btrfs_sync_file` returning early for an
-    /// inode whose `last_trans` is committed).
-    pub async fn sync_object(&self, objectid: u64) -> Result<(), FsError> {
-        match self.dirty_generation(self.fs_tree_id(), objectid) {
+    /// `fsync` of the regular file `ino` of this mount's tree (Linux
+    /// `btrfs_sync_file`): log the inode under its lock, sync the log, and
+    /// commit the transaction only when the log cannot carry the change.
+    ///
+    /// The steps and their order are Linux's:
+    ///
+    /// 1. nothing newer than the last durable superblock: return
+    ///    (`skip_inode_logging`);
+    /// 2. take the inode lock, join the transaction
+    ///    (`btrfs_start_transaction`: no commit starts beneath the log);
+    /// 3. log the inode (`btrfs_log_dentry_safe`), then drop the inode
+    ///    lock: the log is a consistent version of the file, and later
+    ///    changes belong to a later `fsync`;
+    /// 4. sync the log (`btrfs_sync_log`) and leave the transaction;
+    /// 5. `BTRFS_LOG_FORCE_COMMIT`, or any failure on the way: commit
+    ///    (`btrfs_commit_transaction`).
+    ///
+    /// The file's data is on the device before any of this: a write puts
+    /// its extents out before it stages them (Linux's
+    /// `btrfs_wait_ordered_range` has nothing left to wait for).
+    pub(crate) async fn fsync_file(&self, ino: u64, inode_lock: &Mutex<()>) -> Result<(), FsError> {
+        let tree = self.fs_tree_id();
+        if self.dirty_generation(tree, ino).is_none() {
+            return Ok(());
+        }
+        let logged = {
+            let _inode = killable(inode_lock.lock()).await?;
+            if self.dirty_generation(tree, ino).is_none() {
+                return Ok(());
+            }
+            let joined = self.begin_data_op().await?;
+            (crate::write::tree_log::log_inode(self, ino).await, joined)
+        };
+        use crate::write::tree_log::Logged;
+        match logged {
+            (Ok(Logged::Nothing), _joined) => return Ok(()),
+            (Ok(Logged::InLog { gen, transid }), joined) => {
+                let synced = crate::write::tree_log::sync_log(self, gen, transid).await;
+                drop(joined);
+                match synced {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    // The log may be half written: nothing of this
+                    // generation may rely on it again.
+                    Err(_) => self.set_log_full_commit(gen),
+                }
+            }
+            (Ok(Logged::Commit), _joined) => {}
+            (Err(_), _joined) => {}
+        }
+        match self.dirty_generation(tree, ino) {
             Some(gen) => self.commit_through(gen).await,
             None => Ok(()),
         }
@@ -4690,6 +5105,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // `write_all_supers` — and only what the transactions this image
         // covers freed.
         self.unpin_through(format::super_generation(&raw).unwrap_or(0));
+        // `discard=sync`: TRIM what this commit freed before the sync
+        // returns, bounded to ranges no reader still references (Linux
+        // issues the discards from `btrfs_commit_transaction` under
+        // `discard=sync`). Async mode leaves them to the worker.
+        if self.core.discard_mode() == crate::mount_opts::Discard::Sync {
+            self.core.drain_discards().await;
+        }
         Ok(())
     }
 
@@ -4822,7 +5244,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// a newer transaction freed stay pinned: the durable superblock still
     /// names the trees that use them.
     pub(crate) fn unpin_through(&self, gen: u64) {
-        let ranges: alloc::vec::Vec<(u64, u64)> = {
+        // The re-pin happens in the same critical section as the release:
+        // between them the allocator could hand the range out before its
+        // TRIM completes. The queue itself is filled after the retire, once
+        // the epoch is known; the pins (not the queue) are what withhold
+        // the ranges, so no window opens.
+        let (ranges, queue) = {
             let mut pinned = self.pinned.lock();
             let mut released = alloc::vec::Vec::new();
             pinned.retain(|&(freed_at, start, len)| {
@@ -4832,9 +5259,21 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
                 }
                 !release
             });
-            released
+            let queue =
+                self.discard_mode() != crate::mount_opts::Discard::Off && !released.is_empty();
+            if queue {
+                for &(start, len) in &released {
+                    pinned.push((DISCARD_PIN_GEN, start, len));
+                }
+            }
+            (released, queue)
         };
-        self.reader_epochs.lock().retire(ranges);
+        let epoch = self.reader_epochs.lock().retire(&ranges);
+        if queue {
+            self.discard_pending
+                .lock()
+                .extend(ranges.iter().map(|&(start, len)| (epoch, start, len)));
+        }
     }
 
     /// Publish a node this volume has just written, so the read that follows
@@ -5151,9 +5590,32 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let (devid, source) = self.state.lock().superblock_source;
         let mut raw = vec![0u8; format::SUPERBLOCK_SIZE];
         self.read_physical_on(devid, source, &mut raw).await?;
+        let mut restamp = false;
         if source != format::SUPERBLOCK_OFFSET {
             let at = format::SUPERBLOCK_BYTENR_OFFSET;
             raw[at..at + 8].copy_from_slice(&format::SUPERBLOCK_OFFSET.to_le_bytes());
+            restamp = true;
+        }
+        // The image is the base of the next commit's superblock (and of
+        // every other superblock rewrite), and a commit replaces the log:
+        // `btrfs_commit_transaction` sets `super_copy->log_root = 0`. The one
+        // writer that names a log sets the pointer itself
+        // (`write::tree_log::sync_log`). A log pointer carried into a commit
+        // would be replayed, at the next mount, over trees that no longer
+        // match it, from blocks already reused.
+        //
+        // Except while a log found at mount is still being replayed
+        // (`superblock.log_root` set until `clear_log_root`): a commit that
+        // replay could not hold must keep the pointer, or a crash would
+        // lose the part of the log not replayed yet.
+        let replaying = self.state.lock().superblock.log_root != 0;
+        if !replaying && format::le64(&raw, format::OFF_LOG_ROOT)? != 0 {
+            raw[format::OFF_LOG_ROOT..format::OFF_LOG_ROOT + 8].fill(0);
+            raw[format::OFF_LOG_ROOT_TRANSID..format::OFF_LOG_ROOT_TRANSID + 8].fill(0);
+            raw[format::OFF_LOG_ROOT_LEVEL] = 0;
+            restamp = true;
+        }
+        if restamp {
             crate::checksum::stamp_block(self.csum_type, &mut raw)?;
         }
         Ok(raw)

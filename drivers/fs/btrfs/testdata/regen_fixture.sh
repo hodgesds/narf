@@ -285,6 +285,92 @@ generate_squota_fixture() {
     rmdir "$squotamnt"
 }
 
+
+# A genuine Linux-written tree-log, for the replay test in
+# `drivers/fs/btrfs/src/tests/tree_log.rs`: the log `btrfs_sync_log` wrote
+# for an `fsync` of an already-committed file, captured before the
+# transaction commits, so the replay is tested against what Linux actually
+# writes rather than what this driver writes. The file must already be
+# committed when it is fsynced: a new file's log also carries its parent's
+# directory entries, which NARF's replay gate refuses, while a committed
+# file's log holds only the file's own items.
+#
+# Needs a loop mount (real root with /dev/loop*): it cannot be produced in
+# a container without loop devices, and it must NOT be hand-crafted — a
+# fake "Linux-like" blob proves nothing about interop. Record the
+# provenance when it is generated (the function prints it): the kernel
+# and btrfs-progs versions that wrote the log, and the capture below.
+# The capture itself is the proof the log is real: the superblock of the
+# copy names a log whose transid is the committed generation plus one,
+# and a second copy remounted by Linux replays it to the fsynced content.
+generate_linux_log_fixture() {
+    local logstage logimg logmnt logcopy logscratch
+    logstage="$(mktemp -d)"
+    logimg="$(mktemp)"
+    logmnt="$(mktemp -d)"
+    logcopy="$(mktemp)"
+    logscratch="$(mktemp)"
+    cleanup_linux_log() {
+        umount "$logmnt" 2>/dev/null || true
+        rm -rf "$logstage" "$logimg" "$logcopy" "$logscratch"
+        rmdir "$logmnt" 2>/dev/null || true
+    }
+    trap cleanup_linux_log EXIT
+    echo "linux-log provenance: $(btrfs --version), kernel $(uname -r)"
+    python3 -c "open('$logstage/logged.bin','wb').write(bytes((i*31 ^ (i>>8) ^ 2) & 0xff for i in range(9000)))"
+    truncate -s 16M "$logimg"
+    mkfs.btrfs --csum crc32c --sectorsize 4096 --nodesize 4096 -M \
+        -O ^no-holes --rootdir "$logstage" "$logimg" >/dev/null
+    mount -o loop "$logimg" "$logmnt"
+    sync
+    # Overwrite the committed file and fsync it; the log is durable as
+    # soon as the fsync returns, so a straight copy of the backing file
+    # is a crash-consistent snapshot of it — as long as it is taken
+    # before the commit timer (30 s) or any unmount commits the
+    # transaction and drops the log.
+    python3 - "$logmnt/logged.bin" <<'PY'
+import os, sys
+with open(sys.argv[1], 'r+b') as f:
+    f.write(b'fsynced!')
+    f.flush()
+    os.fsync(f.fileno())
+PY
+    cp "$logimg" "$logcopy"
+    umount "$logmnt"
+    python3 - "$logcopy" <<'PY'
+import subprocess, sys
+out = subprocess.check_output(
+    ['btrfs', 'inspect-internal', 'dump-super', sys.argv[1]], text=True)
+fields = {}
+for line in out.splitlines():
+    parts = line.split()
+    if not parts:
+        continue
+    # 'log_root_transid (deprecated)' splits with '(deprecated)' second,
+    # so it is parsed by its last field, not its second.
+    if parts[0] == 'log_root_transid':
+        fields['log_root_transid'] = int(parts[-1])
+    elif len(parts) >= 2 and parts[0] in ('generation', 'log_root'):
+        fields[parts[0]] = int(parts[1])
+assert fields['log_root'] != 0, 'no log on the captured image'
+assert fields['log_root_transid'] == fields['generation'] + 1, fields
+print('linux-log: generation %(generation)d log_root %(log_root)d '
+      'log_root_transid %(log_root_transid)d' % fields)
+PY
+    # Linux itself must replay the captured log to the fsynced content.
+    cp "$logcopy" "$logscratch"
+    mount -o loop "$logscratch" "$logmnt"
+    test "$(head -c 8 "$logmnt/logged.bin")" = 'fsynced!' || {
+        echo 'linux-log: Linux remount did not replay the log' >&2
+        exit 1
+    }
+    umount "$logmnt"
+    btrfs check "$logscratch" >/dev/null
+    sparse_encode "$logcopy" fixture-linux-log.img.sparse
+    trap - EXIT
+    cleanup_linux_log
+}
+
 if [[ "${NARF_BTRFS_SECTOR_ONLY:-0}" == 1 ]]; then
     # A non-native sector geometry. Linux on a 4 KiB-page host cannot mount
     # this image, but mkfs.btrfs and btrfs check support it; NARF's block I/O
@@ -305,6 +391,11 @@ fi
 
 if [[ "${NARF_BTRFS_SQUOTA_ONLY:-0}" == 1 ]]; then
     generate_squota_fixture
+    exit 0
+fi
+
+if [[ "${NARF_BTRFS_LINUX_LOG_ONLY:-0}" == 1 ]]; then
+    generate_linux_log_fixture
     exit 0
 fi
 

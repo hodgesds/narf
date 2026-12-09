@@ -24,6 +24,7 @@ pub const SB_OFFSETS: [u64; 3] = [0x1_0000, 0x400_0000, 0x40_0000_0000];
 pub const SB_LEN: u64 = 4096;
 /// `btrfs_super_block::generation`.
 const SB_GENERATION: usize = 0x48;
+const SB_LOG_ROOT: usize = 0x60;
 
 /// One device request, in completion order (the device is synchronous, so
 /// completion order is submission order).
@@ -50,8 +51,9 @@ pub struct RecDev {
     violations: Mutex<Vec<String>>,
     writes: AtomicU64,
     flushes: AtomicU64,
-    /// Generation of every primary superblock written, in order.
-    sb_gens: Mutex<Vec<u64>>,
+    /// Generation and `log_root` of every primary superblock written, in
+    /// order.
+    sb_writes: Mutex<Vec<(u64, u64)>>,
 }
 
 impl RecDev {
@@ -81,7 +83,7 @@ impl RecDev {
             violations: Mutex::new(Vec::new()),
             writes: AtomicU64::new(0),
             flushes: AtomicU64::new(0),
-            sb_gens: Mutex::new(Vec::new()),
+            sb_writes: Mutex::new(Vec::new()),
         }
     }
 
@@ -103,11 +105,18 @@ impl RecDev {
 
     /// Generations of the primary superblocks written so far.
     pub fn sb_gens(&self) -> Vec<u64> {
-        self.sb_gens.lock().unwrap().clone()
+        self.sb_writes.lock().unwrap().iter().map(|w| w.0).collect()
+    }
+
+    /// Generation and `log_root` of the primary superblocks written so far.
+    /// A commit's superblock names no log; an `fsync` that synced a tree-log
+    /// writes the last commit's again, naming the log.
+    pub fn sb_writes(&self) -> Vec<(u64, u64)> {
+        self.sb_writes.lock().unwrap().clone()
     }
 
     pub fn sb_count(&self) -> usize {
-        self.sb_gens.lock().unwrap().len()
+        self.sb_writes.lock().unwrap().len()
     }
 
     pub fn violations(&self) -> Vec<String> {
@@ -140,7 +149,10 @@ impl RecDev {
                     self.violation("primary superblock written without FUA".into());
                 }
                 if i == 0 && data[0x20..0x30] == self.fsid {
-                    self.sb_gens.lock().unwrap().push(sb_generation(data));
+                    self.sb_writes
+                        .lock()
+                        .unwrap()
+                        .push((sb_generation(data), sb_log_root(data)));
                 }
                 return;
             }
@@ -248,6 +260,11 @@ impl BlockDeviceSync for RecDev {
 
 pub fn sb_generation(sb: &[u8]) -> u64 {
     u64::from_le_bytes(sb[SB_GENERATION..SB_GENERATION + 8].try_into().unwrap())
+}
+
+/// `btrfs_super_block::log_root`: the tree-log an `fsync` left, 0 for none.
+pub fn sb_log_root(sb: &[u8]) -> u64 {
+    u64::from_le_bytes(sb[SB_LOG_ROOT..SB_LOG_ROOT + 8].try_into().unwrap())
 }
 
 /// fsid and nodesize from the primary superblock of an image.

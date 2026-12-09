@@ -19,6 +19,24 @@
 //!   operation in flight. One at a time, in arrival order, once every
 //!   joined operation has left.
 //!
+//! A commit holds the gate closed for its critical section only, as Linux
+//! blocks `btrfs_start_transaction` from `TRANS_STATE_COMMIT_START` to
+//! `TRANS_STATE_UNBLOCKED` and no longer:
+//!
+//! | Linux (`fs/btrfs/transaction.c`) | here |
+//! | --- | --- |
+//! | `TRANS_STATE_RUNNING`: writers join | gate open, [`TxnGate::join`] |
+//! | `COMMIT_START`/`COMMIT_DOING`: no new joins, `num_writers` drains, the trees of the commit are built | [`TxnGate::close`], then the freeze (`write::commit_txn_inner`) |
+//! | `UNBLOCKED`: `running_transaction = NULL`, `transaction_wait` woken; writers start the next transaction | the close is dropped once the commit is published (`VolCore::commit_handing_over`); the next batch opens at `gen + 1` |
+//! | `btrfs_write_and_wait_transaction`, `write_all_supers` | the write-out lane (`BtrfsVolume::finish_write_out`), with the gate open on the handing-over path; callers that already hold the close run their write-out under it |
+//! | `SUPER_COMMITTED`/`COMPLETED`: pinned extents released | `note_durable`, `unpin_through(gen)` |
+//!
+//! What Linux does before `COMMIT_START` with writers still joined
+//! (`btrfs_run_delayed_refs` at `COMMIT_PREP`, and the delayed-ref throttle
+//! of every transaction handle) happens inside the freeze here: the commit
+//! is closed-form over the batch's reference changes, so its critical
+//! section grows with the transaction.
+//!
 //! The lock order the filesystem keeps: an inode's or directory's lock is
 //! always taken *before* joining, never while joined (Linux takes
 //! `inode_lock` before `btrfs_start_transaction`). An operation joined here
