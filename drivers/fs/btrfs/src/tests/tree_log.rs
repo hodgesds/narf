@@ -20,6 +20,15 @@ fn counters(vol: &Vol) -> (u64, u64) {
     (stats.commits.load(Relaxed), stats.log_syncs.load(Relaxed))
 }
 
+/// `(transactions committed, log syncs)` across two mounts of one device.
+/// Each mount is its own volume with its own commit stats, so a guard
+/// against "an fsync committed instead of logging" has to sum both.
+fn total_counters(a: &Vol, b: &Vol) -> (u64, u64) {
+    let (c0, s0) = counters(a);
+    let (c1, s1) = counters(b);
+    (c0 + c1, s0 + s1)
+}
+
 /// The primary superblock's `log_root` on the device.
 fn log_root(device: &WritableSparseDevice) -> u64 {
     format::le64(
@@ -997,8 +1006,12 @@ kernel_test_in!(
 fn replays_logs_in_two_subvolumes() -> Result<(), &'static str> {
     let device = writable_sparse(FIXTURE_LAPTOP_SPARSE);
     let vol = mount(&device)?;
+    // `mount_subvol` takes the async `BlockDevice`; the sync test device
+    // goes through the `SyncBlock` adapter, as `mount` does above.
+    let async_dev =
+        narf_block::SyncBlock::new(device.clone() as Arc<dyn narf_block::BlockDeviceSync>);
     let home = match poll_once(BtrfsVolume::mount_subvol(
-        device.clone(),
+        async_dev.clone(),
         DomainId::DRIVER_0,
         true,
         Some(crate::volume::Subvol::Name("home".into())),
@@ -1012,16 +1025,16 @@ fn replays_logs_in_two_subvolumes() -> Result<(), &'static str> {
     let model_b = pattern(9000, 22);
     put(&a, 0, &model_a)?;
     put(&b, 0, &model_b)?;
-    let (commits, syncs) = counters(&vol);
+    let (commits, syncs) = total_counters(&vol, &home);
     fsync(&a)?;
     fsync(&b)?;
-    if counters(&vol) != (commits, syncs + 2) || log_root(&device) == 0 {
+    if total_counters(&vol, &home) != (commits, syncs + 2) || log_root(&device) == 0 {
         return Err("fsync in one subvolume committed or dropped the other's log");
     }
     let crashed = after_crash(&device)?;
     holds(&crashed, &lookup(&crashed, "in-root.bin")?, &model_a)?;
     let home_again = match poll_once(BtrfsVolume::mount_subvol(
-        device.clone(),
+        async_dev,
         DomainId::DRIVER_0,
         true,
         Some(crate::volume::Subvol::Name("home".into())),

@@ -158,9 +158,9 @@ pub fn run(args: &Args) -> Result<String, String> {
     }
     // And NARF mounts what Linux replayed and reads the same file.
     let fs = mount(&snap)?;
-    let replayed =
-        narf::file_at(&fs.root(), "oracle.bin").map_err(|e| format!("remount lookup: {e:?}"))?;
-    let got = narf::read_all(&replayed).map_err(|e| format!("remount read: {e:?}"))?;
+    let replayed = block_on(narf::file_at(&fs.root(), "oracle.bin"))
+        .map_err(|e| format!("remount lookup: {e:?}"))?;
+    let got = block_on(narf::read_all(&replayed)).map_err(|e| format!("remount read: {e:?}"))?;
     drop(replayed);
     drop(fs);
     narf::reset();

@@ -93,6 +93,14 @@ pub struct Sub {
     pub nested: Vec<String>,
 }
 
+/// One tree-log entry: the names (directory, name) an inode was last
+/// logged with, and the entry it was logged with.
+type LoggedEntry = (Vec<(Ino, String)>, Flat);
+
+/// A superblock state before an operation: one flattened tree per
+/// subvolume, and each subvolume's directory paths by model inode.
+type BeforeState = (Vec<FlatTree>, Vec<BTreeMap<Ino, String>>);
+
 /// A state a commit may hold: one flattened tree per subvolume, and the
 /// path of each of its directories by model inode — where a tree-log's
 /// replay finds the directory a logged name belongs to, wherever the
@@ -148,7 +156,7 @@ pub struct Workload<'a> {
     /// What the tree-log on the device holds: per subvolume and inode, the
     /// names (directory, name) and the entry the inode was last logged
     /// with.
-    logged: BTreeMap<(usize, Ino), (Vec<(Ino, String)>, Flat)>,
+    logged: BTreeMap<(usize, Ino), LoggedEntry>,
     queue: Vec<Op>,
     name_seq: u64,
     pub trace: Vec<String>,
@@ -334,7 +342,7 @@ impl<'a> Workload<'a> {
     /// last commit with the log replayed.
     fn note_commits(
         &mut self,
-        before: Option<(Vec<FlatTree>, Vec<BTreeMap<Ino, String>>)>,
+        before: Option<BeforeState>,
         partial: Vec<Vec<FlatTree>>,
         fsynced: Option<(usize, Ino)>,
     ) -> Result<(), String> {
