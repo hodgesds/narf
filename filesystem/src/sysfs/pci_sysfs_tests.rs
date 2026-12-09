@@ -389,6 +389,43 @@ fn smoke_sysfs_pci_bus_and_driver_files() -> TestResult {
 }
 kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_bus_and_driver_files);
 
+/// `/sys/bus/pci/drivers_autoprobe`: `%d\n` of the bus flag, on at boot,
+/// mode 0644; a first byte of '0' turns it off, anything else back on.
+fn smoke_sysfs_pci_drivers_autoprobe() -> TestResult {
+    let root = get_root();
+    let Some(pci) = root.get_child("bus").and_then(|b| b.get_child("pci")) else {
+        return TestResult::Fail("no /sys/bus/pci");
+    };
+    let saved = narf_bus::pci_driver_core::drivers_autoprobe();
+    let result = (|| {
+        // No declared mode: the default, 0644 for a file with a store.
+        if pci.attr_mode("drivers_autoprobe").is_some()
+            || pci.attr_show("drivers_autoprobe").as_deref() != Some("1\n")
+        {
+            return Err("drivers_autoprobe must read 1 at boot, mode 0644");
+        }
+        if pci.attr_store("drivers_autoprobe", b"0\n") != Some(Ok(()))
+            || pci.attr_show("drivers_autoprobe").as_deref() != Some("0\n")
+            || narf_bus::pci_driver_core::drivers_autoprobe()
+        {
+            return Err("writing 0 did not turn autoprobe off");
+        }
+        if pci.attr_store("drivers_autoprobe", b"yes\n") != Some(Ok(()))
+            || pci.attr_show("drivers_autoprobe").as_deref() != Some("1\n")
+            || !narf_bus::pci_driver_core::drivers_autoprobe()
+        {
+            return Err("a non-'0' write did not turn autoprobe on");
+        }
+        Ok(())
+    })();
+    narf_bus::pci_driver_core::set_drivers_autoprobe(saved);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_drivers_autoprobe);
+
 fn smoke_sysfs_pci_resource_files() -> TestResult {
     let mut checked = 0;
     for (d, _, kobj) in pci_functions() {

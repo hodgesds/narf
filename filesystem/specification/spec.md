@@ -2691,7 +2691,9 @@ BAR maps uncached or, for `_wc`, write-combined, and is refused (`-EINVAL`)
 while a driver is bound, as `CONFIG_IO_STRICT_DEVMEM` refuses busy regions;
 its `read` / `write` are `-EIO`; an I/O BAR is 1-, 2- or 4-byte port access
 on x86 (`-ENXIO` without port I/O). `sysfs/pci_bus.rs` publishes
-`/sys/bus/pci/{rescan,drivers_probe}`, `/sys/bus/pci/slots/<name>/`,
+`/sys/bus/pci/{rescan,drivers_probe,drivers_autoprobe}` (the last is
+`drivers_autoprobe_show` / `_store`: `%d\n`, 0644, a first byte of '0'
+turns it off), `/sys/bus/pci/slots/<name>/`,
 `/sys/bus/pci/drivers/<drv>/{bind,unbind,new_id,remove_id}` for every
 registered driver and `/sys/kernel/iommu_groups/<n>/{devices/,type,
 reserved_regions}` (the directory is empty while no IOMMU translates), and

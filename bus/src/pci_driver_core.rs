@@ -21,6 +21,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -462,6 +463,34 @@ pub(crate) fn device_attach(
         return None;
     }
     attach_with(authority, d, candidates).ok()
+}
+
+/// The PCI bus's `subsys_private::drivers_autoprobe`: on at boot
+/// (`bus_register`), read and written through `/sys/bus/pci/drivers_autoprobe`.
+static DRIVERS_AUTOPROBE: AtomicBool = AtomicBool::new(true);
+
+/// Whether a newly added function is offered to the drivers
+/// (`drivers_autoprobe_show`).
+pub fn drivers_autoprobe() -> bool {
+    DRIVERS_AUTOPROBE.load(Ordering::Acquire)
+}
+
+/// `drivers_autoprobe_store`. Explicit binding (`bind`, `drivers_probe`,
+/// `new_id`) ignores it, as in Linux.
+pub fn set_drivers_autoprobe(on: bool) {
+    DRIVERS_AUTOPROBE.store(on, Ordering::Release);
+}
+
+/// `device_initial_probe`: [`device_attach`] for a newly added function,
+/// only while `drivers_autoprobe` is on.
+pub(crate) fn device_initial_probe(
+    authority: &Cap<BusRegistryCap, Grant>,
+    d: &BusDevice,
+) -> Option<&'static str> {
+    if !drivers_autoprobe() {
+        return None;
+    }
+    device_attach(authority, d)
 }
 
 /// `drivers_probe_store`: attach a driver to the function named

@@ -1144,6 +1144,7 @@ pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpErr
 pub fn pci_driver_core::{driver_override_show, set_driver_override}(..);
 pub fn pci_driver_core::{new_id, remove_id, bind, unbind, drivers_probe}(..) -> Result<(), PciOpError>;
 pub fn pci_driver_core::{driver_names, bound_driver, can_unbind}(..);
+pub fn pci_driver_core::{drivers_autoprobe, set_drivers_autoprobe}(..); // bus drivers_autoprobe
 pub fn pci_enable::{enable_count, enable_store}(..);          // enable_cnt
 pub fn pci_reset::{reset_supported_at_add, reset_method_show, reset_method_store, reset_function, reset_store}(..);
 pub fn pci_reset::set_acpi_reset_hook(fn(&BusDevice, probe: bool) -> Result<(), PciOpError>);
@@ -1177,6 +1178,10 @@ follow `drivers/base/bus.c`, `drivers/base/dd.c` and `drivers/pci/remove.c`
 windows boot enumeration recorded (VMD domains excluded), adds only new
 functions, assigns their unprogrammed BARs, runs `pm_init`, adds them to an
 IOMMU group and the VGA arbiter, emits `Added` and attaches a driver.
+That attach, and the hot-plug dispatcher's, is `device_initial_probe`:
+skipped while the bus's `drivers_autoprobe` is off. `bind`,
+`drivers_probe` and `new_id` attach regardless, as in Linux. Boot probing
+runs before userspace can turn the flag off.
 `reset_function` takes the upstream bridge's and the function's device
 locks, runs the driver's prepare hook, saves the header and PCIe control
 registers and MSI / MSI-X state, tries the enabled methods in order

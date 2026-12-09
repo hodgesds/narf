@@ -159,8 +159,11 @@ impl HotplugListener for DefaultDispatcher {
                 // cap-gated, but the dispatcher uses the bootstrap
                 // authority — same trust boundary as the original
                 // boot-time probe.
-                let auth = crate::registry::bootstrap_registry_authority();
-                let _ = crate::driver_match::probe_all(&auth);
+                // device_initial_probe: not while drivers_autoprobe is off.
+                if crate::pci_driver_core::drivers_autoprobe() {
+                    let auth = crate::registry::bootstrap_registry_authority();
+                    let _ = crate::driver_match::probe_all(&auth);
+                }
             }
             HotplugEvent::Detach { addr } => {
                 // Route the detach to the driver that bound the
