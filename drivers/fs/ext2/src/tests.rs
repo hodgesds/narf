@@ -690,6 +690,34 @@ fn build_ext2_image(file_data: &[u8]) -> Vec<u8> {
     img
 }
 
+/// A two-group version of [`build_ext2_image`]: 64 blocks, 32 per group,
+/// 32 inodes per group. Group 0 keeps the one-group layout (GDT block 2,
+/// bitmaps 3/4, inode table 5..=8, root dir block 9, file data block 10);
+/// group 1's bitmaps are 35/36 and its inode table is 37..=40. Only group
+/// 0 holds inodes the mount reads, so group 1's table stays zeroed.
+fn build_ext2_image_2group() -> Vec<u8> {
+    const BS: usize = 1024;
+    const INODES_PER_GROUP: u32 = 32;
+    const BLOCKS_PER_GROUP: u32 = 32;
+
+    let mut img = build_ext2_image(b"data");
+    // The one-group builder wrote a 64-block group; re-declare the
+    // geometry as two 32-block groups with twice the inodes.
+    let sb = &mut img[1024..2048];
+    put_u32(sb, 0, INODES_PER_GROUP * 2); // inodes_count
+    put_u32(sb, 32, BLOCKS_PER_GROUP); // blocks_per_group
+
+    // Group 1's descriptor follows group 0's in block 2.
+    let gdt1 = 2 * BS + 32;
+    put_u32(&mut img, gdt1, 35); // bg_block_bitmap
+    put_u32(&mut img, gdt1 + 4, 36); // bg_inode_bitmap
+    put_u32(&mut img, gdt1 + 8, 37); // bg_inode_table
+    put_u16(&mut img, gdt1 + 16, 0); // used dirs
+
+    // Group 1's bitmaps: mark nothing used; the mount never allocates.
+    img
+}
+
 /// Extend the minimal image's root directory across two cache folios. The
 /// first named entry remains in block 9; `late` is placed in block 15, with
 /// valid empty dirents in between. This lets the I/O-counting smoke prove that
@@ -8230,6 +8258,14 @@ fn corrupt_ext2_u32(off: usize, v: u32) -> Vec<u8> {
     img
 }
 
+/// `build_ext2_image` with the 32-bit group-descriptor field at `off`
+/// (relative to the descriptor table, which starts at block 2) overwritten.
+fn corrupt_ext2_gdt_u32(off: usize, v: u32) -> Vec<u8> {
+    let mut img = build_ext2_image(b"data");
+    put_u32(&mut img, 2 * 1024 + off, v);
+    img
+}
+
 /// `build_ext2_image` with the 16-bit superblock field at `off` (relative
 /// to the superblock) overwritten.
 fn corrupt_ext2_u16(off: usize, v: u16) -> Vec<u8> {
@@ -8375,6 +8411,85 @@ fn smoke_ext4_rejects_bad_desc_size() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_desc_size);
+
+// M1: a block or inode bitmap pointing outside its group is EINVAL at
+// mount. The one-group fixture spans blocks 1..=63, so block 0 is below
+// `s_first_data_block` and block 64 is past the group's last block.
+fn smoke_ext4_rejects_desc_bitmap_outside_group() -> TestResult {
+    for (off, block) in [(0usize, 0u32), (0, 64), (4, 0), (4, 64)] {
+        if !matches!(try_mount(corrupt_ext2_gdt_u32(off, block)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted a bitmap pointer outside its group");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_rejects_desc_bitmap_outside_group
+);
+
+// M1: a bitmap or inode table overlapping the superblock (block 1) or
+// the descriptor table (block 2) is EINVAL at mount.
+fn smoke_ext4_rejects_desc_overlapping_superblock_or_gdt() -> TestResult {
+    for (off, block) in [(0usize, 1u32), (0, 2), (4, 1), (4, 2), (8, 1), (8, 2)] {
+        if !matches!(try_mount(corrupt_ext2_gdt_u32(off, block)), Some(Err(_))) {
+            return TestResult::Fail(
+                "mount accepted a descriptor pointer overlapping the superblock/GDT",
+            );
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_rejects_desc_overlapping_superblock_or_gdt
+);
+
+// M1: an inode table starting outside its group, or whose 4-block span
+// runs past the group's last block (5..=8 is the table here, so 61..=64
+// overruns), is EINVAL at mount.
+fn smoke_ext4_rejects_desc_inode_table_outside_group() -> TestResult {
+    for table in [0u32, 61, 64] {
+        if !matches!(try_mount(corrupt_ext2_gdt_u32(8, table)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted an inode table outside its group");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_rejects_desc_inode_table_outside_group
+);
+
+// M1 (multi-group): group 1's bitmaps must lie in group 1 (blocks
+// 33..=63), not group 0. The two-group fixture mounts when valid and is
+// refused when group 1's block bitmap points into group 0; with FLEX_BG
+// the same pointer is legal, because flex-bg groups share one metadata
+// pool and "inside its group" is the whole volume.
+fn smoke_ext4_rejects_desc_bitmap_outside_its_group() -> TestResult {
+    use crate::superblock::incompat;
+
+    if !matches!(try_mount(build_ext2_image_2group()), Some(Ok(()))) {
+        return TestResult::Fail("the valid two-group fixture must mount");
+    }
+    // Group 1's descriptor is the second 32-byte entry of block 2.
+    let mut img = build_ext2_image_2group();
+    put_u32(&mut img, 2 * 1024 + 32, 5); // group 1 bg_block_bitmap → group 0
+    if !matches!(try_mount(img), Some(Err(_))) {
+        return TestResult::Fail("mount accepted group 1's bitmap in group 0");
+    }
+    let mut img = build_ext2_image_2group();
+    put_u32(&mut img, 1024 + 96, incompat::FLEX_BG);
+    put_u32(&mut img, 2 * 1024 + 32, 5); // same pointer, now legal
+    if !matches!(try_mount(img), Some(Ok(()))) {
+        return TestResult::Fail("FLEX_BG must allow group 1's bitmap in group 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_rejects_desc_bitmap_outside_its_group
+);
 
 // S7: `s_inode_size` below 128, not a power of two, or above the block size.
 fn smoke_ext4_rejects_bad_inode_size() -> TestResult {
