@@ -1065,6 +1065,14 @@ has taken what it wanted and when it leaves on a signal or timeout; the
 next sleeper is woken only if data or room is still there. Poll, epoll and
 the re-executing waits (`recv`, `recvmsg`, `accept`, `connect`) keep their
 keyed, non-exclusive registrations and are woken by every event.
+A send or receive wakes its peer holding the readiness cell's lock and no
+other: the socket's state lock is released before the ring is written or
+read, and the ring's own lock before the level is published. Each ring
+operation numbers the level it leaves behind, and the cell takes a level
+only from a newer sample (`Readiness::publish_sample`), so operations that
+overtake each other on the way to the cell cannot publish a stale level.
+Linux calls `sk_data_ready` after `unix_state_unlock` and `unix_write_space`
+from the skb destructor; `__wake_up` holds the wait-queue lock.
 A stream or datagram ring's send also woke the reader through the legacy
 I/O-waiter registry; it now does so only while a task is parked on that
 registry (`handlers::io_waiters_registered`). A task that registers later

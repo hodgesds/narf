@@ -267,6 +267,12 @@ impl Readiness {
         &self, add: u32, clear: u32, event: u32
     ) -> Option<u64>;
     pub fn set_wake_all(&self, add: u32, clear: u32);
+    pub fn publish_sample(&self, sample: u64, add: u32, clear: u32, event: u32);
+    pub fn publish_sample_with_exclusive_wake(
+        &self, sample: u64, add: u32, clear: u32, event: u32,
+        wake_exclusive: impl FnOnce(u64, &Waker),
+    ) -> Option<u64>;
+    pub fn publish_sample_wake_all(&self, sample: u64, add: u32, clear: u32);
     pub fn set_event_with_continuation(
         &self, add: u32, clear: u32, event: u32, continuation: u32,
         wake: impl FnMut(u64, &Waker),
@@ -295,6 +301,19 @@ without coupling this primitive to the scheduler. It returns `None` when only
 ordinary observers fired or the event made no waiter eligible. `set_wake_all` is
 the terminal-state form: it wakes and logically dequeues all exclusive waiters
 without dropping their wakers.
+
+The `publish_sample*` calls are the same three publications for a provider
+that samples its level under its own lock and publishes after releasing it.
+The provider numbers its samples in the order of the changes they describe.
+The cell takes the level only from a sample newer than the last one it took;
+an older sample leaves the level alone and delivers its event against the
+level now in the cell. Publishers that overtake each other between sampling
+and publishing therefore cannot leave an older level behind, and the provider
+needs no lock of its own around the publication: the wake runs holding the
+cell's lock and nothing else, which is what Linux holds in `__wake_up` when
+`sk_data_ready` runs after `unix_state_unlock` (net/unix/af_unix.c). A cell
+takes its levels through the numbered calls or the unnumbered ones, not both.
+AF_UNIX rings publish this way.
 
 `set_event_with_continuation` publishes directed provider events and relays
 remaining work to one exclusive waiter in the other direction. Pipes use OUT

@@ -105,6 +105,9 @@ struct Inner {
     exclusive_order: VecDeque<u64>,
     /// Waiter-owned entries ([`WaitNode`]), oldest first.
     nodes: NodeList,
+    /// Number of the newest level sample applied by the `publish_sample*`
+    /// calls; 0 before the first. See [`Readiness::publish_sample`].
+    sample: u64,
 }
 
 /// The object a [`WaitNode`] waits on. It owns the [`Readiness`] cell, and the
@@ -353,6 +356,17 @@ impl NodeList {
 }
 
 impl Inner {
+    /// Whether level sample `sample` is newer than every one applied so far.
+    /// A newer sample keeps its level change; an older one loses it.
+    fn admit(&mut self, sample: u64, add: u32, clear: u32) -> (u32, u32) {
+        if sample > self.sample {
+            self.sample = sample;
+            (add, clear)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// Wake a queued node and take it off the list — Linux
     /// `autoremove_wake_function`: wake first, unlink after, so the owner's
     /// lock-free [`WaitNode::finish`] never frees a node the wake still uses.
@@ -536,6 +550,7 @@ impl Readiness {
                 waiters: BTreeMap::new(),
                 exclusive_order: VecDeque::new(),
                 nodes: NodeList::new(),
+                sample: 0,
             }),
             waiters_present: AtomicUsize::new(0),
         }
@@ -597,6 +612,20 @@ impl Readiness {
         wake_exclusive: impl FnOnce(u64, &Waker),
     ) -> Option<u64> {
         let mut g = self.inner.lock();
+        self.event_locked(&mut g, add, clear, event, wake_exclusive)
+    }
+
+    /// The body of
+    /// [`set_event_with_exclusive_wake`](Self::set_event_with_exclusive_wake),
+    /// under the lock.
+    fn event_locked(
+        &self,
+        g: &mut Inner,
+        add: u32,
+        clear: u32,
+        event: u32,
+        wake_exclusive: impl FnOnce(u64, &Waker),
+    ) -> Option<u64> {
         let old = g.mask;
         let new = (old & !clear) | add;
         g.mask = new;
@@ -622,8 +651,55 @@ impl Readiness {
         //   unlinked, but it and its waker stay its owner's.
         let queued = g.nodes.len;
         let selected = g.wake_waiters(if rising != 0 { new } else { ready_event }, wake_exclusive);
-        self.note_woken(queued, &g);
+        self.note_woken(queued, g);
         selected
+    }
+
+    /// Publish a level that was sampled outside this lock.
+    ///
+    /// A provider that samples its state under its own lock and publishes
+    /// after releasing it numbers each sample; the numbers grow with every
+    /// change of that state. The cell takes the level only from a sample
+    /// newer than the last one it took, so two publishers that overtake each
+    /// other between sampling and publishing cannot leave the older level
+    /// behind. The provider then needs no lock of its own around the
+    /// publication, and its wake runs holding this cell's lock and nothing
+    /// else. That is what Linux holds when `sk_data_ready` runs after
+    /// `unix_state_unlock` (net/unix/af_unix.c): the wait-queue lock, in
+    /// `__wake_up`.
+    ///
+    /// An older sample still delivers its `event`, against the level now in
+    /// the cell. Otherwise this is [`set_event`](Self::set_event). A cell
+    /// takes its levels either through these calls or through the unnumbered
+    /// ones, not both.
+    pub fn publish_sample(&self, sample: u64, add: u32, clear: u32, event: u32) {
+        let _ = self.publish_sample_with_exclusive_wake(sample, add, clear, event, |_, waker| {
+            waker.wake_by_ref();
+        });
+    }
+
+    /// [`publish_sample`](Self::publish_sample) with the exclusive wake of
+    /// [`set_event_with_exclusive_wake`](Self::set_event_with_exclusive_wake).
+    pub fn publish_sample_with_exclusive_wake(
+        &self,
+        sample: u64,
+        add: u32,
+        clear: u32,
+        event: u32,
+        wake_exclusive: impl FnOnce(u64, &Waker),
+    ) -> Option<u64> {
+        let mut g = self.inner.lock();
+        let (add, clear) = g.admit(sample, add, clear);
+        self.event_locked(&mut g, add, clear, event, wake_exclusive)
+    }
+
+    /// [`publish_sample`](Self::publish_sample) for a terminal level: a
+    /// rising edge wakes every waiter, as [`set_wake_all`](Self::set_wake_all)
+    /// does.
+    pub fn publish_sample_wake_all(&self, sample: u64, add: u32, clear: u32) {
+        let mut g = self.inner.lock();
+        let (add, clear) = g.admit(sample, add, clear);
+        self.wake_all_locked(&mut g, add, clear);
     }
 
     /// Count the waiter-owned entries a wake just took off the list out of
@@ -677,6 +753,10 @@ impl Readiness {
     /// to observe EOF or `EPIPE`, matching Linux `wake_up_interruptible_all`.
     pub fn set_wake_all(&self, add: u32, clear: u32) {
         let mut g = self.inner.lock();
+        self.wake_all_locked(&mut g, add, clear);
+    }
+
+    fn wake_all_locked(&self, g: &mut Inner, add: u32, clear: u32) {
         let old = g.mask;
         let new = (old & !clear) | add;
         g.mask = new;
@@ -686,7 +766,7 @@ impl Readiness {
         g.seq = g.seq.wrapping_add(1);
         let queued = g.nodes.len;
         g.wake_all_waiters(new);
-        self.note_woken(queued, &g);
+        self.note_woken(queued, g);
     }
 
     /// The ONLY wait primitive, and the reason the lost-wake race is
@@ -1718,5 +1798,82 @@ mod tests {
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         h2.cell.set(IN, 0);
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn older_sample_does_not_overwrite_a_newer_level() {
+        const IN: u32 = 1;
+        const OUT: u32 = 2;
+        let cell = Readiness::new(OUT);
+        // The reader drained (sample 1: no data), then a writer queued a byte
+        // (sample 2: data). The writer publishes first.
+        cell.publish_sample(2, IN | OUT, 0, IN);
+        cell.publish_sample(1, OUT, IN, OUT);
+        assert_eq!(
+            cell.mask(),
+            IN | OUT,
+            "the stale empty level must not hide the data"
+        );
+        // In order, the same two samples leave the newer level too.
+        let cell = Readiness::new(OUT);
+        cell.publish_sample(1, OUT, IN, OUT);
+        cell.publish_sample(2, IN | OUT, 0, IN);
+        assert_eq!(cell.mask(), IN | OUT);
+    }
+
+    #[test]
+    fn older_sample_delivers_its_event_against_the_current_level() {
+        const IN: u32 = 1;
+        let cell = Readiness::new(0);
+        let first_wakes = counter();
+        let second_wakes = counter();
+        let first = counting_waker(&first_wakes);
+        let second = counting_waker(&second_wakes);
+        assert!(cell.arm_exclusive(1, IN, &first).is_pending());
+        assert!(cell.arm_exclusive(2, IN, &second).is_pending());
+        // Two writes; the second one's sample is published first.
+        assert_eq!(
+            cell.publish_sample_with_exclusive_wake(6, IN, 0, IN, |_, w| w.wake_by_ref()),
+            Some(1)
+        );
+        assert_eq!(
+            cell.publish_sample_with_exclusive_wake(5, IN, 0, IN, |_, w| w.wake_by_ref()),
+            Some(2)
+        );
+        assert_eq!(first_wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            second_wakes.load(Ordering::Relaxed),
+            1,
+            "each write wakes one reader"
+        );
+        // A stale event for a level that is gone wakes nobody.
+        let cell = Readiness::new(0);
+        assert!(cell.arm_exclusive(1, IN, &first).is_pending());
+        cell.publish_sample(9, 0, IN, 0);
+        assert_eq!(
+            cell.publish_sample_with_exclusive_wake(8, IN, 0, IN, |_, w| w.wake_by_ref()),
+            None
+        );
+        assert_eq!(first_wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn terminal_sample_wakes_everyone_and_survives_an_older_one() {
+        const IN: u32 = 1;
+        let cell = Readiness::new(0);
+        let first_wakes = counter();
+        let second_wakes = counter();
+        let first = counting_waker(&first_wakes);
+        let second = counting_waker(&second_wakes);
+        assert!(cell.arm_exclusive(1, IN, &first).is_pending());
+        assert!(cell.arm_exclusive(2, IN, &second).is_pending());
+        cell.publish_sample_wake_all(4, IN | HUP, 0);
+        assert_eq!(
+            first_wakes.load(Ordering::Relaxed) + second_wakes.load(Ordering::Relaxed),
+            2
+        );
+        // A sample taken before the close must not clear the hangup.
+        cell.publish_sample(3, 0, IN | HUP, 0);
+        assert_eq!(cell.mask(), IN | HUP);
     }
 }
