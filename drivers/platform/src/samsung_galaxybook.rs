@@ -300,7 +300,8 @@ pub fn probe(acpi: Arc<dyn AcpiMethods>, device: &str) -> Result<Option<HookId>,
 /// `galaxybook_platform_driver`: bind every present ACPI device with a
 /// `galaxybook_device_ids` HID (the driver's `acpi_match_table`), each
 /// through `galaxybook_probe`. A bound device is the platform device
-/// `/sys/devices/platform/<HID>:<instance>`.
+/// `<HID>:<instance>`, parented and bound to its ACPI node as
+/// `acpi_create_platform_device` does.
 ///
 /// LINUX-GAP: Linux enumerates the platform device whether or not a
 /// driver binds; NARF publishes it only once the probe succeeds.
@@ -318,7 +319,7 @@ pub fn galaxybook_probe_all() -> narf_init::InitResult {
             match probe(Arc::new(crate::battery_hook::AmlMethods), &node.path) {
                 Ok(_) => {
                     let modalias = acpi_modalias(&node.path, hid);
-                    acpi_platform_device_node(&name, DRIVER_NAME, &modalias);
+                    acpi_platform_device_node(&node.path, &name, DRIVER_NAME, &modalias);
                     bound += 1;
                 }
                 Err(e) => {
