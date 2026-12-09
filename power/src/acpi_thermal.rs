@@ -520,11 +520,10 @@ fn record_sample(zone: &mut Bridged, milli_c: i32) -> bool {
 /// when that changed. Not under the bridge lock: on amd-pstate this
 /// writes every policy's request on its own CPU.
 fn drive_processor_passive(level: u8) {
-    if PROCESSOR_PASSIVE_LEVEL.swap(level, Ordering::AcqRel) == level {
-        return;
+    if PROCESSOR_PASSIVE_LEVEL.swap(level, Ordering::AcqRel) != level {
+        #[cfg(target_arch = "x86_64")]
+        crate::cpufreq::processor_passive_cooling(level);
     }
-    #[cfg(target_arch = "x86_64")]
-    crate::cpufreq::processor_passive_cooling(level);
 }
 
 /// Discover every ACPI Thermal Zone, register it with the generic

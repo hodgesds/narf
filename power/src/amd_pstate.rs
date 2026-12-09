@@ -714,7 +714,6 @@ pub fn refresh_limits(cpu: u32) -> Result<(), CpuFreqError> {
         if d.suspended {
             return Ok(());
         }
-        let policy = d.policy;
         epp_update_limit(cpu, d, true)
     })
 }
