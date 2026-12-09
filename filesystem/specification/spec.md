@@ -61,7 +61,7 @@ The Linux-named knobs NARF honours sit beside them: `sched/features`
 `sched/migration_cost_ns` and `sched/nr_migrate` are 0644
 `debugfs_create_u32` files over `narf_scheduler::tunables` (`%llu\n`;
 writes parse as `simple_attr_write`: 23 bytes, `kstrtoull` base 0,
-`EINVAL`/`ERANGE`, truncated to `u32`). `base_slice_ns` is the executor's
+`EINVAL`/`ERANGE`, truncated to `u32`). `base_slice_ns` (default 2.5 ms) is the executor's
 fair slice that `sched_getattr` and `sched_rr_get_interval` report
 (`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
 reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale

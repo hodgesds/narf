@@ -1101,8 +1101,8 @@ pub struct TaskSpec {
   victim's runnable tasks, at least one and at most `tunables::nr_migrate`
   (`sysctl_sched_nr_migrate`, 32; 0 stops idle balancing), each re-checked
   against the floor and the window. A user task without a custom slice runs
-  `tunables::base_slice_ns` (default `DEFAULT_SLICE_CYCLES` in ns; a write is
-  clamped to 0.1–100 ms). The hot paths read each tunable with one relaxed
+  `tunables::base_slice_ns` (default `DEFAULT_BASE_SLICE_NS`, 2.5 ms,
+  converted with the calibrated TSC scale; a write is clamped to 0.1–100 ms). The hot paths read each tunable with one relaxed
   load.
 - **A woken task is runnable wherever it is held.** Besides its ready queue a
   CPU holds woken tasks it has not activated yet: cross-CPU enqueues in its

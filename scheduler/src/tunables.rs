@@ -16,14 +16,19 @@
 //!   without PREEMPT_RT): the most tasks one idle-balance pass moves. 0 stops
 //!   idle balancing.
 //! - `base_slice_ns` (`sysctl_sched_base_slice`): the time slice of every
-//!   task without a custom `sched_setattr` slice. Unset, the executor's
-//!   `stackful::DEFAULT_SLICE_CYCLES`; a write is clamped to the range Linux
-//!   gives a custom fair slice (`__setparam_fair`: 0.1 ms to 100 ms), the
-//!   bound NARF's tick / CPL3 preemption needs to stay meaningful.
+//!   task without a custom `sched_setattr` slice. Unset,
+//!   [`DEFAULT_BASE_SLICE_NS`] (2.5 ms), converted with the calibrated TSC
+//!   scale on each read, so the default is the same wall time on every CPU
+//!   model; a write is clamped to the range Linux gives a custom fair slice
+//!   (`__setparam_fair`: 0.1 ms to 100 ms), the bound NARF's tick / CPL3
+//!   preemption needs to stay meaningful.
+//!
+//! LINUX-GAP: Linux's default is `sysctl_sched_base_slice` = 0.75 ms scaled
+//! by `1 + ilog2(min(online CPUs, 8))` (`SCHED_TUNABLESCALING_LOG`, 3 ms on
+//! eight or more CPUs). NARF does not scale (`tunable_scaling` reads 0) and
+//! uses a fixed 2.5 ms.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-
-use crate::stackful::DEFAULT_SLICE_CYCLES;
 
 /// `sysctl_sched_migration_cost`'s default, ns.
 pub const DEFAULT_MIGRATION_COST_NS: u32 = 500_000;
@@ -34,13 +39,17 @@ pub const SCHED_NR_MIGRATE_BREAK: u32 = 32;
 /// `NSEC_PER_MSEC * 100`).
 pub const MIN_SLICE_NS: u64 = 100_000;
 pub const MAX_SLICE_NS: u64 = 100_000_000;
+/// The base slice until `sched/base_slice_ns` is written, ns.
+pub const DEFAULT_BASE_SLICE_NS: u64 = 2_500_000;
 
 static MIGRATION_COST_NS: AtomicU32 = AtomicU32::new(DEFAULT_MIGRATION_COST_NS);
 static NR_MIGRATE: AtomicU32 = AtomicU32::new(SCHED_NR_MIGRATE_BREAK);
 /// The written base slice, ns; 0 until a write.
 static BASE_SLICE_NS: AtomicU64 = AtomicU64::new(0);
-/// The base slice the executor runs, TSC cycles.
-static BASE_SLICE_CYCLES: AtomicU64 = AtomicU64::new(DEFAULT_SLICE_CYCLES);
+/// The written base slice, TSC cycles; 0 until a write, when the default is
+/// converted on each read (the TSC scale is calibrated after this is
+/// initialised, so a cycle count cannot be fixed at compile time).
+static BASE_SLICE_CYCLES: AtomicU64 = AtomicU64::new(0);
 
 /// `sysctl_sched_migration_cost`, ns.
 pub fn migration_cost_ns() -> u32 {
@@ -76,7 +85,7 @@ pub fn set_nr_migrate(n: u32) {
 /// runs with.
 pub fn base_slice_ns() -> u64 {
     match BASE_SLICE_NS.load(Ordering::Relaxed) {
-        0 => narf_time::cycles_to_ns(DEFAULT_SLICE_CYCLES),
+        0 => DEFAULT_BASE_SLICE_NS,
         ns => ns,
     }
 }
@@ -91,15 +100,19 @@ pub fn set_base_slice_ns(ns: u64) -> u64 {
     ns
 }
 
-/// The base slice in TSC cycles (dispatch path: one relaxed load).
+/// The base slice in TSC cycles (dispatch path: one relaxed load, plus the
+/// calibrated ns→cycles scale while the default is in effect).
 #[inline]
 pub fn base_slice_cycles() -> u64 {
-    BASE_SLICE_CYCLES.load(Ordering::Relaxed)
+    match BASE_SLICE_CYCLES.load(Ordering::Relaxed) {
+        0 => narf_time::ns_to_cycles(DEFAULT_BASE_SLICE_NS).max(1),
+        cycles => cycles,
+    }
 }
 
 /// Put the base slice back to the executor default (smokes).
 #[doc(hidden)]
 pub fn __reset_base_slice() {
     BASE_SLICE_NS.store(0, Ordering::Relaxed);
-    BASE_SLICE_CYCLES.store(DEFAULT_SLICE_CYCLES, Ordering::Relaxed);
+    BASE_SLICE_CYCLES.store(0, Ordering::Relaxed);
 }

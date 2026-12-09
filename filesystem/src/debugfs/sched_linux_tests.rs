@@ -121,9 +121,13 @@ fn base_slice_checks(slice: &Arc<dyn FileOps>, scaling: &Arc<dyn FileOps>) -> Te
     if slice.stat().mode.perms != 0o644 || scaling.stat().mode.perms != 0o444 {
         return TestResult::Fail("modes");
     }
-    let real = narf_time::cycles_to_ns(narf_scheduler::stackful::DEFAULT_SLICE_CYCLES);
-    if super::sched_base_slice_ns() != real || read(slice) != alloc::format!("{real}\n") {
-        return TestResult::Fail("base_slice_ns is not the executor slice");
+    let real = tunables::DEFAULT_BASE_SLICE_NS;
+    if real != 2_500_000
+        || super::sched_base_slice_ns() != real
+        || read(slice) != alloc::format!("{real}\n")
+        || tunables::base_slice_cycles() != narf_time::ns_to_cycles(real).max(1)
+    {
+        return TestResult::Fail("base_slice_ns is not the 2.5 ms executor default");
     }
     if read(scaling) != "0\n" {
         return TestResult::Fail("tunable_scaling");

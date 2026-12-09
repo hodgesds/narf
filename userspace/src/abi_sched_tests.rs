@@ -2505,7 +2505,7 @@ fn smoke_abi_sched_setattr_fair_slice_round_trips() -> TestResult {
     with_setup(|| {
         // Linux ≥ 6.12 reports `se.slice` as a fair task's sched_runtime.
         // Default: the executor's real fair slice (`sched/base_slice_ns`).
-        let base = narf_time::cycles_to_ns(narf_scheduler::stackful::DEFAULT_SLICE_CYCLES);
+        let base = narf_scheduler::tunables::DEFAULT_BASE_SLICE_NS;
         if attr_u64(&getattr(0)?, 24) != base {
             return Err("a fair task's sched_runtime must be the base slice");
         }
