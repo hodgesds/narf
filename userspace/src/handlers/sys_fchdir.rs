@@ -89,6 +89,11 @@ pub(crate) fn sys_fchdir(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EACCES));
         return;
     }
-    task_map_set(&CWD_TABLE, fs_key(task), user_abs);
+    // `set_fs_pwd(current->fs, &fd_file(f)->f_path)`: the cwd takes a
+    // reference on the mount the descriptor was opened through.
+    let active = fd::with_table(task, |table| table.description(fd))
+        .flatten()
+        .and_then(|description| description.mount_reference());
+    set_fs_pwd(task, user_abs, active);
     ctx.set_return(SyscallReturn::ok(0));
 }

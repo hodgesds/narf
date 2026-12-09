@@ -2113,7 +2113,11 @@ pub async fn flush_deactivations();
 Every `Mount` holds one — a bind, a namespace's copy and `pivot_root`'s
 reattachment share the source's — and so does every open file description
 opened by path through a mount (`file->f_path.mnt`), taken with
-`mount_reference_at` when the open records its name.
+`mount_reference_at` when the open records its name. The `struct path`
+references a task keeps are references too (userspace spec): its root and
+cwd (`fs->root`, `fs->pwd`), every file mapping made by `mmap(2)`
+(`vma->vm_file`, shared by the mapping's splits, moves and fork copies) and
+its executable (`mm->exe_file`).
 
 When the last reference goes the superblock is shut down: `sync_filesystem`
 (`syncfs` through the root; nothing for a superblock whose `sb_flags` say
@@ -2126,7 +2130,9 @@ as `generic_shutdown_super` ignores them.
   shutdown before returning — `umount(2)`'s `cleanup_mnt` task work. An
   unmount that leaves another mount of the superblock syncs nothing.
 - Any other last reference — the final close of a file on a lazily detached
-  (`MNT_DETACH`) mount, a private namespace torn down with its last task — is
+  (`MNT_DETACH`) mount, the last task leaving it as root or cwd, the
+  `munmap` of its last mapping, the exit or exec of the last program run
+  from it, a private namespace torn down with its last task — is
   dropped by a destructor, which queues the shutdown for a kernel worker task
   (`delayed_mntput`). `flush_deactivations` runs the queued ones on the
   caller and waits for any the worker is running.
@@ -2134,10 +2140,12 @@ as `generic_shutdown_super` ignores them.
   `sync_filesystem` before the filesystem's reconfigure, as every Linux disk
   filesystem's `->reconfigure` does.
 
-Not yet references, unlike Linux: a mapping of a file (`vma->vm_file`), a
-task's working directory or root on a lazily detached mount, and an
-executable being run. A lazily detached superblock whose last open file
-closes is shut down even if one of those still uses it.
+Not yet references, unlike Linux: the segments of an ELF interpreter the
+exec loader maps (the libraries it maps itself with `mmap(2)` are), and a
+`MAP_POPULATE`/`MAP_LOCKED` private file copy, which registers no file
+owner. A task's root and cwd are kept as paths, so after `MNT_DETACH` the
+reference keeps the superblock active but a walk from them no longer
+reaches the detached mount.
 
 ### 3.6 Filesystem driver interface
 

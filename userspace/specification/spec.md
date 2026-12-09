@@ -450,9 +450,14 @@ target inside the moved tree, the mount itself included, is `ELOOP`.
 of a covered mount is `ENOENT`, or `EINVAL` where the cover has a directory
 there. When the mount was its superblock's last reference, `umount2` returns
 only after the filesystem is synced (`cleanup_mnt` → `deactivate_super` →
-`sync_filesystem`, filesystem spec §3.5.2). After `MNT_DETACH`, a description
-opened through the mount holds that reference (`file->f_path.mnt`), so the
-sync runs when the last such description is released. `mount(MS_REMOUNT)` and
+`sync_filesystem`, filesystem spec §3.5.2). After `MNT_DETACH`, the sync runs
+when the last reference on the mount is released: a description opened
+through it (`file->f_path.mnt`), a task's root or cwd on it (`fs->root`,
+`fs->pwd`: taken by `chroot`, `pivot_root`, `chdir`, `fchdir` — from the
+descriptor's own reference — copied by a fork without `CLONE_FS`, dropped
+when the fs_struct's last user exits), a file mapping made by `mmap(2)`
+(`vma->vm_file`, from the mapped descriptor's reference) or the executable
+of a running program (`mm->exe_file`, held until it exits or execs). `mount(MS_REMOUNT)` and
 `fsconfig(FSCONFIG_CMD_RECONFIGURE)` sync the filesystem before
 reconfiguring it. `FSCONFIG_CMD_RECONFIGURE` releases the fs-context table
 lock for that I/O; a concurrent `fsconfig` on the same context gets `EBUSY`

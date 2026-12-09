@@ -106,6 +106,8 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EACCES));
         return;
     }
-    task_map_set(&CWD_TABLE, fs_key(task), user_abs);
+    // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is on.
+    let active = mount_active_at(task, &resolved);
+    set_fs_pwd(task, user_abs, active);
     ctx.set_return(SyscallReturn::ok(0));
 }

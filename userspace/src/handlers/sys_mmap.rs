@@ -539,6 +539,9 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 })
                 .or_else(|| internal_file_path(&**ops)),
             writable: shared && fd_writable,
+            _mount: fd::with_table(current_task_id(), |table| table.description(fd as u32))
+                .flatten()
+                .and_then(|description| description.mount_reference()),
         })
     });
     // Filesystem identity callbacks run before every VMA/owner transaction.

@@ -84,6 +84,76 @@ fn task_map_fork<V: Clone>(table: &TaskMapTable<V>, parent: u64, child: u64) {
 static CWD_TABLE: TaskMapTable<alloc::string::String> =
     [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
 
+/// The mounts an fs_struct's root and cwd are on — the `mnt` of Linux's
+/// `fs->root` and `fs->pwd`, each a reference on its mount and through it
+/// on the superblock. A lazily detached filesystem a task still has as its
+/// root or cwd is not synced and torn down until the task leaves it
+/// (`chdir`, `chroot`) or its last fs_struct user exits (`free_fs_struct`).
+/// Keyed like [`CWD_TABLE`]; `None` is the initial root, which nothing
+/// unmounts.
+#[derive(Clone, Default)]
+struct FsMounts {
+    root: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    pwd: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+}
+
+static FS_MOUNTS_TABLE: TaskMapTable<FsMounts> = [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
+
+/// Remove `task`'s entry from `table` and hand it back, so the caller drops
+/// it outside the shard lock (a superblock reference may be the last).
+fn task_map_take<V>(table: &TaskMapTable<V>, task: u64) -> Option<V> {
+    table[task_map_shard(task)]
+        .map
+        .lock()
+        .as_mut()
+        .and_then(|m| m.remove(&task))
+}
+
+/// Replace the root (`root`) or cwd (`!root`) mount reference of the
+/// fs_struct keyed `key`; the previous one is released outside the lock.
+fn set_fs_mount_key(
+    key: u64,
+    root: bool,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+) {
+    let previous = {
+        let mut shard = FS_MOUNTS_TABLE[task_map_shard(key)].map.lock();
+        let mounts = shard.get_or_insert_with(BTreeMap::new).entry(key).or_default();
+        let slot = if root {
+            &mut mounts.root
+        } else {
+            &mut mounts.pwd
+        };
+        core::mem::replace(slot, active)
+    };
+    drop(previous);
+}
+
+/// The superblock reference of the mount covering the host-absolute `path`
+/// in `task`'s mount namespace — the `mnt` of a `struct path` there.
+pub(crate) fn mount_active_at(
+    task: u64,
+    path: &str,
+) -> Option<alloc::sync::Arc<narf_filesystem::SuperActive>> {
+    match mount_namespace_of(task) {
+        Some(ns) => ns.mount_reference_at(path),
+        None => narf_filesystem::registry().mount_reference_at(path),
+    }
+    .map(|(_, _, active)| active)
+}
+
+/// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
+/// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
+pub(crate) fn set_fs_pwd(
+    task: u64,
+    user_abs: alloc::string::String,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+) {
+    let key = fs_key(task);
+    task_map_set(&CWD_TABLE, key, user_abs);
+    set_fs_mount_key(key, false, active);
+}
+
 // ── personality(2) — the per-task execution domain ───────────────────
 //
 // `current->personality` (`include/uapi/linux/personality.h`). NARF
@@ -205,6 +275,7 @@ pub fn personality_of_pid(pid: u64) -> u32 {
 /// before any user task can issue `Syscall::Chdir` / `Getcwd`.
 pub fn cwd_init() {
     task_map_init(&CWD_TABLE);
+    task_map_init(&FS_MOUNTS_TABLE);
 }
 
 /// Reset the registry — test hook. Drops every per-task entry.
@@ -213,6 +284,12 @@ pub fn __test_cwd_reset() {
     task_map_init(&CWD_TABLE);
     task_map_init(&FS_KEY_TABLE);
     *FS_USERS.lock() = None;
+    // The references go after the shard locks: one may be a superblock's last.
+    let mut released = alloc::vec::Vec::new();
+    for shard in &FS_MOUNTS_TABLE {
+        released.push(shard.map.lock().replace(BTreeMap::new()));
+    }
+    drop(released);
 }
 
 // ── fs_struct sharing (CLONE_FS) ────────────────────────────────────
@@ -255,18 +332,23 @@ fn fs_users(users: &BTreeMap<u64, u64>, key: u64) -> u64 {
     users.get(&key).copied().unwrap_or(1)
 }
 
-/// Copy the root and cwd behind `from` into the fs_struct keyed `to`.
+/// Copy the root and cwd behind `from` into the fs_struct keyed `to`,
+/// with a reference on each of their mounts (`copy_fs_struct`'s
+/// `path_get`s).
 fn fs_copy_entries(from: u64, to: u64) {
     task_map_fork(&CWD_TABLE, from, to);
     if let Some(root) = root_dir_key_prefix(from) {
         set_root_dir_key(to, root);
     }
+    task_map_fork(&FS_MOUNTS_TABLE, from, to);
 }
 
-/// Drop the root and cwd of an fs_struct nobody uses any more.
+/// Drop the root and cwd of an fs_struct nobody uses any more, and the
+/// references they hold on their mounts (`free_fs_struct`'s `path_put`s).
 fn fs_drop_entries(key: u64) {
     task_map_remove(&CWD_TABLE, key);
     remove_root_dir_key(key);
+    drop(task_map_take(&FS_MOUNTS_TABLE, key));
 }
 
 /// `copy_fs`: under CLONE_FS the child shares the parent's fs_struct;
@@ -346,10 +428,21 @@ pub fn cwd_of(task: u64) -> alloc::string::String {
     task_map_get(&CWD_TABLE, fs_key(task)).unwrap_or_else(|| alloc::string::String::from("/"))
 }
 
-/// Set `task`'s cwd (USER-view, chroot-relative — the same frame chdir stores).
-/// Every task sharing its fs_struct sees the change.
+/// Rewrite `task`'s cwd path (USER-view, chroot-relative — the same frame
+/// chdir stores) for a directory that has not changed: `pivot_root` moves the
+/// root under it. The cwd keeps the mount reference it has. Every task
+/// sharing its fs_struct sees the change.
 pub(crate) fn set_cwd(task: u64, path: &str) {
     task_map_set(&CWD_TABLE, fs_key(task), alloc::string::String::from(path));
+}
+
+/// Make `active` the mount `task`'s cwd holds, its path unchanged —
+/// `chroot_fs_refs` moving a cwd at the old root onto the new one.
+pub(crate) fn set_fs_pwd_mount(
+    task: u64,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+) {
+    set_fs_mount_key(fs_key(task), false, active);
 }
 
 /// Collapse `.`/`..`/empty segments into a clean absolute path.
@@ -3336,6 +3429,10 @@ fn do_execve_resolved(
                 ops: resolved_ops.clone(),
                 mount_id: Some(mount.0),
                 mount_root: mount.1,
+                // `open_exec`'s `f_path.mnt`: the mount the image was found
+                // on, if it is still the one covering its path.
+                _mount: crate::mqueue::mount_reference(current_task_id(), &mount_path, Some(mount.0))
+                    .map(|(_, active)| active),
             });
             exec_file = Some(resolved_ops);
             exec_mount_path = Some(mount_path);
@@ -3919,6 +4016,9 @@ pub(crate) fn read_fd_image(task: u64, fd: u32) -> Option<ExecOverride> {
         ops: ops.clone(),
         mount_id: name.as_ref().and_then(|name| name.mount_id),
         mount_root: name.is_some_and(|name| name.mount_root),
+        // `execveat(fd, "", AT_EMPTY_PATH)` runs the descriptor's own file,
+        // on the mount it was opened through.
+        _mount: description.mount_reference(),
     };
     let size = ops.stat().size as usize;
     if size == 0 || size > 64 * 1024 * 1024 {
@@ -6106,9 +6206,22 @@ fn root_dir_key_prefix(key: u64) -> Option<alloc::string::String> {
     task_map_get(&ROOT_DIR_TABLE, key)
 }
 
-/// Set `task`'s root. Every task sharing its fs_struct sees the change.
+/// Set `task`'s root, with a reference on the mount covering it
+/// (`set_fs_root`). Every task sharing its fs_struct sees the change.
 fn set_root_dir(task: u64, root: alloc::string::String) {
-    set_root_dir_key(fs_key(task), root);
+    let active = mount_active_at(task, &normalize_abs(&root));
+    set_fs_root(task, root, active);
+}
+
+/// Set `task`'s root to `root` on the mount `active` (`set_fs_root`).
+pub(crate) fn set_fs_root(
+    task: u64,
+    root: alloc::string::String,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+) {
+    let key = fs_key(task);
+    set_root_dir_key(key, root);
+    set_fs_mount_key(key, true, active);
 }
 
 fn set_root_dir_key(key: u64, root: alloc::string::String) {
@@ -6168,6 +6281,14 @@ pub fn install_root_dir(task: u64, root: &str) -> bool {
 pub fn __test_root_dir_reset() {
     task_map_init(&ROOT_DIR_TABLE);
     ROOT_DIR_COUNT.store(0, core::sync::atomic::Ordering::Release);
+    // The roots' mount references go too, after the shard locks.
+    let mut released = alloc::vec::Vec::new();
+    for shard in &FS_MOUNTS_TABLE {
+        if let Some(entries) = shard.map.lock().as_mut() {
+            released.extend(entries.values_mut().filter_map(|mounts| mounts.root.take()));
+        }
+    }
+    drop(released);
 }
 
 /// Rewrite `path` under the calling task's chroot, if any. Absolute
@@ -8576,11 +8697,24 @@ pub(crate) fn set_proc_exe_with_file(
     path: &str,
     file: Option<Arc<dyn narf_filesystem::FileOps>>,
 ) {
-    let mount = current_mount_identity_at(&apply_chroot(path));
-    let file = file.map(|ops| crate::proc_identity::ExecutableFile {
-        ops,
-        mount_id: mount.map(|mount| mount.0),
-        mount_root: mount.is_some_and(|mount| mount.1),
+    let mount = file.as_ref().and_then(|_| {
+        let host = apply_chroot(path);
+        match current_mount_namespace() {
+            Some(ns) => ns.mount_reference_at(&host),
+            None => narf_filesystem::registry().mount_reference_at(&host),
+        }
+    });
+    let file = file.map(|ops| {
+        let (mount_id, mount_root, mount) = match mount {
+            Some((id, root, active)) => (Some(id), root, Some(active)),
+            None => (None, false, None),
+        };
+        crate::proc_identity::ExecutableFile {
+            ops,
+            mount_id,
+            mount_root,
+            _mount: mount,
+        }
     });
     set_proc_exe_image(pid, path, file);
 }

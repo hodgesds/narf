@@ -572,6 +572,12 @@ pub(crate) struct MappingProvenance {
     /// shared mapping): stores through this mapping can dirty the file, so
     /// its open is one writeback can write through.
     pub(crate) writable: bool,
+    /// The reference `vma->vm_file`'s `f_path.mnt` holds on the mount the
+    /// mapped descriptor was opened through. Shared by every split, move and
+    /// fork copy of the mapping, so a lazily detached filesystem with a
+    /// mapping left is not synced and torn down until the last one goes.
+    /// Held for its drop.
+    pub(crate) _mount: Option<Arc<narf_filesystem::SuperActive>>,
 }
 
 /// One file-owner row's provenance, as `/proc/<pid>/maps` needs it.

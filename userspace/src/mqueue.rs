@@ -779,7 +779,7 @@ pub(crate) fn register_fd_path_owned(task: u64, fd: u32, path: String, mount_id:
 /// Whether `path` is the root of mount `mount_id` in `task`'s namespace,
 /// with an active reference on that mount's superblock; `None` when the
 /// mount covering `path` is no longer `mount_id`.
-fn mount_reference(
+pub(crate) fn mount_reference(
     task: u64,
     path: &str,
     mount_id: Option<u64>,

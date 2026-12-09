@@ -270,6 +270,13 @@ impl OpenFileDescription {
         drop(previous);
     }
 
+    /// Another reference on the superblock this description holds — what
+    /// `path_get(&file->f_path)` takes for a cwd set by `fchdir`, a mapping
+    /// (`vma->vm_file`) or an executable (`mm->exe_file`).
+    pub(crate) fn mount_reference(&self) -> Option<Arc<narf_filesystem::SuperActive>> {
+        self.mount.lock().clone()
+    }
+
     /// Whether read/write/lseek serialize on this description's position —
     /// Linux `fdget_pos()`, which takes `f_pos_lock` only for files with
     /// `FMODE_ATOMIC_POS`. `do_dentry_open` sets that for regular files and

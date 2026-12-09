@@ -153,13 +153,16 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
             alloc::string::String::from(path)
         }
     };
+    // `new.mnt`, the mount the new root is: taken before the old root is
+    // attached, which for `pivot_root(".", ".")` stacks it on that path.
+    let new_root_active = mount_active_at(task, &new_root_resolved);
     let _ = current_attach_old_root(
         &trim(&prior_root),
         &trim(&new_root_resolved),
         &trim(&put_old_resolved),
     );
     // Install the new root.
-    set_root_dir(task, new_root_resolved.clone());
+    set_fs_root(task, new_root_resolved.clone(), new_root_active.clone());
     // The cwd directory is physically unchanged, but the root moved — recompute
     // the cwd in the NEW root's frame. Without this, a following relative
     // resolution (systemd's `umount2(".", MNT_DETACH)` / `mount(".", "/",
@@ -178,5 +181,10 @@ pub(crate) fn sys_pivot_root(ctx: &mut dyn TrapContext) {
         alloc::string::String::from("/")
     };
     set_cwd(task, &new_cwd);
+    // `chroot_fs_refs`: a cwd at the old root moves onto the new root's
+    // mount; any other keeps the mount it is on.
+    if cwd_host.trim_end_matches('/') == prior_root.trim_end_matches('/') {
+        set_fs_pwd_mount(task, new_root_active);
+    }
     ctx.set_return(SyscallReturn::ok(0));
 }
