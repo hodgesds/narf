@@ -1697,6 +1697,10 @@ pub(super) async fn wait_publish(
 }
 #[async_trait::async_trait]
 impl WirelessNetIface for Native {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn ap_station_macs(&self) -> Vec<[u8; 6]> {
         if self.closed.load(Ordering::Acquire) || self.mode.load(Ordering::Acquire) != 3 {
             return Vec::new();

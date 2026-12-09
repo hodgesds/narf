@@ -1048,6 +1048,10 @@ impl Interface for Mt76Iface {
 }
 #[async_trait]
 impl WirelessNetIface for Mt76Iface {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn async_control_interfaces(&self) -> bool {
         self.p2p_profile.is_some()
     }

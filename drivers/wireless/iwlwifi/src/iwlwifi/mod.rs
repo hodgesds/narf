@@ -527,6 +527,10 @@ pub fn bands_for_chip(chip: &ChipConfig) -> Vec<narf_wireless::iface::WirelessBa
 #[async_trait::async_trait]
 #[cfg(feature = "builtin")]
 impl WirelessNetIface for IwlDevice {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn get_wireless_info(&self) -> WirelessIfaceInfo {
         WirelessIfaceInfo {
             base_name: self.name().into(),

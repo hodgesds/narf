@@ -89,6 +89,8 @@ working for hand-written top-level directories. Every entry carries
 `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
 never collides with the fixed `sched/` tree.
 The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
+The wireless drivers fill `ieee80211/phy<N>/` (see
+`wireless/specification/spec.md` §3.1.1).
 `dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
 and writes `narf_console::dynamic_debug`'s callsite table; a write over
 4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters

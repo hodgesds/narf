@@ -1921,6 +1921,10 @@ fn error(error: &'static str) -> WirelessError {
 }
 #[async_trait::async_trait]
 impl WirelessNetIface for Device {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn supports_virtual_interfaces(&self) -> bool {
         self.p2p_capable
     }

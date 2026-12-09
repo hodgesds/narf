@@ -2820,6 +2820,7 @@ dependencies = [
  "narf-drivers-wireless-rtl",
  "narf-drivers-wireless-rtl-usb",
  "narf-drivers-wireless-rtw",
+ "narf-filesystem",
  "narf-firmware",
  "narf-firmware-fdt",
  "narf-firmware-smbios",

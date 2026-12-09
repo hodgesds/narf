@@ -1136,6 +1136,10 @@ impl<I: Io + 'static> Interface for Device<I> {
 }
 #[async_trait::async_trait]
 impl<I: Io + 'static> WirelessNetIface for Device<I> {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn current_iftype(&self) -> u32 {
         self.desired.snapshot().mode
     }
