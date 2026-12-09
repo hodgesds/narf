@@ -230,18 +230,14 @@ fn smbus(f: &Arc<dyn FileOps>, rw: u8, cmd: u8, size: u32, data: &mut [u8; 34]) 
 }
 
 fn with_adapter<R>(f: impl FnOnce(&Arc<registry::I2cAdapter>, &Arc<FakeEeprom>) -> R) -> R {
-    registry::__reset_for_test();
-    crate::client::__reset_for_test();
+    let _isolated = registry::__isolate_for_test();
     let bus = FakeEeprom::new("\\_SB.FAKE");
     let adapter = registry::add_adapter(bus.clone()).expect("fresh registry");
-    let r = f(&adapter, &bus);
-    registry::__reset_for_test();
-    crate::client::__reset_for_test();
-    r
+    f(&adapter, &bus)
 }
 
 fn smoke_i2c_dev_numbers_and_publishes_adapters() -> TestResult {
-    registry::__reset_for_test();
+    let isolated = registry::__isolate_for_test();
     let r = (|| {
         let a = registry::add_adapter(FakeEeprom::new("a")).ok_or("add a")?;
         let b = registry::add_adapter(FakeEeprom::new("b")).ok_or("add b")?;
@@ -312,7 +308,7 @@ fn smoke_i2c_dev_numbers_and_publishes_adapters() -> TestResult {
         }
         Ok(())
     })();
-    registry::__reset_for_test();
+    drop(isolated);
     match r {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),
@@ -544,7 +540,7 @@ fn smoke_i2c_dev_retries_bound_and_smbus_only() -> TestResult {
         Ok(())
     });
     let r = r.and_then(|()| {
-        registry::__reset_for_test();
+        let _isolated = registry::__isolate_for_test();
         let host = Arc::new(FakeSmbusHost {
             reg: IrqSafeSpinLock::new(0),
         });
@@ -578,7 +574,6 @@ fn smoke_i2c_dev_retries_bound_and_smbus_only() -> TestResult {
                 Ok(())
             }
         };
-        registry::__reset_for_test();
         res
     });
     match r {

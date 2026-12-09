@@ -281,8 +281,26 @@ pub fn clients() -> Vec<Arc<I2cClient>> {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let dropped = core::mem::take(&mut *CLIENTS.lock());
-    for client in &dropped {
+    let _ = __take_for_test();
+}
+
+/// Test-only: take every client out of the registry and unpublish its
+/// sysfs device (`registry::__isolate_for_test`).
+#[doc(hidden)]
+pub fn __take_for_test() -> Vec<Arc<I2cClient>> {
+    let taken = core::mem::take(&mut *CLIENTS.lock());
+    for client in &taken {
         crate::i2c_dev::client_removed(client);
+    }
+    taken
+}
+
+/// Test-only: return clients [`__take_for_test`] took. Their sysfs
+/// devices come back now if their adapter is published, else when it is.
+#[doc(hidden)]
+pub fn __restore_for_test(clients: Vec<Arc<I2cClient>>) {
+    CLIENTS.lock().extend(clients.iter().cloned());
+    for client in &clients {
+        crate::i2c_dev::client_added(client);
     }
 }
