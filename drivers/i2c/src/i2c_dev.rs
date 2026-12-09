@@ -484,8 +484,9 @@ fn new_device_store(adapter: &Arc<I2cAdapter>, buf: &[u8]) -> Result<(), FsError
         return Err(FsError::NotImplemented);
     }
     // i2c_check_addr_validity: a ten-bit address up to 0x3ff, a 7-bit one
-    // 0x01..=0x7f. NARF clients are 7-bit; a ten-bit one cannot be
-    // reached (no adapter has I2C_FUNC_10BIT_ADDR).
+    // 0x01..=0x7f. NARF clients are 7-bit. LINUX-GAP: a ten-bit client is
+    // refused even on the adapters with I2C_FUNC_10BIT_ADDR (the GPU DP AUX
+    // channels), which i2c-dev's I2C_TENBIT still reaches.
     if ten {
         return Err(if addr > 0x3ff {
             FsError::InvalidData
