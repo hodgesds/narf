@@ -1722,8 +1722,11 @@ call returns (`rm -r`, `find -delete`) sees every remaining name once.
 | FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
 | MINIX | slot offset, rounded up to a slot | `minix_readdir` |
 | procfs root | fixed entries from 2, `self`/`thread-self` at 256/257, process `n` at `258 + n` | `proc_root_readdir`, `proc_pid_readdir` |
+| procfs `<pid>/fd`, `<pid>/fdinfo` | fd `n` at `n + 2`; a read resumes at the lowest open fd at or above the position | `proc_readfd_common` |
+| procfs `<pid>/task` | the group leader at 2, thread `t` at `t + 3` | `proc_task_readdir` (ordinal, resumed by the tid in `private_data`) |
 | sysfs, cgroupfs, resctrl (kernfs) | `kernfs_name_hash` of the name; entries in (hash, name) order; `INT_MAX` after the last | `kernfs_fop_readdir` |
 | overlayfs | ordinal in the merged listing the open took at its first read or last rewind to `DIR_POS_FIRST`, kept in its `DirStream`; names removed later are still listed, names added later are not, until a rewind | `ovl_iterate` (`ovl_dir_cache`) |
+| devpts | inode number: `ptmx` at 2, pty `n` at `n + 3` | `dcache_readdir` (cursor dentry) |
 | procfs per-pid fixed tables, registry directories, others | ordinal from `DIR_POS_FIRST` (`readdir_by_ordinal`, the default) | `proc_pident_readdir`, `proc_readdir_de` (both ordinal); `dcache_readdir` cursor |
 
 Positions at or above `DIR_POS_MAX - 2^16` belong to the VFS: after the
@@ -1741,8 +1744,8 @@ during a listing can be listed again under its new index; kernfs
 directories do not keep the node a read stopped at (`file->private_data`),
 so a read resumed inside a group of names with one 31-bit hash starts that
 group again (names repeat, none are skipped); and directories still on the ordinal default
-whose entry set changes (devpts, procfs `<pid>/fd` and `<pid>/task`, FUSE,
-9p, debugfs, securityfs, mqueuefs, exFAT, UDF) shift positions when an entry before the
+whose entry set changes (FUSE, 9p, debugfs, securityfs, mqueuefs, exFAT,
+UDF) shift positions when an entry before the
 reader's is removed. The NARF-native `listdir` keeps its ordinal cursor.
 
 ### 3.5 Mount

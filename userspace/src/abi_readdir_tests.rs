@@ -541,3 +541,71 @@ kernel_test_in!(
     "syscall_abi/readdir-unlink",
     smoke_abi_readdir_unlink_while_reading_overlay_merged
 );
+
+/// `proc_readfd_common`: `/proc/self/fd` positions are fd numbers, so a
+/// process closing each descriptor a read listed (`closefrom` walking the
+/// directory) hides none of the others.
+fn smoke_abi_readdir_proc_fd_survives_close() -> TestResult {
+    use core::fmt::Write as _;
+    with_setup(|| {
+        let mut opened = Vec::new();
+        for _ in 0..40 {
+            match openat(AT_FDCWD, "/", O_DIRECTORY, 0) {
+                Ok(fd) => opened.push(fd),
+                Err(why) => {
+                    opened.into_iter().for_each(close);
+                    return Err(why);
+                }
+            }
+        }
+        let result = (|| {
+            let dir = openat(AT_FDCWD, "/proc/self/fd", O_DIRECTORY, 0)?;
+            let mut closed = Vec::new();
+            let mut buf = vec![0u8; 128];
+            let mut drained = Ok(());
+            for _ in 0..200 {
+                let batch = match getdents64(dir, &mut buf) {
+                    Ok(batch) => batch,
+                    Err(why) => {
+                        drained = Err(why);
+                        break;
+                    }
+                };
+                if batch.is_empty() {
+                    break;
+                }
+                for (_, _, _, name) in batch {
+                    let Ok(fd) = name.parse::<u64>() else {
+                        continue;
+                    };
+                    if opened.contains(&fd) && !closed.contains(&fd) {
+                        close(fd);
+                        closed.push(fd);
+                    }
+                }
+            }
+            close(dir);
+            drained?;
+            if closed.len() != opened.len() {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "readdir-proc-fd: {} of {} descriptors listed",
+                    closed.len(),
+                    opened.len(),
+                );
+                opened.retain(|fd| !closed.contains(fd));
+                return Err(
+                    "a read of /proc/self/fd skipped a descriptor after listed ones closed",
+                );
+            }
+            opened.clear();
+            Ok(())
+        })();
+        opened.into_iter().for_each(close);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/readdir-proc",
+    smoke_abi_readdir_proc_fd_survives_close
+);
