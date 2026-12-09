@@ -57,6 +57,7 @@ extern crate alloc;
 #[cfg(target_arch = "aarch64")]
 mod arch_topology;
 pub mod attr_wait;
+pub mod bin_ops;
 pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
@@ -80,6 +81,8 @@ mod ksysfs;
 #[cfg(target_arch = "x86_64")]
 mod machinecheck;
 mod module_kobj;
+mod pci_bus;
+pub mod pci_dev;
 mod pci_hooks;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
@@ -2128,6 +2131,7 @@ pub fn populate_pci_devices() {
             pm_wakeup_attr_group(&pci_device, device, true);
         }
         pci_hooks::run(&pci_device, device);
+        pci_dev::populate(&pci_device, device);
 
         kobject_add_bin_attr(
             &pci_device,
@@ -2140,6 +2144,7 @@ pub fn populate_pci_devices() {
         );
     }
     publish_pci_driver_bindings();
+    pci_bus::populate();
 }
 
 /// Queue an ADD uevent for every canonical block-device node.
@@ -6054,6 +6059,9 @@ impl FileOps for SysBinAttrFile {
         sysfs_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        if let Some(r) = bin_ops::read(&self.kobj, self.attr_name, offset, buf) {
+            return Box::pin(async move { r });
+        }
         let n = self
             .kobj
             .bin_attr_read(self.attr_name, offset as usize, buf)
@@ -6061,8 +6069,26 @@ impl FileOps for SysBinAttrFile {
         Box::pin(async move { Ok(n) })
     }
 
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::ReadOnly) })
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        let r = bin_ops::write(&self.kobj, self.attr_name, offset, buf);
+        Box::pin(async move { r.unwrap_or(Err(FsError::ReadOnly)) })
+    }
+
+    fn validate_mmap(
+        &self,
+        offset: u64,
+        len: usize,
+        prot: u32,
+        _flags: u32,
+    ) -> Result<u32, FsError> {
+        bin_ops::validate_mmap(&self.kobj, self.attr_name, offset, len)
+            .unwrap_or(Ok(()))
+            .map(|()| prot)
+    }
+
+    fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
+        bin_ops::mmap_backing(&self.kobj, self.attr_name, offset, len)
+            .unwrap_or(Err(FsError::Unsupported))
     }
 
     fn stat(&self) -> Stat {

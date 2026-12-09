@@ -1,0 +1,446 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The PCI sysfs projection on the machine's real functions, in Linux's
+//! formats: per-function attributes, the bus and driver files, the
+//! resource / ROM binary files, `/sys/kernel/iommu_groups/` and a
+//! remove + rescan round trip. Cases needing hardware the machine lacks
+//! (PCIe links, bridges, an IOMMU, an unbound function) check nothing.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use narf_bus::pci_resources::{IORESOURCE_IO, IORESOURCE_MEM, IORESOURCE_PREFETCH};
+use narf_bus::{BusDevice, BusKind, PcieAddr};
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use crate::sysfs::pci_dev::{device_kobj, kstrtoul0};
+use crate::sysfs::{bin_ops, get_root, pci_config_read, Kobject};
+use crate::FsError;
+
+fn pci_functions() -> Vec<(BusDevice, PcieAddr, Arc<Kobject>)> {
+    crate::sysfs::populate_pci_devices();
+    narf_bus::snapshot()
+        .into_iter()
+        .filter_map(|d| {
+            let BusKind::Pcie { addr, .. } = d.kind else {
+                return None;
+            };
+            Some((d, addr, device_kobj(addr)?))
+        })
+        .collect()
+}
+
+fn cfg_byte(d: &BusDevice, off: usize) -> Option<u8> {
+    let BusKind::Pcie { cfg_phys, .. } = d.kind else {
+        return None;
+    };
+    let mut b = [0u8; 1];
+    (pci_config_read(cfg_phys, off, &mut b) == 1).then_some(b[0])
+}
+
+fn is_decimal_line(s: &str) -> bool {
+    s.strip_suffix('\n')
+        .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn smoke_sysfs_pci_kstrtoul() -> TestResult {
+    let ok: [(&[u8], u64); 7] = [
+        (b"1", 1),
+        (b"1\n", 1),
+        (b"+7", 7),
+        (b"0x1f\n", 31),
+        (b"0X1F", 31),
+        (b"010", 8),
+        (b"0", 0),
+    ];
+    for (input, want) in ok {
+        if kstrtoul0(input) != Ok(want) {
+            return TestResult::Fail("kstrtoul base 0 rejected or misparsed a number");
+        }
+    }
+    let bad: [&[u8]; 8] = [b"", b"\n", b"1x", b"0x", b"08", b"1\n\n", b" 1", b"-1"];
+    for bad in bad {
+        if kstrtoul0(bad).is_ok() {
+            return TestResult::Fail("kstrtoul base 0 accepted malformed input");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_kstrtoul);
+
+fn smoke_sysfs_pci_function_attrs() -> TestResult {
+    let functions = pci_functions();
+    if functions.is_empty() {
+        return TestResult::Skip("no PCI functions");
+    }
+    let mut boot_vga_ones = 0;
+    for (d, addr, kobj) in &functions {
+        let show = |n: &str| kobj.attr_show(n);
+        if let Some(rev) = cfg_byte(d, 0x08) {
+            if show("revision") != Some(format!("0x{rev:02x}\n")) {
+                return TestResult::Fail("revision is not the config Revision ID as 0x%02x");
+            }
+        }
+        if !show("enable").is_some_and(|s| is_decimal_line(&s))
+            || kobj.attr_mode("enable") != Some(0o644)
+        {
+            return TestResult::Fail("enable must be a 0644 decimal count");
+        }
+        let cpulist = show("local_cpulist").unwrap_or_default();
+        let cpus = show("local_cpus").unwrap_or_default();
+        if !cpulist.ends_with('\n')
+            || !cpus.ends_with('\n')
+            || !cpus
+                .trim_end()
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b',')
+        {
+            return TestResult::Fail("local_cpus / local_cpulist format");
+        }
+        if kobj.attr_mode("remove") != Some(0o220)
+            || kobj.attr_mode("rescan") != Some(0o200)
+            || kobj.attr_show_result("remove").is_ok()
+        {
+            return TestResult::Fail("remove / rescan must be write-only 0220 / 0200");
+        }
+        let ovr = show("driver_override").unwrap_or_default();
+        let set = narf_bus::pci_driver_core::driver_override(d.addr);
+        if ovr != set.map_or_else(|| String::from("(null)\n"), |s| format!("{s}\n")) {
+            return TestResult::Fail("driver_override show");
+        }
+        // `pcie_dev_attrs_are_visible`.
+        let pcie = narf_bus::pci_link::is_pcie(d);
+        for name in [
+            "max_link_speed",
+            "max_link_width",
+            "current_link_speed",
+            "current_link_width",
+        ] {
+            if kobj.has_attr(name) != pcie {
+                return TestResult::Fail("link attributes on exactly the PCIe functions");
+            }
+        }
+        if pcie {
+            let speed = show("max_link_speed").unwrap_or_default();
+            if !(speed.ends_with(" GT/s PCIe\n") || speed == "Unknown\n") {
+                return TestResult::Fail("max_link_speed format");
+            }
+            if !show("max_link_width").is_some_and(|s| is_decimal_line(&s)) {
+                return TestResult::Fail("max_link_width format");
+            }
+            if let Ok(w) = kobj.attr_show_result("current_link_width") {
+                if !is_decimal_line(&w) {
+                    return TestResult::Fail("current_link_width format");
+                }
+            }
+        }
+        // `pci_bridge_attrs_are_visible`.
+        let header = cfg_byte(d, 0x0e).unwrap_or(0) & 0x7f;
+        if header == 1 || header == 2 {
+            if show("secondary_bus_number") != cfg_byte(d, 0x19).map(|b| format!("{b}\n"))
+                || show("subordinate_bus_number") != cfg_byte(d, 0x1a).map(|b| format!("{b}\n"))
+            {
+                return TestResult::Fail("bridge bus numbers");
+            }
+        } else if kobj.has_attr("secondary_bus_number") {
+            return TestResult::Fail("bus numbers on a non-bridge");
+        }
+        // `boot_vga` only on VGA functions; at most one default.
+        if kobj.has_attr("boot_vga") != narf_bus::vgaarb::is_vga(d) {
+            return TestResult::Fail("boot_vga visibility");
+        }
+        match show("boot_vga").as_deref() {
+            Some("1\n") => boot_vga_ones += 1,
+            Some("0\n") | None => {}
+            Some(_) => return TestResult::Fail("boot_vga format"),
+        }
+        // `aer_stats_attrs_are_visible`.
+        let aer = narf_bus::pcie_aer_stats::has_aer(d);
+        if kobj.has_attr("aer_dev_correctable") != aer {
+            return TestResult::Fail("AER statistics on exactly the AER functions");
+        }
+        if aer
+            && !show("aer_dev_fatal")
+                .unwrap_or_default()
+                .lines()
+                .last()
+                .is_some_and(|l| l.starts_with("TOTAL_ERR_FATAL "))
+        {
+            return TestResult::Fail("aer_dev_fatal total line");
+        }
+        if kobj.has_attr("aer_rootport_total_err_cor")
+            != (aer && narf_bus::pcie_aer_stats::is_rootport(d))
+        {
+            return TestResult::Fail("root-port AER totals visibility");
+        }
+        // `msi_irqs/`: one entry per vector, "msi" or "msix".
+        let vectors = narf_interrupts::irq_desc::msi_vectors_of(&narf_bus::pci_name(*addr));
+        let dir = kobj.get_child("msi_irqs");
+        if vectors.is_empty() != dir.is_none() {
+            return TestResult::Fail("msi_irqs exists exactly while vectors do");
+        }
+        if let Some(dir) = dir {
+            for (v, msix) in &vectors {
+                let want = if *msix { "msix\n" } else { "msi\n" };
+                if dir.attr_show(&format!("{v}")).as_deref() != Some(want) {
+                    return TestResult::Fail("msi_irqs entry mode");
+                }
+            }
+            if let Some((v, _)) = vectors.iter().find(|(_, msix)| !msix) {
+                if show("irq") != Some(format!("{v}\n")) {
+                    return TestResult::Fail("irq must show the first MSI vector");
+                }
+            }
+        }
+    }
+    if boot_vga_ones > 1 {
+        return TestResult::Fail("more than one default VGA device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_function_attrs);
+
+fn smoke_sysfs_pci_bus_and_driver_files() -> TestResult {
+    let functions = pci_functions();
+    let root = get_root();
+    let Some(pci) = root.get_child("bus").and_then(|b| b.get_child("pci")) else {
+        return TestResult::Fail("no /sys/bus/pci");
+    };
+    if pci.attr_mode("rescan") != Some(0o200) || pci.attr_mode("drivers_probe") != Some(0o200) {
+        return TestResult::Fail("/sys/bus/pci/{rescan,drivers_probe} must be 0200");
+    }
+    if pci.attr_store("drivers_probe", b"ffff:ff:1f.7\n") != Some(Err(FsError::NoDevice)) {
+        return TestResult::Fail("drivers_probe of an unknown function must be ENODEV");
+    }
+    let Some(drivers) = pci.get_child("drivers") else {
+        return TestResult::Fail("no /sys/bus/pci/drivers");
+    };
+    for name in narf_bus::pci_driver_core::driver_names() {
+        let Some(dir) = drivers.get_child(name) else {
+            return TestResult::Fail("registered driver without a directory");
+        };
+        for attr in ["bind", "unbind", "new_id", "remove_id"] {
+            if dir.attr_mode(attr) != Some(0o200) {
+                return TestResult::Fail("driver bind/unbind/new_id/remove_id must be 0200");
+            }
+        }
+        if dir.attr_store("unbind", b"ffff:ff:1f.7\n") != Some(Err(FsError::NoDevice))
+            || dir.attr_store("bind", b"ffff:ff:1f.7\n") != Some(Err(FsError::NoDevice))
+        {
+            return TestResult::Fail("bind/unbind of an unknown function must be ENODEV");
+        }
+        // `pci_add_dynid` needs vendor and device.
+        if dir.attr_store("new_id", b"8086\n") != Some(Err(FsError::InvalidData)) {
+            return TestResult::Fail("new_id with one field must be EINVAL");
+        }
+        if dir.attr_store("remove_id", b"ffff fffe\n") != Some(Err(FsError::NoDevice)) {
+            return TestResult::Fail("remove_id of an absent ID must be ENODEV");
+        }
+    }
+    // driver_override round trip on the first function.
+    if let Some((d, _, kobj)) = functions.first() {
+        let before = narf_bus::pci_driver_core::driver_override(d.addr);
+        let r = kobj.attr_store("driver_override", b"no-such-driver\n");
+        let shown = kobj.attr_show("driver_override");
+        let restore = before.unwrap_or_default();
+        let _ = kobj.attr_store("driver_override", restore.as_bytes());
+        if r != Some(Ok(())) || shown.as_deref() != Some("no-such-driver\n") {
+            return TestResult::Fail("driver_override store / show");
+        }
+    }
+    // Slots: one directory per slot, its three attributes.
+    let Some(slots) = pci.get_child("slots") else {
+        return TestResult::Fail("no /sys/bus/pci/slots");
+    };
+    for s in narf_bus::pci_slot::slots() {
+        let Some(dir) = slots.get_child(&s.name) else {
+            return TestResult::Fail("slot without a directory");
+        };
+        if dir.attr_show("address") != Some(s.address())
+            || !dir.has_attr("max_bus_speed")
+            || !dir.has_attr("cur_bus_speed")
+        {
+            return TestResult::Fail("slot attributes");
+        }
+    }
+    // IOMMU groups: the directory always exists; each group's member
+    // links and the members' back links agree.
+    let Some(groups_dir) = root
+        .get_child("kernel")
+        .and_then(|k| k.get_child("iommu_groups"))
+    else {
+        return TestResult::Fail("no /sys/kernel/iommu_groups");
+    };
+    let groups = narf_bus::iommu_group::groups();
+    if groups_dir.child_names().len() != groups.len() {
+        return TestResult::Fail("one directory per IOMMU group");
+    }
+    for (id, members) in groups {
+        let Some(dir) = groups_dir.get_child(&format!("{id}")) else {
+            return TestResult::Fail("group without a directory");
+        };
+        let ty = dir.attr_show("type").unwrap_or_default();
+        if !matches!(
+            ty.as_str(),
+            "DMA\n" | "identity\n" | "DMA-FQ\n" | "blocked\n" | "unknown\n"
+        ) {
+            return TestResult::Fail("group type format");
+        }
+        let Some(devs) = dir.get_child("devices") else {
+            return TestResult::Fail("group without devices/");
+        };
+        for m in members {
+            let BusKind::Pcie { addr, .. } = m.kind else {
+                continue;
+            };
+            let slot = narf_bus::pci_name(addr);
+            if devs.get_symlink(&slot).is_none() {
+                return TestResult::Fail("member missing from devices/");
+            }
+            let link = device_kobj(addr).and_then(|k| k.get_symlink("iommu_group"));
+            if link != Some(format!("../../../kernel/iommu_groups/{id}")) {
+                return TestResult::Fail("member's iommu_group link");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_bus_and_driver_files);
+
+fn smoke_sysfs_pci_resource_files() -> TestResult {
+    let mut checked = 0;
+    for (d, _, kobj) in pci_functions() {
+        let Some(res) = narf_bus::pci_resources::resources(d.addr) else {
+            continue;
+        };
+        for (bar, r) in res.iter().take(6).enumerate() {
+            let name = format!("resource{bar}");
+            let wc = format!("resource{bar}_wc");
+            let len = r.len();
+            if len == 0 {
+                if kobj.find_bin_attr_key(&name).is_some() {
+                    return TestResult::Fail("resource file for an empty BAR");
+                }
+                continue;
+            }
+            let Some(key) = kobj.find_bin_attr_key(&name) else {
+                return TestResult::Fail("assigned BAR without a resource file");
+            };
+            if kobj.bin_attr_size(key) != Some(len) || kobj.attr_mode(key) != Some(0o600) {
+                return TestResult::Fail("resource file size / mode");
+            }
+            let mut b3 = [0u8; 3];
+            let mut b1 = [0u8; 1];
+            if r.flags & IORESOURCE_MEM != 0 {
+                // No read or write callback: -EIO; past the end: 0.
+                if bin_ops::read(&kobj, key, 0, &mut b1)
+                    != Some(Err(FsError::Io(narf_block::BlockError::IOError)))
+                    || bin_ops::read(&kobj, key, len, &mut b1) != Some(Ok(0))
+                {
+                    return TestResult::Fail("memory resource read");
+                }
+                if bin_ops::validate_mmap(&kobj, key, len.div_ceil(4096) * 4096, 4096)
+                    .is_some_and(|r| r.is_ok())
+                {
+                    return TestResult::Fail("mapping past the BAR accepted");
+                }
+                let prefetch = r.flags & IORESOURCE_PREFETCH != 0;
+                if kobj.find_bin_attr_key(&wc).is_some() != prefetch {
+                    return TestResult::Fail("_wc file on exactly the prefetchable BARs");
+                }
+            } else if r.flags & IORESOURCE_IO != 0 {
+                // Only 1-, 2- and 4-byte accesses (no port is touched).
+                let want = if cfg!(target_arch = "x86_64") {
+                    FsError::InvalidData
+                } else {
+                    FsError::NoDeviceAddress
+                };
+                if bin_ops::read(&kobj, key, 0, &mut b3) != Some(Err(want)) {
+                    return TestResult::Fail("3-byte port access must fail");
+                }
+                if bin_ops::write(&kobj, key, len, &b1) != Some(Err(FsError::FileTooLarge)) {
+                    return TestResult::Fail("write at the end must be EFBIG");
+                }
+            }
+            checked += 1;
+        }
+        if let Some(key) = kobj.find_bin_attr_key("rom") {
+            let mut b = [0u8; 2];
+            if narf_bus::pci_rom::rom_size(&d) != kobj.bin_attr_size(key).unwrap_or(0) {
+                return TestResult::Fail("rom size");
+            }
+            if !narf_bus::pci_rom::rom_enabled(&d)
+                && bin_ops::read(&kobj, key, 0, &mut b) != Some(Err(FsError::InvalidData))
+            {
+                return TestResult::Fail("rom readable before enabling");
+            }
+        }
+    }
+    if checked == 0 {
+        return TestResult::Skip("no assigned BARs");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_resource_files);
+
+/// An unbound, non-bridge, non-display function other than the host
+/// bridge: one whose removal disturbs no driver.
+fn removable_function() -> Option<(BusDevice, PcieAddr)> {
+    pci_functions().into_iter().find_map(|(d, addr, _)| {
+        let class = d.id.class >> 16;
+        (narf_bus::pci_driver_core::bound_driver(d.addr).is_none()
+            && class != 0x06
+            && class != 0x03
+            && cfg_byte(&d, 0x0e).is_some_and(|h| h & 0x7f == 0)
+            && narf_bus::pci_remove::on_host_window(&d))
+        .then_some((d, addr))
+    })
+}
+
+fn smoke_sysfs_pci_remove_rescan() -> TestResult {
+    let Some((d, addr)) = removable_function() else {
+        return TestResult::Skip("no unbound endpoint to remove");
+    };
+    let name = narf_bus::pci_name(addr);
+    let Some(kobj) = device_kobj(addr) else {
+        return TestResult::Fail("function not published");
+    };
+    let root = get_root();
+    let pci = root.get_child("bus").and_then(|b| b.get_child("pci"));
+    let link = || {
+        pci.as_ref()
+            .and_then(|p| p.get_child("devices"))
+            .and_then(|devs| devs.get_symlink(&name))
+    };
+    if kobj.attr_store("remove", b"1\n") != Some(Ok(())) {
+        return TestResult::Fail("remove store failed");
+    }
+    if narf_bus::find_pci_device(&name).is_some() || device_kobj(addr).is_some() || link().is_some()
+    {
+        return TestResult::Fail("removed function still registered or published");
+    }
+    let Some(pci) = pci.clone() else {
+        return TestResult::Fail("no /sys/bus/pci");
+    };
+    if pci.attr_store("rescan", b"1\n") != Some(Ok(())) {
+        return TestResult::Fail("rescan store failed");
+    }
+    let Some(back) = narf_bus::find_pci_device(&name) else {
+        return TestResult::Fail("rescan did not find the function again");
+    };
+    if back.id.vendor != d.id.vendor || back.id.device != d.id.device {
+        return TestResult::Fail("rescanned function has another identity");
+    }
+    let Some(kobj) = device_kobj(addr) else {
+        return TestResult::Fail("rescanned function not published");
+    };
+    if kobj.attr_show("vendor") != Some(format!("0x{:04x}\n", d.id.vendor)) || link().is_none() {
+        return TestResult::Fail("rescanned function's attributes or bus link");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_remove_rescan);
