@@ -110,6 +110,28 @@ impl Dentry {
         }
     }
 
+    /// Sequence-validated read of this dentry's name (Linux `d_name`).
+    ///
+    /// Returns `None` when the dentry is unhashed or its sequence moved
+    /// while the name was read; the caller retries instead of trusting a
+    /// possibly torn value.
+    pub fn name(&self) -> Option<String> {
+        let sequence = self.read_sequence()?;
+        let name = self.name.clone();
+        self.sequence_valid(sequence).then_some(name)
+    }
+
+    /// Sequence-validated read of this dentry's parent.
+    ///
+    /// The outer `None` means the dentry is unhashed or its sequence moved
+    /// while the parent was read (retry); the inner `None` is a tree root,
+    /// which has no parent.
+    pub fn parent(&self) -> Option<Option<Arc<Dentry>>> {
+        let sequence = self.read_sequence()?;
+        let parent = self.parent.clone();
+        self.sequence_valid(sequence).then_some(parent)
+    }
+
     fn directory_ref(&self) -> Option<&dyn DirOps> {
         match &self.target {
             DentryTarget::Positive { directory, .. } => directory.as_deref(),
@@ -154,6 +176,127 @@ impl Dentry {
         self.sequence.fetch_add(1, Ordering::AcqRel);
         self.hashed.store(false, Ordering::Release);
     }
+
+    /// Render the path of `from` relative to `root` (Linux `d_path`).
+    ///
+    /// Walks parent pointers from `from` up to `root`, prepending each
+    /// component name; the result is absolute from `root` (`"/"` when
+    /// `from == root`). Returns `None` when `from` is not under `root`
+    /// or when `from` (or any ancestor strictly below `root`) is
+    /// unhashed. A rename or unhash landing anywhere on the chain
+    /// mid-render discards the sample and retries from scratch, so the
+    /// result is never a torn mix of old and new names.
+    ///
+    /// The root itself is identified by pointer and its sequence is never
+    /// read: its name is not rendered, so a detached (unhashed) root can
+    /// still anchor a render of the live chain below it.
+    pub fn d_path(from: &Dentry, root: &Dentry) -> Option<String> {
+        loop {
+            let render = match d_path_collect(from, root) {
+                DPathCollect::Collected(render) => render,
+                DPathCollect::Dead => return None,
+                DPathCollect::Stale => continue,
+            };
+            if d_path_validate(from, &render) {
+                return Some(render.path());
+            }
+            // A sequence moved between sampling and validation; re-sample.
+        }
+    }
+}
+
+/// One `d_path` sample: the component names from `from` up to (excluding)
+/// `root`, bottom-up, with the sequence sampled for each dentry whose name
+/// was read, so the whole render can be validated before use.
+struct DPathRender {
+    components: Vec<String>,
+    /// Sequence sampled for `from` itself; `None` when `from == root`
+    /// (nothing was sampled).
+    from_sequence: Option<u64>,
+    /// Ancestors strictly between `from` and `root`, bottom-up, kept alive
+    /// with the sequence sampled while reading each one.
+    chain: Vec<(Arc<Dentry>, u64)>,
+}
+
+impl DPathRender {
+    fn path(&self) -> String {
+        if self.components.is_empty() {
+            return "/".to_string();
+        }
+        let mut path = String::new();
+        for component in self.components.iter().rev() {
+            path.push('/');
+            path.push_str(component);
+        }
+        path
+    }
+}
+
+enum DPathCollect {
+    Collected(DPathRender),
+    /// `from` is not under `root`, or `from` (or an ancestor) is unhashed.
+    Dead,
+    /// A sequence moved while a field was being read; the sample is stale
+    /// and the caller retries.
+    Stale,
+}
+
+/// Sample the chain from `from` up to `root`, one sequence-validated step
+/// at a time. The root is matched by pointer before its sequence is read,
+/// so an unhashed root can still anchor the render (its name is never
+/// used); every dentry whose name IS rendered must be hashed and stable.
+fn d_path_collect(from: &Dentry, root: &Dentry) -> DPathCollect {
+    let mut components: Vec<String> = Vec::new();
+    let mut chain: Vec<(Arc<Dentry>, u64)> = Vec::new();
+    let mut from_sequence: Option<u64> = None;
+    let mut current: &Dentry = from;
+    // Keep-alive for `current` once it is a parent Arc.
+    let mut current_arc: Option<Arc<Dentry>> = None;
+    loop {
+        if core::ptr::eq(current, root) {
+            break;
+        }
+        let Some(sequence) = current.read_sequence() else {
+            return DPathCollect::Dead;
+        };
+        let Some(name) = current.name() else {
+            return DPathCollect::Stale;
+        };
+        let Some(parent) = current.parent() else {
+            return DPathCollect::Stale;
+        };
+        // Record this dentry's sampled sequence before moving up: the
+        // first step is `from` itself, later steps are parent Arcs.
+        match current_arc.take() {
+            Some(arc) => chain.push((arc, sequence)),
+            None => from_sequence = Some(sequence),
+        }
+        let Some(parent) = parent else {
+            return DPathCollect::Dead;
+        };
+        components.push(name);
+        current_arc = Some(parent);
+        current = current_arc.as_deref().expect("parent just stored");
+    }
+    DPathCollect::Collected(DPathRender {
+        components,
+        from_sequence,
+        chain,
+    })
+}
+
+/// Re-check every sequence sampled by [`d_path_collect`]. A rename or
+/// unhash anywhere on the chain after sampling fails the whole render,
+/// even if the change landed on a dentry already walked past.
+fn d_path_validate(from: &Dentry, render: &DPathRender) -> bool {
+    let Some(sequence) = render.from_sequence else {
+        return true;
+    };
+    from.sequence_valid(sequence)
+        && render
+            .chain
+            .iter()
+            .all(|(dentry, sequence)| dentry.sequence_valid(*sequence))
 }
 
 struct DentryBucket {
@@ -1174,5 +1317,174 @@ mod tests {
     kernel_test_in!(
         "filesystem/dcache/lookup_errors",
         smoke_dcache_lookup_miss_still_caches_negative
+    );
+
+    /// A cached `root/a/b/c` chain: (backing dir, root, `a`, `c`).
+    /// Every dentry is published through the resolver, so all of them are
+    /// hashed and the parent pointers form the real cache chain.
+    fn dpath_tree(
+        name: &'static str,
+    ) -> Result<(Arc<dyn DirOps>, Arc<Dentry>, Arc<Dentry>, Arc<Dentry>), &'static str> {
+        let fs = crate::MemFs::new(name);
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(Arc::clone(&dir));
+        let Some(Ok(a)) = poll_once(dir.mkdir("a")) else {
+            return Err("creating the fixture directory a failed");
+        };
+        let Some(Ok(b)) = poll_once(a.mkdir("b")) else {
+            return Err("creating the fixture directory b failed");
+        };
+        let Some(Ok(_c)) = poll_once(b.mkdir("c")) else {
+            return Err("creating the fixture directory c failed");
+        };
+        let a_dentry = crate::resolve_directory_dentry(Arc::clone(&root), "a")
+            .map_err(|_| "resolving the fixture directory a failed")?;
+        let c_dentry = crate::resolve_directory_dentry(Arc::clone(&root), "a/b/c")
+            .map_err(|_| "resolving the fixture directory a/b/c failed")?;
+        Ok((dir, root, a_dentry, c_dentry))
+    }
+
+    fn smoke_dpath_renders_nested_path() -> TestResult {
+        verdict((|| {
+            let (_dir, root, _a, c) = dpath_tree("dpath-render")?;
+            if Dentry::d_path(&c, &root).as_deref() != Some("/a/b/c") {
+                return Err("d_path did not render /a/b/c for a nested dentry");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dpath_renders_nested_path);
+
+    fn smoke_dpath_root_renders_slash() -> TestResult {
+        verdict((|| {
+            let (_dir, root, _a, _c) = dpath_tree("dpath-root")?;
+            if Dentry::d_path(&root, &root).as_deref() != Some("/") {
+                return Err("d_path did not render / for the root itself");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dpath_root_renders_slash);
+
+    fn smoke_dentry_name_parent_accessors() -> TestResult {
+        verdict((|| {
+            let (_dir, root, a, c) = dpath_tree("dpath-accessors")?;
+            if a.name().as_deref() != Some("a") || c.name().as_deref() != Some("c") {
+                return Err("Dentry::name did not return the cached name");
+            }
+            if !matches!(root.parent(), Some(None)) {
+                return Err("the root dentry reported a parent");
+            }
+            let Some(Some(parent)) = c.parent() else {
+                return Err("Dentry::parent did not return the cached parent");
+            };
+            if parent.name().as_deref() != Some("b") {
+                return Err("Dentry::parent did not return the b dentry");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dentry_name_parent_accessors);
+
+    fn smoke_dpath_unhashed_from_returns_none() -> TestResult {
+        verdict((|| {
+            let (dir, root, _a, _c) = dpath_tree("dpath-unhashed-from")?;
+            // A reference dentry is never published to the hash: its
+            // sequence reads as dead, so there is no name to render.
+            let ghost = reference_directory(&root, "ghost", Arc::clone(&dir));
+            if Dentry::d_path(&ghost, &root).is_some() {
+                return Err("d_path rendered a path for an unhashed dentry");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dpath_unhashed_from_returns_none);
+
+    fn smoke_dpath_unhashed_ancestor_returns_none() -> TestResult {
+        verdict((|| {
+            let (_dir, root, a, c) = dpath_tree("dpath-unhashed-ancestor")?;
+            // Unhashing `a` (rename/unlink) kills the chain below it:
+            // the live `c` dentry can no longer be spelled from `root`.
+            a.unhash();
+            if Dentry::d_path(&c, &root).is_some() {
+                return Err("d_path rendered a path across an unhashed ancestor");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dpath_unhashed_ancestor_returns_none
+    );
+
+    fn smoke_dpath_not_under_root_returns_none() -> TestResult {
+        verdict((|| {
+            let (_dir, root, _a, _c) = dpath_tree("dpath-outside-root")?;
+            let (_dir2, _root2, _a2, c2) = dpath_tree("dpath-outside-root-2")?;
+            if Dentry::d_path(&c2, &root).is_some() {
+                return Err("d_path rendered a path for a dentry outside the root");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("filesystem/dcache", smoke_dpath_not_under_root_returns_none);
+
+    /// A rename through the filesystem publishes the new name; the render
+    /// follows it. (The rename itself unhashes the old dentry and publishes
+    /// another — the design's in-place name change, where the same dentry
+    /// object is re-spelled, has no in-tree mechanism yet; see the lane
+    /// report. This test covers the render side: a re-resolved chain under
+    /// the new name renders the new name.)
+    fn smoke_dpath_renamed_dentry_renders_new_name() -> TestResult {
+        verdict((|| {
+            let (dir, root, _a, _c) = dpath_tree("dpath-rename")?;
+            if !matches!(poll_once(dir.rename("a", "a2")), Some(Ok(()))) {
+                return Err("renaming the fixture directory failed");
+            }
+            if crate::resolve_directory_dentry(Arc::clone(&root), "a/b/c").is_ok() {
+                return Err("the old spelling still resolved after the rename");
+            }
+            let c2 = crate::resolve_directory_dentry(Arc::clone(&root), "a2/b/c")
+                .map_err(|_| "resolving the renamed directory a2/b/c failed")?;
+            if Dentry::d_path(&c2, &root).as_deref() != Some("/a2/b/c") {
+                return Err("d_path did not render the renamed directory's new name");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dpath_renamed_dentry_renders_new_name
+    );
+
+    /// The retry half of `d_path`: a sequence change landing between
+    /// sampling the chain and validating it discards the sample instead of
+    /// rendering a torn path, and the public render re-samples from
+    /// scratch. The change is injected between the two phases the retry
+    /// loop guards — exactly the window a concurrent rename would land
+    /// in — by advancing `a`'s sequence after collecting the sample.
+    fn smoke_dpath_sequence_change_mid_render_retries() -> TestResult {
+        verdict((|| {
+            let (_dir, root, a, c) = dpath_tree("dpath-retry")?;
+            let render = match d_path_collect(&c, &root) {
+                DPathCollect::Collected(render) => render,
+                _ => return Err("collecting a live chain failed"),
+            };
+            if !d_path_validate(&c, &render) {
+                return Err("a fresh sample failed validation");
+            }
+            a.sequence.fetch_add(1, Ordering::AcqRel);
+            if d_path_validate(&c, &render) {
+                return Err("a stale sample passed validation");
+            }
+            if Dentry::d_path(&c, &root).as_deref() != Some("/a/b/c") {
+                return Err("the render did not retry to a fresh path after the sequence moved");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dpath_sequence_change_mid_render_retries
     );
 }
