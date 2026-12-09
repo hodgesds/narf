@@ -77,9 +77,11 @@ mod tests {
         let mut jobs = Jobs::new(13);
         let done = ticket(13, 0, 5);
         let pending = ticket(13, 1, 9);
-        jobs.emitted(done, &Arc::new(Health::default()));
+        jobs.queued(done, &Arc::new(Health::default()));
+        jobs.published(done, done, 0);
         let health = Arc::new(Health::default());
-        jobs.emitted(pending, &health);
+        jobs.queued(pending, &health);
+        jobs.published(pending, pending, 0);
         let mut completed = [0; RING_IDS];
         completed[0] = 5;
         jobs.observe(completed);
@@ -105,7 +107,9 @@ mod tests {
     fn rdna2_hang_preserves_guilt_and_late_publication_errors() -> TestResult {
         let mut jobs = Jobs::new(3);
         for (ring, seq) in [(1, 3), (1, 4), (0, 8)] {
-            jobs.emitted(ticket(3, ring, seq), &Arc::new(Health::default()));
+            let t = ticket(3, ring, seq);
+            jobs.queued(t, &Arc::new(Health::default()));
+            jobs.published(t, t, 0);
         }
         jobs.hang(1);
         assert_eq!(jobs.error(ticket(3, 1, 3)), Some(FsError::TimedOut));
@@ -114,15 +118,21 @@ mod tests {
         jobs.finish(FsError::Canceled);
         assert_eq!(jobs.error(ticket(3, 1, 3)), Some(FsError::TimedOut));
         let late = Arc::new(Health::default());
-        jobs.emitted(ticket(3, 0, 9), &late);
+        let late_ticket = ticket(3, 0, 9);
+        jobs.queued(late_ticket, &late);
+        jobs.published(late_ticket, late_ticket, 0);
         assert_eq!(late.error(), Some(FsError::Canceled));
         assert!(!jobs.retired(ticket(3, 0, 9)));
         let mut wrap = Jobs::new(3);
         let mut completed = [0; RING_IDS];
         completed[0] = u32::MAX - 1;
         wrap.observe(completed);
-        wrap.emitted(ticket(3, 0, u32::MAX), &Arc::new(Health::default()));
-        wrap.emitted(ticket(3, 0, 0), &Arc::new(Health::default()));
+        let max = ticket(3, 0, u32::MAX);
+        wrap.queued(max, &Arc::new(Health::default()));
+        wrap.published(max, max, 0);
+        let zero = ticket(3, 0, 0);
+        wrap.queued(zero, &Arc::new(Health::default()));
+        wrap.published(zero, zero, 0);
         completed[0] = 0;
         wrap.observe(completed);
         wrap.finish(FsError::Canceled);
@@ -142,9 +152,14 @@ mod tests {
             Arc::new(Health::default()),
             Arc::new(Health::default()),
         );
-        jobs.emitted_on(ticket(5, 0, 7), &guilty, 3);
-        jobs.emitted_on(ticket(5, 0, 8), &behind, 4);
-        jobs.emitted_on(ticket(5, 1, 2), &other, 5);
+        for (t, h, vmid) in [
+            (ticket(5, 0, 7), &guilty, 3),
+            (ticket(5, 0, 8), &behind, 4),
+            (ticket(5, 1, 2), &other, 5),
+        ] {
+            jobs.queued(t, h);
+            jobs.published(t, t, vmid);
+        }
         if jobs.oldest(0) != Some((ticket(5, 0, 7), 3)) || jobs.oldest(2).is_some() {
             return TestResult::Fail("oldest job on a ring");
         }
@@ -179,9 +194,14 @@ mod tests {
             Arc::new(Health::default()),
             Arc::new(Health::default()),
         );
-        jobs.emitted_on(ticket(6, 1, 4), &guilty, 2);
-        jobs.emitted_on(ticket(6, 1, 5), &behind, 3);
-        jobs.emitted_on(ticket(6, 0, 9), &other, 4);
+        for (t, h, vmid) in [
+            (ticket(6, 1, 4), &guilty, 2),
+            (ticket(6, 1, 5), &behind, 3),
+            (ticket(6, 0, 9), &other, 4),
+        ] {
+            jobs.queued(t, h);
+            jobs.published(t, t, vmid);
+        }
         jobs.reset(1, ticket(6, 1, 4));
         let mut completed = [0; RING_IDS];
         (completed[0], completed[1]) = (9, 5);
@@ -221,7 +241,8 @@ mod tests {
         ];
         let health: Vec<Arc<Health>> = tickets.iter().map(|_| Arc::default()).collect();
         for (t, h) in tickets.iter().zip(&health) {
-            jobs.emitted(*t, h);
+            jobs.queued(*t, h);
+            jobs.published(*t, *t, 0);
         }
         jobs.cancel(4, 2, 4);
         jobs.cancel(5, 8, 9);
@@ -244,7 +265,9 @@ mod tests {
             return TestResult::Fail("a force-completed job lost its error");
         }
         // The reset ring takes and completes new work.
-        jobs.emitted(ticket(6, 4, 5), &Arc::default());
+        let new = ticket(6, 4, 5);
+        jobs.queued(new, &Arc::default());
+        jobs.published(new, new, 0);
         completed[4] = 5;
         jobs.observe(completed);
         if jobs.error(ticket(6, 4, 5)).is_some() || !jobs.retired(ticket(6, 4, 5)) {
@@ -265,8 +288,10 @@ mod tests {
         let mut jobs = Jobs::new(6);
         let (late, other) = (ticket(6, 4, 3), ticket(6, 4, 4));
         let health = Arc::new(Health::default());
-        jobs.emitted(late, &health);
-        jobs.emitted(other, &Arc::default());
+        jobs.queued(late, &health);
+        jobs.published(late, late, 0);
+        jobs.queued(other, &Arc::default());
+        jobs.published(other, other, 0);
         jobs.time_out(4);
         if jobs.error(late).is_some()
             || jobs.error(other).is_some()
@@ -330,8 +355,10 @@ mod tests {
     fn rdna2_jobs_record_their_signal_time() -> TestResult {
         let mut jobs = Jobs::new(21);
         let (first, media) = (ticket(21, 0, 5), ticket(21, 4, 2));
-        jobs.emitted(first, &Arc::default());
-        jobs.emitted(media, &Arc::default());
+        jobs.queued(first, &Arc::default());
+        jobs.published(first, first, 0);
+        jobs.queued(media, &Arc::default());
+        jobs.published(media, media, 0);
         if jobs.signal_time(first).is_some() || jobs.signal_time(media).is_some() {
             return TestResult::Fail("a pending job has a signal time");
         }
@@ -370,7 +397,8 @@ mod tests {
         let mut jobs = Jobs::new(9);
         let (queued, running) = (ticket(9, 0, 3), ticket(9, 0, 4));
         jobs.queued(queued, &Arc::new(Health::default()));
-        jobs.emitted(running, &Arc::default());
+        jobs.queued(running, &Arc::default());
+        jobs.published(running, running, 0);
         let mut completed = [0; RING_IDS];
         completed[0] = u32::MAX;
         jobs.observe(completed);
@@ -528,22 +556,17 @@ impl Jobs {
         self.pending
             .retain(|(ticket, _, _, _)| !done.iter().any(|(t, _)| t == ticket));
     }
-    pub fn emitted(&mut self, ticket: u64, health: &Arc<Health>) {
-        self.emitted_on(ticket, health, 0);
-    }
-    /// [`Self::emitted`] for a job granted VMID `vmid`, which a soft recovery
-    /// needs to name the waves it kills.
-    pub fn emitted_on(&mut self, ticket: u64, health: &Arc<Health>, vmid: u8) {
-        if self.terminal.is_some() {
-            health.mark_canceled();
-        }
-        self.pending
-            .push((ticket, Some(ticket), health.clone(), vmid));
-    }
     /// A job queued behind its dependencies, before its hardware fence
     /// exists: its scheduler ticket is already handed out, so waiters and
     /// the hang detector must find it, but nothing may treat it as running.
+    /// A job registered after the ledger went terminal never runs: its
+    /// context is canceled at once, as `emitted` did before the
+    /// queued/published split. Submissions check `terminal` first, so this
+    /// only fires for a late registration.
     pub fn queued(&mut self, ticket: u64, health: &Arc<Health>) {
+        if self.terminal.is_some() {
+            health.mark_canceled();
+        }
         self.pending.push((ticket, None, health.clone(), 0));
     }
     /// The queued job was emitted with hardware fence `hw` on VMID `vmid`.
