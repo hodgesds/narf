@@ -64,6 +64,7 @@ use narf_interrupts::{snapshot_counters, PERCPU_FIRES_MAX};
 use narf_lib::smp::cpu_count;
 
 use super::{register_proc, ProcFile};
+use crate::writeback::NodeStat;
 use crate::FsError;
 
 // NUMA node count via a weak hook (see sysfs.rs for why filesystem
@@ -706,6 +707,11 @@ fn gen_narf_slab() -> Vec<u8> {
 // ~80 counters. NARF tracks only a handful today.
 // DEFERRED: add tracking atomics in narf-memory for each counter.
 
+/// `global_node_page_state_pages` for a page-cache counter.
+fn node_stat(item: NodeStat) -> u64 {
+    crate::writeback::node_page_state_snapshot(item)
+}
+
 fn gen_vmstat() -> Vec<u8> {
     let mut s = String::new();
     let fs = narf_memory::frame_stats();
@@ -735,9 +741,11 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "nr_kernel_stack 0");
     let _ = writeln!(s, "nr_anon_pages 0");
     let _ = writeln!(s, "nr_mapped 0");
-    let _ = writeln!(s, "nr_file_pages 0");
-    let _ = writeln!(s, "nr_dirty 0");
-    let _ = writeln!(s, "nr_writeback 0");
+    // The filesystem page cache's counters (`crate::writeback`); the
+    // mapped-file fallback cache above this crate keeps its own.
+    let _ = writeln!(s, "nr_file_pages {}", node_stat(NodeStat::FilePages));
+    let _ = writeln!(s, "nr_dirty {}", node_stat(NodeStat::FileDirty));
+    let _ = writeln!(s, "nr_writeback {}", node_stat(NodeStat::Writeback));
     let _ = writeln!(s, "nr_writeback_temp 0");
     let _ = writeln!(s, "nr_shmem 0");
     let _ = writeln!(s, "nr_shmem_hugepages 0");
@@ -747,8 +755,8 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "nr_anon_transparent_hugepages 0");
     let _ = writeln!(s, "nr_vmscan_write 0");
     let _ = writeln!(s, "nr_vmscan_immediate_reclaim 0");
-    let _ = writeln!(s, "nr_dirtied 0");
-    let _ = writeln!(s, "nr_written 0");
+    let _ = writeln!(s, "nr_dirtied {}", node_stat(NodeStat::Dirtied));
+    let _ = writeln!(s, "nr_written {}", node_stat(NodeStat::Written));
     let _ = writeln!(s, "nr_kernel_misc_reclaimable 0");
     let _ = writeln!(s, "nr_foll_pin_acquired 0");
     let _ = writeln!(s, "nr_foll_pin_released 0");
@@ -758,6 +766,9 @@ fn gen_vmstat() -> Vec<u8> {
     let _ = writeln!(s, "numa_interleave 0");
     let _ = writeln!(s, "numa_local 0");
     let _ = writeln!(s, "numa_other 0");
+    let (background_thresh, dirty_thresh) = crate::writeback::dirty_throttle::global_dirty_limits();
+    let _ = writeln!(s, "nr_dirty_threshold {dirty_thresh}");
+    let _ = writeln!(s, "nr_dirty_background_threshold {background_thresh}");
     let _ = writeln!(s, "pgpgin 0");
     let _ = writeln!(s, "pgpgout 0");
     let _ = writeln!(s, "pswpin 0");
@@ -852,9 +863,11 @@ fn gen_zoneinfo() -> Vec<u8> {
         let _ = writeln!(s, "      workingset_nodes 0");
         let _ = writeln!(s, "      nr_anon_pages 0");
         let _ = writeln!(s, "      nr_mapped 0");
-        let _ = writeln!(s, "      nr_file_pages 0");
-        let _ = writeln!(s, "      nr_dirty 0");
-        let _ = writeln!(s, "      nr_writeback 0");
+        // Kept system-wide, not per node: all of it shows on node 0.
+        let on_node = |item: NodeStat| if node == 0 { node_stat(item) } else { 0 };
+        let _ = writeln!(s, "      nr_file_pages {}", on_node(NodeStat::FilePages));
+        let _ = writeln!(s, "      nr_dirty {}", on_node(NodeStat::FileDirty));
+        let _ = writeln!(s, "      nr_writeback {}", on_node(NodeStat::Writeback));
         let _ = writeln!(s, "      nr_writeback_temp 0");
         let _ = writeln!(s, "      nr_shmem 0");
         let _ = writeln!(s, "      nr_shmem_hugepages 0");
@@ -864,8 +877,8 @@ fn gen_zoneinfo() -> Vec<u8> {
         let _ = writeln!(s, "      nr_anon_transparent_hugepages 0");
         let _ = writeln!(s, "      nr_vmscan_write 0");
         let _ = writeln!(s, "      nr_vmscan_immediate_reclaim 0");
-        let _ = writeln!(s, "      nr_dirtied 0");
-        let _ = writeln!(s, "      nr_written 0");
+        let _ = writeln!(s, "      nr_dirtied {}", on_node(NodeStat::Dirtied));
+        let _ = writeln!(s, "      nr_written {}", on_node(NodeStat::Written));
         let _ = writeln!(s, "      numa_hit {}", nv.numa_hit);
         let _ = writeln!(s, "      numa_miss {}", nv.numa_miss);
         let _ = writeln!(s, "      numa_foreign {}", nv.numa_foreign);

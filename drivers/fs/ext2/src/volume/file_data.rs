@@ -4,7 +4,8 @@
 
 //! Regular-file data I/O between an inode's page-cache mapping and the
 //! device — the ext2 `address_space_operations` (`->read_folio`,
-//! `->writepage`). The page cache, not this file, decides when these run.
+//! `->write_begin`, `->writepage`). The page cache and its writeback, not
+//! this file, decide when these run.
 //!
 //! File data never goes through the block-device mapping: a file page is
 //! read straight from its blocks into the inode's folio and written straight
@@ -74,6 +75,30 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             self.read_byte_range(dev, &mut dst[at..at + len]).await?;
         }
         dst[valid..].fill(0);
+        Ok(())
+    }
+
+    /// `->write_begin` (`block_write_begin` with `ext2_get_block` creating):
+    /// allocate every filesystem block under bytes `[lo, hi)` of file page
+    /// `page` that is still a hole, and convert an unwritten one. `inode`
+    /// gains the blocks; the caller persists it. A block that is already
+    /// mapped costs a lookup and no write.
+    pub(crate) async fn alloc_file_page_blocks(
+        &self,
+        inode_no: u32,
+        inode: &mut Inode,
+        page: u64,
+        lo: usize,
+        hi: usize,
+    ) -> Result<(), FsError> {
+        debug_assert!(lo <= hi && hi <= PAGE_SIZE);
+        let bs = self.block_size() as u64;
+        let page_start = page * PAGE_SIZE as u64;
+        let first = (page_start + lo as u64) / bs;
+        let end = (page_start + hi as u64).div_ceil(bs);
+        for logical in first..end {
+            self.map_block_alloc(inode_no, inode, logical).await?;
+        }
         Ok(())
     }
 

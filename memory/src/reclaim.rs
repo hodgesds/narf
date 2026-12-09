@@ -96,7 +96,7 @@ extern crate alloc as alloc_crate;
 
 use alloc_crate::collections::VecDeque;
 use alloc_crate::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -1473,7 +1473,44 @@ pub fn try_to_free(target: usize) -> usize {
     if freed >= target {
         return freed;
     }
-    freed + shrink_all(target - freed)
+    let freed = freed + shrink_all(target - freed);
+    if freed < target {
+        // The clean caches did not cover the target, so what is left of the
+        // page cache is dirty or under writeback: have it written, and a
+        // later pass can free it.
+        wake_flushers();
+    }
+    freed
+}
+
+// ── Flusher wake (dirty page cache) ────────────────────────────────
+//
+// Reclaim frees only clean cache pages. Linux `shrink_inactive_list` calls
+// `wakeup_flusher_threads(WB_REASON_VMSCAN)` when the pages it isolated were
+// dirty and not yet queued for I/O; here the page-cache shrinker does not
+// offer dirty pages at all, so reclaim coming up short is that signal. The
+// writeback machinery lives above this crate (`narf_filesystem::writeback`)
+// and registers the wake.
+
+static FLUSHER_WAKE_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the hook that starts writeback of dirty page-cache pages on every
+/// backing device. It runs on the reclaim path: it must not allocate, wait,
+/// or take a lock reclaim's caller may hold.
+pub fn set_flusher_wake_hook(hook: fn()) {
+    FLUSHER_WAKE_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Start writeback of dirty page-cache pages, if a hook is installed. Called
+/// by [`try_to_free`] when it could not free its target.
+pub fn wake_flushers() {
+    let p = FLUSHER_WAKE_HOOK.load(Ordering::Acquire);
+    if p != 0 {
+        // SAFETY: `p` was stored by `set_flusher_wake_hook` from a live
+        // `fn()`, and `fn()` and `usize` are the same width here.
+        let hook: fn() = unsafe { core::mem::transmute::<usize, fn()>(p) };
+        hook();
+    }
 }
 
 // ── Pluggable anonymous-memory reclaim (swap) ──────────────────────

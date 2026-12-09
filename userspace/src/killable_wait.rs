@@ -489,6 +489,46 @@ pub(crate) fn read_into(ops: &Arc<dyn FileOps>, offset: u64, dst: &mut [u8]) -> 
     }))
 }
 
+/// What `generic_write_sync` owes a write before it returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriteSync {
+    /// Nothing: the bytes are in the page cache and writeback has them.
+    None,
+    /// `O_DSYNC`, `RWF_DSYNC`: the data, and the metadata needed to read it
+    /// back, are on stable storage (`fdatasync` of the bytes written).
+    Data,
+    /// `O_SYNC`, `RWF_SYNC`: the same and the rest of the inode too.
+    Full,
+}
+
+impl WriteSync {
+    /// `iocb_flags`: from an open file description's status flags.
+    pub(crate) fn of_description(status_flags: u32) -> Self {
+        const O_DSYNC: u32 = 0o10000;
+        const O_SYNC_BIT: u32 = 0o4000000; // `__O_SYNC`
+        if status_flags & O_DSYNC == 0 {
+            Self::None
+        } else if status_flags & O_SYNC_BIT != 0 {
+            Self::Full
+        } else {
+            Self::Data
+        }
+    }
+
+    /// `kiocb_set_rw_flags`: a `pwritev2` flag word can only ask for more.
+    pub(crate) fn with_rwf(self, rwf: u64) -> Self {
+        const RWF_DSYNC: u64 = 0x02;
+        const RWF_SYNC: u64 = 0x04;
+        if rwf & RWF_SYNC != 0 || self == Self::Full {
+            Self::Full
+        } else if rwf & RWF_DSYNC != 0 {
+            Self::Data
+        } else {
+            self
+        }
+    }
+}
+
 /// `write(2)`-family write of `payload` — `generic_perform_write`'s
 /// `fatal_signal_pending` test, and the reservation and writeback-throttle
 /// sleeps under it (`btrfs` `wait_reserve_ticket`, `balance_dirty_pages`),
@@ -502,12 +542,35 @@ pub(crate) fn read_into(ops: &Arc<dyn FileOps>, offset: u64, dst: &mut [u8]) -> 
 /// ([`crate::mapped_file::write_and_note`]); callers do not report them
 /// again.
 ///
+/// `sync` is `generic_write_sync`: a write through a description opened
+/// `O_DSYNC`/`O_SYNC`, or made with `RWF_DSYNC`/`RWF_SYNC`, returns once the
+/// bytes it wrote are on stable storage (`vfs_fsync_range(file, pos - count,
+/// pos - 1, datasync)`). A failed sync is the write's result.
+///
 /// Anything but stored file data ([`stores_file_data`]) is not waited for
 /// killably.
 #[track_caller]
-pub(crate) fn write(ops: &Arc<dyn FileOps>, offset: u64, payload: &mut Vec<u8>) -> Waited<usize> {
+pub(crate) fn write(
+    ops: &Arc<dyn FileOps>,
+    offset: u64,
+    payload: &mut Vec<u8>,
+    sync: WriteSync,
+) -> Waited<usize> {
     let bytes = core::mem::take(payload);
-    let op = crate::mapped_file::write_and_note(ops.clone(), offset, bytes);
+    let file = ops.clone();
+    let op = async move {
+        let (result, bytes) = crate::mapped_file::write_and_note(file.clone(), offset, bytes).await;
+        let result = match result {
+            Ok(written) if written != 0 && sync != WriteSync::None => {
+                let last = offset.saturating_add(written as u64 - 1);
+                file.fsync_range(offset, last, sync == WriteSync::Data)
+                    .await
+                    .map(|()| written)
+            }
+            other => other,
+        };
+        (result, bytes)
+    };
     if !stores_file_data(ops.as_ref()) {
         return Ok(crate::handlers::poll_blocking(op).map(|(result, bytes)| {
             *payload = bytes;
@@ -566,6 +629,21 @@ fn durability(op: OwnedWait<Result<(), FsError>>) -> Waited<()> {
 pub(crate) fn fsync(ops: &Arc<dyn FileOps>, data_only: bool) -> Waited<()> {
     let file = ops.clone();
     durability(Box::pin(async move { file.fsync(data_only).await }))
+}
+
+/// `sync_file_range(2)`: start and/or wait for writeback of bytes
+/// `start..=end` of the file's page cache. See [`durability`].
+#[track_caller]
+pub(crate) fn sync_file_range(
+    ops: &Arc<dyn FileOps>,
+    start: u64,
+    end: u64,
+    flags: u32,
+) -> Waited<()> {
+    let file = ops.clone();
+    durability(Box::pin(async move {
+        file.sync_file_range(start, end, flags).await
+    }))
 }
 
 /// `syncfs(2)`'s filesystem commit. See [`durability`].

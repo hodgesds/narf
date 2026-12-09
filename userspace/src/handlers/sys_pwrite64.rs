@@ -84,7 +84,10 @@ pub(crate) fn sys_pwrite64(ctx: &mut dyn TrapContext) {
             }
         };
         // `generic_perform_write`: killable, see `killable_wait::write`.
-        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload) {
+        let sync =
+            crate::killable_wait::WriteSync::of_description(endpoint.description.status_flags());
+        let outcome = match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync)
+        {
             Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
             Err(crate::killable_wait::Killed) => {
                 ctx.set_return(errno_ret(EINTR));

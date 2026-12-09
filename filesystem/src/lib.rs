@@ -133,6 +133,7 @@ pub mod sync_all;
 pub mod sysfs;
 pub mod uevent;
 pub mod vt;
+pub mod writeback;
 
 mod cgroupfs_tests;
 mod debugfs_tests;
@@ -153,6 +154,7 @@ mod sysfs_e2e_tests;
 mod sysfs_tests;
 mod tests;
 mod uevent_e2e_tests;
+mod writeback_tests;
 #[cfg(feature = "cgroup")]
 pub use cgroupfs::CgroupFs;
 pub use devfs::{
@@ -180,7 +182,7 @@ pub use mqueuefs::{MqueueAttr, MqueueError, MqueueFs, MqueueNotification, Mqueue
 pub use overlayfs::{OverlayFs, OPAQUE_MARKER, WHITEOUT_PREFIX};
 pub use page_cache::{
     BlockMapping, CacheFolio, FileFolio, FileMapping, Filled, FolioRef, FolioSlice, PageCache,
-    PageKey, PAGE_SIZE,
+    PageKey, WritebackFolio, WritebackIter, PAGE_SIZE,
 };
 pub use pathwalk::{
     begin_path_mutation, begin_path_rename, rename_dentry_same_dir, Dentry, PathMutationGuard,
@@ -1786,6 +1788,26 @@ pub trait FileOps: Send + Sync {
 
     /// Commit file data and metadata (`data_only` models fdatasync).
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// `->fsync(file, start, end, datasync)` as `vfs_fsync_range` calls it:
+    /// commit bytes `start..=end` and the metadata needed to read them back.
+    /// `generic_write_sync` uses it for the bytes one `O_SYNC`/`O_DSYNC` or
+    /// `RWF_SYNC`/`RWF_DSYNC` write just wrote. The default commits the
+    /// whole file, which a wrapper that forwards only [`FileOps::fsync`]
+    /// therefore still gets right.
+    fn fsync_range<'a>(&'a self, _start: u64, _end: u64, data_only: bool) -> FsFuture<'a, ()> {
+        self.fsync(data_only)
+    }
+
+    /// `sync_file_range(2)` over bytes `start..=end`: with
+    /// [`writeback::SYNC_FILE_RANGE_WAIT_BEFORE`] wait for writeback of the
+    /// range, with [`writeback::SYNC_FILE_RANGE_WRITE`] start writeback of
+    /// its dirty pages, with [`writeback::SYNC_FILE_RANGE_WAIT_AFTER`] wait
+    /// again. No metadata is written and nothing is promised to be durable.
+    /// A file with no dirty page cache has nothing to do: the default.
+    fn sync_file_range<'a>(&'a self, _start: u64, _end: u64, _flags: u32) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 
@@ -3453,6 +3475,15 @@ pub trait FsInstance: Send + Sync + 'static {
     /// what Linux prints for one.
     fn show_options(&self) -> String {
         String::new()
+    }
+
+    /// The superblock's writeback context (`sb->s_bdi`), for a filesystem
+    /// that buffers writes in its page cache and lets the flusher write
+    /// them (`writeback::BackingDevInfo`). The superblock's shutdown
+    /// unregisters it after the final sync. `None` (the default) for a
+    /// filesystem that writes through.
+    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>> {
+        None
     }
 
     /// The mount source this filesystem names itself by, as Linux's

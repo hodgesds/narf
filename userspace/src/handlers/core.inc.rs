@@ -11271,10 +11271,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
                 ctx.set_return(errno_ret(EOPNOTSUPP)); // -EOPNOTSUPP
                 return;
             }
-            // What remains is honourable as-is: RWF_DSYNC / RWF_SYNC promise
-            // the write reaches stable storage before returning, which an
-            // in-memory coherent filesystem already satisfies, and RWF_HIPRI
-            // is a scheduling hint.
+            // What remains is honoured below: RWF_DSYNC / RWF_SYNC promise
+            // the write reaches stable storage before returning
+            // (`generic_write_sync`, in `killable_wait::write`), and
+            // RWF_HIPRI is a scheduling hint.
         }
     }
 
@@ -11369,7 +11369,11 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             };
             // `generic_perform_write`: killable, see `killable_wait::write`.
             // `killable_wait::write` also tells the file's cached pages.
-            match crate::killable_wait::write(&endpoint.ops, off, &mut payload) {
+            let sync = crate::killable_wait::WriteSync::of_description(
+                endpoint.description.status_flags(),
+            )
+            .with_rwf(if v2 { a.arg5 } else { 0 });
+            match crate::killable_wait::write(&endpoint.ops, off, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
                     ctx.set_return(errno_ret(EINTR));
@@ -15008,6 +15012,10 @@ pub fn wait_init() {
     // retired total then remains readable after every inherited task exits.
     crate::user_task::register_thread_exit_observer(crate::perf_event::on_thread_exit);
     crate::user_task::register_thread_exit_observer(task_tables_exit_observer);
+    // Writeback throttle: release the exiting thread's per-task throttle
+    // slot, so its dirty-page accounting does not linger for the next
+    // task to claim the slot (see `dirty_throttle::release_task_throttle`).
+    crate::user_task::register_thread_exit_observer(throttle_exit_observer);
     // PROCESS-scoped (last thread of the group only): hand the process
     // to its parent (wait4 reap + SIGCHLD + waker) or auto-release if
     // orphaned. Gated on `group_dead` so a multi-threaded exit_group
@@ -16613,6 +16621,13 @@ fn task_tables_exit_observer(_pid: u64, tid: u64) {
     // discard and never reached the surviving threads.
     orphanize_children_of(tid);
     release_task_tables(tid);
+}
+
+/// Exit observer for a thread: release its writeback throttle slot, so the
+/// next task to claim the slot starts with fresh accounting instead of the
+/// dead task's dirtied-page count and pause history.
+fn throttle_exit_observer(_pid: u64, tid: u64) {
+    narf_filesystem::writeback::dirty_throttle::release_task_throttle(tid);
 }
 
 /// Exit observer for the LAST thread of a group: release the group's shared

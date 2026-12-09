@@ -3554,6 +3554,13 @@ pub(crate) fn gen_meminfo() -> String {
     // SwapTotal from /proc/meminfo").
     let _ = writeln!(s, "SwapTotal:    {:>10} kB", 0);
     let _ = writeln!(s, "SwapFree:     {:>10} kB", 0);
+    // The filesystem page cache's dirty and in-flight pages
+    // (`NR_FILE_DIRTY`, `NR_WRITEBACK`).
+    let dirty = crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::FileDirty);
+    let under_writeback =
+        crate::writeback::node_page_state_snapshot(crate::writeback::NodeStat::Writeback);
+    let _ = writeln!(s, "Dirty:        {:>10} kB", dirty * 4);
+    let _ = writeln!(s, "Writeback:    {:>10} kB", under_writeback * 4);
     let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
     let _ = writeln!(s, "Slab:         {:>10} kB", m.slab_kb);
     let _ = writeln!(s, "SReclaimable: {:>10} kB", 0);

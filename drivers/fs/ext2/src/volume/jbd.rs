@@ -10,9 +10,13 @@
 //! ([`Ext2Volume::write_byte_range`]) goes into the running transaction
 //! instead of the device: whole filesystem blocks, the latest copy of each,
 //! which every read consults first. File data is written to the device
-//! directly, inside the operation that writes it, so it is on the device
-//! before the commit that references it (`data=ordered`). A freshly
-//! allocated block is zero-filled the same way: nothing references it in
+//! directly, never through the journal. `write(2)` only buffers it in the
+//! page cache, so an inode that had blocks allocated under buffered data
+//! goes on the transaction's ordered list, and the commit writes those
+//! inodes' dirty pages before anything else (`data=ordered`,
+//! `Ext2Volume::write_ordered_data`): the data is on the device before the
+//! commit that references its blocks. A freshly allocated block is
+//! zero-filled at once, straight to the device: nothing references it in
 //! the committed state, and its frees are held (below).
 //!
 //! An operation is a jbd2 handle: every mutation holds the volume's
@@ -341,6 +345,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if jbd.aborted.load(Ordering::Acquire) {
             return Err(FsError::Io(narf_block::BlockError::IOError));
         }
+        // `data=ordered`: the data under blocks this transaction allocated
+        // goes to the device first.
+        self.write_ordered_data().await;
         let mut journal = jbd.journal.lock().await;
         let blocks: Vec<(u64, Arc<[u8]>)> = jbd
             .running

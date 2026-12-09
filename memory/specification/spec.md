@@ -396,8 +396,17 @@ pub fn shrinkable_pages() -> usize;
 pub fn shrinkable_objects() -> usize;
 /// Allocation-free; returns a value in `0..=target_pages`.
 pub fn shrink_all(target_pages: usize) -> usize;
-/// Frame LRU first, then shrinkers for the remaining page deficit.
+/// Frame LRU first, then shrinkers for the remaining page deficit. A pass
+/// that frees less than its target calls `wake_flushers`: what it could not
+/// free of the page cache is dirty (Linux `shrink_inactive_list` →
+/// `wakeup_flusher_threads(WB_REASON_VMSCAN)`).
 pub fn try_to_free(target_pages: usize) -> usize;
+/// Install/run the dirty page-cache writeback wake without a filesystem
+/// dependency in this crate (`narf_filesystem::writeback` installs it). The
+/// hook runs on the reclaim path: allocation-free, never waits, and takes no
+/// lock reclaim's caller may hold.
+pub fn set_flusher_wake_hook(hook: fn());
+pub fn wake_flushers();
 /// Install/wake the per-node background reclaimer without a scheduler
 /// dependency in this crate.
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));

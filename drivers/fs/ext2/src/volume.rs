@@ -26,6 +26,7 @@ use core::task::{Context, Poll, Waker};
 use narf_block::{BlockDevice, BlockFeature, BlockOp, BlockRequest, LbaRange, QosHint};
 use narf_capabilities::{Cap, Read, Write};
 use narf_driver_runtime::DomainId;
+use narf_filesystem::writeback::{self, BackingDevInfo, InodeWritebackOps, WbInode, WbReason};
 use narf_filesystem::{
     BlockMapping, DirOps, FolioSlice, FsError, FsInstance, PageCache, PAGE_SIZE,
 };
@@ -320,6 +321,14 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// Linux's `bdev` inode mapping over `page_cache`. Device writes
     /// (`write_byte_range`) invalidate exactly the device pages they cover.
     bdev_mapping: BlockMapping,
+    /// The superblock's writeback context (Linux `sb->s_bdi`): the dirty
+    /// inode lists and the flusher that writes buffered file data.
+    bdi: Arc<BackingDevInfo>,
+    /// `data=ordered`: the inodes that had blocks allocated under buffered
+    /// data in the running transaction (jbd2's `t_inode_list`). Their dirty
+    /// pages are written before that transaction commits
+    /// ([`Self::write_ordered_data`]).
+    ordered: IrqSafeSpinLock<Vec<Weak<super::node::Ext2Node<B>>>>,
     /// The inode cache (Linux `fs/inode.c` icache): at most one live
     /// `Ext2Node` per on-disk inode, so every lookup, open, hard link and
     /// `FsInstance::root` of one inode shares one in-memory inode — and,
@@ -337,7 +346,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// `s_feature_ro_compat & RO_COMPAT_LARGE_FILE`, as on disk now. Set
     /// once, when the first inode past 2 GiB is written.
     large_file: core::sync::atomic::AtomicBool,
-    /// Source of node incarnations; see [`Self::new_file_mapping`].
+    /// Source of node incarnations; see [`Self::new_wb_inode`].
     incarnations: core::sync::atomic::AtomicU32,
     /// Serializes whole-inode read/modify/write sequences. Directory
     /// mutations rewrite inodes (parent, target) that have no node in hand,
@@ -890,6 +899,9 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
         let block_size = superblock.block_size() as usize;
         let page_cache = Arc::new(PageCache::new());
+        let dev = narf_filesystem::inode_id::alloc_anon_dev();
+        let bdi = BackingDevInfo::register(&alloc::format!("ext2-{dev}"));
+        page_cache.attach_bdi(&bdi);
         let volume = Arc::new_cyclic(|self_weak| Ext2Volume {
             device,
             superblock,
@@ -899,6 +911,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             io: IrqSafeSpinLock::new(io),
             page_cache: page_cache.clone(),
             bdev_mapping: BlockMapping::new(page_cache, 0),
+            bdi,
+            ordered: IrqSafeSpinLock::new(Vec::new()),
             icache: IrqSafeSpinLock::new(BTreeMap::new()),
             orphans: IrqSafeSpinLock::new(Vec::new()),
             orphans_state: IrqSafeSpinLock::new(orphan::Orphans::default()),
@@ -916,7 +930,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             errors_seen: core::sync::atomic::AtomicBool::new(false),
             dirty_marked: core::sync::atomic::AtomicBool::new(false),
             jbd: jbd_state.map(|(journal, inode)| jbd::Jbd::new(journal, inode, block_size)),
-            dev: narf_filesystem::inode_id::alloc_anon_dev(),
+            dev,
         });
         let root_inode = volume.read_inode(super::EXT2_ROOT_INO).await?;
         *volume.root_inode.lock() = Some(root_inode);
@@ -1695,20 +1709,47 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         node
     }
 
-    /// A fresh page-cache mapping for a new in-memory inode of `inode_no`.
-    /// The key carries a per-node incarnation in its high half, so the pages
-    /// of a node that outlived its on-disk inode (freed while still open)
-    /// can never be found through the node of a NEW inode that reuses the
-    /// number, and vice versa.
-    pub(crate) fn new_file_mapping(&self, inode_no: u32) -> narf_filesystem::FileMapping {
+    /// The writeback state of a new in-memory inode of `inode_no`, whose
+    /// node is `ops`; its page-cache mapping is built over it
+    /// (`FileMapping::with_host`). The mapping's key carries a per-node
+    /// incarnation in its high half, so the pages of a node that outlived
+    /// its on-disk inode (freed while still open) can never be found through
+    /// the node of a NEW inode that reuses the number, and vice versa.
+    pub(crate) fn new_wb_inode(
+        &self,
+        inode_no: u32,
+        ops: Weak<dyn InodeWritebackOps>,
+    ) -> Arc<WbInode> {
         let incarnation = self
             .incarnations
             .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        narf_filesystem::FileMapping::new(
+        WbInode::new(
+            &self.bdi,
             self.page_cache.clone(),
             0,
             (u64::from(incarnation) << 32) | u64::from(inode_no),
+            ops,
         )
+    }
+
+    /// `ext4_jbd2_inode_add_write`: `node`'s buffered data must be on the
+    /// device before the running transaction commits. The caller has the
+    /// node's queued flag ([`super::node::Ext2Node::queue_ordered`]).
+    pub(crate) fn ordered_add(&self, node: Weak<super::node::Ext2Node<B>>) {
+        self.ordered.lock().push(node);
+    }
+
+    /// `journal_submit_data_buffers` + `journal_finish_inode_data_buffers`:
+    /// write the dirty pages of every inode on the running transaction's
+    /// ordered list, so a committed block map never points at blocks whose
+    /// data is still only in memory. Called by the commit; the caller holds
+    /// `inode_update_lock`. A write error is recorded on the inode's mapping
+    /// and reported by its next `fsync` (ext4's default `data_err=ignore`).
+    pub(crate) async fn write_ordered_data(&self) {
+        let nodes = core::mem::take(&mut *self.ordered.lock());
+        for node in nodes.iter().filter_map(Weak::upgrade) {
+            node.write_ordered_data().await;
+        }
     }
 
     /// Whether a live node holds an inode whose last link is gone (Linux's
@@ -1762,23 +1803,19 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         self.device.flush_result().await.map_err(FsError::Io)
     }
 
-    /// `sync_filesystem`: dirty mmap pages belong to every live inode, not
-    /// just the inode used to obtain the syncfs descriptor. Never keep the
-    /// icache spinlock across I/O or nest the inode-update mutex.
+    /// `sync_filesystem`: start writeback of every dirty inode of the
+    /// superblock (`writeback_inodes_sb`), write and wait for all of them
+    /// (`sync_inodes_sb`), then `ext4_sync_fs`. A data write that failed is
+    /// reported here once, as Linux's `syncfs` reports `s_wb_err`.
     pub(crate) async fn sync_filesystem(&self) -> Result<(), FsError> {
         if self.is_read_only() {
             return Ok(());
         }
-        let nodes: Vec<_> = self
-            .icache
-            .lock()
-            .values()
-            .filter_map(Weak::upgrade)
-            .collect();
-        for node in nodes {
-            node.write_back_dirty(0, u64::MAX).await?;
-        }
-        self.sync_metadata().await
+        writeback::writeback_inodes_sb(&self.bdi, WbReason::Sync).await;
+        writeback::sync_inodes_sb(&self.bdi).await;
+        let written = self.bdi.check_errors();
+        self.sync_metadata().await?;
+        written
     }
 
     /// Take `inode_update_lock`, releasing any orphaned inodes first. Every
@@ -3186,6 +3223,10 @@ impl<B: BlockDevice + 'static> FsInstance for Ext2Volume<B> {
         self.is_read_only()
     }
 
+    fn bdi(&self) -> Option<Arc<BackingDevInfo>> {
+        Some(self.bdi.clone())
+    }
+
     /// `__ext4_remount`: `SB_RDONLY` turning on writes everything back and
     /// marks the filesystem clean; turning off runs the write gate again.
     fn reconfigure_sb_async<'a>(
@@ -3224,6 +3265,9 @@ impl<B: BlockDevice + 'static> Drop for Ext2Volume<B> {
     /// safe.
     fn drop(&mut self) {
         use core::sync::atomic::Ordering;
+        // `bdi_unregister`: no inode is left to write (each one on a
+        // writeback list holds its node, and through it this volume).
+        self.bdi.unregister();
         if self.read_only.load(Ordering::Acquire) || !self.dirty_marked.load(Ordering::Acquire) {
             return;
         }

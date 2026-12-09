@@ -20,11 +20,15 @@ use super::*;
 ///   if (!S_ISREG && !S_ISBLK && !S_ISDIR && !S_ISLNK) return -ESPIPE;
 /// ```
 ///
-/// NARF's filesystems are always coherent, so a valid range is a no-op
-/// success. Validating the arguments anyway is what separates "there was
-/// nothing to flush" from "you asked for something impossible": a caller
-/// passing a negative offset or an unknown flag has a bug, and silently
-/// returning 0 hides it behind an apparently successful flush.
+/// A valid range then goes to the file (`FileOps::sync_file_range`), which
+/// for a filesystem with buffered writes starts and/or waits for writeback
+/// of the range's dirty pages (`narf_filesystem::writeback::sync_file_range`)
+/// and for one that writes through has nothing to do. The range is
+/// inclusive, and `nbytes == 0` means "to the end of the file":
+///
+/// ```text
+///   if (nbytes == 0) endbyte = LLONG_MAX; else endbyte--;   /* inclusive */
+/// ```
 pub(crate) fn sys_sync_file_range(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd = args.arg0 as u32;
@@ -55,9 +59,21 @@ pub(crate) fn sys_sync_file_range(ctx: &mut dyn TrapContext) {
     // A pipe or socket has no page cache to write back.
     use narf_filesystem::FileType;
     match endpoint.ops.stat().mode.file_type {
-        FileType::File | FileType::Block | FileType::Dir | FileType::Symlink => {
-            ctx.set_return(SyscallReturn::ok(0))
+        FileType::File | FileType::Block | FileType::Dir | FileType::Symlink => {}
+        _ => {
+            ctx.set_return(errno_ret(ESPIPE));
+            return;
         }
-        _ => ctx.set_return(errno_ret(ESPIPE)),
+    }
+    let last = if nbytes == 0 {
+        i64::MAX as u64
+    } else {
+        endbyte - 1
+    };
+    match crate::killable_wait::sync_file_range(&endpoint.ops, offset, last, flags as u32) {
+        Ok(Some(Ok(()))) => ctx.set_return(SyscallReturn::ok(0)),
+        Ok(Some(Err(error))) => ctx.set_return(errno_ret(copy_fs_errno(error))),
+        Ok(None) => ctx.set_return(errno_ret(EIO)),
+        Err(crate::killable_wait::Killed) => ctx.set_return(errno_ret(EINTR)),
     }
 }

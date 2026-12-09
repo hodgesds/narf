@@ -1188,6 +1188,216 @@ kernel_test_in!(
     smoke_ext2_page_cache_reuses_1k_data_block
 );
 
+/// A `write(2)` that changes neither size nor block map still updates
+/// mtime and ctime, on disk as well as in `stat` — the in-place overwrite
+/// used to leave the on-disk times stale (Linux `file_modified`).
+fn smoke_ext2_write_updates_times_on_overwrite() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    // A real (2023) timestamp, far from both the wall clock and 0, so a
+    // stale time cannot pass as a fresh one.
+    const OLD: u32 = 1_700_000_000;
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    // Backdate the times on disk (and in the node's cache, via the write
+    // funnel) so the overwrite has something stale to move.
+    let mut inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode"),
+    };
+    inode.ctime = OLD;
+    inode.mtime = OLD;
+    if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
+        return TestResult::Fail("could not backdate the file inode");
+    }
+    if file.inode_attrs().mtime_ns != (OLD as u64) * 1_000_000_000 {
+        return TestResult::Fail("the backdated mtime did not reach the node");
+    }
+    // In-place overwrite: one byte at offset 0, no size or block change.
+    let t0 = Ext2Volume::<RamBlockDevice>::now_secs();
+    if !matches!(poll_once(file.write(0, b"X")), Some(Ok(1))) {
+        return TestResult::Fail("the overwrite failed");
+    }
+    let t1 = Ext2Volume::<RamBlockDevice>::now_secs();
+    if file.stat().size != 10 {
+        return TestResult::Fail("the overwrite changed the size");
+    }
+    let in_window = |secs: u32| secs >= t0.saturating_sub(1) && secs <= t1 + 1;
+    // Visible in stat at once...
+    let attrs = file.inode_attrs();
+    if !in_window((attrs.mtime_ns / 1_000_000_000) as u32)
+        || !in_window((attrs.ctime_ns / 1_000_000_000) as u32)
+    {
+        return TestResult::Fail("the overwrite did not move mtime and ctime to now");
+    }
+    // ...and on disk, not just in the cache.
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    if !in_window(inode.mtime) || !in_window(inode.ctime) {
+        return TestResult::Fail("the overwrite did not persist mtime and ctime");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_write_updates_times_on_overwrite
+);
+
+/// A `write(2)` that allocates on a non-journaled volume does not persist
+/// the inode synchronously: the on-disk size and block count stay stale
+/// until writeback, and a sync then persists them. (The times-only case
+/// above still persists at once.)
+fn smoke_ext2_allocating_write_defers_inode_to_writeback() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::FsInstance;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    if volume.journaling() {
+        return TestResult::Fail("the test image is journaled");
+    }
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let before = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode"),
+    };
+    if before.size != 10 {
+        return TestResult::Fail("the test file is not 10 bytes");
+    }
+    // Extend past EOF: a fresh page, so the write allocates blocks.
+    if !matches!(poll_once(file.write(8192, b"X")), Some(Ok(1))) {
+        return TestResult::Fail("the extending write failed");
+    }
+    // In stat at once...
+    if file.stat().size != 8193 {
+        return TestResult::Fail("the extending write did not grow the file");
+    }
+    // ...but not on disk: the inode write went through writeback.
+    let on_disk = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    if on_disk.size != 10 || on_disk.blocks != before.blocks {
+        return TestResult::Fail("the allocating write persisted the inode synchronously");
+    }
+    // A sync persists it through writeback.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        return TestResult::Fail("syncfs failed");
+    }
+    let after = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode after sync"),
+    };
+    if after.size != 8193 || after.blocks <= before.blocks {
+        return TestResult::Fail("sync did not persist the allocated inode");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext2_allocating_write_defers_inode_to_writeback
+);
+
+/// A store through a shared mapping updates mtime and ctime too (Linux
+/// `page_mkwrite` -> `file_update_time`): the fault moves the times in
+/// the cached inode at once, and a sync persists them to disk.
+fn smoke_ext2_mmap_store_updates_times() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{page_cache, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    const OLD: u32 = 1_700_000_000;
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"page cache"));
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("mount failed"),
+    };
+    let file = match poll_once(volume.root().lookup_async("data")) {
+        Some(Ok(f)) => f,
+        _ => return TestResult::Fail("lookup failed"),
+    };
+    let mut inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not read the file inode"),
+    };
+    inode.ctime = OLD;
+    inode.mtime = OLD;
+    if !matches!(poll_once(volume.write_inode(12, &inode)), Some(Ok(()))) {
+        return TestResult::Fail("could not backdate the file inode");
+    }
+    if file.inode_attrs().mtime_ns != (OLD as u64) * 1_000_000_000 {
+        return TestResult::Fail("the backdated mtime did not reach the node");
+    }
+    // Fault the first page in, as MAP_SHARED does: clean, so not writable.
+    let phys = match poll_once(file.mmap_fault_async(0)) {
+        Some(Ok(p)) => p,
+        _ => return TestResult::Fail("mmap fault failed"),
+    };
+    if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+        page_cache::release_mapped_folio(phys);
+        return TestResult::Fail("a clean mapped page is writable");
+    }
+    // The store: the write-protect fault, which dirties page and inode.
+    let t0 = Ext2Volume::<RamBlockDevice>::now_secs();
+    if !page_cache::mapped_folio_write_fault(phys) {
+        page_cache::release_mapped_folio(phys);
+        return TestResult::Fail("the store to a mapped page was not taken");
+    }
+    let t1 = Ext2Volume::<RamBlockDevice>::now_secs();
+    if page_cache::mapped_folio_write_enabled(phys) != Some(true) {
+        page_cache::release_mapped_folio(phys);
+        return TestResult::Fail("a dirty mapped page is not writable");
+    }
+    // Times moved in the cached inode at once — before any sync.
+    let attrs = file.inode_attrs();
+    let in_window = |secs: u32| secs >= t0.saturating_sub(1) && secs <= t1 + 1;
+    if !in_window((attrs.mtime_ns / 1_000_000_000) as u32)
+        || !in_window((attrs.ctime_ns / 1_000_000_000) as u32)
+    {
+        page_cache::release_mapped_folio(phys);
+        return TestResult::Fail("the mapped store did not move mtime and ctime");
+    }
+    // ...and a sync persists them to disk.
+    if !matches!(poll_once(file.syncfs()), Some(Ok(()))) {
+        page_cache::release_mapped_folio(phys);
+        return TestResult::Fail("syncfs failed");
+    }
+    page_cache::release_mapped_folio(phys);
+    let inode = match poll_once(volume.read_inode(12)) {
+        Some(Ok(i)) => i,
+        _ => return TestResult::Fail("could not re-read the file inode"),
+    };
+    if !in_window(inode.mtime) || !in_window(inode.ctime) {
+        return TestResult::Fail("the sync did not persist mtime and ctime");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext2_mmap_store_updates_times);
+
 /// A block device that counts reads and can hold every read at the device
 /// (`held`). Shared by the page-cache concurrency smokes below.
 pub(crate) struct GatedCountingBlock {

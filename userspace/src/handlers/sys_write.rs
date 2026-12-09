@@ -333,7 +333,10 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             // `generic_perform_write`: a fatal signal ends the wait; the
             // write lands whole without this task.
             // `killable_wait::write` also tells the file's cached pages.
-            match crate::killable_wait::write(&endpoint.ops, offset, &mut payload) {
+            let sync = crate::killable_wait::WriteSync::of_description(
+                endpoint.description.status_flags(),
+            );
+            match crate::killable_wait::write(&endpoint.ops, offset, &mut payload, sync) {
                 Ok(outcome) => outcome.unwrap_or(Err(narf_filesystem::FsError::WouldBlock)),
                 Err(crate::killable_wait::Killed) => {
                     ctx.set_return(errno_ret(EINTR));
