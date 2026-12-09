@@ -65,7 +65,14 @@
 //! is initialised, in [`register_driver`]) and `amd_pstate_update_limits`
 //! (a changed ranking, in [`update_limits`], which the ACPI processor
 //! highest-perf-changed notification runs). This module makes none of
-//! those calls.
+//! those calls yet: the scheduler API (`narf_scheduler::
+//! sched_set_itmt_core_prio(prio: i32, cpu: u32)` and
+//! `sched_set_itmt_support()`) does not exist on this branch's base
+//! (main `62bfa6c7`); it is introduced by `claude/sched-idle-core-prefcore`.
+//! The calls land at the three `ITMT:` points once that API is on main.
+//! A ranking change needs no separate update call: re-setting the prio is
+//! the update, the scheduler reading priorities on demand at the next
+//! balance pass.
 //!
 //! Not here: passive and guided modes and the `amd_pstate/status` switch,
 //! the shared-memory (`_CPC` PCC) backend, dynamic EPP and the platform
@@ -522,7 +529,8 @@ fn cpu_init_locked(cpu: u32, p: InitParams) -> Result<CpuData, CpuFreqError> {
     // amd_pstate_init_prefcore.
     HW_PREFCORE[cpu as usize].store(p.prefcore, Ordering::Release);
     // ITMT: sched_set_itmt_core_prio(prefcore_ranking(cpu), cpu) goes here,
-    // when `p.prefcore`.
+    // when `p.prefcore` — once `narf_scheduler` gains it
+    // (`claude/sched-idle-core-prefcore`; not on this branch's base).
 
     // amd_pstate_init_freq.
     let perf = d.perf;
@@ -667,7 +675,9 @@ pub fn register_driver() -> Result<usize, CpuFreqError> {
     // name or path, so a second register is harmless.
     register_system_pm();
     register_processor_notify();
-    // ITMT: sched_set_itmt_support() goes here, when `prefcore`.
+    // ITMT: sched_set_itmt_support() goes here, when `prefcore` — once
+    // `narf_scheduler` gains it (`claude/sched-idle-core-prefcore`; not
+    // on this branch's base).
     if let Some(d) = online_cpus().find_map(snapshot) {
         let line = alloc::format!(
             "CPU: amd-pstate-epp, {policies} policies, perf {}..{} (nom {}), {}, EPP {:#04x}, prefcore {}",
@@ -893,8 +903,11 @@ pub fn update_limits(cpu: u32) -> Result<Option<(u8, u8)>, CpuFreqError> {
     // highest-perf field in step, so the scheduler's ranking source and
     // this one cannot diverge.
     crate::cpufreq_extra::note_highest_perf(cpu as usize, cur);
-    // ITMT: when `cur < u8::MAX`, sched_set_itmt_core_prio(cur, cpu) and
-    // sched_update_asym_prefer_cpu(cpu, prev, cur) go here.
+    // ITMT: when `cur < u8::MAX`, sched_set_itmt_core_prio(cur, cpu) goes
+    // here — re-setting the prio is the update (the scheduler reads
+    // priorities on demand at the next balance pass; there is no
+    // `sched_update_asym_prefer_cpu`). Once `narf_scheduler` gains it
+    // (`claude/sched-idle-core-prefcore`; not on this branch's base).
     Ok(Some((prev, cur)))
 }
 

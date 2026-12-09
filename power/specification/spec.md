@@ -363,7 +363,8 @@ sysfs readers never read MSRs):
 always runs autonomous EPP selection, so `scaling_driver` reads
 `amd-pstate-epp`) and `prefcore` (`amd_detect_prefcore`: two online CPUs with
 different CAP1 highest perf; the ranking is `amd_pstate::prefcore_ranking`,
-and the scheduler does not use it yet),
+and the scheduler uses it as the core priority — see **Preferred cores and
+the scheduler** below),
 and per policy `amd_pstate_{max_freq,lowest_nonlinear_freq,highest_perf}`
 plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
 `amd_pstate_highest_perf` follows `amd_get_effective_highest_perf`: the
@@ -591,17 +592,26 @@ policy does.
   held across the MSR write on the policy's CPU; policies never wait on
   each other, and no global lock is on the request path. The ranking and
   `hw_prefcore` are atomics.
-- **Preferred cores and the scheduler.** The driver records the ranking
-  and re-reads it in `update_limits` (`amd_pstate_update_limits`), which
-  the ACPI processor highest-perf-changed notification (0x85,
-  `acpi_processor_notify` → `cpufreq_update_limits`) runs for the notified
-  processor's CPU; a ranking change also updates the recorded CAP1, so
-  detection and the numerator read the new value.
-  `register_processor_notify` installs the handler on
-  every processor object. The driver makes no scheduler call. The three
-  places where Linux calls
-  `sched_set_itmt_core_prio` / `sched_set_itmt_support` /
-  `sched_update_asym_prefer_cpu` are marked `ITMT:` in the source.
+- **Preferred cores and the scheduler.** The driver hands the ranking to
+  the scheduler at the three places Linux does, marked `ITMT:` in the
+  source: `cpu_init_locked` (`amd_pstate_init_prefcore`) passes each CPU's
+  ranking to `narf_scheduler::sched_set_itmt_core_prio` when the part has
+  preferred cores; `register_driver` (`amd_pstate_register_driver`) calls
+  `narf_scheduler::sched_set_itmt_support()` once every CPU is
+  initialised; `update_limits` (`amd_pstate_update_limits`) re-sets the
+  prio when the ranking changes. The scheduler's asym packing then keeps a
+  task on the best ranked idle core. The ranking is re-read in
+  `update_limits`, which the ACPI processor highest-perf-changed
+  notification (0x85, `acpi_processor_notify` → `cpufreq_update_limits`)
+  runs for the notified processor's CPU; a ranking change also updates the
+  recorded CAP1, so detection and the numerator read the new value.
+  `register_processor_notify` installs the handler on every processor
+  object. The scheduler calls land once the ITMT API
+  (`sched_set_itmt_core_prio(prio: i32, cpu: u32)`,
+  `sched_set_itmt_support()`, from `claude/sched-idle-core-prefcore`) is on
+  main; there is no separate update call — re-setting the prio is the
+  update, the scheduler reading priorities on demand at the next balance
+  pass.
 - **Not ported:** passive and guided modes and the `amd_pstate/status`
   switch, the shared-memory backend, dynamic EPP and the platform profile,
   `MSR_AMD_CPPC_REQ2` floor performance, a `cpufreq.default_governor`
