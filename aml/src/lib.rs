@@ -56,6 +56,7 @@ use narf_acpi::AcpiError;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
+pub mod acpi_scan;
 pub mod buttons;
 pub mod ec;
 pub mod ec_events;

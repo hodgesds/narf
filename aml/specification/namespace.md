@@ -119,6 +119,17 @@ is reported exactly once). Loads are serialized; new `_Lxx`/`_Exx` methods
 get GPE handlers afterwards. `parse_namespace` marks every table unloaded
 before it rebuilds, and installed tables stay installed.
 
+`acpi_scan::acpi_bus_scan()` enumerates the namespace once into the
+`struct acpi_device` list Linux's `acpi_bus_scan` + `acpi_bus_scan_fixed`
+build: the same depth-first order (predefined root children first), `_DEP`
+postponement, power resources added when first referenced, `LNX*` pseudo
+IDs, names `<first ID>:%02x` and parents. Each `AcpiDevice` records `_HID`
+/ `_CID` / `_CLS` IDs, `_ADR`, `_UID`, `_STA` and status, `_STR`, `_SUN`,
+`_HRV`, `_EJ0`, power manageability and resources, and the `_SEG` / `_BBN`
+of a PCI root. It runs AML with no lock held; `scanned()`, `device_name()`,
+`find_child_device()` (glue.c scoring) and `pci_root()` read the record and
+never run AML.
+
 ## 4. Invariants
 
 Namespace loading does not run `_INI` or deferred table statements. The HID
