@@ -148,6 +148,16 @@ const TX_RETRY_MAX: u32 = 100;
 /// TCP retransmit that collapses the connection's congestion window.
 #[cfg(feature = "builtin")]
 const TX_BACKOFF_NS: u64 = 50_000;
+/// Hardware offloads mlx4 advertises to the stack: IP + L4 TX checksum
+/// (the HCA completes a CHECKSUM_PARTIAL pseudo-header sum) and RX
+/// checksum verification. TSO and VLAN insertion are not implemented yet.
+#[cfg(feature = "builtin")]
+const MLX4_OFFLOADS: narf_net::OffloadCapabilities = narf_net::OffloadCapabilities {
+    tx_checksum: true,
+    rx_checksum: true,
+    max_tso_bytes: 0,
+    vlan_insert: false,
+};
 /// Default Ethernet MTU.
 const DEFAULT_MTU: u32 = 1500;
 /// Wire MTU programmed into SET_PORT (MTU + L2 header + VLAN + FCS).
@@ -1252,7 +1262,10 @@ impl Mlx4Eth {
 
     /// Transmit one frame: copy into a staging slot, post a send WQE,
     /// ring the send doorbell.
-    pub fn transmit(&self, frame: &[u8]) -> Result<(), Mlx4Error> {
+    /// Post one frame to the send queue. `csum` requests hardware IP + L4
+    /// checksum offload: the stack hands a pseudo-header-partial L4 checksum
+    /// (CHECKSUM_PARTIAL) and the HCA completes it, matching Linux mlx4_en.
+    pub fn transmit(&self, frame: &[u8], csum: bool) -> Result<(), Mlx4Error> {
         let _busy = Busy::enter(&self.tx_busy).ok_or(Mlx4Error::TxSlotsExhausted)?;
         if frame.len() > TX_SLOT_LEN {
             return Err(Mlx4Error::FrameTooLarge);
@@ -1284,7 +1297,7 @@ impl Mlx4Eth {
         unsafe {
             core::ptr::copy_nonoverlapping(frame.as_ptr(), slot_cpu, frame.len());
         }
-        let wqe = wqe::build_tx_wqe(own, false, slot_va, data_lkey, frame.len() as u32);
+        let wqe = wqe::build_tx_wqe(own, csum, slot_va, data_lkey, frame.len() as u32);
         // Linux mlx4_en_build_dma_wqe publishes address and key before the
         // scatter byte count. Publish the control ownership word last.
         // SAFETY: TX holds exclusive publication rights to this coherent TXBB.
@@ -1638,6 +1651,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_bus::BusAddr::Mmio(_) => alloc::string::String::new(),
     };
     narf_net::iface::set_driver_info(&name, "mlx4", None, bus_info);
+    // Advertise HW IP + L4 checksum offload so the stack hands partial-csum
+    // frames for the HCA to complete, instead of computing full checksums in
+    // software (whose TX path cost retransmits and capped upload throughput).
+    narf_net::iface::set_offloads(&name, MLX4_OFFLOADS);
     dev.ifname.set(name.clone());
     narf_net::iface::install_rx_drain(mlx4_rx_pump_step);
     let _ = narf_net::iface::set_software_gro(&name, true);
@@ -1720,9 +1737,10 @@ async fn mlx4_tx_pump(device: Arc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING
         if frame.len() as usize > TX_SLOT_LEN {
             continue;
         }
+        let csum = frame.tx_meta().csum_l4.is_some();
         let mut tries = 0u32;
         loop {
-            match device.transmit(frame.payload()) {
+            match device.transmit(frame.payload(), csum) {
                 Ok(()) => break,
                 Err(Mlx4Error::TxSlotsExhausted) => {
                     // The send queue is full. Drain completions here so we
@@ -1761,9 +1779,9 @@ pub fn mlx4_rx_pump_step() -> bool {
 
 /// Stack `SendCtxFn`: transmit through the cookie's controller.
 #[cfg(feature = "builtin")]
-fn mlx4_send_frame(cookie: u64, frame: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
+fn mlx4_send_frame(cookie: u64, frame: &[u8], meta: narf_net::TxMeta) -> Result<(), ()> {
     let ctrl = controller(usize::try_from(cookie).map_err(|_| ())?).ok_or(())?;
-    ctrl.transmit(frame).map_err(|_| ())
+    ctrl.transmit(frame, meta.csum_l4.is_some()).map_err(|_| ())
 }
 
 /// Register the driver against the ConnectX-3 device ids.
