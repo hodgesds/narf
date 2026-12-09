@@ -1311,6 +1311,17 @@ also consult upstream Linux GPL sources.
   - **Lifecycle:** `dispatch_after_address` registers the device after
     its device descriptor read; `release_slot` and controller recovery
     remove it, and removal runs usbfs's `usbdev_remove`.
+- `usb_devices_debugfs::devices_text() -> String` is
+  `/sys/kernel/debug/usb/devices` (0444, `usb_debugfs_init`; Linux
+  drivers/usb/core/devices.c `usb_device_dump`): per bus the root hub, then
+  its tree depth-first in port order, each device's `T:`/`B:`/`D:`/`P:`/
+  `S:`/`C:`/`A:`/`I:`/`E:` lines from `UsbDev`'s descriptors as
+  `usb_parse_configuration` and `usb_parse_endpoint` store them (duplicates
+  dropped, bInterval / low-speed bulk / maxpacket fix-ups, the
+  LINEAR_{U,}FRAME_INTR_BINTERVAL quirks), the active configuration and
+  altsettings, the interface claims as `Driver=` and a bound hub's port
+  count as `MxCh`. `B:` is always 0/800 us: xhci-hcd claims no periodic
+  bandwidth. LINUX-GAP: ENDPOINT_IGNORE drops nothing (as above).
 - `usb_sysfs` publishes the Linux topology under the xHCI's PCI
   kobject:
   - **Root hubs (`usbN`):** published at Stage::Late, so empty buses

@@ -52,6 +52,7 @@ pub mod uhci;
 pub mod usb_authorization;
 #[cfg(feature = "kernel-test")]
 mod usb_authorization_tests;
+pub mod usb_devices_debugfs;
 pub mod usb_intf;
 pub mod usb_port;
 #[cfg(feature = "kernel-test")]
@@ -104,6 +105,9 @@ pub fn register_initcalls() {
     // it only publishes a kernel-resident adapter, and must be in place
     // before the module loader can run any module init.
     class_registry::install_module_host();
+    // /sys/kernel/debug/usb/devices (usb_debugfs_init): reads the live
+    // device records, so creating it before any controller probes is fine.
+    usb_devices_debugfs::init();
     // Install devfs hooks so /dev/ttyUSB<N> nodes resolve.
     // Linux ref: `drivers/usb/serial/usb-serial.c:usb_serial_register_drivers`.
     // /sys/devices/.../usbN for every root hub, once the controllers have
