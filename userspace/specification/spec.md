@@ -1065,6 +1065,11 @@ has taken what it wanted and when it leaves on a signal or timeout; the
 next sleeper is woken only if data or room is still there. Poll, epoll and
 the re-executing waits (`recv`, `recvmsg`, `accept`, `connect`) keep their
 keyed, non-exclusive registrations and are woken by every event.
+A stream or datagram ring's send also woke the reader through the legacy
+I/O-waiter registry; it now does so only while a task is parked on that
+registry (`handlers::io_waiters_registered`). A task that registers later
+re-checks its descriptors after registering, under the lock the sender
+published under, so it cannot miss the data.
 Native `read(2)`, `write(2)`, `readv(2)`, and `writev(2)` resolve the
 descriptor and required access mode before user-range or iovec import,
 including zero-length operations. Scalar buffers and every imported iovec are

@@ -233,11 +233,32 @@ static IO_WAKERS: [narf_lib::sync::IrqSafeSpinLock<Option<WakerShard>>; WAKE_SHA
 
 pub fn io_waker_init() {
     for shard in IO_WAKERS.iter() {
-        *shard.lock() = Some(WakerShard {
+        let mut g = shard.lock();
+        if let Some(old) = g.as_ref() {
+            IO_WAITERS_REGISTERED.fetch_sub(old.wakers.len(), core::sync::atomic::Ordering::SeqCst);
+        }
+        *g = Some(WakerShard {
             wakers: alloc::collections::BTreeMap::new(),
             pending: alloc::collections::BTreeSet::new(),
         });
     }
+}
+
+/// How many wakers the I/O waiter registry holds, over all shards. Changed
+/// under the shard lock that changes the map.
+static IO_WAITERS_REGISTERED: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any task is parked on the I/O waiter registry.
+///
+/// A provider whose waiters sleep on its own readiness cell uses this to
+/// skip the registry wake when nobody is parked there. Read it after the
+/// state change has been published under the provider's lock: a task that
+/// registers afterwards re-checks its descriptors under that same lock
+/// (`poll::installed_poll_files_ready`, `epoll_fd_has_ready`) and sees the
+/// change, and one that registered before is counted here.
+pub(crate) fn io_waiters_registered() -> bool {
+    IO_WAITERS_REGISTERED.load(core::sync::atomic::Ordering::SeqCst) != 0
 }
 
 // ── Targeted-wake ownership: TCB id → owning task ───────────────────
@@ -394,7 +415,9 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
             // A targeted wake raced us and was latched — consume it, do not park.
             return true;
         }
-        s.wakers.insert(task_id, waker);
+        if s.wakers.insert(task_id, waker).is_none() {
+            IO_WAITERS_REGISTERED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
     }
     false
 }
@@ -405,7 +428,9 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
 pub fn drop_io_waiter(task_id: u64) {
     let mut g = IO_WAKERS[io_waker_shard(task_id)].lock();
     if let Some(s) = g.as_mut() {
-        s.wakers.remove(&task_id);
+        if s.wakers.remove(&task_id).is_some() {
+            IO_WAITERS_REGISTERED.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        }
         s.pending.remove(&task_id);
     }
 }
@@ -506,7 +531,10 @@ pub(crate) fn wake_io_owner(owner: u64) {
         let mut g = IO_WAKERS[io_waker_shard(owner)].lock();
         if let Some(s) = g.as_mut() {
             match s.wakers.remove(&owner) {
-                w @ Some(_) => w,
+                w @ Some(_) => {
+                    IO_WAITERS_REGISTERED.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+                    w
+                }
                 None => {
                     // Owner not parked yet (still between its readiness check and
                     // `register_io_waiter`, or simply running): LATCH the wake so
@@ -542,7 +570,9 @@ fn wake_all_io_waiters() {
     for shard in IO_WAKERS.iter() {
         let mut g = shard.lock();
         if let Some(s) = g.as_mut() {
-            wakers.extend(core::mem::take(&mut s.wakers));
+            let taken = core::mem::take(&mut s.wakers);
+            IO_WAITERS_REGISTERED.fetch_sub(taken.len(), core::sync::atomic::Ordering::SeqCst);
+            wakers.extend(taken);
         }
     }
     for (task_id, w) in wakers {

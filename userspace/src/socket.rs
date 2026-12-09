@@ -12885,6 +12885,14 @@ impl RingBuf {
     /// owner being right.
     #[inline]
     fn wake_reader(&self) {
+        // The ring's readiness cell has already woken whoever sleeps on it.
+        // This second wake is for tasks parked on the I/O waiter registry
+        // instead. When none is registered there is nobody to wake: a task
+        // that registers from now on re-checks its descriptors afterwards
+        // and finds this data (see `io_waiters_registered`).
+        if !crate::handlers::io_waiters_registered() {
+            return;
+        }
         let owner = self.owner();
         if owner != 0 {
             narf_net::readiness::bump_generation();
@@ -14669,6 +14677,63 @@ fn smoke_unix_stream_relay_follows_the_level() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_unix_stream_relay_follows_the_level
+);
+
+/// A send takes the I/O-waiter registry's wake path only when a task is
+/// parked there. With none registered it must not even latch a wake for the
+/// ring's reader; with one registered the directed wake still latches.
+fn smoke_unix_send_skips_registry_wake_without_waiters() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    const READER: u64 = 0x5c6f_0001;
+    const BYSTANDER: u64 = 0x5c6f_0002;
+
+    crate::handlers::io_waker_init();
+    narf_net::readiness::set_hook(crate::handlers::wake_io_waiters);
+    let wakes = Arc::new(AtomicU32::new(0));
+    let tx = Arc::new(RingBuf::new());
+    tx.set_owner(READER);
+    let sender = SocketFile::new(AF_UNIX, SOCK_STREAM);
+    *sender.state.lock() = SocketState::UnixConnected {
+        tx: tx.clone(),
+        rx: Arc::new(RingBuf::new()),
+        local_addr: None,
+    };
+    let result = (|| {
+        if crate::handlers::io_waiters_registered() {
+            return Err("the registry reported a waiter after its reset");
+        }
+        if !matches!(sender.unix_sendmsg(b"x", Vec::new(), None), Ok(1)) {
+            return Err("stream send failed");
+        }
+        if crate::handlers::register_io_waiter(READER, counting_waker(&wakes)) {
+            return Err("a send with nobody parked on the registry took its wake path");
+        }
+        crate::handlers::drop_io_waiter(READER);
+        if crate::handlers::io_waiters_registered() {
+            return Err("dropping the only waiter left the registry counted as occupied");
+        }
+
+        crate::handlers::register_io_waiter(BYSTANDER, counting_waker(&wakes));
+        if !crate::handlers::io_waiters_registered() {
+            return Err("a registered waiter was not counted");
+        }
+        if !matches!(sender.unix_sendmsg(b"y", Vec::new(), None), Ok(1))
+            || !crate::handlers::register_io_waiter(READER, counting_waker(&wakes))
+        {
+            return Err("with a task parked on the registry the directed wake must latch");
+        }
+        Ok(())
+    })();
+    crate::handlers::drop_io_waiter(READER);
+    crate::handlers::drop_io_waiter(BYSTANDER);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(message) => TestResult::Fail(message),
+    }
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_unix_send_skips_registry_wake_without_waiters
 );
 
 fn smoke_unix_stream_blocking_wakes_preserve_observers_and_close() -> TestResult {
