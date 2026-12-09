@@ -56,6 +56,18 @@ impl EventFd {
         })
     }
 
+    /// The value of an eventfd write: exactly eight bytes, as Linux
+    /// `eventfd_write` requires (`count != sizeof(ucnt)` is `-EINVAL`).
+    fn write_value(buf: &[u8]) -> Option<u64> {
+        Some(u64::from_le_bytes(buf.try_into().ok()?))
+    }
+
+    /// Linux `ULLONG_MAX - ctx->count > ucnt`: the counter never passes
+    /// `ULLONG_MAX - 1`.
+    fn fits(count: u64, add: u64) -> bool {
+        u64::MAX - count > add
+    }
+
     /// `wake_up_locked_poll(&ctx->wqh, event)`: after a counter change, wake
     /// the waiters for `event` (POLL_IN after a write, POLL_OUT after a read)
     /// if the counter now satisfies it. Every write wakes, readable already or
@@ -123,8 +135,8 @@ impl FileOps for EventFd {
             }
             (cur, cur >= u64::MAX - 1)
         };
-        // A read does not create a new writable edge unless the counter
-        // was saturated; that false→true transition is handled by `set`.
+        // Linux `wake_up_locked_poll(&ctx->wqh, EPOLLOUT)`: every read wakes
+        // the tasks waiting to write, whose values may fit now.
         self.sync_readiness(POLL_OUT, false);
         buf[..8].copy_from_slice(&v.to_le_bytes());
         Ok(8)
@@ -134,53 +146,65 @@ impl FileOps for EventFd {
         Box::pin(async move { self.write_now(buf) })
     }
 
+    /// Linux `eventfd_write` (fs/eventfd.c): the count must be exactly
+    /// eight bytes, `ULLONG_MAX` is refused, and a value that would take the
+    /// counter past `ULLONG_MAX - 1` does not fit yet. That last case is
+    /// `WouldBlock`: `EAGAIN` for `O_NONBLOCK`, otherwise the caller waits
+    /// (see [`FileOps::arm_write_now`]) until a read makes room.
     fn write_now(&self, buf: &[u8]) -> Result<usize, FsError> {
-        if buf.len() < 8 {
+        let Some(add) = Self::write_value(buf) else {
             return Err(FsError::InvalidPath);
-        }
-        let mut bytes = [0u8; 8];
-        bytes.copy_from_slice(&buf[..8]);
-        let add = u64::from_le_bytes(bytes);
+        };
         // u64::MAX is the eventfd "overflow" sentinel; reject.
         if add == u64::MAX {
             return Err(FsError::InvalidPath);
         }
         let mut cur = self.counter.load(Ordering::Acquire);
         loop {
-            let Some(next) = cur.checked_add(add) else {
-                return Err(FsError::InvalidPath);
-            };
-            if next == u64::MAX {
-                return Err(FsError::InvalidPath);
+            if !Self::fits(cur, add) {
+                return Err(FsError::WouldBlock);
             }
-            match self
-                .counter
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-            {
+            match self.counter.compare_exchange_weak(
+                cur,
+                cur + add,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => break,
                 Err(observed) => cur = observed,
             }
         }
-        // Wake tasks parked in poll/epoll on THIS eventfd via its durable
-        // readiness cell — a TARGETED wake of just this fd's waiters.
-        // `sync_readiness` sets POLL_IN and fires the cell's wait-queue, which
-        // wakes every poll/epoll waiter armed on it (both arm the cell:
-        // poll via `arm_readiness_cells`, epoll via `arm_readiness_persistent`),
-        // including a glib `g_poll`/ppoll worker on its wakeup eventfd. The
-        // former `narf_net::readiness::notify(0)` here was a wake-ALL broadcast
-        // (an eventfd carries no TCB owner key) kept "belt-and-suspenders"
-        // during the durable-readiness migration — but glib clients write
-        // their wakeup eventfd thousands of times/sec, so each write woke
-        // EVERY parked io-waiter system-wide (a thundering herd: unrelated
-        // system daemons observed woken 60k+ times, an IPI/HLT storm that
-        // starves the actual producer). The cell wake above is the correct
-        // targeted path now that poll+epoll both arm cells, so the broadcast
-        // is dropped.
-        // A write to an already-readable counter is a same-level event and
-        // needs an explicit notify. Empty→readable is a rising edge already
-        // woken exactly once by `set`.
+        // Wake the tasks waiting on THIS eventfd for input, readable already
+        // or not: Linux `wake_up_locked_poll(&ctx->wqh, EPOLLIN)` runs on
+        // every write, so an EPOLLET consumer sees each one. The wake is
+        // targeted at this counter's own queue; nothing else in the system
+        // is woken.
         self.sync_readiness(POLL_IN, cur != 0);
         Ok(8)
+    }
+
+    /// Linux `wait_event_interruptible_locked_irq(ctx->wqh, ULLONG_MAX -
+    /// ctx->count > ucnt)`: sleep until this value fits. The condition is
+    /// the writer's own, not `POLL_OUT`: a counter far below its limit is
+    /// writable for poll and still has no room for a large enough value.
+    /// Every read wakes the queue for `POLL_OUT`.
+    fn arm_write_now(
+        &self,
+        id: u64,
+        buf: &[u8],
+        waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        let Some(add) = Self::write_value(buf).filter(|add| *add != u64::MAX) else {
+            // Not a value this counter takes: let the retry report it.
+            return Some(core::task::Poll::Ready(POLL_OUT));
+        };
+        Some(self.wait.arm(id, POLL_OUT, waker, || {
+            if Self::fits(self.counter.load(Ordering::Acquire), add) {
+                POLL_OUT
+            } else {
+                0
+            }
+        }))
     }
 
     fn stat(&self) -> Stat {

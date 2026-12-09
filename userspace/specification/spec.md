@@ -1082,7 +1082,18 @@ in a heap buffer.
 buffer on the handler's stack: no staging allocation and no boxed future.
 The results are those of the generic path; the file position is not used
 and stays where it was (Linux `eventfd_read` / `eventfd_write` leave
-`f_pos` alone). A call that would have to wait takes the generic path.
+`f_pos` alone). An empty request reaches the entry as well, since
+`vfs_read` / `vfs_write` have no zero-count shortcut. A call that has to
+wait parks and is issued again: a read until the object is readable, a
+write until the object says the request can go through
+(`FileOps::arm_write_now`).
+An eventfd follows Linux `eventfd_read` / `eventfd_write`: a write whose
+count is not exactly eight bytes, or whose value is `ULLONG_MAX`, is
+`EINVAL`; a read of under eight bytes is `EINVAL`; a write that would take
+the counter past `ULLONG_MAX - 1` is `EAGAIN` under `O_NONBLOCK` and
+otherwise sleeps until reads have made room for that value. With
+`EFD_SEMAPHORE` a read takes one and returns 1. Every write wakes the
+readers and every read wakes the writers.
 Native `read(2)`, `write(2)`, `readv(2)`, and `writev(2)` resolve the
 descriptor and required access mode before user-range or iovec import,
 including zero-length operations. Scalar buffers and every imported iovec are

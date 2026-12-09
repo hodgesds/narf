@@ -836,6 +836,7 @@ pub trait FileOps {
     fn sync_io(&self) -> bool;                                    // default false
     fn read_now(&self, buf: &mut [u8]) -> Result<usize, FsError>; // only when sync_io()
     fn write_now(&self, buf: &[u8]) -> Result<usize, FsError>;    // only when sync_io()
+    fn arm_write_now(&self, id: u64, buf: &[u8], waker: &Waker) -> Option<Poll<u32>>; // default None
     fn ioctl_user(&self, cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> FsFuture<'_, u64>;
     fn has_flush(&self) -> bool;
     fn anon_name(&self) -> Option<&'static str>; // anon_inodefs name, e.g. "[eventfd]"
@@ -1231,6 +1232,13 @@ around file data: no position, no size limit, no inode flags, no change
 notification. `WouldBlock` from either call means the caller has to wait,
 and it then waits as it does for `read` / `write`. `read` and `write`
 remain the entry for every other caller and must give the same result.
+A caller that has to wait for `write_now` queues itself with
+`arm_write_now(id, buf, waker)`: `Ready` means try again, `Pending` means
+it is queued until `disarm_readiness(id)`. `None`, the default, means
+waiting for `POLL_OUT` is equivalent. The eventfd overrides it, because a
+counter below its limit is writable for poll while a large enough value
+still does not fit (Linux `eventfd_write` sleeps on
+`ULLONG_MAX - count > ucnt`, and every read wakes it).
 The eventfd is the one implementor.
 
 `FileOps::anon_name()` names an `anon_inodefs` file as Linux's

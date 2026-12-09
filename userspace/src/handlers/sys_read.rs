@@ -223,7 +223,9 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
         return;
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
-    if count == 0 {
+    // An object with a synchronous entry sees an empty request too, as
+    // `f_op->read` does (`eventfd_read`: under eight bytes is -EINVAL).
+    if count == 0 && !endpoint.ops.sync_io() {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -241,7 +243,7 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
     // An object with a synchronous entry — an eventfd counter — is read into
     // a buffer on this stack: no staging `Vec`, no boxed future. Linux
     // `eventfd_read` (fs/eventfd.c) is the same straight call. A read that
-    // has to wait takes the path below, which parks.
+    // has to wait sleeps until the object is readable and is issued again.
     if endpoint.ops.sync_io() {
         let mut small = [0u8; narf_filesystem::SYNC_IO_MAX];
         let want = core::cmp::min(count, small.len());
@@ -254,19 +256,19 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
                 } else {
                     ctx.set_return(SyscallReturn::ok(read as u64));
                 }
-                return;
             }
-            Err(narf_filesystem::FsError::WouldBlock)
-                if !endpoint.read_options().nonblocking => {}
             Err(narf_filesystem::FsError::WouldBlock) => {
-                ctx.set_return(errno_ret(EAGAIN));
-                return;
+                if endpoint.read_options().nonblocking {
+                    ctx.set_return(errno_ret(EAGAIN));
+                } else if has_interrupting_signal(task) {
+                    ctx.set_return(errno_ret(EINTR));
+                } else if !park_blocking_read(ctx, endpoint.ops.as_ref()) {
+                    ctx.set_return(SyscallReturn::ok(0));
+                }
             }
-            Err(error) => {
-                ctx.set_return(errno_ret(copy_fs_errno(error)));
-                return;
-            }
+            Err(error) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         }
+        return;
     }
 
     // AF_PACKET's read path can return protocol-specific errnos such as a

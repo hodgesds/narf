@@ -1346,3 +1346,154 @@ kernel_test_in!(
     "syscall_abi",
     smoke_abi_fdio2_eventfd_small_io_does_not_allocate
 );
+
+// ── eventfd — Linux length and overflow rules ───────────────────────
+//
+// `eventfd_write` (fs/eventfd.c): `count != sizeof(ucnt)` is -EINVAL, so is
+// `ULLONG_MAX`, and a value that would take the counter past
+// `ULLONG_MAX - 1` is -EAGAIN for O_NONBLOCK (it used to be -EINVAL here).
+// `eventfd_read`: under eight bytes is -EINVAL, checked before the counter.
+// Neither call has a zero-count shortcut in `vfs_write` / `vfs_read`.
+
+fn smoke_abi_fdio2_eventfd_lengths_and_overflow() -> TestResult {
+    with_setup(|| {
+        const EFD_NONBLOCK: u64 = 0o4000;
+        const EAGAIN_RET: i64 = -11;
+        const EINVAL_RET: i64 = -22;
+        let efd = match call(Syscall::Eventfd.raw(), a1(0, EFD_NONBLOCK)) {
+            Some(n) if n >= 0 => n as u64,
+            _ => return Err("eventfd did not return a fresh fd"),
+        };
+        let read = Syscall::Read.raw();
+        let write = Syscall::Write.raw();
+        let mut value = [0u8; 16];
+        value[..8].copy_from_slice(&1u64.to_le_bytes());
+        let mut out = [0u8; 16];
+        for count in [0u64, 4, 9, 16] {
+            if call(write, a2(efd, value.as_ptr() as u64, count)) != Some(EINVAL_RET) {
+                return Err("an eventfd write of other than eight bytes was not EINVAL");
+            }
+        }
+        for count in [0u64, 7] {
+            if call(read, a2(efd, out.as_mut_ptr() as u64, count)) != Some(EINVAL_RET) {
+                return Err("an eventfd read of under eight bytes was not EINVAL");
+            }
+        }
+        if call(read, a2(efd, out.as_mut_ptr() as u64, 8)) != Some(EAGAIN_RET) {
+            return Err("a refused eventfd write changed the counter");
+        }
+        let sentinel = u64::MAX.to_le_bytes();
+        if call(write, a2(efd, sentinel.as_ptr() as u64, 8)) != Some(EINVAL_RET) {
+            return Err("writing ULLONG_MAX to an eventfd was not EINVAL");
+        }
+        let limit = (u64::MAX - 1).to_le_bytes();
+        if call(write, a2(efd, limit.as_ptr() as u64, 8)) != Some(8) {
+            return Err("the counter did not take ULLONG_MAX - 1");
+        }
+        if call(write, a2(efd, value.as_ptr() as u64, 8)) != Some(EAGAIN_RET) {
+            return Err("a write to a full non-blocking eventfd was not EAGAIN");
+        }
+        if call(read, a2(efd, out.as_mut_ptr() as u64, 8)) != Some(8) || out[..8] != limit {
+            return Err("the full counter did not read back as ULLONG_MAX - 1");
+        }
+        if call(write, a2(efd, value.as_ptr() as u64, 8)) != Some(8) {
+            return Err("the read did not make room in the counter");
+        }
+        let _ = call(Syscall::Close.raw(), a0(efd));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fdio2_eventfd_lengths_and_overflow);
+
+/// `EFD_SEMAPHORE`: each read takes one and returns 1 (Linux
+/// `eventfd_ctx_do_read`), until the counter is empty.
+fn smoke_abi_fdio2_eventfd_semaphore_reads_one() -> TestResult {
+    with_setup(|| {
+        const EFD_NONBLOCK: u64 = 0o4000;
+        const EFD_SEMAPHORE: u64 = 1;
+        const EAGAIN_RET: i64 = -11;
+        let efd = match call(Syscall::Eventfd.raw(), a1(0, EFD_NONBLOCK | EFD_SEMAPHORE)) {
+            Some(n) if n >= 0 => n as u64,
+            _ => return Err("eventfd did not return a fresh fd"),
+        };
+        let read = Syscall::Read.raw();
+        let three = 3u64.to_le_bytes();
+        if call(Syscall::Write.raw(), a2(efd, three.as_ptr() as u64, 8)) != Some(8) {
+            return Err("the semaphore eventfd did not take a write");
+        }
+        let mut out = [0u8; 8];
+        for _ in 0..3 {
+            if call(read, a2(efd, out.as_mut_ptr() as u64, 8)) != Some(8)
+                || out != 1u64.to_le_bytes()
+            {
+                return Err("a semaphore read did not return 1");
+            }
+        }
+        if call(read, a2(efd, out.as_mut_ptr() as u64, 8)) != Some(EAGAIN_RET) {
+            return Err("three semaphore reads did not empty a counter of 3");
+        }
+        let _ = call(Syscall::Close.raw(), a0(efd));
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_fdio2_eventfd_semaphore_reads_one);
+
+/// A blocked eventfd writer waits for its own value to fit, not for
+/// `POLL_OUT`: Linux `eventfd_write` sleeps on `ULLONG_MAX - count > ucnt`
+/// and every read wakes it. A counter far below its limit is writable for
+/// poll and can still have no room for a large value.
+fn smoke_abi_fdio2_eventfd_writer_waits_for_its_value() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    use core::task::Poll;
+    use narf_filesystem::{FileOps, FsError, POLL_OUT};
+    struct Count(AtomicU32);
+    impl alloc::task::Wake for Count {
+        fn wake(self: alloc::sync::Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    const WRITER: u64 = 0x7e57_0001;
+    let wakes = alloc::sync::Arc::new(Count(AtomicU32::new(0)));
+    let waker = core::task::Waker::from(wakes.clone());
+    let efd = crate::io_mux::EventFd::new(0, crate::io_mux::EFD_SEMAPHORE);
+    let big = (u64::MAX - 2).to_le_bytes();
+    if efd.write_now(&3u64.to_le_bytes()) != Ok(8) {
+        return TestResult::Fail("the eventfd did not take a small write");
+    }
+    if efd.write_now(&big) != Err(FsError::WouldBlock) {
+        return TestResult::Fail("a value that does not fit was not would-block");
+    }
+    if efd.poll_readiness() & POLL_OUT == 0 {
+        return TestResult::Fail("a counter of 3 was not writable for poll");
+    }
+    if !matches!(efd.arm_write_now(WRITER, &big, &waker), Some(Poll::Pending)) {
+        return TestResult::Fail("the writer did not wait although its value does not fit");
+    }
+    let mut out = [0u8; 8];
+    // One semaphore read wakes the writer; its value still does not fit.
+    if efd.read_now(&mut out) != Ok(8) || wakes.0.load(Ordering::Relaxed) != 1 {
+        return TestResult::Fail("a read did not wake the waiting writer");
+    }
+    let _ = efd.disarm_readiness(WRITER);
+    if !matches!(efd.arm_write_now(WRITER, &big, &waker), Some(Poll::Pending)) {
+        return TestResult::Fail("the writer stopped waiting before its value fit");
+    }
+    if efd.read_now(&mut out) != Ok(8) || wakes.0.load(Ordering::Relaxed) != 2 {
+        return TestResult::Fail("the second read did not wake the waiting writer");
+    }
+    let _ = efd.disarm_readiness(WRITER);
+    if !matches!(
+        efd.arm_write_now(WRITER, &big, &waker),
+        Some(Poll::Ready(_))
+    ) {
+        return TestResult::Fail("the writer kept waiting although its value fits");
+    }
+    if efd.write_now(&big) != Ok(8) {
+        return TestResult::Fail("the value did not go in once it fit");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_fdio2_eventfd_writer_waits_for_its_value
+);

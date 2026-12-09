@@ -1638,6 +1638,24 @@ pub trait FileOps: Send + Sync {
         Err(FsError::Unsupported)
     }
 
+    /// Queue `waker` until [`Self::write_now`] with this `buf` can make
+    /// progress, for a caller that got `WouldBlock` from it and has to wait.
+    /// `Some(Ready)` means try again now; `Some(Pending)` means the waiter is
+    /// queued under `id` and [`Self::disarm_readiness`] removes it.
+    ///
+    /// The default, `None`, says that waiting for `POLL_OUT` is the same
+    /// thing. An object overrides this when it is not: an eventfd is
+    /// writable for poll while a large enough value still does not fit
+    /// (Linux `eventfd_write` sleeps on `ULLONG_MAX - count > ucnt`).
+    fn arm_write_now(
+        &self,
+        _id: u64,
+        _buf: &[u8],
+        _waker: &core::task::Waker,
+    ) -> Option<core::task::Poll<u32>> {
+        None
+    }
+
     /// The hardware-device LED-output write path (input devices
     /// only): validate a buffer of evdev records as a pure `EV_LED`
     /// sequence for LEDs the device declares and dispatch it.

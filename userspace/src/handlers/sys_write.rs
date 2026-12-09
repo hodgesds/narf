@@ -6,6 +6,48 @@
 use super::*;
 
 /// `write(fd, buf, count)` with Linux `vfs_write` validation/error ordering.
+/// Sleep until `ops.write_now(buf)` can make progress, then let the call be
+/// issued again. The object names the condition (`FileOps::arm_write_now`);
+/// without one, room to write (`POLL_OUT`) is the condition. Returns false
+/// when this context cannot park.
+fn park_for_write_now(
+    ctx: &mut dyn TrapContext,
+    ops: &dyn narf_filesystem::FileOps,
+    buf: &[u8],
+) -> bool {
+    let wait_for_room = |ctx: &mut dyn TrapContext| {
+        park_reexecute_on_fd(
+            ctx,
+            ops,
+            narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR,
+        )
+    };
+    if ctx.rip() == 0 {
+        return false;
+    }
+    let task = current_task_id();
+    let Some(waker) = narf_scheduler::stackful::current_stackful_waker() else {
+        return wait_for_room(ctx);
+    };
+    match ops.arm_write_now(task, buf, &waker) {
+        Some(core::task::Poll::Ready(_)) => {
+            ops.disarm_readiness(task);
+            #[cfg(target_arch = "x86_64")]
+            const SYSCALL_INSN_LEN: u64 = 2;
+            #[cfg(target_arch = "aarch64")]
+            const SYSCALL_INSN_LEN: u64 = 4;
+            ctx.set_rip(ctx.rip().wrapping_sub(SYSCALL_INSN_LEN));
+            true
+        }
+        Some(core::task::Poll::Pending) => {
+            let parked = park_reexecute_on_io_until(ctx, u64::MAX, true);
+            ops.disarm_readiness(task);
+            parked
+        }
+        None => wait_for_room(ctx),
+    }
+}
+
 pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
     let fd_num = args.arg0 as u32;
@@ -28,7 +70,11 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
         return;
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
-    if count == 0 {
+    // `vfs_write` has no zero-count shortcut: `f_op->write` sees the empty
+    // request. That matters where the object refuses it (`eventfd_write`:
+    // `count != sizeof(ucnt)` is -EINVAL); such an object takes its
+    // synchronous entry below.
+    if count == 0 && !endpoint.ops.sync_io() {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
@@ -48,7 +94,8 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
     // An object with a synchronous entry — an eventfd counter — is written
     // from a buffer on this stack: no staging `Vec`, no boxed future. Linux
     // `eventfd_write` (fs/eventfd.c) is the same straight call. A write that
-    // has to wait takes the path below, which parks.
+    // has to wait sleeps until the object says this request can go through
+    // and is then issued again.
     if count <= narf_filesystem::SYNC_IO_MAX && endpoint.ops.sync_io() {
         let mut small = [0u8; narf_filesystem::SYNC_IO_MAX];
         // SAFETY: the user range was validated above.
@@ -57,20 +104,19 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
             return;
         }
         match endpoint.ops.write_now(&small[..count]) {
-            Ok(written) => {
-                ctx.set_return(SyscallReturn::ok(written as u64));
-                return;
-            }
-            Err(narf_filesystem::FsError::WouldBlock) if !endpoint.nonblocking() => {}
+            Ok(written) => ctx.set_return(SyscallReturn::ok(written as u64)),
             Err(narf_filesystem::FsError::WouldBlock) => {
-                ctx.set_return(errno_ret(EAGAIN));
-                return;
+                if endpoint.nonblocking() {
+                    ctx.set_return(errno_ret(EAGAIN));
+                } else if has_interrupting_signal(task) {
+                    ctx.set_return(errno_ret(EINTR));
+                } else if !park_for_write_now(ctx, endpoint.ops.as_ref(), &small[..count]) {
+                    ctx.set_return(SyscallReturn::ok(0));
+                }
             }
-            Err(error) => {
-                ctx.set_return(errno_ret(copy_fs_errno(error)));
-                return;
-            }
+            Err(error) => ctx.set_return(errno_ret(copy_fs_errno(error))),
         }
+        return;
     }
 
     // Preserve AF_PACKET's packet_snd errnos and datagram atomicity instead
