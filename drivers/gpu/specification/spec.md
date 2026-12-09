@@ -15911,6 +15911,20 @@ through; a probed GPU with no sinks published yet reports `NotReady`.
 Building a board wiring map (VBT/ATOM matching) to remove the
 first-of-many assumption is follow-up work. The vendor-feature census
 pins the `amdgpu-dp-bridge` initcall against the `amdgpu` feature.
+It keeps the default `oob_hotplug_event` (`NoSuchConnector`): amdgpu has no
+`oob_hotplug_event` in Linux and takes USB-C HPD on its DCN HPD lines.
+
+`intel_gpu_oob_hotplug` ports i915's out-of-band hotplug.
+`install_vbt` (from `intel_gpu_vbt::install_for_probe`) records the connector
+list `intel_setup_outputs` builds from the VBT (`setup_outputs`; Tiger, Rocket,
+Alder Lake, DG1, Meteor Lake). `assign_connector_fwnodes` pairs it by position
+with the GPU's ACPI children (`intel_acpi_assign_connector_fwnodes`; eDP/DSI
+take the `_ADR` 0x1f child), once the PCI companion resolves
+(`narf_power::pci_sysfs_acpi::companion`). `IntelDpBridge::oob_hotplug_event`
+calls `oob_hotplug_event(fwnode, connected)`: a change of the pin's last
+out-of-band state sets its event bit and spawns detection, which runs with no
+lock held. A bridge Type-C DDI starts or stops its session (FIA lane count);
+other pins run `poll_dp_hpd_events`.
 
 `amdgpu_dp_training::train` performs async 8b/10b clock recovery and channel
 equalization over a caller-supplied `LinkIo`, which owns the AUX channel and

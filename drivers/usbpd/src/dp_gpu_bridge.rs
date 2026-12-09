@@ -52,7 +52,8 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::fmt;
 
-use narf_drivers_extcon::fwnode::Fwnode;
+/// The firmware node a connector is found by (re-exported for GPU drivers).
+pub use narf_drivers_extcon::fwnode::Fwnode;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_usbpd::vdm::{DpConfigureVdo, DpPinAssignment};
 

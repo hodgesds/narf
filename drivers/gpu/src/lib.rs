@@ -1033,6 +1033,8 @@ pub(crate) mod intel_gpu_nvl_resources;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_oa;
 #[cfg(feature = "intel")]
+pub mod intel_gpu_oob_hotplug;
+#[cfg(feature = "intel")]
 pub mod intel_gpu_pcode;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_pipes;

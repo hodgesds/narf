@@ -2211,7 +2211,8 @@ pub(crate) struct DisplayInfo {
     pub chip: ChipInfo,
     /// `GMD_ID`, or `None` on pre-GMD generations (Gen11, Gen9).
     pub gmd_id: Option<u32>,
-    device: BusDevice,
+    /// The display's PCI function.
+    pub(crate) device: BusDevice,
     cap: Cap<BusDeviceCap, Write>,
 }
 

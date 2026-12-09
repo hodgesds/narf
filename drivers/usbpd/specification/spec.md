@@ -120,6 +120,11 @@ exists to avoid competing with firmware for the same controller.
   Alternate-mode mux states come through the Type-C bus (below), not from
   here. The switch and mux calls are awaited like the role switch: the
   provider may sleep (the Intel PMC mux waits for the PMC IPC).
+- `acpi_glue::acpi_find_child_device(parent, adr, check_children)` is
+  `glue.c`'s child-by-`_ADR` lookup with its `_STA` / `_HID` / video
+  scoring among duplicates (`acpi_find_child` over `AcpiChildFacts`);
+  `acpi_child_nodes(parent)` lists a companion's child nodes in order.
+  `dp_gpu_bridge` re-exports `Fwnode` for GPU drivers.
 - `fwnode_acpi::install` serves ACPI firmware nodes to
   `narf_drivers_extcon::fwnode`: `_DSD` device properties, child `Device`
   objects, references to devices, `_STA` availability; `_DSD` data subnodes

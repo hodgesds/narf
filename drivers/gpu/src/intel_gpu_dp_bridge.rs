@@ -29,6 +29,9 @@
 //! - Tiger Lake and Alder Lake-P/N use their own banked Dekel PLL, clock
 //!   routing and TX presets. Negotiation respects the PD lane limit and
 //!   source training patterns/levels track the shared sink algorithm.
+//! - Out-of-band HPD (`oob_hotplug_event`) goes to
+//!   [`crate::intel_gpu_oob_hotplug`]. Its detection starts or stops a
+//!   Type-C DDI's session here, with the FIA's lane count.
 //! - Ice Lake drives its MG PHYs: the FIA ownership handshake
 //!   (`icl_tc_phy_connect`), the MG PLL and levels through the Gen11
 //!   modeset, and the handshake's release on detach.
@@ -49,7 +52,7 @@ use core::fmt;
 
 use narf_driver_runtime::MmioRegion;
 use narf_drivers_usbpd::dp_gpu_bridge::{
-    self, ConnectorId, DpAltModeGpuBridge, DpBridgeError, DpLinkConfig,
+    self, ConnectorId, DpAltModeGpuBridge, DpBridgeError, DpLinkConfig, Fwnode,
 };
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -238,7 +241,54 @@ impl DpAltModeGpuBridge for IntelDpBridge {
         let Some(ddi) = probed_ddi(cfg.connector) else {
             return Err(DpBridgeError::NoSuchConnector);
         };
+        self.connect(ddi, Some(cfg))
+    }
 
+    fn exit_dp_mode(&self, connector: ConnectorId) -> Result<(), DpBridgeError> {
+        let Some(ddi) = probed_ddi(connector) else {
+            return Ok(());
+        };
+        self.disconnect(ddi)
+    }
+
+    /// `intel_dp_oob_hotplug_event`
+    /// ([`crate::intel_gpu_oob_hotplug::oob_hotplug_event`]).
+    fn oob_hotplug_event(
+        &self,
+        connector_fwnode: &Fwnode,
+        connected: bool,
+    ) -> Result<(), DpBridgeError> {
+        crate::intel_gpu_oob_hotplug::oob_hotplug_event(connector_fwnode, connected)
+    }
+}
+
+/// Out-of-band hotplug detection ([`crate::intel_gpu_oob_hotplug`]) for a
+/// Type-C DDI this bridge drives on the probed source: a connected pin
+/// without a session starts one, a disconnected pin stops its session.
+/// `None` when `ddi` is not one of the bridge's DDIs.
+pub(crate) fn oob_detect(ddi: Ddi, connected: bool) -> Option<Result<(), DpBridgeError>> {
+    let family = intel_gpu::with_display_info(|gpu| bridge_family(gpu.chip)).flatten()?;
+    if !(0..6).any(|i| connector_to_ddi_for(family, ConnectorId::from_index(i)) == Some(ddi)) {
+        return None;
+    }
+    let bridge = IntelDpBridge::new();
+    if !connected {
+        return Some(bridge.disconnect(ddi));
+    }
+    let running = match SESSIONS.try_lock() {
+        Some(sessions) => sessions[ddi as usize].is_some(),
+        None => return Some(Err(DpBridgeError::NotReady)),
+    };
+    if running {
+        return Some(Ok(()));
+    }
+    Some(bridge.connect(ddi, None))
+}
+
+impl IntelDpBridge {
+    /// Start `ddi`'s session for a DP Alt Mode entry (`cfg`), or for an
+    /// out-of-band hotplug (`None`: the FIA's lane count applies).
+    fn connect(&self, ddi: Ddi, cfg: Option<&DpLinkConfig>) -> Result<(), DpBridgeError> {
         let display =
             intel_gpu::with_controller(|gpu| crate::intel_gpu_kms::display_for_bar(&gpu.gtt_mmadr))
                 .flatten();
@@ -260,10 +310,8 @@ impl DpAltModeGpuBridge for IntelDpBridge {
         outcome
     }
 
-    fn exit_dp_mode(&self, connector: ConnectorId) -> Result<(), DpBridgeError> {
-        let Some(ddi) = probed_ddi(connector) else {
-            return Ok(());
-        };
+    /// Stop `ddi`'s session, if it has one.
+    fn disconnect(&self, ddi: Ddi) -> Result<(), DpBridgeError> {
         if SESSIONS.try_lock().ok_or(DpBridgeError::NotReady)?[ddi as usize].is_none() {
             return Ok(());
         }
@@ -287,7 +335,7 @@ impl IntelDpBridge {
         &self,
         gpu: &intel_gpu::DisplayInfo,
         ddi: Ddi,
-        cfg: &DpLinkConfig,
+        cfg: Option<&DpLinkConfig>,
     ) -> Result<(), DpBridgeError> {
         if !gpu.chip.generation.external_display_supported() {
             return Err(DpBridgeError::NoSuchConnector);
@@ -302,24 +350,37 @@ impl IntelDpBridge {
             Some(v) => alloc::format!("{v:#010x}"),
             None => alloc::string::String::from("none"),
         };
-        let _ = writeln!(
-            narf_console::Writer,
-            "  intel-gpu/dp: DP-Alt active on {} (DDI {:?}, {} lanes, signaling=0x{:x}); \
-             chip={} GMD_ID={}",
-            cfg.connector,
-            ddi,
-            cfg.lanes,
-            cfg.signaling,
-            gpu.chip.asic,
-            gmd,
-        );
+        match cfg {
+            Some(cfg) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-gpu/dp: DP-Alt active on {} (DDI {:?}, {} lanes, signaling=0x{:x}); \
+                     chip={} GMD_ID={}",
+                    cfg.connector,
+                    ddi,
+                    cfg.lanes,
+                    cfg.signaling,
+                    gpu.chip.asic,
+                    gmd,
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  intel-gpu/dp: out-of-band HPD on DDI {:?}; chip={} GMD_ID={}",
+                    ddi,
+                    gpu.chip.asic,
+                    gmd,
+                );
+            }
+        }
 
         let mmio = MmioRegionWindow::new(
             &gpu.gtt_mmadr,
             family,
             crate::intel_gpu_gen12_combo_phy::is_tgl_uy(gpu.chip.did),
         );
-        if !matches!(cfg.lanes, 2 | 4) {
+        if cfg.is_some_and(|cfg| !matches!(cfg.lanes, 2 | 4)) {
             return Err(DpBridgeError::ModesetFailed);
         }
         let port = match family {
@@ -353,7 +414,7 @@ impl IntelDpBridge {
                 .connect(&mmio, TcMode::DpAlt, 1)
                 .map_err(|_| DpBridgeError::NotReady)?,
         };
-        let max_lanes = cfg.lanes.min(assigned_lanes);
+        let max_lanes = cfg.map_or(assigned_lanes, |cfg| cfg.lanes.min(assigned_lanes));
 
         // Try an EDID readback over AUX. AUX may not yet be reachable
         // (DPRX side could still be waking up); a failure here isn't

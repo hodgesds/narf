@@ -2005,6 +2005,8 @@ grant (§3.3b) is installed — at once, or from `install_authority` for a
 driver that probed before the platform's `Stage::Late` composition (Linux
 sets the companion up at device add), which then also runs
 `pci_acpi_setup`'s wake half — and no ACPI platform until then.
+`pci_sysfs_acpi::companion(device) -> Option<String>` is the function's own
+namespace path (`ACPI_COMPANION`), under the same grant (`None` without it).
 `AcpiPciPlatform` needs an ACPI PCI root covering the function: its
 companion and those of the upstream bridges and host bridge
 are matched once by `_SEG`/`_BBN`/`_ADR`; `set_wakeup` is `acpi_pci_wakeup`

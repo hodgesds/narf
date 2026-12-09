@@ -34,6 +34,7 @@
 
 extern crate alloc;
 
+pub mod acpi_glue;
 pub mod altmode_dp;
 pub mod altmode_usb4;
 pub mod cable_discovery;

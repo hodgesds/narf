@@ -12,7 +12,8 @@
 //! - the mux states that result;
 //! - Exit through `active`;
 //! - a mode firmware entered (CAM current), where the mux is left alone;
-//! - a PPM without mode override, where nothing is sent.
+//! - a PPM without mode override, where nothing is sent;
+//! - the `displayport` reference as the connector HPD is reported for.
 //!
 //! Expected values follow `drivers/usb/typec/ucsi/ucsi.c`
 //! (`ucsi_register_altmodes`, `ucsi_altmode_update_active`) and
@@ -40,6 +41,10 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{publish, AltMode, Connector, CONNECTORS, TYPEC};
+use crate::dp_gpu_bridge::{
+    __test_reset_bridges, register_bridge, registered_bridges, DpAltModeGpuBridge, DpBridgeError,
+    DpLinkConfig,
+};
 use crate::fwnode_acpi::acpi_parent;
 use crate::typec_devices::{UCSI_CAP_ALT_MODE_DETAILS, UCSI_PWR_OPMODE_PD};
 use crate::typec_displayport::{dp_altmode, DpState, DRIVER_NAME};
@@ -53,6 +58,8 @@ use crate::ucsi_displayport::{ucsi_cmd_set_new_cam, ucsi_dp};
 const PPM: &str = "\\_SB.UBTC";
 const CR01: &str = "\\_SB.UBTC.CR01";
 const CON0: &str = "\\_SB.PCI0.PMC.MUX.CON0";
+/// The display connector the connector's `_DSD` `displayport` names.
+const DD02: &str = "\\_SB.PCI0.GFX0.DD02";
 
 /// The connector's DisplayPort mode as the PPM reports it (DFP_D, DP
 /// signalling), and as registered once completed.
@@ -67,7 +74,8 @@ const GUESSED_STATUS: u32 = DP_STATUS_ENABLED | DP_STATUS_CON_UFP_D | DP_STATUS_
 /// signalling, pin assignment D.
 const CONF_D: u32 = 0x0000_0806;
 
-/// A PPM whose connector references the mux node as its mode switch.
+/// A PPM whose connector references the mux node as its mode switch and
+/// a GPU child as its DisplayPort connector.
 #[derive(Debug)]
 struct FakeAcpi;
 static FAKE_ACPI: FakeAcpi = FakeAcpi;
@@ -83,8 +91,14 @@ impl FwnodeBackend for FakeAcpi {
         false
     }
     fn find_reference(&self, node: &Fwnode, name: &str, index: usize) -> Option<Fwnode> {
-        (node.id() == CR01 && name == "mode-switch" && index == 0)
-            .then(|| Fwnode::Acpi(CON0.to_string()))
+        if node.id() != CR01 || index != 0 {
+            return None;
+        }
+        match name {
+            "mode-switch" => Some(Fwnode::Acpi(CON0.to_string())),
+            "displayport" => Some(Fwnode::Acpi(DD02.to_string())),
+            _ => None,
+        }
     }
     fn parent(&self, node: &Fwnode) -> Option<Fwnode> {
         acpi_parent(node.id()).map(Fwnode::Acpi)
@@ -490,4 +504,57 @@ fn smoke_ucsi_altmodes_dp_no_override() -> TestResult {
 kernel_test_in!(
     "drivers/usbpd/ucsi-altmodes",
     smoke_ucsi_altmodes_dp_no_override
+);
+
+/// A GPU whose display connectors take out-of-band HPD and record it.
+#[derive(Debug)]
+struct OobGpu(IrqSafeSpinLock<Vec<(Fwnode, bool)>>);
+
+impl DpAltModeGpuBridge for OobGpu {
+    fn name(&self) -> &'static str {
+        "ucsi-altmodes-test-gpu"
+    }
+    fn enter_dp_mode(&self, _: &DpLinkConfig) -> Result<(), DpBridgeError> {
+        Err(DpBridgeError::NoSuchConnector)
+    }
+    fn oob_hotplug_event(&self, fwnode: &Fwnode, connected: bool) -> Result<(), DpBridgeError> {
+        self.0.lock().push((fwnode.clone(), connected));
+        Ok(())
+    }
+}
+
+/// `dp_altmode_probe`: the connector's `displayport` reference (an ACPI
+/// `_DSD` reference to a GPU child), not the connector's own node, is the
+/// display connector the driver reports HPD for; removing the mode at
+/// disconnect reports it disconnected.
+fn ucsi_displayport_reference(ppm: &FakePpm, mux: &Mux) -> Result<(), &'static str> {
+    let saved = registered_bridges();
+    let gpu = Arc::new(OobGpu(IrqSafeSpinLock::new(Vec::new())));
+    register_bridge(gpu.clone());
+    let r = (|| {
+        let features = UCSI_CAP_ALT_MODE_DETAILS | UCSI_CAP_ALT_MODE_OVERRIDE;
+        enter_and_configure(features, ppm, mux)?;
+        if !gpu.0.lock().is_empty() {
+            return Err("HPD reported without an HPD in the Status VDO");
+        }
+        wait(publish(&disconnected(features)));
+        run_queued();
+        if *gpu.0.lock() != vec![(Fwnode::Acpi(DD02.to_string()), false)] {
+            return Err("removal did not report the displayport connector disconnected");
+        }
+        Ok(())
+    })();
+    __test_reset_bridges();
+    for b in saved {
+        register_bridge(b);
+    }
+    r
+}
+
+fn smoke_ucsi_altmodes_displayport_reference() -> TestResult {
+    with_fixture(ucsi_displayport_reference)
+}
+kernel_test_in!(
+    "drivers/usbpd/ucsi-altmodes",
+    smoke_ucsi_altmodes_displayport_reference
 );

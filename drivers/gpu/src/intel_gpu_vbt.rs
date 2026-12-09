@@ -2059,6 +2059,15 @@ pub fn install_for_probe(
                 }),
         );
     }
+    // The connector list out-of-band hotplug pairs with the GPU's ACPI
+    // children (`intel_setup_outputs`).
+    let platform = match generation {
+        Generation::MeteorLake => Some(VbtPlatform::MeteorLake),
+        _ => gen12.map(VbtPlatform::from_gen12),
+    };
+    crate::intel_gpu_oob_hotplug::install_vbt(
+        found.as_ref().zip(platform).map(|((vbt, _), p)| (vbt, p)),
+    );
     let ok = match (generation, &found) {
         (
             Generation::MeteorLake | Generation::LunarLake | Generation::PantherLake,
