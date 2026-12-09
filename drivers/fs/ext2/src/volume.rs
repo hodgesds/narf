@@ -779,6 +779,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 .ok_or(FsError::Io(narf_block::BlockError::IOError))?;
             group_descs.push(gd);
         }
+        // M1: Linux `ext4_check_descriptors` — a corrupt descriptor
+        // pointing a bitmap or the inode table outside its group (or
+        // onto the superblock/GDT) is EINVAL at mount, never a
+        // wrong-block read later. Runs after the checksum loop above;
+        // the checksum half of Linux's check is that loop.
+        if superblock.check_descriptors(&group_descs).is_err() {
+            return Err(FsError::InvalidData);
+        }
         Ok((sb_bytes, superblock, group_descs))
     }
 

@@ -16,6 +16,7 @@
 //! No Linux/GRUB/e2fsprogs source was consulted; the field offsets
 //! below come from the OSDev wiki + Rusling cross-check.
 
+use super::group_desc::GroupDesc;
 use super::EXT2_SUPER_MAGIC;
 
 // ── Feature-flag constants (ext2/3/4 §1.1.2 in the e2fsprogs spec) ──
@@ -319,6 +320,36 @@ pub enum GeometryError {
         inodes_count: u32,
         groups_times_ipg: u64,
     },
+}
+
+/// Why a group descriptor was refused at mount.
+///
+/// One variant per failure in Linux v7.3 `fs/ext4/super.c`
+/// (`ext4_check_descriptors`): a bitmap or inode table overlapping the
+/// superblock or the group-descriptor table, or lying outside its own
+/// group. The mount path maps every variant to `FsError::InvalidData`
+/// (EINVAL) (audit cluster G, row M1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DescriptorError {
+    /// M1: `bg_block_bitmap` is the superblock block.
+    BlockBitmapOverlapsSuperblock { group: u32, block: u64 },
+    /// M1: `bg_block_bitmap` lies in the descriptor table.
+    BlockBitmapOverlapsGdt { group: u32, block: u64 },
+    /// M1: `bg_block_bitmap` is outside its group.
+    BlockBitmapOutsideGroup { group: u32, block: u64 },
+    /// M1: `bg_inode_bitmap` is the superblock block.
+    InodeBitmapOverlapsSuperblock { group: u32, block: u64 },
+    /// M1: `bg_inode_bitmap` lies in the descriptor table.
+    InodeBitmapOverlapsGdt { group: u32, block: u64 },
+    /// M1: `bg_inode_bitmap` is outside its group.
+    InodeBitmapOutsideGroup { group: u32, block: u64 },
+    /// M1: `bg_inode_table` is the superblock block.
+    InodeTableOverlapsSuperblock { group: u32, block: u64 },
+    /// M1: `bg_inode_table` lies in the descriptor table.
+    InodeTableOverlapsGdt { group: u32, block: u64 },
+    /// M1: `bg_inode_table` starts outside its group, or its
+    /// `s_itb_per_group`-block span runs past the group's last block.
+    InodeTableOutsideGroup { group: u32, block: u64 },
 }
 
 impl Superblock {
@@ -696,6 +727,141 @@ impl Superblock {
                 inodes_count: self.inodes_count,
                 groups_times_ipg: groups_u64 * u64::from(self.inodes_per_group),
             });
+        }
+        Ok(())
+    }
+
+    /// Validate every group descriptor's geometry the way Linux does at
+    /// mount (Linux v7.3 `fs/ext4/super.c::ext4_check_descriptors`):
+    /// each group's block bitmap, inode bitmap and inode table lie inside
+    /// the group and do not overlap the superblock or the group-descriptor
+    /// table. The mount path maps every variant to `FsError::InvalidData`
+    /// (EINVAL); a corrupt descriptor is a clean mount refusal, never a
+    /// panic (audit cluster G, row M1).
+    ///
+    /// Callers must run [`Self::check_geometry`] first: this divides by
+    /// `blocks_per_group` and uses [`Self::block_group_count`], both of
+    /// which assume validated geometry, and relies on S2's guarantee that
+    /// `inodes_per_group` is a whole number of inode-table blocks.
+    ///
+    /// Bounds, grounded in Linux v7.3 `ext4_check_descriptors`:
+    /// - `first_block` starts at `s_first_data_block` and advances by
+    ///   `s_blocks_per_group` per group — except with FLEX_BG, where
+    ///   every group's `last_block` is `blocks_count - 1` and
+    ///   `first_block` never advances (flex-bg groups share one metadata
+    ///   pool, so "inside its group" is the whole volume).
+    /// - `last_block` is `first_block + blocks_per_group - 1`, except
+    ///   for the last group, whose end is `blocks_count - 1`.
+    /// - The superblock block is `s_first_data_block` itself: block 1 on
+    ///   a 1 KiB-block volume, block 0 otherwise — the superblock sits in
+    ///   the first data block in both layouts.
+    /// - The descriptor table starts at `s_first_data_block + 1` and
+    ///   spans `div_ceil(groups * desc_size, block_size)` blocks
+    ///   (`ext4_bg_num_gdb(sb, 0)` for a non-meta_bg volume, which is
+    ///   all this driver mounts).
+    /// - The inode table spans `s_itb_per_group =
+    ///   inodes_per_group * inode_size / block_size` blocks.
+    ///
+    /// Deliberate deviation: Linux only *fails* a superblock/GDT overlap
+    /// on a read-write mount and merely logs it on a read-only one; NARF
+    /// rejects unconditionally, matching its other mount-time geometry
+    /// checks (`check_geometry` likewise refuses outright). The checksum
+    /// half of `ext4_check_descriptors` is not repeated here — the mount
+    /// path already verifies every descriptor checksum while parsing.
+    pub fn check_descriptors(&self, descs: &[GroupDesc]) -> Result<(), DescriptorError> {
+        let bs = u64::from(self.block_size());
+        let groups = u64::from(self.block_group_count());
+        let flex_bg = self.feature_incompat & incompat::FLEX_BG != 0;
+        // Inode-table blocks per group; exact by S2 (`inodes_per_group`
+        // is a whole number of `block_size / inode_size`-inode blocks).
+        let itb_per_group = u64::from(self.inodes_per_group) * u64::from(self.inode_size) / bs;
+        // The superblock block, and the last block of the descriptor
+        // table. `groups * desc_size` fits u64: `check_geometry` bounds
+        // the group count below 2^32 and `desc_size` at 1024.
+        let sb_block = u64::from(self.first_data_block);
+        let gdt_blocks = (groups * u64::from(self.effective_desc_size() as u32)).div_ceil(bs);
+        let last_bg_block = sb_block + gdt_blocks;
+
+        let mut first_block = sb_block;
+        for (i, gd) in descs.iter().enumerate() {
+            let group = i as u32;
+            let last_block = if flex_bg || u64::from(group) + 1 >= groups {
+                self.total_blocks() - 1
+            } else {
+                first_block + u64::from(self.blocks_per_group) - 1
+            };
+
+            // Block bitmap: not the superblock, not the descriptor
+            // table, inside the group.
+            if gd.block_bitmap == sb_block {
+                return Err(DescriptorError::BlockBitmapOverlapsSuperblock {
+                    group,
+                    block: gd.block_bitmap,
+                });
+            }
+            if gd.block_bitmap > sb_block && gd.block_bitmap <= last_bg_block {
+                return Err(DescriptorError::BlockBitmapOverlapsGdt {
+                    group,
+                    block: gd.block_bitmap,
+                });
+            }
+            if gd.block_bitmap < first_block || gd.block_bitmap > last_block {
+                return Err(DescriptorError::BlockBitmapOutsideGroup {
+                    group,
+                    block: gd.block_bitmap,
+                });
+            }
+
+            // Inode bitmap: same three checks.
+            if gd.inode_bitmap == sb_block {
+                return Err(DescriptorError::InodeBitmapOverlapsSuperblock {
+                    group,
+                    block: gd.inode_bitmap,
+                });
+            }
+            if gd.inode_bitmap > sb_block && gd.inode_bitmap <= last_bg_block {
+                return Err(DescriptorError::InodeBitmapOverlapsGdt {
+                    group,
+                    block: gd.inode_bitmap,
+                });
+            }
+            if gd.inode_bitmap < first_block || gd.inode_bitmap > last_block {
+                return Err(DescriptorError::InodeBitmapOutsideGroup {
+                    group,
+                    block: gd.inode_bitmap,
+                });
+            }
+
+            // Inode table: not the superblock, not the descriptor
+            // table, and the whole `itb_per_group`-block span inside
+            // the group. The span end is computed in u128: the table
+            // start is attacker-controlled and near-`u64::MAX` plus the
+            // span would overflow u64.
+            if gd.inode_table == sb_block {
+                return Err(DescriptorError::InodeTableOverlapsSuperblock {
+                    group,
+                    block: gd.inode_table,
+                });
+            }
+            if gd.inode_table > sb_block && gd.inode_table <= last_bg_block {
+                return Err(DescriptorError::InodeTableOverlapsGdt {
+                    group,
+                    block: gd.inode_table,
+                });
+            }
+            if gd.inode_table < first_block
+                || u128::from(gd.inode_table) + u128::from(itb_per_group) - 1
+                    > u128::from(last_block)
+            {
+                return Err(DescriptorError::InodeTableOutsideGroup {
+                    group,
+                    block: gd.inode_table,
+                });
+            }
+
+            if !flex_bg {
+                first_block += u64::from(self.blocks_per_group);
+            }
         }
         Ok(())
     }
