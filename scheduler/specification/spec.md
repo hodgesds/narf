@@ -817,14 +817,20 @@ and a separate capped-slot index observes revocation without walking uncapped
 sleepers.
 
 `ClassScheduler` may detach the `READY` head in O(1) when there is no pending
-wake-next buddy and a monotone per-CPU guard proves that every slot published
-there since initialization was default-class, normal-priority, unbudgeted, and
-uncapped. Admission, activation, migration, demotion, and live priority
-mutation publish a false guard before exceptional state becomes runnable-queue
-visible; the guard is never restored outside a hermetic test reset.
-Consequently a stale false only disables the shortcut, while a true value
-proves the runnable head is the strict-class FIFO position. Any exceptional
-slot and every external policy retain the full validation scan.
+wake-next buddy and a per-CPU count proves that every slot now published there
+is default-class, normal-priority, unbudgeted, and uncapped. The count covers
+the slots in `READY`, the slots in the wake inbox and the slot the executor is
+running; a parked slot is not counted. Admission, activation, migration,
+demotion, and live priority mutation count an exceptional slot before it
+becomes runnable-queue visible. The slot records the CPU that counts it, so the
+count falls when the slot parks, moves to another CPU (the destination is
+counted first) or is dropped, and the shortcut and the direct transfer below
+engage again once the last exceptional slot has left. Nothing resets the count
+by hand, so a missed release can only leave the shortcut disabled, while a zero
+count proves the runnable head is the strict-class FIFO position. Linux decides
+the same way from live counts (`__pick_next_task`, `kernel/sched/core.c`:
+`rq->nr_running == rq->cfs.h_nr_queued`). Any exceptional slot and every
+external policy retain the full validation scan.
 
 The other pre-scan executor selection is an exact synchronous-handoff hint for
 an awake task with no periodic budget: that state proves the highest
@@ -834,7 +840,9 @@ under its home queue lock; external policies, periodic/capped/donated targets,
 and non-default task classes always retain the full callback and validation
 scan. Under `ClassScheduler`, a monotone per-CPU mask of classes admitted or
 migrated there conservatively forces the full scan once a higher class could be
-present. Mixed priority or budget metadata also disables the shortcut. A buddy
+present; a zero exception count overrides the mask for the default and higher
+classes, since it proves that no such slot is runnable there now. Mixed
+priority or budget metadata also disables the shortcut. A buddy
 is honored only within the winning class and priority, and must match the
 winning deadline for equal-priority realtime work. This preserves the class
 policy's ordering before applying the buddy preference. Stale summary bits can

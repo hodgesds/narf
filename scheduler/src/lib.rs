@@ -926,6 +926,8 @@ impl Drop for TaskSlot {
         // construction-site increment. The slot's final drop is the
         // one place every task lifetime ends, whatever removal path ran.
         TOTAL_TASKS.fetch_sub(1, Ordering::Relaxed);
+        // Whatever path removed the slot, it no longer shapes a run queue.
+        retire_class_fifo_shape(self);
         // The task's user reference, unless its exit already gave it up
         // (`exit_mm`). The registry entry, not `addr_space`, is the one
         // `scheduler_attach_user_task` paired with: an exec moves it at once,
@@ -2181,26 +2183,35 @@ static CURRENT_SCHED: [CurrentSched; narf_lib::percpu::MAX_CPUS] = [const {
 /// paths may only change it false->true. A stale true costs one harmless
 /// executor round, while a wake cannot be hidden behind a stale false as long
 /// as every false->true runnable transition calls `note_runnable_peer`.
-/// `class_mask` and `class_fifo_uniform` are deliberately monotone; see
-/// [`publish_possible_class`] and [`publish_class_fifo_shape`].
+/// `class_mask` is deliberately monotone; see [`publish_possible_class`].
+/// `class_fifo_exceptions` counts the slots that currently break the uniform
+/// shape; see [`publish_class_fifo_shape`].
 #[repr(align(64))]
 struct PerCpuRunnableState {
     peer: AtomicBool,
     class_mask: core::sync::atomic::AtomicU8,
-    /// True until a slot that needs more than default-class FIFO selection can
-    /// appear on this CPU. A false positive would violate class/priority or
-    /// budget ordering, so publication only moves true -> false outside a
-    /// hermetic test reset.
-    class_fifo_uniform: AtomicBool,
+    /// Number of slots published on this CPU that need more than default-class
+    /// FIFO selection: a non-default class or priority, a periodic budget or a
+    /// budget cap. It covers the slots in READY, in the wake inbox and the one
+    /// the executor is running; a parked slot is not counted. Zero means the
+    /// direct handoff and the O(1) FIFO pick cannot bypass class, priority or
+    /// budget ordering. Each counted slot records its CPU in
+    /// `TaskSlot::class_fifo_cpu`, so the count falls again when the slot
+    /// parks, moves or is dropped (Linux keeps the same kind of live count in
+    /// `rq->nr_running != rq->cfs.h_nr_queued`, `__pick_next_task`).
+    class_fifo_exceptions: core::sync::atomic::AtomicU32,
 }
 static RUNNABLE_STATE: [PerCpuRunnableState; narf_lib::percpu::MAX_CPUS] = [const {
     PerCpuRunnableState {
         peer: AtomicBool::new(false),
         class_mask: core::sync::atomic::AtomicU8::new(0),
-        class_fifo_uniform: AtomicBool::new(true),
+        class_fifo_exceptions: core::sync::atomic::AtomicU32::new(0),
     }
 };
     narf_lib::percpu::MAX_CPUS];
+
+/// `TaskSlot::class_fifo_cpu` of a slot no CPU counts.
+const CLASS_FIFO_UNCOUNTED: u32 = u32::MAX;
 
 #[inline]
 pub(crate) fn publish_runnable_peer(cpu: usize, present: bool) {
@@ -2226,39 +2237,80 @@ fn publish_possible_class(cpu: usize, rank: u8) {
     }
 }
 
-/// Publish whether an incoming slot preserves the default ClassScheduler's
-/// homogeneous FIFO shape. The bit is a conservative shortcut guard, never
-/// dispatch authority: once an exceptional slot has been visible on a CPU it
-/// stays false until a hermetic test reset, even after that slot leaves.
+/// Whether `slot` needs more than default-class FIFO selection.
 #[inline]
-fn publish_class_fifo_shape(cpu: usize, slot: &TaskSlot) {
-    if cpu < RUNNABLE_STATE.len()
-        && (slot.spec.class != SchedClass::Default
-            || slot.spec.priority != Priority::NORMAL
-            || slot.spec.budget != ResourceBudget::unthrottled()
-            || slot.spec.budget_cap.is_some())
-    {
+fn slot_breaks_class_fifo(slot: &TaskSlot) -> bool {
+    slot.spec.class != SchedClass::Default
+        || slot.spec.priority != Priority::NORMAL
+        || slot.spec.budget != ResourceBudget::unthrottled()
+        || slot.spec.budget_cap.is_some()
+}
+
+/// Publish whether `slot` preserves the default ClassScheduler's homogeneous
+/// FIFO shape on `cpu`. Call it before the slot becomes visible in READY or
+/// the wake inbox, and again under the queue lock after every change to the
+/// slot's class, priority or budget while it is there. The count is a
+/// shortcut guard, never dispatch authority.
+///
+/// A slot is counted on at most one CPU. The new CPU is counted before the
+/// old one is released, so a move never opens a window in which neither CPU
+/// sees the exception. A missed release only keeps a CPU on the full scan; a
+/// missed publication is the unsafe direction, which is why every path that
+/// makes a slot runnable goes through here.
+#[inline]
+fn publish_class_fifo_shape(cpu: usize, slot: &mut TaskSlot) {
+    let counted = if cpu < RUNNABLE_STATE.len() && slot_breaks_class_fifo(slot) {
+        cpu as u32
+    } else {
+        CLASS_FIFO_UNCOUNTED
+    };
+    if slot.class_fifo_cpu == counted {
+        return;
+    }
+    if counted != CLASS_FIFO_UNCOUNTED {
         RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
-            .store(false, Ordering::Release);
+            .class_fifo_exceptions
+            .fetch_add(1, Ordering::AcqRel);
+    }
+    retire_class_fifo_shape(slot);
+    slot.class_fifo_cpu = counted;
+}
+
+/// Stop counting `slot` on the CPU that counts it. Parking and the slot's
+/// final drop call this; a slot that moves is retired by the publication on
+/// its destination.
+#[inline]
+fn retire_class_fifo_shape(slot: &mut TaskSlot) {
+    let counted = core::mem::replace(&mut slot.class_fifo_cpu, CLASS_FIFO_UNCOUNTED);
+    if let Some(state) = RUNNABLE_STATE.get(counted as usize) {
+        let before = state.class_fifo_exceptions.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(before != 0, "class FIFO exception count underflow");
     }
 }
 
-/// Whether every slot ever published to this CPU since init/reset had the
-/// same always-eligible class and priority. An Acquire pairs with enqueue's
-/// Release before the slot becomes visible in READY or the wake inbox.
+/// Whether every slot now published on this CPU has the same always-eligible
+/// class and priority and no budget. The Acquire pairs with the publisher's
+/// increment, which precedes the slot becoming visible in READY or the wake
+/// inbox.
 #[inline]
 pub(crate) fn class_fifo_uniform(cpu: usize) -> bool {
     cpu < RUNNABLE_STATE.len()
         && RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
+            .class_fifo_exceptions
             .load(Ordering::Acquire)
+            == 0
 }
 
 #[inline]
 pub(crate) fn has_higher_possible_class(cpu: usize, rank: u8) -> bool {
     if cpu >= RUNNABLE_STATE.len() {
         return true;
+    }
+    // The mask remembers every class this CPU has ever seen. The live count
+    // is exact: with no exception published, every runnable slot here is in
+    // the default class, so nothing outranks a default or higher class.
+    if rank >= SchedClass::Default.rank() && class_fifo_uniform(cpu) {
+        return false;
     }
     let higher = u8::MAX << rank.saturating_add(1);
     RUNNABLE_STATE[cpu].class_mask.load(Ordering::Acquire) & higher != 0
@@ -3723,6 +3775,10 @@ pub(crate) struct TaskSlot {
     /// writes it. Initialised to the target CPU's `VFLOOR` at admission so a new
     /// task gets no unbounded head-start.
     pub(crate) vruntime: u64,
+    /// The CPU whose `class_fifo_exceptions` counts this slot, or
+    /// [`CLASS_FIFO_UNCOUNTED`]. Written only by
+    /// [`publish_class_fifo_shape`] and [`retire_class_fifo_shape`].
+    class_fifo_cpu: u32,
 }
 
 impl TaskSlot {
@@ -4061,9 +4117,6 @@ pub fn init() {
         *PARKED[cpu].lock() = Some(ParkedTasks::new());
         RUNNABLE_STATE[cpu].peer.store(false, Ordering::Release);
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
-        RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
-            .store(true, Ordering::Release);
         let _ = URGENT_WAKE[cpu].take_task();
     }
     // Wire the default `ClassScheduler` into the policy slot
@@ -4112,9 +4165,6 @@ pub fn __reset_queues_for_test() {
         }
         RUNNABLE_STATE[cpu].peer.store(false, Ordering::Release);
         RUNNABLE_STATE[cpu].class_mask.store(0, Ordering::Release);
-        RUNNABLE_STATE[cpu]
-            .class_fifo_uniform
-            .store(true, Ordering::Release);
         let _ = URGENT_WAKE[cpu].take_task();
         IDLE_BALANCE_KICKED[cpu].store(false, Ordering::Relaxed);
     }
@@ -5149,8 +5199,9 @@ fn try_activate_parked_local(cell: &WakeCell) -> bool {
             unlink_parked_wake(cpu, cell);
             entry
         };
+        let mut entry = entry;
         publish_possible_class(cpu, entry.slot.spec.class.rank());
-        publish_class_fifo_shape(cpu, &entry.slot);
+        publish_class_fifo_shape(cpu, &mut entry.slot);
         note_runnable_peer(cpu as u32, entry.slot.id.raw());
         queue.push_back(entry.slot);
         true
@@ -5511,8 +5562,15 @@ pub fn __test_take_wake_cpu(waker: &Waker) -> Option<u32> {
 /// Publish parked ownership, then recheck the wake after the SeqCst token
 /// store. Paired with the waker's SeqCst flag swap and token load, this closes
 /// the store/load race where both sides would otherwise miss one another.
-fn park_slot(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) -> Option<ParkedSlot> {
+fn park_slot(
+    cpu: usize,
+    mut slot: TaskSlot,
+    reason: policy::TaskEnqueueReason,
+) -> Option<ParkedSlot> {
     let id = slot.id;
+    // A sleeping slot does not shape the run queue. Every path that makes it
+    // runnable again publishes it first.
+    retire_class_fifo_shape(&mut slot);
     let mut parked = PARKED[cpu].lock();
     let slots = parked.as_mut().expect("scheduler: park before init");
     let index = slots.insert(cpu, ParkedSlot { slot, reason });
@@ -5589,7 +5647,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
     }
     // Publish the conservative ClassScheduler shortcut guard before the slot
     // can become visible either in READY or in the remote wake inbox.
-    publish_class_fifo_shape(cpu, &slot);
+    publish_class_fifo_shape(cpu, &mut slot);
     note_runnable_peer(cpu as u32, slot.id.raw());
     let me = narf_lib::percpu::current_cpu();
 
@@ -5813,6 +5871,7 @@ where
         rt_reservation: None,
         nproc_guard: None,
         vruntime: 0,
+        class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -5885,6 +5944,7 @@ where
         rt_reservation: Some(reservation),
         nproc_guard: None,
         vruntime: 0,
+        class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -6182,6 +6242,7 @@ where
         rt_reservation: None,
         nproc_guard: Some(NprocGuard::new()),
         vruntime: 0,
+        class_fifo_cpu: CLASS_FIFO_UNCOUNTED,
     };
     // Maintained live-task count (issue #2134): balances `Drop for
     // TaskSlot`.
@@ -6753,9 +6814,12 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                     .lock()
                     .as_mut()
                     .and_then(|parked| parked.remove(&target));
-                let entry = entry?;
+                let mut entry = entry?;
                 unlink_parked_wake(cpu, &entry.slot.awake);
                 activated_reason = Some(entry.reason);
+                // The slot is queue-visible from here on, whichever way the
+                // donation below ends.
+                publish_class_fifo_shape(cpu, &mut entry.slot);
                 ready.push_back(entry.slot);
                 ready.len() - 1
             };
@@ -6861,9 +6925,9 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
                     } else {
                         park_slot(cpu, slot, reason)
                     };
-                    if let Some(ParkedSlot { slot, reason }) = activated {
+                    if let Some(ParkedSlot { mut slot, reason }) = activated {
                         publish_possible_class(cpu, slot.spec.class.rank());
-                        publish_class_fifo_shape(cpu, &slot);
+                        publish_class_fifo_shape(cpu, &mut slot);
                         note_runnable_peer(cpu as u32, slot.id.raw());
                         ready.push_back(slot);
                         if let Some(scheduler) =
@@ -6933,7 +6997,7 @@ pub fn donate_to(target: TaskId, cap: &Cap<Task, Invoke>) -> Result<(), DonateEr
             }
             if activated_reason.is_some() {
                 publish_possible_class(cpu, slot.spec.class.rank());
-                publish_class_fifo_shape(cpu, &slot);
+                publish_class_fifo_shape(cpu, &mut slot);
             }
             match placement {
                 crate::donation::EnqueueDonee::HeadOfQueue => ready.push_front(slot),

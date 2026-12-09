@@ -1552,6 +1552,17 @@ pub(crate) fn account_task_runtime(cpu: usize, task: TaskId, cycles: u64, reason
     });
 }
 
+/// Picks that took the homogeneous-FIFO shortcut below, for the tests that
+/// prove the shortcut is in use.
+#[cfg(any(test, feature = "kernel-test"))]
+static CLASS_FIFO_FAST_PICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[doc(hidden)]
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn class_fifo_fast_pick_count() -> u64 {
+    CLASS_FIFO_FAST_PICKS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Pop a validated policy selection from the CPU's ready queue.
 pub(crate) fn pick_next_slot(
     scheduler: Option<&dyn Scheduler>,
@@ -1632,14 +1643,17 @@ pub(crate) fn pick_next_slot(
         && q.front().is_some_and(|slot| slot.awake.executor_runnable());
 
     // The common executor queue contains only always-eligible Default/NORMAL
-    // tasks. Enqueue and live-priority mutation publish a monotone per-CPU
-    // guard before any exception becomes queue-visible, so the head is the
+    // tasks. Enqueue and live-priority mutation count an exception on this
+    // CPU before it becomes queue-visible, and the count falls again when the
+    // exception parks, moves or is dropped, so with a zero count the head is the
     // ClassScheduler's next FIFO position. Sleeping tasks are owned by the
     // per-CPU PARKED map, so READY's head is runnable except during a bounded
     // direct-handoff claim. This turns each common pick into one deque pop;
     // buddy ordering, a claimed head, mixed classes/priorities, budgets, and
     // cap-gated tasks retain the authoritative scan below.
     if class_fifo_fast {
+        #[cfg(any(test, feature = "kernel-test"))]
+        CLASS_FIFO_FAST_PICKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Mirror the full scan's peer refresh before detaching the winner. A
         // queue with one slot has no peer; retaining a stale true there makes
         // sched_yield repeatedly switch to an empty executor. Publish before

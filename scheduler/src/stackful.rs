@@ -10023,6 +10023,197 @@ pub mod tests {
         }
     }
 
+    /// A slot that needs more than default-class FIFO selection closes the
+    /// direct transfer and the O(1) pick only while it is published on the
+    /// CPU. No queue reset runs between its departure and the checks: the
+    /// count must fall on its own.
+    fn smoke_direct_handoff_resumes_after_exception_leaves() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        use narf_capabilities::{Cap, Grant};
+        use narf_lib::sync::IrqSafeSpinLock;
+
+        const BOUND: usize = 64;
+        struct State {
+            target_waker: IrqSafeSpinLock<Option<Waker>>,
+            target_runs: AtomicU32,
+            exception_ran: AtomicBool,
+            failure: AtomicU32,
+            finished: AtomicBool,
+        }
+        impl State {
+            fn fail(&self, code: u32) {
+                let _ = self
+                    .failure
+                    .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+        crate::__reset_queues_for_test();
+        let cap: Cap<crate::SchedPolicy, Grant> = Cap::bootstrap();
+        if crate::install_scheduler(&cap, crate::ClassScheduler).is_err() {
+            return TestResult::Fail("install_scheduler(Class) failed");
+        }
+        let cpu = this_cpu();
+        if !crate::class_fifo_uniform(cpu) {
+            return TestResult::Fail("an empty CPU did not start with the uniform FIFO shape");
+        }
+        let pinned = crate::affinity::Affinity::pinned(crate::affinity::CpuId(cpu as u32));
+        let state = Arc::new(State {
+            target_waker: IrqSafeSpinLock::new(None),
+            target_runs: AtomicU32::new(0),
+            exception_ran: AtomicBool::new(false),
+            failure: AtomicU32::new(0),
+            finished: AtomicBool::new(false),
+        });
+        let options = crate::StackfulOptions {
+            no_preempt: true,
+            ..Default::default()
+        };
+        let child = state.clone();
+        let target = crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("target wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                // Arm before counting the run, so the root never sees a run
+                // whose waker is not yet published.
+                *child.target_waker.lock() = Some(cx.waker().clone());
+                // The third run is the direct transfer; it parks again, so
+                // the task completes on an ordinary executor dispatch.
+                if child.target_runs.fetch_add(1, Ordering::AcqRel) < 3 {
+                    Poll::Pending
+                } else {
+                    *child.target_waker.lock() = None;
+                    Poll::Ready(())
+                }
+            }),
+            options,
+        );
+        let parent = state.clone();
+        crate::spawn_stackful_with_options(
+            core::future::poll_fn(move |cx| {
+                let cell = crate::scheduler_wake_cell(cx.waker()).expect("root wake cell");
+                cell.direct_eligible.store(true, Ordering::Release);
+                let cpu = this_cpu();
+                if parent.target_runs.load(Ordering::Acquire) != 1 {
+                    parent.fail(1);
+                    return Poll::Ready(());
+                }
+                // A niced slot becomes runnable on this CPU.
+                let ran = parent.clone();
+                crate::spawn_with_spec(
+                    async move {
+                        if crate::class_fifo_uniform(this_cpu()) {
+                            ran.fail(2);
+                        }
+                        ran.exception_ran.store(true, Ordering::Release);
+                    },
+                    crate::TaskSpec {
+                        priority: crate::priority::Priority(-20),
+                        affinity: pinned,
+                        ..crate::TaskSpec::unthrottled()
+                    },
+                );
+                if crate::class_fifo_uniform(cpu) {
+                    parent.fail(3);
+                }
+                let refused = direct_handoff_count();
+                let wake = parent.target_waker.lock().take().expect("target armed");
+                crate::wake_preempt_task(wake, target.raw());
+                if !cooperative_yield() {
+                    parent.fail(4);
+                }
+                // The niced slot was queued: nothing may run ahead of it.
+                if direct_handoff_count() != refused {
+                    parent.fail(5);
+                }
+                // It outranks this task, so it has run and gone by now. Give
+                // the target its turn to park again as well.
+                for _ in 0..BOUND {
+                    if parent.target_runs.load(Ordering::Acquire) >= 2 {
+                        break;
+                    }
+                    let _ = cooperative_yield();
+                }
+                if !parent.exception_ran.load(Ordering::Acquire)
+                    || parent.target_runs.load(Ordering::Acquire) != 2
+                {
+                    parent.fail(6);
+                    return Poll::Ready(());
+                }
+                if !crate::class_fifo_uniform(cpu) {
+                    parent.fail(7);
+                }
+                let before = direct_handoff_count();
+                let wake = parent
+                    .target_waker
+                    .lock()
+                    .take()
+                    .expect("target armed again");
+                crate::wake_preempt_task(wake, target.raw());
+                if !cooperative_yield() {
+                    parent.fail(8);
+                }
+                if direct_handoff_count() == before {
+                    parent.fail(9);
+                }
+                if parent.target_runs.load(Ordering::Acquire) != 3 {
+                    parent.fail(10);
+                }
+                let wake = parent.target_waker.lock().take();
+                if let Some(wake) = wake {
+                    wake.wake();
+                }
+                parent.finished.store(true, Ordering::Release);
+                Poll::Ready(())
+            }),
+            options,
+        );
+        let saved = USE_OWN_STACK.swap(true, Ordering::AcqRel);
+        crate::run_until_empty();
+        // The O(1) pick: two ordinary slots on the CPU that held the niced one.
+        let fast = crate::policy::class_fifo_fast_pick_count();
+        for _ in 0..2 {
+            crate::spawn_with_spec(
+                async {},
+                crate::TaskSpec {
+                    affinity: pinned,
+                    ..crate::TaskSpec::unthrottled()
+                },
+            );
+        }
+        let uniform = crate::class_fifo_uniform(cpu);
+        crate::run_until_empty();
+        USE_OWN_STACK.store(saved, Ordering::Release);
+        let fast_picks = crate::policy::class_fifo_fast_pick_count().wrapping_sub(fast);
+        let failure = state.failure.load(Ordering::Acquire);
+        let finished = state.finished.load(Ordering::Acquire);
+        crate::__reset_queues_for_test();
+        match failure {
+            0 => {}
+            1 => return TestResult::Fail("root ran before the target armed its waker"),
+            2 => return TestResult::Fail("a running niced slot left the FIFO shape uniform"),
+            3 => return TestResult::Fail("a queued niced slot left the FIFO shape uniform"),
+            4 | 8 => return TestResult::Fail("root could not yield"),
+            5 => return TestResult::Fail("a direct transfer ran ahead of a queued niced slot"),
+            6 => return TestResult::Fail("the niced slot or the target did not run in turn"),
+            7 => return TestResult::Fail("the FIFO shape stayed closed after the niced slot left"),
+            9 => return TestResult::Fail("no direct transfer after the niced slot left"),
+            10 => return TestResult::Fail("the direct transfer did not run the exact wakee"),
+            _ => return TestResult::Fail("unexpected FIFO shape recovery failure"),
+        }
+        if !finished {
+            return TestResult::Fail("FIFO shape recovery root did not finish");
+        }
+        if !uniform || fast_picks == 0 {
+            return TestResult::Fail("the O(1) pick did not resume after the niced slot left");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_direct_handoff_resumes_after_exception_leaves
+    );
+
     fn smoke_direct_exit_returns_to_runnable_root() -> TestResult {
         direct_exit_fixture(DirectExitCase::RunnableRoot)
     }
