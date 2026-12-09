@@ -7,7 +7,9 @@
 //   https://github.com/torvalds/linux/blob/v7.4-rc6/kernel/sched/fair.c
 
 //! The executor's Linux scheduler tunables, as runtime values the hot paths
-//! read with one relaxed load (`/sys/kernel/debug/sched/` writes them):
+//! read with relaxed loads (`/sys/kernel/debug/sched/` writes them; the
+//! cycles getters also read the calibrated ns→cycles scale, so
+//! `base_slice_cycles` in default mode is three relaxed loads, not one):
 //!
 //! - `migration_cost_ns` (`sysctl_sched_migration_cost`, 500 µs): how long
 //!   after it last ran a task counts as cache-hot, so a steal or push leaves
@@ -21,12 +23,21 @@
 //!   scale on each read, so the default is the same wall time on every CPU
 //!   model; a write is clamped to the range Linux gives a custom fair slice
 //!   (`__setparam_fair`: 0.1 ms to 100 ms), the bound NARF's tick / CPL3
-//!   preemption needs to stay meaningful.
+//!   preemption needs to stay meaningful. Before TSC calibration
+//!   `ns_to_cycles` is the identity, so the enforced cycles are the raw
+//!   ns count until the scale lands — see [`base_slice_cycles`].
 //!
-//! LINUX-GAP: Linux's default is `sysctl_sched_base_slice` = 0.75 ms scaled
-//! by `1 + ilog2(min(online CPUs, 8))` (`SCHED_TUNABLESCALING_LOG`, 3 ms on
-//! eight or more CPUs). NARF does not scale (`tunable_scaling` reads 0) and
-//! uses a fixed 2.5 ms.
+//! LINUX-GAP: Linux's default is `sysctl_sched_base_slice` = 0.70 ms scaled
+//! by `1 + ilog2(min(online CPUs, 8))` (`SCHED_TUNABLESCALING_LOG`, 2.8 ms on
+//! eight or more CPUs), verified against torvalds/linux v7.4-rc6
+//! `kernel/sched/fair.c` (`sysctl_sched_base_slice = 700000ULL`). NARF
+//! does not scale (`tunable_scaling` reads 0) and uses a fixed 2.5 ms.
+//!
+//! NOTE: this fair base slice (2.5 ms) is a different value from the EEVDF
+//! virtual-deadline horizon `EEVDF_BASE_SLICE` (`DEFAULT_SLICE_CYCLES / 16`,
+//! ~625 µs at 3.3 GHz) in `scheduler/src/lib.rs`, which is a batching
+//! hysteresis, not a run-time slice; in Linux the EEVDF slice *is*
+//! `sysctl_sched_base_slice`.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -100,8 +111,25 @@ pub fn set_base_slice_ns(ns: u64) -> u64 {
     ns
 }
 
-/// The base slice in TSC cycles (dispatch path: one relaxed load, plus the
-/// calibrated ns→cycles scale while the default is in effect).
+/// The base slice in TSC cycles (dispatch path: one relaxed load for the
+/// stored value, plus the calibrated ns→cycles scale — two more relaxed
+/// loads — while the default is in effect).
+///
+/// Before `calibrate_clocks()` runs, `ns_to_cycles` is the identity
+/// (`time/src/wall.rs`: mult = 1, shift = 0), so the default reads back
+/// as 2,500,000 cycles — ~0.53 ms on a 4.69 GHz TSC, ~0.76 ms at 3.3 GHz —
+/// while [`base_slice_ns`] still reports 2,500,000 ns. Boot closes that
+/// window before any user task can poll: on x86_64 `frame` calibrates in
+/// `init_hpet_and_calibrate_tsc` before the initcall stages (and
+/// `run_stage` re-attempts it at the top of every stage); on aarch64 the
+/// counter is calibrated from `CNTFRQ_EL0` early in boot; user tasks only
+/// start after the stages (`boot_userspace_init`) and first poll in
+/// `run_until_empty`. If every calibration source fails, boot logs
+/// `tsc: calibration failed — running in raw-tick units` and continues
+/// with `cycles_per_ns` stuck at 1, so the enforced slice stays short
+/// indefinitely while the knob reports 2.5 ms; the per-poll re-read
+/// self-corrects if calibration lands later. Kernel stackful tasks are
+/// unaffected (they use `DEFAULT_SLICE_CYCLES`, not this).
 #[inline]
 pub fn base_slice_cycles() -> u64 {
     match BASE_SLICE_CYCLES.load(Ordering::Relaxed) {
@@ -113,6 +141,9 @@ pub fn base_slice_cycles() -> u64 {
 /// Put the base slice back to the executor default (smokes).
 #[doc(hidden)]
 pub fn __reset_base_slice() {
-    BASE_SLICE_NS.store(0, Ordering::Relaxed);
+    // Same store order as `set_base_slice_ns` (cycles, then ns) so a
+    // concurrent reader never observes the two getters skewed in opposite
+    // directions across a set and a reset.
     BASE_SLICE_CYCLES.store(0, Ordering::Relaxed);
+    BASE_SLICE_NS.store(0, Ordering::Relaxed);
 }

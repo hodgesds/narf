@@ -1102,8 +1102,14 @@ pub struct TaskSpec {
   (`sysctl_sched_nr_migrate`, 32; 0 stops idle balancing), each re-checked
   against the floor and the window. A user task without a custom slice runs
   `tunables::base_slice_ns` (default `DEFAULT_BASE_SLICE_NS`, 2.5 ms,
-  converted with the calibrated TSC scale; a write is clamped to 0.1–100 ms). The hot paths read each tunable with one relaxed
-  load.
+  converted with the calibrated TSC scale; a write is clamped to 0.1–100 ms).
+  Before TSC calibration the enforced cycles are the raw ns count (the scale
+  is the identity until `calibrate_clocks()` runs); boot calibrates before
+  the first user-task poll, and on total calibration failure boot logs and
+  continues with the enforced slice short while the knob still reports
+  2.5 ms. The hot paths read each tunable with relaxed loads: one for the
+  stored value, plus the calibrated ns→cycles scale where a cycles getter converts (`base_slice_cycles`
+  in default mode is three relaxed loads: the stored cycles, then the scale's mult and shift).
 - **A woken task is runnable wherever it is held.** Besides its ready queue a
   CPU holds woken tasks it has not activated yet: cross-CPU enqueues in its
   wake inbox, and woken sleepers still in its parked set. They count toward
