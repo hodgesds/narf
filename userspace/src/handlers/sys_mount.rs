@@ -328,11 +328,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // `chdir("/tmp"); mkdir("newroot"); mount("newroot", "newroot", NULL,
     // MS_BIND | MS_REC, NULL)` — and treating "newroot" as "/newroot" made
     // that -ENOENT.
-    let target = if target_path.starts_with('/') {
-        resolve_from_pin(current_task_id(), target_path.as_str())
-    } else {
-        resolve_from_pin(current_task_id(), target_path.as_str())
-    };
+    // `resolve_from_pin` starts an absolute path at the root pin and a
+    // relative one at the pwd pin, so there is no branch to take here.
+    let target = resolve_from_pin(current_task_id(), target_path.as_str());
     // `mount(2)` resolves symlinks in the target before attaching. Fedora's
     // `/var/mail -> spool/mail` is one ordinary example: binding the link
     // inode as a file mount makes later namespace remounts fail instead of
@@ -419,9 +417,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // to the working directory. For every other mount the source is a device
     // or a label and is left as given.
     const SOURCE_IS_PATH: u64 = (1 << 12) | (1 << 13); // MS_BIND | MS_MOVE
-    let source_resolved = if source_path.starts_with('/') {
-        resolve_from_pin(current_task_id(), source_path.as_str())
-    } else if !source_path.is_empty() && args.arg3 & SOURCE_IS_PATH != 0 {
+    let source_resolved = if source_path.starts_with('/')
+        || (!source_path.is_empty() && args.arg3 & SOURCE_IS_PATH != 0)
+    {
         resolve_from_pin(current_task_id(), source_path.as_str())
     } else {
         source_path.clone()
