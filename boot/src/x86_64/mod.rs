@@ -32,8 +32,9 @@ static mut MEMORY_MAP_LEN: usize = 0;
 /// (the multiboot2 mmap / PVH memmap `type`), for `/sys/firmware/memmap`.
 static mut MEMORY_MAP_TYPES: [u32; MAX_MEM_REGIONS] = [0; MAX_MEM_REGIONS];
 /// The map handed to `frame/` when the handoff kept firmware data out of
-/// usable RAM ([`crate::esrt`], [`crate::bgrt`]); `MEMORY_MAP` keeps the
-/// bootloader's view. Each kept range splits at most one region in three.
+/// usable RAM ([`crate::esrt`], [`crate::bgrt`], [`crate::memattr`]);
+/// `MEMORY_MAP` keeps the bootloader's view. Each kept range adds at most
+/// two regions.
 static mut KERNEL_MAP: [MemRegion; MAX_MEM_REGIONS + 2] = [MemRegion {
     start: PhysAddr::new(0),
     len: 0,
@@ -45,6 +46,13 @@ static mut KERNEL_MAP_BGRT: [MemRegion; MAX_MEM_REGIONS + 4] = [MemRegion {
     len: 0,
     kind: MemRegionKind::Reserved,
 }; MAX_MEM_REGIONS + 4];
+/// The map after the Memory Attributes Table is carved out of
+/// [`KERNEL_MAP_BGRT`]'s.
+static mut KERNEL_MAP_MEMATTR: [MemRegion; MAX_MEM_REGIONS + 6] = [MemRegion {
+    start: PhysAddr::new(0),
+    len: 0,
+    kind: MemRegionKind::Reserved,
+}; MAX_MEM_REGIONS + 6];
 
 /// One entry of the bootloader's memory map with its raw E820 type
 /// (1 RAM, 2 reserved, 3 ACPI, 4 NVS, 5 unusable, 7 pmem, 12 legacy pram,
@@ -243,6 +251,9 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
     let regions = reserve_esrt(regions);
     // efi_bgrt_init → efi_mem_reserve: the boot logo too.
     let regions = reserve_bgrt(regions);
+    // efi_config_parse_tables + efi_memattr_init: find the Memory
+    // Attributes Table before SetVirtualAddressMap and keep it.
+    let regions = reserve_memattr(regions);
 
     Ok(BootInfo {
         memory_map: regions,
@@ -310,6 +321,54 @@ fn reserve_bgrt(regions: &'static [MemRegion]) -> &'static [MemRegion] {
         return regions;
     }
     crate::bgrt::record_accepted(bgrt);
+    carved
+}
+
+/// `regions` with the Memory Attributes Table's page-rounded range carved
+/// out of usable RAM, as [`reserve_esrt`] does for the ESRT, and the
+/// outcome recorded for `frame/` ([`crate::memattr::handoff`]). Runs before
+/// `frame/`'s `SetVirtualAddressMap`, after which the system table no
+/// longer names its configuration table by physical address. The table is
+/// optional: it never fails the boot.
+fn reserve_memattr(regions: &'static [MemRegion]) -> &'static [MemRegion] {
+    let Some(systab) = crate::firmware::firmware_handoff().efi_system_table else {
+        return regions;
+    };
+    // efi_memattr_init runs only with an EFI memory map, whose stride
+    // bounds the table's descriptor size.
+    if crate::firmware::efi_memory_map().is_none() {
+        return regions;
+    }
+    let stride = crate::firmware::efi_memory_map_descriptor_size();
+    // Before `init_mmu` the boot.S identity map covers [0, 4 GiB).
+    let read = crate::esrt::early_reader(narf_memory::mapped_window_end());
+    let table = match crate::memattr::find(systab, stride, &read) {
+        None => return regions,
+        Some(Err(refused)) => {
+            crate::memattr::record(Err(refused));
+            return regions;
+        }
+        Some(Ok(table)) => table,
+    };
+    let not_kept = |regions| {
+        crate::memattr::record(Err(crate::memattr::Refused::NotKept(table)));
+        regions
+    };
+    let Some((lo, hi)) = table.reservation() else {
+        return not_kept(regions);
+    };
+    // SAFETY: single-threaded boot; KERNEL_MAP_MEMATTR is written only
+    // here, before the returned slice is handed out.
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_MAP_MEMATTR) };
+    let Ok(n) = crate::esrt::carve(regions, lo, hi, out) else {
+        return not_kept(regions);
+    };
+    let out: &'static [MemRegion] = out;
+    let carved = &out[..n];
+    if validate_memory_map(carved).is_err() {
+        return not_kept(regions);
+    }
+    crate::memattr::record(Ok(table));
     carved
 }
 

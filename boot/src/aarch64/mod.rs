@@ -336,6 +336,19 @@ fn esrt_reservation() -> Option<(u64, u64)> {
     crate::esrt::find(systab, map, &read)?.reservation()
 }
 
+/// The Memory Attributes Table the EFI handoff publishes
+/// ([`crate::memattr`]), read through the direct map as [`store_efi_handoff`]
+/// reads the EFI memory map. Before `frame/`'s `SetVirtualAddressMap`,
+/// which converts the system table's `ConfigurationTable` pointer.
+fn memattr_handoff() -> Option<Result<crate::memattr::MemAttr, crate::memattr::Refused>> {
+    let systab = crate::firmware::firmware_handoff().efi_system_table?;
+    // efi_memattr_init runs only with an EFI memory map.
+    crate::firmware::efi_memory_map()?;
+    let stride = crate::firmware::efi_memory_map_descriptor_size();
+    let read = crate::esrt::early_reader(narf_memory::direct_map_phys_end());
+    crate::memattr::find(systab, stride, &read)
+}
+
 /// Parse a Linux-compatible U-Boot-style FDT handoff.
 ///
 /// Tolerates a null or bogus DTB pointer: when QEMU's `-kernel` path
@@ -466,6 +479,25 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
                     }
                 }
             }
+        }
+        // efi_config_parse_tables + efi_memattr_init: the Memory Attributes
+        // Table, kept out of the allocator. Recorded as used only when kept.
+        match memattr_handoff() {
+            None => {}
+            Some(Err(refused)) => crate::memattr::record(Err(refused)),
+            Some(Ok(table)) => match table.reservation() {
+                Some((lo, hi))
+                    if reservation_len + usize::from(initramfs.is_some()) < reservations.len() =>
+                {
+                    reservations[reservation_len] = Reservation {
+                        addr: lo,
+                        size: hi - lo,
+                    };
+                    reservation_len += 1;
+                    crate::memattr::record(Ok(table));
+                }
+                _ => crate::memattr::record(Err(crate::memattr::Refused::NotKept(table))),
+            },
         }
         if let Some(initrd) = initramfs {
             if reservation_len == reservations.len() {

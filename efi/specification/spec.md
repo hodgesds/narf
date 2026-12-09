@@ -85,7 +85,10 @@ UEFI Runtime Services + variable + time codecs.
   writable iff not `RO` and executable iff not `XP`
   (`efi_update_mem_attr`). Tables with version > 2, a descriptor
   size outside [40, memory-map stride] or more than 64k entries are
-  ignored, as Linux's `efi_memattr_init` does.
+  ignored, as Linux's `efi_memattr_init` does. The boot handoff
+  locates the table before `SetVirtualAddressMap` and keeps it out
+  of the page allocator (`narf_boot::memattr`, boot/ §3); the frame
+  reads it from there.
 
 ## Out of scope
 

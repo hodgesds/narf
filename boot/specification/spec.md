@@ -194,6 +194,33 @@ size. The page-rounded image is kept out of usable RAM like the ESRT, and
 `accepted()` returns the table only when it was (or the image is empty),
 for `/sys/firmware/acpi/bgrt/`.
 
+```rust
+// narf_boot::memattr — EFI Memory Attributes Table at handoff
+// (Linux efi_config_parse_tables MEMATTR row + efi_memattr_init).
+pub struct MemAttr { pub phys: u64, pub size: u64 }    // efi_mem_attr_table, tbl_size
+impl MemAttr { pub fn reservation(&self) -> Option<(u64, u64)>; } // page-rounded
+pub enum Refused {
+    Unreadable { phys: u64 },                           // "Failed to map"
+    Rejected { phys: u64, version: u32, descriptor_size: u32,
+               entry_count: u32, error: narf_efi::memattr::TableError },
+    NotKept(MemAttr),                                   // no room to reserve
+}
+pub fn find(efi_system_table: u64, stride: usize,
+            read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Result<MemAttr, Refused>>;
+pub fn handoff() -> Option<Result<MemAttr, Refused>>;
+```
+
+With an EFI system table and memory map in the handoff, `parse_raw` looks the
+table up through the configuration table, applies `efi_memattr_init`'s header
+checks (version ≤ 2, descriptor size in [40, memory-map stride], at most 64k
+entries) and keeps the table's page-rounded range out of usable RAM, whatever
+its memory type (x86_64: a further copy of the map with the range split out
+as `Kernel`; aarch64: one more reservation). `handoff()` is `Ok` only for a
+table that was kept; `frame/`'s `efi_runtime` reads it from there when it maps
+the firmware window, and reports an `Err` as Linux's `efi_memattr_init` does.
+The table is optional: a refused table, or a map with no room, never fails the
+boot.
+
 **Handoff validation checks (binding):**
 
 1. Every retained memory-map region is non-empty, its end address does
@@ -239,6 +266,18 @@ from turning into a kernel-side memory-corruption primitive.
   critical section per `console/` §3.1. `boot/` is responsible for
   passing both the physical UART base and the kernel-virtual UART
   base to `memory/` as part of the MMU-bringup input.
+- **The EFI configuration table is walked by physical address only
+  before `SetVirtualAddressMap`.** The transition converts the system
+  table's `ConfigurationTable` pointer to its runtime virtual address
+  (EDK2 `RuntimeDriverSetVirtualAddressMap`; the entries' table
+  pointers stay physical). Linux reads the tables in `efi_init`, before
+  the transition; `parse_raw` does the same for the Memory Attributes
+  Table, the ESRT and the BGRT, and records what it found. A walk after
+  the transition must first map the pointer back through the final
+  memory map's runtime descriptors, as `/sys/firmware/efi` does. A table
+  that may live in RAM the allocator is given (`EfiBootServicesData`) is
+  kept out of the allocator by `parse_raw`, before `frame/` builds it
+  (Linux `efi_mem_reserve` / `memblock_reserve`).
 
 ## 5. Architecture notes
 
@@ -378,4 +417,10 @@ the kernel's register or struct layout.
 
 ## 10. Open questions
 
-(none — all v0.1 questions resolved in §8)
+- Two lookups still walk the EFI configuration table after
+  `SetVirtualAddressMap` without mapping the converted pointer back (§4):
+  `firmware/smbios`'s `efi_smbios_tables` (dmi-scan falls back to the
+  loader's tag-13 copy) and `tcg2_log_tables` (measured boot misses
+  `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`). Both should take addresses recorded
+  at handoff, as Linux's `efi_config_parse_tables` records `efi.smbios3`
+  and `efi.tpm_final_log`.

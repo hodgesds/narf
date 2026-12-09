@@ -25,6 +25,7 @@ pub mod dtb_crc;
 pub mod esrt;
 pub mod firmware;
 pub mod info;
+pub mod memattr;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
