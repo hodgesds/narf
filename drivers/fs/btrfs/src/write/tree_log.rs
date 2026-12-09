@@ -702,7 +702,7 @@ pub(crate) async fn sync_log<B: BlockDevice + 'static>(
     raw[format::OFF_LOG_ROOT..format::OFF_LOG_ROOT + 8].copy_from_slice(&root.to_le_bytes());
     raw[format::OFF_LOG_ROOT_LEVEL] = level;
     crate::checksum::stamp_block(vol.csum_type(), &mut raw)?;
-    vol.write_superblock(&raw).await?;
+    vol.write_log_superblock(&raw).await?;
     vol.note_log_synced();
     let mut log = vol.tree_log().lock().await;
     if log.gen == gen {

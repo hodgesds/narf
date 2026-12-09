@@ -587,7 +587,10 @@ running transaction's). The inode lock is dropped, and the log is synced
 (`tree_log::sync_log`, Linux `btrfs_sync_log`): a log root tree naming every
 log tree is written, the last commit's superblock is waited for, and that
 superblock is rewritten with `log_root`/`log_root_level` set — pre-flush,
-FUA primary, mirrors, as for a commit. Concurrent `fsync`s share a sync
+then the FUA primary of each member only
+(`BtrfsVolume::write_log_superblock`; Linux `write_all_supers` with
+`max_mirrors = 1` from `btrfs_sync_log`): the mirrors keep the commit's
+image until the next commit. Concurrent `fsync`s share a sync
 (`log_transid` against the synced count); an inode already in the log and
 unchanged since writes nothing. A commit's superblock drops the pointer
 (`read_raw_superblock`), which is the end of the log.

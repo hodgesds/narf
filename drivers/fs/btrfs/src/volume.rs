@@ -2162,6 +2162,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// Replace one member with another device while retaining its devid, UUID,
     /// and physical stripe offsets. Only allocated device extents are copied.
+    ///
+    /// The running transaction commits first, and the transaction stays
+    /// closed until the replacement's superblock is written (Linux
+    /// `btrfs_dev_replace_start` commits before the copy). The copy then
+    /// sees every block the member holds, and the superblock rewritten at
+    /// the end names no tree-log: no `fsync` can log into a transaction
+    /// that is closed, and the commit dropped the last log.
     pub async fn replace_device(&self, devid: u64, target: Arc<B>) -> Result<(), FsError> {
         if !self.supports_writes() {
             return Err(FsError::ReadOnly);
@@ -2169,6 +2176,8 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         if crate::rw_gate::active_profile() == crate::rw_gate::Profile::RootRw {
             return Err(FsError::Unsupported);
         }
+        let _admin = self.begin_admin().await?;
+        self.sync_to_disk().await?;
         let source = self.member(devid)?;
         if self
             .devices
@@ -5190,8 +5199,32 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.write_superblock_unchecked(raw).await
     }
 
+    /// [`Self::write_superblock`] for a tree-log sync: the same superblock
+    /// generation, now naming a log, written to the primary copy of each
+    /// member only. Linux `write_all_supers` writes one copy when called
+    /// from `btrfs_sync_log` (`max_mirrors = 1`, the transaction not yet
+    /// UNBLOCKED); the mirrors keep the commit's image, which names no log,
+    /// until the next commit rewrites all of them.
+    pub(crate) async fn write_log_superblock(&self, raw: &[u8]) -> Result<(), FsError> {
+        if self.core_read_only()
+            || self.degraded
+            || self.aborted.load(core::sync::atomic::Ordering::Acquire)
+        {
+            return Err(FsError::ReadOnly);
+        }
+        let result = self.write_all_supers(raw, 1).await;
+        if result.is_err() {
+            // `btrfs_sync_log`: a failed superblock write aborts the
+            // transaction (`btrfs_abort_transaction`).
+            self.abort_transaction();
+        }
+        result
+    }
+
     async fn write_superblock_unchecked(&self, raw: &[u8]) -> Result<(), FsError> {
-        let result = self.write_all_supers(raw).await;
+        let result = self
+            .write_all_supers(raw, format::SUPERBLOCK_MIRROR_OFFSETS.len())
+            .await;
         if result.is_ok() {
             if let Some(gen) = format::super_generation(raw) {
                 self.note_durable(gen);
@@ -5218,7 +5251,10 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     ///    durable with the next transaction's pre-flush). A failed mirror is
     ///    tolerated; a failed primary counts against the device, and the
     ///    commit fails once more devices fail than `num_devices - 1`.
-    async fn write_all_supers(&self, raw: &[u8]) -> Result<(), FsError> {
+    ///
+    /// `max_mirrors` copies at most, the primary first (Linux: all of them
+    /// for a commit, one for a log sync).
+    async fn write_all_supers(&self, raw: &[u8], max_mirrors: usize) -> Result<(), FsError> {
         if raw.len() != format::SUPERBLOCK_SIZE {
             return Err(FsError::InvalidData);
         }
@@ -5246,7 +5282,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             // because the partition behind it is larger.
             let dev_total = format::le64(&*member.dev_item.lock(), 8).unwrap_or(0);
             let fits_below = dev_total.min(member.capacity);
-            for &offset in &format::SUPERBLOCK_MIRROR_OFFSETS {
+            for &offset in format::SUPERBLOCK_MIRROR_OFFSETS.iter().take(max_mirrors) {
                 if offset + format::SUPERBLOCK_SIZE as u64 >= fits_below
                     && offset != format::SUPERBLOCK_OFFSET
                 {
