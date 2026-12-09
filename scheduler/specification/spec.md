@@ -1065,6 +1065,46 @@ pub struct CpuInfo { pub id: CpuId, pub node: NumaNodeId, pub smt_sibling_of: Op
   two cache-competing tasks on SMT siblings unless explicitly opted
   in (see §3.4).
 
+**The placement view (`scheduler/src/topology.rs`).** What placement reads
+today is three 64-bit masks per CPU, published once by the CPU itself when it
+enters the scheduler (`steal::register_current_cpu`) and read with relaxed
+loads afterwards:
+
+| Mask | Linux | Source |
+|------|-------|--------|
+| SMT siblings | `cpu_smt_mask(cpu)` | `arch` `cache_topology::current_core_id()` (x86_64; other architectures: one thread per core) |
+| last-level cache | `sched_domain_span(sd_llc)` | `cache_topology::current_llc_id()` (zero when unknown) |
+| NUMA node | node span | ACPI SRAT (`narf_acpi::cpu_node`; zero when unknown) |
+
+`smt_active()` (Linux `sched_smt_active()`) is true once two registered CPUs
+share a core. Each LLC has one cache line of shared state,
+`has_idle_cores` (Linux `sched_domain_shared`): a CPU that halts with every
+SMT sibling idle sets it (`__update_idle_core`), and a wake-time search that
+finds no idle core clears it. A sibling that is not schedulable (offline,
+`Draining`, `Starting`) counts as absent, so the thread left on its core is
+an idle core.
+
+```rust
+/// Linux `sched_set_itmt_core_prio(prio, cpu)`: a higher value is a more
+/// preferred core. Callable again at any time; the next balance pass reads it.
+pub fn sched_set_itmt_core_prio(prio: i32, cpu: u32);
+/// Linux `sched_set_itmt_support()`: turn asym packing on. Idempotent.
+pub fn sched_set_itmt_support();
+/// Linux `sched_clear_itmt_support()`. Idempotent.
+pub fn sched_clear_itmt_support();
+```
+
+The cpufreq driver is the caller: `power/`'s amd-pstate path passes each
+CPU's CPPC highest performance (the preferred-core ranking) and enables
+support once every online CPU has reported and the rankings differ (Linux
+`amd_pstate_init_prefcore`, `amd_pstate_register_driver`). Priorities are
+plain per-CPU values read on demand; nothing caches a "preferred CPU", so a
+ranking the platform changes at run time takes effect at the next pass.
+Priorities are compared across the CPUs of one NUMA node (Linux: the
+levels up to the package carry `SD_ASYM_PACKING`), and with SMT a CPU's
+priority counts only while the rest of its core is idle
+(`sched_use_asym_prio`).
+
 ### 3.3 Affinity and placement
 
 ```rust
@@ -1197,8 +1237,20 @@ pub struct TaskSpec {
   An idle sibling is a halted, online, `Active`/`Idle` CPU inside the task's
   hard affinity: the policy's `select_task_rq` chooses it, and when the
   policy names none for a busy or stalled `home` the core uses
-  `select_idle_sibling` (waker's CPU if idle and node-local, then the nearest
-  idle CPU in `home`'s last-level cache, then in its NUMA node, then any).
+  `select_idle_sibling`: the waker's CPU if idle and cache-local
+  (`wake_affine_idle`); then inside `home`'s last-level cache a **fully idle
+  core before an idle SMT thread** — while the LLC's `has_idle_cores` is set,
+  the first CPU after `home` whose whole core is idle (`select_idle_core`),
+  else the first idle thread that scan passed, clearing the flag; while it is
+  clear, an idle thread of `home`'s own core (`select_idle_smt`), then the
+  first idle CPU (`select_idle_cpu`); then the NUMA node and then any CPU,
+  where Linux's fast path does not look, again a fully idle core first.
+  Without SMT this is the nearest idle CPU, as before. The search takes no
+  lock and writes only the LLC's flag. It does not read core priorities:
+  Linux's `select_idle_sibling` does not either, and the ranking acts through
+  asym packing below. Linux's `SIS_UTIL` bound on the scan (`nr_idle_scan`,
+  from the LLC's PELT utilisation) is not applied; a scan is one pass over a
+  mask of at most 64 CPUs.
   A cross-CPU enqueue onto a CPU that is not rescheduling stages the slot in
   that CPU's wake inbox as before and IPIs one halted, schedulable, allowed CPU
   to pull it instead of IPI-ing the stalled target. Each wake or enqueue sends
@@ -1218,10 +1270,57 @@ pub struct TaskSpec {
   or a one-task load difference, accounting for the parent which is still
   executing the fork burst. This retains sibling distribution toward genuinely
   idle CPUs when earlier children park during setup and disappear from
-  instantaneous runnable load.
+  instantaneous runnable load. With SMT, an unloaded CPU whose whole core is
+  unloaded comes before one beside a loaded sibling (Linux
+  `sched_balance_find_dst_group`, `group_has_spare`: the group with the most
+  idle CPUs), and the rotating preference breaks ties among those. Fork
+  placement does not read core priorities (`update_pick_idlest`:
+  `group_asym_packing` is "not used in the slow wakeup path").
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
   authoritative.
+- **Queued work goes to a fully idle core first.** The idle CPU an enqueuer
+  or a stalled CPU's tick kicks to pull queued work (`kick_idle_puller`,
+  `kick_idle_balance_from_tick`), and the peer `ClassScheduler`'s tick pass
+  sheds to, is one whose SMT siblings are idle too when there is one, and the
+  idle thread of a busy core only otherwise (Linux `should_we_balance`). Under
+  asym packing it is the most preferred idle core of the node. Without SMT
+  and without a ranking the choice is unchanged (the nearest halted CPU
+  above the victim).
+- **A task running alone is moved when a better core is idle** (active
+  balance; Linux `need_active_balance` → `active_load_balance_cpu_stop`). A
+  running task is in no queue, so no idle CPU can pull it. Its own CPU's tick
+  decides, once per balance interval (one millisecond per CPU of the LLC
+  while it sees an imbalance, twice that while it does not: Linux's
+  `sd->min_interval` and `max_interval` for an idle CPU at the multi-core
+  level), when the CPU has no other runnable or staged work, work stealing
+  is on and the task is not realtime:
+  - *Asym packing* (`group_asym_packing`, `asym_active_balance`): the task's
+    core has exactly one busy CPU, and an allowed CPU on a fully idle core of
+    the node outranks the core's most preferred CPU. The most preferred such
+    CPU is the destination. The move is immediate.
+  - *SMT balance* (`group_smt_balance`): another CPU of the task's core is
+    running a task, and an allowed CPU in the LLC sits on a fully idle core.
+    Under asym packing the destination is the most preferred such core and
+    the move is immediate; otherwise it is the nearest one and the move
+    happens on the fourth consecutive pass that finds the same imbalance
+    (`imbalanced_active_balance`: `nr_balance_failed > cache_nice_tries + 2`).
+
+  Nothing moves when every core is busy: siblings stay paired, and a task is
+  never moved to a lower ranked core except to leave a shared one. The tick
+  records the destination in its CPU's own state (`rq->active_balance`,
+  `rq->push_cpu`) and requests a reschedule; the executor carries the move
+  out where it owns the slot again, at poll return (or, for a task a direct
+  handoff ran, at the top of its next round), through the ordinary
+  `enqueue_on(.., Migrated)` path, after re-checking that the destination is
+  still an idle CPU on an idle core, that the task's current affinity and the
+  steal strategy's `allow_steal` admit it, and that the slot is dispatchable.
+  The cache-hot window does not apply (`LBF_ACTIVE_LB`). A task that slept,
+  exited or was pulled in between is not moved. The state is written only by
+  its own CPU; a move sends at most the one wake IPI of the enqueue. Linux
+  reaches the best ranked idle core through successive pulls by whichever
+  idle CPU balances next; here the source names it directly, so the resting
+  place is the same and the task moves once.
 - Runtime affinity updates are published in a task-identity registry so
   a currently-polled slot cannot miss them. A parked slot whose queue is
   excluded is moved immediately; a running cooperative continuation is
@@ -1244,7 +1343,8 @@ pub struct TaskSpec {
   caller's online CPU instead of admitting an unrunnable slot. Subsequent
   runtime updates reject an empty effective mask.
 - **`smt_share: Require`** is opt-in (latency-sensitive driver pairs
-  that benefit from sharing an LLC).
+  that benefit from sharing an LLC). `TaskSpec::smt` is carried but not yet
+  consulted: SMT placement above is Linux's and treats every task alike.
 - Native domain callers that restrict another domain's tasks require
   `Cap<CpuAffinity, Pin>`; the capability-bearing control surface remains
   separate from Linux process compatibility. The Linux-compat
@@ -1707,6 +1807,16 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
   Migrated)` under the owner's locks above. No periodic timer is part of the
   guarantee; the only residual wait is a CPU whose own task wakes a peer that
   last ran on that same CPU and then keeps the CPU with interrupts masked.
+- **A running task changes CPU only at its executor's ownership boundary.**
+  An active-balance move (§3.3) is decided on the task's own CPU, recorded in
+  that CPU's own state, and carried out by that CPU's executor once the poll
+  has returned and it holds the whole slot, through the same
+  `enqueue_on(..., Migrated)` an affinity change uses. No other CPU reads or
+  writes the request, and no CPU touches a slot that another CPU's poll
+  still owns. The destination, the task's current hard affinity and the
+  steal strategy's consent are checked at that boundary, not at the tick.
+  While a request names the running task, `has_other_runnable_work` reports
+  work, so the tick's ordinary preemption returns the task to its executor.
 - `has_other_runnable_work` may return a false positive under queue contention
   but never blocks to refine the answer. A false result means the caller can
   elide a voluntary self-yield without withholding the CPU from known work.

@@ -2553,3 +2553,122 @@ fn smoke_scheduler_wake_on_moves_wakee() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler/wake_on", smoke_scheduler_wake_on_moves_wakee);
+
+/// Runs `ticks` times; each run takes one timer tick's balance decision and
+/// then comes back to the executor still runnable, as a preempted task does.
+struct TickedProbe {
+    slot: usize,
+    ticks: usize,
+}
+
+impl Future for TickedProbe {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        PROBE_LAST_CPU[this.slot].store(narf_lib::percpu::current_cpu(), Ordering::Release);
+        PROBE_POLLS[this.slot].fetch_add(1, Ordering::AcqRel);
+        if this.ticks == 0 {
+            return Poll::Ready(());
+        }
+        this.ticks -= 1;
+        crate::kick_idle_balance_from_tick();
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// A task running alone on a core the platform ranks low is moved, when its
+/// poll returns, to the idle core ranked higher. A task on the best ranked
+/// core stays, a ranking changed at run time decides the next pass, and a
+/// task pinned to its CPU is not moved.
+fn smoke_sched_lone_task_moves_to_best_ranked_idle_core() -> TestResult {
+    if narf_lib::smp::ever_online_bitmap() != 1 {
+        return TestResult::Skip("requires exclusive ownership of fake CPU 1");
+    }
+    let me = narf_lib::percpu::current_cpu();
+    if me != 0 {
+        return TestResult::Skip("runs on the boot CPU");
+    }
+    let topology = crate::topology::current();
+    if topology.asym_span(me) & 0b10 == 0 || topology.smt_mask(me) != 1 {
+        return TestResult::Skip("fake CPU 1 is outside the boot CPU's span");
+    }
+    reset_probes();
+    let stealing = crate::STEAL_ENABLED.load(Ordering::Acquire);
+    let packing = topology.asym_packing();
+    let ranking = [topology.core_prio(0), topology.core_prio(1)];
+    // An idle CPU 1 on a core of its own.
+    narf_lib::smp::__test_fake_online(1);
+    crate::policy::__test_set_cpu_state(CpuId(1), CpuState::Idle);
+    crate::__test_set_cpu_halted(1, true);
+    crate::__test_clear_need_resched(1);
+    crate::enable_work_stealing();
+    crate::sched_set_itmt_support();
+
+    // One pass: a lone task takes a tick and returns to the executor.
+    // Reports where the task was queued afterwards.
+    let pass = |probe: usize, spec: TaskSpec, prio: [i32; 2]| {
+        crate::__reset_queues_for_test();
+        crate::sched_set_itmt_core_prio(prio[0], 0);
+        crate::sched_set_itmt_core_prio(prio[1], 1);
+        let id = crate::spawn_with_spec(
+            TickedProbe {
+                slot: probe,
+                ticks: 1,
+            },
+            spec,
+        );
+        crate::poll_one_round();
+        let here = crate::READY[me]
+            .lock()
+            .as_ref()
+            .is_some_and(|queue| queue.iter().any(|slot| slot.id == id));
+        let pending = crate::ACTIVE_BALANCE[me].push_cpu.load(Ordering::Relaxed) != 0;
+        (here, staged_enqueues(1), pending)
+    };
+    let pinned = TaskSpec {
+        affinity: Affinity::pinned(CpuId(me as u32)),
+        ..TaskSpec::kernel_any()
+    };
+    let moved = pass(0, any_cpu_preferring(me), [100, 200]);
+    let best = pass(1, any_cpu_preferring(me), [200, 100]);
+    let reranked = pass(2, any_cpu_preferring(me), [200, 250]);
+    let stays = pass(3, pinned, [100, 200]);
+    // Asym packing off: the ranking no longer moves anything.
+    crate::sched_clear_itmt_support();
+    let off = pass(0, any_cpu_preferring(me), [100, 200]);
+
+    crate::sched_set_itmt_core_prio(ranking[0], 0);
+    crate::sched_set_itmt_core_prio(ranking[1], 1);
+    if packing {
+        crate::sched_set_itmt_support();
+    }
+    if !stealing {
+        crate::disable_work_stealing();
+    }
+    narf_lib::smp::mark_offline(1);
+    crate::__test_set_cpu_halted(1, false);
+    crate::policy::__test_set_cpu_state(CpuId(1), CpuState::Offline);
+    crate::__test_clear_need_resched(me);
+    reset_probes();
+    if moved != (false, 1, false) {
+        return TestResult::Fail("lone task was not moved to the better ranked idle core");
+    }
+    if best != (true, 0, false) {
+        return TestResult::Fail("task on the best ranked core was moved");
+    }
+    if reranked != (false, 1, false) {
+        return TestResult::Fail("a ranking raised at run time was not followed");
+    }
+    if stays != (true, 0, false) {
+        return TestResult::Fail("a task pinned to its CPU was moved");
+    }
+    if off != (true, 0, false) {
+        return TestResult::Fail("task moved with asym packing off");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/topology",
+    smoke_sched_lone_task_moves_to_best_ranked_idle_core
+);

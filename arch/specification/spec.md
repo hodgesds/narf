@@ -85,6 +85,15 @@ cache leaves in hardware order, or an empty slice when unavailable.
 Each leaf exposes its geometry and Linux cache ID. `CpuCache::shares_with`
 compares physical sharing across CPUs, including AMD cache-complex boundaries.
 `cpu_cluster_id(cpu)` returns the Linux x86 L2 topology ID when available.
+`current_core_id() -> Option<u32>` returns the executing CPU's physical-core
+identity: its extended APIC ID with the SMT bits shifted out (the SMT level
+of leaf 0x1F / 0x80000026 / 0x0B as Linux `topo_subleaf` reads it, or
+`ThreadsPerCore` of leaf 0x8000001E on AMD/Hygon family 17h and later
+without one, `parse_8000_001e`). Two CPUs are SMT siblings exactly when
+their identities are equal (`match_smt`: same package, die and core).
+`None` when neither leaf describes the SMT level; the scheduler then treats
+the CPU as the only thread of its core. `cpu_core_id(cpu)` returns the
+identity `cpu` published.
 `cpu_amd_die_node(cpu)` returns the hardware node ID on AMD/Hygon packages
 with more than one node.
 

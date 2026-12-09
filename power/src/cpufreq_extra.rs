@@ -272,11 +272,9 @@ fn status_show() -> String {
     String::from("active\n")
 }
 
-/// `prefcore_show` (`str_enabled_disabled`).
-///
-/// LINUX-GAP: this reports the hardware's preferred-core ranking
-/// (`amd_detect_prefcore`); NARF's scheduler does not yet steer work by it
-/// (no ITMT core priorities).
+/// `prefcore_show` (`str_enabled_disabled`): the hardware's preferred-core
+/// ranking (`amd_detect_prefcore`), which the scheduler's ITMT asym packing
+/// steers work by (see `narf_scheduler::sched_set_itmt_core_prio`).
 fn prefcore_show() -> Result<String, FsError> {
     let detected = prefcore_detected().ok_or(FsError::NoDevice)?;
     Ok(String::from(if detected {

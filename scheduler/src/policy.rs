@@ -761,14 +761,14 @@ impl Scheduler for PriorityScheduler {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ClassScheduler;
 
-/// Shared wake-time idle-sibling selection — Linux `select_idle_sibling`
-/// intersected with the wakee's affinity, policy-agnostic. Wake-affine
-/// first (waker's CPU when idle and node-local: the producer→consumer IPC
-/// shape), then the nearest idle CPU sharing `prev_cpu`'s last-level cache
-/// (Linux scans `sd_llc`), then the nearest node-local idle CPU scanning
-/// outward from `prev_cpu`, then any idle CPU. `None` keeps the wakee on
-/// `prev_cpu` rather than stacking it onto another BUSY CPU. CPUs whose LLC
-/// is unknown are not treated as sharing one.
+/// Shared wake-time idle-CPU selection — Linux `select_idle_sibling`
+/// intersected with the wakee's affinity, policy-agnostic: wake-affine
+/// first (the waker's CPU when idle and cache-local: the producer→consumer
+/// IPC shape), then inside `prev_cpu`'s last-level cache a fully idle core
+/// before an idle SMT thread, steered by the LLC's idle-core hint, then the
+/// node, then any CPU. `None` keeps the wakee on `prev_cpu` rather than
+/// stacking it onto another BUSY CPU. The rules and their Linux sources are
+/// on [`crate::topology::SchedTopology::select_idle_sibling`].
 ///
 /// Both the EEVDF and Class policies use this. The Class policy — the boot
 /// DEFAULT — previously inherited the trait's `None` stub, so a wake NEVER
@@ -782,52 +782,7 @@ pub(crate) fn select_idle_sibling(
     is_idle: &dyn Fn(CpuId) -> bool,
     allowed: &dyn Fn(CpuId) -> bool,
 ) -> Option<CpuId> {
-    let node = narf_acpi::cpu_node(prev_cpu.0);
-    let same_node = |c: CpuId| node.is_none() || narf_acpi::cpu_node(c.0) == node;
-    // Linux `wake_affine_idle`: an idle waker takes the wake only when it
-    // shares a cache with `prev_cpu` ("otherwise an interrupt intensive
-    // workload could force all tasks onto one node"). Unknown LLCs fall back
-    // to the node test.
-    let shares_cache = |c: CpuId| match (crate::steal::llc_id(prev_cpu), crate::steal::llc_id(c)) {
-        (Some(a), Some(b)) => a == b,
-        _ => same_node(c),
-    };
-    if waker_cpu != prev_cpu
-        && is_online(waker_cpu)
-        && is_idle(waker_cpu)
-        && shares_cache(waker_cpu)
-        && allowed(waker_cpu)
-    {
-        return Some(waker_cpu);
-    }
-    let max = narf_lib::percpu::MAX_CPUS as u32;
-    if let Some(llc) = crate::steal::llc_id(prev_cpu) {
-        for i in 1..max {
-            let cpu = CpuId((prev_cpu.0 + i) % max);
-            if crate::steal::llc_id(cpu) == Some(llc)
-                && is_online(cpu)
-                && is_idle(cpu)
-                && allowed(cpu)
-            {
-                return Some(cpu);
-            }
-        }
-    }
-    if node.is_some() {
-        for i in 1..max {
-            let cpu = CpuId((prev_cpu.0 + i) % max);
-            if is_online(cpu) && is_idle(cpu) && same_node(cpu) && allowed(cpu) {
-                return Some(cpu);
-            }
-        }
-    }
-    for i in 1..max {
-        let cpu = CpuId((prev_cpu.0 + i) % max);
-        if is_online(cpu) && is_idle(cpu) && allowed(cpu) {
-            return Some(cpu);
-        }
-    }
-    None
+    crate::topology::current().select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
 }
 
 impl Scheduler for ClassScheduler {
@@ -1008,11 +963,31 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     let loads = crate::peer_loads(&mut buf);
     // `peer_loads` already excludes this CPU's own (lock-contended) entry as busy
     // and reports only Active/Idle peers; pick the lightest, idle preferred.
-    let Some(target) = loads
-        .iter()
-        .filter(|l| l.cpu != cpu)
-        .min_by_key(|l| (l.nr_queued, !l.idle))
-    else {
+    // Among equals, a CPU whose SMT siblings are idle too comes before the
+    // idle thread of a busy core (Linux `should_we_balance`), and under asym
+    // packing the most preferred core first: where the task would be moved
+    // next anyway.
+    let topology = crate::topology::current();
+    let (smt, asym) = (topology.smt_active(), topology.asym_packing());
+    let (mut present, mut idle) = (0u64, 0u64);
+    if smt {
+        for load in loads.iter().filter(|l| l.cpu.0 < u64::BITS) {
+            present |= 1u64 << load.cpu.0;
+            if load.idle && load.nr_queued == 0 {
+                idle |= 1u64 << load.cpu.0;
+            }
+        }
+    }
+    let sibling_idle = |c: usize| present & (1u64 << c) == 0 || idle & (1u64 << c) != 0;
+    let Some(target) = loads.iter().filter(|l| l.cpu != cpu).min_by_key(|l| {
+        let c = l.cpu.0 as usize;
+        (
+            l.nr_queued,
+            !l.idle,
+            smt && !topology.is_core_idle(c, &sibling_idle),
+            core::cmp::Reverse(if asym { topology.core_prio(c) } else { 0 }),
+        )
+    }) else {
         return;
     };
     // Single local scan: count runnable work AND remember the first task that
