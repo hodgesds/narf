@@ -47,6 +47,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::dir::{for_each_entry, ftype, parse_entry};
 use super::inode::{Inode, S_IFMT};
+use super::superblock::compat;
 use super::volume::Ext2Volume;
 
 #[derive(Debug, Copy, Clone)]
@@ -1442,6 +1443,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// place, so the records not touched keep their offsets across both.
     /// `DIR_POS_FIRST` reads from byte 0, where the on-disk `.` and `..`
     /// (which the VFS passes over) lead the listing.
+    ///
+    /// An indexed directory (`EXT4_INDEX_FL` on a `dir_index` filesystem)
+    /// is read in hash order from hash positions instead, as
+    /// `ext4_dx_readdir` reads it: a leaf split moves records, so their
+    /// offsets do not last (`Ext2Volume::dx_readdir`).
     fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
         Box::pin(async move {
             let inode = self.load_inode().await?;
@@ -1451,7 +1457,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                 return Ok(out);
             }
             let mut unknown_types = Vec::new();
-            self.walk_dir_from(&inode, from, |name, ino, ft, next| {
+            let mut push = |name: &str, ino: u32, ft: u8, next: u64| {
                 let file_type = match ft {
                     ftype::DIR => FileType::Dir,
                     ftype::SYMLINK => FileType::Symlink,
@@ -1471,8 +1477,22 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
                     next,
                 });
                 out.len() < max
-            })
-            .await?;
+            };
+            let indexed =
+                self.volume.superblock.feature_compat & compat::DIR_INDEX != 0 && inode.is_htree();
+            let hashed = if indexed {
+                self.volume.dx_readdir(&inode, pos, max).await?
+            } else {
+                None
+            };
+            match hashed {
+                Some(names) => {
+                    for (name, next) in names {
+                        push(&name.name, name.inode, name.file_type, next);
+                    }
+                }
+                None => self.walk_dir_from(&inode, from, push).await?,
+            }
             for (index, ino) in unknown_types {
                 out[index].file_type = Self::inode_file_type(&self.volume.read_inode(ino).await?);
             }

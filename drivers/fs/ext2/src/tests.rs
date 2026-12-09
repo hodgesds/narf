@@ -2183,6 +2183,114 @@ kernel_test_in!(
     smoke_ext4_metadata_csum_htree_insert_delete_survives_remount
 );
 
+/// `ext4_dx_readdir`: an indexed directory is read in hash order from hash
+/// positions, so a leaf split between two reads — which moves the upper
+/// half of the leaf's hashes to a new block and packs the rest to the front
+/// of the old one — skips none of the names present throughout.
+///
+/// The names are made in descending hash order, the names made after the
+/// first read hash above all of them, and the first read stops part-way:
+/// a reader resuming at a byte offset in the split leaf would find the
+/// lowest names packed below it.
+fn smoke_ext4_htree_readdir_survives_a_leaf_split() -> TestResult {
+    use alloc::collections::BTreeSet;
+
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FsInstance, DIR_POS_FIRST};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let image = match build_ext4_metadata_csum_htree_fixture() {
+        Ok(image) => image,
+        Err(error) => return TestResult::Fail(error),
+    };
+    let device = RamBlockDevice::from_image(512, image);
+    let volume = match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(volume)) => volume,
+        _ => return TestResult::Fail("HTREE fixture did not mount"),
+    };
+    let root = volume.root();
+    let version = super::htree::lookup_hash_version(
+        super::htree::hash_version::TEA,
+        volume.superblock.hash_unsigned(),
+    );
+    // Long names, so a 1 KiB leaf fills after a few of them.
+    let mut names: Vec<(u32, String)> = (0..24)
+        .map(|i| {
+            let name = alloc::format!("htree-readdir-{i:02}-{}", "x".repeat(80));
+            let hash = super::htree::ext4fs_dirhash(
+                name.as_bytes(),
+                version,
+                &volume.superblock.hash_seed,
+            )
+            .map_or(0, |hash| hash.hash);
+            (hash, name)
+        })
+        .collect();
+    names.sort();
+    let later = names.split_off(7);
+    let mut present: BTreeSet<String> = BTreeSet::new();
+    present.insert(String::from("data"));
+    for (_, name) in names.iter().rev() {
+        if !matches!(poll_once(root.create(name)), Some(Ok(_))) {
+            return TestResult::Fail("creating a name in the HTREE leaf failed");
+        }
+        present.insert(name.clone());
+    }
+    let dir_size = || match poll_once(volume.read_inode(2)) {
+        Some(Ok(inode)) => inode.size,
+        _ => 0,
+    };
+    let before = dir_size();
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let first = match poll_once(root.readdir_async(DIR_POS_FIRST, 7)) {
+        Some(Ok(entries)) => entries,
+        _ => return TestResult::Fail("the first read of the HTREE directory failed"),
+    };
+    let Some(mut pos) = first.last().map(|entry| entry.next) else {
+        return TestResult::Fail("the first read of the HTREE directory was empty");
+    };
+    seen.extend(first.into_iter().map(|entry| entry.name));
+
+    for (_, name) in &later {
+        if dir_size() > before {
+            break;
+        }
+        if !matches!(poll_once(root.create(name)), Some(Ok(_))) {
+            return TestResult::Fail("creating a name that splits the leaf failed");
+        }
+    }
+    if dir_size() <= before {
+        return TestResult::Fail("fixture: the HTREE leaf never split");
+    }
+
+    for _ in 0..64 {
+        let batch = match poll_once(root.readdir_async(pos, 3)) {
+            Some(Ok(entries)) => entries,
+            _ => return TestResult::Fail("reading on after the leaf split failed"),
+        };
+        let done = batch.len() < 3;
+        if let Some(last) = batch.last() {
+            pos = last.next;
+        }
+        seen.extend(batch.into_iter().map(|entry| entry.name));
+        if done {
+            return if present.is_subset(&seen) {
+                TestResult::Pass
+            } else {
+                TestResult::Fail("a name present throughout the read was skipped by a leaf split")
+            };
+        }
+    }
+    TestResult::Fail("the read after the leaf split never finished")
+}
+kernel_test_in!(
+    "drivers/fs/ext2/readdir",
+    smoke_ext4_htree_readdir_survives_a_leaf_split
+);
+
 fn smoke_ext4_mount_extent_round_trip() -> TestResult {
     // End-to-end ext4: mount an EXTENT-based image, enumerate the root,
     // look up `data`, and read it back — driving the extent-tree block

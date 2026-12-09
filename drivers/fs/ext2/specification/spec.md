@@ -89,8 +89,21 @@ A device without `BlockFeature::Discard` fails the ioctl with
   offset of a record and an entry's `next` the offset of the record after it
   (`ext2_readdir`); a position whose record was unlinked (folded into the
   one before it) resumes at the next record boundary of its block, as
-  `ext2_validate_entry` revalidates it. HTREE directories are read the same
-  linear way, not in hash order with hash cookies (`ext4_dx_readdir`).
+  `ext2_validate_entry` revalidates it. An HTREE directory (`EXT4_INDEX_FL`
+  on a `dir_index` volume) is read in hash order instead (`ext4_dx_readdir`,
+  `Ext2Volume::dx_readdir`): a position is `hash2pos` of a name's hash
+  (major hash without its low bit above the minor hash), each read walks
+  whole leaves from the `dx_probe` of that hash until it has a name past the
+  batch and the next leaf does not continue a hash, and the end is
+  `EXT4_HTREE_EOF_32BIT << 32`, below the VFS's mount positions (Linux's
+  64-bit end is `LLONG_MAX`). A leaf split moves records but no hash, so a
+  listing that spans one skips nothing. An unusable root (`ERR_BAD_DX_DIR`)
+  falls back to the linear read. Unlike Linux, a one-block unindexed
+  directory on a `dir_index` volume stays linear (`is_dx_dir` hashes it
+  too, because `make_indexed_dir` later indexes it, which NARF does not:
+  its offsets would change meaning as it grows), and names whose 63-bit
+  positions are equal are returned again by a read resumed between them
+  (Linux keeps the rest of the chain in the open file, `extra_fname`).
 - The per-volume DMA scratch pool is a bounded async resource. Exhaustion
   registers the filesystem task's waker; returning a buffer wakes one waiter.
   Dropping a waiting future removes its own registration.

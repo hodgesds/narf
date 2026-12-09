@@ -9,7 +9,10 @@
 // - fs/ext4/namei.c (GPL-2.0-only)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/fs/ext4/namei.c
 //   Original authors: Remy Card, Linus Torvalds
-// Modified for NARF. Attribution updated 2026-12-04.
+// - fs/ext4/dir.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/fs/ext4/dir.c
+//   Original authors: Remy Card, Linus Torvalds, Daniel Phillips
+// Modified for NARF. Attribution updated 2026-12-08 (hash-order readdir).
 
 //! ext3/4 HTREE directory indexing — read path.
 //!
@@ -56,6 +59,8 @@
 //! file): `htree_split_leaf` — when `dir_mut::dir_insert` finds a
 //! full HTREE leaf, this splits it into two blocks and updates the
 //! parent index node. Mirrors Linux `fs/ext4/namei.c::do_split`.
+//! Readdir (this file): an indexed directory is listed in hash order
+//! from hash positions, as `fs/ext4/dir.c::ext4_dx_readdir` lists it.
 
 /// Hash function discriminator (matches Linux `DX_HASH_*`).
 pub mod hash_version {
@@ -679,6 +684,307 @@ pub fn htree_split_leaf(
         new_block_data: new_block,
         split_hash,
     })
+}
+
+// ── HTREE readdir: hash order, hash positions ──────────────────────
+//
+// `ext4_dx_readdir` (fs/ext4/dir.c) over `ext4_htree_fill_tree` and
+// `htree_dirblock_to_tree` (fs/ext4/namei.c). A leaf split moves the upper
+// half of a leaf's hashes to a new block and packs the rest to the front of
+// the old one, so a byte offset taken before it no longer says how far a
+// reader got. A hash does: an indexed directory is listed in hash order and
+// an entry's position is its hash (`hash2pos`), which no split, insert or
+// unlink changes.
+
+use alloc::string::String;
+
+use narf_block::BlockDevice;
+use narf_filesystem::FsError;
+
+use super::dir::parse_entry;
+use super::inode::Inode;
+use super::volume::Ext2Volume;
+
+/// `hash2pos` for a 64-bit reader: the major hash without its low bit
+/// (clear in every name's hash) above the minor hash.
+pub fn dx_pos(hash: DirHash) -> u64 {
+    (u64::from(hash.hash >> 1) << 32) | u64::from(hash.minor)
+}
+
+/// `pos2maj_hash` and `pos2min_hash`: the hash a read from `pos` starts at.
+pub fn dx_hash_at(pos: u64) -> DirHash {
+    DirHash {
+        hash: ((pos >> 32) << 1) as u32,
+        minor: pos as u32,
+    }
+}
+
+/// The position after an indexed directory's last entry. Linux's
+/// `EXT4_HTREE_EOF_64BIT` is `LLONG_MAX`, where the VFS lists the mounts
+/// on a directory after its own entries; this is the first position past
+/// every name's instead: no name hashes to `HTREE_EOF_32BIT << 1`.
+pub const DX_POS_EOF: u64 = (HTREE_EOF_32BIT as u64) << 32;
+
+/// One name of an indexed directory, with the hash that places it
+/// (`struct fname`).
+#[derive(Debug, Clone)]
+pub struct DxName {
+    pub hash: DirHash,
+    pub name: String,
+    pub inode: u32,
+    pub file_type: u8,
+}
+
+/// `htree_dirblock_to_tree`: the live names of a directory block whose
+/// hash is at least `start`, appended to `out`. A malformed record ends
+/// the block, the rest silently ignored as Linux ignores it. `.` and `..`
+/// (which the VFS lists itself) and names that are not UTF-8 (which the
+/// linear walk passes over too) are left out.
+fn dx_block_names(
+    block: &[u8],
+    start: DirHash,
+    version: u8,
+    seed: &[u32; 4],
+    out: &mut Vec<DxName>,
+) {
+    let mut off = 0usize;
+    while let Some(entry) = parse_entry(block, off) {
+        off += usize::from(entry.rec_len);
+        if entry.inode == 0 || entry.name.is_empty() || entry.name == b"." || entry.name == b".." {
+            continue;
+        }
+        let Some(hash) = ext4fs_dirhash(entry.name, version, seed) else {
+            return;
+        };
+        if (hash.hash, hash.minor) < (start.hash, start.minor) {
+            continue;
+        }
+        let Ok(name) = core::str::from_utf8(entry.name) else {
+            continue;
+        };
+        out.push(DxName {
+            hash,
+            name: String::from(name),
+            inode: entry.inode,
+            file_type: entry.file_type,
+        });
+    }
+}
+
+/// One index block on the way from the root to a leaf (`struct dx_frame`).
+struct DxLevel {
+    block: Vec<u8>,
+    /// Where the entry array starts (the `(limit, count)` overlay).
+    entries: usize,
+    count: u16,
+    at: u16,
+}
+
+impl DxLevel {
+    fn word(&self, i: u16, half: usize) -> u32 {
+        let at = self.entries + 8 * usize::from(i) + 4 * half;
+        u32::from_le_bytes([
+            self.block[at],
+            self.block[at + 1],
+            self.block[at + 2],
+            self.block[at + 3],
+        ])
+    }
+
+    /// `dx_get_hash(at)`; meaningless for entry 0, whose word is the header.
+    fn hash(&self) -> u32 {
+        self.word(self.at, 0)
+    }
+
+    /// `dx_get_block(at)`: the logical directory block the entry points at.
+    fn block(&self) -> u64 {
+        u64::from(self.word(self.at, 1) & 0x0fff_ffff)
+    }
+
+    /// `dx_probe`'s search: the last entry whose hash is at most `hash`,
+    /// entry 0 covering everything below entry 1.
+    fn find(&mut self, hash: u32) {
+        let (mut lo, mut hi) = (1u16, self.count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.word(mid, 0) > hash {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        self.at = lo - 1;
+    }
+}
+
+impl<B: BlockDevice + 'static> Ext2Volume<B> {
+    /// `ext4_dx_readdir`: up to `max` names of the indexed directory `dir`
+    /// from position `pos` on, in hash order, each with the position of the
+    /// one after it (`DX_POS_EOF` after the last). `pos` is a hash
+    /// (`dx_pos`); `DIR_POS_FIRST` and below read from the first name.
+    ///
+    /// Names whose 63-bit positions are equal share a position, so a read
+    /// stopping between them returns the later ones again from there —
+    /// never fewer. Linux keeps the rest of such a chain in the open file
+    /// (`extra_fname`); NARF filesystems keep no per-open state here.
+    ///
+    /// `Ok(None)` when the root is not a usable index (`ERR_BAD_DX_DIR`):
+    /// the caller reads the directory linearly instead, as `ext4_readdir`
+    /// falls back.
+    pub(crate) async fn dx_readdir(
+        &self,
+        dir: &Inode,
+        pos: u64,
+        max: usize,
+    ) -> Result<Option<Vec<(DxName, u64)>>, FsError> {
+        if pos >= DX_POS_EOF || max == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let start = if pos <= narf_filesystem::DIR_POS_FIRST {
+            DirHash { hash: 0, minor: 0 }
+        } else {
+            dx_hash_at(pos)
+        };
+        let dir_blocks = dir.size.div_ceil(self.block_size() as u64);
+        let root_phys = self.map_block(dir, 0).await?;
+        if root_phys == 0 {
+            return Ok(None);
+        }
+        let root = self.read_block_view(root_phys).await?.to_vec();
+        let Some(info) = DxRoot::parse(&root) else {
+            return Ok(None);
+        };
+        if DX_ROOT_ENTRIES_OFF + 8 * usize::from(info.count) > root.len() {
+            return Ok(None);
+        }
+        let version = lookup_hash_version(info.hash_version, self.superblock.hash_unsigned());
+        let seed = self.superblock.hash_seed;
+
+        // `dx_probe` for the start hash.
+        let mut levels = Vec::with_capacity(usize::from(info.indirect_levels) + 1);
+        let mut root = DxLevel {
+            block: root,
+            entries: DX_ROOT_ENTRIES_OFF,
+            count: info.count,
+            at: 0,
+        };
+        root.find(start.hash);
+        levels.push(root);
+        for _ in 0..info.indirect_levels {
+            let child = levels.last().map_or(0, DxLevel::block);
+            let Some(mut node) = self.dx_read_node(dir, child, dir_blocks).await? else {
+                return Ok(None);
+            };
+            node.find(start.hash);
+            levels.push(node);
+        }
+
+        // `ext4_htree_fill_tree`: whole leaves, in index order, until there
+        // is one name more than `max` (whose position ends the batch) and
+        // the next leaf does not continue a hash the last one holds.
+        let mut names = Vec::new();
+        let mut leaves = 0u64;
+        loop {
+            let leaf = levels.last().map_or(0, DxLevel::block);
+            leaves += 1;
+            if leaf == 0 || leaf >= dir_blocks || leaves > dir_blocks {
+                return Err(FsError::Corrupted);
+            }
+            let phys = self.map_block(dir, leaf).await?;
+            if phys == 0 {
+                return Err(FsError::Corrupted);
+            }
+            let block = self.read_block_view(phys).await?;
+            dx_block_names(&block, start, version, &seed, &mut names);
+            match self.dx_next_leaf(dir, &mut levels, dir_blocks).await? {
+                None => break,
+                Some(hash) if names.len() > max && hash & 1 == 0 => break,
+                Some(_) => {}
+            }
+        }
+
+        // The rbtree order: by hash, then minor hash, then as read.
+        names.sort_by_key(|name| (name.hash.hash, name.hash.minor));
+        let mut names = names.into_iter().peekable();
+        let mut out = Vec::new();
+        while out.len() < max {
+            let Some(name) = names.next() else {
+                break;
+            };
+            let next = names.peek().map_or(DX_POS_EOF, |after| dx_pos(after.hash));
+            out.push((name, next));
+        }
+        Ok(Some(out))
+    }
+
+    /// An interior index block, logical block `logical` of `dir`, with its
+    /// entry array checked as `dx_probe` checks it. `None` when it is not
+    /// one.
+    async fn dx_read_node(
+        &self,
+        dir: &Inode,
+        logical: u64,
+        dir_blocks: u64,
+    ) -> Result<Option<DxLevel>, FsError> {
+        if logical == 0 || logical >= dir_blocks {
+            return Ok(None);
+        }
+        let phys = self.map_block(dir, logical).await?;
+        if phys == 0 {
+            return Ok(None);
+        }
+        let block = self.read_block_view(phys).await?.to_vec();
+        let bs = block.len();
+        // A dx_node opens with a fake dirent spanning the block.
+        if block[0..4] != [0; 4] || usize::from(u16::from_le_bytes([block[4], block[5]])) != bs {
+            return Ok(None);
+        }
+        let Some((count, _)) = dx_node_head(&block) else {
+            return Ok(None);
+        };
+        if DX_NODE_ENTRIES_OFF + 8 * usize::from(count) > bs {
+            return Ok(None);
+        }
+        Ok(Some(DxLevel {
+            block,
+            entries: DX_NODE_ENTRIES_OFF,
+            count,
+            at: 0,
+        }))
+    }
+
+    /// `ext4_htree_next_block` with `HASH_NB_ALWAYS`: step `levels` to the
+    /// next leaf and return the hash the step crossed (its low bit set when
+    /// the leaf continues the previous one's last hash); `None` after the
+    /// last leaf.
+    async fn dx_next_leaf(
+        &self,
+        dir: &Inode,
+        levels: &mut [DxLevel],
+        dir_blocks: u64,
+    ) -> Result<Option<u32>, FsError> {
+        let mut depth = levels.len();
+        loop {
+            if depth == 0 {
+                return Ok(None);
+            }
+            depth -= 1;
+            let level = &mut levels[depth];
+            if level.at + 1 < level.count {
+                level.at += 1;
+                break;
+            }
+        }
+        let hash = levels[depth].hash();
+        for below in depth + 1..levels.len() {
+            let child = levels[below - 1].block();
+            levels[below] = self
+                .dx_read_node(dir, child, dir_blocks)
+                .await?
+                .ok_or(FsError::Corrupted)?;
+        }
+        Ok(Some(hash))
+    }
 }
 
 #[cfg(test)]

@@ -1719,6 +1719,7 @@ call returns (`rm -r`, `find -delete`) sees every remaining name once.
 | btrfs | `DIR_INDEX` key offset; `next` = index + 1; `INT_MAX` (`LLONG_MAX` past it) after the last; a new name's index comes from a per-directory count that only grows while mounted, so a removed index is not reissued | `btrfs_real_readdir`, `btrfs_set_inode_index` |
 | tmpfs / ramfs (MemFs) | per-name offset in `3..S32_MAX`, given at link time cyclically, newest first; `S32_MAX` is the end; a rename to a new name takes a new offset, over a name that name's, an exchange keeps both | `simple_offset`, `offset_readdir` |
 | ext2 / ext3 / ext4 | byte offset of the record; a stale offset resumes at the next record boundary of its block | `ext2_readdir`, `ext4_readdir` (linear) |
+| ext4 HTREE directories | `hash2pos` of the name's hash, `(major >> 1) << 32 \| minor`, in hash order; `EXT4_HTREE_EOF_32BIT << 32` after the last | `ext4_dx_readdir` |
 | FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
 | MINIX | slot offset, rounded up to a slot | `minix_readdir` |
 | procfs root | fixed entries from 2, `self`/`thread-self` at 256/257, process `n` at `258 + n` | `proc_root_readdir`, `proc_pid_readdir` |
@@ -1736,10 +1737,11 @@ does not itself list there (a mount over a listed name only gives that
 entry the mount's type). A filesystem's own positions stay below that range.
 The NARF-native `listdir` keeps an ordinal cursor (`enumerate_async`).
 
-Known differences: ext4 HTREE directories are read linearly by byte offset,
-not in hash order with hash cookies (`ext4_dx_readdir`), so an entry a leaf
-split moves while a listing is in progress can be skipped or repeated;
-btrfs does not snapshot the directory's last index at open
+Known differences: ext4 HTREE names whose 63-bit positions are equal are
+returned again by a read resumed between them (Linux keeps the rest of the
+chain in the open file), and a one-block unindexed directory on a
+`dir_index` volume is read linearly, as NARF never indexes it later
+(`make_indexed_dir`); btrfs does not snapshot the directory's last index at open
 (`btrfs_opendir`'s `last_index`), so a name renamed within a directory
 during a listing can be listed again under its new index; kernfs
 directories do not keep the node a read stopped at (`file->private_data`),
