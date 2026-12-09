@@ -239,6 +239,62 @@ pub fn fwnode_connection_find_match<T>(
     None
 }
 
+/// `fwnode_connection_find_matches`: every connection `matcher` resolves,
+/// up to `max` — graph endpoints first, then `con_id` references, ordered
+/// as [`fwnode_connection_find_match`] orders them. The matcher sees the
+/// answers so far (Linux hands it the `matches` array as its `data`; the
+/// Type-C switch and mux matchers skip a device found twice).
+pub fn fwnode_connection_find_matches<T>(
+    node: &Fwnode,
+    con_id: &str,
+    max: usize,
+    mut matcher: impl FnMut(&Fwnode, Option<&str>, &[Result<T, i64>]) -> DevconMatch<T>,
+) -> Vec<Result<T, i64>> {
+    let mut out = Vec::new();
+    let Some(b) = backend(node) else {
+        return out;
+    };
+    // fwnode_graph_devcon_matches
+    for endpoint in b.graph_endpoints(node) {
+        if out.len() >= max {
+            return out;
+        }
+        let Some(remote) = b.graph_remote_port_parent(&endpoint) else {
+            continue;
+        };
+        if !fwnode_device_is_available(&remote) {
+            continue;
+        }
+        if let Some(hit) = matcher(&remote, Some(con_id), &out) {
+            out.push(hit);
+        }
+    }
+    // fwnode_devcon_matches
+    let mut index = 0;
+    while out.len() < max {
+        let Some(target) = b.find_reference(node, con_id, index) else {
+            break;
+        };
+        if let Some(hit) = matcher(&target, None, &out) {
+            out.push(hit);
+        }
+        index += 1;
+    }
+    out
+}
+
+/// `fwnode_get_name`: the node's name within its parent (an ACPI device
+/// node's NameSeg, `acpi_device_bid`); empty for a node without a backend.
+pub fn fwnode_get_name(node: &Fwnode) -> String {
+    backend(node).map(|b| b.name(node)).unwrap_or_default()
+}
+
+/// `fwnode_property_match_string(node, name, value) >= 0`: `value` is the
+/// string property, or one of the strings of the string-array property.
+pub fn fwnode_property_match_string(node: &Fwnode, name: &str, value: &str) -> bool {
+    backend(node).is_some_and(|b| b.property_match_string(node, name, value))
+}
+
 // ── Software nodes ────────────────────────────────────────────────
 
 /// One property value (Linux `struct property_entry` payload).

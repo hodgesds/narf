@@ -25,6 +25,7 @@
 //!     data_role — port `data_role` attribute            [Linux drivers/usb/typec/class.c]
 //!   fwnode   — firmware nodes, software nodes, lookup   [Linux drivers/base/{property,swnode}.c]
 //!   usb_role — USB role switch class                    [Linux drivers/usb/roles/class.c]
+//!   typec_mux — orientation switch / mode mux class     [Linux drivers/usb/typec/mux.c]
 //! ```
 //!
 //! ## Layer contract
@@ -63,6 +64,7 @@ pub mod fwnode;
 pub mod sysfs_bridge;
 pub mod typec;
 pub mod typec_class;
+pub mod typec_mux;
 pub mod usb_role;
 
 mod tests;

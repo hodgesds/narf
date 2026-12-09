@@ -41,6 +41,9 @@ pub mod data_role;
 pub mod devices;
 pub mod mux;
 pub mod pd;
+mod port_mux;
+
+pub use port_mux::{apply_deferred_typec_muxes, retry_deferred_typec_muxes};
 
 extern crate alloc;
 
@@ -236,6 +239,8 @@ struct ConnectorState {
     usb_role_deferred: bool,
     /// The port's sysfs node, for `data_role` change notification.
     kobj: Option<alloc::sync::Weak<narf_filesystem::sysfs::Kobject>>,
+    /// The orientation switch and mode mux (`typec_port.sw` / `.mux`).
+    port_mux: port_mux::PortMux,
 }
 
 impl core::fmt::Debug for ConnectorState {
@@ -331,6 +336,7 @@ impl TypecConnector {
                 usb_role: None,
                 usb_role_deferred: false,
                 kobj: None,
+                port_mux: port_mux::PortMux::default(),
             }),
         }
     }
@@ -447,6 +453,7 @@ impl TypecConnector {
         let mut g = self.inner.lock();
         g.fwnode = fwnode;
         g.role_sw = None;
+        g.port_mux = port_mux::PortMux::default();
     }
 
     pub fn fwnode(&self) -> Option<Fwnode> {

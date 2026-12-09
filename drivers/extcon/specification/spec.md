@@ -60,8 +60,8 @@ are looked up by `typec_class::lookup_mux` (Linux
 registered mux at TCPC publication (`publish_tcpc_connector`, Linux
 `tcpm_mux_set`, tcpm.c:1219). A connector with no registered mux keeps
 `mux: None` — no mux is invented, and no board wiring is assumed. The
-UCSI path never binds: firmware owns the mux there, and Linux UCSI
-never touches one (zero `mux` matches in `drivers/usb/typec/ucsi/ucsi.c`).
+UCSI path never binds a board mux: firmware owns PD policy there. It drives
+the firmware-node described switch / mux (`typec_mux`, below) instead.
 
 `usb_role` is the USB role switch class (Linux `drivers/usb/roles/class.c`).
 `usb_role_switch_register(UsbRoleSwitchDesc)` names a switch
@@ -99,6 +99,33 @@ and a deferred lookup is completed, once, when the switch registers
 `data_role` in Linux's bracketed format with `data_role_store`'s checks,
 waiting for the swap through `wait_sync`. Port driver ops (`dr_set`, the
 role switch, the `TypecMux`) are called with no connector lock held.
+
+`typec_mux` is the Type-C switch / mux class (Linux `drivers/usb/typec/mux.c`).
+`typec_switch_register(TypecSwitchDesc)` / `typec_mux_register(TypecMuxDesc)`
+name a provider `<name or parent>-switch` / `-mux` (one class namespace,
+`-EEXIST` on a duplicate) and publish it under its parent's `typec_mux/`
+directory or `/sys/devices/virtual/typec_mux/`, linked from
+`/sys/class/typec_mux`, `uevent` `DEVTYPE=orientation_switch` /
+`DEVTYPE=mode_switch`; `typec_mux_class_init` creates the class directory.
+`fwnode_typec_switch_get` / `fwnode_typec_mux_get` resolve up to three
+providers through `orientation-switch` / `mode-switch` connections
+(`fwnode_connection_find_matches`; duplicates skipped, a described provider
+not yet registered is `-EPROBE_DEFER`, none described is no handle);
+`typec_switch_set` / `typec_mux_set` set each in turn, passing over
+`-EOPNOTSUPP`. Providers (`TypecSwitchOps` / `TypecMuxOps`) return a
+`TypecMuxFuture` and may sleep; the sets are awaited from task context with
+no spinlock held, and the class takes no lock around a provider (as Linux).
+A provider set through a handle after unregistration is `-ENODEV`. `TypecMuxState` carries `alt` (SVID, object position), `mode`
+(`TYPEC_STATE_*`, `TYPEC_MODE_*`, DP / TBT modal states) and typed data
+(`TypecDisplayportData`, `TypecThunderboltData`, `EnterUsbData`).
+`TypecConnector::typec_set_orientation` / `typec_set_mode` /
+`typec_altmode_set_mux` drive the port's switch and mux, found through its
+firmware node on first use, and are awaited; a deferred request is applied
+when a provider registers, as class work started through the role-switch
+class's work spawner (`typec::retry_deferred_typec_muxes` /
+`apply_deferred_typec_muxes`; each request claimed once, orientation before
+mux state); the recorded orientation follows only a successful set and
+notifies `orientation` when it changes.
 
 ## 4. Invariants
 
