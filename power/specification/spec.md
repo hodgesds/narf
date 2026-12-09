@@ -2606,7 +2606,7 @@ last sensor read some reader made (hwmon, sysfs,
 `AMDGPU_INFO_SENSOR`, debugfs) while that reading is no older
 than one `monitor::POLL_INTERVAL_MS`, and `None` otherwise —
 unknown, never a stale or fabricated value. A system on which
-nothing reads GPU sensors therefore has no `gpu_temp_mc`.
+nothing reads GPU sensors therefore has no `gpu_temp_mc`. Navi31's SMU throttling-interrupt counter is likewise not live counting: it will count (`amdgpu_navi31_thermal::Status::throttling`) once the platform run loop lands and drives `Monitor::handle`, but today no production caller of it exists and the counter stays zero — wired code awaiting its activator.
 
 The platform battery provider behind `StateProviders.battery`
 is itself multi-source. The composition root
