@@ -197,8 +197,10 @@ mode-setting state also gets `framebuffer` (`drm_framebuffer_info`: newest
 first, `allocated by` from the creating task's comm kept in
 `Framebuffer::comm`, refcount = the file's (or fbdev's) reference plus one
 per plane scanning it, and per plane the GEM object's
-`drm_gem_print_info`). `gem_names` and `state` are not created (no flink
-names, no per-commit change flags). Drivers add
+`drm_gem_print_info`). `gem_names` (`drm_gem_name_info`) is the header line
+alone: without `DRM_IOCTL_GEM_FLINK` no GEM object has a name. `state` is not
+created (no per-commit change flags, and the plane state lives in three
+separate plane paths). Drivers add
 files to `drm_debugfs::device_dir(N) -> Option<DebugDir>`; the Intel HDCP
 connector files (`narf.intel.hdcp=1`) live in `dri/<unique>/<connector>/`.
 amdgpu (`amdgpu_debugfs`) adds `amdgpu_firmware_info` to the bound amdgpu
