@@ -457,12 +457,14 @@ the kernel's register or struct layout.
 
 ## 10. Open questions
 
-- NARF's UEFI loader (`build/uefi-loader`) does not publish
-  `LINUX_EFI_TPM_EVENT_LOG_GUID` (Linux's EFI stub does, in
+- NARF's UEFI loader publishes `LINUX_EFI_TPM_EVENT_LOG_GUID` as
+  Linux's EFI stub does (`build/uefi-loader/src/tpm.rs`, a port of
   `efi_retrieve_eventlog`: `GetEventLog`, a copy in ACPI-reclaim pool,
-  `final_events_preboot_size`), and neither do GRUB or Limine. With only
-  the firmware's final-events table there is no main log, so, as in
-  Linux, no firmware log is kept or ingested.
+  `final_events_preboot_size`), built by the same
+  `narf_efi::tcg2::LinuxEventLogPlan` the handoff's sizing shares. GRUB's
+  Multiboot2 path and Limine do not: with only the firmware's
+  final-events table there is no main log, so, as in Linux, no firmware
+  log is kept or ingested on those boots.
 - `EFI_CC_FINAL_EVENTS_TABLE_GUID` (Linux `CCFinalLog`, also
   `efi.tpm_final_log`) is not recorded: its records carry
   measurement-register indices, which the PCR shadow does not model.

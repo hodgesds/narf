@@ -33,21 +33,13 @@ use crate::firmware::EfiConfigTables;
 
 const EFI_PAGE_SIZE: u64 = 4096;
 
-/// `sizeof(struct linux_efi_tpm_eventlog)`: `u32 size`,
-/// `u32 final_events_preboot_size`, `u8 version`, `u8 log[]`, padded to
-/// the `u32` alignment. `log[]` itself starts at byte 9.
-pub const LINUX_EFI_TPM_EVENTLOG_SIZE: u64 = 12;
+/// `sizeof(struct linux_efi_tpm_eventlog)`
+/// ([`tcg2::LINUX_EFI_TPM_EVENTLOG_SIZE`]); `log[]` starts at byte 9.
+pub const LINUX_EFI_TPM_EVENTLOG_SIZE: u64 = tcg2::LINUX_EFI_TPM_EVENTLOG_SIZE as u64;
 
 /// `sizeof(struct efi_tcg2_final_events_table)`: `u64 version`,
 /// `u64 nr_events`, then the records.
 pub const EFI_TCG2_FINAL_EVENTS_TABLE_SIZE: u64 = 16;
-
-/// The longest Spec ID event the handoff reads to size the final-events
-/// records: the 32-byte `TCG_PCR_EVENT` header, the 28-byte
-/// `TCG_EfiSpecIdEventStruct` head, at most
-/// [`tcg2::MAX_SPEC_ID_ALGORITHMS`] four-byte digest-size entries and a
-/// vendor-info block of at most 255 bytes.
-const SPEC_ID_EVENT_MAX: usize = 32 + 28 + 4 * tcg2::MAX_SPEC_ID_ALGORITHMS as usize + 1 + 255;
 
 /// The final-events table `efi_tpm_eventlog_init` sized and kept.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -187,12 +179,14 @@ pub fn init(
     let size = if header.number_of_events == 0 {
         Some(0)
     } else {
+        // `log_tbl->log`: the Spec ID event every record is sized by.
+        let sizes = log
+            .checked_add(9)
+            .and_then(|head| tcg2::SpecIdDigestSizes::read_at(head, read));
         let events = final_phys.checked_add(EFI_TCG2_FINAL_EVENTS_TABLE_SIZE);
-        spec_id_sizes(log, log_len, read)
-            .zip(events)
-            .and_then(|(sizes, at)| {
-                tcg2::calc_event_log_size(&sizes, at, header.number_of_events, read)
-            })
+        sizes.zip(events).and_then(|(sizes, at)| {
+            tcg2::calc_event_log_size(&sizes, at, header.number_of_events, read)
+        })
     };
     let Some(size) = size else {
         return (Some(kept), Some(Note::FinalUnparsable));
@@ -203,22 +197,6 @@ pub fn init(
         size,
     });
     (Some(kept), None)
-}
-
-/// The digest sizes of the Spec ID event at the head of the main log
-/// (`log_tbl->log`), which `__calc_tpm2_event_size` sizes each record by.
-fn spec_id_sizes(
-    log: u64,
-    log_len: u32,
-    read: &dyn Fn(u64, &mut [u8]) -> bool,
-) -> Option<tcg2::SpecIdDigestSizes> {
-    let mut buf = [0u8; SPEC_ID_EVENT_MAX];
-    let n = (log_len as usize).min(SPEC_ID_EVENT_MAX);
-    let buf = &mut buf[..n];
-    if !read(log.checked_add(9)?, buf) {
-        return None;
-    }
-    tcg2::SpecIdDigestSizes::from_log_head(buf)
 }
 
 static HANDOFF: IrqSafeSpinLock<(Option<TpmEventLog>, Option<Note>)> =
@@ -347,7 +325,7 @@ fn smoke_boot_tpm_eventlog_kept_before_svam() -> narf_kernel_test::TestResult {
     for (g, t) in &rows {
         cfg.put(g).put(&t.to_le_bytes());
     }
-    // `nr` rows: 7 with a stub's main log, 6 as NARF's UEFI loader leaves
+    // `nr` rows: 7 with a stub's main log, 6 as a loader without one leaves
     // it (firmware's own tables only).
     let systab = |nr: u64, tables: u64| {
         let mut st = [0u8; 120];
@@ -446,8 +424,9 @@ fn smoke_boot_tpm_eventlog_kept_before_svam() -> narf_kernel_test::TestResult {
         return TestResult::Fail("a walk after SetVirtualAddressMap cannot read the entries");
     }
 
-    // NARF's UEFI loader publishes no main log: as in Linux, nothing is
-    // kept and the final-events table alone is not used.
+    // A loader that publishes no main log (GRUB's Multiboot2 path,
+    // Limine): as in Linux, nothing is kept and the final-events table
+    // alone is not used.
     let (fw_tables, fw_kept) = parse(&systab(6, CONFIG), &log_v2, &fin);
     if fw_tables.and_then(|t| t.tpm_final_log) != Some(FINAL) || fw_kept != Some((None, None)) {
         return TestResult::Fail("without efi.tpm_log nothing is kept");

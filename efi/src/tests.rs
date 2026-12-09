@@ -903,3 +903,45 @@ fn smoke_tcg2_final_events_parse() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("efi/tcg2", smoke_tcg2_final_events_parse);
+
+fn smoke_tcg2_event_size_checks_log_header() -> TestResult {
+    use crate::tcg2::{calc_tpm2_event_size, SpecIdDigestSizes};
+    // `__calc_tpm2_event_size` sizes a record only against a real log
+    // header: PCR 0, EV_NO_ACTION, a zero SHA-1 digest, then the Spec
+    // ID event.
+    let algs = [(0x0004u16, 20u16), (0x000Bu16, 32u16)];
+    let head = tcg2_spec_id_record(&algs);
+    let rec = tcg2_event2_record(
+        7,
+        0x8000_0001,
+        &[(0x0004, &[0x11u8; 20]), (0x000B, &[0x22u8; 32])],
+        b"SecureBoot",
+    );
+    let read = |at: u64, buf: &mut [u8]| match rec.get(at as usize..at as usize + buf.len()) {
+        Some(src) => {
+            buf.copy_from_slice(src);
+            true
+        }
+        None => false,
+    };
+    let Some(sizes) = SpecIdDigestSizes::from_log_head(&head) else {
+        return TestResult::Fail("a log header with a Spec ID event sizes records");
+    };
+    if calc_tpm2_event_size(&sizes, 0, &read) != Some(rec.len() as u64) {
+        return TestResult::Fail("the record is sized through its event");
+    }
+    for (at, value, why) in [
+        (0usize, 1u8, "a header on PCR 1 is not a log header"),
+        (4, 4, "an EV_SEPARATOR header is not a log header"),
+        (8, 0xff, "a non-zero header digest is not a log header"),
+        (32, b'X', "the Spec ID signature is checked"),
+    ] {
+        let mut bad = head.clone();
+        bad[at] = value;
+        if SpecIdDigestSizes::from_log_head(&bad).is_some() {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("efi/tcg2", smoke_tcg2_event_size_checks_log_header);

@@ -1738,6 +1738,163 @@ kernel_test_in!(
     smoke_measure_firmware_log_read_like_tpm_read_log_efi
 );
 
+/// The table NARF's UEFI loader installs (`build/uefi-loader/src/tpm.rs`,
+/// Linux's `efi_retrieve_eventlog`), built the way the loader builds it:
+/// `LinuxEventLogPlan::new` over the firmware's `GetEventLog` answer,
+/// then `fill` into the `EfiACPIReclaimMemory` pool the configuration
+/// table names. The kernel then finds it before `SetVirtualAddressMap`
+/// (`efi_config_parse_tables` -> `tpm_eventlog::init`) and reads it as
+/// `tpm_read_log_efi` does (`read_firmware_log`), never touching the
+/// firmware's own copy.
+fn smoke_measure_firmware_log_from_loader_table() -> TestResult {
+    use narf_boot::tpm_eventlog;
+    use narf_efi::tcg2::{self, LinuxEventLogPlan};
+    const SYSTAB: u64 = 0x9003_c018;
+    const CONFIG: u64 = 0x9003_cc98;
+    // The firmware's log, where GetEventLog points.
+    const FW_LOG: u64 = 0x8a3c_0000;
+    // The loader's pool copy.
+    const TABLE: u64 = 0x8a3d_5018;
+    const FINAL: u64 = 0x97fe_f000;
+    fn read_blobs(blobs: &[(u64, &[u8])], at: u64, buf: &mut [u8]) -> bool {
+        blobs.iter().any(|(base, bytes)| {
+            let Some(off) = at.checked_sub(*base) else {
+                return false;
+            };
+            let Some(src) = bytes.get(off as usize..off as usize + buf.len()) else {
+                return false;
+            };
+            buf.copy_from_slice(src);
+            true
+        })
+    }
+    let final_table = |records: &[&[u8]]| {
+        let mut t = Vec::new();
+        t.extend_from_slice(&1u64.to_le_bytes());
+        t.extend_from_slice(&(records.len() as u64).to_le_bytes());
+        for r in records {
+            t.extend_from_slice(r);
+        }
+        t
+    };
+    // An earlier GetEventLog caller left one event in both logs; the
+    // two ExitBootServices events land in the final table only.
+    let earlier = fw_event2_record(4, 0x8000_0003, [0x41u8; 32], b"\\EFI\\BOOT\\BOOTX64.EFI");
+    let ebs = fw_event2_record(
+        5,
+        0x8000_0007,
+        [0x42u8; 32],
+        b"Exit Boot Services Invocation",
+    );
+    let ebs_done = fw_event2_record(5, 0x8000_0007, [0x43u8; 32], b"Exit Boot Services Returned");
+    let fw_main = [fw_synthetic_log(), earlier.clone()].concat();
+    let last_entry = FW_LOG + (fw_main.len() - earlier.len()) as u64;
+
+    // The loader, before ExitBootServices.
+    let fin_then = final_table(&[&earlier]);
+    let fw_read = |at: u64, buf: &mut [u8]| {
+        read_blobs(&[(FW_LOG, &fw_main[..]), (FINAL, &fin_then[..])], at, buf)
+    };
+    let Some(plan) = LinuxEventLogPlan::new(
+        tcg2::EFI_TCG2_EVENT_LOG_FORMAT_TCG_2,
+        FW_LOG,
+        last_entry,
+        Some(FINAL),
+        &fw_read,
+    ) else {
+        return TestResult::Fail("the loader sizes the firmware log");
+    };
+    if plan.log_size as usize != fw_main.len()
+        || plan.final_events_preboot_size as usize != earlier.len()
+    {
+        return TestResult::Fail("the loader sizes the log through its last entry");
+    }
+    let mut table = alloc::vec![0u8; plan.table_size()];
+    if table.len() != tcg2::LINUX_EFI_TPM_EVENTLOG_SIZE + fw_main.len()
+        || !plan.fill(&mut table, &fw_read)
+    {
+        return TestResult::Fail("the loader fills sizeof(*log_tbl) + log_size");
+    }
+
+    // The kernel: the configuration table, then the handoff.
+    let fin_now = final_table(&[&earlier, &ebs, &ebs_done]);
+    let mut cfg = Vec::new();
+    for (guid, at) in [
+        (tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0, FINAL),
+        (tcg2::LINUX_EFI_TPM_EVENT_LOG_GUID.0, TABLE),
+    ] {
+        cfg.extend_from_slice(&guid);
+        cfg.extend_from_slice(&at.to_le_bytes());
+    }
+    let mut st = [0u8; 120];
+    st[0..8].copy_from_slice(&narf_boot::firmware::EFI_SYSTEM_TABLE_SIGNATURE.to_le_bytes());
+    st[104..112].copy_from_slice(&2u64.to_le_bytes());
+    st[112..120].copy_from_slice(&CONFIG.to_le_bytes());
+    let blobs: [(u64, &[u8]); 4] = [
+        (SYSTAB, &st[..]),
+        (CONFIG, &cfg[..]),
+        (TABLE, &table[..]),
+        (FINAL, &fin_now[..]),
+    ];
+    let read = |at: u64, buf: &mut [u8]| read_blobs(&blobs, at, buf);
+    let Some(tables) = narf_boot::firmware::efi_config_parse_tables(SYSTAB, &read) else {
+        return TestResult::Fail("the configuration table parses");
+    };
+    if tables.tpm_log != Some(TABLE) || tables.tpm_final_log != Some(FINAL) {
+        return TestResult::Fail("efi.tpm_log names the loader's table");
+    }
+    let (Some(kept), None) = tpm_eventlog::init(&tables, &read) else {
+        return TestResult::Fail("the handoff keeps the loader's table without a note");
+    };
+    // The reservation is the whole pool allocation: header + log.
+    if kept.log != TABLE || kept.log_size != table.len() as u64 {
+        return TestResult::Fail("the handoff reserves sizeof(*log_tbl) + size");
+    }
+    if kept.final_log.map(|f| (f.nr_events, f.size))
+        != Some((3, (earlier.len() + ebs.len() + ebs_done.len()) as u64))
+    {
+        return TestResult::Fail("the handoff sizes the final table");
+    }
+    let Ok((events, main_events, final_events)) = read_firmware_log(&kept, &read) else {
+        return TestResult::Fail("the loader's table reads like tpm_read_log_efi");
+    };
+    // Spec ID + 3 synthetic records + the earlier event; the final
+    // table adds the two events past the preboot prefix.
+    if main_events != 5 || final_events != 2 || events.len() != 7 {
+        return TestResult::Fail("main log whole, final records past preboot");
+    }
+    if events[4].digest != [0x41u8; 32]
+        || events[5].digest != [0x42u8; 32]
+        || events[6].digest != [0x43u8; 32]
+    {
+        return TestResult::Fail("ExitBootServices follows the copied log");
+    }
+
+    // A TCG 1.2 log (the loader's fallback) is kept and reserved, but
+    // only TCG2 logs have a final table and a SHA-256 bank to replay.
+    let mut v1 = table.clone();
+    v1[8] = tcg2::EFI_TCG2_EVENT_LOG_FORMAT_TCG_1_2;
+    let blobs: [(u64, &[u8]); 4] = [
+        (SYSTAB, &st[..]),
+        (CONFIG, &cfg[..]),
+        (TABLE, &v1[..]),
+        (FINAL, &fin_now[..]),
+    ];
+    let read = |at: u64, buf: &mut [u8]| read_blobs(&blobs, at, buf);
+    let (Some(kept), Some(tpm_eventlog::Note::FinalInvalid)) = tpm_eventlog::init(&tables, &read)
+    else {
+        return TestResult::Fail("a TCG 1.2 table is kept with the Linux note");
+    };
+    if kept.log_size != table.len() as u64 || read_firmware_log(&kept, &read).is_ok() {
+        return TestResult::Fail("a TCG 1.2 table is reserved, not replayed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "frame/measure",
+    smoke_measure_firmware_log_from_loader_table
+);
+
 fn smoke_measure_firmware_cross_check_matches_and_mismatches() -> TestResult {
     narf_tpm::registry::__reset_for_test();
     __reset_for_test();

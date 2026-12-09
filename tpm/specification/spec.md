@@ -311,8 +311,10 @@ contract:
   over those PCRs say so rather than paper over it. Ingest is
   two-phase (parse all, then apply) and exactly-once; a
   malformed log replays nothing. Remaining caveat: on boots
-  where firmware publishes no TCG2 log (non-EFI, or a stub
-  that does not install the tables) there is no firmware prefix
+  where no main TCG2 log is published (non-EFI, or a loader
+  that does not install `LINUX_EFI_TPM_EVENT_LOG_GUID`: GRUB's
+  Multiboot2 path, Limine; NARF's UEFI loader installs it as
+  Linux's EFI stub does) there is no firmware prefix
   to replay, and the cross-check correctly reports mismatch
   against hardware that firmware did extend — the verifier must
   still apply that standing caveat to quotes from such boots.

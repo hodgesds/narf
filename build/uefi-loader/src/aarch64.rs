@@ -515,6 +515,13 @@ fn load_and_start() -> Result<(), LoadError> {
         let _ = zero_len;
     }
 
+    // Linux's arm64 stub publishes the TPM event log once the kernel image
+    // is placed, before ExitBootServices (efi_stub_common, efi-stub.c).
+    // The deferred holes and .bss tail are written after ExitBootServices,
+    // so the table must not land in the load span.
+    #[cfg(target_os = "uefi")]
+    crate::tpm::retrieve_eventlog("NARF UEFI loader", Some((page_start, page_end)));
+
     drop(kernel);
     drop(root);
     drop(protocol);

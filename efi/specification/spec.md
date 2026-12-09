@@ -90,6 +90,23 @@ UEFI Runtime Services + variable + time codecs.
   of the page allocator (`narf_boot::memattr`, boot/ §3); the frame
   reads it from there.
 
+- `tcg2::{SpecIdDigestSizes, calc_tpm2_event_size,
+  calc_event_log_size, LinuxEventLogPlan, LINUX_EFI_TPM_EVENTLOG_SIZE,
+  SPEC_ID_EVENT_MAX, EFI_TCG2_EVENT_LOG_FORMAT_TCG_1_2,
+  EFI_TCG2_PROTOCOL_GUID, EFI_CC_MEASUREMENT_PROTOCOL_GUID,
+  EFI_CC_FINAL_EVENTS_TABLE_GUID}` beside the existing TCG2 log codecs
+  (Linux `include/linux/tpm_eventlog.h` `__calc_tpm2_event_size`,
+  `drivers/firmware/efi/tpm.c`, `drivers/firmware/efi/libstub/tpm.c`).
+  Records are sized against the main log's first entry, which must be a
+  log header (PCR 0, `EV_NO_ACTION`, zero SHA-1 digest) carrying the
+  Spec ID event. `LinuxEventLogPlan` sizes a `GetEventLog` result (TCG2
+  last entry by its digests, TCG 1.2 last entry as `tcpa_event` +
+  `event_size`) and the final-events records already logged, and fills
+  the `linux_efi_tpm_eventlog` (`size`, `final_events_preboot_size`,
+  `version`, `log[]` at byte 9; `sizeof` 12). NARF's UEFI loader builds
+  the table with it and the boot handoff (`narf_boot::tpm_eventlog`)
+  sizes with the same code, so what is installed is what is read.
+
 ## Out of scope
 
 - BootServices — not callable post-`ExitBootServices`, not used by
