@@ -21,7 +21,8 @@ use super::*;
 /// `mapped_file::populate_file_cache`) — at most `max(io_pages, ra_pages)`
 /// pages of the disk's read-ahead limits, clamped to the file size,
 /// advisory, with population I/O errors unreported, exactly as
-/// `force_page_cache_readahead` treats them. A negative offset is -EINVAL
+/// `force_page_cache_readahead` treats them. A negative offset, or a count
+/// that is negative as the `loff_t` length `vfs_fadvise` takes, is -EINVAL
 /// (`generic_fadvise`). The population is a no-op
 /// for files that cannot retain idle cache pages (no cache generation)
 /// and for direct fault providers, so the validation above remains the
@@ -45,7 +46,7 @@ pub(crate) fn sys_readahead(ctx: &mut dyn TrapContext) {
     }
     match endpoint.ops.stat().mode.file_type {
         narf_filesystem::FileType::File | narf_filesystem::FileType::Block => {
-            if (offset as i64) < 0 {
+            if (offset as i64) < 0 || (count as i64) < 0 {
                 ctx.set_return(errno_ret(EINVAL));
                 return;
             }

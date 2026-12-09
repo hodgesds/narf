@@ -821,3 +821,59 @@ kernel_test_in!(
     "syscall_abi/read_readahead/per_open_state",
     smoke_read_readahead_per_open_state
 );
+
+/// `generic_fadvise` on the read-ahead state: RANDOM stops the read path's
+/// read-ahead and NORMAL brings it back; WILLNEED to the end of the file
+/// (len 0) populates at most `max(io_pages, ra_pages)` = 32 pages
+/// (`force_page_cache_ra`); a negative offset is -EINVAL for fadvise64 and
+/// readahead(2) alike.
+fn smoke_read_readahead_fadvise_controls_window() -> TestResult {
+    const POSIX_FADV_NORMAL: u64 = 0;
+    const POSIX_FADV_RANDOM: u64 = 1;
+    const POSIX_FADV_WILLNEED: u64 = 3;
+    let fadvise = |fd: u64, offset: u64, len: u64, advice: u64| {
+        call(Syscall::Fadvise64.raw(), a3(fd, offset, len, advice))
+    };
+    let bytes = content(0x3c, 512 * 1024);
+    with_fat_file(&bytes, |fx| {
+        let mut buf = alloc::vec![0u8; PAGE as usize];
+        if fadvise(fx.fd, 0, 0, POSIX_FADV_RANDOM) != Some(0) {
+            return Err("FADV_RANDOM failed");
+        }
+        if read_into(fx.fd, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 8 {
+            return Err("FADV_RANDOM must stop read-ahead");
+        }
+        if fadvise(fx.fd, 0, 0, POSIX_FADV_NORMAL) != Some(0) {
+            return Err("FADV_NORMAL failed");
+        }
+        // Page 1 continues the stream: a window at page 1, pages 2..5 ahead.
+        if read_into(fx.fd, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 40 {
+            return Err("FADV_NORMAL must bring read-ahead back");
+        }
+        if buf[..] != bytes[PAGE as usize..2 * PAGE as usize] {
+            return Err("the read after FADV_NORMAL served the wrong bytes");
+        }
+        // WILLNEED from page 64 to EOF: pages 64..96, no more.
+        if fadvise(fx.fd, 64 * PAGE, 0, POSIX_FADV_WILLNEED) != Some(0) {
+            return Err("FADV_WILLNEED failed");
+        }
+        let lo = fx.data_span.0;
+        if fx.data_blocks_read() != 296
+            || fx.device.blocks_read_between(lo + 64 * 8, lo + 96 * 8) != 256
+        {
+            return Err("FADV_WILLNEED must populate at most max(io_pages, ra_pages)");
+        }
+        let negative = (-(PAGE as i64)) as u64;
+        if fadvise(fx.fd, negative, 0, POSIX_FADV_NORMAL) != Some(EINVAL) {
+            return Err("fadvise64 with a negative offset must be -EINVAL");
+        }
+        if readahead(fx.fd, negative, PAGE) != Some(EINVAL) {
+            return Err("readahead(2) with a negative offset must be -EINVAL");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/read_readahead/fadvise",
+    smoke_read_readahead_fadvise_controls_window
+);
