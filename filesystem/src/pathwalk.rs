@@ -1322,9 +1322,9 @@ mod tests {
     /// A cached `root/a/b/c` chain: (backing dir, root, `a`, `c`).
     /// Every dentry is published through the resolver, so all of them are
     /// hashed and the parent pointers form the real cache chain.
-    fn dpath_tree(
-        name: &'static str,
-    ) -> Result<(Arc<dyn DirOps>, Arc<Dentry>, Arc<Dentry>, Arc<Dentry>), &'static str> {
+    type DpathTree = (Arc<dyn DirOps>, Arc<Dentry>, Arc<Dentry>, Arc<Dentry>);
+
+    fn dpath_tree(name: &'static str) -> Result<DpathTree, &'static str> {
         let fs = crate::MemFs::new(name);
         let dir = crate::FsInstance::root(&fs);
         let root = Dentry::root(Arc::clone(&dir));
