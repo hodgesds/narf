@@ -31,6 +31,9 @@ pub(crate) struct FakeIpcState {
     wbuf: [u32; 4],
     written: usize,
     rbuf: [u32; 4],
+    /// A command is running: set when the command register is written,
+    /// cleared by the status read that finds it done (busy clear), as the
+    /// mailbox goes idle when its command ends.
     in_command: bool,
     busy_left: u32,
     /// Every command: the command register value and the write-buffer
@@ -42,7 +45,8 @@ pub(crate) struct FakeIpcState {
     pub busy_polls: u32,
     /// The error bit after each command.
     pub error: bool,
-    /// Busy for ever after a command.
+    /// The running command stays busy while set: it never ends on its own.
+    /// A command that already ended is not affected.
     pub stuck: bool,
     /// Busy before any command (another agent's command in flight).
     pub busy_before: bool,
@@ -93,6 +97,7 @@ impl ScuIpcIo for FakeIpc {
                     s.busy_left -= 1;
                     return IPC_STATUS_BUSY;
                 }
+                s.in_command = false;
                 if s.error {
                     IPC_STATUS_ERR
                 } else {
