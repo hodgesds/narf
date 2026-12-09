@@ -94,7 +94,9 @@ pub fn set_vcn_smu_pg(enabled: bool) {
 }
 
 /// Board-supported GFX DPM and autonomous power/fan/thermal protection only.
-/// Memory, link and display clock transitions require a later DCN policy.
+/// `allowed()` is the restricted boot mask; `cold_boot_allowed()` widens it
+/// to Linux's init mask, so display DPM (UCLK/FCLK/SOCCLK/DCEFCLK) is live
+/// from cold boot. Clock floors still need the later display policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootPolicy {
     allowed: u64,
@@ -120,6 +122,25 @@ impl BootPolicy {
     }
     pub(crate) fn validate_enabled(self, enabled: u64) -> bool {
         enabled & BOOT_REQUIRED == BOOT_REQUIRED && enabled & !self.allowed & BOOT_HAZARDS == 0
+    }
+    /// Linux's init allowed mask (`sienna_cichlid_get_allowed_feature_mask`,
+    /// sent by `smu_feature_set_allowed_mask` in `smu_smc_hw_setup`): the
+    /// boot mask plus the board-supported display DPM bits (UCLK/FCLK/
+    /// SOCCLK/DCEFCLK + memory rail scaling) that Linux enables at init, so
+    /// UCLK DPM is live from cold boot instead of waiting for the first
+    /// modeset. The display transition re-sends this same mask
+    /// (`display_allowed`) and keeps its later authority over floors.
+    pub(crate) fn cold_boot_allowed(self) -> u64 {
+        self.allowed | (self.board_features & DISPLAY_ALLOWED)
+    }
+    /// `validate_enabled` against the cold-boot mask, via the single
+    /// validator with the allowed set widened to what cold boot sent.
+    pub(crate) fn validate_cold_boot(self, enabled: u64) -> bool {
+        BootPolicy {
+            allowed: self.cold_boot_allowed(),
+            ..self
+        }
+        .validate_enabled(enabled)
     }
     pub(crate) fn display_allowed(self) -> Result<u64, Error> {
         if self.board_features & DISPLAY_REQUIRED != DISPLAY_REQUIRED {

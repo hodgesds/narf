@@ -873,7 +873,12 @@ fn uploaded_engine() -> (Engine<Fake>, crate::amdgpu_vram::Pool) {
     (engine, pool)
 }
 fn smu_navi22_calibrates_protects_and_reports_board_limits() -> TestResult {
+    use crate::amdgpu_navi22_power_policy::{SMU_DPM_FCLK, SMU_DPM_SOCCLK, SMU_DPM_UCLK};
     let (mut engine, _pool) = uploaded_engine();
+    // PMFW enables every allowed feature on EnableAll: the cold-boot mask
+    // (boot + display DPM bits), not the restricted boot mask.
+    let policy = engine.power_policy.unwrap();
+    engine.io.running = policy.cold_boot_allowed();
     let status = run(engine.configure_power()).unwrap();
     let commands: Vec<_> = engine
         .io
@@ -891,8 +896,18 @@ fn smu_navi22_calibrates_protects_and_reports_board_limits() -> TestResult {
             (0xd, 0),
             (0x1d, 0),
             (0x1e, 0),
+            // Linux-AUTO soft ranges, max before min: GFXCLK, SOCCLK, UCLK.
+            (SET_SOFT_MAX_BY_FREQ, 0xffff),
+            (SET_SOFT_MIN_BY_FREQ, 0),
+            (SET_SOFT_MAX_BY_FREQ, 0x1_ffff),
+            (SET_SOFT_MIN_BY_FREQ, 0x1_0000),
+            (SET_SOFT_MAX_BY_FREQ, 0x2_ffff),
+            (SET_SOFT_MIN_BY_FREQ, 0x2_0000),
         ]
         || status.enabled != status.allowed
+        || status.allowed != policy.cold_boot_allowed()
+        || status.enabled & (SMU_DPM_UCLK | SMU_DPM_FCLK | SMU_DPM_SOCCLK)
+            != SMU_DPM_UCLK | SMU_DPM_FCLK | SMU_DPM_SOCCLK
         || status.gfx_min_mhz != 500
         || status.gfx_max_mhz != 2600
         || engine.state != State::PowerReady
@@ -907,8 +922,48 @@ kernel_test_in!(
     smu_navi22_calibrates_protects_and_reports_board_limits
 );
 
+/// Cold boot enables UCLK DPM and programs Linux-AUTO soft ranges, so
+/// `memory_range` reports the live UCLK range before any modeset; the
+/// display transition still runs afterwards and re-sends the same mask,
+/// keeping its later authority over clock floors.
+fn smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges() -> TestResult {
+    use crate::amdgpu_navi22_power_policy::{SMU_DPM_SOCCLK, SMU_DPM_UCLK};
+    let (mut engine, _pool) = uploaded_engine();
+    let policy = engine.power_policy.unwrap();
+    engine.io.running = policy.cold_boot_allowed();
+    let status = run(engine.configure_power()).unwrap();
+    if status.enabled & SMU_DPM_UCLK == 0 || status.enabled & SMU_DPM_SOCCLK == 0 {
+        return TestResult::Fail("cold boot did not enable UCLK/SOCCLK DPM");
+    }
+    engine.io.writes.clear();
+    if run(engine.memory_range(1_000_000)) != Ok((96_000, 1_000_000)) {
+        return TestResult::Fail("UCLK range still the boot clock after cold boot");
+    }
+    let allowed = policy.display_allowed().unwrap();
+    engine.io.running = allowed;
+    engine.io.writes.clear();
+    run(engine.enable_display_power()).unwrap();
+    if commands(&engine.io.writes)
+        != [
+            (5, (allowed >> 32) as u32),
+            (4, allowed as u32),
+            (6, 0),
+            (12, 0),
+            (13, 0),
+        ]
+        || engine.state != State::DisplayPowerReady
+    {
+        return TestResult::Fail("display transition after cold-boot DPM");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_cold_boot_enables_uclk_dpm_and_auto_ranges
+);
+
 fn smu_navi22_power_setup_faults_never_replay_or_release() -> TestResult {
-    for (index, message) in [0x36, 5, 4, 6, 0xc, 0xd, 0x1d, 0x1e]
+    for (index, message) in [0x36, 5, 4, 6, 0xc, 0xd, 0x1d, 0x1e, 0x1a, 0x19]
         .into_iter()
         .enumerate()
     {
@@ -964,7 +1019,7 @@ fn smu_navi22_power_setup_rejects_unprotected_dpm_and_bad_limits() -> TestResult
         let (mut engine, _pool) = uploaded_engine();
         match case {
             0 => engine.io.running &= !(1 << 33), // thermal protection absent
-            1 => engine.io.running |= 1 << 3,     // UCLK transitions unowned
+            1 => engine.io.running |= 1 << 20,    // GFXOFF transitions unowned
             2 => engine.io.running = u64::MAX,
             3 => engine.io.gfx_limits = (0, 2600),
             4 => engine.io.gfx_limits = (2600, 500),
@@ -1739,7 +1794,7 @@ fn smu_navi22_gating_features_follow_smu_cmn() -> TestResult {
             return TestResult::Fail("non-gating feature bits accepted");
         }
     }
-    let base = e.power_policy.unwrap().allowed();
+    let base = e.power_policy.unwrap().cold_boot_allowed();
     let mask = SMU_GFXOFF | SMU_HUB_PG;
     let running = match run(e.update_features(mask, true)) {
         Ok(running) => running,

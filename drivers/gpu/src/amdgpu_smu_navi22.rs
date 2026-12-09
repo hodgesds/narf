@@ -778,23 +778,33 @@ impl<I: Io> Engine<I> {
         let policy = self.power_policy.ok_or(Error::Invalid)?;
         self.state = State::ConfiguringPower;
         let result = async {
+            // Linux's init mask (`smu_smc_hw_setup`): the boot mask plus the
+            // board-supported display DPM bits, so UCLK/FCLK/SOCCLK/DCEFCLK
+            // DPM is live from cold boot instead of waiting for the first
+            // modeset (`sienna_cichlid_get_allowed_feature_mask`). The
+            // display transition re-sends this same mask and keeps its later
+            // authority over clock floors.
+            let allowed = policy.cold_boot_allowed();
             self.command(RUN_DC_BTC, 0).await?;
             // smu_feature_set_allowed_mask is skipped under SCPM ("not
             // needed and permitted"); the enabled set is still validated.
             if !self.scpm {
-                self.command(ALLOWED_HIGH, (policy.allowed() >> 32) as u32)
-                    .await?;
-                self.command(ALLOWED_LOW, policy.allowed() as u32).await?;
+                self.command(ALLOWED_HIGH, (allowed >> 32) as u32).await?;
+                self.command(ALLOWED_LOW, allowed as u32).await?;
             }
             self.command(ENABLE_FEATURES, 0).await?;
             let low = self.command(RUNNING_LOW, 0).await?;
             let high = self.command(RUNNING_HIGH, 0).await?;
             let enabled = u64::from(low) | (u64::from(high) << 32);
-            if !policy.validate_enabled(enabled) {
-                return Err(Error::Features {
-                    allowed: policy.allowed(),
-                    enabled,
-                });
+            if !policy.validate_cold_boot(enabled) {
+                return Err(Error::Features { allowed, enabled });
+            }
+            {
+                use core::fmt::Write;
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "amdgpu: navi22 smu features enabled={enabled:#018x} allowed={allowed:#018x}"
+                );
             }
             // PPCLK_GFXCLK == 0 in the upper 16 bits. Read only: leave the
             // board's frequency/voltage limits intact and use automatic DPM.
@@ -803,8 +813,32 @@ impl<I: Io> Engine<I> {
             if min == 0 || min > max || max > u32::from(u16::MAX) {
                 return Err(Error::Invalid);
             }
+            // Linux-AUTO soft ranges (`smu_v11_0_set_soft_freq_limited_range`,
+            // as `smu_late_init` replays them at probe): soft-max 0xffff
+            // then soft-min 0, so PMFW runs the full DPM-table range from
+            // cold boot instead of its power-on defaults. Only clocks whose
+            // DPM feature actually runs get a range, as Linux skips disabled
+            // clocks. The display owner re-programs floors later; this only
+            // sets the boot-time automatic range.
+            for (clk, runs) in [
+                (0u32, true), // PPCLK_GFXCLK, in BOOT_REQUIRED
+                (
+                    1,
+                    enabled & crate::amdgpu_navi22_power_policy::SMU_DPM_SOCCLK != 0,
+                ), // PPCLK_SOCCLK
+                (
+                    2,
+                    enabled & crate::amdgpu_navi22_power_policy::SMU_DPM_UCLK != 0,
+                ), // PPCLK_UCLK
+            ] {
+                if runs {
+                    self.command(SET_SOFT_MAX_BY_FREQ, clk << 16 | 0xffff)
+                        .await?;
+                    self.command(SET_SOFT_MIN_BY_FREQ, clk << 16).await?;
+                }
+            }
             Ok(PowerStatus {
-                allowed: policy.allowed(),
+                allowed,
                 enabled,
                 gfx_min_mhz: min as u16,
                 gfx_max_mhz: max as u16,
@@ -1155,11 +1189,11 @@ impl<I: Io> Engine<I> {
         result
     }
     /// `smu_cmn_feature_update_enable_state`: Enable/DisableSmuFeatures
-    /// Low then High with `mask`. Linux allowed these bits at boot; NARF's
-    /// boot policy did not, so an enable first re-sends the allowed mask with
-    /// them added (as the display transition does). The running set is read
-    /// back: the change must have taken effect and every boot protection
-    /// feature must still run.
+    /// Low then High with `mask`. An enable first re-sends the allowed mask
+    /// cold boot sent (boot + display DPM bits) with them added, so it never
+    /// drops the cold-boot DPM enablement (as the display transition does).
+    /// The running set is read back: the change must have taken effect and
+    /// every boot protection feature must still run.
     async fn update_features(&mut self, mask: u64, enable: bool) -> Result<u64, Error> {
         if mask == 0 || mask & !GATING_FEATURES != 0 {
             return Err(Error::Invalid);
@@ -1170,7 +1204,9 @@ impl<I: Io> Engine<I> {
             let base = if resume == State::DisplayPowerReady {
                 policy.display_allowed().map_err(|_| Error::Unsupported)?
             } else {
-                policy.allowed()
+                // The mask cold boot sent (boot + display DPM bits), so a
+                // runtime re-send never drops the cold-boot DPM enablement.
+                policy.cold_boot_allowed()
             };
             let allowed = base | self.gating_allowed | mask;
             if enable {
@@ -1593,8 +1629,10 @@ impl Smu {
         );
         Ok(())
     }
-    /// Run board calibration and enable the uploaded table's restricted boot
-    /// policy once. Retains the owner/buffer on error or cancellation.
+    /// Run board calibration and enable the uploaded table's boot policy
+    /// once: Linux's init allowed mask (display DPM live from cold boot)
+    /// plus Linux-AUTO soft ranges for GFXCLK/SOCCLK/UCLK. Retains the
+    /// owner/buffer on error or cancellation.
     ///
     /// # Safety
     /// All upload ownership contracts still apply. RLC autoload must have
