@@ -1459,7 +1459,25 @@ pub struct VolCore<B: BlockDevice> {
     /// xattrs — is keyed by its number. `fsync` of a file whose entry is gone
     /// or durable has nothing to wait for (Linux `btrfs_inode_in_log` /
     /// `inode->last_trans <= last_committed` in `btrfs_sync_file`).
-    dirty_objects: IrqSafeSpinLock<BTreeMap<(u64, u64), u64>>,
+    dirty_objects: IrqSafeSpinLock<BTreeMap<(u64, u64), (u64, u64)>>,
+    /// Counts staged operations, so the tree-log can tell whether an object
+    /// changed after it was logged (Linux `inode->last_sub_trans` against
+    /// `last_log_commit`). The second half of a `dirty_objects` entry.
+    stage_seq: core::sync::atomic::AtomicU64,
+    /// The log trees of the running transaction ([`crate::write::tree_log`];
+    /// Linux `root->log_root` under `root->log_mutex`).
+    tree_log: Mutex<crate::write::tree_log::LogState>,
+    /// One log sync at a time (Linux `log_root_tree->log_mutex`); logging
+    /// goes on beside it.
+    log_sync: Mutex<()>,
+    /// The generation whose `fsync`s must commit instead of logging (Linux
+    /// `fs_info->last_trans_log_full_commit`).
+    log_full_commit: core::sync::atomic::AtomicU64,
+    /// The generation log trees were last written for: what a log names
+    /// stays unallocated until the commit that replaces the log.
+    log_gen: core::sync::atomic::AtomicU64,
+    /// `notreelog`.
+    notreelog: core::sync::atomic::AtomicBool,
     /// Raw `flags` word of the selected superblock (for [`crate::rw_gate`]).
     super_flags: u64,
     /// The write-safety gate's verdict, computed once at mount: `Some` means
@@ -1921,6 +1939,13 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             self.core
                 .commit_interval_secs
                 .store(secs, core::sync::atomic::Ordering::Release);
+        }
+        // `notreelog` is the filesystem's (`fs_info->mount_opt`): a mount or
+        // remount that names neither it nor `treelog` leaves it alone.
+        if let Some(notreelog) = options.notreelog {
+            self.core
+                .notreelog
+                .store(notreelog, core::sync::atomic::Ordering::Release);
         }
         *self.mount_options.lock() = options;
     }
@@ -3516,6 +3541,12 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             durable_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             staged_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             dirty_objects: IrqSafeSpinLock::new(BTreeMap::new()),
+            stage_seq: core::sync::atomic::AtomicU64::new(0),
+            tree_log: Mutex::new(crate::write::tree_log::LogState::default()),
+            log_sync: Mutex::new(()),
+            log_full_commit: core::sync::atomic::AtomicU64::new(0),
+            log_gen: core::sync::atomic::AtomicU64::new(0),
+            notreelog: core::sync::atomic::AtomicBool::new(false),
             timer_started: core::sync::atomic::AtomicBool::new(false),
             commit_interval_secs: core::sync::atomic::AtomicU32::new(
                 crate::write::DEFAULT_COMMIT_INTERVAL_SECS,
@@ -3821,11 +3852,80 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     pub(crate) fn note_staged(&self, tree: u64, objectids: impl Iterator<Item = u64>, gen: u64) {
         self.staged_gen
             .fetch_max(gen, core::sync::atomic::Ordering::AcqRel);
+        let seq = self
+            .stage_seq
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel)
+            + 1;
         let mut dirty = self.dirty_objects.lock();
         for objectid in objectids {
-            let slot = dirty.entry((tree, objectid)).or_insert(gen);
-            *slot = (*slot).max(gen);
+            let slot = dirty.entry((tree, objectid)).or_insert((gen, seq));
+            *slot = (slot.0.max(gen), seq);
         }
+    }
+
+    /// The count of staged operations so far. Read before sampling a tree
+    /// root: the tree then holds at least every operation up to it.
+    pub(crate) fn stage_seq(&self) -> u64 {
+        self.stage_seq.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The [`Self::stage_seq`] of the last operation that changed object
+    /// `objectid` of tree `tree` and is not durable by a commit yet; 0 if
+    /// there is none.
+    pub(crate) fn staged_seq(&self, tree: u64, objectid: u64) -> u64 {
+        self.dirty_objects
+            .lock()
+            .get(&(tree, objectid))
+            .map_or(0, |&(_, seq)| seq)
+    }
+
+    /// The running transaction's log trees.
+    pub(crate) fn tree_log(&self) -> &Mutex<crate::write::tree_log::LogState> {
+        &self.tree_log
+    }
+
+    /// Serialises log syncs.
+    pub(crate) fn log_sync_lock(&self) -> &Mutex<()> {
+        &self.log_sync
+    }
+
+    /// Whether `fsync` may use the tree-log (`notreelog` unset).
+    pub(crate) fn treelog_enabled(&self) -> bool {
+        !self.notreelog.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `fsync`s of generation `gen` must commit (Linux
+    /// `btrfs_need_log_full_commit`).
+    pub(crate) fn log_full_commit(&self, gen: u64) -> bool {
+        self.log_full_commit
+            .load(core::sync::atomic::Ordering::Acquire)
+            == gen
+    }
+
+    /// Make every further `fsync` of generation `gen` commit (Linux
+    /// `btrfs_set_log_full_commit`).
+    pub(crate) fn set_log_full_commit(&self, gen: u64) {
+        self.log_full_commit
+            .store(gen, core::sync::atomic::Ordering::Release);
+    }
+
+    /// The generation log trees were last written for, 0 if never.
+    pub(crate) fn log_gen(&self) -> u64 {
+        self.log_gen.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A log tree of generation `gen` is about to be written. Called with
+    /// the batch locked, as [`Self::log_gen`] is read.
+    pub(crate) fn note_log_written(&self, gen: u64) {
+        self.log_gen
+            .store(gen, core::sync::atomic::Ordering::Release);
+    }
+
+    /// A superblock naming a log is on the device.
+    pub(crate) fn note_log_synced(&self) {
+        self.stats
+            .log_syncs
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// The generation whose superblock must be durable before every change
@@ -3835,7 +3935,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.dirty_objects
             .lock()
             .get(&(tree, objectid))
-            .copied()
+            .map(|&(gen, _)| gen)
             .filter(|&gen| gen > durable)
     }
 
@@ -3853,7 +3953,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .durable_gen
             .fetch_max(gen, core::sync::atomic::Ordering::AcqRel);
         if gen > before {
-            self.dirty_objects.lock().retain(|_, staged| *staged > gen);
+            self.dirty_objects.lock().retain(|_, staged| staged.0 > gen);
         }
     }
 
@@ -3936,7 +4036,17 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     async fn apply_rw_gate(&self) {
         let profile = crate::rw_gate::active_profile();
         let sb = self.superblock();
-        let verdict = match crate::rw_gate::check_superblock(&sb, self.super_flags, profile) {
+        // A pending log is grounds for refusal only when its replay is not
+        // implemented in full here (`write::log_replay::replayable`): one
+        // this driver wrote is replayed, as Linux replays its own at mount.
+        let mut gate_sb = sb.clone();
+        if gate_sb.log_root != 0
+            && !self.core_read_only()
+            && crate::write::log_replay::replayable(self).await
+        {
+            gate_sb.log_root = 0;
+        }
+        let verdict = match crate::rw_gate::check_superblock(&gate_sb, self.super_flags, profile) {
             Ok(()) if self.core_read_only() => crate::rw_gate::check_trees_basic(self).await,
             Ok(()) => {
                 let verdict = crate::rw_gate::check_trees(self).await;
@@ -4096,7 +4206,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             );
             return self.select_default_root().await;
         }
-        crate::write::replay_log(self).await?;
+        crate::write::log_replay::replay_log(self).await?;
         self.select_default_root().await?;
         self.recover_orphans().await
     }
@@ -4544,12 +4654,57 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         self.commit_through(self.newest_generation()).await
     }
 
-    /// `fsync` of object `objectid` (a file) of this mount's tree: make every
-    /// change to it durable. Nothing to do if none is newer than the last
-    /// superblock written (Linux `btrfs_sync_file` returning early for an
-    /// inode whose `last_trans` is committed).
-    pub async fn sync_object(&self, objectid: u64) -> Result<(), FsError> {
-        match self.dirty_generation(self.fs_tree_id(), objectid) {
+    /// `fsync` of the regular file `ino` of this mount's tree (Linux
+    /// `btrfs_sync_file`): log the inode under its lock, sync the log, and
+    /// commit the transaction only when the log cannot carry the change.
+    ///
+    /// The steps and their order are Linux's:
+    ///
+    /// 1. nothing newer than the last durable superblock: return
+    ///    (`skip_inode_logging`);
+    /// 2. take the inode lock, join the transaction
+    ///    (`btrfs_start_transaction`: no commit starts beneath the log);
+    /// 3. log the inode (`btrfs_log_dentry_safe`), then drop the inode
+    ///    lock: the log is a consistent version of the file, and later
+    ///    changes belong to a later `fsync`;
+    /// 4. sync the log (`btrfs_sync_log`) and leave the transaction;
+    /// 5. `BTRFS_LOG_FORCE_COMMIT`, or any failure on the way: commit
+    ///    (`btrfs_commit_transaction`).
+    ///
+    /// The file's data is on the device before any of this: a write puts
+    /// its extents out before it stages them (Linux's
+    /// `btrfs_wait_ordered_range` has nothing left to wait for).
+    pub(crate) async fn fsync_file(&self, ino: u64, inode_lock: &Mutex<()>) -> Result<(), FsError> {
+        let tree = self.fs_tree_id();
+        if self.dirty_generation(tree, ino).is_none() {
+            return Ok(());
+        }
+        let logged = {
+            let _inode = killable(inode_lock.lock()).await?;
+            if self.dirty_generation(tree, ino).is_none() {
+                return Ok(());
+            }
+            let joined = self.begin_data_op().await?;
+            (crate::write::tree_log::log_inode(self, ino).await, joined)
+        };
+        use crate::write::tree_log::Logged;
+        match logged {
+            (Ok(Logged::Nothing), _joined) => return Ok(()),
+            (Ok(Logged::InLog { gen, transid }), joined) => {
+                let synced = crate::write::tree_log::sync_log(self, gen, transid).await;
+                drop(joined);
+                match synced {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    // The log may be half written: nothing of this
+                    // generation may rely on it again.
+                    Err(_) => self.set_log_full_commit(gen),
+                }
+            }
+            (Ok(Logged::Commit), _joined) => {}
+            (Err(_), _joined) => {}
+        }
+        match self.dirty_generation(tree, ino) {
             Some(gen) => self.commit_through(gen).await,
             None => Ok(()),
         }
@@ -5178,9 +5333,32 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         let (devid, source) = self.state.lock().superblock_source;
         let mut raw = vec![0u8; format::SUPERBLOCK_SIZE];
         self.read_physical_on(devid, source, &mut raw).await?;
+        let mut restamp = false;
         if source != format::SUPERBLOCK_OFFSET {
             let at = format::SUPERBLOCK_BYTENR_OFFSET;
             raw[at..at + 8].copy_from_slice(&format::SUPERBLOCK_OFFSET.to_le_bytes());
+            restamp = true;
+        }
+        // The image is the base of the next commit's superblock (and of
+        // every other superblock rewrite), and a commit replaces the log:
+        // `btrfs_commit_transaction` sets `super_copy->log_root = 0`. The one
+        // writer that names a log sets the pointer itself
+        // (`write::tree_log::sync_log`). A log pointer carried into a commit
+        // would be replayed, at the next mount, over trees that no longer
+        // match it, from blocks already reused.
+        //
+        // Except while a log found at mount is still being replayed
+        // (`superblock.log_root` set until `clear_log_root`): a commit that
+        // replay could not hold must keep the pointer, or a crash would
+        // lose the part of the log not replayed yet.
+        let replaying = self.state.lock().superblock.log_root != 0;
+        if !replaying && format::le64(&raw, format::OFF_LOG_ROOT)? != 0 {
+            raw[format::OFF_LOG_ROOT..format::OFF_LOG_ROOT + 8].fill(0);
+            raw[format::OFF_LOG_ROOT_TRANSID..format::OFF_LOG_ROOT_TRANSID + 8].fill(0);
+            raw[format::OFF_LOG_ROOT_LEVEL] = 0;
+            restamp = true;
+        }
+        if restamp {
             crate::checksum::stamp_block(self.csum_type, &mut raw)?;
         }
         Ok(raw)

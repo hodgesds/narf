@@ -58,17 +58,17 @@ pub(super) fn crash_image(device: &WritableSparseDevice) -> Arc<WritableSparseDe
 }
 
 /// Hold every write-out until the guard drops.
-struct HoldWriteOut;
+pub(super) struct HoldWriteOut;
 
 impl HoldWriteOut {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         use core::sync::atomic::Ordering;
         crate::volume::WRITE_OUT_HELD.store(false, Ordering::Release);
         crate::volume::WRITE_OUT_HOLD.store(true, Ordering::Release);
         HoldWriteOut
     }
 
-    fn held() -> bool {
+    pub(super) fn held() -> bool {
         crate::volume::WRITE_OUT_HELD.load(core::sync::atomic::Ordering::Acquire)
     }
 }
@@ -149,11 +149,12 @@ kernel_test_in!(
 /// transaction. A new operation joins the next transaction and completes
 /// while the write-out is stuck (a task killed in such an operation is not
 /// held for the write-out's duration either: it waits for nothing the
-/// write-out holds); an fsync of that operation's file is covered by the
-/// next commit — it does not return while the earlier write-out is held,
-/// and it never reports the later change durable on the earlier
-/// superblock. Crash images cut while the two commits overlap fall back to
-/// the old generation or show the new one, never a mixture.
+/// write-out holds); an fsync of that operation's file logs it, and the log
+/// hangs off the superblock of the commit being written out — it does not
+/// return while that write-out is held, and no superblock names the log
+/// before the one it is replayed over is on the device. Crash images cut
+/// while the two transactions overlap fall back to the old generation or
+/// show the new one, never a mixture.
 fn handover() -> Result<(), &'static str> {
     use narf_filesystem::FsInstance;
     let device = writable_sparse(FIXTURE_FST_SPARSE);
@@ -196,12 +197,19 @@ fn handover() -> Result<(), &'static str> {
         }
     }
     drop(cut);
-    // The fsync of the second file waits for the next commit.
+    // The fsync of the second file logs it, and waits for the commit its
+    // log is replayed over.
+    let log_syncs = || {
+        vol.commit_stats()
+            .log_syncs
+            .load(core::sync::atomic::Ordering::Relaxed)
+    };
+    let synced = log_syncs();
     let mut fsync = alloc::boxed::Box::pin(second.fsync(false));
     if poll_n(fsync.as_mut(), 64).is_some() {
         return Err("an fsync after the hand-over returned while the write-out was held");
     }
-    if vol.durable_gen() != base {
+    if vol.durable_gen() != base || log_syncs() != synced {
         return Err("a superblock was written past a held write-out");
     }
     drop(hold);
@@ -230,9 +238,21 @@ fn handover() -> Result<(), &'static str> {
         _ => return Err("the fsync did not finish after the write-out"),
     }
     drop(fsync);
-    if vol.durable_gen() != base + 2 {
-        return Err("the fsync returned before the next commit was durable");
+    // The open transaction did not commit for it: the first commit's
+    // superblock was rewritten to name the log.
+    if vol.durable_gen() != base + 1 || log_syncs() != synced + 1 {
+        return Err("the fsync committed the open transaction instead of logging");
     }
+    if format::le64(
+        &read_super_at(&device, format::SUPERBLOCK_OFFSET),
+        format::OFF_LOG_ROOT,
+    )
+    .unwrap_or(0)
+        == 0
+    {
+        return Err("the fsync returned with no log on the device");
+    }
+    // Cut 3: the mount replays the log over the first commit.
     let after = mount_writable(crash_image(&device)).map_err(|_| "cut 3 did not mount")?;
     let file = match poll_once(after.root().lookup_async("second")) {
         Some(Ok(file)) => file,

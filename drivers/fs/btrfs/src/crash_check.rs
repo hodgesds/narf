@@ -8,9 +8,13 @@
 //! `write` mounts the first btrfs device, writes a patterned file, `fsync`s
 //! it, prints [`COMMITTED`], and then keeps writing uncommitted noise until
 //! the host kills QEMU. `verify` (the next boot of the same image) mounts it
-//! read-only and checks that the fsynced file is intact. Together they show
-//! that a returned `fsync` (a flushed and FUA-written commit) survives an
-//! abrupt stop with I/O in flight.
+//! and checks that the fsynced file is intact. Together they show that a
+//! returned `fsync` survives an abrupt stop with I/O in flight.
+//!
+//! What `fsync` leaves on the device is a tree-log named by the last
+//! committed superblock (`write::tree_log`), so the `verify` mount is
+//! read-write: the mount replays the log, as Linux's does, and a read-only
+//! one here leaves it alone (Linux `nologreplay`).
 //!
 //! Test scaffolding that writes to a disk. It runs only when the command line
 //! asks for it, and cargo narf passes that flag only with its own disposable image.
@@ -96,7 +100,7 @@ pub fn register() {
             "verify" => {
                 let verdict = narf_scheduler::block_on(async {
                     let vol: Arc<crate::volume::BtrfsVolume<narf_block::SyncBlock>> =
-                        crate::registry::mount(&dev, members, subvol.clone(), true).await?;
+                        crate::registry::mount(&dev, members, subvol.clone(), false).await?;
                     let file = vol.root().lookup_async(FILE).await?;
                     let mut buf = alloc::vec![0u8; LEN + 16];
                     let n = file.read(0, &mut buf).await?;

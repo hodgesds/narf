@@ -429,7 +429,7 @@ fn run_shape(args: &Args, shape: Shape, rounds: usize, full: bool) -> Result<Str
     let mount = || -> Result<Arc<dyn FsInstance>, String> {
         let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
-        Ok(narf::mount_root_rw(&fsid, "@", &[])?.remove(0))
+        Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
     };
 
     // Build the shape. The audit re-reads the whole free-space tree after

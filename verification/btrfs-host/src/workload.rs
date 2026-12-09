@@ -12,7 +12,7 @@ use narf_filesystem::{DirOps, FileOps, FsError};
 
 use crate::dev::RecDev;
 use crate::host::block_on;
-use crate::model::{Flat, FlatTree, Inode, Kind, Model, ROOT};
+use crate::model::{Flat, FlatTree, Ino, Inode, Kind, Model, ROOT};
 use crate::narf::{dir_at, file_at, split};
 
 /// SplitMix64: tiny, seedable, good enough for workload choices.
@@ -93,11 +93,25 @@ pub struct Sub {
     pub nested: Vec<String>,
 }
 
-/// A commit the device saw while the workload ran, with the model states it
-/// may hold (the state before and after the operation it happened in).
+/// A state a commit may hold: one flattened tree per subvolume, and the
+/// path of each of its directories by model inode — where a tree-log's
+/// replay finds the directory a logged name belongs to, wherever the
+/// running transaction has moved it since.
+#[derive(Clone, Debug)]
+struct Committed {
+    state: Vec<FlatTree>,
+    dirs: Vec<BTreeMap<Ino, String>>,
+}
+
+/// A superblock the device saw while the workload ran, with the model
+/// states a mount of it may show: for a commit, the state before and after
+/// the operation it happened in; for an `fsync` that synced a tree-log, the
+/// states of the commit the log hangs off, each with the log replayed.
 #[derive(Clone, Debug)]
 pub struct CommitRec {
     pub gen: u64,
+    /// The superblock's `log_root`: 0 for a commit's.
+    pub log_root: u64,
     /// Per candidate: one flattened tree per subvolume, in `subs` order.
     pub candidates: Vec<Vec<FlatTree>>,
 }
@@ -127,6 +141,14 @@ pub struct Workload<'a> {
     pub stats: Stats,
     pub commits: Vec<CommitRec>,
     seen_sb: usize,
+    /// The generation of the last superblock seen and the states its commit
+    /// may hold: what a tree-log is replayed over. No generation until the
+    /// first superblock: the states are then the mounted one.
+    committed: (Option<u64>, Vec<Committed>),
+    /// What the tree-log on the device holds: per subvolume and inode, the
+    /// names (directory, name) and the entry the inode was last logged
+    /// with.
+    logged: BTreeMap<(usize, Ino), (Vec<(Ino, String)>, Flat)>,
     queue: Vec<Op>,
     name_seq: u64,
     pub trace: Vec<String>,
@@ -277,6 +299,10 @@ fn join(dir: &str, name: &str) -> String {
 impl<'a> Workload<'a> {
     pub fn new(subs: Vec<Sub>, dev: &'a RecDev, seed: u64) -> Self {
         let seen_sb = dev.sb_count();
+        let mounted = Committed {
+            state: subs.iter().map(|s| s.model.flatten()).collect(),
+            dirs: subs.iter().map(|s| s.model.dir_paths()).collect(),
+        };
         Workload {
             subs,
             dev,
@@ -284,6 +310,8 @@ impl<'a> Workload<'a> {
             stats: Stats::default(),
             commits: Vec::new(),
             seen_sb,
+            committed: (None, vec![mounted]),
+            logged: BTreeMap::new(),
             queue: Vec::new(),
             name_seq: 0,
             trace: Vec::new(),
@@ -294,30 +322,131 @@ impl<'a> Workload<'a> {
         self.subs.iter().map(|s| s.model.flatten()).collect()
     }
 
-    /// Attribute commits the device saw since the last call to the states
-    /// `before` (and the current one), and to `partial`: the states between
-    /// two steps of the operation that ran.
-    pub fn note_commits(&mut self, before: Option<Vec<FlatTree>>, partial: Vec<Vec<FlatTree>>) {
-        let gens = self.dev.sb_gens();
-        if gens.len() == self.seen_sb {
-            return;
+    fn dir_paths(&self) -> Vec<BTreeMap<Ino, String>> {
+        self.subs.iter().map(|s| s.model.dir_paths()).collect()
+    }
+
+    /// Attribute the superblocks the device saw since the last call. A
+    /// commit's may hold the state `before` the operation that ran (with
+    /// its directories' paths), the current one, or one of `partial`: the
+    /// states between two steps of that operation. One that names a
+    /// tree-log is the `fsync` of `fsynced`, a subvolume and an inode: the
+    /// last commit with the log replayed.
+    fn note_commits(
+        &mut self,
+        before: Option<(Vec<FlatTree>, Vec<BTreeMap<Ino, String>>)>,
+        partial: Vec<Vec<FlatTree>>,
+        fsynced: Option<(usize, Ino)>,
+    ) -> Result<(), String> {
+        let writes = self.dev.sb_writes();
+        if writes.len() == self.seen_sb {
+            return Ok(());
         }
-        let now = self.flats();
-        let mut candidates = vec![now.clone()];
-        if let Some(b) = before {
-            if b != now {
-                candidates.push(b);
+        let now = Committed {
+            state: self.flats(),
+            dirs: self.dir_paths(),
+        };
+        // A step of an operation changes one file's bytes: the directories
+        // are where the operation found them.
+        let stepped = before.as_ref().map_or(&now.dirs, |b| &b.1).clone();
+        let mut held = vec![now.clone()];
+        if let Some((state, dirs)) = before {
+            if state != now.state {
+                held.push(Committed { state, dirs });
             }
         }
-        candidates.extend(partial);
-        for &gen in &gens[self.seen_sb..] {
+        held.extend(partial.into_iter().map(|state| Committed {
+            state,
+            dirs: stepped.clone(),
+        }));
+        let candidates: Vec<Vec<FlatTree>> = held.iter().map(|c| c.state.clone()).collect();
+        for &(gen, log_root) in &writes[self.seen_sb..] {
+            let same = self.committed.0 == Some(gen);
+            let states = if log_root != 0 {
+                let Some(fsynced) = fsynced else {
+                    return Err(format!(
+                        "a superblock of generation {gen} names a tree-log outside any fsync"
+                    ));
+                };
+                if !same && self.committed.0.is_some() {
+                    return Err(format!(
+                        "a tree-log hangs off generation {gen}, not the last commit's ({:?})",
+                        self.committed.0
+                    ));
+                }
+                self.note_log(fsynced);
+                self.committed
+                    .1
+                    .iter()
+                    .map(|commit| self.replayed(commit))
+                    .collect()
+            } else if same {
+                // The same commit's superblock again. Over a log, that
+                // drops the log: what was fsynced since is durable no more.
+                if !self.logged.is_empty() {
+                    return Err(format!(
+                        "the superblock of generation {gen} was rewritten without the tree-log an fsync had synced"
+                    ));
+                }
+                self.committed.1.extend(held.iter().cloned());
+                candidates.clone()
+            } else {
+                // A commit: the log, if there was one, went with it.
+                self.logged.clear();
+                self.committed.1 = held.clone();
+                self.stats.commits += 1;
+                candidates.clone()
+            };
+            self.committed.0 = Some(gen);
             self.commits.push(CommitRec {
                 gen,
-                candidates: candidates.clone(),
+                log_root,
+                candidates: states,
             });
-            self.stats.commits += 1;
         }
-        self.seen_sb = gens.len();
+        self.seen_sb = writes.len();
+        Ok(())
+    }
+
+    /// An `fsync` of inode `ino` of subvolume `sub` synced the tree-log.
+    /// The log holds that inode as it is now, and with it every inode of
+    /// the subvolume it held already; one unlinked since stays as it was
+    /// last logged.
+    fn note_log(&mut self, (sub, ino): (usize, Ino)) {
+        let model = &self.subs[sub].model;
+        let held: Vec<Ino> = self
+            .logged
+            .keys()
+            .filter(|key| key.0 == sub)
+            .map(|key| key.1)
+            .chain([ino])
+            .collect();
+        for i in held {
+            if !model.inodes.contains_key(&i) {
+                continue;
+            }
+            let names = model.names_of(i);
+            if !names.is_empty() {
+                self.logged.insert((sub, i), (names, model.flat(i)));
+            }
+        }
+    }
+
+    /// A state the last commit may hold, after the replay of the log on
+    /// the device: each logged inode under the names it was logged with,
+    /// as it was logged. A name is an entry of a directory, which replay
+    /// finds where the commit has it. In inode order, as replay goes: a
+    /// name two of them were logged with ends at the later one.
+    fn replayed(&self, commit: &Committed) -> Vec<FlatTree> {
+        let mut out = commit.state.clone();
+        for (&(sub, _), (names, flat)) in &self.logged {
+            for (dir, name) in names {
+                if let Some(dir) = commit.dirs[sub].get(dir) {
+                    out[sub].insert(join(dir, name), flat.clone());
+                }
+            }
+        }
+        out
     }
 
     fn fresh_name(&mut self, prefix: &str) -> String {
@@ -781,7 +910,11 @@ impl<'a> Workload<'a> {
         let before = if op.is_sync() {
             None
         } else {
-            Some(self.flats())
+            Some((self.flats(), self.dir_paths()))
+        };
+        let fsynced = match &op {
+            Op::Fsync { sub, path } => self.subs[*sub].model.lookup(path).map(|ino| (*sub, ino)),
+            _ => None,
         };
         *self.stats.ops.entry(op.kind()).or_default() += 1;
         let stepped = matches!(op, Op::Truncate { .. } | Op::Fallocate { .. }).then(|| op.clone());
@@ -789,11 +922,13 @@ impl<'a> Workload<'a> {
         let r = self.apply_inner(op);
         let marks = narf_drivers_fs_btrfs::stats::take_step_marks();
         let partial = match (&before, stepped) {
-            (Some(before), Some(op)) if !marks.is_empty() => between_steps(before, &op, &marks),
+            (Some((before, _)), Some(op)) if !marks.is_empty() => {
+                between_steps(before, &op, &marks)
+            }
             _ => Vec::new(),
         };
-        self.note_commits(before, partial);
-        r.map_err(|e| {
+        let noted = self.note_commits(before, partial, fsynced);
+        r.and(noted).map_err(|e| {
             format!(
                 "op #{} {short} failed: {e}\nklog tail:\n{}",
                 self.trace.len(),

@@ -377,7 +377,10 @@ pub fn run(args: &Args) -> Result<String, String> {
     let open = |img: &Path| -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
         let dev = Arc::new(RecDev::open(img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
-        Ok((dev.clone(), narf::mount_root_rw(&fsid, "@", &[])?.remove(0)))
+        Ok((
+            dev.clone(),
+            narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0),
+        ))
     };
     // Fewer pages for a quick run; the default reaches a second tree level
     // of extent items (a 16 KiB leaf holds about 200 of them).

@@ -145,25 +145,54 @@ impl Model {
         out
     }
 
+    /// The path of every directory, by inode (the root's is empty).
+    pub fn dir_paths(&self) -> BTreeMap<Ino, String> {
+        let mut out = BTreeMap::from([(ROOT, String::new())]);
+        for (path, ino) in self.walk() {
+            if matches!(self.get(ino).kind, Kind::Dir(_)) {
+                out.insert(ino, path);
+            }
+        }
+        out
+    }
+
+    /// Every name of inode `ino`: the directory that holds it, and the name.
+    pub fn names_of(&self, ino: Ino) -> Vec<(Ino, String)> {
+        let mut out = Vec::new();
+        for (&dir, inode) in &self.inodes {
+            if let Kind::Dir(entries) = &inode.kind {
+                out.extend(
+                    entries
+                        .iter()
+                        .filter(|&(_, &child)| child == ino)
+                        .map(|(name, _)| (dir, name.clone())),
+                );
+            }
+        }
+        out
+    }
+
+    /// Inode `ino` as an entry of the flattened view.
+    pub fn flat(&self, ino: Ino) -> Flat {
+        let i = self.get(ino);
+        match &i.kind {
+            Kind::File(d) => Flat::File {
+                data: d.clone(),
+                perms: i.perms,
+                xattrs: i.xattrs.clone(),
+            },
+            Kind::Dir(_) => Flat::Dir {
+                perms: i.perms,
+                xattrs: i.xattrs.clone(),
+            },
+            Kind::Symlink(s) => Flat::Symlink(s.clone()),
+        }
+    }
+
     pub fn flatten(&self) -> FlatTree {
         let mut t = FlatTree::new();
         for (path, ino) in self.walk() {
-            let i = self.get(ino);
-            t.insert(
-                path,
-                match &i.kind {
-                    Kind::File(d) => Flat::File {
-                        data: d.clone(),
-                        perms: i.perms,
-                        xattrs: i.xattrs.clone(),
-                    },
-                    Kind::Dir(_) => Flat::Dir {
-                        perms: i.perms,
-                        xattrs: i.xattrs.clone(),
-                    },
-                    Kind::Symlink(s) => Flat::Symlink(s.clone()),
-                },
-            );
+            t.insert(path, self.flat(ino));
         }
         t
     }

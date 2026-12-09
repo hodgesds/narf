@@ -256,7 +256,10 @@ fn reservation(args: &Args) -> Result<String, String> {
     let mount = || -> Result<(Arc<RecDev>, Arc<dyn FsInstance>), String> {
         let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev.clone(), &fsid)?;
-        Ok((dev, narf::mount_root_rw(&fsid, "@", &[])?.remove(0)))
+        Ok((
+            dev,
+            narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0),
+        ))
     };
     let scale = args.ops.clamp(300, 3000);
     // (label, writes, bytes per write, truncated?, unlinked?): the three
@@ -635,7 +638,10 @@ fn crash_case(args: &Args, case: &Case) -> Result<String, String> {
         let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;
-        Ok((dev, narf::mount_root_rw(&fsid, "@", &[])?.remove(0)))
+        Ok((
+            dev,
+            narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0),
+        ))
     };
     // The file, committed; then the image as the crash replay starts from.
     {
@@ -798,6 +804,7 @@ fn crash_case(args: &Args, case: &Case) -> Result<String, String> {
         .iter()
         .map(|&gen| CommitRec {
             gen,
+            log_root: 0,
             candidates: states.clone(),
         })
         .collect();
@@ -856,7 +863,7 @@ fn dir_orphan(args: &Args) -> Result<String, String> {
     let mount = || -> Result<Arc<dyn FsInstance>, String> {
         let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
         narf::register_root(dev, &fsid)?;
-        Ok(narf::mount_root_rw(&fsid, "@", &[])?.remove(0))
+        Ok(narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0))
     };
     {
         let fs = mount()?;
@@ -973,6 +980,7 @@ fn readonly_snapshot(args: &Args) -> Result<String, String> {
         .iter()
         .map(|&gen| CommitRec {
             gen,
+            log_root: 0,
             candidates: vec![vec![before.clone()], vec![after.clone()]],
         })
         .collect();
@@ -1215,7 +1223,7 @@ fn two_handles(args: &Args) -> Result<String, String> {
     let (fsid, nodesize, _) = dev::image_identity(&img);
     let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
     narf::register_root(dev, &fsid)?;
-    let fs = narf::mount_root_rw(&fsid, "@", &[])?.remove(0);
+    let fs = narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0);
     let root = fs.root();
     let open = || block_on(root.lookup_async("shared")).map_err(err("lookup"));
     drop(block_on(root.create("shared")).map_err(err("create"))?);
@@ -1362,7 +1370,10 @@ fn group_commit(args: &Args) -> Result<String, String> {
         let dev = Arc::new(RecDev::open(&img, 512, fsid, nodesize));
         dev.set_recording(recording);
         narf::register_root(dev.clone(), &fsid)?;
-        Ok((dev, narf::mount_root_rw(&fsid, "@", &[])?.remove(0)))
+        Ok((
+            dev,
+            narf::mount_root_rw_notreelog(&fsid, "@", &[])?.remove(0),
+        ))
     };
     let name = |i: usize| format!("f{i}");
     {
@@ -1488,6 +1499,7 @@ fn group_commit(args: &Args) -> Result<String, String> {
         .iter()
         .map(|&gen| CommitRec {
             gen,
+            log_root: 0,
             candidates: states.clone(),
         })
         .collect();

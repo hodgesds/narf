@@ -2,17 +2,20 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `fsync` beside running operations: it waits for the operation in flight,
-//! not for the queue behind it; it returns at once for a file with nothing
-//! new; and concurrent `fsync`s share one commit.
+//! `fsync` and commits beside running operations. An `fsync` logs its file
+//! and neither waits for the operation in flight nor makes it wait; it
+//! returns at once for a file with nothing new. A commit waits for the
+//! operation in flight, not for the queue behind it, and concurrent commits
+//! share one.
 
 use super::*;
-use narf_filesystem::{FileOps, FsFuture, FsInstance};
+use narf_filesystem::{FileOps, FsInstance};
 
-fn commits<B: narf_block::BlockDevice>(vol: &BtrfsVolume<B>) -> u64 {
-    vol.commit_stats()
-        .commits
-        .load(core::sync::atomic::Ordering::Relaxed)
+/// `(transactions committed, log syncs)`.
+fn counters<B: narf_block::BlockDevice>(vol: &BtrfsVolume<B>) -> (u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let stats = vol.commit_stats();
+    (stats.commits.load(Relaxed), stats.log_syncs.load(Relaxed))
 }
 
 fn create(
@@ -38,11 +41,11 @@ fn check() -> Result<(), &'static str> {
     }
 
     // Operations queued behind the one at the head of `op_lock` are not
-    // waited for: with the queue held, an fsync of a changed file commits.
+    // waited for: with the queue held, an fsync of a changed file logs it.
     if !matches!(poll_once(dirty.write(0, b"second")), Some(Ok(6))) {
         return Err("write failed");
     }
-    let before = commits(&vol);
+    let (commits, syncs) = counters(&vol);
     {
         let _queue = poll_once(vol.op_lock().lock()).ok_or("operation queue busy")?;
         match poll_once(dirty.fsync(false)) {
@@ -51,69 +54,92 @@ fn check() -> Result<(), &'static str> {
             None => return Err("fsync waited for the operations queued behind the running one"),
         }
     }
-    if commits(&vol) != before + 1 {
-        return Err("fsync of a changed file did not commit exactly once");
+    if counters(&vol) != (commits, syncs + 1) {
+        return Err("fsync of a changed file did not log it, or committed");
     }
 
-    // A running operation is waited for, but a file with nothing new to
-    // make durable is not: its fsync returns without a commit.
+    // Nor is a running operation waited for (Linux: the log is written
+    // inside the transaction, beside every other handle): an fsync joins the
+    // transaction as the operation has, and a file with nothing new returns
+    // without writing anything.
     if !matches!(poll_once(dirty.write(0, b"third")), Some(Ok(5))) {
         return Err("write failed");
     }
     if !matches!(poll_once(other.write(0, b"fourth")), Some(Ok(6))) {
         return Err("write failed");
     }
-    let before = commits(&vol);
+    let (commits, syncs) = counters(&vol);
     let running = poll_once(vol.join_txn()).ok_or("transaction closed")?;
     match poll_once(clean.fsync(false)) {
         Some(Ok(())) => {}
         Some(Err(_)) => return Err("fsync of an unchanged file failed"),
         None => return Err("fsync of an unchanged file waited for a running operation"),
     }
-    let mut first: FsFuture<'_, ()> = dirty.fsync(false);
-    let mut second: FsFuture<'_, ()> = other.fsync(true);
-    if poll_once(first.as_mut()).is_some() || poll_once(second.as_mut()).is_some() {
-        return Err("fsync committed beneath a running operation");
+    if counters(&vol) != (commits, syncs) {
+        return Err("fsync of an unchanged file wrote a log or committed");
     }
-    // An operation that arrives while those commits wait waits for them.
-    let mut late = dirty.write(0, b"fifth");
+    match (poll_once(dirty.fsync(false)), poll_once(other.fsync(true))) {
+        (Some(Ok(())), Some(Ok(()))) => {}
+        (None, _) | (_, None) => return Err("fsync waited for a running operation"),
+        _ => return Err("fsync beside a running operation failed"),
+    }
+    if counters(&vol) != (commits, syncs + 2) {
+        return Err("fsyncs beside a running operation did not log, or committed");
+    }
+    // And an operation runs beside both.
+    if !matches!(poll_once(dirty.write(0, b"fifth")), Some(Ok(5))) {
+        return Err("a write beside a running operation did not complete");
+    }
+
+    // A commit does wait for the running operation, concurrent commits
+    // share one, and an operation that arrives while they wait waits too.
+    let mut first = vol.sync_to_disk();
+    let mut second = vol.sync_to_disk();
+    if poll_once(first.as_mut()).is_some() || poll_once(second.as_mut()).is_some() {
+        return Err("a commit ran beneath a running operation");
+    }
+    let mut late = dirty.write(0, b"sixth");
     if poll_once(late.as_mut()).is_some() {
-        return Err("a write ran beneath a running operation");
+        return Err("a write ran beneath a closing transaction");
     }
     drop(running);
     if !matches!(poll_once(first.as_mut()), Some(Ok(()))) {
-        return Err("first fsync failed once the operation finished");
+        return Err("first sync failed once the operation finished");
     }
     if !matches!(poll_once(second.as_mut()), Some(Ok(()))) {
-        return Err("second fsync failed once the operation finished");
+        return Err("second sync failed once the operation finished");
     }
-    if commits(&vol) != before + 1 {
-        return Err("two concurrent fsyncs did not share one commit");
+    if counters(&vol).0 != commits + 1 {
+        return Err("two concurrent syncs did not share one commit");
     }
     if !matches!(poll_once(late.as_mut()), Some(Ok(5))) {
-        return Err("the write queued behind the commits failed");
+        return Err("the write queued behind the commit failed");
     }
-    // That write is not durable yet; the file's fsync commits it.
-    let before = commits(&vol);
-    if !matches!(poll_once(dirty.fsync(false)), Some(Ok(()))) || commits(&vol) != before + 1 {
-        return Err("fsync after a later write did not commit it");
+    // That write is not durable yet; the file's fsync logs it.
+    let (commits, syncs) = counters(&vol);
+    if !matches!(poll_once(dirty.fsync(false)), Some(Ok(())))
+        || counters(&vol) != (commits, syncs + 1)
+    {
+        return Err("fsync after a later write did not log it");
     }
-    let before = commits(&vol);
-    if !matches!(poll_once(clean.fsync(false)), Some(Ok(()))) || commits(&vol) != before {
-        return Err("fsync of an unchanged file committed");
+    if !matches!(poll_once(clean.fsync(false)), Some(Ok(())))
+        || counters(&vol) != (commits, syncs + 1)
+    {
+        return Err("fsync of an unchanged file wrote a log or committed");
     }
 
     // The file holds the last write.
     let mut buf = [0u8; 5];
-    if !matches!(poll_once(dirty.read(0, &mut buf)), Some(Ok(5))) || &buf != b"fifth" {
+    if !matches!(poll_once(dirty.read(0, &mut buf)), Some(Ok(5))) || &buf != b"sixth" {
         return Err("read after the fsyncs returned the wrong bytes");
     }
     Ok(())
 }
 
-/// `fsync` beside a running operation (Linux `btrfs_sync_file` joining the
-/// running transaction's commit).
-fn smoke_btrfs_fsync_waits_for_the_running_operation_only() -> TestResult {
+/// `fsync` and commits beside a running operation (Linux `btrfs_sync_file`
+/// logging inside the running transaction; `btrfs_commit_transaction`
+/// waiting for its writers).
+fn smoke_btrfs_fsync_logs_beside_running_operations() -> TestResult {
     match check() {
         Ok(()) => TestResult::Pass,
         Err(e) => TestResult::Fail(e),
@@ -122,5 +148,5 @@ fn smoke_btrfs_fsync_waits_for_the_running_operation_only() -> TestResult {
 
 kernel_test_in!(
     "drivers/fs/btrfs",
-    smoke_btrfs_fsync_waits_for_the_running_operation_only
+    smoke_btrfs_fsync_logs_beside_running_operations
 );

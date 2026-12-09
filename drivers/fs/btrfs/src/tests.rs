@@ -46,6 +46,7 @@ mod safety;
 mod sg_io;
 mod snapshot_gen;
 mod snapshots;
+mod tree_log;
 mod two_handles;
 mod verified_copies;
 mod write_buffers;

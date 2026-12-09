@@ -1289,26 +1289,24 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
         })
     }
 
-    /// `fsync` must leave every write that has already returned durable on
-    /// disk: it delegates to [`BtrfsVolume::sync_object`], which commits the
-    /// open batch and writes the staged superblock if any change to this
-    /// inode is not yet durable, sharing the commit with every concurrent
-    /// `fsync`.
+    /// `fsync` and `fdatasync` (Linux `btrfs_sync_file`, whose `datasync`
+    /// argument changes nothing that matters here: both log the same inode
+    /// state — the file's size and the extent items naming its new data —
+    /// since a device flush alone makes nothing of a written file durable:
+    /// its tree nodes are on the device, but no superblock names them).
     ///
-    /// `fdatasync` (`data_only`) does the same. It may skip metadata that is
-    /// not needed to read the data back (timestamps), never the metadata
-    /// that is: the file's size and the extent items naming its new data.
-    /// Those live in the open batch — their tree nodes are on the device,
-    /// but no superblock names them, so after a crash the mount starts from
-    /// the previous tree and the write is gone. A device flush alone
-    /// therefore made nothing of an `fdatasync`ed write durable. Linux's
-    /// `btrfs_sync_file` makes no distinction either: its `datasync`
-    /// argument is only traced, and both calls log the same inode state.
-    ///
-    /// (The tree-log is only used to *replay* a crashed volume's log on mount,
-    /// not to defer writes, so both are a full commit.)
+    /// The change is made durable by the tree-log
+    /// ([`BtrfsVolume::fsync_file`]): a log tree holding this inode's items,
+    /// named by a rewrite of the last committed superblock, and replayed at
+    /// the next mount. The transaction commits only where Linux's would
+    /// (`BTRFS_LOG_FORCE_COMMIT`) or where the log does not carry the change
+    /// yet ([`crate::write::tree_log`]).
     fn fsync<'a>(&'a self, _data_only: bool) -> FsFuture<'a, ()> {
-        Box::pin(async move { self.volume()?.sync_object(self.ino).await })
+        Box::pin(async move {
+            self.volume()?
+                .fsync_file(self.ino, &self.anchor.content_lock)
+                .await
+        })
     }
 
     fn stat(&self) -> Stat {
@@ -2158,6 +2156,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         // `btrfs_info_to_ctx`: a remount starts from the mounted options, so
         // `ssd` (asked for or device-derived) stays unless `nossd` is given.
         parsed.ssd = parsed.ssd.or(current.ssd);
+        parsed.notreelog = parsed.notreelog.or(current.notreelog);
         self.set_mount_options(parsed);
         Ok(())
     }

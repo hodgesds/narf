@@ -202,6 +202,9 @@ pub(crate) struct CommitStats {
     pub(crate) meta_nodes_written: AtomicU64,
     /// Transactions committed.
     pub(crate) commits: AtomicU64,
+    /// Tree-log syncs: `fsync`s made durable by a log, without a commit
+    /// (Linux `btrfs_sync_log`).
+    pub(crate) log_syncs: AtomicU64,
     /// Passes of recording a commit's own blocks, over all commits and of
     /// the last one.
     pub(crate) rounds: AtomicU64,
