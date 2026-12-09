@@ -54,6 +54,7 @@
 
 extern crate alloc;
 
+pub mod acpi_bus;
 #[cfg(target_arch = "aarch64")]
 mod arch_topology;
 pub mod attr_mode;

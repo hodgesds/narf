@@ -207,6 +207,8 @@ fn removed(d: &BusDevice) {
     if let Some(kobj) = device_kobj(addr) {
         kobject_emit_uevent(&kobj, UeventAction::Remove);
         clear_bin_ops(&kobj);
+        // device_del → acpi_device_notify_remove → acpi_unbind_one.
+        super::acpi_bus::acpi_unbind_one(&kobj);
     }
     let root = get_root();
     if let Some(host) = root

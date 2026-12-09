@@ -2703,7 +2703,19 @@ rescan / remove outside any probe and are applied inline, so a re-added
 function is populated before a driver can bind it. The ACPI owner
 (`power/`) installs `sysfs::pci_dev::firmware_attrs` as a PCI function hook
 once ACPI companions resolve, which republishes the companion-dependent
-files. `firmware_node` is not published: NARF has no ACPI device kobjects.
+files. `sysfs::acpi_bus::publish_acpi_devices(Vec<AcpiSysfsDevice>)` takes
+the ACPI device objects the namespace scan recorded (parents first) and
+publishes `/sys/devices/LNXSYSTM:00/…` and `/sys/bus/acpi/{devices,drivers}`
+with `device_sysfs.c`'s files and visibility (`path`, `hid`, `cid`,
+`modalias`, `description`, `adr`, `uid`, `sun`, `hrv`, `status`, `eject`,
+`power_state`, `uevent`) and the `power_resources_<D0..D3hot,wakeup>`
+groups; a provider republishes it. Values are the recorded ones
+(LINUX-GAP: `status` does not re-run `_STA`; `real_power_state` is absent).
+`acpi_bind_one(dev, handle)` / `acpi_unbind_one(dev)` add / drop
+`firmware_node` and `physical_node[N]` (`glue.c`), `-EEXIST` for a second
+companion; `acpi_primary_physical_node(handle)` is
+`acpi_bus_get_primary_device`; `set_acpi_power_state_hook` supplies
+`power_state`. A removed PCI function is unbound.
 `/sys/module/<name>/` is the module kset (kernel/params.c), shared by
 built-in parameters and loadable modules:
 
