@@ -756,7 +756,7 @@ fn smoke_typec_data_role_attr() -> TestResult {
             return Err("unchanged or unresolved role was announced");
         }
         // No dr_set: EOPNOTSUPP before the parse.
-        if store(b"bogus") != Err(FsError::Unsupported) {
+        if store(b"bogus") != Err(FsError::OperationNotSupported) {
             return Err("store without dr_set not EOPNOTSUPP");
         }
         let asked: Arc<IrqSafeSpinLock<Vec<TypecDataRole>>> =
@@ -777,7 +777,7 @@ fn smoke_typec_data_role_attr() -> TestResult {
         if show() != "[host]\n" {
             return Err("single-role port format wrong");
         }
-        if store(b"device") != Err(FsError::Unsupported) {
+        if store(b"device") != Err(FsError::OperationNotSupported) {
             return Err("swap on a non-DRD port not EOPNOTSUPP");
         }
         conn.set_data_caps(PortDataCaps::Ufp);

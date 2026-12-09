@@ -68,9 +68,7 @@ pub fn store_error(errno: i64) -> FsError {
     use narf_lib::errno::*;
     match errno {
         EINVAL => FsError::InvalidData,
-        // LINUX-GAP: write(2) answers FsError::Unsupported with EINVAL
-        // (copy_fs_errno); Linux returns EOPNOTSUPP here.
-        EOPNOTSUPP => FsError::Unsupported,
+        EOPNOTSUPP => FsError::OperationNotSupported,
         ETIMEDOUT => FsError::TransferTimedOut,
         EBUSY => FsError::Busy,
         // LINUX-GAP: write(2) parks and re-runs a store that answers
