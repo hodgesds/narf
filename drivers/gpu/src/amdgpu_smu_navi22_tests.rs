@@ -265,6 +265,7 @@ impl Io for Fake {
                         | DISABLE_FEATURES_HIGH
                         | SET_SOFT_MIN_BY_FREQ
                         | SET_SOFT_MAX_BY_FREQ
+                        | SET_WORKLOAD_MASK
                 ) {
                     assert_eq!(self.argument, 0);
                 }
@@ -309,6 +310,7 @@ impl Io for Fake {
                         ALLOW_GFXOFF | DISALLOW_GFXOFF => 0,
                         POWER_UP_VCN | POWER_DOWN_VCN | POWER_UP_JPEG => 0,
                         SET_SOFT_MIN_BY_FREQ | SET_SOFT_MAX_BY_FREQ => 0,
+                        SET_WORKLOAD_MASK => 0,
                         GET_PPT_LIMIT => self.ppt_limit,
                         _ => panic!("unexpected SMU command"),
                     };
@@ -1201,6 +1203,47 @@ fn rdna2_vcn_runtime_power_obeys_running_features_and_cancellation() -> TestResu
 kernel_test_in!(
     "drivers/gpu/smu-navi22",
     rdna2_vcn_runtime_power_obeys_running_features_and_cancellation
+);
+
+/// `PPSMC_MSG_SetWorkloadMask` (0x22 on SMU 11.0.7,
+/// `smu_v11_0_7_ppsmc.h`): the FULLSCREEN_3D hint the GFX submit path
+/// sends on first use, and the zero mask the idle watch sends on idle.
+/// A clean PMFW rejection leaves the owner reusable, as for every
+/// other runtime message.
+fn smu_navi22_set_workload_mask_sends_fullscreen_3d_then_clears() -> TestResult {
+    use crate::amdgpu_workload_profile::{CLEAR_MASK, FULLSCREEN_3D_MASK};
+    let (mut e, _pool) = powered_engine(0x413f00);
+    e.io.writes.clear();
+    if run(e.set_workload_mask(FULLSCREEN_3D_MASK)).is_err() {
+        return TestResult::Fail("set workload mask failed");
+    }
+    if commands(&e.io.writes) != [(SET_WORKLOAD_MASK, FULLSCREEN_3D_MASK)] {
+        return TestResult::Fail("workload mask not sent as 0x22 with the fullscreen-3D bit");
+    }
+    if e.state != State::PowerReady {
+        return TestResult::Fail("workload mask send moved the SMU out of PowerReady");
+    }
+    e.io.writes.clear();
+    if run(e.set_workload_mask(CLEAR_MASK)).is_err() {
+        return TestResult::Fail("clear workload mask failed");
+    }
+    if commands(&e.io.writes) != [(SET_WORKLOAD_MASK, CLEAR_MASK)] {
+        return TestResult::Fail("idle clear did not send a zero mask");
+    }
+    if e.state != State::PowerReady {
+        return TestResult::Fail("workload mask clear moved the SMU out of PowerReady");
+    }
+    e.io.reject = Some((SET_WORKLOAD_MASK, 0xfd));
+    if run(e.set_workload_mask(FULLSCREEN_3D_MASK)) != Err(Error::Rejected(0xfd))
+        || e.state != State::PowerReady
+    {
+        return TestResult::Fail("rejected workload mask was fatal or misreported");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/smu-navi22",
+    smu_navi22_set_workload_mask_sends_fullscreen_3d_then_clears
 );
 
 fn rdna2_pstates_use_profile_clocks_and_live_dpm_endpoints() -> TestResult {

@@ -830,6 +830,8 @@ pub mod amdgpu_vram;
 mod amdgpu_vram_access;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_vram_boot;
+#[cfg(feature = "amdgpu")]
+pub mod amdgpu_workload_profile;
 pub mod aspeed;
 #[cfg(feature = "amdgpu")]
 pub mod atombios;
