@@ -62,6 +62,7 @@ pub mod of_net;
 pub mod opp;
 pub mod p2pdma;
 pub mod pci;
+pub mod pci_bus_reset;
 pub mod pci_cap;
 pub mod pci_cap_ext;
 pub(crate) mod pci_cfg;

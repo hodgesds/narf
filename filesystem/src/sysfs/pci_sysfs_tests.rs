@@ -218,8 +218,26 @@ fn smoke_sysfs_pci_function_attrs() -> TestResult {
             {
                 return TestResult::Fail("bridge bus numbers");
             }
-        } else if kobj.has_attr("secondary_bus_number") {
-            return TestResult::Fail("bus numbers on a non-bridge");
+            // `reset_subordinate`: write-only, CAP_SYS_ADMIN checked before
+            // the number; 0 resets nothing, a non-number is -EINVAL.
+            if kobj.attr_mode("reset_subordinate") != Some(0o200) {
+                return TestResult::Fail("reset_subordinate must be 0200 on a bridge");
+            }
+            let (zero, junk) = if crate::caller_capable(21) {
+                (Ok(()), Err(FsError::InvalidData))
+            } else {
+                (
+                    Err(FsError::OperationNotPermitted),
+                    Err(FsError::OperationNotPermitted),
+                )
+            };
+            if kobj.attr_store("reset_subordinate", b"0\n") != Some(zero)
+                || kobj.attr_store("reset_subordinate", b"x\n") != Some(junk)
+            {
+                return TestResult::Fail("reset_subordinate parsing");
+            }
+        } else if kobj.has_attr("secondary_bus_number") || kobj.has_attr("reset_subordinate") {
+            return TestResult::Fail("bridge attributes on a non-bridge");
         }
         // `boot_vga` only on VGA functions; at most one default.
         if kobj.has_attr("boot_vga") != narf_bus::vgaarb::is_vga(d) {

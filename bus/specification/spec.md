@@ -1141,6 +1141,7 @@ pub fn pci_link::{max_link_width, current_link_width}(&BusDevice) -> Option<u32>
 pub fn pci_link::bus_speeds(bridge: &BusDevice) -> (u8, u8);
 // pci_driver_core: device lock, driver_override, dynamic IDs, bind / unbind.
 pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpError>;
+pub fn pci_driver_core::device_trylock(BusAddr) -> Option<DeviceLockGuard>;
 pub fn pci_driver_core::{driver_override_show, set_driver_override}(..);
 pub fn pci_driver_core::{new_id, remove_id, bind, unbind, drivers_probe}(..) -> Result<(), PciOpError>;
 pub fn pci_driver_core::{driver_names, bound_driver, can_unbind}(..);
@@ -1152,6 +1153,7 @@ pub fn pci_reset::register_reset_hooks(driver: &'static str,
     prepare: fn(BusDevice, &Cap<BusDeviceCap, Write>) -> Result<(), PciOpError>, // Err: reset refused
     done: fn(BusDevice, &Cap<BusDeviceCap, Write>));
 pub fn pci_remove::{remove, rescan_all, rescan_device_bus}(&Cap<BusRegistryCap, Grant>, ..);
+pub fn pci_bus_reset::{reset_subordinate_store, reset_bridge}(&Cap<BusRegistryCap, Grant>, ..);
 pub fn pci_resources::{record, resources, find_resource}(..);  // sized BARs + ROM, recorded once
 pub fn pci_resources::sized_bar(BusAddr, idx: u8) -> Option<(u64, u64)>; // what read_bar last sized
 pub fn pci_resource_io::resource_io(start, end, offset, buf, write) -> Result<usize, ResourceIoError>;
@@ -1194,6 +1196,14 @@ method refuses functions Linux marks `PCI_DEV_FLAGS_NO_BUS_RESET`
 (`quirk_no_bus_reset`, `quirk_nvidia_no_bus_reset`: Atheros AR9xxx /
 QCA988x, WCN6855 / WCN7850, SDX62 / SDX65, ASM1164, DG1 and others).
 `PciOpError::TimedOut` is `-ETIMEDOUT`.
+`reset_bridge` is `pci_try_reset_bridge` without hotplug-slot resets: it
+refuses (`-ENOTTY`) a bus where the bridge or any function below is
+no-bus-reset, try-locks the bridge and every function below (`-EAGAIN`,
+`PciOpError::Again`, when one is held), asks each bound driver's prepare
+hook (a driver without hooks is `-EBUSY`, nothing touched), saves and
+disables every function, pulses Secondary Bus Reset, waits 100 ms and for
+the first function on the secondary bus, and restores in bus order,
+waiting below each restored bridge.
 Nothing a sysfs populate asks for writes the device: ROM BARs are sized
 only at enumeration (`registry::init`, and a rescan before it attaches
 drivers), reset methods are probed once per function by reading

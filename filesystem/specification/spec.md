@@ -2676,7 +2676,9 @@ The rest of Linux's per-function files come from `sysfs/pci_dev.rs`, each
 formatted from `bus/` §3.20 state and visible under Linux's rule:
 `revision`, `local_cpus` / `local_cpulist` (the online mask, as for a
 device without a NUMA node), `boot_vga` (VGA class), the four link files
-(PCI Express), `secondary_bus_number` / `subordinate_bus_number` (bridges),
+(PCI Express), `secondary_bus_number` / `subordinate_bus_number` /
+`reset_subordinate` (bridges; the last 0200, `CAP_SYS_ADMIN` then
+`kstrtoul` base 0, nonzero runs `pci_bus_reset::reset_bridge`),
 `msi_irqs/<irq>` (`msi` / `msix`, present while vectors exist, kept current
 by an `irq_desc` hook), `label` / `acpi_index` (ACPI `_DSM` device name)
 or `label` / `index` (SMBIOS type 41), the `iommu_group` link, `enable`,

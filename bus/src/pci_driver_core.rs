@@ -51,6 +51,8 @@ pub enum PciOpError {
     NotSupported,
     /// `-EPERM`.
     Permission,
+    /// `-EAGAIN` (a lock another operation holds).
+    Again,
     /// `-ETIMEDOUT`.
     TimedOut,
 }
@@ -89,34 +91,31 @@ impl Drop for DeviceLockGuard {
 /// wait is bounded and keeps the pumps running.
 const DEVICE_LOCK_WAIT_MS: u64 = 10_000;
 
+/// Linux `device_trylock`: [`device_lock`] without waiting.
+pub fn device_trylock(addr: BusAddr) -> Option<DeviceLockGuard> {
+    let mut g = LOCKED.lock();
+    if g.contains(&addr) {
+        return None;
+    }
+    g.push(addr);
+    Some(DeviceLockGuard { addr })
+}
+
 /// Linux `device_lock` for a PCI function: serialises bind, unbind,
 /// driver_override, enable, reset and removal of the same function.
 pub fn device_lock(addr: BusAddr) -> Result<DeviceLockGuard, PciOpError> {
-    let try_take = || {
-        let mut g = LOCKED.lock();
-        if g.contains(&addr) {
-            false
-        } else {
-            g.push(addr);
-            true
-        }
-    };
-    if try_take() {
-        return Ok(DeviceLockGuard { addr });
+    if let Some(guard) = device_trylock(addr) {
+        return Ok(guard);
     }
-    let mut taken = false;
+    let mut taken = None;
     let _ = narf_scheduler::responsive_spin_until(
         || {
-            taken = try_take();
-            taken
+            taken = device_trylock(addr);
+            taken.is_some()
         },
         narf_time::Deadline::after_ms(DEVICE_LOCK_WAIT_MS),
     );
-    if taken {
-        Ok(DeviceLockGuard { addr })
-    } else {
-        Err(PciOpError::Busy)
-    }
+    taken.ok_or(PciOpError::Busy)
 }
 
 // ── driver_override ────────────────────────────────────────────────
