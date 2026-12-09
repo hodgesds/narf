@@ -363,7 +363,7 @@ fn control(kobj: &Arc<Kobject>, device: BusDevice) {
 }
 
 /// The sized resources the `resource` file printed (`0x%016llx 0x%016llx
-/// 0x%x` per line), recorded once in the bus crate so nothing sizes the
+/// 0x%016llx` per line), recorded once in the bus crate so nothing sizes the
 /// BARs again.
 fn parse_resource_file(text: &str) -> Option<Resources> {
     let mut out = [PciResource::default(); 7];

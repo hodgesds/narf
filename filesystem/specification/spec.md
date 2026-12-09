@@ -2610,9 +2610,13 @@ Each PCI parent also carries the files `pciutils` reads for `lspci -k` and
 `lspci -v`: `modalias` (the `pci:v…d…sv…sd…bc…sc…i…` string, the same
 value the `uevent` attribute's `MODALIAS=` key carries), `irq` (the
 first MSI vector while MSI is enabled, else the interrupt-line byte as a
-decimal number), and `resource` (seven `start end flags` lines: six BARs plus
-the expansion ROM, Linux `resource_show` format). BARs are sized once,
-at first populate, with the bus crate's sizing ritual; an unimplemented,
+decimal number), and `resource` (seven `0x%016llx` `start end flags` lines:
+six BAR slots plus the expansion ROM, Linux `resource_show` format, flags as
+`decode_bar` builds them). BARs are sized once, at the first populate of a
+function no driver owns, with the bus crate's sizing ritual and only the
+BARs the header type has (two on a bridge, one on CardBus); a function
+first published while bound shows the sizing its driver did. The ROM line
+is the bus crate's enumeration-time record. An unimplemented,
 unprogrammed, or unsizable BAR prints as all zeros, as Linux prints an
 unassigned BAR, and an unmapped config window yields all zeros without
 ever entering the sizing ritual. A driver binding is published
@@ -2661,9 +2665,9 @@ on x86 (`-ENXIO` without port I/O). `sysfs/pci_bus.rs` publishes
 `/sys/bus/pci/drivers/<drv>/{bind,unbind,new_id,remove_id}` for every
 registered driver and `/sys/kernel/iommu_groups/<n>/{devices/,type,
 reserved_regions}` (the directory is empty while no IOMMU translates), and
-follows the bus crate's events: a rescanned function is populated and
-announced (`add`), a removed one announced (`remove`) and unpublished with
-its links, and bind / unbind update the `driver` links. The ACPI owner
+follows the bus crate's events: a rescanned function alone is populated
+and announced (`add`), a removed one announced (`remove`) and unpublished
+with its links, and bind / unbind update the `driver` links. The ACPI owner
 (`power/`) installs `sysfs::pci_dev::firmware_attrs` as a PCI function hook
 once ACPI companions resolve, which republishes the companion-dependent
 files. `firmware_node` is not published: NARF has no ACPI device kobjects.

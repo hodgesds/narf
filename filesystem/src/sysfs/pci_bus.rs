@@ -245,10 +245,11 @@ fn unbound(d: &BusDevice, driver: &str) {
 fn on_event(ev: &PciEvent) {
     match ev {
         PciEvent::Added(d) => {
-            // `device_add`: the function's kobject and attributes (the
-            // populate is idempotent for every other function), then
-            // KOBJ_ADD.
-            super::populate_pci_devices();
+            // `device_add`: this function's kobject and attributes, its
+            // slot and IOMMU group, then KOBJ_ADD.
+            super::populate_pci_function(d.addr);
+            sync_slots();
+            sync_iommu_groups();
             if let BusKind::Pcie { addr, .. } = d.kind {
                 if let Some(kobj) = device_kobj(addr) {
                     kobject_emit_uevent(&kobj, UeventAction::Add);

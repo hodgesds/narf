@@ -121,6 +121,7 @@ fn remove_one(authority: &Cap<BusRegistryCap, Grant>, d: &BusDevice) {
     crate::pcie_aer_stats::forget(d.addr);
     crate::pci_rom::forget(d.addr);
     crate::pci_resources::forget(d.addr);
+    crate::pci_firmware::forget(d.addr);
     crate::iommu_group::remove_device(d.addr);
     crate::registry::remove_device(d.addr);
     crate::vgaarb::device_removed(d);
@@ -207,6 +208,8 @@ fn rescan_scope(scope: Scope, authority: &Cap<BusRegistryCap, Grant>) -> usize {
         let _ = unsafe { crate::bar::assign_unprogrammed_bars(d) };
     }
     crate::registry::append_devices(added.clone());
+    // pci_read_bases' ROM sizing, before any driver can bind the functions.
+    crate::pci_rom::size_at_enumeration(&added);
     for d in &added {
         if let Ok((_, cap)) = crate::registry::claim_device_cap(authority, d.addr) {
             let _ = crate::pci::pme::pm_init(&cap, d);

@@ -1150,8 +1150,10 @@ pub fn pci_reset::set_acpi_reset_hook(fn(&BusDevice, probe: bool) -> Result<(), 
 pub fn pci_reset::register_reset_hooks(driver: &'static str, prepare: fn(BusDevice), done: fn(BusDevice));
 pub fn pci_remove::{remove, rescan_all, rescan_device_bus}(&Cap<BusRegistryCap, Grant>, ..);
 pub fn pci_resources::{record, resources, find_resource}(..);  // sized BARs + ROM, recorded once
+pub fn pci_resources::sized_bar(BusAddr, idx: u8) -> Option<(u64, u64)>; // what read_bar last sized
 pub fn pci_resource_io::resource_io(start, end, offset, buf, write) -> Result<usize, ResourceIoError>;
-pub fn pci_rom::{rom_size, rom_enabled, rom_write, rom_read}(..);
+pub fn pci_rom::size_at_enumeration(&[BusDevice]);              // boot + rescan, before any bind
+pub fn pci_rom::{rom_size, rom_resource, rom_enabled, rom_write, rom_read}(..);
 pub fn pcie_aer_stats::{has_aer, is_rootport, dev_correctable, dev_fatal, dev_nonfatal, rootport_totals}(..);
 pub fn iommu_group::{groups_active, group_id, groups, type_show, type_store, reserved_regions}(..);
 pub fn vgaarb::{is_vga, default_device, boot_vga, set_firmware_framebuffer, set_integrated_gpu_hook}(..);
@@ -1177,6 +1179,11 @@ IOMMU group and the VGA arbiter, emits `Added` and attaches a driver.
 locks, runs the driver's prepare hook, saves the header and PCIe control
 registers and MSI / MSI-X state, tries the enabled methods in order
 (`device_specific` and `cxl_bus` are never available) and restores.
+Nothing a sysfs populate asks for writes the device: ROM BARs are sized
+only at enumeration (`registry::init`, and a rescan before it attaches
+drivers), reset methods are probed once per function by reading
+capabilities (again once when the ACPI `_RST` provider arrives), and the
+ACPI `_DSM` device name is evaluated once per function.
 IOMMU groups exist only while the IOMMU translates per domain
 (`IommuMode::PerDomain`); they follow `pci_device_group` (DMA alias to the
 root, ACS-isolated paths, multifunction peers) without ACS quirks or DMA

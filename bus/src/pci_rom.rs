@@ -10,12 +10,20 @@
 //! `pci_rom_data_struct_valid` (`drivers/pci/rom.c`), `pci_read_rom` /
 //! `pci_write_rom` and the `rom` bin attribute (`drivers/pci/pci-sysfs.c`).
 //!
-//! The ROM BAR is sized once, the first time the projection asks, with the
-//! ROM's address decoder off (the enable bit cleared for the probe), so the
-//! function's other decoding is never disturbed. Reading requires a prior
-//! write enabling it, as in Linux; each read enables the ROM decoder, maps
-//! the window, measures the image chain and copies, then turns the decoder
-//! back off unless firmware left it on.
+//! The ROM BAR is sized once per function at enumeration, as
+//! `pci_read_bases` does — at boot ([`crate::registry::init`]) and for a
+//! function a rescan adds, before any driver can bind it — with the ROM's
+//! address decoder off (the enable bit cleared for the probe), so the
+//! function's other decoding is never disturbed. Everything later (the
+//! `resource` file, the `rom` file's visibility and size) reads that
+//! record and never writes the BAR to size it again. Reading requires a
+//! prior write enabling it, as in Linux; each read enables the ROM
+//! decoder, maps the window, measures the image chain and copies, then
+//! turns the decoder back off unless firmware left it on.
+//!
+//! LINUX-GAP: functions a bridge driver appends from its probe (VMD
+//! children, [`crate::registry::append_devices`]) are not sized: the
+//! append runs inside that driver's probe, and they report no ROM.
 
 use alloc::vec::Vec;
 
@@ -71,14 +79,6 @@ fn probe(device: &BusDevice) -> RomState {
         return st;
     }
     st.enabled_at_probe = orig & ROM_ADDRESS_ENABLE != 0;
-    // The `resource` file sized an assigned type-0 ROM already: no second
-    // sizing.
-    let recorded = crate::pci_resources::resources(device.addr)
-        .map_or(0, |res| res[crate::pci_resources::PCI_ROM_RESOURCE].len());
-    if reg == 0x30 && recorded != 0 {
-        st.size = recorded;
-        return st;
-    }
     let off = orig & !ROM_ADDRESS_ENABLE;
     pci_cfg::write32(device, reg, off | ROM_ADDRESS_MASK);
     let sz = pci_cfg::read32(device, reg).unwrap_or(0);
@@ -93,23 +93,55 @@ fn probe(device: &BusDevice) -> RomState {
     st
 }
 
+/// `pci_read_bases` for the ROM: size the ROM BAR of each function not
+/// sized yet. Call only at enumeration, before any driver can bind the
+/// functions: the probe writes the BAR.
+pub fn size_at_enumeration(devices: &[BusDevice]) {
+    for d in devices {
+        if !matches!(d.kind, crate::BusKind::Pcie { .. })
+            || ROMS.lock().iter().any(|s| s.addr == d.addr)
+        {
+            continue;
+        }
+        let st = probe(d);
+        let mut g = ROMS.lock();
+        if !g.iter().any(|s| s.addr == d.addr) {
+            g.push(st);
+        }
+    }
+}
+
+/// The enumeration record; a function never sized has no ROM.
 fn state(device: &BusDevice) -> RomState {
-    if let Some(s) = ROMS.lock().iter().find(|s| s.addr == device.addr) {
-        return *s;
-    }
-    let st = probe(device);
-    let mut g = ROMS.lock();
-    if let Some(s) = g.iter().find(|s| s.addr == device.addr) {
-        return *s;
-    }
-    g.push(st);
-    st
+    ROMS.lock()
+        .iter()
+        .find(|s| s.addr == device.addr)
+        .copied()
+        .unwrap_or(RomState {
+            addr: device.addr,
+            size: 0,
+            enabled_at_probe: false,
+            attr_enabled: false,
+        })
 }
 
 /// `pci_resource_len(pdev, PCI_ROM_RESOURCE)`: the `rom` attribute's size
 /// and visibility (0 = no `rom` file).
 pub fn rom_size(device: &BusDevice) -> u64 {
     state(device).size
+}
+
+/// The ROM resource: `(start, size, IORESOURCE_ROM_ENABLE)` — the ROM
+/// BAR's address (a config read), the window enumeration sized, and
+/// whether firmware left the decoder on then. `None` without a sized ROM.
+pub fn rom_resource(device: &BusDevice) -> Option<(u64, u64, bool)> {
+    let st = state(device);
+    if st.size == 0 {
+        return None;
+    }
+    let reg = rom_reg(device)?;
+    let start = u64::from(pci_cfg::read32(device, reg)? & ROM_ADDRESS_MASK);
+    Some((start, st.size, st.enabled_at_probe))
 }
 
 /// `pdev->rom_attr_enabled`: whether `rom` reads are enabled.
@@ -121,7 +153,6 @@ pub fn rom_enabled(device: &BusDevice) -> bool {
 /// disable reading, anything else enables it.
 pub fn rom_write(device: &BusDevice, offset: u64, buf: &[u8]) {
     let enable = !(offset == 0 && buf.len() == 2 && buf.first() == Some(&b'0'));
-    let _ = state(device);
     if let Some(s) = ROMS.lock().iter_mut().find(|s| s.addr == device.addr) {
         s.attr_enabled = enable;
     }
@@ -248,4 +279,55 @@ pub fn rom_read(device: &BusDevice, offset: u64, buf: &mut [u8]) -> Result<usize
 /// Drop the ROM record of a removed function.
 pub(crate) fn forget(addr: BusAddr) {
     ROMS.lock().retain(|s| s.addr != addr);
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn fixture(dev: u8) -> BusDevice {
+        let addr = crate::addr::PcieAddr::new(0x7f46, 0, dev, 0);
+        BusDevice {
+            addr: BusAddr::Pcie(addr),
+            id: crate::device::DeviceId {
+                vendor: 0x1b36,
+                device: 0x0005,
+                class: 0x00ff00,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+            kind: crate::BusKind::Pcie {
+                addr,
+                // Unmapped: every config read is absent.
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+        }
+    }
+
+    /// Only enumeration sizes a ROM: asking about a function it never
+    /// sized answers "no ROM" and records nothing.
+    fn smoke_pci_rom_sized_only_at_enumeration() -> TestResult {
+        let d = fixture(3);
+        if rom_size(&d) != 0 || rom_resource(&d).is_some() || rom_enabled(&d) {
+            return TestResult::Fail("a never-sized function reports a ROM");
+        }
+        rom_write(&d, 0, b"1\n");
+        if ROMS.lock().iter().any(|s| s.addr == d.addr) {
+            forget(d.addr);
+            return TestResult::Fail("asking about the ROM sized it");
+        }
+        // Every function boot enumeration found (a host-window function
+        // with a mapped config window) has a record.
+        let missing = crate::registry::devices().into_iter().any(|r| {
+            crate::pci_remove::on_host_window(&r)
+                && crate::pci_cfg::read32(&r, 0).is_some()
+                && !ROMS.lock().iter().any(|s| s.addr == r.addr)
+        });
+        if missing {
+            return TestResult::Fail("an enumerated function was not ROM-sized");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/pci_sysfs", smoke_pci_rom_sized_only_at_enumeration);
 }

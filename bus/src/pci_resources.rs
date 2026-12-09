@@ -7,8 +7,10 @@
 //! Linux sizes every BAR once, at enumeration (`__pci_read_base`), and
 //! keeps the result in `struct resource`. NARF sizes them once, when the
 //! function is first published in sysfs (the `resource` file's sizing
-//! ritual); that projection records the ranges here so the consumers that
-//! need sized resources — the `resource<N>` files and the VGA arbiter's
+//! ritual) — before any driver binds it, or, for a function first
+//! published while bound, from the sizing its driver did ([`sized_bar`]);
+//! that projection records the ranges here so the consumers that need
+//! sized resources — the `resource<N>` files and the VGA arbiter's
 //! firmware-framebuffer match (`pci_find_resource`) — never touch the BARs
 //! again.
 
@@ -97,7 +99,44 @@ pub fn find_resource(start: u64, end: u64) -> Option<BusAddr> {
     None
 }
 
+/// Every BAR [`crate::read_bar`] sized, as `(start, size)` — the sizing a
+/// driver's probe already did. The `resource` file of a function first
+/// published while a driver owns it reads these instead of disturbing the
+/// live BARs with a second sizing.
+static SIZED: IrqSafeSpinLock<Vec<(BusAddr, SizedBars)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `(start, size)` of each standard BAR slot.
+type SizedBars = [(u64, u64); 6];
+
+/// Record what sizing BAR `idx` of `addr` found.
+pub(crate) fn note_sized_bar(addr: BusAddr, idx: u8, start: u64, size: u64) {
+    let i = usize::from(idx);
+    if i >= 6 {
+        return;
+    }
+    let mut g = SIZED.lock();
+    match g.iter_mut().find(|(a, _)| *a == addr) {
+        Some(e) => e.1[i] = (start, size),
+        None => {
+            let mut bars = [(0, 0); 6];
+            bars[i] = (start, size);
+            g.push((addr, bars));
+        }
+    }
+}
+
+/// `(start, size)` of BAR `idx` of `addr` as last sized, if it was.
+pub fn sized_bar(addr: BusAddr, idx: u8) -> Option<(u64, u64)> {
+    SIZED
+        .lock()
+        .iter()
+        .find(|(a, _)| *a == addr)
+        .and_then(|(_, bars)| bars.get(usize::from(idx)).copied())
+        .filter(|&(_, size)| size != 0)
+}
+
 /// The function is gone (`pci_destroy_dev`).
 pub(crate) fn forget(addr: BusAddr) {
     CACHE.lock().retain(|(a, _)| *a != addr);
+    SIZED.lock().retain(|(a, _)| *a != addr);
 }

@@ -148,6 +148,7 @@ pub unsafe fn init(
         let devs = unsafe { crate::x86_64::enumerate(ecam_base) };
         let n = devs.len();
         install(devs);
+        crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
         crate::vgaarb::enumerated();
         n
@@ -170,6 +171,7 @@ pub unsafe fn init(
         }
         let n = devs.len();
         install(devs);
+        crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
         crate::vgaarb::enumerated();
         n

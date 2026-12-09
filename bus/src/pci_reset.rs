@@ -22,6 +22,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -63,9 +64,16 @@ pub type AcpiResetHook = fn(device: &BusDevice, probe: bool) -> Result<(), PciOp
 
 static ACPI_RESET: IrqSafeSpinLock<Option<AcpiResetHook>> = IrqSafeSpinLock::new(None);
 
+/// Bumped when the ACPI provider arrives: Linux knows a function's
+/// companion when it adds the function, NARF only once the platform
+/// delegates its power authority, so lists probed before then are
+/// probed again (once) with the `acpi` method in view.
+static ACPI_GEN: AtomicU32 = AtomicU32::new(0);
+
 /// Install the ACPI `_RST` provider (the power crate's namespace).
 pub fn set_acpi_reset_hook(hook: AcpiResetHook) {
     *ACPI_RESET.lock() = Some(hook);
+    ACPI_GEN.fetch_add(1, Ordering::AcqRel);
 }
 
 /// A driver's `pci_error_handlers::reset_prepare` / `reset_done`.
@@ -90,10 +98,25 @@ fn hooks_of(name: &str) -> Option<(ResetHook, ResetHook)> {
         .map(|e| (e.1, e.2))
 }
 
-/// Per-function method list (`pdev->reset_methods`), filled by
-/// [`init_reset_methods`] on first use.
-static METHODS: IrqSafeSpinLock<Vec<(BusAddr, [u8; NUM_METHODS])>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// Per-function reset state (`pdev->reset_methods`, `pdev->reset_fn`).
+#[derive(Copy, Clone, Debug)]
+struct Methods {
+    addr: BusAddr,
+    /// The ordered method list.
+    list: [u8; NUM_METHODS],
+    /// A method was found when the function was probed
+    /// (`pci_reset_supported` at device add).
+    at_add: bool,
+    /// The list was written through `reset_method`.
+    user: bool,
+    /// [`ACPI_GEN`] when probed.
+    acpi_gen: u32,
+}
+
+/// Filled by [`probe_methods`] once per function (and once more when the
+/// ACPI provider arrives). Probing only reads capabilities: no method
+/// runs, nothing is written.
+static METHODS: IrqSafeSpinLock<Vec<Methods>> = IrqSafeSpinLock::new(Vec::new());
 
 fn sleep_ms(ms: u64) {
     let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(ms));
@@ -282,31 +305,59 @@ fn probe_methods(device: &BusDevice) -> [u8; NUM_METHODS] {
     list
 }
 
-fn methods(device: &BusDevice) -> [u8; NUM_METHODS] {
-    if let Some((_, l)) = METHODS.lock().iter().find(|(a, _)| *a == device.addr) {
-        return *l;
+/// The function's reset state, probed on first use (`pci_init_reset_methods`).
+fn entry(device: &BusDevice) -> Methods {
+    let gen = ACPI_GEN.load(Ordering::Acquire);
+    if let Some(e) = METHODS.lock().iter().find(|e| e.addr == device.addr) {
+        if e.acpi_gen == gen {
+            return *e;
+        }
     }
+    // Probed with no lock held: the ACPI provider looks up the namespace.
     let list = probe_methods(device);
     let mut g = METHODS.lock();
-    if let Some((_, l)) = g.iter().find(|(a, _)| *a == device.addr) {
-        return *l;
+    match g.iter_mut().find(|e| e.addr == device.addr) {
+        Some(e) => {
+            if e.acpi_gen != gen {
+                if !e.user {
+                    e.list = list;
+                }
+                e.at_add = list[0] != 0;
+                e.acpi_gen = gen;
+            }
+            *e
+        }
+        None => {
+            let e = Methods {
+                addr: device.addr,
+                list,
+                at_add: list[0] != 0,
+                user: false,
+                acpi_gen: gen,
+            };
+            g.push(e);
+            e
+        }
     }
-    g.push((device.addr, list));
-    list
 }
 
-fn set_methods(device: &BusDevice, list: [u8; NUM_METHODS]) {
-    let mut g = METHODS.lock();
-    match g.iter_mut().find(|(a, _)| *a == device.addr) {
-        Some(e) => e.1 = list,
-        None => g.push((device.addr, list)),
+fn methods(device: &BusDevice) -> [u8; NUM_METHODS] {
+    entry(device).list
+}
+
+fn set_methods(device: &BusDevice, list: [u8; NUM_METHODS], user: bool) {
+    let _ = entry(device);
+    if let Some(e) = METHODS.lock().iter_mut().find(|e| e.addr == device.addr) {
+        e.list = list;
+        e.user = user;
     }
 }
 
 /// Whether the function had a reset method when it was added
-/// (`pdev->reset_fn`), the visibility of `reset` and `reset_method`.
+/// (`pci_reset_supported` when `pci_dev_reset_attr_is_visible` ran), the
+/// visibility of `reset` and `reset_method`. Probed once per function.
 pub fn reset_supported_at_add(device: &BusDevice) -> bool {
-    probe_methods(device)[0] != 0
+    entry(device).at_add
 }
 
 /// `reset_method_show`: the method names space-separated plus a newline,
@@ -340,11 +391,11 @@ pub fn reset_method_store(device: &BusDevice, buf: &[u8]) -> Result<(), PciOpErr
     if streq(text, "") {
         let mut list = methods(device);
         list[0] = 0;
-        set_methods(device, list);
+        set_methods(device, list, true);
         return Ok(());
     }
     if streq(text, "default") {
-        set_methods(device, probe_methods(device));
+        set_methods(device, probe_methods(device), false);
         return Ok(());
     }
     let mut list = [0u8; NUM_METHODS];
@@ -366,7 +417,7 @@ pub fn reset_method_store(device: &BusDevice, buf: &[u8]) -> Result<(), PciOpErr
         list[n] = m;
         n += 1;
     }
-    set_methods(device, list);
+    set_methods(device, list, true);
     Ok(())
 }
 
@@ -513,5 +564,78 @@ pub fn reset_store(
 
 /// Drop the method list of a removed function.
 pub(crate) fn forget(addr: BusAddr) {
-    METHODS.lock().retain(|(a, _)| *a != addr);
+    METHODS.lock().retain(|e| e.addr != addr);
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    fn fixture(dev: u8) -> BusDevice {
+        let addr = crate::addr::PcieAddr::new(0x7f46, 0, dev, 0);
+        BusDevice {
+            addr: BusAddr::Pcie(addr),
+            id: crate::device::DeviceId {
+                vendor: 0x1b36,
+                device: 0x0005,
+                class: 0x00ff00,
+                subsystem_vendor: 0,
+                subsystem_id: 0,
+            },
+            kind: crate::BusKind::Pcie {
+                addr,
+                // Unmapped: every config read is absent.
+                cfg_phys: narf_memory::PhysAddr::new(0),
+            },
+        }
+    }
+
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+
+    fn counting(_: &BusDevice, probe: bool) -> Result<(), PciOpError> {
+        CALLS.fetch_add(1, Ordering::Relaxed);
+        if probe {
+            Ok(())
+        } else {
+            Err(PciOpError::Io)
+        }
+    }
+
+    /// Reset methods are probed once per function (by reading: the probe
+    /// never runs a method) and once more when the ACPI provider arrives;
+    /// a `reset_method` write survives that re-probe.
+    fn smoke_pci_reset_methods_probed_once() -> TestResult {
+        let saved = *ACPI_RESET.lock();
+        set_acpi_reset_hook(counting);
+        CALLS.store(0, Ordering::Relaxed);
+        let d = fixture(2);
+        let r = (|| {
+            for _ in 0..3 {
+                if !reset_supported_at_add(&d) || reset_method_show(&d) != "acpi\n" {
+                    return Err("the acpi method must be listed");
+                }
+            }
+            if CALLS.load(Ordering::Relaxed) != 1 {
+                return Err("methods probed more than once");
+            }
+            reset_method_store(&d, b"\n").map_err(|_| "disable failed")?;
+            set_acpi_reset_hook(counting);
+            if !reset_supported_at_add(&d) || CALLS.load(Ordering::Relaxed) != 2 {
+                return Err("a new ACPI provider must re-probe once");
+            }
+            if !reset_method_show(&d).is_empty() {
+                return Err("the re-probe overwrote a reset_method write");
+            }
+            Ok(())
+        })();
+        forget(d.addr);
+        *ACPI_RESET.lock() = saved;
+        ACPI_GEN.fetch_add(1, Ordering::AcqRel);
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("bus/pci_sysfs", smoke_pci_reset_methods_probed_once);
 }
