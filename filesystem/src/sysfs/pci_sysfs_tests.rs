@@ -260,6 +260,12 @@ fn smoke_sysfs_pci_bus_and_driver_files() -> TestResult {
     if pci.attr_mode("rescan") != Some(0o200) || pci.attr_mode("drivers_probe") != Some(0o200) {
         return TestResult::Fail("/sys/bus/pci/{rescan,drivers_probe} must be 0200");
     }
+    // `rescan_store`: zero rescans nothing; a non-number is -EINVAL.
+    if pci.attr_store("rescan", b"0\n") != Some(Ok(()))
+        || pci.attr_store("rescan", b"x\n") != Some(Err(FsError::InvalidData))
+    {
+        return TestResult::Fail("/sys/bus/pci/rescan parsing");
+    }
     if pci.attr_store("drivers_probe", b"ffff:ff:1f.7\n") != Some(Err(FsError::NoDevice)) {
         return TestResult::Fail("drivers_probe of an unknown function must be ENODEV");
     }
@@ -575,31 +581,65 @@ fn smoke_sysfs_pci_bind_uevents() -> TestResult {
 }
 kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_bind_uevents);
 
+/// An unbound endpoint nothing could bind when a rescan adds it back (no
+/// registered driver, dynamic ID or override matches it) and that holds
+/// no per-function state a removal drops (an enable reference, a driver
+/// override). The kernel-test fixture — QEMU's `edu` (1234:11e8) alone
+/// behind a root port, which no driver claims — is preferred.
 fn removable_function() -> Option<(BusDevice, PcieAddr)> {
-    pci_functions().into_iter().find_map(|(d, addr, _)| {
-        let class = d.id.class >> 16;
-        (narf_bus::pci_driver_core::bound_driver(d.addr).is_none()
-            && class != 0x06
-            && class != 0x03
-            && cfg_byte(&d, 0x0e).is_some_and(|h| h & 0x7f == 0)
-            && narf_bus::pci_remove::on_host_window(&d))
-        .then_some((d, addr))
-    })
+    let drivers = narf_bus::driver_match::registered();
+    let candidates: Vec<(BusDevice, PcieAddr)> = pci_functions()
+        .into_iter()
+        .filter(|(d, _, _)| {
+            let class = d.id.class >> 16;
+            narf_bus::pci_driver_core::bound_driver(d.addr).is_none()
+                && class != 0x06
+                && class != 0x03
+                && cfg_byte(d, 0x0e).is_some_and(|h| h & 0x7f == 0)
+                && narf_bus::pci_remove::on_host_window(d)
+                && narf_bus::pci_enable::enable_count(d.addr) == 0
+                && narf_bus::pci_driver_core::driver_override(d.addr).is_none()
+                && !drivers
+                    .iter()
+                    .any(|m| narf_bus::pci_driver_core::matches(m, d))
+        })
+        .map(|(d, addr, _)| (d, addr))
+        .collect();
+    candidates
+        .iter()
+        .find(|(d, _)| d.id.vendor == 0x1234 && d.id.device == 0x11e8)
+        .or(candidates.first())
+        .copied()
 }
 
+/// Remove a function through its `remove` file and bring it back with a
+/// rescan, leaving the system as it was: the same registry order, the
+/// same bindings (no driver binds the re-added function), the same IOMMU
+/// group and reset-method list. A function behind a bridge is rescanned
+/// on that bridge's buses only, so no other function can appear.
 fn smoke_sysfs_pci_remove_rescan() -> TestResult {
     let Some((d, addr)) = removable_function() else {
-        return TestResult::Skip("no unbound endpoint to remove");
+        return TestResult::Skip("no unbound endpoint without a matching driver");
     };
     let name = narf_bus::pci_name(addr);
     let Some(kobj) = device_kobj(addr) else {
         return TestResult::Fail("function not published");
     };
+    let saved_registry = narf_bus::registry::devices();
+    let bindings = |v: Vec<(BusDevice, &'static str)>| -> Vec<(narf_bus::BusAddr, &'static str)> {
+        v.into_iter().map(|(d, n)| (d.addr, n)).collect()
+    };
+    let saved_bindings = bindings(narf_bus::driver_match::bound_devices());
+    let saved_group = narf_bus::iommu_group::group_id(&d);
+    let resettable = narf_bus::pci_reset::reset_supported_at_add(&d);
+    let saved_methods = narf_bus::pci_reset::reset_method_show(&d);
+    let behind_bridge = narf_bus::pci::upstream_bridge(&d).is_some();
     let root = get_root();
-    let pci = root.get_child("bus").and_then(|b| b.get_child("pci"));
+    let Some(pci) = root.get_child("bus").and_then(|b| b.get_child("pci")) else {
+        return TestResult::Fail("no /sys/bus/pci");
+    };
     let link = || {
-        pci.as_ref()
-            .and_then(|p| p.get_child("devices"))
+        pci.get_child("devices")
             .and_then(|devs| devs.get_symlink(&name))
     };
     if kobj.attr_store("remove", b"1\n") != Some(Ok(())) {
@@ -609,15 +649,37 @@ fn smoke_sysfs_pci_remove_rescan() -> TestResult {
     {
         return TestResult::Fail("removed function still registered or published");
     }
-    let Some(pci) = pci.clone() else {
-        return TestResult::Fail("no /sys/bus/pci");
+    let rescanned = if behind_bridge {
+        narf_bus::pci_remove::rescan_device_bus(&super::authority(), &d).is_ok()
+    } else {
+        pci.attr_store("rescan", b"1\n") == Some(Ok(()))
     };
-    if pci.attr_store("rescan", b"1\n") != Some(Ok(())) {
-        return TestResult::Fail("rescan store failed");
-    }
+    super::apply_pending();
     let Some(back) = narf_bus::find_pci_device(&name) else {
         return TestResult::Fail("rescan did not find the function again");
     };
+    // Put the registry back in its order (the rescan appended the
+    // function); anything else the rescan found stays out of it.
+    let now = narf_bus::registry::devices();
+    let extra = now
+        .iter()
+        .filter(|n| !saved_registry.iter().any(|s| s.addr == n.addr))
+        .count();
+    narf_bus::registry::install(
+        saved_registry
+            .iter()
+            .map(|s| if s.addr == back.addr { back } else { *s })
+            .collect(),
+    );
+    if resettable && narf_bus::pci_reset::reset_method_show(&back) != saved_methods {
+        let _ = narf_bus::pci_reset::reset_method_store(&back, saved_methods.as_bytes());
+    }
+    if !rescanned {
+        return TestResult::Fail("rescan failed");
+    }
+    if extra != 0 {
+        return TestResult::Fail("rescan added functions besides the removed one");
+    }
     if back.id.vendor != d.id.vendor || back.id.device != d.id.device {
         return TestResult::Fail("rescanned function has another identity");
     }
@@ -626,6 +688,21 @@ fn smoke_sysfs_pci_remove_rescan() -> TestResult {
     };
     if kobj.attr_show("vendor") != Some(format!("0x{:04x}\n", d.id.vendor)) || link().is_none() {
         return TestResult::Fail("rescanned function's attributes or bus link");
+    }
+    if bindings(narf_bus::driver_match::bound_devices()) != saved_bindings
+        || kobj.get_symlink("driver").is_some()
+    {
+        return TestResult::Fail("bindings changed across remove + rescan");
+    }
+    if narf_bus::iommu_group::group_id(&back) != saved_group {
+        return TestResult::Fail("IOMMU group changed across remove + rescan");
+    }
+    let order: Vec<_> = narf_bus::registry::devices()
+        .iter()
+        .map(|d| d.addr)
+        .collect();
+    if order != saved_registry.iter().map(|d| d.addr).collect::<Vec<_>>() {
+        return TestResult::Fail("registry order not restored");
     }
     TestResult::Pass
 }
