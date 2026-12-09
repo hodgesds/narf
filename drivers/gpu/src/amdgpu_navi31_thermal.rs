@@ -40,8 +40,14 @@ const MP_ACK: u32 = 1 << 8;
 const MP_VALID: u32 = 1 << 8;
 const SMU_TO_DRIVER: u8 = 0xfe;
 /// MP1 contexts, smu13_driver_if_v13_0_0.h (`IH_INTERRUPT_CONTEXT_ID_*`).
-/// AC is 0x3, DC 0x4, THERMAL_THROTTLING 0x7; only FAN_ABNORMAL and
-/// FAN_RECOVERY change the high threshold, the rest only count.
+/// AC is 0x3, DC 0x4; only FAN_ABNORMAL and FAN_RECOVERY change the high
+/// threshold, the rest only count.
+/// THERMAL_THROTTLING is PMFW's throttling report and the only one: Linux
+/// counts it (`smu->throttle_int_counter`) and its rate-limited
+/// `throttling_logging_work` calls the ASIC's
+/// `log_thermal_throttling_event`, which smu_v13_0_0 does not have, so
+/// nothing is logged. Nothing samples the metrics table's throttler status.
+const THERMAL_THROTTLING: u32 = 7;
 const FAN_ABNORMAL: u32 = 8;
 const FAN_RECOVERY: u32 = 9;
 /// IH client ids, soc15_ih_clientid.h.
@@ -109,6 +115,8 @@ pub struct Status {
     pub high: u64,
     pub low: u64,
     pub smu: u64,
+    /// `smu->throttle_int_counter`.
+    pub throttling: u64,
     pub hw_ctf: u64,
     pub fan_abnormal: bool,
 }
@@ -189,6 +197,7 @@ impl<I: Io> Engine<I> {
                 high: 0,
                 low: 0,
                 smu: 0,
+                throttling: 0,
                 hw_ctf: 0,
                 fan_abnormal: false,
             },
@@ -285,6 +294,9 @@ impl<I: Io> Engine<I> {
         }
         self.status.smu = self.status.smu.saturating_add(1);
         let context = v.data[0];
+        if context == THERMAL_THROTTLING {
+            self.status.throttling = self.status.throttling.saturating_add(1);
+        }
         let high = match context {
             FAN_ABNORMAL => Some(
                 (i32::from(self.limits.software_shutdown_c)
