@@ -1076,7 +1076,10 @@ that same handler path and never waits: a read returns what is queued or
 `unix_stream_read_generic` / `unix_stream_sendmsg` with `MSG_DONTWAIT`).
 Neither goes through `FileOps::read` / `write`, so no future is boxed, and
 a transfer of at most 256 bytes is staged on the handler's stack instead of
-in a heap buffer.
+in a heap buffer. A send copies each byte of the request from user memory
+once, in units of at most 64 KiB, and keeps a unit it could not queue in
+full across the wait for room (Linux `unix_stream_sendmsg` copies an skb's
+worth after `sock_alloc_send_pskb` returns).
 `read(2)` and `write(2)` on an object with a synchronous entry
 (`FileOps::sync_io`, the eventfd) call `read_now` / `write_now` with a
 buffer on the handler's stack: no staging allocation and no boxed future.
