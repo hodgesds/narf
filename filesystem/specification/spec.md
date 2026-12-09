@@ -93,6 +93,8 @@ The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
 (`wakeup_sources_stats_seq_show`'s table).
 The wireless drivers fill `ieee80211/phy<N>/` (see
 `wireless/specification/spec.md` §3.1.1).
+The USB core fills `usb/devices` (`narf_drivers_usb::usb_devices_debugfs`,
+see `drivers/usb/specification/spec.md`).
 `dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
 and writes `narf_console::dynamic_debug`'s callsite table; a write over
 4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters
