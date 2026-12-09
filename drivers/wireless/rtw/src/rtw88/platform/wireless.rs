@@ -96,6 +96,11 @@ pub mod reg {
 /// shell implements, without defaults).
 #[async_trait::async_trait]
 pub trait WirelessNetIface: Interface {
+    /// Linux drives this radio through mac80211 (a SoftMAC `ieee80211_hw`)
+    /// rather than as a cfg80211 FullMAC device, so its debugfs directory
+    /// `ieee80211/phy<N>/` also carries mac80211's per-hw and per-netdev
+    /// files (`net/mac80211/debugfs.c`).
+    fn mac80211_hw(&self) -> bool;
     fn rts_threshold(&self) -> Option<u32>;
     fn set_rts_threshold(&self, threshold: u32) -> Result<(), i32>;
     fn supports_handshake_offload(&self) -> bool;

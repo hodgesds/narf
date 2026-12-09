@@ -1255,6 +1255,14 @@ pub mod wireless {
     /// The defaults are the kernel trait's.
     #[async_trait::async_trait]
     pub trait WirelessNetIface: super::net::Interface {
+        /// Linux drives this radio through mac80211 (a SoftMAC `ieee80211_hw`)
+        /// rather than as a cfg80211 FullMAC device, so its debugfs directory
+        /// `ieee80211/phy<N>/` also carries mac80211's per-hw and per-netdev
+        /// files (`net/mac80211/debugfs.c`). The default is the cfg80211-only
+        /// view.
+        fn mac80211_hw(&self) -> bool {
+            false
+        }
         fn rts_threshold(&self) -> Option<u32> {
             None
         }
