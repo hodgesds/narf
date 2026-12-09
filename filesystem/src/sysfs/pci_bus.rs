@@ -41,7 +41,7 @@ use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 use super::pci_dev::{add_store_attr, device_kobj, errno};
 use super::{
     bin_ops, get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
-    kobject_emit_uevent, pci_host_name, pci_slot_name, Kobject,
+    kobject_emit_uevent, kobject_emit_uevent_env, pci_host_name, pci_slot_name, Kobject,
 };
 use crate::uevent::UeventAction;
 use crate::FsError;
@@ -247,8 +247,9 @@ fn driver_dir(driver: &str) -> Arc<Kobject> {
     get_or_create_child(&drivers, driver)
 }
 
-/// `driver_sysfs_add`: the `driver` link and the driver's link to the
-/// function, while `driver` still has it.
+/// `driver_bound`: `driver_sysfs_add`'s `driver` link and the driver's
+/// link to the function (while `driver` still has it), then KOBJ_BIND
+/// with `DRIVER=<driver>` (`dev_uevent` adds it for a bound device).
 fn bound(d: &BusDevice, driver: &'static str) {
     let BusKind::Pcie { addr, .. } = d.kind else {
         return;
@@ -256,36 +257,45 @@ fn bound(d: &BusDevice, driver: &'static str) {
     let Some(kobj) = device_kobj(addr) else {
         return;
     };
-    if narf_bus::pci_driver_core::bound_driver(d.addr) != Some(driver) {
-        return;
+    if narf_bus::pci_driver_core::bound_driver(d.addr) == Some(driver) {
+        let slot = pci_slot_name(addr);
+        driver_dir(driver).add_symlink(
+            slot.clone(),
+            format!("../../../../devices/{}/{slot}", pci_host_name(addr)),
+        );
+        kobj.add_symlink("driver", format!("../../../bus/pci/drivers/{driver}"));
     }
-    let slot = pci_slot_name(addr);
-    driver_dir(driver).add_symlink(
-        slot.clone(),
-        format!("../../../../devices/{}/{slot}", pci_host_name(addr)),
-    );
-    kobj.add_symlink("driver", format!("../../../bus/pci/drivers/{driver}"));
+    kobject_emit_uevent_env(&kobj, UeventAction::Bind, &[("DRIVER", driver)]);
 }
 
-/// `driver_sysfs_remove`: the `driver` link and the driver's link to the
-/// function go, unless the same driver has bound it again since.
+/// `__device_release_driver`: `driver_sysfs_remove` drops the `driver`
+/// link and the driver's link to the function (unless the same driver
+/// has bound it again since), then KOBJ_UNBIND — without `DRIVER=` (the
+/// driver pointer is already cleared) or `MODALIAS=` (`zap_modalias_env`).
 fn unbound(d: &BusDevice, driver: &str) {
     let BusKind::Pcie { addr, .. } = d.kind else {
         return;
     };
-    if narf_bus::pci_driver_core::bound_driver(d.addr) == Some(driver) {
-        return;
+    let kobj = device_kobj(addr);
+    if narf_bus::pci_driver_core::bound_driver(d.addr) != Some(driver) {
+        let link = format!("../../../bus/pci/drivers/{driver}");
+        if let Some(kobj) = kobj
+            .as_ref()
+            .filter(|k| k.get_symlink("driver") == Some(link))
+        {
+            kobj.remove_symlink("driver");
+        }
+        let dir = get_root()
+            .get_child("bus")
+            .and_then(|b| b.get_child("pci"))
+            .and_then(|p| p.get_child("drivers"))
+            .and_then(|d| d.get_child(driver));
+        if let Some(dir) = dir {
+            dir.remove_symlink(&pci_slot_name(addr));
+        }
     }
-    if let Some(kobj) = device_kobj(addr) {
-        kobj.remove_symlink("driver");
-    }
-    let dir = get_root()
-        .get_child("bus")
-        .and_then(|b| b.get_child("pci"))
-        .and_then(|p| p.get_child("drivers"))
-        .and_then(|d| d.get_child(driver));
-    if let Some(dir) = dir {
-        dir.remove_symlink(&pci_slot_name(addr));
+    if let Some(kobj) = kobj {
+        kobject_emit_uevent(&kobj, UeventAction::Unbind);
     }
 }
 

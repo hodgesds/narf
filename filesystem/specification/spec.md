@@ -2667,7 +2667,10 @@ registered driver and `/sys/kernel/iommu_groups/<n>/{devices/,type,
 reserved_regions}` (the directory is empty while no IOMMU translates), and
 follows the bus crate's events: a rescanned function alone is populated
 and announced (`add`), a removed one announced (`remove`) and unpublished
-with its links, and bind / unbind update the `driver` links. Bind,
+with its links, and bind / unbind update the `driver` links and announce
+`bind` (with `DRIVER=`) / `unbind` (without `DRIVER=` or `MODALIAS=`,
+`zap_modalias_env`) — `uevent::UeventAction::{Bind, Unbind}`, Linux
+`KOBJ_BIND` / `KOBJ_UNBIND`, which a `uevent` write also names. Bind,
 unbind, driver-set and MSI-vector changes arrive from driver paths
 (possibly under a driver's spinlock), so they are queued and applied in
 order by a `system_wq` work, by every PCI sysfs write once its bus

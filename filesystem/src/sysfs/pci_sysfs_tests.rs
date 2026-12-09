@@ -509,6 +509,72 @@ fn smoke_sysfs_pci_deferred_updates() -> TestResult {
 }
 kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_deferred_updates);
 
+/// KOBJ_BIND / KOBJ_UNBIND as `driver_bound` and `__device_release_driver`
+/// send them: `bind` with `DRIVER=` ahead of the bus variables, `unbind`
+/// with neither `DRIVER=` nor `MODALIAS=`; and `"bind"` / `"unbind"`
+/// written to a `uevent` file name those actions.
+fn smoke_sysfs_pci_bind_uevents() -> TestResult {
+    use crate::uevent::{UeventAction, UeventReader};
+    if UeventAction::Bind.as_str() != "bind"
+        || UeventAction::Unbind.as_str() != "unbind"
+        || crate::sysfs::uevent_action_from_write(b"bind\n") != UeventAction::Bind
+        || crate::sysfs::uevent_action_from_write(b"unbind") != UeventAction::Unbind
+    {
+        return TestResult::Fail("bind / unbind action strings");
+    }
+    let Some((d, addr, kobj)) = pci_functions()
+        .into_iter()
+        .find(|(d, _, _)| narf_bus::pci_driver_core::bound_driver(d.addr).is_none())
+    else {
+        return TestResult::Skip("no unbound function");
+    };
+    const DRV: &str = "narf-test-uevent";
+    let slot = narf_bus::pci_name(addr);
+    let mut reader = UeventReader::new();
+    // A driver that does not hold the function: no links, only the events.
+    super::bound(&d, DRV);
+    let linked = kobj.get_symlink("driver").is_some();
+    super::unbound(&d, DRV);
+    let tail = format!("/{slot}");
+    let mine: Vec<_> = reader
+        .drain(64)
+        .into_iter()
+        .filter(|e| e.devpath.ends_with(&tail))
+        .collect();
+    if linked {
+        return TestResult::Fail("bind linked a driver that does not hold the function");
+    }
+    let var = |e: &crate::uevent::UeventEnv, k: &str| {
+        e.extras
+            .iter()
+            .find(|(key, _)| key == k)
+            .map(|(_, v)| v.clone())
+    };
+    let [bind, unbind] = mine.as_slice() else {
+        return TestResult::Fail("expected one bind and one unbind event");
+    };
+    if bind.action != UeventAction::Bind
+        || unbind.action != UeventAction::Unbind
+        || bind.subsystem != "pci"
+    {
+        return TestResult::Fail("bind / unbind actions or subsystem");
+    }
+    if bind.extras.first().map(|(k, v)| (k.as_str(), v.as_str())) != Some(("DRIVER", DRV))
+        || var(bind, "MODALIAS").is_none()
+        || var(bind, "PCI_SLOT_NAME").as_deref() != Some(slot.as_str())
+    {
+        return TestResult::Fail("bind must carry DRIVER= first and the PCI variables");
+    }
+    if var(unbind, "DRIVER").is_some()
+        || var(unbind, "MODALIAS").is_some()
+        || var(unbind, "PCI_SLOT_NAME").as_deref() != Some(slot.as_str())
+    {
+        return TestResult::Fail("unbind must drop DRIVER= and MODALIAS=");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_bind_uevents);
+
 fn removable_function() -> Option<(BusDevice, PcieAddr)> {
     pci_functions().into_iter().find_map(|(d, addr, _)| {
         let class = d.id.class >> 16;

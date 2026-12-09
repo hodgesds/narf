@@ -77,6 +77,10 @@ pub enum UeventAction {
     Remove,
     /// Device state changed.        Linux: `KOBJ_CHANGE`.
     Change,
+    /// A driver bound the device.   Linux: `KOBJ_BIND`.
+    Bind,
+    /// The driver released it.      Linux: `KOBJ_UNBIND`.
+    Unbind,
 }
 
 impl UeventAction {
@@ -86,6 +90,8 @@ impl UeventAction {
             UeventAction::Add => "add",
             UeventAction::Remove => "remove",
             UeventAction::Change => "change",
+            UeventAction::Bind => "bind",
+            UeventAction::Unbind => "unbind",
         }
     }
 }

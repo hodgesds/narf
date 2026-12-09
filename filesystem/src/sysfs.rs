@@ -955,6 +955,8 @@ pub(crate) fn uevent_action_from_write(data: &[u8]) -> UeventAction {
     match verb {
         "add" => UeventAction::Add,
         "remove" => UeventAction::Remove,
+        "bind" => UeventAction::Bind,
+        "unbind" => UeventAction::Unbind,
         _ => UeventAction::Change,
     }
 }
@@ -1054,10 +1056,13 @@ fn kobject_emit_uevent_extra(
         .iter()
         .map(|(k, v)| (String::from(*k), String::from(*v)))
         .collect();
+    // `zap_modalias_env`: KOBJ_UNBIND carries no MODALIAS.
+    let zap = |k: &str| action == UeventAction::Unbind && k == "MODALIAS";
+    extras.retain(|(k, _)| !zap(k));
     if let Some(text) = kobj.attr_show("uevent") {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                if !matches!(k, "ACTION" | "DEVPATH" | "SUBSYSTEM" | "SEQNUM") {
+                if !matches!(k, "ACTION" | "DEVPATH" | "SUBSYSTEM" | "SEQNUM") && !zap(k) {
                     extras.push((k.to_string(), v.to_string()));
                 }
             }
@@ -1853,6 +1858,13 @@ fn pci_irq_line(device: &narf_bus::BusDevice) -> u8 {
 /// A binding removed after publication (`driver_match::detach`) loses its
 /// links through the bus events `sysfs::pci_bus` follows.
 pub fn publish_pci_driver_bindings() {
+    // Bindings reported since the last apply (boot `probe_all`) land here
+    // at the latest: the Late initcall is a fixed point outside any probe.
+    pci_bus::apply_pending();
+    publish_bindings();
+}
+
+fn publish_bindings() {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let pci_bus = get_or_create_child(&bus, "pci");
@@ -2152,7 +2164,7 @@ fn populate_pci(only: Option<narf_bus::BusAddr>) {
         );
     }
     if only.is_none() {
-        publish_pci_driver_bindings();
+        publish_bindings();
         pci_bus::populate();
     }
 }
