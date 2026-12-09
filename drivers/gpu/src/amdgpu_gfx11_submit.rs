@@ -446,6 +446,29 @@ pub fn release_mem_fence(address: u64, seq: u32) -> [u32; 8] {
     ]
 }
 
+/// `gfx_v11_0_ring_emit_fence`, 64-bit data, no interrupt: the user fence
+/// write (`amdgpu_ring_emit_fence` after the IBs, as in Linux). DATA_SEL 2
+/// writes the full ticket in one packet, so a polling reader never sees a
+/// torn value; the address must be 8-byte aligned (the submitter filters).
+pub fn release_mem_fence_64(address: u64, ticket: u64) -> [u32; 8] {
+    [
+        pm4::packet3(pm4::PACKET3_RELEASE_MEM, 6),
+        pm4::PACKET3_RELEASE_MEM_GCR_SEQ
+            | pm4::PACKET3_RELEASE_MEM_GCR_GL2_WB
+            | pm4::PACKET3_RELEASE_MEM_GCR_GLM_INV
+            | pm4::PACKET3_RELEASE_MEM_GCR_GLM_WB
+            | pm4::packet3_release_mem_cache_policy(3)
+            | pm4::packet3_release_mem_event_type(0x14)
+            | pm4::packet3_release_mem_event_index(5),
+        pm4::packet3_release_mem_data_sel(2),
+        address as u32,
+        (address >> 32) as u32,
+        ticket as u32,
+        (ticket >> 32) as u32,
+        0,
+    ]
+}
+
 /// `gfx_v11_0_ring_emit_cntxcntl`: `load_enable`, plus the context-switch
 /// loads (global config/uconfig, CS SH, per-context and gfx SH regs) when
 /// the client context changes. Identical to Navi22's — the packet did not
@@ -503,6 +526,10 @@ pub struct Frame<'a> {
     pub ibs: &'a [Ib],
     pub fence: u64,
     pub seq: u32,
+    /// Ring-written user fence (`AMDGPU_CHUNK_ID_FENCE`): the GPU address
+    /// of the client's 8-byte slot and the full ticket to write there once
+    /// the IBs complete. `None` keeps the CPU fallback on retire.
+    pub user_fence: Option<(u64, u64)>,
 }
 
 /// Encode one CP submission (gfx or compute), in `amdgpu_ib_schedule`
@@ -638,6 +665,11 @@ pub fn encode_cp(layout: &Gfx11Layout, hub: &GfxHubRegs, f: &Frame<'_>) -> Resul
         w.extend(cp_wreg(gfx, reg, 1));
     }
     w.extend(release_mem_fence(f.fence, f.seq));
+    if let Some((address, ticket)) = f.user_fence {
+        // The job's own fence first, then the user fence: a client polling
+        // the slot sees the ticket only after the IBs ran.
+        w.extend(release_mem_fence_64(address, ticket));
+    }
     if gfx {
         // amdgpu_ib_schedule: emit_switch_buffer after the job fence
         // (gfx_v11_0_ring_emit_sb), gfx ring only.
@@ -743,6 +775,45 @@ impl Jobs {
                 .completed
                 .get((ring & 15) as usize)
                 .is_some_and(|&done| signaled(done, ticket as u32))
+    }
+    /// Each ring's last observed completed sequence: the per-ring fence
+    /// cache. Readers use it without touching the device; only a sample
+    /// that proves more (or a fresh `observe`) moves a ring forward.
+    fn completed(&self) -> [u32; RING_IDS] {
+        self.completed
+    }
+    /// `observe` for one ring only: adopt `seq` when it is at or past the
+    /// cached value (a stale sample never steps a ring back), retire that
+    /// ring's newly completed jobs and stamp their signal times. The other
+    /// ring's cached sequence — and its pending jobs — are untouched.
+    fn observe_ring(&mut self, ring: usize, seq: u32) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let Some(done) = self.completed.get_mut(ring) else {
+            return;
+        };
+        if !signaled(seq, *done) {
+            return;
+        }
+        *done = seq;
+        let completed = self.completed;
+        let epoch = self.epoch;
+        let now = narf_time::wall::monotonic_ns().max(1);
+        let signalled_at = &mut self.signalled_at;
+        self.pending.retain(|(ticket, _, _)| {
+            if jobs_ring_id(*ticket) != ring {
+                return true;
+            }
+            let done = job_done(epoch, completed, *ticket);
+            if done {
+                if signalled_at.len() == SIGNAL_TIMES {
+                    signalled_at.pop_front();
+                }
+                signalled_at.push_back((*ticket, now));
+            }
+            !done
+        });
     }
     fn observe(&mut self, completed: [u32; RING_IDS]) {
         if self.terminal.is_some() {
@@ -854,6 +925,9 @@ const THROTTLE_NS: u64 = 10_000_000_000; // linux: n/a (NARF policy)
 /// Interval between fence-writeback samples while waiting (polling is the
 /// only mandatory completion path until the IH v6 owner lands).
 const POLL_NS: u64 = 1_000_000;
+/// How long a cached fence sample stays fresh without an interrupt: a lost
+/// IRQ must not leave a query stale forever. One fence poll interval.
+const SAMPLE_MAX_AGE_NS: u64 = 1_000_000; // linux: n/a (NARF poll policy)
 
 /// What the platform lane supplies to build a submitter.
 #[derive(Clone, Copy, Debug)]
@@ -952,10 +1026,21 @@ pub struct Navi31Submitter {
     /// flushed and remapped before its next use.
     epoch: u64,
     vmids: IrqSafeSpinLock<VmidManager>,
-    rings: IrqSafeSpinLock<[RingState; RING_IDS]>,
+    /// One lock per ring, not one for both: a submit on the GFX ring
+    /// never waits on a submit (or a fence sample) on the compute ring.
+    rings: [IrqSafeSpinLock<RingState>; RING_IDS],
     inv_engines: [u32; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     jobs: IrqSafeSpinLock<Jobs>,
+    /// Tickets whose user fence the ring wrote at emit time (see
+    /// `amdgpu_cs::WrittenUserFences`).
+    written: crate::amdgpu_cs::WrittenUserFences,
+    /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
+    /// and the monotonic instant of that sample: `progress()` returns the
+    /// cached per-ring sequences without touching the device while neither
+    /// has moved (bounded by `SAMPLE_MAX_AGE_NS` below).
+    last_change: core::sync::atomic::AtomicU64,
+    sampled_at: core::sync::atomic::AtomicU64,
     /// The clear-state preamble has been installed on the gfx ring.
     /// Submissions before it are refused: the CP would run client IBs
     /// against whatever context state the ring held before.
@@ -994,6 +1079,9 @@ struct Emit<'a> {
     grant: Grant,
     context: u64,
     ibs: &'a [Ib],
+    /// Ring-written user fence: the client's fence slot and this ring's
+    /// ticket index (`None`: CPU fallback on retire).
+    user_fence: Option<(u64, u32)>,
 }
 
 impl Navi31Submitter {
@@ -1027,13 +1115,16 @@ impl Navi31Submitter {
                 config.client_vmids.0,
                 config.client_vmids.1,
             )),
-            rings: IrqSafeSpinLock::new(rings),
+            rings: rings.map(IrqSafeSpinLock::new),
             inv_engines: config.inv_engines,
             admission: [
                 crate::amdgpu_admission::Queue::new(),
                 crate::amdgpu_admission::Queue::new(),
             ],
             jobs: IrqSafeSpinLock::new(Jobs::new(epoch)),
+            written: crate::amdgpu_cs::WrittenUserFences::new(),
+            last_change: core::sync::atomic::AtomicU64::new(0),
+            sampled_at: core::sync::atomic::AtomicU64::new(0),
             preamble: AtomicBool::new(false),
         })
     }
@@ -1056,7 +1147,7 @@ impl Navi31Submitter {
     /// Current/registry weak or strong references make Arc::get_mut fail.
     pub(crate) fn bind_card(this: &mut Arc<Self>, card: u32) -> Result<(), Error> {
         let engine = Arc::get_mut(this).ok_or(Error::Busy)?;
-        if engine.rings.lock().iter().any(|r| r.seq != 0) {
+        if engine.rings.iter().any(|r| r.lock().seq != 0) {
             return Err(Error::Busy);
         }
         engine.card = card;
@@ -1207,9 +1298,30 @@ impl Navi31Submitter {
     /// the ledger with `NoDevice`: the loss is terminal, so `error()`
     /// must surface it and later submissions must refuse, instead of
     /// leaving every waiter to re-discover the loss on its own poll.
+    /// The per-ring completed sequences, cached and updated from IRQ: a
+    /// fence query reads the cache, not the device. A full sample runs
+    /// only when an interrupt landed since the last one, or the cached
+    /// snapshot is older than `SAMPLE_MAX_AGE_NS` (a lost IRQ must not
+    /// leave a query stale forever). The cached path still observes and
+    /// retires, so a job emitted after the last sample retires as soon as
+    /// its sequence is already covered — with no MMIO at all.
     fn progress(&self) -> Option<[u32; RING_IDS]> {
+        use core::sync::atomic::Ordering;
         if self.jobs.lock().terminal.is_some() {
             return None;
+        }
+        let now = narf_time::monotonic_ns();
+        let changed = crate::amdgpu_fence_navi22::change_sequence();
+        if self.last_change.load(Ordering::Acquire) == changed
+            && now.saturating_sub(self.sampled_at.load(Ordering::Acquire)) < SAMPLE_MAX_AGE_NS
+        {
+            let completed = self.jobs.lock().completed();
+            self.jobs.lock().observe(completed);
+            let epoch = self.epoch;
+            crate::amdgpu_cs::retire(self.card, &|t| {
+                (t >> 32) as u32 & !15 == ring_index(epoch, 0) && job_done(epoch, completed, t)
+            });
+            return Some(completed);
         }
         let (completed, _) = match self.sample() {
             Some(sample) => sample,
@@ -1218,6 +1330,9 @@ impl Navi31Submitter {
                 return None;
             }
         };
+        self.last_change.store(changed, Ordering::Release);
+        self.sampled_at
+            .store(narf_time::monotonic_ns(), Ordering::Release);
         {
             let mut jobs = self.jobs.lock();
             if jobs.terminal.is_some() {
@@ -1230,6 +1345,39 @@ impl Navi31Submitter {
             (t >> 32) as u32 & !15 == ring_index(epoch, 0) && job_done(epoch, completed, t)
         });
         Some(completed)
+    }
+
+    /// One ring's completed sequence, sampled and adopted into the cache.
+    /// `None` when the device stopped answering (the ledger is finished
+    /// with `NoDevice`) or the submitter is already terminal: the caller
+    /// still checks the ledger first, so a terminal error is not masked.
+    fn progress_ring(&self, id: usize) -> Option<u32> {
+        if self.jobs.lock().terminal.is_some() {
+            return None;
+        }
+        let ring = if id == 0 { Ring::Gfx } else { Ring::Compute };
+        let seq = if self.backend.fence_address(ring).is_some() {
+            self.backend.completed(ring)
+        } else {
+            Some(0)
+        };
+        let Some(seq) = seq else {
+            self.jobs.lock().finish(FsError::NoDevice);
+            return None;
+        };
+        let completed = {
+            let mut jobs = self.jobs.lock();
+            if jobs.terminal.is_some() {
+                return None;
+            }
+            jobs.observe_ring(id, seq);
+            jobs.completed()
+        };
+        let epoch = self.epoch;
+        crate::amdgpu_cs::retire(self.card, &|t| {
+            (t >> 32) as u32 & !15 == ring_index(epoch, 0) && job_done(epoch, completed, t)
+        });
+        Some(completed[id])
     }
 
     /// Sample both rings' fence writebacks (job + VM-programming).
@@ -1253,21 +1401,31 @@ impl Navi31Submitter {
     }
 
     async fn wait_for(&self, ticket: u64, deadline_ns: u64) -> Result<bool, FsError> {
+        // Only the ticket's own ring is sampled: a wait on GFX never reads
+        // the compute writeback.
+        let id = jobs_ring_id(ticket);
         loop {
+            let observed = crate::amdgpu_fence_navi22::change_sequence();
+            let sampled = self.progress_ring(id);
             if let Some(error) = self.jobs.lock().error(ticket) {
                 return Err(error);
             }
             if self.jobs.lock().retired(ticket) {
                 return Ok(true);
             }
-            let completed = self.progress().ok_or(FsError::NoDevice)?;
-            if job_done(self.epoch, completed, ticket) {
+            if job_done(self.epoch, self.jobs.lock().completed(), ticket) {
                 return Ok(true);
             }
+            let _ = sampled.ok_or(FsError::NoDevice)?;
             if narf_time::monotonic_ns() >= deadline_ns {
                 return Ok(false);
             }
-            narf_time::SleepUntil::new(narf_time::Deadline::after_ns(POLL_NS).as_instant()).await;
+            // No IH notify feeds this hub on GFX11 yet, so the park wakes
+            // at the cap (one poll interval) unless a service pass or the
+            // watchdog notifies first — the same 1 ms bound as the old
+            // `SleepUntil` poll, through the shared fence-wait hub.
+            let cap = deadline_ns.min(narf_time::monotonic_ns().saturating_add(POLL_NS));
+            crate::amdgpu_fence_navi22::wait_change(observed, cap).await;
         }
     }
 
@@ -1318,6 +1476,9 @@ impl Navi31Submitter {
             ibs: job.ibs,
             fence,
             seq,
+            user_fence: job
+                .user_fence
+                .map(|(address, index)| (address, (u64::from(index) << 32) | u64::from(seq))),
         };
         let words = encode_cp(&self.layout, &self.hub, &frame)?;
         self.backend.emit(ring, &words)?;
@@ -1356,21 +1517,41 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
         }
     }
     fn signalled(&self, ticket: u64) -> bool {
-        // A vanished device makes no more progress; report done so waiters
-        // cannot wedge.
-        self.progress()
-            .is_none_or(|completed| job_done(self.epoch, completed, ticket))
+        // Fast path: the cached per-ring sequences already prove it — no
+        // device read. A vanished device makes no more progress; report
+        // done so waiters cannot wedge.
+        if job_done(self.epoch, self.jobs.lock().completed(), ticket) {
+            return true;
+        }
+        if self.jobs.lock().terminal.is_some() {
+            return true;
+        }
+        // Not proven by the cache: sample only this ticket's ring.
+        let id = jobs_ring_id(ticket);
+        self.progress_ring(id)
+            .is_none_or(|_| job_done(self.epoch, self.jobs.lock().completed(), ticket))
     }
     fn retired(&self, ticket: u64) -> bool {
-        let _ = self.progress();
+        if self.jobs.lock().retired(ticket) {
+            return true;
+        }
+        let id = jobs_ring_id(ticket);
+        let _ = self.progress_ring(id);
         self.jobs.lock().retired(ticket)
     }
     fn error(&self, ticket: u64) -> Option<FsError> {
-        let _ = self.progress();
+        if let Some(error) = self.jobs.lock().error(ticket) {
+            return Some(error);
+        }
+        let id = jobs_ring_id(ticket);
+        let _ = self.progress_ring(id);
         self.jobs.lock().error(ticket)
     }
     fn signal_time(&self, ticket: u64) -> Option<u64> {
         self.jobs.lock().signal_time(ticket)
+    }
+    fn user_fence_written(&self, ticket: u64) -> bool {
+        self.written.written(ticket)
     }
     fn submit<'a>(
         &'a self,
@@ -1443,16 +1624,26 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                         .await;
                     continue;
                 };
+                // The ring writes the user fence after the job fence when
+                // the slot is 8-byte aligned (a 64-bit RELEASE_MEM needs
+                // it); otherwise the CPU fallback writes on retire.
+                let user_fence = submission
+                    .user_fence_addr
+                    .filter(|&address| address % 8 == 0)
+                    .map(|address| (address, index));
                 let result = {
-                    let mut rings = self.rings.lock();
+                    // Only this ring's state lock is taken, for the emit
+                    // itself: a submit on GFX never waits on compute.
+                    let mut ring_state = self.rings[id].lock();
                     self.encode_and_emit(
                         id,
-                        &mut rings[id],
+                        &mut ring_state,
                         Emit {
                             request: &request,
                             grant,
                             context,
                             ibs: &ibs,
+                            user_fence,
                         },
                         completed,
                     )
@@ -1466,6 +1657,9 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                             ticket,
                             ticket | (1 << 63),
                         );
+                        if user_fence.is_some() {
+                            self.written.note(ticket);
+                        }
                         self.jobs.lock().emitted_on(ticket, health, grant.vmid);
                         break seq;
                     }
@@ -1473,8 +1667,8 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                         // Two jobs in flight: wait for the older without
                         // holding anything.
                         let oldest = {
-                            let state = self.rings.lock();
-                            u64::from(index) << 32 | u64::from(Self::throttle_seq(&state[id]))
+                            let state = self.rings[id].lock();
+                            u64::from(index) << 32 | u64::from(Self::throttle_seq(&state))
                         };
                         // Backend capacity can be exhausted even when the
                         // throttle fence already signalled (or before the
@@ -1484,7 +1678,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                             || !self.wait_for(oldest, deadline).await?
                         {
                             let ring = if id == 0 { Ring::Gfx } else { Ring::Compute };
-                            let sequence = self.rings.lock()[id].seq.wrapping_add(1).max(1);
+                            let sequence = self.rings[id].lock().seq.wrapping_add(1).max(1);
                             use core::fmt::Write as _;
                             let _ = writeln!(narf_console::Writer,
                                 "amdgpu: GFX11 {ring:?} admission timed out before seq={sequence} vmid={}; no new job published", grant.vmid);

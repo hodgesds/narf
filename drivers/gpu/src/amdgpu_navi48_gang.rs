@@ -187,6 +187,11 @@ impl Submitter {
         let deadline =
             narf_time::monotonic_ns().saturating_add(crate::amdgpu_ring_watch::JOB_TIMEOUT_NS);
         loop {
+            // Sample progress WITHOUT the owner: a stale sample is
+            // conservative for VMID reuse, and a fence sample on these
+            // rings must never block another ring's emit.
+            let completed = self.progress().ok_or(FsError::NoDevice)?;
+            let done = |t| self.complete(completed, t);
             let (_gc, mut owner) = super::gc_owner().await?;
             let boot = owner.as_mut().ok_or(FsError::NoDevice)?;
             if *READ_GENERATION.lock() != self.generation
@@ -209,8 +214,6 @@ impl Submitter {
                     }
                 }
             }
-            let completed = self.progress().ok_or(FsError::NoDevice)?;
-            let done = |t| self.complete(completed, t);
             let error_slots = self.gangs.lock().0.len() + 1;
             let tickets = {
                 let mut watches = self.watch.lock();
@@ -237,10 +240,20 @@ impl Submitter {
                 jobs[ring].vmid = grant.vmid;
                 jobs[ring].flush = grant.needs_flush;
                 jobs[ring].map_pasid = grant.map_pasid;
-                jobs[ring].ctx_switch = self.contexts.lock()[ring] != entity;
+                jobs[ring].ctx_switch = *self.contexts[ring].lock() != entity;
                 jobs[ring].mem_sync =
                     pair.ibs[ring][0].flags & crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC != 0;
                 vmids.commit(requests[ring], grant, tickets[ring]);
+            }
+            // The ring writes the user fence after the leader's job fence
+            // when the slot is 8-byte aligned (a 64-bit RELEASE_MEM needs
+            // it); otherwise the CPU fallback writes on retire. The
+            // leader's ticket is already reserved above, so the packet
+            // carries exactly the ticket the ioctl returns.
+            if admitted {
+                if let Some(address) = submission.user_fence_addr.filter(|&a| a % 8 == 0) {
+                    jobs[pair.leader].user_fence = Some((address, tickets[pair.leader]));
+                }
             }
             let prepared = if admitted {
                 // SAFETY: OWNER excludes every queue publisher/reset; both
@@ -283,9 +296,12 @@ impl Submitter {
             for ticket in tickets {
                 vm.note_job(ticket);
             }
+            if jobs[pair.leader].user_fence.is_some() {
+                self.written.note(tickets[pair.leader]);
+            }
             *self.vmids.lock() = vmids;
-            for context in self.contexts.lock()[..2].iter_mut() {
-                *context = entity;
+            for context in self.contexts[..2].iter() {
+                *context.lock() = entity;
             }
             // SAFETY: both consumers were admitted, all bytes/metadata are
             // prepared, and every constituent owns durable lifetime receipts.

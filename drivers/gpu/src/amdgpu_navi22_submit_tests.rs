@@ -51,6 +51,7 @@ fn raphael_client_frames_drop_the_hdp_invalidate() -> TestResult {
         gds_max_wave_id: None,
         ibs: &ibs,
         fence: 0x4000,
+        user_fence: None,
         seq: 2,
         wptr: 0,
     };
@@ -79,6 +80,150 @@ kernel_test_in!(
     raphael_client_frames_drop_the_hdp_invalidate
 );
 
+/// The ring writes the user fence after the job fence, high dword first:
+/// a client polling the slot sees the ticket only once the IBs ran, and
+/// never a torn value with a newer low half under an older high half.
+/// With no user fence the frames carry no such write at all.
+fn navi22_client_frames_write_the_user_fence_after_the_job_fence() -> TestResult {
+    let layout = crate::amdgpu_cp_navi22::tests::layout();
+    let ibs = [Ib {
+        va: IB_VA,
+        dwords: 8,
+        flags: 0,
+    }];
+    let address: u64 = 0x0000_7000_0030_1000;
+    // Ring index 1, sequence 5: the high dword is nonzero, so the order
+    // of the two writes is observable.
+    let ticket: u64 = (1 << 32) | 5;
+    let frame = Frame {
+        gfx: true,
+        engine: 0,
+        sync: None,
+        flush: None,
+        pasid_map: None,
+        vm_fence: None,
+        vmid: VMID,
+        context_switch: false,
+        gds_max_wave_id: None,
+        ibs: &ibs,
+        fence: 0x4000,
+        user_fence: Some((address, ticket)),
+        seq: 5,
+        wptr: 0,
+    };
+    let cp = encode_cp(layout, &frame);
+    let high = [0xc003_3700, 0x0010_0500, 0x0030_1004, 0x0000_7000, 1];
+    let low = [0xc003_3700, 0x0010_0500, 0x0030_1000, 0x0000_7000, 5];
+    let Some(job_fence) = cp.iter().position(|&w| w == 0xc006_4900) else {
+        return TestResult::Fail("no RELEASE_MEM job fence in the CP frame");
+    };
+    let Some(at_high) = cp.windows(5).position(|w| w == high) else {
+        return TestResult::Fail("no WRITE_DATA for the user fence's high dword");
+    };
+    let Some(at_low) = cp.windows(5).position(|w| w == low) else {
+        return TestResult::Fail("no WRITE_DATA for the user fence's low dword");
+    };
+    if at_high < job_fence || at_low <= at_high {
+        return TestResult::Fail("the user fence was not written after the job fence, high first");
+    }
+    let plain = encode_cp(
+        layout,
+        &Frame {
+            user_fence: None,
+            ..frame
+        },
+    );
+    if plain.windows(5).any(|w| w == high || w == low) {
+        return TestResult::Fail("a frame without a user fence wrote one anyway");
+    }
+    // SDMA: the same two writes, as SDMA_OP_WRITE packets, after the
+    // SDMA fence.
+    let sdma = encode_sdma(
+        layout,
+        &Frame {
+            gfx: false,
+            engine: 13,
+            ..frame
+        },
+    );
+    let sdma_high = [2, 0x0030_1004, 0x0000_7000, 0, 1];
+    let sdma_low = [2, 0x0030_1000, 0x0000_7000, 0, 5];
+    let Some(sdma_fence) = sdma
+        .windows(6)
+        .position(|w| w[0] == (5 | (3 << 16)) && w[3] == 5)
+    else {
+        return TestResult::Fail("no SDMA fence in the SDMA frame");
+    };
+    let Some(sdma_at_high) = sdma.windows(5).position(|w| w == sdma_high) else {
+        return TestResult::Fail("no SDMA write for the user fence's high dword");
+    };
+    let Some(sdma_at_low) = sdma.windows(5).position(|w| w == sdma_low) else {
+        return TestResult::Fail("no SDMA write for the user fence's low dword");
+    };
+    if sdma_at_high < sdma_fence || sdma_at_low <= sdma_at_high {
+        return TestResult::Fail("the SDMA user fence was not written after the job fence");
+    }
+    let sdma_plain = encode_sdma(
+        layout,
+        &Frame {
+            user_fence: None,
+            ..frame
+        },
+    );
+    if sdma_plain
+        .windows(5)
+        .any(|w| w == sdma_high || w == sdma_low)
+    {
+        return TestResult::Fail("an SDMA frame without a user fence wrote one anyway");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22",
+    navi22_client_frames_write_the_user_fence_after_the_job_fence
+);
+
+/// A max-size GFX frame still fits one ring half with the user fence's
+/// two extra writes (+10 dwords): the budget the submitter enforces.
+fn navi22_max_gfx_frame_with_user_fence_fits_one_ring_half() -> TestResult {
+    use crate::amdgpu_cp_navi22::RING_DW;
+    let layout = crate::amdgpu_cp_navi22::tests::layout();
+    let half = RING_DW / 2;
+    let gfx_ib = Ib {
+        va: IB_VA,
+        dwords: 8,
+        flags: crate::amdgpu_uapi::AMDGPU_IB_FLAG_EMIT_MEM_SYNC,
+    };
+    let gfx_ibs = alloc::vec![gfx_ib; MAX_IBS_GFX];
+    let gfx = encode_cp(
+        layout,
+        &Frame {
+            gfx: true,
+            engine: 0,
+            sync: Some((0x1000, 5)),
+            flush: Some(vm()),
+            pasid_map: Some((0x10a0 + u32::from(VMID), PASID)),
+            vm_fence: Some((0x3000, 6)),
+            vmid: VMID,
+            context_switch: true,
+            gds_max_wave_id: None,
+            ibs: &gfx_ibs,
+            fence: 0x2000,
+            user_fence: Some((0x0000_7000_0030_1000, (1 << 32) | 6)),
+            seq: 6,
+            wptr: 0,
+        },
+    );
+    if gfx.len() as u64 > half || gfx.len().next_multiple_of(256) as u64 > half {
+        return TestResult::Fail("max-size GFX frame with a user fence overflows one ring half");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/navi22",
+    navi22_max_gfx_frame_with_user_fence_fits_one_ring_half
+);
+
 fn navi22_client_hdp_commands_bracket_ibs() -> TestResult {
     let layout = crate::amdgpu_cp_navi22::tests::layout();
     let ibs = [Ib {
@@ -98,6 +243,7 @@ fn navi22_client_hdp_commands_bracket_ibs() -> TestResult {
         gds_max_wave_id: None,
         ibs: &ibs,
         fence: 0x4000,
+        user_fence: None,
         seq: 2,
         wptr: 0,
     };
@@ -208,6 +354,7 @@ fn navi22_client_flags_reach_compute_packets() -> TestResult {
             gds_max_wave_id: Some(1279),
             ibs: &[ib],
             fence: 0x4000,
+            user_fence: None,
             seq: 2,
             wptr: 0,
         },
@@ -254,6 +401,7 @@ fn navi22_first_ib_requests_sdma_cache_rinse() -> TestResult {
         gds_max_wave_id: None,
         ibs: &[ib],
         fence: 0x4000,
+        user_fence: None,
         seq: 2,
         wptr: 0,
     };
@@ -302,6 +450,7 @@ fn navi22_sync_is_job_wide_and_gds_reset_is_per_compute_ib() -> TestResult {
                 gds_max_wave_id: Some(1279),
                 ibs: &ibs,
                 fence: 0x4000,
+                user_fence: None,
                 seq: 2,
                 wptr: 0,
             };
@@ -389,6 +538,7 @@ fn navi22_unknown_gds_geometry_refuses_before_ring_access() -> TestResult {
                 vm(),
                 1,
                 &[ib],
+                None,
             ) != Err(Error::Invalid)
             || (
                 e.queue.wptr,
@@ -479,6 +629,7 @@ fn navi22_submit_gfx_user_vmid_ib_executes_and_fences() -> TestResult {
         vm(),
         1,
         &[ib],
+        None,
     ) {
         Ok(seq) => seq,
         Err(_) => return TestResult::Fail("gfx user submission refused"),
@@ -503,6 +654,7 @@ fn navi22_submit_gfx_user_vmid_ib_executes_and_fences() -> TestResult {
         reused(),
         1,
         &[ib],
+        None,
     )
     .unwrap();
     if run(wait_fence(&mut e.hw, &e.queue, next)).is_err()
@@ -522,6 +674,7 @@ fn navi22_submit_gfx_user_vmid_ib_executes_and_fences() -> TestResult {
         vm(),
         2,
         &[ib],
+        None,
     )
     .unwrap();
     if run(wait_fence(&mut e.hw, &e.queue, third)).is_err() || e.hw.io.flushes.len() != 2 {
@@ -572,6 +725,7 @@ fn navi22_submit_compute_and_sdma_user_vmid_ibs_execute() -> TestResult {
         vm(),
         9,
         &[ib],
+        None,
     );
     if !seq.is_ok_and(|s| run(wait_fence(&mut c.hw, &c.compute, s)).is_ok())
         || c.hw.io.word(DST_MC) != 0x00c0_ffee
@@ -609,6 +763,7 @@ fn navi22_submit_compute_and_sdma_user_vmid_ibs_execute() -> TestResult {
         vm(),
         9,
         &[ib],
+        None,
     );
     if !seq.is_ok_and(|q| run(wait_fence(&mut s.hw, &s.queues[1], q)).is_ok())
         || s.hw.io.word(DST_MC) != 0x5d5d_0001
@@ -688,6 +843,7 @@ fn navi22_submit_validates_and_throttles() -> TestResult {
         vm(),
         1,
         &[ib],
+        None,
     );
     let second = submit(
         &mut e.hw,
@@ -697,6 +853,7 @@ fn navi22_submit_validates_and_throttles() -> TestResult {
         vm(),
         1,
         &[ib],
+        None,
     );
     let wptr = e.queue.wptr;
     let third = submit(
@@ -707,6 +864,7 @@ fn navi22_submit_validates_and_throttles() -> TestResult {
         vm(),
         1,
         &[ib],
+        None,
     );
     if first.is_err() || second.is_err() || third != Err(Error::Busy) || e.queue.wptr != wptr {
         return TestResult::Fail("hw_submission throttle");
@@ -751,6 +909,7 @@ fn navi22_submit_max_ib_frames_fit_one_ring_half() -> TestResult {
             gds_max_wave_id: None,
             ibs: &gfx_ibs,
             fence: 0x2000,
+            user_fence: None,
             seq: 6,
             wptr: 0,
         },
@@ -777,6 +936,7 @@ fn navi22_submit_max_ib_frames_fit_one_ring_half() -> TestResult {
             gds_max_wave_id: Some(1279),
             ibs: &compute_ibs,
             fence: 0x2000,
+            user_fence: None,
             seq: 6,
             wptr: 0,
         },
@@ -813,6 +973,7 @@ fn navi22_submit_max_ib_frames_fit_one_ring_half() -> TestResult {
                 gds_max_wave_id: None,
                 ibs: &sdma_ibs,
                 fence: 0x2000,
+                user_fence: None,
                 seq: 6,
                 wptr,
             },
@@ -847,6 +1008,7 @@ fn navi22_submit_full_gfx_frame_executes() -> TestResult {
         vm(),
         1,
         &ibs,
+        None,
     ) {
         Ok(seq) => seq,
         Err(_) => return TestResult::Fail("192-IB gfx submission refused"),
@@ -885,6 +1047,7 @@ fn navi22_submit_encodes_linux_vm_flush() -> TestResult {
             gds_max_wave_id: None,
             ibs: &[],
             fence: 0x2000,
+            user_fence: None,
             seq: 6,
             wptr: 0,
         },
@@ -948,6 +1111,7 @@ fn navi22_submit_encodes_linux_vm_flush() -> TestResult {
             gds_max_wave_id: None,
             ibs: &[],
             fence: 0x2000,
+            user_fence: None,
             seq: 1,
             wptr: 0,
         },
@@ -1057,6 +1221,7 @@ fn job(
         cs::vm_ref(&request, grant),
         cs::entity(c.owner, ctx),
         &[ib],
+        None,
     )
     .ok()?;
     let ticket = u64::from(cs::ring_index(0, 0)) << 32 | u64::from(seq);
@@ -1344,6 +1509,7 @@ fn navi22_vmid_clients_on_two_rings_keep_their_own_translations() -> TestResult 
             dwords: words.len() as u32,
             flags: 0,
         }],
+        None,
     );
     let Ok(seq) = seq else {
         return TestResult::Fail("SDMA submission refused");
@@ -1406,6 +1572,7 @@ fn rdna2_vm_writeback_precedes_client_ib_and_job_fence() -> TestResult {
         gds_max_wave_id: None,
         ibs: &ibs,
         fence: 0x4000,
+        user_fence: None,
         seq: 7,
         wptr: 0,
     };
@@ -1498,6 +1665,7 @@ fn rdna2_sequences_wrap_without_zero_or_false_device_loss() -> TestResult {
         vm(),
         1,
         &[ib],
+        None,
     ) != Ok(u32::MAX)
         || completed(&mut e.hw, &e.queue) != Ok(u32::MAX)
         || e.hw
@@ -1515,6 +1683,7 @@ fn rdna2_sequences_wrap_without_zero_or_false_device_loss() -> TestResult {
         reused(),
         1,
         &[ib],
+        None,
     ) != Ok(1)
         || completed(&mut e.hw, &e.queue) != Ok(1)
     {
@@ -1538,6 +1707,7 @@ fn rdna2_sequences_wrap_without_zero_or_false_device_loss() -> TestResult {
         reused(),
         1,
         &[ib],
+        None,
     ) != Err(Error::Revoked)
         || e.queue.seq != u32::MAX
         || e.queue.wptr != before
@@ -1722,6 +1892,7 @@ fn navi22_high_half_ib_is_emitted_sign_extended() -> TestResult {
         gds_max_wave_id: None,
         ibs: &ibs,
         fence: 0x4000,
+        user_fence: None,
         seq: 2,
         wptr: 0,
     };

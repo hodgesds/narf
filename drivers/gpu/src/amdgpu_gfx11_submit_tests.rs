@@ -206,6 +206,7 @@ fn gfx_submission(ctx_id: u32, va: u64) -> crate::amdgpu_cs::Submission {
         bo_handles: None,
         dependencies: Vec::new(),
         user_fence: None,
+        user_fence_addr: None,
     }
 }
 
@@ -372,6 +373,7 @@ fn gfx11_encode_gfx_frame_order() -> TestResult {
         gds_max_wave_id: None,
         ibs: &ibs,
         fence: 0xcccc_0000,
+        user_fence: None,
         seq: 11,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -453,6 +455,88 @@ fn gfx11_encode_gfx_frame_order() -> TestResult {
 }
 kernel_test_in!("drivers/gpu/gfx11-submit", gfx11_encode_gfx_frame_order);
 
+/// The ring writes the user fence as one 64-bit RELEASE_MEM after the job
+/// fence and before SWITCH_BUFFER: the full ticket in one packet, so a
+/// polling reader never sees a torn value. With no user fence the frame
+/// is the 72-dword frame above, byte for byte.
+fn gfx11_encode_gfx_frame_writes_the_user_fence() -> TestResult {
+    let lay = layout();
+    let hub = gfxhub_regs(Gfx11Die::Navi31);
+    let ibs = [Ib {
+        va: 0x1000,
+        dwords: 4,
+        flags: 0,
+    }];
+    let frame = Frame {
+        gfx: true,
+        engine: 0,
+        sync: Some((0xaaaa_0000, 7)),
+        flush: Some(VmRef {
+            vmid: 3,
+            page_table_base: 0x0001_2345_6789_abcd,
+            pasid: 5,
+            flush: true,
+            map_pasid: true,
+        }),
+        pasid_map: Some((0x3, 5)),
+        vm_fence: Some((0xbbbb_0000, 9)),
+        vmid: 3,
+        context_switch: true,
+        gds_max_wave_id: None,
+        ibs: &ibs,
+        fence: 0xcccc_0000,
+        // Ring index 2, sequence 11: the ticket's high dword is nonzero.
+        user_fence: Some((0xdddd_0000, (2 << 32) | 11)),
+        seq: 11,
+    };
+    let w = match encode_cp(&lay, &hub, &frame) {
+        Ok(w) => w,
+        Err(_) => return TestResult::Fail("a well-formed gfx frame was refused"),
+    };
+    if w.len() != 80 {
+        return TestResult::Fail("a gfx frame with a user fence must be 80 dwords");
+    }
+    // Job fence unchanged at 62, then the user fence at 70: RELEASE_MEM
+    // with DATA_SEL 2 (64-bit, no interrupt), the slot address, and the
+    // full ticket (low 11, high 2) — then SWITCH_BUFFER closes the frame.
+    if w[62] != 0xc006_4900 || w[67] != 11 {
+        return TestResult::Fail("the job fence must carry sequence 11");
+    }
+    if w[70] != 0xc006_4900
+        || w[71] != w[63]
+        || w[72] != 0x4000_0000
+        || w[73] != 0xdddd_0000
+        || w[74] != 0
+        || w[75] != 11
+        || w[76] != 2
+        || w[77] != 0
+    {
+        return TestResult::Fail("the user fence packet is not one 64-bit RELEASE_MEM");
+    }
+    if w[78] != pm4::packet3(pm4::PACKET3_SWITCH_BUFFER, 0) || w[79] != 0 {
+        return TestResult::Fail("SWITCH_BUFFER must close the frame after the user fence");
+    }
+    let plain = match encode_cp(
+        &lay,
+        &hub,
+        &Frame {
+            user_fence: None,
+            ..frame
+        },
+    ) {
+        Ok(w) => w,
+        Err(_) => return TestResult::Fail("a well-formed gfx frame was refused"),
+    };
+    if plain.len() != 72 || plain.windows(8).any(|p| p[2] == 0x4000_0000) {
+        return TestResult::Fail("a frame without a user fence wrote one anyway");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_encode_gfx_frame_writes_the_user_fence
+);
+
 fn gfx11_encode_compute_frame_has_no_gfx_packets() -> TestResult {
     let lay = layout();
     let hub = gfxhub_regs(Gfx11Die::Navi31);
@@ -479,6 +563,7 @@ fn gfx11_encode_compute_frame_has_no_gfx_packets() -> TestResult {
         gds_max_wave_id: Some(3071),
         ibs: &ibs,
         fence: 0xdddd_0000,
+        user_fence: None,
         seq: 5,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -558,6 +643,7 @@ fn gfx11_encode_skips_flush_and_sync_without_switch() -> TestResult {
         gds_max_wave_id: None,
         ibs: &ibs,
         fence: 0xcccc_0000,
+        user_fence: None,
         seq: 2,
     };
     let w = match encode_cp(&lay, &hub, &frame) {
@@ -614,6 +700,7 @@ fn gfx11_encode_mem_sync_packet() -> TestResult {
         gds_max_wave_id: None,
         ibs: &ibs,
         fence: 0xcccc_0000,
+        user_fence: None,
         seq: 1,
     };
     let w = match encode_cp(&lay, &hub, &frame) {

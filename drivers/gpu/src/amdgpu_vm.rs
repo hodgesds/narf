@@ -1001,6 +1001,38 @@ impl VmInner {
             .and_then(|(_, e)| e.object.as_ref().map(|o| o.object.clone()))
     }
 
+    /// The GPU address of `object`'s bytes `[offset, offset + len)` in this
+    /// space, if a mapping covers them: the mapping's start VA less the
+    /// buffer offset it maps, plus `offset`. `None` when the buffer is not
+    /// mapped here, or the range reaches past a mapping — the caller then
+    /// falls back to a CPU-side write. Used for the ring-written user fence
+    /// (`AMDGPU_CHUNK_ID_FENCE`): the ring writes the job's ticket at this
+    /// address after the IBs, so a polling client sees completion without a
+    /// CPU retire round-trip.
+    pub fn va_of(
+        &self,
+        object: &alloc::sync::Arc<crate::amdgpu_gem::GemObject>,
+        offset: u64,
+        len: u64,
+    ) -> Option<u64> {
+        let g = self.mappings.lock();
+        let map = g.as_ref()?;
+        let end = offset.checked_add(len)?;
+        for entry in map.values() {
+            let Some(mapped) = entry.object.as_ref() else {
+                continue;
+            };
+            if !alloc::sync::Arc::ptr_eq(&mapped.object, object) {
+                continue;
+            }
+            let m = &entry.mapping;
+            if offset >= m.offset && end <= m.offset.saturating_add(m.size) {
+                return Some(m.va.saturating_add(offset - m.offset));
+            }
+        }
+        None
+    }
+
     fn overlaps(map: &BTreeMap<u64, Entry>, va: u64, size: u64) -> bool {
         let end = va.saturating_add(size);
         // The mapping starting at or before `va`, and the one after it.

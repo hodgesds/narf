@@ -273,6 +273,41 @@ mod tests {
         "drivers/gpu/navi22-tdr/media",
         rdna2_suspended_media_timeout_keeps_the_job_waiting
     );
+    /// A single ring's interrupt completes only that ring's jobs: the
+    /// other rings' cached sequences and pending jobs are untouched, and a
+    /// stale sample never steps a ring back.
+    fn rdna2_observe_ring_completes_only_that_ring() -> TestResult {
+        let mut jobs = Jobs::new(7);
+        let (gfx, sdma, other) = (ticket(7, 0, 5), ticket(7, 2, 3), ticket(7, 1, 9));
+        for t in [gfx, sdma, other] {
+            jobs.emitted(t, &Arc::default());
+        }
+        jobs.observe_ring(0, 5);
+        if !jobs.retired(gfx) || jobs.retired(sdma) || jobs.retired(other) {
+            return TestResult::Fail("a GFX IRQ retired another ring's job");
+        }
+        if jobs.completed() != [5, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+            return TestResult::Fail("a GFX IRQ moved another ring's cached sequence");
+        }
+        // Stale: an older SDMA sample leaves the ring at 0, then a fresh
+        // one completes it without touching GFX.
+        jobs.observe_ring(2, 0);
+        if jobs.retired(sdma) {
+            return TestResult::Fail("a stale sample completed a job");
+        }
+        jobs.observe_ring(2, 3);
+        if !jobs.retired(sdma) || !jobs.retired(gfx) || jobs.retired(other) {
+            return TestResult::Fail("an SDMA IRQ did not complete exactly its ring");
+        }
+        if jobs.signal_time(gfx).is_none() || jobs.signal_time(sdma).is_none() {
+            return TestResult::Fail("a per-ring observation did not stamp signal times");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu/fence-errors",
+        rdna2_observe_ring_completes_only_that_ring
+    );
     /// `amdgpu_fence_process` signals a job's fence when the engine's fence
     /// processing first sees its sequence written, and
     /// `dma_fence_signal_timestamp` records that instant: the job's
@@ -334,6 +369,47 @@ impl Jobs {
                 .completed
                 .get((ring & 15) as usize)
                 .is_some_and(|&done| crate::amdgpu_fence_navi22::signaled(done, ticket as u32))
+    }
+    /// Each ring's last observed completed sequence: the per-ring fence
+    /// cache. Readers use it without touching the device; only a sample
+    /// that proves more (or a fresh `observe`) moves a ring forward.
+    pub fn completed(&self) -> [u32; RING_IDS] {
+        self.completed
+    }
+    /// `observe` for one ring only, as `amdgpu_fence_process` runs it from
+    /// that ring's interrupt: adopt `seq` when it is at or past the cached
+    /// value (a stale sample never steps a ring back), retire that ring's
+    /// newly completed jobs and stamp their signal times. Other rings'
+    /// cached sequences — and their pending jobs — are untouched, so one
+    /// ring's IRQ never re-samples or retires another's work.
+    pub fn observe_ring(&mut self, ring: usize, seq: u32) {
+        if self.terminal.is_some() {
+            return;
+        }
+        let Some(done) = self.completed.get_mut(ring) else {
+            return;
+        };
+        if !crate::amdgpu_fence_navi22::signaled(seq, *done) {
+            return;
+        }
+        *done = seq;
+        let completed = self.completed;
+        let epoch = self.epoch;
+        let now = narf_time::wall::monotonic_ns().max(1);
+        let signalled_at = &mut self.signalled_at;
+        self.pending.retain(|(ticket, _, _)| {
+            if ring_id(*ticket) != ring {
+                return true;
+            }
+            let done = super::job_done(epoch, completed, *ticket);
+            if done {
+                if signalled_at.len() == SIGNAL_TIMES {
+                    signalled_at.pop_front();
+                }
+                signalled_at.push_back((*ticket, now));
+            }
+            !done
+        });
     }
     pub fn observe(&mut self, completed: [u32; RING_IDS]) {
         if self.terminal.is_some() {

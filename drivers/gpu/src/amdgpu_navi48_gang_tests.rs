@@ -60,6 +60,7 @@ fn submission(ips: &[u32]) -> Submission {
         bo_handles: None,
         dependencies: Vec::new(),
         user_fence: None,
+        user_fence_addr: None,
     }
 }
 fn navi4_gang_groups_by_entity_and_last_ib_selects_leader() -> TestResult {

@@ -431,6 +431,13 @@ pub(crate) struct Frame<'a> {
     pub ibs: &'a [Ib],
     pub fence: u64,
     pub seq: u32,
+    /// Ring-written user fence (`AMDGPU_CHUNK_ID_FENCE`): the GPU address
+    /// of the client's 8-byte slot and the full ticket to write there once
+    /// the IBs complete. `None` keeps the CPU fallback on retire. The
+    /// address must be 4-byte aligned (the caller filters); the high dword
+    /// goes first so a polling reader never sees a newer low half under an
+    /// older high half.
+    pub user_fence: Option<(u64, u64)>,
     /// Ring position the frame starts at (SDMA IB alignment).
     pub wptr: u64,
 }
@@ -563,6 +570,12 @@ pub(crate) fn encode_cp(l: Layout, f: &Frame<'_>) -> Vec<u32> {
         w.extend(cp_wreg(gfx, bank_reg(hdp, HDP_READ_CACHE_INVALIDATE), 1));
     }
     w.extend(pm4::release_mem(f.fence, f.seq));
+    if let Some((address, ticket)) = f.user_fence {
+        // The job's own fence first, then the user fence: a client polling
+        // the slot sees the ticket only after the IBs ran.
+        w.extend(pm4::write_data(address + 4, (ticket >> 32) as u32));
+        w.extend(pm4::write_data(address, ticket as u32));
+    }
     if gfx {
         // amdgpu_ib_schedule: emit_switch_buffer after the job fence
         // (gfx_v10_0_ring_emit_sb), gfx ring only.
@@ -645,6 +658,12 @@ pub(crate) fn encode_sdma(l: Layout, f: &Frame<'_>) -> Vec<u32> {
         w.extend(sdma_wreg(bank_reg(hdp, HDP_READ_CACHE_INVALIDATE), 1));
     }
     w.extend(pm4::sdma_fence(f.fence, f.seq));
+    if let Some((address, ticket)) = f.user_fence {
+        // As on the CP rings: the job fence first, then the user fence,
+        // high dword first.
+        w.extend(pm4::sdma_write(address + 4, (ticket >> 32) as u32));
+        w.extend(pm4::sdma_write(address, ticket as u32));
+    }
     w
 }
 
@@ -668,6 +687,9 @@ pub fn validate(ring: Ring, vm: VmRef, ibs: &[Ib]) -> Result<(), Error> {
 
 /// Submit to one kernel queue. Returns the fence sequence the ring writes
 /// after the last IB. `context` identifies the client context (0 = none).
+/// `user_fence` is the client's fence slot and this ring's ticket index:
+/// the frame writes the full ticket there after the job fence, so no CPU
+/// retire is needed to publish completion.
 pub(crate) fn submit<I: Io>(
     hw: &mut Hw<I>,
     queue: &mut Queue,
@@ -676,6 +698,7 @@ pub(crate) fn submit<I: Io>(
     vm: VmRef,
     context: u64,
     ibs: &[Ib],
+    user_fence: Option<(u64, u32)>,
 ) -> Result<u32, Error> {
     validate(ring, vm, ibs)?;
     if ring == Ring::Compute
@@ -713,6 +736,8 @@ pub(crate) fn submit<I: Io>(
         ibs,
         fence: fence_address,
         seq,
+        user_fence: user_fence
+            .map(|(address, index)| (address, (u64::from(index) << 32) | u64::from(seq))),
         wptr: queue.wptr,
     };
     let result = hw.access(|io, l| {

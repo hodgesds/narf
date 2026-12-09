@@ -69,6 +69,13 @@ impl RingWatch {
         Ok(self.issued.wrapping_add(1).max(1))
     }
     /// Publish a submitted descriptor and return its stable client ticket.
+    /// The last completed client sequence on this ring, as the last
+    /// `progress` translated it: the per-ring fence cache. Readers use it
+    /// without touching the device; only a sample that proves more moves
+    /// it forward.
+    pub fn completed(&self) -> u32 {
+        self.completed
+    }
     pub fn submitted(&mut self, physical: u32, job: Job, health: Arc<Health>, now: u64) -> u32 {
         if self.pending.is_empty() {
             self.front_since = now;

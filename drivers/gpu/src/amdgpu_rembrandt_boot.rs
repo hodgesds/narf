@@ -316,9 +316,9 @@ impl ColdBoot {
             state.configure_gds(self.gpu.gc_info);
         }
         match ring {
-            Ring::Gfx => self.gfx.submit(state, vm, context, ibs),
-            Ring::Compute => self.compute.submit(state, vm, context, ibs),
-            Ring::Sdma(i) => self.queues.submit(i, state, vm, context, ibs),
+            Ring::Gfx => self.gfx.submit(state, vm, context, ibs, None),
+            Ring::Compute => self.compute.submit(state, vm, context, ibs, None),
+            Ring::Sdma(i) => self.queues.submit(i, state, vm, context, ibs, None),
         }
     }
     pub(crate) fn fences(

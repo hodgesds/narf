@@ -855,6 +855,64 @@ kernel_test_in!(
     sdma_navi48_client_job_frame_matches_linux
 );
 
+/// The ring writes the user fence as two SDMA_OP_WRITE packets after the
+/// job fence, high dword first: a client polling the slot sees the ticket
+/// only once the IBs ran, and never a newer low half under an older high
+/// half. With no user fence the frame carries no such write at all. (The
+/// Fake executes WRITE packets for kernel jobs; it cannot execute a client
+/// job's INDIRECT packets, so this stays a frame check.)
+fn sdma_navi48_client_job_writes_the_user_fence_after_the_job_fence() -> TestResult {
+    use crate::amdgpu_gfx12_queue::Job;
+    let gc = (GC / 4) as u32;
+    let oss = (OSS / 4) as u32;
+    let fence = 0x8_0000_5040;
+    let job = Job {
+        // SDMA ring 2, sequence 7: the high dword is nonzero, so the
+        // order of the two writes is observable.
+        user_fence: Some((0xc_0000_1000, (2 << 32) | 7)),
+        ..Job::new(3, 0x42, 0x1_0000_8001, &[(0x2_0000_1000, 64)]).unwrap()
+    };
+    let nbio = (NBIO / 4) as u32;
+    let Ok(words) = job_words(&job, gc, oss, nbio, fence, 7) else {
+        return TestResult::Fail("frame refused");
+    };
+    let job_fence = [0x30005, 0x0000_5040, 8, 7];
+    let high = [2, 0x0000_1004, 0xc, 0, 2];
+    let low = [2, 0x0000_1000, 0xc, 0, 7];
+    let Some(at_job) = words.windows(4).position(|w| w == job_fence) else {
+        return TestResult::Fail("no SDMA fence in the frame");
+    };
+    let Some(at_high) = words.windows(5).position(|w| w == high) else {
+        return TestResult::Fail("no SDMA write for the user fence's high dword");
+    };
+    let Some(at_low) = words.windows(5).position(|w| w == low) else {
+        return TestResult::Fail("no SDMA write for the user fence's low dword");
+    };
+    if at_high < at_job || at_low <= at_high {
+        return TestResult::Fail("the user fence was not written after the job fence, high first");
+    }
+    let plain = job_words(
+        &Job {
+            user_fence: None,
+            ..job
+        },
+        gc,
+        oss,
+        nbio,
+        fence,
+        7,
+    )
+    .unwrap();
+    if plain.windows(5).any(|w| w == high || w == low) {
+        return TestResult::Fail("a frame without a user fence wrote one anyway");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu_sdma_navi48",
+    sdma_navi48_client_job_writes_the_user_fence_after_the_job_fence
+);
+
 /// Client jobs fill 256-dword slots after the proofs' 48 dwords (the first
 /// pads with NOPs), advance both byte pointers, refuse a job that would
 /// overrun the CP's read pointer, and report the fence.

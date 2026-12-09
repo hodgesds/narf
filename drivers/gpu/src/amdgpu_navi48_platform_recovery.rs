@@ -131,7 +131,9 @@ impl Submitter {
                     watch.recovered(narf_time::monotonic_ns());
                 }
             }
-            *self.contexts.lock() = [(0, 0); RINGS];
+            for context in self.contexts.iter() {
+                *context.lock() = (0, 0);
+            }
             // All media proofs and every healthy replay committed under OWNER.
             media_clients::activate_media(boot);
             Ok(scope)

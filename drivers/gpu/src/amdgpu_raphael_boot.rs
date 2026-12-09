@@ -292,6 +292,7 @@ impl ColdBoot {
         vm: crate::amdgpu_navi22_submit::VmRef,
         context: u64,
         ibs: &[crate::amdgpu_navi22_submit::Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, cp::Error> {
         use crate::amdgpu_navi22_submit::Ring;
         if !self.queues_verified() {
@@ -301,9 +302,9 @@ impl ColdBoot {
             state.configure_gds(self.gpu.gc_info);
         }
         match ring {
-            Ring::Gfx => self.gfx.submit(state, vm, context, ibs),
-            Ring::Compute => self.compute.submit(state, vm, context, ibs),
-            Ring::Sdma(i) => self.queues.submit(i, state, vm, context, ibs),
+            Ring::Gfx => self.gfx.submit(state, vm, context, ibs, user_fence),
+            Ring::Compute => self.compute.submit(state, vm, context, ibs, user_fence),
+            Ring::Sdma(i) => self.queues.submit(i, state, vm, context, ibs, user_fence),
         }
     }
     pub(crate) fn fences(

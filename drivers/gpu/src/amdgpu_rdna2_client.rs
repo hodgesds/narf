@@ -25,6 +25,8 @@ pub(crate) trait Owner: Send {
     /// `amdgpu_ib_schedule` on a verified kernel queue: the job's sequence.
     /// `Busy` is a full ring (wait for its oldest job), `Invalid` a request
     /// the queue refuses; anything else is the device gone.
+    /// `user_fence` is the client's fence slot and this ring's ticket index,
+    /// written by the ring after the job fence (`None`: CPU fallback).
     fn submit(
         &mut self,
         ring: Ring,
@@ -32,6 +34,7 @@ pub(crate) trait Owner: Send {
         vm: VmRef,
         context: u64,
         ibs: &[Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, cp::Error>;
     /// `ring`'s fence pair; `.1` is the oldest job still in flight.
     fn fences(&mut self, ring: Ring) -> Result<(u32, u32), cp::Error>;
@@ -191,10 +194,13 @@ impl Owner for crate::amdgpu_navi22_boot::ColdBoot {
         vm: VmRef,
         context: u64,
         ibs: &[Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, cp::Error> {
         // Only a queue's own refusal is reported as one; an owner that is
         // not ready, or has no queues, is the device gone.
-        match crate::amdgpu_navi22_boot::ColdBoot::submit(self, ring, state, vm, context, ibs) {
+        match crate::amdgpu_navi22_boot::ColdBoot::submit(
+            self, ring, state, vm, context, ibs, user_fence,
+        ) {
             Ok(seq) => Ok(seq),
             Err(crate::amdgpu_navi22_boot::Error::Queues(error)) => Err(error),
             Err(_) => Err(cp::Error::DeviceGone),
@@ -213,8 +219,11 @@ impl Owner for crate::amdgpu_raphael_boot::ColdBoot {
         vm: VmRef,
         context: u64,
         ibs: &[Ib],
+        user_fence: Option<(u64, u32)>,
     ) -> Result<u32, cp::Error> {
-        crate::amdgpu_raphael_boot::ColdBoot::submit(self, ring, state, vm, context, ibs)
+        crate::amdgpu_raphael_boot::ColdBoot::submit(
+            self, ring, state, vm, context, ibs, user_fence,
+        )
     }
     fn fences(&mut self, ring: Ring) -> Result<(u32, u32), cp::Error> {
         crate::amdgpu_raphael_boot::ColdBoot::fences(self, ring)
