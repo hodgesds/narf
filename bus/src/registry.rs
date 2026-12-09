@@ -136,6 +136,7 @@ pub unsafe fn init(
         let n = devs.len();
         install(devs);
         pci_pm_init_all();
+        crate::vgaarb::enumerated();
         n
     }
     #[cfg(target_arch = "aarch64")]
@@ -157,6 +158,7 @@ pub unsafe fn init(
         let n = devs.len();
         install(devs);
         pci_pm_init_all();
+        crate::vgaarb::enumerated();
         n
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

@@ -83,6 +83,9 @@ pub fn record_boot_framebuffer(fb: GenericFb) {
     if state.boot.is_none() {
         state.boot = Some(fb);
     }
+    drop(state);
+    // The VGA arbiter's firmware-default match (`screen_info_pci_dev`).
+    narf_bus::vgaarb::set_firmware_framebuffer(fb.addr, u64::from(fb.pitch) * u64::from(fb.height));
 }
 
 /// The recorded boot framebuffer, if any.

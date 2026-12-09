@@ -882,6 +882,29 @@ pub(crate) fn acs_control(device: &BusDevice) -> Option<u16> {
     None
 }
 
+/// The ACS Capability word of any registered function (`PCI_ACS_CAP`),
+/// `None` without an ACS extended capability. Capless for the same
+/// fabric-metadata reason as [`acs_control`]; `crate::iommu_group` needs
+/// it for `pci_acs_flags_enabled`.
+pub(crate) fn acs_capability(device: &BusDevice) -> Option<u16> {
+    let BusKind::Pcie { cfg_phys, .. } = device.kind else {
+        return None;
+    };
+    let walk = ExtCapIter {
+        cfg: cfg_phys,
+        next: EXT_CAP_BASE,
+        hops: 0,
+    };
+    for header in walk {
+        if header.id == id::ACS {
+            // SAFETY: as in `acs_control`.
+            let dword = unsafe { cfg_read32(cfg_phys, header.offset + acs_off::CAP) };
+            return Some((dword & 0xFFFF) as u16);
+        }
+    }
+    None
+}
+
 // ── PASID (Process Address Space ID) — PCIe Base §7.9.6 ───────────
 //
 // PASID lets an endpoint tag its DMA requests with a process-
