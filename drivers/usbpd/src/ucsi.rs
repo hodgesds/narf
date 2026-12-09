@@ -55,6 +55,20 @@ pub struct Connector {
     pub active_mode: Option<AltMode>,
     pub modes: Vec<AltMode>,
     pub capability: u32,
+    /// PPM facts the class port registers with (`ucsi->version`,
+    /// `ucsi->cap.features`, `.typec_version`, `.pd_version`).
+    pub ppm_version: u16,
+    pub ppm_features: u16,
+    pub typec_version: u16,
+    pub pd_version: u16,
+    /// GET_CABLE_PROPERTY's flags byte for the current connection, when the
+    /// PPM reports cable details (`ucsi_register_cable`).
+    pub cable_flags: Option<u8>,
+    /// Alternate modes of the partner (SOP) and of the cable plug (SOP')
+    /// counted for the current connection (`ucsi_check_altmodes`,
+    /// `ucsi_check_cable`).
+    pub partner_altmodes: Option<u8>,
+    pub plug_altmodes: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +79,7 @@ pub struct AltMode {
 }
 
 impl Connector {
-    fn new(ppm: &str, number: u8) -> Self {
+    pub(crate) fn new(ppm: &str, number: u8) -> Self {
         Self {
             ppm: ppm.into(),
             number,
@@ -80,6 +94,13 @@ impl Connector {
             active_mode: None,
             modes: Vec::new(),
             capability: 0,
+            ppm_version: 0,
+            ppm_features: 0,
+            typec_version: 0,
+            pd_version: 0,
+            cable_flags: None,
+            partner_altmodes: None,
+            plug_altmodes: None,
         }
     }
 
@@ -129,8 +150,34 @@ pub(crate) fn invalidate(path: &str) {
         let mut unavailable = Connector::new(path, old.number);
         unavailable.capability = old.capability;
         unavailable.modes = old.modes;
+        unavailable.ppm_version = old.ppm_version;
+        unavailable.ppm_features = old.ppm_features;
+        unavailable.typec_version = old.typec_version;
+        unavailable.pd_version = old.pd_version;
         publish(&unavailable);
     }
+}
+/// Seams for smokes outside this module: publish a connector state, find
+/// its class connector, and forget every published connector.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn publish_for_test(connector: &Connector) {
+    publish(connector);
+}
+#[cfg(feature = "kernel-test")]
+pub(crate) fn typec_for_test(
+    ppm: &str,
+    number: u8,
+) -> Option<Arc<narf_drivers_extcon::typec::TypecConnector>> {
+    TYPEC
+        .lock()
+        .iter()
+        .find(|(path, n, _)| path == ppm && *n == number)
+        .map(|(_, _, c)| c.clone())
+}
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __reset_for_test() {
+    CONNECTORS.lock().clear();
+    TYPEC.lock().clear();
 }
 pub fn register_observer(observer: Arc<dyn ConnectorObserver>) {
     OBSERVERS.lock().push(observer.clone());
@@ -176,26 +223,26 @@ fn publish(connector: &Connector) {
                 );
                 let c = Arc::new(TypecConnector::new(name));
                 created = true;
-                // #1212: same single publication path as TCPC bindings —
-                // both registries at creation. The sysfs bridge reads only
-                // TYPEC_REGISTRY, so without this UCSI connectors were
-                // invisible in /sys/class/typec despite live firmware state.
-                //
-                // Deliberately no mux binding here (#1213): firmware owns
-                // PD policy and the mux on ACPI laptops, and Linux UCSI
-                // never touches a mux (zero `mux` matches in
-                // `drivers/usb/typec/ucsi/ucsi.c`). Only the TCPC path
-                // binds, via `typec_class::bind_mux`.
-                narf_drivers_extcon::class::register(c.clone());
-                narf_drivers_extcon::typec_class::typec_register(c.clone());
                 list.push((connector.ppm.clone(), connector.number, c.clone()));
                 c
             }
         };
         if created {
-            // Firmware node and data capability (AML evaluation): outside
-            // the registry lock, before the first state lands.
+            // Firmware node and port capability (AML evaluation), then the
+            // port registers (ucsi_register_port → typec_register_port):
+            // outside the registry lock, before the first state lands.
             crate::usb_role::ucsi_connector_created(&typec, connector);
+            // #1212: same single publication path as TCPC bindings — both
+            // registries at creation, so UCSI ports appear in
+            // /sys/class/typec with live firmware state.
+            //
+            // Deliberately no mux binding here (#1213): firmware owns PD
+            // policy and the mux on ACPI laptops, and Linux UCSI never
+            // touches a mux (zero `mux` matches in
+            // `drivers/usb/typec/ucsi/ucsi.c`). Only the TCPC path binds,
+            // via `typec_class::bind_mux`.
+            narf_drivers_extcon::class::register(typec.clone());
+            narf_drivers_extcon::typec_class::typec_register(typec.clone());
         }
         typec.update_firmware(FirmwareState {
             orientation: match connector.reversed {
@@ -222,6 +269,7 @@ fn publish(connector: &Connector) {
             displayport: connector.active_mode.is_some_and(|m| m.svid == 0xff01),
         });
         crate::usb_role::ucsi_connector_changed(&typec, previous.as_ref(), connector);
+        crate::typec_devices::ucsi_sync_class(&typec, connector);
         let observers = OBSERVERS.lock().clone();
         for observer in observers {
             observer.changed(connector);
@@ -349,11 +397,18 @@ impl<T: Transport> Ppm<T> {
             return Err(Error::Protocol);
         }
         self.features = u16::from_le_bytes([cap[5], cap[6]]);
+        // struct ucsi_capability: bc_version, pd_version, typec_version.
+        let pd_version = u16::from_le_bytes([cap[12], cap[13]]);
+        let typec_version = u16::from_le_bytes([cap[14], cap[15]]);
         self.path = path.into();
         self.connector_count = count;
         let mut ports = Vec::new();
         for number in 1..=count {
             let mut port = Connector::new(path, number);
+            port.ppm_version = self.version;
+            port.ppm_features = self.features;
+            port.typec_version = typec_version;
+            port.pd_version = pd_version;
             let mut cap = [0; 4];
             if self
                 .command(7 | ((number as u64) << 16), &mut cap, false)
@@ -386,6 +441,7 @@ impl<T: Transport> Ppm<T> {
                 }
             }
             self.refresh(&mut port, false).await?;
+            self.refresh_details(&mut port, (false, 0)).await?;
             ports.push(port);
         }
         // Command/error, connect, partner, direction, operating mode and CAM.
@@ -418,6 +474,82 @@ impl<T: Transport> Ppm<T> {
             }
         }
         Ok(())
+    }
+    /// What the class devices need beyond the status, read when a
+    /// connection starts or reaches a PD contract (`before` is the
+    /// previous connected flag and power mode): the cable's properties and
+    /// its SOP' plug's alternate modes (`ucsi_check_cable`), the partner's
+    /// alternate modes (`ucsi_check_altmodes`) and, on UCSI 2.1, the
+    /// partner's PD revision (`ucsi_check_connector_capability`). A PPM
+    /// error on one of these leaves that detail unknown; a transport
+    /// failure propagates.
+    async fn refresh_details(
+        &mut self,
+        port: &mut Connector,
+        before: (bool, u8),
+    ) -> Result<(), Error> {
+        use crate::typec_devices::{
+            UCSI_CAP_ALT_MODE_DETAILS, UCSI_CAP_CABLE_DETAILS, UCSI_PWR_OPMODE_PD,
+        };
+        let (was_connected, was_mode) = before;
+        if !port.connected || !was_connected {
+            port.cable_flags = None;
+            port.partner_altmodes = None;
+            port.plug_altmodes = None;
+        }
+        if !port.connected {
+            return Ok(());
+        }
+        let number = u64::from(port.number);
+        let became_pd = port.power_mode == UCSI_PWR_OPMODE_PD
+            && (!was_connected || was_mode != UCSI_PWR_OPMODE_PD);
+        if became_pd && self.version >= 0x0210 {
+            let mut cap = [0u8; 16];
+            if let Some(len) = optional(self.command(7 | (number << 16), &mut cap, false).await)? {
+                if len >= 4 {
+                    port.capability = u32::from_le_bytes(cap[..4].try_into().unwrap());
+                }
+            }
+        }
+        if !was_connected && self.features & UCSI_CAP_CABLE_DETAILS != 0 {
+            let mut prop = [0u8; 16];
+            if let Some(len) =
+                optional(self.command(0x11 | (number << 16), &mut prop, false).await)?
+            {
+                if len >= 4 {
+                    port.cable_flags = Some(prop[3]);
+                }
+            }
+            if port.cable_flags.is_some() && self.features & UCSI_CAP_ALT_MODE_DETAILS != 0 {
+                port.plug_altmodes = Some(self.count_altmodes(port.number, 2).await?);
+            }
+        }
+        if port.power_mode == UCSI_PWR_OPMODE_PD && port.partner_altmodes.is_none() {
+            port.partner_altmodes = Some(if self.features & UCSI_CAP_ALT_MODE_DETAILS != 0 {
+                self.count_altmodes(port.number, 1).await?
+            } else {
+                0
+            });
+        }
+        Ok(())
+    }
+    /// GET_ALTERNATE_MODES for `recipient` (1 = SOP, 2 = SOP'), one mode
+    /// per command until the PPM returns none.
+    async fn count_altmodes(&mut self, number: u8, recipient: u64) -> Result<u8, Error> {
+        let mut count = 0;
+        for index in 0..cap_altmode_limit() {
+            let command =
+                0x0c | (recipient << 16) | ((number as u64) << 24) | ((index as u64) << 32);
+            let mut mode = [0u8; 16];
+            let Some(len) = optional(self.command(command, &mut mode, false).await)? else {
+                break;
+            };
+            if len < 6 || mode[..2] == [0, 0] {
+                break;
+            }
+            count += 1;
+        }
+        Ok(count)
     }
     /// Select a mode only when firmware advertises OS override. `configuration`
     /// is the mode-specific Configure VDO, never a synthetic lane count.
@@ -465,7 +597,9 @@ impl<T: Transport> Ppm<T> {
                 // Clear before issuing the command so a subsequently reported
                 // change is retained. ACK consumes precisely this status read.
                 self.pending_connectors[port.number as usize] = false;
+                let before = (port.connected, port.power_mode);
                 self.refresh(port, true).await?;
+                self.refresh_details(port, before).await?;
                 publish(port);
             }
         }
@@ -474,6 +608,16 @@ impl<T: Transport> Ppm<T> {
 }
 const fn cap_altmode_limit() -> u8 {
     30
+}
+/// A PPM-reported failure of an optional command (an error status, an
+/// unsupported command, a malformed answer) as "no answer"; transport
+/// failures, which poison the PPM, stay errors.
+fn optional<T>(r: Result<T, Error>) -> Result<Option<T>, Error> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(Error::Ppm | Error::Unsupported | Error::Protocol) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(feature = "kernel-test")]
@@ -638,9 +782,7 @@ mod tests {
         CONNECTORS.lock().clear();
         TYPEC.lock().clear();
         narf_drivers_extcon::class::REGISTRY.lock().clear();
-        narf_drivers_extcon::typec_class::TYPEC_REGISTRY
-            .lock()
-            .clear();
+        narf_drivers_extcon::typec_class::__reset_for_test();
         let mut c = Connector::new("\\_SB.UCSI", 1);
         c.connected = true;
         c.source = true;

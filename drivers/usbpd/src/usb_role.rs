@@ -79,19 +79,20 @@ pub fn ucsi_partner_roles(partner_type: u8) -> (UsbRole, Option<TypecDataRole>) 
     }
 }
 
-/// A new UCSI connector's firmware node and data capability, before its
-/// first state lands (`ucsi_register_port` up to `typec_register_port`).
+/// A new UCSI connector's firmware node and port capability, before it
+/// registers and its first state lands (`ucsi_register_port` up to
+/// `typec_register_port`).
 ///
-/// LINUX-GAP: no `dr_set` is installed, so a `data_role` write on a UCSI
-/// port answers EOPNOTSUPP. `ucsi_dr_swap` sends SET_UOR through the PPM,
-/// which the UCSI task owns, and waits for the partner change; a
-/// synchronous sysfs store can do neither.
+/// LINUX-GAP: no `dr_set` is installed, so `data_role` is read-only (0444)
+/// on a UCSI port. `ucsi_dr_swap` sends SET_UOR through the PPM, which the
+/// UCSI task owns, and waits for the partner change; a synchronous sysfs
+/// store can do neither.
 pub(crate) fn ucsi_connector_created(typec: &TypecConnector, connector: &Connector) {
     typec.set_fwnode(ucsi_find_fwnode(
         &Fwnode::Acpi(connector.ppm.clone()),
         connector.number,
     ));
-    typec.set_data_caps(ucsi_port_data_caps(connector.capability));
+    typec.set_capability(crate::typec_devices::ucsi_port_capability(connector));
 }
 
 /// Drive the connector's USB role switch from a published UCSI state:

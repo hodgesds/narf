@@ -89,6 +89,12 @@ pub struct PlugIdentity {
     pub passive: Option<PassiveCableVdo>,
     /// Present iff `kind == Active`.
     pub active: Option<ActiveCableVdo1>,
+    /// The ACK's VDOs as received: ID Header, Cert Stat, Product, then
+    /// up to two product type (cable) VDOs; absent ones read 0.
+    pub vdos: [u32; 5],
+    /// The plug's PD revision, BCD, from the ACK's message header (what
+    /// Linux records as `negotiated_rev_prime`: 3.0, else 2.0).
+    pub pd_revision: u16,
 }
 
 /// Cable-plug kind, from the ID Header UFP product type
@@ -320,32 +326,41 @@ impl CableDiscoveryPort {
     }
 
     /// Decode one Discover Identity ACK's data objects into a plug
-    /// identity. `objs[0]` is the ID Header; `objs[1]` (when
-    /// present) is the cable VDO. Returns `None` when the objects
-    /// are not a well-formed cable-plug identity.
-    fn decode_plug(objs: &[u32]) -> Option<PlugIdentity> {
+    /// identity. The objects follow the VDM header in the order USB-PD
+    /// §6.4.4.3.1 sends them: `objs[0]` the ID Header, `objs[1]` the
+    /// Cert Stat VDO, `objs[2]` the Product VDO and `objs[3]` the first
+    /// product type VDO — the cable VDO (Linux `VDO_INDEX_CABLE_1`).
+    /// Returns `None` when the objects are not a well-formed cable-plug
+    /// identity.
+    pub(crate) fn decode_plug(objs: &[u32], pd_revision: u16) -> Option<PlugIdentity> {
+        const CABLE_VDO_1: usize = 3;
         let header = IdHeaderVdo::decode(*objs.first()?);
-        match header.ufp_product_type {
-            CABLE_PLUG_TYPE_PASSIVE_CABLE => Some(PlugIdentity {
-                header,
-                kind: CableKind::Passive,
-                passive: Some(PassiveCableVdo::decode(*objs.get(1)?)),
-                active: None,
-            }),
-            CABLE_PLUG_TYPE_ACTIVE_CABLE => Some(PlugIdentity {
-                header,
-                kind: CableKind::Active,
-                passive: None,
-                active: Some(ActiveCableVdo1::decode(*objs.get(1)?)),
-            }),
-            CABLE_PLUG_TYPE_VPD => Some(PlugIdentity {
-                header,
-                kind: CableKind::Vpd,
-                passive: None,
-                active: None,
-            }),
-            _ => None,
+        let mut vdos = [0u32; 5];
+        for (slot, v) in vdos.iter_mut().zip(objs) {
+            *slot = *v;
         }
+        let (kind, passive, active) = match header.ufp_product_type {
+            CABLE_PLUG_TYPE_PASSIVE_CABLE => (
+                CableKind::Passive,
+                Some(PassiveCableVdo::decode(*objs.get(CABLE_VDO_1)?)),
+                None,
+            ),
+            CABLE_PLUG_TYPE_ACTIVE_CABLE => (
+                CableKind::Active,
+                None,
+                Some(ActiveCableVdo1::decode(*objs.get(CABLE_VDO_1)?)),
+            ),
+            CABLE_PLUG_TYPE_VPD => (CableKind::Vpd, None, None),
+            _ => return None,
+        };
+        Some(PlugIdentity {
+            header,
+            kind,
+            passive,
+            active,
+            vdos,
+            pd_revision,
+        })
     }
 
     /// Drive one discovery step. Returns the step outcome; the
@@ -411,8 +426,8 @@ impl CableDiscoveryPort {
                         self.report_epr(true, false);
                         Ok(CableStep::Failed)
                     }
-                    AwaitOutcome::Ack(objs) => {
-                        let Some(near) = Self::decode_plug(&objs) else {
+                    AwaitOutcome::Ack(objs, rev) => {
+                        let Some(near) = Self::decode_plug(&objs, rev) else {
                             *state = CableState::Failed;
                             self.report_epr(true, false);
                             return Ok(CableStep::Failed);
@@ -478,8 +493,8 @@ impl CableDiscoveryPort {
                         self.report_epr(true, Self::near_epr_capable(&identity));
                         Ok(CableStep::Done(identity))
                     }
-                    AwaitOutcome::Ack(objs) => {
-                        let Some(far) = Self::decode_plug(&objs) else {
+                    AwaitOutcome::Ack(objs, rev) => {
+                        let Some(far) = Self::decode_plug(&objs, rev) else {
                             *state = CableState::Failed;
                             self.report_epr(true, false);
                             return Ok(CableStep::Failed);
@@ -529,10 +544,10 @@ impl CableDiscoveryPort {
         if got_target != target {
             return Ok(AwaitOutcome::StillWaiting { polls });
         }
-        let Some((_h, mut objs)) = narf_usbpd::message::decode_message(&bytes) else {
+        let Some((hdr, mut objs)) = narf_usbpd::message::decode_message(&bytes) else {
             return Ok(AwaitOutcome::StillWaiting { polls });
         };
-        if _h.msg_type != DataMsg::VendorDefined as u8 || objs.is_empty() {
+        if hdr.msg_type != DataMsg::VendorDefined as u8 || objs.is_empty() {
             return Ok(AwaitOutcome::StillWaiting { polls });
         }
         let vh = VdmHeader::decode(objs[0]);
@@ -550,7 +565,15 @@ impl CableDiscoveryPort {
             // Header with product type 7, which matches no cable
             // plug type, so decode_plug returns None and every
             // ACK walk lands Failed.
-            CommandType::Ack => Ok(AwaitOutcome::Ack(objs.split_off(1))),
+            CommandType::Ack => {
+                // svdm_consume_identity_sop_prime: PD 3.0 → 3.0, else 2.0.
+                let rev = if hdr.spec_rev == SpecRev::R3_0 {
+                    0x0300
+                } else {
+                    0x0200
+                };
+                Ok(AwaitOutcome::Ack(objs.split_off(1), rev))
+            }
             CommandType::Nak => Ok(AwaitOutcome::Nak),
             // Busy: keep waiting; the plug will answer or we time out.
             _ => Ok(AwaitOutcome::StillWaiting { polls }),
@@ -560,10 +583,13 @@ impl CableDiscoveryPort {
 
 /// Outcome of one [`CableDiscoveryPort::await_ack`] poll.
 enum AwaitOutcome {
-    StillWaiting { polls: u32 },
+    StillWaiting {
+        polls: u32,
+    },
     Timeout,
     Nak,
-    Ack(Vec<u32>),
+    /// The objects after the VDM header, and the plug's PD revision.
+    Ack(Vec<u32>, u16),
 }
 
 pub static CABLE_DISCOVERY_PORTS: IrqSafeSpinLock<Vec<Arc<CableDiscoveryPort>>> =
@@ -600,8 +626,15 @@ pub fn __test_reset() {
 /// Spawn an async task that drives one cable-discovery port to a
 /// terminal state and keeps it fresh across detach + re-attach.
 /// Cadence mirrors the DP discovery task: 25 ms while awaiting,
-/// yield on advance, 100 ms once settled.
-pub fn spawn_discovery_task(p: Arc<CableDiscoveryPort>, label: String) {
+/// yield on advance, 100 ms once settled. An identified cable is
+/// registered on the connector's Type-C port with its SOP' plug
+/// (`svdm_consume_identity_sop_prime`); detach removes it
+/// (`crate::typec_devices::tcpm_sync_class`).
+pub fn spawn_discovery_task(
+    p: Arc<CableDiscoveryPort>,
+    label: String,
+    typec: Arc<narf_drivers_extcon::typec::TypecConnector>,
+) {
     use core::fmt::Write as _;
     use narf_time::{Deadline, SleepUntil};
     narf_scheduler::spawn(async move {
@@ -609,13 +642,16 @@ pub fn spawn_discovery_task(p: Arc<CableDiscoveryPort>, label: String) {
         loop {
             match p.step(&cap) {
                 Ok(CableStep::Done(id)) => {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "  cable: {} identity: {:?} far: {}",
-                        label,
-                        id.near.kind,
-                        id.far.is_some()
-                    );
+                    if !typec.has_cable() && p.port.contract_live() {
+                        let _ = writeln!(
+                            narf_console::Writer,
+                            "  cable: {} identity: {:?} far: {}",
+                            label,
+                            id.near.kind,
+                            id.far.is_some()
+                        );
+                        crate::typec_devices::tcpm_register_cable(&typec, &id);
+                    }
                     SleepUntil::new(Deadline::after_ms(100).as_instant()).await;
                 }
                 Ok(CableStep::NotPresent) => {
@@ -858,7 +894,8 @@ pub(crate) mod tests {
             vbus_current: 2,     // 5 A
             usb_ss_signaling: 2, // Gen2
         };
-        alloc::vec![id.encode(), vdo.encode()]
+        // ID Header, Cert Stat, Product, cable VDO.
+        alloc::vec![id.encode(), 0, 0, vdo.encode()]
     }
 
     /// Discover Identity ACK objects for an active cable fixture
@@ -895,7 +932,8 @@ pub(crate) mod tests {
             sop_double_prime_supported: true,
             usb_ss_signaling: 3, // Gen3
         };
-        alloc::vec![id.encode(), vdo.encode()]
+        // ID Header, Cert Stat, Product, cable VDO.
+        alloc::vec![id.encode(), 0, 0, vdo.encode()]
     }
 
     /// Wrap ACK objects in a structured Discover Identity ACK VDM

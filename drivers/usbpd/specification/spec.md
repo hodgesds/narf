@@ -86,7 +86,9 @@ exists to avoid competing with firmware for the same controller.
   SOP'' for an active near plug reporting SOP'' support, with terminal states
   Done / NotPresent / Failed / Unsupported. Ports are registered in
   `CABLE_DISCOVERY_PORTS`; `cable_identity()` exposes the decoded
-  `CableIdentity` (near plug plus far plug when obtained) and detach clears
+  `CableIdentity` (near plug plus far plug when obtained; each plug keeps
+  the ACK's VDOs — ID Header, Cert Stat, Product, cable VDOs, the cable VDO
+  read from the fourth object — and its PD revision) and detach clears
   it. Terminal outcomes are also reported to the EPR entry hook
   (`SourcePort::set_cable_epr_capability`): Done reports the near plug's
   EPR capability, NotPresent / Failed / Unsupported report not-capable,
@@ -108,8 +110,23 @@ exists to avoid competing with firmware for the same controller.
 - `fwnode_acpi::install` serves ACPI firmware nodes to
   `narf_drivers_extcon::fwnode`: `_DSD` device properties, child `Device`
   objects, references to devices, `_STA` availability; `_DSD` data subnodes
-  (and so ACPI graphs) are not parsed. The `usb-role-class` initcall installs
-  it and creates `/sys/class/usb_role` ahead of the port drivers.
+  (and so ACPI graphs) are not parsed. The `typec-usb-role-class` initcall
+  installs it and creates `/sys/class/typec` and `/sys/class/usb_role` ahead
+  of the port drivers.
+- Type-C class devices (`typec_devices`): a UCSI connector registers its
+  port with the `TypecCapability` `ucsi_register_port` builds from
+  GET_CAPABILITY and GET_CONNECTOR_CAPABILITY, then follows each published
+  state as `ucsi_handle_connector_change` does: partner on connect
+  (accessory from the partner type, PD from the power mode, the UCSI 2.1
+  partner PD revision), cable from GET_CABLE_PROPERTY with its SOP' plug
+  when the PPM reports cable and alternate-mode details, SOP and SOP'
+  alternate-mode counts, power operation mode; disconnect removes cable
+  then partner, an unavailable PPM changes nothing. A TCPC port registers
+  with `tcpm_register_port`'s capability (DRP/DRD, Type-C 1.2, PD 3.0,
+  orientation aware) and its `dr_set`; attach registers the partner
+  (accessory from CC), the power operation mode follows Rp and the
+  contract, VCONN follows the engine that owns the attach, an identified
+  SOP' cable registers with its plug, and detach removes cable and partner.
 
 ## 4. Invariants
 
