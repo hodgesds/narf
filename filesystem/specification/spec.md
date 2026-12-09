@@ -2609,9 +2609,8 @@ values.
 Each PCI parent also carries the files `pciutils` reads for `lspci -k` and
 `lspci -v`: `modalias` (the `pci:v…d…sv…sd…bc…sc…i…` string, the same
 value the `uevent` attribute's `MODALIAS=` key carries), `irq` (the
-interrupt-line byte as a decimal number — the INTx value firmware
-assigned; MSI/MSI-X first vectors have no central record and are not
-guessed), and `resource` (seven `start end flags` lines: six BARs plus
+first MSI vector while MSI is enabled, else the interrupt-line byte as a
+decimal number), and `resource` (seven `start end flags` lines: six BARs plus
 the expansion ROM, Linux `resource_show` format). BARs are sized once,
 at first populate, with the bus crate's sizing ritual; an unimplemented,
 unprogrammed, or unsizable BAR prints as all zeros, as Linux prints an
@@ -2639,6 +2638,35 @@ Crates above this one extend each function's node through
 runs the hooks per function, and a hook installed later runs once for every
 function already published. `power/` installs the runtime-PM group this way
 (power §3.5: `runtime_status`, `control`, `autosuspend_delay_ms`, …).
+The rest of Linux's per-function files come from `sysfs/pci_dev.rs`, each
+formatted from `bus/` §3.20 state and visible under Linux's rule:
+`revision`, `local_cpus` / `local_cpulist` (the online mask, as for a
+device without a NUMA node), `boot_vga` (VGA class), the four link files
+(PCI Express), `secondary_bus_number` / `subordinate_bus_number` (bridges),
+`msi_irqs/<irq>` (`msi` / `msix`, present while vectors exist, kept current
+by an `irq_desc` hook), `label` / `acpi_index` (ACPI `_DSM` device name)
+or `label` / `index` (SMBIOS type 41), the `iommu_group` link, `enable`,
+`reset` / `reset_method` (when a method exists), `remove` (0220), `rescan`,
+`driver_override`, `rom` and `resource<N>` / `resource<N>_wc` (0600 binary
+files) and the `aer_dev_*` / `aer_rootport_total_*` counters. Write-only
+files refuse reads. `pub mod sysfs::bin_ops` gives a binary attribute
+fallible `read`, `write` and a per-mapping `mmap` window
+(`sysfs_kf_bin_{read,write,mmap}` clamping: reads end at the size, writes at
+or past it are `-EFBIG`, a mapping must fit the window's pages). A memory
+BAR maps uncached or, for `_wc`, write-combined, and is refused (`-EINVAL`)
+while a driver is bound, as `CONFIG_IO_STRICT_DEVMEM` refuses busy regions;
+its `read` / `write` are `-EIO`; an I/O BAR is 1-, 2- or 4-byte port access
+on x86 (`-ENXIO` without port I/O). `sysfs/pci_bus.rs` publishes
+`/sys/bus/pci/{rescan,drivers_probe}`, `/sys/bus/pci/slots/<name>/`,
+`/sys/bus/pci/drivers/<drv>/{bind,unbind,new_id,remove_id}` for every
+registered driver and `/sys/kernel/iommu_groups/<n>/{devices/,type,
+reserved_regions}` (the directory is empty while no IOMMU translates), and
+follows the bus crate's events: a rescanned function is populated and
+announced (`add`), a removed one announced (`remove`) and unpublished with
+its links, and bind / unbind update the `driver` links. The ACPI owner
+(`power/`) installs `sysfs::pci_dev::firmware_attrs` as a PCI function hook
+once ACPI companions resolve, which republishes the companion-dependent
+files. `firmware_node` is not published: NARF has no ACPI device kobjects.
 `/sys/module/<name>/` is the module kset (kernel/params.c), shared by
 built-in parameters and loadable modules:
 

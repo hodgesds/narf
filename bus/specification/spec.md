@@ -1126,6 +1126,65 @@ MPIDR in `mpidr_aff` packing, `arch_match_cpu_phys_id`), `compact_hwid`
 (`parse_dt_topology`'s `cpu-map` order and validation). `FdtBuilder` writes
 small v17 blobs for fixtures.
 
+### 3.20 PCI state behind the sysfs PCI files
+
+```rust
+pub enum PciOpError { Invalid, NoDevice, Busy, NoMemory, Exists, Io, NotSupported /* ENOTTY */, Permission }
+pub fn pci_name(PcieAddr) -> String;  pub fn find_pci_device(name: &str) -> Option<BusDevice>;
+// pci_events: add / remove / bind / unbind / driver-set changes, emitted with no bus lock held.
+pub enum pci_events::PciEvent { Added(BusDevice), Removed(BusDevice), Bound(BusDevice, &'static str),
+                                Unbound(BusDevice, &'static str), DriversChanged }
+pub fn pci_events::set_hook(fn(&PciEvent));
+// pci_link: pci_speed_string, LNKCAP/LNKCAP2/LNKSTA decoding.
+pub fn pci_link::{max_link_speed, current_link_speed}(&BusDevice) -> Option<&'static str>;
+pub fn pci_link::{max_link_width, current_link_width}(&BusDevice) -> Option<u32>;
+pub fn pci_link::bus_speeds(bridge: &BusDevice) -> (u8, u8);
+// pci_driver_core: device lock, driver_override, dynamic IDs, bind / unbind.
+pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpError>;
+pub fn pci_driver_core::{driver_override_show, set_driver_override}(..);
+pub fn pci_driver_core::{new_id, remove_id, bind, unbind, drivers_probe}(..) -> Result<(), PciOpError>;
+pub fn pci_driver_core::{driver_names, bound_driver, can_unbind}(..);
+pub fn pci_enable::{enable_count, enable_store}(..);          // enable_cnt
+pub fn pci_reset::{reset_supported_at_add, reset_method_show, reset_method_store, reset_function, reset_store}(..);
+pub fn pci_reset::set_acpi_reset_hook(fn(&BusDevice, probe: bool) -> Result<(), PciOpError>);
+pub fn pci_reset::register_reset_hooks(driver: &'static str, prepare: fn(BusDevice), done: fn(BusDevice));
+pub fn pci_remove::{remove, rescan_all, rescan_device_bus}(&Cap<BusRegistryCap, Grant>, ..);
+pub fn pci_resources::{record, resources, find_resource}(..);  // sized BARs + ROM, recorded once
+pub fn pci_resource_io::resource_io(start, end, offset, buf, write) -> Result<usize, ResourceIoError>;
+pub fn pci_rom::{rom_size, rom_enabled, rom_write, rom_read}(..);
+pub fn pcie_aer_stats::{has_aer, is_rootport, dev_correctable, dev_fatal, dev_nonfatal, rootport_totals}(..);
+pub fn iommu_group::{groups_active, group_id, groups, type_show, type_store, reserved_regions}(..);
+pub fn vgaarb::{is_vga, default_device, boot_vga, set_firmware_framebuffer, set_integrated_gpu_hook}(..);
+pub fn pci_slot::slots() -> Vec<PciSlot>;                      // address / max / cur bus speed
+pub fn pci_firmware::set_acpi_name_hook(fn(&BusDevice) -> Option<AcpiName>);
+```
+
+This is the state Linux keeps in `struct pci_dev` for its sysfs files;
+`filesystem/` §3.9 formats it. `enable_cnt` counts a driver's decode
+enable (`pci::set_command`), sysfs `enable` writes and one reference per
+enabled function below a bridge. `driver_override` alone decides a match
+when set; otherwise dynamic IDs (`new_id`) and then the static table match.
+`bind`, `unbind`, `drivers_probe`, `remove`, `rescan` and the device lock
+follow `drivers/base/bus.c`, `drivers/base/dd.c` and `drivers/pci/remove.c`
+/ `probe.c`, with one difference: a driver bound without a remove path (no
+`register_remove` hook and not a loadable module) keeps its device, so
+`unbind`, `remove` of its subtree and a reset without its
+`register_reset_hooks` answer `-EBUSY`. Rescan re-walks the ECAM host
+windows boot enumeration recorded (VMD domains excluded), adds only new
+functions, assigns their unprogrammed BARs, runs `pm_init`, adds them to an
+IOMMU group and the VGA arbiter, emits `Added` and attaches a driver.
+`reset_function` takes the upstream bridge's and the function's device
+locks, runs the driver's prepare hook, saves the header and PCIe control
+registers and MSI / MSI-X state, tries the enabled methods in order
+(`device_specific` and `cxl_bus` are never available) and restores.
+IOMMU groups exist only while the IOMMU translates per domain
+(`IommuMode::PerDomain`); they follow `pci_device_group` (DMA alias to the
+root, ACS-isolated paths, multifunction peers) without ACS quirks or DMA
+alias masks. The VGA default follows `vga_is_boot_device` on the decode
+state recorded at enumeration, matching the firmware framebuffer against
+the recorded BARs (x86 only). AER counters are incremented where the
+existing AER service decodes errors.
+
 ## 4. Invariants & safety properties
 
 - The device registry is read-mostly and uses RCU for lookups.
