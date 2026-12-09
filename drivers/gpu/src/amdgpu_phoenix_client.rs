@@ -361,6 +361,9 @@ pub(crate) async fn register(
     let card = ensure_card().ok_or(Error::NoDevice)?;
     submit::Navi31Submitter::bind_card(&mut engine, card)?;
     crate::amdgpu_gem::register_vram_heap(card, heap.clone());
+    // Evictions see every buffer of the card, framebuffer-only ones
+    // included, as TTM's LRU does.
+    crate::amdgpu_gem::set_lru_eviction(card, true);
     // gmc_v11_0: Phoenix is not is_app_apu; its page tables are placed in
     // CPU-visible framebuffer memory with MC-to-PA translation and HDP flush.
     crate::amdgpu_vm::register_table_heap(
