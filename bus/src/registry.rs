@@ -113,6 +113,19 @@ pub fn append_devices(extra: Vec<BusDevice>) {
     }
 }
 
+/// Remove the function at `addr` from the registry (`pci_destroy_dev`).
+/// Returns whether a record was removed. The caller has released its
+/// driver first (`crate::pci_remove`).
+pub fn remove_device(addr: BusAddr) -> bool {
+    let mut g = REGISTRY.lock();
+    let Some(list) = g.as_mut() else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|d| d.addr != addr);
+    list.len() != before
+}
+
 /// Boot-time initialisation. Calls into the arch-appropriate enumerate
 /// routine and installs its result. Safe to call multiple times — the
 /// most recent call wins. Returns the number of devices discovered.

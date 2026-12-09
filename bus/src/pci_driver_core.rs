@@ -526,3 +526,7 @@ pub fn unbind(
 pub(crate) fn forget(addr: BusAddr) {
     OVERRIDES.lock().retain(|(a, _)| *a != addr);
 }
+
+#[cfg(feature = "kernel-test")]
+#[path = "pci_sysfs_tests.rs"]
+mod sysfs_tests;

@@ -318,6 +318,14 @@ unsafe fn walk_fdt(base: *const u8, hdr: FdtHeader, out: &mut Vec<BusDevice>) {
                             // 1 MiB per bus per ECAM convention.
                             let n_buses =
                                 (ecam_size / 0x10_0000).min(crate::pcie::MAX_BUSES as u64) as u16;
+                            if n_buses > 0 {
+                                crate::pci_remove::record_host_window(
+                                    PhysAddr::new(ecam_base),
+                                    0,
+                                    0,
+                                    (n_buses - 1) as u8,
+                                );
+                            }
                             // SAFETY: DTB asserts the ECAM region is
                             // mapped Device memory by the firmware /
                             // boot stub for low-4-GiB addresses; the
