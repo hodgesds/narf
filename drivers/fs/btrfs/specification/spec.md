@@ -100,8 +100,15 @@ releasing the operation mutex. Mutators hold the mutex from their first tree
 read to staging, and the commit they may force is inside that span, so it can
 be held for hundreds of milliseconds.
 
+A readdir position (`DirOps::readdir_async`) is the `DIR_INDEX` key offset,
+as in `btrfs_real_readdir`: the walk seeks to `(ino, DIR_INDEX, pos)`, an
+entry's `next` is its index + 1, and the last entry's is `INT_MAX`
+(`LLONG_MAX` once indexes reach `INT_MAX`). An unlink removes only its own
+index, so positions survive any change between two reads.
+
 No read-side operation takes the operation mutex: `read`, `lookup_async`,
-`lookup_dir_async`, `stat_async`, `statx_async`, `enumerate_async` and the xattr
+`lookup_dir_async`, `stat_async`, `statx_async`, `enumerate_async`,
+`readdir_async` and the xattr
 reads never wait for a mutator or a commit, as no Linux reader waits for a
 transaction. Each namespace operation stages atomically and a read takes the
 inode and its extents from one root, so it observes an operation whole or not

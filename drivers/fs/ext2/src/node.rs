@@ -41,11 +41,11 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::{
     DirEntry as VfsDirEntry, DirOps, FileFolio, FileMapping, FileOps, FileType, FsError, FsFuture,
-    FsIoctlReply, Mode, Stat, PAGE_SIZE,
+    FsIoctlReply, Mode, ReaddirEntry, Stat, DIR_POS_FIRST, PAGE_SIZE,
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::dir::{for_each_entry, ftype};
+use super::dir::{for_each_entry, ftype, parse_entry};
 use super::inode::{Inode, S_IFMT};
 use super::volume::Ext2Volume;
 
@@ -733,6 +733,50 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         result
     }
 
+    /// Walk `inode`'s directory records from byte offset `from`, calling
+    /// `f(name, ino, file_type, next)` for each live entry, `next` being the
+    /// byte offset of the record after it. Stops when `f` returns `false`.
+    ///
+    /// A `from` that is no longer a record boundary — the record that started
+    /// there was unlinked and merged into its predecessor — resumes at the
+    /// first boundary after it: the block is walked from its start, as Linux
+    /// `ext2_readdir` revalidates a stale offset (`ext2_validate_entry`) and
+    /// `ext4_readdir` does after an `i_version` change.
+    async fn walk_dir_from<F: FnMut(&str, u32, u8, u64) -> bool>(
+        &self,
+        inode: &Inode,
+        from: u64,
+        mut f: F,
+    ) -> Result<(), FsError> {
+        let size = inode.size;
+        let block_size = self.volume.block_size() as u64;
+        let mut block_start = from - from % block_size;
+        while block_start < size {
+            let logical = block_start / block_size;
+            let valid = core::cmp::min(block_size, size - block_start) as usize;
+            let physical = self.volume.map_block(inode, logical).await?;
+            if physical != 0 {
+                let block = self.volume.read_block_view(physical).await?;
+                let buf = &block[..valid];
+                let mut off = 0usize;
+                while let Some(entry) = parse_entry(buf, off) {
+                    let here = block_start + off as u64;
+                    let next = here + entry.rec_len as u64;
+                    if here >= from && entry.inode != 0 && entry.name_len > 0 {
+                        if let Ok(name) = core::str::from_utf8(entry.name) {
+                            if !f(name, entry.inode, entry.file_type, next) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    off += entry.rec_len as usize;
+                }
+            }
+            block_start += block_size;
+        }
+        Ok(())
+    }
+
     /// Walk `inode`'s directory bytes calling `f` for each entry.
     /// Stops when `f` returns `false`.
     async fn walk_dir<F: FnMut(&str, u32, u8) -> bool>(
@@ -1386,6 +1430,51 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
             .await?;
             for (index, ino) in unknown_types {
                 out[index].1 = Self::inode_file_type(&self.volume.read_inode(ino).await?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// `ext2_readdir` (and `ext4_readdir` for a directory read linearly): an
+    /// entry's position is the byte offset of its record and its `next` the
+    /// offset of the record after it (`ctx->pos += rec_len`). An unlink folds
+    /// the record into the one before it and a create fills free space in
+    /// place, so the records not touched keep their offsets across both.
+    /// `DIR_POS_FIRST` reads from byte 0, where the on-disk `.` and `..`
+    /// (which the VFS passes over) lead the listing.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        Box::pin(async move {
+            let inode = self.load_inode().await?;
+            let from = if pos <= DIR_POS_FIRST { 0 } else { pos };
+            let mut out: Vec<ReaddirEntry> = Vec::new();
+            if max == 0 {
+                return Ok(out);
+            }
+            let mut unknown_types = Vec::new();
+            self.walk_dir_from(&inode, from, |name, ino, ft, next| {
+                let file_type = match ft {
+                    ftype::DIR => FileType::Dir,
+                    ftype::SYMLINK => FileType::Symlink,
+                    ftype::SOCK => FileType::Socket,
+                    ftype::REGULAR => FileType::File,
+                    // Without the filetype feature the record carries only
+                    // the inode number and name length.
+                    ftype::UNKNOWN => {
+                        unknown_types.push((out.len(), ino));
+                        FileType::File
+                    }
+                    _ => FileType::File,
+                };
+                out.push(ReaddirEntry {
+                    name: String::from(name),
+                    file_type,
+                    next,
+                });
+                out.len() < max
+            })
+            .await?;
+            for (index, ino) in unknown_types {
+                out[index].file_type = Self::inode_file_type(&self.volume.read_inode(ino).await?);
             }
             Ok(out)
         })

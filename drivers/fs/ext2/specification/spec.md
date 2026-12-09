@@ -84,8 +84,13 @@ A device without `BlockFeature::Discard` fails the ioctl with
   volumes for this crate and the syscall layer.
 - `Ext2Node<B: BlockDevice>`: Inode-backed node providing `read`,
   `write`, `truncate`, persistent `set_perms`/`set_owners`, directory
-  metadata mutation, `lookup_async`, `lookup_dir_async`, and
-  `enumerate_async`.
+  metadata mutation, `lookup_async`, `lookup_dir_async`,
+  `enumerate_async` and `readdir_async`. A readdir position is the byte
+  offset of a record and an entry's `next` the offset of the record after it
+  (`ext2_readdir`); a position whose record was unlinked (folded into the
+  one before it) resumes at the next record boundary of its block, as
+  `ext2_validate_entry` revalidates it. HTREE directories are read the same
+  linear way, not in hash order with hash cookies (`ext4_dx_readdir`).
 - The per-volume DMA scratch pool is a bounded async resource. Exhaustion
   registers the filesystem task's waker; returning a buffer wakes one waiter.
   Dropping a waiting future removes its own registration.

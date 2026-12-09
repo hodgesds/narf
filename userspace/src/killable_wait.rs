@@ -36,14 +36,13 @@
 //! this module takes an owned, `'static` future.
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
-use narf_filesystem::{DirOps, FileOps, FileType, FsError, ReadOptions};
+use narf_filesystem::{DirOps, FileOps, FsError, ReadOptions};
 
 /// An operation that owns everything it borrows from.
 pub(crate) type OwnedWait<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -523,17 +522,16 @@ pub(crate) fn write(ops: &Arc<dyn FileOps>, offset: u64, payload: &mut Vec<u8>) 
     }))
 }
 
-/// `getdents64` batch — `iterate_dir`'s `down_read_killable(&inode->i_rwsem)`.
+/// `getdents64` batch from directory position `pos` — `iterate_dir`'s
+/// `down_read_killable(&inode->i_rwsem)` around `->iterate_shared`.
 #[track_caller]
-pub(crate) fn enumerate(
+pub(crate) fn readdir(
     dir: &Arc<dyn DirOps>,
-    cursor: usize,
+    pos: u64,
     max: usize,
-) -> Waited<Vec<(String, FileType)>> {
+) -> Waited<Vec<narf_filesystem::ReaddirEntry>> {
     let dir = dir.clone();
-    wait(Box::pin(
-        async move { dir.enumerate_async(cursor, max).await },
-    ))
+    wait(Box::pin(async move { dir.readdir_async(pos, max).await }))
 }
 
 /// A durability wait — `fsync`/`fdatasync` (`ops.fsync`), `syncfs`

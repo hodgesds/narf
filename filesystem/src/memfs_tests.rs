@@ -2348,3 +2348,79 @@ kernel_test_in!(
     "filesystem/memfs",
     smoke_memfs_large_dir_enumerate_walks_all
 );
+
+/// tmpfs readdir positions are Linux's `simple_offset`: each name holds the
+/// offset it was given when linked, newest first, `S32_MAX` the end.
+///
+/// * An unlink frees only its own offset: resuming at an entry's `next`
+///   after names before it were unlinked returns exactly the later names.
+/// * A rename to a new name takes a new offset (`simple_offset_add` on the
+///   negative target), so it lists first; a rename over an existing name
+///   takes that name's offset (`simple_offset_rename`), and an exchange
+///   keeps both (`simple_offset_rename_exchange`).
+fn smoke_memfs_readdir_offsets_follow_simple_offset() -> TestResult {
+    const RENAME_EXCHANGE: u32 = 1 << 1;
+    let fs = MemFs::new("readdir-offsets");
+    let root = fs.root();
+    for name in ["a", "b", "c", "d", "e", "f"] {
+        if !matches!(poll_once(root.create(name)), Some(Ok(_))) {
+            return TestResult::Fail("create failed");
+        }
+    }
+    let listing = |pos: u64| -> Option<alloc::vec::Vec<(alloc::string::String, u64)>> {
+        match poll_once(root.readdir_async(pos, 64)) {
+            Some(Ok(entries)) => Some(entries.into_iter().map(|e| (e.name, e.next)).collect()),
+            _ => None,
+        }
+    };
+    let Some(all) = listing(crate::DIR_POS_FIRST) else {
+        return TestResult::Fail("readdir_async failed");
+    };
+    let names: alloc::vec::Vec<&str> = all.iter().map(|(n, _)| n.as_str()).collect();
+    if names != ["f", "e", "d", "c", "b", "a"] {
+        return TestResult::Fail("tmpfs did not list newest first");
+    }
+    if all.last().map(|(_, next)| *next) != Some(i32::MAX as u64) {
+        return TestResult::Fail("the last entry's next is not S32_MAX");
+    }
+    // telldir after "e" (its next), unlink "f" and "d", seekdir back.
+    for name in ["f", "d"] {
+        if !matches!(poll_once(root.unlink(name)), Some(Ok(()))) {
+            return TestResult::Fail("unlink failed");
+        }
+    }
+    let Some(resumed) = listing(all[1].1) else {
+        return TestResult::Fail("readdir_async at a telldir position failed");
+    };
+    let names: alloc::vec::Vec<&str> = resumed.iter().map(|(n, _)| n.as_str()).collect();
+    if names != ["c", "b", "a"] {
+        return TestResult::Fail("resuming after unlinks did not list exactly the later names");
+    }
+    // "a" -> "g" (new name): a new, highest offset, listed first.
+    if !matches!(poll_once(root.rename("a", "g")), Some(Ok(()))) {
+        return TestResult::Fail("rename to a new name failed");
+    }
+    // "b" -> "e" (over an existing name): takes the slot of "e".
+    if !matches!(poll_once(root.rename("b", "e")), Some(Ok(()))) {
+        return TestResult::Fail("rename over a name failed");
+    }
+    // Exchange "c" and "g": each name keeps its offset.
+    if !matches!(
+        poll_once(root.rename_to("c", &*root, "g", RENAME_EXCHANGE)),
+        Some(Ok(()))
+    ) {
+        return TestResult::Fail("RENAME_EXCHANGE failed");
+    }
+    let Some(after) = listing(crate::DIR_POS_FIRST) else {
+        return TestResult::Fail("readdir_async failed");
+    };
+    let names: alloc::vec::Vec<&str> = after.iter().map(|(n, _)| n.as_str()).collect();
+    if names != ["g", "e", "c"] {
+        return TestResult::Fail("rename and exchange did not keep simple_offset's positions");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/memfs/readdir",
+    smoke_memfs_readdir_offsets_follow_simple_offset
+);

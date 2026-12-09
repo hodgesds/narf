@@ -1304,6 +1304,68 @@ pub struct DirEntry {
     pub file_type: FileType,
 }
 
+// ── Directory positions (Linux `dir_context::pos`, `d_off`) ────────
+
+/// Position of `.`: `dir_emit_dots` emits it at 0.
+pub const DIR_POS_DOT: u64 = 0;
+/// Position of `..`: `dir_emit_dots` emits it at 1.
+pub const DIR_POS_DOTDOT: u64 = 1;
+/// The position [`DirOps::readdir_async`] is first called with: the
+/// filesystem's first entry. `dir_emit_dots` leaves `ctx->pos` here.
+pub const DIR_POS_FIRST: u64 = 2;
+/// The largest directory position: `loff_t` is signed, `lseek` refuses a
+/// negative offset and `getdents` reports `d_off` as one (Linux `LLONG_MAX`).
+pub const DIR_POS_MAX: u64 = i64::MAX as u64;
+
+/// One entry of a positioned directory read — what a Linux filesystem's
+/// `->iterate_shared` passes `dir_emit`, plus where the listing resumes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaddirEntry {
+    pub name: String,
+    pub file_type: FileType,
+    /// The position that continues the listing after this entry: the
+    /// `ctx->pos` the filesystem leaves once it has emitted it, which
+    /// `getdents` reports as the entry's `d_off` and stores in the file
+    /// position. Resuming at it returns the entries that follow, whatever
+    /// was added to or removed from the directory in between.
+    pub next: u64,
+}
+
+/// [`DirOps::readdir_async`] for a directory that has no stable per-entry
+/// positions: the `n`-th entry of [`DirOps::enumerate_async`] (or the
+/// synchronous [`DirOps::enumerate`] when the async side answers
+/// `Unsupported`) sits at `DIR_POS_FIRST + n`.
+///
+/// Correct for a directory whose entry set cannot change (a read-only
+/// filesystem) and for synthetic ones listed from a fixed table; a mutable
+/// directory needs its own positions — removing an entry the listing has
+/// passed shifts every later ordinal down by one, and the next read skips
+/// an entry.
+pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(
+    dir: &D,
+    pos: u64,
+    max: usize,
+) -> Result<Vec<ReaddirEntry>, FsError> {
+    let first = pos.max(DIR_POS_FIRST);
+    if first >= DIR_POS_MAX {
+        return Ok(Vec::new());
+    }
+    let ordinal = usize::try_from(first - DIR_POS_FIRST).unwrap_or(usize::MAX);
+    let entries = match dir.enumerate_async(ordinal, max).await {
+        Err(FsError::Unsupported) => dir.enumerate(ordinal, max),
+        other => other?,
+    };
+    Ok(entries
+        .into_iter()
+        .zip(first + 1..)
+        .map(|((name, file_type), next)| ReaddirEntry {
+            name,
+            file_type,
+            next: next.min(DIR_POS_MAX),
+        })
+        .collect())
+}
+
 // ── FileOps / DirOps ───────────────────────────────────────────────
 
 /// Driver-owned completion primitive exposed through a DRM `sync_file`.
@@ -2759,6 +2821,38 @@ pub trait DirOps: Send + Sync {
     ) -> FsFuture<'a, alloc::vec::Vec<(alloc::string::String, FileType)>> {
         let entries = self.enumerate(cursor, max);
         Box::pin(async move { Ok(entries) })
+    }
+
+    /// Linux `->iterate_shared`: up to `max` entries starting at directory
+    /// position `pos`, each with the position that resumes after it
+    /// ([`ReaddirEntry::next`]). `getdents` drives this.
+    ///
+    /// Positions are the filesystem's own cookies, opaque to the caller,
+    /// and must satisfy:
+    ///
+    /// - The VFS emits `.` and `..` at [`DIR_POS_DOT`] and
+    ///   [`DIR_POS_DOTDOT`] and calls this with `pos >= DIR_POS_FIRST`;
+    ///   [`DIR_POS_FIRST`] is the start of the listing. Every `next` is at
+    ///   least [`DIR_POS_FIRST`] and at most [`DIR_POS_MAX`]. A filesystem
+    ///   that stores `.` and `..` (ext2, a FAT subdirectory) may list them;
+    ///   the VFS passes over them.
+    /// - Resuming at an entry's `next` continues with the entries after it.
+    ///   An entry neither added nor removed since the listing started (or
+    ///   was rewound) is returned exactly once across a sequence of reads,
+    ///   each started at the last `next` the previous one returned —
+    ///   whatever else was created, unlinked or renamed in between. A
+    ///   position is therefore NOT an ordinal: it must survive the removal
+    ///   of the entries before it (POSIX `readdir`, Linux btrfs
+    ///   `DIR_INDEX` offsets, tmpfs `simple_offset`, ext2/FAT byte offsets).
+    /// - Fewer than `max` entries means the listing is exhausted.
+    /// - Any position a `next` named stays valid after the entry it followed
+    ///   is removed (`telldir`/`seekdir` round-trip).
+    ///
+    /// The default serves [`readdir_by_ordinal`], which meets this only for a
+    /// directory whose entry set does not change; every mutable filesystem
+    /// overrides it.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<ReaddirEntry>> {
+        Box::pin(readdir_by_ordinal(self, pos, max))
     }
 
     /// This directory's permission bits (low 12 bits of the mode).

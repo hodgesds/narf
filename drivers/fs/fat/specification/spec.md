@@ -136,6 +136,13 @@ flush (QEMU validation of the panic path only).
   returns their count, and that size is published (`generic_perform_write`).
   The head of an empty file is stamped into its entry only after the write
   succeeds, so this is what keeps a failed first write from orphaning it.
+- **Directory positions** (`fat_readdir`): `readdir_async` positions are
+  byte offsets in the directory — an entry at its first slot (the start of
+  its LFN run), its `next` the slot after its short entry. Position 2 is
+  byte 0 (the root's `fake_offset`; a subdirectory's on-disk `.` and `..`
+  come first there); any later position that is not slot-aligned is
+  `NotFound` (ENOENT). Unlink only marks slots deleted and create fills free
+  slots in place, so no entry's position moves while it stays linked.
 - **Atomic Metadata Updates:** Directory entry updates and FAT chain allocations must be ordered to prevent data loss on crash (as much as the format allows).
 - **Concurrency:** Multiple readers allowed; single writer per file/directory (gated by VFS caps).
 

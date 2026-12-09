@@ -198,6 +198,7 @@ mod abi_proc_tests;
 mod abi_procfd_tests;
 mod abi_pty_tests;
 mod abi_readahead_tests;
+mod abi_readdir_tests;
 mod abi_remount_tests;
 mod abi_sched_tests;
 mod abi_signal_tests;

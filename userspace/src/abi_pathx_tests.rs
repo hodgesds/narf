@@ -3876,10 +3876,11 @@ fn smoke_abi_pathx_getdents_pos() -> TestResult {
         if reclen == 0 || pos + reclen > n {
             return Err("getdents d_reclen of the first seed is out of range");
         }
-        // Name starts at offset 18 and is NUL-terminated; the first seed
-        // enumerated is "a" (single byte name).
-        if buf[pos + 18] != b'a' || buf[pos + 19] != 0 {
-            return Err("getdents first seed name should be \"a\\0\"");
+        // Name starts at offset 18 and is NUL-terminated. tmpfs lists the
+        // newest name first (`offset_readdir` from the highest offset), so
+        // the first seed enumerated is "b", the second one linked.
+        if buf[pos + 18] != b'b' || buf[pos + 19] != 0 {
+            return Err("getdents first seed name should be \"b\\0\"");
         }
         // Legacy d_type is the LAST byte of the record — DT_REG (8) for a
         // regular file seed.

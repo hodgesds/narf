@@ -1659,6 +1659,64 @@ nothing. Both readdir surfaces (`getdents64` and the NARF-native
 `listdir`) apply the fallback for an async `Unsupported`, so they
 agree entry for entry.
 
+#### 3.4.1 Directory positions (`getdents64`, `telldir`, `seekdir`)
+
+```rust
+pub const DIR_POS_DOT: u64 = 0;
+pub const DIR_POS_DOTDOT: u64 = 1;
+pub const DIR_POS_FIRST: u64 = 2;
+pub const DIR_POS_MAX: u64 = i64::MAX as u64;
+
+pub struct ReaddirEntry { pub name: String, pub file_type: FileType, pub next: u64 }
+
+pub trait DirOps {
+    // `->iterate_shared` from directory position `pos` (>= DIR_POS_FIRST):
+    // up to `max` entries, each with the position that resumes after it.
+    fn readdir_async(&self, pos: u64, max: usize) -> FsFuture<'_, Vec<ReaddirEntry>>;
+}
+pub async fn readdir_by_ordinal<D: DirOps + ?Sized>(dir: &D, pos: u64, max: usize)
+    -> Result<Vec<ReaddirEntry>, FsError>;
+```
+
+A directory description's file position is Linux's `dir_context::pos`: a
+cookie of the filesystem's own. `getdents64` emits `.` and `..` at
+`DIR_POS_DOT` and `DIR_POS_DOTDOT` (`dir_emit_dots`), calls
+`readdir_async` at the position (at least `DIR_POS_FIRST`), reports every
+record's `next` as its `d_off`, and stores the `next` of the last record it
+copied. A `.` or `..` a filesystem lists itself (ext2, FAT and MINIX
+subdirectories hold them on disk) is passed over. The position is read,
+used and stored under the description's position lock (`fdget_pos`).
+`lseek(SEEK_SET)` to any `d_off` (`seekdir` to a `telldir` value) resumes
+right after the entry that reported it.
+
+Positions are stable across changes to the directory: unlinking a name
+never moves another name's position, so a reader that unlinks what each
+call returns (`rm -r`, `find -delete`) sees every remaining name once.
+
+| Filesystem | Position | Linux |
+| --- | --- | --- |
+| btrfs | `DIR_INDEX` key offset; `next` = index + 1; `INT_MAX` (`LLONG_MAX` past it) after the last | `btrfs_real_readdir` |
+| tmpfs / ramfs (MemFs) | per-name offset in `3..S32_MAX`, given at link time cyclically, newest first; `S32_MAX` is the end; a rename to a new name takes a new offset, over a name that name's, an exchange keeps both | `simple_offset`, `offset_readdir` |
+| ext2 / ext3 / ext4 | byte offset of the record; a stale offset resumes at the next record boundary of its block | `ext2_readdir`, `ext4_readdir` (linear) |
+| FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
+| MINIX | slot offset, rounded up to a slot | `minix_readdir` |
+| procfs root | fixed entries from 2, `self`/`thread-self` at 256/257, process `n` at `258 + n` | `proc_root_readdir`, `proc_pid_readdir` |
+| others | ordinal from `DIR_POS_FIRST` (`readdir_by_ordinal`, the default) | `dcache_readdir` cursor |
+
+Positions at or above `DIR_POS_MAX - 2^16` belong to the VFS: after the
+filesystem's last entry `getdents64` lists the child mounts the filesystem
+does not itself list there (a mount over a listed name only gives that
+entry the mount's type). A filesystem's own positions stay below that range.
+The NARF-native `listdir` keeps an ordinal cursor (`enumerate_async`).
+
+Known differences: ext4 HTREE directories are read linearly by byte offset,
+not in hash order with hash cookies (`ext4_dx_readdir`), so an entry a leaf
+split moves while a listing is in progress can be skipped or repeated;
+btrfs computes a directory's next index from the tree (one past the
+highest), not from a monotonic in-memory `index_cnt`; directories with the
+ordinal default (overlayfs merged directories, FUSE, 9p, sysfs, devpts,
+cgroupfs) shift positions when an entry before the reader's is removed.
+
 ### 3.5 Mount
 
 ```rust
@@ -3294,6 +3352,9 @@ in `drivers/platform/specification/firmware-attributes.md`.
   so callers can seek past them without re-reading. The FS core
   never releases a `FileCap`'s backing inode ref until all in-flight
   submissions against it have drained terminal completions.
+- **Directory positions are the filesystem's cookies** (§3.4.1). A
+  directory's file position is the `next` of the last entry returned,
+  never an entry count; unlinking a name moves no other name's position.
 
 ## 5. Architecture notes
 

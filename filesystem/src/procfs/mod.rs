@@ -2932,81 +2932,11 @@ impl DirOps for ProcRoot {
         None
     }
     fn iter(&self) -> Box<dyn Iterator<Item = DirEntry> + '_> {
-        // Static entries first, then "self", then every live pid
-        // as its own decimal-named subdirectory. The decimal names
-        // need owned Strings — but DirEntry holds &'static str, so
-        // we leak the names (one allocation per pid per readdir).
-        // Followups: switch DirEntry's name to String once a real
-        // consumer needs the savings.
-        let mut entries: Vec<DirEntry> = alloc::vec![
-            DirEntry {
-                name: "cpuinfo".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "meminfo".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "mounts".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "uptime".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "version".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "cmdline".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "loadavg".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "filesystems".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "partitions".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "sched".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "stat".into(),
-                file_type: FileType::File
-            },
-            DirEntry {
-                name: "pressure".into(),
-                file_type: FileType::Dir
-            },
-            DirEntry {
-                name: "self".into(),
-                file_type: FileType::Symlink
-            },
-            DirEntry {
-                name: "thread-self".into(),
-                file_type: FileType::Symlink
-            },
-        ];
-        // Dynamic registry top-level entries (e.g. "net", "acpi", ...).
-        for (name, kind) in list_registry_dir(&[]) {
-            entries.push(DirEntry {
-                name: name.into(),
-                file_type: match kind {
-                    ProcNodeKind::File => FileType::File,
-                    ProcNodeKind::Dir => FileType::Dir,
-                    ProcNodeKind::Symlink => FileType::Symlink,
-                },
-            });
-        }
+        // Static entries first (with "self" and "thread-self"), then the
+        // dynamic registry's, then every live pid as its own decimal-named
+        // subdirectory.
+        let mut entries = proc_root_static_entries();
+        entries.extend(proc_root_registry_entries());
         for pid in list_pids() {
             entries.push(DirEntry {
                 // Owned by the entry and freed with it. This used to leak
@@ -3021,6 +2951,166 @@ impl DirOps for ProcRoot {
         }
         Box::new(entries.into_iter())
     }
+
+    /// `proc_root_readdir`. The fixed entries take positions from
+    /// `DIR_POS_FIRST` in order (`proc_readdir_de`), up to
+    /// [`FIRST_PROCESS_ENTRY`]; `self` and `thread-self` are at
+    /// `FIRST_PROCESS_ENTRY` and the one after; a process is at
+    /// [`TGID_OFFSET`] plus its tgid (`proc_pid_readdir`). Resuming at a
+    /// position lists the first process whose tgid is at or above it
+    /// (`next_tgid`), so processes that exit between two reads never hide one
+    /// still running, as positions counted from the start of the list did.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        Box::pin(async move { Ok(proc_root_readdir(pos, max)) })
+    }
+}
+
+/// `FIRST_PROCESS_ENTRY` (`fs/proc/base.c`): the procfs root position of
+/// `self`, after the fixed entries.
+pub const FIRST_PROCESS_ENTRY: u64 = 256;
+/// `TGID_OFFSET`: the root position of process 0; process `n` is at
+/// `TGID_OFFSET + n`.
+pub const TGID_OFFSET: u64 = FIRST_PROCESS_ENTRY + 2;
+
+/// The root's built-in entries, `self` and `thread-self` included.
+fn proc_root_static_entries() -> Vec<DirEntry> {
+    let entries: Vec<DirEntry> = alloc::vec![
+        DirEntry {
+            name: "cpuinfo".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "meminfo".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "mounts".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "uptime".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "version".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "cmdline".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "loadavg".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "filesystems".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "partitions".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "sched".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "stat".into(),
+            file_type: FileType::File
+        },
+        DirEntry {
+            name: "pressure".into(),
+            file_type: FileType::Dir
+        },
+        DirEntry {
+            name: "self".into(),
+            file_type: FileType::Symlink
+        },
+        DirEntry {
+            name: "thread-self".into(),
+            file_type: FileType::Symlink
+        },
+    ];
+    entries
+}
+
+/// The dynamic registry's top-level entries (`net`, `acpi`, ...).
+fn proc_root_registry_entries() -> Vec<DirEntry> {
+    list_registry_dir(&[])
+        .into_iter()
+        .map(|(name, kind)| DirEntry {
+            name: name.into(),
+            file_type: match kind {
+                ProcNodeKind::File => FileType::File,
+                ProcNodeKind::Dir => FileType::Dir,
+                ProcNodeKind::Symlink => FileType::Symlink,
+            },
+        })
+        .collect()
+}
+
+/// See [`ProcRoot::readdir_async`].
+fn proc_root_readdir(pos: u64, max: usize) -> Vec<crate::ReaddirEntry> {
+    let mut out = Vec::new();
+    let mut pos = pos.max(crate::DIR_POS_FIRST);
+    let push = |out: &mut Vec<crate::ReaddirEntry>, entry: DirEntry, next: u64| {
+        out.push(crate::ReaddirEntry {
+            name: entry.name.into_owned(),
+            file_type: entry.file_type,
+            next,
+        });
+        out.len() < max
+    };
+    if max == 0 {
+        return out;
+    }
+    if pos < FIRST_PROCESS_ENTRY {
+        let fixed = proc_root_static_entries()
+            .into_iter()
+            .filter(|entry| entry.name != "self" && entry.name != "thread-self")
+            .chain(proc_root_registry_entries());
+        let skip = usize::try_from(pos - crate::DIR_POS_FIRST).unwrap_or(usize::MAX);
+        for (entry, at) in fixed
+            .zip(crate::DIR_POS_FIRST..FIRST_PROCESS_ENTRY)
+            .skip(skip)
+        {
+            if !push(&mut out, entry, at + 1) {
+                return out;
+            }
+        }
+        pos = FIRST_PROCESS_ENTRY;
+    }
+    for (name, at) in [
+        ("self", FIRST_PROCESS_ENTRY),
+        ("thread-self", FIRST_PROCESS_ENTRY + 1),
+    ] {
+        if pos == at {
+            let entry = DirEntry {
+                name: name.into(),
+                file_type: FileType::Symlink,
+            };
+            if !push(&mut out, entry, at + 1) {
+                return out;
+            }
+            pos = at + 1;
+        }
+    }
+    let first = pos.saturating_sub(TGID_OFFSET);
+    let mut pids = list_pids();
+    pids.sort_unstable();
+    pids.dedup();
+    for pid in pids.into_iter().filter(|pid| *pid >= first) {
+        let entry = DirEntry {
+            name: pid.to_string().into(),
+            file_type: FileType::Dir,
+        };
+        let next = TGID_OFFSET.saturating_add(pid).saturating_add(1);
+        if !push(&mut out, entry, next.min(crate::DIR_POS_MAX)) {
+            break;
+        }
+    }
+    out
 }
 
 // ── Dynamic-registry directory view ────────────────────────────
