@@ -11,11 +11,12 @@
 //! CPU, polls each CPU whose deadline passed (on that CPU, through
 //! `mce_core::poll_cpu`) and re-arms it at the interval the poll returns.
 //! A change of `check_interval`, `ignore_ce` or a bank control bumps
-//! `mce_core::generation`, and the loop re-arms every CPU.
-
-use core::fmt::Write;
+//! `mce_core::generation`, and the loop re-arms every CPU. Each pass also
+//! hands what `#MC` logged (`mce_exc`'s record pool) to the decoder chain,
+//! as Linux's `mce_work` does after `mce_irq_work`.
 
 use narf_arch::x86_64::mce_core::{self as mce, McRecord};
+use narf_arch::x86_64::mce_exc;
 use narf_lib::percpu::MAX_CPUS;
 
 /// The longest the loop sleeps before looking at the generation again.
@@ -27,19 +28,7 @@ fn default_notifier(rec: &McRecord, handled: bool) {
     if handled && !mce::print_all() {
         return;
     }
-    let mut w = narf_console::Writer;
-    let _ = writeln!(
-        w,
-        "mce: [Hardware Error]: CPU {}: Machine Check: {:x} Bank {}: {:016x}",
-        rec.cpu, rec.mcgstatus, rec.bank, rec.status
-    );
-    if rec.addr != 0 || rec.misc != 0 || rec.synd != 0 {
-        let _ = writeln!(
-            w,
-            "mce: [Hardware Error]: ADDR {:x} MISC {:x} SYND {:x} IPID {:x}",
-            rec.addr, rec.misc, rec.synd, rec.ipid
-        );
-    }
+    let _ = mce_exc::write_mce(&mut narf_console::Writer, rec);
 }
 
 fn now_ms() -> u64 {
@@ -65,6 +54,7 @@ async fn poll_loop() {
         }
         // A smoke owns the banks while a fake set is installed.
         if !mce::fake_active() {
+            mce_exc::drain();
             for (cpu, d) in deadline.iter_mut().enumerate() {
                 if *d > now || !narf_lib::smp::is_online(cpu as u32) {
                     continue;
