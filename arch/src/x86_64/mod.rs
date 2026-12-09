@@ -38,6 +38,8 @@ pub mod lass;
 pub mod lbr;
 pub mod mce;
 pub mod mce_core;
+pub mod mce_exc;
+pub mod mce_severity;
 pub mod microcode;
 pub mod movdir;
 pub mod msr;

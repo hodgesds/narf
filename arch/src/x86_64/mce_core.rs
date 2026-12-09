@@ -12,14 +12,14 @@
 //! allocation). The records it collects go back to the calling task, which
 //! hands each one to the registered decoders and then the default notifier.
 //!
-//! LINUX-GAP: the `#MC` exception path is frame/'s (TCB) and NARF does not
-//! set `CR4.MCE`. When firmware left `CR4.MCE` set, bank setup is Linux's
-//! (`__mcheck_cpu_init_prepare_banks`: each `MCi_CTL` all-ones, read back);
-//! otherwise each bank keeps firmware's `MCi_CTL`, so an error whose `#MC`
-//! nothing would take stays logged-only, until a `bank<N>` write programs
-//! it. CMCI (Intel) and the AMD threshold interrupt need an APIC LVT vector
-//! NARF does not route: corrected errors are found by polling only, and
-//! `cmci_disabled` is stored but has nothing to switch.
+//! The `#MC` exception itself is [`super::mce_exc`] (frame/ calls it from
+//! the vector-18 IST entry). Bank setup is Linux's
+//! (`__mcheck_cpu_init_prepare_banks`: each `MCi_CTL` all-ones, read back),
+//! after which each CPU sets `CR4.MCE` as `mcheck_cpu_init` does.
+//!
+//! LINUX-GAP: CMCI (Intel) and the AMD threshold interrupt need an APIC LVT
+//! vector NARF does not route: corrected errors are found by polling only,
+//! and `cmci_disabled` is stored but has nothing to switch.
 
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
@@ -77,6 +77,14 @@ pub struct McRecord {
     pub ipid: u64,
     pub mcgstatus: u64,
     pub kflags: u64,
+    /// Where the `#MC` interrupted (`mce_gather_info`: only with `RIPV` or
+    /// `EIPV`); 0 for a polled record.
+    pub ip: u64,
+    pub cs: u64,
+    /// `rdtsc()` at the `#MC`; 0 for a polled record.
+    pub tsc: u64,
+    /// `mce_severity`'s grade (`MCE_*_SEVERITY`) of a `#MC` record.
+    pub severity: u8,
     /// The CPU's vendor is AMD or Hygon.
     pub amd: bool,
     /// The banks are SMCA banks.
@@ -94,6 +102,10 @@ impl McRecord {
         ipid: 0,
         mcgstatus: 0,
         kflags: 0,
+        ip: 0,
+        cs: 0,
+        tsc: 0,
+        severity: 0,
         amd: false,
         smca: false,
     };
@@ -137,9 +149,23 @@ static DONT_LOG_CE: AtomicBool = AtomicBool::new(false);
 static PRINT_ALL: AtomicBool = AtomicBool::new(false);
 static IGNORE_CE: AtomicBool = AtomicBool::new(false);
 static CMCI_DISABLED: AtomicBool = AtomicBool::new(false);
-static SER: AtomicBool = AtomicBool::new(false);
-static SMCA: AtomicBool = AtomicBool::new(false);
-static AMD: AtomicBool = AtomicBool::new(false);
+pub(crate) static SER: AtomicBool = AtomicBool::new(false);
+pub(crate) static SMCA: AtomicBool = AtomicBool::new(false);
+pub(crate) static AMD: AtomicBool = AtomicBool::new(false);
+/// `mce_flags.succor` / `mce_flags.overflow_recov` (CPUID 0x80000007 EBX
+/// bits 1 and 0).
+pub(crate) static SUCCOR: AtomicBool = AtomicBool::new(false);
+pub(crate) static OVERFLOW_RECOV: AtomicBool = AtomicBool::new(false);
+/// `mce_flags.zen_ifu_quirk` / `snb_ifu_quirk`.
+pub(crate) static ZEN_IFU_QUIRK: AtomicBool = AtomicBool::new(false);
+pub(crate) static SNB_IFU_QUIRK: AtomicBool = AtomicBool::new(false);
+/// The vendor is Intel or Zhaoxin, whose `#MC` is broadcast unless
+/// `MCG_STATUS.LMCES` says otherwise (`do_machine_check`'s `lmce`).
+pub(crate) static LMCES_VENDOR: AtomicBool = AtomicBool::new(false);
+/// `cpu_vfm` + stepping of the boot CPU, for the Skylake-X severity row.
+pub(crate) static VFM: AtomicU32 = AtomicU32::new(0);
+/// The CPU advertises `CR4.MCE` (CPUID 1 EDX bit 7): NARF takes `#MC`, so
+/// bank setup is Linux's.
 static LINUX_BANK_SETUP: AtomicBool = AtomicBool::new(false);
 static GLOBAL_DONE: AtomicU8 = AtomicU8::new(0);
 /// Bumped by [`restart`] and the CE switches, so a poller re-arms.
@@ -245,6 +271,8 @@ pub struct FakeBanks {
     pub status: [AtomicU64; 8],
     pub addr: [AtomicU64; 8],
     pub misc: [AtomicU64; 8],
+    /// `MCG_STATUS`.
+    pub mcgstatus: AtomicU64,
     /// `MCi_CTL` writes the fake took.
     pub ctl_writes: AtomicU32,
 }
@@ -255,9 +283,10 @@ static FAKE: FakeBanks = FakeBanks {
     status: [const { AtomicU64::new(0) }; 8],
     addr: [const { AtomicU64::new(0) }; 8],
     misc: [const { AtomicU64::new(0) }; 8],
+    mcgstatus: AtomicU64::new(0),
     ctl_writes: AtomicU32::new(0),
 };
-static FAKE_ON: AtomicBool = AtomicBool::new(false);
+pub(crate) static FAKE_ON: AtomicBool = AtomicBool::new(false);
 static FAKE_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// The test bank set.
@@ -277,6 +306,7 @@ pub fn fake_enable(count: u8, cpu: u32) {
         FAKE.addr[i].store(0, Ordering::Relaxed);
         FAKE.misc[i].store(0, Ordering::Relaxed);
     }
+    FAKE.mcgstatus.store(0, Ordering::Relaxed);
     FAKE.ctl_writes.store(0, Ordering::Relaxed);
     FAKE_CPU.store(cpu, Ordering::Relaxed);
     FAKE_ON.store(true, Ordering::Release);
@@ -313,14 +343,14 @@ fn fake_reg(msr: u32) -> Option<(usize, u32)> {
     (bank < FAKE.count.load(Ordering::Relaxed) as usize).then_some((bank, reg))
 }
 
-fn rd(msr: u32) -> Option<u64> {
+pub(crate) fn rd(msr: u32) -> Option<u64> {
     if FAKE_ON.load(Ordering::Acquire) {
         if !on_fake_cpu() {
             return (msr == MSR_MCG_CAP || msr == MSR_MCG_STATUS).then_some(0);
         }
         return match msr {
             MSR_MCG_CAP => Some(u64::from(FAKE.count.load(Ordering::Relaxed))),
-            MSR_MCG_STATUS => Some(0),
+            MSR_MCG_STATUS => Some(FAKE.mcgstatus.load(Ordering::Relaxed)),
             _ => fake_reg(msr).map(|(b, r)| match r {
                 0 => FAKE.ctl[b].load(Ordering::Relaxed),
                 1 => FAKE.status[b].load(Ordering::Relaxed),
@@ -332,10 +362,14 @@ fn rd(msr: u32) -> Option<u64> {
     rdmsr_or_gp_nested(msr).ok()
 }
 
-fn wr(msr: u32, v: u64) -> bool {
+pub(crate) fn wr(msr: u32, v: u64) -> bool {
     if FAKE_ON.load(Ordering::Acquire) {
         if !on_fake_cpu() {
             return false;
+        }
+        if msr == MSR_MCG_STATUS {
+            FAKE.mcgstatus.store(v, Ordering::Relaxed);
+            return true;
         }
         let Some((b, r)) = fake_reg(msr) else {
             return msr == MSR_MCG_CTL;
@@ -355,7 +389,7 @@ fn wr(msr: u32, v: u64) -> bool {
 }
 
 /// `mca_msr_reg(bank, reg)`; `reg` is 0 CTL, 1 STATUS, 2 ADDR, 3 MISC.
-fn bank_reg(bank: usize, reg: u32) -> u32 {
+pub(crate) fn bank_reg(bank: usize, reg: u32) -> u32 {
     if SMCA.load(Ordering::Relaxed) && !FAKE_ON.load(Ordering::Relaxed) {
         smca::bank_reg(bank as u8, reg)
     } else {
@@ -365,19 +399,19 @@ fn bank_reg(bank: usize, reg: u32) -> u32 {
 
 // ── Per-CPU banks (`mce_banks_array`) ──────────────────────────────────
 
-struct CpuBanks {
-    ready: AtomicBool,
-    num: AtomicU8,
+pub(crate) struct CpuBanks {
+    pub(crate) ready: AtomicBool,
+    pub(crate) num: AtomicU8,
     /// Banks whose `b->init` is set.
     init: AtomicU64,
     /// SMCA banks whose `MCA_CONFIG` reports `PADDRV`.
     paddrv: AtomicU64,
-    ctl: [AtomicU64; MAX_NR_BANKS],
+    pub(crate) ctl: [AtomicU64; MAX_NR_BANKS],
     /// `mce_next_interval`, milliseconds.
     next_interval_ms: AtomicU64,
 }
 
-static BANKS: [CpuBanks; MAX_CPUS] = [const {
+pub(crate) static BANKS: [CpuBanks; MAX_CPUS] = [const {
     CpuBanks {
         ready: AtomicBool::new(false),
         num: AtomicU8::new(0),
@@ -464,12 +498,66 @@ pub fn init() {
         if MONARCH_TIMEOUT.load(Ordering::Relaxed) < 0 {
             MONARCH_TIMEOUT.store(if broadcast { 1_000_000 } else { 0 }, Ordering::Relaxed);
         }
-        // CR4.MCE (bit 6): whether a #MC is taken at all (module doc).
-        // SAFETY: CPL 0; reading CR4 has no side effect.
-        let cr4 = unsafe { crate::x86_64::cr::read_cr4() };
-        LINUX_BANK_SETUP.store(cr4 & (1 << 6) != 0, Ordering::Relaxed);
+        // `__mcheck_cpu_init_early` (CPUID 0x80000007 EBX: overflow_recov
+        // bit 0, succor bit 1) and `amd_apply_global_quirks` /
+        // `intel_apply_global_quirks`' severity flags.
+        // SAFETY: CPUID leaf 0x80000000 is always defined on x86_64.
+        let max_ext = unsafe { crate::x86_64::cpuid::cpuid(0x8000_0000, 0).0 };
+        let ebx = if max_ext >= 0x8000_0007 {
+            // SAFETY: the leaf is within the reported extended range.
+            unsafe { crate::x86_64::cpuid::cpuid(0x8000_0007, 0).1 }
+        } else {
+            0
+        };
+        OVERFLOW_RECOV.store(
+            ebx & 1 != 0 || (amd && id.family == 0x15 && id.model <= 0xf),
+            Ordering::Relaxed,
+        );
+        SUCCOR.store(ebx & 2 != 0, Ordering::Relaxed);
+        ZEN_IFU_QUIRK.store(amd && (0x17..=0x1A).contains(&id.family), Ordering::Relaxed);
+        // INTEL_SANDYBRIDGE_X.
+        SNB_IFU_QUIRK.store(
+            id.vendor == Vendor::Intel && id.family == 6 && id.model == 0x2D,
+            Ordering::Relaxed,
+        );
+        let vfm = if id.vendor == Vendor::Intel {
+            (u32::from(id.family) << 16) | (u32::from(id.model) << 8) | u32::from(id.stepping)
+        } else {
+            0
+        };
+        VFM.store(vfm, Ordering::Relaxed);
+        LMCES_VENDOR.store(
+            matches!(id.vendor, Vendor::Intel | Vendor::Zhaoxin),
+            Ordering::Relaxed,
+        );
+        // CPUID 1 EDX bit 7: the CPU has `CR4.MCE`, which every CPU sets
+        // once its banks are programmed (`cpu_restart_ipi`).
+        LINUX_BANK_SETUP.store(mce_available(), Ordering::Relaxed);
     }
     restart();
+}
+
+/// `mce_available`: `X86_FEATURE_MCE` and `X86_FEATURE_MCA`.
+fn mce_available() -> bool {
+    // SAFETY: CPUID leaf 1 is always defined.
+    let edx = unsafe { crate::x86_64::cpuid::cpuid(1, 0).3 };
+    edx & (1 << 7) != 0 && is_supported()
+}
+
+/// `cr4_set_bits(X86_CR4_MCE)`: from here this CPU takes a machine check as
+/// `#MC` instead of shutting down. Runs on the CPU, interrupts masked.
+fn enable_mce_exception() {
+    const CR4_MCE: u64 = 1 << 6;
+    // SAFETY: CPL 0 with interrupts masked (a cross-CPU call's target), so
+    // nothing else on this CPU rewrites CR4 between the read and the write;
+    // CR4.MCE exists when CPUID reports MCE (`mce_available`), and the IDT's
+    // vector 18 (its own IST stack) is installed before any initcall runs.
+    unsafe {
+        let cr4 = crate::x86_64::cr::read_cr4();
+        if cr4 & CR4_MCE == 0 {
+            crate::x86_64::cr::write_cr4(cr4 | CR4_MCE);
+        }
+    }
 }
 
 /// `mce_restart`: on every online CPU, log what the banks hold (Linux's
@@ -555,6 +643,9 @@ fn cpu_restart_ipi(arg: u64) -> u64 {
     b.next_interval_ms
         .store(check_interval().saturating_mul(1000), Ordering::Relaxed);
     program_banks(b);
+    if LINUX_BANK_SETUP.load(Ordering::Relaxed) && !FAKE_ON.load(Ordering::Relaxed) {
+        enable_mce_exception();
+    }
     1
 }
 
@@ -644,7 +735,7 @@ fn should_log(flags: u32, bank: usize, rec: &mut McRecord) -> bool {
 }
 
 /// `mce_read_aux`.
-fn read_aux(bank: usize, rec: &mut McRecord) {
+pub(crate) fn read_aux(bank: usize, rec: &mut McRecord) {
     if rec.status & MCI_STATUS_MISCV != 0 {
         rec.misc = rd(bank_reg(bank, 3)).unwrap_or(0);
     }

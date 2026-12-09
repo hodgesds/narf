@@ -326,7 +326,8 @@ fn names(adapters: &[SetupAdapter]) -> Vec<(String, bool)> {
 
 fn smoke_piix4_kerncz_adapters_match_linux() -> TestResult {
     let model = Model::new();
-    let got = names(&setup(&model, 0x71, false, false));
+    let adapters = setup(&model, 0x71, false, false);
+    let got = names(&adapters);
     let want = [
         ("SMBus PIIX4 adapter port 0 at 0b00", true),
         ("SMBus PIIX4 adapter port 2 at 0b00", false),
@@ -339,6 +340,11 @@ fn smoke_piix4_kerncz_adapters_match_linux() -> TestResult {
             .any(|(g, w)| g.0 != w.0 || g.1 != w.1)
     {
         return TestResult::Fail("KERNCZ adapters differ from Linux's names or SPD set");
+    }
+    // piix4_add_adapters_sb800 / piix4_probe: the companion `_ADR` of
+    // each port.
+    if adapters.iter().map(|a| a.hw_port_nr).collect::<Vec<_>>() != [0, 2, 1] {
+        return TestResult::Fail("hw_port_nr differs from piix4_add_adapter's");
     }
     TestResult::Pass
 }

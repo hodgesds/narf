@@ -1364,6 +1364,21 @@ pub fn disconnect<M: MmioWindow + ?Sized>(mmio: &M, conn: &HdmiConnection) -> bo
     true
 }
 
+/// `intel_hdmi_ddc_pin` for `ddi`: the pin [`probe_sink`] reads the EDID
+/// on, from the source's recorded family and PCH only (no register
+/// access). `None` for an unadmitted source or a DDI with no pin.
+pub(crate) fn hdmi_ddc_pin<M: MmioWindow + ?Sized>(
+    mmio: &M,
+    ddi: Ddi,
+    ddc: &Gen12DdcOverrides,
+) -> Option<PinPair> {
+    let family = crate::intel_gpu_aux::SourceFamily::of(mmio)?;
+    let pch = mmio
+        .gen12_hpd_profile()
+        .and_then(|p| p.gen9_gmbus_table().or_else(|| p.rkl_gmbus_table()));
+    ddc_pin(family, ddc, pch, ddi)
+}
+
 /// The HDMI DDC pin for `ddi` on `family`: the Gen12 VBT overrides or
 /// platform default, the Gen11 ICP default (`gen11_ddc_pin`), or the Gen9
 /// default from the observed PCH's pin table (`pch`, SPT or CNP;

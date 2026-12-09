@@ -79,7 +79,7 @@ fn make_synthetic_mmio(seed_comp_type: bool) -> (PhysAddr, u64) {
 // ── Smokes ───────────────────────────────────────────────────────
 
 fn smoke_i2c_registry_dedupes_by_name() -> TestResult {
-    registry::__reset_for_test();
+    let _isolated = registry::__isolate_for_test();
     let a = Arc::new(MockBus {
         name: "\\_SB.I2CA".to_string(),
     });
@@ -100,13 +100,12 @@ fn smoke_i2c_registry_dedupes_by_name() -> TestResult {
     if registry::find("\\_SB.NOPE").is_some() {
         return TestResult::Fail("find returned a bus that wasn't registered");
     }
-    registry::__reset_for_test();
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_i2c_registry_dedupes_by_name);
 
 fn smoke_i2c_registry_lists_multiple_buses() -> TestResult {
-    registry::__reset_for_test();
+    let _isolated = registry::__isolate_for_test();
     for name in ["\\_SB.I2CA", "\\_SB.I2CB", "\\_SB.I2CC"] {
         registry::register_unique(Arc::new(MockBus {
             name: name.to_string(),
@@ -124,7 +123,6 @@ fn smoke_i2c_registry_lists_multiple_buses() -> TestResult {
             return TestResult::Fail("listed buses missing one we registered");
         }
     }
-    registry::__reset_for_test();
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_i2c_registry_lists_multiple_buses);
@@ -250,7 +248,7 @@ kernel_test_in!("drivers-i2c", smoke_amd_fch_transfer_refuses_when_disabled);
 fn smoke_lpss_i2c_recognises_modern_intel_hids() -> TestResult {
     // Tiger Lake / Alder Lake / Raptor Lake — the modern Intel laptop
     // bring-up target. Guard against the list being trimmed.
-    for required in ["INT34B7", "INT34BA", "INT34C5"] {
+    for required in ["INT34B7", "INT34BA", "INT3446", "INT3447"] {
         if !lpss_recognised_hids().contains(&required) {
             return TestResult::Fail("required Intel LPSS HID missing from list");
         }
@@ -331,7 +329,7 @@ fn smoke_lpss_i2c_registers_into_shared_registry() -> TestResult {
     // once registered, is discoverable through the SAME registry
     // the FCH variant uses — so i2c-hid-bind doesn't need to know
     // which backend lives behind a given controller path.
-    registry::__reset_for_test();
+    let _isolated = registry::__isolate_for_test();
     let (phys, len) = make_synthetic_mmio(true);
     let drv = lpss_new_for_test("\\_SB.PC00.I2C2".to_string(), phys, len);
     let bus: Arc<dyn I2cBus> = Arc::new(drv);
@@ -342,7 +340,6 @@ fn smoke_lpss_i2c_registers_into_shared_registry() -> TestResult {
     if registry::find("\\_SB.PC00.I2C2").is_none() {
         return TestResult::Fail("LPSS bus not findable by ACPI path");
     }
-    registry::__reset_for_test();
     TestResult::Pass
 }
 kernel_test_in!("drivers-i2c", smoke_lpss_i2c_registers_into_shared_registry);
@@ -1193,7 +1190,7 @@ fn smoke_lpss_ic_clk_table_grounded() -> TestResult {
     if ic_clk_khz_for_hid("INT34B7") != Some(216_000) {
         return TestResult::Fail("CNL I2C clock not grounded at 216 MHz");
     }
-    for ungrounded in ["INT34C5", "INT34BA", "808622C1", "AMDI0019", ""] {
+    for ungrounded in ["INT34BA", "808622C1", "AMDI0019", ""] {
         if ic_clk_khz_for_hid(ungrounded).is_some() {
             return TestResult::Fail("ungrounded HID acquired a clock rate");
         }

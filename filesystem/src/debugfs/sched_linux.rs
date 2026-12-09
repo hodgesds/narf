@@ -8,22 +8,28 @@
 //! - `features` (0644) — `sched_feat_show` / `sched_feat_write` over the
 //!   scheduler features NARF has: `NEXT_BUDDY` (the executor's `wake_next`)
 //!   and `WAKEUP_PREEMPTION` (`wake_preempt`), in `features.h` order.
-//! - `base_slice_ns` (0444) — the fair-class slice every task without a
-//!   custom `sched_setattr` slice runs with: the executor's
-//!   `DEFAULT_SLICE_CYCLES` in ns, the slice its tick / CPL3 preemption
-//!   enforces (`sched_getattr` reports it as `sched_runtime` and
-//!   `sched_rr_get_interval` as the interval). Linux's file is a 0644
-//!   `debugfs_create_u32`; NARF's slice is a constant of the executor core,
-//!   so the file is read-only rather than a store nothing follows.
+//! - `base_slice_ns` (0644) — `sysctl_sched_base_slice`, the fair-class
+//!   slice every task without a custom `sched_setattr` slice runs with
+//!   (`narf_scheduler::tunables`): the executor's `DEFAULT_SLICE_CYCLES` in
+//!   ns until written, the slice its tick / CPL3 preemption enforces
+//!   (`sched_getattr` reports it as `sched_runtime` and
+//!   `sched_rr_get_interval` as the interval).
 //! - `tunable_scaling` (0444) — `sysctl_sched_tunable_scaling`, `0`
 //!   (`SCHED_TUNABLESCALING_NONE`): the slice above does not grow with the
 //!   online CPU count.
+//! - `migration_cost_ns` (0644) — `sysctl_sched_migration_cost`, the
+//!   cache-hot window the executor's steal and push paths honour.
+//! - `nr_migrate` (0644) — `sysctl_sched_nr_migrate`, the most tasks one
+//!   idle-balance pass moves.
 //!
-//! LINUX-GAP: writable `base_slice_ns` / `tunable_scaling` need the
-//! executor core to read its default slice from a tunable instead of
-//! `DEFAULT_SLICE_CYCLES` (TCB). `migration_cost_ns` and `nr_migrate`
-//! (the executor's steal path has a fixed 500 µs cache-hot window and moves
-//! one task per steal), `verbose`, `preempt`, `latency_warn_*`, `domains/`,
+//! The 0644 `u32` files are `debugfs_create_u32`: `debugfs_u32_get` reads
+//! `%llu\n`; a write is `simple_attr_write` (the first 23 bytes, `kstrtoull`
+//! base 0, `EINVAL` / `ERANGE`), stored truncated to `u32`.
+//!
+//! LINUX-GAP: a `base_slice_ns` write is clamped to 0.1–100 ms (the range
+//! `__setparam_fair` allows a custom slice), and the file reads back the
+//! clamped value the executor runs: Linux stores any `u32`. Writable
+//! `tunable_scaling`, `verbose`, `preempt`, `latency_warn_*`, `domains/`,
 //! `debug`, `fair_server/` and `numa_balancing/` are not exposed.
 
 use alloc::string::String;
@@ -86,14 +92,93 @@ pub(super) fn features_write(buf: &[u8]) -> Result<(), FsError> {
 }
 
 /// The fair-class slice in ns: what the executor's tick / CPL3 preemption
-/// gives a task with no custom slice (`stackful::DEFAULT_SLICE_CYCLES`).
+/// gives a task with no custom slice (`sched/base_slice_ns`).
 pub fn sched_base_slice_ns() -> u64 {
-    narf_time::cycles_to_ns(narf_scheduler::stackful::DEFAULT_SLICE_CYCLES)
+    narf_scheduler::tunables::base_slice_ns()
 }
 
 /// `debugfs_u32_get`: `%llu\n`.
 pub(super) fn base_slice_read() -> String {
     alloc::format!("{}\n", sched_base_slice_ns())
+}
+
+/// `debugfs_u32_set` on `sysctl_sched_base_slice`, then the executor's
+/// clamp (module LINUX-GAP).
+pub(super) fn base_slice_write(buf: &[u8]) -> Result<(), FsError> {
+    let ns = attr_write_u32(buf)?;
+    narf_scheduler::tunables::set_base_slice_ns(u64::from(ns));
+    Ok(())
+}
+
+/// `debugfs_u32_get` on `sysctl_sched_migration_cost`.
+pub(super) fn migration_cost_read() -> String {
+    alloc::format!("{}\n", narf_scheduler::tunables::migration_cost_ns())
+}
+
+/// `debugfs_u32_set` on `sysctl_sched_migration_cost`.
+pub(super) fn migration_cost_write(buf: &[u8]) -> Result<(), FsError> {
+    narf_scheduler::tunables::set_migration_cost_ns(attr_write_u32(buf)?);
+    Ok(())
+}
+
+/// `debugfs_u32_get` on `sysctl_sched_nr_migrate`.
+pub(super) fn nr_migrate_read() -> String {
+    alloc::format!("{}\n", narf_scheduler::tunables::nr_migrate())
+}
+
+/// `debugfs_u32_set` on `sysctl_sched_nr_migrate`.
+pub(super) fn nr_migrate_write(buf: &[u8]) -> Result<(), FsError> {
+    narf_scheduler::tunables::set_nr_migrate(attr_write_u32(buf)?);
+    Ok(())
+}
+
+/// `fs/libfs.c::simple_attr_write` into `debugfs_u32_set`: the first 23
+/// bytes (`set_buf[24]`, NUL-terminated) through `kstrtoull(.., 0, ..)`,
+/// truncated to `u32` as `*(u32 *)data = val` does.
+fn attr_write_u32(buf: &[u8]) -> Result<u32, FsError> {
+    let buf = &buf[..buf.len().min(23)];
+    let buf = buf.split(|&b| b == 0).next().unwrap_or(&[]);
+    kstrtoull0(buf).map(|v| v as u32)
+}
+
+/// `lib/kstrtox.c::kstrtoull(s, 0, ..)`: an optional `+`, the
+/// `_parse_integer_fixup_radix` base (`0x` + a hex digit: 16, `0`: 8, else
+/// 10), at least one digit, one optional newline. Overflow is `ERANGE`
+/// (checked before the trailing text), anything else `EINVAL`.
+fn kstrtoull0(buf: &[u8]) -> Result<u64, FsError> {
+    let s = buf.strip_prefix(b"+").unwrap_or(buf);
+    let (base, digits) = match s {
+        [b'0', x, d, ..] if (*x | 0x20) == b'x' && d.is_ascii_hexdigit() => (16, &s[2..]),
+        [b'0', ..] => (8, s),
+        _ => (10, s),
+    };
+    let mut value: u64 = 0;
+    let mut overflow = false;
+    let mut n = 0;
+    for &c in digits {
+        let d = match c {
+            b'0'..=b'9' => u64::from(c - b'0'),
+            b'a'..=b'f' => u64::from(c - b'a' + 10),
+            b'A'..=b'F' => u64::from(c - b'A' + 10),
+            _ => break,
+        };
+        if d >= base {
+            break;
+        }
+        match value.checked_mul(base).and_then(|v| v.checked_add(d)) {
+            Some(v) => value = v,
+            None => overflow = true,
+        }
+        n += 1;
+    }
+    if overflow {
+        return Err(FsError::OutOfRange);
+    }
+    match &digits[n..] {
+        _ if n == 0 => Err(FsError::InvalidData),
+        [] | [b'\n'] => Ok(value),
+        _ => Err(FsError::InvalidData),
+    }
 }
 
 /// `sched_scaling_show`: `SCHED_TUNABLESCALING_NONE`.

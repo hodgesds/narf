@@ -57,12 +57,15 @@ input fails with `EINVAL` and leaves the installed policy unchanged.
 `quantum_unit` and `steal_strategy` stay read-only reflectors.
 The Linux-named knobs NARF honours sit beside them: `sched/features`
 (`NEXT_BUDDY` = `wake_next`, `WAKEUP_PREEMPTION` = `wake_preempt`,
-`sched_feat_show`/`sched_feat_write`). `sched/base_slice_ns` (the
-executor's real fair slice, `DEFAULT_SLICE_CYCLES` in ns, which
-`sched_getattr` and `sched_rr_get_interval` report;
-`debugfs::sched_base_slice_ns()`) and `sched/tunable_scaling` (`0`, the
-slice does not scale with CPUs) are 0444: the slice is an executor-core
-constant, so Linux's 0644 stores would change nothing.
+`sched_feat_show`/`sched_feat_write`). `sched/base_slice_ns`,
+`sched/migration_cost_ns` and `sched/nr_migrate` are 0644
+`debugfs_create_u32` files over `narf_scheduler::tunables` (`%llu\n`;
+writes parse as `simple_attr_write`: 23 bytes, `kstrtoull` base 0,
+`EINVAL`/`ERANGE`, truncated to `u32`). `base_slice_ns` is the executor's
+fair slice that `sched_getattr` and `sched_rr_get_interval` report
+(`debugfs::sched_base_slice_ns()`); a write is clamped to 0.1–100 ms and
+reads back clamped. `sched/tunable_scaling` (`0`, the slice does not scale
+with CPUs) is 0444.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
@@ -95,6 +98,16 @@ The wireless drivers fill `ieee80211/phy<N>/` (see
 `wireless/specification/spec.md` §3.1.1).
 The USB core fills `usb/devices` (`narf_drivers_usb::usb_devices_debugfs`,
 see `drivers/usb/specification/spec.md`).
+`block/` (`debugfs::blk_mq`, block/blk-mq-debugfs.c) has a directory per
+registered whole disk, kept in step by a refresh hook; a disk with a
+request queue gets the queue files (`state` with the `run` / `start` /
+`kick` writes, `pm_only`, `poll_stat`, `requeue_list`, `zone_wplugs`),
+`hctx<N>/` per hardware queue (`state`, `flags`, `dispatch`, `ctx_map`,
+`tags_bitmap` from the block stage's numbered tags in
+`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap`, `active`,
+`dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
+for the CPUs it serves (`cpu % nr_hw_queues`). `busy` and `tags` are not
+published (no per-request records, no `sbitmap_queue`).
 `dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
 and writes `narf_console::dynamic_debug`'s callsite table; a write over
 4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters
@@ -348,7 +361,8 @@ the original fd; device identity and RTC operations remain fixed.
 `rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
 open, the `rtc_dev_read`/`poll` event word, the `RTC_*` alarm, update,
 periodic and param ioctls, and `/sys/class/rtc/rtc0/{name,max_user_freq,
-wakealarm}`. A driver registers alarm hardware with
+wakealarm}`. `rtc0/hctosys` is `narf_time::hctosys::hctosys_show`. A
+driver registers alarm hardware with
 `rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
 ioctls fail EINVAL and `wakealarm` is absent, as without
 `RTC_FEATURE_ALARM`. `offset` is not published (no `set_offset`).
@@ -2582,8 +2596,9 @@ sizes the on-demand read-ahead of files on the disk: a description's
 `file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
 `page_cache_async_ra`) takes `ra_pages` from it on first use, and
 `posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
-act on that state as `generic_fadvise` does. `stable_writes`,
-`rq_affinity` and `io_poll` are reported only. Disks also expose `inflight`, `alignment_offset`,
+act on that state as `generic_fadvise` does. `rq_affinity` picks the
+completion CPU (`block/` §3). `stable_writes` and `io_poll` are reported
+only. Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
@@ -2619,9 +2634,15 @@ Each PCI parent also carries the files `pciutils` reads for `lspci -k` and
 `lspci -v`: `modalias` (the `pci:v…d…sv…sd…bc…sc…i…` string, the same
 value the `uevent` attribute's `MODALIAS=` key carries), `irq` (the
 first MSI vector while MSI is enabled, else the interrupt-line byte as a
-decimal number), and `resource` (seven `0x%016llx` `start end flags` lines:
-six BAR slots plus the expansion ROM, Linux `resource_show` format, flags as
-`decode_bar` builds them). BARs are sized once, at the first populate of a
+decimal number), and `resource` (`0x%016llx` `start end flags` lines in
+Linux `resource_show` format: six BAR slots, the expansion ROM and six SR-IOV
+VF BAR slots, 13 lines, plus four bridge windows, 17 lines, on a function
+with a subordinate bus; BAR flags as `decode_bar` builds them). VF BAR lines
+print as unassigned (NARF sizes VF BARs only when a driver enables SR-IOV).
+Bridge windows are read once from the base / limit registers as
+`pci_read_bridge_io` / `_mmio` / `_mmio_pref` read them, without Linux's
+write test for an optional window, and a disabled window or one at bus
+address 0 prints as zeros. BARs are sized once, at the first populate of a
 function no driver owns, with the bus crate's sizing ritual and only the
 BARs the header type has (two on a bridge, one on CardBus); a function
 first published while bound shows the sizing its driver did. The ROM line
@@ -2655,7 +2676,9 @@ The rest of Linux's per-function files come from `sysfs/pci_dev.rs`, each
 formatted from `bus/` §3.20 state and visible under Linux's rule:
 `revision`, `local_cpus` / `local_cpulist` (the online mask, as for a
 device without a NUMA node), `boot_vga` (VGA class), the four link files
-(PCI Express), `secondary_bus_number` / `subordinate_bus_number` (bridges),
+(PCI Express), `secondary_bus_number` / `subordinate_bus_number` /
+`reset_subordinate` (bridges; the last 0200, `CAP_SYS_ADMIN` then
+`kstrtoul` base 0, nonzero runs `pci_bus_reset::reset_bridge`),
 `msi_irqs/<irq>` (`msi` / `msix`, present while vectors exist, kept current
 by an `irq_desc` hook), `label` / `acpi_index` (ACPI `_DSM` device name)
 or `label` / `index` (SMBIOS type 41), the `iommu_group` link, `enable`,
@@ -2670,7 +2693,9 @@ BAR maps uncached or, for `_wc`, write-combined, and is refused (`-EINVAL`)
 while a driver is bound, as `CONFIG_IO_STRICT_DEVMEM` refuses busy regions;
 its `read` / `write` are `-EIO`; an I/O BAR is 1-, 2- or 4-byte port access
 on x86 (`-ENXIO` without port I/O). `sysfs/pci_bus.rs` publishes
-`/sys/bus/pci/{rescan,drivers_probe}`, `/sys/bus/pci/slots/<name>/`,
+`/sys/bus/pci/{rescan,drivers_probe,drivers_autoprobe}` (the last is
+`drivers_autoprobe_show` / `_store`: `%d\n`, 0644, a first byte of '0'
+turns it off), `/sys/bus/pci/slots/<name>/`,
 `/sys/bus/pci/drivers/<drv>/{bind,unbind,new_id,remove_id}` for every
 registered driver and `/sys/kernel/iommu_groups/<n>/{devices/,type,
 reserved_regions}` (the directory is empty while no IOMMU translates), and
@@ -2688,7 +2713,33 @@ rescan / remove outside any probe and are applied inline, so a re-added
 function is populated before a driver can bind it. The ACPI owner
 (`power/`) installs `sysfs::pci_dev::firmware_attrs` as a PCI function hook
 once ACPI companions resolve, which republishes the companion-dependent
-files. `firmware_node` is not published: NARF has no ACPI device kobjects.
+files. `sysfs::acpi_bus::publish_acpi_devices(Vec<AcpiSysfsDevice>)` takes
+the ACPI device objects the namespace scan recorded (parents first) and
+publishes `/sys/devices/LNXSYSTM:00/…` and `/sys/bus/acpi/{devices,drivers}`
+with `device_sysfs.c`'s files and visibility (`path`, `hid`, `cid`,
+`modalias`, `description`, `adr`, `uid`, `sun`, `hrv`, `status`, `eject`,
+`power_state`, `uevent`) and the `power_resources_<D0..D3hot,wakeup>`
+groups; a provider republishes it. Values are the recorded ones
+(LINUX-GAP: `status` does not re-run `_STA`; `real_power_state` is absent).
+`acpi_bind_one(dev, handle)` / `acpi_unbind_one(dev)` add / drop
+`firmware_node` and `physical_node[N]` (`glue.c`), `-EEXIST` for a second
+companion; `acpi_companion(dev)` is `ACPI_COMPANION(dev)`, the object
+`dev` is bound to; `acpi_primary_physical_node(handle)` is
+`acpi_bus_get_primary_device`; `set_acpi_power_state_hook` supplies
+`power_state`; `acpi_device_modalias(handle)` is the recorded `acpi:`
+modalias a companion lends its physical device;
+`acpi_platform_device(handle, driver)` is `acpi_create_platform_device`
+(named like the ACPI device, under its ACPI parent's primary physical node
+or `/sys/devices/platform`, `modalias`, `uevent` with `DRIVER=`, bound to
+the companion; none beside another physical node). A removed PCI function
+is unbound. `sysfs::class_glue::class_device_with_parent(parent, class,
+name)` places a class device as `device_add` does
+(`<parent>/<class>/<name>` with `device` / `subsystem` links and the
+`/sys/class/<class>/<name>` link); `class_device_virtual(class, name)` is
+the parentless case (`/sys/devices/virtual/<class>/<name>`, no `device`
+link); both return `None` when the class already has another device of
+that name (`-EEXIST`). `sysfs_create_link(kobj, target, name)` stores a
+relative link.
 `/sys/module/<name>/` is the module kset (kernel/params.c), shared by
 built-in parameters and loadable modules:
 

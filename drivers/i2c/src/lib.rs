@@ -12,7 +12,7 @@
 //! - `amd_fch` — an AMD FCH I2C controller driver. The FCH I2C IP is
 //!   the Synopsys DesignWare core lightly relabelled, so the register
 //!   map below is the standard DW-i2c map. Discovery walks the AML
-//!   namespace for `AMDI0010 / AMDI0019 / AMDI0510 / AMDI0011`,
+//!   namespace for `AMDI0010 / AMDI0019 / AMDI0510 / AMD0010`,
 //!   decodes `_CRS` for MMIO base + IRQ, and hands the resulting
 //!   driver instance to the registry.
 //! - `lpss` — Intel PCH LPSS I2C controllers (Tiger Lake / Alder Lake
@@ -27,6 +27,8 @@
 
 extern crate alloc;
 
+pub mod acpi;
+pub mod adapter_parent;
 pub mod amd_fch;
 pub mod client;
 pub mod dw;
@@ -166,6 +168,16 @@ pub trait I2cBus: Send + Sync + core::fmt::Debug {
     /// e.g. `pci0000:00/0000:00:14.0`. `None` places the adapter at
     /// `/sys/devices/i2c-N`, where Linux puts an adapter without a parent.
     fn sysfs_parent(&self) -> Option<alloc::string::String> {
+        None
+    }
+
+    /// The namespace object of the adapter's ACPI companion
+    /// (`ACPI_COMPANION_SET(&adap->dev, …)`), e.g. `\_SB.I2CA`. Registering
+    /// an adapter that has one binds its `i2c-<N>` directory to it
+    /// (`firmware_node` / `physical_node`) and creates a client for every
+    /// ACPI device whose `I2cSerialBus` names it
+    /// ([`acpi::register_devices`]).
+    fn acpi_companion(&self) -> Option<alloc::string::String> {
         None
     }
 

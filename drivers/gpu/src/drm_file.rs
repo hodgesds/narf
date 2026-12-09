@@ -74,12 +74,24 @@ impl DrmFileHandle {
     /// `drm_file_alloc` + drm_open_helper's `list_add(&priv->lhead,
     /// &dev->filelist)` for an open of card `card`'s minor `minor`.
     pub fn open(card: u32, minor: u32, open_id: u64) -> Self {
+        Self::open_as(
+            card,
+            minor,
+            open_id,
+            narf_filesystem::caller_capable(CAP_SYS_ADMIN),
+        )
+    }
+
+    /// [`Self::open`] by an opener that does (`sys_admin`) or does not hold
+    /// CAP_SYS_ADMIN: `drm_file_alloc`'s `file->authenticated =
+    /// capable(CAP_SYS_ADMIN)`.
+    pub(crate) fn open_as(card: u32, minor: u32, open_id: u64, sys_admin: bool) -> Self {
         let file = Arc::new(DrmFile {
             card,
             minor,
             open_id,
             client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
-            sys_admin: narf_filesystem::caller_capable(CAP_SYS_ADMIN),
+            sys_admin,
             pid: AtomicU64::new(narf_filesystem::procfs::current_process_id()),
             name: IrqSafeSpinLock::new(None),
         });

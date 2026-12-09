@@ -37,6 +37,9 @@ use super::{
 use crate::FsError;
 
 /// The errno a PCI operation answers with.
+/// `CAP_SYS_ADMIN`.
+const CAP_SYS_ADMIN: u32 = 21;
+
 pub(super) fn errno(e: PciOpError) -> FsError {
     match e {
         PciOpError::Invalid => FsError::InvalidData,
@@ -47,6 +50,8 @@ pub(super) fn errno(e: PciOpError) -> FsError {
         PciOpError::Io => FsError::Io(narf_block::BlockError::IOError),
         PciOpError::NotSupported => FsError::NotATty,
         PciOpError::Permission => FsError::OperationNotPermitted,
+        PciOpError::Again => FsError::WouldBlock,
+        PciOpError::TimedOut => FsError::TransferTimedOut,
     }
 }
 
@@ -235,6 +240,21 @@ fn link(kobj: &Arc<Kobject>, device: BusDevice, cfg_phys: narf_memory::PhysAddr)
                     .ok_or(FsError::InvalidData)
             });
         }
+        // `reset_subordinate_store` (`DEVICE_ATTR_WO`): CAP_SYS_ADMIN,
+        // then `kstrtoul(buf, 0)` (any failure -EINVAL); nonzero resets the
+        // bus below the bridge.
+        add_store_attr(kobj, "reset_subordinate", 0o200, move |buf| {
+            if !crate::caller_capable(CAP_SYS_ADMIN) {
+                return Err(FsError::OperationNotPermitted);
+            }
+            let value = kstrtoul0(buf).map_err(|_| FsError::InvalidData)?;
+            narf_bus::pci_bus_reset::reset_subordinate_store(
+                &super::pci_bus::authority(),
+                &device,
+                value,
+            )
+            .map_err(errno)
+        });
     }
 }
 

@@ -21,18 +21,19 @@
 //! awaited by the UCSI task: a provider may sleep (the Intel PMC mux waits
 //! for the PMC IPC).
 //!
-//! LINUX-GAP: alternate-mode mux states are not sent from UCSI. Linux
-//! sends them through the Type-C bus: UCSI registers the partner's
-//! alternate modes (GET_ALTERNATE_MODES, recipient SOP), the DisplayPort
-//! and Thunderbolt alternate-mode drivers bind to them, and UCSI's
-//! `displayport.c` / `thunderbolt.c` emulate the VDM exchange (Enter,
-//! Status Update, Configure) those drivers run, whose results reach the
-//! mux through `typec_altmode_notify`. NARF's UCSI knows the connector's
-//! current CAM (SVID and connector-side VDO) but has neither the partner's
-//! modes nor that bus, so it has no pin assignment, DP status or TBT cable
-//! VDOs to send. Without `UCSI_CAP_ALT_MODE_OVERRIDE` firmware that has
-//! entered a mode itself also makes Linux skip the mux (the emulated Enter
-//! finds the CAM already current and stops).
+//! Alternate-mode mux states do not come from here. They come through the
+//! Type-C bus, as in Linux:
+//! - UCSI registers the partner's alternate modes
+//!   ([`crate::ucsi_altmodes`]);
+//! - the DisplayPort driver binds to them ([`crate::typec_displayport`]);
+//! - UCSI's emulation answers its VDMs ([`crate::ucsi_displayport`]);
+//! - its states reach the mux through `typec_altmode_notify`.
+//!
+//! A mode firmware entered itself is left alone: the partner mode is
+//! already active, or the emulated Enter finds the CAM current.
+//!
+//! LINUX-GAP: there is no Thunderbolt alternate-mode driver or UCSI
+//! `thunderbolt.c` emulation, so no TBT mux state is sent.
 
 use narf_drivers_extcon::typec::{Orientation, TypecConnector};
 use narf_drivers_extcon::typec_mux::{

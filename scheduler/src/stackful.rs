@@ -3143,8 +3143,9 @@ impl KernelTask {
         if let Some(control) = self.user_scheduling.as_ref() {
             let configured = control.slice.load(Ordering::Acquire);
             if !control.is_realtime() {
+                // No custom `sched_setattr` slice: `sched/base_slice_ns`.
                 let slice = if configured == 0 {
-                    DEFAULT_SLICE_CYCLES
+                    crate::tunables::base_slice_cycles()
                 } else {
                     configured
                 };

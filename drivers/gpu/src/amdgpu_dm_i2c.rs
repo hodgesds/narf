@@ -25,9 +25,9 @@
 //! LINUX-GAP: not every Linux adapter is registered:
 //! - APU DP / eDP links get no "AMDGPU DM i2c hw bus" adapter. Their pads
 //!   belong to DMUB AUX, and the native owner is limited to HDMI pads.
-//! - No DP link gets the "AMDGPU DM aux hw bus <N>" I2C-over-AUX adapter
-//!   (`drm_dp_aux_register`), because NARF's DMUB AUX path has no
-//!   I2C-over-AUX request.
+//! - APU DP / eDP / USB-C links get the "AMDGPU DM aux hw bus <N>"
+//!   I2C-over-AUX adapter instead ([`crate::amdgpu_dm_aux`]); dGPU links
+//!   get neither.
 //! - Navi48 (DCN4.0.1) gets no adapters. Its native DDC engine
 //!   (`amdgpu_ddc_navi48`) runs only EDID / SCDC / DDC/CI-shaped
 //!   transactions, and its owner lives inside the boot owner.

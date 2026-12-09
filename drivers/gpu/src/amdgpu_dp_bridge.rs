@@ -173,6 +173,11 @@ pub fn entered_links() -> Vec<EnteredDpLink> {
 
 /// AMD GPU bridge. Stateless — pulls the live sink set from
 /// `amdgpu_usbc` on each call.
+///
+/// It keeps the default `oob_hotplug_event` (no connector takes the
+/// event): amdgpu implements no `drm_connector_funcs.oob_hotplug_event`
+/// in Linux. Its USB-C DisplayPort HPD reaches the display core through
+/// the DCN's own HPD lines, as for any other connector.
 #[derive(Debug, Default)]
 pub struct AmdDpBridge;
 

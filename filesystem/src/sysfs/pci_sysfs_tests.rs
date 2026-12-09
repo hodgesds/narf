@@ -74,7 +74,8 @@ kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_kstrtoul);
 
 /// `resource` lines: three `0x%016llx` fields (`resource_show`), BAR
 /// flags as `decode_bar` builds them, every slot past the header type's
-/// BARs empty.
+/// BARs empty; 13 lines for an endpoint, 17 for a bridge, whose windows
+/// carry `pci_read_bridge_*`'s flags and whose fourth window is empty.
 fn smoke_sysfs_pci_resource_format() -> TestResult {
     use crate::sysfs::pci_bar_flags;
     // 32-bit memory, 64-bit prefetchable memory, I/O.
@@ -89,14 +90,38 @@ fn smoke_sysfs_pci_resource_format() -> TestResult {
             return TestResult::Fail("function without a resource file");
         };
         let lines: Vec<&str> = text.lines().collect();
-        if lines.len() != 7 || !text.ends_with('\n') {
-            return TestResult::Fail("resource is not seven lines");
+        let header = cfg_byte(&d, 0x0e).map(|h| h & 0x7f);
+        let bridge = matches!(header, Some(1 | 2));
+        if lines.len() != if bridge { 17 } else { 13 } || !text.ends_with('\n') {
+            return TestResult::Fail("resource is not 13 (endpoint) / 17 (bridge) lines");
         }
-        let nbars = match cfg_byte(&d, 0x0e).map(|h| h & 0x7f) {
+        let nbars = match header {
             Some(0) => 6,
             Some(1) => 2,
             _ => 1,
         };
+        const ZERO: &str = "0x0000000000000000 0x0000000000000000 0x0000000000000000";
+        if lines[7..13].iter().any(|l| *l != ZERO) {
+            return TestResult::Fail("a VF BAR line is not empty");
+        }
+        if bridge && lines[16] != ZERO {
+            return TestResult::Fail("the fourth bridge window is not empty");
+        }
+        if header == Some(1) {
+            let flags = |l: &str| {
+                l.rsplit(' ')
+                    .next()
+                    .and_then(|f| u64::from_str_radix(f.trim_start_matches("0x"), 16).ok())
+            };
+            let window_ok =
+                |l: &str, kind: u64| l == ZERO || flags(l).is_some_and(|f| f & kind == kind);
+            if !window_ok(lines[13], IORESOURCE_IO)
+                || !window_ok(lines[14], IORESOURCE_MEM)
+                || !window_ok(lines[15], IORESOURCE_MEM | IORESOURCE_PREFETCH)
+            {
+                return TestResult::Fail("bridge window flags differ from pci_read_bridge_*");
+            }
+        }
         for (i, line) in lines.iter().enumerate() {
             let fields: Vec<&str> = line.split(' ').collect();
             if fields.len() != 3
@@ -193,8 +218,26 @@ fn smoke_sysfs_pci_function_attrs() -> TestResult {
             {
                 return TestResult::Fail("bridge bus numbers");
             }
-        } else if kobj.has_attr("secondary_bus_number") {
-            return TestResult::Fail("bus numbers on a non-bridge");
+            // `reset_subordinate`: write-only, CAP_SYS_ADMIN checked before
+            // the number; 0 resets nothing, a non-number is -EINVAL.
+            if kobj.attr_mode("reset_subordinate") != Some(0o200) {
+                return TestResult::Fail("reset_subordinate must be 0200 on a bridge");
+            }
+            let (zero, junk) = if crate::caller_capable(21) {
+                (Ok(()), Err(FsError::InvalidData))
+            } else {
+                (
+                    Err(FsError::OperationNotPermitted),
+                    Err(FsError::OperationNotPermitted),
+                )
+            };
+            if kobj.attr_store("reset_subordinate", b"0\n") != Some(zero)
+                || kobj.attr_store("reset_subordinate", b"x\n") != Some(junk)
+            {
+                return TestResult::Fail("reset_subordinate parsing");
+            }
+        } else if kobj.has_attr("secondary_bus_number") || kobj.has_attr("reset_subordinate") {
+            return TestResult::Fail("bridge attributes on a non-bridge");
         }
         // `boot_vga` only on VGA functions; at most one default.
         if kobj.has_attr("boot_vga") != narf_bus::vgaarb::is_vga(d) {
@@ -363,6 +406,43 @@ fn smoke_sysfs_pci_bus_and_driver_files() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_bus_and_driver_files);
+
+/// `/sys/bus/pci/drivers_autoprobe`: `%d\n` of the bus flag, on at boot,
+/// mode 0644; a first byte of '0' turns it off, anything else back on.
+fn smoke_sysfs_pci_drivers_autoprobe() -> TestResult {
+    let root = get_root();
+    let Some(pci) = root.get_child("bus").and_then(|b| b.get_child("pci")) else {
+        return TestResult::Fail("no /sys/bus/pci");
+    };
+    let saved = narf_bus::pci_driver_core::drivers_autoprobe();
+    let result = (|| {
+        // No declared mode: the default, 0644 for a file with a store.
+        if pci.attr_mode("drivers_autoprobe").is_some()
+            || pci.attr_show("drivers_autoprobe").as_deref() != Some("1\n")
+        {
+            return Err("drivers_autoprobe must read 1 at boot, mode 0644");
+        }
+        if pci.attr_store("drivers_autoprobe", b"0\n") != Some(Ok(()))
+            || pci.attr_show("drivers_autoprobe").as_deref() != Some("0\n")
+            || narf_bus::pci_driver_core::drivers_autoprobe()
+        {
+            return Err("writing 0 did not turn autoprobe off");
+        }
+        if pci.attr_store("drivers_autoprobe", b"yes\n") != Some(Ok(()))
+            || pci.attr_show("drivers_autoprobe").as_deref() != Some("1\n")
+            || !narf_bus::pci_driver_core::drivers_autoprobe()
+        {
+            return Err("a non-'0' write did not turn autoprobe on");
+        }
+        Ok(())
+    })();
+    narf_bus::pci_driver_core::set_drivers_autoprobe(saved);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_drivers_autoprobe);
 
 fn smoke_sysfs_pci_resource_files() -> TestResult {
     let mut checked = 0;

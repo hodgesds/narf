@@ -37,11 +37,14 @@
 //! for orientation detection without re-reading from the TCPM.
 
 pub mod altmode;
+pub mod altmodes;
+pub mod bus;
 pub mod data_role;
 pub mod devices;
 pub mod mux;
 pub mod pd;
 mod port_mux;
+pub mod usb_power_delivery;
 
 pub use port_mux::{apply_deferred_typec_muxes, retry_deferred_typec_muxes};
 
@@ -62,6 +65,8 @@ use crate::fwnode::Fwnode;
 use crate::usb_role::{fwnode_usb_role_switch_get, UsbRole, UsbRoleSwitch};
 
 pub use altmode::AltMode;
+pub use altmodes::{AltmodeParent, TypecAltmode, TypecAltmodeDesc};
+pub use bus::{TypecAltmodeDriver, TypecAltmodeOps};
 pub use devices::{
     Accessory, PdIdentity, PlugType, PortType, PwrOpMode, TypecCableDesc, TypecCapability,
     TypecPartnerDesc, TypecRole,
@@ -241,6 +246,10 @@ struct ConnectorState {
     kobj: Option<alloc::sync::Weak<narf_filesystem::sysfs::Kobject>>,
     /// The orientation switch and mode mux (`typec_port.sw` / `.mux`).
     port_mux: port_mux::PortMux,
+    /// The port's, partner's and plugs' alternate-mode devices.
+    altmodes: altmodes::AltmodeSet,
+    /// The PD objects the port and partner link to.
+    pd: usb_power_delivery::PdLinks,
 }
 
 impl core::fmt::Debug for ConnectorState {
@@ -337,6 +346,8 @@ impl TypecConnector {
                 usb_role_deferred: false,
                 kobj: None,
                 port_mux: port_mux::PortMux::default(),
+                altmodes: altmodes::AltmodeSet::default(),
+                pd: usb_power_delivery::PdLinks::default(),
             }),
         }
     }

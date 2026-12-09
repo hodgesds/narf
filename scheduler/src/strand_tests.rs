@@ -99,9 +99,11 @@ fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Outlast the idle balancer's cache-hot window (`MIGRATION_COST_NS`).
+/// Outlast the idle balancer's cache-hot window (`sched/migration_cost_ns`).
 fn let_cool() {
-    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(2 * crate::MIGRATION_COST_NS));
+    narf_time::busy_wait_cycles(narf_time::ns_to_cycles(
+        2 * u64::from(crate::tunables::migration_cost_ns()),
+    ));
 }
 
 fn any_cpu_preferring(cpu: usize) -> TaskSpec {
@@ -2391,3 +2393,163 @@ kernel_test_in!(
     "scheduler/strand",
     smoke_scheduler_oldest_runnable_skips_cpu_outside_executor
 );
+
+/// Puts `sched/nr_migrate` and `sched/migration_cost_ns` back on drop.
+struct TunablesGuard;
+
+impl Drop for TunablesGuard {
+    fn drop(&mut self) {
+        crate::tunables::set_nr_migrate(crate::tunables::SCHED_NR_MIGRATE_BREAK);
+        crate::tunables::set_migration_cost_ns(crate::tunables::DEFAULT_MIGRATION_COST_NS);
+    }
+}
+
+fn ready_len(cpu: usize) -> usize {
+    crate::READY[cpu].lock().as_ref().map_or(0, |q| q.len())
+}
+
+/// The idle-balance tunables as Linux's `load_balance` uses them: a kicked
+/// idle pass (`CPU_IDLE`) moves half the busy CPU's runnable tasks
+/// (`calculate_imbalance` for one-CPU groups), at most `nr_migrate`; a
+/// newly-idle pass moves one (`detach_tasks` on a preemptible kernel);
+/// `nr_migrate` 0 moves nothing. `migration_cost_ns` -1 (`u32::MAX`) makes
+/// every task cache-hot and 0 none (`task_hot`).
+fn smoke_scheduler_idle_balance_tunables() -> TestResult {
+    use crate::{steal::NumaAwareSteal, tunables, IdleBalance};
+    reset_probes();
+    let _restore = TunablesGuard;
+    let Some(stuck) = StuckCpu::claim() else {
+        return TestResult::Skip("every CPU index has been online");
+    };
+    let me = narf_lib::percpu::current_cpu();
+    let victim = stuck.0;
+    let strategy = NumaAwareSteal::new();
+    stuck.set_running(true);
+    for slot in 0..PROBES {
+        if ready_probe_on(slot, victim, None).is_none() {
+            stuck.release();
+            return TestResult::Fail("could not queue the probes on the busy CPU");
+        }
+    }
+    let pass = |kind: IdleBalance, nr_migrate: u32| {
+        stuck.pass_scheduling_point();
+        crate::steal_from_victim(victim, me, &strategy, kind, nr_migrate as usize)
+    };
+    // 4 queued + 1 running: half of 5 is 2, but nr_migrate 1 caps the pass
+    // at 1. Then 3 queued + 1 running: half of 4 is 2.
+    let idle_capped = pass(IdleBalance::Idle, 1);
+    let idle = pass(IdleBalance::Idle, tunables::SCHED_NR_MIGRATE_BREAK);
+    let left_after_idle = ready_len(victim);
+    // 1 queued + 1 running left: every task hot, then none.
+    tunables::set_migration_cost_ns(u32::MAX);
+    let hot_cycles = tunables::migration_cost_cycles();
+    let hot = pass(IdleBalance::NewlyIdle, tunables::SCHED_NR_MIGRATE_BREAK);
+    tunables::set_migration_cost_ns(0);
+    let cold_cycles = tunables::migration_cost_cycles();
+    let cold = pass(IdleBalance::NewlyIdle, tunables::SCHED_NR_MIGRATE_BREAK);
+    // nr_migrate 0: the pass looks at nobody.
+    let refilled =
+        ready_probe_on(0, victim, None).is_some() && ready_probe_on(1, victim, None).is_some();
+    tunables::set_nr_migrate(0);
+    stuck.pass_scheduling_point();
+    let disabled = crate::steal_pass(
+        me,
+        &strategy,
+        1u64 << victim,
+        |cpu| cpu as usize == victim,
+        IdleBalance::Idle,
+    );
+    let left_disabled = ready_len(victim);
+    stuck.release();
+    reset_probes();
+    if idle_capped != 1 {
+        return TestResult::Fail("nr_migrate 1 did not cap an idle-balance pass at one task");
+    }
+    if idle != 2 || left_after_idle != 1 {
+        return TestResult::Fail("an idle-balance pass did not move half the runnable tasks");
+    }
+    if hot_cycles != u64::MAX || hot != 0 {
+        return TestResult::Fail("migration_cost_ns -1 did not make every task cache-hot");
+    }
+    if cold_cycles != 0 || cold != 1 {
+        return TestResult::Fail("migration_cost_ns 0 left a task cache-hot");
+    }
+    if !refilled || disabled || left_disabled != 2 {
+        return TestResult::Fail("nr_migrate 0 still moved a task");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/tunables", smoke_scheduler_idle_balance_tunables);
+
+/// `wake_on` (block `rq_affinity` 0 / 2): the woken task runs on the CPU
+/// asked for, moved at its next runnable enqueue — here the activation of
+/// its staged wake — not inside the wake. A task whose affinity forbids
+/// that CPU, or a CPU that is not online, keeps its own; the request is
+/// consumed either way.
+fn smoke_scheduler_wake_on_moves_wakee() -> TestResult {
+    reset_probes();
+    let me = narf_lib::percpu::current_cpu();
+    let aps = live_aps();
+    let Some(ap) = (0..MAX_CPUS).find(|cpu| aps & (1u64 << cpu) != 0) else {
+        return TestResult::Skip("needs a second CPU that really came up");
+    };
+    let offline = (1..MAX_CPUS)
+        .rev()
+        .find(|cpu| !narf_lib::smp::is_online(*cpu as u32));
+    let pinned = Affinity::pinned(CpuId(me as u32));
+    let (Some((_, moved_cell)), Some((_, pinned_cell))) = (
+        park_probe_on(0, 1, me, None),
+        park_probe_on(1, 1, me, Some(pinned)),
+    ) else {
+        reset_probes();
+        return TestResult::Fail("could not park the probes on this CPU");
+    };
+    let parked_offline = match offline {
+        Some(_) => park_probe_on(2, 1, me, None).map(|(_, cell)| cell),
+        None => None,
+    };
+    let (Some(w0), Some(w1)) = (take_waker(0), take_waker(1)) else {
+        reset_probes();
+        return TestResult::Fail("the probes published no waker");
+    };
+    crate::wake_on(&w0, ap as u32);
+    crate::wake_on(&w1, ap as u32);
+    let w2 = parked_offline.as_ref().and_then(|_| take_waker(2));
+    if let (Some(w), Some(cpu)) = (w2.as_ref(), offline) {
+        crate::wake_on(w, cpu as u32);
+    }
+    // This CPU activates the staged wakes; the movable one goes to the AP.
+    let ran = wait_for(WAKE_BOUND_NS, || {
+        crate::poll_one_round();
+        polls(0) == 2 && polls(1) == 2 && (w2.is_none() || polls(2) == 2)
+    });
+    let moved_to = PROBE_LAST_CPU[0].load(Ordering::Acquire);
+    let pinned_on = PROBE_LAST_CPU[1].load(Ordering::Acquire);
+    let offline_on = PROBE_LAST_CPU[2].load(Ordering::Acquire);
+    let consumed = [
+        Some(&moved_cell),
+        Some(&pinned_cell),
+        parked_offline.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .all(|cell| cell.wake_cpu.load(Ordering::Acquire) == crate::NO_WAKE_CPU);
+    reset_probes();
+    if !ran {
+        return TestResult::Fail("a task woken with wake_on did not run");
+    }
+    if moved_to != ap {
+        return TestResult::Fail("wake_on did not run the task on the CPU asked for");
+    }
+    if pinned_on != me {
+        return TestResult::Fail("wake_on moved a task its affinity pins");
+    }
+    if w2.is_some() && offline_on != me {
+        return TestResult::Fail("wake_on moved a task to an offline CPU");
+    }
+    if !consumed {
+        return TestResult::Fail("a wake_on request outlived the enqueue it was for");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("scheduler/wake_on", smoke_scheduler_wake_on_moves_wakee);

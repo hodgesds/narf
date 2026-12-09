@@ -21,6 +21,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -50,6 +51,10 @@ pub enum PciOpError {
     NotSupported,
     /// `-EPERM`.
     Permission,
+    /// `-EAGAIN` (a lock another operation holds).
+    Again,
+    /// `-ETIMEDOUT`.
+    TimedOut,
 }
 
 impl From<ProbeError> for PciOpError {
@@ -86,34 +91,31 @@ impl Drop for DeviceLockGuard {
 /// wait is bounded and keeps the pumps running.
 const DEVICE_LOCK_WAIT_MS: u64 = 10_000;
 
+/// Linux `device_trylock`: [`device_lock`] without waiting.
+pub fn device_trylock(addr: BusAddr) -> Option<DeviceLockGuard> {
+    let mut g = LOCKED.lock();
+    if g.contains(&addr) {
+        return None;
+    }
+    g.push(addr);
+    Some(DeviceLockGuard { addr })
+}
+
 /// Linux `device_lock` for a PCI function: serialises bind, unbind,
 /// driver_override, enable, reset and removal of the same function.
 pub fn device_lock(addr: BusAddr) -> Result<DeviceLockGuard, PciOpError> {
-    let try_take = || {
-        let mut g = LOCKED.lock();
-        if g.contains(&addr) {
-            false
-        } else {
-            g.push(addr);
-            true
-        }
-    };
-    if try_take() {
-        return Ok(DeviceLockGuard { addr });
+    if let Some(guard) = device_trylock(addr) {
+        return Ok(guard);
     }
-    let mut taken = false;
+    let mut taken = None;
     let _ = narf_scheduler::responsive_spin_until(
         || {
-            taken = try_take();
-            taken
+            taken = device_trylock(addr);
+            taken.is_some()
         },
         narf_time::Deadline::after_ms(DEVICE_LOCK_WAIT_MS),
     );
-    if taken {
-        Ok(DeviceLockGuard { addr })
-    } else {
-        Err(PciOpError::Busy)
-    }
+    taken.ok_or(PciOpError::Busy)
 }
 
 // ── driver_override ────────────────────────────────────────────────
@@ -462,6 +464,34 @@ pub(crate) fn device_attach(
         return None;
     }
     attach_with(authority, d, candidates).ok()
+}
+
+/// The PCI bus's `subsys_private::drivers_autoprobe`: on at boot
+/// (`bus_register`), read and written through `/sys/bus/pci/drivers_autoprobe`.
+static DRIVERS_AUTOPROBE: AtomicBool = AtomicBool::new(true);
+
+/// Whether a newly added function is offered to the drivers
+/// (`drivers_autoprobe_show`).
+pub fn drivers_autoprobe() -> bool {
+    DRIVERS_AUTOPROBE.load(Ordering::Acquire)
+}
+
+/// `drivers_autoprobe_store`. Explicit binding (`bind`, `drivers_probe`,
+/// `new_id`) ignores it, as in Linux.
+pub fn set_drivers_autoprobe(on: bool) {
+    DRIVERS_AUTOPROBE.store(on, Ordering::Release);
+}
+
+/// `device_initial_probe`: [`device_attach`] for a newly added function,
+/// only while `drivers_autoprobe` is on.
+pub(crate) fn device_initial_probe(
+    authority: &Cap<BusRegistryCap, Grant>,
+    d: &BusDevice,
+) -> Option<&'static str> {
+    if !drivers_autoprobe() {
+        return None;
+    }
+    device_attach(authority, d)
 }
 
 /// `drivers_probe_store`: attach a driver to the function named

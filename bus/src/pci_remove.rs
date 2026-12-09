@@ -218,9 +218,9 @@ fn rescan_scope(scope: Scope, authority: &Cap<BusRegistryCap, Grant>) -> usize {
         crate::vgaarb::device_added(d);
         emit(PciEvent::Added(*d));
     }
-    // pci_bus_add_devices → device_attach.
+    // pci_bus_add_devices → device_initial_probe.
     for d in &added {
-        let _ = crate::pci_driver_core::device_attach(authority, d);
+        let _ = crate::pci_driver_core::device_initial_probe(authority, d);
     }
     added.len()
 }

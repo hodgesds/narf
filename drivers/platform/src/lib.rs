@@ -21,6 +21,8 @@ extern crate alloc;
 pub mod ac_adapter;
 #[cfg(target_arch = "x86_64")]
 pub mod acer_wmi;
+/// ACPI device objects in sysfs and their physical nodes (`acpi_scan_init`).
+pub mod acpi_bus_sysfs;
 /// `/sys/firmware/acpi/interrupts/` (Linux `drivers/acpi/sysfs.c`).
 pub mod acpi_interrupts;
 #[cfg(target_arch = "x86_64")]
@@ -108,6 +110,8 @@ pub mod proc_thermal;
 /// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
 #[cfg(target_arch = "x86_64")]
 pub mod rtc_cmos;
+/// The ARM PL031 RTC's alarm, `rtc0`'s hardware on aarch64 (rtc-pl031).
+pub mod rtc_pl031;
 /// ACPI Smart Battery Subsystem (ACPI0002): SBS battery /
 /// selector / charger over the SMBus host. x86_64 only — the
 /// in-tree SMBus host is the ICH PIO controller and the power
@@ -166,10 +170,16 @@ pub mod registry;
 #[cfg(target_arch = "x86_64")]
 pub mod thinkpad_acpi;
 
+/// Dell battery charge control over the dell-smbios tokens (dell-laptop).
+#[cfg(target_arch = "x86_64")]
+pub mod dell_battery;
 /// Dell laptop platform driver.
 /// SMBIOS SMI commands, WMI hotkeys, keyboard backlight, battery charge limit.
 #[cfg(target_arch = "x86_64")]
 pub mod dell_laptop;
+/// The dell-smbios token layer (0xDA token table, token calls).
+#[cfg(target_arch = "x86_64")]
+pub mod dell_smbios;
 
 /// HP WMI platform driver.
 /// BIOS GUID queries, hotkeys, wireless toggle, Coolsense fan profile.
@@ -186,6 +196,9 @@ pub mod asus_wmi;
 #[cfg(target_arch = "x86_64")]
 pub mod ideapad_laptop;
 
+/// Samsung Galaxy Book battery charge limit (samsung-galaxybook).
+#[cfg(target_arch = "x86_64")]
+pub mod samsung_galaxybook;
 /// Samsung laptop platform driver.
 /// SABI SMI interface, hotkeys, performance mode, USB charge in sleep.
 #[cfg(target_arch = "x86_64")]
@@ -215,6 +228,8 @@ pub fn register_initcalls() {
     surface_acpi::register_initcalls();
     #[cfg(target_arch = "x86_64")]
     system76_acpi::register_initcalls();
+    // acpi_scan_init: the ACPI device objects, before any driver binds.
+    narf_init::register(Stage::Subsys, "acpi-scan", acpi_bus_sysfs::init);
     narf_init::register(Stage::Subsys, "smbus", || {
         smbus::register_pci_driver();
         InitResult::Ok
@@ -287,6 +302,16 @@ pub fn register_initcalls() {
             InitResult::NotPresent
         }
     });
+    // rtc-pl031: the devicetree PL031 behind /dev/rtc0 and rtc0/wakealarm
+    // on aarch64, its alarm a GIC SPI.
+    #[cfg(target_arch = "aarch64")]
+    narf_init::register(Stage::Subsys, "rtc-pl031", || {
+        if rtc_pl031::init() {
+            InitResult::Ok
+        } else {
+            InitResult::NotPresent
+        }
+    });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-battery", || {
         battery::init();
@@ -297,6 +322,14 @@ pub fn register_initcalls() {
         ac_adapter::init();
         InitResult::Ok
     });
+    // samsung-galaxybook: bound by ACPI HID (SAM0426..SAMB430), not
+    // through samsung-laptop's SMBIOS vendor gate.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(
+        Stage::Subsys,
+        "samsung-galaxybook",
+        samsung_galaxybook::galaxybook_probe_all,
+    );
     narf_init::register(Stage::Subsys, "acpi-thermal", || {
         thermal::init();
         InitResult::Ok

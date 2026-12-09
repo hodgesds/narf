@@ -354,6 +354,18 @@ pub(crate) trait Platform:
     fn suspend_panel_off(&self) -> bool {
         false
     }
+    /// `intel_dp_encoder_suspend`'s `intel_pps_vdd_off_sync`: a VDD force
+    /// a `drm_dp_aux` conversation left on the panel ([`crate::intel_dp_aux`])
+    /// is dropped now. Runs under this owner's mutex. Default: none.
+    fn aux_vdd_off_sync(&self) {}
+    /// The wait a session on the dark panel owes before it keeps this
+    /// owner: the power-up delay of a VDD force a `drm_dp_aux` channel is
+    /// sequencing, or the power-cycle delay its VDD drop started
+    /// (`wait_panel_power_cycle`, run by whoever powers the panel next).
+    /// The session waits with the owner released. Default: none.
+    fn panel_settle(&self) -> Option<Wait<'_>> {
+        None
+    }
     /// A vblank reference on Pipe A through a display interrupt owner
     /// (`drm_vblank_get`, its interrupt unmasked while held). Default: no
     /// display interrupt owner, and vblank waits read the frame counter.
@@ -437,6 +449,22 @@ impl Physical {
     fn nova(&self) -> bool {
         self.display30
             .is_some_and(|display| display.ip == crate::intel_gpu_xe2lpd::DisplayIp::NovaLakeS)
+    }
+
+    /// [`AuxConversation::view`].
+    fn aux_view(&self) -> crate::intel_dp_aux::AuxView<'_> {
+        use crate::intel_dp_aux::AuxView;
+        match self.generation {
+            Generation::LunarLake => AuxView::Xe2Lpd(crate::intel_gpu_xe2lpd::PicaFlushed(self)),
+            Generation::PantherLake if self.nova() => {
+                AuxView::Xe3pLpd(crate::intel_gpu_xe3plpd::View(self))
+            }
+            Generation::PantherLake => AuxView::Xe3Lpd(crate::intel_gpu_xe3lpd::View::new(
+                self,
+                self.display30.is_some_and(|d30| d30.flush),
+            )),
+            _ => AuxView::Xelpdp(self),
+        }
     }
 
     fn integrated_display_ip(&self) -> Option<crate::intel_gpu_xe2lpd::DisplayIp> {
@@ -780,6 +808,16 @@ impl Physical {
         }
     }
 }
+/// The panel's AUX A on display 14 and later (PSR's sink AUX): the
+/// XELPDP control word, which keeps `XELPDP_DP_AUX_CH_CTL_POWER_REQUEST`
+/// raised on every write (`skl_get_aux_send_ctl` for DISPLAY_VER >= 14), as
+/// the eDP backlight owner's channel does.
+pub(crate) fn psr_aux_a<W: crate::intel_gpu_aux::MmioWindow + ?Sized>(
+    io: &W,
+) -> crate::intel_gpu_aux::IntelAux<'_, W> {
+    crate::intel_gpu_aux::IntelAux::with_base(io, crate::intel_gpu_xelpg::XeLpgPort::A.aux_base())
+}
+
 impl Platform for Physical {
     fn published_epoch(&self) -> Option<u64> {
         let backend = crate::drm_registry::card(self.index)?.intel_user_backend()?;
@@ -983,22 +1021,18 @@ impl Platform for Physical {
         match self.generation {
             Generation::LunarLake => {
                 let pica = crate::intel_gpu_xe2lpd::PicaFlushed(self);
-                crate::intel_gpu_aux::IntelAux::new(&pica, crate::intel_gpu_ddi::Ddi::A)
-                    .transact(request, reply)
+                psr_aux_a(&pica).transact(request, reply)
             }
             Generation::PantherLake if self.nova() => {
                 let view = crate::intel_gpu_xe3plpd::View(self);
-                crate::intel_gpu_aux::IntelAux::new(&view, crate::intel_gpu_ddi::Ddi::A)
-                    .transact(request, reply)
+                psr_aux_a(&view).transact(request, reply)
             }
             Generation::PantherLake => {
                 let flush = self.display30.is_some_and(|d30| d30.flush);
                 let view = crate::intel_gpu_xe3lpd::View::new(self, flush);
-                crate::intel_gpu_aux::IntelAux::new(&view, crate::intel_gpu_ddi::Ddi::A)
-                    .transact(request, reply)
+                psr_aux_a(&view).transact(request, reply)
             }
-            _ => crate::intel_gpu_aux::IntelAux::new(self, crate::intel_gpu_ddi::Ddi::A)
-                .transact(request, reply),
+            _ => psr_aux_a(self).transact(request, reply),
         }
     }
     fn psr_wm_level_disabled(&self) -> Option<bool> {
@@ -1043,6 +1077,15 @@ impl Platform for Physical {
     /// off.
     fn suspend_panel_off(&self) -> bool {
         self.nova()
+    }
+    fn aux_vdd_off_sync(&self) {
+        crate::intel_dp_aux::edp_vdd_off_sync(&self.aux_view());
+    }
+    fn panel_settle(&self) -> Option<Wait<'_>> {
+        let ns = crate::intel_dp_aux::panel_settle_ns()?;
+        Some(Box::pin(narf_time::sleep(
+            core::time::Duration::from_nanos(ns),
+        )))
     }
     /// Display 9 with the Gen9 interrupt owner (`narf.intel.gen9_irq=1`):
     /// Pipe A's vblank interrupt (`bdw_enable_vblank`). Display 11 and
@@ -1443,6 +1486,65 @@ impl Display {
     /// The display's BAR0 region, for the HDMI KMS connector model.
     pub(crate) fn bar(&self) -> narf_bus::MmioRegion {
         self.platform.bar
+    }
+
+    /// DDI A drives the internal panel: Pipe A is claimed for it.
+    pub(crate) fn internal_panel(&self) -> bool {
+        self.platform.internal_primary_claimed()
+    }
+
+    /// One `drm_dp_aux` AUX transaction (or VDD step) on this display's
+    /// AUX channels ([`crate::intel_dp_aux`]), never held across a longer
+    /// sleep: the function resumed and in D0, this owner's mutex held, and
+    /// `DC_off` (the AUX power domain) held. The
+    /// panel's link training, PSR and PPS sequencing and every external
+    /// route change (TC connect, PHY ownership, AUX power) run under the
+    /// same mutex, as `intel_pps_lock` and `intel_digital_port_lock` keep
+    /// `intel_dp_aux_xfer` apart from them. `NoDevice` while the display is
+    /// suspended, failed or lost to a GT reset; `Busy` when `DC_off` is
+    /// refused.
+    pub(crate) async fn aux_conversation(&self) -> Result<AuxConversation<'_>, FsError> {
+        let rpm = self.platform.display_rpm().await?;
+        let state = self.state.lock().await;
+        if state.blocked
+            || state.failed
+            || self.platform.reset_lost()
+            || narf_bus::pci::power_state(&self.platform.cap, &self.platform.device)
+                != Ok(Some(narf_bus::pci::PciPowerState::D0))
+        {
+            return Err(FsError::NoDevice);
+        }
+        let power = crate::intel_gpu_dc_states::acquire_for_bar(
+            &self.platform.bar,
+            crate::intel_gpu_dc_states::DcUser::Aux,
+        )
+        .map_err(|_| FsError::Busy)?;
+        Ok(AuxConversation {
+            platform: &self.platform,
+            _state: state,
+            _power: power,
+            _rpm: rpm,
+        })
+    }
+}
+
+/// A held [`Display::aux_conversation`]. Released in order: the mutex,
+/// `DC_off`, the runtime-PM reference.
+#[derive(Debug)]
+pub(crate) struct AuxConversation<'a> {
+    platform: &'a Physical,
+    _state: MutexGuard<'a, State<Physical>>,
+    _power: crate::intel_gpu_dc_states::DcRef,
+    _rpm: Option<DisplayWakeref>,
+}
+
+impl AuxConversation<'_> {
+    /// The display's register view for AUX and PPS, the one its panel and
+    /// external passes use: display 14 raw, display 20 PICA-relocated with
+    /// Wa_15015404425's flushes, display 30 the Panther Lake view, display 35
+    /// the Nova Lake view.
+    pub(crate) fn view(&self) -> crate::intel_dp_aux::AuxView<'_> {
+        self.platform.aux_view()
     }
 }
 
@@ -2187,6 +2289,17 @@ impl<M: Platform> Device<M> {
         // touches a register, and stays active until the session ends.
         let rpm = self.platform.display_rpm().await?;
         let mut state = self.state.lock().await;
+        // A dark panel inside a `drm_dp_aux` VDD power-up delay or the
+        // power-cycle delay a VDD drop started: wait it out with the owner
+        // released, then take it again and re-check.
+        while state.panel_off {
+            let Some(settle) = self.platform.panel_settle() else {
+                break;
+            };
+            drop(state);
+            settle.await;
+            state = self.state.lock().await;
+        }
         if state.blocked || state.failed || self.platform.reset_lost() {
             return Err(FsError::NoDevice);
         }
@@ -2230,6 +2343,7 @@ impl<M: Platform> Device<M> {
         };
         guard.restore_console().await?;
         self.platform.color_restored();
+        self.platform.aux_vdd_off_sync();
         if self.platform.suspend_panel_off() {
             guard.panel_off().await?;
         }

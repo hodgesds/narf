@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The PCI bus-level projection: `/sys/bus/pci/{rescan,drivers_probe}`,
+//! The PCI bus-level projection:
+//! `/sys/bus/pci/{rescan,drivers_probe,drivers_autoprobe}`,
 //! `/sys/bus/pci/slots/`, `/sys/bus/pci/drivers/<drv>/{bind,unbind,
 //! new_id,remove_id}` and `/sys/kernel/iommu_groups/`, kept in step with
 //! the bus crate's add / remove / bind / unbind events.
@@ -77,6 +78,22 @@ pub(super) fn populate() {
     add_store_attr(&pci, "drivers_probe", 0o200, |buf| {
         narf_bus::pci_driver_core::drivers_probe(&authority(), name_arg(buf)?).map_err(errno)
     });
+    // `drivers_autoprobe_show` / `_store` (drivers/base/bus.c): a first
+    // byte of '0' turns it off, anything else on.
+    kobject_add_writable_attr(
+        &pci,
+        "drivers_autoprobe",
+        || {
+            format!(
+                "{}\n",
+                u8::from(narf_bus::pci_driver_core::drivers_autoprobe())
+            )
+        },
+        |buf| {
+            narf_bus::pci_driver_core::set_drivers_autoprobe(buf.first() != Some(&b'0'));
+            Ok(())
+        },
+    );
     sync_drivers();
     sync_slots();
     sync_iommu_groups();
@@ -207,6 +224,8 @@ fn removed(d: &BusDevice) {
     if let Some(kobj) = device_kobj(addr) {
         kobject_emit_uevent(&kobj, UeventAction::Remove);
         clear_bin_ops(&kobj);
+        // device_del → acpi_device_notify_remove → acpi_unbind_one.
+        super::acpi_bus::acpi_unbind_one(&kobj);
     }
     let root = get_root();
     if let Some(host) = root

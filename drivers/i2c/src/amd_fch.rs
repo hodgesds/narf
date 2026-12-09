@@ -22,7 +22,7 @@
 //!
 //! What this driver does today:
 //! - Discovers controllers via AML `_HID` (`AMDI0010 / AMDI0019 /
-//!   AMDI0510 / AMDI0011`) and `_CRS` (Memory32Fixed for MMIO,
+//!   AMDI0510 / AMD0010`) and `_CRS` (Memory32Fixed for MMIO,
 //!   ExtendedIrq for the GSI).
 //! - Maps the MMIO window directly via `MmioRegion { phys, len, kind:
 //!   Mmio32 { prefetchable: false } }` — these are platform devices,
@@ -74,16 +74,13 @@ use crate::{I2cBus, I2cError, I2cOp};
 // AMDI0019: Zen2 (Renoir / Lucienne) — the Zen2 laptop bring-up
 //           target this driver was written against.
 // AMDI0510: Some Zen3 SKUs (Cezanne).
-// AMDI0011: Some embedded V-series.
-// AMDI0020: Phoenix / Phoenix2 (Zen4) — added for the HawkPoint1
-//           laptop bring-up. Linux's i2c-designware-platdrv.c
-//           match table also lists this.
-// AMD0010 / AMD0020: same controllers under the legacy
-//           non-prefixed ID used by some firmware revisions.
-//           Linux matches both forms.
-const AMD_FCH_HIDS: &[&str] = &[
-    "AMDI0010", "AMDI0011", "AMDI0019", "AMDI0020", "AMDI0510", "AMD0010", "AMD0020",
-];
+// AMD0010: the same controller under the legacy non-prefixed ID some
+//           firmware revisions use.
+//
+// Only the `dw_i2c_acpi_match` AMD ids (i2c-designware-platdrv.c).
+// AMDI0011 is the MP2 I2C controller (i2c-amd-mp2-plat.c), and AMD0020 /
+// AMDI0020 are DesignWare UARTs (8250_dw.c), so none of them is listed.
+const AMD_FCH_HIDS: &[&str] = &["AMDI0010", "AMDI0019", "AMDI0510", "AMD0010"];
 
 // ── DW I2C register offsets ────────────────────────────────────────
 const IC_CON: u64 = 0x00;
@@ -201,6 +198,9 @@ pub struct AmdFchI2c<R = MmioDwRegs> {
     /// speed; `enable()` then programs the fixed default
     /// constants, exactly as before #772.
     bus_speed_hz: Option<u32>,
+    /// The adapter's parent below `/sys/devices` (`adap->dev.parent`),
+    /// set by probe from [`crate::adapter_parent::designware_parent`].
+    parent: Option<String>,
 }
 
 impl<R> core::fmt::Debug for AmdFchI2c<R> {
@@ -254,6 +254,7 @@ impl<R: DwRegs> AmdFchI2c<R> {
             enabled: AtomicBool::new(false),
             last_target: AtomicU8::new(0xff), // 0xff = sentinel "no cached target"
             bus_speed_hz: None,
+            parent: None,
         }
     }
 
@@ -268,6 +269,13 @@ impl<R: DwRegs> AmdFchI2c<R> {
     /// probe logging.
     pub fn bus_speed_hz(&self) -> Option<u32> {
         self.bus_speed_hz
+    }
+
+    /// Record the adapter's parent device, a path below `/sys/devices`
+    /// (`adap->dev.parent = dev->dev` in `i2c_dw_probe`). Probe calls
+    /// this before registering the adapter.
+    pub fn set_sysfs_parent(&mut self, parent: Option<String>) {
+        self.parent = parent;
     }
 
     #[inline]
@@ -542,6 +550,16 @@ impl<R: DwRegs> I2cBus for AmdFchI2c<R> {
         &self.name
     }
 
+    /// The controller's ACPI node, which the probe uses as the registry
+    /// key: `i2c_dw_probe` sets it as the adapter's node (`device_set_node`).
+    fn acpi_companion(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn sysfs_parent(&self) -> Option<String> {
+        self.parent.clone()
+    }
+
     /// `i2c_dw_probe_master` leaves `adap->name` empty, so
     /// `i2c_dw_probe` names it "Synopsys DesignWare I2C adapter"; the
     /// registry key stays the ACPI path.
@@ -680,7 +698,7 @@ pub fn probe_all() -> usize {
                 node.path,
                 hid
             );
-            if probe_one(&node.path).is_some() {
+            if probe_one(hid, &node.path).is_some() {
                 count += 1;
             }
         }
@@ -696,7 +714,7 @@ pub fn probe_all() -> usize {
     count
 }
 
-fn probe_one(path: &str) -> Option<()> {
+fn probe_one(hid: &str, path: &str) -> Option<()> {
     use core::fmt::Write;
 
     // Select only this driver-owned ACPI device. Copy its own scalar Name
@@ -767,7 +785,6 @@ fn probe_one(path: &str) -> Option<()> {
     // declares a speed; enable() keeps its fixed defaults.
     driver.set_bus_speed_hz(crate::dw_speed::bus_speed_hz(path));
     let bus_speed = driver.bus_speed_hz();
-    let driver = Arc::new(driver);
 
     if let Err(e) = driver.probe_component_type() {
         let _ = writeln!(
@@ -789,6 +806,10 @@ fn probe_one(path: &str) -> Option<()> {
         return None;
     }
 
+    // i2c_dw_probe: `adap->dev.parent = dev->dev`, the controller's
+    // platform device.
+    driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
+    let driver = Arc::new(driver);
     let registered = crate::registry::register_unique(driver.clone());
     let _ = writeln!(
         narf_console::Writer,

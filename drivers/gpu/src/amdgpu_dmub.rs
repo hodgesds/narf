@@ -871,6 +871,90 @@ impl Dmub {
         }
     }
 }
+impl Dmub {
+    /// One raw `DMUB_CMD__DP_AUX_ACCESS` request and its outbox reply, as
+    /// `amdgpu_dm_process_dmub_aux_transfer_sync` hands it to
+    /// `dm_dp_aux_transfer`: a NACK or DEFER is a reply, not an error, and a
+    /// write's reply byte (the sink's partial-write count) is returned in
+    /// `data` instead of failing the request. [`Dmub::aux`] keeps its
+    /// fail-on-anything-but-ACK contract for the driver's own users.
+    pub(crate) async fn aux_transfer(
+        &mut self,
+        channel: Channel,
+        instance: u8,
+        action: u8,
+        address: u32,
+        data: &mut [u8],
+    ) -> Result<AuxReply, Error> {
+        let command = aux_command(channel, instance, action, address, data)?;
+        self.command(command).await?;
+        self.poisoned = true;
+        let deadline = narf_time::Deadline::after_ms(200);
+        loop {
+            for _ in 0..32 {
+                let Some(reply) = self.outbox()? else {
+                    break;
+                };
+                if reply[0] != 1 || reply[8] != instance {
+                    continue;
+                }
+                let result = aux_transfer_reply(&reply, data);
+                if result != Err(Error::Invalid) {
+                    self.poisoned = false;
+                }
+                return result;
+            }
+            if deadline.expired() {
+                // As in `aux`: never submit another AUX request that could
+                // be handed this one's late reply.
+                self.poisoned = true;
+                return Err(Error::Timeout);
+            }
+            narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
+        }
+    }
+}
+
+/// A DMUB AUX reply (`struct aux_reply_data`): the reply nibble
+/// (`payload->reply[0]`: native bits 1:0, I2C bits 3:2), the reply's byte
+/// count bounded to its 16-byte buffer, and its first byte (a write's
+/// partial-write count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AuxReply {
+    pub(crate) reply: u8,
+    pub(crate) length: usize,
+    pub(crate) first: u8,
+}
+
+/// The reading of a `DMUB_OUT_CMD__DP_AUX_REPLY` that
+/// `amdgpu_dm_process_dmub_aux_transfer_sync` makes: `Firmware(result)`
+/// for a failed `aux_return_code_type`; otherwise the reply nibble (from
+/// the top nibble of `command` when that is set), the length, and up to
+/// `data.len()` reply bytes copied into `data`.
+pub(crate) fn aux_transfer_reply(reply: &[u8; 64], data: &mut [u8]) -> Result<AuxReply, Error> {
+    if reply[3] < 28 || reply[3] > 60 {
+        return Err(Error::Invalid);
+    }
+    if reply[9] != 0 {
+        return Err(Error::Firmware(reply[9]));
+    }
+    let command = reply[12];
+    let nibble = if command & 0xf0 != 0 {
+        (command >> 4) & 0xf
+    } else {
+        command & 0xf
+    };
+    // "Bound the reply to the scratch buffer it was read into."
+    let length = usize::from(reply[13]).min(16);
+    let n = length.min(data.len());
+    data[..n].copy_from_slice(&reply[16..16 + n]);
+    Ok(AuxReply {
+        reply: nibble,
+        length,
+        first: reply[16],
+    })
+}
+
 fn valid_pointer(value: u32, size: u32) -> bool {
     value < size && value % 64 == 0
 }

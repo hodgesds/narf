@@ -46,6 +46,17 @@
 //! requests ([`crate::BlockQueue::supports_sg`]) can carry the result. A
 //! request that cannot be re-described goes to the device whole.
 //!
+//! * **Completion CPU** (`rq_affinity`) — a request remembers the CPU it
+//!   was submitted on (`rq->mq_ctx->cpu`). NARF finishes a request in the
+//!   submitting task, so the CPU a completion's wake runs that task on is
+//!   the CPU the completion work runs on: 2 (`QUEUE_FLAG_SAME_FORCE`) the
+//!   submitting CPU, 0 the CPU the completion fired on (the interrupt's),
+//!   through `narf_scheduler::wake_on` ([`completion_cpu`], after
+//!   `blk_mq_complete_need_ipi`). 1 (`QUEUE_FLAG_SAME_COMP`, the default) is
+//!   the executor's ordinary wake placement: the task's CPU, which is the
+//!   submitting CPU unless the task has moved, or an idle CPU sharing its
+//!   cache.
+//!
 //! Lock order: `Stage::st` → `Entry::st` → `WakeList::wakers`. No lock is
 //! held across a driver call or a poll.
 
@@ -353,11 +364,13 @@ fn issue(inner: &Arc<dyn BlockQueue>, req: Req) -> (BoxedCompletion, Option<Cap<
 struct Tag {
     knobs: Arc<QueueKnobs>,
     hctx: usize,
+    /// The tag's number in its hardware queue (`rq->tag`).
+    num: u32,
 }
 
 impl Drop for Tag {
     fn drop(&mut self) {
-        self.knobs.stage.release(self.hctx, &self.knobs);
+        self.knobs.stage.release(self.hctx, self.num, &self.knobs);
     }
 }
 
@@ -414,22 +427,105 @@ impl Drop for Inflight {
 }
 
 /// The future of a request that got a tag at submission.
-struct InflightFuture(Inflight);
+struct InflightFuture {
+    inflight: Inflight,
+    /// The submitting CPU.
+    cpu: u32,
+    /// The waker the request is polled with while `rq_affinity` is not 1.
+    wake: Option<Arc<CompletionWake>>,
+}
 
 impl Future for InflightFuture {
     type Output = BlockCompletion;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<BlockCompletion> {
-        self.get_mut().0.poll_done(cx)
+        let this = self.get_mut();
+        if this.inflight.knobs.rq_affinity() == 1 {
+            return this.inflight.poll_done(cx);
+        }
+        let knobs = &this.inflight.knobs;
+        let wake = this.wake.get_or_insert_with(|| {
+            Arc::new(CompletionWake {
+                waker: IrqSafeSpinLock::new(None),
+                cpu: this.cpu,
+                knobs: knobs.clone(),
+            })
+        });
+        {
+            let mut w = wake.waker.lock();
+            if !w.as_ref().is_some_and(|old| old.will_wake(cx.waker())) {
+                *w = Some(cx.waker().clone());
+            }
+        }
+        let waker = Waker::from(wake.clone());
+        this.inflight.poll_done(&mut Context::from_waker(&waker))
+    }
+}
+
+/// Where a completion's wake should run the submitting task
+/// (`blk_mq_complete_need_ipi` with `rq_affinity` 0 / 2): 2 the submitting
+/// CPU while it is online, else the completing CPU; 0 the completing CPU.
+/// `None` for 1: the executor's own placement.
+pub(crate) fn completion_cpu(
+    rq_affinity: u8,
+    submit_cpu: u32,
+    completing_cpu: u32,
+    online: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    match rq_affinity {
+        2 if online(submit_cpu) => Some(submit_cpu),
+        0 | 2 => Some(completing_cpu),
+        _ => None,
+    }
+}
+
+/// Wake `waker` for a request submitted on `submit_cpu` that completed on
+/// this CPU, per the queue's `rq_affinity`.
+fn complete_wake(waker: &Waker, knobs: &QueueKnobs, submit_cpu: u32) {
+    let here = narf_lib::percpu::current_cpu() as u32;
+    match completion_cpu(
+        knobs.rq_affinity(),
+        submit_cpu,
+        here,
+        narf_lib::smp::is_online,
+    ) {
+        Some(cpu) => narf_scheduler::wake_on(waker, cpu),
+        None => waker.wake_by_ref(),
+    }
+}
+
+/// The waker a request with `rq_affinity` 0 or 2 is polled with: the
+/// device's completion lands here and wakes the submitter per
+/// [`completion_cpu`].
+struct CompletionWake {
+    waker: IrqSafeSpinLock<Option<Waker>>,
+    cpu: u32,
+    knobs: Arc<QueueKnobs>,
+}
+
+impl alloc::task::Wake for CompletionWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        let waker = self.waker.lock().clone();
+        if let Some(waker) = waker {
+            complete_wake(&waker, &self.knobs, self.cpu);
+        }
     }
 }
 
 // ── queued requests ──────────────────────────────────────────────
 
 /// The wakers of an entry's parts; also the waker its in-flight request is
-/// polled with, so the device's completion wakes every part.
+/// polled with, so the device's completion wakes every part (per the
+/// queue's `rq_affinity`, toward the CPU the request was submitted on).
 struct WakeList {
     wakers: IrqSafeSpinLock<Vec<Option<Waker>>>,
     epoch: AtomicU64,
+    /// The CPU the entry's request was submitted on (a merged submission
+    /// completes with the request it joined).
+    cpu: u32,
+    knobs: Arc<QueueKnobs>,
 }
 
 impl WakeList {
@@ -454,14 +550,26 @@ impl WakeList {
             w.wake_by_ref();
         }
     }
+
+    /// The device completed the request: wake every part per
+    /// `rq_affinity`.
+    fn complete(&self) {
+        if self.knobs.rq_affinity() == 1 {
+            return self.wake_all();
+        }
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        for w in self.wakers.lock().iter().flatten() {
+            complete_wake(w, &self.knobs, self.cpu);
+        }
+    }
 }
 
 impl alloc::task::Wake for WakeList {
     fn wake(self: Arc<Self>) {
-        self.wake_all();
+        self.complete();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        self.wake_all();
+        self.complete();
     }
 }
 
@@ -526,6 +634,8 @@ impl Entry {
             wake: Arc::new(WakeList {
                 wakers: IrqSafeSpinLock::new(Vec::new()),
                 epoch: AtomicU64::new(0),
+                cpu: narf_lib::percpu::current_cpu() as u32,
+                knobs: path.knobs.clone(),
             }),
         })
     }
@@ -738,8 +848,47 @@ impl Drop for PartFuture {
 struct Hctx {
     /// Tags in use.
     busy: u32,
+    /// Which tags are in use, bit `n` for tag `n` (`bitmap_tags`).
+    tags: Vec<u64>,
     /// Requests waiting for a tag, oldest first.
     waiting: VecDeque<Arc<Entry>>,
+}
+
+impl Hctx {
+    /// Take the lowest free tag. Only called below `nr_requests` in use,
+    /// so the number is below it too.
+    fn take_tag(&mut self) -> u32 {
+        let word = match self.tags.iter().position(|w| *w != u64::MAX) {
+            Some(i) => i,
+            None => {
+                self.tags.push(0);
+                self.tags.len() - 1
+            }
+        };
+        let bit = self.tags[word].trailing_ones();
+        self.tags[word] |= 1 << bit;
+        self.busy += 1;
+        word as u32 * 64 + bit
+    }
+
+    /// Return tag `num`.
+    fn put_tag(&mut self, num: u32) {
+        if let Some(w) = self.tags.get_mut(num as usize / 64) {
+            *w &= !(1 << (num % 64));
+        }
+        self.busy = self.busy.saturating_sub(1);
+    }
+}
+
+/// One hardware queue's tags, for `/sys/kernel/debug/block/<disk>/hctxN/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HctxTags {
+    /// Tags in use.
+    pub busy: u32,
+    /// Bit `n` set while tag `n` is in use.
+    pub bitmap: Vec<u64>,
+    /// Requests waiting for a tag.
+    pub waiting: usize,
 }
 
 /// One task's plug.
@@ -786,10 +935,24 @@ impl Stage {
             .collect()
     }
 
-    /// Return a tag of `hctx` and dispatch what waits for it.
-    fn release(&self, hctx: usize, knobs: &QueueKnobs) {
+    /// Each hardware queue's tags (none before the first request).
+    pub(crate) fn hctx_tags(&self) -> Vec<HctxTags> {
+        self.st
+            .lock()
+            .hctx
+            .iter()
+            .map(|h| HctxTags {
+                busy: h.busy,
+                bitmap: h.tags.clone(),
+                waiting: h.waiting.len(),
+            })
+            .collect()
+    }
+
+    /// Return tag `num` of `hctx` and dispatch what waits for it.
+    fn release(&self, hctx: usize, num: u32, knobs: &QueueKnobs) {
         if let Some(h) = self.st.lock().hctx.get_mut(hctx) {
-            h.busy = h.busy.saturating_sub(1);
+            h.put_tag(num);
         }
         self.kick(hctx, knobs);
     }
@@ -809,12 +972,13 @@ impl Stage {
                 let Some(entry) = h.waiting.pop_front() else {
                     return;
                 };
-                h.busy += 1;
-                entry
+                (entry, h.take_tag())
             };
+            let (entry, num) = entry;
             let tag = Tag {
                 knobs: entry.knobs.clone(),
                 hctx,
+                num,
             };
             entry.dispatch(tag);
         }
@@ -1096,7 +1260,8 @@ impl Path<'_> {
         let merges = knobs.nomerges() != 2;
         let task = narf_scheduler::current_task_id().raw();
         let nr_hw = knobs.nr_hw_queues() as usize;
-        let hctx = narf_lib::percpu::current_cpu() % nr_hw;
+        let cpu = narf_lib::percpu::current_cpu();
+        let hctx = cpu % nr_hw;
         let mut st = stage.st.lock();
         if st.hctx.len() < nr_hw {
             st.hctx.resize_with(nr_hw, Hctx::default);
@@ -1153,17 +1318,20 @@ impl Path<'_> {
         let charge = charge.take().expect("unmerged charge");
         let h = &mut st.hctx[hctx];
         if h.waiting.is_empty() && h.busy < knobs.nr_requests().max(1) {
-            h.busy += 1;
+            let num = h.take_tag();
             drop(st);
             let tag = Tag {
                 knobs: knobs.clone(),
                 hctx,
+                num,
             };
             let (owner, op, bytes) = charge.into_parts();
             let io = self.accounting.start_request(op, bytes, owner);
-            return Box::pin(InflightFuture(Inflight::start(
-                self.inner, req, tag, io, knobs,
-            )));
+            return Box::pin(InflightFuture {
+                inflight: Inflight::start(self.inner, req, tag, io, knobs),
+                cpu: cpu as u32,
+                wake: None,
+            });
         }
         // 4. Wait for a tag.
         let entry = Entry::new(self, hctx, req, charge);

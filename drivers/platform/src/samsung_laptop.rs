@@ -22,6 +22,14 @@
 //!   - `samsung_laptop_brightness_*` (line ~540) — SABI backlight.
 //!   - `samsung_keymap[]` (line ~730) — hotkey sparse keymap.
 //! - `drivers/platform/x86/samsung-q10.c` — older Samsung Q10 variant.
+//!
+//! LINUX-GAP: SABI is only encoded here, never invoked: Linux finds the
+//! `SwSmi@` signature in the F0000 BIOS segment, ioremaps the SABI
+//! interface it points at and triggers it with an `outb` to the SMI port
+//! (`sabi_command`), and refuses to load at all on an EFI boot
+//! (`efi_enabled(EFI_BOOT)`). So `battery_life_extender` (SABI
+//! `get/set_battery_life_extender`) is not provided. Galaxy Books' charge
+//! limit goes through ACPI instead (`crate::samsung_galaxybook`).
 
 extern crate alloc;
 

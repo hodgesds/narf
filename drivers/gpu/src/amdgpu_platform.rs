@@ -3091,6 +3091,33 @@ pub(crate) async fn graphics_owner() -> Graphics {
     Graphics(DISPLAY.lock().await)
 }
 
+/// The display owner, locked for one DP AUX conversation of the
+/// I2C-over-AUX adapters and `/dev/drm_dp_aux<N>` (`amdgpu_dm_aux`): the
+/// lock the display task holds across its own AUX users (sink discovery,
+/// link training, modesets), so a userspace request queues behind them.
+pub(crate) struct AuxOwner(narf_lib::mutex::MutexGuard<'static, Option<Display>>);
+impl AuxOwner {
+    /// One raw AUX request through the display's DMUB transport. `Busy`
+    /// before the firmware booted and after a suspend stopped it.
+    pub(crate) async fn aux_transfer(
+        &mut self,
+        channel: crate::amdgpu_dmub::Channel,
+        instance: u8,
+        action: u8,
+        address: u32,
+        data: &mut [u8],
+    ) -> Result<crate::amdgpu_dmub::AuxReply, Error> {
+        let display = self.0.as_mut().ok_or(Error::Busy)?;
+        display
+            .loader
+            .aux_transfer(channel, instance, action, address, data)
+            .await
+    }
+}
+pub(crate) async fn aux_owner() -> AuxOwner {
+    AuxOwner(DISPLAY.lock().await)
+}
+
 pub(crate) fn start() -> bool {
     // Telemetry is independent of display: attach the APU SMU owner
     // first: DCN2.1 captures its display levels through that sole PPSMU
@@ -3206,6 +3233,10 @@ pub(crate) fn start() -> bool {
         evicted: Vec::new(),
     });
     drop(owner);
+    // Its DP / eDP AUX channels as "AMDGPU DM aux hw bus <N>" adapters and
+    // /dev/drm_dp_aux<N> (amdgpu_dm_initialize_dp_connector,
+    // drm_dp_aux_register), with the display owner released.
+    crate::amdgpu_dm_aux::install_apu();
     crate::amdgpu_usbc::observe_connectors();
     narf_scheduler::spawn(async {
         {

@@ -112,6 +112,27 @@ fn wait<F: Future>(f: F) -> F::Output {
     narf_filesystem::wait_sync(f)
 }
 
+/// The uevents for `devpath` since the reader's last drain. The uevent ring
+/// is global: other subsystems (a deferred PCI bind, a task another CPU
+/// runs) can send events in the same window, so a smoke looks only at its
+/// own device's.
+fn drain_for(events: &mut UeventReader, devpath: &str) -> Vec<UeventEnv> {
+    let mut mine = Vec::new();
+    loop {
+        let batch = events.drain(64);
+        if batch.is_empty() {
+            return mine;
+        }
+        mine.extend(batch.into_iter().filter(|e| e.devpath == devpath));
+    }
+}
+
+/// `DEVPATH` of a sysfs node: its path below `/sys`.
+fn devpath_of(kobj: &Kobject) -> String {
+    let path = kobj.path();
+    path.strip_prefix("/sys").unwrap_or(&path).to_string()
+}
+
 /// Poll `f` once with a waker that does nothing.
 fn poll_once<F: Future>(f: core::pin::Pin<&mut F>) -> Poll<F::Output> {
     f.poll(&mut Context::from_waker(Waker::noop()))
@@ -178,6 +199,8 @@ fn finish(r: Result<(), &'static str>) -> TestResult {
 /// parented one in its parent's `usb_role/` glue directory; both are linked
 /// from `/sys/class/usb_role`, carry the `usb_role_switch` uevent and the
 /// software-node links, and are announced with `KOBJ_ADD`.
+const FAKE_SW_DEVPATH: &str = "/devices/virtual/usb_role/fake_sw-role-switch";
+
 fn smoke_usb_role_class_layout() -> TestResult {
     reset();
     let r = (|| {
@@ -197,6 +220,17 @@ fn smoke_usb_role_class_layout() -> TestResult {
         if sw.name() != "fake_sw-role-switch" {
             return Err("switch not named <parent>-role-switch");
         }
+        // device_register: KOBJ_ADD, with the type's DEVTYPE and
+        // usb_role_switch_uevent's variable.
+        let added = drain_for(&mut events, FAKE_SW_DEVPATH);
+        if added.len() != 1
+            || added[0].action != UeventAction::Add
+            || added[0].subsystem != "usb_role"
+            || extra(&added[0], "DEVTYPE") != Some("usb_role_switch")
+            || extra(&added[0], "USB_ROLE_SWITCH") != Some("fake_sw-role-switch")
+        {
+            return Err("KOBJ_ADD missing or wrong");
+        }
         let class = class_register("usb_role");
         if class.get_symlink("fake_sw-role-switch").as_deref()
             != Some("../../devices/virtual/usb_role/fake_sw-role-switch")
@@ -205,8 +239,14 @@ fn smoke_usb_role_class_layout() -> TestResult {
         }
         let dev = path(&["devices", "virtual", "usb_role", "fake_sw-role-switch"])
             .ok_or("virtual device node missing")?;
-        if !dev.has_attr("role") || dev.attr_store("role", b"none").is_none() {
+        if !dev.has_attr("role") || dev.attr_store("role", b"none") != Some(Ok(())) {
             return Err("role not writable with allow_userspace_control");
+        }
+        // role_store → usb_role_switch_set_role: KOBJ_CHANGE, even when the
+        // role does not change.
+        let changed = drain_for(&mut events, FAKE_SW_DEVPATH);
+        if changed.len() != 1 || changed[0].action != UeventAction::Change {
+            return Err("role write did not send KOBJ_CHANGE");
         }
         if dev.attr_show("uevent").as_deref()
             != Some("DEVTYPE=usb_role_switch\nUSB_ROLE_SWITCH=fake_sw-role-switch\n")
@@ -230,16 +270,6 @@ fn smoke_usb_role_class_layout() -> TestResult {
             != Some("../../../devices/virtual/usb_role/fake_sw-role-switch")
         {
             return Err("swnode back-link wrong");
-        }
-        let added = events.drain(8);
-        if added.len() != 1
-            || added[0].action != UeventAction::Add
-            || added[0].devpath != "/devices/virtual/usb_role/fake_sw-role-switch"
-            || added[0].subsystem != "usb_role"
-            || extra(&added[0], "DEVTYPE") != Some("usb_role_switch")
-            || extra(&added[0], "USB_ROLE_SWITCH") != Some("fake_sw-role-switch")
-        {
-            return Err("KOBJ_ADD missing or wrong");
         }
 
         // Parented, named, no userspace control.
@@ -286,14 +316,11 @@ fn smoke_usb_role_class_layout() -> TestResult {
         if dup.err() != Some(EEXIST) {
             return Err("duplicate name not refused with EEXIST");
         }
-        let _ = events.drain(8);
+        let sw2_devpath = "/devices/pci0000:00/0000:00:14.0/usb_role/intel_xhci_usb_sw-role-switch";
+        let _ = drain_for(&mut events, sw2_devpath);
         usb_role_switch_unregister(&sw2);
-        let removed = events.drain(8);
-        if removed.len() != 1
-            || removed[0].action != UeventAction::Remove
-            || removed[0].devpath
-                != "/devices/pci0000:00/0000:00:14.0/usb_role/intel_xhci_usb_sw-role-switch"
-        {
+        let removed = drain_for(&mut events, sw2_devpath);
+        if removed.len() != 1 || removed[0].action != UeventAction::Remove {
             return Err("KOBJ_REMOVE missing on unregister");
         }
         if xhci.get_child("usb_role").is_some()
@@ -396,10 +423,10 @@ fn smoke_usb_role_api_and_change_uevent() -> TestResult {
         .map_err(|_| "register failed")?;
         let mut events = UeventReader::new();
         wait(usb_role_switch_set_role(Some(&sw), UsbRole::Host)).map_err(|_| "set host failed")?;
-        let ev = events.drain(8);
+        let dwc3 = "/devices/virtual/usb_role/dwc3.0.auto-role-switch";
+        let ev = drain_for(&mut events, dwc3);
         if ev.len() != 1
             || ev[0].action != UeventAction::Change
-            || ev[0].devpath != "/devices/virtual/usb_role/dwc3.0.auto-role-switch"
             || extra(&ev[0], "USB_ROLE_SWITCH") != Some("dwc3.0.auto-role-switch")
         {
             return Err("set_role did not send KOBJ_CHANGE");
@@ -412,7 +439,9 @@ fn smoke_usb_role_api_and_change_uevent() -> TestResult {
             return Err("get did not read the provider");
         }
         fake.fail.store(EBUSY, Ordering::Relaxed);
-        if wait(sw.set_role(UsbRole::None)) != Err(EBUSY) || !events.drain(8).is_empty() {
+        if wait(sw.set_role(UsbRole::None)) != Err(EBUSY)
+            || !drain_for(&mut events, dwc3).is_empty()
+        {
             return Err("failed set sent a uevent or lost the errno");
         }
         fake.fail.store(0, Ordering::Relaxed);
@@ -477,7 +506,7 @@ fn smoke_usb_role_set_sleeps_under_lock() -> TestResult {
         if poll_once(first.as_mut()) != Poll::Ready(Ok(())) {
             return Err("first set did not finish once the provider woke");
         }
-        if events.drain(8).len() != 1 {
+        if drain_for(&mut events, "/devices/virtual/usb_role/gate-role-switch").len() != 1 {
             return Err("first set's uevent missing");
         }
         if poll_once(second.as_mut()) != Poll::Ready(Ok(())) {
@@ -741,18 +770,19 @@ fn smoke_typec_data_role_attr() -> TestResult {
         if show() != "host [device]\n" {
             return Err("DRD port without preference does not start as device");
         }
+        let port_devpath = devpath_of(&port);
         let mut events = UeventReader::new();
         conn.set_data_role(DataRole::Host);
         if show() != "[host] device\n" {
             return Err("host role not shown bracketed");
         }
-        let ev = events.drain(8);
+        let ev = drain_for(&mut events, &port_devpath);
         if ev.len() != 1 || ev[0].action != UeventAction::Change {
             return Err("data role change did not send KOBJ_CHANGE");
         }
         conn.set_data_role(DataRole::Host);
         conn.set_data_role(DataRole::Dual);
-        if !events.drain(8).is_empty() || show() != "[host] device\n" {
+        if !drain_for(&mut events, &port_devpath).is_empty() || show() != "[host] device\n" {
             return Err("unchanged or unresolved role was announced");
         }
         // No dr_set: EOPNOTSUPP before the parse.

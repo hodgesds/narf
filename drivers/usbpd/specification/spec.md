@@ -117,11 +117,14 @@ exists to avoid competing with firmware for the same controller.
   the audio / debug accessory modes) then the role then the orientation; on
   a partner-type change, mode then role; on disconnect, role none,
   orientation none (UCSI 2.0+ only: 1.x reports none) and the safe state.
-  Alternate-mode mux states are not sent from UCSI: that needs the partner's
-  alternate modes and Linux's Type-C altmode bus with UCSI's DP / TBT VDM
-  emulation, which NARF does not have. The switch and mux calls are awaited
-  like the role switch: the provider may sleep (the Intel PMC mux waits for
-  the PMC IPC).
+  Alternate-mode mux states come through the Type-C bus (below), not from
+  here. The switch and mux calls are awaited like the role switch: the
+  provider may sleep (the Intel PMC mux waits for the PMC IPC).
+- `acpi_glue::acpi_find_child_device(parent, adr, check_children)` is
+  `glue.c`'s child-by-`_ADR` lookup with its `_STA` / `_HID` / video
+  scoring among duplicates (`acpi_find_child` over `AcpiChildFacts`);
+  `acpi_child_nodes(parent)` lists a companion's child nodes in order.
+  `dp_gpu_bridge` re-exports `Fwnode` for GPU drivers.
 - `fwnode_acpi::install` serves ACPI firmware nodes to
   `narf_drivers_extcon::fwnode`: `_DSD` device properties, child `Device`
   objects, references to devices, `_STA` availability; `_DSD` data subnodes
@@ -142,10 +145,57 @@ exists to avoid competing with firmware for the same controller.
   (accessory from CC), the power operation mode follows Rp and the
   contract, VCONN follows the engine that owns the attach, an identified
   SOP' cable registers with its plug, and detach removes cable and partner.
+- UCSI alternate modes (`ucsi_altmodes`): GET_ALTERNATE_MODES is read for
+  the connector at init (up to `num_alt_modes`) and for the partner and
+  SOP' plug per connection, deduplicated as `ucsi_altmode_is_duplicate`
+  does (`Connector::modes`, `partner_modes`, `plug_modes`). The modes
+  register as Type-C class alternate modes: the connector's when the port
+  is first available, the partner's once it is registered with a PD
+  contract, the plug's with the plug. The partner modes' `active` follows
+  the CAM at registration, on a CAM change and on a partner change. The
+  partner's modes go first at disconnect. `PpmCommands` /
+  `register_ppm(path, ..)` give the alternate-mode operations the PPM's
+  command path; `ucsi_acpi` serializes it with its own polls behind one
+  async lock.
+- UCSI Power Delivery objects (`ucsi_pd`): with `UCSI_CAP_PDO_DETAILS`,
+  GET_PDOS is read four PDOs at a time, up to seven. The connector's source
+  and sink PDOs are read at init (`Connector::port_pdos`). The partner's
+  are read once per connection under a PD contract, source then sink
+  (`partner_pdos`, where `None` means a failed read). The connector's
+  `pd<N>`, with the PPM's PD revision, registers with the first available
+  state and the port links to it. A PD partner's object registers under
+  the partner. A failed read stops it as `ucsi_register_partner_pdos`
+  does. Otherwise it gets its capabilities and the partner's link. It goes
+  first at disconnect.
+- DisplayPort over UCSI (`ucsi_displayport`): the connector's DisplayPort
+  mode (or NVIDIA VirtualLink) has its VDO completed with DP signalling,
+  receptacle and pin assignments C / D / E. Its ops answer the DisplayPort
+  driver as `ucsi/displayport.c` does:
+  - Enter checks GET_CURRENT_CAM: success for this mode current,
+    `-EBUSY` for another;
+  - Status Update gets a Status VDO guessed from the capabilities;
+  - with `UCSI_CAP_ALT_MODE_OVERRIDE`, Configure sends `SET_NEW_CAM` with
+    the Configure VDO and Exit sends `SET_NEW_CAM` to leave;
+  - without it, only the first Enter and Configure are answered.
+  Answers are sent from class work; `ucsi_displayport_remove_partner` drops
+  pending ones.
+- DisplayPort Alt Mode driver (`typec_displayport`, `typec_displayport_init`):
+  binds partner modes of SVID 0xff01 on the Type-C bus when the port is the
+  data host and the pin assignments meet. It runs Enter, Status Update and
+  Configure with Linux's pin-assignment choice, and sets the mux to the
+  safe state and then `TYPEC_DP_STATE_<pin>` with the Status / Configure
+  VDOs. HPD goes to
+  `dp_gpu_bridge::drm_connector_oob_hotplug_event(fwnode, connected)`, for
+  the connector the port's `displayport` reference names (or the port's
+  node). A bridge claims it through `oob_hotplug_event`; the default is
+  `NoSuchConnector`. The `displayport/` group has `configuration`,
+  `pin_assignment`, `hpd` and `irq_hpd`. Cable-plug (SOP') ops are absent:
+  a plug mode is dropped as Linux drops one whose Enter fails.
 
 ## 4. Invariants
 
-A single task owns each PPM. Command completion and acknowledgement complete
+A single task owns each PPM; the alternate-mode operations' commands take
+the same async lock between its polls. Command completion and acknowledgement complete
 before another command starts; command errors still receive an ACK. Connector
 changes are preserved independently. Transport/ACK failure or cancelled
 commands poison the PPM until reset. Shared-memory accesses and all firmware

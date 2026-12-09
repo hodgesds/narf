@@ -464,7 +464,37 @@ registration, and the register cache across suspend.
   `/sys/class/i2c-dev/i2c-<N>` (`name`, `dev` = `89:<N>`, `uevent`) with
   `/sys/dev/char/89:<N>`, and `/dev/i2c-<N>` (char 89:N, 0600 root:root).
   Clients appear as `<N>-<addr %04x>` with `name`, `modalias`
-  (`i2c:<name>`) and `uevent` (`MODALIAS=`).
+  (`i2c:<name>`) and `uevent` (`MODALIAS=`). Links are relative as
+  `kernfs_get_target_path` makes them (the class device's `device` is
+  `../../../i2c-<N>`); `i2c_dev::adapter_sysfs_path(adapter)` is the
+  adapter's directory. The DesignWare LPSS / FCH adapters sit under the
+  controller's platform device, `adapter_parent::designware_parent(hid,
+  handle)`: `acpi_platform_device` bound to `i2c_designware`
+  (`dw_i2c_acpi_match` ids) or `intel-lpss` (`intel_lpss_acpi_ids`), else
+  the ACPI device's existing physical node, else none (LINUX-GAP: no
+  `i2c_designware.<id>` MFD cell under `intel-lpss`).
+  `I2cBus::acpi_companion()` names an adapter's ACPI node (default
+  `None`): the DesignWare LPSS / FCH controller's node; for i801 the
+  companion of its PCI function (`acpi_use_parent_companion`,
+  `adapter_parent::pci_function_companion(path)`, the object the function
+  was bound to); for each piix4 port that companion's child with `_ADR`
+  `hw_port_nr` (main ports 0, 2; aux 1; `acpi_preset_companion`,
+  `adapter_parent::preset_companion(parent, addr)`). The adapter directory
+  is bound to it (`firmware_node` / `physical_node`, `acpi_device_notify`)
+  while published. Registering such an adapter runs
+  `acpi::register_devices` (`i2c_acpi_register_devices`): every scanned
+  `Device` that is present or functional, not `LNXVIDEO`, not in
+  `ignore_serial_bus_ids`, and whose first resolvable non-zero
+  `I2cSerialBus` names the companion gets a client through
+  `client::new_acpi_client_device(bus, addr, AcpiBoardInfo { name, handle,
+  irq })`, once per ACPI device. The client is named `i2c-<ACPI name>`,
+  takes the companion's `acpi:` modalias, is bound to it (`firmware_node` /
+  `physical_node`) until unregistered, and keeps the `_CRS` interrupt
+  (`AcpiIrq`: first Interrupt / IRQ descriptor, else first GpioInt).
+  `_CRS` is evaluated once per boot. `client::find_client(bus, addr)`,
+  `client::find_acpi_client(handle)` and `i2c_dev::client_sysfs_path(client)`
+  look clients up. LINUX-GAP: no `_DEP` wait, no 10-bit clients, `PRP0001`
+  names, or DMI skip quirks.
 - `/dev/i2c-<N>` implements `read`, `write` (8192-byte cap) and
   `I2C_RETRIES`, `I2C_TIMEOUT`, `I2C_SLAVE`, `I2C_SLAVE_FORCE`,
   `I2C_TENBIT`, `I2C_FUNCS`, `I2C_RDWR` (≤ 42 messages), `I2C_PEC`,
@@ -720,7 +750,7 @@ access — take the ACPI global lock before the gate, failing after
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
 
-### 3.13 CMOS RTC alarm (`narf_drivers_platform::rtc_cmos`)
+### 3.13 RTC alarm hardware (`narf_drivers_platform::{rtc_cmos, rtc_pl031}`)
 
 The `rtc-cmos` initcall (x86_64, Stage::Subsys) registers the CMOS alarm
 as `rtc0`'s `narf_filesystem::rtc_class::RtcHardware` when an FADT exists
@@ -738,8 +768,26 @@ wakes s2idle and S3 (`rtcwake`). The class core keeps its own REALTIME
 hrtimer for the same instant, so an alarm is delivered at runtime even
 where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
 `rtc_cmos rtc_cmos` (the platform-device name; NARF has no PNP bus).
-aarch64 has no alarm hardware: NARF has a PL031 codec but no PL031
-driver, so `rtc0` there has no `RTC_FEATURE_ALARM`.
+
+On aarch64 the `rtc-pl031` initcall (Stage::Subsys,
+`narf_drivers_platform::rtc_pl031`) binds the boot devicetree's first
+enabled `arm,pl031` node: `reg` translated through the parent buses'
+`ranges`, the AMBA peripheral id (the DT `arm,primecell-periphid` or the
+PrimeCell id registers) matched against `pl031_ids` (the ARM part only;
+the ST derivatives are not bound), the first interrupt resolved by
+`narf_interrupts::of_irq` to a GIC SPI and requested as a
+`shared_intx::SharedLine` action armed for wake. `Pl031` implements
+`RtcHardware` (`pl031_set_alarm`: `RTC_MR = RTCDR + (alarm − now)`,
+ERANGE outside the 32-bit counter; `pl031_alarm_irq_enable`), and its
+interrupt (`pl031_interrupt`) clears `RTC_BIT_AI` and runs the class
+core's timer work. `name` reads `rtc-pl031 <addr>.<node>`
+(`of_device_make_bus_id`, e.g. `rtc-pl031 9010000.pl031`). A node without
+an interrupt is not bound, leaving `rtc0` without `RTC_FEATURE_ALARM`.
+
+Both drivers, once registered, pass their clock reading to
+`narf_time::hctosys::rtc_hctosys` (Linux `rtc_hctosys` for rtc0), which
+sets the wall clock and makes `rtc0/hctosys` read 1. On aarch64 that is
+the first and only time the wall clock is set from firmware.
 
 ### 3.14 Battery hooks and charge control (`narf_drivers_platform::{battery_hook, battery_charge}`)
 
@@ -762,10 +810,28 @@ because the firmware has no read), IdeaPad (`GBMD`/`SBMC` as the
 `charge_types` extension), HP (`HPWMI_BATTERY_CHARGE_MODE` as the
 `charge_behaviour` extension, on the boards in Linux's quirk table) and
 Acer (acer-wmi-battery: `temp` and the health mode as `charge_types`).
-Dell and Samsung are not ported: Dell needs the dell-smbios token layer
-(the SMBIOS 0xDA token table; the SMBIOS-over-WMI call transport, sized
-by the WMI descriptor, is `dell_laptop::smbios_wmi_call`) and Samsung
-the SABI SMI interface, which NARF does not have.
+Dell (`dell_battery`, dell-laptop's hook on `BAT0` on a
+`dell_device_table` machine) adds `charge_types`,
+`charge_control_start_threshold` and `charge_control_end_threshold` over
+the dell-smbios token layer (`dell_smbios`): `TokenTable` parses every
+SMBIOS 0xDA structure (`parse_da_table`, `zero_duplicates`,
+`find_token`, `class_is_supported`), and `DellSmbios` runs
+`dell_send_request` / `dell_send_request_for_tokenid` (`CLASS_TOKEN_READ`
+/ `CLASS_TOKEN_WRITE`, `SELECT_TOKEN_STD`, input[0] the token location,
+`USE_TVAL`) through `trait SmbiosBackend`, whose one implementation is
+the SMBIOS-over-WMI transport (`dell_laptop::smbios_wmi_invoke`, method 1
+with the buffer sized by the WMI descriptor); `dell_smbios_error` maps
+output[0]. The layer binds only on a type-11 OEM string `Dell System`,
+`Alienware` or `www.dell.com` with the WMI backend bound; the dcdbas SMM
+backend is not provided. Samsung Galaxy Books (`samsung_galaxybook`,
+HIDs `SAM0426`..`SAM0430`, `SAMB430`, bound by HID from the
+`samsung-galaxybook` initcall, `galaxybook_probe_all`)
+get the `samsung-galaxybook` extension's `charge_control_end_threshold`:
+`SDLS(1)`, the power-management feature enable, then the 21-byte `sawb`
+buffer through `CSFI` (`safn` 0x5843, `sasb` 0x7a, `gunm` 0x82, `guds`
+0xe9 / 0x91 get / 0x90 set; the reply's length, `rflg` 0xaa and `gunm`
+0xff checked), 0 stored for 100. samsung-laptop's `battery_life_extender`
+is not ported: it needs the SABI SMI interface, which NARF does not have.
 
 ### 3.15 Intel PMC IPC and PMC USB mux (`narf_drivers_platform::{intel_scu_ipc, intel_pmc_mux}`)
 
@@ -792,7 +858,7 @@ register for a port is at `offset + (usb3-port-number - 1) * size`. Each
 connector node (`usb2-port-number`, `usb3-port-number`, optional
 `sbu-orientation` / `hsl-orientation`) registers `<node>-switch`,
 `<node>-mux` (`narf_drivers_extcon::typec_mux`) and a userspace-controllable
-`<node>-role-switch` under `/sys/devices/platform/INTC105C:NN`, and debugfs
+`<node>-role-switch` under its platform device `INTC105C:NN`, and debugfs
 `usb/intel_pmc_mux/INTC105C:NN/port<usb3 - 1>/iom_status` (0400,
 `0x%08x`). The switch records the orientation; the role switch connects
 (with UFP, HSL and SBU orientation bits) or disconnects; the mux sends the
@@ -803,6 +869,16 @@ is `-EBUSY` (tried three times), with the fatal bit `-EIO`. The role switch
 and mux providers are futures that await the IPC (the role-switch class
 holds its sleeping `sw->lock` around them; the IPC mutex nests inside it);
 the orientation switch only records the orientation.
+
+Both platform devices are created as `acpi_create_platform_device` creates
+them: named after their ACPI device (`acpi_bus_sysfs::device_name`), under
+the primary physical node of the ACPI parent (else `/sys/devices/platform`),
+with `firmware_node` bound to the ACPI device. `acpi_bus_sysfs::init`
+(Stage::Subsys `acpi-scan`) runs the namespace scan once, publishes it with
+`sysfs::acpi_bus` and installs the PCI function hook that binds every
+function (and each root bus's host bridge `pci<seg>:<bus>`) to its
+companion: `acpi_find_child_device` by `_ADR` at each hop from the PCI root
+whose `_SEG` / `_BBN` names the root bus, never running AML.
 
 ## 4. ABI versioning
 

@@ -715,6 +715,8 @@ pub(crate) mod amdgpu_apu_hdmi;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_apu_hdmi_takeover;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_dm_aux;
+#[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_dm_i2c;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_bridge;
@@ -839,6 +841,8 @@ pub mod drm;
 pub mod drm_connector_sysfs;
 pub mod drm_debugfs;
 pub mod drm_devfs_bridge;
+pub mod drm_dp_aux_dev;
+pub mod drm_dp_helper;
 pub mod drm_dsc;
 pub mod drm_fb_hook;
 pub mod drm_file;
@@ -850,6 +854,8 @@ pub mod drm_native_planes;
 pub mod drm_registry;
 pub mod drm_sysfs_bridge;
 pub mod drm_uapi;
+#[cfg(feature = "intel")]
+pub(crate) mod intel_dp_aux;
 #[cfg(feature = "intel")]
 pub mod intel_dpcd_bl;
 #[cfg(feature = "intel")]
@@ -1033,6 +1039,8 @@ pub(crate) mod intel_gpu_nvl_resources;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_oa;
 #[cfg(feature = "intel")]
+pub mod intel_gpu_oob_hotplug;
+#[cfg(feature = "intel")]
 pub mod intel_gpu_pcode;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_pipes;
@@ -1178,6 +1186,11 @@ pub fn register_initcalls() {
     #[cfg(feature = "amdgpu")]
     narf_init::register(Stage::Subsys, "amdgpu-pci", || {
         amdgpu::register_pci_driver();
+        InitResult::Ok
+    });
+    // drm_dp_aux_dev_init: the drm_dp_aux_dev class and /dev/drm_dp_aux<N>.
+    narf_init::register(Stage::Subsys, "drm-dp-aux-dev", || {
+        drm_dp_aux_dev::init();
         InitResult::Ok
     });
     narf_init::register(Stage::Subsys, "aspeed-pci", || {

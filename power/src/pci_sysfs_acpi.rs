@@ -75,8 +75,9 @@ fn hops(d: &BusDevice) -> Option<(u16, u8, Vec<u8>)> {
     }
 }
 
-/// `ACPI_COMPANION(&pdev->dev)`: the function's own namespace node.
-fn companion(d: &BusDevice) -> Option<String> {
+/// `ACPI_COMPANION(&pdev->dev)`: the function's own namespace node, by
+/// absolute path. `None` until the platform delegates its power authority.
+pub fn companion(d: &BusDevice) -> Option<String> {
     let platform = pci_wake::delegated_authority().ok()?;
     let (segment, root_bus, hops) = hops(d)?;
     platform

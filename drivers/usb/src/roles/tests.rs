@@ -264,10 +264,13 @@ fn smoke_intel_xhci_sw_sysfs() -> TestResult {
         {
             return Err("switch device / software_node link wrong");
         }
-        let added: Vec<String> = events
-            .drain(16)
-            .into_iter()
-            .filter(|e| e.action == UeventAction::Add)
+        // Only this smoke's devices: the uevent ring is global.
+        let added: Vec<String> = core::iter::from_fn(|| Some(events.drain(64)))
+            .take_while(|batch| !batch.is_empty())
+            .flatten()
+            .filter(|e| {
+                e.action == UeventAction::Add && e.devpath.starts_with("/devices/pci0000:fe/")
+            })
             .map(|e| e.devpath)
             .collect();
         if added

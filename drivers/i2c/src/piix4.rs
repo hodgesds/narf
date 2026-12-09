@@ -506,6 +506,9 @@ pub struct Piix4Adapter {
     /// `/sys/devices/` path of the SMBus PCI function (`adap->dev.parent
     /// = &dev->dev`).
     parent: Option<String>,
+    /// The child of the PCI function's ACPI companion with this port's
+    /// `_ADR` (`acpi_preset_companion(…, hw_port_nr)`).
+    companion: Option<String>,
 }
 
 #[async_trait]
@@ -520,6 +523,10 @@ impl I2cBus for Piix4Adapter {
 
     fn sysfs_parent(&self) -> Option<String> {
         self.parent.clone()
+    }
+
+    fn acpi_companion(&self) -> Option<String> {
+        self.companion.clone()
     }
 
     async fn smbus_xfer(&self, addr: u8, op: SmbusOp<'_>) -> Result<(), I2cError> {
@@ -547,6 +554,10 @@ impl I2cBus for Piix4Adapter {
 pub struct SetupAdapter {
     pub adapter: Arc<Piix4Adapter>,
     pub register_spd: bool,
+    /// `hw_port_nr` (`piix4_add_adapters_sb800`: 0 for main port 0, the
+    /// port number plus one for the other main ports; 1 for the aux
+    /// host), the `_ADR` of the port's ACPI companion.
+    pub hw_port_nr: u8,
 }
 
 /// `piix4_setup_sb800_smba`: read the host base out of the PM
@@ -626,8 +637,10 @@ pub fn setup_kerncz(
                     (port as u8) << SB800_PIIX4_PORT_IDX_SHIFT_KERNCZ,
                 )),
                 parent: None,
+                companion: None,
             }),
             register_spd: port == 0,
+            hw_port_nr: if port == 0 { 0 } else { port as u8 + 1 },
         });
     }
     if let Some(aux) = aux_smba {
@@ -639,8 +652,10 @@ pub fn setup_kerncz(
                 lock: Arc::new(AsyncMutex::new(())),
                 mux: None,
                 parent: None,
+                companion: None,
             }),
             register_spd: true,
+            hw_port_nr: 1,
         });
     }
     Some(out)
@@ -702,10 +717,18 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         narf_bus::BusKind::Pcie { addr, .. } => Some(crate::i801::pci_names(addr).1),
         _ => None,
     };
+    let pci_companion = parent
+        .as_deref()
+        .and_then(crate::adapter_parent::pci_function_companion);
     for a in adapters {
         let mut adapter = a.adapter;
         if let Some(ad) = Arc::get_mut(&mut adapter) {
             ad.parent = parent.clone();
+            // piix4_add_adapter: acpi_preset_companion(&adap->dev,
+            // ACPI_COMPANION(&dev->dev), hw_port_nr).
+            ad.companion = pci_companion
+                .as_deref()
+                .and_then(|c| crate::adapter_parent::preset_companion(c, u64::from(a.hw_port_nr)));
         }
         let bus: Arc<dyn I2cBus> = adapter;
         let bus = crate::registry::register_unique(bus);

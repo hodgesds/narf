@@ -68,6 +68,19 @@ zero-filled and long sources truncated; Integer/String sources receive AML
 implicit conversion. Public callers receive snapshots, not mutable handles.
 No namespace/object lock spans nested evaluation or region I/O.
 
+A CreateXxxField/CreateField source that names a data object binds the field
+to that path. Any other source (an Arg, a Local, a method call, DerefOf, a
+literal) binds the field to the Buffer descriptor the operand resolves to; an
+Integer or String source first converts to a new Buffer. Stores through such a
+field reach the Arg/Local, and the caller that passed the buffer, and reads see
+later stores to the descriptor (ACPICA `acpi_ds_init_buffer_field`). The field
+must fit the buffer, so a zero CreateField length or a field past the end fails
+with `OperandValue`. It is a temporary node owned by the creating method frame,
+deleted when that method returns or fails. A second live frame creating the
+same path fails with `TypeMismatch`, ACPICA's `AE_ALREADY_EXISTS`; NARF does
+not serialize methods. Method-local Names and path-bound fields still persist
+across evaluations.
+
 Buffer construction uses `max(declared length, initializer byte count)` and
 zero-fills the remaining bytes. Package and VarPackage construction retains
 exactly the declared number of slots: excess initializer entries are truncated,
@@ -118,6 +131,18 @@ install handler and returns the tables installed before it (each install
 is reported exactly once). Loads are serialized; new `_Lxx`/`_Exx` methods
 get GPE handlers afterwards. `parse_namespace` marks every table unloaded
 before it rebuilds, and installed tables stay installed.
+
+`acpi_scan::acpi_bus_scan()` enumerates the namespace once into the
+`struct acpi_device` list Linux's `acpi_bus_scan` + `acpi_bus_scan_fixed`
+build: the same depth-first order (predefined root children first), `_DEP`
+postponement, power resources added when first referenced, `LNX*` pseudo
+IDs, names `<first ID>:%02x` and parents. Each `AcpiDevice` records `_HID`
+/ `_CID` / `_CLS` IDs, `_ADR`, `_UID`, `_STA` and status, `_STR`, `_SUN`,
+`_HRV`, `_EJ0`, power manageability and resources, and the `_SEG` / `_BBN`
+of a PCI root. It runs AML with no lock held; `scanned()`, `device_name()`,
+`find_child_device()` (glue.c scoring) and `pci_root()` read the record and
+never run AML. `acpi_device_bid(handle)` is `acpi_device_get_busid`'s bus id
+(`ACPI` for the root, else the NameSeg less up to two trailing `_`).
 
 ## 4. Invariants
 

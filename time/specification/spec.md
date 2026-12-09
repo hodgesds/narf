@@ -413,6 +413,14 @@ so there is no run-time switch.
   timestamps; discipline handled by the same userspace path.
 - Wall-clock slewing is rate-limited; leap-seconds handled via smear
   (no monotonic violation ever).
+- **hctosys** — `hctosys::rtc_hctosys(dev, read: Result<i64, i32>) ->
+  i32` ports Linux `rtc_hctosys` for rtc0: the driver behind rtc0
+  (rtc-cmos, rtc-pl031) passes its clock reading once registered; a
+  time at or after 1970 and below `TIME_SETTOD_SEC_MAX` sets the wall
+  clock to that second plus 500 ms, and the result (`rtc_hctosys_ret`,
+  `-ENODEV` before any call) is kept. `hctosys::hctosys_show(name)` is
+  sysfs `hctosys`: `1` for `rtc0` after a successful set, else `0`. The
+  x86_64 boot CMOS anchor is the persistent clock and does not count.
 
 ### 3.6 NTP discipline state (`adjtimex(2)` surface)
 

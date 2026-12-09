@@ -237,6 +237,38 @@ pub(crate) fn install(
     registered
 }
 
+/// `drm_connector_init_with_ddc(..., intel_gmbus_get_adapter(display,
+/// ddc_pin))` for the HDMI connectors of DRM card `card_index`: each
+/// connector's `ddc` is the GMBUS adapter of its DDI's DDC pin
+/// (`intel_hdmi_ddc_pin`). A DDI with no pin, or whose pin has no
+/// adapter, gets none. Reads only recorded state.
+pub(crate) fn link_hdmi_ddc(card_index: u32, generation: crate::intel_gpu::Generation) {
+    let links: Vec<(u32, String)> = crate::intel_gpu::with_display_info(|gpu| {
+        let card = gpu.gtt_mmadr.phys.raw();
+        let window = gpu.mode_window();
+        let ddc = crate::intel_gpu_vbt::gen12_ddc_overrides();
+        crate::intel_gpu_hdmi_kms::hdmi_capable_ddis(generation)
+            .iter()
+            .filter_map(|ddi| {
+                let pin = crate::intel_gpu_hdmi::hdmi_ddc_pin(&window, *ddi, &ddc)?;
+                Some((
+                    crate::intel_gpu_hdmi_kms::hdmi_connector_id(*ddi),
+                    format!("i915-gmbus-{card:x}-{}", pin.encode()),
+                ))
+            })
+            .collect()
+    })
+    .unwrap_or_default();
+    for (connector, key) in links {
+        let Some(adapter) = narf_drivers_i2c::registry::find(&key)
+            .and_then(|bus| narf_drivers_i2c::registry::adapter_of(&bus))
+        else {
+            continue;
+        };
+        crate::drm_i2c::set_connector_ddc(card_index, connector, adapter);
+    }
+}
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "intel_gpu_gmbus_i2c_tests.rs"]
 mod tests;

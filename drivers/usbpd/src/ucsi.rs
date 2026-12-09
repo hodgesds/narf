@@ -69,8 +69,21 @@ pub struct Connector {
     /// `ucsi_check_cable`).
     pub partner_altmodes: Option<u8>,
     pub plug_altmodes: Option<u8>,
+    /// Those modes, in the order the PPM reported them, duplicates
+    /// dropped (`ucsi_register_altmodes` with recipient SOP / SOP').
+    pub partner_modes: Vec<AltMode>,
+    pub plug_modes: Vec<AltMode>,
+    /// The connector's source and sink PDOs, read at init
+    /// (`ucsi_register_device_pdos`).
+    pub port_pdos: crate::ucsi_pd::UcsiPdos,
+    /// The partner's, read once per connection under a PD contract
+    /// (`ucsi_register_partner_pdos`); `None` until then.
+    pub partner_pdos: Option<crate::ucsi_pd::UcsiPdos>,
 }
 
+/// One alternate mode a PPM reported. `index` is its position among the
+/// recipient's modes once duplicates are dropped: for the connector, the
+/// CAM number of GET_CURRENT_CAM and SET_NEW_CAM (`con->port_altmode[]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AltMode {
     pub index: u8,
@@ -101,6 +114,10 @@ impl Connector {
             cable_flags: None,
             partner_altmodes: None,
             plug_altmodes: None,
+            partner_modes: Vec::new(),
+            plug_modes: Vec::new(),
+            port_pdos: crate::ucsi_pd::UcsiPdos::default(),
+            partner_pdos: None,
         }
     }
 
@@ -154,6 +171,7 @@ pub(crate) async fn invalidate(path: &str) {
         unavailable.ppm_features = old.ppm_features;
         unavailable.typec_version = old.typec_version;
         unavailable.pd_version = old.pd_version;
+        unavailable.port_pdos = old.port_pdos;
         publish(&unavailable).await;
     }
 }
@@ -276,6 +294,7 @@ async fn publish(connector: &Connector) {
         crate::usb_role::ucsi_connector_changed(&typec, previous.as_ref(), connector).await;
         crate::ucsi_mux::ucsi_mux_after_role(&typec, previous.as_ref(), connector).await;
         crate::typec_devices::ucsi_sync_class(&typec, connector);
+        crate::ucsi_altmodes::ucsi_altmodes_changed(&typec, previous.as_ref(), connector);
         let observers = OBSERVERS.lock().clone();
         for observer in observers {
             observer.changed(connector);
@@ -294,6 +313,8 @@ pub struct Ppm<T> {
     healthy: bool,
     path: String,
     connector_count: u8,
+    /// `ucsi_capability.num_alt_modes`: the connector's modes to read.
+    num_alt_modes: u8,
 }
 impl<T: Transport> Ppm<T> {
     pub fn new(mut io: T) -> Result<Self, Error> {
@@ -309,6 +330,7 @@ impl<T: Transport> Ppm<T> {
             healthy: false,
             path: String::new(),
             connector_count: 0,
+            num_alt_modes: 0,
         })
     }
     fn read_cci(&mut self) -> Result<u32, Error> {
@@ -390,6 +412,15 @@ impl<T: Transport> Ppm<T> {
         self.healthy = true;
         response
     }
+    /// A command of the class's alternate-mode operations (GET_CURRENT_CAM,
+    /// SET_NEW_CAM), run by the PPM's owner between polls.
+    pub(crate) async fn altmode_command(
+        &mut self,
+        command: u64,
+        data: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.command(command, data, false).await
+    }
     pub async fn initialize(&mut self, path: &str) -> Result<Vec<Connector>, Error> {
         self.reset().await?;
         self.command(5 | (1 << 16) | (1 << 31), &mut [], false)
@@ -403,6 +434,7 @@ impl<T: Transport> Ppm<T> {
             return Err(Error::Protocol);
         }
         self.features = u16::from_le_bytes([cap[5], cap[6]]);
+        self.num_alt_modes = cap[8];
         // struct ucsi_capability: bc_version, pd_version, typec_version.
         let pd_version = u16::from_le_bytes([cap[12], cap[13]]);
         let typec_version = u16::from_le_bytes([cap[14], cap[15]]);
@@ -424,28 +456,13 @@ impl<T: Transport> Ppm<T> {
                 return Err(Error::Protocol);
             }
             port.capability = u32::from_le_bytes(cap);
-            if self.features & 4 != 0 {
-                for index in 0..cap_altmode_limit() {
-                    let mut mode = [0; 6];
-                    let command = 0x0c | ((number as u64) << 24) | ((index as u64) << 32);
-                    let len = self.command(command, &mut mode, false).await?;
-                    if len == 0 {
-                        break;
-                    }
-                    if len != 6 {
-                        return Err(Error::Protocol);
-                    }
-                    let svid = u16::from_le_bytes([mode[0], mode[1]]);
-                    if svid == 0 {
-                        break;
-                    }
-                    port.modes.push(AltMode {
-                        index,
-                        svid,
-                        vdo: u32::from_le_bytes(mode[2..6].try_into().unwrap()),
-                    });
-                }
-            }
+            // ucsi_register_port: ucsi_register_device_pdos's reads, then
+            // ucsi_register_altmodes(con, UCSI_RECIPIENT_CON).
+            port.port_pdos = crate::ucsi_pd::UcsiPdos {
+                source: self.get_pdos(number, false, true).await?,
+                sink: self.get_pdos(number, false, false).await?,
+            };
+            port.modes = self.read_altmodes(number, RECIPIENT_CON, &[]).await?;
             self.refresh(&mut port, false).await?;
             self.refresh_details(&mut port, (false, 0)).await?;
             ports.push(port);
@@ -502,6 +519,9 @@ impl<T: Transport> Ppm<T> {
             port.cable_flags = None;
             port.partner_altmodes = None;
             port.plug_altmodes = None;
+            port.partner_modes.clear();
+            port.plug_modes.clear();
+            port.partner_pdos = None;
         }
         if !port.connected {
             return Ok(());
@@ -527,35 +547,145 @@ impl<T: Transport> Ppm<T> {
                 }
             }
             if port.cable_flags.is_some() && self.features & UCSI_CAP_ALT_MODE_DETAILS != 0 {
-                port.plug_altmodes = Some(self.count_altmodes(port.number, 2).await?);
+                port.plug_modes = self
+                    .read_altmodes(port.number, RECIPIENT_SOP_P, &[])
+                    .await?;
+                port.plug_altmodes = Some(port.plug_modes.len() as u8);
             }
         }
         if port.power_mode == UCSI_PWR_OPMODE_PD && port.partner_altmodes.is_none() {
-            port.partner_altmodes = Some(if self.features & UCSI_CAP_ALT_MODE_DETAILS != 0 {
-                self.count_altmodes(port.number, 1).await?
+            port.partner_modes = if self.features & UCSI_CAP_ALT_MODE_DETAILS != 0 {
+                let modes = core::mem::take(&mut port.modes);
+                let read = self.read_altmodes(port.number, RECIPIENT_SOP, &modes).await;
+                port.modes = modes;
+                read?
             } else {
-                0
-            });
+                Vec::new()
+            };
+            port.partner_altmodes = Some(port.partner_modes.len() as u8);
+        }
+        // ucsi_register_partner_pdos's reads: the source PDOs, then the
+        // sink PDOs if those were read.
+        if port.power_mode == UCSI_PWR_OPMODE_PD && port.partner_pdos.is_none() {
+            let source = self.get_pdos(port.number, true, true).await?;
+            let sink = match source {
+                Some(_) => self.get_pdos(port.number, true, false).await?,
+                None => None,
+            };
+            port.partner_pdos = Some(crate::ucsi_pd::UcsiPdos { source, sink });
         }
         Ok(())
     }
-    /// GET_ALTERNATE_MODES for `recipient` (1 = SOP, 2 = SOP'), one mode
-    /// per command until the PPM returns none.
-    async fn count_altmodes(&mut self, number: u8, recipient: u64) -> Result<u8, Error> {
-        let mut count = 0;
-        for index in 0..cap_altmode_limit() {
-            let command =
-                0x0c | (recipient << 16) | ((number as u64) << 24) | ((index as u64) << 32);
-            let mut mode = [0u8; 16];
-            let Some(len) = optional(self.command(command, &mut mode, false).await)? else {
-                break;
+    /// `ucsi_get_pdos`: the connector's or its partner's `source` or sink
+    /// PDOs, four per GET_PDOS (`UCSI_MAX_PDOS`) and the rest up to
+    /// `PDO_MAX_OBJECTS` when four came back. Without
+    /// `UCSI_CAP_PDO_DETAILS` none are read. A PPM error on either read is
+    /// `None`; a transport failure propagates.
+    pub(crate) async fn get_pdos(
+        &mut self,
+        number: u8,
+        partner: bool,
+        source: bool,
+    ) -> Result<Option<Vec<u32>>, Error> {
+        use crate::ucsi_pd::{ucsi_cmd_get_pdos, UCSI_CAP_PDO_DETAILS, UCSI_MAX_PDOS};
+        use narf_drivers_extcon::typec::usb_power_delivery::PDO_MAX_OBJECTS;
+        let mut pdos = Vec::new();
+        if self.features & UCSI_CAP_PDO_DETAILS == 0 {
+            return Ok(Some(pdos));
+        }
+        for (offset, num) in [
+            (0, UCSI_MAX_PDOS),
+            (UCSI_MAX_PDOS, PDO_MAX_OBJECTS - UCSI_MAX_PDOS),
+        ] {
+            let command = ucsi_cmd_get_pdos(number, partner, offset, num, source);
+            let mut data = [0u8; 4 * UCSI_MAX_PDOS];
+            let Some(len) = optional(self.command(command, &mut data[..4 * num], false).await)?
+            else {
+                return Ok(None);
             };
-            if len < 6 || mode[..2] == [0, 0] {
+            let got = len / 4;
+            pdos.extend(
+                data[..4 * got]
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            );
+            if got < UCSI_MAX_PDOS {
                 break;
             }
-            count += 1;
         }
-        Ok(count)
+        Ok(Some(pdos))
+    }
+    /// `ucsi_register_altmodes`' reading: GET_ALTERNATE_MODES for
+    /// `recipient` one offset at a time, up to `num_alt_modes` for the
+    /// connector and `UCSI_MAX_ALTMODES` otherwise, taking both modes when
+    /// a PPM answers with two, until it answers none or an SVID of 0.
+    /// Duplicates are dropped as `ucsi_altmode_is_duplicate` drops them:
+    /// an exact SVID + VDO repeat of the connector's or plug's, and a
+    /// partner mode beyond the connector's count of that SVID (`port`).
+    /// For the connector a PPM error fails the read (Linux fails the port);
+    /// for the partner and plug it ends it, keeping what was read.
+    async fn read_altmodes(
+        &mut self,
+        number: u8,
+        recipient: u64,
+        port: &[AltMode],
+    ) -> Result<Vec<AltMode>, Error> {
+        let mut modes: Vec<AltMode> = Vec::new();
+        if self.features & crate::typec_devices::UCSI_CAP_ALT_MODE_DETAILS == 0 {
+            return Ok(modes);
+        }
+        let max = if recipient == RECIPIENT_CON {
+            self.num_alt_modes
+        } else {
+            cap_altmode_limit()
+        };
+        let mut offset = 0u8;
+        while offset < max {
+            let command =
+                0x0c | (recipient << 16) | (u64::from(number) << 24) | (u64::from(offset) << 32);
+            let mut data = [0u8; 16];
+            let result = self.command(command, &mut data, false).await;
+            let len = if recipient == RECIPIENT_CON {
+                result?
+            } else {
+                match optional(result)? {
+                    Some(len) => len,
+                    None => break,
+                }
+            };
+            // struct ucsi_altmode alt[2]: six bytes each.
+            let num = len.min(12) / 6;
+            if num == 0 {
+                break;
+            }
+            offset = offset.saturating_add(num as u8);
+            let batch: Vec<(u16, u32)> = (0..num)
+                .map(|j| {
+                    let e = &data[j * 6..j * 6 + 6];
+                    (
+                        u16::from_le_bytes([e[0], e[1]]),
+                        u32::from_le_bytes([e[2], e[3], e[4], e[5]]),
+                    )
+                })
+                .collect();
+            for (j, &(svid, vdo)) in batch.iter().enumerate() {
+                if svid == 0 {
+                    return Ok(modes);
+                }
+                if altmode_is_duplicate(recipient, &batch[..j], &modes, port, svid, vdo) {
+                    continue;
+                }
+                if modes.len() >= usize::from(cap_altmode_limit()) {
+                    return Ok(modes);
+                }
+                modes.push(AltMode {
+                    index: modes.len() as u8,
+                    svid,
+                    vdo,
+                });
+            }
+        }
+        Ok(modes)
     }
     /// Select a mode only when firmware advertises OS override. `configuration`
     /// is the mode-specific Configure VDO, never a synthetic lane count.
@@ -612,8 +742,37 @@ impl<T: Transport> Ppm<T> {
         Ok(())
     }
 }
+/// `UCSI_MAX_ALTMODES`.
 const fn cap_altmode_limit() -> u8 {
     30
+}
+/// `UCSI_RECIPIENT_CON` / `_SOP` / `_SOP_P`.
+pub(crate) const RECIPIENT_CON: u64 = 0;
+pub(crate) const RECIPIENT_SOP: u64 = 1;
+pub(crate) const RECIPIENT_SOP_P: u64 = 2;
+/// `ucsi_altmode_is_duplicate`: a repeat within the PPM's answer; for the
+/// partner, an SVID the connector has fewer modes of than the partner
+/// already has; for the connector and plug, an exact SVID + VDO repeat.
+fn altmode_is_duplicate(
+    recipient: u64,
+    batch: &[(u16, u32)],
+    have: &[AltMode],
+    port: &[AltMode],
+    svid: u16,
+    vdo: u32,
+) -> bool {
+    if batch.iter().any(|&(s, v)| s == svid && v == vdo) {
+        return true;
+    }
+    match recipient {
+        RECIPIENT_SOP => {
+            let port_count = port.iter().filter(|m| m.svid == svid).count();
+            let partner_count = have.iter().filter(|m| m.svid == svid).count();
+            port_count != 0 && partner_count >= port_count
+        }
+        RECIPIENT_CON | RECIPIENT_SOP_P => have.iter().any(|m| m.svid == svid && m.vdo == vdo),
+        _ => false,
+    }
 }
 /// A PPM-reported failure of an optional command (an error status, an
 /// unsupported command, a malformed answer) as "no answer"; transport
@@ -631,8 +790,14 @@ fn optional<T>(r: Result<T, Error>) -> Result<Option<T>, Error> {
 mod usb_role_tests;
 
 #[cfg(feature = "kernel-test")]
+#[path = "ucsi_altmodes_tests.rs"]
+mod altmodes_tests;
+#[cfg(feature = "kernel-test")]
 #[path = "ucsi_mux_tests.rs"]
 mod mux_tests;
+#[cfg(feature = "kernel-test")]
+#[path = "ucsi_pd_tests.rs"]
+mod pd_tests;
 
 #[cfg(feature = "kernel-test")]
 mod tests {

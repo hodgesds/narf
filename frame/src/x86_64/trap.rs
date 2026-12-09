@@ -2059,6 +2059,15 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         return;
     }
 
+    // #MC (vector 18, its own IST stack): Linux `do_machine_check`. Returns
+    // when the error is contained, panics when it is not; never reaches the
+    // probe / signal paths below (`super::mce`). After the IRQ path, so an
+    // interrupt pays nothing for it.
+    if frame.vector == 18 {
+        super::mce::machine_check(frame);
+        return;
+    }
+
     // Deferred FP/SIMD restore. The scheduler saves every live image before a
     // task can migrate, then sets CR0.TS instead of restoring eagerly. The
     // first x87/MMX/SSE/AVX instruction in the next user slice arrives here;

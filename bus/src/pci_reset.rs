@@ -59,7 +59,7 @@ const M_BUS: u8 = 6;
 const M_CXL_BUS: u8 = 7;
 
 /// `PCIE_RESET_READY_POLL_MS`.
-const RESET_READY_POLL_MS: u64 = 60_000;
+pub(crate) const RESET_READY_POLL_MS: u64 = 60_000;
 
 /// ACPI `_RST` for a function's companion: `probe` asks whether the
 /// method exists (`Ok` = yes, `Err(NotSupported)` = `-ENOTTY`); otherwise
@@ -129,7 +129,7 @@ struct Methods {
 /// runs, nothing is written.
 static METHODS: IrqSafeSpinLock<Vec<Methods>> = IrqSafeSpinLock::new(Vec::new());
 
-fn sleep_ms(ms: u64) {
+pub(crate) fn sleep_ms(ms: u64) {
     let _ = narf_scheduler::responsive_spin_until(|| false, narf_time::Deadline::after_ms(ms));
 }
 
@@ -153,7 +153,7 @@ fn wait_for_pending(device: &BusDevice, pos: u64, mask: u16) -> bool {
 /// something other than Request Retry Status (Vendor ID 0x0001) or an
 /// error response (all ones), doubling the delay from 1 ms up to
 /// `timeout_ms`. `-ENOTTY` when it never does.
-fn dev_wait(device: &BusDevice, timeout_ms: u64) -> Result<(), PciOpError> {
+pub(crate) fn dev_wait(device: &BusDevice, timeout_ms: u64) -> Result<(), PciOpError> {
     let mut delay = 1u64;
     loop {
         let id = pci_cfg::read32(device, 0x00).ok_or(PciOpError::NotSupported)?;
@@ -175,7 +175,7 @@ fn imm_ready(device: &BusDevice) -> bool {
 }
 
 /// `pcie_reset_flr`.
-fn reset_flr(device: &BusDevice, probe: bool) -> Result<(), PciOpError> {
+pub(crate) fn reset_flr(device: &BusDevice, probe: bool) -> Result<(), PciOpError> {
     let devcap = pci_cfg::pcie_read32(device, exp::DEVCAP).ok_or(PciOpError::NotSupported)?;
     if devcap & exp::DEVCAP_FLR == 0 {
         return Err(PciOpError::NotSupported);
@@ -246,11 +246,10 @@ fn reset_pm(device: &BusDevice, probe: bool) -> Result<(), PciOpError> {
 
 /// `pci_parent_bus_reset` (`pci_reset_bus_function` without a hotplug
 /// slot reset): a secondary bus reset of the upstream bridge, only for a
-/// non-bridge function alone on its bus.
+/// non-bridge function alone on its bus and not marked
+/// `PCI_DEV_FLAGS_NO_BUS_RESET`.
 fn reset_bus(device: &BusDevice, probe: bool) -> Result<(), PciOpError> {
-    const BRIDGE_CONTROL: u64 = 0x3e;
-    const BRIDGE_CTL_BUS_RESET: u16 = 0x0040;
-    if pci_cfg::is_bridge(device) {
+    if pci_cfg::is_bridge(device) || crate::pci_reset_quirks::no_bus_reset(device) {
         return Err(PciOpError::NotSupported);
     }
     let addr = pci_cfg::pcie_addr(device).ok_or(PciOpError::NotSupported)?;
@@ -265,24 +264,32 @@ fn reset_bus(device: &BusDevice, probe: bool) -> Result<(), PciOpError> {
     if probe {
         return Ok(());
     }
-    let ctrl = pci_cfg::read16(&bridge, BRIDGE_CONTROL).ok_or(PciOpError::NotSupported)?;
-    pci_cfg::write16(&bridge, BRIDGE_CONTROL, ctrl | BRIDGE_CTL_BUS_RESET);
-    // PCI r3.0 §7.6.4.2: Trst of at least 1 ms, doubled.
-    sleep_ms(2);
-    pci_cfg::write16(&bridge, BRIDGE_CONTROL, ctrl & !BRIDGE_CTL_BUS_RESET);
+    secondary_bus_reset(&bridge)?;
     // pci_bridge_wait_for_secondary_bus: 100 ms before the first config
     // request, then the device's own readiness.
     sleep_ms(100);
     dev_wait(device, RESET_READY_POLL_MS - 100)
 }
 
+/// `pci_reset_secondary_bus`: pulse the bridge's Secondary Bus Reset.
+pub(crate) fn secondary_bus_reset(bridge: &BusDevice) -> Result<(), PciOpError> {
+    const BRIDGE_CONTROL: u64 = 0x3e;
+    const BRIDGE_CTL_BUS_RESET: u16 = 0x0040;
+    let ctrl = pci_cfg::read16(bridge, BRIDGE_CONTROL).ok_or(PciOpError::NotSupported)?;
+    pci_cfg::write16(bridge, BRIDGE_CONTROL, ctrl | BRIDGE_CTL_BUS_RESET);
+    // PCI r3.0 §7.6.4.2: Trst of at least 1 ms, doubled.
+    sleep_ms(2);
+    pci_cfg::write16(bridge, BRIDGE_CONTROL, ctrl & !BRIDGE_CTL_BUS_RESET);
+    Ok(())
+}
+
 /// One method, probed or performed. `-ENOTTY` = not applicable.
 fn run_method(device: &BusDevice, m: u8, probe: bool) -> Result<(), PciOpError> {
     match m {
-        // LINUX-GAP: NARF has no `pci_dev_reset_methods[]` quirk table
-        // (device-specific resets) and no CXL bus reset; both probe as
-        // not applicable.
-        M_DEVICE_SPECIFIC | M_CXL_BUS => Err(PciOpError::NotSupported),
+        M_DEVICE_SPECIFIC => crate::pci_reset_quirks::dev_specific_reset(device, probe),
+        // LINUX-GAP: no CXL support, so no CXL port whose bus reset this
+        // could be; it probes as not applicable.
+        M_CXL_BUS => Err(PciOpError::NotSupported),
         M_ACPI => {
             let hook = *ACPI_RESET.lock();
             match hook {
@@ -496,6 +503,55 @@ fn restore_state(device: &BusDevice, saved: &SavedState) {
     }
 }
 
+/// The bound driver's `reset_prepare` / `reset_done`: `None` for an
+/// unbound function, `-EBUSY` for a bound driver without them.
+pub(crate) fn driver_hooks(
+    device: &BusDevice,
+) -> Result<Option<(ResetPrepareHook, ResetDoneHook)>, PciOpError> {
+    match crate::pci_driver_core::bound_driver(device.addr) {
+        Some(name) => Ok(Some(hooks_of(name).ok_or(PciOpError::Busy)?)),
+        None => Ok(None),
+    }
+}
+
+/// What `pci_dev_save_and_disable` keeps for `pci_dev_restore`.
+pub(crate) struct Saved {
+    state: SavedState,
+    msi: Option<crate::msi::SavedMsi>,
+    msix: Option<crate::msix::SavedMsix>,
+}
+
+/// `pci_dev_save_and_disable` after `reset_prepare`: D0 first (PM
+/// registers default to D0 after reset), then the snapshot, then
+/// Command = INTx-disable.
+pub(crate) fn save_and_disable(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>) -> Saved {
+    if let Some(pm) = pci_cfg::find_cap(device, pci_cfg::CAP_ID_PM) {
+        if let Some(csr) = pci_cfg::read16(device, pm + 4) {
+            if csr != u16::MAX && csr & 3 != 0 {
+                pci_cfg::write16(device, pm + 4, csr & !3);
+                sleep_ms(crate::pci::PM_D3HOT_DELAY_MS);
+            }
+        }
+    }
+    let state = save_state(device);
+    let msi = crate::msi::save_msi(cap, device).ok();
+    let msix = crate::msix::save_msix(cap, device).ok().flatten();
+    pci_cfg::write16(device, 0x04, crate::pci::cmd::INTX_DISABLE);
+    Saved { state, msi, msix }
+}
+
+/// `pci_dev_restore` before `reset_done`: header, PCIe controls, MSI /
+/// MSI-X.
+pub(crate) fn restore(device: &BusDevice, cap: &Cap<BusDeviceCap, Write>, saved: &Saved) {
+    restore_state(device, &saved.state);
+    if let Some(msi) = saved.msi.as_ref() {
+        let _ = crate::msi::restore_msi(cap, device, msi);
+    }
+    if let Some(msix) = saved.msix.as_ref() {
+        let _ = crate::msix::restore_msix(cap, device, msix);
+    }
+}
+
 /// `pci_reset_function`: lock the function (and its upstream bridge),
 /// `reset_prepare`, save and disable (Command = INTx-disable), run the
 /// first method that applies, restore (header, PCIe controls, MSI /
@@ -512,30 +568,13 @@ pub fn reset_function(
         None => None,
     };
     let _lock = crate::pci_driver_core::device_lock(device.addr)?;
-    let driver = crate::pci_driver_core::bound_driver(device.addr);
-    let hooks = match driver {
-        Some(name) => Some(hooks_of(name).ok_or(PciOpError::Busy)?),
-        None => None,
-    };
+    let hooks = driver_hooks(device)?;
     let (_, cap) = crate::registry::claim_device_cap(authority, device.addr)
         .map_err(|_| PciOpError::NoDevice)?;
     if let Some((prepare, _)) = hooks {
         prepare(*device, &cap)?;
     }
-    // pci_dev_save_and_disable: D0 first (PM registers default to D0
-    // after reset), then the snapshot, then Command = INTx-disable.
-    if let Some(pm) = pci_cfg::find_cap(device, pci_cfg::CAP_ID_PM) {
-        if let Some(csr) = pci_cfg::read16(device, pm + 4) {
-            if csr != u16::MAX && csr & 3 != 0 {
-                pci_cfg::write16(device, pm + 4, csr & !3);
-                sleep_ms(crate::pci::PM_D3HOT_DELAY_MS);
-            }
-        }
-    }
-    let saved = save_state(device);
-    let msi = crate::msi::save_msi(&cap, device).ok();
-    let msix = crate::msix::save_msix(&cap, device).ok().flatten();
-    pci_cfg::write16(device, 0x04, crate::pci::cmd::INTX_DISABLE);
+    let saved = save_and_disable(device, &cap);
 
     let mut rc = Err(PciOpError::NotSupported);
     for &m in methods(device).iter().take_while(|&&m| m != 0) {
@@ -547,13 +586,7 @@ pub fn reset_function(
         }
     }
 
-    restore_state(device, &saved);
-    if let Some(msi) = msi.as_ref() {
-        let _ = crate::msi::restore_msi(&cap, device, msi);
-    }
-    if let Some(msix) = msix.as_ref() {
-        let _ = crate::msix::restore_msix(&cap, device, msix);
-    }
+    restore(device, &cap, &saved);
     if let Some((_, done)) = hooks {
         done(*device, &cap);
     }

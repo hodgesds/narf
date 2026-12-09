@@ -1734,6 +1734,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut kms, kms_generation);
             let index = crate::drm_registry::register_drm_card_with_state(intel_card, kms);
             crate::intel_gpu_hdmi_kms::install_connector_detect(index);
+            crate::intel_gpu_gmbus_i2c::link_hdmi_ddc(index, kms_generation);
             publish_scanout(Some(narf_graphics_driver::generic::GenericFb::new(
                 mode.phys_base,
                 mode.width,
@@ -1747,13 +1748,18 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             Some(fb) => {
                 let mut card = firmware_display::fixed_mode_card(fb);
                 crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut card, kms_generation);
-                crate::drm_registry::register_drm_card_with_state(intel_card, card)
+                let index = crate::drm_registry::register_drm_card_with_state(intel_card, card);
+                crate::intel_gpu_gmbus_i2c::link_hdmi_ddc(index, kms_generation);
+                index
             }
             None => crate::drm_registry::register_drm_card(intel_card),
         },
     };
     if let Some(console) = kms_console {
         crate::intel_gpu_kms::install(card_index, kms_generation, gt_bar, device, cap, console);
+        // intel_dp_aux_init + drm_dp_aux_register: the display-14+ owner's
+        // DP AUX channels and the eDP connector's ddc.
+        crate::intel_dp_aux::install(card_index, &device);
     }
     // Display-14/20/30 DC service: an external route that stays live or
     // quarantined between hotplug passes keeps DC5/DC6 re-entry refused.
@@ -2211,7 +2217,8 @@ pub(crate) struct DisplayInfo {
     pub chip: ChipInfo,
     /// `GMD_ID`, or `None` on pre-GMD generations (Gen11, Gen9).
     pub gmd_id: Option<u32>,
-    device: BusDevice,
+    /// The display's PCI function.
+    pub(crate) device: BusDevice,
     cap: Cap<BusDeviceCap, Write>,
 }
 

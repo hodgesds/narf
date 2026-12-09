@@ -7,15 +7,14 @@
 //! What this module does
 //! ---------------------
 //! 1. Walks every PNP0C50 child in the AML namespace.
-//! 2. Decodes that child's `_CRS`, extracting the `I2cSerialBus`
-//!    item (parent bus path + 7-bit slave address) and any
-//!    `GpioInt` item (parent GPIO path + pin) that wires the
-//!    device's attention line.
-//! 3. Looks up the parent I2C controller in
-//!    `narf_drivers_i2c::registry` by the `ResourceSource` AML path
-//!    decoded from the bus item. If the bus isn't registered (no
-//!    AMD FCH controller, controller not yet probed, etc.) the
-//!    child is skipped with a log line.
+//! 2. Decodes that child's `_CRS` for the `GpioInt` item (parent
+//!    GPIO path + pin) that wires the device's attention line.
+//! 3. Takes the I2C client the I2C core created for the child when
+//!    its adapter registered (`narf_drivers_i2c::acpi`,
+//!    `i2c_acpi_register_devices`): it carries the bus and the 7-bit
+//!    address of the child's `I2cSerialBus`. Without one (adapter not
+//!    registered, device not enumerable) the child is skipped with a
+//!    log line.
 //! 4. Tries to evaluate `<child>._DSM` with the Microsoft
 //!    HID-over-I2C UUID to discover the device's HID descriptor
 //!    register. Falls back to 0x0001 — the conventional default
@@ -98,7 +97,7 @@ use core::task::{Context, Poll};
 
 use narf_aml::resource::ResourceItem;
 use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
-use narf_drivers_i2c::{registry as i2c_registry, I2cBus};
+use narf_drivers_i2c::I2cBus;
 use narf_input::evdev::{DeviceId, DeviceNode};
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -401,8 +400,7 @@ fn remove_pin_wake(pin: u16, flag: &'static GpioWake) {
 ///     that here.
 ///
 /// Returns the number of devices successfully bound. Devices
-/// missing their parent I2C bus, or missing `I2cSerialBus` in
-/// `_CRS` entirely, are logged + skipped.
+/// without an ACPI-enumerated I2C client are logged + skipped.
 pub fn bind_all() -> usize {
     use alloc::collections::BTreeSet;
     use alloc::string::String;
@@ -564,8 +562,6 @@ fn bind_one(path: &str) -> bool {
         }
     };
 
-    let mut bus_path: Option<String> = None;
-    let mut slave_addr: Option<u8> = None;
     let mut gpio_path: Option<String> = None;
     let mut gpio_pin: Option<u16> = None;
     let mut gpio_irq_cfg: Option<GpioIrqConfig> = None;
@@ -577,66 +573,55 @@ fn bind_one(path: &str) -> bool {
     let mut gpio_wake = false;
 
     for it in &items {
-        match it {
-            ResourceItem::I2cSerialBus {
-                slave_address,
-                resource_source,
-                ..
-            } => {
-                bus_path = Some(resource_source.clone());
-                slave_addr = Some((*slave_address & 0x7f) as u8);
-            }
-            ResourceItem::GpioInt {
-                level_triggered,
-                polarity,
-                pin_config,
-                pins,
-                resource_source,
-                wake,
-                ..
-            } => {
-                gpio_path = Some(resource_source.clone());
-                gpio_pin = pins.first().copied();
-                gpio_wake = *wake;
-                gpio_irq_cfg = Some(GpioIrqConfig {
-                    level_triggered: *level_triggered,
-                    polarity: *polarity,
-                });
-                gpio_pull = match pin_config {
-                    1 => GpioPull::Up,
-                    2 => GpioPull::Down,
-                    3 => GpioPull::None,
-                    _ => GpioPull::Default,
-                };
-            }
-            _ => {}
+        if let ResourceItem::GpioInt {
+            level_triggered,
+            polarity,
+            pin_config,
+            pins,
+            resource_source,
+            wake,
+            ..
+        } = it
+        {
+            gpio_path = Some(resource_source.clone());
+            gpio_pin = pins.first().copied();
+            gpio_wake = *wake;
+            gpio_irq_cfg = Some(GpioIrqConfig {
+                level_triggered: *level_triggered,
+                polarity: *polarity,
+            });
+            gpio_pull = match pin_config {
+                1 => GpioPull::Up,
+                2 => GpioPull::Down,
+                3 => GpioPull::None,
+                _ => GpioPull::Default,
+            };
         }
     }
 
-    let (bus_name, addr) = match (bus_path.as_deref(), slave_addr) {
-        (Some(b), Some(a)) => (b, a),
-        _ => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i2c-hid-bind: {}: no I2cSerialBus in _CRS, skipping",
-                path
-            );
-            return false;
-        }
+    // i2c_acpi_register_devices made the device's client when its adapter
+    // registered (named after the ACPI device, bound to it); i2c-hid binds
+    // to that client. No client: the adapter is not registered, or Linux
+    // would not have enumerated the device either.
+    let Some(client) = narf_drivers_i2c::client::find_acpi_client(path) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c-hid-bind: {}: no I2C client enumerated from ACPI, skipping",
+            path
+        );
+        return false;
     };
-
-    let bus: Arc<dyn I2cBus> = match i2c_registry::find(bus_name) {
-        Some(b) => b,
-        None => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  i2c-hid-bind: {}: parent bus {:?} not registered, skipping",
-                path,
-                bus_name
-            );
-            return false;
-        }
-    };
+    if client.is_bound() {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c-hid-bind: {}: I2C client already bound, skipping",
+            path
+        );
+        return false;
+    }
+    let bus: Arc<dyn I2cBus> = client.bus().clone();
+    let addr = client.addr();
+    let bus_name = String::from(bus.name());
 
     let hid_desc_register = resolve_hid_desc_register(path).unwrap_or(DEFAULT_HID_DESC_REGISTER);
 
@@ -710,6 +695,9 @@ fn bind_one(path: &str) -> bool {
         );
     }
 
+    // i2c_device_probe → i2c_hid_acpi_probe: the driver takes the client.
+    client.mark_bound();
+
     let device_path = path.to_string();
     let driver = I2cHidDriver::new(bus, addr, hid_desc_register);
     // Identity context for the evdev nodes the pump registers: the
@@ -718,7 +706,9 @@ fn bind_one(path: &str) -> bool {
     // reads the HID descriptor.
     let acpi_hid = narf_aml::device_hid(path).unwrap_or_else(|| String::from("PNP0C50"));
     let identity = I2cHidIdentity {
-        client_name: crate::i2c_hid_transport::acpi_device_name(path, &acpi_hid),
+        client_path: narf_drivers_i2c::i2c_dev::client_sysfs_path(&client).unwrap_or_default(),
+        client_name: String::from(client.kind()),
+        client,
         acpi_hid,
         phys: {
             let leaf = path
@@ -751,6 +741,11 @@ struct I2cHidIdentity {
     /// The ACPI device name the I2C client takes (`SYNA8018:00`), which
     /// names the HID device (`HID_NAME`, `HID_PHYS`).
     client_name: String,
+    /// The I2C client's sysfs directory, the HID device's parent (empty
+    /// while its adapter is not in sysfs).
+    client_path: String,
+    /// The I2C client the driver is bound to.
+    client: Arc<narf_drivers_i2c::client::I2cClient>,
     phys: String,
 }
 
@@ -991,6 +986,7 @@ async fn pump_task(
     // removed when it exits, mirroring the GPIO pin-wake
     // bookkeeping below.
     register_led_pump_wake(wake);
+    let client = identity.client.clone();
     pump_task_inner(
         path.clone(),
         identity,
@@ -1005,6 +1001,8 @@ async fn pump_task(
     if let Some(pin) = gpio_pin {
         remove_pin_wake(pin, wake);
     }
+    // device_release_driver: the client stays, unbound.
+    client.mark_unbound();
     BOUND_PATHS.lock().retain(|p| *p != path);
 }
 
@@ -1103,6 +1101,7 @@ async fn pump_task_inner(
     let hid = HidRegistration(narf_input::hid_device::register(
         crate::i2c_hid_transport::hid_info(
             &identity.client_name,
+            &identity.client_path,
             &hid_desc,
             report_desc_blob.clone(),
         ),

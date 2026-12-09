@@ -231,6 +231,8 @@ pub fn forward_progress_count() -> u64;  // fatal-watchdog snapshot
 pub fn note_urgent_wake_preempt(woken: u64);
 /// Consume one exact waiter's waker; preserve ordinary remote placement.
 pub fn wake_preempt_task(waker: core::task::Waker, expected_task: u64);
+/// Wake and ask for the task to run on `cpu` (block rq_affinity 0 / 2).
+pub fn wake_on(waker: &core::task::Waker, cpu: u32);
 /// Recognize task wakers whose wake_by_ref can publish with IRQs masked.
 pub fn is_scheduler_waker(waker: &core::task::Waker) -> bool;
 /// Alias a native task waker with advisory blocking-I/O wake metadata.
@@ -413,6 +415,14 @@ wakes do not publish the generic idle-sibling placement hint; allowing an idle
 thief to pull the just-woken endpoint would undo co-location and the local
 urgent-buddy handoff. Once the pair is co-located, the existing bounded local
 direct path may handle later exchanges.
+`wake_on` stores a one-shot destination in the task's `WakeCell` and then
+wakes it with `wake_by_ref`, so it is safe with IRQs masked. The task's next
+runnable `enqueue_on` (the activation of its staged wake, or wake
+placement's own move) consumes it and enqueues on that CPU instead when the
+task's affinity allows it, user-task SMP permits it and the CPU is online
+and `Active`/`Idle`; otherwise the destination is dropped. Foreign wakers
+are woken plainly. An enqueue with no destination pending pays one relaxed
+load.
 `wake_preempt_task` preserves an exact local futex wake's scheduler-owned
 `WakeCell` instead of rediscovering it through a task-id queue scan. The wake
 still publishes the durable runnable bit and activation inbox entry first.
@@ -960,9 +970,18 @@ pub struct TaskSpec {
   within `allowed` under load. Idle balancing does not detach a victim's
   final runnable task: the currently executing task and dispatchable queued
   slots together must exceed one before a thief may take a queued slot. A task
-  that was admitted or ran within the 500 us migration-cost window is
-  cache-hot and is not an idle-steal candidate; explicit affinity and
-  CPU-lifecycle moves are exempt.
+  that was admitted or ran within the migration-cost window
+  (`tunables::migration_cost_ns`, Linux `sysctl_sched_migration_cost`:
+  500 us, `u32::MAX` every task hot, 0 none) is cache-hot and is not an
+  idle-steal or push candidate; explicit affinity and CPU-lifecycle moves are
+  exempt. A newly-idle steal moves one task (`detach_tasks` on a preemptible
+  kernel); a pass run by a CPU an idle-balance kick woke moves half the
+  victim's runnable tasks, at least one and at most `tunables::nr_migrate`
+  (`sysctl_sched_nr_migrate`, 32; 0 stops idle balancing), each re-checked
+  against the floor and the window. A user task without a custom slice runs
+  `tunables::base_slice_ns` (default `DEFAULT_SLICE_CYCLES` in ns; a write is
+  clamped to 0.1–100 ms). The hot paths read each tunable with one relaxed
+  load.
 - **A woken task is runnable wherever it is held.** Besides its ready queue a
   CPU holds woken tasks it has not activated yet: cross-CPU enqueues in its
   wake inbox, and woken sleepers still in its parked set. They count toward

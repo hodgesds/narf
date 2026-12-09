@@ -109,10 +109,14 @@ fn smoke_drm_debugfs_clients_follow_opens() -> TestResult {
     };
     const FIRST: u64 = 0x7e57_c001;
     const SECOND: u64 = 0x7e57_c002;
+    // The kernel-test harness holds CAP_SYS_ADMIN, and drm_file_alloc
+    // authenticates such an opener outright; open the second primary and
+    // the render node as an unprivileged client would, so only master and
+    // AUTH_MAGIC can authenticate them.
     let first = DrmFileHandle::open(card, card, FIRST);
     state.lock().master_open(FIRST);
-    let second = DrmFileHandle::open(card, card, SECOND);
-    let render = DrmFileHandle::open(card, 128 + card, 0);
+    let second = DrmFileHandle::open_as(card, card, SECOND, false);
+    let render = DrmFileHandle::open_as(card, 128 + card, 0, false);
     let magic = state.lock().get_magic(SECOND);
     let rows: Vec<ClientRow> = crate::drm_file::files_of(card)
         .iter()
@@ -134,6 +138,24 @@ fn smoke_drm_debugfs_clients_follow_opens() -> TestResult {
     }
     if !state.lock().auth_magic(magic) || !client_row(second.file()).authenticated {
         return finish(TestResult::Fail("AUTH_MAGIC does not authenticate"));
+    }
+    // drm_file_alloc: a CAP_SYS_ADMIN opener is authenticated without
+    // master or a magic, and `open` asks the caller's capability.
+    {
+        const ROOT: u64 = 0x7e57_c003;
+        const CALLER: u64 = 0x7e57_c004;
+        const CAP_SYS_ADMIN: u32 = 21;
+        let root = DrmFileHandle::open_as(card, card, ROOT, true);
+        let caller = DrmFileHandle::open(card, card, CALLER);
+        let root_row = client_row(root.file());
+        if !root_row.authenticated
+            || root_row.master
+            || root_row.magic != 0
+            || client_row(caller.file()).authenticated
+                != narf_filesystem::caller_capable(CAP_SYS_ADMIN)
+        {
+            return finish(TestResult::Fail("CAP_SYS_ADMIN opener"));
+        }
     }
     // drm_set_client_name: too long, a space, a control byte fail; a
     // printable name sets it; an empty one clears it.

@@ -285,9 +285,20 @@ last probed status and EDID. Replacing a card's mode state
   `enabled`, `dpms`, `modes` (one name per line, cut at 4095 bytes),
   `connector_id`, and the binary `edid` (size 0). They read the card's
   state at each access and fail with ENODEV once the connector is gone.
-- `ddc`, `typec_connector` and `power/` are not created. NARF has no GPU
-  DDC I2C adapters, no Type-C component binding, and no device-core
-  `power/` group on class devices.
+- `ddc` (`drm_sysfs_connector_add`) links the connector's DDC adapter
+  device when the driver recorded one: `drm_i2c::set_connector_ddc(card,
+  connector, adapter)` (`drm_connector_init_with_ddc`), read back with
+  `connector_ddc`. Recording before or after the device exists both link
+  it; deleting the adapter (`drm_i2c::unregister`, `unregister_card`)
+  removes the link. Intel HDMI connectors get the GMBUS adapter of their
+  DDI's DDC pin (`intel_gpu_gmbus_i2c::link_hdmi_ddc` after card
+  registration, pin from `intel_gpu_hdmi::hdmi_ddc_pin`). Not linked:
+  connectors whose Linux `ddc` is the DP AUX adapter (the Intel eDP
+  connector; NARF registers no Intel AUX adapter) and every AMD
+  connector (the APU card has no per-link DRM connectors; dGPUs register
+  no DDC adapters).
+- `typec_connector` and `power/` are not created: NARF has no Type-C
+  component binding and no device-core `power/` group on class devices.
 - `register_connectors(N)` and `remove_connectors(N)` are called by
   `drm_sysfs_bridge` when it adds or removes the minor. Each connector
   device sends its `add`/`remove` uevent.
@@ -593,17 +604,85 @@ no `I2C_M_RECV_LEN`).
 
 `drm_i2c` is the vendor-neutral half: Linux adapter names
 (`amdgpu_dm_i2c_name`, `amdgpu_dm_aux_name`, `i915_gmbus_name`),
-`pci_parent`, and `register(card, bus)` / `unregister_card(card)` /
-`adapters_of(card)`. `amdgpu_dm_i2c::install_apu_hdmi` (APU display
-bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x / 3.5) as
-`AMDGPU DM i2c hw bus <N>`, where N is its index in the VBIOS display-path
-table (the DC link index). The adapter transfers through the native DDC
+`pci_parent`, and `register(card, bus)` / `unregister(adapter)` /
+`unregister_card(card)` (which also drops the card's DP AUX channels) /
+`adapters_of(card)`, plus the connector `ddc` record
+(`set_connector_ddc`, `connector_ddc`). `amdgpu_dm_i2c::install_apu_hdmi`
+(APU display bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x /
+3.5) as `AMDGPU DM i2c hw bus <N>`, where N is its index in the VBIOS
+display-path table (the DC link index). The adapter transfers through the native DDC
 owner's mutex, the same one HDMI detection, SCDC and modesets take, and
 follows `amdgpu_dm_i2c_xfer`: one command, any failure `-EIO`, and the
-function bits `I2C | SMBUS_EMUL`. Not registered: APU DP/eDP links (DMUB
-AUX pads), the `AMDGPU DM aux hw bus <N>` I2C-over-AUX adapters (DMUB AUX
-has no I2C-over-AUX request), Navi48 (its native DDC runs only
-EDID/SCDC/DDC-CI-shaped transactions) and the OEM bus.
+function bits `I2C | SMBUS_EMUL`. Not registered: Navi48 (its native DDC
+runs only EDID/SCDC/DDC-CI-shaped transactions) and the OEM bus.
+
+DP AUX channels (`drm_dp_helper`, Linux 7.4 `drm_dp_helper.c`):
+`DpAux::new(name, bus, probe)` is `drm_dp_aux_init`. The driver supplies
+`DpAuxBus::lock() -> Box<dyn DpAuxTransfer>` (its existing AUX lock, Linux
+`hw_mutex`) whose `transfer(&mut AuxMsg)` is `drm_dp_aux.transfer`: it sets
+`msg.reply` and returns the byte count or a positive errno. `DpAux::dpcd_read`/`dpcd_write`
+are `drm_dp_dpcd_read`/`write` (`dpcd_access`: 32 tries, 500 us pause except
+after a timeout, first error; the `DP_TRAINING_PATTERN_SET` probe read when
+`probe`). `i2c_xfer` is `drm_dp_i2c_xfer` with `drm_dp_i2c_do_msg`'s rules
+(bare-address open and close, 16-byte chunks shrinking to a partial reply,
+`max(7, drm_dp_i2c_retry_count)` tries at 10 kHz, -EBUSY retried at once,
+seven extra tries on I2C DEFER, write status update after a short ACK or an
+I2C DEFER, NACK `-EREMOTEIO`). `DpAuxI2c` is the `ddc` adapter:
+`drm_dp_i2c_functionality` (`I2C | 10BIT_ADDR | SMBUS_EMUL |
+SMBUS_READ_BLOCK_DATA | SMBUS_BLOCK_PROC_CALL`), no native SMBus (the core
+emulates), errnos passed through, retries 3. `register(card, key, aux,
+parent)` is `drm_dp_aux_register` (aux device, then I2C adapter);
+`unregister_card(card)` and `channels_of(card)` follow it.
+`amdgpu_dm_aux::install_apu` (APU display bring-up, after the owner lock is
+released) registers one channel per VBIOS DP / eDP / MXM / USB-C path with an
+AUX line, named `AMDGPU DM aux hw bus <N>` (N the DC link index), parented to
+the PCI function, probe off. Its transfer is `dm_dp_aux_transfer` over
+`Dmub::aux_transfer` (`DMUB_CMD__DP_AUX_ACCESS` actions I2C write/read with
+and without MOT, DPCD write/read; the reply nibble and length as
+`amdgpu_dm_process_dmub_aux_transfer_sync` reads them, without poisoning the
+mailbox on a NACK, DEFER or partial-write reply) under the APU display owner
+mutex (`amdgpu_platform::aux_owner`). Errnos follow
+`dm_dp_aux_transfer_result`. Not registered: DPIA links, dGPU links.
+
+`intel_dp_aux::install(card_index, device)` (Intel probe, after the KMS owner
+is installed) registers the display-14/20/30/35 channels: AUX A when DDI A
+drives the panel, then each external port the display drives and the VBT
+declares DP, named `AUX A/DDI A/PHY A`, `AUX B/DDI B/PHY B`,
+`AUX USBC<n>/DDI TC<n>/PHY TC<n>` (`intel_dp_aux_init`), probe off, parented
+to the PCI function; the eDP connector's `ddc` is AUX A's adapter. Each AUX
+transaction holds `intel_gpu_kms::Display::aux_conversation` (the KMS owner
+mutex, D0, `DC_off`) for itself only, takes `intel_gpu_aux::AuxExclusion`
+(the try-locked transport lock, waited for) and runs
+`IntelAux::transfer_msg` (`intel_dp_aux_transfer`/`intel_dp_aux_xfer`:
+reply nibble in `msg.reply`, five attempts, sleeping waits, Linux errnos;
+`transact` is unchanged); a route that changes between transactions ends the
+conversation. eDP: a dark panel gets VDD (`EDP_FORCE_VDD`, AUX A's power
+request) in non-sleeping steps under the owner; the power-cycle remainder
+since `panel_power_off_time`, the 10 ms idle-cycle polls (5 s bound) and the
+power-up delay are slept with the owner released. The force drops
+`5 * panel_power_cycle_delay` after the last transfer or at system suspend
+(`Platform::aux_vdd_off_sync`), without sleeping, stamping
+`panel_power_off_time`; `Platform::panel_settle` makes a KMS session on the
+dark panel wait out the power-up and power-cycle delays with the owner
+released (`intel_dp_aux::panel_settle_ns`). External ports transfer only
+over the live DP route on the port (`intel_gpu_xelpg_external::dp_route_aux`),
+else `-ENXIO`.
+Not registered: display 9/11/12 and discrete Arc displays (no sleeping owner
+covers their PPS, port and TC state).
+
+`/dev/drm_dp_aux<N>` (`drm_dp_aux_dev`, Linux `drm_dp_aux_dev.c`): `init()`
+(`Stage::Subsys` initcall) creates `/sys/class/drm_dp_aux_dev` and the devfs
+provider; `register_devnode(aux, parent)` takes the lowest free minor below
+256 and makes `<parent>/drm_dp_aux_dev/drm_dp_aux<N>` (`/sys/devices/virtual/`
+without a parent) with `name`, `dev`, `uevent` (MAJOR/MINOR/DEVNAME) and
+`subsystem`/`device` links, the class and `/sys/dev/char/238:<N>` links, and
+the node, 0600 root. The char major is fixed at 238 (`AUX_MAJOR`; dynamic in
+Linux) and listed as `aux` in `/proc/devices`. The file position is the DPCD
+address: `llseek` is `fixed_size_llseek` over 1 MiB, `read`/`write` move
+16-byte chunks through `dpcd_read`/`dpcd_write` and return the bytes moved or
+the first chunk's error. Opening needs `CAP_SYS_RAWIO` (NARF policy, as for
+i2c-dev). `unregister_devnode` removes the device and links; open files then
+get ENODEV.
 
 `intel_gpu_vbt` parses the VBT (`validate_vbt`, `Vbt::parse`, `children`,
 `encoders(platform)`, `use_ssc`, `panel_type`, `edp_panel`, `psr_panel`,
@@ -15911,6 +15990,20 @@ through; a probed GPU with no sinks published yet reports `NotReady`.
 Building a board wiring map (VBT/ATOM matching) to remove the
 first-of-many assumption is follow-up work. The vendor-feature census
 pins the `amdgpu-dp-bridge` initcall against the `amdgpu` feature.
+It keeps the default `oob_hotplug_event` (`NoSuchConnector`): amdgpu has no
+`oob_hotplug_event` in Linux and takes USB-C HPD on its DCN HPD lines.
+
+`intel_gpu_oob_hotplug` ports i915's out-of-band hotplug.
+`install_vbt` (from `intel_gpu_vbt::install_for_probe`) records the connector
+list `intel_setup_outputs` builds from the VBT (`setup_outputs`; Tiger, Rocket,
+Alder Lake, DG1, Meteor Lake). `assign_connector_fwnodes` pairs it by position
+with the GPU's ACPI children (`intel_acpi_assign_connector_fwnodes`; eDP/DSI
+take the `_ADR` 0x1f child), once the PCI companion resolves
+(`narf_power::pci_sysfs_acpi::companion`). `IntelDpBridge::oob_hotplug_event`
+calls `oob_hotplug_event(fwnode, connected)`: a change of the pin's last
+out-of-band state sets its event bit and spawns detection, which runs with no
+lock held. A bridge Type-C DDI starts or stops its session (FIA lane count);
+other pins run `poll_dp_hpd_events`.
 
 `amdgpu_dp_training::train` performs async 8b/10b clock recovery and channel
 equalization over a caller-supplied `LinkIo`, which owns the AUX channel and

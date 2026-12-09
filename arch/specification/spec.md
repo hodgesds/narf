@@ -46,11 +46,24 @@ run them on another CPU through `narf_lib::smp_call::call_on_cpu`.
 to the decoders (`register_decoder`, then the `set_default_notifier` sink)
 and returns the next interval (halved to 10 ms after an error, doubled up to
 `check_interval`; 0 = off). Records logged before `late_init` are queued.
-`init` sets banks up Linux's way (`MCi_CTL` all-ones, read back) only when
-firmware left `CR4.MCE` set; otherwise banks keep firmware's `MCi_CTL`. NARF
-routes no CMCI or AMD threshold vector, so corrected errors are found by
-polling. `fake_enable(count, cpu)` / `fake_disable` install a lock-free fake
-bank set for smokes.
+`init` sets banks up Linux's way (`MCi_CTL` all-ones, read back) and each
+CPU then sets `CR4.MCE` (`mcheck_cpu_init`). NARF routes no CMCI or AMD
+threshold vector, so corrected errors are found by polling.
+`fake_enable(count, cpu)` / `fake_disable` install a lock-free fake bank set
+(banks and `MCG_STATUS`) for smokes.
+
+`x86_64::mce_exc::do_machine_check(&McRegs { ip, cs })` is Linux's
+`do_machine_check` for the CPU it runs on, called by frame/'s vector-18
+entry: no lock, allocation or console output. It grades every valid bank
+with `x86_64::mce_severity::mce_severity` (Linux's `severities[]` without
+`CONFIG_MEMORY_FAILURE`, and the AMD rules), logs graded errors into a
+32-slot lock-free record pool, clears the banks it took and `MCG_STATUS`,
+and returns `McAction::{Return, Unexpected, Panic(McPanic)}`. Panic covers
+every `MCE_PANIC_SEVERITY` error, an error that needs the interrupted user
+task killed (no task work from the IST stack) and a kernel IP without
+`RIPV`; on panic the banks stay latched. `mce_exc::drain()` (task context)
+hands the pool to the decoder chain; `write_mce` / `write_panic` print
+`__print_mce` / `mce_panic`'s report. No monarch rendezvous.
 
 `idle_halt_then_disable` requires and returns with IRQs masked. x86 uses
 `sti; hlt; cli`; aarch64 completes preceding stores with DSB and executes WFI

@@ -259,8 +259,17 @@ impl DklPort {
             self.wait_timeout(io, fia + 0x890, 1 << idx, true, 500)?;
             self.rmw(io, fia + 0x894, 0, 1 << idx)?;
         } else {
-            self.wait_timeout(io, 0x161500 + u64::from(self.tc) * 4, 1 << 2, true, 500)?;
+            // adlp_tc_phy_connect: take the PHY (DDI_BUF_CTL_TC_PHY_OWNERSHIP)
+            // first, then require TCSS_DDI_STATUS_READY, which the IOM
+            // reports once the display owns the PHY; a PHY that does not
+            // become ready gives the ownership back (out_release_phy). The
+            // wait is tc_phy_wait_for_ready's 500 ms bound.
             self.rmw(io, self.ddi.base(), 0, 1 << 6)?;
+            let ready = 0x161500 + u64::from(self.tc) * 4;
+            if let Err(e) = self.wait_timeout(io, ready, 1 << 2, true, 500) {
+                let _ = self.rmw(io, self.ddi.base(), 1 << 6, 0);
+                return Err(e);
+            }
         }
         self.dp_alt_lane_limit(io, fia, idx)
     }
@@ -658,6 +667,8 @@ mod tests {
         writes: RefCell<Vec<(u64, u32)>>,
         lost: Cell<bool>,
         no_lock: Cell<bool>,
+        /// The IOM never reports the PHY ready.
+        never_ready: Cell<bool>,
     }
     impl Model {
         fn new(family: Gen12Platform) -> Self {
@@ -669,6 +680,7 @@ mod tests {
                 writes: Default::default(),
                 lost: Cell::new(false),
                 no_lock: Cell::new(false),
+                never_ready: Cell::new(false),
             }
         }
     }
@@ -687,6 +699,18 @@ mod tests {
             match off {
                 0x138124 | 0x138128 => 0,
                 0x163890 => 3,
+                // TCSS_DDI_STATUS_READY: on Alder Lake only once the
+                // display owns the port's PHY (DDI_BUF_CTL bit 6).
+                0x161500 | 0x161504 if self.never_ready.get() => 0,
+                0x161500 | 0x161504 if is_adlp_family(self.family) => {
+                    let ddi = 0x64300 + (off - 0x161500) / 4 * 0x100;
+                    let owned = self.regs.borrow().get(&ddi).copied().unwrap_or(0) & (1 << 6);
+                    if owned != 0 {
+                        1 << 2
+                    } else {
+                        0
+                    }
+                }
                 0x161500 | 0x161504 => 1 << 2,
                 0x44470 => 3 << 16,
                 0x64300 | 0x64400 => {
@@ -1008,5 +1032,34 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_gen12_tc",
         smoke_gen12_tc_training_programs_source_before_sink_pattern
+    );
+
+    /// `adlp_tc_phy_connect`: ownership first, then readiness; a PHY that
+    /// never becomes ready has its ownership given back.
+    fn smoke_gen12_tc_adlp_takes_ownership_before_ready() -> TestResult {
+        for (family, bar) in [
+            (Gen12Platform::AlderLakeP, 0xC0DE9000),
+            (Gen12Platform::AlderLakeN, 0xC0DEA000),
+        ] {
+            let io = Model::new(family);
+            let port = DklPort::new(&io, Ddi::D).unwrap();
+            if port.acquire_dp_alt(&io, bar).is_err() || io.read32(0x64300) & (1 << 6) == 0 {
+                return TestResult::Fail("ADL must take PHY ownership before the ready check");
+            }
+            if port.disable(&io).is_err() || port.disconnect(&io, bar).is_err() {
+                return TestResult::Fail("owned ADL port must release");
+            }
+            let io = Model::new(family);
+            io.never_ready.set(true);
+            let port = DklPort::new(&io, Ddi::E).unwrap();
+            if port.acquire_dp_alt(&io, bar + 0x100).is_ok() || io.read32(0x64400) & (1 << 6) != 0 {
+                return TestResult::Fail("a PHY that is never ready must give ownership back");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_gen12_tc",
+        smoke_gen12_tc_adlp_takes_ownership_before_ready
     );
 }

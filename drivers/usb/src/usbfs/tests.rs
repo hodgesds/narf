@@ -892,8 +892,19 @@ fn smoke_usbfs_setinterface_no_set_intf_quirk() -> TestResult {
         if set(1, 1) != Err(FsError::Stalled) {
             return Err("a two-setting interface must fail with EPIPE");
         }
-        if !fx.pipe.0.lock().controls.is_empty() {
+        let controls = fx.pipe.0.lock().controls.clone();
+        if controls.iter().any(|s| s[1] == 0x0b) {
             return Err("SET_INTERFACE must not reach the device");
+        }
+        // usb_set_interface's manual path: CLEAR_FEATURE(ENDPOINT_HALT) on
+        // each endpoint of the one-setting interface, and nothing else.
+        let cleared: Vec<u8> = controls
+            .iter()
+            .filter(|s| s[..4] == [0x02, 0x01, 0, 0])
+            .map(|s| s[4])
+            .collect();
+        if controls.len() != 3 || cleared != [0x84, 0x04, 0x85] {
+            return Err("the faked STALL clears the halt on interface 2's endpoints only");
         }
         if fx.dev.alt_setting(1) != 0 {
             return Err("the failed change must keep setting 0");

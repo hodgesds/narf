@@ -18,11 +18,18 @@
 //! probe them. A client stays registered whether or not a driver binds
 //! it, as in Linux.
 //!
+//! A client enumerated from ACPI ([`new_acpi_client_device`]) carries its
+//! ACPI companion: it is named `i2c-<ACPI device name>` and bound to the
+//! ACPI device object (`firmware_node` / `physical_node`).
+//!
 //! Ref: drivers/i2c/i2c-core-base.c (`i2c_new_client_device`,
 //! `i2c_new_scanned_device`, `i2c_default_probe`,
-//! `i2c_check_addr_busy`, `i2c_check_7bit_addr_validity_strict`).
+//! `i2c_check_addr_busy`, `i2c_check_7bit_addr_validity_strict`,
+//! `i2c_dev_set_name`), drivers/i2c/i2c-core-acpi.c
+//! (`i2c_acpi_get_info`, `i2c_acpi_register_device`).
 
 use alloc::borrow::Cow;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +52,38 @@ pub struct I2cClient {
     /// Instantiated through sysfs `new_device`, so `delete_device` may
     /// remove it (`adap->userspace_clients`).
     userspace: bool,
+    /// The ACPI namespace object the client was enumerated from
+    /// (`ACPI_COMPANION`).
+    acpi_handle: Option<String>,
+    /// The interrupt the companion's `_CRS` names.
+    acpi_irq: Option<AcpiIrq>,
+}
+
+/// The interrupt `i2c_acpi_get_irq` finds in an ACPI client's `_CRS`: the
+/// first `Interrupt` / `IRQ` descriptor, else the first `GpioInt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpiIrq {
+    /// A GSI, with the descriptor's wake capability.
+    Gsi { gsi: u32, wake_capable: bool },
+    /// Pin `pin` of the GPIO controller `controller` (its namespace path).
+    Gpio {
+        controller: String,
+        pin: u16,
+        wake_capable: bool,
+    },
+}
+
+/// What `i2c_acpi_get_info` hands `i2c_new_client_device` for an ACPI
+/// device: the client's name (the ACPI device name, `acpi_set_modalias`),
+/// its companion and its interrupt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpiBoardInfo {
+    /// The ACPI device name (`SYNA8018:00`).
+    pub name: String,
+    /// The companion's namespace object.
+    pub handle: String,
+    /// The interrupt from `_CRS`.
+    pub irq: Option<AcpiIrq>,
 }
 
 impl I2cClient {
@@ -81,6 +120,16 @@ impl I2cClient {
     /// Whether userspace instantiated the client through `new_device`.
     pub fn is_userspace(&self) -> bool {
         self.userspace
+    }
+
+    /// The ACPI namespace object of the client's ACPI companion.
+    pub fn acpi_handle(&self) -> Option<&str> {
+        self.acpi_handle.as_deref()
+    }
+
+    /// The interrupt the ACPI companion's `_CRS` names.
+    pub fn acpi_irq(&self) -> Option<&AcpiIrq> {
+        self.acpi_irq.as_ref()
     }
 }
 
@@ -131,6 +180,37 @@ pub fn new_client_device(
     instantiate(bus, addr, Cow::Borrowed(kind), false)
 }
 
+/// `i2c_acpi_register_device`'s `i2c_new_client_device`: a client
+/// enumerated from an ACPI device, named after it. Errors as
+/// [`new_client_device`].
+pub fn new_acpi_client_device(
+    bus: &Arc<dyn I2cBus>,
+    addr: u8,
+    info: AcpiBoardInfo,
+) -> Result<Arc<I2cClient>, I2cError> {
+    let AcpiBoardInfo { name, handle, irq } = info;
+    instantiate_with(bus, addr, Cow::Owned(name), false, Some(handle), irq)
+}
+
+/// The client enumerated from the ACPI device `handle`, on any adapter
+/// (`acpi_device_enumerated`).
+pub fn find_acpi_client(handle: &str) -> Option<Arc<I2cClient>> {
+    CLIENTS
+        .lock()
+        .iter()
+        .find(|c| c.acpi_handle.as_deref() == Some(handle))
+        .cloned()
+}
+
+/// The client at `addr` on `bus`, if one is registered.
+pub fn find_client(bus: &Arc<dyn I2cBus>, addr: u8) -> Option<Arc<I2cClient>> {
+    CLIENTS
+        .lock()
+        .iter()
+        .find(|c| c.addr == addr && same_adapter(&c.bus, bus))
+        .cloned()
+}
+
 /// `new_device_store`'s `i2c_new_client_device`: a client userspace
 /// named, which `delete_device` may later remove.
 pub fn new_userspace_device(
@@ -147,6 +227,17 @@ fn instantiate(
     kind: Cow<'static, str>,
     userspace: bool,
 ) -> Result<Arc<I2cClient>, I2cError> {
+    instantiate_with(bus, addr, kind, userspace, None, None)
+}
+
+fn instantiate_with(
+    bus: &Arc<dyn I2cBus>,
+    addr: u8,
+    kind: Cow<'static, str>,
+    userspace: bool,
+    acpi_handle: Option<String>,
+    acpi_irq: Option<AcpiIrq>,
+) -> Result<Arc<I2cClient>, I2cError> {
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
     }
@@ -156,6 +247,8 @@ fn instantiate(
         kind,
         bound: AtomicBool::new(false),
         userspace,
+        acpi_handle,
+        acpi_irq,
     });
     {
         let mut g = CLIENTS.lock();
@@ -281,8 +374,26 @@ pub fn clients() -> Vec<Arc<I2cClient>> {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let dropped = core::mem::take(&mut *CLIENTS.lock());
-    for client in &dropped {
+    let _ = __take_for_test();
+}
+
+/// Test-only: take every client out of the registry and unpublish its
+/// sysfs device (`registry::__isolate_for_test`).
+#[doc(hidden)]
+pub fn __take_for_test() -> Vec<Arc<I2cClient>> {
+    let taken = core::mem::take(&mut *CLIENTS.lock());
+    for client in &taken {
         crate::i2c_dev::client_removed(client);
+    }
+    taken
+}
+
+/// Test-only: return clients [`__take_for_test`] took. Their sysfs
+/// devices come back now if their adapter is published, else when it is.
+#[doc(hidden)]
+pub fn __restore_for_test(clients: Vec<Arc<I2cClient>>) {
+    CLIENTS.lock().extend(clients.iter().cloned());
+    for client in &clients {
+        crate::i2c_dev::client_added(client);
     }
 }

@@ -2970,9 +2970,9 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
     let result = (|| {
         let root = crate::sysfs::get_root();
         // The fixture's config windows are unmapped (`cfg_phys = 0`),
-        // so every BAR reads as unprogrammed: seven all-zero lines,
+        // so every BAR reads as unprogrammed: thirteen all-zero lines,
         // never a BAR fabricated from an unmapped read.
-        let zero_resource = "0x0000000000000000 0x0000000000000000 0x0000000000000000\n".repeat(7);
+        let zero_resource = "0x0000000000000000 0x0000000000000000 0x0000000000000000\n".repeat(13);
         for (host, slot, vendor, device, class, modalias) in [
             (
                 "pci0000:02",

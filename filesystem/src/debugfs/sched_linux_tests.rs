@@ -4,7 +4,7 @@
 
 //! The Linux-named `sched/` knobs through the debugfs tree, against Linux
 //! 7.4-rc6 `kernel/sched/debug.c` (`sched_feat_show`, `sched_feat_write`,
-//! `sched_scaling_show`).
+//! `sched_scaling_show`, the `debugfs_create_u32` knobs).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -101,31 +101,125 @@ fn smoke_debugfs_sched_features() -> TestResult {
 }
 kernel_test_in!("filesystem/debugfs_sched", smoke_debugfs_sched_features);
 
-/// `base_slice_ns` is the executor's real fair slice and `tunable_scaling`
-/// is NONE; both are read-only, since NARF cannot retune the slice.
+/// `base_slice_ns` (0644) reads the executor's fair slice and a write
+/// retunes it, as `debugfs_create_u32` + `simple_attr_write` parse it
+/// (base 0, `u32` truncation), clamped to `__setparam_fair`'s 0.1–100 ms;
+/// `tunable_scaling` stays NONE and read-only.
 fn smoke_debugfs_sched_base_slice() -> TestResult {
+    use narf_scheduler::tunables;
     let (Some(slice), Some(scaling)) = (knob("base_slice_ns"), knob("tunable_scaling")) else {
         return TestResult::Fail("base_slice_ns / tunable_scaling missing");
     };
-    if slice.stat().mode.perms != 0o444 || scaling.stat().mode.perms != 0o444 {
+    tunables::__reset_base_slice();
+    let result = base_slice_checks(&slice, &scaling);
+    tunables::__reset_base_slice();
+    result
+}
+
+fn base_slice_checks(slice: &Arc<dyn FileOps>, scaling: &Arc<dyn FileOps>) -> TestResult {
+    use narf_scheduler::tunables;
+    if slice.stat().mode.perms != 0o644 || scaling.stat().mode.perms != 0o444 {
         return TestResult::Fail("modes");
     }
     let real = narf_time::cycles_to_ns(narf_scheduler::stackful::DEFAULT_SLICE_CYCLES);
-    if super::sched_base_slice_ns() != real || read(&slice) != alloc::format!("{real}\n") {
+    if super::sched_base_slice_ns() != real || read(slice) != alloc::format!("{real}\n") {
         return TestResult::Fail("base_slice_ns is not the executor slice");
     }
-    if read(&scaling) != "0\n" {
+    if read(scaling) != "0\n" {
         return TestResult::Fail("tunable_scaling");
     }
-    if write(&slice, "1000000\n") != Some(Err(FsError::PermissionDenied))
-        || write(&scaling, "1") != Some(Err(FsError::PermissionDenied))
-        || super::sched_base_slice_ns() != real
+    if write(slice, "3000000\n") != Some(Ok(8))
+        || read(slice) != "3000000\n"
+        || super::sched_base_slice_ns() != 3_000_000
+        || tunables::base_slice_cycles() != narf_time::ns_to_cycles(3_000_000)
     {
-        return TestResult::Fail("a read-only knob accepted a write");
+        return TestResult::Fail("a base_slice_ns write did not retune the executor slice");
+    }
+    // Base 0 (`0x` hex, leading-0 octal), then the clamp; 2^32 truncates to 0.
+    for (text, want) in [
+        ("0x1e8480", 2_000_000u64),
+        ("+011610200", 2_560_128),
+        ("50000", tunables::MIN_SLICE_NS),
+        ("4294967296", tunables::MIN_SLICE_NS),
+        ("200000000", tunables::MAX_SLICE_NS),
+    ] {
+        if write(slice, text) != Some(Ok(text.len())) || super::sched_base_slice_ns() != want {
+            return TestResult::Fail("base_slice_ns parse / clamp");
+        }
+    }
+    for (text, err) in [
+        ("abc", FsError::InvalidData),
+        ("-1", FsError::InvalidData),
+        ("1 ", FsError::InvalidData),
+        ("", FsError::InvalidData),
+        ("99999999999999999999", FsError::OutOfRange),
+    ] {
+        if write(slice, text) != Some(Err(err)) {
+            return TestResult::Fail("base_slice_ns accepted a malformed write");
+        }
+    }
+    if write(scaling, "1") != Some(Err(FsError::PermissionDenied)) {
+        return TestResult::Fail("tunable_scaling accepted a write");
     }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/debugfs_sched", smoke_debugfs_sched_base_slice);
+
+/// `migration_cost_ns` and `nr_migrate` (0644 `debugfs_create_u32`) read and
+/// set the executor's cache-hot window and idle-balance batch: `-1`
+/// (4294967295) makes every task hot, 0 none; a value past `u32` truncates.
+fn smoke_debugfs_sched_migration_knobs() -> TestResult {
+    use narf_scheduler::tunables;
+    let (Some(cost), Some(nr)) = (knob("migration_cost_ns"), knob("nr_migrate")) else {
+        return TestResult::Fail("migration_cost_ns / nr_migrate missing");
+    };
+    let saved = (tunables::migration_cost_ns(), tunables::nr_migrate());
+    let result = migration_knob_checks(&cost, &nr);
+    tunables::set_migration_cost_ns(saved.0);
+    tunables::set_nr_migrate(saved.1);
+    result
+}
+
+fn migration_knob_checks(cost: &Arc<dyn FileOps>, nr: &Arc<dyn FileOps>) -> TestResult {
+    use narf_scheduler::tunables;
+    if cost.stat().mode.perms != 0o644 || nr.stat().mode.perms != 0o644 {
+        return TestResult::Fail("modes");
+    }
+    if read(cost) != alloc::format!("{}\n", tunables::migration_cost_ns())
+        || read(nr) != alloc::format!("{}\n", tunables::nr_migrate())
+    {
+        return TestResult::Fail("knobs do not read the executor values");
+    }
+    if write(cost, "1000000\n") != Some(Ok(8))
+        || read(cost) != "1000000\n"
+        || tunables::migration_cost_cycles() != narf_time::ns_to_cycles(1_000_000)
+    {
+        return TestResult::Fail("migration_cost_ns write");
+    }
+    if write(cost, "4294967295") != Some(Ok(10))
+        || read(cost) != "4294967295\n"
+        || tunables::migration_cost_cycles() != u64::MAX
+    {
+        return TestResult::Fail("migration_cost_ns -1 is not always-hot");
+    }
+    if write(cost, "0") != Some(Ok(1)) || tunables::migration_cost_cycles() != 0 {
+        return TestResult::Fail("migration_cost_ns 0 is not never-hot");
+    }
+    if write(nr, "8") != Some(Ok(1)) || read(nr) != "8\n" || tunables::nr_migrate() != 8 {
+        return TestResult::Fail("nr_migrate write");
+    }
+    if write(nr, "4294967297") != Some(Ok(10)) || tunables::nr_migrate() != 1 {
+        return TestResult::Fail("nr_migrate did not truncate to u32");
+    }
+    if write(nr, "x") != Some(Err(FsError::InvalidData)) || tunables::nr_migrate() != 1 {
+        return TestResult::Fail("nr_migrate accepted a malformed write");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/debugfs_sched",
+    smoke_debugfs_sched_migration_knobs
+);
 
 /// `wakeup_sources` (0444) at the debugfs root reads the bus layer's
 /// `wakeup_sources_stats_text`.

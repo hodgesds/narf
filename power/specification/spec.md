@@ -70,6 +70,24 @@ unavailable event properties are omitted. `present`, `_BST` state, chemistry,
 and capacity level come from firmware, never fixed healthy readings. Existing
 synthetic UUID/store and netlink event handling is retained.
 
+Each battery / AC adapter also gets the platform device its Linux driver
+binds (`acpi-battery`, `ac`; `acpi_bus::acpi_platform_device`). Both
+supplies are named after their ACPI device's bus id
+(`aml::acpi_scan::acpi_device_bid`: the NameSeg less up to two trailing
+`_`, e.g. `BAT0`, `ACAD`). The battery supply sits under its ACPI device
+(`…/PNP0C0A:00/power_supply/<bid>`, `sysfs_add_battery`), the AC supply
+under the platform device (`…/ACPI0003:00/power_supply/<bid>`,
+`acpi_ac_probe`), each with `device`, `subsystem` and a
+`/sys/class/power_supply/<name>` link; a second supply of a name already in
+the class is not registered (`-EEXIST`). A namespace object without a
+published ACPI device keeps a parentless class directory. Each
+ACPI thermal zone is a parentless thermal class device,
+`/sys/devices/virtual/thermal/thermal_zone<N>` linked from
+`/sys/class/thermal`, with `type` `acpitz` (`acpi_thermal_register_thermal_zone`);
+cooling devices sit beside it as `cooling_device<N>`. The zone gets its
+`acpi-thermal` platform device, a `thermal_zone` link in its ACPI device
+(`LNXTHERM:<nn>`) and a `device` link back (`acpi_thermal_zone_sysfs_add`).
+
 `power_supply_ext` ports the power_supply extension core
 (`power_supply_register_extension` / `_unregister_extension`) and the
 `power_supply_sysfs.c` formats for `charge_control_start_threshold`,
@@ -1994,6 +2012,8 @@ grant (§3.3b) is installed — at once, or from `install_authority` for a
 driver that probed before the platform's `Stage::Late` composition (Linux
 sets the companion up at device add), which then also runs
 `pci_acpi_setup`'s wake half — and no ACPI platform until then.
+`pci_sysfs_acpi::companion(device) -> Option<String>` is the function's own
+namespace path (`ACPI_COMPANION`), under the same grant (`None` without it).
 `AcpiPciPlatform` needs an ACPI PCI root covering the function: its
 companion and those of the upstream bridges and host bridge
 are matched once by `_SEG`/`_BBN`/`_ADR`; `set_wakeup` is `acpi_pci_wakeup`

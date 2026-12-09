@@ -418,6 +418,12 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 - **NMI / double-fault / machine-check paths have their own IST-backed
   trap frames** and perform the same save/restore independently. They
   must not assume GS / TPIDR_EL1 is valid.
+- **x86_64 `#MC` (vector 18) is dispatched before every recovery path**
+  (`narf_arch::x86_64::mce_exc::do_machine_check`, Linux
+  `do_machine_check`): no lock, allocation, console output or GS-relative
+  access; it returns when the error is contained and panics (after a
+  lock-free `TrapWriter` report) when it is not. An armed probe never
+  swallows a machine check.
 - **A kernel-stack overflow is reported, never silent, and never handled on
   the overflowed stack** (Linux `handle_stack_overflow` / arm64
   `handle_bad_stack`). x86_64: a #DF whose CR2 (or saved RSP) is guard VA

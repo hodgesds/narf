@@ -936,6 +936,18 @@ fn drm_device_node(name: &str) -> Option<alloc::sync::Arc<narf_filesystem::sysfs
     Some(node)
 }
 
+// The canonical `/sys/devices/pci<domain>:<bus>/<BDF>` node a minor's
+// `device` link names. The host comes from the BDF's own domain:bus: a fake
+// card past index 14 gets a bus-1+ test slot (`test_slot_addr`), so a fixed
+// `pci0000:00` lookup misses it once enough cards are registered.
+fn pci_function_node(bdf: &str) -> Option<alloc::sync::Arc<narf_filesystem::sysfs::Kobject>> {
+    let host = alloc::format!("pci{}", bdf.get(..7)?);
+    narf_filesystem::sysfs::get_root()
+        .get_child("devices")?
+        .get_child(&host)?
+        .get_child(bdf)
+}
+
 // The `/sys/class/drm/<name>` symlink must exist and point into /sys/devices —
 // this is what makes systemd's `sd_device_new_from_syspath` resolve the card's
 // devnum. Returns true iff the class dir carries the symlink.
@@ -967,11 +979,7 @@ fn smoke_drm_minors_have_a_real_pci_ancestor() -> TestResult {
         return TestResult::Fail("primary minor has no PCI device link");
     };
     let bdf = device.rsplit('/').next().unwrap_or("");
-    let Some(pci) = sysfs::get_root()
-        .get_child("devices")
-        .and_then(|devices| devices.get_child("pci0000:00"))
-        .and_then(|host| host.get_child(bdf))
-    else {
+    let Some(pci) = pci_function_node(bdf) else {
         return TestResult::Fail("PCI function is absent");
     };
     // udev's parent walk follows canonical kobjects, not card/device links.
@@ -1097,11 +1105,7 @@ fn smoke_drm_sysfs_device_vendor_attr() -> TestResult {
     if addr.len() != 12 || !addr.starts_with("0000:") || !addr.contains('.') {
         return TestResult::Fail("card0/device target is not a PCI address");
     }
-    let device_kobj = match sysfs::get_root()
-        .get_child("devices")
-        .and_then(|d| d.get_child("pci0000:00"))
-        .and_then(|p| p.get_child(addr))
-    {
+    let device_kobj = match pci_function_node(addr) {
         Some(k) => k,
         None => return TestResult::Fail("PCI device node missing"),
     };
@@ -1151,11 +1155,7 @@ fn smoke_drm_sysfs_device_id_attr() -> TestResult {
     if addr.len() != 12 || !addr.starts_with("0000:") || !addr.contains('.') {
         return TestResult::Fail("card0/device target is not a PCI address");
     }
-    let device_kobj = match sysfs::get_root()
-        .get_child("devices")
-        .and_then(|d| d.get_child("pci0000:00"))
-        .and_then(|p| p.get_child(addr))
-    {
+    let device_kobj = match pci_function_node(addr) {
         Some(k) => k,
         None => return TestResult::Fail("PCI device node missing"),
     };
@@ -1249,11 +1249,7 @@ fn smoke_drm_render_node_device_link_matches_card() -> TestResult {
     // drmNodeIsDRM stats `<node>/device/drm`, so the target must actually
     // carry a `drm` directory — a dangling link passes the readlink but still
     // gets the node rejected.
-    let pci = match sysfs::get_root()
-        .get_child("devices")
-        .and_then(|d| d.get_child("pci0000:00"))
-        .and_then(|p| p.get_child(addr))
-    {
+    let pci = match pci_function_node(addr) {
         Some(k) => k,
         None => return TestResult::Fail("renderD128/device target does not resolve"),
     };
@@ -1328,11 +1324,7 @@ fn smoke_drm_pci_node_uevent_has_slot_name() -> TestResult {
         None => return TestResult::Fail("card0/device is not a symlink"),
     };
     let addr = target.rsplit('/').next().unwrap_or("");
-    let pci = match sysfs::get_root()
-        .get_child("devices")
-        .and_then(|d| d.get_child("pci0000:00"))
-        .and_then(|p| p.get_child(addr))
-    {
+    let pci = match pci_function_node(addr) {
         Some(k) => k,
         None => return TestResult::Fail("PCI device node missing"),
     };

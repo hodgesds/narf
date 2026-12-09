@@ -103,6 +103,7 @@ pub mod priority;
 pub mod schedstat;
 pub mod stackful;
 pub mod steal;
+pub mod tunables;
 mod user_policy;
 pub mod workqueue;
 mod workqueue_tests;
@@ -1154,6 +1155,8 @@ static URGENT_WAKE: [UrgentWakeHint; narf_lib::percpu::MAX_CPUS] =
     [const { UrgentWakeHint::NEW }; narf_lib::percpu::MAX_CPUS];
 
 const NO_SYNC_REQUEUE_CPU: u32 = u32::MAX;
+/// [`WakeCell::wake_cpu`]: no [`wake_on`] destination pending.
+const NO_WAKE_CPU: u32 = u32::MAX;
 
 /// Narrow directed wake for I/O owners only (boot flag `io_next`). The generic
 /// `WAKE_NEXT` path names EVERY wake its CPU's next-buddy and was measured to
@@ -1598,6 +1601,9 @@ pub(crate) struct WakeCell {
     /// executor, where ordinary affinity and CPU-lifecycle validation plus the
     /// normal migration enqueue path still own placement.
     sync_requeue_cpu: AtomicU32,
+    /// One-shot CPU a [`wake_on`] asked the woken task to run on, or
+    /// [`NO_WAKE_CPU`]. Consumed by the task's next runnable [`enqueue_on`].
+    wake_cpu: AtomicU32,
     /// The task is an idle worker waiting for work (a workqueue worker
     /// parked on its pool's idle list, Linux `WORKER_IDLE`). Set by the task
     /// itself before it parks, cleared when it runs again, so it is stable
@@ -1945,6 +1951,7 @@ fn new_wake_cell_with_cputime(
         direct_runtime_cycles: AtomicU64::new(0),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: Some(cputime),
     })
 }
@@ -2513,7 +2520,7 @@ fn push_migratable(slot: &TaskSlot, to: CpuId, now: u64) -> bool {
     !task_is_migration_hot(
         slot.awake.last_run_cycles.load(Ordering::Acquire),
         now,
-        MIGRATION_COST_NS,
+        tunables::migration_cost_cycles(),
     )
 }
 
@@ -3462,7 +3469,7 @@ pub(crate) fn kick_idle_balance_from_tick() {
             )
     };
     if let Some(target) = idle_balance_kick_target(cpu, candidates, ready) {
-        resched_remote(target);
+        kick_idle_balance(target);
     }
 }
 
@@ -4109,6 +4116,7 @@ pub fn __reset_queues_for_test() {
             .class_fifo_uniform
             .store(true, Ordering::Release);
         let _ = URGENT_WAKE[cpu].take_task();
+        IDLE_BALANCE_KICKED[cpu].store(false, Ordering::Relaxed);
     }
     // Clear any tasks left staged on the per-CPU wake inboxes so they don't
     // carry over between tests. Dropping the `TaskSlot`s runs their normal Drop.
@@ -5444,6 +5452,62 @@ fn activate_drained_wake(cpu: usize, cell: &WakeCell) -> usize {
     1
 }
 
+/// Where a runnable slot carrying a [`wake_on`] destination goes: that CPU
+/// when the task may run there (its affinity, user-task SMP, the CPU online
+/// and running its executor), else `cpu`. A slot that is not runnable yet
+/// keeps the request for the enqueue that follows its wake.
+#[cold]
+fn take_wake_cpu(slot: &TaskSlot, cpu: usize, reason: &mut policy::TaskEnqueueReason) -> usize {
+    if !slot.awake.executor_runnable() {
+        return cpu;
+    }
+    let target = slot.awake.wake_cpu.swap(NO_WAKE_CPU, Ordering::Relaxed);
+    let to = CpuId(target);
+    let movable = target as usize != cpu
+        && (target as usize) < narf_lib::percpu::MAX_CPUS
+        && narf_lib::smp::is_online(target)
+        && matches!(
+            policy::cpu_state(to),
+            policy::CpuState::Active | policy::CpuState::Idle
+        )
+        && slot.spec.affinity.allowed.contains(to)
+        && (slot.addr_space.is_none() || user_task_smp_enabled());
+    if !movable {
+        return cpu;
+    }
+    if !matches!(*reason, policy::TaskEnqueueReason::Admitted) {
+        *reason = policy::TaskEnqueueReason::Migrated;
+    }
+    target as usize
+}
+
+/// Wake `waker`'s task and have it run on `cpu` (Linux's block layer
+/// completing a request on another CPU, `blk_mq_complete_send_ipi`, whose
+/// wake then finds the task there). The wake itself is an ordinary
+/// `wake_by_ref`, safe from IRQ context; the move happens at the task's
+/// next runnable enqueue, in executor context, and only when the task may
+/// run on `cpu`. A waker that is not an executor task's is woken plainly.
+pub fn wake_on(waker: &Waker, cpu: u32) {
+    if core::ptr::eq(waker.vtable(), &TASK_VTABLE) && (cpu as usize) < narf_lib::percpu::MAX_CPUS {
+        // SAFETY: vtable identity proves `data` is a live `WakeCell` from
+        // `make_waker`; the borrowed Waker keeps its Arc alive.
+        let cell = unsafe { &*waker.data().cast::<WakeCell>() };
+        // Published by the wake's SeqCst flag swap below; read after the
+        // enqueuer observes the flag.
+        cell.wake_cpu.store(cpu, Ordering::Relaxed);
+    }
+    waker.wake_by_ref();
+}
+
+/// Take the [`wake_on`] destination still pending on an executor task's
+/// waker (smokes). `None` for a foreign waker or when none is pending.
+#[doc(hidden)]
+pub fn __test_take_wake_cpu(waker: &Waker) -> Option<u32> {
+    let cell = scheduler_wake_cell(waker)?;
+    let cpu = cell.wake_cpu.swap(NO_WAKE_CPU, Ordering::Relaxed);
+    (cpu != NO_WAKE_CPU).then_some(cpu)
+}
+
 /// Publish parked ownership, then recheck the wake after the SeqCst token
 /// store. Paired with the waker's SeqCst flag swap and token load, this closes
 /// the store/load race where both sides would otherwise miss one another.
@@ -5469,7 +5533,13 @@ fn park_slot(cpu: usize, slot: TaskSlot, reason: policy::TaskEnqueueReason) -> O
 }
 
 /// Push `slot` onto `cpu`'s ready queue. Panics if `init()` hasn't run.
-fn enqueue_on(cpu: usize, mut slot: TaskSlot, reason: policy::TaskEnqueueReason) {
+fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueReason) {
+    // A [`wake_on`] destination: one relaxed load unless one is pending.
+    let cpu = if slot.awake.wake_cpu.load(Ordering::Relaxed) == NO_WAKE_CPU {
+        cpu
+    } else {
+        take_wake_cpu(&slot, cpu, &mut reason)
+    };
     user_policy::refresh(&mut slot, cpu);
     // A selection that requeues before execution has spent no CPU credit.
     // Executed picks have already consumed this marker at their charge site.
@@ -7413,7 +7483,7 @@ fn kick_idle_puller(victim: usize, allowed: u64) -> bool {
     };
     match idle_balance_kick_target(victim, candidates, ready) {
         Some(target) => {
-            resched_remote(target);
+            kick_idle_balance(target);
             note_wake_placement(WakePlacement::PullKick);
             true
         }
@@ -9394,19 +9464,77 @@ fn try_steal_one(cpu: usize) -> bool {
     };
 
     let online = narf_lib::smp::online_bitmap() & !(1u64 << cpu);
-    try_steal_among(cpu, strategy.as_ref(), online, narf_lib::smp::is_online)
+    // A CPU an idle-balance kick woke balances on the busy CPU's behalf
+    // (Linux `nohz_idle_balance`, `CPU_IDLE`); any other idle steal is
+    // newly-idle balancing.
+    let kind = match IDLE_BALANCE_KICKED.get(cpu) {
+        Some(kicked) if kicked.load(Ordering::Relaxed) => {
+            kicked.store(false, Ordering::Relaxed);
+            IdleBalance::Idle
+        }
+        _ => IdleBalance::NewlyIdle,
+    };
+    steal_pass(
+        cpu,
+        strategy.as_ref(),
+        online,
+        narf_lib::smp::is_online,
+        kind,
+    )
 }
 
-/// One steal search by `cpu` under `strategy` over the victims in `online`,
-/// each re-checked with `still_online` just before it is probed. The body of
-/// [`try_steal_one`], separate so the strand smokes can aim a policy at a CPU
-/// index that is not really online.
+/// Linux's `enum cpu_idle_type` for an idle steal pass.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IdleBalance {
+    /// `CPU_NEWLY_IDLE`: the executor found nothing to run. Linux's
+    /// `detach_tasks` stops after the first task on a preemptible kernel.
+    NewlyIdle,
+    /// `CPU_IDLE`: an idle-balance kick. Up to the imbalance, at most
+    /// `nr_migrate` tasks.
+    Idle,
+}
+
+/// Set by an idle-balance kick ([`kick_idle_puller`], the tick's staged
+/// kick) for its target, consumed by the target's next steal pass.
+static IDLE_BALANCE_KICKED: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
+
+/// Kick `target` (halted) to run an idle-balance pass.
+#[inline]
+fn kick_idle_balance(target: u32) {
+    if let Some(kicked) = IDLE_BALANCE_KICKED.get(target as usize) {
+        kicked.store(true, Ordering::Relaxed);
+    }
+    resched_remote(target);
+}
+
+/// One newly-idle steal search by `cpu` under `strategy` over the victims in
+/// `online`, each re-checked with `still_online` just before it is probed.
+/// Separate so the strand smokes can aim a policy at a CPU index that is not
+/// really online.
 fn try_steal_among(
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
     online: u64,
     still_online: impl Fn(u32) -> bool,
 ) -> bool {
+    steal_pass(cpu, strategy, online, still_online, IdleBalance::NewlyIdle)
+}
+
+/// The body of [`try_steal_one`]: find a victim and move tasks from it
+/// ([`steal_from_victim`]). Moves nothing when `sched/nr_migrate` is 0
+/// (Linux's `loop_max` of 0).
+fn steal_pass(
+    cpu: usize,
+    strategy: &dyn crate::steal::StealStrategy,
+    online: u64,
+    still_online: impl Fn(u32) -> bool,
+    kind: IdleBalance,
+) -> bool {
+    let nr_migrate = tunables::nr_migrate() as usize;
+    if nr_migrate == 0 {
+        return false;
+    }
     let max = narf_lib::percpu::MAX_CPUS;
     let thief = crate::affinity::CpuId(cpu as u32);
     // Wakes staged on a victim (its wake inbox and woken parked tasks) are
@@ -9459,10 +9587,37 @@ fn try_steal_among(
     let mut moved = false;
     strategy.visit_victims(thief, &context, &mut |victim| {
         if !moved && (victim.0 as usize) < max && victim != thief && still_online(victim.0) {
-            moved = try_steal_from(victim.0 as usize, cpu, strategy);
+            moved = steal_from_victim(victim.0 as usize, cpu, strategy, kind, nr_migrate) != 0;
         }
         moved
     });
+    moved
+}
+
+/// Move tasks from `victim` to `cpu` (Linux `detach_tasks`): one for a
+/// newly-idle pass; for an idle-balance pass, half the victim's runnable
+/// tasks (`calculate_imbalance` for one-CPU groups: `sibling_imbalance`
+/// with an idle local CPU, then `>>= 1`), at least one, at most
+/// `nr_migrate`. Every move re-applies the floor and the cache-hot window.
+/// Returns how many moved.
+fn steal_from_victim(
+    victim: usize,
+    cpu: usize,
+    strategy: &dyn crate::steal::StealStrategy,
+    kind: IdleBalance,
+    nr_migrate: usize,
+) -> usize {
+    let Some(runnable) = try_steal_counted(victim, cpu, strategy) else {
+        return 0;
+    };
+    if kind == IdleBalance::NewlyIdle {
+        return 1;
+    }
+    let limit = (runnable / 2).clamp(1, nr_migrate.max(1));
+    let mut moved = 1;
+    while moved < limit && try_steal_counted(victim, cpu, strategy).is_some() {
+        moved += 1;
+    }
     moved
 }
 
@@ -9481,11 +9636,12 @@ fn victim_has_stealable_surplus(victim_busy: bool, dispatchable: usize) -> bool 
     dispatchable + usize::from(victim_busy) > 1
 }
 
-const MIGRATION_COST_NS: u64 = 500_000;
-
+/// Linux `task_hot`'s time test: ran within `migration_cost` cycles
+/// ([`tunables::migration_cost_cycles`]; `u64::MAX`, Linux's `-1`, makes
+/// every task hot).
 #[inline]
 fn task_is_migration_hot(last_run: u64, now: u64, migration_cost: u64) -> bool {
-    last_run != 0 && now.saturating_sub(last_run) < migration_cost
+    migration_cost == u64::MAX || (last_run != 0 && now.saturating_sub(last_run) < migration_cost)
 }
 
 /// Inner helper: try to move one strategy-permitted slot from
@@ -9494,6 +9650,17 @@ fn task_is_migration_hot(last_run: u64, now: u64, migration_cost: u64) -> bool {
 /// `try_steal_one`; it's safe to call `allow_steal` here because the
 /// STEAL slot lock is no longer held.
 fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealStrategy) -> bool {
+    try_steal_counted(victim, cpu, strategy).is_some()
+}
+
+/// [`try_steal_from`], returning on success how many tasks the victim had
+/// runnable before the move (its dispatchable queued tasks, plus one when it
+/// is busy); 0 when the task came from its staged wakes.
+fn try_steal_counted(
+    victim: usize,
+    cpu: usize,
+    strategy: &dyn crate::steal::StealStrategy,
+) -> Option<usize> {
     let thief = crate::affinity::CpuId(cpu as u32);
     let victim_id = crate::affinity::CpuId(victim as u32);
     // Non-blocking on BOTH the victim's policy slot and its run queue. A
@@ -9507,6 +9674,7 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
     // Set once the ready queue has been scanned: how many of its slots could be
     // dispatched now. Left `None` when a lock was contended.
     let mut ready_dispatchable = None;
+    let mut ready_runnable = 0usize;
     let stolen = policy::try_with_scheduler(victim_id, |scheduler| {
         // Non-blocking: a contended victim queue is skipped, never spun
         // on. Spinning here holds IRQs masked (IrqSafeSpinLock), which on
@@ -9530,7 +9698,7 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
         // `CURRENT_TASK` accounts for the running slot that Linux includes in
         // `rq->nr_running` but NARF removes from READY while it is executing.
         let now = narf_time::now_cycles();
-        let migration_cost = narf_time::ns_to_cycles(MIGRATION_COST_NS);
+        let migration_cost = tunables::migration_cost_cycles();
         let victim_running = cpu_running_task(victim_id);
         // A victim past no scheduling point for `NOT_RESCHEDULING_NS` gives
         // its queue nothing back, as for staged wakes (`try_steal_staged`):
@@ -9554,6 +9722,7 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
             }
         }
         ready_dispatchable = Some(dispatchable);
+        ready_runnable = dispatchable + usize::from(victim_running || stalled);
         if !victim_has_stealable_surplus(victim_running || stalled, dispatchable) {
             return None;
         }
@@ -9599,14 +9768,14 @@ fn try_steal_from(victim: usize, cpu: usize, strategy: &dyn crate::steal::StealS
         // lifecycle notification, and the remote reschedule handshake remain
         // one ordered operation.
         enqueue_on(cpu, slot, policy::TaskEnqueueReason::Migrated);
-        return true;
+        return Some(ready_runnable);
     }
     // The ready queue offered nothing. If it was actually examined (not just
     // contended, which means its owner or another thief is at it right now),
     // look at the wakes the victim has staged but not yet activated.
     match ready_dispatchable {
-        Some(dispatchable) => try_steal_staged(victim, cpu, strategy, dispatchable),
-        None => false,
+        Some(dispatchable) => try_steal_staged(victim, cpu, strategy, dispatchable).then_some(0),
+        None => None,
     }
 }
 
@@ -9779,7 +9948,7 @@ fn try_steal_staged(
         return false;
     }
     let thief = crate::affinity::CpuId(cpu as u32);
-    let migration_cost = narf_time::ns_to_cycles(MIGRATION_COST_NS);
+    let migration_cost = tunables::migration_cost_cycles();
     // The cache-hot window protects a warm cache the task would get back
     // shortly. A stalled victim gives it nothing back: the task waits however
     // warm its cache is (Linux likewise migrates a hot task once balancing on
@@ -10676,6 +10845,7 @@ fn block_on_inner<F: Future>(mut fut: F, allow_halt: bool) -> F::Output {
         direct_runtime_cycles: AtomicU64::new(0),
         last_run_cycles: AtomicU64::new(0),
         sync_requeue_cpu: AtomicU32::new(NO_SYNC_REQUEUE_CPU),
+        wake_cpu: AtomicU32::new(NO_WAKE_CPU),
         cputime: None,
     });
     let waker = make_waker(awake.clone());

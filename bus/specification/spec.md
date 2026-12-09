@@ -1141,9 +1141,11 @@ pub fn pci_link::{max_link_width, current_link_width}(&BusDevice) -> Option<u32>
 pub fn pci_link::bus_speeds(bridge: &BusDevice) -> (u8, u8);
 // pci_driver_core: device lock, driver_override, dynamic IDs, bind / unbind.
 pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpError>;
+pub fn pci_driver_core::device_trylock(BusAddr) -> Option<DeviceLockGuard>;
 pub fn pci_driver_core::{driver_override_show, set_driver_override}(..);
 pub fn pci_driver_core::{new_id, remove_id, bind, unbind, drivers_probe}(..) -> Result<(), PciOpError>;
 pub fn pci_driver_core::{driver_names, bound_driver, can_unbind}(..);
+pub fn pci_driver_core::{drivers_autoprobe, set_drivers_autoprobe}(..); // bus drivers_autoprobe
 pub fn pci_enable::{enable_count, enable_store}(..);          // enable_cnt
 pub fn pci_reset::{reset_supported_at_add, reset_method_show, reset_method_store, reset_function, reset_store}(..);
 pub fn pci_reset::set_acpi_reset_hook(fn(&BusDevice, probe: bool) -> Result<(), PciOpError>);
@@ -1151,6 +1153,7 @@ pub fn pci_reset::register_reset_hooks(driver: &'static str,
     prepare: fn(BusDevice, &Cap<BusDeviceCap, Write>) -> Result<(), PciOpError>, // Err: reset refused
     done: fn(BusDevice, &Cap<BusDeviceCap, Write>));
 pub fn pci_remove::{remove, rescan_all, rescan_device_bus}(&Cap<BusRegistryCap, Grant>, ..);
+pub fn pci_bus_reset::{reset_subordinate_store, reset_bridge}(&Cap<BusRegistryCap, Grant>, ..);
 pub fn pci_resources::{record, resources, find_resource}(..);  // sized BARs + ROM, recorded once
 pub fn pci_resources::sized_bar(BusAddr, idx: u8) -> Option<(u64, u64)>; // what read_bar last sized
 pub fn pci_resource_io::resource_io(start, end, offset, buf, write) -> Result<usize, ResourceIoError>;
@@ -1177,10 +1180,30 @@ follow `drivers/base/bus.c`, `drivers/base/dd.c` and `drivers/pci/remove.c`
 windows boot enumeration recorded (VMD domains excluded), adds only new
 functions, assigns their unprogrammed BARs, runs `pm_init`, adds them to an
 IOMMU group and the VGA arbiter, emits `Added` and attaches a driver.
+That attach, and the hot-plug dispatcher's, is `device_initial_probe`:
+skipped while the bus's `drivers_autoprobe` is off. `bind`,
+`drivers_probe` and `new_id` attach regardless, as in Linux. Boot probing
+runs before userspace can turn the flag off.
 `reset_function` takes the upstream bridge's and the function's device
 locks, runs the driver's prepare hook, saves the header and PCIe control
 registers and MSI / MSI-X state, tries the enabled methods in order
-(`device_specific` and `cxl_bus` are never available) and restores.
+and restores. `device_specific` is `pci_dev_specific_reset` over the
+`pci_dev_reset_methods[]` entries for devices NARF drives
+(`nvme_disable_and_flr` for Samsung `144d:a804`, `delay_250ms_after_flr`
+for `8086:0953`, `8086:0a54` and `025e:f1ac`, `reset_qualcomm_wlan` for
+WCN6855 `17cb:1103`); `cxl_bus` is never available (no CXL). The `bus`
+method refuses functions Linux marks `PCI_DEV_FLAGS_NO_BUS_RESET`
+(`quirk_no_bus_reset`, `quirk_nvidia_no_bus_reset`: Atheros AR9xxx /
+QCA988x, WCN6855 / WCN7850, SDX62 / SDX65, ASM1164, DG1 and others).
+`PciOpError::TimedOut` is `-ETIMEDOUT`.
+`reset_bridge` is `pci_try_reset_bridge` without hotplug-slot resets: it
+refuses (`-ENOTTY`) a bus where the bridge or any function below is
+no-bus-reset, try-locks the bridge and every function below (`-EAGAIN`,
+`PciOpError::Again`, when one is held), asks each bound driver's prepare
+hook (a driver without hooks is `-EBUSY`, nothing touched), saves and
+disables every function, pulses Secondary Bus Reset, waits 100 ms and for
+the first function on the secondary bus, and restores in bus order,
+waiting below each restored bridge.
 Nothing a sysfs populate asks for writes the device: ROM BARs are sized
 only at enumeration (`registry::init`, and a rescan before it attaches
 drivers), reset methods are probed once per function by reading

@@ -56,6 +56,7 @@ use narf_acpi::AcpiError;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 
+pub mod acpi_scan;
 pub mod buttons;
 pub mod ec;
 pub mod ec_events;
@@ -343,12 +344,36 @@ pub struct AmlNode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BufferFieldRef {
     /// Absolute path of the source Buffer (e.g. `\_SB.PCI0.CRS`).
+    /// Empty for a field bound to an unnamed Buffer object (`bound`).
     pub source_path: String,
     /// Bit offset into the source buffer.
     pub bit_offset: u64,
     /// Bit length of this field's slice.
     pub bit_length: u64,
+    /// Set when a method created the field over an Arg, a Local or any
+    /// other non-name TermArg: the field then refers to that Buffer object
+    /// itself, not to a path, and lives until the creating method returns.
+    bound: Option<BoundBuffer>,
 }
+
+/// The Buffer object behind a method-created field (ACPICA
+/// `buffer_field.buffer_obj`, set by dsopcode.c::acpi_ds_init_buffer_field).
+/// Writes through the field land in this object, so the Arg or Local that
+/// holds it sees them, and the field reads later stores to the object.
+#[derive(Clone, Debug)]
+struct BoundBuffer {
+    buffer: alloc::sync::Arc<IrqSafeSpinLock<Vec<u8>>>,
+    /// Evaluator frame that created the field and removes it on return.
+    frame: u64,
+}
+
+impl PartialEq for BoundBuffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.frame == other.frame && alloc::sync::Arc::ptr_eq(&self.buffer, &other.buffer)
+    }
+}
+
+impl Eq for BoundBuffer {}
 
 /// Cap on the total AML byte store across every table walked
 /// (SEC-F2). Policy bound, not a spec value — ACPI 6.5 places no
@@ -2590,6 +2615,7 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
             source_path: alloc::string::String::from(source_path),
             bit_offset,
             bit_length,
+            bound: None,
         }),
     };
     let mut ns = NAMESPACE.lock();
@@ -2602,6 +2628,80 @@ pub fn register_buffer_field(path: &str, source_path: &str, bit_offset: u64, bit
     } else {
         ns.nodes.push(node);
     }
+}
+
+/// Create a method's temporary `BufferField` over an unnamed Buffer object
+/// (ACPICA dsopcode.c::acpi_ds_eval_buffer_field_operands with an Arg,
+/// Local or expression source). `frame` owns the node; [`remove_bound_fields`]
+/// deletes it when that method returns, as acpi_ds_terminate_control_method
+/// deletes the nodes a method created.
+///
+/// LINUX-GAP: ACPICA auto-serializes a method that creates named objects
+/// (dsmethod.c::acpi_ds_auto_serialize_method), so a second caller of the
+/// same method waits. NARF does not serialize methods: a node that another
+/// live frame still owns fails this frame closed with `TypeMismatch` instead
+/// of rebinding the first frame's field to this frame's buffer.
+pub(crate) fn register_bound_buffer_field(
+    path: &str,
+    buffer: alloc::sync::Arc<IrqSafeSpinLock<Vec<u8>>>,
+    frame: u64,
+    bit_offset: u64,
+    bit_length: u64,
+) -> Result<(), AmlError> {
+    let field = BufferFieldRef {
+        source_path: String::new(),
+        bit_offset,
+        bit_length,
+        bound: Some(BoundBuffer { buffer, frame }),
+    };
+    let mut ns = NAMESPACE.lock();
+    let Some(existing) = ns.nodes.iter_mut().find(|n| n.path == path) else {
+        ns.nodes.push(AmlNode {
+            path: path.into(),
+            kind: NodeKind::BufferField,
+            processor_id: None,
+            value: None,
+            method_body: (0, 0),
+            method_flags: 0,
+            buffer_field: Some(field),
+        });
+        return Ok(());
+    };
+    if existing.kind != NodeKind::BufferField {
+        return Err(AmlError::TypeMismatch);
+    }
+    let owner = existing
+        .buffer_field
+        .as_ref()
+        .and_then(|f| f.bound.as_ref())
+        .map(|b| b.frame);
+    if owner.is_some_and(|owner| owner != frame) {
+        return Err(AmlError::TypeMismatch);
+    }
+    // This frame re-running the Create, or a path-bound field the same
+    // method left on an earlier run: the field now belongs to this frame.
+    existing.buffer_field = Some(field);
+    Ok(())
+}
+
+/// Delete the temporary fields `frame` created (method exit).
+pub(crate) fn remove_bound_fields(paths: &[String], frame: u64) {
+    let mut ns = NAMESPACE.lock();
+    ns.nodes.retain(|n| {
+        let owned = n
+            .buffer_field
+            .as_ref()
+            .and_then(|f| f.bound.as_ref())
+            .is_some_and(|b| b.frame == frame);
+        !(owned && paths.contains(&n.path))
+    });
+}
+
+/// The bound Buffer object of a method-created field, if `field` is one.
+pub(crate) fn bound_field_buffer(
+    field: &BufferFieldRef,
+) -> Option<alloc::sync::Arc<IrqSafeSpinLock<Vec<u8>>>> {
+    field.bound.as_ref().map(|b| b.buffer.clone())
 }
 
 /// Read the current Buffer bytes of a Name node. Materialises
@@ -2632,9 +2732,12 @@ pub fn read_buffer_field(field_path: &str) -> u64 {
         Some(b) => b,
         None => return 0,
     };
-    let buf = match read_name_as_buffer(&bf.source_path) {
-        Some(b) => b,
-        None => return 0,
+    let buf = match &bf.bound {
+        Some(bound) => bound.buffer.lock().clone(),
+        None => match read_name_as_buffer(&bf.source_path) {
+            Some(b) => b,
+            None => return 0,
+        },
     };
     let mut acc = 0u64;
     let mut bit = bf.bit_offset as usize;

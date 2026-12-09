@@ -690,35 +690,46 @@ kernel_test_in!(
     smoke_thinkpad_fan_governor_drives_hfsp
 );
 
-/// Fixture ASUS WMI device: Names LSTM/LSTD/LSTC (sentinel 0xEE)
-/// and `Method(WMAA, 3)` recording what the WMI mapper hands it —
-/// Arg1 (method id) → LSTM; from the Arg2 `struct bios_args` buffer,
-/// dword 0 (devid) → LSTD and dword 1 (ctrl) → LSTC — then
-/// `Return(One)`, the firmware's "done". Paired with
+/// Fixture ASUS WMI device: Names LSTM/LSTD/LSTC/LSTZ (sentinel 0xEE)
+/// and `Method(WMAA, 3)` shaped like a real ATKD `WMNB`: it splits the
+/// Arg2 `struct bios_args` buffer with `CreateDWordField(Arg2, ...)`
+/// into IIA0..IIA4, then records Arg1 (method id) → LSTM, IIA0 (devid)
+/// → LSTD, IIA1 (ctrl) → LSTC and `IIA2 | IIA3 | IIA4` → LSTZ, and
+/// returns `One`, the firmware's "done". Paired with
 /// `__test_install_guid` for the ASUS WMI GUID it models the ATKD
 /// method surface `asus_wmi::set_devstate` invokes. 0xEE never occurs
 /// in the recorded values (DEVS 0x53564544, devid 0x00110018,
-/// ctrl 0..=2), so "never written" is observable.
+/// ctrl 0..=2, zero padding), so "never written" is observable.
 fn fx_atk9() -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut inside = Vec::new();
-    inside.extend_from_slice(&fx_name_byte(b"LSTM", 0xEE));
-    inside.extend_from_slice(&fx_name_byte(b"LSTD", 0xEE));
-    inside.extend_from_slice(&fx_name_byte(b"LSTC", 0xEE));
+    for name in [b"LSTM", b"LSTD", b"LSTC", b"LSTZ"] {
+        inside.extend_from_slice(&fx_name_byte(name, 0xEE));
+    }
     let mut body = Vec::new();
     body.push(0x70); // Store(Arg1, \ATK9.LSTM)
     body.push(0x69);
     body.extend_from_slice(&fx_ref2(b"ATK9", b"LSTM"));
-    // CreateDWordField(Arg2, Zero, DEVI); CreateDWordField(Arg2, 4, CTLP)
-    body.extend_from_slice(&[0x8A, 0x6A, 0x00]);
-    body.extend_from_slice(b"DEVI");
-    body.extend_from_slice(&[0x8A, 0x6A, 0x0A, 0x04]);
-    body.extend_from_slice(b"CTLP");
-    for (field, name) in [(b"DEVI", b"LSTD"), (b"CTLP", b"LSTC")] {
+    // CreateDWordField(Arg2, 4 * i, IIAi) for i in 0..5
+    for (i, field) in [b"IIA0", b"IIA1", b"IIA2", b"IIA3", b"IIA4"]
+        .iter()
+        .enumerate()
+    {
+        body.extend_from_slice(&[0x8A, 0x6A, 0x0A, 4 * i as u8]);
+        body.extend_from_slice(*field);
+    }
+    for (field, name) in [(b"IIA0", b"LSTD"), (b"IIA1", b"LSTC")] {
         body.push(0x70); // StoreOp
         body.extend_from_slice(field);
         body.extend_from_slice(&fx_ref2(b"ATK9", name));
     }
+    // Store(Or(Or(IIA2, IIA3), IIA4), \ATK9.LSTZ)
+    body.extend_from_slice(&[0x70, 0x7D, 0x7D]);
+    body.extend_from_slice(b"IIA2IIA3");
+    body.push(0x00);
+    body.extend_from_slice(b"IIA4");
+    body.push(0x00);
+    body.extend_from_slice(&fx_ref2(b"ATK9", b"LSTZ"));
     body.push(0xA4); // ReturnOp
     body.push(0x01); // OneOp
                      // MethodOp with a two-byte PkgLength (the body is over 58 bytes).
@@ -760,18 +771,23 @@ fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
 
     // No crossing yet → no actuation.
     let _ = narf_power::thermal::record_temp(zone, 40_000);
-    if fx_name_int("\\ATK9.LSTC") != Some(0xEE) {
+    if fx_name_int("\\ATK9.LSTD") != Some(0xEE) {
         return TestResult::Fail("fan boost written before any crossing");
     }
     // Warm → StepPolicy 128 → Normal: a DEVS call (method id
-    // 0x53564544) whose bios_args carry DEVID_FAN_BOOST (0x00110018)
-    // with ctrl 0.
+    // 0x53564544) whose bios_args carry ASUS_WMI_DEVID_FAN_BOOST_MODE
+    // (0x00110018) in arg0, ctrl 0 in arg1 and zeros after them
+    // (asus_wmi_set_devstate → asus_wmi_evaluate_method3). The fixture
+    // reads them through CreateDWordField(Arg2, ...), as WMNB does.
     let _ = narf_power::thermal::record_temp(zone, 75_000);
     if fx_name_int("\\ATK9.LSTM") != Some(u64::from(crate::asus_wmi::METHODID_DEVS)) {
         return TestResult::Fail("fan boost write did not use DEVS (0x53564544)");
     }
     if fx_name_int("\\ATK9.LSTD") != Some(0x0011_0018) {
         return TestResult::Fail("fan boost write carried the wrong devid");
+    }
+    if fx_name_int("\\ATK9.LSTZ") != Some(0) {
+        return TestResult::Fail("bios_args arg2..arg4 must be zero");
     }
     if fx_name_int("\\ATK9.LSTC") != Some(0) {
         return TestResult::Fail("Warm crossing did not set fan boost Normal");

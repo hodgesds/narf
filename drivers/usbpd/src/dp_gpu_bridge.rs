@@ -52,6 +52,8 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::fmt;
 
+/// The firmware node a connector is found by (re-exported for GPU drivers).
+pub use narf_drivers_extcon::fwnode::Fwnode;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_usbpd::vdm::{DpConfigureVdo, DpPinAssignment};
 
@@ -197,6 +199,18 @@ pub trait DpAltModeGpuBridge: Send + Sync + fmt::Debug {
     fn exit_dp_mode(&self, _connector: ConnectorId) -> Result<(), DpBridgeError> {
         Ok(())
     }
+
+    /// `drm_connector_funcs.oob_hotplug_event`: HPD reported out of band
+    /// by the Type-C DisplayPort Alt Mode driver for the display connector
+    /// described by `connector_fwnode`. A bridge that has no connector with
+    /// that firmware node answers `NoSuchConnector` (the default).
+    fn oob_hotplug_event(
+        &self,
+        _connector_fwnode: &Fwnode,
+        _connected: bool,
+    ) -> Result<(), DpBridgeError> {
+        Err(DpBridgeError::NoSuchConnector)
+    }
 }
 
 // ── Registry ───────────────────────────────────────────────────────
@@ -246,6 +260,24 @@ pub fn notify_dp_entered(cfg: &DpLinkConfig) -> Option<(&'static str, Result<(),
             // Every error except NoSuchConnector counts as "this bridge
             // owns the connector, just couldn't finish yet". Caller
             // logs the outcome — the DP link is still up on the wire.
+            Err(DpBridgeError::NoSuchConnector) => continue,
+            other => return Some((b.name(), other)),
+        }
+    }
+    None
+}
+
+/// `drm_connector_oob_hotplug_event`: hand an out-of-band HPD to the
+/// bridge whose connector has `connector_fwnode`, with no registry lock
+/// held. Returns the bridge that took it; `None` when no connector has
+/// the node (Linux finds no connector and does nothing).
+pub fn drm_connector_oob_hotplug_event(
+    connector_fwnode: &Fwnode,
+    connected: bool,
+) -> Option<(&'static str, Result<(), DpBridgeError>)> {
+    let bridges = BRIDGES.lock().clone();
+    for b in bridges.iter() {
+        match b.oob_hotplug_event(connector_fwnode, connected) {
             Err(DpBridgeError::NoSuchConnector) => continue,
             other => return Some((b.name(), other)),
         }

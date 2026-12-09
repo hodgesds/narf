@@ -54,6 +54,7 @@
 
 extern crate alloc;
 
+pub mod acpi_bus;
 #[cfg(target_arch = "aarch64")]
 mod arch_topology;
 pub mod attr_mode;
@@ -65,6 +66,7 @@ mod block_queue;
 mod cacheinfo;
 #[cfg(target_arch = "aarch64")]
 mod cacheinfo_arm64;
+pub mod class_glue;
 mod clocksource;
 #[cfg(target_arch = "aarch64")]
 mod cpu_arm64;
@@ -86,6 +88,7 @@ mod module_kobj;
 mod pci_bus;
 pub mod pci_dev;
 mod pci_hooks;
+mod pci_resource_lines;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
@@ -1728,9 +1731,17 @@ fn pci_header_bars(cfg_phys: narf_memory::PhysAddr) -> Option<(u8, Option<usize>
     }
 }
 
-/// Linux `resource` file: seven `0x%016llx 0x%016llx 0x%016llx` lines
-/// (start, end, flags) — the six standard BAR slots plus the expansion
-/// ROM (`drivers/pci/pci-sysfs.c: resource_show`).
+/// Linux `resource` file (`drivers/pci/pci-sysfs.c: resource_show`):
+/// `0x%016llx 0x%016llx 0x%016llx` lines (start, end, flags) — the seven
+/// below, then the VF BAR and bridge window lines of
+/// [`pci_resource_lines::after_rom`].
+fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
+    let mut out = pci_std_resource_body(device);
+    out.push_str(&pci_resource_lines::after_rom(device));
+    out
+}
+
+/// The six standard BAR slots plus the expansion ROM.
 ///
 /// BARs are sized once, at first populate, with the in-tree sizing ritual
 /// (`narf_bus::read_bar`: decode disable, mask probe, restore, verify),
@@ -1753,7 +1764,7 @@ fn pci_header_bars(cfg_phys: narf_memory::PhysAddr) -> Option<(u8, Option<usize>
 /// window out of the sizing ritual entirely. On real hardware a device
 /// whose BARs firmware left at zero is genuinely unprogrammed, so zeros
 /// are the honest answer there too.
-fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
+fn pci_std_resource_body(device: &narf_bus::BusDevice) -> String {
     const ZERO_LINE: &str = "0x0000000000000000 0x0000000000000000 0x0000000000000000\n";
     let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
         return ZERO_LINE.repeat(7);
@@ -5389,8 +5400,10 @@ pub fn populate_rtc_class() {
     crate::rtc_class::add_sysfs_attrs(&rtc0);
     let dev = format!("{}:{}\n", RTC_MAJOR, RTC_MINOR);
     kobject_add_attr(&rtc0, "dev", move || dev.clone());
-    // hctosys=1: this RTC seeded the system clock at boot.
-    kobject_add_attr(&rtc0, "hctosys", || "1\n".into());
+    // `hctosys_show`: 1 once rtc0's driver set the system clock from it.
+    kobject_add_attr(&rtc0, "hctosys", || {
+        narf_time::hctosys::hctosys_show("rtc0").into()
+    });
 
     // Live time attrs — recomputed on every read from the wall clock.
     kobject_add_attr(

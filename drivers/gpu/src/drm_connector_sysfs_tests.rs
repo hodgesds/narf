@@ -12,6 +12,7 @@ use crate::drm::card::{
 };
 use crate::drm::connector_state::{noedid_modes, Dpms};
 use crate::drm::ioctl::DrmModeModeInfo;
+use alloc::boxed::Box;
 use narf_filesystem::sysfs::{get_or_create_child, get_root};
 use narf_filesystem::{UeventEnv, UeventReader};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -910,4 +911,68 @@ fn smoke_drm_connector_detect_registry() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/drm_connector_sysfs",
     smoke_drm_connector_detect_registry
+);
+
+/// A DDC bus below the harness's device, for the `ddc` link.
+#[derive(Debug)]
+struct DdcBus(String, String);
+
+#[async_trait::async_trait]
+impl narf_drivers_i2c::I2cBus for DdcBus {
+    async fn transfer(
+        &self,
+        _addr: u8,
+        _ops: &mut [narf_drivers_i2c::I2cOp<'_>],
+    ) -> Result<(), narf_drivers_i2c::I2cError> {
+        Err(narf_drivers_i2c::I2cError::Nack)
+    }
+
+    fn name(&self) -> &str {
+        &self.0
+    }
+
+    fn sysfs_parent(&self) -> Option<String> {
+        Some(self.1.clone())
+    }
+}
+
+fn smoke_drm_connector_ddc_link() -> TestResult {
+    let h = Harness::new(fixture_card());
+    let key = 0xddc0_0000u64 + u64::from(h.index);
+    let bus = |name: &str| Arc::new(DdcBus(format!("{name}-{}", h.index), h.root.clone()));
+    let (Some(hdmi), Some(dp)) = (
+        crate::drm_i2c::register(key, bus("ddc-test-hdmi")),
+        crate::drm_i2c::register(key, bus("ddc-test-dp")),
+    ) else {
+        return TestResult::Fail("test DDC adapters must register");
+    };
+    // Recorded before the connector devices exist, then after.
+    crate::drm_i2c::set_connector_ddc(h.index, 31, hdmi.clone());
+    register_connectors(h.index);
+    crate::drm_i2c::set_connector_ddc(h.index, 30, dp.clone());
+    let link = |name: &str| h.node(name).and_then(|n| n.get_symlink("ddc"));
+    let r = if link("HDMI-A-1") != Some(format!("../../../i2c-{}", hdmi.nr())) {
+        Err("an HDMI connector links its DDC adapter as ddc")
+    } else if link("DP-1") != Some(format!("../../../i2c-{}", dp.nr())) {
+        Err("a ddc recorded after the device was made is linked")
+    } else if link("eDP-1").is_some() || link("Virtual-1").is_some() {
+        Err("a connector without a DDC adapter has no ddc link")
+    } else if !crate::drm_i2c::unregister(&dp)
+        || link("DP-1").is_some()
+        || crate::drm_i2c::connector_ddc(h.index, 30).is_some()
+    {
+        Err("the ddc link goes with its adapter")
+    } else {
+        Ok(())
+    };
+    crate::drm_i2c::unregister_card(key);
+    remove_connectors(h.index);
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "drivers/gpu/drm_connector_sysfs",
+    smoke_drm_connector_ddc_link
 );

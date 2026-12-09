@@ -2093,6 +2093,11 @@ pub struct FadtPm {
     /// IAPC_BOOT_ARCH (offset 109) bit 5, `NO_CMOS_RTC` (Linux
     /// `ACPI_FADT_NO_CMOS_RTC`): the platform has no CMOS RTC.
     pub no_cmos_rtc: bool,
+    /// The FADT `Flags` field (offset 112; ACPI 6.5 Table 5.10), 0 for a
+    /// table too short to carry it: `acpi_gbl_FADT.flags`
+    /// (`ACPI_FADT_POWER_BUTTON`, `ACPI_FADT_SLEEP_BUTTON`,
+    /// `ACPI_FADT_HW_REDUCED`, …).
+    pub flags: u32,
 }
 
 static FADT_PM: IrqSafeSpinLock<Option<FadtPm>> = IrqSafeSpinLock::new(None);
@@ -2213,6 +2218,7 @@ pub unsafe fn parse_fadt_pm(rsdp_phys: PhysAddr) -> Result<FadtPm, AcpiError> {
         fixed_rtc: flags & 1 << 6 != 0, // Table 5.10: FIXED_RTC
         // Table 5.11: IAPC_BOOT_ARCH bit 5, CMOS RTC Not Present.
         no_cmos_rtc: total > 110 && u16::from_le_bytes([body[109], body[110]]) & 1 << 5 != 0,
+        flags,
     };
     *FADT_PM.lock() = Some(pm);
     Ok(pm)

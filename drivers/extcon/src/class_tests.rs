@@ -21,6 +21,24 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::*;
 use crate::typec::TypecConnector;
 
+/// Where the class devices these smokes create live.
+const EXTCON_DEVICES: &str = "/devices/virtual/extcon/";
+
+/// The uevents under `prefix` since the reader's last drain. The uevent
+/// ring is global: other subsystems (a deferred PCI bind, a task another
+/// CPU runs) can send events in the same window, so a smoke looks only at
+/// its own devices'.
+fn drain_under(events: &mut UeventReader, prefix: &str) -> Vec<UeventEnv> {
+    let mut mine = Vec::new();
+    loop {
+        let batch = events.drain(64);
+        if batch.is_empty() {
+            return mine;
+        }
+        mine.extend(batch.into_iter().filter(|e| e.devpath.starts_with(prefix)));
+    }
+}
+
 fn reset() {
     __reset_for_test();
     narf_filesystem::sysfs::__reset_for_test();
@@ -76,7 +94,7 @@ fn smoke_extcon_class_register_layout() -> TestResult {
         {
             return Err("extcon0 links or uevent wrong");
         }
-        let added = events.drain(8);
+        let added = drain_under(&mut events, EXTCON_DEVICES);
         if added.len() != 1
             || added[0].action != UeventAction::Add
             || added[0].devpath != "/devices/virtual/extcon/extcon0"
@@ -122,9 +140,9 @@ fn smoke_extcon_class_register_layout() -> TestResult {
         if virt("extcon2").is_some() {
             return Err("registering a device twice published it twice");
         }
-        let _ = events.drain(8);
+        let _ = drain_under(&mut events, EXTCON_DEVICES);
         unregister(&*a);
-        let removed = events.drain(8);
+        let removed = drain_under(&mut events, EXTCON_DEVICES);
         if removed.len() != 1
             || removed[0].action != UeventAction::Remove
             || removed[0].devpath != "/devices/virtual/extcon/extcon0"
@@ -160,7 +178,7 @@ fn smoke_extcon_class_sync_uevents() -> TestResult {
         register(conn.clone());
         let mut events = UeventReader::new();
         conn.update_cable_state(Cable::UsbHost, true);
-        let changed = events.drain(8);
+        let changed = drain_under(&mut events, EXTCON_DEVICES);
         if changed.len() != 1
             || changed[0].action != UeventAction::Change
             || changed[0].devpath != "/devices/virtual/extcon/extcon0"
@@ -178,7 +196,7 @@ fn smoke_extcon_class_sync_uevents() -> TestResult {
         conn.update_cable_state(Cable::UsbHost, true);
         conn.update_cable_state(Cable::ThunderboltDock, true);
         stray.update_cable_state(Cable::Usb, true);
-        if !events.drain(8).is_empty() {
+        if !drain_under(&mut events, EXTCON_DEVICES).is_empty() {
             return Err("unchanged, unnamed or unregistered cable announced");
         }
         if !conn.cable_state(Cable::ThunderboltDock) {

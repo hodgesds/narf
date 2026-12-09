@@ -127,6 +127,8 @@ pub fn register_unique(bus: Arc<dyn I2cBus>) -> Arc<dyn I2cBus> {
         insert(&mut g, bus.clone())
     };
     crate::i2c_dev::attach_adapter(&adapter);
+    // i2c_register_adapter → i2c_acpi_register_devices.
+    crate::acpi::register_devices(&adapter);
     bus
 }
 
@@ -142,6 +144,8 @@ pub fn add_adapter(bus: Arc<dyn I2cBus>) -> Option<Arc<I2cAdapter>> {
         insert(&mut g, bus)
     };
     crate::i2c_dev::attach_adapter(&adapter);
+    // i2c_register_adapter → i2c_acpi_register_devices.
+    crate::acpi::register_devices(&adapter);
     Some(adapter)
 }
 
@@ -208,16 +212,65 @@ pub fn count() -> usize {
     ADAPTERS.lock().len()
 }
 
-/// Test-only: drop every registered bus so each smoke starts from a
-/// clean registry. Hermetic isolation between tests; the i2c-dev nodes
-/// of the dropped adapters go with them.
-#[doc(hidden)]
-pub fn __reset_for_test() {
+/// Unregister every adapter and its i2c-dev nodes; returns them.
+fn take_adapters() -> Vec<Arc<I2cAdapter>> {
     let dropped = core::mem::take(&mut *ADAPTERS.lock());
     REGISTERED_COUNT.store(0, Ordering::Release);
     for adapter in &dropped {
         adapter.live.store(false, Ordering::Release);
         crate::i2c_dev::detach_adapter(adapter);
+    }
+    dropped
+}
+
+/// Test-only: drop every registered bus and its i2c-dev nodes. Inside a
+/// [`__isolate_for_test`] scope this drops only what the smoke added;
+/// outside one it also drops the boot's real adapters for good.
+#[doc(hidden)]
+pub fn __reset_for_test() {
+    let _ = take_adapters();
+}
+
+/// Test-only: the adapters and clients [`__isolate_for_test`] set aside.
+/// Dropping it removes whatever the smoke registered, then puts them back
+/// with their bus numbers, clients and i2c-dev nodes.
+#[doc(hidden)]
+#[derive(Debug)]
+#[must_use = "dropping the guard restores the registry at once"]
+pub struct TestIsolation {
+    adapters: Vec<Arc<I2cAdapter>>,
+    clients: Vec<Arc<crate::client::I2cClient>>,
+}
+
+/// Test-only: run a smoke against an empty adapter and client registry.
+/// Kernel smokes share their boot with the real adapters (piix4 and the
+/// like); the returned guard restores those when it drops, so later
+/// tests still find them.
+#[doc(hidden)]
+pub fn __isolate_for_test() -> TestIsolation {
+    let clients = crate::client::__take_for_test();
+    let adapters = take_adapters();
+    TestIsolation { adapters, clients }
+}
+
+impl Drop for TestIsolation {
+    fn drop(&mut self) {
+        crate::client::__reset_for_test();
+        __reset_for_test();
+        crate::client::__restore_for_test(core::mem::take(&mut self.clients));
+        let adapters = core::mem::take(&mut self.adapters);
+        {
+            let mut g = ADAPTERS.lock();
+            for adapter in &adapters {
+                adapter.live.store(true, Ordering::Release);
+            }
+            g.extend(adapters.iter().cloned());
+            REGISTERED_COUNT.store(g.len() as u32, Ordering::Release);
+        }
+        // Publishing an adapter also publishes its restored clients.
+        for adapter in &adapters {
+            crate::i2c_dev::attach_adapter(adapter);
+        }
     }
 }
 

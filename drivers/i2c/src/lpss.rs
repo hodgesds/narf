@@ -64,12 +64,16 @@ use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
 
+// Only ids Linux binds to an I2C controller: `intel_lpss_acpi_ids`
+// (drivers/mfd/intel-lpss-acpi.c) I2C entries and `dw_i2c_acpi_match`
+// (drivers/i2c/busses/i2c-designware-platdrv.c). INT34C5 (Tiger Lake
+// pinctrl), INTC1009 (mei vsc-tp) and INTC1010 (no Linux match) are not
+// I2C controllers and are not listed.
 const LPSS_I2C_HIDS: &[&str] = &[
-    // Tiger Lake / Alder Lake / Raptor Lake
-    "INT34B7", "INT34BA", "INT34C5", // Skylake / Kaby Lake era
+    // Cannon Lake
+    "INT34B7", "INT34BA", // Sunrise Point
     "INT3446", "INT3447", // Haswell / Broadwell
-    "INT33C2", "INT33C3", "INT3432", "INT3433", // Lakefield / Jasper Lake
-    "INTC1009", "INTC1010", // Older PCI-mode LPSS (Baytrail / Apollo Lake)
+    "INT33C2", "INT33C3", "INT3432", "INT3433", // Bay Trail / Cherry Trail
     "80860F41", "808622C1",
 ];
 
@@ -155,6 +159,9 @@ pub struct LpssI2c<R = MmioDwRegs> {
     /// before `enable()`. `None` = nothing on the bus declares a
     /// speed; `enable()` keeps the fixed default constants.
     bus_speed_hz: Option<u32>,
+    /// The adapter's parent below `/sys/devices` (`adap->dev.parent`),
+    /// set by probe from [`crate::adapter_parent::designware_parent`].
+    parent: Option<String>,
 }
 
 /// DW input clock (kHz) per ACPI HID, grounded in Linux
@@ -228,6 +235,7 @@ impl<R: DwRegs> LpssI2c<R> {
             last_target: AtomicU8::new(0xff),
             ic_clk_khz: None,
             bus_speed_hz: None,
+            parent: None,
         }
     }
 
@@ -249,6 +257,13 @@ impl<R: DwRegs> LpssI2c<R> {
     /// probe logging.
     pub fn bus_speed_hz(&self) -> Option<u32> {
         self.bus_speed_hz
+    }
+
+    /// Record the adapter's parent device, a path below `/sys/devices`
+    /// (`adap->dev.parent = dev->dev` in `i2c_dw_probe`). Probe calls
+    /// this before registering the adapter.
+    pub fn set_sysfs_parent(&mut self, parent: Option<String>) {
+        self.parent = parent;
     }
 
     /// # Safety
@@ -540,6 +555,16 @@ impl<R: DwRegs> I2cBus for LpssI2c<R> {
         &self.name
     }
 
+    /// The controller's ACPI node, which the probe uses as the registry
+    /// key: `i2c_dw_probe` sets it as the adapter's node (`device_set_node`).
+    fn acpi_companion(&self) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn sysfs_parent(&self) -> Option<String> {
+        self.parent.clone()
+    }
+
     /// `i2c_dw_probe_master` leaves `adap->name` empty, so
     /// `i2c_dw_probe` names it "Synopsys DesignWare I2C adapter"; the
     /// registry key stays the ACPI path.
@@ -709,7 +734,6 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     driver.set_ic_clk_khz(ic_clk_khz);
     driver.set_bus_speed_hz(crate::dw_speed::bus_speed_hz(path));
     let bus_speed = driver.bus_speed_hz();
-    let driver = Arc::new(driver);
 
     if let Err(e) = driver.probe_component_type() {
         let _ = writeln!(
@@ -731,6 +755,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
         return None;
     }
 
+    // i2c_dw_probe: `adap->dev.parent = dev->dev`, the controller's
+    // platform device.
+    driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
+    let driver = Arc::new(driver);
     let registered = crate::registry::register_unique(driver.clone());
     let _ = writeln!(
         narf_console::Writer,

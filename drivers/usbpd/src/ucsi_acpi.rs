@@ -37,6 +37,35 @@ impl narf_power::device_pm::DevicePmOps for PowerState {
         Ok(())
     }
 }
+/// The PPM and its power gate, shared by the owning task and the
+/// alternate-mode operations ([`super::ucsi_altmodes::PpmCommands`]).
+struct SharedPpm {
+    ppm: narf_lib::mutex::Mutex<Ppm<AcpiTransport>>,
+    pm: Arc<PowerState>,
+}
+impl super::ucsi_altmodes::PpmCommands for SharedPpm {
+    fn command<'a>(
+        &'a self,
+        command: u64,
+        data: &'a mut [u8],
+    ) -> super::ucsi_altmodes::PpmFuture<'a> {
+        alloc::boxed::Box::pin(async move {
+            let mut ppm = self.ppm.lock().await;
+            // The PM gate, as the owner claims it: no command while asleep.
+            if self
+                .pm
+                .phase
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return Err(narf_lib::errno::EBUSY);
+            }
+            let result = ppm.altmode_command(command, data).await;
+            self.pm.phase.store(0, Ordering::Release);
+            result.map_err(super::ucsi_altmodes::ucsi_errno)
+        })
+    }
+}
 struct AcpiTransport {
     path: String,
     mapping: IoMapping,
@@ -268,7 +297,7 @@ pub(crate) fn probe() -> narf_init::InitResult {
         let kick = register_notify_kick(&path);
         narf_aml::sync::register_notify_handler(&path, ucsi_notify_handler);
         narf_scheduler::spawn(async move {
-            let mut ppm = match Ppm::new(transport) {
+            let ppm = match Ppm::new(transport) {
                 Ok(ppm) => ppm,
                 Err(e) => {
                     pm.phase.store(0, Ordering::Release);
@@ -276,10 +305,18 @@ pub(crate) fn probe() -> narf_init::InitResult {
                     return;
                 }
             };
+            // The PPM is shared with the alternate-mode operations, which
+            // issue their commands between this task's polls.
+            let shared = Arc::new(SharedPpm {
+                ppm: narf_lib::mutex::Mutex::new(ppm),
+                pm: pm.clone(),
+            });
+            super::ucsi_altmodes::register_ppm(&path, shared.clone());
             let mut ports = Vec::new();
             let mut failures = 0;
             pm.phase.store(0, Ordering::Release);
             loop {
+                let mut ppm = shared.ppm.lock().await;
                 if pm
                     .phase
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -319,8 +356,10 @@ pub(crate) fn probe() -> narf_init::InitResult {
                         break;
                     }
                 }
+                drop(ppm);
                 wait_kicked(&kick, if failures == 0 { 100 } else { 1000 }).await;
             }
+            super::ucsi_altmodes::unregister_ppm(&path);
         });
         found += 1;
     }
