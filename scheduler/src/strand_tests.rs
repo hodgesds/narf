@@ -2713,7 +2713,7 @@ fn smoke_scheduler_active_push_moves_queued_task_without_poll_return() -> TestRe
     // The arm-to-handler window runs with interrupts masked: the tick runs
     // in hard-IRQ context and would clear a push naming a task that is not
     // the current one before the handler sees it.
-    if let Some(mut task) = take_probe_here(0, 0, None) {
+    if let Some(task) = take_probe_here(0, 0, None) {
         let id = task.id;
         task.awake.cpu.store(me as u32, Ordering::Release);
         crate::note_runnable_peer(me as u32, id.raw());
