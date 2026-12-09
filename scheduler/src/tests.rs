@@ -1331,6 +1331,7 @@ fn smoke_scheduler_masked_wake_defers_placement() -> TestResult {
             _: &dyn Fn(CpuId) -> bool,
             _: &dyn Fn(CpuId) -> bool,
             _: &dyn Fn(CpuId) -> bool,
+            _: &crate::topology::SchedTopology,
         ) -> Option<CpuId> {
             PLACEMENTS.fetch_add(1, Ordering::Relaxed);
             None
@@ -4889,6 +4890,7 @@ fn smoke_eevdf_wakeup_preempt_rule() -> TestResult {
     let decide = |start: u64, elapsed: u64, floor: u64, peers: &[u64]| {
         let ctx = CpuSchedContext {
             cpu: CpuId::BOOT,
+            topology: crate::topology::current(),
             vfloor: floor,
             elapsed,
             quantum_unit: QuantumUnit::Nanos,
@@ -6531,7 +6533,14 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
     // prev_cpu 0 busy, waker == prev (no wake-affine), only cpu 2 idle → the
     // wakee should be placed on the idle sibling cpu 2.
     let only_2_idle = |c: CpuId| c.0 == 2;
-    match sched.select_task_rq(CpuId(0), CpuId(0), &online, &only_2_idle, &allow_all) {
+    match sched.select_task_rq(
+        CpuId(0),
+        CpuId(0),
+        &online,
+        &only_2_idle,
+        &allow_all,
+        crate::topology::current(),
+    ) {
         Some(t) if t.0 == 2 => {}
         _ => return TestResult::Fail("expected the idle sibling cpu 2"),
     }
@@ -6539,7 +6548,14 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
     // Wake-affine: the waker's cpu 3 is idle → prefer it (run the consumer on
     // the producer's CPU / cache domain) even though cpu 2 is also idle.
     let two_and_three_idle = |c: CpuId| c.0 == 2 || c.0 == 3;
-    match sched.select_task_rq(CpuId(0), CpuId(3), &online, &two_and_three_idle, &allow_all) {
+    match sched.select_task_rq(
+        CpuId(0),
+        CpuId(3),
+        &online,
+        &two_and_three_idle,
+        &allow_all,
+        crate::topology::current(),
+    ) {
         Some(t) if t.0 == 3 => {}
         _ => return TestResult::Fail("expected the waker cpu 3 (wake-affine)"),
     }
@@ -6547,7 +6563,14 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
     // No idle sibling → None (leave the wakee on prev_cpu).
     let none_idle = |_c: CpuId| false;
     if sched
-        .select_task_rq(CpuId(0), CpuId(0), &online, &none_idle, &allow_all)
+        .select_task_rq(
+            CpuId(0),
+            CpuId(0),
+            &online,
+            &none_idle,
+            &allow_all,
+            crate::topology::current(),
+        )
         .is_some()
     {
         return TestResult::Fail("expected None when no sibling is idle");
@@ -6556,7 +6579,14 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
     // Never place onto prev_cpu itself; skip offline CPUs even if they read
     // "idle".
     let all_idle = |_c: CpuId| true;
-    match sched.select_task_rq(CpuId(1), CpuId(1), &online, &all_idle, &allow_all) {
+    match sched.select_task_rq(
+        CpuId(1),
+        CpuId(1),
+        &online,
+        &all_idle,
+        &allow_all,
+        crate::topology::current(),
+    ) {
         Some(t) if t.0 != 1 && t.0 < 4 => {}
         _ => return TestResult::Fail("must return an online sibling that is not prev_cpu"),
     }
@@ -6565,14 +6595,28 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
     // the wakee's affinity forbids it — selection must intersect `allowed`
     // (Linux select_task_rq ∩ p->cpus_ptr). Only cpu 2 is both idle and allowed.
     let forbid_3 = |c: CpuId| c.0 != 3;
-    match sched.select_task_rq(CpuId(0), CpuId(3), &online, &two_and_three_idle, &forbid_3) {
+    match sched.select_task_rq(
+        CpuId(0),
+        CpuId(3),
+        &online,
+        &two_and_three_idle,
+        &forbid_3,
+        crate::topology::current(),
+    ) {
         Some(t) if t.0 == 2 => {}
         _ => return TestResult::Fail("affinity must exclude cpu 3, leaving idle cpu 2"),
     }
     // Affinity forbids the ONLY idle sibling → None (keep prev_cpu).
     let forbid_2 = |c: CpuId| c.0 != 2;
     if sched
-        .select_task_rq(CpuId(0), CpuId(0), &online, &only_2_idle, &forbid_2)
+        .select_task_rq(
+            CpuId(0),
+            CpuId(0),
+            &online,
+            &only_2_idle,
+            &forbid_2,
+            crate::topology::current(),
+        )
         .is_some()
     {
         return TestResult::Fail("expected None when the only idle sibling is affinity-forbidden");
@@ -6580,7 +6624,14 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
 
     // A policy without a wake-placement model (Fifo) declines — keeps prev_cpu.
     if FifoScheduler
-        .select_task_rq(CpuId(0), CpuId(1), &online, &all_idle, &allow_all)
+        .select_task_rq(
+            CpuId(0),
+            CpuId(1),
+            &online,
+            &all_idle,
+            &allow_all,
+            crate::topology::current(),
+        )
         .is_some()
     {
         return TestResult::Fail("default select_task_rq must return None");
@@ -7535,6 +7586,7 @@ fn smoke_class_wake_preemption_respects_priority_and_protection() -> TestResult 
     let peer = crate::spawn(async {});
     let mut ctx = CpuSchedContext {
         cpu: CpuId(cpu as u32),
+        topology: crate::topology::current(),
         vfloor: 0,
         elapsed: 0,
         quantum_unit: crate::policy::active_quantum_unit(),
@@ -8143,3 +8195,80 @@ kernel_test_in!(
     "scheduler",
     smoke_scheduler_kernel_any_load_balances_initial_placement
 );
+
+/// Public-surface frequency-hint proof: a policy reaches the governor
+/// through the public methods alone — the free function
+/// [`crate::set_freq_hint`] and [`CpuSchedContext::set_freq_hint`] /
+/// [`CpuSchedContext::clear_freq_hint`] — with no `power` dependency
+/// and no backend knowledge. The hook delivers the exact hint (util,
+/// explicit target, clear) for the exact CPU. Pins the shape an
+/// out-of-crate policy sees; the out-of-crate proof is
+/// `scheduler/policy-example`, whose policy sets hints from `on_tick`.
+/// The capturing hook stays installed after this smoke (there is no
+/// uninstall API, same as the CPU-state hook); no other smoke uses
+/// the frequency-hint hook.
+fn smoke_sched_public_freq_hint_reaches_hook() -> TestResult {
+    use crate::policy::{active_quantum_unit, CpuSchedContext, CurrentTask};
+    use crate::{CpuId, FreqHint};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    static SEEN_CPU: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SEEN_HINT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    fn encode(hint: FreqHint) -> u64 {
+        match hint {
+            FreqHint::Util(u) => u64::from(u),
+            FreqHint::TargetKhz(khz) => (1u64 << 63) | khz,
+            FreqHint::Clear => u64::MAX - 1,
+        }
+    }
+    fn capture(cpu: CpuId, hint: FreqHint) {
+        SEEN_CPU.store(u64::from(cpu.0), Ordering::Release);
+        SEEN_HINT.store(encode(hint), Ordering::Release);
+    }
+
+    crate::set_freq_hint_hook(capture);
+
+    // Free function: util hint for a CPU.
+    SEEN_CPU.store(u64::MAX, Ordering::Release);
+    SEEN_HINT.store(u64::MAX, Ordering::Release);
+    crate::set_freq_hint(CpuId(2), FreqHint::Util(750));
+    if SEEN_CPU.load(Ordering::Acquire) != 2 || SEEN_HINT.load(Ordering::Acquire) != 750 {
+        return TestResult::Fail("set_freq_hint did not deliver Util(750) for cpu 2");
+    }
+
+    // Context method: explicit target for the context's CPU.
+    let ctx = CpuSchedContext {
+        cpu: CpuId(3),
+        topology: crate::topology::current(),
+        vfloor: 0,
+        elapsed: 0,
+        quantum_unit: active_quantum_unit(),
+        current: CurrentTask {
+            id: crate::TaskId(0),
+            class: crate::priority::SchedClass::from_rank(0),
+            priority: crate::priority::Priority(0),
+            vruntime: 0,
+            vdeadline: 0,
+        },
+    };
+    SEEN_CPU.store(u64::MAX, Ordering::Release);
+    SEEN_HINT.store(u64::MAX, Ordering::Release);
+    ctx.set_freq_hint(FreqHint::TargetKhz(5_000_000));
+    if SEEN_CPU.load(Ordering::Acquire) != 3
+        || SEEN_HINT.load(Ordering::Acquire) != (1u64 << 63) | 5_000_000
+    {
+        return TestResult::Fail("ctx.set_freq_hint did not deliver TargetKhz for cpu 3");
+    }
+
+    // Context method: clear withdraws the hint.
+    SEEN_CPU.store(u64::MAX, Ordering::Release);
+    SEEN_HINT.store(u64::MAX, Ordering::Release);
+    ctx.clear_freq_hint();
+    if SEEN_CPU.load(Ordering::Acquire) != 3 || SEEN_HINT.load(Ordering::Acquire) != u64::MAX - 1 {
+        return TestResult::Fail("ctx.clear_freq_hint did not deliver Clear for cpu 3");
+    }
+
+    TestResult::Pass
+}
+kernel_test_in!("scheduler", smoke_sched_public_freq_hint_reaches_hook);

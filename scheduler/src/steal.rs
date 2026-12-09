@@ -80,11 +80,13 @@ pub(crate) fn register_current_cpu() {
             Ordering::Release,
         );
     }
+    // The placement view: SMT siblings, LLC and node spans.
+    let cpu = narf_lib::percpu::current_cpu();
+    crate::topology::register_current_cpu(llc_id(CpuId(cpu as u32)));
     // Publication is cold. A cached policy refreshes after AP discovery.
     TOPOLOGY_GENERATION.fetch_add(1, Ordering::Release);
     // `tmigr_cpu_online`: join the timer-migration hierarchy, grouped by the
     // same cache identity and by NUMA node.
-    let cpu = narf_lib::percpu::current_cpu();
     narf_time::timer_migration::tmigr_cpu_online(
         cpu,
         llc_id(CpuId(cpu as u32)),

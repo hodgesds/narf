@@ -322,6 +322,30 @@ static UTIL_BASELINE_TOTAL: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }
 /// Returned unchanged when a sample's window is empty.
 static LAST_UTIL: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(0) }; MAX_CPUS];
 
+/// A scheduler policy's pending frequency hint per CPU (see
+/// [`narf_scheduler::FreqHint`]), as a utilisation permille:
+/// `u16::MAX` = none. Set by [`note_freq_hint`], consumed by the
+/// governor worker (worker backends) or the hint applier (amd-pstate).
+/// Lock-free atomics so the hint hook can store them from any context
+/// without taking a lock.
+static HINT_UTIL: [AtomicU16; MAX_CPUS] = [const { AtomicU16::new(u16::MAX) }; MAX_CPUS];
+
+/// A scheduler policy's pending frequency hint per CPU, as an
+/// explicit kHz target: `0` = none. Set by [`note_freq_hint`]; when
+/// both this and [`HINT_UTIL`] hold a value the kHz target wins.
+/// Cleared together with [`HINT_UTIL`] by `FreqHint::Clear`.
+static HINT_KHZ: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Per-CPU hint-pending flag for the amd-pstate hint applier: set by
+/// [`note_freq_hint`], consumed by [`hint_applier`]. Mirrors
+/// [`EVENT_PENDING`].
+static HINT_PENDING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+
+/// The amd-pstate hint applier's waker per CPU, parked while it
+/// sleeps. Same shape as [`EVENT_WAKER`].
+static HINT_WAKER: [IrqSafeSpinLock<Option<Waker>>; MAX_CPUS] =
+    [const { IrqSafeSpinLock::new(None) }; MAX_CPUS];
+
 // ── Public API ─────────────────────────────────────────────────────
 
 /// Resolve the active backend. Cheap to call repeatedly — the
@@ -358,13 +382,20 @@ pub fn enable() -> Result<(), CpuFreqError> {
 
 /// Start one periodic governor worker on every online CPU of the HWP and
 /// `_PSS` backends. Each worker is hard-pinned because the HWP
-/// request/status MSRs are per-CPU. amd-pstate has no worker: this only
-/// finishes its policies' bring-up. Calling this more than once is
+/// request/status MSRs are per-CPU. amd-pstate has no governor worker:
+/// this only finishes its policies' bring-up and spawns one hint
+/// applier per online CPU instead. Calling this more than once is
 /// harmless.
 pub fn start_workers() {
+    // The frequency-hint hook is installed on every backend, before
+    // either branch below: a scheduler policy's hint must reach the
+    // governor on the worker backends and the hint applier on
+    // amd-pstate alike. Installed once, before the workers spawn, so
+    // no hint after `enable()` is missed.
+    narf_scheduler::set_freq_hint_hook(note_freq_hint);
     if backend() == Backend::AmdCppc {
         // amd-pstate in active mode has no governor: no worker, no
-        // scheduler hook. What is left of `cpufreq_online` is the policy's
+        // scheduler edge hook. What is left of `cpufreq_online` is the policy's
         // boost state, and the driver's sysfs. The system-sleep and
         // processor-notification callbacks register in `register_driver`,
         // not here, so a successful bring-up always has them.
@@ -375,6 +406,10 @@ pub fn start_workers() {
         for cpu in 0..cpus.min(MAX_CPUS) {
             if narf_lib::smp::is_online(cpu as u32) {
                 crate::cpufreq_boost::policy_online(cpu);
+                let mut spec = narf_scheduler::TaskSpec::unthrottled();
+                spec.affinity =
+                    narf_scheduler::Affinity::pinned(narf_scheduler::affinity::CpuId(cpu as u32));
+                narf_scheduler::spawn_with_spec(hint_applier(cpu), spec);
             }
         }
         crate::cpufreq_extra::try_register();
@@ -626,11 +661,26 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
     // cap binds `Performance` as well as the utilisation-shaped
     // policies.
     let max = thermal_capped_max(min, max);
-    // Legacy ACPI P-states use the explicit schedutil target.
+    // Legacy ACPI P-states use the explicit schedutil target. A
+    // scheduler policy's hint replaces the sampled utilisation under
+    // the schedutil-shaped policies (`Balanced` / `Powersave`):
+    // `Util` maps through the same linear interpolation, an explicit
+    // kHz target converts through the CPU's nominal anchor and is
+    // clamped into the window. `Performance` keeps its max and
+    // `Userspace` keeps its governor-owned speed — the hint is
+    // schedutil input, not a policy override.
     let target = match policy {
         Policy::Performance => max,
         Policy::Userspace => 0,
-        Policy::Balanced | Policy::Powersave => target_perf(sample_utilization(cpu), min, max),
+        Policy::Balanced | Policy::Powersave => match stored_hint(cpu) {
+            Some(narf_scheduler::FreqHint::Util(u)) => target_perf(u, min, max),
+            Some(narf_scheduler::FreqHint::TargetKhz(khz)) => {
+                khz_to_perf_for_cpu(cpu as u32, khz).map_or(max, |perf| perf.clamp(min, max))
+            }
+            Some(narf_scheduler::FreqHint::Clear) | None => {
+                target_perf(sample_utilization(cpu), min, max)
+            }
+        },
     };
     // Hysteresis suppression — except when the previously written
     // desired now sits *above* the (possibly newly tightened)
@@ -1626,6 +1676,16 @@ pub fn note_cpu_state_change(
         return;
     }
     anchor_util_baseline(cpu);
+    kick_worker_event(cpu);
+}
+
+/// Rate-limited (1 ms per CPU, [`FREQ_UPDATE_DELAY_NS`]) wake of the
+/// owning CPU's governor worker: set [`EVENT_PENDING`] and wake the
+/// parked waker. Shared by the Idle↔Active edge hook and the
+/// frequency-hint hook — a policy that sets hints in a hot loop
+/// re-evaluates the governor at most once per millisecond, the Linux
+/// schedutil `freq_update_delay_ns` scale.
+fn kick_worker_event(cpu: usize) {
     let now = narf_time::monotonic_ns();
     let Some(last) = EVENT_LAST_NS.get(cpu) else {
         return;
@@ -1659,6 +1719,170 @@ fn wake_event_waker(cpu: usize) {
         narf_lib::deferred_wake::push_pending(core::iter::once(Some(waker)));
     } else {
         waker.wake();
+    }
+}
+
+/// Wake the amd-pstate hint applier parked on `cpu`, if it is
+/// parked. Same IRQ discipline as [`wake_event_waker`].
+fn wake_hint_waker(cpu: usize) {
+    let Some(waker) = HINT_WAKER.get(cpu).and_then(|slot| slot.lock().take()) else {
+        return;
+    };
+    if narf_lib::context::in_irq() {
+        narf_lib::deferred_wake::push_pending(core::iter::once(Some(waker)));
+    } else {
+        waker.wake();
+    }
+}
+
+/// Take (and clear) the pending hint for the amd-pstate hint
+/// applier on `cpu`.
+fn take_hint_event(cpu: usize) -> bool {
+    HINT_PENDING
+        .get(cpu)
+        .map(|flag| flag.swap(false, Ordering::AcqRel))
+        .unwrap_or(false)
+}
+
+/// A scheduler policy's pending frequency hint for `cpu`, if one
+/// is stored. A kHz target wins over a utilisation hint; neither
+/// stored means no hint (governor/policy control).
+fn stored_hint(cpu: usize) -> Option<narf_scheduler::FreqHint> {
+    use narf_scheduler::FreqHint;
+    let khz = HINT_KHZ.get(cpu)?.load(Ordering::Acquire);
+    if khz != 0 {
+        return Some(FreqHint::TargetKhz(khz));
+    }
+    let util = HINT_UTIL.get(cpu)?.load(Ordering::Acquire);
+    if util != u16::MAX {
+        return Some(FreqHint::Util(util));
+    }
+    None
+}
+
+/// Scheduler frequency-hint hook (installed by [`start_workers`]
+/// via `narf_scheduler::set_freq_hint_hook`).
+///
+/// Runs wherever a policy calls `set_freq_hint` — inside a policy
+/// hook, possibly in interrupt context. Safe from any context,
+/// including IRQ: it touches only atomics and a deferred waker.
+/// It never writes an MSR, never takes a lock, never allocates.
+/// The hint is applied by whoever owns the CPU's request: the
+/// governor worker on the worker backends ([`tick_cpu`]), the hint
+/// applier on amd-pstate ([`hint_applier`]).
+pub fn note_freq_hint(cpu: narf_scheduler::affinity::CpuId, hint: narf_scheduler::FreqHint) {
+    use narf_scheduler::FreqHint;
+    if ENABLED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let cpu = cpu.0 as usize;
+    if cpu >= MAX_CPUS {
+        return;
+    }
+    match hint {
+        FreqHint::Util(u) => {
+            if let Some(slot) = HINT_UTIL.get(cpu) {
+                slot.store(u.min(1000), Ordering::Release);
+            }
+            if let Some(slot) = HINT_KHZ.get(cpu) {
+                slot.store(0, Ordering::Release);
+            }
+        }
+        FreqHint::TargetKhz(khz) => {
+            if let Some(slot) = HINT_KHZ.get(cpu) {
+                slot.store(khz, Ordering::Release);
+            }
+            if let Some(slot) = HINT_UTIL.get(cpu) {
+                slot.store(u16::MAX, Ordering::Release);
+            }
+        }
+        FreqHint::Clear => {
+            if let Some(slot) = HINT_UTIL.get(cpu) {
+                slot.store(u16::MAX, Ordering::Release);
+            }
+            if let Some(slot) = HINT_KHZ.get(cpu) {
+                slot.store(0, Ordering::Release);
+            }
+        }
+    }
+    if backend() == Backend::AmdCppc {
+        // amd-pstate has no governor worker: flag the hint applier
+        // and wake it. The applier runs in task context, where the
+        // policy lock and the MSR write are allowed.
+        if let Some(flag) = HINT_PENDING.get(cpu) {
+            flag.store(true, Ordering::Release);
+        }
+        wake_hint_waker(cpu);
+    } else {
+        kick_worker_event(cpu);
+    }
+}
+
+/// Resolve a stored hint to a minimum-frequency floor in kHz over
+/// the cpuinfo `[min, max]` range. `None` withdraws the floor.
+/// Pure helper, host-testable: the amd-pstate translation of a
+/// policy hint (a setpolicy driver has no governor to steer, so a
+/// hint becomes a minimum-frequency request — the mechanism by which
+/// a `setpolicy` driver honours an "at least this fast" ask).
+fn hint_floor_khz(hint: narf_scheduler::FreqHint, min_khz: u64, max_khz: u64) -> Option<u64> {
+    use narf_scheduler::FreqHint;
+    match hint {
+        FreqHint::Util(u) => {
+            Some(min_khz + (u.min(1000) as u64 * max_khz.saturating_sub(min_khz)) / 1000)
+        }
+        FreqHint::TargetKhz(khz) => Some(khz.clamp(min_khz, max_khz)),
+        FreqHint::Clear => None,
+    }
+}
+
+/// Apply `cpu`'s stored hint on the amd-pstate backend: resolve it
+/// to a minimum-frequency floor and write it as the policy's
+/// minimum-frequency request. No hint stored withdraws the floor
+/// (`FREQ_QOS_MIN_DEFAULT_VALUE`). Runs in the hint applier's task
+/// context, never in the hook: the policy lock and the CPPC request
+/// write are allowed here. The thermal ceiling still binds —
+/// `aggregate_limits` clamps the floor to the thermal-capped max.
+fn apply_stored_hint(cpu: usize) {
+    let Some((min, max)) = cpuinfo_khz_range(cpu as u32) else {
+        return;
+    };
+    match stored_hint(cpu) {
+        Some(hint) => {
+            let Some(floor) = hint_floor_khz(hint, min, max) else {
+                return;
+            };
+            let floor = u32::try_from(floor).unwrap_or(u32::MAX);
+            let _ = store_scaling_min_khz(cpu as u32, u64::from(floor));
+        }
+        None => {
+            let _ = store_scaling_min_khz(
+                cpu as u32,
+                u64::from(crate::amd_pstate::FREQ_QOS_MIN_DEFAULT_VALUE),
+            );
+        }
+    }
+}
+
+/// amd-pstate hint applier for `cpu`: parks on [`HINT_WAKER`] until
+/// a hint (or a Clear) arrives, then applies it. Spawned pinned to
+/// its CPU by [`start_workers`], mirroring the governor workers —
+/// the CPPC request write is local to the owning CPU.
+async fn hint_applier(cpu: usize) {
+    loop {
+        core::future::poll_fn(|cx| {
+            if take_hint_event(cpu) {
+                return Poll::Ready(());
+            }
+            if let Some(slot) = HINT_WAKER.get(cpu) {
+                *slot.lock() = Some(cx.waker().clone());
+            }
+            if take_hint_event(cpu) {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        })
+        .await;
+        apply_stored_hint(cpu);
     }
 }
 
@@ -1904,6 +2128,15 @@ pub fn __reset_for_test() {
     for util in LAST_UTIL.iter() {
         util.store(0, Ordering::Release);
     }
+    for util in HINT_UTIL.iter() {
+        util.store(u16::MAX, Ordering::Release);
+    }
+    for khz in HINT_KHZ.iter() {
+        khz.store(0, Ordering::Release);
+    }
+    for flag in HINT_PENDING.iter() {
+        flag.store(false, Ordering::Release);
+    }
     {
         let mut pc = PERCPU.lock();
         for slot in pc.iter_mut() {
@@ -1916,6 +2149,13 @@ pub fn __reset_for_test() {
 #[doc(hidden)]
 pub fn __force_backend_for_test(b: Backend) {
     BACKEND_RAW.store(encode_backend(b), Ordering::Release);
+}
+
+/// `cpu`'s stored frequency hint, if a policy set one (see
+/// [`note_freq_hint`]). Test-only readback of the hint atomics.
+#[doc(hidden)]
+pub fn __hint_for_test(cpu: u32) -> Option<narf_scheduler::FreqHint> {
+    stored_hint(cpu as usize)
 }
 
 /// Give `cpu` a policy with these perf levels: an amd-pstate policy over
@@ -2466,6 +2706,79 @@ mod smoke_tests {
         TestResult::Pass
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_sched_event_hook);
+
+    /// Scheduler frequency-hint hook: a disabled governor ignores
+    /// hints; an enabled governor stores the hint (util, then
+    /// explicit kHz, then clear), wakes its worker, and honours the
+    /// stored hint in the next tick instead of the sampled
+    /// utilisation. The floor mapping is the amd-pstate translation:
+    /// util interpolates the cpuinfo range, an explicit target
+    /// clamps into it, Clear withdraws it.
+    fn smoke_cpufreq_sched_freq_hint() -> TestResult {
+        use narf_scheduler::FreqHint;
+        __reset_for_test();
+        let cpu = narf_lib::percpu::current_cpu();
+        let cpu_id = narf_scheduler::affinity::CpuId(cpu as u32);
+        // Disabled governor: hints are ignored.
+        note_freq_hint(cpu_id, FreqHint::Util(750));
+        if __hint_for_test(cpu as u32).is_some() || HINT_PENDING[cpu].load(Ordering::Acquire) {
+            __reset_for_test();
+            return TestResult::Fail("disabled governor must ignore frequency hints");
+        }
+        // Enabled, worker backend: a util hint is stored and wakes
+        // the worker.
+        __force_backend_for_test(Backend::AcpiPss);
+        ENABLED.store(1, Ordering::Release);
+        note_freq_hint(cpu_id, FreqHint::Util(750));
+        if __hint_for_test(cpu as u32) != Some(FreqHint::Util(750)) {
+            __reset_for_test();
+            return TestResult::Fail("util hint must be stored");
+        }
+        if !EVENT_PENDING[cpu].load(Ordering::Acquire) {
+            __reset_for_test();
+            return TestResult::Fail("util hint must wake the governor worker");
+        }
+        // An explicit kHz target replaces the util hint.
+        note_freq_hint(cpu_id, FreqHint::TargetKhz(4_000_000));
+        if __hint_for_test(cpu as u32) != Some(FreqHint::TargetKhz(4_000_000)) {
+            __reset_for_test();
+            return TestResult::Fail("kHz hint must replace the util hint");
+        }
+        // The tick honours the stored hint: seed (20, 100, 200) under
+        // Balanced, window (20, 200), hint Util(500) → target
+        // 20 + 500*180/1000 = 110.
+        {
+            let mut pc = PERCPU.lock();
+            seed_slot(&mut pc[cpu], 20, 100, 200);
+            apply_policy_to_slot(&mut pc[cpu], Policy::Balanced);
+        }
+        note_freq_hint(cpu_id, FreqHint::Util(500));
+        if tick() != Ok(1) || current_perf(cpu as u32).map(|p| p.desired) != Some(110) {
+            __reset_for_test();
+            return TestResult::Fail("tick must honour the stored util hint (target 110)");
+        }
+        // Clear withdraws the hint.
+        note_freq_hint(cpu_id, FreqHint::Clear);
+        if __hint_for_test(cpu as u32).is_some() {
+            __reset_for_test();
+            return TestResult::Fail("Clear must withdraw the hint");
+        }
+        // Floor mapping: the amd-pstate translation over
+        // [400_000, 5_500_000] kHz.
+        if hint_floor_khz(FreqHint::Util(0), 400_000, 5_500_000) != Some(400_000)
+            || hint_floor_khz(FreqHint::Util(1000), 400_000, 5_500_000) != Some(5_500_000)
+            || hint_floor_khz(FreqHint::Util(500), 400_000, 5_500_000) != Some(2_950_000)
+            || hint_floor_khz(FreqHint::TargetKhz(9_000_000), 400_000, 5_500_000) != Some(5_500_000)
+            || hint_floor_khz(FreqHint::TargetKhz(100_000), 400_000, 5_500_000) != Some(400_000)
+            || hint_floor_khz(FreqHint::Clear, 400_000, 5_500_000).is_some()
+        {
+            __reset_for_test();
+            return TestResult::Fail("hint floor mapping");
+        }
+        __reset_for_test();
+        TestResult::Pass
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_sched_freq_hint);
 
     fn smoke_cpufreq_policy_windows() -> TestResult {
         let mut slot = PerCpu::default();

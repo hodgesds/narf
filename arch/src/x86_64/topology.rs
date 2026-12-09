@@ -112,33 +112,6 @@ fn cpuid_max() -> u32 {
     unsafe { cpuid(0, 0).0 }
 }
 
-pub(super) fn extended_topo_leaf() -> Option<u32> {
-    let max = cpuid_max();
-    if max >= 0x1F {
-        // SAFETY: leaf 0x1F valid.
-        let (_, ebx, ecx, _) = unsafe { cpuid(0x1F, 0) };
-        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
-            return Some(0x1F);
-        }
-    }
-    // SAFETY: the maximum extended leaf can be queried on x86_64.
-    if unsafe { cpuid(0x8000_0000, 0) }.0 >= 0x8000_0026 {
-        // SAFETY: the extended topology leaf is present.
-        let (_, ebx, ecx, _) = unsafe { cpuid(0x8000_0026, 0) };
-        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
-            return Some(0x8000_0026);
-        }
-    }
-    if max >= 0x0B {
-        // SAFETY: leaf 0xB valid.
-        let (_, ebx, ecx, _) = unsafe { cpuid(0x0B, 0) };
-        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
-            return Some(0x0B);
-        }
-    }
-    None
-}
-
 fn hybrid_flag() -> bool {
     if cpuid_max() < 7 {
         return false;
@@ -164,7 +137,7 @@ pub fn discover() -> Topology {
         ..Default::default()
     };
 
-    if let Some(leaf) = extended_topo_leaf() {
+    if let Some(leaf) = super::smt_topology::extended_topo_leaf() {
         // Walk sub-leaves until EAX = 0 + ECX[15:8] = 0.
         for sub in 0u32..6 {
             // SAFETY: leaf already validated as available.

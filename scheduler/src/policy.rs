@@ -38,6 +38,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::affinity::{Affinity, CpuId};
 use crate::budget::{BudgetAccount, BudgetEligibility, BudgetView, ResourceBudget};
 use crate::priority::{Priority, SchedClass, WorkKind};
+use crate::topology::SchedTopology;
 use crate::TaskId;
 
 mod blocking;
@@ -240,12 +241,20 @@ pub enum WakePreemption {
 /// the core from cached per-CPU state (the dispatch-time [`CurrentTask`] snapshot
 /// plus the CPU's virtual-time floor) — a `Copy` view, never a heap allocation
 /// and never rebuilt from the task slot. Bundling these means a policy reads
-/// `ctx.vfloor` / `ctx.current` directly instead of calling back into the core,
+/// `ctx.vfloor` / `ctx.current` / `ctx.topology` directly instead of calling back into the core,
 /// and new per-CPU scheduling state can be added here without changing every
 /// hook signature.
 #[derive(Copy, Clone, Debug)]
 pub struct CpuSchedContext {
     pub cpu: CpuId,
+    /// The live CPU topology ([`crate::topology::current`]): SMT/LLC/NUMA
+    /// spans, core priorities, and the placement helpers. The core fills
+    /// this in when it assembles the context, so a policy reads topology
+    /// from the context it is handed instead of reaching for the global —
+    /// the sched_ext shape, where the core passes the policy its context.
+    /// Read-only for policies; registration and ranking stay with the
+    /// core and the cpufreq driver (see `crate::topology`).
+    pub topology: &'static SchedTopology,
     /// This CPU's EEVDF virtual-time floor (see
     /// `specification/scheduling-policies.md` §4).
     pub vfloor: u64,
@@ -264,6 +273,56 @@ pub struct CpuSchedContext {
     /// clock is TSC-based regardless of the quantum unit). Equals the installed
     /// policy's `quantum_unit()` by the install-time validation.
     pub quantum_unit: QuantumUnit,
+}
+
+impl CpuSchedContext {
+    /// Ask the cpufreq governor for `hint` on this CPU (Linux
+    /// `cpufreq_update_util` with a value: the schedutil input is the
+    /// scheduler's utilisation, and a policy that knows its workload
+    /// may state the frequency directly instead). Delivered through
+    /// the installed frequency-hint hook ([`crate::set_freq_hint`]);
+    /// a no-op while no governor installed one. Safe from any hook
+    /// the core calls the policy from — the hook itself only stores
+    /// atomics and wakes the governor, never a lock or an MSR write.
+    #[inline]
+    pub fn set_freq_hint(&self, hint: FreqHint) {
+        crate::set_freq_hint(self.cpu, hint);
+    }
+
+    /// Withdraw any frequency hint this policy set on this CPU; the
+    /// CPU returns to governor/policy control. See
+    /// [`CpuSchedContext::set_freq_hint`].
+    #[inline]
+    pub fn clear_freq_hint(&self) {
+        crate::set_freq_hint(self.cpu, FreqHint::Clear);
+    }
+}
+
+/// A scheduler policy's frequency request for one CPU.
+///
+/// This is the value-carrying half of the Linux `cpufreq_update_util`
+/// shape: schedutil's input is the scheduler's utilisation (PELT),
+/// and a policy that knows its workload may state the frequency
+/// directly instead. The hint is advisory to the governor, not a
+/// hardware program: the cpufreq side translates it per backend (the
+/// governor worker on HWP / `_PSS`, a minimum-frequency request on
+/// amd-pstate's setpolicy driver, where there is no governor to steer)
+/// and the thermal ceiling still binds. A hint is sticky until
+/// replaced or cleared — the governor keeps honouring it on every
+/// tick, it is not a one-shot.
+///
+/// Delivered through the frequency-hint hook ([`crate::set_freq_hint`]);
+/// policies never name the `power` crate or a backend, so an
+/// out-of-tree policy sets frequency through this type alone.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FreqHint {
+    /// schedutil-style utilisation, permille 0..=1000. Values above
+    /// 1000 saturate to 1000 at the consumer.
+    Util(u16),
+    /// Explicit frequency target in kHz.
+    TargetKhz(u64),
+    /// Withdraw any hint: the CPU returns to governor/policy control.
+    Clear,
 }
 
 /// Lean per-slot projection for eligibility policies (`EevdfScheduler`) — only
@@ -636,6 +695,19 @@ pub trait Scheduler: Any + Send + Sync + 'static {
     ///
     /// Allocation-free and a bounded CPU scan: the raw-waker path that calls
     /// this can be IRQ context.
+    ///
+    /// `topology` is the live placement context, threaded in by the core
+    /// (sched_ext shape: the core passes the policy what it needs to
+    /// decide, rather than the policy reaching for a global). A policy
+    /// that factors its placement over a `&SchedTopology` can unit-test it
+    /// against a fabricated topology
+    /// ([`SchedTopology::new`](crate::topology::SchedTopology::new) +
+    /// [`register`](crate::topology::SchedTopology::register)); the core
+    /// passes [`current`](crate::topology::current) at the call site.
+    /// `pick_next` takes no topology — it chooses among tasks already
+    /// queued on one CPU — and the context hooks (`on_tick`,
+    /// `wakeup_preempt`, `wakeup_preemption`) read it from
+    /// [`CpuSchedContext::topology`].
     fn select_task_rq(
         &self,
         prev_cpu: CpuId,
@@ -643,8 +715,9 @@ pub trait Scheduler: Any + Send + Sync + 'static {
         is_online: &dyn Fn(CpuId) -> bool,
         is_idle: &dyn Fn(CpuId) -> bool,
         allowed: &dyn Fn(CpuId) -> bool,
+        topology: &SchedTopology,
     ) -> Option<CpuId> {
-        let _ = (prev_cpu, waker_cpu, is_online, is_idle, allowed);
+        let _ = (prev_cpu, waker_cpu, is_online, is_idle, allowed, topology);
         None
     }
 
@@ -761,14 +834,14 @@ impl Scheduler for PriorityScheduler {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ClassScheduler;
 
-/// Shared wake-time idle-sibling selection — Linux `select_idle_sibling`
-/// intersected with the wakee's affinity, policy-agnostic. Wake-affine
-/// first (waker's CPU when idle and node-local: the producer→consumer IPC
-/// shape), then the nearest idle CPU sharing `prev_cpu`'s last-level cache
-/// (Linux scans `sd_llc`), then the nearest node-local idle CPU scanning
-/// outward from `prev_cpu`, then any idle CPU. `None` keeps the wakee on
-/// `prev_cpu` rather than stacking it onto another BUSY CPU. CPUs whose LLC
-/// is unknown are not treated as sharing one.
+/// Shared wake-time idle-CPU selection — Linux `select_idle_sibling`
+/// intersected with the wakee's affinity, policy-agnostic: wake-affine
+/// first (the waker's CPU when idle and cache-local: the producer→consumer
+/// IPC shape), then inside `prev_cpu`'s last-level cache a fully idle core
+/// before an idle SMT thread, steered by the LLC's idle-core hint, then the
+/// node, then any CPU. `None` keeps the wakee on `prev_cpu` rather than
+/// stacking it onto another BUSY CPU. The rules and their Linux sources are
+/// on [`crate::topology::SchedTopology::select_idle_sibling`].
 ///
 /// Both the EEVDF and Class policies use this. The Class policy — the boot
 /// DEFAULT — previously inherited the trait's `None` stub, so a wake NEVER
@@ -781,53 +854,9 @@ pub(crate) fn select_idle_sibling(
     is_online: &dyn Fn(CpuId) -> bool,
     is_idle: &dyn Fn(CpuId) -> bool,
     allowed: &dyn Fn(CpuId) -> bool,
+    topology: &SchedTopology,
 ) -> Option<CpuId> {
-    let node = narf_acpi::cpu_node(prev_cpu.0);
-    let same_node = |c: CpuId| node.is_none() || narf_acpi::cpu_node(c.0) == node;
-    // Linux `wake_affine_idle`: an idle waker takes the wake only when it
-    // shares a cache with `prev_cpu` ("otherwise an interrupt intensive
-    // workload could force all tasks onto one node"). Unknown LLCs fall back
-    // to the node test.
-    let shares_cache = |c: CpuId| match (crate::steal::llc_id(prev_cpu), crate::steal::llc_id(c)) {
-        (Some(a), Some(b)) => a == b,
-        _ => same_node(c),
-    };
-    if waker_cpu != prev_cpu
-        && is_online(waker_cpu)
-        && is_idle(waker_cpu)
-        && shares_cache(waker_cpu)
-        && allowed(waker_cpu)
-    {
-        return Some(waker_cpu);
-    }
-    let max = narf_lib::percpu::MAX_CPUS as u32;
-    if let Some(llc) = crate::steal::llc_id(prev_cpu) {
-        for i in 1..max {
-            let cpu = CpuId((prev_cpu.0 + i) % max);
-            if crate::steal::llc_id(cpu) == Some(llc)
-                && is_online(cpu)
-                && is_idle(cpu)
-                && allowed(cpu)
-            {
-                return Some(cpu);
-            }
-        }
-    }
-    if node.is_some() {
-        for i in 1..max {
-            let cpu = CpuId((prev_cpu.0 + i) % max);
-            if is_online(cpu) && is_idle(cpu) && same_node(cpu) && allowed(cpu) {
-                return Some(cpu);
-            }
-        }
-    }
-    for i in 1..max {
-        let cpu = CpuId((prev_cpu.0 + i) % max);
-        if is_online(cpu) && is_idle(cpu) && allowed(cpu) {
-            return Some(cpu);
-        }
-    }
-    None
+    topology.select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
 }
 
 impl Scheduler for ClassScheduler {
@@ -850,8 +879,9 @@ impl Scheduler for ClassScheduler {
         is_online: &dyn Fn(CpuId) -> bool,
         is_idle: &dyn Fn(CpuId) -> bool,
         allowed: &dyn Fn(CpuId) -> bool,
+        topology: &SchedTopology,
     ) -> Option<CpuId> {
-        select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
+        select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed, topology)
     }
 
     fn wakeup_preempt(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) -> bool {
@@ -1008,11 +1038,38 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     let loads = crate::peer_loads(&mut buf);
     // `peer_loads` already excludes this CPU's own (lock-contended) entry as busy
     // and reports only Active/Idle peers; pick the lightest, idle preferred.
-    let Some(target) = loads
-        .iter()
-        .filter(|l| l.cpu != cpu)
-        .min_by_key(|l| (l.nr_queued, !l.idle))
-    else {
+    // Among equals, a CPU whose SMT siblings are idle too comes before the
+    // idle thread of a busy core (Linux `should_we_balance`), and under asym
+    // packing the most preferred core first: where the task would be moved
+    // next anyway.
+    let topology = crate::topology::current();
+    let (smt, asym) = (topology.smt_active(), topology.asym_packing());
+    let (mut present, mut idle) = (0u64, 0u64);
+    if smt {
+        for load in loads.iter().filter(|l| l.cpu.0 < u64::BITS) {
+            present |= 1u64 << load.cpu.0;
+            // `load.idle` is only CPU_HALTED: a halted CPU with a task staged
+            // in its wake inbox / wake list (nr_queued == 0, not in READY)
+            // is not an idle core. Use the same test every other placement
+            // path uses (`cpu_available_idle`): halted, schedulable, and
+            // with no wake on its way to it.
+            let available =
+                load.idle && load.nr_queued == 0 && crate::cpu_available_idle(load.cpu.0 as usize);
+            if available {
+                idle |= 1u64 << load.cpu.0;
+            }
+        }
+    }
+    let sibling_idle = |c: usize| present & (1u64 << c) == 0 || idle & (1u64 << c) != 0;
+    let Some(target) = loads.iter().filter(|l| l.cpu != cpu).min_by_key(|l| {
+        let c = l.cpu.0 as usize;
+        (
+            l.nr_queued,
+            !l.idle,
+            smt && !topology.is_core_idle(c, &sibling_idle),
+            core::cmp::Reverse(if asym { topology.core_prio(c) } else { 0 }),
+        )
+    }) else {
         return;
     };
     // Single local scan: count runnable work AND remember the first task that

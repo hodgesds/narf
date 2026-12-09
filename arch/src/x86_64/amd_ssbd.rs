@@ -443,7 +443,7 @@ pub(crate) fn core_key(
 
 fn current_core_key() -> u32 {
     use super::cpuid::cpuid;
-    let smt_level = super::topology::extended_topo_leaf().map(|leaf| {
+    let smt_level = super::smt_topology::extended_topo_leaf().map(|leaf| {
         // SAFETY: `extended_topo_leaf` found the leaf enumerated.
         let (eax, _, ecx, edx) = unsafe { cpuid(leaf, 0) };
         (eax, ecx, edx)

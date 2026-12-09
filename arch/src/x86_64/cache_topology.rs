@@ -184,13 +184,14 @@ struct CpuCaches {
     llc: Option<u64>,
     cluster: Option<u32>,
     amd_die_node: Option<u32>,
+    core: Option<u32>,
 }
 
 static CPU_CACHES: [OnceLock<CpuCaches>; MAX_CPUS] = [const { OnceLock::new() }; MAX_CPUS];
 
 fn apic_id(amd_apic: Option<u32>) -> u32 {
     // Prefer an extended APIC ID. Legacy leaf 1 is only an eight-bit fallback.
-    if let Some(leaf) = super::topology::extended_topo_leaf() {
+    if let Some(leaf) = super::smt_topology::extended_topo_leaf() {
         // SAFETY: the topology selector validated the leaf and subleaf zero.
         return unsafe { cpuid(leaf, 0) }.3;
     }
@@ -206,11 +207,14 @@ fn amd_die_node(ecx: u32) -> Option<u32> {
 
 impl CpuCaches {
     fn discover() -> Self {
-        let mut result = Self::default();
+        let ident = ident::read();
+        let mut result = Self {
+            core: super::smt_topology::core_id(&ident),
+            ..Self::default()
+        };
         if !leaf_supported() {
             return result;
         }
-        let ident = ident::read();
         let mut amd_apic = None;
         let mut legacy_node = None;
         if matches!(ident.vendor, Vendor::Amd | Vendor::Hygon) {
@@ -265,6 +269,26 @@ pub fn current_llc_id() -> Option<u64> {
             .get_or_init(CpuCaches::discover)
             .llc
     })
+}
+
+/// Opaque identity of the physical core the executing CPU is a thread of.
+/// Two CPUs are SMT siblings exactly when their identities are equal. `None`
+/// when the CPU does not describe its SMT level; a caller then treats it as
+/// the only thread of its core. Published with [`current_llc_id`]'s snapshot,
+/// on the owning CPU.
+pub fn current_core_id() -> Option<u32> {
+    without_interrupts(|| {
+        CPU_CACHES
+            .get(current_cpu())?
+            .get_or_init(CpuCaches::discover)
+            .core
+    })
+}
+
+/// [`current_core_id`] of `cpu` from its boot-time snapshot, without
+/// executing remote CPUID. `None` until that CPU has published it.
+pub fn cpu_core_id(cpu: usize) -> Option<u32> {
+    CPU_CACHES.get(cpu)?.get()?.core
 }
 
 /// Read a single CPU's boot-time cache snapshot without executing remote CPUID.

@@ -76,6 +76,7 @@ pub mod smap;
 pub mod smca;
 pub mod smep;
 pub mod smp;
+pub mod smt_topology;
 pub mod spec_ctrl;
 pub mod sse;
 pub mod svm;

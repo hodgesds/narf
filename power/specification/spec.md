@@ -394,6 +394,17 @@ counter is `-EFAULT`. Counters in PCC, memory or I/O space are not read, and
 those files are then left out. Not offered: `stats/` (no frequency-table
 transitions).
 
+The ranking is also the scheduler's core priority. `cpu_init` passes each
+CPU's ranking to `narf_scheduler::sched_set_itmt_core_prio(prio, cpu)`
+(Linux `amd_pstate_init_prefcore`) when prefcore is detected, and the
+driver calls `narf_scheduler::sched_set_itmt_support()` once every online
+CPU has reported (Linux `amd_pstate_register_driver`). A ranking that
+changes at run time is re-set the same way by `update_limits` (Linux
+`amd_pstate_update_limits`, run from the ACPI highest-perf-changed
+notification); there is no separate update call, the scheduler reading
+priorities on demand at the next balance pass (`scheduler/` §3.3). This
+is the only call from `power/` into task placement.
+
 `cpufreq_boost` covers core performance boost. The files exist as the
 backend's Linux driver defines them. amd-pstate-epp and acpi-cpufreq (the
 latter with CPB or IDA) have `cpufreq/boost` and `policyN/boost`. intel_pstate
@@ -637,7 +648,20 @@ since the last sample, re-anchored at every scheduler Idle↔Active edge.
 The sample is event-driven — the scheduler calls the governor's edge hook
 on Idle↔Active transitions (rate-limited to 1 ms per CPU) and wakes the
 owning CPU's governor worker — with the 100 ms deferrable tick as the
-periodic backstop.
+periodic backstop. A scheduler policy may also state the frequency
+directly through the frequency-hint hook
+(`narf_scheduler::set_freq_hint`, `CpuSchedContext::set_freq_hint`):
+`FreqHint::Util` replaces the sampled utilisation under `Balanced` /
+`Powersave`, `FreqHint::TargetKhz` converts through the CPU's nominal
+anchor and clamps into the window, `FreqHint::Clear` withdraws it.
+Hints are sticky until replaced or cleared, and the hook itself only
+stores atomics and wakes the worker (rate-limited like the edge hook),
+so it is safe from any policy hook. On amd-pstate, which has no
+governor worker, a per-CPU hint applier (spawned pinned by
+`start_workers`) applies the stored hint as the policy's
+minimum-frequency request — util interpolates the cpuinfo range, an
+explicit target clamps into it — and the thermal ceiling still binds
+through `aggregate_limits`.
 The syscall bridge rejects remote-CPU policy/EPP writes until an IPI
 rendezvous path can execute the operation on the named CPU.
 On these backends `Performance` requests highest with a nominal floor and
