@@ -19,13 +19,16 @@ use super::*;
 
 const DEV: &str = "\\_SB.SCAI";
 
+/// Corrupts a reply buffer.
+type Fault = fn(&mut Vec<u8>);
+
 /// The firmware: `SDLS` records its argument, `CSFI` answers the power
 /// management requests from a stored limit. `reply` can corrupt replies.
 struct Firmware {
     limit: IrqSafeSpinLock<u8>,
     sdls: IrqSafeSpinLock<Vec<u64>>,
     sent: IrqSafeSpinLock<Vec<Vec<u8>>>,
-    fault: IrqSafeSpinLock<Option<fn(&mut Vec<u8>)>>,
+    fault: IrqSafeSpinLock<Option<Fault>>,
 }
 
 impl Firmware {
@@ -145,7 +148,7 @@ kernel_test_in!(
 fn smoke_galaxybook_reply_checks() -> TestResult {
     let fw = Firmware::new(80);
     let gb = Galaxybook::new(fw.clone(), DEV);
-    let cases: [(fn(&mut Vec<u8>), i32); 3] = [
+    let cases: [(Fault, i32); 3] = [
         (|b| b.truncate(20), EPROTO),
         (|b| b[4] = 0x00, ENXIO),
         (|b| b[5] = 0xff, ENXIO),
