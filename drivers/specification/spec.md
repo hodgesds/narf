@@ -788,8 +788,14 @@ the SMBIOS-over-WMI transport (`dell_laptop::smbios_wmi_invoke`, method 1
 with the buffer sized by the WMI descriptor); `dell_smbios_error` maps
 output[0]. The layer binds only on a type-11 OEM string `Dell System`,
 `Alienware` or `www.dell.com` with the WMI backend bound; the dcdbas SMM
-backend is not provided. Samsung is not ported: samsung-laptop needs the
-SABI SMI interface, which NARF does not have.
+backend is not provided. Samsung Galaxy Books (`samsung_galaxybook`,
+HIDs `SAM0426`..`SAM0430`, `SAMB430`, probed from `samsung_laptop::init`)
+get the `samsung-galaxybook` extension's `charge_control_end_threshold`:
+`SDLS(1)`, the power-management feature enable, then the 21-byte `sawb`
+buffer through `CSFI` (`safn` 0x5843, `sasb` 0x7a, `gunm` 0x82, `guds`
+0xe9 / 0x91 get / 0x90 set; the reply's length, `rflg` 0xaa and `gunm`
+0xff checked), 0 stored for 100. samsung-laptop's `battery_life_extender`
+is not ported: it needs the SABI SMI interface, which NARF does not have.
 
 ### 3.15 Intel PMC IPC and PMC USB mux (`narf_drivers_platform::{intel_scu_ipc, intel_pmc_mux}`)
 

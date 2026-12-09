@@ -18,9 +18,10 @@
 //! | [`hp`] | hp/hp-wmi.c (`HPWMI_BATTERY_CHARGE_MODE`) | `charge_behaviour` extension |
 //! | [`acer`] | acer-wmi-battery.c (WMI methods 19/20/21) | `temp`, `charge_types` extension |
 //! | `crate::dell_battery` | dell/dell-laptop.c (dell-smbios tokens over WMI) | start/end thresholds, `charge_types` |
+//! | `crate::samsung_galaxybook` | samsung-galaxybook.c (`CSFI` `sawb` buffer) | end threshold extension |
 //!
-//! Not ported: samsung-laptop (the SABI SMI interface; `samsung_laptop.rs`
-//! only encodes commands).
+//! Not ported: samsung-laptop's `battery_life_extender` (the SABI SMI
+//! interface; `samsung_laptop.rs` only encodes commands).
 
 use alloc::format;
 use alloc::string::String;

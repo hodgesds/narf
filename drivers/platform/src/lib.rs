@@ -194,6 +194,9 @@ pub mod asus_wmi;
 #[cfg(target_arch = "x86_64")]
 pub mod ideapad_laptop;
 
+/// Samsung Galaxy Book battery charge limit (samsung-galaxybook).
+#[cfg(target_arch = "x86_64")]
+pub mod samsung_galaxybook;
 /// Samsung laptop platform driver.
 /// SABI SMI interface, hotkeys, performance mode, USB charge in sleep.
 #[cfg(target_arch = "x86_64")]
