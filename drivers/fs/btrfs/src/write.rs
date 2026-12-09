@@ -9953,11 +9953,16 @@ pub async fn write_log<B: BlockDevice + 'static>(
         write_owned_tree(vol, &mut alloc, gen, format::TREE_LOG_OBJECTID, &root_items).await?;
 
     // Point the superblock at the log-root tree. The committed generation is left
-    // unchanged: the log is an overlay on it, applied at mount.
+    // unchanged: the log is an overlay on it, applied at mount. The transid
+    // is the log's generation, as `sync_log` writes it
+    // (`btrfs_set_super_log_root_transid`): a fabricated log with it zero
+    // would be one Linux recovery could not read back.
     let mut raw = vol.read_raw_superblock().await?;
     raw[format::OFF_LOG_ROOT..format::OFF_LOG_ROOT + 8]
         .copy_from_slice(&log_root_tree.to_le_bytes());
     raw[format::OFF_LOG_ROOT_LEVEL] = log_root_tree_level;
+    raw[format::OFF_LOG_ROOT_TRANSID..format::OFF_LOG_ROOT_TRANSID + 8]
+        .copy_from_slice(&gen.to_le_bytes());
     crate::checksum::stamp_block(vol.csum_type(), &mut raw)?;
     vol.flush().await?;
     vol.write_superblock(&raw).await?;

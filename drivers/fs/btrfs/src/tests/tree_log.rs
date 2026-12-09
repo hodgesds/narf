@@ -29,6 +29,17 @@ fn log_root(device: &WritableSparseDevice) -> u64 {
     .unwrap_or(u64::MAX)
 }
 
+/// The primary superblock's `log_root_transid` on the device: the
+/// transaction the log belongs to (Linux `btrfs_set_super_log_root_transid`,
+/// the running transaction's transid).
+fn log_root_transid(device: &WritableSparseDevice) -> u64 {
+    format::le64(
+        &read_super_at(device, format::SUPERBLOCK_OFFSET),
+        format::OFF_LOG_ROOT_TRANSID,
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// The primary superblock's generation on the device.
 fn disk_generation(device: &WritableSparseDevice) -> u64 {
     format::super_generation(&read_super_at(device, format::SUPERBLOCK_OFFSET)).unwrap_or(0)
@@ -219,6 +230,56 @@ fn smoke_btrfs_fsync_logs_without_committing() -> TestResult {
 kernel_test_in!(
     "drivers/fs/btrfs/treelog",
     smoke_btrfs_fsync_logs_without_committing
+);
+
+/// The superblock a tree-log `fsync` rewrites names the log's generation
+/// in `log_root_transid`: the running transaction's transid (the committed
+/// generation plus one), which Linux recovery reads the log-root tree with
+/// (`open_ctree`). It is not left zero, and the commit that drops the log
+/// clears it with the pointer.
+fn log_names_its_generation() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let file = create(&vol.root(), "logged.dat")?;
+    let model = pattern(9000, 31);
+    put(&file, 0, &model)?;
+    sync(&vol)?;
+    if log_root_transid(&device) != 0 {
+        return Err("a commit left a log transid set");
+    }
+    let generation = disk_generation(&device);
+
+    put(&file, 0, b"fsynced!")?;
+    fsync(&file)?;
+    if log_root(&device) == 0 {
+        return Err("fsync returned with no log on the device");
+    }
+    if log_root_transid(&device) != generation + 1 {
+        return Err("the synced log names the wrong transaction");
+    }
+    let crashed = after_crash(&device)?;
+    let mut model = model;
+    model[..8].copy_from_slice(b"fsynced!");
+    holds(&crashed, &lookup(&crashed, "logged.dat")?, &model)?;
+    drop(crashed);
+
+    // The commit drops the pointer and the transid together.
+    sync(&vol)?;
+    if log_root(&device) != 0 || log_root_transid(&device) != 0 {
+        return Err("the commit's superblock still names the log");
+    }
+    if disk_generation(&device) != generation + 1 {
+        return Err("the commit did not advance the generation");
+    }
+    holds(&vol, &file, &model)
+}
+
+fn smoke_btrfs_fsync_log_names_its_generation() -> TestResult {
+    test(log_names_its_generation())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_log_names_its_generation
 );
 
 /// A crash after `fsync` gives the file back as it was fsynced — an
@@ -789,6 +850,79 @@ fn smoke_btrfs_fsync_falls_back_to_a_commit() -> TestResult {
 kernel_test_in!(
     "drivers/fs/btrfs/treelog",
     smoke_btrfs_fsync_falls_back_to_a_commit
+);
+
+/// The log out of metadata space: filling the fixture until an `fsync`
+/// commits instead of logging. The fallback is the `log_inode` keep-back
+/// check (`free_bytes(METADATA)` below what the batch's own commit needs,
+/// over the global reserve, after the log's blocks are carved), so the
+/// window it fires in is three nodes wide — and the fill ratchets the
+/// free space down in smaller steps than that, so the probe cannot step
+/// over it.
+///
+/// The ratchet: one 4 KiB file per iteration, each committed on its own
+/// (`sync`), which spends one data sector plus a fraction of a metadata
+/// leaf — under three nodes a step, and never more, because leaf splits
+/// cost one node and never coincide across the trees in one file. The
+/// probe `fsync` runs in a fresh batch each round (the cleanup commit
+/// after a logged `fsync` empties it), so its keep-back need is one
+/// operation's, and the fill's own staging need is smaller still: the
+/// probe's window sits above where the fill could be refused, so the
+/// fallback fires before any operation fails for space. The fixture
+/// holds about 3.2 MiB of free metadata space (two mixed block groups,
+/// `dump-tree` of `fixture-fst.img.sparse`) against a keep-back need of
+/// about 1.3 MiB, so the loop runs a few hundred rounds; the bound is
+/// headroom, not a guess at the count. The file the fallback commit
+/// makes durable survives a crash after it.
+fn falls_back_when_the_log_runs_out_of_metadata_space() -> Result<(), &'static str> {
+    let device = writable_sparse(FIXTURE_FST_SPARSE);
+    let vol = mount(&device)?;
+    let root = vol.root();
+    let probe = create(&root, "probe.bin")?;
+    let mut model = pattern(8192, 41);
+    put(&probe, 0, &model)?;
+    sync(&vol)?;
+    if log_root(&device) != 0 {
+        return Err("a commit left a log pointer");
+    }
+
+    let mut fell_back = false;
+    for round in 0..2048usize {
+        let patch = [(round & 0xff) as u8; 8];
+        model[..8].copy_from_slice(&patch);
+        put(&probe, 0, &patch)?;
+        let (commits, syncs) = counters(&vol);
+        fsync(&probe)?;
+        let after = counters(&vol);
+        if after == (commits + 1, syncs) && log_root(&device) == 0 {
+            fell_back = true;
+            break;
+        }
+        if after != (commits, syncs + 1) {
+            return Err("an fsync neither logged nor committed");
+        }
+        // The logged state is committed away, so the next fill stages
+        // into a fresh batch and the probe keeps a one-operation need.
+        sync(&vol)?;
+        let filler = create(&root, &alloc::format!("fill-{round}"))?;
+        put(&filler, 0, &pattern(4096, (round & 0xff) as u8))
+            .map_err(|_| "the fill ran out of space before the fallback window")?;
+        sync(&vol).map_err(|_| "the fill ran out of space before the fallback window")?;
+    }
+    if !fell_back {
+        return Err("the log-out-of-metadata-space fallback did not fire");
+    }
+    holds(&vol, &probe, &model)?;
+    let crashed = mount(&crash_image(&device))?;
+    holds(&crashed, &lookup(&crashed, "probe.bin")?, &model)
+}
+
+fn smoke_btrfs_fsync_falls_back_when_the_log_runs_out_of_metadata_space() -> TestResult {
+    test(falls_back_when_the_log_runs_out_of_metadata_space())
+}
+kernel_test_in!(
+    "drivers/fs/btrfs/treelog",
+    smoke_btrfs_fsync_falls_back_when_the_log_runs_out_of_metadata_space
 );
 
 /// A log this driver wrote passes the read-write gate (it is replayed in

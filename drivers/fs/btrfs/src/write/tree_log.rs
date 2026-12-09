@@ -697,10 +697,14 @@ pub(crate) async fn sync_log<B: BlockDevice + 'static>(
     if format::super_generation(&raw).and_then(|g| g.checked_add(1)) != Some(gen) {
         return Ok(false);
     }
-    // `btrfs_set_super_log_root` and `btrfs_set_super_log_root_level`;
-    // `log_root_transid` is not used and stays zero.
+    // `btrfs_set_super_log_root`, `btrfs_set_super_log_root_level` and
+    // `btrfs_set_super_log_root_transid`: the running transaction's transid
+    // — the generation the log tree's blocks carry, which recovery reads
+    // the log-root tree with (Linux `open_ctree`).
     raw[format::OFF_LOG_ROOT..format::OFF_LOG_ROOT + 8].copy_from_slice(&root.to_le_bytes());
     raw[format::OFF_LOG_ROOT_LEVEL] = level;
+    raw[format::OFF_LOG_ROOT_TRANSID..format::OFF_LOG_ROOT_TRANSID + 8]
+        .copy_from_slice(&gen.to_le_bytes());
     crate::checksum::stamp_block(vol.csum_type(), &mut raw)?;
     vol.write_superblock(&raw).await?;
     vol.note_log_synced();

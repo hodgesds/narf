@@ -620,11 +620,13 @@ subvolume's log tree (owner `BTRFS_TREE_LOG_OBJECTID`, generation = the
 running transaction's). The inode lock is dropped, and the log is synced
 (`tree_log::sync_log`, Linux `btrfs_sync_log`): a log root tree naming every
 log tree is written, the last commit's superblock is waited for, and that
-superblock is rewritten with `log_root`/`log_root_level` set — pre-flush,
+superblock is rewritten with `log_root`/`log_root_level`/`log_root_transid`
+set — the transid is the running transaction's, the generation the log
+tree's blocks carry, which recovery reads the log-root tree with — pre-flush,
 FUA primary, mirrors, as for a commit. Concurrent `fsync`s share a sync
 (`log_transid` against the synced count); an inode already in the log and
 unchanged since writes nothing. A commit's superblock drops the pointer
-(`read_raw_superblock`), which is the end of the log.
+and the transid (`read_raw_superblock`), which is the end of the log.
 
 Log blocks are carved from the open batch's allocator and never recorded
 by the commit; they, and every data extent a log names that the

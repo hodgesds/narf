@@ -20,6 +20,7 @@ mod fixture;
 mod fst;
 mod host;
 mod linux;
+mod log_oracle;
 mod model;
 mod narf;
 mod overwrite;
@@ -53,7 +54,7 @@ USAGE: narf-btrfs-host [OPTIONS]
   --exhaustive      crash-test every flush boundary plus two random cuts per
                     flush window (slow)
   --scenario LIST   comma-separated subset of: regress,root,snapshots,lba4k,gate,fst,
-                    enospc,scale,overwrite,release
+                    enospc,scale,overwrite,release,log-oracle
                     (default all)
   --jobs N          concurrent `btrfs check` processes in the crash pass
                     (default 3)
@@ -63,7 +64,7 @@ USAGE: narf-btrfs-host [OPTIONS]
 ";
 
 /// The default selection (`regress` = every `regress-*` case).
-pub const SCENARIOS: [&str; 10] = [
+pub const SCENARIOS: [&str; 11] = [
     "regress",
     "root",
     "snapshots",
@@ -74,6 +75,7 @@ pub const SCENARIOS: [&str; 10] = [
     "scale",
     "overwrite",
     "release",
+    "log-oracle",
 ];
 /// Names `--scenario` also accepts.
 const REGRESS: [&str; 3] = [
@@ -731,13 +733,14 @@ fn main() {
         }
         if matches!(
             name.as_str(),
-            "fst" | "enospc" | "scale" | "overwrite" | "release"
+            "fst" | "enospc" | "scale" | "overwrite" | "release" | "log-oracle"
         ) {
             let run = match name.as_str() {
                 "fst" => fst::run(&args),
                 "enospc" => enospc::run(&args),
                 "scale" => scale::run(&args),
                 "overwrite" => overwrite::run(&args),
+                "log-oracle" => log_oracle::run(&args),
                 _ => release::run(&args),
             };
             match run {
