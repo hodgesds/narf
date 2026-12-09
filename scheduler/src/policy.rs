@@ -1517,11 +1517,16 @@ pub(crate) fn with_scheduler<R>(cpu: CpuId, f: impl FnOnce(Option<&dyn Scheduler
 /// Direct task-to-task transfer is deliberately limited to the built-in
 /// policies whose ordering the core can validate without invoking a callback.
 /// External policies must observe every dispatch and therefore always return
-/// through the executor.
+/// through the executor. `EevdfScheduler` is admitted (#3137 H3): the
+/// handoff target is the sync-wake partner, already the core's first choice
+/// (see the urgent-next shortcut in `pick_next_slot`), and ordinary EEVDF
+/// dispatch keeps its deadline-ordered policy pick plus the core validation
+/// scan — only the direct-transfer gate changes, never EEVDF's pick order.
 pub(crate) fn policy_allows_direct_handoff(scheduler: Option<&dyn Scheduler>) -> bool {
     scheduler.is_none_or(|scheduler| {
         scheduler.type_id() == TypeId::of::<ClassScheduler>()
             || scheduler.type_id() == TypeId::of::<FifoScheduler>()
+            || scheduler.type_id() == TypeId::of::<crate::eevdf::EevdfScheduler>()
     })
 }
 
@@ -1648,6 +1653,8 @@ pub(crate) fn pick_next_slot(
     let enforce_rt =
         crate::has_higher_possible_class(cpu.0 as usize, SchedClass::Interactive.rank());
     let builtin_fifo = scheduler.is_some_and(|s| s.type_id() == TypeId::of::<FifoScheduler>());
+    let builtin_eevdf =
+        scheduler.is_some_and(|s| s.type_id() == TypeId::of::<crate::eevdf::EevdfScheduler>());
     let urgent_id = crate::take_urgent_next(cpu.0);
 
     // A successful synchronous handoff is already the core's first choice at
@@ -1660,10 +1667,19 @@ pub(crate) fn pick_next_slot(
     // a later full scan can refine its stale true
     // without risking a false store racing another wake.
     //
-    // External schedulers still receive their normal pick callback and use the
-    // mandatory validation scan below. Periodic-budget tasks also stay on that
-    // path so strict throttle/borrow eligibility remains authoritative.
-    if urgent_id != 0 && !enforce_rt && (builtin_class || builtin_fifo || scheduler.is_none()) {
+    // EEVDF is admitted to this shortcut (#3137 H3) for the same reason the
+    // direct-handoff gate admits it: the urgent id names the sync-handoff
+    // partner, and the full scan below would select that same task anyway
+    // (the wake-next buddy wins at the top tier), so the shortcut changes
+    // cost, not selection. The class-specific guards stay class-gated and
+    // are inert for EEVDF. External schedulers still receive their normal
+    // pick callback and use the mandatory validation scan below.
+    // Periodic-budget tasks also stay on that path so strict throttle/borrow
+    // eligibility remains authoritative.
+    if urgent_id != 0
+        && !enforce_rt
+        && (builtin_class || builtin_fifo || builtin_eevdf || scheduler.is_none())
+    {
         let urgent_pos = q.iter().rposition(|slot| {
             slot.id.raw() == urgent_id
                 && slot.spec.budget.period.is_none()
@@ -1710,6 +1726,12 @@ pub(crate) fn pick_next_slot(
         crate::take_wake_next(cpu.0)
     };
 
+    // EEVDF is deliberately NOT admitted here (#3137 H3): this shortcut pops
+    // the deque head, which is the next pick only under FIFO ordering. EEVDF
+    // orders by virtual deadline, so its next pick is the policy's O(n) scan
+    // honored by the validation scan below. Admitting EEVDF to a head-pop
+    // would silently replace deadline order with arrival order. An O(1)
+    // EEVDF pick is the H4 work, not this wiring fix.
     let class_fifo_fast = builtin_class
         && wake_next_id == 0
         && wake_request.is_none()
