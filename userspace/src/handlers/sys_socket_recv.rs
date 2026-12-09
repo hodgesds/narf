@@ -69,10 +69,39 @@ pub(crate) fn sys_socket_recv(ctx: &mut dyn TrapContext) {
         }
     }
     let mut buf = alloc::vec![0u8; buf_len];
-    let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
-        buf: &mut buf,
-        flags,
-    });
+    // Linux `sock_recvmsg` sleeps inside the protocol's receive
+    // (`unix_stream_data_wait`, `__skb_wait_for_more_packets`,
+    // `sk_wait_data`) and takes the data once woken. It does not return to
+    // user mode to issue the call again, and neither does this.
+    let wake_interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+    let mut resumed = resumed;
+    let mut waited = false;
+    let result = loop {
+        let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
+            buf: &mut buf,
+            flags,
+        });
+        if nonblock
+            || !matches!(
+                result,
+                crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock)
+            )
+        {
+            break result;
+        }
+        match socket_wait_in_place(ctx, &sock, wake_interest, sock.rcvtimeo(), resumed, EAGAIN) {
+            Some(deadline) => {
+                resumed = deadline;
+                waited = true;
+            }
+            None => return,
+        }
+    };
+    if waited {
+        // An AF_UNIX stream sleeper is woken one per event: pass on what
+        // this call leaves behind.
+        sock.unix_stream_relay(wake_interest);
+    }
     let (result, truncated_full_len) = match result {
         crate::socket::SocketOpResult::ReceivedTruncated {
             copied,
@@ -274,6 +303,40 @@ fn sock_progress_store(ctx: &dyn TrapContext, sock: &crate::socket::SocketFile, 
         let uc = unsafe { &*uctx };
         uc.sock_progress_done.store(done as u64, Ordering::Release);
         uc.sock_progress_key.store(sock_timeo_key(ctx, sock), Ordering::Release);
+    }
+}
+
+/// Sleep inside a blocking socket call that has moved nothing yet.
+///
+/// Linux sleeps inside the protocol call (`unix_stream_data_wait`,
+/// `__skb_wait_for_more_packets`, `sk_wait_data`, `inet_csk_wait_for_connect`,
+/// `inet_wait_for_connect`) and carries on from there once woken. The
+/// handler does the same. `Some(deadline)`: try the operation again, keeping
+/// that SO_*TIMEO deadline for the next wait. `None`: the call is over; its
+/// return value is set, or the frame is left restart-pending for a signal.
+/// `timeout_errno` is what an expired timeout returns.
+///
+/// A task that cannot sleep on its own stack still returns to user mode and
+/// issues the call again; this function does not return to its caller then.
+pub(super) fn socket_wait_in_place(
+    ctx: &mut dyn TrapContext,
+    sock: &crate::socket::SocketFile,
+    interest: u32,
+    timeo: Option<u64>,
+    resumed: Option<u64>,
+    timeout_errno: i64,
+) -> Option<Option<u64>> {
+    match stream_wait_with_progress(ctx, sock, interest, timeo, resumed, 0) {
+        StreamWait::Retry(deadline) => Some(deadline),
+        StreamWait::Fail(crate::socket::SockError::WouldBlock) => {
+            ctx.set_return(errno_ret(timeout_errno));
+            None
+        }
+        StreamWait::Fail(err) => {
+            ctx.set_return(SyscallReturn::ok((-(err.errno() as i64)) as u64));
+            None
+        }
+        StreamWait::Return | StreamWait::Restart => None,
     }
 }
 

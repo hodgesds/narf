@@ -37,27 +37,34 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
     };
     // A blocking connect parked on the handshake re-executes this syscall;
     // pick up its SO_SNDTIMEO deadline.
-    let resumed = super::handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
-    match sock.dispatch_op(crate::socket::SocketOp::Connect { addr }) {
-        crate::socket::SocketOpResult::Ok(_) => ctx.set_return(SyscallReturn::ok(0)),
-        crate::socket::SocketOpResult::Err(e) => {
-            let errno = e.errno() as i64;
-            let waitable = errno == EINPROGRESS || errno == EALREADY;
-            if waitable && sock.inet_connect_pending() && !socket_listener_nonblock(task, fd, &sock)
-            {
-                inet_wait_for_connect(ctx, &sock, errno, resumed);
-                return;
+    let mut resumed = super::handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+    // Linux `inet_stream_connect` sleeps in `inet_wait_for_connect` and looks
+    // at the socket again once woken; it does not return to user mode to
+    // issue the call again. Asking for the same connection a second time
+    // reports its progress (`EALREADY` while it is still pending).
+    loop {
+        match sock.dispatch_op(crate::socket::SocketOp::Connect { addr: addr.clone() }) {
+            crate::socket::SocketOpResult::Ok(_) => ctx.set_return(SyscallReturn::ok(0)),
+            crate::socket::SocketOpResult::Err(e) => {
+                let errno = e.errno() as i64;
+                let waitable = (errno == EINPROGRESS || errno == EALREADY)
+                    && !socket_listener_nonblock(task, fd, &sock);
+                let waited = if waitable && sock.inet_connect_pending() {
+                    inet_wait_for_connect(ctx, &sock, errno, resumed)
+                } else if waitable && sock.bt_sco_connect_pending() {
+                    sco_wait_for_connect(ctx, &sock, errno, resumed)
+                } else {
+                    ctx.set_return(SyscallReturn::ok((-errno) as u64));
+                    None
+                };
+                if let Some(deadline) = waited {
+                    resumed = deadline;
+                    continue;
+                }
             }
-            if waitable
-                && sock.bt_sco_connect_pending()
-                && !socket_listener_nonblock(task, fd, &sock)
-            {
-                sco_wait_for_connect(ctx, &sock, errno, resumed);
-                return;
-            }
-            ctx.set_return(SyscallReturn::ok((-errno) as u64));
+            _ => ctx.set_return(errno_ret(EINVAL)), // unreachable
         }
-        _ => ctx.set_return(errno_ret(EINVAL)), // unreachable
+        return;
     }
 }
 
@@ -69,12 +76,16 @@ pub(crate) fn sys_socket_connect(ctx: &mut dyn TrapContext) {
 /// connect, EALREADY for one that joined it); a signal ends a finite wait
 /// with EINTR (`sock_intr_errno`). Nothing spins: the CPU idles while the SYN
 /// timer and RX do the work.
+///
+/// `Some(deadline)`: woken on this task's stack; the caller looks at the
+/// connection again and keeps that deadline (`socket_wait_in_place`). `None`:
+/// the call is over.
 fn inet_wait_for_connect(
     ctx: &mut dyn TrapContext,
     sock: &crate::socket::SocketFile,
     errno: i64,
     resumed: Option<u64>,
-) {
+) -> Option<Option<u64>> {
     use core::sync::atomic::Ordering;
     if resumed.is_none() {
         sock.connect_timeo_errno()
@@ -103,16 +114,16 @@ fn inet_wait_for_connect(
             None => errno_ret(timeout_errno),
         };
         ctx.set_return(ret);
-        return;
+        return None;
     }
-    super::handler_sys_socket_recv::socket_block_with(
+    super::handler_sys_socket_recv::socket_wait_in_place(
         ctx,
         sock,
         narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR | narf_filesystem::POLL_HUP,
         sock.sndtimeo(),
         resumed,
         timeout_errno,
-    );
+    )
 }
 
 /// `sco_wait_for_connect`: a blocking SCO connect(2) sleeps until the
@@ -126,7 +137,7 @@ fn sco_wait_for_connect(
     sock: &alloc::sync::Arc<crate::socket::SocketFile>,
     errno: i64,
     resumed: Option<u64>,
-) {
+) -> Option<Option<u64>> {
     use core::sync::atomic::Ordering;
     if resumed.is_none() {
         sock.connect_timeo_errno()
@@ -145,14 +156,14 @@ fn sco_wait_for_connect(
             _ => errno_ret(EINVAL),
         };
         ctx.set_return(ret);
-        return;
+        return None;
     }
-    super::handler_sys_socket_recv::socket_block_with(
+    super::handler_sys_socket_recv::socket_wait_in_place(
         ctx,
         sock,
         narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR | narf_filesystem::POLL_HUP,
         sock.sndtimeo(),
         resumed,
         timeout_errno,
-    );
+    )
 }

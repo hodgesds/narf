@@ -93,10 +93,42 @@ pub(crate) fn sys_socket_recvmsg(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
-        buf: &mut staging,
-        flags,
-    });
+    // As in `recv`: a blocking call that finds nothing sleeps here and takes
+    // the data once woken (Linux `sock_recvmsg`).
+    let wake_interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
+    let mut resumed = resumed;
+    let mut waited = false;
+    let result = loop {
+        let result = sock.dispatch_op(crate::socket::SocketOp::Recv {
+            buf: &mut staging,
+            flags,
+        });
+        if nonblock
+            || !matches!(
+                result,
+                crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock)
+            )
+        {
+            break result;
+        }
+        match handler_sys_socket_recv::socket_wait_in_place(
+            ctx,
+            &sock,
+            wake_interest,
+            sock.rcvtimeo(),
+            resumed,
+            EAGAIN,
+        ) {
+            Some(deadline) => {
+                resumed = deadline;
+                waited = true;
+            }
+            None => return,
+        }
+    };
+    if waited {
+        sock.unix_stream_relay(wake_interest);
+    }
     let (result, truncated_full_len) = match result {
         crate::socket::SocketOpResult::ReceivedTruncated {
             copied,

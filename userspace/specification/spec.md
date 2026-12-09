@@ -1062,9 +1062,19 @@ preempt the waker) and takes its entry off the ring, so later sends do not
 wake a reader that is already runnable. Because one event wakes one waiter,
 a woken waiter hands the wake on (`SocketFile::unix_stream_relay`) after it
 has taken what it wanted and when it leaves on a signal or timeout; the
-next sleeper is woken only if data or room is still there. Poll, epoll and
-the re-executing waits (`recv`, `recvmsg`, `accept`, `connect`) keep their
-keyed, non-exclusive registrations and are woken by every event.
+next sleeper is woken only if data or room is still there. Poll and epoll
+keep their keyed, non-exclusive registrations and are woken by every event.
+`recv`, `recvfrom`, `recvmsg`, `accept`, `accept4` and `connect` on any
+socket family also finish in the handler: a blocking call that finds nothing
+sleeps there (`socket_wait_in_place`) and performs the operation again once
+woken, with the socket it resolved on entry, as Linux sleeps inside
+`sock_recvmsg`, `inet_csk_accept` and `inet_wait_for_connect`. A signal ends
+an untimed wait with the frame left restart-pending and a timed one with
+`EINTR`; an expired `SO_RCVTIMEO` / `SO_SNDTIMEO` returns `EAGAIN` (for
+`connect`, the errno of the call that began waiting). On an AF_UNIX stream
+these receives wait with the exclusive wait entry and relay as above; every
+other socket keeps its keyed registration for the wait. A task that cannot
+sleep on its own stack still re-executes the call.
 A send or receive wakes its peer holding the readiness cell's lock and no
 other: the socket's state lock is released before the ring is written or
 read, and the ring's own lock before the level is published. Each ring

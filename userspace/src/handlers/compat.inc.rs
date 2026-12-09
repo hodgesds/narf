@@ -15655,12 +15655,34 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
     // SO_RCVTIMEO bounds a blocking accept (`inet_csk_accept` /
     // `unix_accept` wait `sock_rcvtimeo`); pick up this call's deadline if
     // it is re-executing.
-    let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
-    // One dispatch attempt: pop a pending connection if present. `WouldBlock`
-    // below selects the Linux result for nonblocking fds or parks and
-    // re-executes this syscall for blocking fds; libc must never receive a
-    // transient EAGAIN from a blocking accept.
-    match sock.dispatch_op(crate::socket::SocketOp::Accept) {
+    let mut resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+    // Linux sleeps inside the call (`inet_csk_wait_for_connect`,
+    // `skb_recv_datagram` in `unix_accept`) and takes the connection once
+    // woken; it does not return to user mode to issue the call again. musl's
+    // `accept()` does not retry -EAGAIN on a blocking fd, so a blocking
+    // listener must not surface it.
+    let accepted = loop {
+        let result = sock.dispatch_op(crate::socket::SocketOp::Accept);
+        if !matches!(
+            result,
+            crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock)
+        ) || socket_listener_nonblock(current_task_id(), fd, sock.as_ref())
+        {
+            break result;
+        }
+        match handler_sys_socket_recv::socket_wait_in_place(
+            ctx,
+            &sock,
+            narf_filesystem::POLL_IN,
+            sock.rcvtimeo(),
+            resumed,
+            EAGAIN,
+        ) {
+            Some(deadline) => resumed = deadline,
+            None => return,
+        }
+    };
+    match accepted {
         crate::socket::SocketOpResult::Accepted { socket, peer } => {
             // `__sys_accept4_file`: when `upeer_sockaddr` is non-NULL the peer
             // name is reported through `move_addr_to_user` BEFORE the new fd
@@ -15737,32 +15759,9 @@ fn accept_common(ctx: &mut dyn TrapContext, flags: u32) {
             ctx.set_return(SyscallReturn::ok(new_fd as u64));
         }
         crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
-            // No pending connection. A NON-blocking listen fd gets
-            // -EAGAIN immediately; a BLOCKING one must truly block until
-            // a peer connects — musl's `accept()` does NOT retry -EAGAIN
-            // on a blocking fd, so returning it here would make every
-            // real server fail its first accept (only a loopback client
-            // that races in before the syscall wins). Arm its durable
-            // readiness cell and REWIND RIP so the `syscall` instruction
-            // re-executes on a real event (no return value set), looping
-            // in-kernel until `Accepted`.
-            let task = current_task_id();
-            let listen_nonblock = socket_listener_nonblock(task, fd, sock.as_ref());
-            if listen_nonblock {
-                ctx.set_return(errno_ret(EAGAIN)); // -EAGAIN
-                return;
-            }
-            // Both finite and infinite waits use the listener's durable
-            // readiness cell. The former hand-written infinite path retried
-            // on every global network-generation change, so idle desktop
-            // acceptors could spin during session startup instead of sleeping.
-            handler_sys_socket_recv::socket_block(
-                ctx,
-                sock.as_ref(),
-                narf_filesystem::POLL_IN,
-                sock.rcvtimeo(),
-                resumed,
-            );
+            // Only a non-blocking listener leaves the loop above with no
+            // pending connection.
+            ctx.set_return(errno_ret(EAGAIN));
         }
         crate::socket::SocketOpResult::Err(e) => {
             ctx.set_return(SyscallReturn::ok((-(e.errno() as i64)) as u64));
