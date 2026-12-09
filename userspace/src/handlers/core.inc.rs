@@ -6276,7 +6276,7 @@ fn copy_fd_to_fd(
             } else {
                 let mut sink_off = step_out_off;
                 crate::pipe::splice_to_sink(input_ops.as_ref(), want, |bytes| {
-                    let stamp = crate::mapped_file::write_stamp();
+                    let stamp = crate::mapped_file::write_stamp_for(output_ops.as_ref());
                     // The payload mutex is sleepable. Keep the source prefix
                     // until the sink accepts it, including an asynchronous sink.
                     let result = poll_blocking(output_ops.write(sink_off, bytes))
@@ -6316,7 +6316,7 @@ fn copy_fd_to_fd(
             if n == 0 {
                 break;
             }
-            let stamp = crate::mapped_file::write_stamp();
+            let stamp = crate::mapped_file::write_stamp_for(output_ops.as_ref());
             match poll_blocking(output_ops.write(step_out_off, &kbuf))
                 .unwrap_or(Err(narf_filesystem::FsError::WouldBlock))
             {

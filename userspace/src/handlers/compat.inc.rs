@@ -18767,7 +18767,7 @@ mod aio {
         // fd-table lock held (see do_pread).
         let ops = fd::with_table(tid, |t| t.get(iocb.aio_resfd).map(|e| e.ops.clone())).flatten();
         if let Some(ops) = ops {
-            let stamp = crate::mapped_file::write_stamp();
+            let stamp = crate::mapped_file::write_stamp_for(ops.as_ref());
             if let Some(Ok(n)) = poll_blocking(ops.write(0, &one)) {
                 // Same write(2)-family fold-in as do_pwrite (#676); a no-op
                 // unless the resfd's file has fallback-cached pages.

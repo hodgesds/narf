@@ -2514,6 +2514,12 @@ whoever's job that is.
   until no stamp older than that batch is still alive, so the write always
   finds the page to report to. A stamp newer than a page's last batch does
   not hold the page, so a writer that never pauses cannot keep it unsettled.
+  All of this applies only to an object that can have cached pages. A
+  stream (pipe, FIFO), a socket and an anon-inode file (eventfd, timerfd,
+  signalfd, epoll and the like) cannot: Linux gives none of them an
+  `address_space` that `generic_perform_write` serves. A write to one
+  registers no stamp, counts no content change and takes neither the
+  writeback lock nor the cache lock (`mapped_file::holds_file_pages`).
 - *Lock order.* The file's writeback lock (an async mutex) is outermost:
   `write(2)`, a writeback batch, and the size changes take it before the
   filesystem's own locks and before the cache lock; nothing that holds a
