@@ -1675,17 +1675,53 @@ fn pci_config_dword(cfg_phys: narf_memory::PhysAddr, offset: usize) -> Option<u3
     Some(u32::from_le_bytes(buf))
 }
 
-/// Linux `resource` flag bits (`include/linux/ioport.h`) as `pciutils`
-/// understands them.
+/// Linux `resource` flag bits (`include/linux/ioport.h`).
 const PCI_RESOURCE_IO: u64 = 0x100; // IORESOURCE_IO
 const PCI_RESOURCE_MEM: u64 = 0x200; // IORESOURCE_MEM
 const PCI_RESOURCE_PREFETCH: u64 = 0x2000; // IORESOURCE_PREFETCH
+const PCI_RESOURCE_READONLY: u64 = 0x4000; // IORESOURCE_READONLY
+const PCI_RESOURCE_SIZEALIGN: u64 = 0x40000; // IORESOURCE_SIZEALIGN
 const PCI_RESOURCE_MEM_64: u64 = 0x100000; // IORESOURCE_MEM_64
-/// Linux ROM-resource flags (`pci_read_bases`): MEM | PREFETCH |
-/// READONLY (0x4000) | CACHEABLE (0x8000).
-const PCI_RESOURCE_ROM_FLAGS: u64 = 0xE200;
+/// `IORESOURCE_ROM_ENABLE`: the ROM decoder was on at enumeration.
+const PCI_RESOURCE_ROM_ENABLE: u64 = 0x1;
 /// ROM BAR address mask (`PCI_ROM_ADDRESS_MASK`): bits 11..31.
 const PCI_ROM_ADDRESS_MASK: u32 = 0xFFFF_F800;
+
+/// `decode_bar` (`drivers/pci/probe.c`) plus the `IORESOURCE_SIZEALIGN`
+/// `__pci_read_base` adds: the BAR's low type bits, the resource type,
+/// and prefetch / 64-bit for a memory BAR. `pciutils` takes the BAR type
+/// (I/O, 32- / 64-bit, prefetchable) from the low four bits.
+fn pci_bar_flags(raw: u32) -> u64 {
+    if raw & 1 != 0 {
+        return u64::from(raw & 0x3) | PCI_RESOURCE_IO | PCI_RESOURCE_SIZEALIGN;
+    }
+    let mut flags = u64::from(raw & 0xf) | PCI_RESOURCE_MEM | PCI_RESOURCE_SIZEALIGN;
+    if raw & 0x8 != 0 {
+        flags |= PCI_RESOURCE_PREFETCH;
+    }
+    if raw & 0x6 == 0x4 {
+        flags |= PCI_RESOURCE_MEM_64;
+    }
+    flags
+}
+
+/// The standard BARs and the ROM BAR register a header type has
+/// (`pci_setup_device`): six and 0x30 for a type-0 header, two and 0x38
+/// (`PCI_ROM_ADDRESS1`) for a type-1 bridge, one and no ROM for CardBus.
+/// Registers past those BARs are bus numbers and bridge windows, never
+/// BARs, so nothing may size them.
+fn pci_header_bars(cfg_phys: narf_memory::PhysAddr) -> Option<(u8, Option<usize>)> {
+    let mut header = [0u8; 1];
+    if pci_config_read(cfg_phys, 0x0E, &mut header) != 1 {
+        return None;
+    }
+    match header[0] & 0x7f {
+        0 => Some((6, Some(0x30))),
+        1 => Some((2, Some(0x38))),
+        2 => Some((1, None)),
+        _ => None,
+    }
+}
 
 /// Size an expansion ROM the way Linux's `pci_read_bases` does: the ROM
 /// BAR's enable bit must already be set (firmware or a driver turned
@@ -1694,21 +1730,16 @@ const PCI_ROM_ADDRESS_MASK: u32 = 0xFFFF_F800;
 /// `(start, size)`; any failure (unmapped window, disabled ROM, mask 0,
 /// restore mismatch) means "no ROM" and yields `(0, 0)` — the `resource`
 /// line is then all zeros, exactly what Linux prints for a disabled or
-/// absent ROM.
-fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
-    let Some(original) = pci_config_dword(cfg_phys, 0x30) else {
+/// absent ROM. `rom_reg` is the header type's ROM BAR register.
+fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr, rom_reg: usize) -> (u64, u64) {
+    let Some(original) = pci_config_dword(cfg_phys, rom_reg) else {
         return (0, 0);
     };
     if original & 1 == 0 {
         return (0, 0);
     }
     let start = (original & PCI_ROM_ADDRESS_MASK) as u64;
-    // SAFETY: 0x30 is 4-byte aligned inside the ECAM window owned by
-    // `narf_bus`; the probe runs only at first populate (see
-    // `pci_resource_body`), when no driver owns this device's config
-    // window yet — the same exclusivity `narf_bus::read_bar` requires.
-    // Fencing mirrors `pci_config_read` exactly.
-    let Some(base) = narf_bus::ecam::ptr_for(cfg_phys, 0x30) else {
+    let Some(base) = narf_bus::ecam::ptr_for(cfg_phys, rom_reg as u64) else {
         return (0, 0);
     };
     core::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -1716,7 +1747,8 @@ fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
     // device's ECAM window (see the `ptr_for` guard above); the probe
     // writes all-ones, reads the size mask, and restores `original`
     // before returning, and it runs only at first populate, when no
-    // driver owns this config window yet.
+    // driver owns this config window yet — the same exclusivity
+    // `narf_bus::read_bar` requires. Fencing mirrors `pci_config_read`.
     let (mask, restored) = unsafe {
         core::ptr::write_volatile(base as *mut u32, u32::MAX);
         let mask = core::ptr::read_volatile(base as *const u32);
@@ -1735,15 +1767,18 @@ fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
     (start, (!masked as u64).wrapping_add(1))
 }
 
-/// Linux `resource` file: seven `start end flags` lines — six BARs plus
-/// the expansion ROM (`drivers/pci/pci-sysfs.c: resource_show`).
+/// Linux `resource` file: seven `0x%016llx 0x%016llx 0x%016llx` lines
+/// (start, end, flags) — the six standard BAR slots plus the expansion
+/// ROM (`drivers/pci/pci-sysfs.c: resource_show`).
 ///
 /// BARs are sized once, at first populate, with the in-tree sizing ritual
-/// (`narf_bus::read_bar`: decode disable, mask probe, restore, verify).
+/// (`narf_bus::read_bar`: decode disable, mask probe, restore, verify),
+/// and only the BARs the header type has: a bridge has two, CardBus one.
 /// A slot whose BAR is unimplemented, unprogrammed, or unsizable prints
 /// as all zeros, exactly as Linux prints an unassigned BAR. A 64-bit
 /// BAR's high half is not a separate resource: `read_bar` reports it
-/// `OutOfRange`, so its line is zeros.
+/// `OutOfRange`, so its line is zeros. Flags are Linux's resource flags
+/// ([`pci_bar_flags`]).
 ///
 /// Sizing runs only when at least one BAR or ROM dword is nonzero: an
 /// unmapped config window (the kernel-test fixture's `cfg_phys = 0`)
@@ -1753,21 +1788,28 @@ fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
 /// whose BARs firmware left at zero is genuinely unprogrammed, so zeros
 /// are the honest answer there too.
 fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
-    const ZERO_LINE: &str = "0x0000000000000000 0x0000000000000000 0x00000000\n";
+    const ZERO_LINE: &str = "0x0000000000000000 0x0000000000000000 0x0000000000000000\n";
     let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
         return ZERO_LINE.repeat(7);
     };
+    let Some((nbars, rom_reg)) = pci_header_bars(cfg_phys) else {
+        return ZERO_LINE.repeat(7);
+    };
     // Raw BAR dwords + ROM BAR through the safe config path.
-    let mut raw = [0u32; 7];
-    for (i, slot) in raw.iter_mut().enumerate() {
-        let offset = if i < 6 { 0x10 + 4 * i } else { 0x30 };
-        *slot = pci_config_dword(cfg_phys, offset).unwrap_or(0);
+    let mut raw = [0u32; 6];
+    for (i, slot) in raw.iter_mut().enumerate().take(usize::from(nbars)) {
+        *slot = pci_config_dword(cfg_phys, 0x10 + 4 * i).unwrap_or(0);
     }
-    if raw.iter().all(|&v| v == 0) {
+    let rom_raw = rom_reg.map_or(0, |reg| pci_config_dword(cfg_phys, reg).unwrap_or(0));
+    if raw.iter().all(|&v| v == 0) && rom_raw == 0 {
         return ZERO_LINE.repeat(7);
     }
     let mut out = String::new();
     for idx in 0..narf_bus::NUM_BARS {
+        if idx >= nbars {
+            out.push_str(ZERO_LINE);
+            continue;
+        }
         // SAFETY: `read_bar` requires exclusive ownership of the
         // device's config window with all BAR users quiesced. This runs
         // only at first populate (guarded by `has_attr("resource")` in
@@ -1776,6 +1818,7 @@ fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
         // sequence after `probe_all`, before the device is handed to any
         // I/O path — the same window every driver probe already takes.
         // A sizing failure leaves the slot as zeros, never a guess.
+        // `idx < nbars` keeps the probe on BAR registers only.
         let (start, end, flags) = match unsafe { narf_bus::read_bar(device, idx) } {
             Ok(bar) => {
                 let phys = bar.phys.raw();
@@ -1783,44 +1826,33 @@ fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
                 if size == 0 || phys == 0 {
                     (0, 0, 0)
                 } else {
-                    let flags = match bar.kind {
-                        narf_bus::BarKind::Io => PCI_RESOURCE_IO,
-                        narf_bus::BarKind::Mmio32 { prefetchable } => {
-                            PCI_RESOURCE_MEM
-                                | if prefetchable {
-                                    PCI_RESOURCE_PREFETCH
-                                } else {
-                                    0
-                                }
-                        }
-                        narf_bus::BarKind::Mmio64 { prefetchable } => {
-                            PCI_RESOURCE_MEM
-                                | PCI_RESOURCE_MEM_64
-                                | if prefetchable {
-                                    PCI_RESOURCE_PREFETCH
-                                } else {
-                                    0
-                                }
-                        }
-                    };
-                    (phys, phys.wrapping_add(size.wrapping_sub(1)), flags)
+                    (
+                        phys,
+                        phys.wrapping_add(size.wrapping_sub(1)),
+                        pci_bar_flags(raw[usize::from(idx)]),
+                    )
                 }
             }
             // Unimplemented / out-of-range (64-bit high half) / unsizable:
             // Linux prints an unassigned BAR.
             Err(_) => (0, 0, 0),
         };
-        out.push_str(&format!("0x{start:016x} 0x{end:016x} 0x{flags:08x}\n"));
+        out.push_str(&format!("0x{start:016x} 0x{end:016x} 0x{flags:016x}\n"));
     }
-    // Expansion ROM (line 7).
-    let (rom_start, rom_size) = pci_rom_bar_size(cfg_phys);
+    // Expansion ROM (line 7): `pci_read_bases` sets MEM | PREFETCH |
+    // READONLY | SIZEALIGN, plus ROM_ENABLE for a decoder left on.
+    let (rom_start, rom_size) = rom_reg.map_or((0, 0), |reg| pci_rom_bar_size(cfg_phys, reg));
     if rom_size == 0 || rom_start == 0 {
         out.push_str(ZERO_LINE);
     } else {
         out.push_str(&format!(
-            "0x{rom_start:016x} 0x{:016x} 0x{:08x}\n",
+            "0x{rom_start:016x} 0x{:016x} 0x{:016x}\n",
             rom_start.wrapping_add(rom_size.wrapping_sub(1)),
-            PCI_RESOURCE_ROM_FLAGS,
+            PCI_RESOURCE_MEM
+                | PCI_RESOURCE_PREFETCH
+                | PCI_RESOURCE_READONLY
+                | PCI_RESOURCE_SIZEALIGN
+                | PCI_RESOURCE_ROM_ENABLE,
         ));
     }
     out

@@ -72,6 +72,53 @@ fn smoke_sysfs_pci_kstrtoul() -> TestResult {
 }
 kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_kstrtoul);
 
+/// `resource` lines: three `0x%016llx` fields (`resource_show`), BAR
+/// flags as `decode_bar` builds them, every slot past the header type's
+/// BARs empty.
+fn smoke_sysfs_pci_resource_format() -> TestResult {
+    use crate::sysfs::pci_bar_flags;
+    // 32-bit memory, 64-bit prefetchable memory, I/O.
+    if pci_bar_flags(0xfebf_0000) != 0x40200
+        || pci_bar_flags(0xc000_000c) != 0x0014_220c
+        || pci_bar_flags(0x0000_c001) != 0x40101
+    {
+        return TestResult::Fail("BAR flags differ from decode_bar");
+    }
+    for (d, _, kobj) in pci_functions() {
+        let Some(text) = kobj.attr_show("resource") else {
+            return TestResult::Fail("function without a resource file");
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() != 7 || !text.ends_with('\n') {
+            return TestResult::Fail("resource is not seven lines");
+        }
+        let nbars = match cfg_byte(&d, 0x0e).map(|h| h & 0x7f) {
+            Some(0) => 6,
+            Some(1) => 2,
+            _ => 1,
+        };
+        for (i, line) in lines.iter().enumerate() {
+            let fields: Vec<&str> = line.split(' ').collect();
+            if fields.len() != 3
+                || fields.iter().any(|f| {
+                    f.len() != 18
+                        || !f.starts_with("0x")
+                        || !f[2..]
+                            .bytes()
+                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                })
+            {
+                return TestResult::Fail("resource field is not 0x%016llx");
+            }
+            if (nbars..6).contains(&i) && fields.iter().any(|f| *f != "0x0000000000000000") {
+                return TestResult::Fail("a slot past the header's BARs is not empty");
+            }
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_resource_format);
+
 fn smoke_sysfs_pci_function_attrs() -> TestResult {
     let functions = pci_functions();
     if functions.is_empty() {
