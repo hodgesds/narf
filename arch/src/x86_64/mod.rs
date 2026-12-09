@@ -52,6 +52,7 @@ pub mod pebs;
 pub mod pit;
 pub mod pks;
 pub mod pku;
+pub mod pm_msr;
 pub mod pmi;
 pub mod pmu;
 pub mod pmu_events;

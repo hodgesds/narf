@@ -537,7 +537,11 @@ slots and firmware enters them in different modes:
   restores EFER (before CR3), CR3, FS/GS/KERNEL_GS, RSP, GDT/IDT,
   CR0/CR4, XCR0 (via `xsetbv` — XCR0 resets to 0x1 across S3 while
   CR4.OSXSAVE is restored, issue #2709), then RFLAGS, and jumps to
-  the Rust continuation.
+  the Rust continuation. The continuation restores `IA32_PAT`, then
+  the boot CPU's speculation-control MSRs that
+  `save_resume_context` saved (`narf_arch::x86_64::pm_msr`, Linux
+  `msr_restore_context`; `arch/specification/cpu-security.md`,
+  "System sleep"), and only then runs the device resume hook.
 - `FirmwareWakingVector` (+12): firmware enters it in real mode,
   at a sub-1 MiB address. The kernel copies a real-mode stub to
   phys 0x8000 (the AP trampoline page, dead after bring-up) and
@@ -2467,7 +2471,10 @@ virtual address (`set_resume_context_virt`), reloads the image's EFER, CR3,
 FS/GS bases, RSP, GDT, IDT, CR0 and CR4, and long-jumps back into
 `capture`. Nothing depends on the image's page table identity-mapping its
 text. The S3
-wake hook skips its device resume while `restoring_image()`.
+wake hook skips its device resume while `restoring_image()`. The wake
+continuation writes the image's saved speculation-control MSRs back first,
+as for S3: the CPU arrives holding the boot kernel's `IA32_SPEC_CTRL`,
+including the SSBD bit of whichever task that kernel was running.
 
 `narf.hibernate_policy=off` seals under the OFF policy instead of a TPM
 slot. That image is authenticated but readable from the disk, like a

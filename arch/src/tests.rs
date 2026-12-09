@@ -657,6 +657,197 @@ fn smoke_ssbd_policy_arms_task_switch() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/speculation", smoke_ssbd_policy_arms_task_switch);
 
+/// The MSRs a sleep carries are Linux's `pm_save_spec_msr` list: saved when
+/// the CPU has the feature and the MSR reads, written back in list order,
+/// and a value that does not take is reported.
+#[cfg(target_arch = "x86_64")]
+fn smoke_sleep_saved_msrs_list_and_restore() -> TestResult {
+    use crate::x86_64::msr::MsrFault::GeneralProtection;
+    use crate::x86_64::pm_msr::{
+        lost_bit, Gate, SavedMsrs, MSR_AMD64_DE_CFG, MSR_AMD64_LS_CFG, MSR_IA32_MCU_OPT_CTRL,
+        MSR_IA32_TSX_CTRL, SAVED_MSRS,
+    };
+    use crate::x86_64::rtm_abort::MSR_IA32_TSX_FORCE_ABORT;
+    use crate::x86_64::spec_ctrl::{MSR_IA32_SPEC_CTRL, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP};
+    use core::cell::Cell;
+
+    let listed = [
+        (MSR_IA32_SPEC_CTRL, Gate::SpecCtrl),
+        (MSR_IA32_TSX_CTRL, Gate::TsxCtrl),
+        (MSR_IA32_TSX_FORCE_ABORT, Gate::TsxForceAbort),
+        (MSR_IA32_MCU_OPT_CTRL, Gate::SrbdsCtrl),
+        (MSR_AMD64_LS_CFG, Gate::LsCfgSsbd),
+        (MSR_AMD64_DE_CFG, Gate::LfenceRdtsc),
+    ];
+    if SAVED_MSRS != listed {
+        return TestResult::Fail("the saved MSRs are not Linux's pm_save_spec_msr list");
+    }
+
+    // A register bank indexed like the list. `None` faults.
+    let bank: [Cell<Option<u64>>; 6] = [const { Cell::new(None) }; 6];
+    let slot = |msr| SAVED_MSRS.iter().position(|&(listed, _)| listed == msr);
+    let read = |msr| {
+        slot(msr)
+            .and_then(|i| bank[i].get())
+            .ok_or(GeneralProtection)
+    };
+    let order: [Cell<u32>; 6] = [const { Cell::new(0) }; 6];
+    let writes = Cell::new(0usize);
+    let write = |msr: u32, value: u64| -> Result<(), crate::x86_64::msr::MsrFault> {
+        let i = slot(msr).ok_or(GeneralProtection)?;
+        if bank[i].get().is_none() {
+            return Err(GeneralProtection);
+        }
+        bank[i].set(Some(value));
+        if let Some(seen) = order.get(writes.get()) {
+            seen.set(msr);
+        }
+        writes.set(writes.get() + 1);
+        Ok(())
+    };
+
+    // A Zen 4 boot CPU going to sleep while a task with SSBD runs: SPEC_CTRL
+    // and DE_CFG are listed. LS_CFG reads, but its feature is absent; the
+    // TSX force-abort feature is claimed, but the MSR faults.
+    let spec_ctrl = SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
+    let de_cfg = (1 << 1) | (1 << 9);
+    bank[0].set(Some(spec_ctrl));
+    bank[4].set(Some(0x1234));
+    bank[5].set(Some(de_cfg));
+    let has = |gate| {
+        matches!(
+            gate,
+            Gate::SpecCtrl | Gate::TsxForceAbort | Gate::LfenceRdtsc
+        )
+    };
+    let saved = SavedMsrs::save(has, read);
+    if saved.value(MSR_IA32_SPEC_CTRL) != Some(spec_ctrl)
+        || saved.value(MSR_AMD64_DE_CFG) != Some(de_cfg)
+    {
+        return TestResult::Fail("a listed, readable MSR was not saved");
+    }
+    if saved.value(MSR_AMD64_LS_CFG).is_some()
+        || saved.value(MSR_IA32_TSX_FORCE_ABORT).is_some()
+        || saved.value(MSR_IA32_TSX_CTRL).is_some()
+        || saved.value(MSR_IA32_MCU_OPT_CTRL).is_some()
+    {
+        return TestResult::Fail("an MSR without its feature, or one that faults, was saved");
+    }
+
+    // Firmware hands the CPU back with the controls at their reset values.
+    bank[0].set(Some(0));
+    bank[4].set(Some(0x9999));
+    bank[5].set(Some(1 << 1));
+    if saved.restore(read, write) != 0 {
+        return TestResult::Fail("a restore that took every value reported a loss");
+    }
+    if bank[0].get() != Some(spec_ctrl) || bank[5].get() != Some(de_cfg) {
+        return TestResult::Fail("the wake did not put the saved MSRs back");
+    }
+    if bank[4].get() != Some(0x9999) || writes.get() != 2 {
+        return TestResult::Fail("the wake wrote an MSR that was not saved");
+    }
+    if order[0].get() != MSR_IA32_SPEC_CTRL || order[1].get() != MSR_AMD64_DE_CFG {
+        return TestResult::Fail("the saved MSRs were not restored in list order");
+    }
+
+    // A value the CPU refuses, by fault or by ignoring it, is reported for
+    // that MSR; the others are still restored.
+    bank[0].set(Some(0));
+    bank[5].set(Some(1 << 1));
+    let ignore_spec_ctrl = |msr, value| {
+        if msr == MSR_IA32_SPEC_CTRL {
+            Ok(())
+        } else {
+            write(msr, value)
+        }
+    };
+    if saved.restore(read, ignore_spec_ctrl) != lost_bit(MSR_IA32_SPEC_CTRL)
+        || bank[5].get() != Some(de_cfg)
+    {
+        return TestResult::Fail("an ignored SPEC_CTRL write was not reported as lost");
+    }
+    bank[5].set(Some(1 << 1));
+    let fault_de_cfg = |msr, value| {
+        if msr == MSR_AMD64_DE_CFG {
+            Err(GeneralProtection)
+        } else {
+            write(msr, value)
+        }
+    };
+    if saved.restore(read, fault_de_cfg) != lost_bit(MSR_AMD64_DE_CFG)
+        || bank[0].get() != Some(spec_ctrl)
+    {
+        return TestResult::Fail("a faulting DE_CFG write was not reported as lost");
+    }
+
+    // Nothing saved, nothing written.
+    let before = writes.get();
+    if SavedMsrs::EMPTY.restore(read, write) != 0 || writes.get() != before {
+        return TestResult::Fail("an empty context wrote an MSR");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_sleep_saved_msrs_list_and_restore);
+
+/// The boot CPU's wake path puts `IA32_SPEC_CTRL` back. The suspend side is
+/// `save_resume_context`, which both S3 and the hibernation capture call;
+/// the wake side is `pm_msr::restore_context`, which `s3_wake_continuation`
+/// calls for both. In between, the MSR is cleared as firmware leaves it.
+#[cfg(target_arch = "x86_64")]
+fn smoke_wake_restores_speculation_msrs() -> TestResult {
+    use crate::speculation::{reverify_current_cpu, state, State};
+    use crate::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
+    use crate::x86_64::pm_msr::{self, lost_bit};
+    use crate::x86_64::s3_resume::{__reset_for_test, save_resume_context};
+    use crate::x86_64::spec_ctrl::MSR_IA32_SPEC_CTRL;
+
+    let cpu = crate::narf_arch_cpu_id();
+    narf_lib::sync::without_interrupts(|| {
+        let Ok(before) = rdmsr_or_gp(MSR_IA32_SPEC_CTRL) else {
+            return TestResult::Skip("no IA32_SPEC_CTRL on this CPU");
+        };
+        if before == 0 {
+            return TestResult::Skip("IA32_SPEC_CTRL holds no control on this CPU");
+        }
+        let published = state(cpu);
+        // SAFETY: CPL0 with interrupts masked; the save only reads.
+        unsafe { save_resume_context() };
+        let saved = pm_msr::saved_context().value(MSR_IA32_SPEC_CTRL);
+        let cleared =
+            wrmsr_or_gp(MSR_IA32_SPEC_CTRL, 0).is_ok() && rdmsr_or_gp(MSR_IA32_SPEC_CTRL) == Ok(0);
+        // SAFETY: CPL0 on the CPU that saved, interrupts masked, kernel
+        // tables live.
+        let lost = unsafe { pm_msr::restore_context() };
+        let after = rdmsr_or_gp(MSR_IA32_SPEC_CTRL);
+        // The fallback for a CPU that refuses the saved value: its last
+        // transition again, which must leave a healthy CPU as it was.
+        // SAFETY: the test owns this pinned CPU; the policy is only
+        // re-applied.
+        let reverified = unsafe { reverify_current_cpu() };
+        let settled = rdmsr_or_gp(MSR_IA32_SPEC_CTRL);
+        __reset_for_test();
+        if saved != Some(before) {
+            TestResult::Fail("the suspend side did not save IA32_SPEC_CTRL")
+        } else if !cleared {
+            // Put back by the restore above; nothing was tested.
+            TestResult::Skip("IA32_SPEC_CTRL cannot be cleared on this CPU")
+        } else if after != Ok(before) || lost & lost_bit(MSR_IA32_SPEC_CTRL) != 0 {
+            TestResult::Fail("the wake path left IA32_SPEC_CTRL at its reset value")
+        } else if state(cpu) != reverified
+            || (matches!(published, State::Protected | State::Disabled)
+                && (reverified != published || settled != Ok(before)))
+        {
+            TestResult::Fail("re-running the policy transition changed a healthy CPU")
+        } else {
+            TestResult::Pass
+        }
+    })
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_wake_restores_speculation_msrs);
+
 fn smoke_arch_percpu_basic() -> TestResult {
     use crate::percpu::{current_cpu_id, ThisCpu, MAX_CPUS};
     use core::sync::atomic::{AtomicU64, Ordering};

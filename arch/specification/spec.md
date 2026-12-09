@@ -400,6 +400,46 @@ pub unsafe fn x86_64::spec_ctrl::switch_task_ssbd(cpu: usize, ssbd: bool);
 #[cfg(target_arch = "x86_64")]
 pub fn x86_64::spec_ctrl::task_ssbd(cpu: usize) -> bool;
 
+/// The MSRs a system sleep carries on the boot CPU: Linux
+/// `pm_save_spec_msr` (`arch/x86/power/cpu.c`). SPEC_CTRL, TSX_CTRL,
+/// TSX_FORCE_ABORT, MCU_OPT_CTRL, AMD LS_CFG and DE_CFG, each saved when
+/// its `Gate` feature is present and the MSR reads.
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::pm_msr::Gate {
+    SpecCtrl, TsxCtrl, TsxForceAbort, SrbdsCtrl, LsCfgSsbd, LfenceRdtsc,
+}
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::pm_msr::SAVED_MSRS: [(u32, x86_64::pm_msr::Gate); 6];
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::pm_msr::SavedMsrs { /* valid mask + values */ }
+#[cfg(target_arch = "x86_64")]
+impl x86_64::pm_msr::SavedMsrs {
+    pub const EMPTY: Self;
+    pub fn save(has: impl Fn(Gate) -> bool, read: impl Fn(u32) -> Result<u64, MsrFault>) -> Self;
+    /// Writes every saved value back; returns the entries that did not
+    /// read back as saved, one bit per `SAVED_MSRS` index.
+    pub fn restore(
+        &self,
+        read: impl Fn(u32) -> Result<u64, MsrFault>,
+        write: impl Fn(u32, u64) -> Result<(), MsrFault>,
+    ) -> u8;
+    pub fn value(&self, msr: u32) -> Option<u64>;
+}
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::pm_msr::lost_bit(msr: u32) -> u8;
+/// Called by `s3_resume::save_resume_context`. Safety: CPL0 on the CPU
+/// that will wake, interrupts masked, no task switch before the sleep.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::pm_msr::save_context();
+/// Called by `s3_resume::s3_wake_continuation`, for S3 and for a restored
+/// hibernation image. Re-runs the CPU's policy transition if SPEC_CTRL did
+/// not take its saved value. Safety: CPL0 on the saving CPU, interrupts
+/// masked, kernel page tables, IDT and per-CPU base live.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn x86_64::pm_msr::restore_context() -> u8;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::pm_msr::saved_context() -> x86_64::pm_msr::SavedMsrs;
+
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::alloc_counter_filtered(
     event: pmu::PmuEvent,
@@ -727,6 +767,13 @@ pub mod xsave {
   switch until the next transition. The invariant the scheduler relies on:
   while a CPU's installed task identity names task T, `SPEC_CTRL.SSBD` on
   that CPU equals T's setting as of that installation or T's last refresh.
+- **The boot CPU's speculation MSRs survive a system sleep.**
+  `s3_resume::save_resume_context` saves Linux's `pm_save_spec_msr` list
+  (`x86_64::pm_msr`) and `s3_wake_continuation` writes it back before the
+  device resume hook runs, for S3 and for a restored hibernation image. A
+  `SPEC_CTRL` that does not read back as saved re-runs the CPU's policy
+  transition, so the published state is never one the wake did not verify.
+  The application processors reapply their policy in their bring-up.
 - **All domain / TLB / cache / MSR intrinsics are wrapped with
   `compiler_fence(SeqCst)` before and after the `asm!`.** Under fat
   LTO (see `build/` §4) the `"memory"` clobber alone is not enough

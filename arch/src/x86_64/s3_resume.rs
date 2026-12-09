@@ -14,7 +14,7 @@
 //!
 //!   1. Pre-suspend: save_resume_context() captures the kernel's
 //!      CR3 + GDTR + IDTR + RSP into a static struct in identity-
-//!      mapped memory.
+//!      mapped memory, and the speculation-control MSRs (`pm_msr`).
 //!   2. Suspend: `acpi::arm_s3_waking_vector(s3_wake_entry)` tells
 //!      the firmware where to jump on wake.
 //!   3. Wake: firmware enters `s3_wake_entry`. The entry needs to
@@ -28,8 +28,10 @@
 //!      e. Restores CR0 / CR4 / XCR0 / RFLAGS
 //!      f. Re-enters the high-half kernel via jmp to a Rust
 //!      continuation function.
-//!   4. Rust continuation: calls power::resume_all_devices() and
-//!      returns to the suspending thread (longjmp-style).
+//!   4. Rust continuation: restores IA32_PAT and the saved
+//!      speculation-control MSRs (`pm_msr`), calls
+//!      power::resume_all_devices() and returns to the suspending
+//!      thread (longjmp-style).
 //!
 //! Firmware that implements only the legacy 32-bit
 //! `FirmwareWakingVector` is entered in real mode instead: the
@@ -289,6 +291,10 @@ pub unsafe fn save_resume_context() {
         kernel_gs_base,
         xcr0,
     };
+    // Linux `__save_processor_state` ends with `msr_save_context`: the
+    // speculation-control MSRs, which the wake continuation writes back.
+    // SAFETY: the caller's contract.
+    unsafe { crate::x86_64::pm_msr::save_context() };
     CAPTURED.store(true, Ordering::Release);
 }
 
@@ -410,6 +416,14 @@ pub unsafe extern "C" fn s3_wake_continuation() -> ! {
     // cannot safely alias WC leaves on another CPU. Keep devices quiesced.
     // SAFETY: CPL=0, IRQs off, the kernel CR3/IDT are live again.
     unsafe { crate::x86_64::pat::cpu_init() }.expect("S3 could not restore the CPU PAT layout");
+    // The speculation-control MSRs came back at their reset values, or, in
+    // a restored hibernation image, as the boot kernel left them. Put this
+    // kernel's back before a device resumes or a task runs (Linux
+    // `msr_restore_context`, the last step of `__restore_processor_state`).
+    // The APs get theirs from their bring-up.
+    // SAFETY: CPL=0 on the CPU that saved them, IRQs off, the kernel CR3,
+    // IDT and GS base are live again.
+    let _ = unsafe { crate::x86_64::pm_msr::restore_context() };
     // Run the registered device-resume hook (set by `power` at
     // boot via `set_resume_hook`). The hook can't return errors
     // through this path — the longjmp carries only the success
@@ -621,6 +635,8 @@ pub unsafe extern "C" fn s3_wake_entry() -> ! {
 pub fn __reset_for_test() {
     CAPTURED.store(false, Ordering::Release);
     *RESUME_CONTEXT.lock() = ResumeContext::default();
+    #[cfg(target_arch = "x86_64")]
+    crate::x86_64::pm_msr::__reset_for_test();
 }
 
 // ── LAPIC state save/restore ────────────────────────────────────────

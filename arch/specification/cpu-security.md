@@ -100,6 +100,46 @@ task's setting and writes `SPEC_CTRL` (baseline, with or without SSBD) only
 when they differ. A re-applied policy restores the running task's bit before
 it returns. An unarmed CPU records requests and writes nothing.
 
+### System sleep (x86_64)
+
+A sleep loses the speculation controls on the boot CPU: firmware
+re-initialises it on the way out of S3, and a hibernation image wakes on a
+CPU the boot kernel configured for itself. The application processors run
+their bring-up again, which reapplies their policy. The boot CPU follows
+Linux instead (`arch/x86/power/cpu.c`): `x86_64::pm_msr` saves the MSRs of
+`pm_save_spec_msr`'s list on the way down and writes them back on the way up.
+
+| MSR | saved when (Linux feature) |
+|---|---|
+| `IA32_SPEC_CTRL` (48h) | the CPU has it (`MSR_SPEC_CTRL`) |
+| `IA32_TSX_CTRL` (122h) | `IA32_ARCH_CAPABILITIES.TSX_CTRL` (`MSR_TSX_CTRL`) |
+| `IA32_TSX_FORCE_ABORT` (10Fh) | CPUID 7.0 EDX[13] (`TSX_FORCE_ABORT`) |
+| `IA32_MCU_OPT_CTRL` (123h) | CPUID 7.0 EDX[9] (`SRBDS_CTRL`) |
+| AMD `LS_CFG` (C001_1020h) | SSBD is an `LS_CFG` bit (`LS_CFG_SSBD`) |
+| AMD `DE_CFG` (C001_1029h) | AMD or Hygon (`LFENCE_RDTSC`) |
+
+An MSR is saved only if its feature is present and it reads without a fault.
+A Zen 4 CPU saves `SPEC_CTRL` and `DE_CFG`. Automatic IBRS lives in `EFER`,
+which the wake trampoline already replays.
+
+- **Save**: `s3_resume::save_resume_context`, which the S3 path and the
+  hibernation capture both call, with interrupts masked on the boot CPU. The
+  saved `SPEC_CTRL` includes the suspending task's SSBD bit; the wake returns
+  to that task, so the value agrees with the CPU's task-switch state.
+- **Restore**: `s3_resume::s3_wake_continuation`, after `IA32_PAT` and before
+  the device resume hook, for an S3 wake and for a restored hibernation
+  image alike (Linux `msr_restore_context`, the last step of
+  `__restore_processor_state`).
+- **Read-back**: the published state of a CPU promises a read-back. If
+  `SPEC_CTRL` does not take its saved value, the CPU's last policy transition
+  runs again and either verifies the controls or publishes `Failed`. Linux
+  does not look.
+
+Linux reloads microcode on the boot CPU before it restores these MSRs,
+because microcode provides some of them. NARF has no microcode reload on
+resume; a write that faults for that reason is survived and, for
+`SPEC_CTRL`, ends in the read-back path above.
+
 A per-workload syscall/cgroup controller belongs above this HAL. It resolves policy
 to a CPU set, pins or drains affected tasks, accounts for SMT siblings, then
 runs `configure_current_cpu` through an IPI rendezvous on each target. It must

@@ -136,6 +136,26 @@ pub fn state(cpu: usize) -> State {
     decode_state(STATES[cpu].load(Ordering::Acquire))
 }
 
+/// Run the current CPU's last completed policy transition again, after its
+/// registers were found not to hold what that transition verified: a wake
+/// from sleep that could not put `IA32_SPEC_CTRL` back. The transition
+/// either verifies the controls afresh or publishes the failure. A CPU with
+/// no completed transition is left as it is.
+///
+/// # Safety
+///
+/// As [`configure_current_cpu`], for the policy this CPU already runs.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn reverify_current_cpu() -> State {
+    let policy = match state(crate::narf_arch_cpu_id()) {
+        State::Protected => Policy::Protected,
+        State::Disabled => Policy::Disabled,
+        other => return other,
+    };
+    // SAFETY: inherited from this function's contract.
+    unsafe { configure_current_cpu(policy) }
+}
+
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn invalidate_current_cpu() {
     if let Some(slot) = STATES.get(crate::narf_arch_cpu_id()) {
