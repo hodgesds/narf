@@ -690,45 +690,44 @@ kernel_test_in!(
     smoke_thinkpad_fan_governor_drives_hfsp
 );
 
-/// Fixture ASUS WMI device: Names LSTM/LSTD/LSTC (sentinel 0xEE)
-/// and `Method(WMAA, 3)` recording what the WMI mapper hands it —
-/// Arg1 (method id) → LSTM; from the Arg2 `struct bios_args` buffer,
-/// dword 0 (devid) → LSTD and dword 1 (ctrl) → LSTC — then
+/// Fixture ASUS WMI device: `LSTM` (sentinel 0xEE), `LARG` (24 bytes
+/// of 0xEE) and `Method(WMAA, 3)` recording what the WMI mapper hands
+/// it — Arg1 (method id) → LSTM, the Arg2 `struct bios_args` buffer →
+/// LARG (a Store into a 24-byte Buffer keeps its length) — then
 /// `Return(One)`, the firmware's "done". Paired with
 /// `__test_install_guid` for the ASUS WMI GUID it models the ATKD
-/// method surface `asus_wmi::set_devstate` invokes. 0xEE never occurs
-/// in the recorded values (DEVS 0x53564544, devid 0x00110018,
-/// ctrl 0..=2), so "never written" is observable.
+/// method surface `asus_wmi::set_devstate` invokes; the test decodes
+/// `arg0` (devid) and `arg1` (ctrl) from LARG.
+///
+/// Real ATKD `WMNB` methods read Arg2 through
+/// `CreateDWordField(Arg2, ...)`; NARF's method evaluator registers
+/// buffer fields only over named buffers, so the fixture records the
+/// whole buffer instead.
 fn fx_atk9() -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut inside = Vec::new();
     inside.extend_from_slice(&fx_name_byte(b"LSTM", 0xEE));
-    inside.extend_from_slice(&fx_name_byte(b"LSTD", 0xEE));
-    inside.extend_from_slice(&fx_name_byte(b"LSTC", 0xEE));
+    inside.extend_from_slice(&fx_name_buffer(b"LARG", &[0xEE; 24]));
     let mut body = Vec::new();
     body.push(0x70); // Store(Arg1, \ATK9.LSTM)
     body.push(0x69);
     body.extend_from_slice(&fx_ref2(b"ATK9", b"LSTM"));
-    // CreateDWordField(Arg2, Zero, DEVI); CreateDWordField(Arg2, 4, CTLP)
-    body.extend_from_slice(&[0x8A, 0x6A, 0x00]);
-    body.extend_from_slice(b"DEVI");
-    body.extend_from_slice(&[0x8A, 0x6A, 0x0A, 0x04]);
-    body.extend_from_slice(b"CTLP");
-    for (field, name) in [(b"DEVI", b"LSTD"), (b"CTLP", b"LSTC")] {
-        body.push(0x70); // StoreOp
-        body.extend_from_slice(field);
-        body.extend_from_slice(&fx_ref2(b"ATK9", name));
-    }
+    body.push(0x70); // Store(Arg2, \ATK9.LARG)
+    body.push(0x6A);
+    body.extend_from_slice(&fx_ref2(b"ATK9", b"LARG"));
     body.push(0xA4); // ReturnOp
     body.push(0x01); // OneOp
-                     // MethodOp with a two-byte PkgLength (the body is over 58 bytes).
-    let value = 2 + 4 + 1 + body.len();
-    let mut method = alloc::vec![0x14, 0x40 | (value as u8 & 0x0F), (value >> 4) as u8];
-    method.extend_from_slice(b"WMAA");
-    method.push(3); // three arguments
-    method.extend_from_slice(&body);
-    inside.extend_from_slice(&method);
+    inside.extend_from_slice(&fx_method(b"WMAA", 3, &body));
     fx_wrap(0x82, b"ATK9", &inside)
+}
+
+/// `bios_args` word `i` of the last call the ATK9 fixture recorded
+/// (`None` before any call).
+fn fx_atk9_arg(i: usize) -> Option<u32> {
+    let b = narf_aml::read_name_as_buffer("\\ATK9.LARG")?;
+    let w = b.get(i * 4..i * 4 + 4)?;
+    let v = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+    (v != 0xEEEE_EEEE).then_some(v)
 }
 
 fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
@@ -741,7 +740,7 @@ fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
         None => return TestResult::Fail("ASUS WMI GUID did not encode"),
     };
     narf_aml::wmi::__test_install_guid(guid, "\\ATK9", *b"AA");
-    if fx_name_int("\\ATK9.LSTC") != Some(0xEE) {
+    if narf_aml::read_name_as_buffer("\\ATK9.LARG") != Some(alloc::vec![0xEE; 24]) {
         return TestResult::Fail("fixture ATK9 sentinel missing");
     }
     crate::asus_wmi::__test_reset();
@@ -760,30 +759,34 @@ fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
 
     // No crossing yet → no actuation.
     let _ = narf_power::thermal::record_temp(zone, 40_000);
-    if fx_name_int("\\ATK9.LSTC") != Some(0xEE) {
+    if fx_atk9_arg(0).is_some() {
         return TestResult::Fail("fan boost written before any crossing");
     }
     // Warm → StepPolicy 128 → Normal: a DEVS call (method id
-    // 0x53564544) whose bios_args carry DEVID_FAN_BOOST (0x00110018)
-    // with ctrl 0.
+    // 0x53564544) whose bios_args carry ASUS_WMI_DEVID_FAN_BOOST_MODE
+    // (0x00110018) in arg0, ctrl 0 in arg1 and zeros in arg2..arg5
+    // (asus_wmi_set_devstate → asus_wmi_evaluate_method3).
     let _ = narf_power::thermal::record_temp(zone, 75_000);
     if fx_name_int("\\ATK9.LSTM") != Some(u64::from(crate::asus_wmi::METHODID_DEVS)) {
         return TestResult::Fail("fan boost write did not use DEVS (0x53564544)");
     }
-    if fx_name_int("\\ATK9.LSTD") != Some(0x0011_0018) {
+    if fx_atk9_arg(0) != Some(0x0011_0018) {
         return TestResult::Fail("fan boost write carried the wrong devid");
     }
-    if fx_name_int("\\ATK9.LSTC") != Some(0) {
+    if (2..6).any(|i| fx_atk9_arg(i) != Some(0)) {
+        return TestResult::Fail("bios_args arg2..arg5 must be zero");
+    }
+    if fx_atk9_arg(1) != Some(0) {
         return TestResult::Fail("Warm crossing did not set fan boost Normal");
     }
     // Critical → 255 → Overboost (ctrl 1).
     let _ = narf_power::thermal::record_temp(zone, 95_000);
-    if fx_name_int("\\ATK9.LSTC") != Some(1) {
+    if fx_atk9_arg(1) != Some(1) {
         return TestResult::Fail("Critical crossing did not set fan boost Overboost");
     }
     // Normal → 0 → Silent (ctrl 2).
     let _ = narf_power::thermal::record_temp(zone, 50_000);
-    if fx_name_int("\\ATK9.LSTC") != Some(2) {
+    if fx_atk9_arg(1) != Some(2) {
         return TestResult::Fail("Normal crossing did not set fan boost Silent");
     }
     TestResult::Pass
