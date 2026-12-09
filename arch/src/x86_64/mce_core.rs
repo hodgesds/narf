@@ -199,9 +199,8 @@ pub fn ignore_ce() -> bool {
 pub fn set_ignore_ce(v: bool) {
     if IGNORE_CE.swap(v, Ordering::Relaxed) != v {
         if !v {
-            for cpu in 0..MAX_CPUS {
-                BANKS[cpu]
-                    .next_interval_ms
+            for b in BANKS.iter() {
+                b.next_interval_ms
                     .store(check_interval().saturating_mul(1000), Ordering::Relaxed);
             }
         }
@@ -283,8 +282,8 @@ pub fn fake_enable(count: u8, cpu: u32) {
     FAKE_ON.store(true, Ordering::Release);
     SER.store(false, Ordering::Relaxed);
     SMCA.store(false, Ordering::Relaxed);
-    for cpu in 0..MAX_CPUS {
-        BANKS[cpu].ready.store(false, Ordering::Relaxed);
+    for b in BANKS.iter() {
+        b.ready.store(false, Ordering::Relaxed);
     }
     restart();
 }
@@ -293,8 +292,8 @@ pub fn fake_enable(count: u8, cpu: u32) {
 pub fn fake_disable() {
     FAKE_ON.store(false, Ordering::Release);
     GLOBAL_DONE.store(0, Ordering::Relaxed);
-    for cpu in 0..MAX_CPUS {
-        BANKS[cpu].ready.store(false, Ordering::Relaxed);
+    for b in BANKS.iter() {
+        b.ready.store(false, Ordering::Relaxed);
     }
     init();
 }
@@ -718,7 +717,7 @@ fn poll_banks(cpu: usize, b: &CpuBanks, flags: u32, buf: &mut PollBuf) {
             continue;
         }
         read_aux(i, &mut rec);
-        if !(DONT_LOG_CE.load(Ordering::Relaxed) && !rec.usable_address()) {
+        if !DONT_LOG_CE.load(Ordering::Relaxed) || rec.usable_address() {
             buf.recs[buf.n] = rec;
             buf.n += 1;
         }

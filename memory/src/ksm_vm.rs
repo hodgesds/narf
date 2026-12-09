@@ -159,10 +159,8 @@ impl AddressSpace {
             // SAFETY: caller contract; `page` lies in a region of this space.
             let _ = unsafe { unmap_4kb_local(self.root, page) };
             // SAFETY: as above; `phys` is the frame the region names.
-            let ok = matches!(
-                unsafe { map_4kb(self.root, page, phys, flags) },
-                Ok(()) | Err(MapError::AlreadyMapped)
-            );
+            let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
+            let ok = matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped));
             self.flush_region_broadcast(page, 1);
             ok
         }
@@ -171,11 +169,9 @@ impl AddressSpace {
             use crate::aarch64::paging::{map_4kb, unmap_4kb, MapError};
             // SAFETY: caller contract; `unmap_4kb` broadcasts the TLBI.
             let _ = unsafe { unmap_4kb(self.root, page) };
-            // SAFETY: as above.
-            matches!(
-                unsafe { map_4kb(self.root, page, phys, flags) },
-                Ok(()) | Err(MapError::AlreadyMapped)
-            )
+            // SAFETY: as above; `phys` is the frame the region names.
+            let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
+            matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped))
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {

@@ -402,9 +402,7 @@ pub fn set_max_huge_pages(
         // persistent delta; an overflow means "as many as possible".
         let hs = &pool.hs[idx];
         let node_persistent = hs.nr_by_node[n] - hs.surplus_by_node[n];
-        count = count
-            .checked_add(hs.persistent() - node_persistent)
-            .unwrap_or(usize::MAX);
+        count = count.saturating_add(hs.persistent() - node_persistent);
     }
 
     // Increase: first take pages out of surplus state.

@@ -343,8 +343,8 @@ pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError> {
             rest /= desc.layers[i].size;
         }
         let mut label = format!("mc#{mc_idx}");
-        for i in 0..n {
-            label.push_str(&format!("{}#{}", desc.layers[i].ty.name(), location[i]));
+        for (layer, pos) in desc.layers.iter().zip(location.iter()).take(n) {
+            label.push_str(&format!("{}#{}", layer.ty.name(), pos));
         }
         label.truncate(EDAC_MC_LABEL_LEN);
         dimms.push(Dimm {
@@ -376,11 +376,11 @@ pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError> {
     };
     for d in desc.dimms {
         let mut pos = [-1i32; EDAC_MAX_LAYERS];
-        for i in 0..n {
+        for (i, p) in pos.iter_mut().enumerate().take(n) {
             if d.location[i] >= mci.layers[i].size {
                 return Err(EdacError::Invalid);
             }
-            pos[i] = d.location[i] as i32;
+            *p = d.location[i] as i32;
         }
         let i = mci.dimm_index(pos).ok_or(EdacError::Invalid)?;
         let slot = &mut mci.dimms[i];
