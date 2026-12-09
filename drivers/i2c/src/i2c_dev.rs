@@ -339,6 +339,12 @@ fn published(adapter: &I2cAdapter) -> Option<Arc<Published>> {
         .cloned()
 }
 
+/// The adapter device's sysfs directory (`/sys/devices/.../i2c-<N>`), while
+/// it is published: what a DRM connector's `ddc` link points at.
+pub fn adapter_kobject(adapter: &I2cAdapter) -> Option<Arc<Kobject>> {
+    published(adapter).map(|p| p.dir.clone())
+}
+
 /// The `<nr>-<addr>` name of a client device (`i2c_dev_set_name`).
 pub fn client_dev_name(nr: u32, addr: u8) -> String {
     format!("{nr}-{addr:04x}")

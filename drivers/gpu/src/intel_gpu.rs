@@ -1734,6 +1734,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut kms, kms_generation);
             let index = crate::drm_registry::register_drm_card_with_state(intel_card, kms);
             crate::intel_gpu_hdmi_kms::install_connector_detect(index);
+            crate::intel_gpu_gmbus_i2c::link_hdmi_ddc(index, kms_generation);
             publish_scanout(Some(narf_graphics_driver::generic::GenericFb::new(
                 mode.phys_base,
                 mode.width,
@@ -1747,7 +1748,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             Some(fb) => {
                 let mut card = firmware_display::fixed_mode_card(fb);
                 crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut card, kms_generation);
-                crate::drm_registry::register_drm_card_with_state(intel_card, card)
+                let index = crate::drm_registry::register_drm_card_with_state(intel_card, card);
+                crate::intel_gpu_gmbus_i2c::link_hdmi_ddc(index, kms_generation);
+                index
             }
             None => crate::drm_registry::register_drm_card(intel_card),
         },

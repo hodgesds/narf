@@ -38,8 +38,13 @@
 //! `->detect` (`crate::drm::connector_detect`) and, when the status
 //! changes, sends `HOTPLUG=1`, as the poll worker's delayed event does.
 //!
-//! Not created, as on Linux without the backing object: `ddc` (NARF
-//! registers no I2C adapter for a GPU's DDC bus) and `typec_connector`
+//! `ddc` links the connector's DDC adapter (`connector->ddc`, which a
+//! driver records with [`crate::drm_i2c::set_connector_ddc`]) when it has
+//! one: the i915 GMBUS pin of an HDMI connector, the AUX channel adapter of
+//! a DP connector. A connector without an I2C adapter has none, as on
+//! Linux.
+//!
+//! Not created, as on Linux without the backing object: `typec_connector`
 //! (no firmware-node component binding). `power/` is the generic
 //! device-core group, which NARF does not give class devices.
 //!
@@ -228,6 +233,7 @@ fn add_node(card: u32, connector: u32, name: String, parent: &Arc<Kobject>) -> N
     );
     // dev_uevent: no devt, no driver; the device type's name.
     kobject_add_uevent_attr(&kobj, String::from("DEVTYPE=drm_connector\n"));
+    link_ddc(&kobj, card, connector);
     // device_add_class_symlinks: `subsystem` to the class, `device` to the
     // parent minor, and the class entry.
     let full = kobj.path();
@@ -242,6 +248,35 @@ fn add_node(card: u32, connector: u32, name: String, parent: &Arc<Kobject>) -> N
         name,
         parent: parent.clone(),
         kobj,
+    }
+}
+
+/// `drm_sysfs_connector_add`'s `ddc` link: to the connector's DDC adapter
+/// device, when it has one; none otherwise.
+fn link_ddc(kobj: &Arc<Kobject>, card: u32, connector: u32) {
+    kobj.remove_symlink("ddc");
+    let Some(adapter) = crate::drm_i2c::connector_ddc(card, connector) else {
+        return;
+    };
+    let Some(dir) = narf_drivers_i2c::i2c_dev::adapter_kobject(&adapter) else {
+        return;
+    };
+    kobj.add_symlink(
+        "ddc",
+        crate::drm_dp_aux_dev::relative_link(&kobj.path(), &dir.path()),
+    );
+}
+
+/// A connector's DDC adapter was recorded or went away: bring its device's
+/// `ddc` link in line.
+pub(crate) fn ddc_changed(card: u32, connector: u32) {
+    let kobj = NODES
+        .lock()
+        .iter()
+        .find(|n| n.card == card && n.connector == connector)
+        .map(|n| n.kobj.clone());
+    if let Some(kobj) = kobj {
+        link_ddc(&kobj, card, connector);
     }
 }
 

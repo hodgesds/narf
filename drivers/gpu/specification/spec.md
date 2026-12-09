@@ -285,9 +285,20 @@ last probed status and EDID. Replacing a card's mode state
   `enabled`, `dpms`, `modes` (one name per line, cut at 4095 bytes),
   `connector_id`, and the binary `edid` (size 0). They read the card's
   state at each access and fail with ENODEV once the connector is gone.
-- `ddc`, `typec_connector` and `power/` are not created. NARF has no GPU
-  DDC I2C adapters, no Type-C component binding, and no device-core
-  `power/` group on class devices.
+- `ddc` (`drm_sysfs_connector_add`) links the connector's DDC adapter
+  device when the driver recorded one: `drm_i2c::set_connector_ddc(card,
+  connector, adapter)` (`drm_connector_init_with_ddc`), read back with
+  `connector_ddc`. Recording before or after the device exists both link
+  it; deleting the adapter (`drm_i2c::unregister`, `unregister_card`)
+  removes the link. Intel HDMI connectors get the GMBUS adapter of their
+  DDI's DDC pin (`intel_gpu_gmbus_i2c::link_hdmi_ddc` after card
+  registration, pin from `intel_gpu_hdmi::hdmi_ddc_pin`). Not linked:
+  connectors whose Linux `ddc` is the DP AUX adapter (the Intel eDP
+  connector; NARF registers no Intel AUX adapter) and every AMD
+  connector (the APU card has no per-link DRM connectors; dGPUs register
+  no DDC adapters).
+- `typec_connector` and `power/` are not created: NARF has no Type-C
+  component binding and no device-core `power/` group on class devices.
 - `register_connectors(N)` and `remove_connectors(N)` are called by
   `drm_sysfs_bridge` when it adds or removes the minor. Each connector
   device sends its `add`/`remove` uevent.
@@ -595,10 +606,11 @@ no `I2C_M_RECV_LEN`).
 (`amdgpu_dm_i2c_name`, `amdgpu_dm_aux_name`, `i915_gmbus_name`),
 `pci_parent`, and `register(card, bus)` / `unregister(adapter)` /
 `unregister_card(card)` (which also drops the card's DP AUX channels) /
-`adapters_of(card)`. `amdgpu_dm_i2c::install_apu_hdmi` (APU display
-bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x / 3.5) as
-`AMDGPU DM i2c hw bus <N>`, where N is its index in the VBIOS display-path
-table (the DC link index). The adapter transfers through the native DDC
+`adapters_of(card)`, plus the connector `ddc` record
+(`set_connector_ddc`, `connector_ddc`). `amdgpu_dm_i2c::install_apu_hdmi`
+(APU display bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x /
+3.5) as `AMDGPU DM i2c hw bus <N>`, where N is its index in the VBIOS
+display-path table (the DC link index). The adapter transfers through the native DDC
 owner's mutex, the same one HDMI detection, SCDC and modesets take, and
 follows `amdgpu_dm_i2c_xfer`: one command, any failure `-EIO`, and the
 function bits `I2C | SMBUS_EMUL`. Not registered: Navi48 (its native DDC
