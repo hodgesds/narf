@@ -5,8 +5,9 @@
 //! The RTC class core behind `/dev/rtc0` and `/sys/class/rtc/rtc0`: the
 //! alarm (AIE), update (UIE) and periodic (PIE) interrupts, the event word
 //! `read()` returns, `wakealarm` / `max_user_freq`, and the hardware alarm
-//! an RTC driver registers ([`RtcHardware`], e.g. the CMOS RTC in
-//! `narf_drivers_platform::rtc_cmos`).
+//! an RTC driver registers ([`RtcHardware`]: the CMOS RTC in
+//! `narf_drivers_platform::rtc_cmos`, the PL031 in
+//! `narf_drivers_platform::rtc_pl031`).
 //!
 //! It ports the Linux RTC core:
 //!
@@ -30,13 +31,14 @@
 //! only through the ACPI RTC fixed event (IRQ 8 is not routed). Whichever
 //! comes first runs the work; the other finds nothing expired.
 //!
-//! **No hardware** (aarch64 today: NARF has no PL031 driver, only its
-//! codec): `RTC_FEATURE_ALARM` is clear, so the alarm and update ioctls
-//! fail with EINVAL and `wakealarm` is absent, as for a Linux RTC without
-//! an alarm. The periodic interrupt is hrtimer-driven and always works.
+//! **No hardware** (a machine without an FADT CMOS RTC or a devicetree
+//! PL031 with an interrupt): `RTC_FEATURE_ALARM` is clear, so the alarm and
+//! update ioctls fail with EINVAL and `wakealarm` is absent, as for a Linux
+//! RTC without an alarm. The periodic interrupt is hrtimer-driven and
+//! always works.
 //!
 //! `offset` is not published: Linux shows it only for an RTC with
-//! `set_offset`, which rtc-cmos has not.
+//! `set_offset`, which neither rtc-cmos nor rtc-pl031 has.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -818,7 +820,7 @@ pub fn ioctl(cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
             let index = u32::from_ne_bytes(b[16..20].try_into().unwrap());
             let value = match param {
                 RTC_PARAM_FEATURES if index == 0 => CORE.lock().features(),
-                // `rtc_read_offset`: rtc-cmos has no `read_offset`.
+                // `rtc_read_offset`: neither rtc-cmos nor rtc-pl031 has `read_offset`.
                 RTC_PARAM_CORRECTION => return Err(EINVAL),
                 // No `ops->param_get`.
                 _ => return Err(EINVAL),
@@ -830,7 +832,7 @@ pub fn ioctl(cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
         RTC_PARAM_SET => {
             let mut b = [0u8; RTC_PARAM_LEN];
             ctx.read(arg, &mut b).map_err(|_| EFAULT)?;
-            // Features are read-only; rtc-cmos has no `set_offset` and no
+            // Features are read-only; neither rtc-cmos nor rtc-pl031 has `set_offset` or
             // `param_set`.
             Err(EINVAL)
         }

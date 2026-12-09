@@ -720,7 +720,7 @@ access — take the ACPI global lock before the gate, failing after
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
 
-### 3.13 CMOS RTC alarm (`narf_drivers_platform::rtc_cmos`)
+### 3.13 RTC alarm hardware (`narf_drivers_platform::{rtc_cmos, rtc_pl031}`)
 
 The `rtc-cmos` initcall (x86_64, Stage::Subsys) registers the CMOS alarm
 as `rtc0`'s `narf_filesystem::rtc_class::RtcHardware` when an FADT exists
@@ -738,8 +738,21 @@ wakes s2idle and S3 (`rtcwake`). The class core keeps its own REALTIME
 hrtimer for the same instant, so an alarm is delivered at runtime even
 where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
 `rtc_cmos rtc_cmos` (the platform-device name; NARF has no PNP bus).
-aarch64 has no alarm hardware: NARF has a PL031 codec but no PL031
-driver, so `rtc0` there has no `RTC_FEATURE_ALARM`.
+
+On aarch64 the `rtc-pl031` initcall (Stage::Subsys,
+`narf_drivers_platform::rtc_pl031`) binds the boot devicetree's first
+enabled `arm,pl031` node: `reg` translated through the parent buses'
+`ranges`, the AMBA peripheral id (the DT `arm,primecell-periphid` or the
+PrimeCell id registers) matched against `pl031_ids` (the ARM part only;
+the ST derivatives are not bound), the first interrupt resolved by
+`narf_interrupts::of_irq` to a GIC SPI and requested as a
+`shared_intx::SharedLine` action armed for wake. `Pl031` implements
+`RtcHardware` (`pl031_set_alarm`: `RTC_MR = RTCDR + (alarm − now)`,
+ERANGE outside the 32-bit counter; `pl031_alarm_irq_enable`), and its
+interrupt (`pl031_interrupt`) clears `RTC_BIT_AI` and runs the class
+core's timer work. `name` reads `rtc-pl031 <addr>.<node>`
+(`of_device_make_bus_id`, e.g. `rtc-pl031 9010000.pl031`). A node without
+an interrupt is not bound, leaving `rtc0` without `RTC_FEATURE_ALARM`.
 
 ### 3.14 Battery hooks and charge control (`narf_drivers_platform::{battery_hook, battery_charge}`)
 

@@ -108,6 +108,8 @@ pub mod proc_thermal;
 /// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
 #[cfg(target_arch = "x86_64")]
 pub mod rtc_cmos;
+/// The ARM PL031 RTC's alarm, `rtc0`'s hardware on aarch64 (rtc-pl031).
+pub mod rtc_pl031;
 /// ACPI Smart Battery Subsystem (ACPI0002): SBS battery /
 /// selector / charger over the SMBus host. x86_64 only — the
 /// in-tree SMBus host is the ICH PIO controller and the power
@@ -282,6 +284,16 @@ pub fn register_initcalls() {
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "rtc-cmos", || {
         if rtc_cmos::init() {
+            InitResult::Ok
+        } else {
+            InitResult::NotPresent
+        }
+    });
+    // rtc-pl031: the devicetree PL031 behind /dev/rtc0 and rtc0/wakealarm
+    // on aarch64, its alarm a GIC SPI.
+    #[cfg(target_arch = "aarch64")]
+    narf_init::register(Stage::Subsys, "rtc-pl031", || {
+        if rtc_pl031::init() {
             InitResult::Ok
         } else {
             InitResult::NotPresent
