@@ -47,11 +47,26 @@
 //! exclusive waiter stays stored but is dequeued until re-arm, which is the
 //! drop-free equivalent of Linux's autoremove wake function. `Readiness` stays
 //! waker-agnostic and only ever calls `wake_by_ref` — never a dropping `wake`.
+//!
+//! # Waiter-owned entries
+//!
+//! A blocking system call waits with a [`WaitNode`] it owns instead of a
+//! keyed registration: Linux's `wait_queue_entry` with
+//! `autoremove_wake_function` (kernel/sched/wait.c, v7.1-rc5). The cell keeps
+//! only list links to it. The wake that selects the node unlinks it under the
+//! cell lock, so later events neither find nor wake a task that is already
+//! runnable, and the owner's [`WaitNode::finish`] then takes no lock at all.
+//! Queuing allocates nothing and clones no waker, and since the node — waker
+//! included — stays the owner's, the wake still drops nothing.
 
 extern crate alloc;
 
 use alloc::collections::{BTreeMap, VecDeque};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use alloc::sync::Arc;
+use core::cell::{Cell, UnsafeCell};
+use core::marker::PhantomPinned;
+use core::pin::Pin;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 
 use crate::sync::IrqSafeSpinLock;
@@ -88,9 +103,317 @@ struct Inner {
     /// IRQ context. Re-arm puts the id back at the tail, matching Linux's
     /// exclusive wait-queue fairness.
     exclusive_order: VecDeque<u64>,
+    /// Waiter-owned entries ([`WaitNode`]), oldest first.
+    nodes: NodeList,
+}
+
+/// The object a [`WaitNode`] waits on. It owns the [`Readiness`] cell, and the
+/// node holds a reference to it for as long as it is queued — the `struct
+/// file` or `struct sock` reference a sleeping Linux task holds over its
+/// `wait_queue_head`.
+pub trait ReadinessOwner: Send + Sync {
+    /// The cell this object's blocking waiters queue on.
+    fn readiness(&self) -> &Readiness;
+}
+
+/// What a [`WaitNode`] waits for. Its owner writes it while the node is off
+/// every list; while the node is queued it is only read, under the cell lock.
+struct Wait {
+    /// Handed to the exclusive-wake callback (a task id in the kernel).
+    id: u64,
+    interest: u32,
+    /// Linux `WQ_FLAG_EXCLUSIVE`.
+    exclusive: bool,
+    waker: Option<Waker>,
+    owner: Option<Arc<dyn ReadinessOwner>>,
+}
+
+/// A wait entry owned by the waiter — Linux `wait_queue_entry` with
+/// `autoremove_wake_function` (kernel/sched/wait.c).
+///
+/// The owner queues it with [`WaitNode::prepare`], sleeps, and calls
+/// [`WaitNode::finish`]. A wake that selects the node takes it off the cell's
+/// list, so `finish` after a wake takes no lock (Linux `finish_wait` with
+/// `list_empty_careful`), and the events that follow the wake do not find the
+/// node again.
+///
+/// The node must not move while it is queued, hence the `Pin` on `prepare`.
+/// It does not have to be resumed to stay sound: a task that is torn down
+/// while parked drops its node, and `Drop` unlinks it. It is `Send` but not
+/// `Sync`: one owner at a time prepares and finishes it.
+pub struct WaitNode {
+    /// On a cell's list. Written under that cell's lock; the owner also reads
+    /// it without the lock.
+    queued: AtomicBool,
+    prev: Cell<*const WaitNode>,
+    next: Cell<*const WaitNode>,
+    wait: UnsafeCell<Wait>,
+    _pinned: PhantomPinned,
+}
+
+// SAFETY: the node has one owner at a time (it is not `Sync`). The raw links
+// are followed only under the lock of the cell the node is queued on, and
+// `wait` holds `Send` values.
+unsafe impl Send for WaitNode {}
+
+impl core::fmt::Debug for WaitNode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("WaitNode")
+            .field("queued", &self.is_queued())
+            .finish()
+    }
+}
+
+impl Default for WaitNode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WaitNode {
+    #[must_use]
+    pub const fn new() -> Self {
+        WaitNode {
+            queued: AtomicBool::new(false),
+            prev: Cell::new(core::ptr::null()),
+            next: Cell::new(core::ptr::null()),
+            wait: UnsafeCell::new(Wait {
+                id: 0,
+                interest: 0,
+                exclusive: false,
+                waker: None,
+                owner: None,
+            }),
+            _pinned: PhantomPinned,
+        }
+    }
+
+    /// Whether the node is on a cell's list. `false` once a wake has taken it
+    /// off, and before it was ever queued. Lock-free (Linux
+    /// `list_empty_careful(&wq_entry->entry)`).
+    #[must_use]
+    pub fn is_queued(&self) -> bool {
+        self.queued.load(Ordering::Acquire)
+    }
+
+    /// Check `owner`'s level and, when none of `interest` is set, queue the
+    /// node at the tail — both under the cell lock, so no event between the
+    /// check and the queuing is lost (Linux `prepare_to_wait` /
+    /// `prepare_to_wait_exclusive` followed by the condition check).
+    ///
+    /// `Ready` carries the set bits and leaves the node off the list. After
+    /// `Pending` the caller sleeps and then calls [`Self::finish`]. `waker`
+    /// is moved in, not cloned; the waker of the previous wait is dropped
+    /// here, in the caller's context. `id` is what an exclusive wake reports
+    /// (see [`Readiness::set_event_with_exclusive_wake`]).
+    #[must_use = "a Pending prepare means the caller must sleep and then finish"]
+    pub fn prepare(
+        self: Pin<&Self>,
+        owner: Arc<dyn ReadinessOwner>,
+        id: u64,
+        interest: u32,
+        exclusive: bool,
+        waker: Waker,
+    ) -> Poll<u32> {
+        let this = self.get_ref();
+        this.finish();
+        let cell: *const Readiness = owner.readiness();
+        // SAFETY: `finish` left the node off every list, and it is not
+        // `Sync`, so nothing else reads or writes `wait`.
+        let stale = unsafe {
+            let wait = &mut *this.wait.get();
+            wait.id = id;
+            wait.interest = interest;
+            wait.exclusive = exclusive;
+            wait.owner = Some(owner);
+            wait.waker.replace(waker)
+        };
+        drop(stale);
+        let ready = {
+            // SAFETY: `owner`, now held by the node, keeps its cell alive.
+            let cell = unsafe { &*cell };
+            let mut g = cell.inner.lock();
+            let ready = g.mask & interest;
+            if ready == 0 {
+                // SAFETY: the node is pinned, and `finish` — which `Drop`
+                // runs too — unlinks it under this lock before it can move or
+                // be freed.
+                unsafe { g.nodes.push_back(this) };
+                cell.waiters_present.fetch_add(1, Ordering::Relaxed);
+                return Poll::Pending;
+            }
+            ready
+        };
+        this.release_owner();
+        Poll::Ready(ready)
+    }
+
+    /// Leave the wait: take the node off the list if no wake has done so, and
+    /// let go of the owner. After a wake that removed the node this takes no
+    /// lock (Linux `finish_wait`).
+    pub fn finish(&self) {
+        if self.queued.load(Ordering::Acquire) {
+            // SAFETY: a queued node's `wait` is only read, here and by wakes.
+            let wait = unsafe { &*self.wait.get() };
+            if let Some(owner) = wait.owner.as_ref() {
+                let cell = owner.readiness();
+                let mut g = cell.inner.lock();
+                // A wake may have taken the node off while this waited for
+                // the lock.
+                if self.queued.load(Ordering::Relaxed) {
+                    // SAFETY: queued, on the cell whose lock is held.
+                    unsafe { g.nodes.remove(self) };
+                    cell.waiters_present.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+        self.release_owner();
+    }
+
+    /// Drop the reference that kept the cell alive. Only off the list.
+    fn release_owner(&self) {
+        // SAFETY: off every list and not `Sync`: nothing else touches `wait`.
+        let owner = unsafe { (*self.wait.get()).owner.take() };
+        drop(owner);
+    }
+}
+
+impl Drop for WaitNode {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// The intrusive list of the [`WaitNode`]s queued on one cell.
+struct NodeList {
+    head: *const WaitNode,
+    tail: *const WaitNode,
+    len: usize,
+}
+
+// SAFETY: the list is read and written only under the cell lock that contains
+// it, and a node on it stays valid until it is unlinked under that lock
+// (`WaitNode::finish`, which the node's `Drop` runs).
+unsafe impl Send for NodeList {}
+
+impl NodeList {
+    const fn new() -> Self {
+        NodeList {
+            head: core::ptr::null(),
+            tail: core::ptr::null(),
+            len: 0,
+        }
+    }
+
+    /// # Safety
+    /// `node` is on no list, and neither moves nor is freed while on this one.
+    unsafe fn push_back(&mut self, node: *const WaitNode) {
+        // SAFETY: `node` is valid per the contract; a listed node is valid
+        // under the cell lock, which the caller holds.
+        unsafe {
+            (*node).prev.set(self.tail);
+            (*node).next.set(core::ptr::null());
+            if self.tail.is_null() {
+                self.head = node;
+            } else {
+                (*self.tail).next.set(node);
+            }
+            self.tail = node;
+            self.len += 1;
+            (*node).queued.store(true, Ordering::Release);
+        }
+    }
+
+    /// Unlink `node` and publish that. The store is the last access: once it
+    /// is visible the owner may reuse or free the node without the lock.
+    ///
+    /// # Safety
+    /// `node` is on this list.
+    unsafe fn remove(&mut self, node: *const WaitNode) {
+        // SAFETY: listed nodes are valid under the cell lock.
+        unsafe {
+            let prev = (*node).prev.get();
+            let next = (*node).next.get();
+            if prev.is_null() {
+                self.head = next;
+            } else {
+                (*prev).next.set(next);
+            }
+            if next.is_null() {
+                self.tail = prev;
+            } else {
+                (*next).prev.set(prev);
+            }
+            (*node).prev.set(core::ptr::null());
+            (*node).next.set(core::ptr::null());
+            self.len -= 1;
+            (*node).queued.store(false, Ordering::Release);
+        }
+    }
 }
 
 impl Inner {
+    /// Wake a queued node and take it off the list — Linux
+    /// `autoremove_wake_function`: wake first, unlink after, so the owner's
+    /// lock-free [`WaitNode::finish`] never frees a node the wake still uses.
+    ///
+    /// # Safety
+    /// `node` is on `self.nodes`.
+    unsafe fn wake_node(&mut self, node: *const WaitNode, wake: impl FnOnce(u64, &Waker)) -> u64 {
+        // SAFETY: a queued node is valid and its `wait` is not written.
+        let id = unsafe {
+            let wait = &*(*node).wait.get();
+            if let Some(waker) = wait.waker.as_ref() {
+                wake(wait.id, waker);
+            }
+            wait.id
+        };
+        // SAFETY: on this list per the contract.
+        unsafe { self.nodes.remove(node) };
+        id
+    }
+
+    /// The oldest queued exclusive node that waits for any of `bits`.
+    fn first_exclusive_node(&self, bits: u32) -> *const WaitNode {
+        let mut cur = self.nodes.head;
+        while !cur.is_null() {
+            // SAFETY: listed nodes are valid under the cell lock.
+            let (next, hit) = unsafe {
+                let wait = &*(*cur).wait.get();
+                (
+                    (*cur).next.get(),
+                    wait.exclusive && wait.interest & bits != 0,
+                )
+            };
+            if hit {
+                return cur;
+            }
+            cur = next;
+        }
+        core::ptr::null()
+    }
+
+    /// Wake and unlink every queued node that waits for any of `bits`: the
+    /// ordinary ones, and with `exclusive` the exclusive ones as well.
+    fn wake_nodes(&mut self, bits: u32, exclusive: bool) {
+        let mut cur = self.nodes.head;
+        while !cur.is_null() {
+            // SAFETY: listed nodes are valid under the cell lock.
+            let (next, hit) = unsafe {
+                let wait = &*(*cur).wait.get();
+                (
+                    (*cur).next.get(),
+                    wait.interest & bits != 0 && (exclusive || !wait.exclusive),
+                )
+            };
+            if hit {
+                // SAFETY: `cur` is on the list.
+                unsafe { self.wake_node(cur, |_, waker| waker.wake_by_ref()) };
+            }
+            cur = next;
+        }
+    }
+
     /// Remove an id from the exclusive FIFO. This runs only from arm/disarm in
     /// task context; the readiness event path never shrinks or reallocates the
     /// FIFO.
@@ -106,11 +429,20 @@ impl Inner {
                 waiter.waker.wake_by_ref();
             }
         }
+        self.wake_nodes(bits, false);
 
         self.wake_exclusive(bits, wake_exclusive)
     }
 
     fn wake_exclusive(&mut self, bits: u32, wake: impl FnOnce(u64, &Waker)) -> Option<u64> {
+        // Waiter-owned entries are blocked system calls. They are served
+        // before the keyed exclusive registrations (`EPOLLEXCLUSIVE`), which
+        // never leave the queue and would otherwise take every event.
+        let node = self.first_exclusive_node(bits);
+        if !node.is_null() {
+            // SAFETY: just found on the list, under the cell lock.
+            return Some(unsafe { self.wake_node(node, wake) });
+        }
         // Rotate non-matching exclusive waiters without exceeding the FIFO's
         // existing length/capacity, so this path cannot allocate in IRQ
         // context. Stale entries are discarded defensively.
@@ -163,6 +495,7 @@ impl Inner {
                 self.exclusive_order.push_back(id);
             }
         }
+        self.wake_nodes(bits, true);
     }
 }
 
@@ -202,6 +535,7 @@ impl Readiness {
                 seq: 0,
                 waiters: BTreeMap::new(),
                 exclusive_order: VecDeque::new(),
+                nodes: NodeList::new(),
             }),
             waiters_present: AtomicUsize::new(0),
         }
@@ -284,8 +618,21 @@ impl Readiness {
         // * Waiters are NOT dropped here. Removing would drop the waker's
         //   `Arc<WakeCell>`, the very IRQ-illegal dealloc we must avoid. An
         //   exclusive waiter is removed only from the u64 FIFO, leaving its
-        //   waker stored until task-context re-arm/disarm.
-        g.wake_waiters(if rising != 0 { new } else { ready_event }, wake_exclusive)
+        //   waker stored until task-context re-arm/disarm. A `WaitNode` is
+        //   unlinked, but it and its waker stay its owner's.
+        let queued = g.nodes.len;
+        let selected = g.wake_waiters(if rising != 0 { new } else { ready_event }, wake_exclusive);
+        self.note_woken(queued, &g);
+        selected
+    }
+
+    /// Count the waiter-owned entries a wake just took off the list out of
+    /// [`Self::has_waiters`].
+    fn note_woken(&self, queued_before: usize, g: &Inner) {
+        let woken = queued_before - g.nodes.len;
+        if woken != 0 {
+            self.waiters_present.fetch_sub(woken, Ordering::Relaxed);
+        }
     }
 
     /// Publish a directed provider event, then relay available work to one
@@ -303,6 +650,7 @@ impl Readiness {
         mut wake: impl FnMut(u64, &Waker),
     ) -> Option<u64> {
         let mut g = self.inner.lock();
+        let queued = g.nodes.len;
         let old = g.mask;
         let new = (old & !clear) | add;
         g.mask = new;
@@ -319,6 +667,7 @@ impl Readiness {
         } else {
             None
         };
+        self.note_woken(queued, &g);
         first.or(second)
     }
 
@@ -335,7 +684,9 @@ impl Readiness {
             return;
         }
         g.seq = g.seq.wrapping_add(1);
+        let queued = g.nodes.len;
         g.wake_all_waiters(new);
+        self.note_woken(queued, &g);
     }
 
     /// The ONLY wait primitive, and the reason the lost-wake race is
@@ -472,7 +823,9 @@ impl Readiness {
         }
         let mut g = self.inner.lock();
         g.seq = g.seq.wrapping_add(1);
+        let queued = g.nodes.len;
         let _ = g.wake_waiters(bits, |_, waker| waker.wake_by_ref());
+        self.note_woken(queued, &g);
     }
 
     /// Remove any waiter registered under `id`. Called when a wait ends for a
@@ -489,7 +842,8 @@ impl Readiness {
     /// Number of currently-registered waiters. Diagnostics/tests only.
     #[must_use]
     pub fn waiter_count(&self) -> usize {
-        self.inner.lock().waiters.len()
+        let g = self.inner.lock();
+        g.waiters.len() + g.nodes.len
     }
 
     /// Whether any waiter is currently registered, WITHOUT taking the cell
@@ -1117,5 +1471,252 @@ mod tests {
         assert_eq!(r.waiter_count(), 0);
         r.set(IN, 0);
         assert_eq!(n.load(Ordering::SeqCst), 0, "disarmed waiter must not fire");
+    }
+
+    const HUP: u32 = 4;
+
+    struct Holder {
+        cell: Readiness,
+    }
+
+    impl ReadinessOwner for Holder {
+        fn readiness(&self) -> &Readiness {
+            &self.cell
+        }
+    }
+
+    fn holder(mask: u32) -> Arc<Holder> {
+        Arc::new(Holder {
+            cell: Readiness::new(mask),
+        })
+    }
+
+    fn node() -> Pin<alloc::boxed::Box<WaitNode>> {
+        alloc::boxed::Box::pin(WaitNode::new())
+    }
+
+    fn counter() -> Arc<AtomicU32> {
+        Arc::new(AtomicU32::new(0))
+    }
+
+    #[test]
+    fn node_wake_unlinks_so_later_events_do_not_wake_again() {
+        let h = holder(0);
+        let wakes = counter();
+        let n = node();
+        assert!(n
+            .as_ref()
+            .prepare(h.clone(), 7, IN, true, counting_waker(&wakes))
+            .is_pending());
+        assert!(n.is_queued());
+        assert!(h.cell.has_waiters());
+        assert_eq!(h.cell.waiter_count(), 1);
+
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), Some(7));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert!(!n.is_queued(), "the wake takes the node off the list");
+        assert!(!h.cell.has_waiters());
+        assert_eq!(h.cell.waiter_count(), 0);
+
+        // More data arrives before the woken task has run: it is runnable
+        // already and must not be woken again.
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), None);
+        h.cell.notify(IN);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn node_finish_after_wake_takes_no_lock() {
+        let h = holder(0);
+        let wakes = counter();
+        let n = node();
+        assert!(n
+            .as_ref()
+            .prepare(h.clone(), 1, IN, true, counting_waker(&wakes))
+            .is_pending());
+        assert_eq!(Arc::strong_count(&h), 2, "a queued node keeps its owner");
+        h.cell.set(IN, 0);
+        assert!(!n.is_queued());
+
+        // With the cell lock held, a `finish` that took it would never return.
+        let held = h.cell.inner.lock();
+        n.finish();
+        drop(held);
+        assert_eq!(Arc::strong_count(&h), 1, "finish lets go of the owner");
+    }
+
+    #[test]
+    fn node_prepare_checks_the_level_under_the_lock() {
+        let h = holder(IN);
+        let wakes = counter();
+        let n = node();
+        assert_eq!(
+            n.as_ref()
+                .prepare(h.clone(), 1, IN, false, counting_waker(&wakes)),
+            Poll::Ready(IN)
+        );
+        assert!(!n.is_queued());
+        assert!(!h.cell.has_waiters());
+        assert_eq!(Arc::strong_count(&h), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn nodes_wake_every_ordinary_and_one_exclusive_in_queue_order() {
+        let h = holder(0);
+        let (a, b, o, keyed) = (counter(), counter(), counter(), counter());
+        let (na, nb, no) = (node(), node(), node());
+        assert!(na
+            .as_ref()
+            .prepare(h.clone(), 1, IN, true, counting_waker(&a))
+            .is_pending());
+        assert!(nb
+            .as_ref()
+            .prepare(h.clone(), 2, IN, true, counting_waker(&b))
+            .is_pending());
+        assert!(no
+            .as_ref()
+            .prepare(h.clone(), 3, IN, false, counting_waker(&o))
+            .is_pending());
+        assert_eq!(h.cell.arm_persistent(9, IN, &counting_waker(&keyed)), 0);
+        assert_eq!(h.cell.waiter_count(), 4);
+
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), Some(1));
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            b.load(Ordering::SeqCst),
+            0,
+            "one exclusive waiter per event"
+        );
+        assert_eq!(o.load(Ordering::SeqCst), 1);
+        assert_eq!(keyed.load(Ordering::SeqCst), 1);
+        assert!(nb.is_queued());
+        assert!(!no.is_queued());
+
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), Some(2));
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(b.load(Ordering::SeqCst), 1);
+        assert_eq!(o.load(Ordering::SeqCst), 1, "a removed node is not woken");
+        assert_eq!(keyed.load(Ordering::SeqCst), 2, "a keyed observer stays");
+
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), None);
+        assert_eq!(h.cell.waiter_count(), 1);
+    }
+
+    #[test]
+    fn node_dropped_while_queued_leaves_the_list() {
+        let h = holder(0);
+        let wakes = counter();
+        {
+            let n = node();
+            assert!(n
+                .as_ref()
+                .prepare(h.clone(), 1, IN, true, counting_waker(&wakes))
+                .is_pending());
+            assert_eq!(h.cell.waiter_count(), 1);
+        }
+        assert_eq!(h.cell.waiter_count(), 0);
+        assert!(!h.cell.has_waiters());
+        assert_eq!(Arc::strong_count(&h), 1);
+        h.cell.set(IN, 0);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn node_finish_before_a_wake_unlinks_from_the_middle() {
+        let h = holder(0);
+        let (a, b, c) = (counter(), counter(), counter());
+        let (na, nb, nc) = (node(), node(), node());
+        for (n, id, wakes) in [(&na, 1, &a), (&nb, 2, &b), (&nc, 3, &c)] {
+            assert!(n
+                .as_ref()
+                .prepare(h.clone(), id, IN, true, counting_waker(wakes))
+                .is_pending());
+        }
+        nb.finish();
+        assert!(!nb.is_queued());
+        assert_eq!(h.cell.waiter_count(), 2);
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), Some(1));
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), Some(3));
+        assert_eq!(h.cell.set_event_with_exclusive_id(IN, 0, IN), None);
+        assert_eq!(b.load(Ordering::SeqCst), 0);
+        assert!(!h.cell.has_waiters());
+    }
+
+    #[test]
+    fn terminal_wake_removes_every_matching_node() {
+        let h = holder(0);
+        let (a, b, w) = (counter(), counter(), counter());
+        let (na, nb, nw) = (node(), node(), node());
+        assert!(na
+            .as_ref()
+            .prepare(h.clone(), 1, IN | HUP, true, counting_waker(&a))
+            .is_pending());
+        assert!(nb
+            .as_ref()
+            .prepare(h.clone(), 2, IN | HUP, true, counting_waker(&b))
+            .is_pending());
+        assert!(nw
+            .as_ref()
+            .prepare(h.clone(), 3, OUT, true, counting_waker(&w))
+            .is_pending());
+        h.cell.set_wake_all(IN | HUP, 0);
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(b.load(Ordering::SeqCst), 1);
+        assert_eq!(w.load(Ordering::SeqCst), 0);
+        assert!(!na.is_queued() && !nb.is_queued());
+        assert!(nw.is_queued());
+        assert_eq!(h.cell.waiter_count(), 1);
+    }
+
+    #[test]
+    fn continuation_relays_to_the_next_exclusive_node() {
+        let h = holder(0);
+        let (a, b) = (counter(), counter());
+        let (na, nb) = (node(), node());
+        assert!(na
+            .as_ref()
+            .prepare(h.clone(), 1, IN, true, counting_waker(&a))
+            .is_pending());
+        assert!(nb
+            .as_ref()
+            .prepare(h.clone(), 2, IN, true, counting_waker(&b))
+            .is_pending());
+        let by_ref = |_: u64, waker: &Waker| waker.wake_by_ref();
+        assert_eq!(
+            h.cell.set_event_with_continuation(IN, 0, IN, 0, by_ref),
+            Some(1)
+        );
+        // The first reader left data behind: it hands the wake on.
+        assert_eq!(
+            h.cell.set_event_with_continuation(0, 0, 0, IN, by_ref),
+            Some(2)
+        );
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(b.load(Ordering::SeqCst), 1);
+        assert!(!h.cell.has_waiters());
+    }
+
+    #[test]
+    fn node_prepared_again_moves_to_the_new_cell() {
+        let (h1, h2) = (holder(0), holder(0));
+        let wakes = counter();
+        let n = node();
+        assert!(n
+            .as_ref()
+            .prepare(h1.clone(), 1, IN, true, counting_waker(&wakes))
+            .is_pending());
+        assert!(n
+            .as_ref()
+            .prepare(h2.clone(), 1, IN, true, counting_waker(&wakes))
+            .is_pending());
+        assert_eq!(h1.cell.waiter_count(), 0);
+        assert!(!h1.cell.has_waiters());
+        assert_eq!(Arc::strong_count(&h1), 1);
+        assert_eq!(h2.cell.waiter_count(), 1);
+        h1.cell.set(IN, 0);
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+        h2.cell.set(IN, 0);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
     }
 }

@@ -304,6 +304,40 @@ direction under the readiness lock and must neither allocate nor drop wakers.
 This prevents available data/space from stranding other exclusive blockers.
 
 ```rust
+pub trait ReadinessOwner: Send + Sync {
+    fn readiness(&self) -> &Readiness;
+}
+pub struct WaitNode; // Send, !Sync, !Unpin
+impl WaitNode {
+    pub const fn new() -> Self;
+    pub fn prepare(self: Pin<&Self>, owner: Arc<dyn ReadinessOwner>, id: u64,
+                   interest: u32, exclusive: bool, waker: Waker) -> Poll<u32>;
+    pub fn is_queued(&self) -> bool;
+    pub fn finish(&self);
+}
+```
+
+`WaitNode` is the entry a blocking system call waits with: Linux's
+`wait_queue_entry` with `autoremove_wake_function` (kernel/sched/wait.c). The
+waiter owns it; the cell holds only intrusive links, oldest first. `prepare`
+checks the level and queues the node under the cell lock, so it has the same
+lost-wake-free contract as the keyed arms. It allocates nothing and moves the
+waker in instead of cloning it. A wake that selects the node — any event for an
+ordinary node, one event for the oldest matching exclusive node, a terminal
+wake for all — wakes it and then unlinks it under the cell lock. Later events
+therefore do not wake a task that is already runnable, `has_waiters` turns
+false with the wake, and `finish` after a wake takes no lock. `finish` before
+a wake unlinks under the lock. Exclusive nodes are served before keyed
+exclusive registrations, which never leave the queue. The exclusive-wake
+callbacks receive the node's `id` and a reference to its waker.
+
+A queued node holds its `ReadinessOwner`, so the cell cannot go away under it.
+The node must not move while queued (`Pin`) and is unlinked by `Drop`: a task
+torn down while parked does not have to be resumed for the list to stay
+sound, provided its node is dropped. The wake drops nothing — node and waker
+stay the waiter's — so it remains legal from IRQ context.
+
+```rust
 pub struct WaitQueue;
 impl WaitQueue {
     pub const fn new() -> Self;
