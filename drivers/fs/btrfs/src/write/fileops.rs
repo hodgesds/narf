@@ -25,7 +25,7 @@ use narf_filesystem::FsError;
 
 use super::{
     align_up, batch_begin, batch_gen, batch_stage_refs, cow_write_file_once, ensure_private_subvol,
-    flush_batch_from, flush_if_full, qgroup_begin_op, qgroup_reserve, qgroup_reserve_meta,
+    flush_batch_from, flush_if_due, qgroup_begin_op, qgroup_reserve, qgroup_reserve_meta,
     with_space_retry, DataRef, DataRefId, Edit, FlushOrigin,
 };
 use crate::btree;
@@ -559,7 +559,7 @@ async fn stage_fill<B: BlockDevice + 'static>(
         }
         .await;
         match staged {
-            Ok(reach) => (batch.is_full() && !vol.commits_held(), reach),
+            Ok(reach) => (batch.must_commit() && !vol.commits_held(), reach),
             Err(err) => {
                 batch.alloc = snapshot;
                 return Err(err);
@@ -618,7 +618,7 @@ pub async fn truncate_file<B: BlockDevice + 'static>(
                 let _hold = vol.hold_commits();
                 with_space_retry(vol, || truncate_once(vol, ino, size, drop_from)).await
             };
-            flush_if_full(vol).await?;
+            flush_if_due(vol).await?;
             r?;
             if next.is_some() {
                 crate::stats::note_step_mark(size);
@@ -900,7 +900,7 @@ pub async fn fallocate_file<B: BlockDevice + 'static>(
                 }
             }
             .await;
-            flush_if_full(vol).await?;
+            flush_if_due(vol).await?;
             let done = step?;
             if !done {
                 super::dealloc_step_done(vol).await?;

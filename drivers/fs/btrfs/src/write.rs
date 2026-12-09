@@ -882,13 +882,14 @@ pub async fn cow_write_file<B: BlockDevice + 'static>(
         }
         with_space_retry(vol, || cow_write_file_once(vol, ino, inode, offset, data)).await
     };
-    flush_if_full(vol).await?;
+    flush_if_due(vol).await?;
     written
 }
 
-/// Commit the open batch if it filled while commits were held
+/// Commit the open batch if it came to need a commit
+/// ([`FsBatch::must_commit`]) while commits were held
 /// ([`crate::volume::VolCore::hold_commits`]).
-pub(crate) async fn flush_if_full<B: BlockDevice + 'static>(
+pub(crate) async fn flush_if_due<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
 ) -> Result<(), FsError> {
     if vol.commits_held() {
@@ -899,7 +900,7 @@ pub(crate) async fn flush_if_full<B: BlockDevice + 'static>(
         .lock()
         .await
         .as_ref()
-        .is_some_and(|batch| batch.is_full());
+        .is_some_and(|batch| batch.must_commit());
     if full {
         flush_batch_from(vol, FlushOrigin::StagingOperation).await?;
     }
@@ -1317,7 +1318,7 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
     edits.push(Edit::Upsert(inode_key, new_inode));
 
     batch_stage_refs(vol, batch, &edits, dropped_data, converted.added, new_data).await?;
-    let full = batch.is_full() && !vol.commits_held();
+    let full = batch.must_commit() && !vol.commits_held();
     drop(guard);
     // Staged: the batch records the extents now, and its allocator has them
     // (carved from it, or withheld from it when it was built).
@@ -1348,23 +1349,26 @@ fn fs_commit_from(out: CowOut, gen: u64, csum_type: u16) -> Result<FsCommit, FsE
 
 // ── Batched transaction ────────────────────────────────────────────
 
-/// How many operations accumulate into one on-disk transaction.
-///
-/// Every operation used to be its own transaction, which meant every single
-/// `create`/`unlink`/`write` paid a full commit: recording its blocks,
-/// then a writeout of the whole extent + csum + root + free-space set. Those
-/// costs are per *transaction*, not per operation, so batching amortises them.
-///
-/// Linux bounds a transaction by time and space pressure, and `fsync` covers
-/// whoever cannot wait. All three exist here ([`spawn_commit_timer`],
-/// [`reserve`], [`BtrfsVolume::sync_to_disk`]), so this is only a
-/// cap on what one commit must process, and a low one is not free: a commit
-/// on a real root takes hundreds of milliseconds and every writer queues behind
-/// it, and at a commit per eight operations a desktop session starting up ran
-/// them back to back, at some thirty write operations a second system-wide.
-pub(crate) const MAX_BATCH_OPS: usize = 512;
-
 /// Operations accumulated into one not-yet-committed transaction.
+///
+/// What ends a transaction is what ends one in Linux
+/// (`fs/btrfs/transaction.c`, `fs/btrfs/disk-io.c::transaction_kthread`,
+/// `fs/btrfs/space-info.c`), and nothing else:
+///
+///  * its age — [`spawn_commit_timer`] commits it once it has been open for
+///    the commit interval (`fs_info->commit_interval`, 30 s unless `commit=`);
+///  * space pressure — an operation whose metadata reservation does not fit
+///    commits it and retries ([`with_space_retry`], Linux `flush_space` with
+///    `COMMIT_TRANS`), and one that borrowed the global reserve commits it
+///    before anything else is accepted (`force_commit`);
+///  * an explicit request — `sync`/`syncfs`, an `fsync` the tree-log cannot
+///    serve, administrative work, unmount.
+///
+/// There is no bound on the number of operations: Linux has none (a
+/// transaction's size is bounded by the space its delayed refs and dirty
+/// metadata may reserve), and the cap this driver had (512 operations) made
+/// a busy desktop commit about once a second, every commit closing the
+/// transaction to all writers while it froze.
 ///
 /// The batch owns the three things that must be shared across its operations
 /// rather than rebuilt per operation:
@@ -1443,10 +1447,9 @@ impl FsBatch {
     }
 
     /// Whether the transaction must commit before it takes another
-    /// operation: it holds [`MAX_BATCH_OPS`], or one of them borrowed the
-    /// global reserve.
-    pub(crate) fn is_full(&self) -> bool {
-        self.ops >= MAX_BATCH_OPS || self.force_commit
+    /// operation: one of its operations borrowed the global reserve.
+    pub(crate) fn must_commit(&self) -> bool {
+        self.force_commit
     }
 
     /// A representative subvolume tree this batch COWs.
@@ -1662,7 +1665,7 @@ async fn alloc_metadata_ahead<B: BlockDevice + 'static>(
 /// uncommitted indefinitely — on Linux they become durable within thirty
 /// seconds with no fsync. Batching made that worse by making transactions
 /// hold more, which is why it arrives with the batching rather than before it.
-const COMMIT_INTERVAL_SECS: u64 = 30;
+pub(crate) const DEFAULT_COMMIT_INTERVAL_SECS: u32 = 30;
 
 /// The interval as a cycle count, overridable by tests.
 ///
@@ -1681,7 +1684,7 @@ const COMMIT_INTERVAL_SECS: u64 = 30;
 static COMMIT_INTERVAL_OVERRIDE: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
-fn commit_interval_cycles() -> u64 {
+fn commit_interval_cycles<B: BlockDevice>(core: &crate::volume::VolCore<B>) -> u64 {
     #[cfg(feature = "kernel-test")]
     {
         let over = COMMIT_INTERVAL_OVERRIDE.load(core::sync::atomic::Ordering::Acquire);
@@ -1689,7 +1692,13 @@ fn commit_interval_cycles() -> u64 {
             return over;
         }
     }
-    narf_time::wall::ns_to_cycles(COMMIT_INTERVAL_SECS * 1_000_000_000)
+    mounted_commit_interval_cycles(core)
+}
+
+/// The filesystem's commit interval (`fs_info->commit_interval`: thirty
+/// seconds, or the `commit=` mount option) as a cycle count.
+fn mounted_commit_interval_cycles<B: BlockDevice>(core: &crate::volume::VolCore<B>) -> u64 {
+    narf_time::wall::ns_to_cycles(u64::from(core.commit_interval_secs()) * 1_000_000_000)
 }
 
 /// Test-only: run the interval check against `cycles` instead of thirty
@@ -1700,7 +1709,7 @@ pub(crate) fn __test_set_commit_interval_cycles(cycles: u64) {
 }
 
 /// Commit the open transaction if it has been open for longer than
-/// [`COMMIT_INTERVAL_SECS`].
+/// the commit interval ([`DEFAULT_COMMIT_INTERVAL_SECS`], or `commit=`).
 ///
 /// This is the body of Linux's `transaction_kthread`, which wakes on
 /// `fs_info->commit_interval`, compares the running transaction's age against
@@ -1721,7 +1730,7 @@ pub(crate) async fn commit_if_stale<B: BlockDevice + 'static>(
             // goes back to sleep when `fs_info->running_transaction` is NULL.
             Some(batch) if batch.ops > 0 => {
                 let age = narf_time::now_cycles().saturating_sub(batch.opened_at);
-                age >= commit_interval_cycles()
+                age >= commit_interval_cycles(vol)
             }
             _ => false,
         }
@@ -1814,23 +1823,46 @@ pub(crate) fn spawn_commit_timer<B: BlockDevice + 'static>(
     // Boxed before `spawn`, as in `spawn_orphan_reaper`.
     narf_scheduler::spawn_with_spec(
         alloc::boxed::Box::pin(async move {
-            let tick = commit_interval_cycles();
+            let second = narf_time::wall::ns_to_cycles(1_000_000_000);
             loop {
-                narf_time::sleep_cycles(tick).await;
                 let Some(core) = weak.upgrade() else {
                     return;
                 };
-                // One timer per filesystem, whichever mounts are open: commit as
-                // the subvolume the running transaction belongs to.
-                if core.is_core_read_only() {
-                    continue; // remounted read-only: nothing may commit
+                // `transaction_kthread`: sleep for the interval, or — with a
+                // transaction open that has not aged out — until it does
+                // (`delay -= secs_to_jiffies(delta - 1)`, capped at the
+                // interval), so no transaction stays open for much longer
+                // than the interval. A timer that only woke every interval
+                // let one opened just after a wake-up live for two.
+                let interval = mounted_commit_interval_cycles(&core);
+                let mut delay = interval;
+                // Remounted read-only: nothing may commit.
+                if !core.is_core_read_only() {
+                    let open = core
+                        .fs_batch()
+                        .lock()
+                        .await
+                        .as_ref()
+                        .filter(|batch| batch.has_ops())
+                        .map(|batch| (batch.tree_id(), batch.opened_at));
+                    if let Some((tree, opened_at)) = open {
+                        let age = narf_time::now_cycles().saturating_sub(opened_at);
+                        if age < commit_interval_cycles(&core) {
+                            delay = interval
+                                .saturating_sub(age)
+                                .saturating_add(second)
+                                .min(interval);
+                        } else {
+                            // One timer per filesystem, whichever mounts
+                            // are open: commit as the subvolume the running
+                            // transaction belongs to.
+                            let view = BtrfsVolume::view_for_tree(&core, tree);
+                            let _ = commit_if_stale(&view).await;
+                        }
+                    }
                 }
-                let tree = match core.fs_batch().lock().await.as_ref() {
-                    Some(batch) => batch.tree_id(),
-                    None => continue,
-                };
-                let view = BtrfsVolume::view_for_tree(&core, tree);
-                let _ = commit_if_stale(&view).await;
+                drop(core);
+                narf_time::sleep_cycles(delay.max(second)).await;
             }
         }),
         background_task_spec(),
@@ -1932,7 +1964,8 @@ async fn batch_stage_refs<B: BlockDevice + 'static>(
     // estimated need fails here with `NoSpace` — before it is staged, so
     // nothing is lost — and the space retry commits accumulated work or grows
     // the filesystem instead. This applies to every write profile: a small
-    // mixed-group fixture can exhaust commit space well before MAX_BATCH_OPS.
+    // mixed-group fixture exhausts commit space within a few hundred
+    // operations.
     //
     // The need is a bound on what the commit of the batch *with this
     // operation in it* allocates for its own edits, doubled, over the global
@@ -2084,7 +2117,8 @@ static META_RESERVE_NEED: core::sync::atomic::AtomicU64 = core::sync::atomic::At
 /// is reported honestly.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum FlushOrigin {
-    /// The operation that filled the batch, still on the stack. It will get
+    /// The operation whose staging made the batch commit (it borrowed the
+    /// global reserve), still on the stack. It will get
     /// the error as its own return value, so it is not among the losses.
     StagingOperation,
     /// Anything else — a sync, a non-batchable transaction, a re-root. Every
@@ -2162,7 +2196,7 @@ async fn commit_batch<B: BlockDevice + 'static>(
             // why the only honest response is to stop accepting writes.
             //
             // The single-operation case does NOT come through here: when the
-            // operation that filled the batch is the one on the stack, it
+            // operation that made the batch commit is the one on the stack, it
             // receives this error as its own return value, which is an
             // accurate report and not a loss. That is the path a quota hard
             // limit takes.
@@ -2507,7 +2541,7 @@ async fn commit_fs_edits_once<B: BlockDevice + 'static>(
         qgroup_reserve_meta(vol, batch, vol.fs_tree_id(), edits.len()).await?;
         batch.op_reclaims = reclaiming;
         batch_stage(vol, batch, edits, dropped_data, new_data).await?;
-        batch.is_full() && !vol.commits_held()
+        batch.must_commit() && !vol.commits_held()
     };
     if full {
         flush_batch_from(vol, FlushOrigin::StagingOperation).await?;
@@ -7008,7 +7042,7 @@ async fn set_inode_attrs_once<B: BlockDevice + 'static>(
             Vec::new(),
         )
         .await?;
-        batch.is_full() && !vol.commits_held()
+        batch.must_commit() && !vol.commits_held()
     };
     if full {
         flush_batch_from(vol, FlushOrigin::StagingOperation).await?;

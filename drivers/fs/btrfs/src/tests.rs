@@ -10088,13 +10088,16 @@ kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_laptop_image);
 
 // ── Batched transactions ───────────────────────────────────────────
 
+/// Creates the batching smokes run between two syncs.
+const BATCHED_CREATES: usize = 512;
+
 /// Many operations batch while metadata pressure may force an early commit.
 ///
 /// This is the property the batch exists for. The superblock generation is
 /// bumped once per *transaction* by `commit_roots`, so counting generations
 /// across a run of operations counts transactions directly. A small fixture
-/// need not fit MAX_BATCH_OPS in one transaction: that is a cap, and space
-/// reclaim may commit earlier. The saving is everything a commit does — the
+/// need not fit every create in one transaction: space reclaim may commit
+/// earlier. The saving is everything a commit does — the
 /// extent-tree fixed point
 /// and the writeout of the extent, csum, root and free-space trees — which is
 /// per transaction and not per operation.
@@ -10124,7 +10127,7 @@ fn smoke_btrfs_batch_commits_many_ops_with_space_reclaim() -> TestResult {
     }
 
     let before = vol.superblock().generation;
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !matches!(
             poll_once(root.create(&format!("batch-{i}.txt"))),
             Some(Ok(_))
@@ -10137,7 +10140,7 @@ fn smoke_btrfs_batch_commits_many_ops_with_space_reclaim() -> TestResult {
         return TestResult::Fail("batched creates failed to sync");
     }
     let after = vol.superblock().generation;
-    if after <= before || after >= before + crate::write::MAX_BATCH_OPS as u64 {
+    if after <= before || after >= before + BATCHED_CREATES as u64 {
         return TestResult::Fail("creates did not amortize commits");
     }
 
@@ -10148,7 +10151,7 @@ fn smoke_btrfs_batch_commits_many_ops_with_space_reclaim() -> TestResult {
         _ => return TestResult::Fail("batched creates did not remount"),
     };
     let names = dir_names(&fresh.root());
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !names.iter().any(|n| n == &format!("batch-{i}.txt")) {
             return TestResult::Fail("a batched create was lost");
         }
@@ -10418,7 +10421,7 @@ fn smoke_btrfs_quota_volume_batches() -> TestResult {
     }
 
     let before = vol.superblock().generation;
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !matches!(poll_once(root.create(&format!("q-{i}.txt"))), Some(Ok(_))) {
             return TestResult::Fail("a batched create on a quota volume failed");
         }
@@ -10427,7 +10430,7 @@ fn smoke_btrfs_quota_volume_batches() -> TestResult {
         return TestResult::Fail("quota batched creates failed to sync");
     }
     let after = vol.superblock().generation;
-    if after <= before || after >= before + crate::write::MAX_BATCH_OPS as u64 {
+    if after <= before || after >= before + BATCHED_CREATES as u64 {
         return TestResult::Fail("quota creates did not amortize commits");
     }
     let snapshot = RamBlockDevice::from_image(512, device.snapshot());
@@ -10436,7 +10439,7 @@ fn smoke_btrfs_quota_volume_batches() -> TestResult {
         _ => return TestResult::Fail("quota batched creates did not remount"),
     };
     let names = dir_names(&fresh.root());
-    for i in 0..crate::write::MAX_BATCH_OPS {
+    for i in 0..BATCHED_CREATES {
         if !names.iter().any(|n| n == &format!("q-{i}.txt")) {
             return TestResult::Fail("a batched create on a quota volume was lost");
         }

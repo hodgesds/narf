@@ -260,8 +260,8 @@ fn node_cache_budget() -> usize {
 /// One, because staging a second buys nothing measurable. Deferring the
 /// superblock was worth having when every operation committed — it was then
 /// the only thing amortising a write and a barrier across more than one
-/// mutation. Now that a transaction carries up to `MAX_BATCH_OPS`
-/// operations, that amortisation has already happened, and the superblock is
+/// mutation. Now that a transaction carries every operation of its commit
+/// interval, that amortisation has already happened, and the superblock is
 /// one write per batch rather than one per operation. Interleaved paired runs
 /// of the write smoke put a depth of 1 at 2.51e9 cycles against 2.49e9 for a
 /// depth of 2 — a 0.7% difference on a host whose run-to-run spread is nearer
@@ -1090,6 +1090,12 @@ impl<B: BlockDevice> VolCore<B> {
         &self.fs_batch
     }
 
+    /// Seconds a transaction may stay open (`fs_info->commit_interval`).
+    pub(crate) fn commit_interval_secs(&self) -> u32 {
+        self.commit_interval_secs
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
     /// Transaction cost counters ([`crate::stats::CommitStats`]).
     pub(crate) fn commit_stats(&self) -> &crate::stats::CommitStats {
         &self.stats
@@ -1467,6 +1473,9 @@ pub struct VolCore<B: BlockDevice> {
     sharing_checked: core::sync::atomic::AtomicBool,
     /// The commit timer (Linux `transaction_kthread`) runs once per core.
     timer_started: core::sync::atomic::AtomicBool,
+    /// Seconds a transaction may stay open before the commit timer commits
+    /// it (Linux `fs_info->commit_interval`): 30, or the `commit=` option.
+    commit_interval_secs: core::sync::atomic::AtomicU32,
     /// A remount to read-only is draining the running transaction: new
     /// operations are refused while the commit it forces still writes.
     frozen: core::sync::atomic::AtomicBool,
@@ -1490,7 +1499,8 @@ pub struct VolCore<B: BlockDevice> {
     /// Commits staged since the superblock last reached disk.
     staged_count: core::sync::atomic::AtomicUsize,
     /// Multi-stage operations in flight ([`VolCore::hold_commits`]): while
-    /// non-zero, a full batch is not committed between their stages.
+    /// non-zero, a batch that must commit ([`crate::write::FsBatch::must_commit`])
+    /// is not committed between their stages.
     commit_holds: core::sync::atomic::AtomicUsize,
     /// Test-only: abort the next commit after its nodes are written but before
     /// the superblock, standing in for a crash at the one instant the COW
@@ -1897,7 +1907,21 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     }
 
     /// Record the data options of the mount that built this volume.
+    ///
+    /// `commit=N` sets the filesystem's commit interval, as
+    /// `btrfs_parse_param` sets `fs_info->commit_interval`: 0 means the
+    /// default, and a mount that does not give the option leaves the
+    /// interval as it is (`btrfs_info_to_ctx` on a remount).
     pub fn set_mount_options(&self, options: crate::mount_opts::MountOptions) {
+        if let Some(secs) = options.commit_secs {
+            let secs = match secs {
+                0 => crate::write::DEFAULT_COMMIT_INTERVAL_SECS,
+                secs => secs,
+            };
+            self.core
+                .commit_interval_secs
+                .store(secs, core::sync::atomic::Ordering::Release);
+        }
         *self.mount_options.lock() = options;
     }
 
@@ -3493,6 +3517,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             staged_gen: core::sync::atomic::AtomicU64::new(superblock.generation),
             dirty_objects: IrqSafeSpinLock::new(BTreeMap::new()),
             timer_started: core::sync::atomic::AtomicBool::new(false),
+            commit_interval_secs: core::sync::atomic::AtomicU32::new(
+                crate::write::DEFAULT_COMMIT_INTERVAL_SECS,
+            ),
             frozen: core::sync::atomic::AtomicBool::new(false),
             devices: IrqSafeSpinLock::new(devices),
             staged_super: IrqSafeSpinLock::new(None),
@@ -3679,7 +3706,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
     /// - it opens again (UNBLOCKED), and this commit's write-out runs while
     ///   new operations join the next transaction (to COMPLETED).
     ///
-    /// A joined caller (an operation that filled the batch) steps out for
+    /// A joined caller (an operation whose batch must commit) steps out for
     /// all of it, as [`Self::exclusive`] does, and joins again only once its
     /// commit is complete: its own join is not what holds the next commit's
     /// close back while this write-out runs.
@@ -4460,9 +4487,9 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
 
     /// Keep a multi-stage operation (truncate's tail zeroing then its size
     /// change, a write's EOF-tail zeroing then the write) in one transaction:
-    /// until the returned guard drops, filling the batch does not commit it,
-    /// so a crash can expose all of the operation or none of it. The caller
-    /// commits a batch left full afterwards (`write::flush_if_full`).
+    /// until the returned guard drops, a batch that comes to need a commit
+    /// is not committed, so a crash can expose all of the operation or none
+    /// of it. The caller commits it afterwards (`write::flush_if_due`).
     pub(crate) fn hold_commits(&self) -> CommitHold<'_> {
         self.commit_holds
             .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
