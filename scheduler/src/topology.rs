@@ -63,12 +63,49 @@
 //! LLC's idle-core flag, on its own cache line. Nothing takes a lock. Every
 //! answer is advisory: the caller re-validates the task and the destination
 //! under the usual queue rules before anything moves.
+//!
+//! # Public use by custom policies
+//!
+//! The topology is part of the scheduler's public extension surface, in the
+//! shape of Linux `sched_ext`: the core calls into the policy through the
+//! [`Scheduler`](crate::policy::Scheduler) trait, and the policy consumes
+//! topology, LLC, and core/CPU context to decide. The built-in policies are
+//! implementations of that public interface, not special cases.
+//!
+//! A policy reaches the topology two ways:
+//!
+//! - Threaded context: [`CpuSchedContext::topology`](crate::policy::CpuSchedContext::topology)
+//!   hands the live topology to the hooks that take a context
+//!   (`on_tick`, `wakeup_preempt`, `wakeup_preemption`), and
+//!   [`Scheduler::select_task_rq`](crate::policy::Scheduler::select_task_rq)
+//!   receives it as a parameter — the placement hook, where LLC and
+//!   core awareness decides. A policy that factors its placement over a
+//!   `&SchedTopology` can unit-test it against a fabricated topology
+//!   ([`SchedTopology::new`] + [`SchedTopology::register`]).
+//! - Global accessor: [`current`] returns the live `&'static`
+//!   topology for the hooks that take no context (`on_install`,
+//!   `on_cpu_attach`/`on_cpu_detach`, `on_cpu_state_change`,
+//!   `on_task_queue_event`) and for any policy background logic — the
+//!   analogue of sched_ext's topology kfuncs.
+//!
+//! Ownership: the core publishes identities at CPU start and the cpufreq
+//! driver publishes the core ranking; a policy must treat the live
+//! topology as read-only. The mutation methods (`register`, `set_nodes`,
+//! `set_core_prio`, `set_itmt_support`, `clear_itmt_support`) are
+//! bring-up, driver, and test entry points — they exist so tests and
+//! models can build a topology of their own, not so a policy can rewrite
+//! the live one. The one exception is the per-LLC idle-core hint
+//! (`test_idle_cores`, `set_idle_cores`, `update_idle_core`): whoever
+//! runs the idle-core search maintains the flag for the LLCs it scans.
 
+use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use crate::affinity::CpuId;
 
-const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
+/// The number of CPUs a topology mask can name: one bit per CPU in a `u64`.
+/// Masks never set bits at or above this bound.
+pub const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 const _: () = assert!(MAX_CPUS <= u64::BITS as usize);
 const UNKNOWN: u64 = u64::MAX;
 
@@ -76,7 +113,7 @@ const UNKNOWN: u64 = u64::MAX;
 /// when no priority decides it: Linux `imbalanced_active_balance`,
 /// `sd->nr_balance_failed > sd->cache_nice_tries + 2`, with the
 /// multi-core level's `cache_nice_tries` of 1.
-pub(crate) const ACTIVE_BALANCE_TRIES: u32 = 3;
+pub const ACTIVE_BALANCE_TRIES: u32 = 3;
 
 #[inline]
 const fn bit(cpu: usize) -> u64 {
@@ -90,6 +127,7 @@ const fn bit(cpu: usize) -> u64 {
 /// Linux `struct sched_domain_shared`: state the CPUs of one LLC share. One
 /// cache line per LLC, so a wake in one LLC does not bounce another's.
 #[repr(align(64))]
+#[derive(Debug)]
 struct LlcShared {
     /// Linux `has_idle_cores`.
     has_idle_cores: AtomicBool,
@@ -97,7 +135,7 @@ struct LlcShared {
 
 /// What a placement decision needs to know about the other CPUs, as the
 /// caller sees them at this instant.
-pub(crate) struct CpuView<'a> {
+pub struct CpuView<'a> {
     /// Linux `available_idle_cpu`: halted in its executor with nothing staged
     /// for it, and schedulable.
     pub idle: &'a dyn Fn(usize) -> bool,
@@ -114,6 +152,14 @@ impl CpuView<'_> {
     #[inline]
     fn sibling_idle(&self, cpu: usize) -> bool {
         !(self.present)(cpu) || (self.idle)(cpu)
+    }
+}
+
+impl fmt::Debug for CpuView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The fields are `&dyn Fn` closures, which have no `Debug` impl;
+        // name the view without invoking them.
+        f.debug_struct("CpuView").finish_non_exhaustive()
     }
 }
 
@@ -141,9 +187,11 @@ impl Found {
     }
 }
 
-/// Where the busy CPU's tick sends its running task.
+/// Where the busy CPU's tick sends its running task: the `dst` of an
+/// [`SchedTopology::active_balance_target`] decision.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ActivePush {
+pub struct ActivePush {
+    /// The CPU the task should move to.
     pub dst: usize,
     /// Linux `asym_active_balance`: move at once. Otherwise the move waits
     /// for [`ACTIVE_BALANCE_TRIES`] failed passes
@@ -152,7 +200,13 @@ pub(crate) struct ActivePush {
 }
 
 /// See the module documentation.
-pub(crate) struct SchedTopology {
+///
+/// The live topology is one `&'static` instance ([`current`]); a policy
+/// under test builds its own with [`SchedTopology::new`] and publishes
+/// identities with [`SchedTopology::register`]. All reads are relaxed
+/// atomic loads; nothing here takes a lock.
+#[derive(Debug)]
+pub struct SchedTopology {
     core_id: [AtomicU64; MAX_CPUS],
     llc_id: [AtomicU64; MAX_CPUS],
     /// Linux `cpu_smt_mask(cpu)`. Zero until the CPU registers; read through
@@ -177,9 +231,11 @@ pub(crate) struct SchedTopology {
 
 static TOPOLOGY: SchedTopology = SchedTopology::new();
 
-/// The running system's topology.
+/// The running system's topology: the `&'static` instance the core
+/// publishes at CPU start. Reads are relaxed atomic loads; a policy
+/// treats it as read-only (see the module documentation).
 #[inline]
-pub(crate) fn current() -> &'static SchedTopology {
+pub fn current() -> &'static SchedTopology {
     &TOPOLOGY
 }
 
@@ -226,7 +282,10 @@ fn link(
 }
 
 impl SchedTopology {
-    pub(crate) const fn new() -> Self {
+    /// An empty topology: no CPU registered, no ranking, no idle-core
+    /// hint. The live instance is [`current`]; this constructor is for
+    /// tests and models, which publish identities with [`Self::register`].
+    pub const fn new() -> Self {
         Self {
             core_id: [const { AtomicU64::new(UNKNOWN) }; MAX_CPUS],
             llc_id: [const { AtomicU64::new(UNKNOWN) }; MAX_CPUS],
@@ -247,7 +306,11 @@ impl SchedTopology {
 
     /// Publish `cpu`'s core and LLC identities. An identity of `None` leaves
     /// the CPU the only thread of its core, or its LLC unknown.
-    pub(crate) fn register(&self, cpu: usize, core: Option<u64>, llc: Option<u64>) {
+    ///
+    /// Bring-up and test entry point: the core calls this for the live
+    /// topology when a CPU starts. A policy must never register on
+    /// [`current`] — the live topology is read-only for policies.
+    pub fn register(&self, cpu: usize, core: Option<u64>, llc: Option<u64>) {
         if cpu >= MAX_CPUS {
             return;
         }
@@ -258,7 +321,10 @@ impl SchedTopology {
     }
 
     /// Rebuild every CPU's NUMA node span from `node_of`.
-    pub(crate) fn set_nodes(&self, node_of: impl Fn(usize) -> Option<u32>) {
+    ///
+    /// Bring-up and test entry point, as [`Self::register`]: the core
+    /// rebuilds the live spans when a CPU starts; policies read them.
+    pub fn set_nodes(&self, node_of: impl Fn(usize) -> Option<u32>) {
         let mut nodes = [None; MAX_CPUS];
         for (cpu, node) in nodes.iter_mut().enumerate() {
             *node = node_of(cpu);
@@ -278,7 +344,7 @@ impl SchedTopology {
 
     /// Linux `cpu_smt_mask(cpu)`; always contains `cpu`.
     #[inline]
-    pub(crate) fn smt_mask(&self, cpu: usize) -> u64 {
+    pub fn smt_mask(&self, cpu: usize) -> u64 {
         self.smt
             .get(cpu)
             .map_or(0, |mask| mask.load(Ordering::Relaxed))
@@ -287,7 +353,7 @@ impl SchedTopology {
 
     /// The CPUs sharing `cpu`'s last-level cache; zero when it is unknown.
     #[inline]
-    pub(crate) fn llc_span(&self, cpu: usize) -> u64 {
+    pub fn llc_span(&self, cpu: usize) -> u64 {
         self.llc
             .get(cpu)
             .map_or(0, |mask| mask.load(Ordering::Relaxed))
@@ -295,7 +361,7 @@ impl SchedTopology {
 
     /// The CPUs of `cpu`'s NUMA node; zero when it is unknown.
     #[inline]
-    pub(crate) fn node_span(&self, cpu: usize) -> u64 {
+    pub fn node_span(&self, cpu: usize) -> u64 {
         self.node
             .get(cpu)
             .map_or(0, |mask| mask.load(Ordering::Relaxed))
@@ -304,7 +370,7 @@ impl SchedTopology {
     /// The CPUs one multi-core balance pass spreads over (Linux: the span of
     /// the MC domain): the LLC, else the node, else every CPU.
     #[inline]
-    pub(crate) fn balance_span(&self, cpu: usize) -> u64 {
+    pub fn balance_span(&self, cpu: usize) -> u64 {
         match (self.llc_span(cpu), self.node_span(cpu)) {
             (0, 0) => u64::MAX,
             (0, node) => node,
@@ -316,7 +382,7 @@ impl SchedTopology {
     /// on the levels up to the package; the scheduler knows the node, which
     /// is the package on the parts that report a ranking.
     #[inline]
-    pub(crate) fn asym_span(&self, cpu: usize) -> u64 {
+    pub fn asym_span(&self, cpu: usize) -> u64 {
         match self.node_span(cpu) {
             0 => u64::MAX,
             node => node,
@@ -325,7 +391,7 @@ impl SchedTopology {
 
     /// Linux `sched_smt_active()`.
     #[inline]
-    pub(crate) fn smt_active(&self) -> bool {
+    pub fn smt_active(&self) -> bool {
         self.smt_present.load(Ordering::Relaxed)
     }
 
@@ -339,15 +405,19 @@ impl SchedTopology {
 
     /// Linux `test_idle_cores(cpu)`.
     #[inline]
-    pub(crate) fn test_idle_cores(&self, cpu: usize) -> bool {
+    pub fn test_idle_cores(&self, cpu: usize) -> bool {
         self.llc_shared(cpu)
             .is_some_and(|shared| shared.has_idle_cores.load(Ordering::Relaxed))
     }
 
     /// Linux `set_idle_cores(cpu, val)`. Writes only on a change, so a
     /// steady state leaves the LLC's line shared.
+    ///
+    /// Maintained by whoever runs the idle-core search: the core maintains
+    /// it when its own search runs; a policy running its own LLC scan
+    /// owns the flag for the LLCs it scans.
     #[inline]
-    pub(crate) fn set_idle_cores(&self, cpu: usize, val: bool) {
+    pub fn set_idle_cores(&self, cpu: usize, val: bool) {
         if let Some(shared) = self.llc_shared(cpu) {
             if shared.has_idle_cores.load(Ordering::Relaxed) != val {
                 shared.has_idle_cores.store(val, Ordering::Relaxed);
@@ -358,7 +428,7 @@ impl SchedTopology {
     /// Linux `is_core_idle(cpu)`: every SMT sibling of `cpu`, other than
     /// `cpu` itself, is idle.
     #[inline]
-    pub(crate) fn is_core_idle(&self, cpu: usize, sibling_idle: &dyn Fn(usize) -> bool) -> bool {
+    pub fn is_core_idle(&self, cpu: usize, sibling_idle: &dyn Fn(usize) -> bool) -> bool {
         let mut siblings = self.smt_mask(cpu) & !bit(cpu);
         while siblings != 0 {
             let sibling = siblings.trailing_zeros() as usize;
@@ -373,7 +443,7 @@ impl SchedTopology {
     /// Linux `__update_idle_core(rq)`: `cpu` is going idle. If every sibling
     /// already is, the LLC has an idle core. One shared load when the flag
     /// is already set.
-    pub(crate) fn update_idle_core(&self, cpu: usize, sibling_idle: &dyn Fn(usize) -> bool) {
+    pub fn update_idle_core(&self, cpu: usize, sibling_idle: &dyn Fn(usize) -> bool) {
         if !self.smt_active() || self.test_idle_cores(cpu) {
             return;
         }
@@ -486,7 +556,7 @@ impl SchedTopology {
     ///
     /// `None` keeps the wakee on `prev_cpu`. An offline CPU counts as an idle
     /// sibling and is never returned.
-    pub(crate) fn select_idle_sibling(
+    pub fn select_idle_sibling(
         &self,
         prev_cpu: CpuId,
         waker_cpu: CpuId,
@@ -561,7 +631,12 @@ impl SchedTopology {
     // ── Core priorities (ITMT, AMD preferred core) ───────────────────────
 
     /// Linux `sched_set_itmt_core_prio(prio, cpu)`.
-    pub(crate) fn set_core_prio(&self, prio: i32, cpu: usize) {
+    ///
+    /// Driver and test entry point: the cpufreq driver sets the live
+    /// ranking through [`sched_set_itmt_core_prio`]; a policy must never
+    /// rewrite the live ranking. Tests set a fabricated topology's
+    /// ranking with this method directly.
+    pub fn set_core_prio(&self, prio: i32, cpu: usize) {
         if let Some(slot) = self.priority.get(cpu) {
             slot.store(prio, Ordering::Relaxed);
         }
@@ -569,7 +644,7 @@ impl SchedTopology {
 
     /// Linux `arch_asym_cpu_priority(cpu)`.
     #[inline]
-    pub(crate) fn core_prio(&self, cpu: usize) -> i32 {
+    pub fn core_prio(&self, cpu: usize) -> i32 {
         self.priority
             .get(cpu)
             .map_or(0, |slot| slot.load(Ordering::Relaxed))
@@ -577,20 +652,24 @@ impl SchedTopology {
 
     /// Linux `sched_asym_prefer(a, b)`.
     #[inline]
-    pub(crate) fn asym_prefer(&self, a: usize, b: usize) -> bool {
+    pub fn asym_prefer(&self, a: usize, b: usize) -> bool {
         self.core_prio(a) > self.core_prio(b)
     }
 
     /// Linux `sched_set_itmt_support()`: the platform ranks its cores, so
     /// the scheduler packs onto the preferred ones.
-    pub(crate) fn set_itmt_support(&self) {
+    ///
+    /// Driver and test entry point, as [`Self::set_core_prio`].
+    pub fn set_itmt_support(&self) {
         if !self.itmt_capable.swap(true, Ordering::AcqRel) {
             self.itmt_enabled.store(true, Ordering::Release);
         }
     }
 
     /// Linux `sched_clear_itmt_support()`.
-    pub(crate) fn clear_itmt_support(&self) {
+    ///
+    /// Driver and test entry point, as [`Self::set_core_prio`].
+    pub fn clear_itmt_support(&self) {
         if self.itmt_capable.swap(false, Ordering::AcqRel) {
             self.itmt_enabled.store(false, Ordering::Release);
         }
@@ -599,7 +678,7 @@ impl SchedTopology {
     /// Whether priorities steer balancing (Linux: the multi-core levels have
     /// `SD_ASYM_PACKING`).
     #[inline]
-    pub(crate) fn asym_packing(&self) -> bool {
+    pub fn asym_packing(&self) -> bool {
         self.itmt_enabled.load(Ordering::Relaxed)
     }
 
@@ -620,7 +699,7 @@ impl SchedTopology {
     /// among the idle cores of `victim`'s span the most preferred, which is
     /// where asym packing would move the task next. `None` when no candidate
     /// is ready.
-    pub(crate) fn idle_pull_target(
+    pub fn idle_pull_target(
         &self,
         victim: usize,
         candidates: u64,
@@ -685,7 +764,7 @@ impl SchedTopology {
     ///
     /// `None` leaves the task where it is: siblings stay paired when every
     /// core is busy.
-    pub(crate) fn active_balance_target(
+    pub fn active_balance_target(
         &self,
         src: usize,
         candidates: u64,
@@ -777,7 +856,7 @@ impl SchedTopology {
     /// (`sched_balance_find_dst_group`, `group_has_spare`), which at the
     /// multi-core level is a fully idle core before a half-busy one.
     #[inline]
-    pub(crate) fn shares_loaded_core(&self, cpu: usize, loaded: &dyn Fn(usize) -> bool) -> bool {
+    pub fn shares_loaded_core(&self, cpu: usize, loaded: &dyn Fn(usize) -> bool) -> bool {
         self.smt_active() && !self.is_core_idle(cpu, &|sibling| !loaded(sibling))
     }
 
@@ -1185,5 +1264,135 @@ mod tests {
     kernel_test_in!(
         "scheduler/topology",
         smoke_sched_placement_respects_affinity
+    );
+
+    /// Public-surface placement proof: a policy that only ever names the
+    /// scheduler's public API (`crate::SchedTopology`, `crate::CpuView`,
+    /// `crate::ActivePush`, `crate::MAX_CPUS`) can still decide
+    /// topology-, LLC-, and core/CPU-aware placement — prefer a fully idle
+    /// core in the same LLC, then the most preferred idle core by asym
+    /// rank. Every scheduler type this smoke names comes through the
+    /// public re-exports; it never touches `super::` (crate-internal)
+    /// paths, so it pins the public shape an out-of-crate policy sees.
+    /// The out-of-crate proof itself is `scheduler/policy-example`, a
+    /// separate crate that places wakees through this same surface.
+    fn smoke_sched_public_topology_guides_placement() -> TestResult {
+        use crate::affinity::CpuId;
+        use crate::{ActivePush, CpuView, SchedTopology, MAX_CPUS};
+
+        // Two LLCs, two cores each, SMT pairs (0,1) (2,3) on LLC 0 and
+        // (4,5) (6,7) on LLC 1; one NUMA node. Core 3 is the most
+        // preferred, core 0 the least.
+        static TOPOLOGY: SchedTopology = SchedTopology::new();
+        const RANKING: [i32; 4] = [166, 176, 171, 186];
+        for cpu in 0..8usize {
+            TOPOLOGY.register(cpu, Some(cpu as u64 / 2), Some(cpu as u64 / 4));
+        }
+        TOPOLOGY.set_nodes(|cpu| (cpu < 8).then_some(0));
+        for cpu in 0..8usize {
+            TOPOLOGY.set_core_prio(RANKING[cpu / 2], cpu);
+        }
+        TOPOLOGY.set_itmt_support();
+
+        // ── Topology: spans ──
+        if TOPOLOGY.smt_mask(0) != 0b11 {
+            return TestResult::Fail("smt_mask(0) is not its SMT pair");
+        }
+        if TOPOLOGY.llc_span(0) != 0b1111 || TOPOLOGY.llc_span(4) != 0b1111_0000 {
+            return TestResult::Fail("llc_span does not name the LLC's CPUs");
+        }
+        if TOPOLOGY.node_span(0) != 0xff || TOPOLOGY.balance_span(0) != 0b1111 {
+            return TestResult::Fail("node/balance spans are wrong for a two-LLC node");
+        }
+        if !TOPOLOGY.smt_active() || TOPOLOGY.smt_mask(MAX_CPUS) != 0 {
+            return TestResult::Fail("smt_active or the MAX_CPUS boundary is wrong");
+        }
+
+        // ── Core/CPU: idle queries and asym ranking ──
+        if !TOPOLOGY.is_core_idle(2, &|_| true) || TOPOLOGY.is_core_idle(2, &|c| c != 3) {
+            return TestResult::Fail("is_core_idle misjudged a core's siblings");
+        }
+        if TOPOLOGY.core_prio(4) != 171 || !TOPOLOGY.asym_prefer(6, 4) || !TOPOLOGY.asym_packing() {
+            return TestResult::Fail("core_prio / asym_prefer / asym_packing are wrong");
+        }
+        if !TOPOLOGY.shares_loaded_core(2, &|c| c == 3)
+            || TOPOLOGY.shares_loaded_core(4, &|c| c == 3)
+        {
+            return TestResult::Fail("shares_loaded_core misjudged a half-busy core");
+        }
+
+        let online = |cpu: CpuId| cpu.0 < 8;
+        let allow_all = |_cpu: CpuId| true;
+
+        // ── LLC-aware wake: a fully idle core in the same LLC beats an
+        // idle core in the other LLC. CPUs 0-1 busy, 2-3 idle (core 1),
+        // 6 idle (core 3, other LLC).
+        let busy = 0b0000_0011u64;
+        let sibling_idle = |cpu: usize| busy & (1 << cpu) == 0;
+        for cpu in 0..8usize {
+            if busy & (1 << cpu) == 0 {
+                TOPOLOGY.update_idle_core(cpu, &sibling_idle);
+            }
+        }
+        if !TOPOLOGY.test_idle_cores(0) {
+            return TestResult::Fail("an idle core did not raise its LLC's hint");
+        }
+        let idle = |cpu: CpuId| busy & (1 << cpu.0) == 0;
+        match TOPOLOGY.select_idle_sibling(CpuId(0), CpuId(0), &online, &idle, &allow_all) {
+            Some(t) if t.0 == 2 => {}
+            _ => return TestResult::Fail("wake left its LLC for an idle core elsewhere"),
+        }
+
+        // A scan that finds no idle core in the LLC clears the hint and
+        // falls through to the node: CPUs 0-3 busy, only 4 and 6 idle.
+        TOPOLOGY.set_idle_cores(0, true);
+        let busy = 0b1011_1111u64;
+        let idle = |cpu: CpuId| busy & (1 << cpu.0) == 0;
+        match TOPOLOGY.select_idle_sibling(CpuId(0), CpuId(0), &online, &idle, &allow_all) {
+            Some(t) if t.0 == 4 => {}
+            _ => return TestResult::Fail("wake did not fall through to the node's idle thread"),
+        }
+        if TOPOLOGY.test_idle_cores(0) {
+            return TestResult::Fail("a scan with no idle core left the LLC hint set");
+        }
+
+        // ── Asym pull: among idle cores the most preferred wins, not the
+        // first scanned. CPUs 4-7 idle (cores 2 and 3), 0-1 running.
+        let idle = |cpu: usize| (4..8).contains(&cpu);
+        let running = |cpu: usize| cpu < 2;
+        let present = |cpu: usize| cpu < 8;
+        let view = CpuView {
+            idle: &idle,
+            running: &running,
+            present: &present,
+        };
+        match TOPOLOGY.idle_pull_target(0, 0b1111_0000, &idle, &view) {
+            Some(6) => {}
+            _ => return TestResult::Fail("pull did not pick the most preferred idle core"),
+        }
+
+        // ── Asym active balance: a task alone on a busy core whose sibling
+        // also runs moves to the fully idle core in its LLC, immediately.
+        let busy = 0b0000_0011u64;
+        let idle = |cpu: usize| busy & (1 << cpu) == 0;
+        let running = |cpu: usize| busy & (1 << cpu) != 0;
+        let present = |cpu: usize| cpu < 8;
+        let view = CpuView {
+            idle: &idle,
+            running: &running,
+            present: &present,
+        };
+        match TOPOLOGY.active_balance_target(0, 0xff, &view) {
+            Some(ActivePush {
+                dst: 2,
+                immediate: true,
+            }) => {}
+            _ => return TestResult::Fail("active balance missed the idle core in the LLC"),
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/topology",
+        smoke_sched_public_topology_guides_placement
     );
 }

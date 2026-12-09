@@ -166,7 +166,10 @@ pub use steal::{
     current_steal_strategy_name, install_steal_strategy, set_default_steal_policy, LlcAwareSteal,
     NumaAwareSteal, Pick2Steal, RandomSteal, Steal, StealError, StealStrategy,
 };
-pub use topology::{sched_clear_itmt_support, sched_set_itmt_core_prio, sched_set_itmt_support};
+pub use topology::{
+    current, sched_clear_itmt_support, sched_set_itmt_core_prio, sched_set_itmt_support,
+    ActivePush, CpuView, SchedTopology, ACTIVE_BALANCE_TRIES, MAX_CPUS,
+};
 pub use user_policy::{
     alloc_user_task_id, inherit_user_scheduling, release_user_scheduling, set_user_scheduling,
     user_scheduling, user_task_cputime, yield_user_scheduling, UserPolicy, UserScheduling,
@@ -2547,6 +2550,7 @@ pub(crate) fn wake_preempt_policy_decision(
     let dispatch_vruntime = snap.vruntime.load(Ordering::Relaxed);
     let ctx = policy::CpuSchedContext {
         cpu: CpuId(cpu as u32),
+        topology: topology::current(),
         vfloor: vfloor(cpu),
         elapsed,
         quantum_unit: policy::active_quantum_unit(),
@@ -3050,6 +3054,7 @@ pub(crate) fn scheduler_on_tick(current_id: u64, elapsed: u64) {
     let dispatch_vruntime = snap.vruntime.load(Ordering::Relaxed);
     let ctx = policy::CpuSchedContext {
         cpu: CpuId(cpu as u32),
+        topology: topology::current(),
         vfloor: vfloor(cpu),
         elapsed,
         quantum_unit: policy::active_quantum_unit(),
@@ -7931,12 +7936,30 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     let home_id = crate::affinity::CpuId(home);
     let waker = crate::affinity::CpuId(me as u32);
     let target = policy::try_with_scheduler(home_id, |scheduler| {
-        scheduler.and_then(|s| s.select_task_rq(home_id, waker, &is_online, &is_idle, &allowed))
+        scheduler.and_then(|s| {
+            s.select_task_rq(
+                home_id,
+                waker,
+                &is_online,
+                &is_idle,
+                &allowed,
+                topology::current(),
+            )
+        })
     })
     .flatten()
     .or_else(|| {
         (not_rescheduling || running_other)
-            .then(|| policy::select_idle_sibling(home_id, waker, &is_online, &is_idle, &allowed))
+            .then(|| {
+                policy::select_idle_sibling(
+                    home_id,
+                    waker,
+                    &is_online,
+                    &is_idle,
+                    &allowed,
+                    topology::current(),
+                )
+            })
             .flatten()
     });
     let Some(t) = target.filter(|t| t.0 != home && allowed(*t)) else {

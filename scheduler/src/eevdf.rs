@@ -30,6 +30,7 @@ use crate::affinity::CpuId;
 use crate::budget::BudgetEligibility;
 use crate::policy::{CpuSchedContext, RunQueue, SchedRow, Scheduler, TaskHandle, WakePreemption};
 use crate::priority::SchedClass;
+use crate::SchedTopology;
 use crate::EEVDF_BASE_SLICE;
 
 /// EEVDF-lite policy. Zero-sized: all state is core-owned.
@@ -268,9 +269,12 @@ impl Scheduler for EevdfScheduler {
         is_online: &dyn Fn(CpuId) -> bool,
         is_idle: &dyn Fn(CpuId) -> bool,
         allowed: &dyn Fn(CpuId) -> bool,
+        topology: &SchedTopology,
     ) -> Option<CpuId> {
         // Shared with the Class policy — see `policy::select_idle_sibling`.
-        crate::policy::select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
+        crate::policy::select_idle_sibling(
+            prev_cpu, waker_cpu, is_online, is_idle, allowed, topology,
+        )
     }
 
     fn wakeup_preempt(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) -> bool {

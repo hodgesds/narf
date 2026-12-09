@@ -1107,6 +1107,78 @@ levels up to the package carry `SD_ASYM_PACKING`), and with SMT a CPU's
 priority counts only while the rest of its core is idle
 (`sched_use_asym_prio`).
 
+**Extensibility by default (sched_ext posture).** The scheduler is
+extensible by default, in the shape of Linux `sched_ext`: a
+well-defined scheduler-ops interface (the [`Scheduler`] trait), the
+core calls into the policy, the policy gets the context it needs to
+decide (task state, CPU, and the topology / LLC / core-CPU context
+below), and the default scheduler is one implementation among many
+rather than special-cased. A third-party scheduler is written entirely
+against the public surface — `narf_scheduler`'s re-exports plus the
+[`Scheduler`] trait — without touching scheduler internals. The
+out-of-tree proof is `scheduler/policy-example`, a separate crate that
+implements a policy (including topology-aware placement) using only
+that surface; if a change leaks an internal type into the policy
+surface, that crate stops compiling.
+
+**Public topology API for custom policies
+(`scheduler/src/topology.rs`).** The placement view is public:
+[`SchedTopology`] (a `&'static` instance via [`current`], all atomics,
+no lock, no allocation) with the query surface a policy decides from —
+topology spans (`smt_mask`, `llc_span`, `node_span`, `balance_span`,
+`asym_span`, `smt_active`), LLC awareness (`llc_span`, the per-LLC
+idle-core hint `test_idle_cores` / `set_idle_cores` /
+`update_idle_core`, and the LLC-aware placement helpers
+`select_idle_sibling`, `idle_pull_target`, `active_balance_target`),
+and core/CPU awareness (`smt_mask`, per-CPU core priority
+`core_prio` / `asym_prefer` / `asym_packing`, idle-core queries
+`is_core_idle`, `shares_loaded_core`). A policy reaches it two ways,
+mirroring sched_ext's ops-plus-kfuncs split:
+
+- *Threaded context:* [`CpuSchedContext::topology`] hands the live
+  topology to the hooks that take a context (`on_tick`,
+  `wakeup_preempt`, `wakeup_preemption`), and
+  [`Scheduler::select_task_rq`] receives it as a parameter — the
+  placement hook, where LLC and core awareness decides. A policy that
+  factors its placement over a `&SchedTopology` can unit-test it
+  against a fabricated topology (`SchedTopology::new` + `register`).
+  `pick_next` takes no topology: it chooses among tasks already queued
+  on one CPU.
+- *Global accessor:* [`current`] returns the live topology for the
+  hooks that take no context (`on_install`, `on_cpu_attach` /
+  `on_cpu_detach`, `on_cpu_state_change`, `on_task_queue_event`) and
+  for policy background logic.
+
+Ownership: the core publishes identities at CPU start and the cpufreq
+driver publishes the core ranking; a policy must treat the live
+topology as read-only. The mutation methods (`register`, `set_nodes`,
+`set_core_prio`, `set_itmt_support`, `clear_itmt_support`) are
+bring-up, driver, and test entry points — they exist so tests and
+models can build a topology of their own, not so a policy can rewrite
+the live one. The one exception is the per-LLC idle-core hint:
+whoever runs the idle-core search maintains the flag for the LLCs it
+scans.
+
+**Lifecycle-hook gaps (known, not fixed here).** The hooks give a
+custom policy everything it needs to decide *except* topology-change
+notification:
+
+- `on_cpu_attach(cpu)` fires at publish time for every CPU slot,
+  including CPUs that have not started yet and therefore have not
+  registered their topology (registration happens at executor entry).
+  A policy must not snapshot topology at attach; read it lazily at
+  decision time through the threaded context or [`current`].
+- Topology registration emits no `on_cpu_state_change` event, so a
+  policy cannot learn "CPU X's topology just published" except by
+  reading [`current`] at decision time.
+- `on_install` takes no arguments; the live topology may still be
+  empty at install (the boot default installs before APs start).
+- `on_task_queue_event` carries the full `TaskMeta` snapshot — no gap.
+- `select_task_rq`'s signature change is a *loud* break, not a silent
+  one: an out-of-tree policy that overrides it fails to compile until
+  it accepts the new `topology` parameter. In-tree overriders (Class,
+  EEVDF) and the core call site were updated with it.
+
 ### 3.3 Affinity and placement
 
 ```rust

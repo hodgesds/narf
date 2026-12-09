@@ -286,13 +286,21 @@ fn smoke_idle_poll_wake_affine_idle_waker() -> TestResult {
         &is_online,
         &only_waker,
         &allowed,
+        crate::topology::current(),
     ) != Some(CpuId(waker))
     {
         return TestResult::Fail("an idle same-LLC waker did not take the wake");
     }
     let nobody = |_: CpuId| false;
-    if crate::policy::select_idle_sibling(CpuId(prev), CpuId(waker), &is_online, &nobody, &allowed)
-        .is_some()
+    if crate::policy::select_idle_sibling(
+        CpuId(prev),
+        CpuId(waker),
+        &is_online,
+        &nobody,
+        &allowed,
+        crate::topology::current(),
+    )
+    .is_some()
     {
         return TestResult::Fail("a busy waker took the wake with no idle CPU");
     }
@@ -305,6 +313,7 @@ fn smoke_idle_poll_wake_affine_idle_waker() -> TestResult {
             &is_online,
             &only_far,
             &allowed,
+            crate::topology::current(),
         );
         // The far waker may still be chosen by the outer (any idle CPU) scan,
         // but never through the wake-affine shortcut ahead of a same-LLC idle
@@ -316,6 +325,7 @@ fn smoke_idle_poll_wake_affine_idle_waker() -> TestResult {
             &is_online,
             &sibling_or_far,
             &allowed,
+            crate::topology::current(),
         );
         if picked_with_sibling != Some(CpuId(waker)) || picked.is_none() {
             return TestResult::Fail("a waker in another LLC pre-empted an idle same-LLC CPU");

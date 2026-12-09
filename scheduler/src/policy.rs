@@ -38,6 +38,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::affinity::{Affinity, CpuId};
 use crate::budget::{BudgetAccount, BudgetEligibility, BudgetView, ResourceBudget};
 use crate::priority::{Priority, SchedClass, WorkKind};
+use crate::topology::SchedTopology;
 use crate::TaskId;
 
 mod blocking;
@@ -240,12 +241,20 @@ pub enum WakePreemption {
 /// the core from cached per-CPU state (the dispatch-time [`CurrentTask`] snapshot
 /// plus the CPU's virtual-time floor) — a `Copy` view, never a heap allocation
 /// and never rebuilt from the task slot. Bundling these means a policy reads
-/// `ctx.vfloor` / `ctx.current` directly instead of calling back into the core,
+/// `ctx.vfloor` / `ctx.current` / `ctx.topology` directly instead of calling back into the core,
 /// and new per-CPU scheduling state can be added here without changing every
 /// hook signature.
 #[derive(Copy, Clone, Debug)]
 pub struct CpuSchedContext {
     pub cpu: CpuId,
+    /// The live CPU topology ([`crate::topology::current`]): SMT/LLC/NUMA
+    /// spans, core priorities, and the placement helpers. The core fills
+    /// this in when it assembles the context, so a policy reads topology
+    /// from the context it is handed instead of reaching for the global —
+    /// the sched_ext shape, where the core passes the policy its context.
+    /// Read-only for policies; registration and ranking stay with the
+    /// core and the cpufreq driver (see `crate::topology`).
+    pub topology: &'static SchedTopology,
     /// This CPU's EEVDF virtual-time floor (see
     /// `specification/scheduling-policies.md` §4).
     pub vfloor: u64,
@@ -636,6 +645,19 @@ pub trait Scheduler: Any + Send + Sync + 'static {
     ///
     /// Allocation-free and a bounded CPU scan: the raw-waker path that calls
     /// this can be IRQ context.
+    ///
+    /// `topology` is the live placement context, threaded in by the core
+    /// (sched_ext shape: the core passes the policy what it needs to
+    /// decide, rather than the policy reaching for a global). A policy
+    /// that factors its placement over a `&SchedTopology` can unit-test it
+    /// against a fabricated topology
+    /// ([`SchedTopology::new`](crate::topology::SchedTopology::new) +
+    /// [`register`](crate::topology::SchedTopology::register)); the core
+    /// passes [`current`](crate::topology::current) at the call site.
+    /// `pick_next` takes no topology — it chooses among tasks already
+    /// queued on one CPU — and the context hooks (`on_tick`,
+    /// `wakeup_preempt`, `wakeup_preemption`) read it from
+    /// [`CpuSchedContext::topology`].
     fn select_task_rq(
         &self,
         prev_cpu: CpuId,
@@ -643,8 +665,9 @@ pub trait Scheduler: Any + Send + Sync + 'static {
         is_online: &dyn Fn(CpuId) -> bool,
         is_idle: &dyn Fn(CpuId) -> bool,
         allowed: &dyn Fn(CpuId) -> bool,
+        topology: &SchedTopology,
     ) -> Option<CpuId> {
-        let _ = (prev_cpu, waker_cpu, is_online, is_idle, allowed);
+        let _ = (prev_cpu, waker_cpu, is_online, is_idle, allowed, topology);
         None
     }
 
@@ -781,8 +804,9 @@ pub(crate) fn select_idle_sibling(
     is_online: &dyn Fn(CpuId) -> bool,
     is_idle: &dyn Fn(CpuId) -> bool,
     allowed: &dyn Fn(CpuId) -> bool,
+    topology: &SchedTopology,
 ) -> Option<CpuId> {
-    crate::topology::current().select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
+    topology.select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
 }
 
 impl Scheduler for ClassScheduler {
@@ -805,8 +829,9 @@ impl Scheduler for ClassScheduler {
         is_online: &dyn Fn(CpuId) -> bool,
         is_idle: &dyn Fn(CpuId) -> bool,
         allowed: &dyn Fn(CpuId) -> bool,
+        topology: &SchedTopology,
     ) -> Option<CpuId> {
-        select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed)
+        select_idle_sibling(prev_cpu, waker_cpu, is_online, is_idle, allowed, topology)
     }
 
     fn wakeup_preempt(&self, ctx: &CpuSchedContext, queue: &RunQueue<'_>) -> bool {
