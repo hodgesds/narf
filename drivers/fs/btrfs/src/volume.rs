@@ -749,7 +749,7 @@ impl ReaderEpochs {
         self.active
             .keys()
             .next()
-            .map_or(true, |&oldest| oldest > epoch)
+            .is_none_or(|&oldest| oldest > epoch)
     }
 
     fn prune(&mut self) {
