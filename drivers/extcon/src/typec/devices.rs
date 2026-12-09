@@ -33,11 +33,14 @@
 //! parent is the port controller (the UCSI ACPI platform device, the
 //! TCPC's I2C client), which NARF does not publish in sysfs; a caller that
 //! has the parent's node passes it to [`typec_register_port`].
-//! LINUX-GAP: no `power/` group on these devices, no alternate-mode devices
-//! (`port<N>.<M>`, `port<N>-partner.<M>`, `port<N>-plug<M>.<M>`) or
-//! `/sys/bus/typec`, no partner `identity/` (Discover Identity on SOP is not
-//! read into the class), no `usb_power_delivery` capabilities, no
-//! `physical_location` / USB port links (the Type-C port mapper).
+//! LINUX-GAP: no `power/` group on these devices, no partner `identity/`
+//! (Discover Identity on SOP is not read into the class), no
+//! `usb_power_delivery` capabilities, no `physical_location` / USB port
+//! links (the Type-C port mapper).
+//!
+//! Alternate-mode devices (`port<N>.<M>`, `port<N>-partner.<M>`,
+//! `port<N>-plug<P>.<M>`) are published under these nodes by
+//! [`super::altmodes`].
 
 extern crate alloc;
 
@@ -53,6 +56,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_lib::errno::{EEXIST, EINVAL, ENODEV};
 
+use super::altmodes::AltmodeParent;
 use super::{ConnectorState, Orientation, PortDataCaps, TypecConnector, TypecDataRole};
 use crate::fwnode::{relative_link, software_node_notify, software_node_notify_remove};
 
@@ -578,6 +582,7 @@ pub(crate) fn publish_port(conn: &Arc<TypecConnector>) {
         g.class.node = Some(node.clone());
     }
     kobject_emit_uevent(&node, UeventAction::Add);
+    super::altmodes::publish_children(conn, AltmodeParent::Port);
     publish_partner(conn);
     publish_cable(conn);
 }
@@ -587,6 +592,8 @@ pub(crate) fn publish_port(conn: &Arc<TypecConnector>) {
 pub(crate) fn unpublish_port(conn: &TypecConnector) {
     let _ = typec_unregister_cable(conn);
     let _ = typec_unregister_partner(conn);
+    // ucsi_unregister_altmodes(con, UCSI_RECIPIENT_CON) before the port.
+    super::altmodes::unregister_children(conn, AltmodeParent::Port);
     let (node, parent, fwnode) = {
         let mut g = conn.inner.lock();
         g.kobj = None;
@@ -644,6 +651,7 @@ pub(crate) fn republish_if_stale(conn: &Arc<TypecConnector>) {
             }
         }
     }
+    super::altmodes::forget_nodes(conn);
     publish_port(conn);
 }
 
@@ -708,6 +716,7 @@ fn publish_partner(conn: &Arc<TypecConnector>) {
         }
     }
     kobject_emit_uevent(&node, UeventAction::Add);
+    super::altmodes::publish_children(conn, AltmodeParent::Partner);
 }
 
 /// `typec_register_partner`: `-ENODEV` on a port that is not registered,
@@ -736,6 +745,10 @@ pub fn typec_register_partner(
 
 /// `typec_unregister_partner`; `-ENODEV` when there is none.
 pub fn typec_unregister_partner(conn: &TypecConnector) -> Result<(), i64> {
+    // The port driver unregisters the partner's modes first
+    // (`ucsi_unregister_partner`, `tcpm_typec_disconnect`); any left go
+    // with the partner.
+    super::altmodes::unregister_children(conn, AltmodeParent::Partner);
     let (partner, port) = {
         let mut g = conn.inner.lock();
         (g.class.partner.take(), g.class.node.clone())
@@ -961,6 +974,7 @@ fn publish_plug(conn: &Arc<TypecConnector>, index: u8) {
         }
     }
     kobject_emit_uevent(&node, UeventAction::Add);
+    super::altmodes::publish_children(conn, AltmodeParent::Plug(index));
 }
 
 /// `typec_register_plug` with `typec_plug_desc.index` (0 = SOP', 1 =
@@ -984,6 +998,7 @@ pub fn typec_register_plug(conn: &Arc<TypecConnector>, index: u8) -> Result<(), 
 
 /// `typec_unregister_plug`; `-ENODEV` when there is no such plug.
 pub fn typec_unregister_plug(conn: &TypecConnector, index: u8) -> Result<(), i64> {
+    super::altmodes::unregister_children(conn, AltmodeParent::Plug(index));
     let (plug, cable) = {
         let mut g = conn.inner.lock();
         let c = g.class.cable.as_mut().ok_or(ENODEV)?;
@@ -1182,6 +1197,11 @@ impl TypecConnector {
     /// The class port number, for the registry.
     pub(crate) fn class_id(&self) -> Option<u32> {
         self.inner.lock().class.id
+    }
+
+    /// The port's sysfs node, while published.
+    pub(crate) fn port_node(&self) -> Option<Arc<Kobject>> {
+        self.inner.lock().class.node.clone()
     }
 }
 

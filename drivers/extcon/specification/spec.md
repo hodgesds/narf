@@ -127,6 +127,37 @@ class's work spawner (`typec::retry_deferred_typec_muxes` /
 mux state); the recorded orientation follows only a successful set and
 notifies `orientation` when it changes.
 
+`typec::altmodes` holds the alternate-mode devices (Linux `class.c`).
+`typec_port_register_altmode` / `typec_partner_register_altmode` /
+`typec_plug_register_altmode(conn, …, &TypecAltmodeDesc)` return an
+`Arc<TypecAltmode>` named `<parent>.<lowest free id>` (`-ENODEV` without the
+parent device). A partner or plug mode pairs with the first port mode of its
+SVID. The node has `active`, `mode`, `svid`, `vdo`, `priority` (port modes
+with mode control), `description` (partner modes) and `mode<K>/`, and links
+from `/sys/bus/typec/devices`. Its `uevent` carries `DEVTYPE` / `DRIVER` /
+`SVID` / `MODE` / `MODALIAS`. `typec_altmode_update_active` notifies
+`active` and sends `KOBJ_CHANGE`. `typec_unregister_altmode` removes the
+mode; a partner's or plug's modes also go with that device.
+`set_svdm_version`, `set_mode_control`, `typec_partner_set_svdm_version` and
+`typec_get_negotiated_svdm_version` hold the port facts. `typec::bus` is the
+`typec` bus (Linux `bus.c`). A `TypecAltmodeDriver` registered with
+`typec_altmode_register_driver` binds partner modes by SVID when a paired
+port mode exists. Binding adds `port` / `partner` / `driver` links and the
+driver's `dev_groups` (static `AltmodeAttributeGroup`s, whose stores the
+writer awaits), and sends `KOBJ_BIND`; unbinding sends `KOBJ_UNBIND`, and
+an active mode returns to the safe state as class work. `TypecAltmodeOps`
+(enter, exit, attention, vdm, notify, activate) return boxed futures, `None`
+for a missing op. `typec_altmode_enter` / `_exit` / `_notify` / `_vdm` /
+`_attention` call the other side's ops and send the safe or modal state,
+with the port mode as `alt`, to the port's mux. A mux that defers is
+treated as success, because its state is applied later.
+`typec_altmode_schedule_work` starts a driver's deferred work through the
+class's work spawner. `typec_altmode_sysfs_notify` wakes a group
+attribute's pollers. `typec_cable_altmode_unsupported` reports a cable
+that rules the mode out: one that is not e-marked, a USB 2.0-only passive
+cable, or an active cable without an SOP' mode. No class lock is held across an op, a driver
+callback or a mux set.
+
 ## 4. Invariants
 
 State updates release the connector lock before subscriber callbacks.
