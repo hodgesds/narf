@@ -1895,6 +1895,8 @@ pub struct MountLink {
     pub mountpoint: Option<Arc<Dentry>>, // mnt_mountpoint, if recorded at attach
     pub parent: Option<u64>, // covering mount's id at attach time (mnt_parent->mnt_id)
     pub active: Arc<SuperActive>, // this attachment's superblock pin (s_active)
+    pub path: String, // the attachment's host path (Mount.path, for rendering)
+    pub flags: u64, // mount flags snapshot (Mount::flags, for MNT_NOSYMFOLLOW)
 }
 
 impl MountNamespace {
@@ -1917,6 +1919,38 @@ mount's id in the *source* namespace. `move_mount_tree` rewrites
 recorded parentage goes stale. `mount_at_dentry` matches by pointer
 identity on the mountpoint dentry and the topmost attachment wins when
 several mounts stack at one mountpoint.
+
+The pinned walk (`resolve_pinned_async`, Refs #3177) is the dentry
+resolver userspace's `resolve_from_pin` drives: it walks components
+from a start dentry (`PinnedStart { dentry, mount }`) bounded by a
+pinned root dentry, with the parent chain seeded by walking parent
+pointers from the start dentry up to that root. `..` pops the chain
+and is a no-op at the pinned root; at a mount root it follows up to
+the mountpoint dentry (`MountLink.mountpoint`) and re-seeds the chain
+from the covering mount (`mount_by_id(parent)`), and past a detached
+mount root it is a no-op. Reaching a mountpoint dentry switches to
+that mount's root (`mount_at_dentry`). Symlinks are followed inline
+(40-hop cap, absolute targets restart at the pinned root); a
+`MNT_NOSYMFOLLOW` mount (`MountLink.flags`) or `RESOLVE_NO_SYMLINKS`
+stops the walk with `SymlinkLoop`, and `RESOLVE_NO_XDEV` stops it
+with `CrossDevice` on leaving the measured mount
+(`PinnedScope.xdev_mount`, defaulting to the start mount). Proc-fd
+magic links stop the walk with `PinnedTarget::MagicLink` and
+`/proc/[pid]/exe` links with `PinnedTarget::ExeLink` (only when
+`PinnedScope.stop_at_exe` asks for it) instead of being spelled.
+Partial progress is reported (`PinnedWalk { dir, mount, remaining,
+error, target }`), so a path that does not exist yet still renders
+from the longest resolved prefix. `PinnedMountLookup` is the trait
+`MountNamespace` and `VfsRegistry` both implement for the two
+lookups. Known limits (decided in the L3 lane): a mount whose
+mountpoint was cold in the dcache at attach time records
+`None` / `None`, so follow-down cannot see it and the walk stays in
+the covering filesystem; snapshot copies and `move_mount_tree` leave
+`parent` / `mountpoint` naming the source namespace / pre-move
+attachment, so a follow-up across a moved mount is a no-op rather
+than a wrong crossing. Both are documented limits, not silent
+misroutes, and the exact dentry-at-open recording that closes them
+belongs to a later lane.
 
 `FsInstance::magic` is Linux's `sb->s_magic`, which `statfs` reports as
 `f_type`. The `super_magic` module holds Linux's values and `for_fs_type`,

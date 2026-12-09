@@ -28,7 +28,7 @@ pub(super) fn mkdir_path(ctx: &mut dyn TrapContext, raw_path: &str, mode: u32) {
         ctx.set_return(errno_ret(ENOENT));
         return;
     }
-    let path = resolve_cwd_path(current_task_id(), raw_path);
+    let path = resolve_from_pin(current_task_id(), raw_path);
     // Normalise trailing slashes; `mkdir("/")` (or any path that resolves
     // to the root) always already exists.
     let path_ref: &str = {

@@ -3644,3 +3644,336 @@ fn smoke_open_device_rdwr_on_readonly_mount() -> TestResult {
     }
 }
 kernel_test_in!("userspace/mount", smoke_open_device_rdwr_on_readonly_mount);
+
+// ── L3 (Refs #3177): pinned-walk smokes ────────────────────────────
+//
+// Resolution now starts at the process pins, not at the cwd/root
+// strings, so a rename under a live cwd, a `..` out of a bind mount,
+// and an `openat2` scope are all decided by dentry, not by spelling.
+// Each smoke below fails on the string funnel and passes on the pins.
+
+// Small StubCtx helpers for the L3 smokes. The `_kbuf` guard in each
+// smoke keeps kernel `.rodata` / stack pointers readable as user
+// buffers; these helpers run inside it.
+const L3_AT_FDCWD: u64 = 0xffff_ffff_ffff_ff9c;
+const L3_O_PATH: u64 = 0o10000000;
+const L3_O_CREAT: u64 = 0o100;
+const L3_O_WRONLY: u64 = 0o1;
+
+fn l3_open(path: &[u8], flags: u64) -> i64 {
+    let mut op = StubCtx {
+        args: SyscallArgs {
+            arg0: L3_AT_FDCWD,
+            arg1: path.as_ptr() as u64,
+            arg2: flags,
+            arg3: 0o644,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_openat(&mut op);
+    op.ret.map(|r| r.value as i64).unwrap_or(-1)
+}
+
+fn l3_create(path: &[u8]) -> i64 {
+    l3_open(path, L3_O_CREAT | L3_O_WRONLY)
+}
+
+fn l3_mkdir(path: &[u8]) -> bool {
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: path.as_ptr() as u64,
+            arg1: 0o755,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_mkdir(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.value == 0)
+}
+
+fn l3_symlink(target: &[u8], link: &[u8]) -> bool {
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: target.as_ptr() as u64,
+            arg1: link.as_ptr() as u64,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_symlink(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.value == 0)
+}
+
+fn l3_rename(old: &[u8], new: &[u8]) -> bool {
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: old.as_ptr() as u64,
+            arg1: new.as_ptr() as u64,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_rename(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.value == 0)
+}
+
+fn l3_chdir(path: &[u8]) -> bool {
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: path.as_ptr() as u64,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_chdir(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.value == 0)
+}
+
+fn l3_chroot(path: &[u8]) -> bool {
+    let mut ctx = StubCtx {
+        args: path_args(path),
+        ret: None,
+    };
+    crate::handlers::sys_chroot_for_test(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.value == 0)
+}
+
+fn l3_mount_tmpfs(target: &[u8]) -> bool {
+    let mut ctx = StubCtx {
+        args: mount_args(b"tmpfs\0", target, b"tmpfs\0", 0),
+        ret: None,
+    };
+    crate::handlers::sys_mount_for_test(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.value == 0)
+}
+
+fn l3_bind(source: &[u8], target: &[u8]) -> bool {
+    const MS_BIND: u64 = 0x1000;
+    let mut ctx = StubCtx {
+        args: mount_args(source, target, b"none\0", MS_BIND),
+        ret: None,
+    };
+    crate::handlers::sys_mount_for_test(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.value == 0)
+}
+
+/// `openat2(dirfd, path, resolve)` through the syscall handler.
+/// Returns the raw return value: a small fd on success, the positive
+/// errno (`EXDEV` = 18) on a scope refusal.
+fn l3_openat2(dirfd: u64, path: &[u8], resolve: u64) -> u64 {
+    let mut how = [0u8; 24];
+    how[16..24].copy_from_slice(&resolve.to_ne_bytes());
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: dirfd,
+            arg1: path.as_ptr() as u64,
+            arg2: how.as_ptr() as u64,
+            arg3: 24,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_openat2(&mut ctx);
+    ctx.ret.map(|r| r.value).unwrap_or(u64::MAX)
+}
+
+// ── Smoke L3a: rename under a live cwd ─────────────────────────────
+// chdir into a directory, rename that directory from its parent, then
+// open a file relative to the cwd. The string funnel joins the STALE
+// cwd string (`/l3a/sub`) and ENOENTs; the pinned walk starts at the
+// cwd dentry, which the rename moved, and resolves to `/l3a/renamed/f`.
+fn smoke_l3_rename_under_cwd() -> TestResult {
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let task: u64 = 0x71_10;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+
+    let _ = unmount_for_test("/l3a");
+    if !l3_mount_tmpfs(b"/l3a\0") {
+        return TestResult::Fail("preliminary mount /l3a failed");
+    }
+    let ok = l3_mkdir(b"/l3a/sub\0")
+        && l3_create(b"/l3a/sub/f\0") >= 0
+        && l3_chdir(b"/l3a/sub\0")
+        && l3_rename(b"/l3a/sub\0", b"/l3a/renamed\0");
+    if !ok {
+        crate::fd::detach(task);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        let _ = unmount_for_test("/l3a");
+        return TestResult::Fail("fixture setup (mkdir/create/chdir/rename) failed");
+    }
+    let resolved = crate::handlers::resolve_from_pin(task, "f");
+    let opened = l3_open(b"f\0", 0);
+
+    crate::fd::detach(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    let _ = unmount_for_test("/l3a");
+
+    if resolved == "/l3a/renamed/f" && opened >= 0 {
+        TestResult::Pass
+    } else {
+        TestResult::Fail(
+            "relative open after renaming the cwd must follow the dentry to /l3a/renamed/f",
+        )
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_rename_under_cwd);
+
+// ── Smoke L3b: `..` at the chroot root stays at `/` ────────────────
+// A chrooted task's `..` from the root is a no-op in the walk: the
+// parent chain is empty at the pinned root, so `/../marker` lands on
+// the jail's marker, never above it.
+fn smoke_l3_dotdot_at_chroot_root() -> TestResult {
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let task: u64 = 0x71_11;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+
+    let _ = unmount_for_test("/jail3");
+    if !l3_mount_tmpfs(b"/jail3\0") {
+        return TestResult::Fail("preliminary mount /jail3 failed");
+    }
+    let ok = l3_create(b"/jail3/marker\0") >= 0 && l3_chroot(b"/jail3\0") && l3_chdir(b"/\0");
+    if !ok {
+        crate::fd::detach(task);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        let _ = unmount_for_test("/jail3");
+        return TestResult::Fail("fixture setup (create/chroot/chdir) failed");
+    }
+    let resolved = crate::handlers::resolve_from_pin(task, "/../marker");
+    let opened = l3_open(b"/../marker\0", 0);
+
+    crate::fd::detach(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    let _ = unmount_for_test("/jail3");
+
+    if resolved == "/jail3/marker" && opened >= 0 {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("`..` at the chroot root must stay inside the jail at /jail3/marker")
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_dotdot_at_chroot_root);
+
+// ── Smoke L3c: `..` out of a submount after renaming its parent ────
+// Bind-mount a directory, chdir into the mount, then rename the
+// directory that CONTAINS the mountpoint. Lexical collapse of the cwd
+// string (`/base/outer/mnt/..` -> `/base/outer`) names a directory
+// that no longer exists; the pinned walk pops the parent chain to the
+// renamed parent dentry and lands on `/base/renamed/marker`.
+fn smoke_l3_dotdot_out_of_submount() -> TestResult {
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let task: u64 = 0x71_12;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+
+    let _ = unmount_for_test("/base/renamed/mnt");
+    let _ = unmount_for_test("/base");
+    if !l3_mount_tmpfs(b"/base\0") {
+        return TestResult::Fail("preliminary mount /base failed");
+    }
+    let ok = l3_mkdir(b"/base/outer\0")
+        && l3_mkdir(b"/base/outer/src\0")
+        && l3_mkdir(b"/base/outer/mnt\0")
+        && l3_create(b"/base/outer/marker\0") >= 0
+        && l3_bind(b"/base/outer/src\0", b"/base/outer/mnt\0")
+        && l3_chdir(b"/base/outer/mnt\0")
+        && l3_rename(b"/base/outer\0", b"/base/renamed\0");
+    if !ok {
+        crate::fd::detach(task);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        let _ = unmount_for_test("/base/renamed/mnt");
+        let _ = unmount_for_test("/base");
+        return TestResult::Fail("fixture setup (mkdir/bind/chdir/rename) failed");
+    }
+    let resolved = crate::handlers::resolve_from_pin(task, "../marker");
+    let opened = l3_open(b"../marker\0", 0);
+
+    crate::fd::detach(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    let _ = unmount_for_test("/base/renamed/mnt");
+    let _ = unmount_for_test("/base");
+
+    if resolved == "/base/renamed/marker" && opened >= 0 {
+        TestResult::Pass
+    } else {
+        TestResult::Fail(
+            "`..` out of a submount must land in the renamed parent at /base/renamed/marker",
+        )
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_dotdot_out_of_submount);
+
+// ── Smoke L3d: openat2 scopes against a pinned root ────────────────
+// RESOLVE_NO_XDEV refuses a crossing into a submount (the string
+// funnel measured from the path's covering mount and allowed it);
+// RESOLVE_BENEATH refuses a symlink escape; RESOLVE_IN_ROOT keeps a
+// `..` inside the scope root. The NO_XDEV control opens on the same
+// mount.
+fn smoke_l3_openat2_scopes() -> TestResult {
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    const EXDEV: u64 = 18;
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let task: u64 = 0x71_13;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+
+    let _ = unmount_for_test("/p4/sub");
+    let _ = unmount_for_test("/p4");
+    if !l3_mount_tmpfs(b"/p4\0") {
+        return TestResult::Fail("preliminary mount /p4 failed");
+    }
+    let ok = l3_create(b"/p4/f\0") >= 0
+        && l3_mkdir(b"/p4/sub\0")
+        && l3_mount_tmpfs(b"/p4/sub\0")
+        && l3_create(b"/p4/sub/f\0") >= 0
+        && l3_symlink(b"/etc/passwd\0", b"/p4/esc\0");
+    if !ok {
+        crate::fd::detach(task);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        let _ = unmount_for_test("/p4/sub");
+        let _ = unmount_for_test("/p4");
+        return TestResult::Fail("fixture setup (create/mkdir/mount/symlink) failed");
+    }
+    let dirfd = l3_open(b"/p4\0", L3_O_PATH);
+    if dirfd < 0 {
+        crate::fd::detach(task);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        let _ = unmount_for_test("/p4/sub");
+        let _ = unmount_for_test("/p4");
+        return TestResult::Fail("open(/p4, O_PATH) as dirfd failed");
+    }
+    let dirfd = dirfd as u64;
+    let xdev = l3_openat2(dirfd, b"sub/f\0", RESOLVE_NO_XDEV);
+    let same = l3_openat2(dirfd, b"f\0", RESOLVE_NO_XDEV);
+    let esc = l3_openat2(dirfd, b"esc\0", RESOLVE_BENEATH);
+    let inroot = l3_openat2(dirfd, b"../p4/f\0", RESOLVE_IN_ROOT);
+
+    crate::fd::detach(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    let _ = unmount_for_test("/p4/sub");
+    let _ = unmount_for_test("/p4");
+
+    if xdev == EXDEV && esc == EXDEV && (same as i64) >= 0 && (inroot as i64) >= 0 {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("openat2 scopes: NO_XDEV must refuse the submount, BENEATH the symlink escape, IN_ROOT must keep `..` inside")
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_openat2_scopes);

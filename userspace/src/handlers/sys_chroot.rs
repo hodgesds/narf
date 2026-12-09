@@ -56,11 +56,48 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // AT_FDCWD anchoring: join a relative target to the cwd. resolve_cwd_path
-    // ALSO composes any existing chroot (a nested chroot resolves under the
-    // current root before installation), so apply_chroot must not run again
-    // on top of the result or the prefix is doubled.
-    let resolved = resolve_cwd_path(task, &raw);
+    // L3 (Refs #3177): resolve the target to a dentry from the pins
+    // first. The pin installed as the new root is the directory the
+    // walk itself reached, so a racing rename between validation and
+    // install cannot move it. The errno order is unchanged: lookup,
+    // then permission, then capability.
+    let pinned = resolve_from_pin_dentry(task, &raw, true);
+    if let Some(dir) = pinned.as_ref().and_then(|p| p.target_dentry()) {
+        // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` runs
+        // BEFORE the capability check in fs/open.c, so an unprivileged
+        // caller naming a directory it cannot search gets -EACCES
+        // rather than -EPERM — it learns which of the two problems it
+        // has. A dentry with no `DirOps` handle falls back to the
+        // string check on the rendered path.
+        let permitted = match dir.directory() {
+            Some(ops) => dir_search_permitted_resolved(&*ops, task),
+            None => pinned.as_ref().is_some_and(|p| dir_search_permitted(&p.host_path, task)),
+        };
+        if !permitted {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
+        // `fs/open.c::SYSCALL_DEFINE1(chroot)`:
+        //     if (!ns_capable(current_user_ns(), CAP_SYS_CHROOT))
+        // — the caller's OWN user namespace, so a task that unshared one
+        // may chroot inside it. `capable()` here would ask the host
+        // question and refuse every containerised caller.
+        if !capable_in_own_ns(CAP_SYS_CHROOT) {
+            ctx.set_return(errno_ret(EPERM));
+            return;
+        }
+        let (host, mount_id) = pinned
+            .map(|p| (p.host_path, p.mount_id))
+            .unwrap_or_default();
+        set_root_dir(task, host, Some((dir, mount_id)));
+        ctx.set_return(SyscallReturn::ok(0));
+        return;
+    }
+    // The walk did not fully resolve to a directory. Keep the string
+    // classification for the errno, in the same order as before.
+    let resolved = pinned
+        .map(|p| p.host_path)
+        .unwrap_or_else(|| resolve_cwd_path(task, &raw));
     // Verify resolved exists as a directory under the global
     // registry — match Linux semantics: chroot fails if target
     // doesn't exist. We treat a covering mount as sufficient.
@@ -105,11 +142,6 @@ pub(crate) fn sys_chroot(ctx: &mut dyn TrapContext) {
     // the top of the handler would leak less information than Linux does,
     // but it would also diverge from it, and a program that distinguishes
     // "no such directory" from "not allowed" would misreport.
-    //
-    // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` runs BEFORE
-    // the capability check in fs/open.c, so an unprivileged caller naming a
-    // directory it cannot search gets -EACCES rather than -EPERM — it
-    // learns which of the two problems it has.
     if !dir_search_permitted(&resolved, task) {
         ctx.set_return(errno_ret(EACCES));
         return;

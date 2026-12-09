@@ -112,7 +112,7 @@ fn file_attr_target(
     };
     // `resolve_cwd_path`, not a bare `apply_chroot`: a RELATIVE name must be
     // joined onto the cwd before anything can resolve it.
-    let anchored = resolve_cwd_path(task, &resolve_at_path(task, dfd, raw)?);
+    let anchored = resolve_from_pin(task, &resolve_at_path(task, dfd, raw)?);
     // The VFS-level symlink walk, as `open` runs it — only this can follow
     // an ABSOLUTE target out of the filesystem the link lives on, which the
     // in-filesystem resolver cannot.

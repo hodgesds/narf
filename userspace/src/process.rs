@@ -446,7 +446,7 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
                 Some(prefix) if prefix != "/" => alloc::format!("{}{}", prefix, name),
                 Some(_) => alloc::string::String::from(name),
                 None => crate::handlers::resolve_vfs_symlink_path(
-                    &crate::handlers::apply_chroot(name),
+                    &crate::handlers::resolve_from_pin(crate::handlers::current_task_id(), name),
                     true,
                 )?,
             };

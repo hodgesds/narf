@@ -132,7 +132,7 @@ fn fs_for_special(
     // `?` returned +EFAULT (14) for a faulting `special` — a "successful"
     // quotactl as far as userspace could tell.
     let raw = copy_user_cstr_checked(special_ptr, 4096).map_err(|e| -e)?;
-    let path = resolve_cwd_path(current_task_id(), &raw);
+    let path = resolve_from_pin(current_task_id(), &raw);
     current_fs_arc_at(&path).ok_or(ENOENT)
 }
 

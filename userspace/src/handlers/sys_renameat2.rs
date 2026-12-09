@@ -92,8 +92,8 @@ pub(crate) fn sys_renameat2(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let old_path = resolve_cwd_path(task, &old_path);
-    let new_path = resolve_cwd_path(task, &new_path);
+    let old_path = resolve_from_pin(task, &old_path);
+    let new_path = resolve_from_pin(task, &new_path);
     // One body for rename/renameat/renameat2: the errno ORDER of
     // `do_renameat2` lives in `rename_impl`. This handler used to carry its
     // own copy with its own FsError table (a non-empty destination came back

@@ -122,7 +122,7 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
         alloc::vec::Vec::new();
     let mut resolved_lower_paths = alloc::vec::Vec::new();
     for lp in &lowerdirs {
-        let abs = apply_chroot(lp.as_str());
+        let abs = resolve_from_pin(current_task_id(), lp.as_str());
         match resolve_dir_absolute(abs.as_str()) {
             Some(d) => {
                 resolved_lower_paths.push(abs);
@@ -135,8 +135,8 @@ fn build_overlay(r: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
     }
     let fs: alloc::sync::Arc<dyn narf_filesystem::FsInstance> = match (upperdir, workdir) {
         (Some(upper_path), Some(work_path)) => {
-            let upper_path = apply_chroot(upper_path);
-            let work_path = apply_chroot(work_path);
+            let upper_path = resolve_from_pin(current_task_id(), upper_path);
+            let work_path = resolve_from_pin(current_task_id(), work_path);
             // Linux requires separate work/upper subtrees. NARF does not
             // yet expose a filesystem identity through DirOps, so the
             // stronger same-superblock check remains an audited gap.

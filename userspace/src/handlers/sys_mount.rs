@@ -329,9 +329,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // MS_BIND | MS_REC, NULL)` — and treating "newroot" as "/newroot" made
     // that -ENOENT.
     let target = if target_path.starts_with('/') {
-        apply_chroot(target_path.as_str())
+        resolve_from_pin(current_task_id(), target_path.as_str())
     } else {
-        resolve_cwd_path(current_task_id(), target_path.as_str())
+        resolve_from_pin(current_task_id(), target_path.as_str())
     };
     // `mount(2)` resolves symlinks in the target before attaching. Fedora's
     // `/var/mail -> spool/mail` is one ordinary example: binding the link
@@ -420,9 +420,9 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     // or a label and is left as given.
     const SOURCE_IS_PATH: u64 = (1 << 12) | (1 << 13); // MS_BIND | MS_MOVE
     let source_resolved = if source_path.starts_with('/') {
-        apply_chroot(source_path.as_str())
+        resolve_from_pin(current_task_id(), source_path.as_str())
     } else if !source_path.is_empty() && args.arg3 & SOURCE_IS_PATH != 0 {
-        resolve_cwd_path(current_task_id(), source_path.as_str())
+        resolve_from_pin(current_task_id(), source_path.as_str())
     } else {
         source_path.clone()
     };
@@ -527,7 +527,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
         let move_source = if source_resolved.starts_with('/') {
             source_resolved.clone()
         } else {
-            resolve_cwd_path(current_task_id(), source_resolved.as_str())
+            resolve_from_pin(current_task_id(), source_resolved.as_str())
         };
         // Trim a trailing slash so the exact mount-path match succeeds — a
         // relative "." at cwd "/" resolves to "<root>/" (see sys_umount2).

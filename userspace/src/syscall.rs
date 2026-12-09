@@ -4191,7 +4191,7 @@ fn trace_namespace_enoent_paths(name: &str, args: &SyscallArgs, stage: &str) {
             effective
                 .as_ref()
                 .and_then(|effective| effective.as_ref().ok())
-                .map(|effective| crate::handlers::resolve_cwd_path(task, effective))
+                .map(|effective| crate::handlers::resolve_from_pin(task, effective))
         };
         // mount_nofollow uses a proc-fd target. Report that extra anchor
         // explicitly rather than claiming the procfs pathname is its inode.

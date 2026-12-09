@@ -54,7 +54,7 @@ pub(crate) fn sys_fchmodat_or_fchownat(ctx: &mut dyn TrapContext) {
         }
         let dirfd = args.arg0 as i32 as i64;
         if dirfd == -100 {
-            let path = resolve_cwd_path(task, ".");
+            let path = resolve_from_pin(task, ".");
             if let Some(dir) = resolve_dir_absolute(&path) {
                 chown_dir(ctx, &path, dir, requested_uid, requested_gid, task);
             } else {

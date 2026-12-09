@@ -52,7 +52,7 @@ pub(crate) fn sys_unlinkat(ctx: &mut dyn TrapContext) {
     };
     // Re-apply the caller's chroot exactly as the cwd form does.
     let last = LastComponent::of(&path_str);
-    let path = resolve_cwd_path(task, &joined);
+    let path = resolve_from_pin(task, &joined);
     if (flags & AT_REMOVEDIR) != 0 {
         rmdir_absolute(ctx, &path, last);
     } else {

@@ -1123,8 +1123,13 @@ pub struct ProcFdDir {
 /// Single fd pseudo-symlink file — returns the fd backing path as
 /// its read content.  Linux: these are actual symlinks; NARF models
 /// them as readable files for now.
+///
+/// `pub(crate)` so the pinned walk can identify a magic link by
+/// downcast and stop at it (Refs #3177, L3): the walk jumps to the fd's
+/// own file instead of spelling its readlink text, which for a pathless
+/// descriptor names nothing.
 #[derive(Debug)]
-struct ProcFdFile {
+pub(crate) struct ProcFdFile {
     pid: u64,
     fd: u32,
 }

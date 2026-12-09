@@ -58,6 +58,6 @@ pub(crate) fn sys_symlinkat(ctx: &mut dyn TrapContext) {
         }
     };
     let last = LastComponent::of(&link_str);
-    let link_path = resolve_cwd_path(task, &joined);
+    let link_path = resolve_from_pin(task, &joined);
     symlink_absolute(ctx, &target_str, &link_path, last);
 }

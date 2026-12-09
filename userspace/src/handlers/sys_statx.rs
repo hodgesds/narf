@@ -231,7 +231,7 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         };
         // resolve_cwd_path resolves against the cwd AND re-roots under
         // the task's chroot — applying apply_chroot again double-composes.
-        let mut path_owned = dir_named.unwrap_or_else(|| resolve_cwd_path(task, &effective));
+        let mut path_owned = dir_named.unwrap_or_else(|| resolve_from_pin(task, &effective));
         // AT_SYMLINK_NOFOLLOW → describe the symlink itself (S_IFLNK),
         // not its target; otherwise follow like plain stat.
         let mut follow_final = flags & AT_SYMLINK_NOFOLLOW == 0;
@@ -240,9 +240,9 @@ pub(crate) fn sys_statx(ctx: &mut dyn TrapContext) {
         // symlink describes that symlink. See `proc_fd_magic_target`.
         if follow_final {
             if let Some(target) =
-                proc_fd_magic_target(task, &resolve_cwd_path_user(task, &effective))
+                proc_fd_magic_target(task, &resolve_from_pin_user(task, &effective))
             {
-                path_owned = resolve_cwd_path(task, &target);
+                path_owned = resolve_from_pin(task, &target);
                 follow_final = false;
             }
         }

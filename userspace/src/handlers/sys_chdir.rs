@@ -57,16 +57,58 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // Validate against the chroot-resolved path, but STORE the user
-    // view — chroot is applied exactly once, at resolution time (see
-    // resolve_cwd_path_user).
-    let user_abs = resolve_cwd_path_user(task, &path);
-    let abs = resolve_cwd_path(task, &path);
-    // Linux chdir(2) follows the final symlink.  The directory walker below
-    // deliberately accepts directories only, so expand links first instead
-    // of rejecting a valid link-to-directory (Fedora's
+    // L3 (Refs #3177): resolve the target to a dentry from the pins
+    // first. The pin the walk installs is the directory the walk itself
+    // reached — a racing rename between validation and install cannot
+    // move it, because the dentry, not a string, is what gets stored.
+    let pinned = resolve_from_pin_dentry(task, &path, true);
+    if let Some(dir) = pinned.as_ref().and_then(|p| p.target_dentry()) {
+        // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` — the
+        // check runs AFTER the lookup, so a missing or non-directory
+        // target keeps its own errno and only a real directory can be
+        // refused for permission.
+        //
+        // This is the -EACCES that used to be a documented LINUX-GAP
+        // here: a directory a task cannot search is one it cannot make
+        // its cwd. The directory resolved above answers the permission
+        // question directly — no second walk. A dentry with no `DirOps`
+        // handle falls back to the string check on the rendered path.
+        let permitted = match dir.directory() {
+            Some(ops) => dir_search_permitted_resolved(&*ops, task),
+            None => pinned.as_ref().is_some_and(|p| dir_search_permitted(&p.host_path, task)),
+        };
+        if !permitted {
+            ctx.set_return(errno_ret(EACCES));
+            return;
+        }
+        // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is
+        // on. The user-view string stays as a diagnostic mirror until
+        // L6; the pin is what resolution reads from now on.
+        let (host, mount_id) = pinned
+            .map(|p| (p.host_path, p.mount_id))
+            .unwrap_or_default();
+        let active = mount_active_at(task, &host);
+        set_fs_pwd(
+            task,
+            resolve_from_pin_user(task, &path),
+            active,
+            Some((dir, mount_id)),
+        );
+        ctx.set_return(SyscallReturn::ok(0));
+        return;
+    }
+    // The walk did not fully resolve to a directory. Keep the string
+    // classification for the errno: a missing name is -ENOENT, a name
+    // that resolves to a non-directory is -ENOTDIR, an unsearchable
+    // ancestor is -EACCES.
+    let resolved = pinned
+        .map(|p| p.host_path)
+        .unwrap_or_else(|| resolve_cwd_path(task, &path));
+    // Linux chdir(2) follows the final symlink. The directory walker
+    // below deliberately accepts directories only, so expand links first
+    // instead of rejecting a valid link-to-directory (Fedora's
     // /usr/share/X11/xkb -> ../xkeyboard-config-2 is one such path).
-    let Some(resolved) = resolve_vfs_symlink_path(&abs, true) else {
+    let Some(resolved) = resolve_vfs_symlink_path(&resolved, true) else {
         // The expander gives up only after SYMLOOP_MAX (40) hops or on a
         // link whose target is empty/unreadable — Linux's -ELOOP from
         // `link_path_walk`.
@@ -94,14 +136,6 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(errno));
         return;
     }
-    // `error = path_permission(&path, MAY_EXEC | MAY_CHDIR);` — the check
-    // runs AFTER the lookup, so a missing or non-directory target keeps its
-    // own errno and only a real directory can be refused for permission.
-    //
-    // This is the -EACCES that used to be a documented LINUX-GAP here: a
-    // directory a task cannot search is one it cannot make its cwd.
-    // The directory resolved above answers the permission question
-    // directly — no second walk.
     if resolved_dir.is_some_and(|dir| !dir_search_permitted_resolved(&*dir, task)) {
         ctx.set_return(errno_ret(EACCES));
         return;
@@ -114,7 +148,7 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
     // unlink between validation and install leaves the pin untouched.
     set_fs_pwd(
         task,
-        user_abs,
+        resolve_from_pin_user(task, &path),
         active,
         resolve_dir_dentry_absolute(&resolved),
     );

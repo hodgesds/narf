@@ -4345,6 +4345,1012 @@ pub fn resolve_async_dentry_ext<'a>(
     })
 }
 
+// ── Pinned walk (Refs #3177, L3) ─────────────────────────────────────
+//
+// `resolve_async_dentry_ext` walks from a mount root with an empty
+// parent chain: `..` as the first component is a no-op and a mountpoint
+// mid-path is never crossed, because the covering mount was selected by
+// string prefix before the walk started. The pinned walk starts from a
+// process pin instead — a dentry, not a string — so it seeds the parent
+// chain from the start dentry's own parents (up to the pinned root),
+// crosses mounts by dentry (`follow_down` / `follow_up` via
+// [`PinnedMountLookup`]), and reports where it stopped instead of
+// failing the whole path: a caller creating a new leaf still needs the
+// longest resolved prefix plus the remaining spelling.
+
+/// One end of a pinned walk: a dentry and the mount it is on.
+#[derive(Clone, Debug)]
+pub struct PinnedStart {
+    /// The directory itself.
+    pub dentry: Arc<Dentry>,
+    /// The attachment it belongs to (names the mount for `..`-up and
+    /// for rendering the walked dentry back to a host path).
+    pub mount: MountLink,
+}
+
+/// Scope flags a pinned walk enforces while walking (Linux `RESOLVE_*`,
+/// `fs/namei.c`): refusals stop the walk with an error the caller maps
+/// to -ELOOP / -EXDEV, instead of following the link or crossing the
+/// mount and hoping a later string check notices.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PinnedScope {
+    /// `RESOLVE_NO_SYMLINKS` — any symlink component stops the walk.
+    pub no_symlinks: bool,
+    /// `RESOLVE_NO_XDEV` — leaving the starting mount stops the walk.
+    pub no_xdev: bool,
+    /// The mount `NO_XDEV` is measured from, when it is not the walk's
+    /// start mount: an `openat2` walk starts at the dirfd, so a crossing
+    /// INTO the dirfd's mount (reached through the string-joined path)
+    /// is allowed and only leaving it is refused. `None` measures from
+    /// the start mount.
+    pub xdev_mount: Option<u64>,
+    /// `RESOLVE_NO_MAGICLINKS` — a proc-fd magic link stops the walk
+    /// instead of jumping to the fd's file.
+    pub no_magiclinks: bool,
+    /// Stop AT a final `/proc/[pid]/exe` link instead of following it,
+    /// so the caller can run the `ptrace_may_access` check on the link
+    /// node itself (the stat retry's `stat_exe` mode).
+    pub stop_at_exe: bool,
+}
+
+/// What the final component of a fully-resolved pinned walk is.
+#[derive(Clone, Debug)]
+pub enum PinnedTarget {
+    /// A directory: [`PinnedWalk::dir`] is the directory itself.
+    Directory,
+    /// A non-directory leaf: [`PinnedWalk::dir`] is its parent, `name`
+    /// the leaf spelling the caller asked for.
+    Leaf { name: alloc::string::String },
+    /// A proc-style magic link (`/proc/self/fd/N`, `/dev/fd/N`) whose
+    /// readlink text is not a pathname (`pipe:[12345]`): the walk stops
+    /// at the link so the caller can jump to the fd's own file instead
+    /// of spelling a path that does not exist. [`PinnedWalk::dir`] is
+    /// the link's parent, `name` the link's spelling.
+    MagicLink { name: alloc::string::String },
+    /// A final `/proc/[pid]/exe` link the walk stopped at (see
+    /// [`PinnedScope::stop_at_exe`): [`PinnedWalk::dir`] is the link's
+    /// parent, `name` the link's spelling.
+    ExeLink { name: alloc::string::String },
+}
+
+/// The outcome of a pinned walk: the furthest directory reached, the
+/// mount it is on, and — when the whole path resolved — what the final
+/// component is. A walk that stops early (missing component,
+/// not-a-directory, symlink refusal, mount refusal) still reports the
+/// prefix it reached plus the remaining spelling, so the caller can
+/// render the full path and let the downstream re-resolution produce
+/// the errno, exactly as the string funnel did.
+#[derive(Debug)]
+pub struct PinnedWalk {
+    /// Furthest directory dentry reached (the target itself when the
+    /// walk fully resolved to a directory).
+    pub dir: Arc<Dentry>,
+    /// Mount the reached directory is on.
+    pub mount: MountLink,
+    /// Components the walk did not consume (empty when fully resolved).
+    pub remaining: alloc::vec::Vec<alloc::string::String>,
+    /// The failure that stopped the walk, if any (`NotFound` for a
+    /// missing component, `SymlinkLoop` for a loop or a refused
+    /// symlink, `CrossDevice` for a refused mount crossing).
+    pub error: Option<FsError>,
+    /// Classification of the final component when fully resolved.
+    pub target: Option<PinnedTarget>,
+}
+
+/// The mount lookups a pinned walk needs, behind one trait so the walk
+/// runs against a per-task namespace or the global registry alike.
+/// A `&dyn` of this is captured by the walker's async block, so the
+/// trait is `Sync` — the future it builds must stay `Send`.
+pub trait PinnedMountLookup: Sync {
+    /// The attachment grafted at `dentry`, if any (follow-down).
+    fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink>;
+    /// The attachment with mount id `id`, if still mounted (follow-up).
+    fn mount_by_id(&self, id: u64) -> Option<MountLink>;
+}
+
+impl PinnedMountLookup for MountNamespace {
+    fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
+        MountNamespace::mount_at_dentry(self, dentry)
+    }
+    fn mount_by_id(&self, id: u64) -> Option<MountLink> {
+        MountNamespace::mount_by_id(self, id)
+    }
+}
+
+impl PinnedMountLookup for VfsRegistry {
+    fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
+        VfsRegistry::mount_at_dentry(self, dentry)
+    }
+    fn mount_by_id(&self, id: u64) -> Option<MountLink> {
+        VfsRegistry::mount_by_id(self, id)
+    }
+}
+
+/// Is `target` a proc-style magic link's non-pathname readlink text
+/// (`pipe:[12345]`, `socket:[12345]`, `anon_inode:[...]`)? A real
+/// pathname never has a bare `scheme:[...]` shape: absolute targets
+/// start with `/` (the scheme would contain one) and relative targets
+/// never carry a bracketed suffix.
+fn is_magic_link_target(target: &str) -> bool {
+    let Some((scheme, rest)) = target.split_once(':') else {
+        return false;
+    };
+    !scheme.is_empty()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && rest.starts_with('[')
+}
+
+/// Follow-down after arriving at `dentry` (Linux `follow_down`): switch
+/// onto the mount grafted there. `Err(CrossDevice)` when `NO_XDEV`
+/// refuses the crossing; the caller stops the walk at the mountpoint.
+fn follow_down_mount(
+    mounts: &dyn PinnedMountLookup,
+    dentry: Arc<Dentry>,
+    mount: &MountLink,
+    no_xdev: bool,
+    xdev_base: u64,
+) -> Result<(Arc<Dentry>, MountLink), FsError> {
+    match mounts.mount_at_dentry(&dentry) {
+        Some(link) if no_xdev && link.id != xdev_base => Err(FsError::CrossDevice),
+        Some(link) => {
+            let root = link.root.clone();
+            Ok((root, link))
+        }
+        None => Ok((dentry, mount.clone())),
+    }
+}
+
+/// Follow-up from a mount root (Linux `follow_up`): `Ok(Some(..))` is
+/// the mountpoint dentry in the covering mount plus the re-seeded `..`
+/// chain from it up to the pinned root; `Ok(None)` is a detached mount
+/// root (no covering mount recorded — `..` is a no-op); `Err` is a
+/// `NO_XDEV` refusal to leave the starting mount.
+fn follow_up_mount(
+    mounts: &dyn PinnedMountLookup,
+    current_mount: &MountLink,
+    pinned_root: &PinnedStart,
+    no_xdev: bool,
+    xdev_base: u64,
+) -> Result<
+    Option<(
+        Arc<Dentry>,
+        MountLink,
+        alloc::vec::Vec<(Arc<Dentry>, MountLink)>,
+    )>,
+    FsError,
+> {
+    let Some(parent_id) = current_mount.parent else {
+        return Ok(None);
+    };
+    let Some(parent) = mounts.mount_by_id(parent_id) else {
+        return Ok(None);
+    };
+    if no_xdev && parent.id != xdev_base {
+        return Err(FsError::CrossDevice);
+    }
+    let Some(mountpoint) = parent.mountpoint.clone() else {
+        return Ok(None);
+    };
+    let chain = seed_parent_chain(&mountpoint, &pinned_root.dentry)
+        .into_iter()
+        .map(|d| (d, parent.clone()))
+        .collect();
+    Ok(Some((mountpoint, parent, chain)))
+}
+
+/// Seed a `..` parent chain from `from`'s parents up to `bound`
+/// (inclusive): `pop()` yields the immediate parent first, `bound`
+/// last, so `..` from `bound` finds an empty chain and is a no-op.
+/// Stops at a tree root (no parent) or an unhashed/stale dentry — the
+/// chain is then short, and `..` clamps early rather than climbing
+/// through a dentry that may already be dead. Empty when `from` IS
+/// `bound`.
+fn seed_parent_chain(from: &Dentry, bound: &Dentry) -> alloc::vec::Vec<Arc<Dentry>> {
+    if core::ptr::eq(from, bound) {
+        return alloc::vec::Vec::new();
+    }
+    let mut chain: alloc::vec::Vec<Arc<Dentry>> = alloc::vec::Vec::new();
+    let mut cursor = from.parent();
+    while let Some(Some(d)) = cursor {
+        let at_bound = core::ptr::eq(Arc::as_ptr(&d), bound);
+        chain.push(d.clone());
+        if at_bound {
+            break;
+        }
+        cursor = d.parent();
+    }
+    chain.reverse();
+    chain
+}
+
+/// Walk `path` (relative, no leading `/`) from a pinned start dentry,
+/// with `..` clamped at the pinned root and mounts crossed by dentry.
+///
+/// This is [`resolve_async_dentry_ext`] with the start pinned: the
+/// parent chain is seeded from the start dentry's own parents, an
+/// absolute symlink target restarts at the pinned root (not a mount
+/// root), and the result is the reached dentry rather than a `FileOps`
+/// — so the caller renders the host path from the dentry (which follows
+/// renames) instead of from the spelling it was given. Symlinks are
+/// followed inline exactly as the ext walker follows them (40-hop cap,
+/// targets spliced at the front of the remainder).
+///
+/// The walk reports partial progress: a missing component stops it at
+/// the longest resolved prefix with the rest in [`PinnedWalk::remaining`],
+/// so creating a new leaf still names the full path.
+pub fn resolve_pinned_async<'a>(
+    start: PinnedStart,
+    pinned_root: PinnedStart,
+    path: &'a str,
+    follow_final: bool,
+    scope: PinnedScope,
+    mounts: &'a dyn PinnedMountLookup,
+) -> FsFuture<'a, PinnedWalk> {
+    Box::pin(async move {
+        fn outcome(
+            dir: Arc<Dentry>,
+            mount: MountLink,
+            remaining: alloc::collections::VecDeque<alloc::borrow::Cow<'_, str>>,
+            error: Option<FsError>,
+            target: Option<PinnedTarget>,
+        ) -> Result<PinnedWalk, FsError> {
+            Ok(PinnedWalk {
+                dir,
+                mount,
+                remaining: remaining.iter().map(|c| c.clone().into_owned()).collect(),
+                error,
+                target,
+            })
+        }
+
+        if path.is_empty() || path.as_bytes()[0] == b'/' {
+            return outcome(
+                start.dentry,
+                start.mount,
+                alloc::collections::VecDeque::new(),
+                Some(FsError::InvalidPath),
+                None,
+            );
+        }
+
+        let component_count = path.split('/').filter(|s| !s.is_empty()).count();
+        let mut remaining: alloc::collections::VecDeque<alloc::borrow::Cow<'a, str>> =
+            alloc::collections::VecDeque::new();
+        if remaining.try_reserve_exact(component_count).is_err() {
+            return outcome(
+                start.dentry,
+                start.mount,
+                alloc::collections::VecDeque::new(),
+                Some(FsError::OutOfMemory),
+                None,
+            );
+        }
+        remaining.extend(
+            path.split('/')
+                .filter(|s| !s.is_empty())
+                .map(alloc::borrow::Cow::Borrowed),
+        );
+        if remaining.is_empty() {
+            // The path names the start itself ("/", ".", "//").
+            return outcome(
+                start.dentry.clone(),
+                start.mount.clone(),
+                remaining,
+                None,
+                Some(PinnedTarget::Directory),
+            );
+        }
+
+        // POSIX-2017 SYMLOOP_MAX guaranteed minimum (§<limits.h>): 8.
+        // We pick 40 to match Linux, which has been the de-facto
+        // ceiling user code expects since the 2.6 series.
+        const SYMLOOP_MAX: usize = 40;
+        let mut symlinks_followed = 0usize;
+
+        // Walk position, with the `..` chain seeded from the start
+        // dentry's own parents up to the pinned root — the difference
+        // from `resolve_async_dentry_ext`, whose chain starts empty.
+        // Each entry carries the mount it is on: popping across a mount
+        // boundary restores the mount the ancestor belongs to.
+        let mut current = start.dentry.clone();
+        let mut current_mount = start.mount.clone();
+        let mut parent_chain: alloc::vec::Vec<(Arc<Dentry>, MountLink)> =
+            seed_parent_chain(&start.dentry, &pinned_root.dentry)
+                .into_iter()
+                .map(|d| (d, start.mount.clone()))
+                .collect();
+
+        // `NO_XDEV` is measured from the dirfd's mount when the
+        // caller supplied one (an `openat2` walk starts at the
+        // dirfd), and from the walk's start mount otherwise.
+        let xdev_base = scope.xdev_mount.unwrap_or(start.mount.id);
+
+        while let Some(seg) = remaining.pop_front() {
+            if seg == "." {
+                continue;
+            }
+            if seg == ".." {
+                if let Some((parent, mount)) = parent_chain.pop() {
+                    current = parent;
+                    current_mount = mount;
+                } else if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&pinned_root.dentry)) {
+                    // No-op at the pinned root (POSIX).
+                } else if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&current_mount.root)) {
+                    // At a mount root below the pinned root: follow up
+                    // to the mountpoint (Linux `follow_up`).
+                    match follow_up_mount(
+                        mounts,
+                        &current_mount,
+                        &pinned_root,
+                        scope.no_xdev,
+                        xdev_base,
+                    ) {
+                        Ok(Some((up, up_mount, chain))) => {
+                            current = up;
+                            current_mount = up_mount;
+                            parent_chain = chain;
+                        }
+                        Ok(None) => {
+                            // Detached mount root: `..` is a no-op.
+                        }
+                        Err(error) => {
+                            remaining.push_front(alloc::borrow::Cow::Borrowed(".."));
+                            return outcome(current, current_mount, remaining, Some(error), None);
+                        }
+                    }
+                }
+                // Else: at a tree root that is neither the pinned root
+                // nor a mount root (unseedable chain) — no-op.
+                continue;
+            }
+
+            // Decide intermediate vs final by peeking the queue.
+            let is_final = remaining.is_empty();
+
+            // Per-component dcache fallback (#2901 D1): the whole-path
+            // RCU probe only fires when every component is warm; a hit
+            // skips the filesystem lookup entirely; a negative dentry is
+            // final (published only after both lookup shapes miss);
+            // Retry falls through to the reference walk below. Symlinks
+            // always take the reference walk: the fast path returns
+            // Retry for them.
+            if !is_final {
+                match pathwalk::resolve_directory(current.clone(), &seg) {
+                    pathwalk::FastDirectory::Hit(directory) => {
+                        if parent_chain.try_reserve(1).is_err() {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                Some(FsError::OutOfMemory),
+                                None,
+                            );
+                        }
+                        parent_chain.push((current.clone(), current_mount.clone()));
+                        let (next, next_mount) = match follow_down_mount(
+                            mounts,
+                            directory,
+                            &current_mount,
+                            scope.no_xdev,
+                            xdev_base,
+                        ) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                        };
+                        current = next;
+                        current_mount = next_mount;
+                        continue;
+                    }
+                    pathwalk::FastDirectory::Negative => {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::NotFound),
+                            None,
+                        );
+                    }
+                    pathwalk::FastDirectory::Retry => {}
+                }
+            }
+            if is_final {
+                match pathwalk::resolve_file(current.clone(), &seg) {
+                    pathwalk::FastFile::Hit(f) => {
+                        // A cached final node still needs the symlink /
+                        // directory treatment below; fall through with it.
+                        // (The fast path returns Retry for symlinks, so a
+                        // hit here is a plain file or directory.)
+                        let kind = f.stat().mode.file_type;
+                        if kind == FileType::Dir {
+                            // A final directory: resolve its dentry via
+                            // the directory shape, as the reference path
+                            // does below.
+                            let Some(current_dir) = current.directory() else {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(FsError::NotFound),
+                                    None,
+                                );
+                            };
+                            let token = pathwalk::lookup_token(&current, &seg);
+                            let next = match current_dir.lookup_dir_async(&seg).await {
+                                Ok(d) => d,
+                                Err(FsError::Unsupported) => {
+                                    match current_dir.try_lookup_dir(&seg) {
+                                        Ok(d) => d,
+                                        Err(e) => {
+                                            remaining.push_front(alloc::borrow::Cow::Owned(
+                                                seg.clone().into_owned(),
+                                            ));
+                                            return outcome(
+                                                current,
+                                                current_mount,
+                                                remaining,
+                                                Some(e),
+                                                None,
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(e),
+                                        None,
+                                    );
+                                }
+                            };
+                            let next_dentry = token
+                                .and_then(|token| {
+                                    pathwalk::cache_directory(&current, &seg, token, next.clone())
+                                })
+                                .unwrap_or_else(|| {
+                                    pathwalk::reference_directory(&current, &seg, next)
+                                });
+                            let (next, next_mount) = match follow_down_mount(
+                                mounts,
+                                next_dentry,
+                                &current_mount,
+                                scope.no_xdev,
+                                xdev_base,
+                            ) {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(error),
+                                        None,
+                                    );
+                                }
+                            };
+                            return outcome(
+                                next,
+                                next_mount,
+                                remaining,
+                                None,
+                                Some(PinnedTarget::Directory),
+                            );
+                        }
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            None,
+                            Some(PinnedTarget::Leaf {
+                                name: seg.clone().into_owned(),
+                            }),
+                        );
+                    }
+                    pathwalk::FastFile::Negative => {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::NotFound),
+                            None,
+                        );
+                    }
+                    pathwalk::FastFile::Retry => {}
+                }
+            }
+
+            let Some(current_dir) = current.directory() else {
+                remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                return outcome(
+                    current,
+                    current_mount,
+                    remaining,
+                    Some(FsError::NotFound),
+                    None,
+                );
+            };
+            let file_token = pathwalk::lookup_token(&current, &seg);
+            let f_result = current_dir.lookup_async(&seg).await;
+            let f = match f_result {
+                Ok(f) => f,
+                Err(FsError::NotFound) if !is_final => {
+                    let dir_token = pathwalk::lookup_token(&current, &seg);
+                    let next = match current_dir.lookup_dir_async(&seg).await {
+                        Ok(d) => d,
+                        Err(FsError::Unsupported) => match current_dir.try_lookup_dir(&seg) {
+                            Ok(directory) => directory,
+                            Err(FsError::NotFound) => {
+                                if let Some(token) = file_token {
+                                    pathwalk::cache_negative(&current, &seg, token);
+                                }
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(FsError::NotFound),
+                                    None,
+                                );
+                            }
+                            Err(e) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(current, current_mount, remaining, Some(e), None);
+                            }
+                        },
+                        Err(FsError::NotFound) => {
+                            if let Some(token) = file_token {
+                                pathwalk::cache_negative(&current, &seg, token);
+                            }
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(
+                                current,
+                                current_mount,
+                                remaining,
+                                Some(FsError::NotFound),
+                                None,
+                            );
+                        }
+                        Err(e) => {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(current, current_mount, remaining, Some(e), None);
+                        }
+                    };
+                    let next_dentry = dir_token
+                        .and_then(|token| {
+                            pathwalk::cache_directory(&current, &seg, token, next.clone())
+                        })
+                        .unwrap_or_else(|| pathwalk::reference_directory(&current, &seg, next));
+                    if parent_chain.try_reserve(1).is_err() {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::OutOfMemory),
+                            None,
+                        );
+                    }
+                    parent_chain.push((current.clone(), current_mount.clone()));
+                    let (next, next_mount) = match follow_down_mount(
+                        mounts,
+                        next_dentry,
+                        &current_mount,
+                        scope.no_xdev,
+                        xdev_base,
+                    ) {
+                        Ok(next) => next,
+                        Err(error) => {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(current, current_mount, remaining, Some(error), None);
+                        }
+                    };
+                    current = next;
+                    current_mount = next_mount;
+                    continue;
+                }
+                Err(FsError::NotFound) => {
+                    // `DirOps` has split file- and directory-shaped lookup
+                    // hooks, but the dcache has one Linux-shaped namespace.
+                    // A miss from `lookup_async` alone therefore does not
+                    // prove a negative dentry: the name may be a directory
+                    // reachable through `lookup_dir_async`.
+                    let directory = match current_dir.lookup_dir_async(&seg).await {
+                        Ok(directory) => Some(directory),
+                        Err(FsError::Unsupported) => match current_dir.try_lookup_dir(&seg) {
+                            Ok(directory) => Some(directory),
+                            Err(FsError::NotFound) => None,
+                            Err(error) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                        },
+                        Err(FsError::NotFound) => None,
+                        Err(error) => {
+                            remaining
+                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                            return outcome(current, current_mount, remaining, Some(error), None);
+                        }
+                    };
+                    if let Some(directory) = directory {
+                        if let Some(token) = file_token {
+                            let _ =
+                                pathwalk::cache_directory(&current, &seg, token, directory.clone());
+                        }
+                        let token = pathwalk::lookup_token(&current, &seg);
+                        let next_dentry = token
+                            .and_then(|token| {
+                                pathwalk::cache_directory(&current, &seg, token, directory.clone())
+                            })
+                            .unwrap_or_else(|| {
+                                pathwalk::reference_directory(&current, &seg, directory)
+                            });
+                        let (next, next_mount) = match follow_down_mount(
+                            mounts,
+                            next_dentry,
+                            &current_mount,
+                            scope.no_xdev,
+                            xdev_base,
+                        ) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                        };
+                        return outcome(
+                            next,
+                            next_mount,
+                            remaining,
+                            None,
+                            Some(PinnedTarget::Directory),
+                        );
+                    }
+                    if let Some(token) = file_token {
+                        pathwalk::cache_negative(&current, &seg, token);
+                    }
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        Some(FsError::NotFound),
+                        None,
+                    );
+                }
+                Err(e) => {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(current, current_mount, remaining, Some(e), None);
+                }
+            };
+            // The walk needs only the file TYPE, which never changes
+            // (S_IFMT is immutable); `stat_async` re-reads the
+            // INODE_ITEM from the tree on every component for it
+            // (#2901 D2). The cached `stat()` is the walk's view — the
+            // syscall stat path reports it the same way — so use it
+            // here and skip the redundant re-read.
+            let kind = f.stat().mode.file_type;
+            if let Some(token) = file_token {
+                let _ = pathwalk::cache_file(&current, &seg, token, f.clone(), kind);
+            }
+
+            // A final symlink in NoFollow mode is the target of the walk:
+            // hand back the link node itself so readlink / lstat /
+            // `*_NOFOLLOW` operate on the link, not its target.
+            // Intermediate symlinks are always followed (the branch
+            // below), so a symlink-to-directory mid-path still resolves
+            // normally.
+            if kind == FileType::Symlink && is_final && !follow_final {
+                return outcome(
+                    current,
+                    current_mount,
+                    remaining,
+                    None,
+                    Some(PinnedTarget::Leaf {
+                        name: seg.clone().into_owned(),
+                    }),
+                );
+            }
+
+            if kind == FileType::Symlink {
+                // `RESOLVE_NO_SYMLINKS`, or the mount the link lives on
+                // carrying `MNT_NOSYMFOLLOW` (Linux checks both in the
+                // same breath, `fs/namei.c:2036`): encountering a symlink
+                // is -ELOOP, not a silent traversal.
+                if scope.no_symlinks || current_mount.flags & mnt_flags::NOSYMFOLLOW != 0 {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        Some(FsError::SymlinkLoop),
+                        None,
+                    );
+                }
+                // A proc-fd magic link (`/proc/self/fd/N`,
+                // `/proc/<pid>/fd/N`, `/dev/fd/N` once its symlink is
+                // spliced): the readlink text describes the fd's file
+                // and for a pathless descriptor names nothing, so the
+                // walk stops here and the caller jumps to the fd's own
+                // file (`nd_jump_link`). Under `RESOLVE_NO_MAGICLINKS`
+                // the link is a refusal, not a jump.
+                if f.as_any()
+                    .and_then(|node| node.downcast_ref::<procfs::pid_ext::ProcFdFile>())
+                    .is_some()
+                {
+                    if scope.no_magiclinks {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::SymlinkLoop),
+                            None,
+                        );
+                    }
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        None,
+                        Some(PinnedTarget::MagicLink {
+                            name: seg.clone().into_owned(),
+                        }),
+                    );
+                }
+                if symlinks_followed >= SYMLOOP_MAX {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        Some(FsError::SymlinkLoop),
+                        None,
+                    );
+                }
+                // A final `/proc/[pid]/exe` link, when the caller asked to
+                // stop at it: the link node itself owes the
+                // `ptrace_may_access` check, which following it would
+                // silently skip. Only final links stop here; an exe link
+                // mid-path is not a thing the stat retry ever meets.
+                if scope.stop_at_exe && is_final {
+                    let is_exe = f
+                        .as_any()
+                        .and_then(|node| node.downcast_ref::<procfs::pid_ext::PidExtFile>())
+                        .is_some_and(|link| {
+                            matches!(link.field, procfs::pid_ext::PidExtField::Exe)
+                        });
+                    if is_exe {
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            None,
+                            Some(PinnedTarget::ExeLink {
+                                name: seg.clone().into_owned(),
+                            }),
+                        );
+                    }
+                }
+                symlinks_followed += 1;
+                // Read the target. POSIX symlink targets are bounded
+                // by SYMLOOP_MAX (typically 4096); we cap defensively
+                // at a single page.
+                let mut buf = alloc::vec::Vec::new();
+                if buf.try_reserve_exact(4096).is_err() {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        Some(FsError::OutOfMemory),
+                        None,
+                    );
+                }
+                buf.resize(4096, 0);
+                let n = match f.read(0, &mut buf).await {
+                    Ok(n) => n,
+                    Err(e) => {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(e), None);
+                    }
+                };
+                let target = match core::str::from_utf8(&buf[..n]) {
+                    Ok(target) => target,
+                    Err(_) => {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::InvalidPath),
+                            None,
+                        );
+                    }
+                };
+                // A magic link's readlink text is not a pathname — stop
+                // here so the caller jumps to the fd's own file.
+                if is_magic_link_target(target) {
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        None,
+                        Some(PinnedTarget::MagicLink {
+                            name: seg.clone().into_owned(),
+                        }),
+                    );
+                }
+                let absolute = target.starts_with('/');
+                if absolute {
+                    // Restart from the pinned root for absolute targets.
+                    parent_chain.clear();
+                    current = pinned_root.dentry.clone();
+                    current_mount = pinned_root.mount.clone();
+                }
+                // Splice target components at the front of remaining.
+                // Push in reverse so the first target component pops
+                // off the queue next.
+                let target_component_count = target.split('/').filter(|s| !s.is_empty()).count();
+                if remaining.try_reserve(target_component_count).is_err() {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(
+                        current,
+                        current_mount,
+                        remaining,
+                        Some(FsError::OutOfMemory),
+                        None,
+                    );
+                }
+                for component in target.rsplit('/').filter(|s| !s.is_empty()) {
+                    let mut owned = alloc::string::String::new();
+                    if owned.try_reserve_exact(component.len()).is_err() {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(
+                            current,
+                            current_mount,
+                            remaining,
+                            Some(FsError::OutOfMemory),
+                            None,
+                        );
+                    }
+                    owned.push_str(component);
+                    remaining.push_front(alloc::borrow::Cow::Owned(owned));
+                }
+                continue;
+            }
+
+            if is_final {
+                // Last component, ordinary file. The caller renders the
+                // leaf from its parent dentry plus the name.
+                return outcome(
+                    current,
+                    current_mount,
+                    remaining,
+                    None,
+                    Some(PinnedTarget::Leaf {
+                        name: seg.clone().into_owned(),
+                    }),
+                );
+            }
+
+            // Intermediate: must be a directory we can descend into.
+            if kind != FileType::Dir {
+                remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                return outcome(
+                    current,
+                    current_mount,
+                    remaining,
+                    Some(FsError::NotFound),
+                    None,
+                );
+            }
+            let dir_token = pathwalk::lookup_token(&current, &seg);
+            let next = match current_dir.lookup_dir_async(&seg).await {
+                Ok(d) => d,
+                Err(FsError::Unsupported) => match current_dir.try_lookup_dir(&seg) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(e), None);
+                    }
+                },
+                Err(e) => {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(current, current_mount, remaining, Some(e), None);
+                }
+            };
+            let next_dentry = dir_token
+                .and_then(|token| pathwalk::cache_directory(&current, &seg, token, next.clone()))
+                .unwrap_or_else(|| pathwalk::reference_directory(&current, &seg, next));
+            if parent_chain.try_reserve(1).is_err() {
+                remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                return outcome(
+                    current,
+                    current_mount,
+                    remaining,
+                    Some(FsError::OutOfMemory),
+                    None,
+                );
+            }
+            parent_chain.push((current.clone(), current_mount.clone()));
+            let (next, next_mount) = match follow_down_mount(
+                mounts,
+                next_dentry,
+                &current_mount,
+                scope.no_xdev,
+                xdev_base,
+            ) {
+                Ok(next) => next,
+                Err(error) => {
+                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                    return outcome(current, current_mount, remaining, Some(error), None);
+                }
+            };
+            current = next;
+            current_mount = next_mount;
+        }
+        // We consumed every component without returning. Path resolved
+        // to `current` (a directory).
+        outcome(
+            current,
+            current_mount,
+            remaining,
+            None,
+            Some(PinnedTarget::Directory),
+        )
+    })
+}
+
 // ── Mount + VfsRegistry ────────────────────────────────────────────
 
 /// One mount in the global mount table. Owns the `FsInstance` (so
@@ -4870,7 +5876,8 @@ impl fmt::Debug for Mount {
 /// mutable atomics — and a lookup must not mint a second `Mount` claiming
 /// the same id with a fresh handle, so lookups return this instead of a
 /// `Mount`. The pinned walk's follow-down needs `id` + `root`; the
-/// `..`-up crossing (Linux `follow_up`) needs `mountpoint` + `parent`.
+/// `..`-up crossing (Linux `follow_up`) needs `mountpoint` + `parent`;
+/// rendering a walked dentry back to a host path needs `path`.
 #[derive(Clone, Debug)]
 pub struct MountLink {
     /// This attachment's mount id.
@@ -4885,6 +5892,14 @@ pub struct MountLink {
     pub parent: Option<u64>,
     /// This attachment's superblock pin (`s_active`).
     pub active: Arc<super_active::SuperActive>,
+    /// Host-absolute path the attachment is mounted at — the prefix a
+    /// walked dentry renders under. Added by the L3 pinned walk (Refs
+    /// #3177): `d_path` renders inside the mount, `path` anchors it.
+    pub path: alloc::string::String,
+    /// Per-mount VFS flags snapshot (`MNT_*`, read at lookup time) —
+    /// the walk refuses symlinks on a `MNT_NOSYMFOLLOW` mount without
+    /// asking the string layer which mount a link lives on.
+    pub flags: u64,
 }
 
 impl MountLink {
@@ -4895,6 +5910,8 @@ impl MountLink {
             mountpoint: mount.mountpoint.clone(),
             parent: mount.parent,
             active: Arc::clone(&mount.active),
+            path: mount.path.clone(),
+            flags: mount.flags(),
         }
     }
 }
@@ -7624,6 +8641,21 @@ impl VfsRegistry {
     fn mount_link_by_id(&self, id: u64) -> Option<MountLink> {
         let q = self.inner.lock();
         q.iter().find(|m| m.id == id).map(MountLink::from_mount)
+    }
+
+    /// Public form of [`Self::mount_link_at_dentry`] for the pinned walk
+    /// (Refs #3177): the global registry answers follow-down the same way
+    /// a per-task namespace does, so the walk takes either behind one
+    /// [`PinnedMountLookup`].
+    pub fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
+        self.mount_link_at_dentry(dentry)
+    }
+
+    /// Public form of [`Self::mount_link_by_id`] for the pinned walk
+    /// (Refs #3177): the `..`-up crossing looks the covering mount up by
+    /// id on the registry exactly as on a namespace.
+    pub fn mount_by_id(&self, id: u64) -> Option<MountLink> {
+        self.mount_link_by_id(id)
     }
 
     /// ID of the visible mount covering `abs`.

@@ -45,7 +45,7 @@ pub(crate) fn sys_symlink(ctx: &mut dyn TrapContext) {
     // Resolve the link location against the cwd (the symlink *target*
     // stays verbatim — symlink targets may legitimately be relative).
     let last = LastComponent::of(&link_path);
-    let link_path = resolve_cwd_path(current_task_id(), &link_path);
+    let link_path = resolve_from_pin(current_task_id(), &link_path);
     symlink_absolute(ctx, &target_str, &link_path, last);
 }
 

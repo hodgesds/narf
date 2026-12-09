@@ -4,7 +4,7 @@
 
 //! Userspace ELF coredump generator.
 
-use crate::handlers::{poll_blocking, resolve_cwd_path, resolve_parent_dir_async};
+use crate::handlers::{poll_blocking, resolve_from_pin, resolve_parent_dir_async};
 #[cfg(target_arch = "x86_64")]
 use crate::user_task::with_user_task_ctx;
 use crate::user_task::UserState;
@@ -790,7 +790,7 @@ pub fn write_coredump(task: u64, signum: u32, state: &UserState) {
     };
     let regions = as_ref.regions_snapshot();
 
-    let path = resolve_cwd_path(task, &name);
+    let path = resolve_from_pin(task, &name);
 
     // Open/Create core file
     let (parent, leaf) = match resolve_parent_dir_async(&path) {
