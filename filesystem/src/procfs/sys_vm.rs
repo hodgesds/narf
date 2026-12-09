@@ -6,15 +6,21 @@
 //!
 //! # Fidelity notes
 //!
-//! NARF's memory subsystem is a physical-frame buddy allocator with a
-//! slab layer on top; it has no page-cache, no writeback infrastructure,
-//! and no swap device. Therefore most of these knobs are **accept-and-log
-//! stubs**: writes parse and store the value in an atomic so a subsequent
-//! read round-trips correctly, but no kernel path actually consults the
-//! stored value yet.  The header comment on each key says whether it is
-//! wired (affects real behaviour), a stub, or read-only computed.
+//! Some of these knobs are **accept-and-log stubs**: writes parse and store
+//! the value in an atomic so a subsequent read round-trips correctly, but no
+//! kernel path consults the stored value yet.  The header comment on each
+//! key says whether it is wired (affects real behaviour), a stub, or
+//! read-only computed.
 //!
 //! Keys that ARE wired:
+//!   - `dirty_ratio`, `dirty_bytes`, `dirty_background_ratio`,
+//!     `dirty_background_bytes` — the dirty-memory thresholds
+//!     `balance_dirty_pages` throttles writers against and the flusher
+//!     writes down to (`crate::writeback::dirty_throttle`). As on Linux,
+//!     setting a ratio zeroes its `_bytes` twin and the other way round.
+//!   - `dirty_writeback_centisecs`, `dirty_expire_centisecs` — the flusher's
+//!     period and the age at which it writes a dirty inode
+//!     (`crate::writeback`).
 //!   - `min_free_kbytes`  — drives the live `min` free-page reserve via
 //!     `narf_memory::reclaim::set_min_free_pages` (kB/4); the allocator's
 //!     watermark check and kswapd wake-up read the derived band. Read
@@ -42,7 +48,8 @@
 //!     are a cgroup subsystem concern, not `/proc/sys/vm`.
 //!
 //! Linux refs:
-//!   `mm/vmscan.c`   (swappiness, vfs_cache_pressure, dirty knobs)
+//!   `mm/vmscan.c`   (swappiness, vfs_cache_pressure)
+//!   `mm/page-writeback.c` `vm_page_writeback_sysctls[]` (dirty knobs)
 //!   `mm/oom_kill.c` (overcommit_*, panic_on_oom)
 //!   `mm/mmap.c`     (max_map_count, overcommit_memory)
 //!   `kernel/sysctl.c` vm_table[] array
@@ -54,6 +61,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::sys::register_sysctl;
 use super::sys::SysctlEntry;
+use crate::writeback::dirty_throttle;
 use crate::FsError;
 
 // ── Per-key storage cells ────────────────────────────────────────
@@ -62,12 +70,6 @@ use crate::FsError;
 // All statics are const-initialised to Linux defaults.
 
 static VFS_CACHE_PRESSURE: AtomicU64 = AtomicU64::new(100);
-static DIRTY_BACKGROUND_RATIO: AtomicU64 = AtomicU64::new(10);
-static DIRTY_BACKGROUND_BYTES: AtomicU64 = AtomicU64::new(0);
-static DIRTY_RATIO: AtomicU64 = AtomicU64::new(20);
-static DIRTY_BYTES: AtomicU64 = AtomicU64::new(0);
-static DIRTY_EXPIRE_CENTISECS: AtomicU64 = AtomicU64::new(3000);
-static DIRTY_WRITEBACK_CENTISECS: AtomicU64 = AtomicU64::new(500);
 static OVERCOMMIT_RATIO: AtomicU64 = AtomicU64::new(50);
 static OVERCOMMIT_KBYTES: AtomicU64 = AtomicU64::new(0);
 static MAX_MAP_COUNT: AtomicU64 = AtomicU64::new(65530);
@@ -185,75 +187,65 @@ pub fn register_all() {
         perms: 0o644,
     });
 
-    // dirty_background_ratio: 0-100; default 10. Stub.
+    // dirty_background_ratio: 0-100; default 10. WIRED: the share of
+    // dirtyable memory at which the flusher starts writing in the
+    // background. Writing it zeroes dirty_background_bytes
+    // (`dirty_background_ratio_handler`).
     register_sysctl(SysctlEntry {
         path: "vm/dirty_background_ratio",
-        read: || read_u64(&DIRTY_BACKGROUND_RATIO),
-        write: Some(|s| {
-            let v = parse_u64_max(s, 100)?;
-            DIRTY_BACKGROUND_RATIO.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        read: || read_val(dirty_throttle::dirty_background_ratio()),
+        write: Some(|s| dirty_throttle::set_dirty_background_ratio(parse_u64(s)?)),
         perms: 0o644,
     });
 
-    // dirty_background_bytes: default 0 (use ratio). Stub.
+    // dirty_background_bytes: default 0 (use the ratio). WIRED: the same
+    // threshold as a byte count. Writing it zeroes dirty_background_ratio;
+    // 0 is -EINVAL and more than 2^32 pages -ERANGE
+    // (`dirty_background_bytes_handler`).
     register_sysctl(SysctlEntry {
         path: "vm/dirty_background_bytes",
-        read: || read_u64(&DIRTY_BACKGROUND_BYTES),
-        write: Some(|s| {
-            let v = parse_u64(s)?;
-            DIRTY_BACKGROUND_BYTES.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        read: || read_val(dirty_throttle::dirty_background_bytes()),
+        write: Some(|s| dirty_throttle::set_dirty_background_bytes(parse_u64(s)?)),
         perms: 0o644,
     });
 
-    // dirty_ratio: 0-100; default 20. Stub.
+    // dirty_ratio: 0-100; default 20. WIRED: the share of dirtyable memory
+    // at which a task dirtying pages is made to wait for writeback
+    // (`balance_dirty_pages`). Writing it zeroes dirty_bytes
+    // (`dirty_ratio_handler`).
     register_sysctl(SysctlEntry {
         path: "vm/dirty_ratio",
-        read: || read_u64(&DIRTY_RATIO),
-        write: Some(|s| {
-            let v = parse_u64_max(s, 100)?;
-            DIRTY_RATIO.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        read: || read_val(dirty_throttle::dirty_ratio()),
+        write: Some(|s| dirty_throttle::set_dirty_ratio(parse_u64(s)?)),
         perms: 0o644,
     });
 
-    // dirty_bytes: default 0 (use ratio). Stub.
+    // dirty_bytes: default 0 (use the ratio). WIRED: the same threshold as
+    // a byte count. Writing it zeroes dirty_ratio; less than two pages is
+    // -EINVAL and more than 2^32 pages -ERANGE (`dirty_bytes_handler`).
     register_sysctl(SysctlEntry {
         path: "vm/dirty_bytes",
-        read: || read_u64(&DIRTY_BYTES),
-        write: Some(|s| {
-            let v = parse_u64(s)?;
-            DIRTY_BYTES.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        read: || read_val(dirty_throttle::dirty_bytes()),
+        write: Some(|s| dirty_throttle::set_dirty_bytes(parse_u64(s)?)),
         perms: 0o644,
     });
 
-    // dirty_expire_centisecs: default 3000. Stub.
+    // dirty_expire_centisecs: default 3000. WIRED: the periodic flusher pass
+    // writes inodes that have been dirty for longer than this.
     register_sysctl(SysctlEntry {
         path: "vm/dirty_expire_centisecs",
-        read: || read_u64(&DIRTY_EXPIRE_CENTISECS),
-        write: Some(|s| {
-            let v = parse_u64(s)?;
-            DIRTY_EXPIRE_CENTISECS.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        read: || read_val(dirty_throttle::dirty_expire_interval()),
+        write: Some(|s| dirty_throttle::set_dirty_expire_interval(parse_u64(s)?)),
         perms: 0o644,
     });
 
-    // dirty_writeback_centisecs: default 500. Stub.
+    // dirty_writeback_centisecs: default 500. WIRED: the flusher's period;
+    // 0 disables periodic writeback. A change wakes the flushers so it takes
+    // effect at once (`dirty_writeback_centisecs_handler`).
     register_sysctl(SysctlEntry {
         path: "vm/dirty_writeback_centisecs",
-        read: || read_u64(&DIRTY_WRITEBACK_CENTISECS),
-        write: Some(|s| {
-            let v = parse_u64(s)?;
-            DIRTY_WRITEBACK_CENTISECS.store(v, Ordering::Relaxed);
-            Ok(())
-        }),
+        read: || read_val(dirty_throttle::dirty_writeback_interval()),
+        write: Some(|s| dirty_throttle::set_dirty_writeback_interval(parse_u64(s)?)),
         perms: 0o644,
     });
 
@@ -609,8 +601,15 @@ kernel_test_in!(
 
 fn smoke_vm_dirty_background_bytes_default() -> TestResult {
     ensure_registered();
-    DIRTY_BACKGROUND_BYTES.store(0, Ordering::Relaxed);
-    match sysctl_read(&["sys", "vm", "dirty_background_bytes"]) {
+    // Setting the ratio is what puts the byte count back to 0.
+    let saved = dirty_throttle::__knobs_for_test();
+    let set = dirty_throttle::set_dirty_background_ratio(10);
+    let read = sysctl_read(&["sys", "vm", "dirty_background_bytes"]);
+    dirty_throttle::__restore_knobs_for_test(saved);
+    if set.is_err() {
+        return TestResult::Fail("vm/dirty_background_ratio 10 was refused");
+    }
+    match read {
         Some(s) if s == "0\n" => TestResult::Pass,
         _ => TestResult::Fail("vm/dirty_background_bytes default should be '0\\n'"),
     }

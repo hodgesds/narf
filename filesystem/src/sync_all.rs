@@ -16,12 +16,14 @@
 //! }
 //! ```
 //!
-//! NARF's filesystems have no separate writeback thread: a filesystem with
-//! dirty state commits it from its `syncfs` hook (btrfs: a full transaction
-//! commit plus device flush). So the walk here is one `syncfs` per superblock
-//! — every filesystem mounted anywhere, deduplicated
-//! ([`crate::all_mounted_filesystems`]) — followed by one cache flush per
-//! physical disk that this boot may have written.
+//! A filesystem's `syncfs` hook is Linux `sync_filesystem(sb)` for its
+//! superblock: one that buffers writes runs `writeback_inodes_sb` and
+//! `sync_inodes_sb` ([`crate::writeback`]) and then its own `->sync_fs`; one
+//! that writes through commits what it holds (btrfs: a full transaction
+//! commit plus device flush). So after waking every flusher the walk here is
+//! one `syncfs` per superblock — every filesystem mounted anywhere,
+//! deduplicated ([`crate::all_mounted_filesystems`]) — followed by one cache
+//! flush per physical disk that this boot may have written.
 //!
 //! Two callers: `sync(2)`, and `narf_power::orderly::emergency_sync` — the
 //! forced fallback of an orderly power-off whose userspace poweroff command
@@ -106,6 +108,9 @@ pub fn flush_block_devices() -> (usize, usize) {
 /// disk. Never fails as a whole; the report says what went wrong.
 pub async fn sync_all() -> SyncReport {
     RUNS.fetch_add(1, Ordering::AcqRel);
+    // Every device starts writing while the walk below syncs them one at a
+    // time.
+    crate::writeback::wakeup_flusher_threads(crate::writeback::WbReason::Sync);
     let filesystems = crate::all_mounted_filesystems();
     let (n, fs_errors) = sync_filesystems(&filesystems).await;
     let (disks_flushed, flush_errors) = flush_block_devices();

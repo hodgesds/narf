@@ -572,8 +572,11 @@ filesystem mounted in the initial table or in any live private mount
 namespace, and every superblock a lazy unmount detached while files on it
 are still open (§3.5.2), one per superblock (`backing_identity`;
 directory-rooted mounts win over file-rooted ones). `sync_all::sync_all() -> impl Future<Output =
-SyncReport>` is Linux `ksys_sync`: `syncfs` each of them, then
-`flush_block_devices()` — one flush per disk that has an entry the
+SyncReport>` is Linux `ksys_sync`: wake every flusher
+(`writeback::wakeup_flusher_threads(WbReason::Sync)`, §3.7a), `syncfs` each
+of them — Linux `sync_filesystem(sb)`, which for a filesystem with buffered
+writes is `writeback_inodes_sb`, `sync_inodes_sb` and its own `sync_fs` —
+then `flush_block_devices()` — one flush per disk that has an entry the
 `narf.disks` policy lets write (a read-only disk received no write from this
 boot). `sync(2)` and the emergency sync of a forced orderly power-off
 (`narf_power::orderly::emergency_sync`) use it; `reboot(2)` does not sync
@@ -2184,8 +2187,11 @@ its executable (`mm->exe_file`).
 
 When the last reference goes the superblock is shut down: `sync_filesystem`
 (`syncfs` through the root; nothing for a superblock whose `sb_flags` say
-read-only, as Linux returns early for `sb_rdonly`), then the release of the
-mount's module pins (`put_filesystem` after `kill_sb`). Errors are ignored,
+read-only, as Linux returns early for `sb_rdonly`), then
+`BackingDevInfo::unregister` on `FsInstance::bdi()` if the filesystem has a
+writeback context (`bdi_unregister`: the flusher stops and inodes a failed
+sync left dirty are let go, §3.7a), then the release of the mount's module
+pins (`put_filesystem` after `kill_sb`). Errors are ignored,
 as `generic_shutdown_super` ignores them.
 
 - `VfsRegistry::unmount` and `MountNamespace::unmount` remove the mount under
@@ -2374,7 +2380,9 @@ consumer can recognise aliases of the same `(filesystem, inode)` pair.
   in-memory inode. Its folios are updated in place, so it never hands out
   `&[u8]`: `FileFolio::read`/`write`/`zero` copy. `get_or_fill` is the same
   protocol as above (the filesystem's `->read_folio` is the `fill`);
-  `mark_dirty`/`take_dirty` drive writeback; `remove_from(page)` is
+  `mark_dirty` and `writeback_iter` drive writeback (§3.7a; `take_dirty` is
+  the older hand-everything-over form, for a mapping without a writeback
+  host); `remove_from(page)` is
   `truncate_inode_pages` (`PageCache::remove_range`: removes dirty folios and
   voids fills too — the bytes cease to exist), and `remove_range(first, end)`
   is `truncate_inode_pages_range`, the same for a hole punched mid-file.
@@ -2385,9 +2393,21 @@ consumer can recognise aliases of the same `(filesystem, inode)` pair.
   `FileOps::drop_behind(offset, len)` runs after such a transfer. `FileFolio::mmap_frame`
   returns the physical cache page and acquires one external alias reference;
   failed PTE publication or later unmap releases it through the shared-frame
-  hook. One strong folio hold spans all aliases, so a borrowed user PTE can
-  never outlive or race reclaim of its cache frame.
-- Reclaim evicts only clean folios whose sole reference is the cache's own.
+  hook. `FileMapping::mmap_frame(&folio, anchor)` is the same for a mapping
+  with a writeback host and also records which file page the frame is, so a
+  store through the mapping dirties it (§3.7a). One strong folio hold spans
+  all aliases, so a borrowed user PTE can never outlive or race reclaim of
+  its cache frame.
+- A resident folio is clean, dirty, under writeback, or both of the last
+  two (redirtied while its write is in flight). The dirty and writeback
+  folios are indexed per cache (Linux's `PAGECACHE_TAG_DIRTY`, `_TOWRITE`
+  and `_WRITEBACK` xarray marks), so writeback and the waits on it never
+  scan clean folios. A cache attached to a `BackingDevInfo`
+  (`PageCache::attach_bdi`) accounts `NR_FILE_PAGES`, `NR_FILE_DIRTY`,
+  `NR_WRITEBACK`, `NR_DIRTIED` and `NR_WRITTEN` and the bdi's `WB_*`
+  counters as folios change state.
+- Reclaim evicts only clean folios, not under writeback, whose sole
+  reference is the cache's own.
   A folio someone holds is in use *as the cache's copy* (a writer updating
   it, a reader copying out, a user mapping) — evicting it would let the next
   lookup refill a second, divergent copy (Linux reclaim likewise fails to
@@ -2403,8 +2423,9 @@ consumer can recognise aliases of the same `(filesystem, inode)` pair.
   does not nest with either and drops its last strong hold after unlocking.
 - Capacity, watermark reclaim, and shrinker counts are expressed in base
   pages, not folio heads. CLOCK recency and dirty/writeback state are per
-  folio; reclaim never splits a folio and never evicts a dirty folio or a
-  fill ticket. `PageCache::take_dirty(fs, inode, first, end)` hands dirty
+  folio; reclaim never splits a folio and never evicts a dirty folio, a
+  folio under writeback or a fill ticket; `invalidate_range` keeps both
+  kinds too. `PageCache::take_dirty(fs, inode, first, end)` hands dirty
   folios to writeback and clears their dirty bit (a failed writeback
   re-marks with `mark_dirty`).
 - Order-zero allocation is the guaranteed fast path. Higher-order allocation
@@ -2416,6 +2437,293 @@ consumer can recognise aliases of the same `(filesystem, inode)` pair.
   already caches.
 - Cache eviction: LRU-ish with a "recently used" second chance;
   explicit pressure hook from `memory/`.
+
+### 3.7a Writeback (buffered writes)
+
+`filesystem/src/writeback.rs` and `writeback/dirty_throttle.rs` are Linux's
+`fs/fs-writeback.c`, the `bdi_writeback` half of `mm/backing-dev.c`, the
+`filemap_fdatawrite*` family of `mm/filemap.c`, and `mm/page-writeback.c`.
+A filesystem that opts in does no device I/O in `write(2)`: it copies into
+the inode's `FileMapping`, marks the folio dirty and returns. The bytes
+reach the device from the superblock's flusher, from an integrity sync
+(`fsync`, `sync`, `syncfs`, unmount, remount read-only), or because a
+throttled writer kicked the flusher.
+
+**Opting in.** A filesystem that does not opt in keeps today's behaviour:
+nothing below runs for it.
+
+1. At mount, per superblock: `let bdi = BackingDevInfo::register(name)` and
+   `page_cache.attach_bdi(&bdi)` on the superblock's own `Arc<PageCache>`
+   (once, before any folio is dirtied; it answers `false` if the cache was
+   already attached). Return the bdi from `FsInstance::bdi()`.
+2. Per in-memory inode: `let wb = WbInode::new(&bdi, page_cache, fs_id, ino,
+   weak_node)` where `weak_node: Weak<dyn InodeWritebackOps>` is the node
+   itself, and build the inode's mapping with `FileMapping::with_host(wb)`
+   instead of `FileMapping::new`.
+3. Implement `InodeWritebackOps` on the node (`writepages`, and
+   `write_inode` if inode metadata is deferred).
+4. In `write`: copy into the folio, `mapping.mark_dirty(page)`, update the
+   in-memory inode, and after dropping every filesystem lock
+   `balance_dirty_pages_ratelimited(&wb).await` once per folio dirtied.
+5. `FileOps::fsync_range` = `filemap_write_and_wait_range(&wb, start, end)`
+   then the filesystem's own metadata sync; `FileOps::sync_file_range` =
+   `writeback::sync_file_range(&wb, start, end, flags)`; `syncfs` and
+   `FsInstance::sync_filesystem` = `writeback_inodes_sb(&bdi, WbReason::Sync)`,
+   `sync_inodes_sb(&bdi)`, then the filesystem's `sync_fs`, reporting
+   `bdi.check_errors()`.
+6. The node's drop calls `wb.evict()`; the last unlink calls
+   `wb.clear_nlink()`; the superblock's teardown calls `bdi.unregister()`
+   (the VFS does so after the final `sync_filesystem` of a deactivated
+   superblock, §3.5.2).
+7. `mmap_fault` hands out `mapping.mmap_frame(&folio, self.mmap_backing_identity())`
+   and does **not** mark the page dirty: the first store through the mapping
+   does (write-notify below).
+
+```rust
+// writeback.rs
+pub enum WbSyncMode { None /* WB_SYNC_NONE */, All /* WB_SYNC_ALL */ }
+pub enum WbReason { Background, Vmscan, Sync, Periodic, FsFreeSpace, ForkerThread }
+
+/// `struct writeback_control`. Offsets are bytes; `range_end` is inclusive.
+pub struct WritebackControl {
+    pub nr_to_write: i64,
+    pub pages_skipped: i64,
+    pub range_start: u64,
+    pub range_end: u64,
+    pub sync_mode: WbSyncMode,
+    pub for_kupdate: bool,
+    pub for_background: bool,
+    pub tagged_writepages: bool,
+    pub for_reclaim: bool,
+    pub range_cyclic: bool,
+    pub for_sync: bool,
+}
+impl WritebackControl {
+    pub fn sync_range(start: u64, end: u64) -> Self;   // WB_SYNC_ALL, nr_to_write = MAX
+    pub fn flush_range(start: u64, end: u64) -> Self;  // WB_SYNC_NONE
+}
+
+/// `->writepages` and `->write_inode`, implemented by the filesystem's node.
+pub trait InodeWritebackOps: Send + Sync {
+    fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()>;
+    fn write_inode<'a>(&'a self, wbc: &'a WritebackControl) -> FsFuture<'a, ()>; // default Ok
+}
+
+pub const I_DIRTY_SYNC: u32;      // inode changed; fdatasync need not write it
+pub const I_DIRTY_DATASYNC: u32;  // inode changed; fdatasync must write it
+pub const I_DIRTY_PAGES: u32;     // the mapping has dirty folios
+pub const I_DIRTY_INODE: u32 = I_DIRTY_SYNC | I_DIRTY_DATASYNC;
+pub const I_DIRTY: u32 = I_DIRTY_INODE | I_DIRTY_PAGES;
+
+/// The writeback fields of `struct inode` and its `struct address_space`.
+impl WbInode {
+    pub fn new(bdi: &Arc<BackingDevInfo>, cache: Arc<PageCache>, fs_id: u32,
+               ino: u64, ops: Weak<dyn InodeWritebackOps>) -> Arc<Self>;
+    pub fn mark_dirty(self: &Arc<Self>, flags: u32);  // __mark_inode_dirty
+    pub fn clear_nlink(&self);                        // i_nlink reached 0
+    pub fn evict(&self);                              // from the node's drop
+    pub fn set_error(&self, error: FsError);          // mapping_set_error
+    pub fn check_errors(&self) -> Result<(), FsError>;// filemap_check_errors
+    pub fn mapping_tagged_dirty(&self) -> bool;
+    pub fn mapping_tagged_writeback(&self) -> bool;
+    pub fn bdi(&self) -> &Arc<BackingDevInfo>;
+    pub fn ino(&self) -> u64;
+    pub fn state(&self) -> u32;                       // i_state
+}
+
+/// `struct backing_dev_info` + its one `struct bdi_writeback`.
+impl BackingDevInfo {
+    pub fn register(name: &str) -> Arc<Self>;
+    pub fn unregister(self: &Arc<Self>);
+    pub fn start_writeback(&self, reason: WbReason);  // wb_start_writeback
+    pub fn start_background_writeback(&self);         // wb_start_background_writeback
+    pub fn has_dirty_io(&self) -> bool;
+    pub fn writeback_in_progress(&self) -> bool;
+    pub fn check_errors(&self) -> Result<(), FsError>; // sb->s_wb_err, for syncfs
+}
+
+pub fn wakeup_flusher_threads(reason: WbReason);
+pub async fn writeback_inodes_sb(wb: &Arc<BackingDevInfo>, reason: WbReason);
+pub async fn sync_inodes_sb(wb: &Arc<BackingDevInfo>);
+pub async fn write_inode_now(inode: &Arc<WbInode>, sync: bool) -> Result<(), FsError>;
+pub async fn sync_inode_metadata(inode: &Arc<WbInode>, wait: bool) -> Result<(), FsError>;
+pub async fn filemap_fdatawrite_wbc(inode: &Arc<WbInode>, wbc: &mut WritebackControl) -> Result<(), FsError>;
+pub async fn filemap_fdatawrite_range(inode: &Arc<WbInode>, start: u64, end: u64) -> Result<(), FsError>;
+pub async fn filemap_flush_range(inode: &Arc<WbInode>, start: u64, end: u64) -> Result<(), FsError>;
+pub async fn filemap_fdatawait_range(inode: &Arc<WbInode>, start: u64, end: u64) -> Result<(), FsError>;
+pub async fn filemap_write_and_wait_range(inode: &Arc<WbInode>, start: u64, end: u64) -> Result<(), FsError>;
+pub async fn sync_file_range(inode: &Arc<WbInode>, start: u64, end: u64, flags: u32) -> Result<(), FsError>;
+pub const SYNC_FILE_RANGE_WAIT_BEFORE: u32 = 1;
+pub const SYNC_FILE_RANGE_WRITE: u32 = 2;
+pub const SYNC_FILE_RANGE_WAIT_AFTER: u32 = 4;
+
+// writeback/dirty_throttle.rs
+pub async fn balance_dirty_pages_ratelimited(inode: &Arc<WbInode>);
+pub fn global_dirty_limits() -> (u64 /* background */, u64 /* dirty */); // pages
+
+// page_cache.rs
+impl PageCache {
+    pub fn attach_bdi(self: &Arc<Self>, bdi: &Arc<BackingDevInfo>) -> bool;
+    pub fn bdi(&self) -> Option<&Arc<BackingDevInfo>>;
+}
+impl FileMapping {
+    pub fn with_host(host: Arc<WbInode>) -> Self;
+    pub fn host(&self) -> Option<&Arc<WbInode>>;
+    pub fn mark_dirty(&self, page: u64) -> bool;      // folio_mark_dirty + I_DIRTY_PAGES
+    pub fn mmap_frame(&self, folio: &FileFolio, anchor: usize) -> u64;
+    pub fn writeback_iter(&self) -> WritebackIter<'_>;
+    pub async fn wait_writeback_range(&self, first_page: u64, end_page: u64); // folio_wait_writeback
+}
+impl WritebackIter<'_> {
+    /// Linux `writeback_iter`: the next dirty folio, with its dirty flag
+    /// cleared, its user mappings write-protected and writeback set.
+    pub async fn next(&mut self, wbc: &mut WritebackControl,
+                      error: &mut Result<(), FsError>) -> Option<WritebackFolio>;
+}
+impl WritebackFolio {
+    pub fn page(&self) -> u64;               // first file page
+    pub fn pages(&self) -> usize;
+    pub fn folio(&self, index: usize) -> FileFolio;
+    pub fn mapped(&self) -> bool;            // was ever handed to a user mapping
+    pub fn end(self, result: Result<(), FsError>);     // folio_end_writeback (+ mapping_set_error)
+    pub fn redirty(self, wbc: &mut WritebackControl);  // folio_redirty_for_writepage
+}
+pub fn install_mkclean_hook(hook: fn(anchor: usize, offset: u64, phys: u64));
+pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool>;
+pub fn mapped_folio_write_fault(phys: u64) -> bool;
+
+// lib.rs
+trait FileOps {
+    fn fsync_range<'a>(&'a self, start: u64, end: u64, data_only: bool) -> FsFuture<'a, ()>; // default: fsync(data_only)
+    fn sync_file_range<'a>(&'a self, start: u64, end: u64, flags: u32) -> FsFuture<'a, ()>;  // default: Ok
+}
+trait FsInstance {
+    fn bdi(&self) -> Option<Arc<writeback::BackingDevInfo>>; // default: None
+}
+```
+
+**`->writepages`.** The canonical body, which applies the range,
+`nr_to_write`, sync-mode, `tagged_writepages` and `range_cyclic` rules of
+Linux `writeback_iter` for the filesystem:
+
+```rust
+fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+    Box::pin(async move {
+        let mut iter = self.mapping.writeback_iter();
+        let mut error = Ok(());
+        while let Some(folio) = iter.next(wbc, &mut error).await {
+            error = self.write_folio(&folio).await;   // device I/O
+            folio.end(error);
+        }
+        error
+    })
+}
+```
+
+- A folio returned by `next` is no longer dirty and is under writeback until
+  `end` or `redirty`; a `WritebackFolio` dropped without either is
+  redirtied. `end(Err(e))` records `e` on the mapping (reported once by the
+  next integrity sync, out-of-space first) and leaves the folio clean, as
+  Linux does for a failed write; `redirty` is for "cannot write this now"
+  and counts in `wbc.pages_skipped`.
+- Under `WbSyncMode::All` (and `tagged_writepages`) the pass tags the folios
+  dirty at its start and writes exactly those; it waits for a folio already
+  under writeback, remembers the first error and continues. Under
+  `WbSyncMode::None` it skips folios under writeback and stops at the first
+  error or when `nr_to_write` is used up.
+- `writepages` is called with no writeback lock held and may run
+  concurrently with `write(2)`, a mapping fault and truncate on the same
+  inode. There are no stable pages: a `write(2)` may modify a folio that is
+  under writeback (it is then dirty again). A filesystem that checksums or
+  compresses must snapshot the bytes it submits (`FileFolio::read`) or wait
+  with `FileMapping::wait_writeback_range`.
+- A path that removes folios whose blocks it then frees (truncate, hole
+  punch, collapse) must exclude or wait for writeback of them first:
+  `remove_range` drops a folio under writeback from the cache, and its
+  in-flight write still completes.
+
+**Dirty inodes.** `FileMapping::mark_dirty` tags the folio dirty and, when
+that folio was clean, calls `WbInode::mark_dirty(I_DIRTY_PAGES)`; a
+filesystem that defers inode writes calls `mark_dirty(I_DIRTY_SYNC |
+I_DIRTY_DATASYNC)` itself. A clean inode joins the head of its bdi's
+`b_dirty` stamped with `jiffies` (`dirtied_when`), and the first one arms
+the flusher. An inode on a writeback list holds a strong reference to its
+node, so dirty data outlives the last `close`; an unlinked inode
+(`clear_nlink`) is not held, and its pages are discarded at the last drop
+(Linux `generic_drop_inode` + `truncate_inode_pages_final`).
+
+**Flusher.** Each bdi has one delayed work item on the unbound `writeback`
+workqueue (`bdi_wq()`); Linux `wb_workfn` → `wb_do_writeback`. It runs
+  - every `dirty_writeback_centisecs`, writing inodes whose `dirtied_when` is
+    older than `dirty_expire_centisecs` (`wb_check_old_data_flush`,
+    `for_kupdate`);
+  - while global dirty memory is over the background threshold
+    (`wb_check_background_flush`, `for_background`) — kicked by a writer in
+    `balance_dirty_pages`;
+  - on demand: `wakeup_flusher_threads` (`sync(2)`, and memory reclaim that
+    fell short of its target, through
+    `narf_memory::reclaim::set_flusher_wake_hook`) and
+    `BackingDevInfo::start_writeback`.
+
+`queue_io` moves expired inodes from `b_dirty` to `b_io`;
+`writeback_sb_inodes` writes each in slices of `writeback_chunk_size` and
+requeues it by Linux's `requeue_inode` rules (`b_more_io` when the slice ran
+out, `redirty_tail` when it made no progress, back to `b_dirty` when only
+the inode is dirty). `writeback_inodes_sb` and `sync_inodes_sb` run the same
+pass in the calling task and return when it is done; `sync_inodes_sb` then
+waits for every folio under writeback on the superblock.
+
+**Throttling.** `balance_dirty_pages_ratelimited` charges the calling task
+for the folios it dirtied and, past its ratelimit, runs Linux
+`balance_dirty_pages`: below the freerun ceiling `(background + dirty) / 2`
+it returns at once; above it the task sleeps for
+`pages_dirtied / task_ratelimit` (bounded by `wb_min_pause`/`wb_max_pause`,
+200 ms at most), where `task_ratelimit` follows the bdi's measured write
+bandwidth and Linux's position-ratio control curve. The sleep is killable.
+Thresholds are computed from dirtyable memory (free frames above the high
+watermark plus file pages) and the live knobs:
+
+| `/proc/sys/vm/` | Default | Effect |
+|---|---|---|
+| `dirty_background_ratio` | 10 | background threshold, % of dirtyable memory; writing it zeroes `dirty_background_bytes` |
+| `dirty_background_bytes` | 0 | the same in bytes; writing a non-zero value zeroes the ratio; 0 is EINVAL |
+| `dirty_ratio` | 20 | throttle threshold, %; writing it zeroes `dirty_bytes` |
+| `dirty_bytes` | 0 | the same in bytes; less than two pages is EINVAL |
+| `dirty_writeback_centisecs` | 500 | flusher period; 0 disables the periodic pass; a write wakes every flusher |
+| `dirty_expire_centisecs` | 3000 | age at which the periodic pass writes an inode |
+
+`/proc/vmstat` reports `nr_file_pages`, `nr_dirty`, `nr_writeback`,
+`nr_dirtied`, `nr_written`, `nr_dirty_threshold` and
+`nr_dirty_background_threshold`; `/proc/meminfo` reports `Dirty:` and
+`Writeback:`.
+
+**Mapped pages (`page_mkwrite` / `folio_mkclean`).** A folio of a hosted
+mapping handed to a `MAP_SHARED` mapping (`FileMapping::mmap_frame(&folio,
+anchor)`, `anchor` = `FileOps::mmap_backing_identity()`) is installed
+writable only while it is dirty. The layer that owns user page tables
+routes `narf_memory`'s shared-page write hooks to
+`mapped_folio_write_enabled(phys)` (`Some(dirty)` for a tracked frame) and
+`mapped_folio_write_fault(phys)` (the first store: dirties the folio and the
+inode, then the PTE becomes writable), and installs
+`install_mkclean_hook`, which `WritebackIter::next` calls after clearing a
+mapped folio's dirty flag and before the filesystem reads its bytes: the
+hook re-installs the page's PTEs read-only in every address space mapping
+`(anchor, offset)`. A store after that faults and dirties the folio again,
+so no store is lost and a page written once is written back once.
+
+**Lock order.** `BackingDevInfo::list_lock` → `WbInode::i_lock` → the page
+cache lock. All are `IrqSafeSpinLock`s, never held across `.await`, a
+filesystem callback, or a wake. Nothing on the write path is shared between
+superblocks: the bdi registry is taken only by `sync(2)`, reclaim's flusher
+wake and (un)mount. The mapped-folio registry lock is taken alone.
+
+**LINUX-GAPs.** One `bdi_writeback` per superblock (no cgroup writeback, no
+memcg dirty domains); no lazytime (`I_DIRTY_TIME`), `laptop_mode`,
+`strictlimit` or per-bdi `min_ratio`/`max_ratio`; writeback errors are
+`AS_EIO`/`AS_ENOSPC` flags, not an `errseq_t` per open file; integrity
+passes run in the caller instead of being queued to the flusher; a store
+through a mapping is not throttled in the fault and does not update mtime;
+the per-task throttle state is a fixed hashed table.
 
 ### 3.8 Linux FUSE compatibility
 
@@ -2495,7 +2803,12 @@ the conservative synthetic default.
 
 `FileOps::flush` runs on descriptor close when `FileOps::has_flush` reports
 an implementation hook, and `FileOps::fsync` backs Linux
-`fsync(2)`/`fdatasync(2)`. FUSE files translate these to `FUSE_FLUSH` and
+`fsync(2)`/`fdatasync(2)`. `FileOps::fsync_range(start, end, data_only)` is
+`vfs_fsync_range` over the inclusive byte range — what `O_SYNC`/`O_DSYNC`
+and `RWF_SYNC`/`RWF_DSYNC` writes call for the bytes they wrote
+(`generic_write_sync`) — and defaults to `fsync(data_only)`;
+`FileOps::sync_file_range(start, end, flags)` backs `sync_file_range(2)`
+and defaults to success (nothing is cached to write). FUSE files translate these to `FUSE_FLUSH` and
 `FUSE_FSYNC`; non-FUSE implementations default to success and skip the
 no-op future when they have no volatile backing state. Directory descriptors
 forward the same operation through `DirOps`; FUSE opens a directory

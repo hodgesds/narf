@@ -67,10 +67,34 @@
 //! Two pressures shrink the cache, both evicting only CLEAN, resident folios
 //! via a CLOCK (second-chance approximate-LRU): a hard resident-page ceiling
 //! ([`PageCache::with_capacity`]) and a free-memory watermark
-//! ([`set_low_watermark_pages`]). Dirty folios still owe a writeback and fill
-//! tickets own no frame; neither is ever evicted.
+//! ([`set_low_watermark_pages`]). Dirty folios still owe a writeback, folios
+//! under writeback are being read by the device, and fill tickets own no
+//! frame; none of them is ever evicted.
+//!
+//! # Dirty and writeback state
+//!
+//! A resident folio carries Linux's `PG_dirty` and `PG_writeback`, and the
+//! index keeps the matching tag sets (`PAGECACHE_TAG_DIRTY`,
+//! `PAGECACHE_TAG_TOWRITE`, `PAGECACHE_TAG_WRITEBACK`), so a writeback pass
+//! finds the next dirty folio of an inode in O(log n) however many clean
+//! folios surround it. A cache attached to a [`BackingDevInfo`]
+//! ([`PageCache::attach_bdi`]) accounts every transition in the global
+//! (`NR_FILE_DIRTY`, `NR_WRITEBACK`, ...) and per-device (`WB_*`) counters
+//! the dirty throttle reads; see [`crate::writeback`].
+//!
+//! A folio handed to a user mapping ([`FileMapping::mmap_frame`]) is dirtied
+//! by stores the kernel does not see, so it is tracked the way Linux tracks a
+//! shared file folio. Its PTEs carry the write bit only while the folio is
+//! dirty ([`mapped_folio_write_enabled`]); the first store to a clean one
+//! faults and dirties it ([`mapped_folio_write_fault`], Linux
+//! `page_mkwrite`); and writeback, having cleared the dirty flag, has every
+//! mapping's PTE re-installed read-only before it reads the bytes
+//! ([`install_mkclean_hook`], Linux `folio_mkclean`). The order is what makes
+//! this safe without a folio lock: a PTE installed after the flag is cleared
+//! is read-only, a store before the write-protect is in the bytes writeback
+//! reads, and a store after it faults and dirties the folio again.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::future::Future;
@@ -78,8 +102,11 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
+use crate::writeback::{
+    self, BackingDevInfo, NodeStat, WbInode, WbSyncMode, WritebackControl, I_DIRTY_PAGES,
+};
 use crate::FsError;
 
 // Allocation under `Inner` (see the module docs) is only deadlock-free while
@@ -194,6 +221,19 @@ struct MappedFileFolio {
     folio: Weak<CacheFolio>,
     hold: Option<Arc<CacheFolio>>,
     aliases: usize,
+    /// Set when the page was offered through [`FileMapping::mmap_frame`] of
+    /// a mapping with writeback: stores to it are tracked.
+    owner: Option<MappedOwner>,
+}
+
+/// Whose page a mapped folio is, for dirty tracking.
+struct MappedOwner {
+    mapping: FileMapping,
+    /// The file page.
+    page: u64,
+    /// The file's [`crate::FileOps::mmap_backing_identity`]: what the
+    /// reverse map of user mappings is keyed by.
+    anchor: usize,
 }
 
 static MAPPED_FILE_FOLIOS: IrqSafeSpinLock<BTreeMap<u64, MappedFileFolio>> =
@@ -410,15 +450,20 @@ impl Drop for CacheFolio {
         // A mapping hold makes final drop impossible while aliases remain.
         // Remove weak registrations left by a fault whose PTE publication
         // failed, so repeated failed faults cannot grow the registry forever.
-        {
-            let mut mapped = MAPPED_FILE_FOLIOS.lock();
-            let base = self.frame.start_address().raw();
-            for page in 0..self.page_count() {
-                let phys = base + (page * PAGE_SIZE) as u64;
+        let base = self.frame.start_address().raw();
+        for page in 0..self.page_count() {
+            let phys = base + (page * PAGE_SIZE) as u64;
+            let stale = {
+                let mut mapped = MAPPED_FILE_FOLIOS.lock();
                 if mapped.get(&phys).is_some_and(|entry| entry.aliases == 0) {
-                    mapped.remove(&phys);
+                    mapped.remove(&phys)
+                } else {
+                    None
                 }
-            }
+            };
+            // An entry names its mapping, whose cache may go with it: not
+            // under the registry lock.
+            drop(stale);
         }
         if self.order == 0 {
             narf_memory::free_frame(self.frame);
@@ -517,8 +562,20 @@ impl core::ops::Deref for FolioSlice {
 /// What occupies one folio-head key.
 #[derive(Debug)]
 enum SlotState {
-    /// Uptodate folio. `dirty` folios still owe a writeback.
-    Resident { folio: Arc<CacheFolio>, dirty: bool },
+    /// Uptodate folio.
+    Resident {
+        folio: Arc<CacheFolio>,
+        /// `PG_dirty`: the folio owes a writeback.
+        dirty: bool,
+        /// `PG_writeback`: the folio is being written to the device.
+        writeback: bool,
+        /// The folio was offered to a user mapping: clearing `dirty` for
+        /// writeback must write-protect its PTEs. Stays set once set; a
+        /// folio no longer mapped costs one registry lookup per writeback.
+        mapped: bool,
+        /// Tasks waiting for `writeback` to clear.
+        wb_waiters: Vec<Waker>,
+    },
     /// A fill is reading this folio's `pages` pages. Linux's locked,
     /// !uptodate folio: concurrent misses on any covered page park in
     /// `waiters`; an invalidation of any covered page removes the ticket.
@@ -560,6 +617,165 @@ struct Inner {
     /// reads the frame allocator (a lock + sum), so it is rate-limited
     /// to once per [`WATERMARK_CHECK_INTERVAL`] inserts.
     since_watermark_check: usize,
+    /// `PAGECACHE_TAG_DIRTY`: the heads of the dirty folios.
+    dirty: BTreeSet<PageKey>,
+    /// `PAGECACHE_TAG_TOWRITE`: the folios a tagged writeback pass set out
+    /// to write.
+    towrite: BTreeSet<PageKey>,
+    /// `PAGECACHE_TAG_WRITEBACK`: the folios under writeback.
+    writeback: BTreeSet<PageKey>,
+}
+
+/// Why a resident folio left the index, for [`Inner::untag`].
+struct Untagged {
+    was_dirty: bool,
+    waiters: Vec<Waker>,
+}
+
+impl Inner {
+    /// The resident slot at `key` left the index: drop its tags. Returns
+    /// whether it was dirty (a cancelled writeback) and the tasks waiting
+    /// for its writeback, which the caller wakes once the lock is dropped.
+    fn untag(&mut self, key: PageKey, state: SlotState) -> (Option<Arc<CacheFolio>>, Untagged) {
+        match state {
+            SlotState::Resident {
+                folio,
+                dirty,
+                writeback,
+                wb_waiters,
+                ..
+            } => {
+                if dirty {
+                    self.dirty.remove(&key);
+                }
+                if writeback {
+                    self.writeback.remove(&key);
+                }
+                if !self.towrite.is_empty() {
+                    self.towrite.remove(&key);
+                }
+                (
+                    Some(folio),
+                    Untagged {
+                        was_dirty: dirty,
+                        waiters: wb_waiters,
+                    },
+                )
+            }
+            SlotState::Filling { waiters, .. } => (
+                None,
+                Untagged {
+                    was_dirty: false,
+                    waiters,
+                },
+            ),
+        }
+    }
+}
+
+/// The first and last possible keys of `(fs_id, inode)`.
+fn inode_bounds(fs_id: u32, inode: u64) -> (PageKey, PageKey) {
+    (
+        PageKey {
+            fs_id,
+            inode,
+            page_off: 0,
+        },
+        PageKey {
+            fs_id,
+            inode,
+            page_off: u64::MAX,
+        },
+    )
+}
+
+/// What [`PageCache::writeback_get`] found.
+pub(crate) enum WritebackGet {
+    /// No folio left to write in the range.
+    Done,
+    /// The next folio is under writeback and the pass must wait for it.
+    Busy(PageKey),
+    /// The folio at `key` went from dirty to under writeback. `mapped`: a
+    /// user mapping was offered it.
+    Got {
+        key: PageKey,
+        folio: Arc<CacheFolio>,
+        mapped: bool,
+    },
+}
+
+/// `folio_mkclean`, as far as this crate can do it: have every user mapping
+/// of file page `offset` (bytes) of the file `anchor`, backed by frame
+/// `phys`, re-installed from [`mapped_folio_write_enabled`]'s current answer.
+static MKCLEAN_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the reverse-map walk [`FileMapping::writeback_iter`] uses to
+/// write-protect a mapped folio it is about to write (Linux `folio_mkclean`).
+/// `hook(anchor, offset, phys)` must re-install, in every address space that
+/// maps byte `offset` of the file whose
+/// [`crate::FileOps::mmap_backing_identity`] is `anchor`, the PTE that maps
+/// frame `phys`, and invalidate the TLB entries for it, before it returns.
+/// The layer that owns the user mappings installs it together with the
+/// memory crate's write-notify hooks, which it routes to
+/// [`mapped_folio_write_enabled`] and [`mapped_folio_write_fault`].
+pub fn install_mkclean_hook(hook: fn(anchor: usize, offset: u64, phys: u64)) {
+    MKCLEAN_HOOK.store(hook as usize, Ordering::Release);
+}
+
+fn mkclean_hook() -> Option<fn(usize, u64, u64)> {
+    let raw = MKCLEAN_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: only `install_mkclean_hook` stores here, a
+    // `fn(usize, u64, u64)`.
+    Some(unsafe { core::mem::transmute::<usize, fn(usize, u64, u64)>(raw) })
+}
+
+/// The tracked owner of mapped frame `phys`, if it has one: its mapping, its
+/// file page and the folio the registry knows it by.
+fn mapped_owner(phys: u64) -> Option<(FileMapping, u64, Weak<CacheFolio>)> {
+    let mapped = MAPPED_FILE_FOLIOS.lock();
+    let entry = mapped.get(&(phys & !(PAGE_SIZE as u64 - 1)))?;
+    let owner = entry.owner.as_ref()?;
+    Some((owner.mapping.clone(), owner.page, entry.folio.clone()))
+}
+
+/// May a PTE that maps frame `phys` in a writable shared mapping carry the
+/// write bit now? `Some(true)` only while the folio is dirty, so the first
+/// store to a clean one faults (Linux `vma_wants_writenotify`). `None`: not
+/// a page offered through [`FileMapping::mmap_frame`] of a mapping with
+/// writeback, so not this cache's to restrict.
+///
+/// Called by the memory crate's `write_enabled` hook with an address-space
+/// lock held: it takes only this crate's spinlocks.
+pub fn mapped_folio_write_enabled(phys: u64) -> Option<bool> {
+    let (mapping, page, folio) = mapped_owner(phys)?;
+    // A folio no longer in the cache (truncated away under the mapping) has
+    // no writeback to keep honest.
+    Some(
+        mapping
+            .cache
+            .folio_dirty(mapping.key(page), &folio)
+            .unwrap_or(true),
+    )
+}
+
+/// A store hit a read-only PTE that maps frame `phys` in a writable shared
+/// mapping: dirty the folio and its inode (Linux `page_mkwrite` →
+/// `folio_mark_dirty`). Returns `false` when `phys` is not a tracked page
+/// (see [`mapped_folio_write_enabled`]); after `true` that function answers
+/// `Some(true)` and the fault path installs the PTE writable.
+///
+/// Called by the memory crate's `write_notify` hook with an address-space
+/// lock held: it takes only spinlocks and never waits, so unlike Linux
+/// `fault_dirty_shared_page` it does not throttle the dirtier.
+pub fn mapped_folio_write_fault(phys: u64) -> bool {
+    let Some((mapping, page, folio)) = mapped_owner(phys) else {
+        return false;
+    };
+    mapping.dirty_folio(page, Some(&folio));
+    true
 }
 
 /// Inserts between free-memory watermark probes. 64 pages (256 KiB of
@@ -578,6 +794,9 @@ pub struct PageCache {
     max_pages: usize,
     /// Source of unique fill tickets.
     next_ticket: AtomicU64,
+    /// The writeback context of the superblock this cache belongs to, once
+    /// attached. Dirty and writeback pages are accounted to it.
+    bdi: OnceLock<Arc<BackingDevInfo>>,
 }
 
 /// Result of [`PageCache::get_or_fill`].
@@ -640,10 +859,32 @@ impl PageCache {
                 resident_pages: 0,
                 clock: VecDeque::new(),
                 since_watermark_check: 0,
+                dirty: BTreeSet::new(),
+                towrite: BTreeSet::new(),
+                writeback: BTreeSet::new(),
             }),
             max_pages,
             next_ticket: AtomicU64::new(1),
+            bdi: OnceLock::new(),
         }
+    }
+
+    /// Make `bdi` this cache's writeback context (Linux `super_setup_bdi`):
+    /// from now on dirty and writeback folios are accounted to it, and its
+    /// `sync` waits on this cache. One cache per device and one device per
+    /// cache; returns `false` if either already has a partner. Folios of an
+    /// attached cache must be dirtied through a [`FileMapping`] built with
+    /// [`FileMapping::with_host`], so their inode is queued for writeback.
+    pub fn attach_bdi(self: &Arc<Self>, bdi: &Arc<BackingDevInfo>) -> bool {
+        if self.bdi.get().is_some() || !bdi.set_cache(self) {
+            return false;
+        }
+        self.bdi.set(bdi.clone()).is_ok()
+    }
+
+    /// The attached writeback context.
+    pub fn bdi(&self) -> Option<&Arc<BackingDevInfo>> {
+        self.bdi.get()
     }
 
     /// The head of the slot (resident folio or fill ticket) covering `key`.
@@ -840,6 +1081,9 @@ impl PageCache {
                 SlotState::Resident {
                     folio,
                     dirty: false,
+                    writeback: false,
+                    mapped: false,
+                    wb_waiters: Vec::new(),
                 },
             );
             waiters = match old {
@@ -848,6 +1092,7 @@ impl PageCache {
             };
             g.clock.push_back(head);
             g.resident_pages = g.resident_pages.saturating_add(page_count);
+            writeback::node_stat_mod(NodeStat::FilePages, page_count as i64);
             self.enforce_limits(&mut g, page_count);
         }
         for w in waiters {
@@ -916,35 +1161,52 @@ impl PageCache {
         }
 
         let folio = Arc::new(folio);
+        let fresh = SlotState::Resident {
+            folio,
+            dirty: false,
+            writeback: false,
+            mapped: false,
+            wb_waiters: Vec::new(),
+        };
+        let mut replaced = None;
         match g.folios.get_mut(&key) {
             Some(slot) => {
                 let old_pages = slot.pages();
-                slot.state = SlotState::Resident {
-                    folio,
-                    dirty: false,
-                };
+                let old = core::mem::replace(&mut slot.state, fresh);
                 slot.referenced = true;
                 g.resident_pages = g
                     .resident_pages
                     .saturating_sub(old_pages)
                     .saturating_add(page_count);
+                writeback::node_stat_mod(NodeStat::FilePages, page_count as i64 - old_pages as i64);
+                replaced = Some((old_pages, g.untag(key, old)));
             }
             None => {
                 g.folios.insert(
                     key,
                     Slot {
-                        state: SlotState::Resident {
-                            folio,
-                            dirty: false,
-                        },
+                        state: fresh,
                         referenced: false,
                     },
                 );
                 g.clock.push_back(key);
                 g.resident_pages = g.resident_pages.saturating_add(page_count);
+                writeback::node_stat_mod(NodeStat::FilePages, page_count as i64);
             }
         }
         self.enforce_limits(&mut g, page_count);
+        drop(g);
+        if let Some((old_pages, (old_folio, untagged))) = replaced {
+            if untagged.was_dirty {
+                if let Some(bdi) = self.bdi.get() {
+                    writeback::account_cleaned(bdi, old_pages);
+                }
+            }
+            for waker in untagged.waiters {
+                waker.wake();
+            }
+            drop(old_folio);
+        }
         true
     }
 
@@ -999,8 +1261,16 @@ impl PageCache {
     /// resident folio is cloned out of the index under this same lock.
     fn evictable(slot: &Slot, max_pages: usize) -> bool {
         match &slot.state {
-            SlotState::Resident { folio, dirty } => {
-                !*dirty && folio.page_count() <= max_pages && Arc::strong_count(folio) == 1
+            SlotState::Resident {
+                folio,
+                dirty,
+                writeback,
+                ..
+            } => {
+                !*dirty
+                    && !*writeback
+                    && folio.page_count() <= max_pages
+                    && Arc::strong_count(folio) == 1
             }
             SlotState::Filling { .. } => false,
         }
@@ -1042,6 +1312,7 @@ impl PageCache {
                     let pages = slot.pages();
                     inner.folios.remove(&k); // cold + clean → evict
                     inner.resident_pages = inner.resident_pages.saturating_sub(pages);
+                    Self::evicted(inner, k, pages);
                     return pages;
                 }
             }
@@ -1060,25 +1331,96 @@ impl PageCache {
                 let slot = inner.folios.remove(&k).expect("checked above");
                 let pages = slot.pages();
                 inner.resident_pages = inner.resident_pages.saturating_sub(pages);
+                Self::evicted(inner, k, pages);
                 return pages;
             }
         }
         0
     }
 
+    /// A clean folio left the index through reclaim: its share of
+    /// `NR_FILE_PAGES` goes, and a stale to-write tag with it.
+    fn evicted(inner: &mut Inner, key: PageKey, pages: usize) {
+        if !inner.towrite.is_empty() {
+            inner.towrite.remove(&key);
+        }
+        writeback::node_stat_mod(NodeStat::FilePages, -(pages as i64));
+    }
+
+    /// `folio_test_set_dirty` and the dirty tag, with the accounting of
+    /// `folio_account_dirtied`. Returns the pages newly dirtied (0 for a
+    /// folio that was dirty already), or `None` when no resident folio
+    /// covers `key` — or, with `same`, when the folio there is another one.
+    fn set_dirty(&self, key: PageKey, same: Option<&Weak<CacheFolio>>) -> Option<usize> {
+        let newly = {
+            let mut g = self.inner.lock();
+            let base = Self::containing_key(&g, key)?;
+            let pages = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
+                Some(SlotState::Resident { folio, dirty, .. }) => {
+                    if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), Arc::as_ptr(folio))) {
+                        return None;
+                    }
+                    if *dirty {
+                        0
+                    } else {
+                        *dirty = true;
+                        folio.page_count()
+                    }
+                }
+                _ => return None,
+            };
+            if pages != 0 {
+                g.dirty.insert(base);
+            }
+            pages
+        };
+        if newly != 0 {
+            if let Some(bdi) = self.bdi.get() {
+                writeback::account_dirtied(bdi, newly);
+            }
+        }
+        Some(newly)
+    }
+
     /// Mark the resident folio containing `key` dirty. Returns `false` when
     /// no resident folio covers `key`.
+    ///
+    /// In a cache attached to a backing device this does not queue the inode
+    /// for writeback: dirty file pages through [`FileMapping::mark_dirty`].
     pub fn mark_dirty(&self, key: PageKey) -> bool {
+        self.set_dirty(key, None).is_some()
+    }
+
+    /// Whether the folio at `key` is `same` and dirty; `None` when it is not
+    /// `same` (or not resident).
+    fn folio_dirty(&self, key: PageKey, same: &Weak<CacheFolio>) -> Option<bool> {
+        let g = self.inner.lock();
+        let base = Self::containing_key(&g, key)?;
+        match g.folios.get(&base).map(|slot| &slot.state) {
+            Some(SlotState::Resident { folio, dirty, .. })
+                if core::ptr::eq(same.as_ptr(), Arc::as_ptr(folio)) =>
+            {
+                Some(*dirty)
+            }
+            _ => None,
+        }
+    }
+
+    /// Note that the folio `folio` at `key` was offered to a user mapping.
+    fn set_mapped(&self, key: PageKey, folio: &Arc<CacheFolio>) {
         let mut g = self.inner.lock();
         let Some(base) = Self::containing_key(&g, key) else {
-            return false;
+            return;
         };
-        match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
-            Some(SlotState::Resident { dirty, .. }) => {
-                *dirty = true;
-                true
+        if let Some(SlotState::Resident {
+            folio: current,
+            mapped,
+            ..
+        }) = g.folios.get_mut(&base).map(|slot| &mut slot.state)
+        {
+            if Arc::ptr_eq(current, folio) {
+                *mapped = true;
             }
-            _ => false,
         }
     }
 
@@ -1086,6 +1428,11 @@ impl PageCache {
     /// `[first_page, end_page)` for writeback, clearing their dirty bit
     /// (Linux `folio_clear_dirty_for_io`). A writeback that fails must
     /// re-mark the folio with [`Self::mark_dirty`].
+    ///
+    /// The folios are not put under writeback, so nothing can wait for
+    /// them and user mappings of them are not write-protected. A filesystem
+    /// with a backing device walks its dirty folios with
+    /// [`FileMapping::writeback_iter`] instead.
     pub fn take_dirty(
         &self,
         fs_id: u32,
@@ -1107,23 +1454,287 @@ impl PageCache {
             inode,
             page_off: end_page,
         };
-        let mut g = self.inner.lock();
-        for (k, slot) in g.folios.range_mut(lo..hi) {
-            if let SlotState::Resident { folio, dirty } = &mut slot.state {
-                if *dirty {
-                    *dirty = false;
-                    out.push((
-                        *k,
-                        FolioRef {
-                            base: *k,
-                            data: folio.clone(),
-                            page_index: 0,
-                        },
-                    ));
+        let mut cleaned = 0;
+        {
+            let mut g = self.inner.lock();
+            let inner = &mut *g;
+            let keys: Vec<PageKey> = inner.dirty.range(lo..hi).copied().collect();
+            for key in keys {
+                inner.dirty.remove(&key);
+                inner.towrite.remove(&key);
+                if let Some(SlotState::Resident { folio, dirty, .. }) =
+                    inner.folios.get_mut(&key).map(|slot| &mut slot.state)
+                {
+                    if *dirty {
+                        *dirty = false;
+                        cleaned += folio.page_count();
+                        out.push((
+                            key,
+                            FolioRef {
+                                base: key,
+                                data: folio.clone(),
+                                page_index: 0,
+                            },
+                        ));
+                    }
                 }
             }
         }
+        if cleaned != 0 {
+            if let Some(bdi) = self.bdi.get() {
+                writeback::account_clear_dirty_for_io(bdi, cleaned);
+            }
+        }
         out
+    }
+
+    /// `mapping_tagged(mapping, PAGECACHE_TAG_DIRTY)`.
+    pub(crate) fn mapping_tagged_dirty(&self, fs_id: u32, inode: u64) -> bool {
+        let (lo, hi) = inode_bounds(fs_id, inode);
+        self.inner.lock().dirty.range(lo..=hi).next().is_some()
+    }
+
+    /// `mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK)`.
+    pub(crate) fn mapping_tagged_writeback(&self, fs_id: u32, inode: u64) -> bool {
+        let (lo, hi) = inode_bounds(fs_id, inode);
+        self.inner.lock().writeback.range(lo..=hi).next().is_some()
+    }
+
+    /// `tag_pages_for_writeback`: tag the folios of pages `first_page..=
+    /// last_page` that are dirty now as the ones a pass will write, so that
+    /// folios dirtied while it runs cannot keep it going.
+    fn tag_for_writeback(&self, fs_id: u32, inode: u64, first_page: u64, last_page: u64) {
+        if first_page > last_page {
+            return;
+        }
+        let lo = PageKey {
+            fs_id,
+            inode,
+            page_off: first_page,
+        };
+        let hi = PageKey {
+            fs_id,
+            inode,
+            page_off: last_page,
+        };
+        let mut g = self.inner.lock();
+        let lo = Self::containing_key(&g, lo).unwrap_or(lo);
+        let inner = &mut *g;
+        for key in inner.dirty.range(lo..=hi) {
+            inner.towrite.insert(*key);
+        }
+    }
+
+    /// `writeback_get_folio`: the next folio of pages `from..=last` to
+    /// write — tagged to-write if `tagged`, dirty otherwise — moved from
+    /// dirty to under writeback (`folio_clear_dirty_for_io` +
+    /// `folio_start_writeback`). A folio already under writeback is skipped,
+    /// or with `wait` reported so the caller waits and asks again.
+    fn writeback_get(
+        &self,
+        fs_id: u32,
+        inode: u64,
+        from: u64,
+        last: u64,
+        tagged: bool,
+        wait: bool,
+    ) -> WritebackGet {
+        if from > last {
+            return WritebackGet::Done;
+        }
+        let hi = PageKey {
+            fs_id,
+            inode,
+            page_off: last,
+        };
+        let mut next = PageKey {
+            fs_id,
+            inode,
+            page_off: from,
+        };
+        let got = {
+            let mut g = self.inner.lock();
+            if let Some(head) = Self::containing_key(&g, next) {
+                next = head;
+            }
+            let inner = &mut *g;
+            loop {
+                if next > hi {
+                    break WritebackGet::Done;
+                }
+                let tag = if tagged { &inner.towrite } else { &inner.dirty };
+                let Some(key) = tag.range(next..=hi).next().copied() else {
+                    break WritebackGet::Done;
+                };
+                let Some(after) = key.page_off.checked_add(1) else {
+                    break WritebackGet::Done;
+                };
+                next.page_off = after;
+                match inner.folios.get_mut(&key).map(|slot| &mut slot.state) {
+                    Some(SlotState::Resident {
+                        folio,
+                        dirty,
+                        writeback,
+                        mapped,
+                        ..
+                    }) => {
+                        if !*dirty {
+                            // Written by another pass since it was tagged.
+                            inner.towrite.remove(&key);
+                            continue;
+                        }
+                        if *writeback {
+                            if wait {
+                                break WritebackGet::Busy(key);
+                            }
+                            continue;
+                        }
+                        *dirty = false;
+                        *writeback = true;
+                        let got = WritebackGet::Got {
+                            key,
+                            folio: folio.clone(),
+                            mapped: *mapped,
+                        };
+                        inner.dirty.remove(&key);
+                        inner.towrite.remove(&key);
+                        inner.writeback.insert(key);
+                        break got;
+                    }
+                    // A tag without its folio: nothing to write.
+                    _ => {
+                        inner.dirty.remove(&key);
+                        inner.towrite.remove(&key);
+                    }
+                }
+            }
+        };
+        if let (WritebackGet::Got { folio, .. }, Some(bdi)) = (&got, self.bdi.get()) {
+            let pages = folio.page_count();
+            writeback::account_clear_dirty_for_io(bdi, pages);
+            writeback::account_start_writeback(bdi, pages);
+        }
+        got
+    }
+
+    /// `folio_end_writeback` for the folio [`Self::writeback_get`] returned
+    /// at `key`; with `redirty`, `folio_redirty_for_writepage` first. A
+    /// folio truncated away meanwhile has left its tags and waiters behind
+    /// already and only the accounting remains.
+    fn writeback_end(&self, key: PageKey, folio: &Arc<CacheFolio>, redirty: bool) {
+        let pages = folio.page_count();
+        let mut redirtied = false;
+        let waiters = {
+            let mut g = self.inner.lock();
+            let inner = &mut *g;
+            match inner.folios.get_mut(&key).map(|slot| &mut slot.state) {
+                Some(SlotState::Resident {
+                    folio: current,
+                    dirty,
+                    writeback,
+                    wb_waiters,
+                    ..
+                }) if Arc::ptr_eq(current, folio) => {
+                    *writeback = false;
+                    if redirty && !*dirty {
+                        *dirty = true;
+                        redirtied = true;
+                    }
+                    let waiters = core::mem::take(wb_waiters);
+                    inner.writeback.remove(&key);
+                    if redirtied {
+                        inner.dirty.insert(key);
+                    }
+                    waiters
+                }
+                _ => Vec::new(),
+            }
+        };
+        if let Some(bdi) = self.bdi.get() {
+            if redirtied {
+                // Dirty again, but not newly dirtied by anybody.
+                writeback::account_dirtied(bdi, pages);
+                writeback::account_redirtied(bdi, pages);
+            }
+            writeback::account_end_writeback(bdi, pages);
+        }
+        for waker in waiters {
+            waker.wake();
+        }
+    }
+
+    /// `filemap_fdatawait_range` without the error check: wait until no
+    /// folio of pages `[first_page, end_page)` that was under writeback
+    /// when its turn came still is.
+    pub(crate) async fn wait_writeback_range(
+        &self,
+        fs_id: u32,
+        inode: u64,
+        first_page: u64,
+        end_page: u64,
+    ) {
+        if first_page >= end_page {
+            return;
+        }
+        let hi = PageKey {
+            fs_id,
+            inode,
+            page_off: end_page,
+        };
+        let mut next = PageKey {
+            fs_id,
+            inode,
+            page_off: first_page,
+        };
+        let mut first = true;
+        loop {
+            let key = {
+                let g = self.inner.lock();
+                if core::mem::take(&mut first) {
+                    if let Some(head) = Self::containing_key(&g, next) {
+                        next = head;
+                    }
+                }
+                if next >= hi {
+                    None
+                } else {
+                    g.writeback.range(next..hi).next().copied()
+                }
+            };
+            let Some(key) = key else {
+                return;
+            };
+            WaitWriteback { cache: self, key }.await;
+            let Some(after) = key.page_off.checked_add(1) else {
+                return;
+            };
+            next.page_off = after;
+        }
+    }
+
+    /// Wait for every folio of this cache that is under writeback (Linux
+    /// `wait_sb_inodes`). Folios put under writeback after their place in
+    /// the walk was passed are not waited for.
+    pub(crate) async fn wait_all_writeback(&self) {
+        let mut after: Option<PageKey> = None;
+        loop {
+            let key = {
+                let g = self.inner.lock();
+                match after {
+                    None => g.writeback.first().copied(),
+                    Some(key) => g
+                        .writeback
+                        .range((core::ops::Bound::Excluded(key), core::ops::Bound::Unbounded))
+                        .next()
+                        .copied(),
+                }
+            };
+            let Some(key) = key else {
+                return;
+            };
+            WaitWriteback { cache: self, key }.await;
+            after = Some(key);
+        }
     }
 
     /// Total resident pages.
@@ -1154,8 +1765,8 @@ impl PageCache {
     /// pre-write) bytes are never published, and its waiters retry. A
     /// multi-page folio that straddles either end goes as a whole. Pages
     /// outside the range — and fills of them — are untouched. Dirty folios
-    /// are kept (they owe a writeback; Linux skips them too). Returns the
-    /// number of resident base pages dropped.
+    /// and folios under writeback are kept (Linux skips them too). Returns
+    /// the number of resident base pages dropped.
     pub fn invalidate_range(
         &self,
         fs_id: u32,
@@ -1178,6 +1789,7 @@ impl PageCache {
         };
         let mut wake: Vec<Waker> = Vec::new();
         let mut dropped = 0;
+        let mut removed: Vec<Arc<CacheFolio>> = Vec::new();
         {
             let mut g = self.inner.lock();
             let mut victims: Vec<PageKey> = g.folios.range(lo..hi).map(|(k, _)| *k).collect();
@@ -1189,22 +1801,33 @@ impl PageCache {
             for key in victims {
                 let keep = matches!(
                     g.folios.get(&key).map(|slot| &slot.state),
-                    Some(SlotState::Resident { dirty: true, .. })
+                    Some(
+                        SlotState::Resident { dirty: true, .. }
+                            | SlotState::Resident {
+                                writeback: true,
+                                ..
+                            }
+                    )
                 );
                 if keep {
                     continue;
                 }
-                match g.folios.remove(&key).map(|slot| slot.state) {
-                    Some(SlotState::Resident { folio, .. }) => {
-                        let pages = folio.page_count();
-                        g.resident_pages = g.resident_pages.saturating_sub(pages);
-                        dropped += pages;
-                    }
-                    Some(SlotState::Filling { waiters, .. }) => wake.extend(waiters),
-                    None => {}
+                let Some(slot) = g.folios.remove(&key) else {
+                    continue;
+                };
+                let (folio, untagged) = g.untag(key, slot.state);
+                if let Some(folio) = folio {
+                    let pages = folio.page_count();
+                    g.resident_pages = g.resident_pages.saturating_sub(pages);
+                    dropped += pages;
+                    removed.push(folio);
                 }
+                wake.extend(untagged.waiters);
             }
         }
+        writeback::node_stat_mod(NodeStat::FilePages, -(dropped as i64));
+        // Frames return to the buddy (when last referenced) outside the lock.
+        drop(removed);
         // The CLOCK queue keeps the removed keys; eviction drops a key whose
         // folio is gone when it reaches it.
         for w in wake {
@@ -1220,6 +1843,12 @@ impl PageCache {
     /// kept. Callers that may have the pages mapped into userspace must
     /// unmap them first; a removed folio stays alive for whoever still holds
     /// a reference to it. Returns the number of resident base pages dropped.
+    ///
+    /// A folio under writeback is removed too: its waiters are woken and
+    /// the write in flight finishes into blocks the caller may be about to
+    /// free. A filesystem that frees blocks here waits for writeback first
+    /// ([`FileMapping::wait_writeback_range`]) or excludes it with its own
+    /// lock, as Linux `truncate_inode_pages_range` waits on each folio.
     ///
     /// A folio dropped while still dirty is a cancelled writeback: its
     /// bytes never reach disk, so they count in the removing task's
@@ -1244,7 +1873,7 @@ impl PageCache {
         };
         let mut wake: Vec<Waker> = Vec::new();
         let mut dropped = 0;
-        let mut cancelled_bytes: u64 = 0;
+        let mut cancelled_pages = 0;
         let mut removed: Vec<Arc<CacheFolio>> = Vec::new();
         {
             let mut g = self.inner.lock();
@@ -1255,26 +1884,32 @@ impl PageCache {
                 }
             }
             for key in victims {
-                match g.folios.remove(&key).map(|slot| slot.state) {
-                    Some(SlotState::Resident { folio, dirty, .. }) => {
-                        let pages = folio.page_count();
-                        g.resident_pages = g.resident_pages.saturating_sub(pages);
-                        dropped += pages;
-                        if dirty {
-                            cancelled_bytes = cancelled_bytes.saturating_add(folio.len() as u64);
-                        }
-                        removed.push(folio);
+                let Some(slot) = g.folios.remove(&key) else {
+                    continue;
+                };
+                let (folio, untagged) = g.untag(key, slot.state);
+                if let Some(folio) = folio {
+                    let pages = folio.page_count();
+                    g.resident_pages = g.resident_pages.saturating_sub(pages);
+                    dropped += pages;
+                    if untagged.was_dirty {
+                        cancelled_pages += pages;
                     }
-                    Some(SlotState::Filling { waiters, .. }) => wake.extend(waiters),
-                    None => {}
+                    removed.push(folio);
                 }
+                wake.extend(untagged.waiters);
             }
         }
-        // Charge the cancellation to the removing task, outside the cache
-        // lock: the submitter lookup may take task-table locks.
-        if cancelled_bytes > 0 {
+        writeback::node_stat_mod(NodeStat::FilePages, -(dropped as i64));
+        if cancelled_pages > 0 {
+            // `folio_account_cleaned`.
+            if let Some(bdi) = self.bdi.get() {
+                writeback::account_cleaned(bdi, cancelled_pages);
+            }
+            // Charge the cancellation to the removing task, outside the
+            // cache lock: the submitter lookup may take task-table locks.
             if let Some(owner) = narf_block::stats::current_submitter() {
-                owner.add_cancelled_write_bytes(cancelled_bytes);
+                owner.add_cancelled_write_bytes((cancelled_pages * PAGE_SIZE) as u64);
             }
         }
         // Frames return to the buddy (when last referenced) outside the lock.
@@ -1341,6 +1976,7 @@ impl PageCache {
                 }
             }
         }
+        writeback::node_stat_mod(NodeStat::FilePages, -(dropped as i64));
         // Frames return to the buddy outside the lock.
         drop(removed);
         dropped
@@ -1348,18 +1984,32 @@ impl PageCache {
 
     /// Invalidate every resident page and in-flight fill.
     pub fn clear(&self) {
-        let wake: Vec<Waker> = {
+        let mut wake: Vec<Waker> = Vec::new();
+        let mut removed: Vec<Arc<CacheFolio>> = Vec::new();
+        let mut dirty_pages = 0;
+        let resident = {
             let mut g = self.inner.lock();
-            let mut wake = Vec::new();
-            for (_, slot) in core::mem::take(&mut g.folios) {
-                if let SlotState::Filling { waiters, .. } = slot.state {
-                    wake.extend(waiters);
+            for (key, slot) in core::mem::take(&mut g.folios) {
+                let (folio, untagged) = g.untag(key, slot.state);
+                if let Some(folio) = folio {
+                    if untagged.was_dirty {
+                        dirty_pages += folio.page_count();
+                    }
+                    removed.push(folio);
                 }
+                wake.extend(untagged.waiters);
             }
             g.clock.clear();
-            g.resident_pages = 0;
-            wake
+            g.towrite.clear();
+            core::mem::take(&mut g.resident_pages)
         };
+        writeback::node_stat_mod(NodeStat::FilePages, -(resident as i64));
+        if dirty_pages != 0 {
+            if let Some(bdi) = self.bdi.get() {
+                writeback::account_cleaned(bdi, dirty_pages);
+            }
+        }
+        drop(removed);
         for w in wake {
             w.wake();
         }
@@ -1403,6 +2053,42 @@ impl PageCache {
 impl Default for PageCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for PageCache {
+    /// The folios go with the cache: take them out of the global counters.
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// `folio_wait_writeback`: resolves once the folio at `key` is not under
+/// writeback (or is gone). The waker is registered under the lock every
+/// writeback transition takes, so a wake cannot be missed.
+struct WaitWriteback<'a> {
+    cache: &'a PageCache,
+    key: PageKey,
+}
+
+impl Future for WaitWriteback<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut g = self.cache.inner.lock();
+        match g.folios.get_mut(&self.key).map(|slot| &mut slot.state) {
+            Some(SlotState::Resident {
+                writeback: true,
+                wb_waiters,
+                ..
+            }) => {
+                if !wb_waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                    wb_waiters.push(cx.waker().clone());
+                }
+                Poll::Pending
+            }
+            _ => Poll::Ready(()),
+        }
     }
 }
 
@@ -1466,27 +2152,55 @@ impl Future for WaitForFill<'_> {
 /// Folios here are updated in place (a `write(2)` copies into the cached
 /// folio; a user mapping stores into it directly), so this facade never hands
 /// out `&[u8]` views: bytes move only by copy through [`FileFolio`].
+///
+/// Built [`Self::with_host`], the mapping belongs to an inode with
+/// writeback state: dirtying a page queues the inode for the flusher, and
+/// the filesystem's `->writepages` walks the dirty pages with
+/// [`Self::writeback_iter`].
 #[derive(Clone, Debug)]
 pub struct FileMapping {
     cache: Arc<PageCache>,
     fs_id: u32,
     inode: u64,
+    /// `mapping->host`, for a mapping whose dirty pages the flusher writes.
+    host: Option<Arc<WbInode>>,
 }
 
 impl FileMapping {
     /// A mapping over `cache` for `inode`, which must not be 0 (the block
-    /// device mapping's key).
+    /// device mapping's key). Its dirty pages are written only when the
+    /// filesystem collects them itself ([`Self::take_dirty`]).
     pub fn new(cache: Arc<PageCache>, fs_id: u32, inode: u64) -> Self {
         assert!(inode != 0, "inode 0 is the block-device mapping");
         Self {
             cache,
             fs_id,
             inode,
+            host: None,
+        }
+    }
+
+    /// The mapping of the inode `host` describes, over the cache, filesystem
+    /// id and inode number `host` was created with. Dirtying one of its
+    /// pages marks `host` dirty ([`WbInode::mark_dirty`] with
+    /// [`I_DIRTY_PAGES`]), so background writeback finds it.
+    pub fn with_host(host: Arc<WbInode>) -> Self {
+        assert!(host.ino() != 0, "inode 0 is the block-device mapping");
+        Self {
+            cache: host.cache().clone(),
+            fs_id: host.fs_id(),
+            inode: host.ino(),
+            host: Some(host),
         }
     }
 
     pub fn cache(&self) -> &Arc<PageCache> {
         &self.cache
+    }
+
+    /// `mapping->host`.
+    pub fn host(&self) -> Option<&Arc<WbInode>> {
+        self.host.as_ref()
     }
 
     fn key(&self, page: u64) -> PageKey {
@@ -1527,9 +2241,87 @@ impl FileMapping {
     }
 
     /// Mark the resident page `page` dirty (it owes a writeback and must
-    /// not be reclaimed). `false` when the page is not resident.
+    /// not be reclaimed) — Linux `filemap_dirty_folio`: the folio is tagged
+    /// and accounted, and a newly dirtied one marks the host inode
+    /// [`I_DIRTY_PAGES`]. `false` when the page is not resident.
+    ///
+    /// A `write(2)` path follows the pages it dirtied with
+    /// [`writeback::dirty_throttle::balance_dirty_pages_ratelimited`], once
+    /// it holds no lock writeback needs.
     pub fn mark_dirty(&self, page: u64) -> bool {
-        self.cache.mark_dirty(self.key(page))
+        self.dirty_folio(page, None)
+    }
+
+    /// [`Self::mark_dirty`], restricted with `same` to one particular folio.
+    fn dirty_folio(&self, page: u64, same: Option<&Weak<CacheFolio>>) -> bool {
+        match self.cache.set_dirty(self.key(page), same) {
+            None => false,
+            Some(newly) => {
+                // The folio is tagged before the inode is marked: writeback
+                // clears `I_DIRTY_PAGES` and then looks at the tags.
+                if newly != 0 {
+                    if let Some(host) = &self.host {
+                        host.mark_dirty(I_DIRTY_PAGES);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Offer the published page `folio` of this mapping as `MAP_SHARED`
+    /// backing and return its physical address (see
+    /// [`FileFolio::mmap_frame`] for the alias it acquires). `anchor` is the
+    /// mapped file's [`crate::FileOps::mmap_backing_identity`].
+    ///
+    /// For a mapping with a host this is Linux's shared file mapping with
+    /// dirty accounting: the page is not dirtied here. Its PTE is writable
+    /// only while it is dirty, the first store to a clean page dirties it
+    /// through the write-notify fault, and writeback write-protects it again
+    /// (see the module docs).
+    pub fn mmap_frame(&self, folio: &FileFolio, anchor: usize) -> u64 {
+        let owner = self.host.as_ref().map(|_| MappedOwner {
+            mapping: self.clone(),
+            page: folio.page,
+            anchor,
+        });
+        let phys = folio.offer(owner);
+        if self.host.is_some() {
+            self.cache.set_mapped(self.key(folio.page), &folio.data);
+        }
+        phys
+    }
+
+    /// `writeback_iter`: walk the dirty folios of this mapping that a
+    /// `->writepages` call for `wbc` must write. See [`WritebackIter`].
+    ///
+    /// # Panics
+    /// If the mapping has no host ([`Self::with_host`]).
+    pub fn writeback_iter(&self) -> WritebackIter<'_> {
+        let host = self
+            .host
+            .as_ref()
+            .expect("writeback of a file mapping without a host inode");
+        WritebackIter {
+            mapping: self,
+            host,
+            index: 0,
+            end: 0,
+            handed: None,
+            started: false,
+            saved_err: None,
+            done: false,
+        }
+    }
+
+    /// `folio_wait_writeback` over pages `[first_page, end_page)`: wait
+    /// until none of them is under writeback. For a path about to free the
+    /// blocks under those pages, or one that must not change a page while
+    /// the device reads it.
+    pub async fn wait_writeback_range(&self, first_page: u64, end_page: u64) {
+        self.cache
+            .wait_writeback_range(self.fs_id, self.inode, first_page, end_page)
+            .await;
     }
 
     /// Hand the dirty pages in `[first_page, end_page)` to writeback,
@@ -1597,36 +2389,55 @@ impl FileFolio {
     /// publication fails and again when a published PTE is unmapped, keeping
     /// the canonical cache folio alive and unreclaimable for exactly the PTE
     /// lifetime.
+    ///
+    /// Stores through a mapping made this way are not tracked: the caller
+    /// keeps the page dirty itself. A mapping with writeback offers its
+    /// pages through [`FileMapping::mmap_frame`].
     pub fn mmap_frame(&self) -> u64 {
+        self.offer(None)
+    }
+
+    /// [`Self::mmap_frame`], recording `owner` as the page's tracked owner
+    /// if it has none yet.
+    fn offer(&self, mut owner: Option<MappedOwner>) -> u64 {
         assert!(self.published, "cannot map an unpublished file folio");
         let phys = self.data.frame.start_address().raw() + self.offset as u64;
         let weak = Arc::downgrade(&self.data);
-        let mut mapped = MAPPED_FILE_FOLIOS.lock();
-        match mapped.get_mut(&phys) {
-            Some(entry) => {
-                assert!(
-                    entry.folio.ptr_eq(&weak),
-                    "two live file folios claim one physical page"
-                );
-                entry.aliases = entry
-                    .aliases
-                    .checked_add(1)
-                    .expect("mapped file-folio alias count overflowed");
-                if entry.hold.is_none() {
-                    entry.hold = Some(self.data.clone());
+        {
+            let mut mapped = MAPPED_FILE_FOLIOS.lock();
+            match mapped.get_mut(&phys) {
+                Some(entry) => {
+                    assert!(
+                        entry.folio.ptr_eq(&weak),
+                        "two live file folios claim one physical page"
+                    );
+                    entry.aliases = entry
+                        .aliases
+                        .checked_add(1)
+                        .expect("mapped file-folio alias count overflowed");
+                    if entry.hold.is_none() {
+                        entry.hold = Some(self.data.clone());
+                    }
+                    if entry.owner.is_none() {
+                        entry.owner = owner.take();
+                    }
+                }
+                None => {
+                    mapped.insert(
+                        phys,
+                        MappedFileFolio {
+                            folio: weak,
+                            hold: Some(self.data.clone()),
+                            aliases: 1,
+                            owner: owner.take(),
+                        },
+                    );
                 }
             }
-            None => {
-                mapped.insert(
-                    phys,
-                    MappedFileFolio {
-                        folio: weak,
-                        hold: Some(self.data.clone()),
-                        aliases: 1,
-                    },
-                );
-            }
         }
+        // An owner the entry did not need names its mapping: not dropped
+        // under the registry lock.
+        drop(owner);
         phys
     }
 
@@ -1667,6 +2478,252 @@ impl FileFolio {
         let dst = self.ptr(offset, len);
         // SAFETY: as `write`.
         unsafe { core::ptr::write_bytes(dst, 0, len) }
+    }
+}
+
+/// Linux `writeback_iter`: the dirty folios of one mapping that a
+/// `->writepages` call must write, in file order.
+///
+/// ```ignore
+/// fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
+///     Box::pin(async move {
+///         let mut iter = self.mapping.writeback_iter();
+///         let mut error = Ok(());
+///         while let Some(folio) = iter.next(wbc, &mut error).await {
+///             error = self.write_folio(&folio).await;
+///             folio.end(error);
+///         }
+///         error
+///     })
+/// }
+/// ```
+///
+/// [`Self::next`] applies what `wbc` asks for: the byte range, or with
+/// `range_cyclic` the place the last pass stopped; `nr_to_write`; under
+/// [`WbSyncMode::All`] or `tagged_writepages`, only the folios dirty when
+/// the walk began; and under [`WbSyncMode::All`], waiting for a folio that
+/// is already under writeback rather than skipping it.
+#[derive(Debug)]
+pub struct WritebackIter<'a> {
+    mapping: &'a FileMapping,
+    host: &'a Arc<WbInode>,
+    /// The next page to look at.
+    index: u64,
+    /// The last page of the walk, inclusive.
+    end: u64,
+    /// Head page and page count of the folio handed out last, still to be
+    /// charged to `nr_to_write`.
+    handed: Option<(u64, usize)>,
+    started: bool,
+    /// The first error of an integrity walk, which goes on to the end.
+    saved_err: Option<FsError>,
+    done: bool,
+}
+
+impl WritebackIter<'_> {
+    /// The next folio to write, or `None` when the walk is over.
+    ///
+    /// `error` carries the result of writing the previous folio in, as
+    /// Linux `writeback_iter`'s `*error` does. A memory-cleaning walk
+    /// ([`WbSyncMode::None`]) ends at the first error or once `nr_to_write`
+    /// is used up; an integrity walk writes every folio it set out to and
+    /// keeps the first error. When `None` is returned `error` holds the
+    /// result `->writepages` should return.
+    ///
+    /// The folio returned is under writeback and no longer dirty, and its
+    /// user mappings are write-protected. The filesystem writes its bytes —
+    /// which `write(2)` may still change, so a filesystem that checksums
+    /// data snapshots them first — and then calls [`WritebackFolio::end`],
+    /// at once or, to batch folios into one I/O, later.
+    pub async fn next(
+        &mut self,
+        wbc: &mut WritebackControl,
+        error: &mut Result<(), FsError>,
+    ) -> Option<WritebackFolio> {
+        if self.done {
+            return None;
+        }
+        let cache = &self.mapping.cache;
+        let (fs_id, inode) = (self.mapping.fs_id, self.mapping.inode);
+        let integrity = wbc.sync_mode == WbSyncMode::All;
+        let tagged = integrity || wbc.tagged_writepages;
+        match self.handed.take() {
+            Some((head, pages)) => {
+                wbc.nr_to_write = wbc.nr_to_write.saturating_sub(pages as i64);
+                if integrity {
+                    // Keep going until every tagged folio is written, even
+                    // past `nr_to_write` or an error; report the first.
+                    if let Err(failed) = *error {
+                        self.saved_err.get_or_insert(failed);
+                    }
+                } else if error.is_err() || wbc.nr_to_write <= 0 {
+                    if wbc.range_cyclic {
+                        self.host.set_writeback_index(head + pages as u64);
+                    }
+                    self.done = true;
+                    return None;
+                }
+            }
+            None if !self.started => {
+                self.started = true;
+                *error = Ok(());
+                // A cyclic walk continues where the last one stopped and
+                // runs to the end of the file; it does not wrap, so a pass
+                // never waits on a folio it holds itself.
+                if wbc.range_cyclic {
+                    self.index = self.host.writeback_index();
+                    self.end = u64::MAX;
+                } else {
+                    self.index = wbc.range_start / PAGE_SIZE as u64;
+                    self.end = wbc.range_end / PAGE_SIZE as u64;
+                }
+                if tagged {
+                    cache.tag_for_writeback(fs_id, inode, self.index, self.end);
+                }
+            }
+            None => {}
+        }
+        loop {
+            match cache.writeback_get(fs_id, inode, self.index, self.end, tagged, integrity) {
+                WritebackGet::Done => {
+                    if wbc.range_cyclic {
+                        self.host.set_writeback_index(0);
+                    }
+                    *error = self.saved_err.map_or(Ok(()), Err);
+                    self.done = true;
+                    return None;
+                }
+                WritebackGet::Busy(key) => {
+                    // `folio_wait_writeback`, then look at it again.
+                    WaitWriteback { cache, key }.await;
+                    self.index = key.page_off;
+                }
+                WritebackGet::Got { key, folio, mapped } => {
+                    let pages = folio.page_count();
+                    self.index = key.page_off.saturating_add(pages as u64);
+                    self.handed = Some((key.page_off, pages));
+                    let folio = WritebackFolio {
+                        mapping: self.mapping.clone(),
+                        key,
+                        data: folio,
+                        mapped,
+                        ended: false,
+                    };
+                    if mapped {
+                        folio.mkclean();
+                    }
+                    return Some(folio);
+                }
+            }
+        }
+    }
+}
+
+/// A folio under writeback, from [`WritebackIter::next`]: Linux's folio
+/// between `folio_start_writeback` and `folio_end_writeback`. Dropped without
+/// [`Self::end`] (a cancelled `->writepages`), it is made dirty again.
+#[derive(Debug)]
+pub struct WritebackFolio {
+    mapping: FileMapping,
+    key: PageKey,
+    data: Arc<CacheFolio>,
+    mapped: bool,
+    ended: bool,
+}
+
+impl WritebackFolio {
+    /// The first file page of the folio.
+    pub fn page(&self) -> u64 {
+        self.key.page_off
+    }
+
+    /// The number of pages in the folio.
+    pub fn pages(&self) -> usize {
+        self.data.page_count()
+    }
+
+    /// Whether the folio was ever handed to a user mapping
+    /// ([`FileMapping::mmap_frame`]), so it may hold bytes stored through
+    /// one rather than by `write(2)`. A filesystem that allocates blocks in
+    /// `write` still has to allocate under such a folio here, as Linux
+    /// `block_page_mkwrite` does at the write fault.
+    pub fn mapped(&self) -> bool {
+        self.mapped
+    }
+
+    /// Page `index` (from 0) of the folio.
+    pub fn folio(&self, index: usize) -> FileFolio {
+        assert!(index < self.pages(), "page index past the folio");
+        FileFolio {
+            page: self.key.page_off + index as u64,
+            data: self.data.clone(),
+            offset: index * PAGE_SIZE,
+            published: true,
+        }
+    }
+
+    /// `folio_mkclean`: the dirty flag is clear, so a PTE installed from
+    /// here on is read-only; have the existing ones re-installed. A store
+    /// after this faults and dirties the folio again.
+    fn mkclean(&self) {
+        let Some(hook) = mkclean_hook() else {
+            return;
+        };
+        let base = self.data.frame.start_address().raw();
+        for index in 0..self.pages() {
+            let phys = base + (index * PAGE_SIZE) as u64;
+            let anchor = {
+                let mapped = MAPPED_FILE_FOLIOS.lock();
+                mapped
+                    .get(&phys)
+                    .filter(|entry| entry.aliases != 0)
+                    .and_then(|entry| entry.owner.as_ref())
+                    .map(|owner| owner.anchor)
+            };
+            if let Some(anchor) = anchor {
+                let offset = (self.key.page_off + index as u64) * PAGE_SIZE as u64;
+                hook(anchor, offset, phys);
+            }
+        }
+    }
+
+    fn finish(&mut self, redirty: bool) {
+        if core::mem::replace(&mut self.ended, true) {
+            return;
+        }
+        self.mapping
+            .cache
+            .writeback_end(self.key, &self.data, redirty);
+        if redirty {
+            if let Some(host) = &self.mapping.host {
+                host.mark_dirty(I_DIRTY_PAGES);
+            }
+        }
+    }
+
+    /// `folio_end_writeback`: the write of this folio finished with
+    /// `result`. A failure is recorded on the mapping (`mapping_set_error`)
+    /// for the next `fsync` to report; the folio stays clean, as on Linux —
+    /// writeback does not retry a failed write for ever.
+    pub fn end(mut self, result: Result<(), FsError>) {
+        if let (Err(error), Some(host)) = (result, &self.mapping.host) {
+            host.set_error(error);
+        }
+        self.finish(false);
+    }
+
+    /// `folio_redirty_for_writepage`: the folio could not be written now.
+    /// It is dirty again, counted in `wbc.pages_skipped`, and a later pass
+    /// retries it.
+    pub fn redirty(mut self, wbc: &mut WritebackControl) {
+        wbc.pages_skipped = wbc.pages_skipped.saturating_add(self.pages() as i64);
+        self.finish(true);
+    }
+}
+
+impl Drop for WritebackFolio {
+    fn drop(&mut self) {
+        self.finish(true);
     }
 }
 
