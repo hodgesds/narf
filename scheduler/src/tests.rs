@@ -22,6 +22,50 @@ fn smoke_scheduler_direct_handoff_is_local_only() -> TestResult {
 }
 kernel_test_in!("scheduler", smoke_scheduler_direct_handoff_is_local_only);
 
+/// H3 (#3137): the direct-handoff gate admits every built-in policy whose
+/// ordering the core can validate without a callback — class, FIFO, and
+/// EEVDF — and still refuses an external policy, which must observe every
+/// dispatch. Pins the allowlist so a future default-policy flip cannot
+/// silently disable #3112's pipe sync handoff again.
+fn smoke_scheduler_direct_handoff_gate_admits_eevdf() -> TestResult {
+    use crate::policy::policy_allows_direct_handoff;
+    use crate::TaskHandle;
+    use crate::{ClassScheduler, CpuId, EevdfScheduler, FifoScheduler, RunQueue, Scheduler};
+
+    #[derive(Copy, Clone, Debug)]
+    struct ExternalPolicy;
+    impl Scheduler for ExternalPolicy {
+        fn name(&self) -> &'static str {
+            "external-policy"
+        }
+
+        fn pick_next(&self, _cpu: CpuId, queue: &RunQueue<'_>) -> Option<TaskHandle> {
+            queue.front()
+        }
+    }
+
+    if !policy_allows_direct_handoff(None) {
+        return TestResult::Fail("direct-handoff gate refused the no-policy (FIFO fallback) case");
+    }
+    if !policy_allows_direct_handoff(Some(&ClassScheduler)) {
+        return TestResult::Fail("direct-handoff gate refused ClassScheduler");
+    }
+    if !policy_allows_direct_handoff(Some(&FifoScheduler)) {
+        return TestResult::Fail("direct-handoff gate refused FifoScheduler");
+    }
+    if !policy_allows_direct_handoff(Some(&EevdfScheduler)) {
+        return TestResult::Fail("direct-handoff gate refused EevdfScheduler");
+    }
+    if policy_allows_direct_handoff(Some(&ExternalPolicy)) {
+        return TestResult::Fail("direct-handoff gate admitted an external policy");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_direct_handoff_gate_admits_eevdf
+);
+
 /// A live `sleep_pumps::NestedBlock` keeps nested waits on its CPU from
 /// running the nested-only pumps (the executor step), and nothing else:
 /// the IO/timer pumps still run, blocks nest, and the last drop lets the
@@ -4896,6 +4940,63 @@ fn smoke_scheduler_urgent_next_buddy_runs_first() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("scheduler", smoke_scheduler_urgent_next_buddy_runs_first);
+
+/// H3 (#3137): the urgent-next shortcut admits EEVDF, so a sync-handoff
+/// partner installed under the EEVDF policy dispatches first — the same
+/// guarantee the class policy already has. Mirrors
+/// `smoke_scheduler_urgent_next_buddy_runs_first` under EEVDF; ordinary
+/// EEVDF dispatch keeps its deadline-ordered pick (the class FIFO fast
+/// path is intentionally not extended — a head-pop is only valid under
+/// FIFO ordering).
+fn smoke_scheduler_urgent_next_buddy_runs_first_under_eevdf() -> TestResult {
+    use crate::{install_scheduler, spawn, ClassScheduler, EevdfScheduler, SchedPolicy, TaskId};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_capabilities::{Cap, Grant};
+
+    static ORDER: [AtomicUsize; 3] = [
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    ];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    crate::__reset_queues_for_test();
+    crate::disable_wake_next();
+    let cap: Cap<SchedPolicy, Grant> = Cap::bootstrap();
+    if install_scheduler(&cap, EevdfScheduler).is_err() {
+        return TestResult::Fail("install_scheduler(EevdfScheduler) failed");
+    }
+    NEXT.store(0, Ordering::Relaxed);
+    for slot in &ORDER {
+        slot.store(0, Ordering::Relaxed);
+    }
+
+    let mut ids = [TaskId(0); 3];
+    for (i, id_slot) in ids.iter_mut().enumerate() {
+        let tag = i + 1;
+        *id_slot = spawn(async move {
+            let pos = NEXT.fetch_add(1, Ordering::Relaxed);
+            if pos < ORDER.len() {
+                ORDER[pos].store(tag, Ordering::Relaxed);
+            }
+        });
+    }
+    crate::hint_urgent_next(ids[2].raw());
+    crate::run_until_empty();
+    let _ = install_scheduler(&cap, ClassScheduler);
+
+    if NEXT.load(Ordering::Relaxed) != 3 {
+        return TestResult::Fail("not all urgent-next test tasks ran under eevdf");
+    }
+    if ORDER[0].load(Ordering::Relaxed) != 3 {
+        return TestResult::Fail("urgent next-buddy was not dispatched first under eevdf");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler",
+    smoke_scheduler_urgent_next_buddy_runs_first_under_eevdf
+);
 
 /// A wake during a dispatch round must become visible to the next policy
 /// selection. The parked high-priority task used to remain absent from READY
