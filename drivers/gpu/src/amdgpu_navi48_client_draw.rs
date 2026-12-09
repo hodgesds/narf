@@ -191,7 +191,7 @@ async fn execute(
             user_fence_addr: None,
         };
         let ticket = engine
-            .submit(&client.vm, &submission, &client.health)
+            .submit(&client.vm, &submission, &client.health, &[])
             .await?;
         // Publication never precedes retained BO/root ownership. No await
         // separates its returned ticket from this VM lifetime receipt.

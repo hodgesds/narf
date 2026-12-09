@@ -891,17 +891,20 @@ fn gfx11_submit_end_to_end_on_fixture_backend() -> TestResult {
     use crate::amdgpu_cs::Submitter as _;
     // No preamble yet: refused before any ring access.
     let sub = gfx_submission(7, VA);
-    if run(submitter.submit(&vm, &sub, &health)) != Err(FsError::InvalidData) {
+    if run(submitter.submit(&vm, &sub, &health, &[])) != Err(FsError::InvalidData) {
         return TestResult::Fail("a submission before the preamble must be refused");
     }
     if submitter.install_preamble(2).is_err() {
         return TestResult::Fail("preamble install was refused");
     }
     // First submission: new context, so a context switch; VMID 1, flush.
-    let ticket = match run(submitter.submit(&vm, &sub, &health)) {
+    // `submit` only queues; the drainer emits, driven here by hand (a
+    // spawned drainer does not run under `block_on_spin`).
+    let ticket = match run(submitter.submit(&vm, &sub, &health, &[])) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("a well-formed submission was refused"),
     };
+    run(submitter.clone().drain(0));
     if ticket != 1 {
         return TestResult::Fail("the first ticket must be ring 0, sequence 1");
     }
@@ -954,10 +957,11 @@ fn gfx11_submit_end_to_end_on_fixture_backend() -> TestResult {
     }
     // Second submission, same context: no switch, no flush (same VMID and
     // root), pipeline sync skipped.
-    let ticket2 = match run(submitter.submit(&vm, &sub, &health)) {
+    let ticket2 = match run(submitter.submit(&vm, &sub, &health, &[])) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("the second submission was refused"),
     };
+    run(submitter.clone().drain(0));
     if ticket2 != 2 {
         return TestResult::Fail("the second ticket must be sequence 2");
     }
@@ -971,11 +975,23 @@ fn gfx11_submit_end_to_end_on_fixture_backend() -> TestResult {
     if frame2[at2 + 1] != 0x8000_0000 {
         return TestResult::Fail("the same context must not switch again");
     }
+    // The second frame's fence carries sequence 2: the queue emitted in
+    // submission order, not out of order.
+    let Some(fence2) = frame2.windows(8).rfind(|packet| {
+        packet[0] == p3(pm4::PACKET3_RELEASE_MEM, 6)
+            && u64::from(packet[3]) | (u64::from(packet[4]) << 32) == fence_address
+    }) else {
+        return TestResult::Fail("the second frame must carry the job fence");
+    };
+    if fence2[5] != 2 {
+        return TestResult::Fail("the second fence must carry sequence 2");
+    }
     // Third submission, another context: the switch returns.
     let sub3 = gfx_submission(8, VA);
-    if run(submitter.submit(&vm, &sub3, &health)).is_err() {
+    if run(submitter.submit(&vm, &sub3, &health, &[])).is_err() {
         return TestResult::Fail("the third submission was refused");
     }
+    run(submitter.clone().drain(0));
     let frame3 = backend.last_emitted(Ring::Gfx);
     let Some(at3) = frame3
         .windows(3)
@@ -1008,14 +1024,21 @@ fn gfx11_submit_refuses_dma_and_unmapped_vm() -> TestResult {
     // DMA belongs to lane 7.
     let mut dma = gfx_submission(7, VA);
     dma.ibs[0].ip_type = uapi::AMDGPU_HW_IP_DMA;
-    if run(submitter.submit(&vm, &dma, &health)) != Err(FsError::InvalidData) {
+    if run(submitter.submit(&vm, &dma, &health, &[])) != Err(FsError::InvalidData) {
         return TestResult::Fail("a DMA submission must be refused");
     }
-    // A VM with no root has no page-table base to flush.
+    // A VM with no root has no page-table base to flush: the submit
+    // queues (the ioctl does not wait on the ring), and the drainer
+    // fails the job, which `WAIT_CS` then reports.
     let empty = VmState::new();
     let sub = gfx_submission(7, VA);
-    if run(submitter.submit(&empty, &sub, &health)) != Err(FsError::InvalidData) {
-        return TestResult::Fail("a submission without a mapped root must be refused");
+    let ticket = match run(submitter.submit(&empty, &sub, &health, &[])) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("a submission without a mapped root was refused early"),
+    };
+    run(submitter.clone().drain(0));
+    if submitter.error(ticket) != Some(FsError::InvalidData) {
+        return TestResult::Fail("a submission without a mapped root must fail InvalidData");
     }
     Navi31Submitter::unregister(CARD);
     TestResult::Pass
@@ -1037,10 +1060,11 @@ fn gfx11_dark_device_fails_waits_without_wedging() -> TestResult {
         return TestResult::Fail("setup: preamble install was refused");
     }
     let sub = gfx_submission(7, VA);
-    let ticket = match run(submitter.submit(&vm, &sub, &health)) {
+    let ticket = match run(submitter.submit(&vm, &sub, &health, &[])) {
         Ok(t) => t,
         Err(_) => return TestResult::Fail("setup: submission was refused"),
     };
+    run(submitter.clone().drain(0));
     // The device stops answering: a vanished device reports done so
     // waiters cannot wedge, and wait reports the loss.
     backend.go_dark();
@@ -1059,12 +1083,12 @@ fn gfx11_dark_device_fails_waits_without_wedging() -> TestResult {
     if health.error() != Some(FsError::Canceled) {
         return TestResult::Fail("device loss must cancel its pending context");
     }
-    if run(submitter.submit(&vm, &sub, &health)) != Err(FsError::NoDevice) {
+    if run(submitter.submit(&vm, &sub, &health, &[])) != Err(FsError::NoDevice) {
         return TestResult::Fail("a submission after device loss must be refused");
     }
     // A context already found guilty keeps its more specific error.
     health.mark_guilty();
-    if run(submitter.submit(&vm, &sub, &health)) != Err(FsError::TimedOut) {
+    if run(submitter.submit(&vm, &sub, &health, &[])) != Err(FsError::TimedOut) {
         return TestResult::Fail("device loss must preserve a guilty context's error");
     }
     Navi31Submitter::unregister(CARD);
@@ -1089,7 +1113,7 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
     engine.publish().unwrap();
     let (_gem, vm, _) = client_space(CARD, VA, 0x2000);
     let health = Arc::new(Health::default());
-    let ticket = run(engine.submit(&vm, &gfx_submission(17, VA), &health)).unwrap();
+    let ticket = run(engine.submit(&vm, &gfx_submission(17, VA), &health, &[])).unwrap();
     assert!(!engine.signalled(ticket));
     assert!(!engine.retired(ticket));
     assert!(Navi31Submitter::bind_card(&mut engine, CARD + 1).is_err());
@@ -1101,12 +1125,13 @@ fn phoenix_client_epochs_separate_recovery_and_require_real_fences() -> TestResu
     next.install_preamble(1).unwrap();
     next.publish().unwrap();
     assert_eq!(
-        run(next.submit(&vm, &gfx_submission(18, VA), &health)),
+        run(next.submit(&vm, &gfx_submission(18, VA), &health, &[])),
         Err(FsError::Canceled)
     );
     let fresh_health = Arc::new(Health::default());
-    let next_ticket = run(next.submit(&vm, &gfx_submission(18, VA), &fresh_health)).unwrap();
+    let next_ticket = run(next.submit(&vm, &gfx_submission(18, VA), &fresh_health, &[])).unwrap();
     assert_ne!(ticket, next_ticket);
+    run(next.clone().drain(0));
     next_backend.complete(Ring::Gfx, 1);
     assert!(next.signalled(next_ticket));
     assert!(next.retired(next_ticket));
@@ -1119,7 +1144,7 @@ kernel_test_in!(
     phoenix_client_epochs_separate_recovery_and_require_real_fences
 );
 
-fn gfx11_first_capacity_refusal_yields_and_cancellation_preserves_sequence() -> TestResult {
+fn gfx11_submit_returns_at_once_while_throttle_blocked() -> TestResult {
     use crate::amdgpu_cs::Submitter as _;
     use core::task::{Context, Waker};
     const CARD: u32 = 0x9d31_0810;
@@ -1130,26 +1155,148 @@ fn gfx11_first_capacity_refusal_yields_and_cancellation_preserves_sequence() -> 
     let health = Arc::new(Health::default());
     submitter.install_preamble(1).unwrap();
     backend.busy.store(true, Ordering::Release);
-    let attempts = backend.attempts.load(Ordering::Acquire);
     let sub = gfx_submission(7, VA);
-    let mut future = submitter.submit(&vm, &sub, &health);
+    // The ioctl returns the ticket at once even though the backend is
+    // busy: the throttle waits in the drainer, not the submitter.
+    let ticket = match run(submitter.submit(&vm, &sub, &health, &[])) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("a submission on a busy backend was refused"),
+    };
+    if ticket as u32 != 1 || backend.emitted_count(Ring::Gfx) != 1 {
+        return TestResult::Fail("submit on a busy backend must return ticket 1 without emitting");
+    }
+    // Drive the drainer one poll: it attempts the emit once, then parks
+    // on the throttle instead of spinning.
+    let attempts = backend.attempts.load(Ordering::Acquire);
+    let mut drain = alloc::boxed::Box::pin(submitter.clone().drain(0));
     let mut cx = Context::from_waker(Waker::noop());
-    // No older client fence exists. A Ready wait must not trap this poll
-    // retrying a full backend forever. The retry must park after one try.
-    assert!(future.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(backend.attempts.load(Ordering::Acquire), attempts + 1);
-    assert_eq!(backend.emitted_count(Ring::Gfx), 1);
-    drop(future);
+    if drain.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("the drainer must park on a busy backend, not finish");
+    }
+    if backend.attempts.load(Ordering::Acquire) != attempts + 1
+        || backend.emitted_count(Ring::Gfx) != 1
+    {
+        return TestResult::Fail("the drainer must attempt the emit exactly once while busy");
+    }
+    drop(drain);
     backend.busy.store(false, Ordering::Release);
-    let ticket = run(submitter.submit(&vm, &sub, &health)).unwrap();
-    assert_eq!(ticket as u32, 1);
-    assert_eq!(backend.emitted_count(Ring::Gfx), 2);
+    run(submitter.clone().drain(0));
+    if backend.emitted_count(Ring::Gfx) != 2 {
+        return TestResult::Fail("the queued job must emit once the backend is free");
+    }
     backend.complete(Ring::Gfx, 1);
-    assert_eq!(run(submitter.wait(ticket, u64::MAX)), Ok(true));
+    if run(submitter.wait(ticket, u64::MAX)) != Ok(true) {
+        return TestResult::Fail("wait must report the emitted job once it completes");
+    }
     Navi31Submitter::unregister(CARD);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/gfx11-submit",
-    gfx11_first_capacity_refusal_yields_and_cancellation_preserves_sequence
+    gfx11_submit_returns_at_once_while_throttle_blocked
+);
+
+/// A fence the test signals by hand, for queueing behind a dependency
+/// that is not signalled yet.
+struct Gate {
+    signalled: AtomicBool,
+}
+impl Gate {
+    fn new() -> Self {
+        Self {
+            signalled: AtomicBool::new(false),
+        }
+    }
+}
+impl narf_filesystem::DrmFence for Gate {
+    fn is_signalled(&self) -> bool {
+        self.signalled.load(Ordering::Acquire)
+    }
+    fn wait(&self, _: u64) -> bool {
+        self.is_signalled()
+    }
+    fn driver_name(&self) -> &str {
+        "test"
+    }
+}
+
+/// Queueing returns without waiting on a fence that signals later, and
+/// the per-ring FIFO keeps a later job behind it until then.
+fn gfx11_submit_queues_behind_signalled_later_fence() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    use core::task::{Context, Waker};
+    const CARD: u32 = 0x9d31_0811;
+    const VA: u64 = 0xffff_8001_0007_0000;
+    let backend = Arc::new(FixtureBackend::new());
+    let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
+    let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    submitter.install_preamble(1).unwrap();
+    let gate = Arc::new(Gate::new());
+    let dep = gate.clone() as Arc<dyn narf_filesystem::DrmFence>;
+    let sub = gfx_submission(7, VA);
+    // Both submits return at once, though the first job's dependency is
+    // still unsignalled and nothing has emitted yet.
+    let first = match run(submitter.submit(&vm, &sub, &health, &[dep])) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("a submission with an unsignalled dep was refused"),
+    };
+    let second = match run(submitter.submit(&vm, &sub, &health, &[])) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("the second submission was refused"),
+    };
+    if first as u32 != 1 || second as u32 != 2 || backend.emitted_count(Ring::Gfx) != 1 {
+        return TestResult::Fail("queued jobs must return tickets without emitting");
+    }
+    if submitter.signalled(first) || submitter.signalled(second) {
+        return TestResult::Fail("queued jobs must not signal before emission");
+    }
+    // One drainer poll parks on the first job's dependency; the second
+    // job stays queued behind it and nothing emits.
+    let mut drain = alloc::boxed::Box::pin(submitter.clone().drain(0));
+    let mut cx = Context::from_waker(Waker::noop());
+    if drain.as_mut().poll(&mut cx).is_ready() {
+        return TestResult::Fail("the drainer must park on the unsignalled dependency");
+    }
+    if backend.emitted_count(Ring::Gfx) != 1 {
+        return TestResult::Fail("no job may emit before its dependency signals");
+    }
+    // The fence signals later: the same drainer emits both jobs, in
+    // submission order.
+    gate.signalled.store(true, Ordering::Release);
+    run(drain);
+    if backend.emitted_count(Ring::Gfx) != 3 {
+        return TestResult::Fail("both queued jobs must emit once the dependency signals");
+    }
+    let fence_address = backend.fence_address(Ring::Gfx).expect("fixture gfx fence");
+    let p3 = pm4::packet3;
+    let frames: Vec<Vec<u32>> = backend
+        .emitted
+        .lock()
+        .iter()
+        .filter(|(r, _)| *r == Ring::Gfx)
+        .map(|(_, w)| w.clone())
+        .collect();
+    let seqs: Vec<u32> = frames[1..]
+        .iter()
+        .map(|frame| {
+            frame
+                .windows(8)
+                .rfind(|packet| {
+                    packet[0] == p3(pm4::PACKET3_RELEASE_MEM, 6)
+                        && u64::from(packet[3]) | (u64::from(packet[4]) << 32) == fence_address
+                })
+                .map(|fence| fence[5])
+                .unwrap_or(0)
+        })
+        .collect();
+    if seqs != [1, 2] {
+        return TestResult::Fail("the FIFO must emit the queued jobs in submission order");
+    }
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_submit_queues_behind_signalled_later_fence
 );

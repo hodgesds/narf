@@ -118,6 +118,7 @@ impl Submitter for Instant {
         _vm: &'a crate::amdgpu_vm::VmState,
         _submission: &'a crate::amdgpu_cs::Submission,
         _health: &'a alloc::sync::Arc<crate::amdgpu_ctx::Health>,
+        _deps: &'a [alloc::sync::Arc<dyn narf_filesystem::DrmFence>],
     ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
         alloc::boxed::Box::pin(async { Ok(1 << 32 | 7) })
     }
@@ -375,6 +376,7 @@ fn rdna2_visible_vram_eviction_roundtrip_and_pins() -> TestResult {
             _: &'a crate::amdgpu_vm::VmState,
             _: &'a crate::amdgpu_cs::Submission,
             _: &'a Arc<crate::amdgpu_ctx::Health>,
+            _: &'a [Arc<dyn narf_filesystem::DrmFence>],
         ) -> Pin<alloc::boxed::Box<dyn Future<Output = Result<u64, FsError>> + Send + 'a>> {
             alloc::boxed::Box::pin(async { Err(FsError::Unsupported) })
         }

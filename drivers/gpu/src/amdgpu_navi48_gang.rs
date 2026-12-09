@@ -135,6 +135,14 @@ impl Submitter {
     pub(super) fn complete(&self, completed: [u32; RINGS], ticket: u64) -> bool {
         self.gangs.lock().done(completed, ticket)
     }
+    /// Abandon a gang attempt's reserved tickets (its jobs never
+    /// published), so the next publication does not consume them.
+    fn unreserve_tickets(&self, tickets: [u64; 2]) {
+        let mut watches = self.watch.lock();
+        for (ring, ticket) in tickets.iter().enumerate() {
+            watches[ring].unreserve(*ticket as u32);
+        }
+    }
     /// Stop every ledger and persist errors for already-finished leaders.
     /// A failed constituent is never replayed independently of its peer.
     pub(super) fn stop_all(&self) {
@@ -223,8 +231,8 @@ impl Submitter {
                     watch.reserve_errors(error_slots)?;
                 }
                 [
-                    u64::from(watches[0].reserve_submission()?),
-                    (1 << 32) | u64::from(watches[1].reserve_submission()?),
+                    u64::from(watches[0].reserve()?),
+                    (1 << 32) | u64::from(watches[1].reserve()?),
                 ]
             };
             // Private tentative VMID state; a refusal never changes live
@@ -266,6 +274,10 @@ impl Submitter {
                 Ok(prepared) => prepared,
                 Err(queues::Error::Busy) => {
                     drop(owner);
+                    // The retry reserves fresh tickets next iteration;
+                    // abandon this iteration's, so they are not consumed
+                    // by a later publication.
+                    self.unreserve_tickets(tickets);
                     if narf_time::monotonic_ns() >= deadline {
                         return Err(FsError::Busy);
                     }
@@ -273,10 +285,19 @@ impl Submitter {
                         .await;
                     continue;
                 }
-                Err(queues::Error::Invalid) => return Err(FsError::InvalidData),
-                Err(_) => return Err(FsError::NoDevice),
+                Err(queues::Error::Invalid) => {
+                    self.unreserve_tickets(tickets);
+                    return Err(FsError::InvalidData);
+                }
+                Err(_) => {
+                    self.unreserve_tickets(tickets);
+                    return Err(FsError::NoDevice);
+                }
             };
-            self.gangs.lock().reserve()?;
+            if let Err(error) = self.gangs.lock().reserve() {
+                self.unreserve_tickets(tickets);
+                return Err(error);
+            }
             let physical = prepared.sequences();
             // Register every receipt and the aggregate before the FIRST
             // possible WPTR write. No await separates receipts from publication.
@@ -284,6 +305,7 @@ impl Submitter {
                 let mut watches = self.watch.lock();
                 for ring in order {
                     let seq = watches[ring].submitted(
+                        tickets[ring] as u32,
                         physical[ring],
                         jobs[ring],
                         health.clone(),

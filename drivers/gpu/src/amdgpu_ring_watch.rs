@@ -32,6 +32,10 @@ struct Pending {
 #[derive(Debug, Default)]
 pub struct RingWatch {
     pending: VecDeque<Pending>,
+    /// Tickets reserved for jobs queued but not yet emitted. A reserved
+    /// ticket is not pending: it cannot complete, time out, or be
+    /// replayed until [`submitted`](Self::submitted) publishes it.
+    reserved: VecDeque<u32>,
     issued: u32,
     completed: u32,
     front_since: u64,
@@ -43,6 +47,7 @@ impl RingWatch {
     pub const fn new() -> Self {
         Self {
             pending: VecDeque::new(),
+            reserved: VecDeque::new(),
             issued: 0,
             completed: 0,
             front_since: 0,
@@ -58,15 +63,24 @@ impl RingWatch {
             .try_reserve(self.pending.len() + extra)
             .map_err(|_| FsError::OutOfMemory)
     }
-    /// Allocate every receipt/error slot before a multi-ring publication.
-    pub(crate) fn reserve_submission(&mut self) -> Result<u32, FsError> {
+    /// Reserve a ticket for a job not yet emitted. The ticket is handed
+    /// out at queue time so waiters can name the job; its hardware fence
+    /// is attached by [`submitted`](Self::submitted) when the drainer
+    /// emits it. Two reservations never share a ticket, so jobs queued
+    /// before either emits cannot collide.
+    pub(crate) fn reserve(&mut self) -> Result<u32, FsError> {
         self.pending
             .try_reserve(1)
             .map_err(|_| FsError::OutOfMemory)?;
         self.failed
             .try_reserve(self.pending.len() + 1)
             .map_err(|_| FsError::OutOfMemory)?;
-        Ok(self.issued.wrapping_add(1).max(1))
+        // The CS ABI reserves handle zero for no job, including GFX ring 0.
+        self.issued = self.issued.wrapping_add(1).max(1);
+        // A ticket's prior incarnation has aged out after a full 32-bit wrap.
+        self.failed.retain(|(t, _)| *t != self.issued);
+        self.reserved.push_back(self.issued);
+        Ok(self.issued)
     }
     /// Publish a submitted descriptor and return its stable client ticket.
     /// The last completed client sequence on this ring, as the last
@@ -76,22 +90,35 @@ impl RingWatch {
     pub fn completed(&self) -> u32 {
         self.completed
     }
-    pub fn submitted(&mut self, physical: u32, job: Job, health: Arc<Health>, now: u64) -> u32 {
+    /// Abandon a reservation whose job failed before emission, so the next
+    /// publication does not consume its ticket.
+    pub(crate) fn unreserve(&mut self, ticket: u32) {
+        self.reserved.retain(|t| *t != ticket);
+    }
+    /// Publish a reserved ticket's submitted descriptor and return it.
+    /// The ticket must come from [`reserve`](Self::reserve); publishing
+    /// consumes the reservation.
+    pub fn submitted(
+        &mut self,
+        ticket: u32,
+        physical: u32,
+        job: Job,
+        health: Arc<Health>,
+        now: u64,
+    ) -> u32 {
+        debug_assert!(self.reserved.contains(&ticket));
         if self.pending.is_empty() {
             self.front_since = now;
         }
-        // The CS ABI reserves handle zero for no job, including GFX ring 0.
-        self.issued = self.issued.wrapping_add(1).max(1);
-        // A ticket's prior incarnation has aged out after a full 32-bit wrap.
-        self.failed.retain(|(t, _)| *t != self.issued);
+        self.reserved.retain(|t| *t != ticket);
         self.pending.push_back(Pending {
-            ticket: self.issued,
+            ticket,
             physical: Some(physical),
             skipped: false,
             job,
             health,
         });
-        self.issued
+        ticket
     }
     pub fn busy(&self) -> bool {
         !self.pending.is_empty()
@@ -244,9 +271,12 @@ mod tests {
         let mut w = RingWatch::new();
         w.issued = u32::MAX - 1;
         w.completed = u32::MAX - 1;
-        let guilty = w.submitted(u32::MAX, job(1), a.clone(), 0);
-        let innocent = w.submitted(0, job(2), b.clone(), 0);
-        let same_context = w.submitted(1, job(1), a.clone(), 0);
+        let reserved = w.reserve().unwrap();
+        let guilty = w.submitted(reserved, u32::MAX, job(1), a.clone(), 0);
+        let reserved = w.reserve().unwrap();
+        let innocent = w.submitted(reserved, 0, job(2), b.clone(), 0);
+        let reserved = w.reserve().unwrap();
+        let same_context = w.submitted(reserved, 1, job(1), a.clone(), 0);
         if w.progress(u32::MAX - 1, 0) != u32::MAX - 1
             || w.check(JOB_TIMEOUT_NS).is_some()
             || w.check(JOB_TIMEOUT_NS + 1) != Some((guilty, 1))
@@ -282,7 +312,8 @@ mod tests {
             return TestResult::Fail("logical completion did not follow replay fence");
         }
         let c = Arc::new(Health::default());
-        let next = w.submitted(4, job(3), c, 10 * JOB_TIMEOUT_NS);
+        let reserved = w.reserve().unwrap();
+        let next = w.submitted(reserved, 4, job(3), c, 10 * JOB_TIMEOUT_NS);
         if w.check(11 * JOB_TIMEOUT_NS + 1) != Some((next, 3))
             || w.error(guilty) != Some(FsError::TimedOut)
             || b.error().is_some()
@@ -298,7 +329,8 @@ mod tests {
     fn ring_watch_full_reset_preserves_ticket_namespace() -> TestResult {
         let health = Arc::new(Health::default());
         let mut old = RingWatch::new();
-        let ticket = old.submitted(97, job(1), health.clone(), 0);
+        let reserved = old.reserve().unwrap();
+        let ticket = old.submitted(reserved, 97, job(1), health.clone(), 0);
         old.stop();
         if old.progress(100, 1) != 0
             || old.error(ticket) != Some(FsError::Canceled)
@@ -307,7 +339,8 @@ mod tests {
             return TestResult::Fail("reset cancellation retired memory or lost errors");
         }
         let mut new = old.successor();
-        let next = new.submitted(1, job(2), Arc::new(Health::default()), 0);
+        let reserved = new.reserve().unwrap();
+        let next = new.submitted(reserved, 1, job(2), Arc::new(Health::default()), 0);
         if next != ticket + 1
             || new.progress(0, 1) != ticket
             || new.error(ticket) != Some(FsError::Canceled)
@@ -323,8 +356,10 @@ mod tests {
     );
     fn ring_watch_front_timeout_rearms_on_completion() -> TestResult {
         let mut w = RingWatch::new();
-        w.submitted(10, job(1), Arc::new(Health::default()), 0);
-        let second = w.submitted(11, job(2), Arc::new(Health::default()), 1);
+        let reserved = w.reserve().unwrap();
+        w.submitted(reserved, 10, job(1), Arc::new(Health::default()), 0);
+        let reserved = w.reserve().unwrap();
+        let second = w.submitted(reserved, 11, job(2), Arc::new(Health::default()), 1);
         if w.progress(10, JOB_TIMEOUT_NS + 1) != 1
             || w.check(2 * JOB_TIMEOUT_NS).is_some()
             || w.check(2 * JOB_TIMEOUT_NS + 2) != Some((second, 2))
@@ -341,8 +376,10 @@ mod tests {
         let mut w = RingWatch::new();
         w.issued = u32::MAX - 1;
         w.completed = u32::MAX - 1;
-        let last = w.submitted(u32::MAX, job(1), Arc::new(Health::default()), 0);
-        let next = w.submitted(0, job(2), Arc::new(Health::default()), 0);
+        let reserved = w.reserve().unwrap();
+        let last = w.submitted(reserved, u32::MAX, job(1), Arc::new(Health::default()), 0);
+        let reserved = w.reserve().unwrap();
+        let next = w.submitted(reserved, 0, job(2), Arc::new(Health::default()), 0);
         assert_eq!(last, u32::MAX);
         assert_eq!(next, 1);
         assert_eq!(w.progress(u32::MAX - 1, 1), u32::MAX - 1);
@@ -373,7 +410,8 @@ mod tests {
             .enumerate()
             {
                 let job = Job::new(vmid, pasid, 0x1000, &[(0x2000, 4)]).unwrap();
-                rings[ring].submitted(10, job, health, 0);
+                let reserved = rings[ring].reserve().unwrap();
+                rings[ring].submitted(reserved, 10, job, health, 0);
                 rings[ring].freeze();
             }
             let mut scope = RecoveryScope {
@@ -415,8 +453,10 @@ mod tests {
         let healthy = Arc::new(Health::default());
         let mut rings = [const { RingWatch::new() }; 3];
         for w in &mut rings {
-            w.submitted(10, job(1), guilty.clone(), 0);
-            w.submitted(11, job(2), healthy.clone(), 0);
+            let reserved = w.reserve().unwrap();
+            w.submitted(reserved, 10, job(1), guilty.clone(), 0);
+            let reserved = w.reserve().unwrap();
+            w.submitted(reserved, 11, job(2), healthy.clone(), 0);
             w.freeze();
         }
         let refs = Arc::strong_count(&healthy);
@@ -468,11 +508,14 @@ mod tests {
         let media_context = Arc::new(Health::default());
         let healthy = Arc::new(Health::default());
         let mut rings = [const { RingWatch::new() }; 4];
-        rings[0].submitted(10, job(1), media_context.clone(), 0);
+        let reserved = rings[0].reserve().unwrap();
+        rings[0].submitted(reserved, 10, job(1), media_context.clone(), 0);
         for w in &mut rings[..3] {
-            w.submitted(11, job(2), healthy.clone(), 0);
+            let reserved = w.reserve().unwrap();
+            w.submitted(reserved, 11, job(2), healthy.clone(), 0);
         }
-        rings[3].submitted(10, job(1), media_context.clone(), 0);
+        let reserved = rings[3].reserve().unwrap();
+        rings[3].submitted(reserved, 10, job(1), media_context.clone(), 0);
         for w in &mut rings {
             w.freeze();
         }
@@ -509,5 +552,35 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_cs",
         ring_watch_media_restart_cancels_sessions_and_commits_all_ledgers
+    );
+    /// A reserved ticket waits for publication: it is not pending, so it
+    /// neither completes nor times out; two reservations never share a
+    /// ticket; abandoning one does not let the next publication consume
+    /// it.
+    fn ring_watch_reserved_ticket_waits_for_publication() -> TestResult {
+        let mut w = RingWatch::new();
+        let first = w.reserve().unwrap();
+        let second = w.reserve().unwrap();
+        if first == second {
+            return TestResult::Fail("reservations collided");
+        }
+        if w.busy() || w.progress(0, 1) != 0 || w.check(JOB_TIMEOUT_NS + 1).is_some() {
+            return TestResult::Fail("a reserved ticket completed or timed out");
+        }
+        let health = Arc::new(Health::default());
+        w.submitted(first, 5, job(1), health, 0);
+        if w.progress(5, 2) != first || w.busy() {
+            return TestResult::Fail("a published reservation did not complete");
+        }
+        w.unreserve(second);
+        let third = w.reserve().unwrap();
+        if third == second {
+            return TestResult::Fail("an abandoned ticket was reused");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_cs",
+        ring_watch_reserved_ticket_waits_for_publication
     );
 }
