@@ -6,6 +6,9 @@
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/acpi/thermal.c
 //   Original authors: Andy Grover, Paul Diefenbaugh
 // Modified for NARF. Attribution updated 2026-12-04.
+// Modified for NARF, 2026-12-09: the passive trip's validity and processor
+// binding (acpi_thermal_init_trip, update_trip_devices,
+// acpi_thermal_should_bind_cdev, as of e4865a56d013).
 
 //! ACPI Thermal Zones (`PNP0C0F` / `ThermalZone` namespace nodes).
 //!
@@ -287,25 +290,52 @@ impl ThermalZone {
     /// Return the list of processor device paths for passive cooling
     /// (`_PSL`). ACPI 6.5 §11.4.12.
     ///
-    /// Returns an empty `PassiveCoolingList` when the zone has no `_PSL`.
+    /// The list is what Linux's `acpi_evaluate_reference` yields: `_PSL`,
+    /// a Name or a Method, must evaluate to a non-empty Package whose
+    /// every element references a namespace object. Anything else (no
+    /// `_PSL`, an empty Package, an element that is not a reference) is
+    /// an evaluation failure and returns an empty `PassiveCoolingList`.
     pub fn passive_cooling_list(&self) -> PassiveCoolingList {
-        let mut method = self.path.clone();
-        method.push_str("._PSL");
-        let v = match evaluate_method(&method, &[]) {
-            Ok(v) => v,
-            Err(_) => return PassiveCoolingList::default(),
+        let mut path = self.path.clone();
+        path.push_str("._PSL");
+        // The strict evaluator returns a package element naming a
+        // Processor or Device as that object's path.
+        let Ok(narf_aml::Value::Package(items)) =
+            narf_aml::eval::strict::evaluate_object(&path, &[])
+        else {
+            return PassiveCoolingList::default();
         };
-        let processors = match v {
-            narf_aml::Value::Package(pkg) => pkg
-                .into_iter()
-                .filter_map(|item| match item {
-                    narf_aml::Value::String(s) => Some(s),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let mut processors = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                narf_aml::Value::String(s) => processors.push(s),
+                _ => return PassiveCoolingList::default(),
+            }
+        }
         PassiveCoolingList { processors }
+    }
+
+    /// The zone's passive trip in milli-C, when the zone passively cools
+    /// processors: Linux's `acpi_thermal_init_trip(tz,
+    /// ACPI_THERMAL_TRIP_PASSIVE)`. The trip exists only when `_TC1`,
+    /// `_TC2` and one of `_TFP` / `_TSP` evaluate
+    /// (`passive_trip_params_init`), `_PSV` is a temperature, and `_PSL`
+    /// lists the devices to throttle (`update_trip_devices`; Linux logs
+    /// "_PSL evaluation failure" and leaves the trip invalid). A zone
+    /// with `_PSV` but no `_PSL` has no passive trip and throttles
+    /// nothing.
+    pub fn processor_passive_trip_milli_c(&self) -> Option<i32> {
+        let evaluates = |leaf: &str| {
+            let mut path = self.path.clone();
+            path.push('.');
+            path.push_str(leaf);
+            evaluate_object_int(&path).is_some()
+        };
+        if !evaluates("_TC1") || !evaluates("_TC2") || !(evaluates("_TFP") || evaluates("_TSP")) {
+            return None;
+        }
+        let trip = self.read_dk_milli("_PSV")?;
+        (!self.passive_cooling_list().processors.is_empty()).then_some(trip)
     }
 
     /// Helper: read an object (Method or Name) that yields a plain
@@ -429,16 +459,72 @@ pub fn enumerate() -> Vec<ThermalZone> {
 //   warn_milli  ← _PSV  (fall back to _AC0, else crit_milli/2)
 // Zones with no sensor (`_TMP` MethodMissing) are skipped — the
 // generic registry doesn't represent abstract zones.
+//
+// Processor passive cooling is bound per zone, as Linux binds its
+// "Processor" cooling device (`acpi_thermal_should_bind_cdev`): only a
+// zone whose passive trip is valid and whose `_PSL` lists devices
+// throttles processors ([`ThermalZone::processor_passive_trip_milli_c`]).
+// Such a zone contributes the registry policy's level for its state;
+// the processors get the highest level any of them asks for. A zone
+// without `_PSL` (a board's placeholder zone sitting at its own `_PSV`,
+// say) reaches the fans through the registry and no processor.
 
 use crate::thermal as generic;
 use alloc::vec::Vec as AVec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicU8, Ordering};
 use narf_capabilities::{Cap, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
 
-/// Map of (acpi-path → generic registry id) held for the lifetime of
-/// the boot. Used by `sample_all()` to push fresh `_TMP` readings.
-static BRIDGE: IrqSafeSpinLock<AVec<(String, u32)>> = IrqSafeSpinLock::new(AVec::new());
+/// One ACPI zone in the generic registry.
+#[derive(Debug)]
+struct Bridged {
+    /// The zone's ACPI path.
+    path: String,
+    /// Its generic registry id.
+    id: u32,
+    /// Whether the zone passively cools processors.
+    cools_processors: bool,
+    /// The cooling level this zone last asked of the processors; 0 for
+    /// a zone that does not cool them.
+    processor_level: u8,
+}
+
+/// The bridged zones, held for the lifetime of the boot. Used by
+/// `sample_all()` to push fresh `_TMP` readings.
+static BRIDGE: IrqSafeSpinLock<AVec<Bridged>> = IrqSafeSpinLock::new(AVec::new());
+
+/// The cooling level last driven to the processors.
+static PROCESSOR_PASSIVE_LEVEL: AtomicU8 = AtomicU8::new(0);
+
+/// The passive cooling level the processor-bound zones ask for: 0 when
+/// none of them is above its passive trip, or none exists.
+pub fn processor_passive_level() -> u8 {
+    PROCESSOR_PASSIVE_LEVEL.load(Ordering::Acquire)
+}
+
+/// A reading of one bridged zone: into the generic registry, and, for a
+/// zone that cools processors, into the level it asks of them. Returns
+/// whether the registry took the reading.
+fn record_sample(zone: &mut Bridged, milli_c: i32) -> bool {
+    let Ok(state) = generic::record_temp(zone.id, milli_c) else {
+        return false;
+    };
+    if zone.cools_processors {
+        zone.processor_level = generic::policy_level(zone.id, state, milli_c).unwrap_or(0);
+    }
+    true
+}
+
+/// Drive the processors to the highest level the bound zones ask for,
+/// when that changed. Not under the bridge lock: on amd-pstate this
+/// writes every policy's request on its own CPU.
+fn drive_processor_passive(level: u8) {
+    if PROCESSOR_PASSIVE_LEVEL.swap(level, Ordering::AcqRel) != level {
+        #[cfg(target_arch = "x86_64")]
+        crate::cpufreq::processor_passive_cooling(level);
+    }
+}
 
 /// Discover every ACPI Thermal Zone, register it with the generic
 /// `crate::thermal` registry, and remember the (path → id) mapping so
@@ -458,7 +544,7 @@ pub fn register_with_generic_registry(cap: &Cap<generic::Thermal, Grant>) -> usi
         let mut bridge = BRIDGE.lock();
         let mut newly_registered = 0usize;
         for zone in enumerate() {
-            if bridge.iter().any(|(p, _)| *p == zone.path) {
+            if bridge.iter().any(|b| b.path == zone.path) {
                 continue;
             }
             // Skip sensorless zones — generic registry assumes a
@@ -479,7 +565,12 @@ pub fn register_with_generic_registry(cap: &Cap<generic::Thermal, Grant>) -> usi
                 .unwrap_or(crit_milli / 2);
             match generic::register_zone(cap, &zone.path, warn_milli, crit_milli) {
                 Ok(id) => {
-                    bridge.push((zone.path.clone(), id));
+                    bridge.push(Bridged {
+                        path: zone.path.clone(),
+                        id,
+                        cools_processors: zone.processor_passive_trip_milli_c().is_some(),
+                        processor_level: 0,
+                    });
                     newly_registered += 1;
                 }
                 Err(e) => failures.push((zone.path.clone(), e)),
@@ -505,18 +596,29 @@ pub fn register_with_generic_registry(cap: &Cap<generic::Thermal, Grant>) -> usi
 /// samples. Sensor-offline zones are quietly skipped (the registry
 /// keeps its last reading rather than poisoning the average).
 ///
+/// Then the processors are driven to the highest passive cooling level
+/// the zones bound to them ask for, when it changed. A zone that could
+/// not be read keeps the level it last asked for.
+///
 /// Call from a periodic pump — Linux's thermal core polls at ~1 Hz;
 /// match that or slower to keep AML eval cost off the critical path.
+/// Task context: a change of the processor level is applied on every
+/// CPU before this returns.
 pub fn sample_all() -> usize {
     let mut succeeded = 0usize;
-    for (path, id) in BRIDGE.lock().iter() {
-        let zone = ThermalZone { path: path.clone() };
+    let mut processor_level = 0u8;
+    for bridged in BRIDGE.lock().iter_mut() {
+        let zone = ThermalZone {
+            path: bridged.path.clone(),
+        };
         if let Ok(milli_c) = zone.temperature_c_milli() {
-            if generic::record_temp(*id, milli_c).is_ok() {
+            if record_sample(bridged, milli_c) {
                 succeeded += 1;
             }
         }
+        processor_level = processor_level.max(bridged.processor_level);
     }
+    drive_processor_passive(processor_level);
     succeeded
 }
 
@@ -524,6 +626,7 @@ pub fn sample_all() -> usize {
 #[doc(hidden)]
 pub fn __test_clear_bridge() {
     BRIDGE.lock().clear();
+    PROCESSOR_PASSIVE_LEVEL.store(0, Ordering::Release);
 }
 
 // ── Tests ───────────────────────────────────────────────────────────
@@ -803,4 +906,199 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/acpi_thermal", smoke_acpi_thermal_acx_fan_engagement);
+
+    /// `Device (\<name>) { Name (<leaf>, <word>) ... <extra> }`. A Device
+    /// without a thermal HID keeps the fixture out of the shared
+    /// kernel-test boot's thermal-zone discovery.
+    fn zone_fixture(name: &[u8; 4], words: &[(&[u8; 4], u16)], extra: &[u8]) -> Vec<u8> {
+        // PkgLength counts itself; one byte holds up to 63.
+        let len = 1 + 5 + words.len() * 8 + extra.len();
+        let mut v = alloc::vec![0x5b, 0x82, len as u8, b'\\'];
+        v.extend_from_slice(name);
+        for (leaf, value) in words {
+            v.push(0x08); // NameOp
+            v.extend_from_slice(*leaf);
+            v.push(0x0b); // WordPrefix
+            v.extend_from_slice(&value.to_le_bytes());
+        }
+        v.extend_from_slice(extra);
+        v
+    }
+
+    /// `Name (_PSL, Package () { <elements> })`.
+    fn psl(count: u8, elements: &[u8]) -> Vec<u8> {
+        let mut v = alloc::vec![0x08, b'_', b'P', b'S', b'L', 0x12];
+        v.push(2 + elements.len() as u8); // PkgLength counts itself
+        v.push(count);
+        v.extend_from_slice(elements);
+        v
+    }
+
+    /// Linux `acpi_thermal_init_trip(tz, ACPI_THERMAL_TRIP_PASSIVE)`: a
+    /// zone passively cools processors only when `_TC1`, `_TC2` and one
+    /// of `_TFP` / `_TSP` evaluate, `_PSV` is a temperature and `_PSL`
+    /// evaluates to a non-empty list of object references. A zone with
+    /// `_PSV` alone (the shape of a board's placeholder zone) has no
+    /// passive trip: Linux logs "_PSL evaluation failure" and throttles
+    /// nothing for it.
+    fn smoke_acpi_thermal_passive_trip_needs_psl() -> TestResult {
+        // 3532 deciK = 80.05 C.
+        let full: [(&[u8; 4], u16); 5] = [
+            (b"_TMP", 3000),
+            (b"_PSV", 3532),
+            (b"_TC1", 1),
+            (b"_TC2", 2),
+            (b"_TSP", 10),
+        ];
+        let reference = *b"\\TZQ0";
+        let mut blob = zone_fixture(b"TZQ0", &[], &[]);
+        // Everything Linux asks for.
+        blob.extend_from_slice(&zone_fixture(b"TZQ1", &full, &psl(1, &reference)));
+        // `_PSV` and the coefficients, nothing to throttle.
+        blob.extend_from_slice(&zone_fixture(b"TZQ2", &full, &[]));
+        // An empty `_PSL`.
+        blob.extend_from_slice(&zone_fixture(b"TZQ3", &full, &psl(0, &[])));
+        // A `_PSL` whose element is not a reference.
+        blob.extend_from_slice(&zone_fixture(b"TZQ4", &full, &psl(1, &[0x0a, 5])));
+        // No `_TC1`.
+        blob.extend_from_slice(&zone_fixture(
+            b"TZQ5",
+            &[full[0], full[1], full[3], full[4]],
+            &psl(1, &reference),
+        ));
+        // `_TFP` in place of `_TSP`.
+        blob.extend_from_slice(&zone_fixture(
+            b"TZQ6",
+            &[full[0], full[1], full[2], full[3], (b"_TFP", 100)],
+            &psl(1, &reference),
+        ));
+        // Neither `_TFP` nor `_TSP`.
+        blob.extend_from_slice(&zone_fixture(b"TZQ7", &full[..4], &psl(1, &reference)));
+        // No `_PSV`.
+        blob.extend_from_slice(&zone_fixture(
+            b"TZQ8",
+            &[full[0], full[2], full[3], full[4]],
+            &psl(1, &reference),
+        ));
+        if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
+            return TestResult::Fail("fixture AML parse failed");
+        }
+        let zone = |name: &str| ThermalZone {
+            path: alloc::format!("\\{name}"),
+        };
+        if zone("TZQ1").passive_cooling_list().processors != ["\\TZQ0"] {
+            return TestResult::Fail("_PSL must list the referenced device's path");
+        }
+        for (name, want) in [
+            ("TZQ1", Some(80_050)),
+            ("TZQ2", None),
+            ("TZQ3", None),
+            ("TZQ4", None),
+            ("TZQ5", None),
+            ("TZQ6", Some(80_050)),
+            ("TZQ7", None),
+            ("TZQ8", None),
+        ] {
+            if zone(name).processor_passive_trip_milli_c() != want {
+                return TestResult::Fail("passive trip validity differs from Linux");
+            }
+        }
+        for name in ["TZQ2", "TZQ3", "TZQ4"] {
+            if !zone(name).passive_cooling_list().processors.is_empty() {
+                return TestResult::Fail("a failed _PSL evaluation must list nothing");
+            }
+        }
+        // The generic trip table still reports `_PSV` for such a zone.
+        if zone("TZQ2").trip_points().passive_milli_c != Some(80_050) {
+            return TestResult::Fail("_PSV itself must still read");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "power/acpi_thermal",
+        smoke_acpi_thermal_passive_trip_needs_psl
+    );
+
+    /// Processors are throttled by the zones bound to them and by no
+    /// other. A placeholder zone that reads its own `_PSV` (16.85 C on
+    /// the board this was found on) sits in its warn band for ever; it
+    /// lists no processor, so the processors' level stays 0. A bound zone
+    /// drives 128 above its passive trip, 255 at critical, and releases.
+    fn processor_cooling_follows_bound_zones() -> Result<(), &'static str> {
+        let cap = crate::bootstrap_thermal_authority();
+        let placeholder = generic::register_zone(&cap, "\\TZR0", 16_850, 20_850)
+            .map_err(|_| "zone registration")?;
+        let cpu_zone = generic::register_zone(&cap, "\\TZR1", 80_000, 100_000)
+            .map_err(|_| "zone registration")?;
+        // The paths name no AML object: `sample_all` reads no `_TMP`, and
+        // each zone keeps the level its last reading asked for.
+        *BRIDGE.lock() = alloc::vec![
+            Bridged {
+                path: String::from("\\TZR0"),
+                id: placeholder,
+                cools_processors: false,
+                processor_level: 0,
+            },
+            Bridged {
+                path: String::from("\\TZR1"),
+                id: cpu_zone,
+                cools_processors: true,
+                processor_level: 0,
+            },
+        ];
+        let reading = |index: usize, milli_c: i32| {
+            let taken = record_sample(&mut BRIDGE.lock()[index], milli_c);
+            sample_all();
+            taken
+        };
+        #[cfg(target_arch = "x86_64")]
+        let ceiling = || crate::cpufreq::thermal_limit_permille();
+        #[cfg(not(target_arch = "x86_64"))]
+        let ceiling = || match processor_passive_level() {
+            0 => 1000,
+            255 => 0,
+            _ => 499,
+        };
+        if !reading(0, 16_850) || generic::current_cooling_level() != Some(128) {
+            return Err("the placeholder zone must sit in its warn band");
+        }
+        if !reading(1, 40_000) || processor_passive_level() != 0 || ceiling() != 1000 {
+            return Err("a zone that lists no processor must not throttle any");
+        }
+        if !reading(1, 85_000) || processor_passive_level() != 128 || ceiling() != 499 {
+            return Err("a bound zone above its passive trip must throttle processors");
+        }
+        if !reading(1, 105_000) || processor_passive_level() != 255 || ceiling() != 0 {
+            return Err("a bound zone at critical must floor the processors");
+        }
+        if !reading(0, 16_850) || processor_passive_level() != 255 {
+            return Err("an unbound zone's reading must not release the processors");
+        }
+        if !reading(1, 40_000) || processor_passive_level() != 0 || ceiling() != 1000 {
+            return Err("a bound zone back to normal must release the processors");
+        }
+        Ok(())
+    }
+
+    fn smoke_acpi_thermal_processor_cooling_follows_bound_zones() -> TestResult {
+        let saved = core::mem::take(&mut *BRIDGE.lock());
+        generic::__test_reset();
+        generic::init();
+        // Start from released processors, whatever ran before.
+        PROCESSOR_PASSIVE_LEVEL.store(u8::MAX, Ordering::Release);
+        drive_processor_passive(0);
+        let r = processor_cooling_follows_bound_zones();
+        *BRIDGE.lock() = AVec::new();
+        drive_processor_passive(0);
+        generic::__test_reset();
+        *BRIDGE.lock() = saved;
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!(
+        "power/acpi_thermal",
+        smoke_acpi_thermal_processor_cooling_follows_bound_zones
+    );
 }

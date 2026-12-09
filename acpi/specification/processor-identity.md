@@ -17,6 +17,9 @@ APIC ID and UID are distinct. Missing or duplicate UIDs return `None`.
 `FadtPm::cst_control` retains the FADT CST_CNT byte at offset 95; nonzero
 requests an OS-control handshake through the validated SMI_CMD port.
 `FadtPm::flags` is the FADT `Flags` word (offset 112, 0 when absent).
+`FadtPm::preferred_pm_profile` is the FADT `Preferred_PM_Profile` byte
+(offset 45) as ACPICA's `acpi_gbl_FADT.preferred_profile` holds it: 0 for a
+FADT no longer than 132 bytes. amd-pstate picks its default policy from it.
 
 Logical CPU ids are dense `0..cpu_count_from_madt()`: logical 0 is the boot
 CPU (its CPUID APIC ID, `boot_cpu_apic_id_from_cpuid`), the other enabled

@@ -301,30 +301,51 @@ Each logical CPU has a directory at `/sys/devices/system/cpu/cpufreq/policyN`.
 The `cpuN/cpufreq` symlink resolves to the same directory. It carries
 the measured frequency and the Linux cpufreq policy controls, registered by
 `sysfs_bridge::register_cpufreq_sysfs()` from the `cpufreq-init` initcall
-once a backend is live. `scaling_governor` (read/write) takes only the
-Linux names — `performance`, `schedutil` (NARF's Balanced), `powersave`,
-`userspace`; there is no `balanced` alias. `scaling_available_governors`
-lists all four. The read-only `scaling_driver` reports the backend detected
-at boot (`intel_pstate`, `amd-pstate-epp` — NARF's AMD CPPC backend
-runs Linux's active EPP mode — or `acpi-cpufreq`).
-`cpuinfo_min_freq` / `cpuinfo_max_freq` are the
-hardware limits in kHz (Linux `cppc_perf_to_khz`, linear in perf
-anchored on the nominal frequency); `cpuinfo_cur_freq` is the measured
-busy frequency; `cpuinfo_transition_latency` is `-1` (unknown).
-`scaling_min_freq` / `scaling_max_freq` (read/write) set the policy
-window one bound at a time, each clamped to the hardware range, an
-inverted window refused; `energy_performance_preference` (read/write)
-and `energy_performance_available_preferences` exist only for the
-HWP / CPPC backends and take `default`, `performance`,
-`balance_performance`, `balance_power`, `power`. A store returns
-EINVAL for an unknown name, unparseable input, an inverted window, or
-an unseeded CPU (the milliseconds between `cpufreq-init` and the
-first worker poll). Unlike the `CpuOpKind::SetGovernor` / `SetEpp`
+once a backend is live. The read-only `scaling_driver` reports the backend
+detected at boot (`intel_pstate`, `amd-pstate-epp` — NARF's AMD CPPC backend
+is Linux's active EPP mode — or `acpi-cpufreq`). `cpuinfo_cur_freq` is the
+measured busy frequency; `cpuinfo_transition_latency` is `-1` (unknown).
+`scaling_cur_freq` stays owned by the telemetry bridge. A CPU without a
+policy reads empty and refuses stores with EINVAL.
+
+On `amd-pstate-epp` the files are those of Linux's `setpolicy` driver
+(`cpufreq.c`, `amd-pstate.c`; see "amd-pstate (active mode)" below):
+`scaling_available_governors` is `performance powersave`, and
+`scaling_governor` takes those two names, in any case
+(`cpufreq_parse_policy`), and EINVAL for any other. `cpuinfo_min_freq` /
+`cpuinfo_max_freq` are `policy->cpuinfo`. `scaling_min_freq` /
+`scaling_max_freq` read `policy->min` / `policy->max`; a store is the
+policy's frequency request (`freq_qos_update_request`), which stays with the
+policy across governor changes and is clamped into the cpuinfo range and
+below the maximum rather than refused; a value that does not fit an `s32`
+is EINVAL. `energy_performance_preference` takes a number 0–255, written as
+it is and read back as a number, or `default` (the policy's default EPP,
+which reads back as `default`), `performance`, `balance_performance`,
+`balance_power`, `power`; `custom` and unknown names are EINVAL, and any
+write under the `performance` policy is EBUSY. `energy_performance_available_preferences` lists `performance`
+under the performance policy and otherwise `default performance
+balance_performance balance_power power custom`. `scaling_setspeed` reads
+`<unsupported>` and refuses writes: there is no governor. A store is
+applied on the policy's CPU before it returns, and a failed MSR write is
+EIO.
+
+On the governor backends (`intel_pstate`, `acpi-cpufreq`)
+`scaling_governor` takes `performance`, `schedutil` (NARF's Balanced),
+`powersave`, `userspace`; there is no `balanced` alias, and
+`scaling_available_governors` lists all four. `cpuinfo_min_freq` /
+`cpuinfo_max_freq` are the hardware limits in kHz (Linux
+`cppc_perf_to_khz`, linear in perf anchored on the nominal frequency).
+`scaling_min_freq` / `scaling_max_freq` set the policy window one bound at
+a time, each clamped to the hardware range, an inverted window refused.
+`energy_performance_preference` and
+`energy_performance_available_preferences` exist only on HWP and take
+`default`, `performance`, `balance_performance`, `balance_power`, `power`.
+A store returns EINVAL for an unknown name, unparseable input or an
+inverted window. Unlike the `CpuOpKind::SetGovernor` / `SetEpp`
 syscalls, which require the caller to run on the target CPU, a sysfs
 store accepts any CPU: a remote CPU's slot is mutated under the slot
 lock and its governor worker is kicked, so the change applies on the
-worker's next tick. `scaling_cur_freq` stays owned by the telemetry
-bridge. On HWP and CPPC the `userspace` governor accepts a target in kHz
+worker's next tick. On HWP the `userspace` governor accepts a target in kHz
 through `scaling_setspeed`. The policy retains the requested value while the
 owning CPU clamps its hardware request to the frequency window and thermal
 ceiling. Switching governors discards the target. Other governors report
@@ -335,16 +356,21 @@ table), `cpuinfo_avg_freq` / `bios_limit` (no backing), and the `apply_freq_rang
 syscall stub, which is still unwired.
 
 With the `amd-pstate` backend, `cpufreq_extra` adds Linux
-`amd-pstate.c`'s files once every online CPU's worker has read its
-`MSR_AMD_CPPC_CAP1` (`note_cap1`; sysfs readers never read MSRs):
+`amd-pstate.c`'s files once the driver has read every online CPU's
+`MSR_AMD_CPPC_CAP1` (`amd_pstate::register_driver` → `note_cap1_of`;
+sysfs readers never read MSRs):
 `/sys/devices/system/cpu/amd_pstate/status` (read-only `active`: NARF
 always runs autonomous EPP selection, so `scaling_driver` reads
 `amd-pstate-epp`) and `prefcore` (`amd_detect_prefcore`: two online CPUs with
-different CAP1 highest perf; the scheduler does not use the ranking yet),
+different CAP1 highest perf; the ranking is `amd_pstate::prefcore_ranking`,
+and the scheduler uses it as the core priority — see **Preferred cores and
+the scheduler** below),
 and per policy `amd_pstate_{max_freq,lowest_nonlinear_freq,highest_perf}`
 plus, with preferred cores, `amd_pstate_{prefcore_ranking,hw_prefcore}`.
 `amd_pstate_highest_perf` follows `amd_get_effective_highest_perf`: the
-first online CPU's CAP1 highest perf without preferred cores, else 196 on
+first online CPU whose CAP1 is known gives the numerator without
+preferred cores (a CPU whose CAP1 read fails has no policy but does not
+fail the driver), else 196 on
 family 19h models 70h–7Fh and on Zen 5 performance cores of
 heterogeneous parts, the CPU's own value on other heterogeneous cores,
 and 166 otherwise. `amd_pstate_max_freq` and `cpuinfo_max_freq` are
@@ -352,8 +378,10 @@ and 166 otherwise. `amd_pstate_max_freq` and `cpuinfo_max_freq` are
 (`amd_get_max_frequency`), else `perf_to_freq` of that numerator. Like the
 other amd-pstate frequencies (`cpuinfo_min_freq`,
 `amd_pstate_lowest_nonlinear_freq`), it rounds up. An unrestricted
-`scaling_max_freq` reads as `cpuinfo_max_freq`. The CPPC request's max perf
-is still CAP1's highest perf (a hardware A/B is pending).
+`scaling_max_freq` reads as `cpuinfo_max_freq`. The files show the
+driver's own policy values (`cpudata->max_freq`, `lowest_nonlinear_freq`,
+`perf.highest_perf`, `prefcore_ranking`), and the CPPC request's max perf
+is that numerator on every core, never CAP1's highest perf.
 Each CPU with a valid `_CPC` gets `cpuN/acpi_cppc/{highest,nominal,lowest,
 lowest_nonlinear,guaranteed,reference}_perf` and `{lowest,nominal}_freq`
 (`cppc_get_perf_caps`, integer entries and FFH fields of CAP1; a table
@@ -374,11 +402,15 @@ has `intel_pstate/{status,no_turbo}` and no `boost`. `boost` follows
 `kstrtobool` plus `cpufreq_boost_trigger_state` (every supporting policy,
 stopping at the first failure; with none it is `-EOPNOTSUPP`, then `EINVAL`).
 `store_local_boost` is `EINVAL` while the driver's boost is off or the policy
-lacks support. A policy is set up from its CPU's worker (`cpu_online`, as
-`cpufreq_online`). amd-pstate's support is HWCR `CPB_DIS` clear, and its
-`set_boost` caps `cpuinfo_max_freq` at the nominal perf with no MSR write
-(`cpufreq::set_turbo_cap`; the policy request is kept and the window in
-effect is capped, as under the `boost_freq_req` QoS bound). acpi-cpufreq's
+lacks support. A policy's boost state is set up when the policy comes up
+(`cpufreq_online`): `policy_online` for amd-pstate, `cpu_online` from the
+CPU's worker on the other backends. amd-pstate's support is
+`X86_FEATURE_CPB` with HWCR `CPB_DIS` clear on the policy's CPU
+(`amd_pstate_init_boost_support`), and its `set_boost` sets
+`cpuinfo.max_freq` to the nominal frequency, or back to the maximum, and
+refreshes the policy's limits (`amd_pstate_set_boost`): the frequency
+requests are kept, `scaling_max_freq` and the request's max perf follow the
+bound, and no MSR but the request is written. acpi-cpufreq's
 `set_boost` toggles HWCR `CPB_DIS` / `MISC_ENABLE` `TURBO_DISABLE` on the
 policy's CPU through `narf_lib::smp_call::call_on_cpu`. `no_turbo` starts as
 the BIOS turbo-disable bit and caps every online CPU while set; clearing it
@@ -392,6 +424,8 @@ pub fn current_opp(cpu: CpuId) -> Opp;
 pub fn request_min_freq(cpu: CpuId, khz: u32, cap: &Cap<FreqHint, Set>);
 
 pub enum Policy { Performance, Balanced, Powersave, Userspace }
+// CpuFreqError adds InvalidPolicy (a policy the backend does not have),
+// Busy (amd-pstate EPP write under performance) and Unsupported.
 pub fn set_policy_current(policy: Policy) -> Result<(), CpuFreqError>;
 pub fn set_epp_current(epp: u8) -> Result<(), CpuFreqError>;
 pub fn current_perf(cpu: CpuId) -> Option<PerfState>;
@@ -411,13 +445,65 @@ pub fn cpufreq_boost::{trigger_state(bool), set_local_boost(cpu, bool), store_no
 pub fn set_policy(cpu: CpuId, policy: Policy) -> Result<(), CpuFreqError>;
 pub fn set_epp(cpu: CpuId, epp: u8) -> Result<(), CpuFreqError>;
 pub fn set_window(cpu: CpuId, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqError>;
+    // HWP / _PSS only; Unsupported on amd-pstate.
 pub fn kick_cpu(cpu: CpuId);
 
-// Thermal limit (passive cooling, §3.4): a ceiling in permille of
-// each CPU's policy window — 1000 = uncapped, 0 = window floor.
+// The policy files' handlers, per backend as described above.
+pub fn available_governors() -> &'static str;
+pub fn store_governor(cpu: CpuId, name: &str) -> Result<(), CpuFreqError>;
+pub fn store_scaling_min_khz(cpu: CpuId, khz: u64) -> Result<(), CpuFreqError>;
+pub fn store_scaling_max_khz(cpu: CpuId, khz: u64) -> Result<(), CpuFreqError>;
+pub fn show_epp(cpu: CpuId) -> Result<String, CpuFreqError>;
+pub fn store_epp(cpu: CpuId, text: &str) -> Result<(), CpuFreqError>;
+pub fn available_epp_preferences(cpu: CpuId) -> &'static str;
+
+// Thermal limit (processor passive cooling, §3.4), in permille:
+// 1000 = uncapped. amd-pstate: a share of cpuinfo.max_freq, applied as
+// a maximum-frequency request on every policy at once. HWP / _PSS: a
+// share of each CPU's policy window (0 = window floor), picked up by
+// the worker.
 pub fn set_thermal_limit_permille(permille: u16);
 pub fn thermal_limit_permille() -> u16;
-pub fn install_passive_cooling() -> Result<(), ThermalError>;
+pub fn processor_passive_cooling(level: u8);   // 0 = none, 255 = maximum
+
+// amd-pstate in active mode (power/src/amd_pstate.rs).
+pub mod amd_pstate {
+    pub struct Perf { highest_perf, nominal_perf, lowest_nonlinear_perf,
+                      lowest_perf, min_limit_perf, max_limit_perf,
+                      bios_min_perf }             // union perf_cached
+    impl Perf {
+        pub fn freq_to_perf(&self, nominal_freq: u32, freq: u32) -> u8;
+        pub fn perf_to_freq(&self, nominal_freq: u32, perf: u8) -> u32;
+    }
+    pub struct Limits { min, max, cpuinfo_min, cpuinfo_max, nominal,
+                        max_freq, lowest_nonlinear }   // kHz
+    pub fn pm_profile_performance(preferred_profile: u8) -> bool;
+    pub fn register_driver() -> Result<usize, CpuFreqError>;
+    pub fn register_system_pm();
+    pub fn register_processor_notify();
+    pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError>;
+    pub fn set_min_freq(cpu: u32, khz: u32) -> Result<(), CpuFreqError>;
+    pub fn set_max_freq(cpu: u32, khz: u32) -> Result<(), CpuFreqError>;
+    pub fn set_epp(cpu: u32, epp: u8, raw: bool) -> Result<(), CpuFreqError>;
+    pub fn set_boost(cpu: u32, on: bool) -> Result<(), CpuFreqError>;
+    pub fn refresh_limits(cpu: u32) -> Result<(), CpuFreqError>;
+    pub fn refresh_all_limits();
+    pub fn suspend(cpu: u32) -> Result<(), CpuFreqError>;
+    pub fn resume(cpu: u32) -> Result<(), CpuFreqError>;
+    pub fn update_limits(cpu: u32) -> Result<Option<(u8, u8)>, CpuFreqError>;
+    // Lock-free; the per-CPU preferred-core ranking (CAP1 highest perf),
+    // apart from the performance scale's highest_perf.
+    pub fn prefcore_ranking(cpu: usize) -> Option<u8>;
+    pub fn hw_prefcore(cpu: usize) -> bool;
+    pub fn limits(cpu: u32) -> Option<Limits>;
+    pub fn perf(cpu: u32) -> Option<Perf>;
+    pub fn policy(cpu: u32) -> Option<Policy>;
+    pub fn cppc_req_cached(cpu: u32) -> Option<u64>;
+    pub fn epp(cpu: u32) -> Option<(u8, bool)>;
+    pub fn epp_default(cpu: u32) -> Option<u8>;
+    pub fn boost_supported(cpu: u32) -> bool;
+    pub fn boost_capped(cpu: u32) -> bool;
+}
 
 pub trait Governor {
     fn tick(&mut self, load: LoadSnapshot) -> Opp;
@@ -428,49 +514,136 @@ pub trait Governor {
 Built-in governors: `Performance`, `Powersave`, `EnergyAware`
 (scheduler-informed). Pluggability is opt-in via `Cap<Governor, Install>`.
 
-The governor also carries the thermal limit used for passive
-cooling (ACPI 6.5 §11.3). The thermal registry's cooling level
-maps linearly onto a ceiling in permille of the policy window
-(level 0 → 1000 uncapped, level 255 → 0, the window floor). The
-ceiling binds both the tick's target computation and the max
-field programmed into the HWP / CPPC request, so autonomous
-hardware selection is capped as well; a previously written
-desired above a newly tightened ceiling is rewritten even when
-the new target sits inside the hysteresis band.
-`install_passive_cooling()` registers the governor as a
-`thermal::CoolingDevice` and is called by the `cpufreq-init`
-initcall only after `enable()` succeeds — with no live backend
-there is nothing to throttle and no device is published.
+Processor passive cooling (ACPI 6.5 §11.3) reaches cpufreq through
+`processor_passive_cooling(level)`, Linux's "Processor" cooling device
+(`drivers/acpi/processor_thermal.c`). Its caller is the ACPI thermal
+bridge (§3.4), with the highest level the zones bound to processors ask
+for; it is not a member of the generic cooling registry. The level maps
+linearly onto a ceiling in permille (level 0 → 1000 uncapped, level
+255 → 0). On amd-pstate the ceiling is a maximum-frequency request of
+`cpuinfo.max_freq × permille / 1000` on every policy
+(`cpufreq_update_thermal_limit`), aggregated with `scaling_max_freq` as the lower
+of the two and applied on each policy's CPU when it changes; every CPU gets
+the same bound. On HWP and `_PSS` it is a share of each CPU's policy
+window: it binds both the tick's target computation and the max field of
+the HWP request, so autonomous hardware selection is capped as well, and a
+previously written desired above a newly tightened ceiling is rewritten
+even when the new target sits inside the hysteresis band.
 
-On x86_64, `Performance` is the default CPU frequency policy. Each online CPU
-programs its own request MSR. Intel HWP starts in autonomous mode
-(`desired_perf = 0`) on each CPU. Under `Balanced` and `Powersave`,
-hardware selects the operating point within that CPU's policy and thermal
-bounds. The pinned worker applies changes to those bounds or EPP even when
-desired performance stays zero. CPUs that advertise EPP receive the policy's
-preference. AMD CPPC follows Linux amd-pstate in ACTIVE (EPP) mode: under
-`Balanced`, `Powersave`, and `Userspace` it writes `desired_perf = 0` and
-leaves frequency selection to the firmware under the EPP hint, inside the
-`[min, max]` window; `Performance` does the same on CPPC (desired 0,
-EPP 0), matching Linux amd-pstate EPP mode — while Intel HWP keeps an explicit
-desired (the capped max) under `Performance`, and only the legacy `_PSS`
-backend keeps an explicit graded target. Whether autonomous selection
-restores uniform boosting on the narf.12 per-core split is unverified
-firmware behavior; it needs a hardware A/B before it is treated as a fix. The utilisation signal is
+#### amd-pstate (active mode)
+
+`power/src/amd_pstate.rs` is Linux's `amd_pstate_epp_driver` with the part
+of the cpufreq core a `setpolicy` driver runs under (`amd-pstate.c` as of
+e4e9b7b38d5d, `cpufreq.c` as of cb30bf881c5b). There is one policy per
+logical CPU. Nothing samples load and nothing runs periodically: there is
+no worker and no scheduler hook, and the request changes only when the
+policy does.
+
+- **Bring-up** (`cpufreq-init` → `cpufreq::enable` → `register_driver`,
+  `amd_pstate_epp_cpu_init` per online CPU, every MSR access on that CPU
+  through `rdmsr_safe_on_cpu` / `wrmsr_safe_on_cpu`): `MSR_AMD_PERF_CTL`
+  reset, CAP1 and the BIOS request read, `MSR_AMD_CPPC_ENABLE` written, the
+  default EPP and the first request written. The `cpu-pstate` initcall only
+  probes CAP1 on the boot CPU; it writes nothing. A CPU whose bring-up
+  fails is logged and has no policy; with no policy at all `enable` fails.
+  A CPU whose CAP1 read fails is skipped outright: the numerator comes
+  from the first online CPU whose CAP1 is known, so one bad CPU does not
+  fail the driver. The system-sleep hook and the processor-notification
+  handler register here too, so a successful bring-up always has them.
+- **Performance scale.** `perf.highest_perf` is the boost-ratio numerator
+  (`amd_get_boost_ratio_numerator`: 166 on a preferred-core desktop part),
+  the same on every core. CAP1's highest-perf field is a per-core ranking
+  on such parts; it is kept as `prefcore_ranking(cpu)` and never enters a
+  request. `freq_to_perf` and `perf_to_freq` both round up, as Linux's do.
+- **Frequencies.** `nominal_freq` is `_CPC`'s (NARF's measured base
+  frequency when `_CPC` has none, where Linux fails the CPU); `max_freq`
+  is `perf_to_freq(highest_perf)` or the model table's;
+  `cpuinfo.min_freq` is `perf_to_freq(lowest_perf)`. `amd_pstate_init_freq`'s
+  validity checks apply.
+- **Limits** (`cpufreq_set_policy`, `amd_pstate_verify`,
+  `amd_pstate_update_min_max_limit`). `policy->max` is the lowest of the
+  `scaling_max_freq` request, the processor cooling bound and
+  `cpuinfo.max_freq`. `policy->min` is the `scaling_min_freq` request or,
+  without one, the BIOS's minimum (`bios_min_perf`, the request's min field
+  when the BIOS left the rest of the request zero) or the lowest nonlinear
+  frequency. The request's max perf is `freq_to_perf(policy->max)`; its min
+  perf is `freq_to_perf(policy->min)`, or under the performance policy
+  `min(nominal_perf, max_limit_perf)`. Without boost support the request's
+  max perf is capped at the nominal perf (`amd_pstate_update`).
+- **Policies.** `performance` and `powersave` only. Both keep the whole
+  range, boost included; they differ in the minimum and the EPP. The
+  request is `(min_limit_perf, desired 0, max_limit_perf, EPP)` with EPP 0
+  under performance and the cached request's EPP otherwise
+  (`amd_pstate_epp_update_limit`). A request equal to the cached one is not
+  written; the cache follows a successful write only.
+- **Default** (`amd_pstate_epp_cpu_init`): by the FADT's preferred PM
+  profile (`narf_acpi::fadt_pm().preferred_pm_profile`). A server profile
+  or an undefined one starts as `performance` with the firmware's EPP as
+  the default EPP; every other profile (desktop, mobile, ...) starts as
+  `powersave` with EPP `balance_performance` (0x80).
+- **Boost**: see `cpufreq_boost` above.
+- **System sleep** (`system_pm` hook `amd-pstate`): `amd_pstate_suspend`
+  puts the BIOS's minimum back into each request; resume enables CPPC and
+  rewrites each policy's request on its CPU, after re-reading the request
+  MSR into the cache so a firmware-reset register is not mistaken for the
+  cached value. A limit refresh on a suspended policy aggregates the new
+  limits but leaves the suspend request in the MSR; resume writes them.
+- **Locking.** One `IrqSafeSpinLock` per policy (Linux `policy->rwsem`),
+  held across the MSR write on the policy's CPU; policies never wait on
+  each other, and no global lock is on the request path. The ranking and
+  `hw_prefcore` are atomics.
+- **Preferred cores and the scheduler.** The driver hands the ranking to
+  the scheduler at the three places Linux does, marked `ITMT:` in the
+  source: `cpu_init_locked` (`amd_pstate_init_prefcore`) passes each CPU's
+  ranking to `narf_scheduler::sched_set_itmt_core_prio` when the part has
+  preferred cores; `register_driver` (`amd_pstate_register_driver`) calls
+  `narf_scheduler::sched_set_itmt_support()` once every CPU is
+  initialised; `update_limits` (`amd_pstate_update_limits`) re-sets the
+  prio when the ranking changes. The scheduler's asym packing then keeps a
+  task on the best ranked idle core. The ranking is re-read in
+  `update_limits`, which the ACPI processor highest-perf-changed
+  notification (0x85, `acpi_processor_notify` → `cpufreq_update_limits`)
+  runs for the notified processor's CPU; a ranking change also updates the
+  recorded CAP1, so detection and the numerator read the new value.
+  `register_processor_notify` installs the handler on every processor
+  object. The scheduler calls land once the ITMT API
+  (`sched_set_itmt_core_prio(prio: i32, cpu: u32)`,
+  `sched_set_itmt_support()`, from `claude/sched-idle-core-prefcore`) is on
+  main; there is no separate update call — re-setting the prio is the
+  update, the scheduler reading priorities on demand at the next balance
+  pass.
+- **Not ported:** passive and guided modes and the `amd_pstate/status`
+  switch, the shared-memory backend, dynamic EPP and the platform profile,
+  `MSR_AMD_CPPC_REQ2` floor performance, a `cpufreq.default_governor`
+  override, and re-programming a CPU brought up after boot (no CPU-online
+  notifier).
+
+The NARF `Governor::Balanced` / `Userspace` syscall values are refused on
+amd-pstate (`InvalidPolicy`).
+
+On the governor backends (Intel HWP and the `_PSS` fallback), `Performance`
+is the default CPU frequency policy. Each online CPU
+programs its own request MSR from its pinned worker. Intel HWP starts in
+autonomous mode (`desired_perf = 0`) on each CPU. Under `Balanced` and
+`Powersave`, hardware selects the operating point within that CPU's policy
+and thermal bounds. The pinned worker applies changes to those bounds or EPP
+even when desired performance stays zero. CPUs that advertise EPP receive
+the policy's preference. Intel HWP keeps an explicit desired (the capped
+max) under `Performance`, and only the legacy `_PSS` backend keeps an
+explicit graded target. The utilisation signal is
 graded run-time accounting, Linux
 `schedutil` style: `cpu_times` deltas (busy over busy + idle + iowait)
 since the last sample, re-anchored at every scheduler Idle↔Active edge.
 The sample is event-driven — the scheduler calls the governor's edge hook
 on Idle↔Active transitions (rate-limited to 1 ms per CPU) and wakes the
 owning CPU's governor worker — with the 100 ms deferrable tick as the
-periodic backstop. A CPPC request that recomputes to the same bytes as
-the last write skips the WRMSR (the amd-pstate request cache).
+periodic backstop.
 The syscall bridge rejects remote-CPU policy/EPP writes until an IPI
 rendezvous path can execute the operation on the named CPU.
-`Performance` requests highest with a BIOS-min-or-nominal floor and EPP 0;
-`Powersave` caps max at nominal with EPP 255; `Userspace` leaves desired performance autonomous
-while accepting explicit range/EPP control. CPPC performance values are
-unitless 0..=255 hints, not frequencies.
+On these backends `Performance` requests highest with a nominal floor and
+EPP 0; `Powersave` caps max at nominal with EPP 255; `Userspace` leaves
+desired performance autonomous while accepting explicit range/EPP control.
+HWP and CPPC performance values are unitless 0..=255 hints, not frequencies.
 
 Loadable cpufreq drivers (phase 1: KABI only, tracker #2932). The
 core, the governor, telemetry, and the thermal cooling device stay
@@ -1599,7 +1772,22 @@ The bridge between the layers is the only registration/sampling path:
 // warn ← _PSV | _AC0 | crit/2; sensorless zones skipped;
 // registration failures logged, never swallowed.
 pub fn register_with_generic_registry(cap: &Cap<Thermal, Grant>) -> usize;
-pub fn sample_all() -> usize;  // evaluate _TMP, record_temp per bridged zone
+pub fn sample_all() -> usize;  // evaluate _TMP, record_temp per bridged zone,
+                               // then drive the processors' passive level
+pub fn processor_passive_level() -> u8;   // last level driven to processors
+
+impl ThermalZone {
+    // _PSL as Linux's acpi_evaluate_reference: a non-empty Package of
+    // object references, else empty.
+    pub fn passive_cooling_list(&self) -> PassiveCoolingList;
+    // The passive trip, when the zone passively cools processors
+    // (Linux acpi_thermal_init_trip): _TC1, _TC2 and _TFP | _TSP
+    // evaluate, _PSV is a temperature, _PSL lists devices.
+    pub fn processor_passive_trip_milli_c(&self) -> Option<i32>;
+}
+
+// power::thermal — the level the installed policy asks for in a state.
+pub fn policy_level(zone: u32, state: ThermalState, milli_c: i32) -> Option<u8>;
 ```
 
 **Composition order (load-bearing).** `thermal::init()` runs from
@@ -1611,14 +1799,21 @@ initcall registers `AcpiFan` cooling devices. Both producers log
 registration failures; the fan log prints "no PNP0C0B fans
 discovered" only when discovery genuinely found none.
 
-The passive half of the same loop is the cpufreq governor
-(§3.2): because the bridge maps the zone warn band from `_PSV`,
-the governor's inline drive on a warn crossing raises the fans
-*and* lowers the cpufreq thermal ceiling — one crossing, both
-actuator classes. `cpufreq-init` (Stage::Late) registers the
-`CpufreqCoolingDevice` once a backend has enabled; before it,
-and on machines with no cpufreq backend, the registry's
-actuators are the fans alone.
+Processors are passively cooled by the zones bound to them, and by no
+other (Linux `acpi_thermal_should_bind_cdev`: a cooling device is bound to
+a trip only when the trip's device list names it). The bridge marks a
+zone as cooling processors when `processor_passive_trip_milli_c()` is
+`Some`; `sample_all()` takes, for each such zone, the level the installed
+policy asks for in the zone's state, and drives
+`cpufreq::processor_passive_cooling` (§3.2) with the highest of them when
+it changes. A zone with `_PSV` but no `_PSL` — firmware placeholder zones
+that report a constant `_TMP` equal to their own `_PSV` are of this shape —
+has no passive trip (Linux logs "_PSL evaluation failure") and never
+throttles a processor, whatever band the generic registry puts it in. The
+generic registry's inline drive on a band crossing reaches the registered
+cooling devices (the fans) only; the processors are not among them.
+`_PSL` is read through `narf_aml`'s strict evaluator, which returns
+package elements naming devices as their paths.
 
 ### 3.4a Powercap: intel-rapl (x86_64)
 

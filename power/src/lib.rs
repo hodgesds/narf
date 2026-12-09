@@ -27,6 +27,8 @@ pub mod ac;
 pub mod acpi_device_pm;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
+#[cfg(target_arch = "x86_64")]
+pub mod amd_pstate;
 pub mod battery;
 pub mod button;
 #[cfg(target_arch = "x86_64")]
@@ -296,45 +298,34 @@ pub fn register_initcalls() {
         narf_arch::x86_64::s3_resume::set_resume_hook(s3_resume_hook_entry);
         InitResult::Ok
     });
-    // CPU-frequency scaling bring-up. Detect HWP (Skylake+) /
-    // SpeedStep (older Intel) / AMD HwPstate (Family 10h+,
-    // including the Zen2/Zen3/Zen4 lines that this kernel targets
-    // on real silicon) and program a sane initial P-state target.
-    // Without this the CPU sticks at whatever frequency the
-    // firmware chose at boot — typically the lowest P-state on
-    // laptops booted by EFI without an OS PM driver, so a
+    // CPU-frequency scaling bring-up. Detect AMD CPPC (Zen2+), HWP
+    // (Skylake+) / SpeedStep (older Intel) / AMD HwPstate (Family
+    // 10h+); the HWP and HwPstate paths program a sane initial
+    // P-state target. Without that the CPU sticks at whatever
+    // frequency the firmware chose at boot — typically the lowest
+    // P-state on laptops booted by EFI without an OS PM driver, so a
     // freshly-booted narf laptop runs cool but slow.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "cpu-pstate", || {
-        // The MSR writes here used to hang the Zen2 bring-up laptop
-        // at boot — BIOS-locked CPPC MSRs `#GP` on `wrmsr` and the
-        // unrecoverable trap wedged the kernel. `cppc::init_or_gp`
-        // uses `wrmsr_or_gp` / `rdmsr_or_gp` (probe-armed) so a
-        // locked MSR surfaces as `EnableGp` / `Cap1Gp` / `ReqGp`
-        // and the CPU stays at the firmware-chosen P-state instead
-        // of crashing. CPPC is preferred when supported (Zen2+);
-        // legacy `pstate::detect` covers older Intel HWP / SpeedStep
-        // and AMD HwPstate as detection-only (we don't yet have the
-        // gp-safe variants for those programs).
+        // CPPC is preferred when supported (Zen2+) and only detected
+        // here: `cppc::probe_or_gp` reads the capabilities through
+        // `rdmsr_or_gp`, so a firmware-hidden MSR surfaces as `Cap1Gp`
+        // instead of a crash, and writes nothing. Enabling CPPC and the
+        // request are the amd-pstate driver's, on every CPU, at
+        // `cpufreq-init`; until then the CPU runs as the firmware left
+        // it. Legacy `pstate::detect` covers older Intel HWP / SpeedStep
+        // and AMD HwPstate.
         use alloc::string::String;
-        let outcome = cppc::init_or_gp();
+        let outcome = cppc::probe_or_gp();
         let line = match outcome {
-            cppc::InitOutcome::Ok(cap1) => alloc::format!(
-                "CPU: CPPC programmed (perf {}..{}, nom {}, EPP balanced)",
+            cppc::ProbeOutcome::Present(cap1) => alloc::format!(
+                "CPU: CPPC (perf {}..{}, nom {})",
                 cap1.lowest_perf(),
                 cap1.highest_perf(),
                 cap1.nominal_perf(),
             ),
-            cppc::InitOutcome::EnableGp => {
-                String::from("CPU: CPPC enable #GP'd (BIOS lock) — firmware default")
-            }
-            cppc::InitOutcome::Cap1Gp => {
-                String::from("CPU: CPPC enabled but CAP1 #GP'd — firmware default")
-            }
-            cppc::InitOutcome::ReqGp => {
-                String::from("CPU: CPPC enabled but REQ #GP'd — firmware default")
-            }
-            cppc::InitOutcome::NotSupported => match pstate::init_or_gp() {
+            cppc::ProbeOutcome::Cap1Gp => String::from("CPU: CPPC CAP1 #GP'd — firmware default"),
+            cppc::ProbeOutcome::NotSupported => match pstate::init_or_gp() {
                 pstate::InitOutcome::HwpProgrammed => {
                     String::from("CPU: HWP programmed (autonomous performance selection)")
                 }
@@ -363,8 +354,8 @@ pub fn register_initcalls() {
         // vendor-gated internally, so only one of them produces a
         // log line; the other is a no-op. The AMD path is read-only
         // (it walks `MSR_AMD_PSTATE_DEF_0..7` and formats a freq
-        // string) and is already covered by `cppc::init_or_gp` /
-        // `pstate::init_or_gp` for the actual MSR programming.
+        // string); the MSR programming is `pstate::init_or_gp`'s
+        // above or the amd-pstate driver's at `cpufreq-init`.
         // The Intel path is read+write: caps read, `IA32_PM_ENABLE`
         // set, `IA32_HWP_REQUEST` programmed with (min=lowest,
         // max=highest, desired=0, balanced EPP where supported). `IA32_PM_ENABLE`
@@ -381,7 +372,7 @@ pub fn register_initcalls() {
             );
         }
 
-        if matches!(outcome, cppc::InitOutcome::NotSupported)
+        if matches!(outcome, cppc::ProbeOutcome::NotSupported)
             && matches!(pstate::detect(), pstate::Mechanism::None)
         {
             InitResult::NotPresent
@@ -538,41 +529,24 @@ pub fn register_initcalls() {
         cpu_frequency::start();
         InitResult::Ok
     });
-    // CPUFreq governor bring-up. Runs after `cpu-pstate` (Stage::Subsys)
-    // so the one-shot HWP/CPPC capabilities + initial request are
-    // already programmed; this lights up the periodic governor that
-    // applies policy and thermal limits on the CPU that owns each request.
-    // `enable()` is GP-safe (rdmsr_or_gp / wrmsr_or_gp under the
-    // hood) so a BIOS-locked MSR returns `Err(CapabilitiesGp)` /
-    // `Err(RequestGp)` instead of wedging boot.
+    // CPUFreq bring-up. Runs after `cpu-pstate` (Stage::Subsys). On
+    // amd-pstate this registers the driver: every online CPU's policy is
+    // brought up and its request written on that CPU. On HWP it lights
+    // up the periodic governor that applies policy and thermal limits on
+    // the CPU that owns each request. `enable()` is GP-safe, so a
+    // BIOS-locked MSR returns `Err(CapabilitiesGp)` / `Err(RequestGp)`
+    // instead of wedging boot.
+    //
+    // Processor passive cooling needs no registration here: the ACPI
+    // thermal bridge drives `cpufreq::processor_passive_cooling` from
+    // the zones whose `_PSL` lists processors.
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Late, "cpufreq-init", || match cpufreq::enable() {
         Ok(()) => {
             cpufreq::start_workers();
-            // Passive cooling (#914): with a real backend live,
-            // register the cpufreq cooling device with the thermal
-            // registry so a zone's warn-band (_PSV) crossing
-            // throttles the CPU as well as driving the fans. The
-            // registry has existed since Stage::PostCore. A failure
-            // is logged, not fatal — active (fan) cooling is
-            // unaffected by it.
-            match cpufreq::install_passive_cooling() {
-                Ok(()) => {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "  cpufreq: passive (thermal) cooling device registered"
-                    );
-                }
-                Err(e) => {
-                    let _ = writeln!(
-                        narf_console::Writer,
-                        "  cpufreq: passive cooling registration failed: {e:?}"
-                    );
-                }
-            }
             // Linux cpufreq sysfs control surface
             // (`/sys/devices/system/cpu/cpuN/cpufreq/`): governor,
-            // window, and EPP knobs with Linux's attribute names
+            // limits, and EPP knobs with Linux's attribute names
             // and semantics. Registration needs a live backend,
             // which `enable()` just established.
             sysfs_bridge::register_cpufreq_sysfs();

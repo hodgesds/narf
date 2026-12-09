@@ -2,19 +2,21 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! CPUFreq governor — schedutil-style on top of HWP / CPPC / `_PSS`.
+//! CPUFreq — the policy layer over HWP / CPPC / `_PSS`.
 //!
-//! Builds on the existing P-state programs in `hwp.rs` (Intel) and
-//! `cppc.rs` (AMD): those modules read capabilities + program a
-//! one-shot bring-up request at Stage::Subsys, leaving the hardware
-//! to autonomously pick a P-state inside the supplied window. This
-//! module applies policy and thermal bounds on the owning CPU. Intel HWP
-//! and AMD CPPC select performance autonomously within that window
-//! under Balanced and Powersave (desired 0, EPP hint); CPPC does the
-//! same under Performance (desired 0, EPP 0x00), matching Linux
-//! amd-pstate EPP mode, while HWP keeps an explicit desired there.
-//! An explicit userspace target requests a thermally bounded
-//! performance level.
+//! The AMD CPPC backend is Linux's amd-pstate in active (EPP) mode and
+//! lives in [`crate::amd_pstate`]: one policy per CPU, a request written
+//! on that CPU when the policy changes, no periodic work. Every entry
+//! point here hands a CPPC policy to that driver.
+//!
+//! The Intel HWP and `_PSS` backends keep the per-CPU slots and the pinned
+//! governor worker of this module. They build on the P-state programs in
+//! `hwp.rs` and `pstate.rs`, which read capabilities and program a
+//! one-shot bring-up request at Stage::Subsys. HWP selects performance
+//! autonomously inside the window under Balanced and Powersave (desired
+//! 0, EPP hint) and keeps an explicit desired under Performance; an
+//! explicit userspace target requests a thermally bounded performance
+//! level.
 //!
 //! ## Backend priority
 //!
@@ -26,9 +28,8 @@
 //!      `intel_pstate_update_pstate`.
 //!   2. **`Backend::AmdCppc`** — CPUID(0x8000_0008).EBX[27].
 //!      `MSR_AMD_CPPC_CAP1` (0xC001_02B0) +
-//!      `MSR_AMD_CPPC_REQ` (0xC001_02B3). Linux:
-//!      `amd_pstate.c` `amd_pstate_update_perf` /
-//!      `amd_pstate.c::shmem_set_epp`.
+//!      `MSR_AMD_CPPC_REQ` (0xC001_02B3). Linux `amd-pstate.c`'s
+//!      `amd_pstate_epp_driver`: [`crate::amd_pstate`].
 //!   3. **`Backend::AcpiPss`** — fallback for older parts without
 //!      HWP/CPPC. Per-processor `_PSS` object lists P-state
 //!      `{CoreFreq, Power, Latency, BusMasterLatency, Control,
@@ -65,24 +66,10 @@
 //! remains as the periodic backstop (thermal ceiling, policy
 //! changes).
 //!
-//! Under EPP/autonomous policies (Balanced, Powersave, Userspace)
-//! the CPPC backend writes `desired_perf = 0`, exactly like
-//! Linux amd-pstate in ACTIVE (EPP) mode ("set desired perf as
-//! zero to allow EPP firmware control"): the firmware picks inside
-//! the `[min, max]` window under the EPP hint. `Performance` does
-//! the same on CPPC (desired 0, EPP 0x00), matching Linux
-//! amd-pstate EPP mode. Whether autonomous selection restores uniform
-//! boosting on the narf.12 per-core split is unverified firmware
-//! behavior; it needs a hardware A/B before it is treated as a fix,
-//! see `update_cppc_request`. The `Performance` floor is the
-//! BIOS-programmed CPPC request min when nonzero, else the nominal
-//! (Linux's `bios_min_perf ?: nominal_perf`). The HWP backend keeps an explicit
-//! desired for `Performance`, and only the legacy `_PSS` backend —
-//! which has no autonomous firmware selector — keeps the explicit
-//! graded schedutil target. The HWP path already wrote desired 0
-//! for these policies. A CPPC request that recomputes to the same
-//! bytes as the last write skips the WRMSR, the amd-pstate request
-//! cache.
+//! The HWP backend writes desired 0 under Balanced and Powersave and an
+//! explicit desired under Performance; only the legacy `_PSS` backend,
+//! which has no autonomous firmware selector, keeps the explicit graded
+//! schedutil target.
 //!
 //! Hysteresis is a simple one-shot guard: a recompute that lands
 //! within `HYSTERESIS_BAND` of the previously-written value is
@@ -92,17 +79,16 @@
 //!
 //! ## Thermal limit (passive cooling)
 //!
-//! ACPI 6.5 §11.3: when a thermal zone crosses its passive trip
-//! point (`_PSV`), the OS reduces the *performance* of the device
-//! in the zone's passive cooling path — for a processor, its clock
-//! rate. The generic thermal registry maps `_PSV` onto the zone's
-//! warn band and its governor raises a cooling level on the
-//! crossing; this governor exposes the matching actuator as a
-//! `thermal::CoolingDevice` ([`CpufreqCoolingDevice`]) whose level
-//! becomes a ceiling in permille of each CPU's policy window. The
-//! ceiling binds both the tick's target computation and the
-//! `min/max` fields programmed into the HWP / CPPC request, so
-//! autonomous hardware selection is capped as well.
+//! ACPI 6.5 §11.3: when a thermal zone crosses its passive trip point
+//! (`_PSV`), the OS reduces the performance of the processors the zone's
+//! `_PSL` lists. [`processor_passive_cooling`] is that actuator (Linux's
+//! "Processor" cooling device, `drivers/acpi/processor_thermal.c`); the
+//! ACPI thermal bridge drives it from the zones whose passive trip names
+//! processors, and from no other zone
+//! ([`crate::acpi_thermal::sample_all`]). The level becomes a ceiling in
+//! permille: of `cpuinfo.max_freq` on amd-pstate (a maximum-frequency
+//! request on the policy, as `cpufreq_update_thermal_limit`), of the policy
+//! window on HWP and `_PSS`.
 //!
 //! ## Spec / source references
 //!
@@ -111,7 +97,7 @@
 //! - AMD APM Vol 2 §17 (CPPC).
 //! - ACPI 6.5 §8.4.4 (`_PSS`), §8.4.5 (`_PPC`), §8.4.6 (`_PCT`).
 //! - Linux `drivers/cpufreq/intel_pstate.c::intel_pstate_update_pstate`.
-//! - Linux `drivers/cpufreq/amd_pstate.c::amd_pstate_update_perf`.
+//! - Linux `drivers/cpufreq/amd-pstate.c` (see [`crate::amd_pstate`]).
 //! - Linux `kernel/sched/cpufreq_schedutil.c::sugov_update_shared`.
 //!
 //! NARF is GPL-2.0-or-later as of 2026-05-20 so Linux can be
@@ -123,7 +109,7 @@
 
 extern crate alloc;
 
-use alloc::sync::Arc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
@@ -134,10 +120,7 @@ use narf_arch::x86_64::cpuid::cpuid;
 use narf_arch::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::cppc::{
-    epp as cppc_epp, Cap1 as CppcCap1, Request as CppcRequest, ENABLE_BIT, MSR_AMD_CPPC_CAP1,
-    MSR_AMD_CPPC_ENABLE, MSR_AMD_CPPC_REQ, MSR_AMD_PERF_CTL,
-};
+use crate::cppc::epp as cppc_epp;
 use crate::hwp::HwpCapabilities;
 use crate::pstate::{MSR_IA32_HWP_CAPABILITIES, MSR_IA32_HWP_REQUEST, MSR_IA32_PM_ENABLE};
 
@@ -157,6 +140,10 @@ pub enum Backend {
 }
 
 /// Linux-compatible policy modes layered over HWP/CPPC.
+///
+/// amd-pstate in active mode has Linux's two `setpolicy` policies only,
+/// `Performance` and `Powersave` (`CPUFREQ_POLICY_PERFORMANCE` /
+/// `CPUFREQ_POLICY_POWERSAVE`); the other two are refused there.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
     /// Request highest performance with a nominal floor.
@@ -164,7 +151,9 @@ pub enum Policy {
     Performance,
     /// Scale across the full hardware range, autonomously on Intel HWP.
     Balanced,
-    /// Scale only up to nominal performance with an energy-biased EPP.
+    /// amd-pstate: the full range, boost included, under the policy's EPP.
+    /// HWP and `_PSS`: only up to nominal performance, with an
+    /// energy-biased EPP.
     Powersave,
     /// Follow the userspace frequency request, with an autonomous default.
     Userspace,
@@ -195,6 +184,15 @@ pub enum CpuFreqError {
     /// Requested policy window is inverted after clamping
     /// (`min > max`).
     InvalidWindow,
+    /// The driver has no such policy (`-EINVAL`): anything but
+    /// performance and powersave on amd-pstate in active mode.
+    InvalidPolicy,
+    /// The change is refused in the policy's current state (`-EBUSY`):
+    /// an EPP write under amd-pstate's performance policy.
+    Busy,
+    /// The policy cannot do this (`-EOPNOTSUPP`): boost without boost
+    /// support.
+    Unsupported,
 }
 
 /// Per-CPU performance snapshot exposed by [`current_perf()`].
@@ -238,10 +236,6 @@ static ENABLED: AtomicU8 = AtomicU8::new(0);
 struct PerCpu {
     /// Last `desired_perf` byte we wrote, for hysteresis.
     last_desired: u8,
-    /// Last CPPC request bytes written (full `MSR_AMD_CPPC_REQ`
-    /// value), for the Linux amd-pstate write cache: a tick that
-    /// recomputes the same request skips the WRMSR.
-    last_cppc_request: Option<u64>,
     /// Last successfully applied Intel request, including its thermal ceiling.
     last_hwp_request: Option<u32>,
     hwp_epp_supported: bool,
@@ -249,18 +243,10 @@ struct PerCpu {
     hw_min_perf: u8,
     nominal_perf: u8,
     hw_max_perf: u8,
-    /// Minimum performance the BIOS programmed into `MSR_AMD_CPPC_REQ`
-    /// at boot (Linux `bios_min_perf`, read from the request's min
-    /// field by `msr_init_perf`): the Performance floor is this value
-    /// when nonzero, else the nominal (see `apply_policy_to_slot`).
-    /// Zero means "not programmed" — the seed read has not run, or
-    /// the BIOS left the field clear.
-    bios_min_perf: u8,
-    /// `cpuinfo.max_freq` lowered to the nominal: amd-pstate with boost
-    /// off (`amd_pstate_cpu_boost_update`) or intel_pstate with `no_turbo`
-    /// (`intel_pstate_update_max_freq`). The policy request keeps its
-    /// value; the window in effect is capped (the `boost_freq_req` QoS
-    /// bound), see [`effective_window`].
+    /// `cpuinfo.max_freq` lowered to the nominal: intel_pstate with
+    /// `no_turbo` (`intel_pstate_update_max_freq`). The policy request
+    /// keeps its value; the window in effect is capped, see
+    /// [`effective_window`].
     turbo_capped: bool,
     /// Active policy request.
     userspace_speed: Option<(u32, u8)>,
@@ -274,13 +260,11 @@ const MAX_CPUS: usize = 64;
 static PERCPU: IrqSafeSpinLock<[PerCpu; MAX_CPUS]> = IrqSafeSpinLock::new(
     [PerCpu {
         last_desired: 0,
-        last_cppc_request: None,
         last_hwp_request: None,
         hwp_epp_supported: false,
         hw_min_perf: 0,
         nominal_perf: 0,
         hw_max_perf: 0,
-        bios_min_perf: 0,
         turbo_capped: false,
         userspace_speed: None,
         min_perf: 0,
@@ -352,16 +336,19 @@ pub fn backend() -> Backend {
     b
 }
 
-/// Enable the cpufreq governor. Re-resolves the backend (idempotent
-/// after the first call), seeds per-CPU window cached from
-/// capabilities, and flips `ENABLED` so [`tick()`] starts driving
-/// `desired_perf` writes. Returns `Err(NoBackend)` if no platform
-/// path is available.
+/// Enable cpufreq. Re-resolves the backend (idempotent after the first
+/// call). On amd-pstate this registers the driver: every online CPU's
+/// policy is brought up and its request written, each on its own CPU. On
+/// HWP and `_PSS` it seeds the per-CPU window cached from capabilities
+/// and flips `ENABLED` so [`tick()`] starts driving `desired_perf`
+/// writes. Returns `Err(NoBackend)` if no platform path is available.
 pub fn enable() -> Result<(), CpuFreqError> {
     let b = backend();
     match b {
         Backend::IntelHwp => seed_intel_hwp_current()?,
-        Backend::AmdCppc => seed_amd_cppc_current()?,
+        // cpufreq_register_driver(&amd_pstate_epp_driver): every online
+        // CPU's policy, each brought up on its own CPU.
+        Backend::AmdCppc => crate::amd_pstate::register_driver().map(|_| ())?,
         Backend::AcpiPss => seed_acpi_pss()?,
         Backend::None => return Err(CpuFreqError::NoBackend),
     }
@@ -369,10 +356,30 @@ pub fn enable() -> Result<(), CpuFreqError> {
     Ok(())
 }
 
-/// Start one periodic governor worker on every online CPU. Each worker
-/// is hard-pinned because HWP and CPPC request/status MSRs are per-CPU.
-/// Calling this more than once is harmless.
+/// Start one periodic governor worker on every online CPU of the HWP and
+/// `_PSS` backends. Each worker is hard-pinned because the HWP
+/// request/status MSRs are per-CPU. amd-pstate has no worker: this only
+/// finishes its policies' bring-up. Calling this more than once is
+/// harmless.
 pub fn start_workers() {
+    if backend() == Backend::AmdCppc {
+        // amd-pstate in active mode has no governor: no worker, no
+        // scheduler hook. What is left of `cpufreq_online` is the policy's
+        // boost state, and the driver's sysfs. The system-sleep and
+        // processor-notification callbacks register in `register_driver`,
+        // not here, so a successful bring-up always has them.
+        if WORKERS_STARTED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cpus = narf_lib::smp::cpu_count() as usize;
+        for cpu in 0..cpus.min(MAX_CPUS) {
+            if narf_lib::smp::is_online(cpu as u32) {
+                crate::cpufreq_boost::policy_online(cpu);
+            }
+        }
+        crate::cpufreq_extra::try_register();
+        return;
+    }
     // Linux `cpufreq_update_util`: the scheduler tells the governor
     // about Idle↔Active edges instead of the governor polling for
     // them. Installed once, before the workers spawn, so no edge
@@ -403,8 +410,6 @@ async fn worker(cpu: usize) {
         );
         return;
     }
-    // amd_pstate / acpi_cppc sysfs, once every CPU has read its CAP1.
-    crate::cpufreq_extra::try_register();
     // The policy's boost state (cpufreq_online's policy_set_boost).
     crate::cpufreq_boost::cpu_online(cpu);
     if backend() == Backend::IntelHwp {
@@ -458,8 +463,8 @@ async fn worker(cpu: usize) {
 
 /// Disable the governor without un-programming any hardware state.
 /// The HWP / CPPC request MSRs keep whatever was last written; the
-/// hardware autonomous selector continues to drive the CPU. Used
-/// by suspend (the governor goes quiet across S3) and by tests.
+/// hardware autonomous selector continues to drive the CPU. Used by
+/// tests.
 pub fn disable() {
     ENABLED.store(0, Ordering::Release);
 }
@@ -472,6 +477,18 @@ pub fn current_perf(cpu: u32) -> Option<PerfState> {
     }
     if matches!(backend(), Backend::None) {
         return None;
+    }
+    if backend() == Backend::AmdCppc {
+        let perf = crate::amd_pstate::perf(cpu)?;
+        return Some(PerfState {
+            min: perf.min_limit_perf,
+            max: perf.max_limit_perf,
+            // Active mode always requests autonomous selection.
+            desired: 0,
+            current: 0,
+            epp: crate::amd_pstate::epp(cpu)?.0,
+            policy: crate::amd_pstate::policy(cpu)?,
+        });
     }
     let pc = PERCPU.lock();
     let s = pc[cpu as usize];
@@ -493,16 +510,11 @@ pub fn current_perf(cpu: u32) -> Option<PerfState> {
 
 // ── Thermal limit (passive cooling) ────────────────────────────────
 
-/// Thermal ceiling in permille of each CPU's policy window:
-/// 1000 = the full window (no thermal restriction), 0 = the window
-/// floor only. Written by the passive cooling device, read by
-/// [`tick_cpu`] and by the HWP / CPPC request programmers.
-///
-/// The store is a single atomic because the only writer runs inside
-/// `thermal::CoolingDevice::set_level`, which the thermal registry
-/// invokes while holding its own IRQ-safe registry lock — the write
-/// must never block, and per-CPU governor workers must never wait
-/// on it either.
+/// Thermal ceiling in permille: 1000 = no thermal restriction. On
+/// amd-pstate it is a share of `cpuinfo.max_freq`, a maximum-frequency
+/// request on every policy; on HWP and `_PSS` a share of the policy
+/// window, 0 leaving the window floor only. Written by
+/// [`processor_passive_cooling`].
 static THERMAL_LIMIT_PERMILLE: AtomicU16 = AtomicU16::new(1000);
 
 /// Map a thermal-registry cooling level (0 = no cooling demanded,
@@ -517,12 +529,21 @@ pub const fn cooling_level_limit_permille(level: u8) -> u16 {
     1000 - ((level as u32 * 1000) / 255) as u16
 }
 
-/// Set the thermal ceiling directly, in permille of the policy
-/// window (clamped to 1000). The passive cooling device is the
-/// production writer; the surface is public so composition code
-/// and tests drive the same store the device writes.
+/// Set the thermal ceiling directly, in permille (clamped to 1000).
+/// [`processor_passive_cooling`] is the production writer; the surface is
+/// public so composition code and tests drive the same store.
+///
+/// amd-pstate applies a change at once, on every policy's CPU
+/// (`freq_qos_update_request` on `thermal_req`, then
+/// `refresh_frequency_limits`): call from task context. The HWP and
+/// `_PSS` workers pick the ceiling up on their next pass.
 pub fn set_thermal_limit_permille(permille: u16) {
-    THERMAL_LIMIT_PERMILLE.store(permille.min(1000), Ordering::Release);
+    let permille = permille.min(1000);
+    if THERMAL_LIMIT_PERMILLE.swap(permille, Ordering::AcqRel) != permille
+        && BACKEND_RAW.load(Ordering::Acquire) == encode_backend(Backend::AmdCppc)
+    {
+        crate::amd_pstate::refresh_all_limits();
+    }
 }
 
 /// The current thermal ceiling in permille (1000 = uncapped).
@@ -547,41 +568,20 @@ pub fn thermal_capped_max(min: u8, max: u8) -> u8 {
 
 // ── Passive cooling device ─────────────────────────────────────────
 
-/// The passive (Processor) cooling device: the thermal registry's
-/// `CoolingDevice` face of this governor. ACPI 6.5 §11.3 passive
-/// cooling for a processor zone means reducing the processor's
-/// performance; until this device existed the registry's only
-/// actuators were fans, so a `_PSV` crossing could move air but
-/// never throttle a clock.
+/// The processor passive-cooling device (Linux's "Processor" cooling
+/// device, `drivers/acpi/processor_thermal.c`): reduce every CPU's
+/// performance to `level` (0 = no cooling demanded, 255 = maximum).
 ///
-/// `set_level` runs under the thermal registry's lock on a band
-/// crossing, so it does exactly one atomic store — the per-CPU
-/// workers and the request programmers pick the new ceiling up on
-/// their next pass.
-#[derive(Debug)]
-pub struct CpufreqCoolingDevice;
-
-impl crate::thermal::CoolingDevice for CpufreqCoolingDevice {
-    fn name(&self) -> &'static str {
-        "cpufreq"
-    }
-
-    fn set_level(&self, level: u8) {
-        set_thermal_limit_permille(cooling_level_limit_permille(level));
-    }
-}
-
-/// Register [`CpufreqCoolingDevice`] with the thermal registry.
-/// Called from the `cpufreq-init` initcall after [`enable`] has
-/// succeeded — with no live backend there is nothing to throttle,
-/// and registering a device whose levels do nothing would be a
-/// false publication. The registry itself has existed since
-/// Stage::PostCore. A registration failure is the caller's to log:
-/// active (fan) cooling is unaffected by it.
-pub fn install_passive_cooling() -> Result<(), crate::thermal::ThermalError> {
-    let cap = crate::bootstrap_thermal_authority();
-    let dev: Arc<dyn crate::thermal::CoolingDevice> = Arc::new(CpufreqCoolingDevice);
-    crate::thermal::register_cooling_device(&cap, dev)
+/// A processor is passively cooled by the thermal zones whose `_PSL`
+/// lists it (ACPI 6.5 §11.4.12; Linux `acpi_thermal_should_bind_cdev`) and
+/// by nothing else. The ACPI thermal bridge is the caller, with the
+/// highest level its processor-bound zones ask for; a zone without `_PSL`
+/// has no passive trip to cross (Linux `acpi_thermal_init_trip`) and
+/// never reaches this. It is not a member of the generic thermal
+/// registry, whose levels go to every registered (fan) device from every
+/// zone.
+pub fn processor_passive_cooling(level: u8) {
+    set_thermal_limit_permille(cooling_level_limit_permille(level));
 }
 
 /// One-shot governor tick for the executing CPU.
@@ -609,7 +609,8 @@ fn tick_cpu(cpu: usize) -> Result<u32, CpuFreqError> {
         return sync_hwp_policy(cpu);
     }
     if b == Backend::AmdCppc {
-        return write_cppc_policy(cpu);
+        // Active mode: the request changes with the policy, not with time.
+        return Ok(0);
     }
     let (min, max, prev, policy) = {
         let pc = PERCPU.lock();
@@ -658,6 +659,9 @@ pub fn set_policy_current(policy: Policy) -> Result<(), CpuFreqError> {
     if cpu >= MAX_CPUS {
         return Err(CpuFreqError::NoSuchCpu);
     }
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::set_policy(cpu as u32, policy);
+    }
     {
         let mut pc = PERCPU.lock();
         let s = &mut pc[cpu];
@@ -681,19 +685,9 @@ fn apply_policy_to_slot(s: &mut PerCpu, policy: Policy) {
     s.policy = policy;
     match policy {
         Policy::Performance => {
-            // Linux amd-pstate `amd_pstate_update_min_max_limit`
-            // (drivers/cpufreq/amd-pstate.c): the performance-policy
-            // floor is `bios_min_perf ?: nominal_perf`, capped at
-            // max — nominal rather than highest, because
-            // min=max=highest can throttle on package-power-limited
-            // systems (commit 0c411b39e4f4c). A zero BIOS min means
-            // "not programmed", so nominal is the floor.
-            s.min_perf = if s.bios_min_perf != 0 {
-                s.bios_min_perf
-            } else {
-                s.nominal_perf
-            }
-            .min(s.hw_max_perf);
+            // A nominal floor rather than the highest perf: min = max =
+            // highest can throttle on package-power-limited systems.
+            s.min_perf = s.nominal_perf.min(s.hw_max_perf);
             s.max_perf = s.hw_max_perf;
             s.epp = cppc_epp::PERFORMANCE;
         }
@@ -720,6 +714,9 @@ pub fn set_epp_current(epp: u8) -> Result<(), CpuFreqError> {
     if cpu >= MAX_CPUS {
         return Err(CpuFreqError::NoSuchCpu);
     }
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::set_epp(cpu as u32, epp, epp_linux_name(epp).is_none());
+    }
     let desired = {
         let mut pc = PERCPU.lock();
         let s = &mut pc[cpu];
@@ -738,21 +735,24 @@ pub fn set_epp_current(epp: u8) -> Result<(), CpuFreqError> {
 // under `/sys/devices/system/cpu/cpuN/cpufreq/` by `sysfs_bridge`
 // call into these entry points. They are the Linux `cpufreq`
 // policy interface
-// (`Documentation/admin-guide/pm/cpufreq.rst`): the governor
-// itself is unchanged — only the control surface is new. Unlike
-// the `CpuOpKind::SetGovernor` / `SetEpp` syscalls, which require
-// the caller to run on the target CPU, these setters accept any
-// online CPU: a remote CPU's slot is mutated under the slot lock
-// and its governor worker is kicked ([`kick_cpu`]); the worker's
-// next tick applies the change. A store that lands the mutation
-// returns `Ok` even when the immediate tick errors (e.g. a `#GP`
-// on the request MSR) — the worker retries on its next tick, and
-// failing the store would leave userspace believing the write
-// failed while the slot already holds the new policy.
+// (`Documentation/admin-guide/pm/cpufreq.rst`). Unlike the
+// `CpuOpKind::SetGovernor` / `SetEpp` syscalls, which require the
+// caller to run on the target CPU, these setters accept any online
+// CPU.
+//
+// amd-pstate applies a store on the policy's CPU before it returns
+// and reports a failed MSR write to the writer, as Linux does.
+//
+// On HWP and `_PSS` a remote CPU's slot is mutated under the slot
+// lock and its governor worker is kicked ([`kick_cpu`]); the
+// worker's next tick applies the change. A store that lands the
+// mutation returns `Ok` even when the immediate tick errors (e.g. a
+// `#GP` on the request MSR) — the worker retries on its next tick.
 
 /// Linux name for a policy: `performance`, `schedutil` (Balanced),
 /// `powersave`, `userspace`. Only Linux names are accepted on
-/// store; there is no `balanced` alias.
+/// store; there is no `balanced` alias. Which of them a backend
+/// has is [`available_governors`].
 pub fn policy_linux_name(policy: Policy) -> &'static str {
     match policy {
         Policy::Performance => "performance",
@@ -788,7 +788,8 @@ pub fn epp_linux_name(epp: u8) -> Option<&'static str> {
 }
 
 /// Parse a Linux EPP profile name. `default` is
-/// `balance_performance` (0x80), the boot default on both vendors.
+/// `balance_performance` (0x80) here; amd-pstate's `default` is the
+/// policy's own (`epp_default_dc`), see [`store_epp`].
 pub fn epp_from_linux_name(name: &str) -> Option<u8> {
     match name {
         "default" => Some(cppc_epp::BALANCED_PERFORMANCE),
@@ -835,6 +836,12 @@ pub fn khz_to_perf(khz: u64, nominal_perf: u8, nominal_freq_khz: u64) -> u8 {
 /// Linux nominal-anchored formula. `None` when the slot is
 /// unseeded or no reference frequency is available.
 pub fn khz_to_perf_for_cpu(cpu: u32, khz: u64) -> Option<u8> {
+    if backend() == Backend::AmdCppc {
+        // amd-pstate's `freq_to_perf`: rounded up, inside the perf range.
+        let limits = crate::amd_pstate::limits(cpu)?;
+        let khz = u32::try_from(khz).unwrap_or(u32::MAX);
+        return Some(crate::amd_pstate::perf(cpu)?.freq_to_perf(limits.nominal, khz));
+    }
     let nominal_perf = {
         let pc = PERCPU.lock();
         let s = pc.get(cpu as usize)?;
@@ -847,17 +854,19 @@ pub fn khz_to_perf_for_cpu(cpu: u32, khz: u64) -> Option<u8> {
     Some(khz_to_perf(khz, nominal_perf, nominal_freq_khz))
 }
 
-/// Hardware (cpuinfo) kHz range for `cpu` from the seeded slot
-/// bounds. `None` when the slot is unseeded or no reference
-/// frequency is available.
+/// Hardware (cpuinfo) kHz range for `cpu`. `None` when the CPU has no
+/// policy, or (HWP, `_PSS`) no reference frequency is available.
 ///
-/// On amd-pstate this is `amd_pstate_init_freq`'s: `perf_to_freq`
-/// (rounded up) of the lowest perf, and `cpudata->max_freq`, which scales
-/// the nominal frequency by `amd_get_effective_highest_perf` rather than
-/// by the CPU's own CAP1 highest perf
-/// ([`crate::cpufreq_extra::amd_max_freq_khz`]); with boost off, no more
-/// than the nominal frequency (`amd_pstate_cpu_boost_update`).
+/// On amd-pstate this is `policy->cpuinfo`: `perf_to_freq` (rounded up)
+/// of the lowest perf, and `cpudata->max_freq`, which scales the nominal
+/// frequency by the boost-ratio numerator rather than by the CPU's own
+/// CAP1 highest perf; with boost off, no more than the nominal frequency
+/// (`amd_pstate_set_boost`).
 pub fn cpuinfo_khz_range(cpu: u32) -> Option<(u64, u64)> {
+    if backend() == Backend::AmdCppc {
+        let limits = crate::amd_pstate::limits(cpu)?;
+        return Some((u64::from(limits.cpuinfo_min), u64::from(limits.cpuinfo_max)));
+    }
     let s = {
         let pc = PERCPU.lock();
         let s = *pc.get(cpu as usize)?;
@@ -867,35 +876,29 @@ pub fn cpuinfo_khz_range(cpu: u32) -> Option<(u64, u64)> {
         s
     };
     let reference_khz = crate::cpu_frequency::reference_khz()?;
-    Some(cpuinfo_khz(cpu as usize, &s, reference_khz))
+    Some(cpuinfo_khz(&s, reference_khz))
 }
 
-fn cpuinfo_khz(cpu: usize, s: &PerCpu, reference_khz: u64) -> (u64, u64) {
-    if backend() == Backend::AmdCppc {
-        use crate::cpufreq_extra::{amd_max_freq_khz, perf_to_freq};
-        let nominal = s.nominal_perf;
-        let max = amd_max_freq_khz(cpu, nominal, reference_khz)
-            .unwrap_or_else(|| perf_to_freq(s.hw_max_perf, nominal, reference_khz));
-        let max = if s.turbo_capped {
-            max.min(perf_to_freq(nominal, nominal, reference_khz))
-        } else {
-            max
-        };
-        return (perf_to_freq(s.hw_min_perf, nominal, reference_khz), max);
-    }
+fn cpuinfo_khz(s: &PerCpu, reference_khz: u64) -> (u64, u64) {
     (
         perf_to_khz(s.hw_min_perf, s.nominal_perf, reference_khz),
         perf_to_khz(cpuinfo_max_perf(s), s.nominal_perf, reference_khz),
     )
 }
 
-/// Current policy-window kHz range for `cpu`. `None` when the slot
-/// is unseeded or no reference frequency is available.
+/// Current policy kHz range for `cpu` (`scaling_min_freq`,
+/// `scaling_max_freq`). `None` when the CPU has no policy, or (HWP,
+/// `_PSS`) no reference frequency is available.
 ///
-/// The window stays inside the cpuinfo range (`cpufreq_verify_within_cpu_
-/// limits`), and an unrestricted bound reads as that range's end, as
-/// Linux's default QoS requests do.
+/// On amd-pstate this is `policy->min` and `policy->max`. On HWP and
+/// `_PSS` the window stays inside the cpuinfo range
+/// (`cpufreq_verify_within_cpu_limits`), and an unrestricted bound reads
+/// as that range's end, as Linux's default QoS requests do.
 pub fn window_khz(cpu: u32) -> Option<(u64, u64)> {
+    if backend() == Backend::AmdCppc {
+        let limits = crate::amd_pstate::limits(cpu)?;
+        return Some((u64::from(limits.min), u64::from(limits.max)));
+    }
     let s = {
         let pc = PERCPU.lock();
         let s = *pc.get(cpu as usize)?;
@@ -906,7 +909,7 @@ pub fn window_khz(cpu: u32) -> Option<(u64, u64)> {
     };
     let reference_khz = crate::cpu_frequency::reference_khz()?;
     let (min, max) = effective_window(&s);
-    let (lo, hi) = cpuinfo_khz(cpu as usize, &s, reference_khz);
+    let (lo, hi) = cpuinfo_khz(&s, reference_khz);
     let max_khz = if max >= cpuinfo_max_perf(&s) {
         hi
     } else {
@@ -942,6 +945,9 @@ fn effective_window(s: &PerCpu) -> (u8, u8) {
 /// `set_boost` and intel_pstate's `no_turbo`. The policy request itself is
 /// kept, so lifting the cap restores it.
 pub(crate) fn set_turbo_cap(cpu: u32, capped: bool) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::set_boost(cpu, !capped);
+    }
     let cpu = cpu as usize;
     {
         let mut pc = PERCPU.lock();
@@ -954,7 +960,6 @@ pub(crate) fn set_turbo_cap(cpu: u32, capped: bool) -> Result<(), CpuFreqError> 
         }
         s.turbo_capped = capped;
         s.last_desired = 0;
-        s.last_cppc_request = None;
         s.last_hwp_request = None;
     }
     if cpu == narf_lib::percpu::current_cpu() {
@@ -967,6 +972,9 @@ pub(crate) fn set_turbo_cap(cpu: u32, capped: bool) -> Result<(), CpuFreqError> 
 
 /// Whether `cpu`'s turbo range is capped off ([`set_turbo_cap`]).
 pub(crate) fn turbo_capped(cpu: u32) -> bool {
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::boost_capped(cpu);
+    }
     PERCPU
         .lock()
         .get(cpu as usize)
@@ -976,6 +984,10 @@ pub(crate) fn turbo_capped(cpu: u32) -> bool {
 /// Last userspace request in kHz. Before the first request, report the
 /// measured frequency when available and zero while the CPU is autonomous.
 pub(crate) fn userspace_speed_khz(cpu: u32) -> Option<u64> {
+    if backend() == Backend::AmdCppc {
+        // No governor, so no `show_setspeed`: `<unsupported>`.
+        return None;
+    }
     let slot = *PERCPU.lock().get(cpu as usize)?;
     if slot.policy != Policy::Userspace || slot.hw_max_perf == 0 {
         return None;
@@ -987,6 +999,9 @@ pub(crate) fn userspace_speed_khz(cpu: u32) -> Option<u64> {
 }
 
 pub(crate) fn set_userspace_speed(cpu: u32, khz: u32) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        return Err(CpuFreqError::InvalidPolicy);
+    }
     let reference = crate::cpu_frequency::reference_khz().ok_or(CpuFreqError::NotEnabled)?;
     {
         let mut slots = PERCPU.lock();
@@ -1003,12 +1018,21 @@ pub(crate) fn set_userspace_speed(cpu: u32, khz: u32) -> Result<(), CpuFreqError
     Ok(())
 }
 
-/// Set the policy on any CPU. The slot mutation lands under the
-/// slot lock; on the executing CPU the tick applies it
-/// immediately, on a remote CPU its governor worker is kicked.
-/// Returns `Ok` once the mutation has landed, even if the
-/// immediate tick errors — the worker retries on its next tick.
+/// Set the policy on any CPU.
+///
+/// amd-pstate: `cpufreq_set_policy`, applied on the policy's CPU before
+/// this returns; `InvalidPolicy` for anything but performance and
+/// powersave, `RequestGp` when the request could not be written.
+///
+/// HWP and `_PSS`: the slot mutation lands under the slot lock; on the
+/// executing CPU the tick applies it immediately, on a remote CPU its
+/// governor worker is kicked. Returns `Ok` once the mutation has landed,
+/// even if the immediate tick errors — the worker retries on its next
+/// tick.
 pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::set_policy(cpu, policy);
+    }
     let cpu = cpu as usize;
     if cpu >= MAX_CPUS {
         return Err(CpuFreqError::NoSuchCpu);
@@ -1023,7 +1047,6 @@ pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
         // Force the next tick to write the new policy even when its
         // request bytes happen to match the cached write.
         s.last_desired = 0;
-        s.last_cppc_request = None;
         s.last_hwp_request = None;
     }
     if cpu == narf_lib::percpu::current_cpu() {
@@ -1034,9 +1057,13 @@ pub fn set_policy(cpu: u32, policy: Policy) -> Result<(), CpuFreqError> {
     Ok(())
 }
 
-/// Set EPP on any CPU, without changing its range. Same
-/// land-then-apply shape as [`set_policy`].
+/// Set EPP on any CPU, without changing its range. Same shape as
+/// [`set_policy`]; amd-pstate refuses it with `Busy` under the
+/// performance policy.
 pub fn set_epp(cpu: u32, epp: u8) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::set_epp(cpu, epp, epp_linux_name(epp).is_none());
+    }
     let cpu = cpu as usize;
     if cpu >= MAX_CPUS {
         return Err(CpuFreqError::NoSuchCpu);
@@ -1058,12 +1085,19 @@ pub fn set_epp(cpu: u32, epp: u8) -> Result<(), CpuFreqError> {
     Ok(())
 }
 
-/// Set the policy window on any CPU, in perf units. Each bound is
-/// clamped into the hardware `[hw_min, hw_max]` range (Linux
-/// clamps to the cpuinfo range in `__cpufreq_set_policy`); a
-/// clamped `min > max` is an error. Same land-then-apply shape as
-/// [`set_policy`].
+/// Set the policy window on any CPU of the HWP and `_PSS` backends, in
+/// perf units. Each bound is clamped into the hardware `[hw_min,
+/// hw_max]` range (Linux clamps to the cpuinfo range in
+/// `__cpufreq_set_policy`); a clamped `min > max` is an error. Same
+/// land-then-apply shape as [`set_policy`].
+///
+/// amd-pstate's limits are frequency requests
+/// ([`store_scaling_min_khz`], [`store_scaling_max_khz`]); a perf window
+/// is `Unsupported` there.
 pub fn set_window(cpu: u32, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        return Err(CpuFreqError::Unsupported);
+    }
     let cpu = cpu as usize;
     if cpu >= MAX_CPUS {
         return Err(CpuFreqError::NoSuchCpu);
@@ -1082,7 +1116,6 @@ pub fn set_window(cpu: u32, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqErr
         s.min_perf = min;
         s.max_perf = max;
         s.last_desired = 0;
-        s.last_cppc_request = None;
         s.last_hwp_request = None;
     }
     if cpu == narf_lib::percpu::current_cpu() {
@@ -1091,6 +1124,159 @@ pub fn set_window(cpu: u32, min_perf: u8, max_perf: u8) -> Result<(), CpuFreqErr
         kick_cpu(cpu as u32);
     }
     Ok(())
+}
+
+/// `scaling_available_governors`. amd-pstate in active mode is a
+/// `setpolicy` driver: `show_scaling_available_governors` prints its two
+/// policies and nothing else.
+pub fn available_governors() -> &'static str {
+    match backend() {
+        Backend::AmdCppc => "performance powersave",
+        _ => "performance powersave schedutil userspace",
+    }
+}
+
+/// `store_scaling_governor`: `InvalidPolicy` for a name the backend does
+/// not have. amd-pstate's names are matched without regard to case
+/// (`cpufreq_parse_policy`).
+pub fn store_governor(cpu: u32, name: &str) -> Result<(), CpuFreqError> {
+    let policy = if backend() == Backend::AmdCppc {
+        if name.eq_ignore_ascii_case("performance") {
+            Policy::Performance
+        } else if name.eq_ignore_ascii_case("powersave") {
+            Policy::Powersave
+        } else {
+            return Err(CpuFreqError::InvalidPolicy);
+        }
+    } else {
+        policy_from_linux_name(name).ok_or(CpuFreqError::InvalidPolicy)?
+    };
+    set_policy(cpu, policy)
+}
+
+/// A `scaling_{min,max}_freq` value as a frequency request: `freq_qos`
+/// values are `s32`, and one that does not fit is refused.
+fn freq_qos_value(khz: u64) -> Result<u32, CpuFreqError> {
+    u32::try_from(khz)
+        .ok()
+        .filter(|&khz| khz <= crate::amd_pstate::FREQ_QOS_MAX_DEFAULT_VALUE)
+        .ok_or(CpuFreqError::InvalidWindow)
+}
+
+/// `store_scaling_min_freq`.
+///
+/// amd-pstate: the policy's minimum-frequency request
+/// (`freq_qos_update_request(policy->min_freq_req)`). It persists across
+/// policy changes, and the limits are aggregated and verified again
+/// (`cpufreq_set_policy`): a value outside `cpuinfo` or above the
+/// maximum is clamped, not refused.
+///
+/// HWP and `_PSS`: the window's lower bound in perf units, keeping the
+/// upper one; an inverted window is `InvalidWindow`.
+pub fn store_scaling_min_khz(cpu: u32, khz: u64) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::set_min_freq(cpu, freq_qos_value(khz)?);
+    }
+    let max = current_perf(cpu).ok_or(CpuFreqError::NotEnabled)?.max;
+    let min = khz_to_perf_for_cpu(cpu, khz).ok_or(CpuFreqError::NotEnabled)?;
+    set_window(cpu, min, max)
+}
+
+/// `store_scaling_max_freq`; see [`store_scaling_min_khz`].
+pub fn store_scaling_max_khz(cpu: u32, khz: u64) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        return crate::amd_pstate::set_max_freq(cpu, freq_qos_value(khz)?);
+    }
+    let min = current_perf(cpu).ok_or(CpuFreqError::NotEnabled)?.min;
+    let max = khz_to_perf_for_cpu(cpu, khz).ok_or(CpuFreqError::NotEnabled)?;
+    set_window(cpu, min, max)
+}
+
+/// `show_energy_performance_preference`, without the newline.
+///
+/// amd-pstate: the number when the EPP was written as one (`raw_epp`),
+/// `default` when it was written as `default`, else its profile name;
+/// `InvalidPolicy` (`-EINVAL`) for a value with no name. HWP: the profile
+/// name, or the byte itself for a value written through the EPP syscall.
+pub fn show_epp(cpu: u32) -> Result<String, CpuFreqError> {
+    use alloc::string::ToString as _;
+    if backend() == Backend::AmdCppc {
+        let (epp, raw) = crate::amd_pstate::epp(cpu).ok_or(CpuFreqError::NotEnabled)?;
+        if raw {
+            return Ok(alloc::format!("{epp}"));
+        }
+        if crate::amd_pstate::epp_is_default(cpu) {
+            return Ok("default".to_string());
+        }
+        return epp_linux_name(epp)
+            .map(|name| name.to_string())
+            .ok_or(CpuFreqError::InvalidPolicy);
+    }
+    let epp = current_perf(cpu).ok_or(CpuFreqError::NotEnabled)?.epp;
+    Ok(match epp_linux_name(epp) {
+        Some(name) => name.to_string(),
+        None => alloc::format!("{epp}"),
+    })
+}
+
+/// `store_energy_performance_preference`.
+///
+/// amd-pstate: a number 0..=255 (`kstrtou8`) is written as it is; else
+/// one of the profile names, where `default` is the policy's default EPP
+/// (`epp_default_dc`) and `custom` is refused (`InvalidPolicy`). Under
+/// the performance policy any write is `Busy`.
+///
+/// HWP: a profile name; `default` is `balance_performance`.
+pub fn store_epp(cpu: u32, text: &str) -> Result<(), CpuFreqError> {
+    if backend() == Backend::AmdCppc {
+        let (epp, raw) = match parse_u8(text) {
+            Some(epp) => (epp, true),
+            None => {
+                let epp = match text {
+                    "default" => {
+                        return crate::amd_pstate::set_epp_default(cpu);
+                    }
+                    "custom" => return Err(CpuFreqError::InvalidPolicy),
+                    name => epp_from_linux_name(name).ok_or(CpuFreqError::InvalidPolicy)?,
+                };
+                (epp, false)
+            }
+        };
+        return crate::amd_pstate::set_epp(cpu, epp, raw);
+    }
+    let epp = epp_from_linux_name(text).ok_or(CpuFreqError::InvalidPolicy)?;
+    set_epp(cpu, epp)
+}
+
+/// `kstrtou8(buf, 0, &epp)`: decimal, `0x` hexadecimal, or octal with a
+/// leading zero.
+fn parse_u8(text: &str) -> Option<u8> {
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (digits, radix) =
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (hex, 16)
+        } else if text.len() > 1 && text.starts_with('0') {
+            (&text[1..], 8)
+        } else {
+            (text, 10)
+        };
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    u8::from_str_radix(digits, radix).ok()
+}
+
+/// `show_energy_performance_available_preferences`, without the newline.
+/// amd-pstate offers only `performance` under the performance policy.
+pub fn available_epp_preferences(cpu: u32) -> &'static str {
+    if backend() == Backend::AmdCppc {
+        return match crate::amd_pstate::policy(cpu) {
+            Some(Policy::Performance) => "performance",
+            // `energy_perf_strings`, each followed by a space.
+            _ => "default performance balance_performance balance_power power custom ",
+        };
+    }
+    "default performance balance_performance balance_power power"
 }
 
 /// Wake a remote CPU's governor worker so a slot mutation made
@@ -1202,40 +1388,10 @@ fn seed_intel_hwp_current() -> Result<(), CpuFreqError> {
         caps.lowest_perf,
         caps.guaranteed_perf,
         caps.highest_perf,
-        // HWP has no BIOS CPPC request min; a zero BIOS min falls
-        // back to the nominal floor.
-        0,
     );
     slot.hwp_epp_supported = crate::hwp::HwpFeatures::probe().epp;
     // Apply the initial range on each logical CPU before its first timer tick.
     program_hwp(slot).map(|_| ())
-}
-
-fn seed_amd_cppc_current() -> Result<(), CpuFreqError> {
-    // Linux `amd_pstate_epp_cpu_init` / `amd_pstate_cpu_init`
-    // (drivers/cpufreq/amd-pstate.c) reset `MSR_AMD_PERF_CTL` to 0
-    // (P0) before reading capabilities; the reset's return is ignored
-    // there, so a fault here must not fail seeding either.
-    let _ = wrmsr_or_gp(MSR_AMD_PERF_CTL, 0);
-    let raw = rdmsr_or_gp(MSR_AMD_CPPC_CAP1).map_err(|_| CpuFreqError::CapabilitiesGp)?;
-    let caps = CppcCap1(raw);
-    validate_window(caps.lowest_perf(), caps.nominal_perf(), caps.highest_perf())?;
-    crate::cpufreq_extra::note_cap1(raw);
-    // Linux caches the BIOS-programmed `MSR_AMD_CPPC_REQ` min field as
-    // `bios_min_perf` (`msr_init_perf`); the Performance floor is that
-    // value when nonzero, else the nominal. A failed read fails seeding,
-    // as it fails `amd_pstate_init_perf` on Linux.
-    let bios_min =
-        CppcRequest(rdmsr_or_gp(MSR_AMD_CPPC_REQ).map_err(|_| CpuFreqError::CapabilitiesGp)?)
-            .min_perf();
-    wrmsr_or_gp(MSR_AMD_CPPC_ENABLE, ENABLE_BIT).map_err(|_| CpuFreqError::EnableGp)?;
-    seed_current_window(
-        caps.lowest_perf(),
-        caps.nominal_perf(),
-        caps.highest_perf(),
-        bios_min,
-    );
-    Ok(())
 }
 
 fn seed_current_cpu(cpu: usize) -> Result<(), CpuFreqError> {
@@ -1247,7 +1403,8 @@ fn seed_current_cpu(cpu: usize) -> Result<(), CpuFreqError> {
         // or EPP change made between enable() and its first poll.
         Backend::IntelHwp if PERCPU.lock()[cpu].last_hwp_request.is_some() => Ok(()),
         Backend::IntelHwp => seed_intel_hwp_current(),
-        Backend::AmdCppc => seed_amd_cppc_current(),
+        // amd-pstate's policies come up in its driver registration.
+        Backend::AmdCppc => Ok(()),
         Backend::AcpiPss => {
             if PERCPU.lock()[cpu].max_perf == 0 {
                 seed_acpi_pss()
@@ -1299,37 +1456,26 @@ fn read_pss_package(path: &str) -> Option<narf_aml::Value> {
     None
 }
 
-fn seed_current_window(lowest: u8, nominal: u8, highest: u8, bios_min: u8) {
-    let cpu = narf_lib::percpu::current_cpu();
-    if cpu >= MAX_CPUS {
-        return;
-    }
-    let mut pc = PERCPU.lock();
-    seed_slot(&mut pc[cpu], lowest, nominal, highest, bios_min);
-}
-
 fn seed_all_windows(lowest: u8, nominal: u8, highest: u8) {
     let cpus = narf_lib::smp::cpu_count() as usize;
     let mut pc = PERCPU.lock();
     for cpu in 0..cpus.min(MAX_CPUS) {
-        // The `_PSS` fallback has no BIOS CPPC request to read; a zero
-        // BIOS min falls back to the nominal floor, as on Linux.
-        seed_slot(&mut pc[cpu], lowest, nominal, highest, 0);
+        seed_slot(&mut pc[cpu], lowest, nominal, highest);
     }
 }
 
-fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8, bios_min: u8) {
+fn seed_slot(slot: &mut PerCpu, lowest: u8, nominal: u8, highest: u8) {
     slot.userspace_speed = None;
     slot.hw_min_perf = lowest;
     slot.nominal_perf = nominal;
     slot.hw_max_perf = highest;
-    slot.bios_min_perf = bios_min;
     slot.last_desired = 0;
-    slot.last_cppc_request = None;
     slot.last_hwp_request = None;
-    // Boot default: Performance. The policy owns the window and
-    // EPP from the hardware bounds, so there is exactly one place
-    // that decides what the default is (`Policy::default()`).
+    // Boot default of the HWP and `_PSS` backends: Performance. The
+    // policy owns the window and EPP from the hardware bounds, so there
+    // is exactly one place that decides what the default is
+    // (`Policy::default()`). amd-pstate's default follows the ACPI PM
+    // profile ([`crate::amd_pstate`]).
     apply_policy_to_slot(slot, Policy::default());
 }
 
@@ -1590,7 +1736,8 @@ fn write_desired(b: Backend, cpu: usize, desired: u8) -> Result<u32, CpuFreqErro
     }
     match b {
         Backend::IntelHwp => sync_hwp_policy(cpu),
-        Backend::AmdCppc => write_cppc_policy(cpu),
+        // amd-pstate writes its request when the policy changes.
+        Backend::AmdCppc => Ok(0),
         Backend::AcpiPss => write_desired_pss(desired).map(|()| 1),
         Backend::None => Err(CpuFreqError::NoBackend),
     }
@@ -1632,65 +1779,6 @@ fn update_hwp_request(
     }
     write(request)?;
     slot.last_hwp_request = Some(request);
-    slot.last_desired = desired;
-    Ok(1)
-}
-
-/// Serialize the cached CPPC request and its MSR write on the
-/// owning CPU.
-fn write_cppc_policy(cpu: usize) -> Result<u32, CpuFreqError> {
-    update_cppc_request(cpu, |req| {
-        wrmsr_or_gp(MSR_AMD_CPPC_REQ, req).map_err(|_| CpuFreqError::RequestGp)
-    })
-}
-
-/// Build the CPPC request for `cpu`'s cached window and write it
-/// unless it matches the last one written — the Linux amd-pstate
-/// request cache, so the steady-state tick (desired 0 under EPP)
-/// costs no WRMSR. Returns 1 when the write ran and 0 when the
-/// cache suppressed it. The `write` closure is injected so tests
-/// can observe the request bytes without a CPPC MSR; production
-/// passes the `wrmsr_or_gp` write.
-fn update_cppc_request(
-    cpu: usize,
-    write: impl FnOnce(u64) -> Result<(), CpuFreqError>,
-) -> Result<u32, CpuFreqError> {
-    let mut pc = PERCPU.lock();
-    let slot = pc.get_mut(cpu).ok_or(CpuFreqError::NoSuchCpu)?;
-    if slot.hw_max_perf == 0 {
-        return Err(CpuFreqError::NoSuchCpu);
-    }
-    // As with HWP: the CPPC request's max bounds autonomous
-    // selection, so the thermal ceiling applies to it as well.
-    let (min, window_max) = effective_window(slot);
-    let max = thermal_capped_max(min, window_max);
-    // Performance on CPPC requests autonomous selection (desired 0),
-    // exactly like Linux amd-pstate in ACTIVE (EPP) mode, with EPP
-    // 0x00 carried in the request: the firmware picks inside
-    // [min, max] under the hint. Linux citations
-    // (drivers/cpufreq/amd-pstate.c): ACTIVE mode runs the EPP driver
-    // (`amd_pstate_set_driver`: ACTIVE -> `amd_pstate_epp_driver`;
-    // default mode 3 = Active, Kconfig `X86_AMD_PSTATE_DEFAULT_MODE`),
-    // whose `amd_pstate_epp_update_limit` writes
-    // (min_limit_perf, desired 0, max_limit_perf, epp 0) under the
-    // PERFORMANCE policy. The desired-0 branch in `amd_pstate_update`
-    // is GUIDED-mode-only and does not apply here — ACTIVE mode has no
-    // governor tick at all. Whether this restores uniform boosting on
-    // the narf.12 per-core split is still unverified firmware behavior,
-    // so this needs a hardware A/B (benchmarks + htop + FPS) before it
-    // is treated as a fix. HWP keeps the explicit Performance desired
-    // via `hardware_target`; Balanced/Powersave already request 0 there.
-    let desired = if slot.policy == Policy::Performance {
-        0
-    } else {
-        hardware_target(slot, max)
-    };
-    let req = CppcRequest::build(min, max, desired, slot.epp).0;
-    if slot.last_cppc_request == Some(req) {
-        return Ok(0);
-    }
-    write(req)?;
-    slot.last_cppc_request = Some(req);
     slot.last_desired = desired;
     Ok(1)
 }
@@ -1816,10 +1904,13 @@ pub fn __reset_for_test() {
     for util in LAST_UTIL.iter() {
         util.store(0, Ordering::Release);
     }
-    let mut pc = PERCPU.lock();
-    for slot in pc.iter_mut() {
-        *slot = PerCpu::default();
+    {
+        let mut pc = PERCPU.lock();
+        for slot in pc.iter_mut() {
+            *slot = PerCpu::default();
+        }
     }
+    crate::amd_pstate::__reset_for_test();
 }
 
 #[doc(hidden)]
@@ -1827,15 +1918,22 @@ pub fn __force_backend_for_test(b: Backend) {
     BACKEND_RAW.store(encode_backend(b), Ordering::Release);
 }
 
+/// Give `cpu` a policy with these perf levels: an amd-pstate policy over
+/// test MSRs when that backend is forced
+/// ([`crate::amd_pstate::__seed_for_test`]), else a governor slot.
 #[doc(hidden)]
 pub fn __seed_slot_for_test(cpu: u32, lowest: u8, nominal: u8, highest: u8) {
+    if BACKEND_RAW.load(Ordering::Acquire) == encode_backend(Backend::AmdCppc) {
+        crate::amd_pstate::__seed_for_test(cpu, lowest, nominal, highest);
+        return;
+    }
     let cpu = cpu as usize;
     if cpu >= MAX_CPUS {
         return;
     }
     let mut pc = PERCPU.lock();
     if let Some(slot) = pc.get_mut(cpu) {
-        seed_slot(slot, lowest, nominal, highest, 0);
+        seed_slot(slot, lowest, nominal, highest);
     }
 }
 
@@ -1843,6 +1941,7 @@ pub fn __seed_slot_for_test(cpu: u32, lowest: u8, nominal: u8, highest: u8) {
 
 mod smoke_tests {
     use super::*;
+    use crate::cppc::{Cap1 as CppcCap1, Request as CppcRequest};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// The turbo cap (amd-pstate boost off, intel_pstate `no_turbo`) bounds
@@ -1850,7 +1949,7 @@ mod smoke_tests {
     /// keeps the policy's own request, so lifting it restores the window.
     fn smoke_cpufreq_turbo_cap_bounds_window() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 1, 13, 56, 0);
+        seed_slot(&mut slot, 1, 13, 56);
         apply_policy_to_slot(&mut slot, Policy::Balanced);
         slot.hwp_epp_supported = true;
         slot.turbo_capped = true;
@@ -1885,7 +1984,7 @@ mod smoke_tests {
     // requiring the hypervisor to expose Intel HWP MSRs.
     fn smoke_intel_hwp_autonomous_window() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 1, 13, 56, 0);
+        seed_slot(&mut slot, 1, 13, 56);
         // The seeded default is Performance; pin Balanced here so
         // this test exercises the autonomous (desired 0) request
         // path rather than the explicit-desired one.
@@ -1924,7 +2023,7 @@ mod smoke_tests {
 
     fn smoke_intel_hwp_policy_and_retry() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 1, 13, 56, 0);
+        seed_slot(&mut slot, 1, 13, 56);
         for (policy, limit, expected) in [
             (Policy::Performance, 1000, [13, 56, 56, 0]),
             (Policy::Performance, 500, [13, 34, 34, 0]),
@@ -2162,149 +2261,134 @@ mod smoke_tests {
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_target_perf_interp);
 
-    /// Linux amd-pstate ACTIVE (EPP) parity for the CPPC backend:
-    /// under Balanced the request carries desired 0 (firmware
-    /// decides inside [min, max] under the EPP hint), a recomputed
-    /// identical request skips the WRMSR, and the thermal ceiling
-    /// still binds max while desired stays 0. Performance on CPPC
-    /// also writes desired 0 (autonomous, EPP 0x00); the explicit
-    /// capped max survives only on HWP / the legacy `_PSS` path.
-    fn smoke_cpufreq_cppc_autonomous_desired() -> TestResult {
-        __reset_for_test();
-        let cpu = narf_lib::percpu::current_cpu();
-        {
-            let mut pc = PERCPU.lock();
-            seed_slot(&mut pc[cpu], 20, 100, 200, 0);
-            apply_policy_to_slot(&mut pc[cpu], Policy::Balanced);
+    /// The cpufreq entry points on amd-pstate (active mode) are Linux's:
+    /// two governors, the full range under powersave, EPP by name or
+    /// number with `-EBUSY` under performance, frequency limits as
+    /// requests, and no governor tick. Perf levels 20 / 60 / 100 / 200 at
+    /// a 2.5 GHz nominal: perf_to_freq(p) = 25000 * p kHz.
+    fn amd_pstate_active_mode(cpu: u32) -> Result<(), &'static str> {
+        __force_backend_for_test(Backend::AmdCppc);
+        if available_governors() != "performance powersave" {
+            return Err("active mode offers performance and powersave only");
         }
-        set_thermal_limit_permille(1000);
-        let mut writes = alloc::vec::Vec::new();
-        // The record closure borrows `writes`, so it is created fresh
-        // for each call and dropped before `writes` is read back: one
-        // closure live across the calls would make every `writes.len()`
-        // / `writes[i]` read a borrow error (E0502).
-        // Balanced: desired 0, full window, balanced EPP.
+        if current_perf(cpu).is_some() || store_governor(cpu, "powersave").is_ok() {
+            return Err("a CPU without a policy has nothing to show or set");
+        }
+        // The test policy starts as an undefined PM profile does:
+        // performance, nominal..highest, EPP 0.
+        __seed_slot_for_test(cpu, 20, 100, 200);
+        let state = |cpu| current_perf(cpu).map(|p| (p.min, p.max, p.desired, p.epp, p.policy));
+        if state(cpu) != Some((100, 200, 0, cppc_epp::PERFORMANCE, Policy::Performance)) {
+            return Err("performance must be nominal..highest, desired 0, EPP 0");
+        }
+        if available_epp_preferences(cpu) != "performance"
+            || store_epp(cpu, "balance_performance") != Err(CpuFreqError::Busy)
+            || store_epp(cpu, "128") != Err(CpuFreqError::Busy)
+            || store_epp(cpu, "bogus") != Err(CpuFreqError::InvalidPolicy)
         {
-            let mut write = |req: u64| {
-                writes.push(req);
-                Ok(())
-            };
-            if update_cppc_request(cpu, &mut write) != Ok(1) {
-                __reset_for_test();
-                return TestResult::Fail("balanced CPPC request must write once");
+            return Err("EPP under performance: only `performance`, writes are -EBUSY");
+        }
+        // Powersave keeps the highest perf; min is the lowest nonlinear
+        // perf (60) and the EPP the request holds.
+        for name in ["schedutil", "userspace", "balanced", ""] {
+            if store_governor(cpu, name) != Err(CpuFreqError::InvalidPolicy) {
+                return Err("active mode must refuse every other governor");
             }
         }
-        if writes.len() != 1 {
-            __reset_for_test();
-            return TestResult::Fail("balanced CPPC request must write once");
+        store_governor(cpu, "powersave").map_err(|_| "powersave refused")?;
+        if state(cpu) != Some((60, 200, 0, cppc_epp::PERFORMANCE, Policy::Powersave)) {
+            return Err("powersave must keep the full range and the cached EPP");
         }
-        let req = CppcRequest(writes[0]);
-        if (
-            req.min_perf(),
-            req.max_perf(),
-            req.desired_perf(),
-            req.energy_performance_preference(),
-        ) != (20, 200, 0, cppc_epp::BALANCED_PERFORMANCE)
+        if available_epp_preferences(cpu)
+            != "default performance balance_performance balance_power power custom "
         {
-            __reset_for_test();
-            return TestResult::Fail(
-                "balanced CPPC request must be (20, 200, desired 0, EPP 0x80)",
-            );
+            return Err("EPP preferences under powersave");
         }
-        // Identical recompute: the request cache suppresses the write.
+        store_epp(cpu, "balance_power").map_err(|_| "EPP name refused")?;
+        if show_epp(cpu).as_deref() != Ok("balance_power") {
+            return Err("a named EPP must read back by name");
+        }
+        // `default` is the policy's default EPP: the firmware's (0) here,
+        // and it reads back as `default`, not by the value's name.
+        store_epp(cpu, "default").map_err(|_| "default refused")?;
+        if show_epp(cpu).as_deref() != Ok("default") {
+            return Err("`default` must read back as `default`");
+        }
+        // A number is written as it is and reads back as a number, even
+        // when it has a name; `custom` is not a value.
+        store_epp(cpu, "0x80").map_err(|_| "raw EPP refused")?;
+        if show_epp(cpu).as_deref() != Ok("128") {
+            return Err("a raw EPP must read back as a number");
+        }
+        store_epp(cpu, "70").map_err(|_| "raw EPP refused")?;
+        if show_epp(cpu).as_deref() != Ok("70")
+            || store_epp(cpu, "custom") != Err(CpuFreqError::InvalidPolicy)
+            || store_epp(cpu, "256") != Err(CpuFreqError::InvalidPolicy)
         {
-            let mut write = |req: u64| {
-                writes.push(req);
-                Ok(())
-            };
-            if update_cppc_request(cpu, &mut write) != Ok(0) {
-                __reset_for_test();
-                return TestResult::Fail("identical CPPC request must skip the WRMSR");
-            }
+            return Err("raw EPP parsing");
         }
-        if writes.len() != 1 {
-            __reset_for_test();
-            return TestResult::Fail("identical CPPC request must skip the WRMSR");
+        set_epp(cpu, 0x30).map_err(|_| "EPP byte refused")?;
+        if show_epp(cpu).as_deref() != Ok("48") {
+            return Err("an EPP byte without a name is a raw one");
         }
-        // Thermal ceiling at 500 permille: max 110, desired still 0.
-        set_thermal_limit_permille(500);
+        store_governor(cpu, "PowerSave").map_err(|_| "case must not matter")?;
+        // Limits: kHz requests, clamped into cpuinfo, kept by the policy.
+        if cpuinfo_khz_range(cpu) != Some((500_000, 5_000_000))
+            || window_khz(cpu) != Some((1_500_000, 5_000_000))
         {
-            let mut write = |req: u64| {
-                writes.push(req);
-                Ok(())
-            };
-            if update_cppc_request(cpu, &mut write) != Ok(1) {
-                __reset_for_test();
-                return TestResult::Fail("thermal cap change must re-program the CPPC request");
-            }
+            return Err("cpuinfo and scaling ranges");
         }
-        if writes.len() != 2 {
-            __reset_for_test();
-            return TestResult::Fail("thermal cap change must re-program the CPPC request");
-        }
-        let capped = CppcRequest(writes[1]);
-        if (capped.min_perf(), capped.max_perf(), capped.desired_perf()) != (20, 110, 0) {
-            __reset_for_test();
-            return TestResult::Fail("capped CPPC request must be (20, 110, desired 0)");
-        }
-        // Performance: autonomous desired 0 in the (uncapped) max window, EPP 0x00.
-        set_thermal_limit_permille(1000);
+        store_scaling_max_khz(cpu, 2_500_000).map_err(|_| "max refused")?;
+        store_scaling_min_khz(cpu, 500_000).map_err(|_| "min refused")?;
+        if window_khz(cpu) != Some((500_000, 2_500_000))
+            || current_perf(cpu).map(|p| (p.min, p.max)) != Some((20, 100))
         {
-            let mut pc = PERCPU.lock();
-            apply_policy_to_slot(&mut pc[cpu], Policy::Performance);
+            return Err("scaling_{min,max}_freq must become the request's limits");
         }
+        store_governor(cpu, "performance").map_err(|_| "performance refused")?;
+        store_governor(cpu, "powersave").map_err(|_| "powersave refused")?;
+        if window_khz(cpu) != Some((500_000, 2_500_000)) {
+            return Err("the limits must survive governor changes");
+        }
+        if store_scaling_max_khz(cpu, u64::from(u32::MAX)) != Err(CpuFreqError::InvalidWindow) {
+            return Err("a limit beyond the frequency-request range must be refused");
+        }
+        store_scaling_max_khz(cpu, 99_999_999).map_err(|_| "max refused")?;
+        if window_khz(cpu) != Some((500_000, 5_000_000)) {
+            return Err("a max above cpuinfo.max_freq must clamp to it");
+        }
+        // No governor: nothing to tick, no setspeed, no perf window.
+        if userspace_speed_khz(cpu).is_some()
+            || set_userspace_speed(cpu, 1_000_000).is_ok()
+            || set_window(cpu, 20, 200) != Err(CpuFreqError::Unsupported)
+            || khz_to_perf_for_cpu(cpu, 2_500_000) != Some(100)
         {
-            let mut write = |req: u64| {
-                writes.push(req);
-                Ok(())
-            };
-            if update_cppc_request(cpu, &mut write) != Ok(1) {
-                __reset_for_test();
-                return TestResult::Fail("performance CPPC request must write");
-            }
+            return Err("active mode has no governor surface");
         }
-        if writes.len() != 3 {
-            __reset_for_test();
-            return TestResult::Fail("performance CPPC request must write");
-        }
-        let perf = CppcRequest(writes[2]);
-        if (
-            perf.min_perf(),
-            perf.max_perf(),
-            perf.desired_perf(),
-            perf.energy_performance_preference(),
-        ) != (100, 200, 0, cppc_epp::PERFORMANCE)
-        {
-            __reset_for_test();
-            return TestResult::Fail(
-                "performance CPPC request must be (100, 200, desired 0, EPP 0x00)",
-            );
-        }
-        {
-            let mut slots = PERCPU.lock();
-            let slot = &mut slots[cpu];
-            apply_policy_to_slot(slot, Policy::Userspace);
-            slot.userspace_speed = Some((4_750_000, 125));
-        }
-        set_thermal_limit_permille(500);
-        let mut user_request = None;
-        let result = update_cppc_request(cpu, |value| {
-            user_request = Some(CppcRequest(value));
-            Ok(())
-        });
-        if result != Ok(1) || user_request.map(|r| r.desired_perf()) != Some(110) {
-            __reset_for_test();
-            return TestResult::Fail("userspace CPPC request exceeded the thermal cap");
-        }
-        set_thermal_limit_permille(1000);
-        __reset_for_test();
-        TestResult::Pass
+        Ok(())
     }
-    kernel_test_in!("power/cpufreq", smoke_cpufreq_cppc_autonomous_desired);
+
+    fn smoke_cpufreq_amd_pstate_active_mode() -> TestResult {
+        __reset_for_test();
+        // A fixed frequency scale.
+        let reference = crate::cpu_frequency::reference_khz();
+        crate::cpu_frequency::__set_reference_khz_for_test(2_500_000);
+        let r = amd_pstate_active_mode(7);
+        match reference {
+            Some(khz) => crate::cpu_frequency::__set_reference_khz_for_test(khz),
+            None => crate::cpu_frequency::__reset_reference_khz_for_test(),
+        }
+        __reset_for_test();
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+    kernel_test_in!("power/cpufreq", smoke_cpufreq_amd_pstate_active_mode);
 
     fn smoke_userspace_frequency_limits() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 10, 100, 200, 0);
+        seed_slot(&mut slot, 10, 100, 200);
         apply_policy_to_slot(&mut slot, Policy::Userspace);
         slot.userspace_speed = Some((3_800_000, 100));
         for (min, max, thermal, target) in [
@@ -2353,7 +2437,7 @@ mod smoke_tests {
         }
         // Enabled: an Idle→Active edge anchors the baseline and
         // raises the event for the worker.
-        __force_backend_for_test(Backend::AmdCppc);
+        __force_backend_for_test(Backend::AcpiPss);
         ENABLED.store(1, Ordering::Release);
         note_cpu_state_change(cpu_id, CpuState::Idle, CpuState::Active);
         if !pending() {
@@ -2385,7 +2469,7 @@ mod smoke_tests {
 
     fn smoke_cpufreq_policy_windows() -> TestResult {
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 20, 100, 200, 0);
+        seed_slot(&mut slot, 20, 100, 200);
 
         apply_policy_to_slot(&mut slot, Policy::Performance);
         if (slot.min_perf, slot.max_perf, slot.epp) != (100, 200, cppc_epp::PERFORMANCE) {
@@ -2412,49 +2496,17 @@ mod smoke_tests {
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_policy_windows);
 
-    /// Linux amd-pstate (`amd_pstate_update_min_max_limit`): the
-    /// Performance floor is `bios_min_perf ?: nominal_perf`, capped
-    /// at max. A zero BIOS min means "not programmed", so nominal is
-    /// the floor; a programmed BIOS min wins; a BIOS min above max
-    /// caps at max. Other policies ignore the BIOS min.
-    fn smoke_cpufreq_performance_min_follows_bios_min() -> TestResult {
-        let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 20, 100, 200, 0);
-        apply_policy_to_slot(&mut slot, Policy::Performance);
-        if slot.min_perf != 100 {
-            return TestResult::Fail("zero BIOS min must fall back to nominal");
-        }
-        seed_slot(&mut slot, 20, 100, 200, 20);
-        apply_policy_to_slot(&mut slot, Policy::Performance);
-        if slot.min_perf != 20 {
-            return TestResult::Fail("programmed BIOS min must be the floor");
-        }
-        seed_slot(&mut slot, 20, 100, 200, 250);
-        apply_policy_to_slot(&mut slot, Policy::Performance);
-        if slot.min_perf != 200 {
-            return TestResult::Fail("BIOS min above max must cap at max");
-        }
-        apply_policy_to_slot(&mut slot, Policy::Balanced);
-        if slot.min_perf != 20 {
-            return TestResult::Fail("Balanced must keep the hardware floor");
-        }
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "power/cpufreq",
-        smoke_cpufreq_performance_min_follows_bios_min
-    );
-
-    /// The boot default is Performance: `Policy::default()` and a
-    /// freshly seeded slot both land on the nominal..max window
+    /// The HWP / `_PSS` boot default is Performance: `Policy::default()`
+    /// and a freshly seeded slot both land on the nominal..max window
     /// with EPP 0x00. Balanced stays available via `set_policy`
-    /// / `scaling_governor`.
+    /// / `scaling_governor`. (amd-pstate's default follows the ACPI PM
+    /// profile: `smoke_amd_pstate_default_policy_by_pm_profile`.)
     fn smoke_cpufreq_default_policy_is_performance() -> TestResult {
         if Policy::default() != Policy::Performance {
             return TestResult::Fail("Policy::default must be Performance");
         }
         let mut slot = PerCpu::default();
-        seed_slot(&mut slot, 1, 100, 200, 0);
+        seed_slot(&mut slot, 1, 100, 200);
         if slot.policy != Policy::Performance
             || (slot.min_perf, slot.max_perf, slot.epp) != (100, 200, cppc_epp::PERFORMANCE)
         {
@@ -2579,7 +2631,7 @@ mod smoke_tests {
         let cpu = narf_lib::percpu::current_cpu();
         {
             let mut pc = PERCPU.lock();
-            seed_slot(&mut pc[cpu], 20, 100, 200, 0);
+            seed_slot(&mut pc[cpu], 20, 100, 200);
             apply_policy_to_slot(&mut pc[cpu], Policy::Performance);
         }
         ENABLED.store(1, Ordering::Release);
@@ -2626,63 +2678,54 @@ mod smoke_tests {
     }
     kernel_test_in!("power/cpufreq", smoke_cpufreq_thermal_limit_ticks);
 
-    /// End-to-end passive cooling through the real registry chain:
-    /// zone registration, `record_temp` band crossings, the
-    /// installed `StepPolicy` governor and the registered cpufreq
-    /// device move the governor's thermal ceiling. The zone's warn
-    /// band is where the ACPI bridge maps `_PSV`, so crossing it is
-    /// exactly the passive-cooling trigger on real hardware.
-    fn smoke_cpufreq_passive_cooling_end_to_end() -> TestResult {
+    /// The processor cooling device takes a level from the zones bound
+    /// to processors and from nothing else: a band crossing in the
+    /// generic registry, which every zone can cause, drives the
+    /// registry's (fan) devices and leaves the processors' ceiling
+    /// alone. A board's placeholder zone that sits at its own `_PSV` and
+    /// lists no processor used to pin the ceiling at 499 permille here.
+    fn smoke_cpufreq_processor_cooling_not_in_registry() -> TestResult {
         use crate::thermal;
         __reset_for_test();
         thermal::__test_reset();
         thermal::init();
         let cap = crate::bootstrap_thermal_authority();
-        let zone = match thermal::register_zone(&cap, "TZ0", 80_000, 100_000) {
+        // The placeholder zone: 16.85 C passive, 20.85 C critical.
+        let zone = match thermal::register_zone(&cap, "TZ10", 16_850, 20_850) {
             Ok(id) => id,
             Err(_) => {
                 thermal::__test_reset();
                 return TestResult::Fail("zone registration");
             }
         };
-        if install_passive_cooling().is_err() {
-            thermal::__test_reset();
-            return TestResult::Fail("passive cooling registration");
-        }
-        // Below warn: no band crossing, ceiling untouched.
-        let _ = thermal::record_temp(zone, 40_000);
-        if thermal_limit_permille() != 1000 {
-            thermal::__test_reset();
-            __reset_for_test();
-            return TestResult::Fail("no crossing must leave the ceiling at 1000");
-        }
-        // Into the warn (_PSV) band: StepPolicy raises level 128,
-        // which the device maps to a 499-permille ceiling.
-        let _ = thermal::record_temp(zone, 85_000);
-        if thermal_limit_permille() != 499 {
-            thermal::__test_reset();
-            __reset_for_test();
-            return TestResult::Fail("warn crossing must cap the ceiling to 499");
-        }
-        // Into Critical: level 255 floors the window.
-        let _ = thermal::record_temp(zone, 105_000);
-        if thermal_limit_permille() != 0 {
-            thermal::__test_reset();
-            __reset_for_test();
-            return TestResult::Fail("critical crossing must floor the ceiling");
-        }
-        // Back to Normal: level 0 releases the ceiling in full.
-        let _ = thermal::record_temp(zone, 40_000);
-        if thermal_limit_permille() != 1000 {
-            thermal::__test_reset();
-            __reset_for_test();
-            return TestResult::Fail("normal crossing must release the ceiling");
-        }
+        let warm = thermal::record_temp(zone, 16_850);
+        let level = thermal::current_cooling_level();
+        let ceiling = thermal_limit_permille();
         thermal::__test_reset();
+        if warm != Ok(thermal::ThermalState::Warm) || level != Some(128) {
+            __reset_for_test();
+            return TestResult::Fail("the zone must cross into its warn band at level 128");
+        }
+        if ceiling != 1000 {
+            __reset_for_test();
+            return TestResult::Fail("a registry crossing must not throttle processors");
+        }
+        // The device itself: level 128 is a 499-permille ceiling, 255 the
+        // floor, 0 none.
+        for (level, permille) in [(128, 499), (255, 0), (0, 1000)] {
+            processor_passive_cooling(level);
+            if thermal_limit_permille() != permille {
+                __reset_for_test();
+                return TestResult::Fail("processor cooling level to ceiling");
+            }
+        }
         __reset_for_test();
         TestResult::Pass
     }
-    kernel_test_in!("power/cpufreq", smoke_cpufreq_passive_cooling_end_to_end);
+    kernel_test_in!(
+        "power/cpufreq",
+        smoke_cpufreq_processor_cooling_not_in_registry
+    );
 
     /// Linux governor/EPP name round-trips. Only the four Linux
     /// governor names and the five EPP profile names (incl.

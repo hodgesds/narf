@@ -133,6 +133,8 @@ fn smoke_acpi_cppc_decode_and_perf_caps() -> TestResult {
 kernel_test_in!("power/cpufreq_extra", smoke_acpi_cppc_decode_and_perf_caps);
 
 fn amd_pstate_case(cpus: &[usize], cpu: usize) -> Result<(), &'static str> {
+    // No driver policy yet: the files read the recorded CAP1.
+    crate::amd_pstate::__reset_for_test();
     crate::cpu_frequency::__set_reference_khz_for_test(3_300_000);
     let root = Kobject::new_root("cpu");
     register_global(&root);
@@ -195,16 +197,42 @@ fn amd_pstate_case(cpus: &[usize], cpu: usize) -> Result<(), &'static str> {
     if ranked.attr_show("amd_pstate_max_freq") != Some(alloc::format!("{want}\n")) {
         return Err("amd_pstate_max_freq must scale by the effective highest perf");
     }
+    // The driver's policy for this CPU: ranking 196, numerator as above.
     // cpuinfo.max_freq is the same max_freq, and the unrestricted
     // scaling_max_freq reads it; cpuinfo.min_freq is perf_to_freq(lowest)
-    // = DIV_ROUND_UP(3300000 * 30, 140) = 707143.
+    // = DIV_ROUND_UP(3300000 * 30, 140) = 707143. The amd_pstate files
+    // then show the policy's own values.
     crate::cpufreq::__force_backend_for_test(crate::cpufreq::Backend::AmdCppc);
-    crate::cpufreq::__seed_slot_for_test(cpu as u32, 30, 140, 196);
+    crate::amd_pstate::__seed_numerator_for_test(cpu as u32, 30, 140, 196, numerator as u8);
     let range = crate::cpufreq::cpuinfo_khz_range(cpu as u32);
     let window = crate::cpufreq::window_khz(cpu as u32);
+    let request_max = crate::cpufreq::current_perf(cpu as u32).map(|p| u32::from(p.max));
+    let shown = (
+        ranked.attr_show("amd_pstate_max_freq"),
+        ranked.attr_show("amd_pstate_highest_perf"),
+        ranked.attr_show("amd_pstate_prefcore_ranking"),
+        ranked.attr_show("amd_pstate_lowest_nonlinear_freq"),
+    );
     crate::cpufreq::__reset_for_test();
     if range != Some((707_143, want)) || window.map(|w| w.1) != Some(want) {
         return Err("cpuinfo_max_freq must be amd-pstate's max_freq");
+    }
+    // The request's max is the numerator on every core, not the ranking
+    // (where a model table sets the maximum frequency, its perf).
+    if amd_get_max_frequency(cpu) == 0 && request_max != Some(numerator) {
+        return Err("the request's max perf must be the numerator");
+    }
+    // The test policy's lowest nonlinear perf is 85:
+    // DIV_ROUND_UP(3300000 * 85, 140) = 2003572.
+    if shown
+        != (
+            Some(alloc::format!("{want}\n")),
+            Some(alloc::format!("{numerator}\n")),
+            Some("196\n".into()),
+            Some("2003572\n".into()),
+        )
+    {
+        return Err("the amd_pstate files must show the policy's values");
     }
     __set_cap1_for_test(cpu, None);
     if prefcore_detected().is_some()
@@ -236,6 +264,71 @@ fn smoke_amd_pstate_global_and_policy() -> TestResult {
     }
 }
 kernel_test_in!("power/cpufreq_extra", smoke_amd_pstate_global_and_policy);
+
+/// One CPU's unreadable CAP1 must not veto the numerator for the rest:
+/// `prefcore_detected_known` and `effective_highest_perf_known` read
+/// only the CPUs whose CAP1 is known.
+fn numerator_tolerates_unknown_cap1() -> Result<(), &'static str> {
+    // Three online CPUs, as `register_driver`'s pre-read leaves them.
+    // The topology guard restores the real CPU count and online bitmap.
+    let _topo = narf_lib::smp::__reset_for_test_scoped();
+    narf_lib::smp::set_cpu_count(3);
+    for cpu in 1..3 {
+        narf_lib::smp::__test_fake_online(cpu);
+    }
+    let saved: Vec<(usize, Option<u64>)> = (0..3).map(|c| (c, cap1(c).map(|v| v.0))).collect();
+    let r = (|| {
+        for c in 0..3 {
+            __set_cap1_for_test(c, Some(CAP1_RAW));
+        }
+        if prefcore_detected_known() != Some(false) {
+            return Err("uniform highest perf is no preferred core");
+        }
+        // CPU 0's CAP1 unknown: detection still runs on the rest, the
+        // numerator is the first good CAP1's, and only CPU 0 fails.
+        __set_cap1_for_test(0, None);
+        if prefcore_detected_known() != Some(false)
+            || effective_highest_perf_known(0).is_ok()
+            || effective_highest_perf_known(1).map_err(|_| "numerator must be known")? != 196
+        {
+            return Err("an unknown CAP1 must fail only its own CPU");
+        }
+        // A differing ranking on a known CPU still detects prefcore, and
+        // the numerator is the same one the strict read gives.
+        __set_cap1_for_test(1, Some((166 << 24) | (CAP1_RAW & 0x00ff_ffff)));
+        __set_cap1_for_test(0, Some(CAP1_RAW));
+        let strict = effective_highest_perf(2).map_err(|_| "numerator must be known")?;
+        __set_cap1_for_test(0, None);
+        if prefcore_detected_known() != Some(true)
+            || effective_highest_perf_known(2).map_err(|_| "numerator must be known")? != strict
+        {
+            return Err("prefcore detection must use the known CAP1s");
+        }
+        // Nothing known at all: no detection, no numerator.
+        for c in 0..3 {
+            __set_cap1_for_test(c, None);
+        }
+        if prefcore_detected_known().is_some() || effective_highest_perf_known(1).is_ok() {
+            return Err("no known CAP1 must mean no numerator");
+        }
+        Ok(())
+    })();
+    for (c, raw) in saved {
+        __set_cap1_for_test(c, raw);
+    }
+    r
+}
+
+fn smoke_numerator_tolerates_unknown_cap1() -> TestResult {
+    match numerator_tolerates_unknown_cap1() {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "power/cpufreq_extra",
+    smoke_numerator_tolerates_unknown_cap1
+);
 
 /// `amd_get_effective_highest_perf`'s branches: the shared numerator
 /// without preferred cores, 196 on family 19h models 70h–7Fh (Phoenix /
