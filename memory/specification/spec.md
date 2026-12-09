@@ -1542,9 +1542,16 @@ impl AddressSpace {
 /// row retired like a punch).
 pub enum ZapOutcome { Retained, RangeRemoved }
 
-/// Clear a contiguous x86_64 leaf range under one per-root mutation-lock hold;
-/// each present leaf still receives a local INVLPG and the caller performs the
-/// required later cross-CPU range/full invalidation before backing reuse.
+/// Largest run of 4 KiB pages a CPU invalidates one INVLPG at a time; a
+/// longer run gets one local flush of every non-global entry (Linux
+/// `tlb_single_page_flush_ceiling`, arch/x86/mm/tlb.c).
+pub const x86_64::paging::TLB_SINGLE_PAGE_FLUSH_CEILING: u64 = 33;
+
+/// Clear a contiguous x86_64 leaf range under one per-root mutation-lock hold.
+/// A run of at most `TLB_SINGLE_PAGE_FLUSH_CEILING` pages receives a local
+/// INVLPG per present leaf, a longer run one local non-global flush; the
+/// caller performs the required later cross-CPU range/full invalidation
+/// before backing reuse.
 pub unsafe fn x86_64::paging::unmap_4kb_local_range(
     root: PhysAddr,
     base: VirtAddr,
@@ -2175,6 +2182,23 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `MREMAP_DONTUNMAP` whatever chose the destination), shared relocation and
   aliasing, brk growth, and stack growth. Linux needs no such rule: munmap
   completes `tlb_finish_mmu` before its range can be handed out again.
+- A private anonymous munmap that touches no shared owner parks in the
+  per-address-space deferred-flush quarantine instead of broadcasting. Its
+  leaves are cleared, the removed mapping keeps its data frames, the page
+  tables it emptied are detached and parked with it, and the span still to
+  be invalidated is recorded: the mapping's own range, widened to whole
+  2 MiB granules when a table was detached. The batch drains (one tag-wide
+  cross-CPU invalidation, which interrupts idle holders of the root when
+  tables are to be freed, and only then the frame and table frees) once it
+  holds 512 pages of unmapped mappings or 64 ranges, when a publisher's range
+  overlaps it, on reclaim, and at teardown. The threshold is charged with
+  the mappings' pages, never with the invalidation span. No parked frame or
+  table returns to the allocator before that invalidation. A parked table is
+  empty and unreachable from the root, so a stale paging-structure-cache
+  entry leads only to a not-present entry. The unmapping CPU retires its own
+  translations before the unmap returns: through the drain when the unmap
+  filled the batch, otherwise with one INVLPG per page for a span of at most
+  `TLB_SINGLE_PAGE_FLUSH_CEILING` pages and one local full flush past it.
 - Non-fixed base-page relocation installs the disjoint destination before
   removing the source, publishes backing ownership exactly once, invalidates
   source translations before freeing a truncated tail, and leaves it intact

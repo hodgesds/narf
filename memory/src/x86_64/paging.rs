@@ -1962,13 +1962,21 @@ unsafe fn detach_empty_kernel_pt(root: PhysAddr, virt: VirtAddr, out: &mut [u64;
 /// bits into it. `free_empty_pt` keeps the immediate-free contract for kernel
 /// vmalloc, whose VAs are never touched after unmap.
 ///
+/// Until then the detached table is inert. It was empty under the mutation
+/// lock and is no longer reachable from the root, so no walk from the root
+/// and no kernel writer can put an entry in it; a stale cached walk that
+/// still reaches it finds only not-present entries and faults. That is what
+/// lets a munmap park the frame in the deferred-flush quarantine instead of
+/// invalidating at once.
+///
 /// Only AS-private, registry-known tables are detached; a kernel-shared table
 /// is never registered and is skipped (same guard as AS teardown).
 ///
 /// # Safety
 /// Same walk contract as [`free_empty_pt`]: `root` must be identity-reachable
-/// and every present leaf in this PT must already be unmapped with a
-/// cross-CPU invalidation of the covered range issued.
+/// and the caller must already have cleared the leaves it means to retire.
+/// The caller owes a cross-CPU invalidation covering the 2 MiB granule before
+/// any frame pushed onto `out` is freed.
 pub(crate) unsafe fn detach_empty_pt(
     root: PhysAddr,
     virt: VirtAddr,
@@ -2039,11 +2047,101 @@ pub unsafe fn unmap_4kb_local(pml4_phys: PhysAddr, virt: VirtAddr) -> Result<Phy
     unsafe { unmap_4kb_impl(pml4_phys, virt, false) }
 }
 
+/// Largest run of 4 KiB pages this CPU invalidates one `INVLPG` at a time;
+/// a longer run is retired by one flush of every non-global entry instead.
+///
+/// Linux's `tlb_single_page_flush_ceiling` (arch/x86/mm/tlb.c, v7.1-rc5):
+/// `flush_tlb_mm_range` turns a range of more than 33 pages into a full
+/// flush of the mm, because past a few dozen pages the serialising
+/// `INVLPG`s cost more than refilling the TLB. The ceiling here used to be
+/// 512, so a 256-page munmap executed 256 `INVLPG`s.
+pub const TLB_SINGLE_PAGE_FLUSH_CEILING: u64 = 33;
+
+/// Retire this CPU's translations for `[base, base + pages * 4096)`: one
+/// `INVLPG` per page up to [`TLB_SINGLE_PAGE_FLUSH_CEILING`], one flush of
+/// every non-global entry past it. It is the local half of an unmap that
+/// cleared its leaves with [`unmap_4kb_range_unflushed`] and may have
+/// detached their page tables since: `INVLPG` also drops the loaded
+/// context's paging-structure-cache entries (Intel SDM Vol. 3A §4.10.4.1),
+/// which Linux relies on when a ranged `flush_tlb_mm_range` frees page
+/// tables.
+///
+/// # Safety
+/// CPL=0 only. Peer CPUs are not reached: the caller still owes the
+/// cross-CPU invalidation before any removed backing can be reused.
+pub(crate) unsafe fn invalidate_local_range(base: VirtAddr, pages: u64) {
+    if pages == 0 {
+        return;
+    }
+    if pages > TLB_SINGLE_PAGE_FLUSH_CEILING {
+        #[cfg(feature = "kernel-test")]
+        local_flush_stats::note_full();
+        // SAFETY: forwarded CPL=0 contract.
+        unsafe { flush_user_tlb_local() };
+        return;
+    }
+    for page in 0..pages {
+        #[cfg(feature = "kernel-test")]
+        local_flush_stats::note_invlpg();
+        // SAFETY: single-page invalidation is always legal at CPL=0.
+        unsafe { invlpg(VirtAddr::new(base.raw().wrapping_add(page * 4096))) };
+    }
+}
+
+/// Per-CPU counts of the invalidations the range-unmap helpers issue on
+/// their own CPU, so the unmap tests can state how many `INVLPG`s and full
+/// flushes an unmap of a given size costs. Counted here rather than in
+/// `invlpg` / `flush_user_tlb_local` themselves, whose other callers would
+/// otherwise leak into the figures.
+#[cfg(feature = "kernel-test")]
+pub(crate) mod local_flush_stats {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use narf_lib::percpu::MAX_CPUS;
+
+    #[repr(align(64))]
+    struct PerCpu {
+        invlpg: AtomicU64,
+        full: AtomicU64,
+    }
+
+    static STATS: [PerCpu; MAX_CPUS] = [const {
+        PerCpu {
+            invlpg: AtomicU64::new(0),
+            full: AtomicU64::new(0),
+        }
+    }; MAX_CPUS];
+
+    fn local() -> &'static PerCpu {
+        &STATS[narf_lib::percpu::current_cpu().min(MAX_CPUS - 1)]
+    }
+
+    #[inline]
+    pub(super) fn note_invlpg() {
+        local().invlpg.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn note_full() {
+        local().full.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(INVLPGs, full non-global flushes)` the range-unmap helpers have
+    /// issued on the calling CPU.
+    pub(crate) fn snapshot() -> (u64, u64) {
+        let stats = local();
+        (
+            stats.invlpg.load(Ordering::Relaxed),
+            stats.full.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// Tear down a contiguous run of 4 KiB leaves while acquiring the per-root
-/// page-table mutation lock once. Small runs receive per-leaf INVLPG; large
-/// runs clear all leaves and perform one local non-global flush. The caller
-/// owns one later cross-CPU range/full invalidation before any removed backing
-/// can be reused.
+/// page-table mutation lock once. A run of at most
+/// [`TLB_SINGLE_PAGE_FLUSH_CEILING`] pages receives one INVLPG per removed
+/// leaf; a longer run clears all leaves and performs one local non-global
+/// flush. The caller owns one later cross-CPU range/full invalidation before
+/// any removed backing can be reused.
 ///
 /// Returns the number of present leaves removed. Missing leaves are benign,
 /// matching repeated [`unmap_4kb_local`] calls.
@@ -2054,6 +2152,38 @@ pub unsafe fn unmap_4kb_local_range(
     pml4_phys: PhysAddr,
     base: VirtAddr,
     pages: u64,
+) -> Result<u64, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { unmap_4kb_range_impl(pml4_phys, base, pages, true) }
+}
+
+/// [`unmap_4kb_local_range`] with NO invalidation at all, not even this
+/// CPU's: the leaves are cleared and nothing else happens. For a caller that
+/// clears several runs of one mapping and then retires this CPU's
+/// translations once for all of them — with [`invalidate_local_range`], or
+/// with a flush it is about to issue anyway — instead of paying an INVLPG per
+/// leaf or a flush per run.
+///
+/// # Safety
+/// Same contract as [`unmap_4kb_local_range`], PLUS: before this CPU can run
+/// user code of this address space again (the caller keeps interrupts masked
+/// until then), the caller MUST invalidate its translations for the range.
+pub(crate) unsafe fn unmap_4kb_range_unflushed(
+    pml4_phys: PhysAddr,
+    base: VirtAddr,
+    pages: u64,
+) -> Result<u64, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { unmap_4kb_range_impl(pml4_phys, base, pages, false) }
+}
+
+/// # Safety
+/// See [`unmap_4kb_local_range`] / [`unmap_4kb_range_unflushed`].
+unsafe fn unmap_4kb_range_impl(
+    pml4_phys: PhysAddr,
+    base: VirtAddr,
+    pages: u64,
+    invalidate: bool,
 ) -> Result<u64, MapError> {
     if !is_canonical(base) {
         return Err(MapError::NonCanonical);
@@ -2072,8 +2202,10 @@ pub unsafe fn unmap_4kb_local_range(
 
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     let mut removed = 0;
-    const FULL_FLUSH_PAGE_CEILING: u64 = 512;
-    let per_page_invalidate = pages <= FULL_FLUSH_PAGE_CEILING;
+    // A huge leaf in the run ends the walk, but only after the invalidation
+    // owed for the leaves already cleared.
+    let mut failure = None;
+    let per_page_invalidate = invalidate && pages <= TLB_SINGLE_PAGE_FLUSH_CEILING;
     // A contiguous range spends up to 512 pages in the same leaf table.
     // Cache that table instead of repeating the PML4->PDPT->PD traversal for
     // every 4 KiB entry; absent upper-level entries are cached too.
@@ -2082,7 +2214,7 @@ pub unsafe fn unmap_4kb_local_range(
     let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
     let mut cached_key = usize::MAX;
     let mut cached_pt: *mut PageTable = core::ptr::null_mut();
-    for page in 0..pages {
+    'walk: for page in 0..pages {
         let virt = VirtAddr::new(base.raw() + page * 4096);
         let idx = WalkIndices::from_virt(virt);
         let key = (idx.pml4 << 18) | (idx.pdpt << 9) | idx.pd;
@@ -2097,14 +2229,16 @@ pub unsafe fn unmap_4kb_local_range(
                 let pdpte = pdpt.entries[idx.pdpt];
                 if pdpte.is_present() {
                     if pdpte.flags().contains(PtFlags::HUGE_PAGE) {
-                        return Err(MapError::EncounteredHugePage);
+                        failure = Some(MapError::EncounteredHugePage);
+                        break 'walk;
                     }
                     // SAFETY: same, one level lower.
                     let pd = unsafe { &mut *pdpte.addr().kernel_mut_ptr::<PageTable>() };
                     let pde = pd.entries[idx.pd];
                     if pde.is_present() {
                         if pde.flags().contains(PtFlags::HUGE_PAGE) {
-                            return Err(MapError::EncounteredHugePage);
+                            failure = Some(MapError::EncounteredHugePage);
+                            break 'walk;
                         }
                         cached_pt = pde.addr().kernel_mut_ptr::<PageTable>();
                     }
@@ -2123,16 +2257,23 @@ pub unsafe fn unmap_4kb_local_range(
         pt.entries[idx.pt] = PageTableEntry::EMPTY;
         removed += 1;
         if per_page_invalidate {
+            #[cfg(feature = "kernel-test")]
+            local_flush_stats::note_invlpg();
             // SAFETY: the just-cleared leaf owns this page-aligned VA.
             unsafe { invlpg(virt) };
         }
     }
-    if removed != 0 && !per_page_invalidate {
+    if invalidate && removed != 0 && !per_page_invalidate {
+        #[cfg(feature = "kernel-test")]
+        local_flush_stats::note_full();
         // SAFETY: all affected leaves are already clear under the root lock;
         // one non-global flush retires their local translations before return.
         unsafe { flush_user_tlb_local() };
     }
-    Ok(removed)
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(removed),
+    }
 }
 
 /// Mark every present 4 KiB leaf in the run as MADV_FREE'd: set the software

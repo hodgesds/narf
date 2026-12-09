@@ -969,6 +969,186 @@ kernel_test_in!(
     smoke_tlb_brk_regrow_over_deferred_shrink_seen_by_peer
 );
 
+/// Where the parked-unmap cases below put the page the peer caches: its own
+/// 2 MiB granule, so unmapping it empties and detaches its page table and
+/// the table parks in the deferred-flush quarantine beside the frame.
+const PARKED_VA: u64 = USER_VA + 0x40_0000;
+
+/// A fresh address space with one page holding `1` at [`PARKED_VA`], on the
+/// tag-0 flushing fallback when `flushing` (every address space on a machine
+/// without PCIDE+INVPCID).
+fn space_with_page_to_park(flushing: bool) -> Option<Arc<AddressSpace>> {
+    // SAFETY: builds a fresh user root sharing the kernel half.
+    let mut space = unsafe { AddressSpace::new_for_user() }.ok()?;
+    if flushing {
+        // SAFETY: no CPU has activated `space` yet.
+        unsafe { space.__test_use_flushing_context() };
+    }
+    let frame = frame_with(1)?;
+    (space
+        .map_region(Region {
+            base: VirtAddr::new(PARKED_VA),
+            len: 0x1000,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![frame].into(),
+        })
+        .is_ok()
+        // SAFETY: fresh user root built by `new_for_user`.
+        && unsafe { space.materialize() }.is_ok())
+    .then(|| Arc::new(space))
+}
+
+/// A parked munmap sends no cross-CPU invalidation, so a peer may keep its
+/// translation; what it must never reach through it is a frame the
+/// allocator has handed out again. The peer caches the page, the boot CPU
+/// munmaps it and then allocates and overwrites a batch of frames (the
+/// allocator would return a just-freed frame first). The peer's read may
+/// fault or still see the old contents, never the overwrite.
+fn smoke_tlb_parked_unmap_frame_is_not_reused() -> TestResult {
+    const POISON: u64 = 0xDEAD_F00D_DEAD_F00D;
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    let Some(space) = space_with_page_to_park(false) else {
+        return TestResult::Skip("could not build a test address space");
+    };
+    let mut taken = Vec::new();
+    if taken.try_reserve_exact(64).is_err() {
+        return TestResult::Skip("allocator drained");
+    }
+    let outcome = peer_reread(&space, cpu, PARKED_VA, 1, || {
+        if space.punch_fixed(VirtAddr::new(PARKED_VA), 0x1000).is_err() {
+            return false;
+        }
+        while taken.len() < taken.capacity() {
+            let Ok(frame) = narf_memory::alloc_frame() else {
+                break;
+            };
+            // SAFETY: a frame this test just allocated, through the direct map.
+            unsafe {
+                frame
+                    .start_address()
+                    .kernel_mut_ptr::<u64>()
+                    .write_volatile(POISON)
+            };
+            taken.push(frame);
+        }
+        true
+    });
+    for frame in taken {
+        narf_memory::free_frame(frame);
+    }
+    space.flush_deferred();
+    let saw = match outcome {
+        Ok(saw) => saw,
+        Err(why) => return TestResult::Fail(why),
+    };
+    report(format_args!(
+        "parked unmap: cpu{cpu} tag {} read {saw:#x} before the drain",
+        space.translation_tag()
+    ));
+    if saw == POISON {
+        return TestResult::Fail("a peer reached a reallocated frame through a parked munmap");
+    }
+    if saw != 1 && saw != u64::MAX {
+        return TestResult::Fail("a peer read something other than the unmapped page");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_parked_unmap_frame_is_not_reused
+);
+
+/// The peer caches the page, the boot CPU munmaps it (parked, page table
+/// and all) and runs `drain`; the peer's next read must fault. The drain's
+/// invalidation is the only one a parked unmap ever gets.
+fn parked_unmap_drain_case(
+    name: &'static str,
+    flushing: bool,
+    drain: fn(&AddressSpace) -> bool,
+) -> TestResult {
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    let Some(space) = space_with_page_to_park(flushing) else {
+        return TestResult::Skip("could not build a test address space");
+    };
+    let saw = match peer_reread(&space, cpu, PARKED_VA, 1, || {
+        space.punch_fixed(VirtAddr::new(PARKED_VA), 0x1000).is_ok() && drain(&space)
+    }) {
+        Ok(saw) => saw,
+        Err(why) => return TestResult::Fail(why),
+    };
+    report(format_args!(
+        "{name}: cpu{cpu} tag {} read {saw:#x} after the drain",
+        space.translation_tag()
+    ));
+    if saw != u64::MAX {
+        return TestResult::Fail("a peer kept a translation past the drain of a parked munmap");
+    }
+    TestResult::Pass
+}
+
+fn drain_explicitly(space: &AddressSpace) -> bool {
+    space.flush_deferred();
+    true
+}
+
+/// A second munmap that fills the batch: 600 pages, never touched, mapped
+/// and unmapped in another part of the address space.
+fn drain_by_filling_the_batch(space: &AddressSpace) -> bool {
+    let base = VirtAddr::new(USER_VA + 0x4000_0000);
+    let len = (WIDE_PAGES as u64) << 12;
+    space
+        .map_region(Region {
+            base,
+            len,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0); WIDE_PAGES].into(),
+        })
+        .is_ok()
+        && space.punch_fixed(base, len).is_ok()
+}
+
+/// An explicit drain (reclaim, teardown) reaches a peer running the address
+/// space under a lifetime tag.
+fn smoke_tlb_parked_unmap_drain_seen_by_peer() -> TestResult {
+    parked_unmap_drain_case("parked unmap drain", false, drain_explicitly)
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_parked_unmap_drain_seen_by_peer
+);
+
+/// The same on the tag-0 flushing fallback, where the drain's tag-wide
+/// request has to be delivered as a full flush.
+fn smoke_tlb_parked_unmap_drain_seen_by_flushing_context_peer() -> TestResult {
+    parked_unmap_drain_case(
+        "parked unmap drain, flushing context",
+        true,
+        drain_explicitly,
+    )
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_parked_unmap_drain_seen_by_flushing_context_peer
+);
+
+/// A later munmap that takes the batch past its page threshold retires the
+/// earlier parked unmap on the peer as well.
+fn smoke_tlb_parked_unmap_retired_by_threshold_drain() -> TestResult {
+    parked_unmap_drain_case(
+        "parked unmap threshold drain",
+        true,
+        drain_by_filling_the_batch,
+    )
+}
+kernel_test_in!(
+    "interrupts/tlb_smp",
+    smoke_tlb_parked_unmap_retired_by_threshold_drain
+);
+
 static KVA: AtomicU64 = AtomicU64::new(0);
 
 /// A kernel (vmalloc) mapping the peer cached while running one address
