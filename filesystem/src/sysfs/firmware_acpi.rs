@@ -504,6 +504,8 @@ fn smoke_sysfs_acpi_dynamic_tables() -> narf_kernel_test::TestResult {
         let mut names = dynamic.bin_attr_names();
         names.sort();
         if names != ["OEMA", "OEMA2", "OEMB", "SSDT4"] {
+            use core::fmt::Write;
+            let _ = writeln!(narf_console::Writer, "  acpi dynamic/ names: {names:?}");
             return Err("dynamic/ names differ from acpi_table_attr_init");
         }
         let mut buf = [0u8; 64];
