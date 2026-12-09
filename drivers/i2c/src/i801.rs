@@ -120,6 +120,11 @@ const TRANSFER_TIMEOUT_POLLS: u32 = 100_000;
 #[derive(Debug)]
 pub struct I801Smbus {
     name: String,
+    /// `"SMBus I801 adapter at <pci_name>"` (`i801_probe`); the registry
+    /// key keeps NARF's `smbus-i801-<bdf>` name.
+    adapter_name: String,
+    /// `/sys/devices/` path of the PCI function.
+    parent: Option<String>,
     mmio: MmioRegion,
     bus: AsyncMutex<()>,
     pub(crate) enabled: AtomicBool,
@@ -128,7 +133,9 @@ pub struct I801Smbus {
 impl I801Smbus {
     pub fn new(name: String, mmio: MmioRegion) -> Self {
         Self {
+            adapter_name: name.clone(),
             name,
+            parent: None,
             mmio,
             bus: AsyncMutex::new(()),
             enabled: AtomicBool::new(true),
@@ -325,6 +332,24 @@ impl I2cBus for I801Smbus {
     fn name(&self) -> &str {
         &self.name
     }
+
+    fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    fn sysfs_parent(&self) -> Option<String> {
+        self.parent.clone()
+    }
+}
+
+/// `pci_name` and the root-bus `/sys/devices/` path of a PCI function.
+pub(crate) fn pci_names(addr: narf_bus::PcieAddr) -> (String, String) {
+    let slot = format!(
+        "{:04x}:{:02x}:{:02x}.{}",
+        addr.segment, addr.bus, addr.device, addr.function
+    );
+    let path = format!("pci{:04x}:{:02x}/{slot}", addr.segment, addr.bus);
+    (slot, path)
 }
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
@@ -348,7 +373,15 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         }
         _ => String::from("smbus-i801-unknown"),
     };
-    let driver = Arc::new(I801Smbus::new(name.clone(), mmio));
+    let mut smbus = I801Smbus::new(name.clone(), mmio);
+    if let narf_bus::BusKind::Pcie { addr, .. } = device.kind {
+        let (slot, path) = pci_names(addr);
+        // LINUX-GAP: the IDF variant ("SMBus I801 IDF adapter") is not
+        // probed; NARF binds the main function only.
+        smbus.adapter_name = format!("SMBus I801 adapter at {slot}");
+        smbus.parent = Some(path);
+    }
+    let driver = Arc::new(smbus);
 
     crate::registry::register_unique(driver);
 

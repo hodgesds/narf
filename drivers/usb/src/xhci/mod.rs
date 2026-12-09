@@ -112,6 +112,7 @@ pub mod cmd_ring;
 pub mod dcbaa;
 pub mod enumerate;
 pub mod event_ring;
+pub mod ext_caps;
 pub mod op;
 pub mod probe;
 pub mod scratchpad;
@@ -2467,6 +2468,39 @@ impl Xhci {
         // SAFETY: identity-mapped MMIO; `portsc` checked the port range.
         unsafe { self.mmio.write32(off, write) };
         write & PORTSC_CHG_MASK
+    }
+
+    /// `xhci_set_port_power` (drivers/usb/host/xhci-hub.c): switch root
+    /// port `port`'s power with a neutral PORTSC writeback (no change bit
+    /// cleared, PED / PR / LWS untouched) carrying PP. PP is writable only
+    /// when HCCPARAMS1.PPC is set ([`Self::port_power_switchable`]); on
+    /// other controllers the write leaves the port powered, as on Linux.
+    /// Returns false for a port the controller does not have.
+    pub fn set_port_power(&self, port: u8, on: bool) -> bool {
+        let Some(v) = self.portsc(port) else {
+            return false;
+        };
+        let neutral = op::PortStatus::clear_changes_value(v, 0) & !op::PORTSC_LWS;
+        let write = if on {
+            neutral | PORTSC_PP
+        } else {
+            neutral & !PORTSC_PP
+        };
+        let off = self.op_off + OP_PORTSC_BASE + ((port as u64 - 1) * PORT_REGS_STRIDE);
+        // SAFETY: identity-mapped MMIO; `portsc` checked the port range.
+        unsafe { self.mmio.write32(off, write) };
+        if on {
+            // Flush the posted write, as xhci_set_port_power reads back.
+            let _ = self.portsc(port);
+        }
+        true
+    }
+
+    /// HCCPARAMS1.PPC (`HCC_PPC`): the root ports' power is switchable
+    /// (`xhci_common_hub_descriptor` reports `HUB_CHAR_INDV_PORT_LPSM`).
+    pub fn port_power_switchable(&self) -> bool {
+        // SAFETY: identity-mapped MMIO; a read-only capability register.
+        unsafe { self.mmio.read32(CAP_HCCPARAMS1) & (1 << 3) != 0 }
     }
 
     /// `true` if the port currently has a connected device (PORTSC.CCS).
@@ -6361,6 +6395,19 @@ impl Xhci {
 
     /// The kind of endpoint `dci` of `slot_id` in its current generation,
     /// or `None` when that endpoint is not configured on the controller.
+    /// Every endpoint context (DCI 2..=31) the controller has configured
+    /// for `slot_id` at `generation`.
+    pub fn configured_dcis(&self, slot_id: u8, generation: u64) -> Vec<u8> {
+        let devices = self.devices.lock();
+        let Some(device) = devices.get(usize::from(slot_id)).and_then(Option::as_ref) else {
+            return Vec::new();
+        };
+        if device.generation != generation {
+            return Vec::new();
+        }
+        device.eps.iter().flatten().map(|ep| ep.dci).collect()
+    }
+
     pub fn endpoint_kind(&self, slot_id: u8, generation: u64, dci: u8) -> Option<EndpointKind> {
         let devices = self.devices.lock();
         let device = devices.get(usize::from(slot_id))?.as_ref()?;
@@ -7291,6 +7338,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             xhci_resume_handler,
         );
     }
+    // xhci_ext_cap_init: devices behind vendor extended capabilities.
+    ext_caps::ext_cap_init(&device, &controller);
     if let Some(hook) = hook {
         hook(controller);
     }

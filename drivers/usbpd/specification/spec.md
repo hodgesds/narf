@@ -86,7 +86,9 @@ exists to avoid competing with firmware for the same controller.
   SOP'' for an active near plug reporting SOP'' support, with terminal states
   Done / NotPresent / Failed / Unsupported. Ports are registered in
   `CABLE_DISCOVERY_PORTS`; `cable_identity()` exposes the decoded
-  `CableIdentity` (near plug plus far plug when obtained) and detach clears
+  `CableIdentity` (near plug plus far plug when obtained; each plug keeps
+  the ACK's VDOs — ID Header, Cert Stat, Product, cable VDOs, the cable VDO
+  read from the fourth object — and its PD revision) and detach clears
   it. Terminal outcomes are also reported to the EPR entry hook
   (`SourcePort::set_cable_epr_capability`): Done reports the near plug's
   EPR capability, NotPresent / Failed / Unsupported report not-capable,
@@ -94,6 +96,52 @@ exists to avoid competing with firmware for the same controller.
   post-contract discovery tasks never race on the single TCPC RX FIFO.
   TCPCs with no SOP* transmit path (e.g. firmware-mediated TPS65987) settle
   as Unsupported.
+- USB role switches (`usb_role`): a UCSI connector's firmware node is the
+  PPM's ACPI child by index or `reg` (`ucsi_find_fwnode`) and its data
+  capability comes from GET_CONNECTOR_CAPABILITY; the connector sets the
+  role switch that node references as `ucsi_register_port` (no USB data →
+  none) and `ucsi_partner_change` do on a connect or partner-type change —
+  UFP partners host, DFP partners device, cables and detach none, the class
+  data role following. An unavailable PPM changes nothing. TCPM attach,
+  detach and DR-swap outcomes set the role as `tcpm_set_roles` does for a
+  DRD port; TCPC connectors are DRD with a `dr_set` that requests a DR_Swap
+  (`-EAGAIN` before a contract; the swap is requested, not awaited). The
+  sink-attach data role is the sink engine's DFP state. The UCSI task
+  (`publish`) and the TCPM task (`sync_typec_connector`) await the switch,
+  whose provider may sleep; the `typec-usb-role-class` initcall installs
+  the executor's `spawn` as the role-switch class's work spawner.
+- Type-C switches and muxes (`ucsi_mux`): a UCSI connector drives the
+  orientation switch and mode mux its firmware node references in
+  `ucsi.c`'s order — at registration with a partner, orientation then USB
+  role; on connect, the partner's mode (`TYPEC_STATE_USB` with USB data,
+  the audio / debug accessory modes) then the role then the orientation; on
+  a partner-type change, mode then role; on disconnect, role none,
+  orientation none (UCSI 2.0+ only: 1.x reports none) and the safe state.
+  Alternate-mode mux states are not sent from UCSI: that needs the partner's
+  alternate modes and Linux's Type-C altmode bus with UCSI's DP / TBT VDM
+  emulation, which NARF does not have. The switch and mux calls are awaited
+  like the role switch: the provider may sleep (the Intel PMC mux waits for
+  the PMC IPC).
+- `fwnode_acpi::install` serves ACPI firmware nodes to
+  `narf_drivers_extcon::fwnode`: `_DSD` device properties, child `Device`
+  objects, references to devices, `_STA` availability; `_DSD` data subnodes
+  (and so ACPI graphs) are not parsed. The `typec-usb-role-class` initcall
+  installs it and creates `/sys/class/typec`, `/sys/class/usb_role` and
+  `/sys/class/typec_mux` ahead of the port drivers.
+- Type-C class devices (`typec_devices`): a UCSI connector registers its
+  port with the `TypecCapability` `ucsi_register_port` builds from
+  GET_CAPABILITY and GET_CONNECTOR_CAPABILITY, then follows each published
+  state as `ucsi_handle_connector_change` does: partner on connect
+  (accessory from the partner type, PD from the power mode, the UCSI 2.1
+  partner PD revision), cable from GET_CABLE_PROPERTY with its SOP' plug
+  when the PPM reports cable and alternate-mode details, SOP and SOP'
+  alternate-mode counts, power operation mode; disconnect removes cable
+  then partner, an unavailable PPM changes nothing. A TCPC port registers
+  with `tcpm_register_port`'s capability (DRP/DRD, Type-C 1.2, PD 3.0,
+  orientation aware) and its `dr_set`; attach registers the partner
+  (accessory from CC), the power operation mode follows Rp and the
+  contract, VCONN follows the engine that owns the attach, an identified
+  SOP' cable registers with its plug, and detach removes cable and partner.
 
 ## 4. Invariants
 

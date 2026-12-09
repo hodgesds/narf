@@ -138,6 +138,13 @@ fn smoke_drm_debugfs_device_dir_follows_the_registry() -> TestResult {
     {
         return finish(TestResult::Fail("name before a master"));
     }
+    // `drm_gem_name_info` with no flink names: the header alone.
+    match dri.lookup_dir(&u).and_then(|d| d.lookup("gem_names")) {
+        Some(file)
+            if file.stat().mode.perms == 0o444
+                && read_text(&file).as_deref() == Ok(super::GEM_NAMES_HEADER) => {}
+        _ => return finish(TestResult::Fail("gem_names")),
+    }
     if let Some(state) = crate::drm_registry::mode_state(card) {
         let mut kms = state.lock();
         kms.master_open(0x7e57_0001);

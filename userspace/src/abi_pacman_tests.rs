@@ -1122,3 +1122,60 @@ fn smoke_pacman_mount_sources() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/pacman/mounts", smoke_pacman_mount_sources);
+
+/// `set_device_specific_options`: a btrfs mount whose members are all
+/// non-rotational shows `ssd` in `/proc/self/mounts` unless it asked for
+/// `nossd`; once the disk's `queue/rotational` knob says it rotates, only an
+/// explicit `ssd` does.
+fn smoke_pacman_btrfs_ssd_follows_rotational() -> TestResult {
+    use narf_block::knobs::Feature;
+    const DISK: &str = "pacmanvd1p2";
+    const TARGET: &str = "/pacman-mnt-ssd";
+    with_setup(|| {
+        let image = crate::abi_fault_write_tests::btrfs_decode_sparse(DEFAULT_SUBVOL_FIXTURE);
+        narf_block::register_block_device(
+            DISK,
+            Arc::new(ImageDevice {
+                data: narf_lib::sync::IrqSafeSpinLock::new(image),
+            }),
+        );
+        let outcome = (|| {
+            const MS_RDONLY: u64 = 1;
+            let device = alloc::format!("/dev/{DISK}");
+            let options = |data: &str| -> Result<Vec<String>, &'static str> {
+                if mount(Some(&device), TARGET, "btrfs", MS_RDONLY, data) != 0 {
+                    return Err("mount -t btrfs /dev/<disk> failed");
+                }
+                let rows = mount_rows(TARGET);
+                umount(TARGET);
+                let (row, _) = rows?;
+                let options = row.split(' ').nth(3).ok_or("a mounts row has no options")?;
+                Ok(options.split(',').map(String::from).collect())
+            };
+            let has = |options: &[String], want: &str| options.iter().any(|o| o == want);
+            let knobs = narf_block::knobs::knobs_of(DISK).ok_or("the disk has no queue knobs")?;
+            knobs.set_feature(Feature::Rotational, false);
+            if !has(&options("")?, "ssd") {
+                return Err("a btrfs mount on a non-rotational disk must show ssd");
+            }
+            let shown = options("nossd")?;
+            if has(&shown, "ssd") || !has(&shown, "nossd") {
+                return Err("nossd must override the device-derived ssd");
+            }
+            knobs.set_feature(Feature::Rotational, true);
+            if has(&options("")?, "ssd") {
+                return Err("a btrfs mount on a rotating disk must not show ssd");
+            }
+            if !has(&options("ssd")?, "ssd") {
+                return Err("an explicit ssd must stay on a rotating disk");
+            }
+            Ok(())
+        })();
+        narf_block::unregister_block_device(DISK);
+        outcome
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pacman/mounts",
+    smoke_pacman_btrfs_ssd_follows_rotational
+);

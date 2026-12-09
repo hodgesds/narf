@@ -1365,6 +1365,7 @@ dependencies = [
 name = "narf-drivers-extcon"
 version = "7.0.0"
 dependencies = [
+ "narf-block",
  "narf-capabilities",
  "narf-filesystem",
  "narf-kernel-test",
@@ -1596,6 +1597,7 @@ dependencies = [
 name = "narf-drivers-gpu"
 version = "7.0.0"
 dependencies = [
+ "async-trait",
  "narf-acpi",
  "narf-arch",
  "narf-block",
@@ -1606,6 +1608,7 @@ dependencies = [
  "narf-driver-runtime",
  "narf-drivers",
  "narf-drivers-backlight",
+ "narf-drivers-i2c",
  "narf-drivers-sound",
  "narf-drivers-usbpd",
  "narf-drivers-virtio",
@@ -1667,9 +1670,11 @@ dependencies = [
  "narf-acpi",
  "narf-aml",
  "narf-arch",
+ "narf-block",
  "narf-bus",
  "narf-capabilities",
  "narf-console",
+ "narf-filesystem",
  "narf-firmware-smbios",
  "narf-init",
  "narf-interrupts",
@@ -2276,6 +2281,7 @@ dependencies = [
  "narf-console",
  "narf-crypto",
  "narf-drivers",
+ "narf-drivers-extcon",
  "narf-drivers-platform-thinkpad-led",
  "narf-drivers-tpm",
  "narf-filesystem",
@@ -2293,6 +2299,7 @@ dependencies = [
  "narf-scheduler",
  "narf-time",
  "narf-tpm",
+ "zeroize",
 ]
 
 [[package]]
@@ -2678,6 +2685,7 @@ dependencies = [
  "narf-crypto",
  "narf-ctap2",
  "narf-drivers",
+ "narf-drivers-extcon",
  "narf-drivers-fingerprint",
  "narf-drivers-leds",
  "narf-drivers-sound",
@@ -2820,6 +2828,7 @@ dependencies = [
  "narf-drivers-wireless-rtl",
  "narf-drivers-wireless-rtl-usb",
  "narf-drivers-wireless-rtw",
+ "narf-filesystem",
  "narf-firmware",
  "narf-firmware-fdt",
  "narf-firmware-smbios",

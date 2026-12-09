@@ -2972,7 +2972,7 @@ fn smoke_sysfs_pci_registry_projection_is_complete() -> TestResult {
         // The fixture's config windows are unmapped (`cfg_phys = 0`),
         // so every BAR reads as unprogrammed: seven all-zero lines,
         // never a BAR fabricated from an unmapped read.
-        let zero_resource = "0x0000000000000000 0x0000000000000000 0x00000000\n".repeat(7);
+        let zero_resource = "0x0000000000000000 0x0000000000000000 0x0000000000000000\n".repeat(7);
         for (host, slot, vendor, device, class, modalias) in [
             (
                 "pci0000:02",

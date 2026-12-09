@@ -70,9 +70,11 @@ fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, ()> {
 }
 
 /// Read(2)-path readahead (#743): after a successful regular-file
-/// read, let the open file description's sequential-pattern state
-/// decide whether to populate the shared page cache ahead of the
-/// stream, through #735's [`crate::mapped_file::populate_file_cache`].
+/// read, let the open file description's on-demand read-ahead state
+/// (Linux `file_ra_state`, [`crate::fd::readahead`]) decide what to
+/// populate in the shared page cache ahead of the stream, through #735's
+/// [`crate::mapped_file::populate_file_cache`]. The window is sized from
+/// the backing disk's `read_ahead_kb`.
 ///
 /// This is populate-ahead only: the bytes the caller just received
 /// came through the ordinary authoritative `FileOps::read` path, and
@@ -84,12 +86,12 @@ fn try_zeroed_staging(len: usize) -> Result<alloc::vec::Vec<u8>, ()> {
 ///
 /// Exclusions mirror the cache's own retention rules: streams and
 /// non-regular files have no page-cache stream to feed; an `O_DIRECT`
-/// description bypasses the cache by contract (and forgets any
-/// pattern it had, since its reads say nothing about cached access);
-/// files that cannot retain idle cache pages — no cache generation,
-/// or a direct `mmap_fault` provider whose pages never consult this
-/// cache — are no-ops inside `populate_file_cache`, so the pattern is
-/// not even tracked for them.
+/// description bypasses the cache by contract and leaves its read-ahead
+/// state alone (Linux's direct path never touches `f_ra`); files that
+/// cannot retain idle cache pages — no cache generation, or a direct
+/// `mmap_fault` provider whose pages never consult this cache — are
+/// no-ops inside `populate_file_cache`, so the state is not even
+/// tracked for them.
 pub(super) fn note_read_for_readahead(
     endpoint: &super::CopyFdEndpoint,
     start: u64,
@@ -99,7 +101,7 @@ pub(super) fn note_read_for_readahead(
         return;
     }
     if endpoint.status_flags & crate::fd::O_DIRECT != 0 {
-        endpoint.description.reset_readahead();
+        // Direct I/O bypasses the page cache and leaves `f_ra` alone.
         return;
     }
     if endpoint.ops.stat().mode.file_type != narf_filesystem::FileType::File {
@@ -114,10 +116,43 @@ pub(super) fn note_read_for_readahead(
     if pinned.supports_mmap_fault() || pinned.mmap_cache_generation().is_none() {
         return;
     }
-    let Some((offset, len)) = endpoint.description.note_readahead_read(start, read as u64) else {
+    init_file_readahead(&endpoint.description, narf_filesystem::FileType::File);
+    for (offset, len) in endpoint.description.note_readahead_read(start, read as u64) {
+        crate::mapped_file::populate_file_cache(&pinned, offset, len);
+    }
+}
+
+/// `file_ra_state_init` on first use: the read-ahead limits of the disk
+/// the file lives on (its mount's device, `/sys/block/<disk>/queue/
+/// read_ahead_kb`) — or, for a block device node, of that disk itself
+/// (the bdev inode's mapping) — and `bdi_init`'s defaults for a file on no
+/// disk.
+pub(super) fn init_file_readahead(
+    description: &crate::fd::OpenFileDescription,
+    file_type: narf_filesystem::FileType,
+) {
+    use crate::fd::readahead::Bdi;
+    if !description.readahead_needs_device() {
         return;
-    };
-    crate::mapped_file::populate_file_cache(&pinned, offset, len);
+    }
+    let bdi = description
+        .name()
+        .and_then(|name| {
+            if file_type == narf_filesystem::FileType::Block {
+                Some(alloc::string::String::from(&*name.path))
+            } else {
+                current_mount_devname_at(&name.path)
+            }
+        })
+        .and_then(|dev| {
+            let disk = dev.strip_prefix("/dev/").unwrap_or(&dev);
+            narf_block::knobs::ra_pages_of(disk)
+        })
+        .map_or(Bdi::DEFAULT, |(ra_pages, io_pages)| Bdi {
+            ra_pages,
+            io_pages,
+        });
+    description.init_readahead(bdi);
 }
 
 /// Pipe/FIFO reads must not dequeue bytes before the guarded user copy. A

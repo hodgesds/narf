@@ -6707,8 +6707,83 @@ pub fn register_pci_driver() {
     // the default dispatcher and tears the controller down.
     for (name, _, _) in exact.iter().copied() {
         narf_bus::register_pci_remove(name, remove);
+        narf_bus::pci_reset::register_reset_hooks(name, reset_prepare, reset_done);
     }
     narf_bus::register_pci_remove("nvme-class", remove);
+    // `nvme_err_handler.reset_prepare` / `reset_done`: a function reset
+    // (sysfs `reset`) quiesces and rebuilds the controller around it.
+    narf_bus::pci_reset::register_reset_hooks("nvme-class", reset_prepare, reset_done);
+}
+
+/// Controllers [`reset_prepare`] stopped, which [`reset_done`] rebuilds
+/// (one already suspended by system PM stays to PM).
+static RESET_PREPARED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+
+/// `pci_error_handlers::reset_prepare` (Linux `nvme_reset_prepare` →
+/// `nvme_disable_prepare_reset(dev, false)` + `nvme_sync_queues`): stop
+/// the controller and tear its queues down before the function reset.
+// LINUX-GAP: Linux disables the controller without a shutdown
+// notification and cancels the requests in flight. NARF reuses the PM
+// suspend quiesce — wait (bounded) for the request in flight, Flush,
+// CC.SHN, queues torn down — and refuses the reset (`-EBUSY`) when I/O
+// does not drain, rather than reset under live DMA.
+fn reset_prepare(
+    device: narf_bus::BusDevice,
+    cap: &Cap<BusDeviceCap, Write>,
+) -> Result<(), narf_bus::PciOpError> {
+    let narf_bus::BusAddr::Pcie(addr) = device.addr else {
+        return Ok(());
+    };
+    let Some(instance) = instance_of(addr) else {
+        return Ok(());
+    };
+    let Some(slot) = slot_of(instance) else {
+        return Ok(());
+    };
+    let name = ns::controller_name(instance);
+    let mut wait = pm_drain_wait(&name);
+    match suspend_slot(slot, cap, SHUTDOWN_DRAIN_TIMEOUT_MS, &mut wait) {
+        SlotSuspend::Suspended(_) => {
+            RESET_PREPARED.lock().push(instance);
+            Ok(())
+        }
+        SlotSuspend::AlreadySuspended | SlotSuspend::NotReady => Ok(()),
+        SlotSuspend::Busy => Err(narf_bus::PciOpError::Busy),
+        SlotSuspend::Failed => Err(narf_bus::PciOpError::Io),
+    }
+}
+
+/// `pci_error_handlers::reset_done` (Linux `nvme_reset_done` →
+/// `nvme_reset_ctrl_sync`): the full re-init — controller reset, admin
+/// and I/O queues, identity re-check against the controller as it was —
+/// for a controller [`reset_prepare`] stopped.
+fn reset_done(device: narf_bus::BusDevice, cap: &Cap<BusDeviceCap, Write>) {
+    use core::fmt::Write as _;
+    let narf_bus::BusAddr::Pcie(addr) = device.addr else {
+        return;
+    };
+    let Some(instance) = instance_of(addr) else {
+        return;
+    };
+    let prepared = {
+        let mut g = RESET_PREPARED.lock();
+        let pos = g.iter().position(|&i| i == instance);
+        pos.map(|p| g.remove(p)).is_some()
+    };
+    let Some(slot) = slot_of(instance).filter(|_| prepared) else {
+        return;
+    };
+    let name = ns::controller_name(instance);
+    let mut wait = pm_drain_wait(&name);
+    if !matches!(
+        resume_slot(slot, cap, SHUTDOWN_DRAIN_TIMEOUT_MS, &mut wait),
+        SlotResume::Resumed | SlotResume::NotSuspended
+    ) {
+        let _ = writeln!(
+            narf_console::Writer,
+            "nvme: {name}: re-init after the function reset failed; the controller stays down"
+        );
+    }
 }
 
 /// Bus detach hook (registered for every NVMe match in

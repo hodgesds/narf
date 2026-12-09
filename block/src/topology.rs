@@ -40,6 +40,11 @@ pub struct BlockTopology {
     /// The medium rotates (`BLK_FEAT_ROTATIONAL`): an ATA disk whose
     /// IDENTIFY word 217 is not 1, a virtio disk (whose host never says).
     pub rotational: bool,
+    /// Completion timing feeds the entropy pool by default
+    /// (`BLK_FEAT_ADD_RANDOM`): Linux `sd` sets it for a rotating disk
+    /// (`sd_read_block_characteristics`); NVMe and virtio-blk never do.
+    /// The queue's `add_random` knob starts from it.
+    pub add_random: bool,
     /// Largest single discard the device accepts, in 512-byte sectors
     /// (`max_hw_discard_sectors`). 0 = not reported; meaningful only
     /// when the device's `supports_trim()` is true.

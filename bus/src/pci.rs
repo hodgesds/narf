@@ -170,8 +170,19 @@ pub fn set_command(
             Ok(set_command_current(self.0, self.1))
         }
     }
-    cap.invoke(SetCommand(device, bits))
-        .map_err(PciError::from)?
+    let result = cap
+        .invoke(SetCommand(device, bits))
+        .map_err(PciError::from)?;
+    if result.is_ok() && bits & (cmd::IO_SPACE | cmd::MEM_SPACE) != 0 {
+        crate::pci_enable::driver_enabled(device);
+    }
+    result
+}
+
+/// [`set_command`] for the bus's own `pci_enable_device` path
+/// (`crate::pci_enable`), which keeps its own enable count.
+pub(crate) fn set_command_uncounted(device: &BusDevice, bits: u16) -> Result<u16, PciError> {
+    set_command_current(device, bits)
 }
 
 fn set_command_current(device: &BusDevice, bits: u16) -> Result<u16, PciError> {

@@ -98,6 +98,7 @@ pub mod devfs_rtc;
 pub(crate) mod devfs_vt;
 pub mod device_mapper;
 pub mod dma_buf;
+pub mod dynamic_debug;
 pub mod efivarfs;
 pub mod fifo;
 pub mod fs_registry;
@@ -122,6 +123,7 @@ pub mod procfs;
 pub mod root_bootlog;
 pub mod root_mount;
 pub mod root_selector;
+pub mod rtc_class;
 pub mod rw_refusal;
 pub mod securityfs;
 pub mod super_magic;
@@ -849,6 +851,13 @@ pub enum FsError {
     /// The backing FS doesn't implement this op (e.g. virtiofs skeleton
     /// pre-Stage-4).
     Unsupported,
+    /// A device or firmware refused an operation it does not support:
+    /// Linux `-EOPNOTSUPP` from a store/show callback (`think-lmi.c`
+    /// without the save/password GUIDs, Dell sysman's "not supported"
+    /// status). Maps to `EOPNOTSUPP` on every path, where
+    /// [`FsError::Unsupported`] is the VFS dispatch signal that a read or
+    /// write reports as `EINVAL`.
+    OperationNotSupported,
     /// Data supplied by userspace was not parseable or out of range.
     /// Maps to POSIX `EINVAL`. Used by sysfs store callbacks.
     InvalidData,
@@ -7955,6 +7964,8 @@ impl FileOps for InitramfsFile {
 
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    dynamic_debug::register_initcalls();
+    debugfs::register_initcalls();
     narf_init::register(Stage::Fs, "devfs-mount", || {
         mount_devfs_default();
         InitResult::Ok

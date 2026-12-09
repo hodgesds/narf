@@ -4903,6 +4903,13 @@ impl PumpCore {
                     }
                 }
             }
+            // §7.7.16: `hci_hardware_error_evt` keeps the code for
+            // debugfs `hardware_error`.
+            code if code == EventCode::HardwareError as u8 => {
+                if let Some(&hw_code) = event.params.first() {
+                    crate::debugfs::note_hardware_error(self.index, hw_code);
+                }
+            }
             _ => {}
         }
     }

@@ -39,12 +39,16 @@ pub mod altmode_usb4;
 pub mod cable_discovery;
 pub mod dp_gpu_bridge;
 pub mod fusb302;
+pub mod fwnode_acpi;
 pub mod i2c_bridge;
 pub mod policy;
 pub mod tcpm;
 pub mod tps65987;
+pub mod typec_devices;
 pub mod ucsi;
 mod ucsi_acpi;
+mod ucsi_mux;
+pub mod usb_role;
 
 mod tests;
 
@@ -85,6 +89,23 @@ pub static PORTS: IrqSafeSpinLock<Vec<PortBinding>> = IrqSafeSpinLock::new(Vec::
 pub fn register_initcalls() {
     use core::fmt::Write as _;
     use narf_init::{InitResult, Stage};
+    // Before the port drivers: connectors find their USB role switch
+    // through ACPI firmware nodes, and /sys/class/extcon, /sys/class/typec
+    // and /sys/class/usb_role exist with or without devices
+    // (extcon_class_init, typec_init, usb_roles_init).
+    narf_init::register(Stage::Late, "typec-usb-role-class", || {
+        fwnode_acpi::install();
+        // The class's own work (a deferred port role applied when its switch
+        // registers) runs as a task: switch providers may sleep.
+        narf_drivers_extcon::usb_role::install_work_spawner(Some(|work| {
+            narf_scheduler::spawn(work);
+        }));
+        narf_drivers_extcon::class::class_init();
+        narf_drivers_extcon::typec_class::typec_init();
+        narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
+        narf_drivers_extcon::typec_mux::sysfs::typec_mux_class_init();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Late, "usbpd-ucsi-acpi", ucsi_acpi::probe);
     narf_init::register(Stage::Late, "usbpd-tcpc-probe", || {
         // A firmware PPM owns the PD controller. Raw I2C probing and a
@@ -186,7 +207,8 @@ fn register_port(bus_name: &str, i2c_addr: u8, tcpc: Arc<dyn Tcpc>) {
     // not compete with firmware for one connector); on this platform the
     // two producers are mutually exclusive anyway, since PNP0CA0 presence
     // makes register_initcalls skip TCPC probing entirely.
-    let typec = publish_tcpc_connector(&label);
+    // TCPC ports are dual-role data with DR_Swap (tcpm_dr_set).
+    let typec = publish_tcpc_connector(&label, Some(usb_role::tcpm_dr_set(port.clone())));
     let alt = Arc::new(altmode_dp::DpAltModePort::new(
         port.clone(),
         dp_gpu_bridge::ConnectorId::from_index(connector_idx),
@@ -198,27 +220,29 @@ fn register_port(bus_name: &str, i2c_addr: u8, tcpc: Arc<dyn Tcpc>) {
         dp_gpu_bridge::ConnectorId::from_index(connector_idx),
     ));
     cable_discovery::register_port(cable.clone());
+    cable_discovery::spawn_discovery_task(cable, label.clone(), typec.clone());
     spawn_tcpm_task(port, label.clone(), typec);
-    cable_discovery::spawn_discovery_task(cable, label.clone());
     altmode_dp::spawn_discovery_task(alt, label);
 }
 
 /// Create and register one TypecConnector for a TCPC binding, through BOTH
-/// the extcon registry and `TYPEC_REGISTRY`.
+/// the extcon registry and `TYPEC_REGISTRY`, with the TCPM port capability
+/// and `dr_set` in place first (`tcpm_register_port` →
+/// `typec_register_port`): registering publishes `/sys/class/typec/port<N>`.
 ///
 /// This is the single publication path: every producer registers through
 /// both registries at creation, exactly once per connector object.
-/// `TYPEC_REGISTRY` has no dedup and the sysfs bridge publishes one
-/// `port<N>` per entry, so a second registration of the same object
-/// would double-publish it.
 ///
 /// Testable seam: exercises publication without spawning tasks.
 pub(crate) fn publish_tcpc_connector(
     label: &str,
+    dr_set: Option<narf_drivers_extcon::typec::DrSetFn>,
 ) -> Arc<narf_drivers_extcon::typec::TypecConnector> {
     // Connector names are boot-lifetime objects.
     let name = alloc::boxed::Box::leak(alloc::format!("typec-{}", label).into_boxed_str());
     let conn = Arc::new(narf_drivers_extcon::typec::TypecConnector::new(name));
+    conn.set_capability(typec_devices::tcpm_port_capability());
+    conn.set_dr_set(dr_set);
     narf_drivers_extcon::class::register(conn.clone());
     narf_drivers_extcon::typec_class::typec_register(conn.clone());
     // The TCPC path owns PD policy and the mux (Linux `tcpm_mux_set`,
@@ -237,13 +261,16 @@ pub(crate) fn publish_tcpc_connector(
 /// (a power-role swap always changes `PortState`, so the state-change
 /// call already covers it).
 ///
-/// Roles come from the attach side. The data role defaults by side
-/// (source → host, sink → device) and is corrected by DR-swap outcomes;
-/// sink-side DR swap does not exist yet (G7). Detach and error recovery
-/// clear roles and entered alt modes; BIST leaves class state untouched.
+/// Roles come from the attach side: the data role is the attached
+/// engine's DFP state (source → host, sink → device until a DR swap
+/// flips it), and the USB role switch behind the connector follows.
+/// Detach and error recovery clear roles and entered alt modes; BIST
+/// leaves class state untouched.
 /// Orientation comes from the live CC snapshot; a failed CC read leaves
 /// the previous orientation in place rather than inventing one.
-pub(crate) fn sync_typec_connector(
+///
+/// Awaits the USB role switch's provider, which may sleep.
+pub(crate) async fn sync_typec_connector(
     conn: &Arc<narf_drivers_extcon::typec::TypecConnector>,
     port: &tcpm::TcpmPort,
 ) {
@@ -261,7 +288,11 @@ pub(crate) fn sync_typec_connector(
         }
         tcpm::PortState::AttachedSnk => {
             conn.set_power_role(PowerRole::Sink);
-            conn.set_data_role(DataRole::Device);
+            conn.set_data_role(if port.sink().is_dfp() {
+                DataRole::Host
+            } else {
+                DataRole::Device
+            });
             if let Ok(cc) = port.tcpc().cc_status() {
                 conn.update_cc(cc);
             }
@@ -279,6 +310,10 @@ pub(crate) fn sync_typec_connector(
         }
         tcpm::PortState::Bist => {}
     }
+    // Partner, cable, power operation mode and VCONN role.
+    typec_devices::tcpm_sync_class(conn, port);
+    // tcpm_set_roles / tcpm_reset_port → tcpm_mux_set's USB role.
+    usb_role::tcpm_sync_usb_role(conn, port).await;
 }
 
 /// Spawn an async task that drives one TCPM port to a Ready contract
@@ -326,7 +361,7 @@ fn spawn_tcpm_task(
             if port.state() != last_logged_state {
                 last_logged_state = port.state();
                 // #1211: mirror the new attach/role state into the class.
-                sync_typec_connector(&typec, &port);
+                sync_typec_connector(&typec, &port).await;
                 let _ = writeln!(
                     narf_console::Writer,
                     "  tcpm: {} → {:?}",
@@ -342,6 +377,12 @@ fn spawn_tcpm_task(
             }
             match outcome {
                 PortStepOutcome::SinkReady(c) | PortStepOutcome::SourceReady(c) => {
+                    // A live contract (SNK_READY / SRC_READY): PD power
+                    // operation mode, and the partner is PD capable — also
+                    // after a PR_Swap renegotiates without a state change
+                    // here. Roles are unchanged; with a live contract this
+                    // touches no TCPC register.
+                    typec_devices::tcpm_sync_class(&typec, &port);
                     if !announced {
                         let _ = writeln!(
                             narf_console::Writer,
@@ -384,10 +425,11 @@ fn spawn_tcpm_task(
                     );
                     // PortState does not change on a DR swap, so the
                     // state-change branch above does not fire: sync here.
-                    sync_typec_connector(&typec, &port);
+                    sync_typec_connector(&typec, &port).await;
                     narf_scheduler::yield_now().await;
                 }
                 PortStepOutcome::VconnSwapped { now_supplying } => {
+                    typec_devices::tcpm_sync_class(&typec, &port);
                     let _ = writeln!(
                         narf_console::Writer,
                         "  tcpm: {} VConn swapped → {}",

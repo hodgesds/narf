@@ -24,6 +24,10 @@
 //! Devices and root hubs are also linked from `/sys/bus/usb/devices`
 //! and `/sys/dev/char/189:M` (usbfs's `usb_device` major). Interfaces
 //! appear in `/sys/bus/usb/devices` only.
+//!
+//! [`crate::usb_intf`] adds the endpoint devices, the driver links and
+//! the rest of each interface's attributes, [`crate::usb_port`] the port
+//! devices of every hub.
 
 use alloc::format;
 use alloc::string::String;
@@ -135,7 +139,7 @@ pub fn controller_path(xhci: &Xhci) -> String {
 static PUBLISHED: IrqSafeSpinLock<Vec<(u8, u8, String)>> = IrqSafeSpinLock::new(Vec::new());
 
 /// The kobject at `path` below `/sys`, if it exists.
-fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {
+pub(crate) fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = k.get_child(part)?;
@@ -144,7 +148,7 @@ fn kobj_lookup(path: &str) -> Option<Arc<Kobject>> {
 }
 
 /// The kobject at `path` below `/sys`, created as needed.
-fn kobj_at(path: &str) -> Arc<Kobject> {
+pub(crate) fn kobj_at(path: &str) -> Arc<Kobject> {
     let mut k = get_root();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         k = get_or_create_child(&k, part);
@@ -153,11 +157,12 @@ fn kobj_at(path: &str) -> Arc<Kobject> {
 }
 
 /// `../` repeated once per component of `path`, to reach `/sys`.
-fn up_to_root(path: &str) -> String {
+pub(crate) fn up_to_root(path: &str) -> String {
     "../".repeat(path.split('/').filter(|p| !p.is_empty()).count())
 }
 
-fn link_into(dir: &str, name: &str, target_path: &str) {
+/// A symlink `dir/name` to `target_path` (both below `/sys`).
+pub(crate) fn link_into(dir: &str, name: &str, target_path: &str) {
     let d = kobj_at(dir);
     d.add_symlink(
         String::from(name),
@@ -226,7 +231,31 @@ pub fn publish_root_hub_at(controller_path: &str, slot: &str, hub: &RootHub) {
         String::from(if hub.usb3 { "03\n" } else { "01\n" }),
     );
     static_attr(&k, "bNumConfigurations", String::from("1\n"));
-    static_attr(&k, "bConfigurationValue", String::from("1\n"));
+    // The active configuration's fields read nothing while the root hub
+    // is unconfigured (its `authorized` written 0).
+    let busnum = hub.busnum;
+    let rh_config = move || {
+        crate::usb_intf::root_hub(busnum)
+            .and_then(|(r, _)| r.active_config().map(|c| (c[4], c[6], c[8])))
+    };
+    kobject_add_attr(&k, "bConfigurationValue", move || {
+        rh_config().map(|_| String::from("1\n")).unwrap_or_default()
+    });
+    kobject_add_attr(&k, "bNumInterfaces", move || {
+        rh_config()
+            .map(|(n, _, _)| format!("{n:2}\n"))
+            .unwrap_or_default()
+    });
+    // A root hub draws no bus power (bMaxPower 0), in 8 mA units on
+    // USB 3.
+    let unit = if hub.usb3 { 8 } else { 2 };
+    kobject_add_attr(&k, "bMaxPower", move || {
+        rh_config()
+            .map(|(_, _, p)| format!("{}mA\n", u32::from(p) * unit))
+            .unwrap_or_default()
+    });
+    // The root hub's configuration has no string (iConfiguration 0).
+    kobject_add_attr(&k, "configuration", String::new);
     static_attr(&k, "speed", format!("{speed}\n"));
     static_attr(&k, "version", format!("{}\n", version_text(bcd_usb)));
     static_attr(&k, "maxchild", format!("{}\n", hub.ports));
@@ -265,6 +294,7 @@ pub fn publish_root_hub_at(controller_path: &str, slot: &str, hub: &RootHub) {
         &path,
     );
     kobject_emit_uevent(&k, UeventAction::Add);
+    crate::usb_intf::publish_root_hub(&k, &path, hub);
 }
 
 fn copy_from(src: &[u8], off: usize, buf: &mut [u8]) -> usize {
@@ -331,6 +361,16 @@ pub fn publish_device_at(controller_path: &str, dev: &Arc<UsbDev>) {
     }
     {
         let dev = dev.clone();
+        // configuration_show: the active configuration's string.
+        kobject_add_attr(&k, "configuration", move || {
+            dev.active_config()
+                .and_then(|c| dev.string(c[6]))
+                .map(|s| format!("{s}\n"))
+                .unwrap_or_default()
+        });
+    }
+    {
+        let dev = dev.clone();
         kobject_add_attr(&k, "bNumInterfaces", move || {
             dev.active_config()
                 .map(|c| format!("{:2}\n", c[4]))
@@ -384,45 +424,79 @@ pub fn publish_device_at(controller_path: &str, dev: &Arc<UsbDev>) {
         &path,
     );
     kobject_emit_uevent(&k, UeventAction::Add);
+    crate::usb_intf::publish_device(&k, &path, &dev.name(), dev);
+    crate::usb_port::child_added(dev, &path);
 }
 
 /// Publish the interfaces of the device's active configuration
 /// (`usb_set_configuration` → `device_add` per interface).
 pub fn publish_interfaces(dev: &Arc<UsbDev>) {
+    let Some(dev_path) = published_path(dev.controller, dev.slot) else {
+        return;
+    };
+    publish_interfaces_at(dev, &dev_path);
+}
+
+/// [`publish_interfaces`] for a device published at `dev_path` (a root
+/// hub's interface hangs below `usbN`, which [`PUBLISHED`] does not list).
+pub fn publish_interfaces_at(dev: &Arc<UsbDev>, dev_path: &str) {
     let config = dev.config_value();
     if config == 0 {
         return;
     }
-    let Some(dev_path) = published_path(dev.controller, dev.slot) else {
-        return;
-    };
     for iface in dev.interfaces() {
-        let name = format!("{}:{}.{}", dev.name(), config, iface.number);
+        let number = iface.number;
+        let name = format!("{}:{}.{}", dev.name(), config, number);
         let path = format!("{dev_path}/{name}");
         let k = kobj_at(&path);
         if k.attr_show("bInterfaceNumber").is_some() {
             continue;
         }
-        static_attr(&k, "bInterfaceNumber", format!("{:02x}\n", iface.number));
-        static_attr(&k, "bAlternateSetting", String::from(" 0\n"));
-        static_attr(
+        static_attr(&k, "bInterfaceNumber", format!("{number:02x}\n"));
+        // The current setting's fields (`intf->cur_altsetting`).
+        let field = |dev: &Arc<UsbDev>, f: fn(&crate::usbdev::Interface) -> String| {
+            let dev = dev.clone();
+            move || {
+                crate::usb_intf::current_setting(&dev, number)
+                    .map(|i| f(&i))
+                    .unwrap_or_default()
+            }
+        };
+        {
+            let dev = dev.clone();
+            kobject_add_attr(&k, "bAlternateSetting", move || {
+                format!("{:2}\n", dev.alt_setting(number))
+            });
+        }
+        kobject_add_attr(
             &k,
             "bNumEndpoints",
-            format!("{:02x}\n", iface.num_endpoints),
+            field(dev, |i| format!("{:02x}\n", i.num_endpoints)),
         );
-        static_attr(&k, "bInterfaceClass", format!("{:02x}\n", iface.class));
-        static_attr(
+        kobject_add_attr(
+            &k,
+            "bInterfaceClass",
+            field(dev, |i| format!("{:02x}\n", i.class)),
+        );
+        kobject_add_attr(
             &k,
             "bInterfaceSubClass",
-            format!("{:02x}\n", iface.subclass),
+            field(dev, |i| format!("{:02x}\n", i.subclass)),
         );
-        static_attr(
+        kobject_add_attr(
             &k,
             "bInterfaceProtocol",
-            format!("{:02x}\n", iface.protocol),
+            field(dev, |i| format!("{:02x}\n", i.protocol)),
         );
+        {
+            let dev = dev.clone();
+            kobject_add_attr(&k, "modalias", move || {
+                crate::usb_intf::current_setting(&dev, number)
+                    .map(|i| format!("{}\n", interface_modalias(&dev, &i)))
+                    .unwrap_or_default()
+            });
+        }
         let modalias = interface_modalias(dev, &iface);
-        static_attr(&k, "modalias", format!("{modalias}\n"));
         k.add_symlink(
             String::from("subsystem"),
             format!("{}bus/usb", up_to_root(&path)),
@@ -444,6 +518,7 @@ pub fn publish_interfaces(dev: &Arc<UsbDev>) {
                 modalias
             ),
         );
+        crate::usb_intf::publish_interface(dev, &k, &path, &name, number);
         link_into("bus/usb/devices", &name, &path);
         kobject_emit_uevent(&k, UeventAction::Add);
     }
@@ -463,16 +538,11 @@ pub fn unpublish_device(dev: &UsbDev) {
         g.remove(i).2
     };
     crate::usb_sysfs_ext::unpublish_device(dev);
+    crate::usb_intf::unpublish_device(dev, &dev.name());
+    crate::usb_port::child_removed(dev);
     let Some(k) = kobj_lookup(&path) else {
         return;
     };
-    for iface in dev.interfaces() {
-        let name = format!("{}:{}.{}", dev.name(), dev.config_value(), iface.number);
-        if let Some(ik) = k.get_child(&name) {
-            kobject_emit_uevent(&ik, UeventAction::Remove);
-        }
-        kobj_at("bus/usb/devices").remove_symlink(&name);
-    }
     kobject_emit_uevent(&k, UeventAction::Remove);
     kobj_at("bus/usb/devices").remove_symlink(&dev.name());
     kobj_at("dev/char").remove_symlink(&format!(
@@ -502,4 +572,6 @@ pub fn publish_all_root_hubs() -> usize {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     PUBLISHED.lock().clear();
+    crate::usb_intf::__reset_for_test();
+    crate::usb_port::__reset_for_test();
 }

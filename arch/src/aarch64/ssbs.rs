@@ -87,3 +87,40 @@ pub unsafe fn is_enabled() -> bool {
     compiler_fence(Ordering::SeqCst);
     raw & 1 == 0
 }
+
+/// `SCTLR_ELx_DSSBS`: the PSTATE.SSBS value every exception taken to EL1
+/// starts with.
+const SCTLR_DSSBS: u64 = 1 << 44;
+
+/// Make exception entry to EL1 start with the mitigation on (`protect`,
+/// DSSBS=0) or off (DSSBS=1). Without this, clearing PSTATE.SSBS covers
+/// only the code running until the next exception: entry reloads SSBS
+/// from DSSBS. Linux `spectre_v4_enable_hw_mitigation` clears DSSBS
+/// together with PSTATE.SSBS.
+///
+/// # Safety
+/// EL1; SSBS implemented (`caps() >= 1`, else DSSBS is RES0).
+pub unsafe fn set_entry_default(protect: bool) {
+    // SAFETY: caller-asserted EL1; only DSSBS changes.
+    unsafe {
+        let sctlr = crate::aarch64::sysreg::read_sctlr_el1();
+        let next = if protect {
+            sctlr & !SCTLR_DSSBS
+        } else {
+            sctlr | SCTLR_DSSBS
+        };
+        crate::aarch64::sysreg::write_sctlr_el1(next);
+        asm!("isb", options(nostack, preserves_flags));
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Whether exception entry to EL1 starts with the mitigation on
+/// (SCTLR_EL1.DSSBS clear).
+///
+/// # Safety
+/// EL1.
+pub unsafe fn entry_default_protected() -> bool {
+    // SAFETY: caller-asserted EL1.
+    unsafe { crate::aarch64::sysreg::read_sctlr_el1() & SCTLR_DSSBS == 0 }
+}

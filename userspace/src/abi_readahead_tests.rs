@@ -606,12 +606,17 @@ kernel_test_in!(
 // ── Read(2)-path readahead (#743) ──────────────────────────────────
 //
 // The tests above advise population explicitly (`readahead(2)`,
-// `MADV_WILLNEED`). These prove the implicit path: an ordinary
-// sequential `read(2)` stream populates ahead of itself through the
-// per-open-description pattern state, with the same counting device
-// as the witness. Sector arithmetic throughout: one page is 8 data
-// sectors in this fixture; the initial window is 128 KiB = 32 pages
-// = 256 sectors; the window doubles after each populated window.
+// `MADV_WILLNEED`). These prove the implicit path: an ordinary `read(2)`
+// stream populates ahead of itself through the open description's
+// on-demand read-ahead state (Linux `file_ra_state`, mm/readahead.c), with
+// the same counting device as the witness. Sector arithmetic throughout:
+// one page is 8 data sectors in this fixture. The fixture's file is on no
+// registered disk, so its window limit is `VM_READAHEAD_PAGES` (32 pages);
+// one-page reads from the start of the file open a 4-page window
+// (`get_init_ra_size`) and each marker hit pushes the next window, 8, 16,
+// then 32 pages (`get_next_ra_size`). The bytes a read returns always come
+// through the filesystem's own read path, so a page counts once when it is
+// read ahead and again when it is read.
 
 fn read_into(fd: u64, buf: &mut [u8]) -> Option<i64> {
     call(
@@ -631,10 +636,10 @@ fn lseek_set(fd: u64, offset: u64) -> Option<i64> {
     call(Syscall::Lseek.raw(), a2(fd, offset, 0))
 }
 
-/// Two sequential page reads open the initial window: the first only
-/// candidates the stream (no speculative I/O), the second confirms it
-/// and populates 128 KiB ahead of the consumed bytes. The served
-/// bytes still come from the ordinary read path and are unchanged.
+/// A read at the start of the file opens the initial window: 4 pages,
+/// the 3 past the read populated (pages 1..4). The next read reaches the
+/// marker on page 1 and pushes a doubled window (pages 4..12). The served
+/// bytes come from the ordinary read path and are unchanged.
 fn smoke_read_readahead_sequential_populates() -> TestResult {
     let bytes = content(0x31, 512 * 1024);
     with_fat_file(&bytes, |fx| {
@@ -648,9 +653,10 @@ fn smoke_read_readahead_sequential_populates() -> TestResult {
         if buf[..] != bytes[..PAGE as usize] {
             return Err("first sequential read served the wrong bytes");
         }
-        // Candidate only: exactly the requested page's 8 sectors moved.
-        if fx.data_blocks_read() != 8 {
-            return Err("the first read of a stream already speculated");
+        // 8 served sectors + pages 1..4 read ahead.
+        let lo = fx.data_span.0;
+        if fx.data_blocks_read() != 32 || fx.device.blocks_read_between(lo + 8, lo + 32) != 24 {
+            return Err("the read at the start of the file did not open the initial window");
         }
         if read_into(fx.fd, &mut buf) != Some(PAGE as i64) {
             return Err("second sequential read did not return a full page");
@@ -658,14 +664,12 @@ fn smoke_read_readahead_sequential_populates() -> TestResult {
         if buf[..] != bytes[PAGE as usize..2 * PAGE as usize] {
             return Err("second sequential read served the wrong bytes");
         }
-        // 16 served sectors + the 256-sector initial window (pages
-        // 2..34) populated ahead of the consumption offset.
-        if fx.data_blocks_read() != 272 {
-            return Err("the confirmed stream did not populate the initial window");
+        // 8 more served + the 8-page window (pages 4..12).
+        if fx.data_blocks_read() != 104 {
+            return Err("the marker hit did not push the doubled window");
         }
-        let window_lo = fx.data_span.0 + 16;
-        if fx.device.blocks_read_between(window_lo, window_lo + 256) != 256 {
-            return Err("the populated window is not the span ahead of the stream");
+        if fx.device.blocks_read_between(lo + 32, lo + 96) != 64 {
+            return Err("the pushed window is not the span ahead of the stream");
         }
         Ok(())
     })
@@ -675,15 +679,16 @@ kernel_test_in!(
     smoke_read_readahead_sequential_populates
 );
 
-/// Scattered positioned reads never confirm a stream, so they cause
-/// no speculative device reads at all; and a seek — even to the exact
-/// offset the stream would have continued at — resets the pattern,
-/// so the read after it only candidates afresh.
+/// Scattered positioned reads away from the start of the file are random
+/// reads: no window opens and nothing is read ahead. A seek leaves the
+/// read-ahead state alone (Linux keeps `f_ra` across `lseek`): a read far
+/// from the stream reads only itself, and a read back on the stream's
+/// marker still pushes its window.
 fn smoke_read_readahead_random_and_seek_no_speculation() -> TestResult {
     let bytes = content(0x52, 512 * 1024);
     with_fat_file(&bytes, |fx| {
         let mut buf = alloc::vec![0u8; PAGE as usize];
-        for page in [0u64, 64, 32, 96] {
+        for page in [64u64, 32, 96, 16] {
             if pread_into(fx.fd, &mut buf, page * PAGE) != Some(PAGE as i64) {
                 return Err("a scattered pread did not return a full page");
             }
@@ -693,19 +698,25 @@ fn smoke_read_readahead_random_and_seek_no_speculation() -> TestResult {
             return Err("scattered reads caused speculative device reads");
         }
         let fd2 = fx.reopen()?;
-        if read_into(fd2, &mut buf) != Some(PAGE as i64) {
-            return Err("the seek-test stream's first read failed");
+        // Page 0 opens a window (pages 1..4 read ahead).
+        if read_into(fd2, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 64 {
+            return Err("the second open's first read did not open its window");
+        }
+        if lseek_set(fd2, 50 * PAGE) != Some(50 * PAGE as i64) {
+            return Err("lseek away from the stream failed");
+        }
+        if read_into(fd2, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 72 {
+            return Err("a read far from the stream read ahead");
         }
         if lseek_set(fd2, PAGE) != Some(PAGE as i64) {
-            return Err("lseek to the continuation offset failed");
+            return Err("lseek back to the stream failed");
         }
-        if read_into(fd2, &mut buf) != Some(PAGE as i64) {
-            return Err("the read after the seek failed");
+        // Page 1 carries the marker: 8 served + the 8-page window.
+        if read_into(fd2, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 144 {
+            return Err("a seek must not forget the stream's window");
         }
-        // Two more served pages (16 sectors) and — because the seek
-        // reset the pattern — no 256-sector window behind the second.
-        if fx.data_blocks_read() != 48 {
-            return Err("a seek to the continuation offset did not reset the pattern");
+        if buf[..] != bytes[PAGE as usize..2 * PAGE as usize] {
+            return Err("the read after the seek served the wrong bytes");
         }
         Ok(())
     })
@@ -715,26 +726,28 @@ kernel_test_in!(
     smoke_read_readahead_random_and_seek_no_speculation
 );
 
-/// A page populated by a sequential read stream is already in the
-/// shared cache when an mmap fault reaches it: the fault installs it
-/// (and its fault-around window, itself fully populated) with zero
-/// new device reads.
+/// A page read ahead by a sequential stream is already in the shared cache
+/// when an mmap fault reaches it: the fault installs it (and its
+/// fault-around window, itself fully populated) with zero new device reads.
 fn smoke_read_readahead_populates_for_mmap() -> TestResult {
     let bytes = content(0x74, 512 * 1024);
     with_fat_file(&bytes, |fx| {
         let mut buf = alloc::vec![0u8; PAGE as usize];
-        if read_into(fx.fd, &mut buf) != Some(PAGE as i64)
-            || read_into(fx.fd, &mut buf) != Some(PAGE as i64)
-        {
-            return Err("the sequential reads that open the window failed");
+        // Pages 0..=12 one at a time: windows 1..4, 4..12, 12..28 and
+        // 28..60 (the markers sit on pages 1, 4 and 12).
+        for _ in 0..13 {
+            if read_into(fx.fd, &mut buf) != Some(PAGE as i64) {
+                return Err("the sequential reads that open the windows failed");
+            }
         }
-        if fx.data_blocks_read() != 272 {
-            return Err("the stream did not populate the initial window");
+        // 13 served pages + 3 + 8 + 16 + 32 pages read ahead.
+        if fx.data_blocks_read() != 576 {
+            return Err("the stream did not populate its ramped windows");
         }
         let base = map_shared(fx.fd, 512 * 1024)?;
         let before = fx.data_blocks_read();
-        // Page 20 sits inside the populated window (pages 2..34); its
-        // fault-around window (pages 16..32) is populated too.
+        // Page 20 and its fault-around window (pages 16..32) were read
+        // ahead.
         fault(&fx.aspace, base + 20 * PAGE)?;
         if fx.data_blocks_read() != before {
             return Err("faulting a read-ahead page re-read data sectors");
@@ -751,52 +764,55 @@ kernel_test_in!(
     smoke_read_readahead_populates_for_mmap
 );
 
-/// Pattern state is per open description: two opens of the same file
-/// interleaved read-by-read keep independent streams. The exact total
-/// also pins window growth — the first stream's second window is the
-/// doubled 256 KiB, not another 128 KiB.
+/// Read-ahead state is per open description: two opens of the same file
+/// interleaved read-by-read keep independent streams. The totals also pin
+/// window growth: A's third window is 16 pages.
 fn smoke_read_readahead_per_open_state() -> TestResult {
     let bytes = content(0x96, 512 * 1024);
     with_fat_file(&bytes, |fx| {
         let mut buf = alloc::vec![0u8; PAGE as usize];
         let fd_b = fx.reopen()?;
-        // A candidates (page 0); B candidates elsewhere (page 40).
+        // A opens its window at page 0 (pages 1..4 read ahead).
         if read_into(fx.fd, &mut buf) != Some(PAGE as i64) {
             return Err("A's first read failed");
         }
+        // B reads page 40: a random read for B.
         if pread_into(fd_b, &mut buf, 40 * PAGE) != Some(PAGE as i64) {
             return Err("B's first read failed");
         }
         if buf[..] != bytes[40 * PAGE as usize..41 * PAGE as usize] {
             return Err("B's read served the wrong bytes");
         }
-        // A confirms at page 1: 8 served + 256 populated (pages 2..34).
-        if read_into(fx.fd, &mut buf) != Some(PAGE as i64) {
-            return Err("A's second read failed");
+        if fx.data_blocks_read() != 40 {
+            return Err("B's random read speculated");
         }
-        if fx.data_blocks_read() != 280 {
-            return Err("A's window did not open on its own stream");
+        // A hits its marker at page 1: pages 4..12.
+        if read_into(fx.fd, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 112 {
+            return Err("A's window did not move on its own stream");
         }
-        // B jumps to page 100: a reset for B, no speculation, and A's
-        // state undisturbed.
-        if pread_into(fd_b, &mut buf, 100 * PAGE) != Some(PAGE as i64) {
-            return Err("B's scattered read failed");
-        }
-        if fx.data_blocks_read() != 288 {
+        // B jumps to page 100: random again, and A's state undisturbed.
+        if pread_into(fd_b, &mut buf, 100 * PAGE) != Some(PAGE as i64)
+            || fx.data_blocks_read() != 120
+        {
             return Err("B's scattered read speculated or disturbed A's state");
         }
-        // A continues at page 2: 8 served, then the doubled window
-        // populates pages 34..67 (264 sectors).
-        if read_into(fx.fd, &mut buf) != Some(PAGE as i64) {
-            return Err("A's third read failed");
+        // A reads pages 2, 3 (inside its window) and 4 (the marker): the
+        // window ramps to 16 pages (12..28).
+        for _ in 0..3 {
+            if read_into(fx.fd, &mut buf) != Some(PAGE as i64) {
+                return Err("A's reads inside its window failed");
+            }
         }
-        // B reads page 41 — sequential for nobody (B expects 101):
-        // 8 served sectors and no window.
-        if pread_into(fd_b, &mut buf, 41 * PAGE) != Some(PAGE as i64) {
+        if fx.data_blocks_read() != 272 {
+            return Err("A's window did not ramp to 16 pages");
+        }
+        // B continues at page 101: sequential for B, which opens its own
+        // window (pages 102..105).
+        if pread_into(fd_b, &mut buf, 101 * PAGE) != Some(PAGE as i64) {
             return Err("B's final read failed");
         }
-        if fx.data_blocks_read() != 568 {
-            return Err("interleaved opens did not keep independent pattern state");
+        if fx.data_blocks_read() != 304 {
+            return Err("interleaved opens did not keep independent read-ahead state");
         }
         Ok(())
     })
@@ -804,4 +820,60 @@ fn smoke_read_readahead_per_open_state() -> TestResult {
 kernel_test_in!(
     "syscall_abi/read_readahead/per_open_state",
     smoke_read_readahead_per_open_state
+);
+
+/// `generic_fadvise` on the read-ahead state: RANDOM stops the read path's
+/// read-ahead and NORMAL brings it back; WILLNEED to the end of the file
+/// (len 0) populates at most `max(io_pages, ra_pages)` = 32 pages
+/// (`force_page_cache_ra`); a negative offset is -EINVAL for fadvise64 and
+/// readahead(2) alike.
+fn smoke_read_readahead_fadvise_controls_window() -> TestResult {
+    const POSIX_FADV_NORMAL: u64 = 0;
+    const POSIX_FADV_RANDOM: u64 = 1;
+    const POSIX_FADV_WILLNEED: u64 = 3;
+    let fadvise = |fd: u64, offset: u64, len: u64, advice: u64| {
+        call(Syscall::Fadvise64.raw(), a3(fd, offset, len, advice))
+    };
+    let bytes = content(0x3c, 512 * 1024);
+    with_fat_file(&bytes, |fx| {
+        let mut buf = alloc::vec![0u8; PAGE as usize];
+        if fadvise(fx.fd, 0, 0, POSIX_FADV_RANDOM) != Some(0) {
+            return Err("FADV_RANDOM failed");
+        }
+        if read_into(fx.fd, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 8 {
+            return Err("FADV_RANDOM must stop read-ahead");
+        }
+        if fadvise(fx.fd, 0, 0, POSIX_FADV_NORMAL) != Some(0) {
+            return Err("FADV_NORMAL failed");
+        }
+        // Page 1 continues the stream: a window at page 1, pages 2..5 ahead.
+        if read_into(fx.fd, &mut buf) != Some(PAGE as i64) || fx.data_blocks_read() != 40 {
+            return Err("FADV_NORMAL must bring read-ahead back");
+        }
+        if buf[..] != bytes[PAGE as usize..2 * PAGE as usize] {
+            return Err("the read after FADV_NORMAL served the wrong bytes");
+        }
+        // WILLNEED from page 64 to EOF: pages 64..96, no more.
+        if fadvise(fx.fd, 64 * PAGE, 0, POSIX_FADV_WILLNEED) != Some(0) {
+            return Err("FADV_WILLNEED failed");
+        }
+        let lo = fx.data_span.0;
+        if fx.data_blocks_read() != 296
+            || fx.device.blocks_read_between(lo + 64 * 8, lo + 96 * 8) != 256
+        {
+            return Err("FADV_WILLNEED must populate at most max(io_pages, ra_pages)");
+        }
+        let negative = (-(PAGE as i64)) as u64;
+        if fadvise(fx.fd, negative, 0, POSIX_FADV_NORMAL) != Some(EINVAL) {
+            return Err("fadvise64 with a negative offset must be -EINVAL");
+        }
+        if readahead(fx.fd, negative, PAGE) != Some(EINVAL) {
+            return Err("readahead(2) with a negative offset must be -EINVAL");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/read_readahead/fadvise",
+    smoke_read_readahead_fadvise_controls_window
 );

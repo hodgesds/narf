@@ -217,7 +217,9 @@ kept: `PartitionBlockDevice` windows it (`OffsetQueue`: range-checked,
 LBA-shifted), `PolicyGuard` gates writes, write-zeroes and trims on it
 exactly as it gates the sync calls (`PolicyQueue`); encrypted / LUKS
 devices expose none and stay on the synchronous path. A request outside
-`QueueLimits` is refused with `InvalidRange`, never split by `block/`.
+`QueueLimits` is refused with `InvalidRange` by a bare queue; behind a
+registered disk the software stage (§3.8) splits it to the disk's
+`max_sectors` / `max_discard_sectors` first.
 
 ### 3.5 Registry lookup
 
@@ -534,6 +536,72 @@ so this crate needs no module-specific code: the disk-write policy guard,
 - Unload unregisters the disk (`unregister_block_device`) before module
   text is unmapped, and so does retirement of the device's PCI or USB
   context (unplug); a holder of the old `Arc` then sees `DeviceRemoved`.
+
+### 3.8 Queue knobs and the software stage
+
+Every registered disk owns one `QueueKnobs` (`block/src/knobs.rs`, the
+writable half of Linux's `request_queue`); a partition window on the disk
+shares it. It is initialised on first use from the device's `QueueLimits`
+and `BlockTopology` (`blk_validate_limits`) and is what
+`/sys/block/<disk>/queue/*` reads and writes (filesystem §3.9).
+
+```rust
+pub struct QueueKnobs { /* atomics; one per disk */ }
+impl QueueKnobs {
+    pub fn set_max_sectors_kb(&self, kb: u32) -> Result<(), KnobError>;      // queue_max_sectors_store
+    pub fn set_discard_max_bytes(&self, bytes: u32) -> Result<(), KnobError>;
+    pub fn set_read_ahead_kb(&self, kb: u32);                                // bdi->ra_pages
+    pub fn set_nr_requests(&self, nr: u32) -> Result<(), KnobError>;         // per hardware queue
+    pub fn set_write_cache_disabled(&self, disabled: bool);                  // "write through"
+    pub fn set_feature(&self, f: Feature, on: bool);  // Rotational | AddRandom | IoStats | StableWrites
+    pub fn set_nomerges(&self, v: u32);
+    pub fn set_rq_affinity(&self, v: u32);
+    pub fn plug(self: &Arc<Self>) -> dispatch::Plug;                         // blk_start_plug
+    /* getters: max_sectors(), ra_pages(), io_pages(), nr_requests(), ... */
+}
+pub fn knobs_of(name: &str) -> Option<Arc<QueueKnobs>>;
+pub fn ra_pages_of(name: &str) -> Option<(u32, u32)>;                        // (ra_pages, io_pages)
+pub fn split_rw(sector: u64, total: u64, max: u32, pbs: u32, lbs: u32) -> Vec<u64>;
+pub fn split_discard(sector: u64, total: u64, max: u32, gran: u32, lbs_bytes: u32) -> Vec<u64>;
+pub type RandomnessHook = fn(disk: u32, cycles: u64);
+pub fn install_disk_randomness(hook: Option<RandomnessHook>) -> Option<RandomnessHook>;
+```
+
+What each knob does:
+
+- `max_sectors_kb`: reads and writes are split at `max_sectors`, aligned
+  to the physical block (`get_max_io_size`), on both the synchronous
+  `PolicyGuard` path and the queued path.
+- `discard_max_bytes`: discards are split at `max_discard_sectors` on
+  discard-granule boundaries (`__bio_split_discard`); 0 turns discard off.
+- `write_cache = write through`: flushes complete at once and FUA is
+  dropped (`submit_bio_noacct`); `write back` passes both through to the
+  driver (NVMe, virtio-blk and AHCI honour them).
+- `iostats` gates the diskstats counters; `add_random` feeds each
+  completion's timing to the installed hook (`add_disk_randomness`; the
+  userspace crate installs the CSPRNG's device input). It defaults on for
+  disks whose topology says so (AHCI rotating media, as `sd` does).
+- `rotational` is reported through the registered device's
+  `topology()`; btrfs derives `ssd` from it.
+- `read_ahead_kb` / `max_sectors_kb` give `ra_pages` / `io_pages` to a
+  file's read-ahead state when the file is first read
+  (`userspace/src/fd/readahead.rs`).
+
+The queued path behind a registered disk (`PolicyQueue`) goes through the
+software stage (`block/src/dispatch.rs`, Linux blk-mq with no elevator):
+splitting as above, `nr_requests` tags per hardware queue (submitting CPU
+`% nr_hw_queues`) with submitters parked on a waker when none is free,
+back/front merges with waiting requests and the task's plug
+(`blk_bio_list_merge`, `blk_attempt_plug_merge`; `nomerges = 2` turns
+them off, and 1 equals 0 because there is no elevator), counted in the
+`merged` diskstats, and per-task `Plug`s flushed at 32 requests, a
+128 KiB request, or the first wait. A tag is released when the
+submission future observes its completion or is dropped.
+
+`rq_affinity` is stored and reported only: a NARF completion finishes in
+the submitting task on whatever CPU the executor runs it (Linux
+`rq_affinity = 1`); 0 and 2 need executor wake placement. The I/O
+scheduler stays `none`.
 
 ## 4. Invariants & safety properties
 

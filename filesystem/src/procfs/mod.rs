@@ -228,6 +228,9 @@ pub struct ProcTaskInfo {
     pub text_pages: u64,
     /// Linux statm data: data_vm + stack_vm, independent of the VMA query.
     pub data_stack_bytes: u64,
+    /// `AddressSpace::identity` of the task's mm (0: none), for the KSM
+    /// files. Filled for the statm query.
+    pub mm_identity: u64,
     /// Linux `mm->locked_vm` — the status `VmLck:` line. stress-ng's mlock
     /// stressor parses it after every mlock (`stress_mlock_pages`), and
     /// real allocators read it to verify a lock took effect.
@@ -530,6 +533,19 @@ pub fn current_process_id() -> u64 {
 /// The name (`comm`) of process `pid`, if it is alive.
 pub fn process_comm(pid: u64) -> Option<String> {
     task_info(pid, TaskInfoQuery::Identity).map(|task| task.comm)
+}
+
+/// Process `pid`'s name and effective uid, if it is alive (`task->comm`,
+/// `__task_cred(task)->euid`), for a driver listing who holds its files
+/// (drm_debugfs.c::drm_clients_info).
+pub fn process_comm_euid(pid: u64) -> Option<(String, u32)> {
+    task_info(pid, TaskInfoQuery::Identity).map(|task| (task.comm, task.uid))
+}
+
+/// `pid_vnr`: outer process id `pid` as the calling reader's pid
+/// namespace numbers it; 0 when it is not visible there.
+pub fn process_vnr(pid: u64) -> u64 {
+    pid_report(pid).unwrap_or(0)
 }
 
 pub(crate) fn current_pid() -> u64 {
@@ -2287,6 +2303,9 @@ impl ProcPidDir {
             "smaps" => PidField::Smaps,
             "smaps_rollup" => PidField::SmapsRollup,
             "comm" => PidField::Comm,
+            "ksm_merging_pages" | "ksm_stat" if self.thread.is_some() => {
+                return Err(FsError::NotFound);
+            }
             _ => {
                 let file = pid_ext::lookup_pid_ext(self.pid, name).ok_or(FsError::NotFound)?;
                 return try_proc_file_node(file);
@@ -2453,6 +2472,14 @@ impl DirOps for ProcPidDir {
                     file_type: FileType::File,
                 },
                 DirEntry {
+                    name: "ksm_merging_pages".into(),
+                    file_type: FileType::File,
+                },
+                DirEntry {
+                    name: "ksm_stat".into(),
+                    file_type: FileType::File,
+                },
+                DirEntry {
                     name: "personality".into(),
                     file_type: FileType::File,
                 },
@@ -2512,7 +2539,9 @@ impl DirOps for ProcPidDir {
                     file_type: FileType::Dir,
                 },
             ]
-            .into_iter(),
+            .into_iter()
+            // `tgid_base_stuff` only: no KSM files under `task/<tid>/`.
+            .filter(move |e| self.thread.is_none() || !e.name.starts_with("ksm_")),
         )
     }
 }
@@ -3335,6 +3364,9 @@ pub struct MemBreakdown {
     pub kernel_stack_kb: u64,
     pub stack_cache_kb: u64,
     pub page_tables_kb: u64,
+    /// hugetlb pool pages taken from the buddy (boot-carved ones are in
+    /// `reserved_kb`).
+    pub hugetlb_kb: u64,
     pub unaccounted_kb: u64,
     /// Heap and page-cache pages the registered shrinkers can release.
     pub shrinkable_kb: u64,
@@ -3350,6 +3382,7 @@ impl MemBreakdown {
             + self.kernel_stack_kb
             + self.stack_cache_kb
             + self.page_tables_kb
+            + self.hugetlb_kb
     }
 }
 
@@ -3375,6 +3408,7 @@ pub fn mem_breakdown() -> MemBreakdown {
         kernel_stack_kb,
         stack_cache_kb,
         page_tables_kb: narf_memory::frame::page_table_frames() as u64 * 4,
+        hugetlb_kb: narf_memory::hugetlb::buddy_backed_frames() * 4,
         unaccounted_kb: 0,
         shrinkable_kb: narf_memory::reclaim::shrinkable_pages() as u64 * 4,
         user_charged_kb,
@@ -3389,7 +3423,7 @@ pub fn mem_breakdown() -> MemBreakdown {
     m
 }
 
-fn gen_meminfo() -> String {
+pub(crate) fn gen_meminfo() -> String {
     use core::fmt::Write as _;
     let m = mem_breakdown();
     let cache = page_cache_stats();
@@ -3416,6 +3450,7 @@ fn gen_meminfo() -> String {
     let _ = writeln!(s, "KernelStack:  {:>10} kB", m.kernel_stack_kb);
     let _ = writeln!(s, "PageTables:   {:>10} kB", m.page_tables_kb);
     let _ = writeln!(s, "Reserved:     {:>10} kB", m.reserved_kb);
+    hugetlb_report_meminfo(&mut s);
     // NARF-specific (tools skip lines they do not know).
     // The mapped-file cache's own heap, inside `Slab` above, and its
     // unmapped pages still waiting for writeback.
@@ -3434,6 +3469,29 @@ fn gen_meminfo() -> String {
     // Used pages that no counter above claims.
     let _ = writeln!(s, "NarfUnaccounted: {:>7} kB", m.unaccounted_kb);
     s
+}
+
+/// `mm/hugetlb.c::hugetlb_report_meminfo`: the default hstate's counters,
+/// then every pool's total size.
+fn hugetlb_report_meminfo(s: &mut String) {
+    use core::fmt::Write as _;
+    use narf_memory::hugetlb;
+    let h = hugetlb::hstate_stats(hugetlb::DEFAULT_HSTATE);
+    let _ = write!(
+        s,
+        "HugePages_Total:   {:>5}\nHugePages_Free:    {:>5}\nHugePages_Rsvd:    {:>5}\n\
+         HugePages_Surp:    {:>5}\nHugepagesize:   {:>8} kB\n",
+        h.nr,
+        h.free,
+        h.resv,
+        h.surplus,
+        hugetlb::DEFAULT_HSTATE.bytes() / 1024
+    );
+    let _ = writeln!(
+        s,
+        "Hugetlb:        {:>8} kB",
+        hugetlb::hugetlb_total_bytes() / 1024
+    );
 }
 
 /// Bytes `fs/proc_namespace.c::mangle()` escapes in a device name or
@@ -5147,6 +5205,7 @@ fn sample_task_info() -> ProcTaskInfo {
         shared_resident_pages: 0,
         text_pages: 0,
         data_stack_bytes: 0,
+        mm_identity: 0,
         locked_bytes: 0,
         data_bytes: 0,
         stack_bytes: 0,
@@ -5553,6 +5612,7 @@ fn smoke_pid_stat_real_fields() -> TestResult {
         shared_resident_pages: 0,
         text_pages: 0,
         data_stack_bytes: 0,
+        mm_identity: 0,
         data_bytes: 0,
         stack_bytes: 0,
         ppid: 2,
@@ -5722,6 +5782,7 @@ fn sample_info() -> ProcTaskInfo {
         shared_resident_pages: 0,
         text_pages: 0,
         data_stack_bytes: 0,
+        mm_identity: 0,
         locked_bytes: 0,
         data_bytes: 0,
         stack_bytes: 0,

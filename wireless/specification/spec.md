@@ -1512,7 +1512,15 @@ from `take_mgmt_tx_timestamps(cookie)` (`cfg80211_mgmt_tx_status_ext`).
 ### 3.1.1 Physical wiphys and virtual interfaces
 
 `WirelessNetIface::wiphy_id() -> u64` identifies the physical radio, not a
-netdev. The wireless registry groups every registered interface by that id:
+netdev. `mac80211_hw() -> bool` (default `false`) says Linux drives the radio
+through mac80211; the softmac drivers (iwlwifi, ath10k, ath11k, mt76, rtw88,
+rtw89, rtl8xxxu, rtlwifi) return `true`. `narf-drivers-wireless`'s
+`ieee80211_debugfs` projects each wiphy as `/sys/kernel/debug/ieee80211/phy<N>/`
+(`<N>` = the nl80211 wiphy index): cfg80211's `rts_threshold`,
+`fragmentation_threshold` (`-1` when unset), `short_retry_limit` (7) and
+`long_retry_limit` (4); for a mac80211 radio also `rate_ctrl_alg`
+(`hw/driver`), `statistics/dot11*Count` (`EOPNOTSUPP`, no driver has
+`get_stats`) and `netdev:<if>/{txpower,bssid}`. The wireless registry groups every registered interface by that id:
 `GET_WIPHY` emits one physical record per group, while `GET_INTERFACE` emits
 each visible netdev with that group's `WIPHY` value and an interface-unique
 `WDEV` id. The default `wiphy_id` is a stable name hash for simple drivers;

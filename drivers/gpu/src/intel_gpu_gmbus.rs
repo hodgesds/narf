@@ -759,6 +759,10 @@ impl TryFrom<u32> for PinPair {
 /// allows a phase on silicon.
 pub const GMBUS_POLL_BUDGET: u32 = 100_000;
 
+/// Serialises GMBUS transfers across every pin and caller
+/// (`display->gmbus.mutex`).
+static GMBUS_MUTEX: narf_lib::sync::IrqSafeSpinLock<()> = narf_lib::sync::IrqSafeSpinLock::new(());
+
 /// One message of a combined transfer (`struct i2c_msg`).
 #[derive(Debug)]
 pub enum I2cMsg<'b> {
@@ -1020,6 +1024,10 @@ impl<'a, M: MmioWindow + ?Sized> GmbusBus<'a, M> {
             crate::intel_gpu_gen9_dc_states::Gen9DcUser::Gmbus,
         )
         .map_err(|_| GmbusError::Timeout)?;
+        // `display->gmbus.mutex`: the in-kernel DDC users and the i2c-dev
+        // adapters (`intel_gpu_gmbus_i2c`) share the one controller.
+        // Polled transfer, no IRQ wait: holding the lock across it is safe.
+        let _bus = GMBUS_MUTEX.lock();
         let mut retried = false;
         'retry: loop {
             self.select_bus(source);

@@ -866,6 +866,9 @@ fn global_seed_attempt() -> Result<SeedClass, CsprngError> {
     };
     match obtain_seed(draws, current) {
         Ok((mut seed, class)) => {
+            // Device timings ride along with a hardware seed, never in
+            // place of one (`device_input`).
+            device_input::fold_into_seed(&mut seed);
             POOL.lock().install(&seed, class);
             wipe(&mut seed);
             publish_class(class);
@@ -946,6 +949,10 @@ pub fn __test_unseed() {
     REFUSAL_LOGGED.store(false, Ordering::Release);
     RESEED_FAILURE_LOGGED.store(false, Ordering::Release);
 }
+
+#[path = "csprng_device_input.rs"]
+mod device_input;
+pub use device_input::add_device_randomness;
 
 // ── Tests ────────────────────────────────────────────────────────────
 

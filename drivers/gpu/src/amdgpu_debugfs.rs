@@ -21,8 +21,11 @@
 //!   and the clock-gating section are left out: the owners do not report
 //!   them. The blank lines between Linux's sections are kept.
 //!
-//! `amdgpu_vbios` is not created: NARF keeps no copy of the VBIOS image a
-//! read could return after boot.
+//! - `amdgpu_vbios` (0444, `amdgpu_debugfs.c::amdgpu_debugfs_init`'s
+//!   `debugfs_create_blob` of `adev->bios`): the VBIOS image probe
+//!   captured (ACPI VFCT, the APU VRAM shadow or the ROM registers) and
+//!   keeps for the device's life, byte for byte; absent when probe found
+//!   none.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -294,6 +297,17 @@ fn refresh() {
             DebugFile::show_async(0o444, move || Box::pin(pm_info(owner)))
         });
     }
+    if let Some(len) = crate::amdgpu::vbios_len() {
+        dir.ensure_file("amdgpu_vbios", || vbios_file(len));
+    }
+}
+
+/// `debugfs_create_blob("amdgpu_vbios", 0444, ...)`: `len` bytes, read at
+/// any offset (`simple_read_from_buffer` over the image).
+fn vbios_file(len: usize) -> DebugFile {
+    DebugFile::binary(0o444, len as u64, |offset, buf| {
+        crate::amdgpu::read_vbios(offset, buf).ok_or(FsError::NoDevice)
+    })
 }
 
 /// `amdgpu_debugfs_firmware_init` and `amdgpu_debugfs_pm_init`: keep the
@@ -432,5 +446,59 @@ mod tests {
     kernel_test_in!(
         "drivers/gpu/amdgpu_debugfs",
         smoke_amdgpu_debugfs_pm_info_follows_linux
+    );
+
+    /// `amdgpu_vbios` returns the image probe kept, byte for byte, at any
+    /// offset, with its size as `st_size`.
+    fn smoke_amdgpu_debugfs_vbios_blob() -> TestResult {
+        if crate::amdgpu::is_probed() {
+            return TestResult::Skip("a real controller owns the global slot");
+        }
+        let image = crate::amdgpu_vbios::tests::fixture();
+        let want = image.bytes().to_vec();
+        let mut gpu = crate::amdgpu_rdna3::tests::gpu();
+        gpu.vbios = Some(image);
+        let prior = crate::amdgpu::__test_swap_controller(Some(gpu));
+        let result = (|| {
+            if crate::amdgpu::vbios_len() != Some(want.len()) {
+                return TestResult::Fail("vbios_len");
+            }
+            let Ok(dir) = narf_filesystem::debugfs::DebugDir::root().create_dir("amdgpu-vbios-kt")
+            else {
+                return TestResult::Fail("scratch dir");
+            };
+            let _ = dir.create_file("amdgpu_vbios", vbios_file(want.len()));
+            let file = dir.dir_ops().lookup("amdgpu_vbios");
+            narf_filesystem::debugfs::DebugDir::root().remove("amdgpu-vbios-kt");
+            let Some(file) = file else {
+                return TestResult::Fail("amdgpu_vbios missing");
+            };
+            if file.stat().mode.perms != 0o444 || file.stat().size != want.len() as u64 {
+                return TestResult::Fail("amdgpu_vbios mode/size");
+            }
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1000];
+            loop {
+                let Some(Ok(n)) =
+                    crate::drm_debugfs::tests::poll_once(file.read(got.len() as u64, &mut buf))
+                else {
+                    return TestResult::Fail("amdgpu_vbios read");
+                };
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got != want {
+                return TestResult::Fail("amdgpu_vbios bytes");
+            }
+            TestResult::Pass
+        })();
+        crate::amdgpu::__test_swap_controller(prior);
+        result
+    }
+    kernel_test_in!(
+        "drivers/gpu/amdgpu_debugfs",
+        smoke_amdgpu_debugfs_vbios_blob
     );
 }

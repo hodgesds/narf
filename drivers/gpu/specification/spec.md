@@ -187,9 +187,20 @@ platform device name; a card with neither is named by its minor) with
 `name` (0444, `drm_name_info`: driver, ` dev=`, ` master=` once the master
 set its unique name, ` unique=`), and symlinks `dri/<N>` and, with a render
 node, `dri/<128+N>` to it. Unplugging or replacing a card removes its
-directory with everything in it. `clients`, `gem_names`, `framebuffer` and
-`state` are not created (no per-device open list with task and creds, no
-flink names, no fb creator/refcounts or commit change flags). Drivers add
+directory with everything in it. `clients` (`drm_clients_info`) lists the
+card's opens oldest first from the DRM file registry (`drm_file`: every
+card/render open registers a `DrmFileHandle` with its minor, client id,
+pid — `drm_file_update_pid` on each ioctl unless the open was ever master —
+and its `DRM_IOCTL_SET_CLIENT_NAME` name; master, `was_master` and magic
+stay in `drm::card::Card`, `magic_of`/`was_master`). A card with
+mode-setting state also gets `framebuffer` (`drm_framebuffer_info`: newest
+first, `allocated by` from the creating task's comm kept in
+`Framebuffer::comm`, refcount = the file's (or fbdev's) reference plus one
+per plane scanning it, and per plane the GEM object's
+`drm_gem_print_info`). `gem_names` (`drm_gem_name_info`) is the header line
+alone: without `DRM_IOCTL_GEM_FLINK` no GEM object has a name. `state` is not
+created (no per-commit change flags, and the plane state lives in three
+separate plane paths). Drivers add
 files to `drm_debugfs::device_dir(N) -> Option<DebugDir>`; the Intel HDCP
 connector files (`narf.intel.hdcp=1`) live in `dri/<unique>/<connector>/`.
 amdgpu (`amdgpu_debugfs`) adds `amdgpu_firmware_info` to the bound amdgpu
@@ -199,7 +210,8 @@ refuses with EINVAL. Discrete RDNA2 and RDNA4 cards also get
 `amdgpu_pm_info`: the owner's `AMDGPU_INFO_SENSOR` telemetry in
 `amdgpu_debugfs_pm_info_pp` form, without the MEM/VCN load, SMC feature
 mask, VCN power-state and clock-gating lines it does not report.
-`amdgpu_vbios` is not created.
+`amdgpu_vbios` (0444 blob, `amdgpu::read_vbios`) returns the VBIOS image
+probe captured, kept in the controller for the device's life.
 
 amdgpu registers no DRM card for `Family::Phoenix` (Phoenix1/2 and
 HawkPoint1 `1002:1900`): `amdgpu::publishes_drm_card`. Its DCN 3.1.4 path
@@ -215,6 +227,120 @@ The `drivers/gpu/simpledrm` kernel tests cover the publication rule, the
 amdgpu rule, the fixed mode, the parent lookup, the platform sysfs topology,
 and, on x86_64 over the live scanout, the KMS ioctls, presentation, master
 arbitration and takeover.
+
+### DRM connector sysfs, probe state and hotplug uevents
+
+The DRM core keeps per-connector state on the card
+(`drm::connector_state`, `Card::connector_core`), as Linux keeps it on
+`struct drm_connector`: the sysfs force, the legacy DPMS value and the
+last probed status and EDID. Replacing a card's mode state
+(`attach_mode_state`) starts this state from scratch.
+
+- `ConnectorType::linux_name`, `ConnectorStatus::linux_name` and
+  `Connector::linux_name` (`<type>-<type id>`, e.g. `HDMI-A-1`) follow
+  `drm_connector_enum_list` and `drm_get_connector_status_name`.
+- `Card::connector_reported_status`, `connector_probed_modes` and
+  `connector_probed_edid` are what `drm_helper_probe_single_connector_modes`
+  leaves on the connector. A connector forced `off` is disconnected, with
+  no modes and no EDID. A connector forced `on`/`on-digital` is connected.
+  If it has no modes and its card has no native outputs, it gets
+  `drm_add_modes_noedid(1024, 768)` (plus 640x480 preferred on DP), in
+  `drm_mode_sort` order. GETCONNECTOR and the sysfs files both use these.
+- `Card::update_legacy_modeset_state` is
+  `drm_atomic_helper_update_legacy_modeset_state` for DPMS. A routed
+  connector is `On` while its CRTC is active and `Off` otherwise. A
+  connector that leaves its CRTC is `Off`. A connector that was never
+  routed stays `On`. Atomic commits, SETCRTC and RMFB call it.
+- `Card::store_connector_force_sensed(id, Option<ConnectorForce>,
+  sensed)` is `status_store`. It reprobes when the force changed or the
+  connector is not forced, so an unknown keyword (`None`) reprobes an
+  unforced connector too. It returns whether the reported status changed.
+  `store_connector_force` is the same with nothing sensed.
+- `sensed` is the driver's `->detect` result for the unforced reprobe.
+  When it contradicts the published status, it is the connector's status
+  (`Card::connector_detected_status`) until the driver publishes a
+  different one. A connector sensed gone has no modes and no EDID.
+- `drm::connector_detect` holds one `->detect` per card
+  (`set_connector_detect`, `clear_connector_detect`, `detect`). Its
+  `status_store(N, id, force)` applies the force. It runs `->detect`
+  (`drm_helper_probe_detect`) without the card lock when the reprobe is
+  unforced, never for a forced one. Then it reprobes.
+- A `->detect` callback only senses the sink: it never publishes or
+  modesets. When the sense differs from what the driver acted on, it
+  wakes or flags the driver's hotplug handling to publish it. It returns
+  the sensed status, or `None` when it could not sense. A driver with a
+  callback calls `hpd_irq_event` after each publication, which is when a
+  contradicted sense is spent.
+- `Card::check_connectors_changed` is `check_connector_changed`. It
+  returns the unforced connectors whose status or EDID changed since the
+  last pass, and bumps their epoch.
+
+`drm_connector_sysfs` (Linux 7.4 `drm_sysfs.c`):
+
+- Each connector of a card with a sysfs minor is
+  `.../drm/card<N>/card<N>-<name>/`, linked from `/sys/class/drm`. It has
+  `subsystem` and `device -> ../../card<N>` links and a `uevent` of
+  `DEVTYPE=drm_connector`, and no `dev`.
+- Files: `status` (rw: `detect`/`on`/`on-digital`/`off`, else EINVAL),
+  `enabled`, `dpms`, `modes` (one name per line, cut at 4095 bytes),
+  `connector_id`, and the binary `edid` (size 0). They read the card's
+  state at each access and fail with ENODEV once the connector is gone.
+- `ddc`, `typec_connector` and `power/` are not created. NARF has no GPU
+  DDC I2C adapters, no Type-C component binding, and no device-core
+  `power/` group on class devices.
+- `register_connectors(N)` and `remove_connectors(N)` are called by
+  `drm_sysfs_bridge` when it adds or removes the minor. Each connector
+  device sends its `add`/`remove` uevent.
+- `hpd_irq_event(N)` is `drm_helper_hpd_irq_event`. Drivers call it after
+  they publish a hotplug pass, without the card lock held. Connector
+  devices follow the connector set. Each changed connector gets
+  `change` + `HOTPLUG=1 CONNECTOR=<id>` on the primary minor. A changed
+  connector set gets `HOTPLUG=1`. A `status` write that changes the status
+  also sends `HOTPLUG=1`.
+- `hotplug_event(N)` and `connector_hotplug_event(N, id)` are
+  `drm_sysfs_hotplug_event` and `drm_sysfs_connector_hotplug_event`.
+- amdgpu Navi48 calls `hpd_irq_event` on every publication (`with_card`).
+  Intel calls it when HDMI publishes or withdraws a sink
+  (`publish_hdmi_for_bar`, `withdraw_hdmi_for_bar`).
+- No other driver publishes a connector that hotplugs:
+  - Intel's eDP panel and the Arc discrete card's DP connector are fixed
+    at registration. Intel DP SST, MST and Type-C sinks are not KMS
+    connectors.
+  - virtio-gpu handles no `VIRTIO_GPU_EVENT_DISPLAY` config event, so its
+    one `Virtual` connector is fixed.
+  - bochs, simpledrm and Phoenix publish fixed connectors.
+  - Navi22's `with_card` does not call `hpd_irq_event` yet.
+- `/sys/class/drm/version` is `drm 1.1.0 20060810`. On x86_64, a minor
+  whose PCI parent holds the boot framebuffer (`sysfb::parent_pci`) has
+  `boot_display` (`1`). Without a firmware framebuffer no minor gets it,
+  because NARF has no VGA arbiter default device.
+- Drivers' `->detect` callbacks:
+  - Intel HDMI (`intel_gpu_hdmi_kms::install_connector_detect`) reads
+    the DDI's live HPD level (`intel_gpu::sense_hdmi_hpd`,
+    `intel_gpu_dp::hpd_live`) under the conditions a hotplug pass runs
+    under, without running one. A level the HPD monitor has not acted on
+    flags the port (`HpdMonitor::live`). The next drain or IRQ-owner
+    pass (100 ms at most) then reports it and reads the EDID and
+    publishes. A fall is reported once that pass's sample agrees, in
+    place of the missing long-pulse latch.
+  - The Intel sense reads no EDID; the status is the HPD level. While the
+    KMS presenter holds the display nothing is sensed. The eDP panel has
+    no detect.
+  - Navi48 (`amdgpu_navi48_platform::detect_connector`) reads a board
+    port's HPD sense under the display owner (`try_lock_unqueued`). When
+    the sense contradicts the published presence, it wakes the display
+    monitor to read the EDID and publish. MST end devices, a busy owner
+    and gated presentation report nothing.
+  - Other cards have none and keep the published detection.
+- No driver has a `->force` hook. Unforced connectors without modes get
+  no no-EDID fallback.
+
+The `drivers/gpu/drm_connector_sysfs` kernel tests cover names, links,
+formats, status writes, the EDID read, the no-EDID modes, the hotplug
+uevents, GETCONNECTOR under a force, and `->detect` (the registry,
+forced and unforced reprobes, a contradicting sense and its expiry). The
+`drivers/gpu/intel_gpu_dp` smoke `smoke_hpd_live_sense_flags_reprobe`
+covers the Intel live sense and the pass that confirms it.
 
 ### Intel USB-C display transports
 
@@ -455,6 +581,29 @@ mask bits around a transfer, and preserve those bits plus both pull-up-disable
 bits in each line image. No production caller uses the helpers: NARF has no
 GPIO bit-bash fallback yet, hardware GMBUS is unchanged, and USB-C DP DDC
 continues to use AUX rather than this GPIO path.
+
+`GmbusBus::xfer` holds one GMBUS lock (`display->gmbus.mutex`) across the
+transfer for every caller. `intel_gpu_gmbus_i2c::install` (end of probe) is
+`intel_gmbus_setup`: one `narf_drivers_i2c` adapter per valid pin of the
+table, named `i915 gmbus <pin>`, parented to the PCI function, so
+`/dev/i2c-<N>` reaches HDMI/DVI DDC. Its `master_xfer` takes the display
+runtime-PM wakeref, requires D0, and runs 1..=65535-byte 7-bit messages;
+a NAK is `-ENXIO`, a timeout `-ETIMEDOUT` (no bit-bang fallback, no quick,
+no `I2C_M_RECV_LEN`).
+
+`drm_i2c` is the vendor-neutral half: Linux adapter names
+(`amdgpu_dm_i2c_name`, `amdgpu_dm_aux_name`, `i915_gmbus_name`),
+`pci_parent`, and `register(card, bus)` / `unregister_card(card)` /
+`adapters_of(card)`. `amdgpu_dm_i2c::install_apu_hdmi` (APU display
+bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x / 3.5) as
+`AMDGPU DM i2c hw bus <N>`, where N is its index in the VBIOS display-path
+table (the DC link index). The adapter transfers through the native DDC
+owner's mutex, the same one HDMI detection, SCDC and modesets take, and
+follows `amdgpu_dm_i2c_xfer`: one command, any failure `-EIO`, and the
+function bits `I2C | SMBUS_EMUL`. Not registered: APU DP/eDP links (DMUB
+AUX pads), the `AMDGPU DM aux hw bus <N>` I2C-over-AUX adapters (DMUB AUX
+has no I2C-over-AUX request), Navi48 (its native DDC runs only
+EDID/SCDC/DDC-CI-shaped transactions) and the OEM bus.
 
 `intel_gpu_vbt` parses the VBT (`validate_vbt`, `Vbt::parse`, `children`,
 `encoders(platform)`, `use_ssc`, `panel_type`, `edp_panel`, `psr_panel`,

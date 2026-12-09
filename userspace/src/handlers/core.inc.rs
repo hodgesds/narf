@@ -579,6 +579,11 @@ pub fn install_task_id_lookup(lookup: TaskIdLookupFn) {
         }
         crate::task::with_task_local(tid, |task| task.storage_io.clone())
     });
+    // Disks whose queue has `add_random` on feed completion timings to
+    // the CSPRNG pool (`add_disk_randomness`).
+    narf_block::knobs::install_disk_randomness(Some(
+        narf_filesystem::csprng::add_device_randomness,
+    ));
 }
 
 static SYNC_WAIT_HOOKS: narf_filesystem::sync_wait::SyncWaitHooks =
@@ -2637,6 +2642,7 @@ fn open_impl_reserved(
                         // translating it truthfully costs nothing and is
                         // better than folding it into EINVAL if one ever does.
                         narf_filesystem::FsError::NotConnected => 107,
+                        narf_filesystem::FsError::OperationNotSupported => 95, // EOPNOTSUPP
                     };
                     ctx.set_return(SyscallReturn::ok((-(errno as i64)) as u64));
                     return;
@@ -5787,6 +5793,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
         // ENOTCONN — see `FsError::NotConnected`.
         narf_filesystem::FsError::NotConnected => 107,
+        narf_filesystem::FsError::OperationNotSupported => 95, // EOPNOTSUPP
         narf_filesystem::FsError::BrokenPipe
         | narf_filesystem::FsError::StreamXrun
         | narf_filesystem::FsError::Stalled => 32,
@@ -13016,6 +13023,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         // `clone_for_fork` has already write-protected only the present parent
         // leaves whose backing became newly shared.
         let dup = alloc::sync::Arc::new(dup);
+        narf_memory::ksm::fork(&parent_as, &dup);
         narf_memory::as_origin::note_arc(&dup);
         dup
     };

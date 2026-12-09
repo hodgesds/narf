@@ -362,6 +362,9 @@ pub fn ata_topology(f: &AtaFeatures) -> narf_block::BlockTopology {
         physical_block_size: physical,
         alignment_offset: u32::from(f.lowest_aligned_lba) * 512,
         rotational: f.rotation_rate != 1,
+        // `sd.c` sets `BLK_FEAT_ADD_RANDOM` with `BLK_FEAT_ROTATIONAL`
+        // and clears both for a reported rate of 1.
+        add_random: f.rotation_rate != 1,
         max_discard_sectors: if f.trim {
             u32::from(u16::MAX) * ATA_MAX_TRIM_RNUM
         } else {

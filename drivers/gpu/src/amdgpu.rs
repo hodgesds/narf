@@ -4504,6 +4504,30 @@ pub(crate) fn info_snapshot() -> Option<crate::amdgpu_info::Snapshot> {
         .map(crate::amdgpu_info::Snapshot::from_gpu)
 }
 
+/// The size of the VBIOS image probe retained (`adev->bios_size`), if any.
+/// The image is immutable data, readable after a boot owner claims the
+/// hardware (debugfs `amdgpu_vbios`).
+pub(crate) fn vbios_len() -> Option<usize> {
+    CONTROLLER
+        .lock()
+        .as_ref()
+        .and_then(|gpu| gpu.vbios.as_ref())
+        .map(|bios| bios.bytes().len())
+}
+
+/// Copy the retained VBIOS image from `offset` into `buf`; the bytes copied
+/// (0 at or past its end), `None` without an image.
+pub(crate) fn read_vbios(offset: u64, buf: &mut [u8]) -> Option<usize> {
+    let controller = CONTROLLER.lock();
+    let bytes = controller.as_ref()?.vbios.as_ref()?.bytes();
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let n = buf.len().min(bytes.len() - start);
+    buf[..n].copy_from_slice(&bytes[start..start + n]);
+    Some(n)
+}
+
 /// Returns None after a discrete GPU boot owner claims the hardware. Its immutable
 /// DRM discovery snapshot remains available independently of this MMIO access.
 pub fn with_controller<R>(f: impl FnOnce(&AmdGpu) -> R) -> Option<R> {

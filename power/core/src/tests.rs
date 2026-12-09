@@ -109,11 +109,16 @@ fn idle_policy_replacement_and_validation() -> TestResult {
     let (cap, hints) = fixture();
     let authority = bootstrap_idle_governor_authority();
     let _ = executor::prepare_idle(hints);
+    // aarch64 offers its internal POLL only below WFI's exit latency.
+    if cfg!(target_arch = "aarch64") {
+        executor::set_idle_latency_limit(&cap, hints.cpu, 0).unwrap();
+    }
     install_idle_governor(&authority, Fixed(0)).unwrap();
     let selected = executor::prepare_idle(hints);
     if selected.state().id != 0 || selected.stop_tick() {
         return TestResult::Fail("cached governor not replaced");
     }
+    executor::set_idle_latency_limit(&cap, hints.cpu, u64::MAX).unwrap();
     install_idle_governor(&authority, Fixed(255)).unwrap();
     if executor::prepare_idle(hints).state().id != 1 {
         return TestResult::Fail("unknown state did not fall back");
@@ -133,6 +138,50 @@ fn idle_policy_replacement_and_validation() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("power/idle", idle_policy_replacement_and_validation);
+
+/// arm64 has no polling cpuidle state: with WFI and every deeper state
+/// disabled, or a governor asking for POLL, the CPU still waits in WFI
+/// (Linux menu's "no states enabled, must use 0"); only a latency limit
+/// below WFI's exit latency polls.
+#[cfg(target_arch = "aarch64")]
+fn idle_aarch64_wfi_is_state_zero() -> TestResult {
+    let (cap, hints) = fixture();
+    let authority = bootstrap_idle_governor_authority();
+    let cpu = hints.cpu;
+    let r = (|| {
+        install_idle_governor(&authority, Fixed(0)).map_err(|_| "install")?;
+        if executor::prepare_idle(hints).state().id != 1 {
+            return Err("a governor asking for POLL must get WFI on arm64");
+        }
+        install_idle_governor(&authority, MenuGovernor).map_err(|_| "install")?;
+        let usage = executor::idle_state_usage(cpu).ok_or("no table")?;
+        if !matches!(usage[1].state.entry, IdleEntry::Halt)
+            || usage[1].state.exit_latency_us != 1
+            || usage[1].state.target_residency_us != 1
+        {
+            return Err("WFI must sit at position 1 with cpuidle-psci's 1/1 figures");
+        }
+        for position in 1..usage.len() {
+            executor::set_idle_state_disabled(&cap, cpu, position, true).map_err(|_| "disable")?;
+        }
+        let plan = executor::prepare_idle(hints);
+        if plan.state().id != 1 || plan.polls() {
+            return Err("with every visible state disabled the last resort is WFI");
+        }
+        executor::set_idle_latency_limit(&cap, cpu, 0).map_err(|_| "latency")?;
+        if executor::prepare_idle(hints).state().id != 0 {
+            return Err("a zero latency limit must still poll");
+        }
+        Ok(())
+    })();
+    init();
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("power/idle", idle_aarch64_wfi_is_state_zero);
 
 #[cfg(target_arch = "x86_64")]
 fn idle_x86_capability_boundaries() -> TestResult {

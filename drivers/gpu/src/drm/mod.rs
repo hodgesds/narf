@@ -31,6 +31,8 @@
 
 pub mod atomic;
 pub mod card;
+pub mod connector_detect;
+pub mod connector_state;
 pub mod edid_gen;
 pub mod fb_cmd;
 pub mod gem;
@@ -47,6 +49,7 @@ mod framebuffer_tests;
 
 pub use atomic::{AtomicError, AtomicState, ConnectorState, CrtcState, PlaneState};
 pub use card::{Card, CardError, Connector, ConnectorStatus, ConnectorType, Crtc, Encoder};
+pub use connector_state::{ConnectorCore, ConnectorForce, Dpms};
 pub use gem::{GemError, GemHandle, GemObject};
 pub use ioctl::{dispatch, DrmIoctlError, IoctlCmd};
 pub use prime::{DrmPrimeHandle, PrimeBinding, PrimeError, PrimeTable};

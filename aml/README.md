@@ -43,7 +43,10 @@ AML enables. The Embedded Controller (EC) driver implements the ACPI 6.5
 thermal, fan, lid, and hotkey access through a 256-byte address space
 accessed via `EmbeddedControl` OpRegions — together with `_Qxx` query
 event dispatch. The WMI mapper exposes the vendor extension surface
-(`PNP0C14`, `_WDG`) that OEMs use for hotkeys and fan profiles. Resource
+(`PNP0C14`, `_WDG`) that OEMs use for hotkeys, fan profiles and BIOS
+settings: data blocks read as whatever object `WQxx` returns, and methods
+take their input as a String or Buffer by the block's flags, as Linux's
+WMI core marshals them. Resource
 and PCI-routing decoders turn `_CRS` and `_PRT` results into structured
 descriptors, and a boot-time INTx-to-GSI routing table is built from them
 for the interrupt-controller and PCI bind paths. The lid and power/sleep

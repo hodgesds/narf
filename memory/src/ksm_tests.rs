@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! KSM smoke: two identical anonymous pages merge into one write-protected
+//! KSM page, a write breaks the sharing, and `MADV_UNMERGEABLE` unshares
+//! the rest (Linux `tools/testing/selftests/mm/ksm_tests.c` in miniature).
+
+use alloc::sync::Arc;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use crate::address_space::{AddressSpace, Region, RegionPerms};
+use crate::ksm::{self, KSM_RUN_STOP, KSM_RUN_UNMERGE};
+use crate::{PhysAddr, VirtAddr};
+
+const BASE: u64 = 0x0000_0080_0047_0000;
+
+#[cfg(target_arch = "x86_64")]
+fn mapped(aspace: &AddressSpace, va: u64) -> Option<PhysAddr> {
+    // SAFETY: the test owns this live root; translate only reads it.
+    unsafe { crate::x86_64::paging::translate(aspace.root, VirtAddr::new(va)) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn mapped(aspace: &AddressSpace, va: u64) -> Option<PhysAddr> {
+    // SAFETY: as above.
+    unsafe { crate::aarch64::paging::translate(aspace.root, VirtAddr::new(va)) }
+}
+
+fn fill(p: PhysAddr, byte: u8) {
+    // SAFETY: a frame the test allocated, through the direct map.
+    unsafe { core::ptr::write_bytes(p.kernel_mut_ptr::<u8>(), byte, 4096) };
+}
+
+fn first_byte(p: PhysAddr) -> u8 {
+    // SAFETY: as `fill`.
+    unsafe { *p.kernel_ptr::<u8>() }
+}
+
+/// Full scans until `done` holds (at most `passes`).
+fn scan_until(passes: usize, done: impl Fn() -> bool) -> bool {
+    for _ in 0..passes {
+        if done() {
+            return true;
+        }
+        ksm::ksmd_scan(&|| 0);
+    }
+    done()
+}
+
+fn ksm_checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
+    let (a, b, c) = (BASE, BASE + 4096, BASE + 8192);
+    if ksm::madvise(aspace, BASE, 3 * 4096, true).is_err() {
+        return Err("MADV_MERGEABLE failed");
+    }
+    // One scan records the checksums, the next merges the pair.
+    let merged = || mapped(aspace, a).is_some() && mapped(aspace, a) == mapped(aspace, b);
+    if !scan_until(4, merged) {
+        return Err("identical pages were not merged");
+    }
+    let kpage = mapped(aspace, a).ok_or("merged page unmapped")?;
+    if mapped(aspace, c) == Some(kpage) {
+        return Err("a different page was merged");
+    }
+    let st = ksm::stats();
+    if st.pages_shared != 1 || st.pages_sharing != 1 {
+        return Err("pages_shared/pages_sharing are not 1/1 after the merge");
+    }
+    let mm = ksm::mm_stat(aspace.identity());
+    if mm.merging_pages != 2 || !mm.mergeable || mm.rmap_items < 2 {
+        return Err("ksm_stat does not show two merging pages");
+    }
+    // Two mappings plus the stable tree's reference: never written in place.
+    if crate::frame::cow::count(kpage) != 3 {
+        return Err("KSM page does not hold three references");
+    }
+    // A write fault on b: the COW split gives b a private copy.
+    // SAFETY: live root and direct map; the #PF handler's two steps.
+    unsafe {
+        if aspace.cow_split_on_write(VirtAddr::new(b)).is_err()
+            || aspace.remap_page(VirtAddr::new(b)).is_err()
+        {
+            return Err("COW split of the KSM page failed");
+        }
+    }
+    let copy = mapped(aspace, b).ok_or("written page unmapped")?;
+    if copy == kpage || first_byte(copy) != 0x5a {
+        return Err("write did not break the sharing with a copy");
+    }
+    fill(copy, 0x77);
+    if first_byte(kpage) != 0x5a || mapped(aspace, a) != Some(kpage) {
+        return Err("write through the copy reached the KSM page");
+    }
+    // The next scan notices b left the KSM page.
+    if !scan_until(2, || ksm::stats().pages_sharing == 0) {
+        return Err("pages_sharing did not drop after the COW break");
+    }
+    // MADV_UNMERGEABLE unshares a; the scan after drops the KSM page.
+    if ksm::madvise(aspace, BASE, 3 * 4096, false).is_err() {
+        return Err("MADV_UNMERGEABLE failed");
+    }
+    let own = mapped(aspace, a).ok_or("unshared page unmapped")?;
+    if own == kpage || first_byte(own) != 0x5a {
+        return Err("MADV_UNMERGEABLE did not give a private copy");
+    }
+    if !scan_until(2, || ksm::stats().pages_shared == 0) {
+        return Err("KSM page outlived its last mapping");
+    }
+    if aspace.ksm_any_mergeable() {
+        return Err("VM_MERGEABLE still set after MADV_UNMERGEABLE");
+    }
+    Ok(())
+}
+
+fn smoke_ksm_merge_cow_unmerge() -> TestResult {
+    // SAFETY: paging and the frame allocator are up in kernel tests.
+    let aspace = match unsafe { AddressSpace::new_for_user() } {
+        Ok(a) => Arc::new(a),
+        Err(_) => return TestResult::Skip("AddressSpace::new_for_user not available"),
+    };
+    let mut frames = [PhysAddr::new(0); 3];
+    for (i, f) in frames.iter_mut().enumerate() {
+        let Ok(frame) = crate::frame::alloc_user_frame() else {
+            return TestResult::Fail("alloc_user_frame");
+        };
+        *f = frame.start_address();
+        fill(*f, if i < 2 { 0x5a } else { 0x33 });
+    }
+    if aspace
+        .map_region(Region {
+            base: VirtAddr::new(BASE),
+            len: 3 * 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::ANON_MERGEABLE,
+            phys: alloc::vec![frames[0], frames[1], frames[2]].into(),
+        })
+        .is_err()
+    {
+        return TestResult::Fail("map_region");
+    }
+    // SAFETY: the test owns this address space.
+    if unsafe { aspace.materialize() }.is_err() {
+        return TestResult::Fail("materialize");
+    }
+    let result = ksm_checks(&aspace);
+    // Leave no KSM state behind: unmerge everything, then stop.
+    let _ = ksm::set_run(KSM_RUN_UNMERGE);
+    let _ = ksm::set_run(KSM_RUN_STOP);
+    drop(aspace);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("memory/ksm", smoke_ksm_merge_cow_unmerge);

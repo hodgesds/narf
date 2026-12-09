@@ -31,6 +31,26 @@ static mut MEMORY_MAP: [MemRegion; MAX_MEM_REGIONS] = [MemRegion {
 }; MAX_MEM_REGIONS];
 static mut MEMORY_MAP_LEN: usize = 0;
 
+/// The usable RAM the boot handoff gave the allocator: DT `/memory` minus
+/// every reservation (memblock after `early_init_fdt_scan_reserved_mem`).
+/// Empty before `parse_raw` or when it failed.
+pub fn usable_memory_map() -> impl Iterator<Item = MemRegion> {
+    // SAFETY: written once by `parse_raw` on the single-threaded boot path
+    // before any reader runs; only read afterwards.
+    let len = unsafe { core::ptr::addr_of!(MEMORY_MAP_LEN).read() }.min(MAX_MEM_REGIONS);
+    (0..len)
+        .map(|i| {
+            // SAFETY: as above; `i < len <= MAX_MEM_REGIONS`.
+            unsafe {
+                core::ptr::addr_of!(MEMORY_MAP)
+                    .cast::<MemRegion>()
+                    .add(i)
+                    .read()
+            }
+        })
+        .filter(|r| r.kind == MemRegionKind::Usable)
+}
+
 /// Backing buffer for the bootloader-supplied command-line. Copied
 /// out of the DTB during `parse_raw`, then borrowed as a `&'static
 /// str` for the rest of boot.

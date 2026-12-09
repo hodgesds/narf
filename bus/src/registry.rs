@@ -113,6 +113,19 @@ pub fn append_devices(extra: Vec<BusDevice>) {
     }
 }
 
+/// Remove the function at `addr` from the registry (`pci_destroy_dev`).
+/// Returns whether a record was removed. The caller has released its
+/// driver first (`crate::pci_remove`).
+pub fn remove_device(addr: BusAddr) -> bool {
+    let mut g = REGISTRY.lock();
+    let Some(list) = g.as_mut() else {
+        return false;
+    };
+    let before = list.len();
+    list.retain(|d| d.addr != addr);
+    list.len() != before
+}
+
 /// Boot-time initialisation. Calls into the arch-appropriate enumerate
 /// routine and installs its result. Safe to call multiple times — the
 /// most recent call wins. Returns the number of devices discovered.
@@ -135,7 +148,9 @@ pub unsafe fn init(
         let devs = unsafe { crate::x86_64::enumerate(ecam_base) };
         let n = devs.len();
         install(devs);
+        crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
+        crate::vgaarb::enumerated();
         n
     }
     #[cfg(target_arch = "aarch64")]
@@ -156,7 +171,9 @@ pub unsafe fn init(
         }
         let n = devs.len();
         install(devs);
+        crate::pci_rom::size_at_enumeration(&devices());
         pci_pm_init_all();
+        crate::vgaarb::enumerated();
         n
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

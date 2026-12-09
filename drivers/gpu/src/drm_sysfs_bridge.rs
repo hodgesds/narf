@@ -113,10 +113,26 @@ pub(crate) fn connector_property_event(card: u32, connector: u32, property: u32)
     true
 }
 
+/// Card `idx`'s primary minor (`dev->primary->kdev`), the parent of its
+/// connector devices and the kobject DRM's `change` uevents are sent on.
+pub(crate) fn card_node(idx: u32) -> Option<Arc<Kobject>> {
+    CARD_NODES
+        .lock()
+        .iter()
+        .find(|(i, _)| *i == idx)
+        .map(|(_, k)| k.clone())
+}
+
 /// Test-only: make `kobj` card `idx`'s primary minor.
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) fn __set_card_node_for_test(idx: u32, kobj: &Arc<Kobject>) {
     remember_card_node(idx, kobj);
+}
+
+/// Test-only: forget card `idx`'s primary minor again.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn __forget_card_node_for_test(idx: u32) {
+    CARD_NODES.lock().retain(|(i, _)| *i != idx);
 }
 
 /// Populate the DRM sysfs subtree for every card in the DRM registry.
@@ -133,6 +149,7 @@ pub fn populate_drm_class() {
     narf_filesystem::sysfs::populate_pci_devices();
 
     let class_drm = class_register("drm");
+    crate::drm_connector_sysfs::add_class_attrs(&class_drm);
     let cards = crate::drm_registry::cards();
 
     // systemd-udevd starts after the Stage::Late device projections have
@@ -387,6 +404,7 @@ fn populate_card_node(
     // Writable uevent so a real udevd's `udevadm trigger` re-broadcasts the ADD.
     kobject_add_uevent_attr(&kobj, card_uevent(idx, &driver));
     remember_card_node(idx, &kobj);
+    crate::drm_connector_sysfs::add_minor_attrs(&kobj, Some(pci_bdf));
 
     // Writable `vblank_offset_ns` (default 0): the render-slack tuning knob —
     // how many ns BEFORE the true simulated vblank a flip-complete event is made
@@ -507,6 +525,7 @@ fn populate_card_node(
     if !card.render_node() {
         kobject_emit_uevent(&dev_kobj, UeventAction::Add);
         kobject_emit_uevent(&kobj, UeventAction::Add);
+        crate::drm_connector_sysfs::register_connectors(idx);
         return;
     }
 
@@ -524,6 +543,7 @@ fn populate_card_node(
     }
     kobject_add_uevent_attr(&render_kobj, render_uevent(render_idx, &driver));
     render_kobj.add_symlink("subsystem", "../../../../../class/drm");
+    crate::drm_connector_sysfs::add_minor_attrs(&render_kobj, Some(pci_bdf));
 
     // `renderD<M>/device` → the SAME PCI node card<N>/device points at.
     //
@@ -587,6 +607,8 @@ fn populate_card_node(
     kobject_emit_uevent(&dev_kobj, UeventAction::Add);
     kobject_emit_uevent(&kobj, UeventAction::Add);
     kobject_emit_uevent(&render_kobj, UeventAction::Add);
+    // drm_modeset_register_all: the connectors after the minors.
+    crate::drm_connector_sysfs::register_connectors(idx);
 }
 
 /// The DRM directory a platform card's minor was created in, so an unplug
@@ -689,6 +711,7 @@ pub(crate) fn populate_platform_card_node(
     }
     kobject_emit_uevent(&pdev, UeventAction::Add);
     kobject_emit_uevent(&kobj, UeventAction::Add);
+    crate::drm_connector_sysfs::register_connectors(idx);
 }
 
 /// `drm_dev_unregister` for a platform card's minor: a `remove` uevent (udev
@@ -705,6 +728,8 @@ pub(crate) fn remove_platform_card_node(idx: u32) -> bool {
     }) else {
         return false;
     };
+    // drm_dev_unregister: the connectors go before the minor.
+    crate::drm_connector_sysfs::remove_connectors(idx);
     let card_name = format!("card{idx}");
     if let Some(kobj) = drm_dir.get_child(&card_name) {
         kobject_emit_uevent(&kobj, UeventAction::Remove);

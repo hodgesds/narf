@@ -19,20 +19,31 @@
 //! buddy via the normal `init_from_map` path, reported as a list of
 //! byte-range excludes.
 //!
-//! Hugepage allocations DO NOT fall back to coalescing buddy
-//! blocks. If the boot reservation didn't capture enough,
-//! `alloc_hugepage_*` returns `Err(Empty)` and the caller has
-//! to either retry with smaller pages or arrange to start
-//! before fragmentation eats the contiguous regions. This is
-//! the explicit Linux model (`hugepages=` boot param).
+//! The pool is also Linux's hugetlb `hstate` (`mm/hugetlb.c`): it keeps
+//! `nr_huge_pages`, `free_huge_pages`, `resv_huge_pages`,
+//! `surplus_huge_pages` and `nr_overcommit_huge_pages` per size (and the
+//! per-node splits), and [`crate::hugetlb`] resizes it at runtime —
+//! fresh 2 MiB pages come from the buddy (order 9), fresh 1 GiB pages from a
+//! fully free, naturally aligned range pulled out of the buddy
+//! (`alloc_contig_pages` without migration). A page that leaves the pool goes
+//! back where it came from: a buddy page to the buddy, a boot-carved page to
+//! the buddy as newly released reserved RAM (`free_reserved_area`).
 //!
-//! Provenance: clean-room. Pool layout patterned on Bonwick's
-//! observation (USENIX 1994 §4) that fixed-class object pools
-//! collapse into trivial stack-pop / stack-push when no
-//! coalescing is needed. No Linux mm/hugetlb sources consulted.
+//! The allocation entry points below do not take a reservation: they leave
+//! `resv_huge_pages` pages free for the mappings that reserved them
+//! (`available_huge_pages`), and they do not overcommit. `mmap(MAP_HUGETLB)`
+//! reserves first ([`crate::hugetlb::reserve_pages`], which gathers surplus
+//! pages under `nr_overcommit_hugepages`) and then dequeues against its
+//! reservation.
+//!
+//! Provenance: pool layout patterned on Bonwick's observation (USENIX 1994
+//! §4) that fixed-class object pools collapse into trivial stack-pop /
+//! stack-push when no coalescing is needed. The hstate accounting follows
+//! Linux `mm/hugetlb.c` (cited per function in `hugetlb.rs`).
 
 extern crate alloc as alloc_crate;
 
+use alloc_crate::collections::{BTreeMap, BTreeSet};
 use alloc_crate::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -99,45 +110,202 @@ pub enum HugeAllocError {
     Empty,
 }
 
-struct HugePool {
+/// Index of a size class in [`HugePool::hs`].
+impl HugeSize {
+    #[inline]
+    pub(crate) const fn idx(self) -> usize {
+        match self {
+            HugeSize::M2 => 0,
+            HugeSize::G1 => 1,
+        }
+    }
+
+    /// Bytes in one page of this size.
+    #[inline]
+    pub const fn bytes(self) -> u64 {
+        match self {
+            HugeSize::M2 => HUGEPAGE_2M_BYTES,
+            HugeSize::G1 => HUGEPAGE_1G_BYTES,
+        }
+    }
+
+    /// Base (4 KiB) frames in one page of this size.
+    #[inline]
+    pub const fn base_frames(self) -> u64 {
+        self.bytes() >> 12
+    }
+}
+
+/// One size class's pool: Linux `struct hstate` (`include/linux/hugetlb.h`).
+pub(crate) struct HState {
     /// Free pages are partitioned by physical NUMA node. Strict-node
     /// allocation is therefore one stack pop instead of a reverse scan over
     /// every reserved huge page (and one SRAT lookup per candidate).
-    free_2m: [Vec<u64>; MAX_NUMA_NODES],
-    free_1g: [Vec<u64>; MAX_NUMA_NODES],
-    /// Per-node reservation totals include allocated pages. Besides
-    /// diagnostics, these let a later reservation pre-grow each stack for all
-    /// outstanding frames so `free_hugepage` never reallocates while holding
-    /// `POOL`.
-    reserved_2m_by_node: [usize; MAX_NUMA_NODES],
-    reserved_1g_by_node: [usize; MAX_NUMA_NODES],
-    reserved_2m: usize,
-    reserved_1g: usize,
+    ///
+    /// Each stack's capacity is kept at least `nr_by_node[node]`, so
+    /// `free_hugepage` never reallocates while holding `POOL`.
+    pub(crate) free: [Vec<u64>; MAX_NUMA_NODES],
+    /// `nr_huge_pages_node`: pool pages on each node, free or in use.
+    pub(crate) nr_by_node: [usize; MAX_NUMA_NODES],
+    /// `surplus_huge_pages_node`.
+    pub(crate) surplus_by_node: [usize; MAX_NUMA_NODES],
+    /// `nr_huge_pages`.
+    pub(crate) nr: usize,
+    /// `surplus_huge_pages`.
+    pub(crate) surplus: usize,
+    /// `resv_huge_pages`: pages promised to mappings and not yet handed out.
+    pub(crate) resv: usize,
+    /// `nr_overcommit_huge_pages`.
+    pub(crate) overcommit: usize,
+    /// `max_huge_pages`: the persistent pool size the last resize settled on,
+    /// which `/proc/sys/vm/nr_hugepages` reports.
+    pub(crate) max_huge_pages: usize,
+    /// `next_nid_to_alloc` / `next_nid_to_free` round-robin cursors.
+    pub(crate) next_nid_to_alloc: usize,
+    pub(crate) next_nid_to_free: usize,
+}
+
+impl HState {
+    const fn new() -> Self {
+        const NEW_VEC: Vec<u64> = Vec::new();
+        Self {
+            free: [NEW_VEC; MAX_NUMA_NODES],
+            nr_by_node: [0; MAX_NUMA_NODES],
+            surplus_by_node: [0; MAX_NUMA_NODES],
+            nr: 0,
+            surplus: 0,
+            resv: 0,
+            overcommit: 0,
+            max_huge_pages: 0,
+            next_nid_to_alloc: 0,
+            next_nid_to_free: 0,
+        }
+    }
+
+    /// `free_huge_pages`.
+    #[inline]
+    pub(crate) fn free_total(&self) -> usize {
+        self.free.iter().map(Vec::len).sum()
+    }
+
+    /// `persistent_huge_pages(h)`.
+    #[inline]
+    pub(crate) fn persistent(&self) -> usize {
+        self.nr - self.surplus
+    }
+
+    /// `available_huge_pages(h)`: free pages no reservation has claimed.
+    #[inline]
+    pub(crate) fn available(&self) -> usize {
+        self.free_total().saturating_sub(self.resv)
+    }
+
+    /// Count one more pool page on `node` (`account_new_hugetlb_folio`),
+    /// growing that node's free stack first so a later free never
+    /// reallocates under the pool lock.
+    pub(crate) fn account_new(&mut self, node: usize) {
+        self.nr += 1;
+        self.nr_by_node[node] += 1;
+        let want = self.nr_by_node[node];
+        let have = self.free[node].len();
+        self.free[node].reserve_exact(want.saturating_sub(have));
+    }
+
+    /// Forget one pool page on `node` that is no longer on a free list
+    /// (`remove_hugetlb_folio`).
+    pub(crate) fn account_removed(&mut self, node: usize, surplus: bool) {
+        self.nr -= 1;
+        self.nr_by_node[node] -= 1;
+        if surplus {
+            self.surplus -= 1;
+            self.surplus_by_node[node] -= 1;
+        }
+    }
+}
+
+/// Where a pool page came from, which decides where it goes when the pool
+/// releases it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PageOrigin {
+    /// Carved out of boot RAM before the buddy existed.
+    Boot,
+    /// An order-9 buddy block (a fresh 2 MiB page).
+    BuddyBlock,
+    /// A free range pulled out of the buddy frame by frame (a fresh 1 GiB
+    /// page, or a piece of a demoted one).
+    BuddyRange,
+    /// Handed to [`reserve_from_regions`] after the buddy was up (tests
+    /// inject synthetic ranges this way). Nothing proves it is RAM the buddy
+    /// may own, so it never leaves the pool.
+    Foreign,
+}
+
+pub(crate) struct HugePool {
+    pub(crate) hs: [HState; 2],
+    /// Pool pages carved from boot RAM and not yet released to the buddy.
+    pub(crate) boot_carved: BTreeSet<u64>,
+    /// Pool pages that are order-9 buddy blocks.
+    pub(crate) from_buddy_block: BTreeSet<u64>,
+    /// Pool pages pulled out of the buddy as frame ranges: base → frames.
+    pub(crate) from_buddy_range: BTreeMap<u64, u64>,
+    /// `h->demote_order` of the 1 GiB hstate.
+    pub(crate) demote_to: Option<HugeSize>,
 }
 
 impl HugePool {
     const fn new() -> Self {
-        const NEW_VEC: Vec<u64> = Vec::new();
         Self {
-            free_2m: [NEW_VEC; MAX_NUMA_NODES],
-            free_1g: [NEW_VEC; MAX_NUMA_NODES],
-            reserved_2m_by_node: [0; MAX_NUMA_NODES],
-            reserved_1g_by_node: [0; MAX_NUMA_NODES],
-            reserved_2m: 0,
-            reserved_1g: 0,
+            hs: [HState::new(), HState::new()],
+            boot_carved: BTreeSet::new(),
+            from_buddy_block: BTreeSet::new(),
+            from_buddy_range: BTreeMap::new(),
+            demote_to: Some(HugeSize::M2),
         }
     }
 
     #[inline]
-    fn free_mut(&mut self, size: HugeSize, node: usize) -> &mut Vec<u64> {
-        match size {
-            HugeSize::M2 => &mut self.free_2m[node],
-            HugeSize::G1 => &mut self.free_1g[node],
+    pub(crate) fn free_mut(&mut self, size: HugeSize, node: usize) -> &mut Vec<u64> {
+        &mut self.hs[size.idx()].free[node]
+    }
+
+    #[inline]
+    pub(crate) fn origin(&self, phys: u64) -> PageOrigin {
+        if self.from_buddy_block.contains(&phys) {
+            PageOrigin::BuddyBlock
+        } else if self.from_buddy_range.contains_key(&phys) {
+            PageOrigin::BuddyRange
+        } else if self.boot_carved.contains(&phys) {
+            PageOrigin::Boot
+        } else {
+            PageOrigin::Foreign
         }
+    }
+
+    /// Record where a page entering the pool came from.
+    pub(crate) fn record_origin(&mut self, phys: u64, size: HugeSize, origin: PageOrigin) {
+        match origin {
+            PageOrigin::Boot => {
+                self.boot_carved.insert(phys);
+            }
+            PageOrigin::BuddyBlock => {
+                self.from_buddy_block.insert(phys);
+            }
+            PageOrigin::BuddyRange => {
+                self.from_buddy_range.insert(phys, size.base_frames());
+            }
+            PageOrigin::Foreign => {}
+        }
+    }
+
+    /// Drop the origin record of a page leaving the pool.
+    pub(crate) fn forget_origin(&mut self, phys: u64) {
+        self.from_buddy_block.remove(&phys);
+        self.from_buddy_range.remove(&phys);
+        self.boot_carved.remove(&phys);
     }
 }
 
-static POOL: IrqSafeSpinLock<HugePool> = IrqSafeSpinLock::new(HugePool::new());
+pub(crate) static POOL: IrqSafeSpinLock<HugePool> = IrqSafeSpinLock::new(HugePool::new());
 
 /// References to a hugepage BEYOND the one its allocation created.
 ///
@@ -253,31 +421,19 @@ pub unsafe fn reserve_from_regions(
         }
     }
 
-    let mut added_2m = [0usize; MAX_NUMA_NODES];
-    let mut added_1g = [0usize; MAX_NUMA_NODES];
-    for &(_, size, node) in &claims {
-        match size {
-            HugeSize::M2 => added_2m[node] += 1,
-            HugeSize::G1 => added_1g[node] += 1,
-        }
-    }
-
+    // The one boot call runs before the buddy exists; those pages are boot
+    // RAM the pool may later release to the buddy. A call made once the
+    // buddy is up (tests hand in synthetic ranges) proves nothing about the
+    // range, so its pages never leave the pool.
+    let boot = !frame::allocator_initialised();
     let mut pool = POOL.lock();
-    for node in 0..MAX_NUMA_NODES {
-        let target_2m = pool.reserved_2m_by_node[node].saturating_add(added_2m[node]);
-        let target_1g = pool.reserved_1g_by_node[node].saturating_add(added_1g[node]);
-        let len_2m = pool.free_2m[node].len();
-        let len_1g = pool.free_1g[node].len();
-        pool.free_2m[node].reserve_exact(target_2m.saturating_sub(len_2m));
-        pool.free_1g[node].reserve_exact(target_1g.saturating_sub(len_1g));
-        pool.reserved_2m_by_node[node] = target_2m;
-        pool.reserved_1g_by_node[node] = target_1g;
-    }
     for (phys, size, node) in claims {
-        pool.free_mut(size, node).push(phys);
-        match size {
-            HugeSize::M2 => pool.reserved_2m += 1,
-            HugeSize::G1 => pool.reserved_1g += 1,
+        let hs = &mut pool.hs[size.idx()];
+        hs.account_new(node);
+        hs.max_huge_pages += 1;
+        hs.free[node].push(phys);
+        if boot {
+            pool.boot_carved.insert(phys);
         }
     }
     excludes
@@ -311,9 +467,9 @@ fn next_unprotected(
     }
 }
 
-/// Allocate one 2 MiB hugepage from the boot-reserved pool.
-/// Returns `Err(Empty)` if the pool is exhausted — does NOT fall
-/// back to coalescing buddy blocks.
+/// Allocate one 2 MiB hugepage from the pool.
+/// Returns `Err(Empty)` if the pool has no unreserved free page — does NOT
+/// fall back to the buddy (only an overcommitting reservation does).
 pub fn alloc_hugepage_2m() -> Result<HugeFrame, HugeAllocError> {
     alloc_hugepage_local(HugeSize::M2)
 }
@@ -346,6 +502,11 @@ pub fn alloc_hugepage_with(
 ) -> Result<HugeFrame, HugeAllocError> {
     let plan = plan_policy(policy, local)?;
     let mut pool = POOL.lock();
+    // `dequeue_hugetlb_folio_vma` without a reservation: leave every
+    // reserved page for the mapping that reserved it.
+    if pool.hs[size.idx()].available() == 0 {
+        return Err(HugeAllocError::Empty);
+    }
     let (frame, node) = alloc_from_pool(&mut pool, size, &plan)?;
     drop(pool);
     account_policy_allocation(&plan, node, frame.size_bytes() >> 12);
@@ -363,6 +524,28 @@ pub fn alloc_hugepages_with(
     policies: &[Mempolicy],
     local: usize,
 ) -> Result<Vec<HugeFrame>, HugeAllocError> {
+    alloc_batch(size, policies, local, false)
+}
+
+/// [`alloc_hugepages_with`] for a caller that holds a reservation for
+/// `policies.len()` pages (taken with [`crate::hugetlb::reserve_pages`]):
+/// the pages come out of the reserved part of the pool and the reservation
+/// is consumed (`alloc_hugetlb_folio` with `vma_has_reserves`). On failure
+/// the reservation is left for the caller to return.
+pub fn alloc_reserved_hugepages_with(
+    size: HugeSize,
+    policies: &[Mempolicy],
+    local: usize,
+) -> Result<Vec<HugeFrame>, HugeAllocError> {
+    alloc_batch(size, policies, local, true)
+}
+
+fn alloc_batch(
+    size: HugeSize,
+    policies: &[Mempolicy],
+    local: usize,
+    reserved: bool,
+) -> Result<Vec<HugeFrame>, HugeAllocError> {
     let mut plans = Vec::with_capacity(policies.len());
     for &policy in policies {
         plans.push(plan_policy(policy, local)?);
@@ -370,6 +553,17 @@ pub fn alloc_hugepages_with(
     let mut frames: Vec<HugeFrame> = Vec::with_capacity(plans.len());
 
     let mut pool = POOL.lock();
+    {
+        let hs = &pool.hs[size.idx()];
+        let enough = if reserved {
+            hs.resv >= plans.len()
+        } else {
+            hs.available() >= plans.len()
+        };
+        if !enough {
+            return Err(HugeAllocError::Empty);
+        }
+    }
     for plan in &mut plans {
         let Some((frame, node)) = alloc_from_pool(&mut pool, size, plan).ok() else {
             // Each pop created at least one free slot in its original node
@@ -382,6 +576,9 @@ pub fn alloc_hugepages_with(
         };
         plan.selected_node = node;
         frames.push(frame);
+    }
+    if reserved {
+        pool.hs[size.idx()].resv -= frames.len();
     }
     drop(pool);
 
@@ -514,6 +711,9 @@ pub(crate) fn alloc_hugepage_on(size: HugeSize, node: usize) -> Result<HugeFrame
         return Err(HugeAllocError::Empty);
     }
     let mut pool = POOL.lock();
+    if pool.hs[size.idx()].available() == 0 {
+        return Err(HugeAllocError::Empty);
+    }
     let phys = pool
         .free_mut(size, node)
         .pop()
@@ -538,13 +738,32 @@ pub fn free_hugepage(frame: HugeFrame) {
         }
     }
     let node = frame.node().min(MAX_NUMA_NODES - 1);
-    let mut pool = POOL.lock();
-    pool.free_mut(frame.size, node).push(frame.phys);
+    let release = {
+        let mut pool = POOL.lock();
+        // `free_huge_folio`: a page freed on a node that carries surplus
+        // pages leaves the pool instead of rejoining the free list, which is
+        // how a pool shrunk below its in-use count, or grown by overcommit,
+        // settles back to its persistent size.
+        let origin = pool.origin(frame.phys);
+        let hs = &mut pool.hs[frame.size.idx()];
+        if hs.surplus_by_node[node] > 0 && origin != PageOrigin::Foreign {
+            hs.account_removed(node, true);
+            pool.forget_origin(frame.phys);
+            Some(origin)
+        } else {
+            hs.free[node].push(frame.phys);
+            None
+        }
+    };
+    if let Some(origin) = release {
+        crate::hugetlb::release_page(frame.phys, frame.size, origin);
+    }
 }
 
 /// Snapshot of pool state for diagnostics + tests.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct HugeStats {
+    /// Pool pages of each size, free or in use (`nr_huge_pages`).
     pub reserved_2m: usize,
     pub reserved_1g: usize,
     pub free_2m: usize,
@@ -562,10 +781,10 @@ pub struct HugeNodeStats {
 pub fn stats() -> HugeStats {
     let pool = POOL.lock();
     HugeStats {
-        reserved_2m: pool.reserved_2m,
-        reserved_1g: pool.reserved_1g,
-        free_2m: pool.free_2m.iter().map(Vec::len).sum(),
-        free_1g: pool.free_1g.iter().map(Vec::len).sum(),
+        reserved_2m: pool.hs[0].nr,
+        reserved_1g: pool.hs[1].nr,
+        free_2m: pool.hs[0].free_total(),
+        free_1g: pool.hs[1].free_total(),
     }
 }
 
@@ -579,7 +798,25 @@ pub fn node_stats(node: usize) -> HugeNodeStats {
     }
     let pool = POOL.lock();
     HugeNodeStats {
-        free_2m: pool.free_2m[node].len(),
-        free_1g: pool.free_1g[node].len(),
+        free_2m: pool.hs[0].free[node].len(),
+        free_1g: pool.hs[1].free[node].len(),
     }
+}
+
+/// Test seam: drop an in-use page that [`reserve_from_regions`] took from a
+/// synthetic range after boot (so it can never be released) from the pool's
+/// accounting, after the test has drained it. `false` for any other page.
+pub fn __forget_foreign_for_test(frame: HugeFrame) -> bool {
+    let node = frame.node().min(MAX_NUMA_NODES - 1);
+    let mut pool = POOL.lock();
+    if pool.origin(frame.phys) != PageOrigin::Foreign {
+        return false;
+    }
+    let hs = &mut pool.hs[frame.size.idx()];
+    if hs.nr_by_node[node] == 0 || hs.free[node].contains(&frame.phys) {
+        return false;
+    }
+    hs.account_removed(node, false);
+    hs.max_huge_pages = hs.max_huge_pages.saturating_sub(1);
+    true
 }

@@ -346,13 +346,17 @@ fn smoke_usb_sysfs_ext_authorization() -> TestResult {
         if show(&path, "authorized") != "0\n" {
             return Err("an unauthorized device must read 0");
         }
-        // authorized=1: reads 1 at once, the supervisor re-enumerates and
-        // the gate now admits it.
+        // authorized=1: reads 1 at once, and the supervisor configures the
+        // device in place.
         store(&path, "authorized", "1\n").map_err(|_| "authorized=1 refused")?;
         if show(&path, "authorized") != "1\n"
-            || usb_authorization::__take_pending_for_test(CONTROLLER) != alloc::vec![(1, 0x2)]
+            || usb_authorization::__device_work_for_test(CONTROLLER) != alloc::vec![(1, 0x2, true)]
         {
-            return Err("authorized=1 must queue a re-enumeration");
+            return Err("authorized=1 must queue an in-place authorization");
+        }
+        usb_authorization::__mark_applied_for_test((CONTROLLER, 1, 0x2), true);
+        if !usb_authorization::__device_work_for_test(CONTROLLER).is_empty() {
+            return Err("an applied decision must leave no work");
         }
         if !usb_authorization::__admit_for_test(7, (CONTROLLER, 1, 0x2)) {
             return Err("the decision must survive re-enumeration");
@@ -366,13 +370,13 @@ fn smoke_usb_sysfs_ext_authorization() -> TestResult {
             return Err("authorized=0 must read 0 at once");
         }
         store(&path, "authorized", "1").map_err(|_| "authorized=1 refused")?;
-        if !usb_authorization::__take_pending_for_test(CONTROLLER).is_empty() {
-            return Err("a withdrawn decision must not re-enumerate");
+        if !usb_authorization::__device_work_for_test(CONTROLLER).is_empty() {
+            return Err("a withdrawn decision must leave no work");
         }
         // Writing the current value does nothing.
         store(&path, "authorized", "y").map_err(|_| "authorized=y refused")?;
-        if !usb_authorization::__take_pending_for_test(CONTROLLER).is_empty() {
-            return Err("an unchanged decision must not re-enumerate");
+        if !usb_authorization::__device_work_for_test(CONTROLLER).is_empty() {
+            return Err("an unchanged decision must leave no work");
         }
         // Unplugging root port 1 ends every decision below it.
         usb_authorization::__port_disconnected_for_test(CONTROLLER, 1, 0);

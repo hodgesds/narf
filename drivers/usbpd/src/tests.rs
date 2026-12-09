@@ -371,11 +371,9 @@ kernel_test_in!(
 
 fn smoke_tcpc_connector_published_to_both_registries() -> TestResult {
     // Reset both registries (mirrors extcon sysfs_bridge tests' reset()).
-    narf_drivers_extcon::class::REGISTRY.lock().clear();
-    narf_drivers_extcon::typec_class::TYPEC_REGISTRY
-        .lock()
-        .clear();
-    let conn = crate::publish_tcpc_connector("test-bus@0x22");
+    narf_drivers_extcon::class::__reset_for_test();
+    narf_drivers_extcon::typec_class::__reset_for_test();
+    let conn = crate::publish_tcpc_connector("test-bus@0x22", None);
     // Publication → both registries, exactly once.
     if narf_drivers_extcon::typec_class::TYPEC_REGISTRY
         .lock()
@@ -387,6 +385,10 @@ fn smoke_tcpc_connector_published_to_both_registries() -> TestResult {
     if narf_drivers_extcon::class::lookup("typec-test-bus@0x22").is_none() {
         return TestResult::Fail("extcon REGISTRY missing the TCPC connector");
     }
+    // extcon_dev_register: the connector is /sys/class/extcon/extcon0.
+    if narf_drivers_extcon::class::device_id(&*conn) != Some(0) {
+        return TestResult::Fail("TCPC connector not published as extcon0");
+    }
     // Initial class observation: an unattached port reads Dual/Dual.
     if conn.power_role() != narf_drivers_extcon::typec::PowerRole::Dual
         || conn.data_role() != narf_drivers_extcon::typec::DataRole::Dual
@@ -394,7 +396,7 @@ fn smoke_tcpc_connector_published_to_both_registries() -> TestResult {
         return TestResult::Fail("new TCPC connector should read Dual/Dual");
     }
     // A second binding is a second object, not a second entry for the first.
-    let _ = crate::publish_tcpc_connector("test-bus@0x38");
+    let _ = crate::publish_tcpc_connector("test-bus@0x38", None);
     if narf_drivers_extcon::typec_class::TYPEC_REGISTRY
         .lock()
         .len()
@@ -402,6 +404,9 @@ fn smoke_tcpc_connector_published_to_both_registries() -> TestResult {
     {
         return TestResult::Fail("second TCPC binding should add a second registry entry");
     }
+    // Leave no ports behind for later smokes.
+    narf_drivers_extcon::class::__reset_for_test();
+    narf_drivers_extcon::typec_class::__reset_for_test();
     TestResult::Pass
 }
 kernel_test_in!(

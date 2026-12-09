@@ -26,6 +26,9 @@ narf-bus          = { path = "../../bus" }
 narf-capabilities = { path = "../../capabilities" }
 narf-time         = { path = "../../time" }
 narf-firmware-smbios = { path = "../../firmware/smbios" }
+# i2c-dev: /dev/i2c-N, /sys/class/i2c-dev and /sys/bus/i2c (i2c_dev.rs).
+narf-filesystem   = { path = "../../filesystem" }
+narf-block        = { path = "../../block" }
 async-trait       = "0.1"
 
 [features]

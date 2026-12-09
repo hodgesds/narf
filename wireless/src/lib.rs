@@ -318,6 +318,15 @@ pub trait WirelessNetIface: Interface {
         false
     }
 
+    /// Linux drives this radio through mac80211 (a SoftMAC `ieee80211_hw`)
+    /// rather than as a cfg80211 FullMAC device, so its debugfs directory
+    /// `ieee80211/phy<N>/` also carries mac80211's per-hw and per-netdev
+    /// files (`net/mac80211/debugfs.c`). The default is the cfg80211-only
+    /// view.
+    fn mac80211_hw(&self) -> bool {
+        false
+    }
+
     /// The family's actual P2P role subset for wiphy advertisement. This is
     /// consulted only when WirelessModes::P2P is present; values outside
     /// CLIENT8/GO9/DEVICE10 and duplicates are ignored. The default retains

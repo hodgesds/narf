@@ -72,6 +72,42 @@ struct Flags {
     ws_id: Option<u32>,
     /// The attached source's statistics (reset with the source).
     stats: WakeupStats,
+    /// When the source was attached (`wakeup_source_add` order; 0 with
+    /// none): `wakeup_sources` lists the newest first.
+    attach_seq: u64,
+}
+
+/// The next [`Flags::attach_seq`].
+static ATTACH_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// `deleted_ws`: the statistics of every destroyed source that saw an
+/// event, summed (`wakeup_source_record`).
+static DELETED: IrqSafeSpinLock<WakeupStats> = IrqSafeSpinLock::new(WakeupStats {
+    event_count: 0,
+    active_count: 0,
+    relax_count: 0,
+    expire_count: 0,
+    wakeup_count: 0,
+    active: false,
+    total_time_ns: 0,
+    max_time_ns: 0,
+    last_time_ns: 0,
+    timer_expires_ns: 0,
+});
+
+/// `wakeup_source_record`.
+fn record_deleted(ws: &WakeupStats) {
+    if ws.event_count == 0 {
+        return;
+    }
+    let mut d = DELETED.lock();
+    d.total_time_ns += ws.total_time_ns;
+    d.max_time_ns = d.max_time_ns.max(ws.max_time_ns);
+    d.event_count += ws.event_count;
+    d.active_count += ws.active_count;
+    d.relax_count += ws.relax_count;
+    d.expire_count += ws.expire_count;
+    d.wakeup_count += ws.wakeup_count;
 }
 
 static TABLE: IrqSafeSpinLock<Vec<(BusAddr, Flags)>> = IrqSafeSpinLock::new(Vec::new());
@@ -149,6 +185,7 @@ pub fn device_wakeup_enable(
         f.wakeup = true;
         f.stats = WakeupStats::default();
         f.ws_id = Some(ws_id_alloc());
+        f.attach_seq = ATTACH_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         Ok(())
     })??;
     wakeup_source_sysfs(device, true);
@@ -175,7 +212,12 @@ fn ws_id_free(id: u32) {
 /// (`dev_name(dev)`: `ssss:bb:dd.f` for a PCI function).
 pub fn wakeup_source(device: &BusDevice) -> Option<(u32, alloc::string::String)> {
     let id = flags(device).ws_id?;
-    let name = match device.addr {
+    Some((id, ws_name(device.addr)))
+}
+
+/// `ws->name` of a device's source: `dev_name(dev)`.
+fn ws_name(addr: BusAddr) -> alloc::string::String {
+    match addr {
         BusAddr::Pcie(a) => alloc::format!(
             "{:04x}:{:02x}:{:02x}.{}",
             a.segment,
@@ -184,8 +226,65 @@ pub fn wakeup_source(device: &BusDevice) -> Option<(u32, alloc::string::String)>
             a.function
         ),
         other => alloc::format!("{other:?}"),
+    }
+}
+
+/// `print_wakeup_source_stats`: one line, the active source's running
+/// time folded in (`now_ns` monotonic); no autosleep, so
+/// `prevent_suspend_time` is 0.
+fn wakeup_stats_line(out: &mut alloc::string::String, name: &str, ws: &WakeupStats, now_ns: u64) {
+    let ms = |ns: u64| ns / 1_000_000;
+    let (mut total, mut max) = (ws.total_time_ns, ws.max_time_ns);
+    let active = if ws.active {
+        let active = now_ns.saturating_sub(ws.last_time_ns);
+        total += active;
+        max = max.max(active);
+        active
+    } else {
+        0
     };
-    Some((id, name))
+    out.push_str(&alloc::format!(
+        "{name:<12}\t{}\t\t{}\t\t{}\t\t{}\t\t{}\t\t{}\t\t{}\t\t{}\t\t0\n",
+        ws.active_count,
+        ws.event_count,
+        ws.wakeup_count,
+        ws.expire_count,
+        ms(active),
+        ms(total),
+        ms(max),
+        ms(ws.last_time_ns),
+    ));
+}
+
+/// `/sys/kernel/debug/wakeup_sources` (`wakeup_sources_stats_seq_*`): the
+/// header, each attached source newest first, then `deleted` — which
+/// Linux prints only after a non-empty list.
+pub fn wakeup_sources_stats_text() -> alloc::string::String {
+    let now = now_ns();
+    let mut sources: Vec<(u64, BusAddr, WakeupStats)> = TABLE
+        .lock()
+        .iter_mut()
+        .filter(|(_, f)| f.ws_id.is_some() && f.wakeup)
+        .map(|(addr, f)| {
+            f.stats.expire(now);
+            (f.attach_seq, *addr, f.stats)
+        })
+        .collect();
+    sources.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut out = alloc::string::String::from(
+        "name\t\tactive_count\tevent_count\twakeup_count\t\
+         expire_count\tactive_since\ttotal_time\tmax_time\t\
+         last_change\tprevent_suspend_time\n",
+    );
+    if sources.is_empty() {
+        return out;
+    }
+    for (_, addr, ws) in &sources {
+        wakeup_stats_line(&mut out, &ws_name(*addr), ws, now);
+    }
+    let deleted = *DELETED.lock();
+    wakeup_stats_line(&mut out, "deleted", &deleted, now);
+    out
 }
 
 /// `wakeup_source_sysfs_add` / `wakeup_source_sysfs_remove` through the
@@ -217,8 +316,12 @@ pub fn device_wakeup_disable(
             if f.stats.active {
                 f.stats.deactivate(now_ns());
             }
+            if f.wakeup {
+                record_deleted(&f.stats);
+            }
             f.wakeup = false;
             f.stats = WakeupStats::default();
+            f.attach_seq = 0;
             if let Some(id) = f.ws_id.take() {
                 ws_id_free(id);
             }
@@ -594,4 +697,46 @@ pub fn set_sysfs_hook(hook: SysfsHook) {
 #[doc(hidden)]
 pub fn __test_swap_sysfs_hook(hook: Option<SysfsHook>) -> Option<SysfsHook> {
     core::mem::replace(&mut *SYSFS_HOOK.lock(), hook)
+}
+
+#[cfg(feature = "kernel-test")]
+mod wakeup_sources_tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// `print_wakeup_source_stats`' columns: `%-12s` name, counts, then
+    /// active_since / total / max / last_change / prevent_suspend in ms,
+    /// an active source's running time folded into total and max.
+    fn smoke_wakeup_sources_stats_line() -> TestResult {
+        let ws = WakeupStats {
+            event_count: 5,
+            active_count: 4,
+            relax_count: 3,
+            expire_count: 1,
+            wakeup_count: 2,
+            active: true,
+            total_time_ns: 30_000_000,
+            max_time_ns: 20_000_000,
+            last_time_ns: 1_000_000_000,
+            timer_expires_ns: 0,
+        };
+        let mut out = alloc::string::String::new();
+        wakeup_stats_line(&mut out, "0000:00:14.0", &ws, 1_025_000_000);
+        if out != "0000:00:14.0\t4\t\t5\t\t2\t\t1\t\t25\t\t55\t\t25\t\t1000\t\t0\n" {
+            return TestResult::Fail("active source line");
+        }
+        out.clear();
+        wakeup_stats_line(&mut out, "deleted", &WakeupStats::default(), 7);
+        if out != "deleted     \t0\t\t0\t\t0\t\t0\t\t0\t\t0\t\t0\t\t0\t\t0\n" {
+            return TestResult::Fail("deleted line");
+        }
+        if !wakeup_sources_stats_text().starts_with(
+            "name\t\tactive_count\tevent_count\twakeup_count\texpire_count\t\
+             active_since\ttotal_time\tmax_time\tlast_change\tprevent_suspend_time\n",
+        ) {
+            return TestResult::Fail("header");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bus/wakeup_sources", smoke_wakeup_sources_stats_line);
 }

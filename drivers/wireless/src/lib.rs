@@ -77,6 +77,8 @@ pub use narf_drivers_wireless_rtw::{rtw88, rtw89};
 #[cfg(feature = "kernel-test")]
 mod e2e_tests;
 
+pub mod ieee80211_debugfs;
+
 #[cfg(feature = "kernel-test")]
 mod firmware_asset_tests;
 
@@ -118,6 +120,8 @@ impl narf_power::system_pm::AsyncSystemPm for Mt76SystemPm {
 }
 
 pub fn register_initcalls() {
+    // cfg80211's `ieee80211/` debugfs directory and its per-wiphy files.
+    ieee80211_debugfs::init();
     // cfg80211's per-wiphy rfkill: every wiphy is one `wlan` radio of the
     // rfkill core, so `/dev/rfkill`, the sysfs class and the airplane key
     // block and unblock it.

@@ -354,7 +354,7 @@ size except quick and block read. SMBus-only hosts override both.
 
 | `I2cError` | Linux errno |
 |---|---|
-| `Nack` | `-ENXIO` |
+| `Nack` | `-ENXIO` from an SMBus host, `-EREMOTEIO` from an I2C master |
 | `Timeout` | `-ETIMEDOUT` |
 | `Busy` | `-EBUSY` |
 | `Unsupported` | `-EOPNOTSUPP` |
@@ -440,6 +440,46 @@ error reaches `write(2)` as its Linux errno:
 Not ported from Linux spd5118: the nvmem EEPROM view, thermal-zone
 registration, and the register cache across suspend.
 
+**Adapters and i2c-dev** (`registry`, `xfer`, `i2c_dev`):
+
+- `registry::add_adapter` / `register_unique` give each bus an
+  `I2cAdapter` with the lowest free bus number (`idr_alloc`), `retries`
+  (default 0) and `timeout_ms` (default 1000). `del_adapter` frees the
+  number and drops the adapter's clients and nodes.
+- `I2cBus` gained `master_xfer(&mut [I2cMsg])` (Linux `i2c_msg`, flags
+  `msg_flags::I2C_M_*`; the default runs one `transfer` to one 7-bit
+  target and refuses zero-length messages, `I2C_M_TEN`, `NOSTART` and
+  `RECV_LEN` with `Unsupported`), `adapter_name()` (the Linux
+  `adap->name`, e.g. "Synopsys DesignWare I2C adapter", "SMBus I801
+  adapter at 0000:00:1f.4"), `sysfs_parent()` (the `/sys/devices` path of
+  the parent device) and `linux_errno(I2cError)`.
+- `xfer::transfer` is `i2c_transfer` with the arbitration-loss retry
+  loop; `xfer::smbus_xfer` is `__i2c_smbus_xfer`: block-length checks,
+  native `smbus_xfer` first, then `i2c_smbus_xfer_emulated` (PEC, process
+  call, I2C block) when the adapter has `I2C_FUNC_I2C`. Both return
+  positive Linux errnos.
+- Each adapter is published as `/sys/devices/<parent>/i2c-<N>` (`name`,
+  0200 `new_device` / `delete_device`, `uevent`, `subsystem`), the link
+  `/sys/bus/i2c/devices/i2c-<N>`, the class device
+  `/sys/class/i2c-dev/i2c-<N>` (`name`, `dev` = `89:<N>`, `uevent`) with
+  `/sys/dev/char/89:<N>`, and `/dev/i2c-<N>` (char 89:N, 0600 root:root).
+  Clients appear as `<N>-<addr %04x>` with `name`, `modalias`
+  (`i2c:<name>`) and `uevent` (`MODALIAS=`).
+- `/dev/i2c-<N>` implements `read`, `write` (8192-byte cap) and
+  `I2C_RETRIES`, `I2C_TIMEOUT`, `I2C_SLAVE`, `I2C_SLAVE_FORCE`,
+  `I2C_TENBIT`, `I2C_FUNCS`, `I2C_RDWR` (≤ 42 messages), `I2C_PEC`,
+  `I2C_SMBUS` with `i2cdev_ioctl`'s checks and errnos. `I2C_SLAVE` is
+  `EBUSY` while a bound client (`I2cClient::mark_bound`, set by a client
+  driver's successful probe) owns the address.
+- **Gate:** opening `/dev/i2c-<N>` needs `CAP_SYS_RAWIO` in addition to
+  the file mode (Linux checks the mode only). The descriptor reaches every
+  target on the bus with no driver in between, so NARF treats it like
+  other raw device channels.
+- Gaps: `I2C_TIMEOUT` bounds only the core retry loop (controller
+  drivers keep fixed completion budgets); ten-bit and slave-mode
+  `new_device` addresses are refused with `ENOSYS`; an SMBus-only
+  adapter's `read`/`write` fail with `EINVAL` instead of `EOPNOTSUPP`.
+
 ### 3.9 AMD PMF static power slider (`narf_drivers_platform::amd_pmf`)
 
 `amd_pmf` ports the static-slider ("SPS") part of Linux
@@ -450,6 +490,17 @@ HID is one of `AMDI0102`, `AMDI0103`, `AMDI0105`, `AMDI0107` or `AMDI0108`.
 `AMDI0100` binds only with `amd_pmf.force_load`, which is parsed like
 `param_set_bool`. The root complex `00:00.0` must be Rembrandt, Phoenix or a
 1Ah M20H/M60H part.
+
+**Intel PMC core.** `intel_pmc_core` (Linux `intel/pmc/core.c`) binds on
+TGL-L / ADL-P / RPL-P (`tgl_reg_map`) and ADL-S / RPL / RPL-S / BTL
+(`adl_reg_map`). PWRMBASE is the LPIT SLP_S0 counter address less the map's
+counter offset, else `0xFE000000`. `Pmc` reads it through `Regs`
+(`read32`/`read8`/`write32`) and backs `/sys/kernel/debug/pmc_core/`:
+`slp_s0_residency_usec`, `pch_ip_power_gating_status`, `ltr_show`,
+`ltr_ignore`, `ltr_restore`, `package_cstate_show`,
+`substate_residencies` and `lpm_latch_mode`. The LPM status registers,
+`substate_requirements` (ACPI `_DSM`) and the suspend-time LTR ignore are
+not ported.
 
 **SMU mailbox.** `amd_smu` holds the mailbox that `amd_pmc` and `amd_pmf`
 share:
@@ -668,6 +719,90 @@ access — take the ACPI global lock before the gate, failing after
 `EcGlobalLockTimeout`). `io` is 0400 and a write is `EINVAL`
 unless the command line has `ec_sys.write_support=1` (then 0600 and writes
 go through `AcpiEc::write_byte`). `/sys/class/ec/ec0` is unchanged.
+
+### 3.13 CMOS RTC alarm (`narf_drivers_platform::rtc_cmos`)
+
+The `rtc-cmos` initcall (x86_64, Stage::Subsys) registers the CMOS alarm
+as `rtc0`'s `narf_filesystem::rtc_class::RtcHardware` when an FADT exists
+and its IAPC_BOOT_ARCH does not set `NO_CMOS_RTC`. It ports rtc-cmos's
+alarm half: `cmos_validate_alarm` (one day; one month with the FADT
+`DAY_ALRM` index; one year with `MON_ALRM` too), `cmos_set_alarm` (BCD or
+binary, `0xff` "don't care", written outside the update cycle), and the
+CMOS time read with the FADT `CENTURY` index (`narf_acpi::FadtPm` carries
+`day_alarm`, `month_alarm`, `century`, `fixed_rtc`, `no_cmos_rtc`). IRQ 8
+is not routed, so the alarm always uses Linux's `use_acpi_alarm` path:
+arming sets `RTC_EN` (after clearing `RTC_STS`), disarming clears it, and
+`PlatformEvent::RtcAlarm` from the SCI drain runs `rtc_handler` →
+`cmos_interrupt` → the class core's timer work. `RTC_EN` is also what
+wakes s2idle and S3 (`rtcwake`). The class core keeps its own REALTIME
+hrtimer for the same instant, so an alarm is delivered at runtime even
+where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
+`rtc_cmos rtc_cmos` (the platform-device name; NARF has no PNP bus).
+aarch64 has no alarm hardware: NARF has a PL031 codec but no PL031
+driver, so `rtc0` there has no `RTC_FEATURE_ALARM`.
+
+### 3.14 Battery hooks and charge control (`narf_drivers_platform::{battery_hook, battery_charge}`)
+
+`battery_hook_register(Arc<dyn BatteryHook>) -> HookId` and
+`battery_hook_unregister(HookId)` port `drivers/acpi/battery.c`: a new
+hook is offered every published battery and is dropped (removed from every
+battery) if one refuses it; a battery published later is offered to every
+hook, and a hook that refuses it is unloaded; unregistering an unloaded hook
+is ignored. `acpi_bid(&Battery)` is the battery's ACPI device name, which
+the vendor hooks compare as Linux compares the power-supply name. Hooks
+reach firmware through `trait AcpiMethods { has_method, evaluate }`
+(`AmlMethods` is the interpreter) so smokes can supply a method table.
+`battery_charge` holds the vendor hooks, each probed from its platform
+driver's init and reading the firmware on every access: ThinkPad (HKEY
+`BCTG`/`BCCS`/`BCSG`/`BCSS`/`BDSG`/`BDSS`/`BICG`/`BICS`: thresholds, the
+`charge_start_threshold`/`charge_stop_threshold` aliases and
+`charge_behaviour`, with `battery_quirk_table`), System76 (EC
+`GBCT`/`SBCT`), ASUS (WMI `DEVS` on `RSOC`: end threshold only, cached
+because the firmware has no read), IdeaPad (`GBMD`/`SBMC` as the
+`charge_types` extension), HP (`HPWMI_BATTERY_CHARGE_MODE` as the
+`charge_behaviour` extension, on the boards in Linux's quirk table) and
+Acer (acer-wmi-battery: `temp` and the health mode as `charge_types`).
+Dell and Samsung are not ported: Dell needs the dell-smbios token layer
+(the SMBIOS 0xDA token table; the SMBIOS-over-WMI call transport, sized
+by the WMI descriptor, is `dell_laptop::smbios_wmi_call`) and Samsung
+the SABI SMI interface, which NARF does not have.
+
+### 3.15 Intel PMC IPC and PMC USB mux (`narf_drivers_platform::{intel_scu_ipc, intel_pmc_mux}`)
+
+`intel_scu_ipc` is the SCU / PMC IPC mailbox (Linux `intel_scu_ipc.c`,
+`intel_scu_pltdrv.c`): the first memory resource of each present ACPI
+`INTC1026` device (`-ENOMEM` without one) is the register block, one device
+registers (`-EBUSY` for a second) with the class device
+`/sys/class/intel_scu_ipc/intel_scu_ipc`. `IntelScuIpcDev::command_with_size`
+/ `command` / `simple_command` keep Linux's layout (write buffer 0x80, read
+buffer 0x90, command `(size << 16) | (sub << 12) | cmd | IPC_IOC`, at most
+16 bytes each way, `-EINVAL` past that) and outcomes (`-EBUSY` when the
+mailbox is busy at the start, `-ETIMEDOUT` after `IPC_TIMEOUT` = 10 s,
+`-EIO` on the error bit). The commands are futures that sleep: they wait
+for a `narf_lib` mutex (one command at a time) and sleep 25–100 µs between
+status reads (`readx_poll_timeout`), so callers await them from task
+context holding no spinlock. The completion IRQ is not requested (status is
+always polled).
+
+`intel_pmc_mux` binds each present `INTC105C` device (Linux
+`intel_pmc_mux.c`) once the IPC exists (`-EPROBE_DEFER`), at most four
+connector child nodes (`-ERANGE`), and the first present IOM of
+`INTC1072` / `INTC1079` / `INTC107A` / `INTC10EA` (`-ENODEV`), whose status
+register for a port is at `offset + (usb3-port-number - 1) * size`. Each
+connector node (`usb2-port-number`, `usb3-port-number`, optional
+`sbu-orientation` / `hsl-orientation`) registers `<node>-switch`,
+`<node>-mux` (`narf_drivers_extcon::typec_mux`) and a userspace-controllable
+`<node>-role-switch` under `/sys/devices/platform/INTC105C:NN`, and debugfs
+`usb/intel_pmc_mux/INTC105C:NN/port<usb3 - 1>/iom_status` (0400,
+`0x%08x`). The switch records the orientation; the role switch connects
+(with UFP, HSL and SBU orientation bits) or disconnects; the mux sends the
+safe state, USB connect, the DP / TBT / USB4 alternate-mode requests and DP
+HPD, skipping what the IOM status shows is already in effect. Messages are
+`PMC_USBC_CMD` (0xa7) with Linux's bytes; a response with the failure bit
+is `-EBUSY` (tried three times), with the fatal bit `-EIO`. The role switch
+and mux providers are futures that await the IPC (the role-switch class
+holds its sleeping `sw->lock` around them; the IPC mutex nests inside it);
+the orientation switch only records the orientation.
 
 ## 4. ABI versioning
 

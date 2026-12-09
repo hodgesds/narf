@@ -540,8 +540,15 @@ fn with_card(update: impl FnOnce(&mut Card)) {
             let mut card = Card::new("amdgpu", "AMD GPU", (3, 0, 0));
             update(&mut card);
             crate::drm_registry::attach_mode_state(index, card);
+            crate::drm::connector_detect::set_connector_detect(
+                index,
+                alloc::sync::Arc::new(crate::amdgpu_navi48_platform::detect_connector),
+            );
         }
     }
+    // amdgpu_dm's hotplug handling ends in drm_kms_helper_hotplug_event:
+    // connector devices and uevents follow what was just published.
+    crate::drm_connector_sysfs::hpd_irq_event(index);
 }
 
 #[cfg(feature = "kernel-test")]

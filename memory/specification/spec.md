@@ -509,6 +509,75 @@ pub fn alloc_hugepages_with(
 ) -> Result<Vec<HugeFrame>, HugeAllocError>;
 // Exported from the `hugepage` module.
 pub fn node_stats(node: usize) -> HugeNodeStats;
+/// Takes pages against a reservation made with `hugetlb::reserve_pages`.
+pub fn alloc_reserved_hugepages_with(
+    size: HugeSize,
+    policies: &[Mempolicy],
+    local: usize,
+) -> Result<Vec<HugeFrame>, HugeAllocError>;
+```
+
+The pool is Linux's hugetlb `hstate` per size: `nr`/`free`/`resv`/`surplus`
+counts (global and per node) and `nr_overcommit`. Unreserved allocations
+leave `resv` pages free and never overcommit. `hugetlb` resizes it at runtime
+(`mm/hugetlb.c` semantics): fresh 2 MiB pages are order-9 buddy blocks, fresh
+1 GiB pages are fully free aligned ranges pulled out of the buddy
+(`reserve_frame_range`); released pages go back to their source (boot-carved
+pages via `frame::release_reserved_range`, Linux `free_reserved_area`).
+Pages injected after boot through `reserve_from_regions` never leave the pool.
+
+```rust
+// `hugetlb` module.
+pub fn hstates() -> Vec<HugeSize>;            // 2 MiB; 1 GiB with GBPAGES/arm64
+pub fn hstate_stats(size: HugeSize) -> HstateStats;
+pub fn hstate_node_stats(size: HugeSize, node: usize) -> HstateNodeStats;
+/// `set_max_huge_pages`: grow with fresh pages, shrink by releasing free
+/// pages and turning in-use ones surplus. `nid` = node-specific count.
+pub fn set_max_huge_pages(size: HugeSize, count: u64, nid: Option<usize>,
+                          nodes_allowed: u64) -> Result<(), HugeTlbError>;
+pub fn set_nr_overcommit(size: HugeSize, v: u64) -> Result<(), HugeTlbError>;
+/// `hugetlb_acct_memory(±delta)`; reserving gathers surplus pages up to
+/// `nr_overcommit`. `mmap(MAP_HUGETLB)` reserves, then takes the pages.
+pub fn reserve_pages(size: HugeSize, delta: usize) -> Result<(), HugeAllocError>;
+pub fn unreserve_pages(size: HugeSize, delta: usize);
+pub fn demote(size: HugeSize, count: u64, nid: Option<usize>) -> Result<u64, HugeTlbError>;
+pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempolicy
+
+// `ksm` module: kernel samepage merging (`mm/ksm.c`). A merged page is a
+// COW-shared frame write-protected in every mapping, plus one reference
+// held by the stable tree, so a write always splits it.
+/// `ksm_madvise`: set or clear `RegionPerms::MERGEABLE` (`VM_MERGEABLE`)
+/// on the compatible regions of the range; clearing unshares their KSM
+/// pages (`break_ksm`). Holes are the caller's `-ENOMEM`.
+pub fn madvise(aspace: &Arc<AddressSpace>, base: u64, len: u64, mergeable: bool)
+    -> Result<(), KsmError>;
+pub fn set_merge_any(aspace: &Arc<AddressSpace>, on: bool) -> Result<(), KsmError>; // PR_SET_MEMORY_MERGE
+pub fn merge_any(aspace: &AddressSpace) -> bool;                                    // PR_GET_MEMORY_MERGE
+pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>);   // ksm_fork
+pub fn execve(old: &AddressSpace, new: &Arc<AddressSpace>);      // ksm_execve
+/// `run_store` (Ok(true): wake ksmd); 2 unshares everything.
+pub fn set_run(flags: u32) -> Result<bool, KsmError>;
+/// One ksmd wake: `ksm_do_scan(pages_to_scan)`, with the scan-time advisor.
+pub fn ksmd_scan(now_ns: &dyn Fn() -> u64);
+pub fn stats() -> KsmStats;            // /sys/kernel/mm/ksm counters
+pub fn mm_stat(identity: u64) -> MmStat; // /proc/<pid>/ksm_stat
+
+// `edac` module: the EDAC memory-controller core (`drivers/edac/edac_mc.c`).
+/// `edac_mc_alloc` + `edac_mc_add_mc`: one DIMM slot per layer position
+/// (labelled `mc#<N><layer>#<pos>...`), `desc.dimms` fill the populated
+/// ones. `Err(Busy)` for a taken index. Drivers add a controller only
+/// when ECC is on.
+pub fn add_mc(mc_idx: u32, desc: McDesc, now_ns: u64) -> Result<(), EdacError>;
+pub fn del_mc(mc_idx: u32) -> Option<Mci>;
+pub fn mc_indices() -> Vec<u32>;
+pub fn with_mc<R>(mc_idx: u32, f: impl FnOnce(&Mci) -> R) -> Option<R>;
+/// `edac_mc_handle_error`: counts against the DIMM at `e.pos` (an
+/// out-of-range layer becomes unknown) or as no-info; anything not
+/// `Corrected` is a UE. Returns `edac_{ce,ue}_error`'s log line.
+pub fn handle_error(mc_idx: u32, e: &ErrorDesc<'_>) -> Option<String>;
+pub fn reset_counters(mc_idx: u32, now_ns: u64) -> bool;
+pub fn set_dimm_label(mc_idx: u32, dimm_idx: u32, data: &[u8]) -> Result<(), LabelError>;
+pub fn install_change_hook(f: fn(u32, bool)); // sysfs projection
 
 pub struct HugeRegion {
     pub base: VirtAddr,
@@ -2707,7 +2776,9 @@ breakdown. Modules in tree:
 - `heap.rs` — hybrid bootstrap-bump → slab `#[global_allocator]`,
   `BOOTSTRAP_CAPACITY = 8 << 20`.
 - `hugepage.rs` — boot-reserved, protected-range-aware, per-NUMA-node 2 MiB /
-  1 GiB pools (cmdline `hugepages_2m=N` / `hugepages_1g=N`), no buddy fallback.
+  1 GiB pools (cmdline `hugepages_2m=N` / `hugepages_1g=N`) with hstate
+  accounting; `hugetlb.rs` resizes them at runtime (buddy-backed growth,
+  surplus/overcommit, reservations, 1 GiB → 2 MiB demotion).
 - `atomic_pool.rs` — driver-side `AtomicPool<T>` fixed-capacity
   pool for IRQ-critical paths that can't tolerate even
   `try_alloc_atomic` failure.

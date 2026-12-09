@@ -1968,6 +1968,15 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             .collect()
     }
 
+    /// The member devices, in devid order.
+    pub(crate) fn member_devices(&self) -> Vec<Arc<B>> {
+        self.devices
+            .lock()
+            .values()
+            .map(|member| member.device.clone())
+            .collect()
+    }
+
     pub(crate) fn member_dev_items(&self) -> Vec<(u64, [u8; format::SUPERBLOCK_DEV_ITEM_SIZE])> {
         self.devices
             .lock()

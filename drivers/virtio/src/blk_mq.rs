@@ -1015,6 +1015,10 @@ impl narf_block::BlockQueue for VirtioBlkQueue {
         self.q.in_flight()
     }
 
+    fn supports_sg(&self) -> bool {
+        true
+    }
+
     /// One conforming scatter-gather request: a descriptor per segment.
     fn submit_sg(&self, req: narf_block::SgRequest) -> narf_block::BoxedCompletion {
         use narf_block::{BlockError, BlockOp};

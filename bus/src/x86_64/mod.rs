@@ -31,11 +31,13 @@ pub unsafe fn enumerate(ecam_base: PhysAddr) -> Vec<BusDevice> {
         if window.base != ecam_base.raw() {
             return Vec::new();
         }
+        crate::pci_remove::record_host_window(ecam_base, 0, window.first_bus, window.last_bus);
         // SAFETY: map and walk exactly the decoded firmware window.
         return unsafe {
             crate::pcie::enumerate_bus_range(ecam_base, 0, window.first_bus, window.last_bus)
         };
     }
+    crate::pci_remove::record_host_window(ecam_base, 0, 0, (crate::pcie::MAX_BUSES - 1) as u8);
     // SAFETY: caller explicitly supplied the full window.
     unsafe { crate::pcie::enumerate(ecam_base) }
 }

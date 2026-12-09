@@ -2,42 +2,27 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Think-LMI — Lenovo BIOS settings over WMI (ThinkPad).
+//! Think-LMI — Lenovo BIOS settings over WMI (ThinkPad, ThinkCenter,
+//! ThinkStation): the protocol strings and class GUIDs.
 //!
-//! The full `Lenovo_BIOSElement` protocol from Lenovo's *BIOS
-//! Setup using WMI Deployment Guide* and the CDRT WMI BIOS
-//! interface reference: enumerate `Lenovo_BiosSetting` instances
-//! (`"Item,Value[,Possible…]"`), stage changes with
-//! `Lenovo_SetBiosSetting`, authenticate through the legacy
-//! in-string password fields or the 2017+
-//! `Lenovo_WmiOpcodeInterface`, and commit with
-//! `Lenovo_SaveBiosSettings` / discard / load-default. Setting
-//! strings, the save ordering (set → opcode-password → save), and
-//! the return-string error set are implemented exactly as the
-//! Lenovo documents specify them.
+//! `Lenovo_BiosSetting` instances read `"Item,Value"`; a change is staged
+//! with `Lenovo_SetBiosSetting` and committed with
+//! `Lenovo_SaveBiosSettings`, authenticated by the legacy in-string
+//! password tail or, on opcode-interface models, by a preceding
+//! `Lenovo_WmiOpcodeInterface` call. Every method answers with a status
+//! string (`tlmi_errs`). The `/sys/class/firmware-attributes/thinklmi`
+//! driver built on this lives in
+//! [`crate::firmware_attributes::think_lmi`].
 //!
-//! ## GUID verification status — READ BEFORE ENABLING
-//!
-//! The protocol *strings* in this module are verified against
-//! Lenovo's published deployment guides. The WMI GUID *literals*
-//! below are a different matter: they are cited from
-//! `drivers/platform/x86/lenovo/think-lmi.c` (`LENOVO_*_GUID`
-//! defines) but could not be re-verified against the source while
-//! this change was authored (every source mirror consulted was
-//! unreachable). [`LENOVO_BIOS_SETTING_GUID`] and
-//! [`LENOVO_SET_BIOS_SETTINGS_GUID`] carry the values as recalled;
-//! the save / password / opcode class GUIDs had no defensible
-//! recollection and are deliberately left unresolved — operations
-//! needing them return [`TlmiError::GuidUnresolved`] rather than
-//! guessing a constant that would silently talk to the wrong
-//! firmware block. The PR body flags this: a one-minute check of
-//! the `think-lmi.c` define block (or a `_WDG` dump from a
-//! ThinkPad) resolves all five, after which the write paths run
-//! exactly as fixture-tested here.
+//! The GUIDs are the `LENOVO_*_GUID` defines of
+//! `drivers/platform/x86/lenovo/think-lmi.c` (Linux 7.4-rc6), checked
+//! against that source; the ThinkCenter certificate variants are the
+//! `LENOVO_TC_*_GUID` defines. Discard / load-defaults classes are not
+//! used: Linux's driver has no GUID for them either.
 //!
 //! Linux reference: `drivers/platform/x86/lenovo/think-lmi.c`
-//! (`tlmi_setting`, `tlmi_settings`, `setting_store`,
-//! `tlmi_save_bios_settings`, `tlmi_opcode_setting`).
+//! (`tlmi_errs`, `tlmi_simple_call`, `tlmi_setting`,
+//! `tlmi_opcode_setting`, `current_value_store`, `new_password_store`).
 
 extern crate alloc;
 
@@ -46,19 +31,54 @@ use alloc::vec::Vec;
 
 use narf_aml::wmi::{invoke_method, list_guids, query_block, WmiGuid};
 use narf_aml::Value;
+use narf_filesystem::FsError;
 
 // ── GUIDs ─────────────────────────────────────────────────────────────
 
-/// `Lenovo_BiosSetting` query class GUID — enumerate instances to
-/// list BIOS settings. CITED from `think-lmi.c`
-/// (`LENOVO_BIOS_SETTING_GUID`); not re-verified against source
-/// for this change — see the module header.
-pub const LENOVO_BIOS_SETTING_GUID: &str = "51F5230E-9675-46CD-A1CF-A23F6D2B2708";
-
-/// `Lenovo_SetBiosSetting` method class GUID. CITED from
-/// `think-lmi.c` (`LENOVO_SET_BIOS_SETTINGS_GUID`), low
-/// confidence; not re-verified — see the module header.
-pub const LENOVO_SET_BIOS_SETTINGS_GUID: &str = "D8A3B225-96C6-44B8-A5B0-0C5C85BE2E6A";
+/// `BiosSetting` query: `"Item,Value"` per instance (`LENOVO_BIOS_SETTING_GUID`).
+pub const LENOVO_BIOS_SETTING_GUID: &str = "51F5230E-9677-46CD-A1CF-C0B23EE34DB7";
+/// `SetBiosSetting` method: `"Item,Value[,Password,Encoding,KbdLang];"`.
+pub const LENOVO_SET_BIOS_SETTINGS_GUID: &str = "98479A64-33F5-4E33-A707-8E251EBBC3A1";
+/// `SaveBiosSettings` method: `"Password,Encoding,KbdLang;"`.
+pub const LENOVO_SAVE_BIOS_SETTINGS_GUID: &str = "6A4B54EF-A5ED-4D33-9455-B0D9B48DF4B3";
+/// `BiosPasswordSettings` query: the `tlmi_pwdcfg` buffer.
+pub const LENOVO_BIOS_PASSWORD_SETTINGS_GUID: &str = "8ADB159E-1E32-455C-BC93-308A7ED98246";
+/// `SetBiosPassword` method:
+/// `"PasswordType,CurrentPassword,NewPassword,Encoding,KbdLang;"`.
+pub const LENOVO_SET_BIOS_PASSWORD_GUID: &str = "2651D9FD-911C-4B69-B94E-D0DED5963BD7";
+/// `GetBiosSelections` method: `"Item"` → `"Value1,Value2,…"`.
+pub const LENOVO_GET_BIOS_SELECTIONS_GUID: &str = "7364651A-132F-4FE7-ADAA-40C6C7EE2E3B";
+/// `DebugCmd` method.
+pub const LENOVO_DEBUG_CMD_GUID: &str = "7FF47003-3B6C-4E5E-A227-E979824A85D1";
+/// `OpcodeIF` method: `"Opcode:Value;"`.
+pub const LENOVO_OPCODE_IF_GUID: &str = "DFDDEF2C-57D4-48ce-B196-0FB787D90836";
+/// `SetBiosCert` method: `"Certificate,Password"`.
+pub const LENOVO_SET_BIOS_CERT_GUID: &str = "26861C9F-47E9-44C4-BD8B-DFE7FA2610FE";
+/// ThinkCenter `SetBiosCert`.
+pub const LENOVO_TC_SET_BIOS_CERT_GUID: &str = "955aaf7d-8bc4-4f04-90aa-97469512f167";
+/// `UpdateBiosCert` method: `"Certificate,Signature"`.
+pub const LENOVO_UPDATE_BIOS_CERT_GUID: &str = "9AA3180A-9750-41F7-B9F7-D5D3B1BAC3CE";
+/// ThinkCenter `UpdateBiosCert`.
+pub const LENOVO_TC_UPDATE_BIOS_CERT_GUID: &str = "5f5bbbb2-c72f-4fb8-8129-228eef4fdbed";
+/// `ClearBiosCert` method: `"Serial,Signature"`.
+pub const LENOVO_CLEAR_BIOS_CERT_GUID: &str = "B2BC39A7-78DD-4D71-B059-A510DEC44890";
+/// ThinkCenter `ClearBiosCert`.
+pub const LENOVO_TC_CLEAR_BIOS_CERT_GUID: &str = "97849cb6-cb44-42d1-a750-26a596a9eec4";
+/// `CertToPassword` method: `"Password,Signature"`.
+pub const LENOVO_CERT_TO_PASSWORD_GUID: &str = "0DE8590D-5510-4044-9621-77C227F5A70D";
+/// ThinkCenter `CertToPassword`.
+pub const LENOVO_TC_CERT_TO_PASSWORD_GUID: &str = "ef65480d-38c9-420d-b700-ab3d6c8ebaca";
+/// `SetBiosSettingCert` method: `"Item,Value,Signature"`.
+pub const LENOVO_SET_BIOS_SETTING_CERT_GUID: &str = "34A008CC-D205-4B62-9E67-31DFA8B90003";
+/// ThinkCenter `SetBiosSettingCert`.
+pub const LENOVO_TC_SET_BIOS_SETTING_CERT_GUID: &str = "19ecba3b-b318-4192-a89b-43d94bc60cea";
+/// `SaveBiosSettingCert` method: `"Signature"`.
+pub const LENOVO_SAVE_BIOS_SETTING_CERT_GUID: &str = "C050FB9D-DF5F-4606-B066-9EFC401B2551";
+/// ThinkCenter `SaveBiosSettingCert`.
+pub const LENOVO_TC_SAVE_BIOS_SETTING_CERT_GUID: &str = "0afaf46f-7cca-450a-b455-a826a0bf1af5";
+/// `CertThumbprint` method (ThinkPad and ThinkCenter): MD5 / SHA1 /
+/// SHA256 thumbprints of the installed certificate.
+pub const LENOVO_CERT_THUMBPRINT_GUID: &str = "C59119ED-1C0D-4806-A8E9-59AA318176C4";
 
 /// Resolve the WMI block for a think-lmi class GUID string.
 /// Returns `None` when the GUID is not in the registry (the class
@@ -68,8 +88,7 @@ fn find_class(guid_str: &str) -> Option<WmiGuid> {
     list_guids().into_iter().find(|g| g.guid == want)
 }
 
-/// True when the BIOS-setting query class is present (subject to
-/// the GUID verification caveat in the module header).
+/// True when the BIOS-setting query class is present.
 pub fn present() -> bool {
     find_class(LENOVO_BIOS_SETTING_GUID).is_some()
 }
@@ -83,9 +102,6 @@ pub fn present() -> bool {
 pub enum TlmiError {
     /// The query class GUID is not present on this machine.
     NotPresent,
-    /// A method-class GUID has no verified literal yet (see the
-    /// module header) — the operation was not attempted.
-    GuidUnresolved,
     /// The underlying WMI/AML call failed.
     Aml,
     /// The firmware returned a malformed setting string.
@@ -102,10 +118,70 @@ pub enum TlmiError {
     UnknownStatus,
 }
 
-/// Map a think-lmi method return string to a result.
-/// Reference: `think-lmi.c` return-value table — "Success",
-/// "Not Supported", "Invalid Parameter", "Access Denied",
-/// "System Busy" (Lenovo deployment guide, method return values).
+/// `think-lmi.c::tlmi_errs`: every status string the method classes
+/// return, with the errno Linux maps it to.
+pub const TLMI_ERRS: [(&str, Result<(), FsError>); 16] = [
+    ("Success", Ok(())),
+    ("Set Certificate operation was successful.", Ok(())),
+    ("Not Supported", Err(FsError::OperationNotSupported)),
+    ("Invalid Parameter", Err(FsError::InvalidData)),
+    ("Access Denied", Err(FsError::PermissionDenied)),
+    ("System Busy", Err(FsError::Busy)),
+    (
+        "Set Certificate operation failed with status:Invalid Parameter.",
+        Err(FsError::InvalidData),
+    ),
+    (
+        "Set Certificate operation failed with status:Invalid certificate type.",
+        Err(FsError::InvalidData),
+    ),
+    (
+        "Set Certificate operation failed with status:Invalid password format.",
+        Err(FsError::InvalidData),
+    ),
+    (
+        "Set Certificate operation failed with status:Password retry count exceeded.",
+        Err(FsError::PermissionDenied),
+    ),
+    (
+        "Set Certificate operation failed with status:Password Invalid.",
+        Err(FsError::PermissionDenied),
+    ),
+    (
+        "Set Certificate operation failed with status:Operation aborted.",
+        Err(FsError::Busy),
+    ),
+    (
+        "Set Certificate operation failed with status:No free slots to write.",
+        Err(FsError::NoSpace),
+    ),
+    (
+        "Set Certificate operation failed with status:Certificate not found.",
+        Err(FsError::AlreadyExists),
+    ),
+    (
+        "Set Certificate operation failed with status:Internal error.",
+        Err(FsError::BadAddress),
+    ),
+    (
+        "Set Certificate operation failed with status:Certificate too large.",
+        Err(FsError::FileTooLarge),
+    ),
+];
+
+/// `think-lmi.c::tlmi_errstr_to_err`: the two success strings are 0, a
+/// listed failure its errno, anything else `-EPERM`. The match is exact
+/// (`strcmp`).
+pub fn tlmi_errstr_to_err(status: &str) -> Result<(), FsError> {
+    TLMI_ERRS
+        .iter()
+        .find(|(s, _)| *s == status)
+        .map_or(Err(FsError::OperationNotPermitted), |(_, r)| *r)
+}
+
+/// Map a think-lmi method return string to a [`TlmiError`] (the
+/// fixture-level conversation helpers; the firmware-attributes driver
+/// uses [`tlmi_errstr_to_err`]).
 pub fn map_return_status(s: &str) -> Result<(), TlmiError> {
     match s.trim() {
         "Success" => Ok(()),
@@ -119,15 +195,14 @@ pub fn map_return_status(s: &str) -> Result<(), TlmiError> {
 
 // ── Setting enumeration ───────────────────────────────────────────────
 
-/// One enumerated BIOS setting: name, current value, and the
-/// firmware-reported possible values, parsed from the
-/// `Lenovo_BiosSetting` instance string
-/// `"Item,Value[,Possible1,Possible2…]"`.
+/// One enumerated BIOS setting: name, current value, and any further
+/// comma-separated fields of the `Lenovo_BiosSetting` instance string
+/// `"Item,Value[,…]"` (Lenovo deployment guide, `CurrentSetting`).
 ///
-/// Reference: Lenovo deployment guide (`Lenovo_BiosSetting`
-/// query, `CurrentSetting: "Item,Value"`) and
-/// `think-lmi.c::tlmi_setting`, which splits the remainder of the
-/// string into the possible-values list.
+/// A fixture-level parse. The firmware-attributes driver reads the
+/// possible values the way `think-lmi.c::tlmi_analyze` does: from
+/// `GetBiosSelections`, or the `[Optional:…]` section on older
+/// ThinkStations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BiosSetting {
     pub name: String,
@@ -220,11 +295,6 @@ impl TlmiAuth {
     fn legacy_tail(&self) -> String {
         alloc::format!(",{},{},{}", self.password, self.encoding, self.kbd_lang)
     }
-
-    /// `"Password,Encoding,KbdLang;"` — the save/discard/load form.
-    fn save_arg(&self) -> String {
-        alloc::format!("{},{},{};", self.password, self.encoding, self.kbd_lang)
-    }
 }
 
 /// Compose the `Lenovo_SetBiosSetting` argument string.
@@ -247,79 +317,9 @@ pub fn compose_opcode_password_arg(password: &str) -> String {
     alloc::format!("WmiOpcodePasswordAdmin:{};", password)
 }
 
-/// Invoke a think-lmi method class with one string argument and
-/// map the returned status string. `guid_str` selects the class;
-/// `method_id` is the class's method ordinal (0 for the single
-/// method each Lenovo class exposes).
-fn invoke_string_method(guid_str: &str, arg: String) -> Result<(), TlmiError> {
-    let class = find_class(guid_str).ok_or(TlmiError::NotPresent)?;
-    let result = invoke_method(&class, 0, &[Value::String(arg)]).map_err(|_| TlmiError::Aml)?;
-    match result {
-        Value::String(s) => map_return_status(&s),
-        // Some firmware returns the status as a buffer of ASCII.
-        Value::Buffer(b) => map_return_status(&decode_wmi_string(&b)),
-        // A void return is a success on classes that return nothing.
-        Value::Integer(0) => Ok(()),
-        _ => Err(TlmiError::Malformed),
-    }
-}
-
-/// Stage a BIOS setting change (`Lenovo_SetBiosSetting`). The
-/// change is not committed until [`save_settings`] (or discarded
-/// with [`discard_settings`]). With an auth value on legacy
-/// models the password travels in the string; on opcode models
-/// pass `auth = None` here and call [`opcode_password`] before
-/// saving — the CDRT-documented ordering.
-pub fn set_bios_setting(item: &str, value: &str, auth: Option<&TlmiAuth>) -> Result<(), TlmiError> {
-    invoke_string_method(
-        LENOVO_SET_BIOS_SETTINGS_GUID,
-        compose_set_arg(item, value, auth),
-    )
-}
-
-/// Authenticate a staged change on opcode-interface models
-/// (`Lenovo_WmiOpcodeInterface`). The class GUID literal is
-/// unresolved (module header), so this returns
-/// [`TlmiError::GuidUnresolved`] until the constant is verified.
-pub fn opcode_password(_password: &str) -> Result<(), TlmiError> {
-    Err(TlmiError::GuidUnresolved)
-}
-
-/// Commit staged changes (`Lenovo_SaveBiosSettings`), argument
-/// `"Password,Encoding,KbdLang;"` or `";"` with no password. The
-/// class GUID literal is unresolved (module header), so this
-/// returns [`TlmiError::GuidUnresolved`] until the constant is
-/// verified — the argument is composed exactly as it will be
-/// sent once the GUID lands.
-pub fn save_settings(auth: Option<&TlmiAuth>) -> Result<(), TlmiError> {
-    let _arg = auth
-        .map(|a| a.save_arg())
-        .unwrap_or_else(|| String::from(";"));
-    Err(TlmiError::GuidUnresolved)
-}
-
-/// Discard staged changes (`Lenovo_DiscardBiosSettings`). Same
-/// argument form and GUID caveat as [`save_settings`].
-pub fn discard_settings(auth: Option<&TlmiAuth>) -> Result<(), TlmiError> {
-    let _arg = auth
-        .map(|a| a.save_arg())
-        .unwrap_or_else(|| String::from(";"));
-    Err(TlmiError::GuidUnresolved)
-}
-
-/// Load factory defaults (`Lenovo_LoadDefaultSettings`). Same
-/// argument form and GUID caveat as [`save_settings`].
-pub fn load_default_settings(auth: Option<&TlmiAuth>) -> Result<(), TlmiError> {
-    let _arg = auth
-        .map(|a| a.save_arg())
-        .unwrap_or_else(|| String::from(";"));
-    Err(TlmiError::GuidUnresolved)
-}
-
-/// Change a BIOS password (`Lenovo_SetBiosPassword`), argument
-/// form `"PasswordType,CurrentPassword,NewPassword,Encoding,KbdLang;"`
-/// with types `pap` (supervisor), `pop` (power-on), `uhdp1`/`mhdp1`
-/// … (disk passwords). Same GUID caveat as [`save_settings`].
+/// The `Lenovo_SetBiosPassword` argument
+/// `"PasswordType,CurrentPassword,NewPassword,Encoding,KbdLang;"`, types
+/// `pap` (supervisor), `pop` (power-on), `smp` (system management).
 pub fn compose_password_arg(
     password_type: &str,
     current: &str,
@@ -338,8 +338,8 @@ pub fn compose_password_arg(
 
 /// Test-only: run a set operation against an explicitly supplied
 /// class block, bypassing GUID resolution. Fixture tests use this
-/// to pin the string conversation end-to-end; production code goes
-/// through [`set_bios_setting`].
+/// to pin the string conversation end-to-end through AML; the
+/// firmware-attributes driver goes through its `WmiBus`.
 #[doc(hidden)]
 pub fn __test_set_with_class(
     class: &WmiGuid,
@@ -363,9 +363,8 @@ pub fn __test_set_with_class(
 
 // ── Init ──────────────────────────────────────────────────────────────
 
-/// Probe for the think-lmi query class. Called from a Stage::Subsys
-/// initcall after WMI GUID enumeration. Best-effort: absence is the
-/// normal case on non-ThinkPad machines.
+/// Presence of the think-lmi query class. The driver itself probes from
+/// [`crate::firmware_attributes::probe_all`].
 pub fn init() -> bool {
     present()
 }

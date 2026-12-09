@@ -964,6 +964,9 @@ pub struct wakeup::WakeupStats { event_count, active_count, relax_count, expire_
     wakeup_count, active, total_time_ns, max_time_ns, last_time_ns, timer_expires_ns }
 pub fn wakeup::pm_wakeup_event(device: &BusDevice, msec: u32);
 pub fn wakeup::wakeup_stats(device: &BusDevice) -> Option<WakeupStats>;
+// /sys/kernel/debug/wakeup_sources: header, sources newest first, then
+// `deleted` (destroyed sources' sums, wakeup_source_record).
+pub fn wakeup::wakeup_sources_stats_text() -> String;
 pub fn wakeup::set_events_check_enabled(enabled: bool);
 pub fn wakeup::wakeup_show(device: &BusDevice) -> String;
 pub fn wakeup::wakeup_store(device: &BusDevice, buf: &[u8]) -> Result<(), WakeupError>;
@@ -1073,6 +1076,123 @@ which `device_pm` then keeps synchronous. `probe_all` also wraps each probe
 in `enter_probe`. `probing_device` names the device of the innermost probe
 on the calling CPU, so `device_pm` registrations made in a probe belong to
 that device.
+
+### 3.18 Operating performance points (OPP)
+
+```rust
+/// Linux drivers/opp/core.c + of.c.
+pub struct opp::OppTable;  pub struct opp::Opp { rates, bandwidth, level, supplies, turbo, suspend, available, dynamic, required, .. }
+pub enum opp::OppError { Invalid, Range, Exists, NoDevice, NoEntry, NoData, Busy }   // errno()
+pub enum opp::OppEvent { Add, Remove, Enable, Disable, AdjustVoltage }
+impl OppTable {
+    pub fn new() -> Arc<Self>;  pub fn from_freqs(&[u64]) -> Result<Arc<Self>, OppError>;
+    pub fn add_dynamic(&self, OppData) -> Result<(), OppError>;  pub fn remove(&self, freq: u64) -> bool;
+    pub fn {enable, disable}(&self, freq: u64) -> Result<(), OppError>;  pub fn adjust_voltage(..);
+    pub fn find_freq_{ceil, floor}(&self, freq: u64) -> Result<Opp, OppError>;
+    pub fn find_freq_exact(&self, freq: u64, available: bool) -> Result<Opp, OppError>;
+    pub fn {count, suspend_freq, opps, max_clock_latency_ns}(&self);
+    pub fn {set_supported_hw, set_prop_name, set_clk_count, set_path_count, set_required}(..);
+    pub fn xlate_required(src: &OppTable, dst: &OppTable, src_opp: &Opp) -> Result<Opp, OppError>;
+    pub fn {register_notifier, unregister_notifier}(..);
+}
+pub fn opp::of::add_table(blob: &[u8], dev_path: &str) -> Result<Arc<OppTable>, OppError>;
+pub fn opp::of::add_table_indexed(blob, dev_path, index, configure: impl FnOnce(&OppTable)) -> ..;
+```
+
+A device's frequency / level / bandwidth points, ordered by key (rates,
+then peak bandwidth, then level) with Linux's duplicate rule (an identical
+available point is dropped, `-EBUSY` as success; another voltage is
+`-EEXIST`). Lookups skip points of the other availability and miss with
+`-ERANGE`. Adds, removes, enable / disable and voltage changes run the
+table's notifiers with no lock held. `of::add_table` reads the device node's
+`operating-points-v2` table (available children; `opp-hz`, `opp-peak-kBps` /
+`opp-avg-kBps`, `opp-level`, `opp-supported-hw`, `opp-microvolt` single or
+triplet, `opp-microamp`, `opp-microwatt`, their `-<prop_name>` variants,
+`turbo-mode`, `opp-suspend`, `clock-latency-ns`, `required-opps`) or the v1
+`operating-points` pairs with `voltage-tolerance`. An `opp-shared` table is
+built once. A table with no supported point is `-ENOENT`. Tables only
+describe points: there is no common clock, regulator or interconnect
+framework, so the caller programs the point it picks. `narf_power::devfreq`
+(`power/` §3.4b) is the consumer.
+
+### 3.19 Devicetree CPU nodes (`bus::of_cpu`)
+
+`of_cpu` reads the boot DT's `/cpus` nodes for the per-CPU firmware
+projections (cpuidle states, cacheinfo, `cpu_capacity`): `boot_blob()`,
+`for_each_cpu` / `with_cpu(blob, aff)` (a CPU node matched by its `reg`
+MPIDR in `mpidr_aff` packing, `arch_match_cpu_phys_id`), `compact_hwid`
+(arm64 `arch_compact_of_hwid`), `phandles`, `next_cache`
+(`of_find_next_cache_node`), `with_phandle` and `walk_cpu_map`
+(`parse_dt_topology`'s `cpu-map` order and validation). `FdtBuilder` writes
+small v17 blobs for fixtures.
+
+### 3.20 PCI state behind the sysfs PCI files
+
+```rust
+pub enum PciOpError { Invalid, NoDevice, Busy, NoMemory, Exists, Io, NotSupported /* ENOTTY */, Permission }
+pub fn pci_name(PcieAddr) -> String;  pub fn find_pci_device(name: &str) -> Option<BusDevice>;
+// pci_events: add / remove / bind / unbind / driver-set changes, emitted with no bus lock held.
+pub enum pci_events::PciEvent { Added(BusDevice), Removed(BusDevice), Bound(BusDevice, &'static str),
+                                Unbound(BusDevice, &'static str), DriversChanged }
+pub fn pci_events::set_hook(fn(&PciEvent));
+// pci_link: pci_speed_string, LNKCAP/LNKCAP2/LNKSTA decoding.
+pub fn pci_link::{max_link_speed, current_link_speed}(&BusDevice) -> Option<&'static str>;
+pub fn pci_link::{max_link_width, current_link_width}(&BusDevice) -> Option<u32>;
+pub fn pci_link::bus_speeds(bridge: &BusDevice) -> (u8, u8);
+// pci_driver_core: device lock, driver_override, dynamic IDs, bind / unbind.
+pub fn pci_driver_core::device_lock(BusAddr) -> Result<DeviceLockGuard, PciOpError>;
+pub fn pci_driver_core::{driver_override_show, set_driver_override}(..);
+pub fn pci_driver_core::{new_id, remove_id, bind, unbind, drivers_probe}(..) -> Result<(), PciOpError>;
+pub fn pci_driver_core::{driver_names, bound_driver, can_unbind}(..);
+pub fn pci_enable::{enable_count, enable_store}(..);          // enable_cnt
+pub fn pci_reset::{reset_supported_at_add, reset_method_show, reset_method_store, reset_function, reset_store}(..);
+pub fn pci_reset::set_acpi_reset_hook(fn(&BusDevice, probe: bool) -> Result<(), PciOpError>);
+pub fn pci_reset::register_reset_hooks(driver: &'static str,
+    prepare: fn(BusDevice, &Cap<BusDeviceCap, Write>) -> Result<(), PciOpError>, // Err: reset refused
+    done: fn(BusDevice, &Cap<BusDeviceCap, Write>));
+pub fn pci_remove::{remove, rescan_all, rescan_device_bus}(&Cap<BusRegistryCap, Grant>, ..);
+pub fn pci_resources::{record, resources, find_resource}(..);  // sized BARs + ROM, recorded once
+pub fn pci_resources::sized_bar(BusAddr, idx: u8) -> Option<(u64, u64)>; // what read_bar last sized
+pub fn pci_resource_io::resource_io(start, end, offset, buf, write) -> Result<usize, ResourceIoError>;
+pub fn pci_rom::size_at_enumeration(&[BusDevice]);              // boot + rescan, before any bind
+pub fn pci_rom::{rom_size, rom_resource, rom_enabled, rom_write, rom_read}(..);
+pub fn pcie_aer_stats::{has_aer, is_rootport, dev_correctable, dev_fatal, dev_nonfatal, rootport_totals}(..);
+pub fn iommu_group::{groups_active, group_id, groups, type_show, type_store, reserved_regions}(..);
+pub fn vgaarb::{is_vga, default_device, boot_vga, set_firmware_framebuffer, set_integrated_gpu_hook}(..);
+pub fn pci_slot::slots() -> Vec<PciSlot>;                      // address / max / cur bus speed
+pub fn pci_firmware::set_acpi_name_hook(fn(&BusDevice) -> Option<AcpiName>);
+```
+
+This is the state Linux keeps in `struct pci_dev` for its sysfs files;
+`filesystem/` §3.9 formats it. `enable_cnt` counts a driver's decode
+enable (`pci::set_command`), sysfs `enable` writes and one reference per
+enabled function below a bridge. `driver_override` alone decides a match
+when set; otherwise dynamic IDs (`new_id`) and then the static table match.
+`bind`, `unbind`, `drivers_probe`, `remove`, `rescan` and the device lock
+follow `drivers/base/bus.c`, `drivers/base/dd.c` and `drivers/pci/remove.c`
+/ `probe.c`, with one difference: a driver bound without a remove path (no
+`register_remove` hook and not a loadable module) keeps its device, so
+`unbind`, `remove` of its subtree and a reset without its
+`register_reset_hooks` answer `-EBUSY`. Rescan re-walks the ECAM host
+windows boot enumeration recorded (VMD domains excluded), adds only new
+functions, assigns their unprogrammed BARs, runs `pm_init`, adds them to an
+IOMMU group and the VGA arbiter, emits `Added` and attaches a driver.
+`reset_function` takes the upstream bridge's and the function's device
+locks, runs the driver's prepare hook, saves the header and PCIe control
+registers and MSI / MSI-X state, tries the enabled methods in order
+(`device_specific` and `cxl_bus` are never available) and restores.
+Nothing a sysfs populate asks for writes the device: ROM BARs are sized
+only at enumeration (`registry::init`, and a rescan before it attaches
+drivers), reset methods are probed once per function by reading
+capabilities (again once when the ACPI `_RST` provider arrives), and the
+ACPI `_DSM` device name is evaluated once per function.
+IOMMU groups exist only while the IOMMU translates per domain
+(`IommuMode::PerDomain`); they follow `pci_device_group` (DMA alias to the
+root, ACS-isolated paths, multifunction peers) without ACS quirks or DMA
+alias masks. The VGA default follows `vga_is_boot_device` on the decode
+state recorded at enumeration, matching the firmware framebuffer against
+the recorded BARs (x86 only). AER counters are incremented where the
+existing AER service decodes errors.
 
 ## 4. Invariants & safety properties
 

@@ -784,6 +784,20 @@ fn open_files() -> Vec<Arc<Shared>> {
     open.iter().filter_map(Weak::upgrade).collect()
 }
 
+/// `usbfs`'s `driver_disconnect` for an unbind the kernel forces (a
+/// deauthorized interface or device): the file holding interface `ifnum`
+/// of `dev` loses it and its URBs on it. The file stays open.
+pub(crate) async fn disconnect_interface(dev: &UsbDev, ifnum: u8) {
+    let Some(Owner::File(id)) = dev.owner(ifnum) else {
+        return;
+    };
+    if let Some(file) = open_files().into_iter().find(|f| f.id == id) {
+        file.state.lock().ifclaimed &= !(1u64 << ifnum);
+        file.destroy(|u| u.ifnum == Some(ifnum)).await;
+    }
+    dev.release(ifnum, &Owner::File(id));
+}
+
 impl UsbfsFile {
     /// Open `target`. `pipe` is built from the controller for a device.
     fn open(
@@ -1048,6 +1062,16 @@ impl Shared {
             return Err(ENOENT);
         }
         let owner = Owner::File(self.id);
+        // usb_driver_claim_interface: -EBUSY when bound, then -ENODEV for
+        // an unauthorized interface.
+        if self.target.owner(iface).is_some_and(|o| o != owner) {
+            return Err(EBUSY);
+        }
+        if let Target::Device(dev) = &self.target {
+            if !crate::usb_authorization::interface_authorized(dev, iface) {
+                return Err(ENODEV);
+            }
+        }
         self.target.claim(iface, owner.clone()).map_err(|_| EBUSY)?;
         // Linux allocates every endpoint of the configuration at
         // SET_CONFIGURATION; NARF programs an interface's endpoints when
@@ -1743,9 +1767,12 @@ impl Shared {
         let Some(pipe) = self.pipe.as_deref() else {
             return Err(ENODEV);
         };
-        // `usb_set_configuration`: -1 unconfigures; an unknown nonzero
-        // value is EINVAL; 0 names a config 0 if the device has one.
-        let configuration = if u == -1 { 0 } else { u };
+        // `usb_set_configuration`: -1 unconfigures, and so does any value
+        // for an unauthorized device; an unknown nonzero value is EINVAL;
+        // 0 names a config 0 if the device has one.
+        let authorized =
+            crate::usb_authorization::authorized((dev.controller, dev.root_port, dev.route));
+        let configuration = if u == -1 || !authorized { 0 } else { u };
         let exists = dev
             .configs
             .iter()

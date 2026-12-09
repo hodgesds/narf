@@ -233,6 +233,12 @@ SECTIONS
         __narf_structops_start = .;
         KEEP(*(narf.structops))
         __narf_structops_end   = .;
+        . = ALIGN(8);
+        /* Dynamic debug callsites (console/src/dynamic_debug.rs; Linux
+         * `__dyndbg`). Read-only: each descriptor points at its flags. */
+        __narf_dyndbg_start = .;
+        KEEP(*(narf.dyndbg))
+        __narf_dyndbg_end   = .;
         __rodata_end = .;
     } :rodata
 

@@ -108,6 +108,10 @@ pub mod netdev_adj;
 pub mod netdev_genl;
 pub mod netdev_notifier;
 pub mod netdev_printk;
+/// The console crate, for the dynamic debug callsites
+/// [`netdev_dbg!`] expands to in other crates.
+#[doc(hidden)]
+pub use narf_console as __console;
 pub mod netfilter;
 pub mod netlink_audit;
 pub mod netlink_diag;

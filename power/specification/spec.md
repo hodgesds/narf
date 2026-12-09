@@ -70,6 +70,23 @@ unavailable event properties are omitted. `present`, `_BST` state, chemistry,
 and capacity level come from firmware, never fixed healthy readings. Existing
 synthetic UUID/store and netlink event handling is retained.
 
+`power_supply_ext` ports the power_supply extension core
+(`power_supply_register_extension` / `_unregister_extension`) and the
+`power_supply_sysfs.c` formats for `charge_control_start_threshold`,
+`charge_control_end_threshold`, `charge_behaviour`, `charge_types` and
+`temp`: an enum reads as its available labels, spaces escaped to `_`, the
+active one bracketed (EINVAL when the active value is unavailable); a store
+takes a label (exact or `_`-escaped) or a `kstrtol` integer and hands it to
+the extension; extension values join the battery's `uevent` with the bare,
+unescaped label, and a property whose read fails is left out. A duplicate
+extension name or property is EEXIST. `register_battery_sysfs` reports each
+battery to `battery_published(name, acpi_path, kobj)`, which creates its
+`extensions/` directory and runs the `subscribe_batteries` listeners (the
+platform crate's `battery_hook_register` registry);
+`battery_unpublished(name)` tells them before dropping the extensions. The
+`extensions/<name>` device link is not created: the platform drivers have no
+device node to link to.
+
 `driver_pm::DriverPm::access` wraps synchronous device controls with a runtime
 usage reference, a nonwaiting resume and last-busy/autosuspend accounting.
 Its driver callbacks are synchronous and its bridge ancestors remain active
@@ -222,6 +239,24 @@ an FFH MSR counter, read with `rdmsr_or_gp` on the reading CPU, masked to its
 bit field), each `ticks * 1000000 / frequency` with the frequency from the
 entry or `tsc_khz * 1000`, and present only when the LPIT describes it
 (`narf_acpi::lpit`).
+
+**aarch64 `psci_idle`.** `psci_idle::discover` (the PostCore `cpu-idle`
+initcall) parses each present CPU's `arm,idle-state` nodes as
+`cpuidle-psci.c` / `dt_idle_states.c` do (`power-domains` →
+`domain-idle-states`, else `cpu-idle-states`; latencies, `min-residency-us`,
+`arm,psci-suspend-param` checked with `psci::power_state_is_valid`). It is
+all-or-nothing across CPUs. Retention states are published with
+`register_firmware_states(cap, mpidr_aff, ..)` as
+`IdleEntry::PsciSuspend { power_state }` and entered by PSCI `CPU_SUSPEND`;
+a refused call counts as `rejected` and waits in WFI. Power-down
+(`loses_context`) and `local-timer-stop` states are validated but not
+registered (no `cpu_resume` path, no broadcast clockevent). On aarch64 WFI is
+table position 1 with exit latency 1 / residency 1, and
+`executor::FIRST_DRIVER_STATE` (1) hides NARF's internal POLL from cpuidle
+sysfs and from `above` accounting. POLL is offered to governors only when
+the latency limit is below WFI's exit latency, and the last resort is WFI.
+`cpuidle_sysfs::current_driver()` is `psci_idle` while any CPU has a
+registered state.
 
 ### 3.2 DVFS
 
@@ -917,7 +952,8 @@ armed check aborts the next suspend before the device fan-out with
 wake IRQ) and `suspend_stats/` (`suspend_stats`: success/fail per suspend
 entry, failed device/step from the prepare bracket and every device-PM
 phase, hw sleep from AMD PMC's S0i3 residency, visible with FADT
-LOW_POWER_S0), `image_size` / `reserved_size` (`%lu`; defaults two fifths
+LOW_POWER_S0; the same record is `suspend_stats_show`'s
+`/sys/kernel/debug/suspend_stats`), `image_size` / `reserved_size` (`%lu`; defaults two fifths
 of `MemTotal` and 1 MiB; `hibernate::snapshot::preallocate` shrinks every
 registered shrinker until the image fits `max_size` — half of the memory
 less `PAGES_FOR_IO` and twice the reserve — and on towards `image_size`, not
@@ -1589,6 +1625,69 @@ LINUX-GAP: NARF programs no RAPL limit, so `enabled`, `power_limit_uw` and
 package 0 is published and the per-core AMD counter is left out (the MSRs
 are read on the reading CPU); Silvermont-era Atoms and the Sapphire Rapids
 psys layout are not covered.
+
+### 3.4b devfreq
+
+```rust
+// narf_power::devfreq — drivers/devfreq/devfreq.c + governor_*.c, thermal/devfreq_cooling.c
+pub type DevfreqFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FsError>> + Send + 'a>>;
+pub trait DevfreqDevice { fn target(&self, freq: u64, flags: u32) -> DevfreqFuture<'_, u64>;
+    fn get_dev_status(&self) -> Option<DevfreqFuture<'_, DevStatus>>; fn get_cur_freq(&self) -> Option<DevfreqFuture<'_, u64>>; fn exit(&self); }
+pub struct DevfreqConfig { name, parent: Option<Arc<Kobject>>, opp_table: Arc<OppTable>, profile: DevfreqProfile, governor: String, data: GovernorData }
+pub async fn devfreq_add_device(dev: Arc<dyn DevfreqDevice>, cfg: DevfreqConfig) -> Result<Arc<Devfreq>, FsError>;
+pub async fn devfreq_remove_device(df: &Arc<Devfreq>) -> Result<(), FsError>;
+pub trait Governor { name, attrs, flags,
+    get_target_freq<'a>(&'a self, g: &'a DevfreqGuard<'a>, hint: u64) -> DevfreqFuture<'a, u64>,
+    event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, GovEvent) -> DevfreqFuture<'a, ()> }
+pub async fn devfreq_{add,remove}_governor(..);  pub async fn devfreq_{suspend,resume}();
+pub fn devfreq_recommended_opp(table: &OppTable, freq: &mut u64, flags: u32) -> Result<Opp, OppError>;
+impl Devfreq { async lock() -> DevfreqGuard, async update_devfreq, async flush_pending_update, get_freq_range,
+    async monitor_{start,stop,suspend,resume}, async update_interval, async {suspend,resume}_device,
+    async set_governor, register_{transition,opp}_notifier, qos() }
+impl DevfreqGuard { async update_stats, async update_target(hint) }   // devfreq->lock held
+pub mod qos { FreqQos, FreqQosRequest, FreqQosType }      // freq_constraints / dev_pm_qos MIN/MAX_FREQUENCY
+pub trait CpufreqSource; pub fn set_cpufreq_source(..); pub async fn cpufreq_postchange(first_cpu: u32, new_khz: u32);
+```
+
+The `Stage::Subsys` "devfreq" initcall creates `/sys/class/devfreq` and
+debugfs `devfreq/devfreq_summary`, and registers `simple_ondemand`,
+`performance`, `powersave`, `userspace` and `passive` in Linux link order.
+A device is `<parent>/devfreq/<name>` (or `devices/virtual/devfreq/<name>`)
+with `name`, `governor`, `available_governors`, `cur_freq`, `target_freq`,
+`available_frequencies`, `min_freq` / `max_freq` (user QoS requests, kHz
+rounded down / up, 0 lifts the ceiling, clamped to the available OPPs),
+`trans_stat` (Linux table, reset by writing 0, `-EFBIG` past a page), and
+`polling_interval` / `timer` while the governor has them; `userspace/set_freq`
+while `userspace` runs. The frequency is the governor's pick clamped to the
+QoS range and the OPPs, set through `target` between PRECHANGE and
+POSTCHANGE transition notifiers. `simple_ondemand` polls from an async
+delayed work on the freezable `devfreq_wq`; `passive` (immutable) follows a
+parent device (required-opps, else table index) or a `CpufreqSource`. A
+device with `is_cooling_device` registers a `devfreq-<name>` thermal cooling
+device (a max-frequency QoS request per state). An async system-PM hook
+runs `devfreq_suspend` / `devfreq_resume` while a device exists.
+
+Locking: `devfreq->lock` is a `narf_lib::mutex::Mutex` held across the
+governor's `get_target_freq` and the driver callbacks, which are futures and
+may sleep with no spinlock held; `DevfreqGuard` is the held lock. Sysfs
+fields, statistics and monitor bookkeeping sit behind an IRQ-safe spinlock
+taken only for short copies, never across a callback, so shows never wait
+for a driver (`cur_freq` with `get_cur_freq` excepted, as in Linux). Stores
+that change the frequency or governor wait through
+`narf_filesystem::wait_sync`. Order: `devfreq_list_lock` (async mutex:
+add/remove, governor switches, `timer` / `polling_interval`, governor
+registration, suspend pass) → device mutex (passive parent before child)
+→ leaf spinlocks. A QoS or OPP change only queues a re-evaluation on
+`devfreq_wq` (the thermal registry calls cooling devices under a spinlock);
+the next update, that work, or `flush_pending_update` (which the
+`min_freq` / `max_freq` stores call before returning) applies it.
+LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory
+controller, bus monitor, interconnect, and no SCMI transport or perf
+driver: `narf-scmi` holds only traits), so no device registers outside
+kernel tests and `/sys/class/devfreq` stays empty; no cpufreq backend
+installs a `CpufreqSource` (no CPU OPP tables), so a CPU-following passive
+device fails with `-EPROBE_DEFER`; class devices have no `power/` group;
+`/sys/class/devfreq-event` is absent (no event provider).
 
 ### 3.5 Runtime PM for devices
 

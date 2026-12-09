@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_memory::{PhysAddr, VirtAddr};
 
+pub mod dynamic_debug;
 pub mod klog;
 
 #[cfg(target_arch = "x86_64")]

@@ -11,14 +11,18 @@
 //!
 //! - Dell SMBIOS calling-interface buffer (class / select / in0..in3,
 //!   out0..out3) in the real `dell-smbios.h` layout, transported over
-//!   the SMBIOS WMI GUID (`dell-smbios-wmi.c`)
-//! - WMI application registration (class 17 / select 3) at init, per
-//!   the Dell SMBIOS documentation, so WMI events are enabled
+//!   the SMBIOS WMI GUID (`dell-smbios-wmi.c`) in a buffer sized by
+//!   the WMI descriptor (`dell-wmi-descriptor.c`)
+//! - WMI application registration (class 17 / select 3) at init on
+//!   the machines `dell-wmi-base.c` lists, so WMI events are enabled
 //! - WMI event decode (9DBB GUID) → KEY_* via input layer; the
 //!   mic-mute key (0x0150) reports the distinct `KEY_MICMUTE`
-//! - Battery charge limit (BIOS token 0x044F)
-//! - Touchpad LED control
-//! - Fan speed read / set via SMBIOS class 17
+//!
+//! LINUX-GAP: battery charge control (`dell-laptop.c`
+//! `BAT_CUSTOM_CHARGE_*` tokens) needs the SMBIOS 0xDA token table
+//! (`dell-smbios-base.c`), which is not parsed; the SMM transport
+//! (`dell-smbios-smm.c`) and the `/dev/wmi/dell-smbios` character
+//! device are not provided.
 //!
 //! Keyboard backlight is NOT owned here: the single Dell path is
 //! the backlight crate's WMI device (`dell::kbd_backlight`, #956).
@@ -43,9 +47,13 @@
 //!     u32 input[4], u32 output[4].
 //! - `drivers/platform/x86/dell/dell-smbios-wmi.c`
 //!   - `run_smbios_call()` — WMI transport of the buffer.
+//!   - `dell_smbios_wmi_probe()` — buffer size from the descriptor.
+//! - `drivers/platform/x86/dell/dell-wmi-descriptor.c`
+//!   - `dell_wmi_descriptor_probe()` — the "DELL"/" WMI" block.
 
 extern crate alloc;
 
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_input::{push_key, KeyCode};
 
@@ -123,25 +131,142 @@ impl DellSmbiosCmd {
     }
 }
 
-/// Issue one SMBIOS call over the WMI transport and return the
-/// output words. Returns `None` when the SMBIOS WMI GUID is not
-/// present, the method fails, or the reply is malformed.
-///
-/// Reference: `dell-smbios-wmi.c::run_smbios_call` — the
-/// calling-interface buffer is the method's buffer argument; the
-/// firmware returns the same buffer with the output area filled.
-pub fn smbios_wmi_call(cmd: &DellSmbiosCmd) -> Option<(u32, u32, u32, u32)> {
-    let want = crate::wmi_vendors::guid_str_to_bytes(DELL_WMI_SMBIOS_GUID)?;
-    let guid = narf_aml::wmi::list_guids()
+/// Dell WMI descriptor GUID.
+/// Reference: `dell-wmi-descriptor.c` — `DELL_WMI_DESCRIPTOR_GUID`.
+pub const DELL_WMI_DESCRIPTOR_GUID: &str = "8D9DDCBC-A997-11DA-B012-B622A1EF5492";
+
+/// `sizeof(struct calling_interface_buffer)`.
+pub const CALLING_BUFFER_LEN: usize = 36;
+
+/// The largest buffer an AML method can hand back (the interpreter's
+/// Buffer cap), so the largest descriptor size a call can complete
+/// with: `run_smbios_call` needs a reply at least as long as the input.
+const MAX_WMI_BUFFER_LEN: u32 = 64 * 1024;
+
+/// What `dell_wmi_descriptor_probe` keeps from `struct descriptor`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WmiDescriptor {
+    /// `interface_version` (Linux warns above 1 and carries on).
+    pub interface_version: u32,
+    /// `buffer_length`: the SMBIOS WMI buffer size (4 KiB or 32 KiB).
+    pub size: u32,
+    /// `hotfix_number`: 0 means the BIOS lacks the userspace hotfix.
+    pub hotfix: u32,
+}
+
+/// `dell_wmi_descriptor_probe`'s checks on the descriptor block:
+/// at least the 20-byte `struct descriptor`, vendor signature "DELL",
+/// object signature " WMI", then three little-endian u32s.
+pub fn parse_descriptor(buf: &[u8]) -> Option<WmiDescriptor> {
+    if buf.len() < 20 || &buf[0..4] != b"DELL" || &buf[4..8] != b" WMI" {
+        return None;
+    }
+    let word =
+        |off: usize| u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+    Some(WmiDescriptor {
+        interface_version: word(8),
+        size: word(12),
+        hotfix: word(16),
+    })
+}
+
+fn find_guid(guid: &str) -> Option<narf_aml::wmi::WmiGuid> {
+    let want = crate::wmi_vendors::guid_str_to_bytes(guid)?;
+    narf_aml::wmi::list_guids()
         .into_iter()
-        .find(|g| g.guid == want)?;
-    let reply =
-        narf_aml::wmi::invoke_method(&guid, 1, &[narf_aml::Value::Buffer(cmd.encode().to_vec())])
-            .ok()?;
-    match reply {
-        narf_aml::Value::Buffer(b) if b.len() >= 36 => {
-            let arr: &[u8; 36] = b[..36].try_into().ok()?;
-            Some(DellSmbiosCmd::decode_response(arr))
+        .find(|g| g.guid == want)
+}
+
+/// The descriptor block, read with `wmidev_query_block(wdev, 0, ...)`.
+pub fn read_descriptor() -> Option<WmiDescriptor> {
+    let guid = find_guid(DELL_WMI_DESCRIPTOR_GUID)?;
+    parse_descriptor(&narf_aml::wmi::query_block(&guid, 0).ok()?)
+}
+
+/// `parse_b1_table`: an SMBIOS type 0xB1 structure with handle 0xB100,
+/// at least 12 bytes long, whose `flags0` (u16 at offset 4) has
+/// `FLAG_HAS_ACPI_WMI` (0x02).
+pub fn b1_has_acpi_wmi(handle: u16, formatted: &[u8]) -> bool {
+    const FLAG_HAS_ACPI_WMI: u16 = 0x02;
+    formatted.len() >= 12
+        && handle == 0xB100
+        && u16::from_le_bytes([formatted[4], formatted[5]]) & FLAG_HAS_ACPI_WMI != 0
+}
+
+/// `init_dell_smbios_wmi`'s gate: the BIOS flags table says ACPI WMI.
+pub fn smbios_wmi_supported() -> bool {
+    narf_firmware_smbios::raw_structures_of_type(0xB1)
+        .iter()
+        .any(|s| b1_has_acpi_wmi(s.handle, s.formatted()))
+}
+
+/// The bound dell-smbios-wmi device's firmware buffer length
+/// (`req_buf_size - sizeof(u64)`); 0 while unbound.
+static SMBIOS_WMI_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// Why [`smbios_wmi_probe`] did not bind.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SmbiosWmiProbeError {
+    /// No SMBIOS WMI GUID, or no descriptor GUID (`-ENODEV`).
+    NoDevice,
+    /// The descriptor block is unreadable or its signatures are wrong
+    /// (`descriptor_valid` is the query error or `-ENOMSG`).
+    BadDescriptor,
+    /// The descriptor's size cannot hold the 36-byte calling buffer or
+    /// exceeds any reply AML can give (Linux would underflow the
+    /// `ext` memset below 36; NARF refuses).
+    BadSize(u32),
+}
+
+/// `dell_smbios_wmi_probe`: bind to the SMBIOS WMI GUID once the
+/// descriptor validates, with its `buffer_length` as the size of every
+/// call's buffer. Returns that size.
+pub fn smbios_wmi_probe() -> Result<u32, SmbiosWmiProbeError> {
+    use core::fmt::Write;
+    find_guid(DELL_WMI_SMBIOS_GUID).ok_or(SmbiosWmiProbeError::NoDevice)?;
+    find_guid(DELL_WMI_DESCRIPTOR_GUID).ok_or(SmbiosWmiProbeError::NoDevice)?;
+    let desc = read_descriptor().ok_or(SmbiosWmiProbeError::BadDescriptor)?;
+    if desc.size < CALLING_BUFFER_LEN as u32 || desc.size > MAX_WMI_BUFFER_LEN {
+        return Err(SmbiosWmiProbeError::BadSize(desc.size));
+    }
+    if desc.hotfix == 0 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "dell-smbios-wmi: WMI SMBIOS userspace interface not supported(0), try upgrading to a newer BIOS"
+        );
+    }
+    SMBIOS_WMI_LEN.store(desc.size, Ordering::Release);
+    Ok(desc.size)
+}
+
+/// Issue one SMBIOS call over the bound WMI transport and return the
+/// output words. Returns `None` when the transport is not bound, the
+/// method fails, or the reply is malformed.
+///
+/// Reference: `dell-smbios-wmi.c::dell_smbios_wmi_call` +
+/// `run_smbios_call`. The driver's buffer is `struct
+/// dell_wmi_smbios_buffer { u64 length; calling_interface_buffer std;
+/// dell_wmi_extensions ext; }`, but the firmware is handed
+/// `req_buf_size - sizeof(u64)` bytes starting at `std`: the `length`
+/// word only frames the `/dev/wmi/dell-smbios` ioctl. So the method's
+/// buffer is the 36-byte `std` followed by a zeroed `ext` (`argattrib`,
+/// `blength`, data) up to the descriptor's size. The reply must be at
+/// least that long (`wmidev_invoke_method`'s `min_size`, else
+/// `-ENODATA`); its first 36 bytes are copied back as `std`.
+pub fn smbios_wmi_call(cmd: &DellSmbiosCmd) -> Option<(u32, u32, u32, u32)> {
+    let len = SMBIOS_WMI_LEN.load(Ordering::Acquire) as usize;
+    if len == 0 {
+        return None;
+    }
+    let guid = find_guid(DELL_WMI_SMBIOS_GUID)?;
+    let mut input = Vec::new();
+    input.try_reserve_exact(len).ok()?;
+    input.extend_from_slice(&cmd.encode());
+    input.resize(len, 0);
+    match narf_aml::wmi::invoke_method(&guid, 1, &[narf_aml::Value::Buffer(input)]).ok()? {
+        narf_aml::Value::Buffer(b) if b.len() >= len => {
+            let std: &[u8; CALLING_BUFFER_LEN] = b[..CALLING_BUFFER_LEN].try_into().ok()?;
+            Some(DellSmbiosCmd::decode_response(std))
         }
         _ => None,
     }
@@ -257,31 +382,6 @@ pub fn dell_wmi_keycode(code: u16) -> Option<KeyCode> {
     }
 }
 
-// ── Battery charge limit ──────────────────────────────────────────────
-
-/// Battery charge limit as percentage (0 = no limit, 80/60/etc = custom).
-static CHARGE_LIMIT: AtomicU32 = AtomicU32::new(0);
-
-/// Get the stored battery charge limit.
-pub fn charge_limit() -> u32 {
-    CHARGE_LIMIT.load(Ordering::Relaxed)
-}
-
-/// Set battery charge limit (e.g. 80 = stop at 80%).
-///
-/// Reference: `dell-laptop.c` — uses SMBIOS class=17 select=3 with
-/// token 0x044F (AC adapter charge percentage threshold).
-pub fn set_charge_limit(pct: u32) {
-    CHARGE_LIMIT.store(pct, Ordering::Release);
-    // SMBIOS class=17 select=3: token 0x044F, value=pct — now
-    // actually issued over the WMI transport when present (the
-    // previous body encoded and dropped it); cache-only otherwise.
-    let mut cmd = DellSmbiosCmd::new(17, 3);
-    cmd.input[0] = 0x044F;
-    cmd.input[1] = pct;
-    let _ = smbios_wmi_call(&cmd);
-}
-
 // ── Statistics ────────────────────────────────────────────────────────
 
 static WMI_EVENT_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -336,12 +436,27 @@ pub fn init() {
             }
         }
     }
-    // Application registration: on models where the SMBIOS WMI
-    // GUID is present, firmware only delivers WMI events after the
-    // class 17 / select 3 registration call (Dell SMBIOS
-    // documentation, via dell-wmi-base.c). Best-effort — absence
-    // of the GUID just means the legacy SMI path owns events.
-    let _ = wmi_events_set_enabled(true);
+    // `init_dell_smbios_wmi`: the WMI backend registers only when the
+    // BIOS flags table (SMBIOS 0xB1) says ACPI WMI.
+    if smbios_wmi_supported() {
+        let _ = smbios_wmi_probe();
+    }
+    // `dell_wmi_init`: firmware on the `dell_wmi_smbios_list` machines
+    // only delivers WMI events after the class 17 / select 3
+    // registration call; others are left alone.
+    if requires_smbios_request(&crate::amd_pmc_quirks::read_dmi()) {
+        let _ = wmi_events_set_enabled(true);
+    }
+}
+
+/// `dell_wmi_smbios_list`: the machines that need application
+/// registration before WMI events flow (`DMI_MATCH` is a substring
+/// match).
+pub fn requires_smbios_request(dmi: &crate::amd_pmc_quirks::Dmi) -> bool {
+    dmi.sys_vendor.contains("Dell Inc.")
+        && ["Inspiron M5110", "Vostro V131"]
+            .iter()
+            .any(|p| dmi.product_name.contains(p))
 }
 
 // ── Test helpers ──────────────────────────────────────────────────────
@@ -350,5 +465,5 @@ pub fn init() {
 #[doc(hidden)]
 pub fn __test_reset() {
     WMI_EVENT_COUNT.store(0, Ordering::Relaxed);
-    CHARGE_LIMIT.store(0, Ordering::Relaxed);
+    SMBIOS_WMI_LEN.store(0, Ordering::Relaxed);
 }

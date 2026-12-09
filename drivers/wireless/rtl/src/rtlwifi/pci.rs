@@ -350,6 +350,10 @@ impl Interface for RtlwifiDevice {
 #[cfg(feature = "builtin")]
 #[async_trait::async_trait]
 impl WirelessNetIface for RtlwifiDevice {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn rts_threshold(&self) -> Option<u32> {
         self.native.as_ref()?.rts_threshold()
     }

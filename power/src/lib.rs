@@ -34,6 +34,7 @@ pub mod cpu_frequency;
 pub mod cpu_idle;
 #[cfg(target_arch = "x86_64")]
 mod cpu_idle_tests;
+pub mod devfreq;
 pub mod device_pm;
 pub mod driver_pm;
 pub mod freezer;
@@ -46,10 +47,14 @@ pub mod orderly;
 pub mod pci_acpi;
 pub mod pci_firmware;
 pub mod pci_pm;
+pub mod pci_sysfs_acpi;
 pub mod pci_wake;
 pub mod pcie_aspm_param;
 pub mod pm_sync;
+pub mod power_supply_ext;
 pub mod psci;
+#[cfg(target_arch = "aarch64")]
+pub mod psci_idle;
 pub mod reboot;
 pub mod reboot_sysfs;
 pub mod resume;
@@ -202,6 +207,17 @@ extern "C" fn s3_resume_hook_entry() {
 
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
+    // `devfreq_init` + the built-in governors (`subsys_initcall`s):
+    // `/sys/class/devfreq` and `devfreq/devfreq_summary`.
+    narf_init::register(Stage::Subsys, "devfreq", || {
+        devfreq::init();
+        InitResult::Ok
+    });
+    // `pm_debugfs_init`: /sys/kernel/debug/suspend_stats.
+    narf_init::register(Stage::Late, "suspend-stats-debugfs", || {
+        suspend_stats::debugfs::register();
+        InitResult::Ok
+    });
     narf_init::register(Stage::PostCore, "cpu-idle", || {
         narf_power_core::init();
         let authority = bootstrap_idle_governor_authority();
@@ -213,6 +229,15 @@ pub fn register_initcalls() {
             let _ = writeln!(
                 narf_console::Writer,
                 "  cpu-idle: menu governor, {} firmware CPU tables",
+                count
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let count = psci_idle::discover(&bootstrap_power_authority()).unwrap_or(0);
+            let _ = writeln!(
+                narf_console::Writer,
+                "  cpu-idle: menu governor, psci_idle states on {} CPUs",
                 count
             );
         }

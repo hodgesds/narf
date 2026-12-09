@@ -39,6 +39,7 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -975,8 +976,27 @@ pub(crate) fn hub_num_ports(controller: u8, slot_id: u8) -> Option<u8> {
 }
 
 pub async fn detach_slot(xhci_dev: &Xhci, slot_id: u8) {
+    unbind_device(xhci_dev, slot_id).await;
+    // 3. Controller teardown + DMA reclamation (queue 10).
+    let _ = release_slot(xhci_dev, slot_id).await;
+}
+
+/// Steps 1 and 2 of [`detach_slot`]: every class binding of the device in
+/// `slot_id`, then, for a hub, the devices below it and its registry
+/// entry. The slot stays.
+pub(crate) async fn unbind_device(xhci_dev: &Xhci, slot_id: u8) {
     let controller = xhci_dev.id();
     // 1. Class bindings.
+    unbind_classes(controller, slot_id);
+    hid::raw::detach(controller, slot_id);
+
+    // 2. Hub subtree, then the hub's own registry entry.
+    unbind_hub_subtree(xhci_dev, slot_id).await;
+}
+
+/// The class bindings of `(controller, slot_id)` except raw HID's, which
+/// binds per interface.
+fn unbind_classes(controller: u8, slot_id: u8) {
     hid::detach_boot_keyboard(controller, slot_id);
     hid::keyboard::unregister_keyboard_evdev(controller, slot_id);
     mouse::detach_mouse(controller, slot_id);
@@ -984,13 +1004,15 @@ pub async fn detach_slot(xhci_dev: &Xhci, slot_id: u8) {
     hid::rmi_elan::unregister_rmi_elan_evdev(controller, slot_id);
     hid::consumer::detach_consumer(controller, slot_id);
     hid::generic::unregister_generic_evdev(controller, slot_id);
-    hid::raw::detach(controller, slot_id);
     crate::cdc_acm::detach_acm(controller, slot_id);
     crate::serial::port::detach_serial(controller, slot_id);
     crate::xpad::detach_xpad(controller, slot_id);
     crate::class_registry::dispatch_unbind(controller, slot_id);
+}
 
-    // 2. Hub subtree, then the hub's own registry entry.
+/// `hub_disconnect`: detach every device below hub `slot_id`, then drop
+/// its registry entry.
+async fn unbind_hub_subtree(xhci_dev: &Xhci, slot_id: u8) {
     let subtree: Vec<u8> = {
         let g = HUBS.of(xhci_dev.id()).lock();
         let mut out = Vec::new();
@@ -1015,9 +1037,6 @@ pub async fn detach_slot(xhci_dev: &Xhci, slot_id: u8) {
     HUBS.of(xhci_dev.id())
         .lock()
         .retain(|h| h.hub.slot_id != slot_id);
-
-    // 3. Controller teardown + DMA reclamation (queue 10).
-    let _ = release_slot(xhci_dev, slot_id).await;
 }
 
 /// Drop every binding on `controller` its supervisor owns, without touching the
@@ -1165,159 +1184,469 @@ async fn dispatch_after_address(
         return AttachOutcome::Unbound;
     }
 
-    if dev_class == DEV_CLASS_HUB {
-        // Pull the configuration descriptor to find the hub
-        // interface number (USB 2.0 §11.12.1: a hub presents
-        // exactly one interface, class 0x09).
-        let mut head = [0u8; 9];
-        let n = xhci_dev.get_config_descriptor(slot_id, 0, &mut head).await;
-        if n.is_err() || head.iter().take(2).all(|b| *b == 0) {
-            note_attach_failure(
-                xhci_dev.id(),
-                root_port,
-                this_route,
-                "hub_config_head",
-                &(n, head),
-            );
-            let _ = release_slot(xhci_dev, slot_id).await;
-            return AttachOutcome::UnknownClass;
-        }
-        let total = u16::from_le_bytes([head[2], head[3]]) as usize;
-        if !(9..=4096).contains(&total) {
-            let _ = release_slot(xhci_dev, slot_id).await;
-            return AttachOutcome::UnknownClass;
-        }
-        let cfg_value = head[5];
-        let mut full = alloc::vec![0u8; total];
-        let n2 = match xhci_dev.get_config_descriptor(slot_id, 0, &mut full).await {
-            Ok(n) => n,
-            Err(e) => {
-                note_attach_failure(xhci_dev.id(), root_port, this_route, "hub_config", &e);
-                let _ = release_slot(xhci_dev, slot_id).await;
-                return AttachOutcome::UnknownClass;
-            }
-        };
-        if n2 < total {
-            full.truncate(n2);
-        }
-        let iface = match hub::find_hub_interface(&full) {
-            Some(i) => i,
-            None => {
-                note_attach_failure(
-                    xhci_dev.id(),
-                    root_port,
-                    this_route,
-                    "hub_interface",
-                    &full.len(),
-                );
-                let _ = release_slot(xhci_dev, slot_id).await;
-                return AttachOutcome::UnknownClass;
-            }
-        };
-        // SET_CONFIGURATION before any class request (USB 2.0
-        // §9.4.7) — without it, `UsbHub::attach`'s
-        // GET_DESCRIPTOR(Hub) would STALL.
-        if let Err(e) = xhci_dev
-            .control_out(
-                slot_id,
-                0x00,
-                hid::STD_REQ_SET_CONFIGURATION,
-                cfg_value as u16,
-                0,
-                &[],
-            )
-            .await
-        {
-            note_attach_failure(
-                xhci_dev.id(),
-                root_port,
-                this_route,
-                "hub_set_configuration",
-                &e,
-            );
-            let _ = release_slot(xhci_dev, slot_id).await;
-            return AttachOutcome::UnknownClass;
-        }
-        let mut bound =
-            match UsbHub::attach(xhci_dev, slot_id, iface, dev_protocol, speed, &full).await {
-                Ok(b) => b,
-                Err(e) => {
-                    note_attach_failure(xhci_dev.id(), root_port, this_route, "hub_attach", &e);
-                    let _ = release_slot(xhci_dev, slot_id).await;
-                    return AttachOutcome::UnknownClass;
-                }
-            };
-        // Flip the slot context's Hub bit + Number of Ports so the
-        // controller sizes its TT-routing state for downstream
-        // enumeration (xHCI 1.2 §6.2.2 dword0[26], dword1[31:24]).
-        // Do not publish children against an unconfigured hub/TT context.
-        if let Err(e) = xhci_dev
-            .mark_as_hub(
-                slot_id,
-                bound.descriptor.num_ports,
-                bound.is_multi_tt(),
-                bound.descriptor.tt_think_time(),
-            )
-            .await
-        {
-            note_attach_failure(xhci_dev.id(), root_port, this_route, "mark_as_hub", &e);
-            let _ = release_slot(xhci_dev, slot_id).await;
-            return AttachOutcome::UnknownClass;
-        }
-        // Submit the status-change transfer (Linux `hub_activate`). A
-        // hub without it still works through the supervisor's walk.
-        if let Err(e) = bound.activate(xhci_dev).await {
-            note_attach_failure(
-                xhci_dev.id(),
-                root_port,
-                this_route,
-                "hub_status_endpoint",
-                &e,
-            );
-        }
-        // Tier of THIS hub = number of 4-bit nibbles already
-        // populated in `this_route`. For a tier-0 hub the route is
-        // 0 and tier is 0; downstream-of-hub devices will use
-        // tier+1 when calling `Topology::for_downstream`.
-        let tier = route_tier(this_route);
-        let _ = port; // port retained for parity with via_hub log-dedup
-        {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::Writer,
-                "  usb-hub: attached on root_port={} route=0x{:05x} tier={} num_ports={} multi_tt={} tt={}",
-                root_port,
-                this_route,
-                tier,
-                bound.descriptor.num_ports,
-                bound.is_multi_tt(),
-                bound.descriptor.tt_think_time(),
-            );
-        }
-        HUBS.of(xhci_dev.id()).lock().push(HubBinding {
-            hub: bound,
-            route_string: this_route,
-            tier,
-            root_hub_port: root_port,
-            bound_downstream: 0,
-            suspended_downstream: 0,
-            last_activity_tick: [0u64; 64],
-            walk_pending: true,
-        });
-        return AttachOutcome::Hub;
-    }
+    bind_addressed(
+        xhci_dev,
+        Addressed {
+            slot_id,
+            port,
+            speed,
+            route: this_route,
+            root_port,
+            parent_hub_slot,
+            class: dev_class,
+            protocol: dev_protocol,
+            vid: dev_vid,
+            pid: dev_pid,
+        },
+        true,
+    )
+    .await
+}
 
+/// An addressed device the bind phase runs against.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Addressed {
+    pub slot_id: u8,
+    /// The port on its parent: the xHCI port on a root port.
+    pub port: u8,
+    pub speed: PortSpeed,
+    pub route: u32,
+    pub root_port: u8,
+    pub parent_hub_slot: Option<u8>,
+    /// bDeviceClass / bDeviceProtocol / idVendor / idProduct.
+    pub class: u8,
+    pub protocol: u8,
+    pub vid: u16,
+    pub pid: u16,
+}
+
+impl Addressed {
+    /// Registered device `dev`, as its enumeration addressed it.
+    pub(crate) fn of(dev: &crate::usbdev::UsbDev) -> Self {
+        let d = &dev.descriptor;
+        Self {
+            slot_id: dev.slot,
+            port: match dev.parent_slot {
+                None => dev.root_port,
+                Some(_) => crate::usb_sysfs_ext::port_on_parent(dev),
+            },
+            speed: dev.speed,
+            route: dev.route,
+            root_port: dev.root_port,
+            parent_hub_slot: dev.parent_slot,
+            class: d[4],
+            protocol: d[6],
+            vid: u16::from_le_bytes([d[8], d[9]]),
+            pid: u16::from_le_bytes([d[10], d[11]]),
+        }
+    }
+}
+
+/// The bind phase of enumeration, from the configuration choice on
+/// (`usb_new_device` → `usb_set_configuration` → driver probe): the hub
+/// driver for a hub, the class cascade otherwise. `release` frees the slot
+/// when a hub cannot be bound (enumeration); in place (authorization) the
+/// device stays addressed.
+async fn bind_addressed(xhci_dev: &Xhci, a: Addressed, release: bool) -> AttachOutcome {
+    if a.class == DEV_CLASS_HUB {
+        return match bind_hub(xhci_dev, &a).await {
+            Ok(outcome) => outcome,
+            Err(()) => {
+                if release {
+                    let _ = release_slot(xhci_dev, a.slot_id).await;
+                }
+                AttachOutcome::UnknownClass
+            }
+        };
+    }
     let outcome = class_cascade(
         xhci_dev,
+        a.slot_id,
+        a.port,
+        a.speed,
+        a.parent_hub_slot,
+        a.vid,
+        a.pid,
+    )
+    .await;
+    settle_outcome(xhci_dev, a.slot_id, a.port, outcome).await
+}
+
+/// The hub arm of the bind phase: SET_CONFIGURATION, `hub_probe`
+/// (`UsbHub::attach`), the slot's hub context and the status-change
+/// endpoint, then the hub's registry entry, interface and port devices.
+/// `Err` when the hub cannot be bound; the caller decides about the slot.
+async fn bind_hub(xhci_dev: &Xhci, a: &Addressed) -> Result<AttachOutcome, ()> {
+    let Addressed {
         slot_id,
         port,
         speed,
-        parent_hub_slot,
-        dev_vid,
-        dev_pid,
-    )
-    .await;
-    settle_outcome(xhci_dev, slot_id, port, outcome).await
+        route: this_route,
+        root_port,
+        protocol: dev_protocol,
+        ..
+    } = *a;
+    // Pull the configuration descriptor to find the hub
+    // interface number (USB 2.0 §11.12.1: a hub presents
+    // exactly one interface, class 0x09).
+    let mut head = [0u8; 9];
+    let n = xhci_dev.get_config_descriptor(slot_id, 0, &mut head).await;
+    if n.is_err() || head.iter().take(2).all(|b| *b == 0) {
+        note_attach_failure(
+            xhci_dev.id(),
+            root_port,
+            this_route,
+            "hub_config_head",
+            &(n, head),
+        );
+        return Err(());
+    }
+    let total = u16::from_le_bytes([head[2], head[3]]) as usize;
+    if !(9..=4096).contains(&total) {
+        return Err(());
+    }
+    let cfg_value = head[5];
+    let mut full = alloc::vec![0u8; total];
+    let n2 = match xhci_dev.get_config_descriptor(slot_id, 0, &mut full).await {
+        Ok(n) => n,
+        Err(e) => {
+            note_attach_failure(xhci_dev.id(), root_port, this_route, "hub_config", &e);
+            return Err(());
+        }
+    };
+    if n2 < total {
+        full.truncate(n2);
+    }
+    let iface = match hub::find_hub_interface(&full) {
+        Some(i) => i,
+        None => {
+            note_attach_failure(
+                xhci_dev.id(),
+                root_port,
+                this_route,
+                "hub_interface",
+                &full.len(),
+            );
+            return Err(());
+        }
+    };
+    // SET_CONFIGURATION before any class request (USB 2.0
+    // §9.4.7) — without it, `UsbHub::attach`'s
+    // GET_DESCRIPTOR(Hub) would STALL.
+    if let Err(e) = xhci_dev
+        .control_out(
+            slot_id,
+            0x00,
+            hid::STD_REQ_SET_CONFIGURATION,
+            cfg_value as u16,
+            0,
+            &[],
+        )
+        .await
+    {
+        note_attach_failure(
+            xhci_dev.id(),
+            root_port,
+            this_route,
+            "hub_set_configuration",
+            &e,
+        );
+        return Err(());
+    }
+    let usb = crate::usbdev::find(xhci_dev.id(), slot_id);
+    if let Some(usb) = &usb {
+        // usb_set_configuration: the hub's interface appears whether or
+        // not `hub` may bind to it.
+        usb.set_config_value(cfg_value);
+        if !crate::usb_authorization::interface_authorized(usb, iface) {
+            // usb_probe_interface: an unauthorized interface stays unbound.
+            crate::usb_sysfs::publish_interfaces(usb);
+            return Ok(AttachOutcome::Unbound);
+        }
+    }
+    let mut bound = match UsbHub::attach(xhci_dev, slot_id, iface, dev_protocol, speed, &full).await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            note_attach_failure(xhci_dev.id(), root_port, this_route, "hub_attach", &e);
+            return Err(());
+        }
+    };
+    // Flip the slot context's Hub bit + Number of Ports so the
+    // controller sizes its TT-routing state for downstream
+    // enumeration (xHCI 1.2 §6.2.2 dword0[26], dword1[31:24]).
+    // Do not publish children against an unconfigured hub/TT context.
+    if let Err(e) = xhci_dev
+        .mark_as_hub(
+            slot_id,
+            bound.descriptor.num_ports,
+            bound.is_multi_tt(),
+            bound.descriptor.tt_think_time(),
+        )
+        .await
+    {
+        note_attach_failure(xhci_dev.id(), root_port, this_route, "mark_as_hub", &e);
+        return Err(());
+    }
+    // Submit the status-change transfer (Linux `hub_activate`). A
+    // hub without it still works through the supervisor's walk.
+    if let Err(e) = bound.activate(xhci_dev).await {
+        note_attach_failure(
+            xhci_dev.id(),
+            root_port,
+            this_route,
+            "hub_status_endpoint",
+            &e,
+        );
+    }
+    // Tier of THIS hub = number of 4-bit nibbles already
+    // populated in `this_route`. For a tier-0 hub the route is
+    // 0 and tier is 0; downstream-of-hub devices will use
+    // tier+1 when calling `Topology::for_downstream`.
+    let tier = route_tier(this_route);
+    let _ = port; // port retained for parity with via_hub log-dedup
+    {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "  usb-hub: attached on root_port={} route=0x{:05x} tier={} num_ports={} multi_tt={} tt={}",
+            root_port,
+            this_route,
+            tier,
+            bound.descriptor.num_ports,
+            bound.is_multi_tt(),
+            bound.descriptor.tt_think_time(),
+        );
+    }
+    let descriptor = bound.descriptor;
+    HUBS.of(xhci_dev.id()).lock().push(HubBinding {
+        hub: bound,
+        route_string: this_route,
+        tier,
+        root_hub_port: root_port,
+        bound_downstream: 0,
+        suspended_downstream: 0,
+        last_activity_tick: [0u64; 64],
+        walk_pending: true,
+    });
+    if let Some(usb) = &usb {
+        let _ = usb.claim(iface, crate::usbdev::Owner::Driver("hub"));
+        crate::usb_sysfs::publish_interfaces(usb);
+        crate::usb_port::publish_hub_ports(usb, &descriptor);
+    }
+    Ok(AttachOutcome::Hub)
+}
+
+/// Whether the boot keyboard interface of the device in `slot`, if it has
+/// one, may bind.
+fn boot_keyboard_authorized(controller: u8, slot: u8) -> bool {
+    let Some(dev) = crate::usbdev::find(controller, slot) else {
+        return true;
+    };
+    let Some(cfg) = dev.configs.first() else {
+        return true;
+    };
+    hid::find_boot_keyboard(cfg)
+        .ok()
+        .is_none_or(|(i, _)| crate::usb_authorization::interface_authorized(&dev, i))
+}
+
+// ── Authorization in place ──────────────────────────────────────────
+
+/// Resume the hub port `dev` sits on if the idle pass suspended it
+/// (`usb_autoresume_device` before a configuration change).
+async fn resume_for_change(xhci_dev: &Xhci, dev: &crate::usbdev::UsbDev) {
+    if let Some(parent) = dev.parent_slot {
+        let port = crate::usb_sysfs_ext::port_on_parent(dev);
+        if hub_port_is_suspended(xhci_dev.id(), parent, port) {
+            resume_port(xhci_dev, parent, port).await;
+        }
+    }
+}
+
+/// Drop endpoints `dcis` of `dev` from the controller, waiting a while
+/// for a binding that is letting go of one.
+async fn drop_endpoints(
+    xhci_dev: &Xhci,
+    dev: &crate::usbdev::UsbDev,
+    dcis: &[u8],
+) -> Result<(), crate::xhci::XhciError> {
+    const TRIES: u32 = 20;
+    let mut tries = 0;
+    loop {
+        match xhci_dev
+            .drop_endpoints_generation(dev.slot, dev.generation, dcis)
+            .await
+        {
+            Err(crate::xhci::XhciError::NotReady) if tries < TRIES => {
+                tries += 1;
+                narf_time::sleep_ms(10).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The configured endpoint contexts of the current settings of `ifaces`.
+fn interface_dcis(xhci_dev: &Xhci, dev: &crate::usbdev::UsbDev, ifaces: &[u8]) -> Vec<u8> {
+    let Some(config) = dev.active_config() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &iface in ifaces {
+        let alt = dev.alt_setting(iface);
+        for ep in crate::usb_intf::alt_endpoints(config, iface, alt) {
+            let dci = (ep[2] & 0xf) * 2 + (ep[2] >> 7);
+            if xhci_dev
+                .endpoint_kind(dev.slot, dev.generation, dci)
+                .is_some()
+                && !out.contains(&dci)
+            {
+                out.push(dci);
+            }
+        }
+    }
+    out
+}
+
+/// `usb_deauthorize_device` → `usb_set_configuration(udev, -1)` in place:
+/// usbfs files lose their interfaces and URBs, every class driver (and a
+/// hub's devices) is unbound, the endpoints leave the controller, the
+/// device gets SET_CONFIGURATION(0) and its interfaces are removed. Its
+/// slot, address and device number stay. `Err` when an endpoint stayed
+/// busy (the caller re-enumerates the device instead).
+pub(crate) async fn unconfigure_in_place(
+    xhci_dev: &Xhci,
+    dev: &Arc<crate::usbdev::UsbDev>,
+) -> Result<(), crate::xhci::XhciError> {
+    resume_for_change(xhci_dev, dev).await;
+    for (iface, owner) in dev.claims() {
+        if matches!(owner, crate::usbdev::Owner::File(_)) {
+            crate::usbfs::disconnect_interface(dev, iface).await;
+        }
+    }
+    unbind_device(xhci_dev, dev.slot).await;
+    crate::usb_port::remove_hub_ports(dev);
+    let dcis = xhci_dev.configured_dcis(dev.slot, dev.generation);
+    drop_endpoints(xhci_dev, dev, &dcis).await?;
+    // The device is unconfigured whatever it answers (usb_set_configuration
+    // "All the old state is gone").
+    let _ = xhci_dev
+        .control_out_generation(
+            dev.slot,
+            dev.generation,
+            0x00,
+            hid::STD_REQ_SET_CONFIGURATION,
+            0,
+            0,
+            &[],
+        )
+        .await;
+    dev.set_config_value(0);
+    Ok(())
+}
+
+/// `usb_authorize_device` in place: choose and set a configuration and
+/// bind drivers, as enumeration would have. The device stays addressed
+/// whatever binds.
+pub(crate) async fn configure_in_place(
+    xhci_dev: &Xhci,
+    dev: &Arc<crate::usbdev::UsbDev>,
+) -> AttachOutcome {
+    resume_for_change(xhci_dev, dev).await;
+    bind_addressed(xhci_dev, Addressed::of(dev), false).await
+}
+
+/// Bind the configured, wholly unbound device `dev` again: its endpoints
+/// leave the controller and the bind phase runs, so a class binder meets
+/// the device's authorized interfaces as at enumeration.
+async fn rebind_in_place(xhci_dev: &Xhci, dev: &Arc<crate::usbdev::UsbDev>) {
+    let dcis = xhci_dev.configured_dcis(dev.slot, dev.generation);
+    if drop_endpoints(xhci_dev, dev, &dcis).await.is_ok() {
+        let _ = bind_addressed(xhci_dev, Addressed::of(dev), false).await;
+    }
+}
+
+/// `usb_forced_unbind_intf` for interface `iface` of `dev`.
+///
+/// - A usbfs file loses the interface and its URBs on it.
+/// - Raw HID's binding and its endpoints go.
+/// - A hub's devices are disconnected and its ports removed.
+/// - A class binder holds the whole device: it is unbound from every
+///   interface it held, and the device is bound again without the
+///   deauthorized interface if nothing else holds one.
+pub(crate) async fn unbind_interface_forced(
+    xhci_dev: &Xhci,
+    dev: &Arc<crate::usbdev::UsbDev>,
+    iface: u8,
+) {
+    use crate::usbdev::Owner;
+    let controller = xhci_dev.id();
+    match dev.owner(iface) {
+        None => {}
+        Some(Owner::File(_)) => crate::usbfs::disconnect_interface(dev, iface).await,
+        Some(Owner::Driver("usbhid")) if hid::raw::binds_interface(controller, dev.slot, iface) => {
+            resume_for_change(xhci_dev, dev).await;
+            let dcis = interface_dcis(xhci_dev, dev, &[iface]);
+            hid::raw::unbind_interface(controller, dev.slot, iface);
+            let _ = drop_endpoints(xhci_dev, dev, &dcis).await;
+        }
+        Some(Owner::Driver("hub")) => {
+            resume_for_change(xhci_dev, dev).await;
+            let dcis = interface_dcis(xhci_dev, dev, &[iface]);
+            unbind_hub_subtree(xhci_dev, dev.slot).await;
+            crate::usb_port::remove_hub_ports(dev);
+            dev.release(iface, &Owner::Driver("hub"));
+            let _ = drop_endpoints(xhci_dev, dev, &dcis).await;
+        }
+        Some(Owner::Driver(_)) => {
+            // LINUX-GAP: the class binder lets go of the whole device.
+            resume_for_change(xhci_dev, dev).await;
+            unbind_classes(controller, dev.slot);
+            let raw: Vec<u8> = dev
+                .claims()
+                .into_iter()
+                .map(|(i, _)| i)
+                .filter(|&i| hid::raw::binds_interface(controller, dev.slot, i))
+                .collect();
+            let released =
+                dev.release_drivers(|i, o| *o == Owner::Driver("usbhid") && raw.contains(&i));
+            let dcis = interface_dcis(xhci_dev, dev, &released);
+            if drop_endpoints(xhci_dev, dev, &dcis).await.is_ok() && dev.claims().is_empty() {
+                rebind_in_place(xhci_dev, dev).await;
+            }
+        }
+    }
+}
+
+/// `drivers_probe` for interface `iface` of `dev` (`device_attach` →
+/// `usb_probe_interface`): nothing for an unauthorized, bound or
+/// unconfigured one. Raw HID binds a HID interface on its own; any other
+/// interface is probed by binding the device again, which needs the whole
+/// device unbound.
+pub(crate) async fn probe_interface(xhci_dev: &Xhci, dev: &Arc<crate::usbdev::UsbDev>, iface: u8) {
+    let Some(config) = dev.active_config().map(|c| c.to_vec()) else {
+        return;
+    };
+    if dev.owner(iface).is_some()
+        || !crate::usb_authorization::authorized((dev.controller, dev.root_port, dev.route))
+        || !crate::usb_authorization::interface_authorized(dev, iface)
+    {
+        return;
+    }
+    resume_for_change(xhci_dev, dev).await;
+    if dev.claims().is_empty() {
+        rebind_in_place(xhci_dev, dev).await;
+        return;
+    }
+    if let Some(offset) = hid::raw::hid_interface_offsets(&config)
+        .into_iter()
+        .find(|&o| config.get(o + 2) == Some(&iface))
+    {
+        let _ = hid::raw::bind_interface(xhci_dev, dev, &config, offset).await;
+    }
+    // LINUX-GAP: another interface is bound, so a whole-device class
+    // binder cannot probe this one.
 }
 
 /// `usb_choose_configuration` (drivers/usb/core/generic.c), without its
@@ -1423,7 +1752,9 @@ async fn settle_outcome(
             }
             let owner = crate::usbdev::Owner::Driver(driver_name(&outcome));
             for iface in claims_for(&outcome, cfg) {
-                let _ = usb.claim(iface, owner.clone());
+                if crate::usb_authorization::interface_authorized(&usb, iface) {
+                    let _ = usb.claim(iface, owner.clone());
+                }
             }
         }
         crate::usb_sysfs::publish_interfaces(&usb);
@@ -1480,15 +1811,16 @@ async fn class_cascade(
     // CDC-NCM → btusb → WBDI fingerprint. Keyboard and mouse use
     // class-at-interface match; the rest fingerprint via the config
     // descriptor blob.
-    if hid::try_bind_kbd_already_addressed(
-        xhci_dev,
-        slot_id,
-        port,
-        speed,
-        parent_hub_slot.map(|slot| (slot, port)),
-    )
-    .await
-    .is_ok()
+    if boot_keyboard_authorized(xhci_dev.id(), slot_id)
+        && hid::try_bind_kbd_already_addressed(
+            xhci_dev,
+            slot_id,
+            port,
+            speed,
+            parent_hub_slot.map(|slot| (slot, port)),
+        )
+        .await
+        .is_ok()
     {
         return AttachOutcome::Keyboard;
     }
@@ -1497,7 +1829,19 @@ async fn class_cascade(
     // full configuration descriptor. Fetch once + hand to each in
     // turn so we don't issue multiple GET_DESCRIPTOR(CONFIG) round-
     // trips.
-    if let Some(cfg_blob) = fetch_full_config(xhci_dev, slot_id).await {
+    // usb_probe_interface refuses an unauthorized interface: the binders
+    // see the configuration without them.
+    let authorized_view =
+        |cfg: alloc::vec::Vec<u8>| match crate::usbdev::find(xhci_dev.id(), slot_id) {
+            Some(dev) => crate::usb_intf::strip_interfaces(&cfg, |i| {
+                crate::usb_authorization::interface_authorized(&dev, i)
+            }),
+            None => cfg,
+        };
+    if let Some(cfg_blob) = fetch_full_config(xhci_dev, slot_id)
+        .await
+        .map(authorized_view)
+    {
         // PTP touchpad first — HID class with Report descriptor
         // shape matching a precision-touchpad device.
         if let Some((iface, hid_off, ep)) = hid::touchpad::find_hid_interface(&cfg_blob) {

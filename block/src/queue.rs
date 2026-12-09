@@ -91,6 +91,12 @@ pub trait BlockQueue: Send + Sync {
     fn submit_sg(&self, req: SgRequest) -> BoxedCompletion {
         ready_completion(req.user_tag, Err(BlockError::InvalidRange))
     }
+    /// Whether [`Self::submit_sg`] carries requests (the default refuses
+    /// them). The block layer splits and merges requests only for a queue
+    /// that does: the pieces travel as scatter-gather requests.
+    fn supports_sg(&self) -> bool {
+        false
+    }
 }
 
 /// [`BlockQueue::submit_sg`] through the block layer's splitter: the entry
@@ -161,6 +167,9 @@ impl BlockQueue for OffsetQueue {
         }
         req.lba += self.start;
         self.inner.submit_sg(req)
+    }
+    fn supports_sg(&self) -> bool {
+        self.inner.supports_sg()
     }
 }
 

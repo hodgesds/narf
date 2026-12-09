@@ -3182,6 +3182,10 @@ pub(crate) fn start() -> bool {
         }
     })
     .flatten();
+    // Its DDC lines as "AMDGPU DM i2c hw bus <N>" (amdgpu_dm_connector_init).
+    if let Some(detector) = &hdmi_detector {
+        crate::amdgpu_dm_i2c::install_apu_hdmi(detector);
+    }
     *owner = Some(Display {
         loader,
         pool,

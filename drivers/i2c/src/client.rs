@@ -22,8 +22,10 @@
 //! `i2c_new_scanned_device`, `i2c_default_probe`,
 //! `i2c_check_addr_busy`, `i2c_check_7bit_addr_validity_strict`).
 
+use alloc::borrow::Cow;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::smbus::{I2cFunc, SmbusOp};
@@ -34,7 +36,15 @@ use crate::{I2cBus, I2cError};
 pub struct I2cClient {
     bus: Arc<dyn I2cBus>,
     addr: u8,
-    kind: &'static str,
+    /// `client->name`: the device type drivers match on. Static for
+    /// in-kernel instantiation, owned for a sysfs `new_device` write.
+    kind: Cow<'static, str>,
+    /// A driver probed this client successfully (`dev->driver != NULL`),
+    /// which is what makes i2c-dev's `I2C_SLAVE` answer EBUSY.
+    bound: AtomicBool,
+    /// Instantiated through sysfs `new_device`, so `delete_device` may
+    /// remove it (`adap->userspace_clients`).
+    userspace: bool,
 }
 
 impl I2cClient {
@@ -49,8 +59,28 @@ impl I2cClient {
     }
 
     /// The device type drivers match on (`i2c_board_info.type`).
-    pub fn kind(&self) -> &'static str {
-        self.kind
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+
+    /// A driver bound this client (`really_probe` attached `dev->driver`).
+    pub fn mark_bound(&self) {
+        self.bound.store(true, Ordering::Release);
+    }
+
+    /// The driver let go of the client (`device_release_driver`).
+    pub fn mark_unbound(&self) {
+        self.bound.store(false, Ordering::Release);
+    }
+
+    /// Whether a driver is bound.
+    pub fn is_bound(&self) -> bool {
+        self.bound.load(Ordering::Acquire)
+    }
+
+    /// Whether userspace instantiated the client through `new_device`.
+    pub fn is_userspace(&self) -> bool {
+        self.userspace
     }
 }
 
@@ -74,7 +104,7 @@ pub fn addr_valid_strict(addr: u8) -> bool {
 /// their names. The data pointers are compared; the vtable halves of
 /// the fat pointers are not identities.
 fn same_adapter(a: &Arc<dyn I2cBus>, b: &Arc<dyn I2cBus>) -> bool {
-    core::ptr::eq(Arc::as_ptr(a) as *const (), Arc::as_ptr(b) as *const ())
+    crate::registry::same_bus(a, b)
 }
 
 fn busy_in(clients: &[Arc<I2cClient>], bus: &Arc<dyn I2cBus>, addr: u8) -> bool {
@@ -98,6 +128,25 @@ pub fn new_client_device(
     addr: u8,
     kind: &'static str,
 ) -> Result<Arc<I2cClient>, I2cError> {
+    instantiate(bus, addr, Cow::Borrowed(kind), false)
+}
+
+/// `new_device_store`'s `i2c_new_client_device`: a client userspace
+/// named, which `delete_device` may later remove.
+pub fn new_userspace_device(
+    bus: &Arc<dyn I2cBus>,
+    addr: u8,
+    kind: alloc::string::String,
+) -> Result<Arc<I2cClient>, I2cError> {
+    instantiate(bus, addr, Cow::Owned(kind), true)
+}
+
+fn instantiate(
+    bus: &Arc<dyn I2cBus>,
+    addr: u8,
+    kind: Cow<'static, str>,
+    userspace: bool,
+) -> Result<Arc<I2cClient>, I2cError> {
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
     }
@@ -105,13 +154,74 @@ pub fn new_client_device(
         bus: bus.clone(),
         addr,
         kind,
+        bound: AtomicBool::new(false),
+        userspace,
     });
-    let mut g = CLIENTS.lock();
-    if busy_in(&g, bus, addr) {
-        return Err(I2cError::Busy);
+    {
+        let mut g = CLIENTS.lock();
+        if busy_in(&g, bus, addr) {
+            return Err(I2cError::Busy);
+        }
+        g.push(client.clone());
     }
-    g.push(client.clone());
+    // `device_register(&client->dev)`: the `<nr>-<addr>` sysfs device.
+    crate::i2c_dev::client_added(&client);
     Ok(client)
+}
+
+/// `i2c_unregister_device`: drop `client` and its sysfs device.
+pub fn unregister_device(client: &Arc<I2cClient>) {
+    let removed = {
+        let mut g = CLIENTS.lock();
+        let before = g.len();
+        g.retain(|c| !Arc::ptr_eq(c, client));
+        g.len() != before
+    };
+    if removed {
+        crate::i2c_dev::client_removed(client);
+    }
+}
+
+/// `delete_device_store`: remove the userspace-instantiated client at
+/// `addr` on `bus`. [`I2cError::InvalidArgs`] when there is none — the
+/// caller answers ENOENT ("Can't find device in list"); kernel-owned
+/// clients cannot be deleted from sysfs.
+pub fn delete_userspace_device(bus: &Arc<dyn I2cBus>, addr: u8) -> Result<(), I2cError> {
+    let client = CLIENTS
+        .lock()
+        .iter()
+        .find(|c| c.userspace && c.addr == addr && same_adapter(&c.bus, bus))
+        .cloned()
+        .ok_or(I2cError::InvalidArgs)?;
+    unregister_device(&client);
+    Ok(())
+}
+
+/// The clients on `bus`, in creation order.
+pub fn clients_of(bus: &Arc<dyn I2cBus>) -> Vec<Arc<I2cClient>> {
+    CLIENTS
+        .lock()
+        .iter()
+        .filter(|c| same_adapter(&c.bus, bus))
+        .cloned()
+        .collect()
+}
+
+/// `i2c_del_adapter`'s `device_for_each_child(..., __unregister_client)`:
+/// every client of a departing adapter goes with it.
+pub(crate) fn remove_clients_of(bus: &Arc<dyn I2cBus>) {
+    for client in clients_of(bus) {
+        unregister_device(&client);
+    }
+}
+
+/// `i2cdev_check_addr`: a client at `addr` on `bus` with a driver bound.
+/// An instantiated but unbound client is not busy for i2c-dev.
+pub fn addr_bound(bus: &Arc<dyn I2cBus>, addr: u8) -> bool {
+    CLIENTS
+        .lock()
+        .iter()
+        .any(|c| c.addr == addr && same_adapter(&c.bus, bus) && c.is_bound())
 }
 
 /// `i2c_default_probe`: whether something answers at `addr`. Quick
@@ -171,5 +281,8 @@ pub fn clients() -> Vec<Arc<I2cClient>> {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    CLIENTS.lock().clear();
+    let dropped = core::mem::take(&mut *CLIENTS.lock());
+    for client in &dropped {
+        crate::i2c_dev::client_removed(client);
+    }
 }

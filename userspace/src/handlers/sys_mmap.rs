@@ -670,13 +670,21 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
             policies.push(policy);
         }
-        let frames = match narf_memory::hugepage::alloc_hugepages_with(
+        // `hugetlb_reserve_pages`: reserve the whole mapping up front, which
+        // may gather surplus pages under nr_overcommit_hugepages, then take
+        // the pages against that reservation.
+        if narf_memory::hugetlb::reserve_pages(size, count).is_err() {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
+        let frames = match narf_memory::hugepage::alloc_reserved_hugepages_with(
             size,
             &policies,
             narf_memory::frame::local_node(),
         ) {
             Ok(frames) => frames,
             Err(_) => {
+                narf_memory::hugetlb::unreserve_pages(size, count);
                 ctx.set_return(errno_ret(ENOMEM));
                 return;
             }

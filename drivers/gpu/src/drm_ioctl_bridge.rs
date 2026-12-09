@@ -3399,15 +3399,10 @@ fn connector_id_from_edid_blob(blob_id: u32) -> Option<u32> {
     }
 }
 
-/// Generate the EDID bytes for a connector from its preferred (first) mode.
-/// `None` if the connector has no id / no modes.
+/// The connector's EDID blob as last probed (`Card::connector_probed_edid`).
+/// `None` if the connector is unknown or has no EDID.
 fn connector_edid(card: &crate::drm::card::Card, connector_id: u32) -> Option<Vec<u8>> {
-    let conn = card.connector(connector_id).ok()?;
-    if let Some(native) = card.native_output(connector_id) {
-        return native.edid.clone();
-    }
-    let m = conn.modes.first()?;
-    Some(crate::drm::edid_gen::synth_edid(m.width, m.height, m.refresh_hz as u32).to_vec())
+    card.connector_probed_edid(connector_id)
 }
 /// DRM_FORMAT_XRGB8888 — the one scanout format the pixman path uses.
 const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
@@ -8305,6 +8300,7 @@ fn handle_setcrtc_decoded(
         // whole at the mode again, from the request's x/y; the overlays
         // stay as committed.
         card.set_primary_placement(req.crtc_id, None);
+        card.update_legacy_modeset_state();
         if let Ok(crtc) = card.crtc_mut(req.crtc_id) {
             crtc.x = req.x;
             crtc.y = req.y;

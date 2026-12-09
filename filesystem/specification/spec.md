@@ -55,6 +55,14 @@ that policy (Linux `sched_features` is likewise a writable name list that
 rejects unknown names, `kernel/sched/debug.c::sched_feat_write`); any other
 input fails with `EINVAL` and leaves the installed policy unchanged.
 `quantum_unit` and `steal_strategy` stay read-only reflectors.
+The Linux-named knobs NARF honours sit beside them: `sched/features`
+(`NEXT_BUDDY` = `wake_next`, `WAKEUP_PREEMPTION` = `wake_preempt`,
+`sched_feat_show`/`sched_feat_write`). `sched/base_slice_ns` (the
+executor's real fair slice, `DEFAULT_SLICE_CYCLES` in ns, which
+`sched_getattr` and `sched_rr_get_interval` report;
+`debugfs::sched_base_slice_ns()`) and `sched/tunable_scaling` (`0`, the
+slice does not scale with CPUs) are 0444: the slice is an executor-core
+constant, so Linux's 0644 stores would change nothing.
 Instruction-mode admission and limits are defined in
 `scheduler/specification/spec.md` §3.1.1.
 
@@ -81,6 +89,16 @@ working for hand-written top-level directories. Every entry carries
 `debugfs::alloc_ino()` / `alloc_ino_range(count)` (`get_next_ino()`), which
 never collides with the fixed `sched/` tree.
 The DRM core fills `dri/` (see `drivers/gpu/specification/spec.md`).
+`wakeup_sources` (0444) prints `narf_bus::wakeup::wakeup_sources_stats_text()`
+(`wakeup_sources_stats_seq_show`'s table).
+The wireless drivers fill `ieee80211/phy<N>/` (see
+`wireless/specification/spec.md` §3.1.1).
+The USB core fills `usb/devices` (`narf_drivers_usb::usb_devices_debugfs`,
+see `drivers/usb/specification/spec.md`).
+`dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
+and writes `narf_console::dynamic_debug`'s callsite table; a write over
+4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters
+apply at `Stage::Early`.
 
 Evdev registration publishes a stable `/sys/devices/platform/narf-input/inputN`
 parent and `eventN` child, class links and the `13:(64+N)` device link, with
@@ -327,6 +345,13 @@ a static symlink with the same destination only consumes the staged entry,
 preserving the static inode and target. `/dev/rtc0` ownership and permissions
 persist across lookups so authorized udev metadata updates survive closing
 the original fd; device identity and RTC operations remain fixed.
+`rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
+open, the `rtc_dev_read`/`poll` event word, the `RTC_*` alarm, update,
+periodic and param ioctls, and `/sys/class/rtc/rtc0/{name,max_user_freq,
+wakealarm}`. A driver registers alarm hardware with
+`rtc_class::register_hardware(Arc<dyn RtcHardware>)`; without one the alarm
+ioctls fail EINVAL and `wakealarm` is absent, as without
+`RTC_FEATURE_ALARM`. `offset` is not published (no `set_offset`).
 
 `sysfs::register_provider(SysfsProvider)` registers a named boot population
 callback. `populate_all()` snapshots callbacks and invokes them without its
@@ -350,7 +375,9 @@ read propagates the callback error to the caller. Kernel callers can use
 `Kobject::attr_show_result` to retain this error.
 
 `sysfs::kobject_add_attr_mode(kobj, name, mode, show)` declares a text
-attribute with a mode other than the default 0444 (0644 with a store), and
+attribute with a mode other than the default 0444 (0644 with a store)
+(`sysfs::attr_mode::kobject_set_attr_mode` re-modes an existing one, e.g. a
+0200 store-only attribute), and
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
@@ -416,7 +443,8 @@ When NARF booted from 64-bit EFI (`FirmwareHandoff::efi_system_table`), the
 same provider publishes `/sys/firmware/efi/fw_platform_size` ("64"), `systab`
 (0400; `ACPI20=`, `ACPI=`, `SMBIOS3=`, `SMBIOS=` from the configuration table,
 a later entry for a GUID replacing an earlier one) and, on x86_64, `fw_vendor`,
-`runtime` and `config_table` ("0x%lx\n"). Pointers the firmware converted in
+`runtime` and `config_table` ("0x%lx\n"); aarch64 takes the system table from
+the DT `/chosen` `linux,uefi-*` handoff and, like Linux, has no `memmap/`. Pointers the firmware converted in
 `SetVirtualAddressMap` are mapped back to physical through the final EFI memory
 map, so the values are the physical ones Linux reads before the switch. An
 ESRT (`b122a263-3661-4f68-9929-78f8b0d62180`) that passes `efi_esrt_init`'s
@@ -1826,6 +1854,23 @@ classifications and enumerated hardware immunity bits. The pinned worker
 samples IA32_ARCH_CAPABILITIES on CPUs advertising it. Missing evidence,
 unassessed vulnerabilities and unverified mitigations report `Unknown`.
 
+On aarch64, each online CPU records its MIDR, ID registers, CLIDR and
+firmware SMCCC workaround answers from a pinned task at the boot populate
+(`narf_arch::aarch64::cpu_facts`). `vulnerabilities/` has all 19 Linux files.
+`meltdown`, `spectre_v2` (with the BHB suffix) and `spec_store_bypass` rate
+the worst online CPU with Linux arm64's `proton-pack.c` / `cpufeature.c` safe
+lists and ID fields. Only mitigations NARF applies count: verified SSBS for
+Spectre-v4 and hardware ECBHB for BHB. There is no KPTI, no branch-predictor
+hardening and no firmware workaround call. `spectre_v1` reads `Unknown`
+because uaccess does no pointer masking, and the x86-only issues read
+`Not affected`. `cpu<N>/cache/index<M>/` follows Linux 7.4 arm64: leaves
+from the CPU's CLIDR plus DT-only unified levels; geometry, `id` and sharing
+from the DT `next-level-cache` chain; and the `use_arch_info` fallback
+(no geometry, L1 private, other levels shared by all online CPUs) when that
+description is missing or incomplete. `cpu<N>/cpu_capacity` is
+`capacity-dmips-mhz` from the CPUs `cpu-map` references, scaled to 1024,
+else 1024. The global `cpufreq/` exists with no driver.
+
 On x86, `/sys/devices/system/cpu/speculation_control` reports `protected`,
 `disabled`, `unsupported`, `failed`, `unconfigured`, or `mixed` from the online
 logical CPUs. A host `CAP_SYS_ADMIN` writer can write `protected` to reapply
@@ -2529,8 +2574,16 @@ submission-queue limits (`hw_sector_size`, `physical_block_size`,
 writable knobs `max_sectors_kb`, `discard_max_bytes`, `read_ahead_kb`,
 `nr_requests`, `write_cache`, `rotational`, `add_random`, `iostats`,
 `stable_writes`, `nomerges`, `rq_affinity` and `io_poll`, validated as Linux
-validates them and kept per registration; knobs without a NARF consumer are
-reported only. Disks also expose `inflight`, `alignment_offset`,
+validates them. They read and write the disk's `narf_block::QueueKnobs`
+(block §3.8), shared with its partitions, and take effect there: request
+and discard splitting, write-through, tag depth, merging, iostats,
+add_random and rotational (which btrfs turns into `ssd`). `read_ahead_kb`
+sizes the on-demand read-ahead of files on the disk: a description's
+`file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
+`page_cache_async_ra`) takes `ra_pages` from it on first use, and
+`posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
+act on that state as `generic_fadvise` does. `stable_writes`,
+`rq_affinity` and `io_poll` are reported only. Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
@@ -2565,11 +2618,14 @@ values.
 Each PCI parent also carries the files `pciutils` reads for `lspci -k` and
 `lspci -v`: `modalias` (the `pci:v…d…sv…sd…bc…sc…i…` string, the same
 value the `uevent` attribute's `MODALIAS=` key carries), `irq` (the
-interrupt-line byte as a decimal number — the INTx value firmware
-assigned; MSI/MSI-X first vectors have no central record and are not
-guessed), and `resource` (seven `start end flags` lines: six BARs plus
-the expansion ROM, Linux `resource_show` format). BARs are sized once,
-at first populate, with the bus crate's sizing ritual; an unimplemented,
+first MSI vector while MSI is enabled, else the interrupt-line byte as a
+decimal number), and `resource` (seven `0x%016llx` `start end flags` lines:
+six BAR slots plus the expansion ROM, Linux `resource_show` format, flags as
+`decode_bar` builds them). BARs are sized once, at the first populate of a
+function no driver owns, with the bus crate's sizing ritual and only the
+BARs the header type has (two on a bridge, one on CardBus); a function
+first published while bound shows the sizing its driver did. The ROM line
+is the bus crate's enumeration-time record. An unimplemented,
 unprogrammed, or unsizable BAR prints as all zeros, as Linux prints an
 unassigned BAR, and an unmapped config window yields all zeros without
 ever entering the sizing ritual. A driver binding is published
@@ -2595,6 +2651,44 @@ Crates above this one extend each function's node through
 runs the hooks per function, and a hook installed later runs once for every
 function already published. `power/` installs the runtime-PM group this way
 (power §3.5: `runtime_status`, `control`, `autosuspend_delay_ms`, …).
+The rest of Linux's per-function files come from `sysfs/pci_dev.rs`, each
+formatted from `bus/` §3.20 state and visible under Linux's rule:
+`revision`, `local_cpus` / `local_cpulist` (the online mask, as for a
+device without a NUMA node), `boot_vga` (VGA class), the four link files
+(PCI Express), `secondary_bus_number` / `subordinate_bus_number` (bridges),
+`msi_irqs/<irq>` (`msi` / `msix`, present while vectors exist, kept current
+by an `irq_desc` hook), `label` / `acpi_index` (ACPI `_DSM` device name)
+or `label` / `index` (SMBIOS type 41), the `iommu_group` link, `enable`,
+`reset` / `reset_method` (when a method exists), `remove` (0220), `rescan`,
+`driver_override`, `rom` and `resource<N>` / `resource<N>_wc` (0600 binary
+files) and the `aer_dev_*` / `aer_rootport_total_*` counters. Write-only
+files refuse reads. `pub mod sysfs::bin_ops` gives a binary attribute
+fallible `read`, `write` and a per-mapping `mmap` window
+(`sysfs_kf_bin_{read,write,mmap}` clamping: reads end at the size, writes at
+or past it are `-EFBIG`, a mapping must fit the window's pages). A memory
+BAR maps uncached or, for `_wc`, write-combined, and is refused (`-EINVAL`)
+while a driver is bound, as `CONFIG_IO_STRICT_DEVMEM` refuses busy regions;
+its `read` / `write` are `-EIO`; an I/O BAR is 1-, 2- or 4-byte port access
+on x86 (`-ENXIO` without port I/O). `sysfs/pci_bus.rs` publishes
+`/sys/bus/pci/{rescan,drivers_probe}`, `/sys/bus/pci/slots/<name>/`,
+`/sys/bus/pci/drivers/<drv>/{bind,unbind,new_id,remove_id}` for every
+registered driver and `/sys/kernel/iommu_groups/<n>/{devices/,type,
+reserved_regions}` (the directory is empty while no IOMMU translates), and
+follows the bus crate's events: a rescanned function alone is populated
+and announced (`add`), a removed one announced (`remove`) and unpublished
+with its links, and bind / unbind update the `driver` links and announce
+`bind` (with `DRIVER=`) / `unbind` (without `DRIVER=` or `MODALIAS=`,
+`zap_modalias_env`) — `uevent::UeventAction::{Bind, Unbind}`, Linux
+`KOBJ_BIND` / `KOBJ_UNBIND`, which a `uevent` write also names. Bind,
+unbind, driver-set and MSI-vector changes arrive from driver paths
+(possibly under a driver's spinlock), so they are queued and applied in
+order by a `system_wq` work, by every PCI sysfs write once its bus
+operation returns, and before an add or remove; add and remove come from
+rescan / remove outside any probe and are applied inline, so a re-added
+function is populated before a driver can bind it. The ACPI owner
+(`power/`) installs `sysfs::pci_dev::firmware_attrs` as a PCI function hook
+once ACPI companions resolve, which republishes the companion-dependent
+files. `firmware_node` is not published: NARF has no ACPI device kobjects.
 `/sys/module/<name>/` is the module kset (kernel/params.c), shared by
 built-in parameters and loadable modules:
 
@@ -2839,6 +2933,46 @@ from the TPM sysfs bridge, serves the class-device node's bytes, and exists
 only while the measurement log is non-empty. There is no `ima/`: NARF keeps no
 IMA runtime measurement list.
 
+`/sys/kernel/mm/hugepages/hugepages-<kB>kB/` (and the per-node
+`nodeN/hugepages/`) project `narf_memory::hugetlb`'s pools (`sysfs::hugetlb`,
+`mm/hugetlb_sysfs.c`): `nr_hugepages`, `nr_hugepages_mempolicy` and
+`nr_overcommit_hugepages` (0644, `"%lu\n"`, writes resize the pool),
+`free_hugepages`, `resv_hugepages`, `surplus_hugepages` (0444); a size that
+demotes (1 GiB) adds `demote_size` (`"2048kB\n"`) and write-only `demote`.
+`/proc/sys/vm/nr_hugepages{,_mempolicy}` and `nr_overcommit_hugepages` act on
+the 2 MiB hstate, and `/proc/meminfo` carries `HugePages_*`, `Hugepagesize`
+and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
+
+`/sys/kernel/mm/ksm/` (`sysfs::ksm`, `mm/ksm.c` `ksm_attrs`) projects
+`narf_memory::ksm`: the counters (`pages_shared`, `pages_sharing`,
+`pages_unshared`, `pages_volatile`, `pages_scanned`, `pages_skipped`,
+`full_scans`, `ksm_zero_pages`, `stable_node_chains`, `stable_node_dups`,
+`general_profit`) and the tunables, validated as Linux does (`run` 0..=2,
+`max_page_sharing` >= 2 and `merge_across_nodes` refused with `EBUSY` while
+pages are shared, `advisor_mode` owning `pages_to_scan`). Writing 1 to `run`
+starts ksmd, a kernel task that scans `pages_to_scan` pages per
+`sleep_millisecs`; 2 unshares every KSM page. `/proc/<pid>/ksm_stat` and
+`ksm_merging_pages` (0400, tgid directories only) report the task's mm.
+
+On x86 with MCA, `/sys/devices/system/machinecheck/machinecheck<N>/` (one
+per online CPU, linked from `/sys/bus/machinecheck/devices/`) projects
+`narf_arch::x86_64::mce_core` (`sysfs::machinecheck`, `mce_device_create`):
+`check_interval` and `monarch_timeout` (`"%d\n"`), `dont_log_ce`,
+`print_all`, `ignore_ce`, `cmci_disabled` (`"%d\n"` bools) and `bank<N>`
+(`"%llx\n"`, `-EINVAL` past the bank count, `-ENODEV` for a bank whose control
+reads back 0), all 0644; writes restart polling. `trigger` is absent, as
+without `CONFIG_X86_MCELOG_LEGACY`.
+
+`/sys/devices/system/edac/mc/` (`sysfs::edac`, `edac_mc_sysfs.c`) projects
+`narf_memory::edac`, following controllers as they come and go: `mc<N>/` with
+`mc_name`, `size_mb`, `seconds_since_reset`, `ce_count`, `ue_count`,
+`ce_noinfo_count`, `ue_noinfo_count` (`"%u\n"`), `max_location` and 0200
+`reset_counters`, and per populated DIMM `dimm<N>/` (`rank<N>/` when
+cs-based) with `dimm_label` (0644), `dimm_location`, `size`, `dimm_mem_type`,
+`dimm_dev_type`, `dimm_edac_mode`, `dimm_ce_count`, `dimm_ue_count`. `edac/mc/`
+exists empty when no controller has ECC. The legacy `csrow<N>/` tree and
+`sdram_scrub_rate` are not projected.
+
 Efivarfs exposes firmware variables as
 `VariableName-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Each regular file has
 mode 0644 and its byte stream begins with the little-endian four-byte EFI
@@ -3070,6 +3204,18 @@ cases; EOVERFLOW surfaces as `FsError::InvalidData`). A write of
 `irq_can_set_affinity_usr` (the files are then 0444), `EINVAL` for a mask
 with no online CPU, otherwise `irq_set_affinity`. A handler's own
 `/proc/irq/<n>/<name>/` directory is not created.
+
+`sysfs::firmware_attributes` is the firmware-attributes class
+(`drivers/firmware/firmware_attributes_class.c`): `device_create(name)` makes
+`/sys/devices/virtual/firmware-attributes/<name>` with its `subsystem` link,
+writable `uevent`, `attributes/` and `authentication/` directories and the
+`/sys/class/firmware-attributes/<name>` link, and sends `KOBJ_ADD`
+(`EEXIST` for a duplicate name); `device_unregister` sends `KOBJ_REMOVE` and
+removes both. `add_attr(kobj, name, mode, show, store)` declares one file with
+its Linux mode and fallible callbacks: no `show` reads `EIO`, no `store` is
+read-only. `notify_change` sends `KOBJ_CHANGE`. The BIOS drivers are specified
+in `drivers/platform/specification/firmware-attributes.md`.
+`FsError::OperationNotSupported` is `EOPNOTSUPP` on every path.
 
 ## 4. Invariants & safety properties
 

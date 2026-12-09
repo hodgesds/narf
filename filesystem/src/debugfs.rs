@@ -37,6 +37,9 @@
 //!   scheduler; `(none)` under any other policy, which dispatches no
 //!   `SchedClass`). Kept separate from `policy` so the policy name and the
 //!   class set are never conflated in one read.
+//! - `features` (rw), `base_slice_ns`, `tunable_scaling` (ro) — the Linux
+//!   knobs NARF honours, and the real values of the ones it cannot tune
+//!   (`sched_linux`).
 //!
 //! Drivers build their directories and files with the entry tree
 //! ([`DebugDir`], [`DebugFile`]: Linux `debugfs_create_dir` /
@@ -52,7 +55,9 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+mod sched_linux;
 mod tree;
+pub use sched_linux::sched_base_slice_ns;
 pub use tree::{copy_at, DebugDir, DebugFile, ReadAtFn, ShowAsyncFn, ShowFn, StoreFn, WriteAtFn};
 
 /// A `sched/` knob's write handler: takes the written bytes and reports
@@ -214,7 +219,41 @@ static SCHED_KNOBS: &[SchedKnob] = &[
         },
         write: None,
     },
+    SchedKnob {
+        name: "features",
+        read: sched_linux::features_read,
+        write: Some(sched_linux::features_write),
+    },
+    SchedKnob {
+        name: "base_slice_ns",
+        read: sched_linux::base_slice_read,
+        write: None,
+    },
+    SchedKnob {
+        name: "tunable_scaling",
+        read: sched_linux::tunable_scaling_read,
+        write: None,
+    },
 ];
+
+/// `wakeup_sources_init` (`drivers/base/power/wakeup.c`):
+/// `/sys/kernel/debug/wakeup_sources` (0444) over `narf_bus::wakeup`.
+fn create_wakeup_sources() {
+    DebugDir::root().ensure_file("wakeup_sources", || {
+        DebugFile::show(0o444, |out| {
+            out.push_str(&narf_bus::wakeup::wakeup_sources_stats_text());
+            Ok(())
+        })
+    });
+}
+
+pub(crate) fn register_initcalls() {
+    use narf_init::{InitResult, Stage};
+    narf_init::register(Stage::Fs, "debugfs-wakeup-sources", || {
+        create_wakeup_sources();
+        InitResult::Ok
+    });
+}
 
 /// The debugfs instance mounted at `/sys/kernel/debug` (`mount -t debugfs`).
 #[derive(Debug, Default)]

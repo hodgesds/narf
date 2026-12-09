@@ -155,7 +155,11 @@ pub unsafe fn read_bar(device: &BusDevice, idx: u8) -> Result<Bar, BarError> {
         BusKind::Pcie { cfg_phys, .. } => cfg_phys,
         BusKind::VirtioMmio { .. } => return Err(BarError::NotPcie),
     };
-    read_bar_with(&mut EcamConfig(cfg_phys), idx)
+    let bar = read_bar_with(&mut EcamConfig(cfg_phys), idx);
+    if let Ok(b) = &bar {
+        crate::pci_resources::note_sized_bar(device.addr, idx, b.phys.raw(), b.size);
+    }
+    bar
 }
 
 fn read_bar_with(io: &mut impl Config, idx: u8) -> Result<Bar, BarError> {

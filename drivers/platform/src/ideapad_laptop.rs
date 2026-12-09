@@ -12,7 +12,8 @@
 //! - Hotkeys: Fn+F1–F12 IdeaPad-specific codes via EC notify
 //! - Camera button (privacy shutter toggle) — VPC index 0x2
 //! - Touchpad enable/disable — VPC index 0x6
-//! - Battery conservation mode — VPC index 0x28
+//! - Battery conservation: the `charge_types` extension in
+//!   `battery_charge::ideapad` (GBMD/SBMC; Long Life is conservation)
 //! - USB charging in sleep — VPC index 0x24
 //! - Yoga mode switch (tent / tablet / laptop) — VPC index 0x7 or EC
 //! - Performance mode — VPC index 0x3B (0=Quiet, 1=Balanced, 2=Performance)
@@ -23,8 +24,6 @@
 //!   - `ideapad_acpi_match[]` — DMI match table using VPC2004 HID.
 //!   - `ideapad_read_method()` / `ideapad_write_method()` — VPC index
 //!     read/write via `VMCCMD` / `VMCSET` AML methods (line ~230).
-//!   - `ideapad_battery_conservation_mode_show/store()` — reads/writes
-//!     VPC index 0x28 (line ~840).
 //!   - `ideapad_fn_lock_get/set()` — VPC index 0x0 (line ~720).
 
 extern crate alloc;
@@ -46,9 +45,6 @@ pub const VPC_IDX_FN_LOCK: u8 = 0x0;
 /// VPC index for camera state (read: 0 = open, 1 = closed).
 /// Reference: `ideapad-laptop.c::VPCCMD_R_CAMERA` (line ~215).
 pub const VPC_IDX_CAMERA: u8 = 0x2;
-/// VPC index for battery conservation mode (0 = normal, 1 = conservation).
-/// Reference: `ideapad-laptop.c::VPCCMD_W_BAT_CON` (line ~224).
-pub const VPC_IDX_BAT_CONSERVATION: u8 = 0x28;
 /// VPC index for USB charging in sleep (0 = off, 1 = on).
 /// Reference: `ideapad-laptop.c::VPCCMD_W_USB_CHARGE` (line ~225).
 pub const VPC_IDX_USB_CHARGE: u8 = 0x24;
@@ -119,24 +115,6 @@ pub fn vpc_write(index: u8, value: u32) -> bool {
         ],
     )
     .is_ok()
-}
-
-// ── Battery conservation mode ──────────────────────────────────────────
-
-static BATTERY_CONSERVATION: AtomicBool = AtomicBool::new(false);
-
-/// Get the battery conservation mode state.
-pub fn battery_conservation_enabled() -> bool {
-    BATTERY_CONSERVATION.load(Ordering::Relaxed)
-}
-
-/// Enable or disable battery conservation mode (stop charge at ~60%).
-///
-/// Reference: `ideapad-laptop.c::ideapad_battery_conservation_mode_store()`
-/// line ~840 — writes VPC index 0x28 with value 0 or 1.
-pub fn set_battery_conservation(enable: bool) {
-    BATTERY_CONSERVATION.store(enable, Ordering::Release);
-    let _ = vpc_write(VPC_IDX_BAT_CONSERVATION, if enable { 1 } else { 0 });
 }
 
 // ── USB charging in sleep ──────────────────────────────────────────────
@@ -352,6 +330,8 @@ pub fn init() {
         // The VPC device is the probe: the profile backend's get
         // path reads through it.
         register_platform_profile();
+        // `ideapad_check_features`: the GBMD/SBMC battery extension.
+        let _ = crate::battery_charge::ideapad::register(&dev.path);
     }
 
     // Register Lenovo IdeaPad WMI hotkey handler.
@@ -372,7 +352,6 @@ pub fn init() {
 #[doc(hidden)]
 pub fn __test_reset() {
     HOTKEY_COUNT.store(0, Ordering::Relaxed);
-    BATTERY_CONSERVATION.store(false, Ordering::Relaxed);
     USB_CHARGE_SLEEP.store(false, Ordering::Relaxed);
     PERF_MODE.store(1, Ordering::Relaxed);
     VPC_PATH.lock().clear();

@@ -541,6 +541,13 @@ impl<R: DwRegs> I2cBus for AmdFchI2c<R> {
     fn name(&self) -> &str {
         &self.name
     }
+
+    /// `i2c_dw_probe_master` leaves `adap->name` empty, so
+    /// `i2c_dw_probe` names it "Synopsys DesignWare I2C adapter"; the
+    /// registry key stays the ACPI path.
+    fn adapter_name(&self) -> &str {
+        "Synopsys DesignWare I2C adapter"
+    }
 }
 
 /// Polling helper — yields to the scheduler between iterations so

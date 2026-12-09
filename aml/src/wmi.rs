@@ -275,6 +275,12 @@ pub enum WmiError {
     BadWdg(WdgError),
     /// GUID is not registered on this platform.
     GuidNotFound,
+    /// A data-block query against an event or method block (Linux
+    /// `__query_block`'s `AE_ERROR`).
+    NotADataBlock,
+    /// A method call against a block without `ACPI_WMI_METHOD` (Linux
+    /// `wmidev_evaluate_method`'s `AE_BAD_DATA`).
+    NotAMethod,
 }
 
 impl From<crate::AmlError> for WmiError {
@@ -527,6 +533,70 @@ pub fn query_block(guid: &WmiGuid, instance: u8) -> Result<Vec<u8>, WmiError> {
     match val {
         crate::Value::Buffer(b) => Ok(b),
         _ => Err(WmiError::NotABuffer),
+    }
+}
+
+/// Look up a registered block by its raw GUID (Linux `wmi_has_guid` /
+/// `wmi_find_device_by_guid`).
+pub fn find_guid(guid: &[u8; 16]) -> Option<WmiGuid> {
+    WMI_GUIDS.lock().iter().find(|g| &g.guid == guid).cloned()
+}
+
+/// Read a data block as the object `WQxx` returns — a Buffer, String,
+/// Package or Integer — rather than only a Buffer. Vendor protocols
+/// return strings (Lenovo `Lenovo_BiosSetting`) and packages (Dell
+/// sysman attribute blocks) from their query methods.
+///
+/// Reference: Linux `drivers/platform/wmi/core.c::__query_block` and
+/// `wmidev_block_query`: instance bounds, then data blocks only
+/// (`ACPI_WMI_EVENT | ACPI_WMI_METHOD` is `AE_ERROR`), then
+/// `WQxx(instance)`.
+pub fn query_block_object(guid: &WmiGuid, instance: u8) -> Result<crate::Value, WmiError> {
+    if instance >= guid.instance_count {
+        return Err(WmiError::BadInstance);
+    }
+    if guid.flags & (WDG_FLAG_EVENT | WDG_FLAG_METHOD) != 0 {
+        return Err(WmiError::NotADataBlock);
+    }
+    let path = guid.query_path().ok_or(WmiError::MethodNotFound)?;
+    let args = [crate::Value::Integer(instance as u64)];
+    Ok(crate::eval::evaluate_method_value(&path, &args)?)
+}
+
+/// Evaluate a WMI method with Linux's argument marshalling: `WMxx`
+/// with `Arg0 = instance`, `Arg1 = method_id` and `Arg2 = input`,
+/// passed as an ACPI String when the block carries
+/// `ACPI_WMI_STRING` and as a Buffer otherwise. Returns `Ok(None)`
+/// for a method that completes without a value (Linux's empty
+/// output buffer).
+///
+/// Reference: Linux `drivers/platform/wmi/core.c::wmidev_evaluate_method`.
+pub fn evaluate_method_input(
+    guid: &WmiGuid,
+    instance: u8,
+    method_id: u32,
+    input: &[u8],
+) -> Result<Option<crate::Value>, WmiError> {
+    if guid.flags & WDG_FLAG_METHOD == 0 {
+        return Err(WmiError::NotAMethod);
+    }
+    if instance >= guid.instance_count {
+        return Err(WmiError::BadInstance);
+    }
+    let path = guid.method_path().ok_or(WmiError::MethodNotFound)?;
+    let arg = if guid.flags & WDG_FLAG_STRING != 0 {
+        crate::Value::String(String::from_utf8_lossy(input).into_owned())
+    } else {
+        crate::Value::Buffer(input.to_vec())
+    };
+    let args = [
+        crate::Value::Integer(instance as u64),
+        crate::Value::Integer(method_id as u64),
+        arg,
+    ];
+    match crate::eval::evaluate_method_completion(&path, &args)? {
+        crate::eval::Completion::Value(v) => Ok(Some(v)),
+        crate::eval::Completion::Void => Ok(None),
     }
 }
 

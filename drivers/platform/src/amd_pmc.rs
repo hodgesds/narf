@@ -681,11 +681,8 @@ fn lps0_check<M: Mailbox + Send + 'static>(pmc: &Pmc<M>, delay_us: fn(u64)) {
     }
     let mask = pmc.with_suspend(|Bound { mmio, state }| check_idle_mask(mmio, state));
     if let Some(Some(mask)) = mask {
-        use core::fmt::Write as _;
-        let _ = writeln!(
-            narf_console::PriorityWriter::<7>,
-            "amd_pmc: SMU idlemask s0i3: {mask:#x}"
-        );
+        // `amd_pmc_idlemask_read`'s `dev_dbg`: a dynamic debug site.
+        narf_console::pr_debug!("amd_pmc: SMU idlemask s0i3: {:#x}", mask);
     }
 }
 /// `amd_pmc_s2idle_restore` on `pmc`, with `amd_pmc_validate_deepest`'s
@@ -712,9 +709,8 @@ fn lps0_restore<M: Mailbox + Send + 'static>(pmc: &Pmc<M>) {
             log(format_args!("Last suspend didn't reach deepest state"));
         }
         Some(m) => {
-            use core::fmt::Write as _;
-            let _ = writeln!(
-                narf_console::PriorityWriter::<7>,
+            // `amd_pmc_validate_deepest`'s `dev_dbg`: a dynamic debug site.
+            narf_console::pr_debug!(
                 "amd_pmc: last suspend in deepest state for {}us",
                 m.timein_s0i3_lastcapture
             );

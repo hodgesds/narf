@@ -1279,3 +1279,44 @@ fn smoke_usbfs_root_hub() -> TestResult {
     verdict(r)
 }
 kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_root_hub);
+
+// ── authorization ───────────────────────────────────────────────────────
+
+/// `usb_driver_claim_interface` refuses an unauthorized interface with
+/// ENODEV (after EBUSY for a bound one); a forced unbind takes a file's
+/// interface; an unauthorized device can only be unconfigured.
+fn smoke_usbfs_authorization() -> TestResult {
+    let fx = fixture();
+    crate::usb_authorization::__reset_for_test();
+    let r = (|| {
+        crate::usb_authorization::__set_interface_for_test(&fx.dev, 2, false);
+        crate::usb_authorization::__set_interface_for_test(&fx.dev, 0, false);
+        if !matches!(
+            fx.ioctl_u32(USBDEVFS_CLAIMINTERFACE, 2),
+            Err(FsError::NoDevice)
+        ) {
+            return Err("claiming an unauthorized interface is ENODEV");
+        }
+        if !matches!(fx.ioctl_u32(USBDEVFS_CLAIMINTERFACE, 0), Err(FsError::Busy)) {
+            return Err("a bound interface is EBUSY before the authorization check");
+        }
+        crate::usb_authorization::__set_interface_for_test(&fx.dev, 2, true);
+        fx.ioctl_u32(USBDEVFS_CLAIMINTERFACE, 2)
+            .map_err(|_| "claim an authorized interface")?;
+        run(crate::usbfs::disconnect_interface(&fx.dev, 2));
+        if fx.dev.owner(2).is_some() || fx.file.shared().state.lock().ifclaimed != 0 {
+            return Err("a forced unbind takes the interface from the file");
+        }
+        fx.dev.release(0, &Owner::Driver("usbhid"));
+        crate::usb_authorization::__request_for_test((6, 1, 0x3), false);
+        fx.ioctl_u32(USBDEVFS_SETCONFIGURATION, 1)
+            .map_err(|_| "set configuration")?;
+        if fx.dev.config_value() != 0 {
+            return Err("an unauthorized device can only be unconfigured");
+        }
+        Ok(())
+    })();
+    crate::usb_authorization::__reset_for_test();
+    verdict(r)
+}
+kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_authorization);

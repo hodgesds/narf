@@ -3498,6 +3498,10 @@ fn do_execve_resolved(
         narf_scheduler::TaskId(task),
         new_proc.address_space.clone(),
     );
+    // `ksm_execve`: PR_SET_MEMORY_MERGE survives execve.
+    if let Some(old) = prev_slot_as.as_ref() {
+        narf_memory::ksm::execve(old, &new_proc.address_space);
+    }
 
     // Own-stack model: there is no poll trap-back half to apply a staged
     // ExecRequest after a longjmp. Apply the new image inline — activate the new
@@ -9637,6 +9641,7 @@ pub fn proc_task_info(
             shared_resident_pages: stats.shared_resident_pages,
             text_pages: crate::proc_identity::read(tid, |state| state.text_pages).unwrap_or(0),
             data_stack_bytes: stats.data_stack_bytes,
+            mm_identity: as_arc.as_ref().map_or(0, |space| space.identity()),
             ..Default::default()
         });
     }
@@ -9877,6 +9882,8 @@ pub fn proc_task_info(
         shared_resident_pages: memory_stats.shared_resident_pages,
         text_pages: crate::proc_identity::read(tid, |state| state.text_pages).unwrap_or(0),
         data_stack_bytes: memory_stats.data_stack_bytes,
+        // Only the statm query reports the mm (the KSM files use it).
+        mm_identity: 0,
         locked_bytes: memory_stats.locked_bytes,
         data_bytes: memory_stats
             .writable_nonexec_bytes

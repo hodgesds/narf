@@ -296,6 +296,8 @@ pub(crate) fn publish_hdmi_for_bar(
         return;
     };
     publish_hdmi_connected(&mut state.lock(), conn, edid, bpc);
+    // intel_hpd_irq_handler → drm_kms_helper_connector_hotplug_event.
+    crate::drm_connector_sysfs::hpd_irq_event(display.card_index());
 }
 
 /// Withdraw a disconnected HDMI sink from the registered mode state of the
@@ -309,6 +311,34 @@ pub(crate) fn withdraw_hdmi_for_bar(bar: &narf_bus::MmioRegion, ddi: Ddi) {
         return;
     };
     withdraw_hdmi_connected(&mut state.lock(), ddi);
+    crate::drm_connector_sysfs::hpd_irq_event(display.card_index());
+}
+
+/// The HDMI connectors' `->detect` (`intel_hdmi_detect`) for card `card`,
+/// for the DRM core's `status` reprobe (`crate::drm::connector_detect`):
+/// the DDI's live HPD level (`intel_digital_port_connected`), sensed
+/// without a hotplug pass (`intel_gpu::sense_hdmi_hpd`). A level the
+/// driver has not acted on is left to its next hotplug pass, which reads
+/// the EDID and publishes or withdraws the sink; the write itself never
+/// publishes or modesets. The panel connector has none: an eDP panel
+/// stays connected.
+///
+/// LINUX-GAP: no DDC EDID read (Linux's HDMI detect reads one and reports
+/// a sink without a readable EDID as disconnected); the status is the HPD
+/// level. While the KMS presenter holds the display nothing is sensed,
+/// and the last published detection stands, as the hotplug pass waits.
+pub(crate) fn install_connector_detect(card: u32) {
+    crate::drm::connector_detect::set_connector_detect(
+        card,
+        alloc::sync::Arc::new(|connector| {
+            let live = crate::intel_gpu::sense_hdmi_hpd(ddi_for_hdmi_connector(connector)?)?;
+            Some(if live {
+                ConnectorStatus::Connected
+            } else {
+                ConnectorStatus::Disconnected
+            })
+        }),
+    );
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

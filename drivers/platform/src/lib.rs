@@ -41,6 +41,12 @@ pub mod amd_smu;
 /// PMIC drivers (not yet ported) — gate these on x86_64 too.
 #[cfg(target_arch = "x86_64")]
 pub mod battery;
+/// Vendor battery charge-control hooks (`battery_hook_register` users).
+#[cfg(target_arch = "x86_64")]
+pub mod battery_charge;
+/// ACPI battery hooks (`battery_hook_register`).
+#[cfg(target_arch = "x86_64")]
+pub mod battery_hook;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
@@ -52,8 +58,16 @@ pub mod ec;
 /// it depends on the EC's `_Qxx` registry to land events.
 #[cfg(target_arch = "x86_64")]
 pub mod ec_hotkeys;
+#[cfg(target_arch = "x86_64")]
+pub mod edac;
 pub mod fan;
 pub mod intel_hid;
+#[cfg(target_arch = "x86_64")]
+pub mod intel_pmc_core;
+/// Intel PMC USB Type-C mux (`INTC105C`) over the PMC IPC.
+pub mod intel_pmc_mux;
+/// Intel SCU / PMC IPC mailbox (`INTC1026`).
+pub mod intel_scu_ipc;
 /// Intel VSEC / PMT — telemetry + crashlog capability discovery.
 #[cfg(target_arch = "x86_64")]
 pub mod intel_vsec;
@@ -61,6 +75,8 @@ pub mod ipmi;
 pub mod itco_wdt;
 #[cfg(target_arch = "x86_64")]
 pub mod lid;
+#[cfg(target_arch = "x86_64")]
+pub mod mce;
 /// Intel MEI / HECI — host interface to the CSME. Uses PCI
 /// config-space firmware-status words and an MMIO register block
 /// that only appear on Intel PCHs.
@@ -89,6 +105,9 @@ pub mod power_service;
 /// Intel DTT — Dynamic Tuning Technology processor thermal device.
 #[cfg(target_arch = "x86_64")]
 pub mod proc_thermal;
+/// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
+#[cfg(target_arch = "x86_64")]
+pub mod rtc_cmos;
 /// ACPI Smart Battery Subsystem (ACPI0002): SBS battery /
 /// selector / charger over the SMBus host. x86_64 only — the
 /// in-tree SMBus host is the ICH PIO controller and the power
@@ -131,6 +150,11 @@ pub mod platform_profile;
 #[cfg(target_arch = "x86_64")]
 pub mod think_lmi;
 
+/// `/sys/class/firmware-attributes/` drivers: Think-LMI and Dell WMI
+/// sysman BIOS settings and passwords.
+#[cfg(target_arch = "x86_64")]
+pub mod firmware_attributes;
+
 /// Platform driver registry — vendor probe + per-driver init dispatch.
 /// Identifies OEM via SMBIOS Type-1 manufacturer and routes to the
 /// appropriate per-vendor driver at Stage::Subsys.
@@ -138,7 +162,7 @@ pub mod think_lmi;
 pub mod registry;
 
 /// Lenovo ThinkPad ACPI platform driver.
-/// Hotkeys via HKEY, LED control, battery conservation, fan control.
+/// Hotkeys via HKEY, battery charge-control hook, fan control.
 #[cfg(target_arch = "x86_64")]
 pub mod thinkpad_acpi;
 
@@ -158,7 +182,7 @@ pub mod hp_wmi;
 pub mod asus_wmi;
 
 /// Lenovo IdeaPad / Yoga platform driver.
-/// VPC2004 ACPI device, battery conservation, performance mode.
+/// VPC2004 ACPI device, battery charge-types hook, performance mode.
 #[cfg(target_arch = "x86_64")]
 pub mod ideapad_laptop;
 
@@ -182,6 +206,10 @@ mod tpm_fixture;
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     #[cfg(target_arch = "x86_64")]
+    mce::register_initcalls();
+    #[cfg(target_arch = "x86_64")]
+    edac::register_initcalls();
+    #[cfg(target_arch = "x86_64")]
     alienware_wmi::register_initcalls();
     #[cfg(target_arch = "x86_64")]
     surface_acpi::register_initcalls();
@@ -193,6 +221,17 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "tpm", || {
         tpm::try_init_default();
+        InitResult::Ok
+    });
+    // `pmc_core_probe` (Intel TGL/ADL/RPL): PWRMBASE and `pmc_core/`.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Device, "intel-pmc-core", || {
+        if let Err(error) = intel_pmc_core::init() {
+            if error != intel_pmc_core::PmcError::UnknownCpu {
+                use core::fmt::Write as _;
+                let _ = writeln!(narf_console::Writer, "intel_pmc_core: not bound: {error:?}");
+            }
+        }
         InitResult::Ok
     });
     // `amd_pmc_probe`, once PCI enumeration has listed the root complex: the
@@ -237,6 +276,16 @@ pub fn register_initcalls() {
     narf_init::register(Stage::Subsys, "acpi-ec", || {
         ec::init();
         InitResult::Ok
+    });
+    // rtc-cmos: the CMOS alarm behind /dev/rtc0 and rtc0/wakealarm,
+    // through the ACPI RTC event that `acpi-ec`'s SCI drain delivers.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "rtc-cmos", || {
+        if rtc_cmos::init() {
+            InitResult::Ok
+        } else {
+            InitResult::NotPresent
+        }
     });
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "acpi-battery", || {
@@ -317,6 +366,21 @@ pub fn register_initcalls() {
     // retired — the single ACPI brightness owner is
     // `narf_drivers_backlight::acpi_video`, registered from the
     // frame composition root and arbitrated there.
+    // `intel_scu_platform_probe`: the PMC IPC, ahead of its Stage::Late
+    // user below.
+    narf_init::register(
+        Stage::Device,
+        "intel-scu-ipc",
+        intel_scu_ipc::intel_scu_platform_probe_all,
+    );
+    // `pmc_usb_probe`: after narf-drivers-usbpd's Stage::Late
+    // `typec-usb-role-class` initcall has installed the ACPI firmware-node
+    // backend the connector nodes are read through.
+    narf_init::register(
+        Stage::Late,
+        "intel-pmc-mux",
+        intel_pmc_mux::intel_pmc_mux_probe_all,
+    );
     narf_init::register(Stage::Subsys, "intel-hid", || {
         intel_hid::init();
         InitResult::Ok
@@ -354,6 +418,14 @@ pub fn register_initcalls() {
         let _ = amd_aoac::init();
         InitResult::Ok
     });
+    // The ACPI-WMI GUID registry: every PNP0C14 device's `_WDG`
+    // (`drivers/platform/wmi/core.c::acpi_wmi_probe`). The WMI drivers
+    // below look their GUIDs up in it.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "acpi-wmi", || {
+        let _ = narf_aml::wmi::enumerate_guids();
+        InitResult::Ok
+    });
     // WMI vendor dispatch must run after the AML namespace walk +
     // WMI GUID enumeration. Best-effort: on non-laptop or non-WMI
     // systems `init()` returns UnknownVendor and we skip silently.
@@ -371,12 +443,11 @@ pub fn register_initcalls() {
         let _ = registry::probe_and_register();
         InitResult::Ok
     });
-    // Think-LMI probe: best-effort presence check for the Lenovo
-    // BIOS-setting WMI class. After wmi-vendors (GUID registry is
-    // populated by then); harmless everywhere else.
+    // The firmware-attributes drivers (Think-LMI, Dell WMI sysman),
+    // once the GUID registry is populated. Absence is the normal case.
     #[cfg(target_arch = "x86_64")]
-    narf_init::register(Stage::Subsys, "think-lmi", || {
-        let _ = think_lmi::init();
+    narf_init::register(Stage::Subsys, "firmware-attributes", || {
+        firmware_attributes::probe_all();
         InitResult::Ok
     });
     // The rfkill userspace surfaces (/sys/class/rfkill/*, /dev/rfkill)

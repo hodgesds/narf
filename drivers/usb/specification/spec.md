@@ -1311,6 +1311,17 @@ also consult upstream Linux GPL sources.
   - **Lifecycle:** `dispatch_after_address` registers the device after
     its device descriptor read; `release_slot` and controller recovery
     remove it, and removal runs usbfs's `usbdev_remove`.
+- `usb_devices_debugfs::devices_text() -> String` is
+  `/sys/kernel/debug/usb/devices` (0444, `usb_debugfs_init`; Linux
+  drivers/usb/core/devices.c `usb_device_dump`): per bus the root hub, then
+  its tree depth-first in port order, each device's `T:`/`B:`/`D:`/`P:`/
+  `S:`/`C:`/`A:`/`I:`/`E:` lines from `UsbDev`'s descriptors as
+  `usb_parse_configuration` and `usb_parse_endpoint` store them (duplicates
+  dropped, bInterval / low-speed bulk / maxpacket fix-ups, the
+  LINEAR_{U,}FRAME_INTR_BINTERVAL quirks), the active configuration and
+  altsettings, the interface claims as `Driver=` and a bound hub's port
+  count as `MxCh`. `B:` is always 0/800 us: xhci-hcd claims no periodic
+  bandwidth. LINUX-GAP: ENDPOINT_IGNORE drops nothing (as above).
 - `usb_sysfs` publishes the Linux topology under the xHCI's PCI
   kobject:
   - **Root hubs (`usbN`):** published at Stage::Late, so empty buses
@@ -1325,6 +1336,24 @@ also consult upstream Linux GPL sources.
     BUSNUM/DEVNUM.
   - **Interfaces of the active configuration (`<dev>:<cfg>.<if>`):**
     their attributes, `modalias`, and the INTERFACE/MODALIAS uevent.
+    `usb_intf` adds what sysfs.c and endpoint.c add: the current
+    setting's fields (following `set_alt_setting`), `supports_autosuspend`,
+    `authorized`, `interface` (string read at enumeration unless
+    CONFIG_INTF_STRINGS), `iad_*`, one `ep_XX` per endpoint (`ep_00` on
+    devices), `driver` links (devices to `usb`, interfaces to their
+    claim's driver or `usbfs`) with back-links in
+    `/sys/bus/usb/drivers/<name>/`, and the root hub's own hub interface
+    `<bus>-0:1.0` from `usbdev::root_hub_record`. LINUX-GAP: no `power/`
+    under endpoints, no bind/unbind uevents.
+  - **Ports (`usb_port`):** `<hub>-port<N>` under each bound hub
+    interface (root hubs and `attach::bind_hub`) with `connect_type`,
+    `location` (no ACPI `_UPC`/`_PLD`: unknown / 0), `state`,
+    `over_current_count` (PORTSC.OCC, hub `C_PORT_OVER_CURRENT`, with the
+    hub interface's change uevent), `quirks`, `early_stop` (two failed
+    attempts, then ignored), `disable` (PORTSC.PP via
+    `Xhci::set_port_power`, hub `PORT_POWER`; applied by the supervisor),
+    `usb3_lpm_permit` on SuperSpeed ports (stored; no LPM), `peer` links
+    by Linux's location-less default rule and `device`/`port` links.
   - **Links and events:** devices and root hubs are linked from
     `/sys/bus/usb/devices` and `/sys/dev/char/189:<minor>`; interfaces
     from `/sys/bus/usb/devices`. Add and remove uevents are emitted.
@@ -1374,15 +1403,26 @@ also consult upstream Linux GPL sources.
   - **Authorization (`usb_authorization`):** root hubs carry
     `authorized_default` (`hcd->dev_policy`, from
     `usb_authorization::AUTHORIZED_DEFAULT`, i.e.
-    `/sys/module/usbcore/parameters/authorized_default`), devices
-    `authorized`.
-    `dispatch_after_address` decides before `usbdev::register`; an
-    unauthorized device is registered but returns `Unbound` with no
-    configuration set and no class bound. A written `authorized` is
-    carried out by the supervisor, which detaches the device and lets
-    enumeration meet the decision again (LINUX-GAP: re-enumeration with
-    a new device number, asynchronous to the store). Decisions end when
-    the port disconnects. Interfaces and root hubs have no `authorized`.
+    `/sys/module/usbcore/parameters/authorized_default`),
+    `interface_authorized_default` and `authorized`; devices and
+    interfaces `authorized`; `/sys/bus/usb/drivers_probe` probes a named
+    interface. `dispatch_after_address` decides before
+    `usbdev::register`; an unauthorized device is registered but returns
+    `Unbound` with no configuration set and no class bound. The
+    supervisor applies written values in place (`run_pending`):
+    `attach::unconfigure_in_place` (usbfs claims dropped, classes and hub
+    subtree unbound, endpoints dropped, SET_CONFIGURATION 0; slot and
+    device number kept, only interface uevents) and
+    `attach::configure_in_place` (the bind phase again). Interfaces start
+    at the bus default per configuration; an unauthorized one is
+    stripped from the binders' view (`usb_intf::strip_interfaces`),
+    refused by raw HID and by usbfs (ENODEV); deauthorizing one forces
+    its unbind (`attach::unbind_interface_forced`). A root hub's
+    `authorized` unconfigures it: its devices disconnect, its interface
+    and ports go. LINUX-GAP: stores act asynchronously; a whole-device
+    class binder lets go of every interface and is bound again; a busy
+    endpoint falls back to re-enumeration. Decisions end when the port
+    disconnects.
 - `attach::settle_outcome` runs after the class cascade:
   - **A binder took the device:** it records configuration index 0 (the
     binders' choice), claims the interfaces the binder holds (its one
@@ -1487,6 +1527,25 @@ also consult upstream Linux GPL sources.
   anywhere in the tree, so it stranded every recognised reader.
   Detach removal for `FP_DEVICES` is the #922 follow-up, shared
   with the table path (append-only for now).
+
+- xHCI extended capabilities after bring-up (`xhci::ext_caps`, Linux
+  `xhci_ext_cap_init`): `find_next_ext_cap` is `xhci_find_next_ext_cap`
+  over a bounds-checked `CapSpace`. On the `XHCI_INTEL_USB_ROLE_SW`
+  controllers (Intel 0x22b5, 0x9d2f, 0x5aa8) the Intel vendor capability
+  (id 192) becomes the `intel_xhci_usb_sw` platform device under the
+  xHCI's PCI node (platform `uevent` / `modalias`, `subsystem` and
+  `driver` links, `/sys/bus/platform` links, runtime-PM `power/`), whose
+  `roles::intel_xhci` driver registers the `intel_xhci_usb_sw-role-switch`
+  USB role switch (software node `intel-xhci-usb-sw`, userspace control
+  allowed). `set` (async) resumes the device (`get_sync`), programs
+  `DUAL_ROLE_CFG0` under the ACPI global lock (taken with sleeps between
+  attempts, released before any await) and reads
+  `DUAL_ROLE_CFG1.HOST_MODE` every 5-10 ms (`usleep_range`) for up to 1 s
+  (`-ETIMEDOUT`); `get` decodes CFG0; Cherry Trail's managed software node `sw_switch_disable`
+  leaves the DRD config untouched. A failure to create the device is
+  logged and does not fail the host controller. The device role switches
+  the port to the xDCI, for which NARF has neither a controller driver nor
+  a gadget stack.
 
 ## Scope
 

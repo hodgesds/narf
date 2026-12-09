@@ -724,6 +724,10 @@ impl<C: ControlIo + 'static, B: PacketIo + 'static> Interface for Device<C, B> {
 
 #[async_trait::async_trait]
 impl<C: ControlIo + 'static, B: PacketIo + 'static> WirelessNetIface for Device<C, B> {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn supports_handshake_offload(&self) -> bool {
         true
     }

@@ -1497,6 +1497,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // keep their existing backlight mechanism; no MTL PWM gate is widened.
     crate::intel_dpcd_bl::install_mtl(&dev, device, cap);
 
+    // `intel_gmbus_setup`: one I2C adapter per valid GMBUS pin, so i2c-dev
+    // reaches the HDMI/DVI DDC lines.
+    crate::intel_gpu_gmbus_i2c::install(&dev, device, cap);
+
     // PSR bring-up (#1020): only for an eDP panel that powered
     // on and produced a real mode. Every failure path inside
     // leaves the panel running plain eDP. Display 14 PSR is not
@@ -1729,6 +1733,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             // into them on connect.
             crate::intel_gpu_hdmi_kms::register_hdmi_connectors(&mut kms, kms_generation);
             let index = crate::drm_registry::register_drm_card_with_state(intel_card, kms);
+            crate::intel_gpu_hdmi_kms::install_connector_detect(index);
             publish_scanout(Some(narf_graphics_driver::generic::GenericFb::new(
                 mode.phys_base,
                 mode.width,
@@ -2459,6 +2464,31 @@ pub fn poll_dp_hpd_events() {
             _ => return,
         }
     }
+}
+
+/// The live HPD level of DDI `ddi` for an HDMI connector's `->detect`
+/// (`intel_gpu_hdmi_kms::install_connector_detect`), read under the same
+/// conditions as a hotplug pass reads it (no firmware display, the
+/// display's legacy guard, an external-display source) but without
+/// running one: no EDID read, publication or modeset. A level the hotplug
+/// monitor has not acted on flags the port for the next pass of the
+/// runtime drain or the IRQ owner's service task (100 ms at most), which
+/// publishes it. `None` when that pass could not run either (the KMS
+/// presenter holds the display).
+pub(crate) fn sense_hdmi_hpd(ddi: crate::intel_gpu_ddi::Ddi) -> Option<bool> {
+    let bar = with_controller(|gpu| (!gpu.firmware_display).then_some(gpu.gtt_mmadr)).flatten()?;
+    let display = crate::intel_gpu_kms::display_for_bar(&bar)?;
+    let _legacy = display.legacy().ok()?;
+    with_display_info(|gpu| {
+        let window = gpu.mode_window();
+        if !gpu.chip.generation.external_display_supported()
+            || crate::intel_gpu_aux::SourceFamily::of(&window).is_none()
+        {
+            return None;
+        }
+        crate::intel_gpu_dp::hpd_live(&window, ddi)
+    })
+    .flatten()
 }
 
 /// Runtime HPD drain interval (HDMI/DP hotplug after boot): the Gen9

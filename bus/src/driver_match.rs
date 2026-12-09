@@ -190,12 +190,15 @@ static REGISTRY: IrqSafeSpinLock<Vec<PciMatch>> = IrqSafeSpinLock::new(Vec::new(
 /// k10temp that push multiple (vendor, device) entries under one
 /// name retain all of them because the kind differs.
 pub fn register(m: PciMatch) {
-    let mut g = REGISTRY.lock();
-    if let Some(pos) = g.iter().position(|e| e.name == m.name && e.kind == m.kind) {
-        g[pos] = m;
-    } else {
-        g.push(m);
+    {
+        let mut g = REGISTRY.lock();
+        if let Some(pos) = g.iter().position(|e| e.name == m.name && e.kind == m.kind) {
+            g[pos] = m;
+        } else {
+            g.push(m);
+        }
     }
+    crate::pci_events::emit(crate::pci_events::PciEvent::DriversChanged);
 }
 
 /// Snapshot of currently-registered drivers. The bus crate clones
@@ -284,12 +287,39 @@ struct BoundDevice {
 static BOUND: IrqSafeSpinLock<Vec<BoundDevice>> = IrqSafeSpinLock::new(Vec::new());
 
 fn record_binding(device: BusDevice, name: &'static str) {
-    let mut g = BOUND.lock();
-    if let Some(pos) = g.iter().position(|b| b.device.addr == device.addr) {
-        g[pos] = BoundDevice { device, name };
-    } else {
-        g.push(BoundDevice { device, name });
+    {
+        let mut g = BOUND.lock();
+        if let Some(pos) = g.iter().position(|b| b.device.addr == device.addr) {
+            g[pos] = BoundDevice { device, name };
+        } else {
+            g.push(BoundDevice { device, name });
+        }
     }
+    crate::pci_events::emit(crate::pci_events::PciEvent::Bound(device, name));
+}
+
+/// [`record_binding`] for the driver-core bind path
+/// (`crate::pci_driver_core`).
+pub(crate) fn record_bound(device: BusDevice, name: &'static str) {
+    record_binding(device, name);
+}
+
+/// Whether the driver bound at `addr` can release it: a module-bound
+/// function (its module `remove` runs) or a match that registered a
+/// remove hook. `false` for an unbound function.
+pub(crate) fn has_remove_path(addr: BusAddr) -> bool {
+    if module_context_at(addr).is_some() {
+        return true;
+    }
+    let Some(name) = BOUND
+        .lock()
+        .iter()
+        .find(|b| b.device.addr == addr)
+        .map(|b| b.name)
+    else {
+        return false;
+    };
+    REMOVE_FNS.lock().iter().any(|e| e.0 == name)
 }
 
 /// Number of devices currently recorded as bound — tests +
@@ -339,6 +369,11 @@ pub fn detach(authority: &Cap<BusRegistryCap, Grant>, addr: BusAddr) -> Result<b
     let Some(bound) = bound else {
         return Ok(false);
     };
+    crate::pci_enable::driver_released(addr);
+    crate::pci_events::emit(crate::pci_events::PciEvent::Unbound(
+        bound.device,
+        bound.name,
+    ));
     // A detached VMD child's remap mappings die with the binding
     // (issue #933 item 4, spec §9.7): the bridge demux must never
     // dispatch to a vector whose driver is gone. No-op for devices
@@ -537,7 +572,10 @@ pub fn probe_all(
         // registration order — the pre-existing tie behaviour.
         // pci_bus_add_device: the final fixups run before a driver binds.
         crate::device_link::pci_fixup_final(d);
-        let mut candidates: Vec<&PciMatch> = drivers.iter().filter(|m| m.kind.matches(d)).collect();
+        let mut candidates: Vec<&PciMatch> = drivers
+            .iter()
+            .filter(|m| crate::pci_driver_core::matches(m, d))
+            .collect();
         candidates.sort_by_key(|m| core::cmp::Reverse(m.kind.specificity()));
 
         for m in candidates {
@@ -3573,9 +3611,20 @@ pub fn unregister_module_pci_drivers(owner: u64) {
         // The module's bindings go with its matches: a device it bound is
         // unbound, so diagnostics stop counting it and a later probe (a
         // reload, another driver) finds it free.
-        BOUND
-            .lock()
-            .retain(|b| !owned_matches.iter().any(|(name, _, _)| b.name == *name));
+        let released: Vec<(BusDevice, &'static str)> = {
+            let mut g = BOUND.lock();
+            let released = g
+                .iter()
+                .filter(|b| owned_matches.iter().any(|(name, _, _)| b.name == *name))
+                .map(|b| (b.device, b.name))
+                .collect();
+            g.retain(|b| !owned_matches.iter().any(|(name, _, _)| b.name == *name));
+            released
+        };
+        for (device, name) in released {
+            crate::pci_enable::driver_released(device.addr);
+            crate::pci_events::emit(crate::pci_events::PciEvent::Unbound(device, name));
+        }
         REGISTRY.lock().retain(|entry| {
             !owned_matches.iter().any(|(name, vendor, device)| {
                 entry.name == *name
@@ -3587,6 +3636,7 @@ pub fn unregister_module_pci_drivers(owner: u64) {
                     && entry.probe as usize == module_probe_trampoline as usize
             })
         });
+        crate::pci_events::emit(crate::pci_events::PciEvent::DriversChanged);
     }
 
     let contexts = {

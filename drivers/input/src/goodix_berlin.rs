@@ -1141,6 +1141,8 @@ pub fn bind_clients() -> usize {
         match narf_scheduler::block_on_spin(BerlinCore::probe(bus, power, BerlinConfig::default()))
         {
             Ok(core) => {
+                // Bound: i2c-dev's I2C_SLAVE now reports the address busy.
+                client.mark_bound();
                 let _ = writeln!(
                     narf_console::Writer,
                     "  goodix-berlin: bound i2c client addr {:#04x}",

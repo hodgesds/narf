@@ -80,6 +80,11 @@ pub enum PidExtField {
     /// `/proc/<pid>/statm` — 7-field page-count memory summary.
     /// Linux ref: `fs/proc/array.c:proc_pid_statm`.
     Statm,
+    /// `/proc/<pid>/ksm_merging_pages` and `/proc/<pid>/ksm_stat` (0400).
+    /// Linux ref: `fs/proc/base.c:proc_pid_ksm_merging_pages`,
+    /// `proc_pid_ksm_stat`.
+    KsmMergingPages,
+    KsmStat,
     /// `/proc/<pid>/exe` — magic symlink to the task's executable image.
     /// Linux ref: `fs/proc/base.c:proc_exe_link`.
     Exe,
@@ -371,7 +376,13 @@ impl FileOps for PidExtFile {
                 mtime_cycles: 0,
             };
         }
-        if matches!(self.field, PidExtField::Io | PidExtField::ThreadIo(_)) {
+        if matches!(
+            self.field,
+            PidExtField::Io
+                | PidExtField::ThreadIo(_)
+                | PidExtField::KsmMergingPages
+                | PidExtField::KsmStat
+        ) {
             return Stat {
                 size: 0,
                 blocks: 0,
@@ -437,6 +448,8 @@ pub fn lookup_pid_ext(pid: u64, name: &str) -> Option<PidExtFile> {
         "personality" => PidExtField::Personality,
         "cgroup" => PidExtField::Cgroup,
         "statm" => PidExtField::Statm,
+        "ksm_merging_pages" => PidExtField::KsmMergingPages,
+        "ksm_stat" => PidExtField::KsmStat,
         "loginuid" => PidExtField::Loginuid,
         "sessionid" => PidExtField::Sessionid,
         "setgroups" => PidExtField::Setgroups,
@@ -509,6 +522,7 @@ fn render_ext(pid: u64, field: PidExtField) -> Vec<u8> {
             b"allow\n".to_vec()
         }
         PidExtField::Statm => render_statm(pid).into_bytes(),
+        PidExtField::KsmMergingPages | PidExtField::KsmStat => render_ksm(pid, field).into_bytes(),
         // Magic symlinks — read() returns the target path verbatim so
         // that sys_readlink (which calls file.read()) gets the string.
         // [[proc-magic-links]] stat() reports S_IFLNK (see PidExtFile::stat).
@@ -1048,6 +1062,30 @@ fn loginuid_set(pid: u64, uid: u32) {
 ///
 /// Linux `task_statm` uses maintained mm counters and the exec-time code
 /// extent. No per-VMA detail vector or backing-page walk is needed.
+/// `proc_pid_ksm_merging_pages` / `proc_pid_ksm_stat`: nothing for a task
+/// without an mm.
+fn render_ksm(pid: u64, field: PidExtField) -> String {
+    let info = task_info(pid, super::TaskInfoQuery::Statm).unwrap_or_default();
+    if info.mm_identity == 0 {
+        return String::new();
+    }
+    let st = narf_memory::ksm::mm_stat(info.mm_identity);
+    if matches!(field, PidExtField::KsmMergingPages) {
+        return format!("{}\n", st.merging_pages);
+    }
+    let yes_no = |b: bool| if b { "yes" } else { "no" };
+    format!(
+        "ksm_rmap_items {}\nksm_zero_pages {}\nksm_merging_pages {}\nksm_process_profit {}\n\
+         ksm_merge_any: {}\nksm_mergeable: {}\n",
+        st.rmap_items,
+        st.zero_pages,
+        st.merging_pages,
+        st.process_profit,
+        yes_no(st.merge_any),
+        yes_no(st.mergeable),
+    )
+}
+
 fn render_statm(pid: u64) -> String {
     let info = task_info(pid, super::TaskInfoQuery::Statm).unwrap_or_default();
     render_statm_info(&info)

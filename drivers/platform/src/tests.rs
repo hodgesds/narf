@@ -583,7 +583,7 @@ kernel_test_in!("drivers/platform/thermal", smoke_thermal_loop_end_to_end);
 // fx_zone99_fan9 idiom: the expected values are the vendor
 // protocols' own (thinkpad_acpi.c fan levels 0..=7 + full-speed;
 // asus-wmi.c DEVID_FAN_BOOST 0x00110018 with mode values
-// 0/1/2 via DEVS, method id 1), never what the wrapper computes.
+// 0/1/2 via DEVS 0x53564544), never what the wrapper computes.
 
 /// Absolute path of the ThinkPad fan-level EC field, and its byte
 /// offset inside the EC window (`dsdt.dsl:5201`).
@@ -691,13 +691,14 @@ kernel_test_in!(
 );
 
 /// Fixture ASUS WMI device: Names LSTM/LSTD/LSTC (sentinel 0xEE)
-/// and `Method(WMAA, 4)` recording the WMI mapper's arguments —
-/// Arg1 (method id) → LSTM, Arg2 (devid) → LSTD, Arg3 (ctrl) →
-/// LSTC — then `Return(0)`. Paired with `__test_install_guid` for
-/// the ASUS WMI GUID it models the ATKD method surface that
-/// `asus_wmi::set_devstate` invokes. 0xEE never occurs in the
-/// recorded values (method id 1, devid 0x00110018, ctrl 0..=2),
-/// so "never written" is observable.
+/// and `Method(WMAA, 3)` recording what the WMI mapper hands it —
+/// Arg1 (method id) → LSTM; from the Arg2 `struct bios_args` buffer,
+/// dword 0 (devid) → LSTD and dword 1 (ctrl) → LSTC — then
+/// `Return(One)`, the firmware's "done". Paired with
+/// `__test_install_guid` for the ASUS WMI GUID it models the ATKD
+/// method surface `asus_wmi::set_devstate` invokes. 0xEE never occurs
+/// in the recorded values (DEVS 0x53564544, devid 0x00110018,
+/// ctrl 0..=2), so "never written" is observable.
 fn fx_atk9() -> alloc::vec::Vec<u8> {
     use alloc::vec::Vec;
     let mut inside = Vec::new();
@@ -705,14 +706,28 @@ fn fx_atk9() -> alloc::vec::Vec<u8> {
     inside.extend_from_slice(&fx_name_byte(b"LSTD", 0xEE));
     inside.extend_from_slice(&fx_name_byte(b"LSTC", 0xEE));
     let mut body = Vec::new();
-    for (arg, name) in [(0x69u8, b"LSTM"), (0x6Au8, b"LSTD"), (0x6Bu8, b"LSTC")] {
+    body.push(0x70); // Store(Arg1, \ATK9.LSTM)
+    body.push(0x69);
+    body.extend_from_slice(&fx_ref2(b"ATK9", b"LSTM"));
+    // CreateDWordField(Arg2, Zero, DEVI); CreateDWordField(Arg2, 4, CTLP)
+    body.extend_from_slice(&[0x8A, 0x6A, 0x00]);
+    body.extend_from_slice(b"DEVI");
+    body.extend_from_slice(&[0x8A, 0x6A, 0x0A, 0x04]);
+    body.extend_from_slice(b"CTLP");
+    for (field, name) in [(b"DEVI", b"LSTD"), (b"CTLP", b"LSTC")] {
         body.push(0x70); // StoreOp
-        body.push(arg);
+        body.extend_from_slice(field);
         body.extend_from_slice(&fx_ref2(b"ATK9", name));
     }
     body.push(0xA4); // ReturnOp
-    body.push(0x00); // ZeroOp
-    inside.extend_from_slice(&fx_method(b"WMAA", 4, &body));
+    body.push(0x01); // OneOp
+                     // MethodOp with a two-byte PkgLength (the body is over 58 bytes).
+    let value = 2 + 4 + 1 + body.len();
+    let mut method = alloc::vec![0x14, 0x40 | (value as u8 & 0x0F), (value >> 4) as u8];
+    method.extend_from_slice(b"WMAA");
+    method.push(3); // three arguments
+    method.extend_from_slice(&body);
+    inside.extend_from_slice(&method);
     fx_wrap(0x82, b"ATK9", &inside)
 }
 
@@ -748,11 +763,12 @@ fn smoke_asus_fan_governor_drives_fan_boost() -> TestResult {
     if fx_name_int("\\ATK9.LSTC") != Some(0xEE) {
         return TestResult::Fail("fan boost written before any crossing");
     }
-    // Warm → StepPolicy 128 → Normal: a DEVS call (method id 1)
-    // carrying DEVID_FAN_BOOST (0x00110018) with ctrl 0.
+    // Warm → StepPolicy 128 → Normal: a DEVS call (method id
+    // 0x53564544) whose bios_args carry DEVID_FAN_BOOST (0x00110018)
+    // with ctrl 0.
     let _ = narf_power::thermal::record_temp(zone, 75_000);
-    if fx_name_int("\\ATK9.LSTM") != Some(1) {
-        return TestResult::Fail("fan boost write did not use DEVS (method id 1)");
+    if fx_name_int("\\ATK9.LSTM") != Some(u64::from(crate::asus_wmi::METHODID_DEVS)) {
+        return TestResult::Fail("fan boost write did not use DEVS (0x53564544)");
     }
     if fx_name_int("\\ATK9.LSTD") != Some(0x0011_0018) {
         return TestResult::Fail("fan boost write carried the wrong devid");
@@ -2160,33 +2176,6 @@ kernel_test_in!(
     smoke_thinkpad_hkey_brightness_reaches_input_ring
 );
 
-/// ThinkPad battery conservation set/get round-trip.
-fn smoke_thinkpad_battery_conservation_round_trip() -> TestResult {
-    use crate::thinkpad_acpi::{
-        __test_reset, battery_conservation_enabled, set_battery_conservation,
-    };
-
-    __test_reset();
-
-    if battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be false after reset");
-    }
-    set_battery_conservation(true);
-    if !battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be true after set(true)");
-    }
-    set_battery_conservation(false);
-    if battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be false after set(false)");
-    }
-    __test_reset();
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/platform/thinkpad_acpi",
-    smoke_thinkpad_battery_conservation_round_trip
-);
-
 /// ThinkPad dock-in / dock-out HKEY decode.
 fn smoke_thinkpad_dock_hkey_decode() -> TestResult {
     use crate::thinkpad_acpi::{decode_hkey_event, HkeyEvent};
@@ -2420,28 +2409,6 @@ fn smoke_ideapad_perf_mode_round_trip() -> TestResult {
 kernel_test_in!(
     "drivers/platform/ideapad_laptop",
     smoke_ideapad_perf_mode_round_trip
-);
-
-/// IdeaPad battery conservation toggle round-trip.
-fn smoke_ideapad_battery_conservation_toggle() -> TestResult {
-    use crate::ideapad_laptop::{
-        __test_reset, battery_conservation_enabled, set_battery_conservation,
-    };
-
-    __test_reset();
-    if battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be false after reset");
-    }
-    set_battery_conservation(true);
-    if !battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be true after enable");
-    }
-    __test_reset();
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/platform/ideapad_laptop",
-    smoke_ideapad_battery_conservation_toggle
 );
 
 // ── samsung_laptop ─────────────────────────────────────────────────────
@@ -4210,37 +4177,99 @@ kernel_test_in!("drivers/platform/wmi1086", smoke_hp_wmi_error_replies);
 
 // ── Dell SMBIOS-via-WMI ───────────────────────────────────────────
 
+/// `Name(seg, Buffer(size) { init })`: a WordPrefix-sized buffer
+/// (bigger than `fx_buffer_term`'s byte size), zero past `init`.
+fn fx_name_sized_buffer(seg: &[u8; 4], size: u16, init: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec![0x08]; // NameOp
+    v.extend_from_slice(seg);
+    v.push(0x11); // BufferOp
+    v.extend_from_slice(&fx_pkglen(3 + init.len()));
+    v.push(0x0B); // WordPrefix
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(init);
+    v
+}
+
+/// Dell WMI descriptor block (`struct descriptor`): "DELL", " WMI",
+/// interface version 1, `size`, hotfix 1.
+fn fx_dell_descriptor(size: u32) -> [u8; 20] {
+    let mut d = [0u8; 20];
+    d[0..4].copy_from_slice(b"DELL");
+    d[4..8].copy_from_slice(b" WMI");
+    d[8..12].copy_from_slice(&1u32.to_le_bytes());
+    d[12..16].copy_from_slice(&size.to_le_bytes());
+    d[16..20].copy_from_slice(&1u32.to_le_bytes());
+    d
+}
+
+/// A fixture Dell WMI device carrying both GUIDs' methods: `WMAA`
+/// (SMBIOS, object id AA) records Arg2 into `LAST` (a `last_len`
+/// buffer) and returns `REPL` (`repl_len` bytes, `repl_init` first);
+/// `WQBB` (descriptor, object id BB) returns `DESC`. Installs both
+/// GUIDs on it.
+fn fx_dell_smbios_device(
+    dev: &[u8; 4],
+    desc: &[u8],
+    last_len: u16,
+    repl_len: u16,
+    repl_init: &[u8],
+) -> Result<(), &'static str> {
+    use alloc::vec::Vec;
+    let mut inside = Vec::new();
+    inside.extend_from_slice(&fx_name_sized_buffer(b"LAST", last_len, &[]));
+    inside.extend_from_slice(&fx_name_sized_buffer(b"REPL", repl_len, repl_init));
+    inside.extend_from_slice(&fx_name_buffer(b"DESC", desc));
+    inside.extend_from_slice(&fx_method(b"WMAA", 3, &fx_wmi_method_body(dev)));
+    let mut wq = alloc::vec![0xA4]; // Return(\DEV.DESC)
+    wq.extend_from_slice(&fx_ref2(dev, b"DESC"));
+    inside.extend_from_slice(&fx_method(b"WQBB", 1, &wq));
+    let blob = fx_wrap(0x82, dev, &inside); // DeviceOp
+    if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
+        return Err("Dell fixture device parse failed");
+    }
+    let path = alloc::format!("\\{}", core::str::from_utf8(dev).unwrap_or("????"));
+    for (guid, id) in [
+        (crate::dell_laptop::DELL_WMI_SMBIOS_GUID, *b"AA"),
+        (crate::dell_laptop::DELL_WMI_DESCRIPTOR_GUID, *b"BB"),
+    ] {
+        let bytes = crate::wmi_vendors::guid_str_to_bytes(guid).ok_or("Dell GUID parse failed")?;
+        narf_aml::wmi::__test_install_guid(bytes, &path, id);
+    }
+    Ok(())
+}
+
 /// Dell application registration (class 17 / select 3) end-to-end:
 /// the firmware at \DLF1 must receive the exact
-/// calling-interface buffer Dell documents.
+/// calling-interface buffer Dell documents, at the descriptor's size
+/// (`run_smbios_call`: `std` then a zeroed `ext`, no u64 header).
 fn smoke_dell_wmi_registration() -> TestResult {
+    use crate::dell_laptop::{smbios_wmi_probe, wmi_events_set_enabled};
     crate::wmi_vendors::__test_reset();
     crate::dell_laptop::__test_reset();
 
     // No SMBIOS GUID installed → transport unavailable.
-    match crate::dell_laptop::wmi_events_set_enabled(true) {
+    if smbios_wmi_probe().is_ok() {
+        return TestResult::Fail("probe without GUIDs should fail");
+    }
+    match wmi_events_set_enabled(true) {
         Err(None) => {}
         _ => return TestResult::Fail("registration without GUID should be Err(None)"),
     }
 
-    let blob = fx_wmi_device(b"DLF1", 36, &[0u8; 36]);
-    if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
-        return TestResult::Fail("Dell fixture device parse failed");
+    if let Err(e) = fx_dell_smbios_device(b"DLF1", &fx_dell_descriptor(4096), 4096, 4096, &[]) {
+        return TestResult::Fail(e);
     }
-    let smbios_bytes =
-        match crate::wmi_vendors::guid_str_to_bytes(crate::dell_laptop::DELL_WMI_SMBIOS_GUID) {
-            Some(b) => b,
-            None => return TestResult::Fail("Dell SMBIOS GUID parse failed"),
-        };
-    narf_aml::wmi::__test_install_guid(smbios_bytes, "\\DLF1", *b"AA");
-
-    match crate::dell_laptop::wmi_events_set_enabled(true) {
+    if smbios_wmi_probe() != Ok(4096) {
+        return TestResult::Fail("probe should bind with the descriptor's 4096-byte size");
+    }
+    match wmi_events_set_enabled(true) {
         Ok(()) => {}
         _ => return TestResult::Fail("registration should succeed against fixture (out0=0)"),
     }
     // The exact 36 bytes: class 17, select 3, inputs
-    // [0x10000, 0x51534554, 0, 1], zeroed output area.
-    let mut want = [0u8; 36];
+    // [0x10000, 0x51534554, 0, 1], zeroed output area — then zeros
+    // to 4096.
+    let mut want = alloc::vec![0u8; 4096];
     want[0] = 17;
     want[2] = 3;
     want[4..8].copy_from_slice(&0x10000u32.to_le_bytes());
@@ -4248,7 +4277,7 @@ fn smoke_dell_wmi_registration() -> TestResult {
     want[16..20].copy_from_slice(&1u32.to_le_bytes());
     match fx_name_buf("\\DLF1.LAST") {
         Some(b) if b == want => {}
-        _ => return TestResult::Fail("firmware did not receive the pinned registration buffer"),
+        _ => return TestResult::Fail("firmware did not receive the pinned 4096-byte buffer"),
     }
 
     crate::wmi_vendors::__test_reset();
@@ -4262,19 +4291,14 @@ fn smoke_dell_wmi_registration_error() -> TestResult {
     crate::wmi_vendors::__test_reset();
     crate::dell_laptop::__test_reset();
 
-    let mut repl = [0u8; 36];
+    let mut repl = [0u8; 24];
     repl[20..24].copy_from_slice(&5u32.to_le_bytes()); // output[0] = 5
-    let blob = fx_wmi_device(b"DLF2", 36, &repl);
-    if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
-        return TestResult::Fail("Dell error fixture parse failed");
+    if let Err(e) = fx_dell_smbios_device(b"DLF2", &fx_dell_descriptor(4096), 4096, 4096, &repl) {
+        return TestResult::Fail(e);
     }
-    let smbios_bytes =
-        match crate::wmi_vendors::guid_str_to_bytes(crate::dell_laptop::DELL_WMI_SMBIOS_GUID) {
-            Some(b) => b,
-            None => return TestResult::Fail("Dell SMBIOS GUID parse failed"),
-        };
-    narf_aml::wmi::__test_install_guid(smbios_bytes, "\\DLF2", *b"AA");
-
+    if crate::dell_laptop::smbios_wmi_probe().is_err() {
+        return TestResult::Fail("probe should bind");
+    }
     match crate::dell_laptop::wmi_events_set_enabled(true) {
         Err(Some(5)) => {}
         _ => return TestResult::Fail("registration should surface firmware output[0]=5"),
@@ -4287,6 +4311,70 @@ fn smoke_dell_wmi_registration_error() -> TestResult {
 kernel_test_in!(
     "drivers/platform/wmi1086",
     smoke_dell_wmi_registration_error
+);
+
+/// The Dell transport refuses what Linux refuses: a descriptor with a
+/// bad signature or a size under the calling buffer does not bind,
+/// and a reply shorter than the input buffer is no answer
+/// (`wmidev_invoke_method` `min_size`, -ENODATA).
+fn smoke_dell_wmi_descriptor_and_short_reply() -> TestResult {
+    use crate::dell_laptop::{b1_has_acpi_wmi, SmbiosWmiProbeError};
+    use crate::dell_laptop::{parse_descriptor, smbios_wmi_probe, wmi_events_set_enabled};
+    crate::wmi_vendors::__test_reset();
+    crate::dell_laptop::__test_reset();
+
+    let mut bad = fx_dell_descriptor(4096);
+    bad[4..8].copy_from_slice(b"WMI ");
+    if parse_descriptor(&bad).is_some()
+        || parse_descriptor(&fx_dell_descriptor(4096)[..19]).is_some()
+    {
+        return TestResult::Fail("a bad object signature or a short block must not parse");
+    }
+    // parse_b1_table: handle 0xB100, length >= 12, flags0 bit 1.
+    let mut b1 = [0u8; 12];
+    b1[4] = 0x02;
+    if !b1_has_acpi_wmi(0xB100, &b1)
+        || b1_has_acpi_wmi(0xB101, &b1)
+        || b1_has_acpi_wmi(0xB100, &b1[..11])
+        || b1_has_acpi_wmi(0xB100, &[0u8; 12])
+    {
+        return TestResult::Fail("B1 table gate does not match parse_b1_table");
+    }
+
+    if let Err(e) = fx_dell_smbios_device(b"DLF3", &bad, 4096, 4096, &[]) {
+        return TestResult::Fail(e);
+    }
+    if smbios_wmi_probe() != Err(SmbiosWmiProbeError::BadDescriptor) {
+        return TestResult::Fail("a bad descriptor signature must fail the probe");
+    }
+    crate::wmi_vendors::__test_reset();
+
+    if let Err(e) = fx_dell_smbios_device(b"DLF4", &fx_dell_descriptor(32), 4096, 4096, &[]) {
+        return TestResult::Fail(e);
+    }
+    if smbios_wmi_probe() != Err(SmbiosWmiProbeError::BadSize(32)) {
+        return TestResult::Fail("a size under 36 bytes must fail the probe");
+    }
+    crate::wmi_vendors::__test_reset();
+
+    // A 36-byte reply to a 4096-byte call.
+    if let Err(e) = fx_dell_smbios_device(b"DLF5", &fx_dell_descriptor(4096), 4096, 36, &[]) {
+        return TestResult::Fail(e);
+    }
+    if smbios_wmi_probe().is_err() {
+        return TestResult::Fail("probe should bind");
+    }
+    if wmi_events_set_enabled(true) != Err(None) {
+        return TestResult::Fail("a reply shorter than the input buffer must be no answer");
+    }
+
+    crate::wmi_vendors::__test_reset();
+    crate::dell_laptop::__test_reset();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/wmi1086",
+    smoke_dell_wmi_descriptor_and_short_reply
 );
 
 // ── IdeaPad VPC profile conversation ──────────────────────────────

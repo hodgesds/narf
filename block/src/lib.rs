@@ -35,9 +35,11 @@ extern crate alloc;
 pub mod cgroup;
 pub mod deadline;
 pub mod disk_policy;
+pub mod dispatch;
 pub mod encrypted;
 pub mod fs_detect;
 pub mod io_scheduler;
+pub mod knobs;
 pub mod luks1;
 pub mod luks2;
 pub mod mq;
@@ -53,6 +55,7 @@ pub mod stats;
 pub mod topology;
 
 mod e2e_tests;
+mod knobs_tests;
 mod tests;
 
 pub use deadline::{DeadlineScheduler, Lane, STARVE_BOUND};
@@ -60,6 +63,7 @@ pub use io_scheduler::{
     bootstrap_io_scheduler_authority, current_io_scheduler_name, enqueue_on, install_io_scheduler,
     pick_next_on, reserve_io_scheduler_slot, BlockDeviceId, IoSched, IoSchedError, IoScheduler,
 };
+pub use knobs::QueueKnobs;
 pub use mq::{MqDeadlineScheduler, MAX_LANES};
 pub use noop::NoopScheduler;
 pub use queue::{BlockQueue, BoxedCancel, BoxedCompletion, BoxedResult, OffsetQueue, QueueLimits};

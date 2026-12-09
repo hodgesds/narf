@@ -43,12 +43,12 @@
 //! - HP-WMI thermal profile set/get (OMEN/Victus GM commands):
 //!   implemented in `crate::hp_wmi` (`perform_query`,
 //!   `get/set_thermal_profile`, `set_omen_performance_mode`).
-//! - Lenovo battery conservation mode: already implemented via
-//!   the IdeaPad VPC2004 path (`ideapad_laptop` VPC index 0x28,
-//!   `VPCCMD_W_BAT_CON`). No separate ideapad-laptop *WMI method*
-//!   variant exists in `ideapad-laptop.c` — VPC is the only
-//!   conservation transport that driver uses, so there is nothing
-//!   further to port for this item.
+//! - Lenovo battery conservation mode: implemented on the IdeaPad
+//!   VPC2004 device's `GBMD`/`SBMC` methods as the battery's
+//!   `charge_types` extension (`battery_charge::ideapad`; Long Life
+//!   is conservation). No ideapad-laptop *WMI method* variant
+//!   exists in `ideapad-laptop.c`, so there is nothing further to
+//!   port for this item.
 
 extern crate alloc;
 

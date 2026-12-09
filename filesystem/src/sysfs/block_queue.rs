@@ -13,213 +13,29 @@
 //! size, its [`narf_block::BlockTopology`] (physical block, I/O hints,
 //! rotation, discard and write-zeroes reach), its write-cache capabilities and,
 //! when it has one, its submission queue's [`narf_block::QueueLimits`]
-//! (transfer, segment and tag limits). Writable knobs are validated exactly as
-//! Linux validates them and keep their value per registration (keyed by
-//! [`narf_block::disk_policy::DevId`], so a re-registered disk starts from its
-//! own defaults); each knob without a NARF consumer says so in a `LINUX-GAP`
-//! note.
+//! (transfer, segment and tag limits). The writable knobs are the disk's
+//! [`narf_block::QueueKnobs`] — the state the block layer enforces (request
+//! splitting, tag depth, merging, write-cache stripping, accounting, entropy
+//! input) and the page cache sizes its read-ahead from — validated exactly as
+//! Linux validates them. A re-registered disk starts from its own defaults.
 
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-use narf_block::disk_policy::DevId;
+use narf_block::knobs::{DeviceLimits, Feature, KnobError, QueueKnobs};
 use narf_block::registry::{BlockDeviceSync, RegisteredBlockDevice};
-use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, kstrtoull10, Kobject,
 };
 use crate::FsError;
 
-/// Linux `BLK_DEF_MAX_SECTORS_CAP` (block/blk.h): the default
-/// `max_sectors` cap, 4 MiB in 512-byte sectors.
-const BLK_DEF_MAX_SECTORS_CAP: u32 = (4 << 20) >> 9;
-/// Linux `BLK_MIN_SEGMENT_SIZE` (block/blk.h) in sectors: the smallest
-/// `max_sectors_kb` a user may set.
-const BLK_MIN_USER_SECTORS: u32 = 4096 / 512;
-/// Linux `BLKDEV_MIN_RQ` (include/linux/blkdev.h).
-const BLKDEV_MIN_RQ: u32 = 4;
-/// Linux `VM_READAHEAD_PAGES` (include/linux/pagemap.h): 128 KiB.
-const VM_READAHEAD_KB: u64 = 128;
 /// Linux `DISK_MAX_PARTS` (include/linux/blkdev.h).
 const DISK_MAX_PARTS: u32 = 256;
 
-/// One snapshot of a device's limits, read through its registry guard.
-struct Limits {
-    lbs: u32,
-    topo: narf_block::BlockTopology,
-    caps: narf_block::BlockCaps,
-    discard: bool,
-    queue: Option<narf_block::QueueLimits>,
-}
-
-impl Limits {
-    fn read(dev: &dyn BlockDeviceSync) -> Self {
-        Self {
-            lbs: dev.lba_size().max(512),
-            topo: dev.topology(),
-            caps: dev.capabilities(),
-            discard: dev.supports_trim(),
-            queue: dev.queue().map(|q| q.limits()),
-        }
-    }
-
-    fn of(dev: &Weak<dyn BlockDeviceSync>) -> Option<Self> {
-        dev.upgrade().map(|dev| Self::read(&*dev))
-    }
-
-    fn lbs_sectors(&self) -> u32 {
-        (self.lbs / 512).max(1)
-    }
-
-    fn physical(&self) -> u32 {
-        self.topo.physical(self.lbs)
-    }
-
-    /// `max_hw_sectors` after `blk_validate_limits`: the submission
-    /// queue's transfer limit, or the synchronous interface's
-    /// `u16::MAX` blocks per call, rounded down to the logical block.
-    fn max_hw_sectors(&self) -> u32 {
-        let raw = match self.queue {
-            Some(q) => q.max_transfer_bytes / 512,
-            None if self.topo.max_hw_sectors != 0 => self.topo.max_hw_sectors,
-            None => u32::from(u16::MAX).saturating_mul(self.lbs_sectors()),
-        };
-        let raw = raw.max(self.lbs_sectors());
-        raw - raw % self.lbs_sectors()
-    }
-
-    /// `max_sectors` (`blk_validate_limits`) for a user cap of `user`
-    /// sectors (0 = none).
-    fn max_sectors(&self, user: u32) -> u32 {
-        let hw = self.max_hw_sectors();
-        let io_opt = self.topo.opt_io(self.lbs);
-        let io_min = self.topo.min_io(self.lbs);
-        let cap = BLK_DEF_MAX_SECTORS_CAP << 9;
-        let sectors = if user != 0 {
-            hw.min(user)
-        } else if io_opt > cap {
-            hw.min(io_opt >> 9)
-        } else if io_min > cap {
-            hw.min(io_min >> 9)
-        } else {
-            hw.min(BLK_DEF_MAX_SECTORS_CAP)
-        };
-        sectors - sectors % self.lbs_sectors()
-    }
-
-    /// One request carries one contiguous buffer through the synchronous
-    /// interface; a submission queue states its own segment limits.
-    fn max_segments(&self) -> u32 {
-        self.queue.map_or(1, |q| q.max_segments)
-    }
-
-    fn max_segment_size(&self) -> u32 {
-        self.queue
-            .map_or(self.max_hw_sectors().saturating_mul(512), |q| {
-                q.max_segment_bytes
-            })
-    }
-
-    /// Requests in flight at once: the queue set's tags, or one for a
-    /// device every request reaches synchronously.
-    fn queue_depth(&self) -> u32 {
-        self.queue.map_or(1, |q| q.queue_depth.max(1))
-    }
-
-    /// `max_hw_discard_sectors`: 0 unless the device really deallocates.
-    /// A driver that discards without stating a reach takes any range
-    /// (`BlockDeviceSync::trim` is unbounded), which Linux's 32-bit
-    /// sector count caps at `UINT_MAX`.
-    fn max_hw_discard_sectors(&self) -> u32 {
-        match (self.discard, self.topo.max_discard_sectors) {
-            (false, _) => 0,
-            (true, 0) => u32::MAX,
-            (true, n) => n,
-        }
-    }
-
-    fn discard_granularity(&self) -> u32 {
-        if self.max_hw_discard_sectors() == 0 {
-            0
-        } else {
-            self.topo.discard_granularity_bytes(self.lbs)
-        }
-    }
-}
-
-/// The user-writable queue knobs of one registration.
-#[derive(Debug)]
-struct Tunables {
-    /// `queue_limits::max_user_sectors` (0 = no user cap).
-    max_user_sectors: AtomicU32,
-    /// `queue_limits::max_user_discard_sectors`.
-    max_user_discard_sectors: AtomicU32,
-    /// `bdi->ra_pages` in 4 KiB pages.
-    ra_pages: AtomicU32,
-    /// `q->nr_requests` (0 = the queue depth, as at allocation).
-    nr_requests: AtomicU32,
-    /// `BLK_FLAG_WRITE_CACHE_DISABLED`.
-    wc_disabled: AtomicBool,
-    rotational: AtomicBool,
-    add_random: AtomicBool,
-    iostats: AtomicBool,
-    stable_writes: AtomicBool,
-    /// `QUEUE_FLAG_NOMERGES << 1 | QUEUE_FLAG_NOXMERGES`.
-    nomerges: AtomicU8,
-    /// `QUEUE_FLAG_SAME_COMP << QUEUE_FLAG_SAME_FORCE`.
-    rq_affinity: AtomicU8,
-}
-
-impl Tunables {
-    /// The values Linux starts a queue with, from the device's limits.
-    fn new(l: &Limits) -> Self {
-        // `blk_apply_bdi_limits`: twice the optimal I/O, or twice the
-        // largest request for a rotational disk that states none, but
-        // never under `VM_READAHEAD_PAGES`.
-        let mut io_opt = u64::from(l.topo.opt_io(l.lbs));
-        if io_opt == 0 && l.topo.rotational {
-            io_opt = u64::from(l.max_sectors(0)) << 9;
-        }
-        let ra_kb = ((io_opt * 2) >> 10).max(VM_READAHEAD_KB);
-        Self {
-            max_user_sectors: AtomicU32::new(0),
-            max_user_discard_sectors: AtomicU32::new(u32::MAX),
-            ra_pages: AtomicU32::new(u32::try_from(ra_kb >> 2).unwrap_or(u32::MAX)),
-            nr_requests: AtomicU32::new(0),
-            wc_disabled: AtomicBool::new(false),
-            rotational: AtomicBool::new(l.topo.rotational),
-            add_random: AtomicBool::new(false),
-            // blk-mq queues start with `BLK_FEAT_IO_STAT`.
-            iostats: AtomicBool::new(true),
-            stable_writes: AtomicBool::new(false),
-            nomerges: AtomicU8::new(0),
-            // `QUEUE_FLAG_MQ_DEFAULT` carries `QUEUE_FLAG_SAME_COMP`.
-            rq_affinity: AtomicU8::new(u8::from(l.queue.is_some())),
-        }
-    }
-}
-
-/// Knob state by registration. Pruned on every block refresh.
-static TUNABLES: IrqSafeSpinLock<BTreeMap<DevId, Arc<Tunables>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-
-fn tunables(id: DevId, dev: &dyn BlockDeviceSync) -> Arc<Tunables> {
-    if let Some(t) = TUNABLES.lock().get(&id) {
-        return t.clone();
-    }
-    // Read the device without the map lock held: a driver's limits may
-    // take its own locks.
-    let fresh = Arc::new(Tunables::new(&Limits::read(dev)));
-    TUNABLES.lock().entry(id).or_insert(fresh).clone()
-}
-
-/// Drop the knobs of registrations that are gone.
-pub(super) fn prune(live: &[DevId]) {
-    TUNABLES.lock().retain(|id, _| live.contains(id));
+fn limits_of(dev: &Weak<dyn BlockDeviceSync>) -> Option<DeviceLimits> {
+    dev.upgrade().map(|dev| DeviceLimits::read(&*dev))
 }
 
 /// `queue_var_store`: `kstrtoul(page, 10, ..)`, rejecting anything past
@@ -232,35 +48,73 @@ fn line(v: impl core::fmt::Display) -> String {
     format!("{v}\n")
 }
 
+fn knob_err(e: KnobError) -> FsError {
+    match e {
+        KnobError::Invalid => FsError::InvalidData,
+        KnobError::NoDevice => FsError::NoDevice,
+    }
+}
+
 /// Add a read-only attribute computed from the device's live limits.
 fn limit_attr(
     kobj: &Kobject,
     name: &'static str,
     dev: &Weak<dyn BlockDeviceSync>,
-    show: impl Fn(&Limits) -> String + Send + Sync + 'static,
+    show: impl Fn(&DeviceLimits) -> String + Send + Sync + 'static,
 ) {
     let dev = dev.clone();
     kobject_add_attr(kobj, name, move || {
-        Limits::of(&dev).map_or_else(|| line(0), |l| show(&l))
+        limits_of(&dev).map_or_else(|| line(0), |l| show(&l))
     });
+}
+
+/// The disk's knobs with its limits re-read; `None` once the device is
+/// gone.
+fn live(dev: &Weak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) -> Option<Arc<QueueKnobs>> {
+    let dev = dev.upgrade()?;
+    knobs.refresh(&*dev);
+    Some(knobs.clone())
+}
+
+/// A read-write knob: `show` and `store` see the disk's knobs, live.
+fn knob_attr(
+    kobj: &Kobject,
+    name: &'static str,
+    dev: &Weak<dyn BlockDeviceSync>,
+    knobs: &Arc<QueueKnobs>,
+    show: impl Fn(&QueueKnobs) -> String + Send + Sync + 'static,
+    store: impl Fn(&QueueKnobs, &[u8]) -> Result<(), FsError> + Send + Sync + 'static,
+) {
+    let (show_dev, show_k) = (dev.clone(), knobs.clone());
+    let (store_dev, store_k) = (dev.clone(), knobs.clone());
+    kobject_add_writable_attr(
+        kobj,
+        name,
+        move || live(&show_dev, &show_k).map_or_else(|| line(0), |k| show(&k)),
+        move |buf| {
+            let k = live(&store_dev, &store_k).ok_or(FsError::NoDevice)?;
+            store(&k, buf)
+        },
+    );
 }
 
 /// A Linux `QUEUE_SYSFS_FEATURE` read-write flag (`queue_feature_store`).
 fn feature_attr(
     kobj: &Kobject,
     name: &'static str,
-    t: &Arc<Tunables>,
-    flag: fn(&Tunables) -> &AtomicBool,
+    dev: &Weak<dyn BlockDeviceSync>,
+    knobs: &Arc<QueueKnobs>,
+    flag: Feature,
 ) {
-    let show = t.clone();
-    let store = t.clone();
-    kobject_add_writable_attr(
+    knob_attr(
         kobj,
         name,
-        move || line(u8::from(flag(&show).load(Ordering::Relaxed))),
-        move |buf| {
+        dev,
+        knobs,
+        move |k| line(u8::from(k.feature(flag))),
+        move |k, buf| {
             let v = queue_var_store(buf)?;
-            flag(&store).store(v != 0, Ordering::Relaxed);
+            k.set_feature(flag, v != 0);
             Ok(())
         },
     );
@@ -268,7 +122,7 @@ fn feature_attr(
 
 /// Populate a whole disk's `queue/` directory (`blk_register_queue`).
 fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
-    let t = tunables(entry.dev_id, &*entry.dev);
+    let knobs = &entry.knobs;
     let dev: Weak<dyn BlockDeviceSync> = Arc::downgrade(&entry.dev);
 
     // No elevator is attached to any NARF queue.
@@ -314,200 +168,127 @@ fn add_queue_attrs(queue: &Arc<Kobject>, entry: &RegisteredBlockDevice) {
     limit_attr(queue, "dax", &dev, |_| line(0));
 
     // max_sectors_kb: `queue_max_sectors_store` + `blk_validate_limits`.
-    // LINUX-GAP: the block layer splits requests at the device's own
-    // transfer limit (`QueueLimits::max_transfer_bytes`); a lower user cap
-    // is validated and reported but does not shrink NARF's requests.
-    {
-        let (show_dev, show_t) = (dev.clone(), t.clone());
-        let (store_dev, store_t) = (dev.clone(), t.clone());
-        kobject_add_writable_attr(
-            queue,
-            "max_sectors_kb",
-            move || {
-                let user = show_t.max_user_sectors.load(Ordering::Relaxed);
-                line(Limits::of(&show_dev).map_or(0, |l| l.max_sectors(user)) >> 1)
-            },
-            move |buf| {
-                let kb = queue_var_store(buf)?;
-                // `lim->max_user_sectors = max_sectors_kb << 1` into an
-                // unsigned int.
-                let user = kb.wrapping_shl(1);
-                if user != 0 && user < BLK_MIN_USER_SECTORS {
-                    return Err(FsError::InvalidData);
-                }
-                if store_dev.upgrade().is_none() {
-                    return Err(FsError::NoDevice);
-                }
-                store_t.max_user_sectors.store(user, Ordering::Relaxed);
-                Ok(())
-            },
-        );
-    }
+    // Reads and writes are split at it (`narf_block::knobs::split_rw`).
+    knob_attr(
+        queue,
+        "max_sectors_kb",
+        &dev,
+        knobs,
+        |k| line(k.max_sectors() >> 1),
+        |k, buf| {
+            k.set_max_sectors_kb(queue_var_store(buf)?)
+                .map_err(knob_err)
+        },
+    );
 
-    // discard_max_bytes: `queue_max_discard_sectors_store`.
-    // LINUX-GAP: `BlockDeviceSync::trim` ranges are not split at the user
-    // cap; the value is validated and reported only.
-    {
-        let (show_dev, show_t) = (dev.clone(), t.clone());
-        let (store_dev, store_t) = (dev.clone(), t.clone());
-        kobject_add_writable_attr(
-            queue,
-            "discard_max_bytes",
-            move || {
-                let user = show_t.max_user_discard_sectors.load(Ordering::Relaxed);
-                let hw = Limits::of(&show_dev).map_or(0, |l| l.max_hw_discard_sectors());
-                line(u64::from(hw.min(user)) << 9)
-            },
-            move |buf| {
-                let bytes = queue_var_store(buf)?;
-                let granularity = Limits::of(&store_dev)
-                    .ok_or(FsError::NoDevice)?
-                    .discard_granularity();
-                if bytes & granularity.wrapping_sub(1) != 0 {
-                    return Err(FsError::InvalidData);
-                }
-                store_t
-                    .max_user_discard_sectors
-                    .store(bytes >> 9, Ordering::Relaxed);
-                Ok(())
-            },
-        );
-    }
+    // discard_max_bytes: `queue_max_discard_sectors_store`. Discards are
+    // split at it on granule boundaries (`split_discard`); 0 turns them
+    // off.
+    knob_attr(
+        queue,
+        "discard_max_bytes",
+        &dev,
+        knobs,
+        |k| line(u64::from(k.max_discard_sectors()) << 9),
+        |k, buf| {
+            k.set_discard_max_bytes(queue_var_store(buf)?)
+                .map_err(knob_err)
+        },
+    );
 
-    // read_ahead_kb: `queue_ra_store` keeps whole 4 KiB pages.
-    // LINUX-GAP: NARF's page cache does no block-device read-ahead; the
-    // window is stored and reported only.
-    {
-        let (show_t, store_t) = (t.clone(), t.clone());
-        kobject_add_writable_attr(
-            queue,
-            "read_ahead_kb",
-            move || line(u64::from(show_t.ra_pages.load(Ordering::Relaxed)) << 2),
-            move |buf| {
-                let kb = queue_var_store(buf)?;
-                store_t.ra_pages.store(kb >> 2, Ordering::Relaxed);
-                Ok(())
-            },
-        );
-    }
+    // read_ahead_kb: `queue_ra_store` keeps whole 4 KiB pages; buffered
+    // reads of files on the disk size their read-ahead window from it.
+    knob_attr(
+        queue,
+        "read_ahead_kb",
+        &dev,
+        knobs,
+        |k| line(u64::from(k.ra_pages()) << 2),
+        |k, buf| {
+            k.set_read_ahead_kb(queue_var_store(buf)?);
+            Ok(())
+        },
+    );
 
-    // nr_requests: `queue_requests_store` with no elevator.
-    // LINUX-GAP: the driver's tag count is not resized; a smaller value
-    // is validated and reported only.
-    {
-        let (show_dev, show_t) = (dev.clone(), t.clone());
-        let (store_dev, store_t) = (dev.clone(), t.clone());
-        kobject_add_writable_attr(
-            queue,
-            "nr_requests",
-            move || {
-                let depth = Limits::of(&show_dev).map_or(0, |l| l.queue_depth());
-                match show_t.nr_requests.load(Ordering::Relaxed) {
-                    0 => line(depth),
-                    nr => line(nr),
-                }
-            },
-            move |buf| {
-                let mut nr = queue_var_store(buf)?;
-                let depth = Limits::of(&store_dev)
-                    .ok_or(FsError::NoDevice)?
-                    .queue_depth();
-                let current = match store_t.nr_requests.load(Ordering::Relaxed) {
-                    0 => depth,
-                    nr => nr,
-                };
-                if nr == current {
-                    return Ok(());
-                }
-                nr = nr.max(BLKDEV_MIN_RQ);
-                if nr > depth {
-                    return Err(FsError::InvalidData);
-                }
-                store_t.nr_requests.store(nr, Ordering::Relaxed);
-                Ok(())
-            },
-        );
-    }
+    // nr_requests: `queue_requests_store` with no elevator — the tags each
+    // hardware queue may have at the device; submitters beyond it wait.
+    knob_attr(
+        queue,
+        "nr_requests",
+        &dev,
+        knobs,
+        |k| line(k.nr_requests()),
+        |k, buf| k.set_nr_requests(queue_var_store(buf)?).map_err(knob_err),
+    );
 
-    // write_cache: `queue_wc_show` / `queue_wc_store`.
-    // LINUX-GAP: declaring the cache "write through" does not stop NARF
-    // from issuing flushes (the safe direction); it is reported only.
-    {
-        let (show_dev, show_t) = (dev.clone(), t.clone());
-        let store_t = t.clone();
-        kobject_add_writable_attr(
-            queue,
-            "write_cache",
-            move || {
-                let cache = Limits::of(&show_dev).is_some_and(|l| l.caps.volatile_cache);
-                if cache && !show_t.wc_disabled.load(Ordering::Relaxed) {
-                    "write back\n".to_string()
-                } else {
-                    "write through\n".to_string()
-                }
-            },
-            move |buf| {
-                let disable = if buf.starts_with(b"write back") {
-                    false
-                } else if buf.starts_with(b"write through") || buf.starts_with(b"none") {
-                    true
-                } else {
-                    return Err(FsError::InvalidData);
-                };
-                store_t.wc_disabled.store(disable, Ordering::Relaxed);
-                Ok(())
-            },
-        );
-    }
+    // write_cache: `queue_wc_show` / `queue_wc_store`. "write through"
+    // completes flushes at once and drops FUA.
+    knob_attr(
+        queue,
+        "write_cache",
+        &dev,
+        knobs,
+        |k| {
+            if k.write_cache() {
+                "write back\n".to_string()
+            } else {
+                "write through\n".to_string()
+            }
+        },
+        |k, buf| {
+            let disable = if buf.starts_with(b"write back") {
+                false
+            } else if buf.starts_with(b"write through") || buf.starts_with(b"none") {
+                true
+            } else {
+                return Err(FsError::InvalidData);
+            };
+            k.set_write_cache_disabled(disable);
+            Ok(())
+        },
+    );
 
-    // LINUX-GAP: no I/O scheduler or allocator consults rotational,
-    // and stable_writes has no page-cache consumer.
-    feature_attr(queue, "rotational", &t, |t| &t.rotational);
-    feature_attr(queue, "stable_writes", &t, |t| &t.stable_writes);
-    // LINUX-GAP: block completions never feed the entropy pool.
-    feature_attr(queue, "add_random", &t, |t| &t.add_random);
-    // LINUX-GAP: `stat` / `/proc/diskstats` accounting stays on.
-    feature_attr(queue, "iostats", &t, |t| &t.iostats);
+    // rotational: reported by the disk's topology to every consumer
+    // (btrfs `ssd` detection, the read-ahead default). add_random: I/O
+    // completions feed the entropy pool. iostats: `stat` and
+    // `/proc/diskstats` count new requests.
+    feature_attr(queue, "rotational", &dev, knobs, Feature::Rotational);
+    // LINUX-GAP: stable_writes has no page-cache consumer: NARF does not
+    // wait for writeback before letting a page under I/O be redirtied.
+    feature_attr(queue, "stable_writes", &dev, knobs, Feature::StableWrites);
+    feature_attr(queue, "add_random", &dev, knobs, Feature::AddRandom);
+    feature_attr(queue, "iostats", &dev, knobs, Feature::IoStats);
 
     // nomerges: `queue_nomerges_store` (2 = none, other non-zero = no
-    // extended merges). LINUX-GAP: NARF's block layer merges no requests.
-    {
-        let (show_t, store_t) = (t.clone(), t.clone());
-        kobject_add_writable_attr(
-            queue,
-            "nomerges",
-            move || line(show_t.nomerges.load(Ordering::Relaxed)),
-            move |buf| {
-                let v = queue_var_store(buf)?;
-                let flags = match v {
-                    0 => 0,
-                    2 => 2,
-                    _ => 1,
-                };
-                store_t.nomerges.store(flags, Ordering::Relaxed);
-                Ok(())
-            },
-        );
-    }
+    // extended merges, which only an elevator makes).
+    knob_attr(
+        queue,
+        "nomerges",
+        &dev,
+        knobs,
+        |k| line(k.nomerges()),
+        |k, buf| {
+            k.set_nomerges(queue_var_store(buf)?);
+            Ok(())
+        },
+    );
 
     // rq_affinity: `queue_rq_affinity_store`; values other than 0–2 are
-    // accepted and ignored. LINUX-GAP: completions run where the driver's
-    // interrupt lands.
-    {
-        let (show_t, store_t) = (t.clone(), t.clone());
-        kobject_add_writable_attr(
-            queue,
-            "rq_affinity",
-            move || line(show_t.rq_affinity.load(Ordering::Relaxed)),
-            move |buf| {
-                let v = queue_var_store(buf)?;
-                if v <= 2 {
-                    store_t.rq_affinity.store(v as u8, Ordering::Relaxed);
-                }
-                Ok(())
-            },
-        );
-    }
+    // accepted and ignored. LINUX-GAP: a NARF completion always finishes
+    // in the submitting task, on the CPU the executor runs it on — the
+    // `rq_affinity=1` behaviour; 0 (finish where the interrupt lands) and
+    // 2 (force the submitting CPU) would need executor wake placement.
+    knob_attr(
+        queue,
+        "rq_affinity",
+        &dev,
+        knobs,
+        |k| line(k.rq_affinity()),
+        |k, buf| {
+            k.set_rq_affinity(queue_var_store(buf)?);
+            Ok(())
+        },
+    );
 
     // io_poll: `queue_poll_show` / `queue_poll_store` — no NARF queue
     // offers polled completion (`BLK_FEAT_POLL`), so a write is EINVAL.
@@ -593,7 +374,7 @@ pub(super) fn add_disk_attrs(kobj: &Arc<Kobject>, entry: &RegisteredBlockDevice,
     let removable = dev.clone();
     kobject_add_attr(kobj, "removable", move || {
         line(u8::from(
-            Limits::of(&removable).is_some_and(|l| l.topo.removable),
+            limits_of(&removable).is_some_and(|l| l.topo.removable),
         ))
     });
     let queue = get_or_create_child(kobj, "queue");
@@ -730,6 +511,16 @@ fn smoke_sysfs_block_queue_limits_and_knobs() -> narf_kernel_test::TestResult {
         if store("read_ahead_kb", b"130\n").is_err() || read(&queue, "read_ahead_kb") != "128\n" {
             return Err("read_ahead_kb keeps whole pages");
         }
+        // The stores land in the knobs the block layer enforces and the
+        // read path sizes its window from.
+        store("max_sectors_kb", b"64\n").map_err(|_| "max_sectors_kb 64 refused")?;
+        let knobs = narf_block::knobs::knobs_of("smoke-topo0").ok_or("no knobs")?;
+        if knobs.max_sectors() != 128
+            || narf_block::knobs::ra_pages_of("smoke-topo0p1") != Some((32, 16))
+        {
+            return Err("queue stores must reach the block layer's knobs");
+        }
+        store("max_sectors_kb", b"0\n").map_err(|_| "max_sectors_kb 0 refused")?;
         if store("nr_requests", b"1\n").is_err()
             || store("nr_requests", b"8\n") != Err(FsError::InvalidData)
         {

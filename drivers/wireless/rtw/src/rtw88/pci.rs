@@ -268,6 +268,10 @@ impl Interface for Rtw88Device {
 
 #[async_trait::async_trait]
 impl WirelessNetIface for Rtw88Device {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn supports_handshake_offload(&self) -> bool {
         self.interface
             .as_ref()

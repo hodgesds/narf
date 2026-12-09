@@ -1649,6 +1649,105 @@ fn smoke_psci_negotiation_under_fake() -> TestResult {
 #[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
 kernel_test_in!("arch/psci", smoke_psci_negotiation_under_fake);
 
+/// Fake PSCI 1.1 + SMCCC 1.2 firmware: CPU_SUSPEND with the extended
+/// StateID format, ARCH_WORKAROUND_1 implemented, WORKAROUND_2 not
+/// required, WORKAROUND_3 unknown.
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn fake_smccc_trap(
+    _conduit: crate::aarch64::psci::Conduit,
+    fn_id: u32,
+    a1: u64,
+    _a2: u64,
+    _a3: u64,
+) -> [u64; 4] {
+    use crate::aarch64::psci;
+    let ret: i64 = match fn_id {
+        psci::PSCI_VERSION => 0x0001_0001,
+        psci::PSCI_FEATURES => match a1 as u32 {
+            psci::PSCI_CPU_SUSPEND_64 => 0b10,
+            psci::SMCCC_VERSION => 0,
+            _ => -1,
+        },
+        psci::SMCCC_VERSION => 0x0001_0002,
+        psci::SMCCC_ARCH_FEATURES => match a1 as u32 {
+            psci::SMCCC_ARCH_WORKAROUND_1 => 0,
+            psci::SMCCC_ARCH_WORKAROUND_2 => -2,
+            _ => -1,
+        },
+        _ => -1,
+    };
+    [ret as u64, 0, 0, 0]
+}
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn smoke_psci_smccc_and_power_state_format() -> TestResult {
+    use crate::aarch64::psci::{self, Conduit};
+    psci::set_fake_trap(Some(fake_smccc_trap));
+    psci::set_conduit(Conduit::Hvc);
+    let report = psci::init();
+    let result = if !report.cpu_suspend || !psci::has_ext_power_state() {
+        // A non-zero PSCI_FEATURES answer still means implemented.
+        TestResult::Fail("CPU_SUSPEND feature flags not recorded")
+    } else if !psci::power_state_is_valid(0x4000_0003)
+        || psci::power_state_is_valid(0x8000_0000)
+        || !psci::power_state_loses_context(0x4000_0003)
+        || psci::power_state_loses_context(0x0000_0003)
+    {
+        TestResult::Fail("extended power_state validation differs from psci.c")
+    } else if psci::smccc_version() != 0x0001_0002
+        || psci::smccc_arch_features(psci::SMCCC_ARCH_WORKAROUND_1) != 0
+        || psci::smccc_arch_features(psci::SMCCC_ARCH_WORKAROUND_2) != psci::SMCCC_RET_NOT_REQUIRED
+        || psci::smccc_arch_features(psci::SMCCC_ARCH_WORKAROUND_3) != psci::SMCCC_RET_NOT_SUPPORTED
+    {
+        TestResult::Fail("SMCCC discovery answers lost")
+    } else {
+        TestResult::Pass
+    };
+    // PSCI 1.0 firmware without SMCCC_VERSION: SMCCC 1.0, no arch call.
+    let legacy = if result == TestResult::Pass {
+        psci::set_fake_trap(Some(fake_psci_trap));
+        let _ = psci::init();
+        if psci::smccc_version() != psci::SMCCC_VERSION_1_0
+            || psci::smccc_arch_features(psci::SMCCC_ARCH_WORKAROUND_1)
+                != psci::SMCCC_RET_NOT_SUPPORTED
+            || psci::has_ext_power_state()
+            || !psci::power_state_is_valid(0x0101_0000)
+            || psci::power_state_is_valid(0x4000_0000)
+        {
+            TestResult::Fail("SMCCC 1.0 firmware was asked an arch call or kept the ext format")
+        } else {
+            TestResult::Pass
+        }
+    } else {
+        result
+    };
+    restore_live_psci();
+    legacy
+}
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+kernel_test_in!("arch/psci", smoke_psci_smccc_and_power_state_format);
+
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+fn smoke_cpu_facts_record_current() -> TestResult {
+    use crate::aarch64::cpu_facts;
+    let cpu = crate::aarch64::cpu::current_cpu() as usize;
+    let before = cpu_facts::facts(cpu);
+    let facts = cpu_facts::record_current();
+    let result = if cpu_facts::facts(cpu) != Some(facts) {
+        TestResult::Fail("record_current did not publish under the running CPU")
+    } else if facts.midr == 0 || facts.ctype(1) == 0 {
+        TestResult::Fail("MIDR or CLIDR L1 read as zero")
+    } else if facts.ctype(0) != 0 || facts.ctype(8) != 0 {
+        TestResult::Fail("CLIDR level outside 1..=7 decoded")
+    } else {
+        TestResult::Pass
+    };
+    cpu_facts::__set_for_test(cpu, before.or(Some(facts)));
+    result
+}
+#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+kernel_test_in!("arch/cpu_facts", smoke_cpu_facts_record_current);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_mce_supported_and_snapshot() -> TestResult {
     use crate::x86_64::mce;
@@ -2238,13 +2337,24 @@ kernel_test_in!("arch/waitpkg", smoke_waitpkg_supported_path);
 fn smoke_smca_supported_path() -> TestResult {
     use crate::x86_64::smca;
     let _ = smca::supported();
-    // Decode helper is data-only; verify it compiles + runs.
-    //   bits[15:0]  = 0x0042 = instance_id
-    //   bits[31:16] = 0xBEEF = hardware_id
-    //   bits[47:44] = 0x7    = mca_type → bits[47:32] = 0x7000
-    let info = smca::SmcaBankInfo::decode(0x0000_7000_BEEF_0042);
-    if info.instance_id != 0x0042 || info.hardware_id != 0xBEEF || info.mca_type != 0x07 {
+    // `MCA_IPID`: InstanceId [31:0], HardwareID [43:32], McaType [63:48].
+    // A UMC bank (HWID 0x96, McaType 0) with instance 0x0015_0000.
+    let info = smca::SmcaBankInfo::decode(0x0000_0096_0015_0000);
+    if info.instance_id != 0x0015_0000 || info.hardware_id != 0x96 || info.mca_type != 0 {
         return TestResult::Fail("SmcaBankInfo decode misaligned");
+    }
+    if !smca::BankType::of(&info).is_umc() {
+        return TestResult::Fail("HWID 0x96 / McaType 0 is not a UMC bank");
+    }
+    let v2 = smca::SmcaBankInfo::decode(0x0001_0096_0000_0000);
+    if smca::BankType::of(&v2) != smca::BankType::UmcV2 {
+        return TestResult::Fail("McaType 1 of HWID 0x96 is not UMC_V2");
+    }
+    // `MSR_AMD64_SMCA_MCx_IPID(3)` = 0xc0002005 + 0x30.
+    if smca::bank_reg(3, smca::REG_IPID) != 0xC000_2035
+        || smca::bank_reg(0, smca::REG_DESTAT) != 0xC000_2008
+    {
+        return TestResult::Fail("SMCA register offsets differ from Linux");
     }
     TestResult::Pass
 }

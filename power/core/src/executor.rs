@@ -56,6 +56,13 @@ pub enum IdleEntry {
     /// Registered kernel callback; must accept and return with IRQs masked and
     /// preserve the pending-interrupt wake condition. Registration is cap-gated.
     Callback(fn()),
+    /// PSCI `CPU_SUSPEND` with a firmware-described retention `power_state`
+    /// (Linux `psci_cpu_suspend_enter` without context loss): the call
+    /// returns after the wake, like WFI. Power-down states are never
+    /// registered.
+    PsciSuspend {
+        power_state: u32,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -72,12 +79,19 @@ const POLL: IdleState = IdleState {
     target_residency_us: 0,
     entry: IdleEntry::Poll,
 };
+/// The architectural halt: HLT, or WFI with Linux `cpuidle-psci`'s state 0
+/// figures (exit latency 1, target residency 1) on aarch64.
 const HALT: IdleState = IdleState {
     id: 1,
     exit_latency_us: 1,
-    target_residency_us: 2,
+    target_residency_us: if cfg!(target_arch = "aarch64") { 1 } else { 2 },
     entry: IdleEntry::Halt,
 };
+
+/// The first table position a cpuidle driver exposes: POLL is Linux's
+/// state 0 on x86 (`cpuidle_poll_state_init`); arm64 has no polling state
+/// and WFI is state 0, so NARF's POLL there is internal only.
+pub const FIRST_DRIVER_STATE: usize = if cfg!(target_arch = "aarch64") { 1 } else { 0 };
 
 /// Selected and revalidated before the executor's final wake check. The value
 /// owns no locks or borrowed registry data across hardware idle entry.
@@ -194,7 +208,7 @@ impl CpuIdle {
         let state = self.states[index];
         let target_ns = u64::from(state.target_residency_us) * 1_000;
         let delay_ns = u64::from(state.exit_latency_us) * 1_000;
-        let above = ns < target_ns && (0..index).any(|i| self.enabled(i));
+        let above = ns < target_ns && (FIRST_DRIVER_STATE..index).any(|i| self.enabled(i));
         let below = ns >= target_ns
             && ns > delay_ns
             && (index + 1..self.len)
@@ -407,7 +421,41 @@ fn refresh_states(cpu: usize) {
             }
         }
     }
-    states[..len].sort_unstable_by_key(|s| (s.target_residency_us, s.exit_latency_us, s.id));
+    // cpuidle-psci: this CPU's DT retention states after WFI, keyed by its
+    // packed MPIDR affinity.
+    #[cfg(target_arch = "aarch64")]
+    {
+        let aff = narf_arch::aarch64::cpu::mpidr_aff();
+        let firmware = FIRMWARE
+            .lock()
+            .iter()
+            .find(|entry| entry.apic_id == aff)
+            .copied();
+        if let Some(firmware) = firmware {
+            for state in &firmware.states[..firmware.len] {
+                if len == MAX_IDLE_STATES {
+                    break;
+                }
+                let IdleEntry::PsciSuspend { power_state } = state.entry else {
+                    continue;
+                };
+                if state.id <= 1
+                    || !narf_arch::aarch64::psci::power_state_is_valid(power_state)
+                    || narf_arch::aarch64::psci::power_state_loses_context(power_state)
+                    || states[..len].iter().any(|s| s.id == state.id)
+                {
+                    continue;
+                }
+                states[len] = *state;
+                len += 1;
+            }
+        }
+    }
+    // WFI stays at position 1 on aarch64 (Linux's state 0); elsewhere the
+    // whole table sorts, POLL (all zeros) first.
+    let sort_from = if cfg!(target_arch = "aarch64") { 2 } else { 0 };
+    states[sort_from..len]
+        .sort_unstable_by_key(|s| (s.target_residency_us, s.exit_latency_us, s.id));
     let mut current = CPUS[cpu].0.lock();
     // Accounting and a user disable follow the state (by id) into the
     // new table; a state that left the table takes its counters with it.
@@ -486,17 +534,31 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
             state.disabled,
         )
     };
+    let deadline_us = hints.next_deadline_cycles.map_or(u64::MAX, |deadline| {
+        narf_time::cycles_to_ns(deadline.saturating_sub(hints.now_cycles)) / 1_000
+    });
+    // arm64 has no polling state: NARF's internal POLL is offered there only
+    // when the latency limit rules out WFI, so a governor never polls where
+    // Linux would wait in state 0.
+    let hidden = if cfg!(target_arch = "aarch64")
+        && len > FIRST_DRIVER_STATE
+        && latency.min(deadline_us) >= u64::from(states[FIRST_DRIVER_STATE].exit_latency_us)
+    {
+        disabled | ((1u16 << FIRST_DRIVER_STATE) - 1)
+    } else {
+        disabled
+    };
     // A user-disabled state is never offered (Linux governors skip
     // `cpuidle_state_usage.disable`). `slot` maps an offered position back
     // to the table's.
-    let (offered, offered_len, slot) = if disabled == 0 {
+    let (offered, offered_len, slot) = if hidden == 0 {
         (states, len, IDENTITY_SLOTS)
     } else {
         let mut offered = states;
         let mut slot = IDENTITY_SLOTS;
         let mut n = 0;
         for (i, state) in states[..len].iter().enumerate() {
-            if disabled & (1 << i) == 0 {
+            if hidden & (1 << i) == 0 {
                 offered[n] = *state;
                 slot[n] = i as u8;
                 n += 1;
@@ -504,9 +566,6 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
         }
         (offered, n, slot)
     };
-    let deadline_us = hints.next_deadline_cycles.map_or(u64::MAX, |deadline| {
-        narf_time::cycles_to_ns(deadline.saturating_sub(hints.now_cycles)) / 1_000
-    });
     let predicted = if history.entries == 0 {
         deadline_us
     } else {
@@ -538,10 +597,15 @@ pub fn prepare_idle(hints: IdleHints) -> IdlePlan {
     };
     // An inaccurate short-idle prediction must not trap the CPU in an
     // unbounded polling loop. C1 remains a fallback if the latency limit
-    // fits; POLL is the last resort even when disabled, as Linux's state 0.
+    // fits; the last resort is Linux's state 0 even when disabled: POLL,
+    // or WFI on aarch64.
+    let last_resort = (
+        states[FIRST_DRIVER_STATE.min(len.saturating_sub(1))],
+        FIRST_DRIVER_STATE.min(len.saturating_sub(1)) as u8,
+    );
     let (chosen, index) = pick(decision.state.0)
         .or_else(|| pick(1))
-        .map_or((POLL, 0), |k| (offered[k], slot[k]));
+        .map_or(last_resort, |k| (offered[k], slot[k]));
     IdlePlan {
         state: chosen,
         index,
@@ -598,6 +662,29 @@ pub unsafe fn enter_idle(plan: IdlePlan, wake: &AtomicU32, armed: u32) -> bool {
         IdleEntry::Callback(entry) => {
             entry();
             true
+        }
+        #[cfg(target_arch = "aarch64")]
+        IdleEntry::PsciSuspend { power_state } => {
+            let _ = (wake, armed);
+            // Linux `psci_cpu_suspend_enter` for a retention state: no
+            // entry point, the call returns once a wake event arrives (a
+            // pending interrupt wakes the core with IRQs masked, as WFI).
+            if narf_arch::aarch64::psci::cpu_suspend(power_state, 0, 0) == 0 {
+                return true;
+            }
+            // cpuidle_enter_state: a failed entry counts as `rejected` and
+            // not as usage. Wait in WFI so a firmware refusal cannot spin.
+            {
+                let mut current = CPUS[plan.cpu].0.lock();
+                let index = usize::from(plan.index);
+                if current.generation == plan.generation && index < current.len {
+                    let counters = &mut current.counters[index];
+                    counters.rejected = counters.rejected.wrapping_add(1);
+                }
+            }
+            // SAFETY: the caller owns the wake handshake and IRQ state.
+            unsafe { narf_arch::idle_halt_then_disable() };
+            false
         }
         #[cfg(target_arch = "x86_64")]
         entry => {

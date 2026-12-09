@@ -715,6 +715,8 @@ pub(crate) mod amdgpu_apu_hdmi;
 #[cfg(feature = "amdgpu")]
 pub(crate) mod amdgpu_apu_hdmi_takeover;
 #[cfg(feature = "amdgpu")]
+pub(crate) mod amdgpu_dm_i2c;
+#[cfg(feature = "amdgpu")]
 pub mod amdgpu_dp_bridge;
 #[cfg(feature = "amdgpu")]
 pub mod amdgpu_nbio_v7_2;
@@ -834,11 +836,15 @@ pub mod dp_mst;
 pub mod dp_mst_mgr;
 pub mod dp_pcon;
 pub mod drm;
+pub mod drm_connector_sysfs;
 pub mod drm_debugfs;
 pub mod drm_devfs_bridge;
 pub mod drm_dsc;
 pub mod drm_fb_hook;
+pub mod drm_file;
+pub mod drm_i2c;
 pub mod drm_ioctl_bridge;
+pub mod drm_kms_debugfs;
 #[cfg(feature = "amdgpu")]
 pub mod drm_native_planes;
 pub mod drm_registry;
@@ -952,6 +958,8 @@ pub(crate) mod intel_gpu_ggtt_ranges;
 pub mod intel_gpu_ggtt_tlb;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_gmbus;
+#[cfg(feature = "intel")]
+pub(crate) mod intel_gpu_gmbus_i2c;
 #[cfg(feature = "intel")]
 pub mod intel_gpu_gt;
 #[cfg(feature = "intel")]

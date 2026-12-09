@@ -54,26 +54,44 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "aarch64")]
+mod arch_topology;
+pub mod attr_mode;
 pub mod attr_wait;
+pub mod bin_ops;
 pub mod block_host;
 mod block_queue;
 #[cfg(target_arch = "x86_64")]
 mod cacheinfo;
+#[cfg(target_arch = "aarch64")]
+mod cacheinfo_arm64;
 mod clocksource;
+#[cfg(target_arch = "aarch64")]
+mod cpu_arm64;
+mod edac;
 mod firmware;
 pub mod firmware_acpi;
+pub mod firmware_attributes;
 mod firmware_dt;
 mod firmware_efi;
 #[cfg(target_arch = "x86_64")]
 mod firmware_memmap;
+mod hugetlb;
 pub(crate) mod kernel_irq;
+mod ksm;
 mod ksysfs;
+#[cfg(target_arch = "x86_64")]
+mod machinecheck;
 mod module_kobj;
+mod pci_bus;
+pub mod pci_dev;
 mod pci_hooks;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
 #[cfg(target_arch = "x86_64")]
 mod vulnerabilities;
+#[cfg(target_arch = "aarch64")]
+mod vulnerabilities_arm64;
 pub use ksysfs::install_fscaps_hook;
 pub use module_kobj::{
     __forget_builtin_module_for_test, add_builtin_param, add_builtin_param_rw, find_module_kobject,
@@ -939,6 +957,8 @@ pub(crate) fn uevent_action_from_write(data: &[u8]) -> UeventAction {
     match verb {
         "add" => UeventAction::Add,
         "remove" => UeventAction::Remove,
+        "bind" => UeventAction::Bind,
+        "unbind" => UeventAction::Unbind,
         _ => UeventAction::Change,
     }
 }
@@ -1038,10 +1058,13 @@ fn kobject_emit_uevent_extra(
         .iter()
         .map(|(k, v)| (String::from(*k), String::from(*v)))
         .collect();
+    // `zap_modalias_env`: KOBJ_UNBIND carries no MODALIAS.
+    let zap = |k: &str| action == UeventAction::Unbind && k == "MODALIAS";
+    extras.retain(|(k, _)| !zap(k));
     if let Some(text) = kobj.attr_show("uevent") {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                if !matches!(k, "ACTION" | "DEVPATH" | "SUBSYSTEM" | "SEQNUM") {
+                if !matches!(k, "ACTION" | "DEVPATH" | "SUBSYSTEM" | "SEQNUM") && !zap(k) {
                     extras.push((k.to_string(), v.to_string()));
                 }
             }
@@ -1467,8 +1490,6 @@ pub fn refresh_block_devices() {
         let holders = get_or_create_child(&backing_node, "holders");
         holders.add_symlink(name, block_host::rel_link(&holders.path(), &mapped.path()));
     }
-    let live: Vec<_> = current.values().map(|projection| projection.id).collect();
-    block_queue::prune(&live);
     *published = current;
     populate_device_mapper_control(&root);
 }
@@ -1661,75 +1682,69 @@ fn pci_config_dword(cfg_phys: narf_memory::PhysAddr, offset: usize) -> Option<u3
     Some(u32::from_le_bytes(buf))
 }
 
-/// Linux `resource` flag bits (`include/linux/ioport.h`) as `pciutils`
-/// understands them.
+/// Linux `resource` flag bits (`include/linux/ioport.h`).
 const PCI_RESOURCE_IO: u64 = 0x100; // IORESOURCE_IO
 const PCI_RESOURCE_MEM: u64 = 0x200; // IORESOURCE_MEM
 const PCI_RESOURCE_PREFETCH: u64 = 0x2000; // IORESOURCE_PREFETCH
+const PCI_RESOURCE_READONLY: u64 = 0x4000; // IORESOURCE_READONLY
+const PCI_RESOURCE_SIZEALIGN: u64 = 0x40000; // IORESOURCE_SIZEALIGN
 const PCI_RESOURCE_MEM_64: u64 = 0x100000; // IORESOURCE_MEM_64
-/// Linux ROM-resource flags (`pci_read_bases`): MEM | PREFETCH |
-/// READONLY (0x4000) | CACHEABLE (0x8000).
-const PCI_RESOURCE_ROM_FLAGS: u64 = 0xE200;
-/// ROM BAR address mask (`PCI_ROM_ADDRESS_MASK`): bits 11..31.
-const PCI_ROM_ADDRESS_MASK: u32 = 0xFFFF_F800;
+/// `IORESOURCE_ROM_ENABLE`: the ROM decoder was on at enumeration.
+const PCI_RESOURCE_ROM_ENABLE: u64 = 0x1;
 
-/// Size an expansion ROM the way Linux's `pci_read_bases` does: the ROM
-/// BAR's enable bit must already be set (firmware or a driver turned
-/// decoding on); the mask probe writes all-ones, reads the size mask,
-/// and restores the original value, verifying the restore. Returns
-/// `(start, size)`; any failure (unmapped window, disabled ROM, mask 0,
-/// restore mismatch) means "no ROM" and yields `(0, 0)` — the `resource`
-/// line is then all zeros, exactly what Linux prints for a disabled or
-/// absent ROM.
-fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
-    let Some(original) = pci_config_dword(cfg_phys, 0x30) else {
-        return (0, 0);
-    };
-    if original & 1 == 0 {
-        return (0, 0);
+/// `decode_bar` (`drivers/pci/probe.c`) plus the `IORESOURCE_SIZEALIGN`
+/// `__pci_read_base` adds: the BAR's low type bits, the resource type,
+/// and prefetch / 64-bit for a memory BAR. `pciutils` takes the BAR type
+/// (I/O, 32- / 64-bit, prefetchable) from the low four bits.
+fn pci_bar_flags(raw: u32) -> u64 {
+    if raw & 1 != 0 {
+        return u64::from(raw & 0x3) | PCI_RESOURCE_IO | PCI_RESOURCE_SIZEALIGN;
     }
-    let start = (original & PCI_ROM_ADDRESS_MASK) as u64;
-    // SAFETY: 0x30 is 4-byte aligned inside the ECAM window owned by
-    // `narf_bus`; the probe runs only at first populate (see
-    // `pci_resource_body`), when no driver owns this device's config
-    // window yet — the same exclusivity `narf_bus::read_bar` requires.
-    // Fencing mirrors `pci_config_read` exactly.
-    let Some(base) = narf_bus::ecam::ptr_for(cfg_phys, 0x30) else {
-        return (0, 0);
-    };
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    // SAFETY: `base` is the 4-byte-aligned ROM BAR dword inside this
-    // device's ECAM window (see the `ptr_for` guard above); the probe
-    // writes all-ones, reads the size mask, and restores `original`
-    // before returning, and it runs only at first populate, when no
-    // driver owns this config window yet.
-    let (mask, restored) = unsafe {
-        core::ptr::write_volatile(base as *mut u32, u32::MAX);
-        let mask = core::ptr::read_volatile(base as *const u32);
-        core::ptr::write_volatile(base as *mut u32, original);
-        let restored = core::ptr::read_volatile(base as *const u32);
-        (mask, restored)
-    };
-    core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    if restored != original {
-        return (0, 0);
+    let mut flags = u64::from(raw & 0xf) | PCI_RESOURCE_MEM | PCI_RESOURCE_SIZEALIGN;
+    if raw & 0x8 != 0 {
+        flags |= PCI_RESOURCE_PREFETCH;
     }
-    let masked = mask & PCI_ROM_ADDRESS_MASK;
-    if masked == 0 {
-        return (0, 0);
+    if raw & 0x6 == 0x4 {
+        flags |= PCI_RESOURCE_MEM_64;
     }
-    (start, (!masked as u64).wrapping_add(1))
+    flags
 }
 
-/// Linux `resource` file: seven `start end flags` lines — six BARs plus
-/// the expansion ROM (`drivers/pci/pci-sysfs.c: resource_show`).
+/// The standard BARs and the ROM BAR register a header type has
+/// (`pci_setup_device`): six and 0x30 for a type-0 header, two and 0x38
+/// (`PCI_ROM_ADDRESS1`) for a type-1 bridge, one and no ROM for CardBus.
+/// Registers past those BARs are bus numbers and bridge windows, never
+/// BARs, so nothing may size them.
+fn pci_header_bars(cfg_phys: narf_memory::PhysAddr) -> Option<(u8, Option<usize>)> {
+    let mut header = [0u8; 1];
+    if pci_config_read(cfg_phys, 0x0E, &mut header) != 1 {
+        return None;
+    }
+    match header[0] & 0x7f {
+        0 => Some((6, Some(0x30))),
+        1 => Some((2, Some(0x38))),
+        2 => Some((1, None)),
+        _ => None,
+    }
+}
+
+/// Linux `resource` file: seven `0x%016llx 0x%016llx 0x%016llx` lines
+/// (start, end, flags) — the six standard BAR slots plus the expansion
+/// ROM (`drivers/pci/pci-sysfs.c: resource_show`).
 ///
 /// BARs are sized once, at first populate, with the in-tree sizing ritual
-/// (`narf_bus::read_bar`: decode disable, mask probe, restore, verify).
+/// (`narf_bus::read_bar`: decode disable, mask probe, restore, verify),
+/// and only the BARs the header type has: a bridge has two, CardBus one.
+/// A function a driver already owns at its first populate (a VMD child,
+/// appended and bound inside the VMD probe) is never sized here: its
+/// lines come from the sizing its driver's probe did
+/// (`narf_bus::pci_resources::sized_bar`). The ROM line is the
+/// enumeration-time record (`narf_bus::pci_rom::rom_resource`).
 /// A slot whose BAR is unimplemented, unprogrammed, or unsizable prints
 /// as all zeros, exactly as Linux prints an unassigned BAR. A 64-bit
 /// BAR's high half is not a separate resource: `read_bar` reports it
-/// `OutOfRange`, so its line is zeros.
+/// `OutOfRange`, so its line is zeros. Flags are Linux's resource flags
+/// ([`pci_bar_flags`]).
 ///
 /// Sizing runs only when at least one BAR or ROM dword is nonzero: an
 /// unmapped config window (the kernel-test fixture's `cfg_phys = 0`)
@@ -1739,75 +1754,75 @@ fn pci_rom_bar_size(cfg_phys: narf_memory::PhysAddr) -> (u64, u64) {
 /// whose BARs firmware left at zero is genuinely unprogrammed, so zeros
 /// are the honest answer there too.
 fn pci_resource_body(device: &narf_bus::BusDevice) -> String {
-    const ZERO_LINE: &str = "0x0000000000000000 0x0000000000000000 0x00000000\n";
+    const ZERO_LINE: &str = "0x0000000000000000 0x0000000000000000 0x0000000000000000\n";
     let narf_bus::BusKind::Pcie { cfg_phys, .. } = device.kind else {
         return ZERO_LINE.repeat(7);
     };
+    let Some((nbars, rom_reg)) = pci_header_bars(cfg_phys) else {
+        return ZERO_LINE.repeat(7);
+    };
     // Raw BAR dwords + ROM BAR through the safe config path.
-    let mut raw = [0u32; 7];
-    for (i, slot) in raw.iter_mut().enumerate() {
-        let offset = if i < 6 { 0x10 + 4 * i } else { 0x30 };
-        *slot = pci_config_dword(cfg_phys, offset).unwrap_or(0);
+    let mut raw = [0u32; 6];
+    for (i, slot) in raw.iter_mut().enumerate().take(usize::from(nbars)) {
+        *slot = pci_config_dword(cfg_phys, 0x10 + 4 * i).unwrap_or(0);
     }
-    if raw.iter().all(|&v| v == 0) {
+    let rom_raw = rom_reg.map_or(0, |reg| pci_config_dword(cfg_phys, reg).unwrap_or(0));
+    if raw.iter().all(|&v| v == 0) && rom_raw == 0 {
         return ZERO_LINE.repeat(7);
     }
+    let bound = narf_bus::pci_driver_core::bound_driver(device.addr).is_some();
     let mut out = String::new();
     for idx in 0..narf_bus::NUM_BARS {
-        // SAFETY: `read_bar` requires exclusive ownership of the
-        // device's config window with all BAR users quiesced. This runs
-        // only at first populate (guarded by `has_attr("resource")` in
-        // `populate_pci_devices`): at early populate no driver owns any
-        // BAR yet, and a late first-populate happens inside the bring-up
-        // sequence after `probe_all`, before the device is handed to any
-        // I/O path — the same window every driver probe already takes.
-        // A sizing failure leaves the slot as zeros, never a guess.
-        let (start, end, flags) = match unsafe { narf_bus::read_bar(device, idx) } {
-            Ok(bar) => {
-                let phys = bar.phys.raw();
-                let size = bar.size;
-                if size == 0 || phys == 0 {
-                    (0, 0, 0)
-                } else {
-                    let flags = match bar.kind {
-                        narf_bus::BarKind::Io => PCI_RESOURCE_IO,
-                        narf_bus::BarKind::Mmio32 { prefetchable } => {
-                            PCI_RESOURCE_MEM
-                                | if prefetchable {
-                                    PCI_RESOURCE_PREFETCH
-                                } else {
-                                    0
-                                }
-                        }
-                        narf_bus::BarKind::Mmio64 { prefetchable } => {
-                            PCI_RESOURCE_MEM
-                                | PCI_RESOURCE_MEM_64
-                                | if prefetchable {
-                                    PCI_RESOURCE_PREFETCH
-                                } else {
-                                    0
-                                }
-                        }
-                    };
-                    (phys, phys.wrapping_add(size.wrapping_sub(1)), flags)
-                }
-            }
-            // Unimplemented / out-of-range (64-bit high half) / unsizable:
-            // Linux prints an unassigned BAR.
-            Err(_) => (0, 0, 0),
+        if idx >= nbars {
+            out.push_str(ZERO_LINE);
+            continue;
+        }
+        let sized = if bound {
+            // LINUX-GAP: a BAR the bound driver never sized prints as
+            // unassigned; sizing it now would disturb live decoding.
+            narf_bus::pci_resources::sized_bar(device.addr, idx)
+        } else {
+            // SAFETY: `read_bar` requires exclusive ownership of the
+            // device's config window with all BAR users quiesced. This
+            // runs only at first populate (guarded by
+            // `has_attr("resource")` in `populate_pci_devices`) of a
+            // function no driver owns: boot populates every function
+            // before `Stage::Device` probing, and a function a rescan adds
+            // is populated before `device_attach` (`pci_remove`). A sizing
+            // failure leaves the slot as zeros, never a guess.
+            // `idx < nbars` keeps the probe on BAR registers only.
+            unsafe { narf_bus::read_bar(device, idx) }
+                .ok()
+                .map(|bar| (bar.phys.raw(), bar.size))
         };
-        out.push_str(&format!("0x{start:016x} 0x{end:016x} 0x{flags:08x}\n"));
+        // Unimplemented / out-of-range (64-bit high half) / unsizable /
+        // unprogrammed: Linux prints an unassigned BAR.
+        let (start, end, flags) = match sized {
+            Some((phys, size)) if size != 0 && phys != 0 => (
+                phys,
+                phys.wrapping_add(size.wrapping_sub(1)),
+                pci_bar_flags(raw[usize::from(idx)]),
+            ),
+            _ => (0, 0, 0),
+        };
+        out.push_str(&format!("0x{start:016x} 0x{end:016x} 0x{flags:016x}\n"));
     }
-    // Expansion ROM (line 7).
-    let (rom_start, rom_size) = pci_rom_bar_size(cfg_phys);
-    if rom_size == 0 || rom_start == 0 {
-        out.push_str(ZERO_LINE);
-    } else {
-        out.push_str(&format!(
-            "0x{rom_start:016x} 0x{:016x} 0x{:08x}\n",
-            rom_start.wrapping_add(rom_size.wrapping_sub(1)),
-            PCI_RESOURCE_ROM_FLAGS,
-        ));
+    // Expansion ROM (line 7): `pci_read_bases` sets MEM | PREFETCH |
+    // READONLY | SIZEALIGN, plus ROM_ENABLE for a decoder left on.
+    match narf_bus::pci_rom::rom_resource(device) {
+        Some((start, size, enabled)) if start != 0 => {
+            let enable = if enabled { PCI_RESOURCE_ROM_ENABLE } else { 0 };
+            out.push_str(&format!(
+                "0x{start:016x} 0x{:016x} 0x{:016x}\n",
+                start.wrapping_add(size - 1),
+                PCI_RESOURCE_MEM
+                    | PCI_RESOURCE_PREFETCH
+                    | PCI_RESOURCE_READONLY
+                    | PCI_RESOURCE_SIZEALIGN
+                    | enable,
+            ));
+        }
+        _ => out.push_str(ZERO_LINE),
     }
     out
 }
@@ -1842,10 +1857,16 @@ fn pci_irq_line(device: &narf_bus::BusDevice) -> u8 {
 /// early sysfs population runs before `Stage::Device` probing binds
 /// anything, so a populate-time call alone would see an empty snapshot.
 ///
-/// A binding removed after publication (`driver_match::detach`) leaves
-/// its links behind until the next populate: stale-link removal on
-/// detach is a follow-up, not part of this change.
+/// A binding removed after publication (`driver_match::detach`) loses its
+/// links through the bus events `sysfs::pci_bus` follows.
 pub fn publish_pci_driver_bindings() {
+    // Bindings reported since the last apply (boot `probe_all`) land here
+    // at the latest: the Late initcall is a fixed point outside any probe.
+    pci_bus::apply_pending();
+    publish_bindings();
+}
+
+fn publish_bindings() {
     let root = get_root();
     let bus = get_or_create_child(&root, "bus");
     let pci_bus = get_or_create_child(&bus, "pci");
@@ -2061,12 +2082,24 @@ fn wakeup_class_change(device: &narf_bus::BusDevice, id: u32, add: bool) {
 /// extend these exact kobjects with their class-specific children; they must
 /// not create synthetic PCI identities or config data.
 pub fn populate_pci_devices() {
-    narf_bus::wakeup::set_sysfs_hook(pci_wakeup_sysfs_change);
-    // wakeup_sources_sysfs_init: the class, and the sources attached so far.
-    let _ = class_register("wakeup");
-    narf_bus::wakeup::set_class_hook(wakeup_class_change);
-    for (device, id) in narf_bus::wakeup::wakeup_sources() {
-        wakeup_class_change(&device, id, true);
+    populate_pci(None);
+}
+
+/// `device_add` for one function the bus added after boot: its kobject,
+/// attributes and bus link only; no other function is touched.
+pub(crate) fn populate_pci_function(addr: narf_bus::BusAddr) {
+    populate_pci(Some(addr));
+}
+
+fn populate_pci(only: Option<narf_bus::BusAddr>) {
+    if only.is_none() {
+        narf_bus::wakeup::set_sysfs_hook(pci_wakeup_sysfs_change);
+        // wakeup_sources_sysfs_init: the class, and the sources attached so far.
+        let _ = class_register("wakeup");
+        narf_bus::wakeup::set_class_hook(wakeup_class_change);
+        for (device, id) in narf_bus::wakeup::wakeup_sources() {
+            wakeup_class_change(&device, id, true);
+        }
     }
     let root = get_root();
     let devices = get_or_create_child(&root, "devices");
@@ -2078,6 +2111,9 @@ pub fn populate_pci_devices() {
         let narf_bus::BusKind::Pcie { addr, cfg_phys } = device.kind else {
             continue;
         };
+        if only.is_some_and(|a| a != device.addr) {
+            continue;
+        }
 
         let host_name = pci_host_name(addr);
         let slot_name = pci_slot_name(addr);
@@ -2117,6 +2153,7 @@ pub fn populate_pci_devices() {
             pm_wakeup_attr_group(&pci_device, device, true);
         }
         pci_hooks::run(&pci_device, device);
+        pci_dev::populate(&pci_device, device);
 
         kobject_add_bin_attr(
             &pci_device,
@@ -2128,7 +2165,10 @@ pub fn populate_pci_devices() {
             format!("../../../devices/{host_name}/{}", pci_slot_name(addr)),
         );
     }
-    publish_pci_driver_bindings();
+    if only.is_none() {
+        publish_bindings();
+        pci_bus::populate();
+    }
 }
 
 /// Queue an ADD uevent for every canonical block-device node.
@@ -3384,6 +3424,8 @@ pub fn populate_kernel_dir() {
 
     let mm = get_or_create_child(&kernel, "mm");
     populate_thp_dir(&mm);
+    hugetlb::populate(&mm);
+    ksm::populate(&mm);
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────
@@ -3783,6 +3825,7 @@ pub fn populate_numa_nodes() {
 fn populate_numa_node(node_dir: &Arc<Kobject>, node: u32) -> Arc<Kobject> {
     let name = format!("node{}", node);
     let kobj = get_or_create_child(node_dir, &name);
+    hugetlb::populate_node(&kobj, node);
 
     kobject_add_attr(&kobj, "distance", move || {
         let online = narf_memory::online_node_mask();
@@ -4078,6 +4121,8 @@ fn cpu_locations(_: u32) -> Option<Vec<CpuLocation>> {
 /// masks. Extended x86 topology and the MADT logical CPU map distinguish
 /// sockets and SMT siblings, including sparse APIC IDs on hybrid CPUs.
 pub fn populate_cpu_devices() {
+    #[cfg(target_arch = "x86_64")]
+    machinecheck::populate();
     let n = smp::cpu_count().clamp(1, u64::BITS);
     let root = get_root();
     match cpu_locations(n) {
@@ -4089,6 +4134,8 @@ pub fn populate_cpu_devices() {
             populate_cpu_devices_with(&root, &flat_cpu_locations(n), smp::online_bitmap);
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    cpu_arm64::record_online(n);
 }
 
 fn flat_cpu_locations(n: u32) -> Vec<CpuLocation> {
@@ -4148,6 +4195,8 @@ fn populate_cpu_devices_with(
     vulnerabilities::populate(&cpu_dir, online_mask);
     #[cfg(target_arch = "x86_64")]
     speculation_control::populate(&cpu_dir, online_mask);
+    #[cfg(target_arch = "aarch64")]
+    cpu_arm64::populate(&cpu_dir, n, online_mask);
 
     // ── /sys/devices/system/cpu/cpu<N>/ ──────────────────────────────
     for cpu in 0..n {
@@ -5336,7 +5385,8 @@ pub fn populate_rtc_class() {
     let rtc0 = class_device_register(class_rtc, "rtc0");
 
     // Static identity. util-linux keys `/dev/rtc0` off this class dir.
-    kobject_add_attr(&rtc0, "name", || "rtc0\n".into());
+    // `name`, `max_user_freq` and `wakealarm` come from the RTC class core.
+    crate::rtc_class::add_sysfs_attrs(&rtc0);
     let dev = format!("{}:{}\n", RTC_MAJOR, RTC_MINOR);
     kobject_add_attr(&rtc0, "dev", move || dev.clone());
     // hctosys=1: this RTC seeded the system clock at boot.
@@ -5567,6 +5617,10 @@ fn builtin_providers() -> Vec<SysfsProvider> {
         SysfsProvider {
             name: "clocksource",
             populate: clocksource::populate
+        },
+        SysfsProvider {
+            name: "edac",
+            populate: edac::populate
         },
         SysfsProvider {
             name: "numa",
@@ -6030,6 +6084,9 @@ impl FileOps for SysBinAttrFile {
         sysfs_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        if let Some(r) = bin_ops::read(&self.kobj, self.attr_name, offset, buf) {
+            return Box::pin(async move { r });
+        }
         let n = self
             .kobj
             .bin_attr_read(self.attr_name, offset as usize, buf)
@@ -6037,8 +6094,26 @@ impl FileOps for SysBinAttrFile {
         Box::pin(async move { Ok(n) })
     }
 
-    fn write<'a>(&'a self, _offset: u64, _buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { Err(FsError::ReadOnly) })
+    fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
+        let r = bin_ops::write(&self.kobj, self.attr_name, offset, buf);
+        Box::pin(async move { r.unwrap_or(Err(FsError::ReadOnly)) })
+    }
+
+    fn validate_mmap(
+        &self,
+        offset: u64,
+        len: usize,
+        prot: u32,
+        _flags: u32,
+    ) -> Result<u32, FsError> {
+        bin_ops::validate_mmap(&self.kobj, self.attr_name, offset, len)
+            .unwrap_or(Ok(()))
+            .map(|()| prot)
+    }
+
+    fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
+        bin_ops::mmap_backing(&self.kobj, self.attr_name, offset, len)
+            .unwrap_or(Err(FsError::Unsupported))
     }
 
     fn stat(&self) -> Stat {

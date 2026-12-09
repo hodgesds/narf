@@ -972,6 +972,10 @@ impl<I: Io + 'static> Interface for Device<I> {
 }
 #[async_trait::async_trait]
 impl<I: Io + 'static> WirelessNetIface for Device<I> {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn rts_threshold(&self) -> Option<u32> {
         (!self.closed() && self.rts_capable.load(Ordering::Acquire))
             .then(|| self.rts.load(Ordering::Acquire))

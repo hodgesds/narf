@@ -233,46 +233,48 @@ registers; the legacy MCA shape we already decode in
 
 ### 4.2 Per-bank extended MSRs
 
-| MSR offset (per bank) | name        | content                |
-|-----------------------|-------------|------------------------|
-| `0xC000_2000 + 16*i`  | MCi_CONFIG  | bank-control bits      |
-| `0xC000_2008 + 16*i`  | MCi_STATUS  | (mirrored from legacy) |
-| `0xC000_2003 + 16*i`  | MCi_IPID    | hardware ID + bank type |
-| `0xC000_2006 + 16*i`  | MCi_SYND    | syndrome                |
-| `0xC000_2007 + 16*i`  | MCi_DESTAT  | deferred-error status  |
-| `0xC000_2004 + 16*i`  | MCi_MISC0   | extended misc          |
+`MSR_AMD64_SMCA_MCx_*` (`arch/x86/include/asm/mce.h`), bank `i` at
+`0xC000_2000 + 16*i` plus:
 
-`MCi_IPID` shape:
+| offset | name        | content                 |
+|--------|-------------|-------------------------|
+| `0x0`  | MCA_CTL     | bank enables            |
+| `0x1`  | MCA_STATUS  | error status            |
+| `0x2`  | MCA_ADDR    | error address           |
+| `0x3`  | MCA_MISC0   | misc / threshold        |
+| `0x4`  | MCA_CONFIG  | bank-control bits       |
+| `0x5`  | MCA_IPID    | hardware ID + bank type |
+| `0x6`  | MCA_SYND    | syndrome                |
+| `0x8`  | MCA_DESTAT  | deferred-error status   |
+| `0x9`  | MCA_DEADDR  | deferred-error address  |
 
-| bits   | field              |
-|--------|--------------------|
-| 15:0   | InstanceId         |
-| 31:16  | HardwareId         |
-| 47:44  | McaType            |
-| 63:48  | reserved           |
-
-`McaType` enumerates the bank: 0 = LS (Load-Store), 1 = IF
-(Instruction Fetch), 2 = L2, 3 = DE (Decoder), 5 = EX
-(Execution), 6 = FP, 7 = L3, 8 = MP5, ... (Zen-family deltas
-between sub-architectures).
+`MCA_IPID`: `InstanceId` [31:0], `HardwareID` [43:32], `McaType`
+[63:48]. The (`HardwareID`, `McaType`) pair names the bank
+(`amd.c::smca_hwid_mcatypes`): `(0x96, 0)` / `(0x96, 1)` are the UMC
+(memory controller) banks EDAC decodes.
 
 ### 4.3 API
 
 ```rust
 pub fn supported() -> bool;
+pub const REG_CTL: u32; /* … */ pub const REG_DESTAT: u32;
+pub fn bank_reg(bank: u8, off: u32) -> u32;   // MSR_AMD64_SMCA_MCx_*
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct SmcaBankInfo {
-    pub instance_id: u16,
+    pub instance_id: u32,
     pub hardware_id: u16,
-    pub mca_type:    u8,
+    pub mca_type:    u16,
 }
+impl SmcaBankInfo { pub fn decode(raw: u64) -> Self; }
+pub enum BankType { Ls, LsV2, If, L2, De, Ex, Fp, L3, Cs, Pie, Umc, UmcV2,
+                    Pb, Psp, Smu, Mp5, Nbio, Pcie, Other(u16, u16) }
+impl BankType { pub fn of(info: &SmcaBankInfo) -> Self; pub fn is_umc(self) -> bool; }
 
 pub unsafe fn read_ipid(bank: u8) -> u64;
 pub unsafe fn read_synd(bank: u8) -> u64;
 pub unsafe fn read_destat(bank: u8) -> u64;
 pub unsafe fn read_config(bank: u8) -> u64;
-pub fn decode_ipid(raw: u64) -> SmcaBankInfo;
 ```
 
 ## 5. Test surface

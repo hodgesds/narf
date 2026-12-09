@@ -2658,6 +2658,10 @@ pub(super) fn supported_interface_combinations() -> Vec<narf_wireless::Interface
 
 #[async_trait]
 impl<Io: RtIo, Irq: DpIrq, Q: RtQmi> WirelessNetIface for Ath11kNetdev<Io, Irq, Q> {
+    /// A mac80211 driver in Linux.
+    fn mac80211_hw(&self) -> bool {
+        true
+    }
     fn max_scan_ssids(&self) -> u8 {
         16
     }

@@ -14,9 +14,12 @@
 //!
 //! The per-CPU table is the one [`narf_power_core::executor`] builds on
 //! that CPU from its own CPUID and the firmware `_CST` (Linux's
-//! `acpi_idle` driver: POLL, then `C1`.. by position). It exists on x86_64
-//! only; elsewhere there is no cpuidle driver (`current_driver` reads
-//! `none`) and no per-CPU directory, as on Linux without one.
+//! `acpi_idle` driver: POLL, then `C1`.. by position). On aarch64 it is
+//! Linux's `psci_idle` ([`crate::psci_idle`]): WFI as state 0, then the
+//! CPU's Devicetree idle states, with NARF's internal POLL not shown; it
+//! exists only when the DT describes idle states NARF can enter. Without
+//! a driver `current_driver` reads `none` and there is no per-CPU
+//! directory, as on Linux.
 //!
 //! On x86_64 the directory also carries the LPIT residency counters
 //! (`drivers/acpi/acpi_lpit.c`, [`narf_acpi::lpit`]):
@@ -76,6 +79,9 @@ const BUILTIN_GOVERNORS: [&str; 2] = ["linear-scan", "menu"];
 
 /// The idle driver this kernel's per-CPU tables amount to.
 pub fn current_driver() -> Option<&'static str> {
+    #[cfg(target_arch = "aarch64")]
+    return crate::psci_idle::active().then_some("psci_idle");
+    #[cfg(not(target_arch = "aarch64"))]
     cfg!(target_arch = "x86_64").then_some("acpi_idle")
 }
 
@@ -152,11 +158,17 @@ pub fn register_global(cpu_dir: &Arc<Kobject>, authority: Cap<IdleGov, Grant>) {
 
 /// The `desc` of a table entry, as the Linux driver that would enter it
 /// the same way writes it.
-fn state_desc(entry: IdleEntry) -> String {
-    match entry {
+fn state_desc(state: &narf_power_core::IdleState) -> String {
+    match state.entry {
         // drivers/cpuidle/poll_state.c::cpuidle_poll_state_init.
         IdleEntry::Poll => String::from("CPUIDLE CORE POLL IDLE"),
+        // cpuidle-psci.c::psci_idle_init_cpu's state 0.
+        #[cfg(target_arch = "aarch64")]
+        IdleEntry::Halt => String::from("ARM WFI"),
+        // dt_idle_states.c::init_state_node: `idle-state-name` or the node.
+        IdleEntry::PsciSuspend { .. } => psci_idle_text(state.id).1,
         // acpi_processor_evaluate_cst / acpi_processor_get_power_info_default.
+        #[cfg(not(target_arch = "aarch64"))]
         IdleEntry::Halt => String::from("ACPI HLT"),
         // The built-in C1 is `mwait_idle` (EAX=0, no firmware hint); it is
         // named as intel_idle names an MWAIT state.
@@ -167,6 +179,31 @@ fn state_desc(entry: IdleEntry) -> String {
         IdleEntry::SystemIo { port, .. } => format!("ACPI IOPORT 0x{port:x}"),
         // A registered kernel callback carries no description.
         IdleEntry::Callback(_) => String::new(),
+    }
+}
+
+/// `(name, desc)` of a PSCI DT idle state by executor id; empty off
+/// aarch64, where no such state exists.
+fn psci_idle_text(id: u8) -> (String, String) {
+    #[cfg(target_arch = "aarch64")]
+    return crate::psci_idle::state_text(id).unwrap_or_default();
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = id;
+        Default::default()
+    }
+}
+
+/// The `name` of the table entry shown as `stateK`.
+fn state_name(k: usize, state: &narf_power_core::IdleState) -> String {
+    match state.entry {
+        // poll_state.c names POLL; acpi_processor_setup_cstates names the
+        // rest "C%d" by position.
+        IdleEntry::Poll => String::from("POLL"),
+        #[cfg(target_arch = "aarch64")]
+        IdleEntry::Halt => String::from("WFI"),
+        IdleEntry::PsciSuspend { .. } => psci_idle_text(state.id).0,
+        _ => format!("C{k}"),
     }
 }
 
@@ -208,16 +245,18 @@ pub fn register_cpu(cpu_dir: &Arc<Kobject>, cpu: usize, authority: Cap<Power, Gr
     };
     let cpu_kobj = get_or_create_child(cpu_dir, &format!("cpu{cpu}"));
     let cpuidle = get_or_create_child(&cpu_kobj, "cpuidle");
-    for position in 0..rows.len() {
-        let dir = get_or_create_child(&cpuidle, &format!("state{position}"));
-        // poll_state.c names POLL; acpi_processor_setup_cstates names the
-        // rest "C%d" by position.
-        add_row_attr(&dir, "name", cpu, position, |k, r| match r.state.entry {
-            IdleEntry::Poll => String::from("POLL\n"),
-            _ => format!("C{k}\n"),
+    // stateK is table position K + FIRST_DRIVER_STATE: arm64 shows no POLL.
+    let first = executor::FIRST_DRIVER_STATE;
+    for position in first..rows.len() {
+        let dir = get_or_create_child(&cpuidle, &format!("state{}", position - first));
+        add_row_attr(&dir, "name", cpu, position, |position, r| {
+            str_or_null(&state_name(
+                position - executor::FIRST_DRIVER_STATE,
+                &r.state,
+            ))
         });
         add_row_attr(&dir, "desc", cpu, position, |_, r| {
-            str_or_null(&state_desc(r.state.entry))
+            str_or_null(&state_desc(&r.state))
         });
         add_row_attr(&dir, "latency", cpu, position, |_, r| {
             format!("{}\n", r.state.exit_latency_us)
@@ -225,9 +264,12 @@ pub fn register_cpu(cpu_dir: &Arc<Kobject>, cpu: usize, authority: Cap<Power, Gr
         add_row_attr(&dir, "residency", cpu, position, |_, r| {
             format!("{}\n", r.state.target_residency_us)
         });
-        // `power_usage` is an int printed "%u": POLL's -1, ACPI's unset 0.
+        // `power_usage` is an int printed "%u": POLL's -1, ACPI's and DT
+        // states' unset 0, cpuidle-psci's WFI UINT_MAX.
         add_row_attr(&dir, "power", cpu, position, |_, r| match r.state.entry {
             IdleEntry::Poll => format!("{}\n", u32::MAX),
+            #[cfg(target_arch = "aarch64")]
+            IdleEntry::Halt => format!("{}\n", u32::MAX),
             _ => String::from("0\n"),
         });
         add_row_attr(&dir, "usage", cpu, position, |_, r| {
@@ -272,7 +314,7 @@ pub fn register_cpu(cpu_dir: &Arc<Kobject>, cpu: usize, authority: Cap<Power, Gr
             },
         );
     }
-    rows.len()
+    rows.len().saturating_sub(first)
 }
 
 /// Register the cpuidle sysfs: the global directory now, and each online

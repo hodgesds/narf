@@ -812,6 +812,10 @@ impl BlockQueue for NvmeQueue {
         self.path().map_or(0, |p| p.in_flight())
     }
 
+    fn supports_sg(&self) -> bool {
+        true
+    }
+
     /// One conforming scatter-gather request (the splitter,
     /// `narf_block::queue::submit_sg`, cut it to [`Self::limits`]): PRPs
     /// are built straight from the page list's segments.

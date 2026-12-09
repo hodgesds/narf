@@ -539,6 +539,13 @@ impl<R: DwRegs> I2cBus for LpssI2c<R> {
     fn name(&self) -> &str {
         &self.name
     }
+
+    /// `i2c_dw_probe_master` leaves `adap->name` empty, so
+    /// `i2c_dw_probe` names it "Synopsys DesignWare I2C adapter"; the
+    /// registry key stays the ACPI path.
+    fn adapter_name(&self) -> &str {
+        "Synopsys DesignWare I2C adapter"
+    }
 }
 
 async fn wait_until<F>(mut cond: F, max_polls: u32) -> Result<(), I2cError>

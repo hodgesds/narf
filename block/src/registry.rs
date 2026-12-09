@@ -391,6 +391,10 @@ pub struct RegisteredBlockDevice {
     /// GPT metadata, if this entry is a partition. `None` for
     /// whole-disk parents and for legacy-MBR partitions.
     pub partition: Option<PartitionMetadata>,
+    /// The request-queue knobs (`/sys/block/<disk>/queue/`) the guard
+    /// applies. A partition window on its disk shares the disk's; every
+    /// other registration has its own. See [`crate::knobs`].
+    pub knobs: Arc<crate::knobs::QueueKnobs>,
 }
 
 impl core::fmt::Debug for RegisteredBlockDevice {
@@ -523,6 +527,24 @@ fn register_entry(
         guard.accounting.raw_parent = parent_entry
             .filter(|p| Some(p.raw_device_id) == backing_id)
             .map(|p| p.stats.clone());
+        // A partition window (on the raw disk or on its guard) submits
+        // through the disk's request queue, so it shares the disk's
+        // knobs; a window on the raw driver applies them itself, one on
+        // the guard leaves that to the guard. An encrypted view, or a
+        // child registered as a device of its own, has its own queue.
+        let window_of = parent_entry.filter(|p| {
+            write_parent.is_none()
+                && backing_id.is_some_and(|b| {
+                    b == p.raw_device_id || b == Arc::as_ptr(&p.dev).cast::<()>() as usize
+                })
+        });
+        let knobs = window_of.map_or_else(
+            || Arc::new(crate::knobs::QueueKnobs::new(disk)),
+            |p| p.knobs.clone(),
+        );
+        guard.staged = window_of.is_none_or(|p| Some(p.raw_device_id) == backing_id);
+        guard.knobs = Some(knobs.clone());
+        guard.accounting.knobs = Some(knobs.clone());
         // Only register_encrypted_root can request delegation; tie it to the
         // same parent snapshot under the registry lock, never a reused name.
         let write_parent = write_parent.filter(|id| parent_entry.is_some_and(|p| p.dev_id == *id));
@@ -540,6 +562,7 @@ fn register_entry(
             dev_id,
             write_parent,
             partition,
+            knobs,
         };
         let replaced = if let Some(pos) = g.iter().position(|e| e.name == name) {
             Some(core::mem::replace(&mut g[pos], entry.clone()).dev_id)
@@ -654,6 +677,18 @@ pub fn find_block_device_indexed(name: &str) -> Option<(usize, Arc<dyn BlockDevi
         .enumerate()
         .find(|(_, entry)| entry.name == name)
         .map(|(index, entry)| (index, entry.dev.clone()))
+}
+
+/// The queue knobs of registered device `name` and the guard to take their
+/// defaults from, captured under one registry lock.
+pub(crate) fn knobs_by_name(
+    name: &str,
+) -> Option<(Arc<crate::knobs::QueueKnobs>, Arc<dyn BlockDeviceSync>)> {
+    REGISTRY
+        .lock()
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| (entry.knobs.clone(), entry.dev.clone()))
 }
 
 /// Unregister a block device by name.  No-op if the name is not

@@ -24,12 +24,16 @@ const SMCA_BASE: u32 = 0xC000_2000;
 /// Stride between bank `i`'s register block and bank `i+1`'s.
 const BANK_STRIDE: u32 = 0x10;
 
-// Per-bank offsets within the SMCA register block.
-const REG_CONFIG: u32 = 0x2;
-const REG_IPID: u32 = 0x3;
-const REG_DESTAT: u32 = 0x7;
-const REG_SYND: u32 = 0x6;
-const REG_MISC0: u32 = 0x4;
+// Per-bank offsets within the SMCA register block
+// (`arch/x86/include/asm/mce.h` `MSR_AMD64_SMCA_MC0_*`).
+pub const REG_CTL: u32 = 0x0;
+pub const REG_STATUS: u32 = 0x1;
+pub const REG_ADDR: u32 = 0x2;
+pub const REG_MISC0: u32 = 0x3;
+pub const REG_CONFIG: u32 = 0x4;
+pub const REG_IPID: u32 = 0x5;
+pub const REG_SYND: u32 = 0x6;
+pub const REG_DESTAT: u32 = 0x8;
 
 /// `true` iff CPUID(0x80000007).EBX[3] is set (SMCA).
 pub fn supported() -> bool {
@@ -43,61 +47,91 @@ pub fn supported() -> bool {
     ebx & (1 << 3) != 0
 }
 
-/// Decoded `MCi_IPID` per AMD APM Vol 2 "Machine Check Architecture".
+/// Decoded `MCA_IPID`: `InstanceId` in bits [31:0], `HardwareID` in
+/// [43:32] and `McaType` in [63:48] (`MCI_IPID_HWID`, `MCI_IPID_MCATYPE`).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct SmcaBankInfo {
-    pub instance_id: u16,
+    pub instance_id: u32,
     pub hardware_id: u16,
-    pub mca_type: u8,
+    pub mca_type: u16,
 }
 
 impl SmcaBankInfo {
     pub fn decode(raw: u64) -> Self {
         Self {
-            instance_id: (raw & 0xFFFF) as u16,
-            hardware_id: ((raw >> 16) & 0xFFFF) as u16,
-            mca_type: ((raw >> 44) & 0xF) as u8,
+            instance_id: raw as u32,
+            hardware_id: ((raw >> 32) & 0xFFF) as u16,
+            mca_type: (raw >> 48) as u16,
         }
     }
 }
 
-/// SMCA bank-type enumeration. Numbering matches the
-/// `MCi_IPID.McaType` field's encoding for Zen-family.
+/// SMCA bank type, identified by its (`HardwareID`, `McaType`) pair as in
+/// `amd.c::smca_hwid_mcatypes` (the subset NARF names).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BankType {
-    Ls, // Load-Store
-    If, // Instruction Fetch
+    Ls,
+    LsV2,
+    If,
     L2,
-    De, // Decoder
-    Ex, // Execution
+    De,
+    Ex,
     Fp,
     L3,
-    Mp5,
+    Cs,
+    Pie,
+    Umc,
+    UmcV2,
+    Pb,
+    Psp,
     Smu,
-    Pb,  // Parameter Block
-    Umc, // Unified Memory Controller
+    Mp5,
+    Nbio,
     Pcie,
-    Other(u8),
+    Other(u16, u16),
 }
 
 impl BankType {
-    pub fn from_raw(b: u8) -> Self {
-        match b {
-            0 => Self::Ls,
-            1 => Self::If,
-            2 => Self::L2,
-            3 => Self::De,
-            5 => Self::Ex,
-            6 => Self::Fp,
-            7 => Self::L3,
-            8 => Self::Mp5,
-            9 => Self::Smu,
-            10 => Self::Pb,
-            11 => Self::Umc,
-            12 => Self::Pcie,
-            o => Self::Other(o),
+    /// `smca_get_bank_type`'s lookup.
+    pub fn from_ids(hwid: u16, mcatype: u16) -> Self {
+        match (hwid, mcatype) {
+            (0xB0, 0x0) => Self::Ls,
+            (0xB0, 0x10) => Self::LsV2,
+            (0xB0, 0x1) => Self::If,
+            (0xB0, 0x2) => Self::L2,
+            (0xB0, 0x3) => Self::De,
+            (0xB0, 0x5) => Self::Ex,
+            (0xB0, 0x6) => Self::Fp,
+            (0xB0, 0x7) => Self::L3,
+            (0x2E, 0x0) => Self::Cs,
+            (0x2E, 0x1) => Self::Pie,
+            (0x96, 0x0) => Self::Umc,
+            (0x96, 0x1) => Self::UmcV2,
+            (0x05, 0x0) => Self::Pb,
+            (0xFF, 0x0) => Self::Psp,
+            (0x01, 0x0) => Self::Smu,
+            (0x01, 0x2) => Self::Mp5,
+            (0x18, 0x0) => Self::Nbio,
+            (0x46, 0x0) => Self::Pcie,
+            (h, t) => Self::Other(h, t),
         }
     }
+
+    /// Bank type of a decoded IPID.
+    pub fn of(info: &SmcaBankInfo) -> Self {
+        Self::from_ids(info.hardware_id, info.mca_type)
+    }
+
+    /// A unified memory controller bank (`SMCA_UMC`, `SMCA_UMC_V2`).
+    pub fn is_umc(self) -> bool {
+        matches!(self, Self::Umc | Self::UmcV2)
+    }
+}
+
+/// MSR address of register `off` of SMCA bank `bank`
+/// (`MSR_AMD64_SMCA_MCx_*`).
+pub fn bank_reg(bank: u8, off: u32) -> u32 {
+    bank_msr(bank, off)
 }
 
 fn bank_msr(bank: u8, off: u32) -> u32 {
@@ -158,6 +192,6 @@ pub unsafe fn bank_info(bank: u8) -> (SmcaBankInfo, BankType) {
     // SAFETY: caller-asserted.
     let raw = unsafe { read_ipid(bank) };
     let info = SmcaBankInfo::decode(raw);
-    let kind = BankType::from_raw(info.mca_type);
+    let kind = BankType::of(&info);
     (info, kind)
 }

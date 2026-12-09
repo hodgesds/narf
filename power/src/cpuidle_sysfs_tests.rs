@@ -6,16 +6,22 @@
 //! accounting and `disable` behaviour behind them
 //! (`drivers/cpuidle/cpuidle.c::cpuidle_enter_state`).
 
+#[cfg(target_arch = "x86_64")]
 use alloc::string::String;
+#[cfg(target_arch = "x86_64")]
 use alloc::sync::Arc;
 
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
 use narf_kernel_test::{kernel_test_in, TestResult};
+#[cfg(target_arch = "x86_64")]
 use narf_power_core::executor;
+#[cfg(target_arch = "x86_64")]
 use narf_power_core::{CState, IdleHints};
 
-use super::{register_cpu, register_global, register_lpit};
+#[cfg(target_arch = "x86_64")]
+use super::register_cpu;
+use super::{register_global, register_lpit};
 
 fn smoke_cpuidle_sysfs_global_files() -> TestResult {
     let root = Kobject::new_root("cpu");
@@ -29,12 +35,11 @@ fn smoke_cpuidle_sysfs_global_files() -> TestResult {
         if !available.starts_with("linear-scan menu ") || !available.ends_with(" \n") {
             return Err("available_governors must list each name and a space, then \\n");
         }
-        let driver = if cfg!(target_arch = "x86_64") {
-            "acpi_idle\n"
-        } else {
-            "none\n"
-        };
-        if dir.attr_show("current_driver").as_deref() != Some(driver) {
+        let driver = alloc::format!("{}\n", super::current_driver().unwrap_or("none"));
+        if cfg!(target_arch = "x86_64") && driver != "acpi_idle\n" {
+            return Err("x86_64's driver is acpi_idle");
+        }
+        if dir.attr_show("current_driver") != Some(driver) {
             return Err("current_driver differs from the idle driver in use");
         }
         let current = alloc::format!("{}\n", before.unwrap_or("none"));
@@ -72,20 +77,24 @@ fn smoke_cpuidle_sysfs_global_files() -> TestResult {
 }
 kernel_test_in!("power/cpuidle_sysfs", smoke_cpuidle_sysfs_global_files);
 
+#[cfg(target_arch = "x86_64")]
 fn show(dir: &Arc<Kobject>, state: usize, attr: &str) -> Option<String> {
     dir.get_child(&alloc::format!("state{state}"))?
         .attr_show(attr)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn store(dir: &Arc<Kobject>, state: usize, attr: &str, data: &[u8]) -> Option<Result<(), FsError>> {
     dir.get_child(&alloc::format!("state{state}"))?
         .attr_store(attr, data)
 }
 
+#[cfg(target_arch = "x86_64")]
 fn shown_u64(dir: &Arc<Kobject>, state: usize, attr: &str) -> Option<u64> {
     show(dir, state, attr)?.strip_suffix('\n')?.parse().ok()
 }
 
+#[cfg(target_arch = "x86_64")]
 fn cpuidle_table_case(cpu: usize, hints: IdleHints) -> Result<(), &'static str> {
     let power = narf_power_core::bootstrap_power_authority();
     let root = Kobject::new_root("cpu");
@@ -204,6 +213,9 @@ fn cpuidle_table_case(cpu: usize, hints: IdleHints) -> Result<(), &'static str> 
     Ok(())
 }
 
+/// x86_64's acpi_idle table; aarch64's psci_idle one is
+/// `psci_idle::tests::smoke_cpuidle_sysfs_psci_states`.
+#[cfg(target_arch = "x86_64")]
 fn smoke_cpuidle_sysfs_states_disable_and_accounting() -> TestResult {
     let governor = narf_power_core::current_idle_governor_name();
     narf_power_core::init();
@@ -246,6 +258,7 @@ fn smoke_cpuidle_sysfs_states_disable_and_accounting() -> TestResult {
         Err(e) => TestResult::Fail(e),
     }
 }
+#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "power/cpuidle_sysfs",
     smoke_cpuidle_sysfs_states_disable_and_accounting

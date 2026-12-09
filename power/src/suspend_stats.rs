@@ -256,3 +256,5 @@ pub fn __reset_for_test() {
 pub fn __restore_for_test(stats: SuspendStats) {
     *STATS.lock() = stats;
 }
+
+pub(crate) mod debugfs;

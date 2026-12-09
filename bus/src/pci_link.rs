@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! PCIe link speed / width facts for `/sys/bus/pci/devices/<BDF>/` and
+//! `/sys/bus/pci/slots/<N>/`.
+//!
+//! Linux: `pci_speed_string` and `pcie_link_speed[]` (`drivers/pci/probe.c`),
+//! `pcie_get_supported_speeds` / `pcie_get_speed_cap` / `pcie_get_width_cap`
+//! (`drivers/pci/pci.c`), the `PCIE_LNKCAP2_SLS2SPEED` decode
+//! (`drivers/pci/pci.h`) and `pci_set_bus_speed` (`drivers/pci/probe.c`).
+
+use crate::device::BusDevice;
+use crate::pci_cfg::{self, exp};
+
+/// `enum pci_bus_speed` values for PCIe (`include/linux/pci.h`).
+pub const PCIE_SPEED_2_5GT: u8 = 0x14;
+pub const PCIE_SPEED_5_0GT: u8 = 0x15;
+pub const PCIE_SPEED_8_0GT: u8 = 0x16;
+pub const PCIE_SPEED_16_0GT: u8 = 0x17;
+pub const PCIE_SPEED_32_0GT: u8 = 0x18;
+pub const PCIE_SPEED_64_0GT: u8 = 0x19;
+/// `PCI_SPEED_UNKNOWN`.
+pub const PCI_SPEED_UNKNOWN: u8 = 0xff;
+/// `PCIE_LNK_WIDTH_UNKNOWN`.
+pub const PCIE_LNK_WIDTH_UNKNOWN: u8 = 0xff;
+
+/// `pci_speed_string`: indexed by `enum pci_bus_speed`; out-of-table
+/// values (including `PCI_SPEED_UNKNOWN`) print "Unknown". The table's
+/// reserved holes (0x05..=0x08) are NULL in Linux, which `sysfs_emit("%s")`
+/// prints as "(null)".
+pub fn speed_string(speed: u8) -> &'static str {
+    const STRINGS: [Option<&str>; 26] = [
+        Some("33 MHz PCI"),
+        Some("66 MHz PCI"),
+        Some("66 MHz PCI-X"),
+        Some("100 MHz PCI-X"),
+        Some("133 MHz PCI-X"),
+        None,
+        None,
+        None,
+        None,
+        Some("66 MHz PCI-X 266"),
+        Some("100 MHz PCI-X 266"),
+        Some("133 MHz PCI-X 266"),
+        Some("Unknown AGP"),
+        Some("1x AGP"),
+        Some("2x AGP"),
+        Some("4x AGP"),
+        Some("8x AGP"),
+        Some("66 MHz PCI-X 533"),
+        Some("100 MHz PCI-X 533"),
+        Some("133 MHz PCI-X 533"),
+        Some("2.5 GT/s PCIe"),
+        Some("5.0 GT/s PCIe"),
+        Some("8.0 GT/s PCIe"),
+        Some("16.0 GT/s PCIe"),
+        Some("32.0 GT/s PCIe"),
+        Some("64.0 GT/s PCIe"),
+    ];
+    match STRINGS.get(usize::from(speed)) {
+        Some(Some(s)) => s,
+        Some(None) => "(null)",
+        None => "Unknown",
+    }
+}
+
+/// `pcie_link_speed[]`: a 4-bit Current/Max Link Speed field to
+/// `enum pci_bus_speed`.
+pub const fn link_speed(field: u32) -> u8 {
+    match field & 0xf {
+        1 => PCIE_SPEED_2_5GT,
+        2 => PCIE_SPEED_5_0GT,
+        3 => PCIE_SPEED_8_0GT,
+        4 => PCIE_SPEED_16_0GT,
+        5 => PCIE_SPEED_32_0GT,
+        6 => PCIE_SPEED_64_0GT,
+        _ => PCI_SPEED_UNKNOWN,
+    }
+}
+
+/// `pcie_get_supported_speeds` from raw LNKCAP / LNKCAP2: the SLS vector
+/// (bit 0 reserved, kept so the bit defines apply) limited to Max Link
+/// Speed, or synthesized from Max Link Speed for a pre-3.0 function.
+pub const fn supported_speeds(lnkcap: u32, lnkcap2: u32) -> u8 {
+    let max = lnkcap & 0xf;
+    // GENMASK(max, 0)
+    let limit = if max >= 7 {
+        0xff
+    } else {
+        (1u32 << (max + 1)) - 1
+    };
+    let speeds = (lnkcap2 & 0xfe & limit) as u8;
+    if speeds != 0 {
+        return speeds;
+    }
+    match max {
+        2 => 0x04 | 0x02,
+        1 => 0x02,
+        _ => 0,
+    }
+}
+
+/// `PCIE_LNKCAP2_SLS2SPEED`: the highest supported speed in an SLS vector.
+pub const fn sls_to_speed(speeds: u8) -> u8 {
+    if speeds & 0x40 != 0 {
+        PCIE_SPEED_64_0GT
+    } else if speeds & 0x20 != 0 {
+        PCIE_SPEED_32_0GT
+    } else if speeds & 0x10 != 0 {
+        PCIE_SPEED_16_0GT
+    } else if speeds & 0x08 != 0 {
+        PCIE_SPEED_8_0GT
+    } else if speeds & 0x04 != 0 {
+        PCIE_SPEED_5_0GT
+    } else if speeds & 0x02 != 0 {
+        PCIE_SPEED_2_5GT
+    } else {
+        PCI_SPEED_UNKNOWN
+    }
+}
+
+/// Whether `device` is PCI Express (`pci_is_pcie`), the visibility rule of
+/// the link attributes (`pcie_dev_attrs_are_visible`).
+pub fn is_pcie(device: &BusDevice) -> bool {
+    pci_cfg::pcie_cap(device).is_some()
+}
+
+/// `max_link_speed`: `pci_speed_string(pcie_get_speed_cap(pdev))`.
+pub fn max_link_speed(device: &BusDevice) -> Option<&'static str> {
+    let lnkcap = pci_cfg::pcie_read32(device, exp::LNKCAP)?;
+    let lnkcap2 = pci_cfg::pcie_read32(device, exp::LNKCAP2)?;
+    Some(speed_string(sls_to_speed(supported_speeds(
+        lnkcap, lnkcap2,
+    ))))
+}
+
+/// `max_link_width`: `pcie_get_width_cap` — LNKCAP Maximum Link Width, or
+/// `PCIE_LNK_WIDTH_UNKNOWN` (255) when LNKCAP reads 0.
+pub fn max_link_width(device: &BusDevice) -> Option<u32> {
+    let lnkcap = pci_cfg::pcie_read32(device, exp::LNKCAP)?;
+    Some(if lnkcap != 0 {
+        (lnkcap >> 4) & 0x3f
+    } else {
+        u32::from(PCIE_LNK_WIDTH_UNKNOWN)
+    })
+}
+
+/// `current_link_speed`: `pcie_link_speed[LNKSTA & CLS]`.
+pub fn current_link_speed(device: &BusDevice) -> Option<&'static str> {
+    let lnksta = pci_cfg::pcie_read16(device, exp::LNKSTA)?;
+    Some(speed_string(link_speed(u32::from(lnksta))))
+}
+
+/// `current_link_width`: LNKSTA Negotiated Link Width.
+pub fn current_link_width(device: &BusDevice) -> Option<u32> {
+    let lnksta = pci_cfg::pcie_read16(device, exp::LNKSTA)?;
+    Some(u32::from((lnksta >> 4) & 0x3f))
+}
+
+/// `pci_set_bus_speed` for the secondary bus of a PCIe bridge: the bus's
+/// `max_bus_speed` (`pcie_link_speed[LNKCAP & SLS]`) and `cur_bus_speed`
+/// (`pcie_link_speed[LNKSTA & CLS]`, `pcie_update_link_speed`).
+pub fn bus_speeds(bridge: &BusDevice) -> (u8, u8) {
+    let max = pci_cfg::pcie_read32(bridge, exp::LNKCAP).map_or(PCI_SPEED_UNKNOWN, link_speed);
+    let cur = pci_cfg::pcie_read16(bridge, exp::LNKSTA)
+        .map_or(PCI_SPEED_UNKNOWN, |s| link_speed(u32::from(s)));
+    (max, cur)
+}
