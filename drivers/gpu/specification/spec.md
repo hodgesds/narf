@@ -601,10 +601,8 @@ bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x / 3.5) as
 table (the DC link index). The adapter transfers through the native DDC
 owner's mutex, the same one HDMI detection, SCDC and modesets take, and
 follows `amdgpu_dm_i2c_xfer`: one command, any failure `-EIO`, and the
-function bits `I2C | SMBUS_EMUL`. Not registered: APU DP/eDP links (DMUB
-AUX pads), the `AMDGPU DM aux hw bus <N>` I2C-over-AUX adapters (DMUB AUX
-has no I2C-over-AUX request), Navi48 (its native DDC runs only
-EDID/SCDC/DDC-CI-shaped transactions) and the OEM bus.
+function bits `I2C | SMBUS_EMUL`. Not registered: Navi48 (its native DDC
+runs only EDID/SCDC/DDC-CI-shaped transactions) and the OEM bus.
 
 DP AUX channels (`drm_dp_helper`, Linux 7.4 `drm_dp_helper.c`):
 `DpAux::new(name, bus, probe)` is `drm_dp_aux_init`. The driver supplies
@@ -623,6 +621,19 @@ SMBUS_READ_BLOCK_DATA | SMBUS_BLOCK_PROC_CALL`), no native SMBus (the core
 emulates), errnos passed through, retries 3. `register(card, key, aux,
 parent)` is `drm_dp_aux_register` (aux device, then I2C adapter);
 `unregister_card(card)` and `channels_of(card)` follow it.
+`amdgpu_dm_aux::install_apu` (APU display bring-up, after the owner lock is
+released) registers one channel per VBIOS DP / eDP / MXM / USB-C path with an
+AUX line, named `AMDGPU DM aux hw bus <N>` (N the DC link index), parented to
+the PCI function, probe off. Its transfer is `dm_dp_aux_transfer` over
+`Dmub::aux_transfer` (`DMUB_CMD__DP_AUX_ACCESS` actions I2C write/read with
+and without MOT, DPCD write/read; the reply nibble and length as
+`amdgpu_dm_process_dmub_aux_transfer_sync` reads them, without poisoning the
+mailbox on a NACK, DEFER or partial-write reply) under the APU display owner
+mutex (`amdgpu_platform::aux_owner`). Errnos follow
+`dm_dp_aux_transfer_result`. Not registered: DPIA links, dGPU links, Intel
+AUX channels (`intel_dp_aux_init`'s `AUX <ch>/<encoder>` names need an AUX
+owner outside KMS with eDP VDD, AUX power-well/DC_off and TC-port holds and a
+raw reply-nibble transfer).
 
 `/dev/drm_dp_aux<N>` (`drm_dp_aux_dev`, Linux `drm_dp_aux_dev.c`): `init()`
 (`Stage::Subsys` initcall) creates `/sys/class/drm_dp_aux_dev` and the devfs

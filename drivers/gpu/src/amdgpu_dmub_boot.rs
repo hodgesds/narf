@@ -1596,6 +1596,22 @@ impl Loader {
         )
         .await
     }
+    /// [`amdgpu_dmub::Dmub::aux_transfer`] through the booted transport.
+    pub(crate) async fn aux_transfer(
+        &mut self,
+        channel: Channel,
+        instance: u8,
+        action: u8,
+        address: u32,
+        data: &mut [u8],
+    ) -> Result<amdgpu_dmub::AuxReply, Error> {
+        let dmub = self.transport.as_mut().ok_or(Error::Busy)?;
+        authorized(
+            &self.engine.authority,
+            dmub.aux_transfer(channel, instance, action, address, data),
+        )
+        .await
+    }
 }
 async fn authorized<T>(
     cap: &Cap<BusDeviceCap, Write>,
