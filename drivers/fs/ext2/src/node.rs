@@ -40,7 +40,9 @@ use alloc::vec::Vec;
 
 use narf_block::BlockDevice;
 use narf_filesystem::writeback::dirty_throttle::balance_dirty_pages_ratelimited;
-use narf_filesystem::writeback::{self, InodeWritebackOps, WbInode, WritebackControl};
+use narf_filesystem::writeback::{
+    self, InodeWritebackOps, WbInode, WritebackControl, I_DIRTY_SYNC,
+};
 use narf_filesystem::{
     DirEntry as VfsDirEntry, DirOps, FileFolio, FileMapping, FileOps, FileType, FsError, FsFuture,
     FsIoctlReply, Mode, ReaddirEntry, Stat, WritebackFolio, DIR_POS_FIRST, PAGE_SIZE,
@@ -808,7 +810,12 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
     /// `inode_update_lock`.
     async fn write_folio(&self, folio: &WritebackFolio) -> Result<(), FsError> {
         let inode_no = self.inode_no;
-        let mut inode = self.volume.read_inode(inode_no).await?;
+        // From the cached inode, not the disk: a store through a mapping
+        // moves the times in the cache (fault context cannot persist them),
+        // and persisting a disk-read copy here would drop them when this
+        // folio allocates blocks. The cache is the freshest known state —
+        // the write funnel keeps it identical to disk on every inode write.
+        let mut inode = self.load_inode().await?;
         let before = (inode.blocks, inode.block);
         let size = inode.size;
         let mut result = Ok(());
@@ -857,13 +864,25 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         }
         let before = inode;
         let result = self.write_file(&mut inode, offset, buf).await;
+        // A modifying write updates mtime and ctime (Linux `file_modified`
+        // -> `file_update_time`): even an in-place overwrite over blocks
+        // the file already has, which changes neither size nor block map
+        // and so used to leave the on-disk times stale.
+        let wrote = result.as_ref().map_or(0, |n| *n);
+        if wrote > 0 {
+            inode.touch_ctime_mtime(Ext2Volume::<B>::now_secs());
+        }
         // The inode is written when the write changed it: a larger size, or
         // blocks allocated — also by a chunk that then failed, whose block
         // the inode must count, or e2fsck finds a block nothing owns or an
         // `i_blocks` that is short. A write inside the file over blocks it
-        // already has changes nothing on disk until writeback.
+        // already has changes nothing on disk until writeback, but its times
+        // do change, so the time update alone persists the inode.
         let allocated = inode.blocks != before.blocks || inode.block != before.block;
-        let changed = allocated || inode.size != before.size;
+        let changed = allocated
+            || inode.size != before.size
+            || inode.ctime != before.ctime
+            || inode.mtime != before.mtime;
         if allocated {
             self.queue_ordered();
         }
@@ -874,9 +893,16 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         };
         if persisted.is_err() || (result.is_err() && changed) {
             // The cached inode ran ahead of the disk while the write was
-            // in progress; put it back to what the disk holds.
+            // in progress; put it back to what the disk holds — keeping
+            // times a mapping store already moved, which this write did not
+            // itself persist.
             if let Ok(on_disk) = self.volume.read_inode(inode_no).await {
-                self.set_cached_inode(on_disk);
+                let mut restored = on_disk;
+                if let Some(cached) = self.state.lock().inode {
+                    restored.ctime = restored.ctime.max(cached.ctime);
+                    restored.mtime = restored.mtime.max(cached.mtime);
+                }
+                self.set_cached_inode(restored);
             }
         }
         persisted?;
@@ -988,6 +1014,35 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for Ext2Node<B> {
                 folio.end(error);
             }
         })
+    }
+
+    /// `->write_inode`: persist the cached inode. The cached inode is the
+    /// freshest known state — the volume's write funnel keeps it identical
+    /// to disk on every inode write, and `write(2)` publishes size and
+    /// block map to it per chunk — so writing it back cannot regress any
+    /// field, including times a mapping store updated, which fault context
+    /// cannot persist itself (see `note_mapped_store`).
+    fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let inode = self.load_inode().await?;
+            self.volume.write_inode(self.inode_no, &inode).await
+        })
+    }
+
+    /// `page_mkwrite` (Linux `file_update_time`): a store through a
+    /// mapping changed the data. Fault context cannot do I/O, so the times
+    /// move in the cached inode only, and the inode is marked
+    /// `I_DIRTY_SYNC` for `->write_inode` to persist. Later inode writes
+    /// start from the cached inode (`load_inode`), so the times survive
+    /// them.
+    fn note_mapped_store(&self) {
+        let now = Ext2Volume::<B>::now_secs();
+        let Some(mut inode) = self.state.lock().inode else {
+            return;
+        };
+        inode.touch_ctime_mtime(now);
+        self.set_cached_inode(inode);
+        self.wb.mark_dirty(I_DIRTY_SYNC);
     }
 }
 

@@ -2509,6 +2509,7 @@ impl WritebackControl {
 pub trait InodeWritebackOps: Send + Sync {
     fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()>;
     fn write_inode<'a>(&'a self, wbc: &'a WritebackControl) -> FsFuture<'a, ()>; // default Ok
+    fn note_mapped_store(&self); // default no-op: page_mkwrite times
 }
 
 pub const I_DIRTY_SYNC: u32;      // inode changed; fdatasync need not write it
@@ -2663,6 +2664,16 @@ fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
   punch, collapse) must exclude or wait for writeback of them first:
   `remove_range` drops a folio under writeback from the cache, and its
   in-flight write still completes.
+
+**`page_mkwrite`.** A store through a writable shared mapping changes the
+file's data without `write(2)`: the write-notify fault dirties the folio
+and the inode (`mapped_folio_write_fault`) and then runs
+`InodeWritebackOps::note_mapped_store`, which updates mtime and ctime —
+Linux `file_update_time` — in the filesystem's cached inode and marks it
+`I_DIRTY_SYNC`, so the next `->write_inode` persists them. A `write(2)`
+updates the times the same way, in the write itself (`file_modified`).
+The hook runs with an address-space lock held: spinlocks only, never
+wait, never allocate.
 
 **Dirty inodes.** `FileMapping::mark_dirty` tags the folio dirty and, when
 that folio was clean, calls `WbInode::mark_dirty(I_DIRTY_PAGES)`; a

@@ -315,6 +315,15 @@ pub trait InodeWritebackOps: Send + Sync {
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
+
+    /// `page_mkwrite`: a store through a writable shared mapping changed
+    /// this inode's data without `write(2)` (Linux `block_page_mkwrite` →
+    /// `file_update_time`). Called from the write-notify fault path with an
+    /// address-space lock held: take only spinlocks, never wait, never
+    /// allocate. The default does nothing; a filesystem with on-disk times
+    /// touches them in its cached inode and marks itself [`I_DIRTY_SYNC`]
+    /// so `->write_inode` persists them.
+    fn note_mapped_store(&self) {}
 }
 
 type HostPin = Arc<dyn InodeWritebackOps>;
@@ -524,6 +533,16 @@ impl WbInode {
         }
         if wakeup {
             wb.wakeup_delayed();
+        }
+    }
+
+    /// `page_mkwrite`: a store through a mapping dirtied this inode's data.
+    /// Runs the filesystem's fault-context hook, if the node is still live.
+    /// Called with an address-space lock held, so this upgrades the weak
+    /// node and nothing else; the hook itself takes only spinlocks.
+    pub fn note_mapped_store(&self) {
+        if let Some(ops) = self.ops.upgrade() {
+            ops.note_mapped_store();
         }
     }
 

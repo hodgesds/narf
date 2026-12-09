@@ -775,6 +775,13 @@ pub fn mapped_folio_write_fault(phys: u64) -> bool {
         return false;
     };
     mapping.dirty_folio(page, Some(&folio));
+    // A store through the mapping changed the file's data without
+    // `write(2)`: Linux `page_mkwrite` updates the times. The hook runs
+    // in fault context (spinlocks only); the filesystem persists the
+    // times through `->write_inode`.
+    if let Some(host) = mapping.host() {
+        host.note_mapped_store();
+    }
     true
 }
 

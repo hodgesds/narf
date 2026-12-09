@@ -60,6 +60,60 @@ fn poll_mut<F: Future>(fut: &mut core::pin::Pin<&mut F>) -> Option<F::Output> {
     }
 }
 
+/// Online CPUs other than this one that really came up.
+fn peers() -> Vec<usize> {
+    let me = narf_lib::percpu::current_cpu();
+    let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
+    (0..narf_lib::percpu::MAX_CPUS)
+        .filter(|cpu| *cpu != me && live & (1u64 << cpu) != 0)
+        .collect()
+}
+
+/// A [`narf_scheduler::TaskSpec`] that runs only on `cpu`.
+fn pinned(cpu: usize) -> narf_scheduler::TaskSpec {
+    narf_scheduler::TaskSpec {
+        affinity: narf_scheduler::Affinity::pinned(narf_scheduler::CpuId(cpu as u32)),
+        ..narf_scheduler::TaskSpec::kernel_any()
+    }
+}
+
+/// Spin until `done` or `ns` nanoseconds pass.
+fn wait_until(ns: u64, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = narf_time::monotonic_ns().saturating_add(ns);
+    loop {
+        if done() {
+            return true;
+        }
+        if narf_time::monotonic_ns() >= deadline {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// What one peer run in `smoke_writeback_mkclean_seen_by_second_cpu`
+/// reports back to the driving CPU.
+struct MkcleanPeer {
+    failed: IrqSafeSpinLock<Option<&'static str>>,
+    done: AtomicBool,
+}
+
+impl MkcleanPeer {
+    fn new() -> Self {
+        Self {
+            failed: IrqSafeSpinLock::new(None),
+            done: AtomicBool::new(false),
+        }
+    }
+
+    fn finish(&self, outcome: Result<(), &'static str>) {
+        if let Err(why) = outcome {
+            *self.failed.lock() = Some(why);
+        }
+        self.done.store(true, Ordering::Release);
+    }
+}
+
 /// The device under the test filesystem.
 struct Disk {
     /// The first byte of each page that was written: `(ino, page)`.
@@ -1252,4 +1306,128 @@ fn smoke_writeback_mapped_page_dirties_on_store() -> TestResult {
 kernel_test_in!(
     "filesystem/writeback",
     smoke_writeback_mapped_page_dirties_on_store
+);
+
+/// Writeback's mkclean, seen from a second CPU: the peer stores through
+/// the mapping on its CPU (faulting and dirtying, as a writable mapping
+/// does), this CPU writes the page back, and the peer's next store must
+/// fault again — the page is read-only on that CPU too — and dirty the
+/// page again.
+///
+/// This checks the mkclean state change is visible cross-CPU and the
+/// fault path works when taken there. It does not check the PTE/TLB
+/// shootdown itself: no real address space maps the page here, so
+/// `write_protect_pages` has no PTE to reinstall; the shootdown half is
+/// covered by `interrupts/tlb_smp`.
+fn smoke_writeback_mkclean_seen_by_second_cpu() -> TestResult {
+    let Some(&cpu) = peers().first() else {
+        return TestResult::Skip("needs a second CPU");
+    };
+    let fx = Fixture::new("wb-test-mkclean-smp");
+    let node = Node::new(&fx, 1);
+    let Some(folio) = node.folio(0) else {
+        return TestResult::Fail("could not fill the page");
+    };
+    let phys = node.mapping.mmap_frame(&folio, 0x5eed_0000);
+    let result = (|| {
+        if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+            return Err("a clean mapped page is writable");
+        }
+        // The peer's first store, on its CPU: faults and dirties.
+        let first = Arc::new(MkcleanPeer::new());
+        let peer = Arc::clone(&first);
+        let stored = folio.clone();
+        narf_scheduler::spawn_with_spec(
+            async move {
+                let outcome = (|| {
+                    if narf_lib::percpu::current_cpu() != cpu {
+                        return Err("the first store did not run on the peer CPU");
+                    }
+                    if !page_cache::mapped_folio_write_fault(phys) {
+                        return Err("the peer's first store was not taken");
+                    }
+                    if page_cache::mapped_folio_write_enabled(phys) != Some(true) {
+                        return Err("a dirty mapped page is not writable on the peer");
+                    }
+                    stored.write(0, &[0x91]);
+                    Ok(())
+                })();
+                peer.finish(outcome);
+            },
+            pinned(cpu),
+        );
+        if !wait_until(2_000_000_000, || first.done.load(Ordering::Acquire)) {
+            return Err("the peer never stored through the mapping");
+        }
+        if let Some(why) = *first.failed.lock() {
+            return Err(why);
+        }
+        // This CPU writes the page back: mkclean clears the dirty flag.
+        let synced = poll(writeback::filemap_write_and_wait_range(
+            &node.wb,
+            0,
+            u64::MAX,
+        ));
+        if synced != Some(Ok(())) || fx.disk.page(1, 0) != Some(0x91) {
+            return Err("the stored byte did not reach the device");
+        }
+        if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+            return Err("a written page is still writable");
+        }
+        // The peer's next store, on its CPU: the page is read-only there
+        // too, so it faults again and dirties the page again.
+        let second = Arc::new(MkcleanPeer::new());
+        let peer = Arc::clone(&second);
+        let stored = folio.clone();
+        narf_scheduler::spawn_with_spec(
+            async move {
+                let outcome = (|| {
+                    if narf_lib::percpu::current_cpu() != cpu {
+                        return Err("the second store did not run on the peer CPU");
+                    }
+                    if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+                        return Err("a written page is still writable on the peer");
+                    }
+                    if !page_cache::mapped_folio_write_fault(phys) {
+                        return Err("the peer's store after mkclean was not taken");
+                    }
+                    if page_cache::mapped_folio_write_enabled(phys) != Some(true) {
+                        return Err("a re-dirtied page is not writable on the peer");
+                    }
+                    stored.write(0, &[0x92]);
+                    Ok(())
+                })();
+                peer.finish(outcome);
+            },
+            pinned(cpu),
+        );
+        if !wait_until(2_000_000_000, || second.done.load(Ordering::Acquire)) {
+            return Err("the peer never stored after the writeback");
+        }
+        if let Some(why) = *second.failed.lock() {
+            return Err(why);
+        }
+        // The re-dirtied byte reaches the device on the next writeback.
+        let synced = poll(writeback::filemap_write_and_wait_range(
+            &node.wb,
+            0,
+            u64::MAX,
+        ));
+        if synced != Some(Ok(())) || fx.disk.page(1, 0) != Some(0x92) {
+            return Err("the re-dirtied byte did not reach the device");
+        }
+        if page_cache::mapped_folio_write_enabled(phys) != Some(false) {
+            return Err("a written page is still writable through its mapping");
+        }
+        Ok(())
+    })();
+    page_cache::release_mapped_folio(phys);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "filesystem/writeback",
+    smoke_writeback_mkclean_seen_by_second_cpu
 );
