@@ -17,6 +17,10 @@ fn limits(fan: bool) -> Limits {
         software_shutdown_c: 118,
         fan_max_rpm: fan.then_some(3300),
         ppt_table_w: 203,
+        ppt_min_w: 142,
+        ppt_max_w: 203,
+        gfx_fine_grained: true,
+        uclk_fine_grained: false,
         thermal_controller: 0x13,
         dc_by_gpio: false,
     }
@@ -178,7 +182,7 @@ kernel_test_in!(
 
 fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
     let names = attributes(true);
-    if names.len() != 37 || !names.contains(&"fan1_target") || !names.contains(&"fan1_enable") {
+    if names.len() != 39 || !names.contains(&"fan1_target") || !names.contains(&"fan1_enable") {
         return TestResult::Fail("SMU11 fan attributes");
     }
     if attributes(false)
@@ -190,7 +194,13 @@ fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
     let mut smu = owner(77);
     // Without board limits a limit reads empty, never as a fake zero.
     let bare = state(None, None);
-    for name in ["temp2_crit", "fan1_max", "power1_cap_default"] {
+    for name in [
+        "temp2_crit",
+        "fan1_max",
+        "power1_cap_default",
+        "power1_cap_min",
+        "power1_cap_max",
+    ] {
         if !run(show(&mut smu, Some(&bare), name)).unwrap().is_empty() {
             return TestResult::Fail("fake value before data");
         }
@@ -222,6 +232,8 @@ fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
         ("power1_input", "171000000\n"),
         ("power1_cap", "186000000\n"),
         ("power1_cap_default", "186000000\n"),
+        ("power1_cap_min", "142000000\n"),
+        ("power1_cap_max", "203000000\n"),
         ("freq1_input", "2554000000\n"),
         ("freq2_input", "1000000000\n"),
     ] {
@@ -243,6 +255,78 @@ fn navi22_hwmon_follows_linux_amdgpu_units_and_visibility() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/navi22-power",
     navi22_hwmon_follows_linux_amdgpu_units_and_visibility
+);
+
+/// A `power1_cap` write is validated like Linux's `smu_set_ppt_limit`:
+/// out-of-range values are rejected, never clamped (Linux -EINVAL), and 0
+/// does not mean the default for the current limit type hwmon uses.
+fn navi22_power_cap_write_validates_like_linux() -> TestResult {
+    let limits = Some(limits(true));
+    if power_cap_request(limits, b"186000000\n") != Ok(186)
+        || power_cap_request(limits, b"142000000") != Ok(142)
+        || power_cap_request(limits, b"203000000\n") != Ok(203)
+        || power_cap_request(limits, b"186500000\n") != Ok(186)
+    {
+        return TestResult::Fail("valid cap write");
+    }
+    for bytes in [
+        b"141000000\n".as_slice(),
+        b"204000000\n",
+        b"0\n",
+        b"186W\n",
+        b"",
+    ] {
+        if power_cap_request(limits, bytes) != Err(FsError::InvalidData) {
+            return TestResult::Fail("out-of-range cap write must be rejected");
+        }
+    }
+    if power_cap_request(None, b"186000000\n") != Err(FsError::NoDevice) {
+        return TestResult::Fail("cap write without board limits");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    navi22_power_cap_write_validates_like_linux
+);
+
+/// `pp_dpm_*` files are Linux's `smu_cmn_print_dpm_clk_levels`: the DPM
+/// levels with the current level marked, a fine-grained clock's range
+/// instead of a level list, and deep sleep as an `S:` line.
+fn navi22_pp_dpm_renders_linux_format() -> TestResult {
+    // Discrete: the current level is marked, the rest carry a trailing space.
+    if render_pp_dpm(&[500, 1000, 2000], 1000, false) != "0: 500Mhz \n1: 1000Mhz *\n2: 2000Mhz \n" {
+        return TestResult::Fail("discrete level marking");
+    }
+    // Within 25 MHz of a level marks that level.
+    if render_pp_dpm(&[500, 1000, 2000], 1010, false) != "0: 500Mhz \n1: 1000Mhz *\n2: 2000Mhz \n" {
+        return TestResult::Fail("25 MHz level match");
+    }
+    // Deep sleep: the S: line, then levels numbered from 1, no mark.
+    if render_pp_dpm(&[500, 1000, 2000], 200, false)
+        != "S: 200Mhz *\n1: 500Mhz \n2: 1000Mhz \n3: 2000Mhz \n"
+    {
+        return TestResult::Fail("deep sleep levels");
+    }
+    // Fine-grained: the current clock at the max, between min and max, and
+    // in deep sleep.
+    if render_pp_dpm(&[500, 2622], 2622, true) != "0: 500Mhz \n1: 2622Mhz *\n"
+        || render_pp_dpm(&[500, 2622], 1830, true) != "0: 500Mhz \n1: 1830Mhz *\n2: 2622Mhz \n"
+        || render_pp_dpm(&[500, 2622], 200, true) != "S: 200Mhz *\n1: 500Mhz \n2: 2622Mhz \n"
+    {
+        return TestResult::Fail("fine-grained range");
+    }
+    // A single-level fine-grained table prints the one level.
+    if render_pp_dpm(&[1000], 1000, true) != "0: 1000Mhz *\n"
+        || !render_pp_dpm(&[], 1000, false).is_empty()
+    {
+        return TestResult::Fail("single or empty level table");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    navi22_pp_dpm_renders_linux_format
 );
 
 /// A failed read is that read's errno and nothing else: static attributes
@@ -417,4 +501,41 @@ fn smu_temp_provider_fuses_into_power_snapshot() -> TestResult {
 kernel_test_in!(
     "drivers/gpu/smu-temp",
     smu_temp_provider_fuses_into_power_snapshot
+);
+
+/// The #3195 surface covers every RDNA2 discrete ASIC, not just Navi22:
+/// `claim_navi22`/`for_pci_id` match Navi21/22/23/24, so the DRM card
+/// dispatch serves all four from the Navi22 platform. A foreign vendor
+/// never gets the controls.
+fn rdna2_discrete_dispatch_covers_all_four_asics() -> TestResult {
+    use crate::drm_registry::DrmCard;
+    for profile in crate::amdgpu_rdna2::PROFILES {
+        let card = crate::drm_devfs_bridge::AmdgpuCard::new(
+            alloc::string::String::new(),
+            crate::amdgpu::AMD_VENDOR,
+            profile.pci_ids[0],
+            0,
+            0,
+            None,
+        );
+        if !card.pp_dpm_clocks() {
+            return TestResult::Fail("an RDNA2 discrete DID must get pp_dpm controls");
+        }
+    }
+    let foreign = crate::drm_devfs_bridge::AmdgpuCard::new(
+        alloc::string::String::new(),
+        0x8086,
+        crate::amdgpu_rdna2::NAVI22.pci_ids[0],
+        0,
+        0,
+        None,
+    );
+    if foreign.pp_dpm_clocks() {
+        return TestResult::Fail("a non-AMD card must not get pp_dpm controls");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    rdna2_discrete_dispatch_covers_all_four_asics
 );

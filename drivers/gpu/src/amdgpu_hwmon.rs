@@ -164,52 +164,43 @@ pub(crate) fn show(r: &Reading, name: &str) -> String {
 }
 
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`, each
-/// attribute rendered on read by `show`. Returns the node name
-/// (`hwmon<N>`), empty when no node could be registered; the caller
-/// links it under the DRM device node (see
-/// `drm_sysfs_bridge::link_hwmon`), which is what puts it at
-/// `/sys/class/drm/card<N>/device/hwmon/` as on Linux.
+/// attribute rendered on read by `show`. Returns the class index, so the
+/// same device can also be published under its DRM device directory.
 pub(crate) fn publish(
     names: Vec<&'static str>,
     show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
-) -> String {
-    let Some((name, node)) = register_node() else {
-        return String::new();
-    };
+) -> Option<u32> {
+    let (node, index) = register_node()?;
     for name in names {
         narf_filesystem::sysfs::kobject_add_fallible_attr(&node, name, move || show(name));
     }
-    name
+    Some(index)
 }
 
-fn register_node() -> Option<(String, alloc::sync::Arc<narf_filesystem::sysfs::Kobject>)> {
+fn register_node() -> Option<(alloc::sync::Arc<narf_filesystem::sysfs::Kobject>, u32)> {
     use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
     let class = class_register("hwmon");
     let taken = class.child_names();
-    let index = (0..).find(|i| !taken.iter().any(|n| *n == format!("hwmon{i}")))?;
-    let name = format!("hwmon{index}");
-    let node = class_device_register(class, &name);
+    let index = (0u32..).find(|i| !taken.iter().any(|n| *n == format!("hwmon{i}")))?;
+    let node = class_device_register(class, &format!("hwmon{index}"));
     kobject_add_attr(&node, "name", || "amdgpu\n".into());
     // Linux hwmon class devices have no device node, so no DEVNAME/MAJOR.
     narf_filesystem::sysfs::kobject_add_uevent_attr(&node, String::new());
-    Some((name, node))
+    Some((node, index))
 }
 
 /// Publish a hwmon device with selected writable attributes. A failed
 /// read is its errno, whether or not the attribute is writable: the
 /// fallible writable helper carries the show error to the reader instead
-/// of rendering an empty string. Returns the node name (`hwmon<N>`),
-/// empty when no node could be registered.
+/// of rendering an empty string. Returns the class index.
 pub(crate) fn publish_writable(
     names: Vec<&'static str>,
     show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
     writable: &[&'static str],
     store: fn(&'static str, &[u8]) -> Result<(), narf_filesystem::FsError>,
-) -> String {
+) -> Option<u32> {
     use narf_filesystem::sysfs::{kobject_add_fallible_attr, kobject_add_fallible_writable_attr};
-    let Some((name, node)) = register_node() else {
-        return String::new();
-    };
+    let (node, index) = register_node()?;
     for name in names {
         if writable.contains(&name) {
             kobject_add_fallible_writable_attr(
@@ -222,7 +213,42 @@ pub(crate) fn publish_writable(
             kobject_add_fallible_attr(&node, name, move || show(name));
         }
     }
-    name
+    Some(index)
+}
+
+/// Publish a hwmon node under a device directory (`parent/hwmon/hwmon<N>`,
+/// the Linux path for a DRM device's hwmon node), with the same attributes,
+/// show and store as the `/sys/class/hwmon/hwmon<N>` node. `index` is the
+/// class node's index, so both paths name the same device. Idempotent: a
+/// re-populate finds the existing node and its attributes.
+pub(crate) fn publish_under_device(
+    parent: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
+    index: u32,
+    names: Vec<&'static str>,
+    show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
+    writable: &[&'static str],
+    store: fn(&'static str, &[u8]) -> Result<(), narf_filesystem::FsError>,
+) {
+    use narf_filesystem::sysfs::{
+        get_or_create_child, kobject_add_attr, kobject_add_fallible_attr,
+        kobject_add_fallible_writable_attr,
+    };
+    let hwmon_dir = get_or_create_child(parent, "hwmon");
+    let node = get_or_create_child(&hwmon_dir, &format!("hwmon{index}"));
+    kobject_add_attr(&node, "name", || "amdgpu\n".into());
+    narf_filesystem::sysfs::kobject_add_uevent_attr(&node, String::new());
+    for name in names {
+        if writable.contains(&name) {
+            kobject_add_fallible_writable_attr(
+                &node,
+                name,
+                move || show(name),
+                move |b| store(name, b),
+            );
+        } else {
+            kobject_add_fallible_attr(&node, name, move || show(name));
+        }
+    }
 }
 
 /// `kstrtou32(buf, 10)` as sysfs stores parse it: decimal, optional

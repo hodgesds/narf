@@ -156,6 +156,21 @@ pub const CEZANNE: u16 = 0x1638;
 /// GFX9 + DCN 2.0. PCI ID 0x1636 per Linux. The pre-audit
 /// constant was 0x1638 which is actually Cezanne — fixed.
 pub const RENOIR: u16 = 0x1636;
+
+/// Whether this PCI identity is an APU whose telemetry owner can attach
+/// (Renoir-family V12, Rembrandt/Raphael V13). The DRM device-directory
+/// dispatch uses this, not the controller's `is_apu`: the card carries
+/// only its PCI ids. Phoenix registers no DRM card, so it never reaches
+/// a device-directory dispatch; Strix attaches no telemetry, so its
+/// class node (and hence its device node) never exists.
+pub fn is_apu_pci_id(vendor: u16, device: u16) -> bool {
+    vendor == AMD_VENDOR
+        && (device == RENOIR
+            || device == CEZANNE
+            || device == LUCIENNE
+            || device == BARCELO
+            || crate::amdgpu_rdna2::apu_for_pci_id(vendor, device).is_some())
+}
 /// Navi 22 (Radeon RX 6700/6750 family).
 pub const NAVI22: u16 = 0x73DF;
 /// Navi 31 (Radeon RX 7900 family).

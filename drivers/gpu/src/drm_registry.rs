@@ -130,6 +130,36 @@ pub trait DrmCard: Send + Sync {
         Err(narf_filesystem::FsError::Unsupported)
     }
 
+    /// Whether this card publishes `pp_dpm_sclk`/`pp_dpm_mclk` (a DPM
+    /// level table exists for GFXCLK/UCLK). Static: a populate-time live
+    /// read would ask the SMU before the card is ready. Linux ref:
+    /// `amdgpu_get_pp_dpm_clock`.
+    fn pp_dpm_clocks(&self) -> bool {
+        false
+    }
+
+    /// Live `pp_dpm_sclk` text; the read's error when the SMU cannot
+    /// answer.
+    fn pp_dpm_sclk(&self) -> Result<alloc::string::String, narf_filesystem::FsError> {
+        Err(narf_filesystem::FsError::Unsupported)
+    }
+
+    /// Live `pp_dpm_mclk` text; the read's error when the SMU cannot
+    /// answer.
+    fn pp_dpm_mclk(&self) -> Result<alloc::string::String, narf_filesystem::FsError> {
+        Err(narf_filesystem::FsError::Unsupported)
+    }
+
+    /// Publish this card's hwmon node under its PCI device directory
+    /// (`.../device/hwmon/hwmon<N>`), the Linux path, in addition to the
+    /// `/sys/class/hwmon/hwmon<N>` node the power module publishes at boot.
+    /// Default: no hwmon device under the device directory.
+    fn populate_hwmon_device_dir(
+        &self,
+        _dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>,
+    ) {
+    }
+
     /// Immutable, firmware-derived Intel capabilities for this card instance.
     /// This is neither an engine inventory nor a submission-readiness claim.
     #[cfg(feature = "intel")]

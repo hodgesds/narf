@@ -217,6 +217,10 @@ pub struct Info {
     pub thermal_controller: u8,
     pub software_shutdown_celsius: u16,
     pub oem_quirk: bool,
+    /// The overdrive minimum power percentage from the outer powerplay
+    /// table, when the board supports PPT overdrive; `None` otherwise.
+    /// `Limits::ppt_range` turns it into the `power1_cap` minimum.
+    pub od_power_min_percent: Option<u32>,
 }
 /// Immutable board configuration. Bytes can be inspected but not modified;
 /// only this module constructs the image accepted by the SMU upload path.
@@ -400,6 +404,11 @@ fn prepare_for<'a>(
             thermal_controller: table[21],
             // linux: n/a (smu_11_0_7_powerplay_table.software_shutdown_temp at byte 28, probe-verified; header not in checker sets)
             software_shutdown_celsius: u16_at(table, 28),
+            // linux: n/a (smu_11_0_7_overdrive_table.cap[ODCAP_POWER_LIMIT] at
+            // byte 197, min[ODSETTING_POWERPERCENTAGE] at byte 514)
+            od_power_min_percent: crate::amdgpu_smu_navi22_telemetry::overdrive_ppt_min_percent(
+                table,
+            ),
             oem_quirk,
         },
     })

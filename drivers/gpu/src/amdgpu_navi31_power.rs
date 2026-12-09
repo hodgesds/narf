@@ -20,10 +20,13 @@
 //! run loop lands and drives `Monitor::handle` — today no production
 //! caller of it exists, so the counter stays zero. `power1_cap` is validated
 //! by [`power_cap_request`] but not writable until the platform can apply
-//! it, so hwmon publishes read-only.
+//! it, so hwmon publishes read-only — under the class node and, since
+//! #3195's all-ASIC extension, under the DRM device directory too, with
+//! the same attributes. Both nodes stay empty (limits unknown, no
+//! measurements) until the SMU owner lands; nothing here is faked.
 use crate::amdgpu_smu_navi31_telemetry::{Limits, Metrics, CRIT_HYST_MILLI};
 use alloc::{string::String, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -213,15 +216,48 @@ pub fn show(snapshot: Option<&Snapshot>, metrics: Option<Metrics>, name: &str) -
 }
 
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`.
-/// Read-only until the platform can apply `power1_cap` writes.
+/// Read-only until the platform can apply `power1_cap` writes. Records
+/// the class index, for the device-directory node of the same device.
 pub fn publish(limits: Option<Limits>) {
-    // No runtime SMU owner to link from yet (#2464, #2459): the node
-    // name is dropped, so no `/sys/class/drm/card<N>/device/hwmon/`
-    // link is recorded until the platform can name its device.
-    let _ = crate::amdgpu_hwmon::publish(
+    let index = crate::amdgpu_hwmon::publish(
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
         // No runtime SMU owner to read the metrics table from yet.
         |name| Ok(show(snapshot().as_ref(), None, name)),
+    );
+    if let Some(index) = index {
+        CLASS_INDEX.store(index, Ordering::Release);
+    }
+}
+
+/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// device-directory node of the same device.
+static CLASS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+static DEVICE_PUBLISHED: AtomicBool = AtomicBool::new(false);
+
+/// No attribute is writable until the SMU owner lands, so no store ever
+/// runs; the shared helper still takes one. Refuse, never accept-and-drop.
+fn store(_name: &str, _bytes: &[u8]) -> Result<(), FsError> {
+    Err(FsError::InvalidData)
+}
+
+/// Publish this card's hwmon node under its PCI device directory
+/// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
+/// as the class node. No-op until the class node exists: the skeleton
+/// platform seeds during boot, before the Stage::Late DRM projection
+/// populates the device directory. A re-populate finds the existing node.
+pub fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
+    let index = CLASS_INDEX.load(Ordering::Acquire);
+    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let limits = snapshot().and_then(|s| s.limits);
+    crate::amdgpu_hwmon::publish_under_device(
+        dev_kobj,
+        index,
+        attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
+        |name| Ok(show(snapshot().as_ref(), None, name)),
+        &[],
+        store,
     );
 }
 

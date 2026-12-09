@@ -17,11 +17,12 @@
 //! is driven by the THM/CTF interrupts there, as in Linux.
 //!
 //! Fan control stays automatic (PMFW FAN_CONTROL); NARF exposes none of
-//! sienna_cichlid's fan or power-limit setters, so every attribute is
-//! read-only. Nothing here changes clocks, limits or protection.
+//! sienna_cichlid's fan setters. `power1_cap` is writable through PMFW's
+//! `SetPptLimit`, validated against the board's powerplay range; nothing
+//! here changes clocks or protection.
 use crate::amdgpu_smu_navi22 as smu;
 use crate::amdgpu_smu_navi22_telemetry::{Limits, Metrics, Sensor, Value, CRIT_HYST_MILLI};
-use alloc::{string::String, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -104,7 +105,9 @@ impl Source for Owner {
 /// Linux amdgpu hwmon attribute names for an SMU11 dGPU: SMU11 has RPM
 /// setters, so `fan1_target`/`fan1_enable` are visible with a fan.
 pub(crate) fn attributes(fan: bool) -> Vec<&'static str> {
-    crate::amdgpu_hwmon::attributes(fan, true)
+    let mut names = crate::amdgpu_hwmon::attributes(fan, true);
+    names.extend_from_slice(&["power1_cap_min", "power1_cap_max"]);
+    names
 }
 
 /// What a hwmon attribute reads from the SMU owner; None for the labels and
@@ -145,8 +148,8 @@ fn reading(state: Option<&Snapshot>, value: Option<Value>) -> crate::amdgpu_hwmo
         power_cap_default_w: state
             .and_then(|s| s.ppt_default_w)
             .or(l.map(|l| l.ppt_table_w.into())),
-        // power1_cap_{min,max} are not listed for SMU11: the cap is
-        // read-only here.
+        power_cap_min_w: l.map(|l| l.ppt_min_w),
+        power_cap_max_w: l.map(|l| l.ppt_max_w),
         ..Default::default()
     };
     match value {
@@ -188,7 +191,45 @@ pub(crate) async fn show(
     Ok(crate::amdgpu_hwmon::show(&reading(state, value), name))
 }
 
+/// A `power1_cap` write in microwatts, as amdgpu_hwmon_set_power_cap: the
+/// watt value must lie in the board's non-overdrive range (smu_set_ppt_limit
+/// -EINVAL otherwise; 0 there means the default only for the default limit
+/// type, which hwmon does not use).
+pub(crate) fn power_cap_request(limits: Option<Limits>, bytes: &[u8]) -> Result<u32, FsError> {
+    let microwatts = crate::amdgpu_hwmon::parse_u32(bytes).ok_or(FsError::InvalidData)?;
+    let watts = microwatts / 1_000_000;
+    let limits = limits.ok_or(FsError::NoDevice)?;
+    if watts < limits.ppt_min_w || watts > limits.ppt_max_w || watts == 0 {
+        return Err(FsError::InvalidData);
+    }
+    Ok(watts)
+}
+fn store(name: &'static str, bytes: &[u8]) -> Result<(), FsError> {
+    if name != "power1_cap" {
+        return Err(FsError::OperationNotPermitted);
+    }
+    let watts = power_cap_request(snapshot().and_then(|s| s.limits), bytes)?;
+    // sysfs stores run in a syscall; the SMU exchange needs the async
+    // platform owner, so apply on the executor. `power1_cap` reads PMFW
+    // on every read, so the new limit is visible without recording it.
+    narf_scheduler::spawn(async move {
+        if let Err(e) = crate::amdgpu_navi22_platform::set_power_cap(watts).await {
+            use core::fmt::Write as _;
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: navi22 power1_cap {watts} W refused: {e:?}"
+            );
+        }
+    });
+    Ok(())
+}
+
 static PUBLISHED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// device-directory node of the same device.
+static CLASS_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+static DEVICE_PUBLISHED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// The state a new owner starts from: no reading, no reads, nothing
 /// refused. Spawns nothing and asks PMFW nothing.
@@ -230,18 +271,107 @@ pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String,
 /// Seed limits and publish hwmon once for the current owner. A recovered
 /// owner calls this again: the hwmon node persists. `ppt_default_w` is the
 /// PMFW limit the platform read once for this owner; a failed read keeps
-/// the previous owner's. Returns the hwmon node name (`hwmon<N>`) on the
-/// first publish, empty afterwards — the caller links it under the DRM
-/// device node only once.
-pub(crate) fn start(limits: Option<Limits>, ppt_default_w: Option<u32>) -> String {
+/// the previous owner's.
+pub(crate) fn start(limits: Option<Limits>, ppt_default_w: Option<u32>) {
     seed(limits, ppt_default_w);
     if !PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
-        return crate::amdgpu_hwmon::publish(
+        if let Some(index) = crate::amdgpu_hwmon::publish_writable(
             attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
             |name| narf_filesystem::wait_sync(show(&mut Owner, snapshot().as_ref(), name)),
-        );
+            &["power1_cap"],
+            store,
+        ) {
+            CLASS_INDEX.store(index, core::sync::atomic::Ordering::Release);
+        }
     }
-    String::new()
+}
+
+/// Publish this card's hwmon node under its PCI device directory
+/// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
+/// as the class node. No-op until the class node exists: the power owner
+/// starts during boot, before the Stage::Late DRM projection populates
+/// the device directory. A re-populate finds the existing node.
+pub(crate) fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
+    let index = CLASS_INDEX.load(core::sync::atomic::Ordering::Acquire);
+    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let limits = snapshot().and_then(|s| s.limits);
+    crate::amdgpu_hwmon::publish_under_device(
+        dev_kobj,
+        index,
+        attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
+        |name| narf_filesystem::wait_sync(show(&mut Owner, snapshot().as_ref(), name)),
+        &["power1_cap"],
+        store,
+    );
+}
+
+/// Linux `smu_cmn_freqs_match`: two frequencies are the same DPM level
+/// when within 25 MHz.
+fn freqs_match(a: u32, b: u32) -> bool {
+    a.abs_diff(b) <= 25
+}
+
+/// One `"%d: %uMhz %s\n"` level line, as Linux prints it (a trailing space
+/// when the level is not the current one).
+fn dpm_level_line(index: u32, freq_mhz: u32, marked: bool) -> String {
+    format!("{index}: {freq_mhz}Mhz {}\n", if marked { "*" } else { "" })
+}
+
+/// One `pp_dpm_*` file, in Linux's `smu_cmn_print_dpm_clk_levels` format:
+/// the clock's DPM levels with the current level marked. `levels` is the
+/// clock's enumerated DPM table (ascending, min first); `current_mhz` is
+/// the current clock from the metrics table; `fine_grained` is the clock's
+/// `DpmDescriptor.SnapToDiscrete == 0`. A fine-grained clock with more
+/// than one level prints its range (min, max, the current clock inserted
+/// as its own marked level when it matches neither); a discrete clock, or
+/// a single-level table, prints every level. A current clock below half
+/// the minimum is deep sleep: an `S:` line, then the levels numbered from
+/// 1 with no mark. (Linux's October 2026 "mark the current dpm clock
+/// level active" change — nearest-level marking for discrete tables, deep
+/// sleep below the minimum instead of below half of it — is not mirrored
+/// yet.)
+pub(crate) fn render_pp_dpm(levels: &[u32], current_mhz: u32, fine_grained: bool) -> String {
+    let mut out = String::new();
+    let Some(&min_mhz) = levels.first() else {
+        return out;
+    };
+    let max_mhz = levels[levels.len() - 1];
+    if current_mhz < min_mhz / 2 {
+        out.push_str(&format!("S: {current_mhz}Mhz *\n"));
+        if fine_grained && levels.len() > 1 {
+            out.push_str(&dpm_level_line(1, min_mhz, false));
+            out.push_str(&dpm_level_line(2, max_mhz, false));
+        } else {
+            for (i, &freq) in levels.iter().enumerate() {
+                out.push_str(&dpm_level_line(i as u32 + 1, freq, false));
+            }
+        }
+        return out;
+    }
+    if fine_grained && levels.len() > 1 {
+        if freqs_match(current_mhz, min_mhz) {
+            out.push_str(&dpm_level_line(0, min_mhz, true));
+            out.push_str(&dpm_level_line(1, max_mhz, false));
+        } else if freqs_match(current_mhz, max_mhz) {
+            out.push_str(&dpm_level_line(0, min_mhz, false));
+            out.push_str(&dpm_level_line(1, max_mhz, true));
+        } else {
+            out.push_str(&dpm_level_line(0, min_mhz, false));
+            out.push_str(&dpm_level_line(1, current_mhz, true));
+            out.push_str(&dpm_level_line(2, max_mhz, false));
+        }
+        return out;
+    }
+    for (i, &freq) in levels.iter().enumerate() {
+        out.push_str(&dpm_level_line(
+            i as u32,
+            freq,
+            freqs_match(current_mhz, freq),
+        ));
+    }
+    out
 }
 
 /// Refuse further reads: `Busy` across a suspend or recovery, the cause

@@ -102,3 +102,33 @@ kernel_test_in!(
     "drivers/gpu/navi31-power",
     navi31_power_hwmon_reads_limits_and_samples
 );
+
+/// Navi31/32/33 have the device-directory hwmon node but no `pp_dpm_*`
+/// files until the SMU owner lands (#2464, #2459): the dispatch must
+/// refuse the controls, never route them at the Navi22 platform.
+fn rdna3_dispatch_has_hwmon_but_no_pp_dpm_controls() -> TestResult {
+    use crate::drm_registry::DrmCard;
+    for device in crate::amdgpu_rdna3::KNOWN_DEVICES {
+        let card = crate::drm_devfs_bridge::AmdgpuCard::new(
+            alloc::string::String::new(),
+            crate::amdgpu::AMD_VENDOR,
+            device.did,
+            0,
+            0,
+            None,
+        );
+        if card.pp_dpm_clocks() {
+            return TestResult::Fail("an RDNA3 DID must not get pp_dpm controls");
+        }
+        if card.pp_dpm_sclk() != Err(FsError::Unsupported)
+            || card.pp_dpm_mclk() != Err(FsError::Unsupported)
+        {
+            return TestResult::Fail("an RDNA3 DID must refuse pp_dpm reads");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi31-power",
+    rdna3_dispatch_has_hwmon_but_no_pp_dpm_controls
+);

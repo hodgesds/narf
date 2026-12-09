@@ -247,6 +247,12 @@ pub unsafe fn prepare(framebuffer: Option<GenericFb>) -> Result<Option<bool>, Er
         let range = framebuffer_range(gpu.vram.base..end, framebuffer)?;
         let affected = range.is_some();
         amdgpu_rdna3::publish(Some(chip));
+        // No SMU owner yet (#2464, #2459), so no board limits and no
+        // measurements: the hwmon node publishes with its attributes
+        // only, under the class node and (via the DRM projection) the
+        // device directory, and fills in when the owner lands. The
+        // seed is idempotent; a second claim is refused above.
+        crate::amdgpu_navi31_power::seed(None);
         let skeleton = Skeleton {
             chip,
             gc_version: chip.gc_version(),

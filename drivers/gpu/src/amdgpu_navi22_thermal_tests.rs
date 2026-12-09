@@ -23,6 +23,13 @@ fn limits(shutdown_c: u16) -> Limits {
         software_shutdown_c: shutdown_c,
         fan_max_rpm: Some(3300),
         ppt_table_w: 203,
+        // Same board as the power-service fixture: PPT overdrive with a
+        // 30% minimum (ppt_range(203, Some(30)) = (142, 203)) and a
+        // fine-grained GFXCLK / discrete UCLK.
+        ppt_min_w: 142,
+        ppt_max_w: 203,
+        gfx_fine_grained: true,
+        uclk_fine_grained: false,
         thermal_controller: 0x13,
         dc_by_gpio: false,
     }

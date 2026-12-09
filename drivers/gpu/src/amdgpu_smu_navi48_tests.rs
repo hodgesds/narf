@@ -347,7 +347,9 @@ fn rdna4_dpm_levels_walk_the_full_table() -> TestResult {
     let (_pool, mut e) = pstate_engine();
     e.io.dpm_count = 3;
     let before = e.io.commands.len();
-    assert_eq!(run(e.dpm_levels(0)), Ok(alloc::vec![3100, 3100, 3100]));
+    let (levels, fine_grained) = run(e.dpm_levels(0)).unwrap();
+    assert_eq!(levels, alloc::vec![3100, 3100, 3100]);
+    assert!(!fine_grained);
     assert_eq!(
         e.io.commands[before..],
         [(0x1f, 0xff), (0x1f, 0), (0x1f, 1), (0x1f, 2),]
@@ -360,6 +362,47 @@ fn rdna4_dpm_levels_walk_the_full_table() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/navi48", rdna4_dpm_levels_walk_the_full_table);
+
+/// `pp_dpm_*` enumeration: the 0xff count read, then one read per level,
+/// with the fine-grained flag from bit 31 of the count response. The
+/// fake's default count is `0x8000_0002` (fine-grained, two levels);
+/// a bare `2` is the same table discrete. A malformed count is
+/// `Invalid` with the owner reusable, like the pstate path above.
+fn rdna4_dpm_levels_enumerate_and_flag_fine_grained() -> TestResult {
+    let (_pool, mut e) = pstate_engine();
+    let before = e.io.commands.len();
+    let (levels, fine_grained) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
+    assert_eq!(levels, vec![3100, 3100]);
+    assert!(fine_grained);
+    assert_eq!(
+        &e.io.commands[before..],
+        &[(0x1f, 0xff), (0x1f, 0), (0x1f, 1)]
+    );
+    let before = e.io.commands.len();
+    let (levels, fine_grained) = run(e.dpm_levels(PPCLK_UCLK)).unwrap();
+    assert_eq!(levels, vec![1258, 1258]);
+    assert!(fine_grained);
+    assert_eq!(
+        &e.io.commands[before..],
+        &[(0x1f, 0x200ff), (0x1f, 0x20000), (0x1f, 0x20001)]
+    );
+    e.io.dpm_count = 2;
+    let (levels, fine_grained) = run(e.dpm_levels(PPCLK_GFXCLK)).unwrap();
+    assert_eq!(levels, vec![3100, 3100]);
+    assert!(!fine_grained);
+    for count in [0, 0x8000_0000, 0x100, u32::MAX] {
+        e.io.dpm_count = count;
+        assert_eq!(run(e.dpm_levels(PPCLK_GFXCLK)), Err(Error::Invalid));
+        assert_eq!(e.state, State::DisplayPowerReady);
+    }
+    e.io.dpm_count = 2;
+    assert!(run(e.dpm_levels(PPCLK_GFXCLK)).is_ok());
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi48",
+    rdna4_dpm_levels_enumerate_and_flag_fine_grained
+);
 
 /// A `pp_dpm_*` pin is SoftMax then SoftMin on that domain, with
 /// SMU14's `+1` rounding on the maximum that `set_gfx_level` applies;

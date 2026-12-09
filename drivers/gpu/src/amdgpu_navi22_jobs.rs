@@ -319,7 +319,8 @@ mod tests {
         let mut jobs = Jobs::new(7);
         let (gfx, sdma, other) = (ticket(7, 0, 5), ticket(7, 2, 3), ticket(7, 1, 9));
         for t in [gfx, sdma, other] {
-            jobs.emitted(t, &Arc::default());
+            jobs.queued(t, &Arc::default());
+            jobs.published(t, t, 0);
         }
         jobs.observe_ring(0, 5);
         if !jobs.retired(gfx) || jobs.retired(sdma) || jobs.retired(other) {
@@ -494,6 +495,7 @@ impl Jobs {
     /// newly completed jobs and stamp their signal times. Other rings'
     /// cached sequences — and their pending jobs — are untouched, so one
     /// ring's IRQ never re-samples or retires another's work.
+    /// Queued jobs have no hardware fence yet and never complete here.
     pub fn observe_ring(&mut self, ring: usize, seq: u32) {
         if self.terminal.is_some() {
             return;
@@ -508,20 +510,31 @@ impl Jobs {
         let completed = self.completed;
         let epoch = self.epoch;
         let now = narf_time::wall::monotonic_ns().max(1);
-        let signalled_at = &mut self.signalled_at;
-        self.pending.retain(|(ticket, _, _)| {
-            if ring_id(*ticket) != ring {
-                return true;
-            }
-            let done = super::job_done(epoch, completed, *ticket);
-            if done {
-                if signalled_at.len() == SIGNAL_TIMES {
-                    signalled_at.pop_front();
+        let done: Vec<(u64, u64)> = self
+            .pending
+            .iter()
+            .filter_map(|(ticket, hw, _, _)| match hw {
+                Some(hw) if ring_id(*ticket) == ring && super::job_done(epoch, completed, *hw) => {
+                    Some((*ticket, *hw))
                 }
-                signalled_at.push_back((*ticket, now));
+                _ => None,
+            })
+            .collect();
+        for (ticket, hw) in &done {
+            let id = ring_id(*ticket);
+            self.done_ticket[id] = *ticket as u32;
+            // A job whose fence was force-completed by an engine reset
+            // keeps its error after its hardware ticket is forgotten.
+            if self.cancelled.iter().any(|&r| forced(epoch, r, *hw)) {
+                self.fail(*ticket, FsError::Canceled);
             }
-            !done
-        });
+            if self.signalled_at.len() == SIGNAL_TIMES {
+                self.signalled_at.pop_front();
+            }
+            self.signalled_at.push_back((*ticket, now));
+        }
+        self.pending
+            .retain(|(ticket, _, _, _)| !done.iter().any(|(t, _)| t == ticket));
     }
     pub fn observe(&mut self, completed: [u32; RING_IDS]) {
         if self.terminal.is_some() {

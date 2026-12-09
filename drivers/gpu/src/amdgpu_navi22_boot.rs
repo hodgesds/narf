@@ -3435,6 +3435,15 @@ impl ColdBoot {
             .await
             .map_err(Error::Smu)
     }
+    /// hwmon `power1_cap`: the PPT0 limit in watts, through PMFW.
+    pub(crate) async fn set_power_cap(&mut self, watts: u32) -> Result<(), Error> {
+        let mut slot = smu::lock().await;
+        slot.as_mut()
+            .ok_or(Error::Invalid)?
+            .set_ppt_limit(watts)
+            .await
+            .map_err(Error::Smu)
+    }
     /// The probed PCI vendor/device IDs, for the hwmon sysfs link.
     pub(crate) fn pci_ids(&self) -> (u16, u16) {
         (

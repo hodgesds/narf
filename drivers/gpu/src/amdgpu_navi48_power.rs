@@ -533,9 +533,40 @@ pub(crate) async fn pp_dpm(clock: crate::amdgpu_pp_dpm::Clock) -> Result<String,
 }
 
 /// Publish `/sys/class/hwmon/hwmon<N>` (first free N) named `amdgpu`.
-/// Returns the node name (`hwmon<N>`).
-pub(crate) fn publish(limits: Option<Limits>) -> String {
-    crate::amdgpu_hwmon::publish_writable(
+/// Returns the class index, for the device-directory node of the same
+/// device.
+pub(crate) fn publish(limits: Option<Limits>) -> Option<u32> {
+    let index = crate::amdgpu_hwmon::publish_writable(
+        attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
+        |name| narf_filesystem::wait_sync(show(&mut Owner, snapshot().as_ref(), name)),
+        &["power1_cap"],
+        store,
+    );
+    if let Some(index) = index {
+        CLASS_INDEX.store(index, core::sync::atomic::Ordering::Release);
+    }
+    index
+}
+
+/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// device-directory node of the same device.
+static CLASS_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+static DEVICE_PUBLISHED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Publish this card's hwmon node under its PCI device directory
+/// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
+/// as the class node. No-op until the class node exists; a re-populate
+/// finds the existing node.
+pub(crate) fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
+    let index = CLASS_INDEX.load(core::sync::atomic::Ordering::Acquire);
+    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let limits = snapshot().and_then(|s| s.limits);
+    crate::amdgpu_hwmon::publish_under_device(
+        dev_kobj,
+        index,
         attributes(limits.is_some_and(|l| l.fan_max_rpm.is_some())),
         |name| narf_filesystem::wait_sync(show(&mut Owner, snapshot().as_ref(), name)),
         &["power1_cap"],
@@ -545,17 +576,15 @@ pub(crate) fn publish(limits: Option<Limits>) -> String {
 
 /// Seed the owner's state and publish hwmon. Call once, after the retained
 /// boot succeeded. Nothing is spawned: sensors are read when asked for.
-/// Returns the hwmon node name (`hwmon<N>`) on the first publish, empty
-/// afterwards — the caller links it under the DRM device node only once.
-pub(crate) fn start(seed: Seed) -> String {
+pub(crate) fn start(seed: Seed) {
     {
         let mut published = SNAPSHOT.lock();
         if published.is_some() {
-            return String::new();
+            return;
         }
         *published = Some(seed.snapshot());
     }
-    publish(seed.limits)
+    publish(seed.limits);
 }
 
 /// Refuse reads and controls before reset or suspend (Linux -EBUSY from
