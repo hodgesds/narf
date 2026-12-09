@@ -111,7 +111,7 @@ static FS_MOUNTS_TABLE: TaskMapTable<FsMounts> = [const { TaskMapShard::new() };
 /// L2 dual-writes these alongside the string tables; the strings stay
 /// authoritative and the pins are written but not read until L3 cuts
 /// resolution over to them. Refs #3177.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FsPath {
     /// The directory itself.
     pub dentry: alloc::sync::Arc<narf_filesystem::Dentry>,
@@ -123,7 +123,7 @@ pub struct FsPath {
 
 /// One fs_struct's two pins, keyed by [`fs_key`] exactly as the three
 /// string tables are today.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FsPaths {
     /// `None` = the initial root, as `ROOT_DIR_TABLE` has it today.
     pub root: Option<FsPath>,
