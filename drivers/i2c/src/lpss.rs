@@ -64,12 +64,16 @@ use crate::{I2cBus, I2cError, I2cOp};
 
 // ── ACPI HIDs we recognise ─────────────────────────────────────────
 
+// Only ids Linux binds to an I2C controller: `intel_lpss_acpi_ids`
+// (drivers/mfd/intel-lpss-acpi.c) I2C entries and `dw_i2c_acpi_match`
+// (drivers/i2c/busses/i2c-designware-platdrv.c). INT34C5 (Tiger Lake
+// pinctrl), INTC1009 (mei vsc-tp) and INTC1010 (no Linux match) are not
+// I2C controllers and are not listed.
 const LPSS_I2C_HIDS: &[&str] = &[
-    // Tiger Lake / Alder Lake / Raptor Lake
-    "INT34B7", "INT34BA", "INT34C5", // Skylake / Kaby Lake era
+    // Cannon Lake
+    "INT34B7", "INT34BA", // Sunrise Point
     "INT3446", "INT3447", // Haswell / Broadwell
-    "INT33C2", "INT33C3", "INT3432", "INT3433", // Lakefield / Jasper Lake
-    "INTC1009", "INTC1010", // Older PCI-mode LPSS (Baytrail / Apollo Lake)
+    "INT33C2", "INT33C3", "INT3432", "INT3433", // Bay Trail / Cherry Trail
     "80860F41", "808622C1",
 ];
 

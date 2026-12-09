@@ -12,7 +12,7 @@
 //! - `amd_fch` — an AMD FCH I2C controller driver. The FCH I2C IP is
 //!   the Synopsys DesignWare core lightly relabelled, so the register
 //!   map below is the standard DW-i2c map. Discovery walks the AML
-//!   namespace for `AMDI0010 / AMDI0019 / AMDI0510 / AMDI0011`,
+//!   namespace for `AMDI0010 / AMDI0019 / AMDI0510 / AMD0010`,
 //!   decodes `_CRS` for MMIO base + IRQ, and hands the resulting
 //!   driver instance to the registry.
 //! - `lpss` — Intel PCH LPSS I2C controllers (Tiger Lake / Alder Lake

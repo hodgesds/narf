@@ -248,7 +248,7 @@ kernel_test_in!("drivers-i2c", smoke_amd_fch_transfer_refuses_when_disabled);
 fn smoke_lpss_i2c_recognises_modern_intel_hids() -> TestResult {
     // Tiger Lake / Alder Lake / Raptor Lake — the modern Intel laptop
     // bring-up target. Guard against the list being trimmed.
-    for required in ["INT34B7", "INT34BA", "INT34C5"] {
+    for required in ["INT34B7", "INT34BA", "INT3446", "INT3447"] {
         if !lpss_recognised_hids().contains(&required) {
             return TestResult::Fail("required Intel LPSS HID missing from list");
         }
@@ -1190,7 +1190,7 @@ fn smoke_lpss_ic_clk_table_grounded() -> TestResult {
     if ic_clk_khz_for_hid("INT34B7") != Some(216_000) {
         return TestResult::Fail("CNL I2C clock not grounded at 216 MHz");
     }
-    for ungrounded in ["INT34C5", "INT34BA", "808622C1", "AMDI0019", ""] {
+    for ungrounded in ["INT34BA", "808622C1", "AMDI0019", ""] {
         if ic_clk_khz_for_hid(ungrounded).is_some() {
             return TestResult::Fail("ungrounded HID acquired a clock rate");
         }
