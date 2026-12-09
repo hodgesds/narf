@@ -3445,8 +3445,23 @@ impl MemDir {
                 .ok_or(FsError::NotFound);
         }
 
-        let _source_path_mutation = crate::begin_path_mutation(self, &[old_name]);
-        let _destination_path_mutation = crate::begin_path_mutation(destination, &[new_name]);
+        // A same-directory plain rename moves the cached dentry in place
+        // (Linux `d_move`): the source stays hashed under its new name,
+        // so a pin to it — or to a child of it — survives the rename and
+        // `d_path` renders the new name. Exchange swaps two names and a
+        // cross-directory rename changes the parent, neither of which the
+        // in-place move covers, so those keep the unhash + republish
+        // guards below.
+        let same_dir_plain = core::ptr::eq(self, destination) && flags != RENAME_EXCHANGE;
+        let _source_path_mutation;
+        let _destination_path_mutation: Option<crate::PathMutationGuard>;
+        if same_dir_plain {
+            _source_path_mutation = crate::begin_path_rename(self, old_name, new_name);
+            _destination_path_mutation = None;
+        } else {
+            _source_path_mutation = crate::begin_path_mutation(self, &[old_name]);
+            _destination_path_mutation = Some(crate::begin_path_mutation(destination, &[new_name]));
+        }
 
         let moving_dir = self
             .entries
@@ -3502,6 +3517,10 @@ impl MemDir {
                 }
             }
             drop(entries);
+            // The backing map moved; move the cached dentry with it. A
+            // cold name (nothing cached) returns None and the next lookup
+            // publishes fresh under the new name.
+            crate::rename_dentry_same_dir(self, old_name, new_name);
             self.stamp_rename(self);
             return Ok(());
         }

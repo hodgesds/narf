@@ -695,6 +695,24 @@ pub fn begin_path_mutation(
     parent: &dyn DirOps,
     names: &[&str],
 ) -> PathMutationGuard; // empty names invalidates every child
+
+impl Dentry {
+    pub fn name(&self) -> Option<String>; // sequence-validated d_name
+    pub fn parent(&self) -> Option<Option<Arc<Dentry>>>; // outer None = moved/unhashed
+    pub fn d_path(from: &Dentry, root: &Dentry) -> Option<String>; // Linux d_path
+}
+
+pub fn begin_path_rename(
+    parent: &dyn DirOps,
+    old_name: &str,
+    new_name: &str,
+) -> PathMutationGuard; // guards both chains, unhashes only the destination
+
+pub fn rename_dentry_same_dir(
+    parent: &dyn DirOps,
+    old_name: &str,
+    new_name: &str,
+) -> Option<Arc<Dentry>>; // in-place d_move; None when nothing was cached
 ```
 
 - Resolution is **always scoped to `root`**. There is no path escape.
@@ -732,9 +750,45 @@ pub fn begin_path_mutation(
   inode-operation references or an explicit negative state, and has a
   per-dentry sequence. A mount owns its root dentry. Child dentries retain a
   referenced parent, while the bounded global hash is the lookup index.
-  Replacing, renaming, or unlinking a name first unhashes its dentry and
-  advances that sequence; old bucket snapshots and their objects are reclaimed
-  only after a QSBR grace period.
+  Replacing or unlinking a name first unhashes its dentry and advances that
+  sequence; a same-directory rename instead moves the dentry in place (see
+  below). Old bucket snapshots and their objects are reclaimed only after a
+  QSBR grace period.
+- `Dentry::name()` and `Dentry::parent()` are sequence-validated reads of
+  the cached name and parent (Linux `d_name` and the parent pointer):
+  `None` means the dentry is unhashed or its sequence moved while the field
+  was read, and the caller retries. `Dentry::d_path(from, root)` (an
+  associated function, because `mod pathwalk` is private and only `Dentry`
+  is re-exported, so a free function would be unreachable from userspace)
+  renders the path of `from` relative to `root` by walking parent pointers
+  and prepending names, validating each step's sequence and retrying from
+  scratch on any change, so the result is never a torn mix of old and new
+  names. It returns `None` when `from` is not under `root` or when `from`
+  (or an ancestor below `root`) is unhashed. The root is matched by pointer
+  before its sequence is read, so a detached (unhashed) root can still
+  anchor a render — its name is never rendered.
+- A same-directory rename moves the cached dentry in place (Linux
+  `d_move` for the same-parent case) instead of unhashing it: the caller
+  takes `begin_path_rename(parent, old_name, new_name)`, which guards both
+  hash chains but unhashes only the destination (a rename-over victim is
+  dead from the start; a refused rename leaves the source exactly as it
+  was), and once the backing rename has succeeded calls
+  `rename_dentry_same_dir(parent, old_name, new_name)`, which moves every
+  cached alias of the old name to the new name — same `Arc`, same parent,
+  only the name changes, so a pin to the renamed directory (and any child's
+  parent chain through it) survives the rename and `d_path` renders the new
+  name. The name lives behind an RCU cell so the change is an atomic
+  pointer swap no reader can observe torn, and the sequence is bumped on
+  both sides of the swap so a reader sampling across it retries. The move
+  returns `None` when nothing was cached for the old name (a cold dcache);
+  a negative dentry for the old name is left alone, since the name is still
+  absent. Cross-directory renames and `RENAME_EXCHANGE` keep the unhash +
+  republish path: the moved dentry's parent pointer cannot be re-pointed
+  at the `DirOps` layer, where the new parent dentry is not in hand. The
+  in-memory filesystems (memfs, tmpfs, ramfs — one shared `MemDir`
+  implementation) use the in-place move for plain same-directory renames;
+  the disk-backed filesystems still unhash + republish and can adopt the
+  same two calls when their rename paths are next touched.
 - Path resolution first attempts an RCU dentry walk. Hash buckets are immutable
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
@@ -1826,7 +1880,40 @@ impl VfsRegistry /* and MountNamespace */ {
     pub fn bind_mount_on_top(&self, a: &Cap<MountPoint, Grant>, source: &str,
         target: &str) -> Result<Cap<MountPoint, Write>, FsError>;
 }
+
+/// What a mount-table lookup hands out: the attachment's identity and the
+/// two dentries the pinned walk needs, as plain data. `Mount` itself is
+/// not `Clone` — it owns the unmount capability and mutable atomics — and
+/// a lookup must not mint a second `Mount` claiming the same id with a
+/// fresh handle, so lookups return this instead of a `Mount`.
+pub struct MountLink {
+    pub id: u64, // this attachment's mount id
+    pub root: Arc<Dentry>, // canonical root dentry (vfsmount::mnt_root)
+    pub mountpoint: Option<Arc<Dentry>>, // mnt_mountpoint, if recorded at attach
+    pub parent: Option<u64>, // covering mount's id at attach time (mnt_parent->mnt_id)
+    pub active: Arc<SuperActive>, // this attachment's superblock pin (s_active)
+}
+
+impl MountNamespace {
+    // The attachment grafted at `dentry` (follow-down, Linux __lookup_mnt).
+    pub fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink>;
+    // The attachment with mount id `id` (parent-chain walk, Linux follow_up).
+    pub fn mount_by_id(&self, id: u64) -> Option<MountLink>;
+}
 ```
+
+`Mount` records `mountpoint` (the directory dentry the attachment is
+grafted at) and `parent` (the covering mount's id) at attach time, in
+`attach_arc` / `attach_bind`, and preserves both across namespace snapshot
+copies. The recording is sync best-effort: a mountpoint cold in the dcache
+at attach time records `None` / `None`, and the mount still attaches
+exactly as before — only the follow-down lookup cannot see it. Snapshot
+copies preserve `parent` verbatim, so a copied `parent` names the covering
+mount's id in the *source* namespace. `move_mount_tree` rewrites
+`Mount.path` without refreshing `mountpoint` / `parent`, so a moved mount's
+recorded parentage goes stale. `mount_at_dentry` matches by pointer
+identity on the mountpoint dentry and the topmost attachment wins when
+several mounts stack at one mountpoint.
 
 `FsInstance::magic` is Linux's `sb->s_magic`, which `statfs` reports as
 `f_type`. The `super_magic` module holds Linux's values and `for_fs_type`,
