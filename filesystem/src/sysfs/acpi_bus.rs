@@ -201,6 +201,73 @@ pub(super) fn modalias_in(slot: &Slot, handle: &str) -> Option<String> {
     Some(reg.devices[i].modalias.clone()).filter(|m| !m.is_empty())
 }
 
+/// `acpi_create_platform_device` for the ACPI device of `handle`, bound to
+/// platform driver `driver`: a device named like the ACPI device, under
+/// the primary physical node of its ACPI parent, else under
+/// `/sys/devices/platform`, with `subsystem`, the
+/// `/sys/bus/platform/devices` link, `modalias`, `uevent` (`DRIVER=`,
+/// `MODALIAS=`) and `firmware_node`. Called again, it returns the same
+/// device. `None` for a handle without a present ACPI device, or one that
+/// already has another physical node (Linux creates none then).
+///
+/// LINUX-GAP: no `driver` link, `power/` group or resources; a parent
+/// that Linux would give its own platform device sits under
+/// `/sys/devices/platform` unless NARF created that device first.
+pub fn acpi_platform_device(handle: &str, driver: &str) -> Option<Arc<Kobject>> {
+    platform_device_in(&GLOBAL, handle, driver)
+}
+
+pub(super) fn platform_device_in(slot: &Slot, handle: &str, driver: &str) -> Option<Arc<Kobject>> {
+    let (root, name, modalias, parent, existing) = {
+        let guard = slot.lock();
+        let reg = guard.as_ref()?;
+        let i = index_of(reg, handle)?;
+        let dev = &reg.devices[i];
+        let existing: Vec<Arc<Kobject>> = reg
+            .physical
+            .get(i)
+            .map(|list| list.iter().filter_map(|pn| pn.dev.upgrade()).collect())
+            .unwrap_or_default();
+        let parent = dev
+            .parent
+            .and_then(|p| reg.devices.get(p))
+            .and_then(|p| p.handle.clone());
+        (
+            reg.root.clone(),
+            dev.name.clone(),
+            dev.modalias.clone(),
+            parent,
+            existing,
+        )
+    };
+    // The modalias is empty for a device that is not present, which
+    // acpi_bus_attach never enumerates.
+    if modalias.is_empty() {
+        return None;
+    }
+    if !existing.is_empty() {
+        return existing.into_iter().find(|node| {
+            node.name() == name
+                && node
+                    .get_symlink("subsystem")
+                    .is_some_and(|l| l.ends_with("bus/platform"))
+        });
+    }
+    let parent = parent
+        .and_then(|h| primary_in(slot, &h))
+        .unwrap_or_else(|| get_or_create_child(&get_or_create_child(&root, "devices"), "platform"));
+    let node = get_or_create_child(&parent, &name);
+    let bus = get_or_create_child(&get_or_create_child(&root, "bus"), "platform");
+    let bus_devices = get_or_create_child(&bus, "devices");
+    node.add_symlink("subsystem", rel_link(&node.path(), &bus.path()));
+    bus_devices.add_symlink(name, rel_link(&bus_devices.path(), &node.path()));
+    let alias = format!("{modalias}\n");
+    kobject_add_attr(&node, "modalias", move || alias.clone());
+    kobject_add_uevent_attr(&node, format!("DRIVER={driver}\nMODALIAS={modalias}\n"));
+    let _ = bind_in(slot, &node, handle);
+    Some(node)
+}
+
 pub(super) fn publish_in(slot: &Slot, root: Arc<Kobject>, devices: Vec<AcpiSysfsDevice>) {
     {
         let mut guard = slot.lock();

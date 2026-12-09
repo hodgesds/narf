@@ -604,8 +604,7 @@ impl BatterySupply {
 /// Failed initial info is retried by the bounded lazy cache and notifications;
 /// unit-specific files appear when a successful read identifies their units.
 pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
-    let kobj = class_device_register(class_register("power_supply"), &format!("BAT{index}"));
-    kobj.add_symlink("subsystem", "../../../class/power_supply");
+    let kobj = crate::acpi_supply_glue::battery_supply_dir(&bat.path, &format!("BAT{index}"));
     let acpi_path = bat.path.clone();
     let initial = BatteryReading::read(&bat, None);
     let supply = Arc::new(BatterySupply {
@@ -685,8 +684,7 @@ fn ac_supply_name(path: &str) -> String {
 /// remain errors in sysfs and are omitted from its self-consistent uevent.
 pub fn register_ac_sysfs(adapter: AcAdapter) {
     let name = ac_supply_name(&adapter.path);
-    let kobj = class_device_register(class_register("power_supply"), &name);
-    kobj.add_symlink("subsystem", "../../../class/power_supply");
+    let kobj = crate::acpi_supply_glue::ac_supply_dir(&adapter.path, &name);
     kobject_add_attr(&kobj, "type", || "Mains\n".to_string());
     let initial = adapter.present();
     let cache = Arc::new(SupplyCache::new(initial));

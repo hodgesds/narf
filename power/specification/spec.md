@@ -70,6 +70,14 @@ unavailable event properties are omitted. `present`, `_BST` state, chemistry,
 and capacity level come from firmware, never fixed healthy readings. Existing
 synthetic UUID/store and netlink event handling is retained.
 
+Each battery / AC adapter also gets the platform device its Linux driver
+binds (`acpi-battery`, `ac`; `acpi_bus::acpi_platform_device`). The battery
+supply sits under its ACPI device (`…/PNP0C0A:00/power_supply/BAT<n>`,
+`sysfs_add_battery`), the AC supply under the platform device
+(`…/ACPI0003:00/power_supply/<bid>`, `acpi_ac_probe`), each with `device`,
+`subsystem` and a `/sys/class/power_supply/<name>` link. A namespace object
+without a published ACPI device keeps a parentless class directory.
+
 `power_supply_ext` ports the power_supply extension core
 (`power_supply_register_extension` / `_unregister_extension`) and the
 `power_supply_sysfs.c` formats for `charge_control_start_threshold`,

@@ -66,6 +66,7 @@ mod block_queue;
 mod cacheinfo;
 #[cfg(target_arch = "aarch64")]
 mod cacheinfo_arm64;
+pub mod class_glue;
 mod clocksource;
 #[cfg(target_arch = "aarch64")]
 mod cpu_arm64;

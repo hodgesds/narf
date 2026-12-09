@@ -2726,8 +2726,16 @@ groups; a provider republishes it. Values are the recorded ones
 companion; `acpi_primary_physical_node(handle)` is
 `acpi_bus_get_primary_device`; `set_acpi_power_state_hook` supplies
 `power_state`; `acpi_device_modalias(handle)` is the recorded `acpi:`
-modalias a companion lends its physical device. A removed PCI function is
-unbound.
+modalias a companion lends its physical device;
+`acpi_platform_device(handle, driver)` is `acpi_create_platform_device`
+(named like the ACPI device, under its ACPI parent's primary physical node
+or `/sys/devices/platform`, `modalias`, `uevent` with `DRIVER=`, bound to
+the companion; none beside another physical node). A removed PCI function
+is unbound. `sysfs::class_glue::class_device_with_parent(parent, class,
+name)` places a class device as `device_add` does
+(`<parent>/<class>/<name>` with `device` / `subsystem` links and the
+`/sys/class/<class>/<name>` link); `sysfs_create_link(kobj, target, name)`
+stores a relative link.
 `/sys/module/<name>/` is the module kset (kernel/params.c), shared by
 built-in parameters and loadable modules:
 

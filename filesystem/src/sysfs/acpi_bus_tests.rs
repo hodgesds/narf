@@ -358,3 +358,72 @@ fn smoke_sysfs_acpi_companion_modalias() -> TestResult {
     })())
 }
 kernel_test_in!("filesystem/sysfs_acpi", smoke_sysfs_acpi_companion_modalias);
+
+/// `acpi_create_platform_device`: named like the ACPI device, under the
+/// primary physical node of its ACPI parent or `/sys/devices/platform`,
+/// bound to the companion; none for a device that is not present, an
+/// unknown object, or a device that already has another physical node.
+fn smoke_sysfs_acpi_platform_device() -> TestResult {
+    let slot: Slot = IrqSafeSpinLock::new(None);
+    let root = Kobject::new_root("acpi-platform-test");
+    publish_in(&slot, root.clone(), fixture());
+    result((|| {
+        let pdev = platform_device_in(&slot, "\\_SB.PCI0", "narf-test")
+            .ok_or("no platform device for a present device")?;
+        check(
+            Arc::ptr_eq(&pdev, &walk(&root, &["devices", "platform", "PNP0A08:00"])?),
+            "not under /sys/devices/platform",
+        )?;
+        check(
+            pdev.get_symlink("subsystem").as_deref() == Some("../../../bus/platform"),
+            "subsystem link",
+        )?;
+        check(
+            walk(&root, &["bus", "platform", "devices"])?
+                .get_symlink("PNP0A08:00")
+                .as_deref()
+                == Some("../../../devices/platform/PNP0A08:00"),
+            "/sys/bus/platform/devices link",
+        )?;
+        check(
+            pdev.attr_show("modalias").as_deref() == Some("acpi:PNP0A08:PNP0A03:\n")
+                && pdev.attr_show("uevent").as_deref()
+                    == Some("DRIVER=narf-test\nMODALIAS=acpi:PNP0A08:PNP0A03:\n"),
+            "modalias / uevent",
+        )?;
+        check(
+            pdev.get_symlink("firmware_node").as_deref()
+                == Some("../../LNXSYSTM:00/LNXSYBUS:00/PNP0A08:00"),
+            "firmware_node",
+        )?;
+        check(
+            platform_device_in(&slot, "\\_SB.PCI0", "narf-test")
+                .is_some_and(|again| Arc::ptr_eq(&again, &pdev)),
+            "second call made another device",
+        )?;
+        // The ACPI parent's primary physical node is the parent.
+        let child = platform_device_in(&slot, "\\_SB.PCI0.P0ST", "narf-test")
+            .ok_or("no platform device for the child")?;
+        check(
+            Arc::ptr_eq(
+                &child,
+                &walk(&root, &["devices", "platform", "PNP0A08:00", "LNXPOWER:00"])?,
+            ),
+            "not under the parent's physical node",
+        )?;
+        check(
+            platform_device_in(&slot, "\\_SB.SCU0", "narf-test").is_none()
+                && platform_device_in(&slot, "\\_SB.MISS", "narf-test").is_none(),
+            "platform device for an absent or unknown device",
+        )?;
+        unbind_in(&slot, &pdev);
+        let host = get_or_create_child(&get_or_create_child(&root, "devices"), "pci0000:00");
+        check(bind_in(&slot, &host, "\\_SB.PCI0").is_ok(), "bind host")?;
+        check(
+            platform_device_in(&slot, "\\_SB.PCI0", "narf-test").is_none(),
+            "platform device beside another physical node",
+        )?;
+        Ok(())
+    })())
+}
+kernel_test_in!("filesystem/sysfs_acpi", smoke_sysfs_acpi_platform_device);
