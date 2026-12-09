@@ -14,7 +14,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 
-use narf_filesystem::sysfs::{kobject_add_writable_attr, Kobject};
+use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_writable_attr, Kobject};
 use narf_filesystem::FsError;
 
 use super::{PortDataCaps, TypecConnector, TypecDataRole};
@@ -57,22 +57,24 @@ pub fn data_role_store(conn: &TypecConnector, buf: &[u8]) -> Result<(), i64> {
     conn.request_data_role(role)
 }
 
-/// Add `data_role` (0644) to the port's node and record the node so data
-/// role changes are announced on it.
-pub fn add_data_role_attr(port: &Arc<Kobject>, conn: &Arc<TypecConnector>) {
+/// Add `data_role` to the port's node and record the node so data role
+/// changes are announced on it. It is writable (0644) only on a DRD port
+/// whose driver can swap (`typec_attr_is_visible`); otherwise 0444, and a
+/// write fails at open as it does on Linux.
+pub fn add_data_role_attr(port: &Arc<Kobject>, conn: &Arc<TypecConnector>, writable: bool) {
     conn.set_kobject(port);
     let show = Arc::downgrade(conn);
+    let show = move || match show.upgrade() {
+        Some(c) => data_role_show(c.data_caps(), c.typec_data_role()),
+        None => String::new(),
+    };
+    if !writable {
+        kobject_add_attr(port, "data_role", show);
+        return;
+    }
     let store = Arc::downgrade(conn);
-    kobject_add_writable_attr(
-        port,
-        "data_role",
-        move || match show.upgrade() {
-            Some(c) => data_role_show(c.data_caps(), c.typec_data_role()),
-            None => String::new(),
-        },
-        move |buf| {
-            let c = store.upgrade().ok_or(FsError::NoDevice)?;
-            data_role_store(&c, buf).map_err(store_error)
-        },
-    );
+    kobject_add_writable_attr(port, "data_role", show, move |buf| {
+        let c = store.upgrade().ok_or(FsError::NoDevice)?;
+        data_role_store(&c, buf).map_err(store_error)
+    });
 }

@@ -90,15 +90,73 @@ pub fn bind_mux(conn: &Arc<TypecConnector>) {
     }
 }
 
-/// Register a `TypecConnector`, making it visible to the sysfs bridge
-/// and any future in-kernel consumers.
+/// Register a `TypecConnector` as a Type-C port: it gets the lowest free
+/// port number (`typec_index_ida`), joins the registry and is published
+/// at once as `/sys/class/typec/port<N>` with `KOBJ_ADD`. The port driver
+/// sets the capability ([`TypecConnector::set_capability`]) and operations
+/// first. Registering the same object twice is a no-op.
 ///
 /// Callers typically also call `crate::class::register(conn.clone())`
 /// if they want the connector to appear in the extcon registry as well.
 ///
 /// Linux analogue: `typec_register_port()` (class.c).
 pub fn typec_register(conn: Arc<TypecConnector>) {
-    TYPEC_REGISTRY.lock().push(conn);
+    typec_register_with_parent(conn, None);
+}
+
+/// [`typec_register`] below the port controller's device node, which then
+/// holds the port in its `typec/` directory.
+pub fn typec_register_with_parent(
+    conn: Arc<TypecConnector>,
+    parent: Option<Arc<narf_filesystem::sysfs::Kobject>>,
+) {
+    {
+        let mut registry = TYPEC_REGISTRY.lock();
+        if registry.iter().any(|c| Arc::ptr_eq(c, &conn)) {
+            return;
+        }
+        // The number is taken under the registry lock, so two ports
+        // registering at once cannot pick the same one.
+        let used: Vec<u32> = registry.iter().filter_map(|c| c.class_id()).collect();
+        let id = (0u32..).find(|i| !used.contains(i)).unwrap_or(0);
+        crate::typec::devices::assign_port(&conn, id, parent);
+        registry.push(conn.clone());
+    }
+    crate::typec::devices::publish_port(&conn);
+}
+
+/// Unregister a port (`typec_unregister_port`): its partner, cable and
+/// plugs and then the port leave sysfs with `KOBJ_REMOVE`, and its number
+/// is free again.
+pub fn typec_unregister(conn: &Arc<TypecConnector>) {
+    TYPEC_REGISTRY.lock().retain(|c| !Arc::ptr_eq(c, conn));
+    crate::typec::devices::unpublish_port(conn);
+}
+
+/// `typec_init`'s `class_register(&typec_class)`: `/sys/class/typec`
+/// exists with or without ports.
+pub fn typec_init() {
+    let _ = crate::typec::devices::class_dir();
+}
+
+/// Publish again every registered port whose sysfs node is gone (a test
+/// that reset sysfs), with its partner, cable and plugs. Ports still in the
+/// tree are left alone.
+pub fn republish_all() {
+    typec_init();
+    let ports: Vec<Arc<TypecConnector>> = TYPEC_REGISTRY.lock().clone();
+    for conn in &ports {
+        crate::typec::devices::republish_if_stale(conn);
+    }
+}
+
+/// Unregister every port and empty the registry.
+#[doc(hidden)]
+pub fn __reset_for_test() {
+    let ports: Vec<Arc<TypecConnector>> = core::mem::take(&mut *TYPEC_REGISTRY.lock());
+    for conn in &ports {
+        crate::typec::devices::unpublish_port(conn);
+    }
 }
 
 /// Return the number of registered Type-C connectors.

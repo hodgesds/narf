@@ -15,35 +15,11 @@
 //!
 //! Linux ref: `drivers/extcon/extcon.c::cable_state_show` (line ~462).
 //!
-//! ## `/sys/class/typec/port<N>/`
+//! ## `/sys/class/typec/`
 //!
-//! Per registered `TypecConnector`:
-//! - `data_role`                    — `"[host] device"` / `"host [device]"` (DRD),
-//!   `"[host]"` / `"[device]"` (single role); writable through the port
-//!   driver's `dr_set`
-//! - `power_role`                   — `"source"` / `"sink"` / `"dual"`
-//! - `port_type`                    — `"source"` / `"sink"` / `"dual"`
-//! - `vconn_source`                 — `"yes"` / `"no"` (stubbed `"no"`)
-//! - `usb_typec_revision`           — `"1.2"`
-//! - `usb_power_delivery_revision`  — `"3.0"`
-//! - `preferred_role`               — empty if none
-//! - `orientation`                  — `"normal"` / `"reverse"` / `"unknown"`
-//! - `supported_accessory_modes`    — space-separated list
-//!
-//! Per active alt mode under `port<N>.altmode<M>/`:
-//! - `svid`   — hex SVID (e.g. `"ff01"`)
-//! - `mode`   — mode index (integer string)
-//! - `active` — `"yes"`
-//!
-//! Linux ref: `drivers/usb/typec/class.c::typec_port_show_data_role`
-//! (line ~550) and `typec_altmode_show_svid` (line ~348).
-//!
-//! ## Writable attributes (deferred)
-//!
-//! `power_role` writes are not offered. `data_role` writes go to the port
-//! driver's `dr_set` (`crate::typec::data_role`).
-//! Linux ref: `drivers/usb/typec/class.c::typec_port_store_data_role`
-//! (line ~561).
+//! Type-C ports, partners, cables and plugs are published live as port
+//! drivers register them (`crate::typec::devices`); this bridge only
+//! re-publishes registered ports whose nodes a sysfs reset dropped.
 
 #![cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
 
@@ -56,8 +32,6 @@ use alloc::vec::Vec;
 use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
 
 use crate::class;
-use crate::typec::altmode::SVID_THUNDERBOLT;
-use crate::typec::{altmode::SVID_DISPLAYPORT, AltMode, Orientation, PowerRole};
 use crate::typec_class;
 
 // ── Extcon class ──────────────────────────────────────────────────────
@@ -118,94 +92,14 @@ pub fn populate_extcon_class() {
 
 // ── Type-C class ──────────────────────────────────────────────────────
 
-/// Populate `/sys/class/typec/port<N>/` for every connector in the
-/// Type-C global registry.
+/// Make sure `/sys/class/typec` exists and every registered port is in the
+/// current sysfs tree. Ports are published when they register
+/// (`typec_class::typec_register`); this re-publishes the ones a sysfs
+/// reset dropped, and is a no-op otherwise.
 ///
-/// Linux ref: `typec_register_port()` → kobject population in
-/// `drivers/usb/typec/class.c` (line ~835).
+/// Linux ref: `typec_init` (`class_register(&typec_class)`).
 pub fn populate_typec_class() {
-    let class_kobj = class_register("typec");
-
-    let registry = typec_class::TYPEC_REGISTRY.lock();
-    for (idx, conn) in registry.iter().enumerate() {
-        let port_name = format!("port{}", idx);
-        let port_kobj = class_device_register(class_kobj.clone(), &port_name);
-
-        // `data_role` — Linux: `data_role_show` / `data_role_store`.
-        crate::typec::data_role::add_data_role_attr(&port_kobj, conn);
-
-        // `power_role` — Linux: `typec_port_show_power_role` (class.c ~578).
-        let c = conn.clone();
-        kobject_add_attr(&port_kobj, "power_role", move || match c.power_role() {
-            PowerRole::Source => "source\n".to_string(),
-            PowerRole::Sink => "sink\n".to_string(),
-            PowerRole::Dual => "dual\n".to_string(),
-        });
-
-        // `port_type` — static capability attribute; mirrors `power_role`
-        // at registration time for simplicity (a pure-source port stays
-        // "source" even if runtime role changes).
-        // Linux ref: `typec_port_show_port_type` (class.c ~531).
-        let c = conn.clone();
-        kobject_add_attr(&port_kobj, "port_type", move || match c.power_role() {
-            PowerRole::Source => "source\n".to_string(),
-            PowerRole::Sink => "sink\n".to_string(),
-            PowerRole::Dual => "dual\n".to_string(),
-        });
-
-        // `vconn_source` — stubbed "no"; VCONN tracking not yet wired.
-        // Linux ref: `typec_port_show_vconn_source` (class.c ~602).
-        kobject_add_attr(&port_kobj, "vconn_source", || "no\n".to_string());
-
-        // `usb_typec_revision` — USB Type-C Rev 1.2 per spec.
-        // Linux ref: `typec_port_show_usb_typec_revision` (class.c ~625).
-        kobject_add_attr(&port_kobj, "usb_typec_revision", || "1.2\n".to_string());
-
-        // `usb_power_delivery_revision` — USB PD Rev 3.0.
-        // Linux ref: `typec_port_show_usb_power_delivery_revision`
-        // (class.c ~637).
-        kobject_add_attr(&port_kobj, "usb_power_delivery_revision", || {
-            "3.0\n".to_string()
-        });
-
-        // `preferred_role` — empty; DRP preferred role not yet negotiated.
-        // Linux ref: `typec_port_show_preferred_role` (class.c ~616).
-        kobject_add_attr(&port_kobj, "preferred_role", || "\n".to_string());
-
-        // `orientation` — decoded from CC status.
-        // Linux ref: `typec_show_orientation` (class.c ~665).
-        let c = conn.clone();
-        kobject_add_attr(&port_kobj, "orientation", move || match c.orientation() {
-            Orientation::Normal => "normal\n".to_string(),
-            Orientation::Reversed => "reverse\n".to_string(),
-            Orientation::Unknown => "unknown\n".to_string(),
-        });
-
-        // `supported_accessory_modes` — DP + TBT if alt modes exist.
-        // Linux ref: `typec_port_show_accessory_mode` (class.c ~654).
-        // For now hardcode DP + Thunderbolt as this port supports both.
-        kobject_add_attr(&port_kobj, "supported_accessory_modes", || {
-            "DisplayPort Thunderbolt\n".to_string()
-        });
-
-        // Alt-mode sub-kobjects: `port<N>.altmode<M>/`.
-        // Linux ref: `typec_register_altmode()` (class.c ~316).
-        let alt_modes = conn.entered_alt_modes();
-        for (aidx, mode) in alt_modes.iter().enumerate() {
-            let alt_name = format!("{}.altmode{}", port_name, aidx);
-            let alt_kobj = narf_filesystem::sysfs::Kobject::new_child(port_kobj.clone(), alt_name);
-
-            let (svid, mode_idx) = match mode {
-                AltMode::DisplayPort(_) => (SVID_DISPLAYPORT, 1u8),
-                AltMode::Thunderbolt(pos) => (SVID_THUNDERBOLT, *pos),
-            };
-
-            let svid_str = format!("{:04x}", svid);
-            kobject_add_attr(&alt_kobj, "svid", move || format!("{}\n", svid_str));
-            kobject_add_attr(&alt_kobj, "mode", move || format!("{}\n", mode_idx));
-            kobject_add_attr(&alt_kobj, "active", || "yes\n".to_string());
-        }
-    }
+    typec_class::republish_all();
 }
 
 // ── Smoke tests ───────────────────────────────────────────────────────
@@ -222,19 +116,22 @@ mod tests {
 
     use super::{populate_extcon_class, populate_typec_class};
     use crate::cable::Cable;
-    use crate::typec::altmode::{AltMode, DpPinAssign};
-    use crate::typec::TypecConnector;
+    use crate::typec::{Accessory, TypecCapability, TypecConnector, TypecPartnerDesc};
     use crate::typec_class;
 
     // ── Helpers ──────────────────────────────────────────────────────
 
     fn reset() {
+        // Unregister the ports before the tree they live in goes.
+        typec_class::__reset_for_test();
         narf_filesystem::sysfs::__reset_for_test();
         // Reset extcon registry.
         crate::class::REGISTRY.lock().clear();
-        // Reset typec registry.
-        typec_class::TYPEC_REGISTRY.lock().clear();
     }
+
+    /// The device directory of Type-C class device `name` (the class
+    /// directory only links to it).
+    const TYPEC_PORT0: [&str; 4] = ["devices", "virtual", "typec", "port0"];
 
     fn make_connector(name: &'static str) -> Arc<TypecConnector> {
         Arc::new(TypecConnector::new(name))
@@ -418,6 +315,11 @@ mod tests {
         reset();
 
         let conn = Arc::new(TypecConnector::new("port0"));
+        // `orientation` exists only on an orientation-aware port.
+        conn.set_capability(TypecCapability {
+            orientation_aware: true,
+            ..TypecCapability::default()
+        });
         // Set CC1 active → Normal orientation.
         conn.update_cc(CcStatus {
             cc1: CcState::Rp3A0,
@@ -427,10 +329,10 @@ mod tests {
         populate_typec_class();
 
         let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-        let port_dir = descend_path(&sys_root, &["class", "typec", "port0"]);
+        let port_dir = descend_path(&sys_root, &TYPEC_PORT0);
         let port_dir = match port_dir {
             Some(d) => d,
-            None => return TestResult::Fail("typec/port0 path missing"),
+            None => return TestResult::Fail("virtual/typec/port0 path missing"),
         };
 
         let orient_file = match port_dir.lookup("orientation") {
@@ -454,9 +356,9 @@ mod tests {
     }
     kernel_test_in!("drivers/extcon", smoke_typec_sysfs_orientation);
 
-    // ── Test 6: typec port0/data_role returns "host" ──────────────────
+    // ── Test 6: typec port0/data_role reads "[host] device" ───────────
     //
-    // Smoke: /sys/class/typec/port0/data_role returns "host"
+    // Smoke: /sys/class/typec/port0/data_role reads "[host] device"
 
     fn smoke_typec_sysfs_data_role() -> TestResult {
         reset();
@@ -467,7 +369,7 @@ mod tests {
         populate_typec_class();
 
         let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-        let port_dir = descend_path(&sys_root, &["class", "typec", "port0"]);
+        let port_dir = descend_path(&sys_root, &TYPEC_PORT0);
         let port_dir = match port_dir {
             Some(d) => d,
             None => return TestResult::Fail("typec/port0 missing"),
@@ -483,10 +385,10 @@ mod tests {
         match n {
             Some(Ok(n)) if n > 0 => {
                 let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-                if s.contains("host") {
+                if s == "[host] device\n" {
                     TestResult::Pass
                 } else {
-                    TestResult::Fail("data_role should be 'host'")
+                    TestResult::Fail("data_role should be '[host] device'")
                 }
             }
             _ => TestResult::Fail("data_role read failed"),
@@ -494,9 +396,9 @@ mod tests {
     }
     kernel_test_in!("drivers/extcon", smoke_typec_sysfs_data_role);
 
-    // ── Test 7: typec port0/power_role returns "source" ───────────────
+    // ── Test 7: typec port0/power_role reads "[source] sink" ──────────
     //
-    // Smoke: /sys/class/typec/port0/power_role returns "source"
+    // Smoke: /sys/class/typec/port0/power_role reads "[source] sink"
 
     fn smoke_typec_sysfs_power_role() -> TestResult {
         reset();
@@ -507,7 +409,7 @@ mod tests {
         populate_typec_class();
 
         let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-        let port_dir = descend_path(&sys_root, &["class", "typec", "port0"]);
+        let port_dir = descend_path(&sys_root, &TYPEC_PORT0);
         let port_dir = match port_dir {
             Some(d) => d,
             None => return TestResult::Fail("typec/port0 missing"),
@@ -523,10 +425,10 @@ mod tests {
         match n {
             Some(Ok(n)) if n > 0 => {
                 let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-                if s.contains("source") {
+                if s == "[source] sink\n" {
                     TestResult::Pass
                 } else {
-                    TestResult::Fail("power_role should be 'source'")
+                    TestResult::Fail("power_role should be '[source] sink'")
                 }
             }
             _ => TestResult::Fail("power_role read failed"),
@@ -534,51 +436,60 @@ mod tests {
     }
     kernel_test_in!("drivers/extcon", smoke_typec_sysfs_power_role);
 
-    // ── Test 8: port0.altmode0/svid returns "ff01" after DP ──────────
+    // ── Test 8: a sysfs reset loses no port ──────────────────────────
     //
-    // Smoke: /sys/class/typec/port0.altmode0/svid returns "ff01" after
-    // DP alt mode enter
+    // Smoke: after a sysfs reset, populate_typec_class() puts registered
+    // ports and their partners back, and a second call adds nothing.
 
-    fn smoke_typec_sysfs_altmode_svid() -> TestResult {
+    fn smoke_typec_sysfs_republish_after_reset() -> TestResult {
         reset();
 
         let conn = Arc::new(TypecConnector::new("port0"));
-        conn.set_alt_mode(AltMode::DisplayPort(DpPinAssign::C), true);
         typec_class::typec_register(conn.clone());
+        if crate::typec::devices::typec_register_partner(
+            &conn,
+            TypecPartnerDesc {
+                usb_pd: false,
+                accessory: Accessory::None,
+                pd_revision: 0,
+            },
+        )
+        .is_err()
+        {
+            return TestResult::Fail("partner registration failed");
+        }
+        narf_filesystem::sysfs::__reset_for_test();
+        populate_typec_class();
         populate_typec_class();
 
         let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-        // Alt mode appears under port0.altmode0 inside the port0 kobject.
-        let port_dir = descend_path(&sys_root, &["class", "typec", "port0"]);
-        let port_dir = match port_dir {
-            Some(d) => d,
-            None => return TestResult::Fail("typec/port0 missing"),
+        let Some(port_dir) = descend_path(&sys_root, &TYPEC_PORT0) else {
+            return TestResult::Fail("port0 not republished");
         };
-
-        let alt_dir = match port_dir.lookup_dir("port0.altmode0") {
-            Some(d) => d,
-            None => return TestResult::Fail("port0.altmode0 subdir missing"),
-        };
-        let svid_file = match alt_dir.lookup("svid") {
-            Some(f) => f,
-            None => return TestResult::Fail("svid attr missing"),
-        };
-
-        let mut buf = [0u8; 32];
-        let n = poll_once(svid_file.read(0, &mut buf));
-        match n {
-            Some(Ok(n)) if n > 0 => {
-                let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-                if s.contains("ff01") {
-                    TestResult::Pass
-                } else {
-                    TestResult::Fail("svid should contain 'ff01'")
-                }
-            }
-            _ => TestResult::Fail("svid read failed"),
+        if port_dir.lookup_dir("port0-partner").is_none() {
+            return TestResult::Fail("port0-partner not republished");
         }
+        let class = narf_filesystem::sysfs::class_register("typec");
+        if class.get_symlink("port0").as_deref() != Some("../../devices/virtual/typec/port0")
+            || class.get_symlink("port0-partner").as_deref()
+                != Some("../../devices/virtual/typec/port0/port0-partner")
+        {
+            return TestResult::Fail("class links not republished");
+        }
+        let virt = narf_filesystem::sysfs::get_or_create_child(
+            &narf_filesystem::sysfs::get_or_create_child(
+                &narf_filesystem::sysfs::get_root(),
+                "devices",
+            ),
+            "virtual",
+        );
+        let typec = narf_filesystem::sysfs::get_or_create_child(&virt, "typec");
+        if typec.child_names().len() != 1 {
+            return TestResult::Fail("second populate duplicated the port");
+        }
+        TestResult::Pass
     }
-    kernel_test_in!("drivers/extcon", smoke_typec_sysfs_altmode_svid);
+    kernel_test_in!("drivers/extcon", smoke_typec_sysfs_republish_after_reset);
 
     // ── Helpers ───────────────────────────────────────────────────────
 

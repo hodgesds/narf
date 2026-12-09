@@ -20,10 +20,26 @@ publishes USB host/device, DP, USB4 dock and audio-adapter state and clears
 entered modes on disconnect. It does not invoke the host mux or synthesize
 DP pin assignments from firmware state.
 Creation sites publish a `TypecConnector` through BOTH `class::register` and
-`typec_class::typec_register`, exactly once per connector object;
-`populate_typec_class` reads only `TYPEC_REGISTRY`. `typec_register` has no
-dedup, so the exactly-once creation rule is what keeps one `port<N>` per
-connector.
+`typec_class::typec_register`, exactly once per connector object, after
+`set_capability(TypecCapability)` and `set_dr_set` (Linux
+`typec_register_port`). `typec_register` is the Type-C class: it gives the
+port the lowest free number, publishes
+`/sys/devices/virtual/typec/port<N>` (or `<parent>/typec/port<N>` through
+`typec_register_with_parent`) with the attributes `typec_attr_is_visible`
+shows, the `subsystem`/`device` links and the `/sys/class/typec` link, and
+sends `KOBJ_ADD` (`DEVTYPE=typec_port`, `TYPEC_PORT=port<N>`); registering
+the same object twice is a no-op, and `typec_unregister` removes the port
+with `KOBJ_REMOVE`. `typec_init` creates the class directory at boot.
+`typec::devices` adds the partner, cable and plug devices
+(`typec_register_partner` / `_cable` / `_plug`, their `typec_unregister_*`
+and `*_set_num_altmodes` / `typec_partner_set_pd_revision`: `-ENODEV`
+without a registered port, cable or plug, `-EEXIST` for a second one),
+named `port<N>-partner`, `port<N>-cable` and `port<N>-plug<M>` as in
+Linux, each with its uevent. `TypecConnector::typec_set_pwr_role`,
+`_vconn_role` and `_pwr_opmode` notify the attribute and send
+`KOBJ_CHANGE` on a change, as orientation and data role do; a PD opmode
+also marks the partner PD capable. `republish_all` (behind
+`populate_typec_class`) re-creates nodes a test removed by resetting sysfs.
 Board muxes register under their connector's stable name via
 `typec_class::register_mux` (Linux `typec_mux_register`, mux.c:435) and
 are looked up by `typec_class::lookup_mux` (Linux

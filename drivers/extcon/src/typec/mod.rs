@@ -38,6 +38,7 @@
 
 pub mod altmode;
 pub mod data_role;
+pub mod devices;
 pub mod mux;
 pub mod pd;
 
@@ -55,6 +56,10 @@ use crate::fwnode::Fwnode;
 use crate::usb_role::{fwnode_usb_role_switch_get, UsbRole, UsbRoleSwitch};
 
 pub use altmode::AltMode;
+pub use devices::{
+    Accessory, PdIdentity, PlugType, PortType, PwrOpMode, TypecCableDesc, TypecCapability,
+    TypecPartnerDesc, TypecRole,
+};
 pub use mux::{MuxSetting, TypecMux};
 
 // ── Orientation ────────────────────────────────────────────────────
@@ -199,10 +204,17 @@ struct ConnectorState {
     mux: Option<Arc<dyn TypecMux>>,
     /// The port's firmware node (`typec_capability.fwnode`).
     fwnode: Option<Fwnode>,
-    /// `typec_capability.data`.
-    data_caps: PortDataCaps,
+    /// `typec_capability`, as the port driver registers the port with it.
+    cap: TypecCapability,
     /// `typec_port.data_role`.
     typec_data_role: TypecDataRole,
+    /// `typec_port.pwr_role`, `typec_port.vconn_role` and
+    /// `typec_port.pwr_opmode`.
+    pwr_role: TypecRole,
+    vconn_role: TypecRole,
+    pwr_opmode: PwrOpMode,
+    /// The port's class devices (`port<N>` and its partner, cable, plugs).
+    class: devices::PortClass,
     /// `typec_operations.dr_set`; `None` when the port driver cannot swap.
     dr_set: Option<DrSetFn>,
     /// The USB role switch behind the connector, once found
@@ -225,8 +237,11 @@ impl core::fmt::Debug for ConnectorState {
             .field("cable_states", &self.cable_states)
             .field("subscribers_count", &self.subscribers.len())
             .field("fwnode", &self.fwnode)
-            .field("data_caps", &self.data_caps)
+            .field("cap", &self.cap)
             .field("typec_data_role", &self.typec_data_role)
+            .field("pwr_role", &self.pwr_role)
+            .field("vconn_role", &self.vconn_role)
+            .field("pwr_opmode", &self.pwr_opmode)
             .field("role_sw", &self.role_sw)
             .finish_non_exhaustive()
     }
@@ -254,15 +269,21 @@ impl TypecConnector {
     /// Publish firmware-owned state without programming a host-controlled mux.
     /// All subscriber callbacks run after releasing the connector lock.
     pub fn update_firmware(&self, state: FirmwareState) {
-        {
+        let turned = {
             let mut g = self.inner.lock();
+            let turned = g.orientation != state.orientation;
             g.orientation = state.orientation;
             g.power_role = state.power_role;
             g.data_role = state.data_role;
             if !state.connected {
                 g.alt_modes.clear();
             }
+            turned
+        };
+        if turned {
+            self.notify_port("orientation");
         }
+        self.report_typec_pwr_role(state.power_role);
         self.report_typec_data_role(state.data_role);
         self.update_cable_state(
             Cable::UsbHost,
@@ -290,8 +311,12 @@ impl TypecConnector {
                 subscribers: Vec::new(),
                 mux: None,
                 fwnode: None,
-                data_caps: PortDataCaps::Drd,
+                cap: TypecCapability::default(),
                 typec_data_role: TypecDataRole::initial(PortDataCaps::Drd),
+                pwr_role: TypecCapability::default().initial_pwr_role(),
+                vconn_role: TypecCapability::default().initial_vconn_role(),
+                pwr_opmode: PwrOpMode::Usb,
+                class: devices::PortClass::default(),
                 dr_set: None,
                 role_sw: None,
                 usb_role: None,
@@ -311,11 +336,17 @@ impl TypecConnector {
     pub fn update_cc(&self, cc: CcStatus) {
         let orient = orientation_from_cc(cc);
         let mut g = self.inner.lock();
+        let turned = g.orientation != orient;
         g.orientation = orient;
         // Propagate to mux if present.
         if let Some(mux) = g.mux.clone() {
             let setting = MuxSetting::from_orientation(orient);
             mux.configure(setting);
+        }
+        drop(g);
+        if turned {
+            // typec_set_orientation: notify `orientation`, KOBJ_CHANGE.
+            self.notify_port("orientation");
         }
     }
 
@@ -323,6 +354,17 @@ impl TypecConnector {
     /// is established).
     pub fn set_power_role(&self, role: PowerRole) {
         self.inner.lock().power_role = role;
+        self.report_typec_pwr_role(role);
+    }
+
+    /// `typec_set_pwr_role` from a resolved power role; `Dual`
+    /// (unresolved, detached) keeps the class role, as the data role does.
+    fn report_typec_pwr_role(&self, role: PowerRole) {
+        match role {
+            PowerRole::Source => self.typec_set_pwr_role(TypecRole::Source),
+            PowerRole::Sink => self.typec_set_pwr_role(TypecRole::Sink),
+            PowerRole::Dual => {}
+        }
     }
 
     /// Update the data role.
@@ -377,13 +419,13 @@ impl TypecConnector {
     /// at `typec_register_port`. Producers call this before publication.
     pub fn set_data_caps(&self, caps: PortDataCaps) {
         let mut g = self.inner.lock();
-        g.data_caps = caps;
+        g.cap.data = caps;
         g.typec_data_role = TypecDataRole::initial(caps);
     }
 
     /// `typec_capability.data`.
     pub fn data_caps(&self) -> PortDataCaps {
-        self.inner.lock().data_caps
+        self.inner.lock().cap.data
     }
 
     /// Record the port's firmware node (`typec_capability.fwnode`), through
@@ -413,7 +455,7 @@ impl TypecConnector {
     pub fn request_data_role(&self, role: TypecDataRole) -> Result<(), i64> {
         let (op, caps) = {
             let g = self.inner.lock();
-            (g.dr_set.clone(), g.data_caps)
+            (g.dr_set.clone(), g.cap.data)
         };
         let op = op.ok_or(narf_lib::errno::EOPNOTSUPP)?;
         if caps != PortDataCaps::Drd {

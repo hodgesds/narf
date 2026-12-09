@@ -75,7 +75,7 @@ impl UsbRoleSwitchOps for FakeSwitch {
 
 fn reset() {
     super::__reset_for_test();
-    typec_class::TYPEC_REGISTRY.lock().clear();
+    typec_class::__reset_for_test();
     crate::fwnode::__reset_software_nodes_for_test();
     narf_filesystem::sysfs::__reset_for_test();
 }
@@ -567,7 +567,7 @@ fn smoke_typec_data_role_attr() -> TestResult {
         conn.set_data_caps(PortDataCaps::Drd);
         let class = class_register("typec");
         let port = narf_filesystem::sysfs::class_device_register(class, "port0");
-        crate::typec::data_role::add_data_role_attr(&port, &conn);
+        crate::typec::data_role::add_data_role_attr(&port, &conn, true);
         let show = || port.attr_show("data_role").unwrap_or_default();
         let store = |b: &[u8]| {
             port.attr_store("data_role", b)
