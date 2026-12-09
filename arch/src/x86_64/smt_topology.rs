@@ -12,6 +12,11 @@
 // extended topology leaves, with the fix-up for a zero shift (topo_subleaf,
 // parse_topology_leaf), and of leaf 0x8000_001E (parse_8000_001e) is adapted
 // from those files; reducing it to one core identity per CPU is NARF's own.
+// The choice of the extended topology leaf itself (0x1F, then 0x8000_0026,
+// then 0x0B, each accepted only when subleaf 0 names a level with logical
+// processors: cpu_parse_topology_ext, topo_subleaf) is adapted from the same
+// files and lives here so the whole extended-topology decode is in this one
+// GPL-2.0-only file.
 
 //! x86_64 physical-core identity: which CPUs are SMT siblings.
 //!
@@ -51,11 +56,48 @@ pub(super) fn smt_shift_amd(ebx: u32) -> u32 {
         .trailing_zeros()
 }
 
+/// The extended topology leaf that describes this CPU (Linux
+/// `cpu_parse_topology_ext`): 0x1F first, then 0x8000_0026, then 0x0B, each
+/// accepted only when its subleaf 0 names a level with logical processors
+/// (Linux `topo_subleaf`: a nonzero processor count and a nonzero level
+/// type). `None` when no extended topology leaf is usable.
+pub(super) fn extended_topo_leaf() -> Option<u32> {
+    let max = cpuid_max();
+    if max >= 0x1F {
+        // SAFETY: leaf 0x1F valid.
+        let (_, ebx, ecx, _) = unsafe { cpuid(0x1F, 0) };
+        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
+            return Some(0x1F);
+        }
+    }
+    // SAFETY: the maximum extended leaf can be queried on x86_64.
+    if unsafe { cpuid(0x8000_0000, 0) }.0 >= 0x8000_0026 {
+        // SAFETY: the extended topology leaf is present.
+        let (_, ebx, ecx, _) = unsafe { cpuid(0x8000_0026, 0) };
+        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
+            return Some(0x8000_0026);
+        }
+    }
+    if max >= 0x0B {
+        // SAFETY: leaf 0xB valid.
+        let (_, ebx, ecx, _) = unsafe { cpuid(0x0B, 0) };
+        if ebx & 0xffff != 0 && ecx & 0xff00 != 0 {
+            return Some(0x0B);
+        }
+    }
+    None
+}
+
+fn cpuid_max() -> u32 {
+    // SAFETY: leaf 0 always defined.
+    unsafe { cpuid(0, 0).0 }
+}
+
 /// Identity of the physical core the executing CPU is a thread of. `None`
 /// when the CPU reports neither an extended topology leaf nor, on AMD family
 /// 17h and later and Hygon, leaf 0x8000_001E.
 pub(super) fn core_id(ident: &ident::CpuId) -> Option<u32> {
-    if let Some(leaf) = super::topology::extended_topo_leaf() {
+    if let Some(leaf) = extended_topo_leaf() {
         // SAFETY: the topology selector validated the leaf and subleaf zero.
         let (eax, ebx, ecx, apic) = unsafe { cpuid(leaf, 0) };
         return Some(apic >> smt_shift_ext(eax, ebx, ecx));

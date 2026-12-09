@@ -191,7 +191,7 @@ static CPU_CACHES: [OnceLock<CpuCaches>; MAX_CPUS] = [const { OnceLock::new() };
 
 fn apic_id(amd_apic: Option<u32>) -> u32 {
     // Prefer an extended APIC ID. Legacy leaf 1 is only an eight-bit fallback.
-    if let Some(leaf) = super::topology::extended_topo_leaf() {
+    if let Some(leaf) = super::smt_topology::extended_topo_leaf() {
         // SAFETY: the topology selector validated the leaf and subleaf zero.
         return unsafe { cpuid(leaf, 0) }.3;
     }
