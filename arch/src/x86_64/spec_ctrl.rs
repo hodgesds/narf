@@ -1,8 +1,18 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source (v7.1-rc5): arch/x86/kernel/cpu/bugs.c,
-// arch/x86/kernel/cpu/common.c, arch/x86/kernel/process.c.
-// Linux kernel credits: see LICENSES.md.
+// Copyright (C) 1994 Linus Torvalds
+// Linux sources for portions of this file:
+// - arch/x86/kernel/cpu/bugs.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/x86/kernel/cpu/bugs.c
+//   Original authors: Linus Torvalds
+// - arch/x86/kernel/cpu/common.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/x86/kernel/cpu/common.c
+// - arch/x86/kernel/process.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/x86/kernel/process.c
+// Modified for NARF, 2026-12-08. The Speculative Store Bypass mode, its
+// command line, the flaw's detection, the mitigation selection and the
+// per-task switch are adapted from those files; the feature probe and the
+// verified per-CPU baseline are NARF's own.
 
 //! Speculative-execution mitigations: IBRS / IBPB / STIBP / SSBD.
 //!

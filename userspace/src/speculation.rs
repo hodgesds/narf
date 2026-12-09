@@ -1,10 +1,22 @@
-// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-License-Identifier: GPL-2.0-only
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source (v7.1-rc5): arch/x86/kernel/cpu/bugs.c,
-// arch/x86/kernel/process.c, arch/arm64/kernel/proton-pack.c,
-// arch/arm64/kernel/process.c, kernel/sys.c, kernel/seccomp.c,
-// include/uapi/linux/prctl.h.
-// Linux kernel credits: see LICENSES.md.
+// Copyright (C) 1994 Linus Torvalds
+// Copyright (C) 2018 ARM Ltd, All Rights Reserved.
+// Copyright (C) 2020 Google LLC
+// Linux sources for portions of this file:
+// - arch/x86/kernel/cpu/bugs.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/x86/kernel/cpu/bugs.c
+//   Original authors: Linus Torvalds
+// - arch/x86/kernel/process.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/x86/kernel/process.c
+// - arch/arm64/kernel/proton-pack.c (GPL-2.0-only)
+//   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/arm64/kernel/proton-pack.c
+//   Original authors: Will Deacon, Marc Zyngier
+// Related Linux source (v7.1-rc5): arch/arm64/kernel/process.c,
+// kernel/sys.c, kernel/seccomp.c, include/uapi/linux/prctl.h.
+// Modified for NARF, 2026-12-08. The prctl get and set rules, the seccomp
+// opt-in and the execve handling are adapted from those files; the task
+// flag storage and its publication to the scheduler are NARF's own.
 
 //! Per-task speculation control: `prctl(PR_GET_SPECULATION_CTRL)` and
 //! `prctl(PR_SET_SPECULATION_CTRL)` (Linux
