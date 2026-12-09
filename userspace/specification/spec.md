@@ -327,11 +327,20 @@ Mount listings — `/proc/<pid>/mountinfo`, `/proc/<pid>/mounts`, `listmount`
 and `statmount` — show the mounts the reader's root reaches, each once, with
 mount points relative to that root and unique ids in attachment order. After
 a pivot a reader in the new root sees the old root's mounts at `put_old`, not
-at their former paths; a task still rooted in the old root (Linux's
-`chroot_fs_refs` would have moved it, NARF does not) sees the old root's tree
+at their former paths; a task still rooted in the old tree (one chrooted
+below the old root, which `chroot_fs_refs` leaves where it is) sees that tree
 as it was, without the new root's subtree or the `put_old` attachment.
 Mounts left below a `put_old` attachment that is no longer mounted belong to
 no tree and are not listed.
+As Linux `chroot_fs_refs` does, the swap moves every task of the caller's
+mount namespace, not only the caller: each one whose root is the old root
+gets the new root, and each whose cwd is at the old root moves to the new
+root; both then hold the new root's mount reference (`fs->root`,
+`fs->pwd`). Tasks sharing an fs_struct (`CLONE_FS`) move together. A cwd is a path in its root's frame,
+so one that stays where it was under a moved root is re-expressed from the
+new root: inside the new root's tree, or under `put_old` in the old tree.
+A cwd at the old root under a root that did not move is left where it is
+when the new root is outside that root.
 A directory descriptor opened inside that old root follows it to `put_old`:
 `fchdir` to it lands at its `put_old` location while the attachment is
 mounted, as bubblewrap's `fchdir` back to the old root after its second

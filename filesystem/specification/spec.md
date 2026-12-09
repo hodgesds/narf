@@ -3636,9 +3636,10 @@ differences that follow:
 - A root or cwd whose path is later covered by another mount, or moved
   with `MS_MOVE`, follows the path, not the mount and directory it was
   taken on.
-- A cwd outside the task's root cannot be expressed. `pivot_root` clamps
-  the caller's to its new root, and leaves another task's cwd where it is
-  when the new root falls outside that task's root.
+- A cwd outside the task's root cannot be expressed: Linux's `chroot(2)`
+  without a `chdir` leaves one, and `pivot_root` leaves a task's cwd at the
+  old root where it is when the new root falls outside that task's root,
+  where Linux moves it.
 
 Closing them means resolving from a (mount, directory) pair held by the
 fs_struct, which changes the path walk's starting point for every

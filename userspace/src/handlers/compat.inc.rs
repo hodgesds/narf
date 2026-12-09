@@ -6213,6 +6213,127 @@ fn set_root_dir(task: u64, root: alloc::string::String) {
     set_fs_root(task, root, active);
 }
 
+/// Where a cwd at host path `cwd_host` is seen from the new root after
+/// `pivot_root(new_root, put_old)` swapped out `old_root`, for a task whose
+/// root was `old_root`. Linux moves only a pwd at the old root
+/// (`chroot_fs_refs`), to the new root; every other pwd stays the directory
+/// it was, which the new root sees inside its own tree or, in the old
+/// tree, under put_old. Anywhere else (a cwd outside the old root) is "/".
+pub(crate) fn pivot_cwd(
+    cwd_host: &str,
+    old_root: &str,
+    new_root: &str,
+    put_old: &str,
+) -> alloc::string::String {
+    let cwd = normalize_abs(cwd_host);
+    let old_root = normalize_abs(old_root);
+    let new_root = normalize_abs(new_root);
+    let under = |path: &str, dir: &str| -> Option<alloc::string::String> {
+        if path == dir {
+            Some(alloc::string::String::new())
+        } else if dir == "/" {
+            Some(alloc::string::String::from(path))
+        } else {
+            path.strip_prefix(dir)
+                .filter(|rest| rest.starts_with('/'))
+                .map(alloc::string::String::from)
+        }
+    };
+    if cwd == old_root {
+        return alloc::string::String::from("/");
+    }
+    if let Some(rest) = under(&cwd, &new_root) {
+        return if rest.is_empty() {
+            alloc::string::String::from("/")
+        } else {
+            rest
+        };
+    }
+    match (
+        under(&cwd, &old_root),
+        under(&normalize_abs(put_old), &new_root),
+    ) {
+        (Some(rest), Some(at)) if !at.is_empty() => alloc::format!("{at}{rest}"),
+        _ => alloc::string::String::from("/"),
+    }
+}
+
+/// `chroot_fs_refs`, for every fs_struct but the caller's (which
+/// `pivot_root` moves itself): each one in `task`'s mount namespace whose
+/// root is `old_root` gets `new_root` on the mount `active`, and each whose
+/// cwd is at `old_root` moves to the new root on that mount too. Linux
+/// compares `struct path`s across every process; NARF compares host paths
+/// within one namespace, whose mount table makes the same path the same
+/// mount. A cwd is kept as a path in its root's frame, so a moved root
+/// re-expresses the cwd under it ([`pivot_cwd`]); a cwd moved under a root
+/// that did not move is left where it is when the new root falls outside
+/// that root.
+pub(crate) fn chroot_fs_refs(
+    task: u64,
+    old_root: &str,
+    new_root: &str,
+    put_old: &str,
+    active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+) {
+    let ns = mount_namespace_of(task);
+    let caller = fs_key(task);
+    let old_root = normalize_abs(old_root);
+    let new_root = normalize_abs(new_root);
+    let mut keys = alloc::collections::BTreeSet::new();
+    for other in crate::task::task_ids() {
+        let same_ns = match (mount_namespace_of(other), ns.as_ref()) {
+            (None, None) => true,
+            (Some(theirs), Some(ours)) => alloc::sync::Arc::ptr_eq(&theirs, ours),
+            _ => false,
+        };
+        let key = fs_key(other);
+        if same_ns && key != caller {
+            keys.insert(key);
+        }
+    }
+    for key in keys {
+        let root = root_dir_key_prefix(key).unwrap_or_else(|| alloc::string::String::from("/"));
+        let cwd = task_map_get(&CWD_TABLE, key);
+        let cwd_host = match (root.as_str(), cwd.as_deref()) {
+            (_, None) => root.clone(),
+            ("/", Some(cwd)) => alloc::string::String::from(cwd),
+            (root, Some("/")) => alloc::string::String::from(root),
+            (root, Some(cwd)) => alloc::format!("{root}{cwd}"),
+        };
+        let cwd_moves = normalize_abs(&cwd_host) == old_root;
+        if root == old_root {
+            set_root_dir_key(key, new_root.clone());
+            set_fs_mount_key(key, true, active.clone());
+            task_map_set(
+                &CWD_TABLE,
+                key,
+                pivot_cwd(&cwd_host, &old_root, &new_root, put_old),
+            );
+            if cwd_moves {
+                set_fs_mount_key(key, false, active.clone());
+            }
+            continue;
+        }
+        if !cwd_moves {
+            continue;
+        }
+        let in_frame = if new_root == root {
+            Some(alloc::string::String::from("/"))
+        } else if root == "/" {
+            Some(new_root.clone())
+        } else {
+            new_root
+                .strip_prefix(root.as_str())
+                .filter(|rest| rest.starts_with('/'))
+                .map(alloc::string::String::from)
+        };
+        if let Some(cwd) = in_frame {
+            task_map_set(&CWD_TABLE, key, cwd);
+            set_fs_mount_key(key, false, active.clone());
+        }
+    }
+}
+
 /// Set `task`'s root to `root` on the mount `active` (`set_fs_root`).
 pub(crate) fn set_fs_root(
     task: u64,
