@@ -40,7 +40,7 @@ const PPM: &str = "\\_SB.TCLS";
 
 fn reset() {
     crate::ucsi::__reset_for_test();
-    narf_drivers_extcon::class::REGISTRY.lock().clear();
+    narf_drivers_extcon::class::__reset_for_test();
     narf_drivers_extcon::typec_class::__reset_for_test();
 }
 

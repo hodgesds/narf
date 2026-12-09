@@ -781,7 +781,7 @@ mod tests {
         // Reset all publication state this path touches.
         CONNECTORS.lock().clear();
         TYPEC.lock().clear();
-        narf_drivers_extcon::class::REGISTRY.lock().clear();
+        narf_drivers_extcon::class::__reset_for_test();
         narf_drivers_extcon::typec_class::__reset_for_test();
         let mut c = Connector::new("\\_SB.UCSI", 1);
         c.connected = true;
@@ -802,6 +802,10 @@ mod tests {
         }
         let typec = registry[0].clone();
         drop(registry);
+        // extcon_dev_register: the connector is /sys/class/extcon/extcon0.
+        if narf_drivers_extcon::class::device_id(&*typec) != Some(0) {
+            return TestResult::Fail("UCSI connector not published as extcon0");
+        }
         if typec.name() != "\\_SB.UCSI:1"
             || typec.power_role() != narf_drivers_extcon::typec::PowerRole::Source
             || typec.data_role() != narf_drivers_extcon::typec::DataRole::Host

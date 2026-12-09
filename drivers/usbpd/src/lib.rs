@@ -89,11 +89,12 @@ pub fn register_initcalls() {
     use core::fmt::Write as _;
     use narf_init::{InitResult, Stage};
     // Before the port drivers: connectors find their USB role switch
-    // through ACPI firmware nodes, and /sys/class/typec and
-    // /sys/class/usb_role exist with or without ports and switches
-    // (typec_init, usb_roles_init).
+    // through ACPI firmware nodes, and /sys/class/extcon, /sys/class/typec
+    // and /sys/class/usb_role exist with or without devices
+    // (extcon_class_init, typec_init, usb_roles_init).
     narf_init::register(Stage::Late, "typec-usb-role-class", || {
         fwnode_acpi::install();
+        narf_drivers_extcon::class::class_init();
         narf_drivers_extcon::typec_class::typec_init();
         narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
         InitResult::Ok

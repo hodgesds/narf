@@ -94,6 +94,38 @@ impl Cable {
     }
 }
 
+impl Cable {
+    /// The cable's name in Linux's `extcon_info` table, as
+    /// `/sys/class/extcon` shows it (`cable_name_show`, `state_show`), or
+    /// `None` for a cable Linux has no `EXTCON_*` id for.
+    ///
+    /// LINUX-GAP: `ThunderboltDock` is NARF's own (61 is `EXTCON_JIG` in
+    /// Linux), so it is reported to in-kernel subscribers but not shown in
+    /// sysfs.
+    pub fn extcon_name(self) -> Option<&'static str> {
+        Some(match self {
+            Cable::Usb => "USB",
+            Cable::UsbHost => "USB-HOST",
+            Cable::ChargerSdp => "SDP",
+            Cable::ChargerDcp => "DCP",
+            Cable::ChargerCdp => "CDP",
+            Cable::FastCharger => "FAST-CHARGER",
+            Cable::SlowCharger => "SLOW-CHARGER",
+            Cable::Microphone => "MICROPHONE",
+            Cable::Headphone => "HEADPHONE",
+            Cable::JackLineIn => "LINE-IN",
+            Cable::JackLineOut => "LINE-OUT",
+            Cable::JackVideoIn => "VIDEO-IN",
+            Cable::JackVideoOut => "VIDEO-OUT",
+            Cable::Hdmi => "HDMI",
+            Cable::Mhl => "MHL",
+            Cable::Dp => "DP",
+            Cable::Dock => "DOCK",
+            Cable::ThunderboltDock => return None,
+        })
+    }
+}
+
 impl core::fmt::Display for Cable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {

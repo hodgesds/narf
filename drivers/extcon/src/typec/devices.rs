@@ -369,7 +369,7 @@ fn virtual_container() -> Arc<Kobject> {
 
 /// Whether `node` is still reachable from the current sysfs root (a test
 /// that resets sysfs drops the whole tree).
-fn is_attached(node: &Arc<Kobject>) -> bool {
+pub(crate) fn is_attached(node: &Arc<Kobject>) -> bool {
     let path = node.path();
     let mut cur = get_root();
     for part in path

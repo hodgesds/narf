@@ -2,92 +2,37 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Sysfs bridge — populates `/sys/class/extcon/` and
-//! `/sys/class/typec/` from the extcon + Type-C global registries.
+//! Sysfs bridge — re-publishes the extcon and Type-C class devices a sysfs
+//! reset dropped.
 //!
-//! ## `/sys/class/extcon/extcon<N>/`
+//! ## `/sys/class/extcon/`
 //!
-//! Per registered `ExtconDevice`:
-//! - `name`              — device name string
-//! - `state`             — `"USB=0\nUSB-HOST=0\n..."` bitmap (all supported cables)
-//! - `cable.<i>/name`    — cable name string (one sub-kobject per cable)
-//! - `cable.<i>/state`   — `"0"` or `"1"`
-//!
-//! Linux ref: `drivers/extcon/extcon.c::cable_state_show` (line ~462).
+//! Extcon devices are published as providers register them
+//! (`crate::class::register`), with `name`, `state` and `cable.<i>/` —
+//! see `crate::class`.
 //!
 //! ## `/sys/class/typec/`
 //!
 //! Type-C ports, partners, cables and plugs are published live as port
-//! drivers register them (`crate::typec::devices`); this bridge only
-//! re-publishes registered ports whose nodes a sysfs reset dropped.
+//! drivers register them (`crate::typec::devices`).
 
 #![cfg_attr(not(any(test, feature = "kernel-test")), allow(dead_code))]
 
 extern crate alloc;
-
-use alloc::format;
-use alloc::string::ToString;
-use alloc::vec::Vec;
-
-use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
 
 use crate::class;
 use crate::typec_class;
 
 // ── Extcon class ──────────────────────────────────────────────────────
 
-/// Populate `/sys/class/extcon/extcon<N>/` for every device in the
-/// extcon global registry.
+/// Make sure `/sys/class/extcon` exists and every registered extcon device
+/// is in the current sysfs tree. Devices are published when they register
+/// (`class::register`); this re-publishes the ones a sysfs reset dropped,
+/// and is a no-op otherwise.
 ///
-/// Linux ref: `extcon_dev_register()` → `device_create_file()` in
-/// `drivers/extcon/extcon.c` (line ~713).
+/// Linux ref: `extcon_class_init` (`class_create("extcon")`).
 pub fn populate_extcon_class() {
-    let class_kobj = class_register("extcon");
-
-    let registry = class::REGISTRY.lock();
-    for (idx, dev) in registry.iter().enumerate() {
-        let dev_name = format!("extcon{}", idx);
-        let dev_kobj = class_device_register(class_kobj.clone(), &dev_name);
-
-        // `name` attr — Linux extcon.c::extcon_name_show (line ~432).
-        let name_str = dev.name().to_string();
-        kobject_add_attr(&dev_kobj, "name", move || format!("{}\n", name_str));
-
-        // `state` attr — bitmap of all supported cables.
-        // Linux ref: `extcon.c::cable_state_show` (line ~462):
-        //   prints "CABLE_NAME=0\n" or "CABLE_NAME=1\n" for each cable.
-        let dev_arc = dev.clone();
-        let cables: Vec<_> = dev.supported_cables().to_vec();
-        kobject_add_attr(&dev_kobj, "state", move || {
-            let mut s = alloc::string::String::new();
-            for &cable in &cables {
-                let attached = dev_arc.cable_state(cable);
-                s.push_str(&format!("{}={}\n", cable, if attached { 1 } else { 0 }));
-            }
-            s
-        });
-
-        // `cable.<i>/name` and `cable.<i>/state` sub-kobjects.
-        // Linux ref: `extcon.c` — cable attrs are under a `cable.N`
-        // subdirectory (kobject) per `EXTCON_*` ID (line ~481).
-        for (cidx, &cable) in dev.supported_cables().iter().enumerate() {
-            let cable_name = format!("cable.{}", cidx);
-            let cable_kobj =
-                narf_filesystem::sysfs::Kobject::new_child(dev_kobj.clone(), cable_name);
-
-            let cname_str = format!("{}", cable);
-            kobject_add_attr(&cable_kobj, "name", move || format!("{}\n", cname_str));
-
-            let dev_arc2 = dev.clone();
-            kobject_add_attr(&cable_kobj, "state", move || {
-                if dev_arc2.cable_state(cable) {
-                    "1\n".to_string()
-                } else {
-                    "0\n".to_string()
-                }
-            });
-        }
-    }
+    class::republish_all();
 }
 
 // ── Type-C class ──────────────────────────────────────────────────────
@@ -122,12 +67,15 @@ mod tests {
     // ── Helpers ──────────────────────────────────────────────────────
 
     fn reset() {
-        // Unregister the ports before the tree they live in goes.
+        // Unregister the devices before the tree they live in goes.
         typec_class::__reset_for_test();
+        crate::class::__reset_for_test();
         narf_filesystem::sysfs::__reset_for_test();
-        // Reset extcon registry.
-        crate::class::REGISTRY.lock().clear();
     }
+
+    /// The device directory of extcon class device `extcon0` (the class
+    /// directory only links to it).
+    const EXTCON0: [&str; 4] = ["devices", "virtual", "extcon", "extcon0"];
 
     /// The device directory of Type-C class device `name` (the class
     /// directory only links to it).
@@ -137,131 +85,101 @@ mod tests {
         Arc::new(TypecConnector::new(name))
     }
 
+    /// Read attribute `attr` of the VFS directory at `path`.
+    fn read_attr(path: &[&str], attr: &str) -> Result<alloc::string::String, &'static str> {
+        let sys_root = narf_filesystem::sysfs::SysFs::new().root();
+        let dir = descend_path(&sys_root, path).ok_or("device directory missing")?;
+        let file = dir.lookup(attr).ok_or("attribute missing")?;
+        let mut buf = [0u8; 256];
+        match poll_once(file.read(0, &mut buf)) {
+            Some(Ok(n)) => Ok(alloc::string::String::from(
+                core::str::from_utf8(&buf[..n]).unwrap_or(""),
+            )),
+            _ => Err("attribute read failed"),
+        }
+    }
+
+    fn check(r: Result<(), &'static str>) -> TestResult {
+        match r {
+            Ok(()) => TestResult::Pass,
+            Err(e) => TestResult::Fail(e),
+        }
+    }
+
     // ── Test 1: extcon0/name returns device name ──────────────────────
     //
-    // Smoke: /sys/class/extcon/extcon0/name returns the device name
+    // Smoke: /sys/class/extcon/extcon0 links to the device, whose `name`
+    // is the provider's name.
 
     fn smoke_extcon_sysfs_name() -> TestResult {
         reset();
-
         let conn = make_connector("typec-port0");
         crate::class::register(conn.clone());
         populate_extcon_class();
-
-        let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-
-        let class_dir = match sys_root.lookup_dir("class") {
-            Some(d) => d,
-            None => return TestResult::Fail("class dir missing"),
-        };
-        let extcon_dir = match class_dir.lookup_dir("extcon") {
-            Some(d) => d,
-            None => return TestResult::Fail("extcon class dir missing"),
-        };
-        let dev_dir = match extcon_dir.lookup_dir("extcon0") {
-            Some(d) => d,
-            None => return TestResult::Fail("extcon0 dir missing"),
-        };
-
-        // Read the name attr.
-        let name_file = match dev_dir.lookup("name") {
-            Some(f) => f,
-            None => return TestResult::Fail("name attr missing on extcon0"),
-        };
-        let mut buf = [0u8; 64];
-        let n = poll_once(name_file.read(0, &mut buf));
-        match n {
-            Some(Ok(n)) if n > 0 => {
-                let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-                if s.contains("typec-port0") {
-                    TestResult::Pass
-                } else {
-                    TestResult::Fail("extcon0/name wrong value")
-                }
+        check((|| {
+            let class = narf_filesystem::sysfs::class_register("extcon");
+            if class.get_symlink("extcon0").as_deref()
+                != Some("../../devices/virtual/extcon/extcon0")
+            {
+                return Err("class link wrong");
             }
-            _ => TestResult::Fail("extcon0/name read failed"),
-        }
+            if read_attr(&EXTCON0, "name")? != "typec-port0\n" {
+                return Err("extcon0/name wrong value");
+            }
+            Ok(())
+        })())
     }
     kernel_test_in!("drivers/extcon", smoke_extcon_sysfs_name);
 
-    // ── Test 2: extcon0/state contains "USB=0\n" after init ──────────
+    // ── Test 2: extcon0/state lists the shown cables, all 0 ───────────
     //
-    // Smoke: /sys/class/extcon/extcon0/state contains "USB=0\n" after init
+    // Smoke: /sys/class/extcon/extcon0/state lists the connector's cables
+    // with their Linux names, all detached after init.
 
     fn smoke_extcon_sysfs_state_initial() -> TestResult {
         reset();
-
         let conn = make_connector("typec-port1");
         crate::class::register(conn.clone());
         populate_extcon_class();
-
-        let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-        let dev_dir = descend_path(&sys_root, &["class", "extcon", "extcon0"]);
-        let dev_dir = match dev_dir {
-            Some(d) => d,
-            None => return TestResult::Fail("extcon0 path missing"),
-        };
-
-        let state_file = match dev_dir.lookup("state") {
-            Some(f) => f,
-            None => return TestResult::Fail("state attr missing"),
-        };
-
-        let mut buf = [0u8; 256];
-        let n = poll_once(state_file.read(0, &mut buf));
-        match n {
-            Some(Ok(n)) if n > 0 => {
-                let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-                if s.contains("USB=0") {
-                    TestResult::Pass
-                } else {
-                    TestResult::Fail("state missing USB=0 line")
-                }
+        check((|| {
+            if read_attr(&EXTCON0, "state")? != "USB=0\nUSB-HOST=0\nDP=0\nHEADPHONE=0\n" {
+                return Err("initial state wrong");
             }
-            _ => TestResult::Fail("state read failed"),
-        }
+            Ok(())
+        })())
     }
     kernel_test_in!("drivers/extcon", smoke_extcon_sysfs_state_initial);
 
     // ── Test 3: extcon0/cable.0/name returns cable string ────────────
     //
-    // Smoke: /sys/class/extcon/extcon0/cable.0/name returns cable string
+    // Smoke: /sys/class/extcon/extcon0/cable.0/name is the first cable's
+    // Linux name; the Thunderbolt dock (no Linux id) has no group.
 
     fn smoke_extcon_sysfs_cable_name() -> TestResult {
         reset();
-
         let conn = make_connector("typec-port2");
         crate::class::register(conn.clone());
         populate_extcon_class();
-
-        let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-
-        // Descend: class → extcon → extcon0 → cable.0
-        let cable_dir = descend_path(&sys_root, &["class", "extcon", "extcon0", "cable.0"]);
-        let cable_dir = match cable_dir {
-            Some(d) => d,
-            None => return TestResult::Fail("cable.0 subdir missing"),
-        };
-
-        let name_file = match cable_dir.lookup("name") {
-            Some(f) => f,
-            None => return TestResult::Fail("cable.0/name attr missing"),
-        };
-
-        let mut buf = [0u8; 64];
-        let n = poll_once(name_file.read(0, &mut buf));
-        match n {
-            Some(Ok(n)) if n > 0 => {
-                let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-                // The first cable in TypecConnector::SUPPORTED is Usb → "USB"
-                if !s.is_empty() {
-                    TestResult::Pass
-                } else {
-                    TestResult::Fail("cable.0/name empty")
-                }
+        check((|| {
+            let cable0 = ["devices", "virtual", "extcon", "extcon0", "cable.0"];
+            let cable3 = ["devices", "virtual", "extcon", "extcon0", "cable.3"];
+            if read_attr(&cable0, "name")? != "USB\n"
+                || read_attr(&cable0, "state")? != "0\n"
+                || read_attr(&cable3, "name")? != "HEADPHONE\n"
+            {
+                return Err("cable group name or state wrong");
             }
-            _ => TestResult::Fail("cable.0/name read failed"),
-        }
+            let sys_root = narf_filesystem::sysfs::SysFs::new().root();
+            if descend_path(
+                &sys_root,
+                &["devices", "virtual", "extcon", "extcon0", "cable.4"],
+            )
+            .is_some()
+            {
+                return Err("a cable without a Linux name is shown");
+            }
+            Ok(())
+        })())
     }
     kernel_test_in!("drivers/extcon", smoke_extcon_sysfs_cable_name);
 
@@ -271,39 +189,22 @@ mod tests {
 
     fn smoke_extcon_sysfs_state_after_attach() -> TestResult {
         reset();
-
         let conn = Arc::new(TypecConnector::new("typec-port3"));
         crate::class::register(conn.clone());
         populate_extcon_class();
-
-        // Now attach the first cable (Cable::Usb for TypecConnector).
+        // Attach the first cable (Cable::Usb for TypecConnector).
         conn.update_cable_state(Cable::Usb, true);
-
-        let sys_root = narf_filesystem::sysfs::SysFs::new().root();
-        let dev_dir = descend_path(&sys_root, &["class", "extcon", "extcon0"]);
-        let dev_dir = match dev_dir {
-            Some(d) => d,
-            None => return TestResult::Fail("extcon0 path missing"),
-        };
-
-        let state_file = match dev_dir.lookup("state") {
-            Some(f) => f,
-            None => return TestResult::Fail("state attr missing"),
-        };
-
-        let mut buf = [0u8; 256];
-        let n = poll_once(state_file.read(0, &mut buf));
-        match n {
-            Some(Ok(n)) if n > 0 => {
-                let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-                if s.contains("USB=1") {
-                    TestResult::Pass
-                } else {
-                    TestResult::Fail("state should show USB=1 after attach")
-                }
+        check((|| {
+            if read_attr(&EXTCON0, "state")? != "USB=1\nUSB-HOST=0\nDP=0\nHEADPHONE=0\n"
+                || read_attr(
+                    &["devices", "virtual", "extcon", "extcon0", "cable.0"],
+                    "state",
+                )? != "1\n"
+            {
+                return Err("state not updated after attach");
             }
-            _ => TestResult::Fail("state read failed after attach"),
-        }
+            Ok(())
+        })())
     }
     kernel_test_in!("drivers/extcon", smoke_extcon_sysfs_state_after_attach);
 

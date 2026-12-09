@@ -13,7 +13,20 @@ identity, not a GPU PHY index or NHI function number.
 ## 3. Public interface
 
 `class::register` publishes an `Arc<dyn ExtconDevice>`. Consumers use lookup,
-cable-state reads and `ExtconEventSink` subscriptions. `TypecConnector`
+cable-state reads and `ExtconEventSink` subscriptions. Registration is
+Linux `extcon_dev_register`: the device becomes `extcon<N>` (lowest free
+number, `class::device_id`) under its parent's `extcon/` directory
+(`register_with_parent`) or `/sys/devices/virtual/extcon`, with `name`,
+`state`, `cable.<i>/{name,state}`, `subsystem`/`device` links, the
+`/sys/class/extcon` link and `KOBJ_ADD`; `class::unregister` sends
+`KOBJ_REMOVE` and frees the number, and `class::class_init` creates the
+class directory at boot. Providers call `class::sync(dev, cable)` after a
+cable changes (`extcon_sync`: `KOBJ_CHANGE` with `NAME=` and `STATE=`);
+`TypecConnector::update_cable_state` does. Only cables with a Linux
+`EXTCON_*` name (`Cable::extcon_name`) are shown; a Type-C connector
+supports USB, USB-HOST, DP, HEADPHONE and the (unshown) Thunderbolt dock.
+`class::republish_all` (behind `populate_extcon_class`) re-creates nodes a
+sysfs reset removed and drops devices cleared from `REGISTRY` directly. `TypecConnector`
 retains the host-controlled TCPC/mux interfaces and adds
 `update_firmware(FirmwareState)` for UCSI-owned connectors. That update
 publishes USB host/device, DP, USB4 dock and audio-adapter state and clears

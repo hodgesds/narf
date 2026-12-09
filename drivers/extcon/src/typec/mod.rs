@@ -247,23 +247,21 @@ impl core::fmt::Debug for ConnectorState {
     }
 }
 
-// Cables a Type-C connector can report.
-// Headphone is included because a USB-C to 3.5 mm DAC adapter connected
-// to a Type-C port presents as an audio accessory that the extcon class
-// must reflect. Linux drivers/extcon/extcon.c registers EXTCON_JACK_HEADPHONE
-// as a cable state on typec ports that support audio adapters.
+// Cables a Type-C connector reports — the ones its state drives, as a
+// Type-C extcon provider's `supported_cable[]` lists them (Linux
+// `extcon-usbc-cros-ec.c`: USB, USB-HOST, DP). USB and USB-HOST follow the
+// data role, DP the DisplayPort mode, the Thunderbolt dock the
+// Thunderbolt / USB4 mode, and HEADPHONE a USB-C audio adapter (audio
+// accessory). Chargers, HDMI and generic docks are not listed: nothing
+// sets them.
 const SUPPORTED: [Cable; CABLE_COUNT] = [
     Cable::Usb,
     Cable::UsbHost,
-    Cable::FastCharger,
-    Cable::SlowCharger,
-    Cable::Hdmi,
     Cable::Dp,
-    Cable::Dock,
-    Cable::ThunderboltDock,
     Cable::Headphone,
+    Cable::ThunderboltDock,
 ];
-const CABLE_COUNT: usize = 9;
+const CABLE_COUNT: usize = 5;
 
 impl TypecConnector {
     /// Publish firmware-owned state without programming a host-controlled mux.
@@ -596,6 +594,9 @@ impl TypecConnector {
         for s in subs {
             s.on_cable_change(name, cable, attached);
         }
+        // extcon_set_state_sync → extcon_sync: KOBJ_CHANGE with the new
+        // state on the class device.
+        crate::class::sync(self, cable);
     }
 }
 

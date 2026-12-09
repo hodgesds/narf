@@ -113,7 +113,7 @@ fn register_switch(name: &str, fwnode: Fwnode) -> Result<Arc<Recorder>, &'static
 fn reset() {
     CONNECTORS.lock().clear();
     TYPEC.lock().clear();
-    narf_drivers_extcon::class::REGISTRY.lock().clear();
+    narf_drivers_extcon::class::__reset_for_test();
     narf_drivers_extcon::typec_class::__reset_for_test();
     narf_drivers_extcon::usb_role::__reset_for_test();
     narf_drivers_extcon::fwnode::__reset_software_nodes_for_test();
