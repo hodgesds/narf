@@ -1076,15 +1076,21 @@ static WAKE_NEXT: [AtomicU64; narf_lib::percpu::MAX_CPUS] =
 struct UrgentWakeHint {
     /// Read-only empty check on ordinary dispatch. Every writer holds `cell`.
     task: AtomicU64,
+    /// The waker that published `task` was running on this CPU: it is the
+    /// one expected to block and hand the CPU over. Written under `cell`
+    /// before `task`, and meaningful only beside a nonzero `task`.
+    local: AtomicBool,
     cell: IrqSafeSpinLock<Option<Arc<WakeCell>>>,
 }
 
 impl UrgentWakeHint {
     const NEW: Self = Self {
         task: AtomicU64::new(0),
+        local: AtomicBool::new(false),
         cell: IrqSafeSpinLock::new(None),
     };
 
+    /// A scalar hint, always published by a waker on this CPU.
     fn publish_id(&self, task: u64) {
         let replaced = {
             let mut cell = self.cell.lock();
@@ -1093,16 +1099,18 @@ impl UrgentWakeHint {
             } else {
                 cell.take()
             };
+            self.local.store(true, Ordering::Relaxed);
             self.task.store(task, Ordering::Release);
             old
         };
         drop(replaced);
     }
 
-    fn publish_cell(&self, task: u64, owned: Option<Arc<WakeCell>>) {
+    fn publish_cell(&self, task: u64, owned: Option<Arc<WakeCell>>, local: bool) {
         let replaced = {
             let mut cell = self.cell.lock();
             let old = core::mem::replace(&mut *cell, owned);
+            self.local.store(local, Ordering::Relaxed);
             self.task.store(task, Ordering::Release);
             old
         };
@@ -1232,8 +1240,19 @@ fn hint_urgent_next_on(home: u32, task: u64, cell: *const WakeCell) {
         } else {
             None
         };
-        URGENT_WAKE[home as usize].publish_cell(task, owned);
+        let local = home as usize == narf_lib::percpu::current_cpu();
+        URGENT_WAKE[home as usize].publish_cell(task, owned, local);
     }
+}
+
+/// Whether `cpu`'s exact synchronous-wake hint names `task` and came from a
+/// waker running on `cpu`, as opposed to one on another CPU, which does not
+/// give `cpu` up when it blocks.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn local_exact_wake_names(cpu: usize, task: u64) -> bool {
+    URGENT_WAKE.get(cpu).is_some_and(|hint| {
+        task != 0 && hint.task.load(Ordering::Acquire) == task && hint.local.load(Ordering::Relaxed)
+    })
 }
 
 /// Consume the exact synchronous-wake cell on `cpu`. Used first by a running
@@ -2360,13 +2379,18 @@ pub(crate) fn has_higher_possible_class(cpu: usize, rank: u8) -> bool {
 
 /// A task became runnable on `home`. Do not count a wake of the task already
 /// executing there as a peer; its own cooperative re-arm is the hot case.
+///
+/// A direct handoff retargets the snapshot while its blocking source may be
+/// woken from another CPU; it looks at the wake bit again afterwards
+/// (`stackful::try_direct_handoff`). The load here follows the waker's swap
+/// of that bit, and is `SeqCst` for that pairing.
 #[inline]
 fn note_runnable_peer(home: u32, task: u64) {
     let cpu = home as usize;
     if task == 0 || cpu >= RUNNABLE_STATE.len() {
         return;
     }
-    if CURRENT_SCHED[cpu].id.load(Ordering::Acquire) != task {
+    if CURRENT_SCHED[cpu].id.load(Ordering::SeqCst) != task {
         RUNNABLE_STATE[cpu].peer.store(true, Ordering::Release);
     }
 }
@@ -2454,11 +2478,17 @@ pub(crate) fn wake_preempt_policy_decision(
         },
     };
     let cpu_id = CpuId(cpu as u32);
+    // The root of a direct handoff is in no queue, and is a runnable peer of
+    // the target running here once a wake has reached it.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let waiting = stackful::runnable_direct_root(cpu);
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let waiting = None;
     policy::try_with_scheduler(cpu_id, |scheduler| match scheduler {
         Some(s) => match READY[cpu].try_lock() {
             Some(q) => q
                 .as_ref()
-                .map(|d| s.wakeup_preemption(&ctx, &policy::RunQueue::projected(d)))
+                .map(|d| s.wakeup_preemption(&ctx, &policy::RunQueue::with_waiting(d, waiting)))
                 .unwrap_or(WakePreemption::KeepRunning),
             None => WakePreemption::KeepRunning,
         },
@@ -7441,7 +7471,10 @@ fn wake_place_and_kick(cell: *const WakeCell, home: u32, task: u64, notified: Op
     if task != TaskId::NONE.raw()
         && CURRENT_TASK
             .get(home as usize)
-            .is_some_and(|slot| slot.0.load(Ordering::Acquire) == task)
+            // `SeqCst`, after the waker's swap of the wake bit: a direct
+            // handoff retargets this identity and then looks at the bit
+            // again (`stackful::try_direct_handoff`).
+            .is_some_and(|slot| slot.0.load(Ordering::SeqCst) == task)
     {
         return;
     }

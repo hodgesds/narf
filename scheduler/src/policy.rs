@@ -393,6 +393,9 @@ pub struct CpuStateChange {
 /// slot.
 pub struct RunQueue<'a> {
     pub(crate) inner: &'a VecDeque<crate::TaskSlot>,
+    /// A runnable task of this CPU that is in no queue; see
+    /// [`RunQueue::with_waiting`].
+    pub(crate) waiting: Option<SchedRow>,
 }
 
 impl<'a> fmt::Debug for RunQueue<'a> {
@@ -409,7 +412,25 @@ impl<'a> RunQueue<'a> {
     /// `pick_next_for_cpu`.
     #[inline]
     pub(crate) fn projected(q: &'a VecDeque<crate::TaskSlot>) -> Self {
-        Self { inner: q }
+        Self {
+            inner: q,
+            waiting: None,
+        }
+    }
+
+    /// [`projected`](Self::projected) for a wake-preemption decision, plus
+    /// one runnable task of this CPU that is in no queue: the woken root of a
+    /// direct handoff, whose slot its executor keeps while the target runs.
+    /// [`iter_sched`](Self::iter_sched) yields it after the queued slots, so
+    /// a hook that weighs the running task against its peers counts it. It
+    /// has no slot to pick: `len`, `front` and `iter_meta` describe the queue
+    /// alone.
+    #[inline]
+    pub(crate) fn with_waiting(
+        q: &'a VecDeque<crate::TaskSlot>,
+        waiting: Option<SchedRow>,
+    ) -> Self {
+        Self { inner: q, waiting }
     }
 
     /// Number of slots currently on the queue.
@@ -444,22 +465,29 @@ impl<'a> RunQueue<'a> {
     /// NO per-slot `TaskMeta` (budget/account/view) copy — an EevdfScheduler
     /// pick/preempt scan is O(n) in cheap `Copy` rows. One shared `now_cycles()`
     /// for the whole scan. Does not allocate.
+    ///
+    /// In a wake-preemption decision the scan can end with one row for a
+    /// runnable task that is in no queue (the woken root of a direct handoff).
+    /// A pick never sees that row.
     pub fn iter_sched(&self) -> impl Iterator<Item = SchedRow> + '_ {
         let now = narf_time::now_cycles();
-        self.inner.iter().map(move |slot| SchedRow {
-            wake_reason: slot
-                .awake
-                .blocking_wake
-                .load(Ordering::Acquire)
-                .then_some(WakeReason::BlockingIo),
-            handle: TaskHandle::from_id(slot.id),
-            class: slot.spec.class,
-            priority: slot.spec.priority,
-            eligibility: crate::user_policy::budget_view(slot, now).eligibility,
-            runnable: slot.awake.executor_runnable(),
-            addr_space: slot.addr_space.is_some(),
-            vruntime: slot.sched_vruntime(),
-        })
+        self.inner
+            .iter()
+            .map(move |slot| SchedRow {
+                wake_reason: slot
+                    .awake
+                    .blocking_wake
+                    .load(Ordering::Acquire)
+                    .then_some(WakeReason::BlockingIo),
+                handle: TaskHandle::from_id(slot.id),
+                class: slot.spec.class,
+                priority: slot.spec.priority,
+                eligibility: crate::user_policy::budget_view(slot, now).eligibility,
+                runnable: slot.awake.executor_runnable(),
+                addr_space: slot.addr_space.is_some(),
+                vruntime: slot.sched_vruntime(),
+            })
+            .chain(self.waiting)
     }
 
     /// Handle for the front-most candidate, without detaching it.

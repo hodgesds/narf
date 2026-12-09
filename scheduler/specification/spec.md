@@ -710,6 +710,11 @@ ineligible handle falls back to the first eligible core-owned slot. When no
 slot is dispatchable, the core may detach one slot only for cap/affinity
 maintenance and rechecks its budget before polling. A faulty policy therefore
 cannot detach, duplicate, lose, run throttled work, or strand a task.
+The projection handed to `wakeup_preemption` and `wakeup_preempt` can end with
+one `SchedRow` for a runnable task of the CPU that is in no queue: the woken
+root of a direct handoff (below). `iter_sched` yields it after the queued
+slots. It has no slot, so `len`, `front` and `iter_meta` describe the queue
+alone and no pick hook is ever shown it.
 
 Each CPU has a local publication slot containing a generation-stamped reference
 to the active policy. Dispatch takes no global policy lock and performs no
@@ -898,6 +903,35 @@ other block returns to the executor, which owns the full scan, the fold of
 cross-CPU wakes into `READY`, and the per-round maintenance. The 64-return
 bound on a direct batch is unchanged, so that maintenance still runs at the
 same bounded interval.
+
+The root of a direct handoff stays in its executor's frame while its target
+runs: it is in no queue and no wake list, so a wake stages nothing for it. The
+wake still sets its runnable flag and raises its CPU's wake notification (an
+IPI from another CPU), and the target's next return to user mode treats the
+runnable root as it treats a wake it has just folded into `READY`: it asks the
+policy for a wake-preemption decision, in which the root is a peer with the
+class and priority it was dispatched with and the virtual runtime it had when
+it switched away (Linux `try_to_wake_up` then `wakeup_preempt`,
+`kernel/sched/core.c`). `Now` makes the target yield while runnable, which
+returns to the root directly inside the 64-return bound and through the
+executor otherwise; `After` is looked at again at the usual user-return
+boundary. One wake does not ask for a decision: the exact synchronous wake
+issued on the same CPU, whose waker is expected to block and then switches to
+the root itself (Linux `preempt_sync`, `kernel/sched/fair.c`). The exact-wake
+hint records whether its waker ran on the hinted CPU for this. A root named
+that way is still a peer in every decision another wake or the end of the
+protected slice asks for.
+A wake that reaches the source of a handoff while it is still published as its
+CPU's running task takes it for a wake of the runner and neither marks a
+runnable peer nor raises the notification. The handoff therefore looks at the
+source's runnable flag once more after publishing the target as running (store
+the identity, fence, load the flag, against the waker's swap of the flag and
+load of the identity) and does both itself when a block was woken in that
+window.
+The root's slot does not move while it is pinned, so a woken root cannot be
+placed on an idle CPU until its target leaves this one; the preempted target
+is what becomes movable. Parking the root from its own stack needs the
+executor to stop owning the slot it is polling and is not done here.
 
 Per-task hardware state that follows the running task is switched in one
 place on the direct path, `prepare_direct_arch_state`, which both the transfer
@@ -1584,6 +1618,13 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
   could rank differently: every target is claimed under its home queue lock
   while the CPU's exception count is zero, and a block without an exact wakee
   takes only the `READY` head.
+- A wake of the root of a direct handoff is a wake-preemption event for the
+  handoff's target. The wake, or the handoff's own second look at the root's
+  runnable flag when the wake arrived before the target was published as
+  running, marks a runnable peer and raises the CPU's wake notification; the
+  target's return to user mode that consumes the notification weighs the root
+  as a peer. Only an exact synchronous wake issued on that CPU is left to its
+  waker's block. The root's slot never moves while it is pinned.
 - A task that parks with hardware IRQs masked cannot use direct handoff. The
   receiving executor runs with IRQs enabled, while the saved exception
   continuation resumes masked until its architecture epilogue restores the
