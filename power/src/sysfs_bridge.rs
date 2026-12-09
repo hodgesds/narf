@@ -606,6 +606,7 @@ impl BatterySupply {
 pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
     let kobj = class_device_register(class_register("power_supply"), &format!("BAT{index}"));
     kobj.add_symlink("subsystem", "../../../class/power_supply");
+    let acpi_path = bat.path.clone();
     let initial = BatteryReading::read(&bat, None);
     let supply = Arc::new(BatterySupply {
         bat,
@@ -653,7 +654,8 @@ pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
     narf_filesystem::sysfs::kobject_add_uevent_attr(&kobj, String::new());
     let event_supply = supply.clone();
     kobject_add_attr(&kobj, "uevent", move || {
-        event_supply.reading().uevent(&format!("BAT{index}"))
+        let name = format!("BAT{index}");
+        event_supply.reading().uevent(&name) + &crate::power_supply_ext::uevent_lines(&name)
     });
     let weak = Arc::downgrade(&supply);
     crate::battery::subscribe(move |event| {
@@ -664,6 +666,8 @@ pub fn register_battery_sysfs(bat: BatteryDevice, index: u32) {
             supply.changed();
         }
     });
+    // Battery hooks (charge-control extensions) attach from here on.
+    crate::power_supply_ext::battery_published(&format!("BAT{index}"), &acpi_path, &kobj);
 }
 
 /// Power-supply name for an `ACPI0003` adapter: its ACPI device name

@@ -96,6 +96,8 @@ pub enum HpWmiCommand {
     ThermalProfile = 0x1C,
     /// Post-code error query.
     PostCodeError = 0x2A,
+    /// Battery charge mode (`HPWMI_BATTERY_CHARGE_MODE`).
+    BatteryChargeMode = 0x2B,
 }
 
 /// HP WMI command verb — the `command` field of `bios_args`.
@@ -881,6 +883,9 @@ pub fn init() {
             refresh_wireless();
         }
         register_platform_profile();
+        if let Some(guid) = bios_guid() {
+            let _ = crate::battery_charge::hp::register(&guid);
+        }
     }
 }
 

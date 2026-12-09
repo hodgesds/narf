@@ -146,4 +146,14 @@ pub fn init() {
             );
         }
     }
+
+    // acer-wmi-battery binds to its own GUID.
+    #[cfg(target_arch = "x86_64")]
+    if let Some(bg) =
+        crate::wmi_vendors::guid_str_to_bytes(crate::battery_charge::acer::BATTERY_GUID)
+    {
+        if let Some(g) = guids.iter().find(|g| g.guid == bg) {
+            let _ = crate::battery_charge::acer::register(g);
+        }
+    }
 }

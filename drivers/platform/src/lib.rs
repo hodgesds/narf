@@ -41,6 +41,12 @@ pub mod amd_smu;
 /// PMIC drivers (not yet ported) — gate these on x86_64 too.
 #[cfg(target_arch = "x86_64")]
 pub mod battery;
+/// Vendor battery charge-control hooks (`battery_hook_register` users).
+#[cfg(target_arch = "x86_64")]
+pub mod battery_charge;
+/// ACPI battery hooks (`battery_hook_register`).
+#[cfg(target_arch = "x86_64")]
+pub mod battery_hook;
 #[cfg(target_arch = "x86_64")]
 pub mod buttons;
 /// EC uses x86 I/O ports (`narf_arch::x86_64::io_port`); not present
@@ -48,9 +54,6 @@ pub mod buttons;
 /// through SoC-specific MMIO instead.
 #[cfg(target_arch = "x86_64")]
 pub mod ec;
-/// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
-#[cfg(target_arch = "x86_64")]
-pub mod rtc_cmos;
 /// EC hotkey → input-ring bridge. Lives next to the EC since
 /// it depends on the EC's `_Qxx` registry to land events.
 #[cfg(target_arch = "x86_64")]
@@ -98,6 +101,9 @@ pub mod power_service;
 /// Intel DTT — Dynamic Tuning Technology processor thermal device.
 #[cfg(target_arch = "x86_64")]
 pub mod proc_thermal;
+/// The PC CMOS RTC's alarm, `rtc0`'s hardware (rtc-cmos).
+#[cfg(target_arch = "x86_64")]
+pub mod rtc_cmos;
 /// ACPI Smart Battery Subsystem (ACPI0002): SBS battery /
 /// selector / charger over the SMBus host. x86_64 only — the
 /// in-tree SMBus host is the ICH PIO controller and the power

@@ -352,6 +352,8 @@ pub fn init() {
         // The VPC device is the probe: the profile backend's get
         // path reads through it.
         register_platform_profile();
+        // `ideapad_check_features`: the GBMD/SBMC battery extension.
+        let _ = crate::battery_charge::ideapad::register(&dev.path);
     }
 
     // Register Lenovo IdeaPad WMI hotkey handler.

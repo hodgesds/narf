@@ -51,6 +51,7 @@ pub mod pci_sysfs_acpi;
 pub mod pci_wake;
 pub mod pcie_aspm_param;
 pub mod pm_sync;
+pub mod power_supply_ext;
 pub mod psci;
 #[cfg(target_arch = "aarch64")]
 pub mod psci_idle;

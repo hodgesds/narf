@@ -369,6 +369,8 @@ pub fn init() {
                 // the fan boost mode as a CoolingDevice so the
                 // thermal governor can drive it (#911).
                 crate::fan::register_asus_fan();
+                // `asus_wmi_battery_init`: the RSOC charge threshold.
+                let _ = crate::battery_charge::asus::register(g);
             }
         }
     }

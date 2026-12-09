@@ -330,14 +330,16 @@ fn handle_hkey_notify_aml(_target: &str, value: u64) {
 /// Reference: `thinkpad_acpi.c::tpacpi_acpi_driver_init()` — installs
 /// the notify handler for each HKEY HID variant.
 pub fn init() {
-    let mut found = false;
+    let mut hkey = None;
     for hid in &["LEN0268", "IBM0068", "LEN0018"] {
         for dev in narf_aml::find_all_devices_by_hid(hid) {
             narf_aml::sync::register_notify_handler(&dev.path, handle_hkey_notify_aml);
-            found = true;
+            hkey.get_or_insert(dev.path);
         }
     }
-    if found {
+    if let Some(hkey) = hkey {
+        // The battery subdriver (`tpacpi_battery_init`) on `hkey_handle`.
+        let _ = crate::battery_charge::thinkpad::register(&hkey);
         // An HKEY device is present, so the EC fan field HFSP is too:
         // expose it as a CoolingDevice so the thermal governor can
         // drive it (#911).

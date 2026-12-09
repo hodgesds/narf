@@ -28,6 +28,8 @@ pub fn register_initcalls() {
 
         let path = &devs[0].path;
         let _ = writeln!(Writer, "  system76-acpi: Bound to {}", path);
+        // `system76_battery_init`, when the device has the open EC.
+        let _ = crate::battery_charge::system76::register(path);
 
         // Store the device path globally if needed for future use.
         // GLED expects no arguments (or index) - actually GLED might expect no arguments, let's just log.

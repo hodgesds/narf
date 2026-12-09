@@ -70,6 +70,23 @@ unavailable event properties are omitted. `present`, `_BST` state, chemistry,
 and capacity level come from firmware, never fixed healthy readings. Existing
 synthetic UUID/store and netlink event handling is retained.
 
+`power_supply_ext` ports the power_supply extension core
+(`power_supply_register_extension` / `_unregister_extension`) and the
+`power_supply_sysfs.c` formats for `charge_control_start_threshold`,
+`charge_control_end_threshold`, `charge_behaviour`, `charge_types` and
+`temp`: an enum reads as its available labels, spaces escaped to `_`, the
+active one bracketed (EINVAL when the active value is unavailable); a store
+takes a label (exact or `_`-escaped) or a `kstrtol` integer and hands it to
+the extension; extension values join the battery's `uevent` with the bare,
+unescaped label, and a property whose read fails is left out. A duplicate
+extension name or property is EEXIST. `register_battery_sysfs` reports each
+battery to `battery_published(name, acpi_path, kobj)`, which creates its
+`extensions/` directory and runs the `subscribe_batteries` listeners (the
+platform crate's `battery_hook_register` registry);
+`battery_unpublished(name)` tells them before dropping the extensions. The
+`extensions/<name>` device link is not created: the platform drivers have no
+device node to link to.
+
 `driver_pm::DriverPm::access` wraps synchronous device controls with a runtime
 usage reference, a nonwaiting resume and last-busy/autosuspend accounting.
 Its driver callbacks are synchronous and its bridge ancestors remain active

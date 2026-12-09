@@ -741,6 +741,30 @@ where `FIXED_RTC` keeps the RTC out of PM1. `name` reads
 aarch64 has no alarm hardware: NARF has a PL031 codec but no PL031
 driver, so `rtc0` there has no `RTC_FEATURE_ALARM`.
 
+### 3.14 Battery hooks and charge control (`narf_drivers_platform::{battery_hook, battery_charge}`)
+
+`battery_hook_register(Arc<dyn BatteryHook>) -> HookId` and
+`battery_hook_unregister(HookId)` port `drivers/acpi/battery.c`: a new
+hook is offered every published battery and is dropped (removed from every
+battery) if one refuses it; a battery published later is offered to every
+hook, and a hook that refuses it is unloaded; unregistering an unloaded hook
+is ignored. `acpi_bid(&Battery)` is the battery's ACPI device name, which
+the vendor hooks compare as Linux compares the power-supply name. Hooks
+reach firmware through `trait AcpiMethods { has_method, evaluate }`
+(`AmlMethods` is the interpreter) so smokes can supply a method table.
+`battery_charge` holds the vendor hooks, each probed from its platform
+driver's init and reading the firmware on every access: ThinkPad (HKEY
+`BCTG`/`BCCS`/`BCSG`/`BCSS`/`BDSG`/`BDSS`/`BICG`/`BICS`: thresholds, the
+`charge_start_threshold`/`charge_stop_threshold` aliases and
+`charge_behaviour`, with `battery_quirk_table`), System76 (EC
+`GBCT`/`SBCT`), ASUS (WMI `DEVS` on `RSOC`: end threshold only, cached
+because the firmware has no read), IdeaPad (`GBMD`/`SBMC` as the
+`charge_types` extension), HP (`HPWMI_BATTERY_CHARGE_MODE` as the
+`charge_behaviour` extension, on the boards in Linux's quirk table) and
+Acer (acer-wmi-battery: `temp` and the health mode as `charge_types`).
+Dell and Samsung are not ported: they need the dell-smbios token layer
+and the SABI SMI interface, which NARF does not have.
+
 ## 4. ABI versioning
 
 Modelled directly on `userspace/syscall.rs`'s syscall versioning
