@@ -93,26 +93,32 @@ pub(crate) fn sys_write(ctx: &mut dyn TrapContext) {
 
     // A blocking write() to a TCP or AF_UNIX stream is its family's
     // `*_sendmsg` without flags: it returns only once the whole buffer is
-    // queued.
-    if !endpoint.nonblocking() {
-        if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
-            if !sock.is_nonblock() {
-                let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
-                if sock.domain == crate::socket::AF_UNIX
-                    && sock.kind == crate::socket::SOCK_STREAM
-                {
-                    handler_sys_socket_send::unix_blocking_send(
-                        ctx, 0, &sock, user_ptr, count, resumed,
-                    );
-                    return;
-                }
-                if let Some(tcb) = sock.kernel_tcb_id() {
+    // queued. A non-blocking write() to an AF_UNIX stream is the same call
+    // with MSG_DONTWAIT (Linux `sock_write_iter` → `unix_stream_sendmsg`):
+    // it queues what fits and returns that, or EAGAIN. `SocketFile::write`
+    // would box a future around the same send.
+    if let Some(sock) = socket_from_file_ops(endpoint.ops.clone()) {
+        let unix_stream =
+            sock.domain == crate::socket::AF_UNIX && sock.kind == crate::socket::SOCK_STREAM;
+        if !endpoint.nonblocking() && !sock.is_nonblock() {
+            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
+            if unix_stream {
+                handler_sys_socket_send::unix_blocking_send(
+                    ctx, 0, &sock, user_ptr, count, resumed, false,
+                );
+                return;
+            }
+            if let Some(tcb) = sock.kernel_tcb_id() {
                 handler_sys_socket_send::tcp_blocking_send(
                     ctx, fd_num, 0, &sock, tcb, user_ptr, count, resumed,
                 );
                 return;
-                }
             }
+        } else if unix_stream {
+            handler_sys_socket_send::unix_blocking_send(
+                ctx, 0, &sock, user_ptr, count, None, true,
+            );
+            return;
         }
     }
 

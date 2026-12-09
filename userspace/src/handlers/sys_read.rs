@@ -333,14 +333,27 @@ pub(crate) fn sys_read(ctx: &mut dyn TrapContext) {
             }
             return;
         }
+        // An AF_UNIX stream is read straight from its ring, blocking or
+        // not: `SocketFile::read` would box a future around the same
+        // receive, behind a staging buffer of the caller's full length.
         if sock.domain == crate::socket::AF_UNIX
             && sock.kind == crate::socket::SOCK_STREAM
             && sock.is_unix_connected()
-            && !endpoint.nonblocking()
-            && !sock.is_nonblock()
         {
-            let resumed = handler_sys_socket_recv::sock_timeo_take(ctx, &sock);
-            handler_sys_socket_recv::unix_blocking_recv(ctx, &sock, user_ptr, count, resumed);
+            let nonblocking = endpoint.nonblocking() || sock.is_nonblock();
+            let resumed = if nonblocking {
+                None
+            } else {
+                handler_sys_socket_recv::sock_timeo_take(ctx, &sock)
+            };
+            handler_sys_socket_recv::unix_blocking_recv(
+                ctx,
+                &sock,
+                user_ptr,
+                count,
+                resumed,
+                nonblocking,
+            );
             return;
         }
     }

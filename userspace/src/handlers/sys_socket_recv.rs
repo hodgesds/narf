@@ -428,23 +428,38 @@ fn stream_park(
     park_reexecute_on_fd_until(ctx, sock, interest, deadline)
 }
 
-/// Blocking `read(2)` on a connected AF_UNIX stream socket — Linux
-/// `sock_read_iter` → `unix_stream_read_generic` (net/unix/af_unix.c).
+/// The largest AF_UNIX stream transfer `read(2)` and `write(2)` stage on the
+/// handler's stack instead of in a heap buffer.
+pub(super) const SMALL_MESSAGE: usize = 256;
+
+/// `read(2)` on a connected AF_UNIX stream socket — Linux `sock_read_iter` →
+/// `unix_stream_read_generic` (net/unix/af_unix.c).
 ///
-/// A reader that finds the queue empty sleeps and, once woken, takes the data
-/// from here. It used to return to user mode with the instruction pointer
-/// rewound and run the whole system call a second time.
+/// A blocking reader that finds the queue empty sleeps and, once woken, takes
+/// the data from here. It used to return to user mode with the instruction
+/// pointer rewound and run the whole system call a second time. With
+/// `nonblocking` (`O_NONBLOCK`) an empty queue is `EAGAIN`.
 pub(super) fn unix_blocking_recv(
     ctx: &mut dyn TrapContext,
     sock: &alloc::sync::Arc<crate::socket::SocketFile>,
     buf_ptr: u64,
     buf_len: usize,
     mut resumed: Option<u64>,
+    nonblocking: bool,
 ) {
     use crate::socket::{SockError, SocketOp, SocketOpResult};
     const CHUNK: usize = 64 * 1024;
     let wake_interest = narf_filesystem::POLL_IN | narf_filesystem::POLL_HUP;
-    let mut staging = alloc::vec![0u8; core::cmp::min(buf_len, CHUNK)];
+    // A small read goes from the ring to user memory through this stack,
+    // without a staging allocation.
+    let mut small = [0u8; SMALL_MESSAGE];
+    let mut large = alloc::vec::Vec::new();
+    let staging: &mut [u8] = if buf_len <= SMALL_MESSAGE {
+        &mut small[..buf_len]
+    } else {
+        large.resize(core::cmp::min(buf_len, CHUNK), 0u8);
+        &mut large
+    };
     let mut total = 0usize;
     let mut waited = false;
     loop {
@@ -488,6 +503,10 @@ pub(super) fn unix_blocking_recv(
             }
             Err(_) if total > 0 => {
                 ctx.set_return(SyscallReturn::ok(total as u64));
+                return;
+            }
+            Err(SockError::WouldBlock) if nonblocking => {
+                ctx.set_return(errno_ret(EAGAIN));
                 return;
             }
             Err(SockError::WouldBlock) => {

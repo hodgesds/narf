@@ -39,7 +39,7 @@ pub(crate) fn sys_socket_send(ctx: &mut dyn TrapContext) {
                 if sock.domain == crate::socket::AF_UNIX
                     && sock.kind == crate::socket::SOCK_STREAM
                 {
-                    unix_blocking_send(ctx, flags, &sock, buf_ptr, buf_len, resumed);
+                    unix_blocking_send(ctx, flags, &sock, buf_ptr, buf_len, resumed, false);
                     return;
                 }
                 if let Some(tcb) = sock.kernel_tcb_id() {
@@ -160,10 +160,24 @@ pub(super) fn unix_blocking_send(
     buf_ptr: u64,
     buf_len: usize,
     resumed: Option<u64>,
+    nonblocking: bool,
 ) {
     const CHUNK: usize = 1 << 20;
-    let outcome = unix_stream_send_loop(ctx, sock, buf_len, resumed, |done| {
-        let want = core::cmp::min(CHUNK, buf_len - done);
+    // A call that does not wait queues what fits and returns: copying in a
+    // megabyte to queue the part of it that fits would be wasted work.
+    const NONBLOCKING_CHUNK: usize = 64 * 1024;
+    let chunk = if nonblocking { NONBLOCKING_CHUNK } else { CHUNK };
+    let outcome = unix_stream_send_loop(ctx, sock, buf_len, resumed, nonblocking, |done| {
+        let want = core::cmp::min(chunk, buf_len - done);
+        if want <= handler_sys_socket_recv::SMALL_MESSAGE {
+            // A small write goes from user memory to the ring through this
+            // stack, without a staging allocation.
+            let mut small = [0u8; handler_sys_socket_recv::SMALL_MESSAGE];
+            // SAFETY: the caller validated the complete range.
+            unsafe { copy_from_user(&mut small[..want], buf_ptr + done as u64) }
+                .map_err(|errno| crate::socket::SockError::Stack(errno as i32))?;
+            return sock.unix_sendmsg(&small[..want], alloc::vec::Vec::new(), None);
+        }
         // SAFETY: the caller validated the complete range. This bounded copy
         // still handles an unmap race; after committed progress Linux returns
         // that prefix rather than replacing it with EFAULT.
@@ -226,6 +240,7 @@ pub(super) fn unix_stream_send_loop(
     sock: &crate::socket::SocketFile,
     len: usize,
     mut resumed_timeo: Option<u64>,
+    nonblocking: bool,
     mut send_unit: impl FnMut(usize) -> Result<usize, crate::socket::SockError>,
 ) -> UnixSend {
     use crate::socket::SockError;
@@ -269,6 +284,17 @@ pub(super) fn unix_stream_send_loop(
                     out_pipe: err == SockError::Pipe,
                 }
             }
+        }
+        if nonblocking {
+            // MSG_DONTWAIT: what was queued, or EAGAIN.
+            return if done > 0 {
+                UnixSend::Done(done)
+            } else {
+                UnixSend::Err {
+                    err: SockError::WouldBlock,
+                    out_pipe: false,
+                }
+            };
         }
         match handler_sys_socket_recv::stream_wait_with_progress(
             ctx,

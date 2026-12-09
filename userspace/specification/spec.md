@@ -1070,6 +1070,13 @@ I/O-waiter registry; it now does so only while a task is parked on that
 registry (`handlers::io_waiters_registered`). A task that registers later
 re-checks its descriptors after registering, under the lock the sender
 published under, so it cannot miss the data.
+A non-blocking `read(2)` or `write(2)` on an AF_UNIX stream socket takes
+that same handler path and never waits: a read returns what is queued or
+`EAGAIN`, a write queues what fits and returns that or `EAGAIN` (Linux
+`unix_stream_read_generic` / `unix_stream_sendmsg` with `MSG_DONTWAIT`).
+Neither goes through `FileOps::read` / `write`, so no future is boxed, and
+a transfer of at most 256 bytes is staged on the handler's stack instead of
+in a heap buffer.
 `read(2)` and `write(2)` on an object with a synchronous entry
 (`FileOps::sync_io`, the eventfd) call `read_now` / `write_now` with a
 buffer on the handler's stack: no staging allocation and no boxed future.
