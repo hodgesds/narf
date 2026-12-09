@@ -1594,18 +1594,23 @@ psys layout are not covered.
 
 ```rust
 // narf_power::devfreq — drivers/devfreq/devfreq.c + governor_*.c, thermal/devfreq_cooling.c
-pub trait DevfreqDevice { fn target(&self, &mut u64, flags: u32) -> Result<(), FsError>;
-    fn get_dev_status(&self) -> Option<Result<DevStatus, FsError>>; fn get_cur_freq(&self) -> Option<Result<u64, FsError>>; fn exit(&self); }
+pub type DevfreqFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FsError>> + Send + 'a>>;
+pub trait DevfreqDevice { fn target(&self, freq: u64, flags: u32) -> DevfreqFuture<'_, u64>;
+    fn get_dev_status(&self) -> Option<DevfreqFuture<'_, DevStatus>>; fn get_cur_freq(&self) -> Option<DevfreqFuture<'_, u64>>; fn exit(&self); }
 pub struct DevfreqConfig { name, parent: Option<Arc<Kobject>>, opp_table: Arc<OppTable>, profile: DevfreqProfile, governor: String, data: GovernorData }
-pub fn devfreq_add_device(dev: Arc<dyn DevfreqDevice>, cfg: DevfreqConfig) -> Result<Arc<Devfreq>, FsError>;
-pub fn devfreq_remove_device(df: &Arc<Devfreq>) -> Result<(), FsError>;
-pub trait Governor { name, attrs, flags, get_target_freq(&Devfreq, &mut DevfreqState, &mut u64), event_handler(&Arc<Devfreq>, GovEvent) }
-pub fn devfreq_{add,remove}_governor(..);  pub fn devfreq_{suspend,resume}();
+pub async fn devfreq_add_device(dev: Arc<dyn DevfreqDevice>, cfg: DevfreqConfig) -> Result<Arc<Devfreq>, FsError>;
+pub async fn devfreq_remove_device(df: &Arc<Devfreq>) -> Result<(), FsError>;
+pub trait Governor { name, attrs, flags,
+    get_target_freq<'a>(&'a self, g: &'a DevfreqGuard<'a>, hint: u64) -> DevfreqFuture<'a, u64>,
+    event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, GovEvent) -> DevfreqFuture<'a, ()> }
+pub async fn devfreq_{add,remove}_governor(..);  pub async fn devfreq_{suspend,resume}();
 pub fn devfreq_recommended_opp(table: &OppTable, freq: &mut u64, flags: u32) -> Result<Opp, OppError>;
-impl Devfreq { update_devfreq, update_target, freq_range, update_status, monitor_{start,stop,suspend,resume},
-    update_interval, {suspend,resume}_device, set_governor, register_{transition,opp}_notifier, qos() }
+impl Devfreq { async lock() -> DevfreqGuard, async update_devfreq, async flush_pending_update, get_freq_range,
+    async monitor_{start,stop,suspend,resume}, async update_interval, async {suspend,resume}_device,
+    async set_governor, register_{transition,opp}_notifier, qos() }
+impl DevfreqGuard { async update_stats, async update_target(hint) }   // devfreq->lock held
 pub mod qos { FreqQos, FreqQosRequest, FreqQosType }      // freq_constraints / dev_pm_qos MIN/MAX_FREQUENCY
-pub trait CpufreqSource; pub fn set_cpufreq_source(..); pub fn cpufreq_postchange(first_cpu: u32, new_khz: u32);
+pub trait CpufreqSource; pub fn set_cpufreq_source(..); pub async fn cpufreq_postchange(first_cpu: u32, new_khz: u32);
 ```
 
 The `Stage::Subsys` "devfreq" initcall creates `/sys/class/devfreq` and
@@ -1619,19 +1624,34 @@ rounded down / up, 0 lifts the ceiling, clamped to the available OPPs),
 `polling_interval` / `timer` while the governor has them; `userspace/set_freq`
 while `userspace` runs. The frequency is the governor's pick clamped to the
 QoS range and the OPPs, set through `target` between PRECHANGE and
-POSTCHANGE transition notifiers. `simple_ondemand` polls from a delayed work
-on the freezable `devfreq_wq`; `passive` (immutable) follows a parent
-device (required-opps, else table index) or a `CpufreqSource`. A device
-with `is_cooling_device` registers a `devfreq-<name>` thermal cooling device
-(a max-frequency QoS request per state). A `device_pm` entry runs
-`devfreq_suspend` / `devfreq_resume` while a device exists. Driver callbacks
-run under the device's IRQ-safe lock and must not sleep.
+POSTCHANGE transition notifiers. `simple_ondemand` polls from an async
+delayed work on the freezable `devfreq_wq`; `passive` (immutable) follows a
+parent device (required-opps, else table index) or a `CpufreqSource`. A
+device with `is_cooling_device` registers a `devfreq-<name>` thermal cooling
+device (a max-frequency QoS request per state). An async system-PM hook
+runs `devfreq_suspend` / `devfreq_resume` while a device exists.
+
+Locking: `devfreq->lock` is a `narf_lib::mutex::Mutex` held across the
+governor's `get_target_freq` and the driver callbacks, which are futures and
+may sleep with no spinlock held; `DevfreqGuard` is the held lock. Sysfs
+fields, statistics and monitor bookkeeping sit behind an IRQ-safe spinlock
+taken only for short copies, never across a callback, so shows never wait
+for a driver (`cur_freq` with `get_cur_freq` excepted, as in Linux). Stores
+that change the frequency or governor wait through
+`narf_filesystem::wait_sync`. Order: `devfreq_list_lock` (async mutex:
+add/remove, governor switches, `timer` / `polling_interval`, governor
+registration, suspend pass) → device mutex (passive parent before child)
+→ leaf spinlocks. A QoS or OPP change only queues a re-evaluation on
+`devfreq_wq` (the thermal registry calls cooling devices under a spinlock);
+the next update, that work, or `flush_pending_update` (which the
+`min_freq` / `max_freq` stores call before returning) applies it.
 LINUX-GAP: NARF drives no devfreq-capable hardware (no SoC GPU, memory
-controller, bus monitor, interconnect or SCMI performance domain), so no
-device registers outside kernel tests and `/sys/class/devfreq` stays empty;
-no cpufreq backend installs a `CpufreqSource` (no CPU OPP tables), so a
-CPU-following passive device fails with `-EPROBE_DEFER`; class devices have
-no `power/` group; `/sys/class/devfreq-event` is absent (no event provider).
+controller, bus monitor, interconnect, and no SCMI transport or perf
+driver: `narf-scmi` holds only traits), so no device registers outside
+kernel tests and `/sys/class/devfreq` stays empty; no cpufreq backend
+installs a `CpufreqSource` (no CPU OPP tables), so a CPU-following passive
+device fails with `-EPROBE_DEFER`; class devices have no `power/` group;
+`/sys/class/devfreq-event` is absent (no event provider).
 
 ### 3.5 Runtime PM for devices
 

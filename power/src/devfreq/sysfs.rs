@@ -12,6 +12,12 @@
 //! <name>`, linked from `/sys/class/devfreq/<name>`, with `subsystem`,
 //! `device` (with a parent) and `uevent`. `polling_interval` and `timer`
 //! exist only while the governor supports them (`gov_attr_visible`).
+//!
+//! Shows read the device's state spinlock and never wait for a driver,
+//! except `cur_freq` of a device with `get_cur_freq` (which Linux calls
+//! from the show too). Stores that change the frequency or the governor
+//! wait for the device lock and the driver through
+//! [`narf_filesystem::wait_sync`]: a writer on a user task sleeps.
 
 extern crate alloc;
 
@@ -27,13 +33,13 @@ use narf_filesystem::sysfs::{
     Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
-use narf_filesystem::FsError;
+use narf_filesystem::{wait_sync, FsError};
 
 use super::governors::{userspace_freq, userspace_set_freq};
 use super::{
     devices, governors, Devfreq, DevfreqTimer, GovernorData, PassiveParent,
     DEVFREQ_GOV_ATTR_POLLING_INTERVAL, DEVFREQ_GOV_ATTR_TIMER, DEVFREQ_GOV_FLAG_IMMUTABLE,
-    DEVFREQ_GOV_PASSIVE, DEVFREQ_NAME_LEN, LIST_LOCK,
+    DEVFREQ_GOV_PASSIVE, DEVFREQ_NAME_LEN,
 };
 
 /// `PAGE_SIZE`: a sysfs show's buffer.
@@ -164,12 +170,12 @@ fn add_attrs(df: &Arc<Devfreq>, k: &Kobject) {
         },
         move |buf| {
             with(&wt, |df| {
-                if df.state.lock().governor.is_none() {
+                if df.governor().is_none() {
                     return Err(FsError::InvalidData);
                 }
                 let word = scan_word(buf, DEVFREQ_NAME_LEN).ok_or(FsError::InvalidData)?;
                 let name = core::str::from_utf8(word).map_err(|_| FsError::InvalidData)?;
-                df.set_governor(name)
+                wait_sync(df.set_governor(name))
             })
         },
     );
@@ -181,11 +187,12 @@ fn add_attrs(df: &Arc<Devfreq>, k: &Kobject) {
     let wc = w.clone();
     kobject_add_fallible_attr(k, "cur_freq", move || {
         with(&wc, |df| {
-            let f = match df.dev.get_cur_freq() {
-                Some(Ok(f)) => f,
-                _ => df.previous_freq(),
+            // Linux calls `get_cur_freq` without the device lock.
+            let read = match df.dev.get_cur_freq() {
+                Some(fut) if !df.is_removed() => wait_sync(fut).ok(),
+                _ => None,
             };
-            Ok(format!("{f}\n"))
+            Ok(format!("{}\n", read.unwrap_or_else(|| df.previous_freq())))
         })
     });
     // `available_frequencies_show`.
@@ -212,7 +219,7 @@ fn add_attrs(df: &Arc<Devfreq>, k: &Kobject) {
                     return Err(FsError::WouldBlock);
                 }
                 let v = scan_ulong(buf).ok_or(FsError::InvalidData)?;
-                df.set_user_min_freq(v)
+                wait_sync(df.set_user_min_freq(v))
             })
         },
     );
@@ -228,7 +235,7 @@ fn add_attrs(df: &Arc<Devfreq>, k: &Kobject) {
                     return Err(FsError::InvalidData);
                 }
                 let v = scan_ulong(buf).ok_or(FsError::InvalidData)?;
-                df.set_user_max_freq(v)
+                wait_sync(df.set_user_max_freq(v))
             })
         },
     );
@@ -247,7 +254,7 @@ pub(super) fn update_gov_attrs(df: &Arc<Devfreq>) {
     let Some(k) = df.kobject() else {
         return;
     };
-    let attrs = df.state.lock().governor.as_ref().map_or(0, |g| g.attrs());
+    let attrs = df.governor().map_or(0, |g| g.attrs());
     if attrs & DEVFREQ_GOV_ATTR_POLLING_INTERVAL != 0 {
         if !k.has_attr("polling_interval") {
             let (ws, wt) = (Arc::downgrade(df), Arc::downgrade(df));
@@ -256,7 +263,6 @@ pub(super) fn update_gov_attrs(df: &Arc<Devfreq>) {
                 "polling_interval",
                 move || {
                     with(&ws, |df| {
-                        let _l = LIST_LOCK.lock();
                         let st = df.state.lock();
                         match &st.governor {
                             Some(g) if g.attrs() & DEVFREQ_GOV_ATTR_POLLING_INTERVAL != 0 => {
@@ -270,7 +276,7 @@ pub(super) fn update_gov_attrs(df: &Arc<Devfreq>) {
                 move |buf| {
                     with(&wt, |df| {
                         let v = scan_ulong(buf).ok_or(FsError::InvalidData)?;
-                        df.set_polling_interval(v as u32)
+                        wait_sync(df.set_polling_interval(v as u32))
                     })
                 },
             );
@@ -286,7 +292,6 @@ pub(super) fn update_gov_attrs(df: &Arc<Devfreq>) {
                 "timer",
                 move || {
                     with(&ws, |df| {
-                        let _l = LIST_LOCK.lock();
                         let st = df.state.lock();
                         match &st.governor {
                             Some(g) if g.attrs() & DEVFREQ_GOV_ATTR_TIMER != 0 => {
@@ -305,7 +310,7 @@ pub(super) fn update_gov_attrs(df: &Arc<Devfreq>) {
                         else {
                             return Err(FsError::InvalidData);
                         };
-                        df.set_timer(timer)
+                        wait_sync(df.set_timer(timer))
                     })
                 },
             );
@@ -336,7 +341,7 @@ pub(super) fn add_userspace(df: &Arc<Devfreq>) {
         move |buf| {
             with(&wt, |df| {
                 let f = kstrtoul0(buf)?;
-                userspace_set_freq(df, f)
+                wait_sync(userspace_set_freq(df, f))
             })
         },
     );
@@ -366,13 +371,7 @@ fn page_list(items: impl Iterator<Item = String>) -> String {
 /// `available_governors_show`: an immutable governor shows only itself
 /// (in a `DEVFREQ_NAME_LEN` buffer); otherwise every mutable governor.
 fn available_governors(df: &Devfreq) -> Result<String, FsError> {
-    let cur = df
-        .state
-        .lock()
-        .governor
-        .clone()
-        .ok_or(FsError::InvalidData)?;
-    let _l = LIST_LOCK.lock();
+    let cur = df.governor().ok_or(FsError::InvalidData)?;
     if cur.flags() & DEVFREQ_GOV_FLAG_IMMUTABLE != 0 {
         let item = format!("{} ", cur.name());
         let mut s = String::from(&item[..item.len().min(DEVFREQ_NAME_LEN - 1)]);
@@ -424,7 +423,7 @@ pub(super) fn trans_stat(df: &Devfreq) -> Result<String, FsError> {
         let mut st = df.state.lock();
         if !st.stop_polling {
             let p = st.previous_freq;
-            if df.update_status(&mut st, p).is_err() {
+            if df.update_status_of(&mut st, p).is_err() {
                 return Ok(String::new());
             }
         }
@@ -518,11 +517,10 @@ pub(super) fn summary(s: &mut String) {
         "------------",
         "------------"
     ));
-    let _l = LIST_LOCK.lock();
     for df in devices() {
         let (gov, cur, min, max, timer, polling) = {
             let st = df.state.lock();
-            let (min, max) = df.freq_range(&st);
+            let (min, max) = df.freq_range_of(&st);
             let gov = st.governor.clone();
             let polling = match &gov {
                 Some(g) if g.attrs() & DEVFREQ_GOV_ATTR_POLLING_INTERVAL != 0 => st.polling_ms,

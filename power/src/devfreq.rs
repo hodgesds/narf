@@ -24,24 +24,53 @@
 //! device ([`cooling`]).
 //!
 //! NARF drives no hardware with devfreq-style scaling: no SoC GPU, memory
-//! controller, bus monitor or interconnect provider, on either
-//! architecture (on x86 Linux almost nothing uses devfreq either: amdgpu
-//! and i915 have their own interfaces). So `/sys/class/devfreq` exists
-//! and is empty, as on such a Linux system; the framework is exercised by
-//! the kernel-test fake device only. A passive device that follows the
-//! CPU needs a [`CpufreqSource`] (per-policy frequencies and CPU OPP
-//! tables), which no cpufreq backend installs yet: such a device fails to
-//! start with `-EPROBE_DEFER` ([`FsError::WouldBlock`]), as Linux's does
-//! without a policy.
+//! controller, bus monitor, interconnect provider or SCMI performance
+//! domain, on either architecture (on x86 Linux almost nothing uses
+//! devfreq either: amdgpu and i915 have their own interfaces). So
+//! `/sys/class/devfreq` exists and is empty, as on such a Linux system;
+//! the framework is exercised by the kernel-test fake device only. A
+//! passive device that follows the CPU needs a [`CpufreqSource`]
+//! (per-policy frequencies and CPU OPP tables), which no cpufreq backend
+//! installs yet: such a device fails to start with `-EPROBE_DEFER`
+//! ([`FsError::WouldBlock`]), as Linux's does without a policy.
 //!
-//! Locking: the device lock (`devfreq->lock`) is an IRQ-safe spinlock held
-//! across the governor's `get_target_freq` and the driver's `target`, so
-//! the driver callbacks run with interrupts off and must not sleep or
-//! re-enter their own device. A governor change, the system suspend pass
-//! and governor registration serialise on one framework lock
-//! (`devfreq_list_lock`), taken before any device lock. A parent's
-//! transition notifiers run under the parent's lock and take only the
-//! child's.
+//! # Locking
+//!
+//! `devfreq->lock` is an async FIFO mutex ([`narf_lib::mutex::Mutex`]),
+//! held, as in Linux, across the governor's `get_target_freq` and the
+//! driver's `target`, `get_dev_status` and `get_cur_freq`. Those callbacks
+//! are futures and may sleep (a PLL relock, a regulator ramp, a firmware
+//! message): no spinlock is held and interrupts stay as the caller had
+//! them. [`DevfreqGuard`] is the held lock; whatever needs it (a
+//! governor's `get_target_freq`, `update_target`) takes the guard.
+//!
+//! The fields that sysfs reads, the statistics and the monitor bookkeeping
+//! live behind a separate IRQ-safe spinlock, taken only for short copies
+//! and updates that never span a callback or an `.await`; so `cur_freq`
+//! (without `get_cur_freq`), `target_freq`, `min_freq`, `max_freq`,
+//! `trans_stat` and `devfreq_summary` never wait for a driver. The fields
+//! that change a frequency decision change only with the mutex held.
+//!
+//! Lock order, outermost first:
+//! 1. `devfreq_list_lock` (an async mutex): device add and remove, governor
+//!    switches, `timer` and `polling_interval` stores, governor
+//!    registration, the system suspend pass. Held across governor START /
+//!    STOP, which take device locks.
+//! 2. A device's mutex; a passive parent's before its children's (a
+//!    parent's transition notifiers run under its lock and take the
+//!    child's, `mutex_lock_nested`). Nothing takes `devfreq_list_lock`
+//!    while holding a device mutex.
+//! 3. Spinlocks, leaves only: the device list, the governor list, a
+//!    device's state, notifier lists and deferred-update slot, the
+//!    frequency QoS, OPP tables, the thermal registry.
+//!
+//! A frequency QoS or OPP change can come from a context that cannot sleep
+//! (the thermal registry drives cooling devices under its spinlock), so
+//! its notifier only queues a re-evaluation on `devfreq_wq`; the next
+//! update of the device, that work or [`Devfreq::flush_pending_update`]
+//! (which the `min_freq` / `max_freq` stores call, so a write returns
+//! with the new frequency set, as in Linux) applies it. Linux runs that
+//! re-evaluation in the notifier itself.
 
 extern crate alloc;
 
@@ -49,14 +78,17 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::Pin;
 use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 use narf_bus::opp::{Opp, OppError, OppEvent, OppTable};
 use narf_filesystem::FsError;
-use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::mutex::{Mutex, MutexGuard};
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::workqueue::{
-    alloc_workqueue, cancel_delayed_work, queue_delayed_work, DelayedWork, WorkFn, WorkRef,
-    Workqueue, WQ_FREEZABLE, WQ_MEM_RECLAIM, WQ_UNBOUND,
+    alloc_workqueue, cancel_delayed_work, queue_delayed_work, DelayedWork, WorkFn, WorkFuture,
+    WorkRef, Workqueue, WQ_FREEZABLE, WQ_MEM_RECLAIM, WQ_UNBOUND,
 };
 
 use qos::{FreqQos, FreqQosRequest, FreqQosType, FREQ_QOS_MAX_DEFAULT_VALUE};
@@ -100,6 +132,12 @@ pub const DEVFREQ_GOV_PASSIVE: &str = "passive";
 
 const HZ_PER_KHZ: u64 = 1000;
 
+/// A driver or governor callback that may sleep.
+pub type DevfreqFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, FsError>> + Send + 'a>>;
+
+/// A transition notifier's run.
+pub type NotifyFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 /// `enum devfreq_timer`: the monitor's timer.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DevfreqTimer {
@@ -142,7 +180,7 @@ pub enum Transition {
 
 /// `struct devfreq_freqs`, plus the device's `previous_freq` at the call
 /// (Linux notifiers read `devfreq->previous_freq` under the lock the
-/// caller holds; here they cannot take it).
+/// caller holds).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct DevfreqFreqs {
     pub old: u64,
@@ -151,8 +189,9 @@ pub struct DevfreqFreqs {
 }
 
 /// A transition notifier (`devfreq_register_notifier(...,
-/// DEVFREQ_TRANSITION_NOTIFIER)`). Runs with the device lock held.
-pub type TransitionNotifier = Arc<dyn Fn(Transition, &DevfreqFreqs) + Send + Sync>;
+/// DEVFREQ_TRANSITION_NOTIFIER)`). Its future runs with the notifying
+/// device's lock held and may sleep (an SRCU chain in Linux).
+pub type TransitionNotifier = Arc<dyn Fn(Transition, DevfreqFreqs) -> NotifyFuture + Send + Sync>;
 
 /// `struct devfreq_dev_status`: busy and total time since the last
 /// sample (any unit), and the frequency during it.
@@ -163,20 +202,24 @@ pub struct DevStatus {
     pub current_frequency: u64,
 }
 
-/// The callbacks of `struct devfreq_dev_profile`. They run with the
-/// device lock held (interrupts off) and must not re-enter the device.
+/// The callbacks of `struct devfreq_dev_profile`. `target`,
+/// `get_dev_status` and `get_cur_freq` run with the device lock (a mutex)
+/// held and no spinlock, and may sleep; they must not re-enter their own
+/// device's lock.
 pub trait DevfreqDevice: Send + Sync {
-    /// `target`: switch to `*freq` (a floor, or with
-    /// [`DEVFREQ_FLAG_LEAST_UPPER_BOUND`] a ceiling) and store the
+    /// `target`: switch to `freq` (a floor, or with
+    /// [`DEVFREQ_FLAG_LEAST_UPPER_BOUND`] a ceiling); resolves to the
     /// frequency actually set.
-    fn target(&self, freq: &mut u64, flags: u32) -> Result<(), FsError>;
+    fn target(&self, freq: u64, flags: u32) -> DevfreqFuture<'_, u64>;
     /// `get_dev_status`: the load since the last call. `None` when the
-    /// device has none (the load governors fail with `-EINVAL`).
-    fn get_dev_status(&self) -> Option<Result<DevStatus, FsError>> {
+    /// device has no such callback (the load governors fail with
+    /// `-EINVAL`).
+    fn get_dev_status(&self) -> Option<DevfreqFuture<'_, DevStatus>> {
         None
     }
-    /// `get_cur_freq`: the frequency read back from the hardware.
-    fn get_cur_freq(&self) -> Option<Result<u64, FsError>> {
+    /// `get_cur_freq`: the frequency read back from the hardware; `None`
+    /// without the callback.
+    fn get_cur_freq(&self) -> Option<DevfreqFuture<'_, u64>> {
         None
     }
     /// `exit`: the device is gone from the framework.
@@ -218,9 +261,10 @@ pub struct OndemandData {
     pub downdifferential: u32,
 }
 
-/// `devfreq_passive_data::get_target_freq`: a driver's own mapping.
+/// `devfreq_passive_data::get_target_freq`: a driver's own mapping, with
+/// the device lock held; resolves to the frequency.
 pub type PassiveTargetFn =
-    Arc<dyn Fn(&Devfreq, &mut DevfreqState, &mut u64) -> Result<(), FsError> + Send + Sync>;
+    Arc<dyn for<'a> Fn(&'a DevfreqGuard<'a>, u64) -> DevfreqFuture<'a, u64> + Send + Sync>;
 
 /// `enum devfreq_parent_dev_type`.
 #[derive(Clone, Debug)]
@@ -268,16 +312,12 @@ pub trait Governor: Send + Sync {
     fn flags(&self) -> u32 {
         0
     }
-    /// `get_target_freq`, with the device lock held: `*freq` comes in as
-    /// the caller's hint (a passive parent's new frequency, else 0).
-    fn get_target_freq(
-        &self,
-        df: &Devfreq,
-        st: &mut DevfreqState,
-        freq: &mut u64,
-    ) -> Result<(), FsError>;
-    /// `event_handler`, without the device lock.
-    fn event_handler(&self, df: &Arc<Devfreq>, event: GovEvent) -> Result<(), FsError>;
+    /// `get_target_freq`, with the device lock held (`g`): `hint` is the
+    /// caller's frequency (a passive parent's new one, else 0); resolves to
+    /// the frequency the governor wants.
+    fn get_target_freq<'a>(&'a self, g: &'a DevfreqGuard<'a>, hint: u64) -> DevfreqFuture<'a, u64>;
+    /// `event_handler`, without the device lock (the handler takes it).
+    fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, event: GovEvent) -> DevfreqFuture<'a, ()>;
 }
 
 /// `struct devfreq_stats`.
@@ -308,8 +348,9 @@ struct CpuData {
     max_freq: u32,
 }
 
-/// The fields of `struct devfreq` its lock covers.
-pub struct DevfreqState {
+/// The fields of `struct devfreq` behind the state spinlock. Those that
+/// steer a frequency decision change only with the device mutex held too.
+struct DevfreqState {
     governor: Option<Arc<dyn Governor>>,
     previous_freq: u64,
     scaling_min_freq: u64,
@@ -331,12 +372,14 @@ pub struct DevfreqState {
     passive_nb: Option<u64>,
     /// `p_data->cpu_data_list`.
     cpu_data: Vec<CpuData>,
+    /// Released: no callback runs any more.
+    removed: bool,
 }
 
 impl core::fmt::Debug for DevfreqState {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DevfreqState")
-            .field("governor", &self.governor_name())
+            .field("governor", &self.governor.as_ref().map(|g| g.name()))
             .field("previous_freq", &self.previous_freq)
             .field("polling_ms", &self.polling_ms)
             .field("stop_polling", &self.stop_polling)
@@ -345,26 +388,6 @@ impl core::fmt::Debug for DevfreqState {
 }
 
 impl DevfreqState {
-    /// `previous_freq`: the last frequency set.
-    pub fn previous_freq(&self) -> u64 {
-        self.previous_freq
-    }
-
-    /// `last_status`.
-    pub fn last_status(&self) -> DevStatus {
-        self.last_status
-    }
-
-    /// `profile->polling_ms`.
-    pub fn polling_ms(&self) -> u32 {
-        self.polling_ms
-    }
-
-    /// The current governor's name.
-    pub fn governor_name(&self) -> Option<&'static str> {
-        self.governor.as_ref().map(|g| g.name())
-    }
-
     fn irq_driven(&self) -> bool {
         self.governor
             .as_ref()
@@ -372,7 +395,18 @@ impl DevfreqState {
     }
 }
 
-/// What a device holds outside its lock: sysfs nodes, QoS requests and
+/// A re-evaluation queued by a QoS or OPP notifier.
+#[derive(Default)]
+struct Deferred {
+    /// The queued work's address.
+    pending: Option<usize>,
+    /// An OPP changed availability: re-read the available range first.
+    opp: bool,
+    /// The device is gone: queue nothing.
+    removed: bool,
+}
+
+/// What a device holds besides its state: sysfs nodes, QoS requests and
 /// notifier registrations.
 #[derive(Default)]
 struct Regs {
@@ -386,7 +420,6 @@ struct Regs {
         Arc<cooling::DevfreqCooling>,
         Arc<dyn crate::thermal::CoolingDevice>,
     )>,
-    removed: bool,
 }
 
 /// `struct devfreq`.
@@ -402,8 +435,11 @@ pub struct Devfreq {
     is_cooling_device: bool,
     /// The parent device's frequency QoS.
     qos: Arc<FreqQos>,
+    /// `devfreq->lock`.
+    mutex: Mutex<()>,
     state: IrqSafeSpinLock<DevfreqState>,
     transition: IrqSafeSpinLock<Vec<(u64, TransitionNotifier)>>,
+    deferred: IrqSafeSpinLock<Deferred>,
     next_id: AtomicU64,
     suspend_count: AtomicI32,
     regs: IrqSafeSpinLock<Regs>,
@@ -414,6 +450,20 @@ impl core::fmt::Debug for Devfreq {
         f.debug_struct("Devfreq")
             .field("name", &self.name)
             .field("freq_table", &self.freq_table)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `devfreq->lock` held: what may call the governor and the driver.
+pub struct DevfreqGuard<'a> {
+    df: &'a Devfreq,
+    _lock: MutexGuard<'a, ()>,
+}
+
+impl core::fmt::Debug for DevfreqGuard<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DevfreqGuard")
+            .field("devfreq", &self.df.name)
             .finish_non_exhaustive()
     }
 }
@@ -459,9 +509,8 @@ fn same_governor(a: &Arc<dyn Governor>, b: &Arc<dyn Governor>) -> bool {
 static DEVICES: IrqSafeSpinLock<Vec<Arc<Devfreq>>> = IrqSafeSpinLock::new(Vec::new());
 /// `devfreq_governor_list`, newest first (`list_add`).
 static GOVERNORS: IrqSafeSpinLock<Vec<Arc<dyn Governor>>> = IrqSafeSpinLock::new(Vec::new());
-/// `devfreq_list_lock`'s serialising role: governor changes, governor
-/// registration and the system suspend pass.
-static LIST_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+/// `devfreq_list_lock`'s serialising role (see the module docs).
+static LIST_LOCK: Mutex<()> = Mutex::new(());
 static INIT: narf_lib::sync::Once = narf_lib::sync::Once::new();
 /// `devfreq_wq`, made on first use.
 static WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
@@ -473,8 +522,12 @@ static WQ: AtomicPtr<Workqueue> = AtomicPtr::new(core::ptr::null_mut());
 pub fn init() {
     INIT.call_once(|| {
         sysfs::init();
-        for g in governors::builtin() {
-            let _ = devfreq_add_governor(g);
+        // No device can run before this, so there is nothing to restart.
+        let mut g = GOVERNORS.lock();
+        for gov in governors::builtin() {
+            if !g.iter().any(|x| name_eq(x.name(), gov.name())) {
+                g.insert(0, gov);
+            }
         }
     });
 }
@@ -525,8 +578,9 @@ pub fn find_device(name: &str) -> Option<Arc<Devfreq>> {
 
 /// `devfreq_add_governor`: `-EINVAL` when the name is taken. Devices
 /// already running a governor of that name restart on the new one.
-pub fn devfreq_add_governor(governor: Arc<dyn Governor>) -> Result<(), FsError> {
-    let _l = LIST_LOCK.lock();
+pub async fn devfreq_add_governor(governor: Arc<dyn Governor>) -> Result<(), FsError> {
+    init();
+    let _l = LIST_LOCK.lock().await;
     {
         let mut g = GOVERNORS.lock();
         if g.iter().any(|x| name_eq(x.name(), governor.name())) {
@@ -535,28 +589,26 @@ pub fn devfreq_add_governor(governor: Arc<dyn Governor>) -> Result<(), FsError> 
         g.insert(0, governor.clone());
     }
     for df in devices().iter().rev() {
-        let cur = df.state.lock().governor.clone();
-        let Some(cur) = cur else { continue };
+        let Some(cur) = df.governor() else { continue };
         if !name_eq(cur.name(), governor.name()) {
             continue;
         }
-        let _ = cur.event_handler(df, GovEvent::Stop);
-        df.state.lock().governor = Some(governor.clone());
-        let _ = governor.event_handler(df, GovEvent::Start);
+        let _ = cur.event_handler(df, GovEvent::Stop).await;
+        df.swap_governor(Some(governor.clone())).await;
+        let _ = governor.event_handler(df, GovEvent::Start).await;
     }
     Ok(())
 }
 
 /// `devfreq_remove_governor`: devices running it stop and are left
 /// without a governor. `-ENODEV` when it is not registered.
-pub fn devfreq_remove_governor(name: &str) -> Result<(), FsError> {
-    let _l = LIST_LOCK.lock();
+pub async fn devfreq_remove_governor(name: &str) -> Result<(), FsError> {
+    let _l = LIST_LOCK.lock().await;
     let gov = find_governor(name).ok_or(FsError::NoDevice)?;
     for df in devices().iter().rev() {
-        let cur = df.state.lock().governor.clone();
-        if cur.is_some_and(|c| same_governor(&c, &gov)) {
-            let _ = gov.event_handler(df, GovEvent::Stop);
-            df.state.lock().governor = None;
+        if df.governor().is_some_and(|c| same_governor(&c, &gov)) {
+            let _ = gov.event_handler(df, GovEvent::Stop).await;
+            df.swap_governor(None).await;
             sysfs::update_gov_attrs(df);
         }
     }
@@ -587,57 +639,151 @@ pub fn devfreq_recommended_opp(
     Ok(opp)
 }
 
-/// The monitor's delayed work: one per queued monitor, freed by the
-/// canceller when it was still pending, or by its own run once it is no
-/// longer the device's live monitor.
+/// A delayed work on `devfreq_wq` (the monitor, or a deferred
+/// re-evaluation): one per queueing, freed by whoever takes it off the
+/// queue while it is still pending, or by its own run once it is no
+/// longer the device's live one. Its run takes the device lock first, so
+/// liveness is decided under that lock.
 #[repr(C)]
-struct MonitorWork {
+struct DevfreqWork {
     /// First field: the work function's `WorkRef` is this struct.
     dw: DelayedWork,
     df: Weak<Devfreq>,
 }
 
+impl DevfreqWork {
+    /// Leak a new work running `f`.
+    fn leak(f: fn(WorkRef) -> WorkFuture, deferrable: bool, df: Weak<Devfreq>) -> usize {
+        let w: &'static DevfreqWork = Box::leak(Box::new(DevfreqWork {
+            dw: DelayedWork::new(WorkFn::Async(f), deferrable),
+            df,
+        }));
+        w as *const DevfreqWork as usize
+    }
+
+    /// The work at `addr`.
+    ///
+    /// # Safety
+    /// `addr` came from [`Self::leak`] and the work is not freed yet.
+    unsafe fn at<'a>(addr: usize) -> &'a DevfreqWork {
+        // SAFETY: caller contract.
+        unsafe { &*(addr as *const DevfreqWork) }
+    }
+
+    /// Queue it after `delay` jiffies.
+    ///
+    /// # Safety
+    /// As for [`Self::at`]; it stays allocated while queued (only a
+    /// canceller that took it off the queue, or its own run, frees it).
+    unsafe fn queue(addr: usize, delay: u64) {
+        // SAFETY: caller contract.
+        unsafe { queue_delayed_work(devfreq_wq(), &Self::at(addr).dw, delay) };
+    }
+
+    /// Take it off the queue; free it if it was pending. A running one is
+    /// left to free itself.
+    ///
+    /// # Safety
+    /// As for [`Self::at`], and the caller has just made it stale (no
+    /// longer the device's live work) with the device lock held, or before
+    /// it was ever queued.
+    unsafe fn cancel(addr: usize) {
+        // SAFETY: caller contract.
+        if cancel_delayed_work(&unsafe { Self::at(addr) }.dw) {
+            // SAFETY: it was pending and is now off its timer and worklist,
+            // so it will not run; nothing else refers to it.
+            drop(unsafe { Box::from_raw(addr as *mut DevfreqWork) });
+        }
+    }
+
+    /// Free it.
+    ///
+    /// # Safety
+    /// Its own run, once it neither requeued it nor is it live.
+    unsafe fn free(addr: usize) {
+        // SAFETY: caller contract; the pool never touches a work after
+        // calling its function.
+        drop(unsafe { Box::from_raw(addr as *mut DevfreqWork) });
+    }
+}
+
 /// `devfreq_monitor`: re-evaluate, then requeue unless polling stopped.
-fn monitor_run(r: WorkRef) {
+fn monitor_run(r: WorkRef) -> WorkFuture {
     let addr = r.as_ptr() as usize;
-    // SAFETY: only `MonitorWork` uses `monitor_run`; its delayed work
-    // (whose `work` is first) is its first field, and it is alive until
-    // freed below or by a canceller that found it pending.
-    let work = unsafe { &*(addr as *const MonitorWork) };
-    let keep = match work.df.upgrade() {
-        None => false,
-        Some(df) => {
-            let mut st = df.state.lock();
-            if st.monitor != Some(addr) {
-                false
-            } else {
-                // Linux logs "dvfs failed with (%d) error" and goes on.
-                let _ = df.update_target(&mut st, 0);
-                if st.stop_polling || st.polling_ms == 0 {
-                    st.monitor = None;
+    // SAFETY: running, so alive: a canceller frees only a pending work.
+    let df = unsafe { DevfreqWork::at(addr) }.df.clone();
+    Box::pin(async move {
+        let keep = match df.upgrade() {
+            None => false,
+            Some(df) => {
+                let g = df.lock().await;
+                if df.state.lock().monitor != Some(addr) {
                     false
                 } else {
-                    // SAFETY: the work stays alive while queued: only a
-                    // canceller that takes it off the queue, or this
-                    // function, frees it.
-                    unsafe {
-                        queue_delayed_work(
-                            devfreq_wq(),
-                            &work.dw,
-                            narf_time::timer::msecs_to_jiffies(u64::from(st.polling_ms)),
-                        )
+                    // Linux logs "dvfs failed with (%d) error" and goes on.
+                    let _ = g.update_target(0).await;
+                    let requeue = {
+                        let mut st = df.state.lock();
+                        if st.stop_polling || st.polling_ms == 0 {
+                            st.monitor = None;
+                            None
+                        } else {
+                            Some(st.polling_ms)
+                        }
                     };
-                    true
+                    match requeue {
+                        None => false,
+                        Some(ms) => {
+                            // SAFETY: live under the lock held here, so
+                            // alive; it stays allocated while queued.
+                            unsafe {
+                                DevfreqWork::queue(
+                                    addr,
+                                    narf_time::timer::msecs_to_jiffies(u64::from(ms)),
+                                )
+                            };
+                            true
+                        }
+                    }
                 }
             }
+        };
+        if !keep {
+            // SAFETY: not requeued, and stale or no longer the live
+            // monitor, so nothing else reaches it.
+            unsafe { DevfreqWork::free(addr) };
         }
-    };
-    if !keep {
-        // SAFETY: not queued (this run did not requeue) and no longer the
-        // device's live monitor, so nothing else reaches it; the pool
-        // never touches a work after calling its function.
-        drop(unsafe { Box::from_raw(addr as *mut MonitorWork) });
-    }
+    })
+}
+
+/// The deferred re-evaluation a QoS or OPP notifier queued
+/// (`qos_notifier_call` / `devfreq_notifier_call`).
+fn deferred_run(r: WorkRef) -> WorkFuture {
+    let addr = r.as_ptr() as usize;
+    // SAFETY: running, so alive: a canceller frees only a pending work.
+    let df = unsafe { DevfreqWork::at(addr) }.df.clone();
+    Box::pin(async move {
+        if let Some(df) = df.upgrade() {
+            let g = df.lock().await;
+            let mine = {
+                let mut d = df.deferred.lock();
+                if d.pending == Some(addr) {
+                    d.pending = None;
+                    Some(core::mem::take(&mut d.opp))
+                } else {
+                    None
+                }
+            };
+            if let Some(opp) = mine {
+                // Linux logs "failed to update frequency from PM QoS" (or
+                // "from OPP notifier").
+                let _ = g.apply_deferred(opp).await;
+            }
+        }
+        // SAFETY: never requeued; taken (or stale) under the lock, so
+        // nothing else reaches it.
+        unsafe { DevfreqWork::free(addr) };
+    })
 }
 
 /// Clamp as Linux's `clamp()` does (`__clamp`).
@@ -690,23 +836,39 @@ impl Devfreq {
     }
 
     /// The parent device's frequency QoS, for a driver's own requests.
+    /// A change is applied by the device's next update (see
+    /// [`Self::flush_pending_update`]).
     pub fn qos(&self) -> &Arc<FreqQos> {
         &self.qos
     }
 
-    /// `mutex_lock(&devfreq->lock)`.
-    pub fn lock(&self) -> IrqSafeSpinLockGuard<'_, DevfreqState> {
-        self.state.lock()
+    /// `mutex_lock(&devfreq->lock)`: sleeps until the lock is free.
+    pub async fn lock(&self) -> DevfreqGuard<'_> {
+        let lock = self.mutex.lock().await;
+        DevfreqGuard {
+            df: self,
+            _lock: lock,
+        }
     }
 
-    /// `previous_freq`.
+    /// `previous_freq`: the last frequency set.
     pub fn previous_freq(&self) -> u64 {
         self.state.lock().previous_freq
     }
 
+    /// The current governor.
+    pub fn governor(&self) -> Option<Arc<dyn Governor>> {
+        self.state.lock().governor.clone()
+    }
+
     /// The current governor's name.
     pub fn governor_name(&self) -> Option<&'static str> {
-        self.state.lock().governor_name()
+        self.state.lock().governor.as_ref().map(|g| g.name())
+    }
+
+    /// `profile->polling_ms`.
+    pub fn polling_ms(&self) -> u32 {
+        self.state.lock().polling_ms
     }
 
     /// `last_status`: the last load sample.
@@ -724,15 +886,20 @@ impl Devfreq {
         self.regs.lock().cooling.as_ref().map(|c| c.0.clone())
     }
 
+    /// Whether the device was removed.
+    pub fn is_removed(&self) -> bool {
+        self.state.lock().removed
+    }
+
     /// `devfreq_get_freq_level`.
     fn level(&self, freq: u64) -> Option<usize> {
         self.freq_table.iter().position(|&f| f == freq)
     }
 
-    /// `devfreq_get_freq_range` with the lock held: the table's ends,
+    /// `devfreq_get_freq_range` on a state snapshot: the table's ends,
     /// raised to the QoS floor and lowered to the QoS ceiling (kHz, as C
     /// converts them), then kept inside the available OPPs.
-    pub fn freq_range(&self, st: &DevfreqState) -> (u64, u64) {
+    fn freq_range_of(&self, st: &DevfreqState) -> (u64, u64) {
         let (first, last) = match (self.freq_table.first(), self.freq_table.last()) {
             (Some(&a), Some(&b)) => (a, b),
             _ => (0, 0),
@@ -754,26 +921,17 @@ impl Devfreq {
         (min, max)
     }
 
-    /// [`Self::freq_range`], taking the lock.
+    /// `devfreq_get_freq_range`: `(min, max)` as `min_freq` / `max_freq`
+    /// show them.
     pub fn get_freq_range(&self) -> (u64, u64) {
         let st = self.state.lock();
-        self.freq_range(&st)
+        self.freq_range_of(&st)
     }
 
-    /// `devfreq_update_stats`: the driver's load sample into `last_status`.
-    pub fn update_stats(&self, st: &mut DevfreqState) -> Result<DevStatus, FsError> {
-        match self.dev.get_dev_status() {
-            None => Err(FsError::InvalidData),
-            Some(r) => {
-                st.last_status = r?;
-                Ok(st.last_status)
-            }
-        }
-    }
-
-    /// `devfreq_update_status`: charge the time since the last update to
-    /// the previous level and count a level change to `freq`.
-    pub fn update_status(&self, st: &mut DevfreqState, freq: u64) -> Result<(), FsError> {
+    /// `devfreq_update_status` on the state: charge the time since the
+    /// last update to the previous level and count a level change to
+    /// `freq`.
+    fn update_status_of(&self, st: &mut DevfreqState, freq: u64) -> Result<(), FsError> {
         let now = narf_time::timer::jiffies();
         let r = (|| {
             if st.previous_freq == 0 {
@@ -794,8 +952,9 @@ impl Devfreq {
         r
     }
 
-    /// `devfreq_notify_transition`.
-    fn notify_transition(&self, t: Transition, freqs: &DevfreqFreqs) {
+    /// `devfreq_notify_transition`: each notifier in turn, sleeping as it
+    /// needs (the caller holds the device lock).
+    async fn notify_transition(&self, t: Transition, freqs: DevfreqFreqs) {
         let list: Vec<TransitionNotifier> = self
             .transition
             .lock()
@@ -803,67 +962,88 @@ impl Devfreq {
             .map(|(_, f)| f.clone())
             .collect();
         for f in list {
-            f(t, freqs);
+            f(t, freqs).await;
         }
     }
 
-    /// `devfreq_set_target`.
-    fn set_target(
-        &self,
-        st: &mut DevfreqState,
-        mut new_freq: u64,
-        flags: u32,
-    ) -> Result<(), FsError> {
-        // Linux ignores a failing `get_cur_freq` here.
-        let cur = match self.dev.get_cur_freq() {
-            Some(Ok(f)) => f,
-            _ => st.previous_freq,
+    /// `update_devfreq`: take the lock and re-evaluate.
+    pub async fn update_devfreq(&self) -> Result<(), FsError> {
+        let g = self.lock().await;
+        g.update_target(0).await
+    }
+
+    /// Apply a re-evaluation a QoS or OPP notifier deferred, now, in the
+    /// caller's context (Linux applies it in the notifier). The sysfs
+    /// `min_freq` / `max_freq` stores call this; a driver that changes a
+    /// request from a context that may sleep can too.
+    pub async fn flush_pending_update(&self) -> Result<(), FsError> {
+        let g = self.lock().await;
+        match self.take_deferred() {
+            Some(opp) => g.apply_deferred(opp).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a deferred re-evaluation is queued.
+    pub fn update_pending(&self) -> bool {
+        self.deferred.lock().pending.is_some()
+    }
+
+    /// Queue a re-evaluation on `devfreq_wq` (`opp`: re-read the available
+    /// OPP range first). Any context; coalesces with one already queued.
+    fn queue_deferred(&self, opp: bool) {
+        let addr = {
+            let mut d = self.deferred.lock();
+            if d.removed {
+                return;
+            }
+            d.opp |= opp;
+            if d.pending.is_some() {
+                return;
+            }
+            let addr = DevfreqWork::leak(deferred_run, false, self.this.clone());
+            d.pending = Some(addr);
+            addr
         };
-        let mut freqs = DevfreqFreqs {
-            old: cur,
-            new: new_freq,
-            previous: st.previous_freq,
+        // Queued outside the slot's lock: a taker that got here first
+        // found it not pending and left it to free itself when it runs.
+        // SAFETY: just leaked; it frees itself when it runs.
+        unsafe { DevfreqWork::queue(addr, 0) };
+    }
+
+    /// Take the queued re-evaluation, if any: whether an OPP changed.
+    /// Called with the device lock held; any update satisfies it.
+    fn take_deferred(&self) -> Option<bool> {
+        let (addr, opp) = {
+            let mut d = self.deferred.lock();
+            let addr = d.pending.take()?;
+            (addr, core::mem::take(&mut d.opp))
         };
-        self.notify_transition(Transition::PreChange, &freqs);
-        if let Err(e) = self.dev.target(&mut new_freq, flags) {
-            freqs.new = cur;
-            self.notify_transition(Transition::PostChange, &freqs);
-            return Err(e);
-        }
-        freqs.new = new_freq;
-        self.notify_transition(Transition::PostChange, &freqs);
-        // Linux warns "Couldn't update frequency transition information."
-        let _ = self.update_status(st, new_freq);
-        st.previous_freq = new_freq;
-        if st.suspend_freq != 0 {
-            st.resume_freq = new_freq;
-        }
-        Ok(())
+        // SAFETY: it was the slot's, so alive; now stale under the lock.
+        unsafe { DevfreqWork::cancel(addr) };
+        Some(opp)
     }
 
-    /// `devfreq_update_target`: ask the governor (`freq` is its hint),
-    /// clamp to [`Self::freq_range`] (a ceiling clamp asks `target` for the
-    /// least upper bound) and set it. `-EINVAL` without a governor.
-    pub fn update_target(&self, st: &mut DevfreqState, mut freq: u64) -> Result<(), FsError> {
-        let gov = st.governor.clone().ok_or(FsError::InvalidData)?;
-        gov.get_target_freq(self, st, &mut freq)?;
-        let (min, max) = self.freq_range(st);
-        let mut flags = 0;
-        if freq < min {
-            freq = min;
-            flags &= !DEVFREQ_FLAG_LEAST_UPPER_BOUND;
-        }
-        if freq > max {
-            freq = max;
-            flags |= DEVFREQ_FLAG_LEAST_UPPER_BOUND;
-        }
-        self.set_target(st, freq, flags)
-    }
-
-    /// `update_devfreq`, taking the lock.
-    pub fn update_devfreq(&self) -> Result<(), FsError> {
+    /// `find_available_min_freq` / `find_available_max_freq` into the
+    /// scaling range (`devfreq_notifier_call`): false when the table has
+    /// no available point, which skips the update.
+    fn refresh_scaling(&self) -> bool {
+        let min = self.opp_table.find_freq_ceil(0).map_or(0, |o| o.freq());
+        let max = self
+            .opp_table
+            .find_freq_floor(u64::MAX)
+            .map_or(0, |o| o.freq());
         let mut st = self.state.lock();
-        self.update_target(&mut st, 0)
+        st.scaling_min_freq = min;
+        if min == 0 {
+            return false;
+        }
+        if max == 0 {
+            st.scaling_max_freq = u64::MAX;
+            return false;
+        }
+        st.scaling_max_freq = max;
+        true
     }
 
     /// `devfreq_register_notifier(DEVFREQ_TRANSITION_NOTIFIER)`.
@@ -882,14 +1062,15 @@ impl Devfreq {
     }
 
     /// `devfreq_register_opp_notifier`: re-read the available OPP range and
-    /// re-evaluate whenever the table changes (`devfreq_notifier_call`).
+    /// re-evaluate whenever the table changes (`devfreq_notifier_call`,
+    /// deferred to `devfreq_wq`).
     pub fn register_opp_notifier(&self) -> Result<(), FsError> {
         let weak = self.this.clone();
         let id = self
             .opp_table
             .register_notifier(Arc::new(move |_: OppEvent, _: &Opp| {
                 if let Some(df) = weak.upgrade() {
-                    df.opp_changed();
+                    df.queue_deferred(true);
                 }
             }));
         let mut r = self.regs.lock();
@@ -906,140 +1087,136 @@ impl Devfreq {
         Ok(())
     }
 
-    /// `devfreq_notifier_call`.
-    fn opp_changed(&self) {
-        let mut st = self.state.lock();
-        st.scaling_min_freq = self.opp_table.find_freq_ceil(0).map_or(0, |o| o.freq());
-        if st.scaling_min_freq == 0 {
-            return;
-        }
-        st.scaling_max_freq = self
-            .opp_table
-            .find_freq_floor(u64::MAX)
-            .map_or(0, |o| o.freq());
-        if st.scaling_max_freq == 0 {
-            st.scaling_max_freq = u64::MAX;
-            return;
-        }
-        // Linux logs "failed to update frequency from OPP notifier".
-        let _ = self.update_target(&mut st, 0);
-    }
-
-    /// Queue a fresh monitor work (`INIT_(DEFERRABLE_)WORK` + queue).
-    fn queue_monitor(&self, st: &mut DevfreqState) {
-        let work: &'static MonitorWork = Box::leak(Box::new(MonitorWork {
-            dw: DelayedWork::new(
-                WorkFn::Sync(monitor_run),
+    /// Queue a fresh monitor work (`INIT_(DEFERRABLE_)WORK` + queue),
+    /// with the device lock held.
+    fn queue_monitor(&self, _g: &DevfreqGuard<'_>) {
+        let (addr, ms) = {
+            let mut st = self.state.lock();
+            let addr = DevfreqWork::leak(
+                monitor_run,
                 st.timer == DevfreqTimer::Deferrable,
-            ),
-            df: self.this.clone(),
-        }));
-        st.monitor = Some(work as *const MonitorWork as usize);
-        // SAFETY: leaked; freed only by `cancel_monitor` after taking it
-        // off the queue, or by its own last run.
-        unsafe {
-            queue_delayed_work(
-                devfreq_wq(),
-                &work.dw,
-                narf_time::timer::msecs_to_jiffies(u64::from(st.polling_ms)),
-            )
+                self.this.clone(),
+            );
+            st.monitor = Some(addr);
+            (addr, st.polling_ms)
         };
+        // SAFETY: just leaked and live; freed only by `cancel_monitor`
+        // after taking it off the queue, or by its own last run.
+        unsafe { DevfreqWork::queue(addr, narf_time::timer::msecs_to_jiffies(u64::from(ms))) };
     }
 
-    /// `cancel_delayed_work_sync(&devfreq->work)`, from the device's side:
-    /// the work stops being the live monitor; a pending one is taken off
-    /// its timer and freed here, a running one frees itself when it finds
-    /// it is no longer live (it needs the lock this caller holds).
-    fn cancel_monitor(st: &mut DevfreqState) {
-        if let Some(addr) = st.monitor.take() {
-            // SAFETY: a live monitor work is alive: it frees itself only
-            // after finding it is not live, under the lock held here.
-            let work = unsafe { &*(addr as *const MonitorWork) };
-            if cancel_delayed_work(&work.dw) {
-                // SAFETY: it was pending and is now off its timer and
-                // worklist, so it will not run; nothing else refers to it.
-                drop(unsafe { Box::from_raw(addr as *mut MonitorWork) });
-            }
+    /// `cancel_delayed_work_sync(&devfreq->work)`, from the device's side
+    /// and with its lock held: the work stops being the live monitor; a
+    /// pending one is freed here, a running one frees itself when it gets
+    /// the lock and finds it is no longer live.
+    fn cancel_monitor(&self, _g: &DevfreqGuard<'_>) {
+        let taken = self.state.lock().monitor.take();
+        if let Some(addr) = taken {
+            // SAFETY: the live monitor is alive (it frees itself only after
+            // finding it is not live, under the lock held here).
+            unsafe { DevfreqWork::cancel(addr) };
         }
     }
 
     /// `devfreq_monitor_start`.
-    pub fn monitor_start(&self) {
-        let mut st = self.state.lock();
-        if st.irq_driven() {
-            return;
+    pub async fn monitor_start(&self) {
+        let g = self.lock().await;
+        let start = {
+            let mut st = self.state.lock();
+            if st.irq_driven() {
+                return;
+            }
+            let start = st.monitor.is_none() && st.polling_ms != 0;
+            st.stop_polling = false;
+            start
+        };
+        if start {
+            self.queue_monitor(&g);
         }
-        if st.monitor.is_none() && st.polling_ms != 0 {
-            self.queue_monitor(&mut st);
-        }
-        st.stop_polling = false;
     }
 
     /// `devfreq_monitor_stop`.
-    pub fn monitor_stop(&self) {
-        let mut st = self.state.lock();
-        if st.irq_driven() || st.stop_polling {
-            return;
+    pub async fn monitor_stop(&self) {
+        let g = self.lock().await;
+        {
+            let mut st = self.state.lock();
+            if st.irq_driven() || st.stop_polling {
+                return;
+            }
+            st.stop_polling = true;
         }
-        st.stop_polling = true;
-        Self::cancel_monitor(&mut st);
+        self.cancel_monitor(&g);
     }
 
     /// `devfreq_monitor_suspend`: close the statistics and stop polling.
-    pub fn monitor_suspend(&self) {
-        let mut st = self.state.lock();
-        if st.stop_polling {
-            return;
+    pub async fn monitor_suspend(&self) {
+        let g = self.lock().await;
+        let irq = {
+            let mut st = self.state.lock();
+            if st.stop_polling {
+                return;
+            }
+            let prev = st.previous_freq;
+            let _ = self.update_status_of(&mut st, prev);
+            st.stop_polling = true;
+            st.irq_driven()
+        };
+        if !irq {
+            self.cancel_monitor(&g);
         }
-        let prev = st.previous_freq;
-        let _ = self.update_status(&mut st, prev);
-        st.stop_polling = true;
-        if st.irq_driven() {
-            return;
-        }
-        Self::cancel_monitor(&mut st);
     }
 
     /// `devfreq_monitor_resume`.
-    pub fn monitor_resume(&self) {
-        let mut st = self.state.lock();
-        if !st.irq_driven() {
-            if !st.stop_polling {
+    pub async fn monitor_resume(&self) {
+        let g = self.lock().await;
+        let start = {
+            let st = self.state.lock();
+            if !st.irq_driven() && !st.stop_polling {
                 return;
             }
-            if st.monitor.is_none() && st.polling_ms != 0 {
-                self.queue_monitor(&mut st);
-            }
+            !st.irq_driven() && st.monitor.is_none() && st.polling_ms != 0
+        };
+        if start {
+            self.queue_monitor(&g);
         }
+        let cur = match self.dev.get_cur_freq() {
+            Some(f) => f.await.ok(),
+            None => None,
+        };
+        let mut st = self.state.lock();
         st.stats.last_update = narf_time::timer::jiffies();
         st.stop_polling = false;
-        if let Some(Ok(f)) = self.dev.get_cur_freq() {
+        if let Some(f) = cur {
             st.previous_freq = f;
         }
     }
 
     /// `devfreq_update_interval`.
-    pub fn update_interval(&self, delay: u32) {
-        let mut st = self.state.lock();
-        let cur = st.polling_ms;
-        st.polling_ms = delay;
-        if st.irq_driven() || st.stop_polling {
-            return;
-        }
+    pub async fn update_interval(&self, delay: u32) {
+        let g = self.lock().await;
+        let cur = {
+            let mut st = self.state.lock();
+            let cur = st.polling_ms;
+            st.polling_ms = delay;
+            if st.irq_driven() || st.stop_polling {
+                return;
+            }
+            cur
+        };
         if delay == 0 {
-            Self::cancel_monitor(&mut st);
+            self.cancel_monitor(&g);
             return;
         }
         if cur == 0 {
-            if st.monitor.is_none() {
-                self.queue_monitor(&mut st);
+            if !self.monitor_active() {
+                self.queue_monitor(&g);
             }
             return;
         }
         if cur > delay {
-            Self::cancel_monitor(&mut st);
-            if !st.stop_polling {
-                self.queue_monitor(&mut st);
+            self.cancel_monitor(&g);
+            if !self.state.lock().stop_polling {
+                self.queue_monitor(&g);
             }
         }
     }
@@ -1051,42 +1228,46 @@ impl Devfreq {
 
     /// `devfreq_suspend_device`: nested; the first call suspends the
     /// governor and moves to the suspend OPP.
-    pub fn suspend_device(self: &Arc<Self>) -> Result<(), FsError> {
+    pub async fn suspend_device(self: &Arc<Self>) -> Result<(), FsError> {
         // `atomic_inc_return(..) > 1`.
         if self.suspend_count.fetch_add(1, Ordering::AcqRel) >= 1 {
             return Ok(());
         }
-        let gov = self.state.lock().governor.clone();
-        if let Some(g) = gov {
-            g.event_handler(self, GovEvent::Suspend)?;
+        if let Some(g) = self.governor() {
+            g.event_handler(self, GovEvent::Suspend).await?;
         }
-        let mut st = self.state.lock();
-        if st.suspend_freq != 0 {
-            let f = st.suspend_freq;
-            self.set_target(&mut st, f, 0)?;
+        let g = self.lock().await;
+        let f = self.state.lock().suspend_freq;
+        if f != 0 {
+            g.set_target(f, 0).await?;
         }
         Ok(())
     }
 
     /// `devfreq_resume_device`: the last call restores the frequency and
     /// resumes the governor.
-    pub fn resume_device(self: &Arc<Self>) -> Result<(), FsError> {
+    pub async fn resume_device(self: &Arc<Self>) -> Result<(), FsError> {
         // `atomic_dec_return(..) >= 1`.
         if self.suspend_count.fetch_sub(1, Ordering::AcqRel) > 1 {
             return Ok(());
         }
         {
-            let mut st = self.state.lock();
-            if st.resume_freq != 0 {
-                let f = st.resume_freq;
-                self.set_target(&mut st, f, 0)?;
+            let g = self.lock().await;
+            let f = self.state.lock().resume_freq;
+            if f != 0 {
+                g.set_target(f, 0).await?;
             }
         }
-        let gov = self.state.lock().governor.clone();
-        if let Some(g) = gov {
-            g.event_handler(self, GovEvent::Resume)?;
+        if let Some(g) = self.governor() {
+            g.event_handler(self, GovEvent::Resume).await?;
         }
         Ok(())
+    }
+
+    /// `devfreq->governor = new`, once any update in flight is done.
+    async fn swap_governor(&self, new: Option<Arc<dyn Governor>>) {
+        let _g = self.lock().await;
+        self.state.lock().governor = new;
     }
 
     /// `governor_store` without the parsing: switch to the governor
@@ -1095,14 +1276,9 @@ impl Devfreq {
     /// error is returned as is. A new governor that fails to START is
     /// replaced by the old one again (and that is not an error, as in
     /// Linux); if the old one fails too the device is left without one.
-    pub fn set_governor(self: &Arc<Self>, name: &str) -> Result<(), FsError> {
-        let _l = LIST_LOCK.lock();
-        let cur = self
-            .state
-            .lock()
-            .governor
-            .clone()
-            .ok_or(FsError::InvalidData)?;
+    pub async fn set_governor(self: &Arc<Self>, name: &str) -> Result<(), FsError> {
+        let _l = LIST_LOCK.lock().await;
+        let cur = self.governor().ok_or(FsError::InvalidData)?;
         let new = find_governor(name).ok_or(FsError::InvalidData)?;
         if same_governor(&cur, &new) {
             return Ok(());
@@ -1112,12 +1288,12 @@ impl Devfreq {
         {
             return Err(FsError::InvalidData);
         }
-        cur.event_handler(self, GovEvent::Stop)?;
-        self.state.lock().governor = Some(new.clone());
-        if new.event_handler(self, GovEvent::Start).is_err() {
-            self.state.lock().governor = Some(cur.clone());
-            if let Err(e) = cur.event_handler(self, GovEvent::Start) {
-                self.state.lock().governor = None;
+        cur.event_handler(self, GovEvent::Stop).await?;
+        self.swap_governor(Some(new.clone())).await;
+        if new.event_handler(self, GovEvent::Start).await.is_err() {
+            self.swap_governor(Some(cur.clone())).await;
+            if let Err(e) = cur.event_handler(self, GovEvent::Start).await {
+                self.swap_governor(None).await;
                 sysfs::update_gov_attrs(self);
                 return Err(e);
             }
@@ -1127,53 +1303,62 @@ impl Devfreq {
     }
 
     /// `polling_interval_store` without the parsing.
-    pub fn set_polling_interval(self: &Arc<Self>, ms: u32) -> Result<(), FsError> {
-        let _l = LIST_LOCK.lock();
-        let gov = self.state.lock().governor.clone();
-        let Some(gov) = gov.filter(|g| g.attrs() & DEVFREQ_GOV_ATTR_POLLING_INTERVAL != 0) else {
+    pub async fn set_polling_interval(self: &Arc<Self>, ms: u32) -> Result<(), FsError> {
+        let _l = LIST_LOCK.lock().await;
+        let Some(gov) = self
+            .governor()
+            .filter(|g| g.attrs() & DEVFREQ_GOV_ATTR_POLLING_INTERVAL != 0)
+        else {
             return Err(FsError::InvalidData);
         };
         // Linux ignores the handler's result here.
-        let _ = gov.event_handler(self, GovEvent::UpdateInterval(ms));
+        let _ = gov.event_handler(self, GovEvent::UpdateInterval(ms)).await;
         Ok(())
     }
 
     /// `timer_store` without the parsing: a new timer restarts the
     /// governor.
-    pub fn set_timer(self: &Arc<Self>, timer: DevfreqTimer) -> Result<(), FsError> {
-        let _l = LIST_LOCK.lock();
-        let gov = self.state.lock().governor.clone();
-        let Some(gov) = gov.filter(|g| g.attrs() & DEVFREQ_GOV_ATTR_TIMER != 0) else {
+    pub async fn set_timer(self: &Arc<Self>, timer: DevfreqTimer) -> Result<(), FsError> {
+        let _l = LIST_LOCK.lock().await;
+        let Some(gov) = self
+            .governor()
+            .filter(|g| g.attrs() & DEVFREQ_GOV_ATTR_TIMER != 0)
+        else {
             return Err(FsError::InvalidData);
         };
         {
+            let _g = self.lock().await;
             let mut st = self.state.lock();
             if st.timer == timer {
                 return Ok(());
             }
             st.timer = timer;
         }
-        gov.event_handler(self, GovEvent::Stop)?;
-        gov.event_handler(self, GovEvent::Start)
+        gov.event_handler(self, GovEvent::Stop).await?;
+        gov.event_handler(self, GovEvent::Start).await
     }
 
     /// The `min_freq` sysfs request (`user_min_freq_req`), Hz → kHz
-    /// rounded down. `-EAGAIN` before the request exists.
-    pub fn set_user_min_freq(&self, hz: u64) -> Result<(), FsError> {
+    /// rounded down, applied before returning. `-EAGAIN` before the
+    /// request exists.
+    pub async fn set_user_min_freq(&self, hz: u64) -> Result<(), FsError> {
         let req = self
             .regs
             .lock()
             .user_min
             .clone()
             .ok_or(FsError::WouldBlock)?;
-        req.update_dev_pm_qos((hz / HZ_PER_KHZ) as i32);
+        if req.update_dev_pm_qos((hz / HZ_PER_KHZ) as i32) {
+            // Linux logs the notifier's failure and returns success.
+            let _ = self.flush_pending_update().await;
+        }
         Ok(())
     }
 
     /// The `max_freq` sysfs request (`user_max_freq_req`), Hz → kHz
-    /// rounded up so the interval never shrinks; 0 lifts it. `-EINVAL`
-    /// before the request exists.
-    pub fn set_user_max_freq(&self, hz: u64) -> Result<(), FsError> {
+    /// rounded up so the interval never shrinks; 0 lifts it. Applied
+    /// before returning. `-EINVAL` before the request exists.
+    pub async fn set_user_max_freq(&self, hz: u64) -> Result<(), FsError> {
         let req = self
             .regs
             .lock()
@@ -1185,30 +1370,119 @@ impl Devfreq {
         } else {
             FREQ_QOS_MAX_DEFAULT_VALUE
         };
-        req.update_dev_pm_qos(khz);
+        if req.update_dev_pm_qos(khz) {
+            let _ = self.flush_pending_update().await;
+        }
         Ok(())
     }
 }
 
-/// `qos_notifier_call`.
-fn qos_changed(weak: &Weak<Devfreq>) {
-    if let Some(df) = weak.upgrade() {
-        // Linux logs "failed to update frequency from PM QoS".
-        let _ = df.update_devfreq();
+impl<'a> DevfreqGuard<'a> {
+    /// The device whose lock this is.
+    pub fn devfreq(&self) -> &'a Devfreq {
+        self.df
+    }
+
+    /// `devfreq_update_stats`: the driver's load sample into `last_status`.
+    /// `-EINVAL` without `get_dev_status`.
+    pub async fn update_stats(&self) -> Result<DevStatus, FsError> {
+        let fut = self.df.dev.get_dev_status().ok_or(FsError::InvalidData)?;
+        let s = fut.await?;
+        self.df.state.lock().last_status = s;
+        Ok(s)
+    }
+
+    /// `devfreq_set_target`: PRECHANGE, the driver's `target`, POSTCHANGE,
+    /// then the statistics and `previous_freq`.
+    async fn set_target(&self, new_freq: u64, flags: u32) -> Result<(), FsError> {
+        let df = self.df;
+        let previous = {
+            let st = df.state.lock();
+            if st.removed {
+                return Err(FsError::NoDevice);
+            }
+            st.previous_freq
+        };
+        // Linux ignores a failing `get_cur_freq` here.
+        let cur = match df.dev.get_cur_freq() {
+            Some(f) => f.await.unwrap_or(previous),
+            None => previous,
+        };
+        let mut freqs = DevfreqFreqs {
+            old: cur,
+            new: new_freq,
+            previous,
+        };
+        df.notify_transition(Transition::PreChange, freqs).await;
+        let set = match df.dev.target(new_freq, flags).await {
+            Ok(f) => f,
+            Err(e) => {
+                freqs.new = cur;
+                df.notify_transition(Transition::PostChange, freqs).await;
+                return Err(e);
+            }
+        };
+        freqs.new = set;
+        df.notify_transition(Transition::PostChange, freqs).await;
+        let mut st = df.state.lock();
+        // Linux warns "Couldn't update frequency transition information."
+        let _ = df.update_status_of(&mut st, set);
+        st.previous_freq = set;
+        if st.suspend_freq != 0 {
+            st.resume_freq = set;
+        }
+        Ok(())
+    }
+
+    /// `devfreq_update_target`: ask the governor (`hint` is its hint),
+    /// clamp to the range (a ceiling clamp asks `target` for the least
+    /// upper bound) and set it. `-EINVAL` without a governor. Satisfies a
+    /// deferred QoS or OPP re-evaluation.
+    pub async fn update_target(&self, hint: u64) -> Result<(), FsError> {
+        if let Some(true) = self.df.take_deferred() {
+            self.df.refresh_scaling();
+        }
+        self.evaluate(hint).await
+    }
+
+    /// The deferred re-evaluation itself: an OPP change re-reads the
+    /// available range first and gives up when none is left.
+    async fn apply_deferred(&self, opp: bool) -> Result<(), FsError> {
+        if opp && !self.df.refresh_scaling() {
+            return Ok(());
+        }
+        self.evaluate(0).await
+    }
+
+    async fn evaluate(&self, hint: u64) -> Result<(), FsError> {
+        let gov = self.df.governor().ok_or(FsError::InvalidData)?;
+        let mut freq = gov.get_target_freq(self, hint).await?;
+        let (min, max) = self.df.get_freq_range();
+        let mut flags = 0;
+        if freq < min {
+            freq = min;
+            flags &= !DEVFREQ_FLAG_LEAST_UPPER_BOUND;
+        }
+        if freq > max {
+            freq = max;
+            flags |= DEVFREQ_FLAG_LEAST_UPPER_BOUND;
+        }
+        self.set_target(freq, flags).await
     }
 }
 
 /// `devfreq_add_device(dev, profile, governor_name, data)`.
 ///
-/// `-EINVAL` for an empty name or one already registered, a timer out
-/// of range, an OPP table with no available point, or an unknown
-/// governor; the governor's START error otherwise. On success the device
-/// is at `/sys/class/devfreq/<name>` with its governor started.
-pub fn devfreq_add_device(
+/// `-EINVAL` for an empty name or one already registered, an OPP table
+/// with no available point, or an unknown governor; the governor's START
+/// error otherwise. On success the device is at `/sys/class/devfreq/<name>`
+/// with its governor started. May sleep (START calls the driver).
+pub async fn devfreq_add_device(
     dev: Arc<dyn DevfreqDevice>,
     cfg: DevfreqConfig,
 ) -> Result<Arc<Devfreq>, FsError> {
     init();
+    let _l = LIST_LOCK.lock().await;
     if cfg.name.is_empty() || find_device(&cfg.name).is_some() {
         return Err(FsError::InvalidData);
     }
@@ -1250,6 +1524,7 @@ pub fn devfreq_add_device(
         data: cfg.data,
         is_cooling_device: cfg.profile.is_cooling_device,
         qos: FreqQos::new(),
+        mutex: Mutex::new(()),
         state: IrqSafeSpinLock::new(DevfreqState {
             governor: None,
             previous_freq: initial,
@@ -1274,9 +1549,11 @@ pub fn devfreq_add_device(
             user: None,
             passive_nb: None,
             cpu_data: Vec::new(),
+            removed: false,
         }),
         opp_table: table,
         transition: IrqSafeSpinLock::new(Vec::new()),
+        deferred: IrqSafeSpinLock::new(Deferred::default()),
         next_id: AtomicU64::new(1),
         suspend_count: AtomicI32::new(0),
         regs: IrqSafeSpinLock::new(Regs::default()),
@@ -1294,17 +1571,21 @@ pub fn devfreq_add_device(
     let (min, max) = match reqs {
         Ok(r) => r,
         Err(e) => {
-            release(&df);
+            release(&df).await;
             return Err(e);
         }
     };
     let mut ids = Vec::new();
     for ty in [FreqQosType::Min, FreqQosType::Max] {
         let weak = Arc::downgrade(&df);
-        ids.push(
-            df.qos
-                .add_notifier(ty, Arc::new(move |_| qos_changed(&weak))),
-        );
+        ids.push(df.qos.add_notifier(
+            ty,
+            Arc::new(move |_| {
+                if let Some(df) = weak.upgrade() {
+                    df.queue_deferred(false);
+                }
+            }),
+        ));
     }
     {
         let mut r = df.regs.lock();
@@ -1312,29 +1593,26 @@ pub fn devfreq_add_device(
         r.user_max = Some(Arc::new(max));
         r.qos_nb = ids;
     }
-    let started = {
-        let _l = LIST_LOCK.lock();
-        match find_governor(&cfg.governor) {
-            None => Err(FsError::InvalidData),
-            Some(gov) => {
-                df.state.lock().governor = Some(gov.clone());
-                match gov.event_handler(&df, GovEvent::Start) {
-                    Ok(()) => {
-                        sysfs::update_gov_attrs(&df);
-                        DEVICES.lock().push(df.clone());
-                        Ok(())
-                    }
-                    Err(e) => {
-                        // Not started: nothing for STOP to undo.
-                        df.state.lock().governor = None;
-                        Err(e)
-                    }
+    let started = match find_governor(&cfg.governor) {
+        None => Err(FsError::InvalidData),
+        Some(gov) => {
+            df.swap_governor(Some(gov.clone())).await;
+            match gov.event_handler(&df, GovEvent::Start).await {
+                Ok(()) => {
+                    sysfs::update_gov_attrs(&df);
+                    DEVICES.lock().push(df.clone());
+                    Ok(())
+                }
+                Err(e) => {
+                    // Not started: nothing for STOP to undo.
+                    df.swap_governor(None).await;
+                    Err(e)
                 }
             }
         }
     };
     if let Err(e) = started {
-        release(&df);
+        release(&df).await;
         return Err(e);
     }
     if df.is_cooling_device {
@@ -1346,18 +1624,26 @@ pub fn devfreq_add_device(
     Ok(df)
 }
 
-/// `device_unregister` + `devfreq_dev_release`: sysfs, QoS, the OPP
-/// notifier, the list and `profile->exit`.
-fn release(df: &Arc<Devfreq>) {
-    let regs = {
-        let mut r = df.regs.lock();
-        if r.removed {
-            return;
+/// `device_unregister` + `devfreq_dev_release`: no callback after this
+/// (marked under the device lock, with the governor gone and the
+/// deferred work and monitor cancelled), then sysfs, the list, QoS, the
+/// OPP notifier and `profile->exit`.
+async fn release(df: &Arc<Devfreq>) {
+    {
+        let g = df.lock().await;
+        {
+            let mut st = df.state.lock();
+            if st.removed {
+                return;
+            }
+            st.removed = true;
+            st.governor = None;
         }
-        let regs = core::mem::take(&mut *r);
-        r.removed = true;
-        regs
-    };
+        df.deferred.lock().removed = true;
+        let _ = df.take_deferred();
+        df.cancel_monitor(&g);
+    }
+    let regs = core::mem::take(&mut *df.regs.lock());
     if let Some(node) = regs.sysfs {
         sysfs::remove(node);
     }
@@ -1374,67 +1660,75 @@ fn release(df: &Arc<Devfreq>) {
 }
 
 /// `devfreq_remove_device`: the cooling device, the governor's STOP, then
-/// the device itself.
-pub fn devfreq_remove_device(df: &Arc<Devfreq>) -> Result<(), FsError> {
-    if df.regs.lock().removed {
-        return Err(FsError::InvalidData);
+/// the device itself. `-EINVAL` when already removed. May sleep.
+pub async fn devfreq_remove_device(df: &Arc<Devfreq>) -> Result<(), FsError> {
+    {
+        let _l = LIST_LOCK.lock().await;
+        if df.is_removed() {
+            return Err(FsError::InvalidData);
+        }
+        let cool = df.regs.lock().cooling.take();
+        if let Some((_, handle)) = cool {
+            cooling::unregister(&handle);
+        }
+        if let Some(g) = df.governor() {
+            let _ = g.event_handler(df, GovEvent::Stop).await;
+        }
+        release(df).await;
     }
-    let cool = df.regs.lock().cooling.take();
-    if let Some((_, handle)) = cool {
-        cooling::unregister(&handle);
-    }
-    let gov = df.state.lock().governor.clone();
-    if let Some(g) = gov {
-        let _ = g.event_handler(df, GovEvent::Stop);
-    }
-    release(df);
     pm_hook_update();
     Ok(())
 }
 
 /// `devfreq_suspend`: every device, newest first. Failures are logged by
 /// Linux and skipped.
-pub fn devfreq_suspend() {
-    let _l = LIST_LOCK.lock();
+pub async fn devfreq_suspend() {
+    let _l = LIST_LOCK.lock().await;
     for df in devices().iter().rev() {
-        let _ = df.suspend_device();
+        let _ = df.suspend_device().await;
     }
 }
 
 /// `devfreq_resume`: every device, newest first.
-pub fn devfreq_resume() {
-    let _l = LIST_LOCK.lock();
+pub async fn devfreq_resume() {
+    let _l = LIST_LOCK.lock().await;
     for df in devices().iter().rev() {
-        let _ = df.resume_device();
+        let _ = df.resume_device().await;
     }
 }
 
-/// The `device_pm` entry that runs [`devfreq_suspend`] / [`devfreq_resume`]
-/// (Linux calls them from `dpm_suspend` / `dpm_resume`). Registered while
-/// a device exists, so its slot follows the first device's driver: it
-/// suspends before and resumes after it.
+/// The asynchronous system-PM hook that runs [`devfreq_suspend`] /
+/// [`devfreq_resume`] (Linux calls them at the start of `dpm_suspend` and
+/// the end of `dpm_resume`, where they may sleep). Registered while a
+/// device exists.
 const PM_NAME: &str = "devfreq";
-static PM_REGISTERED: IrqSafeSpinLock<bool> = IrqSafeSpinLock::new(false);
 
-fn pm_suspend() -> Result<(), crate::device_pm::DeviceSuspendError> {
-    devfreq_suspend();
-    Ok(())
+#[derive(Debug)]
+struct DevfreqPm;
+
+impl crate::system_pm::AsyncSystemPm for DevfreqPm {
+    fn prepare_suspend<'a>(&'a self) -> crate::system_pm::SystemPmFuture<'a> {
+        Box::pin(async {
+            devfreq_suspend().await;
+            Ok(())
+        })
+    }
+
+    fn resume_from_suspend<'a>(&'a self) -> crate::system_pm::SystemPmFuture<'a> {
+        Box::pin(async {
+            devfreq_resume().await;
+            Ok(())
+        })
+    }
 }
 
-fn pm_resume() -> Result<(), crate::device_pm::DeviceSuspendError> {
-    devfreq_resume();
-    Ok(())
-}
-
+/// Register the hook while a device exists (replacing by name keeps its
+/// slot), withdraw it when none is left.
 fn pm_hook_update() {
-    let any = !DEVICES.lock().is_empty();
-    let mut reg = PM_REGISTERED.lock();
-    if any && !*reg {
-        crate::device_pm::register_device_pm(PM_NAME, pm_suspend, pm_resume);
-        *reg = true;
-    } else if !any && *reg {
-        crate::device_pm::unregister_device_pm(PM_NAME);
-        *reg = false;
+    if DEVICES.lock().is_empty() {
+        crate::system_pm::unregister_async_system_pm(PM_NAME);
+    } else {
+        crate::system_pm::register_async_system_pm(PM_NAME, Arc::new(DevfreqPm));
     }
 }
 
@@ -1477,24 +1771,30 @@ fn cpufreq_source() -> Option<Arc<dyn CpufreqSource>> {
 
 /// A cpufreq `CPUFREQ_POSTCHANGE`: the policy whose first CPU is
 /// `first_cpu` now runs at `new_khz` (`cpufreq_passive_notifier_call`).
-pub fn cpufreq_postchange(first_cpu: u32, new_khz: u32) {
+/// Takes each follower's lock and may sleep, as the SRCU chain may.
+pub async fn cpufreq_postchange(first_cpu: u32, new_khz: u32) {
     let followers: Vec<Arc<Devfreq>> = {
         let mut g = CPUFREQ_FOLLOWERS.lock();
         g.retain(|w| w.strong_count() > 0);
         g.iter().filter_map(Weak::upgrade).collect()
     };
     for df in followers {
-        let mut st = df.state.lock();
-        let Some(i) = st.cpu_data.iter().position(|c| c.first_cpu == first_cpu) else {
-            continue;
+        let g = df.lock().await;
+        let old = {
+            let mut st = df.state.lock();
+            let Some(cd) = st.cpu_data.iter_mut().find(|c| c.first_cpu == first_cpu) else {
+                continue;
+            };
+            if cd.cur_freq == new_khz {
+                continue;
+            }
+            core::mem::replace(&mut cd.cur_freq, new_khz)
         };
-        let old = st.cpu_data[i].cur_freq;
-        if old == new_khz {
-            continue;
-        }
-        st.cpu_data[i].cur_freq = new_khz;
-        if df.update_target(&mut st, u64::from(new_khz)).is_err() {
-            st.cpu_data[i].cur_freq = old;
+        if g.update_target(u64::from(new_khz)).await.is_err() {
+            let mut st = df.state.lock();
+            if let Some(cd) = st.cpu_data.iter_mut().find(|c| c.first_cpu == first_cpu) {
+                cd.cur_freq = old;
+            }
         }
     }
 }

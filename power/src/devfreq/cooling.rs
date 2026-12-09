@@ -12,6 +12,12 @@
 //! clamping does the throttling. The NARF thermal registry drives one
 //! system-wide level 0..=255 into every cooling device; it maps linearly
 //! onto the states, rounded to the nearest.
+//!
+//! The registry calls `set_level` under its spinlock, so a state change
+//! only moves the QoS request; the devfreq core re-evaluates the device
+//! from `devfreq_wq`, where the driver's `target` may sleep (Linux's
+//! thermal core calls `set_cur_state` where it may sleep, and the QoS
+//! notifier updates the device there).
 
 extern crate alloc;
 
@@ -67,7 +73,8 @@ impl DevfreqCooling {
     }
 
     /// `devfreq_cooling_set_cur_state`: cap the device at the `state`-th
-    /// highest OPP (kHz rounded up). `-EINVAL` past `max_state`.
+    /// highest OPP (kHz rounded up). `-EINVAL` past `max_state`. Any
+    /// context; the device follows from its deferred re-evaluation.
     pub fn set_cur_state(&self, state: u32) -> Result<(), FsError> {
         if state == self.cur_state() {
             return Ok(());

@@ -4,16 +4,25 @@
 
 //! devfreq smokes on a fake device (test-only: no production device
 //! registers). The fake's `target` picks its OPP with
-//! `devfreq_recommended_opp`, as Linux drivers do, and reports the load
-//! the test sets.
+//! `devfreq_recommended_opp`, as Linux drivers do, can sleep once first
+//! (as a PLL relock would), notes whether it ever ran with the device's
+//! state spinlock held, and reports the load the test sets.
+//!
+//! The tests call the async API from the test harness through
+//! [`narf_filesystem::wait_sync`] (no task to park there: it polls in
+//! place), as the sysfs stores do.
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::future::Future;
+use core::pin::{pin, Pin};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::{Context, Poll, Waker};
 
 use narf_bus::opp::OppTable;
 use narf_filesystem::sysfs::{get_or_create_child, get_root, Kobject};
@@ -36,29 +45,65 @@ struct Fake {
     status: IrqSafeSpinLock<Option<DevStatus>>,
     fail: AtomicBool,
     exited: AtomicBool,
+    /// `target` sleeps once before it programs the frequency.
+    sleepy: AtomicBool,
+    /// The registered device, to check its state lock from `target`.
+    df: IrqSafeSpinLock<Weak<Devfreq>>,
+    /// `target` once found the device's state spinlock taken.
+    locked_in_target: AtomicBool,
+}
+
+/// Pending once (waking itself), then ready: a callback that sleeps.
+#[derive(Default)]
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            return Poll::Ready(());
+        }
+        self.0 = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }
 
 impl DevfreqDevice for Fake {
-    fn target(&self, freq: &mut u64, flags: u32) -> Result<(), FsError> {
-        if self.fail.load(Ordering::Acquire) {
-            return Err(FsError::Busy);
-        }
-        devfreq_recommended_opp(&self.table, freq, flags).map_err(|_| FsError::InvalidData)?;
-        self.freq.store(*freq, Ordering::Release);
-        self.targets.fetch_add(1, Ordering::AcqRel);
-        self.last_flags.store(flags, Ordering::Release);
-        Ok(())
+    fn target(&self, freq: u64, flags: u32) -> DevfreqFuture<'_, u64> {
+        Box::pin(async move {
+            if self.sleepy.load(Ordering::Acquire) {
+                YieldOnce::default().await;
+            }
+            let df = self.df.lock().upgrade();
+            if df.is_some_and(|df| df.state.try_lock().is_none()) {
+                self.locked_in_target.store(true, Ordering::Release);
+            }
+            if self.fail.load(Ordering::Acquire) {
+                return Err(FsError::Busy);
+            }
+            let mut f = freq;
+            devfreq_recommended_opp(&self.table, &mut f, flags)
+                .map_err(|_| FsError::InvalidData)?;
+            self.freq.store(f, Ordering::Release);
+            self.targets.fetch_add(1, Ordering::AcqRel);
+            self.last_flags.store(flags, Ordering::Release);
+            Ok(f)
+        })
     }
 
-    fn get_dev_status(&self) -> Option<Result<DevStatus, FsError>> {
+    fn get_dev_status(&self) -> Option<DevfreqFuture<'_, DevStatus>> {
         let s = (*self.status.lock())?;
-        Some(Ok(DevStatus {
-            current_frequency: if s.current_frequency == u64::MAX {
-                self.freq.load(Ordering::Acquire)
-            } else {
-                s.current_frequency
-            },
-            ..s
+        let cur = self.freq.load(Ordering::Acquire);
+        Some(Box::pin(async move {
+            Ok(DevStatus {
+                current_frequency: if s.current_frequency == u64::MAX {
+                    cur
+                } else {
+                    s.current_frequency
+                },
+                ..s
+            })
         }))
     }
 
@@ -90,8 +135,16 @@ struct Dev {
 
 impl Drop for Dev {
     fn drop(&mut self) {
-        let _ = devfreq_remove_device(&self.df);
+        let _ = run(devfreq_remove_device(&self.df));
+        // The device keeps the fake: let go of the fake's back reference,
+        // so the device's `this` is its one weak reference again.
+        *self.fake.df.lock() = Weak::new();
     }
+}
+
+/// Wait for an async devfreq call from the test harness.
+fn run<F: Future>(f: F) -> F::Output {
+    narf_filesystem::wait_sync(f)
 }
 
 impl Dev {
@@ -120,6 +173,9 @@ fn fake(table: &Arc<OppTable>, initial: u64) -> Arc<Fake> {
         status: IrqSafeSpinLock::new(None),
         fail: AtomicBool::new(false),
         exited: AtomicBool::new(false),
+        sleepy: AtomicBool::new(false),
+        df: IrqSafeSpinLock::new(Weak::new()),
+        locked_in_target: AtomicBool::new(false),
     })
 }
 
@@ -140,7 +196,7 @@ fn add_with(
     parent: Option<Arc<Kobject>>,
 ) -> Result<Dev, FsError> {
     let f = fake(t, profile.initial_freq);
-    let df = devfreq_add_device(
+    let df = run(devfreq_add_device(
         f.clone(),
         DevfreqConfig {
             name: String::from(name),
@@ -150,7 +206,8 @@ fn add_with(
             governor: String::from(governor),
             data,
         },
-    )?;
+    ))?;
+    *f.df.lock() = Arc::downgrade(&df);
     Ok(Dev { df, fake: f })
 }
 
@@ -228,30 +285,57 @@ fn smoke_devfreq_opp_and_qos_clamp() -> TestResult {
     if d.store("min_freq", "0").is_err() || d.show("min_freq") != Ok(line(100 * MHZ)) {
         return TestResult::Fail("min_freq 0");
     }
-    // Another constraint on the same device (as devfreq_cooling adds).
+    // Another constraint on the same device (as devfreq_cooling adds): the
+    // range moves at once, the frequency with the deferred update.
     let Ok(req) = d.df.qos().add_request(FreqQosType::Max, 200_000) else {
         return TestResult::Fail("a driver QoS request");
     };
-    if d.fake.freq() != 200 * MHZ || d.show("max_freq") != Ok(line(200 * MHZ)) {
-        return TestResult::Fail("a driver ceiling must apply");
+    if !d.df.update_pending()
+        || d.show("max_freq") != Ok(line(200 * MHZ))
+        || run(d.df.flush_pending_update()).is_err()
+        || d.fake.freq() != 200 * MHZ
+        || d.df.update_pending()
+    {
+        return TestResult::Fail("a driver ceiling must queue an update that applies it");
     }
     drop(req);
-    if d.fake.freq() != 400 * MHZ {
+    if run(d.df.flush_pending_update()).is_err() || d.fake.freq() != 400 * MHZ {
         return TestResult::Fail("dropping the request must lift it");
     }
+    // Any update takes a queued one with it: one `target` call.
+    let Ok(req) = d.df.qos().add_request(FreqQosType::Max, 300_000) else {
+        return TestResult::Fail("a driver QoS request");
+    };
+    let before = d.fake.targets.load(Ordering::Acquire);
+    if run(d.df.update_devfreq()).is_err()
+        || d.df.update_pending()
+        || run(d.df.flush_pending_update()).is_err()
+        || d.fake.targets.load(Ordering::Acquire) != before + 1
+        || d.fake.freq() != 300 * MHZ
+    {
+        return TestResult::Fail("an update must satisfy the queued one");
+    }
+    drop(req);
+    let _ = run(d.df.flush_pending_update());
     // OPP availability, through devfreq_register_opp_notifier.
     if d.df.register_opp_notifier().is_err() || d.df.opp_table().disable(400 * MHZ).is_err() {
         return TestResult::Fail("OPP notifier / disable");
     }
-    if d.fake.freq() != 300 * MHZ || d.show("max_freq") != Ok(line(300 * MHZ)) {
+    if run(d.df.flush_pending_update()).is_err()
+        || d.fake.freq() != 300 * MHZ
+        || d.show("max_freq") != Ok(line(300 * MHZ))
+    {
         return TestResult::Fail("a disabled OPP must leave the range");
     }
-    if d.df.opp_table().enable(400 * MHZ).is_err() || d.fake.freq() != 400 * MHZ {
+    if d.df.opp_table().enable(400 * MHZ).is_err()
+        || run(d.df.flush_pending_update()).is_err()
+        || d.fake.freq() != 400 * MHZ
+    {
         return TestResult::Fail("an enabled OPP must come back");
     }
     // A failing target keeps the old frequency and reports the error.
     d.fake.fail.store(true, Ordering::Release);
-    if d.df.update_devfreq() != Err(FsError::Busy) || d.df.previous_freq() != 400 * MHZ {
+    if run(d.df.update_devfreq()) != Err(FsError::Busy) || d.df.previous_freq() != 400 * MHZ {
         return TestResult::Fail("a target error must propagate and keep previous_freq");
     }
     d.fake.fail.store(false, Ordering::Release);
@@ -283,7 +367,7 @@ fn smoke_devfreq_governor_switching() -> TestResult {
         return TestResult::Fail("simple_ondemand must show polling_interval and timer");
     }
     // No load sample: simple_ondemand fails, the device stays put.
-    if d.df.update_devfreq() != Err(FsError::InvalidData) || d.fake.freq() != 200 * MHZ {
+    if run(d.df.update_devfreq()) != Err(FsError::InvalidData) || d.fake.freq() != 200 * MHZ {
         return TestResult::Fail("simple_ondemand without get_dev_status must be -EINVAL");
     }
     if d.store("timer", "delayed\n").is_err()
@@ -350,31 +434,31 @@ fn smoke_devfreq_governor_switching() -> TestResult {
         fn name(&self) -> &'static str {
             "devfreq_t_gov"
         }
-        fn get_target_freq(
-            &self,
-            _: &Devfreq,
-            _: &mut DevfreqState,
-            f: &mut u64,
-        ) -> Result<(), FsError> {
-            *f = 200 * MHZ;
-            Ok(())
+        fn get_target_freq<'a>(
+            &'a self,
+            _: &'a DevfreqGuard<'a>,
+            _: u64,
+        ) -> DevfreqFuture<'a, u64> {
+            Box::pin(async { Ok(200 * MHZ) })
         }
-        fn event_handler(&self, df: &Arc<Devfreq>, e: GovEvent) -> Result<(), FsError> {
-            match e {
-                GovEvent::Start => df.update_devfreq(),
-                _ => Ok(()),
-            }
+        fn event_handler<'a>(&'a self, df: &'a Arc<Devfreq>, e: GovEvent) -> DevfreqFuture<'a, ()> {
+            Box::pin(async move {
+                match e {
+                    GovEvent::Start => df.update_devfreq().await,
+                    _ => Ok(()),
+                }
+            })
         }
     }
-    if devfreq_add_governor(Arc::new(TestGov)).is_err()
-        || devfreq_add_governor(Arc::new(TestGov)) != Err(FsError::InvalidData)
+    if run(devfreq_add_governor(Arc::new(TestGov))).is_err()
+        || run(devfreq_add_governor(Arc::new(TestGov))) != Err(FsError::InvalidData)
     {
         return TestResult::Fail("devfreq_add_governor");
     }
     let listed = d.show("available_governors");
     let switched = d.store("governor", "devfreq_t_gov");
     let freq = d.fake.freq();
-    let removed = devfreq_remove_governor("devfreq_t_gov");
+    let removed = run(devfreq_remove_governor("devfreq_t_gov"));
     if listed
         != Ok(String::from(
             "devfreq_t_gov userspace powersave performance simple_ondemand\n",
@@ -385,8 +469,8 @@ fn smoke_devfreq_governor_switching() -> TestResult {
         || d.show("governor") != Err(FsError::InvalidData)
         || d.show("available_governors") != Err(FsError::InvalidData)
         || d.store("governor", "performance") != Err(FsError::InvalidData)
-        || d.df.update_devfreq() != Err(FsError::InvalidData)
-        || devfreq_remove_governor("devfreq_t_gov") != Err(FsError::NoDevice)
+        || run(d.df.update_devfreq()) != Err(FsError::InvalidData)
+        || run(devfreq_remove_governor("devfreq_t_gov")) != Err(FsError::NoDevice)
     {
         return TestResult::Fail("a removed governor must leave the device without one");
     }
@@ -409,7 +493,7 @@ fn smoke_devfreq_simple_ondemand_decisions() -> TestResult {
     };
     let step = |busy: u64, total: u64| {
         d.fake.load(busy, total);
-        d.df.update_devfreq().map(|_| d.fake.freq())
+        run(d.df.update_devfreq()).map(|_| d.fake.freq())
     };
     if step(0, 0) != Ok(400 * MHZ) {
         return TestResult::Fail("total_time 0 must be MAX");
@@ -441,7 +525,7 @@ fn smoke_devfreq_simple_ondemand_decisions() -> TestResult {
         busy_time: 50,
         current_frequency: 0,
     });
-    if d.df.update_devfreq().is_err() || d.fake.freq() != 400 * MHZ {
+    if run(d.df.update_devfreq()).is_err() || d.fake.freq() != 400 * MHZ {
         return TestResult::Fail("an unknown current frequency must be MAX");
     }
     // Thresholds from the driver data: up 50, down 10.
@@ -465,7 +549,7 @@ fn smoke_devfreq_simple_ondemand_decisions() -> TestResult {
         return TestResult::Fail("the second fake device did not register");
     };
     e.fake.load(45, 100);
-    if e.df.update_devfreq().is_err()
+    if run(e.df.update_devfreq()).is_err()
         || e.fake.freq() != 400 * MHZ
         || e.fake.targets.load(Ordering::Acquire) != 1
     {
@@ -473,7 +557,7 @@ fn smoke_devfreq_simple_ondemand_decisions() -> TestResult {
     }
     // 30% of 400 MHz = 120 MHz, *100/45 = 266666666: ceil 300 MHz.
     e.fake.load(30, 100);
-    if e.df.update_devfreq().is_err() || e.fake.freq() != 300 * MHZ {
+    if run(e.df.update_devfreq()).is_err() || e.fake.freq() != 300 * MHZ {
         return TestResult::Fail("30% with up 50 / down 10 must scale to 300 MHz");
     }
     let bad = GovernorData::SimpleOndemand(OndemandData {
@@ -491,7 +575,7 @@ fn smoke_devfreq_simple_ondemand_decisions() -> TestResult {
         return TestResult::Fail("the third fake device did not register");
     };
     f.fake.load(50, 100);
-    if f.df.update_devfreq() != Err(FsError::InvalidData) {
+    if run(f.df.update_devfreq()) != Err(FsError::InvalidData) {
         return TestResult::Fail("upthreshold > 100 must be -EINVAL");
     }
     TestResult::Pass
@@ -760,9 +844,9 @@ fn smoke_devfreq_passive_follows_parent() -> TestResult {
     };
     // 1 GHz in [0.5, 2] GHz is 33%: 10 + 20 * 33% = 16.6 MHz, ceil 20.
     let start = cf.fake.freq();
-    cpufreq_postchange(0, 2_000_000);
+    run(cpufreq_postchange(0, 2_000_000));
     let top = cf.fake.freq();
-    cpufreq_postchange(0, 500_000);
+    run(cpufreq_postchange(0, 500_000));
     let bottom = cf.fake.freq();
     set_cpufreq_source(None);
     if start != 20 * MHZ || top != 30 * MHZ || bottom != 10 * MHZ {
@@ -895,24 +979,34 @@ fn smoke_devfreq_cooling_states() -> TestResult {
     if c.max_state() != 3 || crate::thermal::CoolingDevice::name(&*c) != "devfreq-devfreq-t-cool" {
         return TestResult::Fail("max_state / type");
     }
-    if c.set_cur_state(1).is_err() || d.fake.freq() != 300 * MHZ || c.cur_state() != 1 {
+    // A state change only queues the update (the thermal registry calls
+    // `set_level` under its spinlock); applying it runs `target`.
+    let flush = || run(d.df.flush_pending_update()).is_ok();
+    if c.set_cur_state(1).is_err() || !d.df.update_pending() || d.fake.freq() != 400 * MHZ {
+        return TestResult::Fail("a cooling state must only queue the update");
+    }
+    if !flush() || d.fake.freq() != 300 * MHZ || c.cur_state() != 1 {
         return TestResult::Fail("state 1 must cap at the second-highest OPP");
     }
-    if c.set_cur_state(3).is_err() || d.fake.freq() != 100 * MHZ {
+    if c.set_cur_state(3).is_err() || !flush() || d.fake.freq() != 100 * MHZ {
         return TestResult::Fail("max_state must cap at the lowest OPP");
     }
     if c.set_cur_state(4) != Err(FsError::InvalidData) {
         return TestResult::Fail("a state past max_state must be -EINVAL");
     }
     crate::thermal::CoolingDevice::set_level(&*c, 128);
-    let mid = d.fake.freq();
+    let mid = flush().then(|| d.fake.freq());
     crate::thermal::CoolingDevice::set_level(&*c, 0);
-    if mid != 200 * MHZ || d.fake.freq() != 400 * MHZ || c.level_to_state(255) != 3 {
+    if mid != Some(200 * MHZ)
+        || !flush()
+        || d.fake.freq() != 400 * MHZ
+        || c.level_to_state(255) != 3
+    {
         return TestResult::Fail("thermal levels must map onto the states");
     }
     c.set_cur_state(2).ok();
     drop(c);
-    if d.fake.freq() != 400 * MHZ {
+    if !flush() || d.fake.freq() != 400 * MHZ {
         return TestResult::Fail("dropping the cooling device must lift its cap");
     }
     TestResult::Pass
@@ -971,31 +1065,117 @@ fn smoke_devfreq_monitor_polls_and_suspends() -> TestResult {
     if !wait(|| d.fake.freq() == 100 * MHZ) {
         return TestResult::Fail("the monitor did not lower an idle device");
     }
-    if d.df.suspend_device().is_err() || d.df.suspend_device().is_err() || d.df.monitor_active() {
+    if run(d.df.suspend_device()).is_err()
+        || run(d.df.suspend_device()).is_err()
+        || d.df.monitor_active()
+    {
         return TestResult::Fail("suspend must stop polling");
     }
-    if d.df.resume_device().is_err() || d.df.monitor_active() {
+    if run(d.df.resume_device()).is_err() || d.df.monitor_active() {
         return TestResult::Fail("suspend nests: one resume of two must not poll");
     }
-    if d.df.resume_device().is_err() || !d.df.monitor_active() {
+    if run(d.df.resume_device()).is_err() || !d.df.monitor_active() {
         return TestResult::Fail("the last resume must poll again");
     }
     d.fake.load(100, 100);
     if !wait(|| d.fake.freq() == 400 * MHZ) {
         return TestResult::Fail("the resumed monitor did not run");
     }
+    // A device without a monitor: a QoS change reaches it only through the
+    // deferred update on devfreq_wq.
+    let Ok(e) = add(
+        "devfreq-t-deferred",
+        &[100, 200, 300, 400],
+        "performance",
+        100,
+    ) else {
+        return TestResult::Fail("the second fake device did not register");
+    };
+    let Ok(req) = e.df.qos().add_request(FreqQosType::Max, 200_000) else {
+        return TestResult::Fail("a driver QoS request");
+    };
+    if !wait(|| e.fake.freq() == 200 * MHZ && !e.df.update_pending()) {
+        return TestResult::Fail("devfreq_wq did not apply a QoS change");
+    }
+    drop(req);
+    if !wait(|| e.fake.freq() == 400 * MHZ) {
+        return TestResult::Fail("devfreq_wq did not lift a dropped QoS request");
+    }
+    let edf = e.df.clone();
+    drop(e);
     let df = d.df.clone();
     drop(d);
     if df.monitor_active() {
         return TestResult::Fail("removal must stop the monitor");
     }
     // `this` is the one weak reference left once a stale run freed itself.
-    if !wait(|| Arc::weak_count(&df) == 1) {
-        return TestResult::Fail("a cancelled monitor work must free itself");
+    if !wait(|| Arc::weak_count(&df) == 1 && Arc::weak_count(&edf) == 1) {
+        return TestResult::Fail("a cancelled devfreq work must free itself");
     }
     TestResult::Pass
 }
 kernel_test_in!("power/devfreq", smoke_devfreq_monitor_polls_and_suspends);
+
+/// Poll `f` until it is ready, at most `n` times, with a waker that does
+/// nothing (the test drives it by hand).
+fn poll_n<F: Future + ?Sized>(mut f: Pin<&mut F>, n: usize) -> Option<F::Output> {
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..n {
+        if let Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// A driver callback that sleeps holds the device lock (a mutex) and
+/// nothing else: while `target` is asleep the sysfs readers run, a second
+/// update queues behind the lock, and `target` never finds the state
+/// spinlock taken. Once it returns, the queued update runs.
+fn smoke_devfreq_callbacks_sleep_under_device_mutex() -> TestResult {
+    let Ok(d) = add("devfreq-t-sleep", &[100, 200, 300, 400], "userspace", 100) else {
+        return TestResult::Fail("the fake device did not register");
+    };
+    d.fake.sleepy.store(true, Ordering::Release);
+    let mut set = pin!(governors::userspace_set_freq(&d.df, 300 * MHZ));
+    if poll_n(set.as_mut(), 1).is_some() || !d.df.mutex.is_locked() {
+        return TestResult::Fail("a sleeping target must leave the update pending, lock held");
+    }
+    // The driver sleeps: readers must not wait for it.
+    let readers = d.show("target_freq") == Ok(line(100 * MHZ))
+        && d.show("cur_freq") == Ok(line(100 * MHZ))
+        && d.show("max_freq") == Ok(line(400 * MHZ))
+        && d.show("trans_stat").is_ok()
+        && d.show("governor") == Ok(String::from("userspace\n"));
+    if !readers {
+        return TestResult::Fail("sysfs readers must not wait for a sleeping driver");
+    }
+    let mut second = pin!(d.df.update_devfreq());
+    if poll_n(second.as_mut(), 4).is_some() {
+        return TestResult::Fail("a second update must wait for the device lock");
+    }
+    if poll_n(set.as_mut(), 4) != Some(Ok(())) || d.fake.freq() != 300 * MHZ {
+        return TestResult::Fail("the sleeping target must complete the update");
+    }
+    // FIFO: the queued update gets the lock next and sleeps in turn.
+    if poll_n(second.as_mut(), 4) != Some(Ok(())) || d.fake.targets.load(Ordering::Acquire) != 2 {
+        return TestResult::Fail("the queued update must run after the first");
+    }
+    // The same through the sysfs store, which waits for it.
+    let u = d.sub("userspace");
+    let stored = u.map(|u| u.attr_store("set_freq", b"200000000"));
+    if stored != Some(Some(Ok(()))) || d.fake.freq() != 200 * MHZ || d.df.mutex.is_locked() {
+        return TestResult::Fail("set_freq must wait for a sleeping target");
+    }
+    if d.fake.locked_in_target.load(Ordering::Acquire) {
+        return TestResult::Fail("target ran with the device's state spinlock held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "power/devfreq",
+    smoke_devfreq_callbacks_sleep_under_device_mutex
+);
 
 /// Frequency QoS: the floor aggregates by max (default 0), the ceiling by
 /// min (default `S32_MAX`), -1 is the default, other negatives are
