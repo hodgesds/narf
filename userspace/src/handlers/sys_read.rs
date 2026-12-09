@@ -117,10 +117,7 @@ pub(super) fn note_read_for_readahead(
         return;
     }
     init_file_readahead(&endpoint.description, narf_filesystem::FileType::File);
-    for (offset, len) in endpoint
-        .description
-        .note_readahead_read(start, read as u64)
-    {
+    for (offset, len) in endpoint.description.note_readahead_read(start, read as u64) {
         crate::mapped_file::populate_file_cache(&pinned, offset, len);
     }
 }

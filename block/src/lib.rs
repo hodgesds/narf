@@ -63,11 +63,11 @@ pub use io_scheduler::{
     bootstrap_io_scheduler_authority, current_io_scheduler_name, enqueue_on, install_io_scheduler,
     pick_next_on, reserve_io_scheduler_slot, BlockDeviceId, IoSched, IoSchedError, IoScheduler,
 };
+pub use knobs::QueueKnobs;
 pub use mq::{MqDeadlineScheduler, MAX_LANES};
 pub use noop::NoopScheduler;
 pub use queue::{BlockQueue, BoxedCancel, BoxedCompletion, BoxedResult, OffsetQueue, QueueLimits};
 pub use sg::{split_to_limits, SgRequest, SplitCompletion};
-pub use knobs::QueueKnobs;
 pub use topology::BlockTopology;
 
 #[cfg(feature = "cgroup")]
