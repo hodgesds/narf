@@ -1078,8 +1078,10 @@ loads afterwards:
 
 `smt_active()` (Linux `sched_smt_active()`) is true once two registered CPUs
 share a core. Each LLC has one cache line of shared state,
-`has_idle_cores` (Linux `sched_domain_shared`): a CPU that halts with every
-SMT sibling idle sets it (`__update_idle_core`), and a wake-time search that
+`has_idle_cores` (Linux `sched_domain_shared`): a CPU that enters its idle
+wait with every SMT sibling idle sets it (`__update_idle_core`), raised
+after the final resched check and the deadline check, so a CPU whose
+deadline already passed never raises it; and a wake-time search that
 finds no idle core clears it. A sibling that is not schedulable (offline,
 `Draining`, `Starting`) counts as absent, so the thread left on its core is
 an idle core.
@@ -1273,8 +1275,9 @@ pub struct TaskSpec {
   instantaneous runnable load. With SMT, an unloaded CPU whose whole core is
   unloaded comes before one beside a loaded sibling (Linux
   `sched_balance_find_dst_group`, `group_has_spare`: the group with the most
-  idle CPUs), and the rotating preference breaks ties among those. Fork
-  placement does not read core priorities (`update_pick_idlest`:
+  idle CPUs), and the rotating preference breaks ties among those when it
+  names a CPU on a fully idle core; otherwise the lowest-numbered fully
+  idle core wins. Fork placement does not read core priorities (`update_pick_idlest`:
   `group_asym_packing` is "not used in the slow wakeup path").
   The result is only an `Affinity.preferred` hint; admission, hard affinity,
   CPU lifecycle, and dispatch-time security-state restoration remain
@@ -1283,7 +1286,9 @@ pub struct TaskSpec {
   or a stalled CPU's tick kicks to pull queued work (`kick_idle_puller`,
   `kick_idle_balance_from_tick`), and the peer `ClassScheduler`'s tick pass
   sheds to, is one whose SMT siblings are idle too when there is one, and the
-  idle thread of a busy core only otherwise (Linux `should_we_balance`). Under
+  idle thread of a busy core only otherwise (Linux `should_we_balance`). Here
+  idle means halted with no wake staged (`cpu_available_idle`): a halted CPU
+  with a task staged in its wake inbox does not count as an idle core. Under
   asym packing it is the most preferred idle core of the node. Without SMT
   and without a ranking the choice is unchanged (the nearest halted CPU
   above the victim).

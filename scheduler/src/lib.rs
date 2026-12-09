@@ -4779,7 +4779,8 @@ fn select_fork_cpu_inner(allowed: CpuSet, preferred: CpuId, prefer_current: bool
     // beside a loaded sibling: Linux's fork and exec placement descends into
     // the group with the most idle CPUs (`sched_balance_find_dst_group`,
     // `group_has_spare`), which at the multi-core level is a core. The
-    // rotating preference keeps breaking ties among the cores that qualify.
+    // rotating preference breaks the tie only when it names a CPU on a fully
+    // idle core; otherwise the lowest-numbered fully idle core wins below.
     let topology = topology::current();
     if unloaded != 0 && topology.smt_active() {
         let loaded = |cpu: usize| {
@@ -8037,6 +8038,14 @@ fn with_placement_view<R>(f: impl FnOnce(&topology::CpuView<'_>) -> R) -> R {
 /// siblings already are, its last-level cache has a fully idle core for the
 /// next wake to find. One load of a read-mostly flag without SMT; with SMT,
 /// one load of the LLC's hint while it is set.
+///
+/// Call it only once the CPU has committed to entering its idle wait — after
+/// the final resched check and after the deadline check (Linux sets it in
+/// `set_next_task_idle`, before `do_idle` re-checks `need_resched()`): a CPU
+/// whose deadline already passed never raises the hint. A halt skipped after
+/// this point (a Poll plan that spins, a stale cpuidle generation) leaves the
+/// same benign, self-clearing staleness Linux has when `cpuidle_idle_call`
+/// refuses entry.
 #[inline]
 fn note_idle_core(cpu: usize) {
     let topology = topology::current();
@@ -9556,7 +9565,6 @@ pub fn run_until_empty() {
             }
             // Idle until a wake is plausible (Linux: `__schedule` picked idle).
             schedstat::note_goidle();
-            note_idle_core(cpu);
             if race_free_halt {
                 // IRQs are masked here. Skip the HLT if the deadline already
                 // passed; otherwise sti;hlt;cli — atomic enable+halt so a
@@ -9568,6 +9576,10 @@ pub fn run_until_empty() {
                 let entered = if deadline_passed {
                     false
                 } else {
+                    // The hint is raised here, not before the deadline check:
+                    // a CPU whose deadline already passed goes straight back
+                    // to polling and never idles.
+                    note_idle_core(cpu);
                     let idle = cputime::idle_enter();
                     // SAFETY: IRQs are masked and the final wake check passed;
                     // a polling plan waits on this CPU's idle word, which a
@@ -9598,6 +9610,9 @@ pub fn run_until_empty() {
                 // Unreliable-tick (InitialCount) bounded-spin or the
                 // IF=0 (no user-task-SMP) spin — both handled by `idle_wait`,
                 // which doesn't HLT-through-an-IPI, so the race doesn't apply.
+                // The wait itself is entered unconditionally, so the hint is
+                // raised here, as above.
+                note_idle_core(cpu);
                 idle_wait(next_deadline);
                 // Instrument: count this fallback idle as a halt too, so a
                 // wake→dispatch spanning it can't be misclassified non-halted.
@@ -11009,12 +11024,14 @@ pub fn run_forever() -> ! {
             continue;
         }
         schedstat::note_goidle();
-        note_idle_core(cpu);
         if race_free_halt {
             let idle_t0 = narf_time::now_cycles();
             let entered = if next_deadline.is_some_and(|deadline| idle_t0 >= deadline) {
                 false
             } else {
+                // As in `run_until_empty`: the hint is raised only once the
+                // CPU is past the deadline check and about to enter the wait.
+                note_idle_core(cpu);
                 let idle = cputime::idle_enter();
                 // SAFETY: IRQs are masked and the final wake check passed;
                 // see run_until_empty for the polling wake word.
@@ -11045,7 +11062,9 @@ pub fn run_forever() -> ! {
             // keeps the pre-existing behaviour. Fold it into idle
             // accounting too: with IRQs enabled it is a real HLT, and
             // masked it degrades to a single spin hint whose folded
-            // delta is negligible.
+            // delta is negligible. The wait is entered unconditionally,
+            // so the hint is raised here, as above.
+            note_idle_core(cpu);
             let idle = cputime::idle_enter();
             narf_arch::halt_until_irq();
             cputime::idle_exit(idle);

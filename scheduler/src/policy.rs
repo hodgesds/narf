@@ -973,7 +973,14 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     if smt {
         for load in loads.iter().filter(|l| l.cpu.0 < u64::BITS) {
             present |= 1u64 << load.cpu.0;
-            if load.idle && load.nr_queued == 0 {
+            // `load.idle` is only CPU_HALTED: a halted CPU with a task staged
+            // in its wake inbox / wake list (nr_queued == 0, not in READY)
+            // is not an idle core. Use the same test every other placement
+            // path uses (`cpu_available_idle`): halted, schedulable, and
+            // with no wake on its way to it.
+            let available =
+                load.idle && load.nr_queued == 0 && crate::cpu_available_idle(load.cpu.0 as usize);
+            if available {
                 idle |= 1u64 << load.cpu.0;
             }
         }

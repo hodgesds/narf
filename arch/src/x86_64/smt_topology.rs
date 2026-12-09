@@ -7,7 +7,8 @@
 // - arch/x86/kernel/cpu/topology_amd.c (GPL-2.0)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.1-rc5/arch/x86/kernel/cpu/topology_amd.c
 //   Original authors: Thomas Gleixner
-// Related Linux source (v7.1-rc5): arch/x86/kernel/smpboot.c (match_smt).
+// Related Linux source (v7.1-rc5): arch/x86/kernel/smpboot.c (match_smt),
+// arch/x86/kernel/cpu/topology_common.c (parse_legacy).
 // Modified for NARF, 2026-12-09. The decoding of the SMT level of the
 // extended topology leaves, with the fix-up for a zero shift (topo_subleaf,
 // parse_topology_leaf), and of leaf 0x8000_001E (parse_8000_001e) is adapted
@@ -16,7 +17,9 @@
 // then 0x0B, each accepted only when subleaf 0 names a level with logical
 // processors: cpu_parse_topology_ext, topo_subleaf) is adapted from the same
 // files and lives here so the whole extended-topology decode is in this one
-// GPL-2.0-only file.
+// GPL-2.0-only file. So does the legacy fallback for a CPU with no usable
+// extended leaf (leaf 1's logical-processor count against leaf 4's core
+// count: parse_legacy).
 
 //! x86_64 physical-core identity: which CPUs are SMT siblings.
 //!
@@ -93,32 +96,119 @@ fn cpuid_max() -> u32 {
     unsafe { cpuid(0, 0).0 }
 }
 
-/// Identity of the physical core the executing CPU is a thread of. `None`
-/// when the CPU reports neither an extended topology leaf nor, on AMD family
-/// 17h and later and Hygon, leaf 0x8000_001E.
+/// The SMT width from an extended topology leaf, scanning every subleaf the
+/// way Linux `parse_topology_leaf` does: the SMT level is the subleaf whose
+/// type is 1, wherever it sits — not necessarily subleaf 0. Stops at the
+/// first subleaf with no processors or an invalid type, the same condition
+/// that ends Linux's scan (`topo_subleaf`). 0 when no subleaf describes the
+/// SMT level: Linux leaves the SMT domain unpopulated then, so each thread
+/// is its own core. Bounded: the highest level type is 7, so 16 subleaves
+/// can never be reached on a conforming leaf; the bound only stops a broken
+/// leaf from spinning the boot CPU.
+fn smt_shift_scan_with(read: impl Fn(u32) -> (u32, u32, u32)) -> u32 {
+    let mut subleaf = 0u32;
+    loop {
+        let (eax, ebx, ecx) = read(subleaf);
+        if ebx & 0xffff == 0 || (ecx >> 8) & 0xff == 0 {
+            return 0;
+        }
+        if (ecx >> 8) & 0xff == 1 {
+            return smt_shift_ext(eax, ebx, ecx);
+        }
+        subleaf += 1;
+        if subleaf == 16 {
+            return 0;
+        }
+    }
+}
+
+fn smt_shift_scan(leaf: u32) -> u32 {
+    smt_shift_scan_with(|subleaf| {
+        // SAFETY: the topology selector validated the leaf; the subleaf
+        // index is bounded by the validity check in the scan.
+        let (eax, ebx, ecx, _) = unsafe { cpuid(leaf, subleaf) };
+        (eax, ebx, ecx)
+    })
+}
+
+/// The SMT width from Linux `parse_legacy` (topology_common.c): leaf 1 EBX
+/// counts the logical processors in the package, leaf 4 EAX counts its
+/// cores, and the SMT width is the difference of their orders
+/// (`get_count_order`). `nproc` is leaf 1 EBX[23:16], `cores` is leaf 4
+/// EAX[31:26] + 1 (1 when leaf 4 is absent or names no cache). A bogus count
+/// that puts the package shift below the core shift yields 0, as Linux's
+/// `WARN_ON_ONCE` path does by leaving the shift unset.
+fn smt_shift_legacy(nproc: u32, cores: u32) -> u32 {
+    let nproc_shift = nproc.max(1).next_power_of_two().trailing_zeros();
+    let core_shift = cores.max(1).next_power_of_two().trailing_zeros();
+    nproc_shift.saturating_sub(core_shift)
+}
+
+/// The core identity from the legacy leaves, for an Intel/Centaur/Zhaoxin
+/// CPU with no usable extended topology leaf (Linux `parse_legacy`, reached
+/// from `parse_topology` when `cpu_parse_topology_ext` fails). Leaf 1 always
+/// answers on x86_64, so this always returns an identity.
+fn legacy_core_id() -> Option<u32> {
+    // SAFETY: leaf 1 always defined.
+    let (_, ebx, _, _) = unsafe { cpuid(1, 0) };
+    let nproc = (ebx >> 16) & 0xff;
+    let apic = ebx >> 24;
+    let cores = if cpuid_max() >= 4 {
+        // SAFETY: the maximum basic leaf just read is at least 4.
+        let (eax, _, _, _) = unsafe { cpuid(4, 0) };
+        if eax & 0x1f == 0 {
+            1
+        } else {
+            ((eax >> 26) & 0x3f) + 1
+        }
+    } else {
+        1
+    };
+    Some(apic >> smt_shift_legacy(nproc, cores))
+}
+
+/// Identity of the physical core the executing CPU is a thread of.
+///
+/// `None` when no usable identity source exists: no extended topology leaf,
+/// and on AMD/Hygon no leaf 0x8000_001E (family below 17h, or
+/// TopologyExtensions clear), and no legacy leaf 1/4 fallback (Via and
+/// unknown vendors). When a source exists but describes no SMT level — an
+/// extended leaf whose subleaves never name type 1, or a legacy count with
+/// one thread per core — the identity is the full APIC ID, so each thread is
+/// its own core; Linux leaves the SMT domain unpopulated in that case, so the
+/// grouping agrees.
 pub(super) fn core_id(ident: &ident::CpuId) -> Option<u32> {
     if let Some(leaf) = extended_topo_leaf() {
         // SAFETY: the topology selector validated the leaf and subleaf zero.
-        let (eax, ebx, ecx, apic) = unsafe { cpuid(leaf, 0) };
-        return Some(apic >> smt_shift_ext(eax, ebx, ecx));
+        let (_, _, _, apic) = unsafe { cpuid(leaf, 0) };
+        return Some(apic >> smt_shift_scan(leaf));
     }
-    if !matches!(ident.vendor, Vendor::Amd | Vendor::Hygon) || ident.family < 0x17 {
-        return None;
+    if matches!(ident.vendor, Vendor::Amd | Vendor::Hygon) {
+        if ident.family < 0x17 {
+            return None;
+        }
+        // SAFETY: the maximum extended leaf query is unconditional.
+        let (max, _, _, _) = unsafe { cpuid(0x8000_0000, 0) };
+        if max < 0x8000_001e {
+            return None;
+        }
+        // SAFETY: leaf 0x8000_0001 exists below the maximum just read.
+        let (_, _, ecx, _) = unsafe { cpuid(0x8000_0001, 0) };
+        // TopologyExtensions.
+        if ecx & (1 << 22) == 0 {
+            return None;
+        }
+        // SAFETY: TopologyExtensions is set and the leaf is within the maximum.
+        let (apic, ebx, _, _) = unsafe { cpuid(0x8000_001e, 0) };
+        return Some(apic >> smt_shift_amd(ebx));
     }
-    // SAFETY: the maximum extended leaf query is unconditional.
-    let (max, _, _, _) = unsafe { cpuid(0x8000_0000, 0) };
-    if max < 0x8000_001e {
-        return None;
+    if matches!(
+        ident.vendor,
+        Vendor::Intel | Vendor::Centaur | Vendor::Zhaoxin
+    ) {
+        return legacy_core_id();
     }
-    // SAFETY: leaf 0x8000_0001 exists below the maximum just read.
-    let (_, _, ecx, _) = unsafe { cpuid(0x8000_0001, 0) };
-    // TopologyExtensions.
-    if ecx & (1 << 22) == 0 {
-        return None;
-    }
-    // SAFETY: TopologyExtensions is set and the leaf is within the maximum.
-    let (apic, ebx, _, _) = unsafe { cpuid(0x8000_001e, 0) };
-    Some(apic >> smt_shift_amd(ebx))
+    None
 }
 
 fn smoke_cpu_core_identity() -> narf_kernel_test::TestResult {
@@ -139,6 +229,35 @@ fn smoke_cpu_core_identity() -> narf_kernel_test::TestResult {
     // A first subleaf that is not the SMT level describes no SMT domain.
     if smt_shift_ext(4, 16, 2 << 8) != 0 {
         return TestResult::Fail("core-level subleaf read as the SMT level");
+    }
+    // The SMT level is found wherever it sits, not only at subleaf 0: Linux
+    // `parse_topology_leaf` scans every subleaf. Here subleaf 0 names the
+    // core level and subleaf 1 the SMT level.
+    let scanned = smt_shift_scan_with(|subleaf| match subleaf {
+        0 => (4, 16, 2 << 8),
+        1 => (1, 2, 1 << 8),
+        _ => (0, 0, 0),
+    });
+    if scanned != 1 {
+        return TestResult::Fail("SMT level past subleaf 0 was not found");
+    }
+    // No subleaf names the SMT level: no SMT domain, shift 0.
+    let none = smt_shift_scan_with(|subleaf| match subleaf {
+        0 => (4, 16, 2 << 8),
+        _ => (0, 0, 0),
+    });
+    if none != 0 {
+        return TestResult::Fail("a leaf with no SMT level reported an SMT shift");
+    }
+    // Leaf 1's logical-processor count against leaf 4's core count (Linux
+    // `parse_legacy`): 8 threads over 4 cores is one SMT bit, 2 over 1 is
+    // one, 1 over 1 is none, and a bogus count below the core shift is none.
+    if smt_shift_legacy(8, 4) != 1
+        || smt_shift_legacy(2, 1) != 1
+        || smt_shift_legacy(1, 1) != 0
+        || smt_shift_legacy(2, 4) != 0
+    {
+        return TestResult::Fail("SMT shift from the legacy leaf 1 / leaf 4 counts");
     }
     // Leaf 8000_001E EBX[15:8]: threads per core, zero-based.
     if smt_shift_amd(1 << 8) != 1 || smt_shift_amd(0) != 0 || smt_shift_amd(0xff05) != 8 {

@@ -2672,3 +2672,109 @@ kernel_test_in!(
     "scheduler/topology",
     smoke_sched_lone_task_moves_to_best_ranked_idle_core
 );
+
+/// An active-balance push fires while its task never comes back through the
+/// poll-return boundary: the task was handed off directly and stays resident
+/// in this CPU's ready queue, or it is staged in this CPU's wake inbox. The
+/// executor's round handler (`run_pending_active_push`) moves the queued task
+/// to the idle core and drops a push whose task is not in the queue, never
+/// forcing it. A pending push also makes its task look runnable to
+/// voluntary-yield checks (`has_other_runnable_work_on`).
+fn smoke_scheduler_active_push_moves_queued_task_without_poll_return() -> TestResult {
+    if narf_lib::smp::ever_online_bitmap() != 1 {
+        return TestResult::Skip("requires exclusive ownership of fake CPU 1");
+    }
+    let me = narf_lib::percpu::current_cpu();
+    if me != 0 {
+        return TestResult::Skip("runs on the boot CPU");
+    }
+    reset_probes();
+    let stealing = crate::STEAL_ENABLED.load(Ordering::Acquire);
+    // An idle CPU 1 on a core of its own, as in the lone-task test.
+    narf_lib::smp::__test_fake_online(1);
+    crate::policy::__test_set_cpu_state(CpuId(1), CpuState::Idle);
+    crate::__test_set_cpu_halted(1, true);
+    crate::__test_clear_need_resched(1);
+    crate::enable_work_stealing();
+
+    // Record a push of `task` to CPU 1, as the tick does.
+    let arm = |task: u64| {
+        crate::ACTIVE_BALANCE[me]
+            .task
+            .store(task, Ordering::Relaxed);
+        crate::ACTIVE_BALANCE[me]
+            .push_cpu
+            .store(2, Ordering::Relaxed);
+    };
+    let pending = || crate::ACTIVE_BALANCE[me].push_cpu.load(Ordering::Relaxed) != 0;
+    let mut failure: Option<&'static str> = None;
+
+    // The task sits in this CPU's ready queue, as after a direct handoff.
+    // The arm-to-handler window runs with interrupts masked: the tick runs
+    // in hard-IRQ context and would clear a push naming a task that is not
+    // the current one before the handler sees it.
+    if let Some(mut task) = take_probe_here(0, 0, None) {
+        let id = task.id;
+        task.awake.cpu.store(me as u32, Ordering::Release);
+        crate::note_runnable_peer(me as u32, id.raw());
+        match crate::READY[me].lock().as_mut() {
+            Some(q) => q.push_back(task),
+            None => failure = Some("ready queue not initialised"),
+        }
+        if failure.is_none() {
+            let runnable = narf_lib::sync::without_interrupts(|| {
+                arm(id.raw());
+                let runnable = crate::has_other_runnable_work_on(me, id.raw());
+                crate::run_pending_active_push(me);
+                runnable
+            });
+            let here = crate::READY[me]
+                .lock()
+                .as_ref()
+                .is_some_and(|q| q.iter().any(|slot| slot.id == id));
+            if !runnable {
+                failure = Some("a pending push did not make its task look runnable");
+            } else if pending() || here || staged_enqueues(1) != 1 {
+                failure = Some("a push for a queued task was not carried out");
+            }
+        }
+    } else {
+        failure = Some("could not prepare the queued probe");
+    }
+
+    // The task is staged in this CPU's wake inbox, not in its ready queue:
+    // the push is dropped, never forced, and the staged task stays put.
+    if failure.is_none() {
+        if let Some(task) = take_probe_here(1, 0, None) {
+            let id = task.id;
+            narf_lib::sync::without_interrupts(|| {
+                crate::wake_list_push(me, task, TaskEnqueueReason::Migrated);
+                arm(id.raw());
+                crate::run_pending_active_push(me);
+            });
+            let here = crate::READY[me]
+                .lock()
+                .as_ref()
+                .is_some_and(|q| q.iter().any(|slot| slot.id == id));
+            if pending() || here || staged_enqueues(me) != 1 || staged_enqueues(1) != 1 {
+                failure = Some("a push for an inbox-staged task was forced or lost the task");
+            }
+        } else {
+            failure = Some("could not prepare the inbox-staged probe");
+        }
+    }
+
+    if !stealing {
+        crate::disable_work_stealing();
+    }
+    narf_lib::smp::mark_offline(1);
+    crate::__test_set_cpu_halted(1, false);
+    crate::policy::__test_set_cpu_state(CpuId(1), CpuState::Offline);
+    crate::__test_clear_need_resched(me);
+    reset_probes();
+    failure.map_or(TestResult::Pass, TestResult::Fail)
+}
+kernel_test_in!(
+    "scheduler/strand",
+    smoke_scheduler_active_push_moves_queued_task_without_poll_return
+);
