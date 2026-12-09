@@ -852,6 +852,30 @@ slots are peers), using the same store-before-wake ordering as the full scan.
 The exact-handoff path leaves the hint conservatively set until a later full
 scan. Neither can erase a later concurrent wake.
 
+A task that blocks picks its successor on its own stack whenever the executor's
+FIFO pick would have chosen the same slot, as Linux `__schedule` does
+(`pick_next_task` then `context_switch`, `kernel/sched/core.c`). The direct
+transfer therefore has three sources of a target: the exact wakee of a
+synchronous wake, the peer a `sched_yield` selects, and, for a block with
+neither, the head of `READY`. The last is taken only when the exception count
+is zero, the installed policy permits direct transfers, no reschedule request
+or scheduling-policy update is waiting for the executor, no exact or buddy wake
+is pending for the next pick, no queued slot carries a blocking-I/O wake (the
+per-CPU "has ever received one" gate alone does not close the path), the wake
+inbox is empty, and the head is runnable, direct-eligible and resident on this
+CPU; the blocking task must itself be direct-eligible, not realtime, and not
+runnable (a preempted or yielding task leaves its queue position to the
+executor). Any
+other block returns to the executor, which owns the full scan, the fold of
+cross-CPU wakes into `READY`, and the per-round maintenance. The 64-return
+bound on a direct batch is unchanged, so that maintenance still runs at the
+same bounded interval.
+
+Per-task hardware state that follows the running task is switched in one
+place on the direct path, `prepare_direct_arch_state`, which both the transfer
+to a target and the return to the root go through; the executor's resume path
+is `poll_to_yield`. State added per task belongs in both.
+
 Policy replacement is a first-class rolling operation ordered by an atomic
 generation ticket. `on_install` runs once before publication;
 `on_cpu_attach(cpu)` runs before that CPU can enter the new policy. Replacement
@@ -1525,6 +1549,10 @@ existing `userspace` LINUX-GAP); RT mutex inheritance is a separate contract.
 - `donate_to` does not bypass capability checks; caller must hold a
   `Cap<Task, Invoke>` (Stage 3).
 - The executor never holds a lock across a poll boundary.
+- A direct transfer never selects a task the executor's next pick on that CPU
+  could rank differently: every target is claimed under its home queue lock
+  while the CPU's exception count is zero, and a block without an exact wakee
+  takes only the `READY` head.
 - A task that parks with hardware IRQs masked cannot use direct handoff. The
   receiving executor runs with IRQs enabled, while the saved exception
   continuation resumes masked until its architecture epilogue restores the

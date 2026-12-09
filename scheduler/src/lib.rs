@@ -1805,6 +1805,54 @@ pub(crate) fn claim_direct_yield_target(cpu: usize, current: u64) -> Option<Dire
     claim_direct_handoff_slot(cpu, slot)
 }
 
+/// Claim the slot the executor would dispatch next, for a task that blocks on
+/// `cpu` without an exact wakee: pick the next task and switch to it from the
+/// blocking task's own stack (Linux `__schedule` -> `pick_next_task` ->
+/// `context_switch`, `kernel/sched/core.c`).
+///
+/// Only the case the FIFO pick in [`policy::pick_next_slot`] covers is taken
+/// here, so the choice is the one the executor round would have made: the
+/// CPU's shape is uniform, no reschedule or scheduling-policy update is
+/// waiting for the executor, no exact or buddy wake is pending for the pick,
+/// no wake waits to be folded into `READY`, no queued slot carries a
+/// blocking-I/O wake, and the head of `READY` is runnable. Anything else
+/// returns `None` and the block goes through the executor, which owns the
+/// full scan.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn claim_direct_block_target(cpu: usize, current: u64) -> Option<DirectHandoffTarget> {
+    if cpu >= READY.len()
+        || current == TaskId::NONE.raw()
+        || !class_fifo_uniform(cpu)
+        || need_resched_pending(cpu)
+        || user_policy::request_pending(cpu)
+        || URGENT_WAKE[cpu].task.load(Ordering::Acquire) != 0
+        || WAKE_NEXT[cpu].load(Ordering::Acquire) != 0
+        || wake_list_pending(cpu)
+        || !policy::direct_handoff_allowed(CpuId(cpu as u32))
+    {
+        return None;
+    }
+    let ready = READY[cpu].lock();
+    let queue = ready.as_ref()?;
+    let slot = queue.front()?;
+    if slot.awake.task == current || !slot.awake.executor_runnable() {
+        return None;
+    }
+    // The executor offers a queued blocking-I/O wakee to the policy before
+    // its FIFO pick and accounts for the choice. `blocking::possible` only
+    // says that this CPU has received such a wake at some time, which is true
+    // of every CPU that has served a socket, so it cannot decide this: look
+    // for a wakee that is queued now.
+    if blocking::possible(cpu)
+        && queue
+            .iter()
+            .any(|slot| slot.awake.blocking_wake.load(Ordering::Acquire))
+    {
+        return None;
+    }
+    claim_direct_handoff_slot(cpu, slot)
+}
+
 /// Claim one exact urgent wakee for direct execution on `cpu`.
 ///
 /// The target must already reside on `cpu` and remains in that queue under an
