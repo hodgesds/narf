@@ -1696,7 +1696,7 @@ call returns (`rm -r`, `find -delete`) sees every remaining name once.
 
 | Filesystem | Position | Linux |
 | --- | --- | --- |
-| btrfs | `DIR_INDEX` key offset; `next` = index + 1; `INT_MAX` (`LLONG_MAX` past it) after the last | `btrfs_real_readdir` |
+| btrfs | `DIR_INDEX` key offset; `next` = index + 1; `INT_MAX` (`LLONG_MAX` past it) after the last; a new name's index comes from a per-directory count that only grows while mounted, so a removed index is not reissued | `btrfs_real_readdir`, `btrfs_set_inode_index` |
 | tmpfs / ramfs (MemFs) | per-name offset in `3..S32_MAX`, given at link time cyclically, newest first; `S32_MAX` is the end; a rename to a new name takes a new offset, over a name that name's, an exchange keeps both | `simple_offset`, `offset_readdir` |
 | ext2 / ext3 / ext4 | byte offset of the record; a stale offset resumes at the next record boundary of its block | `ext2_readdir`, `ext4_readdir` (linear) |
 | FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
@@ -1713,8 +1713,9 @@ The NARF-native `listdir` keeps an ordinal cursor (`enumerate_async`).
 Known differences: ext4 HTREE directories are read linearly by byte offset,
 not in hash order with hash cookies (`ext4_dx_readdir`), so an entry a leaf
 split moves while a listing is in progress can be skipped or repeated;
-btrfs computes a directory's next index from the tree (one past the
-highest), not from a monotonic in-memory `index_cnt`; directories with the
+btrfs does not snapshot the directory's last index at open
+(`btrfs_opendir`'s `last_index`), so a name renamed within a directory
+during a listing can be listed again under its new index; directories with the
 ordinal default (overlayfs merged directories, FUSE, 9p, sysfs, devpts,
 cgroupfs) shift positions when an entry before the reader's is removed.
 

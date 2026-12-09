@@ -106,6 +106,18 @@ entry's `next` is its index + 1, and the last entry's is `INT_MAX`
 (`LLONG_MAX` once indexes reach `INT_MAX`). An unlink removes only its own
 index, so positions survive any change between two reads.
 
+A new name's `DIR_INDEX` is taken from the directory's count in `VolCore`,
+keyed by fs tree id and directory inode — Linux's in-memory
+`btrfs_inode::index_cnt` (`btrfs_set_inode_index`). The first name a mount
+adds to a directory seeds the count one past the highest index in the tree
+(2 for an empty directory, `btrfs_set_inode_index_count`); after that it
+only grows, so removing the newest name does not give its index, and the
+position a paused reader holds, to the next name created. The count is
+dropped with the directory (rmdir, a rename over it, orphan eviction) and
+with its tree (subvolume deletion). Unlike Linux, an open directory does not
+snapshot its last index (`btrfs_opendir`'s `last_index`), so a listing can
+return a name that was renamed within the directory after it began.
+
 No read-side operation takes the operation mutex: `read`, `lookup_async`,
 `lookup_dir_async`, `stat_async`, `statx_async`, `enumerate_async`,
 `readdir_async` and the xattr

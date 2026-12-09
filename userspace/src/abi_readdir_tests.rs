@@ -431,3 +431,35 @@ kernel_test_in!(
     "syscall_abi/readdir-seekdir",
     smoke_abi_readdir_seekdir_across_unlinks_fat
 );
+
+/// `btrfs_set_inode_index`: a directory's next `DIR_INDEX` only grows while
+/// the filesystem is mounted. Removing the newest name and creating two
+/// more gives them indices past the removed one, not the removed one's: the
+/// position after `f0001` (its `d_off`, index + 1) is where `f0002` was, and
+/// the first new name lands one past it.
+fn smoke_abi_readdir_btrfs_index_not_reused() -> TestResult {
+    with_setup(|| {
+        in_fresh_dir("/abi-rd-btrfs-index", btrfs()?, |dir| {
+            populate(dir, 3)?;
+            if unlinkat(dir, "f0002", 0) != Some(0) {
+                return Err("unlinking the newest name failed");
+            }
+            for name in ["n0", "n1"] {
+                close(openat(dir, name, O_WRONLY | O_CREAT, 0o644)?);
+            }
+            let listed = read_rest(dir, 4096)?;
+            let d_off = |name: &str| listed.iter().find(|e| e.3 == name).map(|e| e.1);
+            let (Some(before), Some(first)) = (d_off("f0001"), d_off("n0")) else {
+                return Err("the directory did not list f0001 and n0");
+            };
+            if first != before + 2 {
+                return Err("a new name was given the DIR_INDEX of a removed one");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/readdir-btrfs-index",
+    smoke_abi_readdir_btrfs_index_not_reused
+);

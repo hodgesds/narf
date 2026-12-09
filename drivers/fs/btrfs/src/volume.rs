@@ -999,6 +999,29 @@ impl<B: BlockDevice> VolCore<B> {
             .values
             .retain(|&(t, _), _| t != tree);
         self.orphans.lock().retain(|&(t, _)| t != tree);
+        self.dir_index_cnt.lock().retain(|&(t, _), _| t != tree);
+    }
+
+    /// `btrfs_set_inode_index`: take directory `dir` of fs tree `tree`'s
+    /// next `DIR_INDEX`, seeding the count with `first` — one past the
+    /// directory's last index on disk — if this mount has not added a name
+    /// to it yet. A count another operation seeded meanwhile wins.
+    pub(crate) fn take_dir_index(&self, tree: u64, dir: u64, first: Option<u64>) -> Option<u64> {
+        let mut counts = self.dir_index_cnt.lock();
+        let count = match counts.entry((tree, dir)) {
+            alloc::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(entry) => entry.insert(first?),
+        };
+        let index = *count;
+        *count = index.checked_add(1)?;
+        Some(index)
+    }
+
+    /// The directory `dir` of fs tree `tree` was removed: its count goes
+    /// with its inode (`btrfs_evict_inode`). Inode numbers are issued
+    /// max+1, so a later directory can be given the same one.
+    pub(crate) fn forget_dir_index(&self, tree: u64, dir: u64) {
+        self.dir_index_cnt.lock().remove(&(tree, dir));
     }
 
     /// The live [`MmapAnchor`] of inode `ino` in fs tree `tree`, created on
@@ -1059,6 +1082,7 @@ impl<B: BlockDevice> VolCore<B> {
     pub(crate) fn forget_orphan(&self, tree: u64, ino: u64) {
         self.orphans.lock().remove(&(tree, ino));
         self.evicting.lock().remove(&(tree, ino));
+        self.forget_dir_index(tree, ino);
     }
 
     /// The transaction accumulating operations that have not committed yet.
@@ -1342,6 +1366,14 @@ pub struct VolCore<B: BlockDevice> {
     /// Unlinked inode items are persisted with Linux ORPHAN_ITEM records.
     /// Cleanup waits for every lookup/mapping anchor, then runs under op_lock.
     orphans: IrqSafeSpinLock<BTreeSet<(u64, u64)>>,
+    /// The next `DIR_INDEX` of each directory a name was added to since the
+    /// mount, by `(fs tree id, directory inode)` — Linux's in-memory
+    /// `btrfs_inode::index_cnt`. Seeded from the directory's last index the
+    /// first time (`btrfs_set_inode_index_count`) and only ever incremented
+    /// (`btrfs_set_inode_index`), so the index of a removed name is never
+    /// handed to a later one while the filesystem is mounted: a reader
+    /// paused at a directory position is not given a different entry there.
+    dir_index_cnt: IrqSafeSpinLock<BTreeMap<(u64, u64), u64>>,
     /// Source device passed first at mount. Retained for compatibility with
     /// single-device callers and tests; logical I/O routes through `devices`.
     pub device: Arc<B>,
@@ -3439,6 +3471,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
             })),
             reaper_on: core::sync::atomic::AtomicBool::new(cfg!(not(feature = "kernel-test"))),
             orphans: IrqSafeSpinLock::new(BTreeSet::new()),
+            dir_index_cnt: IrqSafeSpinLock::new(BTreeMap::new()),
             device: source_device,
             magic: superblock.magic,
             nodesize: superblock.nodesize,
