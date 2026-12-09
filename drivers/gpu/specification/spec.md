@@ -12446,7 +12446,10 @@ logged. The Navi31 interrupt path will count the same context
 (`amdgpu_navi31_thermal::Status::throttling`) once the platform run loop
 lands and drives `Monitor::handle`: today no production caller of it
 exists and the counter stays zero, so this is wired code awaiting its
-activator, not live counting.
+activator, not live counting. Throttler start/stop transitions are not logged
+on Navi31: Linux logs nothing on throttle interrupts for Navi22/31/48 and
+never logs a stop anywhere, so the gap stands as Linux parity — no transition
+logging and no periodic diffing.
 NARF has no userspace poweroff helper or write-back, so `orderly_poweroff(true)`
 reduces to its forced fallback, `narf_power::system::power_off()`.
 `amdgpu_navi22_thermal::status()` (also in platform `Diagnostics::thermal`)
