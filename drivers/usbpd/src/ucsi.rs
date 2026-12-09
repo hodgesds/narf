@@ -240,11 +240,11 @@ async fn publish(connector: &Connector) {
             // registries at creation, so UCSI ports appear in
             // /sys/class/typec with live firmware state.
             //
-            // Deliberately no mux binding here (#1213): firmware owns PD
-            // policy and the mux on ACPI laptops, and Linux UCSI never
-            // touches a mux (zero `mux` matches in
-            // `drivers/usb/typec/ucsi/ucsi.c`). Only the TCPC path binds,
-            // via `typec_class::bind_mux`.
+            // Deliberately no board-mux binding here (#1213): firmware owns
+            // PD policy on ACPI laptops. Only the TCPC path binds a board
+            // mux, via `typec_class::bind_mux`; the firmware-node described
+            // switch / mux (`typec_mux` class, e.g. the Intel PMC mux) is
+            // driven as Linux UCSI drives it (`ucsi_mux`).
             narf_drivers_extcon::class::register(typec.clone());
             narf_drivers_extcon::typec_class::typec_register(typec.clone());
         }
@@ -272,7 +272,9 @@ async fn publish(connector: &Connector) {
             audio: connector.partner_type == 6,
             displayport: connector.active_mode.is_some_and(|m| m.svid == 0xff01),
         });
+        crate::ucsi_mux::ucsi_mux_before_role(&typec, previous.as_ref(), connector).await;
         crate::usb_role::ucsi_connector_changed(&typec, previous.as_ref(), connector).await;
+        crate::ucsi_mux::ucsi_mux_after_role(&typec, previous.as_ref(), connector).await;
         crate::typec_devices::ucsi_sync_class(&typec, connector);
         let observers = OBSERVERS.lock().clone();
         for observer in observers {
@@ -627,6 +629,10 @@ fn optional<T>(r: Result<T, Error>) -> Result<Option<T>, Error> {
 #[cfg(feature = "kernel-test")]
 #[path = "ucsi_usb_role_tests.rs"]
 mod usb_role_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "ucsi_mux_tests.rs"]
+mod mux_tests;
 
 #[cfg(feature = "kernel-test")]
 mod tests {

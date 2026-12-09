@@ -110,12 +110,24 @@ exists to avoid competing with firmware for the same controller.
   (`publish`) and the TCPM task (`sync_typec_connector`) await the switch,
   whose provider may sleep; the `typec-usb-role-class` initcall installs
   the executor's `spawn` as the role-switch class's work spawner.
+- Type-C switches and muxes (`ucsi_mux`): a UCSI connector drives the
+  orientation switch and mode mux its firmware node references in
+  `ucsi.c`'s order — at registration with a partner, orientation then USB
+  role; on connect, the partner's mode (`TYPEC_STATE_USB` with USB data,
+  the audio / debug accessory modes) then the role then the orientation; on
+  a partner-type change, mode then role; on disconnect, role none,
+  orientation none (UCSI 2.0+ only: 1.x reports none) and the safe state.
+  Alternate-mode mux states are not sent from UCSI: that needs the partner's
+  alternate modes and Linux's Type-C altmode bus with UCSI's DP / TBT VDM
+  emulation, which NARF does not have. The switch and mux calls are awaited
+  like the role switch: the provider may sleep (the Intel PMC mux waits for
+  the PMC IPC).
 - `fwnode_acpi::install` serves ACPI firmware nodes to
   `narf_drivers_extcon::fwnode`: `_DSD` device properties, child `Device`
   objects, references to devices, `_STA` availability; `_DSD` data subnodes
   (and so ACPI graphs) are not parsed. The `typec-usb-role-class` initcall
-  installs it and creates `/sys/class/typec` and `/sys/class/usb_role` ahead
-  of the port drivers.
+  installs it and creates `/sys/class/typec`, `/sys/class/usb_role` and
+  `/sys/class/typec_mux` ahead of the port drivers.
 - Type-C class devices (`typec_devices`): a UCSI connector registers its
   port with the `TypecCapability` `ucsi_register_port` builds from
   GET_CAPABILITY and GET_CONNECTOR_CAPABILITY, then follows each published

@@ -47,6 +47,7 @@ pub mod tps65987;
 pub mod typec_devices;
 pub mod ucsi;
 mod ucsi_acpi;
+mod ucsi_mux;
 pub mod usb_role;
 
 mod tests;
@@ -102,6 +103,7 @@ pub fn register_initcalls() {
         narf_drivers_extcon::class::class_init();
         narf_drivers_extcon::typec_class::typec_init();
         narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
+        narf_drivers_extcon::typec_mux::sysfs::typec_mux_class_init();
         InitResult::Ok
     });
     narf_init::register(Stage::Late, "usbpd-ucsi-acpi", ucsi_acpi::probe);
