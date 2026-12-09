@@ -228,6 +228,9 @@ pub struct ProcTaskInfo {
     pub text_pages: u64,
     /// Linux statm data: data_vm + stack_vm, independent of the VMA query.
     pub data_stack_bytes: u64,
+    /// `AddressSpace::identity` of the task's mm (0: none), for the KSM
+    /// files. Filled for the statm query.
+    pub mm_identity: u64,
     /// Linux `mm->locked_vm` — the status `VmLck:` line. stress-ng's mlock
     /// stressor parses it after every mlock (`stress_mlock_pages`), and
     /// real allocators read it to verify a lock took effect.
@@ -2287,6 +2290,9 @@ impl ProcPidDir {
             "smaps" => PidField::Smaps,
             "smaps_rollup" => PidField::SmapsRollup,
             "comm" => PidField::Comm,
+            "ksm_merging_pages" | "ksm_stat" if self.thread.is_some() => {
+                return Err(FsError::NotFound);
+            }
             _ => {
                 let file = pid_ext::lookup_pid_ext(self.pid, name).ok_or(FsError::NotFound)?;
                 return try_proc_file_node(file);
@@ -2453,6 +2459,14 @@ impl DirOps for ProcPidDir {
                     file_type: FileType::File,
                 },
                 DirEntry {
+                    name: "ksm_merging_pages".into(),
+                    file_type: FileType::File,
+                },
+                DirEntry {
+                    name: "ksm_stat".into(),
+                    file_type: FileType::File,
+                },
+                DirEntry {
                     name: "personality".into(),
                     file_type: FileType::File,
                 },
@@ -2512,7 +2526,9 @@ impl DirOps for ProcPidDir {
                     file_type: FileType::Dir,
                 },
             ]
-            .into_iter(),
+            .into_iter()
+            // `tgid_base_stuff` only: no KSM files under `task/<tid>/`.
+            .filter(move |e| self.thread.is_none() || !e.name.starts_with("ksm_")),
         )
     }
 }
@@ -5172,6 +5188,7 @@ fn sample_task_info() -> ProcTaskInfo {
         shared_resident_pages: 0,
         text_pages: 0,
         data_stack_bytes: 0,
+        mm_identity: 0,
         locked_bytes: 0,
         data_bytes: 0,
         stack_bytes: 0,
@@ -5578,6 +5595,7 @@ fn smoke_pid_stat_real_fields() -> TestResult {
         shared_resident_pages: 0,
         text_pages: 0,
         data_stack_bytes: 0,
+        mm_identity: 0,
         data_bytes: 0,
         stack_bytes: 0,
         ppid: 2,
@@ -5747,6 +5765,7 @@ fn sample_info() -> ProcTaskInfo {
         shared_resident_pages: 0,
         text_pages: 0,
         data_stack_bytes: 0,
+        mm_identity: 0,
         locked_bytes: 0,
         data_bytes: 0,
         stack_bytes: 0,

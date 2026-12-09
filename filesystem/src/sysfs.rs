@@ -71,6 +71,7 @@ mod edac;
 #[cfg(target_arch = "x86_64")]
 mod machinecheck;
 pub(crate) mod kernel_irq;
+mod ksm;
 mod ksysfs;
 mod module_kobj;
 mod pci_hooks;
@@ -3387,6 +3388,7 @@ pub fn populate_kernel_dir() {
     let mm = get_or_create_child(&kernel, "mm");
     populate_thp_dir(&mm);
     hugetlb::populate(&mm);
+    ksm::populate(&mm);
 }
 
 // ── /sys/kernel/mm/transparent_hugepage ─────────────────────────────

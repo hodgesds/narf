@@ -2857,6 +2857,17 @@ demotes (1 GiB) adds `demote_size` (`"2048kB\n"`) and write-only `demote`.
 the 2 MiB hstate, and `/proc/meminfo` carries `HugePages_*`, `Hugepagesize`
 and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
 
+`/sys/kernel/mm/ksm/` (`sysfs::ksm`, `mm/ksm.c` `ksm_attrs`) projects
+`narf_memory::ksm`: the counters (`pages_shared`, `pages_sharing`,
+`pages_unshared`, `pages_volatile`, `pages_scanned`, `pages_skipped`,
+`full_scans`, `ksm_zero_pages`, `stable_node_chains`, `stable_node_dups`,
+`general_profit`) and the tunables, validated as Linux does (`run` 0..=2,
+`max_page_sharing` >= 2 and `merge_across_nodes` refused with `EBUSY` while
+pages are shared, `advisor_mode` owning `pages_to_scan`). Writing 1 to `run`
+starts ksmd, a kernel task that scans `pages_to_scan` pages per
+`sleep_millisecs`; 2 unshares every KSM page. `/proc/<pid>/ksm_stat` and
+`ksm_merging_pages` (0400, tgid directories only) report the task's mm.
+
 On x86 with MCA, `/sys/devices/system/machinecheck/machinecheck<N>/` (one
 per online CPU, linked from `/sys/bus/machinecheck/devices/`) projects
 `narf_arch::x86_64::mce_core` (`sysfs::machinecheck`, `mce_device_create`):

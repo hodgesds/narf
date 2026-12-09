@@ -31,6 +31,8 @@ mod demand_wait;
 #[path = "device_revoke.rs"]
 mod device_revoke;
 pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageWaitHook};
+#[path = "ksm_vm.rs"]
+mod ksm_vm;
 #[path = "region_index.rs"]
 mod region_index;
 #[path = "remote_access.rs"]
@@ -43,6 +45,7 @@ pub use device_revoke::{
     DeviceAliasCensus, DeviceFrameRefault, DeviceFrameRevocation, DeviceRefaultError,
     DeviceRefaultFuture, DeviceRefaultWait, MAX_DEVICE_REVOCATIONS,
 };
+pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
 pub use shared_relocation::with_revoked_shared_frames;
@@ -675,6 +678,12 @@ impl RegionPerms {
     /// The invariant is `EXTERNAL_REFS => SHARED`. Bit 21 is preserved by VMA
     /// splits, mprotect, mremap, and fork with the other internal flags.
     pub const EXTERNAL_REFS: RegionPerms = RegionPerms(1 << 21);
+
+    /// Linux `VM_MERGEABLE`: `madvise(MADV_MERGEABLE)` or
+    /// `PR_SET_MEMORY_MERGE` let ksmd merge this region's identical
+    /// anonymous pages (`crate::ksm`). Bit 22 is preserved by VMA splits,
+    /// mprotect, mremap, and fork like the other internal flags.
+    pub const MERGEABLE: RegionPerms = RegionPerms(1 << 22);
 
     // Bits 24..=26 hold the requested `MemoryType` (see `crate::memtype`,
     // `RegionPerms::memory_type` / `with_memory_type`). Zero is write-back,
@@ -4846,6 +4855,8 @@ impl AddressSpace {
         if region.perms.contains(RegionPerms::LOCK_ONFAULT) {
             region.perms.0 |= RegionPerms::LOCKED.0;
         }
+        // `ksm_vma_flags`: a PR_SET_MEMORY_MERGE process's new VMAs.
+        region.perms = crate::ksm::vma_flags(self, region.perms);
         if region.perms.contains(RegionPerms::EXTERNAL_REFS)
             && !region.perms.contains(RegionPerms::SHARED)
         {

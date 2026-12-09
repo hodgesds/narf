@@ -543,6 +543,25 @@ pub fn unreserve_pages(size: HugeSize, delta: usize);
 pub fn demote(size: HugeSize, count: u64, nid: Option<usize>) -> Result<u64, HugeTlbError>;
 pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempolicy
 
+// `ksm` module: kernel samepage merging (`mm/ksm.c`). A merged page is a
+// COW-shared frame write-protected in every mapping, plus one reference
+// held by the stable tree, so a write always splits it.
+/// `ksm_madvise`: set or clear `RegionPerms::MERGEABLE` (`VM_MERGEABLE`)
+/// on the compatible regions of the range; clearing unshares their KSM
+/// pages (`break_ksm`). Holes are the caller's `-ENOMEM`.
+pub fn madvise(aspace: &Arc<AddressSpace>, base: u64, len: u64, mergeable: bool)
+    -> Result<(), KsmError>;
+pub fn set_merge_any(aspace: &Arc<AddressSpace>, on: bool) -> Result<(), KsmError>; // PR_SET_MEMORY_MERGE
+pub fn merge_any(aspace: &AddressSpace) -> bool;                                    // PR_GET_MEMORY_MERGE
+pub fn fork(parent: &AddressSpace, child: &Arc<AddressSpace>);   // ksm_fork
+pub fn execve(old: &AddressSpace, new: &Arc<AddressSpace>);      // ksm_execve
+/// `run_store` (Ok(true): wake ksmd); 2 unshares everything.
+pub fn set_run(flags: u32) -> Result<bool, KsmError>;
+/// One ksmd wake: `ksm_do_scan(pages_to_scan)`, with the scan-time advisor.
+pub fn ksmd_scan(now_ns: &dyn Fn() -> u64);
+pub fn stats() -> KsmStats;            // /sys/kernel/mm/ksm counters
+pub fn mm_stat(identity: u64) -> MmStat; // /proc/<pid>/ksm_stat
+
 // `edac` module: the EDAC memory-controller core (`drivers/edac/edac_mc.c`).
 /// `edac_mc_alloc` + `edac_mc_add_mc`: one DIMM slot per layer position
 /// (labelled `mc#<N><layer>#<pos>...`), `desc.dimms` fill the populated

@@ -518,6 +518,32 @@ pub(crate) fn sys_prctl(ctx: &mut dyn TrapContext) {
             }
             ctx.set_return(SyscallReturn::ok(task_mdwe(current_task_id())));
         }
+        67 /* PR_SET_MEMORY_MERGE */ => {
+            // `kernel/sys.c`: `if (arg3 || arg4 || arg5) return -EINVAL;`,
+            // then `ksm_enable_merge_any` / `ksm_disable_merge_any`.
+            if arg_b != 0 || args.arg3 != 0 || args.arg4 != 0 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            let Some(aspace) = current_address_space() else {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            };
+            match narf_memory::ksm::set_merge_any(&aspace, arg_a != 0) {
+                Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
+                Err(narf_memory::ksm::KsmError::NoMemory) => ctx.set_return(errno_ret(ENOMEM)),
+                Err(_) => ctx.set_return(errno_ret(EINVAL)),
+            }
+        }
+        68 /* PR_GET_MEMORY_MERGE */ => {
+            // `!!mm_flags_test(MMF_VM_MERGE_ANY, me->mm)`.
+            if arg_a != 0 || arg_b != 0 || args.arg3 != 0 || args.arg4 != 0 {
+                ctx.set_return(errno_ret(EINVAL));
+                return;
+            }
+            let on = current_address_space().is_some_and(|a| narf_memory::ksm::merge_any(&a));
+            ctx.set_return(SyscallReturn::ok(u64::from(on)));
+        }
         PR_FUTEX_HASH => {
             // `kernel/sys.c`: `prctl_get_futex_hash` returns the number
             // of slots in the process's private futex hash, or 0 when

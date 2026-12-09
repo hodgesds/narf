@@ -250,8 +250,22 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 }
             }
         }
+        // `ksm_madvise` on every mapped VMA of the range; a hole still
+        // reports -ENOMEM after them, as for the hints below.
+        MADV_MERGEABLE | MADV_UNMERGEABLE => {
+            match narf_memory::ksm::madvise(&as_ref, base.as_u64(), len, advice == MADV_MERGEABLE)
+            {
+                Ok(()) if as_ref.range_fully_mapped(base, len) => {
+                    ctx.set_return(SyscallReturn::ok(0))
+                }
+                Ok(()) | Err(narf_memory::ksm::KsmError::NoMemory) => {
+                    ctx.set_return(errno_ret(ENOMEM))
+                }
+                Err(_) => ctx.set_return(errno_ret(EINVAL)),
+            }
+        }
         // The remaining values are performance hints only. NARF has no
-        // KSM, THP promotion, or active LRU aging policy to tune yet, so a
+        // THP promotion or active LRU aging policy to tune yet, so a
         // successful no-op preserves their contract.
         //
         // `madvise_walk_vmas` runs for hints too, and reports a hole as

@@ -48,6 +48,7 @@ mod ioremap_cache;
 #[cfg(feature = "kasan")]
 pub mod kasan;
 pub mod kaslr;
+pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
@@ -86,6 +87,7 @@ mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
 mod hugetlb_tests;
+mod ksm_tests;
 mod memtype_tests;
 mod mmu_notifier_tests;
 mod pageattr_tests;
