@@ -2529,8 +2529,16 @@ submission-queue limits (`hw_sector_size`, `physical_block_size`,
 writable knobs `max_sectors_kb`, `discard_max_bytes`, `read_ahead_kb`,
 `nr_requests`, `write_cache`, `rotational`, `add_random`, `iostats`,
 `stable_writes`, `nomerges`, `rq_affinity` and `io_poll`, validated as Linux
-validates them and kept per registration; knobs without a NARF consumer are
-reported only. Disks also expose `inflight`, `alignment_offset`,
+validates them. They read and write the disk's `narf_block::QueueKnobs`
+(block §3.8), shared with its partitions, and take effect there: request
+and discard splitting, write-through, tag depth, merging, iostats,
+add_random and rotational (which btrfs turns into `ssd`). `read_ahead_kb`
+sizes the on-demand read-ahead of files on the disk: a description's
+`file_ra_state` (`userspace/src/fd/readahead.rs`, `page_cache_sync_ra` /
+`page_cache_async_ra`) takes `ra_pages` from it on first use, and
+`posix_fadvise` NORMAL / RANDOM / SEQUENTIAL / WILLNEED and `readahead(2)`
+act on that state as `generic_fadvise` does. `stable_writes`,
+`rq_affinity` and `io_poll` are reported only. Disks also expose `inflight`, `alignment_offset`,
 `discard_alignment`, `capability`, `range`, `ext_range`, `hidden`, `diskseq`
 (the registry `DiskId`), `events`, `events_async` and `events_poll_msecs`;
 partitions expose `start`, `inflight` and their own `alignment_offset` /
