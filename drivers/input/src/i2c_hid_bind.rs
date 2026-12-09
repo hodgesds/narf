@@ -710,6 +710,52 @@ fn bind_one(path: &str) -> bool {
         );
     }
 
+    // i2c_acpi_register_device: the I2C client of the ACPI device, named
+    // after it by the ACPI scan and bound to it. Linux creates no client
+    // for a namespace device the scan did not enumerate, so nothing binds.
+    // LINUX-GAP: Linux registers a client for every ACPI I2C device when
+    // the adapter appears (i2c_acpi_register_devices); NARF registers the
+    // ones i2c-hid binds, here.
+    let Some(client_name) = crate::i2c_hid_transport::acpi_device_name(path) else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  i2c-hid-bind: {}: no ACPI device from the namespace scan, skipping",
+            path
+        );
+        return false;
+    };
+    let client = match narf_drivers_i2c::client::find_client(&bus, addr) {
+        Some(c) if c.acpi_handle() == Some(path) => c,
+        Some(_) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  i2c-hid-bind: {}: address {:#04x} already has a client, skipping",
+                path,
+                addr
+            );
+            return false;
+        }
+        None => match narf_drivers_i2c::client::new_acpi_client_device(
+            &bus,
+            addr,
+            client_name.clone(),
+            path.to_string(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  i2c-hid-bind: {}: no I2C client at {:#04x} ({:?}), skipping",
+                    path,
+                    addr,
+                    e
+                );
+                return false;
+            }
+        },
+    };
+    client.mark_bound();
+
     let device_path = path.to_string();
     let driver = I2cHidDriver::new(bus, addr, hid_desc_register);
     // Identity context for the evdev nodes the pump registers: the
@@ -718,7 +764,9 @@ fn bind_one(path: &str) -> bool {
     // reads the HID descriptor.
     let acpi_hid = narf_aml::device_hid(path).unwrap_or_else(|| String::from("PNP0C50"));
     let identity = I2cHidIdentity {
-        client_name: crate::i2c_hid_transport::acpi_device_name(path, &acpi_hid),
+        client_path: narf_drivers_i2c::i2c_dev::client_sysfs_path(&client).unwrap_or_default(),
+        client,
+        client_name,
         acpi_hid,
         phys: {
             let leaf = path
@@ -751,6 +799,11 @@ struct I2cHidIdentity {
     /// The ACPI device name the I2C client takes (`SYNA8018:00`), which
     /// names the HID device (`HID_NAME`, `HID_PHYS`).
     client_name: String,
+    /// The I2C client's sysfs directory, the HID device's parent (empty
+    /// while its adapter is not in sysfs).
+    client_path: String,
+    /// The I2C client the driver is bound to.
+    client: Arc<narf_drivers_i2c::client::I2cClient>,
     phys: String,
 }
 
@@ -991,6 +1044,7 @@ async fn pump_task(
     // removed when it exits, mirroring the GPIO pin-wake
     // bookkeeping below.
     register_led_pump_wake(wake);
+    let client = identity.client.clone();
     pump_task_inner(
         path.clone(),
         identity,
@@ -1005,6 +1059,8 @@ async fn pump_task(
     if let Some(pin) = gpio_pin {
         remove_pin_wake(pin, wake);
     }
+    // device_release_driver: the client stays, unbound.
+    client.mark_unbound();
     BOUND_PATHS.lock().retain(|p| *p != path);
 }
 
@@ -1103,6 +1159,7 @@ async fn pump_task_inner(
     let hid = HidRegistration(narf_input::hid_device::register(
         crate::i2c_hid_transport::hid_info(
             &identity.client_name,
+            &identity.client_path,
             &hid_desc,
             report_desc_blob.clone(),
         ),

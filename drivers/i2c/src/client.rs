@@ -18,11 +18,18 @@
 //! probe them. A client stays registered whether or not a driver binds
 //! it, as in Linux.
 //!
+//! A client enumerated from ACPI ([`new_acpi_client_device`]) carries its
+//! ACPI companion: it is named `i2c-<ACPI device name>` and bound to the
+//! ACPI device object (`firmware_node` / `physical_node`).
+//!
 //! Ref: drivers/i2c/i2c-core-base.c (`i2c_new_client_device`,
 //! `i2c_new_scanned_device`, `i2c_default_probe`,
-//! `i2c_check_addr_busy`, `i2c_check_7bit_addr_validity_strict`).
+//! `i2c_check_addr_busy`, `i2c_check_7bit_addr_validity_strict`,
+//! `i2c_dev_set_name`), drivers/i2c/i2c-core-acpi.c
+//! (`i2c_acpi_get_info`, `i2c_acpi_register_device`).
 
 use alloc::borrow::Cow;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +52,9 @@ pub struct I2cClient {
     /// Instantiated through sysfs `new_device`, so `delete_device` may
     /// remove it (`adap->userspace_clients`).
     userspace: bool,
+    /// The ACPI namespace object the client was enumerated from
+    /// (`ACPI_COMPANION`).
+    acpi_handle: Option<String>,
 }
 
 impl I2cClient {
@@ -81,6 +91,11 @@ impl I2cClient {
     /// Whether userspace instantiated the client through `new_device`.
     pub fn is_userspace(&self) -> bool {
         self.userspace
+    }
+
+    /// The ACPI namespace object of the client's ACPI companion.
+    pub fn acpi_handle(&self) -> Option<&str> {
+        self.acpi_handle.as_deref()
     }
 }
 
@@ -128,7 +143,29 @@ pub fn new_client_device(
     addr: u8,
     kind: &'static str,
 ) -> Result<Arc<I2cClient>, I2cError> {
-    instantiate(bus, addr, Cow::Borrowed(kind), false)
+    instantiate(bus, addr, Cow::Borrowed(kind), false, None)
+}
+
+/// `i2c_acpi_register_device`'s `i2c_new_client_device`: a client
+/// enumerated from the ACPI device `handle`, whose device name is
+/// `acpi_name` (`acpi_set_modalias` makes it the client's `name`). Errors
+/// as [`new_client_device`].
+pub fn new_acpi_client_device(
+    bus: &Arc<dyn I2cBus>,
+    addr: u8,
+    acpi_name: String,
+    handle: String,
+) -> Result<Arc<I2cClient>, I2cError> {
+    instantiate(bus, addr, Cow::Owned(acpi_name), false, Some(handle))
+}
+
+/// The client at `addr` on `bus`, if one is registered.
+pub fn find_client(bus: &Arc<dyn I2cBus>, addr: u8) -> Option<Arc<I2cClient>> {
+    CLIENTS
+        .lock()
+        .iter()
+        .find(|c| c.addr == addr && same_adapter(&c.bus, bus))
+        .cloned()
 }
 
 /// `new_device_store`'s `i2c_new_client_device`: a client userspace
@@ -138,7 +175,7 @@ pub fn new_userspace_device(
     addr: u8,
     kind: alloc::string::String,
 ) -> Result<Arc<I2cClient>, I2cError> {
-    instantiate(bus, addr, Cow::Owned(kind), true)
+    instantiate(bus, addr, Cow::Owned(kind), true, None)
 }
 
 fn instantiate(
@@ -146,6 +183,7 @@ fn instantiate(
     addr: u8,
     kind: Cow<'static, str>,
     userspace: bool,
+    acpi_handle: Option<String>,
 ) -> Result<Arc<I2cClient>, I2cError> {
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
@@ -156,6 +194,7 @@ fn instantiate(
         kind,
         bound: AtomicBool::new(false),
         userspace,
+        acpi_handle,
     });
     {
         let mut g = CLIENTS.lock();

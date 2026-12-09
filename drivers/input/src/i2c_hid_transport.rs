@@ -120,20 +120,27 @@ pub fn bufsize_for(parsed: &narf_hid::ReportDescriptor) -> usize {
     bufsize
 }
 
-/// The name ACPI gives the device and the I2C core gives its client:
-/// `"<_HID>:<instance>"` (`acpi_device_set_name`, `"%s:%02x"`), the
-/// instance counting devices with the same `_HID` in namespace order.
-pub fn acpi_device_name(path: &str, acpi_hid: &str) -> String {
-    let instance = narf_aml::find_all_devices_by_hid(acpi_hid)
-        .iter()
-        .position(|n| n.path == path)
-        .unwrap_or(0);
-    format!("{acpi_hid}:{instance:02x}")
+/// The name the ACPI scan gave the device of `path`
+/// (`acpi_device_set_name`), which the I2C core makes its client's name
+/// (`i2c_acpi_get_info` → `acpi_set_modalias`). `None` when the scan has
+/// no device for `path` (Linux then creates no client). Runs the scan
+/// (AML) if it has not run yet.
+pub fn acpi_device_name(path: &str) -> Option<String> {
+    let devices = narf_aml::acpi_scan::acpi_bus_scan();
+    narf_aml::acpi_scan::find(&devices, path).map(|i| devices[i].name.clone())
 }
 
 /// The `struct hid_device` identity `__i2c_hid_core_probe`
-/// (`i2c-hid-core.c:1040`) gives a device named `client_name` by ACPI.
-pub fn hid_info(client_name: &str, desc: &HidDescriptor, report_descriptor: Vec<u8>) -> HidInfo {
+/// (`i2c-hid-core.c:1040`) gives a device named `client_name` by ACPI,
+/// whose I2C client device is at sysfs path `client_path` (the HID
+/// device's parent, `hid->dev.parent = &client->dev`; empty when the
+/// client is not in sysfs).
+pub fn hid_info(
+    client_name: &str,
+    client_path: &str,
+    desc: &HidDescriptor,
+    report_descriptor: Vec<u8>,
+) -> HidInfo {
     HidInfo {
         bus: narf_input::evdev::bus::I2C,
         vendor: u32::from(desc.w_vendor_id),
@@ -148,8 +155,8 @@ pub fn hid_info(client_name: &str, desc: &HidDescriptor, report_descriptor: Vec<
         phys: format!("i2c-{client_name}"),
         uniq: String::new(),
         report_descriptor,
-        // No I2C sysfs tree yet: the publisher's platform parent.
-        sysfs_parent: String::new(),
+        // Empty: the publisher's platform parent.
+        sysfs_parent: String::from(client_path),
     }
 }
 
@@ -479,7 +486,8 @@ mod tests {
     );
 
     fn smoke_i2c_hid_identity_and_bufsize() -> TestResult {
-        let info = hid_info("SYNA8018:00", &desc(32), vec![1, 2, 3]);
+        let parent = "/sys/devices/platform/AMDI0010:00/i2c-0/i2c-SYNA8018:00";
+        let info = hid_info("SYNA8018:00", parent, &desc(32), vec![1, 2, 3]);
         // What a P14s Gen 5 reports: HID_NAME=SYNA8018:00 06CB:CE67,
         // HID_PHYS=i2c-SYNA8018:00, version = bcdVersion.
         if info.bus != 0x18
@@ -490,7 +498,7 @@ mod tests {
             || info.phys != "i2c-SYNA8018:00"
             || !info.uniq.is_empty()
             || info.report_descriptor != [1, 2, 3]
-            || !info.sysfs_parent.is_empty()
+            || info.sysfs_parent != parent
         {
             return TestResult::Fail("I2C-HID identity differs from __i2c_hid_core_probe");
         }

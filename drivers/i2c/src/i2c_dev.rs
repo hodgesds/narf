@@ -24,7 +24,9 @@
 //!   `i2cdev_ioctl_smbus`, `i2cdev_read`, `i2cdev_write`);
 //! - each client device `<N>-<addr>` with `name`, `modalias` and `uevent`
 //!   (`i2c_dev_attrs`, `i2c_device_uevent`), and its
-//!   `/sys/bus/i2c/devices/` link.
+//!   `/sys/bus/i2c/devices/` link. A client with an ACPI companion is
+//!   named `i2c-<ACPI device name>`, takes the ACPI device's `acpi:`
+//!   modalias, and is bound to it (`firmware_node` / `physical_node`).
 //!
 //! **Capability gate (NARF policy).** Linux guards `/dev/i2c-*` by file
 //! mode alone (0600, or a distribution's `i2c` group). NARF also requires
@@ -357,17 +359,31 @@ pub fn client_added(client: &Arc<I2cClient>) {
     {
         return;
     }
-    let name = client_dev_name(adapter.nr(), client.addr());
+    // i2c_dev_set_name: `i2c-<acpi_dev_name>` with an ACPI companion.
+    let name = match client.acpi_handle() {
+        Some(_) => format!("i2c-{}", client.kind()),
+        None => client_dev_name(adapter.nr(), client.addr()),
+    };
     let dir = get_or_create_child(&entry.dir, &name);
     let path = dir.path();
     let kind = client.kind().to_string();
     let shown = kind.clone();
     kobject_add_attr(&dir, "name", move || format!("{shown}\n"));
-    let modalias = format!("i2c:{kind}\n");
-    kobject_add_attr(&dir, "modalias", move || modalias.clone());
-    kobject_add_uevent_attr(&dir, format!("MODALIAS=i2c:{kind}\n"));
+    // modalias_show / i2c_device_uevent: the companion's
+    // `acpi_device_modalias` first, `i2c:<name>` without one.
+    let modalias = client
+        .acpi_handle()
+        .and_then(narf_filesystem::sysfs::acpi_bus::acpi_device_modalias)
+        .unwrap_or_else(|| format!("i2c:{kind}"));
+    let shown = format!("{modalias}\n");
+    kobject_add_attr(&dir, "modalias", move || shown.clone());
+    kobject_add_uevent_attr(&dir, format!("MODALIAS={modalias}\n"));
     dir.add_symlink("subsystem", rel_link(&path, "/sys/bus/i2c"));
     bus_devices().add_symlink(name, rel_link("/sys/bus/i2c/devices", &path));
+    if let Some(handle) = client.acpi_handle() {
+        // device_add → acpi_device_notify → acpi_bind_one.
+        let _ = narf_filesystem::sysfs::acpi_bus::acpi_bind_one(&dir, handle);
+    }
     CLIENT_DIRS.lock().push((client.clone(), dir.clone()));
     kobject_emit_uevent(&dir, UeventAction::Add);
 }
@@ -382,11 +398,24 @@ pub fn client_removed(client: &Arc<I2cClient>) {
         dirs.remove(i).1
     };
     let name = dir.name().to_string();
+    // device_del → acpi_device_notify_remove → acpi_unbind_one.
+    narf_filesystem::sysfs::acpi_bus::acpi_unbind_one(&dir);
     bus_devices().remove_symlink(&name);
     kobject_emit_uevent(&dir, UeventAction::Remove);
     if let Some(parent) = parent_of(&dir) {
         parent.remove_child(&name);
     }
+}
+
+/// The sysfs path of `client`'s device (`/sys/devices/.../i2c-<N>/<name>`),
+/// `None` while its adapter is not published.
+pub fn client_sysfs_path(client: &Arc<I2cClient>) -> Option<String> {
+    let dir = CLIENT_DIRS
+        .lock()
+        .iter()
+        .find(|(c, _)| Arc::ptr_eq(c, client))
+        .map(|(_, d)| d.clone())?;
+    Some(dir.path())
 }
 
 /// `sscanf("%hi")`: an `unsigned short` in C notation — `0x` hex, a

@@ -2725,7 +2725,9 @@ groups; a provider republishes it. Values are the recorded ones
 `firmware_node` and `physical_node[N]` (`glue.c`), `-EEXIST` for a second
 companion; `acpi_primary_physical_node(handle)` is
 `acpi_bus_get_primary_device`; `set_acpi_power_state_hook` supplies
-`power_state`. A removed PCI function is unbound.
+`power_state`; `acpi_device_modalias(handle)` is the recorded `acpi:`
+modalias a companion lends its physical device. A removed PCI function is
+unbound.
 `/sys/module/<name>/` is the module kset (kernel/params.c), shared by
 built-in parameters and loadable modules:
 

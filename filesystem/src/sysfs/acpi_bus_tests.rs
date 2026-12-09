@@ -335,3 +335,26 @@ kernel_test_in!(
     "filesystem/sysfs_acpi",
     smoke_sysfs_acpi_bind_physical_nodes
 );
+
+/// `acpi_device_modalias` of a companion: the recorded string; none for a
+/// device that is not present or an object the scan does not know.
+fn smoke_sysfs_acpi_companion_modalias() -> TestResult {
+    let slot: Slot = IrqSafeSpinLock::new(None);
+    publish_in(&slot, Kobject::new_root("acpi-modalias-test"), fixture());
+    result((|| {
+        check(
+            modalias_in(&slot, "\\_SB.PCI0").as_deref() == Some("acpi:PNP0A08:PNP0A03:"),
+            "recorded modalias",
+        )?;
+        check(
+            modalias_in(&slot, "\\_SB.SCU0").is_none(),
+            "modalias of a device that is not present",
+        )?;
+        check(
+            modalias_in(&slot, "\\_SB.MISS").is_none(),
+            "modalias of an unknown object",
+        )?;
+        Ok(())
+    })())
+}
+kernel_test_in!("filesystem/sysfs_acpi", smoke_sysfs_acpi_companion_modalias);

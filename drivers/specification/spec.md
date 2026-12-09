@@ -465,6 +465,13 @@ registration, and the register cache across suspend.
   `/sys/dev/char/89:<N>`, and `/dev/i2c-<N>` (char 89:N, 0600 root:root).
   Clients appear as `<N>-<addr %04x>` with `name`, `modalias`
   (`i2c:<name>`) and `uevent` (`MODALIAS=`).
+  `client::new_acpi_client_device(bus, addr, acpi_name, handle)` is
+  `i2c_acpi_register_device`: the client is named `i2c-<ACPI name>`,
+  takes the companion's `acpi:` modalias and is bound to it
+  (`firmware_node` / `physical_node`) until unregistered.
+  `client::find_client(bus, addr)` and `i2c_dev::client_sysfs_path(client)`
+  look a client and its directory up. LINUX-GAP: only the clients a NARF
+  driver binds (i2c-hid) are created from ACPI, not every ACPI I2C device.
 - `/dev/i2c-<N>` implements `read`, `write` (8192-byte cap) and
   `I2C_RETRIES`, `I2C_TIMEOUT`, `I2C_SLAVE`, `I2C_SLAVE_FORCE`,
   `I2C_TENBIT`, `I2C_FUNCS`, `I2C_RDWR` (≤ 42 messages), `I2C_PEC`,

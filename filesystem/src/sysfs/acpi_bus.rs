@@ -187,6 +187,20 @@ pub fn acpi_device_kobj(handle: &str) -> Option<Arc<Kobject>> {
     index_of(reg, handle).and_then(|i| reg.nodes.get(i).cloned())
 }
 
+/// `acpi_device_modalias` of a device whose companion is the ACPI device
+/// of `handle`: its recorded `acpi:<id>:…` string (no newline), `None`
+/// when it has none.
+pub fn acpi_device_modalias(handle: &str) -> Option<String> {
+    modalias_in(&GLOBAL, handle)
+}
+
+pub(super) fn modalias_in(slot: &Slot, handle: &str) -> Option<String> {
+    let guard = slot.lock();
+    let reg = guard.as_ref()?;
+    let i = index_of(reg, handle)?;
+    Some(reg.devices[i].modalias.clone()).filter(|m| !m.is_empty())
+}
+
 pub(super) fn publish_in(slot: &Slot, root: Arc<Kobject>, devices: Vec<AcpiSysfsDevice>) {
     {
         let mut guard = slot.lock();

@@ -646,6 +646,94 @@ fn smoke_i2c_dev_new_and_delete_device() -> TestResult {
 }
 kernel_test_in!("drivers-i2c/i2c-dev", smoke_i2c_dev_new_and_delete_device);
 
+/// A device object the ACPI scan published with a modalias and no
+/// physical node: `(dev_name, handle)`.
+fn free_acpi_device() -> Option<(String, String)> {
+    use narf_filesystem::sysfs::acpi_bus::*;
+    narf_aml::acpi_scan::scanned()?.iter().find_map(|d| {
+        let h = d.handle.clone()?;
+        (acpi_device_kobj(&h).is_some()
+            && acpi_device_modalias(&h).is_some()
+            && acpi_primary_physical_node(&h).is_none())
+        .then(|| (d.name.clone(), h))
+    })
+}
+
+/// A client enumerated from ACPI (`i2c_acpi_register_device`): named
+/// `i2c-<ACPI name>` (`i2c_dev_set_name`), the companion's modalias
+/// (`modalias_show`, `i2c_device_uevent`), and bound to it
+/// (`firmware_node` / `physical_node`) until it is unregistered. Without
+/// an ACPI device on this machine, the name and the `i2c:` modalias.
+fn smoke_i2c_dev_acpi_client() -> TestResult {
+    use narf_filesystem::sysfs::acpi_bus::{acpi_device_kobj, acpi_device_modalias};
+    let found = free_acpi_device();
+    let r = with_adapter(|adapter, _bus| -> Result<(), &'static str> {
+        let (name, handle) = found
+            .clone()
+            .unwrap_or_else(|| (String::from("NARFT002:00"), String::from("\\_SB.NONE")));
+        let client = crate::client::new_acpi_client_device(
+            adapter.bus(),
+            0x2c,
+            name.clone(),
+            handle.clone(),
+        )
+        .map_err(|_| "ACPI client refused")?;
+        let dir_name = alloc::format!("i2c-{name}");
+        let dir = walk(&alloc::format!("devices/i2c-0/{dir_name}"))
+            .ok_or("ACPI client not named i2c-<ACPI name>")?;
+        if dir.attr_show("name") != Some(alloc::format!("{name}\n"))
+            || walk("bus/i2c/devices")
+                .and_then(|d| d.get_symlink(&dir_name))
+                .as_deref()
+                != Some(alloc::format!("../../../devices/i2c-0/{dir_name}").as_str())
+            || crate::i2c_dev::client_sysfs_path(&client).as_deref() != Some(dir.path().as_str())
+        {
+            return Err("ACPI client name / bus link / path");
+        }
+        let adev = acpi_device_kobj(&handle);
+        let modalias = acpi_device_modalias(&handle).unwrap_or(alloc::format!("i2c:{name}"));
+        if dir.attr_show("modalias") != Some(alloc::format!("{modalias}\n"))
+            || dir.attr_show("uevent") != Some(alloc::format!("MODALIAS={modalias}\n"))
+        {
+            return Err("ACPI client modalias is not the companion's");
+        }
+        match &adev {
+            Some(adev) => {
+                let apath = adev.path();
+                let depth = apath.split('/').filter(|c| !c.is_empty()).count() - 2;
+                let back = alloc::format!("../../{}", apath.trim_start_matches("/sys/devices/"));
+                let fwd = alloc::format!("{}i2c-0/{dir_name}", "../".repeat(depth));
+                if dir.get_symlink("firmware_node") != Some(back)
+                    || adev.get_symlink("physical_node") != Some(fwd)
+                {
+                    return Err("firmware_node / physical_node of an ACPI client");
+                }
+            }
+            None => {
+                if dir.get_symlink("firmware_node").is_some() {
+                    return Err("firmware_node without an ACPI device");
+                }
+            }
+        }
+        if crate::client::find_client(adapter.bus(), 0x2c).is_none_or(|c| !Arc::ptr_eq(&c, &client))
+        {
+            return Err("find_client misses the ACPI client");
+        }
+        crate::client::unregister_device(&client);
+        if walk(&alloc::format!("devices/i2c-0/{dir_name}")).is_some()
+            || adev.is_some_and(|a| a.get_symlink("physical_node").is_some())
+        {
+            return Err("unregistering left the device or its physical_node");
+        }
+        Ok(())
+    });
+    match r {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!("drivers-i2c/i2c-dev", smoke_i2c_dev_acpi_client);
+
 fn smoke_i2c_dev_errno_defaults() -> TestResult {
     let i2c = I2cFunc::EMULATED;
     let smb = I2cFunc::SMBUS_BYTE_DATA;
