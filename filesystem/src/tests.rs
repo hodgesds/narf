@@ -7627,18 +7627,22 @@ kernel_test_in!(
 // an empty relative part, so no dcache walk is needed and the expectation
 // does not depend on cache warmth.
 
-/// Build a fresh, empty mount namespace with a MemFs at `/l1b-a` and a
-/// second MemFs stacked on the same path. Returns `(namespace, parent_id,
-/// parent_root_dentry, child_id, child_root_dentry)`. `None` on any setup
-/// failure, so the smokes fail loudly instead of asserting on a half-built
-/// fixture.
-fn l1b_stacked_mounts() -> Option<(
+/// A stacked-mount fixture: `(namespace, parent_id, parent_root_dentry,
+/// child_id, child_root_dentry)`.
+type StackedMounts = (
     alloc::sync::Arc<crate::MountNamespace>,
     u64,
     alloc::sync::Arc<crate::Dentry>,
     u64,
     alloc::sync::Arc<crate::Dentry>,
-)> {
+);
+
+/// Build a fresh, empty mount namespace with a MemFs at `/l1b-a` and a
+/// second MemFs stacked on the same path. Returns `(namespace, parent_id,
+/// parent_root_dentry, child_id, child_root_dentry)`. `None` on any setup
+/// failure, so the smokes fail loudly instead of asserting on a half-built
+/// fixture.
+fn l1b_stacked_mounts() -> Option<StackedMounts> {
     use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
     use alloc::sync::Arc;
     let ns = MountNamespace::from_mounts(&[], None);

@@ -4838,7 +4838,7 @@ impl fmt::Debug for Mount {
 /// the same id with a fresh handle, so lookups return this instead of a
 /// `Mount`. The pinned walk's follow-down needs `id` + `root`; the
 /// `..`-up crossing (Linux `follow_up`) needs `mountpoint` + `parent`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct MountLink {
     /// This attachment's mount id.
     pub id: u64,
