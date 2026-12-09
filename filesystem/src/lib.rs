@@ -4502,6 +4502,17 @@ fn follow_down_mount(
     }
 }
 
+/// The `Ok(Some(..))` payload of [`follow_up_mount`]: the mountpoint
+/// dentry in the covering mount, the covering mount itself, and the
+/// re-seeded `..` chain from the mountpoint up to the pinned root.
+/// (A named alias so the return type stays under clippy's
+/// `type_complexity` threshold.)
+type FollowUpMount = (
+    Arc<Dentry>,
+    MountLink,
+    alloc::vec::Vec<(Arc<Dentry>, MountLink)>,
+);
+
 /// Follow-up from a mount root (Linux `follow_up`): `Ok(Some(..))` is
 /// the mountpoint dentry in the covering mount plus the re-seeded `..`
 /// chain from it up to the pinned root; `Ok(None)` is a detached mount
@@ -4513,14 +4524,7 @@ fn follow_up_mount(
     pinned_root: &PinnedStart,
     no_xdev: bool,
     xdev_base: u64,
-) -> Result<
-    Option<(
-        Arc<Dentry>,
-        MountLink,
-        alloc::vec::Vec<(Arc<Dentry>, MountLink)>,
-    )>,
-    FsError,
-> {
+) -> Result<Option<FollowUpMount>, FsError> {
     let Some(parent_id) = current_mount.parent else {
         return Ok(None);
     };
