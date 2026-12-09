@@ -142,16 +142,18 @@ static PUBLISHED: IrqSafeSpinLock<Vec<Arc<Published>>> = IrqSafeSpinLock::new(Ve
 static CLIENT_DIRS: IrqSafeSpinLock<Vec<(Arc<I2cClient>, Arc<Kobject>)>> =
     IrqSafeSpinLock::new(Vec::new());
 
-/// `../` steps from directory `from` up to `/sys`, then `to` below it:
-/// the relative symlink sysfs stores (`kernfs_get_target_path`).
+/// The relative symlink sysfs stores for a link in directory `from_dir`
+/// to `to` (both `/sys/...`), as `kernfs_get_target_path` writes it: up
+/// from `from_dir` to the nearest directory that is `to`'s parent or one of
+/// its ancestors, then down. A device link to an ancestor is therefore
+/// short (`../../../i2c-1`), not routed through `/sys`.
 fn rel_link(from_dir: &str, to: &str) -> String {
-    let depth = from_dir
-        .trim_start_matches("/sys")
-        .split('/')
-        .filter(|c| !c.is_empty())
-        .count();
-    let mut out = "../".repeat(depth);
-    out.push_str(to.trim_start_matches("/sys/"));
+    let from: Vec<&str> = from_dir.split('/').filter(|c| !c.is_empty()).collect();
+    let to: Vec<&str> = to.split('/').filter(|c| !c.is_empty()).collect();
+    let parent = &to[..to.len().saturating_sub(1)];
+    let common = from.iter().zip(parent).take_while(|(a, b)| a == b).count();
+    let mut out = "../".repeat(from.len() - common);
+    out.push_str(&to[common..].join("/"));
     out
 }
 
