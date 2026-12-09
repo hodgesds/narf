@@ -25,6 +25,24 @@ use super::*;
 use crate::typec::{DataRole, FirmwareState, PowerRole, TypecDataRole};
 use crate::typec_class::{typec_register, typec_unregister};
 
+/// Where the class devices these smokes create live.
+const TYPEC_DEVICES: &str = "/devices/virtual/typec/";
+
+/// The uevents under `prefix` since the reader's last drain. The uevent
+/// ring is global: other subsystems (a deferred PCI bind, a task another
+/// CPU runs) can send events in the same window, so a smoke looks only at
+/// its own devices'.
+fn drain_under(events: &mut UeventReader, prefix: &str) -> Vec<UeventEnv> {
+    let mut mine = Vec::new();
+    loop {
+        let batch = events.drain(64);
+        if batch.is_empty() {
+            return mine;
+        }
+        mine.extend(batch.into_iter().filter(|e| e.devpath.starts_with(prefix)));
+    }
+}
+
 fn reset() {
     crate::typec_class::__reset_for_test();
     narf_filesystem::sysfs::__reset_for_test();
@@ -109,7 +127,7 @@ fn smoke_typec_port_layout_and_attrs() -> TestResult {
         if show(&port, "uevent").as_deref() != Some("DEVTYPE=typec_port\nTYPEC_PORT=port0\n") {
             return Err("uevent body wrong");
         }
-        let added = events.drain(8);
+        let added = drain_under(&mut events, TYPEC_DEVICES);
         if added.len() != 1
             || added[0].action != UeventAction::Add
             || added[0].devpath != "/devices/virtual/typec/port0"
@@ -172,9 +190,9 @@ fn smoke_typec_port_layout_and_attrs() -> TestResult {
             return Err("data_role not writable on a DRD port with dr_set");
         }
 
-        let _ = events.drain(8);
+        let _ = drain_under(&mut events, TYPEC_DEVICES);
         typec_unregister(&c1);
-        let removed = events.drain(8);
+        let removed = drain_under(&mut events, TYPEC_DEVICES);
         if removed.len() != 1
             || removed[0].action != UeventAction::Remove
             || removed[0].devpath != "/devices/virtual/typec/port1"
@@ -244,7 +262,7 @@ fn smoke_typec_partner_cable_plug() -> TestResult {
         {
             return Err("partner attributes wrong");
         }
-        let added = events.drain(8);
+        let added = drain_under(&mut events, TYPEC_DEVICES);
         if added.len() != 1
             || added[0].action != UeventAction::Add
             || added[0].devpath != "/devices/virtual/typec/port0/port0-partner"
@@ -261,7 +279,7 @@ fn smoke_typec_partner_cable_plug() -> TestResult {
         {
             return Err("PD opmode not reflected on port and partner");
         }
-        let changed = events.drain(8);
+        let changed = drain_under(&mut events, TYPEC_DEVICES);
         if changed.len() != 2
             || changed.iter().any(|e| e.action != UeventAction::Change)
             || changed[0].devpath != "/devices/virtual/typec/port0"
@@ -276,7 +294,7 @@ fn smoke_typec_partner_cable_plug() -> TestResult {
         typec_partner_set_pd_revision(&conn, 0x0300);
         if show(&partner, "number_of_alternate_modes").as_deref() != Some("2\n")
             || show(&partner, "usb_power_delivery_revision").as_deref() != Some("3.0\n")
-            || events.drain(8).len() != 2
+            || drain_under(&mut events, TYPEC_DEVICES).len() != 2
         {
             return Err("partner altmode count or PD revision not shown/announced");
         }
@@ -342,9 +360,9 @@ fn smoke_typec_partner_cable_plug() -> TestResult {
             return Err("cable without identity not passive");
         }
 
-        let _ = events.drain(8);
+        let _ = drain_under(&mut events, TYPEC_DEVICES);
         typec_unregister_cable(&conn).map_err(|_| "cable unregister failed")?;
-        let removed = events.drain(8);
+        let removed = drain_under(&mut events, TYPEC_DEVICES);
         if removed.len() != 2
             || removed.iter().any(|e| e.action != UeventAction::Remove)
             || removed[0].devpath != "/devices/virtual/typec/port0/port0-cable/port0-plug0"
@@ -361,9 +379,9 @@ fn smoke_typec_partner_cable_plug() -> TestResult {
             return Err("partner unregister wrong");
         }
         typec_register_partner(&conn, audio).map_err(|_| "re-registration failed")?;
-        let _ = events.drain(8);
+        let _ = drain_under(&mut events, TYPEC_DEVICES);
         typec_unregister(&conn);
-        let gone = events.drain(8);
+        let gone = drain_under(&mut events, TYPEC_DEVICES);
         if gone.len() != 2
             || gone[0].devpath != "/devices/virtual/typec/port0/port0-partner"
             || gone[1].devpath != "/devices/virtual/typec/port0"
@@ -387,7 +405,7 @@ fn smoke_typec_port_state_changes() -> TestResult {
         let port = node_at(&port_path(&[])).ok_or("port node missing")?;
         let mut events = UeventReader::new();
         let one_change = |events: &mut UeventReader| {
-            let ev = events.drain(8);
+            let ev = drain_under(events, TYPEC_DEVICES);
             ev.len() == 1 && ev[0].action == UeventAction::Change
         };
         conn.set_power_role(PowerRole::Source);
@@ -398,7 +416,9 @@ fn smoke_typec_port_state_changes() -> TestResult {
         }
         conn.set_power_role(PowerRole::Dual);
         conn.set_power_role(PowerRole::Source);
-        if !events.drain(8).is_empty() || conn.typec_pwr_role() != TypecRole::Source {
+        if !drain_under(&mut events, TYPEC_DEVICES).is_empty()
+            || conn.typec_pwr_role() != TypecRole::Source
+        {
             return Err("unresolved or unchanged power role announced");
         }
         conn.typec_set_vconn_role(TypecRole::Source);
@@ -417,7 +437,7 @@ fn smoke_typec_port_state_changes() -> TestResult {
             cc1: CcState::Rp3A0,
             cc2: CcState::Open,
         });
-        if !events.drain(8).is_empty() {
+        if !drain_under(&mut events, TYPEC_DEVICES).is_empty() {
             return Err("unchanged orientation announced");
         }
         conn.update_firmware(FirmwareState {
@@ -433,7 +453,7 @@ fn smoke_typec_port_state_changes() -> TestResult {
         // Orientation and data role changed; the power role did not.
         if show(&port, "orientation").as_deref() != Some("reverse\n")
             || show(&port, "data_role").as_deref() != Some("[host] device\n")
-            || events.drain(8).len() != 2
+            || drain_under(&mut events, TYPEC_DEVICES).len() != 2
         {
             return Err("firmware state changes not shown or announced");
         }
