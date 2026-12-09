@@ -132,26 +132,49 @@ pub fn aarch64::usable_memory_map() -> impl Iterator<Item = MemRegion>;
 pub const SMBIOS3_TABLE_GUID: [u8; 16];
 pub const SMBIOS_TABLE_GUID: [u8; 16];
 pub struct EfiConfigTables {
-    pub smbios3: Option<u64>,      // efi.smbios3
-    pub smbios: Option<u64>,       // efi.smbios
+    pub smbios3: Option<u64>,       // efi.smbios3
+    pub smbios: Option<u64>,        // efi.smbios
+    pub tpm_log: Option<u64>,       // efi.tpm_log (LINUX_EFI_TPM_EVENT_LOG_GUID)
+    pub tpm_final_log: Option<u64>, // efi.tpm_final_log (EFI_TCG2_FINAL_EVENTS_TABLE_GUID)
 }
 pub fn efi_config_parse_tables(efi_system_table: u64,
                                read: &dyn Fn(u64, &mut [u8]) -> bool)
     -> Option<EfiConfigTables>;
 pub fn efi_config_tables() -> Option<EfiConfigTables>;
 
-// EFI configuration-table lookup for the firmware TPM event logs
-// (#1071). The table walk is generic over the GUID; the TCG2
-// pair is surfaced together:
-pub struct Tcg2LogTables {
-    pub main_log: Option<u64>,     // LINUX_EFI_TPM_EVENT_LOG_GUID
-    pub final_events: Option<u64>, // EFI_TCG2_FINAL_EVENTS_TABLE_GUID
-}
+// One configuration-table entry by GUID (first match), for the
+// parse_raw lookups that keep a table (ESRT, BGRT, MAT):
 pub fn find_efi_config_table(efi_system_table: u64, guid: &[u8; 16],
                              read: &dyn Fn(u64, &mut [u8]) -> bool) -> Option<u64>;
-pub fn tcg2_log_tables(efi_system_table: u64,
-                       read: &dyn Fn(u64, &mut [u8]) -> bool) -> Tcg2LogTables;
+
+// narf_boot::tpm_eventlog — Linux efi_tpm_eventlog_init at handoff:
+// keep efi.tpm_log (sizeof(*log_tbl) + size) and, when the main log is
+// TCG2, efi.tpm_final_log (16-byte header + nr_events records sized by
+// the main log's Spec ID event) out of the page allocator. Nothing is
+// kept without a main log.
+pub const LINUX_EFI_TPM_EVENTLOG_SIZE: u64;       // 12
+pub const EFI_TCG2_FINAL_EVENTS_TABLE_SIZE: u64;  // 16
+pub struct FinalEventsLog { pub phys: u64, pub nr_events: u64,
+                            pub size: u64 }       // efi_tpm_final_log_size
+pub struct TpmEventLog { pub log: u64, pub log_size: u64,
+                         pub final_log: Option<FinalEventsLog> }
+impl TpmEventLog {
+    pub fn log_reservation(&self) -> Option<(u64, u64)>;   // page-rounded
+    pub fn final_reservation(&self) -> Option<(u64, u64)>;
+}
+pub enum Note { LogUnreadable { phys: u64 }, LogNotKept { phys: u64, size: u64 },
+                FinalAbsent, FinalInvalid, FinalUnreadable { phys: u64 },
+                FinalUnparsable, FinalNotKept { phys: u64, size: u64 } } // Display = Linux text
+pub fn init(tables: &EfiConfigTables, read: &dyn Fn(u64, &mut [u8]) -> bool)
+    -> (Option<TpmEventLog>, Option<Note>);
+pub fn handoff() -> Option<TpmEventLog>;         // what parse_raw kept
+pub fn note() -> Option<Note>;
 ```
+
+`frame::measure` ingests the firmware log from `tpm_eventlog::handoff()`
+as Linux's `tpm_read_log_efi` reads `efi.tpm_log`: the main log whole,
+then the final-events records past `final_events_preboot_size`, reading
+only the kept ranges. Without a kept main log nothing is ingested.
 
 Multiboot2 tag 13's payload is `u8 major, u8 minor, u8 reserved[6]`
 followed by the loader's copy of the entry-point structure (Limine:
@@ -287,8 +310,9 @@ from turning into a kernel-side memory-corruption primitive.
   (EDK2 `RuntimeDriverSetVirtualAddressMap`; the entries' table
   pointers stay physical). Linux reads the tables in `efi_init`, before
   the transition; `parse_raw` does the same for the Memory Attributes
-  Table, the ESRT, the BGRT and the `efi_config_parse_tables` entries
-  (`efi_config_tables`), and records what it found. A walk after
+  Table, the ESRT, the BGRT, the `efi_config_parse_tables` entries
+  (`efi_config_tables`) and the TPM event logs (`tpm_eventlog`), and
+  records what it found. A walk after
   the transition must first map the pointer back through the final
   memory map's runtime descriptors, as `/sys/firmware/efi` does. A table
   that may live in RAM the allocator is given (`EfiBootServicesData`) is
@@ -433,8 +457,12 @@ the kernel's register or struct layout.
 
 ## 10. Open questions
 
-- `tcg2_log_tables` still walks the EFI configuration table after
-  `SetVirtualAddressMap` without mapping the converted pointer back (§4),
-  so measured boot misses `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`. It should
-  take the addresses `efi_config_parse_tables` records at handoff, as
-  Linux records `efi.tpm_log` and `efi.tpm_final_log`.
+- NARF's UEFI loader (`build/uefi-loader`) does not publish
+  `LINUX_EFI_TPM_EVENT_LOG_GUID` (Linux's EFI stub does, in
+  `efi_retrieve_eventlog`: `GetEventLog`, a copy in ACPI-reclaim pool,
+  `final_events_preboot_size`), and neither do GRUB or Limine. With only
+  the firmware's final-events table there is no main log, so, as in
+  Linux, no firmware log is kept or ingested.
+- `EFI_CC_FINAL_EVENTS_TABLE_GUID` (Linux `CCFinalLog`, also
+  `efi.tpm_final_log`) is not recorded: its records carry
+  measurement-register indices, which the PCR shadow does not model.

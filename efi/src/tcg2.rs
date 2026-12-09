@@ -33,8 +33,13 @@
 //!   leading bytes already present in the main log are skipped, never
 //!   replayed twice), and the zero-record terminator (an all-zero
 //!   record header ends a zero-padded log area).
+//! - **Linux** `include/linux/tpm_eventlog.h` (`__calc_tpm2_event_size`)
+//!   and `drivers/firmware/efi/tpm.c` (`tpm2_calc_event_log_size`):
+//!   final-events records are sized with the digest sizes the main
+//!   log's Spec ID event declares ([`calc_event_log_size`]).
 //!
-//! What this crate does NOT do: read physical memory, walk the EFI
+//! What this crate does NOT do: read physical memory (record sizing
+//! goes through the caller's reader), walk the EFI
 //! configuration table, or replay anything into a PCR shadow. Those
 //! are the boot handoff's (`narf_boot::firmware`) and
 //! `frame::measure`'s jobs; this module is pure wire decoding so
@@ -537,4 +542,110 @@ pub fn parse_final_events(
         return Err(Tcg2LogError::BadPrebootSize);
     }
     Ok(events)
+}
+
+// ── Record sizing at the boot handoff (`tpm2_calc_event_log_size`) ──
+
+/// The digest-size table of a main log's Spec ID event, by which
+/// Linux's `__calc_tpm2_event_size` sizes every `TCG_PCR_EVENT2` record.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SpecIdDigestSizes {
+    count: usize,
+    algs: [(u16, u16); MAX_SPEC_ID_ALGORITHMS as usize],
+}
+
+impl SpecIdDigestSizes {
+    /// The Spec ID event at the head of `log` (`log_tbl->log`: a
+    /// `TCG_PCR_EVENT` whose event is a `TCG_EfiSpecIdEventStruct`).
+    /// `None` unless the signature is "Spec ID Event03" and
+    /// `numberOfAlgorithms` is non-zero, as `__calc_tpm2_event_size`
+    /// checks; NARF also refuses more than [`MAX_SPEC_ID_ALGORITHMS`] and
+    /// a digest-size table past the event's end.
+    pub fn from_log_head(log: &[u8]) -> Option<Self> {
+        let event_size = u32::from_le_bytes(log.get(28..32)?.try_into().ok()?) as usize;
+        let event = log.get(32..32usize.checked_add(event_size)?)?;
+        if event.get(0..16)? != SPEC_ID_SIGNATURE.as_slice() {
+            return None;
+        }
+        let count = u32::from_le_bytes(event.get(24..28)?.try_into().ok()?);
+        if count == 0 || count > MAX_SPEC_ID_ALGORITHMS {
+            return None;
+        }
+        let count = count as usize;
+        let table = event.get(28..28 + 4 * count)?;
+        let mut algs = [(0u16, 0u16); MAX_SPEC_ID_ALGORITHMS as usize];
+        for (slot, e) in algs.iter_mut().zip(table.chunks_exact(4)) {
+            *slot = (
+                u16::from_le_bytes([e[0], e[1]]),
+                u16::from_le_bytes([e[2], e[3]]),
+            );
+        }
+        Some(Self { count, algs })
+    }
+
+    fn digest_size(&self, alg: u16) -> Option<u64> {
+        self.algs[..self.count]
+            .iter()
+            .find(|(a, _)| *a == alg)
+            .map(|&(_, size)| u64::from(size))
+    }
+}
+
+/// `tpm2_calc_event_log_size`: the bytes `count` `TCG_PCR_EVENT2` records
+/// starting at `at` occupy, each sized as `__calc_tpm2_event_size` sizes
+/// it, reading firmware memory through `read` (`false` = the range cannot
+/// be read). `None` (Linux: -1) when a record cannot be sized: its digest
+/// count differs from the Spec ID event's, it names an algorithm the Spec
+/// ID event does not declare, or it is a type-0 record with an empty
+/// event (the zero-padding terminator). NARF also refuses an unreadable
+/// field, more than [`MAX_TCG2_LOG_EVENTS`] records, an event larger
+/// than [`MAX_TCG2_EVENT_SIZE`] and a total above [`MAX_TCG2_LOG_BYTES`].
+/// Event bodies are not read.
+pub fn calc_event_log_size(
+    sizes: &SpecIdDigestSizes,
+    at: u64,
+    count: u64,
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+) -> Option<u64> {
+    if count > MAX_TCG2_LOG_EVENTS as u64 {
+        return None;
+    }
+    let mut size = 0u64;
+    for _ in 0..count {
+        let record = at.checked_add(size)?;
+        // pcrIndex, eventType, digests.count.
+        let mut head = [0u8; 12];
+        if !read(record, &mut head) {
+            return None;
+        }
+        let event_type = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        let digests = u32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+        if digests as usize != sizes.count {
+            return None;
+        }
+        let mut off = 12u64;
+        for _ in 0..digests {
+            let mut alg = [0u8; 2];
+            if !read(record.checked_add(off)?, &mut alg) {
+                return None;
+            }
+            off += 2 + sizes.digest_size(u16::from_le_bytes(alg))?;
+        }
+        let mut event_size = [0u8; 4];
+        if !read(record.checked_add(off)?, &mut event_size) {
+            return None;
+        }
+        let event_size = u64::from(u32::from_le_bytes(event_size));
+        if event_type == 0 && event_size == 0 {
+            return None;
+        }
+        if event_size > MAX_TCG2_EVENT_SIZE as u64 {
+            return None;
+        }
+        size = size.checked_add(off + 4 + event_size)?;
+        if size > MAX_TCG2_LOG_BYTES as u64 {
+            return None;
+        }
+    }
+    Some(size)
 }

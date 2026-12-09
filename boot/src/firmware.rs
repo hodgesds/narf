@@ -323,6 +323,13 @@ pub struct EfiConfigTables {
     pub smbios3: Option<u64>,
     /// `efi.smbios`: the `SMBIOS_TABLE_GUID` entry point.
     pub smbios: Option<u64>,
+    /// `efi.tpm_log`: the `LINUX_EFI_TPM_EVENT_LOG_GUID` main TCG2 event
+    /// log in its `linux_efi_tpm_eventlog` wrapper, installed by an EFI
+    /// stub (or a loader following that convention) from `GetEventLog`.
+    pub tpm_log: Option<u64>,
+    /// `efi.tpm_final_log`: the `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`
+    /// final-events table (events logged after the first `GetEventLog`).
+    pub tpm_final_log: Option<u64>,
 }
 
 /// `efi_systab_init`'s signature check + `efi_config_parse_tables` for
@@ -356,10 +363,17 @@ pub fn efi_config_parse_tables(
             break;
         }
         let table = u64::from_le_bytes(e[16..24].try_into().unwrap());
-        let slot = match <[u8; 16]>::try_from(&e[..16]).unwrap() {
-            SMBIOS3_TABLE_GUID => &mut out.smbios3,
-            SMBIOS_TABLE_GUID => &mut out.smbios,
-            _ => continue,
+        let guid = <[u8; 16]>::try_from(&e[..16]).unwrap();
+        let slot = if guid == SMBIOS3_TABLE_GUID {
+            &mut out.smbios3
+        } else if guid == SMBIOS_TABLE_GUID {
+            &mut out.smbios
+        } else if guid == narf_efi::tcg2::LINUX_EFI_TPM_EVENT_LOG_GUID.0 {
+            &mut out.tpm_log
+        } else if guid == narf_efi::tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0 {
+            &mut out.tpm_final_log
+        } else {
+            continue;
         };
         *slot = Some(table);
     }
@@ -393,59 +407,19 @@ pub fn efi_config_tables() -> Option<EfiConfigTables> {
     unsafe { core::ptr::addr_of!(EFI_CONFIG_TABLES).read() }
 }
 
-/// The firmware TPM event-log tables visible through the EFI
-/// configuration table, if any.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct Tcg2LogTables {
-    /// `LINUX_EFI_TPM_EVENT_LOG_GUID` table: the main TCG2 event
-    /// log wrapped in a `linux_efi_tpm_eventlog` header (installed
-    /// by an EFI stub or a bootloader following that convention).
-    pub main_log: Option<u64>,
-    /// `EFI_TCG2_FINAL_EVENTS_TABLE_GUID` table: the final-events
-    /// table (events logged after the last `GetEventLog` call).
-    pub final_events: Option<u64>,
-}
-
-/// Surface the firmware TCG2 event-log tables to `frame::measure`
-/// (#1071): walk the EFI configuration table from the system-table
-/// pointer the bootloader handed over
-/// ([`FirmwareHandoff::efi_system_table`], multiboot2 tag 12) and
-/// locate both log tables. `None` fields mean the table is absent
-/// (non-EFI boot, or firmware/a bootloader that does not publish
-/// that log) — never an error: the caller reports the absence and
-/// the measured-boot cross-check surfaces the resulting gap
-/// instead of assuming a log exists.
-pub fn tcg2_log_tables(
-    efi_system_table: u64,
-    read: &dyn Fn(u64, &mut [u8]) -> bool,
-) -> Tcg2LogTables {
-    Tcg2LogTables {
-        main_log: find_efi_config_table(
-            efi_system_table,
-            &narf_efi::tcg2::LINUX_EFI_TPM_EVENT_LOG_GUID.0,
-            read,
-        ),
-        final_events: find_efi_config_table(
-            efi_system_table,
-            &narf_efi::tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0,
-            read,
-        ),
-    }
-}
-
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    fn smoke_firmware_tcg2_log_tables_found() -> TestResult {
+    fn smoke_firmware_config_tables_tpm_found() -> TestResult {
         // Fake physical memory: system table at 0x1000, config
         // table at 0x2000 with three entries.
         let mut mem = [0u8; 0x3000];
         mem[0x1000..0x1008].copy_from_slice(&EFI_SYSTEM_TABLE_SIGNATURE.to_le_bytes());
         mem[0x1000 + 104..0x1000 + 112].copy_from_slice(&3u64.to_le_bytes());
         mem[0x1000 + 112..0x1000 + 120].copy_from_slice(&0x2000u64.to_le_bytes());
-        // Entry 0: an unrelated GUID (SMBIOS3) — must be skipped.
+        // Entry 0: SMBIOS3.
         let smbios3: [u8; 16] = [
             0x44, 0x15, 0xfd, 0xf2, 0x94, 0x97, 0x2c, 0x4a, 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20,
             0xe3, 0x94,
@@ -469,12 +443,14 @@ mod tests {
             out.copy_from_slice(&mem[start..end]);
             true
         };
-        let tables = tcg2_log_tables(0x1000, &read);
-        if tables.main_log != Some(0x4000) {
-            return TestResult::Fail("main log table not found");
-        }
-        if tables.final_events != Some(0x3000) {
-            return TestResult::Fail("final-events table not found");
+        let want = EfiConfigTables {
+            smbios3: Some(0x5000),
+            tpm_log: Some(0x4000),
+            tpm_final_log: Some(0x3000),
+            ..EfiConfigTables::default()
+        };
+        if efi_config_parse_tables(0x1000, &read) != Some(want) {
+            return TestResult::Fail("efi.tpm_log / efi.tpm_final_log not recorded");
         }
         // An unknown GUID matches nothing.
         if find_efi_config_table(0x1000, &[0xAAu8; 16], &read).is_some() {
@@ -482,9 +458,9 @@ mod tests {
         }
         TestResult::Pass
     }
-    kernel_test_in!("boot/firmware", smoke_firmware_tcg2_log_tables_found);
+    kernel_test_in!("boot/firmware", smoke_firmware_config_tables_tpm_found);
 
-    fn smoke_firmware_tcg2_log_tables_absent() -> TestResult {
+    fn smoke_firmware_config_tables_absent() -> TestResult {
         let mem = [0u8; 0x3000];
         let read = |phys: u64, out: &mut [u8]| -> bool {
             let start = phys as usize;
@@ -497,17 +473,17 @@ mod tests {
             out.copy_from_slice(&mem[start..end]);
             true
         };
-        // All-zero memory: no "IBI SYST" signature.
-        if tcg2_log_tables(0x1000, &read) != Tcg2LogTables::default() {
+        // All-zero memory: no "IBI SYST" signature, EFI not enabled.
+        if efi_config_parse_tables(0x1000, &read).is_some() {
             return TestResult::Fail("zeroed memory yielded tables");
         }
         // Unreadable system table.
-        if tcg2_log_tables(0x9000, &read) != Tcg2LogTables::default() {
+        if efi_config_parse_tables(0x9000, &read).is_some() {
             return TestResult::Fail("unreadable systab yielded tables");
         }
         TestResult::Pass
     }
-    kernel_test_in!("boot/firmware", smoke_firmware_tcg2_log_tables_absent);
+    kernel_test_in!("boot/firmware", smoke_firmware_config_tables_absent);
 
     /// `parse_raw` records the configuration table of the system table
     /// it was handed (before `SetVirtualAddressMap`), so consumers that

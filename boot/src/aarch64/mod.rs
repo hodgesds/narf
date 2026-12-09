@@ -505,6 +505,55 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
                 _ => crate::memattr::record(Err(crate::memattr::Refused::NotKept(table))),
             },
         }
+        // efi_tpm_eventlog_init: the TPM event logs too. A main log that
+        // cannot be kept is not used; a final-events table that cannot be
+        // kept is not appended.
+        if let Some(tables) = crate::firmware::efi_config_tables() {
+            let (log, note) = crate::tpm_eventlog::init(&tables, &read);
+            // Leave the initrd's slot free.
+            let (cap, initrd_slot) = (reservations.len(), usize::from(initramfs.is_some()));
+            let free = |len: usize| len + initrd_slot < cap;
+            match log {
+                None => crate::tpm_eventlog::record(None, note),
+                Some(mut log) => match log.log_reservation() {
+                    Some((lo, hi)) if free(reservation_len) => {
+                        reservations[reservation_len] = Reservation {
+                            addr: lo,
+                            size: hi - lo,
+                        };
+                        reservation_len += 1;
+                        let mut note = note;
+                        if let Some(f) = log.final_log {
+                            match log.final_reservation() {
+                                Some((lo, hi)) if free(reservation_len) => {
+                                    reservations[reservation_len] = Reservation {
+                                        addr: lo,
+                                        size: hi - lo,
+                                    };
+                                    reservation_len += 1;
+                                }
+                                _ => {
+                                    log.final_log = None;
+                                    note = Some(crate::tpm_eventlog::Note::FinalNotKept {
+                                        phys: f.phys,
+                                        size: crate::tpm_eventlog::EFI_TCG2_FINAL_EVENTS_TABLE_SIZE
+                                            + f.size,
+                                    });
+                                }
+                            }
+                        }
+                        crate::tpm_eventlog::record(Some(log), note);
+                    }
+                    _ => crate::tpm_eventlog::record(
+                        None,
+                        Some(crate::tpm_eventlog::Note::LogNotKept {
+                            phys: log.log,
+                            size: log.log_size,
+                        }),
+                    ),
+                },
+            }
+        }
         if let Some(initrd) = initramfs {
             if reservation_len == reservations.len() {
                 return Err(BootError::MemoryMapTooLarge);

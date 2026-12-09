@@ -263,6 +263,7 @@ fn smoke_smbios_efi_config_table() -> TestResult {
             == Some(EfiConfigTables {
                 smbios3: Some(EP3),
                 smbios: Some(EP),
+                ..EfiConfigTables::default()
             }),
         "both GUIDs found; last duplicate wins"
     );

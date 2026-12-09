@@ -285,11 +285,16 @@ contract:
   on UEFI laptops the chain's first links are firmware's: the
   SRTM extends PCRs 0–7 before NARF runs. The measured-boot
   initcall now ingests the firmware TCG2 log before its first
-  extend: the boot handoff locates it through the EFI
-  configuration table (`narf_boot::firmware::tcg2_log_tables` —
-  the `LINUX_EFI_TPM_EVENT_LOG_GUID` main log plus the
-  `EFI_TCG2_FINAL_EVENTS_TABLE_GUID` final-events table,
-  de-duplicated by `final_events_preboot_size`), `frame::measure`
+  extend: the boot handoff records the EFI configuration-table
+  entries before `SetVirtualAddressMap` and keeps the logs out of
+  the page allocator (`narf_boot::tpm_eventlog`, Linux
+  `efi_config_parse_tables` + `efi_tpm_eventlog_init` — the
+  `LINUX_EFI_TPM_EVENT_LOG_GUID` main log plus, when it is TCG2, the
+  `EFI_TCG2_FINAL_EVENTS_TABLE_GUID` final-events records sized by
+  its Spec ID event); as Linux's `tpm_read_log_efi`, the main log is
+  read whole and the final-events records are appended past
+  `final_events_preboot_size`, and a final-events table without a
+  main log is not used. `frame::measure`
   parses it with the pure `narf_efi::tcg2` codecs and replays
   the firmware events into the shadow with the hardware extend
   formula, recording them at the head of its own log — so the

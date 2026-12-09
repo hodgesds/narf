@@ -26,6 +26,7 @@ pub mod esrt;
 pub mod firmware;
 pub mod info;
 pub mod memattr;
+pub mod tpm_eventlog;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
@@ -35,8 +36,8 @@ pub mod aarch64;
 
 pub use args::KernelCmdline;
 pub use firmware::{
-    efi_config_tables, find_efi_config_table, firmware_handoff, tcg2_log_tables, EfiConfigTables,
-    FirmwareHandoff, SmbiosEntryCopy, Tcg2LogTables,
+    efi_config_tables, find_efi_config_table, firmware_handoff, EfiConfigTables, FirmwareHandoff,
+    SmbiosEntryCopy,
 };
 pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKind, RawBootInfo};
 

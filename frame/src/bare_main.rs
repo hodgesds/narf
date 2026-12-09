@@ -3674,20 +3674,23 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     // the resulting gap instead of assuming a log
                     // exists; a malformed log fails closed (nothing
                     // replayed) and is reported.
+                    // What efi_tpm_eventlog_init reported at handoff.
+                    if let Some(note) = narf_boot::tpm_eventlog::note() {
+                        let _ = writeln!(console::Writer, "  measured-boot: {}", note);
+                    }
                     match measure::ingest_firmware_event_log() {
                         Ok(ingest) => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  measured-boot: firmware event log ingested: {} main + {} final events{}",
+                                "  measured-boot: firmware event log ingested: {} main + {} final events",
                                 ingest.main_events,
-                                ingest.final_events,
-                                if ingest.full_chain { " (full chain)" } else { " (final-events only)" }
+                                ingest.final_events
                             );
                         }
                         Err(measure::FirmwareIngestError::NoFirmwareLog) => {
                             let _ = writeln!(
                                 console::Writer,
-                                "  measured-boot: no firmware event log published (non-EFI or no TCG2 table)"
+                                "  measured-boot: no firmware event log published (non-EFI or no TPM event log table)"
                             );
                         }
                         Err(e) => {
