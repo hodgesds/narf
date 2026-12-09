@@ -162,8 +162,8 @@ pub use policy::{
 pub use priority::{Priority, SchedClass, SmtSharePolicy, WorkKind};
 pub use stackful::{preempt_count, preempt_disable, PreemptGuard};
 pub use steal::{
-    current_steal_strategy_name, install_steal_strategy, set_default_steal_policy, LlcAwareSteal,
-    NumaAwareSteal, Pick2Steal, RandomSteal, Steal, StealError, StealStrategy,
+    current_steal_strategy_name, install_steal_strategy, llc_id, set_default_steal_policy,
+    LlcAwareSteal, NumaAwareSteal, Pick2Steal, RandomSteal, Steal, StealError, StealStrategy,
 };
 pub use user_policy::{
     alloc_user_task_id, inherit_user_scheduling, release_user_scheduling, set_user_scheduling,

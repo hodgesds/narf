@@ -44,6 +44,10 @@ remote-only search). Its permit spans actual queue probes and releases on return
 No search permit is touched when there are no possible donors. Cache geometry
 is discovered once on each x86 CPU during startup and cached; other architectures
 and unsupported CPUs report unknown LLC topology and retain NUMA fallback.
+`steal::llc_id(cpu)` publishes that per-CPU LLC identity for other subsystems
+(e.g. the sysfs per-LLC speculation-policy files); it returns `None` where the
+identity is unknown, which callers treat as "no LLC distinction", never as a
+group of its own.
 Hotplug/wake snapshots affect search effort only, never task ownership or wakeups.
 `NumaAwareSteal` remains the default full-scan policy, explicitly selectable as
 `steal_policy=full` (`numa` is an alias). It is the latency-oriented comparison

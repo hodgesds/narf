@@ -83,6 +83,11 @@ undelivered request can be cancelled. A failed transaction attempts to restore
 each touched CPU, including a CPU that returned a register error. Any failure
 to restore is reported to the caller. `speculation::reapply_protected()`
 only accepts an already protected CPU set and verifies that baseline again.
+`speculation::apply_to_mask(policy, mask)` and
+`speculation::reapply_protected_mask(mask)` are the per-domain forms: they
+move only the CPUs in `mask`, require every CPU in the mask to be online,
+and consult no state outside it. Re-applying the policy a CPU already runs
+is a no-op success, so enable/disable may repeat without limit.
 
 CPU masks handed to `apic::send_fixed_ipi` (reschedule, TLB shootdown,
 membarrier) and the panic-stop / stall NMIs name **logical** CPUs; each

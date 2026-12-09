@@ -15,7 +15,9 @@ use narf_lib::percpu::MAX_CPUS;
 /// Speculation-control policy for one logical CPU.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum Policy {
-    /// Remove the controls owned by this module.
+    /// Remove the controls owned by this module. A `CAP_SYS_ADMIN` write of
+    /// `disabled` to `speculation_control` is the operator asserting the
+    /// single-tenant trust domain this requires (filesystem spec §3).
     Disabled,
     /// Enable every supported control of the baseline the system selected.
     /// On x86_64 that is what `mitigations=` left of the Spectre v2 controls
