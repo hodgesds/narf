@@ -593,7 +593,8 @@ no `I2C_M_RECV_LEN`).
 
 `drm_i2c` is the vendor-neutral half: Linux adapter names
 (`amdgpu_dm_i2c_name`, `amdgpu_dm_aux_name`, `i915_gmbus_name`),
-`pci_parent`, and `register(card, bus)` / `unregister_card(card)` /
+`pci_parent`, and `register(card, bus)` / `unregister(adapter)` /
+`unregister_card(card)` (which also drops the card's DP AUX channels) /
 `adapters_of(card)`. `amdgpu_dm_i2c::install_apu_hdmi` (APU display
 bring-up) registers each APU HDMI connector (DCN2.1 / 3.1.x / 3.5) as
 `AMDGPU DM i2c hw bus <N>`, where N is its index in the VBIOS display-path
@@ -604,6 +605,38 @@ function bits `I2C | SMBUS_EMUL`. Not registered: APU DP/eDP links (DMUB
 AUX pads), the `AMDGPU DM aux hw bus <N>` I2C-over-AUX adapters (DMUB AUX
 has no I2C-over-AUX request), Navi48 (its native DDC runs only
 EDID/SCDC/DDC-CI-shaped transactions) and the OEM bus.
+
+DP AUX channels (`drm_dp_helper`, Linux 7.4 `drm_dp_helper.c`):
+`DpAux::new(name, bus, probe)` is `drm_dp_aux_init`. The driver supplies
+`DpAuxBus::lock() -> Box<dyn DpAuxTransfer>` (its existing AUX lock, Linux
+`hw_mutex`) whose `transfer(&mut AuxMsg)` is `drm_dp_aux.transfer`: it sets
+`msg.reply` and returns the byte count or a positive errno. `DpAux::dpcd_read`/`dpcd_write`
+are `drm_dp_dpcd_read`/`write` (`dpcd_access`: 32 tries, 500 us pause except
+after a timeout, first error; the `DP_TRAINING_PATTERN_SET` probe read when
+`probe`). `i2c_xfer` is `drm_dp_i2c_xfer` with `drm_dp_i2c_do_msg`'s rules
+(bare-address open and close, 16-byte chunks shrinking to a partial reply,
+`max(7, drm_dp_i2c_retry_count)` tries at 10 kHz, -EBUSY retried at once,
+seven extra tries on I2C DEFER, write status update after a short ACK or an
+I2C DEFER, NACK `-EREMOTEIO`). `DpAuxI2c` is the `ddc` adapter:
+`drm_dp_i2c_functionality` (`I2C | 10BIT_ADDR | SMBUS_EMUL |
+SMBUS_READ_BLOCK_DATA | SMBUS_BLOCK_PROC_CALL`), no native SMBus (the core
+emulates), errnos passed through, retries 3. `register(card, key, aux,
+parent)` is `drm_dp_aux_register` (aux device, then I2C adapter);
+`unregister_card(card)` and `channels_of(card)` follow it.
+
+`/dev/drm_dp_aux<N>` (`drm_dp_aux_dev`, Linux `drm_dp_aux_dev.c`): `init()`
+(`Stage::Subsys` initcall) creates `/sys/class/drm_dp_aux_dev` and the devfs
+provider; `register_devnode(aux, parent)` takes the lowest free minor below
+256 and makes `<parent>/drm_dp_aux_dev/drm_dp_aux<N>` (`/sys/devices/virtual/`
+without a parent) with `name`, `dev`, `uevent` (MAJOR/MINOR/DEVNAME) and
+`subsystem`/`device` links, the class and `/sys/dev/char/238:<N>` links, and
+the node, 0600 root. The char major is fixed at 238 (`AUX_MAJOR`; dynamic in
+Linux) and listed as `aux` in `/proc/devices`. The file position is the DPCD
+address: `llseek` is `fixed_size_llseek` over 1 MiB, `read`/`write` move
+16-byte chunks through `dpcd_read`/`dpcd_write` and return the bytes moved or
+the first chunk's error. Opening needs `CAP_SYS_RAWIO` (NARF policy, as for
+i2c-dev). `unregister_devnode` removes the device and links; open files then
+get ENODEV.
 
 `intel_gpu_vbt` parses the VBT (`validate_vbt`, `Vbt::parse`, `children`,
 `encoders(platform)`, `use_ssc`, `panel_type`, `edp_panel`, `psr_panel`,

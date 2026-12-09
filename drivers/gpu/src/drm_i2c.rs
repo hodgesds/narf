@@ -76,8 +76,10 @@ pub fn register(card: u64, bus: Arc<dyn I2cBus>) -> Option<Arc<I2cAdapter>> {
     Some(adapter)
 }
 
-/// `i2c_del_adapter` for every DDC bus of `card` (driver remove).
+/// `i2c_del_adapter` for every DDC bus of `card` (driver remove), its DP
+/// AUX channels' (`drm_dp_aux_unregister`) included.
 pub fn unregister_card(card: u64) -> usize {
+    let aux = crate::drm_dp_helper::unregister_card(card);
     let gone: Vec<Arc<I2cAdapter>> = {
         let mut cards = CARDS.lock();
         let mut gone = Vec::new();
@@ -94,7 +96,14 @@ pub fn unregister_card(card: u64) -> usize {
     for adapter in &gone {
         registry::del_adapter(adapter);
     }
-    gone.len()
+    aux + gone.len()
+}
+
+/// `i2c_del_adapter` for one adapter of a card (a DP AUX channel going
+/// away).
+pub fn unregister(adapter: &Arc<I2cAdapter>) -> bool {
+    CARDS.lock().retain(|(_, a)| !Arc::ptr_eq(a, adapter));
+    registry::del_adapter(adapter)
 }
 
 /// The DDC adapters registered for `card`, in registration order.

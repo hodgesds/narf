@@ -1333,6 +1333,9 @@ fn gen_devices() -> Vec<u8> {
     let _ = writeln!(s, "226 drm");
     let _ = writeln!(s, "234 nvme");
     let _ = writeln!(s, "235 ttyUSB");
+    // `drm_dp_aux_dev_init` `register_chrdev(0, "aux", ...)`, fixed at 238
+    // by narf-drivers-gpu's `drm_dp_aux_dev::AUX_MAJOR`.
+    let _ = writeln!(s, "238 aux");
     // `hidraw_init` `alloc_chrdev_region(..., "hidraw")`.
     let _ = writeln!(s, "{} hidraw", crate::hidraw::HIDRAW_MAJOR);
     let _ = writeln!(s);
