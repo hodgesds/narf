@@ -99,6 +99,39 @@ struct FsMounts {
 
 static FS_MOUNTS_TABLE: TaskMapTable<FsMounts> = [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
 
+/// Linux `struct path`: the dentry half and the mount half, pinned.
+///
+/// `dentry` keeps the directory itself alive across rename/unlink
+/// (`unhash` marks it dead without freeing it); `mount_id` names the
+/// attachment it belongs to — disambiguating bind mounts of one
+/// superblock, and naming the mount for umount-EBUSY and for `..`-up
+/// past a detached root; `active` is the superblock pin, the existing
+/// [`FsMounts`] half, unchanged.
+///
+/// L2 dual-writes these alongside the string tables; the strings stay
+/// authoritative and the pins are written but not read until L3 cuts
+/// resolution over to them. Refs #3177.
+#[derive(Clone)]
+pub struct FsPath {
+    /// The directory itself.
+    pub dentry: alloc::sync::Arc<narf_filesystem::Dentry>,
+    /// Which attachment the dentry belongs to.
+    pub mount_id: u64,
+    /// The superblock pin — `None` is the initial root, which nothing unmounts.
+    pub active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+}
+
+/// One fs_struct's two pins, keyed by [`fs_key`] exactly as the three
+/// string tables are today.
+#[derive(Clone)]
+pub struct FsPaths {
+    /// `None` = the initial root, as `ROOT_DIR_TABLE` has it today.
+    pub root: Option<FsPath>,
+    pub pwd: FsPath,
+}
+
+static FS_PATH_TABLE: TaskMapTable<FsPaths> = [const { TaskMapShard::new() }; TASK_MAP_SHARDS];
+
 /// Remove `task`'s entry from `table` and hand it back, so the caller drops
 /// it outside the shard lock (a superblock reference may be the last).
 fn task_map_take<V>(table: &TaskMapTable<V>, task: u64) -> Option<V> {
@@ -144,14 +177,23 @@ pub(crate) fn mount_active_at(
 
 /// Make `user_abs` (chroot-relative) `task`'s cwd, on the mount `active` —
 /// `set_fs_pwd`. Every task sharing its fs_struct sees the change.
+///
+/// `pin` is the resolved directory (`resolve_dir_dentry_absolute`), dual-
+/// written alongside the string cwd (Refs #3177). `None` — the dentry walk
+/// failed after validation, a rename/unlink racing the install — leaves
+/// the previous pin in place; the strings stay authoritative.
 pub(crate) fn set_fs_pwd(
     task: u64,
     user_abs: alloc::string::String,
     active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
 ) {
     let key = fs_key(task);
     task_map_set(&CWD_TABLE, key, user_abs);
-    set_fs_mount_key(key, false, active);
+    set_fs_mount_key(key, false, active.clone());
+    if let Some((dentry, mount_id)) = pin {
+        set_pwd_pin_key(key, FsPath { dentry, mount_id, active });
+    }
 }
 
 // ── personality(2) — the per-task execution domain ───────────────────
@@ -276,6 +318,7 @@ pub fn personality_of_pid(pid: u64) -> u32 {
 pub fn cwd_init() {
     task_map_init(&CWD_TABLE);
     task_map_init(&FS_MOUNTS_TABLE);
+    task_map_init(&FS_PATH_TABLE);
 }
 
 /// Reset the registry — test hook. Drops every per-task entry.
@@ -290,6 +333,13 @@ pub fn __test_cwd_reset() {
         released.push(shard.map.lock().replace(BTreeMap::new()));
     }
     drop(released);
+    // The pins go the same way: an entry holds a superblock reference
+    // through its `active`, which may be the last one.
+    let mut released_pins = alloc::vec::Vec::new();
+    for shard in &FS_PATH_TABLE {
+        released_pins.push(shard.map.lock().replace(BTreeMap::new()));
+    }
+    drop(released_pins);
 }
 
 // ── fs_struct sharing (CLONE_FS) ────────────────────────────────────
@@ -333,22 +383,25 @@ fn fs_users(users: &BTreeMap<u64, u64>, key: u64) -> u64 {
 }
 
 /// Copy the root and cwd behind `from` into the fs_struct keyed `to`,
-/// with a reference on each of their mounts (`copy_fs_struct`'s
-/// `path_get`s).
+/// with a reference on each of their mounts and on each of their dentries
+/// (`copy_fs_struct`'s `path_get`s).
 fn fs_copy_entries(from: u64, to: u64) {
     task_map_fork(&CWD_TABLE, from, to);
     if let Some(root) = root_dir_key_prefix(from) {
         set_root_dir_key(to, root);
     }
     task_map_fork(&FS_MOUNTS_TABLE, from, to);
+    task_map_fork(&FS_PATH_TABLE, from, to);
 }
 
 /// Drop the root and cwd of an fs_struct nobody uses any more, and the
-/// references they hold on their mounts (`free_fs_struct`'s `path_put`s).
+/// references they hold on their mounts and dentries (`free_fs_struct`'s
+/// `path_put`s).
 fn fs_drop_entries(key: u64) {
     task_map_remove(&CWD_TABLE, key);
     remove_root_dir_key(key);
     drop(task_map_take(&FS_MOUNTS_TABLE, key));
+    drop(task_map_take(&FS_PATH_TABLE, key));
 }
 
 /// `copy_fs`: under CLONE_FS the child shares the parent's fs_struct;
@@ -432,17 +485,121 @@ pub fn cwd_of(task: u64) -> alloc::string::String {
 /// chdir stores) for a directory that has not changed: `pivot_root` moves the
 /// root under it. The cwd keeps the mount reference it has. Every task
 /// sharing its fs_struct sees the change.
+///
+/// The pin is the same directory object, so it stays — but the pin entry
+/// must exist for the tables to stay in step, so one is synthesised from
+/// the initial mount when the task never chdir'd (Refs #3177).
 pub(crate) fn set_cwd(task: u64, path: &str) {
     task_map_set(&CWD_TABLE, fs_key(task), alloc::string::String::from(path));
+    ensure_fs_paths(task);
 }
 
 /// Make `active` the mount `task`'s cwd holds, its path unchanged —
 /// `chroot_fs_refs` moving a cwd at the old root onto the new one.
+///
+/// L2 leaves the pin's mount half alone here: the pin still names the
+/// old mount's id and superblock while the string half has moved on.
+/// The dentry half is still the right directory, so nothing read from
+/// the pin is wrong about *where* the cwd is — only about which mount
+/// it is on — and L5 (pivot_root via pins) re-pins the mount half.
+/// Refs #3177.
 pub(crate) fn set_fs_pwd_mount(
     task: u64,
     active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
 ) {
     set_fs_mount_key(fs_key(task), false, active);
+}
+
+// ── fs_struct pins (Refs #3177) ─────────────────────────────────────
+//
+// L2 dual-writes the pins alongside the string tables; nothing reads
+// them yet. L3 cuts resolution over to `resolve_from_pin`, L6 deletes
+// the string tables outright.
+
+/// The pinned cwd of `task`'s fs_struct, if one was installed — the
+/// `pwd` half of Linux's `fs_struct`.
+pub fn pwd_pin(task: u64) -> Option<FsPath> {
+    task_map_get(&FS_PATH_TABLE, fs_key(task)).map(|paths| paths.pwd)
+}
+
+/// The pinned root of `task`'s fs_struct — `None` when the task sees the
+/// initial root (no root pin installed) or has no pin entry at all.
+pub fn root_pin(task: u64) -> Option<FsPath> {
+    task_map_get(&FS_PATH_TABLE, fs_key(task)).and_then(|paths| paths.root)
+}
+
+/// The pin for the registry's initial mount as `task` sees it: the mount
+/// covering `/` in the task's namespace, its root dentry, its id, its
+/// superblock pin. This is what a task that never chdir'd or chrooted
+/// stands on, so it is the pin a fresh `FsPaths` entry starts with.
+/// `None` when no mount covers `/` — a test-only shape; a booted kernel
+/// always has one.
+fn initial_fs_path(task: u64) -> Option<FsPath> {
+    let (dentry, mount_id) = match mount_namespace_of(task) {
+        Some(ns) => ns.resolve_absolute_with_root_identity("/", |_fs, root, _rel, (id, _)| {
+            (root, id)
+        })?,
+        None => narf_filesystem::registry().resolve_absolute_with_root_identity(
+            "/",
+            |_fs, root, _rel, (id, _)| (root, id),
+        )?,
+    };
+    let active = mount_active_at(task, "/");
+    Some(FsPath { dentry, mount_id, active })
+}
+
+/// Upsert the pwd pin of the fs_struct keyed `key`, preserving the root
+/// pin. A new entry starts with `root: None` (the initial root).
+fn set_pwd_pin_key(key: u64, pwd: FsPath) {
+    let mut shard = FS_PATH_TABLE[task_map_shard(key)].map.lock();
+    let entries = shard.get_or_insert_with(BTreeMap::new);
+    match entries.get_mut(&key) {
+        Some(paths) => paths.pwd = pwd,
+        None => {
+            entries.insert(key, FsPaths { root: None, pwd });
+        }
+    }
+}
+
+/// Upsert the root pin of the fs_struct keyed `key`, preserving the pwd
+/// pin. A new entry starts with the initial pwd pin `initial_pwd` — the
+/// task's cwd is `/` on the initial mount until it chdirs. When
+/// `initial_pwd` is `None` the entry is left absent and the caller keeps
+/// the string-only state.
+fn set_root_pin_key(key: u64, root: FsPath, initial_pwd: Option<FsPath>) {
+    ensure_fs_paths_key(key, initial_pwd);
+    let mut shard = FS_PATH_TABLE[task_map_shard(key)].map.lock();
+    if let Some(paths) = shard
+        .as_mut()
+        .and_then(|entries| entries.get_mut(&key))
+    {
+        paths.root = Some(root);
+    }
+}
+
+/// Ensure the fs_struct keyed `key` has a pin entry, synthesising the
+/// initial pins when it has none. `initial_pwd` is `None` when the
+/// initial mount did not resolve, in which case nothing is created.
+fn ensure_fs_paths_key(key: u64, initial_pwd: Option<FsPath>) {
+    if task_map_get(&FS_PATH_TABLE, key).is_some() {
+        return;
+    }
+    let Some(pwd) = initial_pwd else {
+        return;
+    };
+    let mut shard = FS_PATH_TABLE[task_map_shard(key)].map.lock();
+    let entries = shard.get_or_insert_with(BTreeMap::new);
+    entries.entry(key).or_insert(FsPaths { root: None, pwd });
+}
+
+/// [`ensure_fs_paths_key`] for a task: the initial pwd pin comes from
+/// the task's own namespace.
+fn ensure_fs_paths(task: u64) {
+    let key = fs_key(task);
+    if task_map_get(&FS_PATH_TABLE, key).is_some() {
+        return;
+    }
+    ensure_fs_paths_key(key, initial_fs_path(task));
 }
 
 /// Collapse `.`/`..`/empty segments into a clean absolute path.
@@ -1584,6 +1741,43 @@ fn resolve_dir_absolute(path: &str) -> Option<alloc::sync::Arc<dyn narf_filesyst
         dentry.directory()
     })
     .flatten()
+}
+
+/// Resolve a host-absolute path to the directory dentry it names, plus the
+/// covering mount's id — the dentry half of a `struct path` for it, what
+/// `set_fs_pwd` / `set_fs_root` pin. Mirrors [`resolve_dir_absolute`]
+/// but keeps the dentry instead of the `DirOps`; a mount of a file has no
+/// directory at its exact root.
+///
+/// The directory walk does not follow symlinks (fast or slow path gives up
+/// on one), so a path that still names one is expanded first — the same
+/// expansion `sys_chdir` applies before its own walk. Resolves in the
+/// calling task's mount namespace, as [`resolve_dir_absolute`] does.
+/// `None` when the name does not resolve to a directory (including a
+/// symlink loop): the caller keeps the string state and leaves the pin
+/// alone. Refs #3177.
+fn resolve_dir_dentry_absolute(
+    path: &str,
+) -> Option<(
+    alloc::sync::Arc<narf_filesystem::Dentry>,
+    u64,
+)> {
+    fn walk(path: &str) -> Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)> {
+        current_resolve_absolute_with_root_identity(path, |fs, root, rel, (mount_id, _)| {
+            if rel.is_empty() && fs.root_file().is_some() {
+                return None;
+            }
+            if rel.is_empty() {
+                return Some((root, mount_id));
+            }
+            poll_blocking(narf_filesystem::resolve_directory_dentry_async(root, rel))
+                .and_then(Result::ok)
+                .map(|dentry| (dentry, mount_id))
+        })
+        .flatten()
+    }
+    walk(path)
+        .or_else(|| resolve_vfs_symlink_path(path, true).and_then(|expanded| walk(&expanded)))
 }
 
 /// Resolve a path to its file-shaped node in the current task's mount
@@ -6212,9 +6406,17 @@ fn root_dir_key_prefix(key: u64) -> Option<alloc::string::String> {
 
 /// Set `task`'s root, with a reference on the mount covering it
 /// (`set_fs_root`). Every task sharing its fs_struct sees the change.
-fn set_root_dir(task: u64, root: alloc::string::String) {
+///
+/// `pin` is the resolved root dentry (`resolve_dir_dentry_absolute`),
+/// dual-written alongside the string root (Refs #3177); `None` leaves
+/// the root pin as it is.
+fn set_root_dir(
+    task: u64,
+    root: alloc::string::String,
+    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
+) {
     let active = mount_active_at(task, &normalize_abs(&root));
-    set_fs_root(task, root, active);
+    set_fs_root(task, root, active, pin);
 }
 
 /// Where a cwd at host path `cwd_host` is seen from the new root after
@@ -6272,17 +6474,35 @@ pub(crate) fn pivot_cwd(
 /// re-expresses the cwd under it ([`pivot_cwd`]); a cwd moved under a root
 /// that did not move is left where it is when the new root falls outside
 /// that root.
+///
+/// The pins move with the strings: a moved root takes the new root's
+/// dentry (`new_root_pin`, resolved by the caller before the attach
+/// rearranged the spellings); a moved cwd keeps its dentry — the
+/// directory object does not change, only its spelling — so its pin is
+/// preserved, and its mount half goes stale exactly as the caller's does
+/// ([`set_fs_pwd_mount`]; L5 re-pins it). Refs #3177.
 pub(crate) fn chroot_fs_refs(
     task: u64,
     old_root: &str,
     new_root: &str,
     put_old: &str,
     active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    new_root_pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
 ) {
     let ns = mount_namespace_of(task);
     let caller = fs_key(task);
     let old_root = normalize_abs(old_root);
     let new_root = normalize_abs(new_root);
+    // The initial pwd pin for an fs_struct that has no pin entry yet —
+    // one that never chdir'd or chrooted, so its cwd is the initial
+    // mount's root. Resolved once: every task moved here shares the
+    // caller's mount namespace.
+    let initial_pwd = initial_fs_path(task);
+    let new_root_pin = new_root_pin.map(|(dentry, mount_id)| FsPath {
+        dentry,
+        mount_id,
+        active: active.clone(),
+    });
     let mut keys = alloc::collections::BTreeSet::new();
     for other in crate::task::task_ids() {
         let same_ns = match (mount_namespace_of(other), ns.as_ref()) {
@@ -6308,6 +6528,9 @@ pub(crate) fn chroot_fs_refs(
         if root == old_root {
             set_root_dir_key(key, new_root.clone());
             set_fs_mount_key(key, true, active.clone());
+            if let Some(pin) = &new_root_pin {
+                set_root_pin_key(key, pin.clone(), initial_pwd.clone());
+            }
             task_map_set(
                 &CWD_TABLE,
                 key,
@@ -6315,6 +6538,7 @@ pub(crate) fn chroot_fs_refs(
             );
             if cwd_moves {
                 set_fs_mount_key(key, false, active.clone());
+                ensure_fs_paths_key(key, initial_pwd.clone());
             }
             continue;
         }
@@ -6334,19 +6558,35 @@ pub(crate) fn chroot_fs_refs(
         if let Some(cwd) = in_frame {
             task_map_set(&CWD_TABLE, key, cwd);
             set_fs_mount_key(key, false, active.clone());
+            ensure_fs_paths_key(key, initial_pwd.clone());
         }
     }
 }
 
 /// Set `task`'s root to `root` on the mount `active` (`set_fs_root`).
+/// `pin` is the resolved root dentry (`resolve_dir_dentry_absolute`),
+/// dual-written alongside the string root (Refs #3177); `None` leaves
+/// the root pin as it is.
 pub(crate) fn set_fs_root(
     task: u64,
     root: alloc::string::String,
     active: Option<alloc::sync::Arc<narf_filesystem::SuperActive>>,
+    pin: Option<(alloc::sync::Arc<narf_filesystem::Dentry>, u64)>,
 ) {
     let key = fs_key(task);
     set_root_dir_key(key, root);
-    set_fs_mount_key(key, true, active);
+    set_fs_mount_key(key, true, active.clone());
+    if let Some((dentry, mount_id)) = pin {
+        let pin = FsPath { dentry, mount_id, active };
+        // A new entry starts with the initial pwd pin; an existing
+        // entry keeps the one it has.
+        let initial_pwd = if task_map_get(&FS_PATH_TABLE, key).is_none() {
+            initial_fs_path(task)
+        } else {
+            None
+        };
+        set_root_pin_key(key, pin, initial_pwd);
+    }
 }
 
 fn set_root_dir_key(key: u64, root: alloc::string::String) {
@@ -6396,7 +6636,12 @@ pub fn install_root_dir(task: u64, root: &str) -> bool {
     }
     let root = root.trim_end_matches('/');
     let root = if root.is_empty() { "/" } else { root };
-    set_root_dir(task, alloc::string::String::from(root));
+    // Dual-write (Refs #3177): pin the installed root dentry alongside
+    // the string root. A root that does not resolve yet (a test fixture
+    // path, a not-yet-mounted tree) installs the string only and leaves
+    // the root pin at the initial root.
+    let pin = resolve_dir_dentry_absolute(root);
+    set_root_dir(task, alloc::string::String::from(root), pin);
     true
 }
 
@@ -6414,6 +6659,15 @@ pub fn __test_root_dir_reset() {
         }
     }
     drop(released);
+    // The root pins go the same way (the pwd pins stay: a root reset is
+    // not a cwd reset).
+    let mut released_pins = alloc::vec::Vec::new();
+    for shard in &FS_PATH_TABLE {
+        if let Some(entries) = shard.map.lock().as_mut() {
+            released_pins.extend(entries.values_mut().filter_map(|paths| paths.root.take()));
+        }
+    }
+    drop(released_pins);
 }
 
 /// Rewrite `path` under the calling task's chroot, if any. Absolute
