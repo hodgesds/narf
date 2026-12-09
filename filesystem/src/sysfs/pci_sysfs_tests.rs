@@ -74,7 +74,8 @@ kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_kstrtoul);
 
 /// `resource` lines: three `0x%016llx` fields (`resource_show`), BAR
 /// flags as `decode_bar` builds them, every slot past the header type's
-/// BARs empty.
+/// BARs empty; 13 lines for an endpoint, 17 for a bridge, whose windows
+/// carry `pci_read_bridge_*`'s flags and whose fourth window is empty.
 fn smoke_sysfs_pci_resource_format() -> TestResult {
     use crate::sysfs::pci_bar_flags;
     // 32-bit memory, 64-bit prefetchable memory, I/O.
@@ -89,14 +90,38 @@ fn smoke_sysfs_pci_resource_format() -> TestResult {
             return TestResult::Fail("function without a resource file");
         };
         let lines: Vec<&str> = text.lines().collect();
-        if lines.len() != 7 || !text.ends_with('\n') {
-            return TestResult::Fail("resource is not seven lines");
+        let header = cfg_byte(&d, 0x0e).map(|h| h & 0x7f);
+        let bridge = matches!(header, Some(1 | 2));
+        if lines.len() != if bridge { 17 } else { 13 } || !text.ends_with('\n') {
+            return TestResult::Fail("resource is not 13 (endpoint) / 17 (bridge) lines");
         }
-        let nbars = match cfg_byte(&d, 0x0e).map(|h| h & 0x7f) {
+        let nbars = match header {
             Some(0) => 6,
             Some(1) => 2,
             _ => 1,
         };
+        const ZERO: &str = "0x0000000000000000 0x0000000000000000 0x0000000000000000";
+        if lines[7..13].iter().any(|l| *l != ZERO) {
+            return TestResult::Fail("a VF BAR line is not empty");
+        }
+        if bridge && lines[16] != ZERO {
+            return TestResult::Fail("the fourth bridge window is not empty");
+        }
+        if header == Some(1) {
+            let flags = |l: &str| {
+                l.rsplit(' ')
+                    .next()
+                    .and_then(|f| u64::from_str_radix(f.trim_start_matches("0x"), 16).ok())
+            };
+            let window_ok =
+                |l: &str, kind: u64| l == ZERO || flags(l).is_some_and(|f| f & kind == kind);
+            if !window_ok(lines[13], IORESOURCE_IO)
+                || !window_ok(lines[14], IORESOURCE_MEM)
+                || !window_ok(lines[15], IORESOURCE_MEM | IORESOURCE_PREFETCH)
+            {
+                return TestResult::Fail("bridge window flags differ from pci_read_bridge_*");
+            }
+        }
         for (i, line) in lines.iter().enumerate() {
             let fields: Vec<&str> = line.split(' ').collect();
             if fields.len() != 3

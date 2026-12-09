@@ -2634,9 +2634,15 @@ Each PCI parent also carries the files `pciutils` reads for `lspci -k` and
 `lspci -v`: `modalias` (the `pci:v…d…sv…sd…bc…sc…i…` string, the same
 value the `uevent` attribute's `MODALIAS=` key carries), `irq` (the
 first MSI vector while MSI is enabled, else the interrupt-line byte as a
-decimal number), and `resource` (seven `0x%016llx` `start end flags` lines:
-six BAR slots plus the expansion ROM, Linux `resource_show` format, flags as
-`decode_bar` builds them). BARs are sized once, at the first populate of a
+decimal number), and `resource` (`0x%016llx` `start end flags` lines in
+Linux `resource_show` format: six BAR slots, the expansion ROM and six SR-IOV
+VF BAR slots, 13 lines, plus four bridge windows, 17 lines, on a function
+with a subordinate bus; BAR flags as `decode_bar` builds them). VF BAR lines
+print as unassigned (NARF sizes VF BARs only when a driver enables SR-IOV).
+Bridge windows are read once from the base / limit registers as
+`pci_read_bridge_io` / `_mmio` / `_mmio_pref` read them, without Linux's
+write test for an optional window, and a disabled window or one at bus
+address 0 prints as zeros. BARs are sized once, at the first populate of a
 function no driver owns, with the bus crate's sizing ritual and only the
 BARs the header type has (two on a bridge, one on CardBus); a function
 first published while bound shows the sizing its driver did. The ROM line
