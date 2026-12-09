@@ -353,11 +353,13 @@ fn issue(inner: &Arc<dyn BlockQueue>, req: Req) -> (BoxedCompletion, Option<Cap<
 struct Tag {
     knobs: Arc<QueueKnobs>,
     hctx: usize,
+    /// The tag's number in its hardware queue (`rq->tag`).
+    num: u32,
 }
 
 impl Drop for Tag {
     fn drop(&mut self) {
-        self.knobs.stage.release(self.hctx, &self.knobs);
+        self.knobs.stage.release(self.hctx, self.num, &self.knobs);
     }
 }
 
@@ -738,8 +740,47 @@ impl Drop for PartFuture {
 struct Hctx {
     /// Tags in use.
     busy: u32,
+    /// Which tags are in use, bit `n` for tag `n` (`bitmap_tags`).
+    tags: Vec<u64>,
     /// Requests waiting for a tag, oldest first.
     waiting: VecDeque<Arc<Entry>>,
+}
+
+impl Hctx {
+    /// Take the lowest free tag. Only called below `nr_requests` in use,
+    /// so the number is below it too.
+    fn take_tag(&mut self) -> u32 {
+        let word = match self.tags.iter().position(|w| *w != u64::MAX) {
+            Some(i) => i,
+            None => {
+                self.tags.push(0);
+                self.tags.len() - 1
+            }
+        };
+        let bit = self.tags[word].trailing_ones();
+        self.tags[word] |= 1 << bit;
+        self.busy += 1;
+        word as u32 * 64 + bit
+    }
+
+    /// Return tag `num`.
+    fn put_tag(&mut self, num: u32) {
+        if let Some(w) = self.tags.get_mut(num as usize / 64) {
+            *w &= !(1 << (num % 64));
+        }
+        self.busy = self.busy.saturating_sub(1);
+    }
+}
+
+/// One hardware queue's tags, for `/sys/kernel/debug/block/<disk>/hctxN/`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HctxTags {
+    /// Tags in use.
+    pub busy: u32,
+    /// Bit `n` set while tag `n` is in use.
+    pub bitmap: Vec<u64>,
+    /// Requests waiting for a tag.
+    pub waiting: usize,
 }
 
 /// One task's plug.
@@ -786,10 +827,24 @@ impl Stage {
             .collect()
     }
 
-    /// Return a tag of `hctx` and dispatch what waits for it.
-    fn release(&self, hctx: usize, knobs: &QueueKnobs) {
+    /// Each hardware queue's tags (none before the first request).
+    pub(crate) fn hctx_tags(&self) -> Vec<HctxTags> {
+        self.st
+            .lock()
+            .hctx
+            .iter()
+            .map(|h| HctxTags {
+                busy: h.busy,
+                bitmap: h.tags.clone(),
+                waiting: h.waiting.len(),
+            })
+            .collect()
+    }
+
+    /// Return tag `num` of `hctx` and dispatch what waits for it.
+    fn release(&self, hctx: usize, num: u32, knobs: &QueueKnobs) {
         if let Some(h) = self.st.lock().hctx.get_mut(hctx) {
-            h.busy = h.busy.saturating_sub(1);
+            h.put_tag(num);
         }
         self.kick(hctx, knobs);
     }
@@ -809,12 +864,13 @@ impl Stage {
                 let Some(entry) = h.waiting.pop_front() else {
                     return;
                 };
-                h.busy += 1;
-                entry
+                (entry, h.take_tag())
             };
+            let (entry, num) = entry;
             let tag = Tag {
                 knobs: entry.knobs.clone(),
                 hctx,
+                num,
             };
             entry.dispatch(tag);
         }
@@ -1153,11 +1209,12 @@ impl Path<'_> {
         let charge = charge.take().expect("unmerged charge");
         let h = &mut st.hctx[hctx];
         if h.waiting.is_empty() && h.busy < knobs.nr_requests().max(1) {
-            h.busy += 1;
+            let num = h.take_tag();
             drop(st);
             let tag = Tag {
                 knobs: knobs.clone(),
                 hctx,
+                num,
             };
             let (owner, op, bytes) = charge.into_parts();
             let io = self.accounting.start_request(op, bytes, owner);

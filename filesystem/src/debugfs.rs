@@ -55,6 +55,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 
+mod blk_mq;
 mod sched_linux;
 mod tree;
 pub use sched_linux::sched_base_slice_ns;
@@ -251,6 +252,10 @@ pub(crate) fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Fs, "debugfs-wakeup-sources", || {
         create_wakeup_sources();
+        InitResult::Ok
+    });
+    narf_init::register(Stage::Fs, "debugfs-blk-mq", || {
+        blk_mq::init();
         InitResult::Ok
     });
 }

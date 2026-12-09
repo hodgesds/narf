@@ -95,6 +95,16 @@ The wireless drivers fill `ieee80211/phy<N>/` (see
 `wireless/specification/spec.md` §3.1.1).
 The USB core fills `usb/devices` (`narf_drivers_usb::usb_devices_debugfs`,
 see `drivers/usb/specification/spec.md`).
+`block/` (`debugfs::blk_mq`, block/blk-mq-debugfs.c) has a directory per
+registered whole disk, kept in step by a refresh hook; a disk with a
+request queue gets the queue files (`state` with the `run` / `start` /
+`kick` writes, `pm_only`, `poll_stat`, `requeue_list`, `zone_wplugs`),
+`hctx<N>/` per hardware queue (`state`, `flags`, `dispatch`, `ctx_map`,
+`tags_bitmap` from the block stage's numbered tags in
+`sbitmap_bitmap_show` form, `sched_tags`, `sched_tags_bitmap`, `active`,
+`dispatch_busy`, `type`) and `hctx<N>/cpu<M>/` (the three empty rq lists)
+for the CPUs it serves (`cpu % nr_hw_queues`). `busy` and `tags` are not
+published (no per-request records, no `sbitmap_queue`).
 `dynamic_debug/control` (0644, also `/proc/dynamic_debug/control`) reads
 and writes `narf_console::dynamic_debug`'s callsite table; a write over
 4095 bytes is `E2BIG`, a failing query `EINVAL`. `dyndbg=` boot parameters

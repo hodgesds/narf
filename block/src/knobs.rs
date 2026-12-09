@@ -595,6 +595,20 @@ impl QueueKnobs {
     pub fn tag_snapshot(&self) -> alloc::vec::Vec<(u32, usize)> {
         self.stage.snapshot()
     }
+
+    /// Each of the `nr_hw_queues` hardware queues' tags: which numbers are
+    /// in use (blk-mq debugfs `hctxN/tags_bitmap`).
+    pub fn hctx_tags(&self) -> alloc::vec::Vec<crate::dispatch::HctxTags> {
+        let mut tags = self.stage.hctx_tags();
+        tags.resize(self.nr_hw_queues() as usize, Default::default());
+        tags
+    }
+
+    /// `blk_mq_run_hw_queues`: dispatch what waits on every hardware queue
+    /// while it has free tags.
+    pub fn run_hw_queues(&self) {
+        self.stage.kick_all(self);
+    }
 }
 
 // ── request splitting (pure) ─────────────────────────────────────

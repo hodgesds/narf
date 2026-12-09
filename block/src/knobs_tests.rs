@@ -642,6 +642,13 @@ fn smoke_block_knobs_tag_limit_blocks() -> TestResult {
             counts.push(count);
         }
         let blocked = rig.q.queued() == 4 && rig.knobs.tag_snapshot() == [(4, 1)];
+        // Tags 0-3 are in use (`rq->tag`), the fifth has none.
+        let numbered = rig.knobs.hctx_tags()
+            == [crate::dispatch::HctxTags {
+                busy: 4,
+                bitmap: alloc::vec![0b1111],
+                waiting: 1,
+            }];
         // The device finishes the first request; its completion frees the
         // tag and the fifth goes out, waking its submitter.
         rig.q.complete(0);
@@ -650,10 +657,12 @@ fn smoke_block_knobs_tag_limit_blocks() -> TestResult {
             poll(f, w).is_some()
         };
         let released = rig.q.queued() == 5 && counts[4].0.load(Ordering::Relaxed) > 0;
+        // The fifth took the lowest free tag, the one just returned.
+        let reused = rig.knobs.hctx_tags()[0].bitmap == [0b1111];
         rig.q.complete_all();
         let mut done = [first, false, false, false, false];
         let all = drain(&mut futs, &mut done);
-        let idle = rig.knobs.tag_snapshot() == [(0, 0)];
+        let idle = rig.knobs.tag_snapshot() == [(0, 0)] && rig.knobs.hctx_tags()[0].bitmap == [0];
         for c in caps {
             narf_io::unregister(c);
         }
@@ -662,6 +671,9 @@ fn smoke_block_knobs_tag_limit_blocks() -> TestResult {
         }
         if !first || !released {
             return Err("a completion must hand its tag to the waiting request");
+        }
+        if !numbered || !reused {
+            return Err("tags are numbered lowest-free per hardware queue");
         }
         if !all || !idle {
             return Err("every request must complete and return its tag");
