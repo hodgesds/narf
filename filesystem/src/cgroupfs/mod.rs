@@ -2296,6 +2296,14 @@ impl DirOps for CgroupDir {
         Box::pin(async move { Ok(entries) })
     }
 
+    /// `kernfs_fop_readdir`: positions are name hashes, so a child cgroup
+    /// removed while its parent is listed (`rmdir` of each name a systemd
+    /// or `cgroup-tools` walk returns) moves no other name.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        let entries = crate::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
+        Box::pin(async move { Ok(entries) })
+    }
+
     fn mkdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, Arc<dyn DirOps>> {
         Box::pin(async move {
             if !valid_cgroup_name(name) {

@@ -3741,3 +3741,75 @@ kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_procs_never_lists_pid_zero
 );
+
+// ── kernfs readdir positions ────────────────────────────────────────
+
+/// `kernfs_fop_readdir`: a cgroup directory's positions are name hashes, so
+/// removing each child a read returned (a cgroup tree teardown) before the
+/// next read hides none of the others, and every position a read reported
+/// is at or above the hash of the entry it resumes at.
+fn smoke_cgroup_readdir_survives_rmdir_of_listed_children() -> TestResult {
+    const CHILDREN: usize = 48;
+    let root = root_dir();
+    let parent_name = "t_rd_parent";
+    let parent = match poll_once(root.mkdir(parent_name)) {
+        Some(Ok(dir)) => dir,
+        _ => return TestResult::Fail("mkdir of the parent cgroup failed"),
+    };
+    let mut created: alloc::vec::Vec<String> =
+        (0..CHILDREN).map(|i| alloc::format!("c{i:03}")).collect();
+    for name in &created {
+        if !matches!(poll_once(parent.mkdir(name)), Some(Ok(_))) {
+            return TestResult::Fail("mkdir of a child cgroup failed");
+        }
+    }
+    let mut removed = alloc::vec::Vec::new();
+    let mut pos = crate::DIR_POS_FIRST;
+    let mut reads = 0usize;
+    let result = 'reads: loop {
+        let batch = match poll_once(parent.readdir_async(pos, 7)) {
+            Some(Ok(batch)) => batch,
+            _ => break Err("readdir_async failed"),
+        };
+        reads += 1;
+        if reads > CHILDREN * 4 {
+            break Err("readdir_async kept returning entries");
+        }
+        let Some(last) = batch.last() else {
+            break Ok(());
+        };
+        pos = last.next;
+        for entry in batch {
+            if entry.next <= crate::kernfs_name_hash(&entry.name)
+                || entry.next > crate::KERNFS_DIR_POS_END
+            {
+                break 'reads Err("an entry's next is not past its own name hash");
+            }
+            if entry.file_type == FileType::Dir {
+                if !matches!(poll_once(parent.rmdir(&entry.name)), Some(Ok(()))) {
+                    break 'reads Err("rmdir of a listed child cgroup failed");
+                }
+                removed.push(entry.name);
+            }
+        }
+    };
+    for name in &created {
+        let _ = poll_once(parent.rmdir(name));
+    }
+    let _ = poll_once(root.rmdir(parent_name));
+    if let Err(why) = result {
+        return TestResult::Fail(why);
+    }
+    created.sort_unstable();
+    removed.sort_unstable();
+    if removed != created {
+        return TestResult::Fail(
+            "a read skipped or repeated a child cgroup while they were removed",
+        );
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/cgroupfs/readdir",
+    smoke_cgroup_readdir_survives_rmdir_of_listed_children
+);

@@ -1690,6 +1690,12 @@ impl DirStream {
     pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>>;
     pub fn set<T: Any + Send + Sync>(&self, state: Option<Arc<T>>);
 }
+
+// kernfs (sysfs, cgroupfs, resctrl) positions.
+pub const KERNFS_DIR_POS_END: u64 = i32::MAX as u64;
+pub fn kernfs_name_hash(name: &str) -> u64;
+pub fn readdir_by_name_hash(entries: Vec<(String, FileType)>, pos: u64, max: usize)
+    -> Vec<ReaddirEntry>;
 ```
 
 A directory description's file position is Linux's `dir_context::pos`: a
@@ -1716,6 +1722,7 @@ call returns (`rm -r`, `find -delete`) sees every remaining name once.
 | FAT | byte offset of the entry's first slot; `next` is the slot after its short entry; position 2 is byte 0; an unaligned position is `NotFound` (ENOENT) | `fat_readdir` |
 | MINIX | slot offset, rounded up to a slot | `minix_readdir` |
 | procfs root | fixed entries from 2, `self`/`thread-self` at 256/257, process `n` at `258 + n` | `proc_root_readdir`, `proc_pid_readdir` |
+| sysfs, cgroupfs, resctrl (kernfs) | `kernfs_name_hash` of the name; entries in (hash, name) order; `INT_MAX` after the last | `kernfs_fop_readdir` |
 | overlayfs | ordinal in the merged listing the open took at its first read or last rewind to `DIR_POS_FIRST`, kept in its `DirStream`; names removed later are still listed, names added later are not, until a rewind | `ovl_iterate` (`ovl_dir_cache`) |
 | procfs per-pid fixed tables, registry directories, others | ordinal from `DIR_POS_FIRST` (`readdir_by_ordinal`, the default) | `proc_pident_readdir`, `proc_readdir_de` (both ordinal); `dcache_readdir` cursor |
 
@@ -1730,10 +1737,12 @@ not in hash order with hash cookies (`ext4_dx_readdir`), so an entry a leaf
 split moves while a listing is in progress can be skipped or repeated;
 btrfs does not snapshot the directory's last index at open
 (`btrfs_opendir`'s `last_index`), so a name renamed within a directory
-during a listing can be listed again under its new index; directories still on the
-ordinal default whose entry set changes (sysfs, cgroupfs, resctrl, devpts,
-procfs `<pid>/fd` and `<pid>/task`, FUSE, 9p, debugfs, securityfs,
-mqueuefs, exFAT, UDF) shift positions when an entry before the
+during a listing can be listed again under its new index; kernfs
+directories do not keep the node a read stopped at (`file->private_data`),
+so a read resumed inside a group of names with one 31-bit hash starts that
+group again (names repeat, none are skipped); and directories still on the ordinal default
+whose entry set changes (devpts, procfs `<pid>/fd` and `<pid>/task`, FUSE,
+9p, debugfs, securityfs, mqueuefs, exFAT, UDF) shift positions when an entry before the
 reader's is removed. The NARF-native `listdir` keeps its ordinal cursor.
 
 ### 3.5 Mount

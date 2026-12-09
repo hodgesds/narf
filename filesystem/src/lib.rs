@@ -1416,6 +1416,79 @@ impl DirStream {
     }
 }
 
+/// The end of a kernfs directory: `kernfs_fop_readdir` leaves `ctx->pos`
+/// at `INT_MAX` once it has emitted the last entry, and no name hashes there.
+pub const KERNFS_DIR_POS_END: u64 = i32::MAX as u64;
+
+/// Linux `kernfs_name_hash` for a name with no namespace tag: the
+/// `full_name_hash` of the name with salt 0, cut to 31 bits, kept off 0 and 1
+/// (`.` and `..`) and below `INT_MAX` (the end of the directory). It is the
+/// directory position of the name in sysfs and cgroupfs. Bytes are taken
+/// unsigned, as on arm64 (`char` is signed on x86_64, which only changes the
+/// hash of non-ASCII names).
+pub fn kernfs_name_hash(name: &str) -> u64 {
+    // `init_name_hash(0)`, then `partial_name_hash` per byte.
+    let hash = name.bytes().fold(0u64, |hash, c| {
+        let c = u64::from(c);
+        hash.wrapping_add(c << 4)
+            .wrapping_add(c >> 4)
+            .wrapping_mul(11)
+    });
+    // `end_name_hash`: `hash_long(hash, 32)` = `hash_64`.
+    let hash = (hash.wrapping_mul(0x61C8_8646_80B5_83EB) >> 32) & 0x7fff_ffff;
+    // Reserve 0, 1 and `INT_MAX`.
+    if hash < DIR_POS_FIRST {
+        hash + 2
+    } else {
+        hash.min(KERNFS_DIR_POS_END - 1)
+    }
+}
+
+/// [`DirOps::readdir_async`] for a kernfs directory (sysfs, cgroupfs) —
+/// Linux `kernfs_fop_readdir`. The entries are listed in order of
+/// ([`kernfs_name_hash`], name), as the kernfs rbtree holds them, and an
+/// entry's position is its hash: a read at `pos` starts with the first
+/// entry whose hash is at least `pos`, each entry's `next` is the hash of
+/// the one after it, and the last one's is [`KERNFS_DIR_POS_END`]. Removing
+/// a name the reader has not reached, or one it has, moves no other name.
+///
+/// Linux also keeps the node it stopped at in `file->private_data`, which
+/// tells apart names whose hashes collide; without it a read resumed inside
+/// such a group starts again at its first name, so the group's names can be
+/// returned twice, never skipped.
+pub fn readdir_by_name_hash(
+    entries: Vec<(String, FileType)>,
+    pos: u64,
+    max: usize,
+) -> Vec<ReaddirEntry> {
+    if pos >= KERNFS_DIR_POS_END {
+        return Vec::new();
+    }
+    let mut hashed: Vec<(u64, String, FileType)> = entries
+        .into_iter()
+        .map(|(name, file_type)| (kernfs_name_hash(&name), name, file_type))
+        .collect();
+    hashed.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let start = hashed.partition_point(|entry| entry.0 < pos);
+    let nexts: Vec<u64> = hashed
+        .iter()
+        .skip(start + 1)
+        .map(|entry| entry.0)
+        .chain(core::iter::once(KERNFS_DIR_POS_END))
+        .take(max)
+        .collect();
+    hashed
+        .into_iter()
+        .skip(start)
+        .zip(nexts)
+        .map(|((_, name, file_type), next)| ReaddirEntry {
+            name,
+            file_type,
+            next,
+        })
+        .collect()
+}
+
 // ── FileOps / DirOps ───────────────────────────────────────────────
 
 /// Driver-owned completion primitive exposed through a DRM `sync_file`.

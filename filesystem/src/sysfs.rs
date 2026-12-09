@@ -5868,6 +5868,12 @@ impl DirOps for SysRoot {
         let r = self.enumerate(cursor, max);
         Box::pin(async move { Ok(r) })
     }
+
+    /// `kernfs_fop_readdir`: positions are name hashes.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        let entries = crate::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
+        Box::pin(async move { Ok(entries) })
+    }
 }
 
 /// A directory that mirrors a `Kobject` node's children + attributes.
@@ -5983,6 +5989,13 @@ impl DirOps for SysKobjDir {
         // sysfs directory read-dir comes back empty.
         let r = self.enumerate(cursor, max);
         Box::pin(async move { Ok(r) })
+    }
+
+    /// `kernfs_fop_readdir`: positions are name hashes, so a device or
+    /// attribute removed while a directory is listed moves no other name.
+    fn readdir_async<'a>(&'a self, pos: u64, max: usize) -> FsFuture<'a, Vec<crate::ReaddirEntry>> {
+        let entries = crate::readdir_by_name_hash(self.enumerate(0, usize::MAX), pos, max);
+        Box::pin(async move { Ok(entries) })
     }
 }
 
