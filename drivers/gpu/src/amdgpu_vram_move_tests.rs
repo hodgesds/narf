@@ -178,6 +178,10 @@ fn setup(card: u32) -> Fixture {
     // and every object have been dropped; no hardware accesses these mappings.
     let pool = unsafe { crate::amdgpu_vram::Pool::from_owned_range(map, FB_BASE) }.unwrap();
     let held: &[core::ops::Range<u64>] = &[];
+    // SAFETY: HIDDEN_ORIGIN is 4 KiB-aligned and lies past the 1 MiB
+    // visible pool at FB_BASE, so no CPU mapping reaches this range and it
+    // does not overlap the visible pool; `held` is empty, so every byte of
+    // the 1 MiB is exclusively this fixture's hidden pool.
     let hidden =
         unsafe { crate::amdgpu_vram::UnmappedPool::from_owned(HIDDEN_ORIGIN, 1 << 20, held) }
             .unwrap();
