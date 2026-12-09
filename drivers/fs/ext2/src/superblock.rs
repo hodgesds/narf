@@ -207,6 +207,10 @@ pub struct Superblock {
     /// `s_want_extra_isize` (offset 350). Fresh ext4 inodes reserve this many
     /// bytes beyond the original 128-byte body for checksum/timestamp fields.
     pub want_extra_isize: u16,
+    /// `s_min_extra_isize` (offset 348). Every inode has at least this many
+    /// extra bytes; Linux rejects the mount when it (or
+    /// `s_want_extra_isize`) exceeds `s_inode_size - 128` (audit row S9).
+    pub min_extra_isize: u16,
     /// `s_orphan_file_inum` (offset 640), when `COMPAT_ORPHAN_FILE`
     /// is enabled.
     pub orphan_file_inum: u32,
@@ -251,6 +255,71 @@ pub const EXT2_VALID_FS: u16 = 0x0001;
 /// `s_state` "filesystem has errors detected". Mostly informational
 /// for the mount path — we still trigger journal replay.
 pub const EXT2_ERROR_FS: u16 = 0x0002;
+
+/// `EXT4_MAX_BLOCK_LOG_SIZE - EXT4_MIN_BLOCK_LOG_SIZE` (Linux
+/// `fs/ext4/super.c::ext4_load_super`): the largest `s_log_block_size`
+/// Linux mounts. Block size is `1024 << s_log_block_size`, so this caps
+/// it at 64 KiB — and keeps `block_size()`'s shift in range.
+pub const MAX_LOG_BLOCK_SIZE: u32 = 6;
+/// `EXT4_GOOD_OLD_INODE_SIZE` — the inode size of a rev-0 volume, and
+/// the minimum of a rev-1 volume.
+pub const GOOD_OLD_INODE_SIZE: u16 = 128;
+/// `EXT4_GOOD_OLD_FIRST_INO` — the first non-reserved inode.
+pub const GOOD_OLD_FIRST_INO: u32 = 11;
+/// `EXT4_MIN_DESC_SIZE_64BIT` — smallest group-descriptor size with 64BIT.
+pub const MIN_DESC_SIZE_64BIT: u16 = 64;
+/// `EXT4_MAX_DESC_SIZE` (`EXT4_MIN_BLOCK_SIZE`) — largest group-descriptor
+/// size. A descriptor never spans more than one (minimum-size) block,
+/// which is also what keeps `gdt_blocks`' `block_size / desc_size`
+/// divisor nonzero (audit row M3).
+pub const MAX_DESC_SIZE: u16 = 1024;
+
+/// Why a superblock's geometry was refused at mount.
+///
+/// One variant per audit row (cluster A, rows S1–S9 + M3), mirroring the
+/// EINVAL rejections in Linux v7.3 `fs/ext4/super.c` (`ext4_load_super`,
+/// `ext4_inode_info_init`, `ext4_block_group_meta_init`,
+/// `ext4_check_geometry`). The mount path maps every variant to
+/// `FsError::InvalidData` (EINVAL).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum GeometryError {
+    /// S3: `s_log_block_size > 6` (`ext4_load_super`).
+    BadLogBlockSize(u32),
+    /// S8: rev-1 `s_first_ino < 11` (`ext4_inode_info_init`).
+    BadFirstIno(u32),
+    /// S7: rev-1 `s_inode_size` is < 128, not a power of two, or larger
+    /// than the block size (`ext4_inode_info_init`).
+    BadInodeSize(u16),
+    /// S9: with `EXTRA_ISIZE`, `s_want_extra_isize` or
+    /// `s_min_extra_isize` exceeds `s_inode_size - 128`
+    /// (`ext4_inode_info_init`).
+    BadExtraIsize { want: u16, min: u16, max: u16 },
+    /// S6: with 64BIT, `s_desc_size` is < 64, > 1024, or not a power of
+    /// two (`ext4_block_group_meta_init`).
+    BadDescSize(u16),
+    /// S1: `s_blocks_per_group == 0` (`ext4_block_group_meta_init`).
+    BlocksPerGroupZero,
+    /// S2: `s_inodes_per_group` is zero, below one block's worth of
+    /// inodes, above one block bitmap's worth, or misaligned
+    /// (`ext4_block_group_meta_init`).
+    BadInodesPerGroup(u32),
+    /// S4: `s_blocks_count` exceeds the device (`ext4_check_geometry`).
+    BlocksCountExceedsDevice,
+    /// S4: `s_first_data_block >= s_blocks_count` (`ext4_check_geometry`).
+    FirstDataBlockBeyondEnd,
+    /// S4: `s_first_data_block == 0` with a 1 KiB block size
+    /// (`ext4_check_geometry`).
+    FirstDataBlockZero,
+    /// S4: the group count exceeds `(1 << 32) - desc_per_block`
+    /// (`ext4_check_geometry`).
+    GroupCountTooLarge(u64),
+    /// S4 (adjacent check in the same `ext4_check_geometry`): `s_inodes_count
+    /// != groups * s_inodes_per_group`.
+    InodesCountMismatch {
+        inodes_count: u32,
+        groups_times_ipg: u64,
+    },
+}
 
 impl Superblock {
     /// Decode a superblock from a 1024-byte (or larger) buffer
@@ -345,6 +414,11 @@ impl Superblock {
         } else {
             0
         };
+        let min_extra_isize = if buf.len() >= 350 {
+            u16::from_le_bytes([buf[348], buf[349]])
+        } else {
+            0
+        };
         let orphan_file_inum = if buf.len() >= 644 {
             u32::from_le_bytes([buf[640], buf[641], buf[642], buf[643]])
         } else {
@@ -406,6 +480,7 @@ impl Superblock {
             checksum_seed,
             hash_seed,
             want_extra_isize,
+            min_extra_isize,
             orphan_file_inum,
             def_hash_version,
             flags,
@@ -504,6 +579,127 @@ impl Superblock {
         Ok(())
     }
 
+    /// Validate the decoded geometry the way Linux does at mount, before
+    /// any of it is used in a division or an allocation.
+    ///
+    /// Mirrors, in Linux's order, `ext4_load_super` (S3),
+    /// `ext4_inode_info_init` (S8, S7, S9), `ext4_block_group_meta_init`
+    /// (S6, S1, S2) and `ext4_check_geometry` (S4). `device_capacity_blocks`
+    /// and `device_logical_block_size` are the backing device's size in its
+    /// own logical blocks; a zero capacity skips the device-size check,
+    /// matching Linux's `if (blocks_count && ...)` guard.
+    ///
+    /// Callers must run this before `block_size()`, `block_group_count()`
+    /// or any other geometry consumer: those assume validated geometry and
+    /// divide by its fields unchecked. A corrupt superblock is EINVAL here,
+    /// never a mount-time panic (audit cluster A, rows S1–S9 + M3).
+    pub fn check_geometry(
+        &self,
+        device_capacity_blocks: u64,
+        device_logical_block_size: u32,
+    ) -> Result<(), GeometryError> {
+        // S3 first: every later step calls `block_size()`, whose shift is
+        // only in range once `log_block_size <= 6`.
+        if self.log_block_size > MAX_LOG_BLOCK_SIZE {
+            return Err(GeometryError::BadLogBlockSize(self.log_block_size));
+        }
+        let bs = self.block_size();
+
+        // S8, S7, S9 — Linux `ext4_inode_info_init`; rev-0 volumes force
+        // the good-old values in `parse`, so only rev-1+ is checked here.
+        if self.rev_level != 0 {
+            if self.first_ino_field < GOOD_OLD_FIRST_INO {
+                return Err(GeometryError::BadFirstIno(self.first_ino_field));
+            }
+            if self.inode_size < GOOD_OLD_INODE_SIZE
+                || !self.inode_size.is_power_of_two()
+                || u32::from(self.inode_size) > bs
+            {
+                return Err(GeometryError::BadInodeSize(self.inode_size));
+            }
+        }
+        // S9 — gated exactly as Linux gates it: only when the inode is
+        // larger than the good-old body AND the volume claims EXTRA_ISIZE.
+        // Without the feature Linux ignores the fields entirely.
+        if self.inode_size > GOOD_OLD_INODE_SIZE
+            && self.feature_ro_compat & ro_compat::EXTRA_ISIZE != 0
+        {
+            let max = self.inode_size - GOOD_OLD_INODE_SIZE;
+            if self.want_extra_isize > max || self.min_extra_isize > max {
+                return Err(GeometryError::BadExtraIsize {
+                    want: self.want_extra_isize,
+                    min: self.min_extra_isize,
+                    max,
+                });
+            }
+        }
+
+        // S6 — Linux `ext4_block_group_meta_init`. Without 64BIT the
+        // descriptor size is forced to 32 (see `effective_desc_size`), so
+        // the field is only meaningful — and only checked — with 64BIT.
+        // The 1024 cap is also what keeps `gdt_blocks`' `block_size /
+        // desc_size` divisor nonzero (M3): `desc_size <= 1024 <= bs`.
+        if self.feature_incompat & incompat::SIXTYFOURBIT != 0
+            && (self.desc_size < MIN_DESC_SIZE_64BIT
+                || self.desc_size > MAX_DESC_SIZE
+                || !self.desc_size.is_power_of_two())
+        {
+            return Err(GeometryError::BadDescSize(self.desc_size));
+        }
+
+        // S1 + S2 — Linux `ext4_block_group_meta_init`. `inodes_per_block`
+        // is nonzero here: S7 already bounded `inode_size <= block_size`.
+        if self.blocks_per_group == 0 {
+            return Err(GeometryError::BlocksPerGroupZero);
+        }
+        let inodes_per_block = bs / u32::from(self.inode_size);
+        if self.inodes_per_group < inodes_per_block
+            || self.inodes_per_group > bs * 8
+            || self.inodes_per_group % 8 != 0
+            || self.inodes_per_group % inodes_per_block != 0
+        {
+            return Err(GeometryError::BadInodesPerGroup(self.inodes_per_group));
+        }
+
+        // S4 — Linux `ext4_check_geometry`.
+        let total = self.total_blocks();
+        let device_fs_blocks = if device_capacity_blocks == 0 {
+            0
+        } else {
+            let blocks = (device_capacity_blocks as u128 * u128::from(device_logical_block_size))
+                / u128::from(bs);
+            u64::try_from(blocks).unwrap_or(u64::MAX)
+        };
+        if device_fs_blocks != 0 && total > device_fs_blocks {
+            return Err(GeometryError::BlocksCountExceedsDevice);
+        }
+        if u64::from(self.first_data_block) >= total {
+            return Err(GeometryError::FirstDataBlockBeyondEnd);
+        }
+        if self.first_data_block == 0 && self.log_block_size == 0 {
+            return Err(GeometryError::FirstDataBlockZero);
+        }
+        // Group count in u128: `total + blocks_per_group` can overflow u64
+        // when a corrupt superblock claims near-2^64 blocks.
+        let groups = (total as u128 - u128::from(self.first_data_block))
+            .div_ceil(u128::from(self.blocks_per_group));
+        let desc_per_block = u128::from(bs) / u128::from(self.effective_desc_size() as u64);
+        if groups > ((1u128 << 32) - desc_per_block) {
+            return Err(GeometryError::GroupCountTooLarge(
+                u64::try_from(groups).unwrap_or(u64::MAX),
+            ));
+        }
+        // Bounded above by 2^32 - 1, so this and the product below fit u64.
+        let groups_u64 = groups as u64;
+        if u64::from(self.inodes_count) != groups_u64 * u64::from(self.inodes_per_group) {
+            return Err(GeometryError::InodesCountMismatch {
+                inodes_count: self.inodes_count,
+                groups_times_ipg: groups_u64 * u64::from(self.inodes_per_group),
+            });
+        }
+        Ok(())
+    }
+
     /// True iff the volume uses extent trees (vs ext2's indirect
     /// block pointers). Inode 0x80 i_flags carries a per-file
     /// extents bit too, but the volume-wide
@@ -540,6 +736,11 @@ impl Superblock {
     /// it: `DIV_ROUND_UP(blocks_count - first_data_block, blocks_per_group)`.
     /// Group 0 starts at `s_first_data_block` (1 on a 1 KiB-block volume),
     /// so counting from block 0 could add a group that does not exist.
+    ///
+    /// Divides by `blocks_per_group` unchecked: callers must have run
+    /// [`Self::check_geometry`] first (the mount path does, in
+    /// `read_geometry`, before any use of this). After validation the
+    /// count is below 2^32, so the `as u32` truncation is exact.
     pub fn block_group_count(&self) -> u32 {
         self.total_blocks()
             .saturating_sub(self.first_data_block as u64)

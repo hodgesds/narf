@@ -590,6 +590,7 @@ fn build_ext2_image(file_data: &[u8]) -> Vec<u8> {
     put_u32(sb, 40, INODES_PER_GROUP); // inodes_per_group
     put_u16(sb, 56, 0xEF53); // magic
     put_u32(sb, 76, 1); // s_rev_level = 1 (so s_inode_size is honoured)
+    put_u32(sb, 84, 11); // s_first_ino (rev-1 volumes must name it; Linux rejects < 11)
     put_u16(sb, 88, INODE_SIZE); // s_inode_size
 
     // ── Block group descriptor at start of block 2 ──────────────
@@ -1524,6 +1525,7 @@ fn build_ext4_extent_image_sized(file_data: &[u8], inode_size: u16) -> Vec<u8> {
     put_u32(&mut img, sb + 40, INODES_PER_GROUP);
     put_u16(&mut img, sb + 56, 0xEF53); // magic
     put_u32(&mut img, sb + 76, 1); // s_rev_level = 1
+    put_u32(&mut img, sb + 84, 11); // s_first_ino (rev-1 volumes must name it; Linux rejects < 11)
     put_u16(&mut img, sb + 88, inode_size);
     put_u32(&mut img, sb + 96, 0x40); // s_feature_incompat = INCOMPAT_EXTENTS
     if inode_size > 128 {
@@ -8192,4 +8194,267 @@ fn smoke_ext4_inode_blocks_high_half_follows_huge_file() -> TestResult {
 kernel_test_in!(
     "drivers/fs/ext2",
     smoke_ext4_inode_blocks_high_half_follows_huge_file
+);
+
+// ── Superblock geometry validation (audit cluster A, rows S1–S9 + M3) ──
+//
+// Every test corrupts one geometry field of a mountable fixture and
+// asserts the mount is REFUSED with an error — never a panic, never a
+// hung or half-mounted volume. Linux v7.3 `fs/ext4/super.c`
+// (`ext4_load_super`, `ext4_inode_info_init`,
+// `ext4_block_group_meta_init`, `ext4_check_geometry`) rejects each of
+// these with EINVAL; NARF maps the rejection to `FsError::InvalidData`.
+
+/// Mount `img` on a 512-byte-LBS RAM device. `Some(Ok(()))` mounts,
+/// `Some(Err(e))` is a refusal, `None` means the mount future did not
+/// resolve in one poll.
+fn try_mount(img: Vec<u8>) -> Option<Result<(), narf_filesystem::FsError>> {
+    use narf_block::ram::RamBlockDevice;
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, img);
+    match poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(_)) => Some(Ok(())),
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
+    }
+}
+
+/// `build_ext2_image` with the 32-bit superblock field at `off` (relative
+/// to the superblock, which starts at byte 1024 of the image) overwritten.
+fn corrupt_ext2_u32(off: usize, v: u32) -> Vec<u8> {
+    let mut img = build_ext2_image(b"data");
+    put_u32(&mut img, 1024 + off, v);
+    img
+}
+
+/// `build_ext2_image` with the 16-bit superblock field at `off` (relative
+/// to the superblock) overwritten.
+fn corrupt_ext2_u16(off: usize, v: u16) -> Vec<u8> {
+    let mut img = build_ext2_image(b"data");
+    put_u16(&mut img, 1024 + off, v);
+    img
+}
+
+// S1: `s_blocks_per_group == 0` — `block_group_count()` divides by it.
+fn smoke_ext4_rejects_zero_blocks_per_group() -> TestResult {
+    if !matches!(try_mount(corrupt_ext2_u32(32, 0)), Some(Err(_))) {
+        return TestResult::Fail("mount accepted s_blocks_per_group = 0");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_zero_blocks_per_group);
+
+// S2: `s_inodes_per_group` zero, below one block's worth of inodes,
+// misaligned, or above one block bitmap's worth (1 KiB block, 128-byte
+// inodes: inodes-per-block is 8, the bitmap holds 8192).
+fn smoke_ext4_rejects_bad_inodes_per_group() -> TestResult {
+    for ipg in [0u32, 4, 20, 8193] {
+        if !matches!(try_mount(corrupt_ext2_u32(40, ipg)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted a bad s_inodes_per_group");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_inodes_per_group);
+
+// S3: `s_log_block_size` above 6 (7 → 128 KiB blocks; 32 wraps the shift
+// in `block_size()`).
+fn smoke_ext4_rejects_bad_log_block_size() -> TestResult {
+    for log in [7u32, 32] {
+        if !matches!(try_mount(corrupt_ext2_u32(24, log)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted a bad s_log_block_size");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_log_block_size);
+
+// S4: `s_blocks_count` past the device (64-block fixture image).
+fn smoke_ext4_rejects_blocks_count_past_device() -> TestResult {
+    if !matches!(try_mount(corrupt_ext2_u32(4, 128)), Some(Err(_))) {
+        return TestResult::Fail("mount accepted s_blocks_count past the device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_rejects_blocks_count_past_device
+);
+
+// S4: `s_first_data_block` beyond the end, and 0 with a 1 KiB block size.
+fn smoke_ext4_rejects_bad_first_data_block() -> TestResult {
+    for first in [0u32, 64] {
+        if !matches!(try_mount(corrupt_ext2_u32(20, first)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted a bad s_first_data_block");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_first_data_block);
+
+// S4: the group count past `(1 << 32) - desc_per_block`. No device image
+// can hold that many groups, so this runs at the validator level: a
+// filesystem claiming near-2^64 blocks on a device as large as itself.
+fn smoke_ext4_rejects_group_count_overflow() -> TestResult {
+    use crate::superblock::GeometryError;
+
+    let sb = match sb_bytes_with(|b| {
+        put_u32(b, 0, 32); // s_inodes_count
+        put_u32(b, 4, 0xFFFF_FFFF); // s_blocks_count
+        put_u32(b, 20, 1); // s_first_data_block
+        put_u32(b, 24, 0); // s_log_block_size → 1024
+        put_u32(b, 32, 1); // s_blocks_per_group
+        put_u32(b, 40, 32); // s_inodes_per_group
+        put_u32(b, 76, 1); // rev 1
+        put_u32(b, 84, 11); // s_first_ino
+        put_u16(b, 88, 128); // s_inode_size
+    }) {
+        Some(sb) => sb,
+        None => return TestResult::Fail("superblock fixture"),
+    };
+    if !matches!(
+        sb.check_geometry(u64::MAX, 512),
+        Err(GeometryError::GroupCountTooLarge(_))
+    ) {
+        return TestResult::Fail("group count past (1<<32) - desc_per_block must be EINVAL");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_group_count_overflow);
+
+// S4 (adjacent check in the same `ext4_check_geometry`):
+// `s_inodes_count != groups * s_inodes_per_group`.
+fn smoke_ext4_rejects_inodes_count_mismatch() -> TestResult {
+    if !matches!(try_mount(corrupt_ext2_u32(0, 33)), Some(Err(_))) {
+        return TestResult::Fail("mount accepted s_inodes_count != groups * inodes_per_group");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_inodes_count_mismatch);
+
+// S5: the ~137 GiB BGDT allocation from the audit (`blocks_count =
+// 0xFFFFFFFF`, `blocks_per_group = 1`) must be refused by the S4 device
+// check before any allocation is attempted.
+fn smoke_ext4_rejects_huge_bgdt_geometry() -> TestResult {
+    let mut img = build_ext2_image(b"data");
+    put_u32(&mut img, 1024 + 4, 0xFFFF_FFFF); // s_blocks_count
+    put_u32(&mut img, 1024 + 32, 1); // s_blocks_per_group
+    if !matches!(try_mount(img), Some(Err(_))) {
+        return TestResult::Fail("mount accepted geometry demanding a ~137 GiB BGDT");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_huge_bgdt_geometry);
+
+// S6 (+ M3): with 64BIT, `s_desc_size` must be 64..=1024 and a power of
+// two. A descriptor larger than the block (e.g. 2048) would make
+// `gdt_blocks` divide by zero (`block_size / desc_size == 0`); the mount
+// rejection closes that path. 64 and 1024 still mount.
+fn smoke_ext4_rejects_bad_desc_size() -> TestResult {
+    use crate::superblock::incompat;
+
+    for desc in [0u16, 32, 48, 2048] {
+        let mut img = build_ext2_image(b"data");
+        put_u32(&mut img, 1024 + 96, incompat::SIXTYFOURBIT);
+        put_u16(&mut img, 1024 + 254, desc);
+        if !matches!(try_mount(img), Some(Err(_))) {
+            return TestResult::Fail("mount accepted a bad 64BIT s_desc_size");
+        }
+    }
+    for desc in [64u16, 1024] {
+        let mut img = build_ext2_image(b"data");
+        put_u32(&mut img, 1024 + 96, incompat::SIXTYFOURBIT);
+        put_u16(&mut img, 1024 + 254, desc);
+        if !matches!(try_mount(img), Some(Ok(()))) {
+            return TestResult::Fail("mount rejected a valid 64BIT s_desc_size");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_desc_size);
+
+// S7: `s_inode_size` below 128, not a power of two, or above the block size.
+fn smoke_ext4_rejects_bad_inode_size() -> TestResult {
+    for size in [64u16, 192, 2048] {
+        if !matches!(try_mount(corrupt_ext2_u16(88, size)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted a bad s_inode_size");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_inode_size);
+
+// S8: `s_first_ino` below 11 (rev-1 volume; 0 is corrupt here too, not
+// "use the default" — Linux rejects it the same way).
+fn smoke_ext4_rejects_bad_first_ino() -> TestResult {
+    for first_ino in [0u32, 1] {
+        if !matches!(try_mount(corrupt_ext2_u32(84, first_ino)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted s_first_ino < 11");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_first_ino);
+
+// S9: with 256-byte inodes and EXTRA_ISIZE, `s_want_extra_isize` and
+// `s_min_extra_isize` must not exceed `s_inode_size - 128` (128). Without
+// the feature Linux ignores the fields, so a large value still mounts.
+fn smoke_ext4_rejects_bad_extra_isize() -> TestResult {
+    use crate::superblock::ro_compat;
+
+    let with_feature = |want: u16, min: u16| {
+        let mut img = build_ext4_extent_image_sized(b"data", 256);
+        put_u32(&mut img, 1024 + 100, ro_compat::EXTRA_ISIZE);
+        put_u16(&mut img, 1024 + 0x15C, min);
+        put_u16(&mut img, 1024 + 0x15E, want);
+        img
+    };
+    // Valid extra sizes mount.
+    if !matches!(try_mount(with_feature(32, 32)), Some(Ok(()))) {
+        return TestResult::Fail("mount rejected valid s_want/min_extra_isize");
+    }
+    for (want, min) in [(200u16, 32), (32, 200)] {
+        if !matches!(try_mount(with_feature(want, min)), Some(Err(_))) {
+            return TestResult::Fail("mount accepted s_want/min_extra_isize past the max");
+        }
+    }
+    // Without EXTRA_ISIZE the fields are ignored, per Linux.
+    let mut img = build_ext4_extent_image_sized(b"data", 256);
+    put_u16(&mut img, 1024 + 0x15E, 200);
+    if !matches!(try_mount(img), Some(Ok(()))) {
+        return TestResult::Fail("mount rejected an ignored s_want_extra_isize");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext4_rejects_bad_extra_isize);
+
+// The validator accepts a well-formed geometry (unit-level positive
+// control for the mount tests above).
+fn smoke_ext4_geometry_validator_accepts_valid() -> TestResult {
+    let sb = match sb_bytes_with(|b| {
+        put_u32(b, 0, 32); // s_inodes_count
+        put_u32(b, 4, 64); // s_blocks_count
+        put_u32(b, 20, 1); // s_first_data_block
+        put_u32(b, 24, 0); // s_log_block_size → 1024
+        put_u32(b, 32, 64); // s_blocks_per_group
+        put_u32(b, 40, 32); // s_inodes_per_group
+        put_u32(b, 76, 1); // rev 1
+        put_u32(b, 84, 11); // s_first_ino
+        put_u16(b, 88, 128); // s_inode_size
+    }) {
+        Some(sb) => sb,
+        None => return TestResult::Fail("superblock fixture"),
+    };
+    // Device: 128 512-byte blocks = 64 1 KiB filesystem blocks.
+    if sb.check_geometry(128, 512).is_err() {
+        return TestResult::Fail("valid geometry must pass check_geometry");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/fs/ext2",
+    smoke_ext4_geometry_validator_accepts_valid
 );

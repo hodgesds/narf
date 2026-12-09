@@ -726,6 +726,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         let mut sb_bytes = vec![0u8; 1024];
         Self::read_byte_range_into(device, io, 1024, &mut sb_bytes).await?;
         let superblock = Superblock::parse(&sb_bytes).ok_or(FsError::Unsupported)?;
+        // Geometry first: Linux rejects impossible geometry at mount
+        // (`ext4_fill_super`); the divisions and allocations below
+        // (`block_size`, `block_group_count`, the BGDT `vec!`) assume it.
+        // A corrupt superblock is EINVAL here, never a mount-time panic
+        // (audit cluster A, rows S1–S9 + M3; Linux v7.3 `fs/ext4/super.c`).
+        if superblock
+            .check_geometry(device.capacity_blocks(), device.logical_block_size())
+            .is_err()
+        {
+            return Err(FsError::InvalidData);
+        }
         // Reject any volume that uses incompat features we don't
         // implement — refusing is safer than mis-decoding. Encrypted
         // and inline-data volumes hit this; ext2/3/4 with EXTENTS +
