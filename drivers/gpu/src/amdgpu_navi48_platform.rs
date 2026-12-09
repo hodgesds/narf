@@ -2524,9 +2524,11 @@ fn publish_clearer(boot: &mut boot::ColdBoot) {
             .ok()
             .map(|stage| transfer::mover(clearer.clone(), stage));
         // GFX12 DCC buffers move through SDMA0 whether or not the card has
-        // VRAM past the BAR (and while suspend withdraws the heap).
+        // VRAM past the BAR (and while suspend withdraws the heap). Visible
+        // VRAM clears go through the same SDMA0 clearer.
         if let Some(card) = boot::ColdBoot::drm_card() {
             crate::amdgpu_gem::register_vram_transfer(card, mover.clone());
+            crate::amdgpu_gem::register_vram_clearer(card, Some(Arc::new(clearer.clone())));
         }
         let _ = match boot.publish_unmapped_vram(Arc::new(clearer), mover) {
             Ok(bytes) => writeln!(

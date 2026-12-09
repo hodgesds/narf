@@ -2190,10 +2190,14 @@ impl ColdBoot {
             .submit_kernel(ops)
             .map_err(Error::Queues)
     }
-    /// A VRAM heap for clients, as Navi48's `publish_client_vram`: half the
-    /// pool's free VRAM, 2 MiB-aligned and at least 64 MiB, as a pool of its
-    /// own, with the GMC framebuffer translation entries need. The chunk is
-    /// published (never recycled) and returned for the caller to retain.
+    /// A VRAM heap for clients, as Navi48's `publish_client_vram`: all of
+    /// the pool's free VRAM minus the shared driver reserve (see
+    /// [`crate::amdgpu_vram_boot::driver_reserve`]), 2 MiB-aligned and at
+    /// least 64 MiB, as a pool of its own, with the GMC framebuffer
+    /// translation entries need. The chunk is published (never recycled) and
+    /// returned for the caller to retain. Halving the pool here stranded half
+    /// the visible aperture on small-BAR parts; Linux manages the whole
+    /// aperture as one allocator.
     pub fn reserve_client_vram(
         &mut self,
     ) -> Result<(crate::amdgpu_vram::Reservation, crate::amdgpu_gem::VramHeap), Error> {
@@ -2204,7 +2208,9 @@ impl ColdBoot {
             .as_ref()
             .and_then(crate::amdgpu_gmc_navi22::Gmc::framebuffer)
             .ok_or(Error::Invalid)?;
-        let size = (hw.pool.available() / 2) & !(ALIGN - 1);
+        let size = (hw.pool.available()
+            - crate::amdgpu_vram_boot::driver_reserve(hw.pool.size(), hw.pool.available()))
+            & !(ALIGN - 1);
         if size < 64 << 20 {
             return Err(Error::Allocation);
         }

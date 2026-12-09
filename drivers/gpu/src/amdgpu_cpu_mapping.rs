@@ -361,6 +361,13 @@ pub(crate) fn destination(object: &GemObject, to_vram: bool) -> Result<GemPlacem
     if !to_vram {
         return GemPlacement::new_system(object.byte_len);
     }
+    // A NO_CPU_ACCESS buffer must never land in scarce visible VRAM: this
+    // destination is the CPU copy's target, and the flag forbids the CPU
+    // touching it. Refuse so the caller routes it to the hidden pool (or
+    // the async engine path) instead of misplacing it here.
+    if object.flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
+        return Err(FsError::Unsupported);
+    }
     let heap = object.card.and_then(vram_heap).ok_or(FsError::NoDevice)?;
     let align = object
         .alignment

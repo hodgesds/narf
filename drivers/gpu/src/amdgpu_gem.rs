@@ -49,13 +49,24 @@
 //! the new BO. Such a buffer has no CPU mapping at all.
 //!
 //! Visible VRAM buffers can be evicted to GTT under pressure and promoted
-//! on validation. Shared handles and PRIME exports retain identity, while
-//! address leases pin backing. The async move path waits for GPU jobs and
-//! rebinds their VMs under card admission exclusion. CPU mappings, deferred
-//! CPU fence writes and invisible VRAM still pin placement. Allocation or
-//! copy failure preserves the source. GEM_SET_PLACEMENT records the normal-
-//! domain preference; eligible buffers apply it on lookup or CS validation.
-//! GEM_WAIT_IDLE is handled by amdgpu_cs::dispatch_async on running cards.
+//! on validation. Promotion is a single async move through the card's SDMA
+//! copy engine when it has one (`KernelOp::Copy`): the move is issued with a
+//! move fence and does not wait for the buffer to go idle, so a buffer in
+//! flight every frame can still be promoted — Linux's TTM move shape. The
+//! replaced source backing is retained until the outstanding fences signal,
+//! so in-flight readers never see freed memory. Only the CPU-copy fallback
+//! waits for idle. `NO_CPU_ACCESS` promotion goes to the heap's VRAM past
+//! the BAR (the hidden pool), never to scarce visible VRAM; a lookup that
+//! cannot place it there leaves the buffer in GTT rather than misplacing
+//! it. Clearing happens only for `AMDGPU_GEM_CREATE_VRAM_CLEARED`, as an
+//! async SDMA fill — never a CPU zero on every placement. Shared handles
+//! and PRIME exports retain identity, while address leases pin backing. The
+//! async move path rebinds their VMs under card admission exclusion. CPU
+//! mappings, deferred CPU fence writes and invisible VRAM still pin
+//! placement. Allocation or copy failure preserves the source.
+//! GEM_SET_PLACEMENT records the normal-domain preference; eligible buffers
+//! apply it on lookup or CS validation. GEM_WAIT_IDLE is handled by
+//! amdgpu_cs::dispatch_async on running cards.
 //!
 //! `GEM_USERPTR` pins the caller's pages at creation (Linux faults them with
 //! HMM and re-validates through an MMU interval notifier). Fork copies pinned
@@ -175,7 +186,7 @@ pub fn register_vram_transfer(card: u32, transfer: Option<Arc<dyn VramTransfer>>
 
 /// Card `card`'s transfer engine: its heap's past the BAR, else the one
 /// `register_vram_transfer` gave it.
-fn vram_transfer(card: u32) -> Option<Arc<dyn VramTransfer>> {
+pub(crate) fn vram_transfer(card: u32) -> Option<Arc<dyn VramTransfer>> {
     vram_heap(card)
         .and_then(|heap| heap.unmapped)
         .and_then(|heap| heap.transfer)
@@ -265,6 +276,32 @@ pub trait VramClear: Send + Sync + core::fmt::Debug {
         address: u64,
         bytes: u64,
     ) -> Result<Arc<dyn narf_filesystem::DrmFence>, FsError>;
+}
+
+/// Each card's engine for clearing visible VRAM the CPU could also zero
+/// (an SDMA fill), by card index. Mirrors [`TRANSFERS`]: the heap's hidden
+/// pool carries its own clearer, while visible-VRAM fills come from the
+/// card's registered clearer, if it has one. Stays registered while
+/// suspend's evict_all runs with the heap withdrawn.
+static CLEARERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn VramClear>)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Let DRM card `card` clear visible VRAM through `clearer` (None: no
+/// engine; callers fall back to a CPU zero).
+pub fn register_vram_clearer(card: u32, clearer: Option<Arc<dyn VramClear>>) {
+    let mut table = CLEARERS.lock();
+    table.retain(|(c, _)| *c != card);
+    if let Some(clearer) = clearer {
+        table.push((card, clearer));
+    }
+}
+
+/// Card `card`'s visible-VRAM clearer, if one is registered.
+pub(crate) fn vram_clearer(card: u32) -> Option<Arc<dyn VramClear>> {
+    CLEARERS
+        .lock()
+        .iter()
+        .find(|(c, _)| *c == card)
+        .map(|(_, c)| c.clone())
 }
 
 /// Each DRM card's client VRAM heap, by card index.
@@ -584,6 +621,11 @@ pub struct GemObject {
     /// mapping): [`GemObject::relocate`] refuses to publish a copy made
     /// while one was taken.
     leases: AtomicU64,
+    /// Backings an async (engine) move replaced while jobs were still in
+    /// flight: the old backing must stay allocated until those jobs signal,
+    /// or the GPU reads freed memory. Pruned by [`GemObject::prune_retired`]
+    /// once the reservation has no outstanding fences.
+    retired: IrqSafeSpinLock<Vec<Arc<GemPlacement>>>,
     /// monotonic_ns before which a lookup does not try to move the buffer
     /// again (0: no such time): set when a move was refused at publication.
     retry_ns: AtomicU64,
@@ -710,6 +752,27 @@ impl GemObject {
     pub(crate) fn set_last_used_ns(&self, ns: u64) {
         self.last_used_ns.store(ns, Ordering::Relaxed);
     }
+    /// Retain a backing an async move replaced while jobs were still in
+    /// flight: dropping it would free memory the GPU may still read.
+    pub(crate) fn retire_placement(&self, placement: Arc<GemPlacement>) {
+        self.retired.lock().push(placement);
+    }
+    /// Free retired backings once no fence is outstanding on the
+    /// reservation: every job that could read them has signalled. Cheap
+    /// when the list is empty; called on lookup and at async-move entry.
+    pub(crate) fn prune_retired(&self) {
+        if self.retired.lock().is_empty() {
+            return;
+        }
+        if self
+            .dma_buf
+            .resv
+            .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
+            .is_empty()
+        {
+            self.retired.lock().clear();
+        }
+    }
     /// Refuse CPU/deferred/unregistered leases before asynchronous copying,
     /// not only at commit: a deferred CPU writer could race staging reads.
     pub(crate) fn check_transfer_source(
@@ -752,25 +815,28 @@ impl GemObject {
             return Err(FsError::Busy);
         }
         // A GFX12 DCC buffer leaves and enters visible VRAM through its
-        // engine too (`moves_by_engine`).
+        // engine too (`moves_by_engine`). Any move the card's transfer
+        // engine made — hidden or visible VRAM in either direction — is a
+        // transfer commit as well.
         let engine = moves_by_engine(self);
+        let transfer = self.card.and_then(vram_transfer).is_some();
         let readback = destination.system
-            && (source.hidden_address().is_some() || engine && source.vram_address().is_some());
+            && (source.hidden_address().is_some()
+                || engine && source.vram_address().is_some()
+                || transfer && source.vram_address().is_some());
         let upload = source.system
             && (destination.hidden_address().is_some()
                 && self.flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0
-                || engine && destination.vram_address().is_some());
+                || engine && destination.vram_address().is_some()
+                || transfer && destination.vram_address().is_some());
         if (!readback && !upload) || destination.byte_len != self.byte_len {
             return Err(FsError::InvalidData);
         }
-        if !self
-            .dma_buf
-            .resv
-            .fences(narf_filesystem::dma_buf::DmaResvUsage::Bookkeep)
-            .is_empty()
-        {
-            return Err(FsError::Busy);
-        }
+        // No idle requirement here: an async engine move commits while jobs
+        // are in flight. The caller retains the replaced source (see
+        // `retire_placement`) until those jobs signal, and the CPU-copy
+        // path that cannot move under a live reader still waits for idle
+        // before it copies (`amdgpu_vm::relocate`).
         *placement = destination;
         self.record_move();
         Ok(())
@@ -1137,6 +1203,14 @@ impl GemPlacement {
         flags: u64,
     ) -> Result<GemPlacement, FsError> {
         if to_vram {
+            // A NO_CPU_ACCESS buffer must never land in scarce visible
+            // VRAM: the CPU copy below writes through the BAR, which the
+            // flag forbids, and the hidden pool is the placement Linux
+            // gives it. Refuse so the caller routes it to the hidden pool
+            // (or the async engine path) instead of misplacing it here.
+            if flags & u64::from(uapi::AMDGPU_GEM_CREATE_NO_CPU_ACCESS) != 0 {
+                return Err(FsError::Unsupported);
+            }
             let Backing::System(chunks) = &self.backing else {
                 return Err(FsError::Unsupported);
             };
@@ -2223,6 +2297,7 @@ impl GemState {
             dma_buf,
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
+            retired: IrqSafeSpinLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
@@ -2252,6 +2327,8 @@ impl GemState {
         // A validation names the buffer for this submission: it is hot now,
         // so evictions take colder buffers first.
         object.record_use();
+        // An async move's retired backing is freed once its jobs signal.
+        object.prune_retired();
         let target_vram = object.preferred_domains() & u64::from(uapi::AMDGPU_GEM_DOMAIN_VRAM) != 0;
         if target_vram == object.system() && !object.move_deferred() {
             // Lookup's opportunistic promotion must not publish VRAM while
@@ -2352,14 +2429,25 @@ impl GemState {
             .and_then(|a| a.checked_add(heap.fb_offset))
             .ok_or(FsError::InvalidData)?;
         let map = reservation.mapping();
-        // VRAM_CLEARED: zero it before userspace or the display sees it.
-        //
-        // SAFETY: the reservation is this buffer's alone and its CPU mapping
-        // covers `reservation.size()` bytes.
-        unsafe { core::ptr::write_bytes(map.virt as *mut u8, 0, reservation.size() as usize) };
+        // VRAM_CLEARED (always in DUMB_CREATE_FLAGS): zero before userspace
+        // or the display sees it, through the card's SDMA fill when one is
+        // registered, else through the BAR as before. The fill is queued
+        // before the object exists (no handle yet, so nothing can read the
+        // range); its fence is attached below, so no job reads the buffer
+        // before the zeros land.
+        let cleared = self.card.and_then(vram_clearer).and_then(|clearer| {
+            clearer
+                .clear(reservation.address(), reservation.size())
+                .ok()
+        });
+        if cleared.is_none() {
+            // SAFETY: the reservation is this buffer's alone and its CPU mapping
+            // covers `reservation.size()` bytes.
+            unsafe { core::ptr::write_bytes(map.virt as *mut u8, 0, reservation.size() as usize) };
+        }
         let flags = (DUMB_CREATE_FLAGS | u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_WIPE_ON_RELEASE))
             & !u64::from(uapi::AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED);
-        let handle = self.insert(GemObject {
+        let object = GemObject {
             placement: IrqSafeSpinLock::new(Arc::new(GemPlacement {
                 phys: map.phys.raw(),
                 gpu,
@@ -2378,10 +2466,18 @@ impl GemState {
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
+            retired: IrqSafeSpinLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
-        })?;
+        };
+        if let Some(fence) = cleared {
+            object
+                .dma_buf
+                .resv
+                .add_fence(fence, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+        }
+        let handle = self.insert(object)?;
         Ok((handle, pitch, byte_len))
     }
 
@@ -2407,6 +2503,7 @@ impl GemState {
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
+            retired: IrqSafeSpinLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
@@ -2621,6 +2718,7 @@ impl CreateRequest {
             dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
             pin_count: AtomicU32::new(0),
             leases: AtomicU64::new(0),
+            retired: IrqSafeSpinLock::new(Vec::new()),
             retry_ns: AtomicU64::new(0),
             last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
             stats: None,
@@ -2726,11 +2824,8 @@ fn place_vram(
         });
     if let Some((unmapped, reservation)) = hidden {
         let gpu = framebuffer_address(reservation.address())?;
-        // Zero it before any job can see it: the pool's previous owner may
-        // have left anything, and only the engine reaches it.
-        let cleared = unmapped
-            .clear
-            .clear(reservation.address(), reservation.size())?;
+        let address = reservation.address();
+        let size = reservation.size();
         let object = req.object(
             state.card,
             GemPlacement {
@@ -2741,10 +2836,17 @@ fn place_vram(
                 backing: Backing::Unmapped { _held: reservation },
             },
         );
-        object
-            .dma_buf
-            .resv
-            .add_fence(cleared, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+        // Linux zeroes only for AMDGPU_GEM_CREATE_VRAM_CLEARED, as an async
+        // SDMA fill: the pool's previous owner may have left anything, and
+        // only the engine reaches this range. Without the flag the buffer
+        // is handed out uncleared, as Linux hands it out.
+        if req.flags & u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_CLEARED) != 0 {
+            let cleared = unmapped.clear.clear(address, size)?;
+            object
+                .dma_buf
+                .resv
+                .add_fence(cleared, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+        }
         return Ok(Placed::Vram(object));
     }
     let reserve = || reserve_visible(&heap, state.card, req.flags, req.byte_len, req.align);
@@ -2764,14 +2866,10 @@ fn place_vram(
         };
     };
     let map = reservation.mapping();
-    // Zero through the BAR before userspace or the GPU can see it: the
-    // pool's previous owner may have left anything.
-    //
-    // SAFETY: the reservation is this buffer's alone and its CPU mapping
-    // covers `reservation.size()` bytes.
-    unsafe { core::ptr::write_bytes(map.virt as *mut u8, 0, reservation.size() as usize) };
-    let gpu = framebuffer_address(reservation.address())?;
-    Ok(Placed::Vram(req.object(
+    let address = reservation.address();
+    let size = reservation.size();
+    let gpu = framebuffer_address(address)?;
+    let object = req.object(
         state.card,
         GemPlacement {
             phys: map.phys.raw(),
@@ -2780,7 +2878,33 @@ fn place_vram(
             byte_len: req.byte_len,
             backing: Backing::Vram { _held: reservation },
         },
-    )))
+    );
+    // Linux zeroes only for AMDGPU_GEM_CREATE_VRAM_CLEARED, as an async
+    // SDMA fill — never a CPU zero on every placement. The fill's fence
+    // becomes the buffer's KERNEL fence, so no job reads the range before
+    // the zeros land. Without a registered clearer, or when the fill
+    // refuses to queue, fall back to the CPU zero before the buffer is
+    // handed out, which is what ran here before.
+    if req.flags & u64::from(uapi::AMDGPU_GEM_CREATE_VRAM_CLEARED) != 0 {
+        let cleared = state
+            .card
+            .and_then(vram_clearer)
+            .and_then(|clearer| clearer.clear(address, size).ok());
+        match cleared {
+            Some(fence) => {
+                object
+                    .dma_buf
+                    .resv
+                    .add_fence(fence, narf_filesystem::dma_buf::DmaResvUsage::Kernel);
+            }
+            None => {
+                // SAFETY: the reservation is this buffer's alone and its
+                // CPU mapping covers `reservation.size()` bytes.
+                unsafe { core::ptr::write_bytes(map.virt as *mut u8, 0, size as usize) };
+            }
+        }
+    }
+    Ok(Placed::Vram(object))
 }
 
 /// GEM_CREATE with everything under the caller's admission (the
@@ -2888,6 +3012,7 @@ fn userptr(state: &GemState, arg: usize) -> Result<u64, FsError> {
         dma_buf: Arc::new(narf_filesystem::dma_buf::DmaBufObject::default()),
         pin_count: AtomicU32::new(0),
         leases: AtomicU64::new(0),
+        retired: IrqSafeSpinLock::new(Vec::new()),
         retry_ns: AtomicU64::new(0),
         last_used_ns: AtomicU64::new(narf_time::monotonic_ns()),
         stats: None,
@@ -3092,6 +3217,10 @@ mod render_abi_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_dcc_vram_tests.rs"]
 mod dcc_vram_tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "amdgpu_vram_move_tests.rs"]
+mod vram_move_tests;
 
 #[cfg(feature = "kernel-test")]
 #[path = "amdgpu_gem_eviction_tests.rs"]

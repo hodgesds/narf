@@ -672,16 +672,10 @@ fn rebind_display_clocks(
     Ok(())
 }
 /// Future driver-owner headroom, AFTER firmware, existing displays and the
-/// complete requested media set are charged to Pool. A small 256 MiB aperture
-/// keeps 32 MiB (staging/cursors and checked later display allocation); large
-/// apertures keep one eighth, capped 512 MiB. Never derive the floor from the
-/// post-proof remainder or silently trim requested codecs to admit a client.
-/// Future display requests still need their actual checked allocation; this
-/// floor is not a promise that every multi-monitor combination fits a BAR.
+/// complete requested media set are charged to Pool. Shared policy: see
+/// [`crate::amdgpu_vram_boot::driver_reserve`].
 fn driver_reserve(aperture: u64, available: u64) -> u64 {
-    (32u64 << 20)
-        .max((aperture / 8).min(512 << 20))
-        .min(available)
+    crate::amdgpu_vram_boot::driver_reserve(aperture, available)
 }
 
 /// Publish card `card`'s client VRAM heap for GEM placements and, as
