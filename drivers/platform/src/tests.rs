@@ -4177,37 +4177,99 @@ kernel_test_in!("drivers/platform/wmi1086", smoke_hp_wmi_error_replies);
 
 // ── Dell SMBIOS-via-WMI ───────────────────────────────────────────
 
+/// `Name(seg, Buffer(size) { init })`: a WordPrefix-sized buffer
+/// (bigger than `fx_buffer_term`'s byte size), zero past `init`.
+fn fx_name_sized_buffer(seg: &[u8; 4], size: u16, init: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut v = alloc::vec![0x08]; // NameOp
+    v.extend_from_slice(seg);
+    v.push(0x11); // BufferOp
+    v.extend_from_slice(&fx_pkglen(3 + init.len()));
+    v.push(0x0B); // WordPrefix
+    v.extend_from_slice(&size.to_le_bytes());
+    v.extend_from_slice(init);
+    v
+}
+
+/// Dell WMI descriptor block (`struct descriptor`): "DELL", " WMI",
+/// interface version 1, `size`, hotfix 1.
+fn fx_dell_descriptor(size: u32) -> [u8; 20] {
+    let mut d = [0u8; 20];
+    d[0..4].copy_from_slice(b"DELL");
+    d[4..8].copy_from_slice(b" WMI");
+    d[8..12].copy_from_slice(&1u32.to_le_bytes());
+    d[12..16].copy_from_slice(&size.to_le_bytes());
+    d[16..20].copy_from_slice(&1u32.to_le_bytes());
+    d
+}
+
+/// A fixture Dell WMI device carrying both GUIDs' methods: `WMAA`
+/// (SMBIOS, object id AA) records Arg2 into `LAST` (a `last_len`
+/// buffer) and returns `REPL` (`repl_len` bytes, `repl_init` first);
+/// `WQBB` (descriptor, object id BB) returns `DESC`. Installs both
+/// GUIDs on it.
+fn fx_dell_smbios_device(
+    dev: &[u8; 4],
+    desc: &[u8],
+    last_len: u16,
+    repl_len: u16,
+    repl_init: &[u8],
+) -> Result<(), &'static str> {
+    use alloc::vec::Vec;
+    let mut inside = Vec::new();
+    inside.extend_from_slice(&fx_name_sized_buffer(b"LAST", last_len, &[]));
+    inside.extend_from_slice(&fx_name_sized_buffer(b"REPL", repl_len, repl_init));
+    inside.extend_from_slice(&fx_name_buffer(b"DESC", desc));
+    inside.extend_from_slice(&fx_method(b"WMAA", 3, &fx_wmi_method_body(dev)));
+    let mut wq = alloc::vec![0xA4]; // Return(\DEV.DESC)
+    wq.extend_from_slice(&fx_ref2(dev, b"DESC"));
+    inside.extend_from_slice(&fx_method(b"WQBB", 1, &wq));
+    let blob = fx_wrap(0x82, dev, &inside); // DeviceOp
+    if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
+        return Err("Dell fixture device parse failed");
+    }
+    let path = alloc::format!("\\{}", core::str::from_utf8(dev).unwrap_or("????"));
+    for (guid, id) in [
+        (crate::dell_laptop::DELL_WMI_SMBIOS_GUID, *b"AA"),
+        (crate::dell_laptop::DELL_WMI_DESCRIPTOR_GUID, *b"BB"),
+    ] {
+        let bytes = crate::wmi_vendors::guid_str_to_bytes(guid).ok_or("Dell GUID parse failed")?;
+        narf_aml::wmi::__test_install_guid(bytes, &path, id);
+    }
+    Ok(())
+}
+
 /// Dell application registration (class 17 / select 3) end-to-end:
 /// the firmware at \DLF1 must receive the exact
-/// calling-interface buffer Dell documents.
+/// calling-interface buffer Dell documents, at the descriptor's size
+/// (`run_smbios_call`: `std` then a zeroed `ext`, no u64 header).
 fn smoke_dell_wmi_registration() -> TestResult {
+    use crate::dell_laptop::{smbios_wmi_probe, wmi_events_set_enabled};
     crate::wmi_vendors::__test_reset();
     crate::dell_laptop::__test_reset();
 
     // No SMBIOS GUID installed → transport unavailable.
-    match crate::dell_laptop::wmi_events_set_enabled(true) {
+    if smbios_wmi_probe().is_ok() {
+        return TestResult::Fail("probe without GUIDs should fail");
+    }
+    match wmi_events_set_enabled(true) {
         Err(None) => {}
         _ => return TestResult::Fail("registration without GUID should be Err(None)"),
     }
 
-    let blob = fx_wmi_device(b"DLF1", 36, &[0u8; 36]);
-    if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
-        return TestResult::Fail("Dell fixture device parse failed");
+    if let Err(e) = fx_dell_smbios_device(b"DLF1", &fx_dell_descriptor(4096), 4096, 4096, &[]) {
+        return TestResult::Fail(e);
     }
-    let smbios_bytes =
-        match crate::wmi_vendors::guid_str_to_bytes(crate::dell_laptop::DELL_WMI_SMBIOS_GUID) {
-            Some(b) => b,
-            None => return TestResult::Fail("Dell SMBIOS GUID parse failed"),
-        };
-    narf_aml::wmi::__test_install_guid(smbios_bytes, "\\DLF1", *b"AA");
-
-    match crate::dell_laptop::wmi_events_set_enabled(true) {
+    if smbios_wmi_probe() != Ok(4096) {
+        return TestResult::Fail("probe should bind with the descriptor's 4096-byte size");
+    }
+    match wmi_events_set_enabled(true) {
         Ok(()) => {}
         _ => return TestResult::Fail("registration should succeed against fixture (out0=0)"),
     }
     // The exact 36 bytes: class 17, select 3, inputs
-    // [0x10000, 0x51534554, 0, 1], zeroed output area.
-    let mut want = [0u8; 36];
+    // [0x10000, 0x51534554, 0, 1], zeroed output area — then zeros
+    // to 4096.
+    let mut want = alloc::vec![0u8; 4096];
     want[0] = 17;
     want[2] = 3;
     want[4..8].copy_from_slice(&0x10000u32.to_le_bytes());
@@ -4215,7 +4277,7 @@ fn smoke_dell_wmi_registration() -> TestResult {
     want[16..20].copy_from_slice(&1u32.to_le_bytes());
     match fx_name_buf("\\DLF1.LAST") {
         Some(b) if b == want => {}
-        _ => return TestResult::Fail("firmware did not receive the pinned registration buffer"),
+        _ => return TestResult::Fail("firmware did not receive the pinned 4096-byte buffer"),
     }
 
     crate::wmi_vendors::__test_reset();
@@ -4229,19 +4291,14 @@ fn smoke_dell_wmi_registration_error() -> TestResult {
     crate::wmi_vendors::__test_reset();
     crate::dell_laptop::__test_reset();
 
-    let mut repl = [0u8; 36];
+    let mut repl = [0u8; 24];
     repl[20..24].copy_from_slice(&5u32.to_le_bytes()); // output[0] = 5
-    let blob = fx_wmi_device(b"DLF2", 36, &repl);
-    if narf_aml::__parse_body_for_test(&blob, "\\").is_err() {
-        return TestResult::Fail("Dell error fixture parse failed");
+    if let Err(e) = fx_dell_smbios_device(b"DLF2", &fx_dell_descriptor(4096), 4096, 4096, &repl) {
+        return TestResult::Fail(e);
     }
-    let smbios_bytes =
-        match crate::wmi_vendors::guid_str_to_bytes(crate::dell_laptop::DELL_WMI_SMBIOS_GUID) {
-            Some(b) => b,
-            None => return TestResult::Fail("Dell SMBIOS GUID parse failed"),
-        };
-    narf_aml::wmi::__test_install_guid(smbios_bytes, "\\DLF2", *b"AA");
-
+    if crate::dell_laptop::smbios_wmi_probe().is_err() {
+        return TestResult::Fail("probe should bind");
+    }
     match crate::dell_laptop::wmi_events_set_enabled(true) {
         Err(Some(5)) => {}
         _ => return TestResult::Fail("registration should surface firmware output[0]=5"),
@@ -4254,6 +4311,70 @@ fn smoke_dell_wmi_registration_error() -> TestResult {
 kernel_test_in!(
     "drivers/platform/wmi1086",
     smoke_dell_wmi_registration_error
+);
+
+/// The Dell transport refuses what Linux refuses: a descriptor with a
+/// bad signature or a size under the calling buffer does not bind,
+/// and a reply shorter than the input buffer is no answer
+/// (`wmidev_invoke_method` `min_size`, -ENODATA).
+fn smoke_dell_wmi_descriptor_and_short_reply() -> TestResult {
+    use crate::dell_laptop::{b1_has_acpi_wmi, SmbiosWmiProbeError};
+    use crate::dell_laptop::{parse_descriptor, smbios_wmi_probe, wmi_events_set_enabled};
+    crate::wmi_vendors::__test_reset();
+    crate::dell_laptop::__test_reset();
+
+    let mut bad = fx_dell_descriptor(4096);
+    bad[4..8].copy_from_slice(b"WMI ");
+    if parse_descriptor(&bad).is_some()
+        || parse_descriptor(&fx_dell_descriptor(4096)[..19]).is_some()
+    {
+        return TestResult::Fail("a bad object signature or a short block must not parse");
+    }
+    // parse_b1_table: handle 0xB100, length >= 12, flags0 bit 1.
+    let mut b1 = [0u8; 12];
+    b1[4] = 0x02;
+    if !b1_has_acpi_wmi(0xB100, &b1)
+        || b1_has_acpi_wmi(0xB101, &b1)
+        || b1_has_acpi_wmi(0xB100, &b1[..11])
+        || b1_has_acpi_wmi(0xB100, &[0u8; 12])
+    {
+        return TestResult::Fail("B1 table gate does not match parse_b1_table");
+    }
+
+    if let Err(e) = fx_dell_smbios_device(b"DLF3", &bad, 4096, 4096, &[]) {
+        return TestResult::Fail(e);
+    }
+    if smbios_wmi_probe() != Err(SmbiosWmiProbeError::BadDescriptor) {
+        return TestResult::Fail("a bad descriptor signature must fail the probe");
+    }
+    crate::wmi_vendors::__test_reset();
+
+    if let Err(e) = fx_dell_smbios_device(b"DLF4", &fx_dell_descriptor(32), 4096, 4096, &[]) {
+        return TestResult::Fail(e);
+    }
+    if smbios_wmi_probe() != Err(SmbiosWmiProbeError::BadSize(32)) {
+        return TestResult::Fail("a size under 36 bytes must fail the probe");
+    }
+    crate::wmi_vendors::__test_reset();
+
+    // A 36-byte reply to a 4096-byte call.
+    if let Err(e) = fx_dell_smbios_device(b"DLF5", &fx_dell_descriptor(4096), 4096, 36, &[]) {
+        return TestResult::Fail(e);
+    }
+    if smbios_wmi_probe().is_err() {
+        return TestResult::Fail("probe should bind");
+    }
+    if wmi_events_set_enabled(true) != Err(None) {
+        return TestResult::Fail("a reply shorter than the input buffer must be no answer");
+    }
+
+    crate::wmi_vendors::__test_reset();
+    crate::dell_laptop::__test_reset();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/platform/wmi1086",
+    smoke_dell_wmi_descriptor_and_short_reply
 );
 
 // ── IdeaPad VPC profile conversation ──────────────────────────────

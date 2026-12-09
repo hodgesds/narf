@@ -762,8 +762,10 @@ because the firmware has no read), IdeaPad (`GBMD`/`SBMC` as the
 `charge_types` extension), HP (`HPWMI_BATTERY_CHARGE_MODE` as the
 `charge_behaviour` extension, on the boards in Linux's quirk table) and
 Acer (acer-wmi-battery: `temp` and the health mode as `charge_types`).
-Dell and Samsung are not ported: they need the dell-smbios token layer
-and the SABI SMI interface, which NARF does not have.
+Dell and Samsung are not ported: Dell needs the dell-smbios token layer
+(the SMBIOS 0xDA token table; the SMBIOS-over-WMI call transport, sized
+by the WMI descriptor, is `dell_laptop::smbios_wmi_call`) and Samsung
+the SABI SMI interface, which NARF does not have.
 
 ## 4. ABI versioning
 
