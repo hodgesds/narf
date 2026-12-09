@@ -2411,28 +2411,6 @@ kernel_test_in!(
     smoke_ideapad_perf_mode_round_trip
 );
 
-/// IdeaPad battery conservation toggle round-trip.
-fn smoke_ideapad_battery_conservation_toggle() -> TestResult {
-    use crate::ideapad_laptop::{
-        __test_reset, battery_conservation_enabled, set_battery_conservation,
-    };
-
-    __test_reset();
-    if battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be false after reset");
-    }
-    set_battery_conservation(true);
-    if !battery_conservation_enabled() {
-        return TestResult::Fail("conservation should be true after enable");
-    }
-    __test_reset();
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/platform/ideapad_laptop",
-    smoke_ideapad_battery_conservation_toggle
-);
-
 // ── samsung_laptop ─────────────────────────────────────────────────────
 
 /// Samsung SABI invocation header encode.

@@ -173,7 +173,7 @@ pub mod hp_wmi;
 pub mod asus_wmi;
 
 /// Lenovo IdeaPad / Yoga platform driver.
-/// VPC2004 ACPI device, battery conservation, performance mode.
+/// VPC2004 ACPI device, battery charge-types hook, performance mode.
 #[cfg(target_arch = "x86_64")]
 pub mod ideapad_laptop;
 
