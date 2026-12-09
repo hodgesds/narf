@@ -255,7 +255,6 @@ fn fix_endpoint(ep: &mut Endpoint, speed: PortSpeed, quirks: u32) {
 
 /// `usb_parse_endpoint` at `start`: returns the next endpoint or interface
 /// descriptor's offset.
-#[allow(clippy::too_many_arguments)]
 fn parse_endpoint(
     body: &[u8],
     start: usize,
