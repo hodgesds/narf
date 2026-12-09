@@ -45,8 +45,12 @@ pub mod policy;
 pub mod tcpm;
 pub mod tps65987;
 pub mod typec_devices;
+pub mod typec_displayport;
+pub mod typec_dp;
 pub mod ucsi;
 mod ucsi_acpi;
+pub mod ucsi_altmodes;
+pub mod ucsi_displayport;
 mod ucsi_mux;
 pub mod usb_role;
 
@@ -104,6 +108,8 @@ pub fn register_initcalls() {
         narf_drivers_extcon::typec_class::typec_init();
         narf_drivers_extcon::usb_role::sysfs::usb_roles_init();
         narf_drivers_extcon::typec_mux::sysfs::typec_mux_class_init();
+        // module_typec_altmode_driver(dp_altmode_driver).
+        typec_displayport::typec_displayport_init();
         InitResult::Ok
     });
     narf_init::register(Stage::Late, "usbpd-ucsi-acpi", ucsi_acpi::probe);
