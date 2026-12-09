@@ -121,9 +121,27 @@ fn base_slice_checks(slice: &Arc<dyn FileOps>, scaling: &Arc<dyn FileOps>) -> Te
     if slice.stat().mode.perms != 0o644 || scaling.stat().mode.perms != 0o444 {
         return TestResult::Fail("modes");
     }
-    let real = narf_time::cycles_to_ns(narf_scheduler::stackful::DEFAULT_SLICE_CYCLES);
-    if super::sched_base_slice_ns() != real || read(slice) != alloc::format!("{real}\n") {
-        return TestResult::Fail("base_slice_ns is not the executor slice");
+    // The cycles comparison below is vacuous before TSC calibration:
+    // `ns_to_cycles` is the identity until the scale lands, so it would
+    // pass while the enforced slice is the raw 2,500,000 cycles (~0.5–
+    // 0.76 ms) instead of 2.5 ms. The pre-calibration scale is exactly
+    // (mult, shift) == (1, 0); any calibrated scale differs (at exactly
+    // 1 GHz it is (2^31, 31)). Boot calibrates before the first user task
+    // can poll, and the kernel-test boot runs through the same
+    // calibration, so a failure here means the suite ran uncalibrated —
+    // fail loudly instead of passing with a short slice.
+    if narf_time::cyc_to_ns_mult_shift() == (1, 0) {
+        return TestResult::Fail(
+            "TSC scale uncalibrated: base_slice_cycles would read the raw ns count",
+        );
+    }
+    let real = tunables::DEFAULT_BASE_SLICE_NS;
+    if real != 2_500_000
+        || super::sched_base_slice_ns() != real
+        || read(slice) != alloc::format!("{real}\n")
+        || tunables::base_slice_cycles() != narf_time::ns_to_cycles(real).max(1)
+    {
+        return TestResult::Fail("base_slice_ns is not the 2.5 ms executor default");
     }
     if read(scaling) != "0\n" {
         return TestResult::Fail("tunable_scaling");

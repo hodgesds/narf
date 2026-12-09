@@ -10,8 +10,8 @@
 //!   and `WAKEUP_PREEMPTION` (`wake_preempt`), in `features.h` order.
 //! - `base_slice_ns` (0644) — `sysctl_sched_base_slice`, the fair-class
 //!   slice every task without a custom `sched_setattr` slice runs with
-//!   (`narf_scheduler::tunables`): the executor's `DEFAULT_SLICE_CYCLES` in
-//!   ns until written, the slice its tick / CPL3 preemption enforces
+//!   (`narf_scheduler::tunables`): `DEFAULT_BASE_SLICE_NS` (2.5 ms) until
+//!   written, the slice its tick / CPL3 preemption enforces
 //!   (`sched_getattr` reports it as `sched_runtime` and
 //!   `sched_rr_get_interval` as the interval).
 //! - `tunable_scaling` (0444) — `sysctl_sched_tunable_scaling`, `0`

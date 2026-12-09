@@ -2268,6 +2268,9 @@ static VFLOOR: [VFloorCell; narf_lib::percpu::MAX_CPUS] =
 /// batching hysteresis a wake-preemption policy protects (Linux `RUN_TO_PARITY`
 /// with the base slice); it is NOT a run-time floor. Tick/CPL3 slice preemption
 /// and the `FAIR_QUANTUM_DIV` fair-share floor remain the untouched backstops.
+/// This is NOT the fair base slice: `tunables::base_slice_ns` defaults to
+/// 2.5 ms, while this horizon stays `DEFAULT_SLICE_CYCLES / 16`. In Linux the
+/// EEVDF slice is `sysctl_sched_base_slice`; NARF keeps the two separate.
 pub(crate) const EEVDF_BASE_SLICE: u64 = stackful::DEFAULT_SLICE_CYCLES / 16;
 
 /// Read a CPU's virtual-time floor (see [`VFLOOR`]). `0` before the CPU has
