@@ -1074,13 +1074,6 @@ pub(crate) async fn take() -> Option<Smu> {
     SMU.lock().await.take()
 }
 
-/// Take the installed SMU without waiting: teardown from a sync context.
-/// `None` when a sensor read holds the lock; the caller reports `Busy`
-/// and the teardown is retried.
-pub(crate) fn try_take() -> Option<Smu> {
-    SMU.try_lock().and_then(|mut slot| slot.take())
-}
-
 /// `AMDGPU_INFO_DEV_INFO`'s clocks under DPM (amdgpu_dpm_get_sclk/mclk,
 /// in kHz): the GFXCLK DPM range, and the UCLK DPM range or, while UCLK
 /// DPM is off, the boot UCLK for both ends (0 when the VBIOS gives none).

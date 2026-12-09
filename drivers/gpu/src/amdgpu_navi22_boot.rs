@@ -1826,9 +1826,7 @@ impl ColdBoot {
             return None;
         }
         let h = &self.sequence.backend;
-        if h.power_status.is_none() {
-            return None;
-        }
+        h.power_status?;
         smu::lock().await.as_ref()?.limits()
     }
     /// Read the current UCLK limits under the retained MP1 owner.

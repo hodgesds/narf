@@ -14,9 +14,9 @@ impl ColdBoot {
         {
             return Err(Error::Busy);
         }
+        let mut slot = self.smu_slot().await?;
         // SAFETY: fresh native GC/RLC/GMC and IRQ proofs, all retained under
         // OWNER before a client publisher or GFXOFF worker can enter.
-        let mut slot = self.smu_slot().await?;
         let power = unsafe {
             slot.as_mut()
                 .ok_or(Error::Invalid)?

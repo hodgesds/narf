@@ -70,9 +70,9 @@ impl Hardware {
         if let Some(jpeg) = self.jpeg.as_mut() {
             jpeg.allow_clock_sleep();
         }
-        // SAFETY: DPG is live; only board-supported media bits are admitted.
         self.power = Some({
             let mut slot = smu::lock().await;
+            // SAFETY: DPG is live; only board-supported media bits are admitted.
             unsafe {
                 slot.as_mut()
                     .ok_or(Error::Invalid)?
@@ -95,9 +95,9 @@ impl Hardware {
             return Ok(());
         }
         self.media_idle.pending = true;
-        // SAFETY: OWNER excludes publishers and all engine memory stays pinned.
         self.power = Some({
             let mut slot = smu::lock().await;
+            // SAFETY: OWNER excludes publishers and all engine memory stays pinned.
             unsafe {
                 slot.as_mut()
                     .ok_or(Error::Invalid)?
@@ -133,9 +133,9 @@ impl Hardware {
         // SAFETY: OWNER retains the stopped hardware, all memory and IRQs;
         // normal idle kept the shared NBIO range and the codec context.
         if jpeg {
-            // SAFETY: idle proved JPEG stopped; OWNER retains its backing.
             let power = {
                 let mut slot = smu::lock().await;
+                // SAFETY: idle proved JPEG stopped; OWNER retains its backing.
                 unsafe {
                     slot.as_mut()
                         .ok_or(Error::Invalid)?
@@ -155,9 +155,9 @@ impl Hardware {
             }
             .map_err(Error::Jpeg)?;
         } else {
-            // SAFETY: idle proved VCN stopped; OWNER retains its backing.
             let power = {
                 let mut slot = smu::lock().await;
+                // SAFETY: idle proved VCN stopped; OWNER retains its backing.
                 unsafe {
                     slot.as_mut()
                         .ok_or(Error::Invalid)?
