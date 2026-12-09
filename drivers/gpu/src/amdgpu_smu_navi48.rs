@@ -70,12 +70,14 @@ const DEEP_SLEEP_WALK: [(u64, &str); 5] = [
     (1 << 11, "SOCCLK"),
     (1 << 13, "LCLK"),
 ];
-const PPCLK_GFXCLK: u32 = 0;
+/// `PPCLK_GFXCLK` / `PPCLK_UCLK` — GPU shader / memory clock ids for
+/// `GetDpmFreqByIndex`, shared with the platform `pp_dpm_*` readers.
+pub(crate) const PPCLK_GFXCLK: u32 = 0;
 /// `PPCLK_e`, smu14_driver_if_v14_0.h: the shared numbering (GFXCLK 0,
 /// SOCCLK 1, UCLK 2, FCLK 3) — the same table `amdgpu_navi31_dpm` cites for
 /// SMU13, and Navi48's own PPCLK_UCLK below.
 const PPCLK_SOCCLK: u32 = 1;
-const PPCLK_UCLK: u32 = 2;
+pub(crate) const PPCLK_UCLK: u32 = 2;
 const FEATURE_DPM_UCLK: u64 = 1 << 3;
 /// smu14_driver_if_v14_0.h: `FEATURE_DPM_SOCCLK_BIT` 5.
 const FEATURE_DPM_SOCCLK: u64 = 1 << 5;
@@ -659,25 +661,37 @@ impl<I: Io> Engine<I> {
         let raw = self.command(0x1f, clock << 16 | last).await?;
         crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)
     }
-    /// The `pp_dpm_*` level list for one `PPCLK_e` domain: the count from
-    /// `GetDpmFreqByIndex(0xff)`, then every level's frequency, lowest
-    /// first. Linux `amdgpu_get_pp_dpm_sclk` reads the same cached DPM
-    /// table; NARF walks PMFW on demand, as its hwmon reads do.
-    async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
+    /// Linux `smu_v14_0_get_dpm_ultimate_freq`'s enumeration, via
+    /// `PPSMC_MSG_GetDpmFreqByIndex`: index 0xff returns the count, then
+    /// each index returns that level in MHz. Also returns whether the
+    /// clock is fine-grained, for the `pp_dpm_*` renderer: bit 31 of the
+    /// count response is set for a fine-grained clock (Linux
+    /// `dcn30_smu_get_dpm_freq_by_index`: bit 31 set means fine-grained,
+    /// only min and max; the count itself is the low byte). The DPM level
+    /// table behind a `pp_dpm_*` file.
+    async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
         let resume = self.begin_runtime()?;
         let result = async {
             let raw = self.command(0x1f, clock << 16 | 0xff).await?; // GetDpmFreqByIndex
-            let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)? + 1;
-            let mut levels = Vec::with_capacity(count as usize);
-            for index in 0..count {
+            let fine_grained = raw & 0x8000_0000 != 0;
+            let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)?;
+            let mut levels = Vec::with_capacity(count as usize + 1);
+            for index in 0..=count {
                 let raw = self.command(0x1f, clock << 16 | index).await?;
                 levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
             }
-            Ok(levels)
+            Ok((levels, fine_grained))
         }
         .await;
-        self.end_runtime(resume, &result);
-        result
+        if result == Err(Error::Invalid) {
+            // A malformed read-only table is unknown metadata. The
+            // acknowledged mailbox remains reusable.
+            self.state = resume;
+            result
+        } else {
+            self.end_runtime(resume, &result);
+            result
+        }
     }
     async fn read_pstates(
         &mut self,
@@ -1292,6 +1306,11 @@ impl Smu {
             .read_pstates(self.boot_gfx_mhz, self.boot_uclk_mhz)
             .await
     }
+    /// The DPM level table for `clock`, with whether the clock is
+    /// fine-grained. The table behind a `pp_dpm_*` file.
+    pub(crate) async fn dpm_levels(&mut self, clock: u32) -> Result<(Vec<u32>, bool), Error> {
+        self.engine.dpm_levels(clock).await
+    }
     pub async fn verify(&mut self) -> Result<Versions, Error> {
         self.engine.verify().await
     }
@@ -1332,11 +1351,6 @@ impl Smu {
     /// protection are untouched; a clean rejection leaves the owner usable.
     pub async fn set_gfx_level(&mut self, level: GfxLevel) -> Result<(), Error> {
         self.engine.set_gfx_level(level).await
-    }
-    /// The `pp_dpm_*` level list for one `PPCLK_e` domain; see
-    /// [`Engine::dpm_levels`].
-    pub(crate) async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
-        self.engine.dpm_levels(clock).await
     }
     /// Pin one `PPCLK_e` domain's soft min/max; see
     /// [`Engine::set_soft_range`].

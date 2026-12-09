@@ -486,7 +486,8 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
     }
     assert!(!controls_live(None));
     // Exercise actual DrmCard dispatch for every listed family member:
-    // malformed native input is validated before device readiness.
+    // malformed native input is validated before device readiness, and
+    // every member — Navi48 and Navi44 alike — gets pp_dpm controls.
     use crate::drm_registry::DrmCard;
     for device in crate::amdgpu_rdna4::KNOWN_DEVICES {
         let card = crate::drm_devfs_bridge::AmdgpuCard::new(
@@ -497,6 +498,7 @@ fn navi48_performance_controls_parse_and_read_native_levels() -> TestResult {
             0,
             None,
         );
+        assert!(card.pp_dpm_clocks());
         assert_eq!(
             card.set_performance_level("turbo"),
             Err(FsError::InvalidData)

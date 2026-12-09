@@ -953,26 +953,6 @@ impl<I: Io> Engine<I> {
         let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | last).await?;
         crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)
     }
-    /// The `pp_dpm_*` level list for one `PPCLK_e` domain: the count from
-    /// `GetDpmFreqByIndex(0xff)`, then every level's frequency, lowest
-    /// first. Linux `amdgpu_get_pp_dpm_sclk` reads the same cached DPM
-    /// table; NARF walks PMFW on demand, as its hwmon reads do.
-    async fn dpm_levels(&mut self, clock: u32) -> Result<Vec<u32>, Error> {
-        let resume = self.begin_runtime()?;
-        let result = async {
-            let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | 0xff).await?;
-            let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)? + 1;
-            let mut levels = Vec::with_capacity(count as usize);
-            for index in 0..count {
-                let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | index).await?;
-                levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
-            }
-            Ok(levels)
-        }
-        .await;
-        self.end_runtime(resume, &result);
-        result
-    }
     /// Linux's UMD profiling clocks and the actual last GFX/UCLK DPM levels.
     /// Disabled clock DPM uses firmware_info boot values, as set_default_dpm_table.
     async fn read_pstates(
@@ -1121,9 +1101,7 @@ impl<I: Io> Engine<I> {
             let count = crate::amdgpu_info_stats::last_dpm_index(raw).ok_or(Error::Invalid)?;
             let mut levels = Vec::with_capacity(count as usize + 1);
             for index in 0..=count {
-                let raw = self
-                    .command(DPM_FREQ_BY_INDEX, clock << 16 | u32::from(index))
-                    .await?;
+                let raw = self.command(DPM_FREQ_BY_INDEX, clock << 16 | index).await?;
                 levels.push(crate::amdgpu_info_stats::dpm_mhz(raw).ok_or(Error::Invalid)?);
             }
             Ok(levels)

@@ -5215,6 +5215,21 @@ framebuffer) until the PSP/SMU lane lands the first real stage. The
 stage list is the tracker (#2455) lane order: memory training, PSP, SMU,
 GMC, IH, DCN, CP, SDMA, submitter, VCN, thermal.
 
+**Hwmon (read-only, empty until the SMU owner lands).** The skeleton
+seeds `amdgpu_navi31_power` with no limits (`seed(None)`), which publishes
+the hwmon node under `/sys/class/hwmon/hwmon<N>` and under the DRM device
+directory (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
+attributes: the Linux SMU 13.0.0 dGPU set (`temp1..3`, `pwm1`, `fan1_*`,
+`in0`/`in1`, `power1_average/input/cap/cap_default/cap_min/cap_max`,
+`freq1`/`freq2`). Limits read empty (no board table without the owner)
+and measurements read empty (no metrics table to ask); values are never
+faked. `power1_cap` is validated by `power_cap_request` but not writable,
+and there are no `pp_dpm_*` files: both need the runtime SMU owner
+(#2464 PSP 13.0.0 + SMU 13.0.0 runtime owner, platform glue and boot
+wiring; #2459 RDNA3 identity + owner skeleton), which also supplies the
+board limits (`Limits::from_board` from the VBIOS powerplay table — no
+`amdgpu_power_navi31` preparation exists yet) and the metrics reads.
+
 ### RDNA4 family: Navi48 and Navi44 (RX 9000)
 
 Every "Navi 48" section below applies to both RDNA4 dies. The `navi48`
@@ -5788,7 +5803,16 @@ temp2/temp3, power caps or freq2 on an APU): `temp1_input`/`_label`
 (edge, whole degrees as `METRICS_TEMPERATURE_EDGE`), `in0` vddgfx,
 `in1` vddnb and `freq1` sclk, each measurement one `read_metrics`.
 `power1_average` is not published: Renoir's socket-power unit depends
-on the PMFW version. The owner does not itself register the
+on the PMFW version. The same node is published under the DRM device
+directory (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
+attributes, for every APU that registers a DRM card (Renoir/Cezanne/
+Rembrandt/Raphael); Phoenix registers no DRM card, so it has the class
+node only. There are no `pp_dpm_*` files on an APU yet: no DPM-level
+enumeration exists for the V12/V13 SMU (the `GetDpmFreqByIndex` message
+exists, but the count semantics, the Phoenix PPCLK ids — Phoenix
+renumbers some — and a memory-clock current for the `mclk` mark are all
+unverified), and the Linux APU set has no power caps, so `power1_cap`
+is not applicable rather than blocked. The owner does not itself register the
 `gpu_temp_mc` provider: `amdgpu_smu_temp::gpu_temp_mc` consults its
 snapshot after the discrete owners'.
 
@@ -5898,6 +5922,15 @@ applies SetPptLimit (0x32) on the executor, which needs the PPT feature
 `smu->current_power_limit`. `amdgpu_hwmon::publish_writable` adds writable
 attributes to the shared hwmon node; its `show` returns
 `Result<String, FsError>`, so a failed sensor read is the reader's errno.
+`pp_dpm_sclk`/`pp_dpm_mclk` on the device directory show the DPM level
+tables in Linux's `smu_cmn_print_dpm_clk_levels` format (the May 2026
+form: the current level marked; a fine-grained clock prints its range;
+deep sleep is an `S:` line), read on demand from the SMU with no new
+polling. The levels come from `Smu::dpm_levels` (`PPSMC_MSG_GetDpmFreqByIndex`
+0x1f, 0xff count, then one read per level); the fine-grained flag is bit 31
+of the count response (Linux `dcn30_smu_get_dpm_freq_by_index`: bit 31 set
+means fine-grained, only min and max); the current clock is the metrics
+table's current clock. Both Navi48 and Navi44 take this path.
 `power1_input` uses the firmware-averaged socket power of that read, and
 `in1_input` reports VDD_SOC as described above. A board limit that does not
 exist reads empty, never as a fake zero. Nothing diffs successive readings:
@@ -12453,11 +12486,15 @@ published under the DRM device directory (`.../device/hwmon/hwmon<N>`, the
 Linux path), and `pp_dpm_sclk`/`pp_dpm_mclk` on the device directory show the
 DPM level tables in Linux's `smu_cmn_print_dpm_clk_levels` format (the
 current level marked; a fine-grained clock prints its range; deep sleep is
-an `S:` line), read on demand from the SMU with no new polling. The shared
-diagnostics surface — live `gpu_busy_percent`, `pp_dpm_*` files on the PCI
-device node and the `device/hwmon` link — is described in the Navi48 power
-section above and applies to Navi22 unchanged, with instantaneous `CurrClock`
-frequencies marking the current level. Nothing diffs successive readings, so the driver reports
+an `S:` line), read on demand from the SMU with no new polling. This
+whole surface — device-dir node, writable `power1_cap`, `pp_dpm_*` —
+covers every RDNA2 discrete ASIC, not just Navi22: `claim_navi22` /
+`for_pci_id` match Navi21/22/23/24, and the DRM card dispatch serves all
+four from the Navi22 platform. The shared diagnostics surface — live
+`gpu_busy_percent`, `pp_dpm_*` files on the PCI device node and the
+`device/hwmon` node — is described in the Navi48 power section above and
+applies to Navi22 unchanged, with instantaneous `CurrClock` frequencies
+marking the current level. Nothing diffs successive readings, so the driver reports
 no throttler transitions of its own; throttling is PMFW's to report through
 the SMU-to-driver interrupt, and shutdown policy belongs to the thermal
 interrupts, both below. Model-tested only.

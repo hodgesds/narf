@@ -502,3 +502,40 @@ kernel_test_in!(
     "drivers/gpu/smu-temp",
     smu_temp_provider_fuses_into_power_snapshot
 );
+
+/// The #3195 surface covers every RDNA2 discrete ASIC, not just Navi22:
+/// `claim_navi22`/`for_pci_id` match Navi21/22/23/24, so the DRM card
+/// dispatch serves all four from the Navi22 platform. A foreign vendor
+/// never gets the controls.
+fn rdna2_discrete_dispatch_covers_all_four_asics() -> TestResult {
+    use crate::drm_registry::DrmCard;
+    for profile in crate::amdgpu_rdna2::PROFILES {
+        let card = crate::drm_devfs_bridge::AmdgpuCard::new(
+            alloc::string::String::new(),
+            crate::amdgpu::AMD_VENDOR,
+            profile.pci_ids[0],
+            0,
+            0,
+            None,
+        );
+        if !card.pp_dpm_clocks() {
+            return TestResult::Fail("an RDNA2 discrete DID must get pp_dpm controls");
+        }
+    }
+    let foreign = crate::drm_devfs_bridge::AmdgpuCard::new(
+        alloc::string::String::new(),
+        0x8086,
+        crate::amdgpu_rdna2::NAVI22.pci_ids[0],
+        0,
+        0,
+        None,
+    );
+    if foreign.pp_dpm_clocks() {
+        return TestResult::Fail("a non-AMD card must not get pp_dpm controls");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/navi22-power",
+    rdna2_discrete_dispatch_covers_all_four_asics
+);

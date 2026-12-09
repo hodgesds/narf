@@ -2404,9 +2404,50 @@ pub(crate) async fn dpm_levels(
 ) -> Result<alloc::vec::Vec<u32>, crate::amdgpu_smu_navi48::Error> {
     let mut slot = crate::amdgpu_smu_navi48::lock().await;
     match slot.as_mut() {
-        Some(smu) => smu.dpm_levels(clock).await,
+        Some(smu) => smu.dpm_levels(clock).await.map(|(levels, _)| levels),
         None => Err(crate::amdgpu_smu_navi48::Error::DeviceGone),
     }
+}
+
+/// Linux `amdgpu_get_pp_dpm_clock` for SCLK: the GFXCLK DPM levels with
+/// the current level marked.
+pub(crate) async fn pp_dpm_sclk() -> Result<alloc::string::String, narf_filesystem::FsError> {
+    pp_dpm(crate::amdgpu_smu_navi48::PPCLK_GFXCLK).await
+}
+
+/// Linux `amdgpu_get_pp_dpm_clock` for MCLK: the UCLK DPM levels with the
+/// current level marked.
+pub(crate) async fn pp_dpm_mclk() -> Result<alloc::string::String, narf_filesystem::FsError> {
+    pp_dpm(crate::amdgpu_smu_navi48::PPCLK_UCLK).await
+}
+
+/// One `pp_dpm_*` file. The levels come from the SMU lock alone, like a
+/// sensor read; the current clock is the metrics table's current clock,
+/// and the fine-grained flag is the count response's bit 31. A failed
+/// read is the reader's errno.
+async fn pp_dpm(clock: u32) -> Result<alloc::string::String, narf_filesystem::FsError> {
+    use crate::amdgpu_info_stats::smu14_error;
+    let gfx = clock == crate::amdgpu_smu_navi48::PPCLK_GFXCLK;
+    let current_mhz = match crate::amdgpu_navi48_power::read_metrics().await {
+        Ok(m) => {
+            if gfx {
+                u32::from(m.gfx_mhz)
+            } else {
+                m.uclk_mhz
+            }
+        }
+        Err(error) => return Err(smu14_error(error)),
+    };
+    let mut slot = crate::amdgpu_smu_navi48::lock().await;
+    let (levels, fine_grained) = match slot.as_mut() {
+        Some(smu) => smu.dpm_levels(clock).await.map_err(smu14_error)?,
+        None => return Err(narf_filesystem::FsError::NoDevice),
+    };
+    Ok(crate::amdgpu_navi22_power::render_pp_dpm(
+        &levels,
+        current_mhz,
+        fine_grained,
+    ))
 }
 /// hwmon `power1_cap`: the AC PPT0 limit in watts, within the board range.
 pub async fn set_power_cap(watts: u32) -> Result<(), boot::Error> {

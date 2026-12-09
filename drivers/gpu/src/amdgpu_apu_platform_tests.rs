@@ -211,3 +211,38 @@ kernel_test_in!(
     "drivers/gpu/amdgpu/apu_platform",
     apu_hwmon_reads_metrics_on_demand
 );
+
+/// An APU card gets the device-directory hwmon node but no `pp_dpm_*`
+/// files: no DPM-level enumeration exists for the V12/V13 SMU yet, and
+/// the Linux APU set has no power caps either.
+fn apu_dispatch_has_hwmon_but_no_pp_dpm_controls() -> TestResult {
+    use crate::drm_registry::DrmCard;
+    for did in [
+        crate::amdgpu::RENOIR,
+        crate::amdgpu::CEZANNE,
+        crate::amdgpu::REMBRANDT,
+        crate::amdgpu::RAPHAEL,
+    ] {
+        let card = crate::drm_devfs_bridge::AmdgpuCard::new(
+            alloc::string::String::new(),
+            crate::amdgpu::AMD_VENDOR,
+            did,
+            0,
+            0,
+            None,
+        );
+        if card.pp_dpm_clocks() {
+            return TestResult::Fail("an APU DID must not get pp_dpm controls");
+        }
+        if card.pp_dpm_sclk() != Err(narf_filesystem::FsError::Unsupported)
+            || card.pp_dpm_mclk() != Err(narf_filesystem::FsError::Unsupported)
+        {
+            return TestResult::Fail("an APU DID must refuse pp_dpm reads");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/amdgpu/apu_platform",
+    apu_dispatch_has_hwmon_but_no_pp_dpm_controls
+);

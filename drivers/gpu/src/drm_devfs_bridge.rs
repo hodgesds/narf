@@ -2354,6 +2354,24 @@ impl AmdgpuCard {
     fn rdna2(&self) -> bool {
         crate::amdgpu_rdna2::for_pci_id(self.vid, self.did).is_some()
     }
+    /// An RX 7000 (RDNA3) card, served by the RDNA3 controls.
+    fn rdna3(&self) -> bool {
+        self.vid == crate::amdgpu::AMD_VENDOR
+            && (crate::amdgpu_rdna3::known_device(self.did).is_some()
+                || (crate::amdgpu::pci_device()
+                    .is_some_and(|d| d.id.vendor == self.vid && d.id.device == self.did)
+                    && crate::amdgpu::is_navi31()))
+    }
+    /// A Renoir/Rembrandt/Raphael/Phoenix/Strix APU, served by the APU
+    /// telemetry owner. RDNA2 APUs match the APU profile list;
+    /// Renoir/Phoenix/Strix match the family fallback. An APU card with
+    /// an attached telemetry owner: Phoenix registers no DRM card, and
+    /// Strix attaches no telemetry, so neither reaches here with a class
+    /// node to mirror.
+    fn apu(&self) -> bool {
+        crate::amdgpu::is_apu_pci_id(self.vid, self.did)
+            || crate::amdgpu::family_for_pci_id(self.vid, self.did).is_some_and(|f| f.is_apu())
+    }
     /// RX 9000 controls include discovery-supported OEM device IDs.
     fn rdna4(&self) -> bool {
         self.vid == crate::amdgpu::AMD_VENDOR
@@ -2361,13 +2379,6 @@ impl AmdgpuCard {
                 || (crate::amdgpu::pci_device()
                     .is_some_and(|d| d.id.vendor == self.vid && d.id.device == self.did)
                     && crate::amdgpu::is_navi48()))
-    }
-    /// A Renoir/Rembrandt/Raphael/Phoenix/Strix APU, served by the APU
-    /// telemetry owner. RDNA2 APUs match the APU profile list;
-    /// Renoir/Phoenix/Strix match the family fallback.
-    fn apu(&self) -> bool {
-        crate::amdgpu_rdna2::apu_for_pci_id(self.vid, self.did).is_some()
-            || crate::amdgpu::family_for_pci_id(self.vid, self.did).is_some_and(|f| f.is_apu())
     }
     pub fn new(
         card_name: String,
@@ -2540,15 +2551,21 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
         }
     }
     fn pp_dpm_clocks(&self) -> bool {
-        self.rdna2()
+        self.rdna2() || self.rdna4()
     }
     fn pp_dpm_sclk(&self) -> Result<String, FsError> {
+        if self.rdna4() {
+            return narf_filesystem::wait_sync(crate::amdgpu_navi48_platform::pp_dpm_sclk());
+        }
         if !self.rdna2() {
             return Err(FsError::Unsupported);
         }
         narf_filesystem::wait_sync(crate::amdgpu_navi22_platform::pp_dpm_sclk())
     }
     fn pp_dpm_mclk(&self) -> Result<String, FsError> {
+        if self.rdna4() {
+            return narf_filesystem::wait_sync(crate::amdgpu_navi48_platform::pp_dpm_mclk());
+        }
         if !self.rdna2() {
             return Err(FsError::Unsupported);
         }
@@ -2559,10 +2576,17 @@ impl crate::drm_registry::DrmCard for AmdgpuCard {
             crate::amdgpu_navi48_power::publish_device_hwmon(dev_kobj);
         } else if self.rdna2() {
             crate::amdgpu_navi22_power::publish_device_hwmon(dev_kobj);
+        } else if self.rdna3() {
+            // Read-only, limits unknown and measurements empty until the
+            // SMU owner lands (#2464, #2459); the node itself exists.
+            crate::amdgpu_navi31_power::publish_device_hwmon(dev_kobj);
+        } else if self.apu() {
+            // The Linux APU set (temp1/in0/in1/freq1), mirroring the
+            // class node. No power caps and no pp_dpm_* on an APU.
+            crate::amdgpu_apu_platform::publish_device_hwmon(dev_kobj);
         }
-        // Navi31 has no runtime SMU owner yet (#2464, #2459) and its class
-        // hwmon node is not published in production, so there is no
-        // device-directory node either.
+        // Strix attaches no telemetry and Vega/Navi1 have no SMU owner
+        // at all, so neither has a class node to mirror under the device.
     }
 }
 

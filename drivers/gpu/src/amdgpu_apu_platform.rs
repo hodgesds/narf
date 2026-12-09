@@ -29,7 +29,11 @@
 //! shows for an APU whose Linux definition does not depend on the PMFW
 //! version: `temp1_input` (edge), `in0_input` (vddgfx), `in1_input`
 //! (vddnb) and `freq1_input` (sclk), with their labels. Fan, limit,
-//! junction and memory attributes are hidden for APUs there too.
+//! junction and memory attributes are hidden for APUs there too. The
+//! same node is published under the DRM device directory
+//! (`.../device/hwmon/hwmon<N>`), the Linux path, with the same
+//! attributes; Phoenix registers no DRM card, so it has the class node
+//! only.
 //! TODO(narf): `power1_input` — Renoir's `METRICS_CURR_SOCKETPOWER`
 //! scaling depends on the PMFW version (`renoir_get_smu_metrics_data`),
 //! which this owner does not read yet.
@@ -107,6 +111,39 @@ struct Retained {
     mailbox: SmuRegsOwned,
 }
 static TELEMETRY: Mutex<Option<Retained>> = Mutex::new(None);
+
+/// The `/sys/class/hwmon/hwmon<N>` index this owner published, for the
+/// device-directory node of the same device.
+static CLASS_INDEX: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+static DEVICE_PUBLISHED: AtomicBool = AtomicBool::new(false);
+
+/// No APU attribute is writable (the Linux APU set has no power caps),
+/// so no store ever runs; the shared helper still takes one. Refuse,
+/// never accept-and-drop.
+fn store(_name: &str, _bytes: &[u8]) -> Result<(), FsError> {
+    Err(FsError::InvalidData)
+}
+
+/// Publish this card's hwmon node under its PCI device directory
+/// (`.../device/hwmon/hwmon<N>`), the Linux path, with the same attributes
+/// as the class node. No-op until the class node exists: the attach runs
+/// at the top of `amdgpu_platform::start()`, before the Stage::Late DRM
+/// projection populates the device directory. A re-populate finds the
+/// existing node.
+pub(crate) fn publish_device_hwmon(dev_kobj: &alloc::sync::Arc<narf_filesystem::sysfs::Kobject>) {
+    let index = CLASS_INDEX.load(core::sync::atomic::Ordering::Acquire);
+    if index == u32::MAX || DEVICE_PUBLISHED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    crate::amdgpu_hwmon::publish_under_device(
+        dev_kobj,
+        index,
+        attributes(),
+        |name| narf_filesystem::wait_sync(show(&mut Owner, name)),
+        &[],
+        store,
+    );
+}
 
 /// One metrics read for a sensor reader, on demand, through the owner's
 /// 1 ms cache. `NotPublished` when no owner is attached.
@@ -294,9 +331,11 @@ pub(crate) fn attach() {
     };
     *slot = Some(Retained { owner, mailbox });
     drop(slot);
-    let _ = crate::amdgpu_hwmon::publish(attributes(), |name| {
+    if let Some(index) = crate::amdgpu_hwmon::publish(attributes(), |name| {
         narf_filesystem::wait_sync(show(&mut Owner, name))
-    });
+    }) {
+        CLASS_INDEX.store(index, Ordering::Release);
+    }
     let _ = writeln!(
         narf_console::Writer,
         "amdgpu: APU telemetry attached (SMU {version:?}, sensors on demand)"
