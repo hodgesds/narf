@@ -59,6 +59,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::percpu::MAX_CPUS;
 
+use crate::mitigations::{AttackVector, Mitigations, SmtMitigations};
 use crate::x86_64::cpuid::cpuid;
 use crate::x86_64::ident::Vendor;
 use crate::x86_64::msr::{rdmsr_or_gp, wrmsr, wrmsr_or_gp, IA32_EFER};
@@ -201,16 +202,40 @@ pub unsafe fn write(bits: u64) {
     let _ = wrmsr_or_gp(MSR_IA32_SPEC_CTRL, bits);
 }
 
-/// The SPEC_CTRL value the baseline wants and the bits it owns. `ssbd` says
-/// whether the baseline itself sets SSBD ([`SsbMode::Disable`]); the bit is
-/// owned either way, so a value firmware or a previous kernel left behind is
-/// cleared (Linux clears `SPEC_CTRL_MITIGATIONS_MASK` from
-/// `x86_spec_ctrl_base` the same way).
+/// Which of the controls this module owns the Protected baseline sets on
+/// every CPU. Selected once for the system, on the boot CPU.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Baseline {
+    /// The kernel's Spectre v2 mitigation: Automatic IBRS, else legacy IBRS
+    /// ([`SpectreV2Status::kernel`]).
+    pub ibrs: bool,
+    /// STIBP ([`SpectreV2Status::stibp`]).
+    pub stibp: bool,
+    /// SSBD for every task ([`SsbMode::Disable`]).
+    pub ssbd: bool,
+}
+
+impl Baseline {
+    /// Automatic IBRS or IBRS, and STIBP, with SSBD as given: what
+    /// `mitigations=auto` selects.
+    pub(crate) const fn auto(ssbd: bool) -> Self {
+        Self {
+            ibrs: true,
+            stibp: true,
+            ssbd,
+        }
+    }
+}
+
+/// The SPEC_CTRL value the baseline wants and the bits it owns. `baseline`
+/// says which controls it sets; a bit is owned either way, so a value
+/// firmware or a previous kernel left behind is cleared (Linux clears
+/// `SPEC_CTRL_MITIGATIONS_MASK` from `x86_spec_ctrl_base` the same way).
 pub(crate) fn desired_value(
     old: u64,
     features: SpecCtrlFeatures,
     enable: bool,
-    ssbd: bool,
+    baseline: Baseline,
 ) -> Option<(u64, u64)> {
     let supported = (if features.ibrs { SPEC_CTRL_IBRS } else { 0 })
         | (if features.stibp { SPEC_CTRL_STIBP } else { 0 })
@@ -218,13 +243,10 @@ pub(crate) fn desired_value(
     if supported == 0 {
         return None;
     }
-    let set = if !enable {
-        0
-    } else if ssbd {
-        supported
-    } else {
-        supported & !SPEC_CTRL_SSBD
-    };
+    let selected = (if baseline.ibrs { SPEC_CTRL_IBRS } else { 0 })
+        | (if baseline.stibp { SPEC_CTRL_STIBP } else { 0 })
+        | (if baseline.ssbd { SPEC_CTRL_SSBD } else { 0 });
+    let set = if enable { supported & selected } else { 0 };
     Some(((old & !supported) | set, supported))
 }
 
@@ -262,11 +284,12 @@ pub(crate) const VERIFIED_SSBD_SWITCH: u8 = 1 << 4;
 
 /// Apply locally probed controls. Register access is passed in so tests can
 /// exercise feature combinations and fault/rollback paths without changing CPUs.
-/// `ssbd` is whether the baseline sets SSBD on every CPU ([`desired_value`]).
+/// `baseline` is which controls the Protected baseline sets
+/// ([`desired_value`]).
 pub(crate) fn apply_controls(
     features: SpecCtrlFeatures,
     enable: bool,
-    ssbd: bool,
+    baseline: Baseline,
     read: impl Fn(u32) -> Result<u64, super::msr::MsrFault>,
     write: impl Fn(u32, u64) -> Result<(), super::msr::MsrFault>,
 ) -> Result<u8, ApplyResult> {
@@ -289,29 +312,36 @@ pub(crate) fn apply_controls(
     let mut auto_ibrs = false;
     if features.auto_ibrs {
         let old = read(IA32_EFER).map_err(|_| ApplyResult::Fault)?;
-        let new = if enable {
+        let want = enable && baseline.ibrs;
+        let new = if want {
             old | EFER_AUTOIBRS
         } else {
             old & !EFER_AUTOIBRS
         };
         if new == old {
-            auto_ibrs = enable;
+            auto_ibrs = want;
         } else if verified_write(IA32_EFER, new, EFER_AUTOIBRS) {
             changed_efer = Some(old);
-            auto_ibrs = enable;
+            auto_ibrs = want;
         } else {
             // Hypervisors can reject AIBRSE. Before falling back, establish
-            // that EFER is back at its entry value and legacy IBRS is available.
+            // that EFER is back at its entry value.
             let restored =
                 read(IA32_EFER) == Ok(old) || verified_write(IA32_EFER, old, EFER_AUTOIBRS);
-            if !restored || !enable || !features.ibrs {
+            if restored && enable && !want {
+                // A baseline without the kernel mitigation, on a CPU that
+                // will not drop AIBRSE: it stays protected, and says so.
+                auto_ibrs = true;
+            } else if !restored || !enable || !features.ibrs {
+                // Disabling failed, or enabling did and there is no legacy
+                // IBRS to fall back to.
                 return Err(ApplyResult::Fault);
             }
         }
     }
 
     let (mut new_ctrl, mask) =
-        desired_value(old_ctrl, features, enable, ssbd).unwrap_or((old_ctrl, 0));
+        desired_value(old_ctrl, features, enable, baseline).unwrap_or((old_ctrl, 0));
     if auto_ibrs && features.ibrs {
         new_ctrl &= !SPEC_CTRL_IBRS;
     }
@@ -599,17 +629,110 @@ fn probe_ssb_bug() -> bool {
     ssb_bug(id.vendor, id.family, id.model, arch_caps, amd_ssb_no)
 }
 
+/// The flaws whose mitigation follows `mitigations=`: Linux `X86_BUG_*`,
+/// for the mitigations NARF has.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Bug {
+    /// `X86_BUG_SPECTRE_V2`: branch target injection against the kernel.
+    SpectreV2,
+    /// `X86_BUG_SPECTRE_V2_USER`: the same, one task against another.
+    SpectreV2User,
+    /// `X86_BUG_SPEC_STORE_BYPASS`.
+    SpecStoreBypass,
+}
+
+/// Linux `should_mitigate_vuln`: whether a mitigation left on `auto`
+/// should be applied, given the attack vectors the system mitigates.
+#[must_use]
+pub fn should_mitigate_vuln(bug: Bug, mitigations: Mitigations) -> bool {
+    let vector = |vector| mitigations.attack_vector_mitigated(vector);
+    match bug {
+        Bug::SpectreV2 => vector(AttackVector::UserKernel) || vector(AttackVector::GuestHost),
+        Bug::SpectreV2User => vector(AttackVector::UserUser) || vector(AttackVector::GuestGuest),
+        Bug::SpecStoreBypass => vector(AttackVector::UserUser),
+    }
+}
+
+/// What the system does about Spectre v2. One value for the whole system,
+/// selected on the boot CPU; every CPU's baseline follows it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct SpectreV2Status {
+    /// The kernel is protected: Automatic IBRS where the CPU has it, legacy
+    /// IBRS otherwise (Linux `spectre_v2_enabled != SPECTRE_V2_NONE`).
+    pub kernel: bool,
+    /// STIBP is on for every task (Linux `spectre_v2_user_stibp` in a
+    /// strict mode).
+    pub stibp: bool,
+}
+
+/// Linux `spectre_v2_select_mitigation` and
+/// `spectre_v2_user_select_mitigation` for their `auto` commands, the only
+/// ones NARF has: the kernel mitigation follows the user-to-kernel and
+/// guest-to-host vectors, STIBP the user-to-user and guest-to-guest ones
+/// and is dropped when cross-thread mitigations are off.
+///
+/// Where Linux's `auto` makes STIBP conditional on a prctl, NARF keeps it
+/// on for every task: it has no per-task indirect-branch control yet.
+#[must_use]
+pub fn spectre_v2_select(mitigations: Mitigations) -> SpectreV2Status {
+    SpectreV2Status {
+        kernel: should_mitigate_vuln(Bug::SpectreV2, mitigations),
+        stibp: should_mitigate_vuln(Bug::SpectreV2User, mitigations)
+            && mitigations.smt() != SmtMitigations::Off,
+    }
+}
+
+const V2_KERNEL: u8 = 1 << 0;
+const V2_STIBP: u8 = 1 << 1;
+const V2_SELECTED: u8 = 1 << 7;
+
+/// The selected [`SpectreV2Status`], packed. Written at boot, before any
+/// CPU applies its policy.
+static SPECTRE_V2: AtomicU8 = AtomicU8::new(0);
+
+/// Select the system's Spectre v2 mitigation from the recorded
+/// `mitigations=` selection ([`crate::mitigations::selected`]). The boot
+/// CPU calls it once, before its first
+/// [`crate::speculation::configure_current_cpu`]. A system that never calls
+/// it runs `mitigations=auto`.
+pub fn select_spectre_v2_mitigation() -> SpectreV2Status {
+    let status = spectre_v2_select(crate::mitigations::selected());
+    SPECTRE_V2.store(
+        V2_SELECTED
+            | if status.kernel { V2_KERNEL } else { 0 }
+            | if status.stibp { V2_STIBP } else { 0 },
+        Ordering::Release,
+    );
+    status
+}
+
+/// The system's Spectre v2 selection.
+#[must_use]
+pub fn spectre_v2_status() -> SpectreV2Status {
+    let packed = SPECTRE_V2.load(Ordering::Acquire);
+    if packed & V2_SELECTED == 0 {
+        return select_spectre_v2_mitigation();
+    }
+    SpectreV2Status {
+        kernel: packed & V2_KERNEL != 0,
+        stibp: packed & V2_STIBP != 0,
+    }
+}
+
 /// Linux `ssb_select_mitigation`: the mode for a CPU that has the flaw
-/// (`bug`) and the SPEC_CTRL control (`ssbd`). `auto` is `prctl`: NARF has
-/// no attack-vector controls that would turn the user-to-user vector off.
-pub(crate) fn ssb_select(cmd: SsbCmd, bug: bool, ssbd: bool) -> SsbMode {
+/// (`bug`) and the SPEC_CTRL control (`ssbd`). `auto` is `prctl` while the
+/// system mitigates the user-to-user vector (`mitigate`,
+/// [`should_mitigate_vuln`]) and nothing otherwise; `mitigations=off` turns
+/// that vector off. A mode asked for by name is not second-guessed.
+pub(crate) fn ssb_select(cmd: SsbCmd, bug: bool, ssbd: bool, mitigate: bool) -> SsbMode {
     if !bug || !ssbd {
         return SsbMode::None;
     }
     match cmd {
-        SsbCmd::Auto | SsbCmd::Prctl => SsbMode::Prctl,
+        SsbCmd::Auto if mitigate => SsbMode::Prctl,
+        SsbCmd::Auto | SsbCmd::Off => SsbMode::None,
+        SsbCmd::Prctl => SsbMode::Prctl,
         SsbCmd::On => SsbMode::Disable,
-        SsbCmd::Off => SsbMode::None,
         SsbCmd::Seccomp => SsbMode::Seccomp,
     }
 }
@@ -629,8 +752,9 @@ static SSB: AtomicU8 = AtomicU8::new(0);
 /// applies the result. A system that never calls it runs `auto`.
 pub fn select_ssb_mitigation(cmd: SsbCmd) -> SsbStatus {
     let bug = probe_ssb_bug();
+    let mitigate = should_mitigate_vuln(Bug::SpecStoreBypass, crate::mitigations::selected());
     let status = SsbStatus {
-        mode: ssb_select(cmd, bug, SpecCtrlFeatures::probe().ssbd),
+        mode: ssb_select(cmd, bug, SpecCtrlFeatures::probe().ssbd, mitigate),
         bug,
     };
     SSB.store(status.pack() | SSB_SELECTED, Ordering::Release);
@@ -803,6 +927,20 @@ pub(crate) fn rebase_ssbd_switch(set: u64, clear: u64) {
 pub fn __set_ssb_status_for_test(status: SsbStatus) -> SsbStatus {
     let previous = ssb_status();
     SSB.store(status.pack() | SSB_SELECTED, Ordering::Release);
+    previous
+}
+
+/// Test hook: replace the system's Spectre v2 selection and return the
+/// previous one. Reconfigures no CPU.
+#[doc(hidden)]
+pub fn __set_spectre_v2_status_for_test(status: SpectreV2Status) -> SpectreV2Status {
+    let previous = spectre_v2_status();
+    SPECTRE_V2.store(
+        V2_SELECTED
+            | if status.kernel { V2_KERNEL } else { 0 }
+            | if status.stibp { V2_STIBP } else { 0 },
+        Ordering::Release,
+    );
     previous
 }
 

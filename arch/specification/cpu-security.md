@@ -7,7 +7,9 @@
 This spec also defines the cross-architecture, per-CPU **baseline**
 speculation policy in `arch::speculation`. The protected boot default maps to
 AMD Automatic IBRS when advertised and accepted, otherwise legacy IBRS, plus
-STIBP on x86_64; aarch64 uses PSTATE.SSBS. SSBD is not part of the x86_64
+STIBP on x86_64; aarch64 uses PSTATE.SSBS. The `mitigations=` parameter can
+deselect either half of that on x86_64 (see "`mitigations=`" below). SSBD is
+not part of the x86_64
 baseline unless the command line asks for it: it follows the running task
 (see "Speculative Store Bypass" below). Automatic IBRS is enabled
 through `IA32_EFER.AIBRSE` and legacy `IA32_SPEC_CTRL.IBRS` is then cleared, so
@@ -45,6 +47,64 @@ The host sysfs interface reports the current policy and can reapply a protected
 baseline. Runtime requests to weaken the baseline still require a workload
 isolation authority above the HAL.
 
+### `mitigations=`
+
+NARF reads Linux's global switch as Linux does (`kernel/cpu.c`,
+`mitigations_parse_cmdline`), in `arch::mitigations`, on both architectures:
+
+| `mitigations=` | global option | attack vectors mitigated | SMT mitigations |
+|---|---|---|---|
+| absent, or `auto` | `Auto` | user-to-kernel, user-to-user | `auto` |
+| `auto,nosmt` | `AutoNosmt` | as `auto` | `on` |
+| `off` | `Off` | none | `off` |
+
+The two guest vectors start unmitigated: Linux mitigates them only when it is
+built with KVM, and NARF hosts no guests. On x86_64 (Linux
+`CONFIG_ARCH_HAS_CPU_ATTACK_VECTORS`) a list of vectors to leave unmitigated
+may follow the global option: `no_user_kernel`, `no_user_user`,
+`no_guest_host`, `no_guest_guest`, and `no_cross_thread`, which turns the SMT
+mitigations off. The details are Linux's: the global option is matched as a
+prefix, the vector names exactly; an unknown vector stops the list and logs
+`Unsupported mitigations options <name>`; anything else after the global
+option logs `Unsupported mitigations=<value>, system may still be
+vulnerable`; every occurrence on the command line is applied in order on top
+of the previous ones, so `mitigations=auto` after `mitigations=off` does not
+restore the vectors. Parsing stops at a standalone `--`. x86_64 logs Linux's
+`Enabled attack vectors: ... SMT mitigations: ...` line at boot.
+
+The boot CPU records the selection before it selects any mitigation, and
+nothing changes it afterwards. What follows it on x86_64 (Linux
+`should_mitigate_vuln`, `arch/x86/kernel/cpu/bugs.c`):
+
+| mitigation | selected when | otherwise |
+|---|---|---|
+| kernel Spectre v2 (Automatic IBRS, else IBRS) | user-to-kernel or guest-to-host is mitigated | `EFER.AIBRSE` and `SPEC_CTRL.IBRS` are cleared; `spectre_v2` reads `Vulnerable; IBPB: disabled; STIBP: ...` |
+| STIBP | user-to-user or guest-to-guest is mitigated, and SMT mitigations are not `off` | `SPEC_CTRL.STIBP` is cleared; `spectre_v2` reads `STIBP: disabled` |
+| Speculative Store Bypass, `auto` | user-to-user is mitigated | mode `None`, `Vulnerable` |
+
+So `mitigations=off` leaves the kernel mitigation, STIBP and the per-task
+SSBD control all off, and `prctl(PR_SET_SPECULATION_CTRL)` then answers as
+Linux does for a system without them. A Speculative Store Bypass mode asked
+for by name (`spec_store_bypass_disable=on`, `prctl`, `seccomp`) is not
+second-guessed, as on Linux. Where Linux's `auto` makes STIBP conditional on
+a prctl, NARF sets it for every task; conditional STIBP and IBPB
+(`PR_SPEC_INDIRECT_BRANCH`) are not implemented.
+
+`State::Protected` describes the selected baseline: under `mitigations=off`
+a CPU is `Protected` with no control set, and the `vulnerabilities` files,
+not `speculation_control`, say what that means. A deselected control is
+still owned: the transition clears a value firmware left set. A CPU that
+refuses to drop Automatic IBRS keeps it and reports it.
+
+`auto,nosmt` is recorded and changes nothing else: on Linux it disables SMT
+for MDS, TAA, MMIO Stale Data, L1TF and Retbleed, none of which NARF
+mitigates.
+
+aarch64 parses and records the parameter. NARF's one arm64 mitigation there,
+PSTATE.SSBS for Spectre v4, stays on under `mitigations=off` (Linux turns it
+off, `spectre_v4_mitigations_off`): NARF has no arm64 mode that runs tasks
+with speculative store bypass allowed. The boot log says so.
+
 ### Speculative Store Bypass (x86_64)
 
 NARF treats Speculative Store Bypass (Spectre v4) as Linux does
@@ -55,7 +115,7 @@ boot CPU before any CPU applies its policy and never changed afterwards:
 |---|---|---|---|
 | `off`, or `nospec_store_bypass_disable` | `None` | never set | `Vulnerable` |
 | `on` | `Disable` | set in every CPU's baseline | `Mitigation: Speculative Store Bypass disabled` |
-| `prctl`; `auto`; absent | `Prctl` | set while a task that asked for it runs | `Mitigation: Speculative Store Bypass disabled via prctl` |
+| `prctl`; `auto` or absent, unless `mitigations=` leaves the user-to-user vector unmitigated (then `None`) | `Prctl` | set while a task that asked for it runs | `Mitigation: Speculative Store Bypass disabled via prctl` |
 | `seccomp` | `Seccomp` | as `Prctl`; a task entering seccomp without `SECCOMP_FILTER_FLAG_SPEC_ALLOW` is force-disabled | `Mitigation: Speculative Store Bypass disabled via prctl and seccomp` |
 
 **The default is `Prctl`: a task is not protected against Speculative Store

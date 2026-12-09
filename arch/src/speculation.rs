@@ -17,9 +17,11 @@ use narf_lib::percpu::MAX_CPUS;
 pub enum Policy {
     /// Remove the controls owned by this module.
     Disabled,
-    /// Enable every supported baseline control. On x86_64 SSBD belongs to
-    /// the baseline only in `SsbMode::Disable`; in the per-task modes this
-    /// arms the CPU's task switch instead (`x86_64::spec_ctrl`).
+    /// Enable every supported control of the baseline the system selected.
+    /// On x86_64 that is what `mitigations=` left of the Spectre v2 controls
+    /// (`x86_64::spec_ctrl::SpectreV2Status`), and SSBD only in
+    /// `SsbMode::Disable`; in the per-task modes this arms the CPU's task
+    /// switch instead (`x86_64::spec_ctrl`).
     Protected,
 }
 
@@ -209,8 +211,8 @@ pub fn x86_controls(cpu: usize) -> Option<X86Controls> {
 unsafe fn configure_x86(policy: Policy) -> (State, u8) {
     use crate::x86_64::msr::{rdmsr_or_gp, wrmsr_or_gp};
     use crate::x86_64::spec_ctrl::{
-        apply_controls, arm_ssbd_switch, disarm_ssbd_switch, ssb_status, ApplyResult,
-        SpecCtrlFeatures, SsbMode, VERIFIED_SSBD_SWITCH,
+        apply_controls, arm_ssbd_switch, disarm_ssbd_switch, spectre_v2_status, ssb_status,
+        ApplyResult, Baseline, SpecCtrlFeatures, SsbMode, VERIFIED_SSBD_SWITCH,
     };
     let enable = matches!(policy, Policy::Protected);
     let cpu = crate::narf_arch_cpu_id();
@@ -219,8 +221,15 @@ unsafe fn configure_x86(policy: Policy) -> (State, u8) {
     // The baseline is about to change under the task switch's feet. Nothing
     // switches tasks here: the transition runs with interrupts masked.
     disarm_ssbd_switch(cpu);
-    let baseline_ssbd = ssb == SsbMode::Disable;
-    match apply_controls(features, enable, baseline_ssbd, rdmsr_or_gp, wrmsr_or_gp) {
+    // What `mitigations=` and `spec_store_bypass_disable=` selected for the
+    // system. Each CPU applies as much of it as it has.
+    let spectre_v2 = spectre_v2_status();
+    let baseline = Baseline {
+        ibrs: spectre_v2.kernel,
+        stibp: spectre_v2.stibp,
+        ssbd: ssb == SsbMode::Disable,
+    };
+    match apply_controls(features, enable, baseline, rdmsr_or_gp, wrmsr_or_gp) {
         Ok(mut bits) => {
             if enable && ssb.per_task() && features.ssbd {
                 // The baseline left SSBD clear. Prove this CPU can give it

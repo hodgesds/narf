@@ -11,7 +11,9 @@ use crate::procfs::{vulnerability_facts, VulnerabilityFacts};
 use alloc::sync::Arc;
 use narf_arch::speculation::{x86_controls, X86Controls};
 use narf_arch::x86_64::ident::Vendor;
-use narf_arch::x86_64::spec_ctrl::{ssb_status, SsbMode, SsbStatus};
+use narf_arch::x86_64::spec_ctrl::{
+    spectre_v2_bug_present, spectre_v2_status, ssb_status, SpectreV2Status, SsbMode, SsbStatus,
+};
 
 #[derive(Clone, Copy)]
 enum Vulnerability {
@@ -129,14 +131,52 @@ fn store_bypass_unconditional(ssb: SsbStatus) -> Option<&'static str> {
     }
 }
 
+/// What the system selected at boot, which every CPU's line is read against.
+#[derive(Clone, Copy)]
+struct Selected {
+    /// The Speculative Store Bypass mode.
+    ssb: SsbStatus,
+    /// What `mitigations=` left of the Spectre v2 baseline.
+    spectre_v2: SpectreV2Status,
+    /// The boot CPU has the Spectre v2 flaw (Linux `X86_BUG_SPECTRE_V2`).
+    spectre_v2_bug: bool,
+}
+
+impl Selected {
+    fn live() -> Self {
+        Self {
+            ssb: ssb_status(),
+            spectre_v2: spectre_v2_status(),
+            spectre_v2_bug: spectre_v2_bug_present(),
+        }
+    }
+}
+
 impl Vulnerability {
-    /// One CPU's line. `ssb` is the system's Speculative Store Bypass
-    /// state; a mode is reported only where the CPU's verified controls
-    /// carry it out: SSBD in the baseline for `Disable`, an armed task
-    /// switch for the per-task modes.
-    fn describe(self, controls: X86Controls, ssb: SsbStatus) -> &'static str {
+    /// One CPU's line. A Speculative Store Bypass mode is reported only
+    /// where the CPU's verified controls carry it out: SSBD in the baseline
+    /// for `Disable`, an armed task switch for the per-task modes.
+    fn describe(self, controls: X86Controls, selected: Selected) -> &'static str {
+        let ssb = selected.ssb;
         if let (Self::StoreBypass, Some(line)) = (self, store_bypass_unconditional(ssb)) {
             return line;
+        }
+        // The kernel mitigation was deselected (`mitigations=off`, or the
+        // user-to-kernel vector), and this CPU indeed runs without it:
+        // Linux's `spectre_v2_strings[SPECTRE_V2_NONE]`, with its IBPB and
+        // STIBP states.
+        if matches!(self, Self::SpectreV2)
+            && !selected.spectre_v2.kernel
+            && !controls.auto_ibrs
+            && !controls.ibrs
+        {
+            return if !selected.spectre_v2_bug {
+                "Not affected\n"
+            } else if controls.stibp {
+                "Vulnerable; IBPB: disabled; STIBP: always-on\n"
+            } else {
+                "Vulnerable; IBPB: disabled; STIBP: disabled\n"
+            };
         }
         if controls == X86Controls::default() {
             return "Unknown: NARF baseline disabled, CPU susceptibility unassessed\n";
@@ -144,6 +184,11 @@ impl Vulnerability {
         match self {
             Self::SpectreV2 if controls.auto_ibrs && controls.stibp => {
                 "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n"
+            }
+            // STIBP was deselected (the user-to-user vector, or
+            // `no_cross_thread`).
+            Self::SpectreV2 if controls.auto_ibrs && !selected.spectre_v2.stibp => {
+                "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: disabled\n"
             }
             Self::SpectreV2 if controls.auto_ibrs => {
                 "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: unverified\n"
@@ -176,9 +221,9 @@ impl Vulnerability {
         self,
         mut online: u64,
         get: impl Fn(usize) -> Option<X86Controls>,
-        ssb: SsbStatus,
+        selected: Selected,
     ) -> &'static str {
-        if let (Self::StoreBypass, Some(line)) = (self, store_bypass_unconditional(ssb)) {
+        if let (Self::StoreBypass, Some(line)) = (self, store_bypass_unconditional(selected.ssb)) {
             return line;
         }
         let mut result = None;
@@ -188,7 +233,7 @@ impl Vulnerability {
             let Some(controls) = get(cpu) else {
                 return "Unknown: controls unverified on one or more online CPUs\n";
             };
-            let current = self.describe(controls, ssb);
+            let current = self.describe(controls, selected);
             if result.is_some_and(|prior| prior != current) {
                 return "Unknown: mitigation state differs across online CPUs\n";
             }
@@ -206,7 +251,7 @@ pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> u64) {
     ] {
         kobject_add_attr(&dir, name, move || {
             issue
-                .status(online_mask(), x86_controls, ssb_status())
+                .status(online_mask(), x86_controls, Selected::live())
                 .into()
         });
     }
@@ -232,9 +277,17 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
         2 => Some(disabled),
         _ => None,
     };
-    let on = SsbStatus {
-        mode: SsbMode::Disable,
-        bug: true,
+    let auto = SpectreV2Status {
+        kernel: true,
+        stibp: true,
+    };
+    let on = Selected {
+        ssb: SsbStatus {
+            mode: SsbMode::Disable,
+            bug: true,
+        },
+        spectre_v2: auto,
+        spectre_v2_bug: true,
     };
     if Vulnerability::SpectreV2.status(0b1001, get, on)
         != "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n"
@@ -294,8 +347,16 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
         ..switching
     };
     let all = |controls: X86Controls| move |_cpu: usize| Some(controls);
+    let system = |mode: SsbMode, bug: bool| Selected {
+        ssb: SsbStatus { mode, bug },
+        spectre_v2: SpectreV2Status {
+            kernel: true,
+            stibp: true,
+        },
+        spectre_v2_bug: true,
+    };
     let status = |mode: SsbMode, bug: bool, controls: X86Controls| {
-        Vulnerability::StoreBypass.status(0b11, all(controls), SsbStatus { mode, bug })
+        Vulnerability::StoreBypass.status(0b11, all(controls), system(mode, bug))
     };
     for (mode, controls, want) in [
         (
@@ -322,14 +383,8 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
     // Without the flaw the mode and the controls do not matter, and neither
     // does a CPU with no SPEC_CTRL at all.
     let none = |_cpu: usize| None;
-    let unaffected = SsbStatus {
-        mode: SsbMode::None,
-        bug: false,
-    };
-    let vulnerable = SsbStatus {
-        mode: SsbMode::None,
-        bug: true,
-    };
+    let unaffected = system(SsbMode::None, false);
+    let vulnerable = system(SsbMode::None, true);
     if status(SsbMode::None, false, X86Controls::default()) != "Not affected\n"
         || Vulnerability::StoreBypass.status(0b1, none, unaffected) != "Not affected\n"
         || Vulnerability::StoreBypass.status(0b1, none, vulnerable) != "Vulnerable\n"
@@ -346,10 +401,7 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
     }
     // One CPU that cannot switch SSBD makes the per-task claim unknown.
     let mixed = |cpu: usize| Some(if cpu == 0 { switching } else { always });
-    let prctl = SsbStatus {
-        mode: SsbMode::Prctl,
-        bug: true,
-    };
+    let prctl = system(SsbMode::Prctl, true);
     if !Vulnerability::StoreBypass
         .status(0b11, mixed, prctl)
         .starts_with("Unknown")
@@ -362,7 +414,7 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
     let live = root
         .get_child("vulnerabilities")
         .and_then(|dir| dir.attr_show("spec_store_bypass"));
-    let want = Vulnerability::StoreBypass.status(1, x86_controls, ssb_status());
+    let want = Vulnerability::StoreBypass.status(1, x86_controls, Selected::live());
     if live.as_deref() != Some(want) {
         return TestResult::Fail("spec_store_bypass attribute does not report the live mode");
     }
@@ -371,6 +423,88 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
 narf_kernel_test::kernel_test_in!(
     "filesystem/sysfs/lscpu",
     smoke_sysfs_spec_store_bypass_modes
+);
+
+/// `spectre_v2` follows what `mitigations=` selected: a deselected kernel
+/// mitigation reads as Linux's `Vulnerable` line with its IBPB and STIBP
+/// states, and a deselected STIBP reads `disabled`, not `unverified`.
+fn smoke_sysfs_spectre_v2_follows_mitigations() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    let ssb = SsbStatus {
+        mode: SsbMode::None,
+        bug: true,
+    };
+    let system = |kernel: bool, stibp: bool, bug: bool| Selected {
+        ssb,
+        spectre_v2: SpectreV2Status { kernel, stibp },
+        spectre_v2_bug: bug,
+    };
+    let none = X86Controls::default();
+    let stibp_only = X86Controls {
+        stibp: true,
+        ..none
+    };
+    let auto_ibrs = X86Controls {
+        auto_ibrs: true,
+        ..none
+    };
+    let full = X86Controls {
+        auto_ibrs: true,
+        stibp: true,
+        ..none
+    };
+    let status = |controls: X86Controls, selected: Selected| {
+        Vulnerability::SpectreV2.status(0b11, move |_cpu: usize| Some(controls), selected)
+    };
+    for (controls, selected, want) in [
+        // mitigations=off.
+        (
+            none,
+            system(false, false, true),
+            "Vulnerable; IBPB: disabled; STIBP: disabled\n",
+        ),
+        (none, system(false, false, false), "Not affected\n"),
+        // mitigations=auto,no_user_kernel: STIBP stays.
+        (
+            stibp_only,
+            system(false, true, true),
+            "Vulnerable; IBPB: disabled; STIBP: always-on\n",
+        ),
+        // mitigations=auto,no_user_user or auto,no_cross_thread.
+        (
+            auto_ibrs,
+            system(true, false, true),
+            "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: disabled\n",
+        ),
+        // The default.
+        (
+            full,
+            system(true, true, true),
+            "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n",
+        ),
+        // A CPU that kept Automatic IBRS although it was deselected says so.
+        (
+            full,
+            system(false, false, true),
+            "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n",
+        ),
+    ] {
+        if status(controls, selected) != want {
+            return TestResult::Fail("spectre_v2 does not follow the mitigations= selection");
+        }
+    }
+    // A selected mitigation that no CPU control backs is not `Vulnerable`
+    // by choice, and is not claimed either.
+    if !status(none, system(true, true, true)).starts_with("Unknown")
+        || !status(auto_ibrs, system(true, true, true)).ends_with("STIBP: unverified\n")
+    {
+        return TestResult::Fail("spectre_v2 misreports a selected, unverified mitigation");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "filesystem/sysfs/lscpu",
+    smoke_sysfs_spectre_v2_follows_mitigations
 );
 
 fn smoke_sysfs_vulnerability_evidence() -> narf_kernel_test::TestResult {

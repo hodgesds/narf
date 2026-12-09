@@ -2008,6 +2008,11 @@ read-only vulnerability attributes. For `spectre_v2` and
 `spec_store_bypass`, each read samples the online CPU mask and the controls
 verified by the most recent per-CPU policy transition. A common verified
 AutoIBRS configuration reports the mechanism, STIBP and IBPB policy.
+Where `mitigations=` deselected the kernel mitigation and the CPUs run
+without it, `spectre_v2` reads Linux's
+`Vulnerable; IBPB: disabled; STIBP: disabled` (or `STIBP: always-on` while
+STIBP is still selected), and `Not affected` on a CPU without the flaw; a
+deselected STIBP reads `STIBP: disabled` rather than `unverified`.
 `spec_store_bypass` carries Linux's `ssb_strings[]` for the system's
 Speculative Store Bypass mode (`arch/specification/cpu-security.md`):
 `Not affected` on a CPU without the flaw, `Vulnerable` when nothing mitigates

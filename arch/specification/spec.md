@@ -356,10 +356,71 @@ pub struct speculation::X86Controls {
 #[cfg(target_arch = "x86_64")]
 pub fn speculation::x86_controls(cpu: usize) -> Option<speculation::X86Controls>;
 
+/// `mitigations=`: Linux `kernel/cpu.c` (`mitigations_parse_cmdline`,
+/// `cpu_mitigations_off`, `cpu_mitigations_auto_nosmt`,
+/// `cpu_attack_vector_mitigated`). Both architectures parse and record it;
+/// see `cpu-security.md` for what follows it.
+pub enum mitigations::CpuMitigations { Off, Auto, AutoNosmt }
+pub enum mitigations::AttackVector { UserKernel, UserUser, GuestHost, GuestGuest }
+pub enum mitigations::SmtMitigations { Off, Auto, On }
+pub const mitigations::ARCH_HAS_ATTACK_VECTORS: bool; // x86_64 only
+pub enum mitigations::Unsupported<'a> { Value(&'a str), Option(&'a str) } // Display: Linux's pr_crit text
+pub struct mitigations::Mitigations { /* global option, vector mask, SMT */ }
+impl mitigations::Mitigations {
+    pub const DEFAULT: Self; // auto; user_kernel + user_user; SMT auto
+    /// One `mitigations=<arg>` on top of the earlier ones.
+    pub fn apply<'a>(&mut self, arg: &'a str, attack_vectors: bool)
+        -> Result<(), mitigations::Unsupported<'a>>;
+    pub const fn global(self) -> mitigations::CpuMitigations;
+    pub const fn smt(self) -> mitigations::SmtMitigations;
+    pub const fn off(self) -> bool;
+    pub const fn auto_nosmt(self) -> bool;
+    pub const fn attack_vector_mitigated(self, vector: mitigations::AttackVector) -> bool;
+}
+// Display for Mitigations: Linux `cpu_print_attack_vectors`.
+pub fn mitigations::parse_cmdline<'a>(
+    tokens: impl Iterator<Item = &'a str>,
+    attack_vectors: bool,
+    unsupported: impl FnMut(mitigations::Unsupported<'a>),
+) -> mitigations::Mitigations;
+/// Record the selection: once, on the boot CPU, before any mitigation is
+/// selected from it.
+pub fn mitigations::select(mitigations: mitigations::Mitigations);
+pub fn mitigations::selected() -> mitigations::Mitigations; // DEFAULT if never recorded
+pub fn mitigations::cpu_mitigations_off() -> bool;
+pub fn mitigations::cpu_mitigations_auto_nosmt() -> bool;
+pub fn mitigations::cpu_attack_vector_mitigated(vector: mitigations::AttackVector) -> bool;
+
+/// Spectre v2 (x86_64): what `mitigations=` leaves of the baseline. Linux
+/// `should_mitigate_vuln`, `spectre_v2_select_mitigation` and
+/// `spectre_v2_user_select_mitigation` for their `auto` commands.
+#[cfg(target_arch = "x86_64")]
+pub enum x86_64::spec_ctrl::Bug { SpectreV2, SpectreV2User, SpecStoreBypass }
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::should_mitigate_vuln(
+    bug: x86_64::spec_ctrl::Bug,
+    mitigations: mitigations::Mitigations,
+) -> bool;
+#[cfg(target_arch = "x86_64")]
+pub struct x86_64::spec_ctrl::SpectreV2Status {
+    pub kernel: bool, // Automatic IBRS, else legacy IBRS
+    pub stibp: bool,  // STIBP for every task
+}
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::spectre_v2_select(
+    mitigations: mitigations::Mitigations,
+) -> x86_64::spec_ctrl::SpectreV2Status;
+/// Select from `mitigations::selected()`: once, on the boot CPU, before
+/// its first `configure_current_cpu`.
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::select_spectre_v2_mitigation() -> x86_64::spec_ctrl::SpectreV2Status;
+#[cfg(target_arch = "x86_64")]
+pub fn x86_64::spec_ctrl::spectre_v2_status() -> x86_64::spec_ctrl::SpectreV2Status;
+
 /// Speculative Store Bypass (x86_64): one system-wide mode, selected on the
 /// boot CPU before its first `configure_current_cpu`. Linux
 /// `enum ssb_mitigation`, `ssb_parse_cmdline`, `ssb_select_mitigation`.
-/// See `cpu-security.md`.
+/// `auto` follows `mitigations::selected()`. See `cpu-security.md`.
 #[cfg(target_arch = "x86_64")]
 pub enum x86_64::spec_ctrl::SsbMode { None, Disable, Prctl, Seccomp }
 #[cfg(target_arch = "x86_64")]
@@ -767,6 +828,15 @@ pub mod xsave {
   switch until the next transition. The invariant the scheduler relies on:
   while a CPU's installed task identity names task T, `SPEC_CTRL.SSBD` on
   that CPU equals T's setting as of that installation or T's last refresh.
+- **The mitigation selection is made once, before any CPU applies it.**
+  The boot CPU records `mitigations=` (`mitigations::select`), then selects
+  the Spectre v2 baseline and the Speculative Store Bypass mode from it,
+  then runs its first `configure_current_cpu`; nothing writes any of the
+  three afterwards. Every CPU's Protected transition applies the same
+  selection, so `State::Protected` means "the selected baseline was
+  verified on this CPU", which under `mitigations=off` is an empty one. A
+  control the selection leaves out is still owned by the baseline and is
+  cleared, never left as firmware set it.
 - **The boot CPU's speculation MSRs survive a system sleep.**
   `s3_resume::save_resume_context` saves Linux's `pm_save_spec_msr` list
   (`x86_64::pm_msr`) and `s3_wake_continuation` writes it back before the

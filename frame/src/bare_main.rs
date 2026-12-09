@@ -1027,11 +1027,60 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
+    // `mitigations=` (Linux `mitigations_parse_cmdline`): the global switch
+    // the selections below start from. Recorded before any of them reads it.
+    {
+        use narf_arch::mitigations;
+        let selection = mitigations::parse_cmdline(
+            narf_boot::args().tokens(),
+            mitigations::ARCH_HAS_ATTACK_VECTORS,
+            |unsupported| {
+                let _ = writeln!(console::Writer, "{unsupported}");
+            },
+        );
+        mitigations::select(selection);
+        // Linux `cpu_print_attack_vectors`, which only x86 has.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let _ = writeln!(console::Writer, "{selection}");
+        }
+        // NARF's only arm64 mitigation is SSBS, always on. Linux would turn
+        // it off here; NARF has no arm64 mode that runs tasks without it.
+        #[cfg(target_arch = "aarch64")]
+        if selection.off() {
+            let _ = writeln!(
+                console::Writer,
+                "mitigations=off: the Spectre-v4 (SSBS) mitigation stays on"
+            );
+        }
+    }
+
+    // Spectre v2: whether the baseline protects the kernel (Automatic IBRS
+    // or IBRS) and sets STIBP, from `mitigations=` (Linux
+    // `spectre_v2_select_mitigation`, `spectre_v2_user_select_mitigation`).
+    // A deselected half is logged with Linux's line for it
+    // (`spectre_v2_strings[SPECTRE_V2_NONE]`,
+    // `spectre_v2_user_strings[SPECTRE_V2_USER_NONE]`).
+    #[cfg(target_arch = "x86_64")]
+    {
+        use narf_arch::x86_64::spec_ctrl;
+        let spectre_v2 = spec_ctrl::select_spectre_v2_mitigation();
+        if spec_ctrl::spectre_v2_bug_present() {
+            if !spectre_v2.kernel {
+                let _ = writeln!(console::Writer, "Spectre V2 : Vulnerable");
+            }
+            // Linux says nothing about user space on a CPU without STIBP.
+            if !spectre_v2.stibp && spec_ctrl::features().stibp {
+                let _ = writeln!(console::Writer, "Spectre V2 : User space: Vulnerable");
+            }
+        }
+    }
+
     // Speculative Store Bypass: one mode for the system, selected here from
-    // `spec_store_bypass_disable=` / `nospec_store_bypass_disable` and the
-    // boot CPU, before any CPU applies its policy (Linux
-    // `ssb_select_mitigation`). The default is per-task control through
-    // prctl; the line below is the one Linux logs.
+    // `spec_store_bypass_disable=` / `nospec_store_bypass_disable`,
+    // `mitigations=` and the boot CPU, before any CPU applies its policy
+    // (Linux `ssb_select_mitigation`). The default is per-task control
+    // through prctl; the line below is the one Linux logs.
     #[cfg(target_arch = "x86_64")]
     {
         use narf_arch::x86_64::spec_ctrl;

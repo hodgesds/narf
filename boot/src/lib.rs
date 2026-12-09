@@ -53,7 +53,8 @@ pub use info::{validate_memory_map, BootError, BootInfo, MemRegion, MemRegionKin
 /// Recognized tokens today (see the module docs on [`args`]): `safe_mode`,
 /// `stop_at=<stage>`, `nosmp`, `root=<spec>`, `init=<path>`, `no_redis`,
 /// `hugepages_2m=N`, `hugepages_1g=N`, `mt_echo_threads=N`,
-/// `rcu_stall_panic`, `spec_store_bypass_disable=<mode>`,
+/// `rcu_stall_panic`, `mitigations=<off|auto|auto,nosmt>[,<vector>...]`,
+/// `spec_store_bypass_disable=<mode>`,
 /// `nospec_store_bypass_disable`, plus feature-gated `trace_comm=`, `test_subsystem=`,
 /// `test_subsystem_exclude=`, `bpf_bench[_n]`, `bpf_fuzz_{n,seed,trace}`.
 /// Unknown tokens are ignored

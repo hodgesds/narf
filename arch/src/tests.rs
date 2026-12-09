@@ -170,7 +170,7 @@ kernel_test_in!("arch/speculation", smoke_speculation_state_is_per_cpu);
 #[cfg(target_arch = "x86_64")]
 fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
     use crate::x86_64::spec_ctrl::{
-        desired_value, SpecCtrlFeatures, SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP,
+        desired_value, Baseline, SpecCtrlFeatures, SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP,
     };
     let unowned = 1u64 << 40;
     let features = SpecCtrlFeatures {
@@ -181,8 +181,12 @@ fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
         l1d_flush: false,
         auto_ibrs: false,
     };
-    let (enabled, supported) = match desired_value(unowned | SPEC_CTRL_STIBP, features, true, true)
-    {
+    let (enabled, supported) = match desired_value(
+        unowned | SPEC_CTRL_STIBP,
+        features,
+        true,
+        Baseline::auto(true),
+    ) {
         Some(values) => values,
         None => return TestResult::Fail("supported policy unexpectedly returned None"),
     };
@@ -193,7 +197,7 @@ fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
     {
         return TestResult::Fail("enable policy clobbered a pre-existing bit");
     }
-    let (disabled, _) = desired_value(enabled, features, false, true).unwrap();
+    let (disabled, _) = desired_value(enabled, features, false, Baseline::auto(true)).unwrap();
     if disabled & unowned == 0
         || disabled & SPEC_CTRL_STIBP == 0
         || disabled & (SPEC_CTRL_IBRS | SPEC_CTRL_SSBD) != 0
@@ -203,7 +207,7 @@ fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
     // Outside `spec_store_bypass_disable=on` the baseline owns SSBD without
     // setting it: a value left by firmware or a previous kernel is cleared,
     // and the bit is then the running task's.
-    let (per_task, owned) = desired_value(enabled, features, true, false).unwrap();
+    let (per_task, owned) = desired_value(enabled, features, true, Baseline::auto(false)).unwrap();
     if owned != supported
         || per_task & SPEC_CTRL_SSBD != 0
         || per_task & SPEC_CTRL_IBRS == 0
@@ -211,6 +215,43 @@ fn smoke_spec_ctrl_policy_mask_preserves_unowned_bits() -> TestResult {
         || per_task & SPEC_CTRL_STIBP == 0
     {
         return TestResult::Fail("per-task SSBD baseline set SSBD or dropped another bit");
+    }
+    // A control `mitigations=` deselected is owned and left clear, like
+    // SSBD above; the ones still selected are set.
+    let all = SpecCtrlFeatures {
+        stibp: true,
+        ..features
+    };
+    let every = SPEC_CTRL_IBRS | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
+    for (baseline, want) in [
+        (
+            Baseline {
+                ibrs: false,
+                stibp: false,
+                ssbd: false,
+            },
+            0,
+        ),
+        (
+            Baseline {
+                ibrs: false,
+                stibp: true,
+                ssbd: false,
+            },
+            SPEC_CTRL_STIBP,
+        ),
+        (
+            Baseline {
+                ibrs: true,
+                stibp: false,
+                ssbd: true,
+            },
+            SPEC_CTRL_IBRS | SPEC_CTRL_SSBD,
+        ),
+    ] {
+        if desired_value(unowned | every, all, true, baseline) != Some((unowned | want, every)) {
+            return TestResult::Fail("a deselected baseline control was set or left unowned");
+        }
     }
     TestResult::Pass
 }
@@ -224,10 +265,14 @@ kernel_test_in!(
 fn smoke_amd_speculation_registers() -> TestResult {
     use crate::x86_64::msr::{MsrFault::GeneralProtection, IA32_EFER};
     use crate::x86_64::spec_ctrl::{
-        apply_controls, ApplyResult, SpecCtrlFeatures, EFER_AUTOIBRS, MSR_IA32_SPEC_CTRL,
+        apply_controls, ApplyResult, Baseline, SpecCtrlFeatures, EFER_AUTOIBRS, MSR_IA32_SPEC_CTRL,
         SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP, VERIFIED_AUTO_IBRS,
     };
     use core::cell::Cell;
+
+    // `mitigations=auto`, with and without `spec_store_bypass_disable=on`.
+    let on = Baseline::auto(true);
+    let per_task = Baseline::auto(false);
 
     let ibpb = SpecCtrlFeatures::from_leaves(0, 1 << 12 | 1 << 25, 0);
     if !ibpb.ibpb || ibpb.ibrs || ibpb.ssbd {
@@ -255,9 +300,9 @@ fn smoke_amd_speculation_registers() -> TestResult {
             Err(GeneralProtection)
         }
     };
-    if apply_controls(auto_only, true, false, read, write) != Ok(VERIFIED_AUTO_IBRS)
+    if apply_controls(auto_only, true, per_task, read, write) != Ok(VERIFIED_AUTO_IBRS)
         || efer.get() != 0x901 | EFER_AUTOIBRS
-        || apply_controls(auto_only, false, false, read, write) != Ok(0)
+        || apply_controls(auto_only, false, per_task, read, write) != Ok(0)
         || efer.get() != 0x901
     {
         return TestResult::Fail(
@@ -267,7 +312,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
 
     // A hypervisor which silently ignores AIBRSE must either use verified
     // legacy IBRS or fail when unavailable.
-    if apply_controls(auto_only, true, false, read, |_, _| Ok(())) != Err(ApplyResult::Fault) {
+    if apply_controls(auto_only, true, per_task, read, |_, _| Ok(())) != Err(ApplyResult::Fault) {
         return TestResult::Fail("ignored AutoIBRS write reported protection");
     }
     let ryzen = SpecCtrlFeatures::from_leaves(0x1000_0010, 0x791e_f257, 0x0006_2fcf);
@@ -291,10 +336,10 @@ fn smoke_amd_speculation_registers() -> TestResult {
     // `spec_store_bypass_disable=on`: SSBD is part of every CPU's baseline.
     let amd_bits = SPEC_CTRL_STIBP | SPEC_CTRL_SSBD;
     if !ryzen.ibpb
-        || apply_controls(ryzen, true, true, read, write) != Ok(VERIFIED_AUTO_IBRS | amd_bits as u8)
+        || apply_controls(ryzen, true, on, read, write) != Ok(VERIFIED_AUTO_IBRS | amd_bits as u8)
         || ctrl.get() != 1 << 42 | amd_bits
         || efer.get() != 0x901 | EFER_AUTOIBRS
-        || apply_controls(ryzen, false, true, read, write) != Ok(0)
+        || apply_controls(ryzen, false, on, read, write) != Ok(0)
         || ctrl.get() != 1 << 42
         || efer.get() != 0x901
     {
@@ -303,11 +348,11 @@ fn smoke_amd_speculation_registers() -> TestResult {
     // The default, per-task control: the baseline is AutoIBRS + STIBP and
     // clears an SSBD that was already set.
     ctrl.set(1 << 42 | SPEC_CTRL_SSBD);
-    if apply_controls(ryzen, true, false, read, write)
+    if apply_controls(ryzen, true, per_task, read, write)
         != Ok(VERIFIED_AUTO_IBRS | SPEC_CTRL_STIBP as u8)
         || ctrl.get() != 1 << 42 | SPEC_CTRL_STIBP
         || efer.get() != 0x901 | EFER_AUTOIBRS
-        || apply_controls(ryzen, false, false, read, write) != Ok(0)
+        || apply_controls(ryzen, false, per_task, read, write) != Ok(0)
         || ctrl.get() != 1 << 42
         || efer.get() != 0x901
     {
@@ -320,8 +365,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
             write(reg, value)
         }
     };
-    if apply_controls(ryzen, true, true, read, ignore_auto) != Ok((SPEC_CTRL_IBRS | amd_bits) as u8)
-    {
+    if apply_controls(ryzen, true, on, read, ignore_auto) != Ok((SPEC_CTRL_IBRS | amd_bits) as u8) {
         return TestResult::Fail("failed AutoIBRS readback did not select legacy IBRS");
     }
     // Simulate a SPEC_CTRL implementation ignoring writes. Once the requested
@@ -333,7 +377,7 @@ fn smoke_amd_speculation_registers() -> TestResult {
             write(reg, value)
         }
     };
-    if apply_controls(ryzen, true, true, read, ignore_ctrl) != Err(ApplyResult::Fault)
+    if apply_controls(ryzen, true, on, read, ignore_ctrl) != Err(ApplyResult::Fault)
         || efer.get() != 0x901
     {
         return TestResult::Fail("SPEC_CTRL readback failure did not roll back AutoIBRS");
@@ -425,14 +469,24 @@ fn smoke_ssb_mode_selection() -> TestResult {
         (SsbCmd::On, SsbMode::Disable),
         (SsbCmd::Off, SsbMode::None),
     ] {
-        if ssb_select(cmd, true, true) != want {
+        if ssb_select(cmd, true, true, true) != want {
             return TestResult::Fail("spec_store_bypass_disable= mapped to the wrong mode");
         }
         // Nothing to mitigate, or nothing to mitigate it with.
-        if ssb_select(cmd, false, true) != SsbMode::None
-            || ssb_select(cmd, true, false) != SsbMode::None
+        if ssb_select(cmd, false, true, true) != SsbMode::None
+            || ssb_select(cmd, true, false, true) != SsbMode::None
         {
             return TestResult::Fail("a mode was selected without the flaw or without SSBD");
+        }
+        // With the user-to-user vector unmitigated (`mitigations=off`),
+        // `auto` selects nothing; a mode asked for by name still stands.
+        let unmitigated = if cmd == SsbCmd::Auto {
+            SsbMode::None
+        } else {
+            want
+        };
+        if ssb_select(cmd, true, true, false) != unmitigated {
+            return TestResult::Fail("mitigations= changed more than the auto mode, or not that");
         }
     }
     if SsbMode::Prctl.per_task() != SsbMode::Seccomp.per_task()
@@ -503,6 +557,478 @@ fn smoke_ssb_mode_selection() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("arch/speculation", smoke_ssb_mode_selection);
+
+/// `mitigations=` is read as Linux reads it (`mitigations_parse_cmdline`):
+/// a global option matched as a prefix, then the attack vectors to leave
+/// unmitigated where the architecture has them, with Linux's two
+/// "Unsupported" outcomes and its accumulation across occurrences.
+fn smoke_mitigations_cmdline() -> TestResult {
+    use crate::mitigations::{
+        parse_cmdline, AttackVector, CpuMitigations, Mitigations, SmtMitigations, Unsupported,
+    };
+    use AttackVector::{GuestGuest, GuestHost, UserKernel, UserUser};
+
+    let vectors = |m: Mitigations| {
+        [UserKernel, UserUser, GuestHost, GuestGuest].map(|v| m.attack_vector_mitigated(v))
+    };
+    let both = [true, true, false, false];
+    let default = Mitigations::DEFAULT;
+    if default.global() != CpuMitigations::Auto
+        || vectors(default) != both
+        || default.smt() != SmtMitigations::Auto
+        || default.off()
+        || default.auto_nosmt()
+    {
+        return TestResult::Fail("the default selection is not Linux's");
+    }
+    // (value, attack-vector controls, result, global, vectors, smt)
+    let none = [false; 4];
+    let cases = [
+        (
+            "auto",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        (
+            "off",
+            true,
+            Ok(()),
+            CpuMitigations::Off,
+            none,
+            SmtMitigations::Off,
+        ),
+        (
+            "off",
+            false,
+            Ok(()),
+            CpuMitigations::Off,
+            none,
+            SmtMitigations::Off,
+        ),
+        (
+            "auto,nosmt",
+            false,
+            Ok(()),
+            CpuMitigations::AutoNosmt,
+            both,
+            SmtMitigations::On,
+        ),
+        (
+            "auto,no_user_user",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            [true, false, false, false],
+            SmtMitigations::Auto,
+        ),
+        (
+            "auto,no_user_kernel,no_cross_thread",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            [false, true, false, false],
+            SmtMitigations::Off,
+        ),
+        (
+            "auto,nosmt,no_user_user",
+            true,
+            Ok(()),
+            CpuMitigations::AutoNosmt,
+            [true, false, false, false],
+            SmtMitigations::On,
+        ),
+        (
+            "auto,nosmt,no_cross_thread",
+            true,
+            Ok(()),
+            CpuMitigations::AutoNosmt,
+            both,
+            SmtMitigations::Off,
+        ),
+        (
+            "auto,no_guest_host,no_guest_guest",
+            true,
+            Ok(()),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // Without attack-vector controls the list is unsupported; the
+        // global option it follows has been applied.
+        (
+            "auto,no_user_user",
+            false,
+            Err(Unsupported::Value("auto,no_user_user")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // No global option at all: nothing changes.
+        (
+            "on",
+            true,
+            Err(Unsupported::Value("on")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // The global option is a prefix match: this is `off`, and then junk.
+        (
+            "offline",
+            true,
+            Err(Unsupported::Value("offline")),
+            CpuMitigations::Off,
+            none,
+            SmtMitigations::Off,
+        ),
+        // An unknown vector stops the list where it stands.
+        (
+            "auto,bogus,no_user_user",
+            true,
+            Err(Unsupported::Option("bogus")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        (
+            "auto,no_user_user,bogus,no_user_kernel",
+            true,
+            Err(Unsupported::Option("bogus")),
+            CpuMitigations::Auto,
+            [true, false, false, false],
+            SmtMitigations::Auto,
+        ),
+        (
+            "auto,",
+            true,
+            Err(Unsupported::Option("")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+        // Vector names are exact, unlike the global option.
+        (
+            "auto,no_user_users",
+            true,
+            Err(Unsupported::Option("no_user_users")),
+            CpuMitigations::Auto,
+            both,
+            SmtMitigations::Auto,
+        ),
+    ];
+    for (arg, attack_vectors, want, global, mitigated, smt) in cases {
+        let mut m = Mitigations::DEFAULT;
+        if m.apply(arg, attack_vectors) != want
+            || m.global() != global
+            || vectors(m) != mitigated
+            || m.smt() != smt
+            || m.off() != (global == CpuMitigations::Off)
+            || m.auto_nosmt() != (global == CpuMitigations::AutoNosmt)
+        {
+            return TestResult::Fail("a mitigations= value was not read as Linux reads it");
+        }
+    }
+    // Occurrences accumulate: `auto` after `off` restores the global option
+    // and neither the vectors nor the SMT setting, as on Linux.
+    let mut m = Mitigations::DEFAULT;
+    if m.apply("off", true) != Ok(())
+        || m.apply("auto", true) != Ok(())
+        || m.off()
+        || vectors(m) != none
+        || m.smt() != SmtMitigations::Off
+    {
+        return TestResult::Fail("a later mitigations=auto did not accumulate as on Linux");
+    }
+    // The command line: every occurrence in order, nothing after `--`, and
+    // no other parameter.
+    let mut reported = [None, None];
+    let mut count = 0;
+    let line = "quiet mitigations=auto,nosmt xmitigations=off mitigations \
+                mitigations=wrong mitigations=auto,no_user_user,x -- mitigations=off";
+    let parsed = parse_cmdline(line.split_ascii_whitespace(), true, |what| {
+        if let Some(slot) = reported.get_mut(count) {
+            *slot = Some(what);
+        }
+        count += 1;
+    });
+    if parsed.global() != CpuMitigations::Auto
+        || vectors(parsed) != [true, false, false, false]
+        || parsed.smt() != SmtMitigations::On
+        || count != 2
+        || reported
+            != [
+                Some(Unsupported::Value("wrong")),
+                Some(Unsupported::Option("x")),
+            ]
+    {
+        return TestResult::Fail("the command line's mitigations= was misread");
+    }
+    if parse_cmdline(
+        "quiet -- mitigations=off".split_ascii_whitespace(),
+        true,
+        |_| {},
+    ) != Mitigations::DEFAULT
+    {
+        return TestResult::Fail("an init argument was read as mitigations=");
+    }
+    // Linux's log lines.
+    struct Line {
+        bytes: [u8; 96],
+        len: usize,
+    }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let end = self.len + s.len();
+            self.bytes
+                .get_mut(self.len..end)
+                .ok_or(core::fmt::Error)?
+                .copy_from_slice(s.as_bytes());
+            self.len = end;
+            Ok(())
+        }
+    }
+    let renders = |what: &dyn core::fmt::Display, want: &str| {
+        let mut line = Line {
+            bytes: [0; 96],
+            len: 0,
+        };
+        core::fmt::write(&mut line, format_args!("{what}")).is_ok()
+            && line.bytes.get(..line.len) == Some(want.as_bytes())
+    };
+    let mut off = Mitigations::DEFAULT;
+    let _ = off.apply("off", true);
+    if !renders(
+        &Mitigations::DEFAULT,
+        "Enabled attack vectors: user_kernel, user_user, SMT mitigations: auto",
+    ) || !renders(&off, "Enabled attack vectors: SMT mitigations: off")
+    {
+        return TestResult::Fail("the attack vector line differs from Linux");
+    }
+    if !renders(
+        &Unsupported::Value("wrong"),
+        "Unsupported mitigations=wrong, system may still be vulnerable",
+    ) || !renders(
+        &Unsupported::Option("x"),
+        "Unsupported mitigations options x",
+    ) {
+        return TestResult::Fail("an unsupported-value message differs from Linux");
+    }
+    // The recorded selection survives its packing, for every combination.
+    let before = crate::mitigations::selected();
+    let mut ok = true;
+    for arg in [
+        "off",
+        "auto",
+        "auto,nosmt",
+        "auto,no_user_user",
+        "auto,nosmt,no_user_kernel,no_cross_thread",
+    ] {
+        let mut m = Mitigations::DEFAULT;
+        let _ = m.apply(arg, true);
+        crate::mitigations::__select_for_test(m);
+        ok &= crate::mitigations::selected() == m
+            && crate::mitigations::cpu_mitigations_off() == m.off()
+            && crate::mitigations::cpu_mitigations_auto_nosmt() == m.auto_nosmt()
+            && crate::mitigations::cpu_attack_vector_mitigated(UserUser)
+                == m.attack_vector_mitigated(UserUser);
+    }
+    crate::mitigations::__select_for_test(before);
+    if !ok {
+        return TestResult::Fail("the recorded mitigations= selection was not read back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("arch/speculation", smoke_mitigations_cmdline);
+
+/// What `mitigations=` does to the mitigations NARF has on x86_64: the
+/// kernel's Spectre v2 mitigation follows the user-to-kernel vector, STIBP
+/// the user-to-user vector and the cross-thread setting, and Speculative
+/// Store Bypass's `auto` the user-to-user vector (Linux
+/// `should_mitigate_vuln` and the three `*_select_mitigation`). The CPU's
+/// baseline then sets exactly what was selected.
+#[cfg(target_arch = "x86_64")]
+fn smoke_mitigations_select_x86_baseline() -> TestResult {
+    use crate::mitigations::Mitigations;
+    use crate::x86_64::msr::{MsrFault::GeneralProtection, IA32_EFER};
+    use crate::x86_64::spec_ctrl::{
+        apply_controls, should_mitigate_vuln, spectre_v2_select, ssb_select, Baseline, Bug,
+        SpecCtrlFeatures, SpectreV2Status, SsbCmd, SsbMode, EFER_AUTOIBRS, MSR_IA32_SPEC_CTRL,
+        SPEC_CTRL_IBRS, SPEC_CTRL_SSBD, SPEC_CTRL_STIBP, VERIFIED_AUTO_IBRS,
+    };
+    use core::cell::Cell;
+
+    // (value, kernel mitigation, STIBP, SSB mode for `auto`)
+    for (arg, kernel, stibp, ssb) in [
+        ("auto", true, true, SsbMode::Prctl),
+        ("auto,nosmt", true, true, SsbMode::Prctl),
+        ("off", false, false, SsbMode::None),
+        ("auto,no_user_kernel", false, true, SsbMode::Prctl),
+        ("auto,no_user_user", true, false, SsbMode::None),
+        ("auto,no_cross_thread", true, false, SsbMode::Prctl),
+        (
+            "auto,no_guest_host,no_guest_guest",
+            true,
+            true,
+            SsbMode::Prctl,
+        ),
+    ] {
+        let mut m = Mitigations::DEFAULT;
+        if m.apply(arg, true).is_err() {
+            return TestResult::Fail("a supported mitigations= value was refused");
+        }
+        let mitigate = should_mitigate_vuln(Bug::SpecStoreBypass, m);
+        if spectre_v2_select(m) != (SpectreV2Status { kernel, stibp })
+            || should_mitigate_vuln(Bug::SpectreV2, m) != kernel
+            || ssb_select(SsbCmd::Auto, true, true, mitigate) != ssb
+            // A mode asked for by name is not second-guessed.
+            || ssb_select(SsbCmd::On, true, true, mitigate) != SsbMode::Disable
+            || ssb_select(SsbCmd::Seccomp, true, true, mitigate) != SsbMode::Seccomp
+        {
+            return TestResult::Fail("mitigations= selected the wrong x86 mitigations");
+        }
+    }
+
+    // A Zen 4 with everything set by firmware or a previous kernel.
+    let ryzen = SpecCtrlFeatures::from_leaves(0x1000_0010, 0x791e_f257, 0x0006_2fcf);
+    let efer = Cell::new(0x901 | EFER_AUTOIBRS);
+    let ctrl = Cell::new(1 << 42 | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD);
+    let read = |reg| match reg {
+        IA32_EFER => Ok(efer.get()),
+        MSR_IA32_SPEC_CTRL => Ok(ctrl.get()),
+        _ => Err(GeneralProtection),
+    };
+    let write = |reg, value| match reg {
+        IA32_EFER => {
+            efer.set(value);
+            Ok(())
+        }
+        MSR_IA32_SPEC_CTRL => {
+            ctrl.set(value);
+            Ok(())
+        }
+        _ => Err(GeneralProtection),
+    };
+    let baseline = |ibrs, stibp, ssbd| Baseline { ibrs, stibp, ssbd };
+    // (baseline, verified bits, EFER.AIBRSE, SPEC_CTRL)
+    for (selected, verified, aibrse, spec_ctrl) in [
+        // mitigations=off: nothing is set, and what was set is cleared.
+        (baseline(false, false, false), 0, 0, 0),
+        // mitigations=off spec_store_bypass_disable=on.
+        (
+            baseline(false, false, true),
+            SPEC_CTRL_SSBD as u8,
+            0,
+            SPEC_CTRL_SSBD,
+        ),
+        // mitigations=auto,no_user_kernel.
+        (
+            baseline(false, true, false),
+            SPEC_CTRL_STIBP as u8,
+            0,
+            SPEC_CTRL_STIBP,
+        ),
+        // mitigations=auto,no_user_user.
+        (
+            baseline(true, false, false),
+            VERIFIED_AUTO_IBRS,
+            EFER_AUTOIBRS,
+            0,
+        ),
+        // The default.
+        (
+            baseline(true, true, false),
+            VERIFIED_AUTO_IBRS | SPEC_CTRL_STIBP as u8,
+            EFER_AUTOIBRS,
+            SPEC_CTRL_STIBP,
+        ),
+    ] {
+        efer.set(0x901 | EFER_AUTOIBRS);
+        ctrl.set(1 << 42 | SPEC_CTRL_STIBP | SPEC_CTRL_SSBD);
+        if apply_controls(ryzen, true, selected, read, write) != Ok(verified)
+            || efer.get() != 0x901 | aibrse
+            || ctrl.get() != 1 << 42 | spec_ctrl
+        {
+            return TestResult::Fail("the baseline did not set exactly the selected controls");
+        }
+    }
+    // Legacy IBRS follows the kernel selection too.
+    let legacy = SpecCtrlFeatures::from_leaves(1 << 26 | 1 << 27, 0, 0);
+    ctrl.set(SPEC_CTRL_IBRS | SPEC_CTRL_STIBP);
+    if apply_controls(legacy, true, baseline(false, true, false), read, write)
+        != Ok(SPEC_CTRL_STIBP as u8)
+        || ctrl.get() != SPEC_CTRL_STIBP
+        || apply_controls(legacy, true, baseline(true, false, false), read, write)
+            != Ok(SPEC_CTRL_IBRS as u8)
+        || ctrl.get() != SPEC_CTRL_IBRS
+    {
+        return TestResult::Fail("legacy IBRS did not follow the kernel selection");
+    }
+    // A CPU that will not drop Automatic IBRS keeps it and is reported so.
+    efer.set(0x901 | EFER_AUTOIBRS);
+    ctrl.set(0);
+    let ignore_efer = |reg, value| {
+        if reg == IA32_EFER {
+            Ok(())
+        } else {
+            write(reg, value)
+        }
+    };
+    if apply_controls(
+        ryzen,
+        true,
+        baseline(false, false, false),
+        read,
+        ignore_efer,
+    ) != Ok(VERIFIED_AUTO_IBRS)
+        || efer.get() != 0x901 | EFER_AUTOIBRS
+    {
+        return TestResult::Fail("a refused AutoIBRS clear was reported as cleared");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("arch/speculation", smoke_mitigations_select_x86_baseline);
+
+/// The running system's baseline is the one selected at boot from the
+/// recorded `mitigations=`: no deselected control is set on this CPU, and
+/// every selected one the CPU has was verified.
+#[cfg(target_arch = "x86_64")]
+fn smoke_mitigations_live_baseline_follows_selection() -> TestResult {
+    use crate::speculation::{state, x86_controls, State};
+    use crate::x86_64::spec_ctrl::{spectre_v2_select, spectre_v2_status, SpecCtrlFeatures};
+
+    let selected = spectre_v2_status();
+    if selected != spectre_v2_select(crate::mitigations::selected()) {
+        return TestResult::Fail("the Spectre v2 selection does not follow mitigations=");
+    }
+    let cpu = crate::narf_arch_cpu_id();
+    if state(cpu) != State::Protected {
+        return TestResult::Skip("this CPU does not run the protected baseline");
+    }
+    let Some(controls) = x86_controls(cpu) else {
+        return TestResult::Skip("no verified SPEC_CTRL configuration on this CPU");
+    };
+    let features = SpecCtrlFeatures::probe();
+    if !selected.stibp && controls.stibp || !selected.kernel && controls.ibrs {
+        return TestResult::Fail("a deselected Spectre v2 control is set on this CPU");
+    }
+    if selected.stibp && features.stibp && !controls.stibp
+        || selected.kernel
+            && (features.auto_ibrs || features.ibrs)
+            && !(controls.auto_ibrs || controls.ibrs)
+    {
+        return TestResult::Fail("a selected Spectre v2 control is not set on this CPU");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "arch/speculation",
+    smoke_mitigations_live_baseline_follows_selection
+);
 
 /// The task switch writes SPEC_CTRL only when the incoming task's SSBD
 /// differs from the CPU's, on top of the CPU's own baseline, and an unarmed
