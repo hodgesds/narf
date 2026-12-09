@@ -685,21 +685,37 @@ pub fn validate(ring: Ring, vm: VmRef, ibs: &[Ib]) -> Result<(), Error> {
     Ok(())
 }
 
+/// One client submission on a kernel queue: the ring, the VM grant, the
+/// client context, the IBs, and the optional ring-written user fence.
+/// Bundled so [`submit`] stays under clippy's argument limit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SubmitArgs<'a> {
+    pub ring: Ring,
+    pub vm: VmRef,
+    /// Identifies the client context (0 = none).
+    pub context: u64,
+    pub ibs: &'a [Ib],
+    /// The client's fence slot and this ring's ticket index: the frame
+    /// writes the full ticket there after the job fence, so no CPU retire
+    /// is needed to publish completion.
+    pub user_fence: Option<(u64, u32)>,
+}
+
 /// Submit to one kernel queue. Returns the fence sequence the ring writes
-/// after the last IB. `context` identifies the client context (0 = none).
-/// `user_fence` is the client's fence slot and this ring's ticket index:
-/// the frame writes the full ticket there after the job fence, so no CPU
-/// retire is needed to publish completion.
+/// after the last IB.
 pub(crate) fn submit<I: Io>(
     hw: &mut Hw<I>,
     queue: &mut Queue,
     state: &mut RingState,
-    ring: Ring,
-    vm: VmRef,
-    context: u64,
-    ibs: &[Ib],
-    user_fence: Option<(u64, u32)>,
+    args: SubmitArgs<'_>,
 ) -> Result<u32, Error> {
+    let SubmitArgs {
+        ring,
+        vm,
+        context,
+        ibs,
+        user_fence,
+    } = args;
     validate(ring, vm, ibs)?;
     if ring == Ring::Compute
         && ibs

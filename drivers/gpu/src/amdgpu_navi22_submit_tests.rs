@@ -534,11 +534,13 @@ fn navi22_unknown_gds_geometry_refuses_before_ring_access() -> TestResult {
                 &mut e.hw,
                 &mut e.queue,
                 &mut state,
-                Ring::Compute,
-                vm(),
-                1,
-                &[ib],
-                None,
+                SubmitArgs {
+                    ring: Ring::Compute,
+                    vm: vm(),
+                    context: 1,
+                    ibs: &[ib],
+                    user_fence: None,
+                },
             ) != Err(Error::Invalid)
             || (
                 e.queue.wptr,
@@ -625,11 +627,13 @@ fn navi22_submit_gfx_user_vmid_ib_executes_and_fences() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        vm(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: vm(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     ) {
         Ok(seq) => seq,
         Err(_) => return TestResult::Fail("gfx user submission refused"),
@@ -650,11 +654,13 @@ fn navi22_submit_gfx_user_vmid_ib_executes_and_fences() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        reused(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: reused(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     )
     .unwrap();
     if run(wait_fence(&mut e.hw, &e.queue, next)).is_err()
@@ -670,11 +676,13 @@ fn navi22_submit_gfx_user_vmid_ib_executes_and_fences() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        vm(),
-        2,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: vm(),
+            context: 2,
+            ibs: &[ib],
+            user_fence: None,
+        },
     )
     .unwrap();
     if run(wait_fence(&mut e.hw, &e.queue, third)).is_err() || e.hw.io.flushes.len() != 2 {
@@ -721,11 +729,13 @@ fn navi22_submit_compute_and_sdma_user_vmid_ibs_execute() -> TestResult {
         &mut c.hw,
         &mut c.compute,
         &mut state,
-        Ring::Compute,
-        vm(),
-        9,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Compute,
+            vm: vm(),
+            context: 9,
+            ibs: &[ib],
+            user_fence: None,
+        },
     );
     if !seq.is_ok_and(|s| run(wait_fence(&mut c.hw, &c.compute, s)).is_ok())
         || c.hw.io.word(DST_MC) != 0x00c0_ffee
@@ -759,11 +769,13 @@ fn navi22_submit_compute_and_sdma_user_vmid_ibs_execute() -> TestResult {
         &mut s.hw,
         &mut s.queues[1],
         &mut state,
-        Ring::Sdma(1),
-        vm(),
-        9,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Sdma(1),
+            vm: vm(),
+            context: 9,
+            ibs: &[ib],
+            user_fence: None,
+        },
     );
     if !seq.is_ok_and(|q| run(wait_fence(&mut s.hw, &s.queues[1], q)).is_ok())
         || s.hw.io.word(DST_MC) != 0x5d5d_0001
@@ -839,32 +851,38 @@ fn navi22_submit_validates_and_throttles() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        vm(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: vm(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     );
     let second = submit(
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        vm(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: vm(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     );
     let wptr = e.queue.wptr;
     let third = submit(
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        vm(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: vm(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     );
     if first.is_err() || second.is_err() || third != Err(Error::Busy) || e.queue.wptr != wptr {
         return TestResult::Fail("hw_submission throttle");
@@ -1004,11 +1022,13 @@ fn navi22_submit_full_gfx_frame_executes() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        vm(),
-        1,
-        &ibs,
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: vm(),
+            context: 1,
+            ibs: &ibs,
+            user_fence: None,
+        },
     ) {
         Ok(seq) => seq,
         Err(_) => return TestResult::Fail("192-IB gfx submission refused"),
@@ -1217,11 +1237,13 @@ fn job(
         &mut e.hw,
         &mut e.queue,
         state,
-        Ring::Gfx,
-        cs::vm_ref(&request, grant),
-        cs::entity(c.owner, ctx),
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: cs::vm_ref(&request, grant),
+            context: cs::entity(c.owner, ctx),
+            ibs: &[ib],
+            user_fence: None,
+        },
     )
     .ok()?;
     let ticket = u64::from(cs::ring_index(0, 0)) << 32 | u64::from(seq);
@@ -1501,15 +1523,17 @@ fn navi22_vmid_clients_on_two_rings_keep_their_own_translations() -> TestResult 
         &mut s.hw,
         &mut s.queues[1],
         &mut sdma_state,
-        Ring::Sdma(1),
-        cs::vm_ref(&request, gy),
-        cs::entity(y.owner, 1),
-        &[Ib {
-            va: IB_VA,
-            dwords: words.len() as u32,
-            flags: 0,
-        }],
-        None,
+        SubmitArgs {
+            ring: Ring::Sdma(1),
+            vm: cs::vm_ref(&request, gy),
+            context: cs::entity(y.owner, 1),
+            ibs: &[Ib {
+                va: IB_VA,
+                dwords: words.len() as u32,
+                flags: 0,
+            }],
+            user_fence: None,
+        },
     );
     let Ok(seq) = seq else {
         return TestResult::Fail("SDMA submission refused");
@@ -1661,11 +1685,13 @@ fn rdna2_sequences_wrap_without_zero_or_false_device_loss() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        vm(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: vm(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     ) != Ok(u32::MAX)
         || completed(&mut e.hw, &e.queue) != Ok(u32::MAX)
         || e.hw
@@ -1679,11 +1705,13 @@ fn rdna2_sequences_wrap_without_zero_or_false_device_loss() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        reused(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: reused(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     ) != Ok(1)
         || completed(&mut e.hw, &e.queue) != Ok(1)
     {
@@ -1703,11 +1731,13 @@ fn rdna2_sequences_wrap_without_zero_or_false_device_loss() -> TestResult {
         &mut e.hw,
         &mut e.queue,
         &mut state,
-        Ring::Gfx,
-        reused(),
-        1,
-        &[ib],
-        None,
+        SubmitArgs {
+            ring: Ring::Gfx,
+            vm: reused(),
+            context: 1,
+            ibs: &[ib],
+            user_fence: None,
+        },
     ) != Err(Error::Revoked)
         || e.queue.seq != u32::MAX
         || e.queue.wptr != before

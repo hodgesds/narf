@@ -1971,11 +1971,13 @@ impl Gfx {
             &mut e.hw,
             &mut e.queue,
             state,
-            crate::amdgpu_navi22_submit::Ring::Gfx,
-            vm,
-            context,
-            ibs,
-            user_fence,
+            crate::amdgpu_navi22_submit::SubmitArgs {
+                ring: crate::amdgpu_navi22_submit::Ring::Gfx,
+                vm,
+                context,
+                ibs,
+                user_fence,
+            },
         )
     }
     /// Last fence sequence the ring wrote, and the one a new submission

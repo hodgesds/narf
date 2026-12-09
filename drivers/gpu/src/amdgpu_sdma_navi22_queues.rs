@@ -589,11 +589,13 @@ impl Sdma {
             &mut e.hw,
             &mut e.queues[usize::from(instance)],
             state,
-            crate::amdgpu_navi22_submit::Ring::Sdma(instance),
-            vm,
-            context,
-            ibs,
-            user_fence,
+            crate::amdgpu_navi22_submit::SubmitArgs {
+                ring: crate::amdgpu_navi22_submit::Ring::Sdma(instance),
+                vm,
+                context,
+                ibs,
+                user_fence,
+            },
         )
     }
     /// See `Gfx::fences`.

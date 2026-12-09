@@ -670,11 +670,13 @@ impl Compute {
             &mut e.hw,
             &mut e.compute,
             state,
-            crate::amdgpu_navi22_submit::Ring::Compute,
-            vm,
-            context,
-            ibs,
-            user_fence,
+            crate::amdgpu_navi22_submit::SubmitArgs {
+                ring: crate::amdgpu_navi22_submit::Ring::Compute,
+                vm,
+                context,
+                ibs,
+                user_fence,
+            },
         )
     }
     /// See `Gfx::fences`.
