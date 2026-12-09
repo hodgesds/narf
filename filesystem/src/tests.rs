@@ -4667,8 +4667,13 @@ fn fuse_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
             };
             Some(fuse_reply(unique, 0, &pod_as_bytes(&out)))
         }
-        // FUSE_READDIR / FUSE_READDIRPLUS: one entry, "hello".
+        // FUSE_READDIR / FUSE_READDIRPLUS: one entry, "hello", at offset 0;
+        // its cookie 1 is the end, where a server answers with no entries.
         28 | 44 => {
+            let input: FuseReadIn = pod_from_bytes(body)?;
+            if input.offset != 0 {
+                return Some(fuse_reply(unique, 0, &[]));
+            }
             let mut out = alloc::vec::Vec::new();
             let de = FuseDirent {
                 ino: 2,
@@ -4775,11 +4780,20 @@ fn spawn_fuse_daemon(
     conn: alloc::sync::Arc<crate::fuse_conn::FuseConnection>,
     done: &'static core::sync::atomic::AtomicU8,
 ) {
+    spawn_fuse_daemon_with(conn, done, fuse_daemon_answer);
+}
+
+/// [`spawn_fuse_daemon`] answering with `answer`.
+fn spawn_fuse_daemon_with(
+    conn: alloc::sync::Arc<crate::fuse_conn::FuseConnection>,
+    done: &'static core::sync::atomic::AtomicU8,
+    answer: fn(&[u8]) -> Option<alloc::vec::Vec<u8>>,
+) {
     use core::sync::atomic::Ordering;
     narf_scheduler::spawn(async move {
         for _ in 0..100_000usize {
             if let Some(req) = conn.dequeue_request() {
-                if let Some(reply) = fuse_daemon_answer(&req) {
+                if let Some(reply) = answer(&req) {
                     let _ = conn.complete_reply(&reply);
                 }
                 continue;
@@ -5019,6 +5033,190 @@ fn smoke_fs_fuse_readdir_getattr() -> TestResult {
     }
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_readdir_getattr);
+
+/// The directory [`fuse_offset_daemon_answer`] serves: `n00`..`n19`, name
+/// `i` at cookie `(i + 1) * 1000`, minus the names whose bit is set here.
+static FUSE_OFFSET_REMOVED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// FUSE_OPENDIR requests the daemon answered.
+static FUSE_OFFSET_OPENDIRS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Set when a FUSE_READDIR came with a handle other than the open's.
+static FUSE_OFFSET_WRONG_FH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// Set when the open's handle came back in FUSE_RELEASEDIR.
+static FUSE_OFFSET_RELEASED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const FUSE_OFFSET_FH: u64 = 0x77;
+
+/// A daemon whose directory stream keeps the cookies it hands out, as
+/// libfuse's does per handle: READDIR at an offset returns (at most three)
+/// names whose cookie is past it, whatever was removed in between.
+fn fuse_offset_daemon_answer(req: &[u8]) -> Option<alloc::vec::Vec<u8>> {
+    use crate::fuse::*;
+    use core::sync::atomic::Ordering;
+    let hdr: FuseInHeader = pod_from_bytes(req)?;
+    let unique = hdr.unique;
+    let body = &req[core::mem::size_of::<FuseInHeader>()..hdr.len as usize];
+    match hdr.opcode {
+        // FUSE_OPENDIR
+        27 => {
+            FUSE_OFFSET_OPENDIRS.fetch_add(1, Ordering::Relaxed);
+            let out = FuseOpenOut {
+                fh: FUSE_OFFSET_FH,
+                ..Default::default()
+            };
+            Some(fuse_reply(unique, 0, &pod_as_bytes(&out)))
+        }
+        // FUSE_READDIR / FUSE_READDIRPLUS
+        28 | 44 => {
+            let input: FuseReadIn = pod_from_bytes(body)?;
+            if input.fh != FUSE_OFFSET_FH {
+                FUSE_OFFSET_WRONG_FH.store(1, Ordering::Relaxed);
+            }
+            let removed = FUSE_OFFSET_REMOVED.load(Ordering::Relaxed);
+            let mut out = alloc::vec::Vec::new();
+            for i in (0..20u32)
+                .filter(|i| removed & (1 << i) == 0)
+                .filter(|i| u64::from(i + 1) * 1000 > input.offset)
+                .take(3)
+            {
+                let name = alloc::format!("n{i:02}");
+                let de = FuseDirent {
+                    ino: u64::from(i) + 10,
+                    off: u64::from(i + 1) * 1000,
+                    namelen: name.len() as u32,
+                    type_: 8, // DT_REG
+                };
+                if hdr.opcode == 44 {
+                    // nodeid 0: no entry was looked up, nothing to forget.
+                    out.extend_from_slice(&pod_as_bytes(&FuseDirentPlus {
+                        entry_out: FuseEntryOut::default(),
+                        dirent: de,
+                    }));
+                } else {
+                    out.extend_from_slice(&pod_as_bytes(&de));
+                }
+                out.extend_from_slice(name.as_bytes());
+                while out.len() % FUSE_DIRENT_ALIGN != 0 {
+                    out.push(0);
+                }
+            }
+            Some(fuse_reply(unique, 0, &out))
+        }
+        // FUSE_RELEASEDIR
+        29 => {
+            let input: FuseReleaseIn = pod_from_bytes(body)?;
+            if input.fh == FUSE_OFFSET_FH {
+                FUSE_OFFSET_RELEASED.store(1, Ordering::Relaxed);
+            }
+            Some(fuse_reply(unique, 0, &[]))
+        }
+        _ => fuse_daemon_answer(req),
+    }
+}
+
+/// `fuse_readdir`: an open directory reads with the one handle FUSE_OPENDIR
+/// gave it, sends the position as the server's offset and resumes at the
+/// cookie the server gave the last entry (`ctx->pos = dirent->off`), so
+/// names the server removed between two reads hide none that remain. The
+/// handle is released (FUSE_RELEASEDIR) when the open goes.
+fn smoke_fs_fuse_readdir_passes_server_offsets() -> TestResult {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    static OUTCOME: AtomicU8 = AtomicU8::new(0);
+    OUTCOME.store(0, Ordering::Relaxed);
+    for counter in [
+        &FUSE_OFFSET_REMOVED,
+        &FUSE_OFFSET_OPENDIRS,
+        &FUSE_OFFSET_WRONG_FH,
+        &FUSE_OFFSET_RELEASED,
+    ] {
+        counter.store(0, Ordering::Relaxed);
+    }
+
+    let conn = Arc::new(FuseConnection::new());
+    let fs = Arc::new(FuseFs::new("fuse-offsets", Arc::clone(&conn)));
+
+    narf_scheduler::__reset_queues_for_test();
+    spawn_fuse_daemon_with(Arc::clone(&conn), &OUTCOME, fuse_offset_daemon_answer);
+
+    let cfs = Arc::clone(&fs);
+    narf_scheduler::spawn(async move {
+        if cfs.init().await.is_err() {
+            OUTCOME.store(2, Ordering::Relaxed);
+            return;
+        }
+        let root = cfs.root();
+        let stream = crate::DirStream::new();
+        let Ok(first) = root
+            .readdir_stream_async(&stream, crate::DIR_POS_FIRST, 5)
+            .await
+        else {
+            OUTCOME.store(3, Ordering::Relaxed);
+            return;
+        };
+        let expected: alloc::vec::Vec<(alloc::string::String, u64)> = (0..5u64)
+            .map(|i| {
+                (
+                    alloc::format!("n{i:02}"),
+                    (i + 1) * 1000 + crate::DIR_POS_FIRST,
+                )
+            })
+            .collect();
+        let got: alloc::vec::Vec<(alloc::string::String, u64)> =
+            first.iter().map(|e| (e.name.clone(), e.next)).collect();
+        if got != expected {
+            OUTCOME.store(4, Ordering::Relaxed);
+            return;
+        }
+        // The server unlinks the five names just listed.
+        FUSE_OFFSET_REMOVED.store(0b1_1111, Ordering::Relaxed);
+        let Ok(rest) = root.readdir_stream_async(&stream, first[4].next, 64).await else {
+            OUTCOME.store(3, Ordering::Relaxed);
+            return;
+        };
+        let names: alloc::vec::Vec<alloc::string::String> =
+            rest.into_iter().map(|e| e.name).collect();
+        let expected: alloc::vec::Vec<alloc::string::String> =
+            (5..20).map(|i| alloc::format!("n{i:02}")).collect();
+        if names != expected {
+            OUTCOME.store(5, Ordering::Relaxed);
+            return;
+        }
+        drop(stream);
+        for _ in 0..10_000 {
+            if FUSE_OFFSET_RELEASED.load(Ordering::Relaxed) != 0 {
+                break;
+            }
+            narf_scheduler::yield_now().await;
+        }
+        OUTCOME.store(1, Ordering::Relaxed);
+    });
+
+    narf_scheduler::run_until_empty();
+
+    match OUTCOME.load(Ordering::Relaxed) {
+        1 if FUSE_OFFSET_OPENDIRS.load(Ordering::Relaxed) != 1 => {
+            TestResult::Fail("the open directory did not read with one FUSE_OPENDIR handle")
+        }
+        1 if FUSE_OFFSET_WRONG_FH.load(Ordering::Relaxed) != 0 => {
+            TestResult::Fail("a FUSE_READDIR did not carry the open's handle")
+        }
+        1 if FUSE_OFFSET_RELEASED.load(Ordering::Relaxed) == 0 => {
+            TestResult::Fail("closing the directory did not send FUSE_RELEASEDIR")
+        }
+        1 => TestResult::Pass,
+        2 => TestResult::Fail("FUSE_INIT failed"),
+        3 => TestResult::Fail("readdir failed"),
+        4 => TestResult::Fail("the first read did not report the server's cookies"),
+        5 => TestResult::Fail("resuming at a cookie did not list exactly the remaining names"),
+        _ => TestResult::Fail("client never completed"),
+    }
+}
+kernel_test_in!(
+    "filesystem/fuse-readdir",
+    smoke_fs_fuse_readdir_passes_server_offsets
+);
 
 /// READLINK and STATFS use their dedicated Linux FUSE operations.
 fn smoke_fs_fuse_metadata_queries() -> TestResult {
