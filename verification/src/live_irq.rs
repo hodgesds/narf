@@ -464,7 +464,9 @@ fn amdvi_event_interrupt_fires() -> TestResult {
         Ok(e) => e,
         Err(r) => return r,
     };
-    let a = edu.dev.addr;
+    let narf_bus::BusAddr::Pcie(a) = edu.dev.addr else {
+        return TestResult::Fail("edu is not a PCI function");
+    };
     let bdf = Bdf(u16::from(a.bus) << 8 | u16::from(a.device) << 3 | u16::from(a.function));
     if hw.unit_of(bdf.0).is_none() {
         return TestResult::Skip("no unit covers edu");
@@ -501,8 +503,8 @@ fn amdvi_event_interrupt_fires() -> TestResult {
     });
     let dma_running = || {
         // SAFETY: edu's DMA command register.
-        unsafe { edu.mmio.read32(EDU_DMA_CMD) }
-        &1 != 0
+        let cmd = unsafe { edu.mmio.read32(EDU_DMA_CMD) };
+        cmd & 1 != 0
     };
     let idle = wait_with_irqs(DELIVERY_NS, || !dma_running());
     let delivered = dispatch::fire_count(irq.vector) > events;
