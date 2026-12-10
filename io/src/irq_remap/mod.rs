@@ -94,6 +94,51 @@ pub fn live_entry_dest(at: narf_interrupts::x86_64::remap::IrteRef) -> Option<u3
     })
 }
 
+/// Remapping faults kernel tests provoked on purpose.
+static PROVOKED_FAULTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A kernel test provoked `n` remapping faults on purpose; the live
+/// consistency check discounts them.
+pub fn note_provoked_faults(n: u64) {
+    PROVOKED_FAULTS.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Remapping faults kernel tests provoked on purpose.
+pub fn provoked_faults() -> u64 {
+    PROVOKED_FAULTS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Name of the VT-d fault-event interrupt (Linux names it after the unit,
+/// `dmar%d`).
+pub const VTD_FAULT_IRQ_NAME: &str = "dmar";
+
+/// Route the units' fault events to a vector of their own on this CPU
+/// (Linux `dmar_set_interrupt`, from `enable_drhd_fault_handling`).
+fn vtd_fault_interrupt(chip: &'static vtd::VtdIr) {
+    let Ok(vector) = narf_interrupts::vector::alloc() else {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  irq-remap: no vector for VT-d fault events; faults are read when polled"
+        );
+        return;
+    };
+    narf_interrupts::dispatch::install_handler_named(vector, VTD_FAULT_IRQ_NAME, 0, vtd_fault_isr);
+    // SAFETY: the local APIC is up (remapping comes up after it).
+    let dest = unsafe { narf_interrupts::current_cpu_target_id() };
+    if !chip.set_fault_interrupt(vector, dest) {
+        narf_interrupts::dispatch::remove_handler(vector, VTD_FAULT_IRQ_NAME, 0);
+        let _ = narf_interrupts::vector::free(vector);
+    }
+}
+
+/// Linux `dmar_fault`: log and clear the recorded faults.
+fn vtd_fault_isr(_cookie: u64) -> narf_interrupts::dispatch::IrqStatus {
+    if let Some(chip) = vtd_chip() {
+        chip.handle_fault_interrupt();
+    }
+    narf_interrupts::dispatch::IrqStatus::Handled
+}
+
 /// What [`enable`] did, for diagnostics and tests.
 pub fn outcome() -> Outcome {
     *OUTCOME.lock()
@@ -129,6 +174,7 @@ pub fn enable(amd: bool) -> Outcome {
                 let units = chip.unit_count();
                 let x2apic = narf_interrupts::x86_64::remap::IrChip::x2apic(chip);
                 narf_interrupts::x86_64::remap::register(chip);
+                vtd_fault_interrupt(chip);
                 Outcome::Vtd { units, x2apic }
             }
             Err(vtd::VtdError::NotAdvertised) => Outcome::NotAdvertised,

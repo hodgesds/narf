@@ -351,11 +351,20 @@ pub mod irq_remap {
     pub fn enable(amd: bool) -> Outcome;      // from iommu::init, before any driver probes
     pub fn outcome() -> Outcome;
     pub fn disabled_in(cmdline: &str) -> bool; // `intremap=off` / `nointremap`
+    pub const VTD_FAULT_IRQ_NAME: &str;       // "dmar"
+    pub fn note_provoked_faults(n: u64);      // kernel tests
+    pub fn provoked_faults() -> u64;
     pub enum Outcome { Unknown, DisabledByCmdline, NotAdvertised,
                        Vtd { units, x2apic }, AmdVi { units, x2apic },
                        VtdFailed(vtd::VtdError), AmdViFailed(amd::AmdIrError) }
     pub mod vtd {                             // VT-d 4.1 §5, §6.5.2, §9.10
         pub struct VtdIr;                     // impl narf_interrupts remap::IrChip
+        impl VtdIr {
+            pub fn set_fault_interrupt(&self, vector: u8, dest: u32) -> bool;
+            pub fn handle_fault_interrupt(&self) -> u64;  // dmar_fault
+            pub fn fault_count(&self) -> u64;             // without reading the units
+            pub fn fault_event_regs(&self, unit: u32) -> Option<[u32; 4]>;
+        }
         pub fn enable(x2apic: bool) -> Result<VtdIr, VtdError>;
         pub trait VtdRegs; pub struct MmioRegs; pub struct UnitDesc;
         pub fn resolve_scopes(..) -> ScopeMap; pub fn resolve_path(..);
@@ -391,8 +400,12 @@ pub mod irq_remap {
   bridge scopes of device-specific units, else the segment's
   INCLUDE_PCI_ALL unit. Source validation: exact requester ID for IOAPICs,
   HPETs, PCIe functions and bus-0 functions; the function's bus for a
-  conventional PCI function. Faults are read from the fault-recording
-  registers by `IrChip::faults` (no fault interrupt).
+  conventional PCI function. Recorded faults raise the fault-event
+  interrupt (`dmar_set_interrupt`): a vector of its own on the boot CPU,
+  named `dmar`, whose handler logs and clears the fault records
+  (`dmar_fault`). Fault events are not remapped, so the message is in
+  compatibility format with bits 31:8 of an x2APIC destination in
+  `FEUADDR`. `IrChip::faults` also reads the records.
 - **AMD-Vi.** `boot_enable_ir` brings the units up (also in identity
   mode, with every DTE passing DMA through) with `IV` set in every DTE, so
   a requester without a table has its interrupts blocked. One 512-entry

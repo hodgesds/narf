@@ -15,6 +15,11 @@
 //! compatibility-format interrupts blocked (`CFI` cleared). DMA
 //! translation is not touched: `TE` keeps whatever firmware left.
 //!
+//! Recorded faults raise the fault-event interrupt (Linux
+//! `dmar_set_interrupt` / `dmar_fault`), whose handler logs and clears
+//! them; the message is in compatibility format, since fault events are
+//! not remapped (VT-d §7.4).
+//!
 //! Sources map to units through the DMAR device scopes (Linux
 //! `map_ioapic_to_iommu`, `map_hpet_to_iommu`, `map_dev_to_ir`): IOAPICs
 //! and HPETs by their scope entries, PCI functions by endpoint and bridge
@@ -40,6 +45,10 @@ pub const DMAR_ECAP_REG: u64 = 0x10;
 pub const DMAR_GCMD_REG: u64 = 0x18;
 pub const DMAR_GSTS_REG: u64 = 0x1c;
 pub const DMAR_FSTS_REG: u64 = 0x34;
+pub const DMAR_FECTL_REG: u64 = 0x38;
+pub const DMAR_FEDATA_REG: u64 = 0x3c;
+pub const DMAR_FEADDR_REG: u64 = 0x40;
+pub const DMAR_FEUADDR_REG: u64 = 0x44;
 pub const DMAR_IQH_REG: u64 = 0x80;
 pub const DMAR_IQT_REG: u64 = 0x88;
 pub const DMAR_IQA_REG: u64 = 0x90;
@@ -62,6 +71,8 @@ pub const DMA_FSTS_ICE: u32 = 1 << 5;
 pub const DMA_FSTS_ITE: u32 = 1 << 6;
 /// Fault-record high dword: F (valid).
 pub const DMA_FRCD_F: u32 = 1 << 31;
+/// `FECTL.IM`: fault events masked.
+pub const DMA_FECTL_IM: u32 = 1 << 31;
 
 pub const ECAP_QIS: u64 = 1 << 1;
 pub const ECAP_IR: u64 = 1 << 3;
@@ -272,7 +283,12 @@ pub struct Unit {
     /// Shadow of the persistent `GCMD` bits (Linux `iommu->gcmd`).
     gcmd: AtomicU32,
     faults: AtomicU64,
+    /// Fault-event message: `FAULT_EVENT_SET | dest << 8 | vector`, or 0
+    /// before [`VtdIr::set_fault_interrupt`].
+    fault_event: AtomicU64,
 }
+
+const FAULT_EVENT_SET: u64 = 1 << 63;
 
 impl core::fmt::Debug for Unit {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -464,11 +480,32 @@ impl Unit {
         if self.regs.read32(DMAR_GSTS_REG) & DMA_GSTS_CFIS != 0 {
             self.command(DMA_GCMD_CFI, false, DMA_GSTS_CFIS)?;
         }
+        // A resume lost the fault-event registers (Linux `iommu_resume`
+        // restores them).
+        self.program_fault_event();
         Ok(())
     }
 
+    /// Fault events masked, remapping off.
     fn disable(&self) {
+        self.regs.write32(DMAR_FECTL_REG, DMA_FECTL_IM);
         let _ = self.command(DMA_GCMD_IRE, false, DMA_GSTS_IRES);
+    }
+
+    /// Write the fault-event message and unmask it (Linux `dmar_msi_write`
+    /// then `dmar_msi_unmask`): physical destination, fixed delivery, bits
+    /// 31:8 of an x2APIC destination in `FEUADDR`.
+    fn program_fault_event(&self) {
+        let ev = self.fault_event.load(Ordering::Acquire);
+        if ev & FAULT_EVENT_SET == 0 {
+            return;
+        }
+        let (vector, dest) = (ev as u8, (ev >> 8) as u32);
+        self.regs.write32(DMAR_FEDATA_REG, u32::from(vector));
+        self.regs
+            .write32(DMAR_FEADDR_REG, 0xFEE0_0000 | ((dest & 0xff) << 12));
+        self.regs.write32(DMAR_FEUADDR_REG, dest & !0xff);
+        self.regs.write32(DMAR_FECTL_REG, 0);
     }
 
     /// Log and clear the recorded faults (Linux `dmar_fault`); returns how
@@ -756,6 +793,7 @@ impl VtdIr {
                 qi: IrqSafeSpinLock::new(Qi { tail: 0, seq: 0 }),
                 gcmd: AtomicU32::new(0),
                 faults: AtomicU64::new(0),
+                fault_event: AtomicU64::new(0),
             });
         }
         let ir = Self { units, eim, scopes };
@@ -778,6 +816,52 @@ impl VtdIr {
     /// Physical base of `unit`'s remapping table.
     pub fn table_phys(&self, unit: u32) -> Option<u64> {
         self.units.get(unit as usize).map(|u| u.irt.phys)
+    }
+
+    /// Deliver every unit's fault events to `vector` on APIC `dest` (Linux
+    /// `dmar_set_interrupt`), then clear what was recorded before. `false`
+    /// when `dest` does not fit the 8-bit destination without x2APIC mode.
+    pub fn set_fault_interrupt(&self, vector: u8, dest: u32) -> bool {
+        if !self.eim && dest > 0xff {
+            return false;
+        }
+        for u in &self.units {
+            u.fault_event.store(
+                FAULT_EVENT_SET | (u64::from(dest) << 8) | u64::from(vector),
+                Ordering::Release,
+            );
+            u.program_fault_event();
+            u.poll_faults();
+        }
+        true
+    }
+
+    /// The fault-event handler (Linux `dmar_fault`): log and clear every
+    /// unit's recorded faults; returns how many there were.
+    pub fn handle_fault_interrupt(&self) -> u64 {
+        self.units.iter().map(|u| u.poll_faults()).sum()
+    }
+
+    /// Faults logged so far, without reading the units.
+    pub fn fault_count(&self) -> u64 {
+        self.units
+            .iter()
+            .map(|u| u.faults.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    /// `[FECTL, FEDATA, FEADDR, FEUADDR]` of `unit`.
+    pub fn fault_event_regs(&self, unit: u32) -> Option<[u32; 4]> {
+        let u = self.units.get(unit as usize)?;
+        Some(
+            [
+                DMAR_FECTL_REG,
+                DMAR_FEDATA_REG,
+                DMAR_FEADDR_REG,
+                DMAR_FEUADDR_REG,
+            ]
+            .map(|r| u.regs.read32(r)),
+        )
     }
 
     /// The live 128-bit entry `index` of `unit`.

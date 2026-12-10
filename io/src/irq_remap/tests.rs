@@ -272,7 +272,9 @@ impl VtdRegs for VtdModel {
                 }
                 self.set(DMAR_GSTS_REG, u64::from(sts));
             }
-            DMAR_FSTS_REG => {
+            // Write-1-to-clear: fault status, and F of the one fault
+            // record.
+            DMAR_FSTS_REG | FAULT_RECORD_HI => {
                 let s = self.get(off) as u32 & !val;
                 self.set(off, u64::from(s));
             }
@@ -292,6 +294,9 @@ impl VtdRegs for VtdModel {
         }
     }
 }
+
+/// High dword of the model's one fault record (at 0x200).
+const FAULT_RECORD_HI: u64 = 0x20c;
 
 const IOAPIC_RID: u16 = 0xf0f8;
 const HPET_RID: u16 = 0x00ff;
@@ -454,6 +459,62 @@ fn vtd_entries_against_model() -> TestResult {
 }
 kernel_test_in!("io/irq_remap", vtd_entries_against_model);
 
+/// Linux `dmar_set_interrupt` / `dmar_fault`: the fault-event message in
+/// compatibility format (bits 31:8 of an x2APIC destination in `FEUADDR`)
+/// and unmasked; the handler logs and clears a recorded fault. `disable`
+/// (the restoring kernel's, before a hibernation image) masks fault events
+/// and turns remapping off; `resume` brings both back.
+fn vtd_fault_event_against_model() -> TestResult {
+    let model = VtdModel::new(ECAP_ALL, 0);
+    let ir = match bring_up_model(&model, true) {
+        Ok(ir) => ir,
+        Err(r) => return r,
+    };
+    if !ir.set_fault_interrupt(0x45, 0x1234) {
+        return TestResult::Fail("fault interrupt refused");
+    }
+    if ir.fault_event_regs(0) != Some([0, 0x45, 0xFEE0_0000 | (0x34 << 12), 0x1200]) {
+        return TestResult::Fail("fault-event message, or left masked");
+    }
+    // A recorded fault: entry 7 not present (reason 0x22) from 00:1f.0.
+    model.set(0x200, 7 << 48);
+    model.set(0x208, 0xf8);
+    model.set(FAULT_RECORD_HI, u64::from(DMA_FRCD_F | 0x22));
+    model.set(DMAR_FSTS_REG, u64::from(DMA_FSTS_PPF));
+    let before = ir.fault_count();
+    if ir.handle_fault_interrupt() != 1 || ir.fault_count() != before + 1 {
+        return TestResult::Fail("the handler did not take the recorded fault");
+    }
+    if model.get(FAULT_RECORD_HI) as u32 & DMA_FRCD_F != 0
+        || model.get(DMAR_FSTS_REG) as u32 & DMA_FSTS_PPF != 0
+    {
+        return TestResult::Fail("the fault was not cleared");
+    }
+    ir.disable();
+    if model.get(DMAR_FECTL_REG) as u32 & DMA_FECTL_IM == 0
+        || model.get(DMAR_GSTS_REG) as u32 & DMA_GSTS_IRES != 0
+    {
+        return TestResult::Fail("disable left fault events or remapping on");
+    }
+    if ir.resume().is_err()
+        || model.get(DMAR_GSTS_REG) as u32 & DMA_GSTS_IRES == 0
+        || ir.fault_event_regs(0) != Some([0, 0x45, 0xFEE0_0000 | (0x34 << 12), 0x1200])
+    {
+        return TestResult::Fail("resume did not bring back remapping and fault events");
+    }
+    // Without x2APIC destinations a wide APIC ID is refused.
+    let narrow_model = VtdModel::new(ECAP_QIS | ECAP_IR, 0);
+    let narrow = match bring_up_model(&narrow_model, false) {
+        Ok(ir) => ir,
+        Err(r) => return r,
+    };
+    if narrow.set_fault_interrupt(0x45, 0x100) {
+        return TestResult::Fail("an 8-bit unit took fault-event destination 256");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/irq_remap", vtd_fault_event_against_model);
+
 /// Linux refuses remapping when a unit lacks IR or QI, or an IOAPIC is in
 /// no unit's scope.
 fn vtd_refusals() -> TestResult {
@@ -493,7 +554,7 @@ fn live_outcome_consistent() -> TestResult {
             if !registered || narf_interrupts::x86_64::remap::x2apic() != x2apic {
                 return TestResult::Fail("enabled outcome but no matching chip registered");
             }
-            if narf_interrupts::x86_64::remap::faults() != 0 {
+            if narf_interrupts::x86_64::remap::faults() > super::provoked_faults() {
                 return TestResult::Fail(
                     "interrupt remapping faults recorded (see the irq-remap log lines)",
                 );
