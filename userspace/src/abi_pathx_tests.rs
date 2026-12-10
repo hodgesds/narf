@@ -7006,6 +7006,8 @@ kernel_test_in!("syscall_abi", smoke_abi_pathx_openat2_scoped);
 /// the wrong answer; so would pretending the flag does not exist.
 fn smoke_abi_pathx_openat2_magiclinks_and_cached() -> TestResult {
     with_memfs("/o2m", "o2m", &[("f", b"hi")], || {
+        const O_PATH: u64 = 0o10000000;
+        const O_DIRECTORY: u64 = 0o200000;
         let path = b"/o2m/f\0";
         if openat2_at(AT_FDCWD, path, &openat2_how(0, 0, RESOLVE_CACHED)) != Some(EAGAIN) {
             return Err("RESOLVE_CACHED must report -EAGAIN rather than blocking");
@@ -7015,10 +7017,23 @@ fn smoke_abi_pathx_openat2_magiclinks_and_cached() -> TestResult {
             Some(fd) if fd >= 0 => {}
             _ => return Err("RESOLVE_NO_MAGICLINKS must not refuse an ordinary path"),
         }
-        // NO_XDEV against a path on the starting mount is likewise fine.
-        match openat2_at(AT_FDCWD, path, &openat2_how(0, 0, RESOLVE_NO_XDEV)) {
+        // NO_XDEV against a path on the dirfd's own mount is likewise fine.
+        let dfd = match openat2_at(
+            AT_FDCWD,
+            b"/o2m\0",
+            &openat2_how(O_PATH | O_DIRECTORY, 0, 0),
+        ) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("could not open the mount's root as a dirfd"),
+        };
+        match openat2_at(dfd, b"f\0", &openat2_how(0, 0, RESOLVE_NO_XDEV)) {
             Some(fd) if fd >= 0 => {}
             _ => return Err("RESOLVE_NO_XDEV must not refuse a path on one mount"),
+        }
+        // `/o2m/f` from `/` steps onto the memfs mounted at `/o2m`: Linux
+        // `__traverse_mounts` refuses that crossing under LOOKUP_NO_XDEV.
+        if openat2_at(AT_FDCWD, path, &openat2_how(0, 0, RESOLVE_NO_XDEV)) != Some(EXDEV) {
+            return Err("RESOLVE_NO_XDEV must refuse a path that crosses into a mount");
         }
         Ok(())
     })
