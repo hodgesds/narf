@@ -1843,7 +1843,7 @@ impl Ih {
             let cookie = &self.shared.hub as *const Hub as u64;
             // SAFETY: APIC initialization precedes device initcalls.
             let target = unsafe { narf_interrupts::current_cpu_target_id() };
-            if target > 255 {
+            if !narf_interrupts::msi_target_reachable(target) {
                 return Delivery::Polling;
             }
             let Ok(vector) = vector::alloc() else {

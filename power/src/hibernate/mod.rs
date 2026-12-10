@@ -262,6 +262,14 @@ fn snapshot_and_write(
     };
     RESTORING.store(false, Ordering::Release);
     if matches!(captured, Ok(Captured::Restored)) {
+        // The remapping units still point at the restoring kernel's
+        // tables: aim them at this kernel's, intact in the image, before
+        // any IOAPIC entry or device message that names them (Linux
+        // `irq_remapping_reenable` from the syscore resume).
+        #[cfg(target_arch = "x86_64")]
+        if narf_interrupts::x86_64::remap::resume().is_err() {
+            narf_console::write_str("  hibernate: interrupt remapping did not come back\n");
+        }
         // `ioapic_resume`, interrupts still off.
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the IOAPICs this kernel saved, interrupts off.

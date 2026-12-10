@@ -147,10 +147,35 @@ pub fn enable_msi(
     })
 }
 
+/// Interrupt-remapping slot of a function's MSI block. MSI-X entries use
+/// their table index (at most 2047), so the two never share entries.
+#[cfg(target_arch = "x86_64")]
+pub const IR_MSI_SLOT: u32 = 0x1_0000;
+
+/// The interrupt-remapping source of `device`'s MSI / MSI-X: its requester
+/// ID, validated exactly for a PCIe function or one on bus 0 (a root
+/// complex integrated device), by bus for a conventional PCI function
+/// behind a bridge, which may use an alias on its bus (Linux
+/// `set_msi_sid`). `None` for a non-PCI device.
+#[cfg(target_arch = "x86_64")]
+pub fn ir_source(device: &BusDevice) -> Option<narf_interrupts::x86_64::remap::IrSource> {
+    let BusKind::Pcie { addr, .. } = device.kind else {
+        return None;
+    };
+    Some(narf_interrupts::x86_64::remap::IrSource::Pci {
+        segment: addr.segment,
+        rid: crate::pci::requester_id(device)?,
+        exact: addr.bus == 0 || crate::pci_link::is_pcie(device),
+    })
+}
+
 /// Program the MSI message-address + message-data pair, then enable.
 ///
 /// On x86_64: addr = `0xFEE0_0000 | (apic<<12)`, data = base IDT
-/// vector. Multi-message MSI fires `data + i` for vector `i`.
+/// vector. Multi-message MSI fires `data + i` for vector `i`. With
+/// interrupt remapping the message selects the function's remapping
+/// entries instead (`narf_interrupts::x86_64::remap::compose_msi`), one
+/// per vector, which deliver to `target_apic_id`, whatever its width.
 ///
 /// On aarch64: addr = `GITS_TRANSLATER`, data = base EventID. The
 /// caller is responsible for issuing ITS `MAPD` + `MAPTI` for every
@@ -180,12 +205,30 @@ pub unsafe fn program_msi(
         .ok_or(MsiError::Unsupported)?;
         crate::vmd_irq::remap_message(entry)
     } else {
-        // Without interrupt remapping an xAPIC MSI address carries an
-        // 8-bit destination; a wider APIC ID would alias another CPU.
+        // Through interrupt remapping when it is on; without it an xAPIC
+        // MSI address carries an 8-bit destination, and a wider APIC ID
+        // is refused rather than alias another CPU.
         #[cfg(target_arch = "x86_64")]
-        if target_apic_id > 0xFF {
-            return Err(MsiError::Unsupported);
+        {
+            let count = u32::from(cfg.vectors_enabled()).clamp(1, 32);
+            match ir_source(&cfg.device) {
+                Some(source) => narf_interrupts::x86_64::remap::compose_msi(
+                    source,
+                    IR_MSI_SLOT,
+                    count,
+                    target_apic_id,
+                    base_irq,
+                )
+                .map_err(|_| MsiError::Unsupported)?,
+                None => {
+                    if target_apic_id > 0xFF {
+                        return Err(MsiError::Unsupported);
+                    }
+                    msi_message(target_apic_id, base_irq)
+                }
+            }
         }
+        #[cfg(not(target_arch = "x86_64"))]
         msi_message(target_apic_id, base_irq)
     };
 

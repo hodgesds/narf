@@ -2239,13 +2239,18 @@ impl Arch {
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
                     .filter(|m| *m >= 4 && *m % 2 == 0);
+                let iommu = x86_qemu_iommu();
                 let mut args = vec![
                     "-machine".into(),
-                    if smp.is_some() {
-                        "q35".into()
-                    } else {
-                        "q35,hmat=on".into()
-                    },
+                    format!(
+                        "{}{}",
+                        if smp.is_some() { "q35" } else { "q35,hmat=on" },
+                        if iommu.is_some() {
+                            ",kernel-irqchip=split"
+                        } else {
+                            ""
+                        }
+                    ),
                     "-cpu".into(),
                     cpu,
                     "-smp".into(),
@@ -2267,6 +2272,12 @@ impl Arch {
                         },
                     ),
                 ];
+                // The IOMMU goes in before every other device (QEMU wants it
+                // created first so the PCI devices sit behind it).
+                if let Some(device) = iommu {
+                    args.push("-device".into());
+                    args.push(device.into());
+                }
                 // Accelerator selection. QEMU's built-in default is TCG
                 // (pure emulation) even when /dev/kvm is present — it does
                 // NOT auto-select KVM. Emulation runs ~10-20x slower and
@@ -3043,6 +3054,20 @@ fn qemu_virt_dtb_path_with_cmdline(cmdline: &str, initrd: Option<&Path>) -> Path
             .status();
     }
     path
+}
+
+/// `NARF_QEMU_IOMMU=intel|amd`: boot the x86_64 guest behind an emulated
+/// VT-d or AMD-Vi with interrupt remapping and x2APIC destinations, which
+/// the kernel turns on (and devices interrupt through). Both need the
+/// split irqchip (IOAPIC in QEMU, LAPIC in KVM). Unset or empty: no IOMMU.
+/// Any other value is rejected loudly rather than silently ignored.
+fn x86_qemu_iommu() -> Option<&'static str> {
+    match std::env::var("NARF_QEMU_IOMMU").ok()?.trim() {
+        "" => None,
+        "intel" => Some("intel-iommu,intremap=on,eim=on"),
+        "amd" => Some("amd-iommu,intremap=on,xtsup=on"),
+        other => panic!("NARF_QEMU_IOMMU={other}: expected `intel` or `amd`"),
+    }
 }
 
 /// `-smp` for the aarch64 kernel-test `virt` boot and its DTB dump, whose

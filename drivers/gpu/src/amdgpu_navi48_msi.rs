@@ -231,7 +231,7 @@ fn target(rid: (u16, u16)) -> Result<u32, Error> {
         let _ = rid;
         // SAFETY: native route enable requires initialized CPU interrupt control.
         let id = unsafe { narf_interrupts::x86_64::apic::apic_id() };
-        if id <= 255 {
+        if narf_interrupts::msi_target_reachable(id) {
             Ok(id)
         } else {
             Err(Error::Unsupported)
@@ -253,16 +253,20 @@ fn target(rid: (u16, u16)) -> Result<u32, Error> {
 }
 /// Bind `vector` for `target` and build the message to program.
 ///
+/// x86_64 with interrupt remapping: the function's MSI remapping entry
+/// (`narf_bus::msi::IR_MSI_SLOT`), delivering `vector` to `target`.
+///
 /// aarch64: a one-vector ITT for the DeviceID (MAPD), EventID 0 → the
 /// vector's LPI (MAPTI + INV + SYNC). Like the handler, the mapping is
 /// retained with the vector after failure or disable.
 ///
 /// # Safety
 /// `target` came from [`target`] for this exclusively owned function.
-unsafe fn bind(vector: u8, target: u32) -> Result<Message, Error> {
+unsafe fn bind(vector: u8, target: u32, rid: (u16, u16)) -> Result<Message, Error> {
     #[cfg(target_arch = "aarch64")]
     {
         use narf_interrupts::aarch64::its;
+        let _ = rid;
         // SAFETY: caller contract: this DeviceID is our function's.
         unsafe { its::create_device(target, 1) }.map_err(|_| Error::Unsupported)?;
         // SAFETY: same device; LPI of a vector we own.
@@ -270,8 +274,31 @@ unsafe fn bind(vector: u8, target: u32) -> Result<Message, Error> {
             .map_err(|_| Error::Unsupported)?;
         its_message(its::doorbell_pa(), 0)
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
+        use narf_interrupts::x86_64::remap;
+        if !remap::enabled() {
+            return x86_message(vector, target);
+        }
+        if !(48..240).contains(&vector) {
+            return Err(Error::Unsupported);
+        }
+        let source = remap::IrSource::Pci {
+            segment: rid.0,
+            rid: rid.1,
+            exact: true,
+        };
+        let (address, data) =
+            remap::compose_msi(source, narf_bus::msi::IR_MSI_SLOT, 1, target, vector)
+                .map_err(|_| Error::Unsupported)?;
+        Ok(Message {
+            address,
+            data: data as u16,
+        })
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = rid;
         x86_message(vector, target)
     }
 }
@@ -392,7 +419,7 @@ impl Route {
             let l = self.layout;
             let authority = &self.authority;
             // SAFETY: `target` names this exclusively owned function.
-            let result = unsafe { bind(vector, target) }
+            let result = unsafe { bind(vector, target, self.rid) }
                 .and_then(|msg| {
                     authority
                         .invoke(Op(|| program(io, l, msg)))

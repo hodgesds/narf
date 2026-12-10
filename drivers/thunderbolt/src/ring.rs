@@ -219,7 +219,7 @@ impl Ring {
         let target = unsafe { narf_interrupts::current_cpu_target_id() };
         #[cfg(not(target_arch = "x86_64"))]
         let target = 0;
-        if target > 255 || route.table.alloc_vector().is_none() {
+        if !narf_interrupts::msi_target_reachable(target) || route.table.alloc_vector().is_none() {
             return Err(Error::Failed);
         }
         // SAFETY: one owned vector, installed handler, validated CPU target.

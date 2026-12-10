@@ -140,7 +140,7 @@ impl Route {
         let target = unsafe { narf_interrupts::current_cpu_target_id() };
         #[cfg(target_arch = "aarch64")]
         let target = 0;
-        if target > 255 {
+        if !narf_interrupts::msi_target_reachable(target) {
             return None;
         }
         if matches!(route.state.kind, Kind::Hda) {
