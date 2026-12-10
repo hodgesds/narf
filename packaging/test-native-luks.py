@@ -193,7 +193,7 @@ def main():
                         send(b"wrong-passphrase\r")
                         expect(b"passphrase (serial; no echo):")
                     send(PASS + b"\r")
-                    expect(b'on cryptroot mounted at "/"')
+                    expect(b'mounted at "/" (cmdline root= selector)')
                     expect(b"login:")
                     send(b"root\r")
                     expect(b"Password:")
