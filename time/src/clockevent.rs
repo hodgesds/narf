@@ -26,7 +26,7 @@
 //! local timer stops in deep C-states). Phase 6 of the bring-up plan
 //! lands per-CPU + broadcast on top of this trait.
 
-use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
