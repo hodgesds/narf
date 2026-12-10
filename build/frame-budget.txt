@@ -41,7 +41,6 @@
 8680 narf_drivers_wireless_iwlwifi::iwlwifi::device::ap::<impl narf_drivers_wireless_iwlwifi::iwlwifi::device::Device>::ap_control::{{closure}}
 8648 <narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot as narf_drivers_gpu::amdgpu_navi48_boot::teardown::Backend>::step::{{closure}}
 8584 narf_drivers_wireless_ath11k::ath11k::iface::register_pci_netdev
-8576 narf_userspace::sysvipc::sys_msgget
 8360 narf_userspace::abi_test_support::with_memfs
 8296 narf_memory::compress::lz4_encode
 8280 narf_drivers_gpu::amdgpu_navi48_boot::media_transport::<impl narf_drivers_gpu::amdgpu_navi48_boot::ColdBoot>::prove_media_transport::{{closure}}::{{closure}}
