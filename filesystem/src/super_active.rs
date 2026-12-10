@@ -352,7 +352,7 @@ mod tests {
 
     use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use core::future::{poll_fn, Future};
+    use core::future::poll_fn;
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, Waker};
 
@@ -471,10 +471,11 @@ mod tests {
         }
     }
 
-    /// A flush dropped while it runs a shutdown hands the shutdown on, and
-    /// it runs to its end once, from where it stopped: Linux never abandons
-    /// a superblock's shutdown halfway. Dropped with the flush, the
-    /// superblock lost its final sync and writeback teardown.
+    /// A runner dropped while it runs a shutdown (a flush its caller gave up
+    /// on) hands the shutdown on, and it runs to its end once, from where it
+    /// stopped: Linux never abandons a superblock's shutdown halfway.
+    /// Dropped with the runner, the superblock lost its final sync and
+    /// writeback teardown.
     fn smoke_umount_dropped_flush_hands_its_shutdown_on() -> TestResult {
         if !crate::__test_flush_deactivations() {
             return TestResult::Fail("earlier deferred shutdowns did not settle");
@@ -484,39 +485,24 @@ mod tests {
         });
         let root = fs.root.clone();
         let weak = Arc::downgrade(&fs);
-        // Queue it with no worker scheduled, so the flush below is the one
-        // that takes it.
-        let mut shutdown = Some(super::Shutdown {
-            fs: fs as Arc<dyn FsInstance>,
-            _module_pins: None,
-        });
-        let deadline = narf_time::monotonic_ns() + 5_000_000_000;
-        while let Some(next) = shutdown.take() {
-            let mut deferred = super::DEFERRED.lock();
-            if !deferred.worker {
-                deferred.queue.push(next);
-                break;
-            }
-            shutdown = Some(next);
-            drop(deferred);
-            if narf_time::monotonic_ns() >= deadline {
-                return TestResult::Fail("an earlier deferred worker did not finish");
-            }
-            let _ = narf_scheduler::poll_one_round();
-        }
-        {
-            let mut flush = Box::pin(super::flush_deactivations());
+        // Start it as `run_next` does, and drop the runner mid-sync.
+        super::DEFERRED.lock().running += 1;
+        let stalled = {
+            let mut runner = super::Runner(Some(Box::pin(super::run(super::Shutdown {
+                fs: fs as Arc<dyn FsInstance>,
+                _module_pins: None,
+            }))));
             let mut cx = Context::from_waker(Waker::noop());
-            if flush.as_mut().poll(&mut cx).is_ready() {
-                return TestResult::Fail("a flush finished a shutdown whose sync was stalled");
-            }
-            if root.started.load(Ordering::Acquire) != 1 {
-                return TestResult::Fail("the flush did not start the queued shutdown");
-            }
-            // Dropped here, mid-sync.
-        }
+            runner.poll(&mut cx).is_pending()
+        };
+        let started_once = root.started.load(Ordering::Acquire) == 1;
+        // Open the gate whatever happened, so nothing is left stalled.
         root.open();
-        if !crate::__test_flush_deactivations() {
+        let settled = crate::__test_flush_deactivations();
+        if !stalled || !started_once {
+            return TestResult::Fail("the shutdown did not stall in its sync");
+        }
+        if !settled {
             return TestResult::Fail("the handed-on shutdown did not finish");
         }
         if root.started.load(Ordering::Acquire) != 1 {
