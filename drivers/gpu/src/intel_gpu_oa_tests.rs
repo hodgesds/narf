@@ -122,7 +122,12 @@ struct Allocator(Arc<Hw>);
 impl GpuAllocator for Allocator {
     type Backing = Arc<Memory>;
     fn alloc(&mut self, pages: u32) -> Result<Self::Backing, SubmitError> {
-        assert_eq!(self.0.live.swap(1, Ordering::Relaxed), 0);
+        // One backend now owns two units (OAG + OAM, issue #1853), each
+        // with its own reservation (32915385), so the fixture allocator
+        // counts live allocations instead of allowing only one: the
+        // production allocator serves many reservations, and a unit never
+        // holds two at once (its grow frees the old one first).
+        self.0.live.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Memory {
             hw: self.0.clone(),
             pages,
@@ -131,7 +136,12 @@ impl GpuAllocator for Allocator {
         }))
     }
     fn free(&mut self, _: Self::Backing) {
-        assert_eq!(self.0.live.swap(0, Ordering::Relaxed), 1);
+        // A free without a live allocation still panics, as before: a
+        // second free of the same reservation underflows the count.
+        assert!(
+            self.0.live.fetch_sub(1, Ordering::Relaxed) > 0,
+            "OA fixture allocator freed without a live allocation"
+        );
         self.0.freed.fetch_add(1, Ordering::Relaxed);
     }
     fn live_allocations(&self) -> usize {
@@ -3615,6 +3625,18 @@ fn smoke_oa_media_gt_oam_unit1_stream_support() -> TestResult {
     );
 
     backend.poll(1);
+    // Both units keep their reservations: closing never frees or rebinds
+    // the buffer — only a verified full GT reset releases it — so the
+    // two allocations from `Backend::new` are still live here.
+    let hw = backend.hw.clone();
+    drop(backend);
+    assert_eq!(
+        (
+            hw.live.load(Ordering::Relaxed),
+            hw.freed.load(Ordering::Relaxed)
+        ),
+        (2, 0)
+    );
     TestResult::Pass
 }
 kernel_test_in!(
