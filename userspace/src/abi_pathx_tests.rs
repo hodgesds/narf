@@ -120,6 +120,7 @@ kernel_test_in!("syscall_abi", smoke_abi_pathx_chmod_pos);
 fn smoke_setattr_via_var_run_symlink() -> TestResult {
     with_memfs("/run", "run", &[("utmp", b"")], || {
         let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
+        narf_filesystem::__test_ensure_mount_target("/var");
         let var = registry()
             .mount(&auth, "/var", MemFs::with_seeds("var", &[]))
             .map_err(|_| "mounting /var failed")?;
@@ -167,6 +168,33 @@ fn smoke_setattr_symlink_dotdot_at_process_root() -> TestResult {
 kernel_test_in!(
     "syscall_abi/setattr",
     smoke_setattr_symlink_dotdot_at_process_root
+);
+
+// An absolute link target restarts at the PROCESS root (`nd_jump_root`
+// jumps to `nd->root`), not the host root. The final link is followed
+// downstream of the path funnel by `resolve_vfs_symlink_path`, whose walk
+// is spelled in host coordinates; bounded at the global root, it sent
+// `/abslink -> /file` inside the chroot to the host's `/file`.
+fn smoke_setattr_absolute_symlink_at_process_root() -> TestResult {
+    let result = with_memfs("/jail", "jail", &[("file", b"")], || {
+        if call(Syscall::Chroot.raw(), a0(c"/jail".as_ptr() as u64)) != Some(0) {
+            return Err("chroot failed");
+        }
+        let link = c"/abslink".as_ptr() as u64;
+        if call_symlink(c"/file".as_ptr() as u64, link) != Some(0) {
+            return Err("creating an absolute link in the process root failed");
+        }
+        if call_chmod(link, 0o640) != Some(0) || file_perms("/jail/file") != Some(0o640) {
+            return Err("an absolute symlink target must restart at the process root");
+        }
+        Ok(())
+    });
+    crate::handlers::__test_root_dir_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi/setattr",
+    smoke_setattr_absolute_symlink_at_process_root
 );
 
 fn smoke_abi_pathx_chmod_neg() -> TestResult {
@@ -6978,6 +7006,8 @@ kernel_test_in!("syscall_abi", smoke_abi_pathx_openat2_scoped);
 /// the wrong answer; so would pretending the flag does not exist.
 fn smoke_abi_pathx_openat2_magiclinks_and_cached() -> TestResult {
     with_memfs("/o2m", "o2m", &[("f", b"hi")], || {
+        const O_PATH: u64 = 0o10000000;
+        const O_DIRECTORY: u64 = 0o200000;
         let path = b"/o2m/f\0";
         if openat2_at(AT_FDCWD, path, &openat2_how(0, 0, RESOLVE_CACHED)) != Some(EAGAIN) {
             return Err("RESOLVE_CACHED must report -EAGAIN rather than blocking");
@@ -6987,10 +7017,23 @@ fn smoke_abi_pathx_openat2_magiclinks_and_cached() -> TestResult {
             Some(fd) if fd >= 0 => {}
             _ => return Err("RESOLVE_NO_MAGICLINKS must not refuse an ordinary path"),
         }
-        // NO_XDEV against a path on the starting mount is likewise fine.
-        match openat2_at(AT_FDCWD, path, &openat2_how(0, 0, RESOLVE_NO_XDEV)) {
+        // NO_XDEV against a path on the dirfd's own mount is likewise fine.
+        let dfd = match openat2_at(
+            AT_FDCWD,
+            b"/o2m\0",
+            &openat2_how(O_PATH | O_DIRECTORY, 0, 0),
+        ) {
+            Some(fd) if fd >= 0 => fd as u64,
+            _ => return Err("could not open the mount's root as a dirfd"),
+        };
+        match openat2_at(dfd, b"f\0", &openat2_how(0, 0, RESOLVE_NO_XDEV)) {
             Some(fd) if fd >= 0 => {}
             _ => return Err("RESOLVE_NO_XDEV must not refuse a path on one mount"),
+        }
+        // `/o2m/f` from `/` steps onto the memfs mounted at `/o2m`: Linux
+        // `__traverse_mounts` refuses that crossing under LOOKUP_NO_XDEV.
+        if openat2_at(AT_FDCWD, path, &openat2_how(0, 0, RESOLVE_NO_XDEV)) != Some(EXDEV) {
+            return Err("RESOLVE_NO_XDEV must refuse a path that crosses into a mount");
         }
         Ok(())
     })

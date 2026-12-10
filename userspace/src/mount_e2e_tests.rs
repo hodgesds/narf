@@ -3970,10 +3970,212 @@ fn smoke_l3_openat2_scopes() -> TestResult {
     let _ = unmount_for_test("/p4/sub");
     let _ = unmount_for_test("/p4");
 
-    if xdev == EXDEV && esc == EXDEV && (same as i64) >= 0 && (inroot as i64) >= 0 {
-        TestResult::Pass
+    if xdev != EXDEV {
+        TestResult::Fail("openat2 RESOLVE_NO_XDEV must refuse the submount with EXDEV")
+    } else if (same as i64) < 0 {
+        TestResult::Fail("openat2 RESOLVE_NO_XDEV must open a file on the dirfd's own mount")
+    } else if esc != EXDEV {
+        TestResult::Fail("openat2 RESOLVE_BENEATH must refuse an absolute symlink with EXDEV")
+    } else if (inroot as i64) < 0 {
+        TestResult::Fail("openat2 RESOLVE_IN_ROOT must keep `..` inside the dirfd")
     } else {
-        TestResult::Fail("openat2 scopes: NO_XDEV must refuse the submount, BENEATH the symlink escape, IN_ROOT must keep `..` inside")
+        TestResult::Pass
     }
 }
 kernel_test_in!("userspace/mount", smoke_l3_openat2_scopes);
+
+/// `readlinkat(dirfd, path, buf, len)`: the target bytes, `None` on error.
+fn l3_readlinkat<'b>(dirfd: u64, path: &[u8], buf: &'b mut [u8]) -> Option<&'b [u8]> {
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: dirfd,
+            arg1: path.as_ptr() as u64,
+            arg2: buf.as_mut_ptr() as u64,
+            arg3: buf.len() as u64,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_readlinkat(&mut ctx);
+    let n = ctx.ret.map(|r| r.user_rax() as i64).unwrap_or(-1);
+    usize::try_from(n).ok().map(|n| &buf[..n])
+}
+
+/// `fstatat(AT_FDCWD, path, &st, flags)` → `st_mode`, `None` on error.
+fn l3_stat_mode(path: &[u8], flags: u64) -> Option<u32> {
+    let mut st = crate::handlers::linux_compat::Stat::default();
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: L3_AT_FDCWD,
+            arg1: path.as_ptr() as u64,
+            arg2: &mut st as *mut _ as u64,
+            arg3: flags,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_newfstatat_linux(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.user_rax() == 0).then_some(st.st_mode)
+}
+
+fn l3_unlink(path: &[u8]) -> bool {
+    let mut ctx = StubCtx {
+        args: path_args(path),
+        ret: None,
+    };
+    crate::handlers::sys_unlink(&mut ctx);
+    matches!(ctx.ret, Some(r) if r.user_rax() == 0)
+}
+
+/// `getcwd` into `buf`: the path up to its NUL.
+fn l3_getcwd(buf: &mut [u8]) -> &[u8] {
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: buf.as_mut_ptr() as u64,
+            arg1: buf.len() as u64,
+            ..Default::default()
+        },
+        ret: None,
+    };
+    crate::handlers::sys_getcwd(&mut ctx);
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    &buf[..end]
+}
+
+// ── Smoke L3e: the final symlink is the syscall's to follow ────────
+// Linux looks a final link up WITHOUT `LOOKUP_FOLLOW` for readlinkat,
+// unlinkat, rename and `fstatat(AT_SYMLINK_NOFOLLOW)`. The pinned funnel
+// followed every final link, so readlink saw the target (systemd: every
+// unit alias "Failed to read symlink ... No such file or directory", no
+// display-manager.service, `unmerged-usr:unmerged-bin:var-run-bad`),
+// lstat stat'ed it, and unlink / rename acted on it. The readlink
+// smokes never caught it: with no `/` mount they take the string
+// fallback. This one runs under a `/` mount, so the pinned walk is the
+// one that answers. chdir still follows: getcwd names the target dir.
+fn smoke_l3_final_symlink_not_followed() -> TestResult {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const S_IFMT: u32 = 0o170000;
+    const S_IFLNK: u32 = 0o120000;
+    const S_IFREG: u32 = 0o100000;
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let task: u64 = 0x71_14;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+
+    let cleanup = || {
+        crate::fd::detach(task);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+        let _ = unmount_for_test("/l3s");
+    };
+    let _ = unmount_for_test("/l3s");
+    if !l3_mount_tmpfs(b"/l3s\0") {
+        return TestResult::Fail("preliminary mount /l3s failed");
+    }
+    let ok = l3_create(b"/l3s/target\0") >= 0
+        && l3_mkdir(b"/l3s/d\0")
+        && l3_symlink(b"target\0", b"/l3s/rel\0")
+        && l3_symlink(b"/l3s/target\0", b"/l3s/abs\0")
+        && l3_symlink(b"d\0", b"/l3s/dl\0")
+        && l3_symlink(b"target\0", b"/l3s/gone\0");
+    if !ok {
+        cleanup();
+        return TestResult::Fail("fixture setup (create/mkdir/symlink) failed");
+    }
+    let is_type = |path: &[u8], flags: u64, kind: u32| {
+        l3_stat_mode(path, flags).is_some_and(|mode| mode & S_IFMT == kind)
+    };
+    let verdict = (|| -> Result<(), &'static str> {
+        if crate::handlers::resolve_from_pin_dentry(task, "/l3s", false).is_none() {
+            return Err(
+                "no pinned walk (no `/` mount?): this smoke would test the string fallback",
+            );
+        }
+        if crate::handlers::resolve_from_pin(task, "/l3s/rel") != "/l3s/rel" {
+            return Err("the funnel followed the final link /l3s/rel");
+        }
+        let mut buf = [0u8; 64];
+        if l3_readlinkat(L3_AT_FDCWD, b"/l3s/rel\0", &mut buf) != Some(&b"target"[..]) {
+            return Err("readlink(/l3s/rel) must return the relative target `target`");
+        }
+        if l3_readlinkat(L3_AT_FDCWD, b"/l3s/dl\0", &mut buf) != Some(&b"d"[..]) {
+            return Err("readlink of a link to a directory must return `d`, not EINVAL");
+        }
+        let dirfd = l3_open(b"/l3s\0", L3_O_PATH);
+        if dirfd < 0 {
+            return Err("open(/l3s, O_PATH) as dirfd failed");
+        }
+        if l3_readlinkat(dirfd as u64, b"abs\0", &mut buf) != Some(&b"/l3s/target"[..]) {
+            return Err(
+                "readlinkat(dirfd, abs) must return `/l3s/target` (systemd's unit-alias read)",
+            );
+        }
+        if !is_type(b"/l3s/rel\0", AT_SYMLINK_NOFOLLOW, S_IFLNK) {
+            return Err("fstatat(AT_SYMLINK_NOFOLLOW) on a link must report S_IFLNK");
+        }
+        if !is_type(b"/l3s/rel\0", 0, S_IFREG) {
+            return Err("fstatat without AT_SYMLINK_NOFOLLOW must still follow to the file");
+        }
+        if !l3_unlink(b"/l3s/gone\0") {
+            return Err("unlink of a link failed");
+        }
+        if l3_stat_mode(b"/l3s/gone\0", AT_SYMLINK_NOFOLLOW).is_some() {
+            return Err("unlink must remove the link itself");
+        }
+        if !is_type(b"/l3s/target\0", 0, S_IFREG) {
+            return Err("unlink of a link removed its target");
+        }
+        if !l3_rename(b"/l3s/abs\0", b"/l3s/abs2\0") {
+            return Err("rename of a link failed");
+        }
+        if l3_readlinkat(L3_AT_FDCWD, b"/l3s/abs2\0", &mut buf) != Some(&b"/l3s/target"[..])
+            || !is_type(b"/l3s/target\0", 0, S_IFREG)
+        {
+            return Err("rename must move the link, leaving its target in place");
+        }
+        if !l3_chdir(b"/l3s/dl\0") {
+            return Err("chdir through a link to a directory failed");
+        }
+        if l3_getcwd(&mut buf) != b"/l3s/d" {
+            return Err("getcwd after chdir(link) must name the target directory /l3s/d");
+        }
+        Ok(())
+    })();
+    cleanup();
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_final_symlink_not_followed);
+
+// ── Smoke L3f: a name under `/` renders with one slash ─────────────
+// The root renders as "/", and the pinned funnel appended "/" + name to
+// it: a walk that stops at `/` (a leaf there, or a first component the
+// root filesystem lacks, as under a mount with no mountpoint directory)
+// came back as `//name/...`. The string resolvers match mounts by
+// prefix, so `//p/x` missed the mount at `/p` and create, unlink,
+// rename and chdir under it failed ENOENT.
+fn smoke_l3_render_under_root_single_slash() -> TestResult {
+    let task: u64 = 0x71_15;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    let verdict = if crate::handlers::resolve_from_pin_dentry(task, "/", false).is_none() {
+        Err("no pinned walk (no `/` mount?): this smoke would test the string fallback")
+    } else if crate::handlers::resolve_from_pin(task, "/l3f-absent/x") != "/l3f-absent/x" {
+        Err("a missing first component under `/` must render `/l3f-absent/x`, not `//l3f-absent/x`")
+    } else if crate::handlers::resolve_from_pin_user(task, "/l3f-absent") != "/l3f-absent" {
+        Err("the user view of a missing name under `/` must render `/l3f-absent`")
+    } else {
+        Ok(())
+    };
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_render_under_root_single_slash);

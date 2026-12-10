@@ -75,7 +75,9 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         // handle falls back to the string check on the rendered path.
         let permitted = match dir.directory() {
             Some(ops) => dir_search_permitted_resolved(&*ops, task),
-            None => pinned.as_ref().is_some_and(|p| dir_search_permitted(&p.host_path, task)),
+            None => pinned
+                .as_ref()
+                .is_some_and(|p| dir_search_permitted(&p.host_path, task)),
         };
         if !permitted {
             ctx.set_return(errno_ret(EACCES));
@@ -83,14 +85,18 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
         }
         // `set_fs_pwd(current->fs, &path)`: the cwd holds the mount it is
         // on. The user-view string stays as a diagnostic mirror until
-        // L6; the pin is what resolution reads from now on.
+        // L6; the pin is what resolution reads from now on. The mirror
+        // names the directory this walk reached — the link's target for
+        // `chdir("link")`, as `getcwd`'s `d_path` of the pwd does — so it
+        // is rendered from this following walk, not re-walked through
+        // the funnel (which leaves a final link unfollowed).
         let (host, mount_id) = pinned
             .map(|p| (p.host_path, p.mount_id))
             .unwrap_or_default();
         let active = mount_active_at(task, &host);
         set_fs_pwd(
             task,
-            resolve_from_pin_user(task, &path),
+            user_view_of_host(task, host),
             active,
             Some((dir, mount_id)),
         );
@@ -146,11 +152,7 @@ pub(crate) fn sys_chdir(ctx: &mut dyn TrapContext) {
     // string cwd. `resolved` is already symlink-expanded, so the dentry
     // walk names the same directory the string does; a racing rename or
     // unlink between validation and install leaves the pin untouched.
-    set_fs_pwd(
-        task,
-        resolve_from_pin_user(task, &path),
-        active,
-        resolve_dir_dentry_absolute(&resolved),
-    );
+    let pin = resolve_dir_dentry_absolute(&resolved);
+    set_fs_pwd(task, user_view_of_host(task, resolved), active, pin);
     ctx.set_return(SyscallReturn::ok(0));
 }

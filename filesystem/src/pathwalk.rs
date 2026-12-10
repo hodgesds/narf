@@ -72,6 +72,12 @@ pub struct Dentry {
     target: DentryTarget,
     sequence: AtomicU64,
     hashed: AtomicBool,
+    /// Whether the dcache ever held this dentry. One it never held -- a
+    /// walk's reference to a directory the cache refused (a filesystem
+    /// outside RCU walk, or a lookup raced by a mutation), or a detached
+    /// root -- is never unhashed, so `hashed == false` does not mean it
+    /// was dropped: it stays live for as long as it is referenced.
+    in_dcache: bool,
 }
 
 impl core::fmt::Debug for Dentry {
@@ -108,6 +114,7 @@ impl Dentry {
             },
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(hashed),
+            in_dcache: hashed,
         })
     }
 
@@ -121,14 +128,14 @@ impl Dentry {
 
     /// Sequence-validated read of this dentry's name (Linux `d_name`).
     ///
-    /// Returns `None` when the dentry is unhashed or its sequence moved
-    /// while the name was read; the caller retries instead of trusting a
-    /// possibly torn value.
+    /// Returns `None` when the dentry was dropped from the dcache or its
+    /// sequence moved while the name was read; the caller retries instead
+    /// of trusting a possibly torn value.
     pub fn name(&self) -> Option<String> {
-        let sequence = self.read_sequence()?;
+        let sequence = self.live_sequence()?;
         let guard = narf_rcu::pin();
         let name = self.name_under(&guard)?.to_string();
-        self.sequence_valid(sequence).then_some(name)
+        self.live_sequence_valid(sequence).then_some(name)
     }
 
     /// The current name under an RCU guard the caller holds. The borrow
@@ -161,13 +168,13 @@ impl Dentry {
 
     /// Sequence-validated read of this dentry's parent.
     ///
-    /// The outer `None` means the dentry is unhashed or its sequence moved
-    /// while the parent was read (retry); the inner `None` is a tree root,
-    /// which has no parent.
+    /// The outer `None` means the dentry was dropped from the dcache or its
+    /// sequence moved while the parent was read (retry); the inner `None`
+    /// is a tree root, which has no parent.
     pub fn parent(&self) -> Option<Option<Arc<Dentry>>> {
-        let sequence = self.read_sequence()?;
+        let sequence = self.live_sequence()?;
         let parent = self.parent.clone();
-        self.sequence_valid(sequence).then_some(parent)
+        self.live_sequence_valid(sequence).then_some(parent)
     }
 
     fn directory_ref(&self) -> Option<&dyn DirOps> {
@@ -208,6 +215,44 @@ impl Dentry {
         self.hashed.load(Ordering::Acquire) && self.sequence.load(Ordering::Acquire) == sequence
     }
 
+    /// Whether the dcache holds this dentry now, so a later walk of the
+    /// same name reaches this very object (Linux: the hashed dentry is
+    /// the one `d_lookup` returns). False for a dropped dentry and for one
+    /// the cache never held: a later walk reaches that name through a
+    /// fresh dentry, so identity with it has to be by path.
+    pub fn is_cached(&self) -> bool {
+        self.in_dcache && self.hashed.load(Ordering::Acquire)
+    }
+
+    /// Dropped from the dcache (rename, unlink, eviction): its name and
+    /// parent are no longer live.
+    pub fn is_dropped(&self) -> bool {
+        self.in_dcache && !self.hashed.load(Ordering::Acquire)
+    }
+
+    /// [`Self::read_sequence`] for a reader that names or climbs this
+    /// dentry (`d_path`, `..`) rather than trusting a cache lookup: `None`
+    /// only when the dentry was dropped. Linux's `d_path` renders any
+    /// dentry it is handed. A dentry the dcache never held cannot be
+    /// unhashed, so it is live; without this, every walk through a
+    /// directory the cache refused -- procfs, sysfs, an overlay, FUSE --
+    /// could neither render nor climb, and fell back to string paths.
+    fn live_sequence(&self) -> Option<u64> {
+        if self.in_dcache {
+            self.read_sequence()
+        } else {
+            Some(self.sequence.load(Ordering::Acquire))
+        }
+    }
+
+    fn live_sequence_valid(&self, sequence: u64) -> bool {
+        if self.in_dcache {
+            self.sequence_valid(sequence)
+        } else {
+            self.sequence.load(Ordering::Acquire) == sequence
+        }
+    }
+
     /// Equivalent to `d_drop`: stop new hash lookups and make readers that
     /// found this object through an older RCU bucket retry.
     fn unhash(&self) {
@@ -220,8 +265,8 @@ impl Dentry {
     /// Walks parent pointers from `from` up to `root`, prepending each
     /// component name; the result is absolute from `root` (`"/"` when
     /// `from == root`). Returns `None` when `from` is not under `root`
-    /// or when `from` (or any ancestor strictly below `root`) is
-    /// unhashed. A rename or unhash landing anywhere on the chain
+    /// or when `from` (or any ancestor strictly below `root`) was
+    /// dropped. A rename or unhash landing anywhere on the chain
     /// mid-render discards the sample and retries from scratch, so the
     /// result is never a torn mix of old and new names.
     ///
@@ -294,7 +339,7 @@ fn d_path_collect(from: &Dentry, root: &Dentry) -> DPathCollect {
         if core::ptr::eq(current, root) {
             break;
         }
-        let Some(sequence) = current.read_sequence() else {
+        let Some(sequence) = current.live_sequence() else {
             return DPathCollect::Dead;
         };
         let Some(name) = current.name() else {
@@ -330,11 +375,11 @@ fn d_path_validate(from: &Dentry, render: &DPathRender) -> bool {
     let Some(sequence) = render.from_sequence else {
         return true;
     };
-    from.sequence_valid(sequence)
+    from.live_sequence_valid(sequence)
         && render
             .chain
             .iter()
-            .all(|(dentry, sequence)| dentry.sequence_valid(*sequence))
+            .all(|(dentry, sequence)| dentry.live_sequence_valid(*sequence))
 }
 
 struct DentryBucket {
@@ -876,6 +921,7 @@ fn cache(
             target: merged,
             sequence: AtomicU64::new(1),
             hashed: AtomicBool::new(true),
+            in_dcache: true,
         });
 
         let evicting = existing.is_none() && entries.len() == DENTRY_BUCKET_WAYS;
@@ -1072,6 +1118,7 @@ pub(crate) fn reference_directory(
         },
         sequence: AtomicU64::new(1),
         hashed: AtomicBool::new(false),
+        in_dcache: false,
     })
 }
 
@@ -1626,17 +1673,52 @@ mod tests {
 
     fn smoke_dpath_unhashed_from_returns_none() -> TestResult {
         verdict((|| {
-            let (dir, root, _a, _c) = dpath_tree("dpath-unhashed-from")?;
-            // A reference dentry is never published to the hash: its
-            // sequence reads as dead, so there is no name to render.
-            let ghost = reference_directory(&root, "ghost", Arc::clone(&dir));
-            if Dentry::d_path(&ghost, &root).is_some() {
-                return Err("d_path rendered a path for an unhashed dentry");
+            let (_dir, root, _a, c) = dpath_tree("dpath-unhashed-from")?;
+            // Dropping a cached dentry (rename/unlink) kills it: there is
+            // no live name to render.
+            c.unhash();
+            if Dentry::d_path(&c, &root).is_some() {
+                return Err("d_path rendered a path for a dropped dentry");
+            }
+            if c.parent().is_some() {
+                return Err("a dropped dentry still reported a parent");
             }
             Ok(())
         })())
     }
     kernel_test_in!("filesystem/dcache", smoke_dpath_unhashed_from_returns_none);
+
+    fn smoke_dpath_renders_dentry_the_cache_never_held() -> TestResult {
+        verdict((|| {
+            let (dir, root, a, _c) = dpath_tree("dpath-reference")?;
+            // A walk through a directory the cache refuses (procfs, an
+            // overlay, FUSE: no RCU walk) holds reference dentries that
+            // were never hashed. They were never dropped either, so they
+            // render and climb like any live dentry (Linux `d_path`);
+            // otherwise every such walk lost its result.
+            let ghost = reference_directory(&a, "ghost", Arc::clone(&dir));
+            let inner = reference_directory(&ghost, "inner", Arc::clone(&dir));
+            if Dentry::d_path(&inner, &root).as_deref() != Some("/a/ghost/inner") {
+                return Err("d_path did not render a chain of reference dentries");
+            }
+            let Some(Some(parent)) = inner.parent() else {
+                return Err("a reference dentry did not report its parent");
+            };
+            if !Arc::ptr_eq(&parent, &ghost) || ghost.name().as_deref() != Some("ghost") {
+                return Err("a reference dentry's parent or name was wrong");
+            }
+            // A reference dentry below a dropped ancestor is still dead.
+            a.unhash();
+            if Dentry::d_path(&inner, &root).is_some() {
+                return Err("d_path rendered a reference dentry across a dropped ancestor");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!(
+        "filesystem/dcache",
+        smoke_dpath_renders_dentry_the_cache_never_held
+    );
 
     fn smoke_dpath_unhashed_ancestor_returns_none() -> TestResult {
         verdict((|| {

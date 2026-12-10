@@ -784,16 +784,26 @@ fn render_pinned(walk: &narf_filesystem::PinnedWalk) -> Option<alloc::string::St
         Some(narf_filesystem::PinnedTarget::Leaf { name })
         | Some(narf_filesystem::PinnedTarget::MagicLink { name })
         | Some(narf_filesystem::PinnedTarget::ExeLink { name }) => {
-            host.push('/');
-            host.push_str(name);
+            push_host_component(&mut host, name);
         }
         Some(narf_filesystem::PinnedTarget::Directory) | None => {}
     }
     for comp in &walk.remaining {
-        host.push('/');
-        host.push_str(comp);
+        push_host_component(&mut host, comp);
     }
     Some(host)
+}
+
+/// Append one component to a rendered host path. The root renders as
+/// `"/"`, so a plain `push('/')` spelled a name under it `//name` — and
+/// the string resolvers downstream match mounts by prefix, so `//p/x`
+/// missed the mount at `/p` and every create, unlink and rename under a
+/// mount with no mountpoint directory in `/` failed ENOENT.
+fn push_host_component(host: &mut alloc::string::String, component: &str) {
+    if !host.ends_with('/') {
+        host.push('/');
+    }
+    host.push_str(component);
 }
 
 /// Render a directory dentry to its host-absolute path: the mount's
@@ -838,7 +848,7 @@ fn pinned_scope_from(
     narf_filesystem::PinnedScope {
         no_symlinks: sc.no_symlinks,
         no_xdev: sc.no_xdev,
-        xdev_mount: sc.root_pin.as_ref().map(|pin| pin.mount_id),
+        xdev_mount: sc.xdev_mount,
         no_magiclinks: sc.no_magiclinks,
         stop_at_exe,
     }
@@ -909,18 +919,43 @@ fn run_pinned_walk(
     })
 }
 
-/// Walk a host-absolute path from the global root pin: the entry point
-/// for paths that are already in host coordinates (fd paths, the
-/// symlink expander's input, a magic-link jump target).
+/// Walk a host-absolute path: the entry point for paths that are already
+/// in host coordinates (fd paths, the symlink expander's input, a
+/// magic-link jump target).
+///
+/// The walk is BOUNDED by the task's root pin, which is Linux's
+/// `nd->root`: an absolute symlink target restarts there (`nd_jump_root`)
+/// and `..` stops there (`follow_dotdot`). Bounding it at the global root
+/// let a link a chrooted task follows — `/link -> /etc/shadow`, or
+/// `../file` at the process root — resolve against the host root,
+/// outside the chroot.
+///
+/// A path under the task's root STARTS at that root, spelled as the task
+/// sees it: Linux walks an absolute name from `nd->root` (`path_init`),
+/// never down from the global root through the chroot's own mountpoint.
+/// Only a path outside the root — a descriptor opened before the chroot —
+/// starts at the global root.
 fn resolve_host_pinned(
     task: u64,
     host_path: &str,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
 ) -> Option<PinnedResolved> {
-    let root = initial_fs_path(task)?;
+    let root = root_pin(task);
+    if let Some(root) = &root {
+        // The root pin and the root string are written together
+        // (`set_fs_root`), so the string strip names a path under the pin.
+        if root_dir_prefix(task).is_some() {
+            if let Some(visible) = visible_path_of(task, host_path) {
+                let rel = visible.trim_start_matches('/');
+                return run_pinned_walk(root.clone(), root.clone(), rel, follow_final, scope);
+            }
+        }
+    }
+    let start = initial_fs_path(task)?;
+    let bound = root.unwrap_or_else(|| start.clone());
     let rel = host_path.trim_start_matches('/');
-    run_pinned_walk(root.clone(), root, rel, follow_final, scope)
+    run_pinned_walk(start, bound, rel, follow_final, scope)
 }
 
 /// The jump half of a proc-fd magic link the pinned walk stopped at:
@@ -949,8 +984,7 @@ fn jump_magic_link(
         _ => return None,
     };
     let mut host_link = render_dentry_dir(dir, mount)?;
-    host_link.push('/');
-    host_link.push_str(name);
+    push_host_component(&mut host_link, name);
     let visible = visible_path_of(task, &host_link)?;
     let target_path = match proc_fd_landing(task, visible) {
         Some(ProcFdLanding::Path(path)) => path,
@@ -959,8 +993,7 @@ fn jump_magic_link(
     };
     let mut jumped = target_path;
     for comp in remaining {
-        jumped.push('/');
-        jumped.push_str(comp);
+        push_host_component(&mut jumped, comp);
     }
     resolve_host_pinned_depth(task, &jumped, follow_final, scope, depth)
 }
@@ -1080,11 +1113,21 @@ fn resolve_from_pin_dentry_depth(
 /// — so the downstream VFS calls are unchanged; what changes is where
 /// the walk starts (the pin, not the cwd string) and how `..`, mounts
 /// and symlinks are decided (by dentry, not by spelling).
+///
+/// The final component is never followed, as the string funnel never
+/// followed it: the syscall decides, the way Linux passes
+/// `LOOKUP_FOLLOW` per call (`readlinkat` and `unlinkat` never set it,
+/// `fstatat` drops it for `AT_SYMLINK_NOFOLLOW`, `openat` for
+/// `O_NOFOLLOW`). The callers expand a final link themselves when they
+/// should (`resolve_vfs_symlink_path(path, follow)`,
+/// `stat_ino_path_dir_aware_ext(path, follow)`); following here made
+/// `readlink` see the target, `lstat` stat it, and `unlink` / `rename`
+/// act on it instead of on the link.
 pub(crate) fn resolve_from_pin(task: u64, path: &str) -> alloc::string::String {
     if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
         return normalize_abs(host);
     }
-    match resolve_from_pin_dentry(task, path, true) {
+    match resolve_from_pin_dentry(task, path, false) {
         Some(resolved) => resolved.host_path,
         // No pins yet (boot/harness before `cwd_init`, or a detached
         // mount): the string funnel is the only answer.
@@ -1093,16 +1136,23 @@ pub(crate) fn resolve_from_pin(task: u64, path: &str) -> alloc::string::String {
 }
 
 /// The user-view half of [`resolve_from_pin`]: the resolved path as the
-/// caller sees it, for the diagnostic string mirrors `sys_chdir` /
-/// `sys_fchdir` keep until L6 (the pins are authoritative; the strings
-/// are not consulted for resolution any more).
+/// caller sees it, final component unfollowed (see there). A caller
+/// that needs the followed directory — the cwd mirror `sys_chdir` keeps
+/// for `getcwd` — renders it from its own following walk with
+/// [`user_view_of_host`].
 pub(crate) fn resolve_from_pin_user(task: u64, path: &str) -> alloc::string::String {
-    match resolve_from_pin_dentry(task, path, true) {
-        Some(resolved) => visible_path_of(task, &resolved.host_path)
-            .map(alloc::string::String::from)
-            .unwrap_or(resolved.host_path),
+    match resolve_from_pin_dentry(task, path, false) {
+        Some(resolved) => user_view_of_host(task, resolved.host_path),
         None => resolve_cwd_path_user(task, path),
     }
+}
+
+/// A host-absolute path as `task` sees it: re-rooted under its chroot,
+/// or the host spelling when the path lies outside that root.
+pub(crate) fn user_view_of_host(task: u64, host: alloc::string::String) -> alloc::string::String {
+    visible_path_of(task, &host)
+        .map(alloc::string::String::from)
+        .unwrap_or(host)
 }
 
 /// The number of symlink expansions (`SYMLOOP_MAX`) a single
@@ -1171,6 +1221,11 @@ pub(crate) struct ResolveScope {
     /// open time — in which case the string [`Self::root`] checks apply
     /// instead. Refs #3177.
     pub root_pin: Option<FsPath>,
+    /// The mount `no_xdev` is measured from: the dirfd's (or the working
+    /// directory's), where `path_init` starts a relative walk. `None` for an
+    /// absolute walk, which starts at the root (`nd_jump_root`), the walk's
+    /// own start mount.
+    pub xdev_mount: Option<u64>,
 }
 
 impl ResolveScope {

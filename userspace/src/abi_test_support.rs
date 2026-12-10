@@ -865,8 +865,24 @@ pub fn call_getpgrp() -> Option<i64> {
     }
 }
 
+/// Wait for deferred superblock shutdowns ([`narf_filesystem::flush_deactivations`])
+/// the way the kernel-test runner has to: with executor rounds between
+/// polls ([`narf_filesystem::__test_drive`]). `wait_sync` with a test's
+/// user task current spins without them, and hung whenever the shutdown
+/// worker sat on this CPU, which depended on what earlier tests left for
+/// the executor. Gives up after 30 s so the caller's own checks report a
+/// shutdown that never settles, instead of the whole run hanging.
+pub fn flush_deactivations_for_test() {
+    let _ = narf_filesystem::__test_flush_deactivations();
+}
+
 /// Mount a fresh MemFs (named `fs_name`) at `mount` with `seeds`, run
-/// `body`, unmount + teardown. `fs_name` / `mount` are `'static` because
+/// `body`, unmount + teardown. The mountpoint directory is created first,
+/// as `mount(2)` needs: a mount grafted where no directory exists has no
+/// mountpoint, and the dentry path walk (chroot, chdir, `..`, symlink
+/// expansion) never reaches it. Directories made for it are removed after
+/// the unmount, so no later test finds them. `fs_name` / `mount` are
+/// `'static` because
 /// `MemFs::with_seeds` takes a `&'static str` name. `body` returns
 /// `Ok(())` to pass or `Err(msg)` to fail.
 pub fn with_memfs(
@@ -878,15 +894,18 @@ pub fn with_memfs(
     setup();
     let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
     let fs = MemFs::with_seeds(fs_name, seeds);
+    let made = narf_filesystem::__test_ensure_mount_target_tracked(mount);
     let handle = match registry().mount(&auth, mount, fs) {
         Ok(h) => h,
         Err(_) => {
+            narf_filesystem::__test_remove_mount_target(&made);
             teardown();
             return TestResult::Fail("memfs mount failed");
         }
     };
     let outcome = crate::handlers::with_kernel_buffers(body);
     let _ = registry().unmount(&handle, mount);
+    narf_filesystem::__test_remove_mount_target(&made);
     teardown();
     match outcome {
         Ok(()) => TestResult::Pass,
@@ -911,15 +930,18 @@ pub fn with_tmpfs(
             return TestResult::Fail("tmpfs construction failed");
         }
     };
+    let made = narf_filesystem::__test_ensure_mount_target_tracked(mount);
     let handle = match registry().mount(&auth, mount, fs) {
         Ok(h) => h,
         Err(_) => {
+            narf_filesystem::__test_remove_mount_target(&made);
             teardown();
             return TestResult::Fail("tmpfs mount failed");
         }
     };
     let outcome = crate::handlers::with_kernel_buffers(body);
     let _ = registry().unmount(&handle, mount);
+    narf_filesystem::__test_remove_mount_target(&made);
     teardown();
     match outcome {
         Ok(()) => TestResult::Pass,

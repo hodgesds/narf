@@ -3972,6 +3972,43 @@ fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_syncfs_enosys_is_cached);
 
+/// A FUSE superblock's shutdown does not wait on its daemon. Linux's
+/// `fuse_kill_sb_anon` aborts the connection (`fuse_sb_destroy`) before
+/// `kill_anon_super` syncs, so the sync's FUSE_SYNCFS fails at once. Nobody
+/// serves this connection, as with a daemon that has stopped answering: the
+/// shutdown waited for a reply forever and held the deferred worker, with
+/// every superblock queued behind it.
+fn smoke_fs_fuse_shutdown_does_not_wait_on_the_daemon() -> TestResult {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+
+    let auth = crate::bootstrap_mount_authority();
+    let conn = Arc::new(FuseConnection::new());
+    let fs: Arc<dyn FsInstance> = Arc::new(FuseFs::new("fuse", Arc::clone(&conn)));
+    let path = "/__narf_fuse_shutdown";
+    let Ok(handle) = crate::registry().mount_arc(&auth, path, Arc::clone(&fs)) else {
+        return TestResult::Fail("mounting the FUSE superblock failed");
+    };
+    // An open file holds the superblock past the unmount; dropping it
+    // queues the shutdown for the deferred worker (`delayed_mntput`).
+    let pin = crate::super_active::activate(&fs, None);
+    let _ = crate::registry().unmount(&handle, path);
+    drop(fs);
+    drop(pin);
+    if !crate::__test_flush_deactivations() {
+        return TestResult::Fail("the FUSE superblock's shutdown waited on its daemon");
+    }
+    if conn.is_connected() {
+        return TestResult::Fail("the last FUSE superblock's shutdown left its connection up");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_fs_fuse_shutdown_does_not_wait_on_the_daemon
+);
+
 /// A daemon's `-errno` reply becomes the `FsError` the syscall layer turns
 /// back into that same errno: Linux FUSE hands `out.h.error` to the caller
 /// unchanged (`fuse_simple_request`). E2BIG (7) once fell into the
@@ -7765,6 +7802,204 @@ fn smoke_mount_snapshot_preserves_mountpoint_and_parent() -> TestResult {
 kernel_test_in!(
     "filesystem",
     smoke_mount_snapshot_preserves_mountpoint_and_parent
+);
+
+/// A namespace with a MemFs root holding the file `marker` and the
+/// directory `dir`: `(namespace, root mount)`. Mounts made on it after
+/// `dir` exists record `dir`'s dentry as their mountpoint, as `mount(2)`
+/// does for an existing target.
+fn pinned_walk_ns(
+    name: &'static str,
+) -> Option<(alloc::sync::Arc<crate::MountNamespace>, crate::MountLink)> {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    let ns = MountNamespace::from_mounts(&[], None);
+    let auth = bootstrap_mount_authority();
+    let root_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds(name, &[("marker", b"")]));
+    poll_once_resolve(root_fs.root().mkdir("dir"))?.ok()?;
+    ns.mount_arc(&auth, "/", root_fs).ok()?;
+    let root = ns.mount_by_id(ns.mount_id_at("/")?)?;
+    Some((ns, root))
+}
+
+/// Walk `path` from `start` in `ns`, bounded at `root`.
+fn pinned_walk(
+    ns: &crate::MountNamespace,
+    start: &crate::MountLink,
+    start_dentry: alloc::sync::Arc<crate::Dentry>,
+    root: &crate::MountLink,
+    path: &str,
+) -> Option<crate::PinnedWalk> {
+    pinned_walk_scoped(
+        ns,
+        start,
+        start_dentry,
+        root,
+        path,
+        crate::PinnedScope::default(),
+    )
+}
+
+/// [`pinned_walk`] under `scope`.
+fn pinned_walk_scoped(
+    ns: &crate::MountNamespace,
+    start: &crate::MountLink,
+    start_dentry: alloc::sync::Arc<crate::Dentry>,
+    root: &crate::MountLink,
+    path: &str,
+    scope: crate::PinnedScope,
+) -> Option<crate::PinnedWalk> {
+    let start = crate::PinnedStart {
+        dentry: start_dentry,
+        mount: start.clone(),
+    };
+    let pinned_root = crate::PinnedStart {
+        dentry: root.root.clone(),
+        mount: root.clone(),
+    };
+    poll_once_resolve(crate::resolve_pinned_async(
+        start,
+        pinned_root,
+        path,
+        true,
+        scope,
+        ns,
+    ))?
+    .ok()
+}
+
+fn smoke_pinned_walk_follows_down_to_the_topmost_overmount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("overmount-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let lower: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("overmount-lower", &[]));
+    let upper: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("overmount-upper", &[("upper", b"")]));
+    if ns.mount_arc(&auth, "/dir", lower).is_err() || ns.mount_arc(&auth, "/dir", upper).is_err() {
+        return TestResult::Fail("mounting the lower and upper filesystems failed");
+    }
+    let Some(upper_id) = ns.mount_id_at("/dir") else {
+        return TestResult::Fail("no mount at /dir");
+    };
+    // Linux `follow_managed` repeats follow-down while the dentry it
+    // reached is mounted on: the walk ends in the topmost mount. The
+    // upper mount is grafted on the lower mount's root, so one hop
+    // stopped in the lower one, where `upper` does not exist.
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "dir/upper") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != upper_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+    {
+        return TestResult::Fail("the walk did not reach the topmost mount at /dir");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_follows_down_to_the_topmost_overmount
+);
+
+fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> TestResult {
+    use crate::{bootstrap_mount_authority, Dentry, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("dotdot-up-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("dotdot-up-sub", &[]));
+    if ns.mount_arc(&auth, "/dir", sub).is_err() {
+        return TestResult::Fail("mounting at /dir failed");
+    }
+    let Some(sub) = ns.mount_id_at("/dir").and_then(|id| ns.mount_by_id(id)) else {
+        return TestResult::Fail("no mount at /dir");
+    };
+    // A walk that STARTS on the mount's root (a cwd there) has no chain
+    // to pop: `..` follows up onto the dentry the mount is attached at —
+    // its own `mnt_mountpoint`, in the covering mount — and climbs from
+    // there (Linux `follow_dotdot`). The covering mount's mountpoint
+    // (none, for the root mount) is not where `..` goes.
+    let Some(walk) = pinned_walk(&ns, &sub, sub.root.clone(), &root, "../marker") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != root.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
+    {
+        return TestResult::Fail("`..` from the mount root did not land beside its mountpoint");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint
+);
+
+/// `RESOLVE_NO_XDEV` against a dirfd on a nested mount. Linux starts the
+/// walk at the dirfd (`path_init`) and refuses any crossing after it; the
+/// pinned walk descends the dirfd's own path from the root first, crossing
+/// `/dir` and `/dir/inner` on the way. Those crossings are the dirfd's
+/// path, not the caller's: measuring every crossing against the dirfd's
+/// mount refused the first of them. Past the dirfd's mount, a crossing is
+/// still refused.
+fn smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedScope, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("noxdev-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let outer: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-outer", &[]));
+    let inner: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-inner", &[("f", b"")]));
+    let below: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-below", &[("g", b"")]));
+    if poll_once_resolve(outer.root().mkdir("inner")).is_none()
+        || poll_once_resolve(inner.root().mkdir("sub")).is_none()
+    {
+        return TestResult::Fail("making the mountpoints failed");
+    }
+    if ns.mount_arc(&auth, "/dir", outer).is_err()
+        || ns.mount_arc(&auth, "/dir/inner", inner).is_err()
+        || ns.mount_arc(&auth, "/dir/inner/sub", below).is_err()
+    {
+        return TestResult::Fail("mounting the nested filesystems failed");
+    }
+    let Some(inner_id) = ns.mount_id_at("/dir/inner") else {
+        return TestResult::Fail("no mount at /dir/inner");
+    };
+    let scope = PinnedScope {
+        no_xdev: true,
+        xdev_mount: Some(inner_id),
+        ..PinnedScope::default()
+    };
+    let on_dirfd_mount =
+        pinned_walk_scoped(&ns, &root, root.root.clone(), &root, "dir/inner/f", scope);
+    match on_dirfd_mount {
+        Some(walk)
+            if walk.error.is_none()
+                && walk.mount.id == inner_id
+                && matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "f") => {}
+        _ => return TestResult::Fail("NO_XDEV refused a path on the dirfd's own mount"),
+    }
+    let past_it = pinned_walk_scoped(
+        &ns,
+        &root,
+        root.root.clone(),
+        &root,
+        "dir/inner/sub/g",
+        scope,
+    );
+    match past_it {
+        Some(walk) if matches!(walk.error, Some(FsError::CrossDevice)) => {}
+        _ => return TestResult::Fail("NO_XDEV let the walk leave the dirfd's mount"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount
 );
 
 fn smoke_mount_at_dentry_lookup() -> TestResult {
