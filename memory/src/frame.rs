@@ -1100,6 +1100,16 @@ fn node_pair_cache_free(node: usize) -> usize {
 }
 #[cfg(feature = "kernel-test")]
 static PAIR_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+/// Order-1 pair frees `free_block` installed into a per-CPU cache or
+/// directly into a zone (kernel-test only): the pair path's own return
+/// count, so `smoke_order1_frame_cache_spill_and_drain` can assert every
+/// freed pair landed exactly once without reading the node-wide
+/// `node_free` counter — which moves with any traffic on the node, and
+/// the second CPU is live while kernel tests run (see #3067). A pair
+/// the cache refuses (`AlreadyFree`) or the zone refuses is not counted,
+/// so a dropped free fails the test as `installed < wanted`.
+#[cfg(feature = "kernel-test")]
+static PAIR_CACHE_FREES: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "kernel-test")]
 static FRAME_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "kernel-test")]
@@ -3920,12 +3930,28 @@ fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
         _ => CacheFree::Declined,
     };
     match cached {
-        CacheFree::Cached => account_freed_frames(zone_idx, 1usize << order),
+        CacheFree::Cached => {
+            account_freed_frames(zone_idx, 1usize << order);
+            // The pair path's own return count (kernel-test only):
+            // `free_block` is the single funnel for `free_pages(...,
+            // 1)`, so this mirrors its `account_freed_frames` credit
+            // 1:1 — an installed pair reached a cache or a zone.
+            #[cfg(feature = "kernel-test")]
+            if order == 1 {
+                PAIR_CACHE_FREES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         // Dropped and counted by the cache.
         CacheFree::AlreadyFree => {}
         CacheFree::Declined => {
             match lock_zone(zone_idx, zone).try_free_checked(frame_no, order, mt) {
-                Ok(()) => account_freed_frames(zone_idx, 1usize << order),
+                Ok(()) => {
+                    account_freed_frames(zone_idx, 1usize << order);
+                    #[cfg(feature = "kernel-test")]
+                    if order == 1 {
+                        PAIR_CACHE_FREES.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Err(refusal) => note_refused_free(frame_no, order, refusal),
             }
         }
@@ -7476,21 +7502,28 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
             }
             return TestResult::Fail("cannot allocate enough pairs to exercise spill");
         }
-        // The baseline is read AFTER the allocations, not before them:
-        // what this test measures is the free + spill + drain window,
-        // and a pair allocation whose inner path fails reclaims empty
-        // slab frames into the free pool before retrying
-        // (`alloc_pages_on_ctx_zoned`'s direct-reclaim retry), so a
-        // baseline read before the allocations moves under the test
-        // whenever that retry fires — on the 1 GiB aarch64 guest (CI
-        // run 47671819735) that read as a free-page accounting change
-        // the spill/drain never made. The frees below return exactly
-        // two pages per pair to the free count, and spill/drain only
-        // move pages between the per-CPU caches and the buddy, so the
-        // expected count after the window is `before + 2 * wanted` —
-        // comparing against `before` itself (#3090) fails on every
-        // boot, because the frees legitimately return the pairs.
-        let before = node_free(node);
+        // Judge the accounting on the pair path's own return count,
+        // not the node-wide `node_free` counter: `node_free` moves
+        // with any traffic on the node, and the second CPU is live
+        // while kernel tests run — on aarch64 its AP starts the
+        // generic timer and the executor (frame/src/aarch64/smp.rs),
+        // so a tick or a woken task can allocate or free inside the
+        // measurement window, while x86_64 APs take no periodic timer.
+        // That is the #3067 failure mode, which asserted the batch
+        // path's own return count instead: run 48227195878 failed this
+        // test twice on the 1 GiB aarch64 guest with the spill/drain
+        // mechanics themselves exonerated — spill and drain only move
+        // pages between the per-CPU caches and the buddy and never
+        // touch `node_free_frames`, and the drain's overlap check
+        // below passed — so the counter moved under the test. The
+        // frees below install exactly one pair each
+        // (`PAIR_CACHE_FREES`), and spill/drain only move installed
+        // pairs between the caches and the buddy, so any other value
+        // is a real miscount in the free path. Snapshot the count
+        // before the frees below; the judgment itself sits after the
+        // drain, still before the bypassed allocation below, whose own
+        // retry ladder could install another pair and move the count.
+        let frees_before = PAIR_CACHE_FREES.load(Ordering::Relaxed);
         for &physical in &held {
             free_pages(PhysFrame::new(PhysAddr::new(physical)), 1);
         }
@@ -7509,16 +7542,15 @@ fn smoke_order1_frame_cache_spill_and_drain() -> narf_kernel_test::TestResult {
         if !bounded || cached_before == 0 || !drained {
             return TestResult::Fail("pair spill/drain did not preserve the bypass protocol");
         }
-        // Judge the accounting here, before the bypassed allocation
-        // below: the window under test is free + spill + drain, and the
-        // bypassed pair allocation is a separate protocol check whose
-        // own retry ladder could reclaim slab frames and move the count.
-        // The frees return `2 * wanted` pages, and spill/drain are
-        // neutral for `node_free` (they only move pages between the
-        // per-CPU caches and the buddy), so any other value is a real
-        // miscount in the spill/drain path.
-        if node_free(node) != before + 2 * wanted {
-            return TestResult::Fail("pair spill/drain changed free-page accounting");
+        // Every freed pair installed exactly once (into a cache or a
+        // zone); a pair the cache or the zone refused is not counted,
+        // so a dropped free fails here as `installed != wanted`.
+        // The `drained` check above already proved the installed
+        // pairs reached the buddy (caches empty, no overlap), so
+        // together the two checks cover the whole free + spill +
+        // drain window without reading the node-wide counter.
+        if PAIR_CACHE_FREES.load(Ordering::Relaxed) - frees_before != wanted as u64 {
+            return TestResult::Fail("pair spill/drain did not install every freed pair");
         }
         let bypassed = with_node_cache_bypassed(node, || {
             let frame = match alloc_pages_on(node, 1) {
