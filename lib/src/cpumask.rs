@@ -511,7 +511,7 @@ impl Extend<usize> for CpuMask {
     }
 }
 
-impl<'a> IntoIterator for &'a CpuMask {
+impl IntoIterator for &CpuMask {
     type Item = usize;
     type IntoIter = CpuMaskIter;
     fn into_iter(self) -> CpuMaskIter {

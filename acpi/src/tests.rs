@@ -251,7 +251,9 @@ fn smoke_acpi_dmar_scopes_decode() -> TestResult {
         return TestResult::Fail("X2APIC_OPT_OUT flag not surfaced");
     }
     let got = crate::dmar_scopes();
-    let want: [(u8, u8, u8, u8, &[(u8, u8)]); 4] = [
+    // (DRHD index, scope type, enumeration ID, start bus, path)
+    type Scope = (u8, u8, u8, u8, &'static [(u8, u8)]);
+    let want: [Scope; 4] = [
         (0, crate::DMAR_SCOPE_ENDPOINT, 0, 0, &[(2, 0)]),
         (1, crate::DMAR_SCOPE_IOAPIC, 8, 0xF0, &[(0x1F, 0)]),
         (1, crate::DMAR_SCOPE_HPET, 0, 0, &[(0x1F, 7)]),

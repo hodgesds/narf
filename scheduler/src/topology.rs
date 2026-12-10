@@ -486,10 +486,7 @@ impl SchedTopology {
     /// `cpu` itself, is idle.
     #[inline]
     pub fn is_core_idle(&self, cpu: usize, sibling_idle: &dyn Fn(usize) -> bool) -> bool {
-        self.smt_mask(cpu)
-            .without(cpu)
-            .iter()
-            .all(|sibling| sibling_idle(sibling))
+        self.smt_mask(cpu).without(cpu).iter().all(sibling_idle)
     }
 
     /// Linux `__update_idle_core(rq)`: `cpu` is going idle. If every sibling

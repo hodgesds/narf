@@ -118,22 +118,21 @@ impl AmdVi {
         let unit = self.unit_of(devid).ok_or(IrqAllocError::NoUnit)?;
         let alias = self.alias_of(devid);
         let mut tables = self.irq_tables.lock();
-        if !tables.contains_key(&alias) {
-            let order = if self.ir.entry_size() * IRQ_TABLE_ENTRIES as usize > 4096 {
-                1
-            } else {
-                0
-            };
-            let block = Block::new(order).map_err(|_| IrqAllocError::Hardware)?;
-            tables.insert(
-                alias,
-                IrqTable {
+        let t = match tables.entry(alias) {
+            alloc::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            alloc::collections::btree_map::Entry::Vacant(v) => {
+                let order = if self.ir.entry_size() * IRQ_TABLE_ENTRIES as usize > 4096 {
+                    1
+                } else {
+                    0
+                };
+                let block = Block::new(order).map_err(|_| IrqAllocError::Hardware)?;
+                v.insert(IrqTable {
                     block,
                     used: [0; (IRQ_TABLE_ENTRIES / 64) as usize],
-                },
-            );
-        }
-        let t = tables.get_mut(&alias).ok_or(IrqAllocError::Hardware)?;
+                })
+            }
+        };
         // Hook the table into every requester that uses it (a no-op
         // rewrite when already there).
         let (ids, n) = self.irq_requesters(devid);

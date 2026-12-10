@@ -349,7 +349,7 @@ fn vtd_enable_sequence_against_model() -> TestResult {
         return TestResult::Fail("IRTA: table | EIME | 64K entries");
     }
     let log = model.log();
-    let pos = |f: &dyn Fn(&Ev) -> bool| log.iter().position(|e| f(e));
+    let pos = |f: &dyn Fn(&Ev) -> bool| log.iter().position(f);
     let ire_off = pos(&|e| matches!(e, Ev::Gcmd(v) if v & DMA_GCMD_IRE == 0));
     let irta = pos(&|e| matches!(e, Ev::Irta(_)));
     let sirtp = pos(&|e| matches!(e, Ev::Gcmd(v) if v & DMA_GCMD_SIRTP != 0));
