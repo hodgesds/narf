@@ -4630,6 +4630,12 @@ mod tests {
                 unsafe {
                     narf_scheduler::stackful::set_current_user_context(core::ptr::null_mut())
                 };
+                // The park's resume re-installed the legacy per-CPU
+                // `CURRENT` cell for this task (`handlers::park`). Own-stack
+                // is switched back off below and the task released on drop,
+                // after which `current_user_task` reads that cell: a later
+                // test's syscall then followed it into the freed context.
+                crate::user_task::clear_current();
             });
             crate::handlers::install_task_id_lookup(|| narf_scheduler::current_task_id().raw());
             PARK_TID.store(0, Ordering::Release);
