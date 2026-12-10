@@ -3089,8 +3089,23 @@ fn fake_bt_pending_sco(dev: u16) -> bool {
         .any(|(d, _)| *d == dev)
 }
 
-/// Reset the fake and install it as the bridge + HCI providers.
-fn install_fake_bt_bridge() {
+/// The Bluetooth providers [`install_fake_bt_bridge`] replaced, put back
+/// when the test ends. Without it the fake's one controller outlived the
+/// test, and an `AF_BLUETOOTH` test linked after it counted a controller
+/// where QEMU has none.
+#[must_use]
+struct FakeBtBridge(narf_filesystem::bluetooth::ProviderSnapshot);
+
+impl Drop for FakeBtBridge {
+    fn drop(&mut self) {
+        narf_filesystem::bluetooth::__test_restore_providers(self.0);
+    }
+}
+
+/// Reset the fake and install it as the bridge + HCI providers until the
+/// returned guard drops.
+fn install_fake_bt_bridge() -> FakeBtBridge {
+    let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
     *FAKE_BT.lock() = FakeBt::new();
     narf_filesystem::bluetooth::install_hci_ioctl_handlers(
         fake_bt_hci_dev_count,
@@ -3131,6 +3146,7 @@ fn install_fake_bt_bridge() {
         fake_bt_take_pending_sco,
         fake_bt_pending_sco,
     );
+    FakeBtBridge(saved)
 }
 
 /// Script one outbound-connect outcome for the next matching
@@ -3229,7 +3245,7 @@ fn bt_sco_addr(bdaddr: [u8; 6]) -> crate::socket::SockAddr {
 /// peer open) → getpeername → recv a staged SDU → send → shutdown
 /// disconnects. The send/recv cross the broker into the fake.
 fn smoke_bt_l2cap_listen_accept_send_recv() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let server =
         crate::socket::SocketFile::new(crate::socket::AF_BLUETOOTH, crate::socket::SOCK_STREAM);
     let addr = bt_l2cap_addr(0x0080, [0; 6], 1);
@@ -3324,7 +3340,7 @@ kernel_test_in!("userspace", smoke_bt_l2cap_listen_accept_send_recv);
 /// answers), unroutable bdaddr, service PSM, and a second
 /// listener on the same PSM.
 fn smoke_bt_l2cap_listen_errors() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let s = crate::socket::SocketFile::new(crate::socket::AF_BLUETOOTH, crate::socket::SOCK_STREAM);
     if !matches!(
         s.dispatch_op(crate::socket::SocketOp::Listen { backlog: 8 }),
@@ -3437,7 +3453,7 @@ kernel_test_in!("userspace", smoke_bt_l2cap_listen_errors);
 /// send → shutdown closes the DLC. Dropping the listener frees
 /// the channel for a fresh listener.
 fn smoke_bt_rfcomm_listen_accept_send_recv() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let server = crate::socket::SocketFile::with_protocol(
         crate::socket::AF_BLUETOOTH,
         crate::socket::SOCK_STREAM,
@@ -3569,7 +3585,7 @@ kernel_test_in!("userspace", smoke_bt_rfcomm_listen_accept_send_recv);
 /// Drop teardown: dropping an accepted L2CAP socket disconnects
 /// its channel, and dropping the listener unregisters its PSM.
 fn smoke_bt_l2cap_drop_teardown() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     {
         let server =
             crate::socket::SocketFile::new(crate::socket::AF_BLUETOOTH, crate::socket::SOCK_STREAM);
@@ -3619,7 +3635,7 @@ kernel_test_in!("userspace", smoke_bt_l2cap_drop_teardown);
 /// flips when the peer answers, the retry completes into the
 /// channel, and send/recv/getpeername/shutdown work on it.
 fn smoke_bt_l2cap_connect_pending_then_open() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let s = crate::socket::SocketFile::new(crate::socket::AF_BLUETOOTH, crate::socket::SOCK_STREAM);
     let peer6 = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
     let mut peer = [0u8; 7];
@@ -3716,7 +3732,7 @@ kernel_test_in!("userspace", smoke_bt_l2cap_connect_pending_then_open);
 /// #1532: RFCOMM connect — first call EINPROGRESS, the retry
 /// completes into the DLC, and send/recv/shutdown work on it.
 fn smoke_bt_rfcomm_connect_open() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let s = crate::socket::SocketFile::with_protocol(
         crate::socket::AF_BLUETOOTH,
         crate::socket::SOCK_STREAM,
@@ -3802,7 +3818,7 @@ kernel_test_in!("userspace", smoke_bt_rfcomm_connect_open);
 /// ENETUNREACH, and a failed open leaves no pending state behind
 /// (a fresh connect starts cleanly).
 fn smoke_bt_connect_refused_failed() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let s = crate::socket::SocketFile::new(crate::socket::AF_BLUETOOTH, crate::socket::SOCK_STREAM);
     let peer6 = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
     let mut peer = [0u8; 7];
@@ -3878,7 +3894,7 @@ kernel_test_in!("userspace", smoke_bt_connect_refused_failed);
 /// (#814); its error paths are covered by
 /// smoke_bt_sco_connect_errors below.
 fn smoke_bt_connect_errors() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let s = crate::socket::SocketFile::new(crate::socket::AF_BLUETOOTH, crate::socket::SOCK_STREAM);
     // PSM 0 is not a connectable PSM.
     let addr = bt_l2cap_addr(0x0000, [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5], 1);
@@ -3957,7 +3973,7 @@ kernel_test_in!("userspace", smoke_bt_connect_errors);
 /// #1532: dropping a socket with an in-flight connect cancels the
 /// open — no half-open channel survives the socket.
 fn smoke_bt_connect_drop_cancels() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let peer6 = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
     let mut peer = [0u8; 7];
     peer[0] = 1;
@@ -3989,7 +4005,7 @@ kernel_test_in!("userspace", smoke_bt_connect_drop_cancels);
 /// → send → recv a staged frame → SCO_OPTIONS / SCO_CONNINFO →
 /// shutdown disconnects. The send/recv cross the broker into the fake.
 fn smoke_bt_sco_connect_send_recv() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let sock = crate::socket::SocketFile::with_protocol(
         crate::socket::AF_BLUETOOTH,
         crate::socket::SOCK_SEQPACKET,
@@ -4098,7 +4114,7 @@ kernel_test_in!("userspace/bt_sco", smoke_bt_sco_connect_send_recv);
 fn smoke_bt_sco_listen_accept_send_recv() -> TestResult {
     use narf_filesystem::FileOps;
 
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let server = crate::socket::SocketFile::with_protocol(
         crate::socket::AF_BLUETOOTH,
         crate::socket::SOCK_SEQPACKET,
@@ -4219,7 +4235,7 @@ kernel_test_in!("userspace/bt_sco", smoke_bt_sco_listen_accept_send_recv);
 /// link, connect with no pump, double connect, MSG_OOB send,
 /// oversize send, and a SOCK_STREAM SCO connect.
 fn smoke_bt_sco_connect_errors() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let peer = [0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
     let sock = crate::socket::SocketFile::with_protocol(
         crate::socket::AF_BLUETOOTH,
@@ -4344,7 +4360,7 @@ kernel_test_in!("userspace/bt_sco", smoke_bt_sco_connect_errors);
 /// SCO recv is SEQPACKET: a short buffer truncates one frame
 /// (ReceivedTruncated) and MSG_PEEK leaves the frame queued.
 fn smoke_bt_sco_recv_truncation_and_peek() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let sock = crate::socket::SocketFile::with_protocol(
         crate::socket::AF_BLUETOOTH,
         crate::socket::SOCK_SEQPACKET,
@@ -4411,7 +4427,7 @@ kernel_test_in!("userspace/bt_sco", smoke_bt_sco_recv_truncation_and_peek);
 /// Drop teardown: dropping a connected SCO socket disconnects its
 /// link, and dropping one mid-setup cancels the pending setup.
 fn smoke_bt_sco_drop_teardown() -> TestResult {
-    install_fake_bt_bridge();
+    let _bridge = install_fake_bt_bridge();
     let peer = [0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
     {
         let sock = crate::socket::SocketFile::with_protocol(
