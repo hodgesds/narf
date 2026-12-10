@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+// Related Linux source (v7.4-rc5): arch/x86/kernel/apic/msi.c
+//   (msi_set_affinity), arch/x86/kernel/apic/io_apic.c
+//   (ioapic_ir_ack_level), drivers/iommu/intel/dmar.c (dmar_fault),
+//   drivers/iommu/intel/irq_remapping.c (intel_ir_set_affinity).
+// Device models: QEMU `edu` (docs/specs/edu.rst), QEMU HPET
+//   (hw/timer/hpet.c; IA-PC HPET 1.0a).
+
+//! Live device interrupts through whatever interrupt remapping the boot
+//! brought up (run with `NARF_QEMU_IOMMU=intel|amd` for the remapped
+//! paths):
+//!
+//! - plain MSI from QEMU's `edu` device (the kernel-test fixture no driver
+//!   binds, alone behind a PCIe root port) follows `irq_set_affinity` from
+//!   CPU to CPU;
+//! - a level-triggered IOAPIC line (an idle HPET comparator) delivers again
+//!   after every EOI, which under AMD-Vi takes the IOAPIC EOI: the
+//!   redirection entry carries a remapping index, not the vector;
+//! - under VT-d, an `edu` MSI naming an entry that is not present raises
+//!   the fault-event interrupt.
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use narf_acpi::ioapic::{
+    gsi_route, route_gsi_to_vector, set_gsi_masked, MASKED, POLARITY_HIGH, TRIGGER_LEVEL,
+};
+use narf_bus::pci::{self, cmd};
+use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
+use narf_capabilities::{Cap, Write};
+use narf_interrupts::dispatch::{self, IrqStatus};
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::cpumask::CpuMask;
+
+const EDU: (u16, u16) = (0x1234, 0x11e8);
+/// Interrupt status (read), raise (write: OR into status and signal), and
+/// acknowledge (write: clear from status; INTx drops when it reaches 0).
+const EDU_IRQ_STATUS: u64 = 0x24;
+const EDU_IRQ_RAISE: u64 = 0x60;
+const EDU_IRQ_ACK: u64 = 0x64;
+const EDU_NAME: &str = "edu-test";
+const HPET_NAME: &str = "hpet-level-test";
+/// `Tn_INT_ENB_CNF` and `Tn_FSB_EN_CNF` (IA-PC HPET 1.0a §2.3.8): a
+/// comparator with both clear signals nothing, so no one is using it.
+const HPET_TN_INT_ENB: u64 = 1 << 2;
+const HPET_TN_FSB_EN: u64 = 1 << 14;
+/// Far above an interrupt round trip under an emulator.
+const DELIVERY_NS: u64 = 500_000_000;
+
+/// The fixture's register window for [`edu_isr`] (0 outside a test).
+static EDU_VA: AtomicU64 = AtomicU64::new(0);
+
+/// Comparator and GSI [`hpet_level_isr`] serves (`u32::MAX`: none).
+static HPET_N: AtomicU32 = AtomicU32::new(u32::MAX);
+static HPET_GSI: AtomicU32 = AtomicU32::new(0);
+/// One-shots the test armed and interrupts the handler took.
+static HPET_ARMED: AtomicU32 = AtomicU32::new(0);
+static HPET_TAKEN: AtomicU32 = AtomicU32::new(0);
+/// More interrupts than one-shots: something else asserts the line.
+static HPET_SHARED: AtomicBool = AtomicBool::new(false);
+
+/// Acknowledge everything `edu` raised; `None` when it raised nothing.
+fn edu_isr(_cookie: u64) -> IrqStatus {
+    let va = EDU_VA.load(Ordering::Acquire);
+    if va == 0 {
+        return IrqStatus::None;
+    }
+    // SAFETY: the test mapped the window and clears EDU_VA before it goes.
+    let status = unsafe { narf_arch::mmio::read32(va + EDU_IRQ_STATUS) };
+    if status == 0 {
+        return IrqStatus::None;
+    }
+    // SAFETY: as above.
+    unsafe { narf_arch::mmio::write32(va + EDU_IRQ_ACK, status) };
+    IrqStatus::Handled
+}
+
+/// The fixture, claimed, mapped, decoding memory and mastering the bus
+/// (an MSI is a memory write) through its root port; its configuration is
+/// restored on drop.
+struct Edu {
+    dev: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+    mmio: MmioRegion,
+    saved: pci::SavedPciConfig,
+}
+
+impl Edu {
+    fn find() -> Result<Self, TestResult> {
+        let Some(dev) = narf_bus::devices()
+            .into_iter()
+            .find(|d| (d.id.vendor, d.id.device) == EDU)
+        else {
+            return Err(TestResult::Skip("QEMU edu fixture unavailable"));
+        };
+        let authority = narf_bus::bootstrap_registry_authority();
+        let Ok((_, cap)) = narf_bus::claim_device_cap(&authority, dev.addr) else {
+            return Err(TestResult::Fail("could not claim edu"));
+        };
+        let Ok(saved) = pci::save_config(&cap, &dev) else {
+            return Err(TestResult::Fail("could not save edu's configuration"));
+        };
+        // SAFETY: no driver binds edu; the test owns it while it runs.
+        let Ok(mmio) = (unsafe { narf_bus::map_bar_control(&dev, 0) }) else {
+            return Err(TestResult::Fail("could not map edu's registers"));
+        };
+        pci::enable_upstream_bridges(&dev);
+        if pci::set_command(
+            &cap,
+            &dev,
+            cmd::MEM_SPACE | cmd::BUS_MASTER | cmd::INTX_DISABLE,
+        )
+        .is_err()
+        {
+            return Err(TestResult::Fail("could not enable edu"));
+        }
+        // SAFETY: BAR0 offset 0 is edu's read-only identification register.
+        if unsafe { mmio.read32(0) } & 0xff != 0xed {
+            return Err(TestResult::Fail("edu's registers are unreachable"));
+        }
+        EDU_VA.store(mmio.virt, Ordering::Release);
+        Ok(Self {
+            dev,
+            cap,
+            mmio,
+            saved,
+        })
+    }
+
+    fn raise(&self) {
+        // SAFETY: edu's interrupt-raise register.
+        unsafe { self.mmio.write32(EDU_IRQ_RAISE, 1) };
+    }
+}
+
+impl Drop for Edu {
+    fn drop(&mut self) {
+        EDU_VA.store(0, Ordering::Release);
+        // SAFETY: edu's status and acknowledge registers.
+        unsafe {
+            let status = self.mmio.read32(EDU_IRQ_STATUS);
+            self.mmio.write32(EDU_IRQ_ACK, status);
+        }
+        let _ = pci::set_command(&self.cap, &self.dev, cmd::INTX_DISABLE);
+        let _ = pci::restore_config(&self.cap, &self.dev, &self.saved);
+    }
+}
+
+/// A vector with a test handler on it, released on drop.
+struct TestVector(u8, &'static str);
+
+impl TestVector {
+    fn new(name: &'static str, isr: fn(u64) -> IrqStatus) -> Result<Self, TestResult> {
+        let v = narf_interrupts::vector::alloc().map_err(|_| TestResult::Fail("no free vector"))?;
+        dispatch::install_handler_named(v, name, 0, isr);
+        Ok(Self(v, name))
+    }
+}
+
+impl Drop for TestVector {
+    fn drop(&mut self) {
+        dispatch::remove_handler(self.0, self.1, 0);
+        dispatch::synchronize_irq(self.0);
+        let _ = narf_interrupts::vector::free(self.0);
+    }
+}
+
+/// Spin with interrupts on until `done` holds or `ns` pass.
+fn wait_with_irqs(ns: u64, mut done: impl FnMut() -> bool) -> bool {
+    let was = narf_arch::interrupts_enabled();
+    // SAFETY: the interrupt controllers are up; restored below.
+    unsafe { narf_arch::enable_interrupts() };
+    let start = narf_time::Instant::now();
+    let deadline = narf_time::ns_to_cycles(ns);
+    while !done() && narf_time::Instant::now().cycles_since(start) < deadline {
+        core::hint::spin_loop();
+    }
+    let ok = done();
+    if !was {
+        // SAFETY: restores the caller's mask.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    ok
+}
+
+fn result(r: Result<(), &'static str>) -> TestResult {
+    r.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+}
+
+/// Plain MSI follows `irq_set_affinity`: a single-message function's
+/// address names the new CPU, or, under remapping, its entry does (Linux
+/// `msi_set_affinity`, `intel_ir_set_affinity` / `amd_ir_set_affinity`).
+fn edu_msi_follows_affinity() -> TestResult {
+    let cpus: alloc::vec::Vec<usize> = (0..narf_lib::smp::cpu_id_bound())
+        .filter(|&c| narf_lib::smp::is_online(c as u32) && narf_interrupts::msi_reaches_cpu(c))
+        .collect();
+    let here = narf_lib::percpu::current_cpu();
+    let Some(&there) = cpus.iter().find(|&&c| c != here) else {
+        return TestResult::Skip("one CPU takes device interrupts");
+    };
+    let edu = match Edu::find() {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let Ok(mut cfg) = narf_bus::msi::enable_msi(&edu.cap, &edu.dev, 1) else {
+        return TestResult::Fail("edu has no usable MSI capability");
+    };
+    let vector = match TestVector::new(EDU_NAME, edu_isr) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(apic) = narf_interrupts::apic_id_of_cpu(here) else {
+        return TestResult::Fail("no APIC ID for this CPU");
+    };
+    // SAFETY: the test owns edu's configuration space.
+    if unsafe { narf_bus::msi::program_msi(&mut cfg, apic, vector.0) }.is_err()
+        // SAFETY: as above.
+        || unsafe { narf_bus::msi::enable(&cfg) }.is_err()
+    {
+        return TestResult::Fail("edu's MSI would not program");
+    }
+    let run = || -> Result<(), &'static str> {
+        for (round, cpu) in [here, there, here].into_iter().enumerate() {
+            if round > 0 {
+                narf_interrupts::affinity::irq_set_affinity(vector.0, &CpuMask::single(cpu))
+                    .map_err(|_| "plain MSI refused an affinity change")?;
+            }
+            if narf_interrupts::affinity::irq_effective_cpu(vector.0) != Some(cpu) {
+                return Err("the effective CPU is not the one the affinity names");
+            }
+            let before = dispatch::fire_count_on_cpu(vector.0, cpu);
+            edu.raise();
+            if !wait_with_irqs(DELIVERY_NS, || {
+                dispatch::fire_count_on_cpu(vector.0, cpu) > before
+            }) {
+                return Err("the MSI did not arrive on the CPU its affinity names");
+            }
+        }
+        Ok(())
+    };
+    let r = run();
+    // SAFETY: as above.
+    let _ = unsafe { narf_bus::msi::disable(&cfg) };
+    result(r)
+}
+kernel_test_in!("io/irq_remap", edu_msi_follows_affinity);
+
+/// Clear the comparator's level latch (the line drops before the EOI) and
+/// count; mask the line when it takes more interrupts than were armed.
+fn hpet_level_isr(_cookie: u64) -> IrqStatus {
+    let n = HPET_N.load(Ordering::Acquire);
+    if n == u32::MAX {
+        return IrqStatus::None;
+    }
+    // SAFETY: the test owns comparator `n` while HPET_N names it.
+    let _ = unsafe { narf_time::hpet::clear_status(n as u8) };
+    let taken = HPET_TAKEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if taken > HPET_ARMED.load(Ordering::Acquire) {
+        HPET_SHARED.store(true, Ordering::Release);
+        // SAFETY: the test's route; hard-IRQ safe.
+        unsafe { set_gsi_masked(HPET_GSI.load(Ordering::Acquire), true) };
+    }
+    IrqStatus::Handled
+}
+
+/// A level-triggered IOAPIC line delivers again after each EOI. Under
+/// AMD-Vi the redirection entry's vector field is the remapping index, so
+/// the local APIC's EOI broadcast matches nothing and only the IOAPIC EOI
+/// clears Remote IRR (Linux `ioapic_ir_ack_level`); without it the second
+/// interrupt never arrives. The source is an HPET comparator no one uses,
+/// in one-shot level mode, on a GSI left masked at boot.
+fn ioapic_level_line_delivers_after_each_eoi() -> TestResult {
+    use narf_time::hpet;
+    if !hpet::is_present() {
+        return TestResult::Skip("no HPET");
+    }
+    // Comparator 0 is the timer pump's.
+    let Some(n) = (1..hpet::num_comparators()).find(|&n| {
+        hpet::read_timer_config(n).is_some_and(|cfg| cfg & (HPET_TN_INT_ENB | HPET_TN_FSB_EN) == 0)
+    }) else {
+        return TestResult::Skip("no idle HPET comparator");
+    };
+    let cap = hpet::timer_route_cap(n);
+    let Some(gsi) = (16u32..32).find(|&g| {
+        cap & (1 << g) != 0
+            // SAFETY: kernel tests run after MADT/IOAPIC initialization.
+            && matches!(unsafe { gsi_route(g) }, Some((_, _, low)) if low & MASKED != 0)
+    }) else {
+        return TestResult::Skip("no unused IOAPIC line the HPET can drive");
+    };
+    let vector = match TestVector::new(HPET_NAME, hpet_level_isr) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    HPET_ARMED.store(0, Ordering::Release);
+    HPET_TAKEN.store(0, Ordering::Release);
+    HPET_SHARED.store(false, Ordering::Release);
+    HPET_GSI.store(gsi, Ordering::Release);
+    HPET_N.store(u32::from(n), Ordering::Release);
+    // SAFETY: the handler is installed; the line stays masked until the
+    // route reads back.
+    let routed = unsafe {
+        let target = narf_interrupts::current_cpu_target_id();
+        route_gsi_to_vector(
+            gsi,
+            vector.0,
+            target,
+            POLARITY_HIGH | TRIGGER_LEVEL | MASKED,
+        )
+    };
+    let run = || -> Result<(), TestResult> {
+        if !routed {
+            return Err(TestResult::Fail("the HPET's GSI would not route"));
+        }
+        // SAFETY: as above.
+        match unsafe { gsi_route(gsi) } {
+            Some((v, _, low)) if v == vector.0 && low & TRIGGER_LEVEL != 0 => {}
+            _ => {
+                return Err(TestResult::Fail(
+                    "the route does not report its vector and trigger",
+                ))
+            }
+        }
+        // SAFETY: our route.
+        unsafe { set_gsi_masked(gsi, false) };
+        let ticks = (hpet::frequency_hz() / 1000).max(hpet::MIN_PROG_TICKS * 8);
+        for round in 1..=3 {
+            HPET_ARMED.fetch_add(1, Ordering::AcqRel);
+            let deadline = hpet::read_counter().wrapping_add(ticks);
+            // SAFETY: the test owns comparator `n`; vector and route are in
+            // place.
+            if unsafe { hpet::arm_oneshot_checked(n, gsi as u8, deadline) }.is_err() {
+                return Err(TestResult::Fail("could not arm the HPET comparator"));
+            }
+            let delivered = wait_with_irqs(DELIVERY_NS, || {
+                HPET_TAKEN.load(Ordering::Acquire) >= round || HPET_SHARED.load(Ordering::Acquire)
+            });
+            if HPET_SHARED.load(Ordering::Acquire) {
+                return Err(TestResult::Skip("another device asserts the HPET's GSI"));
+            }
+            if !delivered {
+                return Err(TestResult::Fail(if round == 1 {
+                    "the level-triggered HPET line was never delivered"
+                } else {
+                    "the level-triggered line went silent after an EOI (Remote IRR left set)"
+                }));
+            }
+        }
+        Ok(())
+    };
+    let r = run();
+    // SAFETY: the test's comparator and route; the line goes back to
+    // masked, as boot left it.
+    unsafe {
+        let _ = hpet::disarm(n);
+        let _ = hpet::clear_status(n);
+        set_gsi_masked(gsi, true);
+    }
+    HPET_N.store(u32::MAX, Ordering::Release);
+    r.map_or_else(|r| r, |()| TestResult::Pass)
+}
+kernel_test_in!("io/irq_remap", ioapic_level_line_delivers_after_each_eoi);
+
+/// Under VT-d, recorded faults raise the fault-event interrupt (Linux
+/// `dmar_set_interrupt` / `dmar_fault`): `edu`'s MSI keeps naming an entry
+/// that is then cleared, and its next message is logged by the handler
+/// without anyone polling the unit.
+fn vtd_fault_event_interrupt_fires() -> TestResult {
+    use narf_interrupts::x86_64::remap;
+    let Some(chip) = narf_io::irq_remap::vtd_chip() else {
+        return TestResult::Skip("no VT-d interrupt remapping");
+    };
+    let Some([fectl, data, ..]) = chip.fault_event_regs(0) else {
+        return TestResult::Fail("no unit");
+    };
+    let fault_vector = data as u8;
+    if fectl & narf_io::irq_remap::vtd::DMA_FECTL_IM != 0
+        || !dispatch::installed_handler_names(fault_vector)
+            .contains(&narf_io::irq_remap::VTD_FAULT_IRQ_NAME)
+    {
+        return TestResult::Fail("fault events masked, or no handler on their vector");
+    }
+    let edu = match Edu::find() {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let Some(source) = narf_bus::msi::ir_source(&edu.dev) else {
+        return TestResult::Fail("edu has no remapping source");
+    };
+    let Ok(mut cfg) = narf_bus::msi::enable_msi(&edu.cap, &edu.dev, 1) else {
+        return TestResult::Fail("edu has no usable MSI capability");
+    };
+    let vector = match TestVector::new(EDU_NAME, edu_isr) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    // SAFETY: the test owns edu's configuration space.
+    let apic = unsafe { narf_interrupts::current_cpu_target_id() };
+    // SAFETY: as above.
+    if unsafe { narf_bus::msi::program_msi(&mut cfg, apic, vector.0) }.is_err() {
+        return TestResult::Fail("edu's MSI would not program");
+    }
+    // The entry goes; the device's message still names it.
+    remap::release(source, narf_bus::msi::IR_MSI_SLOT);
+    let (faults, events) = (chip.fault_count(), dispatch::fire_count(fault_vector));
+    let delivered = dispatch::fire_count(vector.0);
+    // SAFETY: as above.
+    let _ = unsafe { narf_bus::msi::enable(&cfg) };
+    edu.raise();
+    let seen = wait_with_irqs(DELIVERY_NS, || {
+        chip.fault_count() > faults && dispatch::fire_count(fault_vector) > events
+    });
+    // SAFETY: as above.
+    let _ = unsafe { narf_bus::msi::disable(&cfg) };
+    narf_io::irq_remap::note_provoked_faults(chip.fault_count() - faults);
+    if !seen {
+        return TestResult::Fail("a fault was not logged through the fault-event interrupt");
+    }
+    if dispatch::fire_count(vector.0) != delivered {
+        return TestResult::Fail("the message through a missing entry was delivered");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/irq_remap", vtd_fault_event_interrupt_fires);

@@ -39,6 +39,8 @@ mod cputime_user;
 mod freezer_user;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
 mod ia32_user;
+#[cfg(target_arch = "x86_64")]
+mod live_irq;
 #[cfg(feature = "user-mode-e2e")]
 mod pipe_abi;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
