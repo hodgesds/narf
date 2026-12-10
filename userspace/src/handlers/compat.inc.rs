@@ -15371,6 +15371,46 @@ fn sync_fault_si(vector: u64, info: &SyncFaultInfo) -> (i32, u64) {
     }
 }
 
+/// The task a synchronous fault belongs to: Linux's `current`. A fault
+/// taken while this CPU runs a user task is that task's, whatever
+/// current-task lookup is installed — kernel tests install fixed-id
+/// lookups for the syscalls they drive on the test thread, and a real user
+/// task faulting on another CPU meanwhile must not be charged to (and
+/// terminate) the test's made-up task. The test thread runs no user task,
+/// so its synthetic faults still resolve through the lookup.
+fn sync_fault_task() -> u64 {
+    if crate::user_task::current_user_task().is_some() {
+        let running = narf_scheduler::current_task_id().raw();
+        if running != 0 {
+            return running;
+        }
+    }
+    current_task_id()
+}
+
+/// `force_sig_info_to_task`'s disposition step: the caught handler a
+/// forced signal is delivered to, or `None` for the default action. A
+/// blocked or ignored signal — or any, with `handler_exit` (Linux
+/// `HANDLER_EXIT`) — has its disposition reset to SIG_DFL and is
+/// unblocked, so the task cannot mask or ignore its way past it.
+fn force_sig_action(task: u64, signum: u32, handler_exit: bool) -> Option<SigAction> {
+    let bit = sig_bit(signum);
+    let action = sigaction_lookup_full(task, signum as usize);
+    let blocked = signal_mask_of(task) & bit != 0;
+    if let Some(action) = action.filter(|a| a.handler > 1 && !blocked && !handler_exit) {
+        return Some(action);
+    }
+    if action.is_some() {
+        if let Some(h) = task_map_get(&SIGACTION_TABLE, task) {
+            h.lock()[signum as usize] = None;
+        }
+    }
+    if blocked {
+        let _ = set_signal_mask_for_task(task, signal_mask_of(task) & !bit);
+    }
+    None
+}
+
 pub fn default_sync_signal_delivery(
     ctx: &mut dyn TrapContext,
     vector: u64,
@@ -15391,11 +15431,18 @@ pub fn default_sync_signal_delivery(
         let (code, addr) = sync_fault_si(vector, &info);
         crate::handlers::ptrace_fault_siginfo(signum, code, addr, 0)
     };
+    let task = sync_fault_task();
+    // `force_sig_fault` → `force_sig_info_to_task(.., HANDLER_CURRENT)`: a
+    // fault signal the task blocked or ignores cannot be dodged. Its
+    // disposition goes back to SIG_DFL and it is unblocked before the
+    // tracer sees it, so the task dies instead of re-running the faulting
+    // instruction for ever (SIG_IGN's handler value is 1: "delivering" it
+    // jumped to address 1, which faulted again).
+    let forced = force_sig_action(task, signum, false);
     if crate::ptrace::ptrace_intercept_signal_info(ctx, signum, Some(ptrace_info)) {
         return true;
     }
-    let task = current_task_id();
-    let action = match sigaction_lookup_full(task, signum as usize) {
+    let action = match forced {
         Some(a) => a,
         None => {
             // No user handler → POSIX default action. CPU exceptions
@@ -15703,7 +15750,6 @@ pub(crate) fn force_sigsys_seccomp(
 ) {
     const SIGSYS: u32 = 31;
     const SYS_SECCOMP: i32 = 1;
-    let bit = sig_bit(SIGSYS);
     // This forced, synchronous signal has no pending-queue instance to take.
     // Pass its own siginfo to ptrace instead of consuming an unrelated send.
     let ptrace_info = SigDeliveryParams {
@@ -15714,18 +15760,7 @@ pub(crate) fn force_sigsys_seccomp(
         si_pid: u32::from(data),
         ..Default::default()
     }.siginfo_bytes();
-    let action = sigaction_lookup_full(task, SIGSYS as usize);
-    let blocked = signal_mask_of(task) & bit != 0;
-    let usable = action.filter(|a| a.handler > 1 && !blocked && !force_coredump);
-    let Some(action) = usable else {
-        if action.is_some() {
-            if let Some(h) = task_map_get(&SIGACTION_TABLE, task) {
-                h.lock()[SIGSYS as usize] = None;
-            }
-        }
-        if blocked {
-            let _ = set_signal_mask_for_task(task, signal_mask_of(task) & !bit);
-        }
+    let Some(action) = force_sig_action(task, SIGSYS, force_coredump) else {
         if crate::ptrace::ptrace_intercept_signal_info(ctx, SIGSYS, Some(ptrace_info)) {
             return;
         }

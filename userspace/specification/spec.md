@@ -1556,6 +1556,12 @@ bookkeeping as queued signals and forced seccomp signals: `SA_NODEFER` suppresse
 auto-blocking, `SA_RESETHAND` resets the shared disposition before entering the
 handler, and sigreturn restores the interrupted mask. A returning one-shot fault
 handler therefore takes the default action if the faulting instruction retries.
+A synchronous CPU fault's signal is forced, as Linux `force_sig_fault` →
+`force_sig_info_to_task(.., HANDLER_CURRENT)`: when the task blocks or ignores
+it, the disposition is reset to default and the signal unblocked before ptrace
+sees it, so the task takes the default action instead of re-running the
+faulting instruction. The fault is charged to the user task running on the
+faulting CPU, whatever current-task lookup is installed.
 Queued-signal syscalls import the complete native kernel `siginfo` prefix before
 publishing pending state. `rt_sigqueueinfo` and `rt_tgsigqueueinfo` require a
 readable non-null info pointer and preserve Linux's `EFAULT`-before-argument

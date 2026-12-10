@@ -3127,6 +3127,69 @@ kernel_test_in!(
     smoke_wave55_sigsegv_default_terminate_sets_wifsignaled
 );
 
+/// A fault signal is forced (Linux `force_sig_fault` →
+/// `force_sig_info_to_task(.., HANDLER_CURRENT)`): a SIGSEGV the task
+/// ignores, or blocks with a handler installed, is reset to SIG_DFL and
+/// unblocked, and the task dies of it rather than reaching a handler.
+/// Delivering SIG_IGN's handler value (1) jumped to address 1, which
+/// faulted again for ever. An unblocked handler still runs.
+fn smoke_sync_fault_forces_blocked_or_ignored_sigsegv() -> TestResult {
+    const CHILD: u64 = 0xC0_F0_01;
+    const SIGSEGV: u32 = 11;
+    const HANDLER: u64 = 0xC0DE_F00D;
+    let bit = crate::handlers::sig_bit(SIGSEGV);
+
+    crate::syscall::__test_clear_global();
+    setup_process_state(CHILD);
+    let mut t = SyscallTable::new();
+    install_core_syscalls(&mut t);
+    install_global(t);
+
+    let result = (|| -> Result<(), &'static str> {
+        // (handler, blocked, what a delivery would mean)
+        let cases: [(u64, bool, &'static str); 2] = [
+            (1, false, "an ignored SIGSEGV was delivered to SIG_IGN"),
+            (HANDLER, true, "a blocked SIGSEGV ran its handler"),
+        ];
+        for (handler, blocked, delivered) in cases {
+            crate::handlers::__test_set_sigaction(CHILD, SIGSEGV as usize, handler);
+            crate::handlers::set_signal_mask_for_task(CHILD, if blocked { bit } else { 0 });
+            let mut ctx = signal_ctx_returning_to_user();
+            if !crate::default_sync_signal_delivery(&mut ctx, 14, crate::SyncFaultInfo::default()) {
+                return Err("a forced SIGSEGV was not handled (the task was not terminated)");
+            }
+            if ctx.delivered.is_some() {
+                return Err(delivered);
+            }
+            if crate::handlers::sigaction_lookup_full(CHILD, SIGSEGV as usize).is_some() {
+                return Err("a forced SIGSEGV left its disposition other than SIG_DFL");
+            }
+            if crate::handlers::signal_mask_of(CHILD) & bit != 0 {
+                return Err("a forced SIGSEGV stayed blocked");
+            }
+            crate::handlers::__test_wait_reset();
+        }
+        // Unblocked and caught: the handler runs, as before.
+        crate::handlers::__test_set_sigaction(CHILD, SIGSEGV as usize, HANDLER);
+        let mut ctx = signal_ctx_returning_to_user();
+        if !crate::default_sync_signal_delivery(&mut ctx, 14, crate::SyncFaultInfo::default())
+            || ctx.delivered.map(|p| p.handler) != Some(HANDLER)
+        {
+            return Err("an unblocked SIGSEGV handler was not run");
+        }
+        Ok(())
+    })();
+    teardown_process_state();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "userspace/process",
+    smoke_sync_fault_forces_blocked_or_ignored_sigsegv
+);
+
 // Smoke B: kill(child, SIGTERM) → child has no handler, default
 // action is Terminate (no core), wait4 sees WIFSIGNALED.
 #[cfg(target_arch = "x86_64")]
