@@ -287,8 +287,29 @@ fn rdna4_pstates_use_board_base_game_and_live_dpm_tables() -> TestResult {
     );
     e.board[3948..3950].copy_from_slice(&0u16.to_le_bytes());
     e.board[3950..3952].copy_from_slice(&3200u16.to_le_bytes());
+    // The pstate table is filled once (Linux `smu->pstate_table`,
+    // populated by `smu_v14_0_2_populate_umd_state_clk` and served from
+    // the cache by `smu_read_sensor`): a second read on the same engine
+    // serves the same table even if the board image changes, and sends no
+    // further mailbox messages. Each scenario below therefore uses a fresh
+    // engine, like the Navi22 sibling test.
+    let commands = e.io.commands.len();
+    let p = run(e.read_pstates(None, None)).unwrap();
+    assert_eq!(
+        (p.gfx_standard, p.memory_standard, p.gfx_peak, p.memory_peak),
+        (2400, 1258, 2800, 1258)
+    );
+    assert_eq!(e.io.commands.len(), commands);
+    // No board base clock: the standard clock falls back to the live DPM
+    // max, and a game clock above that max is clamped to it.
+    let (_pool, mut e) = pstate_engine();
+    e.board[3948..3950].copy_from_slice(&0u16.to_le_bytes());
+    e.board[3950..3952].copy_from_slice(&3200u16.to_le_bytes());
     let p = run(e.read_pstates(None, None)).unwrap();
     assert_eq!((p.gfx_standard, p.gfx_peak), (3100, 3100));
+    // UCLK DPM off: the boot memory clock is the fallback, and no
+    // GetDpmFreqByIndex is sent for UCLK.
+    let (_pool, mut e) = pstate_engine();
     e.io.enabled &= !FEATURE_DPM_UCLK;
     let before = e.io.commands.len();
     let p = run(e.read_pstates(None, Some(900))).unwrap();
@@ -296,6 +317,8 @@ fn rdna4_pstates_use_board_base_game_and_live_dpm_tables() -> TestResult {
     assert!(!e.io.commands[before..]
         .iter()
         .any(|&(msg, arg)| msg == 0x1f && arg >> 16 == 2));
+    // GFXCLK DPM off: the boot gfx clock is the fallback.
+    let (_pool, mut e) = pstate_engine();
     e.io.enabled &= !(1 << 1);
     let p = run(e.read_pstates(Some(700), Some(900))).unwrap();
     assert_eq!((p.gfx_standard, p.gfx_peak), (700, 700));
