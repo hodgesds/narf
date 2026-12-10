@@ -273,6 +273,13 @@ impl InodeWritebackOps for Node {
         self.disk.inode_writes.fetch_add(1, Ordering::AcqRel);
         Box::pin(async { Ok(()) })
     }
+
+    /// A store through a mapping moved the file's times (`page_mkwrite` →
+    /// `file_update_time`): like ext2, dirty the inode so `->write_inode`
+    /// persists them.
+    fn note_mapped_store(&self) {
+        self.wb.mark_dirty(I_DIRTY_SYNC);
+    }
 }
 
 /// An inode whose `->writepages` the test drives by hand: stalled, then
@@ -565,9 +572,13 @@ kernel_test_in!(
 fn smoke_writeback_background_threshold_kicks_flusher() -> TestResult {
     let fx = Fixture::new("wb-test-background");
     let node = Node::new(&fx, 1);
-    // Under the threshold: the flusher has nothing to do yet.
-    // (Enough pages that the batched per-CPU counters cannot hide them.)
-    if !fx.set_limits(4096, 1 << 20) || !node.write_pages(0..512, 0xC1) {
+    // Under the threshold: the flusher has nothing to do yet. (Enough pages
+    // that the batched per-CPU counters cannot hide them.) A device that has
+    // written nothing yet has no share of the background threshold, only the
+    // ramp-up floor of an eighth of the room left under it
+    // (`__wb_calc_thresh`): (8192 - 512) / 8 = 960 pages hold the 512, where
+    // a 4096-page threshold left 448 and the device was already over.
+    if !fx.set_limits(8192, 1 << 20) || !node.write_pages(0..512, 0xC1) {
         return TestResult::Fail("could not set up the dirty pages");
     }
     if poll(fx.bdi.__flusher_pass()) != Some(0) || fx.disk.writes() != 0 {
@@ -726,6 +737,10 @@ fn smoke_writeback_throttle_shares_are_per_device() -> TestResult {
     if !node1.write_pages(0..12, 0xA2) || !node2.write_pages(0..12, 0xA3) {
         return TestResult::Fail("could not dirty the pages");
     }
+    // The background check reads the global dirty count cheaply, off by up
+    // to a batch per CPU — more than these 24 pages, and enough to move
+    // device 2's floor ((100 - dirty) / 8) past its 12. Fold it exact.
+    writeback::__fold_node_stats();
     if dirty_throttle::wb_over_bg_thresh(&fx1.bdi) {
         return TestResult::Fail("the device holding the share is over its background threshold");
     }
@@ -1130,9 +1145,12 @@ kernel_test_in!(
 fn smoke_writeback_truncate_under_writeback_waits_out_the_write() -> TestResult {
     let fx = Fixture::new("wb-test-truncate-wb");
     let gated = GatedNode::new(&fx, 1);
-    if !gated.write(0, 0x71) {
+    if dirty_throttle::set_dirty_expire_interval(0).is_err() || !gated.write(0, 0x71) {
         return TestResult::Fail("could not set up the dirty page");
     }
+    // The flusher's periodic pass, with everything expired, takes the inode
+    // (one dirty page is nowhere near the background threshold).
+    fx.bdi.__expire_periodic_timer();
     // Stall the flusher with the folio under writeback.
     gated.set_gate(3);
     let mut flusher = core::pin::pin!(fx.bdi.__flusher_pass());
@@ -1175,9 +1193,12 @@ kernel_test_in!(
 fn smoke_writeback_mark_dirty_during_writeback_is_not_lost() -> TestResult {
     let fx = Fixture::new("wb-test-mark-dirty-wb");
     let gated = GatedNode::new(&fx, 1);
-    if !gated.write(0, 0x96) {
+    if dirty_throttle::set_dirty_expire_interval(0).is_err() || !gated.write(0, 0x96) {
         return TestResult::Fail("could not set up the dirty page");
     }
+    // The flusher's periodic pass, with everything expired, takes the inode
+    // (one dirty page is nowhere near the background threshold).
+    fx.bdi.__expire_periodic_timer();
     // Stall the flusher with the first folio under writeback.
     gated.set_gate(3);
     let mut flusher = core::pin::pin!(fx.bdi.__flusher_pass());

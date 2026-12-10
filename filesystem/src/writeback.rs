@@ -164,6 +164,20 @@ impl<const N: usize> PerCpuCounters<N> {
     pub(crate) fn sum_positive(&self, item: usize) -> u64 {
         self.sum(item).max(0) as u64
     }
+
+    /// Move every CPU's pending delta into the shared count. Taken with the
+    /// same swap [`Self::add`] folds with, so a concurrent update is counted
+    /// once either way.
+    fn fold(&self) {
+        for cpu in &self.cpu {
+            for (item, cell) in cpu.0.iter().enumerate() {
+                let pending = cell.swap(0, Ordering::Relaxed);
+                if pending != 0 {
+                    self.count[item].fetch_add(pending, Ordering::Relaxed);
+                }
+            }
+        }
+    }
 }
 
 /// The page-cache counters of `enum node_stat_item` this subsystem owns.
@@ -193,6 +207,15 @@ pub fn global_node_page_state(item: NodeStat) -> u64 {
 /// (`node_page_state_snapshot`): exact.
 pub fn node_page_state_snapshot(item: NodeStat) -> u64 {
     NODE_STATS.sum_positive(item as usize)
+}
+
+/// Fold every CPU's pending node-stat delta into the shared counts, so the
+/// cheap [`global_node_page_state`] reads are exact until the next update
+/// (Linux `vmstat_refresh`, what a test writes `/proc/sys/vm/stat_refresh`
+/// for). For tests whose thresholds sit inside the batching error.
+#[doc(hidden)]
+pub fn __fold_node_stats() {
+    NODE_STATS.fold();
 }
 
 pub(crate) fn node_stat_mod(item: NodeStat, delta: i64) {
@@ -1266,10 +1289,14 @@ impl BackingDevInfo {
     }
 
     /// Make the next flusher pass a periodic one (tests): backdate
-    /// `wb->last_old_flush` past the writeback interval.
+    /// `wb->last_old_flush` one writeback interval. Not to 0: that is due
+    /// only once `jiffies` has passed the interval, which early in a boot
+    /// it has not.
     #[doc(hidden)]
     pub fn __expire_periodic_timer(&self) {
-        self.last_old_flush.store(0, Ordering::Relaxed);
+        let interval = msecs_to_jiffies(dirty_throttle::dirty_writeback_interval() * 10);
+        self.last_old_flush
+            .store(jiffies().wrapping_sub(interval), Ordering::Relaxed);
     }
 
     /// The number of inodes on the writeback lists (tests).
@@ -1758,11 +1785,14 @@ async fn wb_check_old_data_flush(wb: &Arc<BackingDevInfo>) -> i64 {
     if interval == 0 {
         return 0;
     }
+    // `time_before(jiffies, expired)`, wrap-aware as in Linux: a
+    // `last_old_flush` backdated past boot (`__expire_periodic_timer`)
+    // still makes the pass due.
     let expired = wb
         .last_old_flush
         .load(Ordering::Relaxed)
-        .saturating_add(msecs_to_jiffies(interval * 10));
-    if jiffies() < expired {
+        .wrapping_add(msecs_to_jiffies(interval * 10));
+    if (jiffies().wrapping_sub(expired) as i64) < 0 {
         return 0;
     }
     wb.last_old_flush.store(jiffies(), Ordering::Relaxed);
