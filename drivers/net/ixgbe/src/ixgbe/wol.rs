@@ -8,7 +8,7 @@
 // - drivers/net/ethernet/intel/ixgbe/ixgbe_main.c (GPL-2.0)
 //   Derived work from Linux: https://github.com/torvalds/linux/blob/v7.4-rc5/drivers/net/ethernet/intel/ixgbe/ixgbe_main.c
 //   Original authors: Intel Corporation
-// Modified for NARF. Attribution updated 2026-12-04.
+// Modified for NARF. Attribution updated 2026-12-04; adapted 2026-12-09.
 
 //! ixgbe Wake-on-LAN — WUFC / WUC / WUS / IPAV (+ IP4AT/IP6AT).
 //!
@@ -41,8 +41,13 @@
 //! the valid bits.
 //!
 //! Per-part support:
-//! * 82599EB — supported: the 82599 datasheet's §8.2.3.24 + power
-//!   management chapter describe the full WoL filter set.
+//! * 82599 — Linux `ixgbe_wol_supported`'s per-board rule: the
+//!   82599 SFP+ (0x10FB) on the listed subsystem ids (some on the
+//!   first port only), the 82599EN SFP+ OCP board, every combo
+//!   backplane except the KX4/KR mezzanine, and every KX4. The
+//!   datasheet's §8.2.3.24 + power management chapter describe the
+//!   filter set; whether the board routes auxiliary power and PME
+//!   is what the subsystem id answers.
 //! * X540-AT2 / X550 / X550EM_x — grounded in Linux, NOT in a
 //!   datasheet (the X540/X550 datasheets were not consulted in this
 //!   stream): Linux programs the same WUFC/WUC block for these
@@ -210,13 +215,45 @@ impl WakeStatus {
     }
 }
 
-/// Per-part WoL support with no board record (see the module header
-/// for the reasoning). `device_id` is the PCI device id from the
-/// driver's match table.
-pub fn wol_supported(device_id: u16) -> bool {
-    // 82599EB only. X540-and-newer parts need a permitting board
-    // record (`wol_allowed`); they are never armed by default.
-    device_id == super::IXGBE_DEV_82599EB
+// 82599 subsystem ids (Linux `IXGBE_SUBDEV_ID_82599_*`).
+pub const SUBDEV_82599_SFP: u16 = 0x11A9;
+pub const SUBDEV_82599_SFP_WOL0: u16 = 0x1071;
+pub const SUBDEV_82599_RNDC: u16 = 0x1F72;
+pub const SUBDEV_82599_560FLR: u16 = 0x17D0;
+pub const SUBDEV_82599_SP_560FLR: u16 = 0x211B;
+pub const SUBDEV_82599_LOM_SNAP6: u16 = 0x2159;
+pub const SUBDEV_82599_SFP_1OCP: u16 = 0x000D;
+pub const SUBDEV_82599_SFP_2OCP: u16 = 0x0008;
+pub const SUBDEV_82599_SFP_LOM_OEM1: u16 = 0x8976;
+pub const SUBDEV_82599_SFP_LOM_OEM2: u16 = 0x06EE;
+pub const SUBDEV_82599_ECNA_DP: u16 = 0x0470;
+pub const SUBDEV_82599EN_SFP_OCP1: u16 = 0x0001;
+pub const SUBDEV_82599_KX4_KR_MEZZ: u16 = 0x000C;
+
+/// The 82599 half of Linux `ixgbe_wol_supported`: by device and
+/// subsystem id, and for some boards only on PCI function 0.
+pub fn wol_supported(device_id: u16, subsystem_id: u16, func: u8) -> bool {
+    match device_id {
+        super::IXGBE_DEV_82599EB => match subsystem_id {
+            // Only the first port wakes on these boards.
+            SUBDEV_82599_560FLR
+            | SUBDEV_82599_LOM_SNAP6
+            | SUBDEV_82599_SFP_WOL0
+            | SUBDEV_82599_SFP_2OCP => func == 0,
+            SUBDEV_82599_SP_560FLR
+            | SUBDEV_82599_SFP
+            | SUBDEV_82599_RNDC
+            | SUBDEV_82599_ECNA_DP
+            | SUBDEV_82599_SFP_1OCP
+            | SUBDEV_82599_SFP_LOM_OEM1
+            | SUBDEV_82599_SFP_LOM_OEM2 => true,
+            _ => false,
+        },
+        super::IXGBE_DEV_82599EN_SFP => subsystem_id == SUBDEV_82599EN_SFP_OCP1,
+        super::IXGBE_DEV_82599_COMBO_BACKPLANE => subsystem_id != SUBDEV_82599_KX4_KR_MEZZ,
+        super::IXGBE_DEV_82599_KX4 => true,
+        _ => false,
+    }
 }
 
 /// Linux EEPROM DEVICE_CAPS WoL bits (ixgbe_type.h:2179-2181).
@@ -280,24 +317,21 @@ impl WolBoardCap {
 /// X540-and-newer parts in this driver's match table (mac.type >=
 /// ixgbe_mac_X540 in Linux's enum, ixgbe_type.h:3218-3220).
 pub fn is_x540_or_newer(device_id: u16) -> bool {
-    device_id == super::IXGBE_DEV_X540
+    super::link::mac_kind(device_id) == super::link::MacKind::X540
         || device_id == super::IXGBE_DEV_X550
         || device_id == super::IXGBE_DEV_X550EM_X
 }
 
-/// WoL allowed for this device under the board record: 82599EB by
-/// its datasheet rule (`wol_supported`), X540-and-newer only when
-/// the board record permits (Linux EEPROM-cap rule), everything
-/// else never. With the default (empty) record, X540+ stays
-/// unarmed — the opt-in is explicit, never a default.
-pub fn wol_allowed(device_id: u16, board: WolBoardCap) -> bool {
-    if wol_supported(device_id) {
+/// Linux `ixgbe_wol_supported`: X540-and-newer when the board
+/// record permits (EEPROM-cap rule), 82599 by device, subsystem id
+/// and PCI function (`wol_supported`), everything else never. With
+/// the default (empty) record, X540+ stays unarmed — the opt-in is
+/// explicit, never a default.
+pub fn wol_allowed(device_id: u16, subsystem_id: u16, func: u8, board: WolBoardCap) -> bool {
+    if is_x540_or_newer(device_id) && board.allows() {
         return true;
     }
-    if is_x540_or_newer(device_id) {
-        return board.allows();
-    }
-    false
+    wol_supported(device_id, subsystem_id, func)
 }
 
 /// Program one directed-IPv4 wake address (IP4AT[n], n = 0..3).

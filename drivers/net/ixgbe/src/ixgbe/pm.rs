@@ -122,8 +122,9 @@ pub fn resume_rebuild_plan(
         bank.set_bits(tx.txdctl, XDCTL_ENABLE_PM);
     }
     // 2. RX queues: disable, reprogram, re-enable. Tail =
-    // ring_len - 1: every descriptor was re-armed by the caller,
-    // so all of them belong to the device again.
+    // ring_len - 1, written once the enable latched: every
+    // descriptor was re-armed by the caller, so all of them belong
+    // to the device again.
     for (q, base) in rx_bases.iter().enumerate() {
         let rx = rx_queue_regs(q).ok_or("rx queue registers unresolvable")?;
         bank.clear_bits(rx.rxdctl, XDCTL_ENABLE_PM);
@@ -131,9 +132,10 @@ pub fn resume_rebuild_plan(
         bank.write32(rx.rdbah, (*base >> 32) as u32);
         bank.write32(rx.rdlen, (cfg.ring_len * 16) as u32);
         bank.write32(rx.rdh, 0);
-        bank.write32(rx.rdt, (cfg.ring_len - 1) as u32);
+        bank.write32(rx.rdt, 0);
         bank.write32(rx.srrctl, srrctl_bsize | SRRCTL_DESCTYPE_ADV_ONEBUF);
-        bank.set_bits(rx.rxdctl, XDCTL_ENABLE_PM);
+        // Enable, wait for it to latch, then bump the tail.
+        let _ = super::link::enable_rx_queue(bank, &rx, (cfg.ring_len - 1) as u32);
     }
     // 3. Restore the bring-up receive filter + master enable,
     // then unmask the shared misc vector.

@@ -45,8 +45,9 @@
 //!   a follow-up; the arbiter/credit/PFC programming here is valid
 //!   for the TCs regardless of how many queues are instantiated.
 
+use super::link::{mac_kind, MacKind};
 use super::queues::RegBank;
-use super::{IXGBE_DEV_82599EB, IXGBE_DEV_X540, IXGBE_DEV_X550, IXGBE_DEV_X550EM_X};
+use super::{IXGBE_DEV_X550, IXGBE_DEV_X550EM_X};
 
 // ── Registers (Linux ixgbe_type.h) ─────────────────────────────────
 
@@ -186,11 +187,12 @@ pub const MAX_CREDIT: u16 = 4095;
 
 /// RX packet-buffer size in KiB, by device (Linux per-device
 /// `get_invariants`: 82599 → 512, X540 family → 384; X550/X550EM_X
-/// use the X540 invariants). `None` for ungrounded devices.
+/// use the X540 invariants). Every 82599 / X540 device id maps by
+/// MAC family. `None` for ungrounded devices.
 pub fn rx_pb_size_kb(did: u16) -> Option<u32> {
-    match did {
-        IXGBE_DEV_82599EB => Some(512),
-        IXGBE_DEV_X540 | IXGBE_DEV_X550 | IXGBE_DEV_X550EM_X => Some(384),
+    match (mac_kind(did), did) {
+        (MacKind::Mac82599, _) => Some(512),
+        (MacKind::X540, _) | (_, IXGBE_DEV_X550 | IXGBE_DEV_X550EM_X) => Some(384),
         _ => None,
     }
 }
@@ -199,7 +201,7 @@ pub fn rx_pb_size_kb(did: u16) -> Option<u32> {
 /// `ixgbe_dcb_config_pfc_82599`: `mac.type >= ixgbe_mac_X540`).
 /// On 82599 only the single RPFCE bit is programmed.
 pub fn per_tc_pfc_supported(did: u16) -> bool {
-    matches!(did, IXGBE_DEV_X540 | IXGBE_DEV_X550 | IXGBE_DEV_X550EM_X)
+    mac_kind(did) == MacKind::X540 || matches!(did, IXGBE_DEV_X550 | IXGBE_DEV_X550EM_X)
 }
 
 /// Strict-priority type (Linux `strict_prio_type`).

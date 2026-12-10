@@ -349,7 +349,7 @@ fn smoke_killable_wait_leaves_pollable_descriptors_alone() -> TestResult {
     let mut staging = alloc::vec![0u8; 8];
     let mut payload = alloc::vec![0u8; 8];
     if read(&pollable, 0, &mut staging, 8, ReadOptions::default()) != Ok(Some(Ok(8)))
-        || write(&pollable, 0, &mut payload) != Ok(Some(Ok(8)))
+        || write(&pollable, 0, &mut payload, WriteSync::None) != Ok(Some(Ok(8)))
         || staging.len() != 8
         || payload.len() != 8
         || event.0.load(Ordering::Relaxed) != 2
@@ -411,7 +411,7 @@ fn smoke_killable_write_completes_after_its_writer_is_killed() -> TestResult {
     let ops: Arc<dyn FileOps> = file.clone();
     let mut payload = alloc::vec![0xa5u8; 1500];
     file.kill_when_queued();
-    if write(&ops, 0, &mut payload) != Err(Killed) {
+    if write(&ops, 0, &mut payload, WriteSync::None) != Err(Killed) {
         return TestResult::Fail("a write parked on a stuck file did not end on SIGKILL");
     }
     if file.writes.load(Ordering::Relaxed) != 0 {
@@ -452,7 +452,7 @@ fn smoke_killable_read_and_write_round_trip() -> TestResult {
         return TestResult::Fail("a killable read did not fill and return its buffer");
     }
     let mut payload = alloc::vec![1u8; 32];
-    if write(&ops, 0, &mut payload) != Ok(Some(Ok(32)))
+    if write(&ops, 0, &mut payload, WriteSync::None) != Ok(Some(Ok(32)))
         || payload.len() != 32
         || file.writes.load(Ordering::Relaxed) != 32
     {
