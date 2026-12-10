@@ -589,11 +589,13 @@ pub unsafe fn start_aps() -> u32 {
         viable_len
     );
 
-    // Single shared online-spin watchdog instead of per-AP.
-    // 500 ms wall-clock budget — generous for real APs (typically
-    // come up in <10 ms each) and tight enough that a wedged
-    // controller doesn't burn forever. responsive_spin_until
-    // ticks sleep_pumps so cursor/FB/serial stay alive.
+    // Single shared online-spin watchdog instead of per-AP. The wait ends
+    // as soon as every AP has checked in (real APs take well under 10 ms
+    // each), so the budget only matters when one never does. It is
+    // Linux's 10 s (`do_wait_cpu_cpumask`): a fixed 500 ms gave up on 194
+    // of 1023 APs that were merely late, on a 1024-vCPU guest with far
+    // fewer host CPUs. responsive_spin_until ticks sleep_pumps so
+    // cursor/FB/serial stay alive.
     let _ = narf_scheduler::responsive_spin_until(
         || {
             viable_aps(limit)
@@ -601,7 +603,7 @@ pub unsafe fn start_aps() -> u32 {
                 .count()
                 == viable_len
         },
-        narf_time::Deadline::after_ms(500),
+        narf_time::Deadline::after_ms(AP_ONLINE_TIMEOUT_MS),
     );
     let started = viable_aps(limit)
         .filter(|&(id, _)| narf_lib::smp::is_online(id))
@@ -626,6 +628,10 @@ pub unsafe fn start_aps() -> u32 {
     );
     started
 }
+
+/// How long [`start_aps`] waits for the APs it started to report online
+/// (Linux `do_wait_cpu_cpumask`'s 10 s).
+const AP_ONLINE_TIMEOUT_MS: u64 = 10_000;
 
 /// The APs below logical id `limit` that [`start_aps`] gave a stack and an
 /// APIC ID, as `(logical, apic)`.
