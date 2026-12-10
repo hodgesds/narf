@@ -571,33 +571,10 @@ pub struct ScopeMap {
     pub pci: Vec<(u32, u16, PciScope)>,
 }
 
-/// PCI configuration reads during scope resolution (port 0xCF8 / 0xCFC,
-/// segment 0): the secondary and subordinate bus of a bridge.
-pub trait ConfigRead {
-    fn read8(&self, bus: u8, devfn: u8, off: u8) -> u8;
-}
-
-/// Legacy configuration mechanism #1, the way Linux's early DMAR scope
-/// code reads bridges (`read_pci_config_byte`). Serialized here; nothing
-/// else in NARF uses the ports.
-#[derive(Debug)]
-pub struct PortConfig;
-
-static CF8_LOCK: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
-
-impl ConfigRead for PortConfig {
-    fn read8(&self, bus: u8, devfn: u8, off: u8) -> u8 {
-        let _g = CF8_LOCK.lock();
-        let addr =
-            0x8000_0000 | (u32::from(bus) << 16) | (u32::from(devfn) << 8) | u32::from(off & 0xfc);
-        // SAFETY: CPL 0; CONFIG_ADDRESS / CONFIG_DATA are the PCI
-        // configuration ports, serialized by CF8_LOCK.
-        unsafe {
-            narf_arch::x86_64::io_port::outl(0xcf8, addr);
-            narf_arch::x86_64::io_port::inb(0xcfc + u16::from(off & 3))
-        }
-    }
-}
+/// PCI configuration reads during scope resolution: the secondary bus of
+/// each bridge on a path, through configuration mechanism #1 the way
+/// Linux's early DMAR scope code reads them (`read_pci_config_byte`).
+pub use crate::pci_cfg::{ConfigRead, PortConfig};
 
 /// The `(bus, devfn)` a scope path ends at: each hop but the last is a
 /// bridge whose secondary bus is the next hop's bus (Linux

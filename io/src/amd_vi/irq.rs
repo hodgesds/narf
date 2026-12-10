@@ -229,9 +229,18 @@ impl AmdVi {
     /// `amd_iommu_resume` → `reenable_iommus`).
     pub fn resume_units(&self) -> Result<(), BringUpError> {
         let mut result = Ok(());
+        let cfg = *self.evt_cfg.lock();
         for u in &self.units {
-            if let Err(e) = enable_unit(u, self.dev_table.phys, self.ir) {
-                result = Err(e);
+            match enable_unit(u, self.dev_table.phys, self.ir) {
+                // The event-log interrupt too (Linux `amd_iommu_resume` ->
+                // `amd_iommu_enable_interrupts`); the unit's MSI is
+                // rewritten, as the PCI core restores it for Linux.
+                Ok(()) => {
+                    if let Some(cfg) = cfg {
+                        self.program_event_irq(u, cfg);
+                    }
+                }
+                Err(e) => result = Err(e),
             }
         }
         result

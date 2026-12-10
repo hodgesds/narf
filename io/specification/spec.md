@@ -332,7 +332,13 @@ pub mod amd_vi {
                                          // recent_events / read_dte / unit_rings / alias_of
                                          // x86_64: ir_mode / special_devid / irq_alloc /
                                          // irq_write / irq_free / irq_table_phys /
-                                         // read_irte / resume_units
+                                         // read_irte / resume_units / disable_units /
+                                         // set_event_interrupt / handle_event_interrupt /
+                                         // event_interrupt; attach_identity
+    pub struct EventIrq { route: EventIrqRoute, vector: u8, dest: u32 }  // x86_64
+    pub enum EventIrqRoute { Msi, IntCapXt }
+    pub const EVENT_IRQ_NAME: &str;      // "AMD-Vi"
+    pub const fn intcapxt(vector: u8, dest: u32) -> u64;  // union intcapxt
     pub fn boot_enable() -> Result<&'static AmdVi, EnableError>; // used by iommu::init
     pub fn boot_enable_ir(ir_x2apic: Option<bool>) -> Result<&'static AmdVi, EnableError>;
     pub fn active() -> Option<&'static AmdVi>;
@@ -347,6 +353,11 @@ pub mod amd_vi {
 `drivers/iommu/irq_remapping.c`, `intel/irq_remapping.c`, `amd/iommu.c`):
 
 ```rust
+pub mod pci_cfg {                             // x86_64: configuration mechanism #1
+    pub trait ConfigRead { fn read8(&self, bus: u8, devfn: u8, off: u8) -> u8; }
+    pub trait ConfigSpace: ConfigRead + Sync { read16, read32, write16, write32 }
+    pub struct PortConfig;                    // ports 0xCF8 / 0xCFC, serialized
+}
 pub mod irq_remap {
     pub fn enable(amd: bool) -> Outcome;      // from iommu::init, before any driver probes
     pub fn outcome() -> Outcome;
@@ -489,12 +500,26 @@ pub mod irq_remap {
   IommuEn → `INVALIDATE_IOMMU_ALL` (EFR.IA) or per-DTE + per-domain
   invalidation → event log (512 entries) + EvtLogEn. A failure disables
   the units again before the tables are freed.
-- **Event log** is polled (no MSI) after every command wait and by
-  `amd_vi::poll_events`: per-type counters (IO_PAGE_FAULT = type 2), the
-  last 16 decoded events, Linux's erratum-732 zero-entry retry and
-  overflow restart (`amd_iommu_restart_event_logging`).
+- **Event log** is drained after every command wait, by
+  `amd_vi::poll_events`, and by the event-log interrupt: per-type counters
+  (IO_PAGE_FAULT = type 2), the last 16 decoded events, the first 16
+  written to the console (`iommu_print_event`), Linux's erratum-732
+  zero-entry retry and overflow restart
+  (`amd_iommu_restart_event_logging`).
+- **Event-log interrupt** (x86_64; Linux `iommu_init_irq`): once a backend
+  is active, a vector of its own on the boot CPU, named `AMD-Vi`, and
+  `EVT_INT_EN`. Each unit signals it through its own PCI function's MSI
+  (`iommu_setup_msi`, programmed through `pci_cfg::PortConfig`), in
+  compatibility format because the IOMMU's own interrupts are not
+  remapped. A destination above 255 takes the XT register
+  (`MMIO_INTCAPXT_EVT`, `CONTROL_INTCAPXT_EN`) in x2APIC-mode remapping and
+  is refused otherwise; Linux uses `intcapxt` for every unit in that mode,
+  NARF only when the destination needs it (QEMU's amd-iommu has no XT
+  registers). The handler acknowledges `EVT_INT`, drains and re-checks
+  the status (`amd_iommu_handle_irq`, erratum ERBT1312). `resume_units`
+  programs it again.
 - **Not enabled:** 2K-IRTE mode, guest (vAPIC) interrupt posting, ATS,
-  PPR/EPH, guest translation, SNP, the event interrupt. Without interrupt
+  PPR/EPH, guest translation, SNP. Without interrupt
   remapping (`intremap=off`) DTE `IV`/`IntCtl` stay 0 and interrupts pass
   through untranslated.
   Linux's AMD-Vi errata code targets family 15h (746, ATS write check) or

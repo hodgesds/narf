@@ -866,3 +866,171 @@ fn interrupt_remapping_against_register_model() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("io/iommu/amdvi", interrupt_remapping_against_register_model);
+
+// ── Event-log interrupt ───────────────────────────────────────────
+
+/// Configuration space of the unit's own function (00:00.2 in the
+/// synthetic IVRS): a 64-bit MSI capability at 0x50, nothing at any other
+/// requester ID.
+#[cfg(target_arch = "x86_64")]
+struct UnitConfig(IrqSafeSpinLock<[u8; 256]>);
+
+#[cfg(target_arch = "x86_64")]
+impl UnitConfig {
+    const DEVFN: u8 = 0x02;
+    const MSI: u8 = 0x50;
+
+    fn new() -> Self {
+        let mut s = [0u8; 256];
+        s[0x06] = 0x10; // status: capability list
+        s[0x34] = Self::MSI;
+        s[Self::MSI as usize] = 0x05; // MSI, last capability
+        s[Self::MSI as usize + 2] = 0x80; // 64-bit, one vector, off
+        Self(IrqSafeSpinLock::new(s))
+    }
+
+    fn get(&self, bus: u8, devfn: u8, off: u8, len: usize) -> u32 {
+        if (bus, devfn) != (0, Self::DEVFN) {
+            return u32::MAX;
+        }
+        let s = self.0.lock();
+        (0..len).fold(0, |v, i| v | u32::from(s[off as usize + i]) << (8 * i))
+    }
+
+    fn put(&self, bus: u8, devfn: u8, off: u8, len: usize, val: u32) {
+        if (bus, devfn) != (0, Self::DEVFN) {
+            return;
+        }
+        let mut s = self.0.lock();
+        for i in 0..len {
+            s[off as usize + i] = (val >> (8 * i)) as u8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::pci_cfg::ConfigRead for UnitConfig {
+    fn read8(&self, bus: u8, devfn: u8, off: u8) -> u8 {
+        self.get(bus, devfn, off, 1) as u8
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::pci_cfg::ConfigSpace for UnitConfig {
+    fn read16(&self, bus: u8, devfn: u8, off: u8) -> u16 {
+        self.get(bus, devfn, off, 2) as u16
+    }
+    fn read32(&self, bus: u8, devfn: u8, off: u8) -> u32 {
+        self.get(bus, devfn, off, 4)
+    }
+    fn write16(&self, bus: u8, devfn: u8, off: u8, val: u16) {
+        self.put(bus, devfn, off, 2, u32::from(val));
+    }
+    fn write32(&self, bus: u8, devfn: u8, off: u8, val: u32) {
+        self.put(bus, devfn, off, 4, val);
+    }
+}
+
+/// Linux `iommu_init_irq` / `amd_iommu_handle_irq`: the event-log
+/// interrupt goes through the unit's MSI in compatibility format, or, for
+/// a destination above 255 in XT mode, through the XT register with the
+/// MSI off; the handler acknowledges `EVT_INT` and drains the log; resume
+/// re-arms it; a wide destination without XT mode is refused.
+#[cfg(target_arch = "x86_64")]
+fn event_interrupt_against_register_model() -> TestResult {
+    use crate::pci_cfg::ConfigSpace;
+    const MSI: u8 = UnitConfig::MSI;
+    const DEVFN: u8 = UnitConfig::DEVFN;
+    result((|| {
+        let cfg: &'static UnitConfig = Box::leak(Box::new(UnitConfig::new()));
+        let (hw, model) = bring_up_ir_model(FEATURE_IA | FEATURE_GA | FEATURE_X2APIC, 0, true)?;
+        if hw.ir_mode() != (IrMode::Ga { xt: true }) {
+            return Err("the model is not in XT mode");
+        }
+        let control = || model.get(MMIO_CONTROL);
+        let on = |bit: u32| control() & (1 << bit) != 0;
+
+        // An 8-bit destination: the unit's MSI.
+        if hw.set_event_interrupt(cfg, 0x45, 0x12) != 1 {
+            return Err("the unit refused its MSI");
+        }
+        if !on(CONTROL_EVT_INT_EN) || on(CONTROL_INTCAPXT_EN) {
+            return Err("MSI route: EVT_INT_EN off, or INTCAPXT_EN on");
+        }
+        if cfg.read16(0, DEVFN, MSI + 2) & 0x71 != 0x01
+            || cfg.read32(0, DEVFN, MSI + 4) != 0xFEE1_2000
+            || cfg.read32(0, DEVFN, MSI + 8) != 0
+            || cfg.read16(0, DEVFN, MSI + 12) != 0x45
+        {
+            return Err("MSI capability: one vector enabled, address, data");
+        }
+        let msi = EventIrq {
+            route: EventIrqRoute::Msi,
+            vector: 0x45,
+            dest: 0x12,
+        };
+        if hw.event_interrupt(0) != Some(msi) {
+            return Err("the route is not recorded");
+        }
+
+        // An event as the unit logs it: the entry, the tail, EVT_INT.
+        let (_, evt, _) = hw.unit_rings(0).ok_or("unit")?;
+        let e = [WIFI as u32, 3 | (0x020 << 16) | (2 << 28), 0xdead_b000, 0x1];
+        let p = narf_memory::PhysAddr::new(evt).kernel_mut_ptr::<u32>();
+        for (i, w) in e.iter().enumerate() {
+            // SAFETY: the backend's event log.
+            unsafe { core::ptr::write_volatile(p.add(i), *w) };
+        }
+        model.set(MMIO_EVT_TAIL, 16);
+        model.set(MMIO_STATUS, MMIO_STATUS_EVT_INT);
+        if hw.handle_event_interrupt() != 1 || hw.event_count(EVENT_TYPE_IO_FAULT) != 1 {
+            return Err("the handler did not drain the event");
+        }
+        if model.get(MMIO_STATUS) & MMIO_STATUS_EVT_INT != 0 {
+            return Err("EVT_INT not acknowledged");
+        }
+        if hw.handle_event_interrupt() != 0 {
+            return Err("the handler drained with nothing pending");
+        }
+
+        // A destination above 255: the XT register, the MSI off.
+        let wide = 0x0102_0304;
+        if intcapxt(0x46, wide) != (0x02_0304 << 8) | (0x46 << 32) | (0x01 << 56) {
+            return Err("intcapxt layout");
+        }
+        if hw.set_event_interrupt(cfg, 0x46, wide) != 1 {
+            return Err("XT mode refused a wide destination");
+        }
+        if model.get(MMIO_INTCAPXT_EVT) != intcapxt(0x46, wide)
+            || !on(CONTROL_INTCAPXT_EN)
+            || !on(CONTROL_EVT_INT_EN)
+        {
+            return Err("XT route: register, INTCAPXT_EN, EVT_INT_EN");
+        }
+        if cfg.read16(0, DEVFN, MSI + 2) & 1 != 0 {
+            return Err("the MSI left on beside the XT route");
+        }
+
+        // Turned off with the unit; resume arms it again.
+        hw.disable_units();
+        if on(CONTROL_EVT_INT_EN) {
+            return Err("disable left EVT_INT_EN on");
+        }
+        hw.resume_units().map_err(|_| "resume")?;
+        if !on(CONTROL_EVT_INT_EN) || !on(CONTROL_INTCAPXT_EN) {
+            return Err("resume did not arm the event interrupt again");
+        }
+
+        // Legacy entries: no x2APIC mode, so nothing reaches APIC 0x100.
+        let (legacy, legacy_model) = bring_up_ir_model(FEATURE_IA, 0, true)?;
+        if legacy.set_event_interrupt(cfg, 0x47, 0x100) != 0
+            || legacy.event_interrupt(0).is_some()
+            || legacy_model.get(MMIO_CONTROL) & (1 << CONTROL_EVT_INT_EN) != 0
+        {
+            return Err("a wide destination taken without XT mode");
+        }
+        Ok(())
+    })())
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("io/iommu/amdvi", event_interrupt_against_register_model);

@@ -28,6 +28,8 @@ pub mod iova;
 #[cfg(target_arch = "x86_64")]
 pub mod irq_remap;
 pub mod p2pdma;
+#[cfg(target_arch = "x86_64")]
+pub mod pci_cfg;
 pub mod pool;
 pub mod sg;
 mod tests;

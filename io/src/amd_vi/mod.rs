@@ -34,10 +34,14 @@
 //! 32-bit legacy format; `INVALIDATE_INTERRUPT_TABLE` after each entry
 //! change. Without it `IV` stays 0 and interrupts pass untranslated.
 //!
+//! The event log is drained after every completion wait, by
+//! [`poll_events`], and by the event-log interrupt (x86_64; Linux
+//! `iommu_init_irq`, see `event_irq`), and its first entries are logged
+//! (Linux `iommu_print_event`).
+//!
 //! Not enabled, on purpose: 2K-IRTE mode, ATS
 //! (`DTE.I = 0`, so `INVALIDATE_IOTLB_PAGES` is never needed), PPR / EPH,
-//! guest translation, the event-log interrupt (the log is polled after
-//! every completion wait and by [`poll_events`]). Linux's AMD-Vi errata
+//! guest translation. Linux's AMD-Vi errata
 //! workarounds in `init.c` target family 15h (746, ATS write check) or
 //! SNP systems; none applies to family 17h (Renoir) / 19h (Phoenix)
 //! without SNP. Erratum 63 (SysMgt = 01b ⇒ `IW`) and the 732 event-log
@@ -47,15 +51,20 @@
 extern crate alloc;
 
 #[cfg(target_arch = "x86_64")]
+mod event_irq;
+#[cfg(target_arch = "x86_64")]
 mod irq;
 pub mod ivrs;
 
+#[cfg(target_arch = "x86_64")]
+pub use event_irq::{intcapxt, EventIrq, EventIrqRoute, EVENT_IRQ_NAME};
 #[cfg(target_arch = "x86_64")]
 pub use irq::IrqAllocError;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{compiler_fence, fence, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -71,6 +80,8 @@ pub const MMIO_CMD_BUF: u64 = 0x0008;
 pub const MMIO_EVT_BUF: u64 = 0x0010;
 pub const MMIO_CONTROL: u64 = 0x0018;
 pub const MMIO_EXT_FEATURES: u64 = 0x0030;
+/// XT event-log interrupt control (Linux `MMIO_INTCAPXT_EVT_OFFSET`).
+pub const MMIO_INTCAPXT_EVT: u64 = 0x0170;
 pub const MMIO_CMD_HEAD: u64 = 0x2000;
 pub const MMIO_CMD_TAIL: u64 = 0x2008;
 pub const MMIO_EVT_HEAD: u64 = 0x2010;
@@ -80,6 +91,8 @@ pub const MMIO_STATUS: u64 = 0x2020;
 pub const MMIO_REGION_LEN: u64 = 0x4000;
 
 pub const MMIO_STATUS_EVT_OVERFLOW: u64 = 1 << 0;
+/// An event was logged with `EVT_INT_EN` set (write 1 to clear).
+pub const MMIO_STATUS_EVT_INT: u64 = 1 << 1;
 pub const MMIO_STATUS_EVT_RUN: u64 = 1 << 3;
 
 // ── Control register bits (Linux `CONTROL_*`) ──────────────────────
@@ -101,6 +114,9 @@ pub const CONTROL_GALOG_EN: u32 = 28;
 pub const CONTROL_GAINT_EN: u32 = 29;
 /// 32-bit destinations in 128-bit entries (Linux `CONTROL_XT_EN`).
 pub const CONTROL_XT_EN: u32 = 50;
+/// The unit's own interrupts through the XT registers, not its PCI MSI
+/// (Linux `CONTROL_INTCAPXT_EN`).
+pub const CONTROL_INTCAPXT_EN: u32 = 51;
 pub const CONTROL_IRTCACHEDIS: u32 = 59;
 pub const CTRL_INV_TO_MASK: u64 = 7;
 pub const CTRL_INV_TO_1S: u64 = 4;
@@ -456,15 +472,34 @@ impl AmdViEvent {
     pub fn is_write(&self) -> bool {
         self.flags & 0x020 != 0
     }
+
+    /// Linux `iommu_print_event`'s name for the event type.
+    pub fn kind_name(&self) -> &'static str {
+        match self.kind {
+            EVENT_TYPE_ILL_DEV => "ILLEGAL_DEV_TABLE_ENTRY",
+            EVENT_TYPE_IO_FAULT => "IO_PAGE_FAULT",
+            EVENT_TYPE_DEV_TAB_ERR => "DEV_TAB_HARDWARE_ERROR",
+            EVENT_TYPE_PAGE_TAB_ERR => "PAGE_TAB_HARDWARE_ERROR",
+            EVENT_TYPE_ILL_CMD => "ILLEGAL_COMMAND_ERROR",
+            EVENT_TYPE_CMD_HARD_ERR => "COMMAND_HARDWARE_ERROR",
+            EVENT_TYPE_IOTLB_INV_TO => "IOTLB_INV_TIMEOUT",
+            EVENT_TYPE_INV_DEV_REQ => "INVALID_DEVICE_REQUEST",
+            _ => "UNKNOWN",
+        }
+    }
 }
 
 const RECENT_EVENTS: usize = 16;
+/// Events written to the console; later ones are only counted.
+const LOGGED_EVENTS: u64 = 16;
 
 /// Event counters (index = event type) and the last few events.
 #[derive(Debug)]
 struct EventStats {
     by_type: [AtomicU64; 16],
     overflows: AtomicU64,
+    /// Events seen, for the console cap.
+    seen: AtomicU64,
     recent: IrqSafeSpinLock<Vec<AmdViEvent>>,
 }
 
@@ -479,6 +514,9 @@ struct CmdRing {
 
 struct Unit {
     index: u8,
+    /// Requester ID of the unit's own PCI function.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    devid: u16,
     regs: Box<dyn AmdViRegs>,
     mmio_phys: u64,
     efr: u64,
@@ -489,6 +527,9 @@ struct Unit {
     sem: Block,
     ring: IrqSafeSpinLock<CmdRing>,
     evt_lock: IrqSafeSpinLock<()>,
+    /// The event-log interrupt, packed by `event_irq` (0: none).
+    #[cfg(target_arch = "x86_64")]
+    evt_irq: AtomicU64,
 }
 
 /// Why [`bring_up`] failed.
@@ -560,6 +601,10 @@ pub struct AmdVi {
     /// IVHD special devices of segment 0: `(kind, handle, devid)`.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     specials: Vec<(u8, u8, u16)>,
+    /// How the units' PCI functions are reached, once the event-log
+    /// interrupt is set (for resume).
+    #[cfg(target_arch = "x86_64")]
+    evt_cfg: IrqSafeSpinLock<Option<&'static dyn crate::pci_cfg::ConfigSpace>>,
 }
 
 impl core::fmt::Debug for AmdVi {
@@ -742,6 +787,20 @@ impl AmdVi {
                 break;
             }
             self.events.by_type[ev.kind as usize].fetch_add(1, Ordering::Relaxed);
+            if self.events.seen.fetch_add(1, Ordering::Relaxed) < LOGGED_EVENTS {
+                let _ = writeln!(
+                    narf_console::Writer,
+                    "  amd-vi: unit {} event {} from {:02x}:{:02x}.{} domain/pasid {:#x} address {:#x} flags {:#x}",
+                    ev.unit,
+                    ev.kind_name(),
+                    ev.devid >> 8,
+                    (ev.devid >> 3) & 0x1f,
+                    ev.devid & 7,
+                    ev.domid_or_pasid,
+                    ev.address,
+                    ev.flags,
+                );
+            }
             {
                 let mut recent = self.events.recent.lock();
                 if recent.len() == RECENT_EVENTS {
@@ -782,6 +841,26 @@ impl AmdVi {
     /// The last few logged events, oldest first.
     pub fn recent_events(&self) -> Vec<AmdViEvent> {
         self.events.recent.lock().clone()
+    }
+
+    /// Linux's identity domain (`set_dte_passthrough`): `bdf` and its alias
+    /// pass DMA untranslated again, as every device does at bring-up.
+    /// `DomainMismatch` while a translated domain holds either.
+    pub fn attach_identity(&self, bdf: Bdf) -> Result<(), IoError> {
+        let unit = self.unit_for(bdf)?;
+        let (ids, n) = self.requesters(bdf);
+        let mut cmds = [[0u32; 4]; 2];
+        {
+            let owners = self.owners.lock();
+            if ids[..n].iter().any(|d| owners.contains_key(d)) {
+                return Err(IoError::DomainMismatch);
+            }
+            for (i, &d) in ids[..n].iter().enumerate() {
+                self.write_dte(d, dte_passthrough(self.initial(d)));
+                cmds[i] = cmd_inv_dte(d);
+            }
+        }
+        self.run_on(unit, &cmds[..n])
     }
 
     fn run_on(&self, unit: usize, cmds: &[Cmd]) -> Result<(), IoError> {
@@ -1118,6 +1197,7 @@ pub fn bring_up_ir(
         }
         units.push(Unit {
             index: i as u8,
+            devid: iv.devid,
             regs,
             mmio_phys: iv.mmio_phys,
             efr,
@@ -1131,6 +1211,8 @@ pub fn bring_up_ir(
                 seq: 0,
             }),
             evt_lock: IrqSafeSpinLock::new(()),
+            #[cfg(target_arch = "x86_64")]
+            evt_irq: AtomicU64::new(0),
         });
     }
     let ir = match ir_x2apic {
@@ -1161,11 +1243,14 @@ pub fn bring_up_ir(
         events: EventStats {
             by_type: core::array::from_fn(|_| AtomicU64::new(0)),
             overflows: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
             recent: IrqSafeSpinLock::new(Vec::new()),
         },
         ir,
         irq_tables: IrqSafeSpinLock::new(BTreeMap::new()),
         specials,
+        #[cfg(target_arch = "x86_64")]
+        evt_cfg: IrqSafeSpinLock::new(None),
     };
     // Every DTE pass-through before any unit is enabled; with remapping,
     // interrupts blocked until a table is hooked in (Linux
@@ -1259,5 +1344,8 @@ pub fn boot_enable_ir(ir_x2apic: Option<bool>) -> Result<&'static AmdVi, EnableE
         bring_up_ir(&info, &map, ir_x2apic).map_err(EnableError::BringUp)?,
     ));
     *active = Some(hw);
+    drop(active);
+    #[cfg(target_arch = "x86_64")]
+    event_irq::install(hw);
     Ok(hw)
 }
