@@ -16,17 +16,9 @@
 //! image range out of usable RAM; [`accepted`] is what `bgrt_init` then
 //! publishes.
 
+use crate::firmware::{ACPI_20_TABLE_GUID, ACPI_TABLE_GUID};
 use narf_efi::runtime::EfiMemoryDescriptor;
 use narf_lib::sync::IrqSafeSpinLock;
-
-/// `ACPI_20_TABLE_GUID` and `ACPI_TABLE_GUID` in wire byte order: the
-/// RSDP, as `efi.acpi20` / `efi.acpi` find it.
-pub const ACPI_20_TABLE_GUID: [u8; 16] = [
-    0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
-];
-pub const ACPI_TABLE_GUID: [u8; 16] = [
-    0x30, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
-];
 
 const EFI_PAGE_SIZE: u64 = 4096;
 const EFI_BOOT_SERVICES_DATA: u32 = 4;

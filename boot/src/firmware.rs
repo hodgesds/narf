@@ -307,6 +307,18 @@ pub const SMBIOS_TABLE_GUID: [u8; 16] = [
     0x31, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
 ];
 
+/// `ACPI_20_TABLE_GUID` 8868e871-e4f1-11d3-bc22-0080c73c8881 in EFI
+/// byte order (`EFI_GUID` = u32, u16, u16 little-endian, then 8 bytes):
+/// the RSDP, as `efi.acpi20` finds it.
+pub const ACPI_20_TABLE_GUID: [u8; 16] = [
+    0x71, 0xe8, 0x68, 0x88, 0xf1, 0xe4, 0xd3, 0x11, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81,
+];
+/// `ACPI_TABLE_GUID` eb9d2d30-2d88-11d3-9a16-0090273fc14d: the RSDP
+/// (rev 1, RSDT only), as `efi.acpi` finds it.
+pub const ACPI_TABLE_GUID: [u8; 16] = [
+    0x30, 0x2d, 0x9d, 0xeb, 0x88, 0x2d, 0xd3, 0x11, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d,
+];
+
 /// The configuration-table entries Linux's `efi_config_parse_tables`
 /// keeps in `struct efi` for consumers that run after
 /// `SetVirtualAddressMap`. Firmware converts the system table's
@@ -330,6 +342,26 @@ pub struct EfiConfigTables {
     /// `efi.tpm_final_log`: the `EFI_TCG2_FINAL_EVENTS_TABLE_GUID`
     /// final-events table (events logged after the first `GetEventLog`).
     pub tpm_final_log: Option<u64>,
+    /// `efi.acpi20`: the `ACPI_20_TABLE_GUID` entry point (RSDP rev 2,
+    /// XSDT). Preferred over `acpi` — see [`EfiConfigTables::acpi_rsdp`].
+    pub acpi20: Option<u64>,
+    /// `efi.acpi`: the `ACPI_TABLE_GUID` entry point (RSDP rev 1,
+    /// RSDT only). Fallback when no ACPI 2.0 entry exists.
+    pub acpi: Option<u64>,
+}
+
+impl EfiConfigTables {
+    /// The RSDP address for `BootInfo::acpi_rsdp_phys`: the ACPI 2.0
+    /// entry when present (its RSDP carries the XSDT pointer), else the
+    /// ACPI 1.0 entry (RSDT only). `None` when firmware published
+    /// neither — e.g. a DTB-only boot. The P0 census found the CI
+    /// AAVMF image publishes RSDP rev 2 with XSDT only
+    /// (`RsdtAddress = 0`, no RSDT), so the 2.0 entry is the one that
+    /// matters on aarch64; the 1.0 entry is kept for firmware that
+    /// publishes only it.
+    pub fn acpi_rsdp(&self) -> Option<u64> {
+        self.acpi20.or(self.acpi)
+    }
 }
 
 /// `efi_systab_init`'s signature check + `efi_config_parse_tables` for
@@ -372,6 +404,10 @@ pub fn efi_config_parse_tables(
             &mut out.tpm_log
         } else if guid == narf_efi::tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0 {
             &mut out.tpm_final_log
+        } else if guid == ACPI_20_TABLE_GUID {
+            &mut out.acpi20
+        } else if guid == ACPI_TABLE_GUID {
+            &mut out.acpi
         } else {
             continue;
         };
@@ -459,6 +495,56 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("boot/firmware", smoke_firmware_config_tables_tpm_found);
+
+    fn smoke_firmware_config_tables_acpi_rsdp() -> TestResult {
+        // Fake physical memory: system table at 0x1000, config table
+        // at 0x2000. Each case builds its own entry list.
+        fn parse(entries: &[([u8; 16], u64)]) -> Option<EfiConfigTables> {
+            let mut mem = [0u8; 0x3000];
+            mem[0x1000..0x1008].copy_from_slice(&EFI_SYSTEM_TABLE_SIGNATURE.to_le_bytes());
+            mem[0x1000 + 104..0x1000 + 112].copy_from_slice(&(entries.len() as u64).to_le_bytes());
+            mem[0x1000 + 112..0x1000 + 120].copy_from_slice(&0x2000u64.to_le_bytes());
+            for (i, (guid, addr)) in entries.iter().enumerate() {
+                let base = 0x2000 + i * 24;
+                mem[base..base + 16].copy_from_slice(guid);
+                mem[base + 16..base + 24].copy_from_slice(&addr.to_le_bytes());
+            }
+            let read = |phys: u64, out: &mut [u8]| -> bool {
+                let start = phys as usize;
+                let Some(end) = start.checked_add(out.len()) else {
+                    return false;
+                };
+                if end > mem.len() {
+                    return false;
+                }
+                out.copy_from_slice(&mem[start..end]);
+                true
+            };
+            efi_config_parse_tables(0x1000, &read)
+        }
+        // Both GUIDs present (the AAVMF case): 2.0 wins.
+        let Some(tables) = parse(&[(ACPI_20_TABLE_GUID, 0x6000), (ACPI_TABLE_GUID, 0x7000)]) else {
+            return TestResult::Fail("ACPI entries yielded no tables");
+        };
+        if tables.acpi20 != Some(0x6000) || tables.acpi != Some(0x7000) {
+            return TestResult::Fail("efi.acpi20 / efi.acpi not recorded");
+        }
+        if tables.acpi_rsdp() != Some(0x6000) {
+            return TestResult::Fail("acpi_rsdp did not prefer the 2.0 entry");
+        }
+        // 1.0 only: the fallback is the RSDP.
+        let legacy = parse(&[(ACPI_TABLE_GUID, 0x7000)]);
+        if legacy.and_then(|t| t.acpi_rsdp()) != Some(0x7000) {
+            return TestResult::Fail("acpi_rsdp did not fall back to the 1.0 entry");
+        }
+        // Neither: no RSDP (DTB-only boot).
+        let none = parse(&[(SMBIOS3_TABLE_GUID, 0x5000)]);
+        if none.and_then(|t| t.acpi_rsdp()).is_some() {
+            return TestResult::Fail("acpi_rsdp found without an ACPI entry");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("boot/firmware", smoke_firmware_config_tables_acpi_rsdp);
 
     fn smoke_firmware_config_tables_absent() -> TestResult {
         let mem = [0u8; 0x3000];

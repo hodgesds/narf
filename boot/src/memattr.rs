@@ -150,8 +150,8 @@ fn smoke_boot_memattr_found_before_svam_and_kept() -> narf_kernel_test::TestResu
         0x94,
     ];
     let entries: [([u8; 16], u64); 6] = [
-        (crate::bgrt::ACPI_TABLE_GUID, 0x9802_3000),
-        (crate::bgrt::ACPI_20_TABLE_GUID, 0x9802_3014),
+        (crate::firmware::ACPI_TABLE_GUID, 0x9802_3000),
+        (crate::firmware::ACPI_20_TABLE_GUID, 0x9802_3014),
         (
             narf_efi::tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0,
             0x97fe_f000,

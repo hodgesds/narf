@@ -634,7 +634,14 @@ pub unsafe fn parse_raw(raw: &RawBootInfo) -> Result<BootInfo, BootError> {
         // high-VA window.
         uart_virt: VirtAddr::new(0xFFFF_FF80_0000_0000 | PL011_QEMU_VIRT),
         dtb_phys,
-        acpi_rsdp_phys: None,
+        // ACPI-preferred with DT fallback (#3222): the RSDP address
+        // the EFI configuration table published, if any. `None` on
+        // DTB-only boots (no EFI handoff) and when firmware published
+        // neither ACPI GUID. The DT path is untouched — this only
+        // records what the firmware already offered.
+        acpi_rsdp_phys: crate::firmware::efi_config_tables()
+            .and_then(|tables| tables.acpi_rsdp())
+            .map(PhysAddr::new),
         initramfs,
         framebuffer: None,
     })
