@@ -269,7 +269,12 @@ pub async fn flush_deactivations() {
             } else if deferred.running == 0 {
                 Poll::Ready(true)
             } else {
-                deferred.waiters.push(cx.waker().clone());
+                // One entry per waiter, as `add_wait_queue` links one: a
+                // caller re-polling between wakes (the kernel tests drive
+                // their own rounds) otherwise grew the list without bound.
+                if !deferred.waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                    deferred.waiters.push(cx.waker().clone());
+                }
                 Poll::Pending
             }
         })
