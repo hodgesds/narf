@@ -109,6 +109,21 @@ pub unsafe fn eoi() {
     }
 }
 
+/// End of interrupt for `vector`: [`eoi`] at the local APIC, then at the
+/// IOAPIC for a remapped level-triggered line whose redirection entry
+/// carries a remapping index instead of `vector` (Linux
+/// `ioapic_ir_ack_level`; `narf_acpi::ioapic::eoi_vector`, one load for
+/// every other vector).
+///
+/// # Safety
+/// As [`eoi`].
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn eoi_vector(vector: u8) {
+    // SAFETY: the caller's contract.
+    unsafe { eoi() };
+    narf_acpi::ioapic::eoi_vector(vector);
+}
+
 /// Stub: aarch64 GIC EOI lands with the GICv3 skeleton.
 ///
 /// # Safety

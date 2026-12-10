@@ -121,7 +121,7 @@ pub enum IrError { NoUnit, NoSpace, Unreachable, Hardware, BadCount, Disabled }
 pub trait IrChip: Sync {
     fn name(&self) -> &'static str;
     fn x2apic(&self) -> bool;                 // 32-bit destinations
-    fn ioapic_index_is_vector(&self) -> bool; // AMD-Vi
+    fn ioapic_index(&self, pin: u32) -> Option<u32>; // AMD-Vi: Some(pin)
     fn covers(&self, source: IrSource) -> bool;
     fn alloc(&self, source, count: u32, index: Option<u32>) -> Result<IrteRef, IrError>;
     fn free(&self, source, first: IrteRef, count: u32);

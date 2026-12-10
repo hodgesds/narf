@@ -765,8 +765,8 @@ fn interrupt_remapping_against_register_model() -> TestResult {
         if alias != ALIAS_TARGET {
             return Err("table not keyed by the alias");
         }
-        if at < 256 {
-            return Err("a non-IOAPIC entry below the IOAPIC vector range");
+        if at < 32 {
+            return Err("a non-IOAPIC entry below the IOAPIC pin range");
         }
         let phys = hw.irq_table_phys(0x0305).ok_or("no table")?;
         if hw.irq_table_phys(ALIAS_TARGET) != Some(phys) {
@@ -799,11 +799,11 @@ fn interrupt_remapping_against_register_model() -> TestResult {
             (Some(a), Some(b), Some(w)) if a < w && b < w => {}
             _ => return Err("INVALIDATE_INTERRUPT_TABLE for both, then completion wait"),
         }
-        // An IOAPIC entry at its vector; a second claim on it fails.
-        if hw.irq_alloc(0x00a0, 1, Some(0x30)) != Ok((0x00a0, 0x30)) {
+        // An IOAPIC entry at its pin; a second claim on it fails.
+        if hw.irq_alloc(0x00a0, 1, Some(5)) != Ok((0x00a0, 5)) {
             return Err("alloc at an index");
         }
-        if hw.irq_alloc(0x00a0, 1, Some(0x30)) != Err(IrqAllocError::NoSpace) {
+        if hw.irq_alloc(0x00a0, 1, Some(5)) != Err(IrqAllocError::NoSpace) {
             return Err("an index handed out twice");
         }
         // A per-domain attach rewrites the DTE but keeps the interrupt

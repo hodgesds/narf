@@ -1680,7 +1680,7 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
     });
     // SAFETY: APIC is initialised before interrupts are enabled.
     unsafe {
-        narf_interrupts::eoi();
+        narf_interrupts::eoi_vector(frame.vector as u8);
     }
     narf_lib::context::exit_trap_handler();
 }

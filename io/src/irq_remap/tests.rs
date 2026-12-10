@@ -85,7 +85,9 @@ fn amd_encodings_match_linux() -> TestResult {
     }
     let flags = (1 << 13) | (1 << 15) | (1 << 16);
     if ioapic_rte(0x31, flags | (1 << 8)) != (0x31 | flags, 0) {
-        return TestResult::Fail("IOAPIC RTE: vector = index, only polarity/trigger/mask kept");
+        return TestResult::Fail(
+            "IOAPIC RTE: vector field = index, only polarity/trigger/mask kept",
+        );
     }
     TestResult::Pass
 }

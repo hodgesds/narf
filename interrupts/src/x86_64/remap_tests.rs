@@ -15,15 +15,16 @@ const ENTRIES: usize = 64;
 /// A 64-entry table: which source owns each entry and what it delivers.
 struct Model {
     x2apic: bool,
-    index_is_vector: bool,
+    /// AMD-Vi: an IOAPIC pin's entry is fixed at its pin number.
+    index_is_pin: bool,
     table: IrqSafeSpinLock<[(Option<IrSource>, Option<IrTarget>); ENTRIES]>,
 }
 
 impl Model {
-    fn new(x2apic: bool, index_is_vector: bool) -> Self {
+    fn new(x2apic: bool, index_is_pin: bool) -> Self {
         Self {
             x2apic,
-            index_is_vector,
+            index_is_pin,
             table: IrqSafeSpinLock::new([(None, None); ENTRIES]),
         }
     }
@@ -44,8 +45,8 @@ impl IrChip for Model {
     fn x2apic(&self) -> bool {
         self.x2apic
     }
-    fn ioapic_index_is_vector(&self) -> bool {
-        self.index_is_vector
+    fn ioapic_index(&self, pin: u32) -> Option<u32> {
+        self.index_is_pin.then_some(pin)
     }
     fn covers(&self, _source: IrSource) -> bool {
         true
@@ -211,37 +212,44 @@ fn smoke_remap_retarget_and_dest_width() -> TestResult {
 }
 kernel_test_in!("interrupts/remap", smoke_remap_retarget_and_dest_width);
 
-/// With index-is-vector (AMD-Vi IOAPIC), a pin moves to the entry of its
-/// new vector, and release frees what it held.
-fn smoke_remap_index_is_vector_and_release() -> TestResult {
+/// With fixed IOAPIC indexes (AMD-Vi), each pin owns the entry at its pin
+/// number whatever its vector, so two pins on one vector each get their
+/// own entry (Linux `irq_remapping_alloc`); a re-route keeps the entry and
+/// rewrites it, and release frees what it held.
+fn smoke_remap_ioapic_index_is_pin_and_release() -> TestResult {
     let chip = Model::new(true, true);
     let reg = Registry::new();
     let pin = IrSource::Ioapic(0);
-    let Ok(a) = reg.bind(&chip, pin, 4, 1, Some(0x21), edge(0x21, 0)) else {
-        return TestResult::Fail("bind at index failed");
+    let index = |p| chip.ioapic_index(p);
+    let Ok(a) = reg.bind(&chip, pin, 4, 1, index(4), edge(0x21, 0)) else {
+        return TestResult::Fail("bind at the pin's index failed");
     };
-    if a.index != 0x21 {
-        return TestResult::Fail("entry not at the vector");
+    if a.index != 4 {
+        return TestResult::Fail("entry not at the pin");
     }
-    let Ok(b) = reg.bind(&chip, pin, 4, 1, Some(0x22), edge(0x22, 0)) else {
-        return TestResult::Fail("rebind at a new index failed");
+    let Ok(b) = reg.bind(&chip, pin, 4, 1, index(4), edge(0x22, 1)) else {
+        return TestResult::Fail("re-route failed");
     };
-    if b.index != 0x22 || chip.at(0x21).0.is_some() || chip.owned() != 1 {
-        return TestResult::Fail("re-route left the old entry or missed the new index");
+    if b != a || chip.owned() != 1 || chip.at(4).1 != Some(edge(0x22, 1)) {
+        return TestResult::Fail("re-route moved the entry or left it unchanged");
     }
-    // Another pin wanting the same vector cannot share the entry.
-    if reg
-        .bind(&chip, pin, 5, 1, Some(0x22), edge(0x22, 0))
-        .is_ok()
-    {
-        return TestResult::Fail("two pins bound one entry");
+    // Another pin on the same vector gets its own entry.
+    let Ok(c) = reg.bind(&chip, pin, 5, 1, index(5), edge(0x22, 2)) else {
+        return TestResult::Fail("a second pin on the vector was refused");
+    };
+    if c.index != 5 || chip.at(4).1 != Some(edge(0x22, 1)) || chip.at(5).1 != Some(edge(0x22, 2)) {
+        return TestResult::Fail("two pins on one vector share or clobber an entry");
     }
     let _ = reg.bind(&chip, DEV, 0, 2, None, edge(0x40, 0));
     reg.release(&chip, pin, 4);
+    reg.release(&chip, pin, 5);
     reg.release_source(&chip, DEV);
     if chip.owned() != 0 || !reg.is_empty() {
         return TestResult::Fail("release left entries behind");
     }
     TestResult::Pass
 }
-kernel_test_in!("interrupts/remap", smoke_remap_index_is_vector_and_release);
+kernel_test_in!(
+    "interrupts/remap",
+    smoke_remap_ioapic_index_is_pin_and_release
+);

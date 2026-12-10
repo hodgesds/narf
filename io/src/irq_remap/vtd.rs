@@ -806,8 +806,8 @@ impl IrChip for VtdIr {
         self.eim
     }
 
-    fn ioapic_index_is_vector(&self) -> bool {
-        false
+    fn ioapic_index(&self, _pin: u32) -> Option<u32> {
+        None
     }
 
     fn covers(&self, source: IrSource) -> bool {

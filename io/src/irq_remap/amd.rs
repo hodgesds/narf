@@ -13,12 +13,14 @@
 //!
 //! An interrupt's message carries the entry index as its MSI data (Linux
 //! `fill_msi_msg`); the address is the plain `0xFEE0_0000`. An IOAPIC
-//! sends its redirection entry's vector field as the data, so an IOAPIC
-//! pin's entry sits at the index equal to its vector: the entry delivers
-//! that same vector, and a level-triggered line's EOI broadcast still
-//! matches the redirection entry. (Linux instead puts pin `n` at index
-//! `n` and EOIs the IOAPIC directly.) IOAPICs and HPETs are found by the
-//! IVHD special-device entries.
+//! sends its redirection entry's vector field as the data, so, as in
+//! Linux (`irq_remapping_alloc`), pin `n`'s entry sits at index `n` and
+//! the field carries `n`; the entry holds the real vector. Two pins on one
+//! vector thus get their own entries. The local APIC's EOI broadcast
+//! names the real vector, which no such redirection entry carries, so
+//! `narf_acpi::ioapic` EOIs a level-triggered line at the IOAPIC (Linux
+//! `ioapic_ir_ack_level`). IOAPICs and HPETs are found by the IVHD
+//! special-device entries.
 
 use narf_interrupts::x86_64::remap::{IrChip, IrError, IrSource, IrTarget, IrteRef};
 
@@ -45,12 +47,12 @@ pub const fn msi_message(index: u32) -> (u64, u32) {
     (0xFEE0_0000, index)
 }
 
-/// IOAPIC redirection entry for an entry at index `vector`: an ordinary
-/// fixed, physical entry to destination 0 with `flags` (polarity, trigger,
-/// mask), whose vector field is the entry index.
-pub const fn ioapic_rte(vector: u8, flags: u32) -> (u32, u32) {
+/// IOAPIC redirection entry selecting entry `index` (the pin): an
+/// ordinary fixed, physical entry to destination 0 with `flags` (polarity,
+/// trigger, mask), whose vector field is the entry index.
+pub const fn ioapic_rte(index: u8, flags: u32) -> (u32, u32) {
     (
-        vector as u32 | (flags & ((1 << 13) | (1 << 15) | (1 << 16))),
+        index as u32 | (flags & ((1 << 13) | (1 << 15) | (1 << 16))),
         0,
     )
 }
@@ -117,8 +119,8 @@ impl IrChip for AmdIr {
         self.hw.ir_mode() == IrMode::Ga { xt: true }
     }
 
-    fn ioapic_index_is_vector(&self) -> bool {
-        true
+    fn ioapic_index(&self, pin: u32) -> Option<u32> {
+        Some(pin)
     }
 
     fn covers(&self, source: IrSource) -> bool {

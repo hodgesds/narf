@@ -92,9 +92,12 @@ pub trait IrChip: Sync {
     fn name(&self) -> &'static str;
     /// Whether entries carry 32-bit (x2APIC) destinations.
     fn x2apic(&self) -> bool;
-    /// AMD-Vi: an IOAPIC's message carries its RTE vector field as the
-    /// entry index, so an IOAPIC pin's entry must sit at its vector.
-    fn ioapic_index_is_vector(&self) -> bool;
+    /// The entry IOAPIC pin `pin` must use, when the chip fixes it.
+    /// AMD-Vi: an IOAPIC's message carries its redirection entry's vector
+    /// field as the entry index, so pin `n` sits at index `n` (Linux
+    /// `irq_remapping_alloc`: `index = info->ioapic.pin`). `None`: any free
+    /// entry (VT-d, whose remappable redirection entry names its index).
+    fn ioapic_index(&self, pin: u32) -> Option<u32>;
     /// Whether some unit remaps `source`'s interrupts.
     fn covers(&self, source: IrSource) -> bool;
     /// Reserve `count` consecutive entries (a power of two, aligned to
@@ -111,8 +114,10 @@ pub trait IrChip: Sync {
     fn msi_message(&self, first: IrteRef) -> (u64, u32);
     /// The IOAPIC redirection entry `(low, high)` that selects `first`
     /// for `vector`, with `flags` (`narf_acpi::ioapic` POLARITY_* /
-    /// TRIGGER_* / MASKED). Bits 7:0 of `low` stay `vector`, so the
-    /// local APIC's EOI broadcast still matches.
+    /// TRIGGER_* / MASKED). Bits 7:0 of `low` are `vector` (VT-d, so the
+    /// local APIC's EOI broadcast still matches a level-triggered line) or
+    /// the entry index (AMD-Vi; `narf_acpi::ioapic` then EOIs such a line
+    /// at the IOAPIC, Linux `ioapic_ir_ack_level`).
     fn ioapic_rte(&self, first: IrteRef, vector: u8, flags: u32) -> (u32, u32);
     /// Re-enable the units after their registers were lost (S3 resume,
     /// a restored hibernation image); the tables in memory are intact.
@@ -455,7 +460,7 @@ fn ioapic_rte_hook(
 ) -> Option<(u32, u32)> {
     let chip = chip()?;
     let source = IrSource::Ioapic(ioapic_id);
-    let index = chip.ioapic_index_is_vector().then_some(u32::from(vector));
+    let index = chip.ioapic_index(pin);
     match REGISTRY.bind(
         chip,
         source,

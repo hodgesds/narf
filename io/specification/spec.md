@@ -403,11 +403,13 @@ pub mod irq_remap {
   `FEATURE_GA` and `FEATURE_X2APIC` and the CPUs use x2APIC, else 32-bit
   legacy entries (`GAEn` cleared). Each write is followed by
   `INVALIDATE_INTERRUPT_TABLE` for the requester and its alias and a
-  completion wait. The MSI data is the entry index. An IOAPIC pin's entry
-  sits at the index equal to its vector, in the table of the IOAPIC's IVRS
-  special-device requester, so the redirection entry's vector field (the
-  index) is also the delivered vector and the EOI broadcast matches; other
-  sources sharing that table allocate from index 256 up. IOAPICs and HPETs
+  completion wait. The MSI data is the entry index. IOAPIC pin `n`'s entry
+  sits at index `n` (Linux `irq_remapping_alloc`), in the table of the
+  IOAPIC's IVRS special-device requester, and the redirection entry's
+  vector field carries `n`, so pins sharing a vector have entries of their
+  own. A level-triggered line is EOIed at the IOAPIC
+  (`narf_acpi::ioapic::eoi_vector`, Linux `ioapic_ir_ack_level`); other
+  sources sharing that table allocate from index 32 up. IOAPICs and HPETs
   are found by IVHD special-device entries.
 - **Resume.** `IrChip::resume` re-runs each vendor's enable sequence over
   the same tables (S3 hook and hibernation restore, before IOAPICs and

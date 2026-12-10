@@ -22,8 +22,10 @@ use super::{
 };
 use crate::IoError;
 
-/// Table indexes an IOAPIC pin may occupy (its vector).
-const IOAPIC_INDEXES: u32 = 256;
+/// Table indexes kept for IOAPIC pins, pin `n` at index `n` (Linux
+/// `irq_remapping_alloc` keeps the first 32 of an IOAPIC's table:
+/// `table->min_index = 32`).
+const IOAPIC_INDEXES: u32 = 32;
 
 /// Why an entry could not be reserved.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -156,10 +158,10 @@ impl AmdVi {
             at + count <= IRQ_TABLE_ENTRIES
                 && (at..at + count).all(|i| used[(i / 64) as usize] & (1 << (i % 64)) == 0)
         };
-        // Indexes below 256 are where IOAPIC pins sit (at their vector);
+        // Indexes below 32 are where IOAPIC pins sit (at their pin);
         // anything else sharing the table (an HPET behind the IOAPIC's
-        // requester ID) starts above them. `count` divides 256, so the
-        // rotation keeps blocks aligned.
+        // requester ID) starts above them. `count` (at most 32) divides
+        // 32, so the rotation keeps blocks aligned.
         let at = match index {
             Some(i) => Some(i).filter(|&i| free(&t.used, i)),
             None => (0..IRQ_TABLE_ENTRIES)

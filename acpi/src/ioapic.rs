@@ -35,7 +35,7 @@
 
 #![cfg(target_arch = "x86_64")]
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -43,6 +43,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 const REG_IOREGSEL: u64 = 0x00;
 /// IOWIN offset — read/write the register selected by IOREGSEL.
 const REG_IOWIN: u64 = 0x10;
+/// EOI register, from IOAPIC version 0x20 (Linux `struct io_apic.eoi`).
+const REG_EOI: u64 = 0x40;
 
 /// IOAPIC register indices we care about (Intel 82093AA §3.2).
 const IDX_IOAPICID: u32 = 0x00;
@@ -166,8 +168,11 @@ pub const RTE_HIGH_REMAPPABLE: u32 = 1 << 16;
 ///   entry's 8-bit destination field.
 ///
 /// With interrupt remapping the entry is written in the form the
-/// [`RteRemap`] hook returns, which keeps `vector` in bits 7:0 so the
-/// local APIC's EOI broadcast still matches a level-triggered line.
+/// [`RteRemap`] hook returns. Its bits 7:0 are `vector` (VT-d), so the
+/// local APIC's EOI broadcast still matches a level-triggered line, or a
+/// remapping index (AMD-Vi): then the real vector is kept here for
+/// [`gsi_route`] and [`mask_entries_for_vector`], and [`eoi_vector`] EOIs
+/// a level-triggered line at the IOAPIC.
 ///
 /// `flags` is `POLARITY_* | TRIGGER_* | MASKED?` (bits 13/15/16).
 /// Other bits in the low dword (vector, delivery mode, dest mode)
@@ -217,12 +222,109 @@ pub unsafe fn program_entry(
     // (LOW bit 16 = mask). For our boot-time write the order is
     // not racy (single CPU, no IRQ in flight) but matching the
     // recommendation costs nothing.
+    note_pin_locked(h.base_phys, entry_index, vector, low);
     // SAFETY: caller-asserted live IOAPIC; locked.
     unsafe {
         write_reg_locked(h.base_phys, high_idx, high);
         write_reg_locked(h.base_phys, low_idx, low);
     }
     true
+}
+
+/// Real vector of each IOAPIC pin (by window slot) whose redirection entry's
+/// vector field carries a remapping index instead (AMD-Vi); 0 when the
+/// field is the vector.
+static PIN_VECTOR: [[AtomicU8; 256]; MAX_IOAPICS] =
+    [const { [const { AtomicU8::new(0) }; 256] }; MAX_IOAPICS];
+
+/// Vectors with a level-triggered pin in [`PIN_VECTOR`]: their EOI goes to
+/// the IOAPIC too ([`eoi_vector`]). Only ever set; a stale bit costs a scan.
+static EOI_VECTORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Record what `pin` of the IOAPIC at `base_phys` delivers, now that its
+/// redirection entry's low dword is `low`. Caller holds `IOAPIC_LOCK`.
+fn note_pin_locked(base_phys: u64, pin: u32, vector: u8, low: u32) {
+    let Some(cell) = mmio_slot(base_phys).and_then(|s| PIN_VECTOR[s].get(pin as usize)) else {
+        return;
+    };
+    if low as u8 == vector {
+        cell.store(0, Ordering::Relaxed);
+        return;
+    }
+    cell.store(vector, Ordering::Relaxed);
+    if low & TRIGGER_LEVEL != 0 {
+        EOI_VECTORS[usize::from(vector / 64)].fetch_or(1 << (vector % 64), Ordering::Release);
+    }
+}
+
+/// The vector `pin` of the IOAPIC at `base_phys` delivers, its entry's low
+/// dword being `low`. Caller holds `IOAPIC_LOCK`.
+fn real_vector_locked(base_phys: u64, pin: u32, low: u32) -> u8 {
+    mmio_slot(base_phys)
+        .and_then(|s| PIN_VECTOR[s].get(pin as usize))
+        .map(|c| c.load(Ordering::Relaxed))
+        .filter(|&v| v != 0)
+        .unwrap_or(low as u8)
+}
+
+/// Cached `IOAPICVER` of window slot `slot`. Caller holds `IOAPIC_LOCK`.
+///
+/// # Safety
+/// The IOAPIC at `base_phys` is live.
+unsafe fn version_locked(slot: usize, base_phys: u64) -> u32 {
+    static VERSION: [AtomicU32; MAX_IOAPICS] = [const { AtomicU32::new(0) }; MAX_IOAPICS];
+    let v = VERSION[slot].load(Ordering::Relaxed);
+    if v != 0 {
+        return v;
+    }
+    // SAFETY: the caller's contract; locked.
+    let v = unsafe { read_reg_locked(base_phys, IDX_IOAPICVER) };
+    VERSION[slot].store(v, Ordering::Relaxed);
+    v
+}
+
+/// End of interrupt at the IOAPIC for every level-triggered pin delivering
+/// `vector` whose redirection entry carries a remapping index (Linux
+/// `ioapic_ir_ack_level` → `eoi_ioapic_pin`), after the local APIC's EOI.
+/// The local APIC's EOI broadcast names `vector`, which no such entry
+/// carries, so the entry's Remote IRR would stay set and the line would
+/// never deliver again. From version 0x20 the IOAPIC's EOI register takes
+/// the entry's vector field; an older one clears Remote IRR when the entry
+/// is switched to edge and back (`__eoi_ioapic_pin`). One load for any
+/// other vector; safe from hard-IRQ context.
+pub fn eoi_vector(vector: u8) {
+    if EOI_VECTORS[usize::from(vector / 64)].load(Ordering::Acquire) & (1 << (vector % 64)) == 0 {
+        return;
+    }
+    let _g = IOAPIC_LOCK.lock();
+    for (slot, phys) in MMIO_PHYS.iter().enumerate() {
+        let base_phys = phys.load(Ordering::Relaxed);
+        if base_phys == 0 {
+            continue;
+        }
+        // SAFETY: a mapped IOAPIC; locked.
+        let ver = unsafe { version_locked(slot, base_phys) };
+        let pins = (((ver >> 16) & 0xff) + 1) as usize;
+        for (pin, cell) in PIN_VECTOR[slot].iter().enumerate().take(pins) {
+            if cell.load(Ordering::Relaxed) != vector {
+                continue;
+            }
+            let low_idx = IDX_IOREDTBL_BASE + 2 * pin as u32;
+            // SAFETY: an in-range entry of a mapped IOAPIC; locked.
+            unsafe {
+                let low = read_reg_locked(base_phys, low_idx);
+                if low & TRIGGER_LEVEL == 0 {
+                    continue;
+                }
+                if (ver & 0xff) >= 0x20 {
+                    write_eoi_locked(base_phys, low & 0xff);
+                } else {
+                    write_reg_locked(base_phys, low_idx, (low | MASKED) & !TRIGGER_LEVEL);
+                    write_reg_locked(base_phys, low_idx, low);
+                }
+            }
+        }
+    }
 }
 
 /// Mask a redirection-table entry without changing its other
@@ -288,6 +390,7 @@ pub unsafe fn remap_existing() -> (u32, u32) {
                 write_reg_locked(h.base_phys, low_idx, low | MASKED);
                 match words {
                     Some((new_low, new_high)) => {
+                        note_pin_locked(h.base_phys, pin, low as u8, new_low);
                         write_reg_locked(h.base_phys, low_idx + 1, new_high);
                         write_reg_locked(h.base_phys, low_idx, new_low);
                         converted += 1;
@@ -321,9 +424,15 @@ static MMIO_VIRT: [AtomicU64; MAX_IOAPICS] = [const { AtomicU64::new(0) }; MAX_I
 /// use. Returns 0 if the mapping fails or the table is full; callers
 /// degrade to a no-op rather than touch a bad pointer.
 fn mmio_base(base_phys: u64) -> u64 {
+    mmio_slot(base_phys).map_or(0, |slot| MMIO_VIRT[slot].load(Ordering::Relaxed))
+}
+
+/// Slot of `base_phys` in the window table, mapping it on first use;
+/// `None` if the mapping fails or the table is full.
+fn mmio_slot(base_phys: u64) -> Option<usize> {
     for slot in 0..MAX_IOAPICS {
         match MMIO_PHYS[slot].load(Ordering::Relaxed) {
-            p if p == base_phys => return MMIO_VIRT[slot].load(Ordering::Relaxed),
+            p if p == base_phys => return Some(slot),
             0 => {
                 // SAFETY: an IOAPIC register window reported by the MADT,
                 // owned by us and mapped uncached.
@@ -334,16 +443,16 @@ fn mmio_base(base_phys: u64) -> u64 {
                         narf_memory::ioremap::MmioAttrs::Device,
                     )
                 }) else {
-                    return 0;
+                    return None;
                 };
                 MMIO_VIRT[slot].store(m.virt, Ordering::Relaxed);
                 MMIO_PHYS[slot].store(base_phys, Ordering::Relaxed);
-                return m.virt;
+                return Some(slot);
             }
             _ => {}
         }
     }
-    0
+    None
 }
 
 #[inline]
@@ -358,6 +467,18 @@ unsafe fn read_reg_locked(base_phys: u64, index: u32) -> u32 {
         core::ptr::write_volatile((base + REG_IOREGSEL) as *mut u32, index);
         core::ptr::read_volatile((base + REG_IOWIN) as *const u32)
     }
+}
+
+/// Write the EOI register (version 0x20 and later).
+#[inline]
+unsafe fn write_eoi_locked(base_phys: u64, vector: u32) {
+    let base = mmio_base(base_phys);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: caller-asserted live IOAPIC + locked; the EOI register is a
+    // naturally aligned 32-bit register inside the mapped window.
+    unsafe { core::ptr::write_volatile((base + REG_EOI) as *mut u32, vector) }
 }
 
 #[inline]
@@ -418,6 +539,35 @@ pub unsafe fn save_all(out: &mut alloc::vec::Vec<SavedEntry>) {
                 low,
                 high,
             });
+        }
+    }
+}
+
+/// Mask every redirection entry of every IOAPIC this module mapped (Linux
+/// `mask_ioapic_entries`, which the restoring kernel's `lapic_suspend` runs
+/// before it jumps into a hibernation image). [`restore_all`] puts back
+/// what [`save_all`] saved.
+///
+/// # Safety
+/// Every IOAPIC this module mapped is live.
+pub unsafe fn mask_all() {
+    let _g = IOAPIC_LOCK.lock();
+    for phys in &MMIO_PHYS {
+        let base_phys = phys.load(Ordering::Relaxed);
+        if base_phys == 0 {
+            continue;
+        }
+        // SAFETY: a mapped IOAPIC; locked.
+        let entries = (unsafe { read_reg_locked(base_phys, IDX_IOAPICVER) } >> 16) & 0xFF;
+        for index in 0..=entries {
+            let low_idx = IDX_IOREDTBL_BASE + 2 * index;
+            // SAFETY: as above.
+            unsafe {
+                let low = read_reg_locked(base_phys, low_idx);
+                if low & MASKED == 0 {
+                    write_reg_locked(base_phys, low_idx, low | MASKED);
+                }
+            }
         }
     }
 }
@@ -542,7 +692,9 @@ pub unsafe fn mask_entries_for_vector(vector: u8) -> u32 {
             // SAFETY: in-range redirection entry, selector/window pair locked.
             unsafe {
                 let low = read_reg_locked(h.base_phys, index);
-                if low as u8 == vector && low & MASKED == 0 {
+                if real_vector_locked(h.base_phys, gsi - h.gsi_base, low) == vector
+                    && low & MASKED == 0
+                {
                     write_reg_locked(h.base_phys, index, low | MASKED);
                     masked += 1;
                 }
@@ -556,7 +708,8 @@ pub unsafe fn mask_entries_for_vector(vector: u8) -> u32 {
 /// this to join a shared level-triggered line instead of stealing its vector.
 /// Returns `(vector, destination_apic, low_dword)` or None outside MADT ranges.
 /// A remapped entry names its destination in the remapping entry, not here:
-/// the destination reads as the entry's index bits.
+/// the destination reads as the entry's index bits. The vector is the one
+/// delivered, also when the entry's vector field carries an index (AMD-Vi).
 ///
 /// # Safety
 /// MADT IOAPIC mappings must be initialized and live.
@@ -576,7 +729,8 @@ pub unsafe fn gsi_route(gsi: u32) -> Option<(u8, u8, u32)> {
                     read_reg_locked(h.base_phys, index + 1),
                 )
             };
-            return Some((low as u8, (high >> 24) as u8, low));
+            let vector = real_vector_locked(h.base_phys, gsi - h.gsi_base, low);
+            return Some((vector, (high >> 24) as u8, low));
         }
     }
     None
