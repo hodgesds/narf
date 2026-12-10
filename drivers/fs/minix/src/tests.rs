@@ -310,14 +310,21 @@ where
 ///   block 1 : superblock at offset 0 of the block
 ///   block 2 : inode bitmap (1 block)
 ///   block 3 : zone bitmap (1 block)
-///   block 4 : inode table starts here. We have 16 inodes/block.
-///   block 5 : data zone — root dir
-///   block 6 : data zone — file payload
+///   block 4 : inode table starts here. We have 16 inodes/block,
+///             so with 32 inodes the table spans blocks 4-5.
+///   block 6 : data zone — root dir
+///   block 7 : data zone — file payload
+///
+/// `first_data_zone` is 6: the data region must start after the
+/// inode table ends, as mkfs.minix lays it out. (With
+/// `first_data_zone` = 5 the root dir shared block 5 with inodes
+/// 17-32, so creating a 15th file overwrote the directory's `.`
+/// slot with its inode — #3215.)
 ///
 /// Inode 1 (root): mode = IFDIR|0755, size = 3*62 = 186 bytes,
-///                 zone[0] = 5.
-/// Inode 2 (file): mode = IFREG|0644, size = data.len(),
 ///                 zone[0] = 6.
+/// Inode 2 (file): mode = IFREG|0644, size = data.len(),
+///                 zone[0] = 7.
 fn build_minix3_image(data: &[u8]) -> Vec<u8> {
     const BS: usize = 1024;
     const NBLOCKS: usize = 32;
@@ -332,8 +339,8 @@ fn build_minix3_image(data: &[u8]) -> Vec<u8> {
     sb[4..6].copy_from_slice(&1u16.to_le_bytes());
     // zmap_blocks = 1
     sb[6..8].copy_from_slice(&1u16.to_le_bytes());
-    // first_data_zone (advisory) = 5
-    sb[8..10].copy_from_slice(&5u16.to_le_bytes());
+    // first_data_zone = 6 (data starts after the 2-block inode table)
+    sb[8..10].copy_from_slice(&6u16.to_le_bytes());
     // log_zone_size = 0
     sb[10..12].copy_from_slice(&0u16.to_le_bytes());
     // max_size = 0x7FFFFFFF
@@ -352,10 +359,10 @@ fn build_minix3_image(data: &[u8]) -> Vec<u8> {
 
     // ── Zone bitmap (block 3) ───────────────────────────────────
     // The zone-bitmap is indexed by zone-number-within-data-region.
-    // In our image, data zones start at block 5 with first_data_zone
-    // = 5. But the zone bitmap convention is bit 0 = "zone 0 of
-    // data region" = our absolute zone 5. For a read-only mount we
-    // never touch the bitmap, so just mark some bits set.
+    // In our image, data zones start at block 6 with first_data_zone
+    // = 6. But the zone bitmap convention is bit 0 = "zone 0 of
+    // data region" = our absolute zone 6. Bits 1 and 2 mark the root
+    // dir (zone 6) and hi.txt (zone 7) used.
     img[BS * 3] = 0b0000_0111;
 
     // ── Inode table (block 4 onwards) ───────────────────────────
@@ -371,8 +378,8 @@ fn build_minix3_image(data: &[u8]) -> Vec<u8> {
     i1[8..12].copy_from_slice(&186u32.to_le_bytes());
     // mtime = 0xCAFE
     i1[16..20].copy_from_slice(&0xCAFEu32.to_le_bytes());
-    // zone[0] = 5
-    i1[24..28].copy_from_slice(&5u32.to_le_bytes());
+    // zone[0] = 6
+    i1[24..28].copy_from_slice(&6u32.to_le_bytes());
 
     // Inode 2 at offset 64.
     let i2 = &mut img[it + 64..it + 128];
@@ -381,10 +388,10 @@ fn build_minix3_image(data: &[u8]) -> Vec<u8> {
     i2[2..4].copy_from_slice(&1u16.to_le_bytes()); // nlinks
     i2[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
     i2[16..20].copy_from_slice(&0x1234u32.to_le_bytes()); // mtime
-    i2[24..28].copy_from_slice(&6u32.to_le_bytes()); // zone[0] = 6
+    i2[24..28].copy_from_slice(&7u32.to_le_bytes()); // zone[0] = 7
 
-    // ── Root directory contents (block 5) ───────────────────────
-    let dr = BS * 5;
+    // ── Root directory contents (block 6) ───────────────────────
+    let dr = BS * 6;
     // Entry 0: ino=1, "."
     img[dr..dr + 2].copy_from_slice(&1u16.to_le_bytes());
     img[dr + 2] = b'.';
@@ -396,8 +403,8 @@ fn build_minix3_image(data: &[u8]) -> Vec<u8> {
     img[dr + 124..dr + 126].copy_from_slice(&2u16.to_le_bytes());
     img[dr + 126..dr + 132].copy_from_slice(b"hi.txt");
 
-    // ── File data (block 6) ─────────────────────────────────────
-    img[BS * 6..BS * 6 + data.len()].copy_from_slice(data);
+    // ── File data (block 7) ─────────────────────────────────────
+    img[BS * 7..BS * 7 + data.len()].copy_from_slice(data);
 
     img
 }
@@ -486,8 +493,8 @@ fn smoke_minix_statfs_counts_the_bitmaps() -> TestResult {
 
     const BS: usize = 1024;
     let mut img = build_minix3_image(b"hello minix\n");
-    // 32 inodes: bits 0..=32 are real. Zones 5..32: bits 0..=27 are real.
-    for (block, real_bits) in [(2usize, 33usize), (3, 28)] {
+    // 32 inodes: bits 0..=32 are real. Zones 6..32: bits 0..=26 are real.
+    for (block, real_bits) in [(2usize, 33usize), (3, 27)] {
         for bit in real_bits..BS * 8 {
             img[BS * block + bit / 8] |= 1 << (bit % 8);
         }
@@ -501,11 +508,11 @@ fn smoke_minix_statfs_counts_the_bitmaps() -> TestResult {
         Some(Ok(stat)) => stat,
         _ => return TestResult::Fail("statfs failed"),
     };
-    if stat.block_size != 1024 || stat.fragment_size != 1024 || stat.blocks != 27 {
-        return TestResult::Fail("statfs did not report the 27 1024-byte data zones");
+    if stat.block_size != 1024 || stat.fragment_size != 1024 || stat.blocks != 26 {
+        return TestResult::Fail("statfs did not report the 26 1024-byte data zones");
     }
-    // Bits 0..=2 of each bitmap are set: 25 zones and 30 inodes are free.
-    if stat.blocks_free != 25 || stat.blocks_available != 25 {
+    // Bits 0..=2 of each bitmap are set: 24 zones and 30 inodes are free.
+    if stat.blocks_free != 24 || stat.blocks_available != 24 {
         return TestResult::Fail("statfs did not count the zone bitmap's free bits");
     }
     if stat.files != 32 || stat.files_free != 30 {
@@ -524,7 +531,7 @@ kernel_test_in!(
 // ── Write smoke tests ───────────────────────────────────────────────
 
 /// Build a fresh V3 image with enough room for write-path exercise.
-/// `n_zones` (32) gives ~28 free data zones — plenty for a couple
+/// `n_zones` (32) gives 26 data zones (24 free) — plenty for a couple
 /// of small files + directories.
 fn build_minix3_image_writable() -> Vec<u8> {
     build_minix3_image(b"")
@@ -1078,10 +1085,11 @@ fn shrink_pattern(len: usize) -> Vec<u8> {
 }
 
 /// Zone-bitmap probe for the test images: the zone bitmap is
-/// block 3 and `first_data_zone` is 5; the allocation ordinal for
-/// zone `z` is `z - first_data_zone + 1` (see `free_zone`).
-fn image_zone_used(img: &[u8], zone: u32) -> bool {
-    let ordinal = zone - 5 + 1;
+/// block 3; the allocation ordinal for zone `z` is
+/// `z - first_data_zone + 1` (see `free_zone`). The V1 fixture's
+/// `first_data_zone` is 5, the V3 fixture's is 6.
+fn image_zone_used(img: &[u8], zone: u32, first_data_zone: u32) -> bool {
+    let ordinal = zone - first_data_zone + 1;
     img[3 * 1024 + (ordinal / 8) as usize] & (1u8 << (ordinal % 8)) != 0
 }
 
@@ -1142,7 +1150,7 @@ fn smoke_minix_truncate_shrink_regrow_reads_zeros() -> TestResult {
     }
     let img = device.snapshot();
     for (idx, zone) in zones.iter().enumerate() {
-        if image_zone_used(&img, *zone) != (idx < 5) {
+        if image_zone_used(&img, *zone, 6) != (idx < 5) {
             return TestResult::Fail("kept/released zone bitmap state wrong after shrink");
         }
     }
@@ -1246,11 +1254,11 @@ fn smoke_minix_truncate_shrink_releases_indirect_zones() -> TestResult {
     }
     let img = device.snapshot();
     for (idx, zone) in zones.iter().enumerate() {
-        if image_zone_used(&img, *zone) != (idx < 5) {
+        if image_zone_used(&img, *zone, 6) != (idx < 5) {
             return TestResult::Fail("kept/released zone bitmap state wrong after shrink");
         }
     }
-    if image_zone_used(&img, ind_block) {
+    if image_zone_used(&img, ind_block, 6) {
         return TestResult::Fail("the indirect block itself was not freed");
     }
     // Freed zones are reusable: a fresh file allocates and reads
@@ -1349,11 +1357,11 @@ fn smoke_minix_truncate_shrink_inside_indirect_keeps_block() -> TestResult {
         }
     }
     for (idx, zone) in zones.iter().enumerate() {
-        if image_zone_used(&img, *zone) != (idx < 11) {
+        if image_zone_used(&img, *zone, 6) != (idx < 11) {
             return TestResult::Fail("kept/released zone bitmap state wrong after shrink");
         }
     }
-    if !image_zone_used(&img, ind_block) {
+    if !image_zone_used(&img, ind_block, 6) {
         return TestResult::Fail("kept indirect block was freed");
     }
     // Partial tail: index 10 covers 10240..11264; the new EOF is
@@ -1428,7 +1436,7 @@ fn smoke_minix_truncate_shrink_to_zero_releases_all_zones() -> TestResult {
     }
     let img = device.snapshot();
     for zone in &zones {
-        if image_zone_used(&img, *zone) {
+        if image_zone_used(&img, *zone, 6) {
             return TestResult::Fail("zone not freed by shrink to zero");
         }
     }
@@ -1572,7 +1580,7 @@ fn smoke_minix_truncate_shrink_failure_keeps_size_and_zones() -> TestResult {
             _ => return TestResult::Fail("zone walk failed"),
         };
         if let Some(zone) = zone {
-            if !image_zone_used(&img, zone) {
+            if !image_zone_used(&img, zone, 6) {
                 return TestResult::Fail("a zone referenced by the live inode was freed");
             }
         }
@@ -1703,7 +1711,7 @@ fn smoke_minix_truncate_shrink_regrow_v1() -> TestResult {
     }
     let img = device.snapshot();
     for (idx, zone) in zones.iter().enumerate() {
-        if image_zone_used(&img, *zone) != (idx < 5) {
+        if image_zone_used(&img, *zone, 5) != (idx < 5) {
             return TestResult::Fail("V1 kept/released zone bitmap state wrong after shrink");
         }
     }
@@ -2281,7 +2289,7 @@ kernel_test_in!(
 /// Two concurrent `write_file`s to disjoint halves of one zone must
 /// both survive: the zone holds the first writer's bytes in its
 /// first half and the second writer's bytes in its second half.
-/// Inode 2 owns zone 6 in the fixture image; each future writes
+/// Inode 2 owns zone 7 in the fixture image; each future writes
 /// through its own decode copy so the two `&mut Inode`s do not alias.
 fn smoke_minix_concurrent_write_file_same_zone_both_halves_survive() -> TestResult {
     let (_device, volume) = match mount_deferred_volume() {
@@ -2293,8 +2301,8 @@ fn smoke_minix_concurrent_write_file_same_zone_both_halves_survive() -> TestResu
         _ => return TestResult::Fail("read_inode(2) failed"),
     };
     let mut ino_b = ino_a;
-    if ino_a.zones[0] != 6 {
-        return TestResult::Fail("fixture setup: inode 2 does not own zone 6");
+    if ino_a.zones[0] != 7 {
+        return TestResult::Fail("fixture setup: inode 2 does not own zone 7");
     }
     let data_a = vec![0xA1u8; 512];
     let data_b = vec![0xB2u8; 512];
@@ -2306,9 +2314,9 @@ fn smoke_minix_concurrent_write_file_same_zone_both_halves_survive() -> TestResu
         _ => return TestResult::Fail("concurrent write_file did not complete"),
     }
     let mut zbuf = vec![0u8; 1024];
-    match drive(volume.read_zone(6, &mut zbuf)) {
+    match drive(volume.read_zone(7, &mut zbuf)) {
         Some(Ok(())) => {}
-        _ => return TestResult::Fail("read-back of zone 6 failed"),
+        _ => return TestResult::Fail("read-back of zone 7 failed"),
     }
     if zbuf[..512].iter().any(|b| *b != 0xA1) {
         return TestResult::Fail("first half of the zone lost to the concurrent write");
@@ -2443,7 +2451,7 @@ fn smoke_minix_concurrent_sub_lbs_write_block_both_patches_survive() -> TestResu
     }
     // First sector-aligned data block and its neighbour share one
     // 4 KiB device sector (blocks 8 and 9 in the fixture image:
-    // data starts at block 5, blocks 5/6 are the root dir and
+    // data starts at block 6, blocks 6/7 are the root dir and
     // hi.txt, blocks 8/9 are free).
     let base = (volume.sb.first_data_zone + 3) & !3;
     let blk_a = base;
