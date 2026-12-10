@@ -2344,7 +2344,12 @@ cwd (`fs->root`, `fs->pwd`), every file mapping made by `mmap(2)`
 (`vma->vm_file`, shared by the mapping's splits, moves and fork copies) and
 its executable (`mm->exe_file`).
 
-When the last reference goes the superblock is shut down: `sync_filesystem`
+When the last reference goes the superblock is shut down: first the
+filesystem's own part of `kill_sb` (`FsInstance::kill_sb`, default nothing;
+FUSE's last superblock on a connection sends DESTROY and aborts the
+connection there, as `fuse_kill_sb_anon` does in `fuse_sb_destroy` before
+`kill_anon_super`, so the sync below cannot wait on a daemon), then
+`sync_filesystem`
 (`syncfs` through the root; nothing for a superblock whose `sb_flags` say
 read-only, as Linux returns early for `sb_rdonly`), then
 `BackingDevInfo::unregister_and_wait` on `FsInstance::bdi()` if the filesystem has a
@@ -2422,6 +2427,7 @@ pub trait FsInstance: Send + Sync {
     fn show_options(&self) -> String;          // default: ""
     fn show_devname(&self) -> Option<String>;  // default: None (mnt_devname)
     fn show_root(&self) -> String;             // default: "/"
+    fn kill_sb(&self);                         // default: nothing (§3.5.2)
 }
 ```
 

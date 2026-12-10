@@ -3486,6 +3486,14 @@ pub trait FsInstance: Send + Sync + 'static {
         None
     }
 
+    /// The filesystem's own part of `file_system_type->kill_sb`, run once
+    /// when the superblock's last active reference goes, BEFORE the generic
+    /// shutdown (`generic_shutdown_super`'s sync, then the writeback
+    /// teardown). FUSE aborts its connection here, as `fuse_kill_sb_anon`
+    /// does in `fuse_sb_destroy`, so that sync fails at once instead of
+    /// waiting on a daemon that may never answer. The default does nothing.
+    fn kill_sb(&self) {}
+
     /// The mount source this filesystem names itself by, as Linux's
     /// `super_operations::show_devname` prints it in the first field of
     /// `/proc/mounts` and the source field of `/proc/<pid>/mountinfo` —

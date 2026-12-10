@@ -127,6 +127,9 @@ pub struct FuseConnection {
     /// connection. `dup()` shares one endpoint; FUSE_DEV_IOC_CLONE creates
     /// another and the connection dies only when the last endpoint closes.
     daemon_endpoints: AtomicUsize,
+    /// Superblocks this connection serves (`fuse_mount_add` /
+    /// `fuse_mount_remove`): the last one's shutdown aborts it.
+    mounts: AtomicUsize,
     /// True once FUSE_INIT has completed successfully.
     initialized: core::sync::atomic::AtomicBool,
     negotiated_minor: AtomicU32,
@@ -180,6 +183,7 @@ impl FuseConnection {
             connected: core::sync::atomic::AtomicBool::new(true),
             destroyed: AtomicBool::new(false),
             daemon_endpoints: AtomicUsize::new(1),
+            mounts: AtomicUsize::new(0),
             initialized: core::sync::atomic::AtomicBool::new(false),
             negotiated_minor: AtomicU32::new(0),
             negotiated_flags: AtomicU64::new(0),
@@ -337,6 +341,17 @@ impl FuseConnection {
 
     fn add_daemon_endpoint(&self) {
         self.daemon_endpoints.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A superblock now serves this connection (`fuse_mount_add`).
+    fn add_mount(&self) {
+        self.mounts.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A superblock this connection served went away
+    /// (`fuse_mount_remove`); `true` for the last one.
+    fn remove_mount(&self) -> bool {
+        self.mounts.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
     fn remove_daemon_endpoint(&self) {
@@ -2681,6 +2696,9 @@ pub struct FuseFs {
     /// `fuse`, or `fuse.<subtype>` (`show_type` appends `sb->s_subtype`).
     fs_type: String,
     conn: Arc<FuseConnection>,
+    /// This superblock has left the connection's mount count, at its
+    /// shutdown ([`FsInstance::kill_sb`]) or, never shut down, at drop.
+    removed: AtomicBool,
 }
 
 impl core::fmt::Debug for FuseFs {
@@ -2706,10 +2724,12 @@ impl FuseFs {
             "fuse" | "fuseblk" => name.clone(),
             subtype => alloc::format!("fuse.{subtype}"),
         };
+        conn.add_mount();
         FuseFs {
             name,
             fs_type,
             conn,
+            removed: AtomicBool::new(false),
         }
     }
 
@@ -2800,11 +2820,27 @@ impl Drop for FuseConnection {
 
 impl Drop for FuseFs {
     fn drop(&mut self) {
+        if !self.removed.swap(true, Ordering::AcqRel) {
+            let _ = self.conn.remove_mount();
+        }
         self.conn.send_destroy();
     }
 }
 
 impl FsInstance for FuseFs {
+    /// `fuse_sb_destroy`: the connection's last superblock sends DESTROY
+    /// and aborts the connection (`fuse_conn_destroy`) before the generic
+    /// shutdown syncs, so that sync's FUSE_SYNCFS fails with -ENOTCONN. It
+    /// waited on the daemon instead: one that had stopped answering, or a
+    /// descriptor nobody served, held the shutdown, and every superblock
+    /// queued behind it on the deferred worker, forever.
+    fn kill_sb(&self) {
+        if !self.removed.swap(true, Ordering::AcqRel) && self.conn.remove_mount() {
+            self.conn.send_destroy();
+            self.conn.disconnect();
+        }
+    }
+
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(FuseDir {
             conn: Arc::clone(&self.conn),

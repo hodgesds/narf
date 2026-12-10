@@ -175,6 +175,9 @@ pub fn shutdowns() -> u64 {
 /// `generic_shutdown_super`'s sync, the writeback context's teardown
 /// (`bdi_unregister`), then the module release.
 async fn run(shutdown: Shutdown) {
+    // `kill_sb`'s filesystem part comes first (`fuse_kill_sb_anon` aborts
+    // the connection before `kill_anon_super` syncs).
+    shutdown.fs.kill_sb();
     let _ = sync_filesystem(&shutdown.fs).await;
     // Nothing writes back to a superblock that is gone: inodes a failed
     // sync left dirty are let go rather than kept for a flusher. Wait for
@@ -240,20 +243,32 @@ async fn run_next(worker: bool) -> bool {
     let Some(shutdown) = next else {
         return false;
     };
+    let _running = Running;
     run(shutdown).await;
-    let waiters = {
-        let mut deferred = DEFERRED.lock();
-        deferred.running -= 1;
-        if deferred.running == 0 && deferred.queue.is_empty() {
-            core::mem::take(&mut deferred.waiters)
-        } else {
-            Vec::new()
-        }
-    };
-    for waiter in waiters {
-        waiter.wake();
-    }
     true
+}
+
+/// One shutdown counted in `running`. The count comes down when the
+/// shutdown finishes, and also when the caller drops the future running it
+/// (a flush the kernel-test driver gave up on): left up, every later flush
+/// waited on a shutdown nobody was running.
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let waiters = {
+            let mut deferred = DEFERRED.lock();
+            deferred.running -= 1;
+            if deferred.running == 0 && deferred.queue.is_empty() {
+                core::mem::take(&mut deferred.waiters)
+            } else {
+                Vec::new()
+            }
+        };
+        for waiter in waiters {
+            waiter.wake();
+        }
+    }
 }
 
 /// Run every queued shutdown here, then wait for those another task is

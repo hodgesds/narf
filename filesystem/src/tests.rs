@@ -3972,6 +3972,43 @@ fn smoke_fs_fuse_syncfs_enosys_is_cached() -> TestResult {
 }
 kernel_test_in!("filesystem", smoke_fs_fuse_syncfs_enosys_is_cached);
 
+/// A FUSE superblock's shutdown does not wait on its daemon. Linux's
+/// `fuse_kill_sb_anon` aborts the connection (`fuse_sb_destroy`) before
+/// `kill_anon_super` syncs, so the sync's FUSE_SYNCFS fails at once. Nobody
+/// serves this connection, as with a daemon that has stopped answering: the
+/// shutdown waited for a reply forever and held the deferred worker, with
+/// every superblock queued behind it.
+fn smoke_fs_fuse_shutdown_does_not_wait_on_the_daemon() -> TestResult {
+    use crate::fuse_conn::{FuseConnection, FuseFs};
+    use crate::FsInstance;
+    use alloc::sync::Arc;
+
+    let auth = crate::bootstrap_mount_authority();
+    let conn = Arc::new(FuseConnection::new());
+    let fs: Arc<dyn FsInstance> = Arc::new(FuseFs::new("fuse", Arc::clone(&conn)));
+    let path = "/__narf_fuse_shutdown";
+    let Ok(handle) = crate::registry().mount_arc(&auth, path, Arc::clone(&fs)) else {
+        return TestResult::Fail("mounting the FUSE superblock failed");
+    };
+    // An open file holds the superblock past the unmount; dropping it
+    // queues the shutdown for the deferred worker (`delayed_mntput`).
+    let pin = crate::super_active::activate(&fs, None);
+    let _ = crate::registry().unmount(&handle, path);
+    drop(fs);
+    drop(pin);
+    if !crate::__test_flush_deactivations() {
+        return TestResult::Fail("the FUSE superblock's shutdown waited on its daemon");
+    }
+    if conn.is_connected() {
+        return TestResult::Fail("the last FUSE superblock's shutdown left its connection up");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem",
+    smoke_fs_fuse_shutdown_does_not_wait_on_the_daemon
+);
+
 /// A daemon's `-errno` reply becomes the `FsError` the syscall layer turns
 /// back into that same errno: Linux FUSE hands `out.h.error` to the caller
 /// unchanged (`fuse_simple_request`). E2BIG (7) once fell into the
