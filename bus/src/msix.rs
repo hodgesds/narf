@@ -102,40 +102,6 @@ impl From<BarError> for MsixError {
     }
 }
 
-/// Pack an MSI-X entry's interrupt-remapping key into a retarget cookie.
-#[cfg(target_arch = "x86_64")]
-fn ir_cookie(source: narf_interrupts::x86_64::remap::IrSource, slot: u16) -> u64 {
-    match source {
-        narf_interrupts::x86_64::remap::IrSource::Pci {
-            segment,
-            rid,
-            exact,
-        } => {
-            (u64::from(exact) << 48)
-                | (u64::from(segment) << 32)
-                | (u64::from(rid) << 16)
-                | u64::from(slot)
-        }
-        _ => u64::MAX,
-    }
-}
-
-/// The MSI-X chip's `irq_set_affinity` under interrupt remapping (Linux
-/// `intel_ir_set_affinity` / `amd_ir_set_affinity`): only the remapping
-/// entry moves, the device's message stays. `cookie` is [`ir_cookie`].
-#[cfg(target_arch = "x86_64")]
-fn msix_retarget_ir(cookie: u64, vector: u8, cpu: usize) -> bool {
-    let Some(apic) = narf_interrupts::apic_id_of_cpu(cpu) else {
-        return false;
-    };
-    let source = narf_interrupts::x86_64::remap::IrSource::Pci {
-        segment: (cookie >> 32) as u16,
-        rid: (cookie >> 16) as u16,
-        exact: cookie & (1 << 48) != 0,
-    };
-    narf_interrupts::x86_64::remap::retarget(source, u32::from(cookie as u16), apic, vector).is_ok()
-}
-
 /// [`narf_interrupts::dispatch::HwMask`] for one MSI-X entry: `cookie` is
 /// the kernel VA of its Vector Control dword. Bit 0 is the per-entry mask;
 /// the rest are reserved and written 0, as `mask_vector` does.
@@ -566,11 +532,11 @@ impl MsixTable {
         #[cfg(target_arch = "x86_64")]
         let (retarget, cookie, cpu) = (
             match ir {
-                Some(_) => msix_retarget_ir as fn(u64, u8, usize) -> bool,
+                Some(_) => crate::msi::ir_retarget as fn(u64, u8, usize) -> bool,
                 None => msix_retarget,
             },
             match ir {
-                Some(source) => ir_cookie(source, vector_idx),
+                Some(source) => crate::msi::ir_cookie(source, u32::from(vector_idx)),
                 None => region.virt + entry_off,
             },
             narf_interrupts::cpu_of_apic_id(target_apic_id).unwrap_or(0),

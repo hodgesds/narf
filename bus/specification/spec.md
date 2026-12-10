@@ -176,6 +176,13 @@ entry. Entries stay bound per (function, slot) across `MsixTable::disable`
 rewrites its entry in place, so a function never holds more entries than
 it has slots.
 
+`program_msi` installs each vector's `Retarget` too (x86_64; `PCI-MSI`):
+under remapping each vector of the block moves its own entry (slot
+`IR_MSI_SLOT` + n); without remapping only a single-message function moves,
+its Message Address rewritten for the new APIC (Linux `msi_set_affinity`
+with the vector unchanged), since a block's vectors share one address. VMD
+children are not retargetable.
+
 `pci_express::clear_and_set_link_control(cap, dev, clear, set) -> u16`
 read-modify-writes PCIe Link Control and returns the prior value (Linux
 `pcie_capability_clear_and_set_word(PCI_EXP_LNKCTL)`); `LNKCTL_ASPMC` names
