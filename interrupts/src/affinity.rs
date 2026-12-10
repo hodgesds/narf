@@ -260,6 +260,13 @@ pub fn irq_set_affinity(vector: u8, mask: &CpuMask) -> Result<(), AffinityError>
     }
     let online = narf_lib::smp::online_bitmap();
     let usable = *mask & online;
+    // A device vector can only move to a CPU its message can name: an
+    // x86 MSI or IOAPIC destination without interrupt remapping is 8 bits.
+    #[cfg(target_arch = "x86_64")]
+    let usable: CpuMask = usable
+        .iter()
+        .filter(|&cpu| crate::msi_reaches_cpu(cpu))
+        .collect();
     // One descriptor lock across choice, move and accounting, as
     // `irq_set_affinity_locked` holds `desc->lock` (and x86 `vector_lock`).
     let mut m = DESCS.lock();

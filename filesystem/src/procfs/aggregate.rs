@@ -245,7 +245,7 @@ fn gen_interrupts() -> Vec<u8> {
     for (snap, desc) in snaps.iter().zip(&descs) {
         let _ = write!(s, "{:>3}:", snap.vector);
         for cpu in 0..per_cpu {
-            let _ = write!(s, " {:>10}", snap.per_cpu[cpu]);
+            let _ = write!(s, " {:>10}", snap.per_cpu.get(cpu).copied().unwrap_or(0));
         }
         let _ = writeln!(s, "{}", super::irq::interrupts_chip_tail(desc, chip_width));
     }

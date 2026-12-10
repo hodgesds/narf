@@ -301,7 +301,9 @@ fn ipi_fanout_bridge(
 ///
 /// On x86_64 this is the local x2APIC ID (read from MSR 0x802),
 /// which is what an MSI-X table entry's upper-address field
-/// expects. On aarch64 it is the GICv3 collection / affinity
+/// expects, when an MSI can name it ([`MSI_MAX_APIC_ID`]); on a CPU
+/// whose ID is wider it is the boot CPU's, so a driver probed there
+/// still gets a working destination. On aarch64 it is the GICv3 collection / affinity
 /// triple in a form suitable for `GITS_TYPER` routing — until
 /// the ITS skeleton is wired we return 0 so PCIe MSI-X paths
 /// at least compile and pass structural smokes.
@@ -313,7 +315,12 @@ fn ipi_fanout_bridge(
 #[inline]
 pub unsafe fn current_cpu_target_id() -> u32 {
     // SAFETY: x2APIC online, MSR 0x802 is read-only.
-    unsafe { current::apic::apic_id() }
+    let apic = unsafe { current::apic::apic_id() };
+    if apic <= MSI_MAX_APIC_ID {
+        apic
+    } else {
+        msi_target_apic_id(0)
+    }
 }
 
 /// # Safety
@@ -338,6 +345,48 @@ pub unsafe fn current_cpu_target_id() -> u32 {
 #[inline]
 pub fn apic_id_of_cpu(cpu: usize) -> Option<u32> {
     narf_acpi::apic_id_of_cpu(cpu)
+}
+
+/// Highest APIC ID a device MSI can name. Without interrupt remapping the
+/// MSI address carries an 8-bit destination (bits 19:12), so a CPU with a
+/// wider x2APIC ID cannot take a device interrupt; a wider ID would alias
+/// another CPU. Linux stops at the same bound, more bluntly: without IR it
+/// does not bring such a CPU online at all (`try_to_enable_x2apic` ->
+/// `x2apic_set_max_apicid(255)`). NARF keeps it online for everything but
+/// device vectors.
+#[cfg(target_arch = "x86_64")]
+pub const MSI_MAX_APIC_ID: u32 = 0xFF;
+
+/// The APIC ID a device MSI aimed at logical CPU `cpu` should carry:
+/// `cpu`'s own when an MSI can name it ([`MSI_MAX_APIC_ID`]), else the boot
+/// CPU's, so the interrupt still lands somewhere. The identity when the
+/// topology is unknown (no MADT), as callers did before.
+#[cfg(target_arch = "x86_64")]
+pub fn msi_target_apic_id(cpu: usize) -> u32 {
+    let reachable = |apic: u32| apic <= MSI_MAX_APIC_ID;
+    apic_id_of_cpu(cpu)
+        .filter(|&apic| reachable(apic))
+        .or_else(|| apic_id_of_cpu(0))
+        .unwrap_or(cpu as u32)
+}
+
+/// Whether a device MSI can be aimed at logical CPU `cpu` (its APIC ID is
+/// at most [`MSI_MAX_APIC_ID`]).
+#[cfg(target_arch = "x86_64")]
+pub fn msi_reaches_cpu(cpu: usize) -> bool {
+    apic_id_of_cpu(cpu).map_or(cpu as u32, |apic| apic) <= MSI_MAX_APIC_ID
+}
+
+/// aarch64 stub: no APIC; the ITS DeviceID callers pass is 0.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn msi_target_apic_id(_cpu: usize) -> u32 {
+    0
+}
+
+/// aarch64 stub: an ITS event can be moved to any CPU's collection.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn msi_reaches_cpu(_cpu: usize) -> bool {
+    true
 }
 
 /// Logical CPU id of the processor with APIC ID `apic` (inverse of

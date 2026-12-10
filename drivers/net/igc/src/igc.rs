@@ -958,8 +958,7 @@ impl Igc {
         if let Some(table) = self.msix.lock().as_mut() {
             for route in &self.irq_routes {
                 #[cfg(target_arch = "x86_64")]
-                let target = narf_interrupts::apic_id_of_cpu(route.cpu as usize)
-                    .ok_or(IgcError::BarMapFailed)?;
+                let target = narf_interrupts::msi_target_apic_id(route.cpu as usize);
                 #[cfg(target_arch = "aarch64")]
                 let target = 0;
                 // SAFETY: device and allocated MSI-X entries are exclusively owned.
