@@ -5198,9 +5198,17 @@ fn smoke_loadavg_average_moves_with_real_load() -> TestResult {
     const TASKS: usize = 9;
     STOP.store(false, Ordering::Relaxed);
     DONE.store(0, Ordering::Release);
-    // Burn-in read: consumes the first-read seed (if any) at the
-    // pre-load count, so the gap below is exactly the spinner delta.
-    let _ = loadavg_update();
+    // Start the averages from zero, updated as of now. They are global and
+    // advance lazily: a read applies the runnable count it sees to every
+    // tick since the previous read. Left as found, they held whatever an
+    // earlier test's last read made of its moment, such as tasks another
+    // test spawned and never ran, which this test's poll rounds then
+    // finish. That left the average above the load measured below, with
+    // no gap to close.
+    *LOADAVG_LAST_NS.lock() = narf_time::monotonic_ns();
+    *LOADAVG_AVG1.lock() = 0;
+    *LOADAVG_AVG5.lock() = 0;
+    *LOADAVG_AVG15.lock() = 0;
     // Eight tasks that stay READY (yield loop, never parked) for the
     // window: they count in unparked_task_count() the whole time.
     for _ in 0..TASKS - 1 {
@@ -5241,6 +5249,13 @@ fn smoke_loadavg_average_moves_with_real_load() -> TestResult {
     // Two ticks close ~15% of the gap; require at least 5% (covers a
     // one-tick shortfall from timer slop). A zero gap (no spinners
     // visible) fails loudly instead of passing vacuously.
+    if gap == 0 || a1.saturating_sub(a0).saturating_mul(20) < gap {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "loadavg: avg1 {a0} -> {a1} with {r} runnable (target {target})"
+        );
+    }
     if gap == 0 {
         return TestResult::Fail("loadavg: no gap to close — spinners not counted");
     }
