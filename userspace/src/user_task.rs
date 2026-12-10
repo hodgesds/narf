@@ -135,6 +135,20 @@ fn park_timer_target(
     uc: &UserTaskCtx,
     deadline: u64,
 ) -> (narf_scheduler::narf_time::hrtimer::ClockId, u64, u64) {
+    // Wall time is the NTP-steered clock plus the wall offset.
+    let lead = i128::from(narf_scheduler::narf_time::wall_offset_ns())
+        + i128::from(narf_scheduler::narf_time::steer::offset_ns());
+    park_timer_target_at(uc, deadline, lead)
+}
+
+/// [`park_timer_target`] with the wall clock's lead over the kernel's
+/// counter clock given: `lead` ns, so the expiry's counter-clock deadline is
+/// `realtime - lead`.
+fn park_timer_target_at(
+    uc: &UserTaskCtx,
+    deadline: u64,
+    lead: i128,
+) -> (narf_scheduler::narf_time::hrtimer::ClockId, u64, u64) {
     use narf_scheduler::narf_time::hrtimer::ClockId;
     let realtime = uc.sleep_realtime_ns.load(Ordering::Acquire);
     if realtime == 0
@@ -143,10 +157,7 @@ fn park_timer_target(
     {
         return (ClockId::Monotonic, deadline, deadline);
     }
-    // Wall time is the NTP-steered clock plus the wall offset.
-    let offset = i128::from(narf_scheduler::narf_time::wall_offset_ns())
-        + i128::from(narf_scheduler::narf_time::steer::offset_ns());
-    let mono = (realtime as i128 - offset).clamp(1, (u64::MAX - 1) as i128) as u64;
+    let mono = (realtime as i128 - lead).clamp(1, (u64::MAX - 1) as i128) as u64;
     if mono != deadline
         && uc
             .sleep_deadline_ns
@@ -1448,7 +1459,7 @@ mod current_user_task_source_tests {
 
 #[cfg(feature = "kernel-test")]
 mod realtime_park_tests {
-    use super::{note_realtime_park, park_timer_target, UserTaskCtx};
+    use super::{note_realtime_park, park_timer_target, park_timer_target_at, UserTaskCtx};
     use core::sync::atomic::Ordering;
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_scheduler::narf_time::hrtimer::ClockId;
@@ -1458,33 +1469,59 @@ mod realtime_park_tests {
     /// wall-clock expiry, and its monotonic deadline follows a clock step,
     /// as Linux's REALTIME hrtimer sleeper does. A monotonic park is
     /// untouched by the step.
+    ///
+    /// The exact checks give the wall clock's lead explicitly. The live
+    /// lead includes the NTP-steered clock's offset from the counter, which
+    /// is not constant between two reads: the steered clock is re-anchored
+    /// every second and rounds to whole nanoseconds, and a slew moves it.
+    /// The test used to compare two live reads for equality and failed
+    /// whenever they differed by a nanosecond.
     fn smoke_realtime_park_follows_clock_step() -> TestResult {
         const STEP: i64 = 5_000_000_000;
         let uc = UserTaskCtx::new();
-        let saved = narf_scheduler::narf_time::wall_offset_ns();
         let now = narf_scheduler::narf_time::monotonic_ns();
-        // Wall time is the steered clock plus the wall offset.
-        let lead = saved + narf_scheduler::narf_time::steer::offset_ns();
-        let realtime = (now as i64 + lead + 60_000_000_000) as u64;
-        let mono = (realtime as i64 - lead) as u64;
+        let lead = i128::from(narf_scheduler::narf_time::wall_offset_ns())
+            + i128::from(narf_scheduler::narf_time::steer::offset_ns());
+        let realtime = (i128::from(now) + lead + 60_000_000_000) as u64;
+        let mono = (i128::from(realtime) - lead) as u64;
         note_realtime_park(&uc, mono, realtime);
         uc.sleep_deadline_ns.store(mono, Ordering::Release);
-        let before = park_timer_target(&uc, mono);
-        // settimeofday +5 s: the wall-clock expiry is 5 s of monotonic time
-        // nearer.
-        narf_scheduler::narf_time::set_wall_offset_uncapped(saved + STEP);
-        let after = park_timer_target(&uc, mono);
-        let stored = uc.sleep_deadline_ns.load(Ordering::Acquire);
-        let plain = park_timer_target(&uc, now + 1_000);
-        narf_scheduler::narf_time::set_wall_offset_uncapped(saved);
-        if before != (ClockId::Realtime, realtime, mono) {
+        if park_timer_target_at(&uc, mono, lead) != (ClockId::Realtime, realtime, mono) {
             return TestResult::Fail("a REALTIME park did not run on the REALTIME base");
         }
-        if after.2 != mono - STEP as u64 || stored != after.2 {
+        // settimeofday +5 s: the wall-clock expiry is 5 s of monotonic time
+        // nearer. Callers pass the stored deadline, as the park loop does.
+        let stepped = mono - STEP as u64;
+        let deadline = uc.sleep_deadline_ns.load(Ordering::Acquire);
+        if park_timer_target_at(&uc, deadline, lead + i128::from(STEP))
+            != (ClockId::Realtime, realtime, stepped)
+            || uc.sleep_deadline_ns.load(Ordering::Acquire) != stepped
+        {
             return TestResult::Fail("a clock step did not move a REALTIME park's deadline");
         }
-        if plain != (ClockId::Monotonic, now + 1_000, now + 1_000) {
+        if park_timer_target_at(&uc, now + 1_000, lead)
+            != (ClockId::Monotonic, now + 1_000, now + 1_000)
+        {
             return TestResult::Fail("a monotonic park was treated as a REALTIME one");
+        }
+
+        // The live path reads the wall offset a settimeofday sets: a +5 s
+        // step moves the park 5 s nearer (give or take what the steered
+        // clock moved between the reads — well under a millisecond).
+        let saved = narf_scheduler::narf_time::wall_offset_ns();
+        let before = park_timer_target(&uc, uc.sleep_deadline_ns.load(Ordering::Acquire));
+        narf_scheduler::narf_time::set_wall_offset_uncapped(saved + STEP);
+        let after = park_timer_target(&uc, uc.sleep_deadline_ns.load(Ordering::Acquire));
+        let stored = uc.sleep_deadline_ns.load(Ordering::Acquire);
+        narf_scheduler::narf_time::set_wall_offset_uncapped(saved);
+        let moved = i128::from(before.2) - i128::from(after.2);
+        if before.0 != ClockId::Realtime
+            || after.0 != ClockId::Realtime
+            || after.1 != realtime
+            || stored != after.2
+            || (moved - i128::from(STEP)).abs() > 1_000_000
+        {
+            return TestResult::Fail("a settimeofday step did not move a live REALTIME park");
         }
         TestResult::Pass
     }
