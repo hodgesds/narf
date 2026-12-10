@@ -34,7 +34,7 @@ use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 /// and matches glibc's `cpu_set_t`. Per-CPU state that is large per CPU
 /// must not be a `[T; MAX_CPUS]` static: allocate it at boot for
 /// `smp::cpu_count()` CPUs instead, and loop over `0..cpu_count()`.
-pub const MAX_CPUS: usize = 64;
+pub const MAX_CPUS: usize = 1024;
 
 /// Per-CPU storage.
 ///

@@ -1783,11 +1783,12 @@ fn copy_into<T: Copy>(dst: &mut T, src: &T) {
     unsafe { core::ptr::copy_nonoverlapping(src, dst, 1) };
 }
 
-fn load_all(cells: &[AtomicU32; MAX_CPUS]) -> [u32; MAX_CPUS] {
-    core::array::from_fn(|i| cells[i].load(Ordering::Acquire))
+/// On the heap: three of these inline would be 12 KiB of stack at 1024 CPUs.
+fn load_all(cells: &[AtomicU32; MAX_CPUS]) -> alloc::vec::Vec<u32> {
+    cells.iter().map(|c| c.load(Ordering::Acquire)).collect()
 }
 
-fn store_all(cells: &[AtomicU32; MAX_CPUS], values: &[u32; MAX_CPUS]) {
+fn store_all(cells: &[AtomicU32; MAX_CPUS], values: &[u32]) {
     for (cell, &v) in cells.iter().zip(values) {
         cell.store(v, Ordering::Release);
     }
@@ -1797,9 +1798,9 @@ fn store_all(cells: &[AtomicU32; MAX_CPUS], values: &[u32; MAX_CPUS]) {
 /// Restored by [`TestStateScope`]'s drop.
 #[derive(Debug)]
 pub struct TestStateScope {
-    cpu_node: [u32; MAX_CPUS],
-    processor_uids: [u32; MAX_CPUS],
-    apic_ids: [u32; MAX_CPUS],
+    cpu_node: alloc::vec::Vec<u32>,
+    processor_uids: alloc::vec::Vec<u32>,
+    apic_ids: alloc::vec::Vec<u32>,
     memory_ranges: alloc::boxed::Box<MemRangeTable>,
     madt: alloc::boxed::Box<MadtTables>,
     hmat: alloc::boxed::Box<HmatTables>,

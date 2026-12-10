@@ -483,8 +483,8 @@ pub unsafe fn start_aps() -> u32 {
     // (frame allocator exhausted mid-batch) doesn't leave half the
     // APs ready and half not. Skipped slots stay 0 in AP_STACKS;
     // the trampoline halts the AP if its stack-top entry is 0.
-    // Stack-allocated viable list to avoid pulling `alloc` into
-    // this module — `MAX_CPUS` is a small fixed bound.
+    // The viable APs are the slots this loop fills (`viable_aps`): a
+    // second MAX_CPUS-sized list on the stack would be 8 KiB at 1024 CPUs.
     // Logical CPU ids are dense (`0..total`, the boot CPU 0); the INIT /
     // SIPI destination and the AP_APIC_IDS entry are the CPU's APIC ID from
     // the MADT-derived map — equal to the logical id only on a gap-free
@@ -494,10 +494,9 @@ pub unsafe fn start_aps() -> u32 {
     // (APIC IDs 0,1,2,4,5,6) it addressed the absent APIC 3 and never
     // started APIC 6. Without an MADT (count from SRAT/CPUID) the ids are
     // assumed to be the identity, as before.
-    let mut viable_buf = [0u32; narf_lib::percpu::MAX_CPUS];
-    let mut viable_apic_buf = [0u32; narf_lib::percpu::MAX_CPUS];
+    let limit = total.min(narf_lib::percpu::MAX_CPUS as u32);
     let mut viable_len: usize = 0;
-    for logical in 1..total.min(narf_lib::percpu::MAX_CPUS as u32) {
+    for logical in 1..limit {
         let apic = narf_acpi::apic_id_of_cpu(logical as usize).unwrap_or(logical);
         // Two CPUs answering to one APIC ID would both find the first's
         // entry in the trampoline and share its stack: start only one.
@@ -505,7 +504,7 @@ pub unsafe fn start_aps() -> u32 {
         let boot_apic = narf_acpi::apic_id_of_cpu(0);
         if apic == u32::MAX
             || Some(apic) == boot_apic
-            || viable_apic_buf[..viable_len].contains(&apic)
+            || viable_aps(logical).any(|(_, a)| a == apic)
         {
             let _ = writeln!(
                 Writer,
@@ -540,12 +539,8 @@ pub unsafe fn start_aps() -> u32 {
             (*core::ptr::addr_of_mut!(AP_STACKS))[logical as usize] = stack_top;
             (*core::ptr::addr_of_mut!(AP_APIC_IDS))[logical as usize] = apic;
         }
-        viable_buf[viable_len] = logical;
-        viable_apic_buf[viable_len] = apic;
         viable_len += 1;
     }
-    let viable = &viable_buf[..viable_len];
-    let viable_apic = &viable_apic_buf[..viable_len];
     compiler_fence(Ordering::SeqCst);
 
     // Parallelise the INIT-SIPI-SIPI handshake across APs: a serial
@@ -554,9 +549,9 @@ pub unsafe fn start_aps() -> u32 {
     // *minimum* delays between phases against any single AP, so
     // batching across APs is fine. With this shape the entire phase
     // takes ~10.2ms regardless of AP count.
-    // The destinations are APIC IDs (`viable_apic`), not logical ids.
+    // The destinations are APIC IDs, not logical ids.
 
-    for &apic in viable_apic.iter() {
+    for (_, apic) in viable_aps(limit) {
         // SAFETY: x2APIC was enabled by init_bsp, so the INIT-IPI MSR
         // write in send_init_ipi targets a valid x2APIC; `apic` is a
         // viable MADT-listed APIC id selected above.
@@ -567,7 +562,7 @@ pub unsafe fn start_aps() -> u32 {
     }
     delay_us(10_000); // 10 ms per Intel SDM §10.4.4.1, single shared wait
 
-    for &apic in viable_apic.iter() {
+    for (_, apic) in viable_aps(limit) {
         // SAFETY: x2APIC enabled by init_bsp; send_startup_ipi writes the
         // SIPI MSR to a valid x2APIC. `apic` is a viable APIC id and
         // SIPI_VECTOR_PAGE is the page-aligned trampoline vector at 0x8000.
@@ -578,7 +573,7 @@ pub unsafe fn start_aps() -> u32 {
     }
     delay_us(200); // ≥200 µs between SIPIs, single shared wait
 
-    for &apic in viable_apic.iter() {
+    for (_, apic) in viable_aps(limit) {
         // SAFETY: x2APIC enabled by init_bsp; this is the second (retry)
         // SIPI to the same valid APIC id with the same page-aligned
         // trampoline vector, per the Intel-recommended INIT-SIPI-SIPI.
@@ -601,20 +596,18 @@ pub unsafe fn start_aps() -> u32 {
     // ticks sleep_pumps so cursor/FB/serial stay alive.
     let _ = narf_scheduler::responsive_spin_until(
         || {
-            viable
-                .iter()
-                .filter(|&&id| narf_lib::smp::is_online(id))
-                .count() as u32
-                == viable_len as u32
+            viable_aps(limit)
+                .filter(|&(id, _)| narf_lib::smp::is_online(id))
+                .count()
+                == viable_len
         },
         narf_time::Deadline::after_ms(500),
     );
-    let started = viable
-        .iter()
-        .filter(|&&id| narf_lib::smp::is_online(id))
+    let started = viable_aps(limit)
+        .filter(|&(id, _)| narf_lib::smp::is_online(id))
         .count() as u32;
     if started != viable_len as u32 {
-        for (&id, &apic) in viable.iter().zip(viable_apic) {
+        for (id, apic) in viable_aps(limit) {
             if !narf_lib::smp::is_online(id) {
                 let _ = writeln!(
                     Writer,
@@ -632,6 +625,22 @@ pub unsafe fn start_aps() -> u32 {
         },
     );
     started
+}
+
+/// The APs below logical id `limit` that [`start_aps`] gave a stack and an
+/// APIC ID, as `(logical, apic)`.
+fn viable_aps(limit: u32) -> impl Iterator<Item = (u32, u32)> {
+    (1..limit).filter_map(|logical| {
+        // SAFETY: the tables are written only by `start_aps` on the BSP,
+        // which is also the only reader here; `limit <= MAX_CPUS`.
+        let (stack, apic) = unsafe {
+            (
+                (*core::ptr::addr_of!(AP_STACKS))[logical as usize],
+                (*core::ptr::addr_of!(AP_APIC_IDS))[logical as usize],
+            )
+        };
+        (stack != 0 && apic != u32::MAX).then_some((logical, apic))
+    })
 }
 
 /// INIT a parked AP: it stops wherever its park left it and waits for a
