@@ -714,6 +714,13 @@ impl SubmitQueue {
     pub(crate) fn pop(&self) -> Option<QueuedJob> {
         self.jobs.lock().pop_front()
     }
+    /// Push `job` back to the head of the ring's FIFO, ahead of jobs
+    /// queued after it. Only [`RequeueOnDrop`] uses this: a job the
+    /// drainer popped but did not serve keeps its place in submission
+    /// order.
+    pub(crate) fn push_front(&self, job: QueuedJob) {
+        self.jobs.lock().push_front(job);
+    }
     /// Stand the drainer down; true only when the queue is empty under the
     /// lock. A non-empty queue keeps the drainer, which loops back to pop.
     pub(crate) fn stand_down(&self) -> bool {
@@ -724,6 +731,46 @@ impl SubmitQueue {
             true
         } else {
             false
+        }
+    }
+}
+
+/// A job popped from a ring's queue that the drainer owns: if the drainer
+/// future is dropped before the job emits or fails — it parks on a
+/// dependency or a busy backend across awaits, and a caller may drop it
+/// there — the job goes back to the head of its ring's queue instead of
+/// being lost with the future. The next drainer re-serves it in
+/// submission order. Disarm once the job emitted or failed; the ledger
+/// already recorded that outcome, so the job must not run twice.
+/// The `draining` flag is untouched: only the queue owner may clear it
+/// (via `stand_down`), and a duplicate drainer would break per-ring FIFO
+/// order.
+pub(crate) struct RequeueOnDrop<'a> {
+    queue: &'a SubmitQueue,
+    job: Option<QueuedJob>,
+}
+impl<'a> RequeueOnDrop<'a> {
+    pub(crate) fn new(queue: &'a SubmitQueue, job: QueuedJob) -> Self {
+        Self {
+            queue,
+            job: Some(job),
+        }
+    }
+    /// The job this guard holds, while the drainer serves it.
+    pub(crate) fn job(&self) -> &QueuedJob {
+        self.job
+            .as_ref()
+            .expect("a live guard always holds its job")
+    }
+    /// The job emitted or failed: drop the guard without re-queueing.
+    pub(crate) fn disarm(mut self) {
+        self.job.take();
+    }
+}
+impl Drop for RequeueOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            self.queue.push_front(job);
         }
     }
 }

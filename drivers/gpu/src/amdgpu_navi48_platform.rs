@@ -1968,31 +1968,45 @@ impl Submitter {
     /// its error and the ring moves on.
     async fn drain(self: Arc<Self>, ring: usize) {
         loop {
-            let Some(job) = self.queues[ring].pop() else {
+            let Some(popped) = self.queues[ring].pop() else {
                 if self.queues[ring].stand_down() {
                     return;
                 }
                 continue;
             };
+            // The popped job is owned by this drainer until it emits or
+            // fails: if this future is dropped while parked on a
+            // dependency or a busy backend, the guard puts the job back
+            // at the head of its ring's queue instead of losing it.
+            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.queues[ring], popped);
+            let job = guard.job();
             if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                 job.health.mark_canceled();
-                self.fail_queued(ring, job.ticket, narf_filesystem::FsError::Canceled);
+                let ticket = job.ticket;
+                self.fail_queued(ring, ticket, narf_filesystem::FsError::Canceled);
+                guard.disarm();
                 continue;
             }
             if let Some(error) = job.health.error() {
-                self.fail_queued(ring, job.ticket, error);
+                let ticket = job.ticket;
+                self.fail_queued(ring, ticket, error);
+                guard.disarm();
                 continue;
             }
             if let Err(error) =
                 crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
                     .await
             {
-                self.fail_queued(ring, job.ticket, error);
+                let ticket = job.ticket;
+                self.fail_queued(ring, ticket, error);
+                guard.disarm();
                 continue;
             }
-            if let Err(error) = self.emit(&job, ring as u32).await {
-                self.fail_queued(ring, job.ticket, error);
+            if let Err(error) = self.emit(job, ring as u32).await {
+                let ticket = job.ticket;
+                self.fail_queued(ring, ticket, error);
             }
+            guard.disarm();
         }
     }
     /// A queued job failed before emission: record the error and abandon

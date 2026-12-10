@@ -400,8 +400,12 @@ mod tests {
         jobs.queued(queued, &Arc::new(Health::default()));
         jobs.queued(running, &Arc::default());
         jobs.published(running, running, 0);
+        // The ring's completed sequence must actually pass the tickets:
+        // under wrap-safe comparison `u32::MAX` sits just before 0, not
+        // past every fence, so it would signal none of them. The largest
+        // published hardware fence here is sequence 7.
         let mut completed = [0; RING_IDS];
-        completed[0] = u32::MAX;
+        completed[0] = 7;
         jobs.observe(completed);
         if !jobs.retired(running) || jobs.retired(queued) || jobs.oldest(0).is_some() {
             return TestResult::Fail("a queued job retired or was blamed for a timeout");

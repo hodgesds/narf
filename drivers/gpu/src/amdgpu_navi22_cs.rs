@@ -581,31 +581,45 @@ impl Submitter {
     /// its error and the ring moves on.
     async fn drain(self: Arc<Self>, id: usize) {
         loop {
-            let Some(job) = self.queues[id].pop() else {
+            let Some(popped) = self.queues[id].pop() else {
                 if self.queues[id].stand_down() {
                     return;
                 }
                 continue;
             };
+            // The popped job is owned by this drainer until it emits or
+            // fails: if this future is dropped while parked on a
+            // dependency or a busy backend, the guard puts the job back
+            // at the head of its ring's queue instead of losing it.
+            let guard = crate::amdgpu_cs::RequeueOnDrop::new(&self.queues[id], popped);
+            let job = guard.job();
             if job.health.reset_epoch() != crate::amdgpu_ctx::recoveries() {
                 job.health.mark_canceled();
-                self.jobs.lock().fail_queued(job.ticket, FsError::Canceled);
+                let ticket = job.ticket;
+                self.jobs.lock().fail_queued(ticket, FsError::Canceled);
+                guard.disarm();
                 continue;
             }
             if let Some(error) = job.health.error().or(self.jobs.lock().terminal) {
-                self.jobs.lock().fail_queued(job.ticket, error);
+                let ticket = job.ticket;
+                self.jobs.lock().fail_queued(ticket, error);
+                guard.disarm();
                 continue;
             }
             if let Err(error) =
                 crate::amdgpu_cs::wait_deps(self.card, &job.deps, crate::amdgpu_cs::dep_deadline())
                     .await
             {
-                self.jobs.lock().fail_queued(job.ticket, error);
+                let ticket = job.ticket;
+                self.jobs.lock().fail_queued(ticket, error);
+                guard.disarm();
                 continue;
             }
-            if let Err(error) = self.emit(&job, id).await {
-                self.jobs.lock().fail_queued(job.ticket, error);
+            if let Err(error) = self.emit(job, id).await {
+                let ticket = job.ticket;
+                self.jobs.lock().fail_queued(ticket, error);
             }
+            guard.disarm();
         }
     }
     /// One admission permit for ring `id`, with the same 10 s bound the
@@ -810,6 +824,17 @@ impl crate::amdgpu_cs::Submitter for Submitter {
         if self.progress().is_none() {
             return true;
         }
+        if self.jobs.lock().retired(ticket) || self.jobs.lock().error(ticket).is_some() {
+            return true;
+        }
+        // Not proven by the cache: `progress()` serves a snapshot up to
+        // SAMPLE_MAX_AGE_NS old, invalidated only by a fence IRQ, so a
+        // fence completed — or a device gone dark — since the last sample
+        // is invisible to a one-shot query. Sample only this ticket's
+        // ring before answering false, as `retired` already does (and as
+        // Navi48's `signalled` does).
+        let id = (ticket >> 32) as usize & 15;
+        let _ = self.progress_ring(id);
         let jobs = self.jobs.lock();
         jobs.retired(ticket) || jobs.error(ticket).is_some()
     }
