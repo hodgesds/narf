@@ -326,21 +326,98 @@ pub mod amd_vi {
     pub struct MmioRegs;                 // ioremap(Device) of the 16 KiB register block
     pub fn bring_up(info: &IvrsInfo, map: &dyn Fn(&IvhdUnit) -> Option<Box<dyn AmdViRegs>>)
         -> Result<AmdVi, BringUpError>;
+    pub fn bring_up_ir(info, map, ir_x2apic: Option<bool>) -> Result<AmdVi, BringUpError>;
+    pub enum IrMode { Off, Legacy, Ga { xt: bool } }
     pub struct AmdVi;                    // impl IommuHw; poll_events / event_count /
                                          // recent_events / read_dte / unit_rings / alias_of
+                                         // x86_64: ir_mode / special_devid / irq_alloc /
+                                         // irq_write / irq_free / irq_table_phys /
+                                         // read_irte / resume_units
     pub fn boot_enable() -> Result<&'static AmdVi, EnableError>; // used by iommu::init
+    pub fn boot_enable_ir(ir_x2apic: Option<bool>) -> Result<&'static AmdVi, EnableError>;
     pub fn active() -> Option<&'static AmdVi>;
     pub fn poll_events() -> usize;
     // Linux-exact encoders: cmd_completion_wait, cmd_inv_dte, cmd_inv_iommu_pages,
-    // cmd_inv_all, build_inv_address, dte_initial / dte_passthrough / dte_blocked /
-    // dte_translated.
+    // cmd_inv_all, cmd_inv_irt, build_inv_address, dte_initial / dte_passthrough /
+    // dte_blocked / dte_translated.
 }
 ```
 
-- **Opt-in only.** `init` keeps selecting `Identity` and never touches
-  IOMMU hardware configuration unless the kernel command line carries
-  `iommu.passthrough=0` (Linux's switch for DMA-translated default
-  domains). Then, on an AMD-Vi platform where no DMA address has yet been
+**Interrupt remapping** (module `irq_remap`, x86_64; Linux
+`drivers/iommu/irq_remapping.c`, `intel/irq_remapping.c`, `amd/iommu.c`):
+
+```rust
+pub mod irq_remap {
+    pub fn enable(amd: bool) -> Outcome;      // from iommu::init, before any driver probes
+    pub fn outcome() -> Outcome;
+    pub fn disabled_in(cmdline: &str) -> bool; // `intremap=off` / `nointremap`
+    pub enum Outcome { Unknown, DisabledByCmdline, NotAdvertised,
+                       Vtd { units, x2apic }, AmdVi { units, x2apic },
+                       VtdFailed(vtd::VtdError), AmdViFailed(amd::AmdIrError) }
+    pub mod vtd {                             // VT-d 4.1 §5, §6.5.2, §9.10
+        pub struct VtdIr;                     // impl narf_interrupts remap::IrChip
+        pub fn enable(x2apic: bool) -> Result<VtdIr, VtdError>;
+        pub trait VtdRegs; pub struct MmioRegs; pub struct UnitDesc;
+        pub fn resolve_scopes(..) -> ScopeMap; pub fn resolve_path(..);
+        // encoders: irte, msi_message, ioapic_rte, qi_iec, qi_iec_global, qi_wait
+    }
+    pub mod amd {
+        pub struct AmdIr;                     // impl IrChip over amd_vi::AmdVi
+        pub fn enable(x2apic: bool) -> Result<AmdIr, AmdIrError>;
+        // encoders: irte_legacy, irte_ga, msi_message, ioapic_rte
+    }
+}
+```
+
+- **Policy** (Linux parity): `iommu::init` calls `irq_remap::enable`
+  whatever the DMA mode; remapping comes up whenever the firmware
+  advertises it (DMAR `INTR_REMAP`; any AMD-Vi IVRS) unless the command
+  line has `intremap=off` or `nointremap`. The chip is registered with
+  `narf_interrupts::x86_64::remap`, which from then on composes every
+  device MSI / MSI-X, HPET FSB message and IOAPIC redirection entry (see
+  `interrupts/` §3), and converts the IOAPIC entries already routed.
+  Refusals keep interrupts in compatibility format, as Linux does: a unit
+  without IR or QI (VT-d), an MADT IOAPIC in no DRHD scope / no IVRS
+  special entry.
+- **VT-d.** Per DRHD a 64K-entry table (1 MiB), a one-page invalidation
+  queue with a status page, and `intel_enable_irq_remapping`'s order:
+  firmware-left `IRE` off, QI on, `IRTA` (`EIME` when the CPUs use x2APIC,
+  every unit has `ECAP.EIM` and the DMAR has no x2APIC opt-out), `SIRTP`,
+  global IEC flush, `IRE`, `CFI` cleared (compatibility-format interrupts
+  blocked). `TE` is never touched. Entries are stored with one CMPXCHG16B
+  and followed by a selective IEC flush + invalidation wait. Sources map to
+  units through the DMAR device scopes (paths resolved through bridges by
+  port-0xCF8 config reads, segment 0): IOAPIC and HPET scopes, endpoint and
+  bridge scopes of device-specific units, else the segment's
+  INCLUDE_PCI_ALL unit. Source validation: exact requester ID for IOAPICs,
+  HPETs, PCIe functions and bus-0 functions; the function's bus for a
+  conventional PCI function. Faults are read from the fault-recording
+  registers by `IrChip::faults` (no fault interrupt).
+- **AMD-Vi.** `boot_enable_ir` brings the units up (also in identity
+  mode, with every DTE passing DMA through) with `IV` set in every DTE, so
+  a requester without a table has its interrupts blocked. One 512-entry
+  table per alias requester ID, hooked into the DTEs of the requester and
+  its alias (`IntCtl = remapped`, `IntTabLen = 9`) on first use and never
+  freed; DTE rewrites by attach/detach keep those bits. 128-bit entries
+  with `GAEn` + `XTEn` (32-bit destinations) when every unit has
+  `FEATURE_GA` and `FEATURE_X2APIC` and the CPUs use x2APIC, else 32-bit
+  legacy entries (`GAEn` cleared). Each write is followed by
+  `INVALIDATE_INTERRUPT_TABLE` for the requester and its alias and a
+  completion wait. The MSI data is the entry index. An IOAPIC pin's entry
+  sits at the index equal to its vector, in the table of the IOAPIC's IVRS
+  special-device requester, so the redirection entry's vector field (the
+  index) is also the delivered vector and the EOI broadcast matches; other
+  sources sharing that table allocate from index 256 up. IOAPICs and HPETs
+  are found by IVHD special-device entries.
+- **Resume.** `IrChip::resume` re-runs each vendor's enable sequence over
+  the same tables (S3 hook and hibernation restore, before IOAPICs and
+  devices are restored); AMD-Vi `resume_units` re-enables every unit.
+
+- **Opt-in only.** `init` keeps selecting `Identity` unless the kernel
+  command line carries `iommu.passthrough=0` (Linux's switch for
+  DMA-translated default domains). Interrupt remapping is separate: on
+  AMD-Vi it enables the units in identity mode too (every DTE pass-through),
+  and the per-domain opt-in then reuses that backend. Then, on an AMD-Vi platform where no DMA address has yet been
   handed out (`alloc_with` / `alloc_coherent_for` set a gate), `init`
   runs `amd_vi::boot_enable` and `enable_per_domain`; otherwise it stays
   `Identity` and `per_domain_opt_in()` says why. Today `frame/` calls
@@ -348,7 +425,8 @@ pub mod amd_vi {
   reports `DmaAlreadyHandedOut` until `frame/` calls `init` before the
   initcalls (a TCB change, pending maintainer review).
   Without opt-in it logs inherited AMD-Vi control and device-table-base
-  registers for each IVRS unit without writes or firmware-table dereferences.
+  registers for each IVRS unit before interrupt remapping touches them,
+  without writes or firmware-table dereferences.
   Each diagnostic window uses the backend's checked Device mapping; it must
   not derive MMIO pointers from the RAM direct-map offset. An unavailable
   diagnostic mapping is logged and skipped without preventing normal boot.
@@ -395,9 +473,10 @@ pub mod amd_vi {
   `amd_vi::poll_events`: per-type counters (IO_PAGE_FAULT = type 2), the
   last 16 decoded events, Linux's erratum-732 zero-entry retry and
   overflow restart (`amd_iommu_restart_event_logging`).
-- **Not enabled:** interrupt remapping (DTE `IV`/`IntCtl` = 0: MSIs and
-  IOAPIC/HPET interrupts pass through untranslated; no IRT, GA, XT,
-  2K-IRTE), ATS, PPR/EPH, guest translation, SNP, the event interrupt.
+- **Not enabled:** 2K-IRTE mode, guest (vAPIC) interrupt posting, ATS,
+  PPR/EPH, guest translation, SNP, the event interrupt. Without interrupt
+  remapping (`intremap=off`) DTE `IV`/`IntCtl` stay 0 and interrupts pass
+  through untranslated.
   Linux's AMD-Vi errata code targets family 15h (746, ATS write check) or
   SNP systems; nothing applies to family 17h (Renoir) / 19h (Phoenix)
   beyond erratum 63 / 732 handling above.

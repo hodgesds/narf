@@ -713,3 +713,151 @@ fn per_domain_end_to_end_with_unity_map() -> TestResult {
     result(r)
 }
 kernel_test_in!("io/iommu/amdvi", per_domain_end_to_end_with_unity_map);
+
+// ── Interrupt remapping ───────────────────────────────────────────
+
+#[cfg(target_arch = "x86_64")]
+fn bring_up_ir_model(
+    efr: u64,
+    firmware_control: u64,
+    x2apic: bool,
+) -> Result<(AmdVi, RegModel), &'static str> {
+    let info = ivrs::parse(&synthetic_ivrs()).map_err(|_| "ivrs")?;
+    let model = RegModel::new(efr, firmware_control);
+    let m2 = model.clone();
+    let map = move |u: &ivrs::IvhdUnit| -> Option<Box<dyn AmdViRegs>> {
+        (u.mmio_phys == MMIO).then(|| Box::new(m2.clone()) as Box<dyn AmdViRegs>)
+    };
+    match bring_up_ir(&info, &map, Some(x2apic)) {
+        Ok(hw) => Ok((hw, model)),
+        Err(BringUpError::NoMemory) => Err("frame allocator unavailable"),
+        Err(_) => Err("bring_up_ir failed against the model"),
+    }
+}
+
+/// Linux `init_device_table` + `alloc_irq_table` + `modify_irte`: `IV` in
+/// every DTE from bring-up, one table per alias hooked into both DTEs,
+/// `INVALIDATE_INTERRUPT_TABLE` for both after a write, the format bits
+/// following the mode, and DTE rewrites keeping the interrupt fields.
+#[cfg(target_arch = "x86_64")]
+fn interrupt_remapping_against_register_model() -> TestResult {
+    result((|| {
+        // Legacy format: firmware's GAEn is turned off.
+        let (hw, model) = bring_up_ir_model(FEATURE_IA, 1 << CONTROL_GA_EN, true)?;
+        if hw.ir_mode() != IrMode::Legacy {
+            return Err("no FEATURE_GA must mean legacy entries");
+        }
+        if model.get(MMIO_CONTROL) & ((1 << CONTROL_GA_EN) | (1 << CONTROL_XT_EN)) != 0 {
+            return Err("GAEn / XTEn left on in legacy mode");
+        }
+        for devid in [0x0000, 0x0010, 0x0305, 0xffff] {
+            if hw.read_dte(devid)[2] & DTE_IRQ_MASK != DTE_IRQ_REMAP_ENABLE {
+                return Err("a DTE without IV (or with IntCtl) after bring-up");
+            }
+        }
+        if hw.special_devid(ivrs::IVHD_SPECIAL_IOAPIC, 0x21) != Some(0x00a0)
+            || hw.special_devid(ivrs::IVHD_SPECIAL_HPET, 0) != Some(0x00a0)
+            || hw.unit_of(0x00a0).is_none()
+        {
+            return Err("IVHD special devices");
+        }
+        let (alias, at) = hw.irq_alloc(0x0305, 1, None).map_err(|_| "alloc")?;
+        if alias != ALIAS_TARGET {
+            return Err("table not keyed by the alias");
+        }
+        if at < 256 {
+            return Err("a non-IOAPIC entry below the IOAPIC vector range");
+        }
+        let phys = hw.irq_table_phys(0x0305).ok_or("no table")?;
+        if hw.irq_table_phys(ALIAS_TARGET) != Some(phys) {
+            return Err("alias does not share the table");
+        }
+        let want = phys | DTE_IRQ_REMAP_INTCTL | DTE_IRQ_TABLE_LEN | DTE_IRQ_REMAP_ENABLE;
+        for id in [0x0305, ALIAS_TARGET] {
+            if hw.read_dte(id)[2] & DTE_IRQ_MASK != want {
+                return Err("table not hooked into the DTE");
+            }
+        }
+        let log = model.log();
+        for id in [0x0305, ALIAS_TARGET] {
+            if !log.contains(&Op::Cmd(cmd_inv_dte(id))) {
+                return Err("no INVALIDATE_DEVTAB_ENTRY after hooking the table");
+            }
+        }
+        let n = model.log().len();
+        hw.irq_write(0x0305, at, 0x0041_0701).map_err(|_| "write")?;
+        if hw.read_irte(0x0305, at) != Some(0x0041_0701) {
+            return Err("entry not stored");
+        }
+        let tail = &model.log()[n..];
+        let inv = |id| position(tail, |o| *o == Op::Cmd(cmd_inv_irt(id)));
+        let wait = position(
+            tail,
+            |o| matches!(o, Op::Cmd(c) if c[1] >> 28 == CMD_COMPL_WAIT),
+        );
+        match (inv(0x0305), inv(ALIAS_TARGET), wait) {
+            (Some(a), Some(b), Some(w)) if a < w && b < w => {}
+            _ => return Err("INVALIDATE_INTERRUPT_TABLE for both, then completion wait"),
+        }
+        // An IOAPIC entry at its vector; a second claim on it fails.
+        if hw.irq_alloc(0x00a0, 1, Some(0x30)) != Ok((0x00a0, 0x30)) {
+            return Err("alloc at an index");
+        }
+        if hw.irq_alloc(0x00a0, 1, Some(0x30)) != Err(IrqAllocError::NoSpace) {
+            return Err("an index handed out twice");
+        }
+        // A per-domain attach rewrites the DTE but keeps the interrupt
+        // fields.
+        let root = Block::new(0).map_err(|_| "frame allocator unavailable")?;
+        hw.attach(Bdf(0x0305), 7, root.phys, 4)
+            .map_err(|_| "attach")?;
+        if hw.read_dte(0x0305)[2] & DTE_IRQ_MASK != want
+            || hw.read_dte(0x0305)[0] & DTE_FLAG_TV == 0
+        {
+            return Err("attach dropped the interrupt fields");
+        }
+        let _ = hw.detach(Bdf(0x0305), 7);
+        hw.irq_free(0x0305, at, 1);
+        if hw.read_irte(0x0305, at) != Some(0) {
+            return Err("free left the entry");
+        }
+        // Resume re-enables a unit that lost its registers.
+        model.set(MMIO_CONTROL, 0);
+        hw.resume_units().map_err(|_| "resume")?;
+        if model.get(MMIO_CONTROL) & (1 << CONTROL_IOMMU_EN) == 0 {
+            return Err("resume did not re-enable the unit");
+        }
+
+        // 128-bit entries with x2APIC destinations.
+        let efr = FEATURE_IA | FEATURE_GA | FEATURE_X2APIC;
+        let (ga, model) = bring_up_ir_model(efr, 0, true)?;
+        if ga.ir_mode() != (IrMode::Ga { xt: true }) {
+            return Err("GA + X2APIC + x2APIC CPUs must mean 128-bit XT entries");
+        }
+        let ctl = model.get(MMIO_CONTROL);
+        if ctl & (1 << CONTROL_GA_EN) == 0 || ctl & (1 << CONTROL_XT_EN) == 0 {
+            return Err("GAEn / XTEn not set");
+        }
+        let (_, at) = ga.irq_alloc(WIFI, 2, None).map_err(|_| "GA alloc")?;
+        let raw = (0x41u128 << 64) | (0x12u128 << 120) | (0x34_5678 << 8) | 1;
+        ga.irq_write(WIFI, at + 1, raw).map_err(|_| "GA write")?;
+        if ga.read_irte(WIFI, at + 1) != Some(raw) || at % 2 != 0 {
+            return Err("128-bit entry not stored, or block unaligned");
+        }
+        drop(ga);
+        // Without x2APIC CPUs the legacy format does.
+        let (legacy, _) = bring_up_ir_model(efr, 0, false)?;
+        if legacy.ir_mode() != IrMode::Legacy {
+            return Err("xAPIC CPUs must mean legacy entries");
+        }
+        drop(legacy);
+        // Without remapping, IV stays clear.
+        let (off, _, _) = bring_up_model(FEATURE_IA, 0)?;
+        if off.read_dte(0x0010)[2] & DTE_IRQ_MASK != 0 || off.irq_alloc(0x0010, 1, None).is_ok() {
+            return Err("remapping state without remapping");
+        }
+        Ok(())
+    })())
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("io/iommu/amdvi", interrupt_remapping_against_register_model);

@@ -25,9 +25,16 @@
 //!    `amd_iommu_flush_all_caches` → `iommu_enable_event_buffer`
 //!    (512 entries).
 //!
-//! Not enabled, on purpose: interrupt remapping (`IntCtl` / `IV` stay 0,
-//! so MSIs and IOAPIC/HPET interrupts pass through untranslated; no IRT,
-//! `GAEn`, `XTEn`, 2K-IRTE mode or `INVALIDATE_INTERRUPT_TABLE`), ATS
+//! Interrupt remapping ([`IrMode`], x86_64 only, driven by
+//! `crate::irq_remap::amd`) is Linux's: `IV` in every DTE from bring-up,
+//! so a device without an interrupt table has its interrupts blocked; one
+//! 512-entry table per alias requester ID, hooked into the DTE (`IntCtl =
+//! remapped`) on first use and never freed; 128-bit entries with `GAEn`
+//! (and `XTEn` for 32-bit destinations) when every unit can, else the
+//! 32-bit legacy format; `INVALIDATE_INTERRUPT_TABLE` after each entry
+//! change. Without it `IV` stays 0 and interrupts pass untranslated.
+//!
+//! Not enabled, on purpose: 2K-IRTE mode, ATS
 //! (`DTE.I = 0`, so `INVALIDATE_IOTLB_PAGES` is never needed), PPR / EPH,
 //! guest translation, the event-log interrupt (the log is polled after
 //! every completion wait and by [`poll_events`]). Linux's AMD-Vi errata
@@ -39,7 +46,12 @@
 
 extern crate alloc;
 
+#[cfg(target_arch = "x86_64")]
+mod irq;
 pub mod ivrs;
+
+#[cfg(target_arch = "x86_64")]
+pub use irq::IrqAllocError;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -83,14 +95,24 @@ pub const CONTROL_ISOC_EN: u32 = 11;
 pub const CONTROL_CMDBUF_EN: u32 = 12;
 pub const CONTROL_PPRLOG_EN: u32 = 13;
 pub const CONTROL_PPRINT_EN: u32 = 14;
+/// 128-bit interrupt remapping entries (Linux `CONTROL_GA_EN`).
+pub const CONTROL_GA_EN: u32 = 17;
 pub const CONTROL_GALOG_EN: u32 = 28;
 pub const CONTROL_GAINT_EN: u32 = 29;
+/// 32-bit destinations in 128-bit entries (Linux `CONTROL_XT_EN`).
+pub const CONTROL_XT_EN: u32 = 50;
 pub const CONTROL_IRTCACHEDIS: u32 = 59;
 pub const CTRL_INV_TO_MASK: u64 = 7;
 pub const CTRL_INV_TO_1S: u64 = 4;
 
+/// EFR bit 2: x2APIC destinations in interrupt remapping (Linux
+/// `FEATURE_X2APIC`, the IVHD's `XTSup`).
+pub const FEATURE_X2APIC: u64 = 1 << 2;
 /// EFR bit 6: `INVALIDATE_IOMMU_ALL` supported (Linux `FEATURE_IA`).
 pub const FEATURE_IA: u64 = 1 << 6;
+/// EFR bit 7: 128-bit (guest APIC) interrupt remapping entries (Linux
+/// `FEATURE_GA`).
+pub const FEATURE_GA: u64 = 1 << 7;
 /// EFR bits 11:10: host address translation size (Linux `FEATURE_HATS`;
 /// max levels = HATS + 4, 3 = reserved).
 pub const FEATURE_HATS_SHIFT: u32 = 10;
@@ -107,6 +129,7 @@ pub const EVTLOG_LEN_MASK_DEF: u64 = 0x9 << 56;
 pub const CMD_COMPL_WAIT: u32 = 0x01;
 pub const CMD_INV_DEV_ENTRY: u32 = 0x02;
 pub const CMD_INV_IOMMU_PAGES: u32 = 0x03;
+pub const CMD_INV_IRT: u32 = 0x05;
 pub const CMD_INV_ALL: u32 = 0x08;
 pub const CMD_COMPL_WAIT_STORE: u32 = 0x01;
 pub const CMD_INV_IOMMU_PAGES_SIZE: u64 = 0x01;
@@ -127,6 +150,16 @@ pub const DTE_HOST_TRP: u64 = 0x000F_FFFF_FFFF_F000;
 pub const DTE_FLAG_IR: u64 = 1 << 61;
 pub const DTE_FLAG_IW: u64 = 1 << 62;
 pub const DTE_DOMID_MASK: u64 = 0xffff;
+/// DTE[2] interrupt fields (Linux `DTE_IRQ_*`): `IV`, `IntTabLen` (2^9 =
+/// 512 entries), the table root (bits 51:6) and `IntCtl = 10b` (remap).
+pub const DTE_IRQ_REMAP_ENABLE: u64 = 1;
+pub const DTE_IRQ_TABLE_LEN: u64 = 9 << 1;
+pub const DTE_IRQ_PHYS_ADDR_MASK: u64 = ((1 << 52) - 1) & !0x3f;
+pub const DTE_IRQ_REMAP_INTCTL: u64 = 2 << 60;
+/// Every DTE[2] bit interrupt remapping owns.
+pub const DTE_IRQ_MASK: u64 = ((1 << 52) - 1) | (3 << 60);
+/// Entries per interrupt table (Linux `MAX_IRQS_PER_TABLE`, 512).
+pub const IRQ_TABLE_ENTRIES: u32 = 512;
 pub const DEV_ENTRY_SYSMGT1: u32 = 0x68;
 pub const DEV_ENTRY_SYSMGT2: u32 = 0x69;
 pub const DEV_ENTRY_INIT_PASS: u32 = 0xb8;
@@ -177,6 +210,13 @@ pub fn cmd_completion_wait(sem_phys: u64, data: u64) -> Cmd {
 pub fn cmd_inv_dte(devid: u16) -> Cmd {
     let mut c = [devid as u32, 0, 0, 0];
     set_type(&mut c, CMD_INV_DEV_ENTRY);
+    c
+}
+
+/// Linux `build_inv_irt`.
+pub fn cmd_inv_irt(devid: u16) -> Cmd {
+    let mut c = [devid as u32, 0, 0, 0];
+    set_type(&mut c, CMD_INV_IRT);
     c
 }
 
@@ -356,13 +396,13 @@ fn feature_set(r: &dyn AmdViRegs, bit: u32, on: bool) {
 // ── Memory owned by the backend ────────────────────────────────────
 
 /// Zeroed, physically contiguous, naturally aligned block.
-struct Block {
-    phys: u64,
+pub(crate) struct Block {
+    pub(crate) phys: u64,
     order: u8,
 }
 
 impl Block {
-    fn new(order: u8) -> Result<Self, IoError> {
+    pub(crate) fn new(order: u8) -> Result<Self, IoError> {
         let f = narf_memory::alloc_pages_on(0, order)?;
         let phys = f.start_address().raw();
         // SAFETY: freshly allocated, exclusively owned block in the direct map.
@@ -466,6 +506,36 @@ pub enum BringUpError {
     FlushTimeout,
 }
 
+/// Interrupt remapping of the backend (Linux `amd_iommu_irq_remap`,
+/// `amd_iommu_guest_ir`, `amd_iommu_xt_mode`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum IrMode {
+    /// `IV = 0`: interrupts pass untranslated.
+    Off,
+    /// 32-bit entries, 8-bit destinations (`GAEn = 0`).
+    Legacy,
+    /// 128-bit entries (`GAEn`), with 32-bit destinations when `xt`
+    /// (`XTEn`).
+    Ga { xt: bool },
+}
+
+impl IrMode {
+    /// Bytes per entry.
+    pub const fn entry_size(self) -> usize {
+        match self {
+            Self::Ga { .. } => 16,
+            _ => 4,
+        }
+    }
+}
+
+/// One alias's interrupt remapping table and its allocation bitmap.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct IrqTable {
+    block: Block,
+    used: [u64; (IRQ_TABLE_ENTRIES / 64) as usize],
+}
+
 /// The AMD-Vi backend: all units of PCI segment 0 sharing one device
 /// table.
 pub struct AmdVi {
@@ -483,6 +553,13 @@ pub struct AmdVi {
     owners: IrqSafeSpinLock<BTreeMap<u16, (u16, u32)>>,
     dte_lock: IrqSafeSpinLock<()>,
     events: EventStats,
+    ir: IrMode,
+    /// Alias requester ID → interrupt table (Linux `irq_lookup_table`).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    irq_tables: IrqSafeSpinLock<BTreeMap<u16, IrqTable>>,
+    /// IVHD special devices of segment 0: `(kind, handle, devid)`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    specials: Vec<(u8, u8, u16)>,
 }
 
 impl core::fmt::Debug for AmdVi {
@@ -613,11 +690,16 @@ impl AmdVi {
     fn write_dte(&self, devid: u16, new: Dte) {
         let _g = self.dte_lock.lock();
         let p = ptr8(self.dev_table.phys).wrapping_add(devid as usize * DTE_SIZE) as *mut u64;
+        // The interrupt fields belong to interrupt remapping, which
+        // changes them under this lock: keep what is live.
+        // SAFETY: devid < 65536 entries of the owned 2 MiB table.
+        let irq = unsafe { core::ptr::read_volatile(p.add(2)) } & DTE_IRQ_MASK;
+        let word2 = (new[2] & !DTE_IRQ_MASK) | irq;
         // SAFETY: devid < 65536 entries of the owned 2 MiB table; aligned
         // 64-bit stores are single-copy atomic for the walker.
         unsafe {
             core::ptr::write_volatile(p.add(3), new[3]);
-            core::ptr::write_volatile(p.add(2), new[2]);
+            core::ptr::write_volatile(p.add(2), word2);
             fence(Ordering::SeqCst);
             core::ptr::write_volatile(p, dte_blocked(self.initial(devid))[0]);
             fence(Ordering::SeqCst);
@@ -854,7 +936,7 @@ impl IommuHw for AmdVi {
 
 /// Linux `early_enable_iommu` for one unit (after the device table holds
 /// pass-through entries).
-fn enable_unit(u: &Unit, dev_table_phys: u64) -> Result<(), BringUpError> {
+fn enable_unit(u: &Unit, dev_table_phys: u64, ir: IrMode) -> Result<(), BringUpError> {
     use ivrs::{
         IVHD_FLAG_HT_TUN_EN, IVHD_FLAG_ISOC_EN, IVHD_FLAG_PASSPW_EN, IVHD_FLAG_RESPASSPW_EN,
     };
@@ -909,13 +991,18 @@ fn enable_unit(u: &Unit, dev_table_phys: u64) -> Result<(), BringUpError> {
         ring.tail = 0;
     }
     feature_set(r, CONTROL_CMDBUF_EN, true);
+    // iommu_enable_ga / iommu_enable_xt: the entry format follows the
+    // mode, whatever firmware left.
+    feature_set(r, CONTROL_GA_EN, matches!(ir, IrMode::Ga { .. }));
+    feature_set(r, CONTROL_XT_EN, ir == IrMode::Ga { xt: true });
     // iommu_enable
     feature_set(r, CONTROL_IOMMU_EN, true);
-    // amd_iommu_flush_all_caches (no IRT: interrupt remapping is off).
+    // amd_iommu_flush_all_caches (`INVALIDATE_IOMMU_ALL` covers the
+    // interrupt tables too).
     let flushed = if u.efr & FEATURE_IA != 0 {
         u.run(&[cmd_inv_all()])
     } else {
-        flush_all_slow(u)
+        flush_all_slow(u, ir != IrMode::Off)
     };
     flushed.map_err(|_| BringUpError::FlushTimeout)?;
     // iommu_enable_event_buffer
@@ -926,9 +1013,9 @@ fn enable_unit(u: &Unit, dev_table_phys: u64) -> Result<(), BringUpError> {
     Ok(())
 }
 
-/// Linux `amd_iommu_flush_dte_all` + `amd_iommu_flush_tlb_all` for units
-/// without `FEATURE_IA`.
-fn flush_all_slow(u: &Unit) -> Result<(), IoError> {
+/// Linux `amd_iommu_flush_dte_all` + `amd_iommu_flush_irt_all` (with
+/// remapping) + `amd_iommu_flush_tlb_all` for units without `FEATURE_IA`.
+fn flush_all_slow(u: &Unit, irt: bool) -> Result<(), IoError> {
     const BATCH: usize = 256;
     let mut batch = Vec::with_capacity(BATCH);
     for devid in 0..=u16::MAX {
@@ -936,6 +1023,15 @@ fn flush_all_slow(u: &Unit) -> Result<(), IoError> {
         if batch.len() == BATCH {
             u.run(&batch)?;
             batch.clear();
+        }
+    }
+    if irt {
+        for devid in 0..=u16::MAX {
+            batch.push(cmd_inv_irt(devid));
+            if batch.len() == BATCH {
+                u.run(&batch)?;
+                batch.clear();
+            }
         }
     }
     for domid in 0..=u16::MAX {
@@ -955,6 +1051,20 @@ pub fn bring_up(
     info: &IvrsInfo,
     map: &dyn Fn(&IvhdUnit) -> Option<Box<dyn AmdViRegs>>,
 ) -> Result<AmdVi, BringUpError> {
+    bring_up_ir(info, map, None)
+}
+
+/// [`bring_up`] with interrupt remapping when `ir_x2apic` is given (its
+/// value: whether the CPUs use x2APIC). The entry format is 128-bit with
+/// 32-bit destinations when every unit has `FEATURE_GA` and
+/// `FEATURE_X2APIC` and the CPUs use x2APIC, else 32-bit legacy (Linux
+/// uses 128-bit entries whenever `FEATURE_GA` is there, for guest
+/// posting, which NARF does not do).
+pub fn bring_up_ir(
+    info: &IvrsInfo,
+    map: &dyn Fn(&IvhdUnit) -> Option<Box<dyn AmdViRegs>>,
+    ir_x2apic: Option<bool>,
+) -> Result<AmdVi, BringUpError> {
     let seg0: Vec<&IvhdUnit> = info
         .units
         .iter()
@@ -970,6 +1080,7 @@ pub fn bring_up(
     let mut alias: Vec<u16> = (0..=u16::MAX).collect();
     let mut acpi_flags = alloc::vec![0u8; DEV_TABLE_ENTRIES];
     let mut flagged = alloc::vec![false; DEV_TABLE_ENTRIES];
+    let mut specials = Vec::new();
     let mut units = Vec::with_capacity(seg0.len());
     for (i, iv) in seg0.iter().enumerate() {
         for d in &iv.devices {
@@ -986,6 +1097,19 @@ pub fn bring_up(
             for id in a.first..=a.last {
                 alias[id as usize] = a.alias;
             }
+        }
+        // Special devices (IOAPIC, HPET) behind the unit (Linux
+        // `IVHD_DEV_SPECIAL`: `set_dev_entry_from_acpi`,
+        // `set_iommu_for_device`).
+        for s in &iv.specials {
+            if rlookup[s.devid as usize] == u8::MAX {
+                rlookup[s.devid as usize] = i as u8;
+            }
+            if s.flags != 0 && !flagged[s.devid as usize] {
+                flagged[s.devid as usize] = true;
+                acpi_flags[s.devid as usize] = s.flags;
+            }
+            specials.push((s.kind, s.handle, s.devid));
         }
         let regs = map(iv).ok_or(BringUpError::MapFailed)?;
         let efr = regs.read64(MMIO_EXT_FEATURES);
@@ -1009,6 +1133,17 @@ pub fn bring_up(
             evt_lock: IrqSafeSpinLock::new(()),
         });
     }
+    let ir = match ir_x2apic {
+        None => IrMode::Off,
+        Some(x2apic) => {
+            let all = |f: u64| units.iter().all(|u| u.efr & f != 0);
+            if x2apic && all(FEATURE_GA) && all(FEATURE_X2APIC) {
+                IrMode::Ga { xt: true }
+            } else {
+                IrMode::Legacy
+            }
+        }
+    };
     let hw = AmdVi {
         dev_table,
         units,
@@ -1028,11 +1163,19 @@ pub fn bring_up(
             overflows: AtomicU64::new(0),
             recent: IrqSafeSpinLock::new(Vec::new()),
         },
+        ir,
+        irq_tables: IrqSafeSpinLock::new(BTreeMap::new()),
+        specials,
     };
-    // Every DTE pass-through before any unit is enabled.
+    // Every DTE pass-through before any unit is enabled; with remapping,
+    // interrupts blocked until a table is hooked in (Linux
+    // `init_device_table`: `IV` everywhere, `IntCtl = 0`).
     let base = ptr8(hw.dev_table.phys) as *mut u64;
     for devid in 0..DEV_TABLE_ENTRIES {
-        let d = dte_passthrough(dte_initial(hw.acpi_flags[devid]));
+        let mut d = dte_passthrough(dte_initial(hw.acpi_flags[devid]));
+        if ir != IrMode::Off {
+            d[2] |= DTE_IRQ_REMAP_ENABLE;
+        }
         for (i, q) in d.iter().enumerate() {
             // SAFETY: inside the owned 2 MiB table; not yet visible to HW.
             unsafe { core::ptr::write_volatile(base.add(devid * 4 + i), *q) };
@@ -1040,7 +1183,7 @@ pub fn bring_up(
     }
     fence(Ordering::SeqCst);
     for (i, u) in hw.units.iter().enumerate() {
-        if let Err(e) = enable_unit(u, hw.dev_table.phys) {
+        if let Err(e) = enable_unit(u, hw.dev_table.phys, ir) {
             for done in &hw.units[..=i] {
                 disable_unit(done);
             }
@@ -1083,11 +1226,29 @@ pub enum EnableError {
     NoIvrs,
     Ivrs(ivrs::IvrsError),
     BringUp(BringUpError),
+    /// Interrupt remapping asked for, but the units are already up without
+    /// it.
+    AlreadyActive,
 }
 
-/// Parse the boot IVRS, bring the units up and leak the backend for
-/// [`crate::iommu::enable_per_domain`].
+/// The live backend for [`crate::iommu::enable_per_domain`]: the one
+/// interrupt remapping brought up, else the boot IVRS's units brought up
+/// now (without remapping) and leaked.
 pub fn boot_enable() -> Result<&'static AmdVi, EnableError> {
+    boot_enable_ir(None)
+}
+
+/// [`boot_enable`], with interrupt remapping when `ir_x2apic` is given
+/// ([`bring_up_ir`]). Remapping must come first: a backend already up
+/// without it is [`EnableError::AlreadyActive`].
+pub fn boot_enable_ir(ir_x2apic: Option<bool>) -> Result<&'static AmdVi, EnableError> {
+    let mut active = ACTIVE.lock();
+    if let Some(hw) = *active {
+        return match (ir_x2apic, hw.ir) {
+            (Some(_), IrMode::Off) => Err(EnableError::AlreadyActive),
+            _ => Ok(hw),
+        };
+    }
     let table = narf_acpi::ivrs_table_copy().ok_or(EnableError::NoIvrs)?;
     let info = ivrs::parse(&table).map_err(EnableError::Ivrs)?;
     let map = |u: &IvhdUnit| -> Option<Box<dyn AmdViRegs>> {
@@ -1095,8 +1256,8 @@ pub fn boot_enable() -> Result<&'static AmdVi, EnableError> {
         unsafe { MmioRegs::map(u.mmio_phys) }.map(|m| Box::new(m) as Box<dyn AmdViRegs>)
     };
     let hw: &'static AmdVi = Box::leak(Box::new(
-        bring_up(&info, &map).map_err(EnableError::BringUp)?,
+        bring_up_ir(&info, &map, ir_x2apic).map_err(EnableError::BringUp)?,
     ));
-    *ACTIVE.lock() = Some(hw);
+    *active = Some(hw);
     Ok(hw)
 }
