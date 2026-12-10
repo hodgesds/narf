@@ -3970,10 +3970,16 @@ fn smoke_l3_openat2_scopes() -> TestResult {
     let _ = unmount_for_test("/p4/sub");
     let _ = unmount_for_test("/p4");
 
-    if xdev == EXDEV && esc == EXDEV && (same as i64) >= 0 && (inroot as i64) >= 0 {
-        TestResult::Pass
+    if xdev != EXDEV {
+        TestResult::Fail("openat2 RESOLVE_NO_XDEV must refuse the submount with EXDEV")
+    } else if (same as i64) < 0 {
+        TestResult::Fail("openat2 RESOLVE_NO_XDEV must open a file on the dirfd's own mount")
+    } else if esc != EXDEV {
+        TestResult::Fail("openat2 RESOLVE_BENEATH must refuse an absolute symlink with EXDEV")
+    } else if (inroot as i64) < 0 {
+        TestResult::Fail("openat2 RESOLVE_IN_ROOT must keep `..` inside the dirfd")
     } else {
-        TestResult::Fail("openat2 scopes: NO_XDEV must refuse the submount, BENEATH the symlink escape, IN_ROOT must keep `..` inside")
+        TestResult::Pass
     }
 }
 kernel_test_in!("userspace/mount", smoke_l3_openat2_scopes);

@@ -120,6 +120,7 @@ kernel_test_in!("syscall_abi", smoke_abi_pathx_chmod_pos);
 fn smoke_setattr_via_var_run_symlink() -> TestResult {
     with_memfs("/run", "run", &[("utmp", b"")], || {
         let auth: Cap<MountPoint, Grant> = bootstrap_mount_authority();
+        narf_filesystem::__test_ensure_mount_target("/var");
         let var = registry()
             .mount(&auth, "/var", MemFs::with_seeds("var", &[]))
             .map_err(|_| "mounting /var failed")?;
