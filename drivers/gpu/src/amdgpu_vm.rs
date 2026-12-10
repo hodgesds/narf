@@ -768,8 +768,12 @@ pub(crate) async fn relocate(
             match crate::amdgpu_gem::readback(gate, object, &source, &mut destination).await {
                 Ok(()) => Some((source, alloc::sync::Arc::new(destination))),
                 // The engine went away (suspend withdrew it) between the
-                // plan and the copy: fall back to the CPU copy below.
-                Err(FsError::Unsupported | FsError::NoDevice) => None,
+                // plan and the copy — no engine was registered, so fall
+                // back to the CPU copy below. A NoDevice is different:
+                // the engine was called and reported the device gone, so
+                // the copy did not land; no CPU copy into dead VRAM can
+                // save it.
+                Err(FsError::Unsupported) => None,
                 Err(error) => return Err(error),
             }
         } else {
@@ -787,7 +791,12 @@ pub(crate) async fn relocate(
                     let destination = alloc::sync::Arc::new(destination);
                     match crate::amdgpu_gem::upload(gate, object, &source, &destination).await {
                         Ok(()) => staged = Some((source.clone(), destination)),
-                        Err(FsError::Unsupported | FsError::NoDevice) => {}
+                        // No engine was registered at copy time: fall
+                        // through to the visible-VRAM attempt below. A
+                        // NoDevice means the engine was called and
+                        // reported the device gone — propagate it, do not
+                        // misreport the lost upload as Unsupported.
+                        Err(FsError::Unsupported) => {}
                         Err(error) => return Err(error),
                     }
                 }
@@ -803,7 +812,7 @@ pub(crate) async fn relocate(
                         let destination = alloc::sync::Arc::new(destination);
                         match crate::amdgpu_gem::upload(gate, object, &source, &destination).await {
                             Ok(()) => staged = Some((source, destination)),
-                            Err(FsError::Unsupported | FsError::NoDevice) => {}
+                            Err(FsError::Unsupported) => {}
                             Err(error) => return Err(error),
                         }
                     }
