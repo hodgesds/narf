@@ -1662,7 +1662,9 @@ as it does a CLOCK_REALTIME expiry, so it never ends before the clock the
 program reads gets there (a futex timeout is converted once, so it may end
 up to the NTP rate times its length early or late). The vDSO's vvar page
 publishes the steered timekeeper — `mult`/`shift` (16/20), `cycle_last`
-(40), `base_ns` (48) — and the counter's `raw_mult`/`raw_shift` (56/60),
+(40), `base_ns` (48), `base_frac` (64, the sub-nanosecond rest of `base_ns`
+in `2^-shift` ns, Linux's shifted `xtime_nsec`) — and the counter's
+`raw_mult`/`raw_shift` (56/60),
 republished on every NTP re-anchor (`steer::set_vsyscall_notifier`), and the
 vDSO reads the counter inside its seqlock section.
 The scheduling-policy syscalls (`sched_setscheduler`, `sched_setparam`,
