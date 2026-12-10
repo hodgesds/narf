@@ -283,8 +283,11 @@ struct GatedNode {
     wb: Arc<WbInode>,
     disk: Arc<Disk>,
     /// 0 stalls `writepages`, 1 returns without writing, 2 writes, 3
-    /// stalls with a folio under writeback.
+    /// stalls with a folio under writeback. Changed only by
+    /// [`GatedNode::set_gate`], which wakes a stalled pass.
     gate: AtomicU8,
+    /// The pass stalled at the gate (`wait_event`'s queue entry).
+    waiter: IrqSafeSpinLock<Option<Waker>>,
     /// A pass has entered `writepages` (for the unregister-wait test).
     entered: AtomicBool,
 }
@@ -300,9 +303,43 @@ impl GatedNode {
                 wb,
                 disk: fx.disk.clone(),
                 gate: AtomicU8::new(0),
+                waiter: IrqSafeSpinLock::new(None),
                 entered: AtomicBool::new(false),
             }
         })
+    }
+
+    /// Move the gate and wake the pass stalled at it (`wake_up`). A pass
+    /// on the writeback workqueue is only polled again when woken: a gate
+    /// that just flipped the flag left the worker parked for good.
+    fn set_gate(&self, state: u8) {
+        self.gate.store(state, Ordering::Release);
+        let waiter = self.waiter.lock().take();
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+
+    /// `wait_event(gate != stalled)`: register first, then re-check, so a
+    /// [`Self::set_gate`] between the two still wakes this pass.
+    fn poll_gate(&self, cx: &mut Context<'_>, stalled: u8) -> Poll<()> {
+        if self.gate.load(Ordering::Acquire) != stalled {
+            return Poll::Ready(());
+        }
+        let replaced = {
+            let mut waiter = self.waiter.lock();
+            if waiter.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                None
+            } else {
+                waiter.replace(cx.waker().clone())
+            }
+        };
+        drop(replaced);
+        if self.gate.load(Ordering::Acquire) != stalled {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 
     /// `write(2)` of `byte` at the start of `page`: into the page cache,
@@ -331,21 +368,27 @@ impl Drop for GatedNode {
     }
 }
 
+/// Opens the gate when dropped. A test whose pass runs on the writeback
+/// workqueue holds one, so failing early with the pass stalled lets it
+/// finish instead of leaving its worker parked: every later
+/// `run_until_empty` then waited on that worker forever.
+struct OpenGateOnExit<'a>(&'a GatedNode);
+
+impl Drop for OpenGateOnExit<'_> {
+    fn drop(&mut self) {
+        self.0.set_gate(2);
+    }
+}
+
 impl InodeWritebackOps for GatedNode {
     fn writepages<'a>(&'a self, wbc: &'a mut WritebackControl) -> FsFuture<'a, ()> {
         Box::pin(async move {
             self.entered.store(true, Ordering::Release);
             // Wait for the test to open the gate. Each poll re-checks the
-            // flag, so a manual re-poll resumes this future (the test
-            // drives both passes by hand with a no-op waker).
-            core::future::poll_fn(|_| {
-                if self.gate.load(Ordering::Acquire) == 0 {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            })
-            .await;
+            // flag, so a manual re-poll resumes this future (most tests
+            // drive the passes by hand with a no-op waker); a pass on the
+            // workqueue is woken by `set_gate`.
+            core::future::poll_fn(|cx| self.poll_gate(cx, 0)).await;
             if self.gate.load(Ordering::Acquire) == 1 {
                 // No progress: the folio stays dirty and nothing reaches
                 // the disk — a filesystem whose folios were all busy.
@@ -358,14 +401,7 @@ impl InodeWritebackOps for GatedNode {
                     // Stall with the folio under writeback: the test
                     // truncates the page away underneath the in-flight
                     // write, which must still complete.
-                    core::future::poll_fn(|_| {
-                        if self.gate.load(Ordering::Acquire) == 3 {
-                            Poll::Pending
-                        } else {
-                            Poll::Ready(())
-                        }
-                    })
-                    .await;
+                    core::future::poll_fn(|cx| self.poll_gate(cx, 3)).await;
                 }
                 error = self.disk.write(self.ino, &folio);
                 folio.end(error);
@@ -780,7 +816,7 @@ fn smoke_writeback_osync_write_waits_for_disk() -> TestResult {
         return TestResult::Fail("the gated device saw the byte before the gate opened");
     }
     // Open the gate: the write completes, data on disk.
-    gated.gate.store(2, Ordering::Release);
+    gated.set_gate(2);
     if poll_mut(&mut write) != Some(Ok(())) {
         return TestResult::Fail("the O_SYNC write did not complete once the gate opened");
     }
@@ -942,7 +978,7 @@ fn smoke_writeback_sync_does_not_miss_flusher_redirty() -> TestResult {
     // The flusher's `writepages` makes no progress: it redirties the
     // gated inode, stamped with the current time — past the sync's
     // cutoff, because the plain inode on `b_dirty` is newer than it.
-    gated.gate.store(1, Ordering::Release);
+    gated.set_gate(1);
     if poll_mut(&mut flusher) != Some(0) {
         return TestResult::Fail("the flusher pass did not finish with no progress");
     }
@@ -951,7 +987,7 @@ fn smoke_writeback_sync_does_not_miss_flusher_redirty() -> TestResult {
     }
     // Now let the sync's `writepages` write for real. Both inodes were
     // dirty before the sync began, so the sync must write both.
-    gated.gate.store(2, Ordering::Release);
+    gated.set_gate(2);
     if poll_mut(&mut sync).is_none() {
         return TestResult::Fail("sync of an idle device had to wait");
     }
@@ -1019,7 +1055,7 @@ fn smoke_writeback_sync_does_not_miss_dropped_direct_writeback() -> TestResult {
     drop(direct);
     // Now let the sync's `writepages` write for real. Both inodes were
     // dirty before the sync began, so the sync must write both.
-    gated.gate.store(2, Ordering::Release);
+    gated.set_gate(2);
     if poll_mut(&mut sync).is_none() {
         return TestResult::Fail("sync of an idle device had to wait");
     }
@@ -1098,7 +1134,7 @@ fn smoke_writeback_truncate_under_writeback_waits_out_the_write() -> TestResult 
         return TestResult::Fail("could not set up the dirty page");
     }
     // Stall the flusher with the folio under writeback.
-    gated.gate.store(3, Ordering::Release);
+    gated.set_gate(3);
     let mut flusher = core::pin::pin!(fx.bdi.__flusher_pass());
     if poll_mut(&mut flusher).is_some() {
         return TestResult::Fail("a stalled flusher pass completed");
@@ -1112,7 +1148,7 @@ fn smoke_writeback_truncate_under_writeback_waits_out_the_write() -> TestResult 
     }
     // Let the write finish: the byte still reaches the device, the page
     // stays gone, and the writeback accounting balances.
-    gated.gate.store(2, Ordering::Release);
+    gated.set_gate(2);
     if poll_mut(&mut flusher).is_none() {
         return TestResult::Fail("the flusher did not finish after the truncate");
     }
@@ -1143,7 +1179,7 @@ fn smoke_writeback_mark_dirty_during_writeback_is_not_lost() -> TestResult {
         return TestResult::Fail("could not set up the dirty page");
     }
     // Stall the flusher with the first folio under writeback.
-    gated.gate.store(3, Ordering::Release);
+    gated.set_gate(3);
     let mut flusher = core::pin::pin!(fx.bdi.__flusher_pass());
     if poll_mut(&mut flusher).is_some() {
         return TestResult::Fail("a stalled flusher pass completed");
@@ -1156,7 +1192,7 @@ fn smoke_writeback_mark_dirty_during_writeback_is_not_lost() -> TestResult {
         return TestResult::Fail("could not dirty the second page");
     }
     // Let the write finish: one pass writes both pages.
-    gated.gate.store(2, Ordering::Release);
+    gated.set_gate(2);
     if poll_mut(&mut flusher).is_none() {
         return TestResult::Fail("the flusher did not finish after the gate opened");
     }
@@ -1230,6 +1266,7 @@ kernel_test_in!(
 fn smoke_writeback_unregister_waits_for_the_flusher() -> TestResult {
     let fx = Fixture::new("wb-test-unregister-wait");
     let gated = GatedNode::new(&fx, 1);
+    let _open = OpenGateOnExit(&gated);
     if !gated.write(0, 0x71) {
         return TestResult::Fail("could not set up the dirty page");
     }
@@ -1249,7 +1286,7 @@ fn smoke_writeback_unregister_waits_for_the_flusher() -> TestResult {
         return TestResult::Fail("unmount returned while the flusher was still writing");
     }
     // Let the pass write for real, then the wait must finish.
-    gated.gate.store(2, Ordering::Release);
+    gated.set_gate(2);
     let end = narf_time::monotonic_ns() + 5_000_000_000;
     while poll_mut(&mut wait).is_none() {
         if narf_time::monotonic_ns() >= end {
