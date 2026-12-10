@@ -947,6 +947,12 @@ impl IrChip for VtdIr {
         result
     }
 
+    fn disable(&self) {
+        for u in &self.units {
+            u.disable();
+        }
+    }
+
     fn faults(&self) -> u64 {
         self.units
             .iter()

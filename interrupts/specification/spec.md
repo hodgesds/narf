@@ -129,6 +129,7 @@ pub trait IrChip: Sync {
     fn msi_message(&self, first: IrteRef) -> (u64, u32);
     fn ioapic_rte(&self, first: IrteRef, vector: u8, flags: u32) -> (u32, u32);
     fn resume(&self) -> Result<(), IrError>;
+    fn disable(&self);                        // irq_remapping_disable
     fn faults(&self) -> u64;
 }
 pub fn register(chip: &'static dyn IrChip) -> bool;  // once; converts IOAPIC entries
@@ -143,6 +144,7 @@ pub fn release(source, slot: u32);
 pub fn release_source(source);
 pub fn entry(source, slot: u32) -> Option<IrteRef>;
 pub fn resume() -> Result<(), IrError>;
+pub fn disable();                                     // restoring kernel, before the image
 pub fn faults() -> u64;
 pub struct Registry;                                  // the (source, slot) map; tests
 ```

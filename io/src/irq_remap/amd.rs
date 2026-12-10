@@ -179,6 +179,10 @@ impl IrChip for AmdIr {
         self.hw.resume_units().map_err(|_| IrError::Hardware)
     }
 
+    fn disable(&self) {
+        self.hw.disable_units();
+    }
+
     fn faults(&self) -> u64 {
         self.hw.poll_events();
         self.hw.event_count(crate::amd_vi::EVENT_TYPE_IO_FAULT)

@@ -122,6 +122,9 @@ pub trait IrChip: Sync {
     /// Re-enable the units after their registers were lost (S3 resume,
     /// a restored hibernation image); the tables in memory are intact.
     fn resume(&self) -> Result<(), IrError>;
+    /// Turn remapping off on every unit (Linux `irq_remapping_disable`).
+    /// [`IrChip::resume`] turns it back on.
+    fn disable(&self);
     /// Remapping faults the units recorded so far (each is also logged).
     fn faults(&self) -> u64;
 }
@@ -441,6 +444,17 @@ pub fn resume() -> Result<(), IrError> {
     match chip() {
         Some(c) => c.resume(),
         None => Ok(()),
+    }
+}
+
+/// Turn remapping off (Linux `irq_remapping_disable`, which the
+/// restoring kernel's `lapic_suspend` runs before it jumps into a
+/// hibernation image): the image overwrites this kernel's tables while the
+/// units would still read them. The caller masks the IOAPICs first, as
+/// Linux does; [`resume`] turns remapping back on if the jump fails.
+pub fn disable() {
+    if let Some(c) = chip() {
+        c.disable();
     }
 }
 

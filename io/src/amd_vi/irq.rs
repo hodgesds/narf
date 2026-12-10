@@ -16,8 +16,8 @@
 use core::sync::atomic::{fence, Ordering};
 
 use super::{
-    cmd_inv_dte, cmd_inv_irt, enable_unit, ptr8, AmdVi, Block, BringUpError, IrMode, IrqTable,
-    DTE_IRQ_MASK, DTE_IRQ_PHYS_ADDR_MASK, DTE_IRQ_REMAP_ENABLE, DTE_IRQ_REMAP_INTCTL,
+    cmd_inv_dte, cmd_inv_irt, disable_unit, enable_unit, ptr8, AmdVi, Block, BringUpError, IrMode,
+    IrqTable, DTE_IRQ_MASK, DTE_IRQ_PHYS_ADDR_MASK, DTE_IRQ_REMAP_ENABLE, DTE_IRQ_REMAP_INTCTL,
     DTE_IRQ_TABLE_LEN, DTE_SIZE, IRQ_TABLE_ENTRIES,
 };
 use crate::IoError;
@@ -235,5 +235,14 @@ impl AmdVi {
             }
         }
         result
+    }
+
+    /// Turn every unit off, translation and remapping with it (Linux
+    /// `amd_iommu_suspend` → `disable_iommus`); [`Self::resume_units`]
+    /// turns them back on over the same tables.
+    pub fn disable_units(&self) {
+        for u in &self.units {
+            disable_unit(u);
+        }
     }
 }

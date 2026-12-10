@@ -426,7 +426,12 @@ pub mod irq_remap {
   are found by IVHD special-device entries.
 - **Resume.** `IrChip::resume` re-runs each vendor's enable sequence over
   the same tables (S3 hook and hibernation restore, before IOAPICs and
-  devices are restored); AMD-Vi `resume_units` re-enables every unit.
+  devices are restored), VT-d's fault-event message included; AMD-Vi
+  `resume_units` re-enables every unit.
+- **Disable.** `IrChip::disable` (Linux `irq_remapping_disable`, which the
+  restoring kernel's `lapic_suspend` runs after masking the IOAPICs, before
+  it jumps into a hibernation image): VT-d masks fault events and clears
+  `IRE`; AMD-Vi `disable_units` turns each unit off (`disable_iommus`).
 
 - **Opt-in only.** `init` keeps selecting `Identity` unless the kernel
   command line carries `iommu.passthrough=0` (Linux's switch for

@@ -94,6 +94,7 @@ impl IrChip for Model {
     fn resume(&self) -> Result<(), IrError> {
         Ok(())
     }
+    fn disable(&self) {}
     fn faults(&self) -> u64 {
         0
     }

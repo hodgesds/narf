@@ -821,7 +821,12 @@ fn interrupt_remapping_against_register_model() -> TestResult {
         if hw.read_irte(0x0305, at) != Some(0) {
             return Err("free left the entry");
         }
-        // Resume re-enables a unit that lost its registers.
+        // The restoring kernel's disable turns the unit off; resume
+        // re-enables a unit that lost its registers.
+        hw.disable_units();
+        if model.get(MMIO_CONTROL) & (1 << CONTROL_IOMMU_EN) != 0 {
+            return Err("disable left the unit on");
+        }
         model.set(MMIO_CONTROL, 0);
         hw.resume_units().map_err(|_| "resume")?;
         if model.get(MMIO_CONTROL) & (1 << CONTROL_IOMMU_EN) == 0 {
