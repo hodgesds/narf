@@ -36,13 +36,15 @@
 //!   `delayed_mntput_work` for a reference a kernel thread drops.
 //!   [`flush_deactivations`] waits for every queued shutdown.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
-use core::future::poll_fn;
+use core::future::{poll_fn, Future};
+use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
-use core::task::{Poll, Waker};
+use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -190,10 +192,19 @@ async fn run(shutdown: Shutdown) {
     SHUTDOWNS.fetch_add(1, Ordering::AcqRel);
 }
 
+/// A shutdown taken off the queue and started, boxed so that a runner
+/// which goes away can hand it on unfinished.
+type Started = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Shutdowns queued by a destructor, and the ones being run.
 struct Deferred {
     queue: Vec<Shutdown>,
-    /// Shutdowns taken off the queue and not finished yet.
+    /// Started shutdowns whose runner was dropped before they finished
+    /// (a [`flush_deactivations`] its caller gave up on). The worker, or the
+    /// next flush, carries each on from where it stopped.
+    handed_on: Vec<Started>,
+    /// Shutdowns taken off the queue and not finished yet, the handed-on
+    /// ones included.
     running: usize,
     /// A worker task is scheduled or running, and looks at the queue again
     /// before it ends.
@@ -204,6 +215,7 @@ struct Deferred {
 
 static DEFERRED: IrqSafeSpinLock<Deferred> = IrqSafeSpinLock::new(Deferred {
     queue: Vec::new(),
+    handed_on: Vec::new(),
     running: 0,
     worker: false,
     waiters: Vec::new(),
@@ -218,44 +230,61 @@ fn queue(shutdown: Shutdown) {
         !core::mem::replace(&mut deferred.worker, true)
     };
     if start {
-        narf_scheduler::spawn_stackful_with_spec(
-            async { while run_next(true).await {} },
-            narf_scheduler::TaskSpec::kernel_any(),
-            narf_scheduler::StackfulOptions::default(),
-        );
+        spawn_worker();
     }
 }
 
-/// Run one queued shutdown; false once the queue is empty. The worker
-/// (`worker`) gives up its claim under the same lock that saw the queue
-/// empty, so a shutdown queued after that starts a new one.
+fn spawn_worker() {
+    narf_scheduler::spawn_stackful_with_spec(
+        async { while run_next(true).await {} },
+        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::StackfulOptions::default(),
+    );
+}
+
+/// Run one shutdown to its end, a handed-on one first; false once there is
+/// none. The worker (`worker`) gives up its claim under the same lock that
+/// saw nothing left, so a shutdown queued after that starts a new one.
 async fn run_next(worker: bool) -> bool {
     let next = {
         let mut deferred = DEFERRED.lock();
-        let next = deferred.queue.pop();
-        match next {
-            Some(_) => deferred.running += 1,
-            None if worker => deferred.worker = false,
-            None => {}
+        if let Some(started) = deferred.handed_on.pop() {
+            Some(started)
+        } else if let Some(shutdown) = deferred.queue.pop() {
+            deferred.running += 1;
+            Some(Box::pin(run(shutdown)) as Started)
+        } else {
+            if worker {
+                deferred.worker = false;
+            }
+            None
         }
-        next
     };
-    let Some(shutdown) = next else {
+    let Some(started) = next else {
         return false;
     };
-    let _running = Running;
-    run(shutdown).await;
+    let mut runner = Runner(Some(started));
+    poll_fn(|cx| runner.poll(cx)).await;
     true
 }
 
-/// One shutdown counted in `running`. The count comes down when the
-/// shutdown finishes, and also when the caller drops the future running it
-/// (a flush the kernel-test driver gave up on): left up, every later flush
-/// waited on a shutdown nobody was running.
-struct Running;
+/// The runner of one started shutdown. Linux runs a superblock's shutdown
+/// to its end in whatever context took it (`task_work_run`,
+/// `delayed_mntput`), never abandoning it halfway. A runner dropped before
+/// the shutdown finished hands it to the worker instead: dropped with it,
+/// the superblock lost its final sync and writeback teardown, and leaving
+/// it counted in `running` held every later flush.
+struct Runner(Option<Started>);
 
-impl Drop for Running {
-    fn drop(&mut self) {
+impl Runner {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(started) = self.0.as_mut() else {
+            return Poll::Ready(());
+        };
+        if started.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        self.0 = None;
         let waiters = {
             let mut deferred = DEFERRED.lock();
             deferred.running -= 1;
@@ -268,6 +297,23 @@ impl Drop for Running {
         for waiter in waiters {
             waiter.wake();
         }
+        Poll::Ready(())
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let Some(started) = self.0.take() else {
+            return;
+        };
+        let start = {
+            let mut deferred = DEFERRED.lock();
+            deferred.handed_on.push(started);
+            !core::mem::replace(&mut deferred.worker, true)
+        };
+        if start {
+            spawn_worker();
+        }
     }
 }
 
@@ -278,8 +324,9 @@ pub async fn flush_deactivations() {
         while run_next(false).await {}
         let settled = poll_fn(|cx| {
             let mut deferred = DEFERRED.lock();
-            if !deferred.queue.is_empty() {
-                // Queued after the loop above looked: take it here too.
+            if !deferred.queue.is_empty() || !deferred.handed_on.is_empty() {
+                // Queued or handed on after the loop above looked: take it
+                // here too.
                 Poll::Ready(false)
             } else if deferred.running == 0 {
                 Poll::Ready(true)
@@ -305,9 +352,12 @@ mod tests {
 
     use alloc::boxed::Box;
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::future::{poll_fn, Future};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use core::task::{Context, Poll, Waker};
 
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::sync::IrqSafeSpinLock;
 
     use crate::{DirEntry, DirOps, FileOps, FsFuture, FsInstance};
 
@@ -342,6 +392,148 @@ mod tests {
             "umount-sync-count"
         }
     }
+
+    /// A root whose `syncfs` waits for the test to open its gate.
+    struct GatedDir {
+        open: AtomicBool,
+        waiter: IrqSafeSpinLock<Option<Waker>>,
+        started: AtomicUsize,
+        finished: AtomicUsize,
+    }
+
+    impl core::fmt::Debug for GatedDir {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("GatedDir").finish_non_exhaustive()
+        }
+    }
+
+    impl GatedDir {
+        fn new() -> Self {
+            Self {
+                open: AtomicBool::new(false),
+                waiter: IrqSafeSpinLock::new(None),
+                started: AtomicUsize::new(0),
+                finished: AtomicUsize::new(0),
+            }
+        }
+
+        fn open(&self) {
+            self.open.store(true, Ordering::Release);
+            let waiter = self.waiter.lock().take();
+            if let Some(waiter) = waiter {
+                waiter.wake();
+            }
+        }
+    }
+
+    impl DirOps for GatedDir {
+        fn lookup(&self, _name: &str) -> Option<Arc<dyn FileOps>> {
+            None
+        }
+        fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
+            Box::new(core::iter::empty())
+        }
+        fn syncfs<'a>(&'a self) -> FsFuture<'a, ()> {
+            self.started.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async move {
+                poll_fn(|cx| {
+                    if self.open.load(Ordering::Acquire) {
+                        return Poll::Ready(());
+                    }
+                    // Register, then re-check: an `open` between the two
+                    // still wakes this sync.
+                    let replaced = self.waiter.lock().replace(cx.waker().clone());
+                    drop(replaced);
+                    if self.open.load(Ordering::Acquire) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                self.finished.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct GatedFs {
+        root: Arc<GatedDir>,
+    }
+
+    impl FsInstance for GatedFs {
+        fn root(&self) -> Arc<dyn DirOps> {
+            self.root.clone()
+        }
+        fn name(&self) -> &str {
+            "umount-handed-on"
+        }
+    }
+
+    /// A flush dropped while it runs a shutdown hands the shutdown on, and
+    /// it runs to its end once, from where it stopped: Linux never abandons
+    /// a superblock's shutdown halfway. Dropped with the flush, the
+    /// superblock lost its final sync and writeback teardown.
+    fn smoke_umount_dropped_flush_hands_its_shutdown_on() -> TestResult {
+        if !crate::__test_flush_deactivations() {
+            return TestResult::Fail("earlier deferred shutdowns did not settle");
+        }
+        let fs = Arc::new(GatedFs {
+            root: Arc::new(GatedDir::new()),
+        });
+        let root = fs.root.clone();
+        let weak = Arc::downgrade(&fs);
+        // Queue it with no worker scheduled, so the flush below is the one
+        // that takes it.
+        let mut shutdown = Some(super::Shutdown {
+            fs: fs as Arc<dyn FsInstance>,
+            _module_pins: None,
+        });
+        let deadline = narf_time::monotonic_ns() + 5_000_000_000;
+        while let Some(next) = shutdown.take() {
+            let mut deferred = super::DEFERRED.lock();
+            if !deferred.worker {
+                deferred.queue.push(next);
+                break;
+            }
+            shutdown = Some(next);
+            drop(deferred);
+            if narf_time::monotonic_ns() >= deadline {
+                return TestResult::Fail("an earlier deferred worker did not finish");
+            }
+            let _ = narf_scheduler::poll_one_round();
+        }
+        {
+            let mut flush = Box::pin(super::flush_deactivations());
+            let mut cx = Context::from_waker(Waker::noop());
+            if flush.as_mut().poll(&mut cx).is_ready() {
+                return TestResult::Fail("a flush finished a shutdown whose sync was stalled");
+            }
+            if root.started.load(Ordering::Acquire) != 1 {
+                return TestResult::Fail("the flush did not start the queued shutdown");
+            }
+            // Dropped here, mid-sync.
+        }
+        root.open();
+        if !crate::__test_flush_deactivations() {
+            return TestResult::Fail("the handed-on shutdown did not finish");
+        }
+        if root.started.load(Ordering::Acquire) != 1 {
+            return TestResult::Fail("the handed-on shutdown was started over");
+        }
+        if root.finished.load(Ordering::Acquire) != 1 {
+            return TestResult::Fail("the handed-on shutdown's sync did not finish");
+        }
+        if weak.upgrade().is_some() {
+            return TestResult::Fail("the finished shutdown kept its superblock");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/umount",
+        smoke_umount_dropped_flush_hands_its_shutdown_on
+    );
 
     /// `deactivate_super`: a superblock is synced when its LAST mount goes,
     /// once, wherever its mounts are — two mounts of it, a bind of one, and
