@@ -2950,9 +2950,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
-                let rt_budgets = core::array::from_fn(|_| {
-                    narf_capabilities::Cap::<narf_scheduler::CpuBudget, narf_capabilities::Spend>::bootstrap()
-                });
+                let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
+                    .map(|_| {
+                        narf_capabilities::Cap::<
+                            narf_scheduler::CpuBudget,
+                            narf_capabilities::Spend,
+                        >::bootstrap()
+                    })
+                    .collect();
                 narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
                     narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
                 ));
@@ -3410,9 +3415,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
-                let rt_budgets = core::array::from_fn(|_| {
-                    narf_capabilities::Cap::<narf_scheduler::CpuBudget, narf_capabilities::Spend>::bootstrap()
-                });
+                let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
+                    .map(|_| {
+                        narf_capabilities::Cap::<
+                            narf_scheduler::CpuBudget,
+                            narf_capabilities::Spend,
+                        >::bootstrap()
+                    })
+                    .collect();
                 narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
                     narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
                 ));

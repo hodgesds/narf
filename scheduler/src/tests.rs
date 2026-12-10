@@ -4307,12 +4307,13 @@ kernel_test_in!("scheduler", smoke_scheduler_strict_class_order);
 /// filling the caller's buffer.
 fn smoke_peer_loads_snapshot() -> TestResult {
     use crate::{peer_loads, CpuId, CpuLoad};
-    let mut buf = [CpuLoad {
+    let blank = CpuLoad {
         cpu: CpuId(0),
         nr_queued: 0,
         idle: false,
         vfloor: 0,
-    }; narf_lib::percpu::MAX_CPUS];
+    };
+    let mut buf = alloc::vec![blank; narf_lib::smp::cpu_id_bound()];
     let loads = peer_loads(&mut buf);
     if loads.is_empty() {
         return TestResult::Fail("peer_loads returned no online CPUs");

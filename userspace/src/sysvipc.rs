@@ -13,6 +13,7 @@
 //! executor's interruptible I/O park/re-execute bridge.  `IPC_NOWAIT`
 //! retains Linux's immediate `EAGAIN`/`ENOMSG` behavior.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -4158,17 +4159,23 @@ struct MsgCounterCell {
 }
 
 struct MsgNamespaceCounters {
-    cells: [MsgCounterCell; narf_lib::percpu::MAX_CPUS],
+    /// One cell per possible CPU id, on the heap: a cache line each, 64 KiB
+    /// at `MAX_CPUS` = 1024, too large to build on a kernel stack.
+    cells: Box<[MsgCounterCell]>,
 }
 
 impl MsgNamespaceCounters {
-    fn new() -> Self {
-        Self {
-            cells: core::array::from_fn(|_| MsgCounterCell {
-                message_count: AtomicIsize::new(0),
-                byte_count: AtomicIsize::new(0),
-            }),
-        }
+    /// `None` when memory ran out.
+    fn try_new() -> Option<Self> {
+        let mut cells = Vec::new();
+        cells.try_reserve_exact(narf_lib::percpu::MAX_CPUS).ok()?;
+        cells.resize_with(narf_lib::percpu::MAX_CPUS, || MsgCounterCell {
+            message_count: AtomicIsize::new(0),
+            byte_count: AtomicIsize::new(0),
+        });
+        Some(Self {
+            cells: cells.into_boxed_slice(),
+        })
     }
 
     fn add_message(&self, bytes: usize) {
@@ -4411,7 +4418,9 @@ pub fn sys_msgget(ctx: &mut dyn TrapContext) {
         // failure must return ENOMEM without leaving a half-created object.
         let counters = match state.usage.get(&ipc_ns) {
             Some(usage) => Arc::clone(&usage.counters),
-            None => Arc::try_new(MsgNamespaceCounters::new()).map_err(|_| ENOMEM)?,
+            None => MsgNamespaceCounters::try_new()
+                .and_then(|counters| Arc::try_new(counters).ok())
+                .ok_or(ENOMEM)?,
         };
         let queue = Arc::try_new(IrqSafeSpinLock::new(MsgQueue {
             removed: false,

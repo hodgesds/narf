@@ -1222,7 +1222,9 @@ const RX_BYTES: usize = 1;
 const RX_MULTICAST: usize = 2;
 
 fn new_rx_counters() -> Arc<RxCounters> {
-    Arc::new(RxCounters::new())
+    // Built on the heap: a bank is 64 KiB at 1024 CPUs. `Arc::from` copies
+    // it heap to heap.
+    Arc::from(RxCounters::new_boxed())
 }
 
 /// `entry`'s counters with its per-CPU receive counters added, as

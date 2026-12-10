@@ -2893,7 +2893,8 @@ static PENDING_MIGRATE: [IrqSafeSpinLock<Option<(u64, u32)>>; narf_lib::percpu::
 /// filled prefix — NARF's analogue of the per-CPU stats Linux `load_balance`
 /// reads from each `rq`. A policy calls this from `on_tick` to decide whether
 /// (and where) to shed work; size `buf` to the CPU count
-/// ([`narf_lib::percpu::MAX_CPUS`]).
+/// ([`narf_lib::smp::cpu_id_bound`]). On the tick path prefer
+/// [`for_each_peer_load`]: a `MAX_CPUS`-wide buffer is 16 KiB of stack.
 ///
 /// Cheap and ISR-safe: per CPU it takes a single `try_lock` + O(1) `len()` (never
 /// walks a peer's queue), then releases. A CPU whose queue is momentarily
@@ -2906,10 +2907,19 @@ static PENDING_MIGRATE: [IrqSafeSpinLock<Option<(u64, u32)>>; narf_lib::percpu::
 /// `rq->nr_running`.
 pub fn peer_loads(buf: &mut [policy::CpuLoad]) -> &[policy::CpuLoad] {
     let mut n = 0usize;
-    for c in 0..narf_lib::percpu::MAX_CPUS {
-        if n >= buf.len() {
-            break;
+    for_each_peer_load(|load| {
+        if let Some(slot) = buf.get_mut(n) {
+            *slot = load;
+            n += 1;
         }
+    });
+    &buf[..n]
+}
+
+/// [`peer_loads`] one record at a time, with no buffer: `f` sees every
+/// balance-eligible CPU's load in CPU order.
+pub fn for_each_peer_load(mut f: impl FnMut(policy::CpuLoad)) {
+    for c in 0..narf_lib::smp::cpu_id_bound() {
         if c != 0 && !narf_lib::smp::is_online(c as u32) {
             continue;
         }
@@ -2929,15 +2939,13 @@ pub fn peer_loads(buf: &mut [policy::CpuLoad]) -> &[policy::CpuLoad] {
                 .unwrap_or(0),
             None => u16::MAX,
         };
-        buf[n] = policy::CpuLoad {
+        f(policy::CpuLoad {
             cpu: CpuId(c as u32),
             nr_queued: nr,
             idle: CPU_HALTED[c].load(Ordering::SeqCst),
             vfloor: vfloor(c),
-        };
-        n += 1;
+        });
     }
-    &buf[..n]
 }
 
 /// Request that the task named by `handle` migrate off the current CPU to `to` —

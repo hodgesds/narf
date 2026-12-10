@@ -171,6 +171,23 @@ impl<const N: usize> PerCpuCounterBank<N> {
         }
     }
 
+    /// A zeroed bank on the heap, for one owned by an object rather than a
+    /// static. A bank is at least 64 bytes per CPU, 64 KiB at `MAX_CPUS` =
+    /// 1024, so it is never built by value on a kernel stack.
+    pub fn new_boxed() -> alloc::boxed::Box<Self> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` has a non-zero size (a cell is cache-line
+        // aligned, so never empty). All-zero bytes are `Self::new()`: every
+        // field is an `AtomicU64` holding 0.
+        unsafe {
+            let bank = alloc::alloc::alloc_zeroed(layout).cast::<Self>();
+            if bank.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
+            alloc::boxed::Box::from_raw(bank)
+        }
+    }
+
     /// Increment `counter` in the calling CPU's bank.  Invalid counter
     /// indices are ignored: instrumentation must not introduce a failure path
     /// into the code it is observing.

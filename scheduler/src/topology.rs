@@ -365,20 +365,18 @@ impl SchedTopology {
     /// O(`MAX_CPUS` × nodes), not the O(`MAX_CPUS`²) of comparing every pair,
     /// which at 1024 CPUs would cost a million comparisons per CPU start.
     pub fn set_nodes(&self, node_of: impl Fn(usize) -> Option<u32>) {
-        let mut nodes = [None; MAX_CPUS];
         let mut spans: alloc::vec::Vec<(u32, CpuMask)> = alloc::vec::Vec::new();
-        for (cpu, slot) in nodes.iter_mut().enumerate() {
+        for cpu in 0..self.node.len() {
             let Some(node) = node_of(cpu) else {
                 continue;
             };
-            *slot = Some(node);
             match spans.iter_mut().find(|(n, _)| *n == node) {
                 Some((_, span)) => span.set(cpu),
                 None => spans.push((node, CpuMask::single(cpu))),
             }
         }
         for (cpu, mask) in self.node.iter().enumerate() {
-            let span = nodes[cpu]
+            let span = node_of(cpu)
                 .and_then(|node| spans.iter().find(|(n, _)| *n == node))
                 .map_or(CpuMask::EMPTY, |(_, span)| *span);
             mask.store(&span, Ordering::Release);

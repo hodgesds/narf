@@ -230,16 +230,13 @@ pub trait StealStrategy: Send + Sync + 'static {
         context: &StealContext<'_>,
         visit: &mut dyn FnMut(CpuId) -> bool,
     ) {
-        // Only legacy ordering implementations need the full CPU list.
-        let mut online = [CpuId(0); MAX_CPUS];
-        let mut count = 0;
-        for cpu in context.online() {
-            if cpu != thief && (cpu.0 as usize) < MAX_CPUS {
-                online[count] = cpu;
-                count += 1;
-            }
-        }
-        for victim in self.order_victims(thief, &online[..count]) {
+        // Only legacy ordering implementations need the full CPU list. It is
+        // on the heap like their result: `MAX_CPUS` ids are 4 KiB of stack.
+        let online: Vec<CpuId> = context
+            .online()
+            .filter(|&cpu| cpu != thief && (cpu.0 as usize) < MAX_CPUS)
+            .collect();
+        for victim in self.order_victims(thief, &online) {
             if visit(victim) {
                 break;
             }
@@ -340,17 +337,13 @@ impl StealStrategy for NumaAwareSteal {
         }
 
         // Phase 2: cross-node victims (or every victim if topology is
-        // unknown). Round-robin starting at `thief + 1`.
-        let max = narf_lib::percpu::MAX_CPUS as u32;
-        for i in 1..=max {
-            let v = CpuId((thief.0 + i) % max);
-            if v == thief {
-                continue;
-            }
-            // Only consider CPUs the caller put in `online`.
-            if !online.contains(&v) {
-                continue;
-            }
+        // unknown). Round-robin starting at `thief + 1`, over the CPUs the
+        // caller put in `online` only: one pass over a mask, not a
+        // `MAX_CPUS` walk with a linear `online` lookup per id.
+        let candidates: narf_lib::cpumask::CpuMask = online.iter().map(|v| v.0 as usize).collect();
+        let start = thief.0 as usize + 1;
+        for c in candidates.without(thief.0 as usize).iter_wrap(start) {
+            let v = CpuId(c as u32);
             // Same-node victims were already emitted in phase 1.
             if my_node.is_some() && narf_acpi::cpu_node(v.0) == my_node {
                 continue;

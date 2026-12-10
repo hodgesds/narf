@@ -11,7 +11,9 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -655,14 +657,67 @@ pub(crate) fn __test_perf_switch_gates(task: u64) -> (usize, usize, u32, usize) 
     )
 }
 const PENDING_TRACE_BYTES: usize = 256;
-static PENDING_SAMPLES: [[PendingSample; PENDING_SAMPLE_DEPTH]; SAMPLE_CPU_SLOTS] =
-    [const { [const { PendingSample::new() }; PENDING_SAMPLE_DEPTH] }; SAMPLE_CPU_SLOTS];
+/// One CPU's staging rings: PMU and clock samples, and tracepoint records,
+/// filled from IRQ/NMI context and emptied by the sample-drain task.
+struct CpuSampleRings {
+    samples: [PendingSample; PENDING_SAMPLE_DEPTH],
+    traces: [PendingTrace; PENDING_TRACE_DEPTH],
+}
+
+/// Each CPU's [`CpuSampleRings`], allocated zeroed on the heap when the first
+/// sampling or tracepoint event opens, and never freed. They are about
+/// 575 KiB per CPU, so they are not a `MAX_CPUS`-sized static: at 1024 CPUs
+/// that would put over 550 MiB in `.bss` for a facility most boots never use.
+static SAMPLE_RINGS: [AtomicPtr<CpuSampleRings>; SAMPLE_CPU_SLOTS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; SAMPLE_CPU_SLOTS];
+
+/// `cpu`'s staging rings, once [`ensure_sample_rings`] has allocated them.
+fn sample_rings(cpu: usize) -> Option<&'static CpuSampleRings> {
+    let rings = SAMPLE_RINGS.get(cpu)?.load(Ordering::Acquire);
+    // SAFETY: a non-null entry is an initialised allocation published by
+    // `ensure_sample_rings` with Release and never freed or moved.
+    unsafe { rings.as_ref() }
+}
+
+/// Allocate the staging rings of every CPU id that can run
+/// (`narf_lib::smp::cpu_id_bound`, which covers every CPU the firmware
+/// reported). Called from `perf_event_open`, where allocation is allowed;
+/// the producers, which run in IRQ/NMI context, only load the published
+/// pointer and count a loss when there is none. Returns `false` when memory
+/// ran out.
+fn ensure_sample_rings() -> bool {
+    let layout = core::alloc::Layout::new::<CpuSampleRings>();
+    for slot in SAMPLE_RINGS.iter().take(narf_lib::smp::cpu_id_bound()) {
+        if !slot.load(Ordering::Acquire).is_null() {
+            continue;
+        }
+        // SAFETY: `layout` has a non-zero size. All-zero bytes are exactly
+        // the `new()` state of every field (atomics zero/false, the byte
+        // buffers zero), so the zeroed allocation is initialised; it is
+        // never built on the stack.
+        let rings = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<CpuSampleRings>();
+        if rings.is_null() {
+            return false;
+        }
+        if slot
+            .compare_exchange(
+                core::ptr::null_mut(),
+                rings,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: allocated above with `layout`, never published.
+            unsafe { alloc::alloc::dealloc(rings.cast(), layout) };
+        }
+    }
+    true
+}
 static PENDING_SAMPLE_CURSOR: [AtomicUsize; SAMPLE_CPU_SLOTS] =
     [const { AtomicUsize::new(0) }; SAMPLE_CPU_SLOTS];
 static PENDING_LOSSES: [[PendingLoss; PENDING_LOSS_BUCKETS]; SAMPLE_CPU_SLOTS] =
     [const { [const { PendingLoss::new() }; PENDING_LOSS_BUCKETS] }; SAMPLE_CPU_SLOTS];
-static PENDING_TRACES: [[PendingTrace; PENDING_TRACE_DEPTH]; SAMPLE_CPU_SLOTS] =
-    [const { [const { PendingTrace::new() }; PENDING_TRACE_DEPTH] }; SAMPLE_CPU_SLOTS];
 static PENDING_TRACE_CURSOR: [AtomicUsize; SAMPLE_CPU_SLOTS] =
     [const { AtomicUsize::new(0) }; SAMPLE_CPU_SLOTS];
 static PENDING_TRACE_LOSSES: [[PendingLoss; PENDING_LOSS_BUCKETS]; SAMPLE_CPU_SLOTS] =
@@ -1327,7 +1382,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         scheduling_error: AtomicBool::new(false),
         count_base: AtomicU64::new(BASE),
         count_accumulated: AtomicU64::new(0),
-        sched: IrqSafeSpinLock::new(SchedState::new()),
+        sched: IrqSafeSpinLock::new(SchedState::new(narf_lib::smp::cpu_id_bound())),
         multiplex_cursor: AtomicUsize::new(0),
         registered: AtomicBool::new(false),
         sample_lost: AtomicU64::new(0),
@@ -1787,6 +1842,8 @@ pub(crate) fn frequency_next_period(
     }
 }
 
+/// One staged sample. All-zero bytes are the empty slot (`state` 0):
+/// [`ensure_sample_rings`] allocates the rings zeroed, never by value.
 struct PendingSample {
     state: AtomicU8,
     task: AtomicU64,
@@ -1803,26 +1860,6 @@ struct PendingSample {
     periods: [AtomicU64; SAMPLE_COUNTER_SLOTS],
 }
 
-impl PendingSample {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            task: AtomicU64::new(0),
-            ip: AtomicU64::new(0),
-            time: AtomicU64::new(0),
-            counters: AtomicU32::new(0),
-            user_regs_valid: AtomicBool::new(false),
-            user_regs_abi: AtomicU64::new(0),
-            user_sp: AtomicU64::new(0),
-            user_regs: [const { AtomicU64::new(0) }; 34],
-            user_stack_size: AtomicU32::new(0),
-            user_stack: PendingStack::new(),
-            event_ids: [const { AtomicU64::new(0) }; SAMPLE_COUNTER_SLOTS],
-            periods: [const { AtomicU64::new(0) }; SAMPLE_COUNTER_SLOTS],
-        }
-    }
-}
-
 struct PendingStack([UnsafeCell<u8>; PERF_MAX_USER_STACK_SAMPLE]);
 
 // SAFETY: PendingSample::state grants one producer or consumer exclusive
@@ -1830,10 +1867,6 @@ struct PendingStack([UnsafeCell<u8>; PERF_MAX_USER_STACK_SAMPLE]);
 unsafe impl Sync for PendingStack {}
 
 impl PendingStack {
-    const fn new() -> Self {
-        Self([const { UnsafeCell::new(0) }; PERF_MAX_USER_STACK_SAMPLE])
-    }
-
     fn as_mut_ptr(&self) -> *mut u8 {
         self.0.as_ptr().cast_mut().cast::<u8>()
     }
@@ -1861,6 +1894,8 @@ impl PendingLoss {
     }
 }
 
+/// One staged tracepoint record; all-zero bytes are the empty slot, as
+/// for [`PendingSample`].
 struct PendingTrace {
     state: AtomicU8,
     type_id: AtomicU64,
@@ -1869,20 +1904,6 @@ struct PendingTrace {
     time: AtomicU64,
     len: AtomicU32,
     bytes: PendingTraceBytes,
-}
-
-impl PendingTrace {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            type_id: AtomicU64::new(0),
-            task: AtomicU64::new(0),
-            ip: AtomicU64::new(0),
-            time: AtomicU64::new(0),
-            len: AtomicU32::new(0),
-            bytes: PendingTraceBytes([const { UnsafeCell::new(0) }; PENDING_TRACE_BYTES]),
-        }
-    }
 }
 
 struct PendingTraceBytes([UnsafeCell<u8>; PENDING_TRACE_BYTES]);
@@ -2357,7 +2378,7 @@ impl PerfEventFile {
         {
             let mut state = self.sched.lock();
             if here && !state.ctx_in(cpu) {
-                state.ctx_task[cpu] = task;
+                state.set_ctx_task(cpu, task);
                 CPU_CTX_TASK[cpu].store(task, Ordering::Release);
             }
             let cpus = state.ctx_cpus();
@@ -2602,7 +2623,10 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
-        if state.slots[cpu].is_some() || cpu != narf_lib::percpu::current_cpu() {
+        if state.slots[cpu].is_some()
+            || !state.covers(cpu)
+            || cpu != narf_lib::percpu::current_cpu()
+        {
             return true;
         }
         let metric = match core.class {
@@ -2714,7 +2738,7 @@ impl PerfEventFile {
         if cpu != narf_lib::percpu::current_cpu() {
             return;
         }
-        let Some(slot) = state.slots[cpu].as_mut() else {
+        let Some(slot) = state.slot_mut(cpu) else {
             return;
         };
         // SAFETY: the slot is a live counter of this CPU, kept installed by
@@ -2848,7 +2872,10 @@ impl PerfEventFile {
             return true;
         }
         let mut state = self.sched.lock();
-        if state.slots[cpu].is_some() || cpu != narf_lib::percpu::current_cpu() {
+        if state.slots[cpu].is_some()
+            || !state.covers(cpu)
+            || cpu != narf_lib::percpu::current_cpu()
+        {
             return true;
         }
         // SAFETY: the scheduler and the mux timer run this on the current CPU
@@ -3143,7 +3170,7 @@ impl PerfEventFile {
         {
             let mut state = self.sched.lock();
             if cpu == narf_lib::percpu::current_cpu() {
-                if let Some(slot) = state.slots[cpu].as_mut() {
+                if let Some(slot) = state.slot_mut(cpu) {
                     // SAFETY: the lock keeps this current-CPU counter live.
                     slot.prev = unsafe { slot.counter.read() }.unwrap_or(slot.prev);
                 }
@@ -4223,8 +4250,9 @@ fn capture_trace(type_id: u64, bytes: &[u8]) {
         return;
     }
     let start = PENDING_TRACE_CURSOR[cpu].fetch_add(1, Ordering::Relaxed);
-    for offset in 0..PENDING_TRACE_DEPTH {
-        let pending = &PENDING_TRACES[cpu][rotation_index(start, offset, PENDING_TRACE_DEPTH)];
+    let ring = sample_rings(cpu).map_or(&[][..], |rings| &rings.traces[..]);
+    for offset in 0..ring.len() {
+        let pending = &ring[rotation_index(start, offset, PENDING_TRACE_DEPTH)];
         if pending
             .state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -4327,8 +4355,9 @@ fn capture_clock_sample(cpu: usize, id: u64, period: u64, stack_bytes: usize) ->
 fn capture_sample(cpu: usize, counters: u32, clock: Option<(u64, u64, usize)>) -> bool {
     let start = PENDING_SAMPLE_CURSOR[cpu].fetch_add(1, Ordering::Relaxed);
     let mut claimed = None;
-    for offset in 0..PENDING_SAMPLE_DEPTH {
-        let pending = &PENDING_SAMPLES[cpu][rotation_index(start, offset, PENDING_SAMPLE_DEPTH)];
+    let ring = sample_rings(cpu).map_or(&[][..], |rings| &rings.samples[..]);
+    for offset in 0..ring.len() {
+        let pending = &ring[rotation_index(start, offset, PENDING_SAMPLE_DEPTH)];
         if pending
             .state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -4604,11 +4633,11 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             }
         }
     }
-    for (source_cpu, pending_ring) in PENDING_SAMPLES.iter().enumerate() {
-        if !cpus.contains(source_cpu) {
+    for source_cpu in cpus.iter() {
+        let Some(rings) = sample_rings(source_cpu) else {
             continue;
-        }
-        for pending in pending_ring {
+        };
+        for pending in &rings.samples {
             if pending
                 .state
                 .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -4698,11 +4727,11 @@ fn drain_irq_samples_active(cpus: &CpuMask) {
             bucket.state.store(0, Ordering::Release);
         }
     }
-    for (source_cpu, pending_ring) in PENDING_TRACES.iter().enumerate() {
-        if !cpus.contains(source_cpu) {
+    for source_cpu in cpus.iter() {
+        let Some(rings) = sample_rings(source_cpu) else {
             continue;
-        }
-        for pending in pending_ring {
+        };
+        for pending in &rings.traces {
             if pending
                 .state
                 .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -5333,12 +5362,9 @@ impl Drop for PerfEventFile {
         // CPU goes to that CPU's mux timer, because Drop may run under the
         // registry lock, where a synchronous cross-CPU call could deadlock.
         // The file's own counter follows the same rule below.
-        let slots = core::mem::replace(
-            &mut self.sched.lock().slots,
-            [None; narf_lib::percpu::MAX_CPUS],
-        );
-        for (cpu, slot) in slots.into_iter().enumerate() {
-            if let Some(slot) = slot {
+        let slots = self.sched.lock().slots.take_all();
+        for (cpu, slot) in slots.iter().enumerate() {
+            if let Some(slot) = *slot {
                 narf_lib::sync::without_interrupts(|| release_slot_counter(cpu, slot.counter));
             }
         }
@@ -5880,6 +5906,14 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
+    // Sampling and tracepoint events stage records into per-CPU rings from
+    // IRQ context, which cannot allocate them.
+    if (attr.type_ == PERF_TYPE_TRACEPOINT || attr.sample_period_or_freq != 0)
+        && !ensure_sample_rings()
+    {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     if attr.type_ == PERF_TYPE_TRACEPOINT {
         ensure_trace_observers();
     }
@@ -6252,7 +6286,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             scheduling_error: AtomicBool::new(false),
             count_base: AtomicU64::new(0),
             count_accumulated: AtomicU64::new(0),
-            sched: IrqSafeSpinLock::new(SchedState::new()),
+            sched: IrqSafeSpinLock::new(SchedState::new(narf_lib::smp::cpu_id_bound())),
             multiplex_cursor: AtomicUsize::new(0),
             registered: AtomicBool::new(false),
             sample_lost: AtomicU64::new(0),
@@ -6548,8 +6582,14 @@ fn smoke_perf_drain_skips_without_active_events() -> narf_kernel_test::TestResul
         return narf_kernel_test::TestResult::Skip("a perf event is active");
     }
     let cpu = narf_lib::percpu::current_cpu().min(SAMPLE_CPU_SLOTS - 1);
+    if !ensure_sample_rings() {
+        return narf_kernel_test::TestResult::Skip("no memory for the perf staging rings");
+    }
+    let Some(rings) = sample_rings(cpu) else {
+        return narf_kernel_test::TestResult::Fail("staging rings missing after allocation");
+    };
     // Use a quiescent slot so a concurrently-staged real sample is never eaten.
-    let ring = &PENDING_TRACES[cpu];
+    let ring = &rings.traces;
     let Some(slot) = ring.iter().find(|s| s.state.load(Ordering::Acquire) == 0) else {
         return narf_kernel_test::TestResult::Skip("PENDING_TRACES ring busy");
     };

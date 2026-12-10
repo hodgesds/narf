@@ -33,7 +33,7 @@ fn slot(counter: u8) -> Slot<u8> {
 /// sleeps 200 ms between two 7 ms slices reports 14 ms enabled and 14 ms
 /// running, not the 214 ms of wall time.
 fn perf_task_times_follow_context_switches() -> TestResult {
-    let mut state = SchedState::<u8>::new();
+    let mut state = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
     state.task_ctx_in(0, TASK, T0, true);
     state.install(0, slot(1), T0);
     if state.task_ctx_out(0, TASK, T0 + 7 * MS) != Some(slot(1)) || state.ctx_in(0) {
@@ -46,7 +46,7 @@ fn perf_task_times_follow_context_switches() -> TestResult {
     }
     // A context switched in while the event is disabled accrues nothing;
     // enabling it there starts time_enabled from the enable.
-    let mut idle = SchedState::<u8>::new();
+    let mut idle = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
     idle.task_ctx_in(1, TASK, T0, false);
     idle.times.start_enabled(1, T0 + 4 * MS);
     if idle.times.read(T0 + 10 * MS) != (6 * MS, 0) || idle.ctx_cpus() != CpuMask::single(1) {
@@ -72,7 +72,7 @@ fn perf_hybrid_filter_keeps_event_inactive() -> TestResult {
     {
         return TestResult::Fail("event_filter_match ignored the PMU's CPUs or the event CPU");
     }
-    let mut state = SchedState::<u8>::new();
+    let mut state = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
     // P-core slice: the scheduler offers the CPU but the filter declines.
     state.task_ctx_in(1, TASK, T0, true);
     if event_filter_match(-1, atom_cpus, 1) {
@@ -102,7 +102,7 @@ kernel_test_in!("syscall_abi/perf", perf_hybrid_filter_keeps_event_inactive);
 /// the context) stops time_running only; disable stops both everywhere, and
 /// time_running never exceeds time_enabled.
 fn perf_times_sum_children_and_rotation() -> TestResult {
-    let mut times = TimeLedger::new();
+    let mut times = TimeLedger::new(narf_lib::percpu::MAX_CPUS);
     times.start_running(0, T0);
     times.start_running(2, T0);
     if times.read(T0 + 5 * MS) != (10 * MS, 10 * MS) {
@@ -117,7 +117,7 @@ fn perf_times_sum_children_and_rotation() -> TestResult {
     if times.read(T0 + 50 * MS) != (20 * MS, 15 * MS) || times.enabled_on(0) {
         return TestResult::Fail("disable did not freeze both times");
     }
-    let mut skew = TimeLedger::new();
+    let mut skew = TimeLedger::new(narf_lib::percpu::MAX_CPUS);
     skew.start_running(0, 10);
     skew.stop_enabled(0, 5);
     if skew.read(5) != (0, 0) {
@@ -186,7 +186,7 @@ kernel_test_in!("syscall_abi/perf", perf_flexible_merge_and_rotation);
 
 /// The per-CPU context bookkeeping a switch hook and an exit rely on.
 fn perf_ctx_bookkeeping() -> TestResult {
-    let mut state = SchedState::<u8>::new();
+    let mut state = SchedState::<u8>::new(narf_lib::percpu::MAX_CPUS);
     state.task_ctx_in(4, TASK, 0, true);
     state.task_ctx_in(7, TASK + 1, 0, true);
     if state.ctx_cpus() != CpuMask::from_u64((1 << 4) | (1 << 7)) || state.ctx_task[7] != TASK + 1 {
@@ -204,6 +204,29 @@ fn perf_ctx_bookkeeping() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("syscall_abi/perf", perf_ctx_bookkeeping);
+
+/// An event keeps state only for the CPU ids that existed when it was made:
+/// a later id reads as idle and its context and times are never recorded.
+fn perf_state_covers_only_its_cpus() -> TestResult {
+    let mut state = SchedState::<u8>::new(4);
+    if !state.covers(3) || state.covers(4) {
+        return TestResult::Fail("coverage does not match the CPU count");
+    }
+    state.task_ctx_in(9, TASK, 1, true);
+    if state.ctx_in(9) || !state.ctx_cpus().is_empty() || state.slots[9].is_some() {
+        return TestResult::Fail("an uncovered CPU recorded a context");
+    }
+    if state.task_ctx_out(9, TASK, 5).is_some() || state.times.read(10) != (0, 0) {
+        return TestResult::Fail("an uncovered CPU accumulated time");
+    }
+    state.task_ctx_in(3, TASK, 2, true);
+    state.install(3, slot(1), 2);
+    if state.active_cpus() != CpuMask::single(3) || state.times.read(6) != (4, 4) {
+        return TestResult::Fail("a covered CPU did not count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("syscall_abi/perf", perf_state_covers_only_its_cpus);
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {

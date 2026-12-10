@@ -1817,7 +1817,7 @@ pub struct UserScheduling {
     pub slice_cycles: u64,    // RR CPU quantum; zero = default fair slice
 }
 pub struct UserSchedulingAuthority { /* explicit per-CPU Cap<CpuBudget, Spend> grants */ }
-pub fn UserSchedulingAuthority::new(budgets: [Cap<CpuBudget, Spend>; MAX_CPUS]) -> Self;
+pub fn UserSchedulingAuthority::new(budgets: Vec<Cap<CpuBudget, Spend>>) -> Self; // budgets[cpu]; a CPU past the end has no grant
 pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet>;
 pub fn alloc_user_task_id() -> TaskId;
 pub fn task_last_cpu(id: TaskId) -> Option<u32>;

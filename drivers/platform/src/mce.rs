@@ -17,7 +17,6 @@
 
 use narf_arch::x86_64::mce_core::{self as mce, McRecord};
 use narf_arch::x86_64::mce_exc;
-use narf_lib::percpu::MAX_CPUS;
 
 /// The longest the loop sleeps before looking at the generation again.
 const MAX_NAP_MS: u64 = 1000;
@@ -36,11 +35,19 @@ fn now_ms() -> u64 {
 }
 
 async fn poll_loop() {
-    let mut deadline = [0u64; MAX_CPUS];
+    // One deadline per CPU id that exists, not per `MAX_CPUS`: the future
+    // lives as long as the kernel. A CPU id that appears later starts at 0
+    // (poll now) and the intervals are recomputed for every CPU.
+    let mut deadline: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut seen = mce::generation();
     loop {
         let now = now_ms();
         let g = mce::generation();
+        let bound = narf_lib::smp::cpu_id_bound();
+        if deadline.len() < bound {
+            deadline.resize(bound, 0);
+            seen = g.wrapping_sub(1);
+        }
         if g != seen {
             seen = g;
             for (cpu, d) in deadline.iter_mut().enumerate() {

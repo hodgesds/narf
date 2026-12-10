@@ -9,8 +9,10 @@
 //! delegated by the frame at boot, never minted by a scheduling syscall.
 
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     sync::{Arc, Weak},
+    vec::Vec,
 };
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
@@ -79,12 +81,17 @@ impl UserScheduling {
 /// An explicit set of CPU-budget grants supplied by trusted boot code.
 #[derive(Debug)]
 pub struct UserSchedulingAuthority {
-    budgets: [Cap<CpuBudget, Spend>; narf_lib::percpu::MAX_CPUS],
+    /// Indexed by CPU id; a CPU past the end has no grant. On the heap: a
+    /// grant per `MAX_CPUS` is 16 KiB at 1024 CPUs.
+    budgets: Box<[Cap<CpuBudget, Spend>]>,
 }
 
 impl UserSchedulingAuthority {
-    pub fn new(budgets: [Cap<CpuBudget, Spend>; narf_lib::percpu::MAX_CPUS]) -> Self {
-        Self { budgets }
+    /// `budgets[cpu]` is the grant RT tasks on `cpu` spend.
+    pub fn new(budgets: Vec<Cap<CpuBudget, Spend>>) -> Self {
+        Self {
+            budgets: budgets.into_boxed_slice(),
+        }
     }
 
     fn budget(&self, cpu: usize) -> Result<Cap<CpuBudget, Spend>, UserSchedulingError> {
@@ -737,9 +744,11 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn authority() -> Arc<UserSchedulingAuthority> {
-        Arc::new(UserSchedulingAuthority::new(core::array::from_fn(|_| {
-            Cap::bootstrap()
-        })))
+        Arc::new(UserSchedulingAuthority::new(
+            (0..narf_lib::percpu::MAX_CPUS)
+                .map(|_| Cap::bootstrap())
+                .collect(),
+        ))
     }
 
     fn slot() -> crate::TaskSlot {

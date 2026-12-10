@@ -229,6 +229,7 @@ pub struct PerCpuCounterSnapshot<const N: usize>;
 
 impl<const N: usize> PerCpuCounterBank<N> {
     pub const fn new() -> Self;
+    pub fn new_boxed() -> Box<Self>;   // zeroed on the heap, never on a stack
     pub fn increment(&self, counter: usize);
     pub fn add(&self, counter: usize, value: u64);
     pub fn snapshot(&self) -> PerCpuCounterSnapshot<N>;
@@ -247,7 +248,9 @@ impl<const N: usize> PerCpuCounterSnapshot<N> {
 records an event only writes its own cache-line-padded counter array with a
 relaxed load/store, avoiding locked RMW and cross-CPU cache-line bouncing.
 Snapshots are intentionally eventually consistent; callers measure an interval
-by taking two snapshots and applying wrapping `delta_since`.
+by taking two snapshots and applying wrapping `delta_since`. A bank is a cache
+line per CPU (64 KiB at `MAX_CPUS` = 1024), so a bank owned by an object rather
+than a static comes from `new_boxed`.
 
 ### 3.7 Durable readiness
 

@@ -13,16 +13,74 @@
 //! event: which CPU currently has the tracked task's context switched in, the
 //! counter the event owns on each CPU, and the open enabled/running intervals.
 //!
+//! The per-CPU state is one value per CPU id that existed when the event
+//! was made ([`CpuVec`], on the heap), not a `MAX_CPUS` array: at 1024 CPUs
+//! the arrays came to 56 KiB per event, built on the syscall stack.
+//!
 //! Everything here is pure: no hardware, no locks, no clock reads. The
 //! perf_event core holds a [`SchedState`] under the event's scheduling lock
 //! and passes timestamps in, so the timekeeping, rotation, hybrid filter and
 //! group validation rules are testable without a PMU (QEMU TCG has none).
 
+use alloc::boxed::Box;
+use alloc::vec;
 use narf_lib::cpumask::CpuMask;
-use narf_lib::percpu::MAX_CPUS;
 
 /// `ctx_task` value of a CPU on which no tracked task is switched in.
 pub(crate) const NO_TASK: u64 = u64::MAX;
+
+/// One `T` per CPU id below a length fixed when the owner was made
+/// (`narf_lib::smp::cpu_id_bound()` for a live event, which covers every
+/// CPU the firmware reported). An id past the end reads as `absent` and
+/// cannot be written: such a CPU only exists when a test fakes one online
+/// later, and the scheduling paths treat it as a CPU the event cannot
+/// count on (see [`CpuVec::covers`]).
+#[derive(Clone, Debug)]
+pub(crate) struct CpuVec<T: Copy> {
+    vals: Box<[T]>,
+    absent: T,
+}
+
+impl<T: Copy> CpuVec<T> {
+    pub(crate) fn new(absent: T, cpus: usize) -> Self {
+        Self {
+            vals: vec![absent; cpus].into_boxed_slice(),
+            absent,
+        }
+    }
+
+    /// Whether `cpu` has a value of its own.
+    pub(crate) fn covers(&self, cpu: usize) -> bool {
+        cpu < self.vals.len()
+    }
+
+    pub(crate) fn get_mut(&mut self, cpu: usize) -> Option<&mut T> {
+        self.vals.get_mut(cpu)
+    }
+
+    /// The value of every covered CPU, in CPU order.
+    pub(crate) fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.vals.iter()
+    }
+
+    /// Move every value out, leaving no CPU covered. Does not allocate, so
+    /// an event's teardown may call it under a lock.
+    pub(crate) fn take_all(&mut self) -> Self {
+        let empty = Self {
+            vals: Box::default(),
+            absent: self.absent,
+        };
+        core::mem::replace(self, empty)
+    }
+}
+
+impl<T: Copy> core::ops::Index<usize> for CpuVec<T> {
+    type Output = T;
+
+    fn index(&self, cpu: usize) -> &T {
+        self.vals.get(cpu).unwrap_or(&self.absent)
+    }
+}
 
 /// Per-event times. Linux keeps `total_time_enabled`, `total_time_running`
 /// and one `tstamp`, advancing each by `perf_event_time(event) - tstamp`
@@ -32,29 +90,24 @@ pub(crate) const NO_TASK: u64 = u64::MAX;
 /// child event per task and sums their times on read
 /// (`perf_event_read_value` / `perf_read_group` add the child totals), so the
 /// state is an open interval per CPU instead of a single `tstamp`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct TimeLedger {
     enabled_total: u64,
     running_total: u64,
     /// Start of the open enabled interval on each CPU (0 = closed).
-    enabled_since: [u64; MAX_CPUS],
+    enabled_since: CpuVec<u64>,
     /// Start of the open running interval on each CPU (0 = closed).
-    running_since: [u64; MAX_CPUS],
-}
-
-impl Default for TimeLedger {
-    fn default() -> Self {
-        Self::new()
-    }
+    running_since: CpuVec<u64>,
 }
 
 impl TimeLedger {
-    pub(crate) const fn new() -> Self {
+    /// A ledger for CPU ids `0..cpus`.
+    pub(crate) fn new(cpus: usize) -> Self {
         Self {
             enabled_total: 0,
             running_total: 0,
-            enabled_since: [0; MAX_CPUS],
-            running_since: [0; MAX_CPUS],
+            enabled_since: CpuVec::new(0, cpus),
+            running_since: CpuVec::new(0, cpus),
         }
     }
 
@@ -74,8 +127,8 @@ impl TimeLedger {
     /// `perf_event_set_state(INACTIVE)` in a context switched in on `cpu`:
     /// time_enabled advances from `now`.
     pub(crate) fn start_enabled(&mut self, cpu: usize, now: u64) {
-        if self.enabled_since[cpu] == 0 {
-            self.enabled_since[cpu] = now.max(1);
+        if let Some(since @ 0) = self.enabled_since.get_mut(cpu) {
+            *since = now.max(1);
         }
     }
 
@@ -83,15 +136,15 @@ impl TimeLedger {
     /// implies enabled.
     pub(crate) fn start_running(&mut self, cpu: usize, now: u64) {
         self.start_enabled(cpu, now);
-        if self.running_since[cpu] == 0 {
-            self.running_since[cpu] = now.max(1);
+        if let Some(since @ 0) = self.running_since.get_mut(cpu) {
+            *since = now.max(1);
         }
     }
 
     /// `event_sched_out` back to INACTIVE: time_running stops, time_enabled
     /// keeps advancing.
     pub(crate) fn stop_running(&mut self, cpu: usize, now: u64) {
-        let since = core::mem::take(&mut self.running_since[cpu]);
+        let since = self.running_since.get_mut(cpu).map_or(0, core::mem::take);
         if since != 0 {
             self.running_total = self.running_total.saturating_add(now.saturating_sub(since));
         }
@@ -101,7 +154,7 @@ impl TimeLedger {
     /// disabled there (OFF): both intervals close.
     pub(crate) fn stop_enabled(&mut self, cpu: usize, now: u64) {
         self.stop_running(cpu, now);
-        let since = core::mem::take(&mut self.enabled_since[cpu]);
+        let since = self.enabled_since.get_mut(cpu).map_or(0, core::mem::take);
         if since != 0 {
             self.enabled_total = self.enabled_total.saturating_add(now.saturating_sub(since));
         }
@@ -109,7 +162,7 @@ impl TimeLedger {
 
     /// `perf_event_disable`: OFF everywhere.
     pub(crate) fn stop_all(&mut self, now: u64) {
-        for cpu in 0..MAX_CPUS {
+        for cpu in 0..self.enabled_since.vals.len() {
             self.stop_enabled(cpu, now);
         }
     }
@@ -117,7 +170,7 @@ impl TimeLedger {
     /// `__perf_update_times` at `now`: (time_enabled, time_running).
     /// time_running never exceeds time_enabled.
     pub(crate) fn read(&self, now: u64) -> (u64, u64) {
-        let open = |since: &[u64; MAX_CPUS]| {
+        let open = |since: &CpuVec<u64>| {
             since
                 .iter()
                 .filter(|&&start| start != 0)
@@ -148,33 +201,47 @@ pub(crate) struct Slot<C: Copy> {
 /// (Linux `ctx->lock`).
 pub(crate) struct SchedState<C: Copy> {
     /// The counter the event owns on each CPU.
-    pub(crate) slots: [Option<Slot<C>>; MAX_CPUS],
+    pub(crate) slots: CpuVec<Option<Slot<C>>>,
     /// The tracked task whose context is switched in on each CPU
     /// (`cpuctx->task_ctx`), or [`NO_TASK`]. Task events only.
-    pub(crate) ctx_task: [u64; MAX_CPUS],
+    pub(crate) ctx_task: CpuVec<u64>,
     pub(crate) times: TimeLedger,
 }
 
-impl<C: Copy> Default for SchedState<C> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl<C: Copy> SchedState<C> {
-    pub(crate) const fn new() -> Self {
+    /// State for CPU ids `0..cpus`; a live event passes
+    /// `narf_lib::smp::cpu_id_bound()`.
+    pub(crate) fn new(cpus: usize) -> Self {
         Self {
-            slots: [None; MAX_CPUS],
-            ctx_task: [NO_TASK; MAX_CPUS],
-            times: TimeLedger::new(),
+            slots: CpuVec::new(None, cpus),
+            ctx_task: CpuVec::new(NO_TASK, cpus),
+            times: TimeLedger::new(cpus),
         }
+    }
+
+    /// Whether the event keeps state for `cpu`. It cannot count on a CPU
+    /// it does not cover.
+    pub(crate) fn covers(&self, cpu: usize) -> bool {
+        self.slots.covers(cpu)
+    }
+
+    /// Switch `task`'s context in on `cpu` without starting its times.
+    pub(crate) fn set_ctx_task(&mut self, cpu: usize, task: u64) {
+        if let Some(slot) = self.ctx_task.get_mut(cpu) {
+            *slot = task;
+        }
+    }
+
+    /// The counter the event owns on `cpu`, to update in place.
+    pub(crate) fn slot_mut(&mut self, cpu: usize) -> Option<&mut Slot<C>> {
+        self.slots.get_mut(cpu)?.as_mut()
     }
 
     /// `perf_event_context_sched_in` for a task event: `task`'s context is
     /// switched in on `cpu`. An enabled event becomes INACTIVE there; the
     /// caller then tries to make it ACTIVE (`ctx_sched_in`).
     pub(crate) fn task_ctx_in(&mut self, cpu: usize, task: u64, now: u64, enabled: bool) {
-        self.ctx_task[cpu] = task;
+        self.set_ctx_task(cpu, task);
         if enabled {
             self.times.start_enabled(cpu, now);
         }
@@ -185,10 +252,10 @@ impl<C: Copy> SchedState<C> {
     /// fold and release (`event_sched_out`).
     pub(crate) fn task_ctx_out(&mut self, cpu: usize, task: u64, now: u64) -> Option<Slot<C>> {
         if self.ctx_task[cpu] == task {
-            self.ctx_task[cpu] = NO_TASK;
+            self.set_ctx_task(cpu, NO_TASK);
         }
         self.times.stop_enabled(cpu, now);
-        self.slots[cpu].take()
+        self.slots.get_mut(cpu).and_then(Option::take)
     }
 
     /// Whether a tracked task's context is switched in on `cpu`.
@@ -196,17 +263,25 @@ impl<C: Copy> SchedState<C> {
         self.ctx_task[cpu] != NO_TASK
     }
 
-    /// Install the counter won by `event_sched_in` on `cpu` (ACTIVE).
+    /// Install the counter won by `event_sched_in` on `cpu` (ACTIVE). The
+    /// caller checked [`Self::covers`] under the same lock before it
+    /// allocated the counter.
     pub(crate) fn install(&mut self, cpu: usize, slot: Slot<C>, now: u64) {
-        self.slots[cpu] = Some(slot);
-        self.times.start_running(cpu, now);
+        debug_assert!(
+            self.covers(cpu),
+            "perf counter installed on an uncovered CPU"
+        );
+        if let Some(entry) = self.slots.get_mut(cpu) {
+            *entry = Some(slot);
+            self.times.start_running(cpu, now);
+        }
     }
 
     /// `event_sched_out` on `cpu` without leaving the context (rotation):
     /// back to INACTIVE, the counter returned for folding and release.
     pub(crate) fn uninstall(&mut self, cpu: usize, now: u64) -> Option<Slot<C>> {
         self.times.stop_running(cpu, now);
-        self.slots[cpu].take()
+        self.slots.get_mut(cpu).and_then(Option::take)
     }
 
     /// CPUs on which the event owns a counter.
