@@ -4182,3 +4182,189 @@ fn smoke_l3_render_under_root_single_slash() -> TestResult {
     }
 }
 kernel_test_in!("userspace/mount", smoke_l3_render_under_root_single_slash);
+
+// ── Smoke L3g: a dirfd inside a chroot is re-rooted once ───────────
+// `resolve_at_path` anchors a relative name on the directory the pinned
+// walk reaches, rendered in host coordinates, and its callers re-root what
+// it returns. Returned as rendered, a chrooted task's `*at` calls looked
+// under the root twice (`/mnt/mnt/etc/x`) and failed ENOENT. A native boot
+// runs PID 1 chrooted at `/mnt`, a bind of the root filesystem: systemd
+// could read no unit alias, so it reached graphical.target with no
+// display manager and no journald. Smoke L3e missed it: it has no chroot.
+
+/// An `*at` handler with up to five arguments → what userspace sees in rax.
+fn l3_at(handler: fn(&mut dyn TrapContext), args: [u64; 5]) -> i64 {
+    let mut ctx = StubCtx {
+        args: SyscallArgs {
+            arg0: args[0],
+            arg1: args[1],
+            arg2: args[2],
+            arg3: args[3],
+            arg4: args[4],
+            ..Default::default()
+        },
+        ret: None,
+    };
+    handler(&mut ctx);
+    ctx.ret.map(|r| r.user_rax() as i64).unwrap_or(i64::MIN)
+}
+
+/// Every `*at` shape through a dirfd on `/etc`, from inside `root`.
+fn l3_dirfd_in_chroot(task: u64, root: &[u8]) -> Result<(), &'static str> {
+    const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+    const AT_REMOVEDIR: u64 = 0x200;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    let name = |path: &'static [u8]| path.as_ptr() as u64;
+    if !l3_chroot(root) || !l3_chdir(b"/\0") {
+        return Err("chroot + chdir(/) failed");
+    }
+    if crate::handlers::resolve_from_pin_dentry(task, "/etc", false).is_none() {
+        return Err("no pinned walk (no `/` mount?): this smoke would test the string fallback");
+    }
+    let opened = l3_open(b"/etc\0", L3_O_PATH);
+    let Ok(dirfd) = u64::try_from(opened) else {
+        return Err("open(/etc, O_PATH) inside the chroot failed");
+    };
+    let mut buf = [0u8; 64];
+    if l3_readlinkat(dirfd, b"alias\0", &mut buf) != Some(&b"unit"[..]) {
+        return Err("readlinkat(dirfd, alias) must read the link (systemd's unit aliases)");
+    }
+    if l3_at(
+        crate::handlers::sys_openat,
+        [dirfd, name(b"unit\0"), 0, 0, 0],
+    ) < 0
+    {
+        return Err("openat(dirfd, unit) must open the file");
+    }
+    if l3_at(
+        crate::handlers::sys_openat,
+        [dirfd, name(b"new\0"), L3_O_CREAT | L3_O_WRONLY, 0o644, 0],
+    ) < 0
+    {
+        return Err("openat(dirfd, new, O_CREAT) must create (systemd's /etc/machine-id)");
+    }
+    let mut st = crate::handlers::linux_compat::Stat::default();
+    if l3_at(
+        crate::handlers::sys_newfstatat_linux,
+        [
+            dirfd,
+            name(b"alias\0"),
+            &mut st as *mut _ as u64,
+            AT_SYMLINK_NOFOLLOW,
+            0,
+        ],
+    ) != 0
+    {
+        return Err("fstatat(dirfd, alias) must find the link");
+    }
+    if l3_at(
+        crate::handlers::sys_renameat,
+        [dirfd, name(b"new\0"), dirfd, name(b"moved\0"), 0],
+    ) != 0
+        || l3_stat_mode(b"/etc/moved\0", 0).is_none()
+    {
+        return Err("renameat(dirfd, new, dirfd, moved) must rename inside the root");
+    }
+    if l3_at(
+        crate::handlers::sys_unlinkat,
+        [dirfd, name(b"moved\0"), 0, 0, 0],
+    ) != 0
+        || l3_stat_mode(b"/etc/moved\0", 0).is_some()
+    {
+        return Err("unlinkat(dirfd, moved) must remove the file");
+    }
+    if l3_at(
+        crate::handlers::sys_mkdirat,
+        [dirfd, name(b"sub\0"), 0o755, 0, 0],
+    ) != 0
+        || l3_stat_mode(b"/etc/sub\0", 0).is_none()
+    {
+        return Err("mkdirat(dirfd, sub) must create inside the root");
+    }
+    if l3_at(
+        crate::handlers::sys_unlinkat,
+        [dirfd, name(b"sub\0"), AT_REMOVEDIR, 0, 0],
+    ) != 0
+    {
+        return Err("unlinkat(dirfd, sub, AT_REMOVEDIR) must remove the directory");
+    }
+    // `openat2` strips the scope root from the joined path, so it must
+    // compare the two in the same view.
+    for (path, resolve, message) in [
+        (
+            &b"unit\0"[..],
+            RESOLVE_IN_ROOT,
+            "openat2(dirfd, unit, RESOLVE_IN_ROOT) must open the file",
+        ),
+        (
+            &b"/unit\0"[..],
+            RESOLVE_IN_ROOT,
+            "openat2(dirfd, /unit, RESOLVE_IN_ROOT) must start at the dirfd",
+        ),
+        (
+            &b"../../unit\0"[..],
+            RESOLVE_IN_ROOT,
+            "openat2(dirfd, ../../unit, RESOLVE_IN_ROOT) must clamp at the dirfd",
+        ),
+        (
+            &b"unit\0"[..],
+            RESOLVE_BENEATH,
+            "openat2(dirfd, unit, RESOLVE_BENEATH) must open the file",
+        ),
+    ] {
+        let how = [0u64, 0, resolve];
+        if l3_at(
+            crate::handlers::sys_openat2,
+            [dirfd, path.as_ptr() as u64, how.as_ptr() as u64, 24, 0],
+        ) < 0
+        {
+            return Err(message);
+        }
+    }
+    Ok(())
+}
+
+fn smoke_l3_dirfd_in_chroot() -> TestResult {
+    let _kbuf = crate::handlers::kernel_buffers_guard();
+    let task: u64 = 0x71_17;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    let reset = || {
+        crate::fd::detach(task);
+        crate::handlers::__test_root_dir_reset();
+        crate::handlers::__test_cwd_reset();
+    };
+    let cleanup = || {
+        reset();
+        let _ = unmount_for_test("/l3g/mnt");
+        let _ = unmount_for_test("/l3g");
+    };
+    cleanup();
+    if !l3_mount_tmpfs(b"/l3g\0") {
+        return TestResult::Fail("preliminary mount /l3g failed");
+    }
+    // `/l3g/mnt` is a bind of `/l3g`, as `/mnt` is of `/` on a native boot.
+    if !(l3_mkdir(b"/l3g/mnt\0")
+        && l3_mkdir(b"/l3g/etc\0")
+        && l3_create(b"/l3g/etc/unit\0") >= 0
+        && l3_symlink(b"unit\0", b"/l3g/etc/alias\0")
+        && l3_bind(b"/l3g\0", b"/l3g/mnt\0"))
+    {
+        cleanup();
+        return TestResult::Fail("fixture setup (mkdir/create/symlink/bind) failed");
+    }
+    // The root at a mount of its own, then at the bind a native boot uses.
+    let mut verdict = l3_dirfd_in_chroot(task, b"/l3g\0");
+    reset();
+    if verdict.is_ok() {
+        verdict = l3_dirfd_in_chroot(task, b"/l3g/mnt\0");
+    }
+    cleanup();
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_dirfd_in_chroot);

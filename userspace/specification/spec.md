@@ -2052,8 +2052,11 @@ absolute paths from the root pin (or the initial root mount when `root`
 is `None`), with `..`, mount crossings and symlinks decided by dentry
 in `narf_filesystem::resolve_pinned_async`, never by lexical collapse
 or string joins. `resolve_from_pin_user` renders the same resolution in
-the caller's view. `openat2`'s `RESOLVE_*` scope checks are dentry /
-mount-id comparisons against the scope root pin (`ResolveScope.root_pin`):
+the caller's view. `resolve_at_path(task, dirfd, path)` anchors a relative
+name on the directory the pinned walk reaches for `dirfd` and also answers
+in the caller's view, because its callers re-root the result; a directory
+outside the caller's root comes back marked host-anchored instead.
+`openat2`'s `RESOLVE_*` scope checks are dentry / mount-id comparisons against the scope root pin (`ResolveScope.root_pin`):
 BENEATH / IN_ROOT is dentry ancestry, NO_XDEV is the mount id unchanged
 from the dirfd's mount. A pin whose mount was unmounted falls back to
 the legacy string funnel (`resolve_cwd_path`), and downstream VFS calls

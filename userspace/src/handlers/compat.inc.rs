@@ -1079,13 +1079,18 @@ fn resolve_from_pin_dentry_depth(
         root_pin.clone()
     };
     // `sys_openat` already joined a relative openat2 path onto the
-    // dirfd, so an absolute input may carry the scope root's host prefix
+    // dirfd, so an absolute input may carry the scope root's prefix
     // (`/p4/../p4/f`): strip it, so the walk starts at the scope root
-    // dentry instead of looking for the dirfd's name below it. A path
-    // outside the root is walked as relative to the root — the same rule
-    // the old string prefixing applied.
+    // dentry instead of looking for the dirfd's name below it. The input
+    // is in the caller's view ([`resolve_at_path`]) and the scope root is
+    // recorded in host coordinates, so compare it as the caller sees it.
+    // A path outside the root is walked as relative to the root — the same
+    // rule the old string prefixing applied.
     let rel = if scope.as_ref().is_some_and(|s| s.in_root) {
-        let root_str = scope.as_ref().map(|s| s.root.as_str()).unwrap_or("/");
+        let root_str = scope
+            .as_ref()
+            .map(|s| visible_path_of(task, &s.root).unwrap_or(&s.root))
+            .unwrap_or("/");
         if root_str != "/" {
             match path.strip_prefix(root_str) {
                 Some(rest) => rest.trim_start_matches('/'),
@@ -2218,17 +2223,14 @@ pub(crate) fn resolve_at_path(task: u64, dirfd: i64, raw: &str) -> Result<alloc:
             .filter(|r| r.fully_resolved)
             .map(|r| r.host_path)
             .unwrap_or(host);
-        if let Some(root) = root_dir_prefix(task).filter(|root| root != "/") {
-            if !path_at_or_under(&base, &root) {
-                return Ok(alloc::format!(
-                    "{}{}/{}",
-                    HOST_ANCHORED,
-                    base.trim_end_matches('/'),
-                    raw
-                ));
-            }
-        }
-        return Ok(alloc::format!("{}/{}", base.trim_end_matches('/'), raw));
+        // The walk renders HOST coordinates, and every caller re-roots what
+        // this returns, so a directory inside the root goes back in the
+        // caller's view. Returned as rendered, a task chrooted at `/mnt`
+        // looked `readlinkat(fd_of("/etc"), "x")` up at `/mnt/mnt/etc/x`.
+        return Ok(match visible_path_of(task, &base) {
+            Some(visible) => alloc::format!("{}/{}", visible.trim_end_matches('/'), raw),
+            None => alloc::format!("{}{}/{}", HOST_ANCHORED, base.trim_end_matches('/'), raw),
+        });
     }
     let base = fd_path_for_task(task, dirfd as u32).ok_or(-EBADF)?;
     Ok(alloc::format!("{}/{}", base.trim_end_matches('/'), raw))
