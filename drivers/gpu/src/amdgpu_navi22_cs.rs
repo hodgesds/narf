@@ -395,10 +395,9 @@ impl Submitter {
         {
             let completed = self.jobs.lock().completed();
             self.jobs.lock().observe(completed);
-            let epoch = self.epoch;
-            crate::amdgpu_cs::retire(self.card, &|t| {
-                (t >> 32) as u32 & !15 == ring_index(epoch, 0) && job_done(epoch, completed, t)
-            });
+            // As below: the ledger translates each scheduler ticket to its
+            // hardware fence before its held memory may retire.
+            crate::amdgpu_cs::retire(self.card, &|t| self.jobs.lock().retired(t));
             return Some(completed);
         }
         let completed = match self.sample_progress() {
@@ -470,10 +469,10 @@ impl Submitter {
             jobs.observe_ring(id, seq);
             jobs.completed()
         };
-        let epoch = self.epoch;
-        crate::amdgpu_cs::retire(self.card, &|t| {
-            (t >> 32) as u32 & !15 == ring_index(epoch, 0) && job_done(epoch, completed, t)
-        });
+        // Tickets are scheduler sequences, not hardware fences: retire
+        // through the ledger, which translates each one (a queued job has
+        // no hardware fence and never retires here).
+        crate::amdgpu_cs::retire(self.card, &|t| self.jobs.lock().retired(t));
         Some(completed[id])
     }
     fn sample_progress(&self) -> Option<[u32; RING_IDS]> {

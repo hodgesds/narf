@@ -3444,13 +3444,6 @@ impl ColdBoot {
             .await
             .map_err(Error::Smu)
     }
-    /// The probed PCI vendor/device IDs, for the hwmon sysfs link.
-    pub(crate) fn pci_ids(&self) -> (u16, u16) {
-        (
-            self.sequence.backend.gpu.chip.vid,
-            self.sequence.backend.gpu.chip.did,
-        )
-    }
     /// The PMFW running feature mask.
     pub(crate) async fn running_features(&mut self) -> Result<u64, Error> {
         let mut slot = smu::lock().await;

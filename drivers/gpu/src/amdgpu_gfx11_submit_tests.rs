@@ -1300,3 +1300,63 @@ kernel_test_in!(
     "drivers/gpu/gfx11-submit",
     gfx11_submit_queues_behind_signalled_later_fence
 );
+
+/// Memory held for a queued job stays held when its ring's completed
+/// sequence passes the job's ticket. Tickets are scheduler sequences and
+/// a queued job has no hardware fence yet, so only the ledger may decide
+/// it retired; comparing the ticket with the ring's completion would free
+/// what the job will still read once it runs. The hold goes once the job
+/// emits and its hardware fence completes.
+fn gfx11_queued_job_hold_survives_ring_progress() -> TestResult {
+    use crate::amdgpu_cs::Submitter as _;
+    const CARD: u32 = 0x9d31_0812;
+    const VA: u64 = 0xffff_8001_0007_0000;
+    struct Held(Arc<AtomicBool>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let backend = Arc::new(FixtureBackend::new());
+    let submitter = Navi31Submitter::register(CARD, config(Gfx11Die::Navi31), backend.clone());
+    let (_gem, vm, _handle) = client_space(CARD, VA, 0x2000);
+    let health = Arc::new(Health::default());
+    submitter.install_preamble(1).unwrap();
+    let gate = Arc::new(Gate::new());
+    let dep = gate.clone() as Arc<dyn narf_filesystem::DrmFence>;
+    let sub = gfx_submission(7, VA);
+    let queued = match run(submitter.submit(&vm, &sub, &health, &[dep])) {
+        Ok(t) => t,
+        Err(_) => return TestResult::Fail("a submission with an unsignalled dep was refused"),
+    };
+    let freed = Arc::new(AtomicBool::new(false));
+    crate::amdgpu_cs::defer_until(
+        CARD,
+        alloc::vec![queued],
+        alloc::boxed::Box::new(Held(freed.clone())),
+    );
+    // The ring's completed sequence passes the queued job's ticket while
+    // the job is still waiting on its dependency.
+    backend.complete(Ring::Gfx, queued as u32 + 4);
+    let _ = submitter.progress_ring(0);
+    if freed.load(Ordering::Acquire) {
+        return TestResult::Fail("a queued job's held memory retired before the job emitted");
+    }
+    if submitter.signalled(queued) {
+        return TestResult::Fail("a queued job must not signal before emission");
+    }
+    // The dependency signals, the job emits, and its fence completes.
+    gate.signalled.store(true, Ordering::Release);
+    run(submitter.clone().drain(0));
+    backend.complete(Ring::Gfx, queued as u32 + 8);
+    let _ = submitter.progress_ring(0);
+    if !freed.load(Ordering::Acquire) {
+        return TestResult::Fail("the hold must retire once the emitted job completes");
+    }
+    Navi31Submitter::unregister(CARD);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/gfx11-submit",
+    gfx11_queued_job_hold_survives_ring_progress
+);
