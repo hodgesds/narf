@@ -1080,11 +1080,21 @@ fn resolve_from_pin_dentry_depth(
 /// — so the downstream VFS calls are unchanged; what changes is where
 /// the walk starts (the pin, not the cwd string) and how `..`, mounts
 /// and symlinks are decided (by dentry, not by spelling).
+///
+/// The final component is never followed, as the string funnel never
+/// followed it: the syscall decides, the way Linux passes
+/// `LOOKUP_FOLLOW` per call (`readlinkat` and `unlinkat` never set it,
+/// `fstatat` drops it for `AT_SYMLINK_NOFOLLOW`, `openat` for
+/// `O_NOFOLLOW`). The callers expand a final link themselves when they
+/// should (`resolve_vfs_symlink_path(path, follow)`,
+/// `stat_ino_path_dir_aware_ext(path, follow)`); following here made
+/// `readlink` see the target, `lstat` stat it, and `unlink` / `rename`
+/// act on it instead of on the link.
 pub(crate) fn resolve_from_pin(task: u64, path: &str) -> alloc::string::String {
     if let Some(host) = path.strip_prefix(HOST_ANCHORED) {
         return normalize_abs(host);
     }
-    match resolve_from_pin_dentry(task, path, true) {
+    match resolve_from_pin_dentry(task, path, false) {
         Some(resolved) => resolved.host_path,
         // No pins yet (boot/harness before `cwd_init`, or a detached
         // mount): the string funnel is the only answer.
@@ -1093,16 +1103,23 @@ pub(crate) fn resolve_from_pin(task: u64, path: &str) -> alloc::string::String {
 }
 
 /// The user-view half of [`resolve_from_pin`]: the resolved path as the
-/// caller sees it, for the diagnostic string mirrors `sys_chdir` /
-/// `sys_fchdir` keep until L6 (the pins are authoritative; the strings
-/// are not consulted for resolution any more).
+/// caller sees it, final component unfollowed (see there). A caller
+/// that needs the followed directory — the cwd mirror `sys_chdir` keeps
+/// for `getcwd` — renders it from its own following walk with
+/// [`user_view_of_host`].
 pub(crate) fn resolve_from_pin_user(task: u64, path: &str) -> alloc::string::String {
-    match resolve_from_pin_dentry(task, path, true) {
-        Some(resolved) => visible_path_of(task, &resolved.host_path)
-            .map(alloc::string::String::from)
-            .unwrap_or(resolved.host_path),
+    match resolve_from_pin_dentry(task, path, false) {
+        Some(resolved) => user_view_of_host(task, resolved.host_path),
         None => resolve_cwd_path_user(task, path),
     }
+}
+
+/// A host-absolute path as `task` sees it: re-rooted under its chroot,
+/// or the host spelling when the path lies outside that root.
+pub(crate) fn user_view_of_host(task: u64, host: alloc::string::String) -> alloc::string::String {
+    visible_path_of(task, &host)
+        .map(alloc::string::String::from)
+        .unwrap_or(host)
 }
 
 /// The number of symlink expansions (`SYMLOOP_MAX`) a single
