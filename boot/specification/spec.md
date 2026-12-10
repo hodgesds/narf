@@ -131,11 +131,22 @@ pub fn aarch64::usable_memory_map() -> impl Iterator<Item = MemRegion>;
 // EFI boot / unreadable system table; a None field = no such entry.
 pub const SMBIOS3_TABLE_GUID: [u8; 16];
 pub const SMBIOS_TABLE_GUID: [u8; 16];
+pub const ACPI_20_TABLE_GUID: [u8; 16];  // efi.acpi20 (RSDP rev 2, XSDT)
+pub const ACPI_TABLE_GUID: [u8; 16];     // efi.acpi (RSDP rev 1, RSDT only)
 pub struct EfiConfigTables {
     pub smbios3: Option<u64>,       // efi.smbios3
     pub smbios: Option<u64>,        // efi.smbios
     pub tpm_log: Option<u64>,       // efi.tpm_log (LINUX_EFI_TPM_EVENT_LOG_GUID)
     pub tpm_final_log: Option<u64>, // efi.tpm_final_log (EFI_TCG2_FINAL_EVENTS_TABLE_GUID)
+    pub acpi20: Option<u64>,       // efi.acpi20
+    pub acpi: Option<u64>,          // efi.acpi
+}
+impl EfiConfigTables {
+    // The RSDP address for BootInfo::acpi_rsdp_phys: acpi20 when
+    // present, else acpi; None when firmware published neither
+    // (DTB-only boot). P0 census: the CI AAVMF image publishes RSDP
+    // rev 2 with XSDT only (RsdtAddress = 0, no RSDT).
+    pub fn acpi_rsdp(&self) -> Option<u64>;
 }
 pub fn efi_config_parse_tables(efi_system_table: u64,
                                read: &dyn Fn(u64, &mut [u8]) -> bool)

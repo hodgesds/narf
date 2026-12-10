@@ -310,8 +310,8 @@ fn smoke_boot_tpm_eventlog_kept_before_svam() -> narf_kernel_test::TestResult {
         t
     };
     let rows: [([u8; 16], u64); 7] = [
-        (crate::bgrt::ACPI_TABLE_GUID, 0x9802_3000),
-        (crate::bgrt::ACPI_20_TABLE_GUID, 0x9802_3014),
+        (crate::firmware::ACPI_TABLE_GUID, 0x9802_3000),
+        (crate::firmware::ACPI_20_TABLE_GUID, 0x9802_3014),
         (tcg2::EFI_TCG2_FINAL_EVENTS_TABLE_GUID.0, FINAL),
         (crate::firmware::SMBIOS3_TABLE_GUID, 0x8dbf_5000),
         (

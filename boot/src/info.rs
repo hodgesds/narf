@@ -66,8 +66,10 @@ pub struct BootInfo {
     /// bridge, etc.) walk this directly.
     pub dtb_phys: Option<PhysAddr>,
     /// Physical address of the ACPI RSDP, when the bootloader supplied
-    /// one (PVH `hvm_start_info.rsdp_paddr`, multiboot2 ACPI tag, or a
-    /// legacy EBDA scan). `None` on aarch64 / non-ACPI platforms.
+    /// one (PVH `hvm_start_info.rsdp_paddr`, multiboot2 ACPI tag, a
+    /// legacy EBDA scan, or — on aarch64 — the EFI configuration
+    /// table's ACPI 2.0 / 1.0 GUID entry). `None` on DTB-only /
+    /// non-ACPI boots.
     pub acpi_rsdp_phys: Option<PhysAddr>,
     /// Physical region carrying the bootloader-supplied initramfs
     /// (CPIO newc archive). On multiboot2 this is the first
