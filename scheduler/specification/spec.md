@@ -1048,7 +1048,7 @@ watchdog, which needs the precise "dispatchable work stranded" notion.
 ```rust
 pub struct CpuId(u16);
 pub struct NumaNodeId(u8);
-pub struct CpuSet;                        // bitset; typically ≤ 4096 CPUs
+pub struct CpuSet;                        // narf_lib CpuMask: MAX_CPUS (1024) bits; ids past it are never members
 
 pub fn cpu_count() -> u16;
 pub fn cpu_topology() -> &'static Topology;
