@@ -2150,6 +2150,50 @@ impl Drop for EpollInstance {
                 file.disarm_readiness(item.registration.sub_id.load(Ordering::Relaxed));
             }
         }
+        self.release_wait_nodes();
+    }
+}
+
+impl EpollInstance {
+    /// Unlink every wait node still queued here, as the instance goes away.
+    ///
+    /// A task in `epoll_wait` holds the instance, so a node still linked at
+    /// drop is left over from a wait that ended without its teardown. It
+    /// must not keep naming this instance: `owner` is the instance's
+    /// address, so a later instance allocated there would pass
+    /// [`Self::disarm_wait_node`]'s owner check and unlink through this
+    /// freed queue; and while `owner` is set, the task's next wait on any
+    /// instance cannot publish its waker ([`Self::set_parked_waker`] finds
+    /// no live instance to detach it from), so that wait sleeps unwoken.
+    /// Linux never meets this: `ep_poll`'s wait entry lives on the waiter's
+    /// stack and is removed before it returns.
+    ///
+    /// Nobody is woken — nobody is waiting. One node per lock hold, so the
+    /// wakers and queue references drop outside the spin lock without an
+    /// allocation under it.
+    fn release_wait_nodes(&self) {
+        loop {
+            let released = {
+                let mut waiters = self.waiters.lock();
+                let raw = waiters.head;
+                if raw.is_null() {
+                    self.has_parked_waiters.store(false, Ordering::Release);
+                    break;
+                }
+                // SAFETY: `raw` heads this queue, under its lock.
+                unsafe { waiters.unlink_links(raw) };
+                // SAFETY: linked nodes are kept live by the queue's reference.
+                let node = unsafe { &*raw };
+                node.owner.store(0, Ordering::Release);
+                *node.owner_file.lock() = None;
+                // SAFETY: the held waiters lock owns the node's waker slot.
+                let waker = unsafe { (&mut *node.waker.get()).take() };
+                // SAFETY: linking minted exactly one raw strong reference.
+                let queued = unsafe { Arc::from_raw(raw) };
+                (waker, queued)
+            };
+            drop(released);
+        }
     }
 }
 
@@ -4748,6 +4792,59 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("userspace/epoll", smoke_epoll_wait_detaches_before_copy_out);
+
+    /// An instance closed with wait nodes still queued (waits that ended
+    /// without their teardown) releases them: no node keeps naming the
+    /// freed instance, the queue's references are returned, and the task's
+    /// next wait parks on another instance. A node left naming the freed
+    /// address was unlinked through it by the next instance allocated
+    /// there, and refused by every later `set_parked_waker`.
+    fn smoke_epoll_drop_releases_queued_wait_nodes() -> TestResult {
+        __test_reset();
+        let node = EpollWaitNode::new();
+        let other = EpollWaitNode::new();
+        {
+            let ep = EpollInstance::new();
+            let ep_ops = ep.clone() as Arc<dyn FileOps>;
+            ep.set_parked_waker(&node, &ep_ops, &test_waker(0));
+            ep.set_parked_waker(&other, &ep_ops, &test_waker(1));
+            if node.owner.load(Ordering::Acquire) == 0 || other.owner.load(Ordering::Acquire) == 0 {
+                __test_reset();
+                return TestResult::Fail("fixture: the wait nodes were not queued");
+            }
+            // The waits end without `disarm_wait_node`; the fd closes.
+        }
+        let released = node.owner.load(Ordering::Acquire) == 0
+            && other.owner.load(Ordering::Acquire) == 0
+            && node.owner_file.lock().is_none()
+            && node.next.load(Ordering::Acquire).is_null()
+            && other.prev.load(Ordering::Acquire).is_null();
+        let unreferenced = Arc::strong_count(&node) == 1 && Arc::strong_count(&other) == 1;
+        let next = EpollInstance::new();
+        let next_ops = next.clone() as Arc<dyn FileOps>;
+        next.set_parked_waker(&node, &next_ops, &test_waker(0));
+        let parked = node.owner.load(Ordering::Acquire) == Arc::as_ptr(&next) as usize;
+        next.disarm_wait_node(&node);
+        __test_reset();
+        if !released {
+            return TestResult::Fail("a closed epoll instance left wait nodes naming it");
+        }
+        if !unreferenced {
+            return TestResult::Fail(
+                "a closed epoll instance kept its queue's wait-node references",
+            );
+        }
+        if !parked {
+            return TestResult::Fail(
+                "a task's next wait could not park after its old epoll closed",
+            );
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/epoll",
+        smoke_epoll_drop_releases_queued_wait_nodes
+    );
 
     /// Xorg adds every client socket with `events = 0` and then modifies the
     /// registration to the events it wants; muting a client
