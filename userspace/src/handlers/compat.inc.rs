@@ -784,16 +784,26 @@ fn render_pinned(walk: &narf_filesystem::PinnedWalk) -> Option<alloc::string::St
         Some(narf_filesystem::PinnedTarget::Leaf { name })
         | Some(narf_filesystem::PinnedTarget::MagicLink { name })
         | Some(narf_filesystem::PinnedTarget::ExeLink { name }) => {
-            host.push('/');
-            host.push_str(name);
+            push_host_component(&mut host, name);
         }
         Some(narf_filesystem::PinnedTarget::Directory) | None => {}
     }
     for comp in &walk.remaining {
-        host.push('/');
-        host.push_str(comp);
+        push_host_component(&mut host, comp);
     }
     Some(host)
+}
+
+/// Append one component to a rendered host path. The root renders as
+/// `"/"`, so a plain `push('/')` spelled a name under it `//name` — and
+/// the string resolvers downstream match mounts by prefix, so `//p/x`
+/// missed the mount at `/p` and every create, unlink and rename under a
+/// mount with no mountpoint directory in `/` failed ENOENT.
+fn push_host_component(host: &mut alloc::string::String, component: &str) {
+    if !host.ends_with('/') {
+        host.push('/');
+    }
+    host.push_str(component);
 }
 
 /// Render a directory dentry to its host-absolute path: the mount's
@@ -949,8 +959,7 @@ fn jump_magic_link(
         _ => return None,
     };
     let mut host_link = render_dentry_dir(dir, mount)?;
-    host_link.push('/');
-    host_link.push_str(name);
+    push_host_component(&mut host_link, name);
     let visible = visible_path_of(task, &host_link)?;
     let target_path = match proc_fd_landing(task, visible) {
         Some(ProcFdLanding::Path(path)) => path,
@@ -959,8 +968,7 @@ fn jump_magic_link(
     };
     let mut jumped = target_path;
     for comp in remaining {
-        jumped.push('/');
-        jumped.push_str(comp);
+        push_host_component(&mut jumped, comp);
     }
     resolve_host_pinned_depth(task, &jumped, follow_final, scope, depth)
 }

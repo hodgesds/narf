@@ -4143,3 +4143,33 @@ fn smoke_l3_final_symlink_not_followed() -> TestResult {
     }
 }
 kernel_test_in!("userspace/mount", smoke_l3_final_symlink_not_followed);
+
+// ── Smoke L3f: a name under `/` renders with one slash ─────────────
+// The root renders as "/", and the pinned funnel appended "/" + name to
+// it: a walk that stops at `/` (a leaf there, or a first component the
+// root filesystem lacks, as under a mount with no mountpoint directory)
+// came back as `//name/...`. The string resolvers match mounts by
+// prefix, so `//p/x` missed the mount at `/p` and create, unlink,
+// rename and chdir under it failed ENOENT.
+fn smoke_l3_render_under_root_single_slash() -> TestResult {
+    let task: u64 = 0x71_15;
+    set_task(task);
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    let verdict = if crate::handlers::resolve_from_pin_dentry(task, "/", false).is_none() {
+        Err("no pinned walk (no `/` mount?): this smoke would test the string fallback")
+    } else if crate::handlers::resolve_from_pin(task, "/l3f-absent/x") != "/l3f-absent/x" {
+        Err("a missing first component under `/` must render `/l3f-absent/x`, not `//l3f-absent/x`")
+    } else if crate::handlers::resolve_from_pin_user(task, "/l3f-absent") != "/l3f-absent" {
+        Err("the user view of a missing name under `/` must render `/l3f-absent`")
+    } else {
+        Ok(())
+    };
+    crate::handlers::__test_root_dir_reset();
+    crate::handlers::__test_cwd_reset();
+    match verdict {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!("userspace/mount", smoke_l3_render_under_root_single_slash);
