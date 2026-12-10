@@ -142,6 +142,13 @@ const RX_DRAIN_BUDGET: usize = 64;
 /// TX slot-exhaustion retry budget before dropping a frame.
 #[cfg(feature = "builtin")]
 const TX_RETRY_MAX: u32 = 100;
+/// Frames the TX pump posts before ringing the send doorbell once
+/// (xmit_more batching). Ringing per frame costs one UAR MMIO write
+/// each — murder on packets-per-second — so we post a burst and ring
+/// once. Capped so the HCA still sees new WQEs promptly under a long
+/// sustained burst instead of waiting for the producer to drain.
+#[cfg(feature = "builtin")]
+const TX_DOORBELL_BATCH: u32 = 32;
 /// Backoff between TX slot-exhaustion retries. Short so the pump
 /// re-checks for freed slots promptly instead of stalling a full RX
 /// poll interval (1 ms) and then dropping — a dropped frame becomes a
@@ -1266,6 +1273,29 @@ impl Mlx4Eth {
     /// checksum offload: the stack hands a pseudo-header-partial L4 checksum
     /// (CHECKSUM_PARTIAL) and the HCA completes it, matching Linux mlx4_en.
     pub fn transmit(&self, frame: &[u8], csum: bool) -> Result<(), Mlx4Error> {
+        let qpn = self.post_tx(frame, csum)?;
+        self.ring_tx_doorbell(qpn);
+        Ok(())
+    }
+
+    /// Ring the send doorbell (BAR2 UAR), handing the HCA every WQE posted
+    /// since the last ring. The doorbell is a producer-index update, so one
+    /// ring flushes an entire posted burst — the batched pump calls this
+    /// once per drain to amortize the MMIO over many frames (xmit_more).
+    fn ring_tx_doorbell(&self, qpn: u32) {
+        fence(Ordering::SeqCst);
+        self.uar_write(
+            self.uar_index,
+            wqe::SEND_DOORBELL_UAR_OFFSET,
+            wqe::tx_doorbell_word(qpn),
+        );
+    }
+
+    /// Claim a send-queue slot, stage the frame and publish its WQE —
+    /// *without* ringing the doorbell. Returns the QP number so the caller
+    /// can `ring_tx_doorbell` once a burst is posted. Serialized by
+    /// `tx_busy`; `csum` requests HW IP + L4 checksum offload.
+    fn post_tx(&self, frame: &[u8], csum: bool) -> Result<u32, Mlx4Error> {
         let _busy = Busy::enter(&self.tx_busy).ok_or(Mlx4Error::TxSlotsExhausted)?;
         if frame.len() > TX_SLOT_LEN {
             return Err(Mlx4Error::FrameTooLarge);
@@ -1311,14 +1341,7 @@ impl Mlx4Eth {
                 core::ptr::read_unaligned(wqe.as_ptr().cast::<u32>()),
             );
         }
-        fence(Ordering::SeqCst);
-        // Ring the send doorbell (BAR2 UAR).
-        self.uar_write(
-            self.uar_index,
-            wqe::SEND_DOORBELL_UAR_OFFSET,
-            wqe::tx_doorbell_word(qpn),
-        );
-        Ok(())
+        Ok(qpn)
     }
 
     /// Write a big-endian doorbell word into a UAR page in BAR2.
@@ -1733,34 +1756,65 @@ async fn mlx4_rx_pump(device: Arc<Mlx4Eth>) {
 
 #[cfg(feature = "builtin")]
 async fn mlx4_tx_pump(device: Arc<Mlx4Eth>, mut tx_cons: Consumer<Frame, TX_RING_N>) {
-    while let Ok(frame) = tx_cons.recv().await {
-        if frame.len() as usize > TX_SLOT_LEN {
-            continue;
-        }
-        let csum = frame.tx_meta().csum_l4.is_some();
-        let mut tries = 0u32;
-        loop {
-            match device.transmit(frame.payload(), csum) {
-                Ok(()) => break,
-                Err(Mlx4Error::TxSlotsExhausted) => {
-                    // The send queue is full. Drain completions here so we
-                    // recycle our own TX slots instead of waiting on the RX
-                    // pump, and back-pressure rather than drop: a dropped
-                    // frame becomes a TCP retransmit that collapses the
-                    // window. Give up only when the CQ makes no progress for
-                    // the whole budget (a stalled or down link).
-                    tries += 1;
-                    if tries >= TX_RETRY_MAX {
+    while let Ok(first) = tx_cons.recv().await {
+        // Service a burst per wakeup: the frame we just blocked for plus
+        // everything already queued behind it. Post each WQE without a
+        // doorbell and ring once at the end. This amortizes two per-frame
+        // costs that otherwise cap TX far below line rate — the UAR MMIO
+        // doorbell and the async recv wakeup — so one pump pass drives many
+        // packets instead of one.
+        let mut qpn: Option<u32> = None;
+        let mut posted = 0u32;
+        let mut pending = Some(first);
+        while let Some(frame) = pending.take().or_else(|| tx_cons.try_recv().ok().flatten()) {
+            if frame.len() as usize > TX_SLOT_LEN {
+                continue;
+            }
+            let csum = frame.tx_meta().csum_l4.is_some();
+            let mut tries = 0u32;
+            loop {
+                match device.post_tx(frame.payload(), csum) {
+                    Ok(q) => {
+                        qpn = Some(q);
+                        posted += 1;
                         break;
                     }
-                    if device.drain_datapath(RX_DRAIN_BUDGET) != 0 {
-                        tries = 0;
-                        continue;
+                    Err(Mlx4Error::TxSlotsExhausted) => {
+                        // The send queue is full. Flush whatever we have
+                        // already posted so the HCA starts draining it, then
+                        // reap completions here to recycle our own TX slots
+                        // instead of waiting on the RX pump. Back-pressure
+                        // rather than drop: a dropped frame becomes a TCP
+                        // retransmit that collapses the window. Give up only
+                        // when the CQ makes no progress for the whole budget.
+                        tries += 1;
+                        if tries >= TX_RETRY_MAX {
+                            break;
+                        }
+                        if let Some(q) = qpn.take() {
+                            device.ring_tx_doorbell(q);
+                            posted = 0;
+                        }
+                        if device.drain_datapath(RX_DRAIN_BUDGET) != 0 {
+                            tries = 0;
+                            continue;
+                        }
+                        narf_time::sleep_cycles(narf_time::ns_to_cycles(TX_BACKOFF_NS)).await;
                     }
-                    narf_time::sleep_cycles(narf_time::ns_to_cycles(TX_BACKOFF_NS)).await;
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
+            // Keep the HCA fed on a long sustained burst instead of letting
+            // posted WQEs sit until the queue drains.
+            if posted >= TX_DOORBELL_BATCH {
+                if let Some(q) = qpn.take() {
+                    device.ring_tx_doorbell(q);
+                }
+                posted = 0;
+            }
+        }
+        if let Some(q) = qpn {
+            device.ring_tx_doorbell(q);
         }
     }
 }
