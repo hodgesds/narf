@@ -5518,8 +5518,9 @@ impl ParkedWakeHead {
     /// still on that list.
     #[inline]
     fn stamp(&self, cpu: usize) -> u64 {
-        const _: () = assert!(narf_lib::percpu::MAX_CPUS <= 256);
-        ((self.generation.load(Ordering::Relaxed) + 1) << 8) | cpu as u64
+        // The low bits hold any CPU id; the generation sits above them.
+        const CPU_BITS: u32 = usize::BITS - (narf_lib::percpu::MAX_CPUS - 1).leading_zeros();
+        ((self.generation.load(Ordering::Relaxed) + 1) << CPU_BITS) | cpu as u64
     }
 }
 /// Return the CPU notified for this publication. Placement must still notify a
