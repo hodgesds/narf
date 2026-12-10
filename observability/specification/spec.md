@@ -196,16 +196,18 @@ impl CpuWatch {
     pub fn touch(&self, s: &CpuSample, now_ns: u64);
     pub fn observe(&self, s: &CpuSample, now_ns: u64, thresh_ns: u64) -> Option<Lockup>;
 }
-pub struct LockupWatch<const CPUS: usize>;
-impl<const CPUS: usize> LockupWatch<CPUS> {
+pub struct LockupWatch;              // sized at runtime (cpu_id_bound)
+impl LockupWatch {
+    pub fn new(cpus: usize) -> Self;
     pub fn begin_round(&self, now_ns: u64, thresh_ns: u64) -> bool;
     pub fn observe(&self, cpu: usize, s: &CpuSample, now_ns: u64, thresh_ns: u64) -> Option<Lockup>;
 }
 
 pub const RUNNABLE_THRESH_SECS: u64 = 10;          // workqueue.watchdog_thresh
 pub struct RunnableSample { pub task: u64, pub since: u64 }
-pub struct RunnableWatch<const CPUS: usize>;
-impl<const CPUS: usize> RunnableWatch<CPUS> {
+pub struct RunnableWatch;
+impl RunnableWatch {
+    pub fn new(cpus: usize) -> Self;
     pub fn observe(&self, cpu: usize, sample: Option<RunnableSample>,
                    now: u64, thresh: u64) -> Option<u64>;   // waited, once per stall
 }
@@ -218,8 +220,9 @@ pub fn per_sec(count: u64, elapsed_ns: u64) -> u64;
 pub fn permille(part: u64, whole: u64) -> u64;
 pub const IRQ_STORM_RATE: u64 = 100_000;            // per second, one vector, one CPU
 pub const IRQ_STORM_WINDOWS: u64 = 5;
-pub struct IrqStormWatch<const CPUS: usize>;
-impl<const CPUS: usize> IrqStormWatch<CPUS> {
+pub struct IrqStormWatch;
+impl IrqStormWatch {
+    pub fn new(cpus: usize) -> Self;
     pub fn observe(&self, cpu: usize, busiest: Option<(u8, u64)>) -> Option<(u8, u64)>;
 }
 ```

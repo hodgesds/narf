@@ -2239,13 +2239,18 @@ impl Arch {
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
                     .filter(|m| *m >= 4 && *m % 2 == 0);
+                let iommu = x86_qemu_iommu();
                 let mut args = vec![
                     "-machine".into(),
-                    if smp.is_some() {
-                        "q35".into()
-                    } else {
-                        "q35,hmat=on".into()
-                    },
+                    format!(
+                        "{}{}",
+                        if smp.is_some() { "q35" } else { "q35,hmat=on" },
+                        if iommu.is_some() {
+                            ",kernel-irqchip=split"
+                        } else {
+                            ""
+                        }
+                    ),
                     "-cpu".into(),
                     cpu,
                     "-smp".into(),
@@ -2267,6 +2272,12 @@ impl Arch {
                         },
                     ),
                 ];
+                // The IOMMU goes in before every other device (QEMU wants it
+                // created first so the PCI devices sit behind it).
+                if let Some(device) = iommu {
+                    args.push("-device".into());
+                    args.push(device.into());
+                }
                 // Accelerator selection. QEMU's built-in default is TCG
                 // (pure emulation) even when /dev/kvm is present — it does
                 // NOT auto-select KVM. Emulation runs ~10-20x slower and
@@ -2628,7 +2639,7 @@ impl Arch {
                     "-cpu".into(),
                     "max".into(),
                     "-smp".into(),
-                    "2".into(),
+                    aarch64_smp(),
                     "-m".into(),
                     // Same knob as the x86_64 arm: `NARF_QEMU_MEM_MB`
                     // (default 1024), capped by `aarch64_guest_mem_mb` at
@@ -2928,6 +2939,17 @@ fn qemu_virt_dtb_path_with_cmdline(cmdline: &str, initrd: Option<&Path>) -> Path
     } else {
         format!("-{mem_mb}M")
     };
+    // So is the vCPU count (`/cpus`); the default 2 keeps the old names.
+    let smp = aarch64_smp();
+    let mem = if smp == "2" {
+        mem
+    } else {
+        let tag: String = smp
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        format!("{mem}-smp{tag}")
+    };
     let path = if cmdline.is_empty() && initrd_len == 0 {
         root.join("target").join(format!("qemu-virt{gic}{mem}.dtb"))
     } else {
@@ -2997,7 +3019,7 @@ fn qemu_virt_dtb_path_with_cmdline(cmdline: &str, initrd: Option<&Path>) -> Path
             .arg("-cpu")
             .arg("max")
             .arg("-smp")
-            .arg("2")
+            .arg(&smp)
             .arg("-m")
             .arg(format!("{mem_mb}M"))
             .arg("-display")
@@ -3032,6 +3054,31 @@ fn qemu_virt_dtb_path_with_cmdline(cmdline: &str, initrd: Option<&Path>) -> Path
             .status();
     }
     path
+}
+
+/// `NARF_QEMU_IOMMU=intel|amd`: boot the x86_64 guest behind an emulated
+/// VT-d or AMD-Vi with interrupt remapping and x2APIC destinations, which
+/// the kernel turns on (and devices interrupt through). Both need the
+/// split irqchip (IOAPIC in QEMU, LAPIC in KVM). Unset or empty: no IOMMU.
+/// Any other value is rejected loudly rather than silently ignored.
+fn x86_qemu_iommu() -> Option<&'static str> {
+    match std::env::var("NARF_QEMU_IOMMU").ok()?.trim() {
+        "" => None,
+        "intel" => Some("intel-iommu,intremap=on,eim=on"),
+        "amd" => Some("amd-iommu,intremap=on,xtsup=on"),
+        other => panic!("NARF_QEMU_IOMMU={other}: expected `intel` or `amd`"),
+    }
+}
+
+/// `-smp` for the aarch64 kernel-test `virt` boot and its DTB dump, whose
+/// `/cpus` must describe the same CPUs: `NARF_QEMU_SMP` verbatim (as on
+/// x86_64), else 2. More than 8 CPUs needs GICv3 (the default); QEMU's
+/// virt board takes up to 512 with it.
+fn aarch64_smp() -> String {
+    std::env::var("NARF_QEMU_SMP")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "2".into())
 }
 
 /// GIC architecture version for every aarch64 QEMU `virt` invocation

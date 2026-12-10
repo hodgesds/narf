@@ -53,6 +53,7 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
 use super::cr;
 
@@ -70,17 +71,17 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// CPUs capable of the complete process-PCID contract: CR4.PCIDE is enabled
 /// and INVPCID can retire an inactive context before tag reuse.
-static PROCESS_PCID_CAPABLE: AtomicU64 = AtomicU64::new(0);
+static PROCESS_PCID_CAPABLE: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Global process-PCID gate, finalized only after SMP bring-up proves every
 /// online CPU can install and retire a nonzero process tag.
 static PROCESS_PCID_READY: AtomicBool = AtomicBool::new(false);
 
 /// Finalize per-process PCID support after the online CPU set is stable.
-pub fn finalize_process_pcid(online_cpu_mask: u64) {
-    let capable = PROCESS_PCID_CAPABLE.load(Ordering::Acquire);
+pub fn finalize_process_pcid(online_cpu_mask: &CpuMask) {
     PROCESS_PCID_READY.store(
-        online_cpu_mask != 0 && capable & online_cpu_mask == online_cpu_mask,
+        !online_cpu_mask.is_empty()
+            && PROCESS_PCID_CAPABLE.contains_all(online_cpu_mask, Ordering::Acquire),
         Ordering::Release,
     );
 }
@@ -93,7 +94,7 @@ pub fn process_pcid_ready() -> bool {
 
 /// Number of CPUs that enabled PCIDE and advertise INVPCID.
 pub fn process_pcid_cpu_count() -> u64 {
-    PROCESS_PCID_CAPABLE.load(Ordering::Acquire).count_ones() as u64
+    PROCESS_PCID_CAPABLE.count(Ordering::Acquire) as u64
 }
 
 /// Bootstrap PML4 physical address (PML4_MASK bits only). Set by
@@ -229,9 +230,7 @@ pub unsafe fn enable_pcide() {
             unsafe { invpcid_all_with_globals() };
         }
         let cpu = crate::current_cpu_id().raw() as usize;
-        if cpu < 64 {
-            PROCESS_PCID_CAPABLE.fetch_or(1u64 << cpu, Ordering::AcqRel);
-        }
+        PROCESS_PCID_CAPABLE.set(cpu, Ordering::AcqRel);
     } else {
         assert!(
             !process_pcids_active,
@@ -500,26 +499,23 @@ pub fn invpcid_supported() -> bool {
     ebx & (1 << 10) != 0
 }
 
-/// Bitmask of CPUs where [`enable_pcide`] declined because the CPU does not
-/// advertise PCID. One bit per logical CPU (`narf_lib::percpu::MAX_CPUS` is
-/// 64, so a `u64` covers every slot).
-static PCIDE_MISSING: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// CPUs where [`enable_pcide`] declined because the CPU does not advertise
+/// PCID, one bit per logical CPU slot.
+static PCIDE_MISSING: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Flag the executing CPU as unable to enable PCIDE.
 fn mark_pcide_missing() {
     let cpu = crate::current_cpu_id().raw() as usize;
-    if cpu < 64 {
-        PCIDE_MISSING.fetch_or(1u64 << cpu, core::sync::atomic::Ordering::Release);
-    }
+    PCIDE_MISSING.set(cpu, Ordering::Release);
 }
 
-/// CPUs that could not enable CR4.PCIDE, as a bitmask.
+/// CPUs that could not enable CR4.PCIDE.
 ///
 /// Non-zero while the PCID backend is the active enforcer means those CPUs
 /// run domain-confined code unconfined. Callers report it; nothing here can
 /// fix it, since the CPU genuinely lacks the feature.
-pub fn cpus_without_pcide() -> u64 {
-    PCIDE_MISSING.load(core::sync::atomic::Ordering::Acquire)
+pub fn cpus_without_pcide() -> CpuMask {
+    PCIDE_MISSING.load(Ordering::Acquire)
 }
 
 /// `true` iff CR4.PCIDE is set on THIS CPU. Distinct from

@@ -138,9 +138,8 @@ pub use budget::{
 #[cfg(feature = "cgroup")]
 pub use cgroup::{
     apply_affinity, apply_priority, cgroup_cycles_for, cgroup_set_affinity, cgroup_set_priority,
-    cpu_set_from_bits, install_cgroup_affinity_hook, install_cgroup_cpu_hook,
-    install_memory_pid_provider, install_memory_pid_resolver, install_process_task_resolver,
-    AffinityHook, CpuPriorityHook,
+    install_cgroup_affinity_hook, install_cgroup_cpu_hook, install_memory_pid_provider,
+    install_memory_pid_resolver, install_process_task_resolver, AffinityHook, CpuPriorityHook,
 };
 pub use cpu_lifecycle::{
     cpu_bring_up, cpu_online, cpu_take_offline, online_count, CpuLifecycle, HotPlugError,
@@ -151,6 +150,8 @@ pub use donation::{
     DonationError, DonationPolicy, EnqueueDonee, HeadQueueDonation,
 };
 pub use eevdf::EevdfScheduler;
+/// The CPU-set type topology spans and affinity masks are built from.
+pub use narf_lib::cpumask::CpuMask;
 pub use numa::{clear_task_mems_allowed, set_task_mems_allowed, task_mems_allowed, ALL_NUMA_NODES};
 pub(crate) use policy::policy_wants_tick;
 pub use policy::{
@@ -2719,17 +2720,17 @@ fn active_balance_from_tick(cpu: usize) {
         entries
             .iter()
             .find(|entry| entry.id == id)
-            .map(|entry| entry.affinity.allowed.bits())
+            .map(|entry| entry.affinity.allowed.mask())
     };
     let online = narf_lib::smp::online_bitmap();
-    let span_ms = u64::from((topology.balance_span(cpu) & online).count_ones()).max(1);
+    let span_ms = ((topology.balance_span(cpu) & online).count() as u64).max(1);
     let interval = |balanced: bool| {
         now.saturating_add(narf_time::ns_to_cycles(
             span_ms * if balanced { 2_000_000 } else { 1_000_000 },
         ))
     };
-    let candidates = allowed.unwrap_or(0) & online & !(1u64 << cpu);
-    let push = if candidates == 0 {
+    let candidates = (allowed.unwrap_or(CpuMask::EMPTY) & online).without(cpu);
+    let push = if candidates.is_empty() {
         None
     } else {
         with_placement_view(|view| topology.active_balance_target(cpu, candidates, view))
@@ -2892,7 +2893,8 @@ static PENDING_MIGRATE: [IrqSafeSpinLock<Option<(u64, u32)>>; narf_lib::percpu::
 /// filled prefix — NARF's analogue of the per-CPU stats Linux `load_balance`
 /// reads from each `rq`. A policy calls this from `on_tick` to decide whether
 /// (and where) to shed work; size `buf` to the CPU count
-/// ([`narf_lib::percpu::MAX_CPUS`]).
+/// ([`narf_lib::smp::cpu_id_bound`]). On the tick path prefer
+/// [`for_each_peer_load`]: a `MAX_CPUS`-wide buffer is 16 KiB of stack.
 ///
 /// Cheap and ISR-safe: per CPU it takes a single `try_lock` + O(1) `len()` (never
 /// walks a peer's queue), then releases. A CPU whose queue is momentarily
@@ -2905,10 +2907,19 @@ static PENDING_MIGRATE: [IrqSafeSpinLock<Option<(u64, u32)>>; narf_lib::percpu::
 /// `rq->nr_running`.
 pub fn peer_loads(buf: &mut [policy::CpuLoad]) -> &[policy::CpuLoad] {
     let mut n = 0usize;
-    for c in 0..narf_lib::percpu::MAX_CPUS {
-        if n >= buf.len() {
-            break;
+    for_each_peer_load(|load| {
+        if let Some(slot) = buf.get_mut(n) {
+            *slot = load;
+            n += 1;
         }
+    });
+    &buf[..n]
+}
+
+/// [`peer_loads`] one record at a time, with no buffer: `f` sees every
+/// balance-eligible CPU's load in CPU order.
+pub fn for_each_peer_load(mut f: impl FnMut(policy::CpuLoad)) {
+    for c in 0..narf_lib::smp::cpu_id_bound() {
         if c != 0 && !narf_lib::smp::is_online(c as u32) {
             continue;
         }
@@ -2928,15 +2939,13 @@ pub fn peer_loads(buf: &mut [policy::CpuLoad]) -> &[policy::CpuLoad] {
                 .unwrap_or(0),
             None => u16::MAX,
         };
-        buf[n] = policy::CpuLoad {
+        f(policy::CpuLoad {
             cpu: CpuId(c as u32),
             nr_queued: nr,
             idle: CPU_HALTED[c].load(Ordering::SeqCst),
             vfloor: vfloor(c),
-        };
-        n += 1;
+        });
     }
-    &buf[..n]
 }
 
 /// Request that the task named by `handle` migrate off the current CPU to `to` —
@@ -3954,7 +3963,7 @@ pub(crate) fn kick_idle_balance_from_tick() {
         return;
     }
     let candidates = idle_pull_mask(cpu) & narf_lib::smp::online_bitmap();
-    if candidates == 0 {
+    if candidates.is_empty() {
         return;
     }
     let ready = |target: usize| {
@@ -3986,7 +3995,7 @@ fn idle_balance_work_held(cpu: usize) -> bool {
 
 /// CPUs other than `cpu` that may run work `cpu` holds: its staged wakes
 /// ([`staged_pull_mask`]) and its ready queue ([`ready_pull_mask`]).
-fn idle_pull_mask(cpu: usize) -> u64 {
+fn idle_pull_mask(cpu: usize) -> CpuMask {
     staged_pull_mask(cpu) | ready_pull_mask(cpu)
 }
 
@@ -3996,19 +4005,19 @@ fn idle_pull_mask(cpu: usize) -> u64 {
 /// tick on `cpu` itself the lock cannot be held by what it interrupted (it
 /// masks interrupts), and a holder elsewhere just contributes nothing this
 /// tick.
-fn ready_pull_mask(cpu: usize) -> u64 {
+fn ready_pull_mask(cpu: usize) -> CpuMask {
     let user_smp = user_task_smp_enabled();
-    let mut mask = 0u64;
+    let mut mask = CpuMask::EMPTY;
     if let Some(ready) = READY.get(cpu).and_then(|ready| ready.try_lock()) {
         if let Some(queue) = ready.as_ref() {
             for slot in queue.iter().take(STAGED_STEAL_SCAN) {
                 if slot.awake.executor_runnable() && (user_smp || slot.addr_space.is_none()) {
-                    mask |= slot.spec.affinity.allowed.bits();
+                    mask |= slot.spec.affinity.allowed.mask();
                 }
             }
         }
     }
-    mask & !(1u64 << cpu)
+    mask.without(cpu)
 }
 
 /// Advance the kick's back-off for one more stalled tick that found `staged`
@@ -4046,12 +4055,12 @@ fn staged_kick_backoff(state: u64, staged: u32) -> (u64, bool) {
 /// filtered here; the thief judges those, and the back-off absorbs a kick
 /// that finds nothing to take. Under the gate this only reads: the token, the
 /// parked slot it names, and that slot's flags and mask.
-fn staged_pull_mask(cpu: usize) -> u64 {
+fn staged_pull_mask(cpu: usize) -> CpuMask {
     let user_smp = user_task_smp_enabled();
-    let mut mask = 0u64;
+    let mut mask = CpuMask::EMPTY;
     let mut consider = |slot: &TaskSlot| {
         if slot.awake.executor_runnable() && (user_smp || slot.addr_space.is_none()) {
-            mask |= slot.spec.affinity.allowed.bits();
+            mask |= slot.spec.affinity.allowed.mask();
         }
     };
     if let Some(inbox) = WAKE_INBOX[cpu].try_lock() {
@@ -4077,7 +4086,7 @@ fn staged_pull_mask(cpu: usize) -> u64 {
             }
         }
     }
-    mask & !(1u64 << cpu)
+    mask.without(cpu)
 }
 
 /// Whether a tick that found wakes staged has seen this scheduling-pass count
@@ -4101,20 +4110,14 @@ fn staged_wakes_stalled(seen: &AtomicU64, passes: u64) -> bool {
 #[inline]
 fn idle_balance_kick_target(
     cpu: usize,
-    online: u64,
+    online: CpuMask,
     halted: impl Fn(usize) -> bool,
 ) -> Option<u32> {
-    const _: () = assert!(narf_lib::percpu::MAX_CPUS <= u64::BITS as usize);
-    let first = (cpu as u32 + 1) % u64::BITS;
-    let mut candidates = (online & !(1u64 << cpu)).rotate_right(first);
-    while candidates != 0 {
-        let target = (candidates.trailing_zeros() + first) % u64::BITS;
-        candidates &= candidates - 1;
-        if halted(target as usize) {
-            return Some(target);
-        }
-    }
-    None
+    online
+        .without(cpu)
+        .iter_wrap(cpu + 1)
+        .find(|&target| halted(target))
+        .map(|target| target as u32)
 }
 
 /// Linux `kick_process()`: if `task` is running on ANOTHER CPU right now,
@@ -4749,7 +4752,7 @@ fn unregister_task_affinity(id: TaskId) {
 
 /// Snapshot the online CPU set used by Linux affinity syscalls and cgroups.
 pub fn online_cpu_set() -> CpuSet {
-    CpuSet::from_bits(narf_lib::smp::online_bitmap())
+    CpuSet::from_mask(narf_lib::smp::online_bitmap())
 }
 
 /// Select a CPU for a newly forked task using a non-blocking snapshot of each
@@ -4792,20 +4795,16 @@ fn select_fork_cpu_inner(allowed: CpuSet, preferred: CpuId, prefer_current: bool
             .saturating_add(PARKED_WAKE_INBOX[cpu].len.load(Ordering::Acquire))
             .saturating_add(usize::from(cpu_running_task(CpuId(cpu as u32))))
     };
-    let eligible = allowed.intersection(online_cpu_set()).bits();
-    let mut candidates = eligible;
+    let eligible = allowed.intersection(online_cpu_set()).mask();
     let mut best: Option<(CpuId, usize)> = None;
     let mut preferred_load = None;
     let current = CpuId(narf_lib::percpu::current_cpu() as u32);
     let mut current_load = None;
-    let mut unloaded = 0u64;
-    while candidates != 0 {
-        let cpu = candidates.trailing_zeros() as usize;
-        candidates &= candidates - 1;
-
+    let mut unloaded = CpuMask::EMPTY;
+    for cpu in eligible.iter() {
         let load = load_of(cpu);
         if load == 0 {
-            unloaded |= 1u64 << cpu;
+            unloaded.set(cpu);
         }
         let candidate = CpuId(cpu as u32);
         if candidate == preferred {
@@ -4827,27 +4826,24 @@ fn select_fork_cpu_inner(allowed: CpuSet, preferred: CpuId, prefer_current: bool
     // rotating preference breaks the tie only when it names a CPU on a fully
     // idle core; otherwise the lowest-numbered fully idle core wins below.
     let topology = topology::current();
-    if unloaded != 0 && topology.smt_active() {
+    if !unloaded.is_empty() && topology.smt_active() {
         let loaded = |cpu: usize| {
-            if eligible & (1u64 << cpu) != 0 {
-                unloaded & (1u64 << cpu) == 0
+            if eligible.contains(cpu) {
+                !unloaded.contains(cpu)
             } else {
                 cpu_schedulable(cpu) && load_of(cpu) != 0
             }
         };
-        let mut idle_cores = 0u64;
-        let mut pending = unloaded;
-        while pending != 0 {
-            let cpu = pending.trailing_zeros() as usize;
-            pending &= pending - 1;
+        let mut idle_cores = CpuMask::EMPTY;
+        for cpu in unloaded.iter() {
             if !topology.shares_loaded_core(cpu, &loaded) {
-                idle_cores |= 1u64 << cpu;
+                idle_cores.set(cpu);
             }
         }
-        if idle_cores != 0 {
-            let on_idle_core = |cpu: CpuId| cpu.0 < u64::BITS && idle_cores & (1u64 << cpu.0) != 0;
+        if let Some(first_idle_core) = idle_cores.first() {
+            let on_idle_core = |cpu: CpuId| idle_cores.contains(cpu.0 as usize);
             if !on_idle_core(best_cpu) {
-                best_cpu = CpuId(idle_cores.trailing_zeros());
+                best_cpu = CpuId(first_idle_core as u32);
             }
             if !on_idle_core(preferred) {
                 preferred_load = None;
@@ -5295,40 +5291,27 @@ pub(crate) fn drain_cpu_queue(cpu: CpuId) -> bool {
 static NEXT_KERNEL_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// Mask of online CPUs within `allowed` whose policy state accepts queued work.
-fn schedulable_cpu_bits(allowed: CpuSet) -> u64 {
-    let mut online = allowed.intersection(online_cpu_set()).bits();
-    let mut schedulable = 0u64;
-    while online != 0 {
-        let cpu = online.trailing_zeros() as usize;
-        online &= online - 1;
-        if cpu < narf_lib::percpu::MAX_CPUS
-            && matches!(
+fn schedulable_cpu_bits(allowed: CpuSet) -> CpuMask {
+    allowed
+        .intersection(online_cpu_set())
+        .mask()
+        .iter()
+        .filter(|&cpu| {
+            matches!(
                 policy::cpu_state(CpuId(cpu as u32)),
                 policy::CpuState::Active | policy::CpuState::Idle
             )
-        {
-            schedulable |= 1u64 << cpu;
-        }
-    }
-    schedulable
+        })
+        .collect()
 }
 
-/// Pick the `ordinal`-th set CPU bit (wrapping) in a non-zero CPU bitmask.
-fn nth_set_cpu(mut mask: u64, ordinal: usize) -> Option<CpuId> {
-    let count = mask.count_ones() as usize;
+/// Pick the `ordinal`-th set CPU (wrapping) in a non-empty CPU set.
+fn nth_set_cpu(mask: &CpuMask, ordinal: usize) -> Option<CpuId> {
+    let count = mask.count();
     if count == 0 {
         return None;
     }
-    let mut target = ordinal % count;
-    while mask != 0 {
-        let cpu = mask.trailing_zeros();
-        if target == 0 {
-            return Some(CpuId(cpu));
-        }
-        target -= 1;
-        mask &= mask - 1;
-    }
-    None
+    mask.nth(ordinal % count).map(|cpu| CpuId(cpu as u32))
 }
 
 /// Pick the CPU index a task with `spec` should land on. Honours
@@ -5350,10 +5333,10 @@ fn target_cpu(spec: &TaskSpec) -> usize {
         && narf_lib::smp::online_count() > 1
     {
         let schedulable = schedulable_cpu_bits(spec.affinity.allowed);
-        if schedulable.count_ones() > 1 {
+        if schedulable.count() > 1 {
             let seq = NEXT_KERNEL_CPU.fetch_add(1, Ordering::Relaxed) as usize;
-            if let Some(preferred) = nth_set_cpu(schedulable, seq) {
-                if let Some(chosen) = select_fork_cpu(CpuSet::from_bits(schedulable), preferred) {
+            if let Some(preferred) = nth_set_cpu(&schedulable, seq) {
+                if let Some(chosen) = select_fork_cpu(CpuSet::from_mask(schedulable), preferred) {
                     return chosen.0 as usize;
                 }
             }
@@ -5382,19 +5365,23 @@ static RX_FORWARDER_CORES: AtomicU32 = AtomicU32::new(0);
 /// Include the BSP in that degenerate case so consecutive user-task spawns
 /// alternate across both allowed CPUs. Larger topologies retain the AP-only
 /// pipeline that keeps ordinary user work away from BSP housekeeping.
-fn user_affinity_from_aps(mut aps: [u32; 64], mut n: usize, sequence: u32) -> Affinity {
+fn user_affinity_from_aps(aps: &CpuMask, sequence: u32) -> Affinity {
+    let boot = crate::affinity::CpuId::BOOT.0 as usize;
+    // A sole AP shares initial placement with the BSP (see `user_ap_affinity`).
+    let candidates = if aps.count() == 1 && !aps.contains(boot) {
+        aps.with(boot)
+    } else {
+        *aps
+    };
+    let n = candidates.count();
     if n == 0 {
         return Affinity::any();
     }
-    if n == 1 && aps[0] != crate::affinity::CpuId::BOOT.0 {
-        aps[1] = aps[0];
-        aps[0] = crate::affinity::CpuId::BOOT.0;
-        n = 2;
-    }
-    let idx = (sequence as usize) % n;
     Affinity {
         allowed: crate::affinity::CpuSet::ALL,
-        preferred: Some(crate::affinity::CpuId(aps[idx])),
+        preferred: candidates
+            .nth(sequence as usize % n)
+            .map(|cpu| crate::affinity::CpuId(cpu as u32)),
     }
 }
 
@@ -5424,8 +5411,7 @@ pub fn reserve_rx_forwarder_cores(n: u32) {
 ///
 /// Falls back to `Affinity::any()` if — against the
 /// `user_task_smp_enabled()` precondition — no AP is online, so a task
-/// is never left unrunnable. CPUs ≥ 64 aren't scanned (the round-robin
-/// list is a fixed 64-wide buffer); NARF tops out well below that.
+/// is never left unrunnable.
 fn user_ap_affinity() -> Affinity {
     // SOFT bias, not a hard pin: `allowed` stays ALL so a user task can
     // still fall back to the BSP under load. `preferred` steers initial
@@ -5435,29 +5421,17 @@ fn user_ap_affinity() -> Affinity {
     // net-smoke's netserve never reached `listen`) while the BSP sat
     // kernel-idle. Larger systems keep the forwarder(BSP)↔app(AP) pipeline
     // for hot servers without that degenerate-topology starvation.
-    let cap = narf_lib::percpu::MAX_CPUS.min(64) as u32;
     // Skip CPUs reserved for RX forwarders so workers land on disjoint
     // cores (start at least at 1 — the BSP is never a worker target).
-    let base = RX_FORWARDER_CORES.load(Ordering::Relaxed).max(1);
-    let mut aps = [0u32; 64];
-    let mut n = 0usize;
-    for cpu in base..cap {
-        if narf_lib::smp::is_online(cpu) {
-            aps[n] = cpu;
-            n += 1;
-        }
-    }
+    let base = RX_FORWARDER_CORES.load(Ordering::Relaxed).max(1) as usize;
+    let online = narf_lib::smp::online_bitmap();
+    let mut aps = online.and_not(&CpuMask::first_n(base));
     // If the reservation left no worker cores (too few vCPUs), fall back
     // to every AP so workers are never starved of a runnable CPU.
-    if n == 0 {
-        for cpu in 1..cap {
-            if narf_lib::smp::is_online(cpu) {
-                aps[n] = cpu;
-                n += 1;
-            }
-        }
+    if aps.is_empty() {
+        aps = online.without(0);
     }
-    user_affinity_from_aps(aps, n, NEXT_USER_AP.fetch_add(1, Ordering::Relaxed))
+    user_affinity_from_aps(&aps, NEXT_USER_AP.fetch_add(1, Ordering::Relaxed))
 }
 
 /// ── Cross-core wake list (Linux `ttwu_queue_wakelist` analogue) ──
@@ -5552,8 +5526,9 @@ impl ParkedWakeHead {
     /// still on that list.
     #[inline]
     fn stamp(&self, cpu: usize) -> u64 {
-        const _: () = assert!(narf_lib::percpu::MAX_CPUS <= 256);
-        ((self.generation.load(Ordering::Relaxed) + 1) << 8) | cpu as u64
+        // The low bits hold any CPU id; the generation sits above them.
+        const CPU_BITS: u32 = usize::BITS - (narf_lib::percpu::MAX_CPUS - 1).leading_zeros();
+        ((self.generation.load(Ordering::Relaxed) + 1) << CPU_BITS) | cpu as u64
     }
 }
 /// Return the CPU notified for this publication. Placement must still notify a
@@ -5637,8 +5612,8 @@ fn masked_wake_pulled(cpu: usize, cell: &WakeCell) -> bool {
     {
         return false;
     }
-    let allowed = task_affinity(TaskId(cell.task)).map_or(u64::MAX, |set| set.bits());
-    if !kick_idle_puller(cpu, allowed & !(1u64 << cpu)) {
+    let allowed = task_affinity(TaskId(cell.task)).map_or(CpuMask::FULL, |set| set.mask());
+    if !kick_idle_puller(cpu, allowed.without(cpu)) {
         return false;
     }
     WAKE_PENDING[cpu].store(true, Ordering::SeqCst);
@@ -6167,7 +6142,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         policy::cpu_state(CpuId(cpu as u32)),
         policy::CpuState::Active | policy::CpuState::Idle
     );
-    let allowed = slot.spec.affinity.allowed.bits();
+    let allowed = slot.spec.affinity.allowed.mask();
     let pullable = user_task_smp_enabled() || slot.addr_space.is_none();
     if cpu != me && cpu < narf_lib::percpu::MAX_CPUS && target_drains {
         // A target that is awake but not rescheduling drains its inbox only
@@ -6180,7 +6155,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         wake_list_push(cpu, slot, reason);
         if pullable
             && cpu_not_rescheduling(cpu, narf_time::now_cycles())
-            && kick_idle_puller(cpu, allowed & !(1u64 << cpu))
+            && kick_idle_puller(cpu, allowed.without(cpu))
         {
             resched_remote(cpu as u32);
             return;
@@ -6221,7 +6196,7 @@ fn enqueue_on(cpu: usize, mut slot: TaskSlot, mut reason: policy::TaskEnqueueRea
         && pullable
         && victim_has_stealable_surplus(cpu_running_task(CpuId(cpu as u32)), qlen)
     {
-        let _ = kick_idle_puller(cpu, allowed & !(1u64 << cpu));
+        let _ = kick_idle_puller(cpu, allowed.without(cpu));
     }
 }
 
@@ -8125,7 +8100,7 @@ fn note_idle_core(cpu: usize) {
 /// higher-numbered one ([`idle_balance_kick_target`]).
 fn idle_puller_target(
     victim: usize,
-    candidates: u64,
+    candidates: CpuMask,
     ready: impl Fn(usize) -> bool,
 ) -> Option<u32> {
     let topology = topology::current();
@@ -8143,7 +8118,7 @@ fn idle_puller_target(
 /// task (Linux `nohz_balancer_kick` → `kick_ilb`, issued here by the enqueuer
 /// because the victim's own tick may never come). Returns whether a CPU was
 /// kicked.
-fn kick_idle_puller(victim: usize, allowed: u64) -> bool {
+fn kick_idle_puller(victim: usize, allowed: CpuMask) -> bool {
     if !STEAL_ENABLED.load(Ordering::Acquire) || victim >= narf_lib::percpu::MAX_CPUS {
         return false;
     }
@@ -9860,7 +9835,7 @@ pub fn runnable_task_count() -> usize {
 /// `(awake_flag, home_cpu, queue_len, affinity_bits, queued_cpu, allowed)`.
 /// This is sampled only when the stall watchdog reports a stranded waiter;
 /// collecting it requires no counters on the normal scheduling path.
-pub fn dbg_slot_state(task_id: u64) -> Option<(bool, u32, usize, u64, u32, bool)> {
+pub fn dbg_slot_state(task_id: u64) -> Option<(bool, u32, usize, CpuMask, u32, bool)> {
     for (cpu, ready) in READY.iter().enumerate() {
         if cpu != 0 && !narf_lib::smp::is_online(cpu as u32) {
             continue;
@@ -9884,7 +9859,7 @@ pub fn dbg_slot_state(task_id: u64) -> Option<(bool, u32, usize, u64, u32, bool)
                 slot.awake.executor_runnable(),
                 home,
                 d.len(),
-                allowed.bits(),
+                allowed.mask(),
                 cpu as u32,
                 allowed.contains(CpuId(cpu as u32)),
             ));
@@ -9906,7 +9881,7 @@ pub fn dbg_slot_state(task_id: u64) -> Option<(bool, u32, usize, u64, u32, bool)
                 slot.awake.executor_runnable(),
                 home,
                 slots.len(),
-                allowed.bits(),
+                allowed.mask(),
                 cpu as u32,
                 allowed.contains(CpuId(cpu as u32)),
             ));
@@ -9928,7 +9903,7 @@ pub fn dbg_slot_state(task_id: u64) -> Option<(bool, u32, usize, u64, u32, bool)
 /// become the stall. `try_lock`, for the same reason [`dbg_slot_state`] uses
 /// it — blocking on the queue lock held by the CPU under investigation would
 /// deadlock the reporter.
-pub fn dbg_ready_slots(cpu: usize) -> alloc::vec::Vec<(u64, bool, u32, u64, bool)> {
+pub fn dbg_ready_slots(cpu: usize) -> alloc::vec::Vec<(u64, bool, u32, CpuMask, bool)> {
     let mut out = alloc::vec::Vec::new();
     if cpu >= narf_lib::percpu::MAX_CPUS {
         return out;
@@ -9943,7 +9918,7 @@ pub fn dbg_ready_slots(cpu: usize) -> alloc::vec::Vec<(u64, bool, u32, u64, bool
             slot.id.raw(),
             slot.awake.executor_runnable(),
             slot.awake.cpu.load(Ordering::Relaxed),
-            allowed.bits(),
+            allowed.mask(),
             allowed.contains(CpuId(cpu as u32)),
         ));
     }
@@ -10049,7 +10024,7 @@ pub struct OldestRunnable {
     /// Where it was spawned.
     pub site: &'static core::panic::Location<'static>,
     /// Its affinity mask, and whether that mask includes this CPU.
-    pub affinity: u64,
+    pub affinity: CpuMask,
     pub allowed: bool,
 }
 
@@ -10108,7 +10083,7 @@ pub fn dbg_oldest_runnable(cpu: usize) -> Option<OldestRunnable> {
             hold,
             origin: slot.origin,
             site: slot.site,
-            affinity: allowed.bits(),
+            affinity: allowed.mask(),
             allowed: allowed.contains(CpuId(cpu as u32)),
         });
     };
@@ -10216,7 +10191,7 @@ fn try_steal_one(cpu: usize) -> bool {
         None => return false,
     };
 
-    let online = narf_lib::smp::online_bitmap() & !(1u64 << cpu);
+    let online = narf_lib::smp::online_bitmap().without(cpu);
     // A CPU an idle-balance kick woke balances on the busy CPU's behalf
     // (Linux `nohz_idle_balance`, `CPU_IDLE`); any other idle steal is
     // newly-idle balancing.
@@ -10268,7 +10243,7 @@ fn kick_idle_balance(target: u32) {
 fn try_steal_among(
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
-    online: u64,
+    online: CpuMask,
     still_online: impl Fn(u32) -> bool,
 ) -> bool {
     steal_pass(cpu, strategy, online, still_online, IdleBalance::NewlyIdle)
@@ -10280,7 +10255,7 @@ fn try_steal_among(
 fn steal_pass(
     cpu: usize,
     strategy: &dyn crate::steal::StealStrategy,
-    online: u64,
+    online: CpuMask,
     still_online: impl Fn(u32) -> bool,
     kind: IdleBalance,
 ) -> bool {

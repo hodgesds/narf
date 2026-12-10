@@ -170,8 +170,8 @@ impl<const N: usize> Bitmap<N> {
 }
 ```
 
-Used by `scheduler/` `CpuSet`, `capabilities/` cap-slot allocation,
-`interrupts/` IRQ allocation, `bus/` BAR management.
+Used by `capabilities/` cap-slot allocation, `interrupts/` IRQ allocation,
+`bus/` BAR management. CPU sets use [`CpuMask`](#315-cpu-masks-and-cpu-ids).
 
 ### 3.4 Assertion / diagnostic macros
 
@@ -229,6 +229,7 @@ pub struct PerCpuCounterSnapshot<const N: usize>;
 
 impl<const N: usize> PerCpuCounterBank<N> {
     pub const fn new() -> Self;
+    pub fn new_boxed() -> Box<Self>;   // zeroed on the heap, never on a stack
     pub fn increment(&self, counter: usize);
     pub fn add(&self, counter: usize, value: u64);
     pub fn snapshot(&self) -> PerCpuCounterSnapshot<N>;
@@ -247,7 +248,9 @@ impl<const N: usize> PerCpuCounterSnapshot<N> {
 records an event only writes its own cache-line-padded counter array with a
 relaxed load/store, avoiding locked RMW and cross-CPU cache-line bouncing.
 Snapshots are intentionally eventually consistent; callers measure an interval
-by taking two snapshots and applying wrapping `delta_since`.
+by taking two snapshots and applying wrapping `delta_since`. A bank is a cache
+line per CPU (64 KiB at `MAX_CPUS` = 1024), so a bank owned by an object rather
+than a static comes from `new_boxed`.
 
 ### 3.7 Durable readiness
 
@@ -531,6 +534,51 @@ pub fn crc32_be(crc: u32, data: &[u8]) -> u32;   // lib/crc32.c crc32_be
 Polynomial 0x04C11DB7, MSB first, no reflection and no final inversion;
 the caller seeds it (`!0` for CRC-32/MPEG-2). Table driven (one 1 KiB
 `const` table).
+
+### 3.15 CPU masks and CPU ids
+
+Linux `NR_CPUS` / `struct cpumask` / `nr_cpu_ids` (include/linux/cpumask.h).
+
+```rust
+pub const MAX_CPUS: usize = 1024;            // percpu: every per-CPU array, every mask
+pub const CPU_MASK_WORDS: usize;              // MAX_CPUS / 64
+pub struct CpuMask { /* [u64; CPU_MASK_WORDS] */ }   // Copy, Eq, Default
+impl CpuMask {
+    pub const EMPTY: Self;  pub const FULL: Self;
+    pub const fn first_n(n: usize) -> Self;   // CPUs 0..n, clamped
+    pub const fn single(cpu: usize) -> Self;  // empty when cpu >= MAX_CPUS
+    pub const fn from_u64(low: u64) -> Self;  pub const fn low_u64(&self) -> u64;
+    pub const fn contains(&self, cpu: usize) -> bool;  // false at or past MAX_CPUS
+    pub fn set(&mut self, cpu: usize);  pub fn clear(&mut self, cpu: usize);
+    pub fn count(&self) -> usize;  pub fn first(&self) -> Option<usize>;
+    pub fn next_wrap(&self, after: usize) -> Option<usize>;
+    pub fn iter(&self) -> CpuMaskIter;  pub fn iter_wrap(&self, start: usize) -> _;
+    pub fn and_not(self, other: &Self) -> Self;  pub fn below(self, n: usize) -> Self;
+    pub fn from_le_bytes(bytes: &[u8]) -> (Self, bool);   // user cpu_set_t; bool = bits past MAX_CPUS
+    pub fn write_le_bytes(&self, out: &mut [u8]) -> usize;
+    pub fn list(&self) -> CpuList<'_>;                 // "0-3,8" (cpulist)
+    pub fn hex(&self, nr_bits: usize) -> CpuMaskHex<'_>; // %*pb; 0 bits print nothing
+    pub fn parse_list(s: &str, nr_bits: usize) -> Result<Self, CpuMaskParseError>;
+    pub fn parse_hex(s: &str, nr_bits: usize) -> Result<Self, CpuMaskParseError>;
+}   // also &, |, ^, !, FromIterator<usize>
+pub struct AtomicCpuMask;    // per-word atomics: set/clear/assign/contains/load/store/
+                             // fetch_or/fetch_and_not/take/count/contains_all/intersects
+pub struct PendingCpus;      // post(cpu) -> was-empty; take() drains (IPI fan-out)
+
+// smp
+pub fn cpu_count() -> u32;            // CPUs the firmware reported
+pub fn cpu_id_bound() -> usize;       // nr_cpu_ids: one past the highest id reported or ever online
+pub fn reserve_cpu_id(logical_id: u32); // raise cpu_id_bound for an id a test fakes online
+pub fn cpumask_size() -> usize;       // bytes of a user cpu_set_t covering cpu_id_bound
+pub fn online_bitmap() -> CpuMask;
+```
+
+A mask is `MAX_CPUS / 8` bytes (128 at 1024); `AtomicCpuMask` updates
+each 64-bit word atomically, so a reader sees no torn word but may see a
+mix of words from two writers' updates, as with Linux's cpumask bitops.
+Scans over per-CPU state stop at `cpu_id_bound()`, not `MAX_CPUS`.
+Per-CPU state that is large per CPU is allocated at boot or on first use
+for `cpu_id_bound()` CPUs rather than declared as a `[T; MAX_CPUS]` static.
 
 ## 4. Invariants & safety properties
 

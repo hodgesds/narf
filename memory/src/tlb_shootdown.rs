@@ -80,6 +80,7 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::percpu::MAX_CPUS;
 
 // ── Request shape ────────────────────────────────────────────────
@@ -265,20 +266,18 @@ pub fn active_as_bitmap(cpu: u32) -> u64 {
 /// An idle CPU can still have a user root loaded (lazy TLB); it then keeps
 /// reading as running that root, so an invalidation that frees page-table
 /// pages interrupts it instead (`freed_tables_targets`).
-static IDLE_MASK: AtomicU64 = AtomicU64::new(0);
+static IDLE_MASK: AtomicCpuMask = AtomicCpuMask::new();
 
 /// CPUs that elided an IPI while idle and therefore owe a complete local
 /// non-global flush before loading another task address-space context.
-static DEFERRED_FULL_FLUSH: AtomicU64 = AtomicU64::new(0);
+static DEFERRED_FULL_FLUSH: AtomicCpuMask = AtomicCpuMask::new();
 
 /// Scheduler hook: announce `cpu` has parked (idle thread / `hlt`).
 /// Calls from `shootdown` to a CPU in this mask will be elided --
 /// the next dispatch on that CPU performs a full INVPCID anyway,
 /// so the cross-IPI is redundant.
 pub fn mark_idle(cpu: u32) {
-    if (cpu as usize) < MAX_CPUS {
-        IDLE_MASK.fetch_or(1u64 << cpu, Ordering::SeqCst);
-    }
+    IDLE_MASK.set(cpu as usize, Ordering::SeqCst);
 }
 
 /// Scheduler hook: announce `cpu` has woken from idle. Must be
@@ -296,22 +295,23 @@ pub fn mark_busy(cpu: u32) {
 /// Clear one CPU's idle publication and atomically claim any deferred debt.
 /// Keeping the ordering in a state-parameterized helper lets kernel tests
 /// exercise the race protocol without rewriting live scheduler state.
-fn take_deferred_on_busy(cpu: u32, idle: &AtomicU64, deferred: &AtomicU64) -> bool {
-    let bit = 1u64 << cpu;
+fn take_deferred_on_busy(cpu: u32, idle: &AtomicCpuMask, deferred: &AtomicCpuMask) -> bool {
     // Clear IDLE before claiming the deferred bit. The sender publishes a
     // deferred bit and then rechecks IDLE; therefore a race is covered by
-    // either this local flush or a normal IPI rendezvous.
-    idle.fetch_and(!bit, Ordering::SeqCst);
-    deferred.fetch_and(!bit, Ordering::SeqCst) & bit != 0
+    // either this local flush or a normal IPI rendezvous. Both bits of one
+    // CPU live in one word of their masks, so each step is still a single
+    // SeqCst RMW on that CPU's bit, as it was on a `u64` mask.
+    idle.clear(cpu as usize, Ordering::SeqCst);
+    deferred.clear(cpu as usize, Ordering::SeqCst)
 }
 
 /// Snapshot of the idle-mask.
-pub fn idle_mask() -> u64 {
+pub fn idle_mask() -> CpuMask {
     IDLE_MASK.load(Ordering::Acquire)
 }
 
 /// CPUs that owe a local flush before their next task dispatch.
-pub fn deferred_flush_mask() -> u64 {
+pub fn deferred_flush_mask() -> CpuMask {
     DEFERRED_FULL_FLUSH.load(Ordering::Acquire)
 }
 
@@ -431,9 +431,9 @@ fn tag0_roots_tracked() -> bool {
 /// A snapshot for diagnostics and tests: senders go through `shootdown*`,
 /// whose handshakes close the races against a concurrent load.
 #[cfg(target_arch = "x86_64")]
-pub fn root_holder_mask(root: u64) -> u64 {
+pub fn root_holder_mask(root: u64) -> CpuMask {
     running_root_mask(
-        narf_lib::smp::online_bitmap(),
+        &narf_lib::smp::online_bitmap(),
         root,
         &CURRENT_ROOT,
         &LOADING_ROOT,
@@ -442,16 +442,13 @@ pub fn root_holder_mask(root: u64) -> u64 {
 
 /// CPUs among `candidates` whose live or announced CR3 root is `root`.
 fn running_root_mask(
-    candidates: u64,
+    candidates: &CpuMask,
     root: u64,
     current: &[AtomicU64],
     loading: &[AtomicU64],
-) -> u64 {
-    let mut out = 0u64;
-    let mut scan = candidates;
-    while scan != 0 {
-        let cpu = scan.trailing_zeros() as usize;
-        scan &= scan - 1;
+) -> CpuMask {
+    let mut out = CpuMask::EMPTY;
+    for cpu in candidates.iter() {
         let running = match (current.get(cpu), loading.get(cpu)) {
             (Some(c), Some(l)) => {
                 // LOADING first: a loader stores CURRENT before clearing LOADING,
@@ -462,7 +459,7 @@ fn running_root_mask(
             _ => true,
         };
         if running {
-            out |= 1u64 << cpu;
+            out.set(cpu);
         }
     }
     out
@@ -483,30 +480,27 @@ fn claim_stale_on_load(bit: u64, current: &AtomicU64, stale: &AtomicU64) -> bool
 /// Sender half: split resident `candidates` into CPUs to interrupt now and
 /// CPUs that now owe a flush on their next load of `bit`'s bucket.
 fn split_current_targets(
-    candidates: u64,
+    candidates: &CpuMask,
     bit: u64,
     current: &[AtomicU64],
     stale: &[AtomicU64],
-) -> (u64, u64) {
-    let mut ipi = 0u64;
-    let mut deferred = 0u64;
-    let mut scan = candidates;
-    while scan != 0 {
-        let cpu = scan.trailing_zeros() as usize;
-        scan &= scan - 1;
+) -> (CpuMask, CpuMask) {
+    let mut ipi = CpuMask::EMPTY;
+    let mut deferred = CpuMask::EMPTY;
+    for cpu in candidates.iter() {
         if cpu >= current.len() || cpu >= stale.len() {
-            ipi |= 1u64 << cpu;
+            ipi.set(cpu);
             continue;
         }
         if current[cpu].load(Ordering::SeqCst) & bit != 0 {
-            ipi |= 1u64 << cpu;
+            ipi.set(cpu);
             continue;
         }
         stale[cpu].fetch_or(bit, Ordering::SeqCst);
         if current[cpu].load(Ordering::SeqCst) & bit != 0 {
-            ipi |= 1u64 << cpu;
+            ipi.set(cpu);
         } else {
-            deferred |= 1u64 << cpu;
+            deferred.set(cpu);
         }
     }
     (ipi, deferred)
@@ -522,19 +516,16 @@ fn split_current_targets(
 /// neither. Linux: `should_flush_tlb` plus the `tlb_gen` catch-up in
 /// `switch_mm_irqs_off`.
 fn split_running_root_targets(
-    candidates: u64,
+    candidates: &CpuMask,
     bit: u64,
     root: u64,
     current: &[AtomicU64],
     loading: &[AtomicU64],
     stale: &[AtomicU64],
-) -> (u64, u64) {
-    let mut ipi = 0u64;
-    let mut deferred = 0u64;
-    let mut scan = candidates;
-    while scan != 0 {
-        let cpu = scan.trailing_zeros() as usize;
-        scan &= scan - 1;
+) -> (CpuMask, CpuMask) {
+    let mut ipi = CpuMask::EMPTY;
+    let mut deferred = CpuMask::EMPTY;
+    for cpu in candidates.iter() {
         let running = |cpu: usize| match (current.get(cpu), loading.get(cpu)) {
             (Some(c), Some(l)) => {
                 // LOADING before CURRENT: `finish_context_load` stores CURRENT
@@ -545,33 +536,34 @@ fn split_running_root_targets(
             _ => true,
         };
         if cpu >= stale.len() || running(cpu) {
-            ipi |= 1u64 << cpu;
+            ipi.set(cpu);
             continue;
         }
         stale[cpu].fetch_or(bit, Ordering::SeqCst);
         if running(cpu) {
-            ipi |= 1u64 << cpu;
+            ipi.set(cpu);
         } else {
-            deferred |= 1u64 << cpu;
+            deferred.set(cpu);
         }
     }
     (ipi, deferred)
 }
 
-fn residency_target_mask(req: ShootdownRequest) -> u64 {
-    let online = narf_lib::smp::online_bitmap();
+fn residency_target_mask(req: ShootdownRequest) -> CpuMask {
     let self_cpu = narf_lib::percpu::current_cpu();
-    let self_bit = 1u64 << (self_cpu & 63);
-    let mut targets = online & !self_bit;
+    let mut targets = narf_lib::smp::online_bitmap().without(self_cpu);
 
     if let Some(tag) = req.tag {
         let bucket_bit = 1u64 << pcid_bucket(tag);
         let tracked = TRACKED_BUCKETS.load(Ordering::Acquire);
         if tracked & bucket_bit != 0 {
-            let mut residency = 0u64;
-            for (cpu, slot) in ACTIVE_AS.iter().enumerate().take(MAX_CPUS) {
-                if slot.load(Ordering::Acquire) & bucket_bit != 0 {
-                    residency |= 1u64 << (cpu & 63);
+            // Only the candidates' residency matters (the filter intersects
+            // with them), so read just their cells rather than all
+            // `MAX_CPUS` of them.
+            let mut residency = CpuMask::EMPTY;
+            for cpu in targets.iter() {
+                if ACTIVE_AS[cpu].load(Ordering::Acquire) & bucket_bit != 0 {
+                    residency.set(cpu);
                 }
             }
             targets = filter_residency_targets(req, targets, tracked, residency);
@@ -585,10 +577,10 @@ fn residency_target_mask(req: ShootdownRequest) -> u64 {
 /// by tests so they never need to clear live per-CPU residency publication.
 fn filter_residency_targets(
     req: ShootdownRequest,
-    candidates: u64,
+    candidates: CpuMask,
     tracked: u64,
-    residency: u64,
-) -> u64 {
+    residency: CpuMask,
+) -> CpuMask {
     match req.tag {
         Some(tag) if tracked & (1u64 << pcid_bucket(tag)) != 0 => candidates & residency,
         _ => candidates,
@@ -613,8 +605,8 @@ fn filter_residency_targets(
 /// Returns the bitmap of CPU IDs that appear immediately IPI-eligible. This
 /// is a diagnostic snapshot only: callers must use `shootdown*`, whose idle
 /// debt handshake closes races between this observation and dispatch.
-pub fn shootdown_target_mask(req: ShootdownRequest) -> u64 {
-    residency_target_mask(req) & !IDLE_MASK.load(Ordering::Acquire)
+pub fn shootdown_target_mask(req: ShootdownRequest) -> CpuMask {
+    residency_target_mask(req).and_not(&IDLE_MASK.load(Ordering::Acquire))
 }
 
 // ── IPI fan-out hook ─────────────────────────────────────────────
@@ -631,7 +623,7 @@ pub fn shootdown_target_mask(req: ShootdownRequest) -> u64 {
 // is load-bearing: recomputing or broadcasting in the bridge would
 // defeat both the active-AS filter and idle-CPU elision.
 
-type IpiFanoutFn = fn(req: ShootdownRequest, targets: u64);
+type IpiFanoutFn = fn(req: ShootdownRequest, targets: &CpuMask);
 
 static IPI_FANOUT: AtomicUsize = AtomicUsize::new(0);
 
@@ -641,7 +633,7 @@ pub fn set_ipi_fanout(f: IpiFanoutFn) {
     IPI_FANOUT.store(f as usize, Ordering::Release);
 }
 
-fn ipi_fanout(req: ShootdownRequest, targets: u64) {
+fn ipi_fanout(req: ShootdownRequest, targets: &CpuMask) {
     let f = IPI_FANOUT.load(Ordering::Acquire);
     if f != 0 {
         // SAFETY: stored as `IpiFanoutFn as usize`; round-trip back
@@ -787,10 +779,8 @@ fn dispatch_remote(
     {
         // Accounting: BROADCAST_BUDGET is what an unfiltered fan-out
         // would have cost. FILTERED_TARGETS is what we actually IPI'd.
-        let online = narf_lib::smp::online_bitmap();
         let self_cpu = narf_lib::percpu::current_cpu();
-        let self_bit = 1u64 << (self_cpu & 63);
-        let budget = (online & !self_bit).count_ones() as u64;
+        let budget = narf_lib::smp::online_bitmap().without(self_cpu).count() as u64;
         local_stats()
             .broadcast_budget
             .fetch_add(budget, Ordering::Relaxed);
@@ -804,7 +794,7 @@ fn dispatch_remote(
         Some(tag) if tag != crate::asid_alloc::TAG_RESERVED && !deferrable_tag(tag)
     );
     let candidates = if domain_tag {
-        narf_lib::smp::online_bitmap() & !(1u64 << (narf_lib::percpu::current_cpu() & 63))
+        narf_lib::smp::online_bitmap().without(narf_lib::percpu::current_cpu())
     } else {
         residency_target_mask(residency)
     };
@@ -817,7 +807,7 @@ fn dispatch_remote(
         (Some(crate::asid_alloc::TAG_RESERVED), Some(root))
             if root != 0 && tag0_roots_tracked() =>
         {
-            running_root_mask(candidates, root, &CURRENT_ROOT, &LOADING_ROOT)
+            running_root_mask(&candidates, root, &CURRENT_ROOT, &LOADING_ROOT)
         }
         // The owner is known: interrupt exactly the CPUs running its root
         // (Linux `mm_cpumask` ∩ `loaded_mm`), defer the rest of its PCID's
@@ -825,31 +815,31 @@ fn dispatch_remote(
         // running an unrelated address space whose tag shares the bucket.
         (Some(tag), Some(root)) if root != 0 && deferrable_tag(tag) => {
             let (ipi, deferred) = split_running_root_targets(
-                candidates,
+                &candidates,
                 1u64 << pcid_bucket(tag),
                 root,
                 &CURRENT_ROOT,
                 &LOADING_ROOT,
                 &STALE_BUCKETS,
             );
-            if deferred != 0 {
+            if !deferred.is_empty() {
                 local_stats()
                     .stale_deferred
-                    .fetch_add(deferred.count_ones() as u64, Ordering::Relaxed);
+                    .fetch_add(deferred.count() as u64, Ordering::Relaxed);
             }
             ipi
         }
         (Some(tag), _) if deferrable_tag(tag) => {
             let (ipi, deferred) = split_current_targets(
-                candidates,
+                &candidates,
                 1u64 << pcid_bucket(tag),
                 &CURRENT_BUCKETS,
                 &STALE_BUCKETS,
             );
-            if deferred != 0 {
+            if !deferred.is_empty() {
                 local_stats()
                     .stale_deferred
-                    .fetch_add(deferred.count_ones() as u64, Ordering::Relaxed);
+                    .fetch_add(deferred.count() as u64, Ordering::Relaxed);
             }
             ipi
         }
@@ -862,18 +852,18 @@ fn dispatch_remote(
     let targets = match owner_root {
         _ if domain_tag => candidates,
         Some(root) if freed_tables && root != 0 => freed_tables_targets(
-            candidates,
+            &candidates,
             root,
             &CURRENT_ROOT,
             &LOADING_ROOT,
             &IDLE_MASK,
             &DEFERRED_FULL_FLUSH,
         ),
-        _ => defer_idle_targets(candidates, &IDLE_MASK, &DEFERRED_FULL_FLUSH),
+        _ => defer_idle_targets(&candidates, &IDLE_MASK, &DEFERRED_FULL_FLUSH),
     };
     #[cfg(not(target_arch = "x86_64"))]
     let targets = candidates;
-    if targets == 0 {
+    if targets.is_empty() {
         local_stats()
             .local_only_count
             .fetch_add(1, Ordering::Relaxed);
@@ -882,37 +872,45 @@ fn dispatch_remote(
     let stats = local_stats();
     stats
         .filtered_targets
-        .fetch_add(targets.count_ones() as u64, Ordering::Relaxed);
+        .fetch_add(targets.count() as u64, Ordering::Relaxed);
     stats.ipi_fanout_count.fetch_add(1, Ordering::Relaxed);
-    ipi_fanout(payload, targets);
+    ipi_fanout(payload, &targets);
 }
 
 /// Publish full-flush debt for currently idle candidates, then recheck the
 /// idle mask. A CPU racing busy either claims the debt or remains in the
 /// returned IPI mask.
 #[cfg(target_arch = "x86_64")]
-fn defer_idle_targets(candidates: u64, idle: &AtomicU64, deferred: &AtomicU64) -> u64 {
+fn defer_idle_targets(
+    candidates: &CpuMask,
+    idle: &AtomicCpuMask,
+    deferred: &AtomicCpuMask,
+) -> CpuMask {
+    // Per CPU this is still load IDLE → publish debt → reload IDLE, each a
+    // SeqCst access to the one word holding that CPU's bit, so the race
+    // argument against `take_deferred_on_busy` is unchanged by the split
+    // into words.
     let idle_snapshot = idle.load(Ordering::SeqCst);
-    let debt = candidates & idle_snapshot;
-    if debt != 0 {
-        deferred.fetch_or(debt, Ordering::SeqCst);
+    let debt = *candidates & idle_snapshot;
+    if !debt.is_empty() {
+        deferred.fetch_or(&debt, Ordering::SeqCst);
     }
-    candidates & !idle.load(Ordering::SeqCst)
+    candidates.and_not(&idle.load(Ordering::SeqCst))
 }
 
 /// Idle deferral when page tables are being freed: an idle candidate whose
 /// CR3 holds (or is about to hold) `root` is interrupted, the rest defer.
 #[cfg(target_arch = "x86_64")]
 fn freed_tables_targets(
-    candidates: u64,
+    candidates: &CpuMask,
     root: u64,
     current: &[AtomicU64],
     loading: &[AtomicU64],
-    idle: &AtomicU64,
-    deferred: &AtomicU64,
-) -> u64 {
-    let kept = candidates & running_root_mask(candidates, root, current, loading);
-    defer_idle_targets(candidates & !kept, idle, deferred) | kept
+    idle: &AtomicCpuMask,
+    deferred: &AtomicCpuMask,
+) -> CpuMask {
+    let kept = *candidates & running_root_mask(candidates, root, current, loading);
+    defer_idle_targets(&candidates.and_not(&kept), idle, deferred) | kept
 }
 
 #[inline]
@@ -1044,13 +1042,18 @@ fn apply_local(_req: ShootdownRequest) {}
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
+/// Test shorthand: CPUs 0..64 from a `u64` literal.
+fn m(bits: u64) -> CpuMask {
+    CpuMask::from_u64(bits)
+}
+
 fn smoke_tlb_shootdown_empty_bitmap_broadcasts() -> TestResult {
     // Model pre-scheduler boot without clearing the live kernel's publication
     // state. An untracked bucket must retain every candidate even when its
     // residency mask is empty.
     let req = ShootdownRequest::for_va(7, 0x1000);
-    let candidates = 0xA5A5_5A5A_F0F0_0F0Fu64;
-    if filter_residency_targets(req, candidates, 0, 0) != candidates {
+    let candidates = m(0xA5A5_5A5A_F0F0_0F0F).with(700).with(1023);
+    if filter_residency_targets(req, candidates, 0, CpuMask::EMPTY) != candidates {
         return TestResult::Fail("untracked empty bucket did not broadcast");
     }
     TestResult::Pass
@@ -1061,18 +1064,20 @@ kernel_test_in!(
 );
 
 fn smoke_tlb_shootdown_active_as_filter_skips_unaffected() -> TestResult {
-    const CPU_A: u32 = 62;
-    const CPU_B: u32 = 63;
-    let candidates = (1u64 << CPU_A) | (1u64 << CPU_B);
+    // CPU_B sits past the first mask word: residency filtering must hold
+    // for any CPU id, not just 0..64.
+    const CPU_A: usize = 62;
+    const CPU_B: usize = 900;
+    let candidates = CpuMask::single(CPU_A).with(CPU_B);
     let tracked = (1u64 << 5) | (1u64 << 7);
-    let residency = 1u64 << CPU_B;
+    let residency = CpuMask::single(CPU_B);
     let mask = filter_residency_targets(
         ShootdownRequest::for_va(5, 0x4000),
         candidates,
         tracked,
         residency,
     );
-    if mask & (1u64 << CPU_A) != 0 || mask & (1u64 << CPU_B) == 0 {
+    if mask.contains(CPU_A) || !mask.contains(CPU_B) {
         return TestResult::Fail("tracked bucket did not select exact resident peer");
     }
     TestResult::Pass
@@ -1084,34 +1089,48 @@ kernel_test_in!(
 
 #[cfg(target_arch = "x86_64")]
 fn smoke_tlb_shootdown_tracked_empty_and_idle_defer() -> TestResult {
-    const PEER_CPU: u32 = 63;
-    let peer = 1u64 << PEER_CPU;
+    const PEER_CPU: u32 = 700;
+    let peer = CpuMask::single(PEER_CPU as usize);
     // An unrelated tracked bucket must not disable bootstrap broadcast for a
     // bucket whose loads have never been published.
     let tracked = 1u64;
-    if filter_residency_targets(ShootdownRequest::for_va(7, 0x4000), peer, tracked, 0) & peer == 0 {
+    if !filter_residency_targets(
+        ShootdownRequest::for_va(7, 0x4000),
+        peer,
+        tracked,
+        CpuMask::EMPTY,
+    )
+    .intersects(&peer)
+    {
         return TestResult::Fail("unrelated tracking suppressed bootstrap broadcast");
     }
 
     // Once tag 0 is tracked, clearing its only resident makes an empty mask
     // authoritative rather than falling back to all peers.
-    if filter_residency_targets(ShootdownRequest::for_va(0, 0x4000), peer, tracked, 0) & peer != 0 {
+    if filter_residency_targets(
+        ShootdownRequest::for_va(0, 0x4000),
+        peer,
+        tracked,
+        CpuMask::EMPTY,
+    )
+    .intersects(&peer)
+    {
         return TestResult::Fail("tracked empty bucket fell back to broadcast");
     }
 
     // Exercise the sender/waker handshake on local atomics. Tests must not
     // forge a live CPU id then call mark_busy for it from the BSP: the flush
     // is CPU-local, so that old fixture proved the wrong processor flushed.
-    let idle = AtomicU64::new(peer);
-    let deferred = AtomicU64::new(0);
-    if defer_idle_targets(peer, &idle, &deferred) != 0
-        || deferred.load(Ordering::Acquire) & peer == 0
+    let idle = AtomicCpuMask::from_mask(peer);
+    let deferred = AtomicCpuMask::new();
+    if !defer_idle_targets(&peer, &idle, &deferred).is_empty()
+        || !deferred.contains(PEER_CPU as usize, Ordering::Acquire)
     {
         return TestResult::Fail("idle target did not acquire deferred flush debt");
     }
     if !take_deferred_on_busy(PEER_CPU, &idle, &deferred)
-        || idle.load(Ordering::Acquire) & peer != 0
-        || deferred.load(Ordering::Acquire) & peer != 0
+        || idle.contains(PEER_CPU as usize, Ordering::Acquire)
+        || deferred.contains(PEER_CPU as usize, Ordering::Acquire)
     {
         return TestResult::Fail("mark_busy did not discharge deferred flush debt");
     }
@@ -1191,13 +1210,13 @@ fn smoke_tlb_shootdown_idle_mask_round_trip() -> TestResult {
     // never be invoked for a made-up peer from this CPU. Evaluate both states
     // before returning so even a failed assertion leaves this CPU busy.
     let cpu = narf_lib::percpu::current_cpu() as u32;
-    let bit = 1u64 << cpu;
+    let c = cpu as usize;
     mark_busy(cpu);
-    let initially_busy = idle_mask() & bit == 0;
+    let initially_busy = !idle_mask().contains(c);
     mark_idle(cpu);
-    let became_idle = idle_mask() & bit != 0;
+    let became_idle = idle_mask().contains(c);
     mark_busy(cpu);
-    let became_busy = idle_mask() & bit == 0;
+    let became_busy = !idle_mask().contains(c);
     if !initially_busy {
         return TestResult::Fail("mark_busy did not establish the initial busy state");
     }
@@ -1259,8 +1278,8 @@ fn smoke_tlb_lazy_residency_defers_and_claims() -> TestResult {
     let stale = [AtomicU64::new(0), AtomicU64::new(0)];
 
     // CPU 0 runs the bucket: interrupt it. CPU 1 only cached it: defer.
-    let (ipi, deferred) = split_current_targets(0b11, bit, &current, &stale);
-    if ipi != 0b01 || deferred != 0b10 {
+    let (ipi, deferred) = split_current_targets(&m(0b11), bit, &current, &stale);
+    if ipi != m(0b01) || deferred != m(0b10) {
         return TestResult::Fail("running CPU not interrupted or resident CPU not deferred");
     }
     if stale[0].load(Ordering::Acquire) != 0 || stale[1].load(Ordering::Acquire) != bit {
@@ -1303,15 +1322,15 @@ fn smoke_tlb_lazy_residency_racing_load_is_interrupted() -> TestResult {
     let stale = [AtomicU64::new(0)];
 
     current[0].fetch_or(bit, Ordering::SeqCst);
-    let (ipi, deferred) = split_current_targets(0b1, bit, &current, &stale);
-    if ipi != 0b1 || deferred != 0 {
+    let (ipi, deferred) = split_current_targets(&m(0b1), bit, &current, &stale);
+    if ipi != m(0b1) || !deferred.is_empty() {
         return TestResult::Fail("sender deferred a CPU that had announced the load");
     }
 
     let current = [AtomicU64::new(0)];
     let stale = [AtomicU64::new(0)];
-    let (ipi, deferred) = split_current_targets(0b1, bit, &current, &stale);
-    if ipi != 0 || deferred != 0b1 {
+    let (ipi, deferred) = split_current_targets(&m(0b1), bit, &current, &stale);
+    if !ipi.is_empty() || deferred != m(0b1) {
         return TestResult::Fail("idle-history CPU was not deferred");
     }
     if !claim_stale_on_load(bit, &current[0], &stale[0]) {
@@ -1341,13 +1360,14 @@ fn smoke_tlb_tag0_targets_cpus_running_the_root() -> TestResult {
         AtomicU64::new(ROOT),
         AtomicU64::new(0),
     ];
-    if running_root_mask(0b1111, ROOT, &current, &loading) != 0b0101 {
+    if running_root_mask(&m(0b1111), ROOT, &current, &loading) != m(0b0101) {
         return TestResult::Fail(
             "tag-0 targets are not exactly the CPUs running or loading the root",
         );
     }
     // A CPU outside the tracked arrays stays a target.
-    if running_root_mask(1u64 << 9, ROOT, &current, &loading) != 1u64 << 9 {
+    let untracked = CpuMask::single(9).with(900);
+    if running_root_mask(&untracked, ROOT, &current, &loading) != untracked {
         return TestResult::Fail("untracked CPU was dropped from tag-0 targets");
     }
     // Domain tags are loaded by entry assembly outside the protocol.
@@ -1388,8 +1408,9 @@ fn smoke_tlb_owner_root_targets_running_cpus_only() -> TestResult {
         AtomicU64::new(0),
     ];
     let stale = [const { AtomicU64::new(0) }; 4];
-    let (ipi, deferred) = split_running_root_targets(0b1111, bit, ROOT, &current, &loading, &stale);
-    if ipi != 0b1101 || deferred != 0b0010 {
+    let (ipi, deferred) =
+        split_running_root_targets(&m(0b1111), bit, ROOT, &current, &loading, &stale);
+    if ipi != m(0b1101) || deferred != m(0b0010) {
         return TestResult::Fail(
             "owner targeting did not interrupt exactly the CPUs holding the root",
         );
@@ -1403,8 +1424,9 @@ fn smoke_tlb_owner_root_targets_running_cpus_only() -> TestResult {
         return TestResult::Fail("switching back to the root skipped its deferred flush");
     }
     // A CPU outside the tracked arrays stays a target.
-    let (ipi, _) = split_running_root_targets(1u64 << 9, bit, ROOT, &current, &loading, &stale);
-    if ipi != 1u64 << 9 {
+    let untracked = CpuMask::single(9).with(900);
+    let (ipi, _) = split_running_root_targets(&untracked, bit, ROOT, &current, &loading, &stale);
+    if ipi != untracked {
         return TestResult::Fail("an untracked CPU was dropped from the targets");
     }
     TestResult::Pass
@@ -1435,8 +1457,8 @@ fn smoke_tlb_owner_root_racing_load_never_missed() -> TestResult {
         for step in 0..=4 {
             if step == at {
                 let (ipi, _) =
-                    split_running_root_targets(0b1, bit, ROOT, &current, &loading, &stale);
-                interrupted = ipi != 0;
+                    split_running_root_targets(&m(0b1), bit, ROOT, &current, &loading, &stale);
+                interrupted = !ipi.is_empty();
             }
             match step {
                 0 => loading[0].store(ROOT, Ordering::SeqCst),
@@ -1468,20 +1490,22 @@ fn smoke_tlb_freed_tables_interrupt_idle_holder() -> TestResult {
     const ROOT: u64 = 0x9999_0000;
     let current = [AtomicU64::new(ROOT), AtomicU64::new(0x1234_0000)];
     let loading = [AtomicU64::new(0), AtomicU64::new(0)];
-    let idle = AtomicU64::new(0b11);
-    let deferred = AtomicU64::new(0);
-    let targets = freed_tables_targets(0b11, ROOT, &current, &loading, &idle, &deferred);
-    if targets != 0b01 {
+    let idle = AtomicCpuMask::from_mask(m(0b11));
+    let deferred = AtomicCpuMask::new();
+    let targets = freed_tables_targets(&m(0b11), ROOT, &current, &loading, &idle, &deferred);
+    if targets != m(0b01) {
         return TestResult::Fail(
             "freed tables did not interrupt exactly the idle CPU holding the root",
         );
     }
-    if deferred.load(Ordering::Acquire) != 0b10 {
+    if deferred.load(Ordering::Acquire) != m(0b10) {
         return TestResult::Fail("the idle CPU on another root did not keep its deferred flush");
     }
     // Without freed tables both idle CPUs defer.
-    let deferred = AtomicU64::new(0);
-    if defer_idle_targets(0b11, &idle, &deferred) != 0 || deferred.load(Ordering::Acquire) != 0b11 {
+    let deferred = AtomicCpuMask::new();
+    if !defer_idle_targets(&m(0b11), &idle, &deferred).is_empty()
+        || deferred.load(Ordering::Acquire) != m(0b11)
+    {
         return TestResult::Fail("idle CPUs were interrupted for an ordinary flush");
     }
     TestResult::Pass

@@ -147,20 +147,16 @@ kernel_test_in!("scheduler", smoke_scheduler_steal_leaves_runnable_on_victim);
 
 fn smoke_scheduler_parked_idle_leaves_rcu_census() -> TestResult {
     let cpu = narf_lib::percpu::current_cpu();
-    if cpu >= 64 {
-        return TestResult::Skip("current CPU is outside watchdog mask");
-    }
-    let bit = 1u64 << cpu;
 
     // Establish an active timestamp, then exercise the exact helper used by
     // run_until_empty's parked-queue halt. An arbitrarily-late watchdog
     // snapshot must no longer classify this CPU as stalled.
     narf_rcu::report_quiescent();
-    if narf_rcu::stalled_cpu_mask(u64::MAX, 1) & bit == 0 {
+    if !narf_rcu::stalled_cpu_mask(u64::MAX, 1).contains(cpu) {
         return TestResult::Fail("active CPU missing from synthetic stale snapshot");
     }
     crate::report_parked_queue_idle();
-    let still_active = narf_rcu::stalled_cpu_mask(u64::MAX, 1) & bit != 0;
+    let still_active = narf_rcu::stalled_cpu_mask(u64::MAX, 1).contains(cpu);
     // Restore the active state for later tests sharing this CPU.
     narf_rcu::report_quiescent();
     if still_active {
@@ -287,7 +283,7 @@ fn smoke_scheduler_reader_on_woken_cpu_holds_grace_period() -> TestResult {
 
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    let Some(ap) = (0..64).find(|cpu| *cpu != me && live & (1u64 << cpu) != 0) else {
+    let Some(ap) = live.without(me).first() else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
     if !wait_for(2_000_000_000, || {
@@ -799,7 +795,7 @@ fn smoke_scheduler_cgroup_affinity_resolves_process_to_task() -> TestResult {
     let boot = CpuSet::single(CpuId::BOOT);
     let applied =
         crate::cgroup::with_process_task_resolver_for_test(process_to_task_for_test, || {
-            crate::apply_affinity(OUTER_PID, boot.bits())
+            crate::apply_affinity(OUTER_PID, &boot.mask())
         });
     if !applied {
         return TestResult::Fail("cgroup affinity rejected the resolved task");
@@ -962,11 +958,10 @@ kernel_test_in!("scheduler", smoke_scheduler_steal_disabled_returns_clean);
 fn smoke_scheduler_two_cpu_user_spawn_balances_bsp_and_ap() -> TestResult {
     use crate::affinity::CpuId;
 
-    let mut sole_ap = [0u32; 64];
-    sole_ap[0] = 1;
-    let first = crate::user_affinity_from_aps(sole_ap, 1, 0);
-    let second = crate::user_affinity_from_aps(sole_ap, 1, 1);
-    let third = crate::user_affinity_from_aps(sole_ap, 1, 2);
+    let sole_ap = crate::CpuMask::single(1);
+    let first = crate::user_affinity_from_aps(&sole_ap, 0);
+    let second = crate::user_affinity_from_aps(&sole_ap, 1);
+    let third = crate::user_affinity_from_aps(&sole_ap, 2);
     if first.preferred != Some(CpuId::BOOT)
         || second.preferred != Some(CpuId(1))
         || third.preferred != Some(CpuId::BOOT)
@@ -982,13 +977,18 @@ fn smoke_scheduler_two_cpu_user_spawn_balances_bsp_and_ap() -> TestResult {
     // Larger machines retain the AP-only policy: this fix must not move
     // ordinary user work back onto the housekeeping BSP when multiple APs
     // are available.
-    let mut several_aps = [0u32; 64];
-    several_aps[..3].copy_from_slice(&[1, 2, 3]);
+    let several_aps = crate::CpuMask::from_u64(0b1110);
     for sequence in 0..6 {
-        let affinity = crate::user_affinity_from_aps(several_aps, 3, sequence);
+        let affinity = crate::user_affinity_from_aps(&several_aps, sequence);
         if affinity.preferred == Some(CpuId::BOOT) {
             return TestResult::Fail("multi-AP user placement selected the BSP");
         }
+    }
+    // An AP past the first mask word is a placement target too.
+    let top = narf_lib::percpu::MAX_CPUS - 1;
+    let wide = crate::CpuMask::single(1).with(top);
+    if crate::user_affinity_from_aps(&wide, 1).preferred != Some(CpuId(top as u32)) {
+        return TestResult::Fail("user placement skipped an AP in a later mask word");
     }
 
     TestResult::Pass
@@ -1075,7 +1075,7 @@ fn smoke_scheduler_spawn_kicks_halted_remote_cpu() -> TestResult {
     // publish landed after our not-halted store). The monotonic
     // ever-online record can't be falsified: any AP that ever came up
     // this boot means CPU 1's scheduler state isn't ours to script.
-    if narf_lib::smp::ever_online_bitmap() != 1 {
+    if narf_lib::smp::any_ap_ever_online() {
         return TestResult::Skip(
             "an AP really came up this boot — run_forever owns CPU_HALTED[1], not the test",
         );
@@ -1141,7 +1141,7 @@ kernel_test_in!("scheduler", smoke_scheduler_spawn_kicks_halted_remote_cpu);
 fn smoke_scheduler_wake_notification_is_not_preemption() -> TestResult {
     use crate::{spawn_with_spec, Affinity, CpuId, TaskSpec};
     use core::sync::atomic::Ordering;
-    if narf_lib::smp::ever_online_bitmap() != 1 {
+    if narf_lib::smp::any_ap_ever_online() {
         return TestResult::Skip("requires exclusive ownership of fake CPU 1");
     }
     crate::__reset_queues_for_test();
@@ -1211,7 +1211,7 @@ fn smoke_scheduler_parked_wake_notifies_each_destination_once() -> TestResult {
         }
     }
 
-    if narf_lib::smp::ever_online_bitmap() != 1 {
+    if narf_lib::smp::any_ap_ever_online() {
         return TestResult::Skip("requires exclusive ownership of fake CPUs 1 and 2");
     }
     crate::__reset_queues_for_test();
@@ -1337,7 +1337,7 @@ fn smoke_scheduler_masked_wake_defers_placement() -> TestResult {
             None
         }
     }
-    if narf_lib::smp::ever_online_bitmap() != 1 {
+    if narf_lib::smp::any_ap_ever_online() {
         return TestResult::Skip("requires exclusive scheduler policy ownership");
     }
     crate::__reset_queues_for_test();
@@ -2116,7 +2116,7 @@ fn smoke_scheduler_lazy_root_survives_round_end() -> TestResult {
     let loaded = || unsafe { crate::read_active_address_space_root() };
     #[cfg(target_arch = "x86_64")]
     let holds = |space: &AddressSpace| {
-        narf_memory::tlb_shootdown::root_holder_mask(space.root.as_u64()) & (1u64 << cpu) != 0
+        narf_memory::tlb_shootdown::root_holder_mask(space.root.as_u64()).contains(cpu)
     };
     // aarch64 invalidates by broadcast TLBI; there is no holder set to keep.
     #[cfg(target_arch = "aarch64")]
@@ -2879,8 +2879,8 @@ fn smoke_scheduler_cpuset_constants() -> TestResult {
     if CpuSet::ALL.is_empty() {
         return TestResult::Fail("ALL is empty");
     }
-    if CpuSet::ALL.len() != 64 {
-        return TestResult::Fail("ALL len != 64");
+    if CpuSet::ALL.len() != narf_lib::percpu::MAX_CPUS as u32 {
+        return TestResult::Fail("ALL len != MAX_CPUS");
     }
     TestResult::Pass
 }
@@ -2898,9 +2898,14 @@ fn smoke_scheduler_cpuset_single_contains() -> TestResult {
     if s.contains(CpuId(8)) {
         return TestResult::Fail("single set contained a non-member");
     }
-    // bit 71 maps to bit 7 of u64 (modular).
-    if !s.contains(CpuId(7 + 64)) {
-        return TestResult::Fail("CpuId mod-64 wrap not honoured");
+    // A CpuSet is a MAX_CPUS-bit mask: no id aliases another, and an id
+    // past the end is never a member (the old u64 set wrapped mod 64).
+    if s.contains(CpuId(7 + 64)) {
+        return TestResult::Fail("CpuId 71 aliased onto CPU 7");
+    }
+    let past = CpuId(narf_lib::percpu::MAX_CPUS as u32);
+    if !CpuSet::single(past).is_empty() || CpuSet::ALL.contains(past) {
+        return TestResult::Fail("an id past MAX_CPUS became a member");
     }
     TestResult::Pass
 }
@@ -2930,14 +2935,25 @@ fn smoke_scheduler_cpuset_insert_accumulates() -> TestResult {
 kernel_test_in!("scheduler", smoke_scheduler_cpuset_insert_accumulates);
 
 fn smoke_scheduler_cpuset_bitmap_intersection() -> TestResult {
-    use crate::affinity::CpuSet;
-    let left = CpuSet::from_bits(0b1011);
-    let right = CpuSet::from_bits(0b0110);
-    if left.bits() != 0b1011 {
+    use crate::affinity::{CpuId, CpuSet};
+    use crate::CpuMask;
+    let left = CpuSet::from_mask(CpuMask::from_u64(0b1011));
+    let right = CpuSet::from_mask(CpuMask::from_u64(0b0110));
+    if left.mask() != CpuMask::from_u64(0b1011) {
         return TestResult::Fail("CpuSet bitmap round trip changed bits");
     }
-    if left.intersection(right).bits() != 0b0010 {
+    if left.intersection(right).mask() != CpuMask::from_u64(0b0010) {
         return TestResult::Fail("CpuSet intersection returned wrong CPUs");
+    }
+    // CPUs past the first mask word are members like any other.
+    let top = narf_lib::percpu::MAX_CPUS as u32 - 1;
+    let mut wide = CpuSet::single(CpuId(top));
+    wide.insert(CpuId(1));
+    if !wide.contains(CpuId(top)) || wide.len() != 2 || wide.first() != Some(CpuId(1)) {
+        return TestResult::Fail("CpuSet lost a CPU in a later mask word");
+    }
+    if wide.intersection(CpuSet::single(CpuId(top))) != CpuSet::single(CpuId(top)) {
+        return TestResult::Fail("CpuSet intersection dropped a later mask word");
     }
     TestResult::Pass
 }
@@ -3423,9 +3439,9 @@ fn smoke_scheduler_cpu_bring_up_out_of_range() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
     __test_reset_online_mask();
     let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> = Cap::bootstrap();
-    match cpu_bring_up(CpuId(64), &cap) {
+    match cpu_bring_up(CpuId(narf_lib::percpu::MAX_CPUS as u32), &cap) {
         Err(HotPlugError::OutOfRange) => TestResult::Pass,
-        _ => TestResult::Fail("cpu_bring_up(64) didn't surface OutOfRange"),
+        _ => TestResult::Fail("cpu_bring_up(MAX_CPUS) didn't surface OutOfRange"),
     }
 }
 kernel_test_in!("scheduler", smoke_scheduler_cpu_bring_up_out_of_range);
@@ -4296,12 +4312,13 @@ kernel_test_in!("scheduler", smoke_scheduler_strict_class_order);
 /// filling the caller's buffer.
 fn smoke_peer_loads_snapshot() -> TestResult {
     use crate::{peer_loads, CpuId, CpuLoad};
-    let mut buf = [CpuLoad {
+    let blank = CpuLoad {
         cpu: CpuId(0),
         nr_queued: 0,
         idle: false,
         vfloor: 0,
-    }; narf_lib::percpu::MAX_CPUS];
+    };
+    let mut buf = alloc::vec![blank; narf_lib::smp::cpu_id_bound()];
     let loads = peer_loads(&mut buf);
     if loads.is_empty() {
         return TestResult::Fail("peer_loads returned no online CPUs");
@@ -6525,7 +6542,9 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
     use crate::policy::{FifoScheduler, Scheduler};
 
     let sched = EevdfScheduler;
-    // CPUs 0..4 online.
+    // CPUs 0..4 online. On a guest with fewer CPUs these ids are fakes: say
+    // so, as the placement scan only walks ids below `cpu_id_bound`.
+    narf_lib::smp::reserve_cpu_id(3);
     let online = |c: CpuId| c.0 < 4;
     // Affinity permits everything unless a case overrides it.
     let allow_all = |_c: CpuId| true;
@@ -7245,8 +7264,8 @@ kernel_test_in!(
 /// requeue boundary. The destination remains a hint: the live allowed mask and
 /// online topology are authoritative, and a same-CPU request is a no-op.
 fn smoke_sync_requeue_candidate_respects_affinity_and_online() -> TestResult {
-    let allowed = crate::CpuSet::from_bits((1 << 1) | (1 << 3));
-    let online = crate::CpuSet::from_bits((1 << 0) | (1 << 1) | (1 << 2));
+    let allowed = crate::CpuSet::from_mask(crate::CpuMask::from_u64((1 << 1) | (1 << 3)));
+    let online = crate::CpuSet::from_mask(crate::CpuMask::from_u64((1 << 0) | (1 << 1) | (1 << 2)));
     if crate::sync_requeue_candidate(1, 0, allowed, online) != Some(1) {
         return TestResult::Fail("valid synchronous requeue destination was rejected");
     }
@@ -8098,14 +8117,14 @@ kernel_test_in!(
 /// CPUs when SMP stealing is active rather than collapsing onto the spawning CPU,
 /// and a multi-slot local enqueue kicks an idle puller.
 fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::Ordering;
 
     // Exercise deterministic selection against fake online APs when no real AP
     // is driving `CPU_HALTED`/`READY[1]`, and exercise live AP execution on SMP.
     let me = narf_lib::percpu::current_cpu();
     let live_aps =
-        narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap() & !(1u64 << me);
-    if live_aps == 0 {
+        (narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap()).without(me);
+    if live_aps.is_empty() {
         crate::__reset_queues_for_test();
         let prev_steal = crate::STEAL_ENABLED.swap(true, Ordering::AcqRel);
         let prev_state = crate::policy::cpu_state(crate::CpuId(1));
@@ -8159,9 +8178,9 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
         return TestResult::Pass;
     }
 
-    static CPU_MASK: AtomicU64 = AtomicU64::new(0);
+    static CPU_MASK: narf_lib::cpumask::AtomicCpuMask = narf_lib::cpumask::AtomicCpuMask::new();
     static DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-    CPU_MASK.store(0, Ordering::Release);
+    CPU_MASK.store(&crate::CpuMask::EMPTY, Ordering::Release);
     DONE.store(0, Ordering::Release);
     let prev_steal = crate::STEAL_ENABLED.swap(true, Ordering::AcqRel);
     let n = (narf_lib::smp::online_count() as usize).clamp(2, 8);
@@ -8170,7 +8189,7 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
             async {
                 let c = narf_lib::percpu::current_cpu();
                 if c < 64 {
-                    CPU_MASK.fetch_or(1u64 << c, Ordering::AcqRel);
+                    CPU_MASK.set(c, Ordering::AcqRel);
                 }
                 DONE.fetch_add(1, Ordering::AcqRel);
             },
@@ -8186,7 +8205,7 @@ fn smoke_scheduler_kernel_any_load_balances_initial_placement() -> TestResult {
     if DONE.load(Ordering::Acquire) < n {
         return TestResult::Fail("kernel_any burst did not complete");
     }
-    if (CPU_MASK.load(Ordering::Acquire) & live_aps) == 0 {
+    if !CPU_MASK.intersects(&live_aps, Ordering::Acquire) {
         return TestResult::Fail("no task of the kernel_any burst ran on an AP");
     }
     TestResult::Pass

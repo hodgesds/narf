@@ -25,9 +25,9 @@ const NONE: u64 = u64::MAX;
 fn dead_cpus<const N: usize>() -> Option<[usize; N]> {
     let ever = narf_lib::smp::ever_online_bitmap();
     let mut out = [0; N];
-    let mut it = (1..narf_lib::percpu::MAX_CPUS.min(64))
+    let mut it = (1..narf_lib::percpu::MAX_CPUS)
         .rev()
-        .filter(|c| ever & (1u64 << c) == 0);
+        .filter(|&c| !ever.contains(c));
     for slot in &mut out {
         *slot = it.next()?;
     }

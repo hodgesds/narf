@@ -19,6 +19,8 @@ narf-acpi         = { path = "../acpi" }
 narf-boot         = { path = "../boot" }
 narf-time         = { path = "../time" }
 narf-console      = { path = "../console" }
+narf-arch         = { path = "../arch" }
+narf-interrupts   = { path = "../interrupts" }
 narf-kernel-test  = { path = "../verification/kernel-test" }
 
 [features]

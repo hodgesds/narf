@@ -51,7 +51,7 @@ pub fn realtime_bandwidth(cpu: CpuId) -> RealtimeBandwidth {
         .get(cpu.0 as usize)
         .map(|value| value.load(Ordering::Acquire))
         .unwrap_or(0);
-    let online = narf_lib::smp::online_bitmap().count_ones().max(1) as u64;
+    let online = narf_lib::smp::online_count().max(1) as u64;
     RealtimeBandwidth {
         cpu_reserved_ppm,
         system_reserved_ppm: SYSTEM_RESERVED_PPM.load(Ordering::Acquire),
@@ -121,7 +121,7 @@ pub(crate) fn reserve(
     if !add_bounded(&DOMAIN_RESERVED_PPM[domain], ppm, RT_CPU_LIMIT_PPM) {
         return Err(AdmissionError::DomainBandwidthExceeded);
     }
-    let online = narf_lib::smp::online_bitmap().count_ones().max(1) as u64;
+    let online = narf_lib::smp::online_count().max(1) as u64;
     if !add_bounded(
         &SYSTEM_RESERVED_PPM,
         ppm,

@@ -36,8 +36,8 @@ pub(crate) fn sys_sched_setaffinity(ctx: &mut dyn TrapContext) {
     let buf = args.arg2;
     // `get_user_cpu_mask`: a shorter mask is zero-extended, a longer one
     // truncated to `cpumask_size()`.
-    let mut mask_bytes = [0u8; 8];
-    let copy_len = len.min(mask_bytes.len());
+    let mut mask_bytes = [0u8; narf_lib::percpu::MAX_CPUS / 8];
+    let copy_len = len.min(narf_lib::smp::cpumask_size());
     if copy_len != 0 {
         // SAFETY: copy_from_user range-validates and SMAP-brackets this read.
         if unsafe { copy_from_user(&mut mask_bytes[..copy_len], buf) }.is_err() {
@@ -45,7 +45,8 @@ pub(crate) fn sys_sched_setaffinity(ctx: &mut dyn TrapContext) {
             return;
         }
     }
-    let requested = narf_scheduler::CpuSet::from_bits(u64::from_ne_bytes(mask_bytes));
+    let (requested, _) = narf_lib::cpumask::CpuMask::from_le_bytes(&mask_bytes[..copy_len]);
+    let requested = narf_scheduler::CpuSet::from_mask(requested);
     let caller = current_task_id();
     let Some(task) = resolve_affinity_target(caller, pid) else {
         ctx.set_return(errno_ret(ESRCH));
@@ -64,9 +65,7 @@ pub(crate) fn sys_sched_setaffinity(ctx: &mut dyn TrapContext) {
     // `dl_task_check_affinity`: a SCHED_DEADLINE task must stay runnable on
     // every CPU of its root domain, or its admitted bandwidth is fiction.
     let span = narf_scheduler::online_cpu_set();
-    if dl_policy(read_sched_state(task).policy)
-        && span.bits() & !requested.bits() != 0
-    {
+    if dl_policy(read_sched_state(task).policy) && !span.mask().is_subset_of(&requested.mask()) {
         ctx.set_return(errno_ret(EBUSY));
         return;
     }

@@ -11,7 +11,9 @@
 //! `Affinity.allowed` as a hard constraint and `Affinity.preferred`
 //! as a hint during work-stealing.
 
-/// Logical CPU identifier in the scheduler's inline 0..64 CPU space.
+use narf_lib::cpumask::CpuMask;
+
+/// Logical CPU identifier, `0..MAX_CPUS`.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CpuId(pub u32);
 
@@ -19,60 +21,77 @@ impl CpuId {
     pub const BOOT: CpuId = CpuId(0);
 }
 
-/// Bit-set of permitted CPUs. Up to 64 CPUs fit inline without an
-/// allocation; that covers every current NARF target.
+/// Set of permitted CPUs: a [`CpuMask`] (`MAX_CPUS` bits, Linux's
+/// `cpus_mask`). Ids at or above `MAX_CPUS` are never members.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct CpuSet(u64);
+pub struct CpuSet(CpuMask);
 
 impl CpuSet {
     /// Empty set — no CPU is permitted.
-    pub const EMPTY: CpuSet = CpuSet(0);
+    pub const EMPTY: CpuSet = CpuSet(CpuMask::EMPTY);
     /// Every CPU permitted.
-    pub const ALL: CpuSet = CpuSet(!0);
+    pub const ALL: CpuSet = CpuSet(CpuMask::FULL);
 
-    /// Single-CPU set.
+    /// Single-CPU set (empty when `cpu` is out of range).
     #[inline]
     pub const fn single(cpu: CpuId) -> Self {
-        CpuSet(1u64 << (cpu.0 & 0x3F))
+        CpuSet(CpuMask::single(cpu.0 as usize))
     }
 
-    /// Construct an inline CPU set from its Linux-compatible bitmap.
+    /// The set holding exactly `mask`'s CPUs.
     #[inline]
-    pub const fn from_bits(bits: u64) -> Self {
-        CpuSet(bits)
+    pub const fn from_mask(mask: CpuMask) -> Self {
+        CpuSet(mask)
     }
 
-    /// Return the Linux-compatible inline bitmap.
+    /// The set's CPUs as a mask.
     #[inline]
-    pub const fn bits(self) -> u64 {
+    pub const fn mask(&self) -> CpuMask {
         self.0
     }
 
     /// CPUs present in both sets.
     #[inline]
-    pub const fn intersection(self, other: CpuSet) -> CpuSet {
+    pub fn intersection(self, other: CpuSet) -> CpuSet {
         CpuSet(self.0 & other.0)
     }
 
     #[inline]
     pub const fn contains(&self, cpu: CpuId) -> bool {
-        self.0 & (1u64 << (cpu.0 & 0x3F)) != 0
+        self.0.contains(cpu.0 as usize)
     }
 
     #[inline]
     pub fn insert(&mut self, cpu: CpuId) {
-        self.0 |= 1u64 << (cpu.0 & 0x3F);
+        self.0.set(cpu.0 as usize);
+    }
+
+    #[inline]
+    pub fn remove(&mut self, cpu: CpuId) {
+        self.0.clear(cpu.0 as usize);
     }
 
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.0 == 0
+        self.0.is_empty()
     }
 
     /// Count of CPUs in the set.
     #[inline]
-    pub const fn len(&self) -> u32 {
-        self.0.count_ones()
+    pub fn len(&self) -> u32 {
+        self.0.count() as u32
+    }
+
+    /// Lowest CPU in the set.
+    #[inline]
+    pub fn first(&self) -> Option<CpuId> {
+        self.0.first().map(|cpu| CpuId(cpu as u32))
+    }
+
+    /// The set's CPUs, ascending.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = CpuId> {
+        self.0.iter().map(|cpu| CpuId(cpu as u32))
     }
 }
 

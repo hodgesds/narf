@@ -291,7 +291,7 @@ pub struct ProcTaskInfo {
     pub sig_caught: u64,
     /// `Cpus_allowed:` — the task's affinity mask, which `taskset -p`
     /// reads back.
-    pub cpus_allowed: u64,
+    pub cpus_allowed: narf_lib::cpumask::CpuMask,
     /// Online CPU count. Linux sizes the rendered mask by `nr_cpu_ids`
     /// rather than by the mask's value, so the width is stable across
     /// processes on one machine.
@@ -3333,7 +3333,10 @@ fn gen_cpuinfo() -> String {
     gen_cpuinfo_with(narf_lib::smp::online_bitmap(), cpu_frequency_khz)
 }
 
-fn gen_cpuinfo_with(online: u64, frequency: impl Fn(u32) -> Option<u64>) -> String {
+fn gen_cpuinfo_with(
+    online: narf_lib::cpumask::CpuMask,
+    frequency: impl Fn(u32) -> Option<u64>,
+) -> String {
     use core::fmt::Write as _;
     let mut s = String::new();
     #[cfg(target_arch = "x86_64")]
@@ -3341,7 +3344,7 @@ fn gen_cpuinfo_with(online: u64, frequency: impl Fn(u32) -> Option<u64>) -> Stri
         use narf_arch::x86_64::ident;
         let fallback = ident::read();
         for cpu in 0..narf_lib::percpu::MAX_CPUS as u32 {
-            if online & (1u64 << cpu) == 0 {
+            if !online.contains(cpu as usize) {
                 continue;
             }
             let info = x86_cpuinfo::get(cpu);
@@ -3373,7 +3376,7 @@ fn gen_cpuinfo_with(online: u64, frequency: impl Fn(u32) -> Option<u64>) -> Stri
     #[cfg(not(target_arch = "x86_64"))]
     {
         for cpu in 0..narf_lib::percpu::MAX_CPUS as u32 {
-            if online & (1u64 << cpu) == 0 {
+            if !online.contains(cpu as usize) {
                 continue;
             }
             let _ = writeln!(s, "processor\t: {}", cpu);
@@ -3400,7 +3403,8 @@ fn write_cpu_frequency(out: &mut String, khz: Option<u64>) {
 
 fn smoke_proc_cpuinfo_frequency_per_online_cpu() -> narf_kernel_test::TestResult {
     // Sparse online IDs must stay aligned with htop's processor/MHz pairs.
-    let text = gen_cpuinfo_with((1 << 0) | (1 << 2) | (1 << 5), |cpu| match cpu {
+    let online = narf_lib::cpumask::CpuMask::from_u64((1 << 0) | (1 << 2) | (1 << 5));
+    let text = gen_cpuinfo_with(online, |cpu| match cpu {
         0 => Some(5_123_456),
         2 => Some(800_007),
         _ => None,
@@ -3943,7 +3947,7 @@ fn gen_stat() -> String {
 fn gen_sched() -> String {
     use core::fmt::Write as _;
     let mut s = String::new();
-    let online = narf_scheduler::online_cpu_set().bits().count_ones();
+    let online = narf_scheduler::online_cpu_set().len();
     let _ = writeln!(s, "online_cpus:\t{}", online);
     let _ = writeln!(s, "total_tasks:\t{}", narf_scheduler::total_task_count());
     let _ = writeln!(
@@ -4293,9 +4297,9 @@ fn try_render_status(info: &ProcTaskInfo, thread_pid: Option<u64>) -> Result<Str
     // every process on one machine renders the same width — libnuma sizes
     // its CPU bitmap from it and then parses the node cpumaps against it.
     proc_status_write(&mut s, format_args!("Cpus_allowed:\t"))?;
-    write_cpumask_pb(&mut s, u128::from(info.cpus_allowed), info.nr_cpus.max(1))?;
+    write_cpumask_pb(&mut s, &info.cpus_allowed, info.nr_cpus.max(1))?;
     proc_status_write(&mut s, format_args!("\nCpus_allowed_list:\t"))?;
-    write_cpu_list(&mut s, info.cpus_allowed)?;
+    write_cpu_list(&mut s, &info.cpus_allowed)?;
     proc_status_write(&mut s, format_args!("\n"))?;
     s.finish()
 }
@@ -4308,30 +4312,12 @@ fn render_status(info: &ProcTaskInfo) -> String {
 
 /// Append a CPU mask in Linux's `%*pb` representation without allocating a
 /// temporary string.
-fn write_cpumask_pb(out: &mut FallibleString, mask: u128, nbits: u32) -> Result<(), FsError> {
-    let mut chunksz = nbits & 31;
-    if chunksz == 0 {
-        chunksz = 32;
-    }
-    let mut start = i64::from(nbits.div_ceil(32) * 32) - 32;
-    let mut first = true;
-    while start >= 0 {
-        let chunkmask = (1u64 << chunksz) - 1;
-        let value = if start < 128 {
-            (mask >> start) as u64 & chunkmask
-        } else {
-            0
-        };
-        if !first {
-            proc_status_write(out, format_args!(","))?;
-        }
-        first = false;
-        let width = chunksz.div_ceil(4) as usize;
-        proc_status_write(out, format_args!("{value:0width$x}"))?;
-        chunksz = 32;
-        start -= 32;
-    }
-    Ok(())
+fn write_cpumask_pb(
+    out: &mut FallibleString,
+    mask: &narf_lib::cpumask::CpuMask,
+    nbits: u32,
+) -> Result<(), FsError> {
+    proc_status_write(out, format_args!("{}", mask.hex(nbits as usize)))
 }
 
 /// Append a CPU mask as the range list `Cpus_allowed_list` uses — `0-3,7`.
@@ -4339,30 +4325,11 @@ fn write_cpumask_pb(out: &mut FallibleString, mask: u128, nbits: u32) -> Result<
 /// `taskset -p` prints this form straight back to the user, so the ranges
 /// have to collapse the way Linux's `%*pbl` does rather than listing every
 /// bit individually.
-fn write_cpu_list(out: &mut FallibleString, mask: u64) -> Result<(), FsError> {
-    let mut cpu = 0u32;
-    let mut first = true;
-    while cpu < 64 {
-        if mask & (1u64 << cpu) == 0 {
-            cpu += 1;
-            continue;
-        }
-        let start = cpu;
-        while cpu + 1 < 64 && mask & (1u64 << (cpu + 1)) != 0 {
-            cpu += 1;
-        }
-        if !first {
-            proc_status_write(out, format_args!(","))?;
-        }
-        first = false;
-        if start == cpu {
-            proc_status_write(out, format_args!("{start}"))?;
-        } else {
-            proc_status_write(out, format_args!("{start}-{cpu}"))?;
-        }
-        cpu += 1;
-    }
-    Ok(())
+fn write_cpu_list(
+    out: &mut FallibleString,
+    mask: &narf_lib::cpumask::CpuMask,
+) -> Result<(), FsError> {
+    proc_status_write(out, format_args!("{}", mask.list()))
 }
 
 fn render_maps(info: &ProcTaskInfo) -> String {
@@ -5250,7 +5217,7 @@ fn sample_task_info() -> ProcTaskInfo {
         sig_blocked: 0,
         sig_ignored: 0,
         sig_caught: 0,
-        cpus_allowed: 1,
+        cpus_allowed: narf_lib::cpumask::CpuMask::single(0),
         nr_cpus: 1,
         caps: [0; 5],
         tracer_pid: 0,
@@ -5617,7 +5584,7 @@ kernel_test_in!("filesystem/procfs", smoke_status_signal_masks_are_distinct);
 fn smoke_status_cpus_allowed_list_collapses_ranges() -> TestResult {
     let info = ProcTaskInfo {
         // CPUs 0-3 and 7.
-        cpus_allowed: 0b1000_1111,
+        cpus_allowed: narf_lib::cpumask::CpuMask::from_u64(0b1000_1111),
         nr_cpus: 8,
         ..sample_task_info()
     };
@@ -5633,7 +5600,7 @@ fn smoke_status_cpus_allowed_list_collapses_ranges() -> TestResult {
     }
     // A wider machine gets a second group, high word first.
     let wide = ProcTaskInfo {
-        cpus_allowed: 1u64 << 33,
+        cpus_allowed: narf_lib::cpumask::CpuMask::single(33),
         nr_cpus: 64,
         ..sample_task_info()
     };
@@ -5642,7 +5609,7 @@ fn smoke_status_cpus_allowed_list_collapses_ranges() -> TestResult {
     }
     // 40 CPUs: the leading chunk carries only the top 8 bits.
     let forty = ProcTaskInfo {
-        cpus_allowed: 1u64 << 33,
+        cpus_allowed: narf_lib::cpumask::CpuMask::single(33),
         nr_cpus: 40,
         ..sample_task_info()
     };
@@ -5798,7 +5765,7 @@ fn smoke_pid_stat_real_fields() -> TestResult {
         sig_blocked: 0,
         sig_ignored: 0,
         sig_caught: 0,
-        cpus_allowed: 0,
+        cpus_allowed: narf_lib::cpumask::CpuMask::EMPTY,
         nr_cpus: 1,
         caps: [0; 5],
         tracer_pid: 0,
@@ -5971,7 +5938,7 @@ fn sample_info() -> ProcTaskInfo {
         sig_blocked: 0,
         sig_ignored: 0,
         sig_caught: 0,
-        cpus_allowed: 0,
+        cpus_allowed: narf_lib::cpumask::CpuMask::EMPTY,
         nr_cpus: 1,
         caps: [0; 5],
         tracer_pid: 0,

@@ -3592,9 +3592,11 @@ name = "narf-io"
 version = "7.0.0"
 dependencies = [
  "narf-acpi",
+ "narf-arch",
  "narf-boot",
  "narf-capabilities",
  "narf-console",
+ "narf-interrupts",
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",

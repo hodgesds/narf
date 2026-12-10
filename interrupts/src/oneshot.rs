@@ -172,7 +172,7 @@ impl Line {
             let cookie = Arc::as_ptr(&state) as u64;
             dispatch::install_handler_named(vector, name, cookie, handler);
             // SAFETY: caller-asserted live interrupt controller.
-            let target = unsafe { crate::current_cpu_target_id() } as u8;
+            let target = unsafe { crate::current_cpu_target_id() };
             // SAFETY: fresh vector with its handler installed; route masked.
             if !unsafe {
                 route_gsi_to_vector(gsi, vector, target, polarity | TRIGGER_LEVEL | MASKED)

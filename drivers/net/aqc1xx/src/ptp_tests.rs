@@ -1126,7 +1126,7 @@ fn smoke_aqc1xx_ptp_a2_init_and_rings() -> TestResult {
                 p.ptp_ring_param.cpu,
                 p.ptp_ring_param.affinity_mask
             ),
-            (1, 1, 0b10)
+            (1, 1, narf_lib::cpumask::CpuMask::single(1))
         );
         let (Some(tx), Some(rx)) = (p.ptp_tx.as_ref(), p.ptp_rx.as_ref()) else {
             return TestResult::Fail("PTP rings missing");

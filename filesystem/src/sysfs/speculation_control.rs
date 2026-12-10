@@ -89,20 +89,19 @@
 //! offline, so it never silently moves only part of a domain.
 
 use super::{
-    bitmap_list, get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Arc, FsError,
+    cpu_list, get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Arc, FsError,
     Kobject,
 };
 use alloc::{format, string::String, vec::Vec};
 use narf_arch::speculation::{self, Policy, State};
 use narf_interrupts::speculation as system;
+use narf_lib::cpumask::CpuMask;
 use narf_lib::smp;
 use narf_scheduler::{llc_id, CpuId};
 
-fn status(mut online: u64, state_of: impl Fn(usize) -> State) -> &'static str {
+fn status(online: CpuMask, state_of: impl Fn(usize) -> State) -> &'static str {
     let mut common = None;
-    while online != 0 {
-        let cpu = online.trailing_zeros() as usize;
-        online &= online - 1;
+    for cpu in online.iter() {
         let state = state_of(cpu);
         if common.is_some_and(|prior| prior != state) {
             return "mixed\n";
@@ -138,10 +137,8 @@ fn map_error(e: system::Error) -> FsError {
 }
 
 /// Whether every online CPU already runs the protected baseline.
-fn all_protected(mut online: u64) -> bool {
-    while online != 0 {
-        let cpu = online.trailing_zeros() as usize;
-        online &= online - 1;
+fn all_protected(online: CpuMask) -> bool {
+    for cpu in online.iter() {
         if speculation::state(cpu) != State::Protected {
             return false;
         }
@@ -154,7 +151,7 @@ fn all_protected(mut online: u64) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DomainGroup {
     pub index: usize,
-    pub mask: u64,
+    pub mask: CpuMask,
 }
 
 /// Group the online CPUs by a topology key, in first-CPU order, as
@@ -162,28 +159,25 @@ pub(crate) struct DomainGroup {
 /// machine to a single group over every online CPU: a partial grouping
 /// could split a real domain and let a per-domain write move a CPU the
 /// file does not name. Offline CPUs are not grouped at all.
-fn group_by_key(online: u64, key: impl Fn(usize) -> Option<u64>) -> Vec<(u64, u64)> {
+fn group_by_key(online: CpuMask, key: impl Fn(usize) -> Option<u64>) -> Vec<(u64, CpuMask)> {
     let mut keys: Vec<u64> = Vec::new();
-    let mut masks: Vec<u64> = Vec::new();
-    let mut remaining = online;
-    while remaining != 0 {
-        let cpu = remaining.trailing_zeros() as usize;
-        remaining &= remaining - 1;
+    let mut masks: Vec<CpuMask> = Vec::new();
+    for cpu in online.iter() {
         let Some(k) = key(cpu) else {
             return alloc::vec![(0, online)];
         };
         match keys.iter().position(|&known| known == k) {
-            Some(i) => masks[i] |= 1u64 << cpu,
+            Some(i) => masks[i].set(cpu),
             None => {
                 keys.push(k);
-                masks.push(1u64 << cpu);
+                masks.push(CpuMask::single(cpu));
             }
         }
     }
     keys.into_iter().zip(masks).collect()
 }
 
-fn to_groups(pairs: Vec<(u64, u64)>) -> Vec<DomainGroup> {
+fn to_groups(pairs: Vec<(u64, CpuMask)>) -> Vec<DomainGroup> {
     pairs
         .into_iter()
         .enumerate()
@@ -199,7 +193,7 @@ fn to_groups(pairs: Vec<(u64, u64)>) -> Vec<DomainGroup> {
 /// whole machine to a single group: a partial grouping could split a real
 /// LLC and let a per-LLC write move a CPU the file does not name. Offline
 /// CPUs are not grouped at all.
-fn llc_groups(online: u64, llc_id_of: impl Fn(usize) -> Option<u64>) -> Vec<DomainGroup> {
+fn llc_groups(online: CpuMask, llc_id_of: impl Fn(usize) -> Option<u64>) -> Vec<DomainGroup> {
     to_groups(group_by_key(online, llc_id_of))
 }
 
@@ -208,7 +202,7 @@ fn llc_groups(online: u64, llc_id_of: impl Fn(usize) -> Option<u64>) -> Vec<Doma
 /// locations collapses the machine to a single group, as an unknown key
 /// does. Flat locations give singleton cores, which is honest: without a
 /// topology leaf there is no evidence any two CPUs share a core.
-fn core_groups(online: u64, locations: &[super::CpuLocation]) -> Vec<DomainGroup> {
+fn core_groups(online: CpuMask, locations: &[super::CpuLocation]) -> Vec<DomainGroup> {
     to_groups(group_by_key(online, |cpu| {
         locations
             .get(cpu)
@@ -219,7 +213,7 @@ fn core_groups(online: u64, locations: &[super::CpuLocation]) -> Vec<DomainGroup
 /// Group the online CPUs by NUMA node, in first-CPU order, from the same
 /// `sysfs_cpu_node` source the cpu<N>/nodeM symlinks use. A CPU with no
 /// node collapses the machine to a single group, as an unknown key does.
-fn node_groups(online: u64, node_of: impl Fn(u32) -> Option<u32>) -> Vec<DomainGroup> {
+fn node_groups(online: CpuMask, node_of: impl Fn(u32) -> Option<u32>) -> Vec<DomainGroup> {
     to_groups(group_by_key(online, |cpu| {
         node_of(cpu as u32).map(u64::from)
     }))
@@ -234,13 +228,13 @@ fn node_groups(online: u64, node_of: impl Fn(u32) -> Option<u32>) -> Vec<DomainG
 /// `VIRT_SPEC_CTRL` systems every baseline mitigation is a
 /// per-logical-CPU bit and no expansion is needed. Pure so the rule is
 /// testable without the hardware.
-fn expand_mask(mask: u64, core_groups: &[DomainGroup], core_level: bool) -> u64 {
+fn expand_mask(mask: CpuMask, core_groups: &[DomainGroup], core_level: bool) -> CpuMask {
     if !core_level {
         return mask;
     }
     let mut expanded = mask;
     for group in core_groups {
-        if group.mask & mask != 0 {
+        if group.mask.intersects(&mask) {
             expanded |= group.mask;
         }
     }
@@ -270,7 +264,7 @@ fn ssbd_is_core_level() -> bool {
     false
 }
 
-fn store(input: &[u8], online: fn() -> u64) -> Result<(), FsError> {
+fn store(input: &[u8], online: fn() -> CpuMask) -> Result<(), FsError> {
     // CAP_SYS_ADMIN in the initial user namespace, checked on every write.
     if !crate::caller_capable(21) {
         return Err(FsError::OperationNotPermitted);
@@ -313,7 +307,7 @@ fn store(input: &[u8], online: fn() -> u64) -> Result<(), FsError> {
 /// assertion is scoped to the LLC: `disabled` asserts every workload that
 /// can run on these CPUs belongs to one trust domain, until a later
 /// `protected` write restores this LLC.
-fn store_masked(input: &[u8], mask: u64) -> Result<(), FsError> {
+fn store_masked(input: &[u8], mask: CpuMask) -> Result<(), FsError> {
     // CAP_SYS_ADMIN in the initial user namespace, checked on every write.
     if !crate::caller_capable(21) {
         return Err(FsError::OperationNotPermitted);
@@ -321,14 +315,14 @@ fn store_masked(input: &[u8], mask: u64) -> Result<(), FsError> {
     match parse_policy(input)? {
         Policy::Protected => {
             if all_protected(mask) {
-                system::reapply_protected_mask(mask).map_err(map_error)
+                system::reapply_protected_mask(&mask).map_err(map_error)
             } else {
                 // SAFETY: restoring the stronger policy for this LLC only.
                 // The transport requires only that the caller own the
                 // machine policy for the transition, which the CAP_SYS_ADMIN
                 // check above establishes; the transition is synchronous and
                 // rolls back the CPUs already touched on failure.
-                unsafe { system::apply_to_mask(Policy::Protected, mask) }.map_err(map_error)
+                unsafe { system::apply_to_mask(Policy::Protected, &mask) }.map_err(map_error)
             }
         }
         Policy::Disabled => {
@@ -338,15 +332,23 @@ fn store_masked(input: &[u8], mask: u64) -> Result<(), FsError> {
             // operation for that LLC's CPUs, until a later `protected`
             // write restores it. The transition is synchronous and rolls
             // back the CPUs already touched on failure.
-            unsafe { system::apply_to_mask(Policy::Disabled, mask) }.map_err(map_error)
+            unsafe { system::apply_to_mask(Policy::Disabled, &mask) }.map_err(map_error)
         }
     }
+}
+
+/// The physical cores of the online CPUs, for [`populate_cpu`].
+pub(super) fn core_domains(
+    locations: &[super::CpuLocation],
+    online: fn() -> CpuMask,
+) -> Vec<DomainGroup> {
+    core_groups(online(), locations)
 }
 
 pub(super) fn populate(
     cpu_dir: &Arc<Kobject>,
     locations: &[super::CpuLocation],
-    online: fn() -> u64,
+    online: fn() -> CpuMask,
 ) {
     kobject_add_writable_attr(
         cpu_dir,
@@ -389,7 +391,7 @@ fn populate_domain(
         let mask = group.mask;
         let effective = expand_mask(mask, cores, core_level);
         kobject_add_attr(&dir, "cpus", move || {
-            bitmap_list(mask, smp::cpu_count().max(1) as usize)
+            cpu_list(&mask, smp::cpu_count().max(1) as usize)
         });
         kobject_add_writable_attr(
             &dir,
@@ -405,18 +407,11 @@ fn populate_domain(
 /// The read shows that CPU's own state. The write's effective mask is the
 /// CPU expanded to its mitigation domain: the whole core on a system whose
 /// SSBD form is the core-shared `LS_CFG` bit, exactly that CPU otherwise
-/// (see `expand_mask`).
-pub(super) fn populate_cpu(
-    cpu_kobj: &Arc<Kobject>,
-    cpu: u32,
-    locations: &[super::CpuLocation],
-    online: fn() -> u64,
-) {
-    let effective = {
-        let cores = core_groups(online(), locations);
-        expand_mask(1u64 << cpu, &cores, ssbd_is_core_level())
-    };
-    let bit = 1u64 << cpu;
+/// (see `expand_mask`). `cores` is [`core_domains`], computed once for
+/// every CPU's file rather than per CPU.
+pub(super) fn populate_cpu(cpu_kobj: &Arc<Kobject>, cpu: u32, cores: &[DomainGroup]) {
+    let bit = CpuMask::single(cpu as usize);
+    let effective = expand_mask(bit, cores, ssbd_is_core_level());
     kobject_add_writable_attr(
         cpu_kobj,
         "speculation_control",
@@ -427,15 +422,15 @@ pub(super) fn populate_cpu(
 
 fn report_mixed() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    if status(0b1010, |cpu| {
+    if status(CpuMask::from_u64(0b1010), |cpu| {
         if cpu == 3 {
             State::Disabled
         } else {
             State::Protected
         }
     }) != "mixed\n"
-        || status(0b0010, |_| State::Disabled) != "disabled\n"
-        || status(0, |_| State::Protected) != "unconfigured\n"
+        || status(CpuMask::from_u64(0b0010), |_| State::Disabled) != "disabled\n"
+        || status(CpuMask::from_u64(0), |_| State::Protected) != "unconfigured\n"
     {
         return TestResult::Fail("CPU policy report did not follow the online mask");
     }
@@ -605,46 +600,56 @@ narf_kernel_test::kernel_test_in!(
 /// machine to one group.
 fn speculation_control_llc_groups() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    let groups = llc_groups(0b1111, |cpu| Some([10u64, 10, 20, 20][cpu]));
+    let groups = llc_groups(CpuMask::from_u64(0b1111), |cpu| {
+        Some([10u64, 10, 20, 20][cpu])
+    });
     if groups.as_slice()
         != [
             DomainGroup {
                 index: 0,
-                mask: 0b0011,
+                mask: CpuMask::from_u64(0b0011),
             },
             DomainGroup {
                 index: 1,
-                mask: 0b1100,
+                mask: CpuMask::from_u64(0b1100),
             },
         ]
     {
         return TestResult::Fail("CPUs sharing an LLC were not grouped together");
     }
-    let groups = llc_groups(0b0101, |cpu| Some([10u64, 10, 20, 20][cpu]));
+    let groups = llc_groups(CpuMask::from_u64(0b0101), |cpu| {
+        Some([10u64, 10, 20, 20][cpu])
+    });
     if groups.as_slice()
         != [
             DomainGroup {
                 index: 0,
-                mask: 0b0001,
+                mask: CpuMask::from_u64(0b0001),
             },
             DomainGroup {
                 index: 1,
-                mask: 0b0100,
+                mask: CpuMask::from_u64(0b0100),
             },
         ]
     {
         return TestResult::Fail("offline CPUs were grouped");
     }
-    let groups = llc_groups(0b1111, |cpu| if cpu == 2 { None } else { Some(10u64) });
+    let groups = llc_groups(CpuMask::from_u64(0b1111), |cpu| {
+        if cpu == 2 {
+            None
+        } else {
+            Some(10u64)
+        }
+    });
     if groups.as_slice()
         != [DomainGroup {
             index: 0,
-            mask: 0b1111,
+            mask: CpuMask::from_u64(0b1111),
         }]
     {
         return TestResult::Fail("unknown LLC identity did not collapse to one group");
     }
-    if !llc_groups(0, |_| Some(10u64)).is_empty() {
+    if !llc_groups(CpuMask::from_u64(0), |_| Some(10u64)).is_empty() {
         return TestResult::Fail("empty online mask produced groups");
     }
     TestResult::Pass
@@ -682,50 +687,50 @@ fn speculation_control_core_groups() -> narf_kernel_test::TestResult {
             die: None,
         },
     ];
-    let groups = core_groups(0b1111, &locations);
+    let groups = core_groups(CpuMask::from_u64(0b1111), &locations);
     if groups.as_slice()
         != [
             DomainGroup {
                 index: 0,
-                mask: 0b0011,
+                mask: CpuMask::from_u64(0b0011),
             },
             DomainGroup {
                 index: 1,
-                mask: 0b0100,
+                mask: CpuMask::from_u64(0b0100),
             },
             DomainGroup {
                 index: 2,
-                mask: 0b1000,
+                mask: CpuMask::from_u64(0b1000),
             },
         ]
     {
         return TestResult::Fail("CPUs sharing a core were not grouped together");
     }
-    let groups = core_groups(0b0101, &locations);
+    let groups = core_groups(CpuMask::from_u64(0b0101), &locations);
     if groups.as_slice()
         != [
             DomainGroup {
                 index: 0,
-                mask: 0b0001,
+                mask: CpuMask::from_u64(0b0001),
             },
             DomainGroup {
                 index: 1,
-                mask: 0b0100,
+                mask: CpuMask::from_u64(0b0100),
             },
         ]
     {
         return TestResult::Fail("offline CPUs were grouped");
     }
-    let groups = core_groups(0b11111, &locations);
+    let groups = core_groups(CpuMask::from_u64(0b11111), &locations);
     if groups.as_slice()
         != [DomainGroup {
             index: 0,
-            mask: 0b11111,
+            mask: CpuMask::from_u64(0b11111),
         }]
     {
         return TestResult::Fail("a CPU past the locations did not collapse to one group");
     }
-    if !core_groups(0, &locations).is_empty() {
+    if !core_groups(CpuMask::from_u64(0), &locations).is_empty() {
         return TestResult::Fail("empty online mask produced groups");
     }
     TestResult::Pass
@@ -740,46 +745,56 @@ narf_kernel_test::kernel_test_in!(
 /// one group.
 fn speculation_control_node_groups() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    let groups = node_groups(0b1111, |cpu| Some([0u32, 0, 1, 1][cpu as usize]));
+    let groups = node_groups(CpuMask::from_u64(0b1111), |cpu| {
+        Some([0u32, 0, 1, 1][cpu as usize])
+    });
     if groups.as_slice()
         != [
             DomainGroup {
                 index: 0,
-                mask: 0b0011,
+                mask: CpuMask::from_u64(0b0011),
             },
             DomainGroup {
                 index: 1,
-                mask: 0b1100,
+                mask: CpuMask::from_u64(0b1100),
             },
         ]
     {
         return TestResult::Fail("CPUs sharing a node were not grouped together");
     }
-    let groups = node_groups(0b0101, |cpu| Some([0u32, 0, 1, 1][cpu as usize]));
+    let groups = node_groups(CpuMask::from_u64(0b0101), |cpu| {
+        Some([0u32, 0, 1, 1][cpu as usize])
+    });
     if groups.as_slice()
         != [
             DomainGroup {
                 index: 0,
-                mask: 0b0001,
+                mask: CpuMask::from_u64(0b0001),
             },
             DomainGroup {
                 index: 1,
-                mask: 0b0100,
+                mask: CpuMask::from_u64(0b0100),
             },
         ]
     {
         return TestResult::Fail("offline CPUs were grouped");
     }
-    let groups = node_groups(0b1111, |cpu| if cpu == 2 { None } else { Some(0) });
+    let groups = node_groups(CpuMask::from_u64(0b1111), |cpu| {
+        if cpu == 2 {
+            None
+        } else {
+            Some(0)
+        }
+    });
     if groups.as_slice()
         != [DomainGroup {
             index: 0,
-            mask: 0b1111,
+            mask: CpuMask::from_u64(0b1111),
         }]
     {
         return TestResult::Fail("unknown node did not collapse to one group");
     }
-    if !node_groups(0, |_| Some(0u32)).is_empty() {
+    if !node_groups(CpuMask::from_u64(0), |_| Some(0u32)).is_empty() {
         return TestResult::Fail("empty online mask produced groups");
     }
     TestResult::Pass
@@ -797,25 +812,26 @@ fn speculation_control_expand_mask() -> narf_kernel_test::TestResult {
     let cores = [
         DomainGroup {
             index: 0,
-            mask: 0b0011,
+            mask: CpuMask::from_u64(0b0011),
         },
         DomainGroup {
             index: 1,
-            mask: 0b1100,
+            mask: CpuMask::from_u64(0b1100),
         },
     ];
-    if expand_mask(0b0001, &cores, false) != 0b0001 || expand_mask(0b0101, &cores, false) != 0b0101
+    if expand_mask(CpuMask::from_u64(0b0001), &cores, false) != CpuMask::from_u64(0b0001)
+        || expand_mask(CpuMask::from_u64(0b0101), &cores, false) != CpuMask::from_u64(0b0101)
     {
         return TestResult::Fail("mask expanded on a per-CPU system");
     }
-    if expand_mask(0b0001, &cores, true) != 0b0011
-        || expand_mask(0b0100, &cores, true) != 0b1100
-        || expand_mask(0b0101, &cores, true) != 0b1111
-        || expand_mask(0b0011, &cores, true) != 0b0011
+    if expand_mask(CpuMask::from_u64(0b0001), &cores, true) != CpuMask::from_u64(0b0011)
+        || expand_mask(CpuMask::from_u64(0b0100), &cores, true) != CpuMask::from_u64(0b1100)
+        || expand_mask(CpuMask::from_u64(0b0101), &cores, true) != CpuMask::from_u64(0b1111)
+        || expand_mask(CpuMask::from_u64(0b0011), &cores, true) != CpuMask::from_u64(0b0011)
     {
         return TestResult::Fail("mask did not round up to whole cores");
     }
-    if expand_mask(0, &cores, true) != 0 {
+    if expand_mask(CpuMask::from_u64(0), &cores, true) != CpuMask::from_u64(0) {
         return TestResult::Fail("empty mask expanded");
     }
     TestResult::Pass
@@ -897,7 +913,7 @@ narf_kernel_test::kernel_test_in!(
 #[cfg(target_arch = "x86_64")]
 fn smt_test_locations() -> Option<Vec<super::CpuLocation>> {
     let n = smp::cpu_count().max(1);
-    if n < 4 || smp::online_bitmap() & 0b1111 != 0b1111 {
+    if n < 4 || !CpuMask::from_u64(0b1111).is_subset_of(&smp::online_bitmap()) {
         return None;
     }
     Some(

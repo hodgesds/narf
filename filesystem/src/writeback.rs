@@ -133,6 +133,23 @@ impl<const N: usize> PerCpuCounters<N> {
         }
     }
 
+    /// Zeroed counters on the heap, for counters owned by an object: they
+    /// are a cache line per CPU, 64 KiB at `MAX_CPUS` = 1024, so they are
+    /// never built by value on a kernel stack.
+    pub(crate) fn new_boxed() -> Box<Self> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` has a non-zero size (the per-CPU cells are cache
+        // line aligned). All-zero bytes are `Self::new()`: every field is an
+        // `AtomicI64` holding 0.
+        unsafe {
+            let counters = alloc::alloc::alloc_zeroed(layout).cast::<Self>();
+            if counters.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
+            Box::from_raw(counters)
+        }
+    }
+
     pub(crate) fn add(&self, item: usize, delta: i64) {
         if delta == 0 {
             return;
@@ -791,7 +808,7 @@ pub struct BackingDevInfo {
     /// without waiting for a flusher that never ran.
     dwork_used: AtomicBool,
     /// `wb->stat[]`.
-    stats: PerCpuCounters<4>,
+    stats: Box<PerCpuCounters<4>>,
     /// `wb->completions`: this device's share of recent writeout.
     pub(crate) completions: dirty_throttle::FpropLocal,
     pub(crate) bw_lock: IrqSafeSpinLock<()>,
@@ -871,7 +888,7 @@ impl BackingDevInfo {
             work_lock: IrqSafeSpinLock::new(()),
             pass_lock: Mutex::new(()),
             dwork_used: AtomicBool::new(false),
-            stats: PerCpuCounters::new(),
+            stats: PerCpuCounters::new_boxed(),
             completions: dirty_throttle::FpropLocal::new(),
             bw_lock: IrqSafeSpinLock::new(()),
             bw: WbBandwidth {

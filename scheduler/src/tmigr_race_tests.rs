@@ -159,9 +159,9 @@ async fn actor(a: Actor) {
 /// `n` CPU indices that have never been online, highest first.
 fn dead_cpus(n: usize) -> Vec<usize> {
     let ever = narf_lib::smp::ever_online_bitmap();
-    (1..MAX_CPUS.min(64))
+    (1..MAX_CPUS)
         .rev()
-        .filter(|c| ever & (1u64 << c) == 0)
+        .filter(|&c| !ever.contains(c))
         .take(n)
         .collect()
 }
@@ -263,9 +263,7 @@ fn dump_tmigr_oracle(
 fn race_round(round: u64) -> TestResult {
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    let aps: Vec<usize> = (0..MAX_CPUS.min(64))
-        .filter(|&c| c != me && live & (1u64 << c) != 0)
-        .collect();
+    let aps: Vec<usize> = live.without(me).iter().collect();
     let dead = dead_cpus(MAX_ACTORS);
     let n = aps.len().min(dead.len()).min(MAX_ACTORS);
     if n < 2 {

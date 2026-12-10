@@ -61,8 +61,7 @@ fn idle_history_is_per_cpu() -> TestResult {
     // monotonic and no test can fake it, unlike `cpu_count()` / the
     // online bitmap (`narf_lib::smp::__reset_for_test` falsifies those).
     let ever_online = narf_lib::smp::ever_online_bitmap();
-    let Some(peer) = (0..narf_lib::percpu::MAX_CPUS).find(|i| ever_online & (1u64 << i) == 0)
-    else {
+    let Some(peer) = (0..narf_lib::percpu::MAX_CPUS).find(|&i| !ever_online.contains(i)) else {
         return TestResult::Skip("no never-online CPU to witness per-CPU isolation");
     };
     let (_, hints) = fixture();

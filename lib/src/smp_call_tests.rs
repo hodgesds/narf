@@ -25,13 +25,13 @@ fn smp_call_runs_on_the_target() -> TestResult {
         return TestResult::Fail("an out-of-range CPU must be refused");
     }
     let online = crate::smp::online_bitmap();
-    if let Some(off) = (0..64u32).find(|c| online & (1u64 << c) == 0) {
-        if call_on_cpu(off, whoami, 0) != Err(CallError::Offline) {
+    if let Some(off) = (!online).first() {
+        if call_on_cpu(off as u32, whoami, 0) != Err(CallError::Offline) {
             return TestResult::Fail("an offline CPU must be refused");
         }
     }
-    for cpu in 0..64u32 {
-        if online & (1u64 << cpu) == 0 || cpu == here {
+    for cpu in online.iter().map(|c| c as u32) {
+        if cpu == here {
             continue;
         }
         match call_on_cpu(cpu, whoami, u64::from(cpu) + 1) {

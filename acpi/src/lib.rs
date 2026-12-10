@@ -1783,11 +1783,12 @@ fn copy_into<T: Copy>(dst: &mut T, src: &T) {
     unsafe { core::ptr::copy_nonoverlapping(src, dst, 1) };
 }
 
-fn load_all(cells: &[AtomicU32; MAX_CPUS]) -> [u32; MAX_CPUS] {
-    core::array::from_fn(|i| cells[i].load(Ordering::Acquire))
+/// On the heap: three of these inline would be 12 KiB of stack at 1024 CPUs.
+fn load_all(cells: &[AtomicU32; MAX_CPUS]) -> alloc::vec::Vec<u32> {
+    cells.iter().map(|c| c.load(Ordering::Acquire)).collect()
 }
 
-fn store_all(cells: &[AtomicU32; MAX_CPUS], values: &[u32; MAX_CPUS]) {
+fn store_all(cells: &[AtomicU32; MAX_CPUS], values: &[u32]) {
     for (cell, &v) in cells.iter().zip(values) {
         cell.store(v, Ordering::Release);
     }
@@ -1797,9 +1798,9 @@ fn store_all(cells: &[AtomicU32; MAX_CPUS], values: &[u32; MAX_CPUS]) {
 /// Restored by [`TestStateScope`]'s drop.
 #[derive(Debug)]
 pub struct TestStateScope {
-    cpu_node: [u32; MAX_CPUS],
-    processor_uids: [u32; MAX_CPUS],
-    apic_ids: [u32; MAX_CPUS],
+    cpu_node: alloc::vec::Vec<u32>,
+    processor_uids: alloc::vec::Vec<u32>,
+    apic_ids: alloc::vec::Vec<u32>,
     memory_ranges: alloc::boxed::Box<MemRangeTable>,
     madt: alloc::boxed::Box<MadtTables>,
     hmat: alloc::boxed::Box<HmatTables>,
@@ -3331,6 +3332,38 @@ pub fn __test_parse_iort_body(body: &[u8]) -> u32 {
 pub const MAX_DMAR_DRHDS: usize = 8;
 
 const DMAR_FLAG_INTR_REMAP: u8 = 1 << 0;
+/// DMAR flags bit 1: firmware asks the OS not to use x2APIC with
+/// interrupt remapping (Linux `DMAR_X2APIC_OPT_OUT`).
+const DMAR_FLAG_X2APIC_OPT_OUT: u8 = 1 << 1;
+
+/// Device-scope types (ACPI DMAR, VT-d §8.3.1; Linux
+/// `ACPI_DMAR_SCOPE_TYPE_*`).
+pub const DMAR_SCOPE_ENDPOINT: u8 = 1;
+pub const DMAR_SCOPE_BRIDGE: u8 = 2;
+pub const DMAR_SCOPE_IOAPIC: u8 = 3;
+pub const DMAR_SCOPE_HPET: u8 = 4;
+pub const DMAR_SCOPE_NAMESPACE: u8 = 5;
+
+/// Path elements a [`DmarScope`] keeps; longer paths are dropped.
+pub const DMAR_SCOPE_MAX_PATH: usize = 8;
+
+/// One device scope of a DRHD (VT-d §8.3.1): the device, IOAPIC or HPET
+/// the unit covers. Resolving `path` to a bus number needs PCI config
+/// space (each hop but the last is a bridge whose secondary bus is the
+/// next start bus), so it is left to the consumer.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DmarScope {
+    /// Index of the DRHD in [`copy_dmar_drhds`] order.
+    pub drhd: u8,
+    /// `DMAR_SCOPE_*`.
+    pub kind: u8,
+    /// IOAPIC ID (MADT) / HPET number / ACPI namespace device number.
+    pub enumeration_id: u8,
+    pub start_bus: u8,
+    /// `(device, function)` hops; `path_len` of them are valid.
+    pub path: [(u8, u8); DMAR_SCOPE_MAX_PATH],
+    pub path_len: u8,
+}
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DmarDrhd {
@@ -3343,6 +3376,8 @@ struct DmarTables {
     drhds: [DmarDrhd; MAX_DMAR_DRHDS],
     n_drhds: usize,
     intr_rmp: bool,
+    x2apic_opt_out: bool,
+    scopes: alloc::vec::Vec<DmarScope>,
 }
 
 impl DmarTables {
@@ -3354,7 +3389,37 @@ impl DmarTables {
         }; MAX_DMAR_DRHDS],
         n_drhds: 0,
         intr_rmp: false,
+        x2apic_opt_out: false,
+        scopes: alloc::vec::Vec::new(),
     };
+}
+
+/// The device scopes in `drhd`'s body (from offset 16), tagged with its
+/// index (Linux `dmar_parse_dev_scope`).
+fn parse_dmar_scopes(drhd: u8, mut body: &[u8], out: &mut alloc::vec::Vec<DmarScope>) {
+    while body.len() >= 6 {
+        let len = body[1] as usize;
+        if len < 6 || len > body.len() {
+            break;
+        }
+        let entry = &body[..len];
+        let hops = (len - 6) / 2;
+        if hops <= DMAR_SCOPE_MAX_PATH {
+            let mut s = DmarScope {
+                drhd,
+                kind: entry[0],
+                enumeration_id: entry[4],
+                start_bus: entry[5],
+                path_len: hops as u8,
+                ..DmarScope::default()
+            };
+            for (i, hop) in s.path.iter_mut().take(hops).enumerate() {
+                *hop = (entry[6 + 2 * i], entry[7 + 2 * i]);
+            }
+            out.push(s);
+        }
+        body = &body[len..];
+    }
 }
 
 static DMAR_DATA: IrqSafeSpinLock<DmarTables> = IrqSafeSpinLock::new(DmarTables::EMPTY);
@@ -3367,6 +3432,8 @@ fn parse_dmar_body(body: &[u8]) -> u32 {
         return 0;
     }
     tables.intr_rmp = body[SDT_HEADER_SIZE + 1] & DMAR_FLAG_INTR_REMAP != 0;
+    tables.x2apic_opt_out = body[SDT_HEADER_SIZE + 1] & DMAR_FLAG_X2APIC_OPT_OUT != 0;
+    let mut scopes = alloc::vec::Vec::new();
     let mut cur = SDT_HEADER_SIZE + 12;
     let mut count = 0u32;
     while cur + 4 <= body.len() {
@@ -3394,10 +3461,12 @@ fn parse_dmar_body(body: &[u8]) -> u32 {
                 };
                 tables.n_drhds = i + 1;
                 count += 1;
+                parse_dmar_scopes(i as u8, &entry[16..], &mut scopes);
             }
         }
         cur += len;
     }
+    tables.scopes = scopes;
     count
 }
 
@@ -3451,6 +3520,17 @@ pub fn copy_dmar_drhds(out: &mut [DmarDrhd]) -> usize {
 
 pub fn dmar_intr_remap_supported() -> bool {
     DMAR_DATA.lock().intr_rmp
+}
+
+/// DMAR flags bit 1: firmware asks for xAPIC-format (8-bit) remapped
+/// destinations even with x2APIC enabled (Linux `dmar_x2apic_optout`).
+pub fn dmar_x2apic_opt_out() -> bool {
+    DMAR_DATA.lock().x2apic_opt_out
+}
+
+/// Every DRHD device scope, in table order.
+pub fn dmar_scopes() -> alloc::vec::Vec<DmarScope> {
+    DMAR_DATA.lock().scopes.clone()
 }
 
 #[doc(hidden)]

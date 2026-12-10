@@ -109,6 +109,21 @@ pub unsafe fn eoi() {
     }
 }
 
+/// End of interrupt for `vector`: [`eoi`] at the local APIC, then at the
+/// IOAPIC for a remapped level-triggered line whose redirection entry
+/// carries a remapping index instead of `vector` (Linux
+/// `ioapic_ir_ack_level`; `narf_acpi::ioapic::eoi_vector`, one load for
+/// every other vector).
+///
+/// # Safety
+/// As [`eoi`].
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn eoi_vector(vector: u8) {
+    // SAFETY: the caller's contract.
+    unsafe { eoi() };
+    narf_acpi::ioapic::eoi_vector(vector);
+}
+
 /// Stub: aarch64 GIC EOI lands with the GICv3 skeleton.
 ///
 /// # Safety
@@ -153,7 +168,7 @@ pub fn install_membarrier_ipi() {
 
 /// Raise [`VECTOR_MEMBARRIER`] on every CPU in `targets`.
 #[cfg(target_arch = "x86_64")]
-fn membarrier_poke(targets: u64) {
+fn membarrier_poke(targets: &narf_lib::cpumask::CpuMask) {
     x86_64::apic::send_fixed_ipi(targets, VECTOR_MEMBARRIER);
 }
 
@@ -163,8 +178,8 @@ fn membarrier_poke(targets: u64) {
 /// interrupted without a pending request finds an empty bitmap and returns.
 /// Over-poking costs a spurious IRQ; under-poking would hang the sender.
 #[cfg(target_arch = "aarch64")]
-fn membarrier_poke(targets: u64) {
-    if targets == 0 {
+fn membarrier_poke(targets: &narf_lib::cpumask::CpuMask) {
+    if targets.is_empty() {
         return;
     }
     // SAFETY: GICv3 sysreg interface is online once the boot path has run
@@ -207,10 +222,10 @@ fn resched_ipi() {
 /// The expedite kick (`sync_rcu_exp_select_cpus`' IPIs): the reschedule
 /// vector to every CPU in `mask`.
 #[cfg(target_arch = "x86_64")]
-fn rcu_expedite_kick(mask: u64) {
-    let mask = mask & narf_lib::smp::online_bitmap();
-    if mask != 0 {
-        x86_64::apic::send_fixed_ipi(mask, VECTOR_RESCHED);
+fn rcu_expedite_kick(mask: &narf_lib::cpumask::CpuMask) {
+    let mask = *mask & narf_lib::smp::online_bitmap();
+    if !mask.is_empty() {
+        x86_64::apic::send_fixed_ipi(&mask, VECTOR_RESCHED);
     }
 }
 
@@ -226,7 +241,10 @@ pub fn rcu_expedite_ipi() {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn ipi_fanout_bridge(req: narf_memory::tlb_shootdown::ShootdownRequest, targets: u64) {
+fn ipi_fanout_bridge(
+    req: narf_memory::tlb_shootdown::ShootdownRequest,
+    targets: &narf_lib::cpumask::CpuMask,
+) {
     if narf_lib::smp::cpu_count() <= 1 {
         return;
     }
@@ -272,7 +290,10 @@ fn ipi_fanout_bridge(req: narf_memory::tlb_shootdown::ShootdownRequest, targets:
 }
 
 #[cfg(target_arch = "aarch64")]
-fn ipi_fanout_bridge(_req: narf_memory::tlb_shootdown::ShootdownRequest, _targets: u64) {
+fn ipi_fanout_bridge(
+    _req: narf_memory::tlb_shootdown::ShootdownRequest,
+    _targets: &narf_lib::cpumask::CpuMask,
+) {
     if narf_lib::smp::cpu_count() <= 1 {
         return;
     }
@@ -285,13 +306,19 @@ fn ipi_fanout_bridge(_req: narf_memory::tlb_shootdown::ShootdownRequest, _target
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn ipi_fanout_bridge(_req: narf_memory::tlb_shootdown::ShootdownRequest, _targets: u64) {}
+fn ipi_fanout_bridge(
+    _req: narf_memory::tlb_shootdown::ShootdownRequest,
+    _targets: &narf_lib::cpumask::CpuMask,
+) {
+}
 
 /// Per-arch CPU "target id" used in MSI / MSI-X routing fields.
 ///
 /// On x86_64 this is the local x2APIC ID (read from MSR 0x802),
 /// which is what an MSI-X table entry's upper-address field
-/// expects. On aarch64 it is the GICv3 collection / affinity
+/// expects, when a device interrupt can name it ([`msi_max_apic_id`]); on a CPU
+/// whose ID is wider it is the boot CPU's, so a driver probed there
+/// still gets a working destination. On aarch64 it is the GICv3 collection / affinity
 /// triple in a form suitable for `GITS_TYPER` routing — until
 /// the ITS skeleton is wired we return 0 so PCIe MSI-X paths
 /// at least compile and pass structural smokes.
@@ -303,7 +330,12 @@ fn ipi_fanout_bridge(_req: narf_memory::tlb_shootdown::ShootdownRequest, _target
 #[inline]
 pub unsafe fn current_cpu_target_id() -> u32 {
     // SAFETY: x2APIC online, MSR 0x802 is read-only.
-    unsafe { current::apic::apic_id() }
+    let apic = unsafe { current::apic::apic_id() };
+    if apic <= msi_max_apic_id() {
+        apic
+    } else {
+        msi_target_apic_id(0)
+    }
 }
 
 /// # Safety
@@ -328,6 +360,76 @@ pub unsafe fn current_cpu_target_id() -> u32 {
 #[inline]
 pub fn apic_id_of_cpu(cpu: usize) -> Option<u32> {
     narf_acpi::apic_id_of_cpu(cpu)
+}
+
+/// Highest APIC ID a compatibility-format device MSI (or IOAPIC entry) can
+/// name: the destination is 8 bits (MSI address bits 19:12), and a wider
+/// x2APIC ID would alias another CPU. Interrupt remapping with 32-bit
+/// destinations lifts it ([`msi_max_apic_id`]). Without that Linux does
+/// not bring such a CPU online at all (`try_to_enable_x2apic` ->
+/// `x2apic_set_max_apicid(255)`); NARF keeps it online for everything but
+/// device vectors.
+#[cfg(target_arch = "x86_64")]
+pub const MSI_MAX_APIC_ID: u32 = 0xFF;
+
+/// Highest APIC ID a device interrupt can name now: any with x2APIC-mode
+/// interrupt remapping ([`x86_64::remap::x2apic`]), else
+/// [`MSI_MAX_APIC_ID`].
+#[cfg(target_arch = "x86_64")]
+pub fn msi_max_apic_id() -> u32 {
+    if x86_64::remap::x2apic() {
+        u32::MAX
+    } else {
+        MSI_MAX_APIC_ID
+    }
+}
+
+/// Whether a device interrupt can carry destination `target` as returned
+/// by [`current_cpu_target_id`] / an APIC ID: on x86_64 at most
+/// [`msi_max_apic_id`] (255 without x2APIC interrupt remapping); any
+/// target elsewhere (an ITS collection, a DeviceID).
+pub fn msi_target_reachable(target: u32) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        target <= msi_max_apic_id()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = target;
+        true
+    }
+}
+
+/// The APIC ID a device MSI aimed at logical CPU `cpu` should carry:
+/// `cpu`'s own when a device interrupt can name it ([`msi_max_apic_id`]),
+/// else the boot CPU's, so the interrupt still lands somewhere. The
+/// identity when the topology is unknown (no MADT), as callers did before.
+#[cfg(target_arch = "x86_64")]
+pub fn msi_target_apic_id(cpu: usize) -> u32 {
+    let max = msi_max_apic_id();
+    apic_id_of_cpu(cpu)
+        .filter(|&apic| apic <= max)
+        .or_else(|| apic_id_of_cpu(0))
+        .unwrap_or(cpu as u32)
+}
+
+/// Whether a device interrupt can be aimed at logical CPU `cpu` (its APIC
+/// ID is at most [`msi_max_apic_id`]).
+#[cfg(target_arch = "x86_64")]
+pub fn msi_reaches_cpu(cpu: usize) -> bool {
+    apic_id_of_cpu(cpu).map_or(cpu as u32, |apic| apic) <= msi_max_apic_id()
+}
+
+/// aarch64 stub: no APIC; the ITS DeviceID callers pass is 0.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn msi_target_apic_id(_cpu: usize) -> u32 {
+    0
+}
+
+/// aarch64 stub: an ITS event can be moved to any CPU's collection.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn msi_reaches_cpu(_cpu: usize) -> bool {
+    true
 }
 
 /// Logical CPU id of the processor with APIC ID `apic` (inverse of

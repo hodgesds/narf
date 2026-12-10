@@ -31,6 +31,7 @@ use alloc::sync::Arc;
 use core::any::{Any, TypeId};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::cpumask::CpuMask;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1018,10 +1019,10 @@ pub(crate) fn __reset_balance_state_for_test() {
 /// One `ClassScheduler` balance pass for `cpu`. Picks the least-loaded peer (idle
 /// preferred) and, only on a clear imbalance, sheds one runnable, un-pinned,
 /// non-user task whose affinity permits that peer. Kept cheap for the tick path:
-/// an O(1) `len()` early-out, one O(1)-per-peer `peer_loads` snapshot, then a
-/// SINGLE local-queue scan that both counts runnable work and finds the shed
-/// candidate for the chosen target. `#[inline(never)]` keeps the `MAX_CPUS`-wide
-/// `CpuLoad` buffer off the common-tick stack frame.
+/// an O(1) `len()` early-out, O(1)-per-peer load visits (`for_each_peer_load`,
+/// no `MAX_CPUS`-wide buffer: at 1024 CPUs that alone would fill the 16 KiB IRQ
+/// stack this runs on), then a SINGLE local-queue scan that both counts
+/// runnable work and finds the shed candidate for the chosen target.
 #[inline(never)]
 fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     // Cheap gate: fewer than two queued tasks can never leave a runnable task
@@ -1029,14 +1030,7 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     if queue.len() < 2 {
         return;
     }
-    let mut buf = [CpuLoad {
-        cpu: CpuId(0),
-        nr_queued: 0,
-        idle: false,
-        vfloor: 0,
-    }; narf_lib::percpu::MAX_CPUS];
-    let loads = crate::peer_loads(&mut buf);
-    // `peer_loads` already excludes this CPU's own (lock-contended) entry as busy
+    // The load visits already exclude this CPU's own (lock-contended) entry as busy
     // and reports only Active/Idle peers; pick the lightest, idle preferred.
     // Among equals, a CPU whose SMT siblings are idle too comes before the
     // idle thread of a busy core (Linux `should_we_balance`), and under asym
@@ -1044,10 +1038,10 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     // next anyway.
     let topology = crate::topology::current();
     let (smt, asym) = (topology.smt_active(), topology.asym_packing());
-    let (mut present, mut idle) = (0u64, 0u64);
+    let (mut present, mut idle) = (CpuMask::EMPTY, CpuMask::EMPTY);
     if smt {
-        for load in loads.iter().filter(|l| l.cpu.0 < u64::BITS) {
-            present |= 1u64 << load.cpu.0;
+        crate::for_each_peer_load(|load| {
+            present.set(load.cpu.0 as usize);
             // `load.idle` is only CPU_HALTED: a halted CPU with a task staged
             // in its wake inbox / wake list (nr_queued == 0, not in READY)
             // is not an idle core. Use the same test every other placement
@@ -1056,12 +1050,12 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
             let available =
                 load.idle && load.nr_queued == 0 && crate::cpu_available_idle(load.cpu.0 as usize);
             if available {
-                idle |= 1u64 << load.cpu.0;
+                idle.set(load.cpu.0 as usize);
             }
-        }
+        });
     }
-    let sibling_idle = |c: usize| present & (1u64 << c) == 0 || idle & (1u64 << c) != 0;
-    let Some(target) = loads.iter().filter(|l| l.cpu != cpu).min_by_key(|l| {
+    let sibling_idle = |c: usize| !present.contains(c) || idle.contains(c);
+    let rank = |l: &CpuLoad| {
         let c = l.cpu.0 as usize;
         (
             l.nr_queued,
@@ -1069,7 +1063,19 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
             smt && !topology.is_core_idle(c, &sibling_idle),
             core::cmp::Reverse(if asym { topology.core_prio(c) } else { 0 }),
         )
-    }) else {
+    };
+    // The first least-ranked peer, as `min_by_key` would pick.
+    let mut best = None;
+    crate::for_each_peer_load(|load| {
+        if load.cpu == cpu {
+            return;
+        }
+        let key = rank(&load);
+        if best.as_ref().is_none_or(|(k, _)| key < *k) {
+            best = Some((key, load));
+        }
+    });
+    let Some((_, target)) = best else {
         return;
     };
     // Single local scan: count runnable work AND remember the first task that

@@ -111,53 +111,143 @@ unsafe fn signal_copy_bytes_to_user(dst: u64, src: &[u8]) -> bool {
 ///
 /// Off by default — build with `--features stall-watchdog`. Per tick it
 /// costs a few relaxed stores; the checks run once per second on one CPU.
+/// Size the stall watchdog for the CPUs discovery reported; see `stall_wd`.
+#[cfg(feature = "stall-watchdog")]
+pub fn stall_watchdog_init() {
+    stall_wd::init();
+}
+
 #[cfg(feature = "stall-watchdog")]
 mod stall_wd {
+    use alloc::boxed::Box;
     use core::fmt::Write as _;
-    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
     use narf_console::TrapWriter;
     use narf_observability::watchdog::{
         per_sec, permille, CpuSample, IrqShare, IrqStormWatch, Lockup, LockupWatch, RunnableSample,
         RunnableWatch, IRQ_TOP_N, RUNNABLE_THRESH_SECS, WATCHDOG_THRESH_SECS,
     };
 
-    const MAXC: usize = 16;
-    // Last interrupted RIP / CPL per CPU, recorded every tick.
-    static LAST_RIP: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static LAST_CPL: [AtomicU8; MAXC] = [const { AtomicU8::new(0) }; MAXC];
-    static LAST_TASK: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static LAST_STAGE: [AtomicU8; MAXC] = [const { AtomicU8::new(0) }; MAXC];
-    // NMI-sampled RIP/CS per CPU + a seq bumped on each sample. The trap-entry
-    // LAST_RIP above only updates when a CPU takes a trap; a CPU wedged in an
-    // IF=0 spin takes none, so its LAST_RIP stays 0 and hides the spin site.
-    // The dump NMIs such a CPU (non-maskable → lands anyway) and the NMI handler
-    // records its interrupted RIP here, revealing exactly where it is stuck.
-    static NMI_RIP: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static NMI_CS: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static NMI_SEQ: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
+    const NVEC: usize = narf_interrupts::NUM_VECTORS;
+
+    /// One CPU's watchdog state.
+    struct CpuWd {
+        // Last interrupted RIP / CPL / task / trap stage, recorded every tick.
+        last_rip: AtomicU64,
+        last_cpl: AtomicU8,
+        last_task: AtomicU64,
+        last_stage: AtomicU8,
+        // NMI-sampled RIP/CS + a seq bumped on each sample. `last_rip` only
+        // updates when the CPU takes a trap; a CPU wedged in an IF=0 spin
+        // takes none, so its `last_rip` stays stale and hides the spin site.
+        // The dump NMIs such a CPU (non-maskable → lands anyway) and the NMI
+        // handler records its interrupted RIP here, revealing where it is
+        // stuck. `nmi_mark` is the seq the dump saw before asking.
+        nmi_rip: AtomicU64,
+        nmi_cs: AtomicU64,
+        nmi_seq: AtomicU64,
+        nmi_mark: AtomicU64,
+        /// Linux `watchdog_timer_fn` (kernel/watchdog.c): a pinned hard
+        /// hrtimer on every CPU every `sample_period` (`watchdog_thresh * 2
+        /// / 5`, 4 s), tickless idle or not. Its interrupt runs [`tick`], so
+        /// the detectors keep running when every CPU idles, and every CPU
+        /// takes an interrupt at least that often, as on Linux. Armed by the
+        /// CPU's own first tick.
+        timer: narf_scheduler::narf_time::hrtimer::HrTimer,
+        // ── hard-IRQ share (see `irq_sample`) ──
+        /// This CPU's count of each vector at the last window.
+        irq_base: [AtomicU64; NVEC],
+        irq_hard_base: AtomicU64,
+        irq_masked_base: AtomicU64,
+        /// The last window: interrupts per second, hard-IRQ time in tenths
+        /// of a percent, soft-masked arrivals per second, and the busiest
+        /// vectors with their rates.
+        irq_rate: AtomicU64,
+        irq_hard_pm: AtomicU64,
+        irq_masked_rate: AtomicU64,
+        irq_top: [AtomicU64; IRQ_TOP_N],
+    }
+
+    impl CpuWd {
+        const fn new() -> Self {
+            Self {
+                last_rip: AtomicU64::new(0),
+                last_cpl: AtomicU8::new(0),
+                last_task: AtomicU64::new(0),
+                last_stage: AtomicU8::new(0),
+                nmi_rip: AtomicU64::new(0),
+                nmi_cs: AtomicU64::new(0),
+                nmi_seq: AtomicU64::new(0),
+                nmi_mark: AtomicU64::new(0),
+                timer: narf_scheduler::narf_time::hrtimer::HrTimer::new(
+                    wd_timer_fn,
+                    narf_scheduler::narf_time::hrtimer::ClockId::Monotonic,
+                    narf_scheduler::narf_time::hrtimer::HrtimerMode::ABS_HARD,
+                ),
+                irq_base: [const { AtomicU64::new(0) }; NVEC],
+                irq_hard_base: AtomicU64::new(0),
+                irq_masked_base: AtomicU64::new(0),
+                irq_rate: AtomicU64::new(0),
+                irq_hard_pm: AtomicU64::new(0),
+                irq_masked_rate: AtomicU64::new(0),
+                irq_top: [const { AtomicU64::new(0) }; IRQ_TOP_N],
+            }
+        }
+    }
+
+    /// Every CPU's state and the detectors, sized at [`init`] for the CPUs
+    /// the firmware reported (`cpu_id_bound`) and never freed: the hrtimers
+    /// in it stay queued for the life of the system. About 2.3 KiB a CPU,
+    /// most of it the per-vector baselines, so a static sized for
+    /// `MAX_CPUS` would cost megabytes on a machine with a handful.
+    struct State {
+        cpus: Box<[CpuWd]>,
+        lockup: LockupWatch,
+        runnable: RunnableWatch,
+        storm: IrqStormWatch,
+    }
+
+    static STATE: AtomicPtr<State> = AtomicPtr::new(core::ptr::null_mut());
+
+    fn state() -> Option<&'static State> {
+        // SAFETY: published once by `init`, leaked, never freed or moved.
+        unsafe { STATE.load(Ordering::Acquire).as_ref() }
+    }
+
+    fn cpu_wd(cpu: usize) -> Option<&'static CpuWd> {
+        state()?.cpus.get(cpu)
+    }
+
+    /// Size the watchdog for the CPUs discovery reported. Called once on the
+    /// boot CPU after the CPU count is known and before the APs start; ticks
+    /// before it are not watched. A CPU numbered past that bound (none is
+    /// brought up past it) is never watched.
+    pub fn init() {
+        if state().is_some() {
+            return;
+        }
+        let n = narf_lib::smp::cpu_id_bound();
+        let cpus: Box<[CpuWd]> = (0..n).map(|_| CpuWd::new()).collect();
+        let st = Box::new(State {
+            cpus,
+            lockup: LockupWatch::new(n),
+            runnable: RunnableWatch::new(n),
+            storm: IrqStormWatch::new(n),
+        });
+        let _ = writeln!(TrapWriter, "STALL-WD: watching {n} CPU(s)");
+        STATE.store(Box::into_raw(st), Ordering::Release);
+    }
 
     /// Record the interrupted RIP/CS of the current CPU from an NMI trap frame.
     /// Called from the NMI dispatch (vector 2) so the stuck-CPU probe can read
     /// where a wedged CPU is spinning. Lock-free (NMI context).
     pub fn record_nmi(cpu: usize, rip: u64, cs: u64) {
-        if cpu < MAXC {
-            NMI_RIP[cpu].store(rip, Ordering::Relaxed);
-            NMI_CS[cpu].store(cs, Ordering::Relaxed);
-            NMI_SEQ[cpu].fetch_add(1, Ordering::Release);
+        if let Some(c) = cpu_wd(cpu) {
+            c.nmi_rip.store(rip, Ordering::Relaxed);
+            c.nmi_cs.store(cs, Ordering::Relaxed);
+            c.nmi_seq.fetch_add(1, Ordering::Release);
         }
     }
-    /// Linux `watchdog_timer_fn` (kernel/watchdog.c): a pinned hard hrtimer
-    /// on every CPU every `sample_period` (`watchdog_thresh * 2 / 5`, 4 s),
-    /// tickless idle or not. Its interrupt runs [`tick`], so the detectors
-    /// keep running when every CPU idles, and every CPU takes an interrupt
-    /// at least that often, as on Linux. Armed by each CPU's own first tick.
-    static WD_TIMER: [narf_scheduler::narf_time::hrtimer::HrTimer; MAXC] = [const {
-        narf_scheduler::narf_time::hrtimer::HrTimer::new(
-            wd_timer_fn,
-            narf_scheduler::narf_time::hrtimer::ClockId::Monotonic,
-            narf_scheduler::narf_time::hrtimer::HrtimerMode::ABS_HARD,
-        )
-    }; MAXC];
     /// `sample_period` in ns (0 until the first tick reads the parameters,
     /// and while the detectors are disabled).
     static SAMPLE_PERIOD_NS: AtomicU64 = AtomicU64::new(0);
@@ -175,17 +265,18 @@ mod stall_wd {
     }
 
     /// Arm this CPU's watchdog hrtimer if it is not queued (`watchdog_enable`).
-    fn arm_wd_timer(cpu: usize, p: &Params) {
+    fn arm_wd_timer(c: &'static CpuWd, p: &Params) {
         let period = p.thresh_ns.saturating_mul(2) / 5;
-        if period == 0 || cpu >= MAXC || WD_TIMER[cpu].is_queued() {
+        if period == 0 || c.timer.is_queued() {
             return;
         }
         SAMPLE_PERIOD_NS.store(period, Ordering::Relaxed);
         let first = narf_scheduler::narf_time::monotonic_ns().saturating_add(period);
-        // SAFETY: the timer is a static: it never moves and is never freed.
+        // SAFETY: the timer lives in the leaked `State`: it never moves and
+        // is never freed.
         unsafe {
             narf_scheduler::narf_time::hrtimer::hrtimer_start_range_ns(
-                &WD_TIMER[cpu],
+                &c.timer,
                 first,
                 0,
                 narf_scheduler::narf_time::hrtimer::HrtimerMode::ABS_PINNED,
@@ -198,8 +289,6 @@ mod stall_wd {
     /// Check windows run so far (~1 s each).
     static WINDOWS: AtomicU64 = AtomicU64::new(0);
     static RCU_REPORTED: AtomicBool = AtomicBool::new(false);
-    static LOCKUP: LockupWatch<MAXC> = LockupWatch::new();
-    static RUNNABLE: RunnableWatch<MAXC> = RunnableWatch::new();
     /// Monotonic ns of the last hung-task scan (0 before the first).
     static HUNG_LAST_SCAN_NS: AtomicU64 = AtomicU64::new(0);
     /// `sysctl_hung_task_warnings`: reports left (set from [`params`]).
@@ -283,13 +372,17 @@ mod stall_wd {
     /// `cs` and `rip`. Records this CPU's last RIP/CPL, then (rate-limited
     /// to ~once/second, on whatever CPU ticks) runs the detectors.
     pub fn tick(cs: u64, rip: u64) {
+        let Some(st) = state() else {
+            return;
+        };
         let cpu = narf_lib::percpu::current_cpu();
-        if cpu < MAXC {
-            LAST_STAGE[cpu].store(1, Ordering::Relaxed);
-            LAST_RIP[cpu].store(rip, Ordering::Relaxed);
-            LAST_CPL[cpu].store((cs & 3) as u8, Ordering::Relaxed);
-            LAST_TASK[cpu].store(narf_scheduler::current_task_id().raw(), Ordering::Relaxed);
-            arm_wd_timer(cpu, &params());
+        if let Some(c) = st.cpus.get(cpu) {
+            c.last_stage.store(1, Ordering::Relaxed);
+            c.last_rip.store(rip, Ordering::Relaxed);
+            c.last_cpl.store((cs & 3) as u8, Ordering::Relaxed);
+            c.last_task
+                .store(narf_scheduler::current_task_id().raw(), Ordering::Relaxed);
+            arm_wd_timer(c, &params());
         }
         // User-mode sampling profile. The census can say a task is
         // COMPUTING rather than stalled; only this says what it is
@@ -404,10 +497,11 @@ mod stall_wd {
         let p = params();
         const RCU_CRITICAL_NS: u64 = 1_000_000_000;
         let rcu_stalled = narf_rcu::stalled_cpu_mask(now_ns, RCU_CRITICAL_NS);
-        if rcu_stalled != 0 && !RCU_REPORTED.swap(true, Ordering::Relaxed) {
+        if !rcu_stalled.is_empty() && !RCU_REPORTED.swap(true, Ordering::Relaxed) {
             let _ = writeln!(
                 TrapWriter,
-                "STALL-WD: RCU quiescent-state timeout mask={rcu_stalled:#x}"
+                "STALL-WD: RCU quiescent-state timeout cpus={}",
+                rcu_stalled.list()
             );
             dump();
             // Linux warns on an RCU CPU stall and continues, and panics only
@@ -421,10 +515,10 @@ mod stall_wd {
                 panic!("STALL-WD: RCU quiescent-state timeout");
             }
         }
-        irq_sample();
-        lockup_check(now_ns, &p);
-        runnable_check(&p);
-        long_run_delay_check();
+        irq_sample(st);
+        lockup_check(st, now_ns, &p);
+        runnable_check(st, &p);
+        long_run_delay_check(st);
         hung_task_check(now_ns, &p);
         // Past boot (window 20 ≈ 20 s uptime): early-boot readiness churn is
         // not a lost wakeup.
@@ -434,9 +528,8 @@ mod stall_wd {
     }
 
     pub fn stage(value: u8) {
-        let cpu = narf_lib::percpu::current_cpu();
-        if cpu < MAXC {
-            LAST_STAGE[cpu].store(value, Ordering::Relaxed);
+        if let Some(c) = cpu_wd(narf_lib::percpu::current_cpu()) {
+            c.last_stage.store(value, Ordering::Relaxed);
         }
     }
 
@@ -515,27 +608,12 @@ mod stall_wd {
     // lockup — the CPU still schedules between interrupts — so every dump
     // and lockup report says how much of each CPU interrupts are taking.
 
-    const NVEC: usize = narf_interrupts::NUM_VECTORS;
-    /// Each CPU's count of each vector at the last window.
-    static IRQ_BASE: [[AtomicU64; NVEC]; MAXC] =
-        [const { [const { AtomicU64::new(0) }; NVEC] }; MAXC];
     /// Each vector's all-CPU count at the last window: an unchanged vector
     /// skips the per-CPU reads.
     static IRQ_GLOBAL_BASE: [AtomicU64; NVEC] = [const { AtomicU64::new(0) }; NVEC];
-    static IRQ_HARD_BASE: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static IRQ_MASKED_BASE: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
     /// Cycle counter at the last window; 0 before the first.
     static IRQ_LAST_CYC: AtomicU64 = AtomicU64::new(0);
-    /// The last window, per CPU: interrupts per second, hard-IRQ time in
-    /// tenths of a percent, soft-masked arrivals per second, and the
-    /// busiest vectors with their rates.
-    static IRQ_RATE: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static IRQ_HARD_PM: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static IRQ_MASKED_RATE: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
-    static IRQ_TOP: [[AtomicU64; IRQ_TOP_N]; MAXC] =
-        [const { [const { AtomicU64::new(0) }; IRQ_TOP_N] }; MAXC];
     static IRQ_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
-    static IRQ_STORM: IrqStormWatch<MAXC> = IrqStormWatch::new();
 
     /// Pack a top-vector entry: vector in the top byte, rate below.
     fn pack_top(vector: u8, rate: u64) -> u64 {
@@ -545,47 +623,60 @@ mod stall_wd {
     /// Sample every CPU's interrupts over the window just ended and report
     /// a sustained storm. Lock-free reads and relaxed stores only; no
     /// allocation.
-    fn irq_sample() {
+    fn irq_sample(st: &State) {
         let now = narf_scheduler::narf_time::now_cycles();
         let last = IRQ_LAST_CYC.swap(now, Ordering::Relaxed);
         let elapsed_cyc = now.saturating_sub(last);
         let elapsed_ns = narf_scheduler::narf_time::cycles_to_ns(elapsed_cyc);
-        let mut shares = [IrqShare::default(); MAXC];
+        // The vectors that fired anywhere this window; only they are read
+        // per CPU. A vector whose total did not move moved on no CPU.
+        let mut changed = [0u64; NVEC.div_ceil(64)];
         for (v, global) in IRQ_GLOBAL_BASE.iter().enumerate() {
             let total = narf_interrupts::fire_count(v as u8);
-            if global.swap(total, Ordering::Relaxed) == total {
-                continue;
+            if global.swap(total, Ordering::Relaxed) != total {
+                changed[v / 64] |= 1 << (v % 64);
             }
-            for (cpu, share) in shares.iter_mut().enumerate() {
+        }
+        let fired = || {
+            changed.iter().enumerate().flat_map(|(w, &bits)| {
+                (0..64)
+                    .filter(move |b| bits & (1 << b) != 0)
+                    .map(move |b| w * 64 + b)
+            })
+        };
+        // One CPU at a time, so the scratch is one share, not one per CPU.
+        for (cpu, c) in st.cpus.iter().enumerate() {
+            let mut share = IrqShare::default();
+            for v in fired() {
                 let count = narf_interrupts::fire_count_on_cpu(v as u8, cpu);
-                let delta = count.wrapping_sub(IRQ_BASE[cpu][v].swap(count, Ordering::Relaxed));
+                let delta = count.wrapping_sub(c.irq_base[v].swap(count, Ordering::Relaxed));
                 share.add(v as u8, delta);
             }
-        }
-        if last == 0 {
-            // The first window only takes the baseline.
-            return;
-        }
-        IRQ_WINDOW_MS.store(elapsed_ns / 1_000_000, Ordering::Relaxed);
-        for (cpu, share) in shares.iter().enumerate() {
+            if last == 0 {
+                // The first window only takes the baseline.
+                continue;
+            }
             if cpu != 0 && !narf_lib::smp::is_online(cpu as u32) {
                 continue;
             }
             let hard = narf_scheduler::hardirq_cycles(narf_scheduler::CpuId(cpu as u32));
-            let hard_delta = hard.saturating_sub(IRQ_HARD_BASE[cpu].swap(hard, Ordering::Relaxed));
+            let hard_delta = hard.saturating_sub(c.irq_hard_base.swap(hard, Ordering::Relaxed));
             let masked = narf_interrupts::dispatch::masked_arrivals_on_cpu(cpu);
             let masked_delta =
-                masked.saturating_sub(IRQ_MASKED_BASE[cpu].swap(masked, Ordering::Relaxed));
-            IRQ_RATE[cpu].store(per_sec(share.total, elapsed_ns), Ordering::Relaxed);
-            IRQ_HARD_PM[cpu].store(permille(hard_delta, elapsed_cyc), Ordering::Relaxed);
-            IRQ_MASKED_RATE[cpu].store(per_sec(masked_delta, elapsed_ns), Ordering::Relaxed);
-            for (slot, &(v, count)) in IRQ_TOP[cpu].iter().zip(share.top.iter()) {
+                masked.saturating_sub(c.irq_masked_base.swap(masked, Ordering::Relaxed));
+            c.irq_rate
+                .store(per_sec(share.total, elapsed_ns), Ordering::Relaxed);
+            c.irq_hard_pm
+                .store(permille(hard_delta, elapsed_cyc), Ordering::Relaxed);
+            c.irq_masked_rate
+                .store(per_sec(masked_delta, elapsed_ns), Ordering::Relaxed);
+            for (slot, &(v, count)) in c.irq_top.iter().zip(share.top.iter()) {
                 slot.store(pack_top(v, per_sec(count, elapsed_ns)), Ordering::Relaxed);
             }
             let busiest = share
                 .busiest()
                 .map(|(v, count)| (v, per_sec(count, elapsed_ns)));
-            if let Some((v, windows)) = IRQ_STORM.observe(cpu, busiest) {
+            if let Some((v, windows)) = st.storm.observe(cpu, busiest) {
                 let rate = busiest.map_or(0, |(_, r)| r);
                 let _ = writeln!(
                     TrapWriter,
@@ -595,36 +686,39 @@ mod stall_wd {
                 irq_line(cpu);
             }
         }
+        if last != 0 {
+            IRQ_WINDOW_MS.store(elapsed_ns / 1_000_000, Ordering::Relaxed);
+        }
     }
 
     /// One CPU's interrupt share over the last window, for the dump and
     /// the lockup reports. One `writeln!`, so one record: it reaches the
     /// console whole, never split by another CPU's line.
     fn irq_line(cpu: usize) {
-        if cpu >= MAXC {
+        let Some(c) = cpu_wd(cpu) else {
             return;
-        }
-        let pm = IRQ_HARD_PM[cpu].load(Ordering::Relaxed);
+        };
+        let pm = c.irq_hard_pm.load(Ordering::Relaxed);
         let _ = writeln!(
             TrapWriter,
             "STALL-WD   irq cpu={cpu} rate={}/s hardirq={}.{}% masked_arrivals={}/s window_ms={} top={}",
-            IRQ_RATE[cpu].load(Ordering::Relaxed),
+            c.irq_rate.load(Ordering::Relaxed),
             pm / 10,
             pm % 10,
-            IRQ_MASKED_RATE[cpu].load(Ordering::Relaxed),
+            c.irq_masked_rate.load(Ordering::Relaxed),
             IRQ_WINDOW_MS.load(Ordering::Relaxed),
-            TopVectors(cpu),
+            TopVectors(c),
         );
     }
 
     /// The `top=` field of [`irq_line`]: `vector:rate/s(handler) ...`, or
     /// `none`.
-    struct TopVectors(usize);
+    struct TopVectors(&'static CpuWd);
 
     impl core::fmt::Display for TopVectors {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             let mut any = false;
-            for slot in &IRQ_TOP[self.0] {
+            for slot in &self.0.irq_top {
                 let packed = slot.load(Ordering::Relaxed);
                 let (v, rate) = ((packed >> 56) as u8, packed & ((1 << 56) - 1));
                 if rate == 0 {
@@ -646,14 +740,14 @@ mod stall_wd {
 
     /// Linux's soft/hard-lockup detectors over every CPU (see the module
     /// note). The checking CPU samples the others, like the buddy detector.
-    fn lockup_check(now_ns: u64, p: &Params) {
-        if !LOCKUP.begin_round(now_ns, p.thresh_ns) {
+    fn lockup_check(st: &State, now_ns: u64, p: &Params) {
+        if !st.lockup.begin_round(now_ns, p.thresh_ns) {
             return;
         }
         let reporter = narf_lib::percpu::current_cpu();
         let mut dump_due = false;
         let mut soft = false;
-        for (cpu, last_task) in LAST_TASK.iter().enumerate() {
+        for (cpu, c) in st.cpus.iter().enumerate() {
             let online = cpu == 0 || narf_lib::smp::is_online(cpu as u32);
             let (passes, halted) = narf_scheduler::dbg_cpu_sched_passes(cpu);
             let perf = narf_lib::perf::snapshot_cpu(cpu);
@@ -666,8 +760,8 @@ mod stall_wd {
                 // Only a halted CPU is judged on it (an executor lockup).
                 runnable: halted && narf_scheduler::dbg_cpu_runnable(cpu),
             };
-            let task = TaskName(last_task.load(Ordering::Relaxed));
-            match LOCKUP.observe(cpu, &sample, now_ns, p.thresh_ns) {
+            let task = TaskName(c.last_task.load(Ordering::Relaxed));
+            match st.lockup.observe(cpu, &sample, now_ns, p.thresh_ns) {
                 None => {}
                 Some(Lockup::Soft { stuck_ns, first }) => {
                     let _ = writeln!(
@@ -713,8 +807,8 @@ mod stall_wd {
     /// wake whose kick never reached its CPU (rescued by a later interrupt,
     /// at worst the watchdog hrtimer) or a CPU that stopped scheduling. The
     /// scheduler keeps each CPU's longest such delay; report and clear it.
-    fn long_run_delay_check() {
-        for cpu in 0..MAXC {
+    fn long_run_delay_check(st: &State) {
+        for cpu in 0..st.cpus.len() {
             if cpu != 0 && !narf_lib::smp::is_online(cpu as u32) {
                 continue;
             }
@@ -735,11 +829,11 @@ mod stall_wd {
     /// once per stall, with the CPU's state and the full dump (whose NMI
     /// sample names where the CPU is instead): Linux follows a workqueue
     /// lockup with `show_cpu_pool_hog`'s backtrace of what holds the CPU.
-    fn runnable_check(p: &Params) {
+    fn runnable_check(st: &State, p: &Params) {
         let thresh = narf_scheduler::narf_time::ns_to_cycles(p.runnable_thresh_ns);
         let now = narf_scheduler::narf_time::now_cycles();
         let mut dump_due = false;
-        for (cpu, last_rip) in LAST_RIP.iter().enumerate() {
+        for (cpu, c) in st.cpus.iter().enumerate() {
             let online = cpu == 0 || narf_lib::smp::is_online(cpu as u32);
             let oldest = if online && p.runnable_thresh_ns != 0 {
                 narf_scheduler::dbg_oldest_runnable(cpu)
@@ -750,7 +844,7 @@ mod stall_wd {
                 task: o.task,
                 since: o.since_cycles,
             });
-            let (Some(o), Some(waited)) = (oldest, RUNNABLE.observe(cpu, sample, now, thresh))
+            let (Some(o), Some(waited)) = (oldest, st.runnable.observe(cpu, sample, now, thresh))
             else {
                 continue;
             };
@@ -767,16 +861,16 @@ mod stall_wd {
             let (passes, halted) = narf_scheduler::dbg_cpu_sched_passes(cpu);
             let _ = writeln!(
                 TrapWriter,
-                "      task={} queued={} spawned={}:{} affinity={:#x} allowed_here={} origin={}",
+                "      task={} queued={} spawned={}:{} affinity={} allowed_here={} origin={}",
                 o.task,
                 o.hold.as_str(),
                 o.site.file(),
                 o.site.line(),
-                o.affinity,
+                o.affinity.list(),
                 o.allowed,
                 o.origin
             );
-            let rip = last_rip.load(Ordering::Relaxed);
+            let rip = c.last_rip.load(Ordering::Relaxed);
             let _ = writeln!(
                 TrapWriter,
                 "      CPU#{cpu}: current=[{}] halted={halted} sched_passes={passes} last_tick_rip={:#x} ({})",
@@ -874,7 +968,8 @@ mod stall_wd {
                 Some((awake, home, qlen, aff, qcpu, allowed)) => {
                     let _ = writeln!(
                         TrapWriter,
-                        "STALL-WD   slot tid={tid} awake={awake} home_cpu={home} qlen={qlen} aff={aff:#x} queued_on={qcpu} cpu_allowed={allowed}"
+                        "STALL-WD   slot tid={tid} awake={awake} home_cpu={home} qlen={qlen} aff={} queued_on={qcpu} cpu_allowed={allowed}",
+                        aff.list()
                     );
                 }
                 None => {
@@ -923,6 +1018,9 @@ mod stall_wd {
     /// healthy interruptible park is what every idle task looks like and
     /// says nothing about a stall.
     fn dump() {
+        let Some(st) = state() else {
+            return;
+        };
         let reporter = narf_lib::percpu::current_cpu();
         let (ipi_sent, ipi_skip) = narf_scheduler::dbg_resched_counts();
         let _ = writeln!(
@@ -938,9 +1036,8 @@ mod stall_wd {
         // have anything else queued, so being awake is reason enough. Bounded
         // wait for the samples.
         {
-            let before: [u64; MAXC] = core::array::from_fn(|c| NMI_SEQ[c].load(Ordering::Acquire));
-            let mut targeted: u64 = 0;
-            for cpu in 0..MAXC {
+            let mut targeted = narf_lib::cpumask::CpuMask::EMPTY;
+            for (cpu, c) in st.cpus.iter().enumerate() {
                 if cpu == reporter || (cpu != 0 && !narf_lib::smp::is_online(cpu as u32)) {
                     continue;
                 }
@@ -949,23 +1046,23 @@ mod stall_wd {
                     continue; // idle in HLT with interrupts on — not a spin
                 }
                 if let Some(apic) = narf_acpi::apic_id_of_cpu(cpu) {
+                    c.nmi_mark
+                        .store(c.nmi_seq.load(Ordering::Acquire), Ordering::Relaxed);
                     // SAFETY: LAPIC initialised at boot.
                     unsafe {
                         narf_interrupts::x86_64::apic::send_nmi_ipi(apic);
                     }
-                    targeted |= 1u64 << cpu;
+                    targeted.set(cpu);
                 }
             }
-            if targeted != 0 {
+            if !targeted.is_empty() {
                 let now0 = narf_scheduler::narf_time::now_cycles();
                 let deadline =
                     now0.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(2_000_000));
                 while narf_scheduler::narf_time::now_cycles() < deadline {
                     let mut pending = false;
-                    for cpu in 0..MAXC {
-                        if targeted & (1u64 << cpu) != 0
-                            && NMI_SEQ[cpu].load(Ordering::Acquire) == before[cpu]
-                        {
+                    for c in targeted.iter().filter_map(|cpu| st.cpus.get(cpu)) {
+                        if c.nmi_seq.load(Ordering::Acquire) == c.nmi_mark.load(Ordering::Relaxed) {
                             pending = true;
                         }
                     }
@@ -976,18 +1073,18 @@ mod stall_wd {
                 }
             }
         }
-        for cpu in 0..MAXC {
+        for (cpu, c) in st.cpus.iter().enumerate() {
             if cpu != 0 && !narf_lib::smp::is_online(cpu as u32) {
                 continue;
             }
             let (depth, awake, halted, locked) = narf_scheduler::dbg_cpu_stall(cpu);
-            let rip = LAST_RIP[cpu].load(Ordering::Relaxed);
-            let cpl = LAST_CPL[cpu].load(Ordering::Relaxed);
-            let task = LAST_TASK[cpu].load(Ordering::Relaxed);
-            let stage = LAST_STAGE[cpu].load(Ordering::Relaxed);
+            let rip = c.last_rip.load(Ordering::Relaxed);
+            let cpl = c.last_cpl.load(Ordering::Relaxed);
+            let task = c.last_task.load(Ordering::Relaxed);
+            let stage = c.last_stage.load(Ordering::Relaxed);
             let contended_lock = narf_lib::sync::contended_irq_lock(cpu);
-            let nmi_rip = NMI_RIP[cpu].load(Ordering::Relaxed);
-            let nmi_cpl = (NMI_CS[cpu].load(Ordering::Relaxed) & 3) as u8;
+            let nmi_rip = c.nmi_rip.load(Ordering::Relaxed);
+            let nmi_cpl = (c.nmi_cs.load(Ordering::Relaxed) & 3) as u8;
             let verdict = if cpu == reporter {
                 "REPORTING"
             } else if locked {
@@ -1016,7 +1113,8 @@ mod stall_wd {
             for (tid, awake_flag, home, aff, allowed) in narf_scheduler::dbg_ready_slots(cpu) {
                 let _ = writeln!(
                     TrapWriter,
-                    "STALL-WD   ready cpu={cpu} tid={tid} awake={awake_flag} home_cpu={home} aff={aff:#x} allowed={allowed}"
+                    "STALL-WD   ready cpu={cpu} tid={tid} awake={awake_flag} home_cpu={home} aff={} allowed={allowed}",
+                    aff.list()
                 );
             }
         }
@@ -1131,7 +1229,8 @@ mod perf_dump {
     static LAST_DUMP_NS: AtomicU64 = AtomicU64::new(0);
     // Last interrupted RIP / CPL per CPU, recorded every tick — shows WHERE a
     // busy core is spinning (addr2line the printed rip against narf-frame).
-    const MAXC: usize = 16;
+    // 16 bytes a CPU, only in a profiling build.
+    const MAXC: usize = narf_lib::percpu::MAX_CPUS;
     static LAST_RIP: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
     static LAST_CPL: [AtomicU64; MAXC] = [const { AtomicU64::new(0) }; MAXC];
 
@@ -1240,7 +1339,7 @@ mod perf_dump {
         // A serialization bottleneck shows as ticks/syscalls concentrated
         // on one or two cores with the rest idle. Cheap (a few reads +
         // one writeln per online CPU, only every 3000 ticks).
-        for cpu in 0..narf_lib::percpu::MAX_CPUS.min(16) {
+        for cpu in 0..narf_lib::smp::cpu_id_bound() {
             if cpu != 0 && !narf_lib::smp::is_online(cpu as u32) {
                 continue;
             }
@@ -1581,7 +1680,7 @@ extern "C" fn irq_dispatch_body(frame: *mut TrapFrame) {
     });
     // SAFETY: APIC is initialised before interrupts are enabled.
     unsafe {
-        narf_interrupts::eoi();
+        narf_interrupts::eoi_vector(frame.vector as u8);
     }
     narf_lib::context::exit_trap_handler();
 }

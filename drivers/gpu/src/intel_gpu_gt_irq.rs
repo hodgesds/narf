@@ -1051,8 +1051,9 @@ impl MessageRoute for PciMsi {
                 let target = unsafe { narf_interrupts::x86_64::apic::apic_id() };
                 #[cfg(not(target_arch = "x86_64"))]
                 let target = 0;
-                if target > 255 {
-                    return Err(IrqError::Route); // basic MSI cannot encode x2APIC IDs >255
+                if !narf_interrupts::msi_target_reachable(target) {
+                    // basic MSI cannot encode x2APIC IDs >255 without remapping
+                    return Err(IrqError::Route);
                 }
                 // SAFETY: exclusive PCI owner, disabled MSI, current authority.
                 unsafe { narf_bus::msi::program_msi(&mut self.config, target, vector) }

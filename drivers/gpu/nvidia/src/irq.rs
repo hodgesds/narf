@@ -409,7 +409,7 @@ unsafe fn route_irq_x86_64(
     let cookie = card.card_index as u64;
     // SAFETY: APIC initialization precedes device initcalls.
     let target = unsafe { narf_interrupts::current_cpu_target_id() };
-    if target > 255 {
+    if !narf_interrupts::msi_target_reachable(target) {
         return;
     }
     let Ok(vector) = vector::alloc() else {

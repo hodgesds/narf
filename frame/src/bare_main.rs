@@ -1447,14 +1447,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // Remote earlier hrtimer (`trigger_dyntick_cpu`): the same IPI,
             // whose handler re-programs the target's clockevent.
             narf_scheduler::narf_time::hrtimer::set_remote_kick(|cpu| {
-                narf_interrupts::x86_64::apic::send_fixed_ipi(
-                    1u64 << cpu,
+                narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
+                    cpu as usize,
                     narf_interrupts::VECTOR_RESCHED,
                 );
             });
             narf_scheduler::set_resched_ipi_hook(|cpu| {
-                narf_interrupts::x86_64::apic::send_fixed_ipi(
-                    1u64 << cpu,
+                narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
+                    cpu as usize,
                     narf_interrupts::VECTOR_RESCHED,
                 );
             });
@@ -2929,6 +2929,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     narf_lib::smp::cpu_count(),
                     src
                 );
+                // Sized from the count just recorded, before any AP ticks.
+                #[cfg(feature = "stall-watchdog")]
+                x86_64::trap::stall_watchdog_init();
 
                 // Choose the boot default scheduler policy from the
                 // `sched_policy=<eevdf|class|fifo|priority>` cmdline arg, BEFORE
@@ -2950,9 +2953,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
-                let rt_budgets = core::array::from_fn(|_| {
-                    narf_capabilities::Cap::<narf_scheduler::CpuBudget, narf_capabilities::Spend>::bootstrap()
-                });
+                let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
+                    .map(|_| {
+                        narf_capabilities::Cap::<
+                            narf_scheduler::CpuBudget,
+                            narf_capabilities::Spend,
+                        >::bootstrap()
+                    })
+                    .collect();
                 narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
                     narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
                 ));
@@ -3005,13 +3013,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     // printed "domain enforcer: pcid".
                     if narf_arch::effective_backend() == narf_arch::DomainBackend::Pcid {
                         let missing = narf_arch::x86_64::pcid::cpus_without_pcide();
-                        if missing != 0 {
+                        if !missing.is_empty() {
                             let _ = writeln!(
                                 console::Writer,
                                 "  domain enforcer: WARNING — {} CPU(s) lack CR4.PCIDE \
-                                 (mask {:#x}); domain confinement is NOT enforced on them",
-                                missing.count_ones(),
-                                missing
+                                 (CPUs {}); domain confinement is NOT enforced on them",
+                                missing.count(),
+                                missing.list()
                             );
                         }
                     }
@@ -3094,8 +3102,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // both install them and retire an inactive tag with INVPCID.
                 // This gate closes before any user AddressSpace is created.
                 let online_mask = narf_lib::smp::online_bitmap();
-                let online = online_mask.count_ones() as u64;
-                narf_arch::x86_64::pcid::finalize_process_pcid(online_mask);
+                let online = online_mask.count() as u64;
+                narf_arch::x86_64::pcid::finalize_process_pcid(&online_mask);
                 let capable = narf_arch::x86_64::pcid::process_pcid_cpu_count();
                 let _ = writeln!(
                     console::Writer,
@@ -3343,6 +3351,38 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     if n > 0 {
                         narf_lib::smp::set_cpu_count(n);
                     }
+                    // Linux `smp_init_cpus`: the boot CPU is logical 0 and the
+                    // rest follow in devicetree order. Record each one's
+                    // MPIDR so `CPU_ON` and the GIC redistributor lookup name
+                    // the real core. Only when every node has a `reg` and one
+                    // of them is the boot CPU; otherwise the logical ids stay
+                    // the MPIDRs, as before.
+                    let boot = narf_arch::aarch64::cpu::mpidr_aff();
+                    let (mut listed, mut valid, mut boot_listed) = (0u32, 0u32, false);
+                    // SAFETY: DTB validated by boot/aarch64.
+                    unsafe {
+                        narf_lib::smp::for_each_aarch64_cpu_in_dtb(p.raw(), |reg| {
+                            listed += 1;
+                            if let Some(mpidr) = reg {
+                                valid += 1;
+                                boot_listed |= narf_arch::aarch64::cpu::aff_of_mpidr(mpidr) == boot;
+                            }
+                        })
+                    };
+                    if listed == n && valid == n && boot_listed {
+                        narf_arch::aarch64::cpu::set_cpu_logical_map(0, boot);
+                        let mut next = 1u32;
+                        // SAFETY: as above.
+                        unsafe {
+                            narf_lib::smp::for_each_aarch64_cpu_in_dtb(p.raw(), |reg| {
+                                let aff = reg.map_or(boot, narf_arch::aarch64::cpu::aff_of_mpidr);
+                                if aff != boot {
+                                    narf_arch::aarch64::cpu::set_cpu_logical_map(next, aff);
+                                    next += 1;
+                                }
+                            })
+                        };
+                    }
                     let _ = writeln!(
                         console::Writer,
                         "  smp: {} CPU(s) advertised",
@@ -3410,9 +3450,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 narf_scheduler::init();
                 // Explicit boot delegation: Linux RT syscalls spend these
                 // bounded per-CPU grants; they never mint runtime authority.
-                let rt_budgets = core::array::from_fn(|_| {
-                    narf_capabilities::Cap::<narf_scheduler::CpuBudget, narf_capabilities::Spend>::bootstrap()
-                });
+                let rt_budgets = (0..narf_lib::percpu::MAX_CPUS)
+                    .map(|_| {
+                        narf_capabilities::Cap::<
+                            narf_scheduler::CpuBudget,
+                            narf_capabilities::Spend,
+                        >::bootstrap()
+                    })
+                    .collect();
                 narf_userspace::handlers::install_user_scheduling_authority(alloc::sync::Arc::new(
                     narf_scheduler::UserSchedulingAuthority::new(rt_budgets),
                 ));
@@ -5767,11 +5812,10 @@ fn run_async_demo() -> ! {
     // the ready queues — drains stay inline. Spawning before hook installation
     // is safe even though the worker has not polled yet: an early kick leaves
     // its work bit set for the worker's first poll.
-    let mut rcu_cpus = narf_scheduler::online_cpu_set().bits().max(1);
-    let rcu_workers = rcu_cpus.count_ones() as usize;
-    for worker in 0..rcu_workers {
-        let cpu = rcu_cpus.trailing_zeros().min(63);
-        rcu_cpus &= rcu_cpus.wrapping_sub(1);
+    let rcu_cpus = narf_scheduler::online_cpu_set().mask().with(0);
+    let rcu_workers = rcu_cpus.count();
+    for (worker, cpu) in rcu_cpus.iter().enumerate() {
+        let cpu = cpu as u32;
         // Prefer separate CPUs without pinning callback progress to a CPU
         // that may later go offline. Queue identity belongs to the worker.
         let mut spec = narf_scheduler::TaskSpec::kernel_any();

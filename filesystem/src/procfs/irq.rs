@@ -20,8 +20,8 @@
 //! - `affinity_hint`, `effective_affinity`, `effective_affinity_list`,
 //!   `node` and `spurious`.
 //!
-//! Masks are `nr_cpu_ids` wide when printed and 64 bits (NARF's CPU mask)
-//! when parsed. A handler's own `/proc/irq/N/<name>/` directory
+//! Masks are `nr_cpu_ids` wide when printed and `MAX_CPUS` bits (NARF's
+//! `NR_CPUS`) when parsed. A handler's own `/proc/irq/N/<name>/` directory
 //! (`register_handler_proc`) is not created: the registry has files only, so
 //! an empty directory cannot be expressed.
 
@@ -34,12 +34,16 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use narf_interrupts::affinity::{self, AffinityError};
+use narf_lib::cpumask::CpuMask;
 
 use super::{register_proc, unregister_proc, ProcFile};
 use crate::FsError;
 
-/// `nr_cpumask_bits` for parsing: NARF's CPU masks are `u64`.
-const NR_CPUMASK_BITS: u32 = 64;
+/// `nr_cpumask_bits` for parsing: NARF's `NR_CPUS`, the width of a
+/// [`CpuMask`].
+const NR_CPUMASK_BITS: u32 = narf_lib::percpu::MAX_CPUS as u32;
+// `bitmap_parse` fills whole 32-bit chunks; none may reach past the mask.
+const _: () = assert!(NR_CPUMASK_BITS % 32 == 0);
 
 /// `nr_cpu_ids`, the printed width of a mask.
 fn nr_cpu_ids() -> u32 {
@@ -49,64 +53,15 @@ fn nr_cpu_ids() -> u32 {
 /// `"%*pb"` with `nr_cpu_ids` (`bitmap_string`): 32-bit hex chunks, most
 /// significant first, comma separated, each zero-padded to its width; the
 /// first chunk holds the `nr_bits % 32` top bits.
-pub fn cpumask_hex(mask: u64, nr_bits: u32) -> String {
-    let nr_bits = nr_bits.clamp(1, NR_CPUMASK_BITS);
-    let mut out = String::new();
-    let mut chunksz = nr_bits & 31;
-    if chunksz == 0 {
-        chunksz = 32;
-    }
-    let mut i = nr_bits.div_ceil(32) * 32 - 32;
-    let mut first = true;
-    loop {
-        let chunkmask = ((1u64 << chunksz) - 1) as u32;
-        let val = ((mask >> i) as u32) & chunkmask;
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        let width = chunksz.div_ceil(4) as usize;
-        let _ = write!(out, "{val:0width$x}");
-        chunksz = 32;
-        if i == 0 {
-            break;
-        }
-        i -= 32;
-    }
-    out
+pub fn cpumask_hex(mask: &CpuMask, nr_bits: u32) -> String {
+    format!("{}", mask.hex(nr_bits as usize))
 }
 
 /// `"%*pbl"` with `nr_cpu_ids` (`bitmap_list_string`): ascending ranges
 /// `a` or `a-b`, comma separated; nothing for an empty mask.
-pub fn cpumask_list(mask: u64, nr_bits: u32) -> String {
-    let nr_bits = nr_bits.clamp(1, NR_CPUMASK_BITS);
-    let mask = if nr_bits == 64 {
-        mask
-    } else {
-        mask & ((1u64 << nr_bits) - 1)
-    };
-    let mut out = String::new();
-    let mut cpu = 0u32;
-    while cpu < nr_bits {
-        if mask & (1 << cpu) == 0 {
-            cpu += 1;
-            continue;
-        }
-        let start = cpu;
-        while cpu + 1 < nr_bits && mask & (1 << (cpu + 1)) != 0 {
-            cpu += 1;
-        }
-        if !out.is_empty() {
-            out.push(',');
-        }
-        if start == cpu {
-            let _ = write!(out, "{start}");
-        } else {
-            let _ = write!(out, "{start}-{cpu}");
-        }
-        cpu += 1;
-    }
-    out
+pub fn cpumask_list(mask: &CpuMask, nr_bits: u32) -> String {
+    let nr_bits = nr_bits.clamp(1, NR_CPUMASK_BITS) as usize;
+    format!("{}", mask.below(nr_bits).list())
 }
 
 /// Why a mask did not parse (`bitmap_parse` / `bitmap_parselist` errors).
@@ -145,15 +100,15 @@ fn sep(c: u8) -> bool {
     c == b',' || c.is_ascii_whitespace()
 }
 
-/// `bitmap_parse(buf, UINT_MAX, maskp, nmaskbits)` with 64 bits: chunks of
-/// at most 8 hex digits, read from the end and separated by runs of commas
-/// or blanks, each defining 32 bits. More chunks than `nmaskbits` holds, or
-/// a ninth digit in a chunk, is `-EOVERFLOW`; any other character
-/// `-EINVAL`. An empty buffer is the empty mask.
-pub fn bitmap_parse(buf: &[u8]) -> Result<u64, MaskParseError> {
+/// `bitmap_parse(buf, UINT_MAX, maskp, nmaskbits)` with `NR_CPUMASK_BITS`
+/// bits: chunks of at most 8 hex digits, read from the end and separated by
+/// runs of commas or blanks, each defining 32 bits. More chunks than
+/// `nmaskbits` holds, or a ninth digit in a chunk, is `-EOVERFLOW`; any
+/// other character `-EINVAL`. An empty buffer is the empty mask.
+pub fn bitmap_parse(buf: &[u8]) -> Result<CpuMask, MaskParseError> {
     let s = user_bytes(buf);
     let mut chunks = NR_CPUMASK_BITS.div_ceil(32);
-    let mut mask = 0u64;
+    let mut words = [0u64; narf_lib::cpumask::CPU_MASK_WORDS];
     // `end` is one past the next character to read (bitmap_parse's `end + 1`).
     let mut end = s.len();
     let mut chunk = 0u32;
@@ -189,10 +144,10 @@ pub fn bitmap_parse(buf: &[u8]) -> Result<u64, MaskParseError> {
                 });
             }
         }
-        mask |= u64::from(val) << (chunk * 32);
+        words[chunk as usize / 2] |= u64::from(val) << (chunk % 2 * 32);
         chunk += 1;
     }
-    Ok(mask)
+    Ok(CpuMask::from_words(words))
 }
 
 /// `bitmap_getnum`: decimal, or `N` for the last bit; no digits is
@@ -221,15 +176,16 @@ fn end_of_region(s: &[u8]) -> bool {
     s.first().is_none_or(|&c| sep(c))
 }
 
-/// `bitmap_parselist(buf, maskp, nmaskbits)` with 64 bits: regions `a`,
+/// `bitmap_parselist(buf, maskp, nmaskbits)` with `NR_CPUMASK_BITS` bits:
+/// regions `a`,
 /// `a-b`, `all`, each optionally `:used/group`, separated by runs of commas
 /// or blanks. A bad region is `-EINVAL` (also `start > end`, a zero group or
 /// `used > group`, `bitmap_check_region`), a bit at or beyond `nmaskbits`
 /// `-ERANGE`.
-pub fn bitmap_parselist(buf: &[u8]) -> Result<u64, MaskParseError> {
+pub fn bitmap_parselist(buf: &[u8]) -> Result<CpuMask, MaskParseError> {
     let mut s = user_bytes(buf);
     let lastbit = NR_CPUMASK_BITS - 1;
-    let mut mask = 0u64;
+    let mut mask = CpuMask::EMPTY;
     loop {
         // bitmap_find_region.
         while s.first().is_some_and(|&c| sep(c)) {
@@ -279,7 +235,7 @@ pub fn bitmap_parselist(buf: &[u8]) -> Result<u64, MaskParseError> {
         loop {
             let n = (end - first + 1).min(off);
             for bit in first..first + n {
-                mask |= 1 << bit;
+                mask.set(bit as usize);
             }
             match first.checked_add(group_len) {
                 Some(f) if f <= end => first = f,
@@ -321,18 +277,16 @@ impl ProcFile for IrqFile {
     fn read(&self) -> Vec<u8> {
         let v = self.vector;
         let n = nr_cpu_ids();
-        let effective = affinity::irq_effective_cpu(v)
-            .filter(|&c| c < 64)
-            .map_or(0, |c| 1u64 << c);
+        let effective = affinity::irq_effective_cpu(v).map_or(CpuMask::EMPTY, CpuMask::single);
         let s = match self.kind {
             // show_irq_affinity(AFFINITY{,_LIST}): desc->irq_common_data.affinity.
-            Kind::Affinity => cpumask_hex(affinity::irq_get_affinity(v), n),
-            Kind::AffinityList => cpumask_list(affinity::irq_get_affinity(v), n),
+            Kind::Affinity => cpumask_hex(&affinity::irq_get_affinity(v), n),
+            Kind::AffinityList => cpumask_list(&affinity::irq_get_affinity(v), n),
             // irq_affinity_hint_proc_show: an unset hint prints the empty mask.
-            Kind::Hint => cpumask_hex(affinity::affinity_hint(v).unwrap_or(0), n),
+            Kind::Hint => cpumask_hex(&affinity::affinity_hint(v).unwrap_or_default(), n),
             // irq_data_get_effective_affinity_mask.
-            Kind::Effective => cpumask_hex(effective, n),
-            Kind::EffectiveList => cpumask_list(effective, n),
+            Kind::Effective => cpumask_hex(&effective, n),
+            Kind::EffectiveList => cpumask_list(&effective, n),
             // irq_node_proc_show: one memory node.
             Kind::Node => String::from("0"),
             // irq_spurious_proc_show.
@@ -381,10 +335,10 @@ impl ProcFile for IrqFile {
         // At least one online CPU must be targeted; the empty-set special
         // case is irq_select_affinity_usr, -EINVAL without
         // CONFIG_AUTO_IRQ_AFFINITY.
-        if mask & narf_lib::smp::online_bitmap() == 0 {
+        if !mask.intersects(&narf_lib::smp::online_bitmap()) {
             return Err(FsError::InvalidData);
         }
-        match affinity::irq_set_affinity(self.vector, mask) {
+        match affinity::irq_set_affinity(self.vector, &mask) {
             Ok(()) => Ok(buf.len()),
             Err(AffinityError::Chip) => Err(FsError::Io(narf_block::BlockError::IOError)),
             Err(AffinityError::NoSpace) => Err(FsError::NoSpace),
@@ -402,7 +356,7 @@ struct DefaultAffinity;
 
 impl ProcFile for DefaultAffinity {
     fn read(&self) -> Vec<u8> {
-        let mut s = cpumask_hex(affinity::irq_default_affinity(), nr_cpu_ids());
+        let mut s = cpumask_hex(&affinity::irq_default_affinity(), nr_cpu_ids());
         s.push('\n');
         s.into_bytes()
     }
@@ -411,7 +365,7 @@ impl ProcFile for DefaultAffinity {
     }
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
         let mask = bitmap_parse(buf).map_err(MaskParseError::fs)?;
-        affinity::set_irq_default_affinity(mask).map_err(|_| FsError::InvalidData)?;
+        affinity::set_irq_default_affinity(&mask).map_err(|_| FsError::InvalidData)?;
         Ok(buf.len())
     }
 }

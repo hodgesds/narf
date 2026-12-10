@@ -1081,7 +1081,14 @@ impl Drop for MmapPlacement<'_> {
     }
 }
 
-const INLINE_DEMAND_CLAIMS: usize = narf_lib::percpu::MAX_CPUS;
+/// Inline demand-claim slots of a new address space: one per CPU id that
+/// exists (`cpu_id_bound`, Linux `nr_cpu_ids`), which bounds how many of
+/// its faults can be in flight at once in the common case. Claims past them
+/// go to the overflow map, so this is a fast-path size, not a capacity; it
+/// is not `MAX_CPUS`, which at 1024 would cost every process 16 KiB.
+fn inline_demand_claims() -> usize {
+    narf_lib::smp::cpu_id_bound()
+}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 struct DemandClaimEntry {
@@ -1097,7 +1104,7 @@ struct DemandClaimEntry {
 struct DemandClaims {
     /// Distinguishes identical virtual addresses/tickets in different mms.
     wait_id: u64,
-    /// Preallocated separately so this MAX_CPUS-sized fast path does not make
+    /// Preallocated separately so this per-CPU-sized fast path does not make
     /// every by-value `AddressSpace` temporary consume another KiB of kernel
     /// stack. Fault handling still performs no allocation until overflow.
     inline: Box<[DemandClaimEntry]>,
@@ -1108,12 +1115,13 @@ struct DemandClaims {
 
 impl DemandClaims {
     fn try_new() -> Result<Self, AddressSpaceError> {
+        let slots = inline_demand_claims();
         let mut inline = Vec::new();
         inline
-            .try_reserve_exact(INLINE_DEMAND_CLAIMS)
+            .try_reserve_exact(slots)
             .map_err(|_| AddressSpaceError::OutOfRange)?;
         inline.resize(
-            INLINE_DEMAND_CLAIMS,
+            slots,
             DemandClaimEntry {
                 vaddr: 0,
                 ticket: 0,
@@ -1161,7 +1169,7 @@ impl DemandClaims {
             .next_ticket
             .checked_add(1)
             .ok_or(AddressSpaceError::OutOfRange)?;
-        if self.len < INLINE_DEMAND_CLAIMS {
+        if self.len < self.inline.len() {
             self.inline[self.len] = DemandClaimEntry { vaddr, ticket };
             self.len += 1;
         } else {
@@ -17871,7 +17879,8 @@ kernel_test_in!(
 fn smoke_memory_demand_claim_inline_overflow_is_lossless() -> TestResult {
     let a = AddressSpace::empty();
     let base = 0x0000_0080_0030_0000u64;
-    let pages = INLINE_DEMAND_CLAIMS + 1;
+    let inline = a.regions.lock().demand_pages.inline.len();
+    let pages = inline + 1;
     if a.map_region(Region {
         base: VirtAddr::new(base),
         len: pages as u64 * 4096,
@@ -17893,14 +17902,14 @@ fn smoke_memory_demand_claim_inline_overflow_is_lossless() -> TestResult {
     }
     {
         let regions = a.regions.lock();
-        if regions.demand_pages.inline.len() != INLINE_DEMAND_CLAIMS
-            || regions.demand_pages.len != INLINE_DEMAND_CLAIMS
+        if regions.demand_pages.inline.len() != inline
+            || regions.demand_pages.len != inline
             || regions.demand_pages.overflow.len() != 1
         {
             return TestResult::Fail("demand claim did not use bounded inline overflow");
         }
     }
-    let overflow_va = base + INLINE_DEMAND_CLAIMS as u64 * 4096;
+    let overflow_va = base + inline as u64 * 4096;
     if !matches!(
         a.claim_demand_page(overflow_va, |_, _| Ok(())),
         Ok(DemandPageClaim::InProgress(_))

@@ -113,6 +113,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 
+use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;
 use narf_lib::smp;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -178,6 +179,11 @@ fn numa_online_list() -> String {
 
 fn node_mask_list(mask: u64) -> String {
     bitmap_list(mask, narf_memory::FRAME_MAX_NUMA_NODES)
+}
+
+/// `"%*pbl\n"` of a CPU mask over `bits` CPUs (`nr_cpu_ids`).
+fn cpu_list(mask: &CpuMask, bits: usize) -> String {
+    format!("{}\n", mask.below(bits).list())
 }
 
 fn bitmap_list(mask: u64, bits: usize) -> String {
@@ -3724,75 +3730,30 @@ fn populate_thp_dir(mm: &Arc<Kobject>) {
 /// `nbits % 32` bits, so 16 CPUs print `ffff` and 40 print `ff,ffffffff`.
 /// Every cpumask file (`Cpus_allowed`, node `cpumap`, the topology masks)
 /// is sized by `nr_cpu_ids`; libnuma relies on them agreeing.
-pub fn cpumask_pb(mask: u128, nbits: u32) -> String {
-    let mut out = String::new();
-    let mut chunksz = nbits & 31;
-    if chunksz == 0 {
-        chunksz = 32;
-    }
-    let mut start = i64::from(nbits.div_ceil(32) * 32) - 32;
-    while start >= 0 {
-        let chunkmask = (1u64 << chunksz) - 1;
-        let val = if start < 128 {
-            (mask >> start) as u64 & chunkmask
-        } else {
-            0
-        };
-        if !out.is_empty() {
-            out.push(',');
-        }
-        let width = chunksz.div_ceil(4) as usize;
-        let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{val:0width$x}"));
-        chunksz = 32;
-        start -= 32;
-    }
-    out
+pub fn cpumask_pb(mask: &CpuMask, nbits: u32) -> String {
+    format!("{}", mask.hex(nbits as usize))
+}
+
+/// The CPUs of proximity domain `node`.
+fn node_cpus(node: u32) -> CpuMask {
+    (0..smp::cpu_count().max(1))
+        .filter(|&cpu| sysfs_cpu_node(cpu) == Some(node))
+        .map(|cpu| cpu as usize)
+        .collect()
 }
 
 fn node_cpumap_string(node: u32) -> String {
-    let mut mask: u128 = 0;
-    for cpu in 0..128u32 {
-        if sysfs_cpu_node(cpu) == Some(node) {
-            mask |= 1u128 << cpu;
-        }
-    }
-    format!("{}\n", cpumask_pb(mask, smp::cpu_count().max(1)))
+    format!(
+        "{}\n",
+        cpumask_pb(&node_cpus(node), smp::cpu_count().max(1))
+    )
 }
 
 /// Build a Linux-style CPU list string ("0-7", "8-15", …) for the
 /// CPUs in proximity domain `node`.
 /// Linux ref: `node_read_cpulist` (drivers/base/node.c).
 fn node_cpulist_string(node: u32) -> String {
-    let mut cpus: Vec<u32> = Vec::new();
-    for cpu in 0..256u32 {
-        if sysfs_cpu_node(cpu) == Some(node) {
-            cpus.push(cpu);
-        }
-    }
-    if cpus.is_empty() {
-        return "\n".to_string();
-    }
-    let mut out = String::new();
-    let mut i = 0;
-    while i < cpus.len() {
-        let start = cpus[i];
-        let mut end = start;
-        while i + 1 < cpus.len() && cpus[i + 1] == end + 1 {
-            end += 1;
-            i += 1;
-        }
-        if !out.is_empty() {
-            out.push(',');
-        }
-        if start == end {
-            out.push_str(&format!("{}", start));
-        } else {
-            out.push_str(&format!("{}-{}", start, end));
-        }
-        i += 1;
-    }
-    out.push('\n');
-    out
+    format!("{}\n", node_cpus(node).list())
 }
 
 /// Populate `/sys/devices/system/node/` with one `nodeN/` directory
@@ -4152,7 +4113,7 @@ fn cpu_locations(_: u32) -> Option<Vec<CpuLocation>> {
 pub fn populate_cpu_devices() {
     #[cfg(target_arch = "x86_64")]
     machinecheck::populate();
-    let n = smp::cpu_count().clamp(1, u64::BITS);
+    let n = smp::cpu_count().clamp(1, narf_lib::percpu::MAX_CPUS as u32);
     let root = get_root();
     match cpu_locations(n) {
         Some(locations) => {
@@ -4179,13 +4140,13 @@ fn flat_cpu_locations(n: u32) -> Vec<CpuLocation> {
 
 pub(super) fn populate_test_cpu_devices() {
     let locations = flat_cpu_locations(smp::cpu_count().max(1));
-    populate_cpu_devices_with(&get_root(), &locations, || u64::MAX);
+    populate_cpu_devices_with(&get_root(), &locations, || CpuMask::FULL);
 }
 
 fn populate_cpu_devices_with(
     root: &Arc<Kobject>,
     locations: &[CpuLocation],
-    online_mask: fn() -> u64,
+    online_mask: fn() -> CpuMask,
 ) -> Arc<Kobject> {
     let devices = get_or_create_child(root, "devices");
     let system = get_or_create_child(&devices, "system");
@@ -4195,7 +4156,7 @@ fn populate_cpu_devices_with(
 
     // ── /sys/devices/system/cpu/online|possible|present ──────────────
     kobject_add_attr(&cpu_dir, "online", move || {
-        bitmap_list(online_mask(), n as usize)
+        cpu_list(&online_mask(), n as usize)
     });
     // NARF assigns contiguous logical IDs to the CPUs admitted for boot.
     // Parking an AP changes online state while leaving it eligible for restart.
@@ -4206,7 +4167,7 @@ fn populate_cpu_devices_with(
     // Linux drivers/base/cpu.c: offline is possible minus online; kernel_max
     // is a build limit even on a uniprocessor boot.
     kobject_add_attr(&cpu_dir, "offline", move || {
-        bitmap_list(!online_mask(), n as usize)
+        cpu_list(&!online_mask(), n as usize)
     });
     kobject_add_attr(&cpu_dir, "kernel_max", || {
         format!("{}\n", narf_lib::percpu::MAX_CPUS - 1)
@@ -4228,13 +4189,19 @@ fn populate_cpu_devices_with(
     cpu_arm64::populate(&cpu_dir, n, online_mask);
 
     // ── /sys/devices/system/cpu/cpu<N>/ ──────────────────────────────
+    // Each topology set is built once and shared by its members.
+    #[cfg(target_arch = "x86_64")]
+    let speculation_cores = speculation_control::core_domains(locations, online_mask);
+    let packages = group_masks(locations, |l| l.package);
+    let dies = group_masks(locations, |l| (l.package, l.die));
+    let cores = group_masks(locations, |l| (l.package, l.core));
     for cpu in 0..n {
         let cpu_name = format!("cpu{}", cpu);
         let cpu_kobj = get_or_create_child(&cpu_dir, &cpu_name);
         #[cfg(target_arch = "x86_64")]
         cacheinfo::populate(&cpu_kobj, cpu, n, online_mask);
         #[cfg(target_arch = "x86_64")]
-        speculation_control::populate_cpu(&cpu_kobj, cpu, locations, online_mask);
+        speculation_control::populate_cpu(&cpu_kobj, cpu, &speculation_cores);
 
         if let Some(node) = sysfs_cpu_node(cpu) {
             // Match Linux's cpuN/nodeM backlink.  The node-side cpuN link is
@@ -4250,7 +4217,7 @@ fn populate_cpu_devices_with(
         // for cpu0 on most arches.
         if cpu != 0 {
             kobject_add_attr(&cpu_kobj, "online", move || {
-                format!("{}\n", u8::from(online_mask() & (1u64 << cpu) != 0))
+                format!("{}\n", u8::from(online_mask().contains(cpu as usize)))
             });
         }
 
@@ -4262,44 +4229,34 @@ fn populate_cpu_devices_with(
         kobject_add_attr(&topo, "physical_package_id", move || {
             format!("{}\n", location.package)
         });
-        let mut core = 0u64;
-        let mut package = 0u64;
-        let mut die = 0u64;
-        for (peer, &other) in locations.iter().enumerate() {
-            if other.package == location.package {
-                package |= 1u64 << peer;
-                if other.die == location.die {
-                    die |= 1u64 << peer;
-                }
-                if other.core == location.core {
-                    core |= 1u64 << peer;
-                }
-            }
-        }
-        let register_mask = |name, list, mask: u64| {
+        let core = cores[cpu as usize].clone();
+        let package = packages[cpu as usize].clone();
+        let die = dies[cpu as usize].clone();
+        let register_mask = |name, list, mask: Arc<CpuMask>| {
             let online_peers = move || {
                 let online = online_mask();
-                if online & (1u64 << cpu) != 0 {
-                    mask & online
+                if online.contains(cpu as usize) {
+                    *mask & online
                 } else {
-                    0
+                    CpuMask::EMPTY
                 }
             };
+            let peers = online_peers.clone();
             kobject_add_attr(&topo, name, move || {
-                format!("{}\n", cpumask_pb(online_peers().into(), n))
+                format!("{}\n", cpumask_pb(&peers(), n))
             });
-            kobject_add_attr(&topo, list, move || bitmap_list(online_peers(), n as usize));
+            kobject_add_attr(&topo, list, move || cpu_list(&online_peers(), n as usize));
         };
         for (name, list, mask) in [
             #[cfg(target_arch = "x86_64")]
             (
                 "cluster_cpus",
                 "cluster_cpus_list",
-                cacheinfo::cluster(&topo, cpu, n, core),
+                Arc::new(cacheinfo::cluster(&topo, cpu, n, &core)),
             ),
-            ("core_cpus", "core_cpus_list", core),
+            ("core_cpus", "core_cpus_list", core.clone()),
             ("thread_siblings", "thread_siblings_list", core),
-            ("package_cpus", "package_cpus_list", package),
+            ("package_cpus", "package_cpus_list", package.clone()),
             ("core_siblings", "core_siblings_list", package),
         ] {
             register_mask(name, list, mask);
@@ -4312,13 +4269,37 @@ fn populate_cpu_devices_with(
     cpu_dir
 }
 
-fn populate_smt(cpu: &Arc<Kobject>, locations: &[CpuLocation], online: fn() -> u64) {
-    let mut cores: Vec<(CpuLocation, u64)> = Vec::new();
+/// For each CPU of `locations`, the set of CPUs whose `key` equals its own,
+/// one shared allocation per distinct key.
+fn group_masks<K: PartialEq>(
+    locations: &[CpuLocation],
+    key: impl Fn(&CpuLocation) -> K,
+) -> Vec<Arc<CpuMask>> {
+    let mut groups: Vec<(K, CpuMask)> = Vec::new();
+    let mut group_of = Vec::with_capacity(locations.len());
+    for (cpu, location) in locations.iter().enumerate() {
+        let k = key(location);
+        let g = match groups.iter().position(|(gk, _)| *gk == k) {
+            Some(g) => g,
+            None => {
+                groups.push((k, CpuMask::EMPTY));
+                groups.len() - 1
+            }
+        };
+        groups[g].1.set(cpu);
+        group_of.push(g);
+    }
+    let shared: Vec<Arc<CpuMask>> = groups.into_iter().map(|(_, m)| Arc::new(m)).collect();
+    group_of.into_iter().map(|g| shared[g].clone()).collect()
+}
+
+fn populate_smt(cpu: &Arc<Kobject>, locations: &[CpuLocation], online: fn() -> CpuMask) {
+    let mut cores: Vec<(CpuLocation, CpuMask)> = Vec::new();
     for (id, &location) in locations.iter().enumerate() {
         if let Some((_, mask)) = cores.iter_mut().find(|(core, _)| *core == location) {
-            *mask |= 1u64 << id;
+            mask.set(id);
         } else {
-            cores.push((location, 1u64 << id));
+            cores.push((location, CpuMask::single(id)));
         }
     }
     let smt = get_or_create_child(cpu, "smt");
@@ -4326,7 +4307,7 @@ fn populate_smt(cpu: &Arc<Kobject>, locations: &[CpuLocation], online: fn() -> u
         let mask = online();
         let active = cores
             .iter()
-            .any(|(_, siblings)| (siblings & mask).count_ones() > 1);
+            .any(|(_, siblings)| (*siblings & mask).count() > 1);
         format!("{}\n", u8::from(active))
     });
     // Match Linux's CPU_SMT_NOT_IMPLEMENTED for kernels without a system
@@ -4345,7 +4326,7 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
     // and a single-threaded core. Logical CPU 4 is offline.
     let locations = [18, 0, 1, 16, 17].map(|id| CpuLocation::from_apic(id, 1, 1, 4, None));
     let root = Kobject::new_root("sys");
-    populate_cpu_devices_with(&root, &locations, || 0b01111);
+    populate_cpu_devices_with(&root, &locations, || CpuMask::from_u64(0b01111));
     let cpu_dir = root
         .get_child("devices")
         .unwrap()
@@ -4353,7 +4334,7 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
         .unwrap()
         .get_child("cpu")
         .unwrap();
-    populate_smt(&cpu_dir, &locations, || 0b01111);
+    populate_smt(&cpu_dir, &locations, || CpuMask::from_u64(0b01111));
     let smt = cpu_dir.get_child("smt").unwrap();
     if smt.attr_show("active").as_deref() != Some("1\n")
         || cpu_dir.attr_show("offline").as_deref() != Some("4\n")
@@ -4365,7 +4346,7 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
     {
         return TestResult::Fail("SMT control must report the missing hotplug controller");
     }
-    populate_smt(&cpu_dir, &locations, || 0b01011);
+    populate_smt(&cpu_dir, &locations, || CpuMask::from_u64(0b01011));
     if smt.attr_show("active").as_deref() != Some("0\n") {
         return TestResult::Fail("SMT must be inactive when only one thread per core is online");
     }
@@ -4410,7 +4391,7 @@ fn smoke_sysfs_lscpu_siblings() -> TestResult {
         CpuLocation::from_apic(0, 1, 4, 4, Some(0)),
         CpuLocation::from_apic(2, 1, 4, 4, Some(1)),
     ];
-    let cpu_dir = populate_cpu_devices_with(&amd, &locations, || 3);
+    let cpu_dir = populate_cpu_devices_with(&amd, &locations, || CpuMask::from_u64(3));
     let topo = cpu_dir
         .get_child("cpu1")
         .unwrap()
@@ -4505,7 +4486,7 @@ pub(crate) mod perf_x86 {
 
     use narf_arch::x86_64::pmu_hybrid::{CorePmu, Topology};
 
-    use super::{bitmap_list, get_or_create_child, kobject_add_attr, Kobject};
+    use super::{cpu_list, get_or_create_child, kobject_add_attr, smp, Kobject};
 
     /// `X86_RAW_EVENT_MASK`: the `config_mask` every PMU starts with.
     const X86_RAW_EVENT_MASK: u64 = narf_arch::x86_64::pmu_events::X86_RAW_EVENT_MASK;
@@ -5152,7 +5133,7 @@ pub(crate) mod perf_x86 {
                 // intel_hybrid_get_attr_cpus: cpumap_print_to_pagebuf(true, ..).
                 let topology = topology.clone();
                 kobject_add_attr(&dir, "cpus", move || {
-                    bitmap_list(topology().cpus_of(pmu), u64::BITS as usize)
+                    cpu_list(&topology().cpus_of(pmu), smp::cpu_id_bound())
                 });
             }
             let caps = pmu_caps(ident, &topo, pmu);
@@ -5218,7 +5199,7 @@ pub(crate) mod perf_x86 {
             add_text(&format, "acr_mask", "config2:0-63\n".to_string());
         }
         // hybrid_format_is_visible: the PMU has a CPU and the attr is its.
-        if let (Some(attrs), true) = (model.hybrid, topo.cpus_of(pmu) != 0) {
+        if let (Some(attrs), true) = (model.hybrid, !topo.cpus_of(pmu).is_empty()) {
             for HybridFormat(name, text, pmu_type) in attrs.extra_formats(ident.rtm) {
                 if pmu_type & hybrid_type(pmu) != 0 {
                     add_text(&format, name, text.to_string());
@@ -5255,7 +5236,7 @@ pub(crate) mod perf_x86 {
         // hybrid_td_is_visible: only the big core's perf metrics gate it.
         let td_visible = pmu != CorePmu::Core || caps.intel_cap & PERF_CAP_PERF_METRICS != 0;
         // hybrid_tsx_is_visible: the PMU's first CPU has RTM.
-        let tsx_visible = topo.cpus_of(pmu) != 0 && ident.rtm;
+        let tsx_visible = !topo.cpus_of(pmu).is_empty() && ident.rtm;
         let td = attrs.td().iter().filter(|_| td_visible);
         let mem = attrs.mem().iter();
         let tsx = ADL_HYBRID_TSX.iter().filter(|_| tsx_visible);

@@ -1048,7 +1048,7 @@ watchdog, which needs the precise "dispatchable work stranded" notion.
 ```rust
 pub struct CpuId(u16);
 pub struct NumaNodeId(u8);
-pub struct CpuSet;                        // bitset; typically ≤ 4096 CPUs
+pub struct CpuSet;                        // narf_lib CpuMask: MAX_CPUS (1024) bits; ids past it are never members
 
 pub fn cpu_count() -> u16;
 pub fn cpu_topology() -> &'static Topology;
@@ -1817,7 +1817,7 @@ pub struct UserScheduling {
     pub slice_cycles: u64,    // RR CPU quantum; zero = default fair slice
 }
 pub struct UserSchedulingAuthority { /* explicit per-CPU Cap<CpuBudget, Spend> grants */ }
-pub fn UserSchedulingAuthority::new(budgets: [Cap<CpuBudget, Spend>; MAX_CPUS]) -> Self;
+pub fn UserSchedulingAuthority::new(budgets: Vec<Cap<CpuBudget, Spend>>) -> Self; // budgets[cpu]; a CPU past the end has no grant
 pub fn inheritable_task_affinity(id: TaskId) -> Option<CpuSet>;
 pub fn alloc_user_task_id() -> TaskId;
 pub fn task_last_cpu(id: TaskId) -> Option<u32>;

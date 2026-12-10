@@ -887,11 +887,11 @@ impl Tmigr {
         unsafe { (*r).next_expiry.load(Ordering::Acquire) }
     }
 
-    /// Bitmap of idle CPUs (diagnostics, tests).
-    pub fn idle_mask(&self) -> u64 {
-        (0..MAX_CPUS.min(64))
+    /// The idle CPUs (diagnostics, tests).
+    pub fn idle_mask(&self) -> narf_lib::cpumask::CpuMask {
+        (0..narf_lib::smp::cpu_id_bound())
             .filter(|&c| self.tmc(c).is_some_and(|t| t.idle.load(Ordering::Acquire)))
-            .fold(0, |m, c| m | 1 << c)
+            .collect()
     }
 
     /// Check every group of a quiescent hierarchy: queue shape, and
@@ -977,6 +977,6 @@ pub(crate) fn handle_remote() -> u64 {
 
 /// Test-only: the idle bitmap of the kernel's hierarchy.
 #[doc(hidden)]
-pub fn __test_idle_mask() -> u64 {
+pub fn __test_idle_mask() -> narf_lib::cpumask::CpuMask {
     TMIGR.idle_mask()
 }

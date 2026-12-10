@@ -37,7 +37,7 @@
 
 #![cfg(target_arch = "x86_64")]
 
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use narf_acpi::ioapic;
 
@@ -58,8 +58,11 @@ pub enum TimerPumpInitError {
     /// IOAPIC programming failed — usually because no MADT-known
     /// IOAPIC owns the chosen GSI.
     IoapicRoutingFailed,
-    /// MADT enumerated no LAPIC, so we have no CPU to route to.
+    /// MADT enumerated no LAPIC, so we have no CPU to route to (or the
+    /// boot CPU's APIC ID is wider than a device interrupt can name).
     NoLocalApic,
+    /// Interrupt remapping could not set up comparator 0's MSI entry.
+    MsiRemapFailed,
     /// `init` was called twice.
     AlreadyInitialised,
 }
@@ -72,17 +75,23 @@ struct PumpState {
     /// GSI we routed through the IOAPIC.
     gsi: AtomicU8,
     /// LAPIC id we route to (always BSP for this pass).
-    dest_apic: AtomicU8,
+    dest_apic: AtomicU32,
     /// Comparator 0 delivers an MSI instead of driving a GSI.
     fsb: AtomicBool,
+    /// The FSB message, composed once at init (remapped, it selects the
+    /// comparator's remapping entry).
+    msi_addr: AtomicU32,
+    msi_data: AtomicU32,
 }
 
 static STATE: PumpState = PumpState {
     initialised: AtomicBool::new(false),
     vector: AtomicU8::new(0),
     gsi: AtomicU8::new(0),
-    dest_apic: AtomicU8::new(0),
+    dest_apic: AtomicU32::new(0),
     fsb: AtomicBool::new(false),
+    msi_addr: AtomicU32::new(0),
+    msi_data: AtomicU32::new(0),
 };
 
 /// Whether wheel arms also need the HPET fallback. A working one-shot LAPIC
@@ -207,8 +216,8 @@ fn wheel_arm(deadline_cycles: u64) {
 fn arm_hpet(deadline_cycles: u64) {
     let gsi = STATE.gsi.load(Ordering::Relaxed);
     let fsb = STATE.fsb.load(Ordering::Relaxed);
-    let msi_addr = 0xFEE0_0000 | (u32::from(STATE.dest_apic.load(Ordering::Relaxed)) << 12);
-    let msi_data = u32::from(STATE.vector.load(Ordering::Relaxed));
+    let msi_addr = STATE.msi_addr.load(Ordering::Relaxed);
+    let msi_data = STATE.msi_data.load(Ordering::Relaxed);
     let mut target = deadline_cycles_to_hpet_target(deadline_cycles);
     // Linux `clockevents_program_event` → `clockevents_program_min_delta`:
     // when the device reports -ETIME (the counter reached the comparator
@@ -292,11 +301,13 @@ pub fn init() -> Result<(), TimerPumpInitError> {
     }
 
     let dest_apic = match narf_acpi::apic_id_of_cpu(0) {
-        Some(id) if id <= 0xFF => id as u8,
+        Some(id) if id <= crate::msi_max_apic_id() => id,
         _ => return Err(bail(TimerPumpInitError::NoLocalApic)),
     };
 
-    let fsb = narf_time::hpet::comparator_supports_fsb(0);
+    // An HPET no remapping unit covers takes the IOAPIC path instead.
+    let fsb = narf_time::hpet::comparator_supports_fsb(0)
+        && super::remap::covers(super::remap::IrSource::Hpet(0));
     let route_cap = narf_time::hpet::timer_route_cap(0);
     let gsi = if fsb {
         0 // unused: MSI must not claim or alter an IOAPIC route
@@ -331,7 +342,19 @@ pub fn init() -> Result<(), TimerPumpInitError> {
         crate::IrqStatus::Handled
     });
 
-    if !fsb {
+    if fsb {
+        match super::remap::compose_msi(super::remap::IrSource::Hpet(0), 0, 1, dest_apic, vector) {
+            Ok((addr, data)) => {
+                STATE.msi_addr.store(addr as u32, Ordering::Release);
+                STATE.msi_data.store(data, Ordering::Release);
+            }
+            Err(_) => {
+                crate::dispatch::remove_handler(vector, "hpet-timer", 0);
+                let _ = crate::vector::free(vector);
+                return Err(bail(TimerPumpInitError::MsiRemapFailed));
+            }
+        }
+    } else {
         // SAFETY: vector freshly allocated, handler installed above.
         let routed = unsafe {
             ioapic::route_gsi_to_vector(

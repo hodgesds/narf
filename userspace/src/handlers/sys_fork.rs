@@ -10,40 +10,32 @@ use super::*;
 // housekeeping / RX-forwarder work.
 static NEXT_FORK_CPU: AtomicU64 = AtomicU64::new(1);
 
-fn round_robin_cpu(mut candidates: u64, sequence: u64) -> Option<narf_scheduler::CpuId> {
-    let count = u64::from(candidates.count_ones());
+fn round_robin_cpu(
+    candidates: narf_lib::cpumask::CpuMask,
+    sequence: u64,
+) -> Option<narf_scheduler::CpuId> {
+    let count = candidates.count() as u64;
     if count == 0 {
         return None;
     }
-    let mut ordinal = sequence % count;
-    loop {
-        let cpu = candidates.trailing_zeros();
-        if ordinal == 0 {
-            return Some(narf_scheduler::CpuId(cpu));
-        }
-        candidates &= candidates - 1;
-        ordinal -= 1;
-    }
+    candidates
+        .nth((sequence % count) as usize)
+        .map(|cpu| narf_scheduler::CpuId(cpu as u32))
 }
 
 fn parent_rotated_cpu(
-    candidates: u64,
+    candidates: narf_lib::cpumask::CpuMask,
     parent_cpu: narf_scheduler::CpuId,
     sequence: u64,
 ) -> Option<narf_scheduler::CpuId> {
-    if parent_cpu.0 >= 64 || candidates & (1u64 << parent_cpu.0) == 0 {
+    let parent = parent_cpu.0 as usize;
+    if !candidates.contains(parent) {
         return round_robin_cpu(candidates, sequence);
     }
-    let before_parent = if parent_cpu.0 == 0 {
-        0
-    } else {
-        candidates & ((1u64 << parent_cpu.0) - 1)
-    };
+    let before_parent = candidates.below(parent).count() as u64;
     round_robin_cpu(
         candidates,
-        u64::from(before_parent.count_ones())
-            .wrapping_add(1)
-            .wrapping_add(sequence),
+        before_parent.wrapping_add(1).wrapping_add(sequence),
     )
 }
 
@@ -60,7 +52,7 @@ fn parent_rotated_cpu(
 /// the about-to-park parent, minimum-load ties spread via the rotating
 /// preference, and a genuinely less-loaded CPU wins outright.
 pub(super) fn fork_cpu(allowed: narf_scheduler::CpuSet) -> Option<narf_scheduler::CpuId> {
-    let candidates = allowed.intersection(narf_scheduler::online_cpu_set()).bits();
+    let candidates = allowed.intersection(narf_scheduler::online_cpu_set()).mask();
     let current_cpu = narf_lib::percpu::current_cpu() as u32;
     let rotated = match crate::task::current_next_fork_sequence(current_cpu) {
         Some((base_cpu, sequence)) => {
@@ -82,9 +74,9 @@ pub(super) fn trace_fork_affinity(parent: u64, allowed: narf_scheduler::CpuSet, 
         use core::fmt::Write as _;
         let _ = writeln!(
             narf_console::PriorityWriter::<7>,
-            "  fork-affinity: parent={parent} allowed={:#x} inherited={inherited} online={:#x}",
-            allowed.bits(),
-            narf_scheduler::online_cpu_set().bits(),
+            "  fork-affinity: parent={parent} allowed={} inherited={inherited} online={}",
+            allowed.mask().list(),
+            narf_scheduler::online_cpu_set().mask().list(),
         );
     }
 }
@@ -500,7 +492,7 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn smoke_fork_cpu_rotation_is_parent_local_and_sparse_safe() -> TestResult {
-        let candidates = (1u64 << 1) | (1u64 << 3) | (1u64 << 7);
+        let candidates = narf_lib::cpumask::CpuMask::from_u64((1u64 << 1) | (1u64 << 3) | (1u64 << 7));
         let observed = [0, 1, 2, 3].map(|sequence| {
             parent_rotated_cpu(candidates, narf_scheduler::CpuId(3), sequence)
                 .map(|cpu| cpu.0)
@@ -509,7 +501,8 @@ mod tests {
         if observed != [7, 1, 3, 7] {
             return TestResult::Fail("per-parent fork rotation lost locality or sparse coverage");
         }
-        if parent_rotated_cpu(0, narf_scheduler::CpuId(3), 0).is_some() {
+        let empty = narf_lib::cpumask::CpuMask::EMPTY;
+        if parent_rotated_cpu(empty, narf_scheduler::CpuId(3), 0).is_some() {
             return TestResult::Fail("empty fork CPU candidate set selected a CPU");
         }
         TestResult::Pass

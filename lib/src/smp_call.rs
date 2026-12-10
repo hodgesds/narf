@@ -108,7 +108,7 @@ pub fn call_on_cpu(cpu: u32, func: CallFn, arg: u64) -> Result<u64, CallError> {
     mb.func.store(func as usize, Ordering::Relaxed);
     mb.arg.store(arg, Ordering::Relaxed);
     mb.state.store(PENDING, Ordering::Release);
-    crate::smp::barrier_poke(1u64 << target);
+    crate::smp::barrier_poke(&crate::cpumask::CpuMask::single(target));
 
     let mut polls = 0u64;
     loop {

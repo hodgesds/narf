@@ -25,7 +25,10 @@
 //! `Identity` unless the boot command line opts in with
 //! `iommu.passthrough=0`; then an AMD-Vi platform brings up the
 //! [`crate::amd_vi`] silicon backend and enters `PerDomain`. VT-d and
-//! SMMUv3 backends do not exist.
+//! SMMUv3 DMA-translation backends do not exist. Interrupt remapping
+//! (`crate::irq_remap`, x86_64) is separate and on by default: `init`
+//! brings it up on VT-d or AMD-Vi whatever the DMA mode, unless
+//! `intremap=off`.
 //!
 //! Specs:
 //! - AMD I/O Virtualization Technology (IOMMU) Specification,
@@ -153,7 +156,9 @@ pub enum IommuInitError {
 /// AMD-Vi platform whose devices have not yet been handed any DMA address
 /// brings up the [`crate::amd_vi`] backend and enters
 /// [`IommuMode::PerDomain`]; [`per_domain_opt_in`] reports the outcome.
-/// Without the switch nothing changes: identity mode, hardware untouched.
+/// Without the switch DMA stays in identity mode. On x86_64 interrupt
+/// remapping comes up either way (`crate::irq_remap::enable`), which on
+/// AMD-Vi enables the units with every DTE passing DMA through.
 ///
 /// Idempotent only in the failure case: a successful init
 /// records the vendor + caps and rejects subsequent calls.
@@ -242,7 +247,8 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
     STATE.primary_mmio_base.store(mmio_base, Ordering::Release);
     *STATE.mode.lock() = IommuMode::Identity;
 
-    if !per_domain_requested_in(narf_boot::cmdline()) {
+    let per_domain = per_domain_requested_in(narf_boot::cmdline());
+    if !per_domain {
         // Identity is the software address contract; this branch does not
         // program the units. Record firmware's actual translation state so
         // a DMA failure cannot mistake detection for verified passthrough.
@@ -266,10 +272,18 @@ pub fn init() -> Result<IommuMode, IommuInitError> {
                 let control = regs.read64(MMIO_CONTROL);
                 let table = regs.read64(MMIO_DEV_TABLE);
                 let _ = writeln!(narf_console::Writer,
-                    "[iommu] AMD-Vi inherited unit{index} base={:#x} control={control:#x} dev_table={table:#x} (hardware unchanged)",
+                    "[iommu] AMD-Vi inherited unit{index} base={:#x} control={control:#x} dev_table={table:#x}",
                     unit.base);
             }
         }
+    }
+    // Interrupt remapping comes up whatever the DMA mode (Linux
+    // `irq_remapping_enable`, from `enable_IR_x2apic`, before any driver
+    // probes). On AMD-Vi that enables the units, every DTE passing DMA
+    // through untranslated until per-domain mode attaches a device.
+    #[cfg(target_arch = "x86_64")]
+    crate::irq_remap::enable(vendor == IommuVendor::AmdVi);
+    if !per_domain {
         *OPT_IN.lock() = PerDomainOptIn::NotRequested;
         return Ok(IommuMode::Identity);
     }

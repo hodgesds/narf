@@ -99,6 +99,71 @@ MADT is parsed). Drivers steer MSI/MSI-X at logical CPU `c` with
 this crate's interface: firmware order is not CPU order (the Ryzen 7600X
 MADT lists APIC IDs 0,2,4,..,1,3,..).
 
+**Device-interrupt reach (x86_64).** A compatibility-format MSI or IOAPIC
+entry names an 8-bit destination (`MSI_MAX_APIC_ID = 255`). With
+x2APIC-mode interrupt remapping any APIC ID is reachable:
+`msi_max_apic_id()` is `u32::MAX` then, else 255;
+`msi_target_reachable(target)` (true off x86_64) is what drivers test
+instead of `target > 255`; `msi_target_apic_id(cpu)` /
+`current_cpu_target_id()` fall back to the boot CPU's APIC ID for a CPU a
+device interrupt cannot name, and `msi_reaches_cpu(cpu)` filters
+`irq_set_affinity`.
+
+**Interrupt remapping (`x86_64::remap`).** The vendor-neutral half; the
+VT-d and AMD-Vi chips live in `narf_io::irq_remap` (`io/` §3), which
+registers one at boot:
+
+```rust
+pub enum IrSource { Pci { segment: u16, rid: u16, exact: bool }, Ioapic(u8), Hpet(u8) }
+pub struct IrteRef { pub unit: u32, pub index: u32 }
+pub struct IrTarget { pub vector: u8, pub dest: u32, pub level: bool }
+pub enum IrError { NoUnit, NoSpace, Unreachable, Hardware, BadCount, Disabled }
+pub trait IrChip: Sync {
+    fn name(&self) -> &'static str;
+    fn x2apic(&self) -> bool;                 // 32-bit destinations
+    fn ioapic_index(&self, pin: u32) -> Option<u32>; // AMD-Vi: Some(pin)
+    fn covers(&self, source: IrSource) -> bool;
+    fn alloc(&self, source, count: u32, index: Option<u32>) -> Result<IrteRef, IrError>;
+    fn free(&self, source, first: IrteRef, count: u32);
+    fn write(&self, source, at: IrteRef, target: &IrTarget) -> Result<(), IrError>;
+    fn msi_message(&self, first: IrteRef) -> (u64, u32);
+    fn ioapic_rte(&self, first: IrteRef, vector: u8, flags: u32) -> (u32, u32);
+    fn resume(&self) -> Result<(), IrError>;
+    fn disable(&self);                        // irq_remapping_disable
+    fn faults(&self) -> u64;
+}
+pub fn register(chip: &'static dyn IrChip) -> bool;  // once; converts IOAPIC entries
+pub fn enabled() -> bool;
+pub fn x2apic() -> bool;
+pub fn covers(source: IrSource) -> bool;             // true without remapping
+pub fn compat_msi(dest: u32, vector: u8) -> Result<(u64, u32), IrError>;
+pub fn compose_msi(source, slot: u32, count: u32, dest: u32, vector: u8)
+    -> Result<(u64, u32), IrError>;
+pub fn retarget(source, slot: u32, dest: u32, vector: u8) -> Result<(), IrError>;
+pub fn release(source, slot: u32);
+pub fn release_source(source);
+pub fn entry(source, slot: u32) -> Option<IrteRef>;
+pub fn resume() -> Result<(), IrError>;
+pub fn disable();                                     // restoring kernel, before the image
+pub fn faults() -> u64;
+pub struct Registry;                                  // the (source, slot) map; tests
+```
+
+Every interrupt message is composed here: `narf_bus` MSI (slot
+`IR_MSI_SLOT`, a power-of-two block, entry `i` delivering `vector + i`) and
+MSI-X (slot = table index), the HPET FSB messages (`Hpet(0)`, slot =
+comparator), and IOAPIC entries through the `narf_acpi::ioapic` remap hook
+(`Ioapic(id)`, slot = pin). Without a chip `compose_msi` is `compat_msi`
+(destinations above 255 refused). With one, a slot keeps its entry for its
+life: composing it again rewrites the entry in place (the device's
+message is unchanged), and `retarget` is the remapping `irq_set_affinity`
+(MSI-X registers `msix_retarget_ir`). A block of a different size, or one
+overlapping another block of the source, releases the old entries first.
+An IOAPIC redirection entry keeps the real vector in bits 7:0 so the local
+APIC's EOI broadcast still matches a level-triggered line. `resume` runs
+from the S3 resume hook and the hibernation restore before IOAPICs and
+devices come back.
+
 ```rust
 pub fn register_irq(n: IrqNum, target: IrqTarget, domain: DomainId);
 pub enum IrqTarget {

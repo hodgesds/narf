@@ -191,7 +191,7 @@ fn timer_irqs_on(cpu: usize) -> u64 {
 fn oneshot_smp_cpus_wake_from_own_lapic() -> TestResult {
     let online = narf_lib::smp::online_bitmap();
     let me = narf_lib::percpu::current_cpu();
-    if online.count_ones() < 2 {
+    if online.count() < 2 {
         return TestResult::Skip("UP boot: no AP to wake");
     }
     if narf_time::clockevent::primary().is_some() {
@@ -204,10 +204,7 @@ fn oneshot_smp_cpus_wake_from_own_lapic() -> TestResult {
     let feats = unsafe { narf_arch::x86_64::Features::probe() };
     // Every AP started its LAPIC as a one-shot clockevent at bring-up
     // (`smp.rs`): TMICT without TSC-deadline, never the periodic mode.
-    let mut m = online & !(1u64 << me);
-    while m != 0 {
-        let cpu = m.trailing_zeros() as usize;
-        m &= m - 1;
+    for cpu in online.without(me).iter() {
         let mode = apic::local_timer_mode(cpu);
         if !mode.is_oneshot() {
             return TestResult::Fail("an AP's LAPIC timer is not a one-shot clockevent");
@@ -245,7 +242,7 @@ fn oneshot_smp_cpus_wake_from_own_lapic() -> TestResult {
     let _ = timer_pump::update_broadcast();
     narf_time::set_nohz_idle_enabled(nohz_was);
     narf_time::set_tick_reliable(reliable_was);
-    apic::send_fixed_ipi(online & !(1u64 << me), crate::VECTOR_RESCHED);
+    apic::send_fixed_ipi(&online.without(me), crate::VECTOR_RESCHED);
     if !irqs_were_on {
         // SAFETY: restore the runner's IRQ state.
         unsafe { narf_arch::disable_interrupts() };
@@ -254,7 +251,11 @@ fn oneshot_smp_cpus_wake_from_own_lapic() -> TestResult {
 }
 kernel_test_in!("interrupts/oneshot", oneshot_smp_cpus_wake_from_own_lapic);
 
-fn run_smp_wake(online: u64, me: usize, hpet_vector: Option<u8>) -> TestResult {
+fn run_smp_wake(
+    online: narf_lib::cpumask::CpuMask,
+    me: usize,
+    hpet_vector: Option<u8>,
+) -> TestResult {
     use core::fmt::Write as _;
     let selected = narf_time::clockevent::select_primary(1000, crate::VECTOR_TIMER);
     if selected.is_none_or(|d| d.name() != "lapic") {
@@ -270,11 +271,9 @@ fn run_smp_wake(online: u64, me: usize, hpet_vector: Option<u8>) -> TestResult {
     let hpet_before = hpet_vector.map(crate::fire_count);
 
     // APs: each parks a pinned task on its own hrtimer and goes idle.
-    let aps = online & !(1u64 << me);
-    let mut m = aps;
-    while m != 0 {
-        let cpu = m.trailing_zeros();
-        m &= m - 1;
+    let aps = online.without(me);
+    for cpu in aps.iter() {
+        let cpu = cpu as u32;
         PROBES[cpu as usize].reset();
         narf_scheduler::spawn_stackful_pinned(
             async move {
@@ -323,10 +322,7 @@ fn run_smp_wake(online: u64, me: usize, hpet_vector: Option<u8>) -> TestResult {
     let give_up = narf_time::monotonic_ns() + 2_000_000_000;
     while narf_time::monotonic_ns() < give_up {
         let mut all = true;
-        let mut m = aps;
-        while m != 0 {
-            let cpu = m.trailing_zeros() as usize;
-            m &= m - 1;
+        for cpu in aps.iter() {
             all &= PROBES[cpu].done.load(Ordering::Acquire);
         }
         if all {
@@ -348,10 +344,7 @@ fn run_smp_wake(online: u64, me: usize, hpet_vector: Option<u8>) -> TestResult {
         apic::local_timer_mode(me).name(),
         SLEEP_NS / 1_000_000,
     );
-    let mut m = aps;
-    while m != 0 {
-        let cpu = m.trailing_zeros() as usize;
-        m &= m - 1;
+    for cpu in aps.iter() {
         let p = &PROBES[cpu];
         let period = apic::local_tick_period_cycles(cpu).max(1);
         let _ = writeln!(
@@ -376,10 +369,7 @@ fn run_smp_wake(online: u64, me: usize, hpet_vector: Option<u8>) -> TestResult {
     if bsp_irqs == 0 || bsp_irqs * 4 > bsp_ticks {
         return TestResult::Fail("the boot CPU's stopped tick kept interrupting");
     }
-    let mut m = aps;
-    while m != 0 {
-        let cpu = m.trailing_zeros() as usize;
-        m &= m - 1;
+    for cpu in aps.iter() {
         let p = &PROBES[cpu];
         if !p.done.load(Ordering::Acquire) {
             return TestResult::Fail("an AP's sleeping task never woke");

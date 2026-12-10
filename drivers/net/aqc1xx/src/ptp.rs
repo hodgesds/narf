@@ -1511,9 +1511,8 @@ pub fn aq_ptp_ring_alloc(nic: &mut AqNicInner) -> AqResult {
 
     ptp.ptp_ring_param.vec_idx = ptp.idx_ptp_vector;
     ptp.ptp_ring_param.cpu = ptp.ptp_ring_param.vec_idx + u32::from(cfg.aq_rss.base_cpu_number);
-    if ptp.ptp_ring_param.cpu < 64 {
-        ptp.ptp_ring_param.affinity_mask |= 1u64 << ptp.ptp_ring_param.cpu;
-    }
+    let cpu = ptp.ptp_ring_param.cpu as usize;
+    ptp.ptp_ring_param.affinity_mask.set(cpu);
 
     Ok(())
 }

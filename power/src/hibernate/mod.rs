@@ -262,6 +262,14 @@ fn snapshot_and_write(
     };
     RESTORING.store(false, Ordering::Release);
     if matches!(captured, Ok(Captured::Restored)) {
+        // The remapping units still point at the restoring kernel's
+        // tables: aim them at this kernel's, intact in the image, before
+        // any IOAPIC entry or device message that names them (Linux
+        // `irq_remapping_reenable` from the syscore resume).
+        #[cfg(target_arch = "x86_64")]
+        if narf_interrupts::x86_64::remap::resume().is_err() {
+            narf_console::write_str("  hibernate: interrupt remapping did not come back\n");
+        }
         // `ioapic_resume`, interrupts still off.
         #[cfg(target_arch = "x86_64")]
         // SAFETY: the IOAPICs this kernel saved, interrupts off.
@@ -698,14 +706,37 @@ fn resume_from(device: &str, offset: u64, live: bool) -> ResumeSkip {
     ));
     let irqs = narf_arch::interrupts_enabled();
     let first_pb = loader.first_pb();
+    // `lapic_suspend` in `syscore_suspend`: the IOAPICs masked, then
+    // remapping off, because the copy overwrites this kernel's remapping
+    // tables while the units would still read them. The image turns
+    // remapping back on over its own tables and restores its own IOAPIC
+    // entries. Reserved now; filled with interrupts off.
+    #[cfg(target_arch = "x86_64")]
+    let mut ioapic = alloc::vec::Vec::with_capacity(8 * 256);
     // SAFETY: the only CPU, devices quiesced, interrupts going off; the
     // loader names every image page with a copy in a frame no pair writes,
-    // and hands out only such frames.
+    // and hands out only such frames. The IOAPICs this kernel mapped are
+    // live.
     let jumped = unsafe {
         narf_arch::disable_interrupts();
+        #[cfg(target_arch = "x86_64")]
+        {
+            narf_acpi::ioapic::save_all(&mut ioapic);
+            narf_acpi::ioapic::mask_all();
+            narf_interrupts::x86_64::remap::disable();
+        }
         arch::restore(&record, &ranges, first_pb, &mut loader)
     };
     let Err(e) = jumped;
+    // Still this kernel: remapping and the IOAPIC routes back as they were.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if narf_interrupts::x86_64::remap::resume().is_err() {
+            narf_console::write_str("  hibernate: interrupt remapping did not come back\n");
+        }
+        // SAFETY: the IOAPICs saved above, interrupts still off.
+        unsafe { narf_acpi::ioapic::restore_all(&ioapic) };
+    }
     if irqs {
         // SAFETY: restores the state masked above.
         unsafe { narf_arch::enable_interrupts() };

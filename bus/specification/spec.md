@@ -162,6 +162,27 @@ x86_64 recomposes the entry's address for the target CPU's APIC, masking an
 unmasked entry around the write; aarch64 moves the ITS event to the CPU's
 collection). VMD children are not retargetable.
 
+Interrupt remapping (x86_64, `interrupts/` §3 `x86_64::remap`):
+`program_msi` and `program_vector` compose their message through
+`remap::compose_msi` for the function's source
+`msi::ir_source(device) -> Option<IrSource>` (requester ID; exact
+validation for a PCIe or bus-0 function, by bus for conventional PCI
+behind a bridge). MSI uses slot `msi::IR_MSI_SLOT` (`0x1_0000`) for its
+whole power-of-two block, MSI-X the table index, so the destination may be
+any APIC ID; without remapping a destination above 255 is refused as
+before. A remapped MSI-X vector's `Retarget` moves only its remapping
+entry. Entries stay bound per (function, slot) across `MsixTable::disable`
+(suspend paths re-enable without reprogramming); programming a slot again
+rewrites its entry in place, so a function never holds more entries than
+it has slots.
+
+`program_msi` installs each vector's `Retarget` too (x86_64; `PCI-MSI`):
+under remapping each vector of the block moves its own entry (slot
+`IR_MSI_SLOT` + n); without remapping only a single-message function moves,
+its Message Address rewritten for the new APIC (Linux `msi_set_affinity`
+with the vector unchanged), since a block's vectors share one address. VMD
+children are not retargetable.
+
 `pci_express::clear_and_set_link_control(cap, dev, clear, set) -> u16`
 read-modify-writes PCIe Link Control and returns the prior value (Linux
 `pcie_capability_clear_and_set_word(PCI_EXP_LNKCTL)`); `LNKCTL_ASPMC` names

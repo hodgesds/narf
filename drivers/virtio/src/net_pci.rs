@@ -1997,10 +1997,9 @@ impl VirtioNetPci {
         for k in 0..msix_pairs {
             let cpu = if partition { k } else { 0 };
             // Fall back to the BSP's APIC id (cpu 0) if the topology lookup
-            // fails — delivery still works, just not core-local.
-            let apic = narf_interrupts::apic_id_of_cpu(cpu)
-                .or_else(|| narf_interrupts::apic_id_of_cpu(0))
-                .unwrap_or(0);
+            // fails or an MSI cannot name the CPU — delivery still works,
+            // just not core-local.
+            let apic = narf_interrupts::msi_target_apic_id(cpu);
             targets.push((2 * k as u16, apic));
         }
         // SAFETY: caller owns the device exclusively.

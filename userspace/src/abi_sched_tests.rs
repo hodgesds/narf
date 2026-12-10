@@ -617,13 +617,14 @@ fn smoke_abi_sched_getaffinity_pos() -> TestResult {
             ..narf_scheduler::TaskSpec::unthrottled()
         };
         let target = narf_scheduler::spawn_with_spec(core::future::pending::<()>(), spec);
-        let mut mask = [0xFFu8; 128];
-        let args = a2(target.raw(), 128, mask.as_mut_ptr() as u64);
+        let mut mask = [0xFFu8; narf_lib::percpu::MAX_CPUS / 8 + 8];
+        let size = narf_lib::smp::cpumask_size();
+        let args = a2(target.raw(), mask.len() as u64, mask.as_mut_ptr() as u64);
         let result = match call(Syscall::SchedGetaffinity.raw(), args) {
-            Some(8) => {
-                if u64::from_ne_bytes(mask[..8].try_into().unwrap())
+            Some(n) if n as usize == size => {
+                if narf_lib::cpumask::CpuMask::from_le_bytes(&mask[..size]).0
                     == narf_lib::smp::online_bitmap()
-                    && mask[8..].iter().all(|byte| *byte == 0xFF)
+                    && mask[size..].iter().all(|byte| *byte == 0xFF)
                 {
                     Ok(())
                 } else {
@@ -1563,15 +1564,15 @@ fn smoke_abi_sched_membarrier_rendezvous_reaches_peers() -> TestResult {
         // handler-side counter has to move. A no-op barrier — the bug this
         // replaces — leaves it exactly where it was.
         let targets = narf_lib::smp::online_bitmap();
-        let peers = targets & !(1u64 << narf_lib::percpu::current_cpu());
+        let peers = targets.without(narf_lib::percpu::current_cpu());
         let before = narf_lib::smp::barrier_serviced_count();
-        if !narf_lib::smp::remote_barrier(targets) {
+        if !narf_lib::smp::remote_barrier(&targets) {
             if narf_lib::smp::remote_barrier_available() {
                 return Err("remote_barrier failed while reporting itself available");
             }
             return Ok(());
         }
-        if peers != 0 && narf_lib::smp::barrier_serviced_count() == before {
+        if !peers.is_empty() && narf_lib::smp::barrier_serviced_count() == before {
             return Err("remote_barrier returned without any peer servicing it");
         }
         Ok(())
@@ -2051,7 +2052,7 @@ fn register_foreign(task: u64) {
 }
 
 fn online_cpus() -> u32 {
-    narf_scheduler::online_cpu_set().bits().count_ones().max(1)
+    narf_scheduler::online_cpu_set().len().max(1)
 }
 
 // ── sched_setscheduler / sched_setparam argument guards ─────────────
@@ -2958,11 +2959,12 @@ fn smoke_abi_sched_affinity_resolves_non_leader_tid() -> TestResult {
         let result = (|| {
             let mut mask = [0u8; 32];
             // The leader names its sibling thread by tid.
+            let size = narf_lib::smp::cpumask_size();
             match call(
                 Syscall::SchedGetaffinity.raw(),
                 a2(tid, mask.len() as u64, mask.as_mut_ptr() as u64),
             ) {
-                Some(8) => {}
+                Some(n) if n as usize == size => {}
                 Some(v) if v == ESRCH => {
                     return Err(
                         "sched_getaffinity(sibling tid) was -ESRCH: non-leader tid not resolved",
@@ -2970,15 +2972,16 @@ fn smoke_abi_sched_affinity_resolves_non_leader_tid() -> TestResult {
                 }
                 _ => return Err("sched_getaffinity(sibling tid) did not return the mask width"),
             }
-            if u64::from_ne_bytes(mask[..8].try_into().unwrap_or([0; 8]))
+            if narf_lib::cpumask::CpuMask::from_le_bytes(&mask[..size]).0
                 != narf_lib::smp::online_bitmap()
             {
                 return Err("sched_getaffinity(sibling tid) returned the wrong mask");
             }
-            let any = narf_lib::smp::online_bitmap().to_ne_bytes();
+            let mut any = [0u8; narf_lib::percpu::MAX_CPUS / 8];
+            narf_lib::smp::online_bitmap().write_le_bytes(&mut any);
             if call(
                 Syscall::SchedSetaffinity.raw(),
-                a2(tid, 8, any.as_ptr() as u64),
+                a2(tid, size as u64, any.as_ptr() as u64),
             ) != Some(0)
             {
                 return Err("sched_setaffinity(sibling tid) did not succeed");
@@ -2990,7 +2993,7 @@ fn smoke_abi_sched_affinity_resolves_non_leader_tid() -> TestResult {
                 a2(tid, mask.len() as u64, mask.as_mut_ptr() as u64),
             );
             set_task(FAKE_TASK);
-            if own != Some(8) {
+            if own != Some(size as i64) {
                 return Err("sched_getaffinity(own non-leader tid) did not return the mask width");
             }
             // A tid that names no task is still -ESRCH.

@@ -210,6 +210,72 @@ fn smoke_acpi_dmar_synthetic_decode() -> TestResult {
 }
 kernel_test_in!("acpi/dmar", smoke_acpi_dmar_synthetic_decode);
 
+/// DRHD device scopes and the x2APIC opt-out flag (VT-d §8.3.1): what
+/// interrupt remapping needs to name an IOAPIC's, HPET's or device's unit.
+fn smoke_acpi_dmar_scopes_decode() -> TestResult {
+    use alloc::vec::Vec;
+    let scope = |kind: u8, id: u8, bus: u8, path: &[(u8, u8)]| -> Vec<u8> {
+        let mut v = alloc::vec![kind, (6 + 2 * path.len()) as u8, 0, 0, id, bus];
+        for &(d, f) in path {
+            v.extend_from_slice(&[d, f]);
+        }
+        v
+    };
+    let mut scopes: Vec<u8> = Vec::new();
+    scopes.extend(scope(crate::DMAR_SCOPE_IOAPIC, 8, 0xF0, &[(0x1F, 0)]));
+    scopes.extend(scope(crate::DMAR_SCOPE_HPET, 0, 0, &[(0x1F, 7)]));
+    scopes.extend(scope(crate::DMAR_SCOPE_BRIDGE, 0, 0, &[(1, 0), (0, 0)]));
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"DMAR");
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.push(48);
+    buf.push(0b11); // INTR_REMAP | X2APIC_OPT_OUT
+    buf.extend_from_slice(&[0u8; 10]);
+    // DRHD 0: one endpoint scope (00:02.0).
+    let ep = scope(crate::DMAR_SCOPE_ENDPOINT, 0, 0, &[(2, 0)]);
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&((16 + ep.len()) as u16).to_le_bytes());
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+    buf.extend_from_slice(&0xFED9_0000u64.to_le_bytes());
+    buf.extend_from_slice(&ep);
+    // DRHD 1: INCLUDE_PCI_ALL with the IOAPIC, HPET and bridge scopes.
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&((16 + scopes.len()) as u16).to_le_bytes());
+    buf.extend_from_slice(&[1, 0, 0, 0]);
+    buf.extend_from_slice(&0xFED9_1000u64.to_le_bytes());
+    buf.extend_from_slice(&scopes);
+    if crate::__test_parse_dmar_body(&buf) != 2 {
+        return TestResult::Fail("expected 2 DRHDs parsed");
+    }
+    if !crate::dmar_x2apic_opt_out() {
+        return TestResult::Fail("X2APIC_OPT_OUT flag not surfaced");
+    }
+    let got = crate::dmar_scopes();
+    // (DRHD index, scope type, enumeration ID, start bus, path)
+    type Scope = (u8, u8, u8, u8, &'static [(u8, u8)]);
+    let want: [Scope; 4] = [
+        (0, crate::DMAR_SCOPE_ENDPOINT, 0, 0, &[(2, 0)]),
+        (1, crate::DMAR_SCOPE_IOAPIC, 8, 0xF0, &[(0x1F, 0)]),
+        (1, crate::DMAR_SCOPE_HPET, 0, 0, &[(0x1F, 7)]),
+        (1, crate::DMAR_SCOPE_BRIDGE, 0, 0, &[(1, 0), (0, 0)]),
+    ];
+    if got.len() != want.len() {
+        return TestResult::Fail("scope count mismatch");
+    }
+    for (s, (drhd, kind, id, bus, path)) in got.iter().zip(want.iter()) {
+        if s.drhd != *drhd
+            || s.kind != *kind
+            || s.enumeration_id != *id
+            || s.start_bus != *bus
+            || &s.path[..s.path_len as usize] != *path
+        {
+            return TestResult::Fail("scope decode mismatch");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/dmar", smoke_acpi_dmar_scopes_decode);
+
 fn smoke_acpi_ivrs_synthetic_decode() -> TestResult {
     use crate::IvrsIommu;
     use alloc::vec::Vec;

@@ -161,7 +161,7 @@ fn smoke_timer_wheel_dead_cpu_moves_timers() -> TestResult {
     let ever = narf_lib::smp::ever_online_bitmap();
     let Some(dead) = (1..narf_lib::percpu::MAX_CPUS)
         .rev()
-        .find(|c| ever & (1u64 << c) == 0)
+        .find(|&c| !ever.contains(c))
     else {
         return TestResult::Skip("every CPU index has been online");
     };
@@ -222,7 +222,7 @@ fn smoke_timer_wheel_delete_from_collected_batch() -> TestResult {
     let ever = narf_lib::smp::ever_online_bitmap();
     let Some(dead) = (1..narf_lib::percpu::MAX_CPUS)
         .rev()
-        .find(|c| ever & (1u64 << c) == 0)
+        .find(|&c| !ever.contains(c))
     else {
         return TestResult::Skip("every CPU index has been online");
     };

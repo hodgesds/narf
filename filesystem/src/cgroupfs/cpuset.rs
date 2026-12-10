@@ -45,6 +45,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
+use narf_lib::cpumask::CpuMask;
+use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::controller::{Controller, ControllerState};
@@ -58,8 +60,8 @@ const FILES: &[&str] = &[
     "cpuset.cpus.partition",
 ];
 
-/// Width of the inline CPU mask. Matches `narf_scheduler::CpuSet`'s
-/// 64-bit inline representation.
+/// Width of the memory-node mask (`cpuset.mems`). CPU lists are
+/// [`CpuMask`]s, bounded by [`MAX_CPUS`].
 const MASK_BITS: u32 = 64;
 
 /// Ensure the scheduler-side affinity hook is installed exactly once.
@@ -85,14 +87,25 @@ fn ensure_hooks() {}
 /// `cpu_bring_up`, so that counter stays at CPU 0 and a root sized from
 /// it pinned every cgroup member to CPU 0.
 #[cfg(feature = "cgroup")]
-fn all_online_mask() -> u64 {
-    narf_scheduler::online_cpu_set().bits()
+fn all_online_mask() -> CpuMask {
+    narf_scheduler::online_cpu_set().mask()
 }
 
 #[cfg(not(feature = "cgroup"))]
-fn all_online_mask() -> u64 {
+fn all_online_mask() -> CpuMask {
     // Default to a single CPU when the scheduler seam is absent.
-    1
+    CpuMask::single(0)
+}
+
+/// Parse a `cpuset.cpus` list (Linux `cpulist_parse`, strides included).
+/// An empty string is the empty set ("inherit parent").
+fn parse_cpus(s: &str) -> Result<CpuMask, FsError> {
+    CpuMask::parse_list(s, MAX_CPUS).map_err(|_| FsError::InvalidData)
+}
+
+/// Linux `%*pbl` of a CPU set; the empty set renders empty.
+fn format_cpus(mask: &CpuMask) -> String {
+    alloc::format!("{}", mask.list())
 }
 
 /// Memory nodes that have RAM (Linux `node_states[N_MEMORY]`, which the
@@ -123,11 +136,11 @@ fn all_memory_mask() -> u64 {
     }
 }
 
-/// Parse Linux cpulist syntax ("0-3,5,7-9") into a bitmask. An empty
+/// Parse a node list ("0-3,5,7-9") into a node bitmask. An empty
 /// string parses to `0` (meaning "inherit parent" at the policy
 /// layer). Out-of-range or malformed input is rejected with
 /// `InvalidData`.
-fn parse_cpulist(s: &str) -> Result<u64, FsError> {
+fn parse_nodelist(s: &str) -> Result<u64, FsError> {
     let s = s.trim();
     if s.is_empty() {
         return Ok(0);
@@ -158,9 +171,9 @@ fn parse_cpulist(s: &str) -> Result<u64, FsError> {
     Ok(mask)
 }
 
-/// Render a bitmask back to Linux cpulist syntax ("0-3,5"). Empty mask
+/// Render a node bitmask back to list syntax ("0-3,5"). Empty mask
 /// renders to the empty string.
-fn format_cpulist(mut mask: u64) -> String {
+fn format_nodelist(mut mask: u64) -> String {
     let mut out = String::new();
     let mut bit: u32 = 0;
     let mut first = true;
@@ -238,13 +251,13 @@ pub struct CpuSetState {
     partition: IrqSafeSpinLock<String>,
     /// Effective cpu mask = `parent.effective ∩ requested` (or the
     /// parent's effective when the request is empty/"inherit").
-    effective_cpus: IrqSafeSpinLock<u64>,
+    effective_cpus: IrqSafeSpinLock<CpuMask>,
     /// Effective memory-node mask, enforced at page-fault allocation.
     effective_mems: IrqSafeSpinLock<u64>,
     /// Snapshot of the parent's effective cpu mask captured at
     /// `new_state`. Used to recompute our effective set on a local
     /// `cpuset.cpus` write without a parent back-reference.
-    parent_effective_cpus: IrqSafeSpinLock<u64>,
+    parent_effective_cpus: IrqSafeSpinLock<CpuMask>,
     /// Snapshot of the parent's effective memory-node mask.
     parent_effective_mems: IrqSafeSpinLock<u64>,
     /// Pids attached at this cgroup level.
@@ -254,7 +267,7 @@ pub struct CpuSetState {
 impl CpuSetState {
     /// The parent's effective CPUs: every online CPU for the root, else
     /// the snapshot captured at creation.
-    fn parent_cpus(&self) -> u64 {
+    fn parent_cpus(&self) -> CpuMask {
         if self.is_root {
             all_online_mask()
         } else {
@@ -264,13 +277,13 @@ impl CpuSetState {
 
     /// This level's effective CPUs. The root recomputes from the live
     /// online set; other levels return their stored intersection.
-    fn current_effective_cpus(&self) -> u64 {
+    fn current_effective_cpus(&self) -> CpuMask {
         if !self.is_root {
             return *self.effective_cpus.lock();
         }
-        let requested = parse_cpulist(&self.cpus.lock()).unwrap_or(0);
+        let requested = parse_cpus(&self.cpus.lock()).unwrap_or(CpuMask::EMPTY);
         let parent = self.parent_cpus();
-        if requested == 0 {
+        if requested.is_empty() {
             parent
         } else {
             requested & parent
@@ -280,10 +293,10 @@ impl CpuSetState {
     /// Recompute `effective_cpus` from the requested list and the
     /// captured parent effective mask, then re-apply to members.
     fn recompute_and_apply_cpus(&self) -> Result<(), FsError> {
-        let requested = parse_cpulist(&self.cpus.lock())?;
+        let requested = parse_cpus(&self.cpus.lock())?;
         let parent = self.parent_cpus();
         // Empty request ⇒ inherit the parent's effective set.
-        let effective = if requested == 0 {
+        let effective = if requested.is_empty() {
             parent
         } else {
             requested & parent
@@ -319,7 +332,7 @@ impl CpuSetState {
 /// task as its affinity, so a hardware boot shows cgroup placement no
 /// longer narrows tasks to CPU 0. Recorded in the klog store for dmesg;
 /// not printed to the console at default loglevel.
-fn trace_attach(pid: u64, effective: u64) {
+fn trace_attach(pid: u64, effective: CpuMask) {
     use core::sync::atomic::{AtomicU32, Ordering};
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -327,19 +340,19 @@ fn trace_attach(pid: u64, effective: u64) {
         let _ = writeln!(
             narf_console::PriorityWriter::<7>,
             "  cgroup-cpuset: attach pid={pid} cpus={} (online {})",
-            format_cpulist(effective),
-            format_cpulist(all_online_mask()),
+            format_cpus(&effective),
+            format_cpus(&all_online_mask()),
         );
     }
 }
 
 #[cfg(feature = "cgroup")]
-fn push_affinity(pid: u64, mask: u64) {
-    let _ = narf_scheduler::cgroup_set_affinity(pid, mask);
+fn push_affinity(pid: u64, mask: CpuMask) {
+    let _ = narf_scheduler::cgroup_set_affinity(pid, &mask);
 }
 
 #[cfg(not(feature = "cgroup"))]
-fn push_affinity(_pid: u64, _mask: u64) {}
+fn push_affinity(_pid: u64, _mask: CpuMask) {}
 
 impl ControllerState for CpuSetState {
     fn files(&self) -> &'static [&'static str] {
@@ -354,9 +367,9 @@ impl ControllerState for CpuSetState {
         };
         match file {
             "cpuset.cpus" => line(&self.cpus.lock()),
-            "cpuset.cpus.effective" => line(&format_cpulist(self.current_effective_cpus())),
+            "cpuset.cpus.effective" => line(&format_cpus(&self.current_effective_cpus())),
             "cpuset.mems" => line(&self.mems.lock()),
-            "cpuset.mems.effective" => line(&format_cpulist(*self.effective_mems.lock())),
+            "cpuset.mems.effective" => line(&format_nodelist(*self.effective_mems.lock())),
             "cpuset.cpus.partition" => line(&self.partition.lock()),
             _ => String::new(),
         }
@@ -370,12 +383,12 @@ impl ControllerState for CpuSetState {
             "cpuset.cpus" => {
                 // Validate before storing so a malformed list leaves
                 // state untouched.
-                let _ = parse_cpulist(text)?;
+                let _ = parse_cpus(text)?;
                 *self.cpus.lock() = String::from(text);
                 self.recompute_and_apply_cpus()
             }
             "cpuset.mems" => {
-                let m = parse_cpulist(text)?;
+                let m = parse_nodelist(text)?;
                 self.recompute_and_apply_mems(m)?;
                 *self.mems.lock() = String::from(text);
                 Ok(())
@@ -463,9 +476,9 @@ narf_kernel_test::kernel_test_in!("filesystem/cgroupfs", smoke_cpuset_mems_propa
 fn smoke_cpuset_root_effective_is_every_online_cpu() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
-    let online = narf_scheduler::online_cpu_set().bits();
+    let online = narf_scheduler::online_cpu_set().mask();
     let want = {
-        let mut s = format_cpulist(online);
+        let mut s = format_cpus(&online);
         s.push('\n');
         s
     };

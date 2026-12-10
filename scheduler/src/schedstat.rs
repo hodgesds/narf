@@ -203,7 +203,7 @@ pub fn cpu_schedstat(cpu: usize) -> CpuSchedstat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchedDomain {
     pub name: &'static str,
-    pub span: u64,
+    pub span: narf_lib::cpumask::CpuMask,
 }
 
 /// `cpu`'s domains, innermost first, as Linux builds them after degenerating
@@ -214,18 +214,15 @@ pub fn sched_domains(cpu: usize) -> ([SchedDomain; 2], usize) {
     use crate::affinity::CpuId;
     let online = narf_lib::smp::online_bitmap();
     let llc = crate::steal::llc_id(CpuId(cpu as u32));
-    let mut mc = 0u64;
-    let mut scan = online;
-    while scan != 0 {
-        let other = scan.trailing_zeros();
-        scan &= scan - 1;
-        if other as usize == cpu || (llc.is_some() && crate::steal::llc_id(CpuId(other)) == llc) {
-            mc |= 1u64 << other;
-        }
-    }
-    if llc.is_none() {
-        mc = online;
-    }
+    let mc = if llc.is_none() {
+        online
+    } else {
+        online
+            .iter()
+            .filter(|&other| other == cpu || crate::steal::llc_id(CpuId(other as u32)) == llc)
+            .collect()
+    };
+    let count = if online.is_subset_of(&mc) { 1 } else { 2 };
     let domains = [
         SchedDomain {
             name: "MC",
@@ -236,7 +233,6 @@ pub fn sched_domains(cpu: usize) -> ([SchedDomain; 2], usize) {
             span: online,
         },
     ];
-    let count = if online & !mc == 0 { 1 } else { 2 };
     (domains, count)
 }
 

@@ -14,6 +14,7 @@ use narf_arch::x86_64::ident::Vendor;
 use narf_arch::x86_64::spec_ctrl::{
     spectre_v2_bug_present, spectre_v2_status, ssb_status, SpectreV2Status, SsbMode, SsbStatus,
 };
+use narf_lib::cpumask::CpuMask;
 
 #[derive(Clone, Copy)]
 enum Vulnerability {
@@ -101,15 +102,13 @@ impl HardwareIssue {
 
     fn status(
         self,
-        mut online: u64,
+        online: CpuMask,
         get: impl Fn(usize) -> Option<VulnerabilityFacts>,
     ) -> &'static str {
-        if online == 0 {
+        if online.is_empty() {
             return "Unknown: no online CPUs\n";
         }
-        while online != 0 {
-            let cpu = online.trailing_zeros() as usize;
-            online &= online - 1;
+        for cpu in online.iter() {
             if !get(cpu).is_some_and(|facts| self.immune(facts)) {
                 return "Unknown: CPU susceptibility or mitigation unverified\n";
             }
@@ -219,7 +218,7 @@ impl Vulnerability {
 
     fn status(
         self,
-        mut online: u64,
+        online: CpuMask,
         get: impl Fn(usize) -> Option<X86Controls>,
         selected: Selected,
     ) -> &'static str {
@@ -227,9 +226,7 @@ impl Vulnerability {
             return line;
         }
         let mut result = None;
-        while online != 0 {
-            let cpu = online.trailing_zeros() as usize;
-            online &= online - 1;
+        for cpu in online.iter() {
             let Some(controls) = get(cpu) else {
                 return "Unknown: controls unverified on one or more online CPUs\n";
             };
@@ -243,7 +240,7 @@ impl Vulnerability {
     }
 }
 
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> u64) {
+pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> CpuMask) {
     let dir = get_or_create_child(cpu_dir, "vulnerabilities");
     for (name, issue) in [
         ("spectre_v2", Vulnerability::SpectreV2),
@@ -289,14 +286,14 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
         spectre_v2: auto,
         spectre_v2_bug: true,
     };
-    if Vulnerability::SpectreV2.status(0b1001, get, on)
+    if Vulnerability::SpectreV2.status(CpuMask::from_u64(0b1001), get, on)
         != "Mitigation: AMD Automatic IBRS; IBPB: disabled; STIBP: always-on\n"
-        || Vulnerability::StoreBypass.status(0b1001, get, on)
+        || Vulnerability::StoreBypass.status(CpuMask::from_u64(0b1001), get, on)
             != "Mitigation: Speculative Store Bypass disabled\n"
     {
         return TestResult::Fail("offline CPUs affected a vulnerability result");
     }
-    for mask in [0, 0b0011, 0b1101] {
+    for mask in [0, 0b0011, 0b1101].map(CpuMask::from_u64) {
         if !Vulnerability::SpectreV2
             .status(mask, get, on)
             .starts_with("Unknown")
@@ -308,7 +305,7 @@ fn smoke_sysfs_vulnerability_reports() -> narf_kernel_test::TestResult {
         }
     }
     let root = Kobject::new_root("cpu");
-    populate(&root, || 1);
+    populate(&root, || CpuMask::single(0));
     let Some(dir) = root.get_child("vulnerabilities") else {
         return TestResult::Fail("missing Linux vulnerabilities directory");
     };
@@ -356,7 +353,7 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
         spectre_v2_bug: true,
     };
     let status = |mode: SsbMode, bug: bool, controls: X86Controls| {
-        Vulnerability::StoreBypass.status(0b11, all(controls), system(mode, bug))
+        Vulnerability::StoreBypass.status(CpuMask::from_u64(0b11), all(controls), system(mode, bug))
     };
     for (mode, controls, want) in [
         (
@@ -386,8 +383,10 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
     let unaffected = system(SsbMode::None, false);
     let vulnerable = system(SsbMode::None, true);
     if status(SsbMode::None, false, X86Controls::default()) != "Not affected\n"
-        || Vulnerability::StoreBypass.status(0b1, none, unaffected) != "Not affected\n"
-        || Vulnerability::StoreBypass.status(0b1, none, vulnerable) != "Vulnerable\n"
+        || Vulnerability::StoreBypass.status(CpuMask::from_u64(0b1), none, unaffected)
+            != "Not affected\n"
+        || Vulnerability::StoreBypass.status(CpuMask::from_u64(0b1), none, vulnerable)
+            != "Vulnerable\n"
     {
         return TestResult::Fail("spec_store_bypass misreports an unaffected or unmitigated CPU");
     }
@@ -403,18 +402,19 @@ fn smoke_sysfs_spec_store_bypass_modes() -> narf_kernel_test::TestResult {
     let mixed = |cpu: usize| Some(if cpu == 0 { switching } else { always });
     let prctl = system(SsbMode::Prctl, true);
     if !Vulnerability::StoreBypass
-        .status(0b11, mixed, prctl)
+        .status(CpuMask::from_u64(0b11), mixed, prctl)
         .starts_with("Unknown")
     {
         return TestResult::Fail("spec_store_bypass hid a CPU without per-task SSBD");
     }
     // The live attribute is the live mode's line.
     let root = Kobject::new_root("cpu");
-    populate(&root, || 1);
+    populate(&root, || CpuMask::single(0));
     let live = root
         .get_child("vulnerabilities")
         .and_then(|dir| dir.attr_show("spec_store_bypass"));
-    let want = Vulnerability::StoreBypass.status(1, x86_controls, Selected::live());
+    let want =
+        Vulnerability::StoreBypass.status(CpuMask::from_u64(1), x86_controls, Selected::live());
     if live.as_deref() != Some(want) {
         return TestResult::Fail("spec_store_bypass attribute does not report the live mode");
     }
@@ -454,7 +454,11 @@ fn smoke_sysfs_spectre_v2_follows_mitigations() -> narf_kernel_test::TestResult 
         ..none
     };
     let status = |controls: X86Controls, selected: Selected| {
-        Vulnerability::SpectreV2.status(0b11, move |_cpu: usize| Some(controls), selected)
+        Vulnerability::SpectreV2.status(
+            CpuMask::from_u64(0b11),
+            move |_cpu: usize| Some(controls),
+            selected,
+        )
     };
     for (controls, selected, want) in [
         // mitigations=off.
@@ -528,10 +532,10 @@ fn smoke_sysfs_vulnerability_evidence() -> narf_kernel_test::TestResult {
         3 => Some(intel),
         _ => None,
     };
-    if HardwareIssue::MeltdownOrL1tf.status(0x11, get) != "Not affected\n" {
+    if HardwareIssue::MeltdownOrL1tf.status(CpuMask::from_u64(0x11), get) != "Not affected\n" {
         return TestResult::Fail("failed to use documented AMD hardware immunity");
     }
-    for online in [0, 3, 9] {
+    for online in [0, 3, 9].map(CpuMask::from_u64) {
         if !HardwareIssue::Mds
             .status(online, get)
             .starts_with("Unknown")

@@ -90,10 +90,11 @@ impl core::fmt::Debug for HandlerEntry {
     }
 }
 
-/// Max CPUs we track per-vector fire counts for. Matches
-/// `narf_lib::percpu::MAX_CPUS` but pinned locally so this crate
-/// doesn't need the dep. Re-exported for `/proc/interrupts` rendering.
-pub const PERCPU_FIRES_MAX: usize = 64;
+/// CPUs the per-CPU dispatch state covers: per-vector fire counts, the
+/// re-entry guard and the interrupted-context records. Every CPU
+/// (`narf_lib::percpu::MAX_CPUS`): a CPU past it would share CPU 0's
+/// slots. Re-exported for `/proc/interrupts` rendering.
+pub const PERCPU_FIRES_MAX: usize = narf_lib::percpu::MAX_CPUS;
 
 // ── Re-entry guard ─────────────────────────────────────────────────
 //
@@ -990,9 +991,9 @@ pub fn spurious_disabled(vector: u8) -> bool {
 /// installed handler OR at least one recorded fire. Vectors with
 /// zero fires and no handlers are omitted to keep the output compact.
 ///
-/// `per_cpu_counts` is a fixed-length slice of `PERCPU_FIRES_MAX`
-/// entries; the caller should truncate at the actual online-CPU count
-/// before rendering.
+/// `per_cpu` has one count per CPU id that exists
+/// (`narf_lib::smp::cpu_id_bound`); the caller truncates at the CPU
+/// count it renders.
 ///
 /// Linux ref: `fs/proc/interrupts.c` `show_interrupts` +
 /// `kernel/irq/proc.c` `irq_node` / `irq_domain_name`.
@@ -1005,10 +1006,10 @@ pub fn snapshot_counters() -> alloc::vec::Vec<IrqCounterSnapshot> {
         if fired == 0 && handlers.is_empty() {
             continue;
         }
-        let mut per_cpu = [0u64; PERCPU_FIRES_MAX];
-        for (cpu, count) in per_cpu.iter_mut().enumerate() {
-            *count = slot.per_cpu_fired[cpu].load(Ordering::Acquire);
-        }
+        let per_cpu = slot.per_cpu_fired[..narf_lib::smp::cpu_id_bound()]
+            .iter()
+            .map(|count| count.load(Ordering::Acquire))
+            .collect();
         out.push(IrqCounterSnapshot {
             vector: v as u8,
             total: fired,
@@ -1026,8 +1027,9 @@ pub struct IrqCounterSnapshot {
     pub vector: u8,
     /// Total fires across all CPUs since boot.
     pub total: u64,
-    /// Per-CPU fire counts (indexed 0..PERCPU_FIRES_MAX).
-    pub per_cpu: [u64; PERCPU_FIRES_MAX],
+    /// Per-CPU fire counts, indexed by CPU id below
+    /// `narf_lib::smp::cpu_id_bound()`.
+    pub per_cpu: alloc::vec::Vec<u64>,
     /// Driver names registered on this vector.
     pub handler_names: alloc::vec::Vec<&'static str>,
 }

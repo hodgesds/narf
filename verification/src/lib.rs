@@ -39,6 +39,8 @@ mod cputime_user;
 mod freezer_user;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
 mod ia32_user;
+#[cfg(target_arch = "x86_64")]
+mod live_irq;
 #[cfg(feature = "user-mode-e2e")]
 mod pipe_abi;
 #[cfg(all(target_arch = "x86_64", feature = "user-mode-e2e"))]
@@ -1912,7 +1914,7 @@ fn smoke_smp_bsp_baseline() -> TestResult {
     if smp::cpu_count() < 1 {
         return TestResult::Fail("cpu_count < 1");
     }
-    if smp::online_bitmap() & 1 == 0 {
+    if !smp::online_bitmap().contains(0) {
         return TestResult::Fail("BSP bit clear");
     }
     TestResult::Pass
@@ -1942,11 +1944,11 @@ fn smoke_smp_mark_online_offline() -> TestResult {
         return TestResult::Fail("fake online didn't set bit");
     }
     // The fake must NOT register in the ever-genuinely-online record.
-    if smp::ever_online_bitmap() & (1u64 << TEST_SLOT) != 0 {
+    if smp::ever_online_bitmap().contains(TEST_SLOT as usize) {
         return TestResult::Fail("fake online leaked into ever-online record");
     }
     // The BSP's boot bring-up must.
-    if smp::ever_online_bitmap() & 1 == 0 {
+    if !smp::ever_online_bitmap().contains(0) {
         return TestResult::Fail("BSP missing from ever-online record");
     }
     smp::mark_offline(TEST_SLOT);

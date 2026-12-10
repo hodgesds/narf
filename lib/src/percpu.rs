@@ -28,8 +28,13 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-/// Upper bound on CPU count for Stage 2/3. Resize when SMP scales beyond.
-pub const MAX_CPUS: usize = 64;
+/// Upper bound on logical CPU ids: the single source of truth every
+/// per-CPU array and [`crate::cpumask::CpuMask`] is sized from (Linux's
+/// `NR_CPUS`). 1024 covers two-socket servers with SMT (e.g. 768 threads)
+/// and matches glibc's `cpu_set_t`. Per-CPU state that is large per CPU
+/// must not be a `[T; MAX_CPUS]` static: allocate it at boot for
+/// `smp::cpu_count()` CPUs instead, and loop over `0..cpu_count()`.
+pub const MAX_CPUS: usize = 1024;
 
 /// Per-CPU storage.
 ///
@@ -163,6 +168,23 @@ impl<const N: usize> PerCpuCounterBank<N> {
     pub const fn new() -> Self {
         Self {
             cells: [const { PerCpuCounterCell::new() }; MAX_CPUS],
+        }
+    }
+
+    /// A zeroed bank on the heap, for one owned by an object rather than a
+    /// static. A bank is at least 64 bytes per CPU, 64 KiB at `MAX_CPUS` =
+    /// 1024, so it is never built by value on a kernel stack.
+    pub fn new_boxed() -> alloc::boxed::Box<Self> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` has a non-zero size (a cell is cache-line
+        // aligned, so never empty). All-zero bytes are `Self::new()`: every
+        // field is an `AtomicU64` holding 0.
+        unsafe {
+            let bank = alloc::alloc::alloc_zeroed(layout).cast::<Self>();
+            if bank.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
+            alloc::boxed::Box::from_raw(bank)
         }
     }
 

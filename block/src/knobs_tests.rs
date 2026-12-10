@@ -891,11 +891,10 @@ fn complete_on(rig: &Rig, i: usize, cpu: u32) -> Result<(), &'static str> {
 /// for one that waited for a tag; with 1 nothing is asked.
 fn smoke_block_rq_affinity_completion_cpu() -> TestResult {
     let me = narf_lib::percpu::current_cpu() as u32;
-    let online = narf_lib::smp::online_bitmap() & !(1u64 << me);
-    if online == 0 {
+    let Some(other) = narf_lib::smp::online_bitmap().without(me as usize).first() else {
         return TestResult::Skip("needs a second online CPU");
-    }
-    let other = online.trailing_zeros();
+    };
+    let other = other as u32;
     PARKER_DONE.store(false, Ordering::Release);
     *PARKER_WAKER.lock() = None;
     let spec = narf_scheduler::TaskSpec {

@@ -112,7 +112,7 @@ fn call(cpu: usize, op: u8, arg: u64) -> Result<u64, FsError> {
     let request = &REQUESTS[cpu];
     request.input.store(arg, Ordering::Relaxed);
     request.phase.store(op, Ordering::Release);
-    narf_interrupts::x86_64::apic::send_fixed_ipi(1u64 << cpu, vector);
+    narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, vector);
     let start = narf_time::now_cycles();
     let timeout = narf_time::ns_to_cycles(100_000_000);
     loop {
@@ -138,7 +138,7 @@ fn call(cpu: usize, op: u8, arg: u64) -> Result<u64, FsError> {
 pub(super) struct Hardware {
     pub caps: rdt::L3Allocation,
     pub domains: BTreeMap<u32, Vec<usize>>,
-    online: u64,
+    online: narf_lib::cpumask::CpuMask,
     #[cfg(any(test, feature = "kernel-test"))]
     fixture: Option<alloc::sync::Arc<IrqSafeSpinLock<Fixture>>>,
 }
@@ -159,10 +159,10 @@ struct Fixture {
 impl Hardware {
     pub fn discover() -> Result<Self, FsError> {
         let count = smp::cpu_count();
-        if count == 0 || count > 64 {
+        if count == 0 || count as usize > narf_lib::percpu::MAX_CPUS {
             return Err(FsError::Unsupported);
         }
-        let online = u64::MAX >> (64 - count);
+        let online = narf_lib::cpumask::CpuMask::first_n(count as usize);
         if smp::online_bitmap() != online {
             return Err(FsError::Busy);
         }
@@ -218,7 +218,7 @@ impl Hardware {
 
     pub fn refresh(&self) -> Result<(), FsError> {
         self.stable()?;
-        for cpu in 0..self.online.count_ones() as usize {
+        for cpu in self.online.iter() {
             self.call(cpu, REFRESH, 0)?;
         }
         self.stable()
@@ -226,7 +226,7 @@ impl Hardware {
 
     pub fn available(&self, class: u16) -> Result<bool, FsError> {
         self.stable()?;
-        for cpu in 0..self.online.count_ones() as usize {
+        for cpu in self.online.iter() {
             if self.call(cpu, AVAILABLE, u64::from(class) << 32)? == 0 {
                 return Ok(false);
             }
@@ -294,7 +294,7 @@ impl Hardware {
         Self {
             caps,
             domains,
-            online: 15,
+            online: narf_lib::cpumask::CpuMask::first_n(4),
             fixture: Some(alloc::sync::Arc::new(IrqSafeSpinLock::new(Fixture {
                 masks: [[0xff; 2]; 4],
                 fail: None,

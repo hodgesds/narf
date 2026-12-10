@@ -56,6 +56,7 @@ use narf_net::bypass::classifier::{
 use narf_net::bypass::xdp_buff::XDP_MAX_FRAGS;
 
 // The kernel services, through the OS facade (`crate::os`).
+use crate::os::narf_lib::cpumask::CpuMask;
 use crate::os::{narf_driver_runtime, narf_io, narf_net};
 
 use crate::hw::{
@@ -91,8 +92,8 @@ pub enum AtlRingType {
 pub struct AqRingParam {
     pub vec_idx: u32,
     pub cpu: u32,
-    /// `cpumask_t affinity_mask` (bit per CPU, first 64 CPUs).
-    pub affinity_mask: u64,
+    /// `cpumask_t affinity_mask`.
+    pub affinity_mask: CpuMask,
 }
 
 // ── Pages ───────────────────────────────────────────────────────────

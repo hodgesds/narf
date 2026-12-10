@@ -145,6 +145,12 @@ For Type = 0 (DRHD — DMA Remap Hardware Unit Definition):
 | RegisterBase    | 8 B  | engine MMIO base                         |
 | Device-scope structures follow.                      |
 
+Device scope (each 6 + 2·n bytes): Type (1 endpoint, 2 bridge, 3 IOAPIC,
+4 HPET, 5 ACPI namespace), Length, 2 reserved, Enumeration ID (IOAPIC ID /
+HPET number), Start Bus, then `n` (Device, Function) path hops. Every
+scope of every DRHD is kept, at most 8 hops each, tagged with its DRHD's
+index; interrupt remapping (`io/` §3) resolves the paths through bridges.
+
 ### 3.2 API
 
 ```rust
@@ -154,10 +160,23 @@ pub struct DmarDrhd {
     pub include_all_pci:  bool,
 }
 
+pub const DMAR_SCOPE_ENDPOINT: u8 = 1;   // _BRIDGE 2, _IOAPIC 3, _HPET 4, _NAMESPACE 5
+pub const DMAR_SCOPE_MAX_PATH: usize = 8;
+pub struct DmarScope {
+    pub drhd: u8,                 // index into copy_dmar_drhds
+    pub kind: u8,
+    pub enumeration_id: u8,
+    pub start_bus: u8,
+    pub path: [(u8, u8); DMAR_SCOPE_MAX_PATH],
+    pub path_len: u8,
+}
+
 pub unsafe fn parse_dmar(rsdp_phys: PhysAddr) -> Result<u32, AcpiError>;
 pub fn is_dmar_known() -> bool;
 pub fn copy_dmar_drhds(out: &mut [DmarDrhd]) -> usize;
 pub fn dmar_intr_remap_supported() -> bool;
+pub fn dmar_x2apic_opt_out() -> bool;    // Flags bit 1
+pub fn dmar_scopes() -> Vec<DmarScope>;
 ```
 
 ## 4. IVRS
@@ -260,6 +279,7 @@ pub fn spcr_info() -> Option<SpcrInfo>;
 | `smoke_pptt_synthetic_decode`    | hand-built PPTT body parses        |
 | `smoke_iort_synthetic_decode`    | hand-built IORT body parses        |
 | `smoke_dmar_synthetic_decode`    | hand-built DMAR body parses        |
+| `smoke_acpi_dmar_scopes_decode`  | DRHD device scopes and the x2APIC opt-out flag decode |
 | `smoke_ivrs_synthetic_decode`    | hand-built IVRS body parses        |
 | `smoke_spcr_synthetic_decode`    | hand-built SPCR body parses        |
 

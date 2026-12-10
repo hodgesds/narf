@@ -36,6 +36,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::affinity::{Affinity, CpuId, CpuSet};
 use crate::policy::{CpuState, TaskEnqueueReason};
+use crate::CpuMask;
 use crate::{TaskId, TaskSpec, WakeCell};
 
 const PROBES: usize = 4;
@@ -125,7 +126,7 @@ impl StuckCpu {
         let ever = narf_lib::smp::ever_online_bitmap();
         let cpu = (1..MAX_CPUS)
             .rev()
-            .find(|cpu| ever & (1u64 << cpu) == 0 && !narf_lib::smp::is_online(*cpu as u32))?;
+            .find(|&cpu| !ever.contains(cpu) && !narf_lib::smp::is_online(cpu as u32))?;
         crate::policy::__test_set_cpu_state(CpuId(cpu as u32), CpuState::Active);
         crate::__test_set_cpu_halted(cpu, false);
         crate::CURRENT_TASK[cpu].store(u64::MAX, Ordering::Release);
@@ -400,7 +401,7 @@ fn smoke_scheduler_stranded_wakes_run_on_another_cpu() -> TestResult {
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    let Some(ap) = (0..MAX_CPUS).find(|cpu| *cpu != me && live & (1u64 << cpu) != 0) else {
+    let Some(ap) = (0..MAX_CPUS).find(|&cpu| cpu != me && live.contains(cpu)) else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
     HOLD_STARTED.store(false, Ordering::Release);
@@ -803,7 +804,7 @@ fn smoke_scheduler_idle_balance_kick_decision() -> TestResult {
         return TestResult::Fail("a second stall was not noticed");
     }
 
-    let online = 0b1011_0111u64;
+    let online = CpuMask::from_u64(0b1011_0111);
     let all = |_: usize| true;
     if crate::idle_balance_kick_target(2, online, all) != Some(4) {
         return TestResult::Fail("kick did not go to the next online CPU");
@@ -817,8 +818,13 @@ fn smoke_scheduler_idle_balance_kick_decision() -> TestResult {
     if crate::idle_balance_kick_target(2, online, |cpu| cpu == 2 || cpu == 3).is_some() {
         return TestResult::Fail("kick aimed at the caller or an offline CPU");
     }
-    if crate::idle_balance_kick_target(63, (1u64 << 63) | 1, all) != Some(0) {
+    let top = MAX_CPUS - 1;
+    if crate::idle_balance_kick_target(top, CpuMask::single(top).with(0), all) != Some(0) {
         return TestResult::Fail("kick from the last CPU index did not wrap");
+    }
+    // A target in a later mask word than the caller.
+    if crate::idle_balance_kick_target(1, CpuMask::single(top).with(1), all) != Some(top as u32) {
+        return TestResult::Fail("kick did not reach a CPU in a later mask word");
     }
     TestResult::Pass
 }
@@ -967,7 +973,7 @@ fn smoke_scheduler_staged_wake_stress() -> TestResult {
     let mut aps = [0usize; MAX_CPUS];
     let mut ap_count = 0;
     for cpu in 0..MAX_CPUS {
-        if cpu != me && live & (1u64 << cpu) != 0 {
+        if cpu != me && live.contains(cpu) {
             aps[ap_count] = cpu;
             ap_count += 1;
         }
@@ -1299,7 +1305,7 @@ fn smoke_scheduler_idle_balance_kick_is_aimed_and_rationed() -> TestResult {
         return TestResult::Skip("every CPU index has been online");
     };
     let me = narf_lib::percpu::current_cpu();
-    let stuck_bit = 1u64 << stuck.0;
+    let stuck_cpu = stuck.0;
     let pinned = Affinity::pinned(CpuId(stuck.0 as u32));
     if park_probe_on(0, 1, stuck.0, Some(pinned)).is_none() {
         stuck.release();
@@ -1330,13 +1336,13 @@ fn smoke_scheduler_idle_balance_kick_is_aimed_and_rationed() -> TestResult {
     let for_free_task = crate::staged_pull_mask(stuck.0);
     stuck.release();
 
-    if for_pinned != 0 {
+    if !for_pinned.is_empty() {
         return TestResult::Fail("a wake pinned to the stalled CPU asked another CPU to come");
     }
-    if for_stale_node != 0 {
+    if !for_stale_node.is_empty() {
         return TestResult::Fail("a node whose task went back to sleep asked for a kick");
     }
-    if for_free_task & (1u64 << me) == 0 || for_free_task & stuck_bit != 0 {
+    if !for_free_task.contains(me) || for_free_task.contains(stuck_cpu) {
         return TestResult::Fail("a task any CPU may run did not ask the other CPUs to come");
     }
     TestResult::Pass
@@ -1547,7 +1553,9 @@ kernel_test_in!(
 fn policy_search(strategy: &dyn crate::steal::StealStrategy, stuck: &StuckCpu) -> bool {
     let me = narf_lib::percpu::current_cpu();
     let victim = stuck.0 as u32;
-    crate::try_steal_among(me, strategy, 1u64 << victim, |cpu| cpu == victim)
+    crate::try_steal_among(me, strategy, CpuMask::single(victim as usize), |cpu| {
+        cpu == victim
+    })
 }
 
 /// The opt-in steal policies choose victims from advisory hints: LLC-aware
@@ -1611,23 +1619,23 @@ kernel_test_in!(
 /// one more idle entry so the ones that idle stop their periodic tick. The
 /// kernel-test boot leaves it off. Returns whether a tickless clockevent is in
 /// use: some AP's tick stopped.
-fn enter_tickless_idle(aps: u64) -> bool {
+fn enter_tickless_idle(aps: CpuMask) -> bool {
     narf_time::set_nohz_idle_enabled(true);
     // An idle AP still ticks until its next tick, when it re-enters idle with
     // tickless on. Two tick periods (100 Hz) cover that.
     wait_for(1_000_000_000, || {
-        (0..MAX_CPUS).any(|cpu| aps & (1u64 << cpu) != 0 && !narf_time::periodic_tick_wanted(cpu))
+        aps.iter().any(|cpu| !narf_time::periodic_tick_wanted(cpu))
     })
 }
 
 /// Undo [`enter_tickless_idle`]: tickless off, and every AP dispatches once so
 /// its periodic tick is running again before the next test.
-fn leave_tickless_idle(aps: u64) {
+fn leave_tickless_idle(aps: CpuMask) {
     static WOKE: AtomicUsize = AtomicUsize::new(0);
     narf_time::set_nohz_idle_enabled(false);
     WOKE.store(0, Ordering::Release);
     let mut count = 0;
-    for cpu in (0..MAX_CPUS).filter(|cpu| aps & (1u64 << cpu) != 0) {
+    for cpu in aps.iter() {
         crate::spawn_with_spec(
             async {
                 WOKE.fetch_add(1, Ordering::AcqRel);
@@ -1643,9 +1651,9 @@ fn leave_tickless_idle(aps: u64) {
 }
 
 /// Every AP that really came up, as a mask.
-fn live_aps() -> u64 {
+fn live_aps() -> CpuMask {
     let me = narf_lib::percpu::current_cpu();
-    narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap() & !(1u64 << me)
+    (narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap()).without(me)
 }
 
 /// Spawn probe `slot` preferring `cpu` and wait until it has run once and is
@@ -1679,7 +1687,7 @@ fn smoke_scheduler_wake_to_idle_cpu_runs_by_ipi() -> TestResult {
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let aps = live_aps();
-    let Some(ap) = (0..MAX_CPUS).find(|cpu| aps & (1u64 << cpu) != 0) else {
+    let Some(ap) = aps.first() else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
     if !enter_tickless_idle(aps) {
@@ -1747,7 +1755,7 @@ fn smoke_scheduler_wake_behind_masked_cpu_runs_elsewhere() -> TestResult {
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let live = live_aps();
-    let mut aps = (0..MAX_CPUS).filter(|cpu| live & (1u64 << cpu) != 0);
+    let mut aps = live.iter();
     let (Some(held), Some(_)) = (aps.next(), aps.next()) else {
         return TestResult::Skip("needs two APs that really came up");
     };
@@ -1787,9 +1795,8 @@ fn smoke_scheduler_wake_behind_masked_cpu_runs_elsewhere() -> TestResult {
     // Every other AP is idle with its tick stopped; nothing periodic will
     // come along and look at the held CPU's queues.
     let _ = wait_for(100_000_000, || {
-        (0..MAX_CPUS).all(|cpu| {
+        live.iter().all(|cpu| {
             cpu == held
-                || live & (1u64 << cpu) == 0
                 || (crate::CPU_HALTED[cpu].load(Ordering::SeqCst)
                     && !narf_time::periodic_tick_wanted(cpu))
         })
@@ -1995,18 +2002,18 @@ fn smoke_scheduler_tick_kick_sees_ready_queue_work() -> TestResult {
     let queued_free = ready_probe_on(1, stuck.0, None).is_some();
     let held = crate::idle_balance_work_held(stuck.0);
     let for_free = crate::idle_pull_mask(stuck.0);
-    let stuck_bit = 1u64 << stuck.0;
+    let stuck_cpu = stuck.0;
     stuck.release();
     if !queued_pinned || !queued_free {
         return TestResult::Fail("could not queue the probes on the stuck CPU");
     }
-    if for_pinned != 0 {
+    if !for_pinned.is_empty() {
         return TestResult::Fail("a queued task pinned to the stalled CPU asked for a kick");
     }
     if !held {
         return TestResult::Fail("the tick did not see work queued on its CPU");
     }
-    if for_free & (1u64 << me) == 0 || for_free & stuck_bit != 0 {
+    if !for_free.contains(me) || for_free.contains(stuck_cpu) {
         return TestResult::Fail(
             "a queued task any CPU may run did not ask the other CPUs to come",
         );
@@ -2083,7 +2090,7 @@ fn smoke_scheduler_ready_task_behind_cpu_in_maintenance_runs_elsewhere() -> Test
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let live = live_aps();
-    let mut aps = (0..MAX_CPUS).filter(|cpu| live & (1u64 << cpu) != 0);
+    let mut aps = live.iter();
     let (Some(held), Some(_)) = (aps.next(), aps.next()) else {
         return TestResult::Skip("needs two APs that really came up");
     };
@@ -2166,7 +2173,7 @@ kernel_test_in!(
 fn smoke_scheduler_masked_wake_for_stalled_cpu_kicks_an_idle_cpu() -> TestResult {
     reset_probes();
     let live = live_aps();
-    if live == 0 {
+    if live.is_empty() {
         return TestResult::Skip("needs an AP that really came up");
     }
     if narf_arch::interrupts_enabled() {
@@ -2182,7 +2189,7 @@ fn smoke_scheduler_masked_wake_for_stalled_cpu_kicks_an_idle_cpu() -> TestResult
     let_cool();
     narf_time::busy_wait_cycles(narf_time::ns_to_cycles(STALL_WAIT_NS));
     let idle_ap = wait_for(100_000_000, || {
-        (0..MAX_CPUS).any(|cpu| live & (1u64 << cpu) != 0 && crate::cpu_halted_and_schedulable(cpu))
+        live.iter().any(crate::cpu_halted_and_schedulable)
     });
     crate::enable_work_stealing();
     let before = crate::__test_wake_placements();
@@ -2244,7 +2251,7 @@ fn release_cpu() -> bool {
 fn live_peer() -> Option<usize> {
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    (0..MAX_CPUS).find(|cpu| *cpu != me && live & (1u64 << cpu) != 0)
+    (0..MAX_CPUS).find(|&cpu| cpu != me && live.contains(cpu))
 }
 
 /// The stall watchdog's runnable-task probe (Linux `wq_watchdog_timer_fn`
@@ -2455,7 +2462,7 @@ fn smoke_scheduler_idle_balance_tunables() -> TestResult {
     let disabled = crate::steal_pass(
         me,
         &strategy,
-        1u64 << victim,
+        CpuMask::single(victim),
         |cpu| cpu as usize == victim,
         IdleBalance::Idle,
     );
@@ -2490,7 +2497,7 @@ fn smoke_scheduler_wake_on_moves_wakee() -> TestResult {
     reset_probes();
     let me = narf_lib::percpu::current_cpu();
     let aps = live_aps();
-    let Some(ap) = (0..MAX_CPUS).find(|cpu| aps & (1u64 << cpu) != 0) else {
+    let Some(ap) = aps.first() else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
     let offline = (1..MAX_CPUS)
@@ -2582,7 +2589,7 @@ impl Future for TickedProbe {
 /// core stays, a ranking changed at run time decides the next pass, and a
 /// task pinned to its CPU is not moved.
 fn smoke_sched_lone_task_moves_to_best_ranked_idle_core() -> TestResult {
-    if narf_lib::smp::ever_online_bitmap() != 1 {
+    if narf_lib::smp::any_ap_ever_online() {
         return TestResult::Skip("requires exclusive ownership of fake CPU 1");
     }
     let me = narf_lib::percpu::current_cpu();
@@ -2590,7 +2597,7 @@ fn smoke_sched_lone_task_moves_to_best_ranked_idle_core() -> TestResult {
         return TestResult::Skip("runs on the boot CPU");
     }
     let topology = crate::topology::current();
-    if topology.asym_span(me) & 0b10 == 0 || topology.smt_mask(me) != 1 {
+    if !topology.asym_span(me).contains(1) || topology.smt_mask(me) != CpuMask::single(0) {
         return TestResult::Skip("fake CPU 1 is outside the boot CPU's span");
     }
     reset_probes();
@@ -2681,7 +2688,7 @@ kernel_test_in!(
 /// forcing it. A pending push also makes its task look runnable to
 /// voluntary-yield checks (`has_other_runnable_work_on`).
 fn smoke_scheduler_active_push_moves_queued_task_without_poll_return() -> TestResult {
-    if narf_lib::smp::ever_online_bitmap() != 1 {
+    if narf_lib::smp::any_ap_ever_online() {
         return TestResult::Skip("requires exclusive ownership of fake CPU 1");
     }
     let me = narf_lib::percpu::current_cpu();

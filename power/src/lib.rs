@@ -198,6 +198,14 @@ extern "C" fn s3_resume_hook_entry() {
         }
         return;
     }
+    // Interrupt remapping units lost their registers; every device and
+    // IOAPIC message names an entry of their tables, so they come back
+    // before anything is resumed (Linux: the IOMMU syscore resume,
+    // `reenable_irq_remapping`).
+    #[cfg(target_arch = "x86_64")]
+    if narf_interrupts::x86_64::remap::resume().is_err() {
+        narf_console::write_str("  s3: interrupt remapping did not come back\n");
+    }
     let _ = device_pm::resume_all_devices();
     suspend::restore_irq_masks();
     suspend::invoke_fb_resume();

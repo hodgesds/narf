@@ -389,20 +389,29 @@ impl HazardDomain {
     /// hazard slot currently names. Idempotent; safe to call from any
     /// CPU at any time.
     pub fn scan(&self) {
-        // Snapshot every CPU's hazard slot first. This minimises the
-        // window in which a concurrent reader could publish a pointer
-        // whose entry we already passed in the sweep — though the
-        // double-check structure of `reader_acquire` makes any such
-        // reader retry anyway. The snapshot is cache-friendly and
-        // bounded (`MAX_CPUS` slots).
-        let mut hazards: [*mut (); MAX_CPUS] = [core::ptr::null_mut(); MAX_CPUS];
+        // Snapshot the published hazards first: few CPUs hold one at a
+        // time, so the snapshot is small and cache-friendly. Past
+        // `SNAPSHOT` of them, each entry is checked against the live slots
+        // instead. Reading a slot later is as safe as reading it earlier:
+        // the entries were unlinked before they were retired, so a reader
+        // that publishes a hazard after this pass fails the re-validation
+        // in `reader_acquire` and retries. (A `MAX_CPUS` snapshot would be
+        // 8 KiB of stack at 1024 CPUs, and `scan` may run on an IRQ stack.)
+        const SNAPSHOT: usize = 64;
+        let mut hazards = [core::ptr::null_mut::<()>(); SNAPSHOT];
         let mut h_count = 0;
+        let mut overflow = false;
         for cell in self.slots.iter() {
             let p = cell.ptr.load(Ordering::Acquire);
-            if !p.is_null() {
-                hazards[h_count] = p;
-                h_count += 1;
+            if p.is_null() {
+                continue;
             }
+            if h_count == SNAPSHOT {
+                overflow = true;
+                break;
+            }
+            hazards[h_count] = p;
+            h_count += 1;
         }
 
         // Walk the retire list. Anything not in `hazards[..h_count]`
@@ -413,13 +422,13 @@ impl HazardDomain {
         let mut write = 0;
         for read in 0..len {
             let entry = entries[read];
-            let mut held = false;
-            for &hazard in hazards.iter().take(h_count) {
-                if hazard == entry.ptr {
-                    held = true;
-                    break;
-                }
-            }
+            let held = if overflow {
+                self.slots
+                    .iter()
+                    .any(|cell| cell.ptr.load(Ordering::Acquire) == entry.ptr)
+            } else {
+                hazards[..h_count].contains(&entry.ptr)
+            };
             if !held {
                 if let Some(f) = entry.dropper {
                     // SAFETY: hazard discipline — no live reader holds

@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
+use narf_lib::cpumask::CpuMask;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::affinity::CpuId;
@@ -112,7 +113,7 @@ pub fn llc_id(cpu: CpuId) -> Option<u64> {
 /// Advisory, read-only facts for a steal policy. Hints can be stale: the core
 /// revalidates the chosen queue, budgets, affinity, and migration constraints.
 pub struct StealContext<'a> {
-    pub online_mask: u64,
+    pub online_mask: CpuMask,
     pub topology_generation: u64,
     idle: &'a dyn Fn(CpuId) -> bool,
     runnable: &'a dyn Fn(CpuId) -> bool,
@@ -132,7 +133,7 @@ impl core::fmt::Debug for StealContext<'_> {
 
 impl<'a> StealContext<'a> {
     pub fn new(
-        online_mask: u64,
+        online_mask: CpuMask,
         idle: &'a dyn Fn(CpuId) -> bool,
         runnable: &'a dyn Fn(CpuId) -> bool,
         llc: &'a dyn Fn(CpuId) -> Option<u64>,
@@ -152,7 +153,7 @@ impl<'a> StealContext<'a> {
         }
     }
     pub fn online(&self) -> impl Iterator<Item = CpuId> {
-        cpus_in(self.online_mask)
+        cpus_in(&self.online_mask)
     }
     /// Nonblocking queued-work hint; None means unavailable or contended.
     /// This is not a count of affinity/budget/migration-eligible tasks.
@@ -176,15 +177,8 @@ impl<'a> StealContext<'a> {
     }
 }
 
-fn cpus_in(mut mask: u64) -> impl Iterator<Item = CpuId> {
-    core::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let cpu = CpuId(mask.trailing_zeros());
-        mask &= mask - 1;
-        Some(cpu)
-    })
+fn cpus_in(mask: &CpuMask) -> impl Iterator<Item = CpuId> {
+    mask.iter().map(|cpu| CpuId(cpu as u32))
 }
 
 /// Authority to install a steal strategy. Cap-gated via
@@ -236,16 +230,13 @@ pub trait StealStrategy: Send + Sync + 'static {
         context: &StealContext<'_>,
         visit: &mut dyn FnMut(CpuId) -> bool,
     ) {
-        // Only legacy ordering implementations need the full CPU list.
-        let mut online = [CpuId(0); MAX_CPUS];
-        let mut count = 0;
-        for cpu in context.online() {
-            if cpu != thief && (cpu.0 as usize) < MAX_CPUS {
-                online[count] = cpu;
-                count += 1;
-            }
-        }
-        for victim in self.order_victims(thief, &online[..count]) {
+        // Only legacy ordering implementations need the full CPU list. It is
+        // on the heap like their result: `MAX_CPUS` ids are 4 KiB of stack.
+        let online: Vec<CpuId> = context
+            .online()
+            .filter(|&cpu| cpu != thief && (cpu.0 as usize) < MAX_CPUS)
+            .collect();
+        for victim in self.order_victims(thief, &online) {
             if visit(victim) {
                 break;
             }
@@ -346,17 +337,13 @@ impl StealStrategy for NumaAwareSteal {
         }
 
         // Phase 2: cross-node victims (or every victim if topology is
-        // unknown). Round-robin starting at `thief + 1`.
-        let max = narf_lib::percpu::MAX_CPUS as u32;
-        for i in 1..=max {
-            let v = CpuId((thief.0 + i) % max);
-            if v == thief {
-                continue;
-            }
-            // Only consider CPUs the caller put in `online`.
-            if !online.contains(&v) {
-                continue;
-            }
+        // unknown). Round-robin starting at `thief + 1`, over the CPUs the
+        // caller put in `online` only: one pass over a mask, not a
+        // `MAX_CPUS` walk with a linear `online` lookup per id.
+        let candidates: narf_lib::cpumask::CpuMask = online.iter().map(|v| v.0 as usize).collect();
+        let start = thief.0 as usize + 1;
+        for c in candidates.without(thief.0 as usize).iter_wrap(start) {
+            let v = CpuId(c as u32);
             // Same-node victims were already emitted in phase 1.
             if my_node.is_some() && narf_acpi::cpu_node(v.0) == my_node {
                 continue;
@@ -395,31 +382,32 @@ impl StealStrategy for LlcAwareSteal {
         if thief.0 as usize >= MAX_CPUS {
             return;
         }
-        let thief_bit = 1u64 << thief.0;
+        let thief_cpu = thief.0 as usize;
         let llc = context.llc_id(thief);
-        let mut scope = thief_bit;
-        let mut idle = thief_bit; // the caller is searching because it has no local work
-        let mut candidates = 0u64;
+        let mut scope = CpuMask::single(thief_cpu);
+        // The caller is searching because it has no local work.
+        let mut idle = CpuMask::single(thief_cpu);
+        let mut candidates = CpuMask::EMPTY;
         for cpu in context.online() {
-            if cpu == thief || cpu.0 as usize >= MAX_CPUS {
+            if cpu == thief {
                 continue;
             }
-            let bit = 1u64 << cpu.0;
+            let c = cpu.0 as usize;
             let cpu_idle = context.is_idle(cpu);
             // The peer hint is conservative and can outlive the last task.
             // An idle owner will consume a racing wake itself before there
             // is running-plus-queued surplus worth stealing.
             if !cpu_idle && context.may_have_runnable_peer(cpu) {
-                candidates |= bit;
+                candidates.set(c);
             }
             if cpu_idle {
-                idle |= bit;
+                idle.set(c);
             }
             if llc.is_some() && context.llc_id(cpu) == llc {
-                scope |= bit;
+                scope.set(c);
             }
         }
-        if candidates == 0 {
+        if candidates.is_empty() {
             return;
         }
 
@@ -428,10 +416,12 @@ impl StealStrategy for LlcAwareSteal {
         // These advisory snapshots can change during hotplug or a wake;
         // authoritative ownership and eligibility stay in the core visitor.
         let _permit = if llc.is_some() {
-            let demand = (idle & scope).count_ones() as usize;
-            let supply = (candidates & scope).count_ones() as usize;
+            let demand = (idle & scope).count();
+            let supply = (candidates & scope).count();
             let limit = demand.min(supply.max(1)).max(1);
-            let Some(permit) = SEARCHES[scope.trailing_zeros() as usize].try_acquire(limit) else {
+            // `scope` holds the thief, so it has a lowest CPU.
+            let leader = scope.first().unwrap_or(thief_cpu);
+            let Some(permit) = SEARCHES[leader].try_acquire(limit) else {
                 return;
             };
             Some(permit)
@@ -440,12 +430,11 @@ impl StealStrategy for LlcAwareSteal {
         };
 
         let node = context.numa_node(thief);
-        let mut local_node = 0;
+        let mut local_node = CpuMask::EMPTY;
         if node.is_some() {
-            for cpu in context.online() {
-                if cpu.0 < 64 && candidates & (1u64 << cpu.0) != 0 && context.numa_node(cpu) == node
-                {
-                    local_node |= 1u64 << cpu.0;
+            for cpu in cpus_in(&candidates) {
+                if context.numa_node(cpu) == node {
+                    local_node.set(cpu.0 as usize);
                 }
             }
         }
@@ -454,12 +443,11 @@ impl StealStrategy for LlcAwareSteal {
         // cannot indefinitely hide an eligible remote task behind a probe cap.
         for tier in [
             candidates & scope,
-            candidates & local_node & !scope,
-            candidates & !local_node & !scope,
+            (candidates & local_node).and_not(&scope),
+            candidates.and_not(&local_node).and_not(&scope),
         ] {
-            for offset in 1..MAX_CPUS {
-                let cpu = CpuId(((thief.0 as usize + offset) % MAX_CPUS) as u32);
-                if tier & (1u64 << cpu.0) != 0 && visit(cpu) {
+            for cpu in tier.iter_wrap(thief_cpu + 1) {
+                if visit(CpuId(cpu as u32)) {
                     return;
                 }
             }
@@ -487,10 +475,10 @@ mod policy_tests {
     kernel_test_in!("scheduler/steal", search_permit_is_bounded_and_released);
 
     fn idle_policy_skips_empty_donors_and_preserves_locality_fallback() -> TestResult {
-        if narf_lib::smp::ever_online_bitmap() != 1 {
+        if narf_lib::smp::any_ap_ever_online() {
             return TestResult::Skip("synthetic LLC must not share admission state with real APs");
         }
-        let online = 0b11110;
+        let online = CpuMask::from_u64(0b11110);
         let idle = |cpu: CpuId| cpu.0 == 1;
         let none = |_| false;
         let cache = |c: CpuId| Some(if c.0 == 0 || c.0 == 2 { 1 } else { 2 });

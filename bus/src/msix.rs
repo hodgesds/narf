@@ -477,16 +477,31 @@ impl MsixTable {
             (u64::from(device_id) << 32) | u64::from(event_id)
         };
 
-        // Without interrupt remapping an xAPIC MSI address carries an
-        // 8-bit destination; a wider APIC ID would silently alias another
-        // CPU instead of reaching its target.
+        // Through interrupt remapping when it is on (the entry's message
+        // selects its remapping entry, which names the CPU). Without it an
+        // xAPIC MSI address carries an 8-bit destination; a wider APIC ID
+        // would silently alias another CPU instead of reaching its target.
         #[cfg(target_arch = "x86_64")]
-        if target_apic_id > 0xFF {
-            return Err(MsixError::Unsupported);
-        }
-
+        let ir = match crate::msi::ir_source(&self.device) {
+            Some(source) if narf_interrupts::x86_64::remap::enabled() => Some(source),
+            _ => None,
+        };
+        #[cfg(target_arch = "x86_64")]
+        let (msg_addr, msg_data) = match ir {
+            Some(source) => narf_interrupts::x86_64::remap::compose_msi(
+                source,
+                u32::from(vector_idx),
+                1,
+                target_apic_id,
+                irq_vector,
+            )
+            .map_err(|_| MsixError::Unsupported)?,
+            None if target_apic_id > 0xFF => return Err(MsixError::Unsupported),
+            None => msi_message(target_apic_id, irq_vector),
+        };
+        #[cfg(not(target_arch = "x86_64"))]
         let (msg_addr, msg_data) = msi_message(target_apic_id, irq_vector);
-        let words = msix_entry_words(target_apic_id, irq_vector);
+        let words = [msg_addr as u32, (msg_addr >> 32) as u32, msg_data, 0];
 
         let entry_off = self.table_offset as u64 + (vector_idx as u64) * 16;
         // SAFETY: entry_off + 16 <= bar.size by spec — table_offset
@@ -512,21 +527,29 @@ impl MsixTable {
             },
         );
         // The MSI chip's irq_set_affinity for this vector: x86_64 rewrites
-        // the entry's destination, aarch64 moves the ITS event.
+        // the entry's destination (or, remapped, its remapping entry),
+        // aarch64 moves the ITS event.
         #[cfg(target_arch = "x86_64")]
-        let (cookie, cpu) = (
-            region.virt + entry_off,
+        let (retarget, cookie, cpu) = (
+            match ir {
+                Some(_) => crate::msi::ir_retarget as fn(u64, u8, usize) -> bool,
+                None => msix_retarget,
+            },
+            match ir {
+                Some(source) => crate::msi::ir_cookie(source, u32::from(vector_idx)),
+                None => region.virt + entry_off,
+            },
             narf_interrupts::cpu_of_apic_id(target_apic_id).unwrap_or(0),
         );
         // map_event routes every event to collection 0, the BSP.
         #[cfg(target_arch = "aarch64")]
-        let (cookie, cpu) = (its_event, 0);
+        let (retarget, cookie, cpu) = (msix_retarget as fn(u64, u8, usize) -> bool, its_event, 0);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         narf_interrupts::affinity::set_retarget(
             irq_vector,
             narf_interrupts::affinity::Retarget {
                 kind: "PCI-MSIX",
-                retarget: msix_retarget,
+                retarget,
                 cookie,
             },
             cpu,
@@ -645,6 +668,11 @@ impl MsixTable {
     /// # Safety
     /// Caller owns the device's config space and has stopped its interrupt
     /// sources. Synchronize in-flight handlers before freeing their state.
+    ///
+    /// Under interrupt remapping the table's remapping entries stay bound:
+    /// suspend paths disable and later re-enable with the entries as
+    /// programmed (Linux keeps the IRTEs until the vectors are freed).
+    /// Programming an entry again rewrites its remapping entry in place.
     pub unsafe fn disable(&mut self) {
         let off = self.cap_offset + 2;
         // SAFETY: the capability offset was validated during discovery;

@@ -143,12 +143,12 @@ fn smoke_bus_msix_set_affinity_rewrites_the_destination() -> TestResult {
         },
         63,
     );
-    let r = irq_set_affinity(v, 1);
+    let r = irq_set_affinity(v, &narf_lib::cpumask::CpuMask::single(0));
     let words = entry.clone();
     let _ = narf_interrupts::vector::free(v);
     if r.is_err()
         || words != [0xfee0_0000 | apic0 << 12, 0, u32::from(v), 0]
-        || irq_get_affinity(v) != u64::MAX
+        || irq_get_affinity(v) != narf_lib::cpumask::CpuMask::FULL
     {
         return TestResult::Fail("msi_set_affinity must recompose the address for CPU 0");
     }

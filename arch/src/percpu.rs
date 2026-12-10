@@ -41,22 +41,18 @@
 //! this accessor**, not assume "always BSP" — the surface is
 //! forwards-compatible.
 
-/// Maximum number of CPUs the kernel supports. 64 is enough for
-/// every interesting development host + the small / medium
-/// production targets we care about. Lifting this is mechanical:
-/// it widens the per-CPU storage arrays linearly.
-pub const MAX_CPUS: usize = 64;
+/// Maximum number of CPUs the kernel supports: narf-lib's single
+/// definition (`narf_lib::percpu::MAX_CPUS`, 1024), re-exported so the
+/// per-CPU arrays here and in narf-lib can never disagree.
+pub use narf_lib::percpu::MAX_CPUS;
 
 /// Identifier of the currently-running CPU, in the closed range
-/// `0..MAX_CPUS`. Today's BSP-only kernel always returns `0`; SMP
-/// bring-up wires this through the per-arch per-CPU pointer.
+/// `0..MAX_CPUS`: the logical id the per-arch CPU-id register reports
+/// (IA32_TSC_AUX on x86_64, the MPIDR table on aarch64), via
+/// `narf_lib::percpu::current_cpu`. `u16` because ids reach 1023.
 #[inline]
-pub fn current_cpu_id() -> u8 {
-    // BSP-only invariant: only one CPU is running. SMP rewires
-    // this to read from gs:cpu_id_offset (x86_64) or TPIDR_EL1
-    // (aarch64); the offset/register identity lives in
-    // `frame::x86_64::percpu::PerCpu` / its aarch64 counterpart.
-    0
+pub fn current_cpu_id() -> u16 {
+    narf_lib::percpu::current_cpu() as u16
 }
 
 /// Convenience trait: `array.this_cpu()` returns `&array[current_cpu_id()]`.

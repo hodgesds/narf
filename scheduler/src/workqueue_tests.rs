@@ -477,9 +477,9 @@ fn unbound_barrier_fn(_: WorkRef) {
 fn smoke_workqueue_unbound_concurrent_across_cpus() -> TestResult {
     crate::__reset_queues_for_test();
     let wq = workqueue::system_unbound_wq();
-    let live_aps =
-        (narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap() & !(1u64 << me()))
-            .count_ones();
+    let live_aps = (narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap())
+        .without(me())
+        .count();
     if live_aps == 0 {
         return TestResult::Skip(
             "needs at least one live AP to verify concurrent unbound execution",

@@ -531,7 +531,7 @@ fn sched_dl_overflow(state: &SchedState, policy: i32, attr: &SchedAttr) -> bool 
     if new_bw == old_bw && dl_policy(state.policy) {
         return false;
     }
-    let cpus = u64::from(narf_scheduler::online_cpu_set().bits().count_ones().max(1));
+    let cpus = u64::from(narf_scheduler::online_cpu_set().len().max(1));
     let capacity = DL_DEFAULT_BW * cpus;
     let total_bw: u64 = SCHED_STATE_TABLE
         .lock()
@@ -704,8 +704,8 @@ fn sched_setscheduler_locked(task: u64, attr: &SchedAttr) -> Result<(), i64> {
     if dl_policy(policy) {
         // "Don't allow tasks with an affinity mask smaller than the entire
         // root_domain to become SCHED_DEADLINE."
-        let span = narf_scheduler::online_cpu_set().bits();
-        if span & !task_cpus_allowed(task) != 0 {
+        let span = narf_scheduler::online_cpu_set().mask();
+        if !span.is_subset_of(&task_cpus_allowed(task)) {
             return Err(EPERM);
         }
     }

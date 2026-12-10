@@ -11,8 +11,11 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::sync::IrqSafeSpinLock;
 #[path = "perf_event_sched.rs"]
 pub(crate) mod sched;
@@ -61,7 +64,7 @@ static SAMPLE_DRAIN_READY: narf_lib::readiness::Readiness = narf_lib::readiness:
 // A producer publishes its slot before setting its CPU bit. Swapping the mask
 // before draining preserves publications that race the consumer for another
 // pass, without walking every CPU's empty queues on every syscall.
-static SAMPLE_DRAIN_CPUS: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_DRAIN_CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 fn ensure_sample_drain_task() {
     if !SAMPLE_DRAIN_TASK_STARTED.swap(true, Ordering::AcqRel) {
@@ -79,7 +82,7 @@ fn ensure_sample_drain_task() {
 }
 
 fn queue_sample_drain(cpu: usize) {
-    SAMPLE_DRAIN_CPUS.fetch_or(1u64 << cpu, Ordering::Release);
+    SAMPLE_DRAIN_CPUS.set(cpu, Ordering::Release);
     // One IRQ-safe scheduler waker, retained in this cell. Unlike the legacy
     // global I/O wake hook this neither allocates nor scans/drops I/O wakers.
     SAMPLE_DRAIN_READY.set_event(1, 0, 1);
@@ -146,7 +149,7 @@ static PERF_MUX_ROTATE: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
 /// CPUs whose hrtimer base exists (`hrtimers_prepare_cpu` allocates, so it
 /// runs at open, never from a switch or an IRQ).
-static PERF_MUX_PREPARED: AtomicU64 = AtomicU64::new(0);
+static PERF_MUX_PREPARED: AtomicCpuMask = AtomicCpuMask::new();
 /// Counters whose event went away while they were live on another CPU.
 /// A counter can only be released on its own CPU; that CPU's mux timer
 /// releases these. At most one entry per hardware counter of the CPU.
@@ -166,18 +169,14 @@ static DEFERRED_EVENT_DROPS: [IrqSafeSpinLock<DeferredDrops>; narf_lib::percpu::
 /// open, where allocation is permitted.
 fn prepare_mux_timers() {
     let cpus = (narf_lib::smp::cpu_count().max(1) as usize).min(narf_lib::percpu::MAX_CPUS);
-    let mask = if cpus >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << cpus) - 1
-    };
-    if PERF_MUX_PREPARED.load(Ordering::Acquire) & mask == mask {
+    let mask = CpuMask::first_n(cpus);
+    if PERF_MUX_PREPARED.contains_all(&mask, Ordering::Acquire) {
         return;
     }
     for cpu in 0..cpus {
         narf_time::hrtimer::hrtimers_prepare_cpu(cpu);
     }
-    PERF_MUX_PREPARED.fetch_or(mask, Ordering::AcqRel);
+    PERF_MUX_PREPARED.fetch_or(&mask, Ordering::AcqRel);
 }
 
 /// Linux `perf_mux_hrtimer_restart`: arm `cpu`'s rotation timer one
@@ -185,7 +184,7 @@ fn prepare_mux_timers() {
 /// after a scheduling pass left a flexible group waiting.
 fn perf_mux_hrtimer_restart(cpu: usize) {
     PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
-    if PERF_MUX_PREPARED.load(Ordering::Acquire) & (1u64 << cpu) == 0
+    if !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire)
         || PERF_MUX_ACTIVE[cpu].swap(true, Ordering::AcqRel)
     {
         return;
@@ -208,9 +207,7 @@ fn perf_mux_hrtimer_restart(cpu: usize) {
 /// on that CPU (scheduling an enabled event in, releasing a counter).
 /// Asynchronous, so it is safe under any lock.
 fn perf_mux_kick(cpu: usize) {
-    if cpu >= narf_lib::percpu::MAX_CPUS
-        || PERF_MUX_PREPARED.load(Ordering::Acquire) & (1u64 << cpu) == 0
-    {
+    if cpu >= narf_lib::percpu::MAX_CPUS || !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire) {
         return;
     }
     PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
@@ -358,7 +355,7 @@ fn perf_mux_pass(cpu: usize, registry: &[Weak<PerfEventFile>], rotate: bool, in_
 #[cfg(target_arch = "x86_64")]
 static PMI_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
 #[cfg(target_arch = "x86_64")]
-static PMI_ROUTED_CPUS: AtomicU64 = AtomicU64::new(0);
+static PMI_ROUTED_CPUS: AtomicCpuMask = AtomicCpuMask::new();
 #[cfg(target_arch = "x86_64")]
 static REMOTE_PMU_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
 #[cfg(target_arch = "x86_64")]
@@ -660,14 +657,67 @@ pub(crate) fn __test_perf_switch_gates(task: u64) -> (usize, usize, u32, usize) 
     )
 }
 const PENDING_TRACE_BYTES: usize = 256;
-static PENDING_SAMPLES: [[PendingSample; PENDING_SAMPLE_DEPTH]; SAMPLE_CPU_SLOTS] =
-    [const { [const { PendingSample::new() }; PENDING_SAMPLE_DEPTH] }; SAMPLE_CPU_SLOTS];
+/// One CPU's staging rings: PMU and clock samples, and tracepoint records,
+/// filled from IRQ/NMI context and emptied by the sample-drain task.
+struct CpuSampleRings {
+    samples: [PendingSample; PENDING_SAMPLE_DEPTH],
+    traces: [PendingTrace; PENDING_TRACE_DEPTH],
+}
+
+/// Each CPU's [`CpuSampleRings`], allocated zeroed on the heap when the first
+/// sampling or tracepoint event opens, and never freed. They are about
+/// 575 KiB per CPU, so they are not a `MAX_CPUS`-sized static: at 1024 CPUs
+/// that would put over 550 MiB in `.bss` for a facility most boots never use.
+static SAMPLE_RINGS: [AtomicPtr<CpuSampleRings>; SAMPLE_CPU_SLOTS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; SAMPLE_CPU_SLOTS];
+
+/// `cpu`'s staging rings, once [`ensure_sample_rings`] has allocated them.
+fn sample_rings(cpu: usize) -> Option<&'static CpuSampleRings> {
+    let rings = SAMPLE_RINGS.get(cpu)?.load(Ordering::Acquire);
+    // SAFETY: a non-null entry is an initialised allocation published by
+    // `ensure_sample_rings` with Release and never freed or moved.
+    unsafe { rings.as_ref() }
+}
+
+/// Allocate the staging rings of every CPU id that can run
+/// (`narf_lib::smp::cpu_id_bound`, which covers every CPU the firmware
+/// reported). Called from `perf_event_open`, where allocation is allowed;
+/// the producers, which run in IRQ/NMI context, only load the published
+/// pointer and count a loss when there is none. Returns `false` when memory
+/// ran out.
+fn ensure_sample_rings() -> bool {
+    let layout = core::alloc::Layout::new::<CpuSampleRings>();
+    for slot in SAMPLE_RINGS.iter().take(narf_lib::smp::cpu_id_bound()) {
+        if !slot.load(Ordering::Acquire).is_null() {
+            continue;
+        }
+        // SAFETY: `layout` has a non-zero size. All-zero bytes are exactly
+        // the `new()` state of every field (atomics zero/false, the byte
+        // buffers zero), so the zeroed allocation is initialised; it is
+        // never built on the stack.
+        let rings = unsafe { alloc::alloc::alloc_zeroed(layout) }.cast::<CpuSampleRings>();
+        if rings.is_null() {
+            return false;
+        }
+        if slot
+            .compare_exchange(
+                core::ptr::null_mut(),
+                rings,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: allocated above with `layout`, never published.
+            unsafe { alloc::alloc::dealloc(rings.cast(), layout) };
+        }
+    }
+    true
+}
 static PENDING_SAMPLE_CURSOR: [AtomicUsize; SAMPLE_CPU_SLOTS] =
     [const { AtomicUsize::new(0) }; SAMPLE_CPU_SLOTS];
 static PENDING_LOSSES: [[PendingLoss; PENDING_LOSS_BUCKETS]; SAMPLE_CPU_SLOTS] =
     [const { [const { PendingLoss::new() }; PENDING_LOSS_BUCKETS] }; SAMPLE_CPU_SLOTS];
-static PENDING_TRACES: [[PendingTrace; PENDING_TRACE_DEPTH]; SAMPLE_CPU_SLOTS] =
-    [const { [const { PendingTrace::new() }; PENDING_TRACE_DEPTH] }; SAMPLE_CPU_SLOTS];
 static PENDING_TRACE_CURSOR: [AtomicUsize; SAMPLE_CPU_SLOTS] =
     [const { AtomicUsize::new(0) }; SAMPLE_CPU_SLOTS];
 static PENDING_TRACE_LOSSES: [[PendingLoss; PENDING_LOSS_BUCKETS]; SAMPLE_CPU_SLOTS] =
@@ -834,8 +884,8 @@ fn x86_sample_slot(counter: &narf_arch::x86_64::pmu::PmuCounter) -> usize {
 #[derive(Clone, Copy, Debug)]
 struct CoreEvent {
     pmu: narf_arch::x86_64::pmu_hybrid::CorePmu,
-    /// `hybrid_pmu->supported_cpus` (bit N = CPU N), captured at open.
-    cpus: u64,
+    /// `hybrid_pmu->supported_cpus`, captured at open.
+    cpus: CpuMask,
     class: narf_arch::x86_64::pmu_hybrid::CounterClass,
     hw: narf_arch::x86_64::pmu_hybrid::HwEvent,
 }
@@ -1143,7 +1193,7 @@ fn remote_pmu_call(
     mailbox
         .state
         .store(RemotePmuMailbox::READY, Ordering::Release);
-    narf_interrupts::x86_64::apic::send_fixed_ipi(1u64 << cpu, vector);
+    narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, vector);
     let start = narf_arch::x86_64::tsc::rdtsc();
     while mailbox.state.load(Ordering::Acquire) != RemotePmuMailbox::DONE {
         if narf_arch::x86_64::tsc::rdtsc().wrapping_sub(start) >= REMOTE_PMU_CALL_TIMEOUT_TICKS {
@@ -1173,13 +1223,13 @@ fn remote_pmu_call(
 /// A CPU of `cpus` on which to validate an event at open: this CPU when its
 /// PMU covers it, otherwise the first online CPU that it does.
 #[cfg(target_arch = "x86_64")]
-fn validation_cpu(cpus: u64) -> Option<usize> {
+fn validation_cpu(cpus: &CpuMask) -> Option<usize> {
     let here = narf_lib::percpu::current_cpu();
-    if here < 64 && cpus & (1u64 << here) != 0 {
+    if cpus.contains(here) {
         return Some(here);
     }
-    (0..narf_lib::percpu::MAX_CPUS.min(64))
-        .find(|&cpu| cpus & (1u64 << cpu) != 0 && narf_lib::smp::is_online(cpu as u32))
+    cpus.iter()
+        .find(|&cpu| narf_lib::smp::is_online(cpu as u32))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1332,7 +1382,7 @@ fn smoke_perf_raw_count_falls_back_on_remote_timeout() -> narf_kernel_test::Test
         scheduling_error: AtomicBool::new(false),
         count_base: AtomicU64::new(BASE),
         count_accumulated: AtomicU64::new(0),
-        sched: IrqSafeSpinLock::new(SchedState::new()),
+        sched: IrqSafeSpinLock::new(SchedState::new(narf_lib::smp::cpu_id_bound())),
         multiplex_cursor: AtomicUsize::new(0),
         registered: AtomicBool::new(false),
         sample_lost: AtomicU64::new(0),
@@ -1792,6 +1842,8 @@ pub(crate) fn frequency_next_period(
     }
 }
 
+/// One staged sample. All-zero bytes are the empty slot (`state` 0):
+/// [`ensure_sample_rings`] allocates the rings zeroed, never by value.
 struct PendingSample {
     state: AtomicU8,
     task: AtomicU64,
@@ -1808,26 +1860,6 @@ struct PendingSample {
     periods: [AtomicU64; SAMPLE_COUNTER_SLOTS],
 }
 
-impl PendingSample {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            task: AtomicU64::new(0),
-            ip: AtomicU64::new(0),
-            time: AtomicU64::new(0),
-            counters: AtomicU32::new(0),
-            user_regs_valid: AtomicBool::new(false),
-            user_regs_abi: AtomicU64::new(0),
-            user_sp: AtomicU64::new(0),
-            user_regs: [const { AtomicU64::new(0) }; 34],
-            user_stack_size: AtomicU32::new(0),
-            user_stack: PendingStack::new(),
-            event_ids: [const { AtomicU64::new(0) }; SAMPLE_COUNTER_SLOTS],
-            periods: [const { AtomicU64::new(0) }; SAMPLE_COUNTER_SLOTS],
-        }
-    }
-}
-
 struct PendingStack([UnsafeCell<u8>; PERF_MAX_USER_STACK_SAMPLE]);
 
 // SAFETY: PendingSample::state grants one producer or consumer exclusive
@@ -1835,10 +1867,6 @@ struct PendingStack([UnsafeCell<u8>; PERF_MAX_USER_STACK_SAMPLE]);
 unsafe impl Sync for PendingStack {}
 
 impl PendingStack {
-    const fn new() -> Self {
-        Self([const { UnsafeCell::new(0) }; PERF_MAX_USER_STACK_SAMPLE])
-    }
-
     fn as_mut_ptr(&self) -> *mut u8 {
         self.0.as_ptr().cast_mut().cast::<u8>()
     }
@@ -1866,6 +1894,8 @@ impl PendingLoss {
     }
 }
 
+/// One staged tracepoint record; all-zero bytes are the empty slot, as
+/// for [`PendingSample`].
 struct PendingTrace {
     state: AtomicU8,
     type_id: AtomicU64,
@@ -1874,20 +1904,6 @@ struct PendingTrace {
     time: AtomicU64,
     len: AtomicU32,
     bytes: PendingTraceBytes,
-}
-
-impl PendingTrace {
-    const fn new() -> Self {
-        Self {
-            state: AtomicU8::new(0),
-            type_id: AtomicU64::new(0),
-            task: AtomicU64::new(0),
-            ip: AtomicU64::new(0),
-            time: AtomicU64::new(0),
-            len: AtomicU32::new(0),
-            bytes: PendingTraceBytes([const { UnsafeCell::new(0) }; PENDING_TRACE_BYTES]),
-        }
-    }
 }
 
 struct PendingTraceBytes([UnsafeCell<u8>; PENDING_TRACE_BYTES]);
@@ -2250,12 +2266,12 @@ impl PerfEventFile {
     }
 
     /// The CPUs this event's PMU counts on (`hybrid_pmu->supported_cpus`).
-    fn pmu_cpus(&self) -> u64 {
+    fn pmu_cpus(&self) -> CpuMask {
         #[cfg(target_arch = "x86_64")]
         if let Some(core) = self.core_event {
             return core.cpus;
         }
-        u64::MAX
+        CpuMask::FULL
     }
 
     fn leader_event(&self) -> Option<&PerfEventFile> {
@@ -2271,7 +2287,7 @@ impl PerfEventFile {
         state.task_ctx_in(cpu, task, now, enabled);
         if enabled
             && !self.is_slot_event()
-            && sched::event_filter_match(self.target_cpu, u64::MAX, cpu)
+            && sched::event_filter_match(self.target_cpu, &CpuMask::FULL, cpu)
         {
             state.times.start_running(cpu, now);
         }
@@ -2358,32 +2374,29 @@ impl PerfEventFile {
         // The enabling task runs here, so its context is switched in now
         // even when the event appeared after it last switched in.
         let here = self.tracks_task(task);
-        let mut remote = 0u64;
+        let mut remote = CpuMask::EMPTY;
         {
             let mut state = self.sched.lock();
             if here && !state.ctx_in(cpu) {
-                state.ctx_task[cpu] = task;
+                state.set_ctx_task(cpu, task);
                 CPU_CTX_TASK[cpu].store(task, Ordering::Release);
             }
-            let mut cpus = state.ctx_cpus();
-            while cpus != 0 {
-                let ctx_cpu = cpus.trailing_zeros() as usize;
-                cpus &= cpus - 1;
+            let cpus = state.ctx_cpus();
+            for ctx_cpu in cpus.iter() {
                 if !self.is_slot_event() {
                     state.times.start_enabled(ctx_cpu, now);
-                    if sched::event_filter_match(self.target_cpu, u64::MAX, ctx_cpu) {
+                    if sched::event_filter_match(self.target_cpu, &CpuMask::FULL, ctx_cpu) {
                         state.times.start_running(ctx_cpu, now);
                     }
                 } else if ctx_cpu == cpu {
                     state.times.start_enabled(cpu, now);
                 } else {
-                    remote |= 1u64 << ctx_cpu;
+                    remote.set(ctx_cpu);
                 }
             }
         }
-        while remote != 0 {
-            perf_mux_kick(remote.trailing_zeros() as usize);
-            remote &= remote - 1;
+        for remote_cpu in remote.iter() {
+            perf_mux_kick(remote_cpu);
         }
         if self.is_slot_event() && self.sched.lock().ctx_in(cpu) {
             self.sched_in_now(cpu, now);
@@ -2411,10 +2424,8 @@ impl PerfEventFile {
         if !self.is_slot_event() {
             return;
         }
-        let mut cpus = self.sched.lock().active_cpus();
-        while cpus != 0 {
-            let cpu = cpus.trailing_zeros() as usize;
-            cpus &= cpus - 1;
+        let cpus = self.sched.lock().active_cpus();
+        for cpu in cpus.iter() {
             let command = RemotePmuCommand::Event(self as *const Self as usize, op);
             if remote_pmu_call(cpu, command).is_err() {
                 // No cross-CPU call on this APIC: the owner's mux timer
@@ -2607,12 +2618,15 @@ impl PerfEventFile {
         };
         if !self.is_slot_event()
             || !self.enabled.load(Ordering::Acquire)
-            || !sched::event_filter_match(self.target_cpu, core.cpus, cpu)
+            || !sched::event_filter_match(self.target_cpu, &core.cpus, cpu)
         {
             return true;
         }
         let mut state = self.sched.lock();
-        if state.slots[cpu].is_some() || cpu != narf_lib::percpu::current_cpu() {
+        if state.slots[cpu].is_some()
+            || !state.covers(cpu)
+            || cpu != narf_lib::percpu::current_cpu()
+        {
             return true;
         }
         let metric = match core.class {
@@ -2724,7 +2738,7 @@ impl PerfEventFile {
         if cpu != narf_lib::percpu::current_cpu() {
             return;
         }
-        let Some(slot) = state.slots[cpu].as_mut() else {
+        let Some(slot) = state.slot_mut(cpu) else {
             return;
         };
         // SAFETY: the slot is a live counter of this CPU, kept installed by
@@ -2853,12 +2867,15 @@ impl PerfEventFile {
         };
         if !self.is_slot_event()
             || !self.enabled.load(Ordering::Acquire)
-            || !sched::event_filter_match(self.target_cpu, u64::MAX, cpu)
+            || !sched::event_filter_match(self.target_cpu, &CpuMask::FULL, cpu)
         {
             return true;
         }
         let mut state = self.sched.lock();
-        if state.slots[cpu].is_some() || cpu != narf_lib::percpu::current_cpu() {
+        if state.slots[cpu].is_some()
+            || !state.covers(cpu)
+            || cpu != narf_lib::percpu::current_cpu()
+        {
             return true;
         }
         // SAFETY: the scheduler and the mux timer run this on the current CPU
@@ -3012,14 +3029,12 @@ impl PerfEventFile {
             let remote = {
                 let mut state = self.sched.lock();
                 state.times.stop_all(now);
-                state.active_cpus() & !(1u64 << cpu)
+                state.active_cpus().without(cpu)
             };
             if self.is_slot_event() {
                 self.sched_out_on(cpu);
-                let mut remote = remote;
-                while remote != 0 {
-                    perf_mux_kick(remote.trailing_zeros() as usize);
-                    remote &= remote - 1;
+                for remote_cpu in remote.iter() {
+                    perf_mux_kick(remote_cpu);
                 }
             }
         }
@@ -3038,7 +3053,7 @@ impl PerfEventFile {
         if self.enabled.load(Ordering::Acquire)
             || self.core_event.is_none()
             || self.sample_period.load(Ordering::Acquire) == 0
-            || self.sched.lock().active_cpus() != 0
+            || !self.sched.lock().active_cpus().is_empty()
         {
             return Err(FsError::Unsupported);
         }
@@ -3051,7 +3066,7 @@ impl PerfEventFile {
             // slot on a CPU of the event's PMU to validate the backend's real
             // width/preload.
             let core = self.core_event.unwrap();
-            let cpu = validation_cpu(core.cpus).ok_or(FsError::Unsupported)?;
+            let cpu = validation_cpu(&core.cpus).ok_or(FsError::Unsupported)?;
             let counter = allocate_core_on(cpu, core, self.counts_kernel(), self.counts_user())
                 .map_err(|_| FsError::Unsupported)?;
             let armed = arm_pmu_on(counter, period);
@@ -3081,7 +3096,7 @@ impl PerfEventFile {
         }
         let cpu = narf_lib::percpu::current_cpu();
         let state = self.sched.lock();
-        if state.active_cpus() & !(1u64 << cpu) != 0 {
+        if !state.active_cpus().without(cpu).is_empty() {
             // Reprogramming another CPU's PMU requires a synchronous IPI
             // rendezvous; never report success without it.
             return Err(FsError::Unsupported);
@@ -3155,7 +3170,7 @@ impl PerfEventFile {
         {
             let mut state = self.sched.lock();
             if cpu == narf_lib::percpu::current_cpu() {
-                if let Some(slot) = state.slots[cpu].as_mut() {
+                if let Some(slot) = state.slot_mut(cpu) {
                     // SAFETY: the lock keeps this current-CPU counter live.
                     slot.prev = unsafe { slot.counter.read() }.unwrap_or(slot.prev);
                 }
@@ -4140,10 +4155,8 @@ pub(crate) fn on_thread_exit(_pid: u64, tid: u64) {
         if event.target_task != u64::MAX && event.tracks_task(tid) {
             let now = narf_time::monotonic_ns();
             let mut state = event.sched.lock();
-            let mut cpus = state.ctx_cpus();
-            while cpus != 0 {
-                let cpu = cpus.trailing_zeros() as usize;
-                cpus &= cpus - 1;
+            let cpus = state.ctx_cpus();
+            for cpu in cpus.iter() {
                 if state.ctx_task[cpu] != tid {
                     continue;
                 }
@@ -4237,8 +4250,9 @@ fn capture_trace(type_id: u64, bytes: &[u8]) {
         return;
     }
     let start = PENDING_TRACE_CURSOR[cpu].fetch_add(1, Ordering::Relaxed);
-    for offset in 0..PENDING_TRACE_DEPTH {
-        let pending = &PENDING_TRACES[cpu][rotation_index(start, offset, PENDING_TRACE_DEPTH)];
+    let ring = sample_rings(cpu).map_or(&[][..], |rings| &rings.traces[..]);
+    for offset in 0..ring.len() {
+        let pending = &ring[rotation_index(start, offset, PENDING_TRACE_DEPTH)];
         if pending
             .state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -4341,8 +4355,9 @@ fn capture_clock_sample(cpu: usize, id: u64, period: u64, stack_bytes: usize) ->
 fn capture_sample(cpu: usize, counters: u32, clock: Option<(u64, u64, usize)>) -> bool {
     let start = PENDING_SAMPLE_CURSOR[cpu].fetch_add(1, Ordering::Relaxed);
     let mut claimed = None;
-    for offset in 0..PENDING_SAMPLE_DEPTH {
-        let pending = &PENDING_SAMPLES[cpu][rotation_index(start, offset, PENDING_SAMPLE_DEPTH)];
+    let ring = sample_rings(cpu).map_or(&[][..], |rings| &rings.samples[..]);
+    for offset in 0..ring.len() {
+        let pending = &ring[rotation_index(start, offset, PENDING_SAMPLE_DEPTH)];
         if pending
             .state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -4501,8 +4516,10 @@ fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
         vector
     };
     drop(slot);
-    let cpu_bit = 1u64.checked_shl(cpu as u32).ok_or(())?;
-    if PMI_ROUTED_CPUS.load(Ordering::Acquire) & cpu_bit != 0 {
+    if cpu >= narf_lib::percpu::MAX_CPUS {
+        return Err(());
+    }
+    if PMI_ROUTED_CPUS.contains(cpu, Ordering::Acquire) {
         return Ok(());
     }
     match remote_pmu_call(cpu, RemotePmuCommand::RoutePmi(vector)).map_err(|_| ())? {
@@ -4510,7 +4527,7 @@ fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
             result.map_err(|_| ())?;
             // A missing MMIO mapping must remain retryable. Concurrent first
             // callers program the same vector before publishing success.
-            PMI_ROUTED_CPUS.fetch_or(cpu_bit, Ordering::Release);
+            PMI_ROUTED_CPUS.set(cpu, Ordering::Release);
             Ok(())
         }
         _ => unreachable!("route-PMI command returned the wrong reply"),
@@ -4570,26 +4587,26 @@ pub(crate) fn sample_registry_unlocked_for_test() -> bool {
 
 #[cfg(feature = "kernel-test")]
 pub(crate) fn sample_drain_pending_for_test() -> bool {
-    SAMPLE_DRAIN_CPUS.load(Ordering::Acquire) != 0
+    !SAMPLE_DRAIN_CPUS.is_empty(Ordering::Acquire)
 }
 
 pub(crate) fn drain_irq_samples() {
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let cpus = SAMPLE_DRAIN_CPUS.swap(0, Ordering::AcqRel);
-    if cpus != 0 {
-        drain_irq_samples_active(cpus);
+    let cpus = SAMPLE_DRAIN_CPUS.take(Ordering::AcqRel);
+    if !cpus.is_empty() {
+        drain_irq_samples_active(&cpus);
     }
 }
 
 #[inline(never)]
-fn drain_irq_samples_active(cpus: u64) {
+fn drain_irq_samples_active(cpus: &CpuMask) {
     let mut notify = false;
     let mut snapshot = DrainSnapshot::new();
     {
         for (cpu, buckets) in PENDING_LOSSES.iter().enumerate() {
-            if cpus & (1u64 << cpu) == 0 {
+            if !cpus.contains(cpu) {
                 continue;
             }
             for bucket in buckets {
@@ -4616,11 +4633,11 @@ fn drain_irq_samples_active(cpus: u64) {
             }
         }
     }
-    for (source_cpu, pending_ring) in PENDING_SAMPLES.iter().enumerate() {
-        if cpus & (1u64 << source_cpu) == 0 {
+    for source_cpu in cpus.iter() {
+        let Some(rings) = sample_rings(source_cpu) else {
             continue;
-        }
-        for pending in pending_ring {
+        };
+        for pending in &rings.samples {
             if pending
                 .state
                 .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -4687,7 +4704,7 @@ fn drain_irq_samples_active(cpus: u64) {
         }
     }
     for (cpu, buckets) in PENDING_TRACE_LOSSES.iter().enumerate() {
-        if cpus & (1u64 << cpu) == 0 {
+        if !cpus.contains(cpu) {
             continue;
         }
         for bucket in buckets {
@@ -4710,11 +4727,11 @@ fn drain_irq_samples_active(cpus: u64) {
             bucket.state.store(0, Ordering::Release);
         }
     }
-    for (source_cpu, pending_ring) in PENDING_TRACES.iter().enumerate() {
-        if cpus & (1u64 << source_cpu) == 0 {
+    for source_cpu in cpus.iter() {
+        let Some(rings) = sample_rings(source_cpu) else {
             continue;
-        }
-        for pending in pending_ring {
+        };
+        for pending in &rings.traces {
             if pending
                 .state
                 .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed)
@@ -5053,7 +5070,7 @@ fn ctx_sched_pass(
             && event.is_slot_event()
             && event.is_group_leader()
             && ctx.contains(event, cpu)
-            && sched::event_filter_match(event.target_cpu, event.pmu_cpus(), cpu)
+            && sched::event_filter_match(event.target_cpu, &event.pmu_cpus(), cpu)
     };
 
     // A CPU context is always switched in on its CPU: its enabled events are
@@ -5345,12 +5362,9 @@ impl Drop for PerfEventFile {
         // CPU goes to that CPU's mux timer, because Drop may run under the
         // registry lock, where a synchronous cross-CPU call could deadlock.
         // The file's own counter follows the same rule below.
-        let slots = core::mem::replace(
-            &mut self.sched.lock().slots,
-            [None; narf_lib::percpu::MAX_CPUS],
-        );
-        for (cpu, slot) in slots.into_iter().enumerate() {
-            if let Some(slot) = slot {
+        let slots = self.sched.lock().slots.take_all();
+        for (cpu, slot) in slots.iter().enumerate() {
+            if let Some(slot) = *slot {
                 narf_lib::sync::without_interrupts(|| release_slot_counter(cpu, slot.counter));
             }
         }
@@ -5892,6 +5906,14 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EOPNOTSUPP));
         return;
     }
+    // Sampling and tracepoint events stage records into per-CPU rings from
+    // IRQ context, which cannot allocate them.
+    if (attr.type_ == PERF_TYPE_TRACEPOINT || attr.sample_period_or_freq != 0)
+        && !ensure_sample_rings()
+    {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     if attr.type_ == PERF_TYPE_TRACEPOINT {
         ensure_trace_observers();
     }
@@ -6105,7 +6127,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             // the opener may sit on the other core type.
             let Some(route_cpu) = pmu_counter
                 .map(|counter| counter.cpu as usize)
-                .or_else(|| validation_cpu(core.cpus))
+                .or_else(|| validation_cpu(&core.cpus))
             else {
                 ctx.set_return(errno_ret(EOPNOTSUPP));
                 return;
@@ -6264,7 +6286,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             scheduling_error: AtomicBool::new(false),
             count_base: AtomicU64::new(0),
             count_accumulated: AtomicU64::new(0),
-            sched: IrqSafeSpinLock::new(SchedState::new()),
+            sched: IrqSafeSpinLock::new(SchedState::new(narf_lib::smp::cpu_id_bound())),
             multiplex_cursor: AtomicUsize::new(0),
             registered: AtomicBool::new(false),
             sample_lost: AtomicU64::new(0),
@@ -6420,7 +6442,7 @@ fn validate_core_event(
     let target = if cpu >= 0 {
         Some(cpu as usize)
     } else {
-        validation_cpu(event.cpus)
+        validation_cpu(&event.cpus)
     };
     let Some(target) = target else {
         return Ok(());
@@ -6560,8 +6582,14 @@ fn smoke_perf_drain_skips_without_active_events() -> narf_kernel_test::TestResul
         return narf_kernel_test::TestResult::Skip("a perf event is active");
     }
     let cpu = narf_lib::percpu::current_cpu().min(SAMPLE_CPU_SLOTS - 1);
+    if !ensure_sample_rings() {
+        return narf_kernel_test::TestResult::Skip("no memory for the perf staging rings");
+    }
+    let Some(rings) = sample_rings(cpu) else {
+        return narf_kernel_test::TestResult::Fail("staging rings missing after allocation");
+    };
     // Use a quiescent slot so a concurrently-staged real sample is never eaten.
-    let ring = &PENDING_TRACES[cpu];
+    let ring = &rings.traces;
     let Some(slot) = ring.iter().find(|s| s.state.load(Ordering::Acquire) == 0) else {
         return narf_kernel_test::TestResult::Skip("PENDING_TRACES ring busy");
     };

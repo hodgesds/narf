@@ -23,14 +23,47 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::cpumask::{AtomicCpuMask, CpuMask, PendingCpus};
 pub use crate::percpu::MAX_CPUS;
 
 /// Total CPUs the firmware / DTB advertises.
 static CPU_COUNT: AtomicU32 = AtomicU32::new(1);
 
+/// One past the highest logical CPU id the firmware ever reported or that
+/// was ever marked online, real or faked (Linux `nr_cpu_ids`, kept
+/// monotonic so a test that shrinks the published topology cannot hide a
+/// CPU from a scan). Scans over per-CPU state stop here instead of at
+/// `MAX_CPUS`, so a small machine does not pay for the compile-time
+/// capacity.
+static CPU_ID_BOUND: AtomicU32 = AtomicU32::new(1);
+
+/// Raise [`cpu_id_bound`] to cover `logical_id`. Bring-up and the online
+/// fakes do this themselves; a subsystem that keeps live per-CPU state for
+/// an id outside them (a test driving an offline CPU's slot) calls it first.
+pub fn reserve_cpu_id(logical_id: u32) {
+    let bound = logical_id.saturating_add(1).min(MAX_CPUS as u32);
+    CPU_ID_BOUND.fetch_max(bound, Ordering::AcqRel);
+}
+
+/// One past the highest CPU id that can hold live per-CPU state: every id
+/// the firmware reported and every id ever marked online (see
+/// [`CPU_ID_BOUND`]). `1..=MAX_CPUS`, never shrinking.
+#[inline]
+pub fn cpu_id_bound() -> usize {
+    CPU_ID_BOUND.load(Ordering::Acquire) as usize
+}
+
+/// Linux `cpumask_size()`: the bytes of a CPU mask crossing the user ABI
+/// (`sched_{get,set}affinity`), whole 64-bit `unsigned long`s covering
+/// [`cpu_id_bound`] (`nr_cpu_ids`). At most `MAX_CPUS / 8`.
+#[inline]
+pub fn cpumask_size() -> usize {
+    cpu_id_bound().div_ceil(64) * 8
+}
+
 /// Bit i = 1 → logical CPU i is online (responding, executing
 /// kernel code). The BSP (id 0) sets its bit at static-init time.
-static ONLINE_BITMAP: AtomicU64 = AtomicU64::new(0x0000_0000_0000_0001);
+static ONLINE_BITMAP: AtomicCpuMask = AtomicCpuMask::from_mask(CpuMask::single(0));
 
 /// Bit i = 1 → logical CPU i has EVER been genuinely online this boot
 /// (Linux `cpu_present_mask` analogue). Monotonic: set by [`mark_online`]
@@ -41,7 +74,7 @@ static ONLINE_BITMAP: AtomicU64 = AtomicU64::new(0x0000_0000_0000_0001);
 /// bitmap, so tests that need exclusive control of a CPU's scheduler
 /// state must consult THIS record, which the test-only topology fakes
 /// ([`__test_fake_online`], [`__reset_for_test`]) cannot falsify.
-static EVER_ONLINE_BITMAP: AtomicU64 = AtomicU64::new(0x0000_0000_0000_0001);
+static EVER_ONLINE_BITMAP: AtomicCpuMask = AtomicCpuMask::from_mask(CpuMask::single(0));
 
 /// Mark this CPU as online. Called once per CPU during its
 /// per-CPU bring-up path.
@@ -53,18 +86,15 @@ static EVER_ONLINE_BITMAP: AtomicU64 = AtomicU64::new(0x0000_0000_0000_0001);
 /// agrees. Tests faking a topology must use [`__test_fake_online`]
 /// instead, so the monotonic ever-online record stays truthful.
 pub unsafe fn mark_online(logical_id: u32) {
-    if (logical_id as usize) < MAX_CPUS {
-        ONLINE_BITMAP.fetch_or(1u64 << logical_id, Ordering::Release);
-        EVER_ONLINE_BITMAP.fetch_or(1u64 << logical_id, Ordering::Release);
-    }
+    reserve_cpu_id(logical_id);
+    ONLINE_BITMAP.set(logical_id as usize, Ordering::Release);
+    EVER_ONLINE_BITMAP.set(logical_id as usize, Ordering::Release);
 }
 
 /// Mark this CPU as offline. Called by the cpu-lifecycle hot-unplug
 /// path before the AP halts.
 pub fn mark_offline(logical_id: u32) {
-    if (logical_id as usize) < MAX_CPUS {
-        ONLINE_BITMAP.fetch_and(!(1u64 << logical_id), Ordering::Release);
-    }
+    ONLINE_BITMAP.clear(logical_id as usize, Ordering::Release);
 }
 
 /// Total CPUs the firmware / DTB reports.
@@ -77,32 +107,44 @@ pub fn cpu_count() -> u32 {
 /// stack pool.
 pub fn set_cpu_count(n: u32) {
     let n = n.max(1).min(MAX_CPUS as u32);
+    reserve_cpu_id(n - 1);
     CPU_COUNT.store(n, Ordering::Release);
 }
 
 /// Number of CPUs currently online.
 pub fn online_count() -> u32 {
-    ONLINE_BITMAP.load(Ordering::Acquire).count_ones()
+    ONLINE_BITMAP.count(Ordering::Acquire) as u32
 }
 
-/// Snapshot of the online-CPU bitmap.
-pub fn online_bitmap() -> u64 {
+/// Snapshot of the online-CPU set (Linux `cpu_online_mask`). Per-word, not
+/// one atomic read: a CPU coming or going concurrently may or may not be in
+/// it, as with Linux's mask.
+pub fn online_bitmap() -> CpuMask {
     ONLINE_BITMAP.load(Ordering::Acquire)
 }
 
 /// `true` iff `logical_id` is online.
 pub fn is_online(logical_id: u32) -> bool {
-    if (logical_id as usize) >= MAX_CPUS {
-        return false;
-    }
-    online_bitmap() & (1u64 << logical_id) != 0
+    ONLINE_BITMAP.contains(logical_id as usize, Ordering::Acquire)
 }
 
-/// Snapshot of the monotonic ever-online bitmap (see
-/// [`EVER_ONLINE_BITMAP`]). `!= 1` ⇒ at least one AP genuinely came up
-/// this boot, whatever the (fakeable) online bitmap currently claims.
-pub fn ever_online_bitmap() -> u64 {
+/// CPUs the firmware reported, `0..cpu_count()` (Linux `cpu_possible_mask`;
+/// logical ids are assigned densely at discovery).
+pub fn possible_mask() -> CpuMask {
+    CpuMask::first_n(cpu_count() as usize)
+}
+
+/// Snapshot of the monotonic ever-online set (see [`EVER_ONLINE_BITMAP`]).
+/// Anything beyond `{0}` ⇒ at least one AP genuinely came up this boot,
+/// whatever the (fakeable) online set currently claims.
+pub fn ever_online_bitmap() -> CpuMask {
     EVER_ONLINE_BITMAP.load(Ordering::Acquire)
+}
+
+/// `true` iff an AP genuinely came up this boot ([`ever_online_bitmap`]
+/// holds more than the BSP).
+pub fn any_ap_ever_online() -> bool {
+    ever_online_bitmap() != CpuMask::single(0)
 }
 
 /// Test-only: force `logical_id`'s bit in the ONLINE bitmap without
@@ -111,9 +153,8 @@ pub fn ever_online_bitmap() -> u64 {
 /// [`mark_offline`] to undo. Real bring-up must use [`mark_online`].
 #[doc(hidden)]
 pub fn __test_fake_online(logical_id: u32) {
-    if (logical_id as usize) < MAX_CPUS {
-        ONLINE_BITMAP.fetch_or(1u64 << logical_id, Ordering::Release);
-    }
+    reserve_cpu_id(logical_id);
+    ONLINE_BITMAP.set(logical_id as usize, Ordering::Release);
 }
 
 /// Test-only: force the published topology to single-CPU (BSP only).
@@ -126,7 +167,7 @@ pub fn __test_fake_online(logical_id: u32) {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     CPU_COUNT.store(1, Ordering::Release);
-    ONLINE_BITMAP.store(1, Ordering::Release);
+    ONLINE_BITMAP.store(&CpuMask::single(0), Ordering::Release);
 }
 
 /// RAII restore for [`__reset_for_test_scoped`]: puts back the CPU count
@@ -135,13 +176,13 @@ pub fn __reset_for_test() {
 #[derive(Debug)]
 pub struct TestTopologyReset {
     count: u32,
-    bitmap: u64,
+    bitmap: CpuMask,
 }
 
 impl Drop for TestTopologyReset {
     fn drop(&mut self) {
         CPU_COUNT.store(self.count, Ordering::Release);
-        ONLINE_BITMAP.store(self.bitmap, Ordering::Release);
+        ONLINE_BITMAP.store(&self.bitmap, Ordering::Release);
     }
 }
 
@@ -199,12 +240,28 @@ pub unsafe fn count_x86_64_cpus_via_cpuid() -> u32 {
 /// path; x86_64 grows ACPI MADT parsing instead.
 ///
 /// # Safety
+/// As [`for_each_aarch64_cpu_in_dtb`].
+pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
+    let mut count = 0u32;
+    // SAFETY: the caller's contract.
+    unsafe { for_each_aarch64_cpu_in_dtb(dtb_phys, |_| count += 1) };
+    count
+}
+
+/// Walk an FDT blob calling `f` once per `cpu@N` node under `/cpus`, in
+/// blob order (the order Linux numbers CPUs in, `of_parse_and_init_cpus`),
+/// with the node's `reg`: its MPIDR, read with the `#address-cells` of
+/// `/cpus` (1 or 2). `None` when the node has no `reg` of that size. The
+/// unit address is not the MPIDR: QEMU's virt board names nodes by index
+/// (`cpu@16`) while CPU 16's MPIDR is `0x100` (Aff1 = 1).
+///
+/// # Safety
 /// `dtb_phys` (when non-zero) must point at an identity-mapped DTB
 /// blob the caller has confirmed valid. The walker self-validates
 /// the magic + bails on malformed structure tokens, so a bogus
-/// pointer that points at random memory degrades to `0` rather
+/// pointer that points at random memory degrades to no calls rather
 /// than UB — *provided* the pointer is at least readable.
-pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
+pub unsafe fn for_each_aarch64_cpu_in_dtb(dtb_phys: u64, mut f: impl FnMut(Option<u64>)) {
     const FDT_BEGIN_NODE: u32 = 0x1;
     const FDT_END_NODE: u32 = 0x2;
     const FDT_PROP: u32 = 0x3;
@@ -213,28 +270,38 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
     const FDT_MAGIC: u32 = 0xd00d_feed;
 
     if dtb_phys == 0 {
-        return 0;
+        return;
     }
     let base = crate::directmap::pv_ptr::<u8>(dtb_phys).cast_const();
     // SAFETY: caller-asserted pointer; reads bounded to the FDT
     // header (40 bytes) before trusting offsets.
-    // SAFETY: Valid memory or trusted environment
     let header: [u8; 40] = unsafe { core::ptr::read(base as *const [u8; 40]) };
     let be32 = |b: &[u8]| -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
     if be32(&header[0..4]) != FDT_MAGIC {
-        return 0;
+        return;
     }
     let off_dt_struct = be32(&header[8..12]) as usize;
+    let off_dt_strings = be32(&header[12..16]) as usize;
+    let size_dt_strings = be32(&header[32..36]) as usize;
     let size_dt_struct = be32(&header[36..40]) as usize;
 
-    // SAFETY: caller's DTB blob covers off_struct + size_struct.
+    // SAFETY: caller's DTB blob covers both blocks the header names.
     let s = unsafe { core::slice::from_raw_parts(base.add(off_dt_struct), size_dt_struct) };
+    // SAFETY: as above.
+    let strings = unsafe { core::slice::from_raw_parts(base.add(off_dt_strings), size_dt_strings) };
+    let prop_name = |nameoff: usize| -> &[u8] {
+        let tail = strings.get(nameoff..).unwrap_or(&[]);
+        &tail[..tail.iter().position(|&b| b == 0).unwrap_or(tail.len())]
+    };
 
     let mut cursor = 0usize;
     let mut depth: i32 = 0;
     let mut in_cpus = false;
     let mut cpus_depth = 0i32;
-    let mut count = 0u32;
+    // `/cpus` `#address-cells`; 2 is the arm64 binding's default.
+    let mut addr_cells = 2u32;
+    // Inside a `cpu@` node, the `reg` seen so far.
+    let mut cpu_reg: Option<Option<u64>> = None;
     while cursor + 4 <= s.len() {
         let tok = be32(&s[cursor..cursor + 4]);
         cursor += 4;
@@ -254,7 +321,7 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
                     cpus_depth = depth;
                 }
                 if in_cpus && depth == cpus_depth + 1 && name.starts_with(b"cpu@") {
-                    count += 1;
+                    cpu_reg = Some(None);
                 }
             }
             FDT_PROP => {
@@ -262,14 +329,36 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
                     break;
                 }
                 let plen = be32(&s[cursor..cursor + 4]) as usize;
+                let nameoff = be32(&s[cursor + 4..cursor + 8]) as usize;
                 cursor += 8;
                 let padded = (plen + 3) & !3;
                 if cursor + padded > s.len() {
                     break;
                 }
+                let value = &s[cursor..cursor + plen];
+                if in_cpus && depth == cpus_depth && prop_name(nameoff) == b"#address-cells" {
+                    if plen >= 4 {
+                        addr_cells = be32(value);
+                    }
+                } else if let Some(reg) = cpu_reg.as_mut() {
+                    if depth == cpus_depth + 1 && prop_name(nameoff) == b"reg" {
+                        *reg = match addr_cells {
+                            1 if plen >= 4 => Some(u64::from(be32(value))),
+                            2 if plen >= 8 => {
+                                Some(u64::from(be32(value)) << 32 | u64::from(be32(&value[4..])))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
                 cursor += padded;
             }
             FDT_END_NODE => {
+                if in_cpus && depth == cpus_depth + 1 {
+                    if let Some(reg) = cpu_reg.take() {
+                        f(reg);
+                    }
+                }
                 if in_cpus && depth == cpus_depth {
                     in_cpus = false;
                 }
@@ -283,7 +372,6 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
             _ => break,
         }
     }
-    count
 }
 
 // ── Cross-CPU barrier rendezvous ─────────────────────────────────
@@ -306,14 +394,20 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
 // the contract, so the ack set is tracked exactly and the wait covers only
 // the CPUs the caller selected.
 
-/// Bit `source` set ⇒ that source CPU is waiting for THIS target to
-/// execute its barrier. A target claims the whole batch with `swap(0)`,
-/// so one poke can discharge several concurrent senders.
-static BARRIER_PENDING: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// CPU `source` set ⇒ that source CPU is waiting for THIS target to
+/// execute its barrier. A target claims the whole batch with
+/// [`PendingCpus::take`], so one poke can discharge several concurrent
+/// senders; [`PendingCpus::post`] tells the poster whether the target's
+/// set was empty (only then does it need a new poke).
+static BARRIER_PENDING: [PendingCpus; MAX_CPUS] = [const { PendingCpus::new() }; MAX_CPUS];
 
-/// Per-source ack bitmap. Target `n` sets bit `n` only after its barrier
-/// has executed. The source waits for exactly the bits it selected.
-static BARRIER_ACKED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Per-source ack count. Each target bumps it once, only after its barrier
+/// has executed. A source has at most one request in flight (it holds its
+/// [`BARRIER_OUTGOING`] lane until every ack is in) and posts each target
+/// once, so the count reaching the number of targets means exactly the
+/// selected CPUs have acknowledged — without an N×N ack bitmap, which at
+/// `MAX_CPUS` = 1024 would cost 128 KiB.
+static BARRIER_ACKED: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// Serializes nested/concurrent publishers on one CPU, and (being
 /// IRQ-safe) keeps `current_cpu()` stable for the lifetime of the lane.
@@ -331,7 +425,7 @@ static BARRIER_SERVICED: AtomicU64 = AtomicU64::new(0);
 /// claimed the vector yet (UP boot, or pre-bring-up).
 static BARRIER_POKE: AtomicUsize = AtomicUsize::new(0);
 
-type BarrierPokeFn = fn(targets: u64);
+type BarrierPokeFn = fn(targets: &CpuMask);
 
 /// Wire the per-arch barrier poke. Called once, after the vector (x86_64)
 /// or SGI handler (aarch64) is installed.
@@ -360,7 +454,7 @@ pub(crate) fn barrier_poke_installed() -> bool {
 /// Raise the barrier IPI on `targets` (no-op before it is wired): the
 /// target runs [`service_pending_barriers`], which also drains
 /// [`crate::smp_call`]'s mailbox.
-pub(crate) fn barrier_poke(targets: u64) {
+pub(crate) fn barrier_poke(targets: &CpuMask) {
     let poke = BARRIER_POKE.load(Ordering::Acquire);
     if poke != 0 {
         // SAFETY: only `BarrierPokeFn as usize` is ever stored, and it is
@@ -381,16 +475,15 @@ pub(crate) fn barrier_poke(targets: u64) {
 /// Returns `false` without waiting when the rendezvous is unavailable —
 /// see [`remote_barrier_available`]. Callers must not report success to
 /// userspace in that case.
-pub fn remote_barrier(targets: u64) -> bool {
+pub fn remote_barrier(targets: &CpuMask) -> bool {
     let source = crate::percpu::current_cpu().min(MAX_CPUS - 1);
-    let source_bit = 1u64 << source;
 
     // (a) in Linux's ordering table: the caller's own writes must precede
     // the IPI, since system-call entry is not a barrier.
     core::sync::atomic::fence(Ordering::SeqCst);
 
-    let targets = targets & online_bitmap() & !source_bit;
-    if targets == 0 {
+    let targets = (*targets & online_bitmap()).without(source);
+    if targets.is_empty() {
         // Nothing to rendezvous with. The fence above and the one below
         // still give the caller the local half of the guarantee.
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -409,27 +502,25 @@ pub fn remote_barrier(targets: u64) -> bool {
     // under us and a local nested publisher cannot reuse the ack cell.
     let _outgoing = BARRIER_OUTGOING[source].lock();
     BARRIER_ACKED[source].store(0, Ordering::Relaxed);
+    let want = targets.count() as u32;
 
-    let mut pending = targets;
-    let mut kick = 0u64;
-    while pending != 0 {
-        let target = pending.trailing_zeros() as usize;
-        pending &= pending - 1;
+    let mut kick = CpuMask::EMPTY;
+    for target in targets.iter() {
         // Only an empty→non-empty transition needs a new poke; an
         // in-flight IPI or a spinning peer will drain the added bit.
-        if BARRIER_PENDING[target].fetch_or(source_bit, Ordering::Release) == 0 {
-            kick |= 1u64 << target;
+        if BARRIER_PENDING[target].post(source) {
+            kick.set(target);
         }
     }
-    if kick != 0 {
-        poke(kick);
+    if !kick.is_empty() {
+        poke(&kick);
     }
 
     // Two senders that pick each other as targets would otherwise wait
     // forever: both spin with IRQs masked, so neither can take the other's
     // IPI. Servicing our own inbox inside the spin breaks that cycle —
     // the same reason the TLB shootdown sender polls.
-    while BARRIER_ACKED[source].load(Ordering::Acquire) & targets != targets {
+    while BARRIER_ACKED[source].load(Ordering::Acquire) < want {
         service_pending_barriers();
         core::hint::spin_loop();
     }
@@ -462,8 +553,8 @@ pub fn service_pending_barriers() {
     // The same IPI and spin paths carry `smp_call`'s single-CPU calls.
     crate::smp_call::service_pending_calls();
     let target = crate::percpu::current_cpu().min(MAX_CPUS - 1);
-    let sources = BARRIER_PENDING[target].swap(0, Ordering::AcqRel);
-    if sources == 0 {
+    let sources = BARRIER_PENDING[target].take();
+    if sources.is_empty() {
         return;
     }
 
@@ -480,11 +571,8 @@ pub fn service_pending_barriers() {
     // x86_64, which is the signature of exactly this mistake.
     BARRIER_SERVICED.fetch_add(1, Ordering::Relaxed);
 
-    let mut remaining = sources;
-    while remaining != 0 {
-        let source = remaining.trailing_zeros() as usize;
-        remaining &= remaining - 1;
-        BARRIER_ACKED[source].fetch_or(1u64 << target, Ordering::Release);
+    for source in sources.iter() {
+        BARRIER_ACKED[source].fetch_add(1, Ordering::Release);
     }
 }
 

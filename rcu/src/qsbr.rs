@@ -38,6 +38,7 @@ use core::pin::Pin;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 
+use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
 
 use crate::DeferHdr;
@@ -111,7 +112,7 @@ pub struct Census {
     /// every CPU is idle).
     pub min_quiescent: u64,
     /// CPUs whose last quiescent report is older than one second.
-    pub stalled_mask: u64,
+    pub stalled_mask: CpuMask,
 }
 
 /// Snapshot the deferred-reclaim backlog. Lock-free; relaxed sums.
@@ -224,15 +225,23 @@ pub fn report_quiescent() {
 ///
 /// This is allocation-free and lock-free so a timer/fatal watchdog can query
 /// it even when the stalled CPU holds an unrelated kernel lock.
-pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> u64 {
-    let mut mask = 0u64;
-    for (cpu, cell) in CPUS.iter().enumerate().take(64) {
+pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> CpuMask {
+    let mut mask = CpuMask::EMPTY;
+    for (cpu, cell) in census_cells() {
         let last = cell.last_quiescent_ns.load(Ordering::Acquire);
         if last != 0 && now_ns.saturating_sub(last) >= threshold_ns {
-            mask |= 1u64 << cpu;
+            mask.set(cpu);
         }
     }
     mask
+}
+
+/// The cells a census scan reads: every CPU id that can hold live state
+/// ([`narf_lib::smp::cpu_id_bound`]). A cell past it was never written and
+/// holds the inactive sentinel, which no scan acts on.
+#[inline]
+fn census_cells() -> impl Iterator<Item = (usize, &'static CpuCell)> {
+    CPUS.iter().enumerate().take(narf_lib::smp::cpu_id_bound())
 }
 
 /// Open the next grace period if this CPU's defer bucket holds entries
@@ -653,7 +662,7 @@ fn min_last_quiescent() -> u64 {
     // before this scan is seen with its adopted epoch, not the idle sentinel.
     fence(Ordering::SeqCst);
     let mut min = u64::MAX;
-    for c in CPUS.iter() {
+    for (_, c) in census_cells() {
         let v = c.last_quiescent.load(Ordering::Acquire);
         if v < min {
             min = v;
@@ -783,7 +792,7 @@ pub const EXPEDITE_REKICK_NS: u64 = 1_000_000;
 /// Wire the "interrupt these CPUs" primitive for expedited grace periods.
 /// Called once by the interrupt bring-up; until then the expedited path
 /// still marks lagging CPUs but cannot interrupt them.
-pub fn set_expedite_kick(f: fn(cpu_mask: u64)) {
+pub fn set_expedite_kick(f: fn(cpus: &CpuMask)) {
     EXPEDITE_KICK.store(f as usize, Ordering::Release);
 }
 
@@ -806,11 +815,14 @@ pub fn expedited_gp_count() -> u64 {
 /// Test-only: replace the kick hook (`None` uninstalls it) and return the
 /// previous one.
 #[doc(hidden)]
-pub fn __swap_expedite_kick_for_test(f: Option<fn(u64)>) -> Option<fn(u64)> {
+pub fn __swap_expedite_kick_for_test(f: Option<ExpediteKick>) -> Option<ExpediteKick> {
     let old = EXPEDITE_KICK.swap(f.map_or(0, |f| f as usize), Ordering::AcqRel);
-    // SAFETY: only `fn(u64)` values are stored in this cell.
-    (old != 0).then(|| unsafe { core::mem::transmute::<usize, fn(u64)>(old) })
+    // SAFETY: only `ExpediteKick` values are stored in this cell.
+    (old != 0).then(|| unsafe { core::mem::transmute::<usize, ExpediteKick>(old) })
 }
+
+/// The expedite kick hook: interrupt every CPU in the set.
+pub type ExpediteKick = fn(cpus: &CpuMask);
 
 /// Test-only: an expedited request is pending for `cpu`; `clear` consumes it.
 #[doc(hidden)]
@@ -833,30 +845,32 @@ pub fn __test_set_offline_cpu_quiescent(cpu: usize, epoch: u64) -> bool {
     if cpu >= MAX_CPUS || narf_lib::smp::is_online(cpu as u32) {
         return false;
     }
+    // The census scans must reach this slot while it is live.
+    narf_lib::smp::reserve_cpu_id(cpu as u32);
     CPUS[cpu].last_quiescent.store(epoch, Ordering::SeqCst);
     true
 }
 
 /// Mark and interrupt every other CPU still behind `target`. Returns the
 /// mask kicked.
-fn expedite_kick(target: u64) -> u64 {
+fn expedite_kick(target: u64) -> CpuMask {
     // Pairs with the fence in `exit_idle`, as in `all_cpus_past`.
     fence(Ordering::SeqCst);
     let me = census_cpu();
-    let mut mask = 0u64;
-    for (cpu, c) in CPUS.iter().enumerate().take(64) {
+    let mut mask = CpuMask::EMPTY;
+    for (cpu, c) in census_cells() {
         if cpu != me && c.last_quiescent.load(Ordering::Acquire) < target {
             EXPEDITE_REQUESTED[cpu].store(true, Ordering::Release);
-            mask |= 1u64 << cpu;
+            mask.set(cpu);
         }
     }
-    if mask != 0 {
+    if !mask.is_empty() {
         let f = EXPEDITE_KICK.load(Ordering::Acquire);
         if f != 0 {
-            // SAFETY: only `set_expedite_kick` stores this cell, from a
-            // `fn(u64)`.
-            let f: fn(u64) = unsafe { core::mem::transmute(f) };
-            f(mask);
+            // SAFETY: only `set_expedite_kick` stores this cell, from an
+            // `ExpediteKick`.
+            let f: ExpediteKick = unsafe { core::mem::transmute(f) };
+            f(&mask);
         }
     }
     mask
@@ -903,10 +917,7 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
         }
         if !warned && now.saturating_sub(started_ns) >= STALL_WARN_NS {
             warned = true;
-            let mut stalled = stalled_cpu_mask(now, STALL_WARN_NS);
-            while stalled != 0 {
-                let cpu = stalled.trailing_zeros() as usize;
-                stalled &= stalled - 1;
+            for cpu in stalled_cpu_mask(now, STALL_WARN_NS).iter() {
                 STUCK_QUIESCENT_CPU[cpu].fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -928,7 +939,7 @@ fn wait_grace_period(deadline_ns: u64, expedited: bool) -> bool {
 fn all_cpus_past(target: u64) -> bool {
     // Pairs with the fence in `exit_idle`, as in `min_last_quiescent`.
     fence(Ordering::SeqCst);
-    for c in CPUS.iter() {
+    for (_, c) in census_cells() {
         if c.last_quiescent.load(Ordering::Acquire) < target {
             return false;
         }

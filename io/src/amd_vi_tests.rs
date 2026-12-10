@@ -713,3 +713,324 @@ fn per_domain_end_to_end_with_unity_map() -> TestResult {
     result(r)
 }
 kernel_test_in!("io/iommu/amdvi", per_domain_end_to_end_with_unity_map);
+
+// ── Interrupt remapping ───────────────────────────────────────────
+
+#[cfg(target_arch = "x86_64")]
+fn bring_up_ir_model(
+    efr: u64,
+    firmware_control: u64,
+    x2apic: bool,
+) -> Result<(AmdVi, RegModel), &'static str> {
+    let info = ivrs::parse(&synthetic_ivrs()).map_err(|_| "ivrs")?;
+    let model = RegModel::new(efr, firmware_control);
+    let m2 = model.clone();
+    let map = move |u: &ivrs::IvhdUnit| -> Option<Box<dyn AmdViRegs>> {
+        (u.mmio_phys == MMIO).then(|| Box::new(m2.clone()) as Box<dyn AmdViRegs>)
+    };
+    match bring_up_ir(&info, &map, Some(x2apic)) {
+        Ok(hw) => Ok((hw, model)),
+        Err(BringUpError::NoMemory) => Err("frame allocator unavailable"),
+        Err(_) => Err("bring_up_ir failed against the model"),
+    }
+}
+
+/// Linux `init_device_table` + `alloc_irq_table` + `modify_irte`: `IV` in
+/// every DTE from bring-up, one table per alias hooked into both DTEs,
+/// `INVALIDATE_INTERRUPT_TABLE` for both after a write, the format bits
+/// following the mode, and DTE rewrites keeping the interrupt fields.
+#[cfg(target_arch = "x86_64")]
+fn interrupt_remapping_against_register_model() -> TestResult {
+    result((|| {
+        // Legacy format: firmware's GAEn is turned off.
+        let (hw, model) = bring_up_ir_model(FEATURE_IA, 1 << CONTROL_GA_EN, true)?;
+        if hw.ir_mode() != IrMode::Legacy {
+            return Err("no FEATURE_GA must mean legacy entries");
+        }
+        if model.get(MMIO_CONTROL) & ((1 << CONTROL_GA_EN) | (1 << CONTROL_XT_EN)) != 0 {
+            return Err("GAEn / XTEn left on in legacy mode");
+        }
+        for devid in [0x0000, 0x0010, 0x0305, 0xffff] {
+            if hw.read_dte(devid)[2] & DTE_IRQ_MASK != DTE_IRQ_REMAP_ENABLE {
+                return Err("a DTE without IV (or with IntCtl) after bring-up");
+            }
+        }
+        if hw.special_devid(ivrs::IVHD_SPECIAL_IOAPIC, 0x21) != Some(0x00a0)
+            || hw.special_devid(ivrs::IVHD_SPECIAL_HPET, 0) != Some(0x00a0)
+            || hw.unit_of(0x00a0).is_none()
+        {
+            return Err("IVHD special devices");
+        }
+        let (alias, at) = hw.irq_alloc(0x0305, 1, None).map_err(|_| "alloc")?;
+        if alias != ALIAS_TARGET {
+            return Err("table not keyed by the alias");
+        }
+        if at < 32 {
+            return Err("a non-IOAPIC entry below the IOAPIC pin range");
+        }
+        let phys = hw.irq_table_phys(0x0305).ok_or("no table")?;
+        if hw.irq_table_phys(ALIAS_TARGET) != Some(phys) {
+            return Err("alias does not share the table");
+        }
+        let want = phys | DTE_IRQ_REMAP_INTCTL | DTE_IRQ_TABLE_LEN | DTE_IRQ_REMAP_ENABLE;
+        for id in [0x0305, ALIAS_TARGET] {
+            if hw.read_dte(id)[2] & DTE_IRQ_MASK != want {
+                return Err("table not hooked into the DTE");
+            }
+        }
+        let log = model.log();
+        for id in [0x0305, ALIAS_TARGET] {
+            if !log.contains(&Op::Cmd(cmd_inv_dte(id))) {
+                return Err("no INVALIDATE_DEVTAB_ENTRY after hooking the table");
+            }
+        }
+        let n = model.log().len();
+        hw.irq_write(0x0305, at, 0x0041_0701).map_err(|_| "write")?;
+        if hw.read_irte(0x0305, at) != Some(0x0041_0701) {
+            return Err("entry not stored");
+        }
+        let tail = &model.log()[n..];
+        let inv = |id| position(tail, |o| *o == Op::Cmd(cmd_inv_irt(id)));
+        let wait = position(
+            tail,
+            |o| matches!(o, Op::Cmd(c) if c[1] >> 28 == CMD_COMPL_WAIT),
+        );
+        match (inv(0x0305), inv(ALIAS_TARGET), wait) {
+            (Some(a), Some(b), Some(w)) if a < w && b < w => {}
+            _ => return Err("INVALIDATE_INTERRUPT_TABLE for both, then completion wait"),
+        }
+        // An IOAPIC entry at its pin; a second claim on it fails.
+        if hw.irq_alloc(0x00a0, 1, Some(5)) != Ok((0x00a0, 5)) {
+            return Err("alloc at an index");
+        }
+        if hw.irq_alloc(0x00a0, 1, Some(5)) != Err(IrqAllocError::NoSpace) {
+            return Err("an index handed out twice");
+        }
+        // A per-domain attach rewrites the DTE but keeps the interrupt
+        // fields.
+        let root = Block::new(0).map_err(|_| "frame allocator unavailable")?;
+        hw.attach(Bdf(0x0305), 7, root.phys, 4)
+            .map_err(|_| "attach")?;
+        if hw.read_dte(0x0305)[2] & DTE_IRQ_MASK != want
+            || hw.read_dte(0x0305)[0] & DTE_FLAG_TV == 0
+        {
+            return Err("attach dropped the interrupt fields");
+        }
+        let _ = hw.detach(Bdf(0x0305), 7);
+        hw.irq_free(0x0305, at, 1);
+        if hw.read_irte(0x0305, at) != Some(0) {
+            return Err("free left the entry");
+        }
+        // The restoring kernel's disable turns the unit off; resume
+        // re-enables a unit that lost its registers.
+        hw.disable_units();
+        if model.get(MMIO_CONTROL) & (1 << CONTROL_IOMMU_EN) != 0 {
+            return Err("disable left the unit on");
+        }
+        model.set(MMIO_CONTROL, 0);
+        hw.resume_units().map_err(|_| "resume")?;
+        if model.get(MMIO_CONTROL) & (1 << CONTROL_IOMMU_EN) == 0 {
+            return Err("resume did not re-enable the unit");
+        }
+
+        // 128-bit entries with x2APIC destinations.
+        let efr = FEATURE_IA | FEATURE_GA | FEATURE_X2APIC;
+        let (ga, model) = bring_up_ir_model(efr, 0, true)?;
+        if ga.ir_mode() != (IrMode::Ga { xt: true }) {
+            return Err("GA + X2APIC + x2APIC CPUs must mean 128-bit XT entries");
+        }
+        let ctl = model.get(MMIO_CONTROL);
+        if ctl & (1 << CONTROL_GA_EN) == 0 || ctl & (1 << CONTROL_XT_EN) == 0 {
+            return Err("GAEn / XTEn not set");
+        }
+        let (_, at) = ga.irq_alloc(WIFI, 2, None).map_err(|_| "GA alloc")?;
+        let raw = (0x41u128 << 64) | (0x12u128 << 120) | (0x34_5678 << 8) | 1;
+        ga.irq_write(WIFI, at + 1, raw).map_err(|_| "GA write")?;
+        if ga.read_irte(WIFI, at + 1) != Some(raw) || at % 2 != 0 {
+            return Err("128-bit entry not stored, or block unaligned");
+        }
+        drop(ga);
+        // Without x2APIC CPUs the legacy format does.
+        let (legacy, _) = bring_up_ir_model(efr, 0, false)?;
+        if legacy.ir_mode() != IrMode::Legacy {
+            return Err("xAPIC CPUs must mean legacy entries");
+        }
+        drop(legacy);
+        // Without remapping, IV stays clear.
+        let (off, _, _) = bring_up_model(FEATURE_IA, 0)?;
+        if off.read_dte(0x0010)[2] & DTE_IRQ_MASK != 0 || off.irq_alloc(0x0010, 1, None).is_ok() {
+            return Err("remapping state without remapping");
+        }
+        Ok(())
+    })())
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("io/iommu/amdvi", interrupt_remapping_against_register_model);
+
+// ── Event-log interrupt ───────────────────────────────────────────
+
+/// Configuration space of the unit's own function (00:00.2 in the
+/// synthetic IVRS): a 64-bit MSI capability at 0x50, nothing at any other
+/// requester ID.
+#[cfg(target_arch = "x86_64")]
+struct UnitConfig(IrqSafeSpinLock<[u8; 256]>);
+
+#[cfg(target_arch = "x86_64")]
+impl UnitConfig {
+    const DEVFN: u8 = 0x02;
+    const MSI: u8 = 0x50;
+
+    fn new() -> Self {
+        let mut s = [0u8; 256];
+        s[0x06] = 0x10; // status: capability list
+        s[0x34] = Self::MSI;
+        s[Self::MSI as usize] = 0x05; // MSI, last capability
+        s[Self::MSI as usize + 2] = 0x80; // 64-bit, one vector, off
+        Self(IrqSafeSpinLock::new(s))
+    }
+
+    fn get(&self, bus: u8, devfn: u8, off: u8, len: usize) -> u32 {
+        if (bus, devfn) != (0, Self::DEVFN) {
+            return u32::MAX;
+        }
+        let s = self.0.lock();
+        (0..len).fold(0, |v, i| v | u32::from(s[off as usize + i]) << (8 * i))
+    }
+
+    fn put(&self, bus: u8, devfn: u8, off: u8, len: usize, val: u32) {
+        if (bus, devfn) != (0, Self::DEVFN) {
+            return;
+        }
+        let mut s = self.0.lock();
+        for i in 0..len {
+            s[off as usize + i] = (val >> (8 * i)) as u8;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::pci_cfg::ConfigRead for UnitConfig {
+    fn read8(&self, bus: u8, devfn: u8, off: u8) -> u8 {
+        self.get(bus, devfn, off, 1) as u8
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl crate::pci_cfg::ConfigSpace for UnitConfig {
+    fn read16(&self, bus: u8, devfn: u8, off: u8) -> u16 {
+        self.get(bus, devfn, off, 2) as u16
+    }
+    fn read32(&self, bus: u8, devfn: u8, off: u8) -> u32 {
+        self.get(bus, devfn, off, 4)
+    }
+    fn write16(&self, bus: u8, devfn: u8, off: u8, val: u16) {
+        self.put(bus, devfn, off, 2, u32::from(val));
+    }
+    fn write32(&self, bus: u8, devfn: u8, off: u8, val: u32) {
+        self.put(bus, devfn, off, 4, val);
+    }
+}
+
+/// Linux `iommu_init_irq` / `amd_iommu_handle_irq`: the event-log
+/// interrupt goes through the unit's MSI in compatibility format, or, for
+/// a destination above 255 in XT mode, through the XT register with the
+/// MSI off; the handler acknowledges `EVT_INT` and drains the log; resume
+/// re-arms it; a wide destination without XT mode is refused.
+#[cfg(target_arch = "x86_64")]
+fn event_interrupt_against_register_model() -> TestResult {
+    use crate::pci_cfg::ConfigSpace;
+    const MSI: u8 = UnitConfig::MSI;
+    const DEVFN: u8 = UnitConfig::DEVFN;
+    result((|| {
+        let cfg: &'static UnitConfig = Box::leak(Box::new(UnitConfig::new()));
+        let (hw, model) = bring_up_ir_model(FEATURE_IA | FEATURE_GA | FEATURE_X2APIC, 0, true)?;
+        if hw.ir_mode() != (IrMode::Ga { xt: true }) {
+            return Err("the model is not in XT mode");
+        }
+        let control = || model.get(MMIO_CONTROL);
+        let on = |bit: u32| control() & (1 << bit) != 0;
+
+        // An 8-bit destination: the unit's MSI.
+        if hw.set_event_interrupt(cfg, 0x45, 0x12) != 1 {
+            return Err("the unit refused its MSI");
+        }
+        if !on(CONTROL_EVT_INT_EN) || on(CONTROL_INTCAPXT_EN) {
+            return Err("MSI route: EVT_INT_EN off, or INTCAPXT_EN on");
+        }
+        if cfg.read16(0, DEVFN, MSI + 2) & 0x71 != 0x01
+            || cfg.read32(0, DEVFN, MSI + 4) != 0xFEE1_2000
+            || cfg.read32(0, DEVFN, MSI + 8) != 0
+            || cfg.read16(0, DEVFN, MSI + 12) != 0x45
+        {
+            return Err("MSI capability: one vector enabled, address, data");
+        }
+        let msi = EventIrq {
+            route: EventIrqRoute::Msi,
+            vector: 0x45,
+            dest: 0x12,
+        };
+        if hw.event_interrupt(0) != Some(msi) {
+            return Err("the route is not recorded");
+        }
+
+        // An event as the unit logs it: the entry, the tail, EVT_INT.
+        let (_, evt, _) = hw.unit_rings(0).ok_or("unit")?;
+        let e = [WIFI as u32, 3 | (0x020 << 16) | (2 << 28), 0xdead_b000, 0x1];
+        let p = narf_memory::PhysAddr::new(evt).kernel_mut_ptr::<u32>();
+        for (i, w) in e.iter().enumerate() {
+            // SAFETY: the backend's event log.
+            unsafe { core::ptr::write_volatile(p.add(i), *w) };
+        }
+        model.set(MMIO_EVT_TAIL, 16);
+        model.set(MMIO_STATUS, MMIO_STATUS_EVT_INT);
+        if hw.handle_event_interrupt() != 1 || hw.event_count(EVENT_TYPE_IO_FAULT) != 1 {
+            return Err("the handler did not drain the event");
+        }
+        if model.get(MMIO_STATUS) & MMIO_STATUS_EVT_INT != 0 {
+            return Err("EVT_INT not acknowledged");
+        }
+        if hw.handle_event_interrupt() != 0 {
+            return Err("the handler drained with nothing pending");
+        }
+
+        // A destination above 255: the XT register, the MSI off.
+        let wide = 0x0102_0304;
+        if intcapxt(0x46, wide) != (0x02_0304 << 8) | (0x46 << 32) | (0x01 << 56) {
+            return Err("intcapxt layout");
+        }
+        if hw.set_event_interrupt(cfg, 0x46, wide) != 1 {
+            return Err("XT mode refused a wide destination");
+        }
+        if model.get(MMIO_INTCAPXT_EVT) != intcapxt(0x46, wide)
+            || !on(CONTROL_INTCAPXT_EN)
+            || !on(CONTROL_EVT_INT_EN)
+        {
+            return Err("XT route: register, INTCAPXT_EN, EVT_INT_EN");
+        }
+        if cfg.read16(0, DEVFN, MSI + 2) & 1 != 0 {
+            return Err("the MSI left on beside the XT route");
+        }
+
+        // Turned off with the unit; resume arms it again.
+        hw.disable_units();
+        if on(CONTROL_EVT_INT_EN) {
+            return Err("disable left EVT_INT_EN on");
+        }
+        hw.resume_units().map_err(|_| "resume")?;
+        if !on(CONTROL_EVT_INT_EN) || !on(CONTROL_INTCAPXT_EN) {
+            return Err("resume did not arm the event interrupt again");
+        }
+
+        // Legacy entries: no x2APIC mode, so nothing reaches APIC 0x100.
+        let (legacy, legacy_model) = bring_up_ir_model(FEATURE_IA, 0, true)?;
+        if legacy.set_event_interrupt(cfg, 0x47, 0x100) != 0
+            || legacy.event_interrupt(0).is_some()
+            || legacy_model.get(MMIO_CONTROL) & (1 << CONTROL_EVT_INT_EN) != 0
+        {
+            return Err("a wide destination taken without XT mode");
+        }
+        Ok(())
+    })())
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!("io/iommu/amdvi", event_interrupt_against_register_model);

@@ -30,7 +30,7 @@ use narf_lib::smp;
 
 use super::bin_ops::{self, BinMmap, BinOps};
 use super::{
-    bitmap_list, cpumask_pb, get_or_create_child, get_root, kobject_add_attr,
+    cpu_list, cpumask_pb, get_or_create_child, get_root, kobject_add_attr,
     kobject_add_fallible_attr, kobject_add_sized_bin_attr, kobject_add_writable_attr,
     kobject_remove_attr, pci_config_read, pci_host_name, pci_slot_name, Kobject,
 };
@@ -187,10 +187,10 @@ fn identity(
     // published), so `cpu_online_mask`.
     kobject_add_attr(kobj, "local_cpus", || {
         let n = smp::cpu_count().max(1);
-        format!("{}\n", cpumask_pb(u128::from(smp::online_bitmap()), n))
+        format!("{}\n", cpumask_pb(&smp::online_bitmap(), n))
     });
     kobject_add_attr(kobj, "local_cpulist", || {
-        bitmap_list(smp::online_bitmap(), smp::cpu_count().max(1) as usize)
+        cpu_list(&smp::online_bitmap(), smp::cpu_count().max(1) as usize)
     });
     // `boot_vga` is visible for VGA-class functions only.
     if narf_bus::vgaarb::is_vga(&device) {

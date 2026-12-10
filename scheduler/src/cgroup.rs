@@ -52,9 +52,10 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::affinity::{CpuId, CpuSet};
+use crate::affinity::CpuSet;
 use crate::priority::Priority;
 use crate::{current_task_id, set_task_affinity, TaskId, PARKED, READY};
+use narf_lib::cpumask::CpuMask;
 
 // ── memory-controller charge-PID provider ───────────────────────────
 //
@@ -258,15 +259,14 @@ pub fn apply_priority(pid: u64, nice: i8) -> bool {
 /// `allowed` for dispatch and work-stealing from the next dispatch
 /// onward. Returns `true` if a matching live task was updated.
 ///
-/// `mask_bits` are the raw `CpuSet` bits (signature matches
-/// [`AffinityHook`] so the controller can install this directly). An
-/// all-zero mask is treated as "no constraint" (`CpuSet::ALL`) rather
-/// than "never runnable" — an empty `cpuset.cpus` in v2 means
-/// "inherit", and the controller resolves inheritance before calling
-/// here, so a zero mask reaching this point means the effective set is
-/// unconstrained.
-pub fn apply_affinity(pid: u64, mask_bits: u64) -> bool {
-    let cpus = cpu_set_from_bits(mask_bits);
+/// The signature matches [`AffinityHook`] so the controller can install
+/// this directly. An empty mask is treated as "no constraint"
+/// (`CpuSet::ALL`) rather than "never runnable" — an empty `cpuset.cpus`
+/// in v2 means "inherit", and the controller resolves inheritance before
+/// calling here, so an empty mask reaching this point means the effective
+/// set is unconstrained.
+pub fn apply_affinity(pid: u64, mask: &CpuMask) -> bool {
+    let cpus = CpuSet::from_mask(*mask);
     let allowed = if cpus.is_empty() { CpuSet::ALL } else { cpus };
     process_task(pid).is_some_and(|task| set_task_affinity(task, allowed).is_ok())
 }
@@ -316,8 +316,8 @@ pub fn cgroup_cycles_for(pids: &[u64]) -> u64 {
 
 /// Priority hook signature: `(pid, raw_nice_priority) -> updated`.
 pub type CpuPriorityHook = fn(u64, i8) -> bool;
-/// Affinity hook signature: `(pid, raw_cpu_mask_bits) -> updated`.
-pub type AffinityHook = fn(u64, u64) -> bool;
+/// Affinity hook signature: `(pid, cpus) -> updated`.
+pub type AffinityHook = fn(u64, &CpuMask) -> bool;
 
 static CPU_PRIORITY_HOOK: AtomicUsize = AtomicUsize::new(0);
 static AFFINITY_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -352,32 +352,17 @@ pub fn cgroup_set_priority(pid: u64, nice: i8) -> bool {
 }
 
 /// Dispatch an affinity change through the installed cpuset hook.
-/// `mask_bits` are the raw `CpuSet` bits. Returns `false` if no hook
-/// is installed or the task was not found.
-pub fn cgroup_set_affinity(pid: u64, mask_bits: u64) -> bool {
+/// Returns `false` if no hook is installed or the task was not found.
+pub fn cgroup_set_affinity(pid: u64, mask: &CpuMask) -> bool {
     let p = AFFINITY_HOOK.load(Ordering::Acquire);
     if p == 0 {
         return false;
     }
     // SAFETY: `p` was stored by `install_cgroup_affinity_hook` from a
-    // valid `AffinityHook` (`fn(u64, u64) -> bool`); identical size and
-    // ABI, static lifetime.
+    // valid `AffinityHook` (`fn(u64, &CpuMask) -> bool`); identical size
+    // and ABI, static lifetime.
     let f: AffinityHook = unsafe { core::mem::transmute::<usize, AffinityHook>(p) };
-    f(pid, mask_bits)
-}
-
-/// Construct a `CpuSet` from raw bits. Exposed so the cpuset
-/// controller (which speaks Linux cpulist syntax) can hand the
-/// scheduler a mask without depending on `CpuSet`'s private
-/// representation.
-pub fn cpu_set_from_bits(bits: u64) -> CpuSet {
-    let mut set = CpuSet::EMPTY;
-    for c in 0u32..(narf_lib::percpu::MAX_CPUS as u32) {
-        if bits & (1u64 << (c & 0x3F)) != 0 {
-            set.insert(CpuId(c));
-        }
-    }
-    set
+    f(pid, mask)
 }
 
 #[doc(hidden)]

@@ -17,11 +17,12 @@ use super::{
     arch_topology, cacheinfo_arm64, get_or_create_child, get_root, vulnerabilities_arm64, Kobject,
 };
 use alloc::{format, sync::Arc};
+use narf_lib::cpumask::CpuMask;
 use narf_lib::smp;
 
 /// The files that need no per-CPU task, and `cache/` for every CPU that
 /// has already recorded.
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32, online_mask: fn() -> u64) {
+pub(super) fn populate(cpu_dir: &Arc<Kobject>, n: u32, online_mask: fn() -> CpuMask) {
     vulnerabilities_arm64::populate(cpu_dir, online_mask);
     arch_topology::populate(cpu_dir, n);
     // cpufreq_core_init: the global directory exists without a driver.
@@ -66,8 +67,8 @@ pub(super) fn record_online(n: u32) {
 fn smoke_sysfs_cpu_arm64_layout() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     let root = Kobject::new_root("cpu");
-    let n = smp::cpu_count().clamp(1, u64::BITS);
-    populate(&root, n, || 1);
+    let n = smp::cpu_count().clamp(1, narf_lib::percpu::MAX_CPUS as u32);
+    populate(&root, n, || CpuMask::single(0));
     if root.get_child("vulnerabilities").is_none() || root.get_child("cpufreq").is_none() {
         return TestResult::Fail("vulnerabilities/ or the global cpufreq/ is missing");
     }

@@ -18,9 +18,10 @@
 //! back to Linux's `use_arch_info`: no geometry, L1 private, every other
 //! level shared by all online CPUs.
 
-use super::{bitmap_list, cpumask_pb, get_or_create_child, kobject_add_attr, Kobject};
+use super::{cpu_list, cpumask_pb, get_or_create_child, kobject_add_attr, Kobject};
 use alloc::{format, sync::Arc, vec::Vec};
 use narf_bus::of_cpu::{self, PropIter};
+use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -329,21 +330,24 @@ fn leaves_shared(a: &Leaf, b: &Leaf, arch: bool) -> bool {
 
 /// `cache_shared_cpu_map_setup` for `cpu`'s leaf `index`, over the CPUs
 /// online now; empty while `cpu` itself is offline.
-fn shared_mask(caches: &[Option<Arc<CpuCache>>], cpu: usize, index: usize, mut online: u64) -> u64 {
-    if online & (1u64 << cpu) == 0 {
-        return 0;
+fn shared_mask(
+    caches: &[Option<Arc<CpuCache>>],
+    cpu: usize,
+    index: usize,
+    online: CpuMask,
+) -> CpuMask {
+    if !online.contains(cpu) {
+        return CpuMask::EMPTY;
     }
     let Some(this) = caches
         .get(cpu)
         .and_then(|c| c.as_ref()?.leaves.get(index).copied())
     else {
-        return 0;
+        return CpuMask::EMPTY;
     };
     let arch = use_arch_info(caches);
-    let mut mask = 1u64 << cpu;
-    while online != 0 {
-        let peer = online.trailing_zeros() as usize;
-        online &= online - 1;
+    let mut mask = CpuMask::single(cpu);
+    for peer in online.iter() {
         if peer == cpu {
             continue;
         }
@@ -356,7 +360,7 @@ fn shared_mask(caches: &[Option<Arc<CpuCache>>], cpu: usize, index: usize, mut o
             .filter(|sib| sib.level == this.level && sib.ctype == this.ctype)
             .any(|sib| leaves_shared(&this, sib, arch))
         {
-            mask |= 1u64 << peer;
+            mask.set(peer);
         }
     }
     mask
@@ -378,13 +382,22 @@ pub(super) fn recorded(cpu: u32) -> bool {
     CACHES.lock().get(cpu as usize).is_some_and(Option::is_some)
 }
 
-fn snapshot() -> [Option<Arc<CpuCache>>; MAX_CPUS] {
-    CACHES.lock().clone()
+/// The records of every CPU id that can be live
+/// ([`narf_lib::smp::cpu_id_bound`]), on the heap: a `MAX_CPUS` array by
+/// value would be large on the stack and clone every slot.
+fn snapshot() -> Vec<Option<Arc<CpuCache>>> {
+    let bound = narf_lib::smp::cpu_id_bound();
+    CACHES.lock()[..bound].to_vec()
 }
 
 /// `cpu<N>/cache/index<M>/` from what `cpu` recorded; nothing before it has
 /// (Linux has no `cache/` for a CPU without leaves).
-pub(super) fn populate_cpu(cpu_kobj: &Arc<Kobject>, cpu: u32, n: u32, online_mask: fn() -> u64) {
+pub(super) fn populate_cpu(
+    cpu_kobj: &Arc<Kobject>,
+    cpu: u32,
+    n: u32,
+    online_mask: fn() -> CpuMask,
+) {
     populate_from(cpu_kobj, cpu, n, online_mask, snapshot);
 }
 
@@ -392,8 +405,8 @@ fn populate_from(
     cpu_kobj: &Arc<Kobject>,
     cpu: u32,
     n: u32,
-    online_mask: fn() -> u64,
-    caches: fn() -> [Option<Arc<CpuCache>>; MAX_CPUS],
+    online_mask: fn() -> CpuMask,
+    caches: fn() -> Vec<Option<Arc<CpuCache>>>,
 ) {
     let Some(mine) = caches().get(cpu as usize).cloned().flatten() else {
         return;
@@ -415,7 +428,7 @@ fn add_leaf_attrs(
     kobj: &Kobject,
     leaf: Leaf,
     n: u32,
-    shared: impl Fn() -> u64 + Send + Sync + Clone + 'static,
+    shared: impl Fn() -> CpuMask + Send + Sync + Clone + 'static,
 ) {
     if let Some(id) = leaf.id {
         kobject_add_attr(kobj, "id", move || format!("{id}\n"));
@@ -433,10 +446,10 @@ fn add_leaf_attrs(
     kobject_add_attr(kobj, "level", move || format!("{level}\n"));
     let map = shared.clone();
     kobject_add_attr(kobj, "shared_cpu_map", move || {
-        format!("{}\n", cpumask_pb(map().into(), n))
+        format!("{}\n", cpumask_pb(&map(), n))
     });
     kobject_add_attr(kobj, "shared_cpu_list", move || {
-        bitmap_list(shared(), n as usize)
+        cpu_list(&shared(), n as usize)
     });
     for (name, value, visible) in [
         ("coherency_line_size", leaf.line, leaf.line != 0),
@@ -537,15 +550,15 @@ fn smoke_sysfs_cacheinfo_arm64_dt_leaves() -> narf_kernel_test::TestResult {
     if cpu3.leaves[2].id != Some(0x100) || cpu3.leaves[3].id != Some(0) {
         return TestResult::Fail("cache id must be the smallest compacted hwid sharing it");
     }
-    let mut caches: [Option<Arc<CpuCache>>; MAX_CPUS] = [const { None }; MAX_CPUS];
+    let mut caches: Vec<Option<Arc<CpuCache>>> = alloc::vec![None; 4];
     for (cpu, aff) in [0u32, 1, 0x100, 0x101].into_iter().enumerate() {
         caches[cpu] = Some(Arc::new(build(&clidr_l1_l2, Some((&blob, aff)))));
     }
-    if shared_mask(&caches, 0, 0, 0b1111) != 0b0001
-        || shared_mask(&caches, 0, 2, 0b1111) != 0b0011
-        || shared_mask(&caches, 3, 2, 0b1111) != 0b1100
-        || shared_mask(&caches, 1, 3, 0b1011) != 0b1011
-        || shared_mask(&caches, 2, 3, 0b1011) != 0
+    if shared_mask(&caches, 0, 0, CpuMask::from_u64(0b1111)) != CpuMask::from_u64(0b0001)
+        || shared_mask(&caches, 0, 2, CpuMask::from_u64(0b1111)) != CpuMask::from_u64(0b0011)
+        || shared_mask(&caches, 3, 2, CpuMask::from_u64(0b1111)) != CpuMask::from_u64(0b1100)
+        || shared_mask(&caches, 1, 3, CpuMask::from_u64(0b1011)) != CpuMask::from_u64(0b1011)
+        || shared_mask(&caches, 2, 3, CpuMask::from_u64(0b1011)) != CpuMask::from_u64(0)
     {
         return TestResult::Fail("shared_cpu_map differs from cache id / fw_token sharing");
     }
@@ -592,16 +605,20 @@ fn smoke_sysfs_cacheinfo_arm64_arch_fallback() -> narf_kernel_test::TestResult {
     if partial.from_dt || partial.leaves[0].size != 0x8000 || partial.leaves[2].size != 0 {
         return TestResult::Fail("incomplete DT chain must fall back with partial geometry");
     }
-    let mut caches: [Option<Arc<CpuCache>>; MAX_CPUS] = [const { None }; MAX_CPUS];
+    let mut caches: Vec<Option<Arc<CpuCache>>> = alloc::vec![None; 2];
     caches[0] = Some(Arc::new(no_dt));
     caches[1] = Some(Arc::new(build(&clidr_l1_l2, None)));
-    if shared_mask(&caches, 0, 0, 0b11) != 0b01 || shared_mask(&caches, 0, 2, 0b11) != 0b11 {
+    if shared_mask(&caches, 0, 0, CpuMask::from_u64(0b11)) != CpuMask::from_u64(0b01)
+        || shared_mask(&caches, 0, 2, CpuMask::from_u64(0b11)) != CpuMask::from_u64(0b11)
+    {
         return TestResult::Fail("use_arch_info sharing differs");
     }
 
     // Attribute visibility and formats.
     let index = Kobject::new_root("index2");
-    add_leaf_attrs(&index, bare.leaves[2], 36, || (1 << 35) | 1);
+    add_leaf_attrs(&index, bare.leaves[2], 36, || {
+        CpuMask::from_u64((1 << 35) | 1)
+    });
     if index.attr_show("type").as_deref() != Some("Unified\n")
         || index.attr_show("level").as_deref() != Some("2\n")
         || index.attr_show("shared_cpu_map").as_deref() != Some("8,00000001\n")
@@ -626,7 +643,7 @@ fn smoke_sysfs_cacheinfo_arm64_arch_fallback() -> narf_kernel_test::TestResult {
         &full,
         build(&clidr_l1_l2, Some((&blob, 0))).leaves[2],
         4,
-        || 0b11,
+        || CpuMask::first_n(2),
     );
     for (name, value) in [
         ("id", "0\n"),
@@ -658,7 +675,7 @@ fn smoke_sysfs_cacheinfo_arm64_live() -> narf_kernel_test::TestResult {
         return TestResult::Skip("boot CPU has not recorded its cache leaves");
     }
     let cpu = Kobject::new_root("cpu0");
-    populate_cpu(&cpu, 0, 1, || 1);
+    populate_cpu(&cpu, 0, 1, || CpuMask::single(0));
     let (_, leaves) = detect_cache_level(&|level| facts.ctype(level));
     let dirs = cpu.get_child("cache").map_or(0, |c| {
         (0..8)

@@ -147,10 +147,144 @@ pub fn enable_msi(
     })
 }
 
+/// Interrupt-remapping slot of a function's MSI block. MSI-X entries use
+/// their table index (at most 2047), so the two never share entries.
+#[cfg(target_arch = "x86_64")]
+pub const IR_MSI_SLOT: u32 = 0x1_0000;
+
+/// The interrupt-remapping source of `device`'s MSI / MSI-X: its requester
+/// ID, validated exactly for a PCIe function or one on bus 0 (a root
+/// complex integrated device), by bus for a conventional PCI function
+/// behind a bridge, which may use an alias on its bus (Linux
+/// `set_msi_sid`). `None` for a non-PCI device.
+#[cfg(target_arch = "x86_64")]
+pub fn ir_source(device: &BusDevice) -> Option<narf_interrupts::x86_64::remap::IrSource> {
+    let BusKind::Pcie { addr, .. } = device.kind else {
+        return None;
+    };
+    Some(narf_interrupts::x86_64::remap::IrSource::Pci {
+        segment: addr.segment,
+        rid: crate::pci::requester_id(device)?,
+        exact: addr.bus == 0 || crate::pci_link::is_pcie(device),
+    })
+}
+
+/// Pack a function's interrupt-remapping key and `slot` (an MSI-X table
+/// index, or [`IR_MSI_SLOT`] + n for vector n of an MSI block) into a
+/// retarget cookie.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn ir_cookie(source: narf_interrupts::x86_64::remap::IrSource, slot: u32) -> u64 {
+    match source {
+        narf_interrupts::x86_64::remap::IrSource::Pci {
+            segment,
+            rid,
+            exact,
+        } => {
+            (u64::from(slot >= IR_MSI_SLOT) << 49)
+                | (u64::from(exact) << 48)
+                | (u64::from(segment) << 32)
+                | (u64::from(rid) << 16)
+                | u64::from(slot as u16)
+        }
+        _ => u64::MAX,
+    }
+}
+
+/// The MSI / MSI-X chip's `irq_set_affinity` under interrupt remapping
+/// (Linux `intel_ir_set_affinity` / `amd_ir_set_affinity`): only the
+/// remapping entry moves, the device's message stays, so each vector of a
+/// multi-message MSI block moves on its own. `cookie` is [`ir_cookie`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn ir_retarget(cookie: u64, vector: u8, cpu: usize) -> bool {
+    let Some(apic) = narf_interrupts::apic_id_of_cpu(cpu) else {
+        return false;
+    };
+    let source = narf_interrupts::x86_64::remap::IrSource::Pci {
+        segment: (cookie >> 32) as u16,
+        rid: (cookie >> 16) as u16,
+        exact: cookie & (1 << 48) != 0,
+    };
+    let slot = u32::from(cookie as u16)
+        + if cookie & (1 << 49) != 0 {
+            IR_MSI_SLOT
+        } else {
+            0
+        };
+    narf_interrupts::x86_64::remap::retarget(source, slot, apic, vector).is_ok()
+}
+
+/// Plain MSI's `irq_set_affinity` without remapping (Linux
+/// `msi_set_affinity` with the vector unchanged): the function's Message
+/// Address names `cpu`'s APIC. Only for a single-message function, whose
+/// address no other vector shares. `cookie` is the ECAM VA of the Message
+/// Address register.
+#[cfg(target_arch = "x86_64")]
+fn msi_retarget(cookie: u64, _vector: u8, cpu: usize) -> bool {
+    let Some(apic) = narf_interrupts::apic_id_of_cpu(cpu) else {
+        return false;
+    };
+    // An xAPIC MSI address carries an 8-bit destination.
+    if apic > 0xFF {
+        return false;
+    }
+    let (addr, _) = msi_message(apic, 0);
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: `register_retarget` stored the ECAM VA of this function's
+    // 4-byte-aligned Message Address register, which stays mapped; one
+    // aligned store, so the device never sees half an address.
+    unsafe { core::ptr::write_volatile(cookie as *mut u32, addr as u32) };
+    compiler_fence(Ordering::SeqCst);
+    true
+}
+
+/// Give each vector `cfg` delivers (`base_irq` + i, aimed at
+/// `target_apic_id`) its `irq_set_affinity` chip hook: under remapping its
+/// own entry moves; without, only a single-message function can move.
+#[cfg(target_arch = "x86_64")]
+fn register_retarget(cfg: &MsiConfig, target_apic_id: u32, base_irq: u8) {
+    let count = u32::from(cfg.vectors_enabled()).clamp(1, 32);
+    let cpu = narf_interrupts::cpu_of_apic_id(target_apic_id).unwrap_or(0);
+    let ir = ir_source(&cfg.device).filter(|_| narf_interrupts::x86_64::remap::enabled());
+    let plain = match ir {
+        Some(_) => None,
+        // The vectors of a multi-message block share one address.
+        None if count == 1 => match crate::ecam::ptr_for(cfg.cfg_phys, cfg.cap_offset + 4) {
+            Some(va) => Some(va as u64),
+            None => return,
+        },
+        None => return,
+    };
+    for i in 0..count {
+        let Some(vector) = base_irq.checked_add(i as u8) else {
+            break;
+        };
+        let (retarget, cookie) = match (ir, plain) {
+            (Some(source), _) => (
+                ir_retarget as fn(u64, u8, usize) -> bool,
+                ir_cookie(source, IR_MSI_SLOT + i),
+            ),
+            (None, Some(va)) => (msi_retarget as fn(u64, u8, usize) -> bool, va),
+            (None, None) => return,
+        };
+        narf_interrupts::affinity::set_retarget(
+            vector,
+            narf_interrupts::affinity::Retarget {
+                kind: "PCI-MSI",
+                retarget,
+                cookie,
+            },
+            cpu,
+        );
+    }
+}
+
 /// Program the MSI message-address + message-data pair, then enable.
 ///
 /// On x86_64: addr = `0xFEE0_0000 | (apic<<12)`, data = base IDT
-/// vector. Multi-message MSI fires `data + i` for vector `i`.
+/// vector. Multi-message MSI fires `data + i` for vector `i`. With
+/// interrupt remapping the message selects the function's remapping
+/// entries instead (`narf_interrupts::x86_64::remap::compose_msi`), one
+/// per vector, which deliver to `target_apic_id`, whatever its width.
 ///
 /// On aarch64: addr = `GITS_TRANSLATER`, data = base EventID. The
 /// caller is responsible for issuing ITS `MAPD` + `MAPTI` for every
@@ -180,12 +314,30 @@ pub unsafe fn program_msi(
         .ok_or(MsiError::Unsupported)?;
         crate::vmd_irq::remap_message(entry)
     } else {
-        // Without interrupt remapping an xAPIC MSI address carries an
-        // 8-bit destination; a wider APIC ID would alias another CPU.
+        // Through interrupt remapping when it is on; without it an xAPIC
+        // MSI address carries an 8-bit destination, and a wider APIC ID
+        // is refused rather than alias another CPU.
         #[cfg(target_arch = "x86_64")]
-        if target_apic_id > 0xFF {
-            return Err(MsiError::Unsupported);
+        {
+            let count = u32::from(cfg.vectors_enabled()).clamp(1, 32);
+            match ir_source(&cfg.device) {
+                Some(source) => narf_interrupts::x86_64::remap::compose_msi(
+                    source,
+                    IR_MSI_SLOT,
+                    count,
+                    target_apic_id,
+                    base_irq,
+                )
+                .map_err(|_| MsiError::Unsupported)?,
+                None => {
+                    if target_apic_id > 0xFF {
+                        return Err(MsiError::Unsupported);
+                    }
+                    msi_message(target_apic_id, base_irq)
+                }
+            }
         }
+        #[cfg(not(target_arch = "x86_64"))]
         msi_message(target_apic_id, base_irq)
     };
 
@@ -213,6 +365,8 @@ pub unsafe fn program_msi(
         if cfg.per_vec_mask {
             register_maskbits(cfg, base_irq);
         }
+        #[cfg(target_arch = "x86_64")]
+        register_retarget(cfg, target_apic_id, base_irq);
         for i in 0..cfg.vectors_enabled().min(32) {
             if let Some(vector) = base_irq.checked_add(i as u8) {
                 publish_msi_chip(&cfg.device, "PCI-MSI", vector, i as u64);

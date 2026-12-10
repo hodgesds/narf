@@ -33,7 +33,7 @@ impl Wake for Count {
 fn region() -> Region {
     Region {
         base: VirtAddr::new(BASE),
-        len: 4096 * (super::super::INLINE_DEMAND_CLAIMS as u64 + 2),
+        len: 4096 * (super::super::inline_demand_claims() as u64 + 2),
         perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::FILE_DEMAND,
         phys: alloc::vec![].into(),
     }
@@ -101,14 +101,14 @@ fn smoke_demand_wait_unmap_wakes_inline_overflow_and_all_peers() -> TestResult {
     let space = AddressSpace::empty();
     space.map_region(region()).unwrap();
     let mut tickets = alloc::vec::Vec::new();
-    for page in 0..=super::super::INLINE_DEMAND_CLAIMS {
+    for page in 0..=super::super::inline_demand_claims() {
         tickets.push(claim(&space, BASE + page as u64 * 4096));
     }
     let count = Arc::new(Count::default());
     let waker = Waker::from(count.clone());
     let mut cx = Context::from_waker(&waker);
     let mut waits = alloc::vec::Vec::new();
-    for index in [0, 0, 0, super::super::INLINE_DEMAND_CLAIMS] {
+    for index in [0, 0, 0, super::super::inline_demand_claims()] {
         let mut wait = alloc::boxed::Box::pin(DemandPageWait::new(
             &space,
             BASE + index as u64 * 4096,
@@ -129,7 +129,7 @@ fn smoke_demand_wait_unmap_wakes_inline_overflow_and_all_peers() -> TestResult {
     for (page, ticket) in tickets.iter_mut().enumerate() {
         *ticket = claim(&space, BASE + page as u64 * 4096);
     }
-    let index = super::super::INLINE_DEMAND_CLAIMS;
+    let index = super::super::inline_demand_claims();
     let mut overflow = core::pin::pin!(DemandPageWait::new(
         &space,
         BASE + index as u64 * 4096,

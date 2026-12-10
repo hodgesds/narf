@@ -245,7 +245,7 @@ fn gen_interrupts() -> Vec<u8> {
     for (snap, desc) in snaps.iter().zip(&descs) {
         let _ = write!(s, "{:>3}:", snap.vector);
         for cpu in 0..per_cpu {
-            let _ = write!(s, " {:>10}", snap.per_cpu[cpu]);
+            let _ = write!(s, " {:>10}", snap.per_cpu.get(cpu).copied().unwrap_or(0));
         }
         let _ = writeln!(s, "{}", super::irq::interrupts_chip_tail(desc, chip_width));
     }
@@ -292,9 +292,7 @@ const SOFTIRQ_NAMES: [&str; narf_lib::kstat::NR_SOFTIRQS] = narf_lib::kstat::SOF
 
 fn gen_softirqs() -> Vec<u8> {
     let mut s = String::new();
-    let cpus: Vec<usize> = (0..narf_lib::percpu::MAX_CPUS)
-        .filter(|&cpu| narf_lib::smp::is_online(cpu as u32))
-        .collect();
+    let cpus: Vec<usize> = narf_lib::smp::online_bitmap().iter().collect();
 
     // Header: `seq_printf(p, "CPU%-8d", i)` after 20 spaces.
     let _ = write!(s, "                    ");
@@ -673,7 +671,11 @@ fn gen_narf_rcu() -> Vec<u8> {
         c.global_epoch
             .saturating_sub(c.min_quiescent.min(c.global_epoch))
     );
-    let _ = writeln!(s, "rcu_stalled_mask {:#x}", c.stalled_mask);
+    let _ = writeln!(
+        s,
+        "rcu_stalled_mask {}",
+        c.stalled_mask.hex(narf_lib::smp::cpu_id_bound())
+    );
     s.into_bytes()
 }
 
@@ -1063,25 +1065,8 @@ fn gen_pagetypeinfo() -> Vec<u8> {
 
 /// Linux `%*pb` for a cpumask of `nr_cpu_ids` bits: hex, 32-bit groups
 /// separated by commas, the most significant group only as wide as needed.
-fn cpumask_pb(mask: u64, nr_cpu_ids: usize) -> String {
-    let nr = nr_cpu_ids.clamp(1, 64);
-    let mut out = String::new();
-    let groups = nr.div_ceil(32);
-    for g in (0..groups).rev() {
-        let bits = if g == groups - 1 { nr - g * 32 } else { 32 };
-        let width = bits.div_ceil(4);
-        let value = (mask >> (g * 32))
-            & if bits == 32 {
-                0xffff_ffff
-            } else {
-                (1u64 << bits) - 1
-            };
-        if !out.is_empty() {
-            out.push(',');
-        }
-        let _ = write!(out, "{:0width$x}", value, width = width);
-    }
-    out
+fn cpumask_pb(mask: &narf_lib::cpumask::CpuMask, nr_cpu_ids: usize) -> String {
+    alloc::format!("{}", mask.hex(nr_cpu_ids))
 }
 
 fn gen_schedstat() -> Vec<u8> {
@@ -1092,12 +1077,9 @@ fn gen_schedstat() -> Vec<u8> {
         narf_scheduler::schedstat::SCHEDSTAT_VERSION
     );
     let _ = writeln!(s, "timestamp {}", narf_time::timer::jiffies());
-    let online = narf_lib::smp::online_bitmap() | 1;
-    let nr_cpu_ids = (u64::BITS - online.leading_zeros()) as usize;
-    let mut scan = online;
-    while scan != 0 {
-        let cpu = scan.trailing_zeros() as usize;
-        scan &= scan - 1;
+    let online = narf_lib::smp::online_bitmap().with(0);
+    let nr_cpu_ids = online.last().map_or(1, |cpu| cpu + 1);
+    for cpu in online.iter() {
         let st = narf_scheduler::schedstat::cpu_schedstat(cpu);
         let _ = writeln!(
             s,
@@ -1119,7 +1101,7 @@ fn gen_schedstat() -> Vec<u8> {
                 "domain{} {} {}",
                 level,
                 domain.name,
-                cpumask_pb(domain.span, nr_cpu_ids)
+                cpumask_pb(&domain.span, nr_cpu_ids)
             );
             // lb_* for CPU_IDLE, CPU_NOT_IDLE, CPU_NEWLY_IDLE: 3 x 11 fields.
             for _ in 0..33 {
@@ -1156,10 +1138,7 @@ fn gen_narf_ipi() -> Vec<u8> {
         "cpu resched_rcvd resched_sent skip_pending skip_polling skip_in_flight idle_polling \
          tlb_rcvd tlb_kernel_req tlb_tagged_req tlb_targets tlb_ipis_sent"
     );
-    let mut scan = narf_lib::smp::online_bitmap() | 1;
-    while scan != 0 {
-        let cpu = scan.trailing_zeros() as usize;
-        scan &= scan - 1;
+    for cpu in narf_lib::smp::online_bitmap().with(0).iter() {
         let k = narf_scheduler::resched_kick_stats(cpu);
         let resched_rcvd =
             narf_interrupts::dispatch::fire_count_on_cpu(narf_interrupts::VECTOR_RESCHED, cpu);
@@ -2048,10 +2027,11 @@ fn smoke_schedstat_v17_shape() -> TestResult {
             return TestResult::Fail("schedstat carries a line that is neither cpu nor domain");
         }
     }
-    if cpus != (narf_lib::smp::online_bitmap() | 1).count_ones() {
+    if cpus as usize != narf_lib::smp::online_bitmap().with(0).count() {
         return TestResult::Fail("schedstat does not list every online CPU");
     }
-    if cpumask_pb(0xfff, 12) != "fff" || cpumask_pb(0x1_0000_0001, 33) != "1,00000001" {
+    let m = narf_lib::cpumask::CpuMask::from_u64;
+    if cpumask_pb(&m(0xfff), 12) != "fff" || cpumask_pb(&m(0x1_0000_0001), 33) != "1,00000001" {
         return TestResult::Fail("cpumask spans are not in Linux's %*pb format");
     }
     let ipi = String::from_utf8(gen_narf_ipi()).unwrap_or_default();

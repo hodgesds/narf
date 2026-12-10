@@ -55,6 +55,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::Waker;
 
+use narf_lib::cpumask::{CpuMask, CPU_MASK_WORDS};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::NetIfaceSnapshot;
@@ -331,11 +332,11 @@ pub fn real_num_rx_queues(dev: &str) -> u16 {
 }
 
 /// `bitmap_parse` into a CPU mask of `nbits` bits.
-fn bitmap_parse(s: &str, nbits: u32) -> Result<u64, i32> {
+fn bitmap_parse(s: &str, nbits: u32) -> Result<CpuMask, i32> {
     let s = s.split('\n').next().unwrap_or("");
     let chunks: Vec<&str> = s.split(',').collect();
     let max_chunks = nbits.div_ceil(32) as usize;
-    let mut mask: u64 = 0;
+    let mut words = [0u64; CPU_MASK_WORDS];
     let mut used = 0usize;
     for chunk in chunks.iter().rev() {
         let digits: String = chunk.chars().filter(|c| !c.is_whitespace()).collect();
@@ -352,34 +353,24 @@ fn bitmap_parse(s: &str, nbits: u32) -> Result<u64, i32> {
             return Err(EOVERFLOW);
         }
         let v = u32::from_str_radix(&digits, 16).map_err(|_| EINVAL)?;
-        if used < 2 {
-            mask |= u64::from(v) << (32 * used);
+        if used < CPU_MASK_WORDS * 2 {
+            words[used / 2] |= u64::from(v) << (32 * (used % 2));
         } else if v != 0 {
             return Err(EOVERFLOW);
         }
         used += 1;
     }
-    if nbits < 64 && mask >> nbits != 0 {
+    let valid = CpuMask::first_n(nbits as usize);
+    if words.iter().zip(valid.words()).any(|(w, v)| w & !v != 0) {
         return Err(EOVERFLOW);
     }
-    Ok(mask)
+    Ok(CpuMask::from_words(words))
 }
 
 /// `"%*pb\n"` of a CPU mask over `nr_cpu_ids` bits: hex digits, a comma
 /// every 32 bits.
-fn bitmap_print(mask: u64) -> String {
-    let nbits = nr_cpu_ids();
-    let digits = nbits.div_ceil(4) as usize;
-    let mut out = String::new();
-    for i in (0..digits).rev() {
-        let nibble = (mask >> (i * 4)) & 0xf;
-        out.push(char::from_digit(nibble as u32, 16).unwrap_or('0'));
-        if i % 8 == 0 && i != 0 {
-            out.push(',');
-        }
-    }
-    out.push('\n');
-    out
+fn bitmap_print(mask: &CpuMask) -> String {
+    alloc::format!("{}\n", mask.hex(nr_cpu_ids() as usize))
 }
 
 /// `show_rps_map` for `queues/rx-<queue>/rps_cpus` of device `ifindex`.
@@ -388,8 +379,10 @@ pub fn show_rps_map(ifindex: u32, queue: u16) -> String {
         .lock()
         .get(&(ifindex, queue))
         .and_then(|q| q.map.as_ref())
-        .map_or(0u64, |cpus| cpus.iter().fold(0, |m, c| m | 1 << c));
-    bitmap_print(mask)
+        .map_or(CpuMask::EMPTY, |cpus| {
+            cpus.iter().map(|&c| c as usize).collect()
+        });
+    bitmap_print(&mask)
 }
 
 /// `store_rps_map` (`netdev_rx_queue_set_rps_mask`): the online CPUs of
@@ -399,15 +392,17 @@ pub fn store_rps_map(ifindex: u32, queue: u16, buf: &str) -> Result<(), i32> {
     // `rps_cpumask_housekeeping`: NARF isolates no CPUs (no `isolcpus` /
     // `nohz_full` housekeeping masks), so the mask is kept as parsed.
     let mask = bitmap_parse(buf, nr_cpu_ids())?;
-    netdev_rx_queue_set_rps_mask(ifindex, queue, mask);
+    netdev_rx_queue_set_rps_mask(ifindex, queue, &mask);
     Ok(())
 }
 
 /// `netdev_rx_queue_set_rps_mask`: the online CPUs of `mask` in order; an
 /// empty result removes the map.
-fn netdev_rx_queue_set_rps_mask(ifindex: u32, queue: u16, mask: u64) {
-    let cpus: Vec<u32> = (0..MAX_CPUS as u32)
-        .filter(|c| mask & (1 << c) != 0 && cpu_online(*c))
+fn netdev_rx_queue_set_rps_mask(ifindex: u32, queue: u16, mask: &CpuMask) {
+    let cpus: Vec<u32> = mask
+        .iter()
+        .map(|c| c as u32)
+        .filter(|&c| cpu_online(c))
         .collect();
     let map = (!cpus.is_empty()).then_some(cpus);
     let mut g = QUEUES.lock();
@@ -545,12 +540,19 @@ pub fn sock_rps_delete_flow(hash: u32) {
 // ── RX queue lifetime (`rx_queue_add_kobject` / `rx_queue_release`) ─────
 
 /// `net->core.rps_default_mask` per namespace (`None` = never written).
-static DEFAULT_MASK: IrqSafeSpinLock<BTreeMap<u64, u64>> = IrqSafeSpinLock::new(BTreeMap::new());
+static DEFAULT_MASK: IrqSafeSpinLock<BTreeMap<u64, CpuMask>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// `/proc/sys/net/core/rps_default_mask` read (`dump_cpumask` of the mask,
 /// or `cpu_none_mask` before one was written).
 pub fn show_rps_default_mask(net_ns_id: u64) -> String {
-    bitmap_print(DEFAULT_MASK.lock().get(&net_ns_id).copied().unwrap_or(0))
+    bitmap_print(
+        &DEFAULT_MASK
+            .lock()
+            .get(&net_ns_id)
+            .copied()
+            .unwrap_or_default(),
+    )
 }
 
 /// `rps_default_mask_sysctl` write: `cpumask_parse` (`EINVAL` / `EOVERFLOW`
@@ -567,9 +569,13 @@ pub fn store_rps_default_mask(net_ns_id: u64, buf: &str) -> Result<(), i32> {
 /// mask is not empty. `rx_queue_add_kobject` calls it for every
 /// `queues/rx-<n>` it creates (registration, a channel increase).
 pub fn rx_queue_default_mask(net_ns_id: u64, ifindex: u32, queue: u16) {
-    let mask = DEFAULT_MASK.lock().get(&net_ns_id).copied().unwrap_or(0);
-    if mask != 0 {
-        netdev_rx_queue_set_rps_mask(ifindex, queue, mask);
+    let mask = DEFAULT_MASK
+        .lock()
+        .get(&net_ns_id)
+        .copied()
+        .unwrap_or_default();
+    if !mask.is_empty() {
+        netdev_rx_queue_set_rps_mask(ifindex, queue, &mask);
     }
 }
 
@@ -1009,10 +1015,10 @@ fn skb_flow_limit(hash: u32, qlen: usize, max_backlog: usize) -> bool {
 
 /// `/proc/sys/net/core/flow_limit_cpu_bitmap` read: the CPUs with a table.
 pub fn show_flow_limit_cpu_bitmap() -> String {
-    let mask = (0..MAX_CPUS)
+    let mask: CpuMask = (0..MAX_CPUS)
         .filter(|c| BACKLOGS[*c].flow_limit.lock().is_some())
-        .fold(0u64, |m, c| m | 1 << c);
-    bitmap_print(mask)
+        .collect();
+    bitmap_print(&mask)
 }
 
 /// `flow_limit_cpu_sysctl` write: `cpumask_parse`, then every possible CPU
@@ -1022,7 +1028,7 @@ pub fn store_flow_limit_cpu_bitmap(buf: &str) -> Result<(), i32> {
     let mask = bitmap_parse(buf, nr_cpu_ids())?;
     let len = FLOW_LIMIT_TABLE_LEN.load(Ordering::Relaxed);
     for (cpu, b) in BACKLOGS.iter().enumerate() {
-        let want = cpu < 64 && mask & (1 << cpu) != 0;
+        let want = mask.contains(cpu);
         let mut g = b.flow_limit.lock();
         match (g.is_some(), want) {
             (true, false) => *g = None,

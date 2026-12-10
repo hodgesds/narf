@@ -495,7 +495,7 @@ pub fn run_offloaded_reclaim_for(worker: usize) -> usize {
 /// Lock-free watchdog snapshot of active CPUs that have not crossed a QSBR
 /// quiescent boundary within `threshold_ns`.
 #[inline]
-pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> u64 {
+pub fn stalled_cpu_mask(now_ns: u64, threshold_ns: u64) -> narf_lib::cpumask::CpuMask {
     qsbr::stalled_cpu_mask(now_ns, threshold_ns)
 }
 
@@ -601,7 +601,7 @@ pub fn sync_expedited_until(deadline_ns: u64) -> bool {
     qsbr::sync_expedited_until(deadline_ns)
 }
 
-pub use qsbr::{expedited_gp_count, set_expedite_kick, take_expedite_request};
+pub use qsbr::{expedited_gp_count, set_expedite_kick, take_expedite_request, ExpediteKick};
 
 /// Grace periods that waited past [`qsbr::STALL_WARN_NS`] on `cpu` —
 /// spec §3.3's `stuck_quiescent_cpu`.

@@ -166,11 +166,13 @@ pub unsafe fn start_aps() -> u32 {
         }
         compiler_fence(Ordering::SeqCst);
 
-        // Target affinity: QEMU virt assigns Aff0 = logical_id (no
-        // multi-cluster / multi-thread topology). Real platforms
-        // need a DTB-derived MPIDR-affinity table; we default-derive
-        // here.
-        let target_aff = logical as u64;
+        // Target: the MPIDR discovery recorded for this logical id from
+        // the devicetree `/cpus` `reg` (QEMU virt with GICv3 numbers CPU n
+        // as Aff1 = n / 16, Aff0 = n % 16, so CPU 16 is 0x100). Without
+        // one, the logical id itself, as before: right for Aff0-only
+        // layouts of up to 16 CPUs.
+        let target_aff = narf_arch::aarch64::cpu::mpidr_aff_of(logical)
+            .map_or(u64::from(logical), narf_arch::aarch64::cpu::mpidr_of_aff);
 
         // Entry address: physical pointer to _ap_start (which lives
         // in .text, identity-mapped at low PA).

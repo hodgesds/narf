@@ -101,12 +101,13 @@
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
+use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
+
 use crate::affinity::CpuId;
 
-/// The number of CPUs a topology mask can name: one bit per CPU in a `u64`.
-/// Masks never set bits at or above this bound.
+/// The number of CPUs a topology mask can name (`narf_lib`'s `MAX_CPUS`).
+/// Masks never hold CPUs at or above this bound.
 pub const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
-const _: () = assert!(MAX_CPUS <= u64::BITS as usize);
 const UNKNOWN: u64 = u64::MAX;
 
 /// Failed balance passes before a running task is moved to spread a core
@@ -114,15 +115,6 @@ const UNKNOWN: u64 = u64::MAX;
 /// `sd->nr_balance_failed > sd->cache_nice_tries + 2`, with the
 /// multi-core level's `cache_nice_tries` of 1.
 pub const ACTIVE_BALANCE_TRIES: u32 = 3;
-
-#[inline]
-const fn bit(cpu: usize) -> u64 {
-    if cpu < u64::BITS as usize {
-        1u64 << cpu
-    } else {
-        0
-    }
-}
 
 /// Linux `struct sched_domain_shared`: state the CPUs of one LLC share. One
 /// cache line per LLC, so a wake in one LLC does not bounce another's.
@@ -209,13 +201,17 @@ pub struct ActivePush {
 pub struct SchedTopology {
     core_id: [AtomicU64; MAX_CPUS],
     llc_id: [AtomicU64; MAX_CPUS],
-    /// Linux `cpu_smt_mask(cpu)`. Zero until the CPU registers; read through
-    /// [`Self::smt_mask`], which always includes the CPU itself.
-    smt: [AtomicU64; MAX_CPUS],
-    /// Linux `sched_domain_span(sd_llc)`. Zero when the LLC is unknown.
-    llc: [AtomicU64; MAX_CPUS],
-    /// The CPUs of this CPU's NUMA node. Zero when the node is unknown.
-    node: [AtomicU64; MAX_CPUS],
+    /// Linux `cpu_smt_mask(cpu)`. Empty until the CPU registers; read
+    /// through [`Self::smt_mask`], which always includes the CPU itself.
+    smt: [AtomicCpuMask; MAX_CPUS],
+    /// Linux `sched_domain_span(sd_llc)`. Empty when the LLC is unknown.
+    llc: [AtomicCpuMask; MAX_CPUS],
+    /// The CPUs of this CPU's NUMA node. Empty when the node is unknown.
+    node: [AtomicCpuMask; MAX_CPUS],
+    /// Every CPU that ever called [`Self::register`]: with the firmware's
+    /// CPU count, bounds the scans that would otherwise walk all
+    /// `MAX_CPUS` ids.
+    registered: AtomicCpuMask,
     /// Linux `sched_core_priority`.
     priority: [AtomicI32; MAX_CPUS],
     /// Indexed by the lowest CPU of the LLC.
@@ -261,7 +257,7 @@ pub(crate) fn register_current_cpu(llc: Option<u64>) {
 /// bits; the masks only ever gain bits.
 fn link(
     ids: &[AtomicU64; MAX_CPUS],
-    masks: &[AtomicU64; MAX_CPUS],
+    masks: &[AtomicCpuMask; MAX_CPUS],
     cpu: usize,
     id: Option<u64>,
 ) -> bool {
@@ -269,12 +265,12 @@ fn link(
         return false;
     };
     ids[cpu].store(id, Ordering::SeqCst);
-    masks[cpu].fetch_or(bit(cpu), Ordering::SeqCst);
+    masks[cpu].set(cpu, Ordering::SeqCst);
     let mut linked = false;
     for (other, other_id) in ids.iter().enumerate() {
         if other != cpu && other_id.load(Ordering::SeqCst) == id {
-            masks[other].fetch_or(bit(cpu), Ordering::SeqCst);
-            masks[cpu].fetch_or(bit(other), Ordering::SeqCst);
+            masks[other].set(cpu, Ordering::SeqCst);
+            masks[cpu].set(other, Ordering::SeqCst);
             linked = true;
         }
     }
@@ -298,9 +294,10 @@ impl SchedTopology {
         Self {
             core_id: [const { AtomicU64::new(UNKNOWN) }; MAX_CPUS],
             llc_id: [const { AtomicU64::new(UNKNOWN) }; MAX_CPUS],
-            smt: [const { AtomicU64::new(0) }; MAX_CPUS],
-            llc: [const { AtomicU64::new(0) }; MAX_CPUS],
-            node: [const { AtomicU64::new(0) }; MAX_CPUS],
+            smt: [const { AtomicCpuMask::new() }; MAX_CPUS],
+            llc: [const { AtomicCpuMask::new() }; MAX_CPUS],
+            node: [const { AtomicCpuMask::new() }; MAX_CPUS],
+            registered: AtomicCpuMask::new(),
             priority: [const { AtomicI32::new(0) }; MAX_CPUS],
             shared: [const {
                 LlcShared {
@@ -313,6 +310,35 @@ impl SchedTopology {
         }
     }
 
+    /// [`Self::new`] on the heap, never materialised on the stack: with
+    /// `MAX_CPUS` = 1024 a topology is ~470 KiB, more than a kernel stack
+    /// and a sizeable share of a host test thread's. For tests and models
+    /// that need a topology of their own outside a `static`.
+    pub fn new_boxed() -> alloc::boxed::Box<Self> {
+        let layout = core::alloc::Layout::new::<Self>();
+        // SAFETY: `layout` is `Self`'s, which is not zero-sized. Every field
+        // is an atomic integer or bool, or an array or struct of them, for
+        // which all-zero bytes are a valid value, so the zeroed allocation
+        // is an initialised `Self`; `Box::from_raw` takes ownership of the
+        // global-allocator block with that same layout.
+        let mut topology = unsafe {
+            let ptr = alloc::alloc::alloc_zeroed(layout).cast::<Self>();
+            if ptr.is_null() {
+                alloc::alloc::handle_alloc_error(layout);
+            }
+            alloc::boxed::Box::from_raw(ptr)
+        };
+        // The one non-zero initial value: identities start unknown.
+        for id in topology
+            .core_id
+            .iter_mut()
+            .chain(topology.llc_id.iter_mut())
+        {
+            *id.get_mut() = UNKNOWN;
+        }
+        topology
+    }
+
     /// Publish `cpu`'s core and LLC identities. An identity of `None` leaves
     /// the CPU the only thread of its core, or its LLC unknown.
     ///
@@ -323,6 +349,7 @@ impl SchedTopology {
         if cpu >= MAX_CPUS {
             return;
         }
+        self.registered.set(cpu, Ordering::Release);
         if link(&self.core_id, &self.smt, cpu, core) {
             self.smt_present.store(true, Ordering::Release);
         }
@@ -333,69 +360,91 @@ impl SchedTopology {
     ///
     /// Bring-up and test entry point, as [`Self::register`]: the core
     /// rebuilds the live spans when a CPU starts; policies read them.
+    ///
+    /// One pass groups the CPUs by node, a second stores each CPU's group:
+    /// O(`MAX_CPUS` × nodes), not the O(`MAX_CPUS`²) of comparing every pair,
+    /// which at 1024 CPUs would cost a million comparisons per CPU start.
     pub fn set_nodes(&self, node_of: impl Fn(usize) -> Option<u32>) {
-        let mut nodes = [None; MAX_CPUS];
-        for (cpu, node) in nodes.iter_mut().enumerate() {
-            *node = node_of(cpu);
+        let mut spans: alloc::vec::Vec<(u32, CpuMask)> = alloc::vec::Vec::new();
+        for cpu in 0..self.node.len() {
+            let Some(node) = node_of(cpu) else {
+                continue;
+            };
+            match spans.iter_mut().find(|(n, _)| *n == node) {
+                Some((_, span)) => span.set(cpu),
+                None => spans.push((node, CpuMask::single(cpu))),
+            }
         }
         for (cpu, mask) in self.node.iter().enumerate() {
-            let mut span = 0u64;
-            if nodes[cpu].is_some() {
-                for (other, node) in nodes.iter().enumerate() {
-                    if *node == nodes[cpu] {
-                        span |= bit(other);
-                    }
-                }
-            }
-            mask.store(span, Ordering::Release);
+            let span = node_of(cpu)
+                .and_then(|node| spans.iter().find(|(n, _)| *n == node))
+                .map_or(CpuMask::EMPTY, |(_, span)| *span);
+            mask.store(&span, Ordering::Release);
         }
     }
 
-    /// Linux `cpu_smt_mask(cpu)`; always contains `cpu`.
+    /// Linux `cpu_smt_mask(cpu)`; always contains `cpu` (when `cpu` is in
+    /// range; empty otherwise).
     #[inline]
-    pub fn smt_mask(&self, cpu: usize) -> u64 {
+    pub fn smt_mask(&self, cpu: usize) -> CpuMask {
         self.smt
             .get(cpu)
-            .map_or(0, |mask| mask.load(Ordering::Relaxed))
-            | bit(cpu)
+            .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
+            .with(cpu)
     }
 
-    /// The CPUs sharing `cpu`'s last-level cache; zero when it is unknown.
+    /// The CPUs sharing `cpu`'s last-level cache; empty when it is unknown.
     #[inline]
-    pub fn llc_span(&self, cpu: usize) -> u64 {
+    pub fn llc_span(&self, cpu: usize) -> CpuMask {
         self.llc
             .get(cpu)
-            .map_or(0, |mask| mask.load(Ordering::Relaxed))
+            .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
     }
 
-    /// The CPUs of `cpu`'s NUMA node; zero when it is unknown.
+    /// The CPUs of `cpu`'s NUMA node; empty when it is unknown.
     #[inline]
-    pub fn node_span(&self, cpu: usize) -> u64 {
+    pub fn node_span(&self, cpu: usize) -> CpuMask {
         self.node
             .get(cpu)
-            .map_or(0, |mask| mask.load(Ordering::Relaxed))
+            .map_or(CpuMask::EMPTY, |mask| mask.load(Ordering::Relaxed))
     }
 
     /// The CPUs one multi-core balance pass spreads over (Linux: the span of
     /// the MC domain): the LLC, else the node, else every CPU.
     #[inline]
-    pub fn balance_span(&self, cpu: usize) -> u64 {
-        match (self.llc_span(cpu), self.node_span(cpu)) {
-            (0, 0) => u64::MAX,
-            (0, node) => node,
-            (llc, _) => llc,
+    pub fn balance_span(&self, cpu: usize) -> CpuMask {
+        let llc = self.llc_span(cpu);
+        if !llc.is_empty() {
+            return llc;
         }
+        let node = self.node_span(cpu);
+        if !node.is_empty() {
+            return node;
+        }
+        CpuMask::FULL
     }
 
     /// The CPUs priorities are compared across. Linux puts `SD_ASYM_PACKING`
     /// on the levels up to the package; the scheduler knows the node, which
     /// is the package on the parts that report a ranking.
     #[inline]
-    pub fn asym_span(&self, cpu: usize) -> u64 {
-        match self.node_span(cpu) {
-            0 => u64::MAX,
-            node => node,
+    pub fn asym_span(&self, cpu: usize) -> CpuMask {
+        let node = self.node_span(cpu);
+        if node.is_empty() {
+            CpuMask::FULL
+        } else {
+            node
         }
+    }
+
+    /// The CPU ids worth scanning when no span narrows a search: every CPU
+    /// that registered, plus every id below `cpu_id_bound` (Linux
+    /// `nr_cpu_ids`: each id the firmware reported or that was ever marked
+    /// online). Walking the complement of a span over all `MAX_CPUS` ids
+    /// instead would cost a closure call per absent CPU on a wake.
+    #[inline]
+    fn present_ids(&self) -> CpuMask {
+        self.registered.load(Ordering::Relaxed) | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
     }
 
     /// Linux `sched_smt_active()`.
@@ -408,8 +457,7 @@ impl SchedTopology {
 
     #[inline]
     fn llc_shared(&self, cpu: usize) -> Option<&LlcShared> {
-        let span = self.llc_span(cpu);
-        self.shared.get(span.trailing_zeros() as usize)
+        self.shared.get(self.llc_span(cpu).first()?)
     }
 
     /// Linux `test_idle_cores(cpu)`.
@@ -438,15 +486,7 @@ impl SchedTopology {
     /// `cpu` itself, is idle.
     #[inline]
     pub fn is_core_idle(&self, cpu: usize, sibling_idle: &dyn Fn(usize) -> bool) -> bool {
-        let mut siblings = self.smt_mask(cpu) & !bit(cpu);
-        while siblings != 0 {
-            let sibling = siblings.trailing_zeros() as usize;
-            siblings &= siblings - 1;
-            if !sibling_idle(sibling) {
-                return false;
-            }
-        }
-        true
+        self.smt_mask(cpu).without(cpu).iter().all(sibling_idle)
     }
 
     /// Linux `__update_idle_core(rq)`: `cpu` is going idle. If every sibling
@@ -464,16 +504,11 @@ impl SchedTopology {
     // ── Wake placement ───────────────────────────────────────────────────
 
     /// Linux `select_idle_smt`: an idle thread of `target`'s own core.
-    fn select_idle_smt(&self, target: usize, span: u64, scan: &Scan<'_>) -> Option<usize> {
-        let mut siblings = self.smt_mask(target) & span & !bit(target);
-        while siblings != 0 {
-            let cpu = siblings.trailing_zeros() as usize;
-            siblings &= siblings - 1;
-            if (scan.usable)(cpu) && (scan.idle)(cpu) {
-                return Some(cpu);
-            }
-        }
-        None
+    fn select_idle_smt(&self, target: usize, span: &CpuMask, scan: &Scan<'_>) -> Option<usize> {
+        (self.smt_mask(target) & span)
+            .without(target)
+            .iter()
+            .find(|&cpu| (scan.usable)(cpu) && (scan.idle)(cpu))
     }
 
     /// Linux `select_idle_core`: whether every thread of `core`'s core is
@@ -482,16 +517,13 @@ impl SchedTopology {
     fn select_idle_core(
         &self,
         core: usize,
-        cpus: &mut u64,
+        cpus: &mut CpuMask,
         idle_cpu: &mut Option<usize>,
         scan: &Scan<'_>,
     ) -> bool {
         let smt = self.smt_mask(core);
         let mut idle = true;
-        let mut siblings = smt;
-        while siblings != 0 {
-            let cpu = siblings.trailing_zeros() as usize;
-            siblings &= siblings - 1;
+        for cpu in smt.iter() {
             if !(scan.sibling_idle)(cpu) {
                 idle = false;
                 if idle_cpu.is_none() {
@@ -499,15 +531,14 @@ impl SchedTopology {
                 }
                 break;
             }
-            if idle_cpu.is_none() && *cpus & bit(cpu) != 0 && (scan.usable)(cpu) && (scan.idle)(cpu)
-            {
+            if idle_cpu.is_none() && cpus.contains(cpu) && (scan.usable)(cpu) && (scan.idle)(cpu) {
                 *idle_cpu = Some(cpu);
             }
         }
         if idle {
             return true;
         }
-        *cpus &= !smt;
+        *cpus = cpus.and_not(&smt);
         false
     }
 
@@ -518,20 +549,16 @@ impl SchedTopology {
     /// returned.
     fn select_idle_cpu(
         &self,
-        span: u64,
+        span: &CpuMask,
         has_idle_core: bool,
         target: usize,
         scan: &Scan<'_>,
     ) -> Found {
-        let mut cpus = span & !bit(target);
+        let mut cpus = span.without(target);
         let mut found = Found::default();
-        let first = (target + 1) % u64::BITS as usize;
-        let mut pending = cpus.rotate_right(first as u32);
-        while pending != 0 {
-            let cpu = (pending.trailing_zeros() as usize + first) % u64::BITS as usize;
-            pending &= pending - 1;
+        for cpu in cpus.iter_wrap(target + 1) {
             // A core already judged took its threads out of `cpus`.
-            if cpu >= MAX_CPUS || cpus & bit(cpu) == 0 || !(scan.usable)(cpu) {
+            if !cpus.contains(cpu) || !(scan.usable)(cpu) {
                 continue;
             }
             if has_idle_core {
@@ -580,10 +607,10 @@ impl SchedTopology {
         }
         let llc = self.llc_span(prev);
         let node = self.node_span(prev);
-        let same_node = |cpu: usize| node == 0 || node & bit(cpu) != 0;
+        let same_node = |cpu: usize| node.is_empty() || node.contains(cpu);
         let shares_cache = |cpu: usize| {
-            if llc != 0 && self.llc_span(cpu) != 0 {
-                llc & bit(cpu) != 0
+            if !llc.is_empty() && !self.llc_span(cpu).is_empty() {
+                llc.contains(cpu)
             } else {
                 same_node(cpu)
             }
@@ -606,17 +633,17 @@ impl SchedTopology {
             sibling_idle: &sibling_idle,
         };
         let smt = self.smt_active();
-        if llc != 0 {
+        if !llc.is_empty() {
             let mut has_idle_core = false;
             if smt {
                 has_idle_core = self.test_idle_cores(prev);
                 if !has_idle_core {
-                    if let Some(cpu) = self.select_idle_smt(prev, llc, &scan) {
+                    if let Some(cpu) = self.select_idle_smt(prev, &llc, &scan) {
                         return Some(CpuId(cpu as u32));
                     }
                 }
             }
-            let found = self.select_idle_cpu(llc, has_idle_core, prev, &scan);
+            let found = self.select_idle_cpu(&llc, has_idle_core, prev, &scan);
             if has_idle_core && found.core.is_none() {
                 self.set_idle_cores(prev, false);
             }
@@ -625,14 +652,14 @@ impl SchedTopology {
             }
         }
         let mut seen = llc;
-        if node != 0 {
-            let found = self.select_idle_cpu(node & !seen, smt, prev, &scan);
+        if !node.is_empty() {
+            let found = self.select_idle_cpu(&node.and_not(&seen), smt, prev, &scan);
             if let Some(cpu) = found.pick() {
                 return Some(CpuId(cpu as u32));
             }
             seen |= node;
         }
-        self.select_idle_cpu(!seen, smt, prev, &scan)
+        self.select_idle_cpu(&self.present_ids().and_not(&seen), smt, prev, &scan)
             .pick()
             .map(|cpu| CpuId(cpu as u32))
     }
@@ -711,7 +738,7 @@ impl SchedTopology {
     pub fn idle_pull_target(
         &self,
         victim: usize,
-        candidates: u64,
+        candidates: CpuMask,
         ready: &dyn Fn(usize) -> bool,
         view: &CpuView<'_>,
     ) -> Option<usize> {
@@ -722,18 +749,11 @@ impl SchedTopology {
         let mut preferred: Option<usize> = None;
         let mut idle_core: Option<usize> = None;
         let mut idle_smt: Option<usize> = None;
-        let first = (victim + 1) % u64::BITS as usize;
-        let mut pending = (candidates & !bit(victim)).rotate_right(first as u32);
-        while pending != 0 {
-            let cpu = (pending.trailing_zeros() as usize + first) % u64::BITS as usize;
-            pending &= pending - 1;
-            if cpu >= MAX_CPUS {
-                continue;
-            }
+        for cpu in candidates.without(victim).iter_wrap(victim + 1) {
             // With an idle core in hand, only a more preferred one matters:
             // one priority load rules the rest out before their state is read.
             let outranks =
-                span & bit(cpu) != 0 && preferred.is_none_or(|best| self.asym_prefer(cpu, best));
+                span.contains(cpu) && preferred.is_none_or(|best| self.asym_prefer(cpu, best));
             if (idle_core.is_some() && !outranks) || !ready(cpu) {
                 continue;
             }
@@ -776,7 +796,7 @@ impl SchedTopology {
     pub fn active_balance_target(
         &self,
         src: usize,
-        candidates: u64,
+        candidates: CpuMask,
         view: &CpuView<'_>,
     ) -> Option<ActivePush> {
         if src >= MAX_CPUS {
@@ -788,15 +808,12 @@ impl SchedTopology {
             return None;
         }
         let sibling_idle = |cpu: usize| view.sibling_idle(cpu);
-        let candidates = candidates & !bit(src);
+        let candidates = candidates.without(src);
         // The source core as a balance pass counts it.
         let mut busy = 0u32;
         let mut running = 0u32;
         let mut core_prio = self.core_prio(src);
-        let mut siblings = self.smt_mask(src);
-        while siblings != 0 {
-            let cpu = siblings.trailing_zeros() as usize;
-            siblings &= siblings - 1;
+        for cpu in self.smt_mask(src).iter() {
             if cpu != src && !(view.present)(cpu) {
                 continue;
             }
@@ -813,10 +830,7 @@ impl SchedTopology {
         };
         if asym && busy == 1 {
             let mut best: Option<usize> = None;
-            let mut pending = candidates & self.asym_span(src);
-            while pending != 0 {
-                let cpu = pending.trailing_zeros() as usize;
-                pending &= pending - 1;
+            for cpu in (candidates & self.asym_span(src)).iter() {
                 if self.core_prio(cpu) > core_prio
                     && best.is_none_or(|best| self.asym_prefer(cpu, best))
                     && idle_core(cpu)
@@ -833,11 +847,7 @@ impl SchedTopology {
         }
         if smt && running > 1 {
             let mut best: Option<usize> = None;
-            let first = (src + 1) % u64::BITS as usize;
-            let mut pending = (candidates & self.balance_span(src)).rotate_right(first as u32);
-            while pending != 0 {
-                let cpu = (pending.trailing_zeros() as usize + first) % u64::BITS as usize;
-                pending &= pending - 1;
+            for cpu in (candidates & self.balance_span(src)).iter_wrap(src + 1) {
                 if best.is_some_and(|best| !self.asym_prefer(cpu, best)) || !idle_core(cpu) {
                     continue;
                 }
@@ -876,8 +886,9 @@ impl SchedTopology {
             id.store(UNKNOWN, Ordering::SeqCst);
         }
         for mask in self.smt.iter().chain(&self.llc).chain(&self.node) {
-            mask.store(0, Ordering::SeqCst);
+            mask.store(&CpuMask::EMPTY, Ordering::SeqCst);
         }
+        self.registered.store(&CpuMask::EMPTY, Ordering::SeqCst);
         for priority in &self.priority {
             priority.store(0, Ordering::SeqCst);
         }
@@ -917,6 +928,7 @@ mod tests {
     use super::{ActivePush, CpuView, SchedTopology};
     use crate::affinity::CpuId;
     use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::cpumask::CpuMask;
 
     /// A Ryzen 5 7600X as Linux numbers it: six cores, twelve threads,
     /// siblings (0,1), (2,3), … (10,11), one LLC, one node.
@@ -956,7 +968,7 @@ mod tests {
         let present = |cpu: usize| ONLINE & (1 << cpu) != 0;
         topology.active_balance_target(
             src,
-            allowed & ONLINE,
+            CpuMask::from_u64(allowed & ONLINE),
             &CpuView {
                 idle: &idle,
                 running: &running,
@@ -971,7 +983,7 @@ mod tests {
         let present = |cpu: usize| ONLINE & (1 << cpu) != 0;
         topology.idle_pull_target(
             victim,
-            allowed & ONLINE,
+            CpuMask::from_u64(allowed & ONLINE),
             &idle,
             &CpuView {
                 idle: &idle,
@@ -1304,16 +1316,20 @@ mod tests {
         TOPOLOGY.set_itmt_support();
 
         // ── Topology: spans ──
-        if TOPOLOGY.smt_mask(0) != 0b11 {
+        if TOPOLOGY.smt_mask(0) != CpuMask::from_u64(0b11) {
             return TestResult::Fail("smt_mask(0) is not its SMT pair");
         }
-        if TOPOLOGY.llc_span(0) != 0b1111 || TOPOLOGY.llc_span(4) != 0b1111_0000 {
+        if TOPOLOGY.llc_span(0) != CpuMask::from_u64(0b1111)
+            || TOPOLOGY.llc_span(4) != CpuMask::from_u64(0b1111_0000)
+        {
             return TestResult::Fail("llc_span does not name the LLC's CPUs");
         }
-        if TOPOLOGY.node_span(0) != 0xff || TOPOLOGY.balance_span(0) != 0b1111 {
+        if TOPOLOGY.node_span(0) != CpuMask::from_u64(0xff)
+            || TOPOLOGY.balance_span(0) != CpuMask::from_u64(0b1111)
+        {
             return TestResult::Fail("node/balance spans are wrong for a two-LLC node");
         }
-        if !TOPOLOGY.smt_active() || TOPOLOGY.smt_mask(MAX_CPUS) != 0 {
+        if !TOPOLOGY.smt_active() || !TOPOLOGY.smt_mask(MAX_CPUS).is_empty() {
             return TestResult::Fail("smt_active or the MAX_CPUS boundary is wrong");
         }
 
@@ -1375,7 +1391,7 @@ mod tests {
             running: &running,
             present: &present,
         };
-        match TOPOLOGY.idle_pull_target(0, 0b1111_0000, &idle, &view) {
+        match TOPOLOGY.idle_pull_target(0, CpuMask::from_u64(0b1111_0000), &idle, &view) {
             Some(6) => {}
             _ => return TestResult::Fail("pull did not pick the most preferred idle core"),
         }
@@ -1391,7 +1407,7 @@ mod tests {
             running: &running,
             present: &present,
         };
-        match TOPOLOGY.active_balance_target(0, 0xff, &view) {
+        match TOPOLOGY.active_balance_target(0, CpuMask::from_u64(0xff), &view) {
             Some(ActivePush {
                 dst: 2,
                 immediate: true,

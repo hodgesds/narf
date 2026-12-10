@@ -133,24 +133,32 @@ impl narf_time::clockevent::ClockEvent for HpetClockEvent {
         // both delivery paths.
         crate::install_handler(vector, hpet_tick_isr);
 
-        if let Some(n) = chosen_msi {
-            // MSI delivery (modern Linux path). Construct a
-            // physical-mode fixed-delivery MSI message targeting
-            // the BSP. FED-format address: 0xFEE0_0000 |
-            // (apic_id << 12). Vector in low byte of data; high
-            // bits 0 (fixed delivery, edge-triggered, physical).
-            //
-            // BSP APIC ID from the MADT-derived CPU map (logical CPU
-            // 0 is the boot CPU; MADT entry 0 need not be). Most x86
-            // BSPs have APIC ID 0 but it's not guaranteed; Linux
-            // also reads boot_cpu_data.apicid rather than
-            // hardcoding 0.
-            let bsp_apic = match narf_acpi::apic_id_of_cpu(0) {
-                Some(id) if id <= 0xFF => id,
-                _ => 0, // fallback if MADT didn't enumerate
+        // MSI delivery (modern Linux path): a physical-mode, fixed-delivery,
+        // edge message to the BSP. Without remapping it is the
+        // compatibility format, 0xFEE0_0000 | (apic_id << 12) with the
+        // vector as data; with remapping it selects the comparator's
+        // remapping entry, and an HPET no unit covers takes the GSI path
+        // (Linux `hpet_msi_init` only creates the MSI domain when
+        // remapping has the HPET).
+        //
+        // BSP APIC ID from the MADT-derived CPU map (logical CPU 0 is the
+        // boot CPU; MADT entry 0 need not be). Most x86 BSPs have APIC ID
+        // 0 but it's not guaranteed; Linux also reads
+        // boot_cpu_data.apicid rather than hardcoding 0.
+        let message = |n: u8| -> Option<(u32, u32)> {
+            use crate::x86_64::remap;
+            let bsp_apic = narf_acpi::apic_id_of_cpu(0).unwrap_or(0);
+            let (addr, data) = if remap::enabled() {
+                remap::compose_msi(remap::IrSource::Hpet(0), u32::from(n), 1, bsp_apic, vector)
+                    .ok()?
+            } else {
+                // Fallback to APIC ID 0 when the BSP's does not fit.
+                remap::compat_msi(if bsp_apic <= 0xFF { bsp_apic } else { 0 }, vector).ok()?
             };
-            let msi_addr = 0xFEE0_0000u32 | ((bsp_apic & 0xFF) << 12);
-            let msi_data = vector as u32; // fixed, edge, vector
+            Some((addr as u32, data))
+        };
+        if let Some((n, (msi_addr, msi_data))) = chosen_msi.and_then(|n| message(n).map(|m| (n, m)))
+        {
             HPET_COMPARATOR.store(n, Ordering::Release);
             HPET_TICK_VECTOR.store(vector, Ordering::Release);
             // SAFETY: vector + handler installed; HPET MMIO live

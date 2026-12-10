@@ -4669,14 +4669,17 @@ mod init_spec_tests {
     /// a filesystem transaction it has joined waits with it.
     fn smoke_init_task_is_not_boot_pinned() -> TestResult {
         let online = narf_lib::smp::online_bitmap();
-        if online.count_ones() < 2 {
+        if online.count() < 2 {
             return TestResult::Skip("needs a second online CPU");
         }
         let was = narf_scheduler::__test_set_user_task_smp(true);
         let spec = super::init_task_spec();
         narf_scheduler::__test_set_user_task_smp(was);
-        let boot = 1u64 << narf_scheduler::affinity::CpuId::BOOT.0;
-        if spec.affinity.allowed.bits() & online & !boot == 0 {
+        let boot = narf_scheduler::affinity::CpuId::BOOT.0 as usize;
+        if (spec.affinity.allowed.mask() & online)
+            .without(boot)
+            .is_empty()
+        {
             return TestResult::Fail("PID 1 may run only on the boot CPU");
         }
         TestResult::Pass
