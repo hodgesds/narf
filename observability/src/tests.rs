@@ -1112,7 +1112,7 @@ kernel_test_in!(
 /// zero threshold disables both detectors (`watchdog_thresh=0`).
 fn smoke_obs_watchdog_gap_and_disable() -> TestResult {
     use crate::watchdog::LockupWatch;
-    let w: LockupWatch<2> = LockupWatch::new();
+    let w = LockupWatch::new(2);
     if !w.begin_round(WD_SEC, WD_THRESH) {
         return TestResult::Fail("the first round must run");
     }
@@ -1126,7 +1126,7 @@ fn smoke_obs_watchdog_gap_and_disable() -> TestResult {
     {
         return TestResult::Fail("reported a CPU across a checker gap");
     }
-    let off: LockupWatch<1> = LockupWatch::new();
+    let off = LockupWatch::new(1);
     for t in 1..=100u64 {
         let _ = off.begin_round(t * WD_SEC, 0);
         if off
@@ -1148,7 +1148,7 @@ kernel_test_in!("observability/watchdog", smoke_obs_watchdog_gap_and_disable);
 fn smoke_obs_watchdog_runnable_task_reported_once_per_stall() -> TestResult {
     use crate::watchdog::{RunnableSample, RunnableWatch, RUNNABLE_THRESH_SECS};
     let thresh = RUNNABLE_THRESH_SECS * WD_SEC;
-    let w: RunnableWatch<2> = RunnableWatch::new();
+    let w = RunnableWatch::new(2);
     let stuck = Some(RunnableSample {
         task: 42,
         since: WD_SEC,
@@ -1193,7 +1193,7 @@ fn smoke_obs_watchdog_runnable_task_reported_once_per_stall() -> TestResult {
     if w.observe(0, again, 113 * WD_SEC, thresh) != Some(10 * WD_SEC) {
         return TestResult::Fail("a second stall of the same task was not reported");
     }
-    let off: RunnableWatch<1> = RunnableWatch::new();
+    let off = RunnableWatch::new(1);
     for t in 1..=100u64 {
         if off.observe(0, stuck, t * WD_SEC, 0).is_some() {
             return TestResult::Fail("workqueue.watchdog_thresh=0 must disable the report");
@@ -1247,7 +1247,7 @@ kernel_test_in!(
 /// ordinary rate never reports.
 fn smoke_obs_watchdog_irq_storm_reported_once() -> TestResult {
     use crate::watchdog::{IrqStormWatch, IRQ_STORM_RATE, IRQ_STORM_WINDOWS};
-    let w: IrqStormWatch<2> = IrqStormWatch::new();
+    let w = IrqStormWatch::new(2);
     let storm = Some((65u8, IRQ_STORM_RATE * 3));
     let mut reports = alloc::vec::Vec::new();
     for window in 1..=20u64 {

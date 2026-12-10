@@ -46,6 +46,7 @@
 //! while it lasts (`update_report_ts`), a hard lockup once per episode
 //! (`watchdog_hardlockup_warned`).
 
+use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// `watchdog_thresh` default, seconds (`kernel/watchdog.c`).
@@ -199,18 +200,21 @@ impl Default for CpuWatch {
     }
 }
 
-/// The detector for every CPU plus the checker's own cadence.
+/// The detector for every CPU plus the checker's own cadence. Sized when
+/// built, for the CPUs the system can have (`cpu_id_bound`): the state is
+/// a few words per CPU, but a static sized for `MAX_CPUS` would carry
+/// every CPU the build allows.
 #[derive(Debug)]
-pub struct LockupWatch<const CPUS: usize> {
-    cpus: [CpuWatch; CPUS],
+pub struct LockupWatch {
+    cpus: Box<[CpuWatch]>,
     last_check_ns: AtomicU64,
 }
 
-impl<const CPUS: usize> LockupWatch<CPUS> {
-    /// Fresh, unsampled state.
-    pub const fn new() -> Self {
+impl LockupWatch {
+    /// Fresh, unsampled state for CPUs `0..cpus`.
+    pub fn new(cpus: usize) -> Self {
         Self {
-            cpus: [const { CpuWatch::new() }; CPUS],
+            cpus: (0..cpus).map(|_| CpuWatch::new()).collect(),
             last_check_ns: AtomicU64::new(0),
         }
     }
@@ -233,7 +237,8 @@ impl<const CPUS: usize> LockupWatch<CPUS> {
         true
     }
 
-    /// [`CpuWatch::observe`] for `cpu` (`None` beyond `CPUS`).
+    /// [`CpuWatch::observe`] for `cpu` (`None` past the CPUs it was built
+    /// for).
     pub fn observe(
         &self,
         cpu: usize,
@@ -242,12 +247,6 @@ impl<const CPUS: usize> LockupWatch<CPUS> {
         thresh_ns: u64,
     ) -> Option<Lockup> {
         self.cpus.get(cpu)?.observe(s, now_ns, thresh_ns)
-    }
-}
-
-impl<const CPUS: usize> Default for LockupWatch<CPUS> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -304,15 +303,15 @@ impl RunnableCpu {
 /// enough. The task running (the CPU's oldest runnable task or its stamp
 /// changing) ends the stall; a later one is reported again.
 #[derive(Debug)]
-pub struct RunnableWatch<const CPUS: usize> {
-    cpus: [RunnableCpu; CPUS],
+pub struct RunnableWatch {
+    cpus: Box<[RunnableCpu]>,
 }
 
-impl<const CPUS: usize> RunnableWatch<CPUS> {
-    /// Fresh state: nothing seen.
-    pub const fn new() -> Self {
+impl RunnableWatch {
+    /// Fresh state for CPUs `0..cpus`: nothing seen.
+    pub fn new(cpus: usize) -> Self {
         Self {
-            cpus: [const { RunnableCpu::new() }; CPUS],
+            cpus: (0..cpus).map(|_| RunnableCpu::new()).collect(),
         }
     }
 
@@ -344,12 +343,6 @@ impl<const CPUS: usize> RunnableWatch<CPUS> {
             return None;
         }
         Some(waited)
-    }
-}
-
-impl<const CPUS: usize> Default for RunnableWatch<CPUS> {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -430,21 +423,21 @@ struct StormCpu {
 /// doing what it was told, too often, and starves whatever else that CPU
 /// runs, which is what the report is for.
 #[derive(Debug)]
-pub struct IrqStormWatch<const CPUS: usize> {
-    cpus: [StormCpu; CPUS],
+pub struct IrqStormWatch {
+    cpus: Box<[StormCpu]>,
 }
 
-impl<const CPUS: usize> IrqStormWatch<CPUS> {
-    /// Fresh state: no storm.
-    pub const fn new() -> Self {
+impl IrqStormWatch {
+    /// Fresh state for CPUs `0..cpus`: no storm.
+    pub fn new(cpus: usize) -> Self {
         Self {
-            cpus: [const {
-                StormCpu {
+            cpus: (0..cpus)
+                .map(|_| StormCpu {
                     vector: AtomicU64::new(0),
                     windows: AtomicU64::new(0),
                     reported: AtomicBool::new(false),
-                }
-            }; CPUS],
+                })
+                .collect(),
         }
     }
 
@@ -471,11 +464,5 @@ impl<const CPUS: usize> IrqStormWatch<CPUS> {
             return None;
         }
         Some((vector, windows))
-    }
-}
-
-impl<const CPUS: usize> Default for IrqStormWatch<CPUS> {
-    fn default() -> Self {
-        Self::new()
     }
 }

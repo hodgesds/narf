@@ -2929,6 +2929,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     narf_lib::smp::cpu_count(),
                     src
                 );
+                // Sized from the count just recorded, before any AP ticks.
+                #[cfg(feature = "stall-watchdog")]
+                x86_64::trap::stall_watchdog_init();
 
                 // Choose the boot default scheduler policy from the
                 // `sched_policy=<eevdf|class|fifo|priority>` cmdline arg, BEFORE
