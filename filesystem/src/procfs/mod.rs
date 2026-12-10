@@ -5191,20 +5191,24 @@ fn smoke_loadavg_average_moves_with_real_load() -> TestResult {
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use core::time::Duration;
     static STOP: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicUsize = AtomicUsize::new(0);
     static A0: AtomicU64 = AtomicU64::new(0);
     static A1: AtomicU64 = AtomicU64::new(0);
     static R: AtomicUsize = AtomicUsize::new(0);
+    const TASKS: usize = 9;
     STOP.store(false, Ordering::Relaxed);
+    DONE.store(0, Ordering::Release);
     // Burn-in read: consumes the first-read seed (if any) at the
     // pre-load count, so the gap below is exactly the spinner delta.
     let _ = loadavg_update();
     // Eight tasks that stay READY (yield loop, never parked) for the
     // window: they count in unparked_task_count() the whole time.
-    for _ in 0..8 {
+    for _ in 0..TASKS - 1 {
         let _ = narf_scheduler::spawn(async {
             while !STOP.load(Ordering::Relaxed) {
                 narf_scheduler::yield_now().await;
             }
+            DONE.fetch_add(1, Ordering::AcqRel);
         });
     }
     let _ = narf_scheduler::spawn(async {
@@ -5215,8 +5219,20 @@ fn smoke_loadavg_average_moves_with_real_load() -> TestResult {
         let (a1, _, _) = loadavg_update();
         A1.store(a1, Ordering::Relaxed);
         STOP.store(true, Ordering::Relaxed);
+        DONE.fetch_add(1, Ordering::AcqRel);
     });
-    narf_scheduler::run_until_empty();
+    // Drive rounds until these tasks are done, not until the executor is
+    // empty: an unrelated task that never finishes (a boot-time driver
+    // loop) kept `run_until_empty` going forever. A round polls kernel
+    // tasks only, each once.
+    let deadline = narf_time::monotonic_ns() + 30_000_000_000;
+    while DONE.load(Ordering::Acquire) < TASKS {
+        if narf_time::monotonic_ns() >= deadline {
+            STOP.store(true, Ordering::Relaxed);
+            return TestResult::Fail("loadavg: the load tasks did not finish in 30 s");
+        }
+        let _ = narf_scheduler::poll_one_round();
+    }
     let a0 = A0.load(Ordering::Relaxed);
     let a1 = A1.load(Ordering::Relaxed);
     let r = R.load(Ordering::Relaxed) as u64;
