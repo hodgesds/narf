@@ -199,8 +199,11 @@ mod tests {
     /// device-backed ones earlier tests left mounted, and their `syncfs`
     /// completes on a device interrupt, so a bounded poll with a no-op
     /// waker cannot finish it.
-    fn run_sync_all() -> super::SyncReport {
-        crate::fs_registry::mount_wait(super::sync_all())
+    /// `sync(2)` from the test runner, with executor rounds between polls
+    /// (`__test_drive`): the halting `mount_wait` never ran the writeback
+    /// and shutdown workers its passes wait on.
+    fn run_sync_all() -> Option<super::SyncReport> {
+        crate::__test_drive(super::sync_all(), "sync_all")
     }
 
     /// `sync(2)`'s walk reaches every superblock exactly once: a
@@ -213,7 +216,9 @@ mod tests {
         // an earlier test left behind. Judge the report against a baseline
         // taken before this test's fixtures exist, so only their outcome
         // counts.
-        let baseline = run_sync_all();
+        let Some(baseline) = run_sync_all() else {
+            return TestResult::Fail("the baseline sync(2) did not finish");
+        };
         let auth = crate::bootstrap_mount_authority();
         let shared = Arc::new(CountFs::default());
         let private = Arc::new(CountFs::default());
@@ -249,7 +254,7 @@ mod tests {
         // mount, whose shutdown syncs it once (`deactivate_super`); a second
         // `sync(2)` pass after that skips it.
         drop(ns);
-        crate::fs_registry::mount_wait(crate::flush_deactivations());
+        let settled = crate::__test_flush_deactivations();
         let private_shutdown = private.root.syncs.load(Ordering::Acquire);
         let _ = run_sync_all();
         let private_after = private.root.syncs.load(Ordering::Acquire);
@@ -260,6 +265,12 @@ mod tests {
         let _ = reg.unmount(&hb, b);
         let _ = reg.unmount(&ha, a);
 
+        let Some(report) = report else {
+            return TestResult::Fail("sync(2) did not finish");
+        };
+        if !settled {
+            return TestResult::Fail("the dropped namespace's shutdown did not settle");
+        }
         if shared_syncs != 1 {
             return TestResult::Fail("a filesystem mounted three ways must be synced exactly once");
         }

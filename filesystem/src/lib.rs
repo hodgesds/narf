@@ -7576,6 +7576,47 @@ pub fn __test_ensure_writable_root() {
     }
 }
 
+/// Test support: drive `fut` to completion from the kernel-test runner,
+/// running an executor round on this CPU between polls.
+///
+/// The runner owns its CPU's executor and calls tests with no task
+/// current, so [`fs_registry::mount_wait`] takes the halting `block_on`,
+/// which never runs the executor. A future that waits on a task queued
+/// on this CPU (a deferred superblock shutdown, a writeback worker) then
+/// never completes, and the run idles until the harness kills it; whether
+/// one was queued here depended on what earlier tests left. Gives up after
+/// 30 s with a console note and returns `None`, so the caller fails
+/// instead of hanging the run.
+#[doc(hidden)]
+pub fn __test_drive<F: core::future::Future>(fut: F, what: &str) -> Option<F::Output> {
+    use core::fmt::Write as _;
+    let mut fut = core::pin::pin!(fut);
+    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+    let end = narf_time::monotonic_ns() + 30_000_000_000;
+    loop {
+        if let core::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return Some(out);
+        }
+        if narf_time::monotonic_ns() >= end {
+            let _ = writeln!(
+                narf_console::Writer,
+                "__test_drive: {what} did not finish in 30 s"
+            );
+            return None;
+        }
+        let _ = narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+}
+
+/// Test support: wait out the deferred superblock shutdowns
+/// ([`flush_deactivations`]) from the kernel-test runner (see
+/// [`__test_drive`]). `false` when they did not settle in 30 s.
+#[doc(hidden)]
+pub fn __test_flush_deactivations() -> bool {
+    __test_drive(flush_deactivations(), "deferred shutdowns").is_some()
+}
+
 /// Test support: [`__test_ensure_mount_target`], returning the
 /// directories it had to make, outermost first, for
 /// [`__test_remove_mount_target`].

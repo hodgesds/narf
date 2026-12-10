@@ -866,30 +866,14 @@ pub fn call_getpgrp() -> Option<i64> {
 }
 
 /// Wait for deferred superblock shutdowns ([`narf_filesystem::flush_deactivations`])
-/// the way the kernel-test runner has to. The runner owns its CPU's
-/// executor, so the worker running a deferred shutdown only progresses in
-/// executor rounds driven here. `wait_sync` with a test's user task
-/// current spins without them, and hung whenever that worker had a
-/// shutdown in flight — which depended on what earlier tests left for the
-/// executor. Gives up after 30 s so the caller's own checks report a
+/// the way the kernel-test runner has to: with executor rounds between
+/// polls ([`narf_filesystem::__test_drive`]). `wait_sync` with a test's
+/// user task current spins without them, and hung whenever the shutdown
+/// worker sat on this CPU, which depended on what earlier tests left for
+/// the executor. Gives up after 30 s so the caller's own checks report a
 /// shutdown that never settles, instead of the whole run hanging.
 pub fn flush_deactivations_for_test() {
-    use core::fmt::Write as _;
-    use core::future::Future as _;
-    let mut flush = core::pin::pin!(narf_filesystem::flush_deactivations());
-    let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
-    let end = narf_time::monotonic_ns() + 30_000_000_000;
-    while flush.as_mut().poll(&mut cx).is_pending() {
-        if narf_time::monotonic_ns() >= end {
-            let _ = writeln!(
-                narf_console::Writer,
-                "flush_deactivations_for_test: deferred shutdowns did not settle in 30 s"
-            );
-            return;
-        }
-        let _ = narf_scheduler::poll_one_round();
-        core::hint::spin_loop();
-    }
+    let _ = narf_filesystem::__test_flush_deactivations();
 }
 
 /// Mount a fresh MemFs (named `fs_name`) at `mount` with `seeds`, run
