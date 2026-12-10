@@ -89,7 +89,7 @@ fn pack(e: EventIrq) -> u64 {
 }
 
 fn unpack(v: u64) -> Option<EventIrq> {
-    (v & PACK_SET != 0).then(|| EventIrq {
+    (v & PACK_SET != 0).then_some(EventIrq {
         route: if v & PACK_XT != 0 {
             EventIrqRoute::IntCapXt
         } else {
