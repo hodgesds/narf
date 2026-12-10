@@ -7793,6 +7793,25 @@ fn pinned_walk(
     root: &crate::MountLink,
     path: &str,
 ) -> Option<crate::PinnedWalk> {
+    pinned_walk_scoped(
+        ns,
+        start,
+        start_dentry,
+        root,
+        path,
+        crate::PinnedScope::default(),
+    )
+}
+
+/// [`pinned_walk`] under `scope`.
+fn pinned_walk_scoped(
+    ns: &crate::MountNamespace,
+    start: &crate::MountLink,
+    start_dentry: alloc::sync::Arc<crate::Dentry>,
+    root: &crate::MountLink,
+    path: &str,
+    scope: crate::PinnedScope,
+) -> Option<crate::PinnedWalk> {
     let start = crate::PinnedStart {
         dentry: start_dentry,
         mount: start.clone(),
@@ -7806,7 +7825,7 @@ fn pinned_walk(
         pinned_root,
         path,
         true,
-        crate::PinnedScope::default(),
+        scope,
         ns,
     ))?
     .ok()
@@ -7880,6 +7899,70 @@ fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> T
 kernel_test_in!(
     "filesystem/pinned_walk",
     smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint
+);
+
+/// `RESOLVE_NO_XDEV` against a dirfd on a nested mount. Linux starts the
+/// walk at the dirfd (`path_init`) and refuses any crossing after it; the
+/// pinned walk descends the dirfd's own path from the root first, crossing
+/// `/dir` and `/dir/inner` on the way. Those crossings are the dirfd's
+/// path, not the caller's: measuring every crossing against the dirfd's
+/// mount refused the first of them. Past the dirfd's mount, a crossing is
+/// still refused.
+fn smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsError, FsInstance, MemFs, PinnedScope, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("noxdev-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let outer: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-outer", &[]));
+    let inner: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-inner", &[("f", b"")]));
+    let below: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("noxdev-below", &[("g", b"")]));
+    if poll_once_resolve(outer.root().mkdir("inner")).is_none()
+        || poll_once_resolve(inner.root().mkdir("sub")).is_none()
+    {
+        return TestResult::Fail("making the mountpoints failed");
+    }
+    if ns.mount_arc(&auth, "/dir", outer).is_err()
+        || ns.mount_arc(&auth, "/dir/inner", inner).is_err()
+        || ns.mount_arc(&auth, "/dir/inner/sub", below).is_err()
+    {
+        return TestResult::Fail("mounting the nested filesystems failed");
+    }
+    let Some(inner_id) = ns.mount_id_at("/dir/inner") else {
+        return TestResult::Fail("no mount at /dir/inner");
+    };
+    let scope = PinnedScope {
+        no_xdev: true,
+        xdev_mount: Some(inner_id),
+        ..PinnedScope::default()
+    };
+    let on_dirfd_mount =
+        pinned_walk_scoped(&ns, &root, root.root.clone(), &root, "dir/inner/f", scope);
+    match on_dirfd_mount {
+        Some(walk)
+            if walk.error.is_none()
+                && walk.mount.id == inner_id
+                && matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "f") => {}
+        _ => return TestResult::Fail("NO_XDEV refused a path on the dirfd's own mount"),
+    }
+    let past_it = pinned_walk_scoped(
+        &ns,
+        &root,
+        root.root.clone(),
+        &root,
+        "dir/inner/sub/g",
+        scope,
+    );
+    match past_it {
+        Some(walk) if matches!(walk.error, Some(FsError::CrossDevice)) => {}
+        _ => return TestResult::Fail("NO_XDEV let the walk leave the dirfd's mount"),
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_no_xdev_measures_from_a_nested_dirfd_mount
 );
 
 fn smoke_mount_at_dentry_lookup() -> TestResult {

@@ -848,7 +848,7 @@ fn pinned_scope_from(
     narf_filesystem::PinnedScope {
         no_symlinks: sc.no_symlinks,
         no_xdev: sc.no_xdev,
-        xdev_mount: sc.root_pin.as_ref().map(|pin| pin.mount_id),
+        xdev_mount: sc.xdev_mount,
         no_magiclinks: sc.no_magiclinks,
         stop_at_exe,
     }
@@ -1221,6 +1221,11 @@ pub(crate) struct ResolveScope {
     /// open time — in which case the string [`Self::root`] checks apply
     /// instead. Refs #3177.
     pub root_pin: Option<FsPath>,
+    /// The mount `no_xdev` is measured from: the dirfd's (or the working
+    /// directory's), where `path_init` starts a relative walk. `None` for an
+    /// absolute walk, which starts at the root (`nd_jump_root`), the walk's
+    /// own start mount.
+    pub xdev_mount: Option<u64>,
 }
 
 impl ResolveScope {

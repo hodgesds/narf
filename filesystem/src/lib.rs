@@ -4493,20 +4493,63 @@ fn follow_down_mount(
     mounts: &dyn PinnedMountLookup,
     dentry: Arc<Dentry>,
     mount: &MountLink,
-    no_xdev: bool,
-    xdev_base: u64,
+    xdev: &XdevScope,
 ) -> Result<(Arc<Dentry>, MountLink), FsError> {
     let mut current = (dentry, mount.clone());
     // Each hop climbs to a mount attached after the one below it, so the
     // chain is finite; the bound only stops a corrupt table from spinning.
     for _ in 0..MAX_STACKED_MOUNTS {
         match mounts.mount_to_follow_down(&current.0, &current.1) {
-            Some(link) if no_xdev && link.id != xdev_base => return Err(FsError::CrossDevice),
-            Some(link) => current = (link.root.clone(), link),
+            Some(link) => {
+                xdev.cross(current.1.id, link.id)?;
+                current = (link.root.clone(), link);
+            }
             None => break,
         }
     }
     Ok(current)
+}
+
+/// `RESOLVE_NO_XDEV` for one walk.
+///
+/// Linux starts a relative walk AT the dirfd (`path_init`), and under
+/// `LOOKUP_NO_XDEV` refuses every mount crossing after that
+/// (`__traverse_mounts`, `follow_dotdot`). The pinned walk instead walks
+/// the dirfd's own path down from the root first, so the crossings it makes
+/// before it stands on the dirfd's mount are that path, not the caller's:
+/// they are allowed. Once the walk has stood on the base mount, any
+/// crossing is refused. A base mount above the dirfd's own (nested mounts)
+/// used to be refused on the way down.
+struct XdevScope {
+    no_xdev: bool,
+    base: u64,
+    /// The walk has stood on `base`.
+    armed: core::sync::atomic::AtomicBool,
+}
+
+impl XdevScope {
+    fn new(no_xdev: bool, base: u64, start: u64) -> Self {
+        Self {
+            no_xdev,
+            base,
+            armed: core::sync::atomic::AtomicBool::new(start == base),
+        }
+    }
+
+    /// A crossing from mount `from` to mount `to`.
+    fn cross(&self, from: u64, to: u64) -> Result<(), FsError> {
+        use core::sync::atomic::Ordering::Relaxed;
+        if !self.no_xdev {
+            return Ok(());
+        }
+        if self.armed.load(Relaxed) || from == self.base {
+            return Err(FsError::CrossDevice);
+        }
+        if to == self.base {
+            self.armed.store(true, Relaxed);
+        }
+        Ok(())
+    }
 }
 
 /// Bound on the mounts one follow-down or follow-up crosses in a row.
@@ -4571,8 +4614,7 @@ async fn follow_up_mount(
     mounts: &dyn PinnedMountLookup,
     current_mount: &MountLink,
     pinned_root: &PinnedStart,
-    no_xdev: bool,
-    xdev_base: u64,
+    xdev: &XdevScope,
 ) -> Result<Option<FollowUpMount>, FsError> {
     let Some(parent_id) = current_mount.parent else {
         return Ok(None);
@@ -4580,9 +4622,7 @@ async fn follow_up_mount(
     let Some(parent) = mounts.mount_by_id(parent_id) else {
         return Ok(None);
     };
-    if no_xdev && parent.id != xdev_base {
-        return Err(FsError::CrossDevice);
-    }
+    xdev.cross(current_mount.id, parent.id)?;
     // Linux `follow_up`: the walk moves to the covering mount, onto the
     // dentry THIS mount is attached at (`mnt_mountpoint`). The covering
     // mount's own mountpoint lies in a third filesystem.
@@ -4721,7 +4761,11 @@ pub fn resolve_pinned_async<'a>(
         // `NO_XDEV` is measured from the dirfd's mount when the
         // caller supplied one (an `openat2` walk starts at the
         // dirfd), and from the walk's start mount otherwise.
-        let xdev_base = scope.xdev_mount.unwrap_or(start.mount.id);
+        let xdev = XdevScope::new(
+            scope.no_xdev,
+            scope.xdev_mount.unwrap_or(start.mount.id),
+            start.mount.id,
+        );
 
         while let Some(seg) = remaining.pop_front() {
             if seg == "." {
@@ -4750,15 +4794,7 @@ pub fn resolve_pinned_async<'a>(
                         // take the `..` from there — it may be the pinned
                         // root, or another mount's root to climb out of.
                         follow_ups += 1;
-                        match follow_up_mount(
-                            mounts,
-                            &current_mount,
-                            &pinned_root,
-                            scope.no_xdev,
-                            xdev_base,
-                        )
-                        .await
-                        {
+                        match follow_up_mount(mounts, &current_mount, &pinned_root, &xdev).await {
                             Ok(Some((up, up_mount, chain))) => {
                                 current = up;
                                 current_mount = up_mount;
@@ -4812,27 +4848,22 @@ pub fn resolve_pinned_async<'a>(
                             );
                         }
                         parent_chain.push((current.clone(), current_mount.clone()));
-                        let (next, next_mount) = match follow_down_mount(
-                            mounts,
-                            directory,
-                            &current_mount,
-                            scope.no_xdev,
-                            xdev_base,
-                        ) {
-                            Ok(next) => next,
-                            Err(error) => {
-                                remaining.push_front(alloc::borrow::Cow::Owned(
-                                    seg.clone().into_owned(),
-                                ));
-                                return outcome(
-                                    current,
-                                    current_mount,
-                                    remaining,
-                                    Some(error),
-                                    None,
-                                );
-                            }
-                        };
+                        let (next, next_mount) =
+                            match follow_down_mount(mounts, directory, &current_mount, &xdev) {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(error),
+                                        None,
+                                    );
+                                }
+                            };
                         current = next;
                         current_mount = next_mount;
                         continue;
@@ -4914,27 +4945,23 @@ pub fn resolve_pinned_async<'a>(
                                 .unwrap_or_else(|| {
                                     pathwalk::reference_directory(&current, &seg, next)
                                 });
-                            let (next, next_mount) = match follow_down_mount(
-                                mounts,
-                                next_dentry,
-                                &current_mount,
-                                scope.no_xdev,
-                                xdev_base,
-                            ) {
-                                Ok(next) => next,
-                                Err(error) => {
-                                    remaining.push_front(alloc::borrow::Cow::Owned(
-                                        seg.clone().into_owned(),
-                                    ));
-                                    return outcome(
-                                        current,
-                                        current_mount,
-                                        remaining,
-                                        Some(error),
-                                        None,
-                                    );
-                                }
-                            };
+                            let (next, next_mount) =
+                                match follow_down_mount(mounts, next_dentry, &current_mount, &xdev)
+                                {
+                                    Ok(next) => next,
+                                    Err(error) => {
+                                        remaining.push_front(alloc::borrow::Cow::Owned(
+                                            seg.clone().into_owned(),
+                                        ));
+                                        return outcome(
+                                            current,
+                                            current_mount,
+                                            remaining,
+                                            Some(error),
+                                            None,
+                                        );
+                                    }
+                                };
                             return outcome(
                                 next,
                                 next_mount,
@@ -5045,20 +5072,22 @@ pub fn resolve_pinned_async<'a>(
                         );
                     }
                     parent_chain.push((current.clone(), current_mount.clone()));
-                    let (next, next_mount) = match follow_down_mount(
-                        mounts,
-                        next_dentry,
-                        &current_mount,
-                        scope.no_xdev,
-                        xdev_base,
-                    ) {
-                        Ok(next) => next,
-                        Err(error) => {
-                            remaining
-                                .push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                            return outcome(current, current_mount, remaining, Some(error), None);
-                        }
-                    };
+                    let (next, next_mount) =
+                        match follow_down_mount(mounts, next_dentry, &current_mount, &xdev) {
+                            Ok(next) => next,
+                            Err(error) => {
+                                remaining.push_front(alloc::borrow::Cow::Owned(
+                                    seg.clone().into_owned(),
+                                ));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
+                        };
                     current = next;
                     current_mount = next_mount;
                     continue;
@@ -5107,27 +5136,22 @@ pub fn resolve_pinned_async<'a>(
                             .unwrap_or_else(|| {
                                 pathwalk::reference_directory(&current, &seg, directory)
                             });
-                        let (next, next_mount) = match follow_down_mount(
-                            mounts,
-                            next_dentry,
-                            &current_mount,
-                            scope.no_xdev,
-                            xdev_base,
-                        ) {
-                            Ok(next) => next,
-                            Err(error) => {
-                                remaining.push_front(alloc::borrow::Cow::Owned(
-                                    seg.clone().into_owned(),
-                                ));
-                                return outcome(
-                                    current,
-                                    current_mount,
-                                    remaining,
-                                    Some(error),
-                                    None,
-                                );
-                            }
-                        };
+                        let (next, next_mount) =
+                            match follow_down_mount(mounts, next_dentry, &current_mount, &xdev) {
+                                Ok(next) => next,
+                                Err(error) => {
+                                    remaining.push_front(alloc::borrow::Cow::Owned(
+                                        seg.clone().into_owned(),
+                                    ));
+                                    return outcome(
+                                        current,
+                                        current_mount,
+                                        remaining,
+                                        Some(error),
+                                        None,
+                                    );
+                                }
+                            };
                         return outcome(
                             next,
                             next_mount,
@@ -5404,19 +5428,14 @@ pub fn resolve_pinned_async<'a>(
                 );
             }
             parent_chain.push((current.clone(), current_mount.clone()));
-            let (next, next_mount) = match follow_down_mount(
-                mounts,
-                next_dentry,
-                &current_mount,
-                scope.no_xdev,
-                xdev_base,
-            ) {
-                Ok(next) => next,
-                Err(error) => {
-                    remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
-                    return outcome(current, current_mount, remaining, Some(error), None);
-                }
-            };
+            let (next, next_mount) =
+                match follow_down_mount(mounts, next_dentry, &current_mount, &xdev) {
+                    Ok(next) => next,
+                    Err(error) => {
+                        remaining.push_front(alloc::borrow::Cow::Owned(seg.clone().into_owned()));
+                        return outcome(current, current_mount, remaining, Some(error), None);
+                    }
+                };
             current = next;
             current_mount = next_mount;
         }

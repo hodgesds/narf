@@ -276,8 +276,16 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
         in_root: resolve & RESOLVE_IN_ROOT != 0,
         root: alloc::string::String::new(),
         root_pin: None,
+        xdev_mount: None,
     };
-    if !(scope.beneath || scope.in_root) {
+    let scoped = scope.beneath || scope.in_root;
+    // NO_XDEV needs the dirfd too: `path_init` starts a relative walk there
+    // (and IN_ROOT any walk), so the mount it may not leave is the dirfd's.
+    // Measured from the root mount instead, the walk's own descent to the
+    // dirfd counted as leaving it: `openat2(dirfd, "f", RESOLVE_NO_XDEV)`
+    // on a mounted filesystem was -EXDEV.
+    let xdev_from_dirfd = scope.no_xdev && (scope.in_root || !path.starts_with('/'));
+    if !(scoped || xdev_from_dirfd) {
         return Ok(scope);
     }
     // `path_init`: an absolute path starts at the root WITHOUT consulting
@@ -308,13 +316,12 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
         }
         fd_path_for_task(task, dirfd as u32).ok_or(EBADF)?
     };
-    scope.root = apply_chroot(&root);
     // The dentry half of the scope root (Refs #3177): the dirfd's
     // recorded dentry — resolved through the pinned walk from the global
     // root, since L5 has not recorded the dentry at open time yet — or
     // the pwd pin for `AT_FDCWD`. `None` leaves the string `root` checks
     // in place (a detached mount's dirfd).
-    scope.root_pin = if dirfd as u32 as i32 == AT_FDCWD {
+    let pin = if dirfd as u32 as i32 == AT_FDCWD {
         pwd_pin(task)
     } else {
         crate::mqueue::fd_path(task, dirfd as u32)
@@ -334,6 +341,13 @@ fn build_scope(task: u64, dirfd: u64, resolve: u64, path: &str) -> Result<Resolv
                 })
             })
     };
+    if xdev_from_dirfd {
+        scope.xdev_mount = pin.as_ref().map(|pin| pin.mount_id);
+    }
+    if scoped {
+        scope.root = apply_chroot(&root);
+        scope.root_pin = pin;
+    }
     Ok(scope)
 }
 
