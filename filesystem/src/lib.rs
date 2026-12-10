@@ -9831,6 +9831,13 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     dynamic_debug::register_initcalls();
     debugfs::register_initcalls();
+    // The scheduler's load-average sampler (`calc_load_update` in Linux's
+    // `sched_init`): started once the clocks are calibrated, which initcalls
+    // run after. It feeds /proc/loadavg and sysinfo(2).
+    narf_init::register(Stage::Core, "loadavg-sampler", || {
+        narf_scheduler::loadavg::start();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Fs, "devfs-mount", || {
         mount_devfs_default();
         InitResult::Ok
