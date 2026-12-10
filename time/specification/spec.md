@@ -446,8 +446,12 @@ pub mod ntp {
     ) -> DisciplineOutcome;
     /// Per-second discipline step (`second_overflow()`'s phase half):
     /// bump `time_maxerror`, drain `time_offset` exponentially into the
-    /// wall offset. Called once per wall second from `clockevent::on_tick`.
+    /// wall offset. Called once per second by the NTP second timer.
     pub fn tick_second();
+    /// Start the whole-second hrtimer that runs `tick_second` (once per
+    /// second that passed, at most 64 at a time). Idempotent; boot starts
+    /// it from an initcall after clock calibration.
+    pub fn start_second_timer();
 
     // ADJ_*, STA_*, TIME_* constants (include/uapi/linux/timex.h).
 }
@@ -487,8 +491,11 @@ second — one `ntp_offset_chunk()` of `time_offset` and up to `MAX_TICKADJ`
 (500 µs) of an `adjtime(3)` offset. `adjtimex` changing the tick, the
 frequency or the phase applies the new rate at once (`ntp_update_frequency`),
 `apply_sample` does when the PLL learned a frequency, and `tick_second()`
-recomputes it once per second; the clockevent tick runs `tick_second()` once
-for every second that passed (at most 64 per tick). Every re-anchor keeps
+recomputes it once per second; a whole-second hrtimer
+(`ntp::start_second_timer`) runs `tick_second()` once for every second that
+passed (at most 64 per expiry), on every machine — Linux's
+`second_overflow()` from `update_wall_time`. (It used to run from
+`clockevent::on_tick`, which only the HPET clockevent calls.) Every re-anchor keeps
 the clock continuous to the `2^-shift` ns — `base_frac` carries the part of
 a nanosecond below `base_ns`, as Linux's shifted `tkr_mono.xtime_nsec` does,
 so at rate 0 the steered clock stays equal to the counter clock however

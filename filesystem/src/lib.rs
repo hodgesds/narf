@@ -9838,6 +9838,13 @@ pub fn register_initcalls() {
         narf_scheduler::loadavg::start();
         InitResult::Ok
     });
+    // The NTP discipline's per-second step (`second_overflow()`): narf-time
+    // sits below narf-init, so its timer is started here too, once the
+    // clocks are calibrated. It serves adjtimex(2) and the SNTP client.
+    narf_init::register(Stage::Core, "ntp-second-timer", || {
+        narf_time::ntp::start_second_timer();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Fs, "devfs-mount", || {
         mount_devfs_default();
         InitResult::Ok
