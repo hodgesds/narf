@@ -7576,6 +7576,79 @@ pub fn __test_ensure_writable_root() {
     }
 }
 
+/// Test support: [`__test_ensure_mount_target`], returning the
+/// directories it had to make, outermost first, for
+/// [`__test_remove_mount_target`].
+///
+/// A fixture that mounts somewhere removes the mountpoint it made once it
+/// has unmounted, as a test's own `mkdir` / `rmdir` pair would. The test
+/// root keeps its tree across registry resets, so a mountpoint left behind
+/// turned a later test's missing directory into an existing one (`/q`,
+/// made by the tmpfs quota tests, made `link` into `/q/new` stop being
+/// -ENOENT).
+#[doc(hidden)]
+pub fn __test_ensure_mount_target_tracked(path: &str) -> Vec<String> {
+    __test_ensure_writable_root();
+    let mut missing = Vec::new();
+    let mut prefix = String::new();
+    for comp in path.split('/').filter(|c| !c.is_empty()) {
+        prefix.push('/');
+        prefix.push_str(comp);
+        if !missing.is_empty()
+            || !registry()
+                .resolve_absolute(&prefix, __test_dir_exists)
+                .unwrap_or(false)
+        {
+            missing.push(prefix.clone());
+        }
+    }
+    __test_ensure_mount_target(path);
+    missing
+}
+
+/// Test support: remove the directories [`__test_ensure_mount_target_tracked`]
+/// made, innermost first, through the filesystem's `rmdir` as the syscall
+/// does. One that is no longer empty or already gone is left alone, and so
+/// is one something is still mounted on (`vfs_rmdir`'s -EBUSY): removing
+/// it would leave that mount without a mountpoint.
+#[doc(hidden)]
+pub fn __test_remove_mount_target(made: &[String]) {
+    for abs in made.iter().rev() {
+        let mounted_on = registry()
+            .resolve_absolute(abs, |_, rel| rel.trim_matches('/').is_empty())
+            .unwrap_or(false);
+        if mounted_on {
+            continue;
+        }
+        let Some((parent, name)) = abs.rsplit_once('/') else {
+            continue;
+        };
+        let parent = if parent.is_empty() { "/" } else { parent };
+        registry().resolve_absolute(parent, |fs, rel| {
+            let mut dir = fs.root();
+            for comp in rel.split('/').filter(|c| !c.is_empty()) {
+                match dir.lookup_dir(comp) {
+                    Some(d) => dir = d,
+                    None => return,
+                }
+            }
+            let _ = crate::procfs::poll_once(dir.rmdir(name));
+        });
+    }
+}
+
+/// Whether `rel` names a directory below the root of `fs`.
+fn __test_dir_exists(fs: &dyn FsInstance, rel: &str) -> bool {
+    let mut dir = fs.root();
+    for comp in rel.split('/').filter(|c| !c.is_empty()) {
+        match dir.lookup_dir(comp) {
+            Some(d) => dir = d,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Test support: make each missing directory of `rel` below the root of
 /// `fs`, the mount a walk of the target reaches. An existing directory is
 /// left as it is.
