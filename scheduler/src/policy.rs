@@ -31,6 +31,7 @@ use alloc::sync::Arc;
 use core::any::{Any, TypeId};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use narf_lib::cpumask::CpuMask;
 
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1044,10 +1045,10 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
     // next anyway.
     let topology = crate::topology::current();
     let (smt, asym) = (topology.smt_active(), topology.asym_packing());
-    let (mut present, mut idle) = (0u64, 0u64);
+    let (mut present, mut idle) = (CpuMask::EMPTY, CpuMask::EMPTY);
     if smt {
-        for load in loads.iter().filter(|l| l.cpu.0 < u64::BITS) {
-            present |= 1u64 << load.cpu.0;
+        for load in loads.iter() {
+            present.set(load.cpu.0 as usize);
             // `load.idle` is only CPU_HALTED: a halted CPU with a task staged
             // in its wake inbox / wake list (nr_queued == 0, not in READY)
             // is not an idle core. Use the same test every other placement
@@ -1056,11 +1057,11 @@ fn class_balance_pass(cpu: CpuId, queue: &RunQueue<'_>) {
             let available =
                 load.idle && load.nr_queued == 0 && crate::cpu_available_idle(load.cpu.0 as usize);
             if available {
-                idle |= 1u64 << load.cpu.0;
+                idle.set(load.cpu.0 as usize);
             }
         }
     }
-    let sibling_idle = |c: usize| present & (1u64 << c) == 0 || idle & (1u64 << c) != 0;
+    let sibling_idle = |c: usize| !present.contains(c) || idle.contains(c);
     let Some(target) = loads.iter().filter(|l| l.cpu != cpu).min_by_key(|l| {
         let c = l.cpu.0 as usize;
         (

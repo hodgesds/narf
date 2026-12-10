@@ -153,7 +153,7 @@ pub fn install_membarrier_ipi() {
 
 /// Raise [`VECTOR_MEMBARRIER`] on every CPU in `targets`.
 #[cfg(target_arch = "x86_64")]
-fn membarrier_poke(targets: u64) {
+fn membarrier_poke(targets: &narf_lib::cpumask::CpuMask) {
     x86_64::apic::send_fixed_ipi(targets, VECTOR_MEMBARRIER);
 }
 
@@ -163,8 +163,8 @@ fn membarrier_poke(targets: u64) {
 /// interrupted without a pending request finds an empty bitmap and returns.
 /// Over-poking costs a spurious IRQ; under-poking would hang the sender.
 #[cfg(target_arch = "aarch64")]
-fn membarrier_poke(targets: u64) {
-    if targets == 0 {
+fn membarrier_poke(targets: &narf_lib::cpumask::CpuMask) {
+    if targets.is_empty() {
         return;
     }
     // SAFETY: GICv3 sysreg interface is online once the boot path has run
@@ -207,10 +207,10 @@ fn resched_ipi() {
 /// The expedite kick (`sync_rcu_exp_select_cpus`' IPIs): the reschedule
 /// vector to every CPU in `mask`.
 #[cfg(target_arch = "x86_64")]
-fn rcu_expedite_kick(mask: u64) {
-    let mask = mask & narf_lib::smp::online_bitmap();
-    if mask != 0 {
-        x86_64::apic::send_fixed_ipi(mask, VECTOR_RESCHED);
+fn rcu_expedite_kick(mask: &narf_lib::cpumask::CpuMask) {
+    let mask = *mask & narf_lib::smp::online_bitmap();
+    if !mask.is_empty() {
+        x86_64::apic::send_fixed_ipi(&mask, VECTOR_RESCHED);
     }
 }
 
@@ -226,7 +226,10 @@ pub fn rcu_expedite_ipi() {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn ipi_fanout_bridge(req: narf_memory::tlb_shootdown::ShootdownRequest, targets: u64) {
+fn ipi_fanout_bridge(
+    req: narf_memory::tlb_shootdown::ShootdownRequest,
+    targets: &narf_lib::cpumask::CpuMask,
+) {
     if narf_lib::smp::cpu_count() <= 1 {
         return;
     }
@@ -272,7 +275,10 @@ fn ipi_fanout_bridge(req: narf_memory::tlb_shootdown::ShootdownRequest, targets:
 }
 
 #[cfg(target_arch = "aarch64")]
-fn ipi_fanout_bridge(_req: narf_memory::tlb_shootdown::ShootdownRequest, _targets: u64) {
+fn ipi_fanout_bridge(
+    _req: narf_memory::tlb_shootdown::ShootdownRequest,
+    _targets: &narf_lib::cpumask::CpuMask,
+) {
     if narf_lib::smp::cpu_count() <= 1 {
         return;
     }
@@ -285,7 +291,11 @@ fn ipi_fanout_bridge(_req: narf_memory::tlb_shootdown::ShootdownRequest, _target
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn ipi_fanout_bridge(_req: narf_memory::tlb_shootdown::ShootdownRequest, _targets: u64) {}
+fn ipi_fanout_bridge(
+    _req: narf_memory::tlb_shootdown::ShootdownRequest,
+    _targets: &narf_lib::cpumask::CpuMask,
+) {
+}
 
 /// Per-arch CPU "target id" used in MSI / MSI-X routing fields.
 ///

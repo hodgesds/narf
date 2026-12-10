@@ -310,12 +310,7 @@ pub fn restart() -> ! {
 pub fn migrate_to_reboot_cpu(then: fn() -> !) -> ! {
     let mut target = cpu();
     if !narf_lib::smp::is_online(target) {
-        let online = narf_lib::smp::online_bitmap();
-        target = if online == 0 {
-            0
-        } else {
-            online.trailing_zeros()
-        };
+        target = narf_lib::smp::online_bitmap().first().unwrap_or(0) as u32;
     }
     let here = narf_lib::percpu::current_cpu() as u32;
     if target == here || narf_lib::context::in_irq() {

@@ -52,7 +52,7 @@ kernel_test_in!("scheduler/idle_poll", smoke_idle_poll_kick_word_protocol);
 /// executor, so its per-CPU scheduler cells belong to the test.
 fn ghost_cpu() -> Option<usize> {
     let ever = narf_lib::smp::ever_online_bitmap() | narf_lib::smp::online_bitmap();
-    (1..MAX_CPUS).rev().find(|cpu| ever & (1u64 << cpu) == 0)
+    (1..MAX_CPUS).rev().find(|&cpu| !ever.contains(cpu))
 }
 
 static GHOST: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -258,7 +258,7 @@ fn smoke_idle_poll_wake_affine_idle_waker() -> TestResult {
     use crate::affinity::CpuId;
     let online = narf_lib::smp::online_bitmap();
     let cpus: alloc::vec::Vec<u32> = (0..MAX_CPUS as u32)
-        .filter(|c| online & (1u64 << c) != 0)
+        .filter(|&c| online.contains(c as usize))
         .collect();
     // Linux `cpus_share_cache`: same known LLC, or (LLC unknown) same node.
     let share = |a: u32, b: u32| match (
@@ -276,7 +276,7 @@ fn smoke_idle_poll_wake_affine_idle_waker() -> TestResult {
     let Some((prev, waker)) = same else {
         return TestResult::Skip("needs two online CPUs sharing a cache");
     };
-    let is_online = |c: CpuId| online & (1u64 << c.0) != 0;
+    let is_online = |c: CpuId| online.contains(c.0 as usize);
     let allowed = |_: CpuId| true;
     // Only the waker is idle; prev and everyone else are busy.
     let only_waker = |c: CpuId| c.0 == waker;

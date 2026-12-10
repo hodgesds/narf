@@ -26,16 +26,12 @@ pub(super) fn queue_count(cpus: u16, queues: u16, limit: u16) -> Result<u16, I40
 
 /// Prefer different online CPUs; tolerate sparse IDs and later CPU offlining.
 pub(super) fn queue_cpu(queue: usize) -> u32 {
-    let online = narf_scheduler::online_cpu_set().bits();
-    let count = online.count_ones();
+    let online = narf_scheduler::online_cpu_set().mask();
+    let count = online.count();
     if count == 0 {
         return 0;
     }
-    let mut remaining = online;
-    for _ in 0..queue % count as usize {
-        remaining &= remaining - 1;
-    }
-    remaining.trailing_zeros()
+    online.nth(queue % count).unwrap_or(0) as u32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

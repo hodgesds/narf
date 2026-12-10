@@ -1447,14 +1447,14 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // Remote earlier hrtimer (`trigger_dyntick_cpu`): the same IPI,
             // whose handler re-programs the target's clockevent.
             narf_scheduler::narf_time::hrtimer::set_remote_kick(|cpu| {
-                narf_interrupts::x86_64::apic::send_fixed_ipi(
-                    1u64 << cpu,
+                narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
+                    cpu as usize,
                     narf_interrupts::VECTOR_RESCHED,
                 );
             });
             narf_scheduler::set_resched_ipi_hook(|cpu| {
-                narf_interrupts::x86_64::apic::send_fixed_ipi(
-                    1u64 << cpu,
+                narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(
+                    cpu as usize,
                     narf_interrupts::VECTOR_RESCHED,
                 );
             });
@@ -3005,13 +3005,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     // printed "domain enforcer: pcid".
                     if narf_arch::effective_backend() == narf_arch::DomainBackend::Pcid {
                         let missing = narf_arch::x86_64::pcid::cpus_without_pcide();
-                        if missing != 0 {
+                        if !missing.is_empty() {
                             let _ = writeln!(
                                 console::Writer,
                                 "  domain enforcer: WARNING — {} CPU(s) lack CR4.PCIDE \
-                                 (mask {:#x}); domain confinement is NOT enforced on them",
-                                missing.count_ones(),
-                                missing
+                                 (CPUs {}); domain confinement is NOT enforced on them",
+                                missing.count(),
+                                missing.list()
                             );
                         }
                     }
@@ -3094,8 +3094,8 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 // both install them and retire an inactive tag with INVPCID.
                 // This gate closes before any user AddressSpace is created.
                 let online_mask = narf_lib::smp::online_bitmap();
-                let online = online_mask.count_ones() as u64;
-                narf_arch::x86_64::pcid::finalize_process_pcid(online_mask);
+                let online = online_mask.count() as u64;
+                narf_arch::x86_64::pcid::finalize_process_pcid(&online_mask);
                 let capable = narf_arch::x86_64::pcid::process_pcid_cpu_count();
                 let _ = writeln!(
                     console::Writer,
@@ -5767,11 +5767,10 @@ fn run_async_demo() -> ! {
     // the ready queues — drains stay inline. Spawning before hook installation
     // is safe even though the worker has not polled yet: an early kick leaves
     // its work bit set for the worker's first poll.
-    let mut rcu_cpus = narf_scheduler::online_cpu_set().bits().max(1);
-    let rcu_workers = rcu_cpus.count_ones() as usize;
-    for worker in 0..rcu_workers {
-        let cpu = rcu_cpus.trailing_zeros().min(63);
-        rcu_cpus &= rcu_cpus.wrapping_sub(1);
+    let rcu_cpus = narf_scheduler::online_cpu_set().mask().with(0);
+    let rcu_workers = rcu_cpus.count();
+    for (worker, cpu) in rcu_cpus.iter().enumerate() {
+        let cpu = cpu as u32;
         // Prefer separate CPUs without pinning callback progress to a CPU
         // that may later go offline. Queue identity belongs to the worker.
         let mut spec = narf_scheduler::TaskSpec::kernel_any();

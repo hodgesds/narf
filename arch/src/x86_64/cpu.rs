@@ -27,11 +27,8 @@
 
 use core::arch::asm;
 
-/// Maximum number of logical CPUs the kernel ever supports. Sized
-/// for high-end commodity hardware (sapphire-rapids tops out at
-/// 60 hyperthreads / socket; we leave room for dual-socket plus
-/// aarch64 server parts).
-pub const MAX_CPUS: usize = 64;
+/// Maximum logical CPUs: narf-lib's single definition, re-exported.
+pub use narf_lib::percpu::MAX_CPUS;
 
 /// Cached instruction used to read IA32_TSC_AUX. Set on first call.
 ///

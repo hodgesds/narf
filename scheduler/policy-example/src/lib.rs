@@ -12,7 +12,7 @@
 
 use narf_scheduler::{
     BudgetEligibility, CpuId, CpuSchedContext, FreqHint, RunQueue, SchedClass, SchedTopology,
-    Scheduler, TaskHandle, TaskMeta, TaskQueueEvent, WorkKind, MAX_CPUS,
+    Scheduler, TaskHandle, TaskMeta, TaskQueueEvent, WorkKind,
 };
 
 /// Example budget-aware strict-class policy.
@@ -136,11 +136,11 @@ fn effective_rank(meta: &TaskMeta) -> u8 {
 /// back to the NUMA test, as the built-in search does).
 fn shares_llc(topology: &SchedTopology, a: usize, b: usize) -> bool {
     let llc = topology.llc_span(b);
-    if llc != 0 && topology.llc_span(a) != 0 {
-        llc & (1 << a) != 0
+    if !llc.is_empty() && !topology.llc_span(a).is_empty() {
+        llc.contains(a)
     } else {
         let node = topology.node_span(b);
-        node == 0 || node & (1 << a) != 0
+        node.is_empty() || node.contains(a)
     }
 }
 
@@ -162,13 +162,7 @@ fn best_idle_core_in_llc(
         !is_online(id) || is_idle(id)
     };
     let mut best: Option<usize> = None;
-    let mut span = topology.llc_span(prev) & !(1 << prev);
-    while span != 0 {
-        let cpu = span.trailing_zeros() as usize;
-        span &= span - 1;
-        if cpu >= MAX_CPUS || cpu == prev {
-            continue;
-        }
+    for cpu in topology.llc_span(prev).without(prev).iter() {
         let id = CpuId(cpu as u32);
         if !is_online(id) || !allowed(id) || !is_idle(id) {
             continue;
@@ -187,14 +181,16 @@ fn best_idle_core_in_llc(
 
 #[cfg(test)]
 mod tests {
+    extern crate alloc;
     use super::*;
-    use narf_scheduler::Scheduler;
+    use alloc::boxed::Box;
+    use narf_scheduler::{CpuMask, Scheduler, MAX_CPUS};
 
     /// Fabricated topology, built only through the public API: three
     /// cores on LLC 0, one core on LLC 1, one NUMA node. Core 2 is the
     /// most preferred, core 0 the least.
-    fn fabricated() -> SchedTopology {
-        let topology = SchedTopology::new();
+    fn fabricated() -> Box<SchedTopology> {
+        let topology = SchedTopology::new_boxed();
         for cpu in 0..8usize {
             topology.register(cpu, Some(cpu as u64 / 2), Some(if cpu < 6 { 0 } else { 1 }));
         }
@@ -226,14 +222,14 @@ mod tests {
     #[test]
     fn topology_queries_name_spans_and_ranking() {
         let topology = fabricated();
-        assert_eq!(topology.smt_mask(0), 0b11);
-        assert_eq!(topology.llc_span(0), 0b0011_1111);
-        assert_eq!(topology.llc_span(6), 0b1100_0000);
-        assert_eq!(topology.node_span(0), 0xff);
+        assert_eq!(topology.smt_mask(0), CpuMask::from_u64(0b11));
+        assert_eq!(topology.llc_span(0), CpuMask::from_u64(0b0011_1111));
+        assert_eq!(topology.llc_span(6), CpuMask::from_u64(0b1100_0000));
+        assert_eq!(topology.node_span(0), CpuMask::from_u64(0xff));
         assert_eq!(topology.core_prio(4), 186);
         assert!(topology.asym_prefer(4, 2));
         assert!(topology.asym_packing());
-        assert_eq!(topology.smt_mask(MAX_CPUS), 0);
+        assert!(topology.smt_mask(MAX_CPUS).is_empty());
     }
 
     #[test]

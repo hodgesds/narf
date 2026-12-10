@@ -1251,7 +1251,7 @@ pub fn aq_pci_func_alloc_irq(
     i: u32,
     _name: &str,
     irq_handler: AqIrqHandler,
-    affinity_mask: Option<u64>,
+    affinity_mask: Option<narf_lib::cpumask::CpuMask>,
 ) -> AqResult {
     let Some(p) = nic.pdev.as_ref() else {
         return Err(NicError::NotSupported);
@@ -1266,7 +1266,7 @@ pub fn aq_pci_func_alloc_irq(
     nic.lock().msix_entry_mask |= 1 << i;
     if p.msix_enabled() {
         if let (Some(mask), Some(v)) = (affinity_mask, p.pci_irq_vector(i)) {
-            let _ = narf_interrupts::affinity::irq_update_affinity_hint(v, Some(mask));
+            let _ = narf_interrupts::affinity::irq_update_affinity_hint(v, Some(&mask));
         }
     }
     Ok(())

@@ -18,18 +18,18 @@
 //! also never takes another NMI or IRQ. Lock-free throughout — the panicking
 //! CPU may hold any lock.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 
 use crate::dispatch::IrqStatus;
-
-const MAX: usize = narf_lib::percpu::MAX_CPUS;
 
 /// Set once by the panicking CPU; every NMI after that stops its CPU.
 static STOPPING: AtomicBool = AtomicBool::new(false);
 /// Logical id of the CPU that panicked (never stopped by its own NMI).
 static PANIC_CPU: AtomicU32 = AtomicU32::new(u32::MAX);
-/// Bit `n` = CPU `n` has stopped.
-static STOPPED: AtomicU64 = AtomicU64::new(0);
+/// The CPUs that have stopped.
+static STOPPED: AtomicCpuMask = AtomicCpuMask::new();
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 /// How long the panicking CPU waits for the others to acknowledge.
@@ -44,9 +44,7 @@ fn stop_nmi(_cookie: u64) -> IrqStatus {
     if cpu as u32 == PANIC_CPU.load(Ordering::Acquire) {
         return IrqStatus::None;
     }
-    if cpu < MAX {
-        STOPPED.fetch_or(1u64 << cpu, Ordering::AcqRel);
-    }
+    STOPPED.set(cpu, Ordering::AcqRel);
     // `stop_this_cpu`: interrupts off, halt forever. Still inside the NMI
     // handler, so NMIs stay blocked as well.
     narf_arch::halt_forever();
@@ -62,35 +60,27 @@ pub fn install() {
     narf_console::set_panic_stop_hook(stop_other_cpus);
 }
 
-/// Bitmask of the online CPUs other than `me` that have an APIC id.
-fn others(me: usize) -> u64 {
-    let mut mask = 0u64;
-    for cpu in 0..MAX {
-        if cpu == me || !narf_lib::smp::is_online(cpu as u32) {
-            continue;
-        }
-        if narf_acpi::apic_id_of_cpu(cpu).is_some() {
-            mask |= 1u64 << cpu;
-        }
-    }
-    mask
+/// The online CPUs other than `me` that have an APIC id.
+fn others(me: usize) -> CpuMask {
+    narf_lib::smp::online_bitmap()
+        .without(me)
+        .iter()
+        .filter(|&cpu| narf_acpi::apic_id_of_cpu(cpu).is_some())
+        .collect()
 }
 
 /// `smp_send_stop()`: NMI every other online CPU and wait (bounded) for each
-/// to report stopped. Returns `(targeted, stopped)` bitmasks. Runs once;
+/// to report stopped. Returns the `(targeted, stopped)` sets. Runs once;
 /// a second call (a panic on a CPU that is itself being stopped) returns at
 /// once.
-pub fn stop_other_cpus() -> (u64, u64) {
+pub fn stop_other_cpus() -> (CpuMask, CpuMask) {
     if STOPPING.swap(true, Ordering::AcqRel) {
-        return (0, STOPPED.load(Ordering::Acquire));
+        return (CpuMask::EMPTY, STOPPED.load(Ordering::Acquire));
     }
     let me = narf_lib::percpu::current_cpu();
     PANIC_CPU.store(me as u32, Ordering::Release);
     let targets = others(me);
-    for cpu in 0..MAX {
-        if targets & (1u64 << cpu) == 0 {
-            continue;
-        }
+    for cpu in targets.iter() {
         if let Some(apic) = narf_acpi::apic_id_of_cpu(cpu) {
             // SAFETY: the LAPIC was initialised at boot (this is installed
             // from its bring-up); an NMI IPI only interrupts the target.
@@ -98,7 +88,7 @@ pub fn stop_other_cpus() -> (u64, u64) {
         }
     }
     let deadline = narf_time::Deadline::after_ms(STOP_WAIT_MS);
-    while STOPPED.load(Ordering::Acquire) & targets != targets && !deadline.expired() {
+    while !STOPPED.contains_all(&targets, Ordering::Acquire) && !deadline.expired() {
         core::hint::spin_loop();
     }
     (targets, STOPPED.load(Ordering::Acquire))

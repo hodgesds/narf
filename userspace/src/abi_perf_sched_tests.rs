@@ -13,6 +13,7 @@ use crate::perf_event::sched::{
     NO_TASK,
 };
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::cpumask::CpuMask;
 
 const MS: u64 = 1_000_000;
 /// A base far from 0: a zero timestamp means "closed" in the ledger.
@@ -48,7 +49,7 @@ fn perf_task_times_follow_context_switches() -> TestResult {
     let mut idle = SchedState::<u8>::new();
     idle.task_ctx_in(1, TASK, T0, false);
     idle.times.start_enabled(1, T0 + 4 * MS);
-    if idle.times.read(T0 + 10 * MS) != (6 * MS, 0) || idle.ctx_cpus() != 1 << 1 {
+    if idle.times.read(T0 + 10 * MS) != (6 * MS, 0) || idle.ctx_cpus() != CpuMask::single(1) {
         return TestResult::Fail("enable inside a switched-in context miscounted");
     }
     TestResult::Pass
@@ -60,12 +61,14 @@ kernel_test_in!("syscall_abi/perf", perf_task_times_follow_context_switches);
 /// with the context, time_running does not, until the task runs on an
 /// E-core. An event bound to a CPU is filtered the same way elsewhere.
 fn perf_hybrid_filter_keeps_event_inactive() -> TestResult {
-    let atom_cpus = 0xff0u64; // i3-1220P: CPUs 4-11 are E-cores
+    // CPUs 4-11 are E-cores.
+    let atom_cpus = &CpuMask::from_u64(0xff0);
     if event_filter_match(-1, atom_cpus, 1)
         || !event_filter_match(-1, atom_cpus, 5)
         || event_filter_match(6, atom_cpus, 5)
         || !event_filter_match(5, atom_cpus, 5)
-        || !event_filter_match(-1, u64::MAX, 63)
+        || !event_filter_match(-1, &CpuMask::FULL, 63)
+        || !event_filter_match(-1, &CpuMask::FULL, narf_lib::percpu::MAX_CPUS - 1)
     {
         return TestResult::Fail("event_filter_match ignored the PMU's CPUs or the event CPU");
     }
@@ -84,7 +87,9 @@ fn perf_hybrid_filter_keeps_event_inactive() -> TestResult {
     if event_filter_match(-1, atom_cpus, 5) {
         state.install(5, slot(3), T0 + 20 * MS);
     }
-    if state.times.read(T0 + 25 * MS) != (15 * MS, 5 * MS) || state.active_cpus() != 1 << 5 {
+    if state.times.read(T0 + 25 * MS) != (15 * MS, 5 * MS)
+        || state.active_cpus() != CpuMask::single(5)
+    {
         return TestResult::Fail("cpu_atom event did not run on an E-core");
     }
     TestResult::Pass
@@ -184,7 +189,7 @@ fn perf_ctx_bookkeeping() -> TestResult {
     let mut state = SchedState::<u8>::new();
     state.task_ctx_in(4, TASK, 0, true);
     state.task_ctx_in(7, TASK + 1, 0, true);
-    if state.ctx_cpus() != (1 << 4) | (1 << 7) || state.ctx_task[7] != TASK + 1 {
+    if state.ctx_cpus() != CpuMask::from_u64((1 << 4) | (1 << 7)) || state.ctx_task[7] != TASK + 1 {
         return TestResult::Fail("context CPUs not recorded");
     }
     // A different task leaving CPU 4 does not clear TASK's context there.

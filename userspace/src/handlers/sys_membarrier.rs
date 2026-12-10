@@ -95,7 +95,7 @@ const SUPPORTED: i32 = ALL_CMDS & !UNSUPPORTED;
 /// of the caller's threads silently breaks the guarantee. The cost is
 /// bounded by the early-outs below, which Linux has too and which discard
 /// the single-threaded and uniprocessor cases before any IPI.
-fn expedited_targets() -> u64 {
+fn expedited_targets() -> narf_lib::cpumask::CpuMask {
     narf_lib::smp::online_bitmap()
 }
 
@@ -111,7 +111,7 @@ fn barrier_all() -> i64 {
     if narf_lib::smp::online_count() <= 1 {
         return 0;
     }
-    if narf_lib::smp::remote_barrier(expedited_targets()) {
+    if narf_lib::smp::remote_barrier(&expedited_targets()) {
         0
     } else {
         // Reported available at entry but unavailable now: a CPU came online

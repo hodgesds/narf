@@ -14167,8 +14167,8 @@ fn insert_task_stopped(task: u64, signum: u32) -> bool {
 }
 
 #[inline]
-fn prefer_resumed_child_handoff(online_cpu_bits: u64) -> bool {
-    online_cpu_bits.count_ones() > 1
+fn prefer_resumed_child_handoff(online: &narf_lib::cpumask::CpuMask) -> bool {
+    online.count() > 1
 }
 
 /// Raw pending-signal bitmask for `task` (no mask applied). Used by
@@ -15948,7 +15948,7 @@ pub fn __test_continue_stopped_task(task: u64) -> bool {
 /// Pure topology half of the resumed-child handoff policy.
 #[doc(hidden)]
 pub fn __test_prefer_resumed_child_handoff(online_cpu_bits: u64) -> bool {
-    prefer_resumed_child_handoff(online_cpu_bits)
+    prefer_resumed_child_handoff(&narf_lib::cpumask::CpuMask::from_u64(online_cpu_bits))
 }
 
 fn adjust_parent_child_count(old: Option<ChildLink>, new: Option<ChildLink>) {

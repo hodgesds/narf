@@ -19,7 +19,6 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_console::Writer;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::percpu::MAX_CPUS;
 use narf_memory::{PhysAddr, PhysFrame};
 use narf_scheduler::{Affinity, CpuId, TaskSpec};
 
@@ -248,10 +247,7 @@ fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
 fn smoke_frame_smp_canary_churn() -> TestResult {
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    let aps: alloc::vec::Vec<usize> = (0..MAX_CPUS)
-        .filter(|cpu| *cpu != me && live & (1u64 << cpu) != 0)
-        .take(MAX_WORKERS - 1)
-        .collect();
+    let aps: alloc::vec::Vec<usize> = live.without(me).iter().take(MAX_WORKERS - 1).collect();
     if aps.is_empty() {
         return TestResult::Skip("needs a second CPU that really came up");
     }

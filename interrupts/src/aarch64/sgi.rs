@@ -89,12 +89,9 @@ fn default_resched_handler() {
 
 /// The expedite kick for RCU (`sync_rcu_exp_select_cpus`' IPIs):
 /// [`SGI_RESCHED`] to every CPU in `mask`.
-fn rcu_expedite_kick(mask: u64) {
-    let mut mask = mask & narf_lib::smp::online_bitmap();
-    while mask != 0 {
-        let cpu = mask.trailing_zeros();
-        mask &= mask - 1;
-        send_resched(cpu);
+fn rcu_expedite_kick(mask: &narf_lib::cpumask::CpuMask) {
+    for cpu in (*mask & narf_lib::smp::online_bitmap()).iter() {
+        send_resched(cpu as u32);
     }
 }
 

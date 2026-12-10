@@ -56,9 +56,7 @@ fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
 fn peers() -> Vec<usize> {
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    (0..MAX_CPUS)
-        .filter(|cpu| *cpu != me && live & (1u64 << cpu) != 0)
-        .collect()
+    live.without(me).iter().collect()
 }
 
 fn pinned(cpu: usize) -> TaskSpec {
@@ -294,7 +292,7 @@ fn smoke_ipi_polling_idle_wakes_on_irq() -> TestResult {
     }
     let before = crate::x86_64::ipi::ever_received(cpu as u32);
     crate::x86_64::ipi::__publish_for_test(cpu as u32, 0xFFFF_FFFF_8000_6000, 1, 0);
-    crate::x86_64::apic::send_fixed_ipi(1u64 << cpu, VECTOR_TLB_SHOOTDOWN);
+    crate::x86_64::apic::send_fixed_ipi_cpu(cpu, VECTOR_TLB_SHOOTDOWN);
     let serviced = wait_for(20_000_000, || {
         crate::x86_64::ipi::ever_received(cpu as u32) > before
     });

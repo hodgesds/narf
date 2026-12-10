@@ -211,9 +211,10 @@ fn ms_from_now(ms: u64) -> u64 {
 /// Online CPUs other than the caller's, at most `n`.
 fn other_cpus(n: usize) -> Vec<u32> {
     let me = narf_lib::percpu::current_cpu() as u32;
-    let bits = narf_scheduler::online_cpu_set().bits();
-    (0..64u32)
-        .filter(|cpu| bits & (1u64 << cpu) != 0 && *cpu != me)
+    narf_scheduler::online_cpu_set()
+        .iter()
+        .map(|cpu| cpu.0)
+        .filter(|&cpu| cpu != me)
         .take(n)
         .collect()
 }

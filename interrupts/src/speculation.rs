@@ -9,6 +9,7 @@
 
 use core::sync::atomic::{AtomicU8, Ordering};
 use narf_arch::speculation::{configure_current_cpu, state, Policy, State};
+use narf_lib::cpumask::CpuMask;
 use narf_lib::smp;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -72,7 +73,7 @@ fn apply(cpu: usize, here: usize, vector: u8, policy: Policy) -> Result<(), Erro
             DISABLE
         };
         request.store(pending, Ordering::Release);
-        crate::x86_64::apic::send_fixed_ipi(1u64 << cpu, vector);
+        crate::x86_64::apic::send_fixed_ipi_cpu(cpu, vector);
         let start = narf_time::now_cycles();
         let timeout = narf_time::ns_to_cycles(100_000_000);
         let result = loop {
@@ -134,8 +135,8 @@ pub unsafe fn apply_all(policy: Policy) -> Result<(), Error> {
 /// machine policy for the transition, and disabling additionally requires
 /// that all workloads which can run on these CPUs belong to a trust domain
 /// permitting the weaker policy until it is restored.
-pub unsafe fn apply_to_mask(policy: Policy, mask: u64) -> Result<(), Error> {
-    transition(policy, false, mask)
+pub unsafe fn apply_to_mask(policy: Policy, mask: &CpuMask) -> Result<(), Error> {
+    transition(policy, false, *mask)
 }
 
 /// Read back and reassert the protected baseline on a fully protected CPU set.
@@ -149,18 +150,18 @@ pub fn reapply_protected() -> Result<(), Error> {
 /// protected baseline on the CPUs in `mask`. Refuses a domain that is not
 /// fully protected ([`Error::Busy`]); use [`apply_to_mask`] to restore a
 /// domain running `Disabled`.
-pub fn reapply_protected_mask(mask: u64) -> Result<(), Error> {
-    transition(Policy::Protected, true, mask)
+pub fn reapply_protected_mask(mask: &CpuMask) -> Result<(), Error> {
+    transition(Policy::Protected, true, *mask)
 }
 
-/// Mask of every logical CPU the kernel knows, or `None` when the count is
+/// Every logical CPU the kernel knows, or `None` when the count is
 /// unusable.
-fn all_cpus() -> Option<u64> {
+fn all_cpus() -> Option<CpuMask> {
     let count = smp::cpu_count();
-    if count == 0 || count as usize > smp::MAX_CPUS || count > 64 {
+    if count == 0 || count as usize > smp::MAX_CPUS {
         None
     } else {
-        Some(u64::MAX >> (64 - count))
+        Some(CpuMask::first_n(count as usize))
     }
 }
 
@@ -170,14 +171,19 @@ fn all_cpus() -> Option<u64> {
 /// requested policy move. Re-applying the policy a CPU already runs is a
 /// no-op success — there is no latch, counter, or one-way step anywhere in
 /// the transition, so enable/disable may repeat without limit.
-fn targets_for(policy: Policy, protected_only: bool, domain: u64, was_protected: u64) -> u64 {
+fn targets_for(
+    policy: Policy,
+    protected_only: bool,
+    domain: CpuMask,
+    was_protected: CpuMask,
+) -> CpuMask {
     if protected_only {
         domain
     } else {
         let desired = if policy == Policy::Protected {
             domain
         } else {
-            0
+            CpuMask::EMPTY
         };
         // Masked to the domain: `was_protected` is built from domain CPUs
         // only, but the XOR must never name a CPU outside it.
@@ -185,13 +191,13 @@ fn targets_for(policy: Policy, protected_only: bool, domain: u64, was_protected:
     }
 }
 
-fn transition(policy: Policy, protected_only: bool, domain: u64) -> Result<(), Error> {
+fn transition(policy: Policy, protected_only: bool, domain: CpuMask) -> Result<(), Error> {
     let mut guard = VECTOR.try_lock().ok_or(Error::Busy)?;
     let all = all_cpus().ok_or(Error::Unsupported)?;
-    if domain == 0 || domain & !all != 0 {
+    if domain.is_empty() || !domain.is_subset_of(&all) {
         return Err(Error::Unsupported);
     }
-    if smp::online_bitmap() & domain != domain {
+    if !domain.is_subset_of(&smp::online_bitmap()) {
         return Err(Error::Busy);
     }
     let count = smp::cpu_count() as usize;
@@ -199,13 +205,10 @@ fn transition(policy: Policy, protected_only: bool, domain: u64) -> Result<(), E
     if here >= count {
         return Err(Error::Busy);
     }
-    let mut was_protected = 0u64;
-    let mut remaining = domain;
-    while remaining != 0 {
-        let cpu = remaining.trailing_zeros() as usize;
-        remaining &= remaining - 1;
+    let mut was_protected = CpuMask::EMPTY;
+    for cpu in domain.iter() {
         match state(cpu) {
-            State::Protected => was_protected |= 1u64 << cpu,
+            State::Protected => was_protected.set(cpu),
             State::Disabled => {}
             State::Unsupported => return Err(Error::Unsupported),
             _ => return Err(Error::Failed),
@@ -215,10 +218,10 @@ fn transition(policy: Policy, protected_only: bool, domain: u64) -> Result<(), E
         return Err(Error::Busy);
     }
     let targets = targets_for(policy, protected_only, domain, was_protected);
-    if targets == 0 {
+    if targets.is_empty() {
         return Ok(());
     }
-    let vector = if targets & !(1u64 << here) != 0 {
+    let vector = if !targets.without(here).is_empty() {
         if !crate::x86_64::apic::x2apic_active() && !crate::x86_64::apic::mmio_remapped() {
             return Err(Error::Unsupported);
         }
@@ -235,34 +238,33 @@ fn transition(policy: Policy, protected_only: bool, domain: u64) -> Result<(), E
         targets,
         was_protected,
         policy,
-        || smp::online_bitmap() & domain == domain,
+        || domain.is_subset_of(&smp::online_bitmap()),
         |cpu, request| apply(cpu, here, vector, request),
     )
 }
 
 fn change_targets(
-    mut targets: u64,
-    was_protected: u64,
+    targets: CpuMask,
+    was_protected: CpuMask,
     policy: Policy,
     topology_stable: impl Fn() -> bool,
     mut set: impl FnMut(usize, Policy) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut touched = 0u64;
+    let mut touched = CpuMask::EMPTY;
+    let mut targets = targets.iter();
     let result = loop {
         if !topology_stable() {
             break Err(Error::Busy);
         }
-        if targets == 0 {
+        let Some(cpu) = targets.next() else {
             break Ok(());
-        }
-        let cpu = targets.trailing_zeros() as usize;
-        targets &= targets - 1;
+        };
         match set(cpu, policy) {
-            Ok(()) => touched |= 1u64 << cpu,
+            Ok(()) => touched.set(cpu),
             // Delivery was cancelled before the CPU touched its registers.
             Err(Error::Busy) => break Err(Error::Busy),
             Err(error) => {
-                touched |= 1u64 << cpu;
+                touched.set(cpu);
                 break Err(error);
             }
         }
@@ -271,10 +273,8 @@ fn change_targets(
         return result;
     }
     let mut result = result;
-    while touched != 0 {
-        let cpu = touched.trailing_zeros() as usize;
-        touched &= touched - 1;
-        let old = if was_protected & (1u64 << cpu) != 0 {
+    for cpu in touched.iter() {
+        let old = if was_protected.contains(cpu) {
             Policy::Protected
         } else {
             Policy::Disabled
@@ -291,8 +291,8 @@ fn rollback_on_partial_transition() -> narf_kernel_test::TestResult {
     let mut observed = [Policy::Protected; 3];
     let mut attempts = 0;
     let result = change_targets(
-        0b111,
-        0b111,
+        CpuMask::from_u64(0b111),
+        CpuMask::from_u64(0b111),
         Policy::Disabled,
         || true,
         |cpu, policy| {
@@ -310,8 +310,8 @@ fn rollback_on_partial_transition() -> narf_kernel_test::TestResult {
     }
     let mut calls = 0;
     let result = change_targets(
-        0b11,
-        0b11,
+        CpuMask::from_u64(0b11),
+        CpuMask::from_u64(0b11),
         Policy::Disabled,
         || true,
         |cpu, _| {
@@ -336,20 +336,31 @@ narf_kernel_test::kernel_test_in!("interrupts/speculation", rollback_on_partial_
 /// never a target, in either direction.
 fn masked_targets_only_move_differing_cpus() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
+    let m = CpuMask::from_u64;
+    let t = |policy, only, domain, was| targets_for(policy, only, m(domain), m(was)).low_u64();
     // Domain 0b0111: CPUs 0,1 protected, CPU 2 disabled.
-    if targets_for(Policy::Disabled, false, 0b0111, 0b0011) != 0b0011
-        || targets_for(Policy::Protected, false, 0b0111, 0b0011) != 0b0100
-        || targets_for(Policy::Disabled, false, 0b0111, 0b0111) != 0b0111
-        || targets_for(Policy::Protected, false, 0b0111, 0b0111) != 0
-        || targets_for(Policy::Disabled, false, 0b0111, 0) != 0
-        || targets_for(Policy::Protected, false, 0b0111, 0) != 0b0111
+    if t(Policy::Disabled, false, 0b0111, 0b0011) != 0b0011
+        || t(Policy::Protected, false, 0b0111, 0b0011) != 0b0100
+        || t(Policy::Disabled, false, 0b0111, 0b0111) != 0b0111
+        || t(Policy::Protected, false, 0b0111, 0b0111) != 0
+        || t(Policy::Disabled, false, 0b0111, 0) != 0
+        || t(Policy::Protected, false, 0b0111, 0) != 0b0111
         // Re-verify re-applies the whole domain, even already-protected CPUs.
-        || targets_for(Policy::Protected, true, 0b0111, 0b0111) != 0b0111
-        || targets_for(Policy::Protected, true, 0b0111, 0b0011) != 0b0111
+        || t(Policy::Protected, true, 0b0111, 0b0111) != 0b0111
+        || t(Policy::Protected, true, 0b0111, 0b0011) != 0b0111
         // CPUs outside the domain are never targets.
-        || targets_for(Policy::Disabled, false, 0b0011, 0b1111) != 0b0011
+        || t(Policy::Disabled, false, 0b0011, 0b1111) != 0b0011
     {
         return TestResult::Fail("masked transition targets the wrong CPUs");
+    }
+    // A domain past the first mask word moves like any other.
+    let top = smp::MAX_CPUS - 1;
+    let wide = CpuMask::single(top).with(0);
+    if targets_for(Policy::Disabled, false, wide, wide) != wide
+        || !targets_for(Policy::Protected, false, wide, wide).is_empty()
+        || targets_for(Policy::Protected, false, wide, CpuMask::single(0)) != CpuMask::single(top)
+    {
+        return TestResult::Fail("masked transition lost a CPU in a later mask word");
     }
     TestResult::Pass
 }

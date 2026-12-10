@@ -14,9 +14,9 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::Poll;
+use narf_lib::cpumask::CpuMask;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::percpu::MAX_CPUS;
 use narf_scheduler::{Affinity, CpuId, TaskSpec};
 
 /// How long a timer may fire after its expiry before it counts as delayed
@@ -41,9 +41,9 @@ fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
 }
 
 /// Every AP that really came up, as a mask.
-fn live_aps() -> u64 {
+fn live_aps() -> CpuMask {
     let me = narf_lib::percpu::current_cpu();
-    narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap() & !(1u64 << me)
+    (narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap()).without(me)
 }
 
 fn pinned(cpu: usize) -> TaskSpec {
@@ -56,7 +56,7 @@ fn pinned(cpu: usize) -> TaskSpec {
 /// Production timer setup for the duration of a test; [`Self::restore`]
 /// undoes the user-task SMP and tickless switches.
 struct ProdTimers {
-    aps: u64,
+    aps: CpuMask,
     user_smp: bool,
     installed_programmer: bool,
 }
@@ -64,7 +64,7 @@ struct ProdTimers {
 impl ProdTimers {
     /// `None` when the boot has no programmable clockevent or no AP stops
     /// its tick.
-    fn enter(aps: u64) -> Option<Self> {
+    fn enter(aps: CpuMask) -> Option<Self> {
         let installed_programmer =
             narf_interrupts::x86_64::apic::__test_install_hrtimer_programmer();
         if !narf_time::hrtimer::arm_callback_installed() {
@@ -80,8 +80,7 @@ impl ProdTimers {
         // pass through one.
         this.kick_aps();
         let tickless = wait_for(1_000_000_000, || {
-            (0..MAX_CPUS)
-                .any(|cpu| aps & (1u64 << cpu) != 0 && !narf_time::periodic_tick_wanted(cpu))
+            aps.iter().any(|cpu| !narf_time::periodic_tick_wanted(cpu))
         });
         if !tickless {
             this.restore();
@@ -95,7 +94,7 @@ impl ProdTimers {
         static WOKE: AtomicUsize = AtomicUsize::new(0);
         WOKE.store(0, Ordering::Release);
         let mut count = 0;
-        for cpu in (0..MAX_CPUS).filter(|cpu| self.aps & (1u64 << cpu) != 0) {
+        for cpu in self.aps.iter() {
             narf_scheduler::spawn_with_spec(
                 async {
                     WOKE.fetch_add(1, Ordering::AcqRel);
@@ -136,7 +135,7 @@ fn timer_fires_behind_stuck_cpu(masked: bool) -> TestResult {
     const EARLY_NS: u64 = 200_000_000;
     const SLEEP_NS: u64 = 300_000_000;
     let live = live_aps();
-    let mut aps = (0..MAX_CPUS).filter(|cpu| live & (1u64 << cpu) != 0);
+    let mut aps = live.iter();
     let (Some(held), Some(sleeper)) = (aps.next(), aps.next()) else {
         return TestResult::Skip("needs two APs that really came up");
     };
@@ -271,7 +270,7 @@ fn smoke_hrtimer_remote_earlier_event_rearms_by_ipi() -> TestResult {
     const DELAY_NS: u64 = 10_000_000;
     let me = narf_lib::percpu::current_cpu();
     let live = live_aps();
-    let Some(ap) = (0..MAX_CPUS).find(|cpu| live & (1u64 << cpu) != 0) else {
+    let Some(ap) = live.first() else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
     hrtimer::hrtimers_prepare_cpu(ap);
@@ -373,7 +372,7 @@ fn smoke_tmigr_global_timer_runs_on_active_cpu() -> TestResult {
     use narf_time::timer::{self, TimerList, TIMER_PINNED};
     let me = narf_lib::percpu::current_cpu();
     let live = live_aps();
-    let Some(ap) = (0..MAX_CPUS).find(|cpu| live & (1u64 << cpu) != 0) else {
+    let Some(ap) = live.first() else {
         return TestResult::Skip("needs a second CPU that really came up");
     };
     timer::timers_prepare_cpu(ap);

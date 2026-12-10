@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::sync::IrqSafeSpinLock;
 #[path = "perf_event_sched.rs"]
 pub(crate) mod sched;
@@ -61,7 +62,7 @@ static SAMPLE_DRAIN_READY: narf_lib::readiness::Readiness = narf_lib::readiness:
 // A producer publishes its slot before setting its CPU bit. Swapping the mask
 // before draining preserves publications that race the consumer for another
 // pass, without walking every CPU's empty queues on every syscall.
-static SAMPLE_DRAIN_CPUS: AtomicU64 = AtomicU64::new(0);
+static SAMPLE_DRAIN_CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 fn ensure_sample_drain_task() {
     if !SAMPLE_DRAIN_TASK_STARTED.swap(true, Ordering::AcqRel) {
@@ -79,7 +80,7 @@ fn ensure_sample_drain_task() {
 }
 
 fn queue_sample_drain(cpu: usize) {
-    SAMPLE_DRAIN_CPUS.fetch_or(1u64 << cpu, Ordering::Release);
+    SAMPLE_DRAIN_CPUS.set(cpu, Ordering::Release);
     // One IRQ-safe scheduler waker, retained in this cell. Unlike the legacy
     // global I/O wake hook this neither allocates nor scans/drops I/O wakers.
     SAMPLE_DRAIN_READY.set_event(1, 0, 1);
@@ -146,7 +147,7 @@ static PERF_MUX_ROTATE: [AtomicBool; narf_lib::percpu::MAX_CPUS] =
     [const { AtomicBool::new(false) }; narf_lib::percpu::MAX_CPUS];
 /// CPUs whose hrtimer base exists (`hrtimers_prepare_cpu` allocates, so it
 /// runs at open, never from a switch or an IRQ).
-static PERF_MUX_PREPARED: AtomicU64 = AtomicU64::new(0);
+static PERF_MUX_PREPARED: AtomicCpuMask = AtomicCpuMask::new();
 /// Counters whose event went away while they were live on another CPU.
 /// A counter can only be released on its own CPU; that CPU's mux timer
 /// releases these. At most one entry per hardware counter of the CPU.
@@ -166,18 +167,14 @@ static DEFERRED_EVENT_DROPS: [IrqSafeSpinLock<DeferredDrops>; narf_lib::percpu::
 /// open, where allocation is permitted.
 fn prepare_mux_timers() {
     let cpus = (narf_lib::smp::cpu_count().max(1) as usize).min(narf_lib::percpu::MAX_CPUS);
-    let mask = if cpus >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << cpus) - 1
-    };
-    if PERF_MUX_PREPARED.load(Ordering::Acquire) & mask == mask {
+    let mask = CpuMask::first_n(cpus);
+    if PERF_MUX_PREPARED.contains_all(&mask, Ordering::Acquire) {
         return;
     }
     for cpu in 0..cpus {
         narf_time::hrtimer::hrtimers_prepare_cpu(cpu);
     }
-    PERF_MUX_PREPARED.fetch_or(mask, Ordering::AcqRel);
+    PERF_MUX_PREPARED.fetch_or(&mask, Ordering::AcqRel);
 }
 
 /// Linux `perf_mux_hrtimer_restart`: arm `cpu`'s rotation timer one
@@ -185,7 +182,7 @@ fn prepare_mux_timers() {
 /// after a scheduling pass left a flexible group waiting.
 fn perf_mux_hrtimer_restart(cpu: usize) {
     PERF_MUX_ROTATE[cpu].store(true, Ordering::Release);
-    if PERF_MUX_PREPARED.load(Ordering::Acquire) & (1u64 << cpu) == 0
+    if !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire)
         || PERF_MUX_ACTIVE[cpu].swap(true, Ordering::AcqRel)
     {
         return;
@@ -208,9 +205,7 @@ fn perf_mux_hrtimer_restart(cpu: usize) {
 /// on that CPU (scheduling an enabled event in, releasing a counter).
 /// Asynchronous, so it is safe under any lock.
 fn perf_mux_kick(cpu: usize) {
-    if cpu >= narf_lib::percpu::MAX_CPUS
-        || PERF_MUX_PREPARED.load(Ordering::Acquire) & (1u64 << cpu) == 0
-    {
+    if cpu >= narf_lib::percpu::MAX_CPUS || !PERF_MUX_PREPARED.contains(cpu, Ordering::Acquire) {
         return;
     }
     PERF_MUX_ACTIVE[cpu].store(true, Ordering::Release);
@@ -358,7 +353,7 @@ fn perf_mux_pass(cpu: usize, registry: &[Weak<PerfEventFile>], rotate: bool, in_
 #[cfg(target_arch = "x86_64")]
 static PMI_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
 #[cfg(target_arch = "x86_64")]
-static PMI_ROUTED_CPUS: AtomicU64 = AtomicU64::new(0);
+static PMI_ROUTED_CPUS: AtomicCpuMask = AtomicCpuMask::new();
 #[cfg(target_arch = "x86_64")]
 static REMOTE_PMU_VECTOR: IrqSafeSpinLock<Option<u8>> = IrqSafeSpinLock::new(None);
 #[cfg(target_arch = "x86_64")]
@@ -834,8 +829,8 @@ fn x86_sample_slot(counter: &narf_arch::x86_64::pmu::PmuCounter) -> usize {
 #[derive(Clone, Copy, Debug)]
 struct CoreEvent {
     pmu: narf_arch::x86_64::pmu_hybrid::CorePmu,
-    /// `hybrid_pmu->supported_cpus` (bit N = CPU N), captured at open.
-    cpus: u64,
+    /// `hybrid_pmu->supported_cpus`, captured at open.
+    cpus: CpuMask,
     class: narf_arch::x86_64::pmu_hybrid::CounterClass,
     hw: narf_arch::x86_64::pmu_hybrid::HwEvent,
 }
@@ -1143,7 +1138,7 @@ fn remote_pmu_call(
     mailbox
         .state
         .store(RemotePmuMailbox::READY, Ordering::Release);
-    narf_interrupts::x86_64::apic::send_fixed_ipi(1u64 << cpu, vector);
+    narf_interrupts::x86_64::apic::send_fixed_ipi_cpu(cpu, vector);
     let start = narf_arch::x86_64::tsc::rdtsc();
     while mailbox.state.load(Ordering::Acquire) != RemotePmuMailbox::DONE {
         if narf_arch::x86_64::tsc::rdtsc().wrapping_sub(start) >= REMOTE_PMU_CALL_TIMEOUT_TICKS {
@@ -1173,13 +1168,13 @@ fn remote_pmu_call(
 /// A CPU of `cpus` on which to validate an event at open: this CPU when its
 /// PMU covers it, otherwise the first online CPU that it does.
 #[cfg(target_arch = "x86_64")]
-fn validation_cpu(cpus: u64) -> Option<usize> {
+fn validation_cpu(cpus: &CpuMask) -> Option<usize> {
     let here = narf_lib::percpu::current_cpu();
-    if here < 64 && cpus & (1u64 << here) != 0 {
+    if cpus.contains(here) {
         return Some(here);
     }
-    (0..narf_lib::percpu::MAX_CPUS.min(64))
-        .find(|&cpu| cpus & (1u64 << cpu) != 0 && narf_lib::smp::is_online(cpu as u32))
+    cpus.iter()
+        .find(|&cpu| narf_lib::smp::is_online(cpu as u32))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2250,12 +2245,12 @@ impl PerfEventFile {
     }
 
     /// The CPUs this event's PMU counts on (`hybrid_pmu->supported_cpus`).
-    fn pmu_cpus(&self) -> u64 {
+    fn pmu_cpus(&self) -> CpuMask {
         #[cfg(target_arch = "x86_64")]
         if let Some(core) = self.core_event {
             return core.cpus;
         }
-        u64::MAX
+        CpuMask::FULL
     }
 
     fn leader_event(&self) -> Option<&PerfEventFile> {
@@ -2271,7 +2266,7 @@ impl PerfEventFile {
         state.task_ctx_in(cpu, task, now, enabled);
         if enabled
             && !self.is_slot_event()
-            && sched::event_filter_match(self.target_cpu, u64::MAX, cpu)
+            && sched::event_filter_match(self.target_cpu, &CpuMask::FULL, cpu)
         {
             state.times.start_running(cpu, now);
         }
@@ -2358,32 +2353,29 @@ impl PerfEventFile {
         // The enabling task runs here, so its context is switched in now
         // even when the event appeared after it last switched in.
         let here = self.tracks_task(task);
-        let mut remote = 0u64;
+        let mut remote = CpuMask::EMPTY;
         {
             let mut state = self.sched.lock();
             if here && !state.ctx_in(cpu) {
                 state.ctx_task[cpu] = task;
                 CPU_CTX_TASK[cpu].store(task, Ordering::Release);
             }
-            let mut cpus = state.ctx_cpus();
-            while cpus != 0 {
-                let ctx_cpu = cpus.trailing_zeros() as usize;
-                cpus &= cpus - 1;
+            let cpus = state.ctx_cpus();
+            for ctx_cpu in cpus.iter() {
                 if !self.is_slot_event() {
                     state.times.start_enabled(ctx_cpu, now);
-                    if sched::event_filter_match(self.target_cpu, u64::MAX, ctx_cpu) {
+                    if sched::event_filter_match(self.target_cpu, &CpuMask::FULL, ctx_cpu) {
                         state.times.start_running(ctx_cpu, now);
                     }
                 } else if ctx_cpu == cpu {
                     state.times.start_enabled(cpu, now);
                 } else {
-                    remote |= 1u64 << ctx_cpu;
+                    remote.set(ctx_cpu);
                 }
             }
         }
-        while remote != 0 {
-            perf_mux_kick(remote.trailing_zeros() as usize);
-            remote &= remote - 1;
+        for remote_cpu in remote.iter() {
+            perf_mux_kick(remote_cpu);
         }
         if self.is_slot_event() && self.sched.lock().ctx_in(cpu) {
             self.sched_in_now(cpu, now);
@@ -2411,10 +2403,8 @@ impl PerfEventFile {
         if !self.is_slot_event() {
             return;
         }
-        let mut cpus = self.sched.lock().active_cpus();
-        while cpus != 0 {
-            let cpu = cpus.trailing_zeros() as usize;
-            cpus &= cpus - 1;
+        let cpus = self.sched.lock().active_cpus();
+        for cpu in cpus.iter() {
             let command = RemotePmuCommand::Event(self as *const Self as usize, op);
             if remote_pmu_call(cpu, command).is_err() {
                 // No cross-CPU call on this APIC: the owner's mux timer
@@ -2607,7 +2597,7 @@ impl PerfEventFile {
         };
         if !self.is_slot_event()
             || !self.enabled.load(Ordering::Acquire)
-            || !sched::event_filter_match(self.target_cpu, core.cpus, cpu)
+            || !sched::event_filter_match(self.target_cpu, &core.cpus, cpu)
         {
             return true;
         }
@@ -2853,7 +2843,7 @@ impl PerfEventFile {
         };
         if !self.is_slot_event()
             || !self.enabled.load(Ordering::Acquire)
-            || !sched::event_filter_match(self.target_cpu, u64::MAX, cpu)
+            || !sched::event_filter_match(self.target_cpu, &CpuMask::FULL, cpu)
         {
             return true;
         }
@@ -3012,14 +3002,12 @@ impl PerfEventFile {
             let remote = {
                 let mut state = self.sched.lock();
                 state.times.stop_all(now);
-                state.active_cpus() & !(1u64 << cpu)
+                state.active_cpus().without(cpu)
             };
             if self.is_slot_event() {
                 self.sched_out_on(cpu);
-                let mut remote = remote;
-                while remote != 0 {
-                    perf_mux_kick(remote.trailing_zeros() as usize);
-                    remote &= remote - 1;
+                for remote_cpu in remote.iter() {
+                    perf_mux_kick(remote_cpu);
                 }
             }
         }
@@ -3038,7 +3026,7 @@ impl PerfEventFile {
         if self.enabled.load(Ordering::Acquire)
             || self.core_event.is_none()
             || self.sample_period.load(Ordering::Acquire) == 0
-            || self.sched.lock().active_cpus() != 0
+            || !self.sched.lock().active_cpus().is_empty()
         {
             return Err(FsError::Unsupported);
         }
@@ -3051,7 +3039,7 @@ impl PerfEventFile {
             // slot on a CPU of the event's PMU to validate the backend's real
             // width/preload.
             let core = self.core_event.unwrap();
-            let cpu = validation_cpu(core.cpus).ok_or(FsError::Unsupported)?;
+            let cpu = validation_cpu(&core.cpus).ok_or(FsError::Unsupported)?;
             let counter = allocate_core_on(cpu, core, self.counts_kernel(), self.counts_user())
                 .map_err(|_| FsError::Unsupported)?;
             let armed = arm_pmu_on(counter, period);
@@ -3081,7 +3069,7 @@ impl PerfEventFile {
         }
         let cpu = narf_lib::percpu::current_cpu();
         let state = self.sched.lock();
-        if state.active_cpus() & !(1u64 << cpu) != 0 {
+        if !state.active_cpus().without(cpu).is_empty() {
             // Reprogramming another CPU's PMU requires a synchronous IPI
             // rendezvous; never report success without it.
             return Err(FsError::Unsupported);
@@ -4140,10 +4128,8 @@ pub(crate) fn on_thread_exit(_pid: u64, tid: u64) {
         if event.target_task != u64::MAX && event.tracks_task(tid) {
             let now = narf_time::monotonic_ns();
             let mut state = event.sched.lock();
-            let mut cpus = state.ctx_cpus();
-            while cpus != 0 {
-                let cpu = cpus.trailing_zeros() as usize;
-                cpus &= cpus - 1;
+            let cpus = state.ctx_cpus();
+            for cpu in cpus.iter() {
                 if state.ctx_task[cpu] != tid {
                     continue;
                 }
@@ -4501,8 +4487,10 @@ fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
         vector
     };
     drop(slot);
-    let cpu_bit = 1u64.checked_shl(cpu as u32).ok_or(())?;
-    if PMI_ROUTED_CPUS.load(Ordering::Acquire) & cpu_bit != 0 {
+    if cpu >= narf_lib::percpu::MAX_CPUS {
+        return Err(());
+    }
+    if PMI_ROUTED_CPUS.contains(cpu, Ordering::Acquire) {
         return Ok(());
     }
     match remote_pmu_call(cpu, RemotePmuCommand::RoutePmi(vector)).map_err(|_| ())? {
@@ -4510,7 +4498,7 @@ fn ensure_pmi_route_on(cpu: usize) -> Result<(), ()> {
             result.map_err(|_| ())?;
             // A missing MMIO mapping must remain retryable. Concurrent first
             // callers program the same vector before publishing success.
-            PMI_ROUTED_CPUS.fetch_or(cpu_bit, Ordering::Release);
+            PMI_ROUTED_CPUS.set(cpu, Ordering::Release);
             Ok(())
         }
         _ => unreachable!("route-PMI command returned the wrong reply"),
@@ -4570,26 +4558,26 @@ pub(crate) fn sample_registry_unlocked_for_test() -> bool {
 
 #[cfg(feature = "kernel-test")]
 pub(crate) fn sample_drain_pending_for_test() -> bool {
-    SAMPLE_DRAIN_CPUS.load(Ordering::Acquire) != 0
+    !SAMPLE_DRAIN_CPUS.is_empty(Ordering::Acquire)
 }
 
 pub(crate) fn drain_irq_samples() {
     if ACTIVE_PERF_EVENTS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let cpus = SAMPLE_DRAIN_CPUS.swap(0, Ordering::AcqRel);
-    if cpus != 0 {
-        drain_irq_samples_active(cpus);
+    let cpus = SAMPLE_DRAIN_CPUS.take(Ordering::AcqRel);
+    if !cpus.is_empty() {
+        drain_irq_samples_active(&cpus);
     }
 }
 
 #[inline(never)]
-fn drain_irq_samples_active(cpus: u64) {
+fn drain_irq_samples_active(cpus: &CpuMask) {
     let mut notify = false;
     let mut snapshot = DrainSnapshot::new();
     {
         for (cpu, buckets) in PENDING_LOSSES.iter().enumerate() {
-            if cpus & (1u64 << cpu) == 0 {
+            if !cpus.contains(cpu) {
                 continue;
             }
             for bucket in buckets {
@@ -4617,7 +4605,7 @@ fn drain_irq_samples_active(cpus: u64) {
         }
     }
     for (source_cpu, pending_ring) in PENDING_SAMPLES.iter().enumerate() {
-        if cpus & (1u64 << source_cpu) == 0 {
+        if !cpus.contains(source_cpu) {
             continue;
         }
         for pending in pending_ring {
@@ -4687,7 +4675,7 @@ fn drain_irq_samples_active(cpus: u64) {
         }
     }
     for (cpu, buckets) in PENDING_TRACE_LOSSES.iter().enumerate() {
-        if cpus & (1u64 << cpu) == 0 {
+        if !cpus.contains(cpu) {
             continue;
         }
         for bucket in buckets {
@@ -4711,7 +4699,7 @@ fn drain_irq_samples_active(cpus: u64) {
         }
     }
     for (source_cpu, pending_ring) in PENDING_TRACES.iter().enumerate() {
-        if cpus & (1u64 << source_cpu) == 0 {
+        if !cpus.contains(source_cpu) {
             continue;
         }
         for pending in pending_ring {
@@ -5053,7 +5041,7 @@ fn ctx_sched_pass(
             && event.is_slot_event()
             && event.is_group_leader()
             && ctx.contains(event, cpu)
-            && sched::event_filter_match(event.target_cpu, event.pmu_cpus(), cpu)
+            && sched::event_filter_match(event.target_cpu, &event.pmu_cpus(), cpu)
     };
 
     // A CPU context is always switched in on its CPU: its enabled events are
@@ -6105,7 +6093,7 @@ pub fn sys_perf_event_open(ctx: &mut dyn TrapContext) {
             // the opener may sit on the other core type.
             let Some(route_cpu) = pmu_counter
                 .map(|counter| counter.cpu as usize)
-                .or_else(|| validation_cpu(core.cpus))
+                .or_else(|| validation_cpu(&core.cpus))
             else {
                 ctx.set_return(errno_ret(EOPNOTSUPP));
                 return;
@@ -6420,7 +6408,7 @@ fn validate_core_event(
     let target = if cpu >= 0 {
         Some(cpu as usize)
     } else {
-        validation_cpu(event.cpus)
+        validation_cpu(&event.cpus)
     };
     let Some(target) = target else {
         return Ok(());

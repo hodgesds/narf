@@ -37,6 +37,7 @@ use core::sync::atomic::{compiler_fence, AtomicU64, AtomicU8, Ordering};
 
 use narf_arch::x86_64::msr::{rdmsr, wrmsr};
 use narf_lib::clockevent_scale::ClockEventScale;
+use narf_lib::cpumask::CpuMask;
 
 const IA32_APIC_BASE: u32 = 0x0000_001B;
 
@@ -854,7 +855,7 @@ impl narf_time::clockevent::ClockEvent for LapicClockEvent {
 }
 
 /// Broadcast IPI sender for x2APIC. Installed once at boot via
-/// `clockevent::set_broadcast_sender`. Iterates set bits in
+/// `clockevent::set_broadcast_sender`. Iterates the CPUs in
 /// `cpu_mask`, composes an ICR for each, and delivers a fixed-vector
 /// IPI at `vector` — via APIC_ICR_MSR under x2APIC, or the xAPIC
 /// ICR_HI/ICR_LO MMIO pair when it is not active.
@@ -867,16 +868,24 @@ impl narf_time::clockevent::ClockEvent for LapicClockEvent {
 ///   [15]     Trigger Mode (0 = edge)
 ///   [19:18]  Dest Shorthand (00 = no shorthand, use [63:32])
 ///   [63:32]  Destination APIC ID (x2APIC: full 32-bit)
-fn x2apic_broadcast(cpu_mask: u64, vector: u8) {
-    // KVM PV_SEND_IPI: the whole target set in ONE hypercall instead of a
-    // vmexit-per-target ICR loop (either mode below). Falls through to the
-    // architectural paths off-KVM, if a target's APIC ID is outside the
-    // hypercall's 64-bit window, or if the host rejects the call.
-    if let Some(apic_mask) = apic_mask_of(cpu_mask) {
-        if narf_memory::kvm_pv::pv_send_ipi(apic_mask, vector) {
-            return;
-        }
+fn x2apic_broadcast(cpu_mask: &CpuMask, vector: u8) {
+    // KVM PV_SEND_IPI: the whole target set in one hypercall per
+    // 128-APIC-ID window instead of a vmexit-per-target ICR loop (either
+    // mode below). Off-KVM, or from the first window the host rejects,
+    // the remaining targets go through the architectural paths.
+    let rest = match pv_send_ipi_mask(cpu_mask, vector) {
+        None => return,
+        Some(0) => *cpu_mask,
+        Some(from) => cpu_mask.and_not(&CpuMask::first_n(from)),
+    };
+    for cpu in rest.iter() {
+        send_fixed_ipi_icr(cpu, vector);
     }
+}
+
+/// One fixed-vector IPI to logical CPU `cpu` through the ICR.
+fn send_fixed_ipi_icr(cpu: usize, vector: u8) {
+    let apic = dest_apic_of_cpu(cpu as u32);
     if !X2APIC_ACTIVE.load(Ordering::Acquire) {
         // xAPIC MMIO fallback. Same ICR fields as below, but split
         // across two 32-bit registers: ICR_HI carries the destination
@@ -893,33 +902,26 @@ fn x2apic_broadcast(cpu_mask: u64, vector: u8) {
         // `interrupts/ipi` smokes hit under `-x2apic`) or, if a peer
         // happens to drain the bit by polling, lets execution continue
         // with a stale TLB entry live on another core.
-        let mut m = cpu_mask;
-        while m != 0 {
-            let apic = dest_apic_of_cpu(m.trailing_zeros());
-            m &= m - 1;
-            // SAFETY: LAPIC MMIO reached via `lapic_reg`; ICR writes are
-            // architectural. `xapic_icr_send` serialises on Delivery
-            // Status, which keeps a second target's ICR_LO from overwriting
-            // an IPI still in flight (SDM Vol 3 §10.6.1), and masks
-            // interrupts across the register pair.
-            unsafe { xapic_icr_send((apic & 0xFF) << 24, u32::from(vector) | (1 << 14)) };
-        }
+        //
+        // An APIC ID above 0xFF cannot be named here; a CPU with one is
+        // never started without x2APIC, so none is online to target.
+        debug_assert!(apic <= 0xFF, "xAPIC IPI to APIC ID {apic}");
+        // SAFETY: LAPIC MMIO reached via `lapic_reg`; ICR writes are
+        // architectural. `xapic_icr_send` serialises on Delivery
+        // Status, which keeps a second target's ICR_LO from overwriting
+        // an IPI still in flight (SDM Vol 3 §10.6.1), and masks
+        // interrupts across the register pair.
+        unsafe { xapic_icr_send((apic & 0xFF) << 24, u32::from(vector) | (1 << 14)) };
         return;
     }
-    let mut m = cpu_mask;
-    while m != 0 {
-        let apic = dest_apic_of_cpu(m.trailing_zeros());
-        m &= m - 1;
-        // Fixed delivery, edge-triggered, level-assert,
-        // physical destination, no shorthand. Dest in high
-        // 32 bits (x2APIC full APIC ID).
-        let icr: u64 = (vector as u64)
-            | (1u64 << 14)             // level = assert
-            | ((apic as u64) << 32); // destination APIC id
-                                     // SAFETY: x2APIC confirmed active above.
-        unsafe {
-            wrmsr_icr(icr);
-        }
+    // Fixed delivery, edge-triggered, level-assert, physical destination,
+    // no shorthand. Dest in high 32 bits (x2APIC full APIC ID).
+    let icr: u64 = (vector as u64)
+        | (1u64 << 14)             // level = assert
+        | ((apic as u64) << 32); // destination APIC id
+                                 // SAFETY: x2APIC confirmed active above.
+    unsafe {
+        wrmsr_icr(icr);
     }
 }
 
@@ -932,21 +934,47 @@ fn dest_apic_of_cpu(cpu: u32) -> u32 {
     narf_acpi::apic_id_of_cpu(cpu as usize).unwrap_or(cpu)
 }
 
-/// `cpu_mask` (bit = logical CPU) as a bitmap of destination APIC IDs, the
-/// form `KVM_HC_SEND_IPI` takes. `None` when an APIC ID is >= 64 and does
-/// not fit the single-window call.
-fn apic_mask_of(cpu_mask: u64) -> Option<u64> {
-    let mut out = 0u64;
-    let mut m = cpu_mask;
-    while m != 0 {
-        let apic = dest_apic_of_cpu(m.trailing_zeros());
-        m &= m - 1;
-        if apic >= 64 {
-            return None;
-        }
-        out |= 1u64 << apic;
+/// Linux `__send_ipi_mask` (`arch/x86/kernel/kvm.c`): `KVM_HC_SEND_IPI` over
+/// `cpu_mask`, one hypercall per window of [`PV_IPI_CLUSTER`] consecutive
+/// APIC IDs. The window grows down while the lowest ID still keeps the
+/// highest inside it, and is flushed when the next ID falls outside.
+///
+/// `None`: every target was sent. `Some(cpu)`: PV IPIs are off or the host
+/// rejected a window, and the CPUs of `cpu_mask` from logical CPU `cpu` on
+/// still need an IPI (CPUs are visited in order, so every one below `cpu`
+/// was in an accepted window).
+///
+/// [`PV_IPI_CLUSTER`]: narf_memory::kvm_pv::PV_IPI_CLUSTER
+fn pv_send_ipi_mask(cpu_mask: &CpuMask, vector: u8) -> Option<usize> {
+    use narf_memory::kvm_pv::{pv_send_ipi, pv_send_ipi_active, PV_IPI_CLUSTER};
+    if !pv_send_ipi_active() {
+        return Some(0);
     }
-    Some(out)
+    let mut bitmap = 0u128;
+    let (mut min, mut max) = (0u32, 0u32);
+    // First logical CPU of the window being built.
+    let mut window_cpu = 0usize;
+    for cpu in cpu_mask.iter() {
+        let apic = dest_apic_of_cpu(cpu as u32);
+        if bitmap == 0 {
+            (min, max, window_cpu) = (apic, apic, cpu);
+        } else if apic < min && max - apic < PV_IPI_CLUSTER {
+            bitmap <<= min - apic;
+            min = apic;
+        } else if apic > min && apic < min + PV_IPI_CLUSTER {
+            max = max.max(apic);
+        } else {
+            if !pv_send_ipi(bitmap, min, vector) {
+                return Some(window_cpu);
+            }
+            (min, max, window_cpu, bitmap) = (apic, apic, cpu, 0);
+        }
+        bitmap |= 1u128 << (apic - min);
+    }
+    if !pv_send_ipi(bitmap, min, vector) {
+        return Some(window_cpu);
+    }
+    None
 }
 
 /// Send a fixed-vector IPI to every CPU in `cpu_mask`. Thin public
@@ -956,8 +984,20 @@ fn apic_mask_of(cpu_mask: u64) -> Option<u64> {
 /// next timer tick. Fire-and-forget (no ack), edge-triggered fixed
 /// delivery. Routes through the xAPIC ICR when x2APIC is not active.
 #[inline]
-pub fn send_fixed_ipi(cpu_mask: u64, vector: u8) {
+pub fn send_fixed_ipi(cpu_mask: &CpuMask, vector: u8) {
     x2apic_broadcast(cpu_mask, vector);
+}
+
+/// [`send_fixed_ipi`] to the one logical CPU `cpu`.
+#[inline]
+pub fn send_fixed_ipi_cpu(cpu: usize, vector: u8) {
+    if narf_memory::kvm_pv::pv_send_ipi_active() {
+        let apic = dest_apic_of_cpu(cpu as u32);
+        if narf_memory::kvm_pv::pv_send_ipi(1, apic, vector) {
+            return;
+        }
+    }
+    send_fixed_ipi_icr(cpu, vector);
 }
 
 /// Global singleton for registration with the clockevent registry.

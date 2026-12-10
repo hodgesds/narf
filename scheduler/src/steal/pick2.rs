@@ -11,9 +11,9 @@ const MAX_BACKOFF_NS: u64 = 1_000_000;
 
 #[repr(align(64))]
 struct SearchState {
-    online: u64,
+    online: CpuMask,
     generation: u64,
-    tiers: [u64; 3],
+    tiers: [CpuMask; 3],
     random: u64,
     retry_at: u64,
     delay: u64,
@@ -24,9 +24,9 @@ struct SearchState {
 impl SearchState {
     fn new(cpu: usize) -> Self {
         Self {
-            online: 0,
+            online: CpuMask::EMPTY,
             generation: u64::MAX,
-            tiers: [0; 3],
+            tiers: [CpuMask::EMPTY; 3],
             random: (cpu as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
             retry_at: 0,
             delay: 0,
@@ -36,52 +36,53 @@ impl SearchState {
     }
 
     fn refresh(&mut self, thief: CpuId, context: &StealContext<'_>) {
-        self.online = context.online_mask & !(1u64 << thief.0);
+        self.online = context.online_mask.without(thief.0 as usize);
         self.generation = context.topology_generation;
         let llc = context.llc_id(thief);
         let node = context.numa_node(thief);
-        let mut local = 0;
-        let mut numa = 0;
+        let mut local = CpuMask::EMPTY;
+        let mut numa = CpuMask::EMPTY;
         // Cold: only CPU online/topology publication invalidates these sets.
         // Runnable/idle changes do not rebuild them or add enqueue writes.
-        for cpu in cpus_in(self.online) {
-            let bit = 1u64 << cpu.0;
+        for cpu in cpus_in(&self.online) {
             if llc.is_some() && context.llc_id(cpu) == llc {
-                local |= bit;
+                local.set(cpu.0 as usize);
             } else if node.is_some() && context.numa_node(cpu) == node {
-                numa |= bit;
+                numa.set(cpu.0 as usize);
             }
         }
-        self.tiers = [local, numa, self.online & !local & !numa];
+        self.tiers = [local, numa, self.online.and_not(&local).and_not(&numa)];
         self.retry_at = 0;
         self.delay = 0;
         self.misses = 0;
     }
 
     fn plan(&mut self, thief: CpuId, context: &StealContext<'_>) -> Option<SearchPlan> {
-        if self.online != context.online_mask & !(1u64 << thief.0)
+        if self.online != context.online_mask.without(thief.0 as usize)
             || self.generation != context.topology_generation
         {
             self.refresh(thief, context);
         }
-        if self.online == 0 || context.now_cycles() < self.retry_at {
+        if self.online.is_empty() || context.now_cycles() < self.retry_at {
             return None;
         }
         let mut pairs = [[None; 2]; 3];
         for (pair, mut mask) in pairs.iter_mut().zip(self.tiers) {
             for slot in pair {
-                if mask == 0 {
+                let count = mask.count();
+                if count == 0 {
                     break;
                 }
                 // Private per-CPU xorshift64* state: no shared RNG counter.
                 self.random ^= self.random >> 12;
                 self.random ^= self.random << 25;
                 self.random ^= self.random >> 27;
-                let rank =
-                    self.random.wrapping_mul(0x2545_f491_4f6c_dd1d) % u64::from(mask.count_ones());
-                let cpu = CpuId(select_bit(mask, rank as u32));
-                *slot = Some(cpu);
-                mask &= !(1u64 << cpu.0);
+                let rank = self.random.wrapping_mul(0x2545_f491_4f6c_dd1d) % count as u64;
+                let Some(cpu) = mask.nth(rank as usize) else {
+                    break;
+                };
+                *slot = Some(CpuId(cpu as u32));
+                mask.clear(cpu);
             }
         }
         Some(SearchPlan {
@@ -119,27 +120,9 @@ impl SearchState {
     }
 }
 
-/// Select the rank-th set bit in six bounded steps, without enumerating CPUs.
-fn select_bit(mut mask: u64, mut rank: u32) -> u32 {
-    debug_assert!(rank < mask.count_ones());
-    let mut offset = 0;
-    for width in [32, 16, 8, 4, 2, 1] {
-        let lower = mask & ((1u64 << width) - 1);
-        let count = lower.count_ones();
-        if rank < count {
-            mask = lower;
-        } else {
-            rank -= count;
-            mask >>= width;
-            offset += width;
-        }
-    }
-    offset
-}
-
 struct SearchPlan {
     pairs: [[Option<CpuId>; 2]; 3],
-    online: u64,
+    online: CpuMask,
     full: bool,
     cursor: u32,
 }
@@ -202,7 +185,7 @@ impl StealStrategy for Pick2Steal {
         // No policy-state lock spans a queue sample or core migration visitor.
         let mut moved = false;
         let mut saw_work = false;
-        let mut attempted = 0;
+        let mut attempted = CpuMask::EMPTY;
         'tiers: for pair in plan.pairs {
             let load = |cpu: Option<CpuId>| {
                 let cpu = cpu?;
@@ -220,7 +203,7 @@ impl StealStrategy for Pick2Steal {
             }
             for (cpu, _) in choices.into_iter().flatten() {
                 saw_work = true;
-                attempted |= 1u64 << cpu.0;
+                attempted.set(cpu.0 as usize);
                 if visit(cpu) {
                     moved = true;
                     break 'tiers;
@@ -231,10 +214,12 @@ impl StealStrategy for Pick2Steal {
             // Ignore advisory load/idle hints during full coverage: stale
             // false negatives must not hide work indefinitely. Rotate across
             // every online peer, including remote NUMA/cache domains.
-            for offset in 1..=MAX_CPUS as u32 {
-                let cpu = CpuId((plan.cursor + offset) % MAX_CPUS as u32);
-                let bit = 1u64 << cpu.0;
-                if plan.online & !attempted & bit != 0 && visit(cpu) {
+            for cpu in plan
+                .online
+                .and_not(&attempted)
+                .iter_wrap(plan.cursor as usize + 1)
+            {
+                if visit(CpuId(cpu as u32)) {
                     moved = true;
                     break;
                 }
@@ -252,10 +237,19 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     fn pick2_sparse_masks_select_distinct_peers() -> TestResult {
-        for mask in [1, 1u64 << 63, 0x8000_0000_0000_0081, u64::MAX, 0xaaaa_5555] {
-            let expected: Vec<_> = cpus_in(mask).map(|cpu| cpu.0).collect();
+        let top = narf_lib::percpu::MAX_CPUS - 1;
+        for mask in [
+            CpuMask::from_u64(1),
+            CpuMask::from_u64(1u64 << 63),
+            CpuMask::from_u64(0x8000_0000_0000_0081),
+            CpuMask::from_u64(u64::MAX),
+            CpuMask::from_u64(0xaaaa_5555),
+            CpuMask::single(top).with(3),
+            CpuMask::FULL,
+        ] {
+            let expected: Vec<_> = cpus_in(&mask).map(|cpu| cpu.0 as usize).collect();
             for (rank, &cpu) in expected.iter().enumerate() {
-                if select_bit(mask, rank as u32) != cpu {
+                if mask.nth(rank) != Some(cpu) {
                     return TestResult::Fail("bit selection skipped or repeated a CPU");
                 }
             }
@@ -267,7 +261,7 @@ mod tests {
     fn pick2_prefers_load_and_releases_policy_lock() -> TestResult {
         let policy = Pick2Steal::new();
         let context = StealContext::new(
-            0b110,
+            CpuMask::from_u64(0b110),
             &|_| false,
             &|_| true,
             &|_| Some(0),
@@ -298,7 +292,7 @@ mod tests {
         let now = Cell::new(0);
         let clock = || now.get();
         let mut context = StealContext::new(
-            0b1110,
+            CpuMask::from_u64(0b1110),
             &|_| true,
             &|_| false,
             &|_| None,
@@ -317,7 +311,7 @@ mod tests {
         if !found {
             return TestResult::Fail("stale hints hid sparse work from full coverage");
         }
-        context.online_mask = 1 << 5;
+        context.online_mask = CpuMask::single(5);
         context.topology_generation = context.topology_generation.wrapping_add(1);
         found = false;
         for _ in 0..FULL_SCAN_AFTER_MISSES {

@@ -1216,7 +1216,7 @@ pub mod narf_interrupts {
 
         pub fn irq_update_affinity_hint(
             _vector: u8,
-            _mask: Option<u64>,
+            _mask: Option<&crate::os::narf_lib::cpumask::CpuMask>,
         ) -> Result<(), AffinityError> {
             Ok(())
         }

@@ -6,13 +6,12 @@
 
 //! Per-CPU cache geometry and the online logical CPUs sharing each cache.
 
-use super::{
-    bitmap_list, cpumask_pb, get_or_create_child, kobject_add_attr, sysfs_cpu_node, Kobject,
-};
+use super::{cpu_list, cpumask_pb, get_or_create_child, kobject_add_attr, sysfs_cpu_node, Kobject};
 use alloc::{format, sync::Arc};
 use narf_arch::x86_64::cache_topology::{cpu_caches, cpu_cluster_id, CacheKind, CacheLevel};
+use narf_lib::cpumask::CpuMask;
 
-pub(super) fn cluster(topo: &Kobject, cpu: u32, n: u32, smt: u64) -> u64 {
+pub(super) fn cluster(topo: &Kobject, cpu: u32, n: u32, smt: &CpuMask) -> CpuMask {
     let id = cpu_cluster_id(cpu as usize);
     // Linux x86_64's BAD_APICID (asm/apicdef.h) is the ABI value for an
     // unknown cluster. match_l2c() uses the SMT mask in this case.
@@ -27,29 +26,27 @@ pub(super) fn cluster(topo: &Kobject, cpu: u32, n: u32, smt: u64) -> u64 {
     })
 }
 
-fn cluster_mask(id: Option<u32>, n: u32, smt: u64, peer_id: impl Fn(u32) -> Option<u32>) -> u64 {
-    let Some(id) = id else { return smt };
+fn cluster_mask(
+    id: Option<u32>,
+    n: u32,
+    smt: &CpuMask,
+    peer_id: impl Fn(u32) -> Option<u32>,
+) -> CpuMask {
+    let Some(id) = id else { return *smt };
     (0..n)
         .filter(|&peer| peer_id(peer) == Some(id))
-        .fold(0, |mask, peer| mask | (1 << peer))
+        .map(|peer| peer as usize)
+        .collect()
 }
 
-fn shared_mask(cpu: u32, mut online: u64, is_peer: impl Fn(usize) -> bool) -> u64 {
-    if online & (1u64 << cpu) == 0 {
-        return 0;
+fn shared_mask(cpu: u32, online: CpuMask, is_peer: impl Fn(usize) -> bool) -> CpuMask {
+    if !online.contains(cpu as usize) {
+        return CpuMask::EMPTY;
     }
-    let mut mask = 0;
-    while online != 0 {
-        let peer = online.trailing_zeros();
-        online &= online - 1;
-        if is_peer(peer as usize) {
-            mask |= 1u64 << peer;
-        }
-    }
-    mask
+    online.iter().filter(|&peer| is_peer(peer)).collect()
 }
 
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, cpu: u32, n: u32, online_mask: fn() -> u64) {
+pub(super) fn populate(cpu_dir: &Arc<Kobject>, cpu: u32, n: u32, online_mask: fn() -> CpuMask) {
     let leaves = cpu_caches(cpu as usize);
     if leaves.is_empty() {
         return;
@@ -72,7 +69,7 @@ fn populate_index(
     geometry: CacheLevel,
     id: u32,
     n: u32,
-    shared: impl Fn() -> u64 + Send + Sync + Copy + 'static,
+    shared: impl Fn() -> CpuMask + Send + Sync + Copy + 'static,
 ) {
     for (name, value) in [
         ("id", id),
@@ -93,16 +90,17 @@ fn populate_index(
         format!("{}K\n", geometry.size_bytes / 1024)
     });
     kobject_add_attr(index, "shared_cpu_map", move || {
-        format!("{}\n", cpumask_pb(shared().into(), n))
+        format!("{}\n", cpumask_pb(&shared(), n))
     });
     kobject_add_attr(index, "shared_cpu_list", move || {
-        bitmap_list(shared(), n as usize)
+        cpu_list(&shared(), n as usize)
     });
 }
 
 fn smoke_sysfs_cache_index() -> narf_kernel_test::TestResult {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::Ordering;
     use narf_kernel_test::TestResult;
+    use narf_lib::cpumask::AtomicCpuMask;
     let geometry = CacheLevel {
         level: 3,
         kind: CacheKind::Unified,
@@ -114,8 +112,8 @@ fn smoke_sysfs_cache_index() -> narf_kernel_test::TestResult {
         fully_assoc: false,
         apic_ids_sharing: 16,
     };
-    static ONLINE: AtomicU64 = AtomicU64::new(0);
-    ONLINE.store(0b111 | (1 << 35), Ordering::Relaxed);
+    static ONLINE: AtomicCpuMask = AtomicCpuMask::new();
+    ONLINE.store(&CpuMask::from_u64(0b111 | (1 << 35)), Ordering::Relaxed);
     let index = Kobject::new_root("index3");
     populate_index(&index, geometry, 5, 36, || {
         shared_mask(2, ONLINE.load(Ordering::Relaxed), |peer| {
@@ -138,11 +136,11 @@ fn smoke_sysfs_cache_index() -> narf_kernel_test::TestResult {
             return TestResult::Fail("incorrect cache attribute or mode");
         }
     }
-    ONLINE.store(0b110, Ordering::Relaxed);
+    ONLINE.store(&CpuMask::from_u64(0b110), Ordering::Relaxed);
     if index.attr_show("shared_cpu_list").as_deref() != Some("2\n") {
         return TestResult::Fail("offline cache peers remain visible");
     }
-    ONLINE.store(1, Ordering::Relaxed);
+    ONLINE.store(&CpuMask::single(0), Ordering::Relaxed);
     if index.attr_show("shared_cpu_list").as_deref() != Some("\n")
         || index.has_attr("write_policy")
         || index.has_attr("allocation_policy")
@@ -154,8 +152,9 @@ fn smoke_sysfs_cache_index() -> narf_kernel_test::TestResult {
         1 => Some(8),
         _ => None,
     };
-    if cluster_mask(Some(16), 5, 1, cluster_id) != 0b1001
-        || cluster_mask(None, 5, 0b110, cluster_id) != 0b110
+    let m = CpuMask::from_u64;
+    if cluster_mask(Some(16), 5, &m(1), cluster_id) != m(0b1001)
+        || cluster_mask(None, 5, &m(0b110), cluster_id) != m(0b110)
     {
         return TestResult::Fail("cluster masks lost a sparse L2 peer or the SMT fallback");
     }

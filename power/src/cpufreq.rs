@@ -256,7 +256,7 @@ struct PerCpu {
     policy: Policy,
 }
 
-const MAX_CPUS: usize = 64;
+const MAX_CPUS: usize = narf_lib::percpu::MAX_CPUS;
 static PERCPU: IrqSafeSpinLock<[PerCpu; MAX_CPUS]> = IrqSafeSpinLock::new(
     [PerCpu {
         last_desired: 0,

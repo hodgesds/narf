@@ -104,13 +104,14 @@ impl Topology {
         self.cpu_pmu[..self.cpus].get(cpu).copied()
     }
 
-    /// The CPUs a core PMU covers (`supported_cpus`): bit N = CPU N.
-    pub fn cpus_of(&self, pmu: CorePmu) -> u64 {
+    /// The CPUs a core PMU covers (`supported_cpus`).
+    pub fn cpus_of(&self, pmu: CorePmu) -> narf_lib::cpumask::CpuMask {
         self.cpu_pmu[..self.cpus]
             .iter()
             .enumerate()
             .filter(|&(_, &owner)| owner == pmu)
-            .fold(0, |mask, (cpu, _)| mask | (1 << cpu))
+            .map(|(cpu, _)| cpu)
+            .collect()
     }
 
     /// The core PMU registered with `type_id`, if any.
@@ -246,8 +247,8 @@ mod tests {
         let topo = topology_from(&i3_1220p(), true);
         if !topo.hybrid
             || topo.pmus() != [CorePmu::Core, CorePmu::Atom]
-            || topo.cpus_of(CorePmu::Core) != 0x00f
-            || topo.cpus_of(CorePmu::Atom) != 0xff0
+            || topo.cpus_of(CorePmu::Core) != narf_lib::cpumask::CpuMask::from_u64(0x00f)
+            || topo.cpus_of(CorePmu::Atom) != narf_lib::cpumask::CpuMask::from_u64(0xff0)
             || topo.pmu_by_type(4) != Some(CorePmu::Core)
             || topo.pmu_by_type(PERF_TYPE_CPU_ATOM) != Some(CorePmu::Atom)
             || topo.pmu_by_type(5).is_some()
@@ -260,7 +261,7 @@ mod tests {
         let amd = topology_from(&i3_1220p(), false);
         if plain.hybrid
             || plain.pmus() != [CorePmu::Cpu]
-            || plain.cpus_of(CorePmu::Cpu) != 0xf
+            || plain.cpus_of(CorePmu::Cpu) != narf_lib::cpumask::CpuMask::from_u64(0xf)
             || amd.hybrid
         {
             return TestResult::Fail("non-hybrid parts have one cpu PMU");

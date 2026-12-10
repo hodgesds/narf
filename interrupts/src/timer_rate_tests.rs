@@ -77,7 +77,7 @@ fn dump_timers(cpu: usize) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn kick(mask: u64) {
+fn kick(mask: &narf_lib::cpumask::CpuMask) {
     crate::x86_64::apic::send_fixed_ipi(mask, crate::VECTOR_RESCHED);
 }
 
@@ -97,12 +97,12 @@ fn smoke_idle_timer_interrupt_rate_is_linux_like() -> TestResult {
         if aps.is_empty() {
             return TestResult::Skip("no AP runs a one-shot LAPIC tick");
         }
-        let mask = aps.iter().fold(0u64, |m, &c| m | (1u64 << c));
+        let mask: narf_lib::cpumask::CpuMask = aps.iter().copied().collect();
         let nohz_was = narf_time::nohz_idle_enabled();
         // A normal boot runs tickless idle (`nohz` defaults on); the APs pick
         // it up the next time they go idle.
         narf_time::set_nohz_idle_enabled(true);
-        kick(mask);
+        kick(&mask);
         spin_for(SETTLE_NS);
         let count = |c: usize| crate::fire_count_on_cpu(crate::VECTOR_TIMER, c);
         let before: Vec<u64> = aps.iter().map(|&c| count(c)).collect();
@@ -112,7 +112,7 @@ fn smoke_idle_timer_interrupt_rate_is_linux_like() -> TestResult {
         let after: Vec<u64> = aps.iter().map(|&c| count(c)).collect();
         narf_time::set_nohz_idle_enabled(nohz_was);
         // Every AP restarts the tick the harness boot runs it with.
-        kick(mask);
+        kick(&mask);
         let mut w = narf_console::Writer;
         let mut over = Vec::new();
         let _ = write!(
@@ -174,7 +174,7 @@ fn smoke_busy_ap_ticks_at_hz() -> TestResult {
         },
         ap as u32,
     );
-    kick(1u64 << ap);
+    kick(&narf_lib::cpumask::CpuMask::single(ap));
     let started = narf_time::monotonic_ns() + 1_000_000_000;
     while !RUNNING.load(Ordering::Acquire) && narf_time::monotonic_ns() < started {
         core::hint::spin_loop();

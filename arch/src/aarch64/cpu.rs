@@ -16,8 +16,8 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-/// See `cpu::MAX_CPUS` in the cross-arch surface.
-pub const MAX_CPUS: usize = 64;
+/// Maximum logical CPUs: narf-lib's single definition, re-exported.
+pub use narf_lib::percpu::MAX_CPUS;
 
 /// Affinity-id → logical-id table. Initialised to all-1s (sentinel
 /// "unmapped"). The BSP is registered at boot via

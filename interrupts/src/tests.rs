@@ -227,8 +227,8 @@ fn smoke_tlb_shootdown_bridge_smp_fanout() -> TestResult {
     }
     let self_cpu = narf_lib::percpu::current_cpu() as u32;
     let total = narf_lib::smp::cpu_count();
-    let targets = narf_lib::smp::online_bitmap() & !(1u64 << (self_cpu & 63));
-    let mut snap = [0u64; narf_lib::percpu::MAX_CPUS];
+    let targets = narf_lib::smp::online_bitmap().without(self_cpu as usize);
+    let mut snap = alloc::vec![0u64; total as usize];
     for cpu in 0..total {
         if cpu == self_cpu {
             continue;
@@ -243,7 +243,7 @@ fn smoke_tlb_shootdown_bridge_smp_fanout() -> TestResult {
     // Test the bridge with an explicit mask. The production memory path may
     // intentionally defer parked CPUs until scheduler wake; that residency /
     // idle policy is covered independently in memory/tlb_shootdown.
-    crate::ipi_fanout_bridge(req, targets);
+    crate::ipi_fanout_bridge(req, &targets);
     let mut spins = 0u32;
     loop {
         let mut all_advanced = true;
@@ -287,7 +287,12 @@ fn smoke_tlb_shootdown_target_mask_excludes_unselected_peer() -> TestResult {
 
     // SAFETY: x2APIC is active and the shootdown vector is installed.
     unsafe {
-        ipi::shoot_range_mask(0xFFFF_FFFF_8000_4000, 1, 0, 1u64 << (target & 63));
+        ipi::shoot_range_mask(
+            0xFFFF_FFFF_8000_4000,
+            1,
+            0,
+            &narf_lib::cpumask::CpuMask::single(target as usize),
+        );
     }
 
     if ipi::ever_received(target) != target_before + 1 {
@@ -2147,8 +2152,8 @@ fn smoke_ipi_shootdown_tag_only_request_routes() -> TestResult {
     }
     let self_cpu = narf_lib::percpu::current_cpu() as u32;
     let total = narf_lib::smp::cpu_count();
-    let targets = narf_lib::smp::online_bitmap() & !(1u64 << (self_cpu & 63));
-    let mut snap = [0u64; narf_lib::percpu::MAX_CPUS];
+    let targets = narf_lib::smp::online_bitmap().without(self_cpu as usize);
+    let mut snap = alloc::vec![0u64; total as usize];
     for cpu in 0..total {
         if cpu == self_cpu {
             continue;
@@ -2157,7 +2162,7 @@ fn smoke_ipi_shootdown_tag_only_request_routes() -> TestResult {
     }
     // Exercise the tag-only bridge with an explicit target set. Residency and
     // scheduler-idle filtering are memory-policy concerns covered separately.
-    crate::ipi_fanout_bridge(tlb_shootdown::ShootdownRequest::for_tag(3), targets);
+    crate::ipi_fanout_bridge(tlb_shootdown::ShootdownRequest::for_tag(3), &targets);
     let mut spins = 0u32;
     loop {
         let mut all = true;

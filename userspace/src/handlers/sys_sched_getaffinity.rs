@@ -28,10 +28,8 @@ pub(crate) fn sys_sched_getaffinity(ctx: &mut dyn TrapContext) {
     let pid = args.arg0 as i32;
     let len = args.arg1 as u32;
     let out = args.arg2;
-    // `nr_cpu_ids` — one past the highest possible CPU. NARF's mask is one
-    // `unsigned long`, so every CPU fits in 64 bits.
-    let online = narf_scheduler::online_cpu_set().bits();
-    let nr_cpu_ids = (64 - online.leading_zeros()).max(1);
+    // `nr_cpu_ids` — one past the highest possible CPU.
+    let nr_cpu_ids = narf_lib::smp::cpu_id_bound().max(1) as u32;
     // The mask is an array of `unsigned long`, or of `compat_ulong_t` for an
     // i386 call (`compat_sys_sched_getaffinity`): `len` must be a multiple
     // of that word, and the copy is `min(len, cpumask_size())` bytes either
@@ -52,10 +50,11 @@ pub(crate) fn sys_sched_getaffinity(ctx: &mut dyn TrapContext) {
         return;
     };
     let effective = mask.intersection(narf_scheduler::online_cpu_set());
-    let bytes = effective.bits().to_ne_bytes();
+    let mut bytes = [0u8; narf_lib::percpu::MAX_CPUS / 8];
+    effective.mask().write_le_bytes(&mut bytes);
     // `retlen = min(len, cpumask_size())`: `len` is a non-zero multiple of
-    // the word, so a compat caller may ask for 4 bytes of the 8-byte mask.
-    let retlen = (len as usize).min(bytes.len());
+    // the word, so a compat caller may ask for 4 bytes of an 8-byte mask.
+    let retlen = (len as usize).min(narf_lib::smp::cpumask_size());
     // SAFETY: copy_to_user range-validates (including NULL) and
     // SMAP-brackets the write.
     if unsafe { copy_to_user(out, &bytes[..retlen]) }.is_err() {

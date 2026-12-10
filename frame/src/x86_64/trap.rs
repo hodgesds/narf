@@ -404,10 +404,11 @@ mod stall_wd {
         let p = params();
         const RCU_CRITICAL_NS: u64 = 1_000_000_000;
         let rcu_stalled = narf_rcu::stalled_cpu_mask(now_ns, RCU_CRITICAL_NS);
-        if rcu_stalled != 0 && !RCU_REPORTED.swap(true, Ordering::Relaxed) {
+        if !rcu_stalled.is_empty() && !RCU_REPORTED.swap(true, Ordering::Relaxed) {
             let _ = writeln!(
                 TrapWriter,
-                "STALL-WD: RCU quiescent-state timeout mask={rcu_stalled:#x}"
+                "STALL-WD: RCU quiescent-state timeout cpus={}",
+                rcu_stalled.list()
             );
             dump();
             // Linux warns on an RCU CPU stall and continues, and panics only
@@ -939,7 +940,7 @@ mod stall_wd {
         // wait for the samples.
         {
             let before: [u64; MAXC] = core::array::from_fn(|c| NMI_SEQ[c].load(Ordering::Acquire));
-            let mut targeted: u64 = 0;
+            let mut targeted = narf_lib::cpumask::CpuMask::EMPTY;
             for cpu in 0..MAXC {
                 if cpu == reporter || (cpu != 0 && !narf_lib::smp::is_online(cpu as u32)) {
                     continue;
@@ -953,19 +954,17 @@ mod stall_wd {
                     unsafe {
                         narf_interrupts::x86_64::apic::send_nmi_ipi(apic);
                     }
-                    targeted |= 1u64 << cpu;
+                    targeted.set(cpu);
                 }
             }
-            if targeted != 0 {
+            if !targeted.is_empty() {
                 let now0 = narf_scheduler::narf_time::now_cycles();
                 let deadline =
                     now0.wrapping_add(narf_scheduler::narf_time::ns_to_cycles(2_000_000));
                 while narf_scheduler::narf_time::now_cycles() < deadline {
                     let mut pending = false;
-                    for cpu in 0..MAXC {
-                        if targeted & (1u64 << cpu) != 0
-                            && NMI_SEQ[cpu].load(Ordering::Acquire) == before[cpu]
-                        {
+                    for cpu in targeted.iter() {
+                        if NMI_SEQ[cpu].load(Ordering::Acquire) == before[cpu] {
                             pending = true;
                         }
                     }

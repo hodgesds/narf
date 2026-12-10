@@ -6,8 +6,8 @@
 //!
 //! Mirrors the aarch64 SGI design: each sender publishes one request
 //! in its source-owned lane, marks itself in every target CPU's pending
-//! bitmap, sends x2APIC IPIs to newly non-empty targets, and waits for
-//! every selected CPU to set its completion bit.
+//! set, sends x2APIC IPIs to newly non-empty targets, and waits for
+//! every selected CPU to acknowledge.
 //!
 //! Shootdowns synchronously wait for completion because callers may reclaim or
 //! reuse a physical frame as soon as this function returns. The target bitmap
@@ -15,8 +15,9 @@
 //!
 //! Vector: `VECTOR_TLB_SHOOTDOWN` (0xF0).
 
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
+use narf_lib::cpumask::{CpuMask, PendingCpus};
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -45,19 +46,21 @@ impl RequestLane {
 }
 
 const _: () = assert!(core::mem::size_of::<RequestLane>() == 64);
-const _: () = assert!(MAX_CPUS <= u64::BITS as usize);
 
 static REQUESTS: [RequestLane; MAX_CPUS] = [const { RequestLane::new() }; MAX_CPUS];
 
-/// Bit `source` means that source CPU has a published request in this target's
-/// slot. `fetch_or` coalesces concurrent publishers into one IPI; `swap(0)` in
-/// the handler atomically claims the complete batch.
-static PENDING_SENDERS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// CPU `source` in a target's set means that source has a published request
+/// in its lane for this target. [`PendingCpus::post`] coalesces concurrent
+/// publishers into one IPI (only the poster that makes the set non-empty
+/// kicks); [`PendingCpus::take`] in the handler claims the complete batch.
+static PENDING_SENDERS: [PendingCpus; MAX_CPUS] = [const { PendingCpus::new() }; MAX_CPUS];
 
-/// Per-source completion bitmap. Target CPU `n` sets bit `n` only after it has
-/// applied that source's request. The source does not reuse its lane until all
-/// requested target bits are visible.
-static COMPLETED_TARGETS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Per-source acknowledgement count. A target adds one only after it has
+/// applied that source's request, and claims each publication exactly once,
+/// so the source does not reuse its lane until the count reaches its target
+/// count. A counter rather than a per-source target bitmap keeps this
+/// `O(MAX_CPUS)` instead of `O(MAX_CPUS²)` bits.
+static COMPLETED_ACKS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
 /// Serialize only nested/concurrent publishers from the same CPU. Different
 /// source CPUs retain fully parallel request lanes; the IRQ-safe guard also
@@ -140,11 +143,9 @@ pub fn invpcid_path_taken() -> u64 {
 /// peer without sending an IPI so it stays pending for sampling.
 pub fn pending_tag(cpu: u32) -> u16 {
     let target = (cpu as usize).min(MAX_CPUS - 1);
-    let sources = PENDING_SENDERS[target].load(Ordering::Acquire);
-    if sources == 0 {
+    let Some(source) = PENDING_SENDERS[target].peek().first() else {
         return 0;
-    }
-    let source = sources.trailing_zeros() as usize;
+    };
     REQUESTS[source].tag.load(Ordering::Relaxed)
 }
 
@@ -159,7 +160,7 @@ pub fn __publish_for_test(cpu: u32, va: u64, pages: u64, tag: u16) {
     REQUESTS[source].tag.store(tag, Ordering::Relaxed);
     REQUESTS[source].pages.store(pages, Ordering::Relaxed);
     REQUESTS[source].va.store(va, Ordering::Relaxed);
-    PENDING_SENDERS[target].fetch_or(1u64 << source, Ordering::Release);
+    PENDING_SENDERS[target].post(source);
 }
 
 /// Test-only helper: clear a peer CPU's pending bit and source lane. Used to
@@ -169,7 +170,16 @@ pub fn __publish_for_test(cpu: u32, va: u64, pages: u64, tag: u16) {
 pub fn __clear_for_test(cpu: u32) {
     let target = (cpu as usize).min(MAX_CPUS - 1);
     let source = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
-    PENDING_SENDERS[target].fetch_and(!(1u64 << source), Ordering::AcqRel);
+    // Claim the whole set and re-post everyone else (the set has no
+    // single-member removal). A real request claimed here and re-posted
+    // after the target's IPI already found the set empty needs a new kick.
+    let mut kick = false;
+    for other in PENDING_SENDERS[target].take().without(source).iter() {
+        kick |= PENDING_SENDERS[target].post(other);
+    }
+    if kick {
+        apic::send_fixed_ipi_cpu(target, crate::VECTOR_TLB_SHOOTDOWN);
+    }
     REQUESTS[source].tag.store(0, Ordering::Relaxed);
     REQUESTS[source].pages.store(0, Ordering::Relaxed);
     REQUESTS[source].va.store(0, Ordering::Relaxed);
@@ -314,16 +324,14 @@ unsafe fn apply_request(va: u64, pages: u64, tag: u16) {
 #[inline]
 pub unsafe fn on_shootdown_irq() {
     let target = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
-    let mut sources = PENDING_SENDERS[target].swap(0, Ordering::AcqRel);
-    while sources != 0 {
-        let source = sources.trailing_zeros() as usize;
-        sources &= sources - 1;
+    let sources = PENDING_SENDERS[target].take();
+    for source in sources.iter() {
         let request = &REQUESTS[source];
         let va = request.va.load(Ordering::Relaxed);
         let pages = request.pages.load(Ordering::Relaxed);
         let tag = request.tag.load(Ordering::Relaxed);
 
-        // SAFETY: this source bit was acquired from PENDING_SENDERS, whose
+        // SAFETY: this source was acquired from PENDING_SENDERS, whose
         // release publication follows the complete request tuple.
         unsafe { apply_request(va, pages, tag) };
 
@@ -331,7 +339,7 @@ pub unsafe fn on_shootdown_irq() {
             .ever_received
             .fetch_add(1, Ordering::Relaxed);
         IPI_STATS[target].ack_count.fetch_add(1, Ordering::Relaxed);
-        COMPLETED_TARGETS[source].fetch_or(1u64 << target, Ordering::Release);
+        COMPLETED_ACKS[source].fetch_add(1, Ordering::Release);
     }
 }
 
@@ -353,7 +361,7 @@ pub unsafe fn on_shootdown_irq() {
 #[inline]
 pub unsafe fn poll_pending_shootdown() {
     let target = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
-    if PENDING_SENDERS[target].load(Ordering::Acquire) == 0 {
+    if PENDING_SENDERS[target].is_empty() {
         return;
     }
     // SAFETY: same contract as the IRQ-path handler; this CPU owns the target
@@ -399,7 +407,7 @@ pub unsafe fn shoot_full() {
     // SAFETY: caller contract; the sentinel is routed by the handler and
     // the mask is narrowed to online peers by `shoot_range_mask`.
     unsafe {
-        shoot_full_mask(u64::MAX);
+        shoot_full_mask(&CpuMask::FULL);
     }
 }
 
@@ -408,7 +416,7 @@ pub unsafe fn shoot_full() {
 ///
 /// # Safety
 /// Same preconditions as [`shoot_full`].
-pub unsafe fn shoot_full_mask(target_mask: u64) {
+pub unsafe fn shoot_full_mask(target_mask: &CpuMask) {
     // SAFETY: caller contract; the non-canonical sentinel cannot collide
     // with an ordinary VA request.
     unsafe {
@@ -425,7 +433,7 @@ pub unsafe fn shoot_full_mask(target_mask: u64) {
 pub unsafe fn shoot_range(va: u64, pages: u64, tag: u16) {
     // SAFETY: caller contract; `shoot_range_mask` removes self/offline bits.
     unsafe {
-        shoot_range_mask(va, pages, tag, u64::MAX);
+        shoot_range_mask(va, pages, tag, &CpuMask::FULL);
     }
 }
 
@@ -440,11 +448,10 @@ pub unsafe fn shoot_range(va: u64, pages: u64, tag: u16) {
 /// # Safety
 /// Same preconditions as [`shoot_range`]. The request shape must be one
 /// understood by [`apply_request`].
-unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: u64) {
+unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuMask) {
     let source = narf_lib::percpu::current_cpu().min(MAX_CPUS - 1);
-    let source_bit = 1u64 << source;
-    let mut targets = target_mask & narf_lib::smp::online_bitmap() & !source_bit;
-    if targets == 0 {
+    let mut targets = (*target_mask & narf_lib::smp::online_bitmap()).without(source);
+    if targets.is_empty() {
         return;
     }
     // KVM PV_TLB_FLUSH: a peer vCPU the host has scheduled out cannot touch
@@ -456,43 +463,39 @@ unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: u64) {
     // shootdown stalls for the remainder of the preempted vCPU's host
     // timeslice. Losing the CAS race means the vCPU is being scheduled back
     // in — it stays in `targets` and gets the IPI like any running peer.
-    let mut scan = targets;
-    while scan != 0 {
-        let target = scan.trailing_zeros() as usize;
-        scan &= scan - 1;
+    let scan = targets;
+    for target in scan.iter() {
         if narf_memory::kvm_pv::try_flush_preempted(target) {
-            targets &= !(1u64 << target);
+            targets.clear(target);
         }
     }
-    if targets == 0 {
+    if targets.is_empty() {
         return;
     }
+    let want = targets.count() as u32;
 
     // IRQs remain masked while this source lane is live. Besides preventing a
     // nested local publisher from reusing the tuple, that makes current_cpu()
     // stable until every selected target has acknowledged it.
     let _outgoing = OUTGOING[source].lock();
 
-    COMPLETED_TARGETS[source].store(0, Ordering::Relaxed);
+    COMPLETED_ACKS[source].store(0, Ordering::Relaxed);
     let request = &REQUESTS[source];
     request.tag.store(tag, Ordering::Relaxed);
     request.pages.store(pages, Ordering::Relaxed);
     request.va.store(va, Ordering::Relaxed);
 
-    // A release publication of the source bit makes the complete tuple visible
-    // to the target's acquire swap. Only a transition from an empty target
-    // bitmap needs a new IPI: an already-pending IPI/poller will drain the bit.
-    let mut pending = targets;
-    let mut kick = 0u64;
-    while pending != 0 {
-        let target = pending.trailing_zeros() as usize;
-        pending &= pending - 1;
-        if PENDING_SENDERS[target].fetch_or(source_bit, Ordering::Release) == 0 {
-            kick |= 1u64 << target;
+    // A release publication of the source makes the complete tuple visible
+    // to the target's acquire claim. Only a transition from an empty target
+    // set needs a new IPI: an already-pending IPI/poller will drain it.
+    let mut kick = CpuMask::EMPTY;
+    for target in targets.iter() {
+        if PENDING_SENDERS[target].post(source) {
+            kick.set(target);
         }
     }
-    if kick != 0 {
-        apic::send_fixed_ipi(kick, crate::VECTOR_TLB_SHOOTDOWN);
+    if !kick.is_empty() {
+        apic::send_fixed_ipi(&kick, crate::VECTOR_TLB_SHOOTDOWN);
     }
     let stats = &IPI_STATS[source];
     if tag == 0 {
@@ -502,16 +505,16 @@ unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: u64) {
     }
     stats
         .request_targets
-        .fetch_add(targets.count_ones() as u64, Ordering::Relaxed);
+        .fetch_add(u64::from(want), Ordering::Relaxed);
     stats
         .ipis_sent
-        .fetch_add(kick.count_ones() as u64, Ordering::Relaxed);
+        .fetch_add(kick.count() as u64, Ordering::Relaxed);
 
     // This wait must not time out and return: the caller may immediately reuse
     // a frame whose stale translation is still cached on a target CPU. Polling
     // incoming requests is necessary because the IRQ-safe guard masks local
     // interrupts and two simultaneous senders may otherwise wait on each other.
-    while COMPLETED_TARGETS[source].load(Ordering::Acquire) & targets != targets {
+    while COMPLETED_ACKS[source].load(Ordering::Acquire) < want {
         // SAFETY: CPL=0; consumes only this CPU's pending-source bitmap.
         unsafe { poll_pending_shootdown() };
         core::hint::spin_loop();
@@ -526,7 +529,7 @@ unsafe fn shoot_request_mask(va: u64, pages: u64, tag: u16, target_mask: u64) {
 /// # Safety
 /// Same preconditions as [`shoot_range`]. Bits that do not identify an
 /// online peer CPU are ignored.
-pub unsafe fn shoot_range_mask(va: u64, pages: u64, tag: u16, target_mask: u64) {
+pub unsafe fn shoot_range_mask(va: u64, pages: u64, tag: u16, target_mask: &CpuMask) {
     if va == 0 || pages == 0 {
         return;
     }
@@ -552,7 +555,7 @@ pub unsafe fn shoot_range_mask(va: u64, pages: u64, tag: u16, target_mask: u64) 
 pub unsafe fn shoot_tag_only(tag: u16) {
     // SAFETY: caller contract; the targeted helper narrows the mask.
     unsafe {
-        shoot_tag_only_mask(tag, u64::MAX);
+        shoot_tag_only_mask(tag, &CpuMask::FULL);
     }
 }
 
@@ -561,7 +564,7 @@ pub unsafe fn shoot_tag_only(tag: u16) {
 ///
 /// # Safety
 /// Same preconditions as [`shoot_tag_only`].
-pub unsafe fn shoot_tag_only_mask(tag: u16, target_mask: u64) {
+pub unsafe fn shoot_tag_only_mask(tag: u16, target_mask: &CpuMask) {
     if tag == 0 {
         // A tag-wide flush of a flushing-fallback address space (an mm
         // without its own PCID) must still reach every target: the munmap,

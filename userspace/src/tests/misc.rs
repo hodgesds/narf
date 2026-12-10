@@ -1345,8 +1345,10 @@ fn smoke_userspace_sched_affinity_round_trip() -> TestResult {
     };
     let target = narf_scheduler::spawn_with_spec(core::future::pending::<()>(), spec);
 
-    // Linux copies the kernel mask width (8), not the caller's entire buffer.
-    let mut mask = [0xFFu8; 16];
+    // Linux copies the kernel mask width (`cpumask_size()`), not the
+    // caller's entire buffer.
+    let mut mask = [0xFFu8; narf_lib::percpu::MAX_CPUS / 8 + 8];
+    let size = narf_lib::smp::cpumask_size();
     let mut ctx = FakeCtx {
         args: SyscallArgs {
             arg0: target.raw(),
@@ -1361,13 +1363,14 @@ fn smoke_userspace_sched_affinity_round_trip() -> TestResult {
         Some(r) if r.status == SyscallReturn::OK => r.value,
         _ => return TestResult::Fail("sched_getaffinity did not return OK"),
     };
-    if n != 8 {
+    if n as usize != size {
         return TestResult::Fail("sched_getaffinity byte-count != kernel mask width");
     }
-    if u64::from_ne_bytes(mask[..8].try_into().unwrap()) != narf_lib::smp::online_bitmap() {
+    if narf_lib::cpumask::CpuMask::from_le_bytes(&mask[..size]).0 != narf_lib::smp::online_bitmap()
+    {
         return TestResult::Fail("sched_getaffinity did not report online allowed CPUs");
     }
-    if mask[8..].iter().any(|&b| b != 0xFF) {
+    if mask[size..].iter().any(|&b| b != 0xFF) {
         return TestResult::Fail("sched_getaffinity overwrote beyond kernel mask");
     }
 

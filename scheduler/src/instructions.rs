@@ -118,7 +118,7 @@ pub(crate) fn available() -> bool {
     // executor in the volatile bitmap. Its parked continuation still exists.
     let physical = narf_lib::smp::online_bitmap() | narf_lib::smp::ever_online_bitmap();
     (0..MAX_CPUS).all(|cpu| {
-        !(physical & (1u64 << cpu) != 0 || crate::cpu_online(crate::CpuId(cpu as u32)))
+        !(physical.contains(cpu) || crate::cpu_online(crate::CpuId(cpu as u32)))
             || cpu_available(cpu)
     })
 }

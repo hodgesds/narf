@@ -2263,10 +2263,21 @@ fn smoke_sysfs_cpumask_pb_format() -> TestResult {
         (1u128 << 33, 40, "02,00000000"),
         (u128::MAX, 128, "ffffffff,ffffffff,ffffffff,ffffffff"),
     ];
+    use narf_lib::cpumask::CpuMask;
+    use narf_lib::percpu::MAX_CPUS;
     for (mask, nbits, want) in cases {
-        if crate::sysfs::cpumask_pb(mask, nbits) != want {
+        if nbits as usize > MAX_CPUS {
+            continue;
+        }
+        let mask: CpuMask = (0..128).filter(|&cpu| mask >> cpu & 1 != 0).collect();
+        if crate::sysfs::cpumask_pb(&mask, nbits) != want {
             return TestResult::Fail("cpumask_pb does not match Linux bitmap_string");
         }
+    }
+    // Every CPU of the widest mask: one full group per 32 CPUs.
+    let full = alloc::vec!["ffffffff"; MAX_CPUS / 32].join(",");
+    if crate::sysfs::cpumask_pb(&CpuMask::FULL, MAX_CPUS as u32) != full {
+        return TestResult::Fail("cpumask_pb truncated a MAX_CPUS-wide mask");
     }
     TestResult::Pass
 }

@@ -1239,13 +1239,14 @@ kernel_test_in!("rcu", smoke_rcu_idle_exit_and_interrupt_entry_nest);
 /// expedited one. A spare (offline) CPU slot is made to lag so the wait
 /// has someone to kick, and is put back to the idle sentinel after.
 fn smoke_rcu_expedited_path_follows_mode() -> TestResult {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static KICKED: AtomicU64 = AtomicU64::new(0);
-    fn record(mask: u64) {
+    use core::sync::atomic::Ordering;
+    use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
+    static KICKED: AtomicCpuMask = AtomicCpuMask::new();
+    fn record(mask: &CpuMask) {
         KICKED.fetch_or(mask, Ordering::AcqRel);
     }
     let online = narf_lib::smp::cpu_count() as usize;
-    let Some(spare) = (online..narf_lib::percpu::MAX_CPUS.min(64))
+    let Some(spare) = (online..narf_lib::percpu::MAX_CPUS)
         .rev()
         .find(|&c| !narf_lib::smp::is_online(c as u32))
     else {
@@ -1254,20 +1255,19 @@ fn smoke_rcu_expedited_path_follows_mode() -> TestResult {
     let (exp, normal) = (crate::gp_mode::expedited(), crate::gp_mode::normal());
     let hook = crate::qsbr::__swap_expedite_kick_for_test(Some(record));
     let soon = || narf_time::monotonic_ns().saturating_add(2_000_000);
-    let bit = 1u64 << spare;
     let result = (|| {
         if !crate::qsbr::__test_set_offline_cpu_quiescent(spare, 0) {
             return Err("could not make the spare CPU lag");
         }
         crate::gp_mode::set_expedited(0);
         crate::gp_mode::set_normal(0);
-        KICKED.store(0, Ordering::Release);
+        KICKED.store(&CpuMask::EMPTY, Ordering::Release);
         let before = crate::expedited_gp_count();
         if crate::sync_expedited_until(soon()) {
             return Err("a grace period completed while a CPU lagged it");
         }
         if crate::expedited_gp_count() != before + 1
-            || KICKED.load(Ordering::Acquire) & bit == 0
+            || !KICKED.contains(spare, Ordering::Acquire)
             || !crate::qsbr::__test_expedite_requested(spare, true)
         {
             return Err("an expedited wait did not mark and kick the lagging CPU");
@@ -1282,10 +1282,10 @@ fn smoke_rcu_expedited_path_follows_mode() -> TestResult {
         }
         crate::gp_mode::set_normal(0);
         crate::gp_mode::set_expedited(1);
-        KICKED.store(0, Ordering::Release);
+        KICKED.store(&CpuMask::EMPTY, Ordering::Release);
         let before = crate::expedited_gp_count();
         let _ = crate::sync_until(soon());
-        if crate::expedited_gp_count() != before + 1 || KICKED.load(Ordering::Acquire) & bit == 0 {
+        if crate::expedited_gp_count() != before + 1 || !KICKED.contains(spare, Ordering::Acquire) {
             return Err("rcu_expedited did not expedite a plain sync");
         }
         crate::gp_mode::set_expedited(0);

@@ -553,11 +553,10 @@ static MAINT_WAKERS: [IrqSafeSpinLock<Option<core::task::Waker>>; 256] =
     [const { IrqSafeSpinLock::new(None) }; 256];
 static MAINT_KICKS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 fn queue_cpu(queue: usize) -> u32 {
-    let bits = narf_scheduler::online_cpu_set().bits();
-    (0..64)
-        .filter(|i| bits & (1u64 << i) != 0)
-        .nth(queue % bits.count_ones().max(1) as usize)
-        .unwrap_or(0)
+    let online = narf_scheduler::online_cpu_set().mask();
+    online
+        .nth(queue % online.count().max(1))
+        .map_or(0, |cpu| cpu as u32)
 }
 
 impl Igc {

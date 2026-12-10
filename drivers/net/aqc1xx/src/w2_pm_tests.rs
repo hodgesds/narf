@@ -19,6 +19,7 @@ use narf_bus::pci::PciError;
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, PcieAddr};
 use narf_capabilities::{Cap, Write};
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::cpumask::CpuMask;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DevicePmOps;
 use narf_power::pci_pm::{PciDevPm, PciSleepIo, PciState, PciSystemPm};
@@ -346,12 +347,14 @@ fn smoke_aqc_w2_pm_msix_affinity_hint() -> TestResult {
     let r = (|| {
         // aq_nic_start: aq_pci_func_alloc_irq(self, i, ..., &aq_vec[i]->aff_mask)
         // with aff_mask = cpumask_set_cpu(i + base_cpu_number).
-        for (i, mask) in [(0u32, 1u64 << 0), (1, 1 << 1)] {
+        for (i, mask) in [(0u32, CpuMask::single(0)), (1, CpuMask::single(1))] {
             if aq_pci_func_alloc_irq(&f.nic, i, "aqw2", AqIrqHandler::Vec(i), Some(mask)).is_err() {
                 return Err("aq_pci_func_alloc_irq failed");
             }
         }
-        if affinity_hint(v0) != Some(1) || affinity_hint(v1) != Some(2) {
+        if affinity_hint(v0) != Some(CpuMask::single(0))
+            || affinity_hint(v1) != Some(CpuMask::single(1))
+        {
             return Err("MSI-X vectors must carry their ring's affinity hint");
         }
         if f.nic.lock().msix_entry_mask != 0b11 {
@@ -367,7 +370,8 @@ fn smoke_aqc_w2_pm_msix_affinity_hint() -> TestResult {
         }
         // Without MSI-X (INTx here) no hint is set: `pdev->msix_enabled`.
         *p.msix.lock() = None;
-        if aq_pci_func_alloc_irq(&f.nic, 0, "aqw2", AqIrqHandler::Vec(0), Some(1)).is_err() {
+        let cpu0 = Some(CpuMask::single(0));
+        if aq_pci_func_alloc_irq(&f.nic, 0, "aqw2", AqIrqHandler::Vec(0), cpu0).is_err() {
             return Err("INTx aq_pci_func_alloc_irq failed");
         }
         let hinted = affinity_hint(v0).is_some();

@@ -64,9 +64,7 @@ fn poll_mut<F: Future>(fut: &mut core::pin::Pin<&mut F>) -> Option<F::Output> {
 fn peers() -> Vec<usize> {
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    (0..narf_lib::percpu::MAX_CPUS)
-        .filter(|cpu| *cpu != me && live & (1u64 << cpu) != 0)
-        .collect()
+    live.without(me).iter().collect()
 }
 
 /// A [`narf_scheduler::TaskSpec`] that runs only on `cpu`.

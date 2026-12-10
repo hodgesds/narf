@@ -18,6 +18,7 @@
 //! and passes timestamps in, so the timekeeping, rotation, hybrid filter and
 //! group validation rules are testable without a PMU (QEMU TCG has none).
 
+use narf_lib::cpumask::CpuMask;
 use narf_lib::percpu::MAX_CPUS;
 
 /// `ctx_task` value of a CPU on which no tracked task is switched in.
@@ -209,21 +210,23 @@ impl<C: Copy> SchedState<C> {
     }
 
     /// CPUs on which the event owns a counter.
-    pub(crate) fn active_cpus(&self) -> u64 {
+    pub(crate) fn active_cpus(&self) -> CpuMask {
         self.slots
             .iter()
             .enumerate()
             .filter(|(_, slot)| slot.is_some())
-            .fold(0, |mask, (cpu, _)| mask | (1u64 << cpu))
+            .map(|(cpu, _)| cpu)
+            .collect()
     }
 
     /// CPUs on which a tracked task's context is switched in.
-    pub(crate) fn ctx_cpus(&self) -> u64 {
+    pub(crate) fn ctx_cpus(&self) -> CpuMask {
         self.ctx_task
             .iter()
             .enumerate()
             .filter(|&(_, &task)| task != NO_TASK)
-            .fold(0, |mask, (cpu, _)| mask | (1u64 << cpu))
+            .map(|(cpu, _)| cpu)
+            .collect()
     }
 }
 
@@ -232,8 +235,8 @@ impl<C: Copy> SchedState<C> {
 /// CPUs (`pmu_filter_match` -> `intel_pmu_filter`, `supported_cpus`). An
 /// event that fails it stays INACTIVE on `cpu`: time_enabled advances while
 /// its context is in, time_running does not.
-pub(crate) fn event_filter_match(target_cpu: i32, pmu_cpus: u64, cpu: usize) -> bool {
-    (target_cpu < 0 || target_cpu as usize == cpu) && cpu < 64 && pmu_cpus & (1u64 << cpu) != 0
+pub(crate) fn event_filter_match(target_cpu: i32, pmu_cpus: &CpuMask, cpu: usize) -> bool {
+    (target_cpu < 0 || target_cpu as usize == cpu) && pmu_cpus.contains(cpu)
 }
 
 /// Linux `merge_sched_in` over a context's flexible groups, walked in the

@@ -414,7 +414,7 @@ impl AqVec {
             aq_ring_param: AqRingParam {
                 vec_idx: idx,
                 cpu,
-                affinity_mask: if cpu < 64 { 1u64 << cpu } else { 0 },
+                affinity_mask: narf_lib::cpumask::CpuMask::single(cpu as usize),
             },
             // netif_napi_add(aq_nic_get_ndev(aq_nic), &self->napi, aq_vec_poll).
             napi: Arc::new(AqNapi::new()),
@@ -735,7 +735,7 @@ impl AqVec {
     }
 
     /// `aq_vec_get_affinity_mask`.
-    pub fn affinity_mask(&self) -> u64 {
+    pub fn affinity_mask(&self) -> narf_lib::cpumask::CpuMask {
         self.aq_ring_param.affinity_mask
     }
 }

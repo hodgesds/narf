@@ -126,6 +126,22 @@ pub mod narf_time {
 
 /// `narf_lib`: locks, once-cells and the CPU queries.
 pub mod narf_lib {
+    /// `narf_lib::cpumask`: the module never programs affinity (the KABI
+    /// delivers every vector to the probing CPU and the hint is dropped),
+    /// so its CPU set records nothing.
+    pub mod cpumask {
+        #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+        pub struct CpuMask;
+
+        impl CpuMask {
+            pub const fn single(_cpu: usize) -> Self {
+                CpuMask
+            }
+
+            pub fn set(&mut self, _cpu: usize) {}
+        }
+    }
+
     pub mod sync {
         use core::cell::UnsafeCell;
         use core::mem::MaybeUninit;

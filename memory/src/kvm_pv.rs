@@ -205,15 +205,19 @@ pub fn register_steal_time_current_cpu() {
     }
 }
 
-/// Deliver a fixed-vector IPI to every APIC ID set in `apic_mask` (bit n =
-/// APIC ID n, the `min = 0` window of `KVM_HC_SEND_IPI`) with one
-/// hypercall. The caller translates logical CPUs to APIC IDs
-/// (`narf_interrupts::x86_64::apic`); targets outside the 64-bit window
-/// cannot be expressed and go through the ICR instead. Returns false
-/// (caller must fall back to ICR writes) when the feature is absent or the
-/// host rejects the call.
-pub fn pv_send_ipi(apic_mask: u64, vector: u8) -> bool {
-    if apic_mask == 0 {
+/// APIC IDs one `KVM_HC_SEND_IPI` can name: a 128-bit bitmap (two
+/// `unsigned long` arguments) offset by its lowest ID (Linux
+/// `KVM_IPI_CLUSTER_SIZE`, `arch/x86/kernel/kvm.c`).
+pub const PV_IPI_CLUSTER: u32 = 128;
+
+/// Deliver a fixed-vector IPI to every APIC ID `min + n` with bit `n` set in
+/// `bitmap` with one hypercall (`kvm_hypercall4(KVM_HC_SEND_IPI, low, high,
+/// min, icr)`, Linux `__send_ipi_mask`). The caller translates logical CPUs
+/// to APIC IDs and splits a wider set into [`PV_IPI_CLUSTER`]-ID windows
+/// (`narf_interrupts::x86_64::apic`). Returns false (caller must fall back
+/// to ICR writes) when the feature is absent or the host rejects the call.
+pub fn pv_send_ipi(bitmap: u128, min: u32, vector: u8) -> bool {
+    if bitmap == 0 {
         return true;
     }
     if !SEND_IPI_ACTIVE.load(Ordering::Acquire) {
@@ -221,8 +225,22 @@ pub fn pv_send_ipi(apic_mask: u64, vector: u8) -> bool {
     }
     // icr low word: vector, fixed delivery (APIC_DM_FIXED = 0).
     // SAFETY: feature checked; vendor instruction pinned by detect().
-    let ret = unsafe { hypercall4(KVM_HC_SEND_IPI, apic_mask, 0, 0, vector as u64) };
+    let ret = unsafe {
+        hypercall4(
+            KVM_HC_SEND_IPI,
+            bitmap as u64,
+            (bitmap >> 64) as u64,
+            u64::from(min),
+            vector as u64,
+        )
+    };
     ret >= 0
+}
+
+/// Whether `KVM_HC_SEND_IPI` is in use (a cheap pre-check before building
+/// the APIC-ID windows).
+pub fn pv_send_ipi_active() -> bool {
+    SEND_IPI_ACTIVE.load(Ordering::Acquire)
 }
 
 /// If `cpu` is currently preempted by the host, arrange for KVM to flush its

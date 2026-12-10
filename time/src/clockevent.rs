@@ -317,7 +317,7 @@ pub fn on_tick() {
     // No-op until SMP wires `set_broadcast_sender` + per-CPU
     // registration. Single-CPU NARF: mask is always 0, no-op.
     let mask = BROADCAST_MASK.load(Ordering::Acquire);
-    if mask != 0 {
+    if !mask.is_empty() {
         let sender = BROADCAST_SENDER.load(Ordering::Acquire);
         if sender != 0 {
             let vector = TICK_VECTOR.load(Ordering::Acquire);
@@ -326,28 +326,28 @@ pub fn on_tick() {
             // typed). The transmute reverses that.
             // SAFETY: Valid memory or trusted environment
             let f: BroadcastSender = unsafe { core::mem::transmute(sender) };
-            f(mask, vector);
+            f(&mask, vector);
         }
     }
 }
 
 /// Function signature for the broadcast IPI sender. Takes the
-/// CPU mask (bit N = CPU N) and the vector to deliver. Backend-
-/// specific implementation: on x86_64 x2APIC, iterates set bits,
-/// composes ICR for each, writes APIC_ICR_MSR.
-pub type BroadcastSender = fn(cpu_mask: u64, vector: u8);
+/// target CPUs and the vector to deliver. Backend-specific
+/// implementation: on x86_64 x2APIC, iterates set CPUs, composes
+/// an ICR for each, writes APIC_ICR_MSR.
+pub type BroadcastSender = fn(cpus: &narf_lib::cpumask::CpuMask, vector: u8);
 
 /// Storage for the broadcast IPI sender's fn-pointer-as-usize.
 /// 0 = not installed. Set via [`set_broadcast_sender`] from the
 /// platform init code that has access to APIC ICR writes.
 static BROADCAST_SENDER: AtomicUsize = AtomicUsize::new(0);
 
-/// CPU mask of cores that depend on tick broadcast (their own
-/// per-CPU clockevent is unreliable or unselected). Each set bit
-/// receives an IPI at [`TICK_VECTOR`] on every shared-clockevent
-/// tick. Bit N = CPU N. Up to 64 CPUs in this initial design;
-/// upsize to AtomicBitset for >64 once that's a concern.
-pub static BROADCAST_MASK: AtomicU64 = AtomicU64::new(0);
+/// CPUs that depend on tick broadcast (their own per-CPU
+/// clockevent is unreliable or unselected). Each member receives an
+/// IPI at [`TICK_VECTOR`] on every shared-clockevent tick. Linux's
+/// `tick_broadcast_mask`; sized for every CPU id up to `MAX_CPUS`.
+pub static BROADCAST_MASK: narf_lib::cpumask::AtomicCpuMask =
+    narf_lib::cpumask::AtomicCpuMask::new();
 
 /// Install the per-arch broadcast IPI sender. Called once at
 /// boot from the arch-specific init path (currently
@@ -361,14 +361,14 @@ pub fn set_broadcast_sender(f: BroadcastSender) {
 /// Future: called by per-CPU init when its local clockevent's
 /// probe fails OR when it enters a sleep state that stops its
 /// LAPIC timer.
-pub fn broadcast_register(cpu: u8) {
-    BROADCAST_MASK.fetch_or(1u64 << (cpu as u32 & 63), Ordering::Release);
+pub fn broadcast_register(cpu: u32) {
+    BROADCAST_MASK.set(cpu as usize, Ordering::Release);
 }
 
 /// Unregister CPU `n` from broadcast. Called when its local
 /// clockevent is restored / re-armed.
-pub fn broadcast_unregister(cpu: u8) {
-    BROADCAST_MASK.fetch_and(!(1u64 << (cpu as u32 & 63)), Ordering::Release);
+pub fn broadcast_unregister(cpu: u32) {
+    BROADCAST_MASK.clear(cpu as usize, Ordering::Release);
 }
 
 /// Verification probe. Arms the device, spins ~50 ms via TSC,

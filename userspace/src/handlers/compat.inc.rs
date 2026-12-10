@@ -10952,10 +10952,10 @@ fn umask_of(task: u64) -> u32 {
 /// An unregistered task has never narrowed its affinity, so it may run
 /// anywhere — Linux reports the full online set there, not an empty one,
 /// and an empty mask would read as "pinned to no CPU at all".
-fn task_cpus_allowed(task: u64) -> u64 {
+fn task_cpus_allowed(task: u64) -> narf_lib::cpumask::CpuMask {
     let online = narf_lib::smp::online_bitmap();
     match narf_scheduler::task_affinity(narf_scheduler::TaskId(task)) {
-        Some(set) => set.bits() & online,
+        Some(set) => set.mask() & online,
         None => online,
     }
 }
@@ -11347,7 +11347,7 @@ fn raise_signal_pending_inner(
         if resumed_stopped_task {
             wake_signal(task);
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if prefer_resumed_child_handoff(narf_scheduler::online_cpu_set().bits()) {
+            if prefer_resumed_child_handoff(&narf_scheduler::online_cpu_set().mask()) {
                 narf_scheduler::stackful::note_urgent_wake_preempt(task);
             }
         }
@@ -11370,7 +11370,7 @@ fn raise_signal_pending_inner(
     // let the following stop replace the unconsumed continued state.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if resumed_stopped_task
-        && prefer_resumed_child_handoff(narf_scheduler::online_cpu_set().bits())
+        && prefer_resumed_child_handoff(&narf_scheduler::online_cpu_set().mask())
     {
         narf_scheduler::stackful::note_urgent_wake_preempt(task);
     }
@@ -11468,7 +11468,7 @@ pub(crate) fn raise_group_signal(target: u64, signum: u32, info: GroupSigInfo) -
     group_signal_notify(target, key, was_empty);
     complete_group_signal(target, signum);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    if resumed && prefer_resumed_child_handoff(narf_scheduler::online_cpu_set().bits()) {
+    if resumed && prefer_resumed_child_handoff(&narf_scheduler::online_cpu_set().mask()) {
         narf_scheduler::stackful::note_urgent_wake_preempt(target);
     }
     Some(depth)
@@ -12169,7 +12169,7 @@ fn sigqueue_deliver_imported(target: u64, sig: u32, info: ImportedSiginfo) -> Op
     signal_raise_notify(target, sig, was_empty);
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if resumed_stopped_task
-        && prefer_resumed_child_handoff(narf_scheduler::online_cpu_set().bits())
+        && prefer_resumed_child_handoff(&narf_scheduler::online_cpu_set().mask())
     {
         narf_scheduler::stackful::note_urgent_wake_preempt(target);
     }

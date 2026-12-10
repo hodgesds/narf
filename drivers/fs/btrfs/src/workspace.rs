@@ -46,7 +46,7 @@ impl<T: 'static> Pool<T> {
     /// storage is only ever grown outside the lock, so the IRQ-masked section
     /// never allocates.
     fn put(&self, ws: Box<T>) {
-        let keep = narf_lib::smp::online_bitmap().count_ones().max(1) as usize;
+        let keep = narf_lib::smp::online_bitmap().count().max(1);
         {
             let mut idle = self.idle.lock();
             if idle.len() >= keep {

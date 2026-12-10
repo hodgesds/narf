@@ -41,6 +41,7 @@ use alloc::sync::Arc;
 use narf_arch::aarch64::cpu_facts::{self, midr_model, CpuFacts};
 use narf_arch::aarch64::psci::{SMCCC_ARCH_WORKAROUND_RET_UNAFFECTED, SMCCC_RET_NOT_REQUIRED};
 use narf_arch::speculation::{self, State};
+use narf_lib::cpumask::CpuMask;
 
 const IMP_ARM: u32 = 0x41;
 const IMP_CAVIUM: u32 = 0x43;
@@ -195,21 +196,19 @@ const UNVERIFIED: &str = "Unknown: CPU susceptibility or mitigation unverified\n
 /// The worst `rate` over the online CPUs, or `None` when one of them has
 /// not recorded its facts yet (or none is online).
 fn worst(
-    mut online: u64,
+    online: CpuMask,
     get: &dyn Fn(usize) -> Option<CpuView>,
     rate: &dyn Fn(&CpuView) -> Mitigation,
 ) -> Option<Mitigation> {
     let mut state = None;
-    while online != 0 {
-        let cpu = online.trailing_zeros() as usize;
-        online &= online - 1;
+    for cpu in online.iter() {
         let s = rate(&get(cpu)?);
         state = Some(state.map_or(s, |w: Mitigation| w.max(s)));
     }
     state
 }
 
-fn meltdown_show(online: u64, get: &dyn Fn(usize) -> Option<CpuView>) -> &'static str {
+fn meltdown_show(online: CpuMask, get: &dyn Fn(usize) -> Option<CpuView>) -> &'static str {
     match worst(online, get, &meltdown) {
         None => UNVERIFIED,
         Some(Mitigation::Unaffected) => "Not affected\n",
@@ -218,7 +217,7 @@ fn meltdown_show(online: u64, get: &dyn Fn(usize) -> Option<CpuView>) -> &'stati
     }
 }
 
-fn spectre_v2_show(online: u64, get: &dyn Fn(usize) -> Option<CpuView>) -> &'static str {
+fn spectre_v2_show(online: CpuMask, get: &dyn Fn(usize) -> Option<CpuView>) -> &'static str {
     let Some(v2) = worst(online, get, &spectre_v2) else {
         return UNVERIFIED;
     };
@@ -244,7 +243,7 @@ fn spectre_v2_show(online: u64, get: &dyn Fn(usize) -> Option<CpuView>) -> &'sta
     }
 }
 
-fn spec_store_bypass_show(online: u64, get: &dyn Fn(usize) -> Option<CpuView>) -> &'static str {
+fn spec_store_bypass_show(online: CpuMask, get: &dyn Fn(usize) -> Option<CpuView>) -> &'static str {
     match worst(online, get, &spec_store_bypass) {
         None => UNVERIFIED,
         Some(Mitigation::Unaffected) => "Not affected\n",
@@ -284,7 +283,7 @@ fn live_view(cpu: usize) -> Option<CpuView> {
 
 fn populate_with(
     cpu_dir: &Arc<Kobject>,
-    online_mask: fn() -> u64,
+    online_mask: fn() -> CpuMask,
     get: fn(usize) -> Option<CpuView>,
 ) {
     let dir = get_or_create_child(cpu_dir, "vulnerabilities");
@@ -303,7 +302,7 @@ fn populate_with(
     }
 }
 
-pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> u64) {
+pub(super) fn populate(cpu_dir: &Arc<Kobject>, online_mask: fn() -> CpuMask) {
     populate_with(cpu_dir, online_mask, live_view);
 }
 
@@ -387,7 +386,7 @@ fn smoke_sysfs_vulnerabilities_arm64_evidence() -> narf_kernel_test::TestResult 
     ];
     for (cpus, melt, v2, ssb) in cases {
         let get = |cpu: usize| cpus.get(cpu).copied();
-        let online = (1u64 << cpus.len()) - 1;
+        let online = CpuMask::first_n(cpus.len());
         if meltdown_show(online, &get) != *melt
             || spectre_v2_show(online, &get) != *v2
             || spec_store_bypass_show(online, &get) != *ssb
@@ -398,9 +397,9 @@ fn smoke_sysfs_vulnerabilities_arm64_evidence() -> narf_kernel_test::TestResult 
     // An online CPU without a record, or no online CPU, is unverified;
     // an offline CPU does not count.
     let get = |cpu: usize| (cpu == 0).then_some(a72);
-    if spectre_v2_show(0b11, &get) != UNVERIFIED
-        || meltdown_show(0, &get) != UNVERIFIED
-        || spectre_v2_show(0b01, &get) != "Vulnerable\n"
+    if spectre_v2_show(CpuMask::from_u64(0b11), &get) != UNVERIFIED
+        || meltdown_show(CpuMask::from_u64(0), &get) != UNVERIFIED
+        || spectre_v2_show(CpuMask::from_u64(0b01), &get) != "Vulnerable\n"
     {
         return TestResult::Fail("an unrecorded online CPU must leave the state unverified");
     }
@@ -416,7 +415,7 @@ fn smoke_sysfs_vulnerabilities_arm64_files() -> narf_kernel_test::TestResult {
     let root = Kobject::new_root("cpu");
     populate_with(
         &root,
-        || 0b1,
+        || CpuMask::single(0),
         |cpu| (cpu == 0).then_some(view(0xd03, 0, 0, 0, State::Unsupported)),
     );
     let Some(dir) = root.get_child("vulnerabilities") else {
@@ -438,7 +437,7 @@ fn smoke_sysfs_vulnerabilities_arm64_files() -> narf_kernel_test::TestResult {
     }
     // The live record: every online CPU has recorded once SMP is up.
     let live = Kobject::new_root("cpu");
-    populate(&live, || 1);
+    populate(&live, || CpuMask::single(0));
     if live
         .get_child("vulnerabilities")
         .and_then(|d| d.attr_show("spectre_v2"))

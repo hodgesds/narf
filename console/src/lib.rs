@@ -1041,8 +1041,8 @@ static PERSIST_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Panic-time "stop the other CPUs" callback (`smp_send_stop`), installed by
 /// the interrupt layer that can send the NMIs. Returns the (targeted,
-/// stopped) CPU bitmasks. Must be lock-free and bounded.
-pub type PanicStopHook = fn() -> (u64, u64);
+/// stopped) CPU sets. Must be lock-free and bounded.
+pub type PanicStopHook = fn() -> (narf_lib::cpumask::CpuMask, narf_lib::cpumask::CpuMask);
 
 /// Stored as `PanicStopHook as usize`; 0 = none.
 static PANIC_STOP_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -1062,11 +1062,13 @@ fn run_panic_stop_hook() {
     // SAFETY: stored as `PanicStopHook as usize` in `set_panic_stop_hook`.
     let f: PanicStopHook = unsafe { core::mem::transmute(h) };
     let (targeted, stopped) = f();
-    let missing = targeted & !stopped;
-    if missing != 0 {
+    let missing = targeted.and_not(&stopped);
+    if !missing.is_empty() {
         let _ = writeln!(
             TrapWriter,
-            "panic: CPUs {missing:#x} did not stop (targeted {targeted:#x})"
+            "panic: CPUs {} did not stop (targeted {})",
+            missing.list(),
+            targeted.list()
         );
     }
 }

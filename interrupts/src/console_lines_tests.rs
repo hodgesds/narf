@@ -14,7 +14,6 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_lib::percpu::MAX_CPUS;
 use narf_scheduler::{Affinity, CpuId, TaskSpec};
 
 const CAPTURE_BYTES: usize = 64 * 1024;
@@ -48,7 +47,7 @@ fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
 fn live_peer() -> Option<usize> {
     let me = narf_lib::percpu::current_cpu();
     let live = narf_lib::smp::ever_online_bitmap() & narf_lib::smp::online_bitmap();
-    (0..MAX_CPUS).find(|cpu| *cpu != me && live & (1u64 << cpu) != 0)
+    live.without(me).first()
 }
 
 const LINES: usize = 300;

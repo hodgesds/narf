@@ -26,6 +26,8 @@ fn file(path: &[&str]) -> Option<Arc<dyn ProcFile>> {
 
 /// `%*pb` / `%*pbl` formatting and `bitmap_parse` / `bitmap_parselist`.
 fn smoke_procfs_irq_cpumask_format_and_parse() -> TestResult {
+    let m = CpuMask::from_u64;
+    let max = NR_CPUMASK_BITS;
     let hex = [
         (0xfu64, 4u32, "f"),
         (0x1, 4, "1"),
@@ -37,9 +39,14 @@ fn smoke_procfs_irq_cpumask_format_and_parse() -> TestResult {
         (u64::MAX, 64, "ffffffff,ffffffff"),
     ];
     for (mask, bits, want) in hex {
-        if cpumask_hex(mask, bits) != want {
+        if cpumask_hex(&m(mask), bits) != want {
             return TestResult::Fail("cpumask_hex differs from bitmap_string");
         }
+    }
+    // The full width: every chunk printed, the top CPU in the first.
+    let full = format!("80000000{}", ",00000000".repeat(max as usize / 32 - 1));
+    if cpumask_hex(&CpuMask::single(max as usize - 1), max) != full {
+        return TestResult::Fail("cpumask_hex lost the top chunk");
     }
     let list = [
         (0b1111u64, 4u32, "0-3"),
@@ -49,38 +56,48 @@ fn smoke_procfs_irq_cpumask_format_and_parse() -> TestResult {
         (u64::MAX, 2, "0-1"),
     ];
     for (mask, bits, want) in list {
-        if cpumask_list(mask, bits) != want {
+        if cpumask_list(&m(mask), bits) != want {
             return TestResult::Fail("cpumask_list differs from bitmap_list_string");
         }
     }
-    // bitmap_parse with nr_cpumask_bits = 64: two 32-bit chunks at most,
-    // even when the extra chunk is zero.
-    let parse: [(&[u8], Result<u64, MaskParseError>); 9] = [
-        (b"f\n", Ok(0xf)),
-        (b"00000001,00000002", Ok(0x1_0000_0002)),
-        (b" 3 ", Ok(3)),
-        (b"", Ok(0)),
+    // bitmap_parse with nr_cpumask_bits = NR_CPUS: `max / 32` chunks at
+    // most, even when the extra chunk is zero.
+    let chunks = max as usize / 32;
+    let one_over = format!("1{}", ",00000000".repeat(chunks));
+    let zero_over = format!("0{},00000001", ",00000000".repeat(chunks - 1));
+    let parse: [(&[u8], Result<CpuMask, MaskParseError>); 9] = [
+        (b"f\n", Ok(m(0xf))),
+        (b"00000001,00000002", Ok(m(0x1_0000_0002))),
+        (b" 3 ", Ok(m(3))),
+        (b"", Ok(CpuMask::EMPTY)),
         (b"xyz", Err(MaskParseError::Invalid)),
-        (b"1,00000000,00000000", Err(MaskParseError::Overflow)),
-        (b"0,00000000,00000001", Err(MaskParseError::Overflow)),
+        (one_over.as_bytes(), Err(MaskParseError::Overflow)),
+        (zero_over.as_bytes(), Err(MaskParseError::Overflow)),
         (b"123456789", Err(MaskParseError::Overflow)),
-        (b"1 2", Ok(0x1_0000_0002)),
+        (b"1 2", Ok(m(0x1_0000_0002))),
     ];
     for (buf, want) in parse {
         if bitmap_parse(buf) != want {
             return TestResult::Fail("bitmap_parse differs from Linux");
         }
     }
-    let parselist: [(&[u8], Result<u64, MaskParseError>); 10] = [
-        (b"0\n", Ok(1)),
-        (b"0-3,5", Ok(0b10_1111)),
-        (b"0-7:2/4", Ok(0b0011_0011)),
-        (b"N", Ok(1 << 63)),
+    // The last chunk lands in the last mask word.
+    let top = format!("80000000{}", ",00000000".repeat(chunks - 1));
+    if bitmap_parse(top.as_bytes()) != Ok(CpuMask::single(max as usize - 1)) {
+        return TestResult::Fail("bitmap_parse lost the top chunk");
+    }
+    let past = format!("{max}");
+    let every_32nd: CpuMask = (0..max as usize).step_by(32).collect();
+    let parselist: [(&[u8], Result<CpuMask, MaskParseError>); 10] = [
+        (b"0\n", Ok(m(1))),
+        (b"0-3,5", Ok(m(0b10_1111))),
+        (b"0-7:2/4", Ok(m(0b0011_0011))),
+        (b"N", Ok(CpuMask::single(max as usize - 1))),
         (b"3-1", Err(MaskParseError::Invalid)),
-        (b"64", Err(MaskParseError::Range)),
-        (b",0,,1 ", Ok(0b11)),
+        (past.as_bytes(), Err(MaskParseError::Range)),
+        (b",0,,1 ", Ok(m(0b11))),
         (b"0-3:5/4", Err(MaskParseError::Invalid)),
-        (b"all:1/32", Ok(1 | 1 << 32)),
+        (b"all:1/32", Ok(every_32nd)),
         (b"1x", Err(MaskParseError::Invalid)),
     ];
     for (buf, want) in parselist {
@@ -106,6 +123,13 @@ fn smoke_procfs_irq_directory_follows_the_vector() -> TestResult {
         true
     }
     init();
+    // A CPU index that is never online here.
+    let Some(off) = (1..narf_lib::percpu::MAX_CPUS)
+        .rev()
+        .find(|&c| !narf_lib::smp::ever_online_bitmap().contains(c))
+    else {
+        return TestResult::Skip("every CPU index has been online");
+    };
     let Ok(v) = narf_interrupts::vector::alloc() else {
         return TestResult::Skip("no free vector");
     };
@@ -123,10 +147,10 @@ fn smoke_procfs_irq_directory_follows_the_vector() -> TestResult {
     };
     let n = nr_cpu_ids();
     let r = (|| {
-        if get("smp_affinity") != Some(format!("{}\n", cpumask_hex(u64::MAX, n))) {
+        if get("smp_affinity") != Some(format!("{}\n", cpumask_hex(&CpuMask::FULL, n))) {
             return Err("a new descriptor shows irq_default_affinity");
         }
-        if get("affinity_hint") != Some(format!("{}\n", cpumask_hex(0, n)))
+        if get("affinity_hint") != Some(format!("{}\n", cpumask_hex(&CpuMask::EMPTY, n)))
             || get("effective_affinity_list").as_deref() != Some("\n")
             || get("node").as_deref() != Some("0\n")
             || get("spurious").as_deref() != Some("count 0\nunhandled 0\nlast_unhandled 0 ms\n")
@@ -144,12 +168,12 @@ fn smoke_procfs_irq_directory_follows_the_vector() -> TestResult {
                 retarget: chip,
                 cookie: 0,
             },
-            63,
+            off,
         );
         if aff.perms() != 0o644 {
             return Err("a movable vector's smp_affinity_list is 0644");
         }
-        if aff.write(b"63\n") != Err(FsError::InvalidData) {
+        if aff.write(format!("{off}\n").as_bytes()) != Err(FsError::InvalidData) {
             return Err("a mask with no online CPU is -EINVAL");
         }
         MOVED_TO.store(usize::MAX, Ordering::Release);
@@ -157,7 +181,7 @@ fn smoke_procfs_irq_directory_follows_the_vector() -> TestResult {
             return Err("write_irq_affinity must call irq_set_affinity");
         }
         if get("smp_affinity_list").as_deref() != Some("0\n")
-            || get("smp_affinity") != Some(format!("{}\n", cpumask_hex(1, n)))
+            || get("smp_affinity") != Some(format!("{}\n", cpumask_hex(&CpuMask::single(0), n)))
             || get("effective_affinity_list").as_deref() != Some("0\n")
         {
             return Err("smp_affinity / effective_affinity must show the move");
@@ -190,7 +214,7 @@ fn smoke_procfs_irq_default_smp_affinity() -> TestResult {
         return TestResult::Fail("default_smp_affinity missing");
     };
     let n = nr_cpu_ids();
-    if String::from_utf8(f.read()).ok() != Some(format!("{}\n", cpumask_hex(u64::MAX, n))) {
+    if String::from_utf8(f.read()).ok() != Some(format!("{}\n", cpumask_hex(&CpuMask::FULL, n))) {
         return TestResult::Fail("irq_default_affinity starts as every CPU");
     }
     if f.write(b"0\n") != Err(FsError::InvalidData) {
@@ -204,11 +228,12 @@ fn smoke_procfs_irq_default_smp_affinity() -> TestResult {
         let _ = narf_interrupts::vector::free(v);
         a
     });
-    let restored = f.write(b"ffffffff,ffffffff\n");
+    let full = format!("{}\n", cpumask_hex(&CpuMask::FULL, NR_CPUMASK_BITS));
+    let restored = f.write(full.as_bytes());
     match r {
         Err(_) => TestResult::Skip("no free vector"),
-        Ok(_) if restored != Ok(18) => TestResult::Fail("restoring the default failed"),
-        Ok(1) => TestResult::Pass,
+        Ok(_) if restored != Ok(full.len()) => TestResult::Fail("restoring the default failed"),
+        Ok(a) if a == CpuMask::single(0) => TestResult::Pass,
         Ok(_) => TestResult::Fail("desc_smp_init copies irq_default_affinity"),
     }
 }
