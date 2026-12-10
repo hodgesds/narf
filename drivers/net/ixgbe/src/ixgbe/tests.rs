@@ -984,12 +984,46 @@ fn smoke_ixgbe_wol() -> TestResult {
     if all.wufc_word() != 0xFF {
         return TestResult::Fail("all-filters WUFC word wrong");
     }
-    if !wol_supported(super::IXGBE_DEV_82599EB) {
-        return TestResult::Fail("82599EB WoL must be supported");
+    // Linux `ixgbe_wol_supported`'s 82599 table: (device, subsystem,
+    // function) -> wakes.
+    use super::wol::{
+        SUBDEV_82599EN_SFP_OCP1, SUBDEV_82599_560FLR, SUBDEV_82599_KX4_KR_MEZZ, SUBDEV_82599_SFP,
+        SUBDEV_82599_SFP_LOM_OEM2,
+    };
+    let table: [(u16, u16, u8, bool); 12] = [
+        (super::IXGBE_DEV_82599EB, SUBDEV_82599_SFP, 0, true),
+        (super::IXGBE_DEV_82599EB, SUBDEV_82599_SFP, 1, true),
+        (super::IXGBE_DEV_82599EB, SUBDEV_82599_SFP_LOM_OEM2, 1, true),
+        // First port only.
+        (super::IXGBE_DEV_82599EB, SUBDEV_82599_560FLR, 0, true),
+        (super::IXGBE_DEV_82599EB, SUBDEV_82599_560FLR, 1, false),
+        // An unlisted board does not wake.
+        (super::IXGBE_DEV_82599EB, 0x0003, 0, false),
+        (
+            super::IXGBE_DEV_82599EN_SFP,
+            SUBDEV_82599EN_SFP_OCP1,
+            1,
+            true,
+        ),
+        (super::IXGBE_DEV_82599EN_SFP, 0x0002, 0, false),
+        (super::IXGBE_DEV_82599_COMBO_BACKPLANE, 0x0001, 0, true),
+        (
+            super::IXGBE_DEV_82599_COMBO_BACKPLANE,
+            SUBDEV_82599_KX4_KR_MEZZ,
+            0,
+            false,
+        ),
+        (super::IXGBE_DEV_82599_KX4, 0x1234, 1, true),
+        (super::IXGBE_DEV_82599_T3_LOM, SUBDEV_82599_SFP, 0, false),
+    ];
+    for (did, sub, func, want) in table {
+        if wol_supported(did, sub, func) != want {
+            return TestResult::Fail("82599 per-board WoL rule wrong");
+        }
     }
-    if wol_supported(super::IXGBE_DEV_X540)
-        || wol_supported(super::IXGBE_DEV_X550)
-        || wol_supported(super::IXGBE_DEV_X550EM_X)
+    if wol_supported(super::IXGBE_DEV_X540, SUBDEV_82599_SFP, 0)
+        || wol_supported(super::IXGBE_DEV_X550, 0, 0)
+        || wol_supported(super::IXGBE_DEV_X550EM_X, 0, 0)
     {
         return TestResult::Fail("ungrounded/LOM-gated part claims WoL support");
     }
@@ -1097,13 +1131,15 @@ fn smoke_ixgbe_wol_board_cap() -> TestResult {
         cap_bits: 0x8,
         func: 0,
     };
-    if !wol_allowed(super::IXGBE_DEV_82599EB, none)
-        || !wol_allowed(super::IXGBE_DEV_82599EB, both)
-        || wol_allowed(super::IXGBE_DEV_X540, none)
-        || !wol_allowed(super::IXGBE_DEV_X540, both)
-        || wol_allowed(super::IXGBE_DEV_X550, port0_f1)
-        || !wol_allowed(super::IXGBE_DEV_X550EM_X, port0_f0)
-        || wol_allowed(0xFFFF, both)
+    let sfp = super::wol::SUBDEV_82599_SFP;
+    if !wol_allowed(super::IXGBE_DEV_82599EB, sfp, 0, none)
+        || !wol_allowed(super::IXGBE_DEV_82599EB, sfp, 1, both)
+        || wol_allowed(super::IXGBE_DEV_82599EB, 0x0003, 0, both)
+        || wol_allowed(super::IXGBE_DEV_X540, 0, 0, none)
+        || !wol_allowed(super::IXGBE_DEV_X540, 0, 1, both)
+        || wol_allowed(super::IXGBE_DEV_X550, 0, 1, port0_f1)
+        || !wol_allowed(super::IXGBE_DEV_X550EM_X, 0, 0, port0_f0)
+        || wol_allowed(0xFFFF, sfp, 0, both)
     {
         return TestResult::Fail("wol_allowed gate wrong");
     }
@@ -1153,7 +1189,7 @@ fn smoke_ixgbe_wol_device_caps() -> TestResult {
         if cap.cap_bits != word || cap.func != func {
             return TestResult::Fail("from_device_caps did not store the raw word");
         }
-        if wol_allowed(super::IXGBE_DEV_X540, cap) != want {
+        if wol_allowed(super::IXGBE_DEV_X540, 0, cap.func, cap) != want {
             return TestResult::Fail("0x2c -> WolBoardCap mapping mismatch");
         }
     }
@@ -5479,6 +5515,7 @@ impl SriovFixture {
             mac,
             link_up: IrqSafeSpinLock::new(true),
             did: IXGBE_DEV_82599EB,
+            subsystem_id: super::wol::SUBDEV_82599_SFP,
             mtu: IrqSafeSpinLock::new(mtu::STD_MTU),
             lan_id: 0,
             queue_config,
@@ -5494,6 +5531,17 @@ impl SriovFixture {
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),
+            mac_info: IrqSafeSpinLock::new(super::link::MacInfo::new(IXGBE_DEV_82599EB, 0)),
+            link_state: IrqSafeSpinLock::new(super::link::LinkState::new(
+                &super::link::MacInfo::new(IXGBE_DEV_82599EB, 0),
+            )),
+            relink: AtomicBool::new(false),
+            link_busy: AtomicBool::new(false),
+            allow_unsupported_sfp: AtomicBool::new(false),
+            link_irq: IrqSafeSpinLock::new(None),
+            link_vector: core::sync::atomic::AtomicU8::new(0),
+            pause_request: IrqSafeSpinLock::new(None),
+            fc_dirty: AtomicBool::new(false),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
@@ -6144,8 +6192,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::{
     mtu, program_rx_queue, program_tx_queue, tx_note_completed, tx_stalled, Ixgbe, RxQueueState,
-    TxQueueState, ADVTXD_STAT_DD, CTRL_RST_MASK, FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, LINKS_UP, RAH_AV,
-    REG_CTRL, REG_FCTRL, REG_LINKS, REG_RAH0, REG_RAL0, REG_RXCTRL, RXCTRL_RXEN, TX_TIMEOUT_NS,
+    TxQueueState, ADVTXD_STAT_DD, FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, LINKS_UP, RAH_AV, REG_CTRL,
+    REG_FCTRL, REG_LINKS, REG_RAH0, REG_RAL0, REG_RXCTRL, RXCTRL_RXEN, TX_TIMEOUT_NS,
 };
 use narf_bus::MmioRegion;
 use narf_io::{alloc_coherent, DmaBuffer};
@@ -6200,6 +6248,9 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_tx_stall_detection);
 /// from the spec (register offsets, reset semantics), never from
 /// the implementation's constants.
 static FIXTURE_MMIO: AtomicU64 = AtomicU64::new(0);
+/// CTRL.RST | CTRL.LNK_RST (datasheet §8.2.3.1.1), the bits the fake
+/// self-clears.
+const FIXTURE_CTRL_RST_MASK: u32 = (1 << 26) | (1 << 3);
 static FIXTURE_COMPLETE_TX: AtomicBool = AtomicBool::new(false);
 static FIXTURE_PUMP_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -6213,8 +6264,8 @@ fn fixture_pump() {
     // every register offset below is in bounds.
     unsafe {
         let ctrl = core::ptr::read_volatile((base + REG_CTRL) as *const u32);
-        if ctrl & CTRL_RST_MASK != 0 {
-            core::ptr::write_volatile((base + REG_CTRL) as *mut u32, ctrl & !CTRL_RST_MASK);
+        if ctrl & FIXTURE_CTRL_RST_MASK != 0 {
+            core::ptr::write_volatile((base + REG_CTRL) as *mut u32, ctrl & !FIXTURE_CTRL_RST_MASK);
         }
         if FIXTURE_COMPLETE_TX.load(Ordering::Acquire) {
             // Complete every programmed TX ring, not just queue 0:
@@ -6308,6 +6359,7 @@ impl TxTimeoutFixture {
             mac,
             link_up: IrqSafeSpinLock::new(true),
             did: IXGBE_DEV_82599EB,
+            subsystem_id: super::wol::SUBDEV_82599_SFP,
             mtu: IrqSafeSpinLock::new(mtu::STD_MTU),
             lan_id: 0,
             queue_config,
@@ -6323,6 +6375,17 @@ impl TxTimeoutFixture {
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),
+            mac_info: IrqSafeSpinLock::new(super::link::MacInfo::new(IXGBE_DEV_82599EB, 0)),
+            link_state: IrqSafeSpinLock::new(super::link::LinkState::new(
+                &super::link::MacInfo::new(IXGBE_DEV_82599EB, 0),
+            )),
+            relink: AtomicBool::new(false),
+            link_busy: AtomicBool::new(false),
+            allow_unsupported_sfp: AtomicBool::new(false),
+            link_irq: IrqSafeSpinLock::new(None),
+            link_vector: core::sync::atomic::AtomicU8::new(0),
+            pause_request: IrqSafeSpinLock::new(None),
+            fc_dirty: AtomicBool::new(false),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             recovering: AtomicBool::new(false),
@@ -6558,6 +6621,7 @@ impl AtrFixture {
             mac,
             link_up: IrqSafeSpinLock::new(true),
             did: IXGBE_DEV_82599EB,
+            subsystem_id: super::wol::SUBDEV_82599_SFP,
             mtu: IrqSafeSpinLock::new(mtu::STD_MTU),
             lan_id: 0,
             queue_config,
@@ -6573,6 +6637,17 @@ impl AtrFixture {
             eee_state: IrqSafeSpinLock::new(None),
             wol_board_cap: IrqSafeSpinLock::new(super::wol::WolBoardCap::default()),
             quiesced: IrqSafeSpinLock::new(false),
+            mac_info: IrqSafeSpinLock::new(super::link::MacInfo::new(IXGBE_DEV_82599EB, 0)),
+            link_state: IrqSafeSpinLock::new(super::link::LinkState::new(
+                &super::link::MacInfo::new(IXGBE_DEV_82599EB, 0),
+            )),
+            relink: AtomicBool::new(false),
+            link_busy: AtomicBool::new(false),
+            allow_unsupported_sfp: AtomicBool::new(false),
+            link_irq: IrqSafeSpinLock::new(None),
+            link_vector: core::sync::atomic::AtomicU8::new(0),
+            pause_request: IrqSafeSpinLock::new(None),
+            fc_dirty: AtomicBool::new(false),
             tx_timeouts: AtomicU64::new(0),
             tx_resets: AtomicU64::new(0),
             recovering: AtomicBool::new(false),

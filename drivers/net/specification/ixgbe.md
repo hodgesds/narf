@@ -8,7 +8,11 @@
 > controller family. Reference material: the public
 > *Intel 82599 10 GbE Controller Datasheet* (rev. 3.3) plus the
 > matching X540 / X550 datasheets. No GPL Linux `ixgbe` source
-> consulted.
+> consulted for the original bring-up; later sections that follow
+> Linux say so. The 82599 / X540 link bring-up (§13m: `link.rs`,
+> `sfp.rs`, `phy.rs`) is a GPL-2.0-only port of Linux v7.3-rc4
+> `ixgbe_82599.c` / `ixgbe_phy.c` / `ixgbe_common.c` /
+> `ixgbe_x540.c`, credited in those files' headers.
 
 ## 1. Scope
 
@@ -23,12 +27,30 @@ Does NOT own: RSS.
 
 ## 2. PCI match
 
-| device     | vid    | did    |
-|------------|--------|--------|
-| 82599EB    | 0x8086 | 0x10FB |
-| X540-AT2   | 0x8086 | 0x1528 |
-| X550       | 0x8086 | 0x1563 |
-| X550EM_x   | 0x8086 | 0x15AB |
+| device                         | vid    | did    | MAC / media (§13m) |
+|--------------------------------|--------|--------|--------------------|
+| 82599EB SFP+ (X520-DA1/DA2)    | 0x8086 | 0x10FB | 82599 / SFP+ |
+| 82599 KX4                      | 0x8086 | 0x10F7 | 82599 / backplane |
+| 82599 combo backplane          | 0x8086 | 0x10F8 | 82599 / backplane |
+| 82599 CX4                      | 0x8086 | 0x10F9 | 82599 / CX4 |
+| 82599 XAUI LOM                 | 0x8086 | 0x10FC | 82599 / backplane |
+| 82599 SFP+ EM                  | 0x8086 | 0x1507 | 82599 / SFP+ |
+| 82599 KX4 mezzanine            | 0x8086 | 0x1514 | 82599 / backplane |
+| 82599 KR                       | 0x8086 | 0x1517 | 82599 / backplane |
+| 82599 T3 LOM (TN1010)          | 0x8086 | 0x151C | 82599 / copper |
+| 82599 SFP+ FCoE                | 0x8086 | 0x1529 | 82599 / SFP+ |
+| 82599 backplane FCoE           | 0x8086 | 0x152A | 82599 / backplane |
+| 82599 SFP+ quad-port           | 0x8086 | 0x154A | 82599 / SFP+ |
+| 82599 SFP+ SF2                 | 0x8086 | 0x154D | 82599 / SFP+ |
+| 82599 LS (fixed optics)        | 0x8086 | 0x154F | 82599 / fiber LCO |
+| 82599EN SFP+                   | 0x8086 | 0x1557 | 82599 / SFP+ |
+| 82599 QSFP+                    | 0x8086 | 0x1558 | 82599 / QSFP+ (shared I2C) |
+| X540-AT2 / X540-T2             | 0x8086 | 0x1528 | X540 / copper |
+| X540-T1                        | 0x8086 | 0x1560 | X540 / copper |
+| X550                           | 0x8086 | 0x1563 | generic path |
+| X550EM_x                       | 0x8086 | 0x15AB | generic path |
+
+The X550EM_A and E610 IDs (§13f) also bind, on the generic path.
 
 ## 3. Register surface (BAR0)
 
@@ -168,6 +190,16 @@ all other layout in this spec is datasheet-sourced.
 `enable_msix_vector` (single shared misc vector) remains as the
 1/1 alternative; the two must not both run.
 
+Production link interrupt (82599/X540, §13m): bring-up enables
+MSI-X with table entry 0 delivered to the probing CPU and routes
+only the "other" causes to it (IVAR_MISC = vector 0, EITR(0) =
+1950, GPIE MSIX_MODE | PBA_SUPPORT | OCD | EIAME, EIAM_EX(0/1) all
+ones, EIMS = `link::other_cause_mask`). Queue causes are not
+routed; the datapath stays polled. Without a vector (MSI-X absent
+or refused) the link task polls every 250 ms. The table is saved
+and masked across `suspend`, restored on `resume`, and the vector
+freed at detach.
+
 ## 9. Multi-queue (v0.2)
 
 `drivers/net/ixgbe/src/ixgbe/queues.rs` owns queue addressing:
@@ -262,9 +294,14 @@ PME_Status bit 2), WUS at 0x05810 (RW1C, same bits + MNG 8),
 IP4AT at 0x05840 + 8*n (n = 0..3) and IP6AT at 0x05880 + 4*n.
 `Ixgbe::configure_wol` arms (clear status, program WUFC, set
 PME_En) and records the config; `wol_status` decodes WUS.
-Per-part rule: 82599EB by its datasheet rule; X540/X550/X550EM_x
-only when the board record permits (Linux EEPROM-cap rule — see
-§13g). Nothing arms by default: without a permitting record,
+Per-part rule (Linux `ixgbe_wol_supported`): 82599 by device and
+PCI subsystem ID — 0x10FB on the listed boards (560FLR, LOM SNAP6,
+SFP WOL0 and SFP 2OCP on function 0 only; SP 560FLR, SFP, RNDC,
+ECNA DP, SFP 1OCP and the two LOM OEM boards on any function),
+0x1557 on the OCP1 board, 0x10F8 except the KX4/KR mezzanine, and
+every 0x10F7; X540/X550/X550EM_x only when the board record
+permits (Linux EEPROM-cap rule — see §13g). A port allowed to wake
+keeps its current AUTOC link mode across resets (§13m). Nothing arms by default: without a permitting record,
 X540+ stays unarmed, and X550's LOM/board gating IS the record.
 IPAV is programmed (§13h): the datasheet
 prints its address as 0x5838 (leading zero dropped in
@@ -876,8 +913,10 @@ Remainders: X540/X550 datasheet re-grounding (this section is
 Linux-only); an EEPROM word-0x2c reader via the existing EERD
 helper so the record can one day come from hardware instead of
 board configuration; X550EM_A / E610 DIDs (same Linux rule
-applies when they land); the 82599 subdevice table (NARF does
-not track subdevice IDs; the 82599EB datasheet rule stands).
+applies when they land). The 82599 per-subsystem-ID table is
+ported (§12); a port it allows to wake sets `MacInfo::wol_enabled`,
+which keeps the link mode across resets as Linux's
+`hw->wol_enabled` does.
 
 ## 13h. IPAV — IP Address Valid (resolved by #1267)
 
@@ -1016,6 +1055,167 @@ Remainders (not silently dropped):
   (rather than merely losing state) is not reset by this
   path; that recovery belongs to the same future lane.
 
+## 13m. 82599 (X520) / X540 link bring-up
+
+`ixgbe/link.rs`, `ixgbe/sfp.rs`, `ixgbe/phy.rs`, ported from Linux
+v7.3-rc4. Every function takes a `RegBank` and a `link::Delay`, so
+the same code runs at probe (busy delays, `link::run_sync`), in the
+link task (sleeping delays), and against the emulated MAC in
+`ixgbe/link_tests.rs`.
+
+MAC family comes from the device ID (`link::mac_kind`): every
+Linux `board_82599` ID is `Mac82599`, X540T/X540T1 are `X540`,
+everything else is `Other` and keeps the pre-existing generic reset
+with no link task. `dcb::rx_pb_size_kb`,
+`dcb::per_tc_pfc_supported` and `wol::is_x540_or_newer` map by
+family; `wol::wol_supported` is Linux's per-subsystem-ID 82599 rule
+(§12).
+
+Bring-up / recovery / resume, in order:
+
+1. **Reset** (`link::reset_mac_with`; `reset_mac` without config
+   space). 82599: `ixgbe_stop_adapter_generic` (RXEN off,
+   interrupts masked, every queue flushed with
+   TXDCTL/RXDCTL.SWFLSH), PCIe primary disable (CTRL.GIO_DIS, wait
+   for STATUS.GIO to drain). If it does not drain, the PCIe
+   Device Status TRANSACTION_PENDING bit (config 0xAA) is polled
+   for the completion timeout Device Control 2 (0xC8) selects,
+   +10% (`link::pcie_timeout_poll`); still pending refuses the
+   reset (`LinkError::PciePending`: probe fails as in Linux,
+   `recover` reports it as it does a reset timeout; an all-ones
+   read counts as removed). Otherwise a double reset
+   follows, preceded by `ixgbe_clear_tx_pending` (HLREG0.LPBK,
+   transaction drain, GCR_EXT.BUFFERS_CLEAR, both restored). On
+   the QSFP+ part ESDP is set up for bus arbitration (SDP0 output,
+   SDP1 input, both GPIO). On the T3 LOM the TN1010 is reset
+   (PHY_XS CTRL1.RESET, 30 × 100 ms for self-clear; skipped when
+   the PHY reports overtemp, except at probe, and under
+   MMNGC.MNG_VETO). Then CTRL.LNK_RST, or CTRL.RST when link is
+   up, and 50 ms. The first reset saves AUTOC/AUTOC2
+   (`MacInfo::orig_autoc`); later resets restore them through
+   `prot_autoc_write`, keeping the current link mode for
+   multispeed fiber under manageability or a port that wakes on
+   LAN. AUTOC2 link-disable bits are cleared. X540: the same stop,
+   then CTRL.RST under the PHY semaphore, 100 ms, and RXPBSIZE(0)
+   = 384 KiB (no PHY reset, as Linux).
+2. **Probe facts** (`link::probe_info`): LESM firmware (NVM FW
+   pointer chain), laser ownership (SFP+ — not QSFP+ — and not
+   `ixgbe_mng_enabled`), the crosstalk filter (SFP+ and QSFP+), the
+   any-module policy (DEVICE_CAPS word 0x2C bits 7 and 0), and the
+   thermal sensor (T3 LOM; X540 with FWSM.TS_ENABLED).
+3. **Datapath** (`link::init_datapath`, before any queue enable):
+   DMATXCTL.TE, RDRXCTL (RSCFRSTSIZE cleared; RSCACKC, FCOE_WRFIX,
+   CRCSTRIP set), RSCDBU.RSCACKDIS, HLREG0.JUMBOEN (MAXFRS holds
+   the frame limit).
+4. **Queues**: each RX queue's tail is written only after
+   RXDCTL.ENABLE reads back (`link::enable_rx_queue`), at bring-up
+   and in `pm::resume_rebuild_plan`.
+5. **RX enable** (`link::enable_rx_dma`): on 82599 RXCTRL.RXEN is
+   set between SECRXCTRL.RX_DIS (wait for SECRXSTAT.RDY) and its
+   clear (`ixgbe_enable_rx_dma_82599` erratum workaround).
+
+Link task (`ixgbe_link_task`, 82599/X540 only; replaces queue 0's
+RX-pump link observer for these MACs). A pass runs when the link
+vector fires (§7) or 250 ms after the last, whichever comes first.
+Each pass acknowledges the link causes (EICS read, write-1 to EICR
+for LSC/TS/SDP0-2/ECC only; mailbox, Flow Director and queue bits
+stay latched for their owners), acts on them (`link::irq_step`),
+runs `link::service_step` and `link::check_link`, ends a pending
+link update, programs flow control at link-up, re-enables the
+causes, and publishes carrier on change:
+
+- **Interrupt causes** (`ixgbe_msix_other`): LSC masks LSC until
+  link is up or 4 s pass; SDP2 (SFP module) identifies the module
+  now; SDP1 (82599 SFP signal) redoes the link setup (a multispeed
+  module tries 10G then 1G again; the laser is flapped only after a
+  reset, as in Linux); ECC logs "Received ECC Err, initiating
+  reset" and runs `recover`; T3 LOM SDP0 (or LSC with link down)
+  asks the TN1010 for its temperature alarm, X540 TS is the
+  on-die sensor — either logs Linux's overheat message.
+- **SFP+ / QSFP+ ports** (82599 fiber): lights the laser (SFP+
+  only; ESDP.SDP3 low), then while there is no configured module
+  or no link, re-reads the module every 2 s. Identification reads the SFF-8472 ID page
+  over bit-banged I2C on I2CCTL, one byte per transfer under the
+  port's PHY semaphore, and classifies it as Linux does
+  (`sfp::classify`). Accepted: any direct-attach cable, 1G and
+  BX modules, Intel optics, and other optics only when DEVICE_CAPS
+  allows any SFP+ or `Ixgbe::set_allow_unsupported_sfp(true)` was
+  called (Linux's `allow_unsupported_sfp`). A new module gets the
+  NVM's analog init sequence (`sfp::setup_sfp_modules`: NVM word
+  0x2B list, written to CORECTL under MAC_CSR_SM, then a pipeline
+  reset into 10G SFI), then link setup at the highest speed.
+  Dual-rate optics go through multispeed autotry: 10G (rate
+  select SDP5 high, laser flapped once to restart the partner,
+  500 ms), then 1G (100 ms), else back to 10G. Only the SDP5 hard
+  rate select exists on 82599 (Linux's soft rate select is
+  X550EM-only).
+- **QSFP+** (0x1558): each module byte is read with the shared bus
+  requested on ESDP.SDP0 and granted on SDP1 (200 × 5 ms, else the
+  read fails and the cage reads empty), released after. The
+  SFF-8436 page classifies as passive DA, 10G SR/LR, or active DA
+  (flagged, or pre-v3.6 non-separable 850 nm VCSEL assembly of
+  non-zero length); cables from any vendor, optics as for SFP+.
+  Dual-rate QSFP+ does not autoneg and gets no rate select (the
+  module follows the MAC's speed); its multispeed autotry is
+  otherwise the SFP+ one.
+- **Other 82599 media**: `setup_mac_link_82599` with the
+  AUTOC-derived capabilities. Backplane without LESM uses
+  SmartSpeed (`link::setup_mac_link_smartspeed`): 3 tries at the
+  full advertisement (5 × 100 ms link checks each); if KR and
+  KX4/KX were advertised, KR is dropped for 6 × 100 ms; without
+  link KR is restored. KR stays out of later setups while
+  SmartSpeed holds.
+- **Copper** (X540, 82599 T3 LOM): the clause-45 PHY is found by
+  scanning MDIO addresses (`phy::identify`), powered up (X540),
+  advertised 10G/1G/100M (or the `LinkState::advertised` subset),
+  and autoneg restarted unless MMNGC.MNG_VETO is set.
+- **Flow control** (`ixgbe/fc.rs`): the requested pause mode is
+  advertised before each link setup (`fc::setup_fc`: PCS1GANA
+  SYM/ASM on 82599, AUTOC SYM/ASM on backplane under the AUTOC
+  lock, the copper PHY's AN register 16). At link-up, unless DCB
+  PFC owns pause, `fc::on_link_change` sizes the per-TC XOFF/XON
+  thresholds from the RX packet buffer and Linux's delay model
+  (`fc::watermarks`), resolves the mode (`fc::fc_autoneg`, Annex
+  28B: 1G fiber clause 37, backplane clause 73 with LINKS2 AN
+  support, copper AN 16/19) and programs MFLCN, FCCFG,
+  FCRTL/FCRTH(0..7), FCTTV and FCRTV (`fc::fc_enable`), then sets
+  SRRCTL.DROP_EN under SR-IOV or with several RX queues and no TX
+  pause. Defaults are Linux's: full pause, pause time 0xFFFF,
+  negotiation initially disabled where it is supported.
+  `Ixgbe::pause_params` / `set_pause_params` are ethtool's
+  get/set (autoneg refused where the media cannot negotiate); a
+  change re-advertises and restarts the link. `IxgbeMtuControl`
+  serves them to ethtool (`NicControl::pause_status` /
+  `set_pauseparam`: EINVAL for an autoneg the media cannot do,
+  EOPNOTSUPP off 82599/X540); every other ethtool operation stays
+  EOPNOTSUPP, as before ixgbe had a `NicControl`. MTU and DCB changes
+  reprogram the thresholds.
+- A failed setup is retried every 2 s and logged once.
+- **Link check**: LINKS.UP and speed; with the crosstalk filter, an
+  empty cage (ESDP.SDP2 low) is link down and a link-up is
+  re-read 5 ms later.
+
+Mutual exclusion with recovery: the task sets `link_busy` around a
+step and skips while `recovering`; `recover` refuses while
+`link_busy` (the watchdog retries). `recover` and `resume` set
+`relink`, so the next tick redoes the module, AUTOC and PHY setup
+the reset wiped.
+
+The 82599 SW/FW semaphore is Linux's generic variant
+(`link::acquire_swfw_82599`: SWSM.SMBI then SWESMBI, then GSSR);
+X540 uses `hic::acquire_swfw_sync`.
+
+Public surface added: `Ixgbe::set_allow_unsupported_sfp`,
+`Ixgbe::sfp_module`, `Ixgbe::pause_params`,
+`Ixgbe::set_pause_params`, `Ixgbe::subsystem_id`, the `link` /
+`sfp` / `phy` / `fc` modules, `wol::wol_supported(device,
+subsystem, func)` and `wol::wol_allowed(device, subsystem, func,
+board)`, and the 16 device-ID constants in §2.
+
+Status: verified against the emulated MAC in
+`ixgbe/link_tests.rs` (QEMU); not yet run on X520 or X540
+silicon.
+
 ## 14. Sequenced follow-ups (not silently dropped)
 
 Per the v0.1 exclusion list, still open after this stream:
@@ -1080,7 +1280,18 @@ Per project rule, smokes live in `drivers/net/src/ixgbe/tests.rs`
 and register via `kernel_test_in!("drivers/net/ixgbe", …)`.
 Coverage:
 
-- PCI match table includes all four documented IDs.
+- PCI match table includes the documented IDs; every 82599/X540
+  ID is matched with its own name and MAC family
+  (`smoke_ixgbe_link_mac_family_table`).
+- §13m against an emulated MAC (`ixgbe/link_tests.rs`): SFP+
+  classification and support policy, I2C identification of real
+  module ID pages (bit-level slave), NVM init sequences under
+  MAC_CSR_SM, the 82599 / X540 reset sequences and AUTOC
+  save/restore, datapath enables and RX enable/tail order, the
+  SW/FW semaphore, AUTOC link-mode switching, the crosstalk
+  filter, multispeed fallback, module insert/remove/reject
+  through the link service, and X540 PHY discovery, power-up,
+  advertisement and retry.
 - `eeprom_decode` round-trips a synthetic EEPROM word.
 - `AdvTxDesc::ctrl_word` packs `EOP|RS|DEXT|DTYP=3|len`.
 - `RxDesc` size + alignment.
