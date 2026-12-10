@@ -114,10 +114,59 @@ pub unsafe fn probe(base_phys: u64, gsi_base: u32) -> IoApicHandle {
     }
 }
 
+/// Interrupt-remapping hook for redirection entries: Linux's IR irq domain
+/// beneath the IOAPIC domain (`ioapic_setup_msg_from_msi`). Given the
+/// IOAPIC's MADT ID, the pin, the vector, the destination APIC ID and the
+/// `POLARITY_* | TRIGGER_* | MASKED` flags, it sets up the remapping entry
+/// and returns the remappable-format `(low, high)` words to program, or
+/// `None` when it could not, in which case the route fails rather than
+/// fall back to a compatibility-format entry remapping would block.
+pub type RteRemap =
+    fn(ioapic_id: u8, pin: u32, vector: u8, dest_apic: u32, flags: u32) -> Option<(u32, u32)>;
+
+static RTE_REMAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Install the remapping hook (once, when interrupt remapping comes up).
+/// Every later [`program_entry`] goes through it; entries programmed
+/// before are converted by [`remap_existing`].
+pub fn set_rte_remap(f: RteRemap) {
+    RTE_REMAP.store(f as usize, Ordering::Release);
+}
+
+fn rte_remap() -> Option<RteRemap> {
+    let p = RTE_REMAP.load(Ordering::Acquire);
+    // SAFETY: only `set_rte_remap` stores, and only an `RteRemap`.
+    (p != 0).then(|| unsafe { core::mem::transmute::<usize, RteRemap>(p) })
+}
+
+/// Whether redirection entries are programmed through a remapping hook.
+pub fn remapped() -> bool {
+    rte_remap().is_some()
+}
+
+/// MADT ID of the IOAPIC whose window is at `base_phys`.
+fn ioapic_id_of(base_phys: u64) -> Option<u8> {
+    let mut ioapics = [crate::IoApic::default(); crate::MAX_IOAPICS];
+    let n = crate::copy_ioapics(&mut ioapics);
+    ioapics[..n]
+        .iter()
+        .find(|io| io.address as u64 == base_phys)
+        .map(|io| io.id)
+}
+
+/// Remappable-format bit of a redirection entry's high dword (bit 48 of
+/// the entry; VT-d §5.1.5.1).
+pub const RTE_HIGH_REMAPPABLE: u32 = 1 << 16;
+
 /// Program redirection-table entry for `gsi` to deliver `vector`
 /// to APIC id `dest_apic` with the given polarity + trigger mode
 /// + mask state. Returns `false` if the GSI doesn't fall within
-///   this IOAPIC's range.
+///   this IOAPIC's range, or remapping is on and no entry could be set
+///   up for it.
+///
+/// With interrupt remapping the entry is written in the form the
+/// [`RteRemap`] hook returns, which keeps `vector` in bits 7:0 so the
+/// local APIC's EOI broadcast still matches a level-triggered line.
 ///
 /// `flags` is `POLARITY_* | TRIGGER_* | MASKED?` (bits 13/15/16).
 /// Other bits in the low dword (vector, delivery mode, dest mode)
@@ -139,10 +188,24 @@ pub unsafe fn program_entry(
     let entry_index = gsi - h.gsi_base;
     let low_idx = IDX_IOREDTBL_BASE + 2 * entry_index;
     let high_idx = low_idx + 1;
-    let low = (vector as u32) | DELIVERY_FIXED | DEST_MODE_PHYS | (flags & 0x0001_F000);
-    // Mask bit also lives in the low dword (bit 16).
-    let low = low | (flags & MASKED);
-    let high = (dest_apic as u32) << 24;
+    let (low, high) = match rte_remap() {
+        // Called before IOAPIC_LOCK: the hook programs the remapping unit
+        // and waits for its invalidation.
+        Some(remap) => {
+            let Some(id) = ioapic_id_of(h.base_phys) else {
+                return false;
+            };
+            match remap(id, entry_index, vector, dest_apic as u32, flags) {
+                Some(words) => words,
+                None => return false,
+            }
+        }
+        None => {
+            let low = (vector as u32) | DELIVERY_FIXED | DEST_MODE_PHYS | (flags & 0x0001_F000);
+            // Mask bit also lives in the low dword (bit 16).
+            (low | (flags & MASKED), (dest_apic as u32) << 24)
+        }
+    };
 
     let _g = IOAPIC_LOCK.lock();
     // Spec §3.2.4 recommends programming HIGH first then LOW so
@@ -175,6 +238,62 @@ pub unsafe fn mask(h: &IoApicHandle, gsi: u32) {
         let cur = read_reg_locked(h.base_phys, low_idx);
         write_reg_locked(h.base_phys, low_idx, cur | MASKED);
     }
+}
+
+/// Convert every redirection entry programmed before remapping came up to
+/// the remappable format, through the [`RteRemap`] hook (Linux sets up
+/// remapping before the IOAPICs, so it never needs this; NARF routes the
+/// odd early line first). Entries with no vector (below 0x20, firmware
+/// leftovers) are left alone, as are entries already remappable. An entry
+/// the hook cannot remap is masked: in compatibility format it would be
+/// blocked, or worse, bypass remapping. Returns `(converted, masked)`.
+///
+/// # Safety
+/// MADT IOAPIC mappings must be initialized and live.
+pub unsafe fn remap_existing() -> (u32, u32) {
+    let Some(remap) = rte_remap() else {
+        return (0, 0);
+    };
+    let mut ioapics = [crate::IoApic::default(); crate::MAX_IOAPICS];
+    let n = crate::copy_ioapics(&mut ioapics);
+    let (mut converted, mut masked) = (0, 0);
+    for io in &ioapics[..n] {
+        // SAFETY: IOAPIC base comes from the validated MADT.
+        let h = unsafe { probe(io.address as u64, io.gsi_base) };
+        for pin in 0..=(h.gsi_end - h.gsi_base) {
+            let low_idx = IDX_IOREDTBL_BASE + 2 * pin;
+            let (low, high) = {
+                let _g = IOAPIC_LOCK.lock();
+                // SAFETY: in-range entry, locked.
+                unsafe {
+                    (
+                        read_reg_locked(h.base_phys, low_idx),
+                        read_reg_locked(h.base_phys, low_idx + 1),
+                    )
+                }
+            };
+            if (low as u8) < 0x20 || high & RTE_HIGH_REMAPPABLE != 0 {
+                continue;
+            }
+            let flags = low & (POLARITY_LOW | TRIGGER_LEVEL | MASKED);
+            let words = remap(io.id, pin, low as u8, high >> 24, flags);
+            let _g = IOAPIC_LOCK.lock();
+            // SAFETY: as above. Masked first, so nothing is delivered
+            // through a half-written entry.
+            unsafe {
+                write_reg_locked(h.base_phys, low_idx, low | MASKED);
+                match words {
+                    Some((new_low, new_high)) => {
+                        write_reg_locked(h.base_phys, low_idx + 1, new_high);
+                        write_reg_locked(h.base_phys, low_idx, new_low);
+                        converted += 1;
+                    }
+                    None => masked += 1,
+                }
+            }
+        }
+    }
+    (converted, masked)
 }
 
 // ── Locked register access ─────────────────────────────────────────
@@ -432,6 +551,8 @@ pub unsafe fn mask_entries_for_vector(vector: u8) -> u32 {
 /// Read the existing routing of a GSI without reprogramming it. Drivers use
 /// this to join a shared level-triggered line instead of stealing its vector.
 /// Returns `(vector, destination_apic, low_dword)` or None outside MADT ranges.
+/// A remapped entry names its destination in the remapping entry, not here:
+/// the destination reads as the entry's index bits.
 ///
 /// # Safety
 /// MADT IOAPIC mappings must be initialized and live.

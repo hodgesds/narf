@@ -19,6 +19,28 @@ It does not allocate a vector or grant ownership of an existing route.
 `route_gsi_to_vector` programs a route. `program_entry` and `mask` operate on
 an explicitly probed `IoApicHandle`.
 
+Interrupt remapping hooks in here (Linux's IR domain under the IOAPIC
+domain):
+
+```rust
+pub type RteRemap =
+    fn(ioapic_id: u8, pin: u32, vector: u8, dest_apic: u32, flags: u32) -> Option<(u32, u32)>;
+pub fn set_rte_remap(f: RteRemap);
+pub fn remapped() -> bool;
+pub unsafe fn remap_existing() -> (u32, u32);   // (converted, masked)
+pub const RTE_HIGH_REMAPPABLE: u32 = 1 << 16;   // bit 48 of the entry
+```
+
+Once `narf_interrupts::x86_64::remap::register` installs the hook, every
+`program_entry` writes the `(low, high)` words the hook returns (high
+first) for the IOAPIC's MADT ID and the pin; a `None` fails the route
+instead of writing a compatibility-format entry the remapping unit would
+block. `remap_existing` converts the entries routed before the hook (vector
+≥ 0x20, not yet remappable), masking any the hook refuses. The returned low
+word keeps the vector in bits 7:0, so `mask_entries_for_vector` and the EOI
+broadcast still match; `gsi_route`'s destination of a remapped entry is the
+entry's index bits, not an APIC ID.
+
 `unsafe set_gsi_masked(gsi: u32, masked: bool) -> bool` sets or clears only
 the mask bit of the MADT entry owning `gsi` (vector, destination, polarity and
 trigger unchanged); `false` outside every range. It takes the IRQ-safe
