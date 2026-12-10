@@ -368,12 +368,13 @@ impl CpuMask {
     /// Linux `%*pb` hex text: 32-bit chunks, most significant first,
     /// comma-separated, the first chunk holding `nr_bits % 32` bits. The
     /// format of `/proc/irq/N/smp_affinity` and `cpumap` files. `nr_bits`
-    /// is clamped to `1..=MAX_CPUS`; bits at or above it are not printed.
+    /// is capped at `MAX_CPUS`; bits at or above it are not printed, and
+    /// zero bits print nothing (as `bitmap_string` does).
     #[inline]
     pub fn hex(&self, nr_bits: usize) -> CpuMaskHex<'_> {
         CpuMaskHex {
             mask: self,
-            nr_bits: nr_bits.clamp(1, MAX_CPUS),
+            nr_bits: nr_bits.min(MAX_CPUS),
         }
     }
 
@@ -644,6 +645,9 @@ pub struct CpuMaskHex<'a> {
 impl fmt::Display for CpuMaskHex<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let nr_bits = self.nr_bits;
+        if nr_bits == 0 {
+            return Ok(());
+        }
         let mut chunksz = nr_bits % 32;
         if chunksz == 0 {
             chunksz = 32;
@@ -1078,6 +1082,7 @@ mod host_tests {
         assert_eq!(format!("{}", m.hex(8)), "11");
         assert_eq!(format!("{}", m.hex(36)), "2,00000011");
         assert_eq!(format!("{}", m.hex(64)), "00000002,00000011");
+        assert_eq!(format!("{}", m.hex(0)), "");
         assert_eq!(CpuMask::parse_hex("2,00000011", 36), Ok(m));
         assert_eq!(CpuMask::parse_hex("11\n", 8), Ok(CpuMask::from_u64(0x11)));
         assert_eq!(

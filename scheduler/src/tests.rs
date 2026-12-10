@@ -2879,8 +2879,8 @@ fn smoke_scheduler_cpuset_constants() -> TestResult {
     if CpuSet::ALL.is_empty() {
         return TestResult::Fail("ALL is empty");
     }
-    if CpuSet::ALL.len() != 64 {
-        return TestResult::Fail("ALL len != 64");
+    if CpuSet::ALL.len() != narf_lib::percpu::MAX_CPUS as u32 {
+        return TestResult::Fail("ALL len != MAX_CPUS");
     }
     TestResult::Pass
 }
@@ -2898,9 +2898,14 @@ fn smoke_scheduler_cpuset_single_contains() -> TestResult {
     if s.contains(CpuId(8)) {
         return TestResult::Fail("single set contained a non-member");
     }
-    // bit 71 maps to bit 7 of u64 (modular).
-    if !s.contains(CpuId(7 + 64)) {
-        return TestResult::Fail("CpuId mod-64 wrap not honoured");
+    // A CpuSet is a MAX_CPUS-bit mask: no id aliases another, and an id
+    // past the end is never a member (the old u64 set wrapped mod 64).
+    if s.contains(CpuId(7 + 64)) {
+        return TestResult::Fail("CpuId 71 aliased onto CPU 7");
+    }
+    let past = CpuId(narf_lib::percpu::MAX_CPUS as u32);
+    if !CpuSet::single(past).is_empty() || CpuSet::ALL.contains(past) {
+        return TestResult::Fail("an id past MAX_CPUS became a member");
     }
     TestResult::Pass
 }
@@ -3434,9 +3439,9 @@ fn smoke_scheduler_cpu_bring_up_out_of_range() -> TestResult {
     use narf_capabilities::{Cap, Invoke};
     __test_reset_online_mask();
     let cap: Cap<crate::cpu_lifecycle::CpuLifecycle, Invoke> = Cap::bootstrap();
-    match cpu_bring_up(CpuId(64), &cap) {
+    match cpu_bring_up(CpuId(narf_lib::percpu::MAX_CPUS as u32), &cap) {
         Err(HotPlugError::OutOfRange) => TestResult::Pass,
-        _ => TestResult::Fail("cpu_bring_up(64) didn't surface OutOfRange"),
+        _ => TestResult::Fail("cpu_bring_up(MAX_CPUS) didn't surface OutOfRange"),
     }
 }
 kernel_test_in!("scheduler", smoke_scheduler_cpu_bring_up_out_of_range);
@@ -6537,7 +6542,9 @@ fn smoke_scheduler_select_task_rq_prefers_idle_sibling() -> TestResult {
     use crate::policy::{FifoScheduler, Scheduler};
 
     let sched = EevdfScheduler;
-    // CPUs 0..4 online.
+    // CPUs 0..4 online. On a guest with fewer CPUs these ids are fakes: say
+    // so, as the placement scan only walks ids below `cpu_id_bound`.
+    narf_lib::smp::reserve_cpu_id(3);
     let online = |c: CpuId| c.0 < 4;
     // Affinity permits everything unless a case overrides it.
     let allow_all = |_c: CpuId| true;

@@ -438,13 +438,13 @@ impl SchedTopology {
     }
 
     /// The CPU ids worth scanning when no span narrows a search: every CPU
-    /// that registered, plus every id below the firmware's CPU count. Walking
-    /// the complement of a span over all `MAX_CPUS` ids instead would cost a
-    /// closure call per absent CPU on a wake.
+    /// that registered, plus every id below `cpu_id_bound` (Linux
+    /// `nr_cpu_ids`: each id the firmware reported or that was ever marked
+    /// online). Walking the complement of a span over all `MAX_CPUS` ids
+    /// instead would cost a closure call per absent CPU on a wake.
     #[inline]
     fn present_ids(&self) -> CpuMask {
-        self.registered.load(Ordering::Relaxed)
-            | CpuMask::first_n(narf_lib::smp::cpu_count() as usize)
+        self.registered.load(Ordering::Relaxed) | CpuMask::first_n(narf_lib::smp::cpu_id_bound())
     }
 
     /// Linux `sched_smt_active()`.
