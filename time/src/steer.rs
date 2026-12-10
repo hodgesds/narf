@@ -15,15 +15,22 @@
 //! the counter's own scale.
 //!
 //! ```text
-//! steered_ns(cyc) = base_ns + ((cyc - cycle_last) * mult) >> shift
+//! steered_ns(cyc) = base_ns + ((cyc - cycle_last) * mult + base_frac) >> shift
 //! ```
 //!
 //! `shift` is the counter's (`wall::cyc_to_ns_mult_shift`). Whenever the
 //! rate changes ([`set_rate`]: once per second from the NTP tick, and at
 //! once from `adjtimex`, as `ntp_update_frequency` applies a change "without
 //! waiting for the next second_overflow"), the timekeeper is re-anchored at
-//! the current counter value — `base_ns` takes the time there under the old
-//! multiplier — so the clock is continuous and only its slope changes.
+//! the current counter value — `base_ns` and `base_frac` take the time there
+//! under the old multiplier — so the clock is continuous and only its slope
+//! changes. `base_frac` is the part of a nanosecond below `base_ns`, in
+//! `2^-shift` ns: like Linux's shifted `tkr_mono.xtime_nsec`, it carries the
+//! fraction every anchor would otherwise round away. Without it each
+//! re-anchor dropped up to 1 ns, so the steered clock fell behind the
+//! counter by about half a nanosecond per re-anchor even at rate 0, and its
+//! offset from the counter clock moved by a nanosecond from one read to the
+//! next.
 //! Readers take a seqlock snapshot and read the counter inside it, which
 //! keeps the clock monotonic across a re-anchor. Until a rate is first set
 //! (`mult == 0`) the steered clock IS the counter clock, so the boot-time RTC
@@ -50,8 +57,11 @@ const MAX_RATE: i64 = (MAX_ADJ_PERCENT * NSEC_PER_SEC / 100) << 32;
 static SEQ: AtomicU32 = AtomicU32::new(0);
 /// Monotonic counter cycles ([`crate::now_cycles`]) at the anchor.
 static CYCLE_LAST: AtomicU64 = AtomicU64::new(0);
-/// Steered ns at [`CYCLE_LAST`].
+/// Steered ns at [`CYCLE_LAST`], whole nanoseconds.
 static BASE_NS: AtomicU64 = AtomicU64::new(0);
+/// The sub-nanosecond rest of the steered time at [`CYCLE_LAST`], in
+/// `2^-shift` ns (`< 1 << shift`).
+static BASE_FRAC: AtomicU64 = AtomicU64::new(0);
 /// Steered multiplier, with the counter's shift. 0: never steered — the
 /// steered clock reads the counter clock.
 static MULT: AtomicU32 = AtomicU32::new(0);
@@ -67,19 +77,42 @@ static VSYSCALL_NOTIFIER: AtomicUsize = AtomicUsize::new(0);
 pub struct Params {
     pub cycle_last: u64,
     pub base_ns: u64,
+    /// Sub-nanosecond rest of the time at the anchor, `2^-shift` ns.
+    pub base_frac: u64,
     pub mult: u32,
     pub shift: u32,
 }
 
 impl Params {
+    /// The steered time at counter value `cyc` in `2^-shift` ns past
+    /// `base_ns` (`delta * mult + xtime_nsec`, Linux
+    /// `timekeeping_cycles_to_ns` before the shift).
+    #[inline]
+    fn shifted_since_base(&self, cyc: u64) -> u128 {
+        let delta = cyc.saturating_sub(self.cycle_last);
+        delta as u128 * self.mult as u128 + self.base_frac as u128
+    }
+
     /// Steered ns at counter value `cyc`. A `cyc` before the anchor reads
     /// as the anchor (Linux `clocksource_delta` treats a negative delta as
     /// 0), so a reader racing a re-anchor never goes backwards.
     #[inline]
     pub fn ns_at(&self, cyc: u64) -> u64 {
-        let delta = cyc.saturating_sub(self.cycle_last);
         self.base_ns
-            .wrapping_add(((delta as u128 * self.mult as u128) >> self.shift) as u64)
+            .wrapping_add((self.shifted_since_base(cyc) >> self.shift) as u64)
+    }
+
+    /// The exact anchor at counter value `cyc`: (`base_ns`, `base_frac`).
+    /// A timekeeper re-anchored there reads the same time this one does at
+    /// every later `cyc`, to the `2^-shift` ns, while its slope is the same.
+    #[inline]
+    pub fn anchor_at(&self, cyc: u64) -> (u64, u64) {
+        let shifted = self.shifted_since_base(cyc);
+        let frac_mask = (1u128 << self.shift) - 1;
+        (
+            self.base_ns.wrapping_add((shifted >> self.shift) as u64),
+            (shifted & frac_mask) as u64,
+        )
     }
 }
 
@@ -89,6 +122,7 @@ fn unsteered() -> Params {
     Params {
         cycle_last: 0,
         base_ns: 0,
+        base_frac: 0,
         mult,
         shift,
     }
@@ -106,6 +140,7 @@ pub(crate) fn snapshot_with_now() -> (Params, u64) {
         }
         let cycle_last = CYCLE_LAST.load(Ordering::Relaxed);
         let base_ns = BASE_NS.load(Ordering::Relaxed);
+        let base_frac = BASE_FRAC.load(Ordering::Relaxed);
         let mult = MULT.load(Ordering::Relaxed);
         let now = crate::now_cycles();
         fence(Ordering::Acquire);
@@ -120,6 +155,7 @@ pub(crate) fn snapshot_with_now() -> (Params, u64) {
             Params {
                 cycle_last,
                 base_ns,
+                base_frac,
                 mult,
                 shift,
             },
@@ -195,14 +231,16 @@ pub fn set_rate(rate: i64) {
             mult => Params {
                 cycle_last: CYCLE_LAST.load(Ordering::Relaxed),
                 base_ns: BASE_NS.load(Ordering::Relaxed),
+                base_frac: BASE_FRAC.load(Ordering::Relaxed),
                 mult,
                 shift: crate::wall::cyc_to_ns_mult_shift().1,
             },
         };
-        let base_ns = old.ns_at(now);
+        let (base_ns, base_frac) = old.anchor_at(now);
         let (raw, _) = crate::wall::cyc_to_ns_mult_shift();
         CYCLE_LAST.store(now, Ordering::Relaxed);
         BASE_NS.store(base_ns, Ordering::Relaxed);
+        BASE_FRAC.store(base_frac, Ordering::Relaxed);
         MULT.store(mult_for(raw, rate), Ordering::Relaxed);
         RATE.store(rate, Ordering::Relaxed);
         SEQ.store(seq.wrapping_add(2), Ordering::Release);
@@ -221,6 +259,7 @@ pub(crate) fn reset_to_counter() {
         fence(Ordering::Release);
         CYCLE_LAST.store(0, Ordering::Relaxed);
         BASE_NS.store(0, Ordering::Relaxed);
+        BASE_FRAC.store(0, Ordering::Relaxed);
         MULT.store(0, Ordering::Relaxed);
         RATE.store(0, Ordering::Relaxed);
         SEQ.store(seq.wrapping_add(2), Ordering::Release);
@@ -248,6 +287,7 @@ mod host_tests {
         let p = Params {
             cycle_last: 1_000,
             base_ns: 5_000,
+            base_frac: 0,
             mult: 1 << 31,
             shift: 32,
         };
@@ -255,4 +295,116 @@ mod host_tests {
         assert_eq!(p.ns_at(999), 5_000);
         assert_eq!(p.ns_at(3_000), 6_000);
     }
+}
+
+// Like the crate's other kernel tests (`mod tests` in lib.rs), compiled in
+// every build; narf-time has no `kernel-test` feature.
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// A counter scale that does not divide evenly: every conversion leaves
+    /// a fraction of a nanosecond.
+    const RAW: u32 = 2_796_202_667; // ~0.651 ns per cycle at shift 32
+    const SHIFT: u32 = 32;
+
+    fn counter_ns(cyc: u64) -> u64 {
+        ((cyc as u128 * RAW as u128) >> SHIFT) as u64
+    }
+
+    fn reanchor(p: &Params, cyc: u64, mult: u32) -> Params {
+        let (base_ns, base_frac) = p.anchor_at(cyc);
+        Params {
+            cycle_last: cyc,
+            base_ns,
+            base_frac,
+            mult,
+            shift: p.shift,
+        }
+    }
+
+    /// At rate 0 the steered clock is the counter clock to the nanosecond
+    /// however often it is re-anchored (`tick_second` does once a second),
+    /// as Linux's `xtime_nsec` keeps the shifted remainder. Rounding each
+    /// anchor to whole nanoseconds lost up to 1 ns per re-anchor.
+    fn smoke_steer_reanchoring_at_rate_zero_keeps_the_counter_clock() -> TestResult {
+        let mut p = Params {
+            cycle_last: 0,
+            base_ns: 0,
+            base_frac: 0,
+            mult: RAW,
+            shift: SHIFT,
+        };
+        let mut cyc = 0u64;
+        for step in 0..10_000u64 {
+            cyc += 1_536_000_000 + step * 7_919;
+            p = reanchor(&p, cyc, RAW);
+            for probe in [cyc, cyc + 1, cyc + 3, cyc + 1_000_003] {
+                if p.ns_at(probe) != counter_ns(probe) {
+                    return TestResult::Fail(
+                        "re-anchoring at rate 0 drifted off the counter clock",
+                    );
+                }
+            }
+            if p.base_frac >= 1 << SHIFT {
+                return TestResult::Fail("base_frac holds a whole nanosecond");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "time/steer",
+        smoke_steer_reanchoring_at_rate_zero_keeps_the_counter_clock
+    );
+
+    /// A rate change re-anchors without a step: at the anchor and one cycle
+    /// before it the new timekeeper reads what the old one did.
+    fn smoke_steer_reanchoring_with_a_new_rate_is_continuous() -> TestResult {
+        let old = Params {
+            cycle_last: 123_456_789,
+            base_ns: 987_654_321,
+            base_frac: (1 << SHIFT) - 5,
+            mult: RAW,
+            shift: SHIFT,
+        };
+        let at = 9_876_543_210u64;
+        let new = reanchor(&old, at, mult_for(RAW, 500_000i64 << 32));
+        if new.ns_at(at) != old.ns_at(at) || new.ns_at(at - 1) != old.ns_at(at) {
+            return TestResult::Fail("a re-anchor at a new rate stepped the clock");
+        }
+        if new.ns_at(at + 1_000_000) <= old.ns_at(at + 1_000_000) {
+            return TestResult::Fail("a +500 ppm re-anchor did not run faster");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "time/steer",
+        smoke_steer_reanchoring_with_a_new_rate_is_continuous
+    );
+
+    /// The live timekeeper: from the boot state, re-anchoring at rate 0 (the
+    /// NTP tick does it every second with no NTP source) leaves CLOCK_MONOTONIC
+    /// equal to the counter clock, so `offset_ns` stays exactly 0 read after
+    /// read. Before `base_frac` it flipped between 0 and -1 ns and crept
+    /// down.
+    fn smoke_steer_rate_zero_reanchors_leave_no_offset() -> TestResult {
+        crate::ntp::__test_reset();
+        let mut result = TestResult::Pass;
+        for _ in 0..1_000 {
+            set_rate(0);
+            for _ in 0..4 {
+                if offset_ns() != 0 {
+                    result = TestResult::Fail(
+                        "re-anchoring at rate 0 moved CLOCK_MONOTONIC off the counter clock",
+                    );
+                }
+            }
+        }
+        crate::ntp::__test_reset();
+        result
+    }
+    kernel_test_in!(
+        "time/steer",
+        smoke_steer_rate_zero_reanchors_leave_no_offset
+    );
 }

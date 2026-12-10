@@ -875,3 +875,69 @@ pub fn publish_bt_channel_event() {
     let f: BtChannelEventSink = unsafe { core::mem::transmute::<usize, BtChannelEventSink>(h) };
     f()
 }
+
+// ── Test support ──────────────────────────────────────────────────────────
+
+/// Every provider slot above. A slot added to this module belongs here too.
+static PROVIDER_SLOTS: [&AtomicUsize; 35] = [
+    &MGMT_HANDLER,
+    &HCI_SEND,
+    &HCI_DRAIN,
+    &HCI_DEV_COUNT,
+    &HCI_DEV_INFO,
+    &HCI_DEV_POWER,
+    &HCI_MONITOR_REPLAY,
+    &MGMT_EVENT_SINK,
+    &BT_REGISTER_PSM,
+    &BT_UNREGISTER_PSM,
+    &BT_TAKE_PENDING_CHANNEL,
+    &BT_PENDING_CHANNEL,
+    &BT_SEND_CHANNEL,
+    &BT_DRAIN_CHANNEL,
+    &BT_CHANNEL_RX_PENDING,
+    &BT_DISCONNECT_CHANNEL,
+    &BT_TAKE_PENDING_RFCOMM,
+    &BT_PENDING_RFCOMM,
+    &BT_SEND_RFCOMM,
+    &BT_DRAIN_RFCOMM,
+    &BT_RFCOMM_RX_PENDING,
+    &BT_CLOSE_RFCOMM,
+    &BT_CONNECT,
+    &BT_CONNECT_READY,
+    &BT_CANCEL_CONNECT,
+    &BT_SCO_CONNECT,
+    &BT_SCO_CONNECT_STATUS,
+    &BT_SEND_SCO,
+    &BT_DRAIN_SCO,
+    &BT_SCO_RX_PENDING,
+    &BT_DISCONNECT_SCO,
+    &BT_SCO_CANCEL_CONNECT,
+    &BT_TAKE_PENDING_SCO,
+    &BT_PENDING_SCO,
+    &BT_CHANNEL_EVENT_SINK,
+];
+
+/// The providers installed in this broker, as a test that installs fakes
+/// found them. Kernel tests share one boot: a fake stack left installed is
+/// every later test's stack (its controller is the one `HCIGETDEVLIST`
+/// counts).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct ProviderSnapshot([usize; 35]);
+
+/// Snapshot every provider slot (tests).
+#[doc(hidden)]
+pub fn __test_snapshot_providers() -> ProviderSnapshot {
+    ProviderSnapshot(core::array::from_fn(|i| {
+        PROVIDER_SLOTS[i].load(Ordering::Acquire)
+    }))
+}
+
+/// Put every provider slot back as [`__test_snapshot_providers`] found it
+/// (tests).
+#[doc(hidden)]
+pub fn __test_restore_providers(snapshot: ProviderSnapshot) {
+    for (slot, value) in PROVIDER_SLOTS.iter().zip(snapshot.0) {
+        slot.store(value, Ordering::Release);
+    }
+}

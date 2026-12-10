@@ -302,6 +302,9 @@ release.
 - A `#[kernel_test]` macro registers a function that runs **inside** the
   booted kernel. The harness boots QEMU, runs the test, examines the
   exit code and log.
+- Kernel tests share one boot. After each test the runner clears any
+  current-task lookup the test installed for the syscalls it drives, so a
+  made-up task identity never outlives its test.
 - `user-mode-e2e` enables filesystem-independent, instruction-embedded user
   tests, including the AArch64 two-task EL0 timer-preemption and TLS/FP-state
   isolation smoke. `firmware-allow-unsigned` independently mirrors the

@@ -1036,7 +1036,7 @@ the parked count moves in `ParkedTasks::insert` / `take` / `clear`.
 `unparked_task_count()` is `total - parked` (Linux `nr_running`
 analogue: READY + wake inbox + currently polling; throttled READY
 slots count). `/proc/stat` (`processes`, `procs_running`) and
-`/proc/loadavg` (total, R, EWMA sample) read these instead of
+`/proc/loadavg` (total, R) and the load-average sampler (§3.4.2) read these instead of
 `all_task_ids()` / `cpu_queue_depths()` / the dispatchable scan, so a
 procfs read never locks a queue or allocates. The counters are
 diagnostic only — no scheduling decision reads them. The exact
@@ -1666,6 +1666,36 @@ pub fn cputime::cputime_adjust(stime: u64, utime: u64, rtime: u64,
   CPU's own cache lines — no lock, allocation or I/O. Readers on other CPUs
   retry a torn snapshot (bounded) and add the open span themselves, so each
   column and each task field is monotonic.
+
+### 3.4.2 Load average (`narf_scheduler::loadavg`, Linux `kernel/sched/loadavg.c`)
+
+```rust
+pub mod loadavg {
+    pub const FSHIFT: u32 = 11;
+    pub const FIXED_1: u64 = 1 << FSHIFT;
+    pub const EXP_1: u64 = 1884;  // 1/exp(5s/1min)
+    pub const EXP_5: u64 = 2014;  // 1/exp(5s/5min)
+    pub const EXP_15: u64 = 2037; // 1/exp(5s/15min)
+    pub const LOAD_FREQ_NS: u64;  // 5*HZ+1 jiffies: 5.001 s
+    pub fn calc_load(load: u64, exp: u64, active: u64) -> u64;
+    pub fn calc_load_n(load: u64, exp: u64, active: u64, n: u64) -> u64;
+    pub fn start();                                  // arm the sampler; idempotent
+    pub fn get_avenrun(offset: u64, shift: u32) -> [u64; 3];
+    pub fn __test_reset();                           // zero, restart the windows
+}
+```
+
+`avenrun[3]` are sampled every `LOAD_FREQ` by a hard-IRQ hrtimer, the role
+`calc_global_load()` plays on Linux's timekeeping tick, whether or not
+anyone reads them; `/proc/loadavg` (`get_avenrun(FIXED_1/200, 0)`, rounding
+two decimals to nearest) and `sysinfo(2)` (`get_avenrun(0, SI_LOAD_SHIFT -
+FSHIFT)`) only read. The sample is `unparked_task_count() * FIXED_1`
+(Linux's `calc_load_tasks` also counts `nr_uninterruptible`). `calc_load`
+is Linux's, rounding a rising average up so it reaches the load.
+A sampler that missed windows folds them in bulk at the current count
+(`calc_global_nohz`). The timer has 1 s of slack so it can share a wakeup;
+Linux never wakes a CPU for the sample at all. `narf_filesystem` starts it
+from a `Stage::Core` initcall, after clock calibration.
 
 ### 3.5 CPU hot-plug
 

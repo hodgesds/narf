@@ -911,9 +911,9 @@ fn gen_zoneinfo() -> Vec<u8> {
 
 // ── /proc/buddyinfo ──────────────────────────────────────────────────
 //
-// Linux: mm/vmstat.c buddyinfo_show
-// Format: "Node <n>, zone <name> <order-0> <order-1> ... <order-10>\n"
-// NARF buddy has max-order 10 (MAX_ORDER from memory crate).
+// Linux: mm/vmstat.c frag_show_print
+// Format: "Node <n>, zone <name> <order-0> ... <order-N>\n", one count per
+// buddy order (Linux's NR_PAGE_ORDERS; NARF's `BUDDY_ORDER_COUNT`).
 
 fn gen_buddyinfo() -> Vec<u8> {
     let mut s = String::new();
@@ -923,9 +923,8 @@ fn gen_buddyinfo() -> Vec<u8> {
         1
     };
 
-    // One line per (node, zone), DMA32 first like Linux's zone order.
-    // The "Normal" line keeps the exact field layout the single-zone
-    // output had (`zone   Normal`), so existing readers keep parsing.
+    // One line per (node, zone), DMA32 first like Linux's zone order,
+    // in frag_show_print's field widths.
     for node in 0..max_nodes {
         if narf_memory::node_total(node) == 0 && node > 0 {
             continue;
@@ -934,9 +933,9 @@ fn gen_buddyinfo() -> Vec<u8> {
             (narf_memory::Zone::Dma32, "DMA32"),
             (narf_memory::Zone::Normal, "Normal"),
         ] {
-            let _ = write!(s, "Node {}, zone {:>8}", node, name);
+            let _ = write!(s, "Node {}, zone {:>8} ", node, name);
             for blocks in narf_memory::node_free_blocks_zoned(node, zone) {
-                let _ = write!(s, "  {}", blocks);
+                let _ = write!(s, "{:>6} ", blocks);
             }
             let _ = writeln!(s);
         }
@@ -996,11 +995,12 @@ fn gen_pagetypeinfo() -> Vec<u8> {
     let _ = writeln!(s, "Page block order: 9");
     let _ = writeln!(s, "Pages per block:  512");
     let _ = writeln!(s);
-    let _ = writeln!(
-        s,
-        "Free pages count per migrate type at order       \
-         0  1  2  3  4  5  6  7  8  9 10"
-    );
+    // pagetypeinfo_showfree: one column per buddy order.
+    let _ = write!(s, "{:<43} ", "Free pages count per migrate type at order");
+    for order in 0..narf_memory::BUDDY_ORDER_COUNT {
+        let _ = write!(s, "{:>6} ", order);
+    }
+    let _ = writeln!(s);
     let max_nodes = if narf_memory::is_numa_aware() {
         narf_memory::FRAME_MAX_NUMA_NODES
     } else {
@@ -1011,8 +1011,7 @@ fn gen_pagetypeinfo() -> Vec<u8> {
             continue;
         }
         // One row per (zone, migratetype), DMA32 first like Linux's
-        // zone order. The line layout is unchanged from the zeroed
-        // stub, so existing readers keep parsing.
+        // zone order, in pagetypeinfo_showfree_print's field widths.
         for (zone, zone_name) in [
             (narf_memory::Zone::Dma32, "DMA32"),
             (narf_memory::Zone::Normal, "Normal"),
@@ -1041,15 +1040,11 @@ fn gen_pagetypeinfo() -> Vec<u8> {
             for (type_name, counts) in rows {
                 let _ = write!(
                     s,
-                    "Node {:4}, zone {:8}, type {:>12}",
+                    "Node {:4}, zone {:>8}, type {:>12} ",
                     node, zone_name, type_name
                 );
-                for (i, count) in counts.iter().enumerate() {
-                    if i == 0 {
-                        let _ = write!(s, "{:>4}", count);
-                    } else {
-                        let _ = write!(s, "{:>3}", count);
-                    }
+                for count in counts {
+                    let _ = write!(s, "{:>6} ", count);
                 }
                 let _ = writeln!(s);
             }
@@ -1686,7 +1681,7 @@ kernel_test_in!(
 );
 
 /// /proc/buddyinfo prints one line per (node, zone): both the DMA32
-/// and the Normal lines exist, each with 11 order counts.
+/// and the Normal lines exist, each with one count per buddy order.
 fn smoke_buddyinfo_has_both_zones() -> TestResult {
     let body = gen_buddyinfo();
     let text = match String::from_utf8(body) {
@@ -1697,8 +1692,11 @@ fn smoke_buddyinfo_has_both_zones() -> TestResult {
     let mut normal = false;
     for line in text.lines() {
         let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        // "Node <n>, zone <name> <11 counts>"
-        if fields.len() != 15 || fields[0] != "Node" || fields[2] != "zone" {
+        // "Node <n>, zone <name> <one count per order>"
+        if fields.len() != 4 + narf_memory::BUDDY_ORDER_COUNT
+            || fields[0] != "Node"
+            || fields[2] != "zone"
+        {
             return TestResult::Fail("buddyinfo line has the wrong shape");
         }
         match fields[3] {
@@ -1736,8 +1734,8 @@ fn smoke_pagetypeinfo_has_real_counts() -> TestResult {
             continue;
         }
         let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        // "Node <n>, zone <name>, type <name> <11 counts>"
-        if fields.len() != 17 || fields[4] != "type" {
+        // "Node <n>, zone <name>, type <name> <one count per order>"
+        if fields.len() != 6 + narf_memory::BUDDY_ORDER_COUNT || fields[4] != "type" {
             return TestResult::Fail("pagetypeinfo row has the wrong shape");
         }
         rows += 1;

@@ -635,8 +635,8 @@ pub fn tai_offset() -> i32 {
 // against a server and hands the sample here. This is the daemon side of
 // RFC 5905's clock discipline (§11.3, Appendix A `local_clock()`), reduced
 // to what the kernel PLL can consume: the step/slew decision plus the
-// `ADJ_OFFSET` feed. The per-second drain is [`tick_second`], driven from
-// the clockevent tick handler.
+// `ADJ_OFFSET` feed. The per-second drain is [`tick_second`], driven by
+// the NTP second timer ([`start_second_timer`]).
 
 // RFC 5905 Appendix A `STEPT` — the step threshold: offsets larger than
 // this are stepped, not slewed (a slew would take longer than the error is
@@ -738,8 +738,8 @@ pub fn apply_sample(
 }
 
 /// The per-second discipline step — `kernel/time/ntp.c::second_overflow()`'s
-/// phase half, adapted to NARF's wall clock. Called once per wall second
-/// from the clockevent tick handler ([`crate::clockevent::on_tick`]).
+/// phase half, adapted to NARF's wall clock. Called once per second by the
+/// NTP second timer ([`start_second_timer`]).
 ///
 /// * Bumps `time_maxerror` by `MAXFREQ / NSEC_PER_USEC` (500 µs per
 ///   second), clamping at `NTP_PHASE_LIMIT`; on saturation the clock is
@@ -752,7 +752,7 @@ pub fn apply_sample(
 ///   resulting tick length to the steered timekeeper
 ///   ([`crate::steer::set_rate`]): the slew is spread over the second, on
 ///   CLOCK_MONOTONIC as on CLOCK_REALTIME. One call is one second; the
-///   clockevent tick calls it once for every second that passed.
+///   second timer calls it once for every second that passed.
 ///
 /// IRQ-safe: the NTP lock, then the timekeeper's writer lock and the
 /// vsyscall notifier; no blocking, no allocation. Safe
@@ -793,6 +793,62 @@ pub fn tick_second() {
     let rate = steer_rate(&ntp);
     drop(ntp);
     crate::steer::set_rate(rate);
+}
+
+// ── The second timer ─────────────────────────────────────────────────────
+//
+// Linux runs `second_overflow()` from timekeeping on the tick
+// (`update_wall_time` → `accumulate_nsecs_to_secs`), on every machine. NARF
+// ran it from `clockevent::on_tick`, which only the HPET clockevent's
+// interrupt handler calls: on aarch64 and on x86 with the LAPIC timer it
+// never ran, so an `adjtime(3)` offset or an NTP phase was never slewed in
+// and `time_maxerror` never grew. A whole-second hrtimer runs it everywhere.
+
+/// Fires on each whole second of the counter clock.
+static SECOND_TIMER: crate::hrtimer::HrTimer = crate::hrtimer::HrTimer::new(
+    second_timer_fired,
+    crate::hrtimer::ClockId::Monotonic,
+    crate::hrtimer::HrtimerMode::ABS,
+);
+static SECOND_TIMER_STARTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Seconds caught up in one expiry at most, so a long stall cannot hold
+/// the interrupt.
+const MAX_CATCH_UP_SECONDS: u64 = 64;
+
+/// One [`tick_second`] for every second since the last expiry, as
+/// `accumulate_nsecs_to_secs` runs `second_overflow()` after a tickless
+/// stretch. Hard-IRQ context; `tick_second` is IRQ-safe.
+fn second_timer_fired(timer: &crate::hrtimer::HrTimer) -> crate::hrtimer::HrtimerRestart {
+    let now = crate::hrtimer::clock_now(crate::hrtimer::ClockId::Monotonic).max(timer.expires());
+    let seconds = timer.forward(now, NSEC_PER_SEC as u64);
+    for _ in 0..seconds.min(MAX_CATCH_UP_SECONDS) {
+        tick_second();
+    }
+    crate::hrtimer::HrtimerRestart::Restart
+}
+
+/// Start the per-second discipline step at the next whole second of the
+/// counter clock. Idempotent. Needs calibrated clocks and a context that
+/// may allocate (the CPU's hrtimer base is created on first use); boot
+/// starts it from an initcall.
+pub fn start_second_timer() {
+    if SECOND_TIMER_STARTED.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let sec = NSEC_PER_SEC as u64;
+    let next = (crate::monotonic_ns() / sec)
+        .saturating_add(1)
+        .saturating_mul(sec);
+    // SAFETY: SECOND_TIMER is a static.
+    unsafe {
+        crate::hrtimer::hrtimer_start_range_ns(
+            &SECOND_TIMER,
+            next,
+            0,
+            crate::hrtimer::HrtimerMode::ABS,
+        )
+    };
 }
 
 /// Test helper: restore the NTP state to Linux's boot defaults (see the

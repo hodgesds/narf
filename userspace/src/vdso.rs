@@ -71,6 +71,7 @@ const VVAR_CYCLE_LAST: usize = 40; // u64 — steered timekeeper anchor (`cycle_
 const VVAR_BASE_NS: usize = 48; // u64 — steered ns at the anchor (`basetime`)
 const VVAR_RAW_MULT: usize = 56; // u32 — the counter's own multiplier (`tkr_raw`)
 const VVAR_RAW_SHIFT: usize = 60; // u32 — the counter's own shift
+const VVAR_BASE_FRAC: usize = 64; // u64 — sub-ns rest of `base_ns`, 2^-shift ns (`xtime_nsec`)
 
 struct VdsoImage {
     vvar_frame: PhysAddr,
@@ -234,7 +235,7 @@ fn read_u32(frame: PhysAddr, off: usize) -> u32 {
 ///
 /// `update_vsyscall`: the steered timekeeper (`narf_time::steer::params`)
 /// the vDSO's CLOCK_MONOTONIC, BOOTTIME and REALTIME are computed from —
-/// `ns = base_ns + ((cyc - cycle_last) * mult) >> shift`, exactly the
+/// `ns = base_ns + ((cyc - cycle_last) * mult + base_frac) >> shift`, exactly the
 /// kernel's arithmetic — and the counter's own scale for
 /// CLOCK_MONOTONIC_RAW (`ns = (cyc * raw_mult) >> raw_shift`, the kernel's
 /// `monotonic_ns`). Both come from live state, so a re-publish always
@@ -255,6 +256,7 @@ fn write_vvar(frame: PhysAddr, cycles_per_ns: u32, offset_ns: i64) {
         core::ptr::write_volatile(base.add(VVAR_SHIFT) as *mut u32, steered.shift);
         core::ptr::write_volatile(base.add(VVAR_CYCLE_LAST) as *mut u64, steered.cycle_last);
         core::ptr::write_volatile(base.add(VVAR_BASE_NS) as *mut u64, steered.base_ns);
+        core::ptr::write_volatile(base.add(VVAR_BASE_FRAC) as *mut u64, steered.base_frac);
         core::ptr::write_volatile(base.add(VVAR_RAW_MULT) as *mut u32, raw_mult);
         core::ptr::write_volatile(base.add(VVAR_RAW_SHIFT) as *mut u32, raw_shift);
         core::ptr::write_volatile(
@@ -280,7 +282,7 @@ mod tests {
     /// counter's own scale for CLOCK_MONOTONIC_RAW. `struct vvar` in
     /// `verification/data/vdso/vdso.c`: `mult`/`shift` at 16/20 are the steered
     /// pair, `cycle_last` at 40, `base_ns` at 48, `raw_mult`/`raw_shift` at
-    /// 56/60. While `adjtimex` holds +500 ppm, the published multiplier must be
+    /// 56/60, `base_frac` at 64. While `adjtimex` holds +500 ppm, the published multiplier must be
     /// the steered one, and the vDSO's arithmetic on the page must agree with
     /// the kernel's CLOCK_MONOTONIC and CLOCK_MONOTONIC_RAW.
     ///
@@ -327,7 +329,7 @@ mod tests {
         let verdict = (|| {
             let (raw_mult, raw_shift) = narf_time::cyc_to_ns_mult_shift();
             // One consistent copy of the page, under its seqlock.
-            let (mult, shift, cycle_last, base_ns, vraw_mult, vraw_shift) = loop {
+            let (mult, shift, cycle_last, base_ns, vraw_mult, vraw_shift, base_frac) = loop {
                 let seq = read_u32(frame, VVAR_SEQ);
                 if seq & 1 != 0 {
                     continue;
@@ -340,6 +342,7 @@ mod tests {
                     read_u64(VVAR_BASE_NS),
                     read_u32(frame, VVAR_RAW_MULT),
                     read_u32(frame, VVAR_RAW_SHIFT),
+                    read_u64(VVAR_BASE_FRAC),
                 );
                 fence(Ordering::Acquire);
                 if read_u32(frame, VVAR_SEQ) == seq {
@@ -380,7 +383,7 @@ mod tests {
             let vdso_at = |cyc: u64| -> (u64, u64) {
                 let since = u128::from(cyc.saturating_sub(cycle_last));
                 (
-                    base_ns + ((since * u128::from(mult)) >> shift) as u64,
+                    base_ns + ((since * u128::from(mult) + u128::from(base_frac)) >> shift) as u64,
                     ((u128::from(cyc) * u128::from(vraw_mult)) >> vraw_shift) as u64,
                 )
             };

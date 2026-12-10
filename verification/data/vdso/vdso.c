@@ -28,7 +28,7 @@ struct vvar {
     uint32_t seq; // seqlock: odd while the kernel is updating
     uint32_t cycles_per_ns; // legacy truncated cyc/ns (coarse fallback only)
     int64_t wall_offset_ns; // realtime_ns = monotonic_ns + wall_offset_ns
-    uint32_t mult; // steered: ns = base_ns + ((cyc - cycle_last) * mult) >> shift
+    uint32_t mult; // steered: ns = base_ns + ((cyc - cycle_last) * mult + base_frac) >> shift
     uint32_t shift; // == narf_time::steer::params()
     uint64_t suspended_cycles; // counter cycles spent suspended (MONOTONIC excludes them)
     uint64_t boot_offset_ns; // offs_boot: BOOTTIME = MONOTONIC + this
@@ -36,6 +36,7 @@ struct vvar {
     uint64_t base_ns; // steered CLOCK_MONOTONIC at cycle_last
     uint32_t raw_mult; // CLOCK_MONOTONIC_RAW: ns = (cyc * raw_mult) >> raw_shift
     uint32_t raw_shift; // == time crate C2N_MULT / C2N_SHIFT
+    uint64_t base_frac; // sub-ns rest of base_ns, 2^-shift ns (Linux's shifted xtime_nsec)
 };
 
 struct vdso_timespec {
@@ -82,7 +83,7 @@ static int vdso_now_ns(int clk, uint64_t *out_ns) {
     uint32_t cpns;
     int64_t off;
     uint32_t mult, shift, raw_mult, raw_shift;
-    uint64_t suspended, boot_off, cycle_last, base_ns, cyc;
+    uint64_t suspended, boot_off, cycle_last, base_ns, base_frac, cyc;
     for (;;) {
         uint32_t seq = __atomic_load_n(&vv->seq, __ATOMIC_ACQUIRE);
         if (seq & 1u) {
@@ -96,6 +97,7 @@ static int vdso_now_ns(int clk, uint64_t *out_ns) {
         boot_off = vv->boot_offset_ns;
         cycle_last = vv->cycle_last;
         base_ns = vv->base_ns;
+        base_frac = vv->base_frac;
         raw_mult = vv->raw_mult;
         raw_shift = vv->raw_shift;
         // Read the counter inside the section, as the kernel does, so a
@@ -121,7 +123,7 @@ static int vdso_now_ns(int clk, uint64_t *out_ns) {
     uint64_t ns;
     if (mult != 0) {
         uint64_t delta = cyc > cycle_last ? cyc - cycle_last : 0;
-        ns = base_ns + (uint64_t)(((unsigned __int128)delta * mult) >> shift);
+        ns = base_ns + (uint64_t)(((unsigned __int128)delta * mult + base_frac) >> shift);
     } else {
         ns = cyc / (uint64_t)cpns;
     }

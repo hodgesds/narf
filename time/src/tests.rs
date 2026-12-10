@@ -942,7 +942,7 @@ fn smoke_ntp_apply_sample_small_offset_slews_via_tick() -> TestResult {
     // 50 ms >> 4 (boot constant 2) = 3_125_000 ns, which `second_overflow()`
     // adds to the coming second's tick length: the steered clock runs
     // 3.125 ms/s fast and the wall offset (a step) stays put. A live tick
-    // crossing a second boundary mid-test (the `on_tick` hook runs
+    // crossing a second boundary mid-test (the NTP second timer runs
     // `tick_second` from IRQ context) may already have applied the next
     // chunk, 2.93 ms/s; the readback range admits the same one-or-two-chunks
     // outcomes (46_875, 43_945).
@@ -1289,3 +1289,39 @@ kernel_test_in!(
     "time/ntp-steer",
     smoke_ntp_frequency_and_slew_steer_the_clock_rate
 );
+
+/// `second_overflow()` runs once a second without the HPET: its clockevent
+/// handler was the only caller, so on aarch64 and on LAPIC-timer x86 an
+/// `adjtime(3)` offset never drained. With this CPU's due timers driven for
+/// 2.5 s (the test may run with interrupts masked), the single-shot offset
+/// must have lost at least one `MAX_TICKADJ` (500 µs) step.
+fn smoke_ntp_second_timer_drains_adjtime() -> TestResult {
+    use crate::ntp::{self, adjtimex, Timex, ADJ_OFFSET_READONLY, ADJ_OFFSET_SINGLESHOT};
+    const NOW_SEC: i64 = 1_700_000_000;
+    ntp::start_second_timer();
+    ntp::__test_reset();
+    crate::wall::__test_reset();
+    let mut tx = Timex {
+        modes: ADJ_OFFSET_SINGLESHOT,
+        offset: 5_000,
+        ..Timex::default()
+    };
+    let _ = adjtimex(&mut tx, NOW_SEC, 0);
+    let end = crate::monotonic_ns() + 2_500_000_000;
+    while crate::monotonic_ns() < end {
+        let _ = crate::hrtimer::hrtimer_run_softirq();
+        core::hint::spin_loop();
+    }
+    let mut rd = Timex {
+        modes: ADJ_OFFSET_SINGLESHOT | ADJ_OFFSET_READONLY,
+        ..Timex::default()
+    };
+    let _ = adjtimex(&mut rd, NOW_SEC, 0);
+    ntp::__test_reset();
+    crate::wall::__test_reset();
+    if rd.offset > 4_500 {
+        return TestResult::Fail("the NTP second timer did not drain an adjtime(3) offset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("time/ntp", smoke_ntp_second_timer_drains_adjtime);

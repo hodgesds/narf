@@ -9831,6 +9831,20 @@ pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     dynamic_debug::register_initcalls();
     debugfs::register_initcalls();
+    // The scheduler's load-average sampler (`calc_load_update` in Linux's
+    // `sched_init`): started once the clocks are calibrated, which initcalls
+    // run after. It feeds /proc/loadavg and sysinfo(2).
+    narf_init::register(Stage::Core, "loadavg-sampler", || {
+        narf_scheduler::loadavg::start();
+        InitResult::Ok
+    });
+    // The NTP discipline's per-second step (`second_overflow()`): narf-time
+    // sits below narf-init, so its timer is started here too, once the
+    // clocks are calibrated. It serves adjtimex(2) and the SNTP client.
+    narf_init::register(Stage::Core, "ntp-second-timer", || {
+        narf_time::ntp::start_second_timer();
+        InitResult::Ok
+    });
     narf_init::register(Stage::Fs, "devfs-mount", || {
         mount_devfs_default();
         InitResult::Ok

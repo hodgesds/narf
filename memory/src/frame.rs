@@ -46,7 +46,7 @@ pub const PAGE_SHIFT: u32 = 12;
 /// Maximum NUMA nodes we track. Mirrors `narf_acpi::MAX_NUMA_NODES`
 /// — kept independent so this crate doesn't pull in narf-acpi.
 pub const MAX_NUMA_NODES: usize = 16;
-/// Number of buddy orders exposed by `/proc/buddyinfo` (orders 0..=10).
+/// Number of buddy orders exposed by `/proc/buddyinfo` (orders 0..=MAX_ORDER).
 pub const BUDDY_ORDER_COUNT: usize = MAX_ORDER as usize + 1;
 
 /// Linux-compatible per-node NUMA allocation event counters.

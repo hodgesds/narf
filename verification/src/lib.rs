@@ -185,7 +185,7 @@ fn run_all_impl(excluded: &[&str]) -> Summary {
         // when the build flag asks for it; default keeps the
         // existing terse "[OK] name" output.
         let _ = writeln!(Writer, "  [run] {}", t.name);
-        match (t.run)() {
+        match run_test(t.run) {
             TestResult::Pass => {
                 let _ = writeln!(Writer, "  [ OK ] {}", t.name);
                 pass += 1;
@@ -263,7 +263,7 @@ pub fn run_subsystem(wanted: &str) -> Summary {
         if t.subsystem != wanted {
             continue;
         }
-        match (t.run)() {
+        match run_test(t.run) {
             TestResult::Pass => {
                 let _ = writeln!(Writer, "  [ OK ] {}", t.name);
                 pass += 1;
@@ -288,6 +288,16 @@ pub fn run_subsystem(wanted: &str) -> Summary {
     } else {
         Summary::SomeFailed
     }
+}
+
+/// Run one test, then put back what a test may install for the syscalls it
+/// drives and not undo: the current-task lookup. Tests share one boot, and
+/// a fixed-id lookup left behind is every later test's identity — and the
+/// identity a real user task's syscalls resolve through, on any CPU.
+fn run_test(run: fn() -> TestResult) -> TestResult {
+    let result = run();
+    narf_userspace::handlers::__test_reset_task_id_lookup();
+    result
 }
 
 /// Distinct subsystem names in registration order. Useful to
@@ -390,7 +400,7 @@ fn run_subsystems_impl(wanted: &[&str], excluded: &[&str]) -> Summary {
         // As in `run_all`: a test that hangs (an aarch64 stack overflow
         // does, silently) is the last one named.
         let _ = writeln!(Writer, "  [run] {} / {}", t.subsystem, t.name);
-        match (t.run)() {
+        match run_test(t.run) {
             TestResult::Pass => {
                 let _ = writeln!(Writer, "  [ OK ] {} / {}", t.subsystem, t.name);
                 pass += 1;

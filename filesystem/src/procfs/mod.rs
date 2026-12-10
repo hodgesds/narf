@@ -3775,151 +3775,38 @@ fn gen_cmdline() -> String {
     s
 }
 
-// ── /proc/loadavg EWMA state ────────────────────────────────────
+// ── /proc/loadavg ───────────────────────────────────────────────
 //
-// Linux tracks 1/5/15-minute exponential moving averages of the
-// runnable count in `kernel/sched/loadavg.c` using fixed-point
-// arithmetic with FIXED_1 = 1 << 11 (2048).  NARF samples lazily
-// on each `read`, applying the correct per-elapsed-tick decay so
-// the averages converge identically to the Linux model given the
-// same runnable history.
-//
-// Decay factors per 5-second tick (Linux's load-average update
-// period):
-//   EXP_1   = e^(-5/60)   ≈ 0.9200 in FIXED_1 units → 1884
-//   EXP_5   = e^(-5/300)  ≈ 0.9835               → 2014
-//   EXP_15  = e^(-5/900)  ≈ 0.9945               → 2037
-//
-// Linux ref: `calc_load` (`kernel/sched/loadavg.c`) — the core
-// one-tick decay step is `load = load*EXP + n*(FIXED_1 - EXP)`.
-// The sample `n` is the runnable count scaled by FIXED_1, as Linux
-// does in `calc_global_load` (`active = active * FIXED_1`); without
-// the scale the averages converge to the raw count and render 0.00
-// (issue #2384).
-// [[proc-loadavg-ewma]]
+// The averages are the scheduler's (`narf_scheduler::loadavg`, Linux
+// `kernel/sched/loadavg.c`), sampled every LOAD_FREQ whether or not anyone
+// reads them. This file only renders them, as `loadavg_proc_show` does.
 
-/// Fixed-point scale: 1 << 11, matching Linux `FIXED_1`.
-const FIXED_1: u64 = 1 << 11;
-
-/// EXP_1, EXP_5, EXP_15 in FIXED_1 units (per 5 s tick).
-const EXP_1: u64 = 1884; // e^(-5/60)  * FIXED_1
-const EXP_5: u64 = 2014; // e^(-5/300) * FIXED_1
-const EXP_15: u64 = 2037; // e^(-5/900) * FIXED_1
-
-/// Monotonic nanoseconds of the last EWMA update (0 = never).
-static LOADAVG_LAST_NS: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
-/// EWMA values in FIXED_1 units (avoids floating point).
-static LOADAVG_AVG1: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
-static LOADAVG_AVG5: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
-static LOADAVG_AVG15: IrqSafeSpinLock<u64> = IrqSafeSpinLock::new(0);
-
-/// Apply one 5-second EWMA tick: `load = load*exp + n*(FIXED_1 - exp)`.
-/// Linux ref: `calc_load` (kernel/sched/loadavg.c). `n` is in FIXED_1
-/// units, exactly as Linux passes it — see `apply_loadavg_ticks`.
-#[inline]
-fn calc_load_tick(load: u64, exp: u64, n: u64) -> u64 {
-    (load.saturating_mul(exp) + n.saturating_mul(FIXED_1 - exp)) / FIXED_1
-}
-
-/// Apply `ticks` 5-second EWMA ticks at raw runnable count `n`.
-///
-/// Linux scales the sample before the decay step (`calc_global_load`:
-/// `active = active * FIXED_1`); `calc_load`'s `active` parameter is in
-/// FIXED_1 units, so the averages converge to `n * FIXED_1`. Passing the
-/// raw count made them converge to `n` instead, which renders as
-/// `n / 2048` — 0.00 for any realistic load (issue #2384: stress-ng at
-/// 10 CPUs for 30 s still read 0.00 from the file itself).
-fn apply_loadavg_ticks(avg1: u64, avg5: u64, avg15: u64, n: u64, ticks: u64) -> (u64, u64, u64) {
-    let n_fixed = n.saturating_mul(FIXED_1);
-    let mut a1 = avg1;
-    let mut a5 = avg5;
-    let mut a15 = avg15;
-    for _ in 0..ticks {
-        a1 = calc_load_tick(a1, EXP_1, n_fixed);
-        a5 = calc_load_tick(a5, EXP_5, n_fixed);
-        a15 = calc_load_tick(a15, EXP_15, n_fixed);
-    }
-    (a1, a5, a15)
-}
-
-/// Sysinfo-shaped loadavg snapshot: (avg1, avg5, avg15) in the Linux
-/// `sysinfo.loads[]` fixed point (SI_LOAD_SHIFT = 16). Our EWMA runs in
-/// FIXED_1 = 2048 (11-bit) units, so the conversion is a << 5. Lets
-/// `sys_sysinfo` (and busybox uptime, which reads sysinfo(2), not
-/// /proc/loadavg) report the same numbers the proc file renders.
-pub fn loadavg_sysinfo_fixed16() -> (u64, u64, u64) {
-    let (a1, a5, a15) = loadavg_update();
-    (a1 << 5, a5 << 5, a15 << 5)
-}
-
-/// Update the EWMA state and return a snapshot of (avg1, avg5, avg15)
-/// in FIXED_1 units.  Called on every `/proc/loadavg` read.
-fn loadavg_update() -> (u64, u64, u64) {
-    let now_ns = narf_time::monotonic_ns();
-    // Instantaneous RUNNABLE count — live tasks NOT parked (READY +
-    // wake inbox + currently polling), NOT the full live-task list
-    // (which counts every parked getty/daemon and pinned the rendered
-    // load at the task count — the alpine probe read a flat
-    // "14.00 14.00 14.00"). O(1) maintained counts (issue #2134): the
-    // old `runnable_task_count()` scan locked every READY queue and
-    // walked every slot on each read. The sample is Linux's `nr_running`
-    // analogue — a throttled READY slot or the running task still counts
-    // as load.
-    let runnable = narf_scheduler::unparked_task_count() as u64;
-
-    let mut last_ns = LOADAVG_LAST_NS.lock();
-    let mut avg1 = LOADAVG_AVG1.lock();
-    let mut avg5 = LOADAVG_AVG5.lock();
-    let mut avg15 = LOADAVG_AVG15.lock();
-
-    let elapsed_ns = now_ns.saturating_sub(*last_ns);
-    // Number of 5-second ticks elapsed since last update.
-    // Cap at 1000 to avoid spending O(uptime_in_ticks) on first read.
-    let ticks = (elapsed_ns / 5_000_000_000).min(1000);
-
-    let (a1, a5, a15) = apply_loadavg_ticks(*avg1, *avg5, *avg15, runnable, ticks);
-    *avg1 = a1;
-    *avg5 = a5;
-    *avg15 = a15;
-    // If no full tick has elapsed yet but this is the first call,
-    // seed the averages with the instantaneous count so the first
-    // read isn't misleadingly zero.
-    if *last_ns == 0 {
-        *avg1 = runnable * FIXED_1;
-        *avg5 = runnable * FIXED_1;
-        *avg15 = runnable * FIXED_1;
-    }
-    // Advance last_ns by the ticks we applied (keep sub-tick remainder).
-    *last_ns = if ticks > 0 {
-        last_ns.saturating_add(ticks * 5_000_000_000)
-    } else {
-        // No tick yet — mark that we've been called so seeding above
-        // only runs on the very first read.
-        if *last_ns == 0 {
-            now_ns
-        } else {
-            *last_ns
-        }
-    };
-
-    (*avg1, *avg5, *avg15)
+/// One `/proc/loadavg` line from `avnrun` (`get_avenrun(.., FIXED_1/200, 0)`:
+/// the averages plus half of 0.01, so two decimals round to nearest), the
+/// running and total task counts and the last pid. Linux
+/// `loadavg_proc_show`: `LOAD_INT` and `LOAD_FRAC`.
+fn loadavg_line(avnrun: [u64; 3], running: usize, total: usize, last_pid: u64) -> String {
+    use narf_scheduler::loadavg::{FIXED_1, FSHIFT};
+    let load_int = |x: u64| x >> FSHIFT;
+    let load_frac = |x: u64| load_int((x & (FIXED_1 - 1)) * 100);
+    format!(
+        "{}.{:02} {}.{:02} {}.{:02} {}/{} {}\n",
+        load_int(avnrun[0]),
+        load_frac(avnrun[0]),
+        load_int(avnrun[1]),
+        load_frac(avnrun[1]),
+        load_int(avnrun[2]),
+        load_frac(avnrun[2]),
+        running,
+        total,
+        last_pid
+    )
 }
 
 fn gen_loadavg() -> String {
     // Linux format: "0.00 0.00 0.00 R/T lastpid\n"
-    //   1/5/15-min EWMAs | runnable/total | last_pid
-    // Averages are lazily-decayed [[proc-loadavg-ewma]].
-    let (a1, a5, a15) = loadavg_update();
-    // Convert FIXED_1 units to x.xx display.  Linux uses the same
-    // division+remainder trick in `get_avenrun` (kernel/sched/loadavg.c).
-    let fmt_avg = |v: u64| -> (u64, u64) {
-        let integer = v / FIXED_1;
-        let frac = ((v % FIXED_1) * 100) / FIXED_1;
-        (integer, frac)
-    };
-    let (i1, f1) = fmt_avg(a1);
-    let (i5, f5) = fmt_avg(a5);
-    let (i15, f15) = fmt_avg(a15);
+    //   1/5/15-min averages | runnable/total | last_pid
+    let avnrun = narf_scheduler::loadavg::get_avenrun(narf_scheduler::loadavg::FIXED_1 / 200, 0);
     let total = narf_scheduler::total_task_count();
     // Floor at 1 — the reading process itself is running (Linux never
     // renders 0/T).
@@ -3929,10 +3816,7 @@ fn gen_loadavg() -> String {
     // O(1) through the installed sysctl hook; 0 before the hooks land.
     // The previous `list_pids().max()` enumeration is gone (issue #2134).
     let last_pid = sys_kernel::ns_last_pid_value().max(0) as u64;
-    format!(
-        "{}.{:02} {}.{:02} {}.{:02} {}/{} {}\n",
-        i1, f1, i5, f5, i15, f15, running, total, last_pid
-    )
+    loadavg_line(avnrun, running, total, last_pid)
 }
 
 fn gen_filesystems() -> String {
@@ -5152,55 +5036,53 @@ fn smoke_loadavg_format_three_values() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs", smoke_loadavg_format_three_values);
 
-/// The EWMA converges to the *scaled* runnable count (issue #2384):
-/// from zero, 6 ticks at n=10 must land avg1 well above 1.00. Before
-/// the fix the tick took the raw count, so avg1 converged to 10 and
-/// rendered as 10/2048 = 0.00 under any realistic load.
-fn smoke_loadavg_ewma_converges_to_scaled_count() -> TestResult {
-    let (a1, a5, a15) = apply_loadavg_ticks(0, 0, 0, 10, 6);
-    // Fixed: a1 ≈ 10*2048*(1 - 0.92^6) ≈ 8065. Buggy: a1 stays 0
-    // (integer truncation: one tick from zero is 10*164/2048 = 0).
-    if a1 <= FIXED_1 {
-        return TestResult::Fail("loadavg: avg1 did not converge past 1.00 after 6 ticks at n=10");
+/// `/proc/loadavg` rounds to nearest like Linux (`FIXED_1/200` added before
+/// `LOAD_INT`/`LOAD_FRAC`): 0.995 and up reads 1.00, not 0.99.
+fn smoke_loadavg_rounds_to_nearest_hundredth() -> TestResult {
+    use narf_scheduler::loadavg::FIXED_1;
+    let offset = FIXED_1 / 200;
+    let line = loadavg_line(
+        [FIXED_1 - 1 + offset, 3 * FIXED_1 + offset, offset],
+        2,
+        9,
+        42,
+    );
+    if line != "1.00 3.00 0.00 2/9 42\n" {
+        return TestResult::Fail("loadavg: two decimals do not round to nearest");
     }
-    if a1 >= 10 * FIXED_1 {
-        return TestResult::Fail("loadavg: avg1 overshot the 10.00 fixed point");
-    }
-    // The slower averages move less in 6 ticks but must still be
-    // clearly nonzero and below the fixed point.
-    if a5 <= FIXED_1 / 2 || a5 >= 10 * FIXED_1 {
-        return TestResult::Fail("loadavg: avg5 out of band after 6 ticks at n=10");
-    }
-    if a15 == 0 || a15 >= 10 * FIXED_1 {
-        return TestResult::Fail("loadavg: avg15 out of band after 6 ticks at n=10");
+    // 1.5 is exact in fixed point: half a step of rounding leaves it alone.
+    if !loadavg_line([FIXED_1 * 3 / 2 + offset, 0, 0], 1, 1, 1).starts_with("1.50 ") {
+        return TestResult::Fail("loadavg: an exact 1.50 did not render as 1.50");
     }
     TestResult::Pass
 }
 kernel_test_in!(
     "filesystem/procfs",
-    smoke_loadavg_ewma_converges_to_scaled_count
+    smoke_loadavg_rounds_to_nearest_hundredth
 );
 
-/// The live path: real load applied, the average moves (issue #2384).
-/// Eight yield-loop tasks raise the unparked count by 8 for ~11 s
-/// (two 5 s ticks); avg1 must close at least 5% of the gap to the
-/// scaled target (expected ~15% after two ticks). Before the fix the
-/// target was the raw count, so the average barely moved (or fell,
-/// from a seeded start) and the file read 0.00 under real load.
+/// The live path: real load applied, the average moves (issue #2384), and
+/// it moves without anyone reading it. The scheduler samples the runnable
+/// count every `LOAD_FREQ` (5.001 s); this test reads only at the end.
+/// Eight yield-loop tasks keep the count up for ~11 s, two sample windows,
+/// which take avg1 from zero to ~15% of the scaled count; at least 5% is
+/// required. Before #2384 the sample was the raw count and the average
+/// barely moved.
 fn smoke_loadavg_average_moves_with_real_load() -> TestResult {
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use core::time::Duration;
+    use narf_scheduler::loadavg;
     static STOP: AtomicBool = AtomicBool::new(false);
     static DONE: AtomicUsize = AtomicUsize::new(0);
-    static A0: AtomicU64 = AtomicU64::new(0);
     static A1: AtomicU64 = AtomicU64::new(0);
     static R: AtomicUsize = AtomicUsize::new(0);
     const TASKS: usize = 9;
     STOP.store(false, Ordering::Relaxed);
     DONE.store(0, Ordering::Release);
-    // Burn-in read: consumes the first-read seed (if any) at the
-    // pre-load count, so the gap below is exactly the spinner delta.
-    let _ = loadavg_update();
+    // The averages are global to the kernel-test image: start them from
+    // zero, the sample windows from now.
+    loadavg::start();
+    loadavg::__test_reset();
     // Eight tasks that stay READY (yield loop, never parked) for the
     // window: they count in unparked_task_count() the whole time.
     for _ in 0..TASKS - 1 {
@@ -5212,19 +5094,20 @@ fn smoke_loadavg_average_moves_with_real_load() -> TestResult {
         });
     }
     let _ = narf_scheduler::spawn(async {
-        let (a0, _, _) = loadavg_update();
-        A0.store(a0, Ordering::Relaxed);
-        R.store(narf_scheduler::unparked_task_count(), Ordering::Relaxed);
         narf_time::sleep(Duration::from_secs(11)).await;
-        let (a1, _, _) = loadavg_update();
-        A1.store(a1, Ordering::Relaxed);
+        // The count the samples saw, give or take this task (parked while
+        // they were taken): taken now, not at the start, where tasks an
+        // earlier test spawned and never ran were still counted before
+        // these rounds finished them.
+        R.store(narf_scheduler::unparked_task_count(), Ordering::Relaxed);
+        A1.store(loadavg::get_avenrun(0, 0)[0], Ordering::Relaxed);
         STOP.store(true, Ordering::Relaxed);
         DONE.fetch_add(1, Ordering::AcqRel);
     });
     // Drive rounds until these tasks are done, not until the executor is
     // empty: an unrelated task that never finishes (a boot-time driver
     // loop) kept `run_until_empty` going forever. A round polls kernel
-    // tasks only, each once.
+    // tasks only, each once, and expires due timers, the sampler's too.
     let deadline = narf_time::monotonic_ns() + 30_000_000_000;
     while DONE.load(Ordering::Acquire) < TASKS {
         if narf_time::monotonic_ns() >= deadline {
@@ -5233,18 +5116,15 @@ fn smoke_loadavg_average_moves_with_real_load() -> TestResult {
         }
         let _ = narf_scheduler::poll_one_round();
     }
-    let a0 = A0.load(Ordering::Relaxed);
     let a1 = A1.load(Ordering::Relaxed);
     let r = R.load(Ordering::Relaxed) as u64;
-    let target = r.saturating_mul(FIXED_1);
-    let gap = target.saturating_sub(a0);
-    // Two ticks close ~15% of the gap; require at least 5% (covers a
-    // one-tick shortfall from timer slop). A zero gap (no spinners
-    // visible) fails loudly instead of passing vacuously.
-    if gap == 0 {
-        return TestResult::Fail("loadavg: no gap to close — spinners not counted");
-    }
-    if a1.saturating_sub(a0).saturating_mul(20) < gap {
+    let target = r.saturating_mul(loadavg::FIXED_1);
+    if a1.saturating_mul(20) < target {
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "loadavg: avg1 0 -> {a1} with {r} runnable (target {target})"
+        );
         return TestResult::Fail("loadavg: avg1 did not move toward the scaled load");
     }
     TestResult::Pass

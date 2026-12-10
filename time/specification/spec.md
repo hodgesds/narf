@@ -446,8 +446,12 @@ pub mod ntp {
     ) -> DisciplineOutcome;
     /// Per-second discipline step (`second_overflow()`'s phase half):
     /// bump `time_maxerror`, drain `time_offset` exponentially into the
-    /// wall offset. Called once per wall second from `clockevent::on_tick`.
+    /// wall offset. Called once per second by the NTP second timer.
     pub fn tick_second();
+    /// Start the whole-second hrtimer that runs `tick_second` (once per
+    /// second that passed, at most 64 at a time). Idempotent; boot starts
+    /// it from an initcall after clock calibration.
+    pub fn start_second_timer();
 
     // ADJ_*, STA_*, TIME_* constants (include/uapi/linux/timex.h).
 }
@@ -465,8 +469,11 @@ The discipline loop steers the clocks programs read, as Linux's
 
 ```rust
 pub mod steer {
-    pub struct Params { pub cycle_last: u64, pub base_ns: u64, pub mult: u32, pub shift: u32 }
-    impl Params { pub fn ns_at(&self, cyc: u64) -> u64; } // base_ns + ((cyc - cycle_last) * mult) >> shift
+    pub struct Params { pub cycle_last: u64, pub base_ns: u64, pub base_frac: u64, pub mult: u32, pub shift: u32 }
+    impl Params {
+        pub fn ns_at(&self, cyc: u64) -> u64;            // base_ns + ((cyc - cycle_last) * mult + base_frac) >> shift
+        pub fn anchor_at(&self, cyc: u64) -> (u64, u64); // exact (base_ns, base_frac) at cyc
+    }
     pub fn params() -> Params;          // seqlock snapshot (the vDSO publishes it)
     pub fn monotonic_ns() -> u64;       // CLOCK_MONOTONIC as userspace reads it
     pub fn offset_ns() -> i64;          // steered minus counter clock, now
@@ -484,9 +491,15 @@ second — one `ntp_offset_chunk()` of `time_offset` and up to `MAX_TICKADJ`
 (500 µs) of an `adjtime(3)` offset. `adjtimex` changing the tick, the
 frequency or the phase applies the new rate at once (`ntp_update_frequency`),
 `apply_sample` does when the PLL learned a frequency, and `tick_second()`
-recomputes it once per second; the clockevent tick runs `tick_second()` once
-for every second that passed (at most 64 per tick). Every re-anchor keeps
-the clock continuous and runs the vsyscall notifier. `now_wall()`
+recomputes it once per second; a whole-second hrtimer
+(`ntp::start_second_timer`) runs `tick_second()` once for every second that
+passed (at most 64 per expiry), on every machine — Linux's
+`second_overflow()` from `update_wall_time`. (It used to run from
+`clockevent::on_tick`, which only the HPET clockevent calls.) Every re-anchor keeps
+the clock continuous to the `2^-shift` ns — `base_frac` carries the part of
+a nanosecond below `base_ns`, as Linux's shifted `tkr_mono.xtime_nsec` does,
+so at rate 0 the steered clock stays equal to the counter clock however
+often it is re-anchored — and runs the vsyscall notifier. `now_wall()`
 (CLOCK_REALTIME) is the steered clock plus the wall offset, which only steps
 (`ADJ_SETOFFSET`, `clock_settime`, an SNTP sample over the step threshold)
 move. Before the first rate the steered clock is the counter clock, and a

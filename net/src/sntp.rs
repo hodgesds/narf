@@ -1209,7 +1209,7 @@ mod tests {
         // 2.9: the slew takes 1/16 of the measured offset, which reads low
         // by RTT/2 under TCG, so one chunk of a ~40-50 ms offset is
         // 2.5-3.1 ms, and a live tick crossing a second boundary mid-test
-        // (the `on_tick` hook runs `tick_second` from IRQ context) may
+        // (the NTP second timer runs `tick_second` from IRQ context) may
         // already have applied the next, 15/16 of that.
         let before = narf_time::wall_offset_ns();
         narf_time::ntp::tick_second();

@@ -188,15 +188,6 @@ static PRIMARY_IDX: AtomicUsize = AtomicUsize::new(0);
 /// any frame.vector == TICK_VECTOR calls into [`on_tick`].
 pub static TICK_VECTOR: AtomicU8 = AtomicU8::new(0);
 
-/// Nanoseconds per second, for the NTP second-boundary check in [`on_tick`].
-const NSEC_PER_SEC: u64 = 1_000_000_000;
-
-/// Last wall second (monotonic seconds) the NTP discipline tick ran for.
-/// `0` at boot, so the first tick runs it once. Claimed with `swap` in
-/// [`on_tick`] so exactly one CPU runs [`crate::ntp::tick_second`] per
-/// second even when several CPUs tick concurrently.
-static LAST_NTP_SECOND: AtomicU64 = AtomicU64::new(0);
-
 /// Register a backend. Idempotent on the same pointer (no-op if
 /// already present). Panics if MAX_BACKENDS is exceeded — that's
 /// a build-config bug, not a runtime error.
@@ -309,15 +300,9 @@ pub fn primary() -> Option<&'static dyn ClockEvent> {
 /// CPUs whose per-CPU LAPIC timer is broken (or stopped in deep
 /// C-states) still get scheduler / wheel ticks.
 ///
-/// Once per wall second it also runs the NTP discipline tick
-/// ([`crate::ntp::tick_second`]): the per-second half of Linux's
-/// `second_overflow()`, which sets the steered clocks' rate for the coming
-/// second (one call per second that passed). The second boundary is detected off the monotonic clock, not a
-/// tick count, so the hook stays correct whatever rate the backend was
-/// armed at (boot arms 1000 Hz, but that is boot config, not a contract
-/// this module may assume). The `swap` claims each new second exactly
-/// once even when several CPUs tick concurrently; the cost on the hot
-/// path is one monotonic read plus one atomic per tick.
+/// The NTP discipline step does not run here: only the HPET clockevent
+/// calls this, so it runs from its own timer ([`crate::ntp::start_second_timer`])
+/// on every machine.
 ///
 /// Called with IF=0 (trap context) and the backend's per-vector
 /// dispatch lock NOT held; safe to call from any IRQ handler.
@@ -328,25 +313,6 @@ pub fn on_tick() {
     // `tick_handle_periodic_broadcast`). Only bases with a due event are
     // locked; expiry callbacks never free or allocate.
     let _ = crate::hrtimer::hrtimer_run_all_bases();
-    // NTP discipline: once per wall second. `monotonic_ns()` is atomics +
-    // a cycle read, safe in IRQ context; `tick_second()` is one spinlock
-    // plus atomics. Before any sample was applied the boot state has
-    // `time_offset == 0`, so this is a maxerror bump and nothing else.
-    let secs = crate::monotonic_ns() / NSEC_PER_SEC;
-    let last = LAST_NTP_SECOND.swap(secs, Ordering::AcqRel);
-    if last != secs {
-        // One `second_overflow()` per second that passed, as Linux's
-        // `accumulate_nsecs_to_secs` runs it after a tickless stretch;
-        // bounded so a long idle cannot hold the interrupt.
-        let passed = if last == 0 || secs < last {
-            1
-        } else {
-            (secs - last).min(64)
-        };
-        for _ in 0..passed {
-            crate::ntp::tick_second();
-        }
-    }
     // Broadcast to CPUs in BROADCAST_MASK if a sender's installed.
     // No-op until SMP wires `set_broadcast_sender` + per-CPU
     // registration. Single-CPU NARF: mask is always 0, no-op.

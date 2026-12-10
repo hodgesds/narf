@@ -97,6 +97,7 @@ pub mod cputime;
 mod cputime_tests;
 pub mod donation;
 pub mod eevdf;
+pub mod loadavg;
 pub mod numa;
 pub mod policy;
 pub mod priority;

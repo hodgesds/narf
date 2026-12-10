@@ -25,15 +25,16 @@ pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     // the caller left it.
     let mut si = [0u8; 112];
     si[0..8].copy_from_slice(&uptime_secs.to_ne_bytes());
-    // loads[3]: same EWMA /proc/loadavg renders, in the SI_LOAD_SHIFT=16
-    // fixed point — busybox uptime reads sysinfo(2), not the proc file,
-    // and previously showed a flat 0.00. procfs (and its EWMA) only
-    // exists under linux-compat; other builds keep zeroed loads.
+    // loads[3]: the averages /proc/loadavg renders, in the SI_LOAD_SHIFT=16
+    // fixed point (Linux `get_avenrun(info->loads, 0, SI_LOAD_SHIFT -
+    // FSHIFT)`) — busybox uptime reads sysinfo(2), not the proc file.
     {
-        let (l1, l5, l15) = narf_filesystem::procfs::loadavg_sysinfo_fixed16();
-        si[8..16].copy_from_slice(&l1.to_ne_bytes());
-        si[16..24].copy_from_slice(&l5.to_ne_bytes());
-        si[24..32].copy_from_slice(&l15.to_ne_bytes());
+        const SI_LOAD_SHIFT: u32 = 16;
+        let loads =
+            narf_scheduler::loadavg::get_avenrun(0, SI_LOAD_SHIFT - narf_scheduler::loadavg::FSHIFT);
+        for (i, load) in loads.iter().enumerate() {
+            si[8 + 8 * i..16 + 8 * i].copy_from_slice(&load.to_ne_bytes());
+        }
     }
     si[32..40].copy_from_slice(&total_bytes.to_ne_bytes());
     si[40..48].copy_from_slice(&free_bytes.to_ne_bytes());
