@@ -283,6 +283,57 @@ kernel_test_in!(
     smoke_workqueue_cancel_waits_for_running
 );
 
+/// A flush waiter is woken when the work it waits for finishes, and
+/// re-polling it before then does not register it again.
+fn smoke_workqueue_flush_waiter_is_woken_and_listed_once() -> TestResult {
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    let wq = workqueue::system_wq();
+    GATE.store(false, Ordering::Release);
+    let s = Box::new(WorkStruct::new(WorkFn::Async(sleeper_fn)));
+    // SAFETY: the Box outlives the work; it finishes below.
+    unsafe { queue_work_on(me(), wq, &s) };
+    if !rounds_until(1000, || !s.is_pending()) {
+        GATE.store(true, Ordering::Release);
+        let _ = flush_work_blocking(&s);
+        return TestResult::Fail("the work never started");
+    }
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = core::task::Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&waker);
+    let mut flush = core::pin::pin!(workqueue::flush_work(&s));
+    let before = workqueue::__flush_waiters();
+    let mut pending = true;
+    for _ in 0..1000 {
+        pending &= flush.as_mut().poll(&mut cx).is_pending();
+    }
+    let listed = workqueue::__flush_waiters() - before;
+    // Let the work finish: its completion must wake the registered waiter.
+    GATE.store(true, Ordering::Release);
+    let woken = rounds_until(1000, || count.0.load(Ordering::Acquire) > 0);
+    let finished = rounds_until(1000, || flush.as_mut().poll(&mut cx).is_ready());
+    if !pending {
+        return TestResult::Fail("flush_work returned while the work was running");
+    }
+    if listed != 1 {
+        return TestResult::Fail("re-polling a flush waiter listed it more than once");
+    }
+    if !woken || !finished {
+        return TestResult::Fail("the work's completion did not wake its flush waiter");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "scheduler/workqueue",
+    smoke_workqueue_flush_waiter_is_woken_and_listed_once
+);
+
 /// `WQ_MEM_RECLAIM`: when a pool is out of workers (every one asleep in a
 /// work, at its limit), its queued works of a reclaim workqueue go to that
 /// workqueue's rescuer, which runs them.

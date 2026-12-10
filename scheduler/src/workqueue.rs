@@ -1120,16 +1120,33 @@ fn running_upto(w: &WorkStruct, seq: u64) -> bool {
 
 /// Flush waiters, woken whenever a work finishes.
 static FLUSH_WAITERS: IrqSafeSpinLock<Vec<Waker>> = IrqSafeSpinLock::new(Vec::new());
+/// How many wakers [`FLUSH_WAITERS`] holds, so a completion with nobody
+/// waiting skips the lock. Written only under that lock.
 static NR_FLUSH_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
 fn wake_flushers() {
-    if NR_FLUSH_WAITERS.load(Ordering::Acquire) == 0 {
+    // Pairs with the fence in `WaitUntil::poll` (the Dekker pattern): the
+    // completion this call reports is ordered before the count is read,
+    // and a waiter's registration before its re-check. Either this call
+    // sees the waiter, or the waiter's re-check sees the completion.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if NR_FLUSH_WAITERS.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let ws = core::mem::take(&mut *FLUSH_WAITERS.lock());
+    let ws = {
+        let mut waiters = FLUSH_WAITERS.lock();
+        NR_FLUSH_WAITERS.store(0, Ordering::Relaxed);
+        core::mem::take(&mut *waiters)
+    };
     for w in ws {
         w.wake();
     }
+}
+
+/// Test-only: how many wakers wait for a work to finish.
+#[doc(hidden)]
+pub fn __flush_waiters() -> usize {
+    FLUSH_WAITERS.lock().len()
 }
 
 /// Resolves once `done` holds; re-checked whenever any work finishes.
@@ -1141,9 +1158,19 @@ impl<F: FnMut() -> bool + Unpin> Future for WaitUntil<F> {
         if (self.0)() {
             return Poll::Ready(());
         }
-        NR_FLUSH_WAITERS.fetch_add(1, Ordering::AcqRel);
-        FLUSH_WAITERS.lock().push(cx.waker().clone());
-        NR_FLUSH_WAITERS.fetch_sub(1, Ordering::AcqRel);
+        {
+            // The count stays up until `wake_flushers` takes the waker:
+            // dropping it right after the push hid every registered waiter
+            // from the completions that should wake it. A waiter re-polled
+            // before a completion (a spinning `drive`, a re-woken task) is
+            // already listed: pushing again grew the list without bound.
+            let mut waiters = FLUSH_WAITERS.lock();
+            if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
+                waiters.push(cx.waker().clone());
+                NR_FLUSH_WAITERS.store(waiters.len(), Ordering::Relaxed);
+            }
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
         // Re-check after registering: a completion in between woke nobody.
         if (self.0)() {
             return Poll::Ready(());
