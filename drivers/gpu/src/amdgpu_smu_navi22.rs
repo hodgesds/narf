@@ -1317,11 +1317,15 @@ impl<I: Io> Engine<I> {
         min_mhz: u32,
         max_mhz: u32,
     ) -> Result<(), Error> {
+        // Refuse an empty or inverted range before any message is sent and
+        // before entering the runtime state: a bad caller argument is not a
+        // PMFW failure, and must not wedge the owner into Failed (as
+        // `set_ppt_limit` validates its watts before `begin_runtime`).
+        if min_mhz == 0 || min_mhz > max_mhz || max_mhz > u32::from(u16::MAX) {
+            return Err(Error::Invalid);
+        }
         let resume = self.begin_runtime()?;
         let result = async {
-            if min_mhz == 0 || min_mhz > max_mhz || max_mhz > u32::from(u16::MAX) {
-                return Err(Error::Invalid);
-            }
             let clk = clock << 16;
             self.command(SET_SOFT_MAX_BY_FREQ, clk | max_mhz).await?;
             self.command(SET_SOFT_MIN_BY_FREQ, clk | min_mhz).await?;
