@@ -128,4 +128,4 @@ _ap_start:
 .align 8
 .global AP_STACKS
 AP_STACKS:
-    .skip 8 * 64    /* MAX_CPUS u64 entries */
+    .skip 8 * {max_cpus}    /* MAX_CPUS u64 entries */

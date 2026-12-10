@@ -3348,6 +3348,38 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                     if n > 0 {
                         narf_lib::smp::set_cpu_count(n);
                     }
+                    // Linux `smp_init_cpus`: the boot CPU is logical 0 and the
+                    // rest follow in devicetree order. Record each one's
+                    // MPIDR so `CPU_ON` and the GIC redistributor lookup name
+                    // the real core. Only when every node has a `reg` and one
+                    // of them is the boot CPU; otherwise the logical ids stay
+                    // the MPIDRs, as before.
+                    let boot = narf_arch::aarch64::cpu::mpidr_aff();
+                    let (mut listed, mut valid, mut boot_listed) = (0u32, 0u32, false);
+                    // SAFETY: DTB validated by boot/aarch64.
+                    unsafe {
+                        narf_lib::smp::for_each_aarch64_cpu_in_dtb(p.raw(), |reg| {
+                            listed += 1;
+                            if let Some(mpidr) = reg {
+                                valid += 1;
+                                boot_listed |= narf_arch::aarch64::cpu::aff_of_mpidr(mpidr) == boot;
+                            }
+                        })
+                    };
+                    if listed == n && valid == n && boot_listed {
+                        narf_arch::aarch64::cpu::set_cpu_logical_map(0, boot);
+                        let mut next = 1u32;
+                        // SAFETY: as above.
+                        unsafe {
+                            narf_lib::smp::for_each_aarch64_cpu_in_dtb(p.raw(), |reg| {
+                                let aff = reg.map_or(boot, narf_arch::aarch64::cpu::aff_of_mpidr);
+                                if aff != boot {
+                                    narf_arch::aarch64::cpu::set_cpu_logical_map(next, aff);
+                                    next += 1;
+                                }
+                            })
+                        };
+                    }
                     let _ = writeln!(
                         console::Writer,
                         "  smp: {} CPU(s) advertised",

@@ -240,12 +240,28 @@ pub unsafe fn count_x86_64_cpus_via_cpuid() -> u32 {
 /// path; x86_64 grows ACPI MADT parsing instead.
 ///
 /// # Safety
+/// As [`for_each_aarch64_cpu_in_dtb`].
+pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
+    let mut count = 0u32;
+    // SAFETY: the caller's contract.
+    unsafe { for_each_aarch64_cpu_in_dtb(dtb_phys, |_| count += 1) };
+    count
+}
+
+/// Walk an FDT blob calling `f` once per `cpu@N` node under `/cpus`, in
+/// blob order (the order Linux numbers CPUs in, `of_parse_and_init_cpus`),
+/// with the node's `reg`: its MPIDR, read with the `#address-cells` of
+/// `/cpus` (1 or 2). `None` when the node has no `reg` of that size. The
+/// unit address is not the MPIDR: QEMU's virt board names nodes by index
+/// (`cpu@16`) while CPU 16's MPIDR is `0x100` (Aff1 = 1).
+///
+/// # Safety
 /// `dtb_phys` (when non-zero) must point at an identity-mapped DTB
 /// blob the caller has confirmed valid. The walker self-validates
 /// the magic + bails on malformed structure tokens, so a bogus
-/// pointer that points at random memory degrades to `0` rather
+/// pointer that points at random memory degrades to no calls rather
 /// than UB — *provided* the pointer is at least readable.
-pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
+pub unsafe fn for_each_aarch64_cpu_in_dtb(dtb_phys: u64, mut f: impl FnMut(Option<u64>)) {
     const FDT_BEGIN_NODE: u32 = 0x1;
     const FDT_END_NODE: u32 = 0x2;
     const FDT_PROP: u32 = 0x3;
@@ -254,28 +270,38 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
     const FDT_MAGIC: u32 = 0xd00d_feed;
 
     if dtb_phys == 0 {
-        return 0;
+        return;
     }
     let base = crate::directmap::pv_ptr::<u8>(dtb_phys).cast_const();
     // SAFETY: caller-asserted pointer; reads bounded to the FDT
     // header (40 bytes) before trusting offsets.
-    // SAFETY: Valid memory or trusted environment
     let header: [u8; 40] = unsafe { core::ptr::read(base as *const [u8; 40]) };
     let be32 = |b: &[u8]| -> u32 { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
     if be32(&header[0..4]) != FDT_MAGIC {
-        return 0;
+        return;
     }
     let off_dt_struct = be32(&header[8..12]) as usize;
+    let off_dt_strings = be32(&header[12..16]) as usize;
+    let size_dt_strings = be32(&header[32..36]) as usize;
     let size_dt_struct = be32(&header[36..40]) as usize;
 
-    // SAFETY: caller's DTB blob covers off_struct + size_struct.
+    // SAFETY: caller's DTB blob covers both blocks the header names.
     let s = unsafe { core::slice::from_raw_parts(base.add(off_dt_struct), size_dt_struct) };
+    // SAFETY: as above.
+    let strings = unsafe { core::slice::from_raw_parts(base.add(off_dt_strings), size_dt_strings) };
+    let prop_name = |nameoff: usize| -> &[u8] {
+        let tail = strings.get(nameoff..).unwrap_or(&[]);
+        &tail[..tail.iter().position(|&b| b == 0).unwrap_or(tail.len())]
+    };
 
     let mut cursor = 0usize;
     let mut depth: i32 = 0;
     let mut in_cpus = false;
     let mut cpus_depth = 0i32;
-    let mut count = 0u32;
+    // `/cpus` `#address-cells`; 2 is the arm64 binding's default.
+    let mut addr_cells = 2u32;
+    // Inside a `cpu@` node, the `reg` seen so far.
+    let mut cpu_reg: Option<Option<u64>> = None;
     while cursor + 4 <= s.len() {
         let tok = be32(&s[cursor..cursor + 4]);
         cursor += 4;
@@ -295,7 +321,7 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
                     cpus_depth = depth;
                 }
                 if in_cpus && depth == cpus_depth + 1 && name.starts_with(b"cpu@") {
-                    count += 1;
+                    cpu_reg = Some(None);
                 }
             }
             FDT_PROP => {
@@ -303,14 +329,36 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
                     break;
                 }
                 let plen = be32(&s[cursor..cursor + 4]) as usize;
+                let nameoff = be32(&s[cursor + 4..cursor + 8]) as usize;
                 cursor += 8;
                 let padded = (plen + 3) & !3;
                 if cursor + padded > s.len() {
                     break;
                 }
+                let value = &s[cursor..cursor + plen];
+                if in_cpus && depth == cpus_depth && prop_name(nameoff) == b"#address-cells" {
+                    if plen >= 4 {
+                        addr_cells = be32(value);
+                    }
+                } else if let Some(reg) = cpu_reg.as_mut() {
+                    if depth == cpus_depth + 1 && prop_name(nameoff) == b"reg" {
+                        *reg = match addr_cells {
+                            1 if plen >= 4 => Some(u64::from(be32(value))),
+                            2 if plen >= 8 => {
+                                Some(u64::from(be32(value)) << 32 | u64::from(be32(&value[4..])))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
                 cursor += padded;
             }
             FDT_END_NODE => {
+                if in_cpus && depth == cpus_depth + 1 {
+                    if let Some(reg) = cpu_reg.take() {
+                        f(reg);
+                    }
+                }
                 if in_cpus && depth == cpus_depth {
                     in_cpus = false;
                 }
@@ -324,7 +372,6 @@ pub unsafe fn count_aarch64_cpus_in_dtb(dtb_phys: u64) -> u32 {
             _ => break,
         }
     }
-    count
 }
 
 // ── Cross-CPU barrier rendezvous ─────────────────────────────────

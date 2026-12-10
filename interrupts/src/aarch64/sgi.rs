@@ -234,16 +234,30 @@ pub unsafe fn send_to_cpu_aff(intid: u8, target_aff: u32) {
     let aff2 = ((target_aff >> 16) & 0xFF) as u64;
     let aff3 = ((target_aff >> 24) & 0xFF) as u64;
     // ICC_SGI1R_EL1: bit pattern per Arm IHI 0069H §11.7.
-    //   target list (bits[15:0]) = 1 << aff0
+    //   target list (bits[15:0]) = 1 << (aff0 % 16)
     //   Aff1 (bits[23:16])
     //   INTID (bits[27:24])
     //   Aff2 (bits[39:32])
+    //   RS (bits[47:44]) = aff0 / 16, the range of 16 Aff0 values the
+    //     target list covers (Linux `gic_send_sgi`, `MPIDR_TO_SGI_RS`).
+    //     A bare `1 << aff0` spilled Aff0 >= 16 into the Aff1 field and
+    //     hit another CPU. RS is 0 for every Aff0 below 16.
     //   Aff3 (bits[55:48])
-    let val = (1u64 << aff0) | (aff1 << 16) | (intid << 24) | (aff2 << 32) | (aff3 << 48);
+    let val = sgi1r_value(intid, aff0, aff1, aff2, aff3);
     // SAFETY: caller-asserted GICv3 sysreg interface online.
     unsafe {
         sysreg::write_icc_sgi1r_el1(val);
     }
+}
+
+/// `ICC_SGI1R_EL1` naming the one CPU with affinity `aff3.aff2.aff1.aff0`.
+const fn sgi1r_value(intid: u64, aff0: u64, aff1: u64, aff2: u64, aff3: u64) -> u64 {
+    (1u64 << (aff0 & 0xF))
+        | (aff1 << 16)
+        | (intid << 24)
+        | (aff2 << 32)
+        | ((aff0 >> 4) << 44)
+        | (aff3 << 48)
 }
 
 /// Broadcast an SGI to all CPUs except the sender.
@@ -265,3 +279,19 @@ pub unsafe fn broadcast_others(intid: u8) {
         sysreg::write_icc_sgi1r_el1(val);
     }
 }
+
+/// `ICC_SGI1R_EL1` carries Aff0 as a range selector and a bit in a 16-wide
+/// target list, so an Aff0 of 16 or more stays out of the Aff1 field.
+fn smoke_aarch64_sgi1r_range_selector() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    if sgi1r_value(1, 3, 0, 0, 0) != (1 << 3) | (1 << 24) {
+        return TestResult::Fail("Aff0 below 16 changed encoding");
+    }
+    // Aff0 = 0x12: RS 1, target bit 2, Aff1 untouched.
+    let v = sgi1r_value(0, 0x12, 0x5, 0x6, 0x7);
+    if v != (1 << 2) | (0x5 << 16) | (0x6 << 32) | (1 << 44) | (0x7 << 48) {
+        return TestResult::Fail("Aff0 of 16 or more leaked into Aff1");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("aarch64/sgi", smoke_aarch64_sgi1r_range_selector);

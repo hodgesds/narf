@@ -11,7 +11,12 @@
 
 core::arch::global_asm!(include_str!("boot.S"));
 core::arch::global_asm!(include_str!("vec.S"));
-core::arch::global_asm!(include_str!("smp_entry.S"));
+// `AP_STACKS` holds one entry per possible CPU: the table is sized from
+// `MAX_CPUS` here rather than a count written into the assembly.
+core::arch::global_asm!(
+    include_str!("smp_entry.S"),
+    max_cpus = const narf_lib::percpu::MAX_CPUS,
+);
 
 pub mod boot_stack;
 pub mod psci;
