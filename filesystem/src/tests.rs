@@ -7767,6 +7767,121 @@ kernel_test_in!(
     smoke_mount_snapshot_preserves_mountpoint_and_parent
 );
 
+/// A namespace with a MemFs root holding the file `marker` and the
+/// directory `dir`: `(namespace, root mount)`. Mounts made on it after
+/// `dir` exists record `dir`'s dentry as their mountpoint, as `mount(2)`
+/// does for an existing target.
+fn pinned_walk_ns(
+    name: &'static str,
+) -> Option<(alloc::sync::Arc<crate::MountNamespace>, crate::MountLink)> {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, MountNamespace};
+    use alloc::sync::Arc;
+    let ns = MountNamespace::from_mounts(&[], None);
+    let auth = bootstrap_mount_authority();
+    let root_fs: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds(name, &[("marker", b"")]));
+    poll_once_resolve(root_fs.root().mkdir("dir"))?.ok()?;
+    ns.mount_arc(&auth, "/", root_fs).ok()?;
+    let root = ns.mount_by_id(ns.mount_id_at("/")?)?;
+    Some((ns, root))
+}
+
+/// Walk `path` from `start` in `ns`, bounded at `root`.
+fn pinned_walk(
+    ns: &crate::MountNamespace,
+    start: &crate::MountLink,
+    start_dentry: alloc::sync::Arc<crate::Dentry>,
+    root: &crate::MountLink,
+    path: &str,
+) -> Option<crate::PinnedWalk> {
+    let start = crate::PinnedStart {
+        dentry: start_dentry,
+        mount: start.clone(),
+    };
+    let pinned_root = crate::PinnedStart {
+        dentry: root.root.clone(),
+        mount: root.clone(),
+    };
+    poll_once_resolve(crate::resolve_pinned_async(
+        start,
+        pinned_root,
+        path,
+        true,
+        crate::PinnedScope::default(),
+        ns,
+    ))?
+    .ok()
+}
+
+fn smoke_pinned_walk_follows_down_to_the_topmost_overmount() -> TestResult {
+    use crate::{bootstrap_mount_authority, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("overmount-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let lower: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("overmount-lower", &[]));
+    let upper: Arc<dyn FsInstance> =
+        Arc::new(MemFs::with_seeds("overmount-upper", &[("upper", b"")]));
+    if ns.mount_arc(&auth, "/dir", lower).is_err() || ns.mount_arc(&auth, "/dir", upper).is_err() {
+        return TestResult::Fail("mounting the lower and upper filesystems failed");
+    }
+    let Some(upper_id) = ns.mount_id_at("/dir") else {
+        return TestResult::Fail("no mount at /dir");
+    };
+    // Linux `follow_managed` repeats follow-down while the dentry it
+    // reached is mounted on: the walk ends in the topmost mount. The
+    // upper mount is grafted on the lower mount's root, so one hop
+    // stopped in the lower one, where `upper` does not exist.
+    let Some(walk) = pinned_walk(&ns, &root, root.root.clone(), &root, "dir/upper") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != upper_id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "upper")
+    {
+        return TestResult::Fail("the walk did not reach the topmost mount at /dir");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_follows_down_to_the_topmost_overmount
+);
+
+fn smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint() -> TestResult {
+    use crate::{bootstrap_mount_authority, Dentry, FsInstance, MemFs, PinnedTarget};
+    use alloc::sync::Arc;
+    let Some((ns, root)) = pinned_walk_ns("dotdot-up-root") else {
+        return TestResult::Fail("fixture namespace failed to build");
+    };
+    let auth = bootstrap_mount_authority();
+    let sub: Arc<dyn FsInstance> = Arc::new(MemFs::with_seeds("dotdot-up-sub", &[]));
+    if ns.mount_arc(&auth, "/dir", sub).is_err() {
+        return TestResult::Fail("mounting at /dir failed");
+    }
+    let Some(sub) = ns.mount_id_at("/dir").and_then(|id| ns.mount_by_id(id)) else {
+        return TestResult::Fail("no mount at /dir");
+    };
+    // A walk that STARTS on the mount's root (a cwd there) has no chain
+    // to pop: `..` follows up onto the dentry the mount is attached at —
+    // its own `mnt_mountpoint`, in the covering mount — and climbs from
+    // there (Linux `follow_dotdot`). The covering mount's mountpoint
+    // (none, for the root mount) is not where `..` goes.
+    let Some(walk) = pinned_walk(&ns, &sub, sub.root.clone(), &root, "../marker") else {
+        return TestResult::Fail("the walk did not complete");
+    };
+    if walk.mount.id != root.id
+        || !matches!(&walk.target, Some(PinnedTarget::Leaf { name }) if name == "marker")
+        || Dentry::d_path(&walk.dir, &root.root).as_deref() != Some("/")
+    {
+        return TestResult::Fail("`..` from the mount root did not land beside its mountpoint");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/pinned_walk",
+    smoke_pinned_walk_dotdot_from_a_mount_root_lands_beside_its_mountpoint
+);
+
 fn smoke_mount_at_dentry_lookup() -> TestResult {
     use crate::{Dentry, FsInstance, MemFs};
     use alloc::sync::Arc;

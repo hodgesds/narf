@@ -4442,15 +4442,16 @@ pub struct PinnedWalk {
 /// A `&dyn` of this is captured by the walker's async block, so the
 /// trait is `Sync` — the future it builds must stay `Send`.
 pub trait PinnedMountLookup: Sync {
-    /// The attachment grafted at `dentry`, if any (follow-down).
-    fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink>;
+    /// The attachment grafted at `dentry` on `covering`, if any
+    /// (follow-down) — see [`VfsRegistry::mount_to_follow_down`].
+    fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink>;
     /// The attachment with mount id `id`, if still mounted (follow-up).
     fn mount_by_id(&self, id: u64) -> Option<MountLink>;
 }
 
 impl PinnedMountLookup for MountNamespace {
-    fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
-        MountNamespace::mount_at_dentry(self, dentry)
+    fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
+        self.store().mount_to_follow_down(dentry, covering)
     }
     fn mount_by_id(&self, id: u64) -> Option<MountLink> {
         MountNamespace::mount_by_id(self, id)
@@ -4458,8 +4459,8 @@ impl PinnedMountLookup for MountNamespace {
 }
 
 impl PinnedMountLookup for VfsRegistry {
-    fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
-        VfsRegistry::mount_at_dentry(self, dentry)
+    fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
+        VfsRegistry::mount_to_follow_down(self, dentry, covering)
     }
     fn mount_by_id(&self, id: u64) -> Option<MountLink> {
         VfsRegistry::mount_by_id(self, id)
@@ -4482,9 +4483,12 @@ fn is_magic_link_target(target: &str) -> bool {
         && rest.starts_with('[')
 }
 
-/// Follow-down after arriving at `dentry` (Linux `follow_down`): switch
-/// onto the mount grafted there. `Err(CrossDevice)` when `NO_XDEV`
-/// refuses the crossing; the caller stops the walk at the mountpoint.
+/// Follow-down after arriving at `dentry` (Linux `follow_managed`):
+/// switch onto the mount grafted there, and again onto any mount stacked
+/// on that mount's root, until the topmost — an overmount records the
+/// covered mount's root as its mountpoint, so one hop would stop in the
+/// covered mount. `Err(CrossDevice)` when `NO_XDEV` refuses a crossing;
+/// the caller stops the walk at the mountpoint.
 fn follow_down_mount(
     mounts: &dyn PinnedMountLookup,
     dentry: Arc<Dentry>,
@@ -4492,13 +4496,58 @@ fn follow_down_mount(
     no_xdev: bool,
     xdev_base: u64,
 ) -> Result<(Arc<Dentry>, MountLink), FsError> {
-    match mounts.mount_at_dentry(&dentry) {
-        Some(link) if no_xdev && link.id != xdev_base => Err(FsError::CrossDevice),
-        Some(link) => {
-            let root = link.root.clone();
-            Ok((root, link))
+    let mut current = (dentry, mount.clone());
+    // Each hop climbs to a mount attached after the one below it, so the
+    // chain is finite; the bound only stops a corrupt table from spinning.
+    for _ in 0..MAX_STACKED_MOUNTS {
+        match mounts.mount_to_follow_down(&current.0, &current.1) {
+            Some(link) if no_xdev && link.id != xdev_base => return Err(FsError::CrossDevice),
+            Some(link) => current = (link.root.clone(), link),
+            None => break,
         }
-        None => Ok((dentry, mount.clone())),
+    }
+    Ok(current)
+}
+
+/// Bound on the mounts one follow-down or follow-up crosses in a row.
+const MAX_STACKED_MOUNTS: usize = 64;
+
+/// The host path of `dentry` on `mount`: the mount's path anchors the
+/// `d_path` render inside it. `None` when `dentry` is not live under the
+/// mount's root.
+fn render_in_mount(dentry: &Dentry, mount: &MountLink) -> Option<String> {
+    let rel = Dentry::d_path(dentry, &mount.root)?;
+    Some(if mount.path == "/" {
+        rel
+    } else if rel == "/" {
+        mount.path.clone()
+    } else {
+        alloc::format!("{}{rel}", mount.path)
+    })
+}
+
+/// The `..` target when a walk stands on `mount`'s root: the dentry the
+/// mount is attached at, in the covering mount. The recorded mountpoint
+/// unless the dcache dropped it (eviction, not rename: a mountpoint is
+/// not renamed under its mount), in which case it is looked up again by
+/// the mount's path inside the covering filesystem.
+async fn mountpoint_for_follow_up(mount: &MountLink, covering: &MountLink) -> Option<Arc<Dentry>> {
+    match &mount.mountpoint {
+        Some(mountpoint) if !mountpoint.is_dropped() => Some(mountpoint.clone()),
+        _ => {
+            let rel = if covering.path == "/" {
+                mount.path.strip_prefix('/')?
+            } else {
+                let rest = mount.path.strip_prefix(covering.path.as_str())?;
+                if !rest.is_empty() && !rest.starts_with('/') {
+                    return None;
+                }
+                rest.trim_start_matches('/')
+            };
+            resolve_directory_dentry_async(covering.root.clone(), rel)
+                .await
+                .ok()
+        }
     }
 }
 
@@ -4518,7 +4567,7 @@ type FollowUpMount = (
 /// chain from it up to the pinned root; `Ok(None)` is a detached mount
 /// root (no covering mount recorded — `..` is a no-op); `Err` is a
 /// `NO_XDEV` refusal to leave the starting mount.
-fn follow_up_mount(
+async fn follow_up_mount(
     mounts: &dyn PinnedMountLookup,
     current_mount: &MountLink,
     pinned_root: &PinnedStart,
@@ -4534,7 +4583,10 @@ fn follow_up_mount(
     if no_xdev && parent.id != xdev_base {
         return Err(FsError::CrossDevice);
     }
-    let Some(mountpoint) = parent.mountpoint.clone() else {
+    // Linux `follow_up`: the walk moves to the covering mount, onto the
+    // dentry THIS mount is attached at (`mnt_mountpoint`). The covering
+    // mount's own mountpoint lies in a third filesystem.
+    let Some(mountpoint) = mountpoint_for_follow_up(current_mount, &parent).await else {
         return Ok(None);
     };
     let chain = seed_parent_chain(&mountpoint, &pinned_root.dentry)
@@ -4676,37 +4728,62 @@ pub fn resolve_pinned_async<'a>(
                 continue;
             }
             if seg == ".." {
-                if let Some((parent, mount)) = parent_chain.pop() {
-                    current = parent;
-                    current_mount = mount;
-                } else if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&pinned_root.dentry)) {
-                    // No-op at the pinned root (POSIX).
-                } else if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&current_mount.root)) {
-                    // At a mount root below the pinned root: follow up
-                    // to the mountpoint (Linux `follow_up`).
-                    match follow_up_mount(
-                        mounts,
-                        &current_mount,
-                        &pinned_root,
-                        scope.no_xdev,
-                        xdev_base,
-                    ) {
-                        Ok(Some((up, up_mount, chain))) => {
-                            current = up;
-                            current_mount = up_mount;
-                            parent_chain = chain;
-                        }
-                        Ok(None) => {
-                            // Detached mount root: `..` is a no-op.
-                        }
-                        Err(error) => {
-                            remaining.push_front(alloc::borrow::Cow::Borrowed(".."));
-                            return outcome(current, current_mount, remaining, Some(error), None);
+                // The pinned root is checked FIRST, as `follow_dotdot`
+                // tests `path_equal(&nd->path, &nd->root)` before it
+                // climbs: a walk that starts above the root and descends
+                // into it (a host-absolute path walked from the global
+                // root, bounded by a chrooted task's root) carries the
+                // dentries above the root on its chain, and popping one
+                // would climb out of the root.
+                let mut follow_ups = 0;
+                loop {
+                    if core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&pinned_root.dentry)) {
+                        // No-op at the pinned root (POSIX).
+                    } else if let Some((parent, mount)) = parent_chain.pop() {
+                        current = parent;
+                        current_mount = mount;
+                    } else if follow_ups < MAX_STACKED_MOUNTS
+                        && core::ptr::eq(Arc::as_ptr(&current), Arc::as_ptr(&current_mount.root))
+                    {
+                        // At a mount root below the pinned root: follow up
+                        // onto the mountpoint (Linux `follow_up`), then
+                        // take the `..` from there — it may be the pinned
+                        // root, or another mount's root to climb out of.
+                        follow_ups += 1;
+                        match follow_up_mount(
+                            mounts,
+                            &current_mount,
+                            &pinned_root,
+                            scope.no_xdev,
+                            xdev_base,
+                        )
+                        .await
+                        {
+                            Ok(Some((up, up_mount, chain))) => {
+                                current = up;
+                                current_mount = up_mount;
+                                parent_chain = chain;
+                                continue;
+                            }
+                            Ok(None) => {
+                                // Detached mount root: `..` is a no-op.
+                            }
+                            Err(error) => {
+                                remaining.push_front(alloc::borrow::Cow::Borrowed(".."));
+                                return outcome(
+                                    current,
+                                    current_mount,
+                                    remaining,
+                                    Some(error),
+                                    None,
+                                );
+                            }
                         }
                     }
+                    // Else: at a tree root that is neither the pinned root
+                    // nor a mount root (unseedable chain) — no-op.
+                    break;
                 }
-                // Else: at a tree root that is neither the pinned root
-                // nor a mount root (unseedable chain) — no-op.
                 continue;
             }
 
@@ -5511,10 +5588,11 @@ pub struct Mount {
     /// The directory dentry this attachment is grafted at — Linux's
     /// `struct mount.mnt_mountpoint`. `None` for the initial/root mount,
     /// which is attached at no directory, and for an attachment whose
-    /// mountpoint did not resolve through the fast RCU walk at attach
-    /// time (cold dcache): the mount itself still works, only the
-    /// follow-down lookup ([`MountNamespace::mount_at_dentry`]) cannot
-    /// see it. Recorded by [`VfsRegistry::mountpoint_for_attach`].
+    /// target directory did not exist at attach time: the mount itself
+    /// still works by path, only the dentry walk cannot reach it. A
+    /// mountpoint the dcache does not hold (or later evicts) is matched
+    /// by path ([`VfsRegistry::mount_to_follow_down`]). Recorded by
+    /// [`VfsRegistry::mountpoint_for_attach`].
     mountpoint: Option<Arc<Dentry>>,
     /// The covering mount's id at attach time — Linux's
     /// `mnt_parent->mnt_id`. `None` for the initial/root mount.
@@ -7831,25 +7909,26 @@ impl VfsRegistry {
     /// mount's root dentry, with the covering mount as parent — the
     /// same answer Linux's `follow_down` gives the lookup.
     ///
-    /// `(None, None)` when there is no covering mount yet (the
-    /// initial/root mount) or the mountpoint does not resolve through
-    /// the fast RCU walk (cold dcache, or a target directory that does
-    /// not exist in the covering filesystem). Callers record that as
-    /// `None`/`None`: the mount still attaches and resolves exactly as
-    /// before, only the follow-down lookup cannot see it. The walk is
-    /// deliberately sync and best-effort — the slow path is async and
-    /// attach runs in sync contexts that must not block on it.
+    /// The lookup is the sync directory walk: an RCU hit when the dcache
+    /// is warm, else the filesystem's own lookup, so a cold dcache or a
+    /// filesystem outside RCU walk (procfs, sysfs, an overlay) still
+    /// yields the mountpoint — a reference dentry the cache does not
+    /// hold, which follow-down then matches by path
+    /// ([`Self::mount_to_follow_down`]). `(None, None)` only when there
+    /// is no covering mount yet (the initial/root mount) or the target
+    /// directory does not exist in the covering filesystem: the mount
+    /// still attaches and resolves by path, only the dentry walk cannot
+    /// reach it.
     ///
-    /// Call before taking the writer lock: the lookup takes only the
-    /// RCU read side.
+    /// Call before taking the writer lock: a filesystem lookup can wait.
     fn mountpoint_for_attach(&self, path: &str) -> (Option<Arc<Dentry>>, Option<u64>) {
         let Some(covering) = self.lookup_covering_mount(path) else {
             return (None, None);
         };
         let rel = &path[covering.rel_start..];
-        match pathwalk::resolve_directory(covering.root, rel) {
-            pathwalk::FastDirectory::Hit(dentry) => (Some(dentry), Some(covering.id)),
-            _ => (None, None),
+        match resolve_directory_dentry(covering.root, rel) {
+            Ok(dentry) => (Some(dentry), Some(covering.id)),
+            Err(_) => (None, None),
         }
     }
 
@@ -8653,6 +8732,46 @@ impl VfsRegistry {
     /// [`PinnedMountLookup`].
     pub fn mount_at_dentry(&self, dentry: &Dentry) -> Option<MountLink> {
         self.mount_link_at_dentry(dentry)
+    }
+
+    /// The topmost mount attached at `dentry`, which a walk reached on
+    /// `covering` (Linux `__lookup_mnt(mnt, dentry)`).
+    ///
+    /// Linux identifies a mountpoint by its dentry because every dentry is
+    /// in the dcache. Here a mountpoint can be outside it: on a filesystem
+    /// that does not take part in RCU walk (procfs, sysfs, an overlay,
+    /// FUSE) every walk reaches a name through a fresh dentry, and a
+    /// cached mountpoint can be evicted. Pointer identity then never
+    /// matches, and the walk would land in the directory the mount
+    /// shadows while path lookups land in the mount. So a mount on
+    /// `covering` whose recorded mountpoint the dcache does not hold is
+    /// matched by its identity within `covering` — its path — which is
+    /// the identity the path routing uses. The render is paid only when
+    /// `covering` has such a mount.
+    pub fn mount_to_follow_down(&self, dentry: &Dentry, covering: &MountLink) -> Option<MountLink> {
+        let candidates: Vec<MountLink> = {
+            let q = self.inner.lock();
+            if let Some(m) = q.iter().rev().find(|m| {
+                m.mountpoint
+                    .as_ref()
+                    .is_some_and(|mp| core::ptr::eq(Arc::as_ptr(mp), dentry))
+            }) {
+                return Some(MountLink::from_mount(m));
+            }
+            q.iter()
+                .rev()
+                .filter(|m| {
+                    m.parent == Some(covering.id)
+                        && !m.mountpoint.as_ref().is_some_and(|mp| mp.is_cached())
+                })
+                .map(MountLink::from_mount)
+                .collect()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        let host = render_in_mount(dentry, covering)?;
+        candidates.into_iter().find(|m| m.path == host)
     }
 
     /// Public form of [`Self::mount_link_by_id`] for the pinned walk
