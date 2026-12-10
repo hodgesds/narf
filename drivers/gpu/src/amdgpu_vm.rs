@@ -685,15 +685,23 @@ pub(crate) async fn relocate(
     // read and compressing write), as an above-BAR one does; never by CPU
     // copy. A visible-VRAM buffer moves through the engine too when the
     // card registered a transfer engine for it.
-    let source = object.placement();
+    //
+    // The decision reads the placement without retaining it: the commit
+    // below counts the staged source plus the object's own lock (exactly
+    // two refs), and the CPU-copy fallback counts the object's lock alone
+    // (exactly one), so a clone held across the move would refuse every
+    // move Busy.
     let transfer = crate::amdgpu_gem::vram_transfer(card);
     let engine = crate::amdgpu_gem::moves_by_engine(object);
-    let engine_move = if to_vram {
-        source.system && (engine || transfer.is_some())
-    } else {
-        source.hidden_address().is_some()
-            || engine
-            || (transfer.is_some() && source.vram_address().is_some())
+    let engine_move = {
+        let source = object.placement();
+        if to_vram {
+            source.system && (engine || transfer.is_some())
+        } else {
+            source.hidden_address().is_some()
+                || engine
+                || (transfer.is_some() && source.vram_address().is_some())
+        }
     };
     let deadline = narf_time::monotonic_ns().saturating_add(RELOCATE_WAIT_NS);
     if engine_move {
@@ -820,6 +828,12 @@ pub(crate) async fn relocate(
     }
     let result = match staged.as_ref() {
         Some((source, destination)) => object.commit_transfer(source, destination.clone()),
+        // A GFX12 DCC buffer moves through the card's engine whatever its
+        // VRAM, never by CPU copy: with no engine to stage the move the
+        // move is impossible, not merely busy. The CPU copy below would
+        // only refuse it Busy (and invite a futile retry); before, the
+        // engine's Unsupported propagated.
+        None if engine => Err(FsError::Unsupported),
         None => crate::amdgpu_gem::cpu_mapping::relocate(object, to_vram),
     };
     drop(rebind);
