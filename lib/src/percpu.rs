@@ -28,7 +28,12 @@
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-/// Upper bound on CPU count for Stage 2/3. Resize when SMP scales beyond.
+/// Upper bound on logical CPU ids: the single source of truth every
+/// per-CPU array and [`crate::cpumask::CpuMask`] is sized from (Linux's
+/// `NR_CPUS`). 1024 covers two-socket servers with SMT (e.g. 768 threads)
+/// and matches glibc's `cpu_set_t`. Per-CPU state that is large per CPU
+/// must not be a `[T; MAX_CPUS]` static: allocate it at boot for
+/// `smp::cpu_count()` CPUs instead, and loop over `0..cpu_count()`.
 pub const MAX_CPUS: usize = 64;
 
 /// Per-CPU storage.
