@@ -834,12 +834,12 @@ fn smoke_execve_fs_interp_segments_hold_the_mount() -> TestResult {
         ret: None,
     };
     crate::handlers::sys_umount2(&mut umount);
-    narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+    flush_deactivations_for_test();
     let while_loaded = syncs();
     let pid = proc.pid;
     drop(proc);
     crate::release_pid(pid);
-    narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+    flush_deactivations_for_test();
     let after = syncs();
     finish(if !matches!(umount.ret, Some(r) if r.value == 0) {
         TestResult::Fail("umount2(MNT_DETACH) of the interpreter's mount failed")

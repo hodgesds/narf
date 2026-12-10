@@ -177,7 +177,7 @@ fn smoke_abi_lazy_umount_syncs_at_last_close() -> TestResult {
         }
         let detached = fs.syncs();
         let _ = call(Syscall::Close.raw(), a0(fd));
-        narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+        flush_deactivations_for_test();
         let closed = fs.syncs();
         if detached != 0 {
             return Err("a lazy unmount synced while a file on the mount was still open");
@@ -283,7 +283,7 @@ fn smoke_abi_lazy_umount_waits_for_the_cwd() -> TestResult {
         let detached = umount2(target, MNT_DETACH);
         let synced_while_cwd = fs.syncs();
         let left = call(Syscall::Chdir.raw(), a0(c"/".as_ptr() as u64));
-        narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+        flush_deactivations_for_test();
         if detached != Some(0) {
             return Err("umount2(MNT_DETACH) of the cwd's mount failed");
         }
@@ -352,10 +352,10 @@ fn smoke_abi_lazy_umount_waits_for_a_mapping() -> TestResult {
                 _ => return Err("mmap of the file failed"),
             };
             let detached = umount2(c"/abi-umount-map", MNT_DETACH);
-            narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+            flush_deactivations_for_test();
             let synced_while_mapped = fs.syncs();
             let unmapped = call(Syscall::Munmap.raw(), a1(addr, 4096));
-            narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+            flush_deactivations_for_test();
             if detached != Some(0) {
                 return Err("umount2(MNT_DETACH) failed");
             }
@@ -420,10 +420,10 @@ fn smoke_abi_lazy_umount_waits_for_a_populated_mapping() -> TestResult {
                 _ => return Err("mmap(MAP_POPULATE) of the file failed"),
             };
             let detached = umount2(c"/abi-umount-populate", MNT_DETACH);
-            narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+            flush_deactivations_for_test();
             let synced_while_mapped = fs.syncs();
             let unmapped = call(Syscall::Munmap.raw(), a1(addr, 4096));
-            narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+            flush_deactivations_for_test();
             if detached != Some(0) {
                 return Err("umount2(MNT_DETACH) failed");
             }
@@ -469,11 +469,11 @@ fn smoke_abi_lazy_umount_waits_for_the_executable() -> TestResult {
         // `begin_new_exec` → `set_mm_exe_file`.
         crate::handlers::set_proc_exe_with_file(FAKE_TASK, "/abi-umount-exe/f", Some(ops));
         let detached = umount2(c"/abi-umount-exe", MNT_DETACH);
-        narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+        flush_deactivations_for_test();
         let synced_while_running = fs.syncs();
         // The next exec replaces the executable.
         crate::handlers::set_proc_exe(FAKE_TASK, "/");
-        narf_filesystem::wait_sync(narf_filesystem::flush_deactivations());
+        flush_deactivations_for_test();
         if detached != Some(0) {
             return Err("umount2(MNT_DETACH) failed");
         }
