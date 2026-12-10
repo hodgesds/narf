@@ -364,8 +364,11 @@ mod tests {
         let _ = ns.unmount(b);
         let last = syncs();
         drop(ns);
-        crate::wait_sync(super::flush_deactivations());
+        let settled = crate::__test_flush_deactivations();
         let after = syncs();
+        if !settled {
+            return TestResult::Fail("the deferred shutdowns did not settle");
+        }
         if early != 0 {
             return TestResult::Fail(
                 "an unmount that left another mount of the superblock synced it",
@@ -426,8 +429,13 @@ mod tests {
         let detached = fs.root.syncs.load(Ordering::Acquire);
         let shutdowns = super::shutdowns();
         drop(pin);
-        crate::wait_sync(super::flush_deactivations());
+        // The runner's flush drives the executor: `wait_sync` here spun
+        // without it, forever when the shutdown worker sat on this CPU.
+        let settled = crate::__test_flush_deactivations();
         let closed = fs.root.syncs.load(Ordering::Acquire);
+        if !settled {
+            return TestResult::Fail("the deferred shutdown did not settle");
+        }
         if detached != 0 {
             return TestResult::Fail("the superblock was synced while a reference was still held");
         }
