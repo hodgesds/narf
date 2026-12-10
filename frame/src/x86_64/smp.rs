@@ -11,15 +11,16 @@
 //!      pointer.
 //!   2. For each AP (logical id 1..cpu_count, APIC ID from the
 //!      MADT-derived map): allocate a stack, slot it into
-//!      AP_STACKS[apic], send INIT, sleep ≥10 ms, send SIPI,
+//!      AP_STACKS[logical] with the APIC ID in AP_APIC_IDS[logical],
+//!      send INIT, sleep ≥10 ms, send SIPI,
 //!      sleep ≥200 µs, send a second SIPI (Intel SDM §10.4.4.1
 //!      universal-startup pattern).
 //!   3. Spin until each AP marks itself online via
 //!      `narf_lib::smp::mark_online`.
 //!
 //! AP entry path: `_ap_trampoline_start` (real mode) → patched-CR3
-//! load → long mode → `_ap_start_rust(apic_id)`, which maps the APIC
-//! ID back to the logical id. The trampoline
+//! load → long mode → the AP looks its APIC ID up in `AP_APIC_IDS` →
+//! `_ap_start_rust(logical_id)`. The trampoline
 //! lives in `.text.ap_trampoline` and is copied to phys 0x8000 at
 //! runtime — the BSP's identity mapping covers the first 1 GiB so
 //! both source and destination are reachable.
@@ -45,13 +46,20 @@ const _: () = assert!(TRAMPOLINE_PHYS == narf_memory::mmu::AP_TRAMPOLINE_EXEC_BA
 /// SIPI vector-page byte (vector_page << 12 = TRAMPOLINE_PHYS).
 const SIPI_VECTOR_PAGE: u8 = (TRAMPOLINE_PHYS >> 12) as u8;
 
-/// Per-AP stack-top table, indexed by the AP's APIC ID: the trampoline
-/// runs before the AP knows its logical id and loads
-/// `rsp = AP_STACKS[CPUID.1:EBX[31:24]]`. Each entry is the virtual
-/// address of the top of the AP's kernel stack. An AP whose APIC ID is
-/// `>= MAX_CPUS` cannot be given a slot and is not started.
+/// Per-AP stack-top table, indexed by logical CPU id. Each entry is the
+/// virtual address of the top of the AP's kernel stack; 0 = none, and the
+/// trampoline halts an AP that finds 0.
 #[unsafe(no_mangle)]
 static mut AP_STACKS: [u64; narf_lib::percpu::MAX_CPUS] = [0u64; narf_lib::percpu::MAX_CPUS];
+
+/// The APIC ID of each AP the trampoline may start, by logical id
+/// (`u32::MAX`: none). The trampoline runs before the AP knows its
+/// logical id: it reads its full APIC ID and takes the index of the entry
+/// that matches (Linux `cpuid_to_apicid[]`). Indexing a table by APIC ID
+/// instead would need a slot per ID up to the highest, which sparse
+/// topologies put far past the CPU count.
+#[unsafe(no_mangle)]
+static mut AP_APIC_IDS: [u32; narf_lib::percpu::MAX_CPUS] = [u32::MAX; narf_lib::percpu::MAX_CPUS];
 
 /// AP kernel stack order. An AP runs the full executor (`run_until_empty`
 /// → dispatch → trap/IPI handling, and under the `user-task-smp` feature
@@ -71,6 +79,8 @@ extern "C" {
     /// pointing into `.text.ap_trampoline`).
     static mut ap_param_cr3: u64;
     static mut ap_param_stacks: u64;
+    static mut ap_param_apic_ids: u64;
+    static mut ap_param_ncpus: u32;
     static mut ap_param_rust_entry: u64;
 }
 
@@ -151,6 +161,12 @@ unsafe fn install_trampoline() {
         let p_stk = phys_addr(core::ptr::addr_of!(ap_param_stacks) as u64);
         (p_stk as *mut u64).write_unaligned(core::ptr::addr_of!(AP_STACKS) as u64);
 
+        // AP_APIC_IDS array virt addr and length.
+        let p_ids = phys_addr(core::ptr::addr_of!(ap_param_apic_ids) as u64);
+        (p_ids as *mut u64).write_unaligned(core::ptr::addr_of!(AP_APIC_IDS) as u64);
+        let p_n = phys_addr(core::ptr::addr_of!(ap_param_ncpus) as u64);
+        (p_n as *mut u32).write_unaligned(narf_lib::percpu::MAX_CPUS as u32);
+
         // Rust entry pointer.
         let p_rs = phys_addr(core::ptr::addr_of!(ap_param_rust_entry) as u64);
         (p_rs as *mut u64).write_unaligned(_ap_start_rust as usize as u64);
@@ -161,13 +177,12 @@ unsafe fn install_trampoline() {
 
 /// AP entry from the trampoline. Runs in 64-bit long mode with the
 /// kernel's CR3, GDT, and stack already loaded; IDT not yet loaded.
-/// `apic_id` was placed in RDI by the trampoline (CPUID leaf 1
-/// EBX[31:24]); the logical CPU id is its slot in the MADT-derived map
-/// (`start_aps` started this AP from that map, so it is listed).
+/// `logical` was placed in RDI by the trampoline: the index of this AP's
+/// APIC ID in [`AP_APIC_IDS`], where `start_aps` recorded the CPU's
+/// logical id from the MADT-derived map.
 #[unsafe(no_mangle)]
-pub extern "C" fn _ap_start_rust(apic_id: u64) -> ! {
-    let apic_id = apic_id as u32;
-    let id = narf_acpi::cpu_of_apic_id(apic_id).map_or(apic_id, |cpu| cpu as u32);
+pub extern "C" fn _ap_start_rust(logical: u64) -> ! {
+    let id = logical as u32;
 
     // 1. Set IA32_TSC_AUX so current_cpu() returns the logical id.
     // SAFETY: per-CPU one-shot during bring-up.
@@ -471,7 +486,7 @@ pub unsafe fn start_aps() -> u32 {
     // Stack-allocated viable list to avoid pulling `alloc` into
     // this module — `MAX_CPUS` is a small fixed bound.
     // Logical CPU ids are dense (`0..total`, the boot CPU 0); the INIT /
-    // SIPI destination and the AP_STACKS slot are the CPU's APIC ID from
+    // SIPI destination and the AP_APIC_IDS entry are the CPU's APIC ID from
     // the MADT-derived map — equal to the logical id only on a gap-free
     // topology (QEMU's default, a dense desktop part), not on one whose
     // firmware leaves APIC-ID holes. Before this map existed the loop sent
@@ -482,12 +497,19 @@ pub unsafe fn start_aps() -> u32 {
     let mut viable_buf = [0u32; narf_lib::percpu::MAX_CPUS];
     let mut viable_apic_buf = [0u32; narf_lib::percpu::MAX_CPUS];
     let mut viable_len: usize = 0;
-    for logical in 1..total {
+    for logical in 1..total.min(narf_lib::percpu::MAX_CPUS as u32) {
         let apic = narf_acpi::apic_id_of_cpu(logical as usize).unwrap_or(logical);
-        if apic as usize >= narf_lib::percpu::MAX_CPUS {
+        // Two CPUs answering to one APIC ID would both find the first's
+        // entry in the trampoline and share its stack: start only one.
+        // `u32::MAX` is the broadcast ID and the table's empty marker.
+        let boot_apic = narf_acpi::apic_id_of_cpu(0);
+        if apic == u32::MAX
+            || Some(apic) == boot_apic
+            || viable_apic_buf[..viable_len].contains(&apic)
+        {
             let _ = writeln!(
                 Writer,
-                "  smp(x86): CPU {} (APIC {}): APIC ID beyond the AP stack table, not started",
+                "  smp(x86): CPU {} (APIC {}): APIC ID already in use, not started",
                 logical, apic
             );
             continue;
@@ -511,11 +533,12 @@ pub unsafe fn start_aps() -> u32 {
                 continue;
             }
         };
-        // SAFETY: AP_STACKS is in .data; the only writer is the BSP
-        // during this start_aps call, before the AP runs.
-        // SAFETY: Valid memory or trusted environment
+        // SAFETY: AP_STACKS and AP_APIC_IDS are in .data; the only writer
+        // is the BSP during this start_aps call, before the AP runs (the
+        // INIT IPI below is a serializing MSR write).
         unsafe {
-            (*core::ptr::addr_of_mut!(AP_STACKS))[apic as usize] = stack_top;
+            (*core::ptr::addr_of_mut!(AP_STACKS))[logical as usize] = stack_top;
+            (*core::ptr::addr_of_mut!(AP_APIC_IDS))[logical as usize] = apic;
         }
         viable_buf[viable_len] = logical;
         viable_apic_buf[viable_len] = apic;

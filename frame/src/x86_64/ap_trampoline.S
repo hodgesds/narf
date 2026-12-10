@@ -33,6 +33,8 @@
 .global ap_param_gdt_limit
 .global ap_param_gdt_base
 .global ap_param_stacks
+.global ap_param_apic_ids
+.global ap_param_ncpus
 .global ap_param_rust_entry
 .global ap_param_gdt32_base
 
@@ -140,21 +142,49 @@ _ap_long_mode_start:
     mov gs, ax
     mov ss, ax
 
-    /* Read this AP's APIC ID (CPUID leaf 1 EBX[31:24]). AP_STACKS is
-     * indexed by APIC ID; `_ap_start_rust` maps it to the logical CPU
-     * id (equal only on a gap-free topology). */
-    mov eax, 1
+    /* This AP's APIC ID: the 32-bit x2APIC ID from CPUID leaf 0xB (EDX)
+     * where that leaf exists, else the 8-bit initial APIC ID from leaf 1
+     * EBX[31:24]. Leaf 1 alone would fold x2APIC IDs 0x100 and 0x000
+     * onto one CPU's stack. Linux reads it the same way for parallel
+     * bring-up (`STARTUP_APICID_CPUID_0B`, arch/x86/kernel/head_64.S). */
+    xor eax, eax
+    cpuid
+    cmp eax, 0xB
+    jb 2f
+    mov eax, 0xB
+    xor ecx, ecx
+    cpuid
+    test ebx, ebx                       /* EBX = 0: leaf 0xB not implemented */
+    jz 2f
+    mov edi, edx
+    jmp 3f
+2:  mov eax, 1
     cpuid
     shr ebx, 24
-    movzx rdi, bl                       /* rdi = apic_id */
-
-    /* rsp = AP_STACKS[apic_id]. RIP-relative load: the relative
-     * offset between the instruction and ap_param_stacks is preserved
-     * when the trampoline is copied to TRAMPOLINE_PHYS. */
+    mov edi, ebx
+3:
+    /* The logical id is this APIC ID's index in AP_APIC_IDS, as Linux
+     * searches `cpuid_to_apicid[]`. RIP-relative loads: the offset
+     * between an instruction and the parameter block is preserved when
+     * the trampoline is copied to TRAMPOLINE_PHYS. */
+    mov rsi, qword ptr [rip + ap_param_apic_ids]
+    mov r8d, dword ptr [rip + ap_param_ncpus]
+    xor ecx, ecx
+4:  cmp ecx, r8d
+    jae 1f                              /* not listed: halt */
+    cmp dword ptr [rsi + rcx * 4], edi
+    je 5f
+    inc ecx
+    jmp 4b
+5:
+    /* rsp = AP_STACKS[logical]; an AP given no stack halts. */
     mov rsi, qword ptr [rip + ap_param_stacks]
-    mov rsp, qword ptr [rsi + rdi * 8]
+    mov rsp, qword ptr [rsi + rcx * 8]
+    test rsp, rsp
+    jz 1f
 
-    /* Tail-call into Rust: rdi already holds apic_id. */
+    /* Tail-call into Rust with rdi = logical id. */
+    mov edi, ecx
     mov rax, qword ptr [rip + ap_param_rust_entry]
     jmp rax
 
@@ -171,6 +201,13 @@ ap_param_cr3:
 .balign 8
 ap_param_stacks:
     .quad 0                         /* absolute virt &AP_STACKS[0] */
+
+ap_param_apic_ids:
+    .quad 0                         /* absolute virt &AP_APIC_IDS[0] */
+
+ap_param_ncpus:
+    .long 0                         /* entries in AP_APIC_IDS */
+    .long 0
 
 ap_param_rust_entry:
     .quad 0                         /* absolute virt &_ap_start_rust */
