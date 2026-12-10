@@ -4,9 +4,11 @@
 // Related Linux source (v7.4-rc5): arch/x86/kernel/apic/msi.c
 //   (msi_set_affinity), arch/x86/kernel/apic/io_apic.c
 //   (ioapic_ir_ack_level), drivers/iommu/intel/dmar.c (dmar_fault),
-//   drivers/iommu/intel/irq_remapping.c (intel_ir_set_affinity).
+//   drivers/iommu/intel/irq_remapping.c (intel_ir_set_affinity),
+//   drivers/iommu/amd/iommu.c (amd_iommu_int_thread_evtlog).
 // Device models: QEMU `edu` (docs/specs/edu.rst), QEMU HPET
-//   (hw/timer/hpet.c; IA-PC HPET 1.0a).
+//   (hw/timer/hpet.c; IA-PC HPET 1.0a), QEMU amd-iommu
+//   (hw/i386/amd_iommu.c: amdvi_page_fault, amdvi_log_event).
 
 //! Live device interrupts through whatever interrupt remapping the boot
 //! brought up (run with `NARF_QEMU_IOMMU=intel|amd` for the remapped
@@ -19,7 +21,9 @@
 //!   after every EOI, which under AMD-Vi takes the IOAPIC EOI: the
 //!   redirection entry carries a remapping index, not the vector;
 //! - under VT-d, an `edu` MSI naming an entry that is not present raises
-//!   the fault-event interrupt.
+//!   the fault-event interrupt;
+//! - under AMD-Vi, an `edu` DMA through an empty page table is logged
+//!   through the event-log interrupt.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -39,6 +43,14 @@ const EDU: (u16, u16) = (0x1234, 0x11e8);
 const EDU_IRQ_STATUS: u64 = 0x24;
 const EDU_IRQ_RAISE: u64 = 0x60;
 const EDU_IRQ_ACK: u64 = 0x64;
+/// DMA source, destination, count and command (bit 0 starts and stays set
+/// while running; bit 1 clear: RAM to the device's buffer).
+const EDU_DMA_SRC: u64 = 0x80;
+const EDU_DMA_DST: u64 = 0x88;
+const EDU_DMA_CNT: u64 = 0x90;
+const EDU_DMA_CMD: u64 = 0x98;
+/// The device's DMA buffer, in its own address space.
+const EDU_DMA_BUF: u32 = 0x4_0000;
 const EDU_NAME: &str = "edu-test";
 const HPET_NAME: &str = "hpet-level-test";
 /// `Tn_INT_ENB_CNF` and `Tn_FSB_EN_CNF` (IA-PC HPET 1.0a §2.3.8): a
@@ -423,3 +435,95 @@ fn vtd_fault_event_interrupt_fires() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("io/irq_remap", vtd_fault_event_interrupt_fires);
+
+/// Under AMD-Vi, a logged event raises the event-log interrupt (Linux
+/// `amd_iommu_int_thread_evtlog`): `edu`, attached to a domain whose page
+/// table maps nothing, DMAs from it, and the unit's `IO_PAGE_FAULT` is
+/// drained by the `AMD-Vi` handler without anyone polling the log.
+fn amdvi_event_interrupt_fires() -> TestResult {
+    use narf_io::amd_vi::{self, EVENT_IRQ_NAME, EVENT_TYPE_IO_FAULT};
+    use narf_io::iommu::{Bdf, IommuHw, IommuMode};
+    /// A domain ID no translated domain uses.
+    const DOMAIN: u16 = 0xfffe;
+    /// An IOVA the empty table leaves unmapped, inside edu's 28-bit mask.
+    const IOVA: u32 = 0x10_0000;
+
+    let Some(hw) = amd_vi::active() else {
+        return TestResult::Skip("no AMD-Vi");
+    };
+    if narf_io::iommu::mode() == IommuMode::PerDomain {
+        return TestResult::Skip("per-domain translation owns the device entries");
+    }
+    let Some(irq) = hw.event_interrupt(0) else {
+        return TestResult::Fail("no event-log interrupt");
+    };
+    if !dispatch::installed_handler_names(irq.vector).contains(&EVENT_IRQ_NAME) {
+        return TestResult::Fail("no AMD-Vi handler on the event-log vector");
+    }
+    let edu = match Edu::find() {
+        Ok(e) => e,
+        Err(r) => return r,
+    };
+    let a = edu.dev.addr;
+    let bdf = Bdf(u16::from(a.bus) << 8 | u16::from(a.device) << 3 | u16::from(a.function));
+    if hw.unit_of(bdf.0).is_none() {
+        return TestResult::Skip("no unit covers edu");
+    }
+    let Ok(root) = narf_memory::alloc_pages_on(0, 0) else {
+        return TestResult::Fail("no page for the page table");
+    };
+    let root_phys = root.start_address().raw();
+    // SAFETY: a freshly allocated page, owned here.
+    unsafe {
+        core::ptr::write_bytes(
+            narf_memory::PhysAddr::new(root_phys).kernel_mut_ptr::<u8>(),
+            0,
+            4096,
+        )
+    };
+    if hw.attach(bdf, DOMAIN, root_phys, 3).is_err() {
+        narf_memory::free_pages(root, 0);
+        return TestResult::Fail("could not attach edu to the empty table");
+    }
+    let (faults, events) = (
+        hw.event_count(EVENT_TYPE_IO_FAULT),
+        dispatch::fire_count(irq.vector),
+    );
+    // SAFETY: edu's DMA registers; the buffer range is inside edu's.
+    unsafe {
+        edu.mmio.write32(EDU_DMA_SRC, IOVA);
+        edu.mmio.write32(EDU_DMA_DST, EDU_DMA_BUF);
+        edu.mmio.write32(EDU_DMA_CNT, 8);
+        edu.mmio.write32(EDU_DMA_CMD, 1);
+    }
+    let seen = wait_with_irqs(2 * DELIVERY_NS, || {
+        hw.event_count(EVENT_TYPE_IO_FAULT) > faults && dispatch::fire_count(irq.vector) > events
+    });
+    let dma_running = || {
+        // SAFETY: edu's DMA command register.
+        unsafe { edu.mmio.read32(EDU_DMA_CMD) }
+        &1 != 0
+    };
+    let idle = wait_with_irqs(DELIVERY_NS, || !dma_running());
+    let delivered = dispatch::fire_count(irq.vector) > events;
+    let restored = hw.detach(bdf, DOMAIN).is_ok() && hw.attach_identity(bdf).is_ok();
+    narf_memory::free_pages(root, 0);
+    hw.poll_events();
+    narf_io::irq_remap::note_provoked_faults(hw.event_count(EVENT_TYPE_IO_FAULT) - faults);
+    if !restored {
+        return TestResult::Fail("edu's device entry did not go back to pass-through");
+    }
+    if seen {
+        return TestResult::Pass;
+    }
+    TestResult::Fail(if !idle {
+        "edu's DMA never ran"
+    } else if hw.event_count(EVENT_TYPE_IO_FAULT) == faults {
+        "the DMA through an empty table logged no IO_PAGE_FAULT"
+    } else if !delivered {
+        "the event was logged, but no event-log interrupt arrived"
+    } else {
+        "the interrupt arrived, but its handler did not drain the event"
+    })
+}
+kernel_test_in!("io/irq_remap", amdvi_event_interrupt_fires);
