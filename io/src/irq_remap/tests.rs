@@ -552,3 +552,29 @@ fn live_high_apic_cpu_reachable() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("io/irq_remap", live_high_apic_cpu_reachable);
+
+/// Without remapping an IOAPIC route to an APIC ID above 255 fails
+/// instead of truncating the ID into the 8-bit destination field (which
+/// would deliver to another CPU). The refusal happens before the IOAPIC
+/// is touched, so any in-range GSI is safe to try.
+fn ioapic_wide_dest_needs_remapping() -> TestResult {
+    use narf_interrupts::x86_64::remap;
+    if remap::enabled() {
+        return TestResult::Skip("interrupt remapping is on");
+    }
+    let mut ioapics = [narf_acpi::IoApic::default(); narf_acpi::MAX_IOAPICS];
+    if narf_acpi::copy_ioapics(&mut ioapics) == 0 {
+        return TestResult::Skip("no IOAPIC");
+    }
+    let gsi = ioapics[0].gsi_base;
+    // SAFETY: the 8-bit destination check refuses before any register
+    // access; vector 0xef is never delivered (MASKED, and no write).
+    let routed = unsafe {
+        narf_acpi::ioapic::route_gsi_to_vector(gsi, 0xef, 0x100, narf_acpi::ioapic::MASKED)
+    };
+    if routed {
+        return TestResult::Fail("a destination above 255 was routed without remapping");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("io/irq_remap", ioapic_wide_dest_needs_remapping);

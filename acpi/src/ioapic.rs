@@ -161,8 +161,9 @@ pub const RTE_HIGH_REMAPPABLE: u32 = 1 << 16;
 /// Program redirection-table entry for `gsi` to deliver `vector`
 /// to APIC id `dest_apic` with the given polarity + trigger mode
 /// + mask state. Returns `false` if the GSI doesn't fall within
-///   this IOAPIC's range, or remapping is on and no entry could be set
-///   up for it.
+///   this IOAPIC's range, remapping is on and no entry could be set
+///   up for it, or remapping is off and `dest_apic` does not fit the
+///   entry's 8-bit destination field.
 ///
 /// With interrupt remapping the entry is written in the form the
 /// [`RteRemap`] hook returns, which keeps `vector` in bits 7:0 so the
@@ -179,7 +180,7 @@ pub unsafe fn program_entry(
     h: &IoApicHandle,
     gsi: u32,
     vector: u8,
-    dest_apic: u8,
+    dest_apic: u32,
     flags: u32,
 ) -> bool {
     if gsi < h.gsi_base || gsi > h.gsi_end {
@@ -195,15 +196,18 @@ pub unsafe fn program_entry(
             let Some(id) = ioapic_id_of(h.base_phys) else {
                 return false;
             };
-            match remap(id, entry_index, vector, dest_apic as u32, flags) {
+            match remap(id, entry_index, vector, dest_apic, flags) {
                 Some(words) => words,
                 None => return false,
             }
         }
+        // A compatibility-format entry names an 8-bit APIC ID (82093AA
+        // §3.2.4); wider IDs are reachable only through remapping.
+        None if dest_apic > 0xFF => return false,
         None => {
             let low = (vector as u32) | DELIVERY_FIXED | DEST_MODE_PHYS | (flags & 0x0001_F000);
             // Mask bit also lives in the low dword (bit 16).
-            (low | (flags & MASKED), (dest_apic as u32) << 24)
+            (low | (flags & MASKED), dest_apic << 24)
         }
     };
 
@@ -465,7 +469,7 @@ pub unsafe fn read_id(h: &IoApicHandle) -> u8 {
 /// that the corresponding handler is installed before this routes
 /// the line — otherwise the next IRQ delivery hits an unconfigured
 /// dispatch slot.
-pub unsafe fn route_gsi_to_vector(gsi: u32, vector: u8, dest_apic: u8, flags: u32) -> bool {
+pub unsafe fn route_gsi_to_vector(gsi: u32, vector: u8, dest_apic: u32, flags: u32) -> bool {
     let mut ioapics = [crate::IoApic::default(); crate::MAX_IOAPICS];
     let n = crate::copy_ioapics(&mut ioapics);
     for io in &ioapics[..n] {

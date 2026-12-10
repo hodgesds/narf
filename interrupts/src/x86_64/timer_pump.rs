@@ -308,10 +308,6 @@ pub fn init() -> Result<(), TimerPumpInitError> {
     // An HPET no remapping unit covers takes the IOAPIC path instead.
     let fsb = narf_time::hpet::comparator_supports_fsb(0)
         && super::remap::covers(super::remap::IrSource::Hpet(0));
-    // The IOAPIC API names 8-bit destinations.
-    if !fsb && dest_apic > 0xFF {
-        return Err(bail(TimerPumpInitError::NoLocalApic));
-    }
     let route_cap = narf_time::hpet::timer_route_cap(0);
     let gsi = if fsb {
         0 // unused: MSI must not claim or alter an IOAPIC route
@@ -364,7 +360,7 @@ pub fn init() -> Result<(), TimerPumpInitError> {
             ioapic::route_gsi_to_vector(
                 gsi as u32,
                 vector,
-                dest_apic as u8,
+                dest_apic,
                 ioapic::POLARITY_HIGH | ioapic::TRIGGER_LEVEL,
             )
         };

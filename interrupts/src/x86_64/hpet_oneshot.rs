@@ -225,13 +225,11 @@ pub unsafe fn arm_oneshot(deadline_ticks: u64, handler: fn()) -> Result<(), Hpet
     };
     crate::install_handler(vector, slot0_irq);
 
-    // Pick the destination CPU. Use the BSP — logical CPU 0. Local
-    // APIC IDs > 255 require either x2APIC IOAPIC redirection or
-    // an interrupt remapping unit; both are out of scope for this
-    // pass. Reject CPUs we can't address through the legacy
-    // 8-bit dest field.
+    // Pick the destination CPU. Use the BSP — logical CPU 0. A local
+    // APIC ID above 255 is reachable only through interrupt remapping
+    // (`msi_max_apic_id` widens once it is on).
     let dest_apic = match narf_acpi::apic_id_of_cpu(0) {
-        Some(id) if id <= 0xFF => id as u8,
+        Some(id) if id <= crate::msi_max_apic_id() => id,
         Some(_) => {
             SLOT0.armed.store(false, Ordering::Release);
             let _ = crate::vector::free(vector);

@@ -237,7 +237,7 @@ impl Route {
                     narf_acpi::ioapic::route_gsi_to_vector(
                         gsi,
                         v,
-                        target as u8,
+                        target,
                         narf_acpi::ioapic::POLARITY_LOW | narf_acpi::ioapic::TRIGGER_LEVEL,
                     )
                 } {

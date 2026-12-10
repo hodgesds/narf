@@ -214,7 +214,7 @@ impl SharedLine {
                 TRIGGER_EDGE
             };
             // SAFETY: caller-asserted live interrupt controller.
-            let target = unsafe { crate::current_cpu_target_id() } as u8;
+            let target = unsafe { crate::current_cpu_target_id() };
             // SAFETY: a fresh vector; the route stays masked until an
             // action exists.
             if !unsafe { route_gsi_to_vector(gsi, vector, target, flags | MASKED) } {

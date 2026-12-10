@@ -16,8 +16,10 @@ low dword. It returns `None` outside the enumerated IOAPIC ranges. Callers must
 check delivery/destination mode, polarity, trigger and mask before sharing it.
 It does not allocate a vector or grant ownership of an existing route.
 
-`route_gsi_to_vector` programs a route. `program_entry` and `mask` operate on
-an explicitly probed `IoApicHandle`.
+`route_gsi_to_vector(gsi, vector, dest_apic: u32, flags)` programs a route.
+`program_entry` and `mask` operate on an explicitly probed `IoApicHandle`.
+Without remapping a destination above 255 fails the route: a
+compatibility-format entry has an 8-bit destination field.
 
 Interrupt remapping hooks in here (Linux's IR domain under the IOAPIC
 domain):
