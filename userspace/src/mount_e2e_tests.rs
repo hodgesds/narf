@@ -175,7 +175,12 @@ fn pivot_args(new_root: &[u8], put_old: &[u8]) -> SyscallArgs {
     }
 }
 
-// ── Smoke 1: mount tmpfs at /tmp ───────────────────────────────────
+// ── Smoke 1: mount tmpfs ───────────────────────────────────────────
+//
+// On a mountpoint of its own, not /tmp: the boot mounts /tmp, and clearing
+// it "in case a prior test left it mounted" took the boot's mount away for
+// every later test in the image (a getdents test then found /tmp a plain
+// directory whose `..` is `/`).
 fn smoke_mount_tmpfs() -> TestResult {
     // Kernel-test fixture: this smoke calls the syscall entry point directly and
     // passes it kernel `.rodata` / stack / heap pointers as stand-in user
@@ -186,18 +191,15 @@ fn smoke_mount_tmpfs() -> TestResult {
     set_task(0x71_01);
     crate::handlers::__test_root_dir_reset();
 
-    // Make sure /tmp isn't already mounted from a prior test.
-    let _ = narf_filesystem::registry().unmount(
-        &narf_capabilities::Cap::<narf_filesystem::MountPoint, narf_capabilities::Write>::bootstrap(
-        ),
-        "/tmp",
-    );
+    const TARGET: &str = "/tmpfs-mount-smoke";
+    // A failed run of this test may have left its own mount behind.
+    let _ = unmount_for_test(TARGET);
 
     // Call sys_mount via the syscall dispatcher to exercise the
     // wire-up. Use the lower-level path: we know SyscallTable is set
     // up; if it isn't, fall through to direct handler invocation.
     let source = b"tmpfs\0";
-    let target = b"/tmp\0";
+    let target = b"/tmpfs-mount-smoke\0";
     let fstype = b"tmpfs\0";
     let mut ctx = StubCtx {
         args: mount_args(source, target, fstype, 0),
@@ -206,19 +208,19 @@ fn smoke_mount_tmpfs() -> TestResult {
     crate::handlers::sys_mount_for_test(&mut ctx);
     match ctx.ret {
         Some(r) if r.status == SyscallReturn::OK && r.value == 0 => {}
-        _ => return TestResult::Fail("sys_mount tmpfs /tmp returned error"),
+        _ => return TestResult::Fail("sys_mount tmpfs returned error"),
     }
 
     // Verify mount is registered.
     let covered = narf_filesystem::registry()
-        .resolve_absolute("/tmp", |fs, _rel| alloc::string::String::from(fs.name()));
+        .resolve_absolute(TARGET, |fs, _rel| alloc::string::String::from(fs.name()));
     if covered.as_deref() != Some("tmpfs") {
-        let _ = unmount_for_test("/tmp");
-        return TestResult::Fail("resolve_absolute(/tmp) did not see tmpfs");
+        let _ = unmount_for_test(TARGET);
+        return TestResult::Fail("resolve_absolute did not see the tmpfs mount");
     }
 
     // Cleanup.
-    let _ = unmount_for_test("/tmp");
+    let _ = unmount_for_test(TARGET);
     TestResult::Pass
 }
 kernel_test_in!("userspace/mount", smoke_mount_tmpfs);
@@ -390,7 +392,10 @@ fn smoke_mount_ramfs_has_linux_identity() -> TestResult {
 }
 kernel_test_in!("userspace/mount", smoke_mount_ramfs_has_linux_identity);
 
-// ── Smoke 2: umount2 /tmp ─────────────────────────────────────────
+// ── Smoke 2: umount2 ──────────────────────────────────────────────
+//
+// On a mountpoint of its own, not /tmp (see smoke 1): unmounting /tmp took
+// the boot's mount away for the rest of the image.
 fn smoke_umount_tmpfs() -> TestResult {
     // Kernel-test fixture: this smoke calls the syscall entry point directly and
     // passes it kernel `.rodata` / stack / heap pointers as stand-in user
@@ -401,10 +406,12 @@ fn smoke_umount_tmpfs() -> TestResult {
     set_task(0x71_02);
     crate::handlers::__test_root_dir_reset();
 
-    let _ = unmount_for_test("/tmp");
+    const TARGET: &str = "/tmpfs-umount-smoke";
+    // A failed run of this test may have left its own mount behind.
+    let _ = unmount_for_test(TARGET);
 
     // Mount.
-    let target = b"/tmp\0";
+    let target = b"/tmpfs-umount-smoke\0";
     let mut ctx = StubCtx {
         args: mount_args(b"tmpfs\0", target, b"tmpfs\0", 0),
         ret: None,
@@ -426,18 +433,14 @@ fn smoke_umount_tmpfs() -> TestResult {
         _ => return TestResult::Fail("sys_umount2 failed"),
     }
 
-    // Verify the mount is gone.
-    let covered = narf_filesystem::registry().resolve_absolute("/tmp", |fs, _r| fs.name().len());
-    // After umount, either no coverage at all (None) or coverage by
-    // the "/" root mount (which doesn't have name "tmpfs"). Both are
-    // acceptable signals that /tmp is no longer the tmpfs.
+    // Verify the mount is gone: the path is covered by no mount of its own
+    // (`with_mount` matches a mount at exactly this path).
     let still_tmpfs = narf_filesystem::registry()
-        .with_mount("/tmp", |fs| fs.name() == "tmpfs")
+        .with_mount(TARGET, |fs| fs.name() == "tmpfs")
         .unwrap_or(false);
     if still_tmpfs {
-        return TestResult::Fail("tmpfs at /tmp survived umount");
+        return TestResult::Fail("the tmpfs mount survived umount2");
     }
-    let _ = covered;
     TestResult::Pass
 }
 kernel_test_in!("userspace/mount", smoke_umount_tmpfs);
