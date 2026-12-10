@@ -919,18 +919,43 @@ fn run_pinned_walk(
     })
 }
 
-/// Walk a host-absolute path from the global root pin: the entry point
-/// for paths that are already in host coordinates (fd paths, the
-/// symlink expander's input, a magic-link jump target).
+/// Walk a host-absolute path: the entry point for paths that are already
+/// in host coordinates (fd paths, the symlink expander's input, a
+/// magic-link jump target).
+///
+/// The walk is BOUNDED by the task's root pin, which is Linux's
+/// `nd->root`: an absolute symlink target restarts there (`nd_jump_root`)
+/// and `..` stops there (`follow_dotdot`). Bounding it at the global root
+/// let a link a chrooted task follows — `/link -> /etc/shadow`, or
+/// `../file` at the process root — resolve against the host root,
+/// outside the chroot.
+///
+/// A path under the task's root STARTS at that root, spelled as the task
+/// sees it: Linux walks an absolute name from `nd->root` (`path_init`),
+/// never down from the global root through the chroot's own mountpoint.
+/// Only a path outside the root — a descriptor opened before the chroot —
+/// starts at the global root.
 fn resolve_host_pinned(
     task: u64,
     host_path: &str,
     follow_final: bool,
     scope: narf_filesystem::PinnedScope,
 ) -> Option<PinnedResolved> {
-    let root = initial_fs_path(task)?;
+    let root = root_pin(task);
+    if let Some(root) = &root {
+        // The root pin and the root string are written together
+        // (`set_fs_root`), so the string strip names a path under the pin.
+        if root_dir_prefix(task).is_some() {
+            if let Some(visible) = visible_path_of(task, host_path) {
+                let rel = visible.trim_start_matches('/');
+                return run_pinned_walk(root.clone(), root.clone(), rel, follow_final, scope);
+            }
+        }
+    }
+    let start = initial_fs_path(task)?;
+    let bound = root.unwrap_or_else(|| start.clone());
     let rel = host_path.trim_start_matches('/');
-    run_pinned_walk(root.clone(), root, rel, follow_final, scope)
+    run_pinned_walk(start, bound, rel, follow_final, scope)
 }
 
 /// The jump half of a proc-fd magic link the pinned walk stopped at:

@@ -169,6 +169,33 @@ kernel_test_in!(
     smoke_setattr_symlink_dotdot_at_process_root
 );
 
+// An absolute link target restarts at the PROCESS root (`nd_jump_root`
+// jumps to `nd->root`), not the host root. The final link is followed
+// downstream of the path funnel by `resolve_vfs_symlink_path`, whose walk
+// is spelled in host coordinates; bounded at the global root, it sent
+// `/abslink -> /file` inside the chroot to the host's `/file`.
+fn smoke_setattr_absolute_symlink_at_process_root() -> TestResult {
+    let result = with_memfs("/jail", "jail", &[("file", b"")], || {
+        if call(Syscall::Chroot.raw(), a0(c"/jail".as_ptr() as u64)) != Some(0) {
+            return Err("chroot failed");
+        }
+        let link = c"/abslink".as_ptr() as u64;
+        if call_symlink(c"/file".as_ptr() as u64, link) != Some(0) {
+            return Err("creating an absolute link in the process root failed");
+        }
+        if call_chmod(link, 0o640) != Some(0) || file_perms("/jail/file") != Some(0o640) {
+            return Err("an absolute symlink target must restart at the process root");
+        }
+        Ok(())
+    });
+    crate::handlers::__test_root_dir_reset();
+    result
+}
+kernel_test_in!(
+    "syscall_abi/setattr",
+    smoke_setattr_absolute_symlink_at_process_root
+);
+
 fn smoke_abi_pathx_chmod_neg() -> TestResult {
     with_memfs("/p2", "p2", &[("f", b"hi")], || {
         let path = b"/p2/nope\0";
