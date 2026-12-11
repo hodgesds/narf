@@ -1098,6 +1098,7 @@ fn dump_to_file(
         None => return,
     };
     let regions = as_ref.regions_snapshot();
+    let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let path = resolve_from_pin(task, name);
 
@@ -1132,7 +1133,7 @@ fn dump_to_file(
     };
 
     let sink = DumpSink::File(file);
-    match emit_dump(task, signum, state, pid, &regions, &sink, limit) {
+    match emit_dump(task, signum, state, pid, &regions, filters, &sink, limit) {
         Ok(()) => {}
         Err(failure) => {
             if failure.metadata {
@@ -1190,6 +1191,7 @@ fn dump_to_pipe(
         None => return,
     };
     let regions = as_ref.regions_snapshot();
+    let filters = crate::proc_task::proc_coredump_filter_of(pid);
 
     let (rd, wr) = crate::pipe::pipe_pair();
     // `%F`: the crashing tgid's pidfd at fd 3 (`COREDUMP_PIDFD_NUMBER`).
@@ -1211,7 +1213,7 @@ fn dump_to_pipe(
         }
     }
     let sink = DumpSink::Pipe(wr.clone());
-    let emit = emit_dump(task, signum, state, pid, &regions, &sink, u64::MAX);
+    let emit = emit_dump(task, signum, state, pid, &regions, filters, &sink, u64::MAX);
     // Drop the sink's write end so the helper sees EOF on the last write
     // end's drop below.
     drop(sink);
@@ -1242,12 +1244,15 @@ fn dump_to_pipe(
 /// Build the ELF header + notes + segments for the crashing task and stream
 /// them to `sink`, shared by the file and pipe arms. The file path clips to
 /// `limit` (`__dump_emit` truncation); the pipe path passes `u64::MAX`.
+/// `filters` is the task's `/proc/<pid>/coredump_filter`, which Linux
+/// applies to pipe dumps as well as file dumps.
 fn emit_dump(
     task: u64,
     signum: u32,
     state: &UserState,
     pid: u64,
     regions: &[narf_memory::address_space::Region],
+    filters: u32,
     sink: &DumpSink,
     limit: u64,
 ) -> Result<(), EmitFailure> {
@@ -1403,17 +1408,18 @@ fn emit_dump(
             flags |= 1;
         }
 
+        let filesz = dump_len(r, filters);
         phdrs.push(Elf64_Phdr {
             p_type: 1, // PT_LOAD
             p_flags: flags,
             p_offset: current_offset,
             p_vaddr: r.base.as_u64(),
             p_paddr: 0,
-            p_filesz: dump_len(r),
+            p_filesz: filesz,
             p_memsz: r.len,
             p_align: 4096,
         });
-        current_offset = align_up(current_offset + dump_len(r));
+        current_offset = align_up(current_offset + filesz);
     }
 
     if let Err(error) = write_metadata(task, sink, limit, &ehdr, &phdrs, &note_buf) {
