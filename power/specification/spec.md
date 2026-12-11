@@ -2913,6 +2913,13 @@ pub fn poll_count() -> u64;
 pub fn start_watcher();                 // Stage::Late initcall
 ```
 
+On SBS machines with discovered packs, an AC notification (including
+unknown direction) schedules a poll of every pack one second after the
+most recent notification. Repeated notifications share one pending task.
+The callback does no SMBus I/O. The delayed poll uses the ordinary
+status and low-capacity change notifications; it does not add a permanent
+one-second timer or replace the monitor's five-second fallback.
+
 The `power-monitor` initcall only spawns the watcher task; every
 poll runs from task context via `service::snapshot()`, so no AML
 method is ever evaluated on the boot path and a slow or hung EC
