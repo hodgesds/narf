@@ -26,29 +26,29 @@ const FUTEX_CLOCK_REALTIME: u64 = 256;
 const WAITERS: u32 = 0x8000_0000;
 const DIED: u32 = 0x4000_0000;
 
-fn check(ok: bool, msg: &'static str) -> Result<(), &'static str> {
+pub(crate) fn check(ok: bool, msg: &'static str) -> Result<(), &'static str> {
     ok.then_some(()).ok_or(msg)
 }
 
 /// A thread, with a gettid() that is not its TaskId.
-struct Thread {
+pub(crate) struct Thread {
     task: Arc<crate::task::Task>,
-    tid: u32,
+    pub(crate) tid: u32,
 }
 
 impl Thread {
-    fn new(tid: u32) -> Self {
+    pub(crate) fn new(tid: u32) -> Self {
         let id = narf_scheduler::alloc_user_task_id().raw();
         let task = crate::task::Task::new_registered(id, FAKE_TASK);
         crate::handlers::__test_register_thread(u64::from(tid), id, FAKE_TASK);
         Self { task, tid }
     }
 
-    fn id(&self) -> u64 {
+    pub(crate) fn id(&self) -> u64 {
         self.task.tid
     }
 
-    fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+    pub(crate) fn run<R>(&self, f: impl FnOnce() -> R) -> R {
         set_task(self.id());
         let result = f();
         set_task(FAKE_TASK);
@@ -56,13 +56,13 @@ impl Thread {
     }
 
     /// `sched_setscheduler(SCHED_FIFO)`, SCHED_OTHER for 0.
-    fn set_priority(&self, priority: i32) {
+    pub(crate) fn set_priority(&self, priority: i32) {
         crate::handlers::__test_set_sched_param(self.id(), priority);
         futex_pi::priority_changed(self.id());
     }
 
     /// What the scheduler was told to run it at.
-    fn scheduled_at(&self) -> Option<u8> {
+    pub(crate) fn scheduled_at(&self) -> Option<u8> {
         let id = narf_scheduler::TaskId(self.id());
         narf_scheduler::user_scheduling(id).map(|config| config.rt_priority)
     }
@@ -80,26 +80,26 @@ impl Drop for Thread {
 }
 
 /// A PI futex.
-struct Lock(AtomicU32);
+pub(crate) struct Lock(AtomicU32);
 
 impl Lock {
-    fn new(word: u32) -> Self {
+    pub(crate) fn new(word: u32) -> Self {
         Self(AtomicU32::new(word))
     }
 
-    fn at(&self) -> u64 {
+    pub(crate) fn at(&self) -> u64 {
         &self.0 as *const AtomicU32 as u64
     }
 
-    fn word(&self) -> u32 {
+    pub(crate) fn word(&self) -> u32 {
         self.0.load(Ordering::SeqCst)
     }
 
-    fn set(&self, word: u32) {
+    pub(crate) fn set(&self, word: u32) {
         self.0.store(word, Ordering::SeqCst);
     }
 
-    fn op(&self, op: u64) -> Option<i64> {
+    pub(crate) fn op(&self, op: u64) -> Option<i64> {
         self.op_until(op, 0)
     }
 
@@ -113,24 +113,27 @@ impl Lock {
         call(Syscall::Futex.raw(), args)
     }
 
-    fn key(&self) -> Result<crate::handlers::FutexKey, &'static str> {
+    pub(crate) fn key(&self) -> Result<crate::handlers::FutexKey, &'static str> {
         get_futex_key(true, self.at()).map_err(|_| "no futex key")
     }
 
     /// The first half of FUTEX_LOCK_PI.
-    fn lock(&self, thread: &Thread) -> Result<Result<Option<Waiting>, i64>, &'static str> {
+    pub(crate) fn lock(
+        &self,
+        thread: &Thread,
+    ) -> Result<Result<Option<Waiting>, i64>, &'static str> {
         let key = self.key()?;
         Ok(thread.run(|| futex_pi::lock(self.at(), key, false)))
     }
 
     /// [`Self::lock`] for a thread that has to wait.
-    fn wait(&self, thread: &Thread) -> Result<Waiting, &'static str> {
+    pub(crate) fn wait(&self, thread: &Thread) -> Result<Waiting, &'static str> {
         let waiting = self.lock(thread)?.ok().flatten();
         waiting.ok_or("a locker did not have to wait")
     }
 }
 
-fn finish(thread: &Thread, waiting: Waiting) -> Result<bool, i64> {
+pub(crate) fn finish(thread: &Thread, waiting: Waiting) -> Result<bool, i64> {
     thread.run(|| waiting.finish())
 }
 
