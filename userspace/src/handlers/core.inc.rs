@@ -9994,7 +9994,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     // migrate_page_to_node's already-local fast path intentionally does not
     // rewrite a leaf. Always remap, also providing rollback after ENOMEM.
     // SAFETY: the hint record proves this active AS retains the page backing.
-    unsafe { as_ref.remap_page(page) }.is_ok()
+    unsafe { as_ref.remap_page(page, narf_memory::PageAccess::Read) }.is_ok()
 }
 
 /// Allocation-free periodic sampler called on timer return to user mode.

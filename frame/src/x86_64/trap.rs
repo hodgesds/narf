@@ -2345,6 +2345,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
             }
             if let Some(as_arc) = narf_userspace::active_user_as() {
                 let v = narf_memory::VirtAddr::new(cr2);
+                let access = narf_memory::PageAccess::from_write((ec & PF_W) != 0);
                 // A guarded kernel uaccess owns a per-CPU recovery slot (and
                 // has SMAP's AC window open). It may heal by allocating now,
                 // but does not park for reclaim: reserve pressure falls
@@ -2360,9 +2361,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
                 let r = if suspended.is_some() {
-                    crate::bare::reclaim_wait::demand_page_no_wait(&as_arc, v)
+                    crate::bare::reclaim_wait::demand_page_no_wait(&as_arc, v, access)
                 } else {
-                    crate::bare::reclaim_wait::demand_page(&as_arc, v)
+                    crate::bare::reclaim_wait::demand_page(&as_arc, v, access)
                 };
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
@@ -2421,6 +2422,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                     if unsafe {
                         as_arc.try_grow_stack_with_limits(
                             v,
+                            access,
                             narf_userspace::handlers::current_stack_growth_limits,
                         )
                     }
@@ -2436,7 +2438,9 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 }
             }
         }
-        // COW write-fault recovery: P+W on a present-RO user page.
+        // Write-fault recovery: P+W on a present-RO user page, which is
+        // shared by fork, or clean where somebody has to hear of the first
+        // store (a shared file page, soft-dirty tracking).
         // The U/S bit distinguishes user-mode vs supervisor-mode
         // writes — both need recovery. User-mode writes happen when
         // the user task itself stores into a CoW-shared page;
@@ -2447,29 +2451,29 @@ fn dispatch_trap(frame: &mut TrapFrame) {
         // accidentally COW-resolve a fault on its own pages.
         const USER_CANONICAL_END: u64 = 0x0000_8000_0000_0000;
         let cr2_is_user = cr2 < USER_CANONICAL_END;
-        if (ec & (PF_P | PF_W)) == (PF_P | PF_W) && cr2_is_user {
+        // Linux `access_error` and `do_user_addr_fault`: no change to the leaf
+        // helps a store that a protection key or SMAP refused, or one through
+        // a malformed entry, and running it again would fault for ever.
+        const PF_RSVD: u64 = 1 << 3;
+        const PF_PK: u64 = 1 << 5;
+        const EFLAGS_AC: u64 = 1 << 18;
+        let smap_refused = (ec & PF_U) == 0
+            && frame.rflags & EFLAGS_AC == 0
+            && narf_arch::x86_64::smap::is_enabled();
+        if (ec & (PF_P | PF_W | PF_RSVD | PF_PK)) == (PF_P | PF_W) && cr2_is_user && !smap_refused {
             if let Some(as_arc) = narf_userspace::active_user_as() {
                 let v = narf_memory::VirtAddr::new(cr2);
                 // SAFETY: low-4-GiB identity map is live, frame
                 // allocator + COW refcount table are
                 // initialised at boot. AS is the active user AS by
                 // construction (cr2 in user half + active_user_as).
-                // SAFETY: Valid memory or trusted environment
-                let split_ok = unsafe { as_arc.cow_split_on_write(v) }.is_ok();
-                if split_ok {
-                    // SAFETY: same identity-map argument; the
-                    // region was just touched by cow_split_on_write
-                    // so it definitely exists.
-                    // SAFETY: Valid memory or trusted environment
-                    let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
-                    if remap_ok {
-                        // A COW split heals without I/O: a minor fault.
-                        narf_lib::perf::note_sw_event(
-                            narf_userspace::handlers::current_task_id(),
-                            narf_lib::perf::SW_PAGE_FAULTS_MIN,
-                        );
-                        return;
-                    }
+                if unsafe { as_arc.resolve_write_fault(v) } {
+                    // A COW split heals without I/O: a minor fault.
+                    narf_lib::perf::note_sw_event(
+                        narf_userspace::handlers::current_task_id(),
+                        narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                    );
+                    return;
                 }
             }
         }

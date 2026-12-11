@@ -33,8 +33,10 @@ mod x86_64 {
     use crate::mmu_notifier::{
         MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
     };
-    use crate::x86_64::paging::{flags_at, translate, PtFlags};
-    use crate::{PhysAddr, VirtAddr};
+    #[cfg(feature = "kernel-test")]
+    use crate::x86_64::paging::flags_at;
+    use crate::x86_64::paging::translate;
+    use crate::{PageView, PhysAddr, VirtAddr};
 
     const PAGE: u64 = 0x1000;
 
@@ -99,8 +101,9 @@ mod x86_64 {
     }
 
     fn lazyfree(space: &AddressSpace, at: VirtAddr) -> bool {
-        // SAFETY: the test's live inactive root.
-        unsafe { flags_at(space.root, at) }.is_some_and(|flags| flags.contains(PtFlags::LAZYFREE))
+        let mut view = [PageView::default()];
+        space.page_views(at, &mut view);
+        view[0].is(PageView::LAZY_FREE)
     }
 
     /// Counts invalidations; allocation-free, as callbacks must be.
@@ -134,9 +137,11 @@ mod x86_64 {
             Ok(fixture) => fixture,
             Err(result) => return result,
         };
-        let Some(pin) = space.pin_user_page(va(BASE, 1)) else {
+        let Some(pin) = space.pin_user_page(va(BASE, 1), crate::PageAccess::Write) else {
             return TestResult::Fail("ordinary RAM pin refused");
         };
+        // Cold pages, so that only the pin is in the way.
+        space.clear_refs(crate::ClearRefs::All);
         let mut candidates = Vec::new();
         space.collect_anon_reclaim_candidates(&mut candidates, 16);
         if candidates.iter().any(|run| {
@@ -201,13 +206,13 @@ mod x86_64 {
     fn pin_after_swap_commit() {
         let target = RACE_TARGET.lock().clone();
         if let Some((space, at)) = target {
-            let pin = space.pin_user_page(VirtAddr::new(at));
+            let pin = space.pin_user_page(VirtAddr::new(at), crate::PageAccess::Write);
             *RACE_PIN.lock() = pin;
         }
     }
 
     /// A pin that lands after the swap batch committed its swap entries but
-    /// before it published them refuses that page: its exact leaf comes back,
+    /// before it published them refuses that page: its leaf comes back, dirty,
     /// its slot is released, no invalidation fires for it, and the device's
     /// writes stay visible. The other page of the batch is swapped.
     #[cfg(feature = "kernel-test")]
@@ -227,7 +232,8 @@ mod x86_64 {
                 Err(_) => return TestResult::Fail("interval insert"),
             };
         // SAFETY: the test's live root.
-        let leaf_before = unsafe { flags_at(space.root, va(BASE, 1)) };
+        let leaf_before = unsafe { flags_at(space.root, va(BASE, 1)) }
+            .map(|flags| flags | crate::paging::PtFlags::DIRTY);
         *RACE_TARGET.lock() = Some((space.clone(), va(BASE, 1).as_u64()));
         crate::swap::__test_after_swap_commit(Some(pin_after_swap_commit));
         // SAFETY: the test's live root and private resident run.
@@ -279,17 +285,17 @@ mod x86_64 {
 
     /// Lazy-free never discards a page a device may have written through a
     /// pin. A: pinned before MADV_FREE, which does not mark it. B: marked,
-    /// then pinned, which drops the mark. D: pinned and carrying a mark set
-    /// behind MADV_FREE's back, which the discard pass refuses and clears.
-    /// C: the unpinned control, discarded. After the pins are released no
-    /// mark survives, so a later pass keeps the device's bytes.
+    /// then pinned for writing, which makes it a written page. D: marked,
+    /// then pinned for reading: it stays given up, but the discard pass lets
+    /// it be while somebody reads it, and takes it afterwards. C: the
+    /// unpinned control, discarded.
     fn smoke_dma_pin_lazyfree_never_discards_pinned_page() -> TestResult {
         const BASE: u64 = 0x0000_0080_2f40_0000;
         let (space, frames) = match filled_space(BASE, &[0x51, 0x52, 0x53, 0x54]) {
             Ok(fixture) => fixture,
             Err(result) => return result,
         };
-        let Some(pin_a) = space.pin_user_page(va(BASE, 0)) else {
+        let Some(pin_a) = space.pin_user_page(va(BASE, 0), crate::PageAccess::Write) else {
             return TestResult::Fail("pin A refused");
         };
         if space.madvise_free(VirtAddr::new(BASE), 4 * PAGE).is_err() {
@@ -302,27 +308,20 @@ mod x86_64 {
         {
             return TestResult::Fail("MADV_FREE marked a pinned page or skipped an unpinned one");
         }
-        let Some(pin_b) = space.pin_user_page(va(BASE, 1)) else {
+        let Some(pin_b) = space.pin_user_page(va(BASE, 1), crate::PageAccess::Write) else {
             return TestResult::Fail("pin B refused");
         };
         if lazyfree(&space, va(BASE, 1)) {
-            return TestResult::Fail("pinning did not drop the MADV_FREE mark");
+            return TestResult::Fail("a page pinned for writing is still given up");
         }
-        let Some(pin_d) = space.pin_user_page(va(BASE, 3)) else {
+        let Some(pin_d) = space.pin_user_page(va(BASE, 3), crate::PageAccess::Read) else {
             return TestResult::Fail("pin D refused");
         };
-        // SAFETY: the test's live root; the page lies in its bookkept region.
-        let remarked = unsafe {
-            crate::x86_64::paging::lazyfree_mark_4kb_local_range(space.root, va(BASE, 3), 1, |_| {
-                true
-            })
-        };
-        if remarked != Ok(1) || !lazyfree(&space, va(BASE, 3)) {
-            return TestResult::Fail("fixture re-mark of the pinned page");
+        if !lazyfree(&space, va(BASE, 3)) {
+            return TestResult::Fail("a pin for reading wrote to the page");
         }
         device_write(&pin_a, 0xa1);
         device_write(&pin_b, 0xb2);
-        device_write(&pin_d, 0xd4);
         if space.discard_lazyfree_pages(16) != 1 {
             return TestResult::Fail("discard did not take exactly the unpinned page");
         }
@@ -335,17 +334,14 @@ mod x86_64 {
         {
             return TestResult::Fail("a pinned page lost its backing");
         }
-        if lazyfree(&space, va(BASE, 3)) {
-            return TestResult::Fail("the refused pinned page kept its mark");
+        if !shows(&space, va(BASE, 3), 0x54) {
+            return TestResult::Fail("the page pinned for reading changed");
         }
         drop((pin_a, pin_b, pin_d));
-        if space.discard_lazyfree_pages(16) != 0 {
-            return TestResult::Fail("a once-pinned page was discarded after its release");
+        if space.discard_lazyfree_pages(16) != 1 || backing(&space, BASE)[3].raw() != 0 {
+            return TestResult::Fail("the second pass did not take exactly the read page");
         }
-        if !shows(&space, va(BASE, 0), 0xa1)
-            || !shows(&space, va(BASE, 1), 0xb2)
-            || !shows(&space, va(BASE, 3), 0xd4)
-        {
+        if !shows(&space, va(BASE, 0), 0xa1) || !shows(&space, va(BASE, 1), 0xb2) {
             return TestResult::Fail("the device's writes were lost");
         }
         // SAFETY: the test's live root; a demand-zero refault of the hole.

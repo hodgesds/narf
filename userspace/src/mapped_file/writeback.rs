@@ -2749,6 +2749,7 @@ pub(crate) fn register_shrinker() {
     narf_memory::install_shared_page_write_hooks(
         super::shared_page_write_enabled,
         super::shared_page_write_fault,
+        super::shared_page_dirty,
     );
     narf_filesystem::page_cache::install_mkclean_hook(super::mkclean_page);
     narf_filesystem::procfs::set_page_cache_stats_hook(super::page_cache_stats);

@@ -40,7 +40,10 @@ fn region() -> Region {
 }
 
 fn claim(space: &AddressSpace, page: u64) -> u64 {
-    match space.claim_demand_page(page, |_, _| Ok(())).unwrap() {
+    match space
+        .claim_demand_page(page, |_, _, marks| Ok(marks))
+        .unwrap()
+    {
         DemandPageClaim::Owner { ticket, .. } => ticket,
         _ => panic!("test page already claimed"),
     }
@@ -159,11 +162,11 @@ fn smoke_demand_wait_publish_and_install_failure_wake() -> TestResult {
         // Synthetic backing: removed before AS destruction, never freed.
         let phys = PhysAddr::new(0x34_000);
         crate::rmap::try_prepare_owner_slots(phys, 1).unwrap();
-        let result = space.finish_demand_page(BASE, ticket, phys, |_, _| {
+        let result = space.finish_demand_page(BASE, ticket, phys, |_, _, marks| {
             if fail {
                 Err(AddressSpaceError::NotImplemented)
             } else {
-                Ok(())
+                Ok(marks)
             }
         });
         if fail {
@@ -372,7 +375,13 @@ fn smoke_demand_page_for_fault_counts_minor() -> TestResult {
         const FAULT_TASK: u64 = 0x5EED_F001;
         // SAFETY: live fresh user root (built above); this unpublished mm
         // has no running user, like a stopped tracee's remote-page fault.
-        let filled = unsafe { space.demand_alloc_page_for_fault(VirtAddr::new(BASE), FAULT_TASK) };
+        let filled = unsafe {
+            space.demand_alloc_page_for_fault(
+                VirtAddr::new(BASE),
+                crate::PageAccess::Read,
+                FAULT_TASK,
+            )
+        };
         if filled.is_err() {
             return Err("fault-served anonymous demand fill failed");
         }

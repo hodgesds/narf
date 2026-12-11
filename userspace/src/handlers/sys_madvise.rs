@@ -155,8 +155,8 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     }
 
     match advice {
-        // MADV_FREE is LAZY: resident pages are marked discardable (clean +
-        // LAZYFREE leaf) but stay mapped and writable, so a freed-then-reused
+        // MADV_FREE is LAZY: resident pages are marked discardable (clean leaf
+        // and `PageMarks::LAZY_FREE`) but stay mapped and writable, so a freed-then-reused
         // page re-dirties purely in hardware instead of paying the demand-
         // fault + zero path per page. Reclaim discards still-clean marked
         // pages first (see `discard_lazyfree_pages`), swap second — Linux's

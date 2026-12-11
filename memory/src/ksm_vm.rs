@@ -16,7 +16,7 @@
 
 use alloc::vec::Vec;
 
-use super::{user_leaf_flags, user_page_writable, AddressSpace, AddressSpaceError, RegionPerms};
+use super::{user_leaf_flags, AddressSpace, AddressSpaceError, PageAccess, PageMarks, RegionPerms};
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::{PhysAddr, VirtAddr};
 
@@ -144,44 +144,8 @@ impl AddressSpace {
         (phys.raw() != 0).then_some(phys)
     }
 
-    /// Reinstall `va`'s leaf for `phys` from the region's permissions and
-    /// invalidate every CPU's translation of it (`remap_page`'s body, for
-    /// a caller that holds the region lock).
-    ///
-    /// # Safety
-    /// `self.root` is this space's live root and the region lock is held.
-    unsafe fn ksm_reinstall(&self, va: u64, perms: RegionPerms, phys: PhysAddr) -> bool {
-        let flags = user_leaf_flags(perms, user_page_writable(perms, phys), phys);
-        let page = VirtAddr::new(va);
-        #[cfg(target_arch = "x86_64")]
-        {
-            use crate::x86_64::paging::{map_4kb, unmap_4kb_local, MapError};
-            // SAFETY: caller contract; `page` lies in a region of this space.
-            let _ = unsafe { unmap_4kb_local(self.root, page) };
-            // SAFETY: as above; `phys` is the frame the region names.
-            let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
-            let ok = matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped));
-            self.flush_region_broadcast(page, 1);
-            ok
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            use crate::aarch64::paging::{map_4kb, unmap_4kb, MapError};
-            // SAFETY: caller contract; `unmap_4kb` broadcasts the TLBI.
-            let _ = unsafe { unmap_4kb(self.root, page) };
-            // SAFETY: as above; `phys` is the frame the region names.
-            let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
-            matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped))
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            let _ = (page, flags);
-            false
-        }
-    }
-
     /// `write_protect_page`: take a frame reference on `expected`, the page
-    /// `va` maps, and reinstall its leaf read-only. From then on the
+    /// `va` maps, and take write access from its leaf. From then on the
     /// frame's contents cannot change: a write takes the COW split into a
     /// new frame. The caller owns the reference (`frame::free_frame` drops
     /// it). `false` when the page moved, is pinned, or is in transit.
@@ -214,13 +178,45 @@ impl AddressSpace {
         }
         self.notify_invalidate(va, va + 4096, MmuNotifierEvent::Clear);
         crate::frame::cow::inc_ref(expected);
-        // SAFETY: caller contract; the region lock is held.
-        if unsafe { self.ksm_reinstall(va, perms, expected) } {
-            return true;
+        let Some(r) = g.containing(va) else {
+            crate::frame::cow::dec_ref(expected);
+            return false;
+        };
+        let index = ((va - base) >> 12) as usize;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            use crate::paging::{update_4kb_range_existing, LeafUpdate};
+            // `write_protect_page` hands what the hardware recorded over to
+            // the folio. No leaf, or one that allows no store, is fine as it
+            // is: whatever maps the page from here on sees the reference.
+            // SAFETY: caller contract; the region lock is held, and the leaf
+            // only loses a right.
+            let changed = unsafe {
+                update_4kb_range_existing(
+                    self.root,
+                    VirtAddr::new(va),
+                    1,
+                    false,
+                    |_, _, leaf| {
+                        r.phys.add_marks(index, super::leaf_marks(leaf));
+                        if leaf.writable() {
+                            LeafUpdate::Flags(leaf.write_protected())
+                        } else {
+                            LeafUpdate::Keep
+                        }
+                    },
+                    |_, _, _| {},
+                )
+            };
+            if changed != Ok(0) {
+                // A store through an old translation ends here, before the
+                // caller looks at the contents.
+                self.flush_region_broadcast(VirtAddr::new(va), 1);
+            }
         }
-        drop(g);
-        crate::frame::free_frame(crate::frame::PhysFrame::new(expected));
-        false
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (r, index);
+        true
     }
 
     /// `replace_page`: point `va`, write-protected on `old` by
@@ -254,13 +250,33 @@ impl AddressSpace {
             crate::frame::cow::dec_ref(kpage);
             return false;
         };
-        r.store_backing(idx, kpage);
+        // The merged page is dirty from `try_to_merge_one_page` on, and the
+        // pte that `replace_page` makes for it has no soft-dirty bit.
+        let marks = PageMarks::YOUNG.with(PageMarks::DIRTY);
+        r.publish_backing(idx, kpage, marks);
         crate::rmap::remove(old, self.root, VirtAddr::new(va));
         crate::rmap::add(kpage, self.root, VirtAddr::new(va));
-        // SAFETY: caller contract; the region lock is held. A failed
-        // install leaves the page unmapped (and invalidated): its next
-        // access faults `kpage` in from the backing.
-        let _ = unsafe { self.ksm_reinstall(va, perms, kpage) };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let page = VirtAddr::new(va);
+            // SAFETY: caller contract; the region lock is held.
+            if unsafe { super::take_leaf(self.root, page, old) }.is_some() {
+                // A failed install leaves the page unmapped: its next access
+                // faults `kpage` in from the backing.
+                // SAFETY: as above; the region names `kpage` now, which is
+                // mapped without write access.
+                let _ = unsafe {
+                    crate::paging::map_4kb(
+                        self.root,
+                        page,
+                        kpage,
+                        user_leaf_flags(perms, false, kpage, marks),
+                    )
+                };
+                // No CPU reads `old` any more when the caller drops it.
+                self.flush_region_broadcast(page, 1);
+            }
+        }
         true
     }
 
@@ -297,7 +313,7 @@ impl AddressSpace {
             // SAFETY: caller contract.
             unsafe { self.cow_split_mode(VirtAddr::new(va), true) }?;
             // SAFETY: caller contract; the split just repointed the page.
-            let _ = unsafe { self.remap_page(VirtAddr::new(va)) };
+            let _ = unsafe { self.remap_page(VirtAddr::new(va), PageAccess::Read) };
         }
         Ok(())
     }

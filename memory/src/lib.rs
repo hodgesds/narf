@@ -104,9 +104,9 @@ pub use address_space::{
     install_shared_page_write_hooks, pagemap, with_address_space_shared_mapping_transaction,
     with_shared_mapping_transaction, AddressSpace, AddressSpaceError, BrkUpdateResult, ClearRefs,
     FileFaultError, FixedRelocationError, FutureLockPolicy, HugeRegion, MappingReceipt,
-    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageView, Region,
-    RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits,
-    ZapOutcome,
+    MemSizeStats, MmUser, MmapPlacement, MremapLimits, NumaRegionSnapshot, PageAccess, PageView,
+    Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
+    StackGrowthLimits, ZapOutcome,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 pub use region_backing::PageMarks;

@@ -564,7 +564,9 @@ fn in_user_half(a: u64) -> bool {
 
 /// Attempt to heal an abort whose faulting address is `far`, using the active
 /// user address space: demand-page a fresh translation-fault page, grow the
-/// stack into a `STACK_GUARD` region, or COW-split a write permission fault.
+/// stack into a `STACK_GUARD` region, record an access to a page whose leaf
+/// lacks its access flag or a first store to a clean one, or COW-split a write
+/// permission fault.
 /// Returns `true` iff the fault was fully recovered and the faulting
 /// instruction can be re-executed via `eret`.
 ///
@@ -586,8 +588,13 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
     const ISS_WNR: u64 = 1 << 6;
     const DFSC_MASK: u64 = 0x3F;
     const DFSC_PERMISSION_FAULT_TOP: u64 = 0b00_1100;
-    let is_write = (iss & ISS_WNR) != 0;
+    const DFSC_ACCESS_FLAG_FAULT_TOP: u64 = 0b00_1000;
+    // Cache maintenance reports WnR but stores nothing (`is_write_abort`).
+    const ISS_CM: u64 = 1 << 8;
+    let is_write = (iss & (ISS_WNR | ISS_CM)) == ISS_WNR;
+    let access = narf_memory::PageAccess::from_write(is_write);
     let dfsc = iss & DFSC_MASK;
+    let is_access_flag_fault = (dfsc & 0b11_1100) == DFSC_ACCESS_FLAG_FAULT_TOP;
     let is_perm_fault = (dfsc & 0b11_1100) == DFSC_PERMISSION_FAULT_TOP;
     let is_translation_fault = abort_is_translation_fault(dfsc);
 
@@ -612,9 +619,9 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
             // probe fixup/EFAULT rather than context-switching with that slot
             // armed. Lower-EL faults retain the reclaim wait path.
             let r = if may_wait_for_reclaim {
-                crate::bare::reclaim_wait::demand_page(&as_arc, v)
+                crate::bare::reclaim_wait::demand_page(&as_arc, v, access)
             } else {
-                crate::bare::reclaim_wait::demand_page_no_wait(&as_arc, v)
+                crate::bare::reclaim_wait::demand_page_no_wait(&as_arc, v, access)
             };
             if r.is_ok() {
                 return HealOutcome::Healed;
@@ -628,6 +635,7 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
                 if unsafe {
                     as_arc.try_grow_stack_with_limits(
                         v,
+                        access,
                         narf_userspace::handlers::current_stack_growth_limits,
                     )
                 }
@@ -643,24 +651,32 @@ fn try_heal_user_abort(esr: u64, far: u64, may_wait_for_reclaim: bool) -> HealOu
             }
         }
     }
-    if is_write && is_perm_fault {
+    // Linux `do_page_fault` for both: the page is there, and the leaf may only
+    // have to say that it was used.
+    if is_access_flag_fault || is_write && is_perm_fault {
+        use narf_memory::aarch64::paging::AccessFault;
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
-            // SAFETY: low-RAM identity map is live, frame allocator + COW
-            // refcount table initialised at boot; AS is the active user AS.
-            let split_ok = unsafe { as_arc.cow_split_on_write(v) }.is_ok();
-            if split_ok {
-                // SAFETY: same identity-map argument; the region was just
-                // touched by the split.
-                let remap_ok = unsafe { as_arc.remap_page(v) }.is_ok();
-                if remap_ok {
-                    // A COW split heals without I/O: a minor fault.
-                    narf_lib::perf::note_sw_event(
-                        narf_userspace::handlers::current_task_id(),
-                        narf_lib::perf::SW_PAGE_FAULTS_MIN,
-                    );
-                    return HealOutcome::Healed;
+            let healed = match as_arc.record_access(v, is_write) {
+                AccessFault::Resolved => true,
+                // Gone in the meantime; the next fault says so.
+                AccessFault::Unmapped if is_access_flag_fault => true,
+                // A page shared by fork, or a store somebody has to hear of
+                // first. (Unmapped: gone, or a block, which is never clean.)
+                AccessFault::WriteProtected | AccessFault::Unmapped => {
+                    // SAFETY: low-RAM identity map is live, frame allocator +
+                    // COW refcount table initialised at boot; AS is the active
+                    // user AS.
+                    unsafe { as_arc.resolve_write_fault(v) }
                 }
+            };
+            if healed {
+                // It heals without I/O: a minor fault.
+                narf_lib::perf::note_sw_event(
+                    narf_userspace::handlers::current_task_id(),
+                    narf_lib::perf::SW_PAGE_FAULTS_MIN,
+                );
+                return HealOutcome::Healed;
             }
         }
     }

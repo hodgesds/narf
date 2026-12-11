@@ -5,19 +5,21 @@
 //! What `/proc/<pid>/{pagemap,smaps,clear_refs}` ask of an address space:
 //! Linux `CONFIG_PROC_PAGE_MONITOR`, `fs/proc/task_mmu.c`.
 //!
-//! Soft-dirty tracking (`CONFIG_MEM_SOFT_DIRTY`, x86_64 only, as on Linux)
-//! records the pages that were NOT written since the last
-//! [`ClearRefs::SoftDirty`], where Linux records the written ones. The clear
-//! write-protects each present page and marks its leaf
-//! [`SOFT_CLEAN`](crate::x86_64::paging::PtFlags::SOFT_CLEAN), and the store
-//! that then faults gets a leaf without the mark. Every leaf that is built
-//! anew has no mark either, so a page that moved, was swapped or was copied
-//! for a fork child since the clear reads as written. That errs on the side a
-//! user of the bit can live with: it looks at a page once too often.
+//! A page is accessed or dirty if its leaf or its
+//! [marks](crate::region_backing::PageMarks) say so: the leaf has what the
+//! hardware saw, the marks what earlier leaves of the page had. Who clears one
+//! of the two clears both.
+//!
+//! Soft-dirty tracking (`CONFIG_MEM_SOFT_DIRTY`, x86_64 only, as on Linux) is
+//! in the marks alone. [`ClearRefs::SoftDirty`] clears the mark of each page and
+//! write-protects its leaf, and whatever makes a page writable again records
+//! that it is written first (`needs_soft_dirty_wp`). The mark goes where the
+//! page goes: to a fork child, into swap and back, to another frame.
 
 use alloc::vec::Vec;
 
-use super::{AddressSpace, RegionMetadata, RegionPerms};
+use super::{is_device_page, shared_page_dirty, AddressSpace, RegionMetadata, RegionPerms};
+use crate::region_backing::PageMarks;
 use crate::{PhysAddr, VirtAddr};
 
 /// Pages looked at with the region lock held: one leaf page table, Linux's
@@ -34,7 +36,8 @@ pub struct PageView {
     /// The frame's number, or the swap type and offset of a swapped-out page
     /// (`swp_type | offset << MAX_SWAPFILES_SHIFT`).
     pub frame: u64,
-    /// How many address spaces map the page; 0 if none is known to.
+    /// How many address spaces have the page, or its swap slot; 0 if none is
+    /// known to.
     pub sharers: u32,
     flags: u16,
 }
@@ -133,7 +136,7 @@ impl MemSizeStats {
     fn account(&mut self, page: &PageView, locked: bool, ksm: bool) {
         if page.is(PageView::SWAPPED) {
             self.swap += PAGE;
-            self.swap_pss += PAGE << Self::PSS_SHIFT;
+            self.swap_pss += (PAGE << Self::PSS_SHIFT) / u64::from(page.sharers.max(1));
             return;
         }
         if !page.is(PageView::PRESENT) || page.is(PageView::SPECIAL) {
@@ -187,51 +190,18 @@ impl MemSizeStats {
     }
 }
 
-/// The state of a present leaf.
-struct Leaf {
-    young: bool,
-    dirty: bool,
-    soft_clean: bool,
-    lazy_free: bool,
-}
-
 impl AddressSpace {
-    /// The leaf that maps `page`, 4 KiB or huge. `None` without one.
-    #[cfg(target_arch = "x86_64")]
-    fn leaf_state(&self, page: u64) -> Option<Leaf> {
-        use crate::x86_64::paging::{leaf_flags_at, PtFlags};
+    /// The flags of the leaf that maps `page`, 4 KiB or huge. `None` without
+    /// one.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn leaf_flags(&self, page: u64) -> Option<crate::paging::PtFlags> {
+        if self.root.as_u64() == 0 {
+            return None;
+        }
         // SAFETY: `self` keeps its root alive, and the caller's region lock
         // keeps the tables under it in place.
-        let (flags, _) = unsafe { leaf_flags_at(self.root, VirtAddr::new(page)) }?;
-        Some(Leaf {
-            young: flags.contains(PtFlags::ACCESSED),
-            dirty: flags.contains(PtFlags::DIRTY),
-            soft_clean: flags.contains(PtFlags::SOFT_CLEAN),
-            lazy_free: flags.contains(PtFlags::LAZYFREE),
-        })
-    }
-
-    /// The leaf that maps `page`, 4 KiB or huge. `None` without one.
-    #[cfg(target_arch = "aarch64")]
-    fn leaf_state(&self, page: u64) -> Option<Leaf> {
-        use crate::aarch64::paging::{leaf_flags_at, PtFlags};
-        /// The whole AP field: its user bit is also set in a read-only page.
-        const ACCESS: u64 = PtFlags::AP_RO_EL0.bits();
-        // SAFETY: as on x86_64.
-        let (flags, _) = unsafe { leaf_flags_at(self.root, VirtAddr::new(page)) }?;
-        Some(Leaf {
-            young: flags.bits() & PtFlags::AF.bits() != 0,
-            // `pte_hw_dirty`: the hardware keeps no dirty bit here, so a page
-            // counts as written once it can be.
-            dirty: flags.bits() & ACCESS == PtFlags::AP_RW_EL0.bits(),
-            soft_clean: false,
-            lazy_free: false,
-        })
-    }
-
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    fn leaf_state(&self, _page: u64) -> Option<Leaf> {
-        None
+        unsafe { crate::paging::leaf_flags_at(self.root, VirtAddr::new(page)) }
+            .map(|(flags, _)| flags)
     }
 
     /// Describe the pages from `start` on, one after the other, in `out`. A
@@ -328,56 +298,63 @@ impl AddressSpace {
                     view.flags |= PageView::GUARD;
                     continue;
                 }
+                let index = ((va - base) / PAGE) as usize;
+                let marks = region.marks_at(index);
                 #[cfg(target_arch = "x86_64")]
                 if regions.swap_pages.contains_key(&va) {
                     // The region lock keeps this root's tables in place.
                     if let Some(slot) = crate::swap::swap_entry_at(self.root, VirtAddr::new(va)) {
                         view.frame = u64::from(slot.swap_type) | slot.offset << 5;
-                        view.flags |= PageView::SWAPPED | PageView::SOFT_DIRTY;
+                        // `swp_swapcount`.
+                        view.sharers = crate::swap::swap_owners(slot);
+                        view.flags |= PageView::SWAPPED;
+                        // `pte_swp_soft_dirty`.
+                        if marks.contains(PageMarks::SOFT_DIRTY) {
+                            view.flags |= PageView::SOFT_DIRTY;
+                        }
                         continue;
                     }
                 }
-                let phys = region.backing_at(((va - base) / PAGE) as usize);
+                let phys = region.backing_at(index);
                 if phys.raw() == 0 {
                     continue;
                 }
-                // No leaf: a `PROT_NONE` page, which is present on Linux too,
-                // or one that comes back with the next touch.
-                let leaf = self.leaf_state(va);
-                if leaf.is_none() && self.root.as_u64() != 0 && perms.prot_only().0 != 0 {
+                let shared = perms.contains(RegionPerms::SHARED);
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                let leaf = self.leaf_flags(va).map(super::leaf_marks);
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                let leaf: Option<PageMarks> = None;
+                // A page of the mapping's own is present however the leaf is
+                // doing: that of a `PROT_NONE` page is there on Linux. A shared
+                // page whose leaf was zapped is the file's alone.
+                if leaf.is_none() && shared && self.root.as_u64() != 0 && perms.prot_only().0 != 0 {
                     continue;
                 }
                 view.frame = phys.raw() / PAGE;
                 view.flags |= PageView::PRESENT;
-                if perms.contains(RegionPerms::LOCK_EXEMPT) && !crate::frame::is_system_ram(phys) {
+                if is_device_page(perms, phys) {
                     view.flags |= PageView::SPECIAL;
                     continue;
                 }
                 view.sharers = crate::frame::cow::count(phys).max(1);
-                let (young, dirty, soft_clean, lazy_free) = leaf
-                    .map_or((false, false, false, false), |leaf| {
-                        (leaf.young, leaf.dirty, leaf.soft_clean, leaf.lazy_free)
-                    });
+                let marks = marks.with(leaf.unwrap_or(PageMarks::NONE));
+                let dirty = marks.contains(PageMarks::DIRTY);
+                for (mark, flag) in [
+                    (PageMarks::YOUNG, PageView::YOUNG),
+                    (PageMarks::DIRTY, PageView::DIRTY),
+                    (PageMarks::SOFT_DIRTY, PageView::SOFT_DIRTY),
+                ] {
+                    if marks.contains(mark) {
+                        view.flags |= flag;
+                    }
+                }
                 // A private mapping of a file has the file's page until it is
                 // written. NARF reads the page into a frame of the mapping.
-                let file = perms.contains(RegionPerms::SHARED)
-                    || perms.contains(RegionPerms::FILE_DEMAND) && !dirty;
-                if file {
+                if shared || perms.contains(RegionPerms::FILE_DEMAND) && !dirty {
                     view.flags |= PageView::FILE;
                 }
-                if young {
-                    view.flags |= PageView::YOUNG;
-                }
-                // An anonymous page has no other copy, so it is dirty from the
-                // start, unless MADV_FREE gave the contents up.
-                if dirty || !file && !lazy_free {
-                    view.flags |= PageView::DIRTY;
-                }
-                if lazy_free && !dirty {
+                if marks.contains(PageMarks::LAZY_FREE) && !dirty {
                     view.flags |= PageView::LAZY_FREE;
-                }
-                if !soft_clean {
-                    view.flags |= PageView::SOFT_DIRTY;
                 }
             }
         });
@@ -389,6 +366,7 @@ impl AddressSpace {
         let mut pages = [PageView::default(); 64];
         let locked = region.perms.contains(RegionPerms::LOCKED);
         let mergeable = region.perms.contains(RegionPerms::MERGEABLE);
+        let external = region.perms.contains(RegionPerms::EXTERNAL_REFS);
         let end = region.base.as_u64().saturating_add(region.len);
         let mut at = self.next_populated(region.base.as_u64(), end);
         while at < end {
@@ -397,7 +375,16 @@ impl AddressSpace {
                 break;
             }
             self.page_views(VirtAddr::new(at), &mut pages[..count]);
-            for page in &pages[..count] {
+            for page in &mut pages[..count] {
+                // `folio_test_dirty`, asked for without the region lock: the
+                // numbers are old by the time they are read anyway.
+                if external
+                    && page.is(PageView::PRESENT)
+                    && !page.is(PageView::SPECIAL | PageView::DIRTY)
+                    && shared_page_dirty(PhysAddr::new(page.frame * PAGE))
+                {
+                    page.flags |= PageView::DIRTY;
+                }
                 let ksm = mergeable
                     && page.sharers > 1
                     && crate::ksm::is_merged(PhysAddr::new(page.frame * PAGE));
@@ -433,15 +420,10 @@ impl AddressSpace {
                 if pages == 0 {
                     break;
                 }
-                self.clear_refs_batch(at, pages, what == ClearRefs::SoftDirty);
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                self.clear_refs_batch(at, at + pages * PAGE, what == ClearRefs::SoftDirty);
                 at = self.next_populated(at + pages * PAGE, end);
             }
-        }
-        // `clear_soft_dirty` took write access away, so every CPU has to forget
-        // its translations (`flush_tlb_mm`). The accessed bit is a hint, and
-        // Linux does not flush for it either.
-        if what == ClearRefs::SoftDirty {
-            self.flush_region_broadcast(VirtAddr::new(0), u64::MAX / PAGE);
         }
     }
 
@@ -451,10 +433,6 @@ impl AddressSpace {
         if !cfg!(target_arch = "x86_64") || self.root.as_u64() == 0 {
             return false;
         }
-        // Before the first page is write-protected: a store to it faults from
-        // then on, and the fault has to know why.
-        self.soft_dirty
-            .store(true, core::sync::atomic::Ordering::Release);
         // `vm_flags_clear(vma, VM_SOFTDIRTY)`.
         for region in self.huge_regions.lock().iter_mut() {
             region.perms = region.perms | RegionPerms::SOFT_CLEAN;
@@ -463,42 +441,105 @@ impl AddressSpace {
         true
     }
 
-    /// Whether pages may be write-protected to see the next store to them,
-    /// whatever their mapping says.
-    #[inline]
-    pub(super) fn tracks_soft_dirty(&self) -> bool {
-        cfg!(target_arch = "x86_64") && self.soft_dirty.load(core::sync::atomic::Ordering::Acquire)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn clear_refs_batch(&self, base: u64, pages: u64, soft_dirty: bool) {
-        use crate::x86_64::paging::{mark_soft_clean_4kb, test_and_clear_accessed};
-        // A mapping that went away since the snapshot has no leaves, and one
-        // that came has lost nothing but a hint or the right to write without a
-        // fault.
-        let _regions = self.regions.lock();
-        for page in 0..pages {
-            let va = VirtAddr::new(base + page * PAGE);
-            // SAFETY: `self` keeps its root alive; a missing or huge leaf is
-            // left alone.
-            unsafe {
-                if soft_dirty {
-                    mark_soft_clean_4kb(self.root, va);
+    /// `clear_refs_pte_range` for the pages in `[lo, hi)`.
+    ///
+    /// What the region table has there now is what counts: a mapping that came
+    /// since the snapshot loses a hint, and its soft-dirty state only if it is
+    /// not a new one.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn clear_refs_batch(&self, lo: u64, hi: u64, soft_dirty: bool) {
+        use crate::paging::{update_4kb_range_existing, LeafUpdate};
+        if self.root.as_u64() == 0 {
+            return;
+        }
+        let regions = self.regions.lock();
+        let mut protected = false;
+        regions.for_each_overlapping(lo, hi, |region| {
+            let base = region.base.as_u64();
+            let perms = region.perms;
+            if soft_dirty && !perms.contains(RegionPerms::SOFT_CLEAN) {
+                return;
+            }
+            let first = (lo.saturating_sub(base) / PAGE) as usize;
+            let last = ((hi - base).div_ceil(PAGE) as usize).min(region.phys.len());
+            for (first, slots, marks) in region.phys.marked_chunks(first, last) {
+                // `VM_PFNMAP`.
+                if slots
+                    .iter()
+                    .any(|phys| phys.raw() != 0 && is_device_page(perms, *phys))
+                {
+                    continue;
+                }
+                // A pinned page may be written at any time without a fault, so
+                // it stays dirty (`pte_is_pinned`).
+                let pinned = if soft_dirty && !perms.contains(RegionPerms::SHARED) {
+                    super::pinned_slots_mask(slots)
                 } else {
-                    test_and_clear_accessed(self.root, va);
+                    0
+                };
+                let dirty = marks.pages_with(PageMarks::DIRTY);
+                let mut keep = 0u64;
+                let mut mapped = 0u64;
+                // SAFETY: `self` keeps its root alive and the region lock the
+                // leaves in place. No leaf gains a right: one loses its
+                // accessed state or its write access.
+                let _ = unsafe {
+                    update_4kb_range_existing(
+                        self.root,
+                        VirtAddr::new(base + first as u64 * PAGE),
+                        slots.len() as u64,
+                        false,
+                        |page, _, leaf| {
+                            let bit = 1 << page;
+                            mapped |= bit;
+                            if !soft_dirty {
+                                if leaf.young() {
+                                    LeafUpdate::Flags(leaf.old())
+                                } else {
+                                    LeafUpdate::Keep
+                                }
+                            } else if !leaf.writable() {
+                                LeafUpdate::Keep
+                            } else if pinned & bit != 0 && (leaf.dirty() || dirty & bit != 0) {
+                                keep |= bit;
+                                LeafUpdate::Keep
+                            } else {
+                                protected = true;
+                                LeafUpdate::Flags(leaf.write_protected())
+                            }
+                        },
+                        |_, _, _| {},
+                    )
+                };
+                // A pinned page that swap wanted has no leaf for the moment,
+                // and gets one again.
+                let unmapped = pinned & !mapped;
+                if unmapped != 0 {
+                    for page in 0..slots.len() {
+                        let va = base + (first + page) as u64 * PAGE;
+                        if unmapped & (1 << page) != 0 && regions.swap_pages.contains_key(&va) {
+                            keep |= 1 << page;
+                        }
+                    }
+                }
+                let all = u64::MAX >> (64 - slots.len());
+                if soft_dirty {
+                    // Of swapped-out pages too (`pte_swp_clear_soft_dirty`).
+                    marks.remove_from(all & !keep, PageMarks::SOFT_DIRTY);
+                    marks.add_to(keep, PageMarks::SOFT_DIRTY);
+                } else {
+                    marks.remove_from(all, PageMarks::YOUNG);
                 }
             }
-        }
-        if soft_dirty {
-            // SAFETY: the leaves of user pages are not global.
-            unsafe { crate::x86_64::paging::flush_user_tlb_local() };
+        });
+        // A CPU that still has the old translation could store unseen. It must
+        // not be left with it when the lock goes: fork and KSM take a leaf
+        // without write access for proof that nobody writes to the page. (The
+        // accessed state is a hint, and Linux does not flush for it either.)
+        if protected {
+            self.flush_region_broadcast(VirtAddr::new(lo), (hi - lo) / PAGE);
         }
     }
-
-    /// NARF sets the access flag when it maps a page and has no handler for an
-    /// access flag fault, so it has to stay.
-    #[cfg(not(target_arch = "x86_64"))]
-    fn clear_refs_batch(&self, _base: u64, _pages: u64, _soft_dirty: bool) {}
 }
 
 /// `/proc/<pid>/pagemap`: the bits of one entry.

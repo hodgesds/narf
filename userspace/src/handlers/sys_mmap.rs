@@ -1682,7 +1682,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // through the unchanged single-page path, which keeps its fatal
         // semantics — a past-EOF page still SIGBUSes on first touch
         // instead of being published as a zero page.
-        let _ = unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12) };
+        let _ = unsafe { as_ref.demand_alloc_range(VirtAddr::new(base), len >> 12, narf_memory::PageAccess::Populate) };
     }
     if let Some(publication) = shared_publication.take() {
         // map_region retained every SHARED frame before returning. Convert
