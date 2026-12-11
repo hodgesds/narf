@@ -2773,6 +2773,37 @@ kernel_test_in!(
     smoke_acpi_battery_percent_remaining_handles_unknown
 );
 
+fn smoke_acpi_snapshot_capacity_fallback_and_rounding() -> TestResult {
+    use crate::battery::{decode_bif, decode_bst};
+    use alloc::string::String;
+
+    let strings = core::array::from_fn(|_| String::new());
+    // (remaining, last full, design, expected). Zero is a valid charge
+    // reading, but zero or the ACPI unknown sentinel is not a denominator.
+    for (remaining, full, design, expected) in [
+        (496, 1000, 2000, Some(50)),
+        (495, 1000, 2000, Some(50)),
+        (494, 1000, 2000, Some(49)),
+        (496, 0, 1000, Some(50)),
+        (496, u32::MAX, 1000, Some(50)),
+        (496, 0, u32::MAX, None),
+        (u32::MAX, 1000, 2000, None),
+        (0, 1000, 2000, Some(0)),
+        (u32::MAX - 1, 1000, 2000, Some(100)),
+    ] {
+        let info = decode_bif(&[0, design, full, 1, 11400, 50, 25, 1, 1], &strings).unwrap();
+        let state = decode_bst(&[1, 0, remaining, 11000]).unwrap();
+        if state.percent_remaining(&info) != expected {
+            return TestResult::Fail("snapshot capacity fallback or rounding mismatch");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "acpi/battery",
+    smoke_acpi_snapshot_capacity_fallback_and_rounding
+);
+
 // ── acpi/ac_adapter ────────────────────────────────────────────────
 
 fn smoke_acpi_ac_adapter_decode_psr_online_offline() -> TestResult {
