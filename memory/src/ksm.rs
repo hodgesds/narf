@@ -159,6 +159,8 @@ struct State {
 }
 
 static STATE: IrqSafeSpinLock<Option<State>> = IrqSafeSpinLock::new(None);
+/// `State::zero_frame`, readable with no lock.
+static ZERO_FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock();
@@ -281,7 +283,33 @@ impl State {
                     self.by_hash.remove(&node.hash);
                 }
             }
+            crate::page_flags::set_ksm(PhysAddr::new(k), false);
             release(PhysAddr::new(k));
+        }
+    }
+
+    /// `remove_node_from_stable_tree` for the KSM page `k`: every mapping
+    /// it had is forgotten, and the stable tree lets the page go.
+    fn forget_node(&mut self, k: u64) {
+        let Some(node) = self.stable.get(&k) else {
+            return;
+        };
+        let sharers = node.sharers.clone();
+        for (sid, va) in sharers {
+            if let Some(mut item) = self.take_item(sid, va) {
+                self.untree(sid, va, &mut item);
+                self.put_item(sid, va, item);
+            }
+        }
+        // A node with no sharer left was dropped by the last `untree`; one
+        // whose sharer had no item any more goes here.
+        if let Some(node) = self.stable.get(&k) {
+            let left = node.sharers.len() as u64;
+            if left > 0 {
+                self.pages_shared -= 1;
+                self.pages_sharing -= left - 1;
+            }
+            self.drop_node(k);
         }
     }
 
@@ -421,6 +449,8 @@ impl State {
             let frame = crate::frame::alloc_frame().ok()?.start_address();
             // SAFETY: a fresh frame no one else maps yet.
             unsafe { core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), 0, 4096) };
+            crate::page_flags::set_ksm(frame, true);
+            ZERO_FRAME.store(frame.raw(), Ordering::Relaxed);
             self.zero_frame = frame.raw();
         }
         Some(PhysAddr::new(self.zero_frame))
@@ -511,6 +541,7 @@ impl State {
                 continue;
             }
             if merge_two_pages(aspace, va, phys, &aspace2, va2, q) {
+                crate::page_flags::set_ksm(phys, true);
                 self.stable.insert(
                     phys.raw(),
                     Node {
@@ -956,9 +987,32 @@ pub struct KsmStats {
     pub rmap_items: u64,
 }
 
-/// `folio_test_ksm`: whether `phys` is a page that ksmd merged.
+/// `folio_test_ksm`: whether `phys` is a page that ksmd merged. The frame's
+/// flag answers, with no lock: callers hold region locks, which ksmd takes
+/// with its state locked.
 pub(crate) fn is_merged(phys: PhysAddr) -> bool {
-    STATE.lock().as_ref().is_some_and(|s| s.is_ksm_frame(phys))
+    crate::page_flags::is_ksm(phys)
+}
+
+/// Whether `phys` is the page that `use_zero_pages` merges zero pages into.
+/// Linux maps the zero page there, which is no page of memory to reclaim.
+pub(crate) fn is_zero_page(phys: PhysAddr) -> bool {
+    phys.raw() != 0 && ZERO_FRAME.load(Ordering::Relaxed) == phys.raw()
+}
+
+/// The KSM page `phys` went to swap from every mapping of it: the stable
+/// tree forgets it and lets it go, so the swap cache can free it once it is
+/// written. Linux finds such a stable node stale when its folio has left
+/// (`ksm_get_folio`) and removes it (`remove_node_from_stable_tree`); the
+/// mappings fault the page back in as ordinary anonymous memory, which ksmd
+/// may merge again. A page mapped again in the meantime stays a KSM page.
+/// Called with no region lock held.
+pub(crate) fn swapped_out(phys: PhysAddr) {
+    with_state(|st| {
+        if st.stable.contains_key(&phys.raw()) && crate::rmap::owner_count(phys) == 0 {
+            st.forget_node(phys.raw());
+        }
+    });
 }
 
 pub fn stats() -> KsmStats {

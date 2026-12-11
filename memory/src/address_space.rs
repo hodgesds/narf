@@ -13802,10 +13802,13 @@ impl AddressSpace {
                         let phys = *phys;
                         // `folio_mapcount(folio) != folio_nr_pages(folio)`:
                         // other mappings of the page are not interfered with.
+                        // A KSM page that only this mapping has left is no
+                        // other's; the stable tree's reference is no mapping.
                         if phys.raw() == 0
                             || is_device_page(r.perms, phys)
                             || crate::rmap::owner_count(phys) > 1
-                            || crate::frame::cow::count(phys) > 1
+                            || crate::frame::cow::count(phys)
+                                > 1 + u32::from(crate::ksm::is_merged(phys))
                         {
                             continue;
                         }
