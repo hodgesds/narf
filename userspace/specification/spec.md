@@ -1687,6 +1687,13 @@ whose signal is ignored stops, with nothing queued, until the disposition
 changes. `SIGEV_THREAD` sends the signal as `SIGEV_SIGNAL` does; starting a
 thread is libc's part. `execve` deletes the process's POSIX timers and takes
 back their signals; `setitimer` timers carry over.
+The timers of `setitimer` and `alarm` belong to the process as well. Any thread
+reads, replaces or stops what another one set, they outlive that thread, a child
+of `fork` has none, and they end with the process's last thread
+(`posix_timer::release_process_timers`). ITIMER_REAL is one hrtimer a process;
+while its SIGALRM waits to be taken a periodic one does not run and reads 0.
+ITIMER_VIRTUAL and ITIMER_PROF are in `ProcessCputime::timers` and count the CPU
+time of all threads (§3.5).
 `timer_create` takes CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME, CLOCK_TAI
 and the CPU-time clocks: those of the calling thread and process, of another
 thread of the process, and of any other process. A timer on a CPU-time clock
@@ -3217,9 +3224,12 @@ stime), CPU itimers, RLIMIT_CPU (thread-group total) and the perf task clock
 all read these. Off-CPU time of a parked or preempted task, interrupt time and
 idle are never charged.
 
-The CPU itimers (`ITIMER_VIRTUAL`, `ITIMER_PROF`) are sampled by the timer tick
-and nowhere else, in user and kernel mode alike (Linux `run_posix_cpu_timers`),
-so each raises at most one signal per tick however short its period.
+The CPU itimers (`ITIMER_VIRTUAL`, `ITIMER_PROF`) are one pair per process, on
+the thread group's user time and user + system time. They are sampled by the
+timer tick of any of its threads and nowhere else, in user and kernel mode alike
+(Linux `run_posix_cpu_timers`), so each raises at most one signal per tick
+however short its period; periods that a late tick finds over follow one a tick.
+The first expiry comes a tick later than asked, as in Linux (`set_cpu_itimer`).
 
 `handlers::proc_thread_sched_snapshot(visible_tid)` resolves a thread in the
 reader's PID namespace and returns the same `ProcSchedSnapshot` used by the

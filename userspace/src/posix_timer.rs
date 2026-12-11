@@ -18,11 +18,11 @@
 //!
 //! Expiry is driven by hrtimers, as in Linux: every POSIX timer owns an
 //! hrtimer on its clock's base (`k_itimer::it.real.timer`, callback
-//! `posix_timer_fn`), and every task with an ITIMER_REAL owns one on the
-//! MONOTONIC base (`signal_struct::real_timer`, callback `it_real_fn`). Both
-//! callbacks run in hard-IRQ context on the CPU whose base holds the timer:
-//! they take only IRQ-safe locks, never allocate (the pending rows are seeded
-//! when the timer is created or armed), and never restart the timer.
+//! `posix_timer_fn`), and every process that used its ITIMER_REAL owns one on
+//! the MONOTONIC base (`signal_struct::real_timer`, callback `it_real_fn`).
+//! Both callbacks run in hard-IRQ context on the CPU whose base holds the
+//! timer: they take only IRQ-safe locks, never allocate (the pending rows are
+//! seeded when the timer is created or armed), and never restart the timer.
 //!
 //! A periodic timer restarts when its signal is taken ([`dequeue_signal`] and
 //! [`sigalrm_dequeued`], Linux `posixtimer_deliver_signal` and
@@ -36,12 +36,12 @@
 //! A timer on a CPU-time clock has no hrtimer: it waits in the queue of the
 //! thread or process whose time it measures ([`crate::cpu_timer`]), and the
 //! tick of a thread that advances the clock expires it ([`cpu_timer_tick`]).
-//! All else is the same.
+//! All else is the same. The process's ITIMER_VIRTUAL and ITIMER_PROF wait
+//! there as well.
 //!
-//! Lock order: [`PendingQueue`] → `TIMERS` → the pending bits;
-//! `IT_REAL_NODES` → `ITIMERS`; and `TIMERS` / `ITIMERS` / `IT_REAL_NODES` →
-//! hrtimer base lock, CPU-clock queue lock and thread-group CPU-time lock. No
-//! other signal-table lock is taken with one of them held.
+//! Lock order: [`PendingQueue`] → `TIMERS` → the pending bits; and `TIMERS` /
+//! `IT_REAL` → hrtimer base lock, CPU-clock queue lock and thread-group
+//! CPU-time lock. No other signal-table lock is taken with one of them held.
 //! No hrtimer is cancelled-and-waited (`hrtimer_cancel`, also run by
 //! [`KTimer`]'s `Drop`) with one of those locks held: a callback may be
 //! waiting for it.
@@ -592,7 +592,7 @@ impl Timers {
 
 static TIMERS: IrqSafeSpinLock<Option<Timers>> = IrqSafeSpinLock::new(None);
 
-/// The hrtimer behind one POSIX timer (`id`) or one task's ITIMER_REAL
+/// The hrtimer behind one POSIX timer (`id`) or one process's ITIMER_REAL
 /// (`id == ITIMER_REAL_ID`). Boxed so it keeps its address while the table
 /// that names it reshapes; dropping it cancels the timer and waits out a
 /// running callback, so drop it with no timer-table lock held.
@@ -600,8 +600,7 @@ static TIMERS: IrqSafeSpinLock<Option<Timers>> = IrqSafeSpinLock::new(None);
 struct KTimer {
     /// First field: callbacks recover the node from it (`container_of`).
     timer: HrTimer,
-    /// The task whose ITIMER_REAL it is, or the process that owns the timer
-    /// ([`owner_of`]).
+    /// The process that owns the timer ([`owner_of`]).
     owner: u64,
     id: u32,
     signal: Destination,
@@ -671,12 +670,12 @@ fn clock_base_of(clockid: i32) -> ClockId {
     }
 }
 
-/// Raise ITIMER_REAL's SIGALRM from any context, hard IRQ included: the
-/// alloc-free raise on rows seeded when the timer was armed, then the wake.
-fn raise_sigalrm(task: u64) {
-    if !crate::handlers::raise_group_signal_irq(task, SIGALRM) {
-        let _ = crate::handlers::raise_signal_pending_irq(task, SIGALRM);
-        crate::handlers::wake_signal(task);
+/// `kill_pid_info(SIGALRM, SEND_SIG_PRIV, leader_pid)` for an ITIMER_REAL, from
+/// any context, hard IRQ included: the rows were seeded when it was set.
+fn raise_sigalrm(signal: Destination) {
+    let pending = PendingQueue::lock(signal.key).raise(signal.signum);
+    if let Some(was_empty) = pending {
+        signal.notify(was_empty);
     }
 }
 
@@ -722,10 +721,11 @@ fn expire_timer(owner: u64, id: u32, signal: Destination, due: impl Fn(&PosixTim
 /// for the next tick.
 const CPU_TIMERS_PER_TICK: usize = 20;
 
-/// `run_posix_cpu_timers`: expire the POSIX timers that wait for the CPU-time
-/// clocks which the running task advances, its own and its process's. For the
-/// timer tick only: every other check would fire a timer with a short interval
-/// again before the program got to run.
+/// `run_posix_cpu_timers`: expire what waits for the CPU-time clocks which the
+/// running task advances, its own and its process's: POSIX timers, and the
+/// process's ITIMER_VIRTUAL and ITIMER_PROF. For the timer tick only: every
+/// other check would fire a timer with a short interval again before the program
+/// got to run.
 pub(crate) fn cpu_timer_tick() {
     if !cpu_timer::any() {
         return;
@@ -772,6 +772,18 @@ pub(crate) fn cpu_timer_tick() {
                     expire_timer(owner, id, signal, |timer| timer.next_fire_ns <= now);
                 }
             }
+            let itimer = !of_thread
+                && crate::task::with_task_ref(task, |task| {
+                    task.process_cputime.timers.itimer_due(which, now)
+                })
+                .unwrap_or(false);
+            if itimer {
+                let signum = match which {
+                    cpu_timer::Which::User => SIGVTALRM,
+                    cpu_timer::Which::Total => SIGPROF,
+                };
+                let _ = crate::handlers::raise_group_signal_irq(task, signum);
+            }
         }
     }
 }
@@ -792,8 +804,8 @@ pub(crate) fn dequeue_signal(queue: &PendingQueue, signum: u32, now: Option<u64>
 }
 
 /// `posixtimer_rearm_itimer`: if `signum` is SIGALRM, one was taken from
-/// shared pending set `key`, so restart the ITIMER_REALs that raised one there.
-/// Call it after the pending bit is cleared. `now` is for tests.
+/// pending set `key`, so restart the ITIMER_REAL that raised one there. Call it
+/// after the pending bit is cleared. `now` is for tests.
 pub(crate) fn sigalrm_dequeued(key: u64, signum: u32, now: Option<u64>) {
     if signum == SIGALRM && IT_REAL_RAISED.load(Ordering::Acquire) != 0 {
         restart_it_real(key, now);
@@ -869,27 +881,22 @@ pub fn __test_reset() {
     // Take the tables out under their locks and drop them after: dropping a
     // node cancels its hrtimer and may wait for a callback that needs a lock.
     let timers = TIMERS.lock().replace(Timers::default());
-    let nodes = core::mem::take(&mut *IT_REAL_NODES.lock());
-    with_itimers(BTreeMap::clear);
+    let real = core::mem::take(&mut *IT_REAL.lock());
     drop(timers);
-    drop(nodes);
+    drop(real);
 }
 
-/// Exit-time disarm: drop the dying task's interval timers so an expiry after
-/// exit can't raise a phantom signal into a dead tid (or, once pids recycle,
-/// the wrong process). Part of the `release_task_tables` teardown sweep.
-pub fn release_task_timers(task: u64) {
-    // Unhash under the locks, cancel (drop) after them.
-    let node = IT_REAL_NODES.lock().remove(&task);
-    if let Some(m) = ITIMERS.lock().as_mut() {
-        m.remove(&task);
-        refresh_itimer_counts_locked(m);
+/// Test hook — stop ITIMER_VIRTUAL and ITIMER_PROF of `task`'s process, which
+/// [`__test_reset`] does not know.
+#[doc(hidden)]
+pub fn __test_stop_cpu_itimers(task: u64) {
+    for which in [ITIMER_VIRTUAL, ITIMER_PROF] {
+        let _ = set_itimer(task, which, 0, 0);
     }
-    drop(node);
 }
 
-/// The process that owns the POSIX timers `task` makes and uses
-/// (`signal->posix_timers`).
+/// The process that owns the POSIX timers and the ITIMER_REAL that `task` uses
+/// (`task->signal`).
 fn owner_of(task: u64) -> u64 {
     crate::handlers::process_state_key(task)
 }
@@ -945,36 +952,40 @@ pub(crate) fn exit_itimers(task: u64) {
     }
 }
 
-/// The last thread of `leader`'s process exited.
+/// The last thread of `leader`'s process exited (`do_exit` at `group_dead`). Its
+/// ITIMER_VIRTUAL and ITIMER_PROF end with its CPU clocks
+/// ([`crate::cpu_timer::CpuTimers::close`]).
 pub(crate) fn release_process_timers(leader: u64) {
     exit_itimers(leader);
-    let table = with_timers(|timers| timers.tables.remove(&owner_of(leader)));
+    let owner = owner_of(leader);
+    let table = with_timers(|timers| timers.tables.remove(&owner));
+    let real = IT_REAL.lock().remove(&owner);
+    // Dropped after the lock: that cancels the hrtimer, waiting out a running
+    // callback.
     drop(table);
+    drop(real);
 }
 
-/// Test hook — directly arm a task's ITIMER_REAL slot, bypassing the
-/// `setitimer` syscall path (which needs a TrapContext + user-memory
-/// copy). Lets the in-kernel test drive `itimer_real_check_due_irq`
-/// deterministically.
+/// Test hook — set the ITIMER_REAL of `task`'s process without starting its
+/// hrtimer, so that a test drives `itimer_real_check_due_irq` itself.
 #[doc(hidden)]
 pub fn __test_arm_itimer_real(task: u64, next_fire_ns: u64, interval_ns: u64) {
-    let slot = Itimer::new(task, next_fire_ns, interval_ns);
-    with_itimers(|m| m.entry(task).or_default()[ITIMER_REAL as usize] = slot);
+    with_it_real(task, |real| real.set(next_fire_ns, interval_ns));
 }
 
-/// Test hook — read a task's ITIMER_REAL next-fire deadline (0 = disarmed).
+/// Test hook — when the ITIMER_REAL of `task`'s process fires (0 = disarmed).
 #[doc(hidden)]
 pub fn __test_itimer_real_next_fire(task: u64) -> u64 {
-    with_itimers(|m| {
-        m.get(&task)
-            .map(|s| s[ITIMER_REAL as usize].next_fire_ns)
-            .unwrap_or(0)
-    })
+    let owner = owner_of(task);
+    IT_REAL
+        .lock()
+        .get(&owner)
+        .map_or(0, |real| real.next_fire_ns)
 }
 
 fn with_timers<R>(f: impl FnOnce(&mut Timers) -> R) -> R {
-    // Match the interval-timer path below: the normal boot path does not call
-    // `posix_timer_init`, so the first timer_create(2) must stand the table up.
+    // The normal boot path does not call `posix_timer_init`, so the first
+    // timer_create(2) must stand the table up.
     f(TIMERS.lock().get_or_insert_with(Timers::default))
 }
 
@@ -1922,177 +1933,214 @@ fn nanosleep_block(
     }
 }
 
-// ── setitimer / getitimer / alarm (ITIMER_REAL → SIGALRM) ────────────
+// ── setitimer / getitimer / alarm ────────────────────────────────────
 //
-// BSD-derived interval timers. Linux has three `which` slots:
-//   ITIMER_REAL    (0) — wall-clock; delivers SIGALRM.
-//   ITIMER_VIRTUAL (1) — user CPU time; delivers SIGVTALRM.
-//   ITIMER_PROF    (2) — user+sys CPU time; delivers SIGPROF.
-// ITIMER_REAL is a per-task hrtimer (`it_real_fn`). VIRTUAL/PROF are CPU-clock
-// timers: their `next_fire_ns` is a deadline on the owning task's CPU
-// time (user for VIRTUAL, user+sys for PROF), not the monotonic clock,
-// and they are checked from the timer tick for the
-// CURRENTLY RUNNING task only ([`itimer_cpu_tick`]) — a parked task's
-// CPU clock does not advance, so there is nothing to pump for it. That
-// is Linux's shape too: `run_posix_cpu_timers` samples from the tick in
-// the task's own context.
-//
-// Divergence, documented: Linux itimers live on the shared signal
-// struct (process-wide); NARF keys them per arming task. A VIRTUAL/PROF
-// timer here measures the arming thread's CPU clock, not the thread
-// group's sum.
+// `kernel/time/itimer.c`. The three timers belong to the process
+// (`signal_struct`): whichever thread sets one, all of them see it, it outlives
+// that thread, and any thread may take its signal. fork does not copy them, and
+// execve keeps them.
+//   ITIMER_REAL    (0) — wall-clock time; SIGALRM. An hrtimer (`it_real_fn`).
+//   ITIMER_VIRTUAL (1) — user time of all threads; SIGVTALRM.
+//   ITIMER_PROF    (2) — user and system time of all threads; SIGPROF.
+// The last two are kept with the POSIX timers on the process's CPU clocks
+// (`CpuTimers::set_itimer`), and the tick expires them ([`cpu_timer_tick`]).
 
-const ITIMER_REAL: u64 = 0;
-const ITIMER_VIRTUAL: u64 = 1;
-const ITIMER_PROF: u64 = 2;
+const ITIMER_REAL: i32 = 0;
+const ITIMER_VIRTUAL: i32 = 1;
+const ITIMER_PROF: i32 = 2;
 const SIGVTALRM: u32 = 26;
 const SIGPROF: u32 = 27;
 
-/// One `which` slot's armed state. `itimerval` carries microseconds,
-/// not nanoseconds — converted to ns on the way in.
-#[derive(Debug, Clone, Copy, Default)]
-struct Itimer {
+/// A process's ITIMER_REAL (`signal_struct::{real_timer, it_real_incr}`). Drop
+/// it with no timer-table lock held ([`KTimer`]).
+#[derive(Debug)]
+struct RealTimer {
+    node: Box<KTimer>,
     /// Absolute monotonic-ns deadline for the next fire; 0 = disarmed.
     next_fire_ns: u64,
     /// Re-arm interval in ns; 0 = one-shot.
     interval_ns: u64,
-    /// A periodic ITIMER_REAL expired, and is not running until a SIGALRM is
-    /// taken from the process's shared set, `key`. Counted in
-    /// [`IT_REAL_RAISED`].
+    /// Periodic and expired: it does not run until a SIGALRM is taken from the
+    /// process's shared set. Counted in [`IT_REAL_RAISED`]; change it with
+    /// [`Self::set_raised`].
     raised: bool,
-    key: u64,
 }
 
-impl Itimer {
-    /// `task`'s slot, armed. Takes the task tables' locks: call it before
-    /// taking `ITIMERS`.
-    fn new(task: u64, next_fire_ns: u64, interval_ns: u64) -> Self {
-        Self {
-            next_fire_ns,
-            interval_ns,
-            raised: false,
-            key: crate::handlers::shared_pending_key(task),
+/// Processes whose ITIMER_REAL has `raised` set: whether taking a SIGALRM has
+/// one to look for.
+static IT_REAL_RAISED: AtomicU64 = AtomicU64::new(0);
+
+/// By process ([`owner_of`]), from its first `setitimer` or `alarm` on.
+static IT_REAL: IrqSafeSpinLock<BTreeMap<u64, RealTimer>> = IrqSafeSpinLock::new(BTreeMap::new());
+
+impl RealTimer {
+    fn set_raised(&mut self, raised: bool) {
+        match (self.raised, raised) {
+            (false, true) => _ = IT_REAL_RAISED.fetch_add(1, Ordering::Release),
+            (true, false) => _ = IT_REAL_RAISED.fetch_sub(1, Ordering::Release),
+            _ => {}
         }
+        self.raised = raised;
+    }
+
+    /// The new value, or none for 0: then `it_real_incr` is 0 as well.
+    fn set(&mut self, next_fire_ns: u64, interval_ns: u64) {
+        self.set_raised(false);
+        self.next_fire_ns = next_fire_ns;
+        self.interval_ns = if next_fire_ns == 0 { 0 } else { interval_ns };
+    }
+
+    /// `itimer_get_remtime`: `(time left, interval)` at `now`. One that waits
+    /// for its SIGALRM to be taken does not run and reports 0. One that is due
+    /// has a microsecond left: 0 would mean disarmed.
+    fn left(&self, now: u64) -> (u64, u64) {
+        let left = match self.next_fire_ns {
+            0 => 0,
+            _ if self.raised => 0,
+            next => next.saturating_sub(now).max(1_000),
+        };
+        (left, self.interval_ns)
+    }
+
+    /// One expiry check at `now`. Returns whether SIGALRM is due. A deadline
+    /// still ahead is one that `setitimer` stored while the old one's callback
+    /// was on its way.
+    fn expire(&mut self, now: u64) -> bool {
+        if self.next_fire_ns == 0 || self.raised || now < self.next_fire_ns {
+            return false;
+        }
+        if self.interval_ns == 0 {
+            self.next_fire_ns = 0;
+        } else {
+            self.set_raised(true);
+        }
+        true
     }
 }
 
-/// ITIMER_REAL slots with `raised` set: whether taking a SIGALRM has one to
-/// look for. Changes under the `ITIMERS` lock.
-static IT_REAL_RAISED: AtomicU64 = AtomicU64::new(0);
+impl Drop for RealTimer {
+    fn drop(&mut self) {
+        self.set_raised(false);
+    }
+}
 
-/// Per-task `[ITIMER_REAL, ITIMER_VIRTUAL, ITIMER_PROF]`.
-static ITIMERS: IrqSafeSpinLock<Option<BTreeMap<u64, [Itimer; 3]>>> = IrqSafeSpinLock::new(None);
+/// Run `f` on the ITIMER_REAL of `task`'s process, with the table locked. Task
+/// context: the first use allocates it.
+fn with_it_real<R>(task: u64, f: impl FnOnce(&mut RealTimer) -> R) -> R {
+    // These read the task tables, so before the lock.
+    let owner = owner_of(task);
+    let signal = Destination {
+        target: owner,
+        thread_directed: false,
+        key: crate::handlers::shared_pending_key(task),
+        signum: SIGALRM,
+    };
+    let mut table = IT_REAL.lock();
+    f(table.entry(owner).or_insert_with(|| RealTimer {
+        node: KTimer::new(
+            owner,
+            ITIMER_REAL_ID,
+            signal,
+            ClockId::Monotonic,
+            it_real_fn,
+        ),
+        next_fire_ns: 0,
+        interval_ns: 0,
+        raised: false,
+    }))
+}
 
-/// Per-task ITIMER_REAL hrtimer (`signal_struct::real_timer`), created on the
-/// first arm. Separate from `ITIMERS` so the callback, which takes `ITIMERS`,
-/// never needs this lock.
-static IT_REAL_NODES: IrqSafeSpinLock<BTreeMap<u64, Box<KTimer>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-
-/// `it_real_fn`: a task's ITIMER_REAL hrtimer expired (hard IRQ). SIGALRM is
-/// process-directed (`kill_pid_info(SIGALRM, SEND_SIG_PRIV, leader)`).
+/// `it_real_fn`: a process's ITIMER_REAL hrtimer expired (hard IRQ).
 fn it_real_fn(t: &HrTimer) -> HrtimerRestart {
     // SAFETY: only `KTimer` nodes use this callback; `timer` is the first
     // field of the repr(C) struct.
     let k = unsafe { &*(t as *const HrTimer as *const KTimer) };
     if itimer_real_check_due_irq(k.owner, narf_scheduler::narf_time::monotonic_ns()) {
-        raise_sigalrm(k.owner);
+        raise_sigalrm(k.signal);
     }
     HrtimerRestart::NoRestart
 }
 
-/// One ITIMER_REAL expiry check at `now`. Returns whether SIGALRM is due. A
-/// deadline still ahead is one `setitimer` stored while the old one's callback
-/// was on its way, and has yet to program.
-fn expire_it_real(slot: &mut Itimer, now: u64) -> bool {
-    if slot.next_fire_ns == 0 || slot.raised || now < slot.next_fire_ns {
-        return false;
-    }
-    if slot.interval_ns == 0 {
-        slot.next_fire_ns = 0;
-    } else {
-        slot.raised = true;
-        IT_REAL_RAISED.fetch_add(1, Ordering::Release);
-    }
-    true
+/// The expiry step of [`it_real_fn`] for process `owner` at `now`: disarms a
+/// one-shot, leaves a periodic timer to whoever takes its SIGALRM
+/// ([`sigalrm_dequeued`]), and returns whether SIGALRM is due. Allocates and
+/// frees nothing.
+pub fn itimer_real_check_due_irq(owner: u64, now: u64) -> bool {
+    let mut table = IT_REAL.lock();
+    table.get_mut(&owner).is_some_and(|real| real.expire(now))
 }
 
-/// `posixtimer_rearm_itimer`: a SIGALRM was taken from shared pending set
-/// `key`, so restart the ITIMER_REALs that raised one there.
+/// `posixtimer_rearm_itimer`: a SIGALRM was taken from pending set `key`. If
+/// that is a process's shared set, restart the ITIMER_REAL that raised one
+/// there.
 fn restart_it_real(key: u64, now: Option<u64>) {
+    let Some(owner) = crate::handlers::shared_pending_owner(key) else {
+        return;
+    };
     let now = now.unwrap_or_else(narf_scheduler::narf_time::monotonic_ns);
-    // Held across the programming, as in `program_it_real`: a `setitimer`
-    // that stores its value meanwhile programs it after this.
-    let nodes = IT_REAL_NODES.lock();
-    let mut g = ITIMERS.lock();
-    for (task, slots) in g.iter_mut().flatten() {
-        let slot = &mut slots[ITIMER_REAL as usize];
-        if slot.raised && slot.key == key {
-            slot.raised = false;
-            IT_REAL_RAISED.fetch_sub(1, Ordering::Release);
-            slot.next_fire_ns = forward(slot.next_fire_ns, slot.interval_ns, now).1;
-            if let Some(node) = nodes.get(task) {
-                node.program(slot.next_fire_ns);
-            }
-        }
+    let mut table = IT_REAL.lock();
+    let Some(real) = table.get_mut(&owner).filter(|real| real.raised) else {
+        return;
+    };
+    real.set_raised(false);
+    real.next_fire_ns = forward(real.next_fire_ns, real.interval_ns, now).1;
+    real.node.program(real.next_fire_ns);
+}
+
+/// `do_setitimer` for ITIMER_REAL: run for `value` ns from now, or stop for 0.
+/// Returns the old `(time left, interval)`.
+fn set_it_real(task: u64, value: u64, interval: u64) -> (u64, u64) {
+    if value == 0 && !IT_REAL.lock().contains_key(&owner_of(task)) {
+        return (0, 0);
+    }
+    with_it_real(task, |real| {
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let old = real.left(now);
+        let next_fire_ns = match value {
+            0 => 0,
+            _ => now.saturating_add(value),
+        };
+        real.set(next_fire_ns, interval);
+        real.node.program(next_fire_ns);
+        old
+    })
+}
+
+/// The clock of ITIMER_VIRTUAL or ITIMER_PROF.
+fn itimer_clock(which: i32) -> cpu_timer::Which {
+    match which {
+        ITIMER_VIRTUAL => cpu_timer::Which::User,
+        _ => cpu_timer::Which::Total,
     }
 }
 
-/// (Re)program `task`'s ITIMER_REAL hrtimer from its slot (`do_setitimer`).
-/// Task context: the first arm allocates the node.
-fn program_it_real(task: u64) {
-    let signal = Destination {
-        target: task,
-        thread_directed: false,
-        key: crate::handlers::shared_pending_key(task),
-        signum: SIGALRM,
+/// `do_setitimer`, with `which` checked. Returns the old `(time left,
+/// interval)`.
+fn set_itimer(task: u64, which: i32, value: u64, interval: u64) -> (u64, u64) {
+    if which == ITIMER_REAL {
+        return set_it_real(task, value, interval);
+    }
+    let Some(process) = crate::task::process_cputime_of(task) else {
+        return (0, 0);
     };
-    let mut nodes = IT_REAL_NODES.lock();
-    let node = nodes.entry(task).or_insert_with(|| {
-        KTimer::new(task, ITIMER_REAL_ID, signal, ClockId::Monotonic, it_real_fn)
-    });
-    let next = with_itimers(|m| {
-        m.get(&task)
-            .map_or(0, |slots| slots[ITIMER_REAL as usize].next_fire_ns)
-    });
-    node.program(next);
+    let clock = itimer_clock(which);
+    let now = clock.of(process.group());
+    process.timers.set_itimer(clock, value, interval, now)
 }
 
-/// Count of armed ITIMER_VIRTUAL/ITIMER_PROF slots across all tasks — the
-/// per-tick fast gate for [`itimer_cpu_tick`]. Zero (nobody profiles) costs
-/// the tick one acquire load; the count is recomputed under the `ITIMERS`
-/// lock by every table mutation, so it can never go stale-high for longer
-/// than the next set/exit sweep and never stale-low at all.
-static CPU_ITIMERS_ARMED: AtomicU64 = AtomicU64::new(0);
-
-fn refresh_itimer_counts_locked(map: &BTreeMap<u64, [Itimer; 3]>) {
-    let cpu_armed = map
-        .values()
-        .flat_map(|slots| {
-            [
-                slots[ITIMER_VIRTUAL as usize].next_fire_ns,
-                slots[ITIMER_PROF as usize].next_fire_ns,
-            ]
-        })
-        .filter(|deadline| *deadline != 0)
-        .count() as u64;
-    CPU_ITIMERS_ARMED.store(cpu_armed, Ordering::Release);
-    let raised = map
-        .values()
-        .filter(|slots| slots[ITIMER_REAL as usize].raised)
-        .count() as u64;
-    IT_REAL_RAISED.store(raised, Ordering::Release);
-}
-
-fn with_itimers<R>(f: impl FnOnce(&mut BTreeMap<u64, [Itimer; 3]>) -> R) -> R {
-    // Lazily initialise — `posix_timer_init` is only called from the
-    // in-kernel test harness, not the boot path, so the real-boot
-    // arming syscalls must stand up the table themselves.
-    let mut g = ITIMERS.lock();
-    let m = g.get_or_insert_with(BTreeMap::new);
-    let result = f(m);
-    refresh_itimer_counts_locked(m);
-    result
+/// `do_getitimer`, with `which` checked: `(time left, interval)`.
+fn get_itimer(task: u64, which: i32) -> (u64, u64) {
+    if which == ITIMER_REAL {
+        let owner = owner_of(task);
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let table = IT_REAL.lock();
+        return table.get(&owner).map_or((0, 0), |real| real.left(now));
+    }
+    let Some(process) = crate::task::process_cputime_of(task) else {
+        return (0, 0);
+    };
+    let clock = itimer_clock(which);
+    process.timers.itimer(clock, clock.of(process.group()))
 }
 
 fn read_timeval(buf: &[u8; 16]) -> (i64, i64) {
@@ -2124,16 +2172,11 @@ fn ns_to_timeval(ns: u64) -> (i64, i64) {
     )
 }
 
-/// Snapshot a slot's remaining-value + interval into a 32-byte
-/// `struct itimerval` (it_interval then it_value).
-fn write_itimerval(out: &mut [u8; 32], slot: Itimer, now: u64) {
-    let remaining = if slot.next_fire_ns == 0 {
-        0
-    } else {
-        slot.next_fire_ns.saturating_sub(now)
-    };
-    let (is, iu) = ns_to_timeval(slot.interval_ns);
-    let (vs, vu) = ns_to_timeval(remaining);
+/// `put_itimerval`: `(time left, interval)` as a 32-byte `struct itimerval`
+/// (it_interval then it_value).
+fn write_itimerval(out: &mut [u8; 32], (left, interval): (u64, u64)) {
+    let (is, iu) = ns_to_timeval(interval);
+    let (vs, vu) = ns_to_timeval(left);
     write_timeval((&mut out[0..16]).try_into().unwrap(), is, iu);
     write_timeval((&mut out[16..32]).try_into().unwrap(), vs, vu);
 }
@@ -2221,37 +2264,21 @@ pub fn sys_setitimer(ctx: &mut dyn TrapContext) {
     };
 
     // Step 2 — `do_setitimer`'s `switch (which) { ... default: -EINVAL }`.
-    if !(0..=ITIMER_PROF as i32).contains(&which) {
+    if !(ITIMER_REAL..=ITIMER_PROF).contains(&which) {
         ctx.set_return(err(EINVAL));
         return;
     }
-    let which = which as usize;
 
     let task = current_task_id();
-    // REAL deadlines live on the monotonic clock; VIRTUAL/PROF deadlines on
-    // the task's own CPU clock (user / user+sys), advanced by
-    // `itimer_cpu_tick`. Sampled here so the armed value means "this much
-    // MORE user/CPU time", exactly like Linux's `it_virt_expires` bases.
-    let now = itimer_now_for(task, which);
-    let next_fire = if value_ns == 0 {
-        0
-    } else {
-        now.saturating_add(value_ns)
-    };
-
-    // Pre-create the task's pending-signal rows now (syscall context, where
-    // allocation is fine): the hard-IRQ `it_real_fn` raise only ever sets a
-    // bit in an existing row.
+    // Pre-create the process's pending-signal rows now (syscall context, where
+    // allocation is fine): the hard-IRQ raises only ever set a bit in an
+    // existing row.
     crate::handlers::ensure_signal_pending_slot(task);
-    let slot = Itimer::new(task, next_fire, interval_ns);
-    let prev = with_itimers(|m| core::mem::replace(&mut m.entry(task).or_default()[which], slot));
-    if which == ITIMER_REAL as usize {
-        program_it_real(task);
-    }
+    let old = set_itimer(task, which, value_ns, interval_ns);
 
     if old_ptr != 0 {
         let mut out = [0u8; 32];
-        write_itimerval(&mut out, prev, now);
+        write_itimerval(&mut out, old);
         // SAFETY: `old_ptr` is checked non-zero above and is a user address;
         // `copy_to_user` range-validates it and brackets the 32-byte write in
         // the SMAP window. Runs in the calling task's address space, not IRQ
@@ -2292,18 +2319,12 @@ pub fn sys_getitimer(ctx: &mut dyn TrapContext) {
     // `which` is `int`; only the low 32 bits reach the kernel.
     let which = args.arg0 as u32 as i32;
     let out_ptr = args.arg1;
-    if !(0..=ITIMER_PROF as i32).contains(&which) {
+    if !(ITIMER_REAL..=ITIMER_PROF).contains(&which) {
         ctx.set_return(err(EINVAL));
         return;
     }
-    let which = which as usize;
-    let task = current_task_id();
-    // Remaining time is deadline-minus-now ON THE SLOT'S OWN CLOCK —
-    // monotonic for REAL, this task's CPU clock for VIRTUAL/PROF.
-    let now = itimer_now_for(task, which);
-    let slot = with_itimers(|m| m.get(&task).map(|s| s[which]).unwrap_or_default());
     let mut out = [0u8; 32];
-    write_itimerval(&mut out, slot, now);
+    write_itimerval(&mut out, get_itimer(current_task_id(), which));
     // SAFETY: `out_ptr` is a user address; `copy_to_user` range-validates it
     // (NULL included → EFAULT) and brackets the 32-byte write in the SMAP
     // window. Runs in the calling task's address space, not IRQ context.
@@ -2357,204 +2378,21 @@ pub fn sys_alarm(ctx: &mut dyn TrapContext) {
     // `unsigned int seconds` — truncate, do not read the whole register.
     let secs = args.arg0 as u32 as u64;
     let task = current_task_id();
-    let now = narf_scheduler::narf_time::monotonic_ns();
-    let next_fire = if secs == 0 {
-        0
-    } else {
-        now.saturating_add(secs.saturating_mul(1_000_000_000))
-    };
-
     crate::handlers::ensure_signal_pending_slot(task);
-    let slot = Itimer::new(task, next_fire, 0);
-    let prev = with_itimers(|m| {
-        core::mem::replace(&mut m.entry(task).or_default()[ITIMER_REAL as usize], slot)
-    });
-    program_it_real(task);
-
-    let prev_remaining = if prev.next_fire_ns == 0 {
-        0
+    let (left, _) = set_it_real(task, secs.saturating_mul(1_000_000_000), 0);
+    // `alarm_setitimer`'s bump, verbatim: add a second only when the whole
+    // remainder is sub-second-but-nonzero (so a pending alarm never reports 0
+    // and looks unarmed), or when the sub-second part is at least half a
+    // second.
+    let sec = left / 1_000_000_000;
+    let nsec = left % 1_000_000_000;
+    let prev_remaining = if (sec == 0 && nsec != 0) || nsec >= 500_000_000 {
+        sec.saturating_add(1)
     } else {
-        // `alarm_setitimer`'s bump, verbatim: add a second only when the
-        // whole remainder is sub-second-but-nonzero (so a pending alarm
-        // never reports 0 and looks unarmed), or when the sub-second part
-        // is at least half a second.
-        let rem = prev.next_fire_ns.saturating_sub(now);
-        let sec = rem / 1_000_000_000;
-        let nsec = rem % 1_000_000_000;
-        if (sec == 0 && nsec != 0) || nsec >= 500_000_000 {
-            sec.saturating_add(1)
-        } else {
-            sec
-        }
+        sec
     };
     // The return type is `unsigned int`; Linux truncates the same way.
     ctx.set_return(SyscallReturn::ok(prev_remaining as u32 as u64));
-}
-
-/// Sleep-pump half for ITIMER_REAL — every task whose real-timer slot has
-/// expired. Called from `posix_timer_pump` under no lock nesting.
-fn itimer_pump_collect(now: u64) -> Vec<u64> {
-    let mut g = ITIMERS.lock();
-    let slots = g.iter_mut().flatten();
-    slots
-        .filter_map(|(task, slots)| {
-            expire_it_real(&mut slots[ITIMER_REAL as usize], now).then_some(*task)
-        })
-        .collect()
-}
-
-/// The ITIMER_REAL expiry step of `it_real_fn` for one task at `now`:
-/// disarms a one-shot, leaves a periodic timer to whoever takes its SIGALRM
-/// ([`sigalrm_dequeued`]), and returns whether SIGALRM is due. Alloc-free
-/// (IRQ-safe lock, no insert).
-pub fn itimer_real_check_due_irq(task: u64, now: u64) -> bool {
-    let mut g = ITIMERS.lock();
-    let map = match g.as_mut() {
-        Some(m) => m,
-        None => return false,
-    };
-    match map.get_mut(&task) {
-        Some(slots) => expire_it_real(&mut slots[ITIMER_REAL as usize], now),
-        None => false,
-    }
-}
-
-/// Sample `task`'s CPU clocks for the VIRTUAL (user) and PROF (user+sys)
-/// itimers, including the in-flight slice. Without the live slice a task
-/// spinning in user mode folds its counters only when something preempts
-/// it — so the very workload a profiling timer exists to sample would be
-/// the one whose clock lags a whole slice behind (same reasoning as
-/// `rlimit_cpu_tick`). Only meaningful for the CURRENT task: the slice
-/// belongs to the caller's CPU.
-///
-/// Uses the try-lock counter read so the timer-ISR caller can never
-/// deadlock against a registry holder; a miss just defers to the next
-/// tick.
-fn cpu_clocks_now_try(task: u64) -> Option<(u64, u64)> {
-    let times = crate::task::cpu_times_try(task)?;
-    Some((times.utime_ns, times.total_ns()))
-}
-
-/// The blocking-read variant for the task's own syscall context
-/// (`setitimer`/`getitimer`), where taking the registry lock is fine and a
-/// deferred answer is not.
-fn cpu_clocks_now(task: u64) -> (u64, u64) {
-    let times = crate::task::cpu_times(task);
-    (times.utime_ns, times.total_ns())
-}
-
-/// The reference instant a `which` slot's deadlines live on: monotonic ns
-/// for ITIMER_REAL, the task's CPU clock for VIRTUAL/PROF. Every
-/// remaining-time computation must use the slot's own clock or getitimer
-/// would report a REAL-sized remainder on a CPU timer.
-fn itimer_now_for(task: u64, which: usize) -> u64 {
-    if which == ITIMER_REAL as usize {
-        return narf_scheduler::narf_time::monotonic_ns();
-    }
-    let (virt, prof) = cpu_clocks_now(task);
-    if which == ITIMER_VIRTUAL as usize {
-        virt
-    } else {
-        prof
-    }
-}
-
-/// Timer-tick check of the CURRENT task's CPU itimers — what makes
-/// `setitimer(ITIMER_VIRTUAL/PROF)` actually fire. Mirrors Linux's
-/// `run_posix_cpu_timers`: sampled from the tick, in user or kernel mode, in
-/// the running task's own context, because a CPU clock only advances while its
-/// task runs (a parked owner needs no pump — its deadline cannot come due).
-///
-/// Alloc-free and IRQ-safe: one acquire load when nobody profiles, then a
-/// try-read of the CPU counters and an `IrqSafeSpinLock`ed slot advance;
-/// signals are raised via the alloc-free `raise_signal_pending_irq` (the
-/// slot was pre-seeded by `setitimer`). No wake is needed — the owner is
-/// the currently running task, and delivery happens on this trap's return
-/// to user.
-pub fn itimer_cpu_tick() {
-    if CPU_ITIMERS_ARMED.load(Ordering::Acquire) == 0 {
-        return;
-    }
-    let task = current_task_id();
-    if task == 0 {
-        return;
-    }
-    let Some((virt_now, prof_now)) = cpu_clocks_now_try(task) else {
-        return;
-    };
-    let (fire_virtual, fire_prof) = itimer_cpu_check_due(task, virt_now, prof_now);
-    // ITIMER_VIRTUAL/ITIMER_PROF expiries are process-directed
-    // (`check_cpu_itimer` -> `send_signal_locked(signo, SEND_SIG_PRIV, tsk,
-    // PIDTYPE_TGID)`).
-    if fire_virtual {
-        let _ = crate::handlers::raise_group_signal_irq(task, SIGVTALRM);
-    }
-    if fire_prof {
-        let _ = crate::handlers::raise_group_signal_irq(task, SIGPROF);
-    }
-}
-
-/// The slot-advance core of [`itimer_cpu_tick`], against SUPPLIED clock
-/// samples so a kernel test can drive expiry deterministically. Advances a
-/// periodic slot / disarms a one-shot under the `ITIMERS` lock and returns
-/// `(virtual_due, prof_due)`.
-fn itimer_cpu_check_due(task: u64, virt_now: u64, prof_now: u64) -> (bool, bool) {
-    let mut fire_virtual = false;
-    let mut fire_prof = false;
-    let mut g = ITIMERS.lock();
-    let Some(map) = g.as_mut() else {
-        return (false, false);
-    };
-    let Some(slots) = map.get_mut(&task) else {
-        return (false, false);
-    };
-    let mut disarmed = false;
-    for (which, now, fire) in [
-        (ITIMER_VIRTUAL as usize, virt_now, &mut fire_virtual),
-        (ITIMER_PROF as usize, prof_now, &mut fire_prof),
-    ] {
-        let slot = &mut slots[which];
-        if slot.next_fire_ns == 0 || now < slot.next_fire_ns {
-            continue;
-        }
-        if slot.interval_ns == 0 {
-            slot.next_fire_ns = 0;
-            disarmed = true;
-        } else {
-            let fires = ((now - slot.next_fire_ns) / slot.interval_ns).saturating_add(1);
-            slot.next_fire_ns = slot
-                .next_fire_ns
-                .saturating_add(slot.interval_ns.saturating_mul(fires));
-        }
-        *fire = true;
-    }
-    if disarmed {
-        // A one-shot just went away; republish the armed count so the
-        // fast gate can drop back to a single load.
-        refresh_itimer_counts_locked(map);
-    }
-    (fire_virtual, fire_prof)
-}
-
-/// Test hook — run the CPU-itimer due-check against supplied clocks.
-#[doc(hidden)]
-pub fn __test_itimer_cpu_check_due(task: u64, virt_now: u64, prof_now: u64) -> (bool, bool) {
-    itimer_cpu_check_due(task, virt_now, prof_now)
-}
-
-/// Test hook — the armed-count fast gate's current value.
-#[doc(hidden)]
-pub fn __test_cpu_itimers_armed() -> u64 {
-    CPU_ITIMERS_ARMED.load(Ordering::Acquire)
-}
-
-/// Test hook — directly arm a task's VIRTUAL/PROF slot (CPU-clock
-/// deadline), bypassing the syscall path, so a kernel test can drive
-/// [`itimer_cpu_tick`] against injected `__test_add_cpu_ns` time.
-#[doc(hidden)]
-pub fn __test_arm_itimer_cpu(task: u64, which: usize, next_fire_ns: u64, interval_ns: u64) {
-    let slot = Itimer::new(task, next_fire_ns, interval_ns);
-    with_itimers(|m| m.entry(task).or_default()[which] = slot);
 }
 
 /// Test hook — a SIGALRM of `task`'s process is taken at `now`.
@@ -2577,21 +2415,17 @@ pub fn __test_timer_queued(task: u64, id: Option<u32>) -> bool {
                 .get_mut(owner_of(task), id)
                 .is_some_and(|timer| timer.clock.is_running())
         }),
-        None => IT_REAL_NODES
-            .lock()
-            .get(&task)
-            .is_some_and(|node| node.timer.is_queued()),
+        None => {
+            let owner = owner_of(task);
+            let table = IT_REAL.lock();
+            table
+                .get(&owner)
+                .is_some_and(|real| real.node.timer.is_queued())
+        }
     }
 }
 
-/// Test hook — read a task's VIRTUAL/PROF next-fire deadline (0 = disarmed).
-#[doc(hidden)]
-pub fn __test_itimer_cpu_next_fire(task: u64, which: usize) -> u64 {
-    with_itimers(|m| m.get(&task).map(|s| s[which].next_fire_ns).unwrap_or(0))
-}
-
-/// Sleep-pump: walks every per-task timer table and fires expired
-/// signals via the existing `raise_signal_pending` path.
+/// Run the expiry step of every timer that is due.
 fn posix_timer_pump() {
     // Each POSIX timer's own clock, as its expiry reads it; ITIMER_REAL runs on
     // the kernel's counter clock.
@@ -2623,8 +2457,16 @@ fn pump_timers(timer_now: impl Fn(&Clock) -> Option<u64>, itimer_now: u64) {
     for (owner, id, signal) in expired {
         expire_timer(owner, id, signal, due);
     }
-    for task in itimer_pump_collect(itimer_now) {
-        raise_sigalrm(task);
+    let expired: Vec<Destination> = {
+        let mut table = IT_REAL.lock();
+        let due = table.values_mut().filter_map(|real| {
+            let due = real.expire(itimer_now);
+            due.then_some(real.node.signal)
+        });
+        due.collect()
+    };
+    for signal in expired {
+        raise_sigalrm(signal);
     }
 }
 
@@ -2674,10 +2516,11 @@ pub fn __test_run_pump_at(now: u64) {
 // were verified live during the SMP `chroot_run` investigation but had no unit
 // guard (only the syscall-ABI `setitimer`/`getitimer` smokes existed).
 
-/// A unique task id for the smokes — well outside any real PID so it can't
-/// collide with a live task's ITIMER_REAL slot in the shared `ITIMERS` map.
+/// A unique task id for the smokes — well outside any real one, so it can't
+/// collide with a live process's ITIMER_REAL, and below the tag bit of the
+/// shared pending sets' keys (`shared_pending_owner`).
 #[cfg(target_arch = "x86_64")]
-const ITIMER_SMOKE_TASK: u64 = 0xFEED_0000_0000_0001;
+const ITIMER_SMOKE_TASK: u64 = 0x0FED_0000_0000_0001;
 
 /// One-shot ITIMER_REAL: doesn't fire before its deadline, fires exactly at/
 /// after it, then DISARMS (next_fire_ns -> 0) and never re-fires.
@@ -2777,14 +2620,13 @@ narf_kernel_test::kernel_test_in!(
     smoke_itimer_real_periodic_rearms_and_catches_up
 );
 
-/// A check for a task with NO armed ITIMER_REAL slot is a no-op (returns
-/// false), never spuriously raising SIGALRM — the common case on every tick
-/// for tasks that never call `setitimer`/`alarm`.
+/// The expiry step of a process that has no ITIMER_REAL, or a disarmed one, is
+/// a no-op (returns false) and raises no SIGALRM.
 #[cfg(target_arch = "x86_64")]
 fn smoke_itimer_real_unarmed_never_fires() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     // A different unique id, left unarmed.
-    let task = 0xFEED_0000_0000_0002;
+    let task = ITIMER_SMOKE_TASK + 1;
     if itimer_real_check_due_irq(task, u64::MAX) {
         return TestResult::Fail("unarmed ITIMER_REAL spuriously fired");
     }
@@ -2808,14 +2650,13 @@ narf_kernel_test::kernel_test_in!(
 #[cfg(target_arch = "x86_64")]
 fn smoke_itimer_real_hrtimer_raises_sigalrm() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
-    let task = 0xFEED_0000_0000_0003;
+    let task = ITIMER_SMOKE_TASK + 2;
     // The kernel-test boot leaves the signal tables to the tests that use
     // them; stand them up so the seeded rows exist.
     crate::handlers::__test_signal_reset();
     crate::handlers::ensure_signal_pending_slot(task);
     let now = narf_scheduler::narf_time::monotonic_ns();
-    __test_arm_itimer_real(task, now + 1_000_000, 0);
-    program_it_real(task);
+    let _ = set_it_real(task, 1_000_000, 0);
     let sig = crate::handlers::sig_bit(SIGALRM);
     let end = now + 500_000_000;
     while crate::handlers::signal_pending_of(task) & sig == 0
@@ -2828,7 +2669,7 @@ fn smoke_itimer_real_hrtimer_raises_sigalrm() -> narf_kernel_test::TestResult {
     }
     let raised = crate::handlers::signal_pending_of(task) & sig != 0;
     let disarmed = __test_itimer_real_next_fire(task) == 0;
-    release_task_timers(task);
+    release_process_timers(task);
     crate::handlers::__test_signal_reset();
     if !raised {
         return TestResult::Fail("ITIMER_REAL's hrtimer never raised SIGALRM");

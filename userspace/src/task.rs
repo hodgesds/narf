@@ -991,8 +991,8 @@ pub fn thread_group_tids(pid: u64) -> alloc::vec::Vec<u64> {
 /// what it says.
 ///
 /// `try_lock`, because the only caller is the timer-tick hook and that runs
-/// in IRQ context — the same reason [`cpu_times_try`] exists. `None` is lock
-/// contention, and the caller simply rechecks on the next tick; a limit
+/// in IRQ context, where the code it interrupted may hold the lock. `None` is
+/// lock contention, and the caller simply rechecks on the next tick; a limit
 /// measured in whole seconds does not care about a missed sample.
 pub(crate) fn thread_group_cpu_ns_try(tid: u64) -> Option<u64> {
     let tasks = task_registry_shard(tid).tasks.try_lock()?;
@@ -1005,8 +1005,9 @@ pub(crate) fn thread_group_cpu_ns_try(tid: u64) -> Option<u64> {
 }
 
 /// Non-blocking form for timer-trap callers (the unix-latency-trace
-/// diagnostics and the CPU-itimer tick check). `None` means registry lock
-/// contention; an absent task is a successful zero snapshot.
+/// diagnostics). `None` means registry lock contention; an absent task is a
+/// successful zero snapshot.
+#[cfg(feature = "unix-latency-trace")]
 pub(crate) fn cpu_times_try(tid: u64) -> Option<narf_scheduler::TaskTimes> {
     let tasks = task_registry_shard(tid).tasks.try_lock()?;
     Some(

@@ -1262,7 +1262,7 @@ fn smoke_abi_tid_posix_timer_belongs_to_the_process() -> TestResult {
 
         set_task(SIB_TASK);
         let id = create(SIGUSR1 as u32, 0, 0, 8)?;
-        crate::posix_timer::release_task_timers(SIB_TASK);
+        crate::handlers::__test_release_task_tables(SIB_TASK);
         crate::task::release_task(SIB_TASK);
         set_task(LEADER_TASK);
         expire(id)?;

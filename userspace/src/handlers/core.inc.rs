@@ -16377,10 +16377,6 @@ fn release_task_tables(tid: u64) {
         m.remove(&tid);
     }
 
-    // Interval timers: a post-mortem expiry must not raise a phantom signal.
-    // POSIX timers are the process's and go with its last thread.
-    crate::posix_timer::release_task_timers(tid);
-
     // Linux kernel-AIO contexts: drop any io_setup'd contexts the task
     // never io_destroy'd, so a forgetful process doesn't leak them.
     aio::release_task_aio(tid);

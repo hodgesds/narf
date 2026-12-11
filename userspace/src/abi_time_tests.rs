@@ -1421,21 +1421,18 @@ fn smoke_abi_time_setitimer_pos() -> TestResult {
 kernel_test_in!("syscall_abi", smoke_abi_time_setitimer_pos);
 
 /// Run `body` with a 1 µs ITIMER_PROF armed for the harness task and its CPU
-/// clock already past it.
+/// clock already past it. A first expiry comes a tick (1 ms) later than asked.
 fn with_expired_itimer_prof(body: impl FnOnce() -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
         let period: [i64; 4] = [0, 1, 0, 1];
         if call(Syscall::Setitimer.raw(), a2(2, period.as_ptr() as u64, 0)) != Some(0) {
             return Err("setitimer(ITIMER_PROF) should return 0");
         }
-        let outcome = if crate::task::__test_add_cpu_ns(FAKE_TASK, 1_000_000, 0) {
+        if crate::task::__test_add_cpu_ns(FAKE_TASK, 2_000_000, 0) {
             body()
         } else {
             Err("the harness task has no CPU-time account")
-        };
-        // Later tests run as the same task.
-        let _ = call(Syscall::Setitimer.raw(), a2(2, 0, 0));
-        outcome
+        }
     })
 }
 

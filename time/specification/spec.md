@@ -277,7 +277,7 @@ behind nanosleep/clock_nanosleep, poll/ppoll/select/pselect/epoll_wait,
 futex and rt_sigtimedwait timeouts and the console byte-waker backstop, the
 scheduler's hrtick, and in `userspace/`: POSIX timers (`posix_timer_fn`, one
 hrtimer per timer on its clock's base), ITIMER_REAL (`it_real_fn`, one per
-task) and timerfd (`timerfd_tmrproc`, one per fd). Those three callbacks run
+process) and timerfd (`timerfd_tmrproc`, one per fd). Those three callbacks run
 in hard IRQ, take only IRQ-safe locks, raise their signal or readiness
 through alloc-free paths, and restart a periodic timer at its next expiry.
 ITIMER_VIRTUAL/PROF stay on the tick, as in Linux (`run_posix_cpu_timers`).

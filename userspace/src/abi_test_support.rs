@@ -234,8 +234,10 @@ pub fn teardown() {
     // failure. Resetting here fixes the class, not the one case.
     crate::handlers::__test_signal_reset();
     // So do timers: they would go on raising signals in the next case, and one
-    // whose signal was pending still counts as its sender.
+    // whose signal was pending still counts as its sender. The interval timers
+    // on the CPU clocks are in the harness task, which every case shares.
     crate::posix_timer::__test_reset();
+    crate::posix_timer::__test_stop_cpu_itimers(FAKE_TASK);
     crate::handlers::__test_mount_namespaces_reset();
     crate::handlers::__test_root_dir_reset();
     #[cfg(feature = "container")]
