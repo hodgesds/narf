@@ -221,7 +221,7 @@ fn check_quotactl_permission(subcmd: u32, kind: QuotaKind, id: u32) -> Result<()
             let ids = read_uidgid(task);
             let own = match kind {
                 QuotaKind::User => ids.euid == id,
-                QuotaKind::Group => ids.egid == id || read_groups(task).contains(&id),
+                QuotaKind::Group => ids.egid == id || in_supplementary_groups(task, id),
             };
             if own {
                 return Ok(());

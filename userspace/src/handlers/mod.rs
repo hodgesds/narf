@@ -40,6 +40,8 @@ use message_buffer::MessageBuffer;
 
 use narf_memory::{AddressSpace, HugeRegion, Region, RegionPerms, VirtAddr};
 
+use crate::cred::UidGid;
+
 use crate::{
     fd, RawFnHandler, SigDeliveryParams, Syscall, SyscallArgs, SyscallReturn, SyscallTable,
     TrapContext,

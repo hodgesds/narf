@@ -95,10 +95,7 @@ pub(crate) fn sys_setregid(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // write_uidgid only fails when the per-task uid/gid table is
-    // uninitialised — an internal condition unreachable for a live task.
-    // -EPERM is setregid(2)'s dominant failure, so it is the fold.
-    let ok = write_uidgid(task, |e| {
+    write_uidgid(task, |e| {
         if rgid != NOCHANGE {
             e.gid = rgid;
         }
@@ -111,9 +108,5 @@ pub(crate) fn sys_setregid(ctx: &mut dyn TrapContext) {
         }
         e.fsgid = e.egid;
     });
-    ctx.set_return(if ok {
-        SyscallReturn::ok(0)
-    } else {
-        errno_ret(EPERM)
-    });
+    ctx.set_return(SyscallReturn::ok(0));
 }

@@ -160,7 +160,10 @@ fn smoke_leader_exit_keeps_process_rows() -> TestResult {
             "the session went with the main thread",
         )?;
         let kept = crate::handlers::__test_prctl_subreaper_and_pdeathsig(LEADER);
-        check(kept == Some((true, 0)), "wrong prctl state kept")?;
+        check(
+            kept == Some((true, SIGHUP as u32)),
+            "wrong prctl state kept",
+        )?;
 
         // The last thread.
         check(
@@ -178,6 +181,132 @@ fn smoke_leader_exit_keeps_process_rows() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_leader_exit_keeps_process_rows);
+
+const UID: u64 = 1200;
+const GID: u64 = 1300;
+const GROUP: u32 = 1400;
+/// CAP_SETGID and CAP_SETUID.
+const SETID_CAPS: u64 = 1 << 6 | 1 << 7;
+
+/// The calling task drops to an ordinary user, as a service does.
+fn drop_privileges() -> Result<(), &'static str> {
+    let groups = [GROUP];
+    check(
+        call(Syscall::Setgroups.raw(), a1(1, groups.as_ptr() as u64)) == Some(0)
+            && call(Syscall::Setresgid.raw(), a2(GID, GID, GID)) == Some(0)
+            && call(Syscall::Setresuid.raw(), a2(UID, UID, UID)) == Some(0),
+        "could not drop privileges",
+    )
+}
+
+/// `task` is the user [`drop_privileges`] made of it, or root.
+fn check_user(task: u64, dropped: bool, msg: &'static str) -> Result<(), &'static str> {
+    let cred = crate::cred::snapshot(task);
+    let user = cred.ids.uid == UID as u32
+        && cred.ids.euid == UID as u32
+        && cred.ids.gid == GID as u32
+        && cred.caps.permitted == 0
+        && cred.caps.effective == 0
+        && cred.groups.as_deref() == Some(&[GROUP]);
+    let root = cred.ids.uid == 0 && cred.caps.permitted & SETID_CAPS == SETID_CAPS;
+    check(if dropped { user } else { root }, msg)
+}
+
+/// Linux `release_task` drops a task's credential, not its exit: a main thread
+/// that exits first keeps answering for the process with the credentials it
+/// had. They used to go at its exit, and the process looked like root, with
+/// every capability, for as long as it ran.
+fn smoke_leader_exit_keeps_credentials() -> TestResult {
+    with_group(|| {
+        set_task(LEADER);
+        drop_privileges()?;
+        leader_exits()?;
+        check_user(LEADER, true, "the process became root with its main thread")?;
+        check(
+            crate::task::__test_cached_identity(LEADER) == Some((PID, UID as u32, GID as u32)),
+            "wrong effective ids after the main thread's exit",
+        )?;
+        // What the lost credential made visible: its own user could not look
+        // at the process any more.
+        set_task(OTHER);
+        drop_privileges()?;
+        check(
+            crate::handlers::ptrace_may_access(OTHER, LEADER),
+            "the process's own user may not trace it",
+        )?;
+        // LEADER, a zombie, and OTHER. `release_task` ends that, not the exit.
+        let count = || crate::handlers::__test_nproc_count(UID as u32);
+        check(
+            count() == 2,
+            "a zombie does not count as a process of its user",
+        )?;
+        crate::task::release_task(LEADER);
+        check(
+            count() == 1,
+            "a released task still counts as a process of its user",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_leader_exit_keeps_credentials);
+
+/// `copy_creds` and `commit_creds`: threads start with one credential object,
+/// and a change by one of them gives only that thread a new one.
+fn smoke_threads_share_credentials_until_changed() -> TestResult {
+    with_group(|| {
+        crate::handlers::cred_fork(OTHER, LEADER);
+        set_task(LEADER);
+        check(
+            call(Syscall::Setresgid.raw(), a2(0, 0, 0)) == Some(0)
+                && call(Syscall::Setfsgid.raw(), a0(GID)) == Some(0),
+            "could not change a credential",
+        )?;
+        crate::handlers::cred_fork(LEADER, THREAD);
+        let shared = crate::cred::snapshot(LEADER);
+        check(
+            Arc::ptr_eq(&shared, &crate::cred::snapshot(THREAD)),
+            "a new thread has its own copy of the credential",
+        )?;
+
+        set_task(THREAD);
+        drop_privileges()?;
+        check_user(THREAD, true, "the thread kept its credential")?;
+        check_user(LEADER, false, "a thread changed another one's credential")?;
+        check(
+            Arc::ptr_eq(&shared, &crate::cred::snapshot(LEADER)),
+            "the other thread got a new credential",
+        )?;
+        check(
+            shared.ids.uid == 0 && shared.ids.fsgid == GID as u32,
+            "a published credential changed",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_threads_share_credentials_until_changed);
+
+/// An exec by another thread than the leader goes on with the credential of
+/// the thread that called it, also where the leader had dropped more.
+fn smoke_exec_takes_calling_threads_credentials() -> TestResult {
+    with_group(|| {
+        set_task(LEADER);
+        drop_privileges()?;
+        leader_exits()?;
+        set_task(THREAD);
+        check(
+            call(Syscall::Setfsgid.raw(), a0(GID)) == Some(0),
+            "setfsgid failed",
+        )?;
+        crate::handlers::exec_adopt_thread(THREAD, LEADER);
+        check_user(LEADER, false, "the exec kept the leader's credential")?;
+        check(
+            Arc::ptr_eq(
+                &crate::cred::snapshot(THREAD),
+                &crate::cred::snapshot(LEADER),
+            ),
+            "the exec did not take the thread's credential",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_exec_takes_calling_threads_credentials);
 
 /// A thread that is not the leader execs: the leader's task goes on with
 /// everything the thread had, and the process keeps what it had.

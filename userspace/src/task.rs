@@ -64,12 +64,12 @@ pub struct Task {
     /// POSIX pid (thread-group id). PIDs ARE reused after the cyclic
     /// allocator wraps, so pid-keyed state must be cleaned at reap.
     pub pid: AtomicU64,
-    /// Effective uid/gid packed as `uid | gid << 32` for the current-task
-    /// credential fast path. Linux reaches these through the immutable `cred`
-    /// pointer hanging directly off `current`; making a sharded B-tree lookup
-    /// for every permission-checked syscall is both slower and less faithful to
-    /// that shape. Rare credential writers update the pair with one atomic
-    /// store, so readers never observe a torn uid/gid combination.
+    /// This task's reference to its credential (`task_struct::real_cred`).
+    /// Only `crate::cred` touches it.
+    pub(crate) cred: crate::cred::CredSlot,
+    /// The effective uid/gid of `cred`, packed as `uid | gid << 32`, for the
+    /// current-task fast path: it needs no lock, and one atomic store updates
+    /// the pair, so readers never observe a torn uid/gid combination.
     effective_ids: AtomicU64,
     /// Cached process-group id in internal TaskId space.
     ///
@@ -282,6 +282,7 @@ impl Task {
             })
             .unwrap_or_default();
         process_cputime.join(&cputime);
+        let (cred, effective_ids) = crate::cred::CredSlot::new(tid);
         #[cfg(feature = "native-ring")]
         let (authority, authority_control) =
             narf_scheduler::create_user_authority(narf_scheduler::TaskId(tid))
@@ -295,7 +296,8 @@ impl Task {
             #[cfg(feature = "native-ring")]
             native_session: crate::handlers::NativeSessionSlot::new(),
             pid: AtomicU64::new(pid),
-            effective_ids: AtomicU64::new(0),
+            cred,
+            effective_ids: AtomicU64::new(pack_effective_ids(effective_ids)),
             process_group_id: AtomicU64::new(tid),
             process_group_pid: AtomicU64::new(pid),
             parent_pid: AtomicU64::new(PARENT_PID_UNMIRRORED),
@@ -664,8 +666,7 @@ pub(crate) fn __test_parent_pid(tid: u64) -> Option<u64> {
 
 /// Current task identity from the scheduler-published `Task`, without cloning
 /// its Arc or consulting the task/credential registries. The packed effective
-/// ids are updated by the same credential mutation funnel that updates the
-/// authoritative credential table.
+/// ids are updated with the credential itself.
 #[inline]
 pub(crate) fn current_cached_identity(expected_tid: u64) -> Option<(u64, u32, u32)> {
     let ptr = narf_scheduler::stackful::current_user_context().cast::<Task>();
@@ -699,21 +700,16 @@ pub(crate) fn __test_cached_identity(tid: u64) -> Option<(u64, u32, u32)> {
     task_get(tid).map(|task| cached_identity(&task))
 }
 
-/// Mirror a successful effective-credential mutation into the task-local
-/// current fast path. Cross-task writers are rare and retain the authoritative
-/// task registry lookup; current readers remain lock-free.
-pub(crate) fn cache_effective_ids(tid: u64, uid: u32, gid: u32) {
-    if let Some(task) = task_get(tid) {
-        task.effective_ids
-            .store(u64::from(uid) | (u64::from(gid) << 32), Ordering::Release);
-    }
+fn pack_effective_ids((uid, gid): (u32, u32)) -> u64 {
+    u64::from(uid) | (u64::from(gid) << 32)
 }
 
-/// Reset the mirror alongside the test-only credential table reset.
-#[doc(hidden)]
-pub(crate) fn reset_effective_ids() {
-    for task in task_registry_snapshot() {
-        task.effective_ids.store(0, Ordering::Release);
+impl Task {
+    /// Mirror the effective ids of the credential this task just got. The
+    /// caller holds the lock on the task's credential.
+    pub(crate) fn cache_effective_ids(&self, ids: (u32, u32)) {
+        self.effective_ids
+            .store(pack_effective_ids(ids), Ordering::Release);
     }
 }
 
@@ -1956,6 +1952,7 @@ pub fn release_task(tid: u64) -> Option<Arc<Task>> {
         owner.process_cputime.leave(&owner.cputime);
         owner.cpu_timers.close();
         owner.io_group.leave(&owner.io_accounting);
+        owner.cred.release();
     }
     // Every retained-target transaction takes this task's binding gate before
     // revalidating TASKS. Unregistration therefore needs no shared process

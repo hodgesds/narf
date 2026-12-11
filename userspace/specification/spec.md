@@ -3699,6 +3699,16 @@ handlers, thread groups, credentials, namespaces, and SysV semaphore undo
 state. Capability and domain objects remain governed by their explicit NARF
 derivation rules; compatibility cloning does not manufacture authority.
 
+A task's credential (Linux `struct cred`) is one immutable object: user and
+group ids, supplementary groups, capability sets and user namespace. Every
+task holds its own counted reference. A child, thread or process, starts with
+its parent's object; a call that changes a credential builds a new one and
+replaces the calling thread's reference alone, so nobody sees new ids with old
+capabilities. The reference goes when the task is released, not when it exits:
+a main thread that exits before the others answers for the process with the
+credential it had, and keeps its prctl state until the process ends. A zombie
+counts as one of its user's processes (`RLIMIT_NPROC`) until it is waited for.
+
 The umask is part of the filesystem context: a child starts with a copy of
 its parent's, and tasks cloned with `CLONE_FS` share one.
 
@@ -3723,7 +3733,7 @@ For this a leader that exits before its other threads stays on its kernel
 stack. It is a zombie and has no user address space; it runs again when an
 exec needs it, or leaves when the group is dead. The rows that belong to the
 process (process group, session, terminal, start time, OOM adjustment, core
-dump filter, subreaper flag) stay until the last thread is gone.
+dump filter, prctl state) stay until the last thread is gone.
 
 The child becomes runnable only after fallible validation, PID/TID allocation,
 namespace binding, pidfd installation, cgroup placement, and user-memory

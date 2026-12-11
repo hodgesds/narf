@@ -11036,7 +11036,7 @@ pub fn proc_task_info(
         cutime_ticks,
         cstime_ticks,
         starttime_ticks: task_start_ns(tid) / NS_PER_TICK,
-        // Effective uid/gid from the per-task credential table — surfaced as
+        // Effective uid/gid from the task's credential — surfaced as
         // the status Uid:/Gid: lines. Defaults to 0/0 (root) for tasks that
         // never called setuid/setgid, matching NARF's default identity.
         uid: {
@@ -11057,7 +11057,7 @@ pub fn proc_task_info(
         cpus_allowed: task_cpus_allowed(tid),
         nr_cpus: narf_lib::smp::cpu_count(),
         caps: {
-            // A task with no CAP_TABLE row reads the FULL set by design
+            // A task without a credential of its own has the FULL set by design
             // (`Caps::boot`), so init still reports unconfined — which is
             // what systemd's unit-capability check expects of PID 1, and
             // the reason the renderer hardcoded it. Everything that has

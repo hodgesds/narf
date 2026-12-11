@@ -104,7 +104,7 @@ pub(crate) fn sys_setresgid(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    let ok = write_uidgid(task, |e| {
+    write_uidgid(task, |e| {
         if rgid != NOCHANGE {
             e.gid = rgid;
         }
@@ -117,9 +117,5 @@ pub(crate) fn sys_setresgid(ctx: &mut dyn TrapContext) {
         // `new->fsgid = new->egid;` — the POSSIBLY-UPDATED effective gid.
         e.fsgid = e.egid;
     });
-    ctx.set_return(if ok {
-        SyscallReturn::ok(0)
-    } else {
-        errno_ret(EPERM)
-    });
+    ctx.set_return(SyscallReturn::ok(0));
 }

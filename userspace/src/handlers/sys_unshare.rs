@@ -132,11 +132,11 @@ pub(crate) fn sys_unshare(ctx: &mut dyn TrapContext) {
         // Linux preserves all kernel-global IDs and supplementary groups.
         // An empty map makes their userspace representation overflow IDs.
         let ids = read_uidgid(task);
-        let _ns = crate::namespaces::unshare_user(task, ids.euid, ids.egid);
+        let ns = crate::namespaces::new_child_user_ns(task, ids.euid, ids.egid);
         // `set_cred_user_ns`: full permitted/effective/bounding, empty
         // inheritable/ambient — worth everything inside the new namespace and
         // nothing outside it, because `capable()` is host-scoped.
-        set_cred_user_ns_caps(task);
+        set_cred_user_ns(task, ns);
         any = true;
     }
 

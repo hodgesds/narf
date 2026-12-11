@@ -8,10 +8,9 @@ use crate::abi_test_support::*;
 // ─────────────────────────────────────────────────────────────────────
 // Notes on the harness reality these tests pin:
 //
-// * The credential tables ARE reset before every case: `with_setup` runs
-//   `init_per_task_state()`, which calls `uidgid_init()` (clearing every
-//   credential shard) and `caps_init()` (clearing CAP_TABLE). A case may
-//   therefore drop privilege and rely on the next one starting privileged
+// * Credentials ARE reset before every case: `with_setup` runs
+//   `init_per_task_state()`, which calls `crate::cred::reset_all()`. A case
+//   may therefore drop privilege and rely on the next one starting privileged
 //   again.
 //
 //   This note used to say the opposite — that the tables were globals the
@@ -22,7 +21,7 @@ use crate::abi_test_support::*;
 //   "permission denied", so they passed whether or not the permission check
 //   existed. The `-1`-means-uninitialised shape is unreachable here.
 //
-// * A task with no CAP_TABLE entry reads back `Caps::boot()` — a full set —
+// * A task without a credential of its own has `Caps::boot()` — a full set —
 //   so the harness task starts PRIVILEGED. Reaching a
 //   `ns_capable_setid(CAP_SETUID)` arm therefore takes a real privilege
 //   drop first; see `drop_to_unprivileged_uid`.
@@ -173,7 +172,7 @@ fn smoke_abi_creds_current_ucred_task_cache() -> TestResult {
 
         crate::task::release_task(CHILD_TID);
         let _child = crate::task::Task::new_registered(CHILD_TID, CHILD_PID);
-        crate::handlers::uidgid_fork(FAKE_TASK, CHILD_TID);
+        crate::handlers::cred_fork(FAKE_TASK, CHILD_TID);
         let child = crate::task::__test_cached_identity(CHILD_TID)
             .ok_or("missing child Task credential mirror")?;
         crate::task::release_task(CHILD_TID);
@@ -195,9 +194,8 @@ kernel_test_in!("syscall_abi", smoke_abi_creds_current_ucred_task_cache);
 const NOCHANGE: u64 = u32::MAX as u64;
 
 // ── setuid ───────────────────────────────────────────────────────────
-// These used to accept "0 or -1", on the grounds that the uid/gid table
-// might not be initialised. `with_setup` runs `init_per_task_state`, which
-// calls `uidgid_init`, so it always is — and -1 is EPERM, so accepting it
+// These used to accept "0 or -1", on the grounds that the credentials
+// might not be initialised. They always are — and -1 is EPERM, so accepting it
 // meant the case would still pass if the privileged branch stopped working
 // altogether. That is the shape that hid the setfsuid/setregid/setresgid
 // bugs: a test that accepts the failure it is meant to rule out.
@@ -217,8 +215,7 @@ fn smoke_abi_creds_setuid_threaded_drop() -> TestResult {
         const UID: u64 = 1000;
         set_caps(CAP_SETUID_BIT, CAP_SETUID_BIT);
         crate::handlers::__test_register_thread(FAKE_TASK + 2, WORKER, FAKE_TASK);
-        crate::handlers::__test_cap_fork(FAKE_TASK, WORKER);
-        crate::handlers::uidgid_fork(FAKE_TASK, WORKER);
+        crate::handlers::cred_fork(FAKE_TASK, WORKER);
 
         // glibc's SIGSETXID handler runs the syscall in the worker before
         // the initiating thread runs it locally.
@@ -1367,7 +1364,7 @@ kernel_test_in!("syscall_abi", smoke_abi_creds_getrandom_neg);
 // ─────────────────────────────────────────────────────────────────────
 // Capability enforcement — security/commoncap.c + kernel/sys.c
 //
-// Before this existed, CAP_TABLE was an ABI round-trip store: capset
+// Before this existed, the capability store was an ABI round trip: capset
 // wrote whatever it was handed, and no syscall consulted the result. The
 // tests below pin the two halves that make it a credential instead of a
 // buffer — capset refusing to grant, and the call sites consulting it.
@@ -2111,7 +2108,7 @@ fn smoke_abi_caps_fork_inherits_the_credential() -> TestResult {
         // that did not inherit a dropped set would undo the drop.
         set_caps(CAP_SETGID_BIT, CAP_SETGID_BIT);
         const CHILD: u64 = 0xCA9F;
-        crate::handlers::__test_cap_fork(FAKE_TASK, CHILD);
+        crate::handlers::cred_fork(FAKE_TASK, CHILD);
         if !crate::handlers::__test_task_capable(CHILD, 6) {
             return Err("fork child did not inherit CAP_SETGID");
         }
