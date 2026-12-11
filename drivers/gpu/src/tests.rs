@@ -13703,9 +13703,11 @@ impl crate::amdgpu_gem::VramClear for FakeVramClear {
 
 /// A `NO_CPU_ACCESS` VRAM buffer on a card with VRAM past its BAR lands
 /// there: no CPU address or mapping, entries carrying its physical VRAM
-/// address, and the engine's clear as its KERNEL fence, which mapping it
-/// makes every job of the space wait for. Other VRAM buffers stay in the
-/// visible heap, and a hidden one falls back there when the rest is full.
+/// address, and — with `VRAM_CLEARED` — the engine's clear as its KERNEL
+/// fence, which mapping it makes every job of the space wait for. Linux
+/// clears only when asked, so without the flag there is no clear and no
+/// fence. Other VRAM buffers stay in the visible heap, and a hidden one
+/// falls back there when the rest is full.
 #[cfg(feature = "amdgpu")]
 fn smoke_amdgpu_gem_places_hidden_buffers_past_the_bar() -> TestResult {
     use crate::amdgpu_gem::{
@@ -13728,6 +13730,7 @@ fn smoke_amdgpu_gem_places_hidden_buffers_past_the_bar() -> TestResult {
         .map(|_| u32::from_le_bytes(create[0..4].try_into().unwrap()))
     };
     let hidden = u::AMDGPU_GEM_CREATE_NO_CPU_ACCESS;
+    let cleared = u::AMDGPU_GEM_CREATE_VRAM_CLEARED;
     let Ok(frame) = narf_memory::frame::alloc_pages_on(0, 2) else {
         return TestResult::Fail("setup: frames");
     };
@@ -13773,7 +13776,7 @@ fn smoke_amdgpu_gem_places_hidden_buffers_past_the_bar() -> TestResult {
     let gem = GemState::for_card(card);
     let vm = VmState::new();
     let result = (|| -> Result<(), &'static str> {
-        let h = create(&gem, 2 * P, hidden).map_err(|_| "hidden create")?;
+        let h = create(&gem, 2 * P, hidden | cleared).map_err(|_| "hidden create")?;
         let o = gem.object(h).ok_or("hidden object")?;
         if o.system() || o.cpu_visible() || o.phys() != 0 || o.gpu() != 0x1_1000_0000 {
             return Err("hidden buffer not past the BAR");
@@ -13824,7 +13827,7 @@ fn smoke_amdgpu_gem_places_hidden_buffers_past_the_bar() -> TestResult {
         }
         // A clear the engine refuses fails the create and frees the range.
         engine.refuse.store(true, Ordering::Relaxed);
-        if create(&gem, P, hidden).is_ok() || unmapped.available() != 2 * P {
+        if create(&gem, P, hidden | cleared).is_ok() || unmapped.available() != 2 * P {
             return Err("create survived a refused clear");
         }
         engine.refuse.store(false, Ordering::Relaxed);
