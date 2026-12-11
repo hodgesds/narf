@@ -568,7 +568,7 @@ impl DptLayout {
     }
     /// The framebuffer page DPT entry `index` maps at origin zero, `None` for
     /// a padding entry.
-    #[cfg(feature = "kernel-test")]
+    #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn source(self, index: u32) -> Option<u32> {
         self.source_at(index, 0, 0)
     }

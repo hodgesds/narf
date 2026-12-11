@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use narf_block::BlockDevice;
 use narf_filesystem::FsError;
 
-use super::dir::{ftype, splice};
+use super::dir::{check_dir_entry, ftype, splice};
 use super::htree::{self, DxRoot};
 use super::inode::{Inode, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
@@ -134,11 +134,61 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         }
     }
 
+    /// Verify a directory block's checksum on a READ path, as Linux
+    /// `ext4_readdir` / `ext4_find_entry` do before trusting its
+    /// entries (`ext4_dirblock_csum_verify`): a bit-flipped block
+    /// with valid structure is `BadChecksum`, never silently read.
+    /// Index blocks carry a `dx_tail` instead of the dirent tail, so
+    /// an indexed directory's root (logical 0, dx-root shape) and
+    /// interior nodes (a fake dirent spanning the block) verify as
+    /// HTREE blocks; every other block — leaves and linear
+    /// directories — verifies as a classic directory block. Without
+    /// metadata_csum there is nothing to verify.
+    pub(crate) fn verify_dir_block_for_read(
+        &self,
+        dir_no: u32,
+        dir: &Inode,
+        logical: u64,
+        block: &[u8],
+    ) -> Result<(), FsError> {
+        if !self.superblock.has_metadata_csum() {
+            return Ok(());
+        }
+        let dx_root_shape = block.len() >= 32
+            && u16::from_le_bytes([block[4], block[5]]) == 12
+            && usize::from(u16::from_le_bytes([block[16], block[17]])) == block.len() - 12
+            && block[24..28] == [0; 4]
+            && block[29] == 8;
+        let dx_node_shape = block.len() >= 8
+            && block[0..4] == [0; 4]
+            && usize::from(u16::from_le_bytes([block[4], block[5]])) == block.len();
+        let ok = if dir.is_htree() && ((logical == 0 && dx_root_shape) || dx_node_shape) {
+            metadata_csum::verify_htree_block_checksum(
+                &self.superblock,
+                dir_no,
+                dir.generation,
+                block,
+            )
+        } else {
+            metadata_csum::verify_directory_block_checksum(
+                &self.superblock,
+                dir_no,
+                dir.generation,
+                block,
+            )
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(FsError::BadChecksum)
+        }
+    }
+
     /// Check the `rmdir` emptiness invariant one retained folio-backed block
     /// at a time. Directory entries never cross filesystem-block boundaries,
     /// so flattening the entire inode is both unnecessary and harmful for
     /// large desktop directories.
-    async fn dir_is_empty(&self, inode: &Inode) -> Result<bool, FsError> {
+    async fn dir_is_empty(&self, dir_no: u32, inode: &Inode) -> Result<bool, FsError> {
         let size = inode.size as usize;
         let block_size = self.block_size();
         let mut base = 0usize;
@@ -150,8 +200,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 return Ok(false);
             }
             let block = self.read_block_view(physical).await?;
-            if !splice::is_dir_empty(&block[..valid]) {
-                return Ok(false);
+            self.verify_dir_block_for_read(dir_no, inode, logical, &block)?;
+            // A corrupt record is corruption, not emptiness: an
+            // over-long `rec_len` must not make a non-empty
+            // directory look empty to rmdir.
+            match splice::is_dir_empty(&block[..valid], self.superblock.inodes_count) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(()) => return Err(FsError::Corrupted),
             }
             base += valid;
         }
@@ -201,28 +257,23 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 continue;
             }
             let block = self.read_block_view(physical).await?;
-
+            // The block checksum is verified before any entry in it
+            // is trusted, and each record then passes the shared
+            // `__ext4_check_dir_entry` checks (alignment, minimal
+            // `rec_len`, name bounds, inode within `s_inodes_count`)
+            // before it can match: a corrupt block is `Corrupted`
+            // (EFSCORRUPTED) or `BadChecksum`, never a mis-walk to a
+            // garbage name or an out-of-range inode.
+            self.verify_dir_block_for_read(dir_no, parent_inode, logical, &block)?;
+            let buf = &block[..valid];
             let mut off = 0usize;
-            while off + 8 <= valid {
-                let inode = u32::from_le_bytes([
-                    block[off],
-                    block[off + 1],
-                    block[off + 2],
-                    block[off + 3],
-                ]);
-                let rec_len = u16::from_le_bytes([block[off + 4], block[off + 5]]) as usize;
-                let name_len = block[off + 6] as usize;
-                let file_type = block[off + 7];
-                if rec_len < 8 || off + rec_len > valid || name_len > rec_len.saturating_sub(8) {
-                    return Err(FsError::Io(narf_block::BlockError::IOError));
+            while off < valid {
+                let entry = check_dir_entry(buf, off, self.superblock.inodes_count)
+                    .ok_or(FsError::Corrupted)?;
+                if entry.inode != 0 && entry.name == name {
+                    return Ok((entry.inode, entry.file_type));
                 }
-                if inode != 0
-                    && name_len == name.len()
-                    && &block[off + 8..off + 8 + name_len] == name
-                {
-                    return Ok((inode, file_type));
-                }
-                off += rec_len;
+                off += entry.rec_len as usize;
             }
             base += valid;
         }
@@ -536,8 +587,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         } else {
             0
         };
-        let map = dx::make_map(&leaf, bs - csum_tail, version, &self.superblock.hash_seed)
-            .ok_or(FsError::Corrupted)?;
+        let map = dx::make_map(
+            &leaf,
+            bs - csum_tail,
+            version,
+            &self.superblock.hash_seed,
+            self.superblock.inodes_count,
+        )
+        .ok_or(FsError::Corrupted)?;
         let split = dx::split_point(&map, bs);
         if split == 0 || split >= map.len() {
             return Err(FsError::Corrupted);
@@ -879,30 +936,21 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 && blockbuf[0..4] == [0; 4]
                 && usize::from(u16::from_le_bytes([blockbuf[4], blockbuf[5]])) == bs
             {
+                // An interior index node: its `dx_tail` checksum is
+                // verified before it is passed over, like the root's.
+                self.verify_dir_block_for_read(dir_no, dir, i as u64, &blockbuf)?;
                 continue;
             }
             self.verify_directory_block_for_write(dir_no, dir, &blockbuf)?;
             let mut off = 0usize;
-            while off + 8 <= blockbuf.len() {
-                let inode = u32::from_le_bytes([
-                    blockbuf[off],
-                    blockbuf[off + 1],
-                    blockbuf[off + 2],
-                    blockbuf[off + 3],
-                ]);
-                let rec_len = u16::from_le_bytes([blockbuf[off + 4], blockbuf[off + 5]]) as usize;
-                let name_len = blockbuf[off + 6] as usize;
-                let file_type = blockbuf[off + 7];
-                if rec_len < 8 || off + rec_len > blockbuf.len() || 8 + name_len > rec_len {
-                    return Err(FsError::Corrupted);
-                }
-                if inode != 0
-                    && name_len == name.len()
-                    && &blockbuf[off + 8..off + 8 + name_len] == name
-                {
+            while off < blockbuf.len() {
+                let entry = check_dir_entry(&blockbuf, off, self.superblock.inodes_count)
+                    .ok_or(FsError::Corrupted)?;
+                if entry.inode != 0 && entry.name == name {
+                    let (inode, file_type) = (entry.inode, entry.file_type);
                     return Ok((phys, blockbuf, off, inode, file_type));
                 }
-                off += rec_len;
+                off += entry.rec_len as usize;
             }
         }
         Err(FsError::NotFound)
@@ -1149,7 +1197,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             return Err(FsError::InvalidPath);
         }
         // Empty check.
-        if !self.dir_is_empty(&target).await? {
+        if !self.dir_is_empty(target_ino, &target).await? {
             return Err(FsError::Busy);
         }
         // Delete the dirent, free data blocks + inode, drop parent's
@@ -1289,7 +1337,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
                 // empty (`ext4_empty_dir` → -ENOTEMPTY, which `rename_errno`
                 // maps from `Busy`). Checked before any dirent changes so a
                 // refused rename leaves both directories untouched.
-                if victim_inode.is_dir() && !self.dir_is_empty(&victim_inode).await? {
+                if victim_inode.is_dir() && !self.dir_is_empty(victim_ino, &victim_inode).await? {
                     return Err(FsError::Busy);
                 }
                 Some((victim_ino, victim_inode))
@@ -1409,13 +1457,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if checked.is_err() {
             return Err(FsError::BadChecksum);
         }
-        let dot = usize::from(u16::from_le_bytes([blockbuf[4], blockbuf[5]]));
-        if dot + 10 > blockbuf.len()
-            || blockbuf[6] != 1
-            || blockbuf[8] != b'.'
-            || blockbuf[dot + 6] != 2
-            || &blockbuf[dot + 8..dot + 10] != b".."
-        {
+        // "." and ".." must be well-formed records before ".."'s
+        // inode is rewritten: an unchecked `rec_len` for "." would
+        // aim the write into the middle of some other record.
+        let dot_entry = check_dir_entry(&blockbuf, 0, self.superblock.inodes_count)
+            .ok_or(FsError::Corrupted)?;
+        let dot = dot_entry.rec_len as usize;
+        let dotdot_entry = check_dir_entry(&blockbuf, dot, self.superblock.inodes_count)
+            .ok_or(FsError::Corrupted)?;
+        if dot_entry.name != b"." || dotdot_entry.name != b".." {
             return Err(FsError::Corrupted);
         }
         blockbuf[dot..dot + 4].copy_from_slice(&parent.to_le_bytes());
@@ -1707,26 +1757,23 @@ mod dx {
         usable: usize,
         version: u8,
         seed: &[u32; 4],
+        inodes_count: u32,
     ) -> Option<Vec<MapEntry>> {
         let mut map = Vec::new();
         let mut off = 0usize;
-        while off + 8 <= usable {
-            let inode = u32_at(leaf, off);
-            let rec_len = usize::from(u16_at(leaf, off + 4));
-            let name_len = usize::from(leaf[off + 6]);
-            if rec_len < 8 || rec_len % 4 != 0 || off + rec_len > usable || 8 + name_len > rec_len {
-                return None;
-            }
-            if inode != 0 && name_len != 0 {
-                let name = &leaf[off + 8..off + 8 + name_len];
-                let hash = htree::ext4fs_dirhash(name, version, seed)?.hash;
+        while off < usable {
+            // The shared read-side checks, inode bound included: a
+            // corrupt leaf must not be repacked into two leaves.
+            let entry = super::super::dir::check_dir_entry(&leaf[..usable], off, inodes_count)?;
+            if entry.inode != 0 {
+                let hash = htree::ext4fs_dirhash(entry.name, version, seed)?.hash;
                 map.push(MapEntry {
                     hash,
                     offset: off,
-                    size: rec_len,
+                    size: entry.rec_len as usize,
                 });
             }
-            off += rec_len;
+            off += entry.rec_len as usize;
         }
         map.sort_by_key(|e| e.hash);
         Some(map)

@@ -699,6 +699,23 @@ impl PipeWrite {
         self.packetized.store(packetized, Ordering::Release);
     }
 
+    /// Deliver EOF to the reader while keeping this write end open (Linux
+    /// `wait_for_dump_helpers`' `pipe->writers--`): the reader's next read
+    /// returns 0 once the ring drains, exactly as if the last writer had
+    /// closed — but the end itself stays alive so the caller can wait for
+    /// the reader to close (`POLL_ERR` on this end's readiness cell) instead
+    /// of exiting. The only caller is the core dumper's
+    /// `core_pipe_limit` wait; nothing must write through this end after
+    /// this call (a later write would land in a ring the reader has
+    /// already seen EOF on).
+    pub(crate) fn shutdown_write(&self) {
+        self.shared.writer_closed.store(true, Ordering::Release);
+        // Same publication as `PipeWrite::drop`: latch POLL_HUP and wake a
+        // reader parked on POLL_IN|POLL_HUP so it runs read()→0=EOF.
+        self.shared.publish_close();
+        narf_net::readiness::bump_generation();
+    }
+
     /// Linux-shaped `write(2)` path. Reader/room checks precede user access,
     /// and writes larger than `PIPE_BUF` are copied and committed one page at
     /// a time. Thus a closed reader wins over a bad source (`EPIPE`), a full

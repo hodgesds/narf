@@ -431,10 +431,13 @@ impl Journal {
         &self.sb
     }
 
-    /// `wrap`.
+    /// `wrap`. Wrapping, as C's unsigned arithmetic is: a corrupt
+    /// superblock (or a fast-commit-adjusted `last`) can leave
+    /// `last <= first`, and the recovery lap guard, not a panic, is
+    /// what ends such a pass.
     fn wrap(&self, block: u32) -> u32 {
         if block >= self.last {
-            block - (self.last - self.first)
+            block.wrapping_sub(self.last.wrapping_sub(self.first))
         } else {
             block
         }
@@ -1043,7 +1046,7 @@ impl Journal {
     /// counts them; with every commit checkpointed at once the whole log is
     /// free between transactions.
     pub fn log_len(&self) -> u32 {
-        self.last - self.first
+        self.last.saturating_sub(self.first)
     }
 
     /// The blocks one transaction of `blocks` filesystem blocks and
@@ -1243,6 +1246,15 @@ fn check_superblock(
         return Err(JournalError::Invalid);
     }
     if sb.first() == 0 || sb.first() >= total_len {
+        return Err(JournalError::Invalid);
+    }
+    // Linux checks `s_first` only against the journal inode's length
+    // here and rejects `first >= maxlen` later, in `journal_reset`
+    // (its `first + JBD2_MIN_JOURNAL_BLOCKS > last + 1` bound), after
+    // recovery has already run `wrap()` over the inverted range.
+    // No valid journal has an empty log range, so refuse it at load
+    // instead of letting recovery walk it.
+    if sb.first() >= sb.maxlen() {
         return Err(JournalError::Invalid);
     }
     if !sb.v2() {

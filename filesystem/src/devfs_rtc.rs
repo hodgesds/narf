@@ -24,12 +24,12 @@
 //!
 //! ## Time source
 //!
-//! `RTC_RD_TIME` reports NARF's current wall-clock time
-//! ([`narf_time::wall::now_wall`], UNIX seconds) converted to
-//! broken-down **UTC** via the Howard Hinnant civil-from-days algorithm
-//! (RTC is conventionally UTC). `RTC_SET_TIME` validates the time and is
-//! otherwise ignored (returns 0) — NARF treats the RTC as read-mostly,
-//! like most VMs.
+//! `RTC_RD_TIME` reports the RTC hardware's own time (the wall clock
+//! when no RTC hardware is registered) converted to broken-down form via
+//! the Howard Hinnant civil-from-days algorithm. `RTC_SET_TIME` writes
+//! the hardware clock and does not step the system clock, as in Linux;
+//! with no hardware it fails with EINVAL. Both live in
+//! [`crate::rtc_class`].
 //!
 //! ## Alarms and interrupts
 //!
@@ -193,11 +193,18 @@ pub fn rtc_time_from_unix(secs: i64) -> RtcTime {
     }
 }
 
-/// Current wall-clock time as broken-down UTC. Reads
-/// [`narf_time::wall::now_wall`] (UNIX seconds since epoch).
+/// The RTC's current time as broken-down form: the hardware clock via
+/// [`crate::rtc_class::read_time`] (Linux's sysfs `date` / `time` /
+/// `since_epoch` all read the RTC), the wall clock when there is no
+/// hardware or its read fails (the sysfs show functions cannot return
+/// the errno Linux would).
 fn now_rtc_time() -> RtcTime {
-    let w = narf_time::wall::now_wall();
-    rtc_time_from_unix(w.secs)
+    rtc_time_from_unix(now_rtc_secs())
+}
+
+/// [`now_rtc_time`] in seconds.
+fn now_rtc_secs() -> i64 {
+    crate::rtc_class::read_time().unwrap_or_else(|_| narf_time::wall::now_wall().secs)
 }
 
 // ── /dev/rtc0 device node ─────────────────────────────────────────────
@@ -292,7 +299,7 @@ pub fn sysfs_date_string() -> alloc::string::String {
     )
 }
 
-/// Format the current wall-clock as `HH:MM:SS` for the sysfs `time`
+/// Format the RTC's current time as `HH:MM:SS` for the sysfs `time`
 /// attr. Linux ref: `drivers/rtc/sysfs.c::time_show`.
 pub fn sysfs_time_string() -> alloc::string::String {
     let t = now_rtc_time();
@@ -302,8 +309,7 @@ pub fn sysfs_time_string() -> alloc::string::String {
 /// UNIX-seconds string for the sysfs `since_epoch` attr.
 /// Linux ref: `drivers/rtc/sysfs.c::since_epoch_show`.
 pub fn sysfs_since_epoch_string() -> alloc::string::String {
-    let w = narf_time::wall::now_wall();
-    alloc::format!("{}\n", w.secs)
+    alloc::format!("{}\n", now_rtc_secs())
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────

@@ -749,6 +749,11 @@ fn write_core_pipe_limit(v: &str) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Set `kernel.core_pipe_limit`, as a write to the sysctl file does.
+pub fn set_core_pipe_limit(limit: u32) -> Result<(), FsError> {
+    write_core_pipe_limit(&format!("{limit}"))
+}
+
 /// Linux `POWEROFF_CMD_PATH_LEN`: the buffer behind `kernel.poweroff_cmd`,
 /// NUL included.
 pub const POWEROFF_CMD_PATH_LEN: usize = 256;

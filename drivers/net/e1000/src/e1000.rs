@@ -3366,11 +3366,17 @@ impl E1000 {
             };
             if let Some(reason) = rx_drop_reason(&desc) {
                 count_rx_drop(self.ifname(), reason);
-                // Rearm the dropped descriptor: clear status, leave
-                // addr as-is. RDT advances below once a deliverable
-                // frame is found, or on the empty-exit above.
+                // Rearm the dropped descriptor from the pool's
+                // known address, never `desc.addr`: the descriptor
+                // is device-written, so its addr field is
+                // untrusted and copying it back would aim the next
+                // frame's DMA at a device-chosen address (#1288).
+                // Linux e1000e re-arms from its buffer-info array
+                // the same way. RDT advances below once a
+                // deliverable frame is found, or on the empty-exit
+                // above.
                 let new_desc = RxDesc {
-                    addr: desc.addr,
+                    addr: self.rx_pool[head].dma_addr().raw(),
                     length: 0,
                     csum: 0,
                     status: 0,
@@ -3388,19 +3394,21 @@ impl E1000 {
                 dropped += 1;
                 continue;
             }
-            // Copy out the payload.
+            // Copy out the payload from the pool buffer this
+            // descriptor was armed with — never from `desc.addr`,
+            // which the device wrote and could point at arbitrary
+            // physical memory to exfiltrate it into the stack
+            // (#1288). Linux e1000e reads through its buffer-info
+            // array, not the descriptor's address field.
             let len = (desc.length as usize).min(out.len()).min(RX_BUF_LEN);
-            let buf_phys = desc.addr;
+            let page = self.rx_pool[head].cpu_ptr_at::<u8>(0);
             for (i, b) in out.iter_mut().enumerate().take(len) {
-                // SAFETY: the RX buffer at `buf_phys` is an identity-mapped DMA
-                // buffer the device filled; `i < len <= RX_BUF_LEN`, so the byte
-                // address `buf_phys + i` stays within that buffer.
-                // SAFETY: Valid MMIO bounds or trusted driver environment
-                *b = unsafe {
-                    core::ptr::read_volatile(
-                        narf_memory::PhysAddr::new(buf_phys + i as u64).kernel_ptr::<u8>(),
-                    )
-                };
+                // SAFETY: `page` is the base of the `rx_pool[head]`
+                // DMA buffer (RX_BUF_LEN allocation) the device
+                // filled; `i < len <= RX_BUF_LEN`, so the byte
+                // stays within that buffer. `read_volatile`: DMA
+                // memory written by the device.
+                *b = unsafe { core::ptr::read_volatile(page.add(i)) };
             }
             // VLAN: hardware stripped the tag and recorded the TCI in
             // `special` (SDM §3.2). Restore the wire format in the
@@ -3412,9 +3420,10 @@ impl E1000 {
             } else {
                 len
             };
-            // Rearm the descriptor: clear status, leave addr as-is.
+            // Rearm the descriptor from the pool's known address
+            // (see the drop path above; #1288).
             let new_desc = RxDesc {
-                addr: buf_phys,
+                addr: self.rx_pool[head].dma_addr().raw(),
                 length: 0,
                 csum: 0,
                 status: 0,
@@ -3521,11 +3530,13 @@ impl E1000 {
                 let frame = unsafe { core::slice::from_raw_parts_mut(page, deliver_len) };
                 f(frame);
             }
-            // Re-arm the descriptor: clear status, keep the same buffer
-            // address. The final compiler fence orders every descriptor write
-            // before the single tail doorbell below.
+            // Re-arm the descriptor from the pool's known address,
+            // never the device-written `desc.addr` (#1288; Linux
+            // e1000e re-arms from its buffer-info array). The final
+            // compiler fence orders every descriptor write before
+            // the single tail doorbell below.
             let new_desc = RxDesc {
-                addr: desc.addr,
+                addr: self.rx_pool[head].dma_addr().raw(),
                 length: 0,
                 csum: 0,
                 status: 0,
@@ -6694,6 +6705,146 @@ mod tests {
     kernel_test_in!(
         "drivers/net/e1000",
         smoke_e1000_rx_desc_sample_never_mixes_occupants
+    );
+
+    /// Hostile-device RX (#1288): the descriptor's addr field is
+    /// device-written. Forge it to point at a sentinel buffer and
+    /// verify both RX paths still deliver the pool buffer's bytes
+    /// and re-arm with the pool address — a NIC must not be able
+    /// to exfiltrate arbitrary RAM into the stack or redirect the
+    /// next frame's DMA. Linux e1000e reads/re-arms through its
+    /// buffer-info array for exactly this reason.
+    fn smoke_e1000_rx_ignores_device_written_desc_addr() -> TestResult {
+        let fixture = TxTimeoutFixture::new();
+        let device = &fixture.device;
+        // Sentinel the forged addr points at: if the driver reads
+        // through desc.addr, these bytes are what it delivers.
+        let mut sentinel = alloc_coherent(4096, crate::BUILTIN_DOMAIN).unwrap();
+        sentinel.as_mut_slice()[..8].copy_from_slice(b"SENTINEL");
+        let forged_addr = sentinel.dma_addr().raw();
+
+        // Slot 0: deliverable frame in the pool buffer, forged
+        // descriptor addr. rx_recv must copy the pool bytes.
+        for (i, b) in b"POOLFRAM".iter().enumerate() {
+            // SAFETY: fixture-owned pool buffer, i < RX_BUF_LEN.
+            unsafe {
+                core::ptr::write_volatile(device.rx_pool[0].cpu_mut_ptr_at::<u8>(i as u64), *b)
+            };
+        }
+        let pool0_addr = device.rx_pool[0].dma_addr().raw();
+        // SAFETY: fixture-owned DMA ring, slot 0.
+        unsafe {
+            core::ptr::write_volatile(
+                device.rx_ring.cpu_mut_ptr_at::<RxDesc>(0),
+                RxDesc {
+                    addr: forged_addr,
+                    length: 8,
+                    csum: 0,
+                    status: super::RXD_STAT_DD | super::RXD_STAT_EOP,
+                    errors: 0,
+                    special: 0,
+                },
+            );
+        }
+        let mut out = [0u8; 64];
+        let len = device.rx_recv(&mut out);
+        if len != 8 || &out[..8] != b"POOLFRAM" {
+            return TestResult::Fail("rx_recv read through device-written desc.addr");
+        }
+        // SAFETY: fixture-owned DMA ring, slot 0.
+        let rearmed = unsafe { core::ptr::read_volatile(device.rx_ring.cpu_ptr_at::<RxDesc>(0)) };
+        if rearmed.addr != pool0_addr || rearmed.status != 0 {
+            return TestResult::Fail("rx_recv re-armed with device-written desc.addr");
+        }
+
+        // Slot 1: CRC-error drop with forged addr; the drop re-arm
+        // must also restore the pool address. Slot 2 carries a
+        // deliverable frame so rx_recv returns after the drop.
+        for (i, b) in b"NEXT".iter().enumerate() {
+            // SAFETY: fixture-owned pool buffer, i < RX_BUF_LEN.
+            unsafe {
+                core::ptr::write_volatile(device.rx_pool[2].cpu_mut_ptr_at::<u8>(i as u64), *b)
+            };
+        }
+        let pool1_addr = device.rx_pool[1].dma_addr().raw();
+        // SAFETY: fixture-owned DMA ring, slots 1 and 2.
+        unsafe {
+            core::ptr::write_volatile(
+                device.rx_ring.cpu_mut_ptr_at::<RxDesc>(16),
+                RxDesc {
+                    addr: forged_addr,
+                    length: 8,
+                    csum: 0,
+                    status: super::RXD_STAT_DD | super::RXD_STAT_EOP,
+                    errors: super::RXD_ERR_CE,
+                    special: 0,
+                },
+            );
+            core::ptr::write_volatile(
+                device.rx_ring.cpu_mut_ptr_at::<RxDesc>(32),
+                RxDesc {
+                    addr: forged_addr,
+                    length: 4,
+                    csum: 0,
+                    status: super::RXD_STAT_DD | super::RXD_STAT_EOP,
+                    errors: 0,
+                    special: 0,
+                },
+            );
+        }
+        let len = device.rx_recv(&mut out);
+        if len != 4 || &out[..4] != b"NEXT" {
+            return TestResult::Fail("rx_recv after forged drop delivered wrong frame");
+        }
+        // SAFETY: fixture-owned DMA ring, slot 1.
+        let rearmed = unsafe { core::ptr::read_volatile(device.rx_ring.cpu_ptr_at::<RxDesc>(16)) };
+        if rearmed.addr != pool1_addr || rearmed.status != 0 {
+            return TestResult::Fail("rx_recv drop path re-armed with desc.addr");
+        }
+
+        // Slot 3: in-place drain with forged addr.
+        for (i, b) in b"INPL".iter().enumerate() {
+            // SAFETY: fixture-owned pool buffer, i < RX_BUF_LEN.
+            unsafe {
+                core::ptr::write_volatile(device.rx_pool[3].cpu_mut_ptr_at::<u8>(i as u64), *b)
+            };
+        }
+        let pool3_addr = device.rx_pool[3].dma_addr().raw();
+        // SAFETY: fixture-owned DMA ring, slot 3.
+        unsafe {
+            core::ptr::write_volatile(
+                device.rx_ring.cpu_mut_ptr_at::<RxDesc>(48),
+                RxDesc {
+                    addr: forged_addr,
+                    length: 4,
+                    csum: 0,
+                    status: super::RXD_STAT_DD | super::RXD_STAT_EOP,
+                    errors: 0,
+                    special: 0,
+                },
+            );
+        }
+        let mut seen = [0u8; 4];
+        let mut seen_len = 0usize;
+        if !device.rx_recv_in_place(|frame| {
+            seen_len = frame.len().min(4);
+            seen[..seen_len].copy_from_slice(&frame[..seen_len]);
+        }) {
+            return TestResult::Fail("rx_recv_in_place consumed nothing");
+        }
+        if seen_len != 4 || &seen != b"INPL" {
+            return TestResult::Fail("rx_recv_in_place delivered wrong frame");
+        }
+        // SAFETY: fixture-owned DMA ring, slot 3.
+        let rearmed = unsafe { core::ptr::read_volatile(device.rx_ring.cpu_ptr_at::<RxDesc>(48)) };
+        if rearmed.addr != pool3_addr || rearmed.status != 0 {
+            return TestResult::Fail("rx_drain_in_place re-armed with desc.addr");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/net/e1000",
+        smoke_e1000_rx_ignores_device_written_desc_addr
     );
 
     /// The receive pump is the softirq model's (`narf_net::napi`): an

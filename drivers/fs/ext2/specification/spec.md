@@ -209,8 +209,13 @@ A device without `BlockFeature::Discard` fails the ioctl with
   - File data and the zero-fill of freshly allocated blocks go to the
     device directly, inside the operation that writes them, so they are on
     the device before the commit that references them.
-  - Each operation holds `inode_update_lock`, which is the jbd2 handle: a
-    commit runs only between operations.
+  - Each metadata operation holds `inode_update_lock`, which is the jbd2
+    handle: a commit runs only between operations. Writeback data I/O
+    is not a metadata operation: a folio's blocks are resolved under
+    the lock, then written to the device with no volume lock held
+    (Linux `->writepages` locking), so data I/O never stalls metadata.
+    An allocating folio (a mapped hole) is metadata and stays under
+    the lock; `->write_inode` takes the lock, as a metadata write.
   - A commit writes the descriptors and copies, flushes, writes the commit
     block with FUA, checkpoints (writes every block home, flushes) and
     moves the log tail past it (FUA).

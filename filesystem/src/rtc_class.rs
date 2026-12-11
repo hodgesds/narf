@@ -22,9 +22,12 @@
 //! - kernel/time/alarmtimer.c: the RTC timer that wakes the machine for the
 //!   alarm timers (`rtctimer`) and `alarmtimer_get_rtcdev`.
 //!
-//! **Time base.** The RTC time is NARF's wall clock — what `RTC_RD_TIME`
-//! already reports — so alarms are wall-clock seconds; the hardware driver
-//! translates them into its own calendar.
+//! **Time base.** Alarms are NARF wall-clock seconds; the hardware driver
+//! translates them into its own calendar. `RTC_RD_TIME` / `RTC_SET_TIME`
+//! are the hardware's own time (`ops->read_time` / `ops->set_time`):
+//! setting the RTC does not step the system clock, as in Linux. The alarm
+//! translation reads the hardware clock afresh on every programming, so a
+//! set-time jump is absorbed by the next alarm write.
 //!
 //! **Delivery.** As in Linux, the hardware alarm is programmed for the
 //! earliest enabled timer and its interrupt runs the timer work
@@ -36,8 +39,10 @@
 //! **No hardware** (a machine without an FADT CMOS RTC or a devicetree
 //! PL031 with an interrupt): `RTC_FEATURE_ALARM` is clear, so the alarm and
 //! update ioctls fail with EINVAL and `wakealarm` is absent, as for a Linux
-//! RTC without an alarm. The periodic interrupt is hrtimer-driven and
-//! always works.
+//! RTC without an alarm, and `RTC_SET_TIME` fails with EINVAL rather than
+//! silently succeeding. `RTC_RD_TIME` still reports the wall clock: rtc0
+//! exists without hardware, as NARF's wall-clock RTC. The periodic
+//! interrupt is hrtimer-driven and always works.
 //!
 //! `offset` is not published: Linux shows it only for an RTC with
 //! `set_offset`, which neither rtc-cmos nor rtc-pl031 has.
@@ -121,7 +126,10 @@ use errno::*;
 
 // ── Hardware ───────────────────────────────────────────────────────────
 
-/// An RTC's alarm hardware (`struct rtc_class_ops` alarm half).
+/// An RTC's hardware (`struct rtc_class_ops`): the time and alarm halves.
+/// Times are seconds of the RTC's own calendar as a Unix timestamp (what
+/// `rtc_tm_to_time64` makes of the `struct rtc_time` the ioctls carry), so
+/// a CMOS RTC running local time reads and writes local time, as in Linux.
 pub trait RtcHardware: Send + Sync {
     /// `dev_driver_string(dev->parent)`, e.g. `"rtc_cmos"`.
     fn driver_name(&self) -> &str;
@@ -133,6 +141,19 @@ pub trait RtcHardware: Send + Sync {
     fn set_alarm(&self, at: i64, now: i64, enabled: bool) -> Result<(), i32>;
     /// `ops->alarm_irq_enable`.
     fn alarm_irq_enable(&self, enabled: bool) -> Result<(), i32>;
+    /// `ops->read_time`: the hardware clock, in seconds of its own
+    /// calendar. EINVAL when the driver has no such op, as Linux's
+    /// `rtc_read_time` answers then.
+    fn read_time(&self) -> Result<i64, i32> {
+        Err(EINVAL)
+    }
+    /// `ops->set_time`: write the hardware clock. The caller has run
+    /// `rtc_valid_tm`; a time outside the RTC's range (`rtc_valid_range`)
+    /// is ERANGE. EINVAL when the driver has no such op.
+    fn set_time(&self, at: i64) -> Result<(), i32> {
+        let _ = at;
+        Err(EINVAL)
+    }
     /// `device_can_wakeup(rtc->dev.parent)`: whether `wakealarm` is shown and
     /// the alarm timers can wake the machine.
     fn can_wake(&self) -> bool {
@@ -636,6 +657,23 @@ pub fn set_alarm(time: i64, enabled: bool) -> Result<(), i32> {
     Ok(())
 }
 
+/// `rtc_read_time`: the hardware clock, or the wall clock on the
+/// hardware-less rtc0.
+pub fn read_time() -> Result<i64, i32> {
+    let hw = CORE.lock().hw.clone();
+    match hw {
+        Some(hw) => hw.read_time(),
+        None => Ok(now_s()),
+    }
+}
+
+/// `rtc_set_time`: write the hardware clock; EINVAL with no hardware.
+/// The system clock is not stepped, as in Linux.
+pub fn set_time(at: i64) -> Result<(), i32> {
+    let hw = CORE.lock().hw.clone().ok_or(EINVAL)?;
+    hw.set_time(at)
+}
+
 /// `rtc_alarm_irq_enable` (`RTC_AIE_ON` / `RTC_AIE_OFF`).
 pub fn alarm_irq_enable(enabled: bool) -> Result<(), i32> {
     let mut core = CORE.lock();
@@ -836,15 +874,17 @@ pub fn ioctl(cmd: u32, arg: u64, ctx: &dyn IoctlContext) -> Result<u64, i32> {
             Ok(0)
         }
         RTC_RD_TIME => {
-            ctx.write(arg, &tm_to_bytes(&rtc_time_from_unix(now_s())))
+            let at = read_time()?;
+            ctx.write(arg, &tm_to_bytes(&rtc_time_from_unix(at)))
                 .map_err(|_| EFAULT)?;
             Ok(0)
         }
         RTC_SET_TIME => {
             let tm = read_tm(arg)?;
             valid_tm(&tm)?;
-            // LINUX-GAP: `rtc_set_time` writes the RTC; NARF's RTC time is
-            // the wall clock, which this does not step (as before).
+            // `rtc_set_time` writes the RTC only; the wall clock is not
+            // stepped (that is `settimeofday` / systohc's other half).
+            set_time(tm_to_time64(&tm))?;
             Ok(0)
         }
         RTC_PIE_ON => {

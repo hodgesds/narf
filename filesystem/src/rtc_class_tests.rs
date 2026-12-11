@@ -35,6 +35,8 @@ struct FakeRtc {
     max_ahead: i64,
     programmed: IrqSafeSpinLock<Vec<(i64, bool)>>,
     irq: AtomicBool,
+    /// The hardware clock, in its own calendar seconds.
+    clock: AtomicI64,
 }
 
 impl RtcHardware for FakeRtc {
@@ -54,6 +56,17 @@ impl RtcHardware for FakeRtc {
     }
     fn alarm_irq_enable(&self, enabled: bool) -> Result<(), i32> {
         self.irq.store(enabled, Ordering::Release);
+        Ok(())
+    }
+    fn read_time(&self) -> Result<i64, i32> {
+        Ok(self.clock.load(Ordering::Acquire))
+    }
+    /// A 32-bit counter's range, like the PL031's.
+    fn set_time(&self, at: i64) -> Result<(), i32> {
+        if u32::try_from(at).is_err() {
+            return Err(ERANGE);
+        }
+        self.clock.store(at, Ordering::Release);
         Ok(())
     }
     fn alarm_offset_max(&self) -> Option<i64> {
@@ -82,6 +95,7 @@ impl Fixture {
             max_ahead: max_ahead.unwrap_or(0),
             programmed: IrqSafeSpinLock::new(Vec::new()),
             irq: AtomicBool::new(false),
+            clock: AtomicI64::new(T0),
         });
         let hw: Option<Arc<dyn RtcHardware>> = match max_ahead {
             Some(_) => Some(fake.clone()),
@@ -481,6 +495,18 @@ fn smoke_rtc_without_alarm_hardware() -> TestResult {
     if wakealarm_store(b"+60") != Err(FsError::InvalidData) || name_show() != "rtc0\n" {
         return TestResult::Fail("sysfs without alarm hardware");
     }
+    // No hardware to write: RTC_SET_TIME fails, never silently succeeds;
+    // RTC_RD_TIME still reports the wall clock of the hardware-less rtc0.
+    let mut tm = tm_at(8, 0, 0);
+    if ioctl_on(&node, RTC_SET_TIME, ptr(&mut tm), &ROOT) != -22 {
+        return TestResult::Fail("RTC_SET_TIME without hardware is not EINVAL");
+    }
+    let mut out = [0u8; RTC_TIME_LEN];
+    if ioctl_on(&node, RTC_RD_TIME, ptr(&mut out), &USER) != 0
+        || tm_from_bytes(&out) != rtc_time_from_unix(T0)
+    {
+        return TestResult::Fail("RTC_RD_TIME without hardware is not the wall clock");
+    }
     TestResult::Pass
 }
 kernel_test_in!("filesystem/rtc_class", smoke_rtc_without_alarm_hardware);
@@ -541,3 +567,49 @@ kernel_test_in!(
     "filesystem/rtc_class",
     smoke_rtc_alarmtimer_shares_the_alarm
 );
+
+/// `RTC_SET_TIME` writes the hardware clock and `RTC_RD_TIME` reads it
+/// back; the wall clock is not stepped (Linux semantics), an invalid
+/// `struct rtc_time` is EINVAL and a time the RTC cannot hold is the
+/// hardware's ERANGE, leaving its clock untouched.
+fn smoke_rtc_set_time_round_trip() -> TestResult {
+    let fx = Fixture::new();
+    let node = DevRtc;
+    let mut tm = tm_to_bytes(&rtc_time_from_unix(T0 + 3600));
+    if ioctl_on(&node, RTC_SET_TIME, ptr(&mut tm), &USER) != -13
+        || fx.fake.clock.load(Ordering::Acquire) != T0
+    {
+        return TestResult::Fail("RTC_SET_TIME without CAP_SYS_TIME wrote the RTC");
+    }
+    if ioctl_on(&node, RTC_SET_TIME, ptr(&mut tm), &ROOT) != 0
+        || fx.fake.clock.load(Ordering::Acquire) != T0 + 3600
+    {
+        return TestResult::Fail("RTC_SET_TIME did not write the hardware clock");
+    }
+    if now_s() != T0 {
+        return TestResult::Fail("RTC_SET_TIME stepped the wall clock");
+    }
+    let mut out = [0u8; RTC_TIME_LEN];
+    if ioctl_on(&node, RTC_RD_TIME, ptr(&mut out), &USER) != 0
+        || tm_from_bytes(&out) != rtc_time_from_unix(T0 + 3600)
+    {
+        return TestResult::Fail("RTC_RD_TIME did not read the hardware clock back");
+    }
+    // `rtc_valid_tm` runs before the hardware is touched.
+    let mut bad = tm_to_bytes(&rtc_time_from_unix(T0));
+    bad[16..20].copy_from_slice(&12i32.to_ne_bytes());
+    if ioctl_on(&node, RTC_SET_TIME, ptr(&mut bad), &ROOT) != -22
+        || fx.fake.clock.load(Ordering::Acquire) != T0 + 3600
+    {
+        return TestResult::Fail("invalid month not EINVAL / wrote the RTC");
+    }
+    // Past the counter's range: the hardware's errno propagates.
+    let mut far = tm_to_bytes(&rtc_time_from_unix(i64::from(u32::MAX) + 60));
+    if ioctl_on(&node, RTC_SET_TIME, ptr(&mut far), &ROOT) != -34
+        || fx.fake.clock.load(Ordering::Acquire) != T0 + 3600
+    {
+        return TestResult::Fail("out-of-range RTC_SET_TIME is not ERANGE / wrote the RTC");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/rtc_class", smoke_rtc_set_time_round_trip);
