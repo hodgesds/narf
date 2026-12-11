@@ -206,9 +206,9 @@ fn control_method_battery_snapshot(
     ))
 }
 
-/// First AC adapter's live state (`_PSR`).
+/// First probed AC adapter's live state (`_PSR`).
 fn ac_snapshot() -> Option<AcAdapterState> {
-    let dev = find_all_devices_by_hid("ACPI0003").into_iter().next()?;
+    let dev = narf_power::ac::adapters().into_iter().next()?;
     let v = evaluate_method(&alloc::format!("{}._PSR", dev.path), &[]).ok()?;
     decode_psr(v.as_integer() as u32).ok()
 }

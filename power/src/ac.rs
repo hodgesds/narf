@@ -103,7 +103,8 @@ impl AcAdapter {
 
 // ── Discovery ───────────────────────────────────────────────────────
 
-/// Enumerate every `ACPI0003` device in the namespace.
+/// Enumerate every `ACPI0003` device in the namespace, whether or not
+/// it probes. Drivers that register or read adapters use [`adapters`].
 pub fn enumerate() -> Vec<AcAdapter> {
     find_all_devices_by_hid("ACPI0003")
         .into_iter()
@@ -111,30 +112,69 @@ pub fn enumerate() -> Vec<AcAdapter> {
         .collect()
 }
 
-/// True if **any** AC adapter reports on-line. Convenience for the
-/// common laptop case (single AC) — multi-adapter machines (server
-/// PSU rigs) should iterate [`enumerate`] and inspect each.
+/// The adapters that probed, as Linux binds them once. `None` until the
+/// first probe that found an `ACPI0003` device.
+static PROBED: IrqSafeSpinLock<Option<Vec<AcAdapter>>> = IrqSafeSpinLock::new(None);
+
+/// `acpi_ac_probe`: an adapter is bound only if its first `_PSR` read
+/// succeeds. `acpi_ac_get_state` fails with `-ENODEV` when `_PSR` is
+/// missing or fails to evaluate, and the probe returns that error, so
+/// Linux registers no `power_supply` and installs no notify handler for
+/// it. `read` is the `_PSR` read, injectable for tests.
+fn probe_with(
+    adapters: Vec<AcAdapter>,
+    read: impl Fn(&AcAdapter) -> Result<bool, AcError>,
+) -> Vec<AcAdapter> {
+    adapters
+        .into_iter()
+        .filter(|adapter| read(adapter).is_ok())
+        .collect()
+}
+
+/// The AC adapters that probed: every `ACPI0003` device whose `_PSR`
+/// read succeeded the first time adapters were probed. Later reads
+/// that fail are reported as unknown or as errors, but the adapter
+/// stays registered, as a bound Linux driver does.
 ///
-/// Returns `false` on no-adapters-found, missing-`_PSR`, or all-off.
-/// I.e. "doubt resolves to off" — matches how Linux's
-/// `power_supply_is_online` treats a missing source.
-pub fn present() -> bool {
-    for adapter in enumerate() {
-        if matches!(adapter.present(), Ok(true)) {
-            return true;
-        }
+/// The list is kept once a probe has found an `ACPI0003` device; a call
+/// that finds none (no namespace yet, or a desktop) probes again next
+/// time.
+pub fn adapters() -> Vec<AcAdapter> {
+    if let Some(list) = PROBED.lock().as_ref() {
+        return list.clone();
     }
-    false
+    let found = enumerate();
+    if found.is_empty() {
+        return found;
+    }
+    // Evaluate `_PSR` with the lock dropped: it runs AML, and the lock
+    // masks interrupts.
+    let probed = probe_with(found, AcAdapter::present);
+    PROBED.lock().get_or_insert(probed).clone()
+}
+
+/// True if **any** probed AC adapter reports on-line. Convenience for
+/// the common laptop case (single AC) — multi-adapter machines (server
+/// PSU rigs) should iterate [`adapters`] and inspect each.
+///
+/// Returns `false` with no adapters, or when none reads as on-line. An
+/// adapter whose `_PSR` read fails is skipped, as
+/// `__power_supply_is_system_supplied` skips a supply whose `ONLINE`
+/// read fails; its own sysfs `online` reports the error.
+pub fn present() -> bool {
+    adapters()
+        .iter()
+        .any(|adapter| matches!(adapter.present(), Ok(true)))
 }
 
 /// Fallible AC state for callers that must tell "on battery" from
-/// "cannot tell": `Some(true)` if any adapter reports on-line,
+/// "cannot tell": `Some(true)` if any probed adapter reports on-line,
 /// `Some(false)` if adapters exist and all report off-line, `None`
 /// when there is no adapter to read (desktop / VM) or any `_PSR`
 /// fails to evaluate. Unlike [`present`], doubt does not resolve to
 /// off here.
 pub fn online_state() -> Option<bool> {
-    read_present_from(&enumerate())
+    read_present_from(&adapters())
 }
 
 // ── Notification fan-out ────────────────────────────────────────────
@@ -202,7 +242,7 @@ pub fn __reset_for_test() {
 /// If `_PSR` is unreadable for any reason, emits [`AcEvent::Unknown`]
 /// so subscribers know to resync, and leaves the cache untouched.
 pub fn notify() {
-    notify_from_read(read_present_from(&enumerate()));
+    notify_from_read(read_present_from(&adapters()));
 }
 
 /// Core of [`notify`], split out so tests can inject the `_PSR` read.
@@ -336,7 +376,7 @@ fn resume_from_read(read: Option<bool>) -> Option<AcEvent> {
 /// there is no AC device to resume, matching Linux (no
 /// `acpi_device`, no resume handler).
 pub fn resume() -> Option<AcEvent> {
-    let adapters = enumerate();
+    let adapters = adapters();
     if adapters.is_empty() {
         return None;
     }
@@ -368,7 +408,7 @@ fn ac_notify(_target: &str, _value: u64) {
 /// the HP Pavilion dv6-6179er quirk described there. No adapters,
 /// or an unreadable `_PSR`, never fabricates a plug/unplug here.
 pub fn battery_notified() {
-    let adapters = enumerate();
+    let adapters = adapters();
     if adapters.is_empty() {
         return;
     }
@@ -377,11 +417,13 @@ pub fn battery_notified() {
     }
 }
 
-/// Route ACPI `Notify` on every `ACPI0003` adapter to [`notify`], as
-/// Linux's AC driver does. Returns how many adapters were wired. Call
-/// once, after the namespace is loaded.
+/// Route ACPI `Notify` on every probed `ACPI0003` adapter to [`notify`],
+/// as Linux's AC driver does. An adapter whose `_PSR` failed at probe
+/// gets no handler, as `acpi_ac_probe` fails before installing one.
+/// Returns how many adapters were wired. Call once, after the namespace
+/// is loaded.
 pub fn install_notify_handlers() -> usize {
-    let adapters = enumerate();
+    let adapters = adapters();
     prime(&adapters);
     for adapter in &adapters {
         narf_aml::sync::register_notify_handler(&adapter.path, ac_notify);
@@ -563,4 +605,38 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("power/ac", smoke_ac_notify_unreadable_psr_is_unknown);
+
+    /// `acpi_ac_probe` (#2739): an adapter whose first `_PSR` read fails
+    /// (missing, failed, or not an integer) is not bound, so it gets no
+    /// sysfs supply or notify handler and its errors don't turn every
+    /// later read of the good adapters into "unknown".
+    fn smoke_ac_probe_drops_adapters_whose_psr_fails() -> TestResult {
+        let adapter = |path: &str| AcAdapter {
+            path: String::from(path),
+        };
+        let found = alloc::vec![
+            adapter("\\_SB.AC"),
+            adapter("\\_SB.NOPS"),
+            adapter("\\_SB.FAIL"),
+            adapter("\\_SB.BADV"),
+            adapter("\\_SB.OFF"),
+        ];
+        let read = |a: &AcAdapter| match a.path.as_str() {
+            "\\_SB.AC" => Ok(true),
+            "\\_SB.OFF" => Ok(false),
+            "\\_SB.NOPS" => Err(AcError::MethodMissing),
+            "\\_SB.FAIL" => Err(AcError::EvalFailed),
+            _ => Err(AcError::InvalidValue),
+        };
+        let probed = probe_with(found, read);
+        let paths: Vec<&str> = probed.iter().map(|a| a.path.as_str()).collect();
+        if paths != ["\\_SB.AC", "\\_SB.OFF"] {
+            return TestResult::Fail("only adapters whose _PSR reads may probe");
+        }
+        if !probe_with(alloc::vec![adapter("\\_SB.NOPS")], read).is_empty() {
+            return TestResult::Fail("an adapter without _PSR must fail its probe");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("power/ac", smoke_ac_probe_drops_adapters_whose_psr_fails);
 }

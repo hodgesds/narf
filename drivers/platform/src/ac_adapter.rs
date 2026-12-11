@@ -19,7 +19,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use narf_aml::eval::evaluate_method;
-use narf_aml::find_all_devices_by_hid;
 use narf_power::{register_source, PowerSource, PowerSourceType};
 
 #[derive(Debug)]
@@ -74,10 +73,12 @@ impl PowerSource for AcAdapter {
 }
 
 /// Stage::Subsys init. No-op when no `ACPI0003` device is present
-/// (desktop / virtual host without AC adapter telemetry).
+/// (desktop / virtual host without AC adapter telemetry). Registers only
+/// the adapters that probed: one whose `_PSR` fails at probe is not
+/// bound, as `acpi_ac_probe` fails with `-ENODEV`.
 pub fn init() {
     const NAMES: &[&str] = &["AC0", "AC1", "AC2", "AC3"];
-    let devices = find_all_devices_by_hid("ACPI0003");
+    let devices = narf_power::ac::adapters();
     for (i, dev) in devices.iter().enumerate() {
         let name: &'static str = NAMES.get(i).copied().unwrap_or("ACX");
         let ac = Arc::new(AcAdapter::new(dev.path.clone(), name));

@@ -1066,8 +1066,9 @@ pub fn populate_power_supply_and_thermal() {
     }
 
     // AC adapters: one /sys/class/power_supply/<bid>/ per ACPI0003
-    // device, named after its ACPI device name (e.g. ACAD), as Linux.
-    for ac in crate::ac::enumerate() {
+    // device that probed, named after its ACPI device name (e.g. ACAD),
+    // as Linux. An adapter whose `_PSR` fails at probe gets none.
+    for ac in crate::ac::adapters() {
         register_ac_sysfs(ac);
     }
 
