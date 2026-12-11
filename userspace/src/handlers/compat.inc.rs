@@ -4116,6 +4116,7 @@ fn do_execve_resolved(
     // that handles SIGCHLD; without this the next SIGCHLD branches to the stale
     // handler vaddr in the new image and crashes.) Mask + pending are kept.
     sigaction_exec_reset(task);
+    crate::posix_timer::exec_release_timers(task);
     // `SET_PERSONALITY` on the new image: x86_64's clears READ_IMPLIES_EXEC
     // and keeps everything else, so ADDR_NO_RANDOMIZE survives the exec it
     // was set for (`setarch -R prog`). An IA-32 image takes
@@ -8215,7 +8216,18 @@ fn sigqueue_store_payload_and_raise_bit(
 ///
 /// Lock order matches the sender: SIGQUEUE bucket (outer) → SIGNAL_PENDING
 /// (inner).
+///
+/// Restarts the periodic timers the signal came from (`dequeue_signal`).
 pub(crate) fn sigwait_take_locked(task: u64, set: u64) -> Option<SigwaitTaken> {
+    let taken = take_pending_signal(task, set)?;
+    crate::posix_timer::signal_dequeued(task, taken.0);
+    Some(taken)
+}
+
+/// [`sigwait_take_locked`] without the timers. The caller must follow it with
+/// `posix_timer::signal_dequeued` or `signal_discarded`: a periodic timer
+/// waiting for its signal to be taken is not running.
+fn take_pending_signal(task: u64, set: u64) -> Option<SigwaitTaken> {
     let mut g = SIGQUEUE_INFO[sigqueue_bucket(task)].values.lock();
     let candidates = signal_bits_get(&SIGNAL_PENDING, task) & set;
     if candidates == 0 {
@@ -8294,6 +8306,20 @@ pub(crate) fn purge_sigqueue(task: u64, signum: u32) {
     // Match the sender/consumer queue -> pending lock order. Clearing these
     // separately could leave a newly raised bit over a discarded payload.
     let _ = pending_signal_bits_update_existing(task, |slot| *slot &= !sig_bit(signum));
+    drop(queue);
+    crate::posix_timer::signal_discarded(task, signum);
+}
+
+/// `__flush_itimer_signals` for one signal a POSIX timer raised in pending
+/// set `task`: drop it, unless a sender queued siginfo for it as well.
+pub(crate) fn flush_timer_signal(task: u64, signum: u32) {
+    let queue = SIGQUEUE_INFO[sigqueue_bucket(task)].values.lock();
+    if queue
+        .as_ref()
+        .is_none_or(|m| !m.contains_key(&(task, signum)))
+    {
+        let _ = pending_signal_bits_update_existing(task, |slot| *slot &= !sig_bit(signum));
+    }
 }
 
 /// Wake condition for a task parked in `rt_sigtimedwait` on userspace
@@ -9129,6 +9155,27 @@ pub(crate) fn flush_group_pending_signal(task: u64, signum: u32) {
     }
     for t in members {
         purge_sigqueue(t, signum);
+    }
+}
+
+/// The tail of `do_sigaction`. A disposition that now ignores `signum`
+/// discards every pending instance of it, in the shared set and in every
+/// thread. One that no longer does raises it again for the POSIX timers that
+/// expired meanwhile.
+pub(crate) fn note_disposition_change(
+    task: u64,
+    signum: u32,
+    old: Option<SigAction>,
+    new: Option<SigAction>,
+) {
+    let ignores = |action: Option<SigAction>| match action {
+        Some(a) => a.handler == 1,
+        None => default_signal_action(signum) == DefaultAction::Ignore,
+    };
+    if ignores(new) {
+        flush_group_pending_signal(task, signum);
+    } else if ignores(old) {
+        crate::posix_timer::signal_unignored(task, signum);
     }
 }
 
@@ -14894,11 +14941,24 @@ fn default_signal_delivery_restricted_active(
     // have consumed it in the meantime. The outer None means the hint went
     // stale; an inner None is a real pending signal without queued siginfo.
     // No queue or pending-set lock remains held across frame construction.
-    let Some((_, queued)) = sigwait_take_locked(src, sig_bit(signum)) else {
+    let Some((_, queued)) = take_pending_signal(src, sig_bit(signum)) else {
         return false;
     };
 
-    let action = match sigaction_lookup_full(task, signum as usize) {
+    let action = sigaction_lookup_full(task, signum as usize);
+    let ignored = match &action {
+        Some(a) => a.handler <= 1,
+        None => matches!(
+            default_signal_action(signum),
+            DefaultAction::Ignore | DefaultAction::Continue
+        ),
+    };
+    if ignored {
+        crate::posix_timer::signal_discarded(src, signum);
+    } else {
+        crate::posix_timer::signal_dequeued(src, signum);
+    }
+    let action = match action {
         Some(a) => a,
         None => {
             // No user handler installed → POSIX default action.

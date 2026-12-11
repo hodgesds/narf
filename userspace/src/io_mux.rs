@@ -325,89 +325,87 @@ impl core::fmt::Debug for TimerFd {
 
 #[derive(Debug)]
 struct TimerState {
-    /// Absolute deadline in the fd's clock (ns); 0 = disarmed.
+    /// Absolute deadline in the fd's clock (ns); 0 = disarmed. While
+    /// `expired` is set it is the deadline that expired.
     next_fire_ns: u64,
     /// Re-arm interval in ns; 0 = one-shot.
     interval_ns: u64,
     /// Pending expirations not yet read out.
     expirations: u64,
+    /// A periodic timer has expired and nobody has asked about it since, so
+    /// it is not running (`timerfd_ctx::expired`). [`Self::restart`] counts
+    /// the periods that pass meanwhile.
+    expired: bool,
 }
 
 impl TimerState {
-    /// Count every expiry up to `now` and advance a periodic deadline past
-    /// it (`hrtimer_forward`). Returns whether anything expired.
-    fn expire(&mut self, now: u64) -> bool {
-        if self.next_fire_ns == 0 || now < self.next_fire_ns {
-            return false;
-        }
+    /// Whether the running timer's deadline has passed.
+    fn due(&self, now: u64) -> bool {
+        self.next_fire_ns != 0 && !self.expired && now >= self.next_fire_ns
+    }
+
+    /// `timerfd_triggered`: count the expiry the timer was armed for.
+    fn trigger(&mut self) {
+        self.expirations = self.expirations.saturating_add(1);
         if self.interval_ns == 0 {
-            self.expirations = self.expirations.saturating_add(1);
             self.next_fire_ns = 0;
         } else {
-            let missed = ((now - self.next_fire_ns) / self.interval_ns).saturating_add(1);
-            self.expirations = self.expirations.saturating_add(missed);
-            self.next_fire_ns = self
-                .next_fire_ns
-                .saturating_add(self.interval_ns.saturating_mul(missed));
+            self.expired = true;
         }
-        true
+    }
+
+    /// `hrtimer_forward_now` for an expired periodic timer: count the periods
+    /// that passed since and move the deadline after `now`. Returns the
+    /// deadline the caller must start the timer for.
+    ///
+    /// If the clock was set back before the deadline nothing is counted and
+    /// the same deadline is due again. The expiry that did happen stays
+    /// counted; Linux subtracts it there, so a read returns 0 bytes.
+    fn restart(&mut self, now: u64) -> Option<u64> {
+        if !core::mem::take(&mut self.expired) {
+            return None;
+        }
+        let (periods, next) = crate::posix_timer::forward(self.next_fire_ns, self.interval_ns, now);
+        self.expirations = self.expirations.saturating_add(periods.saturating_sub(1));
+        self.next_fire_ns = next;
+        Some(next)
     }
 }
 
 /// `timerfd_tmrproc`: the fd's hrtimer expired.
 ///
-/// Linux (`fs/timerfd.c`: `timerfd_tmrproc` → `timerfd_triggered`) counts
-/// the expiry unconditionally — the hrtimer firing IS the expiry — and wakes
-/// the fd's wait queue on every one (`wake_up_locked_poll(&ctx->wqh,
-/// EPOLLIN)`), which runs `ep_poll_callback` for an epoll watching it.
+/// As Linux's (`fs/timerfd.c`: `timerfd_tmrproc` → `timerfd_triggered`), it
+/// counts the expiry, wakes the fd's wait queue (`wake_up_locked_poll(
+/// &ctx->wqh, EPOLLIN)`, which runs `ep_poll_callback` for an epoll watching
+/// it), and leaves a periodic timer stopped. `read` and `timerfd_gettime`
+/// restart it: "We avoid doing it in the timer callback to avoid DoS attacks
+/// specifying a very short timer period" (`timerfd_read_iter`). A callback
+/// that restarted the timer kept the CPU in hard IRQ for as long as the
+/// period was shorter than the callback.
 ///
 /// It must not re-read the clock and re-check the deadline: the hrtimer core
 /// decided the timer was due against the base time it sampled once
-/// (`__hrtimer_run_queues`' `basenow`). A wall-offset change in between (an
-/// NTP slew chunk or a step lowering CLOCK_REALTIME/TAI) makes the re-read
-/// earlier than the deadline; re-arming at that same deadline then put the
-/// timer straight back at the head of a queue whose stale `basenow` says it
-/// is due, and the expiry loop ran it again, for ever, in hard IRQ.
+/// (`__hrtimer_run_queues`' `basenow`), and a wall-offset change in between
+/// makes the re-read earlier than the deadline.
 fn timerfd_tmrproc(
     t: &narf_scheduler::narf_time::hrtimer::HrTimer,
 ) -> narf_scheduler::narf_time::hrtimer::HrtimerRestart {
-    use narf_scheduler::narf_time::hrtimer::{self, HrtimerRestart};
+    use narf_scheduler::narf_time::hrtimer::HrtimerRestart;
     // SAFETY: only `TimerFd` uses this callback, and `timer` is the first
     // field of the repr(C) struct.
     let tfd = unsafe { &*(t as *const _ as *const TimerFd) };
-    let now = hrtimer::clock_now(tfd.clock);
-    let (expired, next) = {
-        let mut s = tfd.state.lock();
-        // The deadline this hrtimer was armed for is due by the hrtimer
-        // core's clock: count it even if `now` reads earlier. (A `tick()` in
-        // task context may already have counted it and moved `next_fire_ns`
-        // on; then only what `now` says is due counts.)
-        let due = if s.next_fire_ns != 0 && s.next_fire_ns <= t.expires() {
-            now.max(s.next_fire_ns)
-        } else {
-            now
-        };
-        let expired = s.expire(due);
-        if expired {
-            // Every expiry wakes the wait queue, rising edge or not (an unread
-            // periodic timerfd keeps POLL_IN set; EPOLLET watchers still get
-            // each expiry, as on Linux). Published under the state lock, as
-            // `timerfd_triggered` does under `ctx->wqh.lock`: a read draining
-            // concurrently then cannot interleave its clear between this
-            // expiry's count and its publication and leave the cell
-            // "readable" over zero expirations.
-            tfd.readiness.set_event(POLL_IN, 0, POLL_IN);
-        }
-        (expired, s.next_fire_ns)
-    };
-    let _ = expired;
-    if next == 0 {
-        return HrtimerRestart::NoRestart;
+    let mut s = tfd.state.lock();
+    // Nothing to count if a `tick()` in task context already counted this
+    // expiry, or if the timer was set or restarted while this callback waited
+    // for the lock: it is queued again then, for a later deadline.
+    if s.next_fire_ns != 0 && !s.expired && !t.is_queued() {
+        s.trigger();
+        // Published under the state lock, as `timerfd_triggered` does under
+        // `ctx->wqh.lock`: a read draining concurrently then cannot
+        // interleave its clear between this expiry's count and its
+        // publication and leave the cell "readable" over zero expirations.
+        tfd.readiness.set_event(POLL_IN, 0, POLL_IN);
     }
-    // Periodic (or a re-arm that raced this expiry): run again at the next
-    // deadline. The timer is ours and running, so it stays on this base.
-    // SAFETY: the fd outlives its timer (Drop cancels it).
-    unsafe { hrtimer::hrtimer_start_range_ns(t, next, 0, hrtimer::HrtimerMode::ABS) };
     HrtimerRestart::NoRestart
 }
 
@@ -421,6 +419,7 @@ impl TimerFd {
                 next_fire_ns: 0,
                 interval_ns: 0,
                 expirations: 0,
+                expired: false,
             }),
             readiness: narf_lib::readiness::Readiness::new(0),
         })
@@ -431,6 +430,15 @@ impl TimerFd {
         narf_scheduler::narf_time::hrtimer::clock_now(self.clock)
     }
 
+    /// Start the hrtimer for `deadline`. Called with the state lock held
+    /// (lock order state → hrtimer base), so the timer is always queued for
+    /// the deadline the state names.
+    fn start(&self, deadline: u64) {
+        use narf_scheduler::narf_time::hrtimer::{self, HrtimerMode};
+        // SAFETY: the fd is Arc-allocated and Drop cancels the timer.
+        unsafe { hrtimer::hrtimer_start_range_ns(&self.timer, deadline, 0, HrtimerMode::ABS) };
+    }
+
     /// Set the timer (`do_timerfd_settime`). `value_ns` is the absolute
     /// deadline in the fd's clock for the first fire (0 = disarm);
     /// `interval_ns` is the rearm period (0 = one-shot).
@@ -439,18 +447,16 @@ impl TimerFd {
         // Cancel first (waits out a running callback), then publish the new
         // state, then start: an expiry of the old setting can no longer count.
         hrtimer::hrtimer_cancel(&self.timer);
-        {
-            let mut s = self.state.lock();
-            s.next_fire_ns = value_ns;
-            s.interval_ns = interval_ns;
-            s.expirations = 0;
-            self.readiness.set(0, POLL_IN);
-        }
+        let mut s = self.state.lock();
+        *s = TimerState {
+            next_fire_ns: value_ns,
+            interval_ns,
+            expirations: 0,
+            expired: false,
+        };
+        self.readiness.set(0, POLL_IN);
         if value_ns != 0 {
-            // SAFETY: the fd is Arc-allocated and Drop cancels the timer.
-            unsafe {
-                hrtimer::hrtimer_start_range_ns(&self.timer, value_ns, 0, hrtimer::HrtimerMode::ABS)
-            };
+            self.start(value_ns);
         }
     }
 
@@ -460,21 +466,25 @@ impl TimerFd {
     /// remaining until the next expiration and the configured
     /// re-arm interval (0 = one-shot). Both relative.
     ///
+    /// Restarts an expired periodic timer, whose expirations stay pending.
+    ///
     /// Linux ref: `fs/timerfd.c`:do_timerfd_gettime
     /// (GPL-2.0-or-later, kernel.org).
     pub fn current(&self) -> (u64, u64) {
-        let s = self.state.lock();
-        if s.next_fire_ns == 0 {
-            return (0, s.interval_ns);
+        let now = self.now();
+        let mut s = self.state.lock();
+        if let Some(next) = s.restart(now) {
+            self.start(next);
         }
-        let remaining = s.next_fire_ns.saturating_sub(self.now());
-        (remaining, s.interval_ns)
+        (s.next_fire_ns.saturating_sub(now), s.interval_ns)
     }
 
-    /// Run the expiry callback now, as the hrtimer core would once it found
-    /// the timer due (tests: an expiry whose clock re-read is early).
+    /// Unlink the timer and run its callback now, as the hrtimer core does
+    /// once it finds the timer due (tests: an expiry whose clock re-read is
+    /// early).
     #[doc(hidden)]
     pub fn __test_run_expiry(&self) {
+        let _ = narf_scheduler::narf_time::hrtimer::hrtimer_try_to_cancel(&self.timer);
         let _ = timerfd_tmrproc(&self.timer);
     }
 
@@ -490,7 +500,8 @@ impl TimerFd {
         let now = self.now();
         let mut s = self.state.lock();
         // Count and publish under one hold (see `timerfd_tmrproc`).
-        if s.expire(now) {
+        if s.due(now) {
+            s.trigger();
             self.readiness.set(POLL_IN, 0);
         }
     }
@@ -544,12 +555,17 @@ impl FileOps for TimerFd {
             if buf.len() < 8 {
                 return Err(FsError::InvalidPath);
             }
+            // The reader restarts a periodic timer, not its expiry (see
+            // `timerfd_tmrproc`), and gets the periods it missed meanwhile.
+            let restart = s.restart(self.now());
             buf[..8].copy_from_slice(&s.expirations.to_le_bytes());
             s.expirations = 0;
             // Clear under the same hold the expiry publishes under, so the
             // last writer of the cell is the last change to `expirations`.
             self.readiness.set(0, POLL_IN);
-            drop(s);
+            if let Some(next) = restart {
+                self.start(next);
+            }
             Ok(8)
         })
     }
@@ -617,8 +633,14 @@ impl FileOps for TimerFd {
             ClockId::Boottime => 7,
             ClockId::Tai => 11,
         };
-        let ticks = self.state.lock().expirations;
-        let (value, interval) = self.current();
+        let now = self.now();
+        // A look at the timer, which unlike `timerfd_gettime` does not
+        // restart it.
+        let (ticks, value, interval) = {
+            let s = self.state.lock();
+            let left = s.next_fire_ns.saturating_sub(now);
+            (s.expirations, left, s.interval_ns)
+        };
         const NS: u64 = 1_000_000_000;
         let _ = write!(
             out,
@@ -788,10 +810,14 @@ impl FileOps for SignalFd {
             if buf.len() < SI_LEN {
                 return Err(FsError::InvalidPath);
             }
+            // Take the signal, so subsequent reads see the next one. Another
+            // consumer may have had it since the look above.
+            if crate::handlers::sigwait_take_locked(src, crate::handlers::sig_bit(signum)).is_none()
+            {
+                return Err(FsError::WouldBlock);
+            }
             buf[..SI_LEN].fill(0);
             buf[..4].copy_from_slice(&signum.to_le_bytes());
-            // Clear the bit so subsequent reads see the next signal.
-            crate::handlers::clear_signal_pending(src, signum);
             Ok(SI_LEN)
         })
     }
@@ -932,6 +958,83 @@ mod tests {
     kernel_test_in!(
         "userspace/io_mux",
         smoke_timerfd_hrtimer_expiry_raises_readiness
+    );
+
+    // `timerfd_read_iter`: "We avoid doing it in the timer callback to avoid
+    // DoS attacks specifying a very short timer period." A periodic timerfd
+    // nobody reads takes one interrupt. Its callback used to restart it, and
+    // 12 tasks with a nanosecond period kept 12 CPUs in hard IRQ for good
+    // (stress-ng --timerfd). The period here is long enough that a callback
+    // restarting the timer fails the test instead of hanging it.
+    fn smoke_timerfd_unread_periodic_stops_until_read() -> TestResult {
+        use narf_scheduler::narf_time::hrtimer::{self, ClockId};
+        const PERIOD: u64 = 1_000_000;
+        let read = |tfd: &TimerFd| {
+            let mut buf = [0u8; 8];
+            let mut read = tfd.read(0, &mut buf);
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            match core::future::Future::poll(read.as_mut(), &mut cx) {
+                core::task::Poll::Ready(Ok(8)) => {
+                    drop(read);
+                    Some(u64::from_le_bytes(buf))
+                }
+                _ => None,
+            }
+        };
+        let wait = |until: &dyn Fn() -> bool| {
+            let end = narf_scheduler::narf_time::monotonic_ns().saturating_add(500_000_000);
+            while !until() && narf_scheduler::narf_time::monotonic_ns() < end {
+                hrtimer::hrtimer_run_softirq();
+                core::hint::spin_loop();
+            }
+            until()
+        };
+        let tfd = TimerFd::new(ClockId::Monotonic);
+        let first = tfd.now().saturating_add(PERIOD);
+        tfd.arm(first, PERIOD);
+        if !wait(&|| tfd.__test_expirations() != 0) {
+            return TestResult::Fail("the timerfd never expired");
+        }
+        if tfd.timer.is_queued() {
+            return TestResult::Fail("the expiry restarted an unread periodic timerfd");
+        }
+        // Periods go by uncounted until somebody asks.
+        let _ = wait(&|| tfd.now() >= first + 5 * PERIOD);
+        if tfd.__test_expirations() != 1 || tfd.poll_readiness() != POLL_IN {
+            return TestResult::Fail("an unread periodic timerfd must stay readable with one tick");
+        }
+        // The read counts them all and restarts the timer in phase.
+        let before = (tfd.now() - first) / PERIOD + 1;
+        let Some(ticks) = read(&tfd) else {
+            return TestResult::Fail("reading the expired timerfd failed");
+        };
+        let after = (tfd.now() - first) / PERIOD + 1;
+        if ticks < before || ticks > after {
+            return TestResult::Fail("the read did not count the periods that passed");
+        }
+        if tfd.state.lock().next_fire_ns != first + ticks * PERIOD {
+            return TestResult::Fail("the read did not restart the timer on its own period");
+        }
+        if !wait(&|| tfd.__test_expirations() != 0) {
+            return TestResult::Fail("the timerfd did not expire again after the read");
+        }
+        // `timerfd_gettime` restarts it too and leaves the ticks to be read.
+        let (left, interval) = tfd.current();
+        if left > PERIOD || interval != PERIOD || tfd.__test_expirations() == 0 {
+            return TestResult::Fail("gettime must report the next period and keep the ticks");
+        }
+        if !wait(&|| tfd.state.lock().expired) {
+            return TestResult::Fail("the timerfd did not expire again after gettime");
+        }
+        tfd.arm(0, 0);
+        if tfd.timer.is_queued() || read(&tfd).is_some() {
+            return TestResult::Fail("a disarmed timerfd still runs or is readable");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "userspace/io_mux",
+        smoke_timerfd_unread_periodic_stops_until_read
     );
 
     // Regression: a parked epoll_wait clamps its scheduler wake-up to a

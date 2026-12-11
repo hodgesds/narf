@@ -58,6 +58,8 @@ pub(crate) fn sys_sigaction(ctx: &mut dyn TrapContext) {
         };
         prior
     };
+    let installed = sigaction_lookup_full(task, signum);
+    note_disposition_change(task, signum as u32, prior, installed);
 
     if old_out != 0 {
         // Write the prior handler address to user space under the SMAP bracket.

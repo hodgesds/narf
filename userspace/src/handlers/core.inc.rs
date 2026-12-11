@@ -14177,9 +14177,16 @@ pub fn signal_pending_bits(task: u64) -> u64 {
     signal_pending_of(task)
 }
 
-/// AND-out the given signal bits from `task`'s pending set.
+/// AND-out the given signal bits from `task`'s pending set
+/// (`flush_sigqueue_mask`).
 pub(crate) fn clear_pending_signal_bits(task: u64, mask: u64) {
     let _ = pending_signal_bits_update_existing(task, |slot| *slot &= !mask);
+    let mut left = mask;
+    while left != 0 {
+        let signum = sig_from_bit(left);
+        left &= !sig_bit(signum);
+        crate::posix_timer::signal_discarded(task, signum);
+    }
 }
 
 /// SIGCHLD siginfo for a child exit, as Linux `do_notify_parent` builds it
@@ -14617,7 +14624,7 @@ fn signal_stopcont_interaction(task: u64, signum: u32) -> bool {
 
 /// Live threads of `task`'s thread group (`task` itself included even when
 /// the registry has no row for it, as in syscall-unit fixtures).
-fn live_group_members(task: u64) -> alloc::vec::Vec<u64> {
+pub(crate) fn live_group_members(task: u64) -> alloc::vec::Vec<u64> {
     let pid = task_to_pid_raw(task).unwrap_or(task);
     let mut members: alloc::vec::Vec<u64> = thread_group_members(pid)
         .into_iter()

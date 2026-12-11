@@ -98,7 +98,7 @@ fn lookup_pagein_as() -> Option<Arc<AddressSpace>> {
 /// `k` is filled with `0x41 + k`, so a resident page's bytes prove
 /// which file page was read.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn build_exec_elf(
+pub(crate) fn build_exec_elf(
     present_pages: usize,
     filesz_pages: u64,
     memsz_pages: u64,
