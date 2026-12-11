@@ -1380,10 +1380,16 @@ impl AddressSpace {
     /// special/device mappings. `access` says what the pin is for; one for
     /// writing counts as a store, and takes a page that a store would reach: it
     /// breaks COW sharing, and is refused where the mapping is read-only
-    /// (`can_follow_write_pte`). The address space is the running thread's, and
-    /// its protection keys have to permit the access
-    /// (`arch_vma_access_permitted`).
+    /// (`can_follow_write_pte`). One for reading of a private page that others
+    /// map too (fork) first gives this process its own copy, as an unshare
+    /// fault does (`gup_must_unshare`, `FAULT_FLAG_UNSHARE`): pins, references
+    /// and the swap cache's reference aside, the page must be this mapping's
+    /// alone. The address space is the running thread's, and its protection
+    /// keys have to permit the access (`arch_vma_access_permitted`).
     pub fn pin_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin>;
+    /// [`pin_user_page`] with `FOLL_GET` (`get_user_pages`,
+    /// `iov_iter_get_pages2`): no unshare, a page shared since fork stays so.
+    pub fn get_user_page(&self, vaddr: VirtAddr, access: PageAccess) -> Option<UserPagePin>;
     /// The same for an access that is not the running thread's: another address
     /// space, or a device that mirrors this one (`FOLL_REMOTE`,
     /// `FAULT_FLAG_REMOTE`). No protection keys apply.

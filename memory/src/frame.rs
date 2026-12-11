@@ -5533,6 +5533,18 @@ pub mod cow {
         }
     }
 
+    /// How many of the frame's references are pins.
+    pub(crate) fn pin_count(phys: PhysAddr) -> u32 {
+        match flat_pins(phys.raw()) {
+            Some(pins) => pins.load(Ordering::Acquire),
+            None => SPILL_PINS[ref_shard(phys.raw())]
+                .lock()
+                .as_ref()
+                .and_then(|map| map.get(&phys.raw()).copied())
+                .unwrap_or(0),
+        }
+    }
+
     pub(crate) fn is_pinned(phys: PhysAddr) -> bool {
         match flat_pins(phys.raw()) {
             Some(pins) => pins.load(Ordering::Acquire) != 0,
