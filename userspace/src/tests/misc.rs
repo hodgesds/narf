@@ -4801,3 +4801,91 @@ kernel_test_in!(
     "userspace/hung_task",
     smoke_userspace_hung_task_reports_blocked_kernel_task
 );
+
+/// `mm_release`'s `put_user(0, clear_child_tid)` is a store like any other
+/// (`get_user_pages` with `FOLL_WRITE`): a word on a page the thread only
+/// read, which maps the zero page, gets a page of its own, and a word on a
+/// page shared since fork is cleared in a copy, never in the frame the parent
+/// still maps.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_userspace_clear_child_tid_writes_a_page_of_its_own() -> TestResult {
+    use narf_memory::{AddressSpace, PageAccess, PhysAddr, Region, RegionPerms, VirtAddr};
+    const BASE: u64 = 0x0000_0072_0000_0000;
+    const TASK: u64 = 0x7A7A_0001;
+    // SAFETY: kernel tests have paging and the frame allocator up.
+    let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+        return TestResult::Skip("new_for_user failed");
+    };
+    let space = Arc::new(space);
+    let Some(zero) = narf_memory::frame::zero_page() else {
+        return TestResult::Skip("no zero page");
+    };
+    let backing = |space: &AddressSpace, va: u64| {
+        space
+            .page_backing(VirtAddr::new(va))
+            .map_or(PhysAddr::new(0), |(_, phys)| phys)
+    };
+    let word = |space: &AddressSpace, va: u64| {
+        let mut bytes = [0u8; 4];
+        let access = narf_memory::RemoteAccess {
+            write: false,
+            force: false,
+            expand_stack: None,
+        };
+        // SAFETY: a live address space that nobody runs in.
+        let read =
+            unsafe { space.access_remote(va, narf_memory::RemoteBuf::Read(&mut bytes), access) };
+        (read == 4).then(|| u32::from_le_bytes(bytes))
+    };
+    let check = || -> Result<(), &'static str> {
+        space
+            .map_region(Region {
+                base: VirtAddr::new(BASE),
+                len: 2 * 4096,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: alloc::vec![PhysAddr::new(0); 2].into(),
+            })
+            .map_err(|_| "map failed")?;
+        // SAFETY: a live root; the page lies in the region.
+        unsafe { space.demand_alloc_page_for_fault(VirtAddr::new(BASE), PageAccess::Read, 0) }
+            .map_err(|_| "load fault failed")?;
+        if backing(&space, BASE) != zero {
+            return Err("a load did not map the zero page");
+        }
+        crate::handlers::__test_clear_child_tid_in(TASK, BASE + 16, &space);
+        let own = backing(&space, BASE);
+        if own.raw() == 0 || own == zero {
+            return Err("clear_child_tid did not give the page a frame of its own");
+        }
+        // SAFETY: the zero page is RAM that is never freed.
+        let zeros = unsafe { core::slice::from_raw_parts(zero.kernel_ptr::<u8>(), 4096) };
+        if zeros.iter().any(|&byte| byte != 0) {
+            return Err("the zero page is not zero");
+        }
+        // SAFETY: as above.
+        if !unsafe { space.write_user_bytes(BASE + 4096 + 8, &0x1234u32.to_le_bytes(), false) } {
+            return Err("staging the parent's word failed");
+        }
+        // SAFETY: as above; nobody runs in either address space.
+        let child = Arc::new(unsafe { space.clone_for_fork() }.map_err(|_| "fork failed")?);
+        crate::handlers::__test_clear_child_tid_in(TASK, BASE + 4096 + 8, &child);
+        if word(&child, BASE + 4096 + 8) != Some(0) {
+            return Err("the child's word was not cleared");
+        }
+        if word(&space, BASE + 4096 + 8) != Some(0x1234) {
+            return Err("the child's clear_child_tid reached the parent's frame");
+        }
+        Ok(())
+    };
+    let result = check();
+    crate::handlers::__test_reset_clear_child_tid();
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "userspace",
+    smoke_userspace_clear_child_tid_writes_a_page_of_its_own
+);

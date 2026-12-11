@@ -234,3 +234,47 @@ fn smoke_memory_zero_page_survives_every_unmap() -> TestResult {
     })
 }
 kernel_test_in!("memory", smoke_memory_zero_page_survives_every_unmap);
+
+/// A kernel store into user memory resolves its page as a write fault would
+/// (`with_user_page_for_write`, `get_user_pages` with `FOLL_WRITE`): one that
+/// maps the zero page gets a page of its own first, also across a page
+/// boundary, and the zero page stays zero.
+fn smoke_memory_kernel_store_never_reaches_the_zero_page() -> TestResult {
+    with_space(|space| {
+        space.map_region(lazy(2, RW)).map_err(|_| "map failed")?;
+        load(space, 0)?;
+        load(space, 1)?;
+        // SAFETY: a live root that no CPU runs.
+        let stored = unsafe {
+            space.with_user_page_for_write(BASE + 16, false, |bytes| {
+                bytes[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+                bytes.len()
+            })
+        };
+        if stored != Some(PAGE as usize - 16) {
+            return Err("the store did not get the rest of its page");
+        }
+        let own = backing(space, 0);
+        if own.raw() == 0 || crate::frame::is_zero_page(own) {
+            return Err("the store left the zero page in place");
+        }
+        // SAFETY: as above.
+        if !unsafe { space.write_user_bytes(BASE + PAGE - 2, &[0xAB; 4], false) } {
+            return Err("a store across the page boundary failed");
+        }
+        if crate::frame::is_zero_page(backing(space, 1)) {
+            return Err("the second page of the store kept the zero page");
+        }
+        if !zero_page_is_zero() {
+            return Err("a kernel store reached the zero page");
+        }
+        if rss(space) != 2 {
+            return Err("the copies are not counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "memory",
+    smoke_memory_kernel_store_never_reaches_the_zero_page
+);

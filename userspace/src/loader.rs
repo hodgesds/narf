@@ -1275,54 +1275,6 @@ fn read_u64_le(bytes: &[u8]) -> u64 {
     ])
 }
 
-/// Resolve a user vaddr (after `vaddr_bias`) to a kernel-writable
-/// pointer through the active address space. Mirrors
-/// `process::resolve_user_phys_byte` so the relocation processor
-/// can reach freshly-materialised pages without depending on the
-/// stack-init code path.
-#[cfg(target_arch = "x86_64")]
-fn user_vaddr_to_kernel_ptr(addr_space: &AddressSpace, vaddr: u64) -> Option<*mut u8> {
-    let page = vaddr & !0xFFFu64;
-    let off = vaddr & 0xFFFu64;
-    let p =
-        // SAFETY: `addr_space.root` is the live PML4 physical frame of the
-        // address space being loaded into; `translate` only reads page-table
-        // memory reachable from that root and `page` is a page-aligned virtual
-        // address, so the walk stays within valid table entries.
-        // SAFETY: Valid memory or trusted environment
-        unsafe { narf_memory::x86_64::paging::translate(addr_space.root, VirtAddr::new(page)) }?;
-    Some(narf_memory::PhysAddr::new(p.as_u64() + off).kernel_mut_ptr::<u8>())
-}
-
-/// aarch64 form of the above. `narf_memory::aarch64::paging::translate`
-/// has the same signature and return convention as the x86_64 one
-/// (blocks fold in the in-block offset, a 4 KiB page returns the frame
-/// base), so this is the same three lines against a different module.
-///
-/// This used to be a `None` stub whose comment said aarch64
-/// `paging::translate` "isn't wired in narf-memory yet". It has been
-/// there for a while — the stub simply outlived it, which made every
-/// ET_DYN needing relocation fail on aarch64 with
-/// `RelocTargetUnmapped`.
-#[cfg(target_arch = "aarch64")]
-fn user_vaddr_to_kernel_ptr(addr_space: &AddressSpace, vaddr: u64) -> Option<*mut u8> {
-    let page = vaddr & !0xFFFu64;
-    let off = vaddr & 0xFFFu64;
-    let p =
-        // SAFETY: `addr_space.root` is the live top-level (L0/TTBR0) table
-        // of the address space being loaded into; `translate` only reads
-        // descriptors reachable from it and `page` is page-aligned.
-        unsafe { narf_memory::aarch64::paging::translate(addr_space.root, VirtAddr::new(page)) }?;
-    Some(narf_memory::PhysAddr::new(p.as_u64() + off).kernel_mut_ptr::<u8>())
-}
-
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn user_vaddr_to_kernel_ptr(_addr_space: &AddressSpace, _vaddr: u64) -> Option<*mut u8> {
-    // No page-table walker for this arch: callers surface the miss as
-    // `RelocTargetUnmapped`.
-    None
-}
-
 /// Resolve an `Elf64_Sym` index against `DT_SYMTAB` to a runtime
 /// (biased) virtual address.
 ///
@@ -1607,21 +1559,24 @@ pub unsafe fn apply_relocations<S: crate::elf::ExecBytes + ?Sized>(
                         return;
                     }
                     let target_va = slot_va.wrapping_add(vaddr_bias);
-                    match user_vaddr_to_kernel_ptr(addr_space, target_va) {
-                        // SAFETY: `dst` points into an identity-mapped phys
-                        // frame backing the user's mapped page; the slot is
-                        // 8 bytes wide and RELR r_offsets are 8-aligned by
-                        // construction. Read the link-time value, add the
-                        // load bias, write it back.
-                        // SAFETY: Valid memory or trusted environment
-                        Some(dst) => unsafe {
-                            let cur = core::ptr::read_unaligned(dst as *const u64);
-                            core::ptr::write_unaligned(
-                                dst as *mut u64,
-                                cur.wrapping_add(vaddr_bias),
-                            );
-                        },
-                        None => err = Err(LoadBytesError::RelocTargetUnmapped),
+                    // Read the link-time value, add the load bias, write it
+                    // back, in a page resolved for the store. RELR r_offsets
+                    // are 8-aligned, so the slot is in one page.
+                    // SAFETY: the caller's live address space being loaded.
+                    let patched = unsafe {
+                        addr_space.with_user_page_for_write(target_va, true, |page| {
+                            let Some(slot) = page.get_mut(..8) else {
+                                return false;
+                            };
+                            let mut cur = [0u8; 8];
+                            cur.copy_from_slice(slot);
+                            let value = u64::from_le_bytes(cur).wrapping_add(vaddr_bias);
+                            slot.copy_from_slice(&value.to_le_bytes());
+                            true
+                        })
+                    };
+                    if patched != Some(true) {
+                        err = Err(LoadBytesError::RelocTargetUnmapped);
                     }
                 });
                 if err.is_err() {
@@ -1800,15 +1755,12 @@ unsafe fn process_rela_array<S: crate::elf::ExecBytes + ?Sized>(
         // Patch site. r_offset is the link-time vaddr of the slot;
         // for a PIE we add `vaddr_bias` to land in the runtime image.
         let target_va = r_offset.wrapping_add(vaddr_bias);
-        let dst = user_vaddr_to_kernel_ptr(addr_space, target_va)
-            .ok_or(LoadBytesError::RelocTargetUnmapped)?;
-        // SAFETY: dst points into an identity-mapped phys frame
-        // backing the user's mapped page; the slot is 8 bytes wide
-        // and aligned by construction (linker emits 8-aligned r_offsets
-        // for R_X86_64_64-class relocations).
-        // SAFETY: Valid memory or trusted environment
-        unsafe {
-            core::ptr::write_unaligned(dst as *mut u64, value);
+        // The store resolves its page as a forced write would
+        // (`get_user_pages` with `FOLL_WRITE | FOLL_FORCE`): a relocation
+        // patches a private copy, never the file's page or the zero page.
+        // SAFETY: the caller's live address space being loaded.
+        if !unsafe { addr_space.write_user_bytes(target_va, &value.to_le_bytes(), true) } {
+            return Err(LoadBytesError::RelocTargetUnmapped);
         }
     }
 

@@ -113,26 +113,23 @@ fn align_up(n: u64, align: u64) -> Option<u64> {
     n.checked_add(mask).map(|x| x & !mask)
 }
 
-/// Resolve a user vaddr in the freshly-staged TLS region to its physical
-/// address. Arch-neutral wrapper: the two page-table walkers have the same
-/// signature and return convention (a 4 KiB page returns the frame base).
-#[inline]
-fn phys_of(root: PhysAddr, vaddr: u64) -> Option<u64> {
-    let page = vaddr & !0xFFFu64;
-    let off = vaddr & 0xFFFu64;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: `root` is the AS's live top-level table, reachable through the
-    // kernel direct map; the walk only reads table entries.
-    let p = unsafe { narf_memory::x86_64::paging::translate(root, VirtAddr::new(page)) }?;
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: as above, against the aarch64 walker.
-    let p = unsafe { narf_memory::aarch64::paging::translate(root, VirtAddr::new(page)) }?;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let p = {
-        let _ = root;
-        return None;
-    };
-    Some(p.as_u64() + off)
+/// Store `bytes` at `vaddr` in the freshly-staged TLS region, its pages
+/// resolved as a store would have them (`AddressSpace::write_user_bytes`,
+/// `get_user_pages` with `FOLL_WRITE`), never through a bare translation.
+///
+/// # Safety
+/// `address_space` is live and the region is mapped.
+unsafe fn tls_write(
+    address_space: &AddressSpace,
+    vaddr: u64,
+    bytes: &[u8],
+) -> Result<(), TlsError> {
+    // SAFETY: forwarded caller contract.
+    if unsafe { address_space.write_user_bytes(vaddr, bytes, false) } {
+        Ok(())
+    } else {
+        Err(TlsError::Translate)
+    }
 }
 
 /// Signed displacement from the thread pointer to the FIRST byte of the
@@ -279,7 +276,6 @@ pub unsafe fn stage_tls<S: crate::elf::ExecBytes + ?Sized>(
     // Copy `file_size` bytes from the ELF into the TLS image area.
     // The remaining `mem_size - file_size` bytes (BSS-style tail)
     // are already zero from the per-page write_bytes above.
-    let root = address_space.root;
     // Read the template through the image source in bounded chunks rather than
     // indexing a whole-file buffer. A TLS template is typically well under a
     // page (ours is ~128 bytes), so one stack buffer covers the common case in
@@ -290,19 +286,8 @@ pub unsafe fn stage_tls<S: crate::elf::ExecBytes + ?Sized>(
         let chunk = core::cmp::min(buf.len() as u64, template.file_size - done) as usize;
         src.read_exact_at(template.file_off + done, &mut buf[..chunk])
             .map_err(|_| TlsError::ImageOutOfBounds)?;
-        for (i, &b) in buf[..chunk].iter().enumerate() {
-            let vaddr = tls_image_base + done + i as u64;
-            // SAFETY: we just mapped + materialised the TLS region;
-            // every vaddr in `[region_base, region_base + mapped_bytes)`
-            // resolves to a phys reached through the kernel direct map
-            // GiB of the kernel's view.
-            let phys = phys_of(root, vaddr).ok_or(TlsError::Translate)?;
-            // SAFETY: direct-mapped phys; exclusive ownership through
-            // the duration of staging (no other CPU is in this AS yet).
-            unsafe {
-                *narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>() = b;
-            }
-        }
+        // SAFETY: we just mapped + materialised the TLS region.
+        unsafe { tls_write(address_space, tls_image_base + done, &buf[..chunk]) }?;
         done += chunk as u64;
     }
 
@@ -321,28 +306,9 @@ pub unsafe fn stage_tls<S: crate::elf::ExecBytes + ?Sized>(
     // is what the per-page zeroing above already left.
     #[cfg(target_arch = "x86_64")]
     {
-        let off = fs_base & 0xFFFu64;
-        let phys = phys_of(root, fs_base).ok_or(TlsError::Translate)?;
-        // The TCB self-pointer is 8 bytes and `tp` is `align`-aligned. For any
-        // `align >= 8` the qword store stays inside one page; a smaller align
-        // can straddle, so fall back to bytes rather than assume alignment we
-        // did not enforce.
-        if off + 8 <= 4096 {
-            // SAFETY: `phys` backs a mapped page of the region we just staged,
-            // and the 8 bytes lie within it.
-            unsafe {
-                *narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u64>() = fs_base;
-            }
-        } else {
-            for i in 0..8 {
-                let ph = phys_of(root, fs_base + i).ok_or(TlsError::Translate)?;
-                let byte = (fs_base >> (i * 8)) as u8;
-                // SAFETY: both pages are mapped + materialised.
-                unsafe {
-                    *narf_memory::PhysAddr::new(ph).kernel_mut_ptr::<u8>() = byte;
-                }
-            }
-        }
+        // The TCB self-pointer is 8 bytes; the store spans pages if it has to.
+        // SAFETY: both pages are mapped + materialised.
+        unsafe { tls_write(address_space, fs_base, &fs_base.to_le_bytes()) }?;
     }
 
     Ok(fs_base)

@@ -81,6 +81,14 @@ impl PhysAddr {
     /// for) it is idempotent instead of overflowing.
     #[inline]
     pub fn kernel_mut_ptr<T>(self) -> *mut T {
+        // No kernel store may reach the zero page: one that does shows in
+        // every private anonymous page that was only read. A writer of user
+        // memory resolves the page for its store first
+        // (`AddressSpace::with_user_page_for_write`).
+        debug_assert!(
+            !crate::frame::is_zero_page(Self(self.0 & !0xFFF)),
+            "a writable direct-map alias of the zero page"
+        );
         #[cfg(target_arch = "x86_64")]
         {
             // EVERY frame takes the direct-map offset once the map is
