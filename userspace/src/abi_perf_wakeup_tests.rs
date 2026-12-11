@@ -22,12 +22,12 @@ use super::*;
 use alloc::sync::Arc;
 use narf_filesystem::{FileOps, MmapBacking, POLL_HUP, POLL_IN, POLL_RDNORM};
 use narf_linux_perf_uapi::{
-    PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_INHERIT,
-    PERF_ATTR_FLAG_PINNED, PERF_ATTR_FLAG_SAMPLE_ID_ALL, PERF_ATTR_FLAG_USE_CLOCKID,
-    PERF_ATTR_FLAG_WATERMARK, PERF_AUX_ACTION_PAUSE, PERF_AUX_ACTION_RESUME,
-    PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_DUMMY, PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT,
-    PERF_RECORD_COMM, PERF_RECORD_EXIT, PERF_RECORD_FORK, PERF_SAMPLE_IP, PERF_SAMPLE_TIME,
-    PERF_TYPE_SOFTWARE,
+    PerfEventAttr, PERF_ATTR_FLAG_AUX_OUTPUT, PERF_ATTR_FLAG_COMM, PERF_ATTR_FLAG_DISABLED,
+    PERF_ATTR_FLAG_INHERIT, PERF_ATTR_FLAG_PINNED, PERF_ATTR_FLAG_SAMPLE_ID_ALL,
+    PERF_ATTR_FLAG_USE_CLOCKID, PERF_ATTR_FLAG_WATERMARK, PERF_AUX_ACTION_PAUSE,
+    PERF_AUX_ACTION_RESUME, PERF_AUX_ACTION_START_PAUSED, PERF_COUNT_SW_DUMMY,
+    PERF_FLAG_FD_NO_GROUP, PERF_FLAG_FD_OUTPUT, PERF_RECORD_COMM, PERF_RECORD_EXIT,
+    PERF_RECORD_FORK, PERF_SAMPLE_IP, PERF_SAMPLE_TIME, PERF_TYPE_SOFTWARE,
 };
 
 const RING: usize = 2 * 4096;
@@ -564,6 +564,37 @@ fn smoke_abi_perf_sideband_by_cpu() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sideband_by_cpu);
+
+/// `perf_iterate_ctx` skips an event below INACTIVE: a disabled (OFF) event
+/// takes no side-band record until it is enabled.
+fn smoke_abi_perf_sideband_needs_inactive() -> TestResult {
+    with_setup(|| {
+        const PERF_EVENT_IOC_ENABLE: u64 = 0x2400;
+        let comm = dummy(|attr| attr.flags = PERF_ATTR_FLAG_COMM | PERF_ATTR_FLAG_DISABLED);
+        let fd = open_fd(&comm, -1, -1, 0)?;
+        let ring = map(fd)?;
+        crate::perf_event::on_comm(FAKE_TASK, "off");
+        crate::perf_event::on_fork(FAKE_TASK, FAKE_TASK + 1, FAKE_TASK, FAKE_TASK + 1);
+        if head(&ring) != 0 {
+            return Err("a disabled event took a side-band record");
+        }
+        if call(
+            Syscall::Ioctl.raw(),
+            a2(fd as u64, PERF_EVENT_IOC_ENABLE, 0),
+        ) != Some(0)
+        {
+            return Err("PERF_EVENT_IOC_ENABLE failed");
+        }
+        crate::perf_event::on_comm(FAKE_TASK, "on");
+        if word(&ring, 1, 0) as u32 != PERF_RECORD_COMM {
+            return Err("an enabled event did not take the COMM record");
+        }
+        drop(ring);
+        close(fd);
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/perf", smoke_abi_perf_sideband_needs_inactive);
 
 /// `perf_mmap_close` takes the ring off under `event->mmap_mutex`. A last
 /// unmap that finds the mutex held leaves the close to its holder, which

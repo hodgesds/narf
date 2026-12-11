@@ -2681,10 +2681,21 @@ impl PerfEventFile {
     /// Whether a side-band record about the current task `task`, made on
     /// `cpu`, goes to this event (`perf_iterate_sb`): the CPU-wide events of
     /// `cpu` (`pmu_sb_events`) and the events of `task`'s context, each only
-    /// if its CPU is -1 or `cpu` (`event_filter_match`).
+    /// if its state is at least INACTIVE and its CPU is -1 or `cpu`
+    /// (`perf_iterate_ctx`: "if (event->state < PERF_EVENT_STATE_INACTIVE)
+    /// continue; if (!event_filter_match(event)) continue;").
     fn takes_sideband(&self, task: u64, cpu: usize) -> bool {
-        (self.target_cpu < 0 || self.target_cpu as usize == cpu)
+        self.state_at_least_inactive()
+            && (self.target_cpu < 0 || self.target_cpu as usize == cpu)
             && (self.target_task() == u64::MAX || self.tracks_task(task))
+    }
+
+    /// `event->state >= PERF_EVENT_STATE_INACTIVE`: enabled (not OFF), and
+    /// not a pinned group that could not go on (ERROR). An event whose task
+    /// exited (EXIT) makes no more records of that task; one its children
+    /// inherited stands for their INACTIVE or ACTIVE copies.
+    fn state_at_least_inactive(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) && !self.scheduling_error.load(Ordering::Acquire)
     }
 
     /// `perf_event_task_match`: which events a `PERF_RECORD_FORK` or
@@ -4312,6 +4323,10 @@ pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], pro
         .collect();
     let cpu = narf_lib::percpu::current_cpu();
     let mut registry = PERF_EVENT_REGISTRY.lock();
+    // perf_event_exec (perf_event_remove_on_exec, perf_event_enable_on_exec)
+    // runs for the whole context before the COMM and the new image's MMAP
+    // records are made, so a group member enabled with its leader takes them
+    // whatever its place in the registry.
     registry.retain(|weak| {
         let Some(event) = weak.upgrade() else {
             return false;
@@ -4327,6 +4342,12 @@ pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], pro
         {
             let _ = event.for_group(PERF_IOC_FLAG_GROUP, PerfEventFile::enable);
         }
+        true
+    });
+    registry.retain(|weak| {
+        let Some(event) = weak.upgrade() else {
+            return false;
+        };
         if event.takes_sideband(task, cpu) {
             for (loaded, filename, ino) in &resolved {
                 let mapping = PerfMapping {

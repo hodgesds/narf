@@ -2577,7 +2577,11 @@ system-wide hardware event.
 Committed exec, comm-change, fork/clone-process, mmap, and thread-exit paths
 emit Linux `PERF_RECORD_COMM`, `MMAP`/`MMAP2`, `FORK`, and `EXIT` records as
 `perf_iterate_sb` sends them: to the CPU-wide events of the CPU the record is
-made on and to the current task's events whose CPU is -1 or that CPU. `FORK`
+made on and to the current task's events whose CPU is -1 or that CPU, each
+only while its state is at least INACTIVE (`perf_iterate_ctx`): enabled, and
+not a pinned group in ERROR. `execve` enables its `enable_on_exec` events
+and removes its `remove_on_exec` ones before it makes the COMM and MMAP
+records (`perf_event_exec`). `FORK`
 and `EXIT` (one per exiting thread) go to every event that asked for COMM,
 MMAP, MMAP2, MMAP_DATA or TASK records (`perf_event_task_match`).
 Variable records are eight-byte aligned;
