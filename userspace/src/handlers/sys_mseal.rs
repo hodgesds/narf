@@ -47,14 +47,20 @@ pub(crate) fn drop_address_space_seals(address_space_id: u64) {
 /// sealed would still leave a hole where the sealed half was, which is the
 /// whole thing sealing exists to prevent.
 pub(crate) fn range_is_sealed(address_space_id: u64, start: u64, len: u64) -> bool {
-    if len == 0 {
-        return false;
+    first_sealed_in(address_space_id, start, start.saturating_add(len)).is_some()
+}
+
+/// The first sealed address in `[start, end)`.
+pub(crate) fn first_sealed_in(address_space_id: u64, start: u64, end: u64) -> Option<u64> {
+    if start >= end {
+        return None;
     }
-    let end = start.saturating_add(len);
-    let g = SEALED.lock();
-    g.as_ref()
+    SEALED
+        .lock()
+        .as_ref()
         .and_then(|m| m.get(&address_space_id))
-        .is_some_and(|v| v.iter().any(|&(s, e)| start < e && s < end))
+        .and_then(|v| v.iter().find(|&&(s, e)| start < e && s < end))
+        .map(|&(s, _)| s.max(start))
 }
 
 /// Add `[start, end)` to the sealed set, coalescing with anything it touches.

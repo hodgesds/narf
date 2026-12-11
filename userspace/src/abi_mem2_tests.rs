@@ -770,6 +770,113 @@ fn smoke_abi_mem2_madvise_exact_errnos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mem2_madvise_exact_errnos);
 
+// ── madvise_walk_vmas ────────────────────────────────────────────────
+
+/// `madvise_walk_vmas`: an advice is applied to the mapped parts of the range,
+/// and a hole makes the result -ENOMEM; a locked mapping (-EINVAL) and a sealed
+/// one (`can_madvise_modify`, -EPERM) end the walk after the mappings before it
+/// were advised. `vector_madvise` stops at the first range that fails and
+/// returns the bytes before it, or the error if there are none.
+fn smoke_abi_mem2_madvise_walks_the_range() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const MADV_DONTNEED: u64 = 4;
+    const MADV_FREE: u64 = 8;
+    const MADV_DONTNEED_LOCKED: u64 = 24;
+    with_setup(|| {
+        with_mseal_as(|base, len| {
+            let space = MSEAL_AS
+                .lock()
+                .clone()
+                .ok_or("test address space vanished")?;
+            let at = |page: u64| narf_memory::VirtAddr::new(base + page * PAGE);
+            let fill = || {
+                (0..len / PAGE).try_for_each(|page| {
+                    // SAFETY: the live root of the test's address space, in
+                    // which nobody runs.
+                    unsafe { space.demand_alloc_page(at(page)) }
+                        .map_err(|_| "setup: fault the pages in")
+                })
+            };
+            let resident = || {
+                [0, 1, 2, 3].map(|page| {
+                    space
+                        .page_backing(at(page))
+                        .is_some_and(|(_, phys)| phys.raw() != 0)
+                })
+            };
+            let madvise = |page: u64, pages: u64, how| {
+                call(
+                    Syscall::Madvise.raw(),
+                    a2(base + page * PAGE, pages * PAGE, how),
+                )
+            };
+            fill()?;
+            // [base+3p, base+len+p) runs off the end of the mapping.
+            if madvise(3, 2, MADV_DONTNEED) != Some(ENOMEM)
+                || resident() != [true, true, true, false]
+            {
+                return Err("MADV_DONTNEED across a hole must do the mapped part");
+            }
+            if madvise(2, 3, MADV_FREE) != Some(ENOMEM)
+                || space.discard_lazyfree_pages(16) != 1
+                || resident() != [true, true, false, false]
+            {
+                return Err("MADV_FREE across a hole must do the mapped part");
+            }
+            fill()?;
+            if call(Syscall::MLock.raw(), a2(base + PAGE, PAGE, 0)) != Some(0) {
+                return Err("setup: mlock of the second page failed");
+            }
+            if madvise(0, 4, MADV_DONTNEED) != Some(EINVAL)
+                || resident() != [false, true, true, true]
+            {
+                return Err("MADV_DONTNEED must stop at a locked mapping with -EINVAL");
+            }
+            if madvise(0, 2, MADV_DONTNEED_LOCKED) != Some(0)
+                || resident() != [false, false, true, true]
+            {
+                return Err("MADV_DONTNEED_LOCKED must take a locked mapping");
+            }
+            if call(Syscall::MUnlock.raw(), a2(base + PAGE, PAGE, 0)) != Some(0) {
+                return Err("setup: munlock failed");
+            }
+            fill()?;
+            if call(Syscall::MProtect.raw(), a2(base + PAGE, PAGE, 1)) != Some(0)
+                || call(Syscall::Mseal.raw(), a2(base + PAGE, PAGE, 0)) != Some(0)
+            {
+                return Err("setup: seal a read-only page");
+            }
+            if madvise(0, 4, MADV_DONTNEED) != Some(EPERM)
+                || resident() != [false, true, true, true]
+            {
+                return Err("MADV_DONTNEED must stop at a sealed mapping with -EPERM");
+            }
+
+            let pidfd = match call(Syscall::PidfdOpen.raw(), a1(FAKE_TASK, 0)) {
+                Some(fd) if fd >= 0 => fd as u64,
+                _ => return Err("setup: pidfd_open of the caller failed"),
+            };
+            let vector = |ranges: &[[u64; 2]]| {
+                let args = a4(pidfd, ranges.as_ptr() as u64, ranges.len() as u64, 4, 0);
+                call(Syscall::ProcessMadvise.raw(), args)
+            };
+            let ranges = [
+                [base + 2 * PAGE, PAGE],
+                [base + 4 * PAGE, PAGE],
+                [base + 3 * PAGE, PAGE],
+            ];
+            if vector(&ranges) != Some(PAGE as i64) || resident() != [false, true, false, true] {
+                return Err("process_madvise must stop at a hole and return what it did");
+            }
+            if vector(&ranges[1..]) != Some(ENOMEM) || resident() != [false, true, false, true] {
+                return Err("process_madvise must report a first range that failed");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mem2_madvise_walks_the_range);
+
 // ── madvise MADV_GUARD_INSTALL / MADV_GUARD_REMOVE ───────────────────
 
 /// `madvise_guard_install` / `madvise_guard_remove` through the syscall:
