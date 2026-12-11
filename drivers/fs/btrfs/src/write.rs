@@ -6126,6 +6126,36 @@ fn note_commit_time(gen: u64, cycles: u64) {
 // poll frame — the snapshot, subvolume and truncate paths — and pushed each
 // past the 8 KiB frame budget (64 KiB guarded task stacks).
 #[inline(never)]
+/// Refuse to commit from a core whose trees no longer describe the device:
+/// the superblock on disk is newer than this core's last commit, so another
+/// writer (a second core over the same device, bypassing the shared-instance
+/// registry — Linux never has two `btrfs_fs_info` for one fsid) has committed
+/// since this core read its trees. Committing anyway publishes a root tree
+/// built from the old parent over the newer one; because the commit's
+/// superblock image is read fresh from disk, the newer chunk root survives
+/// while its block-group/dev-extent companions (in the reverted extent and
+/// device trees) do not — grown chunks with no block group, exactly the
+/// write-smoke/write-interop corruption of #3267. Abort read-only instead,
+/// as Linux does on a filesystem error: a refused commit loses this core's
+/// batch, a clobbering one loses the filesystem.
+async fn refuse_if_disk_newer<B: BlockDevice + 'static>(
+    vol: &BtrfsVolume<B>,
+) -> Result<(), FsError> {
+    let raw = vol.read_raw_superblock().await?;
+    let disk = le64(&raw, 72)?;
+    let ours = vol.superblock().generation;
+    if disk > ours {
+        vol.abort_transaction();
+        use core::fmt::Write as _;
+        let _ = writeln!(
+            narf_console::Writer,
+            "btrfs: superblock generation {disk} on disk is newer than this mount's {ours}; another writer has the filesystem, aborting read-only"
+        );
+        return Err(FsError::ReadOnly);
+    }
+    Ok(())
+}
+
 fn commit_txn<'a, B: BlockDevice + 'static>(
     vol: &'a BtrfsVolume<B>,
     gen: u64,
@@ -6208,6 +6238,7 @@ async fn commit_txn_inner<B: BlockDevice + 'static>(
     // `btrfs_commit_transaction` waits for `prev_trans` to reach
     // TRANS_STATE_COMPLETED before COMMIT_START).
     vol.finish_write_out().await?;
+    refuse_if_disk_newer(vol).await?;
     let nodesize = vol.nodesize() as u64;
     let ns = vol.nodesize();
     let ss = u64::from(vol.sectorsize());
@@ -10734,6 +10765,10 @@ async fn grow_or_balance<B: BlockDevice + 'static>(
             FsError::Unsupported
         });
     }
+    // Before the sync: flushing this core's batch is itself a commit, and
+    // from a stale core it would clobber the newer writer's trees (see
+    // `refuse_if_disk_newer`).
+    refuse_if_disk_newer(vol).await?;
     vol.sync_to_disk().await?;
     let sb = vol.superblock();
     let (root_tree, _) = vol.root_tree_root();
