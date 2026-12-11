@@ -11,10 +11,7 @@
 use crate::abi_futex_pi_tests::{check, finish, Lock, Thread};
 use crate::abi_test_support::*;
 use crate::futex_pi::{self, RequeueEnd, RequeueWaiting};
-use crate::handlers::{
-    exec_mm_release, futex_arrivals, futex_next_requeue_pi, futex_wake_one_key_spread,
-    rt_priority_of,
-};
+use crate::handlers::{exec_mm_release, futex_wake_one_key_spread, rt_priority_of};
 use alloc::vec::Vec;
 
 const FUTEX_WAKE: u64 = 1;
@@ -72,7 +69,7 @@ pub(crate) fn unlock(thread: &Thread, mutex: &Lock) -> Option<i64> {
 
 pub(crate) const LOCKED: Result<RequeueEnd, i64> = Ok(RequeueEnd::Locked);
 const NOT_LOCKED: Result<RequeueEnd, i64> = Ok(RequeueEnd::NotLocked);
-const NOT_MOVED: Result<RequeueEnd, i64> = Ok(RequeueEnd::NotMoved);
+pub(crate) const NOT_MOVED: Result<RequeueEnd, i64> = Ok(RequeueEnd::NotMoved);
 
 fn queue_plain(cond: &Lock) -> Outcome<()> {
     let waker = core::task::Waker::noop().clone();
@@ -796,33 +793,3 @@ fn smoke_abi_futex_requeue_pi_priorities() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/futex", smoke_abi_futex_requeue_pi_priorities);
-
-/// A requeue moves those that waited when it compared the value. One that came
-/// later saw another value.
-fn smoke_abi_futex_requeue_pi_late_waiter() -> TestResult {
-    with_setup(|| {
-        let threads: [Thread; 2] = core::array::from_fn(|i| Thread::new(0x2_01d1 + i as u32));
-        let [first, late] = &threads;
-        late.set_priority(50);
-        let (cond, mutex) = (Lock::new(1), Lock::new(0));
-        let key = cond.key()?;
-        let one = wait(first, &cond, &mutex)?;
-        let arrivals = futex_arrivals(key);
-        // In front of the first one.
-        let two = wait(late, &cond, &mutex)?;
-        let next = |arrivals: u64| {
-            let next = futex_next_requeue_pi(key, arrivals).ok().flatten();
-            next.map(|waiter| waiter.priority())
-        };
-        check(
-            next(arrivals) == Some(0) && next(futex_arrivals(key)) == Some(50),
-            "a waiter that came after the comparison must not count",
-        )?;
-        check(
-            end(first, one) == NOT_MOVED && next(arrivals).is_none(),
-            "a waiter that came later took the place of another one",
-        )?;
-        check(end(late, two) == NOT_MOVED, "a waiter was moved")
-    })
-}
-kernel_test_in!("syscall_abi/futex", smoke_abi_futex_requeue_pi_late_waiter);

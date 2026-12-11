@@ -40,9 +40,9 @@
 use crate::handlers::{
     cmpxchg_user_u32, current_task_id, futex_arrivals, futex_bucket_index, futex_bump_counter_key,
     futex_gen_key, futex_next_requeue_pi, futex_queue_pi, futex_queue_requeue_pi,
-    futex_read_user_word, futex_top_waiter, futex_unqueue_pi, futex_wait_seqlock_read_key,
-    poll_blocking, rt_mutex_setprio, rt_priority_of, sched_policy_of, task_of_visible_tid,
-    tid_seen_by, FutexKey, FutexTopWaiter,
+    futex_read_user_word, futex_requeue_pi, futex_top_waiter, futex_unqueue_pi,
+    futex_wait_seqlock_read_key, poll_blocking, rt_mutex_setprio, rt_priority_of,
+    task_of_visible_tid, tid_seen_by, FutexKey, FutexTopWaiter,
 };
 use crate::task::with_task_ref;
 use alloc::collections::BTreeMap;
@@ -61,12 +61,13 @@ const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 /// `max_lock_depth`.
 const MAX_LOCK_DEPTH: usize = 1024;
-const SCHED_DEADLINE: u32 = 6;
 
 /// The part of `task_struct` that belongs here.
 pub(crate) struct TaskPi {
     /// `pi_lock`.
     links: IrqSafeSpinLock<Links>,
+    /// [`normal_priority`].
+    normal: AtomicU8,
     /// The highest real-time priority among the waiters for this task's locks,
     /// 0 for none.
     boost: AtomicU8,
@@ -93,9 +94,24 @@ impl TaskPi {
                 locking: None,
                 requeue: None,
             }),
+            normal: AtomicU8::new(0),
             boost: AtomicU8::new(0),
         }
     }
+}
+
+/// `min(normal_prio, MAX_RT_PRIO)`, the other way round: the real-time priority
+/// that `task` asked for, not what it was lent, and 0 for none. Every futex wait
+/// is queued by it. For the current task this takes no lock.
+pub(crate) fn normal_priority(task: u64) -> u8 {
+    with_task_ref(task, |task| task.futex_pi.normal.load(Ordering::Acquire)).unwrap_or(0)
+}
+
+/// For those that record the scheduling policy of `task`.
+pub(crate) fn set_normal_priority(task: u64, priority: u8) {
+    with_task_ref(task, |task| {
+        task.futex_pi.normal.store(priority, Ordering::Release)
+    });
 }
 
 /// `None` if the task is gone.
@@ -658,9 +674,6 @@ pub(crate) struct RequeueWaiter {
     key: FutexKey,
     /// `requeue_pi_key`: the only one it can be moved to.
     futex: Arc<PiFutex>,
-    /// The `prio` of its `futex_q::list`, greatest first: its own, not what it
-    /// was lent.
-    priority: u8,
     /// Leaves [`Place::First`] once, and with `word` of `futex` held except by
     /// [`forget_task`].
     place: AtomicU8,
@@ -668,10 +681,6 @@ pub(crate) struct RequeueWaiter {
 }
 
 impl RequeueWaiter {
-    pub(crate) fn priority(&self) -> u8 {
-        self.priority
-    }
-
     fn place(&self) -> Place {
         match self.place.load(Ordering::Acquire) {
             place if place == Place::First as u8 => Place::First,
@@ -702,15 +711,6 @@ impl RequeueWaiter {
     }
 }
 
-/// `min(normal_prio, MAX_RT_PRIO)`, the other way round: 0 without a real-time
-/// policy.
-fn normal_priority(task: u64) -> u8 {
-    match sched_policy_of(task) {
-        (SCHED_DEADLINE, _) => u8::MAX,
-        (_, priority) => priority as u8,
-    }
-}
-
 /// `futex_wait_requeue_pi` up to the point where it sleeps. The current task
 /// waits on `key`, whose word is at `uaddr`, if that still holds `val`, for a
 /// FUTEX_CMP_REQUEUE_PI to the PI futex `key2`, whose word it has at `uaddr2`.
@@ -733,7 +733,6 @@ pub(crate) fn wait_requeue(
         task,
         key,
         futex: futex.0.clone(),
-        priority: normal_priority(task),
         place: AtomicU8::new(Place::First as u8),
         waker: IrqSafeSpinLock::new(None),
     });
@@ -965,8 +964,7 @@ impl PiFutex {
                 return Err(EDEADLK);
             }
         }
-        futex_unqueue_pi(waiter.key, task);
-        futex_queue_pi(self.key, task);
+        futex_requeue_pi(waiter.key, self.key, task);
         if !waiter.leave_for(Place::Moved) {
             self.abandon(task);
             return Ok(false);

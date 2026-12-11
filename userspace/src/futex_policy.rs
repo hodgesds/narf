@@ -5,7 +5,8 @@
 //! Runtime selection of ordinary futex wake ordering.
 //!
 //! Policies rank eligible registrations; the futex core owns matching,
-//! cancellation and dequeue. FIFO is always available and is the default.
+//! cancellation and dequeue. `fifo`, always available and the default, takes them
+//! in the order of the queue: real-time tasks by priority, then the others.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -25,7 +26,7 @@ pub struct FutexWaiterInfo {
 }
 
 /// An ordering preference, never authority to wake an ineligible registration.
-/// Higher ranks wake first; equal ranks preserve FIFO registration order.
+/// Higher ranks wake first; equal ranks keep the order of the queue.
 ///
 /// `rank` runs under a futex bucket lock with IRQs disabled. It must be bounded,
 /// allocation-free and nonblocking, and must not enter the scheduler, futex

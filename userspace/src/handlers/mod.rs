@@ -77,6 +77,9 @@ mod futex_clock_tests;
 mod futex_completion_tests;
 
 #[cfg(feature = "kernel-test")]
+mod futex_priority_tests;
+
+#[cfg(feature = "kernel-test")]
 mod futex_wake_handoff_tests;
 
 #[cfg(feature = "kernel-test")]
