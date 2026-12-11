@@ -1379,6 +1379,38 @@ unsafe fn map_4kb_locked(
     Ok(())
 }
 
+/// The 4 KiB leaf slot of `virt` under existing tables, present or not, or
+/// `None` where a level is missing or maps a huge page. Swap entries are read
+/// and written through it, which `map_4kb` and `translate` do not know.
+///
+/// # Safety
+/// `pml4_phys` is identity-reachable, and the caller keeps its tables in place
+/// while it uses the slot (the per-root page-table lock, or the region lock of
+/// the address space for a slot that only that lock changes).
+pub(crate) unsafe fn leaf_slot(pml4_phys: PhysAddr, virt: VirtAddr) -> Option<*mut u64> {
+    let idx = WalkIndices::from_virt(virt);
+    // SAFETY: an identity-reachable root, and each level is reached through a
+    // present entry, whose table is identity-mapped too.
+    unsafe {
+        let pml4 = &*pml4_phys.kernel_ptr::<PageTable>();
+        let e = pml4.entries[idx.pml4];
+        if !e.is_present() {
+            return None;
+        }
+        let pdpt = &*e.addr().kernel_ptr::<PageTable>();
+        let e = pdpt.entries[idx.pdpt];
+        if !e.is_present() || e.flags().contains(PtFlags::HUGE_PAGE) {
+            return None;
+        }
+        let pd = &*e.addr().kernel_ptr::<PageTable>();
+        let e = pd.entries[idx.pd];
+        if !e.is_present() || e.flags().contains(PtFlags::HUGE_PAGE) {
+            return None;
+        }
+        Some(PhysAddr::new(e.addr().raw() + (idx.pt as u64) * 8).kernel_mut_ptr::<u64>())
+    }
+}
+
 /// Store a swap entry, which is not a present one, in the empty leaf of `virt`:
 /// the `set_pte_at` at the end of Linux `copy_nonpresent_pte` and `move_ptes`.
 /// Fails without a change but for tables that are empty if the leaf is not.

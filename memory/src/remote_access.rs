@@ -202,7 +202,7 @@ impl AddressSpace {
                 // Same exclusion `pin_user_page` takes: a cross-address-space
                 // shared-page migration must not swap the frame under us.
                 let _shared = lock_address_space_shared_mapping_transaction(self.identity());
-                let mut regions = self.regions.lock();
+                let regions = self.regions.lock();
                 if let Some(region) = regions.containing(page) {
                     let perms = region.perms;
                     if perms.contains(RegionPerms::STACK_GUARD) {
@@ -226,11 +226,7 @@ impl AddressSpace {
                                 prot_none: perms.prot_only().0 == 0,
                             }
                         } else {
-                            // This store bypasses the owner's leaf. A swap-out
-                            // batch holding the page may already have taken
-                            // its backend snapshot, so make it keep the page
-                            // (Linux: GUP refaults the swap-cache folio and
-                            // reclaim keeps it). A read leaves it alone: the
+                            // This access bypasses the owner's leaf; the
                             // frame stays allocated while this lock is held.
                             if access.write {
                                 // `do_shared_fault`: the owner of a clean
@@ -241,7 +237,6 @@ impl AddressSpace {
                                 // The hardware cannot record this store
                                 // (`follow_page_pte`, `folio_mark_dirty_lock`).
                                 region.phys.add_marks(index, PageMarks::WRITTEN);
-                                regions.refuse_swap_out(page);
                             }
                             op(
                                 perms,

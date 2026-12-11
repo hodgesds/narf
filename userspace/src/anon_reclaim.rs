@@ -46,7 +46,15 @@ impl TaskAnonReclaimer {
     ) -> usize {
         use narf_scheduler::TaskId;
 
-        let mut freed = 0usize;
+        // Pages in the swap cache that nobody maps any more go first: their
+        // leaves are swap entries already, and the slot of most of them has
+        // their contents (the anonymous LRU in Linux has them too). The cache
+        // is not range-partitioned, so only the leader worker takes it.
+        let mut freed = if partition.is_none_or(|(worker, _)| worker == 0) {
+            narf_memory::shrink_swap_cache(target_pages)
+        } else {
+            0
+        };
         for (tid, pid) in crate::task::snapshot_identities() {
             if freed >= target_pages {
                 break;
@@ -83,18 +91,14 @@ impl TaskAnonReclaimer {
             if freed >= target_pages {
                 break;
             }
-            #[cfg(target_arch = "x86_64")]
-            {
-                freed = freed.saturating_add(swap_out(&aspace, target_pages - freed, partition));
-            }
+            freed = freed.saturating_add(swap_out(&aspace, target_pages - freed, partition));
         }
         freed
     }
 }
 
 /// Second tier: swap out the coldest pages of one address space, up to
-/// `remaining` of them. Swap is x86_64-only today.
-#[cfg(target_arch = "x86_64")]
+/// `remaining` of them.
 fn swap_out(
     aspace: &narf_memory::AddressSpace,
     remaining: usize,
@@ -127,9 +131,7 @@ fn swap_out(
         return 0;
     }
     // SAFETY: `aspace` is a live identity-reachable root pinned by the
-    // `Arc`; the swap executor's per-page transition table keeps each
-    // selected page owned by this space for the transaction even under
-    // a concurrent fault on a sibling thread.
+    // `Arc`; the executor checks each page again under its region lock.
     let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
     report.swapped_pages
 }

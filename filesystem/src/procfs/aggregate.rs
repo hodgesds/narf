@@ -1838,7 +1838,6 @@ fn smoke_swaps_renders_bounded_areas() -> TestResult {
             resident: 16,
             pages_out: 16,
             pages_in: 0,
-            pages_moved_in: 0,
         },
         narf_memory::SwapAreaDesc {
             swap_type: 0,
@@ -1848,7 +1847,6 @@ fn smoke_swaps_renders_bounded_areas() -> TestResult {
             resident: 8,
             pages_out: 8,
             pages_in: 0,
-            pages_moved_in: 0,
         },
     ];
     let Ok(text) = String::from_utf8(render_swaps(&descs)) else {

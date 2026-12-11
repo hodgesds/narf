@@ -92,7 +92,7 @@ pub(super) fn notify(claims: u64, page: u64, ticket: u64) {
 /// do not poll or drop while holding an address-space lock. Once polled it
 /// stays pinned: its wait-queue entry is linked until it is dropped.
 pub struct DemandPageWait<'a> {
-    space: &'a AddressSpace,
+    source: WaitSource<'a>,
     page: u64,
     ticket: u64,
     /// Bucket the entry is linked into, while registered.
@@ -110,10 +110,23 @@ impl fmt::Debug for DemandPageWait<'_> {
     }
 }
 
+/// What a wait is for.
+#[derive(Copy, Clone)]
+enum WaitSource<'a> {
+    /// The fault that owns a claim on a page of this address space.
+    Claim(&'a AddressSpace),
+    /// The read of the page of a swap slot into the swap cache (Linux waits
+    /// for the locked folio, `folio_lock_or_retry`).
+    SwapRead(crate::swap::SwapPte),
+}
+
+/// The claims key of every swap read wait: no claim table has it.
+const SWAP_READ_KEY: u64 = u64::MAX;
+
 impl<'a> DemandPageWait<'a> {
     pub(super) fn new(space: &'a AddressSpace, page: u64, ticket: u64) -> Self {
         Self {
-            space,
+            source: WaitSource::Claim(space),
             page,
             ticket,
             registration: None,
@@ -173,7 +186,11 @@ impl Future for DemandPageWait<'_> {
         // Clone before the region lock; even a foreign test waker cannot
         // allocate there. Replaced references also drop after that lock.
         let waker = cx.waker().clone();
-        let regions = this.space.regions.lock();
+        let space = match this.source {
+            WaitSource::Claim(space) => space,
+            WaitSource::SwapRead(entry) => return this.poll_swap_read(entry, waker),
+        };
+        let regions = space.regions.lock();
         let claims = &regions.demand_pages;
         if claims.get(this.page) != Some(this.ticket) {
             drop(regions);
@@ -205,6 +222,83 @@ impl Future for DemandPageWait<'_> {
         // retirement either preceded the check or will see this waiter.
         Poll::Pending
     }
+}
+
+impl DemandPageWait<'_> {
+    fn poll_swap_read(
+        &mut self,
+        entry: crate::swap::SwapPte,
+        waker: Waker,
+    ) -> Poll<Result<(), AddressSpaceError>> {
+        if let Some(bucket) = self.registration {
+            let old = {
+                let _queue = BUCKETS[bucket].lock();
+                // SAFETY: the waker cell is accessed only under this lock.
+                unsafe { (*self.entry.value.waker.get()).replace(waker) }
+            };
+            drop(old);
+            // The read may have ended before the waker was replaced: look
+            // again, and stay registered only while it has not.
+            if crate::swap::while_reading(entry, || {}) {
+                return Poll::Pending;
+            }
+            self.unregister();
+            return Poll::Ready(Ok(()));
+        }
+        self.entry.value.claims = SWAP_READ_KEY;
+        *self.entry.value.waker.get_mut() = Some(waker);
+        let bucket = bucket_of(SWAP_READ_KEY, self.page);
+        let entry_node = &mut self.entry;
+        // The read is either over before this looks, or its end notifies
+        // after the entry is linked: both happen under the swap lock.
+        let reading = crate::swap::while_reading(entry, || {
+            let queue = BUCKETS[bucket].lock();
+            // SAFETY: `self` is pinned (see `poll`) and stays so until `Drop`
+            // unlinks the entry under this bucket's lock.
+            queue.push_back(unsafe { Pin::new_unchecked(entry_node) });
+        });
+        if !reading {
+            drop(self.entry.value.waker.get_mut().take());
+            return Poll::Ready(Ok(()));
+        }
+        ACTIVE.fetch_add(1, Ordering::AcqRel);
+        self.registration = Some(bucket);
+        Poll::Pending
+    }
+}
+
+/// The key under which the read of `entry` is waited for.
+fn swap_read_page(entry: crate::swap::SwapPte) -> u64 {
+    (entry.offset << 5 | u64::from(entry.swap_type)) << 12
+}
+
+/// The read of `entry` into the swap cache is over: wake who waits for it.
+/// Called after the swap cache cleared its reading state, with no lock held.
+pub(crate) fn notify_swap_read(entry: crate::swap::SwapPte) {
+    notify(SWAP_READ_KEY, swap_read_page(entry), 0);
+}
+
+/// Wait until the page of `entry` is not being read any more, as a fault does
+/// that finds another one reading it. `Ok` then, and the fault is retried.
+pub(super) fn wait_for_swap_read(entry: crate::swap::SwapPte) -> Result<(), AddressSpaceError> {
+    let raw = WAIT_HOOK.load(Ordering::Acquire);
+    if raw == 0 {
+        return Err(AddressSpaceError::NotImplemented);
+    }
+    // SAFETY: only DemandPageWaitHook function pointers are installed above.
+    let hook: DemandPageWaitHook = unsafe { core::mem::transmute(raw) };
+    hook(DemandPageWait {
+        source: WaitSource::SwapRead(entry),
+        page: swap_read_page(entry),
+        ticket: 0,
+        registration: None,
+        entry: Node::new(Waiter {
+            claims: SWAP_READ_KEY,
+            page: swap_read_page(entry),
+            ticket: 0,
+            waker: UnsafeCell::new(None),
+        }),
+    })
 }
 
 pub(super) fn wait(space: &AddressSpace, page: u64, ticket: u64) -> Result<(), AddressSpaceError> {

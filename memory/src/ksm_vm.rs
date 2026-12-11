@@ -123,8 +123,7 @@ impl AddressSpace {
                     return KsmCursor::Resume(va);
                 }
                 budget -= 1;
-                if phys.raw() == 0 || g.swap_pages.contains_key(&va) || g.guard_pages.contains(&va)
-                {
+                if phys.raw() == 0 || g.swap_pages.contains(&va) || g.guard_pages.contains(&va) {
                     continue;
                 }
                 return KsmCursor::Page(va, *phys);
@@ -137,7 +136,7 @@ impl AddressSpace {
     pub(crate) fn ksm_page_at(&self, va: u64) -> Option<PhysAddr> {
         let g = self.regions.lock();
         let r = g.containing(va)?;
-        if !ksm_scannable(r.perms) || g.swap_pages.contains_key(&va) {
+        if !ksm_scannable(r.perms) || g.swap_pages.contains(&va) {
             return None;
         }
         let phys = *r.phys.get(((va - r.base.as_u64()) >> 12) as usize)?;
@@ -157,7 +156,7 @@ impl AddressSpace {
             return false;
         }
         let mut g = self.regions.lock();
-        if g.swap_pages.contains_key(&va) || g.cow_pages.contains_key(&va) {
+        if g.swap_pages.contains(&va) || g.cow_pages.contains_key(&va) {
             return false;
         }
         let Some(r) = g.containing(va) else {
@@ -167,6 +166,9 @@ impl AddressSpace {
         if !ksm_scannable(perms)
             || r.phys.get(((va - base) >> 12) as usize).copied() != Some(expected)
             || crate::frame::cow::is_pinned(expected)
+            // The swap cache has a reference of its own, which
+            // `write_protect_page` counts (`folio_test_swapcache`).
+            || crate::swap::in_swap_cache(expected)
         {
             return false;
         }
@@ -229,7 +231,7 @@ impl AddressSpace {
     /// contents can no longer change.
     pub(crate) unsafe fn ksm_replace(&self, va: u64, old: PhysAddr, kpage: PhysAddr) -> bool {
         let mut g = self.regions.lock();
-        if g.swap_pages.contains_key(&va) || g.cow_pages.contains_key(&va) {
+        if g.swap_pages.contains(&va) || g.cow_pages.contains_key(&va) {
             return false;
         }
         let Some(r) = g.containing(va) else {
