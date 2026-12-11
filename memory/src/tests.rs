@@ -17308,10 +17308,12 @@ kernel_test_in!(
     smoke_memory_shared_mremap_installs_destination_rmap
 );
 
-/// Legacy old_len==0 shared duplication clones resident leaves instead of
-/// moving them, unlike DONTUNMAP.
+/// An mremap with an old length of 0 makes a new VMA over the shared backing
+/// and copies no page table (Linux `copy_vma`, with nothing for
+/// `move_page_tables` to move): the duplicate has no leaf and no reverse-map
+/// owner until it faults, and the fault maps the frame the source maps.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn smoke_memory_shared_duplicate_clones_residency() -> TestResult {
+fn smoke_memory_shared_duplicate_faults_lazily() -> TestResult {
     use crate::{
         AddressSpace, MremapLimits, PhysFrame, Region, RegionPerms, SharedMremapMode, VirtAddr,
     };
@@ -17322,11 +17324,8 @@ fn smoke_memory_shared_duplicate_clones_residency() -> TestResult {
     // that frees a frame it never unmapped therefore leaves owners behind,
     // and the NEXT test to be handed that frame inherits them.
     //
-    // That is exactly what happened here. This test asserts an owner count of
-    // two, and was reading a frame that arrived with stale owners from an
-    // earlier case — so it failed on a count of >2 while its own two owners
-    // were both correctly registered. Every other rmap-sensitive test in this
-    // crate (see `migrate.rs`) resets first; this one did not.
+    // This test counts owners, so it starts from an empty reverse map, as
+    // every other rmap-sensitive test in this crate (see `migrate.rs`) does.
     crate::rmap::__reset_for_test();
 
     #[cfg(target_arch = "x86_64")]
@@ -17383,15 +17382,14 @@ fn smoke_memory_shared_duplicate_clones_residency() -> TestResult {
     let source_translation = unsafe { translated(&address_space, source) };
     // SAFETY: same live-root proof as the source translation.
     let destination_translation = unsafe { translated(&address_space, destination) };
-    // Report WHICH invariant broke. As a single six-way conjunction this
-    // could only ever say "something about Duplicate is wrong", which is not
-    // enough to act on — the alias, the rmap owner count and the two
-    // residency views fail for quite different reasons.
-    let owners = crate::rmap::owner_count(frame);
-    let source_owned = crate::rmap::contains_owner(frame, address_space.root, source);
-    let destination_owned = crate::rmap::contains_owner(frame, address_space.root, destination);
-    let source_residency = address_space.residency_range(source, 0x1000);
-    let destination_residency = address_space.residency_range(destination, 0x1000);
+    let owners_before_fault = crate::rmap::owner_count(frame);
+    let destination_backing = address_space
+        .lookup(destination)
+        .is_some_and(|region| region.phys == alloc::vec![frame].into());
+    // SAFETY: the duplicate's VMA owns the shared backing in this live root.
+    let faulted = unsafe { address_space.demand_alloc_page(destination) };
+    // SAFETY: same live-root proof after the fault.
+    let destination_after_fault = unsafe { translated(&address_space, destination) };
     let verdict: Result<(), &'static str> = (|| {
         if duplicated.is_err() {
             return Err("shared Duplicate alias failed outright");
@@ -17399,33 +17397,26 @@ fn smoke_memory_shared_duplicate_clones_residency() -> TestResult {
         if source_translation != Some(frame) {
             return Err("shared Duplicate dropped the SOURCE translation");
         }
-        if destination_translation != Some(frame) {
-            return Err("shared Duplicate did not map the DESTINATION to the frame");
+        if destination_translation.is_some() {
+            return Err("shared Duplicate mapped the DESTINATION before it faulted");
         }
-        if owners != 2 {
-            // Say WHICH owner is missing: the destination never being
-            // registered and the source being lost are different bugs with
-            // different fixes, and "the count is wrong" distinguishes neither.
-            return Err(match (source_owned, destination_owned) {
-                (true, false) => "shared Duplicate never registered the DESTINATION rmap owner",
-                (false, true) => "shared Duplicate LOST the source rmap owner",
-                (false, false) => "shared Duplicate left the frame with no rmap owner at all",
-                (true, true) if owners > 2 => {
-                    "shared Duplicate left MORE than two rmap owners on the frame"
-                }
-                (true, true) => {
-                    "shared Duplicate registered both owners but the count is below two"
-                }
-            });
+        if owners_before_fault != 1 {
+            return Err("shared Duplicate gave the frame a reverse-map owner it does not map");
         }
-        if source_residency != Ok(alloc::vec![1]) {
-            return Err("shared Duplicate cleared the SOURCE residency (moved, not cloned)");
+        if !destination_backing {
+            return Err("shared Duplicate did not take the source's shared backing");
         }
-        if destination_residency != Ok(alloc::vec![1]) {
-            return Err("shared Duplicate left the DESTINATION non-resident");
+        if faulted.is_err() || destination_after_fault != Some(frame) {
+            return Err("the DESTINATION fault did not map the shared frame");
+        }
+        if !crate::rmap::contains_owner(frame, address_space.root, source)
+            || !crate::rmap::contains_owner(frame, address_space.root, destination)
+            || crate::rmap::owner_count(frame) != 2
+        {
+            return Err("after the fault the frame does not have exactly its two owners");
         }
         if address_space.memory_stats().shared_resident_pages != 2 {
-            return Err("shared Duplicate did not count both resident file mappings");
+            return Err("the faulted Duplicate is not counted as a resident file mapping");
         }
         Ok(())
     })();
@@ -17437,7 +17428,7 @@ fn smoke_memory_shared_duplicate_clones_residency() -> TestResult {
     }
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-kernel_test_in!("memory", smoke_memory_shared_duplicate_clones_residency);
+kernel_test_in!("memory", smoke_memory_shared_duplicate_faults_lazily);
 
 /// Ordinary nonzero-length shared mremap may select an interval inside one
 /// VMA, preserve both outside fragments, transfer only the kept backing, and
