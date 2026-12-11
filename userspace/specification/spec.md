@@ -2463,6 +2463,32 @@ says; `mremap` growth is `EFAULT` and `MREMAP_DONTUNMAP` `EINVAL`; and any
 `shmat(SHM_REMAP)` or `MAP_FIXED` `mmap` that would cut it in two is `EINVAL`
 and leaves it whole (see "Unsplittable mappings" in §3.2).
 
+The ring's first page is Linux's `struct perf_event_mmap_page`. A new ring
+gets `cap_bit0_is_deprecated` and `size` = 96 (`perf_event_init_userpage`);
+the page is rewritten under its `lock` sequence at enable, disable, reset,
+`mmap`, and whenever the event's counter goes on or off a CPU (Linux
+`x86_pmu_start` / `x86_pmu_del`), with the event's scheduling lock held so
+that no switch comes between the page and the counter it names. On x86_64 a
+core-PMU event has Linux's `PERF_EVENT_FLAG_USER_READ_CNT` (`attr_rdpmc` is
+Linux's default 1, and NARF has no PEBS): its page has `cap_user_rdpmc`,
+`pmc_width` is the counter width (`x86_pmu.cntval_bits`, on every page), and
+while a counting event is ACTIVE, `index` is its `RDPMC` index plus one and
+`offset` is the folded count less the counter's raw value at its last fold
+(`event->count - hw.prev_count`); otherwise `index` is 0 and `offset` the
+count. Each `mmap` of such a ring is one VMA owner (`perf_mmap.rs`
+`VmaRef`) whose making is `pmu->event_mapped` and whose drop, once its last
+piece is unmapped, is `pmu->event_unmapped` (`perf_rdpmc.rs`): they count
+the mapping address space's `perf_rdpmc_allowed`, and while that is not
+zero a CPU running the address space has CR4.PCE set, so user `RDPMC` reads
+the counter instead of faulting. On the 0 -> 1 change every other CPU whose
+running task is in the address space is interrupted to set it, on 1 -> 0
+every CPU that set it to clear it, and the switch hook decides again at
+every task switch (Linux `cr4_update_pce_mm` in `switch_mm_irqs_off`), as
+does `execve` once the new address space is live; setting PCE for an
+address space new to the CPU first zeroes the counters other events left
+there (`perf_clear_dirty_counters`). arm64 offers no user counter access
+(`perf_user_access` is 0 and NARF has no such sysctl).
+
 On x86_64, sampled hardware events arm the owned GP counter for
 interrupt-on-overflow and route LVT-PC through the normal IRQ dispatcher. The
 hard-IRQ handler acknowledges/reloads the counter and captures task, IP, time,

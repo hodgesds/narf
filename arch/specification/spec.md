@@ -584,6 +584,19 @@ pub fn pmu::update_sampling_period(counter: &pmu::PmuCounter, period: u64);
 pub fn pmu::last_overflow_period(cpu: usize, counter: usize) -> u64; // counter = sample slot
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn pmu::handle_sampling_overflow_slots() -> u32; // GP bits 0-7, fixed N bit 8+N
+// The RDPMC index of a live counter (Linux `hwc->event_base_rdpmc`, and
+// `INTEL_PMC_FIXED_RDPMC_METRICS` for a PERF_METRICS field): GP N = N, fixed
+// N = N | 1 << 30, metrics = 1 << 30 | 1 << 29.
+#[cfg(target_arch = "x86_64")]
+pub const fn pmu::rdpmc_index(counter: &pmu::PmuCounter) -> u32;
+// Linux `perf_clear_dirty_counters`: `release` marks the counter it frees
+// dirty (`cpuc->dirty`); this zeroes the dirty counters of the current CPU no
+// event holds now. CPL0, interrupts masked.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn pmu::clear_dirty_counters();
+// CR4.PCE (bit 8): RDPMC legal at CPL3.
+#[cfg(target_arch = "x86_64")]
+pub const x86_64::cr::CR4_PCE: u64;
 
 // x86_64 hybrid core PMUs (Linux intel/core.c). pmu_hybrid: CorePmu
 // {Cpu, Core, Atom}, Topology/topology(), ResolveError, CounterClass,

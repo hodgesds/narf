@@ -4159,6 +4159,7 @@ impl core::future::Future for UserTaskFuture {
                 #[cfg(feature = "native-ring")]
                 crate::handlers::native_exec_commit(&this.task);
                 this.process.address_space = req.new_as;
+                crate::perf_event::exec_mm_switched();
                 this.process.entry = crate::EntryPoint(narf_memory::VirtAddr::new(req.entry));
                 this.process.stack_top = narf_memory::VirtAddr::new(req.stack_top);
                 this.process.fs_base = req.fs_base;

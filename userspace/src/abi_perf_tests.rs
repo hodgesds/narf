@@ -27,6 +27,9 @@ mod wakeup_tests;
 #[path = "abi_perf_pfnmap_tests.rs"]
 mod pfnmap_tests;
 
+#[path = "abi_perf_rdpmc_tests.rs"]
+mod rdpmc_tests;
+
 use crate::abi_test_support::*;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_EXCLUDE_KERNEL,

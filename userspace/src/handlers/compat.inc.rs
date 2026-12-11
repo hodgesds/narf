@@ -4320,6 +4320,7 @@ pub(crate) fn exec_commit(
         drop(cur_path);
         narf_lib::sync::without_interrupts(|| {
             let _ = new_as.activate();
+            crate::perf_event::exec_mm_switched();
         // Publish the new CR3 so a later preempt/park resume re-activates the
         // post-execve AS (not the pre-execve one) — see set_current_user_cr3.
         #[cfg(target_arch = "x86_64")]

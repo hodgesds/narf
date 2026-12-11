@@ -48,9 +48,12 @@
 //! `EINVAL` for a shape the user page does not describe, `EPERM` past the
 //! limits, and otherwise `rb_alloc_aux`'s `EOPNOTSUPP`.
 //!
-//! All the mappings of one ring share one [`Mapped`], which they hold as
-//! their [`MmapLifetime`]: Linux's `event->mmap_count`, with the address
-//! space's owner rows keeping it across moves. When the last one goes,
+//! All the mappings of one ring share one [`Mapped`], which each holds
+//! through the [`VmaRef`] that is its [`MmapLifetime`]: Linux's
+//! `event->mmap_count`, with the address space's owner rows keeping it across
+//! moves. A [`VmaRef`] is also where `pmu->event_mapped` and
+//! `pmu->event_unmapped` run, which on x86 allow `RDPMC` from the address
+//! space (`perf_rdpmc.rs`). When the last one goes,
 //! [`Mapped`]'s drop is `perf_mmap_close`: the ring comes off the event, so a
 //! later `mmap` makes a new one of whatever size it asks for, records that
 //! other events sent here through `PERF_EVENT_IOC_SET_OUTPUT` stop, and the
@@ -346,9 +349,9 @@ impl Drop for Charge {
 }
 
 /// Every mapping of one ring made through its event: the strong count is
-/// Linux's `event->mmap_count` (and `rb->mmap_count`). Each `mmap` of the ring
-/// returns this one object as the mapping's lifetime owner, and the syscall
-/// layer drops it after the last mapping is gone.
+/// Linux's `event->mmap_count` (and `rb->mmap_count`), one for each `mmap`
+/// of the ring, whose [`VmaRef`] holds this one object; the syscall layer
+/// drops the last of those after the last mapping is gone.
 pub(super) struct Mapped {
     slot: MmapSlot,
     ring: Arc<PerfRing>,
@@ -365,6 +368,49 @@ impl Drop for Mapped {
     fn drop(&mut self) {
         self.slot.closing.store(true, Ordering::SeqCst);
         self.slot.reap_after_unlock();
+    }
+}
+
+/// One `mmap` of a ring, the owner its VMA holds: the ring's mapping, and
+/// for an event user space reads with `RDPMC` the address space it counts
+/// towards. Made where Linux's `perf_mmap` calls `pmu->event_mapped`; the
+/// pieces a split or `mremap` makes of the VMA share it, and the last of
+/// them going is `perf_mmap_close`, whose `pmu->event_unmapped` comes first.
+struct VmaRef {
+    _mapped: Arc<Mapped>,
+    /// `vma->vm_mm` of an event with PERF_EVENT_FLAG_USER_READ_CNT.
+    #[cfg(target_arch = "x86_64")]
+    rdpmc_mm: Option<u64>,
+}
+
+impl VmaRef {
+    fn new(event: &PerfEventFile, mapped: Arc<Mapped>) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let rdpmc_mm = event
+            .user_read_cnt()
+            .then(crate::handlers::current_address_space)
+            .flatten()
+            .map(|space| space.identity());
+        #[cfg(target_arch = "x86_64")]
+        if let Some(mm) = rdpmc_mm {
+            super::rdpmc::event_mapped(mm);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = event;
+        Self {
+            _mapped: mapped,
+            #[cfg(target_arch = "x86_64")]
+            rdpmc_mm,
+        }
+    }
+}
+
+impl Drop for VmaRef {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(mm) = self.rdpmc_mm {
+            super::rdpmc::event_unmapped(mm);
+        }
     }
 }
 
@@ -497,9 +543,10 @@ impl PerfEventFile {
         // perf_event_init_userpage, perf_event_update_userpage
         self.publish_mmap_state();
         self.sync_poll(false);
+        let vma = Arc::new(VmaRef::new(self, mapped));
         Ok(MmapBacking {
             frames,
-            lifetime: Some(mapped as Arc<dyn MmapLifetime>),
+            lifetime: Some(vma as Arc<dyn MmapLifetime>),
             memory_type: narf_memory::MemoryType::WriteBack,
         })
     }
@@ -974,6 +1021,21 @@ pub(crate) fn own_ring_attached_for_test(fd: u32) -> bool {
             })
     })
     .unwrap_or(false)
+}
+
+/// The user page of the ring of the perf event at `fd` of the current task,
+/// as (`index`, `capabilities`, `pmc_width`, `size`).
+pub(crate) fn user_page_for_test(fd: u32) -> Option<(u32, u64, u16, u32)> {
+    let file = crate::fd::with_table(crate::handlers::current_task_id(), |table| {
+        table.get(fd).map(|entry| Arc::clone(&entry.ops))
+    })??;
+    let ring = as_perf_event(&file)?.own_ring()?;
+    Some((
+        (ring.read_u64_acquire(super::PERF_MMAP_LOCK_OFFSET) >> 32) as u32,
+        ring.read_u64_acquire(super::PERF_MMAP_CAPABILITIES_OFFSET),
+        ring.read_u64_acquire(super::PERF_MMAP_PMC_WIDTH_OFFSET) as u16,
+        ring.read_u64_acquire(super::PERF_MMAP_SIZE_OFFSET) as u32,
+    ))
 }
 
 use narf_kernel_test::{kernel_test_in, TestResult};

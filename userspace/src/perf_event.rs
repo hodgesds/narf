@@ -19,6 +19,9 @@ use narf_lib::cpumask::{AtomicCpuMask, CpuMask};
 use narf_lib::sync::IrqSafeSpinLock;
 #[path = "perf_mmap.rs"]
 mod perf_mmap;
+#[cfg(target_arch = "x86_64")]
+#[path = "perf_rdpmc.rs"]
+mod rdpmc;
 #[path = "perf_event_sched.rs"]
 pub(crate) mod sched;
 #[path = "perf_software_clock.rs"]
@@ -905,6 +908,19 @@ struct CoreEvent {
     cpus: CpuMask,
     class: narf_arch::x86_64::pmu_hybrid::CounterClass,
     hw: narf_arch::x86_64::pmu_hybrid::HwEvent,
+}
+
+/// `x86_pmu.cntval_bits`: the width `RDPMC` returns a counter in, 0 without
+/// a core PMU.
+#[cfg(target_arch = "x86_64")]
+fn pmc_width() -> u8 {
+    static WIDTH: AtomicU32 = AtomicU32::new(u32::MAX);
+    if let Ok(width) = u8::try_from(WIDTH.load(Ordering::Relaxed)) {
+        return width;
+    }
+    let width = narf_arch::x86_64::pmu::detect().map_or(0, |backend| backend.counter_width);
+    WIDTH.store(u32::from(width), Ordering::Relaxed);
+    width
 }
 
 /// Program a counter for `event` on the current CPU (`x86_pmu_add` ->
@@ -1997,6 +2013,17 @@ const PERF_MMAP_LOCK_OFFSET: usize = 8;
 const PERF_MMAP_OFFSET_OFFSET: usize = 16;
 const PERF_MMAP_TIME_ENABLED_OFFSET: usize = 24;
 const PERF_MMAP_TIME_RUNNING_OFFSET: usize = 32;
+/// `perf_event_mmap_page::capabilities`: `cap_bit0_is_deprecated` (bit 1),
+/// `cap_user_rdpmc` (bit 2), ...
+const PERF_MMAP_CAPABILITIES_OFFSET: usize = 40;
+/// `pmc_width` (u16), then `time_shift` (u16).
+const PERF_MMAP_PMC_WIDTH_OFFSET: usize = 48;
+const PERF_MMAP_INDEX_OFFSET: usize = 12;
+const PERF_MMAP_SIZE_OFFSET: usize = 72;
+const PERF_CAP_BIT0_IS_DEPRECATED: u64 = 1 << 1;
+const PERF_CAP_USER_RDPMC: u64 = 1 << 2;
+/// `offsetof(struct perf_event_mmap_page, __reserved)`.
+const PERF_MMAP_PAGE_SIZE_FIELD: u32 = 96;
 const PERF_MMAP_DATA_HEAD_OFFSET: usize = 1024;
 const PERF_MMAP_DATA_TAIL_OFFSET: usize = 1032;
 const PERF_MMAP_DATA_OFFSET_OFFSET: usize = 1040;
@@ -2285,6 +2312,10 @@ impl PerfRing {
             poll: AtomicU32::new(0),
             waiters: IrqSafeSpinLock::new(Vec::new()),
         };
+        // perf_event_init_userpage: "Allow new userspace to detect that bit 0
+        // is deprecated"; `size = offsetof(..., __reserved)`.
+        mapping.write_u64(PERF_MMAP_CAPABILITIES_OFFSET, PERF_CAP_BIT0_IS_DEPRECATED);
+        mapping.write_u32(PERF_MMAP_SIZE_OFFSET, PERF_MMAP_PAGE_SIZE_FIELD);
         mapping.write_u64(PERF_MMAP_DATA_OFFSET_OFFSET, PERF_MMAP_PAGE_BYTES as u64);
         mapping.write_u64(
             PERF_MMAP_DATA_SIZE_OFFSET,
@@ -2460,6 +2491,7 @@ impl PerfEventFile {
         let mut state = self.sched.lock();
         if let Some(slot) = state.task_ctx_out(cpu, task, now) {
             self.retire_slot(cpu, slot);
+            self.userpage_after_switch(&state, now);
         }
     }
 
@@ -2473,6 +2505,7 @@ impl PerfEventFile {
         }
         if let Some(slot) = state.uninstall(cpu, now) {
             self.retire_slot(cpu, slot);
+            self.userpage_after_switch(&state, now);
         }
     }
 
@@ -2872,6 +2905,7 @@ impl PerfEventFile {
             metric,
         };
         state.install(cpu, slot, now);
+        self.userpage_after_switch(&state, now);
         true
     }
 
@@ -3393,21 +3427,101 @@ impl PerfEventFile {
     }
 
     fn publish_mmap_state(&self) {
-        let (value, time_enabled, time_running) = self.snapshot();
+        let (value, _, _) = self.snapshot();
+        let now = narf_time::local_clock();
+        let state = self.sched.lock();
+        self.update_userpage(&state, value, now);
+    }
+
+    /// `perf_event_update_userpage` with the event's scheduling lock held,
+    /// so that no switch in or out of its counter comes between the page
+    /// and what it says. `value` is the count a page without an `index`
+    /// shows.
+    fn update_userpage(&self, state: &SchedState<ArchCounter>, value: u64, now: u64) {
         let mapping = self.mmap.lock();
         let Some(mapping) = mapping.as_ref() else {
             return;
         };
+        let (time_enabled, time_running) = state.times.read(now);
+        // perf_event_index: the counter `RDPMC` reads while the event is
+        // ACTIVE, and `offset` is `event->count - hw.prev_count` with it.
+        #[cfg(target_arch = "x86_64")]
+        let (index, offset) = match self.rdpmc_slot(state) {
+            Some((index, prev)) => (
+                index,
+                self.count_accumulated
+                    .load(Ordering::Acquire)
+                    .wrapping_sub(prev),
+            ),
+            None => (0, value),
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (index, offset) = (0u32, value);
         let sequence = self.mmap_seq.fetch_add(2, Ordering::Relaxed);
         mapping.write_u32(PERF_MMAP_LOCK_OFFSET, sequence.wrapping_add(1));
         core::sync::atomic::compiler_fence(Ordering::Release);
-        // `index == 0` (the zeroed default) tells userspace that direct RDPMC
-        // is unavailable; Linux then treats `offset` as the count snapshot.
-        mapping.write_u64(PERF_MMAP_OFFSET_OFFSET, value);
+        mapping.write_u32(PERF_MMAP_INDEX_OFFSET, index);
+        mapping.write_u64(PERF_MMAP_OFFSET_OFFSET, offset);
         mapping.write_u64(PERF_MMAP_TIME_ENABLED_OFFSET, time_enabled);
         mapping.write_u64(PERF_MMAP_TIME_RUNNING_OFFSET, time_running);
+        // arch_perf_update_userpage (x86): `cap_user_rdpmc` from
+        // PERF_EVENT_FLAG_USER_READ_CNT and `pmc_width = cntval_bits`. On
+        // arm64 both stay 0 without `perf_user_access`, which NARF lacks.
+        let mut capabilities = PERF_CAP_BIT0_IS_DEPRECATED;
+        if self.user_read_cnt() {
+            capabilities |= PERF_CAP_USER_RDPMC;
+        }
+        mapping.write_u64(PERF_MMAP_CAPABILITIES_OFFSET, capabilities);
+        #[cfg(target_arch = "x86_64")]
+        mapping.write_u32(PERF_MMAP_PMC_WIDTH_OFFSET, u32::from(pmc_width()));
         core::sync::atomic::compiler_fence(Ordering::Release);
         mapping.write_u32(PERF_MMAP_LOCK_OFFSET, sequence.wrapping_add(2));
+    }
+
+    /// Linux `PERF_EVENT_FLAG_USER_READ_CNT`, which `x86_pmu_event_init`
+    /// sets on every core-PMU event while `x86_pmu.attr_rdpmc` is on unless
+    /// it uses large PEBS. NARF's `attr_rdpmc` is Linux's default 1 and it
+    /// has no PEBS; arm64 sets the flag only under `perf_user_access`.
+    fn user_read_cnt(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.core_event.is_some()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    }
+
+    /// `x86_pmu_event_idx` and `hw.prev_count` of the counter the event is
+    /// ACTIVE on, for a counting event. A sampling event's page shows no
+    /// counter: NARF reloads it in the PMI, where `x86_perf_event_set_period`
+    /// would refresh the page. Topdown events read through PERF_METRICS.
+    #[cfg(target_arch = "x86_64")]
+    fn rdpmc_slot(&self, state: &SchedState<ArchCounter>) -> Option<(u32, u64)> {
+        if !self.user_read_cnt()
+            || self.sample_period.load(Ordering::Acquire) != 0
+            || self.topdown_group.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        state
+            .slots
+            .iter()
+            .flatten()
+            .find(|slot| slot.metric.is_none())
+            .map(|slot| {
+                (
+                    narf_arch::x86_64::pmu::rdpmc_index(&slot.counter) + 1,
+                    slot.prev,
+                )
+            })
+    }
+
+    /// `x86_pmu_start` / `x86_pmu_del`: the page after the event's counter
+    /// came on or went off a CPU.
+    fn userpage_after_switch(&self, state: &SchedState<ArchCounter>, now: u64) {
+        self.update_userpage(state, self.count_accumulated.load(Ordering::Acquire), now);
     }
 
     /// `perf_output_begin` for this event's `record`: into the ring it was
@@ -4088,6 +4202,20 @@ pub(crate) fn bpf_task_fd_query(fd: u32) -> Option<(u32, u32)> {
 ///
 /// Events are owned by the monitoring process but keyed by the target task,
 /// matching the way the upstream perf CLI opens events for its stopped child.
+/// `mm->context.perf_rdpmc_allowed` of the address space `mm`, for tests.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn rdpmc_allowed_for_test(mm: u64) -> u64 {
+    rdpmc::allowed_count(mm)
+}
+
+/// `exec_mmap` -> `switch_mm_irqs_off`: this CPU now runs the new image's
+/// address space, where no ring is mapped yet, so CR4.PCE goes
+/// (`cr4_update_pce_mm`).
+pub(crate) fn exec_mm_switched() {
+    #[cfg(target_arch = "x86_64")]
+    rdpmc::exec();
+}
+
 pub(crate) fn on_exec(task: u64, mappings: &[crate::process::LoadedMapping], program_path: &str) {
     // No event can request enable-on-exec or sideband records. Avoid resolving
     // every image mapping through VFS on the ordinary exec path.
@@ -4423,6 +4551,7 @@ pub(crate) fn on_thread_exit(pid: u64, tid: u64) {
                     } else {
                         release_slot_counter(cpu, slot.counter);
                     }
+                    event.userpage_after_switch(&state, now);
                 }
             }
             drop(state);
@@ -5180,7 +5309,9 @@ pub(crate) fn event_tracks_task_for_test(fd_num: u32, task: u64) -> bool {
     .unwrap_or(false)
 }
 
-pub(crate) use perf_mmap::{own_ring_attached_for_test, with_mmap_mutex_for_test};
+pub(crate) use perf_mmap::{
+    own_ring_attached_for_test, user_page_for_test, with_mmap_mutex_for_test,
+};
 
 /// `perf_event_set_clock` for `attr`, as `perf_event_open` applies it.
 pub(crate) fn clock_for_test(attr: &PerfEventAttr) -> Result<(), i64> {
@@ -5504,6 +5635,12 @@ fn ctx_sched_pass(
 /// Scheduler PMU context hook. Runs outside scheduler queue locks and brackets
 /// the matching task continuation on the current logical CPU.
 pub(crate) fn on_task_switch(task: u64, running: bool) {
+    // switch_mm_irqs_off -> cr4_update_pce_mm, before anything that may
+    // return early: the address space switched to decides CR4.PCE.
+    #[cfg(target_arch = "x86_64")]
+    if running {
+        rdpmc::switch_in();
+    }
     // Gate on the live-event REFCOUNT, not the `enabled()` bool alone: the bool
     // can desync from the count (a stall-watchdog probe caught active_events=0
     // with enabled=true), and a stale-true bool ran this scan on EVERY syscall
