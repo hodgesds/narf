@@ -2,7 +2,15 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Failure-atomic synchronous revocation of externally owned CPU aliases.
+//! Failure-atomic synchronous revocation of externally owned CPU aliases, and
+//! the moves of one page to another frame that rest on it.
+//!
+//! A page that several mappings show moves as in Linux `mm/migrate.c`: every
+//! mapping is taken away and gone from every CPU (`try_to_migrate`,
+//! `try_to_unmap_flush`) before the first byte is copied (`move_to_new_folio`),
+//! and the mappings come back for the copy (`remove_migration_ptes`). What
+//! Linux does with migration entries is done here with the region locks of all
+//! address spaces concerned: a fault on the page waits for its lock.
 use super::*;
 use alloc::sync::Arc;
 
@@ -36,6 +44,20 @@ struct Span {
     hi: u64,
 }
 
+/// How the references follow that the aliases of a frame have to its owner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AliasRefs {
+    /// Both frames belong to the owner, and each alias moves its own reference
+    /// with the shared frame hooks. The owner is a device's, which may have
+    /// promised a `LOCKED` alias that the page stays.
+    PerAlias,
+    /// `commit` puts the new frame in the old one's place in the owner's
+    /// record, which keeps the references it counts. A `LOCKED` page stays in
+    /// memory, not in its frame, so it moves (`folio_isolate_lru` takes
+    /// unevictable folios).
+    WithFrame,
+}
+
 /// Revoke every alias before `commit`, then rebind to `new` on success or
 /// restore `old` on error. Faults and permission rewrites remain excluded by
 /// the region locks. An external metadata-alias census refuses missing spaces
@@ -63,6 +85,80 @@ pub unsafe fn with_revoked_shared_frames(
     old: &[PhysAddr],
     new: &[PhysAddr],
     aliases: fn(u64) -> usize,
+    commit: impl FnOnce() -> Result<(), AddressSpaceError>,
+) -> Result<(), AddressSpaceError> {
+    // SAFETY: forwarded.
+    unsafe { revoke_shared_frames(spaces, old, new, aliases, AliasRefs::PerAlias, commit) }
+}
+
+/// Move a page of shared memory from `old` to `new`, whatever shows it.
+///
+/// `aliases` is the number of mappings the page's owner knows, as for
+/// [`with_revoked_shared_frames`]: a mapping that is not in `spaces` refuses
+/// the move with [`AddressSpaceError::Pinned`], as an unexpected reference does
+/// in `folio_migrate_mapping`. `replace` puts `new` in the place of `old` in
+/// the owner's record, references included, and is false if the record does not
+/// have `old`. It is called after the copy, when nothing can store to `old`.
+///
+/// On success `old` is the caller's, on error `new` still is.
+///
+/// # Safety
+/// `new` is a frame of the caller's that nothing else uses. Each of `spaces`
+/// has a live root or none. `aliases` and `replace` take only leaf locks, and
+/// a frame with an alias is not released before that alias is gone from the
+/// region table of its address space.
+pub unsafe fn migrate_shared_frame(
+    spaces: &[Arc<AddressSpace>],
+    old: PhysAddr,
+    new: PhysAddr,
+    aliases: fn(u64) -> usize,
+    replace: fn(u64, u64) -> bool,
+) -> Result<(), AddressSpaceError> {
+    let commit = || {
+        // SAFETY: `old` has aliases, all of which are locked, so it is not
+        // released, and no CPU can store to it. `new` is the caller's.
+        unsafe { copy_frame(old, new) };
+        if replace(old.raw(), new.raw()) {
+            Ok(())
+        } else {
+            Err(AddressSpaceError::SharedMapping)
+        }
+    };
+    // SAFETY: forwarded. The owner of `old` keeps it until `replace`.
+    unsafe {
+        revoke_shared_frames(
+            spaces,
+            &[old],
+            &[new],
+            aliases,
+            AliasRefs::WithFrame,
+            commit,
+        )
+    }
+}
+
+/// # Safety
+/// Both are live and different, nothing stores to `from`, and nothing else uses
+/// `to`.
+unsafe fn copy_frame(from: PhysAddr, to: PhysAddr) {
+    // SAFETY: forwarded; both are 4 KiB in the direct map.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            from.kernel_ptr::<u8>(),
+            to.kernel_mut_ptr::<u8>(),
+            crate::frame::PAGE_SIZE as usize,
+        );
+    }
+}
+
+/// # Safety
+/// As [`with_revoked_shared_frames`], whose references `refs` describes.
+unsafe fn revoke_shared_frames(
+    spaces: &[Arc<AddressSpace>],
+    old: &[PhysAddr],
+    new: &[PhysAddr],
+    aliases: fn(u64) -> usize,
+    refs: AliasRefs,
     commit: impl FnOnce() -> Result<(), AddressSpaceError>,
 ) -> Result<(), AddressSpaceError> {
     if old.is_empty()
@@ -107,7 +203,7 @@ pub unsafe fn with_revoked_shared_frames(
                         continue;
                     };
                     if !region.perms.contains(RegionPerms::SHARED)
-                        || region.perms.contains(RegionPerms::LOCKED)
+                        || refs == AliasRefs::PerAlias && region.perms.contains(RegionPerms::LOCKED)
                     {
                         return Err(AddressSpaceError::Pinned);
                     }
@@ -177,6 +273,10 @@ pub unsafe fn with_revoked_shared_frames(
             tracked[alias.frame] += usize::from(alias.tracked);
         }
         for (i, &phys) in old.iter().enumerate() {
+            // The page was unmapped, or moved, before the tables were locked.
+            if refs == AliasRefs::WithFrame && counts[i] == 0 {
+                return Err(AddressSpaceError::Unmapped);
+            }
             // A frame of a live device revocation must stay unmapped until
             // its refault, so it can be neither rebound nor a rebind target.
             if crate::frame::cow::is_pinned(phys)
@@ -232,7 +332,7 @@ pub unsafe fn with_revoked_shared_frames(
                     .get_mut(alias.region)
                     .expect("locked shared region")
                     .store_backing(alias.slot, phys);
-                if let Some((retain, release)) = hooks {
+                if let (AliasRefs::PerAlias, Some((retain, release))) = (refs, hooks) {
                     retain(phys.raw());
                     release(old[alias.frame].raw());
                 }
@@ -273,6 +373,118 @@ pub unsafe fn with_revoked_shared_frames(
         // revoked leaves after the invalidation above.
         drop(tables);
         result
+    })
+}
+
+/// Move a private page that `owners` share copy-on-write from `src` to `dst`:
+/// the part of [`crate::migrate::migrate_frame`] that the region locks of all
+/// the owners cover.
+///
+/// No owner can leave `src`, and so make another one its only owner, between
+/// the copy and the new leaf: that one would store to `src` in place, and the
+/// store would be lost. An address space that is not in `owners`, such as a
+/// fork child that has not touched the page, stays at `src`, which the owners'
+/// references keep read-only until they are dropped after this returns.
+///
+/// Each owner's reference to `dst` must exist already. Those to `src` are the
+/// caller's to drop, if this succeeds. On error nothing has changed.
+///
+/// # Safety
+/// Every owner has a live root. `dst` is a frame of the caller's that nothing
+/// else uses.
+pub(crate) unsafe fn migrate_cow_frame(
+    owners: &[(Arc<AddressSpace>, VirtAddr)],
+    src: PhysAddr,
+    dst: PhysAddr,
+) -> Result<(), AddressSpaceError> {
+    let mut spaces: Vec<_> = owners.iter().map(|(space, _)| space).collect();
+    spaces.sort_unstable_by_key(|space| space.identity());
+    spaces.dedup_by_key(|space| space.identity());
+    let mut spans = alloc::vec![Span { lo: u64::MAX, hi: 0 }; spaces.len()];
+    let mut found: Vec<Alias> = Vec::with_capacity(owners.len());
+    with_shared_mapping_transaction(|| {
+        // In the order of `revoke_shared_frames`.
+        let mut tables: Vec<_> = spaces.iter().map(|space| space.regions.lock()).collect();
+        for (space, va) in owners {
+            let s = spaces
+                .binary_search_by_key(&space.identity(), |space| space.identity())
+                .expect("an owner's space is in the list made of them");
+            let region = tables[s]
+                .containing(va.raw())
+                .ok_or(AddressSpaceError::Unmapped)?;
+            let slot = ((va.raw() - region.base.raw()) >> 12) as usize;
+            if region.backing_at(slot) != src || !crate::rmap::contains_owner(src, space.root, *va)
+            {
+                return Err(AddressSpaceError::Unmapped);
+            }
+            if region.perms.contains(RegionPerms::SHARED) {
+                return Err(AddressSpaceError::SharedMapping);
+            }
+            if tables[s].swap_pages.contains_key(&va.raw()) {
+                return Err(AddressSpaceError::Pinned);
+            }
+            found.push(Alias {
+                space: s,
+                region: region.base.raw(),
+                perms: region.perms,
+                slot,
+                va: *va,
+                frame: 0,
+                leaf: None,
+                tracked: true,
+            });
+            spans[s].lo = spans[s].lo.min(va.raw());
+            spans[s].hi = spans[s].hi.max(va.raw() + 4096);
+        }
+        // Pins are taken under the region lock of an owner.
+        if crate::frame::cow::is_pinned(src) {
+            return Err(AddressSpaceError::Pinned);
+        }
+        crate::rmap::try_prepare_owner_slots(dst, found.len())
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        for alias in &mut found {
+            // SAFETY: the live root, whose region lock is held.
+            alias.leaf = unsafe { super::take_leaf(spaces[alias.space].root, alias.va, src) };
+        }
+        invalidate(&spaces, &spans);
+        // SAFETY: no CPU has a translation to `src` that lets a store through:
+        // those of `owners` are gone, and any other is read-only while the
+        // owners have their references.
+        unsafe { copy_frame(src, dst) };
+        // `mem_cgroup_migrate`: the charge goes with the page.
+        crate::frame::transfer_frame_memcg(src, dst);
+        for alias in &found {
+            let space = spaces[alias.space];
+            let region = tables[alias.space]
+                .get_mut(alias.region)
+                .expect("region of a locked table");
+            region.store_backing(alias.slot, dst);
+            crate::rmap::remove_without_shrink(src, space.root, alias.va);
+            crate::rmap::add_reserved(dst, space.root, alias.va);
+            if let Some(leaf) = alias.leaf {
+                let marks = region.marks_at(alias.slot);
+                // SAFETY: the leaf's page table is still there, and the page is
+                // in `dst` now. It has several owners, so the leaf is
+                // read-only, as it was.
+                let mapped = unsafe {
+                    super::put_leaf(
+                        space.root,
+                        alias.va,
+                        alias.perms,
+                        dst,
+                        marks,
+                        leaf.write_protected(),
+                    )
+                };
+                assert!(mapped.is_ok(), "a leaf did not go back where it was");
+            }
+            space.notify_invalidate(
+                alias.va.raw(),
+                alias.va.raw() + 4096,
+                crate::mmu_notifier::MmuNotifierEvent::Migrate,
+            );
+        }
+        Ok(())
     })
 }
 

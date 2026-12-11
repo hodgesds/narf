@@ -125,119 +125,67 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     }
 }
 
-/// Migrate a COW-shared frame (`> 1` rmap owner) to a fresh shared frame.
-///
-/// Copies `src` into a new `dst`, pre-counts `dst`'s COW refcount to the owner
-/// count BEFORE any owner can reach it — so a write during migration faults into
-/// a proper COW split against `dst` rather than corrupting a co-owner — then
-/// repoints each owner atomically under its own region lock with a READ-ONLY
-/// leaf ([`AddressSpace::repoint_shared_page`]). An owner that raced (COW-split /
-/// unmapped `src` first) fails its repoint; its pre-counted `dst` reference is
-/// dropped and it keeps its own copy. `src`'s refcount is then released once per
-/// moved owner, and the physical frame is freed by whichever caller drops its
-/// last reference (the atomic `dec_ref` 1→0 transition, so never double-freed).
-///
-/// A pinned `src` is refused ([`MigrateError::Pinned`]): repointing its owners
-/// would leave a device writing through the pin into a frame no mapping
-/// shows. Linux refuses the same folio twice, in `try_to_migrate_one`
-/// (`folio_try_share_anon_rmap_pte` sees `folio_maybe_dma_pinned`) and in
-/// `folio_migrate_mapping`'s expected-refcount test. Here the frame-level
-/// test runs before any copy, and each owner rechecks under its own region
-/// lock, the lock its pins are taken under, before it is repointed.
+/// Migrate a COW-shared frame (`> 1` rmap owner) to a fresh frame on its node
+/// that the same owners share. See [`migrate_shared_anon_to_node`].
 #[cfg(target_arch = "x86_64")]
 fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
+    // SAFETY: `src` is a live frame naming its node.
+    let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
+    migrate_shared_anon_to_node(src, node)
+}
+
+/// Move the private page in `src` to a frame on `node`, for every address space
+/// that the reverse map has for it (`MPOL_MF_MOVE_ALL`), and return the frame.
+/// They go on sharing it copy-on-write.
+///
+/// As `migrate_pages` does, this takes the page away from all of them and
+/// flushes every CPU before it copies, and puts it back only then
+/// ([`migrate_cow_frame`](crate::address_space::migrate_cow_frame)). Copying
+/// first and moving the owners one by one loses a store: once all but one have
+/// their own copy, the last may write the page in place.
+///
+/// Refused as a whole, with nothing changed, if one of the owners has moved on
+/// ([`MigrateError::Raced`]), or the page is pinned ([`MigrateError::Pinned`]:
+/// `try_to_migrate_one` and the reference count in `folio_migrate_mapping`
+/// refuse the same folio) or not private ([`MigrateError::Failed`]: the owner
+/// of a shared page has a record of its frame too, so it moves with
+/// [`migrate_shared_frame`](crate::address_space::migrate_shared_frame)).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn migrate_shared_anon_to_node(src: PhysAddr, node: usize) -> Result<PhysAddr, MigrateError> {
+    use crate::address_space::AddressSpaceError;
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
     }
-    let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
-    crate::rmap::for_each_owner(src, |o| owners.push(o));
-    let n = owners.len();
-    if n < 2 {
-        // The count changed under us between the gate and the snapshot.
-        return Err(MigrateError::Raced);
+    let mut found: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
+    crate::rmap::for_each_owner(src, |owner| found.push(owner));
+    if found.is_empty() {
+        return Err(MigrateError::NotMapped);
+    }
+    let mut owners = alloc::vec::Vec::with_capacity(found.len());
+    for owner in &found {
+        let space = resolve_address_space(owner.root).ok_or(MigrateError::NoAddressSpace)?;
+        owners.push((space, owner.va));
     }
 
-    // Refuse to migrate a frame ANY owner maps SHARED (MAP_SHARED, SysV/native
-    // shmem, device buffers, the vvar page): those frames are owned by an external
-    // registry, not the COW refcount, so `free_frame(src)` below would dec_ref an
-    // unregistered frame straight to the buddy while the registry still owns it —
-    // a cross-owner double-free and use-after-free — and repointing a SHARED owner
-    // to a private copy silently breaks MAP_SHARED coherence. The single-owner
-    // path (`relocate_page_inner`) refuses SHARED for the same reason; the
-    // multi-owner path must too. Refuse the WHOLE migration (not per owner) so a
-    // mixed owner set never leaves a SHARED owner mapping a freed `src`. The
-    // compactor treats this as an unmovable block and moves on.
-    for owner in &owners {
-        if let Some(aspace) = resolve_address_space(owner.root) {
-            if aspace
-                .perms_covering(owner.va, 1)
-                .is_some_and(|p| p.contains(crate::address_space::RegionPerms::SHARED))
-            {
-                return Err(MigrateError::Failed);
-            }
-        }
-    }
-
-    // Allocate `dst` on `src`'s node and copy the contents.
-    // SAFETY: `src` is a live frame naming its node.
-    let node = unsafe { crate::frame::narf_phys_node(src.raw()) };
-    let dst_frame =
-        crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
-    let dst = dst_frame.start_address();
-    // `dst` takes over `src`'s memory-cgroup charge (Linux
-    // `mem_cgroup_migrate`); whichever frame is freed last uncharges it once.
-    crate::frame::transfer_frame_memcg(src, dst);
-    // SAFETY: both frames are live, distinct 4 KiB direct-map ranges.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            src.kernel_ptr::<u8>(),
-            dst.kernel_mut_ptr::<u8>(),
-            crate::frame::PAGE_SIZE as usize,
-        );
-    }
-
-    // Pre-count `dst` to `n` BEFORE installing any leaf, so a write during the
-    // migration faults into cow_split against a shared `dst`.
-    for _ in 1..n {
+    let frame = crate::frame::alloc_user_frame_on_strict(node).map_err(|_| MigrateError::Failed)?;
+    let dst = frame.start_address();
+    for _ in 1..owners.len() {
         crate::frame::cow::inc_ref(dst);
     }
-
-    // Repoint each owner atomically under its region lock.
-    let mut moved = 0usize;
-    for owner in &owners {
-        let ok = match resolve_address_space(owner.root) {
-            // SAFETY: `dst` holds a copy of `src`; the AS is a live pinned root.
-            Some(aspace) => unsafe { aspace.repoint_shared_page(owner.va, src, dst) }.is_ok(),
-            None => false,
-        };
-        if ok {
-            moved += 1;
-        } else {
-            // This owner did not move (raced / AS gone) → drop its pre-counted
-            // `dst` reference.
-            crate::frame::cow::dec_ref(dst);
-        }
+    // SAFETY: the resolver gave live roots, held by their `Arc`s; `dst` is new.
+    let moved = unsafe { crate::address_space::migrate_cow_frame(&owners, src, dst) };
+    // Each owner's reference to the frame that it does not have, one at a
+    // time: of `src`, others may drop theirs meanwhile.
+    let unused = if moved.is_ok() { src } else { dst };
+    for _ in &owners {
+        crate::frame::free_frame(crate::frame::PhysFrame::new(unused));
     }
-
-    if moved == 0 {
-        // Nobody moved; `dst` (now refcount 0) is unused.
-        crate::frame::free_frame(dst_frame);
-        return Err(if crate::frame::cow::is_pinned(src) {
-            MigrateError::Pinned
-        } else {
-            MigrateError::Raced
-        });
+    match moved {
+        Ok(()) => Ok(dst),
+        Err(AddressSpaceError::Unmapped) => Err(MigrateError::Raced),
+        Err(AddressSpaceError::Pinned) => Err(MigrateError::Pinned),
+        Err(_) => Err(MigrateError::Failed),
     }
-
-    // Release `src`: one `free_frame` per owner we moved off it (repoint did not
-    // touch the refcount). `free_frame` dec_refs and returns the physical frame
-    // only from the caller that wins the atomic 1→0 transition, so it composes
-    // with a racing owner's own COW-split/unmap `free_frame` — exactly one caller
-    // frees the physical frame, and it is never double-freed or leaked.
-    for _ in 0..moved {
-        crate::frame::free_frame(crate::frame::PhysFrame::new(src));
-    }
-    Ok(dst)
 }
 
 /// Why a compaction attempt on a physical block could not free it.
@@ -970,7 +918,7 @@ mod tests {
     // it (the torn-write bug that corrupted the KDE greeter's heap under SMP)
     // does not.
     #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
-    static RACE_VA: u64 = 0x0000_0080_00A0_0000;
+    static RACE_VA: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     static RACE_OLD_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
@@ -982,7 +930,7 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     fn racing_writer_hook(req: crate::tlb_shootdown::ShootdownRequest) {
         use core::sync::atomic::Ordering;
-        if req.addr == Some(RACE_VA) {
+        if req.addr == Some(RACE_VA.load(Ordering::Acquire)) {
             let old = RACE_OLD_PHYS.load(Ordering::Acquire);
             if old != 0 {
                 // SAFETY: `old` is the test's live, identity-mapped source frame.
@@ -1014,7 +962,7 @@ mod tests {
             *(p.kernel_mut_ptr::<u32>()) = 0x5EED_2222;
             *(p.kernel_mut_ptr::<u32>().add(2)) = 0;
         }
-        let va = VirtAddr::new(RACE_VA);
+        let va = VirtAddr::new(0x0000_0080_00A0_0000);
         if aspace
             .map_region(Region {
                 base: va,
@@ -1036,6 +984,7 @@ mod tests {
         let previous_hook =
             crate::tlb_shootdown::replace_completion_hook_for_test(Some(racing_writer_hook));
         RACE_HOOK_CALLS.store(0, Ordering::Release);
+        RACE_VA.store(va.as_u64(), Ordering::Release);
         RACE_OLD_PHYS.store(p.raw(), Ordering::Release);
 
         let result = (|| {
@@ -1096,11 +1045,12 @@ mod tests {
     /// Multi-owner (COW) migration: a fork-shared frame must move to a fresh
     /// shared frame carried by BOTH owners, preserving contents, freeing the
     /// source, and keeping the copy COW so a later write still splits privately.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     fn smoke_migrate_frame_multi_owner() -> TestResult {
         use super::migrate_frame;
         use crate::frame::cow;
         use crate::{Region, RegionPerms, VirtAddr};
+        use core::sync::atomic::Ordering;
 
         __reset_resolver_for_test();
         crate::rmap::__reset_for_test();
@@ -1117,7 +1067,10 @@ mod tests {
             Err(_) => return TestResult::Skip("frame allocator drained"),
         };
         // SAFETY: identity-mapped fresh frame, sole owner.
-        unsafe { *(p.kernel_mut_ptr::<u32>()) = 0xC0FE_D00D };
+        unsafe {
+            *(p.kernel_mut_ptr::<u32>()) = 0xC0FE_D00D;
+            *(p.kernel_mut_ptr::<u32>().add(2)) = 0;
+        }
         let va = VirtAddr::new(0x0000_0080_00B0_0000);
         if parent
             .map_region(Region {
@@ -1150,14 +1103,27 @@ mod tests {
             if crate::rmap::owner_count(p) != 2 || cow::count(p) != 2 {
                 return TestResult::Fail("setup: fork-shared frame should have 2 owners/refs");
             }
-            // Phys-driven migration walks BOTH owners and repoints them.
-            let new = match migrate_frame(p) {
-                Ok(x) => x,
-                Err(e) => {
-                    let _ = e;
-                    return TestResult::Fail("migrate_frame failed for a live COW-shared frame");
-                }
+            // Phys-driven migration walks BOTH owners and moves them together.
+            // A store that comes before the last of them is gone from every
+            // CPU has to arrive: the copy is made after the flushes.
+            let previous_hook =
+                crate::tlb_shootdown::replace_completion_hook_for_test(Some(racing_writer_hook));
+            RACE_HOOK_CALLS.store(0, Ordering::Release);
+            RACE_VA.store(va.as_u64(), Ordering::Release);
+            RACE_OLD_PHYS.store(p.raw(), Ordering::Release);
+            let migrated = migrate_frame(p);
+            RACE_OLD_PHYS.store(0, Ordering::Release);
+            crate::tlb_shootdown::replace_completion_hook_for_test(previous_hook);
+            let Ok(new) = migrated else {
+                return TestResult::Fail("migrate_frame failed for a live COW-shared frame");
             };
+            if RACE_HOOK_CALLS.load(Ordering::Acquire) != 2 {
+                return TestResult::Fail("not every owner was flushed from every CPU");
+            }
+            // SAFETY: `new` is the live frame; identity-mapped.
+            if unsafe { *(new.kernel_ptr::<u32>().add(2)) } != RACE_MARKER {
+                return TestResult::Fail("the page was copied before its owners were flushed");
+            }
             if new == p {
                 return TestResult::Fail("migrate must move to a different frame");
             }
@@ -1203,12 +1169,110 @@ mod tests {
         cow::__test_clear();
         result
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_owner);
+
+    /// `move_pages` without `MPOL_MF_MOVE_ALL` leaves a page alone that another
+    /// address space maps too, and with it moves the page for both. A failed
+    /// move changes nothing. The kernel under test has no memory on the node
+    /// asked for, so this is what does not depend on one.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_migrate_page_shared_by_fork_needs_move_all() -> TestResult {
+        use crate::frame::cow;
+        use crate::{AddressSpaceError, Region, RegionPerms, VirtAddr};
+
+        __reset_resolver_for_test();
+        TEST_AS_LIST.lock().clear();
+        // SAFETY: paging + frame allocator live in the kernel suite.
+        let parent = match unsafe { AddressSpace::new_for_user() } {
+            Ok(a) => Arc::new(a),
+            Err(_) => return TestResult::Skip("new_for_user failed"),
+        };
+        let p = match crate::alloc_frame() {
+            Ok(f) => f.start_address(),
+            Err(_) => return TestResult::Skip("frame allocator drained"),
+        };
+        let va = VirtAddr::new(0x0000_0080_00B8_0000);
+        if parent
+            .map_region(Region {
+                base: va,
+                len: 4096,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: alloc::vec![p].into(),
+            })
+            .is_err()
+        {
+            return TestResult::Fail("map_region parent failed");
+        }
+        // SAFETY: a live root and the region just made.
+        if unsafe { parent.materialize() }.is_err() {
+            return TestResult::Fail("materialize parent failed");
+        }
+        // SAFETY: fork's documented contract; paging is live.
+        let child = match unsafe { parent.clone_for_fork() } {
+            Ok(c) => Arc::new(c),
+            Err(_) => return TestResult::Fail("clone_for_fork failed"),
+        };
+        // SAFETY: a fresh root.
+        if unsafe { child.materialize() }.is_err() {
+            return TestResult::Fail("materialize child failed");
+        }
+        *TEST_AS_LIST.lock() = alloc::vec![parent.clone(), child.clone()];
+        register_address_space_resolver(&LIST_AS_RESOLVER);
+        let unchanged = || {
+            crate::rmap::owner_count(p) == 2
+                && cow::count(p) == 2
+                && [&parent, &child].iter().all(|space| {
+                    // SAFETY: both roots are live test roots.
+                    let mapped = unsafe { crate::x86_64::paging::translate(space.root, va) };
+                    mapped == Some(p) && space.regions_snapshot()[0].phys[0] == p
+                })
+        };
+
+        let result = (|| {
+            // SAFETY: the fixture's live frame.
+            let node = unsafe { crate::frame::narf_phys_node(p.raw()) };
+            let Some(empty) = (0..crate::frame::MAX_NUMA_NODES)
+                .find(|&other| other != node && crate::frame::node_total(other) == 0)
+            else {
+                return TestResult::Skip("every node has memory");
+            };
+            // SAFETY: a live root.
+            let moved = unsafe { child.migrate_page_to_node(va, empty, false) };
+            if moved != Err(AddressSpaceError::CowShared) || !unchanged() {
+                return TestResult::Fail("a page that the parent maps was moved for the child");
+            }
+            // SAFETY: as above.
+            let moved = unsafe { child.migrate_page_to_node(va, empty, true) };
+            if moved != Err(AddressSpaceError::OutOfRange) || !unchanged() {
+                return TestResult::Fail("a move without a frame to go to changed something");
+            }
+            let new = match super::migrate_shared_anon_to_node(p, node) {
+                Ok(new) => new,
+                Err(_) => return TestResult::Fail("the shared page did not move"),
+            };
+            if [&parent, &child]
+                .iter()
+                .any(|space| space.regions_snapshot()[0].phys[0] != new)
+            {
+                return TestResult::Fail("the page moved for one of its owners only");
+            }
+            TestResult::Pass
+        })();
+
+        TEST_AS_LIST.lock().clear();
+        __reset_resolver_for_test();
+        result
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!(
+        "memory/migrate",
+        smoke_migrate_page_shared_by_fork_needs_move_all
+    );
 
     /// A COW-shared frame pinned for device access is not migrated: the
     /// frame-level refusal leaves both owners, the refcount and the leaves
-    /// alone, and an owner's repoint refuses the pinned source on its own.
+    /// alone, and so does the test under the owners' region locks.
     /// The device's writes through the pin stay visible to the owners, and
     /// once the pin is gone the frame migrates with those bytes.
     #[cfg(target_arch = "x86_64")]
@@ -1280,18 +1344,23 @@ mod tests {
             {
                 return TestResult::Fail("the refusal changed an owner");
             }
-            // The per-owner recheck, which covers a pin landing after the
-            // frame-level test: the owner keeps the pinned source.
+            // The recheck under the owners' locks, which covers a pin landing
+            // after the frame-level test: both owners keep the pinned source.
             let dst = match crate::alloc_frame() {
                 Ok(f) => f,
                 Err(_) => return TestResult::Skip("frame allocator drained"),
             };
-            // SAFETY: live child root; `dst` is a fresh frame the call would
-            // only map, and the refusal leaves it with this test.
-            let repointed = unsafe { child.repoint_shared_page(va, p, dst.start_address()) };
+            let owners = [(parent.clone(), va), (child.clone(), va)];
+            // SAFETY: live roots; `dst` is a fresh frame, and the refusal
+            // leaves it with this test.
+            let moved =
+                unsafe { crate::address_space::migrate_cow_frame(&owners, p, dst.start_address()) };
             crate::frame::free_frame(dst);
-            if repointed.is_ok() || child.regions_snapshot()[0].phys[0] != p {
-                return TestResult::Fail("an owner was repointed off a pinned frame");
+            if moved != Err(crate::AddressSpaceError::Pinned)
+                || parent.regions_snapshot()[0].phys[0] != p
+                || child.regions_snapshot()[0].phys[0] != p
+            {
+                return TestResult::Fail("an owner was moved off a pinned frame");
             }
             // SAFETY: the pin retains `p`; the device-side store.
             unsafe { *(pin.phys().kernel_mut_ptr::<u32>()) = 0xD5D5_D5D5 };

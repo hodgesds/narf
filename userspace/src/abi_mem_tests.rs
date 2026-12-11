@@ -547,6 +547,32 @@ fn smoke_abi_mem_move_pages_zero_count_pos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mem_move_pages_zero_count_pos);
 
+/// `MPOL_MF_MOVE_ALL` is for `CAP_SYS_NICE` (`kernel_move_pages`), and that is
+/// looked at before the arguments.
+fn smoke_abi_mem_move_pages_move_all_needs_cap_sys_nice() -> TestResult {
+    const CAP_SYS_NICE: u64 = 1 << 23;
+    with_setup(|| {
+        let args = SyscallArgs {
+            arg5: 1 << 2,
+            ..Default::default()
+        };
+        let task = crate::handlers::current_task_id();
+        crate::handlers::__test_set_caps(task, !CAP_SYS_NICE, !CAP_SYS_NICE);
+        if call(Syscall::MovePages.raw(), args) != Some(EPERM) {
+            return Err("move_pages(MPOL_MF_MOVE_ALL) without CAP_SYS_NICE should be -EPERM");
+        }
+        crate::handlers::__test_set_caps(task, CAP_SYS_NICE, CAP_SYS_NICE);
+        if call(Syscall::MovePages.raw(), args) != Some(0) {
+            return Err("move_pages(MPOL_MF_MOVE_ALL) with CAP_SYS_NICE was refused");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem_move_pages_move_all_needs_cap_sys_nice
+);
+
 fn smoke_abi_mem_move_pages_bad_count_neg() -> TestResult {
     with_setup(|| {
         // count = (1<<20)+1 > the cap → -EINVAL.
@@ -1071,6 +1097,7 @@ fn smoke_abi_mem_mbind_move_all_requires_privilege_neg() -> TestResult {
             arg5: 1 << 2,
             ..Default::default()
         };
+        crate::handlers::__test_set_caps(crate::handlers::current_task_id(), 0, 0);
         match call(Syscall::Mbind.raw(), args) {
             Some(v) if v == EPERM => Ok(()),
             Some(_) => Err("mbind(MPOL_MF_MOVE_ALL) should require privilege"),

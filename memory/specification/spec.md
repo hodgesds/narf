@@ -664,8 +664,8 @@ impl UserPagePin {
 ///   - clear_refs(SoftDirty) leaves a pinned dirty page writable and
 ///     soft-dirty (pte_is_pinned): a device's stores take no fault.
 ///   - migrate::migrate_frame returns MigrateError::Pinned for a pinned
-///     frame, single- or multi-owner, and repoint_shared_page refuses a
-///     pinned source under the owner's region lock.
+///     frame, single- or multi-owner, and asks again under the region locks
+///     of all owners.
 /// Swap is x86_64-only; MADV_FREE and its discard work alike on both.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
@@ -719,7 +719,7 @@ pub fn registered_intervals() -> usize;
 ///                 swap-out, lazy-free discard;
 ///   ProtectionVma mprotect_range* / change_perms_range removing READ or WRITE;
 ///   Migrate       relocate_leaf (compaction, NUMA migration), huge-page
-///                 migration, multi-owner repoint_shared_page;
+///                 migration, the move of a page shared since fork;
 ///   Release       reclaim_unshared_on_exit and AddressSpace::drop, once per
 ///                 interval, which is then removed and marked released.
 /// Fork, NUMA-hint protection, growth and new mappings do not fire: none
@@ -766,7 +766,7 @@ pub unsafe fn revoke_device_frames(spaces: &[Arc<AddressSpace>], start: PhysAddr
     len: u64, census: DeviceAliasCensus,
     refault: Arc<dyn DeviceFrameRefault>) -> Result<DeviceFrameRevocation, AddressSpaceError>;
 /// While a revocation lives: materialize (mmap, fork child), mprotect and
-/// with_revoked_shared_frames/replace_shared_frame never map a frame of it in
+/// with_revoked_shared_frames/migrate_shared_frame never map a frame of it in
 /// a SHARED region; copy_user_bytes_nofault stops at one; a fault on one
 /// calls its refault with no lock held and waits through the installed
 /// waiter. Ok retries the access (once the revocation is dropped, the
@@ -1852,13 +1852,19 @@ impl AddressSpace {
         &self,
         va: VirtAddr,
         target_node: usize,
+        move_all: bool,
     ) -> Result<usize, AddressSpaceError>;
+    // A page that address spaces share since fork moves for all of them with
+    // `move_all` (MPOL_MF_MOVE_ALL, CAP_SYS_NICE; NUMA balancing and demotion
+    // always), else for none: CowShared, which move_pages reports as -EACCES
+    // and mbind and migrate_pages do not count (migrate_folio_add).
 
     /// Bulk form used by Linux migrate_pages(2); returns pages not moved.
     pub unsafe fn migrate_pages_between(
         &self,
         old_nodes: u64,
         new_nodes: u64,
+        move_all: bool,
     ) -> Result<usize, AddressSpaceError>;
 
     /// Migrate one private base page or complete huge leaf to the nearest
@@ -1869,14 +1875,6 @@ impl AddressSpace {
         allowed_nodes: u64,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Replace all aliases of one externally-owned shared base page in this
-    /// address space without releasing either frame.
-    pub unsafe fn replace_shared_frame(
-        &self,
-        old: PhysAddr,
-        new: PhysAddr,
-    ) -> Result<usize, AddressSpaceError>;
-
     /// Audit or migrate resident pages in a virtual range to a node mask.
     pub unsafe fn conform_range_to_nodes(
         &self,
@@ -1884,8 +1882,23 @@ impl AddressSpace {
         len: u64,
         target_nodes: u64,
         do_move: bool,
+        move_all: bool,
     ) -> Result<usize, AddressSpaceError>;
 }
+
+/// Move a page of shared memory to another frame for every mapping of it.
+/// `aliases` is the count of mappings that the page's owner has, and `replace`
+/// puts the new frame in the old one's place in its record. A mapping outside
+/// `spaces`, or a pin, refuses the move (Pinned); LOCKED pages move. On success
+/// the caller frees `old`, on error `new`.
+pub unsafe fn migrate_shared_frame(spaces: &[Arc<AddressSpace>], old: PhysAddr,
+    new: PhysAddr, aliases: fn(u64) -> usize, replace: fn(u64, u64) -> bool)
+    -> Result<(), AddressSpaceError>;
+
+/// Move a private page to a frame on `node` for every address space that the
+/// reverse map has for it; they go on sharing it.
+pub fn migrate::migrate_shared_anon_to_node(src: PhysAddr, node: usize)
+    -> Result<PhysAddr, MigrateError>;
 
 /// Failure-atomic revocation of every CPU alias of externally owned shared
 /// frames across `spaces` (deduplicated, locked in identity order under the
@@ -2230,9 +2243,20 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   and each path decides under that lock: swap at selection and again at
   publication, where a pin taken at any point while the batch held the page
   refuses it even if already dropped (the leaf comes back and no frame is
-  freed), lazy-free at mark and discard time, and multi-owner migration per
-  owner before its repoint. The frame itself was already safe (the pin holds a
+  freed), lazy-free at mark and discard time, and multi-owner migration with
+  the region locks of all owners held. The frame itself was already safe (the pin holds a
   reference); this invariant keeps the device's writes visible.
+- **A page moves only while nobody can store to it.** Whatever moves a page to
+  another frame takes away every mapping that could let a store through, and
+  flushes every CPU, before it reads the first byte, and holds the region locks
+  of all the address spaces it took the page from until the new leaves are
+  there (Linux: migration entries, `try_to_migrate` before
+  `move_to_new_folio`). A fault on the page waits for the lock. For a page
+  shared since fork this covers the owners that the reverse map has: another
+  one, such as a fork child that has not touched the page, has no writable
+  leaf and cannot become the only owner before the copy is made, for the
+  owners that move keep their references until afterwards. For shared memory it
+  covers all of them, or the move is refused.
 - A private fork preserves each VMA's logical POSIX WRITE bit and marks it
   COW. Hardware leaves remain read-only while their backing-frame refcount is
   greater than one. Pinned writable private pages are instead copied for the

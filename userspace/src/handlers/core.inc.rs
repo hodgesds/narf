@@ -9949,7 +9949,7 @@ pub fn handle_numa_hint_fault(va: u64) -> bool {
     if policy.mode & MPOL_F_NUMA_BALANCING != 0 && (targets >> local) & 1 != 0 {
         // SAFETY: the sampled page belongs to the active address space and
         // remains resident/owned while its leaf is temporarily absent.
-        let _ = unsafe { as_ref.migrate_page_to_node(page, local) };
+        let _ = unsafe { as_ref.migrate_page_to_node(page, local, true) };
     }
     if let (Some((_, before)), Some((perms, node))) = (before, node()) {
         let (last, passes) = with_numa_scan(as_ref.identity(), |scan| {
@@ -11375,7 +11375,11 @@ pub struct ShmemSyscallVtable {
         fn(handle: u64, user_ns: u64, uid: u32, limit: u64, bypass: bool) -> Result<(), ShmemLockError>,
     /// Unlock a whole handle and release its stored user charge.
     pub unlock: fn(handle: u64) -> bool,
-    /// Atomically replace one registry backing entry after all aliases moved.
+    /// Mapping references of this registry's frame, a creator's included; 0 for
+    /// a frame that it does not own.
+    pub frame_refs: fn(phys: u64) -> usize,
+    /// Put `new_phys` in the place of `old_phys`, references included. False if
+    /// this registry does not own `old_phys`.
     pub replace_frame: fn(old_phys: u64, new_phys: u64) -> bool,
     /// Retain one mapping reference, returning false when this registry does
     /// not own the frame.

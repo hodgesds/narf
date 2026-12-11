@@ -21,7 +21,8 @@ fn mremap_memory_errno(error: narf_memory::AddressSpaceError) -> i64 {
         narf_memory::AddressSpaceError::LockLimit => EAGAIN,
         narf_memory::AddressSpaceError::AlignmentMismatch => EINVAL,
         narf_memory::AddressSpaceError::Unmapped
-        | narf_memory::AddressSpaceError::SharedMapping => EFAULT,
+        | narf_memory::AddressSpaceError::SharedMapping
+        | narf_memory::AddressSpaceError::CowShared => EFAULT,
         narf_memory::AddressSpaceError::NotImplemented => EINVAL,
         narf_memory::AddressSpaceError::MappingLimit
         | narf_memory::AddressSpaceError::AllocationFailed

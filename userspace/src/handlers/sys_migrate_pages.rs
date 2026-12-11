@@ -92,8 +92,10 @@ pub(crate) fn sys_migrate_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(no_address_space());
         return;
     };
+    // `capable(CAP_SYS_NICE) ? MPOL_MF_MOVE_ALL : MPOL_MF_MOVE`.
+    let move_all = capable(CAP_SYS_NICE);
     // SAFETY: the current task owns/uses this live address space.
-    match unsafe { as_ref.migrate_pages_between(old_nodes, new_nodes) } {
+    match unsafe { as_ref.migrate_pages_between(old_nodes, new_nodes, move_all) } {
         Ok(failed) => ctx.set_return(SyscallReturn::ok(failed as u64)),
         Err(_) => ctx.set_return(errno_ret(EINVAL)),
     }

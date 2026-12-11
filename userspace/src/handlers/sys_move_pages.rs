@@ -5,73 +5,70 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// Move the page of shared memory at `va` to node `target`, for every mapping of
+/// it. One that others map as well needs `move_all`.
 fn migrate_registry_shared_page(
     current: &Arc<AddressSpace>,
     va: u64,
     target: usize,
+    move_all: bool,
 ) -> Result<(), narf_memory::AddressSpaceError> {
-    let vtable = shmem_vtable().ok_or(narf_memory::AddressSpaceError::SharedMapping)?;
+    use narf_memory::AddressSpaceError;
+    fn aliases(phys: u64) -> usize {
+        shmem_vtable().map_or(0, |vtable| (vtable.frame_refs)(phys))
+    }
 
-    narf_memory::with_shared_mapping_transaction(|| {
-        let old_phys = mapped_phys(current, va).ok_or(narf_memory::AddressSpaceError::Unmapped)?;
-        if !(vtable.owns_frame)(old_phys) {
-            // Device/DMA frames require their owner's quiesce/remap protocol.
-            return Err(narf_memory::AddressSpaceError::SharedMapping);
-        }
-        if (vtable.frame_locked)(old_phys) {
-            return Err(narf_memory::AddressSpaceError::LockFailed);
-        }
-        let old = narf_memory::PhysAddr::new(old_phys);
-        if numa_node_for_phys(old_phys) as usize == target {
-            return Ok(());
-        }
-        let new_frame = narf_memory::alloc_frame_on_strict(target)
-            .map_err(|_| narf_memory::AddressSpaceError::OutOfRange)?;
-        let new = new_frame.start_address();
-        // SAFETY: owner validation and copy are serialized with replacement;
-        // new is a distinct owned frame.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                old.kernel_ptr::<u8>(),
-                new.kernel_mut_ptr::<u8>(),
-                narf_memory::PAGE_SIZE as usize,
-            );
-        }
-        let mut spaces = all_address_spaces();
-        if !spaces
-            .iter()
-            .any(|candidate| Arc::ptr_eq(candidate, current))
-        {
-            spaces.push(current.clone());
-        }
-        let mut changed: alloc::vec::Vec<Arc<AddressSpace>> = alloc::vec::Vec::new();
-        for address_space in spaces {
-            // SAFETY: the transaction lock excludes new shared aliases and
-            // both frames remain live until owner commit.
-            match unsafe { address_space.replace_shared_frame(old, new) } {
-                Ok(0) => {}
-                Ok(_) => changed.push(address_space),
-                Err(error) => {
-                    for prior in changed.iter().rev() {
-                        // SAFETY: exact inverse while both frames remain live.
-                        let _ = unsafe { prior.replace_shared_frame(new, old) };
-                    }
-                    narf_memory::free_frame(new_frame);
-                    return Err(error);
-                }
-            }
-        }
-        if !(vtable.replace_frame)(old_phys, new.raw()) {
-            for prior in changed.iter().rev() {
-                // SAFETY: registry rejected commit; restore every alias.
-                let _ = unsafe { prior.replace_shared_frame(new, old) };
-            }
-            narf_memory::free_frame(new_frame);
-            return Err(narf_memory::AddressSpaceError::SharedMapping);
-        }
-        narf_memory::free_frame(narf_memory::PhysFrame::new(old));
-        Ok(())
-    })
+    let vtable = shmem_vtable().ok_or(AddressSpaceError::SharedMapping)?;
+    let old = mapped_phys(current, va).ok_or(AddressSpaceError::Unmapped)?;
+    if !(vtable.owns_frame)(old) {
+        // Device/DMA frames require their owner's quiesce/remap protocol.
+        return Err(AddressSpaceError::SharedMapping);
+    }
+    if numa_node_for_phys(old) as usize == target {
+        return Ok(());
+    }
+    if !move_all && aliases(old) > 1 {
+        return Err(AddressSpaceError::CowShared);
+    }
+    let frame = narf_memory::alloc_frame_on_strict(target)
+        .map_err(|_| AddressSpaceError::AllocationFailed)?;
+    let mut spaces = all_address_spaces();
+    if !spaces.iter().any(|space| Arc::ptr_eq(space, current)) {
+        spaces.push(current.clone());
+    }
+    let old = narf_memory::PhysAddr::new(old);
+    // SAFETY: `frame` is new, the `Arc`s hold live roots, and the registry's
+    // functions take its own locks only. It counts a mapping until that is
+    // gone from its region table.
+    let moved = unsafe {
+        narf_memory::address_space::migrate_shared_frame(
+            &spaces,
+            old,
+            frame.start_address(),
+            aliases,
+            vtable.replace_frame,
+        )
+    };
+    narf_memory::free_frame(match moved {
+        Ok(()) => narf_memory::PhysFrame::new(old),
+        Err(_) => frame,
+    });
+    moved
+}
+
+/// What `move_pages` reports for a page that `error` kept from moving.
+fn move_status(error: narf_memory::AddressSpaceError) -> i32 {
+    use narf_memory::AddressSpaceError;
+    let errno = match error {
+        AddressSpaceError::Unmapped => ENOENT,
+        // `folio_maybe_mapped_shared` without `MPOL_MF_MOVE_ALL`, and backing
+        // that only its owner can move.
+        AddressSpaceError::CowShared | AddressSpaceError::SharedMapping => EACCES,
+        AddressSpaceError::InvalidNode => EINVAL,
+        AddressSpaceError::Pinned => EBUSY,
+        _ => ENOMEM,
+    };
+    -errno as i32
 }
 
 /// `move_pages(pid, count, pages, nodes, status, flags)` — query or move
@@ -120,7 +117,8 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(EINVAL));
         return;
     }
-    if flags & MPOL_MF_MOVE_ALL != 0 {
+    let move_all = flags & MPOL_MF_MOVE_ALL != 0;
+    if move_all && !capable(CAP_SYS_NICE) {
         ctx.set_return(errno_ret(EPERM));
         return;
     }
@@ -174,37 +172,21 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                 not_moved += 1;
                 -EINVAL as i32
             } else {
+                let target = target as usize;
                 // SAFETY: the live current AS owns its root and backing list.
-                match unsafe { as_ref.migrate_page_to_node(VirtAddr::new(va), target as usize) } {
-                    Ok(_) => target,
-                    Err(narf_memory::AddressSpaceError::Unmapped) => {
-                        not_moved += 1;
-                        -ENOENT as i32
-                    }
+                let moved = match unsafe {
+                    as_ref.migrate_page_to_node(VirtAddr::new(va), target, move_all)
+                } {
                     Err(narf_memory::AddressSpaceError::SharedMapping) => {
-                        match migrate_registry_shared_page(&as_ref, va, target as usize) {
-                            Ok(()) => target,
-                            Err(narf_memory::AddressSpaceError::Pinned) => {
-                                not_moved += 1;
-                                -EBUSY as i32
-                            }
-                            Err(_) => {
-                                not_moved += 1;
-                                -EACCES as i32
-                            }
-                        }
+                        migrate_registry_shared_page(&as_ref, va, target, move_all)
                     }
-                    Err(narf_memory::AddressSpaceError::InvalidNode) => {
+                    moved => moved.map(|_| ()),
+                };
+                match moved {
+                    Ok(()) => target as i32,
+                    Err(error) => {
                         not_moved += 1;
-                        -EINVAL as i32
-                    }
-                    Err(narf_memory::AddressSpaceError::Pinned) => {
-                        not_moved += 1;
-                        -EBUSY as i32
-                    }
-                    Err(_) => {
-                        not_moved += 1;
-                        -ENOMEM as i32
+                        move_status(error)
                     }
                 }
             }
