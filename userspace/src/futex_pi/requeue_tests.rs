@@ -53,7 +53,7 @@ fn smoke_futex_pi_requeue_of_dropped_waiter() -> TestResult {
         one.waiter.leave_for(Place::Gone);
         exit(first.id());
         check(
-            requeue(&cond, &mutex, ALL) == Some(2) && two.granted(),
+            requeue(&cond, &mutex, ALL) == Some(1) && two.granted(),
             "a mutex that was taken for a dropped waiter was lost",
         )?;
         forget(&first, one);

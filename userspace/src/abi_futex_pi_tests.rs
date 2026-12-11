@@ -206,8 +206,9 @@ fn smoke_abi_futex_pi_protocol() -> TestResult {
 }
 kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_protocol);
 
-/// An unlock hands the lock to the first waiter: the word names it at once, so
-/// nobody can come between, and FUTEX_WAITERS stays while the kernel has state.
+/// An unlock leaves the lock to the first waiter: the word names it at once, so
+/// nobody can take it in user space, and FUTEX_WAITERS stays while the kernel has
+/// state.
 fn smoke_abi_futex_pi_handover() -> TestResult {
     with_setup(|| {
         let (owner, first, second) = (
@@ -386,6 +387,101 @@ fn smoke_abi_futex_pi_lock_during_handover() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_lock_during_handover);
+
+/// `rt_mutex_steal`: until the first waiter has taken the lock that an unlock
+/// left to it, a thread of higher priority may come first. The waiter then waits
+/// on, and no word names one that gave up (`fixup_pi_owner`).
+fn smoke_abi_futex_pi_steal() -> TestResult {
+    struct Woken(AtomicU32);
+    impl alloc::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    with_setup(|| {
+        let threads: [Thread; 5] = core::array::from_fn(|i| Thread::new(0x2_00a1 + i as u32));
+        let [owner, first, second, equal, urgent] = &threads;
+        for thread in [first, second, equal] {
+            thread.set_priority(10);
+        }
+        urgent.set_priority(50);
+        let unlock = |thread: &Thread, lock: &Lock| thread.run(|| lock.op(FUTEX_UNLOCK_PI));
+        for op in [FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI] {
+            let lock = Lock::new(owner.tid);
+            let one = lock.wait(first)?;
+            check(
+                urgent.run(|| lock.op(FUTEX_TRYLOCK_PI)) == Some(EAGAIN)
+                    && unlock(owner, &lock) == Some(0)
+                    && equal.run(|| lock.op(FUTEX_TRYLOCK_PI)) == Some(EAGAIN),
+                "a lock that is held, or left to a waiter, was given away",
+            )?;
+            check(
+                urgent.run(|| lock.op(op)) == Some(0)
+                    && lock.word() == urgent.tid | WAITERS
+                    && !one.granted(),
+                "a thread of higher priority must get the lock first",
+            )?;
+            check(
+                unlock(first, &lock) == Some(EPERM)
+                    && unlock(urgent, &lock) == Some(0)
+                    && lock.word() == first.tid | WAITERS
+                    && one.granted()
+                    && urgent.run(|| lock.op(op)) != Some(0)
+                    && finish(first, one) == Ok(true)
+                    && unlock(first, &lock) == Some(0)
+                    && lock.word() == 0,
+                "the waiter must get the lock next, and then keep it",
+            )?;
+        }
+
+        // Another waiter gets more important than the one that the word names.
+        let lock = Lock::new(owner.tid);
+        let one = lock.wait(first)?;
+        let two = lock.wait(second)?;
+        let woken = [(); 2].map(|()| Arc::new(Woken(AtomicU32::new(0))));
+        one.arm(&woken[0].clone().into());
+        two.arm(&woken[1].clone().into());
+        let wakes = || [0, 1].map(|i: usize| woken[i].0.load(Ordering::SeqCst));
+        check(
+            unlock(owner, &lock) == Some(0)
+                && lock.word() == first.tid | WAITERS
+                && wakes() == [1, 0],
+            "the unlock did not wake the first waiter",
+        )?;
+        second.set_priority(20);
+        check(
+            wakes() == [1, 1] && !one.granted(),
+            "the waiter whose turn it is now was not woken",
+        )?;
+        check(
+            finish(first, one) == Ok(false) && lock.word() == second.tid | WAITERS,
+            "the word names a thread that gave up",
+        )?;
+        check(
+            finish(second, two) == Ok(true)
+                && lock.word() == second.tid | WAITERS
+                && unlock(second, &lock) == Some(0)
+                && lock.word() == 0,
+            "the lock was not received",
+        )?;
+
+        // One that is dropped when it is its turn.
+        let lock = Lock::new(owner.tid);
+        let one = lock.wait(second)?;
+        let two = lock.wait(first)?;
+        two.arm(&woken[0].clone().into());
+        check(unlock(owner, &lock) == Some(0), "the unlock failed")?;
+        core::mem::forget(one);
+        futex_pi::forget_task(second.id());
+        check(
+            wakes() == [2, 1]
+                && finish(first, two) == Ok(true)
+                && lock.word() == first.tid | WAITERS | DIED,
+            "a lock that was left to a dropped task was lost",
+        )
+    })
+}
+kernel_test_in!("syscall_abi/futex", smoke_abi_futex_pi_steal);
 
 /// `futex_exec_release`: the locks of the program that an exec ends go to their
 /// waiters, and the thread can own others afterwards.

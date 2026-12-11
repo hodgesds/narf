@@ -598,6 +598,57 @@ kernel_test_in!(
     smoke_abi_futex_requeue_pi_during_handover
 );
 
+/// A requeue while a lock waits for its next owner to take it: a waiter of higher
+/// priority gets it, and then the call returns 1 (`ret` in `futex_requeue`).
+fn smoke_abi_futex_requeue_pi_steal() -> TestResult {
+    with_setup(|| {
+        let threads: [Thread; 4] = core::array::from_fn(|i| Thread::new(0x2_01d8 + i as u32));
+        let [owner, first, second, urgent] = &threads;
+        for (priority, returned) in [(0, 2), (50, 1)] {
+            let (cond, mutex) = (Lock::new(1), Lock::new(owner.tid));
+            let locker = mutex.wait(first)?;
+            let plain = wait(second, &cond, &mutex)?;
+            let other = wait(urgent, &cond, &mutex)?;
+            check(
+                unlock(owner, &mutex) == Some(0) && mutex.word() == first.tid | WAITERS,
+                "the mutex was not left to the first waiter",
+            )?;
+            // It has its place on the condition by what it had there.
+            urgent.set_priority(priority);
+            check(
+                requeue(&cond, &mutex, ALL) == Some(returned)
+                    && other.granted() == (priority > 0)
+                    && !plain.granted()
+                    && locker.granted() == (priority == 0),
+                "the mutex went to the wrong waiter",
+            )?;
+            if priority > 0 {
+                check(
+                    end(urgent, other) == LOCKED
+                        && mutex.word() == urgent.tid | WAITERS
+                        && unlock(urgent, &mutex) == Some(0)
+                        && finish(first, locker) == Ok(true),
+                    "the waiter that came first did not receive the mutex",
+                )?;
+            } else {
+                check(
+                    finish(first, locker) == Ok(true) && end(urgent, other) == NOT_LOCKED,
+                    "the first waiter did not receive the mutex",
+                )?;
+            }
+            check(
+                end(second, plain) == NOT_LOCKED
+                    && unlock(first, &mutex) == Some(0)
+                    && mutex.word() == 0,
+                "the mutex was lost",
+            )?;
+            urgent.set_priority(0);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/futex", smoke_abi_futex_requeue_pi_steal);
+
 /// A timeout or a signal in each of the places where a waiter can be. Either it
 /// has the mutex in the end, and the caller is told so, or it left no trace.
 fn smoke_abi_futex_requeue_pi_waiter_gives_up() -> TestResult {
