@@ -16,7 +16,10 @@
 //!
 //! What this file deliberately does NOT build: the GFX11 MES/RLC owner,
 //! the IH v6 rings, SDMA 6.0, the GFX11 submitter, VCN/JPEG 4.0 and
-//! Thermal/DPM (parked lanes 4, 6-10); the GFX11 RS64/Setup equivalents,
+//! Thermal/DPM as a boot stage (parked lanes 4, 6-10; the SMU13 runtime
+//! owner itself lands with the Smu stage and is installed live there, so
+//! hwmon/pp_dpm work even though the sequence then fails closed at Ih);
+//! the GFX11 RS64/Setup equivalents,
 //! a Navi31 MSI route and a faults monitor (no shared modules exist for
 //! any of them yet — only the GFX12/Navi48 ones). The DMUB firmware is
 //! retained as validated bytes; the live DMUB owner waits for the DCN
@@ -26,10 +29,11 @@ use crate::{
     amdgpu::AmdGpu,
     amdgpu_dmub as dmub, amdgpu_gddr6 as training, amdgpu_gmc_navi31 as gmc,
     amdgpu_navi31_platform::{Skeleton, Stage, STAGES},
+    amdgpu_navi31_power as power,
     amdgpu_psp13::Psp13FirmwareSet,
     amdgpu_psp_boot as sos, amdgpu_psp_ring as psp,
     amdgpu_rdna3::Rdna3Chip,
-    amdgpu_smu as smu,
+    amdgpu_smu as smu, amdgpu_smu_navi31 as smu13,
     amdgpu_vram::Pool,
     amdgpu_vram_boot::Training,
 };
@@ -67,13 +71,13 @@ pub enum Error {
     DeviceGone,
     /// A stage whose owner does not exist yet (IH v6, the DCN executor,
     /// CP/RLC/MES, SDMA 6.0, the GFX11 submitter, VCN/JPEG 4.0,
-    /// Thermal/DPM): fail closed, never a silent skip. The stage's lane
+    /// Thermal): fail closed, never a silent skip. The stage's lane
     /// owns the owner.
     StageUnavailable(Stage),
     Training(training::Error),
     Sos(sos::Error),
     Psp(psp::Error),
-    SmuBringUp(smu::BringUpError),
+    Smu(smu13::Error),
     Gmc(gmc::Error),
     Dmub(dmub::FirmwareError),
     Registry(narf_firmware::FirmwareError),
@@ -264,20 +268,39 @@ impl Backend for Hardware {
                     .load_smc_navi31(&self.firmware.smc)
                     .await
                     .map_err(Error::Psp)?;
-                // `AmdGpu::initialize` cannot serve here: its
-                // `load_firmware_multi` dispatches through
-                // `psp_dispatch_one`, which fails closed on the shared
-                // GPCOM-ring gap. The SMU handshake below is the
-                // mailbox path, which needs no GPCOM dispatch.
-                let mp1_base = self.gpu.mp1_mailbox_base().ok_or(Error::Invalid)?;
-                let expected = self
-                    .gpu
-                    .expected_smu_driver_if_version()
-                    .ok_or(Error::Invalid)?;
-                let mut adapter = crate::amdgpu::SmuRegsOwned::new(self.gpu.regs);
-                self.smu = Some(
-                    smu::bring_up(&mut adapter, mp1_base, expected).map_err(Error::SmuBringUp)?,
-                );
+                // The retained SMU13 owner: verify the driver-IF,
+                // read and validate the PMFW combo PPTable, enable
+                // the restricted boot policy, then install the owner
+                // and start hwmon with the board limits and PMFW's
+                // current PPT limit (`smu->current_power_limit` at
+                // `smu_late_init`; the board default stands in if
+                // that one read is refused). Installation cannot wait
+                // for full boot success: the sequence still fails
+                // closed at Ih, and hwmon must be live by then.
+                // SAFETY: PSP has loaded SMU 13.0.0 above; constructor's
+                // exclusive device/pool ownership persists, no mailbox
+                // command is outstanding, and the owner is retained in
+                // the SMU13 slot after installation.
+                let mut owner =
+                    unsafe { smu13::Smu::after_upload(&self.gpu, self.authority, &self.pool) }
+                        .map_err(Error::Smu)?;
+                let versions = owner.verify().await.map_err(Error::Smu)?;
+                owner.read_board().await.map_err(Error::Smu)?;
+                owner.configure_power().await.map_err(Error::Smu)?;
+                let limits = owner.limits().ok_or(Error::Invalid)?;
+                let ppt_limit_w = owner
+                    .read_ppt_limit()
+                    .await
+                    .unwrap_or_else(|_| u32::from(limits.ppt_default_w));
+                self.smu = Some(smu::SmuInfo {
+                    smu_version: versions.firmware,
+                    driver_if_version: versions.interface,
+                });
+                smu13::install(owner).await;
+                power::start(power::Seed {
+                    limits,
+                    ppt_limit_w,
+                });
             }
             Stage::Gmc => {
                 // SAFETY: the owned pool, trained VRAM and accepted firmware
