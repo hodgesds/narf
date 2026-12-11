@@ -1354,7 +1354,12 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if self.journaling() {
             return self.journal_write(byte_off, src).await;
         }
-        self.write_direct(byte_off, src, false).await
+        self.write_direct(byte_off, src, false).await?;
+        // `mark_buffer_dirty`: the pages of the device that it changed.
+        let page = PAGE_SIZE as u64;
+        let pages = (byte_off + src.len() as u64).div_ceil(page) - byte_off / page;
+        narf_block::stats::account_write(pages * page);
+        Ok(())
     }
 
     /// File data, and the zero-fill of a freshly allocated block: straight

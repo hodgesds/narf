@@ -544,6 +544,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
         };
         let completion = self.device.submit(req).await;
         completion.result.map_err(FsError::Io)?;
+        narf_block::stats::account_write(lbs as u64);
         Ok(())
     }
 

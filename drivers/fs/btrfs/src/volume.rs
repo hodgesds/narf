@@ -4719,6 +4719,7 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         for &(logical, buf) in nodes.iter().filter(|(_, b)| b.len() == nodesize) {
             let node = Arc::new(buf.to_vec());
             self.nodes.lock().mark_dirty(logical, node);
+            narf_block::stats::account_write(nodesize as u64);
         }
     }
 

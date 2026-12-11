@@ -1228,6 +1228,8 @@ async fn cow_write_file_once<B: BlockDevice + 'static>(
                 }
             }
             vol.write_logical(e_data, payload).await?;
+            // The pages that Linux's write would have dirtied.
+            narf_block::stats::account_write(ext_len);
             let csums = if nodatasum {
                 Vec::new()
             } else {

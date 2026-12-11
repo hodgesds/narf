@@ -367,6 +367,7 @@ impl BlockFile {
                     Err(Self::map_io(e))
                 };
             }
+            narf_block::stats::account_write(take as u64);
             done += take;
         }
         Ok(len)
